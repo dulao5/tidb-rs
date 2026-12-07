@@ -16,13 +16,15 @@ use tidb_base::gostd::json::append_string_opts;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::mysql::{MaxBlobWidth, TypeBlob, TypeString, TypeVarchar, UnsignedFlag};
 use tidb_base::texttree::pretty_identifier;
-use tidb_execdetails::execdetails::RuntimeStatsColl;
+use tidb_execdetails::execdetails::{CopRuntimeStats, RootRuntimeStats, RuntimeStatsColl};
 use tidb_expression::{Column, Schema, new_schema};
 use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::tables::find_primary_index;
+use tidb_memory::tracker::Tracker;
 use tidb_model::TableCacheStatusDisable;
 use tidb_parser::ast::{self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt};
 use tidb_parser::model::CIStr;
+use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::datum::Datum;
 use tidb_types::etc::FieldType;
@@ -290,6 +292,10 @@ pub struct ExplainInfoForEncode {
     pub disk_info: String,
     pub total_memory_consumed: String,
     pub sub_operators: Vec<ExplainInfoForEncode>,
+    /// The id of the plan whose runtime fields (`actRows`, `executeInfo`, `memoryInfo`,
+    /// `diskInfo`) are still to be filled from the runtime stats (not encoded; see
+    /// [`ExplainRendered`]).
+    pub runtime_plan_id: Option<i64>,
 }
 
 /// Write a single `ExplainInfoForEncode` object indented to `depth` levels of 4 spaces,
@@ -372,6 +378,182 @@ pub fn json_to_string(j: Option<&[ExplainInfoForEncode]>) -> Result<String, Erro
     }
     out.push_str("\n]\n");
     Ok(out)
+}
+
+/// Where the runtime columns of one rendered `EXPLAIN ANALYZE` row go: the row, the plan
+/// whose runtime stats fill it, and the column of `actRows` (`execution info` is 3 columns
+/// later, `memory` 5 and `disk` 6, as `prepareOperatorInfo` appends them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RuntimeRowSlot {
+    row: usize,
+    plan_id: i64,
+    act_rows_col: usize,
+}
+
+/// The result of `Explain.RenderResult` before the runtime columns are read: the static
+/// columns are rendered with the session (`PlanCtx`) when the executor is built, the runtime
+/// ones (`getRuntimeInfoStr`) from the statement context once the target plan ran (spec
+/// D12.12 §4.1 "渲染时机": the executor does not hold the session, N2).
+#[derive(Clone, Debug, Default)]
+pub struct ExplainRendered {
+    rows: Vec<Vec<String>>,
+    row_slots: Vec<RuntimeRowSlot>,
+    /// `tidb_json`: the encode trees, serialized (`JSONToString`) by `finish`.
+    json: Option<Option<Vec<ExplainInfoForEncode>>>,
+}
+
+impl ExplainRendered {
+    /// The rows, with the runtime columns read from `sc` (and `runtime_stats_coll`, Go's
+    /// `e.RuntimeStatsColl`, when given) as `getRuntimeInfoStr` reads them.
+    // glue: the getRuntimeInfoStr calls of Explain.prepareOperatorInfo / prepareOperatorInfoForJSONFormat and the JSONToString of Explain.RenderResult, after the target plan ran
+    pub fn finish(
+        mut self,
+        sc: &StatementContext,
+        runtime_stats_coll: Option<&Arc<RuntimeStatsColl>>,
+    ) -> Result<Vec<Vec<String>>, Error> {
+        for slot in &self.row_slots {
+            let (act_rows, analyze_info, memory_info, disk_info) =
+                get_runtime_info_str(sc, slot.plan_id, runtime_stats_coll);
+            let row = &mut self.rows[slot.row];
+            row[slot.act_rows_col] = act_rows;
+            row[slot.act_rows_col + 3] = analyze_info;
+            row[slot.act_rows_col + 5] = memory_info;
+            row[slot.act_rows_col + 6] = disk_info;
+        }
+        if let Some(mut encodes) = self.json.take() {
+            // glue: fills the runtime fields of each JSON node
+            fn fill(
+                node: &mut ExplainInfoForEncode,
+                sc: &StatementContext,
+                coll: Option<&Arc<RuntimeStatsColl>>,
+            ) {
+                if let Some(plan_id) = node.runtime_plan_id {
+                    (
+                        node.act_rows,
+                        node.execute_info,
+                        node.memory_info,
+                        node.disk_info,
+                    ) = get_runtime_info_str(sc, plan_id, coll);
+                }
+                for sub in &mut node.sub_operators {
+                    fill(sub, sc, coll);
+                }
+            }
+            for node in encodes.iter_mut().flatten() {
+                fill(node, sc, runtime_stats_coll);
+            }
+            let str_s = json_to_string(encodes.as_deref())?;
+            self.rows.push(vec![str_s]);
+        }
+        Ok(self.rows)
+    }
+}
+
+/// The boundary stub of the memory debug mode of `EXPLAIN ANALYZE`
+/// (`tidb_memory_debug_mode_min_heap_inuse` and `tidb_memory_debug_mode_alarm_ratio` set).
+// glue: stub of Explain.RenderResult's memory debug mode total, blocked-by:D12.12 (Go's heap statistics and GC have no Rust counterpart)
+pub fn memory_debug_mode_blocked() -> Error {
+    blocked(
+        "D12.12",
+        "EXPLAIN ANALYZE in the memory debug mode (tidb_memory_debug_mode_min_heap_inuse and tidb_memory_debug_mode_alarm_ratio): Go's heap statistics and GC",
+    )
+}
+
+/// The runtime columns of the plan `plan_id`: `actRows`, `execution info`, `memory`, `disk`.
+/// Go passes the plan context and the plan, of which it reads only the statement context and
+/// the plan id.
+// go: getRuntimeInfoStr L1 [M-CTX]
+pub fn get_runtime_info_str(
+    sc: &StatementContext,
+    plan_id: i64,
+    runtime_stats_coll: Option<&Arc<RuntimeStatsColl>>,
+) -> (String, String, String, String) {
+    let runtime_stats_coll = match runtime_stats_coll {
+        Some(coll) => coll,
+        None => match &sc.runtime_stats_coll {
+            Some(coll) => coll,
+            None => return Default::default(),
+        },
+    };
+    let (root_stats, cop_stats, mem_tracker, disk_tracker) =
+        get_runtime_info(sc, plan_id, Some(runtime_stats_coll));
+    let mut act_rows = "0".to_owned();
+    let mut analyze_info = String::new();
+    let mut memory_info = "N/A".to_owned();
+    let mut disk_info = "N/A".to_owned();
+    if let Some(root_stats) = root_stats {
+        act_rows = root_stats.get_act_rows().to_string();
+        analyze_info = root_stats.string();
+    }
+    if let Some(cop_stats) = cop_stats {
+        let mut cop_stats = cop_stats.lock().unwrap_or_else(|e| e.into_inner());
+        if !analyze_info.is_empty() {
+            analyze_info.push_str(", ");
+        }
+        analyze_info.push_str(&cop_stats.string());
+        act_rows = cop_stats.get_act_rows().to_string();
+    }
+    if let Some(mem_tracker) = mem_tracker {
+        memory_info = mem_tracker.format_bytes(mem_tracker.max_consumed());
+    } else if let Some(max) = closed_tracker_max(sc.mem_tracker.as_ref(), plan_id) {
+        memory_info = tidb_memory::tracker::format_bytes(max);
+    }
+    if let Some(disk_tracker) = disk_tracker {
+        disk_info = disk_tracker.format_bytes(disk_tracker.max_consumed());
+    } else if let Some(max) = closed_tracker_max(sc.disk_tracker.as_ref(), plan_id) {
+        disk_info = tidb_memory::tracker::format_bytes(max);
+    }
+    (act_rows, analyze_info, memory_info, disk_info)
+}
+
+/// The max consumed bytes of the tracker labelled `plan_id` that its executor zeroed and
+/// detached from the statement tracker `stmt` at `Close`, where Go leaves it attached and
+/// `getRuntimeInfo` finds it (A1; spec D12.12 §9.2).
+// glue: getRuntimeInfoStr's memory / disk for a tracker detached at Close (A1)
+fn closed_tracker_max(stmt: Option<&Arc<Tracker>>, plan_id: i64) -> Option<i64> {
+    stmt?.closed_child_max_consumed(plan_id as isize)
+}
+
+/// The runtime stats of the plan `plan_id` (Go: the root stats, the cop stats, and the
+/// memory and disk trackers labelled with the plan id). Go's statement trackers are never
+/// nil; a missing one here finds no tracker.
+// go: getRuntimeInfo L1 [M-CTX]
+#[allow(clippy::type_complexity)]
+pub fn get_runtime_info(
+    sc: &StatementContext,
+    plan_id: i64,
+    runtime_stats_coll: Option<&Arc<RuntimeStatsColl>>,
+) -> (
+    Option<Arc<RootRuntimeStats>>,
+    Option<Arc<std::sync::Mutex<CopRuntimeStats>>>,
+    Option<Arc<Tracker>>,
+    Option<Arc<Tracker>>,
+) {
+    let runtime_stats_coll = runtime_stats_coll.or(sc.runtime_stats_coll.as_ref());
+    let explain_id = plan_id;
+    let mut root_stats = None;
+    let mut cop_stats = None;
+    // There maybe some mock information for cop task to let runtimeStatsColl.Exists(p.ExplainID()) is true.
+    // So check copTaskExecDetail first and print the real cop task information if it's not empty.
+    if let Some(coll) = runtime_stats_coll
+        && coll.exists_root_stats(explain_id)
+    {
+        root_stats = Some(coll.get_root_stats(explain_id));
+    }
+    if let Some(coll) = runtime_stats_coll
+        && coll.exists_cop_stats(explain_id)
+    {
+        cop_stats = coll.get_cop_stats(explain_id);
+    }
+    let mem_tracker = sc
+        .mem_tracker
+        .as_ref()
+        .and_then(|t| t.search_tracker_without_lock(explain_id as isize));
+    let disk_tracker = sc
+        .disk_tracker
+        .as_ref()
+        .and_then(|t| t.search_tracker_without_lock(explain_id as isize));
+    (root_stats, cop_stats, mem_tracker, disk_tracker)
 }
 
 /// The plan writes of building the executor of `p` and its children, on a private copy of
@@ -665,19 +847,44 @@ impl Explain {
         apply_build_writes(target_plan, sc, sql_mode, connection_id)
     }
 
-    /// RenderResult renders the explain result as specified format.
+    /// RenderResult renders the explain result as specified format, filling the runtime
+    /// columns (`EXPLAIN ANALYZE`, or a given runtime stats collection) from the statement
+    /// context of `ctx` at once.
     ///
     /// Takes `&self` and returns the rendered rows rather than mutating `self.rows`, keeping
     /// shared plans immutable (N13 / CLAUDE.md rule 9).
-    // go: Explain.RenderResult L2 (returns rows without mutating shared Explain plan; EXPLAIN ANALYZE / hint / binary formats are boundary stubs)
+    // glue: Explain.RenderResult in one step (render_result_deferred, then ExplainRendered::finish)
     pub fn render_result(&self, ctx: &PlanCtx<'_>) -> Result<Vec<Vec<String>>, Error> {
-        if self.analyze {
-            return Err(blocked("D12.12", "EXPLAIN ANALYZE"));
-        }
+        self.render_result_deferred(ctx)?
+            .finish(ctx.vars.stmt_ctx(), self.runtime_stats_coll.as_ref())
+    }
+
+    /// RenderResult renders the explain result as specified format.
+    ///
+    /// The runtime columns are not read here: Go renders after the target plan ran, but the
+    /// executor does not hold the session (N2) that the static columns need, so the executor
+    /// builder renders the static columns before the plan runs and the EXPLAIN executor fills
+    /// the runtime ones afterwards ([`ExplainRendered::finish`], spec D12.12 §4.1 "渲染时机").
+    // go: Explain.RenderResult L2 (runtime columns are filled later by ExplainRendered::finish; true_card_cost cost calibration and the memory debug mode total, hint and binary formats are boundary stubs)
+    pub fn render_result_deferred(&self, ctx: &PlanCtx<'_>) -> Result<ExplainRendered, Error> {
+        let mut out = ExplainRendered::default();
         let Some(target_plan) = &self.target_plan else {
-            return Ok(Vec::new());
+            return Ok(out);
         };
-        let mut rows = self.rows.clone().unwrap_or_default();
+
+        if self.analyze && self.format == ExplainFormatTrueCardCost {
+            // true_card_cost mode is used to calibrate the cost model.
+            // glue: stub of Explain.RenderResult's true_card_cost cost calibration, blocked-by:D10.5 (getPlanCost with the true cardinality and the cost trace warnings; later slice VS-Explain-Misc)
+            return Err(blocked(
+                "D10.5",
+                "EXPLAIN ANALYZE FORMAT='true_card_cost' (recalculating the plan cost with the true cardinality, cost calibration)",
+            ));
+        }
+
+        let memory_debug_mode = self.analyze
+            && ctx.vars.memory_debug_mode_min_heap_in_use != 0
+            && ctx.vars.memory_debug_mode_alarm_ratio > 0;
+        out.rows = self.rows.clone().unwrap_or_default();
         match self.format.to_lowercase().as_str() {
             ExplainFormatROW
             | ExplainFormatBrief
@@ -685,14 +892,17 @@ impl Explain {
             | ExplainFormatTrueCardCost
             | ExplainFormatCostTrace
             | ExplainFormatPlanCache => {
-                if (self.rows.is_none() || self.analyze)
-                    && let Some(flat) = flatten_physical_plan(Some(target_plan), true)
-                {
-                    self.explain_flat_plan_in_row_format(ctx, &flat, &mut rows)?;
+                if self.rows.is_none() || self.analyze {
+                    if let Some(flat) = flatten_physical_plan(Some(target_plan), true) {
+                        self.explain_flat_plan_in_row_format(ctx, &flat, &mut out)?;
+                    }
+                    if memory_debug_mode {
+                        return Err(memory_debug_mode_blocked());
+                    }
                 }
             }
             ExplainFormatDOT => {
-                self.prepare_dot_info(ctx, target_plan.as_ref(), &mut rows);
+                self.prepare_dot_info(ctx, target_plan.as_ref(), &mut out.rows);
             }
             ExplainFormatHint => {
                 return Err(blocked(
@@ -711,8 +921,11 @@ impl Explain {
                     Some(flat) => self.explain_flat_plan_in_json_format(ctx, &flat)?,
                     None => None,
                 };
-                let str_s = json_to_string(encodes.as_deref())?;
-                rows.push(vec![str_s]);
+                if memory_debug_mode && encodes.as_ref().is_some_and(|e| !e.is_empty()) {
+                    return Err(memory_debug_mode_blocked());
+                }
+                // JSONToString runs once the runtime fields are filled (finish).
+                out.json = Some(encodes);
             }
             _ => {
                 return Err(errors::errorf(
@@ -721,7 +934,7 @@ impl Explain {
                 ));
             }
         }
-        Ok(rows)
+        Ok(out)
     }
 
     // go: Explain.explainFlatPlanInRowFormat L1 [M-CTX]
@@ -729,7 +942,7 @@ impl Explain {
         &self,
         ctx: &PlanCtx<'_>,
         flat: &FlatPhysicalPlan,
-        rows: &mut Vec<Vec<String>>,
+        rows: &mut ExplainRendered,
     ) -> Result<(), Error> {
         if flat.main.0.is_empty() || flat.in_explain {
             return Ok(());
@@ -830,7 +1043,7 @@ impl Explain {
         &self,
         ctx: &PlanCtx<'_>,
         flat_op: &FlatOperator,
-        rows: &mut Vec<Vec<String>>,
+        rows: &mut ExplainRendered,
     ) -> Result<(), Error> {
         let task_tp = if flat_op.is_root {
             "root".to_owned()
@@ -858,14 +1071,14 @@ impl Explain {
 
     /// prepareOperatorInfo generates the following information for every plan:
     /// operator id, estimated rows, task type, access object and other operator info.
-    // go: Explain.prepareOperatorInfo L2 (non-ANALYZE only; EXPLAIN ANALYZE runtime stats come with D12.12)
+    // go: Explain.prepareOperatorInfo L2 (the runtime columns of getRuntimeInfoStr are left empty and filled by ExplainRendered::finish)
     fn prepare_operator_info(
         &self,
         ctx: &PlanCtx<'_>,
         p: &dyn PhysicalPlan,
         task_type: &str,
         id: &str,
-        rows: &mut Vec<Vec<String>>,
+        out: &mut ExplainRendered,
     ) -> Result<(), Error> {
         if p.explain_id(Some(ctx.vars.stmt_ctx())) == "_0" {
             return Ok(());
@@ -874,29 +1087,56 @@ impl Explain {
         let (est_rows, est_cost, cost_formula, access_object, operator_info) =
             self.get_operator_info(ctx, p, id)?;
 
-        if self.analyze || self.runtime_stats_coll.is_some() {
-            return Err(blocked("D12.12", "EXPLAIN ANALYZE runtime stats"));
-        }
-
-        let mut row = vec![id.to_owned(), est_rows];
+        // The format as the non-ANALYZE path has compared it (lower case).
         let fmt = self.format.to_lowercase();
-        if fmt == ExplainFormatVerbose
-            || fmt == ExplainFormatTrueCardCost
-            || fmt == ExplainFormatCostTrace
-        {
-            row.push(est_cost);
+        let mut row;
+        if self.analyze || self.runtime_stats_coll.is_some() {
+            row = vec![id.to_owned(), est_rows];
+            if fmt == ExplainFormatVerbose
+                || fmt == ExplainFormatTrueCardCost
+                || fmt == ExplainFormatCostTrace
+            {
+                row.push(est_cost);
+            }
+            if fmt == ExplainFormatTrueCardCost || fmt == ExplainFormatCostTrace {
+                row.push(cost_formula);
+            }
+            // actRows, analyzeInfo, memoryInfo, diskInfo := getRuntimeInfoStr(...): filled
+            // once the target plan ran.
+            out.row_slots.push(RuntimeRowSlot {
+                row: out.rows.len(),
+                plan_id: p.id() as i64,
+                act_rows_col: row.len(),
+            });
+            row.extend([
+                String::new(),
+                task_type.to_owned(),
+                access_object,
+                String::new(),
+                operator_info,
+                String::new(),
+                String::new(),
+            ]);
+        } else {
+            row = vec![id.to_owned(), est_rows];
+            if fmt == ExplainFormatVerbose
+                || fmt == ExplainFormatTrueCardCost
+                || fmt == ExplainFormatCostTrace
+            {
+                row.push(est_cost);
+            }
+            if fmt == ExplainFormatCostTrace {
+                row.push(cost_formula);
+            }
+            row.push(task_type.to_owned());
+            row.push(access_object);
+            row.push(operator_info);
         }
-        if fmt == ExplainFormatCostTrace {
-            row.push(cost_formula);
-        }
-        row.push(task_type.to_owned());
-        row.push(access_object);
-        row.push(operator_info);
-        rows.push(row);
+        out.rows.push(row);
         Ok(())
     }
 
-    // go: Explain.prepareOperatorInfoForJSONFormat L2 (non-ANALYZE only; EXPLAIN ANALYZE runtime stats come with D12.12)
+    // go: Explain.prepareOperatorInfoForJSONFormat L2 (the runtime fields of getRuntimeInfoStr are filled by ExplainRendered::finish)
     fn prepare_operator_info_for_json_format(
         &self,
         ctx: &PlanCtx<'_>,
@@ -910,17 +1150,21 @@ impl Explain {
         }
 
         let (est_rows, _, _, access_object, operator_info) = self.get_operator_info(ctx, p, id)?;
-        if self.analyze || self.runtime_stats_coll.is_some() {
-            return Err(blocked("D12.12", "EXPLAIN ANALYZE runtime stats"));
-        }
-        Ok(Some(ExplainInfoForEncode {
+        let mut json_row = ExplainInfoForEncode {
             id: explain_id.to_owned(),
             est_rows,
             task_type: task_type.to_owned(),
             access_object,
             operator_info,
             ..Default::default()
-        }))
+        };
+
+        if self.analyze || self.runtime_stats_coll.is_some() {
+            // jsonRow.ActRows, jsonRow.ExecuteInfo, jsonRow.MemoryInfo, jsonRow.DiskInfo =
+            // getRuntimeInfoStr(...): filled once the target plan ran.
+            json_row.runtime_plan_id = Some(p.id() as i64);
+        }
+        Ok(Some(json_row))
     }
 
     // go: Explain.getOperatorInfo L1 [M-CTX]
@@ -1251,4 +1495,149 @@ pub fn is_point_get_with_pk_or_unique_key_by_auto_commit(
 // go: IsAutoCommitTxn L1
 pub fn is_auto_commit_txn(vars: &SessionVars) -> bool {
     vars.is_autocommit() && !vars.in_txn()
+}
+
+#[cfg(test)]
+mod runtime_info_tests {
+    use std::sync::Arc;
+
+    use tidb_base::kv::TiKV;
+    use tidb_execdetails::clientgo::TimeDetail;
+    use tidb_execdetails::execdetails::{RURuntimeStats, RuntimeStatsColl};
+    use tidb_memory::tracker::new_tracker;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+    use tipb::ExecutorExecutionSummary;
+
+    use super::get_runtime_info_str;
+
+    fn summary(rows: u64) -> ExecutorExecutionSummary {
+        let mut s = ExecutorExecutionSummary::default();
+        s.set_time_processed_ns(2_000_000);
+        s.set_num_produced_rows(rows);
+        s.set_num_iterations(3);
+        s
+    }
+
+    /// Go `getRuntimeInfoStr`: no collection at all; no stats of the plan; root stats only;
+    /// cop stats only; both (the cop rows win); and the memory / disk trackers labelled with
+    /// the plan id (found or `N/A`).
+    #[test]
+    fn runtime_info_str_of_each_combination() {
+        let mut sc = new_stmt_ctx();
+        // No collection: all empty (Go returns the zero values).
+        assert_eq!(
+            get_runtime_info_str(&sc, 1, None),
+            (String::new(), String::new(), String::new(), String::new())
+        );
+
+        let coll = RuntimeStatsColl::new(None);
+        sc.runtime_stats_coll = Some(Arc::clone(&coll));
+        let na = |s: &str| {
+            (
+                s.to_owned(),
+                String::new(),
+                "N/A".to_owned(),
+                "N/A".to_owned(),
+            )
+        };
+        // No stats of the plan.
+        assert_eq!(get_runtime_info_str(&sc, 1, None), na("0"));
+
+        // Root stats only.
+        coll.get_basic_runtime_stats(2).record(1_500_000, 5);
+        coll.register_stats(
+            2,
+            Box::new(RURuntimeStats {
+                ru_details: Some(Default::default()),
+            }),
+        );
+        assert_eq!(
+            get_runtime_info_str(&sc, 2, None),
+            (
+                "5".to_owned(),
+                "time:1.5ms, loops:1, RU:0.00".to_owned(),
+                "N/A".to_owned(),
+                "N/A".to_owned()
+            )
+        );
+
+        // Cop stats only.
+        coll.record_one_cop_task(3, TiKV, &summary(7));
+        let cop_str = coll.get_cop_stats(3).unwrap().lock().unwrap().string();
+        assert_eq!(
+            get_runtime_info_str(&sc, 3, None),
+            (
+                "7".to_owned(),
+                cop_str.clone(),
+                "N/A".to_owned(),
+                "N/A".to_owned()
+            )
+        );
+        assert!(
+            cop_str.starts_with("tikv_task:{time:2ms, loops:3}"),
+            "{cop_str}"
+        );
+
+        // Both: ", " joins them and the cop rows are actRows.
+        coll.get_basic_runtime_stats(3).record(1_000, 1);
+        coll.record_cop_stats(3, TiKV, None, TimeDetail::default(), None);
+        let cop_str = coll.get_cop_stats(3).unwrap().lock().unwrap().string();
+        let (act_rows, info, _, _) = get_runtime_info_str(&sc, 3, None);
+        assert_eq!(act_rows, "7");
+        assert_eq!(info, format!("time:1µs, loops:1, {cop_str}"));
+
+        // An explicit collection (Go's e.RuntimeStatsColl) wins over the statement's.
+        let other = RuntimeStatsColl::new(None);
+        assert_eq!(get_runtime_info_str(&sc, 2, Some(&other)), na("0"));
+
+        // Trackers labelled with the plan id.
+        let mem = new_tracker(-1, -1);
+        let disk = new_tracker(-1, -1);
+        let child = new_tracker(2, -1);
+        child.attach_to(&mem).unwrap();
+        child.consume(2048).unwrap();
+        let disk_child = new_tracker(2, -1);
+        disk_child.attach_to(&disk).unwrap();
+        sc.mem_tracker = Some(mem);
+        sc.disk_tracker = Some(disk);
+        let (_, _, memory, disk) = get_runtime_info_str(&sc, 2, None);
+        assert_eq!((memory.as_str(), disk.as_str()), ("2 KB", "0 Bytes"));
+        let (_, _, memory, disk) = get_runtime_info_str(&sc, 3, None);
+        assert_eq!((memory.as_str(), disk.as_str()), ("N/A", "N/A"));
+    }
+
+    /// The memory / disk of a tracker its executor detached at `Close` (spec D12.12 §9.2 item
+    /// 11): the first closed one with the plan id; a live tracker with the plan id comes first,
+    /// as Go's `SearchTrackerWithoutLock` reads the statement tracker's children.
+    #[test]
+    fn runtime_info_str_of_trackers_detached_at_close() {
+        use tidb_memory::tracker::{LabelForSQLText, Tracker};
+
+        let mut sc = new_stmt_ctx();
+        sc.runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+        let mem = new_tracker(LabelForSQLText, -1);
+        let disk = new_tracker(LabelForSQLText, -1);
+        sc.mem_tracker = Some(Arc::clone(&mem));
+        sc.disk_tracker = Some(Arc::clone(&disk));
+        let close = |parent: &Arc<Tracker>, label: isize, bytes: i64| {
+            let t = new_tracker(label, -1);
+            t.attach_to(parent).unwrap();
+            t.consume(bytes).unwrap();
+            Tracker::zero_and_detach_keeping_max(&t).unwrap();
+        };
+        close(&mem, 4, 2048);
+        close(&mem, 4, 4096);
+        close(&disk, 4, 0);
+        let (_, _, memory, disk_info) = get_runtime_info_str(&sc, 4, None);
+        assert_eq!((memory.as_str(), disk_info.as_str()), ("2 KB", "0 Bytes"));
+        // A live tracker with the label is found before the closed record.
+        let live = new_tracker(4, -1);
+        live.attach_to(&mem).unwrap();
+        live.consume(100).unwrap();
+        let (_, _, memory, _) = get_runtime_info_str(&sc, 4, None);
+        assert_eq!(memory, "100 Bytes");
+        // Another plan id: nothing.
+        let (_, _, memory, disk_info) = get_runtime_info_str(&sc, 5, None);
+        assert_eq!((memory.as_str(), disk_info.as_str()), ("N/A", "N/A"));
+    }
 }

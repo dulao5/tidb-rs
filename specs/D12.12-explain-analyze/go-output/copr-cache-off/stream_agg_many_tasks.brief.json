@@ -1,0 +1,245 @@
+{
+ "sql": "select /*+ STREAM_AGG() */ count(*) from tpch.lineitem",
+ "format": "brief",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "StreamAgg",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:256.4ms, loops:2, RU:3718.82",
+    "funcs:count(Column#18)->Column#17",
+    "388 Bytes",
+    "N/A"
+   ],
+   [
+    "└─TableReader",
+    "1.00",
+    "12",
+    "root",
+    "",
+    "time:256.4ms, loops:2, cop_task: {num: 12, max: 256.2ms, min: 71.6ms, avg: 125ms, p95: 256.2ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.25s, tot_wait: 246ms, copr_cache: disabled, build_task_duration: 8.17µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:1.5s}}",
+    "data:StreamAgg",
+    "394 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─StreamAgg",
+    "1.00",
+    "12",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:256ms, min:71ms, avg: 124.2ms, p80:143ms, p95:256ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 216043740, total_keys: 6001227, get_snapshot_time: 197.4µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.25s, total_suspend_time: 242.6ms, total_wait_time: 246ms, total_kv_read_wall_time: 1.49s, tikv_wall_time: 1.5s}",
+    "funcs:count(1)->Column#18",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:256ms, min:71ms, avg: 124ms, p80:143ms, p95:256ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "StreamAgg",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:231.6ms, loops:2, RU:3699.13",
+    "funcs:count(Column#18)->Column#17",
+    "388 Bytes",
+    "N/A"
+   ],
+   [
+    "└─TableReader",
+    "1.00",
+    "12",
+    "root",
+    "",
+    "time:231.6ms, loops:2, cop_task: {num: 12, max: 231.3ms, min: 75.1ms, avg: 120ms, p95: 231.3ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.19s, tot_wait: 243.5ms, copr_cache: disabled, build_task_duration: 31.1µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:1.44s}}",
+    "data:StreamAgg",
+    "395 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─StreamAgg",
+    "1.00",
+    "12",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:230ms, min:74ms, avg: 119ms, p80:143ms, p95:230ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 216043740, total_keys: 6001227, get_snapshot_time: 350.6µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.19s, total_suspend_time: 239.9ms, total_wait_time: 243.5ms, total_kv_read_wall_time: 1.43s, tikv_wall_time: 1.43s}",
+    "funcs:count(1)->Column#18",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:230ms, min:74ms, avg: 118.8ms, p80:142ms, p95:230ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "StreamAgg",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:221.4ms, loops:2, RU:3698.77",
+    "funcs:count(Column#18)->Column#17",
+    "388 Bytes",
+    "N/A"
+   ],
+   [
+    "└─TableReader",
+    "1.00",
+    "12",
+    "root",
+    "",
+    "time:221.4ms, loops:2, cop_task: {num: 12, max: 221.1ms, min: 69.2ms, avg: 119.7ms, p95: 221.1ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.19s, tot_wait: 239.1ms, copr_cache: disabled, build_task_duration: 28.4µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:1.44s}}",
+    "data:StreamAgg",
+    "394 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─StreamAgg",
+    "1.00",
+    "12",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:220ms, min:69ms, avg: 119.1ms, p80:142ms, p95:220ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 216043740, total_keys: 6001227, get_snapshot_time: 467.2µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.19s, total_suspend_time: 235.5ms, total_wait_time: 239.1ms, total_kv_read_wall_time: 1.43s, tikv_wall_time: 1.43s}",
+    "funcs:count(1)->Column#18",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:220ms, min:69ms, avg: 119.1ms, p80:142ms, p95:220ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

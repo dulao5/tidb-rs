@@ -399,7 +399,7 @@ impl ExecutorBuilder {
             }
             PhysicalKind::Explain => {
                 if let Some(v) = v.as_any().downcast_ref::<Explain>() {
-                    return self.build_explain(sctx, v);
+                    return self.build_explain(sctx, v).await;
                 }
             }
             PhysicalKind::MemTable => {
@@ -530,25 +530,51 @@ impl ExecutorBuilder {
     }
 
     /// buildExplain builds an explain executor.
-    // go: executorBuilder.buildExplain L2 (non-ANALYZE only; of building the target plan only its plan writes are made, on a private copy; renders Explain rows up front via Explain.RenderResult so ExplainExec does not hold SessionContext or mutate shared plans)
-    fn build_explain(
+    // go: executorBuilder.buildExplain L2 (without ANALYZE the target plan is not built: of building it only its plan writes are made, on a private copy; the static columns are rendered here because ExplainExec does not hold the session, a rendering boundary stub is returned before execution; the memory debug mode is a boundary stub)
+    async fn build_explain(
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &Explain,
     ) -> Option<Box<dyn Executor>> {
+        // The collection is created before anything takes a handle of the statement context
+        // (the base executor's stats keep one): it is written in place, unshared (N2). Go
+        // creates the EXPLAIN executor first; its id is 0, so it takes no runtime stats.
+        if v.analyze {
+            let vars = sctx.get_session_vars_mut();
+            if vars.memory_debug_mode_min_heap_in_use != 0
+                && vars.memory_debug_mode_alarm_ratio != 0
+            {
+                // executeAnalyzeExec runs the memory debug mode handler (heap profiles, GC).
+                self.err = Some(tidb_planner::core::common_plans::memory_debug_mode_blocked());
+                return None;
+            }
+            if vars.stmt_ctx().runtime_stats_coll.is_none() {
+                vars.stmt_ctx_mut().runtime_stats_coll =
+                    Some(tidb_execdetails::execdetails::RuntimeStatsColl::new(None));
+            }
+        }
         let killer = sctx.sql_killer();
-        let parts = sctx.get_plan_ctx();
-        let vars = sctx.get_session_vars_mut();
         let base = new_base_executor(
-            vars,
+            sctx.get_session_vars(),
             &killer,
             Some(v.schema().clone()),
             v.id() as isize,
             Vec::new(),
         );
-        // Go builds the target plan's executor here ("to get partition pruning"); building
-        // writes into the plan, which the rendered rows show. The planner makes those writes
-        // on a private copy of the target plan (the executor never writes a plan).
+        // Needs to build the target plan, even if not executing it to get partition pruning.
+        // Without ANALYZE only the plan writes of that building are made, on a private copy of
+        // the target plan (the executor never writes a plan); the rendered rows show them.
+        let mut analyze_exec = None;
+        if v.analyze
+            && let Some(target_plan) = &v.target_plan
+        {
+            analyze_exec = Box::pin(self.build(sctx, Some(target_plan))).await;
+            if self.err.is_some() {
+                return None;
+            }
+        }
+        let parts = sctx.get_plan_ctx();
+        let vars = sctx.get_session_vars_mut();
         let mut v = v.clone();
         if let Err(err) = v.apply_target_build_writes(
             vars.stmt_ctx(),
@@ -559,12 +585,17 @@ impl ExecutorBuilder {
             return None;
         }
         let plan_ctx = parts.plan_ctx(vars);
-        let rendered = v.render_result(&plan_ctx);
-        if v.analyze {
+        let rendered = v.render_result_deferred(&plan_ctx);
+        // Go returns a rendering error from Next, after the target plan ran. A boundary stub
+        // (`blocked`) is returned here instead, before any executor opens, so the statement
+        // can still fall back (a `Blocked` after an executor opened is a bug, adapter).
+        if let Err(err) = &rendered
+            && tidb_base::blocked::blocked_by(err).is_some()
+        {
             self.err = rendered.err();
             return None;
         }
-        Some(Box::new(ExplainExec::new(base, v, None, rendered)))
+        Some(Box::new(ExplainExec::new(base, v, analyze_exec, rendered)))
     }
 
     // go: executorBuilder.buildLimit L1 [M-INT]

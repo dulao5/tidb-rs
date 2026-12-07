@@ -1,0 +1,34 @@
+{
+ "sql": "select k from explain_analyze.sbtest1 where k between 100 and 200",
+ "format": "tidb_json",
+ "columns": [
+  {
+   "name": "TiDB_JSON",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "[\n    {\n        \"id\": \"IndexReader_6\",\n        \"estRows\": \"99.72\",\n        \"actRows\": \"101\",\n        \"taskType\": \"root\",\n        \"executeInfo\": \"time:179.1µs, loops:2, RU:0.56, cop_task: {num: 1, max: 174.7µs, proc_keys: 101, tot_proc: 39.5µs, tot_wait: 13.9µs, copr_cache: disabled, build_task_duration: 625ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:173µs}}\",\n        \"operatorInfo\": \"index:IndexRangeScan_5\",\n        \"memoryInfo\": \"1.07 KB\",\n        \"diskInfo\": \"N/A\",\n        \"subOperators\": [\n            {\n                \"id\": \"IndexRangeScan_5\",\n                \"estRows\": \"99.72\",\n                \"actRows\": \"101\",\n                \"taskType\": \"cop[tikv]\",\n                \"accessObject\": \"table:sbtest1, index:k_1(k)\",\n                \"executeInfo\": \"tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 101, total_process_keys_size: 4646, total_keys: 102, get_snapshot_time: 6.71µs, rocksdb: {delete_skipped_count: 101, key_skipped_count: 202, block: {cache_hit_count: 5}}}, time_detail: {total_process_time: 39.5µs, total_wait_time: 13.9µs, tikv_wall_time: 76.5µs}\",\n                \"operatorInfo\": \"range:[100,200], keep order:false\",\n                \"memoryInfo\": \"N/A\",\n                \"diskInfo\": \"N/A\"\n            }\n        ]\n    }\n]\n"
+   ]
+  ],
+  [
+   [
+    "[\n    {\n        \"id\": \"IndexReader_6\",\n        \"estRows\": \"99.72\",\n        \"actRows\": \"101\",\n        \"taskType\": \"root\",\n        \"executeInfo\": \"time:187.5µs, loops:2, RU:0.56, cop_task: {num: 1, max: 181µs, proc_keys: 101, tot_proc: 39.9µs, tot_wait: 13.1µs, copr_cache: disabled, build_task_duration: 666ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:177.9µs}}\",\n        \"operatorInfo\": \"index:IndexRangeScan_5\",\n        \"memoryInfo\": \"1.07 KB\",\n        \"diskInfo\": \"N/A\",\n        \"subOperators\": [\n            {\n                \"id\": \"IndexRangeScan_5\",\n                \"estRows\": \"99.72\",\n                \"actRows\": \"101\",\n                \"taskType\": \"cop[tikv]\",\n                \"accessObject\": \"table:sbtest1, index:k_1(k)\",\n                \"executeInfo\": \"tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 101, total_process_keys_size: 4646, total_keys: 102, get_snapshot_time: 5.38µs, rocksdb: {delete_skipped_count: 101, key_skipped_count: 202, block: {cache_hit_count: 5}}}, time_detail: {total_process_time: 39.9µs, total_wait_time: 13.1µs, tikv_wall_time: 77.1µs}\",\n                \"operatorInfo\": \"range:[100,200], keep order:false\",\n                \"memoryInfo\": \"N/A\",\n                \"diskInfo\": \"N/A\"\n            }\n        ]\n    }\n]\n"
+   ]
+  ],
+  [
+   [
+    "[\n    {\n        \"id\": \"IndexReader_6\",\n        \"estRows\": \"99.72\",\n        \"actRows\": \"101\",\n        \"taskType\": \"root\",\n        \"executeInfo\": \"time:168.6µs, loops:2, RU:0.56, cop_task: {num: 1, max: 164.8µs, proc_keys: 101, tot_proc: 38.5µs, tot_wait: 15.9µs, copr_cache: disabled, build_task_duration: 1µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:162.5µs}}\",\n        \"operatorInfo\": \"index:IndexRangeScan_5\",\n        \"memoryInfo\": \"1.07 KB\",\n        \"diskInfo\": \"N/A\",\n        \"subOperators\": [\n            {\n                \"id\": \"IndexRangeScan_5\",\n                \"estRows\": \"99.72\",\n                \"actRows\": \"101\",\n                \"taskType\": \"cop[tikv]\",\n                \"accessObject\": \"table:sbtest1, index:k_1(k)\",\n                \"executeInfo\": \"tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 101, total_process_keys_size: 4646, total_keys: 102, get_snapshot_time: 8.38µs, rocksdb: {delete_skipped_count: 101, key_skipped_count: 202, block: {cache_hit_count: 5}}}, time_detail: {total_process_time: 38.5µs, total_wait_time: 15.9µs, tikv_wall_time: 75.3µs}\",\n                \"operatorInfo\": \"range:[100,200], keep order:false\",\n                \"memoryInfo\": \"N/A\",\n                \"diskInfo\": \"N/A\"\n            }\n        ]\n    }\n]\n"
+   ]
+  ]
+ ]
+}

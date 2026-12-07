@@ -1,0 +1,245 @@
+{
+ "sql": "select l_orderkey, l_linenumber, l_extendedprice from tpch.lineitem order by l_extendedprice desc, l_orderkey, l_linenumber limit 5",
+ "format": "brief",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "TopN",
+    "5.00",
+    "5",
+    "root",
+    "",
+    "time:1.04ms, loops:2, RU:5.70",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "736 Bytes",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "5.00",
+    "60",
+    "root",
+    "",
+    "time:860.1µs, loops:3, cop_task: {num: 12, max: 962.9µs, min: 686.9µs, avg: 793.9µs, p95: 962.9µs, tot_proc: 7.67µs, tot_wait: 3.04ms, copr_cache_hit_ratio: 1.00, build_task_duration: 11.3µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:9.46ms}}",
+    "data:TopN",
+    "3.65 KB",
+    "N/A"
+   ],
+   [
+    "  └─TopN",
+    "5.00",
+    "60",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:329ms, min:108ms, avg: 169ms, p80:206ms, p95:329ms, iters:5866, tasks:12}, scan_detail: {get_snapshot_time: 1.08ms, rocksdb: {block: {}}}, time_detail: {total_process_time: 7.67µs, total_wait_time: 3.04ms, tikv_wall_time: 5.04ms}",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:284ms, min:99ms, avg: 148.6ms, p80:172ms, p95:284ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "TopN",
+    "5.00",
+    "5",
+    "root",
+    "",
+    "time:888.1µs, loops:2, RU:5.70",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "736 Bytes",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "5.00",
+    "60",
+    "root",
+    "",
+    "time:843.6µs, loops:3, cop_task: {num: 12, max: 750.3µs, min: 598.4µs, avg: 676.8µs, p95: 750.3µs, tot_proc: 6.83µs, tot_wait: 1.64ms, copr_cache_hit_ratio: 1.00, build_task_duration: 8.79µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:8ms}}",
+    "data:TopN",
+    "2.57 KB",
+    "N/A"
+   ],
+   [
+    "  └─TopN",
+    "5.00",
+    "60",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:329ms, min:108ms, avg: 169ms, p80:206ms, p95:329ms, iters:5866, tasks:12}, scan_detail: {get_snapshot_time: 278.4µs, rocksdb: {block: {}}}, time_detail: {total_process_time: 6.83µs, total_wait_time: 1.64ms, tikv_wall_time: 3.86ms}",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:284ms, min:99ms, avg: 148.6ms, p80:172ms, p95:284ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "TopN",
+    "5.00",
+    "5",
+    "root",
+    "",
+    "time:928.1µs, loops:2, RU:5.70",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "736 Bytes",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "5.00",
+    "60",
+    "root",
+    "",
+    "time:895.6µs, loops:3, cop_task: {num: 12, max: 641µs, min: 397.4µs, avg: 511.9µs, p95: 641µs, tot_proc: 7.58µs, tot_wait: 957.8µs, copr_cache_hit_ratio: 1.00, build_task_duration: 7.21µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:6.09ms}}",
+    "data:TopN",
+    "1.09 KB",
+    "N/A"
+   ],
+   [
+    "  └─TopN",
+    "5.00",
+    "60",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:329ms, min:108ms, avg: 169ms, p80:206ms, p95:329ms, iters:5866, tasks:12}, scan_detail: {get_snapshot_time: 349.7µs, rocksdb: {block: {}}}, time_detail: {total_process_time: 7.58µs, total_wait_time: 957.8µs, tikv_wall_time: 1.94ms}",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:284ms, min:99ms, avg: 148.6ms, p80:172ms, p95:284ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

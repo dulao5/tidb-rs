@@ -1,0 +1,340 @@
+{
+ "sql": "select /*+ INL_HASH_JOIN(l) */ o_orderkey, l_linenumber from tpch.orders o join tpch.lineitem l on o_orderkey = l_orderkey where o_orderdate = '1995-01-01'",
+ "format": "verbose",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estCost",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "IndexHashJoin_18",
+    "2498.88",
+    "37244493.68",
+    "2476",
+    "root",
+    "",
+    "time:283.5ms, loops:4, RU:3595.59, inner:{total:4.08ms, concurrency:5, task:1, construct:249.8µs, fetch:3.1ms, build:98.1µs, join:713.3µs}",
+    "inner join, inner:TableReader_13, outer key:tpch.orders.o_orderkey, inner key:tpch.lineitem.l_orderkey, equal cond:eq(tpch.orders.o_orderkey, tpch.lineitem.l_orderkey)",
+    "139.6 KB",
+    "N/A"
+   ],
+   [
+    "├─TableReader_34(Build)",
+    "619.44",
+    "36926377.50",
+    "611",
+    "root",
+    "",
+    "time:279.4ms, loops:3, cop_task: {num: 4, max: 145.3ms, min: 56.4ms, avg: 86.8ms, p95: 145.3ms, max_proc_keys: 621536, p95_proc_keys: 621536, tot_proc: 345.2ms, tot_wait: 503.6µs, copr_cache: disabled, build_task_duration: 3.63µs, max_distsql_concurrency: 2}, rpc_info:{Cop:{num_rpc:4, total_time:347ms}}",
+    "data:Selection_33",
+    "12.7 KB",
+    "N/A"
+   ],
+   [
+    "│ └─Selection_33",
+    "619.44",
+    "553817167.61",
+    "611",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:145ms, min:56ms, avg: 86.3ms, p80:145ms, p95:145ms, iters:1481, tasks:4}, scan_detail: {total_process_keys: 1500000, total_process_keys_size: 227213890, total_keys: 1500004, get_snapshot_time: 158.3µs, rocksdb: {key_skipped_count: 1500000, block: {cache_hit_count: 7584}}}, time_detail: {total_process_time: 345.2ms, total_suspend_time: 255.7µs, total_wait_time: 503.6µs, total_kv_read_wall_time: 333ms, tikv_wall_time: 346.1ms}",
+    "eq(tpch.orders.o_orderdate, 1995-01-01 00:00:00.000000)",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "│   └─TableFullScan_32",
+    "1500000.00",
+    "478967167.61",
+    "1500000",
+    "cop[tikv]",
+    "table:o",
+    "tikv_task:{proc max:139ms, min:55ms, avg: 83.3ms, p80:139ms, p95:139ms, iters:1481, tasks:4}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "└─TableReader_13(Probe)",
+    "619.44",
+    "26.43",
+    "2476",
+    "root",
+    "",
+    "time:2.47ms, loops:4, cop_task: {num: 15, max: 1.65ms, min: 306.3µs, avg: 1.05ms, p95: 1.65ms, max_proc_keys: 224, p95_proc_keys: 224, tot_proc: 9.39ms, tot_wait: 1.65ms, copr_cache: disabled, build_task_duration: 99.2µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:15, total_time:15.1ms}}",
+    "data:TableRangeScan_12",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableRangeScan_12",
+    "619.44",
+    "333.12",
+    "2476",
+    "cop[tikv]",
+    "table:l",
+    "tikv_task:{proc max:1ms, min:0s, avg: 333.3µs, p80:1ms, p95:1ms, iters:42, tasks:15}, scan_detail: {total_process_keys: 2476, total_process_keys_size: 89136, total_keys: 3090, get_snapshot_time: 147.8µs, rocksdb: {key_skipped_count: 2476, block: {cache_hit_count: 2471}}}, time_detail: {total_process_time: 9.39ms, total_suspend_time: 2.08µs, total_wait_time: 1.65ms, total_kv_read_wall_time: 5ms, tikv_wall_time: 11.9ms}",
+    "range: decided by [eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "IndexHashJoin_18",
+    "2498.88",
+    "37244493.68",
+    "2476",
+    "root",
+    "",
+    "time:289ms, loops:4, RU:3598.43, inner:{total:2.68ms, concurrency:5, task:1, construct:94.2µs, fetch:2.32ms, build:50.6µs, join:259.4µs}",
+    "inner join, inner:TableReader_13, outer key:tpch.orders.o_orderkey, inner key:tpch.lineitem.l_orderkey, equal cond:eq(tpch.orders.o_orderkey, tpch.lineitem.l_orderkey)",
+    "139.6 KB",
+    "N/A"
+   ],
+   [
+    "├─TableReader_34(Build)",
+    "619.44",
+    "36926377.50",
+    "611",
+    "root",
+    "",
+    "time:286.2ms, loops:3, cop_task: {num: 4, max: 151.4ms, min: 55.3ms, avg: 89.1ms, p95: 151.4ms, max_proc_keys: 621536, p95_proc_keys: 621536, tot_proc: 353.4ms, tot_wait: 523.4µs, copr_cache: disabled, build_task_duration: 9.83µs, max_distsql_concurrency: 2}, rpc_info:{Cop:{num_rpc:4, total_time:356.2ms}}",
+    "data:Selection_33",
+    "12.7 KB",
+    "N/A"
+   ],
+   [
+    "│ └─Selection_33",
+    "619.44",
+    "553817167.61",
+    "611",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:149ms, min:55ms, avg: 88.3ms, p80:149ms, p95:149ms, iters:1481, tasks:4}, scan_detail: {total_process_keys: 1500000, total_process_keys_size: 227213890, total_keys: 1500004, get_snapshot_time: 170.3µs, rocksdb: {key_skipped_count: 1500000, block: {cache_hit_count: 7584}}}, time_detail: {total_process_time: 353.4ms, total_suspend_time: 271.5µs, total_wait_time: 523.4µs, total_kv_read_wall_time: 335ms, tikv_wall_time: 354.3ms}",
+    "eq(tpch.orders.o_orderdate, 1995-01-01 00:00:00.000000)",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "│   └─TableFullScan_32",
+    "1500000.00",
+    "478967167.61",
+    "1500000",
+    "cop[tikv]",
+    "table:o",
+    "tikv_task:{proc max:139ms, min:52ms, avg: 83.8ms, p80:139ms, p95:139ms, iters:1481, tasks:4}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "└─TableReader_13(Probe)",
+    "619.44",
+    "26.43",
+    "2476",
+    "root",
+    "",
+    "time:2.06ms, loops:4, cop_task: {num: 15, max: 1.54ms, min: 265.9µs, avg: 1.08ms, p95: 1.54ms, max_proc_keys: 224, p95_proc_keys: 224, tot_proc: 9.7ms, tot_wait: 1.93ms, copr_cache: disabled, build_task_duration: 34.8µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:15, total_time:16ms}}",
+    "data:TableRangeScan_12",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableRangeScan_12",
+    "619.44",
+    "333.12",
+    "2476",
+    "cop[tikv]",
+    "table:l",
+    "tikv_task:{proc max:1ms, min:0s, avg: 533.3µs, p80:1ms, p95:1ms, iters:42, tasks:15}, scan_detail: {total_process_keys: 2476, total_process_keys_size: 89136, total_keys: 3090, get_snapshot_time: 246.4µs, rocksdb: {key_skipped_count: 2476, block: {cache_hit_count: 2471}}}, time_detail: {total_process_time: 9.7ms, total_suspend_time: 10.9µs, total_wait_time: 1.93ms, total_kv_read_wall_time: 8ms, tikv_wall_time: 12.7ms}",
+    "range: decided by [eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "IndexHashJoin_18",
+    "2498.88",
+    "37244493.68",
+    "2476",
+    "root",
+    "",
+    "time:281.9ms, loops:4, RU:3594.08, inner:{total:5.25ms, concurrency:5, task:1, construct:96.1µs, fetch:4.42ms, build:65.8µs, join:727µs}",
+    "inner join, inner:TableReader_13, outer key:tpch.orders.o_orderkey, inner key:tpch.lineitem.l_orderkey, equal cond:eq(tpch.orders.o_orderkey, tpch.lineitem.l_orderkey)",
+    "139.6 KB",
+    "N/A"
+   ],
+   [
+    "├─TableReader_34(Build)",
+    "619.44",
+    "36926377.50",
+    "611",
+    "root",
+    "",
+    "time:276.6ms, loops:3, cop_task: {num: 4, max: 141.5ms, min: 56.7ms, avg: 86.1ms, p95: 141.5ms, max_proc_keys: 621536, p95_proc_keys: 621536, tot_proc: 343ms, tot_wait: 395.4µs, copr_cache: disabled, build_task_duration: 3.75µs, max_distsql_concurrency: 2}, rpc_info:{Cop:{num_rpc:4, total_time:344.5ms}}",
+    "data:Selection_33",
+    "12.7 KB",
+    "N/A"
+   ],
+   [
+    "│ └─Selection_33",
+    "619.44",
+    "553817167.61",
+    "611",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:141ms, min:56ms, avg: 85.8ms, p80:141ms, p95:141ms, iters:1481, tasks:4}, scan_detail: {total_process_keys: 1500000, total_process_keys_size: 227213890, total_keys: 1500004, get_snapshot_time: 161.5µs, rocksdb: {key_skipped_count: 1500000, block: {cache_hit_count: 7584}}}, time_detail: {total_process_time: 343ms, total_suspend_time: 174.3µs, total_wait_time: 395.4µs, total_kv_read_wall_time: 318ms, tikv_wall_time: 343.8ms}",
+    "eq(tpch.orders.o_orderdate, 1995-01-01 00:00:00.000000)",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "│   └─TableFullScan_32",
+    "1500000.00",
+    "478967167.61",
+    "1500000",
+    "cop[tikv]",
+    "table:o",
+    "tikv_task:{proc max:130ms, min:54ms, avg: 79.5ms, p80:130ms, p95:130ms, iters:1481, tasks:4}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "└─TableReader_13(Probe)",
+    "619.44",
+    "26.43",
+    "2476",
+    "root",
+    "",
+    "time:4.1ms, loops:4, cop_task: {num: 15, max: 2.78ms, min: 586.7µs, avg: 1.72ms, p95: 2.78ms, max_proc_keys: 224, p95_proc_keys: 224, tot_proc: 7.02ms, tot_wait: 375µs, copr_cache: disabled, build_task_duration: 40µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:15, total_time:25.7ms}}",
+    "data:TableRangeScan_12",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableRangeScan_12",
+    "619.44",
+    "333.12",
+    "2476",
+    "cop[tikv]",
+    "table:l",
+    "tikv_task:{proc max:1ms, min:0s, avg: 666.7µs, p80:1ms, p95:1ms, iters:42, tasks:15}, scan_detail: {total_process_keys: 2476, total_process_keys_size: 89136, total_keys: 3090, get_snapshot_time: 164.8µs, rocksdb: {key_skipped_count: 2476, block: {cache_hit_count: 2471}}}, time_detail: {total_process_time: 7.02ms, total_wait_time: 375µs, total_kv_read_wall_time: 10ms, tikv_wall_time: 8.16ms}",
+    "range: decided by [eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

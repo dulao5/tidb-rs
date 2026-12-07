@@ -1,0 +1,268 @@
+{
+ "sql": "select * from tpch.orders limit 10",
+ "format": "verbose",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estCost",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "Limit_7",
+    "10.00",
+    "820.07",
+    "10",
+    "root",
+    "",
+    "time:233µs, loops:2, RU:0.51",
+    "offset:0, count:10",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "└─TableReader_11",
+    "10.00",
+    "820.07",
+    "10",
+    "root",
+    "",
+    "time:232.4µs, loops:1, cop_task: {num: 1, max: 228.3µs, proc_keys: 10, tot_proc: 32µs, tot_wait: 38.8µs, copr_cache: disabled, build_task_duration: 958ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:226µs}}",
+    "data:Limit_10",
+    "2.11 KB",
+    "N/A"
+   ],
+   [
+    "  └─Limit_10",
+    "10.00",
+    "3193.11",
+    "10",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 10, total_process_keys_size: 1546, total_keys: 11, get_snapshot_time: 20.4µs, rocksdb: {key_skipped_count: 10, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 32µs, total_wait_time: 38.8µs, tikv_wall_time: 123.8µs}",
+    "offset:0, count:10",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_9",
+    "10.00",
+    "3193.11",
+    "10",
+    "cop[tikv]",
+    "table:orders",
+    "tikv_task:{time:0s, loops:1}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Limit_7",
+    "10.00",
+    "820.07",
+    "10",
+    "root",
+    "",
+    "time:181.8µs, loops:2, RU:0.50",
+    "offset:0, count:10",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "└─TableReader_11",
+    "10.00",
+    "820.07",
+    "10",
+    "root",
+    "",
+    "time:181.1µs, loops:1, cop_task: {num: 1, max: 175.5µs, proc_keys: 10, tot_proc: 18.4µs, tot_wait: 17.3µs, copr_cache: disabled, build_task_duration: 916ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:173µs}}",
+    "data:Limit_10",
+    "2.10 KB",
+    "N/A"
+   ],
+   [
+    "  └─Limit_10",
+    "10.00",
+    "3193.11",
+    "10",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 10, total_process_keys_size: 1546, total_keys: 11, get_snapshot_time: 6.21µs, rocksdb: {key_skipped_count: 10, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 18.4µs, total_wait_time: 17.3µs, tikv_wall_time: 62.8µs}",
+    "offset:0, count:10",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_9",
+    "10.00",
+    "3193.11",
+    "10",
+    "cop[tikv]",
+    "table:orders",
+    "tikv_task:{time:0s, loops:1}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Limit_7",
+    "10.00",
+    "820.07",
+    "10",
+    "root",
+    "",
+    "time:166.8µs, loops:2, RU:0.50",
+    "offset:0, count:10",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "└─TableReader_11",
+    "10.00",
+    "820.07",
+    "10",
+    "root",
+    "",
+    "time:166µs, loops:1, cop_task: {num: 1, max: 161.4µs, proc_keys: 10, tot_proc: 17.2µs, tot_wait: 15µs, copr_cache: disabled, build_task_duration: 1.25µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:159µs}}",
+    "data:Limit_10",
+    "2.10 KB",
+    "N/A"
+   ],
+   [
+    "  └─Limit_10",
+    "10.00",
+    "3193.11",
+    "10",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 10, total_process_keys_size: 1546, total_keys: 11, get_snapshot_time: 6.04µs, rocksdb: {key_skipped_count: 10, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 17.2µs, total_wait_time: 15µs, tikv_wall_time: 58.5µs}",
+    "offset:0, count:10",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_9",
+    "10.00",
+    "3193.11",
+    "10",
+    "cop[tikv]",
+    "table:orders",
+    "tikv_task:{time:0s, loops:1}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

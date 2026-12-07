@@ -7,12 +7,13 @@ use tidb_parser::ast::{
     Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, Stmt, TableName,
 };
 
-/// Step 1: only `SELECT` and non-`ANALYZE` `EXPLAIN <SELECT>` statements are candidates.
-/// Prepared statements (`allow_params == true`) do not accept `EXPLAIN`.
+/// Step 1: only `SELECT` and `EXPLAIN [ANALYZE] <SELECT>` statements are candidates
+/// (EXPLAIN ANALYZE of other statements, DML, stays with the PoC). Prepared statements
+/// (`allow_params == true`) do not accept `EXPLAIN`.
 pub(super) fn select_of(stmt: &Stmt, allow_params: bool) -> Option<&SelectStmt> {
     match stmt {
         Stmt::Select(sel) => Some(sel),
-        Stmt::Explain(explain) if !allow_params && !explain.analyze => match &explain.stmt {
+        Stmt::Explain(explain) if !allow_params => match &explain.stmt {
             Stmt::Select(sel) => Some(sel),
             _ => None,
         },

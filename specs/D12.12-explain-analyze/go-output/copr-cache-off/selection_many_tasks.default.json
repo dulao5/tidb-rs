@@ -1,0 +1,278 @@
+{
+ "sql": "select count(*) from tpch.lineitem where l_quantity > 49",
+ "format": "default",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "HashAgg_13",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:319.7ms, loops:2, RU:18358.51, partial_worker:{wall_time:319.674209ms, concurrency:5, task_num:1, tot_wait:319.642334ms, tot_exec:8.708µs, tot_time:1.598277625s, max:319.658916ms, p95:319.658916ms}, final_worker:{wall_time:319.754583ms, concurrency:5, task_num:5, tot_wait:25.458µs, tot_exec:126ns, tot_time:1.598363s, max:319.717333ms, p95:319.717333ms}",
+    "funcs:count(Column#18)->Column#17",
+    "12.9 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader_14",
+    "1.00",
+    "12",
+    "root",
+    "",
+    "time:319.6ms, loops:2, cop_task: {num: 12, max: 316ms, min: 94.8ms, avg: 164.8ms, p95: 316ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.64s, tot_wait: 328.4ms, copr_cache: disabled, build_task_duration: 7.13µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:1.98s}}",
+    "data:HashAgg_6",
+    "422 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─HashAgg_6",
+    "1.00",
+    "12",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:314ms, min:95ms, avg: 164ms, p80:199ms, p95:314ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 1166860203, total_keys: 6001227, get_snapshot_time: 139.1µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.64s, total_suspend_time: 324.8ms, total_wait_time: 328.4ms, total_kv_read_wall_time: 1.8s, tikv_wall_time: 1.97s}",
+    "funcs:count(1)->Column#18",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─Selection_12",
+    "119857.46",
+    "119846",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:313ms, min:95ms, avg: 163.8ms, p80:199ms, p95:313ms, iters:5866, tasks:12}",
+    "gt(tpch.lineitem.l_quantity, 49)",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "      └─TableFullScan_11",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:289ms, min:92ms, avg: 150.3ms, p80:182ms, p95:289ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "HashAgg_13",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:326.1ms, loops:2, RU:18367.80, partial_worker:{wall_time:326.114542ms, concurrency:5, task_num:1, tot_wait:326.091042ms, tot_exec:6.334µs, tot_time:1.630503207s, max:326.101458ms, p95:326.101458ms}, final_worker:{wall_time:326.123209ms, concurrency:5, task_num:5, tot_wait:1.29µs, tot_exec:125ns, tot_time:1.630483791s, max:326.09925ms, p95:326.09925ms}",
+    "funcs:count(Column#18)->Column#17",
+    "12.9 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader_14",
+    "1.00",
+    "12",
+    "root",
+    "",
+    "time:326.1ms, loops:2, cop_task: {num: 12, max: 323.4ms, min: 94.7ms, avg: 167ms, p95: 323.4ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.67s, tot_wait: 326.6ms, copr_cache: disabled, build_task_duration: 8µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:2s}}",
+    "data:HashAgg_6",
+    "422 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─HashAgg_6",
+    "1.00",
+    "12",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:322ms, min:94ms, avg: 166ms, p80:198ms, p95:322ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 1166860203, total_keys: 6001227, get_snapshot_time: 391.5µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.67s, total_suspend_time: 322.9ms, total_wait_time: 326.6ms, total_kv_read_wall_time: 1.82s, tikv_wall_time: 2s}",
+    "funcs:count(1)->Column#18",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─Selection_12",
+    "119857.46",
+    "119846",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:322ms, min:93ms, avg: 165.8ms, p80:198ms, p95:322ms, iters:5866, tasks:12}",
+    "gt(tpch.lineitem.l_quantity, 49)",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "      └─TableFullScan_11",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:288ms, min:87ms, avg: 151.8ms, p80:179ms, p95:288ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "HashAgg_13",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:315.8ms, loops:2, RU:18353.83, partial_worker:{wall_time:315.775417ms, concurrency:5, task_num:1, tot_wait:315.740917ms, tot_exec:7.791µs, tot_time:1.57876454s, max:315.753333ms, p95:315.753333ms}, final_worker:{wall_time:315.797625ms, concurrency:5, task_num:5, tot_wait:3.249µs, tot_exec:42ns, tot_time:1.578832875s, max:315.774333ms, p95:315.774333ms}",
+    "funcs:count(Column#18)->Column#17",
+    "12.9 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader_14",
+    "1.00",
+    "12",
+    "root",
+    "",
+    "time:315.7ms, loops:2, cop_task: {num: 12, max: 315.6ms, min: 91.6ms, avg: 163ms, p95: 315.6ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.63s, tot_wait: 323.1ms, copr_cache: disabled, build_task_duration: 5.83µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:1.96s}}",
+    "data:HashAgg_6",
+    "422 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─HashAgg_6",
+    "1.00",
+    "12",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:314ms, min:90ms, avg: 161.6ms, p80:198ms, p95:314ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 1166860203, total_keys: 6001227, get_snapshot_time: 184.7µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.63s, total_suspend_time: 319.7ms, total_wait_time: 323.1ms, total_kv_read_wall_time: 1.74s, tikv_wall_time: 1.95s}",
+    "funcs:count(1)->Column#18",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─Selection_12",
+    "119857.46",
+    "119846",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:314ms, min:90ms, avg: 161.3ms, p80:198ms, p95:314ms, iters:5866, tasks:12}",
+    "gt(tpch.lineitem.l_quantity, 49)",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "      └─TableFullScan_11",
+    "6001215.00",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:281ms, min:81ms, avg: 145.2ms, p80:173ms, p95:281ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

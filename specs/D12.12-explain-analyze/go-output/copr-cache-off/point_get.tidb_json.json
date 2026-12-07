@@ -1,0 +1,34 @@
+{
+ "sql": "select * from explain_analyze.sbtest1 where id = 5",
+ "format": "tidb_json",
+ "columns": [
+  {
+   "name": "TiDB_JSON",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "[\n    {\n        \"id\": \"Point_Get_1\",\n        \"estRows\": \"1.00\",\n        \"actRows\": \"1\",\n        \"taskType\": \"root\",\n        \"accessObject\": \"table:sbtest1\",\n        \"executeInfo\": \"time:115.1µs, loops:2, RU:0.48, Get:{num_rpc:1, total_time:110.4µs}, time_detail: {total_process_time: 12.9µs, total_wait_time: 15.3µs, total_kv_read_wall_time: 29.2µs, tikv_wall_time: 36.2µs}, scan_detail: {total_process_keys: 1, total_process_keys_size: 164, total_keys: 1, get_snapshot_time: 6.21µs, rocksdb: {block: {cache_hit_count: 2}}}\",\n        \"operatorInfo\": \"handle:5\",\n        \"memoryInfo\": \"N/A\",\n        \"diskInfo\": \"N/A\"\n    }\n]\n"
+   ]
+  ],
+  [
+   [
+    "[\n    {\n        \"id\": \"Point_Get_1\",\n        \"estRows\": \"1.00\",\n        \"actRows\": \"1\",\n        \"taskType\": \"root\",\n        \"accessObject\": \"table:sbtest1\",\n        \"executeInfo\": \"time:111.7µs, loops:2, RU:0.48, Get:{num_rpc:1, total_time:107.8µs}, time_detail: {total_process_time: 10.8µs, total_wait_time: 12.1µs, total_kv_read_wall_time: 23.8µs, tikv_wall_time: 31.5µs}, scan_detail: {total_process_keys: 1, total_process_keys_size: 164, total_keys: 1, get_snapshot_time: 4.13µs, rocksdb: {block: {cache_hit_count: 2}}}\",\n        \"operatorInfo\": \"handle:5\",\n        \"memoryInfo\": \"N/A\",\n        \"diskInfo\": \"N/A\"\n    }\n]\n"
+   ]
+  ],
+  [
+   [
+    "[\n    {\n        \"id\": \"Point_Get_1\",\n        \"estRows\": \"1.00\",\n        \"actRows\": \"1\",\n        \"taskType\": \"root\",\n        \"accessObject\": \"table:sbtest1\",\n        \"executeInfo\": \"time:116.1µs, loops:2, RU:0.48, Get:{num_rpc:1, total_time:112µs}, time_detail: {total_process_time: 11.2µs, total_wait_time: 12µs, total_kv_read_wall_time: 23.9µs, tikv_wall_time: 31.8µs}, scan_detail: {total_process_keys: 1, total_process_keys_size: 164, total_keys: 1, get_snapshot_time: 4.46µs, rocksdb: {block: {cache_hit_count: 2}}}\",\n        \"operatorInfo\": \"handle:5\",\n        \"memoryInfo\": \"N/A\",\n        \"diskInfo\": \"N/A\"\n    }\n]\n"
+   ]
+  ]
+ ]
+}
