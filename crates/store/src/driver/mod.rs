@@ -55,6 +55,40 @@ static MC: LazyLock<Mutex<HashMap<String, Arc<TikvStore>>>> =
 type MembersFuture = Pin<Box<dyn Future<Output = Result<Vec<pdpb::Member>, Error>> + Send>>;
 type PdMembersFetcher = Arc<dyn Fn(&[String], Option<&TlsConfig>) -> MembersFuture + Send + Sync>;
 
+/// Runs `fut` inside a `tikv_client::with_exec_details` scope when `target` is `Some`,
+/// flushing accumulated KV/PD/backoff wait timings into `target` on completion or drop
+/// (even when cancelled or errored).
+// glue: bridge client-rust task-local ExecDetails into tidb-kv Context AtomicExecDetails
+pub(crate) async fn run_with_exec_details<F: Future>(
+    target: Option<&Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
+    fut: F,
+) -> F::Output {
+    let Some(dst) = target else {
+        return fut.await;
+    };
+    struct FlushGuard<'a> {
+        local: Arc<tikv_client::ExecDetails>,
+        dst: &'a tidb_execdetails::clientgo::AtomicExecDetails,
+    }
+    impl Drop for FlushGuard<'_> {
+        fn drop(&mut self) {
+            let snap = self.local.snapshot();
+            self.dst.add(tidb_execdetails::clientgo::ExecDetails {
+                backoff_count: snap.backoff_count,
+                backoff_duration: snap.backoff_duration,
+                wait_kv_resp_duration: snap.wait_kv_resp_duration,
+                wait_pd_resp_duration: snap.wait_pd_resp_duration,
+            });
+        }
+    }
+    let local = Arc::new(tikv_client::ExecDetails::default());
+    let _guard = FlushGuard {
+        local: Arc::clone(&local),
+        dst: dst.as_ref(),
+    };
+    tikv_client::with_exec_details(local, fut).await
+}
+
 /// Option is a function that changes some config of [`TiKVDriver`].
 pub type DriverOption = Box<dyn FnOnce(&mut TiKVDriver) + Send>;
 

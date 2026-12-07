@@ -395,6 +395,12 @@ pub struct ExecStmt {
     /// stub (`Blocked`) is a normal fallback, a `Blocked` after it is a bug.
     // glue: VS1 plan §4.3 (router check)
     pub executor_opened: bool,
+    /// Per-statement client-go `util.ExecDetails` accumulator captured from the session
+    /// when execution begins (Go's `a.GoCtx.Value(util.ExecDetailsKey)`), so slow logging
+    /// snapshots this statement's own totals even if the session later resets its handle
+    /// (e.g. interleaved statements with lazy cursor fetch, D12.12).
+    // glue: per-statement KV/PD/backoff exec details handle (M-GOCTX)
+    pub kv_exec_details: Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
 }
 
 impl ExecStmt {
@@ -411,6 +417,7 @@ impl ExecStmt {
             is_prepared_stmt: false,
             is_select_for_update: false,
             executor_opened: false,
+            kv_exec_details: None,
             retry_count: 0,
             retry_start_time: None,
             phase_build_durations: [Duration::ZERO; 2],
@@ -432,13 +439,17 @@ impl ExecStmt {
     /// The context the executors run with (N3): the statement context they share (N2),
     /// paired `SqlKiller`/`KillCancel`, and the session's `ExecPool`.
     // glue: N3 ExecCtx of the statement
-    fn exec_ctx(sctx: &dyn SessionContext) -> ExecCtx {
+    fn exec_ctx(&self, sctx: &dyn SessionContext) -> ExecCtx {
         let mut ctx = ExecCtx::with_killer(
             sctx.get_session_vars().stmt_ctx_arc(),
             sctx.sql_killer(),
             sctx.kill_cancel(),
         );
         ctx.pool = sctx.exec_pool();
+        ctx.kv_exec_details = self
+            .kv_exec_details
+            .clone()
+            .or_else(|| sctx.kv_exec_details_handle());
         ctx
     }
 
@@ -452,6 +463,7 @@ impl ExecStmt {
     /// PointGet short path for point exec directly from plan, keep only necessary steps
     // go: ExecStmt.PointGet L2 (no tracing region / Top SQL, D14.2; executor type checks through Executor::as_point_get)
     pub async fn point_get(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
+        self.kv_exec_details = sctx.kv_exec_details_handle();
         // ctx = a.observeStmtBeginForTopSQL(ctx) (Top SQL, D14.2): only its GetPlanDigest,
         // which computes the plan digest of the statement context's plan (the Execute plan
         // on this path) and keeps it there.
@@ -521,7 +533,7 @@ impl ExecStmt {
             }
         };
 
-        let ctx = Self::exec_ctx(sctx);
+        let ctx = self.exec_ctx(sctx);
         if let Err(err) = exec::open(&ctx, executor.as_mut()).await {
             tidb_base::terror::log(exec::close(executor.as_mut()).await.err().as_ref());
             return Err(err);
@@ -633,6 +645,7 @@ impl ExecStmt {
         &mut self,
         sctx: &mut dyn SessionContext,
     ) -> Result<Option<RecordSet>, Error> {
+        self.kv_exec_details = sctx.kv_exec_details_handle();
         // The Analyze plan is delegated to Go TiDB (constitution §4.3); no plan of the new
         // stack is one.
         if sctx
@@ -678,7 +691,7 @@ impl ExecStmt {
         }
         sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
 
-        let ctx = Self::exec_ctx(sctx);
+        let ctx = self.exec_ctx(sctx);
         if let Err(err) = self.open_executor(&ctx, e.as_mut()).await {
             tidb_base::terror::log(exec::close(e.as_mut()).await.err().as_ref());
             return Err(err);
@@ -1214,7 +1227,7 @@ impl ExecStmt {
                 return;
             }
             let global_rules = Arc::clone(&GlobalSlowLogRules.read());
-            let ctx = slow_log_ctx(sctx);
+            let ctx = slow_log_ctx(self, sctx);
             slow_items = prepare_slow_log_items_for_rules(&ctx, &global_rules, sctx);
             if !stmt_ctx_written && let Some(items) = &mut slow_items {
                 // The values the Succ / Exec_retry_count setters read from the statement
@@ -1274,8 +1287,7 @@ impl ExecStmt {
 
     /// SummaryStmt collects statements for information_schema.statements_summary
     /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
-    /// `StmtExecInfo` (spec §3.4); `DurationParse` is 0 (the router parses, not timed), so
-    /// the latency has no parse time (a known difference, spec §3.5).
+    /// `StmtExecInfo` (spec §3.4).
     // go: ExecStmt.SummaryStmt L2 (no memory/disk/write-response/client-go/RU/CPU inputs, spec §3.4; v1 map only)
     pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
         use tidb_observe::stmtsummary::{

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_base::errors::Error;
+use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_kv::KeyRange;
 use tidb_kv::option::ReplicaReadType;
 use tidb_runtime::KillCancel;
@@ -58,21 +59,23 @@ fn from_rust_ctx(c: tikv_client::transaction::CopRpcContext) -> RPCContext {
 }
 
 /// TiDB's `backoff.Backoffer` over client-rust's time-budget [`Backoff`] with session
-/// cancellation support.
+/// cancellation and `ExecDetails` support.
 pub struct ClientRustBackoffer {
     pub bo: Backoff,
     pub kill_cancel: Option<KillCancel>,
+    pub exec_details: Option<Arc<AtomicExecDetails>>,
 }
 
 impl Backoffer for ClientRustBackoffer {
     // glue: backoff.Backoffer.Backoff(BoRegionMiss) on client-rust's Backoff (D07.1)
     async fn backoff_region_miss(&mut self, err: Error) -> Result<(), Error> {
         let kill_cancel = self.kill_cancel.clone();
+        let exec_details = self.exec_details.clone();
         let fut = self.bo.backoff(
             tikv_client::metrics::BackoffType::RegionMiss,
             tikv_client::Error::StringError(err.to_string()),
         );
-        run_with_cancel(kill_cancel.as_ref(), fut).await
+        run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await
     }
 
     // glue: backoff.Backoffer.BackoffWithMaxSleepTxnLockFast on client-rust's Backoff (D07.1)
@@ -82,11 +85,12 @@ impl Backoffer for ClientRustBackoffer {
         err: Error,
     ) -> Result<(), Error> {
         let kill_cancel = self.kill_cancel.clone();
+        let exec_details = self.exec_details.clone();
         let fut = self.bo.backoff_with_max_sleep_txn_lock_fast(
             max_sleep_ms.max(0) as u64,
             tikv_client::Error::StringError(err.to_string()),
         );
-        run_with_cancel(kill_cancel.as_ref(), fut).await
+        run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await
     }
 
     // glue: backoff.Backoffer.GetTotalSleep on client-rust's Backoff (D07.1)
@@ -96,12 +100,18 @@ impl Backoffer for ClientRustBackoffer {
 }
 
 /// Awaits `fut`, dropping the underlying `client-rust` RPC or backoff future immediately
-/// when `kill_cancel` triggers (`Entry::is_canceled()` + tonic stream drop).
+/// when `kill_cancel` triggers (`Entry::is_canceled()` + tonic stream drop), and flushing
+/// `ExecDetails` timings into `exec_details` on completion or drop.
 // glue: N3 §3.3 cancellation wrapper around client-rust async calls
-async fn run_with_cancel<T, F>(kill_cancel: Option<&KillCancel>, fut: F) -> Result<T, Error>
+async fn run_with_cancel<T, F>(
+    kill_cancel: Option<&KillCancel>,
+    exec_details: Option<&Arc<AtomicExecDetails>>,
+    fut: F,
+) -> Result<T, Error>
 where
     F: Future<Output = Result<T, tikv_client::Error>>,
 {
+    let fut = crate::driver::run_with_exec_details(exec_details, fut);
     match kill_cancel {
         Some(kc) => {
             tokio::select! {
@@ -169,10 +179,11 @@ impl TiKVRegionCache for ClientRustStore {
             .map(|r| (r.start_key.0.as_slice(), r.end_key.0.as_slice()))
             .collect();
         let kill_cancel = bo.kill_cancel.clone();
+        let exec_details = bo.exec_details.clone();
         let fut =
             self.cache_sender
                 .locate_key_ranges_with_options(&mut bo.bo, &ranges, need_buckets);
-        let locs = run_with_cancel(kill_cancel.as_ref(), fut).await?;
+        let locs = run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await?;
         Ok(locs
             .into_iter()
             .map(|l| KeyLocation {
@@ -194,8 +205,9 @@ impl TiKVRegionCache for ClientRustStore {
     ) -> Result<Option<RPCContext>, Error> {
         let ver = to_rust_ver(id);
         let kill_cancel = bo.kill_cancel.clone();
+        let exec_details = bo.exec_details.clone();
         let fut = self.cache_sender.rpc_context(&ver);
-        let ctx = run_with_cancel(kill_cancel.as_ref(), fut).await?;
+        let ctx = run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await?;
         Ok(ctx.map(from_rust_ctx))
     }
 
@@ -225,6 +237,7 @@ impl ClientHelper for ClientRustHelper {
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
+        let exec_details = bo.exec_details.clone();
         let fut = self.0.send_with_options(
             &mut bo.bo,
             &ver,
@@ -232,7 +245,7 @@ impl ClientHelper for ClientRustHelper {
             timeout,
             tikv_client::CopSendOptions::new().replica_read(replica_read),
         );
-        let r = run_with_cancel(kill_cancel.as_ref(), fut).await?;
+        let r = run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await?;
         let ctx = r.rpc_ctx.map(from_rust_ctx);
         let addr = ctx.as_ref().map(|c| c.addr.clone()).unwrap_or_default();
         Ok((r.resp, ctx, addr))
@@ -245,8 +258,9 @@ impl ClientHelper for ClientRustHelper {
         lock_info: kvrpcpb::LockInfo,
     ) -> Result<(), Error> {
         let kill_cancel = bo.kill_cancel.clone();
+        let exec_details = bo.exec_details.clone();
         let fut = self.0.resolve_lock(&mut bo.bo, lock_info);
-        run_with_cancel(kill_cancel.as_ref(), fut).await
+        run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await
     }
 }
 
@@ -274,6 +288,7 @@ impl TiKVStore for ClientRustStore {
         ClientRustBackoffer {
             bo: Backoff::time_budget(ms).start(),
             kill_cancel: vars.kill_cancel.clone(),
+            exec_details: vars.exec_details.clone(),
         }
     }
 
@@ -296,9 +311,11 @@ mod tests {
         let kc2 = kc.clone();
         let k2 = Arc::clone(&killer);
         killer.set_on_kill(Some(Box::new(move || kc2.notify())));
+        let details = Arc::new(AtomicExecDetails::default());
         let mut bo = ClientRustBackoffer {
             bo: Backoff::time_budget(60_000).start(),
             kill_cancel: Some(kc),
+            exec_details: Some(Arc::clone(&details)),
         };
         // Advance past initial 1-2ms sleeps so the tested backoff sleeps long enough to race kill.
         for _ in 0..7 {
@@ -319,6 +336,11 @@ mod tests {
         let err = err.expect("backoff loop must be interrupted by KillCancel");
         assert_eq!(err.code(), tidb_base::errno::ErrQueryInterrupted as isize);
         assert!(start.elapsed() < Duration::from_secs(2));
+        let snap = details.snapshot();
+        assert!(
+            snap.backoff_count > 0 && snap.backoff_duration > 0,
+            "expected backoff exec details even when killed mid-sleep, got {snap:?}"
+        );
     }
 
     #[tokio::test]
@@ -353,10 +375,13 @@ mod tests {
             let killer = SqlKiller::new();
             let kc = KillCancel::new(killer.signal_handle());
             killer.send_kill_signal(sig);
-            let err: Error =
-                run_with_cancel(Some(&kc), std::future::pending::<tikv_client::Result<()>>())
-                    .await
-                    .unwrap_err();
+            let err: Error = run_with_cancel(
+                Some(&kc),
+                None,
+                std::future::pending::<tikv_client::Result<()>>(),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.to_string(), exp, "signal {sig}");
         }
     }

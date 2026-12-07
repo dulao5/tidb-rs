@@ -279,14 +279,8 @@ pub fn check_slow_log_rule_fields_collected<'a>(
     /// against a value Go has and tidb-rs does not (CONSTITUTION art. 5: an unsupported value is
     /// an explicit error), so a `SET` on tidb-rs rejects it and a statement such a rule (loaded
     /// from the cluster) would judge stops before it runs.
-    const UNCOLLECTED_RULE_FIELDS: [(&str, &str, &str); 5] = [
-        // glue: blocked-by:D05.3 (SessionVars.DurationParse: the parse time of a statement is not measured; a SET of a rule on Parse_time is rejected and a statement such a rule would judge is blocked before it runs)
-        (
-            "parse_time",
-            "D05.3",
-            "a slow log rule on Parse_time (the parse time is not measured)",
-        ),
-        // glue: blocked-by:D14.2 (D15.1 statement tracker gap: Mem_max / Disk_max; D07.2 storage client gap: KV_total / PD_total; a SET of a rule on these fields is rejected and a statement such a rule would judge is blocked before it runs)
+    const UNCOLLECTED_RULE_FIELDS: [(&str, &str, &str); 2] = [
+        // glue: blocked-by:D14.2 (D15.1 statement tracker gap: Mem_max / Disk_max; a SET of a rule on these fields is rejected and a statement such a rule would judge is blocked before it runs)
         (
             "mem_max",
             "D14.2",
@@ -296,16 +290,6 @@ pub fn check_slow_log_rule_fields_collected<'a>(
             "disk_max",
             "D14.2",
             "a slow log rule on Disk_max (the statement disk use is not tracked)",
-        ),
-        (
-            "kv_total",
-            "D14.2",
-            "a slow log rule on KV_total (the KV wait time is not measured)",
-        ),
-        (
-            "pd_total",
-            "D14.2",
-            "a slow log rule on PD_total (the PD wait time is not measured)",
         ),
     ];
     let fields: BTreeSet<&str> = fields.into_iter().map(String::as_str).collect();

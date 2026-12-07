@@ -1074,7 +1074,7 @@ fn replay(path: &str) -> (usize, usize, usize) {
 }
 
 /// The records of the committed vectors that set `tidb_slow_log_rules` to a rule on a field
-/// the new stack does not collect (Parse_time, Mem_max, Disk_max, KV_total, PD_total):
+/// the new stack does not collect (Mem_max, Disk_max):
 /// rejected with `blocked` (D14.2 spec §5.4), where Go accepts them. All of them go through
 /// the strict validation of a `SET` on tidb-rs, where the check runs (`SysVar::validate`):
 /// three `set` (`SetSystemVar`), three `old` (`SetSystemVarWithOldValAsRet`) and three

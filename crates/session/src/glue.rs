@@ -161,6 +161,10 @@ impl Oracle for StoreOracle {
                 .map_err(tidb_store::driver::error::to_tidb_err)
         })
     }
+    // glue: dispatch (client-go pdOracle.GetTimestampAsync with Context ExecDetails)
+    fn get_timestamp_async_with_ctx(&self, ctx: &tidb_kv::Context, txn_scope: &str) -> TsFuture {
+        KvOracle::get_timestamp_async_with_ctx(&self.0, ctx, txn_scope)
+    }
     // glue: dispatch (client-go pdOracle.GetLowResolutionTimestampAsync)
     fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
         let oracle = self.0.clone();
@@ -188,6 +192,85 @@ impl Oracle for StoreOracle {
         txn_scope: &'a str,
     ) -> tidb_kv::kv::KvFuture<'a, ()> {
         KvOracle::validate_read_ts(&self.0, ctx, read_ts, is_stale_read, txn_scope)
+    }
+    // glue: dispatch (client-go pdOracle.GetExternalTimestamp)
+    fn get_external_timestamp(&self) -> TsFuture {
+        KvOracle::get_external_timestamp(&self.0)
+    }
+}
+
+/// Oracle adapter that binds the current statement's [`tidb_kv::Context`] (carrying
+/// `util.ExecDetailsKey`) onto TSO and read-TS validation calls (M-GOCTX).
+pub(crate) struct CtxOracle {
+    inner: std::sync::Arc<dyn Oracle>,
+    ctx: tidb_kv::Context,
+}
+
+impl CtxOracle {
+    // glue: bind statement Context onto session Oracle
+    pub(crate) fn new(inner: std::sync::Arc<dyn Oracle>, ctx: tidb_kv::Context) -> Self {
+        Self { inner, ctx }
+    }
+}
+
+impl Oracle for CtxOracle {
+    // glue: forward GetTimestampAsync with statement Context
+    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        self.inner
+            .get_timestamp_async_with_ctx(&self.ctx, txn_scope)
+    }
+    // glue: forward GetTimestampAsyncWithCtx preserving caller's ExecDetails or falling back to self.ctx
+    fn get_timestamp_async_with_ctx(&self, ctx: &tidb_kv::Context, txn_scope: &str) -> TsFuture {
+        if ctx.exec_details().is_some() {
+            self.inner.get_timestamp_async_with_ctx(ctx, txn_scope)
+        } else {
+            let mut merged = ctx.clone();
+            if let Some(d) = self.ctx.exec_details() {
+                merged = merged.with_exec_details(std::sync::Arc::clone(d));
+            }
+            self.inner.get_timestamp_async_with_ctx(&merged, txn_scope)
+        }
+    }
+    // glue: forward GetLowResolutionTimestampAsync
+    fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        self.inner.get_low_resolution_timestamp_async(txn_scope)
+    }
+    // glue: forward SetLowResolutionTimestampUpdateInterval
+    fn set_low_resolution_timestamp_update_interval(
+        &self,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.inner
+            .set_low_resolution_timestamp_update_interval(interval)
+    }
+    // glue: forward ValidateReadTS attaching statement ExecDetails if absent
+    fn validate_read_ts<'a>(
+        &'a self,
+        ctx: &'a tidb_kv::Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        txn_scope: &'a str,
+    ) -> tidb_kv::kv::KvFuture<'a, ()> {
+        if ctx.exec_details().is_some() {
+            self.inner
+                .validate_read_ts(ctx, read_ts, is_stale_read, txn_scope)
+        } else {
+            let mut merged = ctx.clone();
+            if let Some(d) = self.ctx.exec_details() {
+                merged = merged.with_exec_details(std::sync::Arc::clone(d));
+            }
+            let inner = std::sync::Arc::clone(&self.inner);
+            let scope = txn_scope.to_owned();
+            Box::pin(async move {
+                inner
+                    .validate_read_ts(&merged, read_ts, is_stale_read, &scope)
+                    .await
+            })
+        }
+    }
+    // glue: forward GetExternalTimestamp
+    fn get_external_timestamp(&self) -> TsFuture {
+        self.inner.get_external_timestamp()
     }
 }
 

@@ -22,6 +22,7 @@
 //!   deep copy, as Go's.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time::{Duration, duration_string};
@@ -534,6 +535,50 @@ pub struct ExecDetails {
     pub backoff_duration: i64,
     pub wait_kv_resp_duration: i64,
     pub wait_pd_resp_duration: i64,
+}
+
+/// Shared atomic accumulator for [`ExecDetails`] attached to a statement's KV context
+/// (M-GOCTX, analogous to `*util.ExecDetails` stored under `util.ExecDetailsKey`).
+#[derive(Debug, Default)]
+pub struct AtomicExecDetails {
+    backoff_count: AtomicI64,
+    backoff_duration: AtomicI64,
+    wait_kv_resp_duration: AtomicI64,
+    wait_pd_resp_duration: AtomicI64,
+}
+
+impl AtomicExecDetails {
+    /// Returns a point-in-time snapshot of the four counters.
+    // glue: atomic snapshot of client-go util.ExecDetails
+    pub fn snapshot(&self) -> ExecDetails {
+        ExecDetails {
+            backoff_count: self.backoff_count.load(Ordering::Relaxed),
+            backoff_duration: self.backoff_duration.load(Ordering::Relaxed),
+            wait_kv_resp_duration: self.wait_kv_resp_duration.load(Ordering::Relaxed),
+            wait_pd_resp_duration: self.wait_pd_resp_duration.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Accumulates `delta` into the atomic counters.
+    // glue: atomic.AddInt64 merge into client-go util.ExecDetails
+    pub fn add(&self, delta: ExecDetails) {
+        if delta.backoff_count != 0 {
+            self.backoff_count
+                .fetch_add(delta.backoff_count, Ordering::Relaxed);
+        }
+        if delta.backoff_duration != 0 {
+            self.backoff_duration
+                .fetch_add(delta.backoff_duration, Ordering::Relaxed);
+        }
+        if delta.wait_kv_resp_duration != 0 {
+            self.wait_kv_resp_duration
+                .fetch_add(delta.wait_kv_resp_duration, Ordering::Relaxed);
+        }
+        if delta.wait_pd_resp_duration != 0 {
+            self.wait_pd_resp_duration
+                .fetch_add(delta.wait_pd_resp_duration, Ordering::Relaxed);
+        }
+    }
 }
 
 /// `RUDetails` contains RU detail info.

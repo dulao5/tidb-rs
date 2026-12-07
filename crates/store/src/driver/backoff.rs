@@ -6,8 +6,10 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 
 use tidb_base::Error;
+use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_kv::Context;
 use tidb_runtime::KillCancel;
 use tikv_client::metrics::BackoffType;
@@ -88,10 +90,15 @@ pub fn new_backoffer(ctx: &Context, max_sleep: isize) -> Backoffer {
 
 /// Awaits `fut`, returning immediately on [`KillCancel`] trigger by dropping `fut`.
 // glue: N3 §3.3 cooperative cancellation of backoff sleeps
-async fn run_with_cancel<F>(kill_cancel: Option<&KillCancel>, fut: F) -> Result<(), Error>
+async fn run_with_cancel<F>(
+    kill_cancel: Option<&KillCancel>,
+    exec_details: Option<&Arc<AtomicExecDetails>>,
+    fut: F,
+) -> Result<(), Error>
 where
     F: Future<Output = Result<(), tikv_client::Error>>,
 {
+    let fut = super::run_with_exec_details(exec_details, fut);
     match kill_cancel {
         Some(kc) => {
             tokio::select! {
@@ -111,6 +118,14 @@ impl Backoffer {
         &mut self.b
     }
 
+    // glue: resolve ExecDetails target from vars or ctx
+    fn exec_details(&self) -> Option<Arc<AtomicExecDetails>> {
+        self.vars
+            .as_ref()
+            .and_then(|v| v.exec_details.clone())
+            .or_else(|| self.ctx.exec_details().cloned())
+    }
+
     /// Backoff sleeps a while base on the BackoffConfig and records the error message.
     /// It returns a retryable error if total sleep time exceeds maxSleep.
     // go: Backoffer.Backoff L1
@@ -120,8 +135,9 @@ impl Backoffer {
         err: tikv_client::Error,
     ) -> Result<(), Error> {
         let kc = self.kill_cancel.clone();
+        let exec_details = self.exec_details();
         let fut = self.b.backoff(cfg, err);
-        run_with_cancel(kc.as_ref(), fut).await
+        run_with_cancel(kc.as_ref(), exec_details.as_ref(), fut).await
     }
 
     /// BackoffWithMaxSleepTxnLockFast sleeps a while for the operation TxnLockFast and records
@@ -133,10 +149,11 @@ impl Backoffer {
         err: tikv_client::Error,
     ) -> Result<(), Error> {
         let kc = self.kill_cancel.clone();
+        let exec_details = self.exec_details();
         let fut = self
             .b
             .backoff_with_max_sleep_txn_lock_fast(max_sleep_ms.max(0) as u64, err);
-        run_with_cancel(kc.as_ref(), fut).await
+        run_with_cancel(kc.as_ref(), exec_details.as_ref(), fut).await
     }
 
     /// GetBackoffTimes returns a map contains backoff time count by type.
@@ -331,7 +348,7 @@ mod tests {
             let killer = Arc::new(SqlKiller::new());
             let kc = KillCancel::new(killer.signal_handle());
             killer.send_kill_signal(sig);
-            let err = run_with_cancel(Some(&kc), std::future::pending())
+            let err = run_with_cancel(Some(&kc), None, std::future::pending())
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), exp, "signal {sig}");

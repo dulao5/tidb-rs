@@ -411,13 +411,9 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
 }
 
 /// The boundary error of a column whose input the new stack does not collect (spec §3.4).
-// glue: boundary of the columns of spec §3.4: blocked-by:D05.3 (parse latency), blocked-by:D15.1 (memory, disk), blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the plan hints)
+// glue: boundary of the columns of spec §3.4: blocked-by:D15.1 (memory, disk), blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the plan hints)
 fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
     let (block, what) = match column {
-        AvgParseLatencyStr | MaxParseLatencyStr => (
-            "D05.3",
-            "the statements summary parse latency (the new stack does not time the parse)",
-        ),
         AvgMemStr | MaxMemStr | AvgDiskStr | MaxDiskStr => (
             "D15.1",
             "the statements summary memory and disk usage (no session memory tracker)",
@@ -491,6 +487,10 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
         MaxLatencyStr => |_, _, e, _| Ok(GoValue::Int64(e.max_latency)),
         MinLatencyStr => |_, _, e, _| Ok(GoValue::Int64(e.min_latency)),
         AvgLatencyStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_latency, e.exec_count))),
+        AvgParseLatencyStr => {
+            |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_parse_latency, e.exec_count)))
+        }
+        MaxParseLatencyStr => |_, _, e, _| Ok(GoValue::Int64(e.max_parse_latency)),
         AvgCompileLatencyStr => {
             |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_compile_latency, e.exec_count)))
         }

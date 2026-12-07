@@ -1296,6 +1296,10 @@ pub struct PocSessionCtx {
     last_ok: OkInfo,
     last_was_new_stack: bool,
     last_parse_duration: Duration,
+    /// Parse duration of the current `COM_QUERY` waiting to be attached to the first
+    /// statement dispatched to the new stack (subsequent statements in a multi-statement
+    /// batch see `Duration::ZERO`, matching Go's `FinishExecuteStmt` reset).
+    pending_new_parse_duration: Duration,
     last_parsed_sql_bytes: Option<Arc<[u8]>>,
     tls_state: Option<Arc<TlsConnectionState>>,
     fallback_in_bytes: AtomicU64,
@@ -1345,6 +1349,7 @@ impl PocSessionCtx {
             last_ok: OkInfo::default(),
             last_was_new_stack: false,
             last_parse_duration: Duration::ZERO,
+            pending_new_parse_duration: Duration::ZERO,
             last_parsed_sql_bytes: None,
             tls_state,
             fallback_in_bytes: AtomicU64::new(0),
@@ -1378,6 +1383,7 @@ impl PocSessionCtx {
         // once per `COM_QUERY` and stays visible to every statement in a multi-statement batch
         // until the next `parse()` overwrites it.
         let parse_dur = self.last_parse_duration;
+        let new_parse_dur = std::mem::take(&mut self.pending_new_parse_duration);
         self.session
             .set_process_info_command(&stmt.raw_sql, mysql::ComQuery);
         let owned_span = if source_bytes.is_none() {
@@ -1472,7 +1478,13 @@ impl PocSessionCtx {
                 let mut router = RouterGuard::take(&mut self.session.router)
                     .expect("checked router.is_some() above");
                 let outcome = router
-                    .try_query_streaming(&mut self.session.state, stmt, span_opt, parse_dur)
+                    .try_query_streaming(
+                        &mut self.session.state,
+                        stmt,
+                        span_opt,
+                        parse_dur,
+                        new_parse_dur,
+                    )
                     .await;
                 let engine_is_new = router.last_stmt().engine == Engine::New;
                 (outcome, engine_is_new)
@@ -2148,6 +2160,7 @@ impl QueryCtx for PocSessionCtx {
         let parse_dur = start.elapsed();
         tidb_metrics::parse_duration(parse_dur);
         self.last_parse_duration = parse_dur;
+        self.pending_new_parse_duration = parse_dur;
 
         let warns = out
             .warnings
@@ -2902,7 +2915,7 @@ mod tests {
             let span_opt = source_bytes.or(owned_span.as_deref());
             match self
                 .router
-                .try_query_streaming(&mut self.poc, stmt, span_opt, parse_dur)
+                .try_query_streaming(&mut self.poc, stmt, span_opt, parse_dur, parse_dur)
                 .await
             {
                 StreamingOutcome::ResultSet(rs, guards) => {
@@ -5685,7 +5698,13 @@ mod tests {
                 let (outcome, engine_is_new) = {
                     let router = self.router.as_mut().expect("checked router.is_some()");
                     let outcome = router
-                        .try_query_streaming(&mut self.poc, stmt, span_opt, Duration::ZERO)
+                        .try_query_streaming(
+                            &mut self.poc,
+                            stmt,
+                            span_opt,
+                            Duration::ZERO,
+                            Duration::ZERO,
+                        )
                         .await;
                     let engine_is_new = router.last_stmt().engine == Engine::New;
                     (outcome, engine_is_new)

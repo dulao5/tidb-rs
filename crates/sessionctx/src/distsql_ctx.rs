@@ -11,6 +11,7 @@ use tidb_base::Error;
 use tidb_base::contextutil::WarnAppenderRef;
 use tidb_base::gostd::time::{Location, utc};
 use tidb_base::mysql::PriorityEnum;
+use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_kv::copr::{ResourceGroupTagBuilder, Variables};
@@ -72,6 +73,8 @@ pub struct DistSQLContext {
     pub session_alias: String,
 
     pub exec_details: Arc<SyncExecDetails>,
+    /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
+    pub kv_exec_details: Option<Arc<AtomicExecDetails>>,
 
     /// Only one cop-reader can use lite worker at the same time. Using lite-worker in
     /// multiple readers will affect the concurrent execution of readers.
@@ -118,6 +121,7 @@ impl Default for DistSQLContext {
             connection_id: 0,
             session_alias: String::new(),
             exec_details: Arc::new(SyncExecDetails::default()),
+            kv_exec_details: None,
             try_cop_lite_worker: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -197,6 +201,7 @@ impl DistSQLContext {
             connection_id: self.connection_id,
             session_alias: self.session_alias.clone(),
             exec_details: Arc::clone(&self.exec_details),
+            kv_exec_details: self.kv_exec_details.clone(),
             try_cop_lite_worker: Arc::new(AtomicU32::new(
                 self.try_cop_lite_worker.load(Ordering::Relaxed),
             )),
@@ -229,6 +234,7 @@ mod tests {
                 killer.signal_handle(),
                 killer.conn_id_handle(),
             )),
+            exec_details: None,
         };
         let warn_handler = Arc::new(new_static_warn_handler(5));
 
@@ -272,6 +278,7 @@ mod tests {
             connection_id: 1,
             session_alias: "c".to_owned(),
             exec_details: Arc::new(SyncExecDetails::default()),
+            kv_exec_details: Some(Arc::new(AtomicExecDetails::default())),
             try_cop_lite_worker: Arc::new(AtomicU32::new(1)),
         };
 

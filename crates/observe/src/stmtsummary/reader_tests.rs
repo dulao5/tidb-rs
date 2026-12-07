@@ -238,7 +238,6 @@ fn uncollected_columns() {
         (PlanHint, "D14.2"),
         (AvgMemStr, "D15.1"),
         (MaxDiskStr, "D15.1"),
-        (AvgParseLatencyStr, "D05.3"),
         (AvgTidbCPUTimeStr, "D14.2"),
         (MaxRequestUnitReadStr, "N10"),
     ] {
@@ -254,6 +253,30 @@ fn uncollected_columns() {
         .unwrap_or_else(|| panic!("{col} should be a boundary"));
         assert_eq!(blocked_by(&err), Some(block), "{col}");
     }
+
+    // Parse latency columns are collected and return computed averages and maxima.
+    let m_parse = new_map();
+    let sc_parse = stmt_ctx();
+    let li_parse = lazy("q");
+    for parse_ns in [100, 300] {
+        let mut sei = exec_info(&sc_parse, &li_parse);
+        sei.parse_latency = parse_ns;
+        m_parse.add_statement_at(&sei, 1_600_000_100);
+    }
+    let parse_reader = new_stmt_summary_reader_of(
+        m_parse,
+        None,
+        false,
+        &[AvgParseLatencyStr, MaxParseLatencyStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let parse_rows = parse_reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(
+        parse_rows.iter().map(|r| texts(r)).collect::<Vec<_>>(),
+        vec![vec!["200", "300"]]
+    );
 
     let m = new_map();
     let sc = stmt_ctx();

@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
 use tidb_base::structured_log::LogLevel;
-use tidb_execdetails::clientgo::RUDetails;
+use tidb_execdetails::clientgo::{AtomicExecDetails, RUDetails};
 use tidb_parser::ast;
 use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
 use tidb_sessionctx::variable::lazy_text::LazyStmtText;
@@ -28,10 +28,10 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
-    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogParseTimeStr, SlowLogPlanSuffix,
-    SlowLogQuerySQLStr, SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine,
-    SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
-    slow_log_rule_field_matcher, slow_log_rule_field_setter,
+    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogQuerySQLStr,
+    SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine, SlowLogWaitRUDuration,
+    SlowQueryLogItems, collect_warnings_for_slow_log, match_equal, slow_log_rule_field_matcher,
+    slow_log_rule_field_setter,
 };
 use tidb_sessionctx::variable::slow_log_rules::{
     GlobalSlowLogRules, SlowLogRules, UnsetConnID, check_slow_log_rule_fields_collected,
@@ -77,14 +77,18 @@ fn rule_field_matcher(field: &str) -> Option<SlowLogFieldMatcher> {
 /// `strings.ToLower(variable.SlowLogPlanDigest)`, the key of the executor's accessor.
 const PLAN_DIGEST_FIELD: &str = "plan_digest";
 
-/// The `GoCtx` values the setters read (M-GOCTX): the server's `StmtExecDetails`. client-go's
-/// `util.ExecDetails` is never in it (the KV / PD / backoff totals are not collected, see the
-/// KV exec detail setter of `tidb-sessionctx`).
+/// The `GoCtx` values the setters read (M-GOCTX): the server's `StmtExecDetails` and
+/// client-go's `util.ExecDetails` (KV / PD / backoff totals), snapshotting the handle
+/// captured on `ExecStmt` when present so interleaved statements cannot overwrite it.
 // glue: a.GoCtx of the slow log (M-GOCTX)
-pub(crate) fn slow_log_ctx(sctx: &dyn SessionContext) -> SlowLogCtx {
+pub(crate) fn slow_log_ctx(a: &ExecStmt, sctx: &dyn SessionContext) -> SlowLogCtx {
     SlowLogCtx {
         stmt_exec_details: sctx.stmt_exec_details(),
-        kv_exec_details: None,
+        kv_exec_details: a
+            .kv_exec_details
+            .as_deref()
+            .map(AtomicExecDetails::snapshot)
+            .or_else(|| sctx.kv_exec_details()),
     }
 }
 
@@ -143,7 +147,7 @@ fn update_all_rule_fields(global_rules: &GlobalSlowLogRules, se_vars: &mut Sessi
 /// run here; in strict mode it returns 1235. The conditions are `LogSlowQuery`'s under which
 /// the rules are used, with what is known before execution (no `WRITE_SLOW_LOG` hint, the
 /// slow log enabled or the debug level). The uncollected fields and what each misses are the
-/// blocked-by markers of `check_slow_log_rule_fields_collected` (D14.2, D05.3).
+/// blocked-by markers of `check_slow_log_rule_fields_collected` (D14.2).
 // glue: the boundary of slow log rules on uncollected fields, checked where the router can fall back
 pub(crate) fn check_slow_log_rules_boundary(sctx: &dyn SessionContext) -> Result<(), Error> {
     let se_vars = sctx.get_session_vars();
@@ -367,7 +371,7 @@ pub fn set_slow_log_items(
     has_more_results: bool,
     items: &mut SlowQueryLogItems,
 ) {
-    let ctx = slow_log_ctx(sctx);
+    let ctx = slow_log_ctx(a, sctx);
     complete_slow_log_items_for_rules(sctx, &ctx, items);
 
     let sess_vars = sctx.get_session_vars();
@@ -417,11 +421,6 @@ pub fn set_slow_log_items(
         // glue: blocked-by:D14.2 (D07.2 storage client gap: the TiKV time detail of a point get / batch point get snapshot is not given by client-rust)
         items.blocked_fields.insert(SlowLogTikvCPUUsageDuration);
     }
-
-    // Go always writes Parse_time; the router parses the statement and does not time it
-    // (DurationParse stays 0).
-    // glue: blocked-by:D05.3 (SessionVars.DurationParse: the parse time of the statement is not measured)
-    items.blocked_fields.insert(SlowLogParseTimeStr);
 
     let mut binary_plan = String::new();
     if GenerateBinaryPlan.load(Ordering::SeqCst) {

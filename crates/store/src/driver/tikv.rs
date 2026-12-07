@@ -38,6 +38,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use tidb_execdetails::clientgo::AtomicExecDetails;
+
 use tidb_base::Error;
 use tidb_kv::context::RequestSource;
 use tidb_kv::copr::ResourceGroupTagBuilder;
@@ -326,11 +328,12 @@ impl PdOracle {
         if !ctx.validate_read_ts_for_tidb_snapshot() && !is_stale_read {
             return Ok(());
         }
-        self.store
-            .client
-            .validate_read_ts(read_ts, is_stale_read)
-            .await
-            .map_err(|e| Error::plain(e.to_string()))
+        super::run_with_exec_details(
+            ctx.exec_details(),
+            self.store.client.validate_read_ts(read_ts, is_stale_read),
+        )
+        .await
+        .map_err(|e| Error::plain(e.to_string()))
     }
 }
 
@@ -342,6 +345,18 @@ impl Oracle for PdOracle {
         Box::pin(async move {
             oracle
                 .get_timestamp_async(&scope)
+                .await
+                .map_err(super::error::to_tidb_err)
+        })
+    }
+
+    // glue: dispatch (client-go pdOracle.GetTimestampAsync with Context ExecDetails)
+    fn get_timestamp_async_with_ctx(&self, ctx: &Context, txn_scope: &str) -> TsFuture {
+        let oracle = self.clone();
+        let scope = txn_scope.to_owned();
+        let exec_details = ctx.exec_details().cloned();
+        Box::pin(async move {
+            super::run_with_exec_details(exec_details.as_ref(), oracle.get_timestamp_async(&scope))
                 .await
                 .map_err(super::error::to_tidb_err)
         })
@@ -640,6 +655,7 @@ async fn run_with_cancel_and_timeout<T, F>(
     kill_cancel: Option<&KillCancel>,
     killed: Option<&Arc<AtomicU32>>,
     read_timeout: Option<Duration>,
+    exec_details: Option<&Arc<AtomicExecDetails>>,
     fut: F,
 ) -> Result<T, TiKVError>
 where
@@ -672,6 +688,7 @@ where
         }
     }
 
+    let fut = super::run_with_exec_details(exec_details, fut);
     match (kill_cancel, timeout) {
         (Some(kc), Some(d)) => {
             tokio::select! {
@@ -865,7 +882,7 @@ impl KVSnapshot {
     ) -> Result<ValueEntry, TiKVError> {
         let return_commit_ts = options.contains(&GetOption::ReturnCommitTS);
         self.check_supported()?;
-        let (version, read_timeout, kill_cancel, killed) = {
+        let (version, read_timeout, kill_cancel, killed, exec_details) = {
             let o = self.opts.lock();
             (
                 o.version,
@@ -877,12 +894,16 @@ impl KVSnapshot {
                     .cloned()
                     .or_else(|| o.vars.kill_cancel.clone()),
                 o.vars.killed.clone(),
+                ctx.exec_details()
+                    .cloned()
+                    .or_else(|| o.vars.exec_details.clone()),
             )
         };
         let value = run_with_cancel_and_timeout(
             kill_cancel.as_ref(),
             killed.as_ref(),
             read_timeout,
+            exec_details.as_ref(),
             async {
                 let mut inner = self.inner.lock().await;
                 self.client_snapshot(&mut inner, k).get(k.to_vec()).await
@@ -912,7 +933,7 @@ impl KVSnapshot {
             return Ok(m);
         }
         self.check_supported()?;
-        let (version, read_timeout, kill_cancel, killed) = {
+        let (version, read_timeout, kill_cancel, killed, exec_details) = {
             let o = self.opts.lock();
             (
                 o.version,
@@ -924,12 +945,16 @@ impl KVSnapshot {
                     .cloned()
                     .or_else(|| o.vars.kill_cancel.clone()),
                 o.vars.killed.clone(),
+                ctx.exec_details()
+                    .cloned()
+                    .or_else(|| o.vars.exec_details.clone()),
             )
         };
         let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
             kill_cancel.as_ref(),
             killed.as_ref(),
             read_timeout,
+            exec_details.as_ref(),
             async {
                 let first_key = keys.first().map_or(&[][..], Vec::as_slice);
                 let mut inner = self.inner.lock().await;
@@ -991,6 +1016,7 @@ impl KVSnapshot {
         let first_key = if reverse { end } else { start };
         let rg_tag = Self::resolve_resource_group_tag(&o, first_key);
         let kill_cancel = ctx.kill_cancel().cloned().or(o.vars.kill_cancel);
+        let exec_details = ctx.exec_details().cloned().or(o.vars.exec_details);
         let range = BoundRange::new(
             std::ops::Bound::Included(tikv_client::Key::from(start.to_vec())),
             if end.is_empty() {
@@ -1036,6 +1062,7 @@ impl KVSnapshot {
             read_timeout,
             kill_cancel,
             killed: o.vars.killed,
+            exec_details,
             scanner: Some(scanner),
             current: None,
         };
@@ -1260,6 +1287,7 @@ pub struct KVStreamScanner {
     read_timeout: Option<Duration>,
     kill_cancel: Option<KillCancel>,
     killed: Option<Arc<AtomicU32>>,
+    exec_details: Option<Arc<AtomicExecDetails>>,
     scanner: Option<KVScanner>,
     current: Option<(Key, Vec<u8>)>,
 }
@@ -1273,6 +1301,7 @@ impl KVStreamScanner {
             read_timeout: None,
             kill_cancel: None,
             killed: None,
+            exec_details: None,
             scanner: None,
             current: None,
         }
@@ -1305,6 +1334,7 @@ impl KVStreamScanner {
         let kill_cancel = self.kill_cancel.clone();
         let killed = self.killed.clone();
         let read_timeout = self.read_timeout;
+        let exec_details = self.exec_details.clone();
         loop {
             if let Some(kc) = kill_cancel.as_ref()
                 && kc.is_killed()
@@ -1330,6 +1360,7 @@ impl KVStreamScanner {
                         kill_cancel.as_ref(),
                         killed.as_ref(),
                         read_timeout,
+                        exec_details.as_ref(),
                         scanner.next_in_page(),
                     )
                     .await
@@ -1370,6 +1401,7 @@ impl KVStreamScanner {
                 kill_cancel.as_ref(),
                 killed.as_ref(),
                 read_timeout,
+                exec_details.as_ref(),
                 scanner.next_page(),
             )
             .await
@@ -1568,8 +1600,7 @@ mod tests {
             read_timeout: Duration::from_millis(1200),
             vars: Variables {
                 backoff_weight: 3,
-                killed: None,
-                kill_cancel: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1593,8 +1624,7 @@ mod tests {
         let weight_one = SnapshotOptions {
             vars: Variables {
                 backoff_weight: 1,
-                killed: None,
-                kill_cancel: None,
+                ..Default::default()
             },
             ..Default::default()
         };

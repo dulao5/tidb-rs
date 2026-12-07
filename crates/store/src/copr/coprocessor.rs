@@ -1033,6 +1033,9 @@ impl<S: TiKVStore> CopClient<S> {
         if vars.kill_cancel.is_none() {
             vars.kill_cancel = ctx.kill_cancel().cloned();
         }
+        if let Some(exec_details) = ctx.exec_details() {
+            vars.exec_details = Some(Arc::clone(exec_details));
+        }
         match self.build_cop_iterator(req.clone(), vars, option).await {
             Ok(mut it) => {
                 it.open(option.try_cop_lite_worker.as_ref());
@@ -3046,6 +3049,9 @@ impl<S: TiKVStore> tidb_kv::kv::Response for LazyCopResponse<S> {
             if let Some((req, mut vars, option)) = self.pending.take() {
                 if vars.kill_cancel.is_none() {
                     vars.kill_cancel = ctx.kill_cancel().cloned();
+                }
+                if let Some(exec_details) = ctx.exec_details() {
+                    vars.exec_details = Some(Arc::clone(exec_details));
                 }
                 let client = CopClient {
                     store: self.store.clone(),

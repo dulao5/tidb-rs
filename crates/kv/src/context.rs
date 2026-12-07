@@ -6,6 +6,9 @@
 //! when killed (N3 3.1 item 6, §3.3). [`Context`] is cheap to clone, as Go's derived
 //! contexts are cheap to create.
 
+use std::sync::Arc;
+
+use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_runtime::KillCancel;
 
 /// RequestSource contains the source label of the request, used for tracking resource
@@ -29,6 +32,8 @@ pub struct Context {
     kill_cancel: Option<KillCancel>,
     /// `ctx.Value(oracles.ValidateReadTSForTidbSnapshot{}) != nil`.
     validate_read_ts_for_tidb_snapshot: bool,
+    /// `ctx.Value(util.ExecDetailsKey)`.
+    exec_details: Option<Arc<AtomicExecDetails>>,
 }
 
 impl Context {
@@ -45,6 +50,7 @@ impl Context {
             request_source: Some(source),
             kill_cancel: self.kill_cancel.clone(),
             validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
+            exec_details: self.exec_details.clone(),
         }
     }
 
@@ -55,6 +61,7 @@ impl Context {
             request_source: self.request_source.clone(),
             kill_cancel: Some(cancel),
             validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
+            exec_details: self.exec_details.clone(),
         }
     }
 
@@ -66,6 +73,18 @@ impl Context {
             request_source: self.request_source.clone(),
             kill_cancel: self.kill_cancel.clone(),
             validate_read_ts_for_tidb_snapshot: enabled,
+            exec_details: self.exec_details.clone(),
+        }
+    }
+
+    /// `context.WithValue(ctx, util.ExecDetailsKey, details)` (M-GOCTX).
+    // glue: Go context.WithValue for util.ExecDetailsKey (M-GOCTX)
+    pub fn with_exec_details(&self, details: Arc<AtomicExecDetails>) -> Context {
+        Context {
+            request_source: self.request_source.clone(),
+            kill_cancel: self.kill_cancel.clone(),
+            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
+            exec_details: Some(details),
         }
     }
 
@@ -85,6 +104,12 @@ impl Context {
     // glue: Go ctx.Value(ValidateReadTSForTidbSnapshot{}) reader (M-GOCTX)
     pub fn validate_read_ts_for_tidb_snapshot(&self) -> bool {
         self.validate_read_ts_for_tidb_snapshot
+    }
+
+    /// `ctx.Value(util.ExecDetailsKey)` (M-GOCTX).
+    // glue: Go ctx.Value(util.ExecDetailsKey) reader (M-GOCTX)
+    pub fn exec_details(&self) -> Option<&Arc<AtomicExecDetails>> {
+        self.exec_details.as_ref()
     }
 }
 

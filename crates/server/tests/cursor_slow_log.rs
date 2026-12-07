@@ -763,3 +763,163 @@ async fn tidb_cursor_result_set_on_fetch_returned_is_noop_even_with_wrapped_rs()
     crs.close(ctx.as_mut()).await.unwrap();
     rc.close().unwrap();
 }
+
+/// Server-level wire test pinning `Parse_time`, `KV_total`, `PD_total`, and `Backoff_total`
+/// across `COM_QUERY` (single and multi-statement) and `COM_STMT_EXECUTE`:
+/// - `TiDBContext::parse_bytes` measures parse time into `SessionVars.duration_parse`
+///   (`Parse_time > 0` for single `COM_QUERY` and statement 0 of a multi-statement batch;
+///   `Parse_time: 0` for statement 1 after `FinishExecuteStmt` resets it, and for
+///   `COM_STMT_EXECUTE`).
+/// - None of `Parse_time`, `KV_total`, `PD_total`, `Backoff_total` appear in `# Blocked_fields:`.
+#[tokio::test]
+async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
+    let guard = SlowLogGuard::install();
+    let cap = mysql::ClientProtocol41
+        | mysql::ClientDeprecateEOF
+        | mysql::ClientMultiStatements
+        | mysql::ClientMultiResults;
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let driver =
+        TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory).with_info_schema(is);
+    let mut ctx = driver
+        .open_ctx(5004, cap, mysql::DefaultCollationID as u8, "test", None)
+        .await
+        .unwrap();
+    let se = ctx.as_tidb_session_mut().unwrap();
+    se.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let (mut client, server_task) = {
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let mut cc = ClientConn::new(5004);
+        cc.set_capability(cap);
+        cc.set_conn(BufferedReadConn::new(s));
+        cc.set_ctx(Some(ctx));
+        let task = tokio::spawn(async move {
+            cc.run().await;
+        });
+        (c, task)
+    };
+
+    // Helper: drain one or more text result sets from COM_QUERY (ClientDeprecateEOF).
+    async fn run_text_query(client: &mut tokio::io::DuplexStream, sql: &str) {
+        let mut pkt = vec![mysql::ComQuery];
+        pkt.extend_from_slice(sql.as_bytes());
+        send_pkt(client, 0, &pkt).await;
+        loop {
+            let (_, col_cnt_pkt) = recv_pkt(client).await;
+            let col_cnt = col_cnt_pkt[0] as usize;
+            assert!(
+                col_cnt >= 1,
+                "expected result set for `{sql}`, got {col_cnt_pkt:?}"
+            );
+            for _ in 0..col_cnt {
+                let _ = recv_pkt(client).await;
+            }
+            let status = loop {
+                let (_, row_pkt) = recv_pkt(client).await;
+                if row_pkt[0] == mysql::EOFHeader && row_pkt.len() < 9 {
+                    break parse_eof_status(&row_pkt);
+                }
+            };
+            if (status & mysql::ServerMoreResultsExists) == 0 {
+                break;
+            }
+        }
+    }
+
+    let parse_time_of = |rec: &str| -> f64 {
+        rec.lines()
+            .find_map(|l| l.strip_prefix("# Parse_time: "))
+            .unwrap_or_else(|| panic!("missing Parse_time in:\n{rec}"))
+            .parse::<f64>()
+            .unwrap_or_else(|e| panic!("invalid Parse_time in:\n{rec}: {e}"))
+    };
+
+    // 1. Single COM_QUERY: Parse_time > 0, all 4 timing fields present and unblocked.
+    run_text_query(&mut client, "SELECT /* timing single */ 1").await;
+    let recs = guard.records_with("timing single");
+    assert_eq!(recs.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(
+        parse_time_of(&recs[0]) > 0.0,
+        "expected Parse_time > 0 for COM_QUERY:\n{}",
+        recs[0]
+    );
+    assert!(recs[0].contains("# KV_total: 0\n"), "{}", recs[0]);
+    assert!(recs[0].contains("# PD_total: 0\n"), "{}", recs[0]);
+    assert!(recs[0].contains("# Backoff_total: 0\n"), "{}", recs[0]);
+    assert!(
+        recs[0].contains("# Blocked_fields: Mem_max,Disk_max\n"),
+        "{}",
+        recs[0]
+    );
+
+    // 2. Multi-statement COM_QUERY: stmt 0 gets Parse_time > 0, stmt 1 gets Parse_time: 0.
+    run_text_query(
+        &mut client,
+        "SELECT /* timing multi0 */ 1; SELECT /* timing multi1 */ 2",
+    )
+    .await;
+    let m0 = guard.records_with("timing multi0");
+    let m1 = guard.records_with("timing multi1");
+    assert_eq!(m0.len(), 1, "{}", guard.sink.snapshot_string());
+    assert_eq!(m1.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(
+        parse_time_of(&m0[0]) > 0.0,
+        "expected Parse_time > 0 on multi-stmt 0:\n{}",
+        m0[0]
+    );
+    assert!(
+        m1[0].contains("# Parse_time: 0\n"),
+        "expected Parse_time: 0 on multi-stmt 1:\n{}",
+        m1[0]
+    );
+
+    // 3. COM_STMT_EXECUTE: Parse_time: 0 (no SQL parse during execute).
+    let (stmt_id, _, _) = prepare_on_wire(
+        &mut client,
+        b"SELECT /* timing exec */ a FROM test.t WHERE a IN (1, 2)",
+    )
+    .await;
+    let mut exec_pkt = vec![mysql::ComStmtExecute];
+    exec_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+    exec_pkt.push(0); // CURSOR_TYPE_NO_CURSOR
+    exec_pkt.extend_from_slice(&1u32.to_le_bytes());
+    send_pkt(&mut client, 0, &exec_pkt).await;
+    let (_, col_cnt_pkt) = recv_pkt(&mut client).await;
+    assert_eq!(col_cnt_pkt[0], 1);
+    let _ = recv_pkt(&mut client).await;
+    loop {
+        let (_, row_pkt) = recv_pkt(&mut client).await;
+        if row_pkt[0] == mysql::EOFHeader && row_pkt.len() < 9 {
+            break;
+        }
+    }
+    let exec_recs = guard.records_with("timing exec");
+    assert_eq!(exec_recs.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(
+        exec_recs[0].contains("# Parse_time: 0\n"),
+        "expected Parse_time: 0 for COM_STMT_EXECUTE:\n{}",
+        exec_recs[0]
+    );
+    assert!(exec_recs[0].contains("# KV_total: 0\n"), "{}", exec_recs[0]);
+    assert!(exec_recs[0].contains("# PD_total: 0\n"), "{}", exec_recs[0]);
+    assert!(
+        exec_recs[0].contains("# Backoff_total: 0\n"),
+        "{}",
+        exec_recs[0]
+    );
+    assert!(
+        exec_recs[0].contains(
+            "# Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc,Tikv_cpu_time\n"
+        ),
+        "{}",
+        exec_recs[0]
+    );
+
+    send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
+    server_task.await.unwrap();
+}

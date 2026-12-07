@@ -70,6 +70,17 @@ pub trait SessionContext: Send {
     fn stmt_exec_details(&self) -> Option<tidb_execdetails::execdetails::StmtExecDetails> {
         None
     }
+    /// `GoCtx.Value(util.ExecDetailsKey)`: shared atomic handle carrying per-statement
+    /// client-go KV/PD/backoff wait timings for this statement.
+    // glue: the GoCtx value util.ExecDetailsKey handle (M-GOCTX)
+    fn kv_exec_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>> {
+        None
+    }
+    /// Point-in-time snapshot of [`Self::kv_exec_details_handle`] for the slow log.
+    // glue: the GoCtx value util.ExecDetailsKey snapshot (M-GOCTX)
+    fn kv_exec_details(&self) -> Option<tidb_execdetails::clientgo::ExecDetails> {
+        self.kv_exec_details_handle().map(|d| d.snapshot())
+    }
     /// `GetSessionManager()` for `KILL` statement execution (`N0` interface inversion).
     // glue: SessionManager accessor on SessionContext
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {

@@ -932,6 +932,13 @@ pub trait Oracle: Send + Sync {
     // glue: interface method oracle.Oracle.GetTimestampAsync
     fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture;
 
+    /// `GetTimestampAsync(ctx, &oracle.Option{TxnScope: scope})` with request context
+    /// (`util.ExecDetailsKey`, M-GOCTX).
+    // glue: interface method oracle.Oracle.GetTimestampAsync with Context (M-GOCTX)
+    fn get_timestamp_async_with_ctx(&self, _ctx: &Context, txn_scope: &str) -> TsFuture {
+        self.get_timestamp_async(txn_scope)
+    }
+
     /// `GetLowResolutionTimestampAsync(ctx, &oracle.Option{TxnScope: scope})`.
     // glue: interface method oracle.Oracle.GetLowResolutionTimestampAsync
     fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture;

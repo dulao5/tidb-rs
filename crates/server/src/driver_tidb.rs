@@ -1721,8 +1721,9 @@ impl QueryCtx for TiDBContext {
         self.parse_bytes(sql.as_bytes())
     }
 
-    // glue: QueryCtx.parse_bytes (raw wire bytes with GetParseParams, #582)
+    // go: session.Parse L2 (raw wire bytes with GetParseParams, #582; sets SessionVars.DurationParse)
     fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+        let parse_start = std::time::Instant::now();
         let opts = self.session.vars_mut().parse_options(true);
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let out = match tidb_parser::parse_bytes(sql, &opts) {
@@ -1736,6 +1737,8 @@ impl QueryCtx for TiDBContext {
                 return Err(err);
             }
         };
+        let dur_parse = i64::try_from(parse_start.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        self.session.vars_mut().duration_parse = dur_parse;
         let warns = out
             .warnings
             .iter()

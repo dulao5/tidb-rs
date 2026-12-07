@@ -3906,7 +3906,8 @@ fn router_refuses_all_entry_points_with_1105_when_upgrade_guard_refused() {
         Box::new(parse("SELECT 1")),
         "SELECT 1".to_owned(),
     );
-    match block_on(r.try_query_streaming(&mut p, stream_stmt, None, Duration::ZERO)) {
+    match block_on(r.try_query_streaming(&mut p, stream_stmt, None, Duration::ZERO, Duration::ZERO))
+    {
         crate::router::StreamingOutcome::Error(err) => {
             assert_eq!(tidb_base::terror::to_sql_error(&err).code, 1105);
         }
