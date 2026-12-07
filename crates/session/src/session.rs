@@ -137,7 +137,7 @@ pub struct SessCtx {
     /// Table IDs confirmed absent during an active SIEVE-miss compile retry (dropped between lookup and warm-up).
     pub(crate) nonexistent_domain_tables: std::collections::HashSet<i64>,
     /// The isolation read engines in effect before a TiKV-only re-plan of the running
-    /// statement (ruling R61, D05.3 spec §12); restored when `Compile` is done, or at the next
+    /// statement (ruling R62, D05.3 spec §12); restored when `Compile` is done, or at the next
     /// statement if planning panicked.
     pub(crate) tiflash_replan_saved_engines:
         Option<std::collections::BTreeSet<tidb_base::kv::StoreType>>,
@@ -511,12 +511,12 @@ async fn handle_external_schema_lag_retry(
 const TIFLASH_REPLAN_BLOCKS: [&str; 3] = ["DEF.MPP", "D10.1", "D10.7"];
 
 /// Whether a statement whose `Compile` failed with `err` is planned again with TiKV-only access
-/// paths (D05.3 spec §12, ruling R61; temporary until MPP execution is ported). All of: the
+/// paths (D05.3 spec §12, ruling R62; temporary until MPP execution is ported). All of: the
 /// error is a TiFlash / MPP boundary; a TiFlash access path was kept by the isolation read
 /// filter while planning; the effective isolation read engines contain both TiKV and TiFlash
 /// (a TiFlash-only setting keeps today's behaviour); MPP is not enforced
 /// (`tidb_enforce_mpp`); the statement was not re-planned already.
-// glue: TiFlash / MPP boundary re-plan guard (ruling R61, no Go counterpart)
+// glue: TiFlash / MPP boundary re-plan guard (ruling R62, no Go counterpart)
 pub(crate) fn should_replan_without_tiflash(
     vars: &SessionVars,
     err: &Error,
@@ -549,7 +549,7 @@ pub(crate) fn should_replan_without_tiflash(
 /// out of the effective isolation read engines (as `tidb_isolation_read_engines = 'tikv,tidb'`
 /// would; the system variable's value is not changed) and keeps the old set for
 /// [`restore_tiflash_replan_engines`].
-// glue: TiFlash / MPP boundary re-plan (ruling R61, no Go counterpart)
+// glue: TiFlash / MPP boundary re-plan (ruling R62, no Go counterpart)
 fn begin_replan_without_tiflash(
     core: &mut SessionCore,
     warn_count_before: i64,
@@ -575,7 +575,7 @@ fn begin_replan_without_tiflash(
 }
 
 /// Puts back the isolation read engines a TiKV-only re-plan replaced (no-op otherwise).
-// glue: TiFlash / MPP boundary re-plan (ruling R61, no Go counterpart)
+// glue: TiFlash / MPP boundary re-plan (ruling R62, no Go counterpart)
 fn restore_tiflash_replan_engines(sctx: &mut SessCtx) {
     if let Some(saved) = sctx.tiflash_replan_saved_engines.take() {
         sctx.vars.state.isolation_read_engines = saved;
@@ -2950,7 +2950,7 @@ impl Session {
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
-        // A re-plan whose planning panicked did not restore the engines (ruling R61).
+        // A re-plan whose planning panicked did not restore the engines (ruling R62).
         restore_tiflash_replan_engines(&mut self.core.sctx);
         self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
 
@@ -3064,7 +3064,7 @@ impl Session {
                                 {
                                     // Planning stopped at a TiFlash / MPP boundary before
                                     // anything ran: plan again with TiKV-only access paths
-                                    // (ruling R61, D05.3 spec §12).
+                                    // (ruling R62, D05.3 spec §12).
                                     tiflash_replanned = true;
                                     begin_replan_without_tiflash(
                                         &mut self.core,

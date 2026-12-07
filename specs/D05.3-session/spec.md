@@ -453,7 +453,7 @@ VS1-20 时记下的三处可观察差别（新栈不走短路径，Lucky 评审 
 - 会话：`PHYSICAL_BOUNDARIES` 加 D02.2（§11.1）。
 - 端到端：VS1-20 的 ab（集成记录 §2）。
 
-## 12. 表有 TiFlash 副本时改用 TiKV 重新规划（临时，裁定 R61）
+## 12. 表有 TiFlash 副本时改用 TiKV 重新规划（临时，裁定 R62）
 
 来源：#861；负责人 2026-12-07 决定（Raft 卡片 0c939155，方案 B，临时）。
 
@@ -477,13 +477,13 @@ VS1-20 时记下的三处可观察差别（新栈不走短路径，Lucky 评审 
 
 只在规划阶段：重新规划之前没有执行器打开。第一次规划中执行过的非关联子查询只读数据，退回原型时同样会再执行，与现在相同。预处理语句的 EXECUTE 也经过 `Compile`，同样重试；plan cache 的键含隔离读引擎，两种计划不会混用。默认的 `--new-stack=off` 不建新会话，不经过这里。
 
-### 12.3 用户可见的差异（裁定 R61）
+### 12.3 用户可见的差异（裁定 R62）
 
-结果行与 Go 相同；执行计划、EXPLAIN（显示 TiKV 计划，`cop[tikv]`）和性能（TiKV coprocessor 代替 TiFlash MPP）与 Go 不同。登记为 `docs/testing/rulings.toml` 的 R61（divergence，负责人批准）。
+结果行与 Go 相同；执行计划、EXPLAIN（显示 TiKV 计划，`cop[tikv]`）和性能（TiKV coprocessor 代替 TiFlash MPP）与 Go 不同。登记为 `docs/testing/rulings.toml` 的 R62（divergence，负责人批准）。
 
 ### 12.4 何时去掉
 
-MPP 执行（#853）完成后，Go 选 TiFlash / MPP 的语句新栈能照样规划和执行：删除这段重试、语句上下文的标记和裁定 R61。
+MPP 执行（#853）完成后，Go 选 TiFlash / MPP 的语句新栈能照样规划和执行：删除这段重试、语句上下文的标记和裁定 R62。
 
 ### 12.5 测试
 
@@ -495,7 +495,7 @@ MPP 执行（#853）完成后，Go 选 TiFlash / MPP 的语句新栈能照样规
 ### 12.6 本节所用 ID
 
 - DEF.MPP：TiFlash / MPP 的计划与执行（ROADMAP §7.1）；D10.1：物理算子；D10.7：index merge 路径；#852 / #853：MPP 的计划 / 执行两步
-- R61：本节的临时裁定（偏差台账）
+- R62：本节的临时裁定（偏差台账）
 
 ## 本文新增部分（§8–§11）所用 ID
 

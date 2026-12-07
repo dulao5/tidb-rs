@@ -3543,7 +3543,7 @@ fn engines(s: &Session) -> Vec<&'static str> {
 
 /// A statement over a table with a TiFlash replica stops at the TiFlash / MPP boundary when
 /// planned as Go plans it, and the session plans it again with TiKV-only access paths and
-/// runs that plan (D05.3 spec §12, ruling R61): the rows and columns are those of the same
+/// runs that plan (D05.3 spec §12, ruling R62): the rows and columns are those of the same
 /// statement without a replica; EXPLAIN shows the TiKV plan; the session's isolation read
 /// engines and `tidb_isolation_read_engines` are unchanged afterwards.
 #[test]

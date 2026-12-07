@@ -553,14 +553,14 @@ pub struct StatementContext {
     /// Whether a TiFlash access path of some table was kept by the isolation read filter
     /// while planning this statement (no Go counterpart). The session re-plans a statement
     /// that stopped at a TiFlash / MPP boundary with TiKV-only access paths when this is set
-    /// (temporary until MPP execution is ported: ruling R61, D05.3 spec §12). Atomic: the
+    /// (temporary until MPP execution is ported: ruling R62, D05.3 spec §12). Atomic: the
     /// planner sets it through the shared statement context.
-    // glue: TiFlash re-plan marker (ruling R61)
+    // glue: TiFlash re-plan marker (ruling R62)
     pub tiflash_access_path_kept: AtomicBool,
     /// Whether this statement is being planned again with TiKV-only access paths after its
-    /// first planning stopped at a TiFlash / MPP boundary (no Go counterpart; ruling R61, D05.3
+    /// first planning stopped at a TiFlash / MPP boundary (no Go counterpart; ruling R62, D05.3
     /// spec §12). The plan stands in for Go's TiFlash plan, which the plan cache does not keep.
-    // glue: TiFlash re-plan marker (ruling R61)
+    // glue: TiFlash re-plan marker (ruling R62)
     pub tiflash_replanned: AtomicBool,
     /// StaleTSOProvider is used to provide stale timestamp oracle for read-only queries.
     stale_tso_provider: Arc<Mutex<StaleTSOProvider>>,

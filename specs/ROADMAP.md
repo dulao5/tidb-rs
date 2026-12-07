@@ -242,7 +242,7 @@ DEF.MPP 不再是"只读阶段之后再说"，而是只读节点的必要能力�
 | 1（#852） | 计划：TiFlash 访问路径、代价、MPP fragment 构建 | 有 TiFlash 副本时 EXPLAIN 与 Go 一致 | 与第 0 步、EXPLAIN ANALYZE 并行 |
 | 2（#853） | 执行：MPP 任务下发、ExchangeReceiver、batch coprocessor、失败重试；client-rust fork 补 MPP 的 RPC 和 TiFlash store 处理 | 第 0 步的退回数降为 0，结果与 Go 一致 | 第 1 步之后 |
 
-过渡（负责人 2026-12-07，Raft 卡片 0c939155，方案 B，#861）：第 2 步完成之前，规划停在 TiFlash / MPP 边界、且语句考虑过 TiFlash 路径时，会话用只含 TiKV 的访问路径重新规划一次并在新栈执行（如同 Go 设 `tidb_isolation_read_engines = 'tikv,tidb'`）：结果与 Go 相同，计划、EXPLAIN 和性能不同。做法和条件见 [D05.3 spec §12](D05.3-session/spec.md)，差异登记为裁定 R61，第 2 步完成时一并去掉。
+过渡（负责人 2026-12-07，Raft 卡片 0c939155，方案 B，#861）：第 2 步完成之前，规划停在 TiFlash / MPP 边界、且语句考虑过 TiFlash 路径时，会话用只含 TiKV 的访问路径重新规划一次并在新栈执行（如同 Go 设 `tidb_isolation_read_engines = 'tikv,tidb'`）：结果与 Go 相同，计划、EXPLAIN 和性能不同。做法和条件见 [D05.3 spec §12](D05.3-session/spec.md)，差异登记为裁定 R62，第 2 步完成时一并去掉。
 
 ### 7.2 执行计划的管理和比较
 

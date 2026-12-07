@@ -652,7 +652,7 @@ pub fn is_plan_cacheable(
     }
     // glue: a plan made again with TiKV-only access paths stands in for Go's TiFlash plan,
     // which isPhysicalPlanCacheable rejects at its TiFlash TableReader: keep Go's answer
-    // (ruling R61, D05.3 spec §12)
+    // (ruling R62, D05.3 spec §12)
     if sctx
         .stmt_ctx()
         .tiflash_replanned

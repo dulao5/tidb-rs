@@ -1195,7 +1195,7 @@ pub fn filter_path_by_isolation_read(
         }
     }
     // glue: remember that a TiFlash path survived the filter, for the session's TiKV-only
-    // re-plan of a statement that stops at a TiFlash / MPP boundary (ruling R61, D05.3 spec §12)
+    // re-plan of a statement that stops at a TiFlash / MPP boundary (ruling R62, D05.3 spec §12)
     if paths.iter().any(|p| p.store_type == kv::TiFlash) {
         vars.stmt_ctx()
             .tiflash_access_path_kept
