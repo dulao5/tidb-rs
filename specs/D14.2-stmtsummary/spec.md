@@ -215,17 +215,20 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | `session.ExecuteStmt` 的 `SQLDigest`（`session.go:2047`、`2083`） | D05.3 | `tidb-session::session` | digest 传空串，`LazyTxn.onStmtStart` 直接返回 | 传 `digest.String()`：事务信息（`information_schema.tidb_trx` 的 `CURRENT_SQL_DIGEST` / `ALL_SQL_DIGESTS`）记下语句 digest |
 | `session.SetProcessInfo` 的 `pi.Digest`（`session.go:1482`） | D05.3 | 同上 | 空串 | `StmtCtx.SQLDigest()` 的 digest（`information_schema.processlist` 的 `DIGEST`） |
 | `StatementContext.GetResourceGroupTagger`（`stmtctx.go:868`） | D00.1 | `tidb-sessionctx::stmtctx` | 返回空 builder（#416） | 照 Go 设 plan digest（未算时为 nil），归一化文本非空时设 SQL digest；发往 TiKV 的 coprocessor 请求的 `ResourceGroupTag` 随之带上两个 digest，与 Go 相同 |
+| `setOptionForTopSQL`（`select.go:1304`）与存储层 `SetOption(kv.ResourceGroupTagger)`（`snapshot.go:120`、`txn_driver.go:272`） | D12.2 / D07.1 | `tidb-executor::select`、`tidb-store::driver` | 空操作，点查 / 批量点查不向 TiKV 发送 tag（#874） | 照 Go 无条件调 `snapshot.SetOption(kv.ResourceGroupTagger, sc.GetResourceGroupTagger())`；`TikvSnapshot` / `TikvTxn` 经 `KVSnapshot` 存下 tagger，并在静态 `ResourceGroupTag` 为空时按请求首 key 用 `encode_tag_with_key` 编码 `Context.resource_group_tag`（`Get` 用 `k`，`BatchGet` 用 `keys[0]`，`Iter` / `IterReverse` 用 `start` / `end`），同一非 MaxTS 快照上索引 key 与行 key 切换时自动重建底层 client-rust 快照以更新 tag |
 
 ### 4.3 仍是边界的
 
 - `GetTextToLog(keepHint=true)`：要 `parser.NormalizeKeepHint`，它需要 lexer 的 `keepHint` 模式（把所有 `/*+ */` 当作 hint 保留），没有移植；只有 slow log（`adapter_slow_log.go:247`）这样调用，新栈没有调用方。桩改为 `blocked-by:D02.2`（`NormalizeKeepHint` 属于 parser 运行时）。
 - `txnManager.OnStmtStart` 的事件名 `parser.Normalize(node.OriginalText(), ...)`：`Normalize` 已有，缺的是 Rust AST 节点上的 `OriginalText`（D02.2），事件名仍是语句种类（只进事务事件列表）。
 - `session.ExecuteStmt` 中按 SQL digest 打开优化器 debug trace 的 plan replayer 检查（`session.go:2052-2065`）与 Top SQL 注册：会话没有 plan replayer 句柄（未移植），Top SQL 是本块后续部分；debug trace 本身在规划器是 `blocked-by:D02.2`。
+- `setOptionForTopSQL` 中的 `sc.KvExecCounter`（`select.go:1313-1315`，`kv.RPCInterceptor`）：Top SQL 的 KV 执行计数器尚未移植，继续留空。
 - `updatePrevStmt`（`SessionVars.PrevStmt`，`blocked-by:D14.2`）、runaway checker（N10）、悲观锁的 resource group tag（写路径）不变。
 
 ### 4.4 已知差异
 
-无。`ResourceGroupTagBuilder` 保存 digest 的字节而不是 `*parser.Digest`（`EncodeTagWithKey` 只读字节）；空字节与 Go 的 nil digest 一样不写进 tag（Go 中非 nil 的 digest 一定是 32 字节的 SHA-256，只有 `NewDigest(nil)` 的字节为 nil）。
+- `ResourceGroupTagBuilder` 保存 digest 的字节而不是 `*parser.Digest`（`EncodeTagWithKey` 只读字节）；空字节与 Go 的 nil digest 一样不写进 tag（Go 中非 nil 的 digest 一定是 32 字节的 SHA-256，只有 `NewDigest(nil)` 的字节为 nil）。
+- **跨多表 / 多物理分区的单次 `BatchGet` 或 `Scan` 的 tag**（`client-go` `txnsnapshot/snapshot.go:619-621`、`scan.go:261-263`）：Go 的 `client-go` 对每个 region 的 RPC 分别调用 `resourceGroupTagger(req)`，以该 region 的 `req.Keys[0]` / `sreq.StartKey` 决定 `table_id` 和 `label`；`client-rust` 目前在 `TransactionOptions` / `ScanOptions` 上只接受静态 `resource_group_tag: Vec<u8>`，因此 `KVSnapshot::batch_get` 与 `scan_stream_with_context` 按整次调用的首 key（`keys[0]`，或扫描起点 `start` / 反向 `end`）编码一次 tag。对非分区表及单分区上的点查与批量点查（含唯一索引两阶段：第一阶段全索引 key、第二阶段全行 key），所有 key 具有相同的 `(table_id, label)`，发往 TiKV 的字节与 Go 逐字节一致；若单次 `BatchGet` 或 `Scan` 跨多个物理分区 / 不同表且落在不同 region，后续 region 会复用首 key 的 `(table_id, label)`（两个 digest 仍相同）。这是内部可观测标签差异，不影响查询结果。
 
 ### 4.5 测试
 
@@ -233,6 +236,9 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - `adapter::tests::plan_replayer_capture_stops_only_with_a_matching_task`：不匹配的任务（别的 SQL digest、同 SQL digest 不同 plan digest）语句照常执行；匹配（`*` 或本语句的 plan digest）时在构建执行器之前停在 dump 任务的边界（`X`），point get 快速路径在读 start ts 之前停下；连续采集对已采过的 key 不再发送。
 - `tidb-sessionctx` `resource_group_tagger_carries_the_digests`：没有文本、没有 plan digest 时两者都不设；有时 tag 的编码整串等于手工编码的 `tipb.ResourceGroupTag`。
 - `tidb-session` `statement_sql_digest_reaches_the_process_info_and_execute`：`SELECT 1` 的 process info digest 等于 Go v8.5.8 服务器给出的 digest；PREPARE 存下的归一化文本和 digest 整值比较；EXECUTE 取预处理语句里存的值（`InitSQLDigest`），不重新归一化。
+- `tidb-session` `resource_group_tag_reaches_mock_store_on_cop_point_get_and_batch_point_get`（#874）：通过 mock store 实际执行 coprocessor 范围查询、主键 / 唯一索引点查（文本与预处理快速路径，含缓存执行器复用）、主键 / 唯一索引批量点查，核对返回行与列元数据，并验证发往 mock store 的真实请求携带完整的 `tipb.ResourceGroupTag`（SQL digest、plan digest、`table_id` 与 row/index `label`，逐字节一致）。
+- `tidb-store` `scanner_stream::resource_group_tagger_wire_bytes_on_get_batch_get_and_scan` 与 `tikv::tests`（#874）：经内存 gRPC mock TiKV 验证 `TikvSnapshot` / `TikvTxn` 的 `Get`、`BatchGet`、`Iter` / `IterReverse` 在真实 `kvrpcpb::Context.resource_group_tag` 线上字节、同一非 MaxTS 快照从索引 key 切到行 key 时重建更新 tag、以及静态 `ResourceGroupTag` 优先于动态 `ResourceGroupTagger`。
+- 实机 playground 端到端对照（patched TiKV，`crates/store/tests/resource_group_tag_e2e.rs` 的 `live_playground_resource_group_tag_matches_go_byte_for_byte`，`#[ignore]`，#874）：订阅 TiKV 的 `ResourceMeteringPubSub::Subscribe`，对比 Go v8.5.8 与 `tidb-rs --new-stack=strict` 在点查（主键与唯一索引，含自动提交 MaxTS 与显式事务非 MaxTS）、批量点查（主键与唯一索引）及 coprocessor 范围查询上到达 TiKV 的 9 条原始 `resource_group_tag` 字节逐字节一致。
 - 没有新的 govec 记录：用到的纯函数（`NormalizeDigest`、`DigestNormalized`）已由 `explain` 领域的 `sql_digest` 记录覆盖；本部分改的都是调用处。
 
 ### 4.6 维护者已定

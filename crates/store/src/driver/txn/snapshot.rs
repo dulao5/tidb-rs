@@ -264,7 +264,14 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             kv_snapshot.set_resource_group_tag(assert_type::<Vec<u8>>(val, "ResourceGroupTag"));
         }
         o::ResourceGroupTagger => {
-            // tikvrpc.ResourceGroupTagger / *kv.ResourceGroupTagBuilder: no Rust type yet.
+            if let Some(tagger) = val.downcast_ref::<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>()
+            {
+                kv_snapshot.set_resource_group_tagger(Some(Arc::clone(tagger)));
+            } else if let Some(tagger) =
+                val.downcast_ref::<Option<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>>()
+            {
+                kv_snapshot.set_resource_group_tagger(tagger.clone());
+            }
         }
         o::ReadReplicaScope => {
             kv_snapshot.set_read_replica_scope(assert_type::<String>(val, "ReadReplicaScope"));
@@ -317,10 +324,10 @@ impl Snapshot for TikvSnapshot {
     /// The option values are the Rust types of Go's: `kv.IsoLevel`, `isize` for Go's `int`,
     /// `bool`, `u64`, `kv.ReplicaReadType`, `u32`, `Option<()>` for the runtime stats (client-
     /// rust has no `SnapshotRuntimeStats`; `None` is Go's nil), `Vec<metapb::StoreLabel>`,
-    /// `Vec<u8>`, `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The RPC interceptor and
-    /// resource group tagger have no Rust type yet (no caller), and snapshot `ReplicaReadAdjuster`
-    /// wiring awaits `D10.5` PointGet/BatchGet row-size estimation: they are accepted and not
-    /// applied.
+    /// `Vec<u8>`, `Arc<ResourceGroupTagBuilder>` / `Option<Arc<ResourceGroupTagBuilder>>`,
+    /// `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The RPC interceptor has no Rust
+    /// type yet, and snapshot `ReplicaReadAdjuster` wiring awaits `D10.5` PointGet/BatchGet
+    /// row-size estimation: those two are accepted and not applied.
     // go: tikvSnapshot.SetOption L1
     fn set_option(&self, opt: isize, val: OptionValue) {
         if opt == tidb_kv::option::SnapInterceptor {

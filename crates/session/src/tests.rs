@@ -60,8 +60,33 @@ impl GlobalVarAccessor for Defaults {
 /// The rows of the mock store (key → value), shared by its snapshots.
 type MockRows = Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>;
 
+/// Captured `(op, encoded_resource_group_tag)` per KV / coprocessor request sent through
+/// [`MockStore`].
+type CapturedTags = Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>;
+
 /// A snapshot of the mock store: it has the rows a test put there (none by default).
-struct MockSnapshot(MockRows);
+struct MockSnapshot {
+    rows: MockRows,
+    tagger: Mutex<Option<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>>,
+    captured_tags: CapturedTags,
+}
+
+impl MockSnapshot {
+    fn new(rows: MockRows, captured_tags: CapturedTags) -> Self {
+        Self {
+            rows,
+            tagger: Mutex::new(None),
+            captured_tags,
+        }
+    }
+
+    fn record_tag(&self, op: &'static str, first_key: &[u8]) {
+        let tag = self.tagger.lock().as_ref().map_or_else(Vec::new, |t| {
+            tidb_store::util::resourcegrouptag::encode_tag_with_key(t, first_key)
+        });
+        self.captured_tags.lock().push((op, tag));
+    }
+}
 
 impl Getter for MockSnapshot {
     fn get<'a>(
@@ -70,7 +95,8 @@ impl Getter for MockSnapshot {
         k: &'a Key,
         _: &'a [GetOption],
     ) -> KvFuture<'a, ValueEntry> {
-        let v = self.0.lock().get(&k.0).cloned();
+        self.record_tag("get", &k.0);
+        let v = self.rows.lock().get(&k.0).cloned();
         Box::pin(async move {
             match v {
                 Some(v) => Ok(tidb_kv::kv::new_value_entry(v, 0)),
@@ -103,7 +129,9 @@ impl BatchGetter for MockSnapshot {
         keys: &'a [Key],
         _: &'a [BatchGetOption],
     ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
-        let rows = self.0.lock();
+        let first_key = keys.first().map_or(&[][..], |k| k.0.as_slice());
+        self.record_tag("batch_get", first_key);
+        let rows = self.rows.lock();
         let found: HashMap<Vec<u8>, ValueEntry> = keys
             .iter()
             .filter_map(|k| {
@@ -115,7 +143,18 @@ impl BatchGetter for MockSnapshot {
     }
 }
 impl Snapshot for MockSnapshot {
-    fn set_option(&self, _: isize, _: OptionValue) {}
+    fn set_option(&self, opt: isize, val: OptionValue) {
+        if opt == tidb_kv::option::ResourceGroupTagger {
+            if let Some(tagger) = val.downcast_ref::<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>()
+            {
+                *self.tagger.lock() = Some(Arc::clone(tagger));
+            } else if let Some(tagger) =
+                val.downcast_ref::<Option<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>>()
+            {
+                *self.tagger.lock() = tagger.clone();
+            }
+        }
+    }
 }
 
 /// A read-only transaction.
@@ -123,6 +162,7 @@ struct MockTxn {
     start_ts: u64,
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
+    captured_tags: CapturedTags,
 }
 
 impl Getter for MockTxn {
@@ -193,7 +233,10 @@ impl Transaction for MockTxn {
         true
     }
     fn get_snapshot(&self) -> Arc<dyn Snapshot> {
-        Arc::new(MockSnapshot(Arc::clone(&self.rows)))
+        Arc::new(MockSnapshot::new(
+            Arc::clone(&self.rows),
+            Arc::clone(&self.captured_tags),
+        ))
     }
     fn is_pessimistic(&self) -> bool {
         false
@@ -210,6 +253,7 @@ struct MockStore {
     waits: Arc<AtomicUsize>,
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
+    captured_tags: CapturedTags,
 }
 
 impl MockStore {
@@ -253,19 +297,27 @@ impl Storage for MockStore {
         self.log.lock().push(format!("begin {start_ts}"));
         let log = Arc::clone(&self.log);
         let rows = Arc::clone(&self.rows);
+        let captured_tags = Arc::clone(&self.captured_tags);
         Box::pin(async move {
             Ok(Box::new(MockTxn {
                 start_ts,
                 log,
                 rows,
+                captured_tags,
             }) as Box<dyn Transaction>)
         })
     }
     fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
-        Arc::new(MockSnapshot(Arc::clone(&self.rows)))
+        Arc::new(MockSnapshot::new(
+            Arc::clone(&self.rows),
+            Arc::clone(&self.captured_tags),
+        ))
     }
     fn get_client(&self) -> Arc<dyn Client> {
-        Arc::new(MockClient(Arc::clone(&self.rows)))
+        Arc::new(MockClient {
+            rows: Arc::clone(&self.rows),
+            captured_tags: Arc::clone(&self.captured_tags),
+        })
     }
     fn close(&self) -> Result<(), Error> {
         Ok(())
@@ -2547,7 +2599,10 @@ fn pushed_down_overflow_is_tikv_error_with_sqlstate_22003() {
 /// key ranges from `MockStore.rows`, executes pushed-down `TableScan` / `Selection` / `TopN`
 /// / `Limit`, and encodes the result as a `tipb::SelectResponse` (`TypeChunk` or
 /// `TypeDefault`). Used by session integration tests (`sbtest_results`, range queries).
-struct MockClient(MockRows);
+struct MockClient {
+    rows: MockRows,
+    captured_tags: CapturedTags,
+}
 
 struct MockCopSubset(Vec<u8>);
 
@@ -2877,8 +2932,18 @@ impl Client for MockClient {
             .as_ref()
             .map(|krs| krs.clone().append_self_to(Vec::new()))
             .unwrap_or_default();
+        let first_key = key_ranges
+            .first()
+            .map_or(&[][..], |kr| kr.start_key.0.as_slice());
+        let cop_tag = req
+            .resource_group_tagger
+            .as_ref()
+            .map_or_else(Vec::new, |t| {
+                tidb_store::util::resourcegrouptag::encode_tag_with_key(t, first_key)
+            });
+        self.captured_tags.lock().push(("cop", cop_tag));
         let mut matched: Vec<(Vec<u8>, Vec<u8>)> = {
-            let store = self.0.lock();
+            let store = self.rows.lock();
             store
                 .iter()
                 .filter(|(k, _)| {
@@ -6603,4 +6668,304 @@ fn statement_sql_digest_reaches_the_process_info_and_execute() {
         ("prepared", &tidb_parser::digest_normalized("prepared"))
     );
     s.drop_prepared_stmt(info.stmt_id).unwrap();
+}
+
+/// End-to-end mock-store check that `tipb.ResourceGroupTag` carries both SQL and plan digests
+/// (along with `table_id` and row/index `label`) across coprocessor, point get (PK, unique
+/// index, and prepared fast path with cached executor reuse), and batch point get (PK and
+/// unique index) requests (#874).
+#[test]
+fn resource_group_tag_reaches_mock_store_on_cop_point_get_and_batch_point_get() {
+    use protobuf::Message as _;
+    use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+
+    let table_id = 120i64;
+    let uk_index_id = 2i64;
+    let col = |id: i64, name: &str, tp: u8, flags: usize| {
+        let mut ft = FieldType::new(tp);
+        ft.add_flag(flags);
+        if tp == tidb_base::mysql::TypeString {
+            ft.set_flen(16);
+            ft.set_charset("utf8mb4");
+            ft.set_collate("utf8mb4_bin");
+        }
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let uk_idx = Arc::new(IndexInfo {
+        id: uk_index_id,
+        name: CIStr::new("uk_u"),
+        table: CIStr::new("t_rg"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("u"),
+            offset: 2,
+            length: -1,
+            ..Default::default()
+        }]),
+        state: StatePublic,
+        unique: true,
+        ..Default::default()
+    });
+    let t_rg = TableInfo {
+        id: table_id,
+        dbid: 2,
+        name: CIStr::new("t_rg"),
+        columns: Some(vec![
+            col(
+                1,
+                "id",
+                tidb_base::mysql::TypeLonglong,
+                tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag,
+            ),
+            col(2, "c", tidb_base::mysql::TypeString, 0),
+            col(
+                3,
+                "u",
+                tidb_base::mysql::TypeLonglong,
+                tidb_base::mysql::UniqueKeyFlag | tidb_base::mysql::NotNullFlag,
+            ),
+        ]),
+        indices: Some(vec![Arc::clone(&uk_idx)]),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 3,
+        ..Default::default()
+    };
+
+    // Seed rows (1, "a", 10), (2, "b", 20) and unique index entries for u = 10, 20.
+    for (id, c, u) in [(1i64, "a", 10i64), (2, "b", 20)] {
+        let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+        enc.enable = true;
+        let mut dc = tidb_types::datum::Datum::default();
+        dc.set_string(c.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+        let du = tidb_types::datum::new_int_datum(u);
+        let row_val =
+            tidb_tablecodec::encode_row(None, &[dc, du.clone()], &[2, 3], None, Some(&mut enc))
+                .unwrap();
+        let handle = tidb_kv::Handle::Int(tidb_kv::key::IntHandle(id));
+        let row_key = tidb_tablecodec::encode_row_key_with_handle(table_id, &handle);
+        store.rows.lock().insert(row_key.0, row_val);
+
+        let mut enc_u = Vec::new();
+        tidb_codec::encode_key(&tidb_base::gostd::time::utc(), &mut enc_u, &[du]).unwrap();
+        let idx_key = tidb_tablecodec::encode_index_seek_key(table_id, uk_index_id, &enc_u);
+        let idx_val = tidb_tablecodec::encode_handle_in_unique_index_value(&handle, false);
+        store.rows.lock().insert(idx_key.0, idx_val);
+    }
+
+    let is = sbtest_info_schema_and(1, Some(("utf8mb4", "utf8mb4_bin")), vec![t_rg]);
+    let cache = new_test_cache();
+    let mut s = cached_session(&store, is, &cache);
+    s.vars_mut().current_db = "test".to_owned();
+
+    let expected_tag_bytes =
+        |sql_digest: &[u8], plan_digest: &[u8], label: tipb::ResourceGroupTagLabel| -> Vec<u8> {
+            let mut tag = tipb::ResourceGroupTag::default();
+            tag.set_sql_digest(sql_digest.to_vec());
+            tag.set_plan_digest(plan_digest.to_vec());
+            tag.set_table_id(table_id);
+            tag.set_label(label);
+            tag.write_to_bytes().unwrap()
+        };
+
+    let run_query = |s: &mut Session, sql: &str| -> (Vec<Vec<String>>, Vec<u8>, Vec<u8>) {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("a result set");
+        let fields = rs.fields(s).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column_name.l, "c");
+        assert_eq!(
+            fields[0].column_type.get_type(),
+            tidb_base::mysql::TypeString
+        );
+        let rows = drain_text(s, &mut rs);
+        block_on(rs.close(s)).unwrap();
+        let (_, sql_digest) = s.vars().stmt_ctx().sql_digest();
+        let (_, plan_digest) = s.vars().stmt_ctx().get_plan_digest();
+        let sql_bytes = sql_digest.bytes().to_vec();
+        let plan_bytes = plan_digest.expect("plan digest computed").bytes().to_vec();
+        assert_eq!(sql_bytes.len(), 32, "{sql}");
+        assert_eq!(plan_bytes.len(), 32, "{sql}");
+        (rows, sql_bytes, plan_bytes)
+    };
+
+    // 1. Coprocessor range scan: DistSQLContext captures tagger after GetPlanDigest.
+    store.captured_tags.lock().clear();
+    let (rows, sql_d, plan_d) = run_query(&mut s, "SELECT c FROM t_rg WHERE id BETWEEN 1 AND 2");
+    assert_eq!(rows, vec![vec!["a".to_owned()], vec!["b".to_owned()]]);
+    let captured = std::mem::take(&mut *store.captured_tags.lock());
+    assert_eq!(captured.len(), 1, "{captured:?}");
+    assert_eq!(captured[0].0, "cop");
+    assert_eq!(
+        captured[0].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+        )
+    );
+
+    // 2. PointGet by PK (text protocol).
+    let (rows, sql_d, plan_d) = run_query(&mut s, "SELECT c FROM t_rg WHERE id = 1");
+    assert_eq!(rows, vec![vec!["a".to_owned()]]);
+    let captured = std::mem::take(&mut *store.captured_tags.lock());
+    assert_eq!(captured.len(), 1, "{captured:?}");
+    assert_eq!(captured[0].0, "get");
+    assert_eq!(
+        captured[0].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+        )
+    );
+
+    // 3. PointGet by unique index: index Get carries LabelIndex, row Get carries LabelRow.
+    let (rows, sql_d, plan_d) = run_query(&mut s, "SELECT c FROM t_rg WHERE u = 10");
+    assert_eq!(rows, vec![vec!["a".to_owned()]]);
+    let captured = std::mem::take(&mut *store.captured_tags.lock());
+    assert_eq!(captured.len(), 2, "{captured:?}");
+    assert_eq!(captured[0].0, "get");
+    assert_eq!(
+        captured[0].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelIndex
+        )
+    );
+    assert_eq!(captured[1].0, "get");
+    assert_eq!(
+        captured[1].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+        )
+    );
+
+    // 4. Prepared PointGet fast path (ExecStmt.PointGet) + cached PointGetExecutor reuse.
+    let info = block_on(s.prepare_stmt("SELECT c FROM t_rg WHERE id = ?")).unwrap();
+    for (param_id, expected_c) in [(1i64, "a"), (2, "b")] {
+        store.captured_tags.lock().clear();
+        let mut rs = block_on(s.execute_prepared_stmt(
+            info.stmt_id,
+            vec![tidb_types::datum::new_int_datum(param_id)],
+        ))
+        .unwrap()
+        .expect("a result set");
+        let fields = rs.fields(&s).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].column_name.l, "c");
+        assert_eq!(
+            fields[0].column_type.get_type(),
+            tidb_base::mysql::TypeString
+        );
+        let rows = drain_text(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+        assert_eq!(rows, vec![vec![expected_c.to_owned()]]);
+        let (_, sql_d) = s.vars().stmt_ctx().sql_digest();
+        let (_, plan_d) = s.vars().stmt_ctx().get_plan_digest();
+        let captured = std::mem::take(&mut *store.captured_tags.lock());
+        assert_eq!(captured.len(), 1, "param {param_id}: {captured:?}");
+        assert_eq!(captured[0].0, "get");
+        assert_eq!(
+            captured[0].1,
+            expected_tag_bytes(
+                sql_d.bytes(),
+                plan_d.expect("plan digest").bytes(),
+                tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+            )
+        );
+    }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+
+    // 5. BatchPointGet by PK.
+    let (mut rows, sql_d, plan_d) = run_query(&mut s, "SELECT c FROM t_rg WHERE id IN (1, 2)");
+    rows.sort();
+    assert_eq!(rows, vec![vec!["a".to_owned()], vec!["b".to_owned()]]);
+    let captured = std::mem::take(&mut *store.captured_tags.lock());
+    assert_eq!(captured.len(), 1, "{captured:?}");
+    assert_eq!(captured[0].0, "batch_get");
+    assert_eq!(
+        captured[0].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+        )
+    );
+
+    // 6. BatchPointGet by unique index: BatchGet on index keys (LabelIndex) then row keys (LabelRow).
+    let (mut rows, sql_d, plan_d) = run_query(&mut s, "SELECT c FROM t_rg WHERE u IN (10, 20)");
+    rows.sort();
+    assert_eq!(rows, vec![vec!["a".to_owned()], vec!["b".to_owned()]]);
+    let captured = std::mem::take(&mut *store.captured_tags.lock());
+    assert_eq!(captured.len(), 2, "{captured:?}");
+    assert_eq!(captured[0].0, "batch_get");
+    assert_eq!(
+        captured[0].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelIndex
+        )
+    );
+    assert_eq!(captured[1].0, "batch_get");
+    assert_eq!(
+        captured[1].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+        )
+    );
+
+    // 7. Explicit transaction (non-MaxTS snapshot) for PointGet & BatchPointGet by unique index:
+    //    both phases carry the current statement's digests and the right row/index label.
+    assert!(
+        block_on(s.execute_stmt(parse("BEGIN"), "BEGIN"))
+            .unwrap()
+            .is_none()
+    );
+    let (rows, sql_d, plan_d) = run_query(&mut s, "SELECT c FROM t_rg WHERE u = 20");
+    assert_eq!(rows, vec![vec!["b".to_owned()]]);
+    let captured = std::mem::take(&mut *store.captured_tags.lock());
+    assert_eq!(captured.len(), 2, "{captured:?}");
+    assert_eq!(captured[0].0, "get");
+    assert_eq!(
+        captured[0].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelIndex
+        )
+    );
+    assert_eq!(captured[1].0, "get");
+    assert_eq!(
+        captured[1].1,
+        expected_tag_bytes(
+            &sql_d,
+            &plan_d,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+        )
+    );
+    assert!(
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT"))
+            .unwrap()
+            .is_none()
+    );
 }

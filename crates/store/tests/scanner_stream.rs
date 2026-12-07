@@ -27,8 +27,8 @@ use tidb_kv::kv::{
 };
 use tidb_kv::option::{
     ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel, NotFillCache, Priority,
-    RequestSourceInternal, RequestSourceType, ResourceGroupName, ResourceGroupTag, SampleStep,
-    ScanBatchSize, SnapInterceptor, TaskID, TiKVClientReadTimeout,
+    RequestSourceInternal, RequestSourceType, ResourceGroupName, ResourceGroupTag,
+    ResourceGroupTagger, SampleStep, ScanBatchSize, SnapInterceptor, TaskID, TiKVClientReadTimeout,
 };
 use tidb_kv::version::new_version;
 use tidb_kv::{Context, Key};
@@ -1456,4 +1456,143 @@ async fn pd_oracle_validate_read_ts_and_store_safe_ts() {
     cluster.store.kv_store().update_safe_ts().await.unwrap();
     assert_eq!(cluster.store.get_min_safe_ts("global"), expected_safe_ts);
     assert_eq!(cluster.store.get_min_safe_ts(""), expected_safe_ts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_group_tagger_wire_bytes_on_get_batch_get_and_scan() {
+    use protobuf::Message as _;
+    use tidb_kv::key::{Handle, IntHandle};
+    use tidb_tablecodec::tablecodec::{encode_index_seek_key, encode_row_key_with_handle};
+
+    let cluster = MockCluster::start(&[]).await;
+    let row_key = encode_row_key_with_handle(110, &Handle::Int(IntHandle(1)));
+    let row_key_next = row_key.prefix_next();
+    let idx_key = encode_index_seek_key(110, 2, b"u1");
+    let idx_key_next = idx_key.prefix_next();
+    cluster.set_kv(&row_key.0, b"row-val");
+    cluster.set_kv(&idx_key.0, b"idx-val");
+
+    let sql_digest = vec![0xaa; 32];
+    let plan_digest = vec![0xbb; 32];
+    let mut builder = tidb_kv::copr::new_resource_group_tag_builder();
+    builder
+        .set_sql_digest(Some(sql_digest.clone()))
+        .set_plan_digest(Some(plan_digest.clone()));
+    let builder = Arc::new(builder);
+
+    let expected_idx_tag =
+        tidb_store::util::resourcegrouptag::encode_tag_with_key(&builder, &idx_key.0);
+    let expected_row_tag =
+        tidb_store::util::resourcegrouptag::encode_tag_with_key(&builder, &row_key.0);
+    assert_ne!(expected_idx_tag, expected_row_tag);
+
+    let decode_tag = |bytes: &[u8]| {
+        let mut tag = tipb::ResourceGroupTag::default();
+        tag.merge_from_bytes(bytes).expect("valid ResourceGroupTag");
+        tag
+    };
+
+    // 1. Non-MaxTS TikvSnapshot: index lookup followed by row lookup on the SAME snapshot
+    //    must update Context.resource_group_tag from LabelIndex to LabelRow.
+    let snap = cluster.store.get_snapshot(new_version(100));
+    snap.set_option(ResourceGroupTagger, Box::new(Arc::clone(&builder)));
+    let ctx = Context::background();
+
+    assert_eq!(
+        snap.get(&ctx, &idx_key, &[]).await.unwrap().value,
+        b"idx-val"
+    );
+    assert_eq!(
+        snap.get(&ctx, &row_key, &[]).await.unwrap().value,
+        b"row-val"
+    );
+    let _ = snap
+        .batch_get(&ctx, std::slice::from_ref(&idx_key), &[])
+        .await
+        .unwrap();
+    let _ = snap
+        .batch_get(&ctx, std::slice::from_ref(&row_key), &[])
+        .await
+        .unwrap();
+    let _ = drain_iter(snap.iter(&row_key, &row_key_next).await.unwrap())
+        .await
+        .unwrap();
+    let _ = drain_iter(snap.iter_reverse(&idx_key_next, &idx_key).await.unwrap())
+        .await
+        .unwrap();
+
+    let rec = cluster.take_recorded();
+    assert_eq!(rec.len(), 6, "{rec:?}");
+    assert_eq!(rec[0].method, "get");
+    assert_eq!(rec[0].resource_group_tag, expected_idx_tag);
+    let decoded_idx = decode_tag(&rec[0].resource_group_tag);
+    assert_eq!(decoded_idx.get_sql_digest(), sql_digest.as_slice());
+    assert_eq!(decoded_idx.get_plan_digest(), plan_digest.as_slice());
+    assert_eq!(decoded_idx.get_table_id(), 110);
+    assert_eq!(
+        decoded_idx.get_label(),
+        tipb::ResourceGroupTagLabel::ResourceGroupTagLabelIndex
+    );
+
+    assert_eq!(rec[1].method, "get");
+    assert_eq!(rec[1].resource_group_tag, expected_row_tag);
+    let decoded_row = decode_tag(&rec[1].resource_group_tag);
+    assert_eq!(decoded_row.get_sql_digest(), sql_digest.as_slice());
+    assert_eq!(decoded_row.get_plan_digest(), plan_digest.as_slice());
+    assert_eq!(decoded_row.get_table_id(), 110);
+    assert_eq!(
+        decoded_row.get_label(),
+        tipb::ResourceGroupTagLabel::ResourceGroupTagLabelRow
+    );
+
+    assert_eq!(rec[2].method, "batch_get");
+    assert_eq!(rec[2].resource_group_tag, expected_idx_tag);
+    assert_eq!(rec[3].method, "batch_get");
+    assert_eq!(rec[3].resource_group_tag, expected_row_tag);
+    assert_eq!(rec[4].method, "scan");
+    assert_eq!(rec[4].resource_group_tag, expected_row_tag);
+    assert_eq!(rec[5].method, "scan");
+    assert_eq!(
+        rec[5].resource_group_tag,
+        tidb_store::util::resourcegrouptag::encode_tag_with_key(&builder, &idx_key_next.0)
+    );
+
+    // 2. Explicit static ResourceGroupTag overrides ResourceGroupTagger; clearing it restores
+    //    the tagger.
+    snap.set_option(ResourceGroupTag, Box::new(b"static-override".to_vec()));
+    assert_eq!(
+        snap.get(&ctx, &row_key, &[]).await.unwrap().value,
+        b"row-val"
+    );
+    snap.set_option(ResourceGroupTag, Box::new(Vec::<u8>::new()));
+    assert_eq!(
+        snap.get(&ctx, &row_key, &[]).await.unwrap().value,
+        b"row-val"
+    );
+    let rec = cluster.take_recorded();
+    assert_eq!(rec.len(), 2, "{rec:?}");
+    assert_eq!(rec[0].resource_group_tag, b"static-override");
+    assert_eq!(rec[1].resource_group_tag, expected_row_tag);
+
+    // 3. TikvTxn::set_option(ResourceGroupTagger, ...) forwards to txn reads and its snapshot.
+    let mut txn = cluster
+        .store
+        .begin(&[TxnOption::StartTS(100)])
+        .await
+        .unwrap();
+    txn.set_option(ResourceGroupTagger, Box::new(Arc::clone(&builder)));
+    assert_eq!(
+        txn.get(&ctx, &row_key, &[]).await.unwrap().value,
+        b"row-val"
+    );
+    let _ = txn
+        .batch_get(&ctx, std::slice::from_ref(&idx_key), &[])
+        .await
+        .unwrap();
+    let rec = cluster.take_recorded();
+    assert_eq!(rec.len(), 2, "{rec:?}");
+    assert_eq!(rec[0].method, "get");
+    assert_eq!(rec[0].resource_group_tag, expected_row_tag);
+    assert_eq!(rec[1].method, "batch_get");
+    assert_eq!(rec[1].resource_group_tag, expected_idx_tag);
 }

@@ -44,7 +44,7 @@ BatchPointGet、TableReader（VS1-34）、IndexReader、IndexLookUp、IndexMerge
 | `buildPointGet` | 缓存表（`getCacheTable`） | `blocked-by:D06.4`（第 2 部分） |
 | `buildPointGet` | `tidb_replica_read=closest-adaptive`（`GetAvgRowSize`） | `blocked-by:D10.8` |
 | `verifyTxnScope` | 非 global 的 txn scope（`distsql.VerifyTxnScope`） | `blocked-by:D07.3` |
-| `Open` | `setOptionForTopSQL`（D12.2） | 不设置：resource group tagger 属于 Top SQL（D14.2），ROADMAP §3 决定不记录；快照本来也忽略这个选项 |
+| `Open` | `setOptionForTopSQL`（D12.2） | 照 Go 无条件设置 `kv.ResourceGroupTagger`（#874，见 D14.2 spec §4）；`sc.KvExecCounter`（`kv.RPCInterceptor`）仍未移植 |
 | `buildIndexUsageReporter` | 语句的 index usage collector（D11.2） | 没有语句带 collector，所以没有 reporter（Go 的 nil），也不为它预加载统计 |
 | failpoint | `assertPointReplicaOption`、`pointGetRepeatableReadTest-*` | 不移植（测试钩子） |
 
