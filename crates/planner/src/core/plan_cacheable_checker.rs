@@ -650,6 +650,16 @@ pub fn is_plan_cacheable(
             "plan is too large(decided by the variable @@tidb_plan_cache_max_plan_size)".to_owned(),
         ));
     }
+    // glue: a plan made again with TiKV-only access paths stands in for Go's TiFlash plan,
+    // which isPhysicalPlanCacheable rejects at its TiFlash TableReader: keep Go's answer
+    // (ruling R62, D05.3 spec §12)
+    if sctx
+        .stmt_ctx()
+        .tiflash_replanned
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Ok((false, "TiFlash plan is un-cacheable".to_owned()));
+    }
     is_physical_plan_cacheable(sctx, pp, param_num, limit_param_num, false)
 }
 

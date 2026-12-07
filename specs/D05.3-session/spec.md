@@ -453,6 +453,53 @@ VS1-20 时记下的三处可观察差别（新栈不走短路径，Lucky 评审 
 - 会话：`PHYSICAL_BOUNDARIES` 加 D02.2（§11.1）。
 - 端到端：VS1-20 的 ab（集成记录 §2）。
 
+## 12. 表有 TiFlash 副本时改用 TiKV 重新规划（临时，裁定 R62）
+
+来源：#861；负责人 2026-12-07 决定（Raft 卡片 0c939155，方案 B，临时）。
+
+### 12.1 问题
+
+表有可用的 TiFlash 副本时，规划器会多出一条 TiFlash 访问路径。Go v8.5.8 在 TPC-H SF1 上 22 条查询都选 MPP。新栈的规划器到 TiFlash / MPP 的边界就停下：MPP join / agg 等（`blocked-by:DEF.MPP`）、TiFlash 表扫描（`find_best_task.rs` 的 `convertToTableScan`，`D10.1`）、多出的这条路径让 `generateIndexMergePath` 的"有 OR 且不止一条路径"成立（`stats.rs`，`D10.7`）。语句退回原型，原型也做不了，客户端在 fallback 和 strict 两种模式下都收到 1235（Q1、3、5、6、7、8、9、10、12、13、14、19）；同样的语句没有副本时新栈能执行。
+
+### 12.2 做法
+
+在 MPP 执行（#853）完成之前：会话执行语句时，`Compile` 失败后（`ExecuteStmt` 中 `Compile` 的重试循环，与 SIEVE 表缓存未命中的重试在同一处，`session.rs` 的 `should_replan_without_tiflash`），下列条件**全部**满足时重新规划一次：
+
+1. 错误是 `blocked`，块是 `DEF.MPP`、`D10.1`、`D10.7` 之一；其他块的边界不重试；
+2. 这次规划中，至少有一个表的 TiFlash 访问路径通过了隔离读过滤（`filterPathByIsolationRead` 处记在语句上下文的标记 `tiflash_access_path_kept`，胶水）；
+3. 当前生效的隔离读引擎同时含 TiKV 和 TiFlash。用户把 `tidb_isolation_read_engines` 设成不含 TiKV（如 `'tiflash'`、`'tiflash,tidb'`）时 Go 不会读 TiKV，不重试，保持现状（1235 / 回退）；
+4. 没有强制 MPP（`tidb_enforce_mpp = ON` 且允许 MPP）。强制 MPP 时用 TiKV 重新规划会在 EXPLAIN 中出现"隔离读引擎不含 tiflash"的 MPP 警告，与用户看到的设置矛盾，所以不重试，保持现状；
+5. 本语句还没有重新规划过（只重试一次），并且 `Compile` 交回了语句（失败发生在计划交给执行之前，没有执行器打开）。
+
+重新规划时：截掉第一次规划追加的 warning；把会话生效的隔离读引擎集合（Go 的 `SessionVars.IsolationReadEngines`）临时去掉 TiFlash，效果等于 Go 中设 `tidb_isolation_read_engines = 'tikv,tidb'`；系统变量的值不改（`SELECT @@tidb_isolation_read_engines` 看到的仍是用户的设置）；然后再调用一次 `Compile`。`Compile` 的循环结束后恢复原来的集合；万一规划中 panic、没来得及恢复，下一条语句开始时恢复。重新规划后仍停在边界的，按原来的方式回退或报错。
+
+重新规划时还在语句上下文记一个标记（`tiflash_replanned`，胶水）。预处理语句的 plan cache 判断（`isPlanCacheable`）见到这个标记，在 Go 原有的三项检查（`LIMIT ?` 开关、子查询开关、计划大小）之后、检查计划树之前返回"不可缓存，原因 `TiFlash plan is un-cacheable`"：这个计划替代的是 Go 的 TiFlash 计划，Go 的 `isPhysicalPlanCacheable` 在 TiFlash 的 TableReader 处给出同样的回答（`plan_cacheable_checker.go:584-587`）。这样 EXECUTE 的 warning（`skip prepared plan-cache: TiFlash plan is un-cacheable`）和"不进 plan cache、每次重新规划"都与 Go 相同。近似之处：Go 的计划树里若在 TiFlash 读之前先遇到其他不可缓存的算子，原因会不同；TPC-H 的 12 条都是本原因（端到端核对过）。
+
+只在规划阶段：重新规划之前没有执行器打开。预处理语句的 EXECUTE 也经过 `Compile`，同样重试。默认的 `--new-stack=off` 不建新会话，不经过这里。
+
+- 重新规划时不查计划缓存：Go 的 TiFlash 计划从不缓存，所以总是未命中并给出警告；新栈的缓存键用的是去掉 TiFlash 后的引擎集合，可能命中本会话之前在真正的 `tikv,tidb` 设置下缓存的计划，因此重新规划时直接按未命中处理（`GetPlanFromPlanCache`）。
+- 规划期间执行的非关联子查询在重新规划时会再执行一次，`strict` 模式也一样（只读，结果不变，只多花时间）。
+
+### 12.3 用户可见的差异（裁定 R62）
+
+结果行与 Go 相同；执行计划、EXPLAIN（显示 TiKV 计划，`cop[tikv]`）和性能（TiKV coprocessor 代替 TiFlash MPP）与 Go 不同。登记为 `docs/testing/rulings.toml` 的 R62（divergence，负责人批准）。
+
+### 12.4 何时去掉
+
+MPP 执行（#853）完成后，Go 选 TiFlash / MPP 的语句新栈能照样规划和执行：删除这段重试、语句上下文的标记和裁定 R62。
+
+### 12.5 测试
+
+- `tiflash_boundary_is_planned_again_with_tikv_paths`：`sbtest1` 带可用的 TiFlash 副本；不经重试的 `Compile` 停在 TiFlash / MPP 边界，守卫判断应重试；经会话执行：结果行与列元数据和没有副本时相同（100 行），EXPLAIN 是 TiKV 计划，执行后生效的引擎集合和系统变量都不变；预处理语句的 EXECUTE 执行两次，都不命中 plan cache，都带 Go 的 warning `skip prepared plan-cache: TiFlash plan is un-cacheable`。
+- `tiflash_only_engines_are_not_planned_again`：`tidb_isolation_read_engines = 'tiflash'` 时不重试，仍报边界错误，引擎集合不变。
+- `tiflash_replan_guard_takes_only_tiflash_boundaries`：守卫只接受上面三个块；其他块（如 `D12.2`）、非 blocked 错误、没有 TiFlash 路径、已经重试过、强制 MPP、引擎不含 TiKV 或不含 TiFlash 时都不重试。
+- 端到端：带 TiFlash 节点的 playground 上跑每周测试的 `tiflash` 部分（`tools/weekly/tiflash_tpch.py`），上述 12 条在 fallback 和 strict 下执行且结果与 Go 一致，`tools/weekly/tiflash-expected.json` 相应调低。
+
+### 12.6 本节所用 ID
+
+- DEF.MPP：TiFlash / MPP 的计划与执行（ROADMAP §7.1）；D10.1：物理算子；D10.7：index merge 路径；#852 / #853：MPP 的计划 / 执行两步
+- R62：本节的临时裁定（偏差台账）
+
 ## 本文新增部分（§8–§11）所用 ID
 
 - D00.1：上下文类型（exprctx / sessionexpr 的原归属）；D00.3：受限 SQL 执行器；D02.2：解析器的 AST 与 hint

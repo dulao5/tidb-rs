@@ -1194,6 +1194,13 @@ pub fn filter_path_by_isolation_read(
             paths.remove(i);
         }
     }
+    // glue: remember that a TiFlash path survived the filter, for the session's TiKV-only
+    // re-plan of a statement that stops at a TiFlash / MPP boundary (ruling R62, D05.3 spec §12)
+    if paths.iter().any(|p| p.store_type == kv::TiFlash) {
+        vars.stmt_ctx()
+            .tiflash_access_path_kept
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let mut err = None;
     let (engine_vals, _) = vars.get_system_var(TiDBIsolationReadEngines);
     if paths.is_empty() {

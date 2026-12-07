@@ -38,6 +38,11 @@ fn sbtest1_table_info() -> tidb_model::TableInfo {
 
 /// An InfoSchema with `test.sbtest1` of [`SBTEST1_TABLE_INFO`].
 fn sysbench_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
+    info_schema_with_sbtest1(sbtest1_table_info())
+}
+
+/// An InfoSchema with the database `test` holding `table` (a variant of `sbtest1`).
+fn info_schema_with_sbtest1(table: tidb_model::TableInfo) -> Arc<tidb_infoschema::InfoSchemaV2> {
     use tidb_model::{DBInfo, StatePublic};
     let mut db = DBInfo {
         id: TEST_DB_ID,
@@ -45,7 +50,7 @@ fn sysbench_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
         state: StatePublic,
         ..Default::default()
     };
-    db.deprecated.tables = Some(vec![Arc::new(sbtest1_table_info())]);
+    db.deprecated.tables = Some(vec![Arc::new(table)]);
     let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
     block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
     Arc::new(block_on(b.build(1)))
@@ -3479,4 +3484,228 @@ fn date_add_runs_on_new_stack_with_exact_rows_and_column_metadata() {
         vec!["[types:1292]Incorrect datetime value: '2020-13-1'".to_owned(); 3],
         "{sql}: warnings"
     );
+}
+
+/// `sbtest1` after `ALTER TABLE sbtest1 SET TIFLASH REPLICA 1` once TiFlash has synced the
+/// replica (`TiFlashReplicaInfo` as Go stores it: no JSON tags, so the field names).
+fn sbtest1_with_tiflash_replica() -> tidb_model::TableInfo {
+    let json = SBTEST1_TABLE_INFO.replacen(
+        r#""tiflash_replica": null"#,
+        r#""tiflash_replica": {"Count": 1, "LocationLabels": [], "Available": true, "AvailablePartitionIDs": null}"#,
+        1,
+    );
+    assert_ne!(
+        json, SBTEST1_TABLE_INFO,
+        "the table info names its TiFlash replica"
+    );
+    let mut t = tidb_model::TableInfo::default();
+    t.unmarshal_json(json.as_bytes()).unwrap();
+    t.dbid = TEST_DB_ID;
+    assert!(t.tiflash_replica.as_ref().is_some_and(|r| r.available));
+    t
+}
+
+/// [`sysbench_cached_session`] whose `sbtest1` has an available TiFlash replica.
+fn sysbench_tiflash_session() -> (Arc<MockStore>, Session) {
+    let (store, mut s) = sysbench_cached_session();
+    s.set_domain_info_schema(info_schema_with_sbtest1(sbtest1_with_tiflash_replica()));
+    (store, s)
+}
+
+/// Compiles `sql` the way the session does before running it (without the re-plan) and
+/// returns the error of `Compile`.
+fn compile_error(s: &mut Session, sql: &str) -> Error {
+    let node = parse(sql);
+    block_on(s.finish_unfinished_stmt());
+    block_on(s.core.prepare_txn_ctx()).unwrap();
+    reset_context_of_stmt(&mut s.core, &node, sql).unwrap();
+    s.core
+        .txn_manager
+        .on_stmt_start(&mut s.core.sctx, Some(&node))
+        .unwrap();
+    let res = tidb_executor::compiler::Compiler.compile(&mut s.core, node, sql);
+    s.core.rollback_on_error();
+    s.core.txn_manager.on_stmt_end();
+    match res {
+        Ok(_) => panic!("{sql}: compiled"),
+        Err(e) => e,
+    }
+}
+
+/// The effective isolation read engines of the session, by name.
+fn engines(s: &Session) -> Vec<&'static str> {
+    s.vars()
+        .get_isolation_read_engines()
+        .iter()
+        .map(|e| e.name())
+        .collect()
+}
+
+/// A statement over a table with a TiFlash replica stops at the TiFlash / MPP boundary when
+/// planned as Go plans it, and the session plans it again with TiKV-only access paths and
+/// runs that plan (D05.3 spec §12, ruling R62): the rows and columns are those of the same
+/// statement without a replica; EXPLAIN shows the TiKV plan; the session's isolation read
+/// engines and `tidb_isolation_read_engines` are unchanged afterwards.
+#[test]
+fn tiflash_boundary_is_planned_again_with_tikv_paths() {
+    use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_tiflash_session();
+    let engines_before = engines(&s);
+    assert!(engines_before.contains(&"tiflash") && engines_before.contains(&"tikv"));
+    let sql = "SELECT id, c FROM sbtest1";
+
+    // Without the re-plan, planning stops where the TiFlash path is converted.
+    let err = compile_error(&mut s, sql);
+    let block = tidb_base::blocked::blocked_by(&err).map(str::to_owned);
+    assert!(
+        matches!(block.as_deref(), Some("DEF.MPP" | "D10.1" | "D10.7")),
+        "{sql}: {err}"
+    );
+    assert!(crate::session::should_replan_without_tiflash(
+        s.vars(),
+        &err,
+        false
+    ));
+
+    // Through the session: planned again and run on TiKV.
+    let (cols, rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(cols, vec![col_id(), col_c()]);
+    let want: Vec<Vec<String>> = (1..=100)
+        .map(|id| vec![id.to_string(), format!("c{id}")])
+        .collect();
+    assert_eq!(rows, want);
+    assert!(
+        s.vars().stmt_ctx().tiflash_access_path_kept.load(SeqCst),
+        "the first planning kept the TiFlash path"
+    );
+    assert_eq!(engines(&s), engines_before);
+    // The system variable keeps the user's (here the default) value.
+    assert_eq!(
+        s.vars().get_system_var(TiDBIsolationReadEngines).0,
+        "tikv,tiflash,tidb"
+    );
+    assert!(s.core.sctx.tiflash_replan_saved_engines.is_none());
+
+    // EXPLAIN is planned the same way: the plan reads TiKV.
+    let (_, rows) = run_text(&mut s, &format!("EXPLAIN FORMAT = 'brief' {sql}")).unwrap();
+    let tasks: Vec<&str> = rows.iter().map(|r| r[2].as_str()).collect();
+    assert_eq!(tasks, vec!["root", "cop[tikv]"], "{rows:?}");
+    assert_eq!(engines(&s), engines_before);
+
+    // A prepared statement (EXECUTE goes through Compile too). Go's plan is a TiFlash plan,
+    // which the plan cache does not keep: every EXECUTE misses with Go's warning.
+    let info = block_on(s.prepare_stmt("SELECT id, c FROM sbtest1 WHERE id > ?")).unwrap();
+    // Cache the TiKV plan under a real `tikv,tidb` setting first: the re-plan's cache key is
+    // the same, but Go (TiFlash plan) still misses, so the re-plan must not hit it.
+    s.vars_mut()
+        .set_system_var(TiDBIsolationReadEngines, "tikv,tidb")
+        .unwrap();
+    for _ in 0..2 {
+        run_prepared(&mut s, info.stmt_id, vec![new_int_datum(95)]).unwrap();
+    }
+    assert!(s.vars().found_in_plan_cache, "cached under tikv,tidb");
+    s.vars_mut()
+        .set_system_var(TiDBIsolationReadEngines, "tikv,tiflash,tidb")
+        .unwrap();
+    assert_eq!(engines(&s), engines_before);
+    for _ in 0..2 {
+        let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![new_int_datum(95)]).unwrap();
+        assert_eq!(cols, vec![col_id(), col_c()]);
+        let want: Vec<Vec<String>> = (96..=100)
+            .map(|id| vec![id.to_string(), format!("c{id}")])
+            .collect();
+        assert_eq!(rows, want);
+        assert!(!s.vars().found_in_plan_cache, "FoundInPlanCache");
+        let warns: Vec<String> = s
+            .vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .map(|w| String::from_utf8_lossy(&w.err.error()).into_owned())
+            .collect();
+        assert_eq!(
+            warns,
+            vec!["skip prepared plan-cache: TiFlash plan is un-cacheable".to_owned()]
+        );
+        assert_eq!(engines(&s), engines_before);
+    }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+}
+
+/// With `tidb_isolation_read_engines = 'tiflash'` Go would not read TiKV: the statement is not
+/// planned again and stops at the boundary as before (D05.3 spec §12).
+#[test]
+fn tiflash_only_engines_are_not_planned_again() {
+    use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_tiflash_session();
+    s.vars_mut()
+        .set_system_var(TiDBIsolationReadEngines, "tiflash")
+        .unwrap();
+    assert_eq!(engines(&s), vec!["tiflash"]);
+    let sql = "SELECT id, c FROM sbtest1";
+    let err = block_on(s.execute_stmt(parse(sql), sql))
+        .err()
+        .unwrap_or_else(|| panic!("{sql}: ran"));
+    assert!(
+        matches!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("DEF.MPP" | "D10.1" | "D10.7")
+        ),
+        "{sql}: {err}"
+    );
+    assert_eq!(engines(&s), vec!["tiflash"]);
+    assert!(s.core.sctx.tiflash_replan_saved_engines.is_none());
+}
+
+/// The re-plan guard takes only the TiFlash / MPP boundaries of a statement that kept a TiFlash
+/// path, once, with TiKV among the engines and MPP not enforced (D05.3 spec §12).
+#[test]
+fn tiflash_replan_guard_takes_only_tiflash_boundaries() {
+    use crate::session::should_replan_without_tiflash as guard;
+    use tidb_base::blocked::blocked;
+    let (_store, mut s) = sysbench_session();
+    let mpp = blocked("DEF.MPP", "MPP join");
+    let scan = blocked("D10.1", "a TiFlash table scan");
+    let merge = blocked("D10.7", "index merge paths");
+    let other = blocked("D12.2", "an executor");
+    let not_blocked = tidb_base::errors::new("some error");
+
+    // No TiFlash path kept: never.
+    assert!(!guard(s.vars(), &mpp, false));
+
+    s.vars()
+        .stmt_ctx()
+        .tiflash_access_path_kept
+        .store(true, SeqCst);
+    assert!(guard(s.vars(), &mpp, false));
+    assert!(guard(s.vars(), &scan, false));
+    assert!(guard(s.vars(), &merge, false));
+    // Other boundaries and other errors are not re-planned.
+    assert!(!guard(s.vars(), &other, false));
+    assert!(!guard(s.vars(), &not_blocked, false));
+    // Only once.
+    assert!(!guard(s.vars(), &mpp, true));
+    // MPP enforced.
+    s.vars_mut().allow_mpp_execution = true;
+    s.vars_mut().enforce_mpp_execution = true;
+    assert!(!guard(s.vars(), &mpp, false));
+    s.vars_mut().enforce_mpp_execution = false;
+    assert!(guard(s.vars(), &mpp, false));
+    // Engines without TiKV, or already without TiFlash.
+    s.vars_mut()
+        .state
+        .isolation_read_engines
+        .remove(&tidb_base::kv::TiKV);
+    assert!(!guard(s.vars(), &mpp, false));
+    s.vars_mut()
+        .state
+        .isolation_read_engines
+        .insert(tidb_base::kv::TiKV);
+    s.vars_mut()
+        .state
+        .isolation_read_engines
+        .remove(&tidb_base::kv::TiFlash);
+    assert!(!guard(s.vars(), &mpp, false));
 }

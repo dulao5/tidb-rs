@@ -290,7 +290,15 @@ pub fn get_plan_from_plan_cache(
 
     let mut param_types = Vec::with_capacity(params.len());
     parse_param_types(params, &mut param_types);
+    // glue: a TiKV-only re-plan of a statement Go plans on TiFlash always misses in Go (its
+    // TiFlash plan is never cached), even when this session cached the same key earlier under
+    // a real `tikv,tidb` setting (ruling R62, D05.3 spec §12)
+    let tiflash_replanned = vars
+        .stmt_ctx()
+        .tiflash_replanned
+        .load(std::sync::atomic::Ordering::SeqCst);
     if vars.stmt_ctx().plan_cache_tracker.use_cache()
+        && !tiflash_replanned
         && let Some(cached_val) = lookup_plan_cache(parts, stmt, &param_types)
         && let Some(res) = adjust_cached_plan(
             parts,

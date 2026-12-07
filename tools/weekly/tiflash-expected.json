@@ -1,14 +1,14 @@
 {
  "_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, --new-stack=fallback round). A ratchet: the part is RED when a statement gets worse or not_new_stack rises; lower it (--write-expected) when statements move to the new stack.",
- "not_new_stack": 44,
+ "not_new_stack": 20,
  "statements": {
   "Q1 ps": {
-   "outcome": "D10.1",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q1 text": {
-   "outcome": "D10.1",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q2 ps": {
    "outcome": "pre-routing failure",
@@ -19,12 +19,12 @@
    "equal": null
   },
   "Q3 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q3 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q4 ps": {
    "outcome": "pre-routing failure",
@@ -35,52 +35,52 @@
    "equal": null
   },
   "Q5 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q5 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q6 ps": {
-   "outcome": "D10.1",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q6 text": {
-   "outcome": "D10.1",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q7 ps": {
-   "outcome": "D10.7",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q7 text": {
-   "outcome": "D10.7",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q8 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q8 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q9 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q9 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q10 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q10 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q11 ps": {
    "outcome": "pre-routing failure",
@@ -91,28 +91,28 @@
    "equal": null
   },
   "Q12 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q12 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q13 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q13 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q14 ps": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q14 text": {
-   "outcome": "DEF.MPP",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q15 ps": {
    "outcome": "pre-routing failure",
@@ -147,12 +147,12 @@
    "equal": null
   },
   "Q19 ps": {
-   "outcome": "D10.7",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q19 text": {
-   "outcome": "D10.7",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q20 ps": {
    "outcome": "pre-routing failure",
