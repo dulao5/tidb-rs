@@ -677,6 +677,9 @@ pub fn is_physical_plan_cacheable(
                 return Ok((false, "get a TableDual plan".to_owned()));
             }
         }
+        PhysicalKind::MemTable => {
+            return Ok((false, "PhysicalMemTable plan is un-cacheable".to_owned()));
+        }
         PhysicalKind::TableReader => {
             let x = p
                 .as_any()

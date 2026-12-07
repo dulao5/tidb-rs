@@ -4082,6 +4082,7 @@ dependencies = [
  "tidb-memory",
  "tidb-metrics",
  "tidb-model",
+ "tidb-observe",
  "tidb-parser",
  "tidb-planner",
  "tidb-runtime",
@@ -4320,7 +4321,11 @@ dependencies = [
 name = "tidb-observe"
 version = "0.0.0"
 dependencies = [
+ "parking_lot 0.12.5",
  "tidb-base",
+ "tidb-execdetails",
+ "tidb-sessionctx",
+ "tidb-types",
 ]
 
 [[package]]

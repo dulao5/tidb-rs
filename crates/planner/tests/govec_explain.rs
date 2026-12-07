@@ -89,6 +89,13 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 fn gs(b: &[u8]) -> Value {
     match std::str::from_utf8(b) {
         Ok(s) => json!(s),
@@ -731,6 +738,62 @@ fn run_plancodec(args: &[Value]) -> Value {
     })
 }
 
+/// The statements summary records (pure functions of `pkg/util/stmtsummary/statement_summary.go`,
+/// spec D14.2 §3.6). `stmtsummary_format_sql` sets `tidb_stmt_summary_max_sql_length`'s option
+/// as Go's `SetMaxSQLLength` does and restores the default after the call.
+fn run_stmt_summary(op: &str, args: &[Value]) -> Value {
+    use tidb_base::gostd::strconv::format_float;
+    use tidb_observe::stmtsummary as ss;
+    use tidb_sessionctx::kvcache::Key;
+    use tidb_sessionctx::variable::hook_state::stmt_summary::MaxSQLLength;
+    let int = |v: &Value| v.as_i64().unwrap();
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    match op {
+        "stmtsummary_format_sql" => {
+            let sql = unhex(args[1].as_str().unwrap());
+            MaxSQLLength.store(int(&args[0]) as i32, Ordering::SeqCst);
+            let out = ss::format_sql(&sql);
+            MaxSQLLength.store(4096, Ordering::SeqCst);
+            json!(hex(&out))
+        }
+        "stmtsummary_format_backoff_types" => {
+            let m = args[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (text(&p[0]), int(&p[1])))
+                .collect();
+            json!(ss::format_backoff_types(&m))
+        }
+        "stmtsummary_avg_int" => json!(ss::avg_int(int(&args[0]), int(&args[1]))),
+        "stmtsummary_avg_float" => {
+            json!(format_float(
+                ss::avg_float(int(&args[0]), int(&args[1])),
+                b'g',
+                -1,
+                64
+            ))
+        }
+        "stmtsummary_convert_empty_to_nil" => match ss::convert_empty_to_nil(&text(&args[0])) {
+            tidb_types::datum::GoValue::Nil => Value::Null,
+            tidb_types::datum::GoValue::String(b) => gs(&b),
+            other => panic!("convertEmptyToNil returned {other:?}"),
+        },
+        "stmtsummary_digest_key" => {
+            let mut key = ss::StmtDigestKey::default();
+            key.init(
+                &text(&args[0]),
+                &text(&args[1]),
+                &text(&args[2]),
+                &text(&args[3]),
+                &text(&args[4]),
+            );
+            json!(hex(&key.hash()))
+        }
+        other => unreachable!("{other}"),
+    }
+}
+
 /// The `ljoin` record: the logical plan of the SELECT as the Go generator's `fbBuild` builds
 /// it (only-full-group-by mode), then `LogicalJoin.ExplainInfo` of every join in pre-order.
 fn run_ljoin(tables: &Arc<Tables>, args: &[Value]) -> Value {
@@ -868,6 +931,12 @@ fn govec_explain() {
             }
             "sql_digest" => run_sql_digest(args),
             "plancodec" => run_plancodec(args),
+            "stmtsummary_format_sql"
+            | "stmtsummary_format_backoff_types"
+            | "stmtsummary_avg_int"
+            | "stmtsummary_avg_float"
+            | "stmtsummary_convert_empty_to_nil"
+            | "stmtsummary_digest_key" => run_stmt_summary(op, args),
             other => panic!("unknown op {other}"),
         };
 

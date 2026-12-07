@@ -1,0 +1,290 @@
+// Tests of the statements summary reader (after Go `TestToDatum` and `TestAccessPrivilege`).
+
+use super::*;
+use crate::stmtsummary::OPTS_LOCK;
+use crate::stmtsummary::statement_summary::tests::{Opts, exec_info, lazy, new_map, stmt_ctx};
+use tidb_base::blocked::blocked_by;
+
+const COLS: &[&str] = &[
+    SummaryBeginTimeStr,
+    SummaryEndTimeStr,
+    StmtTypeStr,
+    SchemaNameStr,
+    DigestStr,
+    DigestTextStr,
+    TableNamesStr,
+    IndexNamesStr,
+    SampleUserStr,
+    ExecCountStr,
+    SumLatencyStr,
+    MaxLatencyStr,
+    MinLatencyStr,
+    AvgLatencyStr,
+    PlanDigestStr,
+    QuerySampleTextStr,
+    FirstSeenStr,
+    LastSeenStr,
+    BackoffTypesStr,
+    AvgKvTimeStr,
+    AvgWriteSizeStr,
+    PreparedStr,
+    MaxPrewriteRegionsStr,
+];
+
+fn texts(row: &[Datum]) -> Vec<String> {
+    row.iter()
+        .map(|d| {
+            if d.is_null() {
+                "<nil>".to_string()
+            } else {
+                String::from_utf8(d.to_string().unwrap()).unwrap()
+            }
+        })
+        .collect()
+}
+
+/// TestToDatum: the current and history rows.
+#[test]
+fn current_and_history_rows() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let m = new_map();
+    let sc = stmt_ctx();
+    let li = lazy("original_sql");
+    let sei = exec_info(&sc, &li);
+    let now = 1_600_000_100;
+    m.add_statement_at(&sei, now);
+
+    let reader =
+        new_stmt_summary_reader_of(m, None, false, COLS, String::new(), gotime::utc()).unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        texts(&rows[0]),
+        vec![
+            "2020-09-13 12:00:00",
+            "2020-09-13 12:30:00",
+            "Select",
+            "schema_name",
+            "digest",
+            "normalized_sql",
+            "db1.tb1,db2.tb2",
+            "tb1:a",
+            "user",
+            "1",
+            "10000",
+            "10000",
+            "10000",
+            "10000",
+            "plan_digest",
+            "original_sql",
+            "2020-09-13 12:26:40",
+            "2020-09-13 12:26:40",
+            "<nil>",
+            "0",
+            "0",
+            "0",
+            "0",
+        ]
+    );
+    // Go's datum kinds: int64, float64, bool as int, time as MysqlTime.
+    assert_eq!(rows[0][9].kind(), tidb_types::datum::KindInt64);
+    assert_eq!(rows[0][20].kind(), tidb_types::datum::KindFloat64);
+    assert_eq!(rows[0][0].kind(), tidb_types::datum::KindMysqlTime);
+
+    let history = reader.get_stmt_summary_history_rows().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(texts(&history[0]), texts(&rows[0]));
+
+    // The time zone of the reader.
+    let tokyo = gotime::fixed_zone("UTC+9", 9 * 3600);
+    let reader =
+        new_stmt_summary_reader_of(m, None, false, &[SummaryBeginTimeStr], String::new(), tokyo)
+            .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(texts(&rows[0]), vec!["2020-09-13 21:00:00"]);
+
+    // An element of an older interval is not current but is history.
+    m.add_statement_at(&sei, now + 1800);
+    let mut sei2 = exec_info(&sc, &li);
+    sei2.digest = "digest2".to_string();
+    m.add_statement_at(&sei2, now + 3600);
+    let reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[DigestStr, ExecCountStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(
+        rows.iter().map(|r| texts(r)).collect::<Vec<_>>(),
+        vec![vec!["digest2", "1"]]
+    );
+    let mut history: Vec<Vec<String>> = reader
+        .get_stmt_summary_history_rows()
+        .unwrap()
+        .iter()
+        .map(|r| texts(r))
+        .collect();
+    history.sort();
+    assert_eq!(
+        history,
+        vec![
+            vec!["digest", "1"],
+            vec!["digest", "1"],
+            vec!["digest2", "1"]
+        ]
+    );
+}
+
+/// The `digest` checker skips other digests and the evicted row.
+#[test]
+fn checker_and_evicted_row() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let m = new_map();
+    m.set_max_stmt_count(1).unwrap();
+    let sc = stmt_ctx();
+    let li = lazy("q");
+    for d in ["d1", "d2"] {
+        let mut sei = exec_info(&sc, &li);
+        sei.digest = d.to_string();
+        m.add_statement_at(&sei, 1_600_000_100);
+    }
+    let mut reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[
+            DigestStr,
+            SchemaNameStr,
+            ExecCountStr,
+            StmtTypeStr,
+            PlanDigestStr,
+        ],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let rows: Vec<Vec<String>> = reader
+        .get_stmt_summary_current_rows()
+        .unwrap()
+        .iter()
+        .map(|r| texts(r))
+        .collect();
+    // The evicted ("other") row has NULL key columns and empty strings.
+    assert_eq!(
+        rows,
+        vec![
+            vec!["d2", "schema_name", "1", "Select", "plan_digest"],
+            vec!["<nil>", "<nil>", "1", "", ""],
+        ]
+    );
+    reader.set_checker(Some(new_stmt_summary_checker(
+        ["d1".to_string()].into_iter().collect(),
+    )));
+    assert!(reader.get_stmt_summary_current_rows().unwrap().is_empty());
+    assert!(reader.get_stmt_summary_history_rows().unwrap().is_empty());
+}
+
+/// TestAccessPrivilege: without PROCESS a user sees only the rows it ran.
+#[test]
+fn access_privilege() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let m = new_map();
+    let sc = stmt_ctx();
+    let li = lazy("q");
+    for (d, u) in [("d1", "user"), ("d2", "other")] {
+        let mut sei = exec_info(&sc, &li);
+        sei.digest = d.to_string();
+        sei.user = u.to_string();
+        m.add_statement_at(&sei, 1_600_000_100);
+    }
+    let read = |user: Option<&str>, priv_: bool| {
+        let reader = new_stmt_summary_reader_of(
+            m,
+            user.map(str::to_string),
+            priv_,
+            &[DigestStr],
+            String::new(),
+            gotime::utc(),
+        )
+        .unwrap();
+        let mut rows: Vec<String> = reader
+            .get_stmt_summary_current_rows()
+            .unwrap()
+            .iter()
+            .map(|r| texts(r).remove(0))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(read(Some("user"), false), vec!["d1"]);
+    assert_eq!(read(Some("user"), true), vec!["d1", "d2"]);
+    assert_eq!(read(None, false), vec!["d1", "d2"]);
+}
+
+/// The columns of spec §3.4 are refused when the reader is created; the commit averages
+/// are Go's 0 until a row has a commit.
+#[test]
+fn uncollected_columns() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    for (col, block) in [
+        (PlanStr, "D14.2"),
+        (BinaryPlan, "D14.2"),
+        (PlanHint, "D14.2"),
+        (AvgMemStr, "D15.1"),
+        (MaxDiskStr, "D15.1"),
+        (AvgParseLatencyStr, "D05.3"),
+        (AvgTidbCPUTimeStr, "D14.2"),
+        (MaxRequestUnitReadStr, "N10"),
+    ] {
+        let err = new_stmt_summary_reader_of(
+            new_map(),
+            None,
+            false,
+            &[col],
+            String::new(),
+            gotime::utc(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{col} should be a boundary"));
+        assert_eq!(blocked_by(&err), Some(block), "{col}");
+    }
+
+    let m = new_map();
+    let sc = stmt_ctx();
+    let li = lazy("q");
+    let mut sei = exec_info(&sc, &li);
+    sei.exec_detail.commit_detail = Some(Box::default());
+    m.add_statement_at(&sei, 1_600_000_100);
+    let reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[AvgPdTimeStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let err = reader.get_stmt_summary_current_rows().unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D14.2"));
+}
+
+#[test]
+#[should_panic(expected = "should register new column NO_SUCH_COLUMN")]
+fn unknown_column_panics() {
+    let _ = new_stmt_summary_reader_of(
+        new_map(),
+        None,
+        false,
+        &["NO_SUCH_COLUMN"],
+        String::new(),
+        gotime::utc(),
+    );
+}

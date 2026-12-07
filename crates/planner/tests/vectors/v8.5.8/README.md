@@ -55,10 +55,10 @@ The two targets hold the same records. `tests/govec_postprocess.rs` counts the r
 Rust result is a boundary stub before post-processing (string functions, virtual generated
 columns, partitioned tables, index paths, BatchPointGet) and pins the count per block.
 
-## Domain "explain": plan and SQL digest records (tidb-rs issue 854)
+## Domain "explain": plan and SQL digest records (tidb-rs issue 854), statements summary records (issue 863)
 
 | | |
 |---|---|
-| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/plan-digest`), 907 records (609 before, plus 114 `plan_digest`, 110 `sql_digest`, 73 `plancodec`, 1 `tables`; the earlier records are unchanged) |
-| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared) |
-| `amd64/explain.jsonl.gz` | **still the previous 609-record file**: the new amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the digest records. |
+| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/stmt-summary`), 1949 records: 907 of issue 854 (609 before, plus 114 `plan_digest`, 110 `sql_digest`, 73 `plancodec`, 1 `tables`), 14 `plan_digest_execute`, and 1028 `stmtsummary_*` (the pure functions of `pkg/util/stmtsummary/statement_summary.go`: 270 `format_sql`, 251 `format_backoff_types`, 221 `avg_int`, 221 `avg_float`, 5 `convert_empty_to_nil`, 60 `digest_key`); the earlier records are unchanged |
+| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `bcd3fc00a398bacd477d4e85866daae060272ad940173d606636c197f900ac0b` |
+| `amd64/explain.jsonl.gz` | **still the 907-record file of issue 854** (tracker CI artifact): the new amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the Execute and statements summary records. |

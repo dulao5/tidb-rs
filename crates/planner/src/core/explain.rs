@@ -471,6 +471,31 @@ pub fn table_dual_explain_info(p: &PhysicalTableDual) -> String {
 }
 
 /// ExplainInfo implements Plan interface.
+// go: PhysicalMemTable.ExplainInfo L1
+pub fn mem_table_explain_info(p: &crate::core::physical_plans::PhysicalMemTable) -> String {
+    let (access_object, operator_info) = (
+        p.access_object().to_string(),
+        mem_table_operator_info(p, false),
+    );
+    if operator_info.is_empty() {
+        return access_object;
+    }
+    format!("{access_object}, {operator_info}")
+}
+
+/// OperatorInfo implements dataAccesser interface.
+// go: PhysicalMemTable.OperatorInfo L1
+pub fn mem_table_operator_info(
+    p: &crate::core::physical_plans::PhysicalMemTable,
+    _normalized: bool,
+) -> String {
+    if let Some(extractor) = &p.extractor {
+        return extractor.explain_info(p);
+    }
+    String::new()
+}
+
+/// ExplainInfo implements Plan interface.
 // go: PhysicalSort.ExplainInfo L1 [M-CTX]
 pub fn sort_explain_info(p: &PhysicalSort, ctx: &PlanCtx<'_>) -> String {
     let ectx = ctx.eval_ctx();

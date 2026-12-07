@@ -4,11 +4,13 @@
 //! definitions and cluster tables) and the table type the memory schema builds them with
 //! (`createInfoSchemaTable`, `infoschemaTable`).
 //!
-//! Only the cluster diagnostics tables are defined so far: `CLUSTER_INFO`, `CLUSTER_CONFIG`,
-//! `CLUSTER_LOG`, `CLUSTER_LOAD`, `CLUSTER_HARDWARE` and `CLUSTER_SYSTEMINFO`. Their reads
+//! Defined so far: the cluster diagnostics tables `CLUSTER_INFO`, `CLUSTER_CONFIG`,
+//! `CLUSTER_LOG`, `CLUSTER_LOAD`, `CLUSTER_HARDWARE` and `CLUSTER_SYSTEMINFO`, whose reads
 //! (the planner's memory-table path and the retrievers) are boundary stubs; defining them
 //! lets the privilege check of their retrievers run before that stub, as in Go
-//! (`executor/memtable_reader.go`). The other entries of Go's `tableNameToColumns` and
+//! (`executor/memtable_reader.go`). And the statements summary tables `STATEMENTS_SUMMARY`
+//! and `STATEMENTS_SUMMARY_HISTORY` (read on the new stack, D14.2 spec §3), with their
+//! cluster tables (whose reads are boundary stubs). The other entries of Go's `tableNameToColumns` and
 //! `tableIDMap` are not defined yet (D06.6): a query of such a table is `1146` (table
 //! doesn't exist), as before this module.
 
@@ -78,6 +80,16 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
+    (TableStatementsSummary, InformationSchemaDBID + 59),
+    (TableStatementsSummaryHistory, InformationSchemaDBID + 60),
+    (
+        crate::cluster::ClusterTableStatementsSummary,
+        InformationSchemaDBID + 61,
+    ),
+    (
+        crate::cluster::ClusterTableStatementsSummaryHistory,
+        InformationSchemaDBID + 62,
+    ),
 ];
 
 /// The ID of the memory table `name` (Go `tableIDMap[name]`).
@@ -196,6 +208,535 @@ fn table_cluster_system_info_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableStatementsSummaryCols` (the names are `pkg/util/stmtsummary`'s column constants).
+fn table_statements_summary_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Begin time of this summary",
+            ..col("SUMMARY_BEGIN_TIME", mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "End time of this summary",
+            ..col("SUMMARY_END_TIME", mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Statement type",
+            ..col("STMT_TYPE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "Current schema",
+            ..col("SCHEMA_NAME", mysql::TypeVarchar, 64)
+        },
+        col("DIGEST", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Normalized statement",
+            ..col("DIGEST_TEXT", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Involved tables",
+            ..col("TABLE_NAMES", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Used indices",
+            ..col("INDEX_NAMES", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Sampled user who executed these statements",
+            ..col("SAMPLE_USER", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Count of executions",
+            ..col("EXEC_COUNT", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Sum of errors",
+            ..col("SUM_ERRORS", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Sum of warnings",
+            ..col("SUM_WARNINGS", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Sum latency of these statements",
+            ..col("SUM_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max latency of these statements",
+            ..col("MAX_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Min latency of these statements",
+            ..col("MIN_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average latency of these statements",
+            ..col("AVG_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average latency of parsing",
+            ..col("AVG_PARSE_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max latency of parsing",
+            ..col("MAX_PARSE_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average latency of compiling",
+            ..col("AVG_COMPILE_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max latency of compiling",
+            ..col("MAX_COMPILE_LATENCY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Total number of CopTasks",
+            ..col("SUM_COP_TASK_NUM", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max processing time of CopTasks",
+            ..col("MAX_COP_PROCESS_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            comment: "Address of the CopTask with max processing time",
+            ..col("MAX_COP_PROCESS_ADDRESS", mysql::TypeVarchar, 256)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max waiting time of CopTasks",
+            ..col("MAX_COP_WAIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            comment: "Address of the CopTask with max waiting time",
+            ..col("MAX_COP_WAIT_ADDRESS", mysql::TypeVarchar, 256)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average processing time in TiKV",
+            ..col("AVG_PROCESS_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max processing time in TiKV",
+            ..col("MAX_PROCESS_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average waiting time in TiKV",
+            ..col("AVG_WAIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max waiting time in TiKV",
+            ..col("MAX_WAIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average waiting time before retry",
+            ..col("AVG_BACKOFF_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max waiting time before retry",
+            ..col("MAX_BACKOFF_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of scanned keys",
+            ..col("AVG_TOTAL_KEYS", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of scanned keys",
+            ..col("MAX_TOTAL_KEYS", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of processed keys",
+            ..col("AVG_PROCESSED_KEYS", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of processed keys",
+            ..col("MAX_PROCESSED_KEYS", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of rocksdb delete skipped count",
+            ..col("AVG_ROCKSDB_DELETE_SKIPPED_COUNT", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of rocksdb delete skipped count",
+            ..col("MAX_ROCKSDB_DELETE_SKIPPED_COUNT", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of rocksdb key skipped count",
+            ..col("AVG_ROCKSDB_KEY_SKIPPED_COUNT", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of rocksdb key skipped count",
+            ..col("MAX_ROCKSDB_KEY_SKIPPED_COUNT", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of rocksdb block cache hit count",
+            ..col("AVG_ROCKSDB_BLOCK_CACHE_HIT_COUNT", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of rocksdb block cache hit count",
+            ..col("MAX_ROCKSDB_BLOCK_CACHE_HIT_COUNT", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of rocksdb block read count",
+            ..col("AVG_ROCKSDB_BLOCK_READ_COUNT", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of rocksdb block read count",
+            ..col("MAX_ROCKSDB_BLOCK_READ_COUNT", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of rocksdb block read byte",
+            ..col("AVG_ROCKSDB_BLOCK_READ_BYTE", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of rocksdb block read byte",
+            ..col("MAX_ROCKSDB_BLOCK_READ_BYTE", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of prewrite phase",
+            ..col("AVG_PREWRITE_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time of prewrite phase",
+            ..col("MAX_PREWRITE_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of commit phase",
+            ..col("AVG_COMMIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time of commit phase",
+            ..col("MAX_COMMIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of getting commit_ts",
+            ..col("AVG_GET_COMMIT_TS_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time of getting commit_ts",
+            ..col("MAX_GET_COMMIT_TS_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time before retry during commit phase",
+            ..col("AVG_COMMIT_BACKOFF_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time before retry during commit phase",
+            ..col("MAX_COMMIT_BACKOFF_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time for resolving locks",
+            ..col("AVG_RESOLVE_LOCK_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time for resolving locks",
+            ..col("MAX_RESOLVE_LOCK_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average waiting time of local transaction",
+            ..col("AVG_LOCAL_LATCH_WAIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max waiting time of local transaction",
+            ..col("MAX_LOCAL_LATCH_WAIT_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average count of written keys",
+            ..col("AVG_WRITE_KEYS", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max count of written keys",
+            ..col("MAX_WRITE_KEYS", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average amount of written bytes",
+            ..col("AVG_WRITE_SIZE", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max amount of written bytes",
+            ..col("MAX_WRITE_SIZE", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of involved regions in prewrite phase",
+            ..col("AVG_PREWRITE_REGIONS", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of involved regions in prewrite phase",
+            ..col("MAX_PREWRITE_REGIONS", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of transaction retries",
+            ..col("AVG_TXN_RETRY", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max number of transaction retries",
+            ..col("MAX_TXN_RETRY", mysql::TypeLong, 11)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Sum number of execution retries in pessimistic transactions",
+            ..col("SUM_EXEC_RETRY", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Sum time of execution retries in pessimistic transactions",
+            ..col("SUM_EXEC_RETRY_TIME", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Sum of retries",
+            ..col("SUM_BACKOFF_TIMES", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            comment: "Types of errors and the number of retries for each type",
+            ..col("BACKOFF_TYPES", mysql::TypeVarchar, 1024)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average memory(byte) used",
+            ..col("AVG_MEM", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max memory(byte) used",
+            ..col("MAX_MEM", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average disk space(byte) used",
+            ..col("AVG_DISK", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max disk space(byte) used",
+            ..col("MAX_DISK", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of TiKV used",
+            ..col("AVG_KV_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of PD used",
+            ..col("AVG_PD_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of Backoff used",
+            ..col("AVG_BACKOFF_TOTAL_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average time of write sql resp used",
+            ..col("AVG_WRITE_SQL_RESP_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average cpu time tidb used",
+            ..col("AVG_TIDB_CPU_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average cpu time tikv used",
+            ..col("AVG_TIKV_CPU_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Max count of sql result rows",
+            ..col("MAX_RESULT_ROWS", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Min count of sql result rows",
+            ..col("MIN_RESULT_ROWS", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Average count of sql result rows",
+            ..col("AVG_RESULT_ROWS", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Whether prepared",
+            ..col("PREPARED", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average number of rows affected",
+            ..col("AVG_AFFECTED_ROWS", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "The time these statements are seen for the first time",
+            ..col("FIRST_SEEN", mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "The time these statements are seen for the last time",
+            ..col("LAST_SEEN", mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Whether the last statement hit plan cache",
+            ..col("PLAN_IN_CACHE", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "The number of times these statements hit plan cache",
+            ..col("PLAN_CACHE_HITS", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Whether the last statement is matched with the hints in the binding",
+            ..col("PLAN_IN_BINDING", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            comment: "Sampled original statement",
+            ..col("QUERY_SAMPLE_TEXT", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "The previous statement before commit",
+            ..col("PREV_SAMPLE_TEXT", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Digest of its execution plan",
+            ..col("PLAN_DIGEST", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "Sampled execution plan",
+            ..col("PLAN", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Sampled binary plan",
+            ..col("BINARY_PLAN", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Sampled charset",
+            ..col("CHARSET", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "Sampled collation",
+            ..col("COLLATION", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "Sampled plan hint",
+            ..col("PLAN_HINT", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max read request-unit cost of these statements",
+            ..col("MAX_REQUEST_UNIT_READ", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average read request-unit cost of these statements",
+            ..col("AVG_REQUEST_UNIT_READ", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max write request-unit cost of these statements",
+            ..col("MAX_REQUEST_UNIT_WRITE", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Average write request-unit cost of these statements",
+            ..col("AVG_REQUEST_UNIT_WRITE", mysql::TypeDouble, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time of waiting for available request-units",
+            ..col("MAX_QUEUED_RC_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "Max time of waiting for available request-units",
+            ..col("AVG_QUEUED_RC_TIME", mysql::TypeLonglong, 22)
+        },
+        columnInfo {
+            comment: "Bind resource group name",
+            ..col("RESOURCE_GROUP", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "The number of times that these statements are not supported by the plan cache",
+            ..col("PLAN_CACHE_UNQUALIFIED", mysql::TypeLonglong, 20)
+        },
+        columnInfo {
+            comment: "The last reason why the statement is not supported by the plan cache",
+            ..col(
+                "PLAN_CACHE_UNQUALIFIED_LAST_REASON",
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Whether the last statement read data from TiKV",
+            ..col("STORAGE_KV", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Whether the last statement read data from TiFlash",
+            ..col("STORAGE_MPP", mysql::TypeTiny, 1)
+        },
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -208,6 +749,11 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableClusterLoad, table_cluster_load_cols()),
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
+            (TableStatementsSummary, table_statements_summary_cols()),
+            (
+                TableStatementsSummaryHistory,
+                table_statements_summary_cols(),
+            ),
         ];
         crate::cluster::init(&mut m);
         m

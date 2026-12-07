@@ -6091,3 +6091,129 @@ fn join_on_the_primary_key_runs_as_a_merge_join() {
         assert_eq!(s.vars().stmt_ctx().table_ids(), vec![110, 110], "{sql}");
     }
 }
+
+// ---------------------------------------------------------------- statements summary
+
+/// Every row of a result, each value as its text (`NULL` for a null).
+fn drain_text(s: &mut Session, rs: &mut crate::ExecStmtResult) -> Vec<Vec<String>> {
+    let types: Vec<_> = rs
+        .fields(s)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.column_type)
+        .collect();
+    let mut out = Vec::new();
+    let mut chk = rs.new_chunk().unwrap();
+    loop {
+        block_on(rs.next(s, &mut chk)).unwrap();
+        if chk.num_rows() == 0 {
+            return out;
+        }
+        for i in 0..chk.num_rows() {
+            let row = chk.get_row(i);
+            out.push(
+                types
+                    .iter()
+                    .enumerate()
+                    .map(|(c, tp)| {
+                        let d = row.get_datum(c, tp);
+                        if d.is_null() {
+                            "NULL".to_owned()
+                        } else {
+                            String::from_utf8(d.to_string().unwrap()).unwrap()
+                        }
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
+/// The digest and the plan digest of `SELECT 1` (`select ?`, a Projection over a TableDual)
+/// as a Go v8.5.8 server reports them in `statements_summary`.
+const GO_SELECT_LITERAL_DIGEST: &str =
+    "e1c71d1661ae46e09b7aaec1c390957f0d6260410df4e4bc71b9c8d681021471";
+const GO_SELECT_LITERAL_PLAN_DIGEST: &str =
+    "4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf";
+
+/// A statement that finishes on the new stack is summarized (`ExecStmt.SummaryStmt`, called
+/// by `FinishExecuteStmt`), and `information_schema.statements_summary` reads it back on the
+/// new stack: the result columns have Go's names and types (`stmtSummaryCols`,
+/// `pkg/infoschema/tables.go:1310-1401`), the row has the statement's type, its lower-cased
+/// schema, its normalized text and digest, its execution count, its first sampled text and
+/// the plan digest Go computes for the same statement (read from a v8.5.8 server).
+#[test]
+fn finished_statements_are_read_back_from_statements_summary() {
+    use tidb_base::mysql;
+    use tidb_parser::auth::UserIdentity;
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    // A schema no other test uses keeps this test's rows apart in the process-wide summary.
+    s.vars_mut().current_db = "StmtSummaryTest".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    for sql in ["SELECT 1", "select 2"] {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .unwrap_or_else(|| panic!("{sql}: no record set"));
+        drain_text(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+    }
+    let sql = "SELECT STMT_TYPE, SCHEMA_NAME, DIGEST, DIGEST_TEXT, EXEC_COUNT, SUM_ERRORS, \
+               QUERY_SAMPLE_TEXT, PLAN_DIGEST FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'stmtsummarytest' AND DIGEST_TEXT = 'select ?'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let t = &f.column_type;
+            (
+                f.column_name.o.clone(),
+                t.get_type(),
+                t.get_flen(),
+                t.get_flag() & (mysql::NotNullFlag | mysql::UnsignedFlag),
+                t.get_charset().to_owned(),
+            )
+        })
+        .collect();
+    let not_null = mysql::NotNullFlag;
+    let unsigned = mysql::NotNullFlag | mysql::UnsignedFlag;
+    let (utf8mb4, binary) = ("utf8mb4", "binary");
+    let want: Vec<(String, u8, isize, usize, String)> = [
+        ("STMT_TYPE", mysql::TypeVarchar, 64, not_null, utf8mb4),
+        ("SCHEMA_NAME", mysql::TypeVarchar, 64, 0, utf8mb4),
+        ("DIGEST", mysql::TypeVarchar, 64, 0, utf8mb4),
+        ("DIGEST_TEXT", mysql::TypeBlob, -1, not_null, utf8mb4),
+        ("EXEC_COUNT", mysql::TypeLonglong, 20, unsigned, binary),
+        ("SUM_ERRORS", mysql::TypeLong, 11, unsigned, binary),
+        ("QUERY_SAMPLE_TEXT", mysql::TypeBlob, -1, 0, utf8mb4),
+        ("PLAN_DIGEST", mysql::TypeVarchar, 64, 0, utf8mb4),
+    ]
+    .into_iter()
+    .map(|(n, tp, flen, flag, cs)| (n.to_owned(), tp, flen, flag, cs.to_owned()))
+    .collect();
+    assert_eq!(fields, want);
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            "Select".to_owned(),
+            "stmtsummarytest".to_owned(),
+            GO_SELECT_LITERAL_DIGEST.to_owned(),
+            "select ?".to_owned(),
+            "2".to_owned(),
+            "0".to_owned(),
+            "SELECT 1".to_owned(),
+            GO_SELECT_LITERAL_PLAN_DIGEST.to_owned(),
+        ]]
+    );
+}

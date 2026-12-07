@@ -148,25 +148,46 @@ pub static ChangePDMetadataCircuitBreakerErrorRateThresholdRatio: Callback<
     dyn Fn(u32) + Send + Sync,
 > = RwLock::new(None);
 
-/// The options of `stmtsummary.StmtSummaryByDigestMap` (statement summary v1; the summary
-/// itself comes with D14.2): `optEnabled`, `optEnableInternalQuery`, `optRefreshInterval`,
-/// `optHistorySize`, `optMaxStmtCount`, `optMaxSQLLength`.
-// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary.stmtSummaryByDigestMap L2 (options only; the map is D14.2)
+/// The options of `stmtsummary.StmtSummaryByDigestMap` (statement summary v1):
+/// `optEnabled`, `optEnableInternalQuery`, `optRefreshInterval`, `optHistorySize`,
+/// `optMaxStmtCount`, `optMaxSQLLength`. Go keeps them in the map; they are here because the
+/// SetGlobal hooks of this crate write them and the map (`tidb-observe`, a higher crate)
+/// reads them. Their initial values are the "compiled defaults" `newStmtSummaryByDigestMap`
+/// sets.
+// go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary.stmtSummaryByDigestMap L2 (the options live below the map's crate; the map registers MAP for the side effects of the setters)
 pub mod stmt_summary {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32};
 
-    /// `optEnabled`.
-    pub static Enabled: AtomicBool = AtomicBool::new(false);
-    /// `optEnableInternalQuery`.
+    /// `optEnabled` (`atomic2.NewBool(true)`).
+    pub static Enabled: AtomicBool = AtomicBool::new(true);
+    /// `optEnableInternalQuery` (`atomic2.NewBool(false)`).
     pub static EnableInternalQuery: AtomicBool = AtomicBool::new(false);
-    /// `optRefreshInterval`.
-    pub static RefreshInterval: AtomicI64 = AtomicI64::new(0);
-    /// `optHistorySize`.
-    pub static HistorySize: AtomicI32 = AtomicI32::new(0);
-    /// `optMaxStmtCount`.
-    pub static MaxStmtCount: AtomicU32 = AtomicU32::new(0);
-    /// `optMaxSQLLength`.
-    pub static MaxSQLLength: AtomicI32 = AtomicI32::new(0);
+    /// `optRefreshInterval` (`atomic2.NewInt64(1800)`).
+    pub static RefreshInterval: AtomicI64 = AtomicI64::new(1800);
+    /// `optHistorySize` (`atomic2.NewInt32(24)`).
+    pub static HistorySize: AtomicI32 = AtomicI32::new(24);
+    /// `optMaxStmtCount` (`atomic2.NewUint32(3000)`).
+    pub static MaxStmtCount: AtomicU32 = AtomicU32::new(3000);
+    /// `optMaxSQLLength` (`atomic2.NewInt32(4096)`).
+    pub static MaxSQLLength: AtomicI32 = AtomicI32::new(4096);
+
+    /// The side effects of the option setters on the map's contents: `SetEnabled(false)`
+    /// calls `Clear`, `SetEnabledInternalQuery(false)` calls `clearInternal`,
+    /// `SetMaxStmtCount` calls `summaryMap.SetCapacity`.
+    // glue: the setters' calls into the map, which lives in a higher crate
+    pub trait MapOps: Send + Sync {
+        /// `stmtSummaryByDigestMap.Clear`.
+        fn clear(&self);
+        /// `stmtSummaryByDigestMap.clearInternal`.
+        fn clear_internal(&self);
+        /// `ssMap.summaryMap.SetCapacity(value)` under the map's lock.
+        fn set_capacity(&self, value: u32) -> Result<(), tidb_base::Error>;
+    }
+
+    /// The map, registered when it is created (Go's `StmtSummaryByDigestMap` exists from
+    /// package init). Before that the map is empty and the side effects have nothing to do.
+    pub static MAP: OnceLock<&'static dyn MapOps> = OnceLock::new();
 }
 
 /// The callbacks above that no component has registered yet. Calling one panics like Go's

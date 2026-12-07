@@ -490,7 +490,7 @@ fn v_tidb_super_read_only(
     _scope: ScopeFlag,
 ) -> ValResult {
     let on = tidb_opt_on(normalized_value);
-    if !on && s.stmt_ctx().stmt_type == "Set" {
+    if !on && s.stmt_ctx().stmt_type() == "Set" {
         let result = match s
             .global_vars_accessor
             .get_global_sys_var(TiDBRestrictedReadOnly)
@@ -730,7 +730,7 @@ fn v_require_secure_transport(
     _o: &str,
     _scope: ScopeFlag,
 ) -> ValResult {
-    if vars.stmt_ctx().stmt_type == "Set" && tidb_opt_on(normalized_value) {
+    if vars.stmt_ctx().stmt_type() == "Set" && tidb_opt_on(normalized_value) {
         // On tidbcloud dedicated cluster with the default configuration, if an user modify
         // @@global.require_secure_transport=on, he can not login the cluster anymore!
         // A workaround for this is making require_secure_transport read-only for that case.
@@ -976,7 +976,7 @@ fn v_max_allowed_packet(
     _o: &str,
     scope: ScopeFlag,
 ) -> ValResult {
-    if vars.stmt_ctx().stmt_type == "Set" && scope == ScopeSession {
+    if vars.stmt_ctx().stmt_type() == "Set" && scope == ScopeSession {
         let err = ErrReadOnly.gen_with_stack_by_args(vec![
             a("SESSION"),
             a(MaxAllowedPacket),

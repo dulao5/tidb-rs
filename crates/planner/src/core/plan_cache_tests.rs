@@ -240,7 +240,7 @@ fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
     assert_eq!(vals.len(), 2);
     assert_eq!(vals[0].get_int64(), 1);
     assert_eq!(vals[1].get_string(), b"a");
-    assert_eq!(v.stmt_ctx().stmt_type, "Select");
+    assert_eq!(v.stmt_ctx().stmt_type(), "Select");
 }
 
 /// A schema change between PREPARE and EXECUTE: the statement is preprocessed again (Go's

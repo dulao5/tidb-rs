@@ -33,6 +33,8 @@ tidb-memory = { workspace = true }
 tidb-model = { workspace = true }
 tidb-metrics = { workspace = true }
 tidb-infoschema = { workspace = true }
+# The statements summary (its reader, and the statements the adapter adds to it).
+tidb-observe = { workspace = true }
 tipb = { workspace = true }
 protobuf = { workspace = true }
 # The boxed future of SessionContext::get_stmt_read_ts (the provider waits for the TSO).

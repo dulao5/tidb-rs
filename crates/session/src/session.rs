@@ -2735,6 +2735,9 @@ impl Session {
         self.core.prepare_txn_ctx().await?;
         self.core.sctx.load_common_global_variables_if_needed()?;
 
+        // sessVars.StartTime = time.Now() (the statements summary's latency and first/last
+        // seen time read it).
+        self.core.sctx.vars.start_time = tidb_base::gostd::time::now();
         self.core.sctx.start_time = Some(Instant::now());
 
         // Write DML statements are still `Stmt::Unported` in the Rust AST (D02.2), so

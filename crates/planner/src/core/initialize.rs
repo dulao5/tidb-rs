@@ -333,6 +333,22 @@ impl PhysicalTableDual {
     }
 }
 
+impl crate::core::physical_plans::PhysicalMemTable {
+    /// Init initializes PhysicalMemTable.
+    // go: PhysicalMemTable.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+    ) -> crate::core::physical_plans::PhysicalMemTable {
+        self.sp.base =
+            new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeMemTableScan, offset);
+        self.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
 impl PhysicalTableScan {
     /// Init initializes PhysicalTableScan.
     // go: PhysicalTableScan.Init L1 [M-SELF, M-CTX]

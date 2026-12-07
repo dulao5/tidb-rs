@@ -322,6 +322,18 @@ impl PhysicalTableScan {
     }
 }
 
+impl crate::core::physical_plans::PhysicalMemTable {
+    /// AccessObject implements dataAccesser interface.
+    // go: PhysicalMemTable.AccessObject L1
+    pub fn access_object(&self) -> Box<dyn AccessObject> {
+        Box::new(ScanAccessObject {
+            database: self.db_name.o.clone(),
+            table: self.table.name.o.clone(),
+            ..Default::default()
+        })
+    }
+}
+
 impl PointGetPlan {
     /// AccessObject implements dataAccesser interface.
     // go: PointGetPlan.AccessObject L1

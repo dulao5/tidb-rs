@@ -281,7 +281,7 @@ pub(super) fn sg_tidb_txn_commit_batch_size(_s: &mut SessionVars, val: &str) -> 
 pub(super) fn sg_tidb_restricted_read_only(s: &mut SessionVars, val: &str) -> Result<(), Error> {
     let on = tidb_opt_on(val);
     // For user initiated SET GLOBAL, also change the value of TiDBSuperReadOnly
-    if on && s.stmt_ctx().stmt_type == "Set" {
+    if on && s.stmt_ctx().stmt_type() == "Set" {
         s.global_vars_accessor
             .set_global_sys_var_only(TiDBSuperReadOnly, "ON", false)?;
         let sv = super::variable::get_sys_var(TiDBSuperReadOnly)
@@ -890,8 +890,12 @@ fn stmt_summary_persistent() -> bool {
 // go-dep: github.com/pingcap/tidb/pkg/util/stmtsummary/v2.SetEnabled L2 (v2 branch [runtime-only], D14.2)
 pub(super) fn sg_tidb_enable_stmt_summary(_s: &mut SessionVars, val: &str) -> Result<(), Error> {
     if !stmt_summary_persistent() {
-        stmt_summary::Enabled.store(tidb_opt_on(val), SeqCst);
-        // `if !value { ssMap.Clear() }`: the summaries are D14.2.
+        // SetEnabled: `optEnabled` and `ssMap` don't need to be strictly atomically updated.
+        let value = tidb_opt_on(val);
+        stmt_summary::Enabled.store(value, SeqCst);
+        if !value && let Some(m) = stmt_summary::MAP.get() {
+            m.clear();
+        }
     }
     Ok(())
 }
@@ -903,7 +907,13 @@ pub(super) fn sg_tidb_stmt_summary_internal_query(
     val: &str,
 ) -> Result<(), Error> {
     if !stmt_summary_persistent() {
-        stmt_summary::EnableInternalQuery.store(tidb_opt_on(val), SeqCst);
+        // SetEnabledInternalQuery: `optEnableInternalQuery` and `ssMap` don't need to be
+        // strictly atomically updated.
+        let value = tidb_opt_on(val);
+        stmt_summary::EnableInternalQuery.store(value, SeqCst);
+        if !value && let Some(m) = stmt_summary::MAP.get() {
+            m.clear_internal();
+        }
     }
     Ok(())
 }
@@ -943,8 +953,12 @@ pub(super) fn sg_tidb_stmt_summary_max_stmt_count(
 ) -> Result<(), Error> {
     let v = tidb_opt_int(val, DefTiDBStmtSummaryMaxStmtCount as isize);
     if !stmt_summary_persistent() {
+        // SetMaxStmtCount: `optMaxStmtCount` and `ssMap` don't need to be strictly
+        // atomically updated.
         stmt_summary::MaxStmtCount.store(v as u32, SeqCst);
-        // ssMap.summaryMap.SetCapacity: the summaries are D14.2.
+        if let Some(m) = stmt_summary::MAP.get() {
+            return m.set_capacity(v as u32);
+        }
     }
     Ok(())
 }

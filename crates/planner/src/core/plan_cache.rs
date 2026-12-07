@@ -84,7 +84,8 @@ pub fn plan_cache_preprocess(
     stmt: &mut PlanCacheStmt,
     params: &[Datum],
 ) -> Result<(), Error> {
-    vars.stmt_ctx_mut().stmt_type = stmt.prepared_ast.stmt_type.clone();
+    vars.stmt_ctx()
+        .set_stmt_type(stmt.prepared_ast.stmt_type.clone());
 
     // step 1: check parameter number
     if stmt.params.len() != params.len() {

@@ -402,6 +402,20 @@ impl ExecutorBuilder {
                     return self.build_explain(sctx, v);
                 }
             }
+            PhysicalKind::MemTable => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalMemTable>()
+                {
+                    return match crate::stmtsummary::build_stmt_summary_mem_table(sctx, v) {
+                        Ok(e) => Some(e),
+                        Err(err) => {
+                            self.err = Some(err);
+                            None
+                        }
+                    };
+                }
+            }
             _ => {}
         }
         // glue: stub, blocked-by:D12.1, D12.0 (the buildXxx of each executor)
@@ -414,7 +428,8 @@ impl ExecutorBuilder {
             | PhysicalKind::Projection
             | PhysicalKind::TableDual
             | PhysicalKind::Simple
-            | PhysicalKind::Explain => {
+            | PhysicalKind::Explain
+            | PhysicalKind::MemTable => {
                 self.err = Some(Error::plain(format!(
                     "a {:?} plan of another plan type",
                     v.kind()
