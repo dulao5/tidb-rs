@@ -96,8 +96,11 @@ before each workload, and after the workload pairs slow log records by `(Digest,
 are decoded by the Go server (`tidb_decode_plan`, `tidb_decode_binary_plan`), dropping `actRows`,
 `execution info`, `memory`, `disk` and comparing `estRows` / `estCost` within `1e-4`; fields listed
 in `# Blocked_fields:` (and summary's `PLAN_HINT`) count as `blocked`. `slowlog-expected.json` is
-the ratchet (`workloads` for slow log per SQL digest, `summary` per `(SQL digest, plan digest)`):
-any unlisted `mismatch` or `blocked` field, or a listed entry no longer paired, is RED; regenerate
+the ratchet (`workloads` for slow log and `summary` for statements summary, both aggregated per
+SQL digest while summary rows are still joined per `(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`): any
+unlisted `mismatch` or `blocked` field, any `rs_only` record/row, any digest whose pairing
+regresses (`_pairing`: `full -> partial/missing` or `partial -> missing`), or a listed digest
+no longer seen in Go, is RED; regenerate
 with `slowlog_match.py expected --in <run dir> --expected tools/weekly/slowlog-expected.json --out
 tools/weekly/slowlog-expected.json`. The report adds a "Slow log & statements summary" section and
 writes `slowlog-match.json`.

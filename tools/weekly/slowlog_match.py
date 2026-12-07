@@ -18,8 +18,9 @@ Reuses plan_match.py for connections, sent_digests, snapshot/delta and expected-
             --json slowlog-match-W.json
         Compares slow log records (sliced from byte offsets, paired by (Digest, SQL, Prepared),
         k-th to k-th) and statements_summary_history deltas joined on (SCHEMA_NAME, DIGEST,
-        PLAN_DIGEST). Decodes Plan / Binary_plan via the Go server (--a), drops runtime columns
-        and compares estRows within 1e-4. Exit 0 (ok), 1 (worse than --expected), 2 (incomplete).
+        PLAN_DIGEST). Decodes Plan / Binary_plan via the Go server (--a), drops runtime/unstable
+        columns (actRows, execution info, memory, disk) and compares estRows / estCost within
+        1e-4. Exit 0 (ok), 1 (worse than --expected), 2 (incomplete).
     slowlog_match.py expected --in DIR [--expected F] --out F
         Writes slowlog-expected.json from every slowlog-match-*.json under DIR (workloads not
         in DIR keep their entries of --expected).
@@ -149,6 +150,10 @@ SUMMARY_VALUE_COLS = (
 SUMMARY_MAX_COLS = frozenset({"MAX_RESULT_ROWS", "MAX_TOTAL_KEYS", "MAX_PROCESSED_KEYS"})
 SUMMARY_MIN_COLS = frozenset({"MIN_RESULT_ROWS"})
 SUMMARY_BOOL_COLS = frozenset({"PREPARED", "PLAN_IN_CACHE", "PLAN_IN_BINDING", "STORAGE_KV", "STORAGE_MPP"})
+# Boolean columns aggregated with max() across 30-minute summary windows. PLAN_IN_CACHE reflects
+# the last execution in Go (pkg/util/stmtsummary/statement_summary.go:877-882), so it is taken
+# from the newest window alongside sample columns instead of max().
+SUMMARY_MAX_BOOL_COLS = SUMMARY_BOOL_COLS - {"PLAN_IN_CACHE"}
 SUMMARY_COMPARED_COLS = SUMMARY_COUNTER_COLS + SUMMARY_VALUE_COLS
 # Non-volatile columns refused by tidb-rs as blocked (spec §3.4, §5.6.5): not queried, counted
 # as `blocked` on every paired summary row.
@@ -163,6 +168,8 @@ SUMMARY_QUERY_COLS = SUMMARY_KEY_COLS + SUMMARY_EXTRA_COLS + SUMMARY_COMPARED_CO
 
 BLOCKED_SENTINEL = object()
 STATUS_RANK = {"match": 0, "blocked": 1, "mismatch": 2}
+PAIRING_FIELD = "_pairing"
+PAIRING_RANK = {None: 0, "partial": 1, "missing": 2}
 
 
 def is_slowlog_not_compared(field):
@@ -559,7 +566,8 @@ def compare_slow_logs(go_records, rs_records, decoder, max_samples=50):
     for go_rec, rs_rec in paired:
         dg = go_rec["fields"].get("Digest", "")
         text = go_rec["fields"].get("Query", "")[:TEXT_LEN]
-        d_entry = digests.setdefault(dg, {"text": text, "paired": 0, "fields": {}})
+        d_entry = digests.setdefault(dg, {"text": text, "go_records": 0, "paired": 0, "fields": {}})
+        d_entry["go_records"] += 1
         d_entry["paired"] += 1
         res = compare_slow_record(go_rec, rs_rec, decoder)
         rec_ok = True
@@ -582,6 +590,18 @@ def compare_slow_logs(go_records, rs_records, decoder, max_samples=50):
                     })
         if rec_ok:
             record_matches += 1
+
+    for go_rec in missing:
+        dg = go_rec["fields"].get("Digest", "")
+        text = go_rec["fields"].get("Query", "")[:TEXT_LEN]
+        d_entry = digests.setdefault(dg, {"text": text, "go_records": 0, "paired": 0, "fields": {}})
+        d_entry["go_records"] += 1
+
+    for d_entry in digests.values():
+        if d_entry["paired"] == 0:
+            d_entry["fields"][PAIRING_FIELD] = "missing"
+        elif d_entry["paired"] < d_entry["go_records"]:
+            d_entry["fields"][PAIRING_FIELD] = "partial"
 
     total_fields = sum(field_counts.values())
     n_paired = len(paired)
@@ -671,13 +691,13 @@ def read_summary(ep, db=None, tolerate_binary_plan_blocked=False):
                     cd[c] = max(cd[c], _norm_summary_val(c, r[idx[c]]))
                 for c in SUMMARY_MIN_COLS:
                     cd[c] = min(cd[c], _norm_summary_val(c, r[idx[c]]))
-                for c in SUMMARY_BOOL_COLS:
+                for c in SUMMARY_MAX_BOOL_COLS:
                     cd[c] = max(cd[c], _norm_summary_val(c, r[idx[c]]))
                 if ts >= cur_entry["ts"]:
                     cur_entry["ts"] = ts
                     cur_entry["text"] = dtext[:TEXT_LEN] or cur_entry["text"]
                     for c in SUMMARY_VALUE_COLS:
-                        if c in SUMMARY_MAX_COLS or c in SUMMARY_MIN_COLS or c in SUMMARY_BOOL_COLS:
+                        if c in SUMMARY_MAX_COLS or c in SUMMARY_MIN_COLS or c in SUMMARY_MAX_BOOL_COLS:
                             continue
                         if c in idx:
                             cd[c] = _norm_summary_val(c, r[idx[c]])
@@ -757,7 +777,11 @@ def compare_summary_rows(go_rows, rs_rows, decoder, max_samples=50):
         gc, rc = g_entry["cols"], r_entry["cols"]
         text = g_entry["text"]
         dp_key = f"{dg} {pdg}"
-        k_entry = keys_doc.setdefault(dp_key, {"text": text, "paired": 0, "fields": {}})
+        # Aggregate ratchet entries by SQL digest (not plan digest) so workloads whose random
+        # data picks one vs two identical plans on both Go and tidb-rs (e.g. TPC-C c_last) do
+        # not flake the summary ratchet; rows are still joined per (SCHEMA_NAME, DIGEST, PLAN_DIGEST).
+        k_entry = keys_doc.setdefault(dg, {"text": text, "go_rows": 0, "paired": 0, "fields": {}})
+        k_entry["go_rows"] += 1
         k_entry["paired"] += 1
         row_ok = True
 
@@ -804,6 +828,18 @@ def compare_summary_rows(go_rows, rs_rows, decoder, max_samples=50):
         if row_ok:
             row_matches += 1
 
+    for k in missing_keys:
+        _, dg, _ = k
+        text = go_rows[k]["text"]
+        k_entry = keys_doc.setdefault(dg, {"text": text, "go_rows": 0, "paired": 0, "fields": {}})
+        k_entry["go_rows"] += 1
+
+    for k_entry in keys_doc.values():
+        if k_entry["paired"] == 0:
+            k_entry["fields"][PAIRING_FIELD] = "missing"
+        elif k_entry["paired"] < k_entry["go_rows"]:
+            k_entry["fields"][PAIRING_FIELD] = "partial"
+
     total_fields = sum(field_counts.values())
     n_paired = len(paired_keys)
     return {
@@ -824,31 +860,61 @@ def compare_summary_rows(go_rows, rs_rows, decoder, max_samples=50):
     }
 
 
-def gate_fields(current_entries, expected_entries, label="digest"):
-    """Ratchet gate over `{key: {"text", "fields": {field: "mismatch"|"blocked"}}}`.
+def gate_fields(current_entries, expected_entries, label="digest", rs_only_items=None):
+    """Ratchet gate over `{key: {"text", "fields": {field: "mismatch"|"blocked"|"partial"|"missing"}}}`.
 
     Rules (spec §5.6.7, mirroring plan_match.gate):
-    - Key listed in expected but not paired in current_entries: WORSE (no longer measured / left
-      the new stack).
-    - Field is `mismatch` and expected != `mismatch` (either unlisted or `blocked`): WORSE.
-    - Field is `blocked` and expected is None: WORSE (`match -> blocked` or newly blocked).
-    - Field is `blocked` and expected == `mismatch`: IMPROVED (`mismatch -> blocked`).
-    - Field in expected (`mismatch` or `blocked`) is now absent from current non-matching fields
-      (i.e. matched on every paired record, or unblocked volatile field): IMPROVED (`-> match`).
+    - Any `rs_only` slow-log record or summary row (`rs_only_items` non-empty): WORSE.
+    - Key listed in expected but absent from Go in current_entries: WORSE (no longer measured).
+    - `_pairing` field tracks unpaired Go records/rows for that SQL digest (`None` = full,
+      `"partial"` = 0 < paired < go, `"missing"` = paired == 0):
+      * worsening (`full -> partial/missing`, `partial -> missing`): WORSE;
+      * improving (`missing -> partial/full`, `partial -> full`): IMPROVED;
+      * when currently `"missing"` (`paired == 0`), other fields are not reported as improved.
+    - Regular field is `mismatch` and expected != `mismatch` (unlisted or `blocked`): WORSE.
+    - Regular field is `blocked` and expected is None: WORSE (`match -> blocked` / newly blocked).
+    - Regular field is `blocked` and expected == `mismatch`: IMPROVED (`mismatch -> blocked`).
+    - Regular field in expected (`mismatch` or `blocked`) is now absent from current non-matching
+      fields (matched on every paired record, or unblocked volatile field): IMPROVED (`-> match`).
     - Field matches expected status: KNOWN.
     """
     worse, improved, known = [], [], 0
+    for item in (rs_only_items or ()):
+        worse.append(f"{item}: rs_only (unexpected tidb-rs {label} not in Go)")
     for key in sorted(set(current_entries) | set(expected_entries)):
         cur = current_entries.get(key)
         exp = expected_entries.get(key)
         text = ((cur or exp or {}).get("text") or "")[:80]
         if cur is None:
             ef = (exp or {}).get("fields") or {}
-            worse.append(f"{key} ({text}): listed ({len(ef)} field(s)), not paired in this run")
+            worse.append(f"{key} ({text}): listed ({len(ef)} field(s)), not seen in this run")
             continue
         cur_fields = cur.get("fields") or {}
         exp_fields = (exp or {}).get("fields") or {}
-        for field in sorted(set(cur_fields) | set(exp_fields)):
+
+        cur_pair = cur_fields.get(PAIRING_FIELD)
+        exp_pair = exp_fields.get(PAIRING_FIELD)
+        if cur_pair == "missing":
+            if exp_pair == "missing":
+                known += 1
+            elif exp_pair is None:
+                worse.append(f"{key} ({text}) {PAIRING_FIELD}: new missing")
+            else:
+                worse.append(f"{key} ({text}) {PAIRING_FIELD}: {exp_pair} -> missing")
+            continue
+        if cur_pair != exp_pair:
+            if PAIRING_RANK.get(cur_pair, 0) > PAIRING_RANK.get(exp_pair, 0):
+                if exp_pair is None:
+                    worse.append(f"{key} ({text}) {PAIRING_FIELD}: new {cur_pair}")
+                else:
+                    worse.append(f"{key} ({text}) {PAIRING_FIELD}: {exp_pair} -> {cur_pair}")
+            else:
+                target = cur_pair or "full"
+                improved.append(f"{key} ({text}) {PAIRING_FIELD}: {exp_pair} -> {target}")
+        elif cur_pair is not None:
+            known += 1
+
+        for field in sorted((set(cur_fields) | set(exp_fields)) - {PAIRING_FIELD}):
             cst = cur_fields.get(field)
             est = exp_fields.get(field)
             if cst is None:
@@ -903,8 +969,10 @@ def expected_of(runs, old):
         "_comment": (
             "Slow log and statements summary fields on the new stack (--new-stack=strict) that "
             "do not match Go TiDB, per workload of the weekly build (tools/weekly/slowlog_match.py; "
-            "specs/D14.2-stmtsummary/spec.md §5.6). A ratchet: any unlisted mismatch or blocked "
-            "field, or any listed digest/key no longer paired, is RED; remove entries that match."
+            "specs/D14.2-stmtsummary/spec.md §5.6). Both `workloads` and `summary` are keyed by "
+            "SQL digest. A ratchet: any unlisted mismatch or blocked field, any rs_only record/row, "
+            "any pairing regression (_pairing: full -> partial/missing or partial -> missing), or "
+            "any listed digest no longer seen in Go, is RED; remove entries that match."
         ),
         "workloads": dict(sorted(wls.items())),
         "summary": dict(sorted(sums.items())),
@@ -1125,8 +1193,18 @@ def cmd_collect(args):
         exp_doc = load_expected(args.expected)
         sl_exp = exp_doc.get("workloads", {}).get(args.workload, {})
         sm_exp = exp_doc.get("summary", {}).get(args.workload, {})
-        doc["gate"] = gate_fields(doc["slowlog"]["digests"], sl_exp, label="slowlog")
-        doc["summary_gate"] = gate_fields(doc["summary"]["keys"], sm_exp, label="summary")
+        doc["gate"] = gate_fields(
+            doc["slowlog"]["digests"],
+            sl_exp,
+            label="slowlog record",
+            rs_only_items=doc["slowlog"]["rs_only_digests"],
+        )
+        doc["summary_gate"] = gate_fields(
+            doc["summary"]["keys"],
+            sm_exp,
+            label="summary row",
+            rs_only_items=doc["summary"]["rs_only_keys"],
+        )
         if doc["gate"]["worse"] or doc["summary_gate"]["worse"]:
             code = 1
 

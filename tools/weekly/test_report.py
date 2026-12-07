@@ -1313,8 +1313,74 @@ class SlowLogMatchTest(unittest.TestCase):
                     "cols": dict(d_go[k]["cols"], PLAN_IN_CACHE=1)}}
         res = sm.compare_summary_rows(d_go, d_rs, self.FakeDecoder())
         self.assertEqual(res["paired"], 1)
-        self.assertEqual(res["keys"][f"{'a'*64} {'b'*64}"]["fields"],
+        self.assertEqual(res["keys"]["a" * 64]["fields"],
                          {"PLAN_IN_CACHE": "mismatch", "PLAN_HINT": "blocked"})
+
+        # Multi-plan SQL digest (e.g. TPC-C c_last picking 2 plans identically on Go and tidb-rs):
+        # rows are joined per (SCHEMA_NAME, DIGEST, PLAN_DIGEST), while ratchet entries aggregate
+        # by SQL digest via _worst_status so 1-plan vs 2-plan runs do not flake the summary gate.
+        k2 = ("tpch", "a" * 64, "c" * 64)
+        d_go2 = dict(d_go)
+        d_go2[k2] = {"text": "select ?", "ts": "2026-12-07 16:00:00", "cols": dict(d_go[k]["cols"])}
+        d_rs2 = dict(d_rs)
+        d_rs2[k2] = {"text": "select ?", "ts": "2026-12-07 16:00:00",
+                     "cols": dict(d_go[k]["cols"], TABLE_NAMES="tpch.other")}
+        res2 = sm.compare_summary_rows(d_go2, d_rs2, self.FakeDecoder())
+        self.assertEqual(res2["paired"], 2)
+        self.assertEqual(list(res2["keys"].keys()), ["a" * 64])
+        self.assertEqual(res2["keys"]["a" * 64]["fields"], {
+            "PLAN_IN_CACHE": "mismatch",
+            "TABLE_NAMES": "mismatch",
+            "PLAN_HINT": "blocked",
+        })
+
+    def test_read_summary_takes_plan_in_cache_from_newest_window(self):
+        sm = self.sm()
+        # Simulate two 30-minute windows for the same (schema, digest, plan_digest): the older
+        # window had PLAN_IN_CACHE=1 and the newer window reset it to 0 (miss). read_summary must
+        # take PLAN_IN_CACHE from the newest window rather than max() across windows.
+        cols = list(sm.SUMMARY_QUERY_COLS)
+        def make_row(ts, exec_count, plan_in_cache, prepared):
+            m = {c: 0 for c in sm.SUMMARY_COUNTER_COLS}
+            m.update({c: "" for c in sm.SUMMARY_VALUE_COLS})
+            m.update({
+                "SCHEMA_NAME": "sbtest", "DIGEST": "a" * 64, "PLAN_DIGEST": "b" * 64,
+                "DIGEST_TEXT": "select ?", "SUMMARY_BEGIN_TIME": ts,
+                "EXEC_COUNT": exec_count, "PLAN_IN_CACHE": plan_in_cache, "PREPARED": prepared,
+                "MAX_RESULT_ROWS": 1, "MIN_RESULT_ROWS": 1, "MAX_TOTAL_KEYS": 10,
+                "MAX_PROCESSED_KEYS": 5, "STORAGE_KV": 1, "STORAGE_MPP": 0,
+                "STMT_TYPE": "Select",
+            })
+            return tuple(m[c] for c in cols)
+
+        class FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, sql, params=()): pass
+            def fetchall(self): return self._rows
+
+        class FakeConn:
+            def __init__(self, rows):
+                self._rows = rows
+            def cursor(self): return FakeCursor(self._rows)
+            def close(self): pass
+
+        orig_connect = sm.plan_match.connect
+        try:
+            for rows in (
+                [make_row("2026-12-07 16:00:00", 2, 1, 1), make_row("2026-12-07 16:30:00", 3, 0, 0)],
+                [make_row("2026-12-07 16:30:00", 3, 0, 0), make_row("2026-12-07 16:00:00", 2, 1, 1)],
+            ):
+                sm.plan_match.connect = lambda ep, _r=rows: FakeConn(_r)
+                out = sm.read_summary("127.0.0.1:4000", db="sbtest")
+                entry = out[("sbtest", "a" * 64, "b" * 64)]
+                self.assertEqual(entry["cols"]["EXEC_COUNT"], 5)
+                self.assertEqual(entry["cols"]["PREPARED"], 1)       # still max() across windows
+                self.assertEqual(entry["cols"]["PLAN_IN_CACHE"], 0)  # from newest window (16:30)
+        finally:
+            sm.plan_match.connect = orig_connect
 
     def test_gate_rules_and_expected_of(self):
         sm = self.sm()
@@ -1338,24 +1404,88 @@ class SlowLogMatchTest(unittest.TestCase):
         self.assertIn("d_worse (select 3) DB: new mismatch", worse)
         self.assertIn("d_worse (select 3) Plan: new blocked", worse)
         self.assertIn("d_worse (select 3) Stats: blocked -> mismatch", worse)
-        self.assertIn("d_gone (select 5): listed (1 field(s)), not paired", worse)
+        self.assertIn("d_gone (select 5): listed (1 field(s)), not seen", worse)
         self.assertEqual(len(g["worse"]), 4)
 
         runs = [{"workload": "tpch",
                  "slowlog": {"digests": {"d1": {"text": "select 1", "fields": {}},
                                          "d2": {"text": "select 2", "fields": {"Stats": "mismatch"}}}},
-                 "summary": {"keys": {"d1 p1": {"text": "select 1", "fields": {"PLAN_HINT": "blocked"}}}}},
+                 "summary": {"keys": {"d1": {"text": "select 1", "fields": {"PLAN_HINT": "blocked"}}}}},
                 {"workload": "tpcc", "error": "setup failed"}]
         old = {"workloads": {"tpcc": {"x": {"text": "x", "fields": {"DB": "mismatch"}}}},
-               "summary": {"tpcc": {"x p": {"text": "x", "fields": {"PLAN_HINT": "blocked"}}}}}
+               "summary": {"tpcc": {"x": {"text": "x", "fields": {"PLAN_HINT": "blocked"}}}}}
         doc = sm.expected_of(runs, old)
         self.assertEqual(doc["workloads"], {
             "tpcc": {"x": {"text": "x", "fields": {"DB": "mismatch"}}},
             "tpch": {"d2": {"text": "select 2", "fields": {"Stats": "mismatch"}}},
         })
         self.assertEqual(doc["summary"]["tpch"], {
-            "d1 p1": {"text": "select 1", "fields": {"PLAN_HINT": "blocked"}},
+            "d1": {"text": "select 1", "fields": {"PLAN_HINT": "blocked"}},
         })
+
+    def test_gate_catches_rs_only_partial_and_unlisted_missing_regressions(self):
+        sm = self.sm()
+        def rec(d, q, prep):
+            return {"fields": {"Digest": d, "Query": q, "Prepared": prep, "Is_internal": "false",
+                               "DB": "sbtest", "Result_rows": "1"}, "blocked": set()}
+        dec = self.FakeDecoder()
+
+        # 1. rs_only > 0 (e.g. unexpected tidb-rs slowlog record or Query/Prepared mismatch) -> WORSE.
+        go_recs = [rec("d1", "select 1;", "false")]
+        rs_recs = [rec("d1", "select 1;", "false"), rec("d1", "select 1;", "true")]
+        sl = sm.compare_slow_logs(go_recs, rs_recs, dec)
+        self.assertEqual(sl["rs_only"], 1)
+        g = sm.gate_fields(sl["digests"], {}, label="slowlog record", rs_only_items=sl["rs_only_digests"])
+        self.assertEqual(len(g["worse"]), 1)
+        self.assertIn("d1: rs_only", g["worse"][0])
+
+        # 2. full -> partial (Prepared: true dropped while Prepared: false still pairs) -> WORSE.
+        go_recs = [rec("d1", "select 1;", "false"), rec("d1", "select 1;", "true")]
+        rs_recs = [rec("d1", "select 1;", "false")]
+        sl = sm.compare_slow_logs(go_recs, rs_recs, dec)
+        self.assertEqual(sl["digests"]["d1"]["fields"], {"_pairing": "partial"})
+        g = sm.gate_fields(sl["digests"], {}, label="slowlog record", rs_only_items=sl["rs_only_digests"])
+        self.assertEqual(len(g["worse"]), 1)
+        self.assertIn("d1 (select 1;) _pairing: new partial", g["worse"][0])
+
+        # 3. Unlisted clean Go digest becoming missing (e.g. 0-byte tidb-rs slow log) -> WORSE.
+        sl = sm.compare_slow_logs([rec("d_clean", "select 2;", "false")], [], dec)
+        self.assertEqual(sl["digests"]["d_clean"]["fields"], {"_pairing": "missing"})
+        g = sm.gate_fields(sl["digests"], {}, label="slowlog record", rs_only_items=sl["rs_only_digests"])
+        self.assertEqual(len(g["worse"]), 1)
+        self.assertIn("d_clean (select 2;) _pairing: new missing", g["worse"][0])
+
+        # 4. Listed digest becoming missing must be WORSE without falsely reporting field improvements.
+        g = sm.gate_fields(
+            {"d_listed": {"text": "select 3;", "fields": {"_pairing": "missing"}}},
+            {"d_listed": {"text": "select 3;", "fields": {"DB": "mismatch"}}},
+        )
+        self.assertEqual(len(g["worse"]), 1)
+        self.assertIn("_pairing: new missing", g["worse"][0])
+        self.assertEqual(g["improved"], [])
+
+        # 5. Pairing ratchet progression: partial -> missing is WORSE; missing -> partial -> full is IMPROVED;
+        #    expected missing staying missing is KNOWN.
+        g_reg = sm.gate_fields(
+            {"d1": {"text": "q", "fields": {"_pairing": "missing"}}},
+            {"d1": {"text": "q", "fields": {"_pairing": "partial"}}},
+        )
+        self.assertIn("_pairing: partial -> missing", g_reg["worse"][0])
+        g_same = sm.gate_fields(
+            {"d1": {"text": "q", "fields": {"_pairing": "missing"}}},
+            {"d1": {"text": "q", "fields": {"_pairing": "missing"}}},
+        )
+        self.assertEqual((g_same["worse"], g_same["improved"], g_same["known"]), ([], [], 1))
+        g_imp1 = sm.gate_fields(
+            {"d1": {"text": "q", "fields": {"_pairing": "partial"}}},
+            {"d1": {"text": "q", "fields": {"_pairing": "missing"}}},
+        )
+        self.assertIn("_pairing: missing -> partial", g_imp1["improved"][0])
+        g_imp2 = sm.gate_fields(
+            {"d1": {"text": "q", "fields": {}}},
+            {"d1": {"text": "q", "fields": {"_pairing": "partial"}}},
+        )
+        self.assertIn("_pairing: partial -> full", g_imp2["improved"][0])
 
     def test_report_slowlog_section_json_red_and_incomplete(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1408,20 +1538,15 @@ class SlowLogMatchTest(unittest.TestCase):
             exp = json.load(f)
         self.assertIn("workloads", exp)
         self.assertIn("summary", exp)
-        for w, ds in exp["workloads"].items():
-            for dg, v in ds.items():
-                self.assertRegex(dg, r"^[0-9a-f]{64}$", w)
-                self.assertIsInstance(v["text"], str)
-                self.assertTrue(v["fields"], f"{w}/{dg} has empty fields")
-                for field, st in v["fields"].items():
-                    self.assertIn(st, ("mismatch", "blocked"), f"{w}/{dg}/{field}")
-        for w, ks in exp["summary"].items():
-            for dp, v in ks.items():
-                self.assertRegex(dp, r"^[0-9a-f]{64} [0-9a-f]{64}$", w)
-                self.assertIsInstance(v["text"], str)
-                self.assertTrue(v["fields"], f"summary/{w}/{dp} has empty fields")
-                for field, st in v["fields"].items():
-                    self.assertIn(st, ("mismatch", "blocked"), f"summary/{w}/{dp}/{field}")
+        for section in ("workloads", "summary"):
+            for w, ds in exp[section].items():
+                for dg, v in ds.items():
+                    self.assertRegex(dg, r"^[0-9a-f]{64}$", f"{section}/{w}")
+                    self.assertIsInstance(v["text"], str)
+                    self.assertTrue(v["fields"], f"{section}/{w}/{dg} has empty fields")
+                    for field, st in v["fields"].items():
+                        allowed = ("partial", "missing") if field == "_pairing" else ("mismatch", "blocked")
+                        self.assertIn(st, allowed, f"{section}/{w}/{dg}/{field}")
 
 
 class TiflashExplainTest(unittest.TestCase):

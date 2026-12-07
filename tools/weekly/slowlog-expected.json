@@ -1,5 +1,5 @@
 {
- "_comment": "Slow log and statements summary fields on the new stack (--new-stack=strict) that do not match Go TiDB, per workload of the weekly build (tools/weekly/slowlog_match.py; specs/D14.2-stmtsummary/spec.md \u00a75.6). A ratchet: any unlisted mismatch or blocked field, or any listed digest/key no longer paired, is RED; remove entries that match.",
+ "_comment": "Slow log and statements summary fields on the new stack (--new-stack=strict) that do not match Go TiDB, per workload of the weekly build (tools/weekly/slowlog_match.py; specs/D14.2-stmtsummary/spec.md \u00a75.6). Both `workloads` and `summary` are keyed by SQL digest. A ratchet: any unlisted mismatch or blocked field, any rs_only record/row, any pairing regression (_pairing: full -> partial/missing or partial -> missing), or any listed digest no longer seen in Go, is RED; remove entries that match.",
  "workloads": {
   "constants": {
    "043cde8f21942820e7ea576d132a72eca1f6d48bf4e8f8c9c8c7747918f2ec16": {
@@ -62,6 +62,12 @@
      "use": "blocked"
     }
    },
+   "45c35787bcaa65306882df79c122d25aac81f413eab38667061c47ae863b1973": {
+    "text": "SELECT CURRENT_USER();",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
    "5d55db44200484864c38b76b55faf3ddb5af2666bcda29985e1119802679e222": {
     "text": "SELECT @@autocommit;",
     "fields": {
@@ -72,6 +78,18 @@
      "PD_total": "blocked",
      "Parse_time": "blocked",
      "use": "blocked"
+    }
+   },
+   "63b542567b1925828bb2880325a8dad632be1066d0dc70a19e91bac43b0cda0c": {
+    "text": "SELECT DATABASE();",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "7cba98f8bcfe4d899b53442d7bfd92402c687173d1cb8ff832da44eeb57fc9e9": {
+    "text": "SELECT SCHEMA();",
+    "fields": {
+     "_pairing": "missing"
     }
    },
    "7f7b460b38c0d28afdfb557d45aa27daf9d6e434dcf20a9024ec4489aba5a308": {
@@ -744,6 +762,12 @@
      "use": "blocked"
     }
    },
+   "3cd3950b8fb535a2678260e05b6e59e4ecada69b3aef7ba4e6c6e655f0690fb3": {
+    "text": "SELECT c FROM sbtest1 WHERE id = (SELECT 1);",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
    "45e3b8c58b654eaef17d4e6dba31ba24a1169bccc9ca1634fcd39a74e792486f": {
     "text": "SELECT c FROM sbtest1 WHERE 5 = id;",
     "fields": {
@@ -771,6 +795,7 @@
      "Request_unit_read": "blocked",
      "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
+     "_pairing": "partial",
      "use": "blocked"
     }
    },
@@ -1216,6 +1241,12 @@
      "use": "blocked"
     }
    },
+   "e9415bd8cbba275ac2eea58f2d5513266000ff13c9d0e6ab0fb4b8186ba64624": {
+    "text": "SELECT CONCAT(c, 'x') FROM sbtest1 WHERE id = 1;",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
    "f2955c8f2c0d6dd06b83a6dd57a861b929f3ec0723fc00b731b90aebfa190c03": {
     "text": "SELECT DISTINCT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10;",
     "fields": {
@@ -1333,6 +1364,7 @@
      "Request_unit_read": "blocked",
      "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
+     "_pairing": "partial",
      "use": "blocked"
     }
    },
@@ -1792,6 +1824,7 @@
      "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
+     "_pairing": "partial",
      "use": "blocked"
     }
    },
@@ -1869,6 +1902,12 @@
    }
   },
   "tpch": {
+   "010674267496040bbf5d6540bdc85d385f19bd4763e37ffe616918601412ae51": {
+    "text": "select  s_acctbal,  s_name,  n_name,  p_partkey,  p_mfgr,  s_address,  s_phone,  s_comment from  part,  supplier,  partsupp,  nation,  region where  p_partkey = ps_partkey  and s_suppkey = ps_suppkey ",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
    "041dfdaa9c12e45a1af5b3def7a136415db41159ba67ae929f07419464ad8798": {
     "text": "select  c_count,  count(*) as custdist from  (   select    c_custkey,    count(o_orderkey) as c_count   from    customer left outer join orders on     c_custkey = o_custkey     and o_comment not like ",
     "fields": {
@@ -1943,6 +1982,18 @@
      "use": "blocked"
     }
    },
+   "4cc066fe2e289bc3edb029a4fe6ab5d8f95e5923eaccb1517b55d40ab0740d7f": {
+    "text": "select  s_suppkey,  s_name,  s_address,  s_phone,  total_revenue from  supplier,  revenue0 where  s_suppkey = supplier_no  and total_revenue = (   select    max(total_revenue)   from    revenue0  ) or",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "4ec4e3a0ac8f758727622f7ff0f4421ef705f306bd0f2b454c56cc1bdafd37f3": {
+    "text": "select  cntrycode,  count(*) as numcust,  sum(c_acctbal) as totacctbal from  (   select    substring(c_phone from 1 for 2) as cntrycode,    c_acctbal   from    customer   where    substring(c_phone fr",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
    "5072e95333b8cb43ed8dab31a44ef486e7f184017e3e12dc35a112815584bc53": {
     "text": "select  nation,  o_year,  sum(amount) as sum_profit from  (   select    n_name as nation,    extract(year from o_orderdate) as o_year,    l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantit",
     "fields": {
@@ -1975,6 +2026,24 @@
      "use": "blocked"
     }
    },
+   "5c9532a67193887a316ac1ec94f5e4495af345352bf7b3389f52e0af1a899bf9": {
+    "text": "select  s_name,  s_address from  supplier,  nation where  s_suppkey in (   select    ps_suppkey   from    partsupp   where    ps_partkey in (     select      p_partkey     from      part     where    ",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "6b2f7142f00c90af4838819b9f7b0fa25829112138dff068ac232809527f6d53": {
+    "text": "select  p_brand,  p_type,  p_size,  count(distinct ps_suppkey) as supplier_cnt from  partsupp,  part where  p_partkey = ps_partkey  and p_brand <> 'Brand#34'  and p_type not like 'LARGE BRUSHED%'  and",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "7783493f7fde57523b6d1417e2a59b7226d94953ad249adf324199fea3fd648c": {
+    "text": "select  sum(l_extendedprice) / 7.0 as avg_yearly from  lineitem,  part where  p_partkey = l_partkey  and p_brand = 'Brand#44'  and p_container = 'WRAP PKG'  and l_quantity < (   select    0.2 * avg(l_",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
    "ae01cfcb7171446cf8ecd3496ea62b49de3b90b8938c20d2e5b224d3985db4d7": {
     "text": "select  l_orderkey,  sum(l_extendedprice * (1 - l_discount)) as revenue,  o_orderdate,  o_shippriority from  customer,  orders,  lineitem where  c_mktsegment = 'AUTOMOBILE'  and c_custkey = o_custkey ",
     "fields": {
@@ -2004,6 +2073,18 @@
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
+    }
+   },
+   "c51d0870a363adc8559c738d2f3e73a4fc5877ba080d9435eae0f077fd05da8a": {
+    "text": "select  s_name,  count(*) as numwait from  supplier,  lineitem l1,  orders,  nation where  s_suppkey = l1.l_suppkey  and o_orderkey = l1.l_orderkey  and o_orderstatus = 'F'  and l1.l_receiptdate > l1.",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "caf48210932567cd1852cb09e3db4cd8b5de315644b680211e04ce1f1cfa496c": {
+    "text": "select  o_orderpriority,  count(*) as order_count from  orders where  o_orderdate >= '1995-01-01'  and o_orderdate < date_add('1995-01-01', interval '3' month)  and exists (   select    *   from    li",
+    "fields": {
+     "_pairing": "missing"
     }
    },
    "d8670b63c7ae643d0f5bb74896647aad2fc344710abb21082c9cfaa4fae44803": {
@@ -2051,72 +2132,102 @@
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
     }
+   },
+   "fab2e0ce00d32d0cadf675b7d6f3294dba153a082cf50c852217de7d7b76224a": {
+    "text": "select  c_name,  c_custkey,  o_orderkey,  o_orderdate,  o_totalprice,  sum(l_quantity) from  customer,  orders,  lineitem where  o_orderkey in (   select    l_orderkey   from    lineitem   group by   ",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "fd9626ea621f773db46fc26434c1085195b0b69a8d0f7f4d30fdc15b54b151bd": {
+    "text": "select  ps_partkey,  sum(ps_supplycost * ps_availqty) as value from  partsupp,  supplier,  nation where  ps_suppkey = s_suppkey  and s_nationkey = n_nationkey  and n_name = 'MOZAMBIQUE' group by  ps_p",
+    "fields": {
+     "_pairing": "missing"
+    }
    }
   }
  },
  "summary": {
   "constants": {
-   "043cde8f21942820e7ea576d132a72eca1f6d48bf4e8f8c9c8c7747918f2ec16 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "043cde8f21942820e7ea576d132a72eca1f6d48bf4e8f8c9c8c7747918f2ec16": {
     "text": "select @@lower_case_table_names",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "117b1c54ac5d3b7b7a1260c83fb3d893edbf5a6f50415bb869ca9aad67c1d316 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "117b1c54ac5d3b7b7a1260c83fb3d893edbf5a6f50415bb869ca9aad67c1d316": {
     "text": "select @@transaction_isolation",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "1441a7f9a2e0ab2b28f841dcc32f7db9742255cce19b37666a8cb3e0e0ecc57d 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "1441a7f9a2e0ab2b28f841dcc32f7db9742255cce19b37666a8cb3e0e0ecc57d": {
     "text": "select ? as `x`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "3380bc1a5260a81505d77c4b1a857e0369643e0446534e9879d53f127932df46 4c31d9ff0f51aece5de0ee940b592f637714f31bead6f129136a5f6f613363f2": {
+   "3380bc1a5260a81505d77c4b1a857e0369643e0446534e9879d53f127932df46": {
     "text": "select ...",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "389ebcaee4e3c84a117e5ac6d3ed8c6d96c9d218ef5c28f8433491436f2c80b8 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "389ebcaee4e3c84a117e5ac6d3ed8c6d96c9d218ef5c28f8433491436f2c80b8": {
     "text": "select @@max_allowed_packet",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "5d55db44200484864c38b76b55faf3ddb5af2666bcda29985e1119802679e222 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "45c35787bcaa65306882df79c122d25aac81f413eab38667061c47ae863b1973": {
+    "text": "select current_user ( )",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "5d55db44200484864c38b76b55faf3ddb5af2666bcda29985e1119802679e222": {
     "text": "select @@autocommit",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "7f7b460b38c0d28afdfb557d45aa27daf9d6e434dcf20a9024ec4489aba5a308 18a5cc9619327884ed31a75b2e9359ec84aebe47eec69fae31145386544fc91e": {
+   "63b542567b1925828bb2880325a8dad632be1066d0dc70a19e91bac43b0cda0c": {
+    "text": "select database ( )",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "7cba98f8bcfe4d899b53442d7bfd92402c687173d1cb8ff832da44eeb57fc9e9": {
+    "text": "select schema ( )",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "7f7b460b38c0d28afdfb557d45aa27daf9d6e434dcf20a9024ec4489aba5a308": {
     "text": "select @@character_set_client , @@collation_connection",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "91c2d3516e146d35202d3545d41ab180459e2d95196a7de2be1233cabb7eca20 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "91c2d3516e146d35202d3545d41ab180459e2d95196a7de2be1233cabb7eca20": {
     "text": "select ? limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "9761a92de435d6cb2abf38c8413a9c37e5fdbf98e55dbc835fdaf03f74ec3195 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "9761a92de435d6cb2abf38c8413a9c37e5fdbf98e55dbc835fdaf03f74ec3195": {
     "text": "select ? + ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "cf7f58f458d9764c912bc839d567658d45044e46466641bda9b65a7432ffc88d 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "cf7f58f458d9764c912bc839d567658d45044e46466641bda9b65a7432ffc88d": {
     "text": "select @@session.wait_timeout",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "e1c71d1661ae46e09b7aaec1c390957f0d6260410df4e4bc71b9c8d681021471 4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf": {
+   "e1c71d1661ae46e09b7aaec1c390957f0d6260410df4e4bc71b9c8d681021471": {
     "text": "select ?",
     "fields": {
      "PLAN_HINT": "blocked"
@@ -2124,19 +2235,19 @@
    }
   },
   "prepared": {
-   "0ab79e2c4c3428ed30d7d4b9bce319bbfc9bef75d7ebbad4fb21341a69ea5476 bd637dc83321db3136ec495417465527e3e8f2005078aefc49bd5a45cf0adf12": {
+   "0ab79e2c4c3428ed30d7d4b9bce319bbfc9bef75d7ebbad4fb21341a69ea5476": {
     "text": "select `id` , `k` from `sbtest1` where `k` >= ? and `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "0b1f9fdf0e2547a592ef4475c5e7879cea17fd85056d91d59c3dae320d75b79e 072a4e11d25f3f50129b6ac11890f638a8b0634ac84fbd10c1e58004680af503": {
+   "0b1f9fdf0e2547a592ef4475c5e7879cea17fd85056d91d59c3dae320d75b79e": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` limit ? offset ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "0caa9156fa3c9a74e234cc33bb2bbb9da8fe0777046d7dcc8ae95b5149a151e2 47f0f0b24c8d035cf5cd949fef5c2de52396a70314a61fef82347b66b736a8bb": {
+   "0caa9156fa3c9a74e234cc33bb2bbb9da8fe0777046d7dcc8ae95b5149a151e2": {
     "text": "select `id` , `k` from `sbtest1` where `id` in ( ... )",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2145,13 +2256,7 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
-    "text": "select `id` from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c": {
     "text": "select `id` from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2159,43 +2264,31 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "2470ca7cfb9cb16855ac55af0aa14616e495db9410dc7437d7521e15f3945f90 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
+   "2470ca7cfb9cb16855ac55af0aa14616e495db9410dc7437d7521e15f3945f90": {
     "text": "select `id` , `k` from `sbtest1` where `id` >= ? and `id` <= ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "2470ca7cfb9cb16855ac55af0aa14616e495db9410dc7437d7521e15f3945f90 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
-    "text": "select `id` , `k` from `sbtest1` where `id` >= ? and `id` <= ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "2470ca7cfb9cb16855ac55af0aa14616e495db9410dc7437d7521e15f3945f90 be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
-    "text": "select `id` , `k` from `sbtest1` where `id` >= ? and `id` <= ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "3173510e3ba21d41e11d4af80bb641b03efa9e09d0f66419d6cfdc239f020744 be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "3173510e3ba21d41e11d4af80bb641b03efa9e09d0f66419d6cfdc239f020744": {
     "text": "select `id` , `c` from `sbtest1` where `id` > ? and `id` < ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "34b1515f532ea44f3381638d79ee5f7b335d621a989408d4ca799420b5405471 bc8212ce2d97ad9deea72b291016e9fc1ca2bf43af541a94351de7b7fd4fa1fe": {
+   "34b1515f532ea44f3381638d79ee5f7b335d621a989408d4ca799420b5405471": {
     "text": "select ... , `c` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "4cb7cedc0c7a8b7730e17d9751174af00041df561d691925b5e2152cd4a64245 c660c57c5586e76664a1807c99a33aa89e7938a0560eeaebe9fb15ae019989c7": {
+   "4cb7cedc0c7a8b7730e17d9751174af00041df561d691925b5e2152cd4a64245": {
     "text": "select `id` + ? from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398 768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423": {
+   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
     "text": "select `c` from `sbtest1` where `id` between ? and ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -2205,91 +2298,79 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398 9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4": {
-    "text": "select `c` from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "61c68458022cbccfb39609e3f23035ada3a166e3611d26ca8bcb6ca0c14756ac be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "61c68458022cbccfb39609e3f23035ada3a166e3611d26ca8bcb6ca0c14756ac": {
     "text": "select `id` from `sbtest1` where `id` >= ? and `id` < ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
+   "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1": {
     "text": "select `c` from `sbtest1` where `id` = ? limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
-    "text": "select `c` from `sbtest1` where `id` = ? limit ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "6d931d0383701ce7f9648f0052630ddb4244657d96f5f047b9cc4127011a7fcb 47f0f0b24c8d035cf5cd949fef5c2de52396a70314a61fef82347b66b736a8bb": {
+   "6d931d0383701ce7f9648f0052630ddb4244657d96f5f047b9cc4127011a7fcb": {
     "text": "select `id` from `sbtest1` where `id` in ( ... )",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "70dc61a200c39c5f1d875791bd66299b3ed520fc0d0c3529d0d88ae127eb9cf5 6aa868897a2c86979a2495dce6619ff6f7260ba911f0391430a40e8d161829ee": {
+   "70dc61a200c39c5f1d875791bd66299b3ed520fc0d0c3529d0d88ae127eb9cf5": {
     "text": "select `id` from `sbtest1` where `id` = ? and `k` < ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "734e74375933a2a88a25d8f93e39e08a421de772ee9f578bcb5db83906456bbb 10791599b6508e2437b15ebdbcaecc38bb1eaa31d6d8f82701250580db930c0c": {
+   "734e74375933a2a88a25d8f93e39e08a421de772ee9f578bcb5db83906456bbb": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` desc",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "77c3221c8fa742d8623a6012297dbb08338ea8164b914893a79c5b8a02437e78 6c637aa297d8c9ad8916cc01216588e1fd4d1da09f9af051e52229cf81542baa": {
+   "77c3221c8fa742d8623a6012297dbb08338ea8164b914893a79c5b8a02437e78": {
     "text": "select `id` , `k` from `sbtest1` where `k` = ? and `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "797aa1d6481de8a6f527b8a0bb10e18bb1fa810d8e9ade9b7cc4e733d1408308 072a4e11d25f3f50129b6ac11890f638a8b0634ac84fbd10c1e58004680af503": {
+   "797aa1d6481de8a6f527b8a0bb10e18bb1fa810d8e9ade9b7cc4e733d1408308": {
     "text": "select `id` from `sbtest1` where `id` >= ? order by `id` limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "8f491e3deebb03477b1138be08c0669d9be7bde1178c0418176c1a2416167d4c 1ba8d0575a7648f353baa43433787dc0095ea12c5ef863985b437c71b7b028d7": {
+   "8f491e3deebb03477b1138be08c0669d9be7bde1178c0418176c1a2416167d4c": {
     "text": "select ? , `id` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "bc02603356a25d24ea8ac1906f7103daf6a98602f0100228815a7fc98dd96dac be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "bc02603356a25d24ea8ac1906f7103daf6a98602f0100228815a7fc98dd96dac": {
     "text": "select `id` from `sbtest1` where `id` between - ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "d2af7e0c58305d8d367139e20236d1f5214efb9eb491682bf352b9e1bae0d17f 072a4e11d25f3f50129b6ac11890f638a8b0634ac84fbd10c1e58004680af503": {
+   "d2af7e0c58305d8d367139e20236d1f5214efb9eb491682bf352b9e1bae0d17f": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "dab005897652d3924b5da16c4dbea213e19f5fb81b169ec94cc0fcd45201ecac 072a4e11d25f3f50129b6ac11890f638a8b0634ac84fbd10c1e58004680af503": {
+   "dab005897652d3924b5da16c4dbea213e19f5fb81b169ec94cc0fcd45201ecac": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` limit ...",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "e353cefaefe0096f8880c47f574a496b06e74eeb1bb2ab0e525ad8ed862a705b 2994bf4e98441955bf2d82854cc554735a47457641ec66a67620139697911772": {
+   "e353cefaefe0096f8880c47f574a496b06e74eeb1bb2ab0e525ad8ed862a705b": {
     "text": "select `c` from `sbtest1` where `id` in ( ... ) and `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "ec119c9c1d36c1e9e5d4356d1777be0ad12613270a506af76d182f69272db8bf 8c875e3edfe3712ecf689ba79bd32b6405ec5edc96c0996f23022260aec1e51f": {
+   "ec119c9c1d36c1e9e5d4356d1777be0ad12613270a506af76d182f69272db8bf": {
     "text": "select `id` , ? from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
@@ -2297,7 +2378,7 @@
    }
   },
   "prepared_type_change": {
-   "3941e40227f47ec0a779ef377a0c2184d395c829df1325be9fc8a010cff3c366 927537e987c55aa5c68a8be3973483c667b5547c1798a422adc03ec4a1eb1377": {
+   "3941e40227f47ec0a779ef377a0c2184d395c829df1325be9fc8a010cff3c366": {
     "text": "select ? , `c` from `sbtest1` where `id` = ? order by `c` limit ?",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2305,13 +2386,13 @@
      "PLAN_IN_CACHE": "mismatch"
     }
    },
-   "6da1590693f4aba9db3b57912d213b625d9f5a4f735c4a70f95614bb6df69a09 31e28a42fb38ab8f342f81ba200445c0c1fd17d71cba73eed7eb34d6f8287149": {
+   "6da1590693f4aba9db3b57912d213b625d9f5a4f735c4a70f95614bb6df69a09": {
     "text": "select ? from dual order by `rand` ( )",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f 8aafc59ce9b934817dd413910cb06ad45dea10e4aa446d88f8e74d5e5255205f": {
+   "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f": {
     "text": "select ? , `c` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2321,37 +2402,37 @@
    }
   },
   "sample": {
-   "04d2f692545a9a07d73d851ffc71119d19a4f638cade3bbc7c4f8a4b13665c9d c25a7ce05676988572cd6d99b43d340959cc9d4b7386ae8b5e82841bf2678558": {
+   "04d2f692545a9a07d73d851ffc71119d19a4f638cade3bbc7c4f8a4b13665c9d": {
     "text": "select `a` , count ( ? ) from `t` group by `a` order by `a`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "0b2aee49e52a01556439d2e3b1fb1574566fcf1de3c305b55955138fbbabf320 e37d1b00a2e379463500076ef66a2be8a9c37155fd9ec4601894a35e99086217": {
+   "0b2aee49e52a01556439d2e3b1fb1574566fcf1de3c305b55955138fbbabf320": {
     "text": "select * from `t` order by `id`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "13fc3a1b312cea0e8a2a41861a688174b49ff2a63fd4413594a3568229feb420 fbff649bf8e1a56985ae81fffd36f6328530330556577db40bae153f68db325a": {
+   "13fc3a1b312cea0e8a2a41861a688174b49ff2a63fd4413594a3568229feb420": {
     "text": "select `b` from `t` where `id` > ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "1ebfa01d389342eb5f77a8884a74ff612d4bc9c507a74020064029f32e525862 1aec58da989f0b0b3f28a277447926751ab25e6593cb6d8e8417fb3215ddd930": {
+   "1ebfa01d389342eb5f77a8884a74ff612d4bc9c507a74020064029f32e525862": {
     "text": "select * from `t` where `b` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "61ecdeea50cbfe903e3f6cf8398c4887cd8a67aca236407360fdd96c22e22e6a f9e45561242f3500f35359a5434ac68dec686f95e1868a495e1989abba2819d2": {
+   "61ecdeea50cbfe903e3f6cf8398c4887cd8a67aca236407360fdd96c22e22e6a": {
     "text": "select `id` , `a` from `t` where `a` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "9f68befc29c216e0717ec835847012c863b00dd42d6f149a6a762f8450a1141e 9ffda2498fb2fbc77de0caa7e359bd4e4b578d51aa6717004b498cf3dc43279f": {
+   "9f68befc29c216e0717ec835847012c863b00dd42d6f149a6a762f8450a1141e": {
     "text": "select count ( ? ) , sum ( `a` ) , sum ( `c` ) , min ( `d` ) , max ( `b` ) from `t`",
     "fields": {
      "PLAN_HINT": "blocked"
@@ -2359,80 +2440,80 @@
    }
   },
   "sql-layer": {
-   "0b1f9fdf0e2547a592ef4475c5e7879cea17fd85056d91d59c3dae320d75b79e 072a4e11d25f3f50129b6ac11890f638a8b0634ac84fbd10c1e58004680af503": {
+   "0b1f9fdf0e2547a592ef4475c5e7879cea17fd85056d91d59c3dae320d75b79e": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` limit ? offset ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "0cbce468a9ab09f76733a71ec2a1c4f3d99f70d4770c90ac1e9a32147f9ee173 2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb": {
+   "0cbce468a9ab09f76733a71ec2a1c4f3d99f70d4770c90ac1e9a32147f9ee173": {
     "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c` desc",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "0e8bae55ae158ecd6a7590f6c47f2ced4e7242c3ad56b82224fbd7211b7c2d8c a8d633ca574a97a5f70861c9d12b63b272c622d2cb972b5b16790b9418407d73": {
+   "0e8bae55ae158ecd6a7590f6c47f2ced4e7242c3ad56b82224fbd7211b7c2d8c": {
     "text": "select count ( ? ) from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "1063e39f7d32ac69a28887a0b95b4f599426e35c8e1810b6b8429342c6f91546 c34799227a4e18b5c6238a87fe782f80497c24eaadb5c591bb3c97e0ca9fb716": {
+   "1063e39f7d32ac69a28887a0b95b4f599426e35c8e1810b6b8429342c6f91546": {
     "text": "select sum ( `id` ) from `sbtest1`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "1407ff7e2e976b5260969d7317d87aa510d8efda3b565240a6b1b49cdebc71b5 b508851c4d1c73562c3e72a61941c898bb3325c6b46f1a17a01d18a888989493": {
+   "1407ff7e2e976b5260969d7317d87aa510d8efda3b565240a6b1b49cdebc71b5": {
     "text": "select distinct `k` from `sbtest1` where `id` between ? and ? order by `k` desc",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
+   "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c": {
     "text": "select `id` from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
-    "text": "select `id` from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "15432f394daa7423e8cb5abc22e9a23f39906b311b2831f9162891e68f1f9e6a 14620320ee6e52c3922f0a2f9e68cc36536534110c890eaac1f36307da4335df": {
+   "15432f394daa7423e8cb5abc22e9a23f39906b311b2831f9162891e68f1f9e6a": {
     "text": "select count ( ? ) from `sbtest1`",
     "fields": {
      "PLAN_HINT": "blocked",
      "TABLE_NAMES": "mismatch"
     }
    },
-   "2e1df243684c0548036c6b855f8224b6048cf382e997dc505dcd434808008ed7 5b32053b51667d09056abf4c4497781a7bc8064fec8ffead77c1765a3a7dd1dd": {
+   "2e1df243684c0548036c6b855f8224b6048cf382e997dc505dcd434808008ed7": {
     "text": "select `k` , sum ( `id` ) from `sbtest1` where `id` between ? and ? group by `k` order by 2 desc , `k` limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "36c41878ed649debd95ba424a437d81a064a99fa15f08e9882b0c9eaa67539e7 cc874f3d52017e7606f7b962041faac49503b84908d69f1d2bbb63fcfb6b646d": {
+   "36c41878ed649debd95ba424a437d81a064a99fa15f08e9882b0c9eaa67539e7": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` desc limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "3b0533e959be05c7036493b5a233817d9f29a6cf80a52bf8cca5a4a08276433c 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
+   "3b0533e959be05c7036493b5a233817d9f29a6cf80a52bf8cca5a4a08276433c": {
     "text": "select `id` , `k` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "45e3b8c58b654eaef17d4e6dba31ba24a1169bccc9ca1634fcd39a74e792486f 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
+   "3cd3950b8fb535a2678260e05b6e59e4ecada69b3aef7ba4e6c6e655f0690fb3": {
+    "text": "select `c` from `sbtest1` where `id` = ( select ? )",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "45e3b8c58b654eaef17d4e6dba31ba24a1169bccc9ca1634fcd39a74e792486f": {
     "text": "select `c` from `sbtest1` where ? = `id`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
+   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
     "text": "select `c` from `sbtest1` where `id` = ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -2443,224 +2524,211 @@
      "QUERY_SAMPLE_TEXT": "mismatch"
     }
    },
-   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470 2994bf4e98441955bf2d82854cc554735a47457641ec66a67620139697911772": {
-    "text": "select `c` from `sbtest1` where `id` = ?",
-    "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
-    "text": "select `c` from `sbtest1` where `id` = ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "4cb7cedc0c7a8b7730e17d9751174af00041df561d691925b5e2152cd4a64245 c660c57c5586e76664a1807c99a33aa89e7938a0560eeaebe9fb15ae019989c7": {
+   "4cb7cedc0c7a8b7730e17d9751174af00041df561d691925b5e2152cd4a64245": {
     "text": "select `id` + ? from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "4e3e747328d13e39131ae32f02073e5f53cc3c43711c81768092b619156b61bd d9e2b397c175ba0330eb60304ee38e61be237b8062f83c0b655b3d3e75670039": {
+   "4e3e747328d13e39131ae32f02073e5f53cc3c43711c81768092b619156b61bd": {
     "text": "select `id` , `k` from `sbtest1` where `id` between ? and ? limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "4f5175e50f4199560335dea793a4f2f8271a6b12285c7dcd336eada80c5b90b2 47f0f0b24c8d035cf5cd949fef5c2de52396a70314a61fef82347b66b736a8bb": {
+   "4f5175e50f4199560335dea793a4f2f8271a6b12285c7dcd336eada80c5b90b2": {
     "text": "select `c` from `sbtest1` where `id` in ( ... )",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "5a3ded7f745919704956c608cb4fd139660556ce5b4824286175fb62b3dc155f b35f9f0198eccdd56f2c2f3810449888f6e4daf6d62f9ed798690b0c8675fa5c": {
+   "5a3ded7f745919704956c608cb4fd139660556ce5b4824286175fb62b3dc155f": {
     "text": "select `c` from `sbtest1` where `id` = ? or `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "61c68458022cbccfb39609e3f23035ada3a166e3611d26ca8bcb6ca0c14756ac be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "61c68458022cbccfb39609e3f23035ada3a166e3611d26ca8bcb6ca0c14756ac": {
     "text": "select `id` from `sbtest1` where `id` >= ? and `id` < ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "62f38ed7f455ef4bb8532c8879983c007c9b9e7d0fe1b5ddeb535a1ece17a185 84a6908a9ed7ebfc1a091585bd9b1b5fbc20edf9f1fe86e372c410a2f6641ee4": {
+   "62f38ed7f455ef4bb8532c8879983c007c9b9e7d0fe1b5ddeb535a1ece17a185": {
     "text": "select avg ( `k` ) from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
+   "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1": {
     "text": "select `c` from `sbtest1` where `id` = ? limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
-    "text": "select `c` from `sbtest1` where `id` = ? limit ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "6935dc1ddfe4c7cbe49fb38a522b83551a8fc53d8dc623a9268cc6b05deeb38f 08f6e14fe1cce3cf5673e7b146948321645a25fc12a0092f703dd05ff39f25d1": {
+   "6935dc1ddfe4c7cbe49fb38a522b83551a8fc53d8dc623a9268cc6b05deeb38f": {
     "text": "select `id` , `c` from `sbtest1` where `id` between ? and ? order by 2",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "6bff0e27cd774fb581b1b843e1b9198f388c43fa442d008b702fb45f808f4dc3 f3f64d1404965ba994bff43c0f524eb52c96d0e230eebd63609cdddc123dadfd": {
+   "6bff0e27cd774fb581b1b843e1b9198f388c43fa442d008b702fb45f808f4dc3": {
     "text": "select distinct `c` from `sbtest1` where `id` = ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "6eb229d11c939ab99383bc8a7aca495225d658bb6992722c27f97d754c88b5a0 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
+   "6eb229d11c939ab99383bc8a7aca495225d658bb6992722c27f97d754c88b5a0": {
     "text": "select * from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "734e74375933a2a88a25d8f93e39e08a421de772ee9f578bcb5db83906456bbb 10791599b6508e2437b15ebdbcaecc38bb1eaa31d6d8f82701250580db930c0c": {
+   "734e74375933a2a88a25d8f93e39e08a421de772ee9f578bcb5db83906456bbb": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `id` desc",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "797d2eea31ecfdf1b3ede57d430676317f50bde74dbb34306b2947a527cfdcb9 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
+   "797d2eea31ecfdf1b3ede57d430676317f50bde74dbb34306b2947a527cfdcb9": {
     "text": "select `t` . * from `sbtest1` as `t` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "7cdeb73bf749af7379d7b505e8b97687eb1e0592914da2b2fda8a99280215ec1 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
+   "7cdeb73bf749af7379d7b505e8b97687eb1e0592914da2b2fda8a99280215ec1": {
     "text": "select `sbtest` . `sbtest1` . `id` from `sbtest` . `sbtest1` where `sbtest` . `sbtest1` . `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "80ac88b879f8f4d08809fed79cc8fe459c10b3199b4864b14d32b1b1c9d0594f 04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9": {
+   "80ac88b879f8f4d08809fed79cc8fe459c10b3199b4864b14d32b1b1c9d0594f": {
     "text": "select `c` from `sbtest1` where `id` = ? and `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "81eebbc4ed0af193e18e7b4871c6cd86e7f180ff9afd3ac372378ebde389f9d3 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
+   "81eebbc4ed0af193e18e7b4871c6cd86e7f180ff9afd3ac372378ebde389f9d3": {
     "text": "select `c` as `cc` , `k` `kk` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "9366d6f16090da8f14c9c795528c4b6b57dd5dc5aa34a2d7363f661d05399358 5535b74dc7c5f5f61db4341c1f1ce845eb3e4cf646a2e1c250da214a7e389434": {
+   "9366d6f16090da8f14c9c795528c4b6b57dd5dc5aa34a2d7363f661d05399358": {
     "text": "select `k` from `sbtest1` group by `k` having count ( ? ) > ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "9d0c722322d0c7486c00a403edeb9d0b319a41af9a32bb5757e0525d135830c9 b3c67ff0795414e1a175681d4c6c7bba469d1e532d07fd2472f4e43614cbb266": {
+   "9d0c722322d0c7486c00a403edeb9d0b319a41af9a32bb5757e0525d135830c9": {
     "text": "select distinct `k` , `c` from `sbtest1` where `id` between ? and ? order by `k` , `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "9f94847f991136814ccd48de85ac162466b60e8b2a84fc31ee7c66cd295a2a6a f139f5e399e9bdef682646af1e686cd7c85b5e90b4dd71d1e032ca3b276f70a7": {
+   "9f94847f991136814ccd48de85ac162466b60e8b2a84fc31ee7c66cd295a2a6a": {
     "text": "select `id` from `sbtest1` where `id` between ? and ? order by `k` , `id`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "a4c57f9782cdcf6de4f636742bb837e2ce5c2c0861541d7a9eac4807638b2d94 d9e2b397c175ba0330eb60304ee38e61be237b8062f83c0b655b3d3e75670039": {
+   "a4c57f9782cdcf6de4f636742bb837e2ce5c2c0861541d7a9eac4807638b2d94": {
     "text": "select `id` , `k` from `sbtest1` where `id` between ? and ? limit ...",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "ab9d1f098aef33c9394ef5286ff83bee2148f13c3aeb17ffd59e1a14dc8f1db9 2fb03f78546b0343e025535763e9e843c652538f32dd2d8cee7a0b423893f777": {
+   "ab9d1f098aef33c9394ef5286ff83bee2148f13c3aeb17ffd59e1a14dc8f1db9": {
     "text": "select `c` from `sbtest1` where `k` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "b5f68690ff94edbbe5499e87ed22a55ea89117ea8e7f84a88a19400c800d465e b4c37c738c2fbada3bfab64623fbca059b891662e733c32b2b622d4cd46d5ed8": {
+   "b5f68690ff94edbbe5499e87ed22a55ea89117ea8e7f84a88a19400c800d465e": {
     "text": "select count ( ? ) , count ( `k` ) , sum ( `k` ) , min ( `k` ) , max ( `k` ) , min ( `c` ) , max ( `pad` ) from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "b8457f2422667d892fc89945ea1f943675e1addd9b0931d1b106b1298e333d48 02e7fc35e56f2c991202006960a09f281750ce7a38e57dc67879722d4f40bc4b": {
+   "b8457f2422667d892fc89945ea1f943675e1addd9b0931d1b106b1298e333d48": {
     "text": "select distinct `k` from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "bc02603356a25d24ea8ac1906f7103daf6a98602f0100228815a7fc98dd96dac be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "bc02603356a25d24ea8ac1906f7103daf6a98602f0100228815a7fc98dd96dac": {
     "text": "select `id` from `sbtest1` where `id` between - ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "bd14712ee02e179ab4b004b4830594d817876976b2349becd17562dc4e3231d1 3585dffad4a61d897234319d5e91f19683580a9d8178bffa68a38446a02a9411": {
+   "bd14712ee02e179ab4b004b4830594d817876976b2349becd17562dc4e3231d1": {
     "text": "select sum ( `k` ) as `s` , count ( ? ) as `n` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "c3adec90e014c67157dcb51f7e7198f50ee4243c7420e96c636feaf2e11664c6 be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "c3adec90e014c67157dcb51f7e7198f50ee4243c7420e96c636feaf2e11664c6": {
     "text": "select `id` from `sbtest1` where `id` > ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "c556333ae6745c745b596b59827cba668b0b9af954de65ec64eca668c8646ded be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "c556333ae6745c745b596b59827cba668b0b9af954de65ec64eca668c8646ded": {
     "text": "select `id` from `sbtest1` where `id` <= ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "d2c35fca46d662936b84fe6c3006605738ee7e4aed7836d7ff45bbcfcb826ecf 0113e6137b99288d55c5124c1441c3031952a7cc2f49c11d5425facea210c247": {
+   "d2c35fca46d662936b84fe6c3006605738ee7e4aed7836d7ff45bbcfcb826ecf": {
     "text": "select max ( `id` ) , min ( `id` ) from `sbtest1`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "d342eac0d0ab72a21f2fc61f7b83c9937e57c7fe9537c64ac87d0be05484f79e be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "d342eac0d0ab72a21f2fc61f7b83c9937e57c7fe9537c64ac87d0be05484f79e": {
     "text": "select `id` , `k` , `c` , `pad` from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "dd9876e8a459120a53fc117a920a68d4d143b100efa105b692c2a9ea3619b84c be03356dd646c5cca523280d672b9975122a2dd51a85ecc85aa9534e872cdda6": {
+   "dd9876e8a459120a53fc117a920a68d4d143b100efa105b692c2a9ea3619b84c": {
     "text": "select `id` from `sbtest1` where `id` < ? and `id` > ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "de7c87d638a24feecc8a565d7b41173c7569057ca042c822fde0e8b3f093393b 5d8d4ad4f71200a927dfaebecd5a241b779fffc8eaffa22c23ece041589c898d": {
+   "de7c87d638a24feecc8a565d7b41173c7569057ca042c822fde0e8b3f093393b": {
     "text": "select `k` , count ( ? ) from `sbtest1` where `id` between ? and ? group by `k` order by `k`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "e3842922b12aed45572e4e40e6d30e6a6f8027dc72d882a13229d565a0f982f1 08f6e14fe1cce3cf5673e7b146948321645a25fc12a0092f703dd05ff39f25d1": {
+   "e3842922b12aed45572e4e40e6d30e6a6f8027dc72d882a13229d565a0f982f1": {
     "text": "select `id` , `c` as `x` from `sbtest1` where `id` between ? and ? order by `x` desc",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "f2955c8f2c0d6dd06b83a6dd57a861b929f3ec0723fc00b731b90aebfa190c03 4f6e1e449f1e777e118fd8979f3448969fbe9969030ffb72e86c4ea16ce22197": {
+   "e9415bd8cbba275ac2eea58f2d5513266000ff13c9d0e6ab0fb4b8186ba64624": {
+    "text": "select `concat` ( `c` , ? ) from `sbtest1` where `id` = ?",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "f2955c8f2c0d6dd06b83a6dd57a861b929f3ec0723fc00b731b90aebfa190c03": {
     "text": "select distinct count ( ? ) from `sbtest1` where `id` between ? and ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "f364308e00b27b24c09fc36cf49cefd44cb2d418fc4895e58fa272c102dc939c e2d1ffac718ef9a00802faa0555e6184bcf3eafd4a5b7ae0e61e21dd20856f40": {
+   "f364308e00b27b24c09fc36cf49cefd44cb2d418fc4895e58fa272c102dc939c": {
     "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c` limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "fd31c63baf8cae4c4ce49b83282f93c222044f83143e844afc06554f71e45e42 31a22dc0aebee822c1864adc9e9d7ff5ecf4c93d0ee3b4b0c20d5c13f6e81f09": {
+   "fd31c63baf8cae4c4ce49b83282f93c222044f83143e844afc06554f71e45e42": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
@@ -2668,27 +2736,7 @@
    }
   },
   "sysbench": {
-   "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c 31a22dc0aebee822c1864adc9e9d7ff5ecf4c93d0ee3b4b0c20d5c13f6e81f09": {
-    "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c 40f1e64a1742b750d9b80ff46c33c196fe897404ddf8a408b6f289e1c7e95ed0": {
-    "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c cef0e0513dae408737b3b2ae3d72ab57872d510217ca893c930a90c180a379c0": {
-    "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c f06b1c3c23af86cb8594f2bf0f4acdec8fc6c7a46eb30e0b3f2e454504219ef3": {
+   "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -2698,60 +2746,41 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "0a936ec19b67b8be6efe95bba8effcec49ffdd046013241d81258d62c34cde79 8a50d0d35260fe873c5d193b1545670c3f1fd6df5ea8cc56089ad72bf45c735c": {
+   "0a936ec19b67b8be6efe95bba8effcec49ffdd046013241d81258d62c34cde79": {
     "text": "select distinct `c` from `sbtest1` where `id` between ? and - ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "21bd532e8b10c927d3ac0c1590ebecc97c133d98a947fc6a5c75850335f2d9fb 035a52d56f04f3c8c5df47793047b9e1c30c070394658f9af5205664f7aafe0b": {
+   "21bd532e8b10c927d3ac0c1590ebecc97c133d98a947fc6a5c75850335f2d9fb": {
     "text": "select `c` from `sbtest1` where `id` between - ? and ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "21bd532e8b10c927d3ac0c1590ebecc97c133d98a947fc6a5c75850335f2d9fb 768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423": {
-    "text": "select `c` from `sbtest1` where `id` between - ? and ?",
-    "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "2c742bbae092411718f02f64ed4d1d87bdc7db24e84e74dd6668a58d240c2ec9 9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4": {
+   "2c742bbae092411718f02f64ed4d1d87bdc7db24e84e74dd6668a58d240c2ec9": {
     "text": "select `c` from `sbtest1` where `id` between ? and - ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470 2994bf4e98441955bf2d82854cc554735a47457641ec66a67620139697911772": {
+   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
     "text": "select `c` from `sbtest1` where `id` = ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470 321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed": {
-    "text": "select `c` from `sbtest1` where `id` = ?",
-    "fields": {
      "PLAN_CACHE_HITS": "mismatch",
-     "PLAN_HINT": "blocked"
+     "PLAN_HINT": "blocked",
+     "_pairing": "partial"
     }
    },
-   "4e643f3d2a4a1c4587c45a12e8300acee29f69edcb515dd0db574bada7602fc9 9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4": {
+   "4e643f3d2a4a1c4587c45a12e8300acee29f69edcb515dd0db574bada7602fc9": {
     "text": "select `c` from `sbtest1` where `id` between ? and - ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398 2994bf4e98441955bf2d82854cc554735a47457641ec66a67620139697911772": {
-    "text": "select `c` from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398 768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423": {
+   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
     "text": "select `c` from `sbtest1` where `id` between ? and ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -2760,32 +2789,26 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398 9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4": {
-    "text": "select `c` from `sbtest1` where `id` between ? and ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "57d881fe42489092e62f9f9df91112af616e72fcbf1e8828a5de70598ce64196 e50e57f018361c0345663840066b1164205a0a546091d24d569adfe09a3ae9d5": {
+   "57d881fe42489092e62f9f9df91112af616e72fcbf1e8828a5de70598ce64196": {
     "text": "select distinct `c` from `sbtest1` where `id` between - ? and - ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "6d669e9f56ec6e10db438f9f0a1434c5dd2f9a52abf9665d9d1f8b846e174b38 cef0e0513dae408737b3b2ae3d72ab57872d510217ca893c930a90c180a379c0": {
+   "6d669e9f56ec6e10db438f9f0a1434c5dd2f9a52abf9665d9d1f8b846e174b38": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and - ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "6f3ef9ef896b7be1dc0dc813674cb1aa5c5329dabf4e27439ff4a473ccea2103 768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423": {
+   "6f3ef9ef896b7be1dc0dc813674cb1aa5c5329dabf4e27439ff4a473ccea2103": {
     "text": "select `c` from `sbtest1` where `id` between - ? and - ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "8cbfd99f13cd0768521b7a3814bdfdfc0c6af90ae0757494e3de1632e0ebf47e 40f1e64a1742b750d9b80ff46c33c196fe897404ddf8a408b6f289e1c7e95ed0": {
+   "8cbfd99f13cd0768521b7a3814bdfdfc0c6af90ae0757494e3de1632e0ebf47e": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and - ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -2793,25 +2816,19 @@
      "PLAN_HINT": "blocked"
     }
    },
-   "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f 8aafc59ce9b934817dd413910cb06ad45dea10e4aa446d88f8e74d5e5255205f": {
+   "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f": {
     "text": "select ? , `c` from `sbtest1` where `id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "920c70182608ac2a364ddbe916ddb50054da298dff7498c164daa0e85007c838 07afbfac15b3a914a009259ff31a31909280a99509aacad672f775a4f741c89f": {
+   "920c70182608ac2a364ddbe916ddb50054da298dff7498c164daa0e85007c838": {
     "text": "select distinct `c` from `sbtest1` where `id` between - ? and ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "920c70182608ac2a364ddbe916ddb50054da298dff7498c164daa0e85007c838 7a3ac6f36d007abb61a300c3ab6bf9e1545f6296a7d0e50100174c7c8605e2d3": {
-    "text": "select distinct `c` from `sbtest1` where `id` between - ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9 7a3ac6f36d007abb61a300c3ab6bf9e1545f6296a7d0e50100174c7c8605e2d3": {
+   "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9": {
     "text": "select distinct `c` from `sbtest1` where `id` between ? and ? order by `c`",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2819,37 +2836,13 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9 8a50d0d35260fe873c5d193b1545670c3f1fd6df5ea8cc56089ad72bf45c735c": {
-    "text": "select distinct `c` from `sbtest1` where `id` between ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9 e50e57f018361c0345663840066b1164205a0a546091d24d569adfe09a3ae9d5": {
-    "text": "select distinct `c` from `sbtest1` where `id` between ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9 f3f64d1404965ba994bff43c0f524eb52c96d0e230eebd63609cdddc123dadfd": {
-    "text": "select distinct `c` from `sbtest1` where `id` between ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "a903bf17f0b3e5a80718086305b3491f6d9b2a5863466e5667934e0174e02040 2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb": {
+   "a903bf17f0b3e5a80718086305b3491f6d9b2a5863466e5667934e0174e02040": {
     "text": "select `c` from `sbtest1` where `id` between - ? and ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "a903bf17f0b3e5a80718086305b3491f6d9b2a5863466e5667934e0174e02040 5a233a6093835135d1b2cd2ed427399cbcf19d068221301e01c5a907c22a5ba7": {
-    "text": "select `c` from `sbtest1` where `id` between - ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "b5b38322b7be560edb04f33f15b15a885e7c6209a22b56b0804622e397199b54 2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb": {
+   "b5b38322b7be560edb04f33f15b15a885e7c6209a22b56b0804622e397199b54": {
     "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c`",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2857,33 +2850,13 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "b5b38322b7be560edb04f33f15b15a885e7c6209a22b56b0804622e397199b54 9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4": {
-    "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "b5b38322b7be560edb04f33f15b15a885e7c6209a22b56b0804622e397199b54 c7972d6aac6f37d7f2dd3d3c95875ae7da6342a7350d8ab6abd1e42b0d43de61": {
-    "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c`",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "b9e7f647fb51fa13037976dc9fd02bd80ed41b794b0ade19a60b9b96facfa3b5 2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb": {
+   "b9e7f647fb51fa13037976dc9fd02bd80ed41b794b0ade19a60b9b96facfa3b5": {
     "text": "select `c` from `sbtest1` where `id` between - ? and - ? order by `c`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "fc7d494a96ff6ae5540c0ec068cac9b8235b37548092efc8e1943b7a53415e99 bc26c2dd9c3d075d7670136f56c1fcdbcd76e29b554cef4f8ed217e96f5d6929": {
-    "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and ?",
-    "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "fc7d494a96ff6ae5540c0ec068cac9b8235b37548092efc8e1943b7a53415e99 f06b1c3c23af86cb8594f2bf0f4acdec8fc6c7a46eb30e0b3f2e454504219ef3": {
+   "fc7d494a96ff6ae5540c0ec068cac9b8235b37548092efc8e1943b7a53415e99": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -2893,95 +2866,83 @@
    }
   },
   "tpcc": {
-   "03132fee5399ce87f59456e96aef3849347106f7e848646b3148d9cdc2abad84 fcbca9819d504b12d9a0f2891606dde76b4f2fd6d8cabe1465d31255683ef80f": {
+   "03132fee5399ce87f59456e96aef3849347106f7e848646b3148d9cdc2abad84": {
     "text": "select `o_d_id` , `o_c_id` from `orders` where `o_w_id` = ? and `o_d_id` = ? and `o_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "09ea329b84770b164edfc8a98b45b469d6fd8a20b9851f7cc061bca6e2be2879 b79ff9457828481195c65b039209b6aa5b1c8884e4be920a1469d6c528100729": {
+   "09ea329b84770b164edfc8a98b45b469d6fd8a20b9851f7cc061bca6e2be2879": {
     "text": "select `s_i_id` , `s_quantity` , `s_data` , `s_dist_01` , `s_dist_02` , `s_dist_03` , `s_dist_04` , `s_dist_05` , `s_dist_06` , `s_dist_07` , `s_dist_08` , `s_dist_09` , `s_dist_10` from `stock` where",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "1494efb87704f9c65842f63d9d8cfcb2848076124c04989ee83c7472bd0b1fc1 5a329684e0e6fd26f562f69663701740da5794fd399a25a053dcf8241b849ff1": {
+   "1494efb87704f9c65842f63d9d8cfcb2848076124c04989ee83c7472bd0b1fc1": {
     "text": "select `no_o_id` from `new_order` where `no_w_id` = ? and `no_d_id` = ? order by `no_o_id` asc limit ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "26c178d9e9d77b17198d19b309054e15ba3480609fd27e83609e5170f32cc2e4 e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047": {
+   "26c178d9e9d77b17198d19b309054e15ba3480609fd27e83609e5170f32cc2e4": {
     "text": "select `d_street_1` , `d_street_2` , `d_city` , `d_state` , `d_zip` , `d_name` from `district` where `d_w_id` = ? and `d_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "39601b01e7dd65eca522e2c269a675159880ec0925e552ede4658fa9c077838d 216eb846c3538b955308b0a1b5c2dbfa64a21a65f370e6d6156039556e46d71c": {
+   "39601b01e7dd65eca522e2c269a675159880ec0925e552ede4658fa9c077838d": {
     "text": "select `c_discount` , `c_last` , `c_credit` , `w_tax` from `customer` , `warehouse` where `w_id` = ? and `c_w_id` = `w_id` and `c_d_id` = ? and `c_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked",
      "TABLE_NAMES": "mismatch"
     }
    },
-   "40b6a2ae925999c7135915bb8ecd607704c5b01dc9b900d02b32bbb3a152a521 e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047": {
+   "40b6a2ae925999c7135915bb8ecd607704c5b01dc9b900d02b32bbb3a152a521": {
     "text": "select `d_next_o_id` , `d_tax` from `district` where `d_id` = ? and `d_w_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "44ab0ff9b4a746a154545c1a697ae7db1672e9d1698901648f7e4f40dbc55ef7 ad89648c5960f49d6f5377fa22ee752064fb1e738a0c8458eccbd709dab50a26": {
+   "44ab0ff9b4a746a154545c1a697ae7db1672e9d1698901648f7e4f40dbc55ef7": {
     "text": "select `o_id` , `o_carrier_id` , `o_entry_d` from `orders` where `o_w_id` = ? and `o_d_id` = ? and `o_c_id` = ? order by `o_id` desc limit ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "4bc5fb9ef33568c312c253d4716207596a0c7b41070672c66e64b5dc635bd5a8 21817ae189babed84a2827db619a227175a79499a3b97f4acf38d109e4c9ec0d": {
+   "4bc5fb9ef33568c312c253d4716207596a0c7b41070672c66e64b5dc635bd5a8": {
     "text": "select count ( `c_id` ) `namecnt` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_last` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "63ba0817a876516719096e99e09163a1d952c20d41ffd23bfc796a024514fc32 3875baa734c236ef8c3976d3174287551ccca6bb9a674a4a92ef0a265f3f379b": {
+   "63ba0817a876516719096e99e09163a1d952c20d41ffd23bfc796a024514fc32": {
     "text": "select `c_balance` , `c_first` , `c_middle` , `c_last` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_id` = ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "63ba0817a876516719096e99e09163a1d952c20d41ffd23bfc796a024514fc32 39b4773f53d6c8106d913f26a6b0a1b471fcddd767d5d6c582eb378e9f68f462": {
-    "text": "select `c_balance` , `c_first` , `c_middle` , `c_last` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_id` = ?",
-    "fields": {
      "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "715313516b9ce360150265635114b6bc21f0bcfe0bac234fc038d7aa7ab7535b 4062e7d8a8313b063bd919f5887035848d48369269cbdc6d11b00e1655b52e02": {
+   "715313516b9ce360150265635114b6bc21f0bcfe0bac234fc038d7aa7ab7535b": {
     "text": "select `ol_d_id` , sum ( `ol_amount` ) from `order_line` where ( `ol_w_id` , `ol_d_id` , `ol_o_id` ) in ( ( ... ) ) group by `ol_d_id`",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "773ef38c70fcdf77f8693f3029611ac8faf9bbf79601bfa170dc56f1f67d17f8 77a832b2b8e16b3e2d7f9076671122d8d9202848eedf2d5db6e1a55826da6080": {
+   "773ef38c70fcdf77f8693f3029611ac8faf9bbf79601bfa170dc56f1f67d17f8": {
     "text": "select `o_d_id` , `o_c_id` from `orders` where ( `o_w_id` , `o_d_id` , `o_id` ) in ( ( ... ) )",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "7fbef5e4f3da4195487775142027278d4ef868d5a267ecd9a98afae2a1f9d644 1dba1ccde24ad2f8bafb9c423e14f6dcfe7b9f90d4f51c6d939fdf1cad3da615": {
+   "7fbef5e4f3da4195487775142027278d4ef868d5a267ecd9a98afae2a1f9d644": {
     "text": "select `w_street_1` , `w_street_2` , `w_city` , `w_state` , `w_zip` , `w_name` from `warehouse` where `w_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "7fbef5e4f3da4195487775142027278d4ef868d5a267ecd9a98afae2a1f9d644 6ac3507ffb0525ec2f07030f350adeec6c247f1738cc5a42815cde623b170a32": {
-    "text": "select `w_street_1` , `w_street_2` , `w_city` , `w_state` , `w_zip` , `w_name` from `warehouse` where `w_id` = ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "8fc2693c087b808a998479386825b759ecb7f4cf69e761677567736f40b0152c 14eb119f7b76f56892caad9fe930023122462d901b08b8d4dc80f9b147030adf": {
+   "8fc2693c087b808a998479386825b759ecb7f4cf69e761677567736f40b0152c": {
     "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` in ( ... )",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
@@ -2990,62 +2951,26 @@
      "SUM_WARNINGS": "mismatch"
     }
    },
-   "8fc2693c087b808a998479386825b759ecb7f4cf69e761677567736f40b0152c 82b77436212f097afc09a229c0ff108d26b23ec2c262f70f9c0a63647abde134": {
-    "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` in ( ... )",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "b2a5c1b27fbd64c54bd241129b9cb7c1815aba19c3e03d3ff21539725ac6958e 45bc80c1a2282821a857971cbf18d647c8c959e69504ec9f1b23b478fac1f4e4": {
+   "b2a5c1b27fbd64c54bd241129b9cb7c1815aba19c3e03d3ff21539725ac6958e": {
     "text": "select `s_i_id` , `s_quantity` , `s_data` , `s_dist_01` , `s_dist_02` , `s_dist_03` , `s_dist_04` , `s_dist_05` , `s_dist_06` , `s_dist_07` , `s_dist_08` , `s_dist_09` , `s_dist_10` from `stock` where",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "b2a5c1b27fbd64c54bd241129b9cb7c1815aba19c3e03d3ff21539725ac6958e a85d21723bb6f2e85c0dd4f1cad02a7c5a06319c001e6ccdec212f71fa5c9b64": {
-    "text": "select `s_i_id` , `s_quantity` , `s_data` , `s_dist_01` , `s_dist_02` , `s_dist_03` , `s_dist_04` , `s_dist_05` , `s_dist_06` , `s_dist_07` , `s_dist_08` , `s_dist_09` , `s_dist_10` from `stock` where",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "b689de08333a9aee5d881e94334b06b58036c82806d7a60ac0c387b402d9f4df e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047": {
+   "b689de08333a9aee5d881e94334b06b58036c82806d7a60ac0c387b402d9f4df": {
     "text": "select `d_next_o_id` from `district` where `d_w_id` = ? and `d_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "b76847f38b7a508fa86dc8676acea21ff5aa073acc15dfec5407ec9d7bcc6e07 f8917750c1c01cb65dea04aa0f58e601d1bd3810877a59a89c0878e5e9f3671b": {
+   "b76847f38b7a508fa86dc8676acea21ff5aa073acc15dfec5407ec9d7bcc6e07": {
     "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` = ?",
     "fields": {
      "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "b76847f38b7a508fa86dc8676acea21ff5aa073acc15dfec5407ec9d7bcc6e07 f924301a1532ddc5d02f6e4061e6a1031d798f8adf56dcca3448b4b6f4f43028": {
-    "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` = ?",
-    "fields": {
-     "PLAN_HINT": "blocked"
-    }
-   },
-   "c360a20a84bf1bf59dad0277e145673a469241273114901c3a752a9ff1543687 41894c5605be0df36df0da5bf07dbdc3a60755736181d252fb7ac9cde569f4bc": {
-    "text": "select count ( distinct ( `s_i_id` ) ) `stock_count` from `order_line` , `stock` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` < ? and `ol_o_id` >= ? - ? and `s_w_id` = ? and `s_i_id` = `ol_i_id",
-    "fields": {
-     "BINARY_PLAN": "mismatch",
-     "EXEC_COUNT": "mismatch",
-     "PLAN": "mismatch",
-     "PLAN_HINT": "blocked",
-     "QUERY_SAMPLE_TEXT": "mismatch"
-    }
-   },
-   "c360a20a84bf1bf59dad0277e145673a469241273114901c3a752a9ff1543687 62678033732dc83ef322bd90a8724a68b446c7e42ff08e4de3e7c99d0f32b711": {
-    "text": "select count ( distinct ( `s_i_id` ) ) `stock_count` from `order_line` , `stock` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` < ? and `ol_o_id` >= ? - ? and `s_w_id` = ? and `s_i_id` = `ol_i_id",
-    "fields": {
-     "EXEC_COUNT": "mismatch",
-     "PLAN_HINT": "blocked",
-     "QUERY_SAMPLE_TEXT": "mismatch"
-    }
-   },
-   "c360a20a84bf1bf59dad0277e145673a469241273114901c3a752a9ff1543687 7db6639f6cf4e41c0d7b77a49fab6211bab5d32fea88537e76b66604c2fd60bb": {
+   "c360a20a84bf1bf59dad0277e145673a469241273114901c3a752a9ff1543687": {
     "text": "select count ( distinct ( `s_i_id` ) ) `stock_count` from `order_line` , `stock` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` < ? and `ol_o_id` >= ? - ? and `s_w_id` = ? and `s_i_id` = `ol_i_id",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -3056,31 +2981,31 @@
      "QUERY_SAMPLE_TEXT": "mismatch"
     }
    },
-   "c874ca5737aa0a0152a5c89f517ca94d6802a6c1e0627b6941716054f608e971 60b2ed3b8c63880766bf0a38d7eb139232f66d217ad37c7735a295f4eb08f141": {
+   "c874ca5737aa0a0152a5c89f517ca94d6802a6c1e0627b6941716054f608e971": {
     "text": "select `ol_i_id` , `ol_supply_w_id` , `ol_quantity` , `ol_amount` , `ol_delivery_d` from `order_line` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "ce9535f097a880afc4ed58ae038c64380d3af2434a1058aa594cee811bb37fc4 69189e3f17825b1cffadd4fc1339e65d4a623ed12ca3c8f9cc9f4f6468f98d85": {
+   "ce9535f097a880afc4ed58ae038c64380d3af2434a1058aa594cee811bb37fc4": {
     "text": "select sum ( `ol_amount` ) from `order_line` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "d83d0bb87de59a336cd4154a7d414b1f1a9c68cb2af784c986501f0ed23d2b01 39b4773f53d6c8106d913f26a6b0a1b471fcddd767d5d6c582eb378e9f68f462": {
+   "d83d0bb87de59a336cd4154a7d414b1f1a9c68cb2af784c986501f0ed23d2b01": {
     "text": "select `c_first` , `c_middle` , `c_last` , `c_street_1` , `c_street_2` , `c_city` , `c_state` , `c_zip` , `c_phone` , `c_credit` , `c_credit_lim` , `c_discount` , `c_balance` , `c_since` from `custome",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "e4a641cca2d34c416c1cb6b7f7304390cde2242cdb0efadbefc190bf3ef0af6b 39b4773f53d6c8106d913f26a6b0a1b471fcddd767d5d6c582eb378e9f68f462": {
+   "e4a641cca2d34c416c1cb6b7f7304390cde2242cdb0efadbefc190bf3ef0af6b": {
     "text": "select `c_data` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_id` = ?",
     "fields": {
      "PLAN_HINT": "blocked"
     }
    },
-   "f920ab28ad8e48a6b5a19364e29e36d1cb3e7b3fd7008cb2416738e57ee77657 c0eb8b8aceb6ec4bf5feeea7d7f762b2c2e74de9fade03920e5e5fefe8eb0c2f": {
+   "f920ab28ad8e48a6b5a19364e29e36d1cb3e7b3fd7008cb2416738e57ee77657": {
     "text": "select `c_balance` , `c_first` , `c_middle` , `c_id` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_last` = ? order by `c_first` asc",
     "fields": {
      "PLAN_HINT": "blocked"
@@ -3088,42 +3013,60 @@
    }
   },
   "tpch": {
-   "041dfdaa9c12e45a1af5b3def7a136415db41159ba67ae929f07419464ad8798 3b72971186e610970b72f4dd02ff9af7cf2bb3e5898bfac29ed540a93b3b5c5a": {
+   "010674267496040bbf5d6540bdc85d385f19bd4763e37ffe616918601412ae51": {
+    "text": "select `s_acctbal` , `s_name` , `n_name` , `p_partkey` , `p_mfgr` , `s_address` , `s_phone` , `s_comment` from `part` , `supplier` , `partsupp` , `nation` , region where `p_partkey` = `ps_partkey` and",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "041dfdaa9c12e45a1af5b3def7a136415db41159ba67ae929f07419464ad8798": {
     "text": "select `c_count` , count ( ? ) as `custdist` from ( select `c_custkey` , count ( `o_orderkey` ) as `c_count` from `customer` left outer join `orders` on `c_custkey` = `o_custkey` and `o_comment` not l",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "05175512a0928ce854b5ecf677ac4c5fe3b1d33bc4cfd33e712e1347a3d86dad 672ea6f17062dcac6c9a5977160c39bfb1ff4d2600c49dff2e9fa0691bdcce0a": {
+   "05175512a0928ce854b5ecf677ac4c5fe3b1d33bc4cfd33e712e1347a3d86dad": {
     "text": "select `supp_nation` , `cust_nation` , `l_year` , sum ( `volume` ) as `revenue` from ( select `n1` . `n_name` as `supp_nation` , `n2` . `n_name` as `cust_nation` , extract ( year from `l_shipdate` ) a",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "444dec557d7d49e54673f70783f0ae188acbc4f19635caafabb465ac83a02407 2362adb6eab2cf89fe4c59f2ab2a980264c3498da6e5e14600ce1b614cf1bf23": {
+   "444dec557d7d49e54673f70783f0ae188acbc4f19635caafabb465ac83a02407": {
     "text": "select sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` from `lineitem` , `part` where ( `p_partkey` = `l_partkey` and `p_brand` = ? and `p_container` in ( ... ) and `l_quantity` >= ? and",
     "fields": {
      "PLAN_HINT": "blocked",
      "TABLE_NAMES": "mismatch"
     }
    },
-   "478d58e258bdb326109670ad4f324d6df6f6b4ed9c7519da9cf8f6ef65978db5 ded9190982c5cd4ae2ad380544b1878cc6696ffdfe01db83b1bc53f4045db952": {
+   "478d58e258bdb326109670ad4f324d6df6f6b4ed9c7519da9cf8f6ef65978db5": {
     "text": "select ? * sum ( case when `p_type` like ? then `l_extendedprice` * ( ? - `l_discount` ) else ? end ) / sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `promo_revenue` from `lineitem` , `part` whe",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "4a863ed474f5b0991976b428a827464281a525d5504f9d1c56b4678da5fbd74b 08647c533d8ed6cc19ba99e5d246fb99ad9d212ade8fb0b267ccdf22c039ea94": {
+   "4a863ed474f5b0991976b428a827464281a525d5504f9d1c56b4678da5fbd74b": {
     "text": "select sum ( `l_extendedprice` * `l_discount` ) as `revenue` from `lineitem` where `l_shipdate` >= ? and `l_shipdate` < date_add ( ? , interval ? year ) and `l_discount` between ? - ? and ? + ? and `l",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "5072e95333b8cb43ed8dab31a44ef486e7f184017e3e12dc35a112815584bc53 7941e6ee1c288d870842f8afa4bca018c9d41eaadd496db37656cdd71963cce6": {
+   "4cc066fe2e289bc3edb029a4fe6ab5d8f95e5923eaccb1517b55d40ab0740d7f": {
+    "text": "select `s_suppkey` , `s_name` , `s_address` , `s_phone` , `total_revenue` from `supplier` , `revenue0` where `s_suppkey` = `supplier_no` and `total_revenue` = ( select max ( `total_revenue` ) from `re",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "4ec4e3a0ac8f758727622f7ff0f4421ef705f306bd0f2b454c56cc1bdafd37f3": {
+    "text": "select `cntrycode` , count ( ? ) as `numcust` , sum ( `c_acctbal` ) as `totacctbal` from ( select substring ( `c_phone` from ? for ? ) as `cntrycode` , `c_acctbal` from `customer` where substring ( `c",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "5072e95333b8cb43ed8dab31a44ef486e7f184017e3e12dc35a112815584bc53": {
     "text": "select `nation` , `o_year` , sum ( `amount` ) as `sum_profit` from ( select `n_name` as `nation` , extract ( year from `o_orderdate` ) as `o_year` , `l_extendedprice` * ( ? - `l_discount` ) - `ps_supp",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -3132,7 +3075,7 @@
      "TABLE_NAMES": "mismatch"
     }
    },
-   "56a6bc3256f08462c625161e0b9c154538f80c8e138e76d115f9d83a0f389949 3e124b92e2e1c64defff0f69fc0f698103389b18860a6ccaa865886e8711fca8": {
+   "56a6bc3256f08462c625161e0b9c154538f80c8e138e76d115f9d83a0f389949": {
     "text": "select `n_name` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` from `customer` , `orders` , `lineitem` , `supplier` , `nation` , region where `c_custkey` = `o_custkey` and `l_orderkey",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -3140,7 +3083,25 @@
      "PLAN_HINT": "blocked"
     }
    },
-   "ae01cfcb7171446cf8ecd3496ea62b49de3b90b8938c20d2e5b224d3985db4d7 72e8e8b6f52e2c65e03b260a264c2430e53f07f8273f9eaea104003e4197209b": {
+   "5c9532a67193887a316ac1ec94f5e4495af345352bf7b3389f52e0af1a899bf9": {
+    "text": "select `s_name` , `s_address` from `supplier` , `nation` where `s_suppkey` in ( select `ps_suppkey` from `partsupp` where `ps_partkey` in ( select `p_partkey` from `part` where `p_name` like ? ) and `",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "6b2f7142f00c90af4838819b9f7b0fa25829112138dff068ac232809527f6d53": {
+    "text": "select `p_brand` , `p_type` , `p_size` , count ( distinct `ps_suppkey` ) as `supplier_cnt` from `partsupp` , `part` where `p_partkey` = `ps_partkey` and `p_brand` <> ? and `p_type` not like ? and `p_s",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "7783493f7fde57523b6d1417e2a59b7226d94953ad249adf324199fea3fd648c": {
+    "text": "select sum ( `l_extendedprice` ) / ? as `avg_yearly` from `lineitem` , `part` where `p_partkey` = `l_partkey` and `p_brand` = ? and `p_container` = ? and `l_quantity` < ( select ? * avg ( `l_quantity`",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "ae01cfcb7171446cf8ecd3496ea62b49de3b90b8938c20d2e5b224d3985db4d7": {
     "text": "select `l_orderkey` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` , `o_orderdate` , `o_shippriority` from `customer` , `orders` , `lineitem` where `c_mktsegment` = ? and `c_custkey` ",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -3148,21 +3109,33 @@
      "PLAN_HINT": "blocked"
     }
    },
-   "bef1bd6508d11037d6e900d2d75b470012de895ba80fc9a256091a38a69ae74c 0db73f5db242108171647ec7b68c5670dad4272d6f6fd8bd7a2ef8b57bead996": {
+   "bef1bd6508d11037d6e900d2d75b470012de895ba80fc9a256091a38a69ae74c": {
     "text": "select `c_custkey` , `c_name` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` , `c_acctbal` , `n_name` , `c_address` , `c_phone` , `c_comment` from `customer` , `orders` , `lineitem` ,",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "d8670b63c7ae643d0f5bb74896647aad2fc344710abb21082c9cfaa4fae44803 91526567dfd43eee75b5733ce91318c211dd31986d5808b67f3368cbf5a282f6": {
+   "c51d0870a363adc8559c738d2f3e73a4fc5877ba080d9435eae0f077fd05da8a": {
+    "text": "select `s_name` , count ( ? ) as `numwait` from `supplier` , `lineitem` `l1` , `orders` , `nation` where `s_suppkey` = `l1` . `l_suppkey` and `o_orderkey` = `l1` . `l_orderkey` and `o_orderstatus` = ?",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "caf48210932567cd1852cb09e3db4cd8b5de315644b680211e04ce1f1cfa496c": {
+    "text": "select `o_orderpriority` , count ( ? ) as `order_count` from `orders` where `o_orderdate` >= ? and `o_orderdate` < date_add ( ? , interval ? month ) and exists ( select * from `lineitem` where `l_orde",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "d8670b63c7ae643d0f5bb74896647aad2fc344710abb21082c9cfaa4fae44803": {
     "text": "select `l_shipmode` , sum ( case when `o_orderpriority` = ? or `o_orderpriority` = ? then ? else ? end ) as `high_line_count` , sum ( case when `o_orderpriority` <> ? and `o_orderpriority` <> ? then ?",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
-   "db827de78bb3b30624804b7353b5f83778bdc47d715027e5f949e8f9362b6f21 6cff17ca853c857bfeaf227e1f628b80e7a2665382e1fb8d5f76648b7ec684ea": {
+   "db827de78bb3b30624804b7353b5f83778bdc47d715027e5f949e8f9362b6f21": {
     "text": "select `o_year` , sum ( case when `nation` = ? then `volume` else ? end ) / sum ( `volume` ) as `mkt_share` from ( select extract ( year from `o_orderdate` ) as `o_year` , `l_extendedprice` * ( ? - `l",
     "fields": {
      "BINARY_PLAN": "mismatch",
@@ -3171,11 +3144,23 @@
      "TABLE_NAMES": "mismatch"
     }
    },
-   "f8b12a4fac77d625aa2fdad9da1338f3001b497ca38e4e51d999095760e15982 4a3a235e9abc29a3d743c17308ef44f7e7413cbdd6cfd3b67f28346b9af390b3": {
+   "f8b12a4fac77d625aa2fdad9da1338f3001b497ca38e4e51d999095760e15982": {
     "text": "select `l_returnflag` , `l_linestatus` , sum ( `l_quantity` ) as `sum_qty` , sum ( `l_extendedprice` ) as `sum_base_price` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `sum_disc_price` , sum ",
     "fields": {
      "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
+    }
+   },
+   "fab2e0ce00d32d0cadf675b7d6f3294dba153a082cf50c852217de7d7b76224a": {
+    "text": "select `c_name` , `c_custkey` , `o_orderkey` , `o_orderdate` , `o_totalprice` , sum ( `l_quantity` ) from `customer` , `orders` , `lineitem` where `o_orderkey` in ( select `l_orderkey` from `lineitem`",
+    "fields": {
+     "_pairing": "missing"
+    }
+   },
+   "fd9626ea621f773db46fc26434c1085195b0b69a8d0f7f4d30fdc15b54b151bd": {
+    "text": "select `ps_partkey` , sum ( `ps_supplycost` * `ps_availqty` ) as value from `partsupp` , `supplier` , `nation` where `ps_suppkey` = `s_suppkey` and `s_nationkey` = `n_nationkey` and `n_name` = ? group",
+    "fields": {
+     "_pairing": "missing"
     }
    }
   }
