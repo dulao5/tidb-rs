@@ -236,6 +236,10 @@ fn add_info_sums() {
         max_cop_process_time: 9,
         max_cop_process_address: "a".to_string(),
         sum_errors: 1,
+        sum_kv_total: 20,
+        sum_pd_total: 10,
+        sum_backoff_total: 6,
+        sum_write_sql_resp_total: 100,
         plan_cache_hits: 2,
         resource_group_name: "rg".to_string(),
         first_seen: gotime::unix(10, 0),
@@ -254,6 +258,10 @@ fn add_info_sums() {
     assert_eq!(e.sum_num_cop_tasks, 8);
     assert_eq!(e.max_cop_process_address, "a");
     assert_eq!(e.sum_errors, 2);
+    assert_eq!(e.sum_kv_total, 40);
+    assert_eq!(e.sum_pd_total, 20);
+    assert_eq!(e.sum_backoff_total, 12);
+    assert_eq!(e.sum_write_sql_resp_total, 200);
     assert_eq!(e.plan_cache_hits, 4);
     assert_eq!(e.backoff_types.get("txnLock"), Some(&4));
     assert_eq!(e.resource_group_name, "rg");

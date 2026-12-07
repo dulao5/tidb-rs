@@ -15,9 +15,8 @@
 //! - SQL texts are bytes: `formatSQL` cuts at a byte offset as Go does, which may split a
 //!   UTF-8 character.
 //! - The fields whose inputs the new stack does not collect (resource-control RU details,
-//!   client-go KV/PD/backoff durations, the write-response duration, the TiDB/TiKV CPU time,
-//!   the session memory/disk trackers) are not kept; the reader returns a boundary error for
-//!   their columns (spec §3.4).
+//!   the TiDB/TiKV CPU time, the session memory/disk trackers) are not kept; the reader
+//!   returns a boundary error for their columns (spec §3.4).
 
 // Constants and the global map keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -29,7 +28,8 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::gostd::time::{self as gotime, Duration};
-use tidb_execdetails::execdetails::{CopTasksSummary, ExecDetails};
+use tidb_execdetails::clientgo::ExecDetails as TiKVExecDetails;
+use tidb_execdetails::execdetails::{CopTasksSummary, ExecDetails, StmtExecDetails};
 use tidb_sessionctx::kvcache::{Key, SimpleLRUCache, new_simple_lru_cache};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::hook_state::stmt_summary as opts;
@@ -221,6 +221,10 @@ pub(crate) struct ElementInner {
     pub(crate) auth_users: BTreeSet<String>,
     // other
     pub(crate) sum_affected_rows: u64,
+    pub(crate) sum_kv_total: Duration,
+    pub(crate) sum_pd_total: Duration,
+    pub(crate) sum_backoff_total: Duration,
+    pub(crate) sum_write_sql_resp_total: Duration,
     pub(crate) sum_result_rows: i64,
     pub(crate) max_result_rows: i64,
     pub(crate) min_result_rows: i64,
@@ -260,10 +264,9 @@ pub struct StmtSummaryByDigestElement {
 
 /// StmtExecInfo records execution information of each statement.
 ///
-/// Go's fields `MemMax`, `DiskMax`, `StmtExecDetails`, `TiKVExecDetails`, `RUDetail`,
-/// `CPUUsages`, `KeyspaceName` and `KeyspaceID` are not here: the new stack does not
-/// collect them (their columns are boundary errors, spec §3.4; the keyspace is not used by
-/// v1).
+/// Go's fields `MemMax`, `DiskMax`, `RUDetail`, `CPUUsages`, `KeyspaceName` and `KeyspaceID`
+/// are not here: the new stack does not collect them (their columns are boundary errors,
+/// spec §3.4; the keyspace is not used by v1).
 pub struct StmtExecInfo<'a> {
     pub schema_name: String,
     pub charset: String,
@@ -287,7 +290,9 @@ pub struct StmtExecInfo<'a> {
     pub plan_in_binding: bool,
     pub exec_retry_count: u64,
     pub exec_retry_time: Duration,
+    pub stmt_exec_details: StmtExecDetails,
     pub result_rows: i64,
+    pub tikv_exec_details: TiKVExecDetails,
     pub prepared: bool,
     pub resource_group_name: String,
 
@@ -880,9 +885,12 @@ impl StmtSummaryByDigestElement {
         } else {
             e.min_result_rows = 0;
         }
-        // sumKVTotal, sumPDTotal, sumBackoffTotal (sei.TiKVExecDetails), sumWriteSQLRespTotal
-        // (sei.StmtExecDetails), sumTidbCPU / sumTikvCPU (sei.CPUUsages) and the request-unit
-        // summary (sei.RUDetail): not collected.
+        e.sum_kv_total += sei.tikv_exec_details.wait_kv_resp_duration;
+        e.sum_pd_total += sei.tikv_exec_details.wait_pd_resp_duration;
+        e.sum_backoff_total += sei.tikv_exec_details.backoff_duration;
+        e.sum_write_sql_resp_total += sei.stmt_exec_details.write_sql_resp_duration;
+        // sumTidbCPU / sumTikvCPU (sei.CPUUsages) and the request-unit summary (sei.RUDetail):
+        // not collected.
 
         e.storage_kv = sei.stmt_ctx.is_tikv.load(Ordering::SeqCst);
         e.storage_mpp = sei.stmt_ctx.is_tiflash.load(Ordering::SeqCst);

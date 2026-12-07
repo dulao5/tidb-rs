@@ -97,7 +97,16 @@ pub(crate) fn exec_info<'a>(
         plan_in_binding: false,
         exec_retry_count: 0,
         exec_retry_time: 0,
+        stmt_exec_details: StmtExecDetails {
+            write_sql_resp_duration: 120,
+        },
         result_rows: 10,
+        tikv_exec_details: TiKVExecDetails {
+            wait_kv_resp_duration: 400,
+            wait_pd_resp_duration: 150,
+            backoff_duration: 60,
+            ..TiKVExecDetails::default()
+        },
         prepared: false,
         resource_group_name: "rg".to_string(),
         plan_cache_unqualified: String::new(),
@@ -214,6 +223,10 @@ fn add_statement_sums_the_same_key() {
     assert_eq!(e.sum_total_keys, 2000);
     assert_eq!(e.max_rocksdb_block_read_byte, 1000);
     assert_eq!(e.sum_backoff_time, 160);
+    assert_eq!(e.sum_kv_total, 800);
+    assert_eq!(e.sum_pd_total, 300);
+    assert_eq!(e.sum_backoff_total, 120);
+    assert_eq!(e.sum_write_sql_resp_total, 240);
     assert_eq!(e.commit_count, 0);
     assert_eq!(
         e.auth_users.iter().cloned().collect::<Vec<_>>(),

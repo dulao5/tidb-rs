@@ -6328,6 +6328,161 @@ fn finished_statements_are_read_back_from_statements_summary() {
     );
 }
 
+/// `ExecStmt::summary_stmt` wires `StmtExecDetails.WriteSQLRespDuration` and `ExecStmt`'s
+/// captured `kv_exec_details` (`WaitKVRespDuration`, `WaitPDRespDuration`, `BackoffDuration`)
+/// into `information_schema.statements_summary` so `AVG_KV_TIME`, `AVG_PD_TIME`,
+/// `AVG_BACKOFF_TOTAL_TIME`, and `AVG_WRITE_SQL_RESP_TIME` return Go's `avgInt(sum, commitCount)`
+/// without hitting a boundary stub.
+#[test]
+fn summary_stmt_wires_kv_pd_backoff_and_write_sql_resp_timings() {
+    use tidb_base::mysql;
+    use tidb_execdetails::clientgo::{
+        AtomicExecDetails, CommitDetails, ExecDetails as TiKVDetails,
+    };
+    use tidb_execdetails::execdetails::StmtExecDetails;
+    use tidb_parser::auth::UserIdentity;
+
+    // The projection over the summary reader runs its workers on the runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "StmtSummaryTimingTest".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Read-only SELECT (`commit_count == 0`): columns are unblocked and return 0.
+    let mut rs = block_on(s.execute_stmt(parse("SELECT 7"), "SELECT 7"))
+        .unwrap()
+        .expect("a record set");
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    let compiled_plan = s.vars().stmt_ctx().get_plan();
+
+    // 2. Two committed ExecStmt summaries with distinct captured kv_exec_details and
+    //    StmtExecDetails.write_sql_resp_duration (even after the session handle is swapped).
+    for (kv, pd, bo, wr) in [(1_000, 400, 100, 250), (3_000, 800, 500, 750)] {
+        let mut sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        sc.set_stmt_type("Insert".to_owned());
+        sc.set_plan(compiled_plan.clone());
+        sc.init_sql_digest(
+            "insert into `t` values ( ? )".to_owned(),
+            tidb_parser::new_digest(vec![0xAB; 32]),
+        );
+        sc.sync_exec_details.merge_exec_details(
+            None,
+            Some(&CommitDetails {
+                commit_time: 10,
+                ..CommitDetails::default()
+            }),
+        );
+        s.vars_mut().set_stmt_ctx(Arc::new(sc));
+        s.core.sctx.stmt_exec_details = Some(StmtExecDetails {
+            write_sql_resp_duration: wr,
+        });
+        let captured = Arc::new(AtomicExecDetails::default());
+        captured.add(TiKVDetails {
+            wait_kv_resp_duration: kv,
+            wait_pd_resp_duration: pd,
+            backoff_duration: bo,
+            ..TiKVDetails::default()
+        });
+        // Swap the session's accumulator to unrelated values to pin ExecStmt-scoped capture.
+        s.core.sctx.reset_kv_exec_details();
+        s.core.sctx.kv_exec_details.add(TiKVDetails {
+            wait_kv_resp_duration: 999_999,
+            wait_pd_resp_duration: 999_999,
+            backoff_duration: 999_999,
+            ..TiKVDetails::default()
+        });
+        let mut stmt = ExecStmt::new("INSERT INTO t VALUES (1)".to_owned(), None, None);
+        stmt.kv_exec_details = Some(captured);
+        stmt.summary_stmt(&mut s.core, true);
+    }
+
+    let sql = "SELECT DIGEST_TEXT, EXEC_COUNT, AVG_KV_TIME, AVG_PD_TIME, \
+               AVG_BACKOFF_TOTAL_TIME, AVG_WRITE_SQL_RESP_TIME \
+               FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'stmtsummarytimingtest'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let t = &f.column_type;
+            (
+                f.column_name.o.clone(),
+                t.get_type(),
+                t.get_flen(),
+                t.get_flag() & (mysql::NotNullFlag | mysql::UnsignedFlag),
+                t.get_charset().to_owned(),
+            )
+        })
+        .collect();
+    let not_null = mysql::NotNullFlag;
+    let unsigned = mysql::NotNullFlag | mysql::UnsignedFlag;
+    let want_fields: Vec<(String, u8, isize, usize, String)> = [
+        ("DIGEST_TEXT", mysql::TypeBlob, -1, not_null, "utf8mb4"),
+        ("EXEC_COUNT", mysql::TypeLonglong, 20, unsigned, "binary"),
+        ("AVG_KV_TIME", mysql::TypeLonglong, 22, unsigned, "binary"),
+        ("AVG_PD_TIME", mysql::TypeLonglong, 22, unsigned, "binary"),
+        (
+            "AVG_BACKOFF_TOTAL_TIME",
+            mysql::TypeLonglong,
+            22,
+            unsigned,
+            "binary",
+        ),
+        (
+            "AVG_WRITE_SQL_RESP_TIME",
+            mysql::TypeLonglong,
+            22,
+            unsigned,
+            "binary",
+        ),
+    ]
+    .into_iter()
+    .map(|(n, tp, flen, flag, cs)| (n.to_owned(), tp, flen, flag, cs.to_owned()))
+    .collect();
+    assert_eq!(fields, want_fields);
+
+    let mut rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                "insert into `t` values ( ? )".to_owned(),
+                "2".to_owned(),
+                "2000".to_owned(),
+                "600".to_owned(),
+                "300".to_owned(),
+                "500".to_owned(),
+            ],
+            vec![
+                "select ?".to_owned(),
+                "1".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+                "0".to_owned(),
+            ],
+        ]
+    );
+}
+
 /// The summary row of a `COMMIT` samples the previous statement of the session
 /// (`PREV_SAMPLE_TEXT`: `SummaryStmt` reads `SessionVars.PrevStmt`, which `updatePrevStmt`
 /// set when the previous statement finished, formatted by `FormatSQL`) and is keyed by its

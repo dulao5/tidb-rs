@@ -6,7 +6,7 @@ executor	113
 expr-pushdown	1
 expression	5
 infoschema	16
-observe	4
+observe	3
 planner	276
 poc/session	2
 session	23

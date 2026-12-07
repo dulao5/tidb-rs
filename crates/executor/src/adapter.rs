@@ -1288,7 +1288,7 @@ impl ExecStmt {
     /// SummaryStmt collects statements for information_schema.statements_summary
     /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
     /// `StmtExecInfo` (spec §3.4).
-    // go: ExecStmt.SummaryStmt L2 (no memory/disk/write-response/client-go/RU/CPU inputs, spec §3.4; v1 map only)
+    // go: ExecStmt.SummaryStmt L2 (no memory/disk/RU/CPU inputs, spec §3.4; v1 map only)
     pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
         use tidb_observe::stmtsummary::{
             StmtExecInfo, StmtSummaryByDigestMap, enabled, enabled_internal,
@@ -1384,6 +1384,9 @@ impl ExecStmt {
         } else {
             0
         };
+        let sl_ctx = slow_log_ctx(self, sctx);
+        let stmt_exec_details = sl_ctx.stmt_exec_details.unwrap_or_default();
+        let tikv_exec_details = sl_ctx.kv_exec_details.unwrap_or_default();
         let schema_name = sess_vars.current_db.to_lowercase();
         let parse_latency = sess_vars.duration_parse;
         let compile_latency = sess_vars.duration_compile;
@@ -1419,7 +1422,9 @@ impl ExecStmt {
             plan_in_binding,
             exec_retry_count: u64::from(self.retry_count),
             exec_retry_time,
+            stmt_exec_details,
             result_rows,
+            tikv_exec_details,
             prepared: self.is_prepared_stmt,
             resource_group_name: stmt_ctx.resource_group_name.clone(),
             plan_cache_unqualified: stmt_ctx.plan_cache_tracker.plan_cache_unqualified(),

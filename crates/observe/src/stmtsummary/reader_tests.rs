@@ -228,8 +228,7 @@ fn access_privilege() {
     assert_eq!(read(None, false), vec!["d1", "d2"]);
 }
 
-/// The columns of spec §3.4 are refused when the reader is created; the commit averages
-/// are Go's 0 until a row has a commit.
+/// The columns of spec §3.4 are refused when the reader is created.
 #[test]
 fn uncollected_columns() {
     let _g = OPTS_LOCK.lock();
@@ -277,24 +276,109 @@ fn uncollected_columns() {
         parse_rows.iter().map(|r| texts(r)).collect::<Vec<_>>(),
         vec![vec!["200", "300"]]
     );
+}
+
+/// `AVG_KV_TIME`, `AVG_PD_TIME`, `AVG_BACKOFF_TOTAL_TIME`, and `AVG_WRITE_SQL_RESP_TIME`
+/// average their sums over `commit_count` (returning `0` when `commit_count == 0`, matching Go
+/// `avgInt(sum, commitCount)`), across both regular and evicted ("other") rows.
+#[test]
+fn commit_avg_timing_columns_average_over_commit_count() {
+    use tidb_execdetails::clientgo::ExecDetails as TiKVExecDetails;
+    use tidb_execdetails::execdetails::StmtExecDetails;
+
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let cols = &[
+        DigestStr,
+        ExecCountStr,
+        AvgKvTimeStr,
+        AvgPdTimeStr,
+        AvgBackoffTotalTimeStr,
+        AvgWriteSQLRespTimeStr,
+    ];
 
     let m = new_map();
     let sc = stmt_ctx();
     let li = lazy("q");
-    let mut sei = exec_info(&sc, &li);
-    sei.exec_detail.commit_detail = Some(Box::default());
-    m.add_statement_at(&sei, 1_600_000_100);
-    let reader = new_stmt_summary_reader_of(
-        m,
-        None,
-        false,
-        &[AvgPdTimeStr],
-        String::new(),
-        gotime::utc(),
-    )
-    .unwrap();
-    let err = reader.get_stmt_summary_current_rows().unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D14.2"));
+
+    // 1. Read-only statement (`commit_count == 0`) with non-zero timings: Go `avgInt(sum, 0) == 0`.
+    let mut ro = exec_info(&sc, &li);
+    ro.digest = "d_readonly".to_string();
+    m.add_statement_at(&ro, 1_600_000_100);
+
+    // 2. Committed digest (`commit_count == 2`) with distinct timings across two statements.
+    for (kv, pd, bo, wr) in [(1000, 400, 100, 250), (3000, 600, 500, 750)] {
+        let mut c = exec_info(&sc, &li);
+        c.digest = "d_committed".to_string();
+        c.exec_detail.commit_detail = Some(Box::default());
+        c.tikv_exec_details = TiKVExecDetails {
+            wait_kv_resp_duration: kv,
+            wait_pd_resp_duration: pd,
+            backoff_duration: bo,
+            ..TiKVExecDetails::default()
+        };
+        c.stmt_exec_details = StmtExecDetails {
+            write_sql_resp_duration: wr,
+        };
+        m.add_statement_at(&c, 1_600_000_100);
+    }
+
+    let reader =
+        new_stmt_summary_reader_of(m, None, false, cols, String::new(), gotime::utc()).unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    for row in &rows {
+        for cell in &row[1..] {
+            assert_eq!(cell.kind(), tidb_types::datum::KindInt64);
+        }
+    }
+    let mut actual: Vec<Vec<String>> = rows.iter().map(|r| texts(r)).collect();
+    actual.sort();
+    assert_eq!(
+        actual,
+        vec![
+            vec!["d_committed", "2", "2000", "500", "300", "500"],
+            vec!["d_readonly", "1", "0", "0", "0", "0"],
+        ]
+    );
+
+    // 3. Evicted ("other") row sums KV/PD/backoff/write_sql_resp and commit_count across digests.
+    let m_evict = new_map();
+    m_evict.set_max_stmt_count(1).unwrap();
+    for (digest, kv, pd, bo, wr) in [
+        ("d1", 600, 200, 40, 100),
+        ("d2", 1400, 800, 160, 500),
+        ("d3", 900, 300, 60, 300),
+    ] {
+        let mut c = exec_info(&sc, &li);
+        c.digest = digest.to_string();
+        c.exec_detail.commit_detail = Some(Box::default());
+        c.tikv_exec_details = TiKVExecDetails {
+            wait_kv_resp_duration: kv,
+            wait_pd_resp_duration: pd,
+            backoff_duration: bo,
+            ..TiKVExecDetails::default()
+        };
+        c.stmt_exec_details = StmtExecDetails {
+            write_sql_resp_duration: wr,
+        };
+        m_evict.add_statement_at(&c, 1_600_000_100);
+    }
+    let evict_reader =
+        new_stmt_summary_reader_of(m_evict, None, false, cols, String::new(), gotime::utc())
+            .unwrap();
+    let evict_rows: Vec<Vec<String>> = evict_reader
+        .get_stmt_summary_current_rows()
+        .unwrap()
+        .iter()
+        .map(|r| texts(r))
+        .collect();
+    assert_eq!(
+        evict_rows,
+        vec![
+            vec!["d3", "1", "900", "300", "60", "300"],
+            vec!["<nil>", "2", "1000", "500", "100", "300"],
+        ]
+    );
 }
 
 #[test]
