@@ -25,4 +25,6 @@ pub use agg_util::{AggWorkerInfo, AggWorkerStat, HashAggRuntimeStats, get_group_
 pub use core::{HASHAGG_KERNEL_ENV, HashAggKernel, hashagg_kernel};
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub(crate) use core::test_util;
+#[cfg(test)]
+mod tests;

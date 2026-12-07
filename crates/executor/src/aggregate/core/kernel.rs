@@ -61,6 +61,13 @@ thread_local! {
     static TEST_SEED: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the key whose new group the compare mode's flat table reports as existing.
+    static TEST_HIDE_NEW_GROUP: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Parses a `TIDB_RS_HASHAGG_KERNEL` value; unset or empty is the default kernel.
 // glue: N6 step 2 (kernel switch, spec §4.4)
 pub(crate) fn parse_kernel_env(v: Option<&str>) -> Result<HashAggKernel, String> {
@@ -97,6 +104,15 @@ pub(crate) fn set_test_kernel(k: Option<HashAggKernel>) {
 #[cfg(test)]
 pub(crate) fn set_test_seed(seed: Option<u64>) {
     TEST_SEED.with(|c| c.set(seed));
+}
+
+/// Test hook: in the compare mode, the flat table of the hash aggregations opened on this
+/// thread reports the new group of `key` as an existing one (`None`: no injected
+/// disagreement).
+// glue: N6 step 2 (test hook, spec §4.4: a disagreement is logged and fails compare-strict)
+#[cfg(test)]
+pub(crate) fn set_test_hide_new_group(key: Option<Vec<u8>>) {
+    TEST_HIDE_NEW_GROUP.with(|c| *c.borrow_mut() = key);
 }
 
 /// The kernel of one statement: the kind, and for the flat table its hash seed (drawn when
@@ -157,6 +173,10 @@ impl KernelCtx {
         if let KernelCtx::Compare(c) = self {
             if let Some(c) = Arc::get_mut(c) {
                 c.opened = true;
+                #[cfg(test)]
+                {
+                    c.hide_new_group = TEST_HIDE_NEW_GROUP.with(|k| k.borrow().clone());
+                }
             }
             if reopen {
                 tidb_base::log_debug!(

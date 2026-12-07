@@ -4468,6 +4468,7 @@ mod tests {
 
     #[tokio::test]
     async fn index_lookup_lifecycle_panic_oom_cancel_and_detach() {
+        let _logger = crate::testutil::PROCESS_LOGGER.lock().await;
         let sink = tidb_log::sink::MemorySink::new();
         let cfg = tidb_base::config::LogConfig {
             level: "info".to_owned(),

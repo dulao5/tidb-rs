@@ -304,3 +304,9 @@ impl Executor for Rows {
         Ok(())
     }
 }
+
+/// Held by the tests of this crate that install the process-wide `tidb_log` logger with a
+/// sink of their own (`init_logger_with_sinks`) and read it back, so that two of them never
+/// swap each other's sink while they run.
+#[cfg(test)]
+pub(crate) static PROCESS_LOGGER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

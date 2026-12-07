@@ -11,7 +11,7 @@
 //! - [`unparallel`] runs the per-row body of `HashAggExec.execute` and the output part of
 //!   `HashAggExec.unparallelExec`.
 //!
-//! Three group tables implement the trait: [`l1::FaithfulGroupTable`] (the faithful port, Go's
+//! Three group tables implement the trait: [`faithful::FaithfulGroupTable`] (the faithful port, Go's
 //! `AggPartialResultMapper`), [`flat::FlatGroupTable`] (the flat table of the exception, §4.3) and
 //! [`compare::CompareGroupTable`] (both on the same keys, §4.4). The kernel is chosen once per
 //! statement ([`kernel`]); the shells hold the non-generic wrappers ([`HashAggPartialCore`],
@@ -46,6 +46,8 @@ pub(crate) mod key_batch;
 pub(crate) mod partial;
 pub(crate) mod unparallel;
 
+#[cfg(test)]
+pub(crate) mod test_util;
 #[cfg(test)]
 mod tests;
 
@@ -140,8 +142,12 @@ pub(crate) trait GroupTable: Send + Sized + 'static {
     /// The final worker (of `n`) of a row's key.
     fn partition(key: &[u8], hash: u64, n: usize) -> usize;
 
-    /// The group of `key`, if it is in the table (the single-threaded spill mode).
-    fn find(&mut self, key: &[u8], hash: u64) -> Option<Self::Gid>;
+    /// The group of `key`, if it is in the table: the single-threaded spill mode looks a
+    /// row's group up without inserting it. Only an [`GroupTable::ORDERED`] table is looked up
+    /// this way (the others are used with Go's `groupSet`), so only those implement it.
+    fn find(&mut self, _key: &[u8], _hash: u64) -> Option<Self::Gid> {
+        unreachable!("only an ORDERED group table is looked up without inserting")
+    }
 
     /// The group of `key`; when it is not in the table, inserts it with freshly allocated
     /// partial results (`alloc_partial_result` of each function, in order; room for `cap`)
