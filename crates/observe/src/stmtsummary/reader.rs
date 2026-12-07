@@ -28,6 +28,7 @@ use super::statement_summary::{
     DigestInner, ElementInner, StmtSummaryByDigest, StmtSummaryByDigestElement,
     StmtSummaryByDigestMap, avg_float, avg_int, format_backoff_types, history_size,
 };
+use crate::plancodec::codec::decode_plan;
 
 /// The value of one column for one element (Go `columnValueFactory`). `begin_time` is the
 /// element's `beginTime` (outside its lock).
@@ -410,7 +411,7 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
 }
 
 /// The boundary error of a column whose input the new stack does not collect (spec §3.4).
-// glue: boundary of the columns of spec §3.4: blocked-by:D05.3 (parse latency), blocked-by:D15.1 (memory, disk), blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the sampled plan)
+// glue: boundary of the columns of spec §3.4: blocked-by:D05.3 (parse latency), blocked-by:D15.1 (memory, disk), blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the binary plan and plan hints)
 fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
     let (block, what) = match column {
         AvgParseLatencyStr | MaxParseLatencyStr => (
@@ -434,9 +435,9 @@ fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
             "N10",
             "the statements summary request units (resource control is not collected)",
         ),
-        PlanStr | BinaryPlan | PlanHint => (
+        BinaryPlan | PlanHint => (
             "D14.2",
-            "the statements summary sampled plan (the plan encoding is not ported)",
+            "the statements summary binary plan and plan hints (the binary plan encoding and the plan hint generation are not ported)",
         ),
         _ => return None,
     };
@@ -661,6 +662,21 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
         },
         PrevSampleTextStr => |_, _, e, _| Ok(s(&e.prev_sql)),
         PlanDigestStr => |_, _, _, ssbd| Ok(s(&ssbd.plan_digest)),
+        PlanStr => |_, _, e, _| {
+            let plan = match decode_plan(&e.sample_plan) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    tidb_base::log_error!(
+                        "decode plan in statement summary failed",
+                        "plan" => e.sample_plan.as_str(),
+                        "query" => e.sample_sql.as_slice(),
+                        "error" => &err
+                    );
+                    Vec::new()
+                }
+            };
+            Ok(GoValue::String(plan))
+        },
         Charset => |_, _, e, _| Ok(s(&e.charset)),
         Collation => |_, _, e, _| Ok(s(&e.collation)),
         ResourceGroupName => |_, _, e, _| Ok(s(&e.resource_group_name)),

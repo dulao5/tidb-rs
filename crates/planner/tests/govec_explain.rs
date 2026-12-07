@@ -1,8 +1,10 @@
 //! Replays the govec `explain` vectors (VS2-07: expression & aggregate EXPLAIN,
 //! `LogicalAggregation.ExplainInfo`, `Explain` plan rendering, `FlattenPhysicalPlan`, and
 //! VS1+VS2 operator `ExplainInfo`/`ExplainNormalizedInfo`/`OperatorInfo`, and the plan and
-//! SQL digests: `NormalizeFlatPlan`, `NormalizePlan`, `NormalizeDigest`, the plan codec)
-//! against Go TiDB v8.5.8 (tracker `govec/domains/explain.go`, `explain_digest.go`).
+//! SQL digests: `NormalizeFlatPlan`, `NormalizePlan`, `NormalizeDigest`, the plan codec; the
+//! encoded plan `EncodeFlatPlan` with `DecodePlan`, and golang/snappy's block encoder)
+//! against Go TiDB v8.5.8 (tracker `govec/domains/explain.go`, `explain_digest.go`,
+//! `explain_encode.go`).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -827,6 +829,15 @@ fn analyze_stmt_ctx(
     ex_plan: &Explain,
     stats: &Value,
 ) -> tidb_sessionctx::stmtctx::StatementContext {
+    stats_stmt_ctx(ex_plan.target_plan.as_ref(), stats)
+}
+
+/// A statement context with the runtime stats of a record (Go's `exApplyStats` on
+/// `FlattenPhysicalPlan(target, true)`), its memory and disk trackers.
+fn stats_stmt_ctx(
+    target: Option<&tidb_planner::PhysicalPlanRef>,
+    stats: &Value,
+) -> tidb_sessionctx::stmtctx::StatementContext {
     use tidb_base::kv::TiKV;
     use tidb_execdetails::clientgo::{RUDetails, ScanDetail, TimeDetail};
     use tidb_execdetails::execdetails::{
@@ -838,10 +849,7 @@ fn analyze_stmt_ctx(
     let coll = RuntimeStatsColl::new(None);
     let mem = new_tracker(LabelForSQLText, -1);
     let disk = new_tracker(LabelForSQLText, -1);
-    let flat = ex_plan
-        .target_plan
-        .as_ref()
-        .and_then(|t| flatten_physical_plan(Some(t), true));
+    let flat = target.and_then(|t| flatten_physical_plan(Some(t), true));
     if let Some(flat) = flat {
         for st in stats.as_array().unwrap() {
             let pos = st["pos"].as_u64().unwrap() as usize;
@@ -1048,6 +1056,11 @@ fn govec_explain() {
             continue;
         }
 
+        if ENCODE_OPS.contains(&op) {
+            // Replayed by plan_encode_matches_go_records / snappy_encode_matches_go_golden.
+            *counts.entry(op.to_owned()).or_default() += 1;
+            continue;
+        }
         let got = match op {
             "expr" => run_expr(args),
             "agg" => run_agg(args),
@@ -1121,6 +1134,264 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // (crates/planner/src/core/point_get_plan.rs, blocked-by:D10.9).
     ("D10.9", 2),
 ];
+
+/// The ops of `explain_encode.go`, replayed by their own tests.
+const ENCODE_OPS: &[&str] = &[
+    "plan_encode",
+    "plan_encode_execute",
+    "snappy",
+    "snappy_decode",
+];
+
+/// The records of the explain vectors (header checked), with the tables record in force
+/// before each.
+fn explain_records() -> Vec<(usize, Value, Option<Arc<Tables>>)> {
+    let mut s = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(vectors()).expect("explain vectors"))
+        .read_to_string(&mut s)
+        .unwrap();
+    let mut lines = s.lines();
+    let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(header["domain"], "explain");
+    let mut tables: Option<Arc<Tables>> = None;
+    let mut out = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        let rec: Value = serde_json::from_str(line).unwrap();
+        assert!(rec["err"].is_null(), "Go error in record #{idx}");
+        if rec["op"] == "tables" {
+            let ts = rec["out"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let mut ti = TableInfo::default();
+                    ti.unmarshal_json(t.as_str().unwrap().as_bytes()).unwrap();
+                    Arc::new(ti)
+                })
+                .collect();
+            tables = Some(Arc::new(Tables(ts)));
+            continue;
+        }
+        out.push((idx, rec, tables.clone()));
+    }
+    let n_tables = s
+        .lines()
+        .filter(|l| l.contains("\"op\":\"tables\""))
+        .count();
+    assert_eq!(
+        (out.len() + n_tables) as u64,
+        header["records"].as_u64().unwrap()
+    );
+    out
+}
+
+/// The `plan_encode` record: the statement optimized as the `plan_digest` record does, then
+/// `EncodeFlatPlan(FlattenPhysicalPlan(p, false))` with the statement context's runtime
+/// stats (when the record has them), the uncompressed text and `DecodePlan` of the result.
+/// With `wrap_execute` the plan is the inner plan of an `Execute`.
+fn run_plan_encode(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> Value {
+    use tidb_base::gostd::json::base64_std_decode;
+    use tidb_observe::plancodec::codec::decode_plan;
+    use tidb_planner::core::encode::encode_flat_plan;
+
+    collate::set_new_collation_enabled_for_test(true);
+    let sql = args[1].as_str().unwrap();
+    let opts = &args[2];
+
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.enable_paging = true;
+    vars.enable_chunk_rpc = true;
+    vars.current_db = "test".to_owned();
+    if let Some(join) = opts.get("join") {
+        vars.enable_inl_join_inner_multi_pattern = join["inl_multi"].as_bool() == Some(true);
+        vars.enable_index_merge_join = join["index_merge_join"].as_bool() == Some(true);
+    }
+
+    let out = match parse(sql, &ParseOptions::default()) {
+        Ok(o) => o,
+        Err(e) => return json!({"err": e.to_string(), "code": 1064}),
+    };
+    let mut stmt = out.stmts.into_iter().next().expect("one stmt");
+    if let Stmt::Explain(ex) = &stmt {
+        let fmt_lower = ex.format.to_ascii_lowercase();
+        let sc = vars.stmt_ctx_mut();
+        sc.in_explain_stmt = true;
+        sc.explain_format = ex.format.clone();
+        sc.ignore_explain_id_suffix = fmt_lower == ExplainFormatBrief;
+        sc.in_verbose_explain = fmt_lower == ExplainFormatVerbose;
+    }
+
+    let is = InfoSchemaHandle(Arc::clone(tables) as Arc<dyn InfoSchemaLookup>);
+    let mut node = new_node_w(&mut stmt);
+    let (_, res) = preprocess(
+        &mut vars,
+        &mut node,
+        vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is.clone()),
+            ..Default::default()
+        })],
+    );
+    if let Err(e) = res {
+        return err_out(&e);
+    }
+
+    vars.state.plan_id.0.store(0, Ordering::SeqCst);
+    vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    let wh = Arc::new(new_static_warn_handler(0));
+    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx(0, "OFF", &wh));
+    ctx.has_dirty_content = Some(Arc::new(|_| false));
+    ctx.client = Some(Arc::new(MockClient));
+
+    let phys = match optimize_stmt(&mut ctx, &mut node, tables.as_ref(), None) {
+        Ok((OptimizedPlan::Physical(p), _)) => p,
+        Ok(_) => panic!("expected a physical plan"),
+        Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => {
+            return json!({ "blocked": tidb_base::blocked::blocked_by(&e) });
+        }
+        Err(e) => return err_out(&e),
+    };
+    {
+        // Go sets the collector and the trackers only for records with stats.
+        let mut stats_sc = match args.get(3) {
+            Some(stats) => stats_stmt_ctx(Some(&phys), stats),
+            None => tidb_sessionctx::stmtctx::new_stmt_ctx(),
+        };
+        let sc = ctx.vars.stmt_ctx_mut();
+        sc.runtime_stats_coll = stats_sc.runtime_stats_coll.take();
+        sc.mem_tracker = stats_sc.mem_tracker.take();
+        sc.disk_tracker = stats_sc.disk_tracker.take();
+    }
+    let enc = if wrap_execute {
+        let flat = flatten_execute_plan(Some(&phys), false);
+        encode_flat_plan(&ctx, Some(&flat))
+    } else {
+        let flat = flatten_physical_plan(Some(&phys), false);
+        encode_flat_plan(&ctx, flat.as_ref())
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("enc".into(), json!(enc));
+    if !enc.is_empty() {
+        let raw = base64_std_decode(enc.as_bytes()).expect("base64");
+        let text = tidb_observe::snappy::decode(&raw).expect("snappy");
+        out.insert("text".into(), gs(&text));
+    }
+    out.insert("dec".into(), gs(&decode_plan(&enc).expect("DecodePlan")));
+    Value::Object(out)
+}
+
+/// The input of a `snappy` record (the generator's `snappyInput`).
+fn snappy_input(kind: &str, n: usize, data: &[u8]) -> Vec<u8> {
+    match kind {
+        "hex" => data.to_vec(),
+        "hex_rep" => data.iter().copied().cycle().take(n).collect(),
+        "rep" => (0..n).map(|i| (i % 10) as u8 + b'a').collect(),
+        "zero" => vec![0; n],
+        "lcg" => {
+            let mut x: u32 = 1;
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                    (x >> 16) as u8
+                })
+                .collect()
+        }
+        other => panic!("unknown snappy input kind {other}"),
+    }
+}
+
+/// The `snappy` record: the encoded block, its SHA-256, `MaxEncodedLen`; the `snappy_decode`
+/// record: the decoded bytes or Go's error text.
+fn run_snappy(op: &str, args: &[Value]) -> Value {
+    use sha2::{Digest as _, Sha256};
+    use tidb_observe::snappy;
+    if op == "snappy_decode" {
+        return match snappy::decode(&unhex(args[0].as_str().unwrap())) {
+            Ok(d) => json!({"hex": hex(&d)}),
+            Err(e) => json!({"err": e}),
+        };
+    }
+    let kind = args[0].as_str().unwrap();
+    let n = args[1].as_u64().unwrap() as usize;
+    let input = snappy_input(kind, n, &unhex(args[2].as_str().unwrap()));
+    let enc = snappy::encode(&input);
+    let mut out = serde_json::Map::new();
+    out.insert("len".into(), json!(enc.len()));
+    out.insert("sha256".into(), json!(hex(&Sha256::digest(&enc))));
+    out.insert("max".into(), json!(snappy::max_encoded_len(input.len())));
+    if enc.len() <= 8192 {
+        out.insert("hex".into(), json!(hex(&enc)));
+    }
+    Value::Object(out)
+}
+
+/// Replays the records of `ops` with `run`; returns the count per op.
+fn replay_encode_records(
+    ops: &[&str],
+    run: impl Fn(&str, &[Value], Option<&Arc<Tables>>) -> Value,
+) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut diffs = Vec::new();
+    for (idx, rec, tables) in explain_records() {
+        let op = rec["op"].as_str().unwrap();
+        if !ops.contains(&op) {
+            continue;
+        }
+        let args = rec["args"].as_array().unwrap();
+        let mut out = rec["out"].clone();
+        // The golden flag is the generator's own check (Go's output equals the module's
+        // golden encoding); the encoded bytes are compared below.
+        if let Some(o) = out.as_object_mut()
+            && let Some(golden) = o.remove("golden")
+        {
+            assert_eq!(golden, json!(true), "record #{idx}: Go's golden check");
+            *counts.entry("golden".to_owned()).or_default() += 1;
+        }
+        let got = run(op, args, tables.as_ref());
+        if got == out {
+            *counts.entry(op.to_owned()).or_default() += 1;
+        } else {
+            diffs.push(format!(
+                "record #{idx} ({op}) {}: {}",
+                args.get(1).and_then(Value::as_str).unwrap_or(""),
+                first_diff(&out, &got, String::new()).unwrap_or_default()
+            ));
+        }
+    }
+    eprintln!(
+        "{ops:?}: equal to Go {counts:?}, {} differences",
+        diffs.len()
+    );
+    for d in diffs.iter().take(30) {
+        eprintln!("{d}");
+    }
+    assert!(diffs.is_empty(), "{} differences", diffs.len());
+    counts
+}
+
+/// `EncodeFlatPlan` (with `EncodePlanNode`, `EncodeTaskType`, `Compress`, the runtime
+/// columns of `getRuntimeInfoStr`) and `DecodePlan` against the Go records: the whole
+/// encoded string, its text and the decoded plan.
+#[test]
+fn plan_encode_matches_go_records() {
+    let counts = replay_encode_records(&["plan_encode", "plan_encode_execute"], |op, args, t| {
+        run_plan_encode(t.expect("tables first"), args, op == "plan_encode_execute")
+    });
+    assert!(counts.get("plan_encode").copied().unwrap_or(0) >= 100);
+    assert!(counts.get("plan_encode_execute").copied().unwrap_or(0) >= 5);
+}
+
+/// golang/snappy v1.0.0's `Encode` and `Decode` against the Go records: the module's golden
+/// input (`Isaac.Newton-Opticks.txt`, whose Go encoding equals the module's
+/// `.rawsnappy` file), edge sizes and incompressible input, and `TestDecode`'s inputs.
+#[test]
+fn snappy_encode_matches_go_golden() {
+    let counts = replay_encode_records(&["snappy", "snappy_decode"], |op, args, _| {
+        run_snappy(op, args)
+    });
+    assert_eq!(counts.get("golden"), Some(&1));
+    assert!(counts.get("snappy").copied().unwrap_or(0) >= 50);
+    assert!(counts.get("snappy_decode").copied().unwrap_or(0) >= 20);
+}
 
 #[test]
 fn statement_table_names_walks_explain_inner_stmt() {

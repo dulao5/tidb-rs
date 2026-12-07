@@ -235,7 +235,6 @@ fn uncollected_columns() {
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     for (col, block) in [
-        (PlanStr, "D14.2"),
         (BinaryPlan, "D14.2"),
         (PlanHint, "D14.2"),
         (AvgMemStr, "D15.1"),
@@ -287,4 +286,48 @@ fn unknown_column_panics() {
         String::new(),
         gotime::utc(),
     );
+}
+
+/// The `PLAN` column is the decoded sampled plan (`plancodec.DecodePlan` of the encoded plan
+/// `GetEncodedPlan` returned when the row was created), compared on the whole value with Go's
+/// decoded text; an encoded plan over `MaxEncodedPlanSizeInBytes` reads back as Go's
+/// discarded-plan text; a statement whose plan encoding panicked is not recorded.
+#[test]
+fn plan_column_decodes_the_sampled_plan() {
+    use crate::plancodec::codec::tests::{GO_DECODED, GO_ENCODED};
+    use crate::stmtsummary::statement_summary::MaxEncodedPlanSizeInBytes;
+    use std::sync::atomic::Ordering;
+
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let read_plan = |li: &crate::stmtsummary::statement_summary::tests::TestLazyInfo| {
+        let m = new_map();
+        let sc = stmt_ctx();
+        let sei = exec_info(&sc, li);
+        m.add_statement_at(&sei, 1_600_000_100);
+        let reader =
+            new_stmt_summary_reader_of(m, None, false, &[PlanStr], String::new(), gotime::utc())
+                .unwrap();
+        reader.get_stmt_summary_current_rows().unwrap()
+    };
+
+    let mut li = lazy("q");
+    li.encoded_plan = GO_ENCODED.to_owned();
+    let rows = read_plan(&li);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].get_bytes(), GO_DECODED.as_bytes());
+
+    // A statement without a plan: Go's DecodePlan("") is "".
+    let rows = read_plan(&lazy("q"));
+    assert_eq!(rows[0][0].get_bytes(), b"");
+
+    // Over the size limit: the plan is discarded.
+    let prev = MaxEncodedPlanSizeInBytes.swap(GO_ENCODED.len() - 1, Ordering::Relaxed);
+    let rows = read_plan(&li);
+    MaxEncodedPlanSizeInBytes.store(prev, Ordering::Relaxed);
+    assert_eq!(rows[0][0].get_bytes(), b"(plan discarded because too long)");
+
+    // The plan encoding panicked: Go's newStmtSummaryByDigestElement returns nil.
+    li.plan_panicked = true;
+    assert!(read_plan(&li).is_empty());
 }

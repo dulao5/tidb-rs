@@ -1,8 +1,11 @@
 //! Port of Go TiDB v8.5.8 slow log, statements summary and Top SQL (block D14.2).
 //!
 //! So far the part the plan digest needs (tidb-rs issue 854, specs/D14.2-stmtsummary
-//! spec §1): the plan codec's normalization ([`plancodec`]); and the in-memory statements
-//! summary ([`stmtsummary`], spec §3).
+//! spec §1): the plan codec's normalization ([`plancodec`]); the in-memory statements
+//! summary ([`stmtsummary`], spec §3); and the plan encoding of the slow log and the
+//! statements summary (spec §5): the plan codec's encoder and decoder, over the Snappy
+//! block format ([`snappy`], a port of the Go module `github.com/golang/snappy`).
 
 pub mod plancodec;
+pub mod snappy;
 pub mod stmtsummary;

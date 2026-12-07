@@ -9,11 +9,18 @@ use tidb_sessionctx::stmtctx::{TableEntry, new_stmt_ctx};
 pub(crate) struct TestLazyInfo {
     pub(crate) original_sql: String,
     pub(crate) plan_digest: String,
+    pub(crate) encoded_plan: String,
+    /// `GetEncodedPlan` recovered a panic.
+    pub(crate) plan_panicked: bool,
 }
 
 impl StmtExecLazyInfo for TestLazyInfo {
     fn get_original_sql(&self) -> Result<String, Error> {
         Ok(self.original_sql.clone())
+    }
+    fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>) {
+        let e = self.plan_panicked.then(|| "panic".to_owned());
+        (self.encoded_plan.clone(), Ok(String::new()), e)
     }
     fn get_plan_digest(&self) -> String {
         self.plan_digest.clone()
@@ -24,6 +31,8 @@ pub(crate) fn lazy(sql: &str) -> TestLazyInfo {
     TestLazyInfo {
         original_sql: sql.to_string(),
         plan_digest: String::new(),
+        encoded_plan: String::new(),
+        plan_panicked: false,
     }
 }
 
@@ -385,6 +394,7 @@ fn point_get_plan_digest() {
     let li = TestLazyInfo {
         original_sql: "q".to_string(),
         plan_digest: "lazy_plan_digest".to_string(),
+        ..lazy("q")
     };
     let mut sei = exec_info(&sc, &li);
     sei.plan_digest = String::new();

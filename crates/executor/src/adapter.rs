@@ -33,6 +33,7 @@ use tidb_planner::PhysicalKind;
 use tidb_sessionctx::sessionstates::QueryInfo;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session_state::PlanReplayerTaskKey;
+use tidb_sessionctx::variable::slow_log::{SlowLogPlanPrefix, SlowLogPlanSuffix};
 use tidb_types::field_name::FieldName;
 use tidb_types::field_name::NameSlice;
 
@@ -44,7 +45,7 @@ use crate::internal::exec::executor::{self as exec, Executor};
 use crate::metrics::{self as executor_metrics, METRICS, Observer};
 use tidb_parser::Digest;
 use tidb_planner::core::common_plans::Execute;
-use tidb_planner::core::encode::normalize_flat_plan;
+use tidb_planner::core::encode::{encode_flat_plan, normalize_flat_plan};
 use tidb_planner::core::flat_plan::{
     FlatPhysicalPlan, flatten_execute_plan, flatten_physical_plan,
 };
@@ -1232,8 +1233,11 @@ impl ExecStmt {
             let (_, tmp) = get_plan_digest(sctx);
             plan_digest = tmp.string().to_owned();
         }
+        // The summary entry reads the statement context while the lazy information borrows
+        // the session (see SummaryLazyInfo): the entry reads it through its shared handle.
+        let stmt_ctx_arc = sctx.get_session_vars().stmt_ctx_arc();
+        let stmt_ctx: &StatementContext = &stmt_ctx_arc;
         let sess_vars = sctx.get_session_vars();
-        let stmt_ctx = sess_vars.stmt_ctx();
         let mut exec_detail = stmt_ctx.get_exec_details();
         let cop_task_info = stmt_ctx.sync_exec_details.cop_tasks_summary();
         if stmt_ctx.wait_lock_lease_time > std::time::Duration::ZERO {
@@ -1259,12 +1263,20 @@ impl ExecStmt {
         } else {
             0
         };
+        let schema_name = sess_vars.current_db.to_lowercase();
+        let parse_latency = sess_vars.duration_parse;
+        let compile_latency = sess_vars.duration_compile;
+        let start_time = sess_vars.start_time.clone();
+        let is_internal = sess_vars.in_restricted_sql;
+        let plan_in_cache = sess_vars.found_in_plan_cache;
+        let plan_in_binding = sess_vars.found_in_binding;
         let lazy = SummaryLazyInfo {
             stmt: self,
-            sctx: &*sctx,
+            sctx: std::cell::RefCell::new(sctx),
+            writes: std::cell::RefCell::new(EncodedPlanWrites::default()),
         };
         let stmt_exec_info = StmtExecInfo {
-            schema_name: sess_vars.current_db.to_lowercase(),
+            schema_name,
             charset,
             collation,
             normalized_sql,
@@ -1274,16 +1286,16 @@ impl ExecStmt {
             plan_digest,
             user: user_string,
             total_latency: cost_time,
-            parse_latency: sess_vars.duration_parse,
-            compile_latency: sess_vars.duration_compile,
+            parse_latency,
+            compile_latency,
             stmt_ctx,
             cop_tasks: cop_task_info,
             exec_detail,
-            start_time: sess_vars.start_time.clone(),
-            is_internal: sess_vars.in_restricted_sql,
+            start_time,
+            is_internal,
             succeed: succ,
-            plan_in_cache: sess_vars.found_in_plan_cache,
-            plan_in_binding: sess_vars.found_in_binding,
+            plan_in_cache,
+            plan_in_binding,
             exec_retry_count: u64::from(self.retry_count),
             exec_retry_time,
             result_rows,
@@ -1294,6 +1306,14 @@ impl ExecStmt {
         };
         // stmtsummaryv2.Add: the v1 map with persistence off.
         StmtSummaryByDigestMap.add_statement(&stmt_exec_info);
+        let SummaryLazyInfo { sctx, writes, .. } = lazy;
+        drop(stmt_ctx_arc);
+        // The encoded plan is written back to the statement context only here, after the
+        // summary has been added: the slow log writer must not rely on the encoded-plan
+        // cache being filled by the summary before it runs.
+        writes
+            .into_inner()
+            .apply(sctx.into_inner().get_session_vars_mut().stmt_ctx_mut());
     }
 
     fn update_prev_stmt(&self, sctx: &mut dyn SessionContext) {
@@ -1307,11 +1327,25 @@ impl ExecStmt {
 /// get short path of a prepared statement, the `Execute` plan (`Compile` stores it there).
 // go: getFlatPlan L2 (the any-typed plan is a physical plan or an Execute plan, see flatten_execute_plan)
 fn get_flat_plan(stmt_ctx: &mut StatementContext) -> Option<Arc<FlatPhysicalPlan>> {
-    let pp = stmt_ctx.get_plan()?;
+    let (flat, is_new) = flat_plan_of(stmt_ctx);
+    if is_new && let Some(flat) = &flat {
+        stmt_ctx.set_flat_plan(Some(
+            Arc::clone(flat) as Arc<dyn std::any::Any + Send + Sync>
+        ));
+    }
+    flat
+}
+
+/// The reads of `getFlatPlan`: the kept flat plan, or a new one (`true`) the caller stores.
+// go-part: getFlatPlan (without the SetFlatPlan write, for the statements summary's lazy information)
+fn flat_plan_of(stmt_ctx: &StatementContext) -> (Option<Arc<FlatPhysicalPlan>>, bool) {
+    let Some(pp) = stmt_ctx.get_plan() else {
+        return (None, false);
+    };
     if let Some(flat) = stmt_ctx.get_flat_plan()
         && let Ok(f) = flat.downcast::<FlatPhysicalPlan>()
     {
-        return Some(f);
+        return (Some(f), false);
     }
     let flat = match pp.downcast_ref::<Plan>() {
         Some(p) => flatten_physical_plan(Some(p), false),
@@ -1319,11 +1353,98 @@ fn get_flat_plan(stmt_ctx: &mut StatementContext) -> Option<Arc<FlatPhysicalPlan
             .downcast_ref::<Execute>()
             .map(|execute| flatten_execute_plan(execute.plan.as_ref(), false)),
     };
-    let flat = Arc::new(flat?);
-    stmt_ctx.set_flat_plan(Some(
-        Arc::clone(&flat) as Arc<dyn std::any::Any + Send + Sync>
-    ));
-    Some(flat)
+    match flat {
+        Some(flat) => (Some(Arc::new(flat)), true),
+        None => (None, false),
+    }
+}
+
+/// getPlanTree will try to get the select plan tree if the plan is select or the select plan
+/// of delete/update/insert statement.
+///
+/// The caller is the slow log (`LogSlowQuery` through `SetSlowLogItems`), which comes with a
+/// later part of the slow log work (spec D14.2 §5.5, the slow log writer).
+// go: getPlanTree L1 [M-CTX]
+pub fn get_plan_tree(sctx: &mut dyn SessionContext) -> String {
+    let cfg = tidb_base::config::get_global_config();
+    if cfg.instance.record_plan_in_slow_log == 0 {
+        return String::new();
+    }
+    let (plan_tree, _) = get_encoded_plan(sctx, false);
+    if plan_tree.is_empty() {
+        return plan_tree;
+    }
+    format!("{SlowLogPlanPrefix}{plan_tree}{SlowLogPlanSuffix}")
+}
+
+/// getEncodedPlan gets the encoded plan, and generates the hint string if indicated.
+///
+/// The hint string is an error while the plan hints are a boundary (see
+/// [`encoded_plan_of`]).
+// go: getEncodedPlan L1 [M-CTX]
+fn get_encoded_plan(
+    sctx: &mut dyn SessionContext,
+    gen_hint: bool,
+) -> (String, Result<String, Error>) {
+    let (encoded_plan, hint_str, writes) = encoded_plan_of(sctx, gen_hint);
+    writes.apply(sctx.get_session_vars_mut().stmt_ctx_mut());
+    (encoded_plan, hint_str)
+}
+
+/// The statement context writes of `getEncodedPlan` (`SetFlatPlan`, `SetEncodedPlan`),
+/// applied when the statement context is no longer shared.
+#[derive(Default)]
+struct EncodedPlanWrites {
+    flat_plan: Option<Arc<FlatPhysicalPlan>>,
+    encoded_plan: Option<String>,
+}
+
+impl EncodedPlanWrites {
+    // glue: the deferred writes of getEncodedPlan / getFlatPlan
+    fn apply(self, stmt_ctx: &mut StatementContext) {
+        if let Some(flat) = self.flat_plan {
+            stmt_ctx.set_flat_plan(Some(flat as Arc<dyn std::any::Any + Send + Sync>));
+        }
+        if let Some(encoded_plan) = self.encoded_plan {
+            stmt_ctx.set_encoded_plan(encoded_plan);
+        }
+    }
+}
+
+/// The body of `getEncodedPlan` with its statement context writes returned: the statements
+/// summary calls it while the summary entry reads the (shared) statement context.
+// go-part: getEncodedPlan (the SetFlatPlan / SetEncodedPlan writes are returned)
+fn encoded_plan_of(
+    sctx: &mut dyn SessionContext,
+    gen_hint: bool,
+) -> (String, Result<String, Error>, EncodedPlanWrites) {
+    let mut writes = EncodedPlanWrites::default();
+    let stmt_ctx = sctx.get_session_vars().stmt_ctx();
+    let mut encoded_plan = stmt_ctx.get_encoded_plan().to_owned();
+    let (hint, hint_set) = stmt_ctx.get_plan_hint();
+    let hint_str = hint.to_owned();
+    if !encoded_plan.is_empty() && (!gen_hint || hint_set) {
+        return (encoded_plan, Ok(hint_str), writes);
+    }
+    let (flat, is_new) = flat_plan_of(stmt_ctx);
+    if is_new {
+        writes.flat_plan = flat.as_ref().map(Arc::clone);
+    }
+    if encoded_plan.is_empty() {
+        let parts = sctx.get_plan_ctx();
+        let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+        encoded_plan = encode_flat_plan(&ctx, flat.as_deref());
+        writes.encoded_plan = Some(encoded_plan.clone());
+    }
+    let mut hint_str = Ok(hint_str);
+    if gen_hint {
+        // glue: blocked-by:D13.3 (the plan hints of a plan: GenHintsFromFlatPlan and RestoreOptimizerHints are not ported; the statements summary's PLAN_HINT column is a boundary)
+        hint_str = Err(blocked(
+            "D13.3",
+            "the plan hints of the statements summary (GenHintsFromFlatPlan and RestoreOptimizerHints are not ported)",
+        ));
+    }
+    (encoded_plan, hint_str, writes)
 }
 
 /// GetPlanDigest will try to get the select plan tree if the plan is select or the select
@@ -1353,17 +1474,52 @@ pub fn get_plan_digest(sctx: &mut dyn SessionContext) -> (String, Digest) {
     (normalized, plan_digest)
 }
 
-/// The `StmtExecLazyInfo` of a statement (Go passes the `*ExecStmt` itself).
+/// The `StmtExecLazyInfo` of a statement (Go passes the `*ExecStmt` itself). The session is
+/// borrowed mutably for the planning context of the plan encoding (M-CTX); the statement
+/// context writes of the encoding are kept in `writes` and applied after the summary
+/// (`summary_stmt`), when the statement context is no longer shared with the summary entry.
 struct SummaryLazyInfo<'a> {
     stmt: &'a ExecStmt,
-    sctx: &'a dyn SessionContext,
+    sctx: std::cell::RefCell<&'a mut dyn SessionContext>,
+    writes: std::cell::RefCell<EncodedPlanWrites>,
 }
 
 impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
     /// GetOriginalSQL implements StmtExecLazyInfo interface.
     // glue: dispatch to ExecStmt::get_original_sql (Go's interface method is that method)
     fn get_original_sql(&self) -> Result<String, Error> {
-        self.stmt.get_original_sql(self.sctx)
+        let sctx = self.sctx.borrow();
+        self.stmt.get_original_sql(&**sctx)
+    }
+
+    /// GetEncodedPlan implements StmtExecLazyInfo interface.
+    ///
+    /// A panic of the encoding is recovered and logged as Go's `defer recover()` does; the
+    /// third result is its message (Go's `e`).
+    // go: ExecStmt.GetEncodedPlan L1 [M-CTX, M-PANIC]
+    fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>) {
+        let mut sctx = self.sctx.borrow_mut();
+        let gen_hint = !sctx.get_session_vars().in_restricted_sql;
+        let res =
+            tidb_base::panic_guard::catch_unwind_capture(std::panic::AssertUnwindSafe(|| {
+                encoded_plan_of(&mut **sctx, gen_hint)
+            }));
+        match res {
+            Ok((p, h, writes)) => {
+                *self.writes.borrow_mut() = writes;
+                (p, h, None)
+            }
+            Err((payload, bt)) => {
+                let stack = bt.unwrap_or_default();
+                tidb_base::log_warn!(
+                    "fail to generate plan info",
+                    "backtrace" => stack.as_str(),
+                    "error" => tidb_base::panic_guard::panic_payload_log_value(payload.as_ref())
+                );
+                let e = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
+                (String::new(), Ok(String::new()), Some(e))
+            }
+        }
     }
 
     /// GetPlanDigest implements StmtExecLazyInfo interface: the digest the point get skipped
@@ -1371,7 +1527,8 @@ impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
     /// statement context keeps the digest once computed).
     // go: ExecStmt.GetPlanDigest L2 (reads the digest kept in the statement context, computed by the caller)
     fn get_plan_digest(&self) -> String {
-        let (_, d) = self.sctx.get_session_vars().stmt_ctx().get_plan_digest();
+        let sctx = self.sctx.borrow();
+        let (_, d) = sctx.get_session_vars().stmt_ctx().get_plan_digest();
         d.map(|d| d.string().to_owned()).unwrap_or_default()
     }
 }

@@ -23,7 +23,7 @@
 #![allow(non_upper_case_globals)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
@@ -33,6 +33,8 @@ use tidb_execdetails::execdetails::{CopTasksSummary, ExecDetails};
 use tidb_sessionctx::kvcache::{Key, SimpleLRUCache, new_simple_lru_cache};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::hook_state::stmt_summary as opts;
+
+use crate::plancodec::codec::PlanDiscardedEncoded;
 
 /// StmtDigestKey defines key for stmtSummaryByDigestMap.summaryMap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,6 +146,8 @@ pub(crate) struct ElementInner {
     pub(crate) charset: String,
     pub(crate) collation: String,
     pub(crate) prev_sql: String,
+    /// The encoded plan (`plancodec.Compress` of the flat plan), decoded by the reader.
+    pub(crate) sample_plan: String,
     pub(crate) index_names: Vec<String>,
     pub(crate) exec_count: i64,
     pub(crate) sum_errors: i64,
@@ -292,10 +296,18 @@ pub trait StmtExecLazyInfo {
     /// `GetOriginalSQL`. An error is a boundary of the caller (the redacted text).
     // glue: interface method of StmtExecLazyInfo
     fn get_original_sql(&self) -> Result<String, Error>;
+    /// `GetEncodedPlan`: the encoded plan, the plan hint and the recovered panic (Go's
+    /// `e any`, here its message). The plan hint is an error while its generation is a
+    /// boundary (its column `PLAN_HINT` is a boundary of the reader, spec §3.4).
+    // glue: interface method of StmtExecLazyInfo
+    fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>);
     /// `GetPlanDigest`.
     // glue: interface method of StmtExecLazyInfo
     fn get_plan_digest(&self) -> String;
 }
+
+/// MaxEncodedPlanSizeInBytes is the upper limit of the size of the plan and the binary plan in the stmt summary.
+pub static MaxEncodedPlanSizeInBytes: AtomicUsize = AtomicUsize::new(1024 * 1024);
 
 /// newStmtSummaryByDigestMap creates an empty stmtSummaryByDigestMap.
 // go: newStmtSummaryByDigestMap L2 (the options are the hook_state atomics, initialized to the same compiled defaults)
@@ -538,11 +550,11 @@ impl StmtSummaryByDigest {
             if is_element_new {
                 // If the element is new created, `ssElement.add(sei)` should be done inside
                 // the lock of `ssbd`.
-                let e = Arc::new(new_stmt_summary_by_digest_element(
-                    sei,
-                    begin_time,
-                    interval_seconds,
-                ));
+                let Some(e) = new_stmt_summary_by_digest_element(sei, begin_time, interval_seconds)
+                else {
+                    return;
+                };
+                let e = Arc::new(e);
                 inner.history.push_back(Arc::clone(&e));
                 ss_element = Some(e);
             }
@@ -589,19 +601,26 @@ impl StmtSummaryByDigest {
     }
 }
 
-/// newStmtSummaryByDigestElement. The sampled plan, binary plan and plan hint
-/// (`GetEncodedPlan`, `GetBinaryPlan`) are not kept: the plan encoding is the slow log part
-/// of this block (#855); their columns are boundary errors (spec §3.4).
-// go: newStmtSummaryByDigestElement L2 (no encoded plan / binary plan / plan hint: plancodec encoding, D14.2 slow log part)
+/// newStmtSummaryByDigestElement. `None` is Go's nil (the plan encoding panicked). The binary
+/// plan (`GetBinaryPlan`) and the plan hint are not kept: their columns `BINARY_PLAN` and
+/// `PLAN_HINT` are boundary errors of the reader (spec §3.4) until the binary plan and the
+/// plan hints are ported.
+// go: newStmtSummaryByDigestElement L2 (no binary plan / plan hint: their columns are reader boundaries)
 fn new_stmt_summary_by_digest_element(
     sei: &StmtExecInfo<'_>,
     begin_time: i64,
     interval_seconds: i64,
-) -> StmtSummaryByDigestElement {
+) -> Option<StmtSummaryByDigestElement> {
     // sampleSQL / authUsers(sampleUser) / samplePlan / prevSQL / indexNames store the values
     // shown at the first time, because it compacts performance to update every time.
-    // samplePlan, planHint, e := sei.LazyInfo.GetEncodedPlan(); the size limits of the plan
-    // and the binary plan (`MaxEncodedPlanSizeInBytes`): not kept, see above.
+    let (mut sample_plan, _plan_hint, e) = sei.lazy_info.get_encoded_plan();
+    if e.is_some() {
+        return None;
+    }
+    if sample_plan.len() > MaxEncodedPlanSizeInBytes.load(Ordering::Relaxed) {
+        sample_plan = PlanDiscardedEncoded.to_owned();
+    }
+    // binPlan := sei.LazyInfo.GetBinaryPlan(): not kept, see above.
     let (sample_sql, sample_sql_err) = match sei.lazy_info.get_original_sql() {
         Ok(s) => (format_sql(s.as_bytes()), None),
         Err(e) => (Vec::new(), Some(e)),
@@ -615,6 +634,8 @@ fn new_stmt_summary_by_digest_element(
             collation: sei.collation.clone(),
             // PrevSQL is already truncated to cfg.Log.QueryLogMaxLen.
             prev_sql: sei.prev_sql.clone(),
+            // samplePlan needs to be decoded so it can't be truncated.
+            sample_plan,
             index_names: sei.stmt_ctx.index_names(),
             min_latency: sei.total_latency,
             first_seen: sei.start_time.clone(),
@@ -631,7 +652,7 @@ fn new_stmt_summary_by_digest_element(
         }),
     };
     ss_element.add(sei, interval_seconds);
-    ss_element
+    Some(ss_element)
 }
 
 impl StmtSummaryByDigestElement {
