@@ -1387,6 +1387,7 @@ impl ExecStmt {
         let sl_ctx = slow_log_ctx(self, sctx);
         let stmt_exec_details = sl_ctx.stmt_exec_details.unwrap_or_default();
         let tikv_exec_details = sl_ctx.kv_exec_details.unwrap_or_default();
+        let cpu_usages = sess_vars.sql_cpu_usages.get_cpu_usages();
         let schema_name = sess_vars.current_db.to_lowercase();
         let parse_latency = sess_vars.duration_parse;
         let compile_latency = sess_vars.duration_compile;
@@ -1425,6 +1426,7 @@ impl ExecStmt {
             stmt_exec_details,
             result_rows,
             tikv_exec_details,
+            cpu_usages,
             prepared: self.is_prepared_stmt,
             resource_group_name: stmt_ctx.resource_group_name.clone(),
             plan_cache_unqualified: stmt_ctx.plan_cache_tracker.plan_cache_unqualified(),

@@ -300,8 +300,19 @@ impl Transaction for TikvTxn {
             }
             o::TaskID => snap.set_task_id(assert_type::<u64>(&val, "TaskID")),
             o::CollectRuntimeStats => {
-                let stats = assert_type::<Option<()>>(&val, "CollectRuntimeStats");
-                snap.set_runtime_stats(stats.is_some());
+                if let Some(stats) =
+                    val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
+                {
+                    snap.set_runtime_stats(Some(Arc::clone(stats)));
+                } else if let Some(stats) = val
+                    .downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
+                {
+                    snap.set_runtime_stats(stats.clone());
+                } else {
+                    panic!(
+                        "CollectRuntimeStats: unexpected option value type (expected Arc<SnapshotRuntimeStats> or Option<Arc<SnapshotRuntimeStats>>)"
+                    );
+                }
             }
             o::SampleStep => snap.set_sample_step(assert_type::<u32>(&val, "SampleStep")),
             o::GuaranteeLinearizability => {

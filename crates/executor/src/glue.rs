@@ -295,31 +295,4 @@ pub trait PointGetExecutor {
     fn release_stmt_state(&mut self);
 }
 
-/// client-go `txnsnapshot.SnapshotRuntimeStats`: the RPC counts, backoffs and TiKV time
-/// details of a snapshot's reads. client-rust collects none (D07.1 spec, deviation 2), so the
-/// stand-in is always empty: Go's methods on an empty value.
-#[derive(Clone, Debug, Default)]
-pub struct SnapshotRuntimeStats {}
-
-impl SnapshotRuntimeStats {
-    /// `String()` of empty stats.
-    // glue: client-go SnapshotRuntimeStats.String
-    pub fn string(&self) -> String {
-        String::new()
-    }
-    /// `Merge`: nothing to merge.
-    // glue: client-go SnapshotRuntimeStats.Merge
-    pub fn merge(&mut self, other: &SnapshotRuntimeStats) {
-        let _ = other;
-    }
-    /// `GetCmdRPCCount(tikvrpc.CmdGet)`: no RPC counted.
-    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount
-    pub fn get_cmd_rpc_count_get(&self) -> i64 {
-        0
-    }
-    /// `GetCmdRPCCount(tikvrpc.CmdBatchGet)`: no RPC counted.
-    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount
-    pub fn get_cmd_rpc_count_batch_get(&self) -> i64 {
-        0
-    }
-}
+pub use tidb_execdetails::clientgo::SnapshotRuntimeStats;

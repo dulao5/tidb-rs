@@ -418,9 +418,9 @@ fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
             "D15.1",
             "the statements summary memory and disk usage (no session memory tracker)",
         ),
-        AvgTidbCPUTimeStr | AvgTikvCPUTimeStr => (
+        AvgTidbCPUTimeStr => (
             "D14.2",
-            "the statements summary CPU time (the Top SQL CPU usage is not collected)",
+            "the statements summary TiDB CPU time (the Top SQL CPU usage is not collected)",
         ),
         AvgRequestUnitReadStr
         | MaxRequestUnitReadStr
@@ -628,6 +628,7 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
                 e.commit_count,
             )))
         },
+        AvgTikvCPUTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_tikv_cpu, e.exec_count))),
         MaxResultRowsStr => |_, _, e, _| Ok(GoValue::Int64(e.max_result_rows)),
         MinResultRowsStr => |_, _, e, _| Ok(GoValue::Int64(e.min_result_rows)),
         AvgResultRowsStr => {

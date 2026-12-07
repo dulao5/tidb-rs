@@ -26,8 +26,8 @@ use tidb_kv::kv::{
     Snapshot, SnapshotInterceptor, Storage, TxnOption, ValueEntry,
 };
 use tidb_kv::option::{
-    ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel, NotFillCache, Priority,
-    RequestSourceInternal, RequestSourceType, ResourceGroupName, ResourceGroupTag,
+    CollectRuntimeStats, ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel, NotFillCache,
+    Priority, RequestSourceInternal, RequestSourceType, ResourceGroupName, ResourceGroupTag,
     ResourceGroupTagger, SampleStep, ScanBatchSize, SnapInterceptor, TaskID, TiKVClientReadTimeout,
 };
 use tidb_kv::version::new_version;
@@ -187,6 +187,7 @@ struct MockState {
     recorded: Mutex<Vec<RecordedContext>>,
     scan_delays: Mutex<VecDeque<Duration>>,
     get_delays: Mutex<VecDeque<Duration>>,
+    next_exec_details_v2: Mutex<VecDeque<kvrpcpb::ExecDetailsV2>>,
     scan_errors: Mutex<VecDeque<kvrpcpb::KeyError>>,
     scan_calls: AtomicU64,
     tso_calls: AtomicU64,
@@ -526,8 +527,10 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
                 tokio::time::sleep(d).await;
             }
             let val = state.data.lock().get(&req.key).cloned().unwrap_or_default();
+            let exec_details_v2 = state.next_exec_details_v2.lock().pop_front();
             kvrpcpb::GetResponse {
                 value: val,
+                exec_details_v2,
                 ..Default::default()
             }
             .encode_to_vec()
@@ -553,8 +556,10 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
                     })
                 })
                 .collect();
+            let exec_details_v2 = state.next_exec_details_v2.lock().pop_front();
             kvrpcpb::BatchGetResponse {
                 pairs,
+                exec_details_v2,
                 ..Default::default()
             }
             .encode_to_vec()
@@ -1596,4 +1601,111 @@ async fn resource_group_tagger_wire_bytes_on_get_batch_get_and_scan() {
     assert_eq!(rec[0].resource_group_tag, expected_row_tag);
     assert_eq!(rec[1].method, "batch_get");
     assert_eq!(rec[1].resource_group_tag, expected_idx_tag);
+}
+
+#[tokio::test]
+async fn snapshot_collect_runtime_stats_captures_get_and_batch_get_time_detail() {
+    use tidb_execdetails::clientgo::{SnapshotRuntimeStats, TimeDetail};
+
+    let cluster = MockCluster::start(&[]).await;
+    cluster.set_kv(b"k0", b"v0");
+    cluster.set_kv(b"k1", b"v1");
+    cluster.set_kv(b"k2", b"v2");
+    cluster.set_kv(b"k3", b"v3");
+    cluster.set_kv(b"k4", b"v4");
+
+    let make_details = |proc_ns: u64, wait_ns: u64| kvrpcpb::ExecDetailsV2 {
+        time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+            wait_wall_time_ns: wait_ns,
+            process_wall_time_ns: proc_ns,
+            process_suspend_wall_time_ns: 10,
+            kv_read_wall_time_ns: proc_ns,
+            total_rpc_wall_time_ns: proc_ns + wait_ns,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let ctx = Context::background();
+    let k0 = Key(b"k0".to_vec());
+    let k1 = Key(b"k1".to_vec());
+    let k2 = Key(b"k2".to_vec());
+    let k3 = Key(b"k3".to_vec());
+    let k4 = Key(b"k4".to_vec());
+    let snap_a = cluster.store.get_snapshot(new_version(100));
+    let snap_b = cluster.store.get_snapshot(new_version(100));
+    let stats_a = Arc::new(SnapshotRuntimeStats::new());
+    let stats_b = Arc::new(SnapshotRuntimeStats::new());
+
+    // 1. Opt-in: before CollectRuntimeStats is attached, Get does not record into any stats.
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(9_999, 1_111));
+    assert_eq!(snap_a.get(&ctx, &k0, &[]).await.unwrap().value, b"v0");
+    assert_eq!(stats_a.get_time_detail(), TimeDetail::default());
+
+    // 2. Attach stats_a to snap_a and stats_b to snap_b: Get and BatchGet record only into
+    //    their own snapshot's SnapshotRuntimeStats.
+    snap_a.set_option(CollectRuntimeStats, Box::new(Some(Arc::clone(&stats_a))));
+    snap_b.set_option(CollectRuntimeStats, Box::new(Some(Arc::clone(&stats_b))));
+
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(1_500, 200));
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(2_500, 300));
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(700, 100));
+
+    assert_eq!(snap_a.get(&ctx, &k1, &[]).await.unwrap().value, b"v1");
+    let bg = snap_a
+        .batch_get(&ctx, &[k2.clone(), k3.clone()], &[])
+        .await
+        .unwrap();
+    assert_eq!(bg.len(), 2);
+    assert_eq!(snap_b.get(&ctx, &k2, &[]).await.unwrap().value, b"v2");
+
+    assert_eq!(
+        stats_a.get_time_detail(),
+        TimeDetail {
+            process_time: 4_000,
+            suspend_time: 20,
+            wait_time: 500,
+            kv_read_wall_time: 4_000,
+            total_rpc_wall_time: 4_500,
+        }
+    );
+    assert_eq!(
+        stats_b.get_time_detail(),
+        TimeDetail {
+            process_time: 700,
+            suspend_time: 10,
+            wait_time: 100,
+            kv_read_wall_time: 700,
+            total_rpc_wall_time: 800,
+        }
+    );
+
+    // 3. Clearing CollectRuntimeStats with None stops recording into stats_a.
+    snap_a.set_option(
+        CollectRuntimeStats,
+        Box::new(None::<Arc<SnapshotRuntimeStats>>),
+    );
+    cluster
+        .state
+        .next_exec_details_v2
+        .lock()
+        .push_back(make_details(8_000, 400));
+    assert_eq!(snap_a.get(&ctx, &k4, &[]).await.unwrap().value, b"v4");
+    assert_eq!(stats_a.get_time_detail().process_time, 4_000);
 }

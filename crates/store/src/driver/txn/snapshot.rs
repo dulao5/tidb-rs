@@ -248,8 +248,19 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             kv_snapshot.set_task_id(assert_type::<u64>(val, "TaskID"));
         }
         o::CollectRuntimeStats => {
-            let stats = assert_type::<Option<()>>(val, "CollectRuntimeStats");
-            kv_snapshot.set_runtime_stats(stats.is_some());
+            if let Some(stats) =
+                val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
+            {
+                kv_snapshot.set_runtime_stats(Some(Arc::clone(stats)));
+            } else if let Some(stats) =
+                val.downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
+            {
+                kv_snapshot.set_runtime_stats(stats.clone());
+            } else {
+                panic!(
+                    "CollectRuntimeStats: unexpected option value type (expected Arc<SnapshotRuntimeStats> or Option<Arc<SnapshotRuntimeStats>>)"
+                );
+            }
         }
         o::IsStalenessReadOnly => {
             kv_snapshot.set_is_staleness_read_only(assert_type::<bool>(val, "IsStalenessReadOnly"));
@@ -322,8 +333,8 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
 
 impl Snapshot for TikvSnapshot {
     /// The option values are the Rust types of Go's: `kv.IsoLevel`, `isize` for Go's `int`,
-    /// `bool`, `u64`, `kv.ReplicaReadType`, `u32`, `Option<()>` for the runtime stats (client-
-    /// rust has no `SnapshotRuntimeStats`; `None` is Go's nil), `Vec<metapb::StoreLabel>`,
+    /// `bool`, `u64`, `kv.ReplicaReadType`, `u32`, `Arc<SnapshotRuntimeStats>` /
+    /// `Option<Arc<SnapshotRuntimeStats>>` (`None` is Go's nil), `Vec<metapb::StoreLabel>`,
     /// `Vec<u8>`, `Arc<ResourceGroupTagBuilder>` / `Option<Arc<ResourceGroupTagBuilder>>`,
     /// `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The RPC interceptor has no Rust
     /// type yet, and snapshot `ReplicaReadAdjuster` wiring awaits `D10.5` PointGet/BatchGet

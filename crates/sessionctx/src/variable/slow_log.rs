@@ -366,7 +366,7 @@ pub const SlowLogUseDBLine: &str = "use";
 /// The fields a record may list in its `Blocked_fields` line, in the order Go writes them
 /// (`SlowLogFormat`; `Query` is the SQL text, `use` the `use <db>;` line).
 // glue: the Blocked_fields line (D14.2 spec §5.4)
-const BLOCKABLE_FIELDS: [&str; 12] = [
+const BLOCKABLE_FIELDS: [&str; 11] = [
     SlowLogKeyspaceID,
     SlowLogMemMax,
     SlowLogDiskMax,
@@ -375,7 +375,6 @@ const BLOCKABLE_FIELDS: [&str; 12] = [
     SlowLogWRU,
     SlowLogWaitRUDuration,
     SlowLogTidbCPUUsageDuration,
-    SlowLogTikvCPUUsageDuration,
     SlowLogPrevStmt,
     SlowLogUseDBLine,
     SlowLogQuerySQLStr,
@@ -972,7 +971,7 @@ impl SessionVars {
                 &cpu(log_items.cpu_usages.tidb_cpu_time),
             );
         }
-        if !log_items.cpu_usages.tikv_cpu_time.is_zero() && !blocked(SlowLogTikvCPUUsageDuration) {
+        if !log_items.cpu_usages.tikv_cpu_time.is_zero() {
             write_slow_log_item(
                 &mut buf,
                 SlowLogTikvCPUUsageDuration,

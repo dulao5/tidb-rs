@@ -164,11 +164,11 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 列 | 块 | 原因 |
 |---|---|---|
 | `AVG_MEM`、`MAX_MEM`、`AVG_DISK`、`MAX_DISK` | D15.1（内存跟踪） | 没有会话内存跟踪器 |
-| `AVG_TIDB_CPU_TIME`、`AVG_TIKV_CPU_TIME` | D14.2（Top SQL） | 不采集 CPU 时间 |
+| `AVG_TIDB_CPU_TIME` | D14.2（Top SQL） | 不采集 TiDB 侧 CPU 时间（`AVG_TIKV_CPU_TIME` 已接上 `SQLCPUUsages.TikvCPUTime`，覆盖 coprocessor 与 `PointGet`/`BatchPointGet`） |
 | `AVG_REQUEST_UNIT_READ` 等 6 个 RU / 排队列 | N10（资源管控） | 不采集 RU |
 | `PLAN_HINT` | D13.3 | 计划 hint（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）未移植；`PLAN` 由 PE-1（#879）、`BINARY_PLAN` 由 PE-2 接上 |
 
-其余列（含已由 #899 接上的 `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY`，以及随后的 `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME`）按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
+其余列（含已由 #899 接上的 `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY`，随后的 `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME`，以及 `AVG_TIKV_CPU_TIME`）按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
 
 ### 3.5 已知差异
 
@@ -343,7 +343,8 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 46 | `Binary_plan` | 485-487 | 本块：`BinaryPlanStrFromFlatPlan` 等没有移植；槽位已有（`stmtctx.rs:1333-1342`） |
 | 47 | `Resource_group` | 489-491 | 有（`StmtCtx.resource_group_name`） |
 | 48–50 | `Request_unit_read`、`Request_unit_write`、`Time_queued_by_rc` | 492-502，> 0 时 | 边界 N10（资源管控） |
-| 51–52 | `Tidb_cpu_time`、`Tikv_cpu_time` | 503-508，> 0 时；`SQLCPUUsages` | 边界 D14.2（Top SQL，本块后续部分；与 §3.4 相同） |
+| 51 | `Tidb_cpu_time` | 503-505，> 0 时；`SQLCPUUsages` | 边界 D14.2（Top SQL，本块后续部分；与 §3.4 相同） |
+| 52 | `Tikv_cpu_time` | 506-508，> 0 时；`SQLCPUUsages` | 有（coprocessor 经 `select_result`，`PointGet` / `BatchPointGet` 经每快照 `SnapshotRuntimeStats.GetTimeDetail().ProcessTime` 在 `Close` 合并） |
 | 53–54 | `Storage_from_kv`、`Storage_from_mpp` | 509-510 | 有（执行器构建时设置） |
 | 55 | `Session_connect_attrs` | 511-521；JSON | 有（`ConnectionInfo.attributes`）；JSON 编码本块做 |
 | 56 | `Prev_stmt` | 522-524，只在 `COMMIT` 且有 `PrevStmt` 时 | 有（SL-3：`updatePrevStmt`、`SessionVars.prev_stmt`；设计时是桩） |
@@ -416,7 +417,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **snappy 的字节**：比较只看解码结果，但为了让文件逐字节与 Go 一致，PE-1 移植 golang/snappy 的 Go 实现（`encode_other.go`）；它与 Go 在 amd64 / arm64 上使用的汇编实现输出相同（golang/snappy 的说明，未核对），由 golden 记录钉住。golden 记录覆盖各条编码路径：小于 17 字节（不找匹配、只写字面量）、64 KiB 及以上（分块）、不可压缩的数据、长复制（超过 64 字节的匹配）。证明移植与 Go 汇编实现一致的是 govec 在 amd64 和 arm64 两个架构上的 CI 回放（向量来自两个架构上实际运行的 Go），不是本地检查。
 - **tipb 版本**：Rust 用的 tipb 比 Go v8.5.8 的新，`explain.proto` 多了 `subqueries`、`brief_name`、`brief_operator_info` 三个字段（已核对两边的 proto）；PE-2 不设置这三个字段，proto3 的空值不序列化，字节应与 Go 相同，由 govec 记录确认。
 - **全局变量的钩子**：`tidb_generate_binary_plan` 的钩子只写进程级开关 `GenerateBinaryPlan`，已加入启动和每次缓存重建都运行的只读白名单（#880），`Binary_plan` 与 Go 一样按全局值生成。
-- **SL-1 的 `Blocked_fields` 比 §5.3 多列的项**（按"Go 会写或可能写"的规则）：读过存储时列出 `Time_queued_by_rc`（与 `Request_unit_read` 同属 N10）；TiKV 读的 CPU 时间为 0 时列出 `Tikv_cpu_time`（point get 执行器不记录，D07.2）；设置了 keyspace 名时列出 `Keyspace_ID`（D07.1）；二进制计划停在边界时列出 `Binary_plan`。`Mem_max`、`Disk_max`（D15.1）对每条语句都列出（Go 只在大于 0 时写，新栈无法判断）；有当前库时列出 `use <db>;`（D12.12，新栈不知道当前库是否刚改过）。`Tidb_cpu_time` 只在采集到时写（Go 只在 Top SQL 开启时非 0），不列出。
+- **SL-1 的 `Blocked_fields` 比 §5.3 多列的项**（按"Go 会写或可能写"的规则）：读过存储时列出 `Time_queued_by_rc`（与 `Request_unit_read` 同属 N10）；设置了 keyspace 名时列出 `Keyspace_ID`（D07.1）；二进制计划停在边界时列出 `Binary_plan`。`Mem_max`、`Disk_max`（D15.1）对每条语句都列出（Go 只在大于 0 时写，新栈无法判断）；有当前库时列出 `use <db>;`（D12.12，新栈不知道当前库是否刚改过）。`Tidb_cpu_time` 只在采集到时写（Go 只在 Top SQL 开启时非 0），不列出；`Tikv_cpu_time` 已在 coprocessor 与 `PointGet`/`BatchPointGet`（有运行时统计时，按 Go `point_get.go:259` / `batch_point_get.go:181`）全路径采集，不再列入 `Blocked_fields`。
 - **slow log 规则与限流（SL-2，已移植）**：`PrepareSlowLogItemsForRules`、`updateAllRuleFields`、`Match`、`ShouldWriteSlowLog`、各访问器的 `Match`（`adapter_slow_log.go:48-187`、`slow_log.go:665-915`），`golang.org/x/time/rate` v0.15.0 的 `Limiter`（`go-dep`，`tidb-base::rate`）与 zap v1.27.1 的采样核心、`SampleLoggerFactory`（`tidb-log`）都已移植，`LogSlowQuery` 按 Go 的顺序先判规则或阈值、再过限流（`adapter.go:1785-1804`）。SL-1 在执行前的边界（`check_slow_log_boundary`）已删除。与 Go 的差异：
   - **在 tidb-rs 上 `SET` 引用未采集字段的规则被拒绝**（§5.4，维护者已定）：`Parse_time`（D05.3）、`Mem_max` / `Disk_max`（D15.1 的语句内存跟踪缺口）、`KV_total` / `PD_total`（D07.2 的存储客户端缺口）上的规则，在 tidb-rs 上执行的 `SET [GLOBAL|SESSION] tidb_slow_log_rules` 返回 1235 `blocked`，原来的规则不变；Go 接受（`sysvar.go:3677-3698`）。检查放在严格校验 `SysVar::validate` 中（与 ruling R44 同一位置，Go 的 `Validate` 没有这一步）；宽松校验（`ValidateWithRelaxedValidation`，加载集群值的路径）和钩子本身不检查。值解析不了时这里放过，由 `SetSession` / `SetGlobal` 照 Go 报解析错误。`SET SESSION_STATES` 解码会话变量也走严格校验（`session.go:4765-4775` 的 `SetSystemVar`），这样的规则照 Go 记 WARN 后跳过（Go 接受）。govec `sessionvars` 中 Go 接受、tidb-rs 因此拒绝的 9 条记录（amd64、arm64 各 9 条：`set`、`old`、`set_global_hook` 各 3 条，都是严格校验，没有 `relaxed` / `noval` 记录）按条数固定（`EXPECTED_BLOCKED_UNCOLLECTED_RULES`）。`Backoff_total` 不是规则字段（规则用 `Backoff_time`，已采集），不在表中。
   - **由 Go TiDB 设置的全局规则：执行前的边界**：Go 每次重建 sysvar 缓存都对所有变量运行 `SetGlobal`（`pkg/domain/sysvar_cache.go:137-146`）；tidb-rs 只对白名单运行，本部分把 `tidb_slow_log_rules`、`tidb_slow_log_max_per_sec` 加入白名单（`READONLY_MEMORY_GLOBAL_SYSVARS`），使集群的全局规则与限流在 tidb-rs 上生效。集群来的值照 Go 接受：sysvar 缓存重建（宽松校验后 `SetGlobal`）与新会话加载全局变量（`pkg/session/session.go:4168`，宽松校验后 `SetSession`）都不检查、不记 ERROR，规则生效，会话照常加载。生效的规则中有引用未采集字段的（会话规则、本连接的全局规则、集群的全局规则之一），语句在执行之前停在边界 `check_slow_log_rules_boundary`（`adapter_slow_log.rs`，在 `exec` 与点查路径的 `check_plan_replayer_capture` 之后、构建执行器之前）：返回 `blocked`（回退模式交给原型，strict 模式报 1235），不写 slow log。条件取 `LogSlowQuery` 中使用规则的条件里执行前能知道的部分：没有 `WRITE_SLOW_LOG` hint，且 slow log 开着或日志级别是 debug（`adapter.go:1765-1790`）；不满足时规则不会被用到，语句照常执行。不在写 slow log 时（执行之后）报，不会在有副作用之后失败。语句执行期间才设置的规则（另一个会话改了全局值）不在边界内，此时未采集字段的值按 0 匹配，是已知的风险窗口。没有任何生效规则引用未采集字段时，语句不受影响。

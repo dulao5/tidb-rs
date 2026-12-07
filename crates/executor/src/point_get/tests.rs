@@ -41,6 +41,8 @@ pub(crate) struct MemSnapshot {
     pub replica_reads: Mutex<Vec<kvopt::ReplicaReadType>>,
     pub match_labels: Mutex<Vec<Vec<tikv_client::proto::metapb::StoreLabel>>>,
     pub read_timeouts: Mutex<Vec<u64>>,
+    pub runtime_stats: Mutex<Option<Arc<SnapshotRuntimeStats>>>,
+    pub process_time_ns: std::sync::atomic::AtomicI64,
 }
 
 impl Getter for MemSnapshot {
@@ -51,6 +53,17 @@ impl Getter for MemSnapshot {
         _: &'a [GetOption],
     ) -> KvFuture<'a, ValueEntry> {
         self.gets.lock().push(k.0.clone());
+        let proc_ns = self
+            .process_time_ns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if proc_ns > 0
+            && let Some(stats) = self.runtime_stats.lock().as_ref()
+        {
+            stats.record_time_detail(tidb_execdetails::clientgo::TimeDetail {
+                process_time: proc_ns,
+                ..Default::default()
+            });
+        }
         let v = self.data.get(&k.0).cloned();
         Box::pin(async move {
             match v {
@@ -104,6 +117,12 @@ impl Snapshot for MemSnapshot {
             && let Some(&ms) = val.downcast_ref::<u64>()
         {
             self.read_timeouts.lock().push(ms);
+        } else if opt == kvopt::CollectRuntimeStats {
+            if let Some(stats) = val.downcast_ref::<Option<Arc<SnapshotRuntimeStats>>>() {
+                *self.runtime_stats.lock() = stats.clone();
+            } else if let Some(stats) = val.downcast_ref::<Arc<SnapshotRuntimeStats>>() {
+                *self.runtime_stats.lock() = Some(Arc::clone(stats));
+            }
         }
     }
 }
@@ -454,7 +473,7 @@ fn runtime_stats_with_snapshot() {
     assert_eq!(a.string(), "");
     assert_eq!(a.tp(), TpRuntimeStatsWithSnapshot);
     let b = RuntimeStatsWithSnapshot {
-        snapshot_runtime_stats: Some(SnapshotRuntimeStats::default()),
+        snapshot_runtime_stats: Some(Arc::new(SnapshotRuntimeStats::new())),
     };
     a.merge(&b);
     assert!(a.snapshot_runtime_stats.is_some());
@@ -585,5 +604,70 @@ async fn closest_adaptive_falls_back_to_leader_and_reinit_refreshes_replica_read
     assert_eq!(
         snap.replica_reads.lock().last().copied(),
         Some(kvopt::ReplicaReadLeader)
+    );
+}
+
+#[tokio::test]
+async fn close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tidb_execdetails::execdetails::RuntimeStatsColl;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+
+    let tbl = table();
+    let mut snap_val = snapshot_with_row(100, 5, "x");
+    snap_val.data.extend(snapshot_with_row(100, 9, "y").data);
+    snap_val.process_time_ns.store(2_500_000, Ordering::Relaxed);
+    let snap = Arc::new(snap_val);
+
+    // 1. Without RuntimeStatsColl (e.runtime_stats() == None): CollectRuntimeStats is not set
+    //    and SQLCPUUsages stays 0 (matches Go point_get.go:259-269).
+    let mut s_off = MockSession::new(u64::MAX);
+    s_off.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
+    let mut e_off = build(&mut s_off, plan(&tbl, &[0, 1], 5)).await.unwrap();
+    assert_eq!(ints(&rows(e_off.as_mut(), &s_off).await[0]), ["5", "x"]);
+    assert_eq!(
+        s_off.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::ZERO
+    );
+    assert!(snap.runtime_stats.lock().is_none());
+
+    // 2. With RuntimeStatsColl enabled: two PointGetExecutors in the same statement each
+    //    collect ONLY their own snapshot's process_time and sum cleanly without double counting.
+    let mut s = MockSession::new(u64::MAX);
+    let mut sc = new_stmt_ctx();
+    sc.runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+    s.vars.set_stmt_ctx(Arc::new(sc));
+    s.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
+
+    let mut e1 = build(&mut s, plan(&tbl, &[0, 1], 5)).await.unwrap();
+    assert!(snap.runtime_stats.lock().is_some());
+    assert_eq!(ints(&rows(e1.as_mut(), &s).await[0]), ["5", "x"]);
+    // Close clears CollectRuntimeStats on the snapshot.
+    assert!(snap.runtime_stats.lock().is_none());
+    assert_eq!(
+        s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::from_nanos(2_500_000)
+    );
+
+    snap.process_time_ns.store(4_000_000, Ordering::Relaxed);
+    let mut e2 = build(&mut s, plan(&tbl, &[0, 1], 9)).await.unwrap();
+    assert_eq!(ints(&rows(e2.as_mut(), &s).await[0]), ["9", "y"]);
+    assert_eq!(
+        s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::from_nanos(6_500_000)
+    );
+
+    // 3. Cached reuse via Init(): allocates fresh SnapshotRuntimeStats for the next execution
+    //    instead of replaying e1's old process_time.
+    s.vars.sql_cpu_usages.reset_cpu_times();
+    snap.process_time_ns.store(1_200_000, Ordering::Relaxed);
+    let p2: crate::glue::Plan = Arc::new(plan(&tbl, &[0, 1], 9));
+    e1.as_point_get().unwrap().init(&mut s, &p2).unwrap();
+    assert!(snap.runtime_stats.lock().is_some());
+    assert_eq!(ints(&rows(e1.as_mut(), &s).await[0]), ["9", "y"]);
+    assert_eq!(
+        s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::from_nanos(1_200_000)
     );
 }

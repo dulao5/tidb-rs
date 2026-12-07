@@ -3861,7 +3861,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -4824,7 +4824,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/dulao5/client-rust.git?rev=9bc34e7dcffc2db5601fd449e0fe3be74452f92b#9bc34e7dcffc2db5601fd449e0fe3be74452f92b"
+source = "git+https://github.com/dulao5/client-rust.git?rev=c6d42328caafb4d9bf2cfc260867fef2c02b48ab#c6d42328caafb4d9bf2cfc260867fef2c02b48ab"
 dependencies = [
  "async-recursion",
  "async-trait",

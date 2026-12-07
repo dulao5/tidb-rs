@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_execdetails::clientgo::{AtomicExecDetails, SnapshotRuntimeStats, TimeDetail};
 
 use tidb_base::Error;
 use tidb_kv::context::RequestSource;
@@ -602,7 +602,7 @@ struct SnapshotOptions {
     replica_read_type: StoreReplicaReadType,
     sample_step: u32,
     task_id: u64,
-    collect_runtime_stats: bool,
+    runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
     is_staleness: bool,
     match_store_labels: Vec<metapb::StoreLabel>,
     resource_group_tag: Vec<u8>,
@@ -629,7 +629,7 @@ impl Default for SnapshotOptions {
             replica_read_type: StoreReplicaReadType::Leader,
             sample_step: 0,
             task_id: 0,
-            collect_runtime_stats: false,
+            runtime_stats: None,
             is_staleness: false,
             match_store_labels: Vec::new(),
             resource_group_tag: Vec::new(),
@@ -644,6 +644,51 @@ impl Default for SnapshotOptions {
             // kv.DefaultVars
             vars: Variables::default(),
             generation: 0,
+        }
+    }
+}
+
+/// RAII drop guard that flushes a single call's `client-rust` [`tikv_client::SnapshotRuntimeStats`]
+/// `TimeDetail` into the snapshot's [`SnapshotRuntimeStats`] on completion, error, or cancellation.
+// glue: bridge client-rust per-snapshot SnapshotRuntimeStats into tidb-execdetails SnapshotRuntimeStats
+struct SnapshotTimeDetailGuard {
+    local: Arc<tikv_client::SnapshotRuntimeStats>,
+    dst: Arc<SnapshotRuntimeStats>,
+}
+
+impl Drop for SnapshotTimeDetailGuard {
+    fn drop(&mut self) {
+        let td = self.local.time_detail();
+        self.dst.record_time_detail(TimeDetail {
+            process_time: td.process_time,
+            suspend_time: td.suspend_time,
+            wait_time: td.wait_time,
+            kv_read_wall_time: td.kv_read_wall_time,
+            total_rpc_wall_time: td.total_rpc_wall_time,
+        });
+    }
+}
+
+/// Attaches a fresh per-call `client-rust` [`tikv_client::SnapshotRuntimeStats`] to `snap` when
+/// `dst` is `Some` (and clears it when `None`), returning a guard that flushes accumulated
+/// `TimeDetail` into `dst` on drop.
+// glue: opt-in per-snapshot SnapshotRuntimeStats bridge
+fn attach_snapshot_runtime_stats(
+    snap: &mut tikv_client::Snapshot,
+    dst: Option<&Arc<SnapshotRuntimeStats>>,
+) -> Option<SnapshotTimeDetailGuard> {
+    match dst {
+        Some(dst) => {
+            let local = Arc::new(tikv_client::SnapshotRuntimeStats::new());
+            snap.set_runtime_stats(Some(Arc::clone(&local)));
+            Some(SnapshotTimeDetailGuard {
+                local,
+                dst: Arc::clone(dst),
+            })
+        }
+        None => {
+            snap.set_runtime_stats(None);
+            None
         }
     }
 }
@@ -882,7 +927,7 @@ impl KVSnapshot {
     ) -> Result<ValueEntry, TiKVError> {
         let return_commit_ts = options.contains(&GetOption::ReturnCommitTS);
         self.check_supported()?;
-        let (version, read_timeout, kill_cancel, killed, exec_details) = {
+        let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
             (
                 o.version,
@@ -897,6 +942,7 @@ impl KVSnapshot {
                 ctx.exec_details()
                     .cloned()
                     .or_else(|| o.vars.exec_details.clone()),
+                o.runtime_stats.clone(),
             )
         };
         let value = run_with_cancel_and_timeout(
@@ -906,7 +952,9 @@ impl KVSnapshot {
             exec_details.as_ref(),
             async {
                 let mut inner = self.inner.lock().await;
-                self.client_snapshot(&mut inner, k).get(k.to_vec()).await
+                let snap = self.client_snapshot(&mut inner, k);
+                let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
+                snap.get(k.to_vec()).await
             },
         )
         .await?;
@@ -933,7 +981,7 @@ impl KVSnapshot {
             return Ok(m);
         }
         self.check_supported()?;
-        let (version, read_timeout, kill_cancel, killed, exec_details) = {
+        let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
             (
                 o.version,
@@ -948,6 +996,7 @@ impl KVSnapshot {
                 ctx.exec_details()
                     .cloned()
                     .or_else(|| o.vars.exec_details.clone()),
+                o.runtime_stats.clone(),
             )
         };
         let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
@@ -958,9 +1007,9 @@ impl KVSnapshot {
             async {
                 let first_key = keys.first().map_or(&[][..], Vec::as_slice);
                 let mut inner = self.inner.lock().await;
-                self.client_snapshot(&mut inner, first_key)
-                    .batch_get(keys.to_vec())
-                    .await
+                let snap = self.client_snapshot(&mut inner, first_key);
+                let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
+                snap.batch_get(keys.to_vec()).await
             },
         )
         .await?
@@ -1119,11 +1168,11 @@ impl KVSnapshot {
         self.invalidate();
     }
 
-    /// `SetRuntimeStats`: whether stats are collected (client-rust has no
-    /// `SnapshotRuntimeStats`).
+    /// `SetRuntimeStats`: attaches or clears the per-snapshot [`SnapshotRuntimeStats`] sink
+    /// (`client-go` `KVSnapshot.SetRuntimeStats`).
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetRuntimeStats
-    pub fn set_runtime_stats(&self, collect: bool) {
-        self.opts.lock().collect_runtime_stats = collect;
+    pub fn set_runtime_stats(&self, stats: Option<Arc<SnapshotRuntimeStats>>) {
+        self.opts.lock().runtime_stats = stats;
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetIsStalenessReadOnly

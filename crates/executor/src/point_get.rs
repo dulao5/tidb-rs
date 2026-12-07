@@ -189,12 +189,11 @@ impl ExecutorBuilder {
             }
         }
         if e.runtime_stats().is_some() {
-            // `SnapshotRuntimeStats` (client-go): client-rust collects none, the stand-in
-            // stays empty (glue::SnapshotRuntimeStats).
+            let snap_stats = Arc::new(SnapshotRuntimeStats::new());
             e.stats = Some(RuntimeStatsWithSnapshot {
-                snapshot_runtime_stats: Some(SnapshotRuntimeStats::default()),
+                snapshot_runtime_stats: Some(Arc::clone(&snap_stats)),
             });
-            snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(Some(())));
+            snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(Some(snap_stats)));
         }
         e.snapshot = Some(snapshot);
 
@@ -237,6 +236,8 @@ pub(crate) struct SessionState {
     pub(crate) connection_id: u64,
     /// `sctx.GetSessionVars().EnableRedactLog` (the inconsistency report).
     pub(crate) enable_redact_log: String,
+    /// `sctx.GetSessionVars().SQLCPUUsages`: `Close` merges snapshot TiKV `ProcessTime` here.
+    pub(crate) sql_cpu_usages: Arc<tidb_execdetails::ppcpuusage::SQLCPUUsages>,
 }
 
 impl SessionState {
@@ -252,6 +253,7 @@ impl SessionState {
             sql_mode: SQLMode(vars.sql_mode),
             connection_id: vars.connection_id,
             enable_redact_log: vars.enable_redact_log.clone(),
+            sql_cpu_usages: Arc::clone(&vars.sql_cpu_usages),
         }
     }
 }
@@ -457,6 +459,19 @@ impl PointGetExecutor {
                 Vec::new()
             };
             snapshot.set_option(kvopt::MatchStoreLabels, Box::new(labels));
+            if self.runtime_stats().is_some() {
+                let snap_stats = Arc::new(SnapshotRuntimeStats::new());
+                self.stats = Some(RuntimeStatsWithSnapshot {
+                    snapshot_runtime_stats: Some(Arc::clone(&snap_stats)),
+                });
+                snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(Some(snap_stats)));
+            } else {
+                self.stats = None;
+                snapshot.set_option(
+                    kvopt::CollectRuntimeStats,
+                    Box::new(None::<Arc<SnapshotRuntimeStats>>),
+                );
+            }
         }
     }
 
@@ -645,19 +660,31 @@ impl Executor for PointGetExecutor {
     /// Close implements the Executor interface.
     // go: PointGetExecutor.Close L2 (the registered stats are a copy: Go registers its pointer)
     async fn close(&mut self) -> Result<(), Error> {
-        if let Some(stats) = &self.stats
-            && let Some(sc) = self.base.ctx()
-            && let Some(coll) = &sc.runtime_stats_coll
-        {
-            // deferred in Go (after the index usage report): the order is not observable.
-            coll.register_stats(self.base.base.meta.id() as i64, Box::new(stats.clone()));
-            // timeDetail := e.stats.SnapshotRuntimeStats.GetTimeDetail(): client-rust gives
-            // none, so no TiKV CPU time is merged into SQLCPUUsages.
+        if let Some(stats) = &self.stats {
+            if let Some(sc) = self.base.ctx()
+                && let Some(coll) = &sc.runtime_stats_coll
+            {
+                // deferred in Go (after the index usage report): the order is not observable.
+                coll.register_stats(self.base.base.meta.id() as i64, Box::new(stats.clone()));
+            }
+            if let Some(snap_stats) = &stats.snapshot_runtime_stats {
+                let td = snap_stats.get_time_detail();
+                if td.process_time > 0 {
+                    self.sess
+                        .sql_cpu_usages
+                        .merge_tikv_cpu_time(std::time::Duration::from_nanos(
+                            td.process_time as u64,
+                        ));
+                }
+            }
         }
         if self.runtime_stats().is_some()
             && let Some(snapshot) = &self.snapshot
         {
-            snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(None::<()>));
+            snapshot.set_option(
+                kvopt::CollectRuntimeStats,
+                Box::new(None::<Arc<SnapshotRuntimeStats>>),
+            );
         }
         if let Some(reporter) = &self.index_usage_reporter {
             let table_id = self.tbl_info.id;
@@ -1151,11 +1178,22 @@ fn get_col_info_by_id(tbl: &TableInfo, col_id: i64) -> Option<&Arc<ColumnInfo>> 
     tbl.columns.iter().flatten().find(|col| col.id == col_id)
 }
 
-/// The runtime stats of a point get: its snapshot's (client-go `SnapshotRuntimeStats`; the
-/// stand-in [`SnapshotRuntimeStats`] of client-rust's missing stats).
-#[derive(Clone, Debug, Default)]
+/// The runtime stats of a point get: its snapshot's [`SnapshotRuntimeStats`].
+#[derive(Debug, Default)]
 pub struct RuntimeStatsWithSnapshot {
-    pub snapshot_runtime_stats: Option<SnapshotRuntimeStats>,
+    pub snapshot_runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
+}
+
+impl Clone for RuntimeStatsWithSnapshot {
+    // glue: deep-copy Clone delegating to SnapshotRuntimeStats::clone_snapshot
+    fn clone(&self) -> Self {
+        RuntimeStatsWithSnapshot {
+            snapshot_runtime_stats: self
+                .snapshot_runtime_stats
+                .as_ref()
+                .map(|s| Arc::new(s.clone_snapshot())),
+        }
+    }
 }
 
 impl RuntimeStats for RuntimeStatsWithSnapshot {
@@ -1170,11 +1208,7 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
     /// Clone implements the RuntimeStats interface.
     // go: runtimeStatsWithSnapshot.Clone L1
     fn clone_stats(&self) -> Box<dyn RuntimeStats> {
-        let mut new_rs = RuntimeStatsWithSnapshot::default();
-        if let Some(s) = &self.snapshot_runtime_stats {
-            new_rs.snapshot_runtime_stats = Some(s.clone());
-        }
-        Box::new(new_rs)
+        Box::new(self.clone())
     }
 
     /// Merge implements the RuntimeStats interface.
@@ -1186,7 +1220,7 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
         if let Some(t) = &tmp.snapshot_runtime_stats {
             match &mut self.snapshot_runtime_stats {
                 None => {
-                    self.snapshot_runtime_stats = Some(t.clone());
+                    self.snapshot_runtime_stats = Some(Arc::new(t.clone_snapshot()));
                 }
                 Some(s) => s.merge(t),
             }

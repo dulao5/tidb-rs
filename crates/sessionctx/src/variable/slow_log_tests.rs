@@ -382,7 +382,6 @@ fn uncollected_fields_are_listed_not_written() {
         SlowLogQuerySQLStr,
         SlowLogUseDBLine,
         SlowLogPrevStmt,
-        SlowLogTikvCPUUsageDuration,
         SlowLogTidbCPUUsageDuration,
         SlowLogWaitRUDuration,
         SlowLogWRU,
@@ -407,12 +406,13 @@ fn uncollected_fields_are_listed_not_written() {
             .any(|p| l.starts_with(p))
         })
         .flat_map(|l| {
-            let blocked = (l == "# Succ: true").then_some(
+            let extra = (l == "# Succ: true").then_some(
                 "# Blocked_fields: Keyspace_ID,Mem_max,Disk_max,Request_unit_read,\
-                 Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,Tikv_cpu_time,\
+                 Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,\
                  Prev_stmt,use,Query\n",
             );
-            [blocked.unwrap_or(""), l, "\n"]
+            let tikv_cpu = (l == "# Storage_from_kv: true").then_some("# Tikv_cpu_time: 0.002\n");
+            [extra.unwrap_or(""), tikv_cpu.unwrap_or(""), l, "\n"]
         })
         .collect();
     assert_eq!(se_var.slow_log_format(&log_items), format!("{want};"));

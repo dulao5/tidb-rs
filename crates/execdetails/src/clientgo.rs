@@ -509,6 +509,109 @@ impl TimeDetail {
     }
 }
 
+/// `SnapshotRuntimeStats` records the runtime stats of a KV snapshot
+/// (`client-go` `txnsnapshot.SnapshotRuntimeStats`, `txnkv/txnsnapshot/snapshot.go:1274-1382`).
+///
+/// Currently accumulates TiKV `TimeDetail` atomically (RPC count, backoff, resolve-lock, and
+/// scan details are not yet populated by `client-rust`). [`Clone`] returns a deep copy of the
+/// current counters, matching Go's `SnapshotRuntimeStats.Clone()`.
+#[derive(Debug, Default)]
+pub struct SnapshotRuntimeStats {
+    process_time: AtomicI64,
+    suspend_time: AtomicI64,
+    wait_time: AtomicI64,
+    kv_read_wall_time: AtomicI64,
+    total_rpc_wall_time: AtomicI64,
+}
+
+impl Clone for SnapshotRuntimeStats {
+    // glue: deep-copy Clone delegating to clone_snapshot
+    fn clone(&self) -> Self {
+        self.clone_snapshot()
+    }
+}
+
+impl SnapshotRuntimeStats {
+    /// Creates an empty [`SnapshotRuntimeStats`].
+    // glue: constructor
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deep-copies the current atomic `TimeDetail` counters (`SnapshotRuntimeStats.Clone`).
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.Clone L2
+    pub fn clone_snapshot(&self) -> Self {
+        let td = self.get_time_detail();
+        Self {
+            process_time: AtomicI64::new(td.process_time),
+            suspend_time: AtomicI64::new(td.suspend_time),
+            wait_time: AtomicI64::new(td.wait_time),
+            kv_read_wall_time: AtomicI64::new(td.kv_read_wall_time),
+            total_rpc_wall_time: AtomicI64::new(td.total_rpc_wall_time),
+        }
+    }
+
+    /// Atomically adds `td` into this snapshot's `TimeDetail` counters.
+    // glue: atomic TimeDetail merge into SnapshotRuntimeStats
+    pub fn record_time_detail(&self, td: TimeDetail) {
+        if td.process_time != 0 {
+            self.process_time
+                .fetch_add(td.process_time, Ordering::Relaxed);
+        }
+        if td.suspend_time != 0 {
+            self.suspend_time
+                .fetch_add(td.suspend_time, Ordering::Relaxed);
+        }
+        if td.wait_time != 0 {
+            self.wait_time.fetch_add(td.wait_time, Ordering::Relaxed);
+        }
+        if td.kv_read_wall_time != 0 {
+            self.kv_read_wall_time
+                .fetch_add(td.kv_read_wall_time, Ordering::Relaxed);
+        }
+        if td.total_rpc_wall_time != 0 {
+            self.total_rpc_wall_time
+                .fetch_add(td.total_rpc_wall_time, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns a point-in-time snapshot of the accumulated `TimeDetail`.
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.GetTimeDetail L1
+    pub fn get_time_detail(&self) -> TimeDetail {
+        TimeDetail {
+            process_time: self.process_time.load(Ordering::Relaxed),
+            suspend_time: self.suspend_time.load(Ordering::Relaxed),
+            wait_time: self.wait_time.load(Ordering::Relaxed),
+            kv_read_wall_time: self.kv_read_wall_time.load(Ordering::Relaxed),
+            total_rpc_wall_time: self.total_rpc_wall_time.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Merges `other`'s accumulated counters into `self`.
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.Merge L2
+    pub fn merge(&self, other: &SnapshotRuntimeStats) {
+        self.record_time_detail(other.get_time_detail());
+    }
+
+    /// Formats the snapshot's runtime stats for `EXPLAIN ANALYZE` (`SnapshotRuntimeStats.String`).
+    // go-dep: github.com/tikv/client-go/v2@v2.0.8-0.20260803075849-c3b50791b9fb.SnapshotRuntimeStats.String L2
+    pub fn string(&self) -> String {
+        self.get_time_detail().string()
+    }
+
+    /// `GetCmdRPCCount(tikvrpc.CmdGet)` (RPC counts are not yet collected by `client-rust`).
+    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount (not yet collected)
+    pub fn get_cmd_rpc_count_get(&self) -> i64 {
+        0
+    }
+
+    /// `GetCmdRPCCount(tikvrpc.CmdBatchGet)` (RPC counts are not yet collected by `client-rust`).
+    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount (not yet collected)
+    pub fn get_cmd_rpc_count_batch_get(&self) -> i64 {
+        0
+    }
+}
+
 /// `ResolveLockDetail` contains the resolve lock detail information.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResolveLockDetail {
