@@ -21,7 +21,7 @@
 | P4 执行器 | 14 | 47.3k | 23.4k | 执行器框架与各算子、落盘容器、会话主流程 |
 | P5 外围 | 13 | 62.7k | 56.3k | 字符串/时间/杂项函数、SHOW/EXPLAIN/SET、infoschema 内存表、权限、binding、可观测性、HTTP 接口 |
 | 例外（EXC） | 6 | 13.7k | 10.3k | JSON（A4）、coprocessor cache 与 plan cache（A3）、内存配额（A1）、废弃/非默认路径（B1–B5） |
-| 推迟（D1） | 1 | 5.3k | 1.1k | TiFlash / MPP |
+| 推迟（D1） | 1 | 5.3k | 1.1k | TiFlash / MPP（2026-12-07 起纳入实现目标，见 §7.1） |
 | 按需（工具） | 1 | 11.7k | 14.6k | `util/*`：被已排期的块用到时整文件移植 |
 | 不移植（X） | 5 | 161.8k | 152.2k | DDL、写路径、ANALYZE、lightning、BR、disttask、TTL、bootstrap、mock store、测试工具 |
 | 已完成 | 3 | 19.1k | 14.9k | parser（语法表同构移植）、metrics |
@@ -182,7 +182,7 @@
 | D13.1 | EXC | Plan Cache（A3） | 2,369 |
 | D14.1 | DONE | metrics | 2,357 |
 | [D15.1](D15.1-memory/spec.md) | EXC | 内存统计与配额（A1） | 819 |
-| DEF.MPP | DEFER | TiFlash / MPP 计划与执行 | 5,296 |
+| DEF.MPP | DEFER | TiFlash / MPP 计划与执行（2026-12-07 起纳入实现目标，见 §7.1） | 5,296 |
 | EXC.B | EXC | 废弃或非默认路径：cascades（旧/新）、代价模型 v1、静态分区 | 5,158 |
 | X | X | DDL、lightning、BR、disttask、TTL、import、mock store、测试工具等 | 141,776 |
 
@@ -228,7 +228,33 @@ TiKV 客户端不按函数移植：client-go（约 1.7 万行 Go）由我们的 
 
 不采用：Kani 形式化等价证明（pgrust 用 Kani 证明 C 与 Rust 实现等价，前提是两者能在同一个程序里执行，Go 做不到；govec 向量回放覆盖这一层）、seam 接口 crate（Go 没有 import 循环）。
 
-## 7. 维护
+## 7. 负责人 2026-12-07 决定：TiFlash / MPP 与执行计划的比较
+
+来源：#609 架构评审中"很多地方跳过了 TiFlash 和 MPP"的意见，以及负责人对执行计划可管理、可比较的要求（2026-12-07 在 Raft 中确认）。
+
+### 7.1 TiFlash / MPP 纳入实现目标
+
+DEF.MPP 不再是"只读阶段之后再说"，而是只读节点的必要能力。现状：凡是 Go 会选 TiFlash 或 MPP 的地方，新栈都写成显式的 `blocked-by:DEF.MPP`（规划器的 MPP join / agg、TiFlash 读取、执行器的 MPP 读取等），语句退回原型，strict 模式下报错；结果不会错，但新栈做不了。分三步做，作为一个单独的切片：
+
+| 步 | 内容 | 完成标准 | 顺序 |
+|---|---|---|---|
+| 0（#851） | 环境：playground（本机 darwin/arm64 有 TiFlash v8.5.8）和每周测试加 TiFlash 节点，测试表建 TiFlash 副本；统计因 TiFlash / MPP 退回原型的语句数 | 每周测试报告这个数，作为本切片的进度指标 | 立即，与 EXPLAIN ANALYZE（D12.12，#561）并行 |
+| 1（#852） | 计划：TiFlash 访问路径、代价、MPP fragment 构建 | 有 TiFlash 副本时 EXPLAIN 与 Go 一致 | 与第 0 步、EXPLAIN ANALYZE 并行 |
+| 2（#853） | 执行：MPP 任务下发、ExchangeReceiver、batch coprocessor、失败重试；client-rust fork 补 MPP 的 RPC 和 TiFlash store 处理 | 第 0 步的退回数降为 0，结果与 Go 一致 | 第 1 步之后 |
+
+### 7.2 执行计划的管理和比较
+
+现状：计划只在 EXPLAIN 文本这一层比较（差分测试、TPC-H、integrationtest）；slow log、statements summary、plan digest 所在的 D14.2 尚未开工，新栈不写 slow log。分三层，每层一个指标：
+
+| 层 | 比较什么 | 指标 | 门禁 |
+|---|---|---|---|
+| 计划本身（#854） | 每条语句的 plan digest（归一化计划的指纹，不受 estRows 抖动影响）与 Go 一致；EXPLAIN 文本照旧比较 | 计划一致率 = 计划相同的语句数 / 总数，按工作负载分别统计 | 每周测试的门禁：不一致的语句列在 expected 文件里，只减不增 |
+| 可观测输出（#855） | slow log 的 `Plan`、`Plan_digest`、`Binary_plan` 字段，statements summary 的 `PLAN_DIGEST`、`PLAN` 和执行次数 | 字段一致率 | 两边 `long_query_time=0` 跑同一负载，逐条整行比较（去掉时间、连接号、start_ts 等每次运行都会变的字段） |
+| 计划稳定性（#856） | TPC-H 22 条、TPC-C、sysbench 的 plan digest 集合，存为仓库里的基线文件 | 相对基线变化的计划数 | 每周报告；改变计划的 PR 在正文中说明原因 |
+
+第一层所需的 plan digest 从 D14.2 中提前移植；第二层随 D14.2 的 slow log / statements summary 移植完成后加入。
+
+## 8. 维护
 
 - 划分规则在 [tidb-rs-tracker](https://github.com/dulao5/tidb-rs-tracker) 中维护（`scripts/blocks/rules.py`，数据 `data/blocks.tsv`、`data/func_blocks.tsv`、`data/block_edges.tsv`），由脚本生成本文的表格。调整划分时先改规则，再重新生成。
 - 每个块开工时，在 `specs/<块 ID>-<名称>/` 下建立 spec/plan/tasks，并在本文中链接。
