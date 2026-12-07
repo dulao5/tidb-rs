@@ -3574,7 +3574,9 @@ impl ClientConn {
                 .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
         }
 
-        rs.on_fetch_returned();
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            rs.on_fetch_returned(ctx);
+        }
 
         let start = stmt_detail.as_ref().map(|_| Instant::now());
         let res = self

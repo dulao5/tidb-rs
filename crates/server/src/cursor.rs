@@ -264,7 +264,7 @@ pub trait CursorResultSet: driver::ResultSet {
 pub trait FetchNotifier {
     /// Invoked after a cursor fetch batch finishes.
     // glue: interface method FetchNotifier.OnFetchReturned
-    fn on_fetch_returned(&mut self);
+    fn on_fetch_returned(&mut self, ctx: &mut dyn QueryCtx);
 }
 
 /// Wraps a drained result set's metadata and [`CursorRowContainerReader`] into an eager
@@ -340,9 +340,9 @@ impl driver::ResultSet for TidbCursorResultSet {
     }
 
     // glue: forward FetchNotifier hook to wrapped ResultSet if present
-    fn on_fetch_returned(&mut self) {
+    fn on_fetch_returned(&mut self, ctx: &mut dyn QueryCtx) {
         if let Some(rs) = self.rs.as_mut() {
-            rs.on_fetch_returned();
+            rs.on_fetch_returned(ctx);
         }
     }
 

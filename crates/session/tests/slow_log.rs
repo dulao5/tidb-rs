@@ -316,3 +316,47 @@ fn blocked_statement_is_not_slow_logged() {
         Vec::<String>::new()
     );
 }
+
+/// A cursor execute and each `COM_STMT_FETCH` call `OnFetchReturned` on the result
+/// (`conn_stmt.go:453`, `conn.go:2560`), which writes a record with
+/// `Has_more_results: true` (`recordSet.OnFetchReturned` → `LogSlowQuery(..., true)`); closing
+/// the result writes the statement's final record, as in Go.
+#[test]
+fn cursor_fetch_writes_a_record_with_more_results() {
+    let mut s = session();
+    let sql = "SELECT 'cursor fetch marker'";
+    let text = with_slow_log_threshold_zero(|| {
+        futures::executor::block_on(async {
+            let mut rs = s
+                .execute_stmt(parse(sql), sql)
+                .await
+                .unwrap()
+                .expect("a record set");
+            let mut chk = rs.new_chunk().unwrap();
+            rs.next(&mut s, &mut chk).await.unwrap();
+            assert_eq!(chk.num_rows(), 1);
+            // The cursor execute, then one fetch.
+            rs.on_fetch_returned(&mut s);
+            rs.on_fetch_returned(&mut s);
+            rs.close(&mut s).await.unwrap();
+        });
+    });
+    let has_more: Vec<_> = slow_log_records_with(&text, "cursor fetch marker")
+        .iter()
+        .map(|r| {
+            r.lines()
+                .find(|l| l.starts_with("# Has_more_results: "))
+                .unwrap_or_else(|| panic!("{r}"))
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        has_more,
+        [
+            "# Has_more_results: true",
+            "# Has_more_results: true",
+            "# Has_more_results: false"
+        ],
+        "{text}"
+    );
+}

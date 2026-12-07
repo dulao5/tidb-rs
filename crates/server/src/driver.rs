@@ -122,7 +122,7 @@ pub trait ResultSet: Send {
 
     /// Invoked after `COM_STMT_FETCH` completes a batch (Go `FetchNotifier.OnFetchReturned`).
     // glue: FetchNotifier hook on ResultSet
-    fn on_fetch_returned(&mut self) {}
+    fn on_fetch_returned(&mut self, _ctx: &mut dyn QueryCtx) {}
 
     /// Downcasts to [`CursorResultSet`] when this result set is a server-side cursor.
     // glue: Go type assertion `rs.(resultset.CursorResultSet)` in writeResultSet

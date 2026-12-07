@@ -410,7 +410,9 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **tipb 版本**：Rust 用的 tipb 比 Go v8.5.8 的新，`explain.proto` 多了 `subqueries`、`brief_name`、`brief_operator_info` 三个字段（已核对两边的 proto）；PE-2 不设置这三个字段，proto3 的空值不序列化，字节应与 Go 相同，由 govec 记录确认。
 - **全局变量的钩子**：`tidb_generate_binary_plan` 的钩子只写进程级开关 `GenerateBinaryPlan`，已加入启动和每次缓存重建都运行的只读白名单（#880），`Binary_plan` 与 Go 一样按全局值生成。
 - **SL-1 的 `Blocked_fields` 比 §5.3 多列的项**（按"Go 会写或可能写"的规则）：读过存储时列出 `Time_queued_by_rc`（与 `Request_unit_read` 同属 N10）；TiKV 读的 CPU 时间为 0 时列出 `Tikv_cpu_time`（point get 执行器不记录，D07.2）；设置了 keyspace 名时列出 `Keyspace_ID`（D07.1）；二进制计划停在边界时列出 `Binary_plan`。`Mem_max`、`Disk_max`（D15.1）对每条语句都列出（Go 只在大于 0 时写，新栈无法判断）；有当前库时列出 `use <db>;`（D12.12，新栈不知道当前库是否刚改过）。`Tidb_cpu_time` 只在采集到时写（Go 只在 Top SQL 开启时非 0），不列出。
-- **slow log 规则与限流（SL-2）**：`tidb_slow_log_rules` 有生效的规则、或 `tidb_slow_log_max_per_sec` 不是默认的不限时，语句在执行前停在边界（`blocked-by:D14.2`，回退或报 1235），默认设置下不影响；语句执行中途改了这两个变量时，这条记录不写（桩）。
+- **slow log 规则与限流（SL-2）**：`tidb_slow_log_rules` 有生效的规则、或 `tidb_slow_log_max_per_sec` 不是默认的不限时，语句在执行前停在边界（`blocked-by:D14.2`，回退或报 1235），默认设置下不影响；语句执行中途改了这两个变量时，这条记录不写（桩）。注意：`tidb_slow_log_max_per_sec` 设为有限值时，**所有**语句都在执行前停下（新栈无法事先知道语句是否会慢），不只是慢语句。
+- **游标语句**：游标执行（`conn_stmt.go:453`）和每次 `COM_STMT_FETCH`（`conn.go:2560`）与 Go 一样经 `OnFetchReturned` 写一条 `Has_more_results: true` 的记录，关闭结果时再写最后一条（测试 `cursor_fetch_writes_a_record_with_more_results`）。
+- **`tidb_redact_log=ON`**：Go 写 `parser.NormalizeKeepHint` 的语句文本（`GetTextToLog(true)`），该函数未移植（`blocked-by:D02.2`，词法器的 keepHint 模式）；新栈不写语句文本，记录正文只剩 `;`，并在 `Blocked_fields` 中列出 `Query`。
 - **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
 - **指标**：慢查询相关的 cop 直方图没有在 tidb-metrics 注册，SL-1 不写；`tidb_server_slow_query_process_duration_seconds` 由原型对两个栈都记录。
 - **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。

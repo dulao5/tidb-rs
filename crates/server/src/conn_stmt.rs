@@ -579,8 +579,13 @@ impl ClientConn {
 
             let reader = CursorRowContainerReader::new(Arc::clone(&row_container));
             let mut crs = wrap_with_row_container_cursor(None, columns, field_types, reader);
-            rs.on_fetch_returned();
-            crs.on_fetch_returned();
+            {
+                let Some(ctx) = self.ctx.as_deref_mut() else {
+                    return Err(errors::new("clientConn has no QueryCtx"));
+                };
+                rs.on_fetch_returned(ctx);
+                crs.on_fetch_returned(ctx);
+            }
 
             self.write_execute_result_with_cursor(stmt, crs).await
         }
