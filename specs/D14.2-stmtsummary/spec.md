@@ -118,8 +118,12 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 - `select c from sbtest1 where id between ? and ?`（预处理，`mismatch`）：命中计划缓存时，新栈从重建后的计划重新计算 plan digest，Go 沿用该会话规划时存下的 digest。新栈的计划缓存是实例级的（A3 例外），一个会话可能命中它没有规划过的计划，参数使范围为空时算出的 digest 与 Go 报告的都不同。修正见 #869（缓存值中保存规划时的 digest），修正前列在文件中。
 - `select c from sbtest1 where id = ?`（`partial`）：Go 对超出范围的 id（2^63、2^64−1）给出 `TableDual` 计划，新栈这两个值报 1235（边界桩），不是计划错误。
+- tpcc 的 `stock` 批量点查（`(s_w_id, s_i_id) IN (...)`，`partial`）：Go 有两个计划。普通的批次是 `Batch_Point_Get`；`ab tpcc` 的边界用例 `((1,0),(1,-1),(1,100001),(2,1),(1,100002))` 中相邻的键被范围构建器合并成区间，Go 改用 `TableReader` → `Projection`（下推到 TiKV）→ `TableRangeScan`。新栈只跑了前一个计划：后一条语句的规划在行构造函数（D08.9）的边界桩上报 1235（已在共享集群上核对），不是计划错误。
 - integrationtest 部分不纳入：它用 fallback 模式，测试不断建表删表，SQL digest 不稳定。
 - 一个工作负载整体没有结果算未完成（INCOMPLETE）；一致率下降已由逐条的棘轮覆盖，不另设阈值。
+- 统计信息加载时机不同导致的翻转：两边的统计信息是各自异步加载的，同一条语句在一边用伪统计信息（EXPLAIN 中有 `stats:pseudo`）、另一边用真实统计信息时，计划可能不同，结果表现为 `mismatch` 或 `partial`。辨认方法：取两边该 plan digest 的 `PLAN` 列，若只有估算行数和 `stats:pseudo` 不同、算子相同或只有索引选择不同，先在两边 `ANALYZE TABLE` 后重跑该部分；重跑一致即属这一类，不列入文件。
+- 历史窗口：每个部分开始时清空 statements summary（`tidb_enable_stmt_summary` 关再开），读取 `statements_summary_history`。默认保留 24 个 30 分钟的窗口（约 12 小时），超过这一时长的部分会丢掉最早的窗口，可能把 Go 跑过的 SQL digest 误判为没有结果（假红）。目前各部分都远短于 12 小时；以后若有更长的部分，先调大 `tidb_stmt_summary_history_size`。
+- 从 `mismatch` 变成 `partial`（新栈不再有 Go 没有的计划）与从 `missing` 变成 `partial` 一样算改进，不算变坏。
 
 ## 3. 第二部分：statements summary 的最小移植（#863）
 
