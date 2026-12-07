@@ -1340,3 +1340,275 @@ async fn session_manager_hooks_and_pd_lost_connection_rejection() {
         .await;
     handle.await.unwrap().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// 7. performance.force-init-stats startup barrier (Go pkg/server/server.go:449-455)
+// ---------------------------------------------------------------------------
+
+struct InitStatsGateDomain {
+    done_rx: tokio::sync::watch::Receiver<bool>,
+    entered: Arc<Notify>,
+    wait_calls: AtomicU64,
+}
+
+impl DomainHooks for InitStatsGateDomain {
+    fn server_id(&self) -> u64 {
+        11
+    }
+
+    fn wait_init_stats_done(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.wait_calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        let mut rx = self.done_rx.clone();
+        Box::pin(async move {
+            let _ = rx.wait_for(|&done| done).await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn force_init_stats_waits_before_binding_and_accepting_connections() {
+    let _metrics_guard = GLOBAL_METRICS_LOCK.lock().await;
+    let sock_path = unique_temp_path("force-init-stats");
+    let _ = std::fs::remove_file(&sock_path);
+
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(Notify::new());
+    let dom = Arc::new(InitStatsGateDomain {
+        done_rx,
+        entered: Arc::clone(&entered),
+        wait_calls: AtomicU64::new(0),
+    });
+
+    let mut cfg = Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        socket: sock_path.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    cfg.performance.force_init_stats = true;
+
+    let mgr = ServerSessionManager::new_standalone();
+    let srv = Server::new_server(cfg, LifecycleDriver::new(default_privs()), mgr, None).unwrap();
+    srv.set_allow_ephemeral_port(true);
+    srv.set_domain(Some(Arc::clone(&dom) as Arc<dyn DomainHooks>));
+
+    let mut ready = srv.ready_receiver();
+    let entered_notified = entered.notified();
+    let s = Arc::clone(&srv);
+    let handle = tokio::spawn(async move { s.run().await });
+
+    // Confirm Server::run entered wait_init_stats_done and has neither bound listeners nor
+    // flipped ready/health while initial stats loading is still in progress.
+    tokio::time::timeout(Duration::from_secs(2), entered_notified)
+        .await
+        .expect("Server::run must await DomainHooks::wait_init_stats_done");
+    assert_eq!(dom.wait_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), ready.wait_for(|&v| v))
+            .await
+            .is_err(),
+        "server must not report ready while init stats are pending"
+    );
+    assert!(
+        srv.listen_addr().is_none(),
+        "TCP listener must not be bound before init stats finish"
+    );
+    assert!(
+        !srv.is_healthy(),
+        "server health must stay false before init stats finish"
+    );
+    assert!(
+        UnixStream::connect(&sock_path).await.is_err(),
+        "Unix socket listener must not accept connections before init stats finish"
+    );
+
+    // Release InitStatsDone: Server::run must now bind TCP + Unix listeners and serve clients.
+    done_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), ready.wait_for(|&v| v))
+        .await
+        .expect("server should become ready once init stats finish")
+        .unwrap();
+    assert!(srv.is_healthy());
+    let tcp_addr = srv
+        .listen_addr()
+        .expect("TCP listener bound after init stats");
+
+    let mut tcp_client = TcpStream::connect(tcp_addr).await.unwrap();
+    let res = perform_handshake(&mut tcp_client, "root", mysql::AuthNativePassword, &[])
+        .await
+        .unwrap();
+    assert_eq!(res[0], mysql::OKHeader);
+
+    let mut unix_client = UnixStream::connect(&sock_path).await.unwrap();
+    let res = perform_handshake(&mut unix_client, "root", mysql::AuthNativePassword, &[])
+        .await
+        .unwrap();
+    assert_eq!(res[0], mysql::OKHeader);
+
+    drop(tcp_client);
+    drop(unix_client);
+    srv.close().await;
+    srv.drain_clients(Duration::from_millis(500), Duration::from_millis(200))
+        .await;
+    handle.await.unwrap().unwrap();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn force_init_stats_blocks_preattached_listener_accept_until_done() {
+    let _metrics_guard = GLOBAL_METRICS_LOCK.lock().await;
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(Notify::new());
+    let dom = Arc::new(InitStatsGateDomain {
+        done_rx,
+        entered: Arc::clone(&entered),
+        wait_calls: AtomicU64::new(0),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut cfg = Config {
+        host: "127.0.0.1".to_owned(),
+        port: usize::from(addr.port()),
+        ..Config::default()
+    };
+    cfg.performance.force_init_stats = true;
+
+    let mgr = ServerSessionManager::new_standalone();
+    let srv = Server::new_server(cfg, LifecycleDriver::new(default_privs()), mgr, None).unwrap();
+    srv.attach_listeners(Some(listener), None);
+    srv.set_domain(Some(Arc::clone(&dom) as Arc<dyn DomainHooks>));
+
+    let mut ready = srv.ready_receiver();
+    let entered_notified = entered.notified();
+    let s = Arc::clone(&srv);
+    let handle = tokio::spawn(async move { s.run().await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_notified)
+        .await
+        .expect("Server::run must wait on init stats even with pre-attached listener");
+
+    // A client that connects into the OS listen backlog must NOT receive a MySQL handshake
+    // greeting until InitStatsDone fires.
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut peek = [0u8; 4];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client.read(&mut peek))
+            .await
+            .is_err(),
+        "pre-attached listener must not accept or handshake before init stats finish"
+    );
+
+    done_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), ready.wait_for(|&v| v))
+        .await
+        .expect("server should become ready once init stats finish")
+        .unwrap();
+
+    let res = perform_handshake(&mut client, "root", mysql::AuthNativePassword, &[])
+        .await
+        .unwrap();
+    assert_eq!(res[0], mysql::OKHeader);
+
+    drop(client);
+    srv.close().await;
+    srv.drain_clients(Duration::from_millis(500), Duration::from_millis(200))
+        .await;
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn force_init_stats_false_starts_without_waiting() {
+    let _metrics_guard = GLOBAL_METRICS_LOCK.lock().await;
+    let (_done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(Notify::new());
+    let dom = Arc::new(InitStatsGateDomain {
+        done_rx,
+        entered,
+        wait_calls: AtomicU64::new(0),
+    });
+
+    let mut cfg = Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        ..Config::default()
+    };
+    cfg.performance.force_init_stats = false;
+
+    let mgr = ServerSessionManager::new_standalone();
+    let srv = Server::new_server(cfg, LifecycleDriver::new(default_privs()), mgr, None).unwrap();
+    srv.set_allow_ephemeral_port(true);
+    srv.set_domain(Some(Arc::clone(&dom) as Arc<dyn DomainHooks>));
+
+    let mut ready = srv.ready_receiver();
+    let s = Arc::clone(&srv);
+    let handle = tokio::spawn(async move { s.run().await });
+
+    tokio::time::timeout(Duration::from_secs(2), ready.wait_for(|&v| v))
+        .await
+        .expect("server must start immediately when force-init-stats is false")
+        .unwrap();
+    assert_eq!(
+        dom.wait_calls.load(Ordering::SeqCst),
+        0,
+        "wait_init_stats_done must not be called when force-init-stats is false"
+    );
+
+    let addr = srv.listen_addr().unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let res = perform_handshake(&mut client, "root", mysql::AuthNativePassword, &[])
+        .await
+        .unwrap();
+    assert_eq!(res[0], mysql::OKHeader);
+
+    drop(client);
+    srv.close().await;
+    srv.drain_clients(Duration::from_millis(500), Duration::from_millis(200))
+        .await;
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn force_init_stats_wait_exits_cleanly_on_close() {
+    let _metrics_guard = GLOBAL_METRICS_LOCK.lock().await;
+    let (_done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(Notify::new());
+    let dom = Arc::new(InitStatsGateDomain {
+        done_rx,
+        entered: Arc::clone(&entered),
+        wait_calls: AtomicU64::new(0),
+    });
+
+    let mut cfg = Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        ..Config::default()
+    };
+    cfg.performance.force_init_stats = true;
+
+    let mgr = ServerSessionManager::new_standalone();
+    let srv = Server::new_server(cfg, LifecycleDriver::new(default_privs()), mgr, None).unwrap();
+    srv.set_allow_ephemeral_port(true);
+    srv.set_domain(Some(Arc::clone(&dom) as Arc<dyn DomainHooks>));
+
+    let entered_notified = entered.notified();
+    let s = Arc::clone(&srv);
+    let handle = tokio::spawn(async move { s.run().await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_notified)
+        .await
+        .expect("Server::run must enter wait_init_stats_done");
+
+    srv.close().await;
+    let res = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("Server::run must exit promptly on close while waiting for init stats")
+        .unwrap();
+    assert!(res.is_ok());
+    assert!(srv.listen_addr().is_none());
+    assert!(!srv.is_healthy());
+}

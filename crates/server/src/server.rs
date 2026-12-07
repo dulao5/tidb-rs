@@ -73,6 +73,12 @@ pub trait DomainHooks: Send + Sync {
     fn sys_proc_tracker(&self) -> Option<Arc<dyn SysProcTracker>> {
         None
     }
+
+    /// Waits until initial statistics loading finishes (Go `<-dom.StatsHandle().InitStatsDone`).
+    // glue: Go Domain.StatsHandle().InitStatsDone hook
+    fn wait_init_stats_done(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 /// Default MySQL capability flags advertised by TiDB during handshake (Go `defaultCapability`).
@@ -947,6 +953,19 @@ impl Server {
         self.report_config();
 
         // log-skip: Server.Run:444 status HTTP/gRPC startup belongs to D03.2 / poc-server
+        // Go `pkg/server/server.go:449-455`: when `performance.force-init-stats` is true and a
+        // domain is attached, wait for initial stats loading before binding MySQL listeners.
+        if self.cfg.performance.force_init_stats
+            && let Some(dom) = self.domain.load_full()
+        {
+            tokio::select! {
+                () = dom.wait_init_stats_done() => {}
+                () = self.listener_cancel.cancelled() => {
+                    return Ok(());
+                }
+            }
+        }
+
         if let Err(err) = self.init_tidb_listener() {
             let stack = tidb_base::errors::format_backtrace_string(
                 &std::backtrace::Backtrace::force_capture(),

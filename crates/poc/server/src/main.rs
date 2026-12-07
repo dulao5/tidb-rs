@@ -1075,6 +1075,16 @@ fn main() {
             poc_session::router::trace::enable();
             tidb_base::log_info!("route trace on: GET /debug/route?conn=<id> on the status port",);
         }
+        // Go `pkg/server/server.go:449-455`: wait for initial stats load before binding the
+        // MySQL protocol listener when `performance.force-init-stats` is enabled.
+        if tidb_cfg.performance.force_init_stats
+            && let Some(stats_handle) = sync
+                .as_ref()
+                .and_then(|s| s.ported_domain())
+                .and_then(|d| d.stats_handle())
+        {
+            stats_handle.wait_init_stats_done().await;
+        }
         let tcp_listener = match addr {
             Some(a) => {
                 let l = if args.protocol_engine == "server" {
@@ -1610,6 +1620,17 @@ impl tidb_server::server::DomainHooks for PocDomainHooks {
 
     fn is_lost_connection_to_pd(&self) -> bool {
         self.sync.is_lost_connection_to_pd()
+    }
+
+    fn wait_init_stats_done(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let stats_handle = self.sync.ported_domain().and_then(|d| d.stats_handle());
+        Box::pin(async move {
+            if let Some(handle) = stats_handle {
+                handle.wait_init_stats_done().await;
+            }
+        })
     }
 }
 
