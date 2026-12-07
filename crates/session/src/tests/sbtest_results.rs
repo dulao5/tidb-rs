@@ -3709,3 +3709,375 @@ fn tiflash_replan_guard_takes_only_tiflash_boundaries() {
         .remove(&tidb_base::kv::TiFlash);
     assert!(!guard(s.vars(), &mpp, false));
 }
+
+/// Issue #882: porting Go's `rowFunctionClass` / `builtinRowSig` (block D08.9) unblocks
+/// multi-column row `IN` lists on the new stack. Verifies both TPC-C statements from
+/// `tools/weekly/plan-digest-expected.json` (`stock` edge batch and `del_order_line_sum_batch`)
+/// plan on the new stack with whole-line `EXPLAIN` and `EXPLAIN FORMAT = 'brief'` output
+/// identical to Go TiDB v8.5.8, and that mismatched row arity raises error 1241
+/// (`ErrOperandColumns`).
+#[test]
+fn tpcc_row_in_statements_explain_matches_go() {
+    use tidb_base::mysql::{
+        NotNullFlag, PriKeyFlag, TypeLong, TypeNewDecimal, TypeString, TypeTimestamp, TypeVarchar,
+    };
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::{FieldType, UnspecifiedLength};
+    let _serial = PREPARED_COUNT.lock();
+
+    let int_col = |id: i64, name: &str, offset: isize, flags: usize| {
+        let mut ft = FieldType::new(TypeLong);
+        ft.set_flen(11);
+        ft.set_decimal(0);
+        ft.set_charset("binary");
+        ft.set_collate("binary");
+        ft.add_flag(flags);
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let str_col = |id: i64, name: &str, offset: isize, tp: u8, flen: isize| {
+        let mut ft = FieldType::new(tp);
+        ft.set_flen(flen);
+        ft.set_decimal(0);
+        ft.set_charset("utf8mb4");
+        ft.set_collate("utf8mb4_bin");
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let dec_col = |id: i64, name: &str, offset: isize, flen: isize, decimal: isize| {
+        let mut ft = FieldType::new(TypeNewDecimal);
+        ft.set_flen(flen);
+        ft.set_decimal(decimal);
+        ft.set_charset("binary");
+        ft.set_collate("binary");
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let ts_col = |id: i64, name: &str, offset: isize| {
+        let mut ft = FieldType::new(TypeTimestamp);
+        ft.set_flen(19);
+        ft.set_decimal(0);
+        ft.set_charset("binary");
+        ft.set_collate("binary");
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+
+    // Exact go-tpc `stock` table with clustered composite PRIMARY KEY(s_w_id, s_i_id).
+    let stock = TableInfo {
+        id: 230,
+        dbid: TEST_DB_ID,
+        name: CIStr::new("stock"),
+        columns: Some(vec![
+            int_col(1, "s_i_id", 0, NotNullFlag | PriKeyFlag),
+            int_col(2, "s_w_id", 1, NotNullFlag | PriKeyFlag),
+            int_col(3, "s_quantity", 2, 0),
+            str_col(4, "s_dist_01", 3, TypeString, 24),
+            str_col(5, "s_dist_02", 4, TypeString, 24),
+            str_col(6, "s_dist_03", 5, TypeString, 24),
+            str_col(7, "s_dist_04", 6, TypeString, 24),
+            str_col(8, "s_dist_05", 7, TypeString, 24),
+            str_col(9, "s_dist_06", 8, TypeString, 24),
+            str_col(10, "s_dist_07", 9, TypeString, 24),
+            str_col(11, "s_dist_08", 10, TypeString, 24),
+            str_col(12, "s_dist_09", 11, TypeString, 24),
+            str_col(13, "s_dist_10", 12, TypeString, 24),
+            int_col(14, "s_ytd", 13, 0),
+            int_col(15, "s_order_cnt", 14, 0),
+            int_col(16, "s_remote_cnt", 15, 0),
+            str_col(17, "s_data", 16, TypeVarchar, 50),
+        ]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("PRIMARY"),
+            table: CIStr::new("stock"),
+            columns: Some(vec![
+                IndexColumn {
+                    name: CIStr::new("s_w_id"),
+                    offset: 1,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("s_i_id"),
+                    offset: 0,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+            ]),
+            primary: true,
+            unique: true,
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        pk_is_handle: false,
+        is_common_handle: true,
+        common_handle_version: 1,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 17,
+        max_index_id: 1,
+        ..Default::default()
+    };
+
+    // Exact go-tpc `order_line` table with clustered composite PRIMARY KEY(ol_w_id, ol_d_id, ol_o_id, ol_number).
+    let order_line = TableInfo {
+        id: 231,
+        dbid: TEST_DB_ID,
+        name: CIStr::new("order_line"),
+        columns: Some(vec![
+            int_col(1, "ol_o_id", 0, NotNullFlag | PriKeyFlag),
+            int_col(2, "ol_d_id", 1, NotNullFlag | PriKeyFlag),
+            int_col(3, "ol_w_id", 2, NotNullFlag | PriKeyFlag),
+            int_col(4, "ol_number", 3, NotNullFlag | PriKeyFlag),
+            int_col(5, "ol_i_id", 4, NotNullFlag),
+            int_col(6, "ol_supply_w_id", 5, 0),
+            ts_col(7, "ol_delivery_d", 6),
+            int_col(8, "ol_quantity", 7, 0),
+            dec_col(9, "ol_amount", 8, 6, 2),
+            str_col(10, "ol_dist_info", 9, TypeString, 24),
+        ]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("PRIMARY"),
+            table: CIStr::new("order_line"),
+            columns: Some(vec![
+                IndexColumn {
+                    name: CIStr::new("ol_w_id"),
+                    offset: 2,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("ol_d_id"),
+                    offset: 1,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("ol_o_id"),
+                    offset: 0,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("ol_number"),
+                    offset: 3,
+                    length: UnspecifiedLength,
+                    ..Default::default()
+                },
+            ]),
+            primary: true,
+            unique: true,
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        pk_is_handle: false,
+        is_common_handle: true,
+        common_handle_version: 1,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 10,
+        max_index_id: 1,
+        ..Default::default()
+    };
+
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(stock), Arc::new(order_line)]);
+    let mut isb = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(isb.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(isb.build(1)));
+
+    let store = MockStore::new(10);
+    let cache = new_test_cache();
+    let mut s = cached_session(&store, is, &cache);
+
+    // 1. TPC-C stock edge batch (whole-line EXPLAIN and EXPLAIN FORMAT = 'brief' from Go v8.5.8).
+    let stock_sql = "SELECT s_i_id, s_quantity, s_data, s_dist_01, s_dist_02, s_dist_03, s_dist_04, s_dist_05, s_dist_06, s_dist_07, s_dist_08, s_dist_09, s_dist_10 FROM stock WHERE (s_w_id, s_i_id) IN ((1,0),(1,-1),(1,100001),(2,1),(1,100002))";
+    let (cols, rows) = run_text(&mut s, &format!("EXPLAIN {stock_sql}")).unwrap();
+    assert_eq!(
+        cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["id", "estRows", "task", "access object", "operator info"]
+    );
+    assert!(
+        cols.iter().all(|c| c.tp == tidb_base::mysql::TypeString),
+        "EXPLAIN columns must have TypeString metadata: {cols:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec!["TableReader_9", "5.00", "root", "", "data:Projection_5",],
+            vec![
+                "└─Projection_5",
+                "5.00",
+                "cop[tikv]",
+                "",
+                "test.stock.s_i_id, test.stock.s_quantity, test.stock.s_data, test.stock.s_dist_01, test.stock.s_dist_02, test.stock.s_dist_03, test.stock.s_dist_04, test.stock.s_dist_05, test.stock.s_dist_06, test.stock.s_dist_07, test.stock.s_dist_08, test.stock.s_dist_09, test.stock.s_dist_10",
+            ],
+            vec![
+                "  └─TableRangeScan_8",
+                "6.00",
+                "cop[tikv]",
+                "table:stock",
+                "range:[1 -1,1 0], [1 100001,1 100002], [2 1,2 1], keep order:false, stats:pseudo",
+            ],
+        ]
+    );
+    let (_, brief_rows) =
+        run_text(&mut s, &format!("EXPLAIN FORMAT = 'brief' {stock_sql}")).unwrap();
+    assert_eq!(
+        brief_rows,
+        vec![
+            vec!["TableReader", "5.00", "root", "", "data:Projection"],
+            vec![
+                "└─Projection",
+                "5.00",
+                "cop[tikv]",
+                "",
+                "test.stock.s_i_id, test.stock.s_quantity, test.stock.s_data, test.stock.s_dist_01, test.stock.s_dist_02, test.stock.s_dist_03, test.stock.s_dist_04, test.stock.s_dist_05, test.stock.s_dist_06, test.stock.s_dist_07, test.stock.s_dist_08, test.stock.s_dist_09, test.stock.s_dist_10",
+            ],
+            vec![
+                "  └─TableRangeScan",
+                "6.00",
+                "cop[tikv]",
+                "table:stock",
+                "range:[1 -1,1 0], [1 100001,1 100002], [2 1,2 1], keep order:false, stats:pseudo",
+            ],
+        ]
+    );
+
+    // 2. TPC-C del_order_line_sum_batch (whole-line EXPLAIN and EXPLAIN FORMAT = 'brief' from Go v8.5.8).
+    let ol_sql = "SELECT ol_d_id, SUM(ol_amount) FROM order_line WHERE (ol_w_id, ol_d_id, ol_o_id) IN ((1,1,1),(1,2,1),(1,3,1)) GROUP BY ol_d_id";
+    let (_, rows) = run_text(&mut s, &format!("EXPLAIN {ol_sql}")).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                "Projection_5",
+                "1.00",
+                "root",
+                "",
+                "test.order_line.ol_d_id, Column#11",
+            ],
+            vec![
+                "└─HashAgg_8",
+                "1.00",
+                "root",
+                "",
+                "group by:test.order_line.ol_d_id, funcs:sum(test.order_line.ol_amount)->Column#11, funcs:firstrow(test.order_line.ol_d_id)->test.order_line.ol_d_id",
+            ],
+            vec![
+                "  └─TableReader_13",
+                "0.00",
+                "root",
+                "",
+                "data:TableRangeScan_12",
+            ],
+            vec![
+                "    └─TableRangeScan_12",
+                "0.00",
+                "cop[tikv]",
+                "table:order_line",
+                "range:[1 1 1,1 1 1], [1 2 1,1 2 1], [1 3 1,1 3 1], keep order:false, stats:pseudo",
+            ],
+        ]
+    );
+    let (_, brief_rows) = run_text(&mut s, &format!("EXPLAIN FORMAT = 'brief' {ol_sql}")).unwrap();
+    assert_eq!(
+        brief_rows,
+        vec![
+            vec![
+                "Projection",
+                "1.00",
+                "root",
+                "",
+                "test.order_line.ol_d_id, Column#11",
+            ],
+            vec![
+                "└─HashAgg",
+                "1.00",
+                "root",
+                "",
+                "group by:test.order_line.ol_d_id, funcs:sum(test.order_line.ol_amount)->Column#11, funcs:firstrow(test.order_line.ol_d_id)->test.order_line.ol_d_id",
+            ],
+            vec!["  └─TableReader", "0.00", "root", "", "data:TableRangeScan",],
+            vec![
+                "    └─TableRangeScan",
+                "0.00",
+                "cop[tikv]",
+                "table:order_line",
+                "range:[1 1 1,1 1 1], [1 2 1,1 2 1], [1 3 1,1 3 1], keep order:false, stats:pseudo",
+            ],
+        ]
+    );
+
+    // 3. Row comparison / row IN evaluation (rows + column metadata) on the new stack.
+    for (sql, want_name, want_val) in [
+        (
+            "SELECT (1, 2) IN ((1, 2), (3, 4))",
+            "(1, 2) IN ((1, 2), (3, 4))",
+            "1",
+        ),
+        (
+            "SELECT (1, 2) IN ((1, 3), (3, 4))",
+            "(1, 2) IN ((1, 3), (3, 4))",
+            "0",
+        ),
+        (
+            "SELECT ('abc', 1) = (NULL, 0)",
+            "('abc', 1) = (NULL, 0)",
+            "0",
+        ),
+        (
+            "SELECT ('abc', 1) = (NULL, 1)",
+            "('abc', 1) = (NULL, 1)",
+            "NULL",
+        ),
+        ("SELECT (1, 2) < (1, 3)", "(1, 2) < (1, 3)", "1"),
+    ] {
+        let (cols, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(cols.len(), 1, "{sql}");
+        assert_eq!(cols[0].name, want_name, "{sql}");
+        assert_eq!(cols[0].tp, tidb_base::mysql::TypeLonglong, "{sql}");
+        assert_eq!(rows, vec![vec![want_val]], "{sql}");
+    }
+
+    // 4. Mismatched row arity returns MySQL error 1241 (ErrOperandColumns), not blocked-by:D08.9.
+    let bad_sql = "SELECT s_i_id FROM stock WHERE (s_w_id, s_i_id) IN (1, 2)";
+    let err = run_text(&mut s, bad_sql).unwrap_err();
+    assert_eq!(err.code(), 1241);
+    assert_eq!(
+        String::from_utf8_lossy(&err.error()),
+        "[expression:1241]Operand should contain 2 column(s)"
+    );
+}

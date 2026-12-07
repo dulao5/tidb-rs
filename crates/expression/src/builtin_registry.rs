@@ -141,6 +141,7 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::Interval, &crate::builtin_compare::INTERVAL_CLASS),
     (ast::Like, &crate::builtin_like::LIKE_CLASS),
     (ast::In, &crate::builtin_other::IN_CLASS),
+    (ast::RowFunc, &crate::builtin_other::ROW_CLASS),
     (ast::Case, &crate::builtin_control::CASE_WHEN_CLASS),
     (ast::Extract, &crate::builtin_time::EXTRACT_CLASS),
     (ast::AddDate, &crate::builtin_time::ADDDATE_CLASS),

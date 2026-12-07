@@ -320,3 +320,229 @@ fn cast_of_case_with_enum_branch_is_pushed_into_the_branches() {
     let inner = pushed(&str_case);
     assert!(Arc::ptr_eq(&inner, &str_case));
 }
+
+#[test]
+fn row_function_get_builtin_list_and_type_inference() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeNull, TypeUnspecified, TypeVarString};
+    use tidb_expression::builtin_registry::{function_class, get_builtin_list};
+    use tidb_expression::constant::Constant;
+    use tidb_expression::expression::{Expr, ExprRef};
+    use tidb_expression::scalar_function::{new_function, new_function_base};
+    use tidb_types::datum::{Datum, new_int_datum};
+    use tidb_types::field_type::new_field_type;
+
+    assert!(function_class("row").is_some());
+    assert!(
+        !get_builtin_list().contains(&"row"),
+        "GetBuiltinList still skips ast.RowFunc as Go does"
+    );
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let one: ExprRef = Expr::Constant(Constant::new(
+        new_int_datum(1),
+        new_field_type(TypeLonglong),
+    ))
+    .into_ref();
+    let null_arg: ExprRef =
+        Expr::Constant(Constant::new(Datum::default(), new_field_type(TypeNull))).into_ref();
+
+    // Fewer than 2 arguments -> ErrIncorrectParameterCount("row").
+    let err0 =
+        new_function_base(&*ctx, "row", new_field_type(TypeUnspecified), vec![]).unwrap_err();
+    assert_eq!(err0.code(), 1582);
+    let err1 = new_function_base(
+        &*ctx,
+        "row",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&one)],
+    )
+    .unwrap_err();
+    assert_eq!(err1.code(), 1582);
+
+    // Construction skips typeInferForNull: NULL keeps TypeNull rather than taking sibling's INT.
+    let row_expr = new_function(
+        &*ctx,
+        "row",
+        new_field_type(TypeLonglong),
+        vec![Arc::clone(&null_arg), Arc::clone(&one)],
+    )
+    .unwrap();
+    let sf = row_expr.as_scalar_function().expect("row stays unfolded");
+    assert_eq!(sf.function.sig.name, "builtinRowSig");
+    assert_eq!(sf.function.pb_code(), 0);
+    assert!(sf.vectorized());
+    assert_eq!(sf.ret_type().get_type(), TypeVarString);
+    assert_eq!(sf.get_args()[0].get_type(&*ev).get_type(), TypeNull);
+    assert_eq!(sf.get_args()[1].get_type(&*ev).get_type(), TypeLonglong);
+
+    // Clone copies the signature and arguments cleanly.
+    let cloned = Arc::new((*row_expr).clone());
+    assert_eq!(
+        cloned.as_scalar_function().unwrap().function.sig.name,
+        "builtinRowSig"
+    );
+    assert_eq!(cloned.as_scalar_function().unwrap().get_args().len(), 2);
+}
+
+#[test]
+fn row_function_eval_panic_parity_across_row_and_vec_modes() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeTiDBVectorFloat32, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::column::Column as ExprColumn;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, ExprRef, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    // Child 0 is `1 / 0` (would error/warn if pre-evaluated); neither mode may evaluate it.
+    let one: ExprRef = Expr::Constant(Constant::new(
+        new_int_datum(1),
+        new_field_type(TypeLonglong),
+    ))
+    .into_ref();
+    let zero: ExprRef = Expr::Constant(Constant::new(
+        new_int_datum(0),
+        new_field_type(TypeLonglong),
+    ))
+    .into_ref();
+    let div_zero = new_function_base(
+        &*ctx,
+        "div",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&one), zero],
+    )
+    .unwrap();
+    let row_expr = new_function_base(
+        &*ctx,
+        "row",
+        new_field_type(TypeUnspecified),
+        vec![div_zero, Arc::clone(&one)],
+    )
+    .unwrap();
+
+    let ift = new_field_type(TypeLonglong);
+    let empty_chk = new_chunk_with_capacity(std::slice::from_ref(&ift), 0);
+    let mut non_empty_chk = new_chunk_with_capacity(std::slice::from_ref(&ift), 1);
+    non_empty_chk.append_int64(0, 7);
+
+    let panic_msg = |res: std::thread::Result<_>| -> String {
+        let payload = res.unwrap_err();
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic>".to_owned()
+        }
+    };
+
+    // 0-row chunk: row mode returns empty column without panic; vec mode panics immediately.
+    let mut rpn = RpnState::default();
+    let mut col = rt::empty_column();
+    eval_expr(
+        &*ev, &st, &mut rpn, false, &row_expr, ETString, &empty_chk, &mut col,
+    )
+    .unwrap();
+    assert_eq!(col.rows(), 0);
+
+    let vec_empty = catch_unwind(AssertUnwindSafe(|| {
+        let mut rpn = RpnState::default();
+        let mut col = rt::empty_column();
+        let _ = eval_expr(
+            &*ev, &st, &mut rpn, true, &row_expr, ETString, &empty_chk, &mut col,
+        );
+    }));
+    assert_eq!(
+        panic_msg(vec_empty),
+        "builtinRowSig.vecEvalString() should never be called."
+    );
+
+    // Non-empty chunk: both modes panic with Go's exact messages.
+    let row_non_empty = catch_unwind(AssertUnwindSafe(|| {
+        let mut rpn = RpnState::default();
+        let mut col = rt::empty_column();
+        let _ = eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            false,
+            &row_expr,
+            ETString,
+            &non_empty_chk,
+            &mut col,
+        );
+    }));
+    assert_eq!(
+        panic_msg(row_non_empty),
+        "builtinRowSig.evalString() should never be called."
+    );
+
+    let vec_non_empty = catch_unwind(AssertUnwindSafe(|| {
+        let mut rpn = RpnState::default();
+        let mut col = rt::empty_column();
+        let _ = eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            true,
+            &row_expr,
+            ETString,
+            &non_empty_chk,
+            &mut col,
+        );
+    }));
+    assert_eq!(
+        panic_msg(vec_non_empty),
+        "builtinRowSig.vecEvalString() should never be called."
+    );
+
+    // Non-vectorized child (CASE over VECTOR) drops ROW to row mode: 0-row succeeds even with vec=true.
+    let vcol = Expr::Column(ExprColumn {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(new_field_type(TypeTiDBVectorFloat32)),
+        ..Default::default()
+    })
+    .into_ref();
+    let case_vec = new_function_base(
+        &*ctx,
+        "case",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&one), vcol],
+    )
+    .unwrap();
+    assert!(!case_vec.vectorized());
+    let row_non_vec = new_function_base(
+        &*ctx,
+        "row",
+        new_field_type(TypeUnspecified),
+        vec![case_vec, one],
+    )
+    .unwrap();
+    assert!(!row_non_vec.vectorized());
+    let mut rpn = RpnState::default();
+    let mut col = rt::empty_column();
+    eval_expr(
+        &*ev,
+        &st,
+        &mut rpn,
+        true,
+        &row_non_vec,
+        ETString,
+        &empty_chk,
+        &mut col,
+    )
+    .unwrap();
+    assert_eq!(col.rows(), 0);
+}
