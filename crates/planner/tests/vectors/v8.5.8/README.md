@@ -67,6 +67,6 @@ columns, partitioned tables, index paths, BatchPointGet) and pins the count per 
 
 | | |
 |---|---|
-| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/explain-analyze`, rebased on tracker#204), 969 records (the 907 above unchanged, plus 62 `analyze`) |
-| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `df2abcd57bdb91e5eb8f1fc04b05678699e59e0eeae396edb3ddeff030aea098` |
+| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/explain-analyze`, rebased on tracker#204), 979 records (the 907 above unchanged, plus 72 `analyze`: 62, then 10 in FORMAT = 'cost_trace'; the replay counts the 10 `cost_trace` ones as boundary stubs, blocked-by:D02.2 and D10.9 (the optimizer trace), and pins the counts) |
+| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `d12907926c76a925b8800a07769f1402a55eda6d464228af0b32059fdf053ab8` |
 | `amd64/explain.jsonl.gz` | **not updated**: the amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the digest or analyze records. |

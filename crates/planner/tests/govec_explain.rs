@@ -537,6 +537,10 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
 
     let (opt_plan, names) = match optimize_stmt(&mut ctx, &mut node, tables.as_ref(), None) {
         Ok(p) => p,
+        // A boundary stub: counted per block and pinned (EXPECTED_BLOCKED).
+        Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => {
+            return json!({ "blocked": tidb_base::blocked::blocked_by(&e) });
+        }
         Err(e) => return err_out(&e),
     };
     let phys = match opt_plan {
@@ -1005,6 +1009,7 @@ fn govec_explain() {
 
     let mut tables: Option<Arc<Tables>> = None;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
     let mut diffs = Vec::new();
     let mut records = 0usize;
 
@@ -1052,7 +1057,9 @@ fn govec_explain() {
             other => panic!("unknown op {other}"),
         };
 
-        if &got == out {
+        if let Some(b) = got.get("blocked").and_then(Value::as_str) {
+            *blocked.entry(b.to_owned()).or_default() += 1;
+        } else if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
             let label = if op == "plan" || op == "plan_digest" || op == "plan_digest_execute" || op == "analyze" {
@@ -1069,14 +1076,31 @@ fn govec_explain() {
 
     assert_eq!(records as u64, header["records"].as_u64().unwrap());
     eprintln!(
-        "explain: {records} records, equal to Go {counts:?}, {} differences",
+        "explain: {records} records, equal to Go {counts:?}, blocked {blocked:?}, {} differences",
         diffs.len()
     );
     for d in diffs.iter().take(30) {
         eprintln!("{d}");
     }
     assert!(diffs.is_empty(), "{} differences", diffs.len());
+    let pinned: BTreeMap<String, usize> = EXPECTED_BLOCKED
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .collect();
+    assert_eq!(blocked, pinned, "boundary counts changed");
 }
+
+/// Records whose Rust result is a boundary stub, per block. A change (a stub removed or a new
+/// one hit) must update this table.
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[
+    // FORMAT = 'cost_trace' turns on the optimizer trace (planbuilder.go:5894), which is not
+    // ported: the EXPLAIN ANALYZE cost_trace records of the tracker's explain domain stop in
+    // the optimizer (crates/planner/src/core/optimizer.rs, blocked-by:D02.2) ...
+    ("D02.2", 8),
+    // ... or, for the point get and batch point get, in the fast plan's trace
+    // (crates/planner/src/core/point_get_plan.rs, blocked-by:D10.9).
+    ("D10.9", 2),
+];
 
 #[test]
 fn statement_table_names_walks_explain_inner_stmt() {

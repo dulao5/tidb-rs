@@ -31,6 +31,7 @@
 | 内存调试模式（`tidb_memory_debug_mode_min_heap_inuse` 与 `tidb_memory_debug_mode_alarm_ratio` 都不为 0） | `explain.go:108-124`、`:182-319`（`memoryDebugModeHandler`、`getHeapProfile`），`common_plans.go:976-982`、`:1000-1006`（"(Total: …)" 与 JSON 的 `totalMemoryConsumed`） | 两个变量都不为 0 时返回 `blocked`（Go runtime 的堆统计与 GC，没有对应物）；为 0 时（默认）照 Go |
 | `FORMAT='hint'`、`'binary'` | `common_plans.go:988-997` | 不带 ANALYZE 时已是 `blocked`（D13.3、D10.9），带 ANALYZE 时相同 |
 | `EXPLAIN FOR CONNECTION` | `planbuilder.go:5859` 起 | `VS-Explain-Misc` |
+| `FORMAT='cost_trace'`（带不带 ANALYZE 都一样） | `planbuilder.go:5894-5900` 打开优化器 trace | 已有的边界桩：优化器 trace 未移植（`optimizer.rs`，blocked-by:D02.2；点查的快速计划 `point_get_plan.rs`，blocked-by:D10.9）。govec 有 10 条 `cost_trace` 的 analyze 记录（ANALYZE 下唯一多一列 `costFormula` 的格式），Rust 回放按块计数并钉住 |
 | TiFlash / MPP 的执行摘要 | `execdetails.go` TiFlash 部分 | DEF.MPP（ROADMAP §7.1） |
 | 预处理语句中的 `EXPLAIN` | — | 路由器本来就不接受（`precheck.rs:10-11`），不变 |
 
