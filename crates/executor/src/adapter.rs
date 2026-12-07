@@ -977,7 +977,14 @@ impl ExecStmt {
         }
         // `LowSlowQuery` and `SummaryStmt` must be called before recording `PrevStmt`.
         // a.LogSlowQuery / a.observeStmtFinishedForTopSQL: D14.2.
-        self.summary_stmt(sctx, err.is_none());
+        // glue: a statement that stops at a boundary stub (`blocked`) is not finished on the
+        // new stack: in fallback mode the prototype runs it again, so recording it here would
+        // count a failure that never happened, and keying the next COMMIT to it (the
+        // PrevStmtDigest written by `summary_stmt`) would be wrong.
+        let stopped_at_boundary = err.is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some());
+        if !stopped_at_boundary {
+            self.summary_stmt(sctx, err.is_none());
+        }
         // TiFlash query counters: TiFlash is DEF.MPP.
         self.update_prev_stmt(sctx);
         self.record_last_query_info(sctx, err);

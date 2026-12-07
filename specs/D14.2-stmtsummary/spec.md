@@ -132,10 +132,13 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **系统变量缓存重建不执行 `SetGlobal`**（#537）：其他节点修改这些全局变量后，本节点的缓存重建不调用 `SetGlobal` 钩子，选项要等本节点执行 `SET GLOBAL` 才生效。Go 由 `domain` 的 `NotifyUpdateSysVarCache` 调用钩子。门禁使用默认值，不受影响。
 - **`isInternal` 照搬 Go**：Go 的 `stmtSummaryByDigest.isInternal` 从不置为 true，`clearInternal` 实际上不删任何行（`statement_summary.go`）。新栈照搬。
 - **`COMMIT` 的 `PREV_SAMPLE_TEXT`**：Go 用 `SessionVars.PrevStmt`，新栈不保存（`update_prev_stmt`），该列为空（blocked-by:D14.2）。新栈不执行写事务，`COMMIT` 后面跟的前一条语句只会是读语句。
+- **只记新栈执行完的语句**：回退到原型执行的语句不记入 summary（原型没有 statements summary）。在新栈上停在边界桩（`blocked`）的语句也不记，`PrevStmtDigest` 不变：回退模式下原型会再执行一次，记下来就多算一次 Go 没有的错误（`FinishExecuteStmt` 中的检查）。所以 `fallback` 模式下行数和计数只反映新栈执行的部分；中间穿插了原型执行的语句时，`PrevStmtDigest` 指向的是新栈上最近执行完的语句，下一条单独的 `COMMIT` 会按它分组（Go 按真正的前一条）。门禁用 `strict` 模式，不受影响。
+- **边界检查提前到构建执行器时**：Go 在第一次 `retrieve`（Open 之后）创建读取器，未采集的列、evicted 表、cluster 表到那时才报错。新栈在构建 `MemTableReaderExec` 时先做同样的检查（`check_boundaries`），`blocked` 在 Open 之前返回，路由器还能回退；Open 之后才报会变成不能回退的错误。这只改变 `blocked` 出现的时机（这些列 Go 本身返回值，见 §3.4），不改变读到的行。
 
 ### 3.6 测试
 
 - 单元测试：map 的添加、过期、淘汰（evicted 列表）、选项变化、读取器的各列和 checker（`crates/observe/src/stmtsummary/*_tests.rs`，按 Go `statement_summary_test.go`、`evicted_test.go`、`reader_test.go`）；提取器（`crates/planner`）；`MemTableReaderExec`（`crates/executor/src/stmtsummary.rs`）。
+- 会话级测试 `uncollected_summary_column_stops_before_open_and_is_not_summarized`：读未采集的列在得到结果集之前返回 `blocked`（D15.1），该语句不记入 summary。
 - 会话级测试 `finished_statements_are_read_back_from_statements_summary`（`crates/session/src/tests.rs`）：新栈执行两条 `select ?` 语句后，在新栈上读 `statements_summary`，检查 8 列的名字、类型、长度、标志、字符集，以及行的值；digest 与 plan digest 与 v8.5.8 服务器对同一语句的结果相同。
 - govec：`explain` 领域新增 `stmtsummary_*` 记录（1028 条，与 §1.6 的 digest 记录一样放在 `explain` 领域，不另开领域：本块其余 390 个函数尚未移植），覆盖 `formatSQL`（含 `SetMaxSQLLength`、`maxSQLLength`）、`formatBackoffTypes`、`avgInt`、`avgFloat`、`convertEmptyToNil`、`StmtDigestKey.Init` / `Hash`；`crates/planner/tests/govec_explain.rs` 回放。`formatBackoffTypes` 的记录中次数互不相同：Go 对 map 的随机遍历结果做不稳定排序，次数相同时顺序不确定。`statement_summary.go` 中的其余函数（map 的状态机、绑定、RU）在豁免表中写明理由。
 

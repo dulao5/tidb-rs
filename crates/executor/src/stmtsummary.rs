@@ -130,16 +130,34 @@ impl StmtSummaryRetriever {
             return Ok(());
         }
         let reader = if is_evicted_table(&self.table.name.o) {
-            // glue: blocked-by:D14.2 (STATEMENTS_SUMMARY_EVICTED: initEvictedRowsReader, ToEvictedCountDatum)
-            return Err(blocked(
-                "D14.2",
-                "the evicted statements summary (initEvictedRowsReader)",
-            ));
+            return Err(evicted_table_blocked());
         } else {
             self.init_summary_rows_reader()?
         };
         self.rows_reader = Some(reader);
         Ok(())
+    }
+
+    /// Whether the reader can be created, checked when the executor is built: the evicted
+    /// table, the cluster tables and uncollected columns stop at a boundary stub. Go creates
+    /// the reader at the first `retrieve`; reporting `blocked` there, after Open, would leave
+    /// the router unable to fall back, so the same checks run here first and `retrieve` then
+    /// repeats them unchanged.
+    // glue: the boundary checks of ensureRowsReader / initSummaryRowsReader / NewStmtSummaryReader, before Open (router fallback)
+    fn check_boundaries(&self) -> Result<(), Error> {
+        if is_evicted_table(&self.table.name.o) {
+            return Err(evicted_table_blocked());
+        }
+        let columns: Vec<&str> = self.columns.iter().map(|c| c.name.o.as_str()).collect();
+        let instance_addr = cluster_table_instance_addr(&self.table.name.o)?;
+        new_stmt_summary_reader(
+            self.session.user.clone(),
+            self.session.has_process_priv,
+            &columns,
+            instance_addr,
+            Arc::clone(&self.session.tz),
+        )
+        .map(drop)
     }
 
     // go: stmtSummaryRetriever.initSummaryRowsReader L2 (the session values are the build-time ones, module doc)
@@ -189,6 +207,15 @@ impl RowsReader {
         let rest = self.rows.split_off(max_count);
         std::mem::replace(&mut self.rows, rest)
     }
+}
+
+/// The evicted statements summary table is not ported (initEvictedRowsReader).
+// glue: stub of stmtSummaryRetriever.initEvictedRowsReader, blocked-by:D14.2 (STATEMENTS_SUMMARY_EVICTED: initEvictedRowsReader, ToEvictedCountDatum)
+fn evicted_table_blocked() -> Error {
+    blocked(
+        "D14.2",
+        "the evicted statements summary (initEvictedRowsReader)",
+    )
 }
 
 // go: isClusterTable L1
@@ -276,6 +303,11 @@ pub fn build_stmt_summary_mem_table(
         has_process_priv: has_priv(sctx, tidb_base::mysql::ProcessPriv),
         tz: vars.stmt_ctx().time_zone(),
     };
+    let retriever =
+        build_stmt_summary_retriever(Arc::clone(&v.table), v.columns.clone(), extractor, session);
+    if let Retriever::StmtSummary(r) = &retriever {
+        r.check_boundaries()?;
+    }
     Ok(Box::new(MemTableReaderExec {
         base: new_base_executor_v2(
             vars,
@@ -285,12 +317,7 @@ pub fn build_stmt_summary_mem_table(
             Vec::new(),
         ),
         table: Arc::clone(&v.table),
-        retriever: build_stmt_summary_retriever(
-            Arc::clone(&v.table),
-            v.columns.clone(),
-            extractor,
-            session,
-        ),
+        retriever,
     }))
 }
 

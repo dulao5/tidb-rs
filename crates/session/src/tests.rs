@@ -6217,3 +6217,38 @@ fn finished_statements_are_read_back_from_statements_summary() {
         ]]
     );
 }
+
+/// Reading a statements summary column the new stack does not collect stops at its boundary
+/// stub when the executor is built, before Open, so the router can still fall back (Go
+/// creates the reader at the first `retrieve`; after Open a `blocked` cannot fall back). The
+/// statement that stopped there is not summarized: in fallback mode the prototype runs it
+/// again, so a row here would count an error that never happened.
+#[test]
+fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
+    use tidb_parser::auth::UserIdentity;
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    // A schema no other test uses keeps this test's rows apart in the process-wide summary.
+    s.vars_mut().current_db = "StmtSummaryBoundary".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let sql = "SELECT AVG_MEM FROM information_schema.statements_summary";
+    let err = match block_on(s.execute_stmt(parse(sql), sql)) {
+        Err(e) => e,
+        Ok(_) => panic!("{sql}: expected a boundary error before a record set"),
+    };
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D15.1"), "{err}");
+
+    let sql = "SELECT SCHEMA_NAME, EXEC_COUNT FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'stmtsummaryboundary'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(rows, Vec::<Vec<String>>::new());
+}
