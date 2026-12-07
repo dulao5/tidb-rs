@@ -6,7 +6,7 @@
 
 | # | 任务 | 块 | 函数 / Go 行 | 依赖 | 替换 PoC | 完成条件 | 状态 |
 |---|---|---|--:|---|---|---|---|
-| MP0 | 对照工具：每周 `tiflash` 部分的 `EXPLAIN` 比较与 `explain_equal` ratchet；govec 生成器的 `"tiflash"` 记录选项与固定 stream count（spec §6） | —（工具） | — | — | none | Go 对 Go 全部一致；第一次运行记下现状 | 未开始 |
+| MP0 | 对照工具：每周 `tiflash` 部分的 `EXPLAIN` 比较与 `explain_equal` ratchet；govec 生成器的 `"tiflash"` 记录选项与固定 stream count（spec §6） | —（工具） | — | — | none | Go 对 Go 全部一致；第一次运行记下现状 | 进行中（2026-12-07）：每周 `tiflash` 部分的 `EXPLAIN` 比较与自比较（本地 TiFlash playground 上 Go 对 Go 22/22 相同，`estRows` 按相对 1e-4 比较，见 spec §6.1）；`tiflash-expected.json` 的 `explain` 首值由代码推出（12 条 `blocked:<块>`、10 条 `prototype`、`explain_equal` 0），待下一次每周运行确认；govec：tracker `govec/domains/tiflash_opts.go` 的 `"tiflash"` / `engines` / `stream_count` 选项，`findbest` 9 条、`explain` 4 条冒烟记录（arm64；amd64 待 tracker CI），回放按块计数（`D10.1` 8、`DEF.MPP` 2，只用 `tikv` 的 3 条与 Go 相同） |
 | MP1 | exchange 算子、`ExchangeReceiver` 代价、`kv/mpp.go` 名字转换（spec §3.2） | D09.0、D10.1、D10.5、D10.9、DEF.MPP | 17 / 180 | MP0（govec 选项） | none | spec §5 MP1 | 未开始 |
 | MP2 | TiFlash 扫描变任务、`MppTask` 转根任务、exchange enforcer；执行检查（spec §4）；R62 说明改写 | D09.0、D10.1、D10.2 | 6 / 129 | MP1；spec §9.1 决定 1 | none | spec §5 MP2；删除 4 个 D10.1 桩 | 未开始 |
 | MP3 | MPP join（spec §3.4） | D10.1、D10.3 | 13 / 564 | MP2 | none | spec §5 MP3；删除 3 个桩 | 未开始 |

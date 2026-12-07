@@ -70,3 +70,19 @@ columns, partitioned tables, index paths, BatchPointGet) and pins the count per 
 | source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/explain-analyze`, rebased on tracker#206), 2021 records (the 1949 above unchanged, plus 72 `analyze`: 62, then 10 in FORMAT = 'cost_trace'; the replay counts the 10 `cost_trace` ones as boundary stubs, blocked-by:D02.2 and D10.9 (the optimizer trace), and pins the counts) |
 | `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `15e13d072d98fd509bbd48e88587514515c334147eac740c1f17f1bc5fc0eb25` |
 | `amd64/explain.jsonl.gz` | **not updated**: the amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the digest or analyze records. |
+
+## Domains "findbest" and "explain": TiFlash replica records (DEF.MPP part MP0, the tooling of the TiFlash / MPP planner)
+
+| | |
+|---|---|
+| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/{findbest,explain}.jsonl.gz` (branch `maya/mpp-explain-harness`): the earlier records unchanged (a byte-identical prefix), then the TiFlash replica option's smoke records (`sys/tiflash`, tracker `govec/domains/tiflash_opts.go`): a "tables" record with the tables that have a TiFlash replica (`tiflash_replica` `{Count: 1, Available: true}` in the table JSON), the records (options `tiflash`, `engines` = `tidb_isolation_read_engines`, `stream_count` = the pinned `tiflash_fine_grained_shuffle_stream_count`), and a "tables" record without replicas. findbest 3018 records (3007 + 11: 9 `plan`), explain 2027 (2021 + 6: 4 `plan`) |
+| `arm64/findbest.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `70e787ee0499af1851ee9e45667f3783acccb6ba22647faf6b6329ec6d5b2ac2` |
+| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64), sha256 `0b219a1c3e0e56d2cf4d74b2308f1e2096bc24be5a2693bbfe02a568f9ca0d0e` |
+| `amd64/*` | **not updated**: the amd64 files must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replays do not see these records and their boundary pins (below) do not hold on amd64. |
+
+The replays (`tests/govec_findbest.rs`, `tests/govec_explain.rs`) take the replica from the
+"tables" record and set the record's `engines` and `stream_count`. With TiFlash paths left the
+records stop at the TiFlash table scan (`blocked-by:D10.1`, findbest 4, explain 4) or the MPP
+hash join (`blocked-by:DEF.MPP`, findbest 2), pinned in `EXPECTED_BLOCKED`; with
+`tidb_isolation_read_engines = 'tikv'` (3 findbest records) the replica is filtered out and the
+plan equals Go's.

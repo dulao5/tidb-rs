@@ -480,6 +480,17 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
         vars.enable_inl_join_inner_multi_pattern = join["inl_multi"].as_bool() == Some(true);
         vars.enable_index_merge_join = join["index_merge_join"].as_bool() == Some(true);
     }
+    // The TiFlash replica option (the tracker's govec/domains/tiflash_opts.go;
+    // specs/DEF.MPP-mpp-planner/spec.md §6.2): the tables carry their replica from the
+    // "tables" record; the record sets tidb_isolation_read_engines and pins
+    // tiflash_fine_grained_shuffle_stream_count.
+    if let Some(engines) = opts["engines"].as_str() {
+        vars.set_system_var("tidb_isolation_read_engines", engines)
+            .unwrap();
+    }
+    if let Some(n) = opts["stream_count"].as_i64() {
+        vars.tiflash_fine_grained_shuffle_stream_count = n;
+    }
     let prev_ignore = opts["ignore_inlist"]
         .as_bool()
         .map(|b| IgnoreInlistPlanDigest.swap(b, Ordering::SeqCst));
@@ -1101,6 +1112,11 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // ported: the EXPLAIN ANALYZE cost_trace records of the tracker's explain domain stop in
     // the optimizer (crates/planner/src/core/optimizer.rs, blocked-by:D02.2) ...
     ("D02.2", 8),
+    // The TiFlash replica records (specs/DEF.MPP-mpp-planner/spec.md §6.2, part MP0): a table
+    // with a TiFlash replica stops at the TiFlash table scan
+    // (crates/planner/src/core/find_best_task.rs convert_to_table_scan, blocked-by:D10.1;
+    // MP2 removes it).
+    ("D10.1", 4),
     // ... or, for the point get and batch point get, in the fast plan's trace
     // (crates/planner/src/core/point_get_plan.rs, blocked-by:D10.9).
     ("D10.9", 2),

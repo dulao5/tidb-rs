@@ -1091,6 +1091,19 @@ def section_tiflash(status, cur, prev, lines, lost=None):
                  + (f", expected at most {exp} (`tiflash-expected.json`)" if exp is not None else "") + ". By blocker: "
                  + ", ".join(f"{k} {v}" for k, v in (cur.get("by_blocker") or {}).items())
                  + f" (`DEF.MPP`, the deferred TiFlash / MPP block: {cur.get('mpp_fallbacks')}).\n")
+    if "explain_equal" in cur:
+        ee, pe = cur.get("explain_equal"), (prev or {}).get("explain_equal")
+        d = f" ({ee - pe:+d} against the last run)" if isinstance(ee, int) and isinstance(pe, int) else ""
+        exp_e = (cur.get("gate") or {}).get("expected_explain_equal")
+        lines.append(f"**EXPLAIN equal to Go's** (`--new-stack=strict`, whole rows, `estRows` within a relative 1e-4): "
+                     f"**{ee}** of {len(cur.get('queries') or {})}{d}"
+                     + (f", expected at least {exp_e}" if exp_e is not None else "") + ". By state: "
+                     + ", ".join(f"{k} {v}" for k, v in (cur.get("explain_by_state") or {}).items()) + ".\n")
+    if "explain_self" in cur:
+        es = cur["explain_self"]
+        lines.append(f"Go-vs-Go EXPLAIN self-check: {es.get('equal')} of {es.get('queries')} equal"
+                     + (f" (not equal: {', '.join(f'{q} {v}' for q, v in es['not_equal'].items())})"
+                        if es.get("not_equal") else "") + ".\n")
     gate = cur.get("gate") or {}
     for w in gate.get("worse", []):
         lines.append(f"- **worse than expected**: {w}")
@@ -1106,12 +1119,13 @@ def section_tiflash(status, cur, prev, lines, lost=None):
         lines.append("Go TiDB's session (defaults): " + ", ".join(f"`{k}` = `{v}`" for k, v in settings.items())
                      + ". Go's engine per query: " + ", ".join(f"{k} {v}" for k, v in sorted(
                          (cur.get("go_engines") or {}).items())) + ".\n")
-    lines.append("| query | Go engine | `fallback` | rows equal | `strict` | rows equal |")
-    lines.append("|---|---|---|---|---|---|")
+    lines.append("| query | Go engine | `fallback` | rows equal | `strict` | rows equal | EXPLAIN (`strict`) |")
+    lines.append("|---|---|---|---|---|---|---|")
     for q, r in (cur.get("queries") or {}).items():
         fb, st = r.get("fallback") or {}, r.get("strict") or {}
         lines.append(f"| {q} | {r.get('go_engine', '—')} | {fb.get('outcome', '—')} | "
-                     f"{tiflash_tpch.equal_cell(fb)} | {st.get('outcome', '—')} | {tiflash_tpch.equal_cell(st)} |")
+                     f"{tiflash_tpch.equal_cell(fb)} | {st.get('outcome', '—')} | {tiflash_tpch.equal_cell(st)} "
+                     f"| {r.get('explain', '—')} |")
     lines.append("")
 
 
@@ -1624,8 +1638,10 @@ def main():
     if status.get("integrationtest") == "fail" and integration(args.inp) is not None:
         status["integrationtest"] = "ok"
     wrong = wrong_results(args.inp, accepted)
-    # The tiflash part's ratchet (tiflash-expected.json): a statement worse than expected, or more
-    # statements off the new stack, is RED whatever the part's exit status said.
+    # The tiflash part's ratchet (tiflash-expected.json): a statement worse than expected, more
+    # statements off the new stack, an EXPLAIN state worse than expected, fewer EXPLAIN equal to
+    # Go's, or a Go-vs-Go EXPLAIN self-check that is not all equal, is RED whatever the part's
+    # exit status said.
     tf_worse = ((load(args.inp, "tiflash-queries.json") or {}).get("gate") or {}).get("worse")
     if tf_worse and "tiflash" in status:
         wrong["tiflash"] = f"{len(tf_worse)} statements worse than tiflash-expected.json"

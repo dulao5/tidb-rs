@@ -768,7 +768,8 @@ class TiflashTest(unittest.TestCase):
             for line, proto, path, reason, verdict in rows:
                 f.write(f"{layer}\tq\t{line}\t{proto}\t{path}\t{reason}\t{verdict}\t0\n")
 
-    def queries_json(self, d, expected=None, q2_fallback=("fallback", "DEF.MPP", "match"), q2_binary=True):
+    def queries_json(self, d, expected=None, q2_fallback=("fallback", "DEF.MPP", "match"), q2_binary=True,
+                     explain=None, explain_self=None, write_expected=False):
         """tiflash_tpch.py report on two queries: Q1 on the new stack, Q2 stopping at DEF.MPP.
         Returns (tiflash-queries.json, stdout, exit status)."""
         q = f"{d}/queries.sql"
@@ -790,6 +791,16 @@ class TiflashTest(unittest.TestCase):
         if expected is not None:
             write(d, "expected.json", expected)
             cmd += ["--expected", f"{d}/expected.json"]
+        # tiflash_tpch.py explain's JSON, {Qn: state} (None: not given; "absent": a path that
+        # does not exist, the explain step did not run).
+        for flag, states in (("--explain", explain), ("--explain-self", explain_self)):
+            if states == "absent":
+                cmd += [flag, f"{d}/absent-{flag[2:]}.json"]
+            elif states is not None:
+                write(d, f"{flag[2:]}.json", {"queries": {q: {"explain": v} for q, v in states.items()}})
+                cmd += [flag, f"{d}/{flag[2:]}.json"]
+        if write_expected:
+            cmd += ["--write-expected", f"{d}/written.json"]
         out = subprocess.run(cmd, capture_output=True, text=True)
         self.assertIn(out.returncode, (0, 1), out.stderr)
         with open(f"{d}/run/tiflash-queries.json") as f:
@@ -1041,6 +1052,178 @@ class PlanMatchTest(unittest.TestCase):
                 self.assertRegex(dg, r"^[0-9a-f]{64}$", w)
                 self.assertIn(v["status"], ("partial", "mismatch", "missing"), dg)
                 self.assertIsInstance(v["text"], str)
+
+
+class TiflashExplainTest(unittest.TestCase):
+    """The `tiflash` part's EXPLAIN comparison (spec DEF.MPP §6.1, part MP0): the comparison and
+    its one normalization, the state per query, the ratchet and the Go-vs-Go self-check."""
+
+    COLS = ["id", "estRows", "task", "access object", "operator info"]
+
+    @staticmethod
+    def tt():
+        sys.path.insert(0, HERE)
+        import tiflash_tpch
+        return tiflash_tpch
+
+    def res(self, *rows, cols=None):
+        return {"columns": cols or self.COLS, "rows": [list(r) for r in rows]}
+
+    def test_comparison_is_whole_rows_with_est_rows_within_tolerance(self):
+        t = self.tt()
+        row = ("TableReader_45", "150000.00", "root", "", "MppVersion: 3, data:ExchangeSender_44")
+        scan = ("└─TableFullScan_24", "25.00", "mpp[tiflash]", "table:nation", "keep order:false")
+        a = self.res(row, scan)
+        self.assertIsNone(t.explain_diff(a, self.res(row, scan)))
+        # Go's own run-to-run spread of estRows (2e-5) is equal; 1% is not.
+        self.assertIsNone(t.explain_diff(a, self.res(row[:1] + ("149997.00",) + row[2:], scan)))
+        self.assertIn("row 1", t.explain_diff(a, self.res(row[:1] + ("151500.00",) + row[2:], scan)))
+        # Plan ids, tasks, operator info, the order of the rows and the column names compare exactly.
+        self.assertIn("row 1", t.explain_diff(a, self.res(("TableReader_46",) + row[1:], scan)))
+        self.assertIn("row 2", t.explain_diff(a, self.res(row, scan[:2] + ("cop[tiflash]",) + scan[3:])))
+        self.assertIn("row 2", t.explain_diff(a, self.res(row, scan[:4] + ("keep order:false, stats:pseudo",))))
+        self.assertIsNotNone(t.explain_diff(a, self.res(scan, row)))
+        self.assertIn("1 rows", t.explain_diff(a, self.res(row)))
+        self.assertIn("columns", t.explain_diff(a, self.res(row, scan, cols=self.COLS[:4] + ["info"])))
+        # estRows is the only number compared with a tolerance.
+        self.assertFalse(t.cells_equal("operator info", "1.00000", "1.00001"))
+        self.assertFalse(t.cells_equal("estRows", "N/A", "1.00"))
+        # Errors: equal when both sides fail with the same code.
+        self.assertIsNone(t.explain_diff({"error": [1105, "x"]}, {"error": [1105, "y"]}))
+        self.assertIn("error 1235", t.explain_diff(a, {"error": [1235, "blocked"]}))
+
+    def test_state_from_the_route_trace(self):
+        t = self.tt()
+        a = self.res(("Projection_4", "1.00", "root", "", "1->Column#1"))
+        b = self.res(("Projection_5", "1.00", "root", "", "1->Column#1"))
+        blocked = {"error": [1235, "not supported yet"]}
+        self.assertEqual(t.explain_state(a, a, ("new", "ok")), "equal")
+        self.assertEqual(t.explain_state(a, b, ("new", "ok")), "differs")
+        self.assertEqual(t.explain_state(a, blocked, ("new", "ok")), "differs")
+        self.assertEqual(t.explain_state(a, blocked, ("poc", "D10.1")), "blocked:D10.1")
+        self.assertEqual(t.explain_state(a, blocked, ("poc", "DEF.MPP")), "blocked:DEF.MPP")
+        self.assertEqual(t.explain_state(a, blocked, ("poc", "ast")), "prototype")
+        self.assertEqual(t.explain_state(a, blocked, "not routed (rejected before routing)"),
+                         "unmeasured:not routed (rejected before routing)")
+        self.assertEqual(t.explain_state({"error": [1105, "x"]}, blocked, ("poc", "D10.1")),
+                         "unmeasured:Go error 1105")
+        # The self-check has no route: Go against Go.
+        self.assertEqual(t.explain_state(a, a, None), "equal")
+        self.assertEqual(t.explain_state(a, b, None), "differs")
+
+    def test_route_trace_is_read_like_tidb_ab(self):
+        import http.server
+        import threading
+        t = self.tt()
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.path)
+                body = b"7\tpoc\tD10.1\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(t.route_get(f"127.0.0.1:{srv.server_port}", 42), (7, "poc", "D10.1"))
+            self.assertEqual(seen, ["/debug/route?conn=42"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ratchet_ranks(self):
+        t = self.tt()
+        exp = {"explain_equal": 1, "explain": {"Q1": "equal", "Q2": "blocked:D10.1", "Q3": "prototype",
+                                               "Q4": "differs"}}
+        same = dict(exp["explain"])
+        self.assertEqual(t.explain_gate(same, exp), ([], []))
+        # Worse: equal -> differs, blocked -> prototype, a query that is no longer measured.
+        w, i = t.explain_gate({**same, "Q1": "differs", "Q2": "prototype", "Q4": "unmeasured:x"}, exp)
+        self.assertEqual(w, ["Q1 EXPLAIN: equal -> differs", "Q2 EXPLAIN: blocked:D10.1 -> prototype",
+                             "Q4 EXPLAIN: differs -> unmeasured:x", "0 EXPLAIN equal to Go's, 1 expected"])
+        w, _ = t.explain_gate({k: v for k, v in same.items() if k != "Q3"}, exp)
+        self.assertEqual(w, ["Q3 EXPLAIN: prototype -> missing"])
+        # Improved: up a rank, or another block at the same rank; more equal than expected.
+        w, i = t.explain_gate({**same, "Q2": "blocked:DEF.MPP", "Q3": "blocked:D10.7", "Q4": "equal"}, exp)
+        self.assertEqual(w, [])
+        self.assertEqual(i, ["Q2 EXPLAIN: blocked:D10.1 -> blocked:DEF.MPP (another block)",
+                             "Q3 EXPLAIN: prototype -> blocked:D10.7", "Q4 EXPLAIN: differs -> equal",
+                             "2 EXPLAIN equal to Go's, 1 expected: raise the expected file"])
+        # A query not in the file must be equal.
+        w, _ = t.explain_gate({**same, "Q5": "differs"}, exp)
+        self.assertEqual(w, ["Q5 EXPLAIN: not in the expected file (differs)"])
+        # The Go-vs-Go self-check: anything but equal is RED, and so is a missing one.
+        w, _ = t.explain_gate(same, exp, {"Q1": "equal", "Q8": "differs"})
+        self.assertEqual(w, ["Q8 EXPLAIN: Go against itself is differs (the comparison is not stable)"])
+        w, _ = t.explain_gate(same, exp, {})
+        self.assertEqual(w, ["Go-vs-Go EXPLAIN self-check: not run"])
+
+    EXPECTED = dict(TiflashTest.EXPECTED, explain_equal=1, explain={"Q1": "equal", "Q2": "blocked:DEF.MPP"})
+    SELF = {"Q1": "equal", "Q2": "equal"}
+
+    def test_report_carries_explain_and_its_ratchet(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            run = TiflashTest.queries_json
+            res, table, rc = run(TiflashTest(), d, self.EXPECTED, explain=self.EXPECTED["explain"],
+                                 explain_self=self.SELF, write_expected=True)
+            self.assertEqual(rc, 0, table)
+            self.assertEqual(res["explain_equal"], 1)
+            self.assertEqual(res["explain_by_state"], {"blocked:DEF.MPP": 1, "equal": 1})
+            self.assertEqual(res["queries"]["Q2"]["explain"], "blocked:DEF.MPP")
+            self.assertEqual(res["explain_self"], {"equal": 2, "queries": 2, "not_equal": {}})
+            self.assertIn("| Q2 | mpp | DEF.MPP / pre-routing failure | yes | DEF.MPP | no answer (1235) "
+                          "| blocked:DEF.MPP |", table)
+            with open(f"{d}/written.json") as f:
+                written = json.load(f)
+            self.assertEqual((written["explain_equal"], written["explain"]), (1, self.EXPECTED["explain"]))
+            # Q1's EXPLAIN no longer equal: RED, in tiflash_tpch.py and in the report.
+            res, _, rc = run(TiflashTest(), d, self.EXPECTED, explain={"Q1": "differs", "Q2": "blocked:DEF.MPP"},
+                             explain_self=self.SELF)
+            self.assertEqual(rc, 1)
+            self.assertIn("Q1 EXPLAIN: equal -> differs", res["gate"]["worse"])
+            write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok"})
+            rc, first = report(f"{d}/run", parts="tiflash")
+            self.assertEqual(rc, 1, first)
+            text = read(f"{d}/run/report.md")
+            self.assertIn("**EXPLAIN equal to Go's** (`--new-stack=strict`, whole rows, `estRows` within a "
+                          "relative 1e-4): **0** of 2, expected at least 1", text)
+            self.assertIn("Q1 EXPLAIN: equal -> differs", text)
+
+    def test_missing_explain_or_unstable_self_check_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            run = TiflashTest.queries_json
+            # The explain step did not run (the strict tidb-rs did not come up).
+            res, _, rc = run(TiflashTest(), d, self.EXPECTED, explain="absent", explain_self=self.SELF)
+            self.assertEqual(rc, 1)
+            self.assertIn("Q1 EXPLAIN: equal -> not run", res["gate"]["worse"])
+            # Go's EXPLAIN of Q2 differs from itself.
+            res, _, rc = run(TiflashTest(), d, self.EXPECTED, explain=self.EXPECTED["explain"],
+                             explain_self={"Q1": "equal", "Q2": "differs"})
+            self.assertEqual(rc, 1)
+            self.assertEqual(res["gate"]["worse"],
+                             ["Q2 EXPLAIN: Go against itself is differs (the comparison is not stable)"])
+            res, _, rc = run(TiflashTest(), d, self.EXPECTED, explain=self.EXPECTED["explain"],
+                             explain_self="absent")
+            self.assertEqual(res["gate"]["worse"], ["Go-vs-Go EXPLAIN self-check: not run"])
+
+    def test_shipped_expected_file_has_explain_for_every_query(self):
+        t = self.tt()
+        with open(os.path.join(HERE, "tiflash-expected.json")) as f:
+            exp = json.load(f)
+        self.assertEqual(sorted(exp["explain"], key=lambda q: int(q[1:])), [f"Q{i}" for i in range(1, 23)])
+        self.assertEqual(exp["explain_equal"], sum(1 for v in exp["explain"].values() if v == "equal"))
+        self.assertTrue(all(t.explain_rank(v) >= 0 for v in exp["explain"].values()), exp["explain"])
+        self.assertTrue(all(v.split(":")[1] and t.BLOCK_NAME.match(v.split(":")[1])
+                            for v in exp["explain"].values() if v.startswith("blocked:")))
 
 
 class TikvHeaderTest(unittest.TestCase):

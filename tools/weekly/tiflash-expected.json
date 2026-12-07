@@ -1,5 +1,5 @@
 {
- "_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, --new-stack=fallback round). A ratchet: the part is RED when a statement gets worse or not_new_stack rises; lower it (--write-expected) when statements move to the new stack.",
+ "_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, --new-stack=fallback round; `explain`: EXPLAIN against the --new-stack=strict tidb-rs). A ratchet: the part is RED when a statement gets worse, not_new_stack rises, a query's EXPLAIN state ranks lower or explain_equal falls; rewrite it (--write-expected) when they improve.",
  "not_new_stack": 20,
  "statements": {
   "Q1 ps": {
@@ -178,5 +178,30 @@
    "outcome": "prototype-rejected",
    "equal": null
   }
+ },
+ "explain_equal": 0,
+ "explain": {
+  "Q1": "blocked:D10.1",
+  "Q2": "prototype",
+  "Q3": "blocked:DEF.MPP",
+  "Q4": "prototype",
+  "Q5": "blocked:DEF.MPP",
+  "Q6": "blocked:D10.1",
+  "Q7": "blocked:D10.7",
+  "Q8": "blocked:DEF.MPP",
+  "Q9": "blocked:DEF.MPP",
+  "Q10": "blocked:DEF.MPP",
+  "Q11": "prototype",
+  "Q12": "blocked:DEF.MPP",
+  "Q13": "blocked:DEF.MPP",
+  "Q14": "blocked:DEF.MPP",
+  "Q15": "prototype",
+  "Q16": "prototype",
+  "Q17": "prototype",
+  "Q18": "prototype",
+  "Q19": "blocked:D10.7",
+  "Q20": "prototype",
+  "Q21": "prototype",
+  "Q22": "prototype"
  }
 }

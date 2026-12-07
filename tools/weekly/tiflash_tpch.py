@@ -19,6 +19,22 @@
         (`not_new_stack`, with the breakdown `by_blocker`; `mpp_fallbacks` is its DEF.MPP line);
         it goes to 0 when the slice is done. With --expected, exit 1 when a statement got worse
         than the expected file or the total rose (a ratchet that only shrinks).
+        --explain tiflash-explain.json --explain-self tiflash-explain-self.json: also the EXPLAIN
+        comparison (below), per query `explain`, the count `explain_equal`, and its ratchet.
+    tiflash_tpch.py explain --a host:port [--b host:port --b-status host:port] --queries queries.sql
+            --json tiflash-explain.json
+        EXPLAIN (default format) of every query on Go TiDB (--a) and on tidb-rs (--b, run with
+        --new-stack=strict and --route-trace; --b-status: its status address), after the setup
+        section on Go TiDB. Per query `explain`: `equal` (the new stack planned it and the result
+        is Go's), `differs` (the new stack planned it, another result), `blocked:<block>` (the
+        new stack stopped at a boundary stub of <block>), `prototype` (the router left it to the
+        prototype), or `unmeasured:<why>`. Without --b: the Go-vs-Go self-check, the same
+        comparison of Go TiDB against itself in a second session (every query must be `equal`:
+        the comparison is stable).
+        The column names and every cell of every row, in order, are compared as Go prints them
+        (spec DEF.MPP §6.1), including the plan ids in `id`; the one normalization is `estRows`,
+        compared within a relative 1e-4 (EST_ROWS_RTOL: Go's own estRows varies run to run).
+        Every query runs once on both sides first (a warm-up that loads the statistics).
 """
 
 import argparse
@@ -27,6 +43,7 @@ import os
 import re
 import sys
 import time
+import urllib.request
 from collections import Counter
 
 # The block whose fallbacks this part counts: the deferred TiFlash / MPP block.
@@ -81,6 +98,13 @@ def cmd_replicas(args):
     print(f"TiFlash replicas available: {', '.join(tables)}")
 
 
+def setup_statements(path):
+    """The statements of the `-- ab:setup` section of queries.sql (Q15's view)."""
+    text = open(path).read()
+    setup = text[text.index("-- ab:setup"):text.index("-- ab:test")]
+    return [s.strip() for s in re.sub(r"--[^\n]*", "", setup).split(";") if s.strip()]
+
+
 def engine_of(tasks):
     if any(t.startswith("mpp[") for t in tasks):
         return "mpp"
@@ -100,11 +124,8 @@ def cmd_engines(args):
         settings = dict(zip(("tidb_isolation_read_engines", "tidb_allow_mpp", "tidb_enforce_mpp"),
                             map(str, cur.fetchone())))
         # Q15 reads the view of the setup section.
-        text = open(args.queries).read()
-        setup = text[text.index("-- ab:setup"):text.index("-- ab:test")]
-        for stmt in re.sub(r"--[^\n]*", "", setup).split(";"):
-            if stmt.strip():
-                cur.execute(stmt)
+        for stmt in setup_statements(args.queries):
+            cur.execute(stmt)
         for name, _, sql in queries(args.queries):
             try:
                 # Not FORMAT='brief': on v8.5.8 with TiFlash, EXPLAIN FORMAT='brief' of Q11 fails
@@ -118,6 +139,146 @@ def cmd_engines(args):
                 out[name] = {"engine": "error", "error": str(e)[:200]}
             print(name, out[name], flush=True)
     json.dump({"settings": settings, "queries": out}, open(args.json, "w"), indent=1)
+
+
+# --- The EXPLAIN comparison (spec DEF.MPP §6.1, part MP0) ---------------------------------------
+
+# Its states, from best to worst: the ratchet (tiflash-expected.json `explain`) only lets a query
+# move up. `blocked:<block>` (the new stack planned up to a boundary stub) is above `prototype`
+# (the router did not let the new stack plan it); a move between two blocks is the same rank.
+EXPLAIN_RANK = {"equal": 3, "differs": 2, "blocked": 1, "prototype": 0}
+
+
+def explain_rank(state):
+    """The rank of an `explain` state; -1 for `unmeasured:...`, `missing`, `not run`."""
+    return EXPLAIN_RANK.get(state.split(":", 1)[0], -1)
+
+
+def explain_result(cur, sql):
+    """{"columns": [...], "rows": [[...]]} of EXPLAIN <sql>, or {"error": [code, message]}.
+    Cells as the server sent them (pymysql's text values; NULL stays None): no normalization."""
+    try:
+        cur.execute("EXPLAIN " + sql)
+        return {"columns": [d[0] for d in cur.description or ()],
+                "rows": [[None if v is None else str(v) for v in r] for r in cur.fetchall()]}
+    except Exception as e:  # noqa: BLE001 - an error is a result too (compared by code)
+        args = getattr(e, "args", ())
+        code = args[0] if args and isinstance(args[0], int) else None
+        return {"error": [code, str(args[1] if len(args) > 1 else e)[:300]]}
+
+
+# The one normalization of the EXPLAIN comparison: `estRows` compares as a number within this
+# relative tolerance. Go v8.5.8 itself is not stable there: on TPC-H SF 1 with TiFlash replicas,
+# EXPLAIN of Q3, Q7, Q8 and Q10 gives one of two estRows for the operators above some joins, run
+# after run, even within one session (e.g. Q10 `149997.00` / `150000.00`, Q8 `6825.58` /
+# `6825.72`), at most 2.1e-5 apart (the Go-vs-Go self-check, 2026-12-07). Every other cell,
+# and the operators, plan ids, tasks and their order, compare exactly.
+EST_ROWS_RTOL = 1e-4
+
+
+def cells_equal(column, x, y):
+    if x == y:
+        return True
+    if column != "estRows" or x is None or y is None:
+        return False
+    try:
+        fx, fy = float(x), float(y)
+    except ValueError:
+        return False
+    return abs(fx - fy) <= EST_ROWS_RTOL * max(abs(fx), abs(fy))
+
+
+def explain_diff(a, b):
+    """None when the two EXPLAIN results are the same (column names, then every row, whole, in
+    order, `estRows` within EST_ROWS_RTOL; two errors with the same code), else the first
+    difference in one line."""
+    if "error" in a or "error" in b:
+        if "error" in a and "error" in b and a["error"][0] == b["error"][0]:
+            return None
+        def brief(r):
+            return f"error {r['error'][0]}: {r['error'][1]}" if "error" in r else f"{len(r['rows'])} rows"
+        return f"A {brief(a)} vs B {brief(b)}"
+    if a["columns"] != b["columns"]:
+        return f"columns {a['columns']} vs {b['columns']}"
+    for i, (ra, rb) in enumerate(zip(a["rows"], b["rows"])):
+        if len(ra) != len(rb) or not all(cells_equal(c, x, y) for c, x, y in zip(a["columns"], ra, rb)):
+            return f"row {i + 1}: {ra} vs {rb}"
+    if len(a["rows"]) != len(b["rows"]):
+        return f"{len(a['rows'])} rows vs {len(b['rows'])} rows"
+    return None
+
+
+def explain_state(go, rs, route):
+    """The `explain` state of one query. `route`: (engine, reason) of tidb-rs's route trace for
+    the statement, or a string (why the route is unknown); None in the Go-vs-Go self-check."""
+    if route is None:
+        return "equal" if explain_diff(go, rs) is None else "differs"
+    if "error" in go:
+        return f"unmeasured:Go error {go['error'][0]}"
+    if isinstance(route, str):
+        return f"unmeasured:{route}"
+    engine, reason = route
+    if engine == "new":
+        return "equal" if explain_diff(go, rs) is None else "differs"
+    if BLOCK_NAME.match(reason):
+        return f"blocked:{reason}"
+    return "prototype"
+
+
+def route_get(status, conn):
+    """tidb-rs's route trace (`GET /debug/route?conn=<c>`, as tools/ab census.rs): (seq, engine,
+    reason) of the last statement routed on that connection."""
+    with urllib.request.urlopen(f"http://{status}/debug/route?conn={conn}", timeout=5) as r:
+        f = r.read().decode().rstrip("\n").split("\t", 2)
+    return int(f[0]), (f[1] if len(f) > 1 else ""), (f[2] if len(f) > 2 else "")
+
+
+def cmd_explain(args):
+    a = connect(args.a, args.db)
+    with a.cursor() as cur:
+        for stmt in setup_statements(args.queries):
+            cur.execute(stmt)
+    selfcheck = not args.b
+    # The self-check: a second session on Go TiDB, after the first one ran every query.
+    b = connect(args.a if selfcheck else args.b, args.db)
+    # Warm-up: one EXPLAIN of every query on both sides first, not compared. The first EXPLAIN
+    # after the data load loads column statistics, and until then Go prints e.g.
+    # `stats:partial[r_regionkey:allEvicted]` in `operator info` (Q2, Q5 in the self-check).
+    for conn in (a, b):
+        for _, _, sql in queries(args.queries):
+            with conn.cursor() as cur:
+                explain_result(cur, sql)
+    out = {}
+    for name, _, sql in queries(args.queries):
+        with a.cursor() as cur:
+            go = explain_result(cur, sql)
+        out[name] = {"go": go}
+    for name, _, sql in queries(args.queries):
+        route = None
+        with b.cursor() as cur:
+            if selfcheck:
+                rs = explain_result(cur, sql)
+            else:
+                conn = b.thread_id()
+                try:
+                    before = route_get(args.b_status, conn)[0]
+                except Exception:  # noqa: BLE001 - as ab: no trace yet on this connection
+                    before = 0
+                rs = explain_result(cur, sql)
+                try:
+                    seq, engine, reason = route_get(args.b_status, conn)
+                    route = (engine, reason) if seq > before else "not routed (rejected before routing)"
+                except Exception as e:  # noqa: BLE001
+                    route = f"route trace: {e}"
+        q = out[name]
+        q.update(rs=rs, route=list(route) if isinstance(route, tuple) else route,
+                 explain=explain_state(q["go"], rs, route), diff=explain_diff(q["go"], rs))
+        print(name, q["explain"], q["diff"] or "", flush=True)
+    res = {"mode": "self" if selfcheck else "new-stack", "queries": out,
+           "explain_equal": sum(1 for q in out.values() if q["explain"] == "equal")}
+    json.dump(res, open(args.json, "w"), indent=1)
+    if selfcheck and res["explain_equal"] != len(out):
+        raise SystemExit(1)
 
 
 def census_rows(out_dir):
@@ -243,15 +404,58 @@ def gate(table, not_new, expected):
     return {"worse": worse, "improved": improved, "expected_not_new_stack": total}
 
 
+def explain_gate(explain, expected, self_check=None):
+    """The EXPLAIN ratchet (tiflash-expected.json `explain` and `explain_equal`): (worse, improved).
+
+    `explain`: {Qn: state} of this run. Worse (RED): a query whose state ranks lower than the
+    expected one (explain_rank: equal > differs > blocked:<block> > prototype > unmeasured /
+    missing), a query not in the file that is not `equal`, fewer `equal` queries than
+    `explain_equal`, and any query of the Go-vs-Go self-check (`self_check`, {Qn: state}; None:
+    not given) that is not `equal`: the comparison itself is not stable. Improved: a higher rank,
+    another block at the same rank, more `equal` queries than expected (raise the file)."""
+    worse, improved = [], []
+    exp = expected.get("explain")
+    if exp is not None:
+        for q in sorted(set(exp) | set(explain), key=lambda q: (len(q), q)):
+            was, now = exp.get(q), explain.get(q, "missing")
+            if was is None:
+                if now != "equal":
+                    worse.append(f"{q} EXPLAIN: not in the expected file ({now})")
+            elif now != was:
+                rw, rn = explain_rank(was), explain_rank(now)
+                if rn < rw:
+                    worse.append(f"{q} EXPLAIN: {was} -> {now}")
+                else:
+                    improved.append(f"{q} EXPLAIN: {was} -> {now}" + (" (another block)" if rn == rw else ""))
+    n, total = sum(1 for v in explain.values() if v == "equal"), expected.get("explain_equal")
+    if total is not None and n < total:
+        worse.append(f"{n} EXPLAIN equal to Go's, {total} expected")
+    elif total is not None and n > total:
+        improved.append(f"{n} EXPLAIN equal to Go's, {total} expected: raise the expected file")
+    if self_check is not None:
+        if not self_check:
+            worse.append("Go-vs-Go EXPLAIN self-check: not run")
+        for q, st in self_check.items():
+            if st != "equal":
+                worse.append(f"{q} EXPLAIN: Go against itself is {st} (the comparison is not stable)")
+    return worse, improved
+
+
 def expected_of(table, not_new):
     """The expected file for the current run (--write-expected)."""
-    return {"_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, "
-                        "--new-stack=fallback round). A ratchet: the part is RED when a statement gets worse "
-                        "or not_new_stack rises; lower it (--write-expected) when statements move to the new stack.",
-            "not_new_stack": not_new,
-            "statements": {f"{name} {p}": {"outcome": v["outcome"], "equal": v["equal"]}
-                           for name, row in table.items()
-                           for p, v in row["fallback"].get("protocols", {}).items()}}
+    out = {"_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, "
+                       "--new-stack=fallback round; `explain`: EXPLAIN against the --new-stack=strict "
+                       "tidb-rs). A ratchet: the part is RED when a statement gets worse, not_new_stack "
+                       "rises, a query's EXPLAIN state ranks lower or explain_equal falls; rewrite it "
+                       "(--write-expected) when they improve.",
+           "not_new_stack": not_new,
+           "statements": {f"{name} {p}": {"outcome": v["outcome"], "equal": v["equal"]}
+                          for name, row in table.items()
+                          for p, v in row["fallback"].get("protocols", {}).items()}}
+    if any("explain" in row for row in table.values()):
+        out["explain_equal"] = sum(1 for row in table.values() if row.get("explain") == "equal")
+        out["explain"] = {name: row["explain"] for name, row in table.items() if "explain" in row}
+    return out
 
 
 def lost_with_tiflash(table, tpch_rows):
@@ -269,6 +473,15 @@ def lost_with_tiflash(table, tpch_rows):
     return out
 
 
+def load_explain(path):
+    """{Qn: explain state} of a `tiflash_tpch.py explain` JSON, or None when it is missing."""
+    try:
+        with open(path) as f:
+            return {q: v["explain"] for q, v in json.load(f)["queries"].items()}
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def cmd_report(args):
     qs = queries(args.queries)
     engines = json.load(open(args.engines)) if args.engines else {"queries": {}}
@@ -276,11 +489,14 @@ def cmd_report(args):
     for mode, d in (("fallback", args.fallback), ("strict", args.strict)):
         rows = census_rows(d) if d else None
         rounds[mode] = per_query(rows, qs) if rows is not None else None
+    explain = load_explain(args.explain) if args.explain else None
     table = {}
     for name, line, _ in qs:
         row = {"line": line, "go_engine": engines["queries"].get(name, {}).get("engine", "missing")}
         for mode, pq in rounds.items():
             row[mode] = summarize(pq.get(name)) if pq is not None else {"outcome": "not run", "equal": None}
+        if args.explain:
+            row["explain"] = (explain or {}).get(name, "not run")
         table[name] = row
     totals = {}
     for mode, pq in rounds.items():
@@ -307,6 +523,15 @@ def cmd_report(args):
            # that do not run on the new stack (with the breakdown by blocker); 0 when it is done.
            "not_new_stack": fb.get("not_new_stack"), "by_blocker": fb.get("by_blocker"),
            "mpp_fallbacks": fb.get("mpp_fallbacks")}
+    self_check = None
+    if args.explain:
+        res["explain_equal"] = sum(1 for r in table.values() if r["explain"] == "equal")
+        res["explain_by_state"] = dict(sorted(Counter(r["explain"] for r in table.values()).items()))
+    if args.explain_self:
+        self_check = load_explain(args.explain_self) or {}
+        res["explain_self"] = {"equal": sum(1 for v in self_check.values() if v == "equal"),
+                               "queries": len(self_check),
+                               "not_equal": {q: v for q, v in self_check.items() if v != "equal"}}
     if args.without_tiflash:
         res["lost_with_tiflash"] = lost_with_tiflash(table, census_rows(args.without_tiflash))
     code = 0
@@ -316,19 +541,31 @@ def cmd_report(args):
         except OSError:
             expected = {}
         res["gate"] = gate(table, fb.get("not_new_stack", 0), expected)
+        if args.explain or args.explain_self:
+            w, i = explain_gate({n: r["explain"] for n, r in table.items() if "explain" in r},
+                                expected if args.explain else {}, self_check)
+            res["gate"]["worse"] += w
+            res["gate"]["improved"] += i
+            res["gate"]["expected_explain_equal"] = expected.get("explain_equal")
         code = 1 if res["gate"]["worse"] else 0
     if args.write_expected and rounds["fallback"] is not None:
         with open(args.write_expected, "w") as f:
             json.dump(expected_of(table, fb.get("not_new_stack", 0)), f, indent=1)
             f.write("\n")
     json.dump(res, open(args.json, "w"), indent=1)
-    print("| query | Go engine | rs fallback | rows equal | rs strict | rows equal |")
-    print("|---|---|---|---|---|---|")
+    print("| query | Go engine | rs fallback | rows equal | rs strict | rows equal | EXPLAIN |")
+    print("|---|---|---|---|---|---|---|")
     for name, r in table.items():
         print(f"| {name} | {r['go_engine']} | {r['fallback']['outcome']} | {equal_cell(r['fallback'])} "
-              f"| {r['strict']['outcome']} | {equal_cell(r['strict'])} |")
+              f"| {r['strict']['outcome']} | {equal_cell(r['strict'])} | {r.get('explain', '—')} |")
     print(f"\nnot on the new stack (fallback round): {res['not_new_stack']}; by blocker: "
           f"{json.dumps(res['by_blocker'])}")
+    if args.explain:
+        print(f"EXPLAIN equal to Go's (strict): {res['explain_equal']}; by state: "
+              f"{json.dumps(res['explain_by_state'])}")
+    if "explain_self" in res:
+        print(f"Go-vs-Go EXPLAIN self-check: {res['explain_self']['equal']} of "
+              f"{res['explain_self']['queries']} equal")
     for k in ("worse", "improved"):
         for line in (res.get("gate") or {}).get(k, []):
             print(f"{k}: {line}")
@@ -358,9 +595,21 @@ def main():
     p.add_argument("--write-expected", help="write the current outcomes as the expected file")
     p.add_argument("--without-tiflash", help="the tpch part's ab-tpch-fallback (census.tsv), for "
                    "the queries lost with TiFlash")
+    p.add_argument("--explain", help="tiflash_tpch.py explain's JSON against the strict tidb-rs")
+    p.add_argument("--explain-self", help="tiflash_tpch.py explain's JSON of the Go-vs-Go self-check")
+    p.add_argument("--json", required=True)
+    p = sub.add_parser("explain")
+    p.add_argument("--a", default="127.0.0.1:27000")
+    p.add_argument("--b", help="tidb-rs (--new-stack=strict --route-trace); omitted: Go-vs-Go self-check")
+    p.add_argument("--b-status", help="tidb-rs's status address (route trace)")
+    p.add_argument("--db", default="tpch")
+    p.add_argument("--queries", required=True)
     p.add_argument("--json", required=True)
     args = ap.parse_args()
-    {"replicas": cmd_replicas, "engines": cmd_engines, "report": cmd_report}[args.cmd](args)
+    if args.cmd == "explain" and args.b and not args.b_status:
+        ap.error("--b needs --b-status (the route trace names the block a statement stopped at)")
+    {"replicas": cmd_replicas, "engines": cmd_engines, "report": cmd_report,
+     "explain": cmd_explain}[args.cmd](args)
 
 
 if __name__ == "__main__":

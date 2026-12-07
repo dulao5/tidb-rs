@@ -34,8 +34,10 @@
 #             --new-stack=strict; tiflash_tpch.py reports per query what ran it on tidb-rs (new
 #             stack, or the blocker: DEF.MPP, the deferred TiFlash / MPP block, another block,
 #             prototype-rejected, pre-routing failure) and whether the rows equal Go's. The progress
-#             number is the statements off the new stack; tiflash-expected.json is a ratchet (RED
-#             when a statement gets worse or the total rises); 1 TiKV + 1 TiFlash
+#             number is the statements off the new stack; then EXPLAIN of every query on Go and
+#             on the strict tidb-rs (tiflash_tpch.py explain; equal / differs / blocked:<block> /
+#             prototype), with a Go-vs-Go self-check; tiflash-expected.json is a ratchet (RED
+#             when a statement or an EXPLAIN gets worse or the total rises); 1 TiKV + 1 TiFlash
 #
 # Environment: TIDB_RS_BIN (tidb-server, default target/release/tidb-server), TIDB_AB_BIN
 # (default target/release/ab), SYSBENCH_TIME (seconds per run, default 20),
@@ -704,6 +706,12 @@ tiflash)
     worst() { if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
     python3 "$root/tools/weekly/tiflash_tpch.py" engines --a "$a" --db tpch --queries "$queries" \
         --json "$out/tiflash-go-engines.json" >"$out/tiflash-go-engines.log" 2>&1 || worst 2
+    # The Go-vs-Go EXPLAIN self-check (spec DEF.MPP §6.1): the comparison of step 3 run against
+    # Go TiDB itself; every query must be equal (exit 1 otherwise: the report's ratchet makes it
+    # RED), or the comparison is not stable.
+    python3 "$root/tools/weekly/tiflash_tpch.py" explain --a "$a" --db tpch --queries "$queries" \
+        --json "$out/tiflash-explain-self.json" >"$out/tiflash-explain-self.log" 2>&1
+    case $? in 0|1) ;; *) worst 2 ;; esac
     # 1. --new-stack=fallback: a DEF.MPP stub sends the statement to the PoC (census reason DEF.MPP).
     if ROUTE_TRACE=1 start_fallback; then
         "$ab" -a "$a" -b "$bf" --b-status "127.0.0.1:$fallback_status_port" --census-layer tiflash-fallback \
@@ -721,27 +729,34 @@ tiflash)
             file "$queries" >"$out/ab-tiflash-strict.log" 2>&1; worst $?
         curl -sf "http://127.0.0.1:$strict_status_port/metrics" | grep '^tidbrs_route_total' \
             >"$out/tiflash-strict-routes.txt" || worst 2
+        # 3. EXPLAIN of every query on Go TiDB and on the strict tidb-rs, whole rows (spec DEF.MPP
+        # §6.1): per query equal / differs / blocked:<block> / prototype (its route trace).
+        python3 "$root/tools/weekly/tiflash_tpch.py" explain --a "$a" --b "$bs" \
+            --b-status "127.0.0.1:$strict_status_port" --db tpch --queries "$queries" \
+            --json "$out/tiflash-explain.json" >"$out/tiflash-explain.log" 2>&1 || worst 2
     else
         worst 2
     fi
     python3 "$root/tools/weekly/tiflash_tpch.py" report --queries "$queries" \
         --engines "$out/tiflash-go-engines.json" --fallback "$out/ab-tiflash-fallback" \
         --strict "$out/ab-tiflash-strict" --expected "$root/tools/weekly/tiflash-expected.json" \
+        --explain "$out/tiflash-explain.json" --explain-self "$out/tiflash-explain-self.json" \
         --json "$out/tiflash-queries.json" >"$out/tiflash-queries.md" 2>"$out/tiflash-queries.log"
-    # 1: a statement got worse than tiflash-expected.json, or the total rose (RED).
+    # 1: a statement or an EXPLAIN got worse than tiflash-expected.json, the total rose, or the
+    # Go-vs-Go EXPLAIN self-check was not all equal (RED).
     gate=$?
     if [ "$gate" = 1 ]; then worst 1; elif [ "$gate" != 0 ]; then worst 2; fi
     # The progress number: statements off the new stack (mpp_fallbacks: its DEF.MPP line).
-    nn=$(python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps(r['not_new_stack']), json.dumps(r['mpp_fallbacks']))" \
-        "$out/tiflash-queries.json" 2>/dev/null) || nn="null null"
-    read -r not_new mpp <<<"$nn"
+    nn=$(python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps(r['not_new_stack']), json.dumps(r['mpp_fallbacks']), json.dumps(r.get('explain_equal')))" \
+        "$out/tiflash-queries.json" 2>/dev/null) || nn="null null null"
+    read -r not_new mpp explain_equal <<<"$nn"
     [ "$not_new" = null ] && worst 2
     write_status "$(status_of "$rc")" "{\"queries\": \"tiflash-queries.json\", \"not_new_stack\": $not_new,
-        \"mpp_fallbacks\": $mpp, \"exit\": $rc}"
+        \"mpp_fallbacks\": $mpp, \"explain_equal\": $explain_equal, \"exit\": $rc}"
     exit "$rc"
     ;;
 *)
-    sed -n '2,37p' "$0" >&2
+    sed -n '2,39p' "$0" >&2
     exit 2
     ;;
 esac
