@@ -1548,6 +1548,114 @@ class SlowLogMatchTest(unittest.TestCase):
                         allowed = ("partial", "missing") if field == "_pairing" else ("mismatch", "blocked")
                         self.assertIn(st, allowed, f"{section}/{w}/{dg}/{field}")
 
+    def test_build_warm_stats_queries_groups_tables_and_types(self):
+        sys.path.insert(0, HERE)
+        import slowlog_match as sm
+        rows = [
+            ("orders", "o_id", "int"),
+            ("orders", "o_entry_d", "datetime"),
+            ("orders", "o_comment", "varchar"),
+            ("orders", "o_total", "decimal"),
+            ("t`1", "c`1", "date"),
+            ("t`1", "c_time", "time"),
+            ("t`1", "c_json", "json"),
+        ]
+        qs = sm.build_warm_stats_queries("tpcc", rows)
+        self.assertEqual([t for t, _ in qs], ["orders", "t`1"])
+        self.assertEqual(
+            qs[0][1],
+            "EXPLAIN SELECT 1 FROM `tpcc`.`orders` WHERE `o_id` = 0 AND `o_entry_d` = '2000-01-01' "
+            "AND `o_comment` = '' AND `o_total` = 0",
+        )
+        self.assertEqual(
+            qs[1][1],
+            "EXPLAIN SELECT 1 FROM `tpcc`.`t``1` WHERE `c``1` = '2000-01-01' "
+            "AND `c_time` = '00:00:00' AND `c_json` = '{}'",
+        )
+
+    def test_warm_table_on_cursor_retries_pseudo_and_timeout_and_fails_closed(self):
+        sys.path.insert(0, HERE)
+        import slowlog_match as sm
+
+        class FakeCursor:
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self._next = []
+                self.executed = []
+
+            def execute(self, sql):
+                self.executed.append(sql)
+                self._next = self._responses.pop(0)
+
+            def fetchall(self):
+                return self._next
+
+        # 1. Transient stats:pseudo then sync-load timeout warning, then clean real stats -> succeeds.
+        clock = [0.0]
+        sleeps = []
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        cur = FakeCursor([
+            [("TableFullScan_4", "10000", "cop[tikv]", "table:orders", "keep order:false, stats:pseudo")],
+            [],
+            [("TableFullScan_4", "3000", "cop[tikv]", "table:orders", "keep order:false")],
+            [("Warning", 1105, "sync load stats timeout")],
+            [("TableFullScan_4", "3000", "cop[tikv]", "table:orders", "keep order:false")],
+            [],
+        ])
+        sm._warm_table_on_cursor(
+            cur, "127.0.0.1:27002", "tpcc", "orders", "EXPLAIN SELECT 1 FROM `tpcc`.`orders`",
+            expect_real_stats=True, deadline=5.0, retry_interval_s=0.2,
+            sleep_fn=fake_sleep, now_fn=lambda: clock[0],
+        )
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(sum(1 for s in cur.executed if s.startswith("EXPLAIN")), 3)
+
+        # 2. Persistent stats:pseudo past deadline fails closed.
+        clock = [0.0]
+        cur_fail = FakeCursor([
+            [("TableFullScan_4", "10000", "cop[tikv]", "table:orders", "keep order:false, stats:pseudo")],
+            [],
+            [("TableFullScan_4", "10000", "cop[tikv]", "table:orders", "keep order:false, stats:pseudo")],
+            [],
+        ])
+        with self.assertRaises(RuntimeError) as ctx:
+            sm._warm_table_on_cursor(
+                cur_fail, "127.0.0.1:27002", "tpcc", "orders", "EXPLAIN SELECT 1 FROM `tpcc`.`orders`",
+                expect_real_stats=True, deadline=0.2, retry_interval_s=0.2,
+                sleep_fn=fake_sleep, now_fn=lambda: clock[0],
+            )
+        self.assertIn("stats:pseudo", str(ctx.exception))
+
+        # 3. Persistent sync-load warning past deadline fails closed even on empty/un-analyzed table.
+        clock = [0.0]
+        cur_timeout = FakeCursor([
+            [("TableFullScan_4", "10000", "cop[tikv]", "table:empty_t", "keep order:false, stats:pseudo")],
+            [("Warning", 1105, "sync-load timed out and fell back to pseudo stats")],
+        ])
+        with self.assertRaises(RuntimeError) as ctx:
+            sm._warm_table_on_cursor(
+                cur_timeout, "127.0.0.1:27002", "tpcc", "empty_t", "EXPLAIN SELECT 1 FROM `tpcc`.`empty_t`",
+                expect_real_stats=False, deadline=0.0, retry_interval_s=0.2,
+                sleep_fn=fake_sleep, now_fn=lambda: clock[0],
+            )
+        self.assertIn("sync-load", str(ctx.exception))
+
+        # 4. Legitimate stats:pseudo on empty/un-analyzed table (expect_real_stats=False) passes without retry.
+        cur_empty = FakeCursor([
+            [("TableFullScan_4", "10000", "cop[tikv]", "table:empty_t", "keep order:false, stats:pseudo")],
+            [],
+        ])
+        sm._warm_table_on_cursor(
+            cur_empty, "127.0.0.1:27002", "tpcc", "empty_t", "EXPLAIN SELECT 1 FROM `tpcc`.`empty_t`",
+            expect_real_stats=False, deadline=5.0, retry_interval_s=0.2,
+            sleep_fn=fake_sleep, now_fn=lambda: 0.0,
+        )
+        self.assertEqual(sum(1 for s in cur_empty.executed if s.startswith("EXPLAIN")), 1)
+
 
 class TiflashExplainTest(unittest.TestCase):
     """The `tiflash` part's EXPLAIN comparison (spec DEF.MPP §6.1, part MP0): the comparison and

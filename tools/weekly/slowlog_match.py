@@ -32,6 +32,7 @@ import json
 import os
 import re
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -1049,6 +1050,173 @@ def read_file_slice(path, offset=0):
         return f.read().decode("utf-8", errors="replace")
 
 
+def _stats_warm_literal(data_type):
+    dt = (data_type or "").lower()
+    if dt in ("date", "datetime", "timestamp"):
+        return "'2000-01-01'"
+    if dt == "time":
+        return "'00:00:00'"
+    if dt in ("char", "varchar", "text", "tinytext", "mediumtext", "longtext",
+              "binary", "varbinary", "blob", "tinyblob", "mediumblob", "longblob",
+              "enum", "set"):
+        return "''"
+    if dt == "json":
+        return "'{}'"
+    return "0"
+
+
+def _quote_ident(name):
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def build_warm_stats_queries(db, column_rows):
+    """Build one EXPLAIN per base table referencing every column in a pushed-down equality
+    predicate so CollectPredicateColumnsPoint + SyncWaitStatsLoadPoint load all column and index
+    histograms into allLoaded state (#891). Runs without USE <db> (qualified db.tbl) so it does
+    not pollute SCHEMA_NAME = db."""
+    by_table = {}
+    for tbl, col, dtype in column_rows:
+        by_table.setdefault(tbl, []).append((col, dtype))
+    queries = []
+    qdb = _quote_ident(db)
+    for tbl, cols in by_table.items():
+        preds = " AND ".join(
+            f"{_quote_ident(col)} = {_stats_warm_literal(dtype)}" for col, dtype in cols
+        )
+        queries.append((tbl, f"EXPLAIN SELECT 1 FROM {qdb}.{_quote_ident(tbl)} WHERE {preds}"))
+    return queries
+
+
+WARM_STATS_TIMEOUT_S = 15.0
+WARM_STATS_RETRY_INTERVAL_S = 0.2
+
+
+def _explain_has_pseudo_stats(rows):
+    return any("stats:pseudo" in str(cell) for row in (rows or ()) for cell in row)
+
+
+def _warnings_have_sync_load_timeout(warning_rows):
+    for row in (warning_rows or ()):
+        msg = " ".join(str(cell) for cell in row).lower()
+        if "sync load stats" in msg or "sync-load" in msg:
+            return True
+    return False
+
+
+def _warm_table_on_cursor(
+    cur,
+    ep,
+    db,
+    tbl,
+    sql,
+    expect_real_stats,
+    deadline,
+    retry_interval_s=WARM_STATS_RETRY_INTERVAL_S,
+    sleep_fn=time.sleep,
+    now_fn=time.monotonic,
+):
+    """Run one table's warm EXPLAIN on `cur`, retrying briefly if a table with persisted
+    analyzed stats still shows `stats:pseudo` or if `SHOW WARNINGS` reports a sync-load timeout.
+    Raises RuntimeError if the condition persists past `deadline`."""
+    while True:
+        cur.execute(sql)
+        explain_rows = cur.fetchall()
+        cur.execute("SHOW WARNINGS")
+        warning_rows = cur.fetchall()
+        has_pseudo = expect_real_stats and _explain_has_pseudo_stats(explain_rows)
+        has_timeout = _warnings_have_sync_load_timeout(warning_rows)
+        if not has_pseudo and not has_timeout:
+            return
+        reasons = []
+        if has_pseudo:
+            reasons.append("stats:pseudo")
+        if has_timeout:
+            warn_msgs = "; ".join(str(r[-1]) for r in warning_rows if r)
+            reasons.append(f"sync-load warning ({warn_msgs})")
+        now = now_fn()
+        if now >= deadline:
+            raise RuntimeError(
+                f"stats warm-load for {db}.{tbl} on {ep} did not complete before deadline: "
+                + ", ".join(reasons)
+            )
+        sleep_fn(min(retry_interval_s, max(0.0, deadline - now)))
+
+
+def _warm_stats(
+    ep_a,
+    ep_b,
+    db,
+    timeout_s=WARM_STATS_TIMEOUT_S,
+    retry_interval_s=WARM_STATS_RETRY_INTERVAL_S,
+):
+    """Synchronously load all column and index histograms for every base table in `db` on both
+    servers. Needed alongside lite-init-stats=false because Go TiDB started before CREATE TABLE +
+    ANALYZE skips non-handle col==nil in Update(), and InitStats leaves columns allEvicted
+    (null_count-only not_null_ratio=0 on nullable fixed-width columns) while predicates promote
+    them to allLoaded (#891).
+
+    Fail-closed: verifies against `mysql.stats_meta` + `mysql.stats_histograms` on `ep_a` which
+    base tables have persisted stats, retries briefly if `EXPLAIN` still reports `stats:pseudo`
+    or `SHOW WARNINGS` reports a sync-load timeout (e.g. under strict tidb-rs's 100 ms default
+    sync wait), and raises if stats still fail to load before `timeout_s`."""
+    conn_a = plan_match.connect(ep_a)
+    try:
+        with conn_a.cursor() as cur:
+            cur.execute(
+                "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE "
+                "FROM information_schema.columns c "
+                "JOIN information_schema.tables t "
+                "  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME "
+                "WHERE c.TABLE_SCHEMA = %s AND t.TABLE_TYPE = 'BASE TABLE' "
+                "ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+                (db,),
+            )
+            col_rows = cur.fetchall()
+            cur.execute(
+                "SELECT t.TABLE_NAME "
+                "FROM information_schema.tables t "
+                "JOIN mysql.stats_meta m ON m.table_id = t.TIDB_TABLE_ID "
+                "WHERE t.TABLE_SCHEMA = %s AND t.TABLE_TYPE = 'BASE TABLE' "
+                "  AND m.count > 0 "
+                "  AND EXISTS (SELECT 1 FROM mysql.stats_histograms h WHERE h.table_id = m.table_id)",
+                (db,),
+            )
+            tables_with_stats = {row[0] for row in cur.fetchall()}
+    finally:
+        conn_a.close()
+
+    queries = build_warm_stats_queries(db, col_rows)
+    if not queries:
+        return []
+
+    for ep in (ep_a, ep_b):
+        conn = plan_match.connect(ep)
+        try:
+            with conn.cursor() as cur:
+                try:
+                    cur.execute("SET SESSION tidb_stats_load_sync_wait = 10000")
+                except Exception as e:  # noqa: BLE001
+                    # strict tidb-rs does not yet support SET SESSION tidb_stats_load_sync_wait
+                    # (error 1235); its default 100 ms sync wait is used there instead.
+                    if "1235" not in str(e):
+                        raise
+                deadline = time.monotonic() + timeout_s
+                for tbl, sql in queries:
+                    _warm_table_on_cursor(
+                        cur,
+                        ep,
+                        db,
+                        tbl,
+                        sql,
+                        expect_real_stats=(tbl in tables_with_stats),
+                        deadline=deadline,
+                        retry_interval_s=retry_interval_s,
+                    )
+        finally:
+            conn.close()
+    return [tbl for tbl, _ in queries]
+
+
 def cmd_setup(args):
     doc = {"a": args.a, "b": args.b}
     try:
@@ -1056,6 +1224,8 @@ def cmd_setup(args):
         doc["b_file"] = _configure_slow_log(args.b, args.b_file, args.b_dir)
         doc["a_threshold"] = 0
         doc["b_threshold"] = 0
+        if args.db:
+            doc["warmed_tables"] = _warm_stats(args.a, args.b, args.db)
     except Exception as e:  # noqa: BLE001
         doc["error"] = f"slowlog setup failed: {str(e)[:300]}"
         with open(args.json, "w") as f:
@@ -1249,6 +1419,7 @@ def main():
     p.add_argument("--a-dir", help="base directory if Go @@tidb_slow_query_file is relative")
     p.add_argument("--b-file", help="explicit tidb-rs slow log path (from --log-slow-query)")
     p.add_argument("--b-dir", help="base directory if B @@tidb_slow_query_file is relative")
+    p.add_argument("--db", help="database whose base tables should have all stats sync-loaded on both servers")
     p.add_argument("--json", required=True)
 
     p = sub.add_parser("snapshot")

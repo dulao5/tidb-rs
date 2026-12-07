@@ -89,8 +89,12 @@ without its comparison is INCOMPLETE.
 **Slow log & statements summary** (#887; `specs/D14.2-stmtsummary/spec.md` §5.6).
 The `tpch`, `tpcc` and `ab` parts also compare the slow log and `information_schema.statements_summary_history`
 of the strict tidb-rs against Go TiDB field by field (`tools/weekly/slowlog_match.py`). Each part
-starts strict tidb-rs with `--log-slow-query`, sets `SET GLOBAL tidb_slow_log_threshold = 0` on both
-servers and reads it back (INCOMPLETE if either fails), snapshots byte offsets and summary counters
+starts both Go TiDB and strict tidb-rs with full stats loading (`lite-init-stats = false`,
+`force-init-stats = true`) plus `--log-slow-query` on strict tidb-rs, sets
+`SET GLOBAL tidb_slow_log_threshold = 0` on both servers and reads it back (INCOMPLETE if either
+fails), sync-loads all column and index histograms for the workload database on both servers
+(`slowlog_match.py setup --db`, #891, so `Binary_plan` `estCost` does not depend on which columns
+earlier rounds touched), snapshots byte offsets and summary counters
 before each workload, and after the workload pairs slow log records by `(Digest, SQL, Prepared)`
 (k-th to k-th) and summary deltas by `(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`. `Plan` and `Binary_plan`
 are decoded by the Go server (`tidb_decode_plan`, `tidb_decode_binary_plan`), dropping `actRows`,
