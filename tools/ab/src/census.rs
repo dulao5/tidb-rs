@@ -41,6 +41,10 @@ pub const LAYERS: &[&str] = &[
     "tpcc",
     "tpcc-fallback",
     "tpcc-strict",
+    // TPC-H with TiFlash replicas (weekly `tiflash` part): the statements that stop at the
+    // deferred TiFlash / MPP block (DEF.MPP), in fallback and in strict mode.
+    "tiflash-fallback",
+    "tiflash-strict",
 ];
 
 /// Fault injections that prove the gate goes red (`--gate-fault`, hidden).

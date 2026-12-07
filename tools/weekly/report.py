@@ -69,7 +69,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
                                 "scripts"))
 import check_rulings  # noqa: E402
 
-PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tiflash_tpch  # noqa: E402
+
+PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest", "tiflash")
 # Census layers (tools/ab/src/census.rs LAYERS) and the part that runs each.
 CENSUS_LAYERS = {
     "workload": "ab",
@@ -80,6 +83,8 @@ CENSUS_LAYERS = {
     "tpcc-fallback": "tpcc",
     "tpcc-strict": "tpcc",
     "integrationtest": "integrationtest",
+    "tiflash-fallback": "tiflash",
+    "tiflash-strict": "tiflash",
 }
 CENSUS_COLUMNS = ["layer", "expected", "total", "new_stack", "fallback", "error", "skipped",
                   "new_stack_equal", "negative_control", "status"]
@@ -93,6 +98,8 @@ RESULT_DIRS = {
     "ab-tpcc-fallback": "tpcc",
     "ab-tpcc-strict": "tpcc",
     "ab-integrationtest": "integrationtest",
+    "ab-tiflash-fallback": "tiflash",
+    "ab-tiflash-strict": "tiflash",
 }
 # Accepted integration-test mismatches (tidb-rs bugs with an issue, nondeterministic results),
 # keyed by "test:line": not RED, reported as known. --it-expected overrides the path.
@@ -1049,6 +1056,58 @@ def section_tpch(classified, times, prev_times, lines, fb_classified=None, fb_ti
     lines.append("")
 
 
+def tiflash_lost(base, cur):
+    """Queries the new stack runs without TiFlash (the tpch part's fallback round in this run,
+    ab-tpch-fallback/census.tsv) but not with TiFlash replicas; None without the tpch part."""
+    hits = sorted(glob.glob(os.path.join(base, "**", "ab-tpch-fallback", "census.tsv"), recursive=True)) \
+        if base else []
+    if not hits or not cur:
+        return None
+    return tiflash_tpch.lost_with_tiflash(cur.get("queries") or {},
+                                          tiflash_tpch.census_rows(os.path.dirname(hits[0])))
+
+
+def section_tiflash(status, cur, prev, lines, lost=None):
+    """TPC-H with TiFlash replicas (the `tiflash` part, tools/weekly/tiflash_tpch.py): per query,
+    Go's engine and what ran it on tidb-rs. The progress number of the TiFlash / MPP slice is
+    the statements off the new stack, by blocker (0 when it is done); tiflash-expected.json is
+    its ratchet."""
+    lines.append("## TPC-H with TiFlash replicas (TiFlash / MPP slice)\n")
+    if not cur:
+        why = (status or {}).get("error")
+        lines.append(f"_Not run{f' ({why})' if why else ''}._\n")
+        return
+    n, pn = cur.get("not_new_stack"), (prev or {}).get("not_new_stack")
+    delta = f" ({n - pn:+d} against the last run)" if isinstance(n, int) and isinstance(pn, int) else ""
+    exp = (cur.get("gate") or {}).get("expected_not_new_stack")
+    lines.append(f"**Statements not on the new stack** (`--new-stack=fallback`, both protocols): **{n}**{delta}"
+                 + (f", expected at most {exp} (`tiflash-expected.json`)" if exp is not None else "") + ". By blocker: "
+                 + ", ".join(f"{k} {v}" for k, v in (cur.get("by_blocker") or {}).items())
+                 + f" (`DEF.MPP`, the deferred TiFlash / MPP block: {cur.get('mpp_fallbacks')}).\n")
+    gate = cur.get("gate") or {}
+    for w in gate.get("worse", []):
+        lines.append(f"- **worse than expected**: {w}")
+    for w in gate.get("improved", []):
+        lines.append(f"- improved (lower `tools/weekly/tiflash-expected.json`): {w}")
+    if gate.get("worse") or gate.get("improved"):
+        lines.append("")
+    if lost is not None:
+        lines.append("Lost with TiFlash (the new stack runs them without TiFlash, `tpch` part, but not with "
+                     "TiFlash replicas): " + (", ".join(lost) if lost else "none") + ".\n")
+    settings = cur.get("settings") or {}
+    if settings:
+        lines.append("Go TiDB's session (defaults): " + ", ".join(f"`{k}` = `{v}`" for k, v in settings.items())
+                     + ". Go's engine per query: " + ", ".join(f"{k} {v}" for k, v in sorted(
+                         (cur.get("go_engines") or {}).items())) + ".\n")
+    lines.append("| query | Go engine | `fallback` | rows equal | `strict` | rows equal |")
+    lines.append("|---|---|---|---|---|---|")
+    for q, r in (cur.get("queries") or {}).items():
+        fb, st = r.get("fallback") or {}, r.get("strict") or {}
+        lines.append(f"| {q} | {r.get('go_engine', '—')} | {fb.get('outcome', '—')} | "
+                     f"{tiflash_tpch.equal_cell(fb)} | {st.get('outcome', '—')} | {tiflash_tpch.equal_cell(st)} |")
+    lines.append("")
+
+
 def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines,
                  latency=None):
     lines.append("## TPC-C read workload (tools/ab tpcc, C5)\n")
@@ -1480,6 +1539,11 @@ def main():
     if status.get("integrationtest") == "fail" and integration(args.inp) is not None:
         status["integrationtest"] = "ok"
     wrong = wrong_results(args.inp, accepted)
+    # The tiflash part's ratchet (tiflash-expected.json): a statement worse than expected, or more
+    # statements off the new stack, is RED whatever the part's exit status said.
+    tf_worse = ((load(args.inp, "tiflash-queries.json") or {}).get("gate") or {}).get("worse")
+    if tf_worse and "tiflash" in status:
+        wrong["tiflash"] = f"{len(tf_worse)} statements worse than tiflash-expected.json"
     for p, why in wrong.items():
         if p in status:
             status[p] = "fail"
@@ -1662,6 +1726,10 @@ def main():
         section_tpcc(load(args.inp, "tpcc.json"), cur_tpcc, cur_tpcc_fb, cur_tpcc_strict,
                      tpcc_strict_routes(args.inp), tpcc_strict_routes(args.previous),
                      tpcc_strict_blocks(args.inp), lines, {m: tpcc_latency(args.inp, m) for m in MODES})
+    if "tiflash" in expected:
+        cur_tf = load(args.inp, "tiflash-queries.json")
+        section_tiflash(load(args.inp, "tiflash.json"), cur_tf, load(args.previous, "tiflash-queries.json"),
+                        lines, tiflash_lost(args.inp, cur_tf))
     if "integrationtest" in expected:
         section_integration(load(args.inp, "integrationtest.json"), cur_it, prev_it, lines, accepted)
     if cen_rows or cen_problems:

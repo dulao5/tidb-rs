@@ -27,13 +27,22 @@
 #             TiDB's tests/integrationtest from the reference tree (tidb-reference.lock) through
 #             `ab integrationtest` (hybrid mode: everything on Go TiDB, reads also on tidb-rs and
 #             compared), with tools/ab/integrationtest.toml; 1 TiKV
+#   tiflash   TPC-H queries 1-22 on a cluster with one TiFlash node, every TPC-H table with a
+#             TiFlash replica (AVAILABLE = 1), Go's default session settings: Go's engine per query
+#             (tikv / tiflash / mpp), then tidb-ab against --new-stack=fallback and
+#             --new-stack=strict; tiflash_tpch.py reports per query what ran it on tidb-rs (new
+#             stack, or the blocker: DEF.MPP, the deferred TiFlash / MPP block, another block,
+#             prototype-rejected, pre-routing failure) and whether the rows equal Go's. The progress
+#             number is the statements off the new stack; tiflash-expected.json is a ratchet (RED
+#             when a statement gets worse or the total rises); 1 TiKV + 1 TiFlash
 #
 # Environment: TIDB_RS_BIN (tidb-server, default target/release/tidb-server), TIDB_AB_BIN
 # (default target/release/ab), SYSBENCH_TIME (seconds per run, default 20),
 # SYSBENCH_THREADS (default "1 8"), TPCC_WAREHOUSES (default 1), TPCC_REGIONS (default 4),
 # TPCC_PER_TEMPLATE (default 50), IT_TIDB_DIR (an existing tests/integrationtest/t; default:
 # the reference tree's), IT_TESTS (tests or prefixes for `ab integrationtest`; default: see the part),
-# IT_BUDGET (seconds, default 2400), IT_STATS_LEASE (tidb-rs's `[performance] stats-lease` in the
+# IT_BUDGET (seconds, default 2400), TIFLASH_WAIT (seconds the tiflash part waits for the TiFlash
+# replicas, default 1200), IT_STATS_LEASE (tidb-rs's `[performance] stats-lease` in the
 # integrationtest part, default 100ms), IT_ANALYZE_WAIT_MS (ab's wait after each ANALYZE on Go TiDB, about two of
 # those leases, default 200), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
 # strict tidb-rs uses RS_STATUS_PORT + 1; the fallback tidb-rs uses RS_STATUS_PORT + 2).
@@ -58,12 +67,16 @@ out=$(cd "$out" && pwd)
 bin=${TIDB_RS_BIN:-$root/target/release/tidb-server}
 ab=${TIDB_AB_BIN:-$root/target/release/ab}
 # 1-TiKV cluster of scripts/playground.sh defaults: Go TiDB 27000 (status 33080), PD 25379.
-a=127.0.0.1:27000 b=127.0.0.1:27001 pd=127.0.0.1:25379
+# WEEKLY_PORT_OFFSET / WEEKLY_TAG run a part locally next to another playground (another
+# offset and tag); the tidb-rs ports below do not move.
+port_offset=${WEEKLY_PORT_OFFSET:-23000}
+go_port=$((4000 + port_offset)) go_status=127.0.0.1:$((10080 + port_offset))
+a=127.0.0.1:$go_port b=127.0.0.1:27001 pd=127.0.0.1:$((2379 + port_offset))
 status_port=${RS_STATUS_PORT:-10081}
 # The strict and fallback tidb-rs instances for side-by-side comparisons (#612, #626).
 bs=127.0.0.1:27002 strict_status_port=$((status_port + 1))
 bf=127.0.0.1:27003 fallback_status_port=$((status_port + 2))
-export PLAYGROUND_TAG=weekly-$part PLAYGROUND_OFFSET=23000
+export PLAYGROUND_TAG=${WEEKLY_TAG:-weekly-$part} PLAYGROUND_OFFSET=$port_offset
 
 rs_pid= strict_pid= fallback_pid=
 stop_rs() {
@@ -95,7 +108,7 @@ start_cluster() {
     "$root/tools/tikv-patched.sh" --inspect-pd "$pd" >"$out/tikv-build.json" \
         2>>"$out/$part-playground.log" || return 2
     if [ "${LOAD_SBTEST:-1}" = 1 ]; then
-        "$root/scripts/sysbench-prepare.sh" -P 27000 -t 1 -s 100000 -r 8 >>"$out/$part-playground.log" 2>&1 || return 2
+        "$root/scripts/sysbench-prepare.sh" -P "$go_port" -t 1 -s 100000 -r 8 >>"$out/$part-playground.log" 2>&1 || return 2
     fi
     # RS_EXTRA_ARGS: e.g. --new-stack=fallback (the integrationtest part). ROUTE_TRACE=1: the
     # parts whose tidb-ab runs take a census. Never on the performance parts (sysbench, the
@@ -187,7 +200,7 @@ cpu_seconds() { awk '/^process_cpu_seconds_total([[:space:]]|\{)/ { print $NF; e
 cpu_line() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:--}" >>"$out/$part-cpu.tsv"; }
 # cpu_mark <mode> <start|end> <tidb-rs status host:port>: both servers of the 1-TiKV cluster.
 cpu_mark() {
-    cpu_line "$1" go "$2" "$(curl -fsS --max-time 3 http://127.0.0.1:33080/metrics 2>/dev/null | cpu_seconds)"
+    cpu_line "$1" go "$2" "$(curl -fsS --max-time 3 "http://$go_status/metrics" 2>/dev/null | cpu_seconds)"
     cpu_line "$1" tidb-rs "$2" "$(curl -fsS --max-time 3 "http://$3/metrics" 2>/dev/null | cpu_seconds)"
 }
 # fallback_routes <tidb-rs status host:port>: tidbrs_route_total of the --new-stack=fallback
@@ -275,7 +288,7 @@ sysbench)
     rc=0 rc_off=0 rc_fb=0
     # -A / -B: each server's CPU seconds per run (scripts/sysbench-run.sh); --histogram: sysbench's
     # own latency histogram in the raw output, for p50 / p99 of every workload.
-    sb=(-T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" -x --histogram=on -A 127.0.0.1:33080)
+    sb=(-T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" -x --histogram=on -A "$go_status")
     cpu_mark off start "127.0.0.1:$status_port"
     for w in oltp_point_select oltp_read_only; do
         "$root/scripts/sysbench-run.sh" compare -a "$a" -b "$b" -W "$w" -o "$out/sysbench-$w" \
@@ -405,7 +418,7 @@ faults)
     ;;
 tpch)
     ROUTE_TRACE=1 LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$root/tools/weekly/tpch/tidb.toml start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
-    tiup bench tpch --sf "${TPCH_SF:-1}" -H 127.0.0.1 -P 27000 -D tpch -T 4 prepare --analyze --dropdata \
+    tiup bench tpch --sf "${TPCH_SF:-1}" -H 127.0.0.1 -P "$go_port" -D tpch -T 4 prepare --analyze --dropdata \
         >"$out/tpch-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpch prepare failed"}'; exit 2; }
     rc=0 rc_off=0 rc_fb=0 mode=off
     worst() {
@@ -456,7 +469,7 @@ tpch)
     ;;
 tpcc)
     ROUTE_TRACE=1 LOAD_SBTEST=0 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
-    "$root/scripts/tpcc-prepare.sh" -P 27000 -w "${TPCC_WAREHOUSES:-1}" -r "${TPCC_REGIONS:-4}" \
+    "$root/scripts/tpcc-prepare.sh" -P "$go_port" -w "${TPCC_WAREHOUSES:-1}" -r "${TPCC_REGIONS:-4}" \
         >"$out/tpcc-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpcc prepare failed"}'; exit 2; }
     # rc_strict: the strict round's, folded by worst() through rc_$mode like the other two.
     # shellcheck disable=SC2034
@@ -561,7 +574,7 @@ integrationtest)
     ROUTE_TRACE=1 RS_EXTRA_ARGS="--new-stack=fallback --config $rs_cfg --host 127.0.0.1 --status-host 127.0.0.1" LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$cfg start_cluster \
         || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     # As scripts/integrationtest.sh: the ingest backfill refuses to run on a nearly full disk.
-    mysql -h 127.0.0.1 -P 27000 -u root -e \
+    mysql -h 127.0.0.1 -P "$go_port" -u root -e \
         "SET GLOBAL tidb_ddl_enable_fast_reorg = OFF; SET GLOBAL tidb_enable_dist_task = OFF" \
         >>"$out/$part-playground.log" 2>&1
     rc=0
@@ -591,7 +604,7 @@ locks)
     worst() { if [ "$1" = 1 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
     cpu_mark off start "127.0.0.1:$status_port"
     python3 "$root/tools/ab/locks/mixed_locks.py" --lockgen "${LOCKGEN:?LOCKGEN}" --a "$a" --b "$b" \
-        --a-status 127.0.0.1:33080 --b-status "127.0.0.1:$status_port" --pd "$pd" \
+        --a-status "$go_status" --b-status "127.0.0.1:$status_port" --pd "$pd" \
         --base-row 20001 --json "$out/locks-raw.json" >"$out/locks.log" 2>&1 || rc_off=$?
     cpu_mark off end "127.0.0.1:$status_port"
     # mixed_locks.py writes its JSON only after every case: none means its setup failed
@@ -609,7 +622,7 @@ locks)
     if start_fallback; then
         cpu_mark fallback start "127.0.0.1:$fallback_status_port"
         python3 "$root/tools/ab/locks/mixed_locks.py" --lockgen "${LOCKGEN:?LOCKGEN}" --a "$a" --b "$bf" \
-            --a-status 127.0.0.1:33080 --b-status "127.0.0.1:$fallback_status_port" --pd "$pd" \
+            --a-status "$go_status" --b-status "127.0.0.1:$fallback_status_port" --pd "$pd" \
             --base-row 50001 --json "$out/locks-fallback-raw.json" >"$out/locks-fallback.log" 2>&1 || rc_fb=$?
         cpu_mark fallback end "127.0.0.1:$fallback_status_port"
         fallback_routes "127.0.0.1:$fallback_status_port"
@@ -628,8 +641,61 @@ locks)
         \"cases\": $n_off, \"fallback_cases\": $n_fb, $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
+tiflash)
+    # TiFlash v8.5.8 next to the patched TiKV; the TPC-H data of the tpch part, with a TiFlash
+    # replica on every table. Go TiDB keeps its default session settings (tidb_allow_mpp,
+    # tidb_isolation_read_engines): whether it picks TiFlash / MPP is recorded, not forced.
+    PLAYGROUND_TIFLASH=1 ROUTE_TRACE=1 LOAD_SBTEST=0 start_cluster \
+        || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
+    stop_rs
+    tiup bench tpch --sf "${TPCH_SF:-1}" -H 127.0.0.1 -P "$go_port" -D tpch -T 4 prepare --analyze --dropdata \
+        >"$out/tiflash-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpch prepare failed"}'; exit 2; }
+    python3 "$root/tools/weekly/tiflash_tpch.py" replicas --a "$a" --db tpch --wait "${TIFLASH_WAIT:-1200}" \
+        >>"$out/tiflash-prepare.log" 2>&1 \
+        || { write_status incomplete '{"error": "TiFlash replicas not available"}'; exit 2; }
+    queries=$root/tools/weekly/tpch/queries.sql
+    rc=0
+    worst() { if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
+    python3 "$root/tools/weekly/tiflash_tpch.py" engines --a "$a" --db tpch --queries "$queries" \
+        --json "$out/tiflash-go-engines.json" >"$out/tiflash-go-engines.log" 2>&1 || worst 2
+    # 1. --new-stack=fallback: a DEF.MPP stub sends the statement to the PoC (census reason DEF.MPP).
+    if ROUTE_TRACE=1 start_fallback; then
+        "$ab" -a "$a" -b "$bf" --b-status "127.0.0.1:$fallback_status_port" --census-layer tiflash-fallback \
+            -D tpch --tls off --timeout 600 --out-dir "$out/ab-tiflash-fallback" \
+            file "$queries" >"$out/ab-tiflash-fallback.log" 2>&1; worst $?
+        fallback_routes "127.0.0.1:$fallback_status_port"
+        stop_fallback
+    else
+        worst 2
+    fi
+    # 2. --new-stack=strict: the same statements answer 1235 (`unsupported`, not a failure).
+    if start_strict; then
+        "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer tiflash-strict \
+            -D tpch --tls off --timeout 600 --out-dir "$out/ab-tiflash-strict" \
+            file "$queries" >"$out/ab-tiflash-strict.log" 2>&1; worst $?
+        curl -sf "http://127.0.0.1:$strict_status_port/metrics" | grep '^tidbrs_route_total' \
+            >"$out/tiflash-strict-routes.txt" || worst 2
+    else
+        worst 2
+    fi
+    python3 "$root/tools/weekly/tiflash_tpch.py" report --queries "$queries" \
+        --engines "$out/tiflash-go-engines.json" --fallback "$out/ab-tiflash-fallback" \
+        --strict "$out/ab-tiflash-strict" --expected "$root/tools/weekly/tiflash-expected.json" \
+        --json "$out/tiflash-queries.json" >"$out/tiflash-queries.md" 2>"$out/tiflash-queries.log"
+    # 1: a statement got worse than tiflash-expected.json, or the total rose (RED).
+    gate=$?
+    if [ "$gate" = 1 ]; then worst 1; elif [ "$gate" != 0 ]; then worst 2; fi
+    # The progress number: statements off the new stack (mpp_fallbacks: its DEF.MPP line).
+    nn=$(python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps(r['not_new_stack']), json.dumps(r['mpp_fallbacks']))" \
+        "$out/tiflash-queries.json" 2>/dev/null) || nn="null null"
+    read -r not_new mpp <<<"$nn"
+    [ "$not_new" = null ] && worst 2
+    write_status "$(status_of "$rc")" "{\"queries\": \"tiflash-queries.json\", \"not_new_stack\": $not_new,
+        \"mpp_fallbacks\": $mpp, \"exit\": $rc}"
+    exit "$rc"
+    ;;
 *)
-    sed -n '2,27p' "$0" >&2
+    sed -n '2,37p' "$0" >&2
     exit 2
     ;;
 esac

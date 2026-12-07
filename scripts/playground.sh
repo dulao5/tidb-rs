@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Start/stop a tiup playground (1 PD, 1 TiKV by default, 1 Go TiDB, no TiFlash) for the tidb-rs A/B harness.
+# Start/stop a tiup playground (1 PD, 1 TiKV by default, 1 Go TiDB, no TiFlash by default) for the
+# tidb-rs A/B harness.
 #
 #   scripts/playground.sh start  [-t tag] [-o port-offset] [-v version] [-c extra-tidb.toml] [-k tikv.toml]
+#                                [-f tiflash-count]
 #   scripts/playground.sh status [-t tag] [-o port-offset]
 #   scripts/playground.sh stop   [-t tag]
 #   scripts/playground.sh clean  [-t tag]      # stop + remove the tag's data directory
@@ -17,6 +19,13 @@
 #
 # -k passes a TOML file as TiKV's config (`--kv.config`), e.g. one turning on region buckets
 # (`[coprocessor] enable-region-bucket = true`). Env: PLAYGROUND_KV_CONFIG.
+#
+# -f N starts N TiFlash nodes of the same version (default 0: none; env PLAYGROUND_TIFLASH), for
+# the TiFlash / MPP work (weekly part `tiflash`). TiFlash v8.5.8 has darwin/arm64 and linux
+# builds (`tiup install tiflash:v8.5.8`). `start` then also waits until that many TiFlash stores
+# are Up in PD (they come up after TiDB). TiFlash stores are not TiKV: the patched-TiKV check
+# below skips them. A table gets a replica with `ALTER TABLE t SET TIFLASH REPLICA 1`; it is
+# readable from TiFlash once information_schema.tiflash_replica shows AVAILABLE = 1.
 #
 # Go TiDB is started with security.auto-tls so TLS-only clients (Homebrew sysbench links
 # MariaDB Connector/C, which insists on TLS) can connect.
@@ -34,20 +43,26 @@ version=${PLAYGROUND_VERSION:-v8.5.8}
 kv=${PLAYGROUND_KV:-1}
 extra_config=${PLAYGROUND_TIDB_CONFIG:-}
 kv_config=${PLAYGROUND_KV_CONFIG:-}
-while getopts "t:o:v:c:k:" opt; do
+tiflash=${PLAYGROUND_TIFLASH:-0}
+while getopts "t:o:v:c:k:f:" opt; do
     case $opt in
         t) tag=$OPTARG ;;
         o) offset=$OPTARG ;;
         v) version=$OPTARG ;;
         c) extra_config=$OPTARG ;;
         k) kv_config=$OPTARG ;;
-        *) echo "usage: $0 start|stop|status|clean [-t tag] [-o offset] [-v version] [-c extra-tidb.toml] [-k tikv.toml]" >&2; exit 2 ;;
+        f) tiflash=$OPTARG ;;
+        *) echo "usage: $0 start|stop|status|clean [-t tag] [-o offset] [-v version] [-c extra-tidb.toml] [-k tikv.toml] [-f tiflash-count]" >&2; exit 2 ;;
     esac
 done
 # The tag names a directory that `clean` removes (~/.tiup/data/<tag>): letters, digits, `_`
 # and `-` only, so it can never be empty, `.`, `..` or a path.
 if ! [[ $tag =~ ^[A-Za-z0-9_-]+$ ]]; then
     echo "$0: invalid tag '$tag' (allowed: A-Z a-z 0-9 _ -)" >&2
+    exit 2
+fi
+if ! [[ $tiflash =~ ^[0-9]+$ ]]; then
+    echo "$0: invalid TiFlash count '$tiflash'" >&2
     exit 2
 fi
 
@@ -60,6 +75,16 @@ pidfile=$state_dir/$tag.pid
 tidb_port=$((4000 + offset))
 pd_port=$((2379 + offset))
 status_port=$((10080 + offset))
+
+# TiFlash stores that are Up in PD (label engine=tiflash).
+tiflash_up() {
+    curl -fsS --max-time 3 "http://127.0.0.1:$pd_port/pd/api/v1/stores" 2>/dev/null | python3 -c '
+import json, sys
+stores = json.load(sys.stdin).get("stores") or []
+print(sum(1 for s in stores if s.get("store", {}).get("state_name") == "Up"
+          and any(l.get("key") == "engine" and l.get("value") == "tiflash" for l in s["store"].get("labels") or [])))
+' 2>/dev/null || echo 0
+}
 
 tidb_up() {
     mysql -h 127.0.0.1 -P "$tidb_port" -u root --connect-timeout=2 -N -e 'SELECT 1' >/dev/null 2>&1
@@ -94,6 +119,10 @@ start() {
             echo "playground $tag is running an unpatched or mismatched TiKV; clean and restart it ($0 clean -t $tag)" >&2
             exit 1
         }
+        if [ "$tiflash" -gt 0 ] && [ "$(tiflash_up)" -lt "$tiflash" ]; then
+            echo "playground $tag is running with $(tiflash_up) TiFlash store(s) Up, $tiflash asked for; clean and restart it ($0 clean -t $tag)" >&2
+            exit 1
+        fi
         echo "playground $tag already answering on $tidb_port (TiKV: $tikv_info)"
         print_addrs
         return 0
@@ -119,8 +148,8 @@ EOF
     if [ -n "$kv_config" ]; then
         kv_args=(--kv.config "$(cd "$(dirname "$kv_config")" && pwd)/$(basename "$kv_config")")
     fi
-    echo "starting tiup playground $version tag=$tag offset=$offset kv_bin=$kv_bin (log: $log)"
-    nohup tiup playground "$version" --tag "$tag" --db 1 --pd 1 --kv "$kv" --tiflash 0 \
+    echo "starting tiup playground $version tag=$tag offset=$offset tiflash=$tiflash kv_bin=$kv_bin (log: $log)"
+    nohup tiup playground "$version" --tag "$tag" --db 1 --pd 1 --kv "$kv" --tiflash "$tiflash" \
         --kv.binpath "$kv_bin" ${kv_args[@]+"${kv_args[@]}"} --port-offset "$offset" --without-monitor \
         --db.config "$cfg" >"$log" 2>&1 &
     echo $! >"$pidfile"
@@ -148,8 +177,20 @@ EOF
             exit 1
         fi
     done
+    if [ "$tiflash" -gt 0 ]; then
+        deadline=$((SECONDS + ${PLAYGROUND_TIMEOUT:-180}))
+        until [ "$(tiflash_up)" -ge "$tiflash" ]; do
+            if ! kill -0 "$(cat "$pidfile")" 2>/dev/null || [ $SECONDS -ge $deadline ]; then
+                echo "TiFlash did not come up ($(tiflash_up) of $tiflash stores Up); see $log" >&2
+                stop >/dev/null 2>&1 || true
+                exit 1
+            fi
+            sleep 2
+        done
+    fi
     echo "TiDB is up: $(mysql -h 127.0.0.1 -P "$tidb_port" -u root -N -e 'SELECT version()')"
     echo "TiKV is up: $tikv_info"
+    [ "$tiflash" -gt 0 ] && echo "TiFlash is up: $(tiflash_up) store(s)"
     print_addrs
 }
 
@@ -194,6 +235,7 @@ status() {
         else
             echo "TiKV:       INVALID ($tikv_info)" >&2
         fi
+        echo "TiFlash:    $(tiflash_up) store(s) Up"
     elif [ -n "$pids" ]; then
         echo "processes exist but TiDB does not answer on $tidb_port"
     else
@@ -223,5 +265,5 @@ case $cmd in
         fi
         rm -f "$state_dir/$tag-tidb.toml"
         ;;
-    *) echo "usage: $0 start|stop|status|clean [-t tag] [-o offset] [-v version] [-c extra-tidb.toml] [-k tikv.toml]" >&2; exit 2 ;;
+    *) echo "usage: $0 start|stop|status|clean [-t tag] [-o offset] [-v version] [-c extra-tidb.toml] [-k tikv.toml] [-f tiflash-count]" >&2; exit 2 ;;
 esac

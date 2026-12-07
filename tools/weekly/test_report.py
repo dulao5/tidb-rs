@@ -39,6 +39,7 @@ PART_LAYERS = {
     "tpch": ("tpch", "tpch-fallback"),
     "tpcc": ("tpcc", "tpcc-fallback", "tpcc-strict"),
     "integrationtest": ("integrationtest",),
+    "tiflash": ("tiflash-fallback", "tiflash-strict"),
 }
 
 
@@ -729,6 +730,175 @@ class CensusTest(unittest.TestCase):
             census_file(f"{prev}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
             census_file(f"{cur}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=3)
             self.assertEqual(report(cur, prev)[0], 2)
+
+
+class TiflashTest(unittest.TestCase):
+    """The `tiflash` part: TPC-H with TiFlash replicas, the DEF.MPP fallback count (#851)."""
+
+    QUERIES = "-- ab:setup\n-- ab:test\n\n-- Q1\nselect 1;\n\n-- Q2\nselect\n 2;\n"
+
+    def census_tsv(self, d, layer, rows):
+        os.makedirs(d, exist_ok=True)
+        with open(f"{d}/census.tsv", "w") as f:
+            f.write("layer\tunit\tline\tprotocol\tpath\treason\tverdict\tcovered\n")
+            for line, proto, path, reason, verdict in rows:
+                f.write(f"{layer}\tq\t{line}\t{proto}\t{path}\t{reason}\t{verdict}\t0\n")
+
+    def queries_json(self, d, expected=None, q2_fallback=("fallback", "DEF.MPP", "match"), q2_binary=True):
+        """tiflash_tpch.py report on two queries: Q1 on the new stack, Q2 stopping at DEF.MPP.
+        Returns (tiflash-queries.json, stdout, exit status)."""
+        q = f"{d}/queries.sql"
+        with open(q, "w") as f:
+            f.write(self.QUERIES)
+        write(d, "eng.json", {"settings": {"tidb_allow_mpp": "1"},
+                              "queries": {"Q1": {"engine": "tikv"}, "Q2": {"engine": "mpp"}}})
+        rows = [(5, "text", "new_stack", "ok", "match"), (5, "binary", "new_stack", "ok", "match"),
+                (8, "text") + q2_fallback]
+        if q2_binary:
+            rows.append((8, "binary", "error", "not routed (rejected before routing)", "unsupported"))
+        self.census_tsv(f"{d}/fb", "tiflash-fallback", rows)
+        self.census_tsv(f"{d}/st", "tiflash-strict",
+                        [(5, "text", "new_stack", "ok", "match"),
+                         (8, "text", "fallback", "DEF.MPP", "unsupported")])
+        cmd = [sys.executable, os.path.join(HERE, "tiflash_tpch.py"), "report", "--queries", q,
+               "--engines", f"{d}/eng.json", "--fallback", f"{d}/fb", "--strict", f"{d}/st",
+               "--json", f"{d}/run/tiflash-queries.json"]
+        if expected is not None:
+            write(d, "expected.json", expected)
+            cmd += ["--expected", f"{d}/expected.json"]
+        out = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertIn(out.returncode, (0, 1), out.stderr)
+        with open(f"{d}/run/tiflash-queries.json") as f:
+            return json.load(f), out.stdout, out.returncode
+
+    EXPECTED = {"not_new_stack": 2, "statements": {
+        "Q1 text": {"outcome": "new stack", "equal": True}, "Q1 binary": {"outcome": "new stack", "equal": True},
+        "Q2 text": {"outcome": "DEF.MPP", "equal": True},
+        "Q2 binary": {"outcome": "pre-routing failure", "equal": None}}}
+
+    def test_report_counts_statements_off_the_new_stack_by_blocker(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            res, table, rc = self.queries_json(d, self.EXPECTED)
+            self.assertEqual(rc, 0, table)
+            self.assertEqual(res["not_new_stack"], 2)
+            self.assertEqual(res["by_blocker"], {"DEF.MPP": 1, "pre-routing failure": 1})
+            self.assertEqual(res["mpp_fallbacks"], 1)
+            self.assertEqual(res["queries"]["Q1"]["fallback"]["outcome"], "new stack")
+            self.assertEqual(res["queries"]["Q2"]["fallback"]["outcome"], "DEF.MPP / pre-routing failure")
+            self.assertTrue(res["queries"]["Q2"]["fallback"]["equal"])
+            # strict: 1235 is not a comparison
+            self.assertIsNone(res["queries"]["Q2"]["strict"]["equal"])
+            self.assertIn("| Q2 | mpp | DEF.MPP / pre-routing failure | yes | DEF.MPP | no answer (1235) |", table)
+
+    def test_ratchet_worse_and_improved(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            # Q1 text was on the new stack: now it is not, and the total rose.
+            exp = json.loads(json.dumps(self.EXPECTED))
+            exp["statements"]["Q2 text"]["outcome"] = "new stack"
+            exp["not_new_stack"] = 1
+            res, _, rc = self.queries_json(d, exp)
+            self.assertEqual(rc, 1)
+            self.assertIn("Q2 text: new stack -> DEF.MPP", res["gate"]["worse"])
+            self.assertIn("2 statements off the new stack, 1 expected", res["gate"]["worse"])
+            # The prototype-rejected Q2 text in the file now stops at DEF.MPP and the total
+            # fell: improved, not RED.
+            exp = json.loads(json.dumps(self.EXPECTED))
+            exp["statements"]["Q2 text"]["outcome"] = "prototype-rejected"
+            exp["not_new_stack"] = 3
+            res, _, rc = self.queries_json(d, exp)
+            self.assertEqual(rc, 0)
+            self.assertEqual(res["gate"]["worse"], [])
+            self.assertEqual(len(res["gate"]["improved"]), 2)
+            # Rows that differ from Go's are worse whatever the outcome.
+            res, _, rc = self.queries_json(d, self.EXPECTED, ("fallback", "DEF.MPP", "mismatch"))
+            self.assertEqual(rc, 1)
+            self.assertIn("Q2 text: rows differ from Go's", res["gate"]["worse"])
+
+    def gate_case(self, **kw):
+        """(gate, exit status of tiflash_tpch.py, report.py's exit status) against EXPECTED."""
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            res, _, rc = self.queries_json(d, self.EXPECTED, **kw)
+            write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok"})
+            return res["gate"], rc, report(f"{d}/run", parts="tiflash")[0]
+
+    def test_ratchet_statement_missing_from_the_run_is_worse(self):
+        # Q2 binary has no census row: the total falls to 1, but that is not progress.
+        g, rc, report_rc = self.gate_case(q2_binary=False)
+        self.assertEqual((rc, report_rc), (1, 1), g)
+        self.assertIn("Q2 binary: pre-routing failure -> missing (no longer measured)", g["worse"])
+        self.assertFalse(any("lower the expected file" in i for i in g["improved"]), g)
+
+    def test_ratchet_statement_now_skipped_is_worse(self):
+        g, rc, report_rc = self.gate_case(q2_fallback=("skipped", "session diverged", "skipped"))
+        self.assertEqual((rc, report_rc), (1, 1), g)
+        self.assertIn("Q2 text: DEF.MPP -> skipped (no longer measured)", g["worse"])
+        self.assertEqual(g["improved"], [])
+
+    def test_ratchet_statement_now_an_error_is_worse(self):
+        g, rc, report_rc = self.gate_case(q2_fallback=("error", "connection lost", "b_error"))
+        self.assertEqual((rc, report_rc), (1, 1), g)
+        self.assertIn("Q2 text: DEF.MPP -> error (connection lost) (no longer measured)", g["worse"])
+        self.assertEqual(g["improved"], [])
+
+    def test_ratchet_statement_now_on_the_new_stack_is_improved(self):
+        g, rc, report_rc = self.gate_case(q2_fallback=("new_stack", "ok", "match"))
+        self.assertEqual((rc, report_rc), (0, 0), g)
+        self.assertEqual(g["worse"], [])
+        self.assertEqual(g["improved"], ["Q2 text: DEF.MPP -> new stack",
+                                         "1 statements off the new stack, 2 expected: lower the expected file"])
+
+    def test_green_part_shows_the_count_and_lost_queries(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            self.queries_json(d, self.EXPECTED)
+            write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok", "not_new_stack": 2})
+            # The tpch part ran Q1 and Q2 (lines 5 and 8) on the new stack without TiFlash.
+            self.census_tsv(f"{d}/run/ab-tpch-fallback", "tpch-fallback",
+                            [(5, "text", "new_stack", "ok", "match"), (8, "text", "new_stack", "ok", "match")])
+            rc, first = report(f"{d}/run", parts="tiflash")
+            self.assertEqual(rc, 0, first)
+            text = read(f"{d}/run/report.md")
+            self.assertIn("**Statements not on the new stack** (`--new-stack=fallback`, both protocols): **2**", text)
+            self.assertIn("DEF.MPP 1, pre-routing failure 1", text)
+            self.assertIn("Lost with TiFlash", text)
+            self.assertIn("Q2 (DEF.MPP / pre-routing failure)", text)
+            self.assertIn("| Q1 | tikv | new stack | yes |", text)
+
+    def test_ratchet_worse_is_red_in_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            exp = json.loads(json.dumps(self.EXPECTED))
+            exp["not_new_stack"] = 1
+            self.queries_json(d, exp)
+            # Even when the part's own status says ok.
+            write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok"})
+            rc, first = report(f"{d}/run", parts="tiflash")
+            self.assertEqual(rc, 1, first)
+            self.assertIn("worse than expected", read(f"{d}/run/report.md"))
+
+    def test_mismatch_and_missing_census_are_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tiflash.json", {"part": "tiflash", "status": "ok"})
+            os.makedirs(f"{d}/ab-tiflash-fallback")
+            with open(f"{d}/ab-tiflash-fallback/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "q", "verdict": "mismatch"}) + "\n")
+            self.assertEqual(report(d, parts="tiflash")[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tiflash.json", {"part": "tiflash", "status": "ok"})
+            census_file(f"{d}/ab-tiflash-fallback", "tiflash-fallback")
+            rc, _ = report(d, parts="tiflash")
+            self.assertEqual(rc, 1)
+            self.assertIn("tiflash-strict", read(f"{d}/report.md"))
+
+    def test_shipped_expected_file_is_well_formed(self):
+        with open(os.path.join(HERE, "tiflash-expected.json")) as f:
+            exp = json.load(f)
+        st = exp["statements"]
+        self.assertEqual(exp["not_new_stack"], sum(1 for v in st.values() if v["outcome"] != "new stack"))
+        self.assertTrue(all(k.split()[0].startswith("Q") and k.split()[1] in ("text", "ps") for k in st))
 
 
 class TikvHeaderTest(unittest.TestCase):

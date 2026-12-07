@@ -4,7 +4,9 @@ name: Weekly build
 # playgrounds, one page of report (tools/weekly/report.py).
 #
 # - weekly (Fridays 09:00 UTC = 18:00 JST): result comparison per operator, sysbench, fault
-#   scenarios, lock resolution, TPC-H, TiDB's integration tests; the report is uploaded, posted
+#   scenarios, lock resolution, TPC-H, TiDB's integration tests, TPC-H with TiFlash replicas
+#   (the `tiflash` part: one TiFlash node on the 4-CPU / 16 GB runner next to PD, TiKV and Go
+#   TiDB; SF 1 is about 1 GB in TiKV plus its TiFlash copy); the report is uploaded, posted
 #   on #54 and the commit is tagged weekly-YYYY-Www.
 # - nightly (18:00 UTC = 03:00 JST): result comparison and lock resolution only; report
 #   uploaded, not posted (only a short notice on #54 when a scheduled run turns red).
@@ -62,7 +64,7 @@ jobs:
             mode="${{ inputs.mode || 'weekly' }}"; publish="${{ inputs.publish || false }}"
           fi
           [ "$mode" = nightly ] && publish=false
-          if [ "$mode" = weekly ]; then parts='["ab","sysbench","faults","locks","tpch","tpcc","integrationtest"]'; else parts='["ab","locks"]'; fi
+          if [ "$mode" = weekly ]; then parts='["ab","sysbench","faults","locks","tpch","tpcc","integrationtest","tiflash"]'; else parts='["ab","locks"]'; fi
           { echo "mode=$mode"; echo "parts=$parts"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
   build:
@@ -132,6 +134,7 @@ jobs:
           for i in 1 2 3 4 5; do
             tiup mirror set https://tiup-mirrors.pingcap.com \
               && tiup install playground bench pd:${TIUP_VERSION_PLAYGROUND} tikv:${TIUP_VERSION_PLAYGROUND} tidb:${TIUP_VERSION_PLAYGROUND} \
+                 $([ "${{ matrix.part }}" = tiflash ] && echo "tiflash:${TIUP_VERSION_PLAYGROUND}") \
               && break
             echo "::warning::tiup install failed (attempt $i)"; sleep 10
           done
@@ -145,6 +148,11 @@ jobs:
         env:
           LOCKGEN: ${{ github.workspace }}/target/release/lockgen
           SYSBENCH_TIME: "30"
+          # tiflash part, inside the job's 60 minutes: SF 1 (the tpch part's data, so "lost with
+          # TiFlash" compares the same queries on the same data) loads in about 6 minutes on the
+          # runner, the replicas get at most 20; locally the whole part took 4 minutes, TiFlash
+          # used about 0.4 GB of RAM (TiKV 0.65 GB, Go TiDB 1.1 GB) of the runner's 16 GB.
+          TIFLASH_WAIT: "1200"
         run: |
           rc=0
           tools/weekly/run.sh ${{ matrix.part }} out/${{ matrix.part }} || rc=$?

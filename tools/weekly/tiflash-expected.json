@@ -1,0 +1,182 @@
+{
+ "_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, --new-stack=fallback round). A ratchet: the part is RED when a statement gets worse or not_new_stack rises; lower it (--write-expected) when statements move to the new stack.",
+ "not_new_stack": 44,
+ "statements": {
+  "Q1 ps": {
+   "outcome": "D10.1",
+   "equal": null
+  },
+  "Q1 text": {
+   "outcome": "D10.1",
+   "equal": null
+  },
+  "Q2 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q2 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q3 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q3 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q4 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q4 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q5 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q5 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q6 ps": {
+   "outcome": "D10.1",
+   "equal": null
+  },
+  "Q6 text": {
+   "outcome": "D10.1",
+   "equal": null
+  },
+  "Q7 ps": {
+   "outcome": "D10.7",
+   "equal": null
+  },
+  "Q7 text": {
+   "outcome": "D10.7",
+   "equal": null
+  },
+  "Q8 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q8 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q9 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q9 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q10 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q10 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q11 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q11 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q12 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q12 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q13 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q13 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q14 ps": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q14 text": {
+   "outcome": "DEF.MPP",
+   "equal": null
+  },
+  "Q15 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q15 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q16 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q16 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q17 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q17 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q18 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q18 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q19 ps": {
+   "outcome": "D10.7",
+   "equal": null
+  },
+  "Q19 text": {
+   "outcome": "D10.7",
+   "equal": null
+  },
+  "Q20 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q20 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q21 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q21 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  },
+  "Q22 ps": {
+   "outcome": "pre-routing failure",
+   "equal": null
+  },
+  "Q22 text": {
+   "outcome": "prototype-rejected",
+   "equal": null
+  }
+ }
+}

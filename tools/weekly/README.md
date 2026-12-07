@@ -6,7 +6,7 @@ and writes one page of report.
 
 | mode | when | parts | report |
 |---|---|---|---|
-| weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, tpch, tpcc, integrationtest | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
+| weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, tpch, tpcc, integrationtest, tiflash | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
 | nightly | 18:00 UTC (03:00 JST), or by hand | ab, locks | artifact, job summary |
 
 The parts run in parallel jobs, each against its own cluster (`run.sh <part> <out-dir>`):
@@ -20,6 +20,7 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 | `tpch` | TPC-H queries 1-22 (`tpch/queries.sql`, from go-tpc) on `tiup bench tpch prepare --sf 1` data: `tidb-ab` result comparison and per-query time on both sides (`tpch_time.py`, median of 3), for `--new-stack=off` and `--new-stack=fallback` side by side (#612). SF 1 because `tiup bench` takes an integer scale factor; loading takes about 6 minutes | 1 TiKV |
 | `tpcc` | TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (`W=1`, 4 splits): `tidb-ab` result comparison + `classify.py` across `--new-stack=off` (`tpcc`), `--new-stack=fallback` (`tpcc-fallback`), and `--new-stack=strict` (`tpcc-strict`, with `tidbrs_route_total` and boundary-stub tracking); each round's `latency.json` has every statement's round trip on both sides per transaction type (#722) | 1 TiKV |
 | `integrationtest` | TiDB v8.5.8's `tests/integrationtest` (shallow, sparse clone of pingcap/tidb) through `ab integrationtest` in hybrid mode: every statement on Go TiDB, the reads also on tidb-rs and compared; the playground gets `tools/ab/integrationtest.toml`, `TZ=Asia/Shanghai`. All 246 test files, see below | 1 TiKV |
+| `tiflash` | TPC-H queries 1-22 (SF 1, as the `tpch` part) with a TiFlash replica on every table (`ALTER TABLE … SET TIFLASH REPLICA 1`; waits until `information_schema.tiflash_replica` shows `AVAILABLE = 1`, `TIFLASH_WAIT` seconds, default 1200). Go TiDB keeps its default session settings; `tiflash_tpch.py engines` records the engine of Go's plan per query (`tikv`; `tiflash`: a cop / batchCop task on TiFlash; `mpp`: an `mpp[tiflash]` task). Then `tidb-ab` against `--new-stack=fallback` (census layer `tiflash-fallback`) and `--new-stack=strict` (`tiflash-strict`); `tiflash_tpch.py report` joins both censuses per query: new stack, or the blocker (a block name such as `DEF.MPP`, the deferred TiFlash / MPP block, or `D10.1`; `prototype-rejected`; `pre-routing failure`), and whether the rows equal Go's (`tiflash-queries.json`, `tiflash-queries.md`). **The progress number of the TiFlash / MPP slice** is `not_new_stack`: the statements of the fallback round (both protocols) that do not run on the new stack, with the breakdown `by_blocker` (`mpp_fallbacks` is its `DEF.MPP` line); it goes to 0 when the slice is done. `tiflash-expected.json` is its ratchet (written with `tiflash_tpch.py report --write-expected`): the part is RED when a statement gets worse than it (new stack → a blocker; missing from the run, skipped or an error, i.e. no longer measured; rows no longer equal to Go's) or `not_new_stack` rises; only a move to the new stack or to another blocker counts as improved; an improvement is listed, and the file is then lowered by hand. The report also lists the queries **lost with TiFlash**: those the `tpch` part runs on the new stack, equal to Go, but this part does not. A mismatch is RED as in every part; strict-mode 1235 answers are not | 1 TiKV + 1 TiFlash (`scripts/playground.sh -f 1`) |
 
 `report.py` turns the parts' JSON into the report:
 
@@ -62,6 +63,11 @@ cargo build --release -p poc-server -p tidb-ab
 tools/weekly/run.sh ab /tmp/weekly/ab
 python3 tools/weekly/report.py --in /tmp/weekly --parts ab --out /tmp/weekly/report.md
 ```
+
+Next to another playground on the default ports, give the part another offset and tag:
+`WEEKLY_PORT_OFFSET=33000 WEEKLY_TAG=my-tiflash tools/weekly/run.sh tiflash /tmp/weekly/tiflash`
+(Go TiDB on 37000, PD on 35379; the tidb-rs ports 27001-27003 do not move). The `tiflash` part
+needs `tiup install tiflash:v8.5.8` (darwin/arm64 and linux builds exist).
 
 **TPC-H and ordering.** Q3, Q10 and Q18 end with `ORDER BY … LIMIT` on keys that can tie. Once tidb-rs runs them, ties may come back in a different order, or a different row may fall at the limit, and that would show as mismatches. When that happens, append the primary key to their `ORDER BY` in `tpch/queries.sql`, on both sides, so the order is total.
 
