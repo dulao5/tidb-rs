@@ -198,33 +198,47 @@ def equal_cell(cell):
     return "no answer (1235)" if cell.get("unsupported") else "—"
 
 
+def unmeasured(outcome):
+    """An outcome that says nothing about the new stack: the statement is missing from the
+    census, was skipped, or failed where the route trace cannot attribute it."""
+    return outcome in ("missing", "skipped", "pre-routing failure") or outcome.startswith("error")
+
+
 def gate(table, not_new, expected):
-    """Against the expected outcomes (tiflash-expected.json, a ratchet that only shrinks):
-    `worse` (RED): a statement the new stack ran that no longer runs on it, rows that no longer
-    equal Go's, or more statements off the new stack than expected; `improved`: a statement that
-    now runs on the new stack, or a total below the expected one (lower the file)."""
+    """Against the expected outcomes (tiflash-expected.json, a ratchet that only shrinks).
+
+    `worse` (RED): an expected statement that is missing from this run, or became skipped / an
+    error (it stopped being measured, so it must not count as progress); a statement the new
+    stack ran that no longer runs on it; rows that no longer equal Go's; a statement not in the
+    file that does not run on the new stack; more statements off the new stack than expected.
+    `improved`: a statement that now runs on the new stack, or moved from one blocker to another,
+    and then a total below the expected one (lower the file)."""
     worse, improved = [], []
     exp_st = expected.get("statements", {})
-    for name, row in table.items():
-        for proto, cur in row["fallback"].get("protocols", {}).items():
-            key = f"{name} {proto}"
-            exp = exp_st.get(key)
-            if exp is None:
-                if cur["outcome"] != "new stack" or cur["equal"] is False:
-                    worse.append(f"{key}: not in the expected file ({cur['outcome']})")
-                continue
-            if exp["outcome"] == "new stack" and cur["outcome"] != "new stack":
-                worse.append(f"{key}: new stack -> {cur['outcome']}")
-            elif exp["outcome"] != "new stack" and cur["outcome"] == "new stack":
-                improved.append(f"{key}: {exp['outcome']} -> new stack")
-            elif exp["outcome"] != cur["outcome"]:
-                improved.append(f"{key}: {exp['outcome']} -> {cur['outcome']} (another blocker)")
-            if cur["equal"] is False or (exp.get("equal") is True and cur["equal"] is not True):
-                worse.append(f"{key}: rows {'differ from' if cur['equal'] is False else 'no longer compared with'} Go's")
+    cur_st = {f"{name} {proto}": cur for name, row in table.items()
+              for proto, cur in row["fallback"].get("protocols", {}).items()}
+    for key in sorted(set(exp_st) | set(cur_st)):
+        exp, cur = exp_st.get(key), cur_st.get(key, {"outcome": "missing", "equal": None})
+        if exp is None:
+            if cur["outcome"] != "new stack" or cur["equal"] is False:
+                worse.append(f"{key}: not in the expected file ({cur['outcome']})")
+            continue
+        was, now = exp["outcome"], cur["outcome"]
+        if was != now:
+            if unmeasured(now):
+                worse.append(f"{key}: {was} -> {now} (no longer measured)")
+            elif was == "new stack":
+                worse.append(f"{key}: new stack -> {now}")
+            elif now == "new stack":
+                improved.append(f"{key}: {was} -> new stack")
+            else:
+                improved.append(f"{key}: {was} -> {now} (another blocker)")
+        if cur["equal"] is False or (exp.get("equal") is True and cur["equal"] is not True):
+            worse.append(f"{key}: rows {'differ from' if cur['equal'] is False else 'no longer compared with'} Go's")
     total = expected.get("not_new_stack")
     if total is not None and not_new > total:
         worse.append(f"{not_new} statements off the new stack, {total} expected")
-    elif total is not None and not_new < total:
+    elif total is not None and not_new < total and not worse:
         improved.append(f"{not_new} statements off the new stack, {total} expected: lower the expected file")
     return {"worse": worse, "improved": improved, "expected_not_new_stack": total}
 

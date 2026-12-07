@@ -744,7 +744,7 @@ class TiflashTest(unittest.TestCase):
             for line, proto, path, reason, verdict in rows:
                 f.write(f"{layer}\tq\t{line}\t{proto}\t{path}\t{reason}\t{verdict}\t0\n")
 
-    def queries_json(self, d, expected=None, q2_fallback=("fallback", "DEF.MPP", "match")):
+    def queries_json(self, d, expected=None, q2_fallback=("fallback", "DEF.MPP", "match"), q2_binary=True):
         """tiflash_tpch.py report on two queries: Q1 on the new stack, Q2 stopping at DEF.MPP.
         Returns (tiflash-queries.json, stdout, exit status)."""
         q = f"{d}/queries.sql"
@@ -752,10 +752,11 @@ class TiflashTest(unittest.TestCase):
             f.write(self.QUERIES)
         write(d, "eng.json", {"settings": {"tidb_allow_mpp": "1"},
                               "queries": {"Q1": {"engine": "tikv"}, "Q2": {"engine": "mpp"}}})
-        self.census_tsv(f"{d}/fb", "tiflash-fallback",
-                        [(5, "text", "new_stack", "ok", "match"), (5, "binary", "new_stack", "ok", "match"),
-                         (8, "text") + q2_fallback, (8, "binary", "error", "not routed (rejected before routing)",
-                                                     "unsupported")])
+        rows = [(5, "text", "new_stack", "ok", "match"), (5, "binary", "new_stack", "ok", "match"),
+                (8, "text") + q2_fallback]
+        if q2_binary:
+            rows.append((8, "binary", "error", "not routed (rejected before routing)", "unsupported"))
+        self.census_tsv(f"{d}/fb", "tiflash-fallback", rows)
         self.census_tsv(f"{d}/st", "tiflash-strict",
                         [(5, "text", "new_stack", "ok", "match"),
                          (8, "text", "fallback", "DEF.MPP", "unsupported")])
@@ -814,6 +815,40 @@ class TiflashTest(unittest.TestCase):
             res, _, rc = self.queries_json(d, self.EXPECTED, ("fallback", "DEF.MPP", "mismatch"))
             self.assertEqual(rc, 1)
             self.assertIn("Q2 text: rows differ from Go's", res["gate"]["worse"])
+
+    def gate_case(self, **kw):
+        """(gate, exit status of tiflash_tpch.py, report.py's exit status) against EXPECTED."""
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            res, _, rc = self.queries_json(d, self.EXPECTED, **kw)
+            write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok"})
+            return res["gate"], rc, report(f"{d}/run", parts="tiflash")[0]
+
+    def test_ratchet_statement_missing_from_the_run_is_worse(self):
+        # Q2 binary has no census row: the total falls to 1, but that is not progress.
+        g, rc, report_rc = self.gate_case(q2_binary=False)
+        self.assertEqual((rc, report_rc), (1, 1), g)
+        self.assertIn("Q2 binary: pre-routing failure -> missing (no longer measured)", g["worse"])
+        self.assertFalse(any("lower the expected file" in i for i in g["improved"]), g)
+
+    def test_ratchet_statement_now_skipped_is_worse(self):
+        g, rc, report_rc = self.gate_case(q2_fallback=("skipped", "session diverged", "skipped"))
+        self.assertEqual((rc, report_rc), (1, 1), g)
+        self.assertIn("Q2 text: DEF.MPP -> skipped (no longer measured)", g["worse"])
+        self.assertEqual(g["improved"], [])
+
+    def test_ratchet_statement_now_an_error_is_worse(self):
+        g, rc, report_rc = self.gate_case(q2_fallback=("error", "connection lost", "b_error"))
+        self.assertEqual((rc, report_rc), (1, 1), g)
+        self.assertIn("Q2 text: DEF.MPP -> error (connection lost) (no longer measured)", g["worse"])
+        self.assertEqual(g["improved"], [])
+
+    def test_ratchet_statement_now_on_the_new_stack_is_improved(self):
+        g, rc, report_rc = self.gate_case(q2_fallback=("new_stack", "ok", "match"))
+        self.assertEqual((rc, report_rc), (0, 0), g)
+        self.assertEqual(g["worse"], [])
+        self.assertEqual(g["improved"], ["Q2 text: DEF.MPP -> new stack",
+                                         "1 statements off the new stack, 2 expected: lower the expected file"])
 
     def test_green_part_shows_the_count_and_lost_queries(self):
         with tempfile.TemporaryDirectory() as d:
