@@ -129,8 +129,18 @@ impl GlobalVarAccessor for GlobalSlowLogRulesValue {
     }
 }
 
-/// Serializes the tests of this binary: each installs the logger and sets the threshold.
+/// Serializes the tests of this binary: each installs the logger and sets the threshold,
+/// both process-wide, and the rate limiter test sets the process-wide slow log limiter.
+/// Every test holds it for its whole body, not only while the threshold is 0: a statement
+/// another test runs before taking it (a warm-up `SELECT 1`) would otherwise see the
+/// threshold at 0 and take the limiter's only token.
 static PROCESS_LOGGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds [`PROCESS_LOGGER`] until dropped (a test that panicked while holding it poisons it;
+/// the next test still runs).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    PROCESS_LOGGER.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn session() -> Session {
     session_with_globals(Box::new(Defaults))
@@ -188,7 +198,6 @@ fn with_slow_log_threshold_zero(f: impl FnOnce()) -> String {
 /// [`with_slow_log_threshold_zero`], returning what the main logger and the slow query
 /// logger wrote.
 fn with_slow_log_threshold_zero_logs(f: impl FnOnce()) -> (String, String) {
-    let _logger = PROCESS_LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     let main_sink = tidb_log::MemorySink::new();
     let slow_sink = tidb_log::MemorySink::new();
     tidb_log::init_logger_with_slow_query_sink(
@@ -325,6 +334,7 @@ fn literal_select_session_with_globals(globals: Box<dyn GlobalVarAccessor>) -> S
 /// and are listed in its `Blocked_fields` line (D14.2 spec §5.4).
 #[test]
 fn slow_log_entry_is_written_with_threshold_zero() {
+    let _serial = serial();
     let mut s = literal_select_session();
     let sql = "SELECT 'slow log entry marker'";
     let text = with_slow_log_threshold_zero(|| {
@@ -346,6 +356,7 @@ fn slow_log_entry_is_written_with_threshold_zero() {
 /// built-in functions block) is not slow-logged: in fallback mode the prototype runs it again.
 #[test]
 fn blocked_statement_is_not_slow_logged() {
+    let _serial = serial();
     let mut s = session();
     let sql = "SELECT SLEEP(0), 'blocked statement marker'";
     let text = with_slow_log_threshold_zero(|| {
@@ -367,6 +378,7 @@ fn blocked_statement_is_not_slow_logged() {
 /// `tidb_slow_log_threshold = 0`.
 #[test]
 fn slow_log_rule_decides_which_statements_are_written() {
+    let _serial = serial();
     let mut s = literal_select_session();
     // The first statement loads the global variables, tidb_slow_log_rules among them: the
     // session rules are set after it.
@@ -418,6 +430,7 @@ fn blocked_before_execution(s: &mut Session, sql: &str) -> Error {
 /// on the prototype and strict mode returns 1235; it writes no record.
 #[test]
 fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
+    let _serial = serial();
     let mut s =
         literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue("Mem_max:100")));
     let sql = "SELECT 'uncollected rule marker'";
@@ -506,6 +519,7 @@ fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
 /// the record (compared whole).
 #[test]
 fn collected_global_slow_log_rule_runs_and_logs() {
+    let _serial = serial();
     let mut s =
         literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue("Query_time:0")));
     let sql = "SELECT 'collected rule marker'";
@@ -535,6 +549,7 @@ fn collected_global_slow_log_rule_runs_and_logs() {
 /// masked).
 #[test]
 fn rate_limited_slow_log_writes_one_sample_message() {
+    let _serial = serial();
     use tidb_sessionctx::variable::hook_state::GlobalSlowLogRateLimiter;
     struct Unlimited;
     impl Drop for Unlimited {
@@ -588,6 +603,7 @@ fn rate_limited_slow_log_writes_one_sample_message() {
 /// the result writes the statement's final record, as in Go.
 #[test]
 fn cursor_fetch_writes_a_record_with_more_results() {
+    let _serial = serial();
     let mut s = session();
     let sql = "SELECT 'cursor fetch marker'";
     let text = with_slow_log_threshold_zero(|| {
@@ -639,6 +655,7 @@ fn run_no_result(s: &mut Session, sql: &str) {
 /// whole. The `COMMIT` itself becomes the previous statement afterwards.
 #[test]
 fn commit_slow_log_carries_prev_stmt() {
+    let _serial = serial();
     let mut s = literal_select_session();
     let select = "SELECT 'prev stmt marker',\n\t1";
     let text = with_slow_log_threshold_zero(|| {
@@ -695,6 +712,7 @@ fn commit_slow_log_carries_prev_stmt() {
 /// after that writes it again. Compared whole, the time and the caller masked.
 #[test]
 fn uncollected_cluster_slow_log_rules_are_warned_once() {
+    let _serial = serial();
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::variable::ScopeGlobal;
     fn set_global_rules_from_cluster(s: &mut Session, raw: &str) {
