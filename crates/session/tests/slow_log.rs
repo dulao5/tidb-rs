@@ -283,6 +283,7 @@ fn select_literal_record(sql: &str) -> String {
          # User@Host: root[root] @ % [%]\n\
          # Conn_ID: 1\n\
          # Query_time: <t>\n\
+         # Parse_time: 0\n\
          # Compile_time: <t>\n\
          # Rewrite_time: <t>\n\
          # Optimize_time: <t>\n\
@@ -294,9 +295,12 @@ fn select_literal_record(sql: &str) -> String {
          # Plan_from_cache: false\n\
          # Plan_from_binding: false\n\
          # Has_more_results: false\n\
+         # KV_total: 0\n\
+         # PD_total: 0\n\
+         # Backoff_total: 0\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 1\n\
-         # Blocked_fields: Parse_time,Mem_max,Disk_max,KV_total,PD_total,Backoff_total,use\n\
+         # Blocked_fields: Mem_max,Disk_max,use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -479,16 +483,13 @@ fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
     let mut s = literal_select_session();
     let text = with_slow_log_threshold_zero(|| {
         let mut restore = RestoreGlobalRules(session());
-        set_global_rules_from_cluster(&mut restore.0, "Conn_ID:1,KV_total:0.5");
-        assert_eq!(
-            GlobalSlowLogRules.read().raw_rules,
-            "conn_id:1,kv_total:0.5"
-        );
+        set_global_rules_from_cluster(&mut restore.0, "Conn_ID:1,Mem_max:100");
+        assert_eq!(GlobalSlowLogRules.read().raw_rules, "conn_id:1,mem_max:100");
         let err = blocked_before_execution(&mut s, sql);
         assert_eq!(
             err.to_string(),
             "[blocked-by:D14.2]This version of TiDB doesn't yet support \
-             'a slow log rule on KV_total (the KV wait time is not measured) \
+             'a slow log rule on Mem_max (the statement memory is not tracked) \
              (blocked-by:D14.2)'"
         );
         // With the slow log disabled the rules are not used: the statement runs (and
@@ -674,6 +675,7 @@ fn commit_slow_log_carries_prev_stmt() {
          # User@Host: root[root] @ % [%]\n\
          # Conn_ID: 1\n\
          # Query_time: <t>\n\
+         # Parse_time: 0\n\
          # Compile_time: <t>\n\
          # Rewrite_time: <t>\n\
          # Optimize_time: <t>\n\
@@ -685,9 +687,12 @@ fn commit_slow_log_carries_prev_stmt() {
          # Plan_from_cache: false\n\
          # Plan_from_binding: false\n\
          # Has_more_results: false\n\
+         # KV_total: 0\n\
+         # PD_total: 0\n\
+         # Backoff_total: 0\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 0\n\
-         # Blocked_fields: Parse_time,Mem_max,Disk_max,KV_total,PD_total,Backoff_total,use\n\
+         # Blocked_fields: Mem_max,Disk_max,use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -737,7 +742,7 @@ fn uncollected_cluster_slow_log_rules_are_warned_once() {
     // Values no other test uses (the warned value is remembered process-wide); the global
     // rules judge only connection 7, which no test of this binary uses.
     const SESSION_RULES: &str = "Disk_max:7";
-    const GLOBAL_RULES: &str = "Conn_ID:7,PD_total:0.7";
+    const GLOBAL_RULES: &str = "Conn_ID:7,Mem_max:7";
     let (main, _) = with_slow_log_threshold_zero_logs(|| {
         load_session(SESSION_RULES);
         load_session(SESSION_RULES);
@@ -766,11 +771,397 @@ fn uncollected_cluster_slow_log_rules_are_warned_once() {
                     [error=\"[blocked-by:D14.2]This version of TiDB doesn't yet support \
                     'a slow log rule on Disk_max (the statement disk use is not tracked) \
                     (blocked-by:D14.2)'\"]";
-    let pd_total = "[<t>] [WARN] [<caller>] [\"slow log rules name a field tidb-rs does not \
+    let mem_max = "[<t>] [WARN] [<caller>] [\"slow log rules name a field tidb-rs does not \
                     collect, statements they judge stop before execution\"] \
-                    [tidb_slow_log_rules=Conn_ID:7,PD_total:0.7] \
+                    [tidb_slow_log_rules=Conn_ID:7,Mem_max:7] \
                     [error=\"[blocked-by:D14.2]This version of TiDB doesn't yet support \
-                    'a slow log rule on PD_total (the PD wait time is not measured) \
+                    'a slow log rule on Mem_max (the statement memory is not tracked) \
                     (blocked-by:D14.2)'\"]";
-    assert_eq!(warned, [disk_max, pd_total, disk_max], "{main}");
+    assert_eq!(warned, [disk_max, mem_max, disk_max], "{main}");
+}
+
+/// Pins whole-record emission and slow-log rule evaluation for `Parse_time`, `KV_total`,
+/// `PD_total`, and `Backoff_total`:
+/// - `CtxOracle` forwards the statement's `AtomicExecDetails` into `Oracle::get_timestamp_async_with_ctx`,
+///   accumulating `PD_total` and `Backoff_total`.
+/// - `ExecCtx::kv_context` forwards the same `AtomicExecDetails` into `Snapshot::batch_get`,
+///   accumulating `KV_total`.
+/// - `SessionVars.duration_parse` emits `Parse_time` and resets to `0` on `FinishExecuteStmt`.
+/// - `SET tidb_slow_log_rules` on `Parse_time`, `KV_total`, and `PD_total` is accepted and
+///   filters records by the collected values.
+#[test]
+fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
+    let _serial = serial();
+    use std::any::Any;
+    use std::collections::HashMap;
+    use tidb_base::mysql;
+    use tidb_execdetails::clientgo::ExecDetails;
+    use tidb_infoschema::infoschema_v2::new_data;
+    use tidb_infoschema::new_builder;
+    use tidb_kv::context::Context;
+    use tidb_kv::key::Key;
+    use tidb_kv::kv::{
+        BatchGetOption, BatchGetter, GetOption, Getter, Iterator as KvIterator, Retriever,
+        ValueEntry,
+    };
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_types::field_type::new_field_type;
+
+    const KV_WAIT_NS: i64 = 25_000_000;
+    const PD_WAIT_NS: i64 = 15_000_000;
+    const BACKOFF_NS: i64 = 5_000_000;
+    const PARSE_NS: i64 = 12_345_000;
+
+    struct TimingSnap;
+
+    impl Getter for TimingSnap {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            _: &'a Key,
+            _: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            if let Some(d) = ctx.exec_details() {
+                d.add(ExecDetails {
+                    wait_kv_resp_duration: KV_WAIT_NS,
+                    ..Default::default()
+                });
+            }
+            Box::pin(async {
+                Ok(ValueEntry {
+                    value: vec![0x80, 0x00, 0x00, 0x00, 0x00, 0x00],
+                    commit_ts: 0,
+                })
+            })
+        }
+    }
+
+    impl BatchGetter for TimingSnap {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            keys: &'a [Key],
+            _: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            if let Some(d) = ctx.exec_details() {
+                d.add(ExecDetails {
+                    wait_kv_resp_duration: KV_WAIT_NS,
+                    ..Default::default()
+                });
+            }
+            let mut out = HashMap::with_capacity(keys.len());
+            for k in keys {
+                out.insert(
+                    k.to_vec(),
+                    ValueEntry {
+                        value: vec![0x80, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        commit_ts: 0,
+                    },
+                );
+            }
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    impl Retriever for TimingSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unreachable!()
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unreachable!()
+        }
+    }
+
+    impl Snapshot for TimingSnap {
+        fn set_option(&self, _: isize, _: OptionValue) {}
+    }
+
+    struct TimingTxn {
+        ts: u64,
+        valid: bool,
+    }
+
+    impl Getter for TimingTxn {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            k: &'a Key,
+            opts: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            TimingSnap.get(ctx, k, opts)
+        }
+    }
+
+    impl BatchGetter for TimingTxn {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            keys: &'a [Key],
+            opts: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            TimingSnap.batch_get(ctx, keys, opts)
+        }
+    }
+
+    impl Retriever for TimingTxn {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unreachable!()
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unreachable!()
+        }
+    }
+
+    impl Transaction for TimingTxn {
+        fn size(&self) -> isize {
+            0
+        }
+        fn len(&self) -> isize {
+            0
+        }
+        fn commit<'a>(&'a mut self, _: &'a Context) -> KvFuture<'a, ()> {
+            self.valid = false;
+            Box::pin(async { Ok(()) })
+        }
+        fn rollback(&mut self) -> Result<(), Error> {
+            self.valid = false;
+            Ok(())
+        }
+        fn string(&self) -> String {
+            format!("txn {}", self.ts)
+        }
+        fn valid(&self) -> bool {
+            self.valid
+        }
+        fn start_ts(&self) -> u64 {
+            self.ts
+        }
+        fn get_snapshot(&self) -> Arc<dyn Snapshot> {
+            Arc::new(TimingSnap)
+        }
+        fn set_option(&mut self, _: isize, _: OptionValue) {}
+        fn get_option(&self, _: isize) -> Option<&(dyn Any + Send + Sync)> {
+            None
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn is_pessimistic(&self) -> bool {
+            false
+        }
+    }
+
+    struct TimingStore;
+
+    impl Oracle for TimingStore {
+        fn get_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Ok(100) })
+        }
+        fn get_timestamp_async_with_ctx(&self, ctx: &Context, _: &str) -> TsFuture {
+            if let Some(d) = ctx.exec_details() {
+                d.add(ExecDetails {
+                    wait_pd_resp_duration: PD_WAIT_NS,
+                    backoff_duration: BACKOFF_NS,
+                    backoff_count: 1,
+                    ..Default::default()
+                });
+            }
+            Box::pin(async { Ok(100) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Ok(100) })
+        }
+    }
+
+    impl Storage for TimingStore {
+        fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            let mut ts = 100;
+            for o in opts {
+                if let TxnOption::StartTS(v) = o {
+                    ts = *v;
+                }
+            }
+            Box::pin(
+                async move { Ok(Box::new(TimingTxn { ts, valid: true }) as Box<dyn Transaction>) },
+            )
+        }
+        fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+            Arc::new(TimingSnap)
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            Arc::new(MockTestClient)
+        }
+        fn close(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "timing-mock".to_owned()
+        }
+        fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+            Box::pin(async { Ok(new_version(100)) })
+        }
+        fn name(&self) -> String {
+            "timing-mock".to_owned()
+        }
+        fn describe(&self) -> String {
+            "timing-mock".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+
+    let is = futures::executor::block_on(async {
+        let mut ft = new_field_type(mysql::TypeLonglong);
+        ft.set_flag(mysql::PriKeyFlag | mysql::NotNullFlag);
+        let col = Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("a"),
+            offset: 0,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let tbl = Arc::new(TableInfo {
+            id: 10,
+            dbid: 1,
+            name: CIStr::new("t"),
+            columns: Some(vec![col]),
+            pk_is_handle: true,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![tbl]);
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        Arc::new(builder.build(u64::MAX).await)
+    });
+
+    let store = Arc::new(TimingStore);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        store,
+    );
+    s.set_domain_info_schema(is);
+    s.vars_mut().connection_id = 1;
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Threshold 0: whole record emits exact Parse_time, KV_total, PD_total, Backoff_total
+    //    and omits all four from Blocked_fields.
+    let sql = "SELECT /* timing marker */ a FROM test.t WHERE a IN (1, 2)";
+    let text = with_slow_log_threshold_zero(|| {
+        s.vars_mut().duration_parse = PARSE_NS;
+        assert_eq!(run(&mut s, sql), 2);
+        // FinishExecuteStmt resets duration_parse to 0 for the next statement.
+        assert_eq!(s.vars().duration_parse, 0);
+    });
+    let records = slow_log_records_with(&text, "timing marker");
+    assert_eq!(records.len(), 1, "{text}");
+    let encoded = s.vars().stmt_ctx().get_encoded_plan().to_owned();
+    let got = mask_slow_log_record(&records[0]).replace(&encoded, "<encoded plan>");
+    assert_eq!(
+        got,
+        "# Time: <t>\n\
+         # Txn_start_ts: <t>\n\
+         # User@Host: root[root] @ % [%]\n\
+         # Conn_ID: 1\n\
+         # Query_time: <t>\n\
+         # Parse_time: 0.012345\n\
+         # Compile_time: <t>\n\
+         # Rewrite_time: <t>\n\
+         # Optimize_time: <t>\n\
+         # Wait_TS: <t>\n\
+         # DB: test\n\
+         # Is_internal: false\n\
+         # Digest: f6882558310a3c36e3f6412f76425bda669943b4242c474d6b2bbaca1766671b\n\
+         # Prepared: false\n\
+         # Plan_from_cache: false\n\
+         # Plan_from_binding: false\n\
+         # Has_more_results: false\n\
+         # KV_total: 0.025\n\
+         # PD_total: 0.015\n\
+         # Backoff_total: 0.005\n\
+         # Write_sql_response_total: 0\n\
+         # Result_rows: 2\n\
+         # Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc,Tikv_cpu_time,use\n\
+         # Succ: true\n\
+         # IsExplicitTxn: false\n\
+         # IsSyncStatsFailed: false\n\
+         # Plan: tidb_decode_plan('<encoded plan>')\n\
+         # Plan_digest: 66bde693fd7f290a9aa4b38d8f0e404b38a39c608fa9dc8bf3dcc65fb1bce6d5\n\
+         # Resource_group: default\n\
+         # Storage_from_kv: true\n\
+         # Storage_from_mpp: false\n\
+         SELECT /* timing marker */ a FROM test.t WHERE a IN (1, 2);\n"
+    );
+
+    // 2. Slow-log rules on Parse_time, KV_total, PD_total are accepted and evaluate collected values.
+    let rules_text = with_slow_log_threshold_zero(|| {
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 60_000);
+        s.vars_mut()
+            .set_system_var(
+                "tidb_slow_log_rules",
+                "Parse_time:0.01,KV_total:0.02,PD_total:0.01",
+            )
+            .unwrap();
+        // Matches all three thresholds -> logged.
+        s.vars_mut().duration_parse = PARSE_NS;
+        assert_eq!(
+            run(
+                &mut s,
+                "SELECT /* timing rule hit */ a FROM test.t WHERE a IN (1, 2)"
+            ),
+            2
+        );
+        // Below Parse_time threshold (0 < 0.01) -> not logged.
+        assert_eq!(
+            run(
+                &mut s,
+                "SELECT /* timing rule miss */ a FROM test.t WHERE a IN (1, 2)"
+            ),
+            2
+        );
+    });
+    assert_eq!(
+        slow_log_records_with(&rules_text, "timing rule hit").len(),
+        1,
+        "{rules_text}"
+    );
+    assert!(
+        slow_log_records_with(&rules_text, "timing rule miss").is_empty(),
+        "{rules_text}"
+    );
 }

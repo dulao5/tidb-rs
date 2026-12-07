@@ -34,7 +34,6 @@ use tidb_base::blocked::blocked;
 use tidb_base::mysql::{self, SQLMode};
 use tidb_chunk::chunk::Chunk;
 use tidb_infoschema::table::column::fill_virtual_column_value;
-use tidb_kv::context::Context;
 use tidb_kv::error::ErrNotExist;
 use tidb_kv::key::{Handle, Key};
 use tidb_kv::kv::Snapshot;
@@ -382,9 +381,9 @@ impl BatchPointGetExec {
         }
     }
 
-    // go: BatchPointGetExec.initialize L2 (locking is blocked-by:X; the repeatable-read failpoints are not ported; Go's ctx is a background KV context, M-GOCTX)
+    // go: BatchPointGetExec.initialize L2 (locking is blocked-by:X; the repeatable-read failpoints are not ported; Go's ctx carries ExecDetails/Cancel, M-GOCTX)
     async fn initialize(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
-        let kv_ctx = Context::background();
+        let kv_ctx = ctx.kv_context();
         let mut index_keys: Vec<Key> = Vec::new();
         let batch_getter = Arc::clone(
             self.batch_getter

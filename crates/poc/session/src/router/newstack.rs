@@ -241,9 +241,8 @@ struct TrackedOracle<O = tidb_session::glue::StoreOracle> {
     guards_dirty: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl<O: Oracle> Oracle for TrackedOracle<O> {
-    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
-        let fut = self.inner.get_timestamp_async(txn_scope);
+impl<O: Oracle> TrackedOracle<O> {
+    fn track_ts_future(&self, fut: TsFuture) -> TsFuture {
         let tracker = Arc::clone(&self.tracker);
         let guards = Arc::clone(&self.guards);
         let guards_dirty = Arc::clone(&self.guards_dirty);
@@ -258,6 +257,16 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
             }
             Ok(ts)
         })
+    }
+}
+
+impl<O: Oracle> Oracle for TrackedOracle<O> {
+    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        self.track_ts_future(self.inner.get_timestamp_async(txn_scope))
+    }
+
+    fn get_timestamp_async_with_ctx(&self, ctx: &tidb_kv::Context, txn_scope: &str) -> TsFuture {
+        self.track_ts_future(self.inner.get_timestamp_async_with_ctx(ctx, txn_scope))
     }
 
     fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {

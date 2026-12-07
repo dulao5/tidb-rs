@@ -172,6 +172,7 @@ impl LazyTxn {
             backoff_weight: i64::from(vars.back_off_weight),
             killed: self.killed.clone(),
             kill_cancel: self.kill_cancel.clone(),
+            exec_details: None,
         }
     }
 

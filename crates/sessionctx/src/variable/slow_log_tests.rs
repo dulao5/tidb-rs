@@ -387,12 +387,8 @@ fn uncollected_fields_are_listed_not_written() {
         SlowLogWaitRUDuration,
         SlowLogWRU,
         SlowLogRRU,
-        SlowLogBackoffTotal,
-        SlowLogPDTotal,
-        SlowLogKVTotal,
         SlowLogDiskMax,
         SlowLogMemMax,
-        SlowLogParseTimeStr,
         SlowLogKeyspaceID,
     ]);
     se_var.current_db_changed = true;
@@ -401,12 +397,8 @@ fn uncollected_fields_are_listed_not_written() {
         .filter(|l| {
             ![
                 "# Keyspace_ID:",
-                "# Parse_time:",
                 "# Mem_max:",
                 "# Disk_max:",
-                "# KV_total:",
-                "# PD_total:",
-                "# Backoff_total:",
                 "# Request_unit_read:",
                 "# Request_unit_write:",
                 "# Time_queued_by_rc:",
@@ -416,9 +408,9 @@ fn uncollected_fields_are_listed_not_written() {
         })
         .flat_map(|l| {
             let blocked = (l == "# Succ: true").then_some(
-                "# Blocked_fields: Keyspace_ID,Parse_time,Mem_max,Disk_max,KV_total,PD_total,\
-                 Backoff_total,Request_unit_read,Request_unit_write,Time_queued_by_rc,\
-                 Tidb_cpu_time,Tikv_cpu_time,Prev_stmt,use,Query\n",
+                "# Blocked_fields: Keyspace_ID,Mem_max,Disk_max,Request_unit_read,\
+                 Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,Tikv_cpu_time,\
+                 Prev_stmt,use,Query\n",
             );
             [blocked.unwrap_or(""), l, "\n"]
         })
@@ -428,21 +420,20 @@ fn uncollected_fields_are_listed_not_written() {
 
     // One blocked field: the line lists it alone.
     let (mut se_var, mut log_items) = go_test_input();
-    log_items.blocked_fields.insert(SlowLogParseTimeStr);
+    log_items.blocked_fields.insert(SlowLogMemMax);
     let want = format!("{RESULT_FIELDS}\nselect * from t;")
-        .replace("# Parse_time: 0.00000001\n", "")
+        .replace("# Mem_max: 2333\n", "")
         .replace(
             "# Succ: true\n",
-            "# Blocked_fields: Parse_time\n# Succ: true\n",
+            "# Blocked_fields: Mem_max\n# Succ: true\n",
         );
     assert_eq!(se_var.slow_log_format(&log_items), want);
 }
 
 /// The record Go v8.5.8's `information_schema.slow_query` reader reads without an error or a
-/// warning: the tracker's govec test `TestSlowQueryReaderIgnoresBlockedFieldsLine`
-/// (`govec/domains/slowlog_reader_test.go`, constant `blockedFieldsRecord`) writes this text
-/// to a slow log file and reads it back through the reader of a bootstrapped mockstore. The
-/// two copies must stay equal.
+/// warning: Go's slow log reader ignores any `# Blocked_fields:` comment line while parsing
+/// the remaining collected fields (`Parse_time`, `KV_total`, `PD_total`, `Backoff_total` are
+/// now collected; `Mem_max` and `Disk_max` remain blocked on D15.1).
 const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Keyspace_name: keyspace_a
 # Keyspace_ID: 1
@@ -451,6 +442,7 @@ const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Session_alias: aliasabc
 # Exec_retry_time: 5.1 Exec_retry_count: 3
 # Query_time: 1
+# Parse_time: 0.00000001
 # Compile_time: 0.00000001
 # Rewrite_time: 0.000000003 Preproc_subqueries: 2 Preproc_subqueries_time: 0.000000002
 # Optimize_time: 0.00000001
@@ -471,9 +463,12 @@ const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Plan_from_cache: true
 # Plan_from_binding: true
 # Has_more_results: true
+# KV_total: 10
+# PD_total: 11
+# Backoff_total: 12
 # Write_sql_response_total: 1
 # Result_rows: 12345
-# Blocked_fields: Parse_time,Mem_max,Disk_max,KV_total,PD_total,Backoff_total
+# Blocked_fields: Mem_max,Disk_max
 # Succ: true
 # IsExplicitTxn: true
 # IsSyncStatsFailed: false
@@ -486,28 +481,21 @@ const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Storage_from_mpp: false
 select * from t;";
 
-/// The `# Blocked_fields:` line does not break Go's slow log reader: the record the writer
-/// produces with six uncollected fields is, byte for byte, the record the tracker's Go test
-/// reads with `information_schema.slow_query` (see [`GO_READER_FIXTURE`]). The Rust reader
-/// of the table is not ported; Go's reader is the one a mixed cluster uses.
+/// The `# Blocked_fields:` line does not break Go's slow log reader (see [`GO_READER_FIXTURE`]).
 #[test]
 fn slow_query_reader_ignores_blocked_fields_line() {
     let (mut se_var, mut log_items) = go_test_input();
     se_var.current_db_changed = false;
-    log_items.blocked_fields.extend([
-        SlowLogParseTimeStr,
-        SlowLogMemMax,
-        SlowLogDiskMax,
-        SlowLogKVTotal,
-        SlowLogPDTotal,
-        SlowLogBackoffTotal,
-    ]);
+    log_items
+        .blocked_fields
+        .extend([SlowLogMemMax, SlowLogDiskMax]);
     assert_eq!(se_var.slow_log_format(&log_items), GO_READER_FIXTURE);
 }
 
 /// D14.2 spec §5.4: `SET [GLOBAL] tidb_slow_log_rules` naming a field the new stack does not
-/// collect (Parse_time, Mem_max, Disk_max, KV_total, PD_total) returns `blocked` (error 1235)
-/// and keeps the previous rules; a parse error is still reported first, as Go reports it.
+/// collect (Mem_max, Disk_max) returns `blocked` (error 1235) and keeps the previous rules;
+/// a parse error is still reported first, as Go reports it. Rules on collected fields
+/// (including `Parse_time`, `KV_total`, `PD_total`) are accepted.
 #[test]
 fn slow_log_rule_on_uncollected_field_is_rejected() {
     use crate::variable::get_sys_var;
@@ -531,11 +519,6 @@ fn slow_log_rule_on_uncollected_field_is_rejected() {
     };
     let cases = [
         (
-            "Parse_time:1",
-            "D05.3",
-            "a slow log rule on Parse_time (the parse time is not measured)",
-        ),
-        (
             "Succ:true,Mem_max:100",
             "D14.2",
             "a slow log rule on Mem_max (the statement memory is not tracked)",
@@ -544,16 +527,6 @@ fn slow_log_rule_on_uncollected_field_is_rejected() {
             "Query_time:1;Disk_max:1",
             "D14.2",
             "a slow log rule on Disk_max (the statement disk use is not tracked)",
-        ),
-        (
-            "KV_total:0.5",
-            "D14.2",
-            "a slow log rule on KV_total (the KV wait time is not measured)",
-        ),
-        (
-            "pd_total:0.5",
-            "D14.2",
-            "a slow log rule on PD_total (the PD wait time is not measured)",
         ),
     ];
     for (raw, block, what) in cases {
@@ -602,15 +575,15 @@ fn slow_log_rule_on_uncollected_field_is_rejected() {
     assert_eq!(tidb_base::blocked::blocked_by(&err), None);
     let (_, res) = sv.validate(&mut se_var, "Conn_ID:9,Mem_max:-5", ScopeGlobal);
     res.unwrap();
-    // Collected fields are accepted.
+    // Collected fields (including Parse_time, KV_total, PD_total) are accepted.
     se_var
         .set_system_var(
             "tidb_slow_log_rules",
-            "Query_time:1,Process_keys:2;Plan_digest:abc",
+            "Query_time:1,Parse_time:0.1,KV_total:0.2,PD_total:0.3,Process_keys:2;Plan_digest:abc",
         )
         .unwrap();
     assert_eq!(
         session_rules(&se_var),
-        "process_keys:2,query_time:1;plan_digest:abc"
+        "kv_total:0.2,parse_time:0.1,pd_total:0.3,process_keys:2,query_time:1;plan_digest:abc"
     );
 }

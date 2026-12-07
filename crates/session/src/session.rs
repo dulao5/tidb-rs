@@ -181,6 +181,10 @@ pub struct SessCtx {
     /// server sets it when it starts a statement and updates it before closing the result
     /// set; the slow log reads it.
     pub(crate) stmt_exec_details: Option<tidb_execdetails::execdetails::StmtExecDetails>,
+    /// `GoCtx.Value(util.ExecDetailsKey)` of the running statement (M-GOCTX): reset at
+    /// statement entry (matching `pkg/server/conn.go:2113` / `conn_stmt.go:237`) and filled
+    /// atomically by `tidb-store` across KV, PD, and backoff waits.
+    pub(crate) kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
 }
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
@@ -1122,7 +1126,14 @@ impl SessCtx {
             backoff_weight: self.vars.state.kv_vars.back_off_weight as i64,
             killed: Some(self.killer.signal_handle()),
             kill_cancel: Some(self.kill_cancel.clone()),
+            exec_details: Some(Arc::clone(&self.kv_exec_details)),
         }
+    }
+
+    /// Replaces the per-statement `util.ExecDetails` accumulator with a fresh zeroed instance.
+    // glue: fresh util.ExecDetails per statement (pkg/server/conn.go:2113, conn_stmt.go:237)
+    pub(crate) fn reset_kv_exec_details(&mut self) {
+        self.kv_exec_details = Arc::new(tidb_execdetails::clientgo::AtomicExecDetails::default());
     }
 }
 
@@ -1234,9 +1245,12 @@ impl SessionCtx for SessCtx {
     fn get_store(&self) -> Arc<dyn Storage> {
         SessCtx::get_store(self)
     }
-    // glue: interface method kv.Storage.GetOracle (D07.1)
+    // glue: interface method kv.Storage.GetOracle (D07.1, binding statement ExecDetails via CtxOracle)
     fn get_oracle(&self) -> Arc<dyn Oracle> {
-        Arc::clone(&self.oracle)
+        let ctx = tidb_kv::Context::background()
+            .with_kill_cancel(self.kill_cancel.clone())
+            .with_exec_details(Arc::clone(&self.kv_exec_details));
+        Arc::new(crate::glue::CtxOracle::new(Arc::clone(&self.oracle), ctx))
     }
     // glue: external read-TS override (no Go counterpart)
     fn external_read_ts(&self) -> Option<ExternalReadTs> {
@@ -1665,6 +1679,7 @@ impl SessionCore {
                 connection_id: vars.connection_id,
                 session_alias: vars.session_alias.clone(),
                 exec_details: Arc::clone(&sc.sync_exec_details),
+                kv_exec_details: Some(Arc::clone(&self.sctx.kv_exec_details)),
                 try_cop_lite_worker: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             })
         })
@@ -1859,6 +1874,10 @@ impl SessionContext for SessionCore {
     // glue: the GoCtx value StmtExecDetailKey (M-GOCTX)
     fn stmt_exec_details(&self) -> Option<tidb_execdetails::execdetails::StmtExecDetails> {
         self.sctx.stmt_exec_details
+    }
+    // glue: the GoCtx value util.ExecDetailsKey handle (M-GOCTX)
+    fn kv_exec_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>> {
+        Some(Arc::clone(&self.sctx.kv_exec_details))
     }
     // glue: ExpensiveQueryHandle.LogOnQueryExceedMemQuota hook on SessionContext (N0 rank 14)
     fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
@@ -2276,6 +2295,9 @@ impl Session {
                     ddl_owner_fn: None,
                     external_read: ExternalReadState::default(),
                     stmt_exec_details: None,
+                    kv_exec_details: Arc::new(
+                        tidb_execdetails::clientgo::AtomicExecDetails::default(),
+                    ),
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -2836,6 +2858,7 @@ impl Session {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
         self.finish_unfinished_stmt().await;
+        self.core.sctx.reset_kv_exec_details();
 
         self.core.resolve_external_schema_before_stmt()?;
         self.core.prepare_txn_ctx().await?;
@@ -3524,6 +3547,9 @@ impl Session {
     ) -> Result<Option<ExecStmtResult>, Error> {
         self.core.sctx.external_read.begin_stmt();
         self.core.sctx.last_executed_plan = None;
+        // `COM_STMT_EXECUTE` does not parse SQL: clear any stale `duration_parse` left by an
+        // earlier statement that bypassed `FinishExecuteStmt` (e.g., PoC-handled `SET` or error).
+        self.core.sctx.vars.duration_parse = 0;
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
             let err = ErrStmtNotFound.clone();

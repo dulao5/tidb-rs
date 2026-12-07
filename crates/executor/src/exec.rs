@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
+use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_runtime::cancel::KillCancel;
@@ -34,6 +35,8 @@ pub struct ExecCtx {
     pub cpu: Option<CpuRecorder>,
     /// Optional per-store latency/concurrency windows.
     pub store_windows: Option<Arc<StoreWindows>>,
+    /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
+    pub kv_exec_details: Option<Arc<AtomicExecDetails>>,
 }
 
 impl ExecCtx {
@@ -49,6 +52,7 @@ impl ExecCtx {
             cancel,
             cpu: None,
             store_windows: None,
+            kv_exec_details: None,
         }
     }
 
@@ -66,6 +70,17 @@ impl ExecCtx {
             cancel,
             cpu: None,
             store_windows: None,
+            kv_exec_details: None,
+        }
+    }
+
+    /// Builds a `tidb_kv::Context` carrying this statement's `KillCancel` and `ExecDetails`.
+    // glue: M-GOCTX KV context for point/batch point get executors
+    pub fn kv_context(&self) -> tidb_kv::Context {
+        let ctx = tidb_kv::Context::background().with_kill_cancel(self.cancel.clone());
+        match &self.kv_exec_details {
+            Some(d) => ctx.with_exec_details(Arc::clone(d)),
+            None => ctx,
         }
     }
 

@@ -36,7 +36,6 @@ use tidb_infoschema::table::column::{fill_virtual_column_value, get_col_origin_d
 use tidb_infoschema::tables::{
     find_primary_index, primary_prefix_column_ids, try_get_common_pk_column_ids,
 };
-use tidb_kv::context::Context;
 use tidb_kv::error::ErrNotExist;
 use tidb_kv::key::{Handle, Key, new_common_handle};
 use tidb_kv::kv::{self as kvi, Snapshot};
@@ -485,13 +484,13 @@ impl PointGetExecutor {
     }
 
     // go: PointGetExecutor.getAndLock L1
-    async fn get_and_lock(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+    async fn get_and_lock(&mut self, ctx: &ExecCtx, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         if self.sess.pessimistic_read_consistency {
             // Only Lock the existing keys in RC isolation.
             if self.lock {
                 return self.lock_key_if_exists(Some(key));
             }
-            return match self.get(Some(key)).await {
+            return match self.get(ctx, Some(key)).await {
                 Ok(v) => Ok(Some(v)),
                 Err(err) => {
                     if !ErrNotExist.equal(&err) {
@@ -503,7 +502,7 @@ impl PointGetExecutor {
         }
         // Lock the key before get in RR isolation, then get will get the value from the cache.
         self.lock_key_if_needed(Some(key))?;
-        match self.get(Some(key)).await {
+        match self.get(ctx, Some(key)).await {
             Ok(v) => Ok(Some(v)),
             Err(err) => {
                 if !ErrNotExist.equal(&err) {
@@ -552,7 +551,7 @@ impl PointGetExecutor {
     ///
     /// `&mut self`: the future must be `Send`, and the executor is not `Sync`.
     // go: PointGetExecutor.get L2 (no transaction mem buffer: tidb-rs transactions never write; the read-locked table cache is blocked-by:X)
-    async fn get(&mut self, key: Option<&Key>) -> Result<Vec<u8>, Error> {
+    async fn get(&mut self, ctx: &ExecCtx, key: Option<&Key>) -> Result<Vec<u8>, Error> {
         let Some(key) = key.filter(|k| !k.0.is_empty()) else {
             return Err(ErrNotExist.clone());
         };
@@ -571,7 +570,7 @@ impl PointGetExecutor {
             ));
         }
         // if not read lock or table was unlock then snapshot get
-        kvi::get_value(&Context::background(), &**self.snapshot(), key).await
+        kvi::get_value(&ctx.kv_context(), &**self.snapshot(), key).await
     }
 
     /// The transaction scope check of a local (non-global) transaction.
@@ -749,7 +748,7 @@ impl Executor for PointGetExecutor {
                 let idx_key = self.idx_key.clone();
                 if lock_non_exist_idx_key {
                     self.lock_key_if_needed(idx_key.as_ref())?;
-                    self.handle_val = match self.get(idx_key.as_ref()).await {
+                    self.handle_val = match self.get(ctx, idx_key.as_ref()).await {
                         Ok(v) => v,
                         Err(err) => {
                             if !ErrNotExist.equal(&err) {
@@ -763,7 +762,7 @@ impl Executor for PointGetExecutor {
                         .lock_key_if_exists(idx_key.as_ref())?
                         .unwrap_or_default();
                 } else {
-                    self.handle_val = match self.get(idx_key.as_ref()).await {
+                    self.handle_val = match self.get(ctx, idx_key.as_ref()).await {
                         Ok(v) => v,
                         Err(err) => {
                             if !ErrNotExist.equal(&err) {
@@ -811,7 +810,7 @@ impl Executor for PointGetExecutor {
             .clone()
             .expect("a point get reads a handle (from the plan or the index)");
         let key = tablecodec::encode_row_key_with_handle(tbl_id, &handle);
-        let val = self.get_and_lock(&key).await?.unwrap_or_default();
+        let val = self.get_and_lock(ctx, &key).await?.unwrap_or_default();
         if val.is_empty() {
             if let Some(idx_info) = &self.idx_info
                 && !is_common_handle_read(&self.tbl_info, idx_info)

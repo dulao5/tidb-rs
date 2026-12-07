@@ -439,6 +439,7 @@ impl ExecStmt {
             sctx.kill_cancel(),
         );
         ctx.pool = sctx.exec_pool();
+        ctx.kv_exec_details = sctx.kv_exec_details_handle();
         ctx
     }
 

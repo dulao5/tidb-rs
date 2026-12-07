@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
+use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_runtime::KillCancel;
 
 /// `tikv.Variables`: the per-session values the client reads.
@@ -21,6 +22,8 @@ pub struct Variables {
     pub killed: Option<Arc<AtomicU32>>,
     /// Session-level wakeup handle paired with `killed`.
     pub kill_cancel: Option<KillCancel>,
+    /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
+    pub exec_details: Option<Arc<AtomicExecDetails>>,
 }
 
 impl Default for Variables {
@@ -30,6 +33,7 @@ impl Default for Variables {
             backoff_weight: 2,
             killed: None,
             kill_cancel: None,
+            exec_details: None,
         }
     }
 }

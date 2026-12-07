@@ -1027,6 +1027,7 @@ impl KvSnapshot {
             backoff_weight: DEFAULT_BACKOFF_WEIGHT as i64,
             killed,
             kill_cancel,
+            exec_details: None,
         });
         let option = tidb_kv::kv::ClientSendOption::default();
         let mut resp = client.send(&req, Some(&vars), &option);

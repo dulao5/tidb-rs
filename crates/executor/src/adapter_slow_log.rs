@@ -28,10 +28,10 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
-    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogParseTimeStr, SlowLogPlanSuffix,
-    SlowLogQuerySQLStr, SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine,
-    SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
-    slow_log_rule_field_matcher, slow_log_rule_field_setter,
+    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogQuerySQLStr,
+    SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine, SlowLogWaitRUDuration,
+    SlowQueryLogItems, collect_warnings_for_slow_log, match_equal, slow_log_rule_field_matcher,
+    slow_log_rule_field_setter,
 };
 use tidb_sessionctx::variable::slow_log_rules::{
     GlobalSlowLogRules, SlowLogRules, UnsetConnID, check_slow_log_rule_fields_collected,
@@ -77,14 +77,13 @@ fn rule_field_matcher(field: &str) -> Option<SlowLogFieldMatcher> {
 /// `strings.ToLower(variable.SlowLogPlanDigest)`, the key of the executor's accessor.
 const PLAN_DIGEST_FIELD: &str = "plan_digest";
 
-/// The `GoCtx` values the setters read (M-GOCTX): the server's `StmtExecDetails`. client-go's
-/// `util.ExecDetails` is never in it (the KV / PD / backoff totals are not collected, see the
-/// KV exec detail setter of `tidb-sessionctx`).
+/// The `GoCtx` values the setters read (M-GOCTX): the server's `StmtExecDetails` and
+/// client-go's `util.ExecDetails` (KV / PD / backoff totals).
 // glue: a.GoCtx of the slow log (M-GOCTX)
 pub(crate) fn slow_log_ctx(sctx: &dyn SessionContext) -> SlowLogCtx {
     SlowLogCtx {
         stmt_exec_details: sctx.stmt_exec_details(),
-        kv_exec_details: None,
+        kv_exec_details: sctx.kv_exec_details(),
     }
 }
 
@@ -417,11 +416,6 @@ pub fn set_slow_log_items(
         // glue: blocked-by:D14.2 (D07.2 storage client gap: the TiKV time detail of a point get / batch point get snapshot is not given by client-rust)
         items.blocked_fields.insert(SlowLogTikvCPUUsageDuration);
     }
-
-    // Go always writes Parse_time; the router parses the statement and does not time it
-    // (DurationParse stays 0).
-    // glue: blocked-by:D05.3 (SessionVars.DurationParse: the parse time of the statement is not measured)
-    items.blocked_fields.insert(SlowLogParseTimeStr);
 
     let mut binary_plan = String::new();
     if GenerateBinaryPlan.load(Ordering::SeqCst) {

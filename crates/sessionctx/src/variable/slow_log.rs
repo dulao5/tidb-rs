@@ -366,14 +366,10 @@ pub const SlowLogUseDBLine: &str = "use";
 /// The fields a record may list in its `Blocked_fields` line, in the order Go writes them
 /// (`SlowLogFormat`; `Query` is the SQL text, `use` the `use <db>;` line).
 // glue: the Blocked_fields line (D14.2 spec §5.4)
-const BLOCKABLE_FIELDS: [&str; 16] = [
+const BLOCKABLE_FIELDS: [&str; 12] = [
     SlowLogKeyspaceID,
-    SlowLogParseTimeStr,
     SlowLogMemMax,
     SlowLogDiskMax,
-    SlowLogKVTotal,
-    SlowLogPDTotal,
-    SlowLogBackoffTotal,
     SlowLogBinaryPlan,
     SlowLogRRU,
     SlowLogWRU,
@@ -644,13 +640,11 @@ impl SessionVars {
             SlowLogQueryTimeStr,
             &seconds_str(log_items.time_total),
         );
-        if !blocked(SlowLogParseTimeStr) {
-            write_slow_log_item(
-                &mut buf,
-                SlowLogParseTimeStr,
-                &seconds_str(self.duration_parse),
-            );
-        }
+        write_slow_log_item(
+            &mut buf,
+            SlowLogParseTimeStr,
+            &seconds_str(self.duration_parse),
+        );
         write_slow_log_item(
             &mut buf,
             SlowLogCompileTimeStr,
@@ -890,9 +884,7 @@ impl SessionVars {
             SlowLogHasMoreResults,
             &log_items.has_more_results.to_string(),
         );
-        if !blocked(SlowLogKVTotal) {
-            kv_exec_detail_format(&mut buf, log_items.kv_exec_detail.as_ref());
-        }
+        kv_exec_detail_format(&mut buf, log_items.kv_exec_detail.as_ref());
         write_slow_log_item(
             &mut buf,
             SlowLogWriteSQLRespTotal,
@@ -1066,24 +1058,14 @@ fn disk_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItem
     items.blocked_fields.insert(SlowLogDiskMax);
 }
 
-/// The `Setter` of `makeKVExecDetailAccessor`.
-///
-/// client-go's `util.ExecDetails` (the KV / PD wait times and the backoff time) is not
-/// collected: the storage client adapter does not measure them, and the server puts no value
-/// in the context. Go's server always has one, so the three fields Go always writes are
-/// blocked instead of written as zero.
-// go: makeKVExecDetailAccessor L2 (the Setter; the Match is kv_exec_detail_match)
+/// The `Setter` of `makeKVExecDetailAccessor`: copies client-go's `util.ExecDetails`
+/// (KV / PD wait times and backoff time) from the statement context when present.
+// go: makeKVExecDetailAccessor L1 (the Setter; the Match is kv_exec_detail_match)
 fn kv_exec_detail_setter(ctx: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
-    if items.kv_exec_detail.is_none() {
-        match ctx.kv_exec_details {
-            Some(d) => items.kv_exec_detail = Some(d),
-            None => {
-                // glue: blocked-by:D14.2 (D07.2 storage client gap: client-go's util.ExecDetails: the KV / PD wait and backoff times are not measured by the storage client adapter)
-                items
-                    .blocked_fields
-                    .extend([SlowLogKVTotal, SlowLogPDTotal, SlowLogBackoffTotal]);
-            }
-        }
+    if items.kv_exec_detail.is_none()
+        && let Some(d) = ctx.kv_exec_details
+    {
+        items.kv_exec_detail = Some(d);
     }
 }
 

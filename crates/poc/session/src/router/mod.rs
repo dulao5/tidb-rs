@@ -1919,6 +1919,8 @@ impl Router {
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
+        self.new.session_mut().vars_mut().duration_parse =
+            i64::try_from(parse.as_nanos()).unwrap_or(i64::MAX);
         match self
             .query_parsed_core(
                 poc,

@@ -1479,7 +1479,14 @@ impl PocSessionCtx {
             };
             match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
                 StreamingAdapterAction::Return(rs) => return Ok(rs),
-                StreamingAdapterAction::PocResponse(resp) => resp,
+                StreamingAdapterAction::PocResponse(resp) => {
+                    // PoC handled this statement without new-stack `FinishExecuteStmt`: clear
+                    // `duration_parse` so it does not leak into a subsequent statement.
+                    if let Some(se) = self.as_tidb_session_mut() {
+                        se.vars_mut().duration_parse = 0;
+                    }
+                    resp
+                }
             }
         } else {
             self.last_was_new_stack = false;
@@ -1560,7 +1567,14 @@ impl PocSessionCtx {
             };
             match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
                 StreamingAdapterAction::Return(rs) => return Ok(rs),
-                StreamingAdapterAction::PocResponse(resp) => resp,
+                StreamingAdapterAction::PocResponse(resp) => {
+                    // PoC handled this statement without new-stack `FinishExecuteStmt`: clear
+                    // `duration_parse` so it does not leak into a subsequent statement.
+                    if let Some(se) = self.as_tidb_session_mut() {
+                        se.vars_mut().duration_parse = 0;
+                    }
+                    resp
+                }
             }
         } else {
             self.last_was_new_stack = false;
@@ -2148,6 +2162,9 @@ impl QueryCtx for PocSessionCtx {
         let parse_dur = start.elapsed();
         tidb_metrics::parse_duration(parse_dur);
         self.last_parse_duration = parse_dur;
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().duration_parse = i64::try_from(parse_dur.as_nanos()).unwrap_or(i64::MAX);
+        }
 
         let warns = out
             .warnings

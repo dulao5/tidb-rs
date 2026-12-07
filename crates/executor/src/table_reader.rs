@@ -177,6 +177,9 @@ pub(crate) fn kv_ctx_from_dctx(dctx: &DistSQLContext) -> tidb_kv::Context {
     if let Some(kc) = &dctx.kill_cancel {
         base = base.with_kill_cancel(kc.clone());
     }
+    if let Some(exec_details) = &dctx.kv_exec_details {
+        base = base.with_exec_details(Arc::clone(exec_details));
+    }
     if dctx.in_restricted_sql
         || !dctx.request_source_type.is_empty()
         || !dctx.explicit_request_source_type.is_empty()
