@@ -42,6 +42,10 @@ pub(crate) struct CompareCtx {
     final_flat: AtomicUsize,
     /// Disagreements seen (tests).
     pub(crate) mismatches: AtomicU64,
+    /// Test hook: the flat table reports this key's new group as an existing one, so the
+    /// kernels disagree on its first lookup.
+    #[cfg(test)]
+    pub(crate) hide_new_group: Option<Vec<u8>>,
 }
 
 impl CompareCtx {
@@ -57,6 +61,8 @@ impl CompareCtx {
             final_faithful: AtomicUsize::new(0),
             final_flat: AtomicUsize::new(0),
             mismatches: AtomicU64::new(0),
+            #[cfg(test)]
+            hide_new_group: None,
         }
     }
 
@@ -159,20 +165,6 @@ impl GroupTable for CompareGroupTable {
         FaithfulGroupTable::partition(key, hash, n)
     }
 
-    // glue: N6 step 2 (compare table)
-    fn find(&mut self, key: &[u8], hash: u64) -> Option<((), u32)> {
-        let faithful = self.faithful.find(key, hash);
-        let flat = self.flat.find(key, hash);
-        if faithful.is_some() != flat.is_some() {
-            self.mismatch = Some("group exists");
-        } else if let Some(g) = flat
-            && self.flat.key(g) != key
-        {
-            self.mismatch = Some("stored key");
-        }
-        faithful.map(|()| ((), flat.unwrap_or(u32::MAX)))
-    }
-
     // glue: N6 step 2 (compare table: L1 inserts with the functions, the flat table without)
     fn find_or_insert_new(
         &mut self,
@@ -185,6 +177,8 @@ impl GroupTable for CompareGroupTable {
             .faithful
             .find_or_insert_new(key, hash, agg_funcs, cap)?;
         let (g, flat_new) = self.flat.find_or_insert_new(key, hash, &[], 0)?;
+        #[cfg(test)]
+        let flat_new = flat_new && self.ctx.hide_new_group.as_deref() != Some(key);
         if faithful_new != flat_new {
             self.mismatch = Some("new group");
         } else if self.flat.key(g) != key {

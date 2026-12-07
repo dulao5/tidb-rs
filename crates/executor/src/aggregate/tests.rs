@@ -24,8 +24,7 @@ use tidb_parser::types::FieldType;
 use tidb_types::field_type::new_field_type;
 
 use super::StreamAggExec;
-use super::core::HashAggKernel;
-use super::core::kernel::{set_test_kernel, set_test_seed};
+use super::test_util::{KernelGuard, each_kernel};
 use crate::adapter::TelemetryInfo;
 use crate::adapter::tests::MockSession;
 use crate::builder::new_executor_builder;
@@ -454,71 +453,7 @@ async fn build_stream_agg_approx_count_distinct() {
 
 // ---------------------------------------------------------------- kernels (N6)
 
-/// The kernels every HashAgg test runs under (N6 spec §6.1 C1): the faithful port, the flat
-/// table, and both with any disagreement failing the statement.
-pub(crate) const KERNELS: [HashAggKernel; 3] = [
-    HashAggKernel::Faithful,
-    HashAggKernel::Flat,
-    HashAggKernel::CompareStrict,
-];
-
-/// Sets the kernel and a fixed hash seed of the hash aggregations opened on this thread until
-/// dropped.
-pub(crate) struct KernelGuard;
-
-impl KernelGuard {
-    pub(crate) fn set(k: HashAggKernel) -> Self {
-        set_test_kernel(Some(k));
-        set_test_seed(Some(0x0005_eed0_fa66));
-        KernelGuard
-    }
-}
-
-impl Drop for KernelGuard {
-    fn drop(&mut self) {
-        set_test_kernel(None);
-        set_test_seed(None);
-    }
-}
-
-/// The flat kernel's key batch of `input`, as one `Vec` per row (N6 spec §6.1 C3).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn key_batch_of(
-    eval_ctx: &dyn tidb_expression::context::EvalContext,
-    err_ctx: &tidb_sessionctx::errctx::Context,
-    loc: &Arc<tidb_base::gostd::time::Location>,
-    vec_enabled: bool,
-    st: &tidb_expression::expression::EvalState,
-    rpn: &mut tidb_expression::eval::RpnState,
-    input: &Chunk,
-    group_by_items: &[ExprRef],
-) -> Result<Vec<Vec<u8>>, Error> {
-    use super::core::KeyBuffer;
-    let mut b = super::core::key_batch::KeyBatch::default();
-    b.encode(
-        eval_ctx,
-        err_ctx,
-        loc,
-        vec_enabled,
-        st,
-        rpn,
-        input,
-        group_by_items,
-    )?;
-    Ok((0..b.num_keys()).map(|i| b.key(i).to_vec()).collect())
-}
-
-/// Runs `f` once under each of [`KERNELS`].
-pub(crate) async fn each_kernel<F, Fut>(f: F)
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    for k in KERNELS {
-        let _g = KernelGuard::set(k);
-        f().await;
-    }
-}
+// The kernel helpers (`KERNELS`, `KernelGuard`, `each_kernel`) are in `core/test_util.rs`.
 
 // ---------------------------------------------------------------- HashAgg (Part B1)
 
@@ -546,20 +481,24 @@ fn build_hash_agg(
         closed: Arc::clone(&closed),
         dropped: None,
     };
+    let e = build_hash_agg_over(sctx, Box::new(src), &group_by, aggs);
+    (e, opened, closed)
+}
+
+/// A hash aggregation over `child` (columns [`child_types`]).
+fn build_hash_agg_over(
+    sctx: &MockSession,
+    child: Box<dyn Executor>,
+    group_by: &[ExprRef],
+    aggs: &[AggFuncDesc],
+) -> super::HashAggExec {
     let out: Vec<FieldType> = aggs.iter().map(|d| (*d.base.ret_tp).clone()).collect();
     let mut b = new_executor_builder(sctx, None, Arc::new(TelemetryInfo::default()));
     let e = b
-        .build_hash_agg_from_child_exec(
-            sctx,
-            Some(Box::new(src)),
-            &schema_of(&out),
-            2,
-            &group_by,
-            aggs,
-        )
+        .build_hash_agg_from_child_exec(sctx, Some(child), &schema_of(&out), 2, group_by, aggs)
         .expect("built hash agg");
     assert!(b.err.is_none());
-    (e, opened, closed)
+    e
 }
 
 async fn run_exec(ctx: &ExecCtx, e: &mut dyn Executor) -> (Vec<String>, Option<Error>) {
@@ -2042,14 +1981,15 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
         assert_eq!(e.mem_tracker.bytes_consumed(), 0);
     }
 
-    // 6. Final worker CheckpointStride KILL hook returns ErrQueryInterrupted inside merge/output.
-    {
-        use super::core::GroupTable;
-
+    // 6. Final worker CheckpointStride KILL hook returns ErrQueryInterrupted inside the merge
+    //    (two inputs: the second is merged) and inside the output (one input: it becomes the
+    //    result table without a merge), with the tables of the kernel under test.
+    for inputs in [2usize, 1] {
         let sctx = parallel_ctx(2, 2);
         let killer = sctx.sql_killer();
         let tracker = new_tracker(99, -1);
         let alloc = TrackedAlloc::new(Arc::clone(&tracker));
+        let kernel = super::core::KernelCtx::current().unwrap();
         let (_finish_tx, finish_rx) = watch::channel(false);
         let (input_tx, input_rx) = mpsc::channel(2);
         let (output_tx, mut output_rx) = mpsc::channel(2);
@@ -2067,25 +2007,16 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
             )
             .unwrap(),
         );
-        // Send two partial maps so mergeInputIntoResultMap enters the merge loop, and arm KILL.
-        let mut m1 = super::core::faithful::FaithfulGroupTable::new_in(
-            ColAlloc::Tracked(alloc.clone()),
-            &(),
-        );
-        let mut m2 = super::core::faithful::FaithfulGroupTable::new_in(
-            ColAlloc::Tracked(alloc.clone()),
-            &(),
-        );
-        m1.find_or_insert_new(&[1u8], 0, &[], 0).unwrap();
-        m2.find_or_insert_new(&[2u8], 0, &[], 0).unwrap();
-        input_tx
-            .send(super::core::KernelTable::Faithful(m1))
-            .await
-            .unwrap();
-        input_tx
-            .send(super::core::KernelTable::Faithful(m2))
-            .await
-            .unwrap();
+        // More groups per input than one checkpoint stride.
+        for i in 0..inputs {
+            let keys: Vec<[u8; 4]> = (0..150u32)
+                .map(|k| (k + 1000 * i as u32).to_be_bytes())
+                .collect();
+            let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let mut t = super::core::KernelTable::new_in(ColAlloc::Tracked(alloc.clone()), &kernel);
+            super::test_util::insert_keys(&mut t, &kernel, &keys);
+            input_tx.send(t).await.unwrap();
+        }
         drop(input_tx);
 
         killer.send_kill_signal(QueryInterrupted);
@@ -2096,12 +2027,9 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
                 Vec::new(),
                 8,
                 Arc::clone(&tracker),
-                alloc,
+                alloc.clone(),
             ),
-            core: super::core::HashAggFinalCore::new_in(
-                ColAlloc::Global,
-                &super::core::KernelCtx::Faithful,
-            ),
+            core: super::core::HashAggFinalCore::new_in(ColAlloc::Global, &kernel),
             input_rx,
             output_tx,
             final_result_holder_rx: holder_rx,
@@ -2119,15 +2047,25 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
         fwg.add(1);
         worker.run(fwg, pwg).await;
 
+        // The first message is the error: no row was output.
         let msg = output_rx
             .recv()
             .await
             .expect("final worker must report KILL error");
-        let err = msg.err.expect("expected KILL error");
         assert!(
-            err.to_string().contains("Query execution was interrupted"),
-            "unexpected KILL error: {err}"
+            msg.chk.is_none(),
+            "{inputs} inputs: rows before the KILL error"
         );
+        let err = msg.err.expect("expected KILL error");
+        assert_eq!(
+            err.to_string(),
+            "[executor:1317]Query execution was interrupted",
+            "{:?}, {inputs} inputs",
+            kernel.kind()
+        );
+        assert!(output_rx.recv().await.is_none());
+        alloc.flush();
+        assert_eq!(tracker.bytes_consumed(), 0, "{inputs} inputs");
     }
 }
 
@@ -2568,6 +2506,269 @@ fn hashagg_bench() {
                     );
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- kernel follow-ups (N6)
+
+/// The compare mode with a disagreement injected for the key of `g = 7` (the flat table
+/// reports its new group as an existing one): one `error` record `hash aggregation kernels
+/// disagree` with the check, the key in hex, the row, the batch and the seed (the whole log
+/// line, timestamp and caller line number aside), after the `info` record of the open; `compare-strict` fails with its exact error text,
+/// `compare` keeps the faithful kernel's rows. Single-threaded and parallel (one partial
+/// worker, so the row and batch numbers are deterministic).
+#[tokio::test]
+async fn compare_mode_reports_an_injected_disagreement() {
+    use super::core::HashAggKernel;
+    use super::core::kernel::{set_test_hide_new_group, set_test_seed};
+    use super::test_util::LogCapture;
+
+    let logs = LogCapture::start().await;
+    let tps = child_types();
+    // `HashGroupKey` of BIGINT 7: varintFlag (8), then the zigzag varint of 7 (14).
+    let key = vec![0x08u8, 0x0e];
+    for (strict, partial, final_c, seed) in [
+        (true, 1, 1, 0xC0_FFEE_0001u64),
+        (false, 1, 1, 0xC0_FFEE_0002),
+        (true, 1, 2, 0xC0_FFEE_0003),
+        (false, 1, 2, 0xC0_FFEE_0004),
+    ] {
+        let kernel = if strict {
+            HashAggKernel::CompareStrict
+        } else {
+            HashAggKernel::Compare
+        };
+        let _g = KernelGuard::set(kernel);
+        set_test_seed(Some(seed));
+        set_test_hide_new_group(Some(key.clone()));
+        let sctx = if partial == 1 && final_c == 1 {
+            unparallel_ctx()
+        } else {
+            parallel_ctx(partial, final_c)
+        };
+        let ectx = exec_ctx(&sctx);
+        let aggs = [
+            desc(&sctx, ast::AggFuncCount, col(&tps[1], 1), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        // `g = 7` first appears in row 1 of batch 2.
+        let input = batches(&[&[(1, 1.0), (2, 2.0)], &[(3, 3.0), (7, 7.0), (7, 8.0)]]);
+        let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+        assert_eq!(e.is_unparallel_exec, partial == 1 && final_c == 1);
+        e.open(&ectx).await.unwrap();
+        assert_eq!(e.kernel.kind(), kernel);
+        let (mut rows, err) = run_exec(&ectx, &mut e).await;
+        if strict {
+            assert_eq!(
+                err.map(|e| e.to_string()).as_deref(),
+                Some("internal error: the hash aggregation kernels disagree (compare-strict)"),
+                "{partial}/{final_c}"
+            );
+        } else {
+            assert!(err.is_none(), "{err:?}");
+            rows.sort();
+            assert_eq!(rows, ["1,1", "1,2", "1,3", "2,15"], "{partial}/{final_c}");
+        }
+        let mismatches = e
+            .kernel
+            .compare_ctx()
+            .unwrap()
+            .mismatches
+            .load(Ordering::SeqCst);
+        assert_eq!(mismatches, 1);
+        e.close().await.unwrap();
+        assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+
+        assert_eq!(
+            logs.lines_with_seed(seed),
+            [
+                format!(
+                    "[<TS>] [INFO] [kernel.rs:<LINE>] [\"hash aggregation runs in compare mode\"] [seed={seed}] [strict={strict}]"
+                ),
+                format!(
+                    "[<TS>] [ERROR] [compare.rs:<LINE>] [\"hash aggregation kernels disagree\"] [check=\"new group\"] [key=080e] [row=1] [batch=2] [seed={seed}] [strict={strict}]"
+                ),
+            ],
+            "strict {strict}, {partial}/{final_c}"
+        );
+    }
+}
+
+/// Reopening the same executor (as the inner side of an apply does) draws a new hash seed:
+/// the flat kernel hashes differently, and the compare mode logs the first open at `info` and
+/// the reopen at `debug`, each with its own seed.
+#[tokio::test]
+async fn reopen_draws_a_new_seed() {
+    use super::core::kernel::set_test_seed;
+    use super::core::{HashAggKernel, KernelCtx};
+    use super::test_util::LogCapture;
+
+    let logs = LogCapture::start().await;
+    let tps = child_types();
+    for kernel in [HashAggKernel::Flat, HashAggKernel::CompareStrict] {
+        for (partial, final_c) in [(1, 1), (2, 2)] {
+            let _g = KernelGuard::set(kernel);
+            // Random seeds, as in production.
+            set_test_seed(None);
+            let sctx = if partial == 1 {
+                unparallel_ctx()
+            } else {
+                parallel_ctx(partial, final_c)
+            };
+            let ectx = exec_ctx(&sctx);
+            let aggs = [desc(&sctx, ast::AggFuncCount, col(&tps[1], 1), false)];
+            let input = batches(&[&[(1, 1.0), (2, 2.0), (1, 3.0)]]);
+            let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+            let mut seeds = Vec::new();
+            for _ in 0..2 {
+                e.open(&ectx).await.unwrap();
+                let (mut rows, err) = run_exec(&ectx, &mut e).await;
+                assert!(err.is_none(), "{err:?}");
+                rows.sort();
+                assert_eq!(rows, ["1", "2"]);
+                seeds.push(match &e.kernel {
+                    // The flat hasher keeps no seed: compare the hashes of one key.
+                    KernelCtx::Flat(h) => h.hash(b"probe"),
+                    KernelCtx::Compare(c) => c.seed,
+                    KernelCtx::Faithful => unreachable!(),
+                });
+                e.close().await.unwrap();
+                assert_eq!(e.mem_tracker.bytes_consumed(), 0);
+            }
+            assert_ne!(seeds[0], seeds[1], "{kernel:?} {partial}/{final_c}");
+            if kernel == HashAggKernel::CompareStrict {
+                for (seed, level, msg) in [
+                    (seeds[0], "INFO", "hash aggregation runs in compare mode"),
+                    (
+                        seeds[1],
+                        "DEBUG",
+                        "hash aggregation reopened in compare mode",
+                    ),
+                ] {
+                    assert_eq!(
+                        logs.lines_with_seed(seed),
+                        [format!(
+                            "[<TS>] [{level}] [kernel.rs:<LINE>] [\"{msg}\"] [seed={seed}] [strict=true]"
+                        )],
+                        "{partial}/{final_c}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A child that sets the executor's spill flag when it returns batch `spill_at` (what the
+/// spill action does when the memory quota is exceeded), so the single-threaded path enters
+/// spill mode at a fixed row.
+struct SpillAtSource {
+    base: BaseExecutorV2,
+    batches: Vec<Chunk>,
+    ptr: usize,
+    spill_at: usize,
+    in_spill_mode: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicU32>>>,
+}
+
+#[async_trait]
+impl Executor for SpillAtSource {
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base
+    }
+    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.ptr = 0;
+        Ok(())
+    }
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        if self.ptr == self.spill_at {
+            self.in_spill_mode
+                .get()
+                .expect("the flag is set before Open")
+                .store(1, Ordering::SeqCst);
+        }
+        if let Some(b) = self.batches.get(self.ptr) {
+            req.append(b, 0, b.num_rows());
+            self.ptr += 1;
+        }
+        Ok(())
+    }
+    async fn close(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// The single-threaded path in spill mode under every kernel (the flat table looks the rows
+/// up without inserting): when only existing groups follow, the rows equal the faithful
+/// kernel's, in order; when a new group follows, every kernel stops at the disk boundary
+/// (`blocked-by:D01.10`) with the same rows (none) and error.
+#[tokio::test]
+async fn unparallel_spill_mode_rows_match_faithful() {
+    use super::core::HashAggKernel;
+    use super::test_util::KERNELS;
+
+    let tps = child_types();
+    let before = [
+        &[(2, 10.0), (1, 1.0), (2, 20.0)][..],
+        &[(3, 5.0), (1, 2.0)][..],
+    ];
+    for (after, want) in [
+        (
+            [&[(1, 3.0), (3, 4.0), (2, 1.0)][..], &[(2, 2.0)][..]],
+            Some(["2,4,33", "1,3,6", "3,2,9"]),
+        ),
+        ([&[(1, 3.0), (9, 4.0), (2, 1.0)][..], &[(2, 2.0)][..]], None),
+    ] {
+        let mut outcomes = Vec::new();
+        for k in KERNELS {
+            let _g = KernelGuard::set(k);
+            let sctx = unparallel_ctx();
+            let ectx = exec_ctx(&sctx);
+            let aggs = [
+                desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+                desc(&sctx, ast::AggFuncCount, col(&tps[1], 1), false),
+                desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+            ];
+            let flag = Arc::new(std::sync::OnceLock::new());
+            let src = SpillAtSource {
+                base: new_base_executor_v2(
+                    sctx.get_session_vars(),
+                    &sctx.sql_killer(),
+                    Some(schema_of(&child_types())),
+                    1,
+                    Vec::new(),
+                ),
+                batches: batches(&[before[0], before[1], after[0], after[1]]),
+                ptr: 0,
+                spill_at: 2,
+                in_spill_mode: Arc::clone(&flag),
+            };
+            let mut e = build_hash_agg_over(&sctx, Box::new(src), &[col(&tps[0], 0)], &aggs);
+            assert!(e.is_unparallel_exec);
+            flag.set(Arc::clone(&e.in_spill_mode)).unwrap();
+            e.open(&ectx).await.unwrap();
+            let (rows, err) = run_exec(&ectx, &mut e).await;
+            match want {
+                Some(want) => {
+                    assert!(err.is_none(), "{k:?}: {err:?}");
+                    assert_eq!(rows, want, "{k:?}");
+                }
+                None => {
+                    assert!(rows.is_empty(), "{k:?}");
+                    let err = err.as_ref().expect("a new group spills");
+                    assert_eq!(blocked_by(err), Some("D01.10"), "{k:?}: {err}");
+                }
+            }
+            e.close().await.unwrap();
+            assert_eq!(e.mem_tracker.bytes_consumed(), 0, "{k:?}");
+            outcomes.push((rows, err.map(|e| e.to_string())));
+        }
+        assert_eq!(KERNELS[0], HashAggKernel::Faithful);
+        for (k, o) in KERNELS.iter().zip(&outcomes) {
+            assert_eq!(o, &outcomes[0], "{k:?} against faithful");
         }
     }
 }

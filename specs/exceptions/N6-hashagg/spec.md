@@ -134,7 +134,8 @@ pub(crate) trait GroupTable: Send + Sized + 'static {
     fn group_count(&self) -> usize;
     fn hash_key(ctx: &Self::Ctx, key: &[u8]) -> u64;          // L1 恒为 0（不用哈希）
     fn partition(key: &[u8], hash: u64, n: usize) -> usize;   // L1 murmur3 % n；N6 乘移
-    fn find(&mut self, key: &[u8], hash: u64) -> Option<Self::Gid>;   // 单线程落盘模式
+    fn find(&mut self, key: &[u8], hash: u64) -> Option<Self::Gid> { unreachable!(..) }
+                                                               // 单线程落盘模式：只有 ORDERED 的表（N6）实现
     fn find_or_insert_new(&mut self, key: &[u8], hash: u64,
         agg_funcs: &[Option<Arc<dyn AggFunc>>], cap: usize) -> Result<(Self::Gid, bool), Error>;
     fn results_mut(&mut self, gid: Self::Gid, key: &[u8]) -> &mut [PartialResult];
@@ -168,7 +169,7 @@ pub(crate) enum CoreErr { Regular(Error), MemQuota(Error) }  // 保留 L1 的区
 - `HashAggPartialCore`（不带类型参数）：`update_partial_result(ctx, chk, agg, final_concurrency)` 分派到泛型的 `update_partial_result::<T>` / `get_partial_results_of_each_row::<T>`（保留 `// go:` 标注）；`take_partitions() -> Vec<KernelTable>` 供壳 `shuffleIntermData` 发送。
 - `HashAggFinalCore`：持有一个 `KernelTable`；`begin_merge`（保留两条快速路径：空输入跳过、第一个输入直接成为目标表）、`merge_step` / `emit_step` 带预算，**壳在两步之间 `await` `CheckpointStride`**。核心保持同步，N3 的协作让出（M-KILL）留在壳里。
 - `HashAggUnparallelCore`：L1 `execute` 循环体（含键编码）和 `unparallelExec` 输出部分的同步版本。`!ORDERED`（L1、对照模式）沿用 `group_set` / `group_keys`；`ORDERED`（N6）直接按组号输出，落盘模式用 `find`，"没有输入时补一个空组"在输出时插入（带检查点）。
-- `L1GroupTable`：现有代码**原样搬入**（`MemAwareMap`、murmur3 分区），`find_or_insert_new` = 原来的 `contains_key` + `insert`，`results_mut` = 原来的 `get_mut`，map 调用序列与拆分前相同。壳（`agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs`、`agg_hash_executor.rs`）只剩 channel、任务、`finishCh`、错误上报、runtime stats，以及对 core 的调用。
+- `L1GroupTable`（现为 `FaithfulGroupTable`）：现有代码**原样搬入**（`MemAwareMap`、murmur3 分区），`find_or_insert_new` = 原来的 `contains_key` + `insert`，`results_mut` = 原来的 `get_mut`，map 调用序列与拆分前相同。壳（`agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs`、`agg_hash_executor.rs`）只剩 channel、任务、`finishCh`、错误上报、runtime stats，以及对 core 的调用。
 - **验收**（第 1 步 PR）：govec `aggexec` 全过；`crates/executor` 现有测试全过；§6.3 的微基准与拆分前相比 ±3% 以内；`// go:` 标注数不减少（`check_one_translation.py` 通过）。
 
 落地的 trait 没有第 1 步计划里的 `for_each_group`：N6 表的 `into_emit_src` 不保留键。D01.10 C 部分（HashAgg 落盘写出）需要遍历键和部分结果，届时要给 trait 加一个方法。
@@ -213,13 +214,13 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 - **释放**：合并源表在 `into_merge_src` 时先丢掉索引，合并时释放游标之前的块和键页；输出时一开始就丢掉索引、`hashes`、`KeyLoc` 和键页（输出只需要 `results`），输出过的块随即释放。释放的 partial result 换成零大小的 `Box`，不再记账。
 - **`KeyBatch`**：`ends` 是 `u32`（一批的键字节超过 4 GiB 时返回内部错误）。编码按列进行（`HashGroupKey` 的顺序），再按行把各列拼起来。Go 的 `HashGroupKey` 在 `EncodeMySQLTime` 出错时把这一行的整个 `buf[i]` 置为 nil（前面各列的字节也丢掉）；`KeyBatch` 用 `ColumnKeys.reset` 记下这一行，拼接时这一行从空开始，与 L1 逐字节相同（§6.1 C3 覆盖）。`codec` 本身没有改动：`varintFlag` + `encode_varint`、`compactBytesFlag` + `encode_compact_bytes` 在 `key_batch.rs` 里内联（整段标 `// go-dup:`）。
 - **哈希**：`foldhash::fast::FixedState::with_seed(seed)`。种子在 `HashAggExec::open` 时由 `KernelCtx::open` 生成；测试用线程局部的钩子固定种子。
-- **组号 `u32`**：`u32::MAX` 保留给对照表 `find` 里"只有 L1 有这个组"的占位值，所以单个分区最多 2³² − 2 个组。目前对照表不是 `ORDERED`，单线程落盘模式查的是 L1 的 `groupSet`，不会调用 `find`；保留这个上限是为了以后有路径调用 `find` 时不用再改组号的取值范围。
+- **组号 `u32`**：单个分区最多 2³² − 2 个组，`u32::MAX` 不作为组号使用。它原来保留给对照表 `find` 里"只有 L1 有这个组"的占位值；对照表不是 `ORDERED`，单线程落盘模式查的是 L1 的 `groupSet`，那个 `find` 没有调用方，已删除（#763）。`find` 现在只由 `ORDERED` 的表实现，trait 的默认实现不可达。上限保留不变，以后对照表需要只查不插时不用再改组号的取值范围。
 
 ### 4.4 内核选择与对照模式
 
 - **开关**：环境变量 `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`，由 `tidb-executor` 自己读取，每个进程只读一次（`OnceLock`，`hashagg_kernel()`）；没设或为空时是 `flat`（第 3 步起；第 2 步时是 `faithful`）。**值无效时不回退**：每个 HashAgg 在 `Open` 时返回错误 `invalid TIDB_RS_HASHAGG_KERNEL: unknown hash aggregation kernel ...`。不加启动参数（`crates/poc` 按 CLAUDE.md 规则 13 冻结；#760 评审），**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。取值不用项目编号（CLAUDE.md 规则 5）：`faithful` 是忠实移植的 L1 内核，`flat` 是 N6 的扁平分组表；代码里对应 `HashAggKernel::Faithful` / `Flat`、`FaithfulGroupTable`（`core/faithful.rs`）/ `FlatGroupTable`。实现：`HashAggExec::open` 调用 `KernelCtx::open`，读取内核并生成本语句的种子；测试用线程局部的钩子覆盖内核和种子。默认值：第 2 步合入时为 `faithful`；第 3 步验收通过（`report.md`），随第 3 步的 PR 改为 `flat`，该 PR 在负责人确认报告后合入。
 - **对照模式 `compare`**（诊断用，不作为默认值）：L1 内核照常执行并产出结果；N6 内核在同一批键上只做分组（步骤 1–4，表里的函数个数 F = 0，不调用聚合函数，所以不会重复产生 warning）。**分区用 L1 的 murmur3**，所以两个内核的每个分区、每个 final worker 拿到的键完全相同。检查：
-  1. 每次查找后（`check_lookup`）：这一行在两个内核里"是不是新组"的判断相同；N6 存的键字节等于这一行的键。单线程路径的落盘模式（只查不插）走 L1 的 `groupSet`，不经过表的 `find`，所以这里没有额外的检查（对照表的 `find` 里写了这项检查，但当前没有调用方）。
+  1. 每次查找后（`check_lookup`）：这一行在两个内核里"是不是新组"的判断相同；N6 存的键字节等于这一行的键。单线程路径的落盘模式（只查不插）走 L1 的 `groupSet`，不经过表的 `find`，所以这里没有额外的检查（对照表不实现 `find`；以后有只查不插的调用方时再加这项检查）。
   2. partial worker 每批之后（`check_partitions`）：它所有分区的组数之和相同。
   3. final worker 合并完一个输入之后：两边组数相同；开始输出时：本 worker 的组数相同。最后一个开始输出的 final worker 再比较所有 final worker 的组数之和（因为分区相同，这几条都成立才对）。
 

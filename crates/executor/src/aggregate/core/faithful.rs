@@ -113,12 +113,6 @@ impl GroupTable for FaithfulGroupTable {
         (murmur3_sum32(key) as isize % n as isize) as usize
     }
 
-    // glue: N6 step 2 (L1 table: contains_key)
-    #[inline]
-    fn find(&mut self, key: &[u8], _hash: u64) -> Option<()> {
-        self.contains(key).then_some(())
-    }
-
     // glue: N6 step 2 (L1 table: contains_key, then insert when new, as before the split)
     #[inline(always)]
     fn find_or_insert_new(

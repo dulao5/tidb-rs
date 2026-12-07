@@ -3,7 +3,7 @@
 //! key batch against `GetGroupKey` (C3), randomized double execution of the L1 and flat
 //! kernels (C2), the edge cases (C5) and the memory quota (B1) under every kernel. The
 //! existing HashAgg tests and the govec vectors run under every kernel too (C1, see
-//! `aggregate/tests.rs` `each_kernel` and `govec_aggexec_test.rs`).
+//! `core/test_util.rs` `each_kernel` and `govec_aggexec_test.rs`).
 
 use std::sync::Arc;
 
@@ -33,8 +33,8 @@ use tidb_types::set_type::Set;
 use tidb_types::time::{Duration, from_date, new_time};
 
 use super::super::get_group_key;
-use super::super::tests::{KERNELS, KernelGuard, each_kernel, key_batch_of};
 use super::flat::{FlatGroupTable, FlatGroups, PAGE_SIZE};
+use super::test_util::{KERNELS, KernelGuard, each_kernel, key_batch_of};
 use super::{GroupTable, HashAggKernel, KernelCtx, KernelTable};
 use crate::adapter::TelemetryInfo;
 use crate::adapter::tests::MockSession;
@@ -160,6 +160,66 @@ fn flat_table_merge_and_emit() {
     }
     assert_eq!(emitted, 300);
     assert_eq!(stops, 4);
+}
+
+/// A merge source frees its blocks behind the merge cursor: nothing while the cursor is in
+/// the first block of 4096 groups, then the first block of the hash and key-location columns
+/// (2 × 4096 × 8 bytes) once the cursor passes it, and by the end every key page and every
+/// block but the last; checked on the source's own memory tracker.
+#[test]
+fn flat_merge_releases_the_source_behind_the_cursor() {
+    let h = super::flat::FlatHasher::new(13);
+    let tracker = new_tracker(1, -1);
+    let alloc = TrackedAlloc::new(Arc::clone(&tracker));
+    let bytes = || {
+        alloc.flush();
+        tracker.bytes_consumed()
+    };
+    let mut src = FlatGroupTable::new(ColAlloc::Tracked(alloc.clone()));
+    // 8-byte keys: the first key page holds 8192 of them, so no page is freed before group
+    // 8192.
+    let n = 3 * 4096 + 100;
+    for i in 0..n as u64 {
+        let k = i.to_be_bytes();
+        src.find_or_insert_new(&k, h.hash(&k), &[], 0).unwrap();
+    }
+    let full = bytes();
+    let mut dst = FlatGroupTable::new(ColAlloc::Global);
+    let mut src = src.into_merge_src();
+    let merged = bytes();
+    assert!(merged < full, "the index is freed: {merged} >= {full}");
+    let step = |dst: &mut FlatGroupTable, src: &mut FlatGroups, budget| {
+        assert_eq!(dst.merge_step(src, budget, |_, _| Ok(())).unwrap(), budget);
+    };
+    step(&mut dst, &mut src, 4095);
+    assert_eq!(bytes(), merged, "the cursor is still in the first block");
+    step(&mut dst, &mut src, 1);
+    let after_block = bytes();
+    assert_eq!(
+        merged - after_block,
+        2 * 4096 * 8,
+        "the first block of the hashes and key locations is freed"
+    );
+    step(&mut dst, &mut src, 4096);
+    // The second block, and the first key page (group 8192 is on the second one).
+    assert!(
+        bytes() <= after_block - 2 * 4096 * 8 - PAGE_SIZE as i64,
+        "the second block and the first key page are freed"
+    );
+    step(&mut dst, &mut src, 4096);
+    step(&mut dst, &mut src, n - 3 * 4096);
+    assert_eq!(FlatGroupTable::merge_src_len(&src), 0);
+    let end = bytes();
+    // What is left until the source is dropped: the last, partly used block of the two
+    // columns (it also holds groups past the cursor until the end) and the vectors of blocks
+    // and pages; no key page.
+    assert!(
+        (2 * 4096 * 8..2 * 4096 * 8 + 1024).contains(&end),
+        "{end} bytes left after the merge"
+    );
+    assert_eq!(dst.group_count(), n);
+    drop(src);
+    assert_eq!(bytes(), 0);
 }
 
 /// The first non-empty input of a final worker becomes its table (no merge loop).

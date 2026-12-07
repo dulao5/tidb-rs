@@ -565,7 +565,7 @@ fn run_group_key(cfg: &Value) -> (Value, Option<Error>) {
         &group_by,
     );
     // The flat kernel's key batch (N6 spec §6.1 C3) has the same bytes and error.
-    let batch = crate::aggregate::tests::key_batch_of(
+    let batch = crate::aggregate::test_util::key_batch_of(
         &*eval_ctx,
         &err_ctx,
         &loc,
@@ -955,8 +955,8 @@ async fn replay(path: &str) {
 /// Replays the vectors under each hash aggregation kernel (N6 spec §6.1 C1).
 #[tokio::test]
 async fn govec_aggexec() {
-    for k in crate::aggregate::tests::KERNELS {
-        let _g = crate::aggregate::tests::KernelGuard::set(k);
+    for k in crate::aggregate::test_util::KERNELS {
+        let _g = crate::aggregate::test_util::KernelGuard::set(k);
         match std::env::var("GOVEC_AGGEXEC_FILES") {
             Ok(files) => {
                 for f in files.split(',').filter(|f| !f.is_empty()) {
