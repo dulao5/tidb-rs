@@ -1,0 +1,245 @@
+{
+ "sql": "select sum(k) from explain_analyze.sbtest1 where id between 1 and 60000",
+ "format": "brief",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "HashAgg",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:20.4ms, loops:2, RU:160.19, partial_worker:{wall_time:20.419792ms, concurrency:5, task_num:1, tot_wait:20.388333ms, tot_exec:8.875µs, tot_time:102.029999ms, max:20.411292ms, p95:20.411292ms}, final_worker:{wall_time:20.436833ms, concurrency:5, task_num:5, tot_wait:2µs, tot_exec:83ns, tot_time:102.083416ms, max:20.42375ms, p95:20.42375ms}",
+    "funcs:sum(Column#6)->Column#5",
+    "18.8 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:20.4ms, loops:2, cop_task: {num: 1, max: 20.4ms, proc_keys: 60000, tot_proc: 20ms, tot_wait: 55.2µs, copr_cache: disabled, build_task_duration: 2.96µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:20.3ms}}",
+    "data:HashAgg",
+    "348 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─HashAgg",
+    "1.00",
+    "1",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:20ms, loops:59}, scan_detail: {total_process_keys: 60000, total_process_keys_size: 10029491, total_keys: 60001, get_snapshot_time: 18.4µs, rocksdb: {delete_skipped_count: 60000, key_skipped_count: 120000, block: {cache_hit_count: 810}}}, time_detail: {total_process_time: 20ms, total_suspend_time: 21.9µs, total_wait_time: 55.2µs, total_kv_read_wall_time: 15ms, tikv_wall_time: 20.2ms}",
+    "funcs:sum(explain_analyze.sbtest1.k)->Column#6",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "59780.40",
+    "60000",
+    "cop[tikv]",
+    "table:sbtest1",
+    "tikv_task:{time:15ms, loops:59}",
+    "range:[1,60000], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "HashAgg",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:20.7ms, loops:2, RU:160.27, partial_worker:{wall_time:20.715833ms, concurrency:5, task_num:1, tot_wait:20.691209ms, tot_exec:7.375µs, tot_time:103.531751ms, max:20.708334ms, p95:20.708334ms}, final_worker:{wall_time:20.748666ms, concurrency:5, task_num:5, tot_wait:11.787µs, tot_exec:42ns, tot_time:103.603543ms, max:20.733584ms, p95:20.733584ms}",
+    "funcs:sum(Column#6)->Column#5",
+    "18.8 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:20.7ms, loops:2, cop_task: {num: 1, max: 20.7ms, proc_keys: 60000, tot_proc: 20.3ms, tot_wait: 40.1µs, copr_cache: disabled, build_task_duration: 2.88µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:20.6ms}}",
+    "data:HashAgg",
+    "346 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─HashAgg",
+    "1.00",
+    "1",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:20ms, loops:59}, scan_detail: {total_process_keys: 60000, total_process_keys_size: 10029491, total_keys: 60001, get_snapshot_time: 12µs, rocksdb: {delete_skipped_count: 60000, key_skipped_count: 120000, block: {cache_hit_count: 810}}}, time_detail: {total_process_time: 20.3ms, total_suspend_time: 14.9µs, total_wait_time: 40.1µs, total_kv_read_wall_time: 17ms, tikv_wall_time: 20.4ms}",
+    "funcs:sum(explain_analyze.sbtest1.k)->Column#6",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "59780.40",
+    "60000",
+    "cop[tikv]",
+    "table:sbtest1",
+    "tikv_task:{time:17ms, loops:59}",
+    "range:[1,60000], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "HashAgg",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:21ms, loops:2, RU:160.33, partial_worker:{wall_time:20.962833ms, concurrency:5, task_num:1, tot_wait:20.937667ms, tot_exec:7.709µs, tot_time:104.769042ms, max:20.954875ms, p95:20.954875ms}, final_worker:{wall_time:20.980459ms, concurrency:5, task_num:5, tot_wait:1.917µs, tot_exec:84ns, tot_time:104.798542ms, max:20.969084ms, p95:20.969084ms}",
+    "funcs:sum(Column#6)->Column#5",
+    "18.8 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "1.00",
+    "1",
+    "root",
+    "",
+    "time:20.9ms, loops:2, cop_task: {num: 1, max: 20.9ms, proc_keys: 60000, tot_proc: 20.5ms, tot_wait: 58.5µs, copr_cache: disabled, build_task_duration: 4.63µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:20.9ms}}",
+    "data:HashAgg",
+    "350 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─HashAgg",
+    "1.00",
+    "1",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:21ms, loops:59}, scan_detail: {total_process_keys: 60000, total_process_keys_size: 10029491, total_keys: 60001, get_snapshot_time: 20µs, rocksdb: {delete_skipped_count: 60000, key_skipped_count: 120000, block: {cache_hit_count: 810}}}, time_detail: {total_process_time: 20.5ms, total_suspend_time: 20.3µs, total_wait_time: 58.5µs, total_kv_read_wall_time: 20ms, tikv_wall_time: 20.6ms}",
+    "funcs:sum(explain_analyze.sbtest1.k)->Column#6",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "59780.40",
+    "60000",
+    "cop[tikv]",
+    "table:sbtest1",
+    "tikv_task:{time:20ms, loops:59}",
+    "range:[1,60000], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

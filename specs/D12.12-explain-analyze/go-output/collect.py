@@ -3,6 +3,9 @@
 
     python3 collect.py [--host 127.0.0.1] [--port 27000] [--runs 3] [--warmup 2] [--out DIR]
 
+Also collects tidb-rs (`--port <tidb-rs> --out <dir>`): a statement it rejects is skipped.
+Compare the two directories with compare.py.
+
 For each statement in statements.sql and each format (default, brief, verbose, tidb_json) runs
 `warmup` unrecorded EXPLAIN ANALYZE, then `runs` recorded ones, and writes
 <out>/<name>.<format>.json: {sql, format, columns: [...wire metadata...], runs: [[row, ...], ...]}.
@@ -48,11 +51,15 @@ def main():
     ap.add_argument("--warmup", type=int, default=2)
     here = os.path.dirname(os.path.abspath(__file__))
     ap.add_argument("--out", default=here)
+    ap.add_argument("--statements", default=os.path.join(here, "statements.sql"))
     a = ap.parse_args()
     conn = pymysql.connect(host=a.host, port=a.port, user="root", database="tpch", autocommit=True)
     cur = conn.cursor()
     for s in SESSION:
-        cur.execute(s)
+        try:
+            cur.execute(s)
+        except pymysql.MySQLError as e:  # tidb-rs: not settable yet (the defaults are the same)
+            print("session:", s, e)
     env = {"session": SESSION}
     for q in ["select tidb_version()",
               "show config where name = 'tikv-client.copr-cache.capacity-mb' and type = 'tidb'",
@@ -60,17 +67,24 @@ def main():
               "'tidb_distsql_scan_concurrency', 'tidb_executor_concurrency', 'tidb_max_chunk_size', "
               "'tidb_init_chunk_size', 'tidb_index_lookup_size', 'tidb_index_lookup_concurrency', "
               "'tidb_enable_resource_control', 'tidb_enable_collect_execution_info')"]:
-        cur.execute(q)
-        env[q] = [list(map(str, r)) for r in cur.fetchall()]
+        try:
+            cur.execute(q)
+            env[q] = [list(map(str, r)) for r in cur.fetchall()]
+        except pymysql.MySQLError as e:
+            env[q] = str(e)
     with open(os.path.join(a.out, "env.json"), "w", encoding="utf-8") as f:
         json.dump(env, f, indent=1, ensure_ascii=False)
         f.write("\n")
-    for name, sql in statements(os.path.join(here, "statements.sql")):
+    for name, sql in statements(a.statements):
         for fmt, clause in FORMATS:
             q = f"explain analyze {clause}{sql}"
-            for _ in range(a.warmup):
-                cur.execute(q)
-                cur.fetchall()
+            try:
+                for _ in range(a.warmup):
+                    cur.execute(q)
+                    cur.fetchall()
+            except pymysql.MySQLError as e:  # tidb-rs: not on the new stack yet
+                print(name, fmt, "error:", e)
+                continue
             runs, cols = [], None
             for _ in range(a.runs):
                 cur.execute(q)

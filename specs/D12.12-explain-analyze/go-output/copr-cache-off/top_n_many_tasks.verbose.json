@@ -1,0 +1,268 @@
+{
+ "sql": "select l_orderkey, l_linenumber, l_extendedprice from tpch.lineitem order by l_extendedprice desc, l_orderkey, l_linenumber limit 5",
+ "format": "verbose",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estCost",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "TopN_7",
+    "5.00",
+    "188196485.69",
+    "5",
+    "root",
+    "",
+    "time:386.4ms, loops:2, RU:18523.79",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "736 Bytes",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader_15",
+    "5.00",
+    "188195826.36",
+    "60",
+    "root",
+    "",
+    "time:386.4ms, loops:3, cop_task: {num: 12, max: 384ms, min: 143.4ms, avg: 219.2ms, p95: 384ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 2.14s, tot_wait: 486.4ms, copr_cache: disabled, build_task_duration: 7.83µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:2.63s}}",
+    "data:TopN_14",
+    "978 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─TopN_14",
+    "5.00",
+    "2822935811.47",
+    "60",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:383ms, min:143ms, avg: 218.6ms, p80:261ms, p95:383ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 1166860203, total_keys: 6001227, get_snapshot_time: 456.6µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 2.14s, total_suspend_time: 482.5ms, total_wait_time: 486.4ms, total_kv_read_wall_time: 2.31s, tikv_wall_time: 2.63s}",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_13",
+    "6001215.00",
+    "2127609684.84",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:339ms, min:127ms, avg: 192.3ms, p80:222ms, p95:339ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "TopN_7",
+    "5.00",
+    "188196485.69",
+    "5",
+    "root",
+    "",
+    "time:375.2ms, loops:2, RU:18468.41",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "736 Bytes",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader_15",
+    "5.00",
+    "188195826.36",
+    "60",
+    "root",
+    "",
+    "time:375.2ms, loops:3, cop_task: {num: 12, max: 375ms, min: 129.8ms, avg: 199.3ms, p95: 375ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.97s, tot_wait: 413.8ms, copr_cache: disabled, build_task_duration: 6.79µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:2.39s}}",
+    "data:TopN_14",
+    "976 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─TopN_14",
+    "5.00",
+    "2822935811.47",
+    "60",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:374ms, min:130ms, avg: 198.9ms, p80:240ms, p95:374ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 1166860203, total_keys: 6001227, get_snapshot_time: 194.6µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.97s, total_suspend_time: 410.8ms, total_wait_time: 413.8ms, total_kv_read_wall_time: 2.08s, tikv_wall_time: 2.39s}",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_13",
+    "6001215.00",
+    "2127609684.84",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:318ms, min:114ms, avg: 173.4ms, p80:210ms, p95:318ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "TopN_7",
+    "5.00",
+    "188196485.69",
+    "5",
+    "root",
+    "",
+    "time:365.8ms, loops:2, RU:18460.85",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "736 Bytes",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader_15",
+    "5.00",
+    "188195826.36",
+    "60",
+    "root",
+    "",
+    "time:365.7ms, loops:3, cop_task: {num: 12, max: 365.5ms, min: 122.3ms, avg: 196.6ms, p95: 365.5ms, max_proc_keys: 1117492, p95_proc_keys: 1117492, tot_proc: 1.95s, tot_wait: 404.6ms, copr_cache: disabled, build_task_duration: 9µs, max_distsql_concurrency: 12}, rpc_info:{Cop:{num_rpc:12, total_time:2.36s}}",
+    "data:TopN_14",
+    "977 Bytes",
+    "N/A"
+   ],
+   [
+    "  └─TopN_14",
+    "5.00",
+    "2822935811.47",
+    "60",
+    "cop[tikv]",
+    "",
+    "tikv_task:{proc max:363ms, min:121ms, avg: 196.2ms, p80:247ms, p95:363ms, iters:5866, tasks:12}, scan_detail: {total_process_keys: 6001215, total_process_keys_size: 1166860203, total_keys: 6001227, get_snapshot_time: 394.7µs, rocksdb: {key_skipped_count: 6001215, block: {cache_hit_count: 36859}}}, time_detail: {total_process_time: 1.95s, total_suspend_time: 401ms, total_wait_time: 404.6ms, total_kv_read_wall_time: 2.06s, tikv_wall_time: 2.36s}",
+    "tpch.lineitem.l_extendedprice:desc, tpch.lineitem.l_orderkey, tpch.lineitem.l_linenumber, offset:0, count:5",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_13",
+    "6001215.00",
+    "2127609684.84",
+    "6001215",
+    "cop[tikv]",
+    "table:lineitem",
+    "tikv_task:{proc max:310ms, min:103ms, avg: 171.5ms, p80:220ms, p95:310ms, iters:5866, tasks:12}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

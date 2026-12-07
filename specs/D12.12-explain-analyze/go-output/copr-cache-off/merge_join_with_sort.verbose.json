@@ -1,0 +1,376 @@
+{
+ "sql": "select /*+ MERGE_JOIN(nation, region) */ n_name, r_name from tpch.nation join tpch.region on n_regionkey = r_regionkey",
+ "format": "verbose",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estCost",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "Projection_9",
+    "25.00",
+    "7043.87",
+    "25",
+    "root",
+    "",
+    "time:405.8µs, loops:2, RU:1.01, Concurrency:OFF",
+    "tpch.nation.n_name, tpch.region.r_name",
+    "28.2 KB",
+    "N/A"
+   ],
+   [
+    "└─MergeJoin_12",
+    "25.00",
+    "7038.88",
+    "25",
+    "root",
+    "",
+    "time:404.6µs, loops:2",
+    "inner join, left key:tpch.region.r_regionkey, right key:tpch.nation.n_regionkey",
+    "31.9 KB",
+    "0 Bytes"
+   ],
+   [
+    "  ├─Sort_20(Build)",
+    "25.00",
+    "6861.29",
+    "25",
+    "root",
+    "",
+    "time:244µs, loops:2",
+    "tpch.nation.n_regionkey",
+    "10.4 KB",
+    "0 Bytes"
+   ],
+   [
+    "  │ └─TableReader_19",
+    "25.00",
+    "823.08",
+    "25",
+    "root",
+    "",
+    "time:194.3µs, loops:2, cop_task: {num: 1, max: 192.9µs, proc_keys: 25, tot_proc: 14.3µs, tot_wait: 13.6µs, copr_cache: disabled, build_task_duration: 334ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:179.5µs}}",
+    "data:TableFullScan_18",
+    "847 Bytes",
+    "N/A"
+   ],
+   [
+    "  │   └─TableFullScan_18",
+    "25.00",
+    "7495.23",
+    "25",
+    "cop[tikv]",
+    "table:nation",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 25, total_process_keys_size: 3109, total_keys: 26, get_snapshot_time: 5.25µs, rocksdb: {key_skipped_count: 25, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 14.3µs, total_wait_time: 13.6µs, tikv_wall_time: 45.8µs}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableReader_14(Probe)",
+    "5.00",
+    "162.62",
+    "5",
+    "root",
+    "",
+    "time:154.9µs, loops:2, cop_task: {num: 1, max: 150.5µs, proc_keys: 5, tot_proc: 8.58µs, tot_wait: 11.2µs, copr_cache: disabled, build_task_duration: 625ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:148.7µs}}",
+    "data:TableFullScan_13",
+    "384 Bytes",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_13",
+    "5.00",
+    "1469.10",
+    "5",
+    "cop[tikv]",
+    "table:region",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 5, total_process_keys_size: 559, total_keys: 6, get_snapshot_time: 3.96µs, rocksdb: {key_skipped_count: 5, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 8.58µs, total_wait_time: 11.2µs, tikv_wall_time: 37.4µs}",
+    "keep order:true",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Projection_9",
+    "25.00",
+    "7043.87",
+    "25",
+    "root",
+    "",
+    "time:292.9µs, loops:2, RU:1.01, Concurrency:OFF",
+    "tpch.nation.n_name, tpch.region.r_name",
+    "28.2 KB",
+    "N/A"
+   ],
+   [
+    "└─MergeJoin_12",
+    "25.00",
+    "7038.88",
+    "25",
+    "root",
+    "",
+    "time:291.8µs, loops:2",
+    "inner join, left key:tpch.region.r_regionkey, right key:tpch.nation.n_regionkey",
+    "21.2 KB",
+    "0 Bytes"
+   ],
+   [
+    "  ├─Sort_20(Build)",
+    "25.00",
+    "6861.29",
+    "25",
+    "root",
+    "",
+    "time:144µs, loops:2",
+    "tpch.nation.n_regionkey",
+    "3.77 KB",
+    "0 Bytes"
+   ],
+   [
+    "  │ └─TableReader_19",
+    "25.00",
+    "823.08",
+    "25",
+    "root",
+    "",
+    "time:130.4µs, loops:2, cop_task: {num: 1, max: 124.6µs, proc_keys: 25, tot_proc: 16.1µs, tot_wait: 13.1µs, copr_cache: disabled, build_task_duration: 375ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:122.5µs}}",
+    "data:TableFullScan_18",
+    "847 Bytes",
+    "N/A"
+   ],
+   [
+    "  │   └─TableFullScan_18",
+    "25.00",
+    "7495.23",
+    "25",
+    "cop[tikv]",
+    "table:nation",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 25, total_process_keys_size: 3109, total_keys: 26, get_snapshot_time: 4µs, rocksdb: {key_skipped_count: 25, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 16.1µs, total_wait_time: 13.1µs, tikv_wall_time: 48.4µs}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableReader_14(Probe)",
+    "5.00",
+    "162.62",
+    "5",
+    "root",
+    "",
+    "time:143.7µs, loops:2, cop_task: {num: 1, max: 133.6µs, proc_keys: 5, tot_proc: 9.46µs, tot_wait: 11.5µs, copr_cache: disabled, build_task_duration: 667ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:132µs}}",
+    "data:TableFullScan_13",
+    "384 Bytes",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_13",
+    "5.00",
+    "1469.10",
+    "5",
+    "cop[tikv]",
+    "table:region",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 5, total_process_keys_size: 559, total_keys: 6, get_snapshot_time: 4.67µs, rocksdb: {key_skipped_count: 5, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 9.46µs, total_wait_time: 11.5µs, tikv_wall_time: 40µs}",
+    "keep order:true",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Projection_9",
+    "25.00",
+    "7043.87",
+    "25",
+    "root",
+    "",
+    "time:346.9µs, loops:2, RU:1.01, Concurrency:OFF",
+    "tpch.nation.n_name, tpch.region.r_name",
+    "28.2 KB",
+    "N/A"
+   ],
+   [
+    "└─MergeJoin_12",
+    "25.00",
+    "7038.88",
+    "25",
+    "root",
+    "",
+    "time:345.7µs, loops:2",
+    "inner join, left key:tpch.region.r_regionkey, right key:tpch.nation.n_regionkey",
+    "31.9 KB",
+    "0 Bytes"
+   ],
+   [
+    "  ├─Sort_20(Build)",
+    "25.00",
+    "6861.29",
+    "25",
+    "root",
+    "",
+    "time:203.4µs, loops:2",
+    "tpch.nation.n_regionkey",
+    "10.4 KB",
+    "0 Bytes"
+   ],
+   [
+    "  │ └─TableReader_19",
+    "25.00",
+    "823.08",
+    "25",
+    "root",
+    "",
+    "time:171.4µs, loops:2, cop_task: {num: 1, max: 168.4µs, proc_keys: 25, tot_proc: 15.8µs, tot_wait: 12.1µs, copr_cache: disabled, build_task_duration: 333ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:166.6µs}}",
+    "data:TableFullScan_18",
+    "847 Bytes",
+    "N/A"
+   ],
+   [
+    "  │   └─TableFullScan_18",
+    "25.00",
+    "7495.23",
+    "25",
+    "cop[tikv]",
+    "table:nation",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 25, total_process_keys_size: 3109, total_keys: 26, get_snapshot_time: 4.67µs, rocksdb: {key_skipped_count: 25, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 15.8µs, total_wait_time: 12.1µs, tikv_wall_time: 67.9µs}",
+    "keep order:false",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableReader_14(Probe)",
+    "5.00",
+    "162.62",
+    "5",
+    "root",
+    "",
+    "time:137.2µs, loops:2, cop_task: {num: 1, max: 133µs, proc_keys: 5, tot_proc: 8.46µs, tot_wait: 11.2µs, copr_cache: disabled, build_task_duration: 667ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:131.2µs}}",
+    "data:TableFullScan_13",
+    "384 Bytes",
+    "N/A"
+   ],
+   [
+    "    └─TableFullScan_13",
+    "5.00",
+    "1469.10",
+    "5",
+    "cop[tikv]",
+    "table:region",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 5, total_process_keys_size: 559, total_keys: 6, get_snapshot_time: 3.92µs, rocksdb: {key_skipped_count: 5, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 8.46µs, total_wait_time: 11.2µs, tikv_wall_time: 46.3µs}",
+    "keep order:true",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}

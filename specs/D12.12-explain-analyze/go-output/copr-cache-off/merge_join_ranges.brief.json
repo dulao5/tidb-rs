@@ -1,0 +1,311 @@
+{
+ "sql": "select c_custkey, o_orderkey from tpch.customer join tpch.orders on c_custkey = o_orderkey where c_custkey < 100",
+ "format": "brief",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "Projection",
+    "25.43",
+    "27",
+    "root",
+    "",
+    "time:299.7µs, loops:2, RU:1.01, Concurrency:OFF",
+    "tpch.customer.c_custkey, tpch.orders.o_orderkey",
+    "9.50 KB",
+    "N/A"
+   ],
+   [
+    "└─MergeJoin",
+    "25.43",
+    "27",
+    "root",
+    "",
+    "time:298.5µs, loops:2",
+    "inner join, left key:tpch.orders.o_orderkey, right key:tpch.customer.c_custkey",
+    "3.27 KB",
+    "0 Bytes"
+   ],
+   [
+    "  ├─TableReader(Build)",
+    "99.17",
+    "99",
+    "root",
+    "",
+    "time:153.6µs, loops:2, cop_task: {num: 1, max: 146.5µs, proc_keys: 99, tot_proc: 26.1µs, tot_wait: 11.5µs, copr_cache: disabled, build_task_duration: 417ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:144.5µs}}",
+    "data:TableRangeScan",
+    "1.05 KB",
+    "N/A"
+   ],
+   [
+    "  │ └─TableRangeScan",
+    "99.17",
+    "99",
+    "cop[tikv]",
+    "table:customer",
+    "tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 99, total_process_keys_size: 2673, total_keys: 100, get_snapshot_time: 4.08µs, rocksdb: {key_skipped_count: 99, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 26.1µs, total_wait_time: 11.5µs, tikv_wall_time: 57.2µs}",
+    "range:[-inf,100), keep order:true",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableReader(Probe)",
+    "25.36",
+    "27",
+    "root",
+    "",
+    "time:134.8µs, loops:2, cop_task: {num: 1, max: 128.8µs, proc_keys: 27, tot_proc: 11.7µs, tot_wait: 10.9µs, copr_cache: disabled, build_task_duration: 750ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:127.3µs}}",
+    "data:TableRangeScan",
+    "468 Bytes",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "25.36",
+    "27",
+    "cop[tikv]",
+    "table:orders",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 27, total_process_keys_size: 729, total_keys: 28, get_snapshot_time: 4.17µs, rocksdb: {key_skipped_count: 27, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 11.7µs, total_wait_time: 10.9µs, tikv_wall_time: 41.1µs}",
+    "range:[-inf,100), keep order:true",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Projection",
+    "25.43",
+    "27",
+    "root",
+    "",
+    "time:313.3µs, loops:2, RU:1.01, Concurrency:OFF",
+    "tpch.customer.c_custkey, tpch.orders.o_orderkey",
+    "9.50 KB",
+    "N/A"
+   ],
+   [
+    "└─MergeJoin",
+    "25.43",
+    "27",
+    "root",
+    "",
+    "time:312.1µs, loops:2",
+    "inner join, left key:tpch.orders.o_orderkey, right key:tpch.customer.c_custkey",
+    "3.02 KB",
+    "0 Bytes"
+   ],
+   [
+    "  ├─TableReader(Build)",
+    "99.17",
+    "99",
+    "root",
+    "",
+    "time:168.9µs, loops:2, cop_task: {num: 1, max: 160.3µs, proc_keys: 99, tot_proc: 26.4µs, tot_wait: 12.3µs, copr_cache: disabled, build_task_duration: 375ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:157.2µs}}",
+    "data:TableRangeScan",
+    "1.05 KB",
+    "N/A"
+   ],
+   [
+    "  │ └─TableRangeScan",
+    "99.17",
+    "99",
+    "cop[tikv]",
+    "table:customer",
+    "tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 99, total_process_keys_size: 2673, total_keys: 100, get_snapshot_time: 3.92µs, rocksdb: {key_skipped_count: 99, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 26.4µs, total_wait_time: 12.3µs, tikv_wall_time: 63.8µs}",
+    "range:[-inf,100), keep order:true",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableReader(Probe)",
+    "25.36",
+    "27",
+    "root",
+    "",
+    "time:133.4µs, loops:2, cop_task: {num: 1, max: 130.3µs, proc_keys: 27, tot_proc: 11.6µs, tot_wait: 11.1µs, copr_cache: disabled, build_task_duration: 625ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:128.7µs}}",
+    "data:TableRangeScan",
+    "468 Bytes",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "25.36",
+    "27",
+    "cop[tikv]",
+    "table:orders",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 27, total_process_keys_size: 729, total_keys: 28, get_snapshot_time: 3.75µs, rocksdb: {key_skipped_count: 27, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 11.6µs, total_wait_time: 11.1µs, tikv_wall_time: 39.4µs}",
+    "range:[-inf,100), keep order:true",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Projection",
+    "25.43",
+    "27",
+    "root",
+    "",
+    "time:300.3µs, loops:2, RU:1.01, Concurrency:OFF",
+    "tpch.customer.c_custkey, tpch.orders.o_orderkey",
+    "9.50 KB",
+    "N/A"
+   ],
+   [
+    "└─MergeJoin",
+    "25.43",
+    "27",
+    "root",
+    "",
+    "time:298.8µs, loops:2",
+    "inner join, left key:tpch.orders.o_orderkey, right key:tpch.customer.c_custkey",
+    "3.27 KB",
+    "0 Bytes"
+   ],
+   [
+    "  ├─TableReader(Build)",
+    "99.17",
+    "99",
+    "root",
+    "",
+    "time:154.5µs, loops:2, cop_task: {num: 1, max: 144.2µs, proc_keys: 99, tot_proc: 25.5µs, tot_wait: 13.6µs, copr_cache: disabled, build_task_duration: 417ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:142.5µs}}",
+    "data:TableRangeScan",
+    "1.05 KB",
+    "N/A"
+   ],
+   [
+    "  │ └─TableRangeScan",
+    "99.17",
+    "99",
+    "cop[tikv]",
+    "table:customer",
+    "tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 99, total_process_keys_size: 2673, total_keys: 100, get_snapshot_time: 3.75µs, rocksdb: {key_skipped_count: 99, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 25.5µs, total_wait_time: 13.6µs, tikv_wall_time: 61.8µs}",
+    "range:[-inf,100), keep order:true",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "  └─TableReader(Probe)",
+    "25.36",
+    "27",
+    "root",
+    "",
+    "time:134.5µs, loops:2, cop_task: {num: 1, max: 131.5µs, proc_keys: 27, tot_proc: 11.9µs, tot_wait: 12.2µs, copr_cache: disabled, build_task_duration: 709ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:130.1µs}}",
+    "data:TableRangeScan",
+    "468 Bytes",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "25.36",
+    "27",
+    "cop[tikv]",
+    "table:orders",
+    "tikv_task:{time:0s, loops:1}, scan_detail: {total_process_keys: 27, total_process_keys_size: 729, total_keys: 28, get_snapshot_time: 4.58µs, rocksdb: {key_skipped_count: 27, block: {cache_hit_count: 4}}}, time_detail: {total_process_time: 11.9µs, total_wait_time: 12.2µs, tikv_wall_time: 43.7µs}",
+    "range:[-inf,100), keep order:true",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}
