@@ -443,9 +443,17 @@ async fn test_info_schema() -> Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>
         ..Default::default()
     };
     db.deprecated.tables = Some(vec![tbl]);
+    let db2 = DBInfo {
+        id: 2,
+        name: CIStr::new("db2"),
+        charset: "utf8".to_owned(),
+        collate: "utf8_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
     let mut builder = new_builder(None, None, new_data());
     builder
-        .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+        .init_with_db_infos(vec![db, db2], Vec::new(), Vec::new(), 1)
         .await
         .unwrap();
     Arc::new(builder.build(u64::MAX).await)
@@ -917,6 +925,113 @@ async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
         "{}",
         exec_recs[0]
     );
+
+    send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
+    server_task.await.unwrap();
+}
+
+/// Wire-level `COM_INIT_DB` routes through `ClientConn::use_db_bytes` -> `execute_stmt`
+/// (`SimpleExec::execute_use`) on the new stack, tracking `current_db_changed` and emitting
+/// `use <db>;` in the slow log without listing `use` in `# Blocked_fields:`.
+#[tokio::test]
+async fn com_init_db_and_use_emit_slow_log_use_line() {
+    let guard = SlowLogGuard::install();
+
+    let cap = mysql::ClientProtocol41 | mysql::ClientTransactions | mysql::ClientDeprecateEOF;
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let driver =
+        TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory).with_info_schema(is);
+    let mut ctx = driver
+        .open_ctx(5005, cap, mysql::DefaultCollationID as u8, "test", None)
+        .await
+        .unwrap();
+    let se = ctx.as_tidb_session_mut().unwrap();
+    se.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let (mut client, server_task) = {
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let mut cc = ClientConn::new(5005);
+        cc.set_capability(cap);
+        cc.set_conn(BufferedReadConn::new(s));
+        cc.set_ctx(Some(ctx));
+        let task = tokio::spawn(async move {
+            cc.run().await;
+        });
+        (c, task)
+    };
+
+    async fn run_text_select(client: &mut tokio::io::DuplexStream, sql: &str) {
+        let mut pkt = vec![mysql::ComQuery];
+        pkt.extend_from_slice(sql.as_bytes());
+        send_pkt(client, 0, &pkt).await;
+        let (_, col_cnt_pkt) = recv_pkt(client).await;
+        assert_eq!(col_cnt_pkt, vec![1]);
+        let _ = recv_pkt(client).await; // col def
+        let _ = recv_pkt(client).await; // row
+        let (_, eof) = recv_pkt(client).await;
+        assert_eq!(eof[0], mysql::EOFHeader);
+    }
+
+    async fn send_init_db(client: &mut tokio::io::DuplexStream, db: &str) {
+        let mut pkt = vec![mysql::ComInitDB];
+        pkt.extend_from_slice(db.as_bytes());
+        send_pkt(client, 0, &pkt).await;
+        let (_, resp) = recv_pkt(client).await;
+        assert_eq!(
+            resp[0],
+            mysql::OKHeader,
+            "expected OK for COM_INIT_DB `{db}`, got {resp:?}"
+        );
+    }
+
+    // 1. Fast COM_INIT_DB (high threshold): not slow-logged, leaves `current_db_changed = true`.
+    tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 60_000);
+    send_init_db(&mut client, "db2").await;
+
+    // Lower threshold to 0: first SELECT emits `use db2;`, second SELECT omits it.
+    tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 0);
+    run_text_select(&mut client, "SELECT /* after fast init_db 1 */ 1").await;
+    run_text_select(&mut client, "SELECT /* after fast init_db 2 */ 2").await;
+
+    let r1 = guard.records_with("after fast init_db 1");
+    assert_eq!(r1.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(r1[0].contains("# DB: db2\n"), "{}", r1[0]);
+    assert!(
+        r1[0].ends_with("use db2;\nSELECT /* after fast init_db 1 */ 1;\n"),
+        "expected `use db2;` line after fast COM_INIT_DB:\n{}",
+        r1[0]
+    );
+    assert!(
+        !r1[0].contains(",use") && !r1[0].contains("Blocked_fields: use"),
+        "{}",
+        r1[0]
+    );
+
+    let r2 = guard.records_with("after fast init_db 2");
+    assert_eq!(r2.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(r2[0].contains("# DB: db2\n"), "{}", r2[0]);
+    assert!(!r2[0].contains("\nuse "), "{}", r2[0]);
+
+    // 2. Slow COM_INIT_DB (threshold = 0): `use `test`` itself is slow-logged with `use test;`
+    //    and clears `current_db_changed`, so the following SELECT does NOT emit `use test;`.
+    send_init_db(&mut client, "test").await;
+    run_text_select(&mut client, "SELECT /* after slow init_db */ 3").await;
+
+    let init_recs = guard.records_with("use `test`;");
+    assert_eq!(init_recs.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(
+        init_recs[0].ends_with("use test;\nuse `test`;\n"),
+        "expected `use test;` before `use `test`;`:\n{}",
+        init_recs[0]
+    );
+    let r3 = guard.records_with("after slow init_db");
+    assert_eq!(r3.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(r3[0].contains("# DB: test\n"), "{}", r3[0]);
+    assert!(!r3[0].contains("\nuse "), "{}", r3[0]);
 
     send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
     server_task.await.unwrap();

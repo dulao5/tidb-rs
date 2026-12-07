@@ -3629,6 +3629,13 @@ impl router::PocEngine for PocState {
         self.set_applied
     }
 
+    fn set_db_from_new(&mut self, db: Option<String>, collation_database: Option<String>) {
+        self.current_db = db;
+        if collation_database.is_some() {
+            self.collation_database = collation_database;
+        }
+    }
+
     fn begin_command(&mut self) {
         self.timer.begin();
         self.mdl = None;

@@ -434,8 +434,8 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// `PlanBuilder.buildSimple` (`pkg/planner/core/planbuilder.go:3848`): builds a [`Simple`]
-    /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`).
-    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, and UseStmt ErrNoDB; ACL/BRIE/Flush/stale-read AS OF remain stubs)
+    /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`).
+    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, and UseStmt; ACL/BRIE/Flush/stale-read AS OF remain stubs)
     pub fn build_simple(&mut self, ctx: &mut PlanCtx<'_>, node: &Stmt) -> Result<Simple, Error> {
         let resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         match node {
@@ -478,8 +478,11 @@ impl<'ast> PlanBuilder<'ast> {
             }
             Stmt::Commit(raw) => Ok(Simple::from_commit(ctx, raw, resolve_ctx)),
             Stmt::Rollback(raw) => Ok(Simple::from_rollback(ctx, raw, resolve_ctx)),
-            Stmt::Use(raw) if raw.db_name.is_empty() => {
-                Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone())
+            Stmt::Use(raw) => {
+                if raw.db_name.is_empty() {
+                    return Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone());
+                }
+                Ok(Simple::from_use(ctx, raw, resolve_ctx))
             }
             _ => Err(blocked("D12.12", "the Simple plan of this statement")),
         }

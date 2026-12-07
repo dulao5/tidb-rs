@@ -443,6 +443,9 @@ pub trait PocEngine: Send {
         _one_shot: tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot,
     ) {
     }
+    /// Syncs the current database and `collation_database` into the PoC after `USE` ran on the
+    /// new stack.
+    fn set_db_from_new(&mut self, _db: Option<String>, _collation_database: Option<String>) {}
     /// Tells the PoC whether an explicit or active `autocommit = 0` transaction is currently open
     /// on the new stack so PoC-delegated `SET` / `SHOW WARNINGS` statements enforce MySQL `1568`
     /// (`ER_CANT_CHANGE_TX_CHARACTERISTICS`) and preserve `OneShotState` while in-txn.
@@ -1019,6 +1022,7 @@ impl Router {
                     Ok(())
                 }
             }
+            ast::Stmt::Use(_) => Ok(()),
             _ => Err(Reason::Kind),
         }
     }
@@ -1102,6 +1106,16 @@ impl Router {
             Ok(()) => Route::New,
             Err(r) => Route::Poc(r),
         }
+    }
+
+    /// Mirrors `current_db` and `collation_database` from the new stack back into the PoC after
+    /// `USE` succeeds on the new stack so fallback queries and `COM_FIELD_LIST` stay in sync.
+    fn sync_new_db_to_poc(&self, poc: &mut dyn PocEngine) {
+        let vars = self.new.session().vars();
+        let db = (!vars.current_db.is_empty()).then(|| vars.current_db.clone());
+        let (val, ok) = vars.get_system_var(tidb_sessionctx::variable::names::CollationDatabase);
+        let collation_db = ok.then_some(val).filter(|s| !s.is_empty());
+        poc.set_db_from_new(db, collation_db);
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
@@ -1705,6 +1719,11 @@ impl Router {
         if let Some(parse_ns) = op.parse_ns() {
             self.new.session_mut().vars_mut().duration_parse = parse_ns;
         }
+        let is_use_op = match &op {
+            NewOp::Query(ast::Stmt::Use(_), ..) => true,
+            NewOp::QueryStreaming(q, ..) => matches!(&*q.node, ast::Stmt::Use(_)),
+            _ => false,
+        };
         let executed = self.new.executed_stmts();
         let needs_fallback_after_open_append = !matches!(op, NewOp::QueryStreaming(..));
         let r = match op {
@@ -1758,6 +1777,9 @@ impl Router {
         match r {
             Ok(NewExecOutcome::Buffered(resp)) => {
                 drop(cp);
+                if is_use_op {
+                    self.sync_new_db_to_poc(poc);
+                }
                 self.finish_new(poc);
                 self.note(Engine::New.label(), "ok");
                 Ok(Ok(NewExecOutcome::Buffered(resp)))
@@ -1769,6 +1791,9 @@ impl Router {
             }
             Ok(NewExecOutcome::Streaming(None, guards)) => {
                 drop(cp);
+                if is_use_op {
+                    self.sync_new_db_to_poc(poc);
+                }
                 self.finish_new(poc);
                 drop(guards);
                 self.note(Engine::New.label(), "ok");

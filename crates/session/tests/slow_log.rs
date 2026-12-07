@@ -300,7 +300,6 @@ fn select_literal_record(sql: &str) -> String {
          # Backoff_total: 0\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 1\n\
-         # Blocked_fields: use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -651,7 +650,6 @@ fn commit_slow_log_carries_prev_stmt() {
          # Backoff_total: 0\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 0\n\
-         # Blocked_fields: use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -1041,7 +1039,7 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
          # Backoff_total: 0.005\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 2\n\
-         # Blocked_fields: Request_unit_read,Time_queued_by_rc,use\n\
+         # Blocked_fields: Request_unit_read,Time_queued_by_rc\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -1439,4 +1437,238 @@ fn mem_max_and_disk_max_slow_log_rules_filter_statements() {
         1,
         "{text}"
     );
+}
+
+/// `USE <db>` executes on the new stack via `SimpleExec::execute_use`:
+/// - sets `current_db`, `collation_database` / `character_set_database`, and
+///   `current_db_changed = (dbname != prev_db)`;
+/// - when `USE` itself is slow-logged (`slow_threshold = 0`), its own record emits
+///   `use <lowercase_db>;` and clears `current_db_changed`, so the following `SELECT`
+///   omits `use <db>;` and never lists `use` in `# Blocked_fields:`;
+/// - when `USE` is faster than the slow threshold, `current_db_changed` stays `true`
+///   until the next slow statement emits `use <lowercase_db>;` and clears it;
+/// - repeating `USE <same_db>` clears `current_db_changed` (matching Go `!=`);
+/// - empty DB (`1046`), missing DB (`1049`), and unauthorized DB (`1044`, checked
+///   before `SchemaByName`) fail without modifying `current_db` or `current_db_changed`.
+#[test]
+fn use_db_slow_log_emits_use_line_and_tracks_current_db_changed() {
+    use tidb_infoschema::infoschema_v2::new_data;
+    use tidb_infoschema::new_builder;
+    use tidb_model::{DBInfo, StatePublic};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::CIStr;
+    use tidb_privilege::cache::{Handle, MySQLPrivilege, TablesPrivRecord, UserRecord};
+    use tidb_privilege::privileges::UserPrivileges;
+
+    let run_no_rows = |s: &mut Session, sql: &str| {
+        let res = futures::executor::block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(res.is_none(), "{sql}: expected no result set");
+    };
+    let run_err = |s: &mut Session, sql: &str| -> Error {
+        match futures::executor::block_on(s.execute_stmt(parse(sql), sql)) {
+            Ok(_) => panic!("{sql}: expected error"),
+            Err(e) => e,
+        }
+    };
+
+    let _lock = serial();
+    let is = futures::executor::block_on(async {
+        let db1 = DBInfo {
+            id: 1,
+            name: CIStr::new("DbOne"),
+            charset: "utf8".to_owned(),
+            collate: "utf8_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let db2 = DBInfo {
+            id: 2,
+            name: CIStr::new("db_two"),
+            charset: "latin1".to_owned(),
+            collate: "latin1_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![db1, db2], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        Arc::new(b.build(u64::MAX).await)
+    });
+
+    let mut s = session();
+    s.set_domain_info_schema(is);
+    s.vars_mut().user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Threshold = 0: `USE DbOne` itself is slow-logged with `use dbone;\nUSE DbOne;\n`
+    //    and clears `current_db_changed`; the following SELECT does NOT emit `use dbone;`.
+    let out1 = with_slow_log_threshold_zero(|| {
+        run_no_rows(&mut s, "USE DbOne");
+        assert_eq!(s.vars().current_db, "DbOne");
+        assert!(!s.vars().current_db_changed);
+        assert_eq!(
+            s.vars()
+                .systems()
+                .get("collation_database")
+                .map(String::as_str),
+            Some("utf8_bin")
+        );
+        assert_eq!(
+            s.vars()
+                .systems()
+                .get("character_set_database")
+                .map(String::as_str),
+            Some("utf8")
+        );
+        assert_eq!(run(&mut s, "SELECT /* after slow use */ 1"), 1);
+    });
+    let use_recs = slow_log_records_with(&out1, "USE DbOne;");
+    assert_eq!(use_recs.len(), 1, "{out1}");
+    assert!(
+        use_recs[0].ends_with("use dbone;\nUSE DbOne;\n"),
+        "expected `use dbone;` before `USE DbOne;`:\n{}",
+        use_recs[0]
+    );
+    assert!(
+        !use_recs[0].contains(",use") && !use_recs[0].contains("Blocked_fields: use"),
+        "unexpected `use` in Blocked_fields:\n{}",
+        use_recs[0]
+    );
+    let sel_recs = slow_log_records_with(&out1, "after slow use");
+    assert_eq!(sel_recs.len(), 1, "{out1}");
+    assert!(sel_recs[0].contains("# DB: dbone\n"), "{}", sel_recs[0]);
+    assert!(!sel_recs[0].contains("\nuse "), "{}", sel_recs[0]);
+    assert!(
+        !sel_recs[0].contains(",use") && !sel_recs[0].contains("Blocked_fields: use"),
+        "{}",
+        sel_recs[0]
+    );
+
+    // 2. High threshold during `USE db_two`: not slow-logged, so `current_db_changed` stays
+    //    `true`; the first subsequent slow SELECT emits `use db_two;` and clears it, and the
+    //    second SELECT omits `use db_two;`.
+    let out2 = with_slow_log_threshold_zero(|| {
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 60_000);
+        run_no_rows(&mut s, "USE db_two");
+        assert_eq!(s.vars().current_db, "db_two");
+        assert!(s.vars().current_db_changed);
+        assert_eq!(
+            s.vars()
+                .systems()
+                .get("collation_database")
+                .map(String::as_str),
+            Some("latin1_bin")
+        );
+        assert_eq!(
+            s.vars()
+                .systems()
+                .get("character_set_database")
+                .map(String::as_str),
+            Some("latin1")
+        );
+
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 0);
+        assert_eq!(run(&mut s, "SELECT /* first after fast use */ 2"), 1);
+        assert!(!s.vars().current_db_changed);
+        assert_eq!(run(&mut s, "SELECT /* second after fast use */ 3"), 1);
+    });
+    assert!(
+        slow_log_records_with(&out2, "USE db_two;").is_empty(),
+        "fast USE must not be logged:\n{out2}"
+    );
+    let first = slow_log_records_with(&out2, "first after fast use");
+    assert_eq!(first.len(), 1, "{out2}");
+    assert!(
+        first[0].ends_with("use db_two;\nSELECT /* first after fast use */ 2;\n"),
+        "first slow SELECT must emit `use db_two;`:\n{}",
+        first[0]
+    );
+    let second = slow_log_records_with(&out2, "second after fast use");
+    assert_eq!(second.len(), 1, "{out2}");
+    assert!(
+        !second[0].contains("\nuse "),
+        "second slow SELECT must NOT repeat `use db_two;`:\n{}",
+        second[0]
+    );
+
+    // 3. Repeating `USE <same_db>` clears `current_db_changed` (Go `dbname.O != vars.CurrentDB`).
+    let out3 = with_slow_log_threshold_zero(|| {
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 60_000);
+        run_no_rows(&mut s, "USE DbOne");
+        assert!(s.vars().current_db_changed);
+        run_no_rows(&mut s, "USE DbOne");
+        assert!(!s.vars().current_db_changed);
+
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 0);
+        assert_eq!(run(&mut s, "SELECT /* after repeat use */ 4"), 1);
+    });
+    let rep = slow_log_records_with(&out3, "after repeat use");
+    assert_eq!(rep.len(), 1, "{out3}");
+    assert!(
+        !rep[0].contains("\nuse "),
+        "repeat USE of same DB must clear current_db_changed:\n{}",
+        rep[0]
+    );
+
+    // 4. Error paths: empty DB (1046), missing DB (1049), and unauthorized DB (1044, checked
+    //    before SchemaByName) preserve `current_db` and `current_db_changed`.
+    s.vars_mut().current_db_changed = true;
+    let err_empty = run_err(&mut s, "USE ``");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err_empty).code,
+        tidb_base::errno::ErrNoDB,
+        "{err_empty:?}"
+    );
+    assert_eq!(s.vars().current_db, "DbOne");
+    assert!(s.vars().current_db_changed);
+
+    let err_missing = run_err(&mut s, "USE no_such_db");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err_missing).code,
+        tidb_base::errno::ErrBadDB,
+        "{err_missing:?}"
+    );
+    assert_eq!(s.vars().current_db, "DbOne");
+    assert!(s.vars().current_db_changed);
+
+    let mut privs = MySQLPrivilege::new();
+    privs.add_user(UserRecord::new(
+        "%",
+        "limited",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    privs.add_table_priv(TablesPrivRecord::new(
+        "limited",
+        "%",
+        "dbone",
+        "t",
+        tidb_base::mysql::SelectPriv,
+    ));
+    let handle = Arc::new(Handle::new(privs));
+    s.vars_mut().user = Some(UserIdentity {
+        username: "limited".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    s.set_privilege_manager(Some(Arc::new(UserPrivileges::new("limited", "%", handle))));
+    let err_denied = run_err(&mut s, "USE db_two");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err_denied).code,
+        tidb_base::errno::ErrDBaccessDenied,
+        "{err_denied:?}"
+    );
+    // Checked before SchemaByName: even a nonexistent DB returns 1044 for an unauthorized user.
+    let err_denied_missing = run_err(&mut s, "USE ghost_db");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err_denied_missing).code,
+        tidb_base::errno::ErrDBaccessDenied,
+        "{err_denied_missing:?}"
+    );
+    assert_eq!(s.vars().current_db, "DbOne");
+    assert!(s.vars().current_db_changed);
 }

@@ -110,6 +110,12 @@ impl PocEngine for FakePoc {
     fn values(&self) -> PocValues {
         self.values.clone()
     }
+    fn set_db_from_new(&mut self, db: Option<String>, collation_database: Option<String>) {
+        self.values.current_db = db;
+        if collation_database.is_some() {
+            self.values.collation_database = collation_database;
+        }
+    }
     fn set_applied(&self) -> usize {
         self.set_applied
     }
@@ -592,12 +598,12 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM (SELECT c FROM (SELECT c FROM t) y) x",
         "SELECT k, n FROM (SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING n > 1 ORDER BY k LIMIT 3) x",
         "SELECT c FROM t LEFT JOIN (u JOIN (SELECT id FROM v) w ON u.id = w.id) ON t.id = u.id",
+        "USE test",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
     for (sql, want) in [
         ("SET NAMES utf8mb4", Reason::Kind),
-        ("USE test", Reason::Kind),
         ("SELECT 1 UNION SELECT 2", Reason::Kind),
         (
             "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
@@ -2174,19 +2180,28 @@ fn session_state_sync() {
     assert_eq!(get(&mut r, "max_execution_time"), "2000");
     assert_eq!(r.session_condition(&p), None);
     // Go `executeUse` sets `collation_database` (and through it `character_set_database`)
-    // to the database's collation.
+    // to the database's collation. When `USE` falls back to PoC (e.g. inside an active PoC
+    // transaction), `sync_db` copies both the database name and its collation to the new
+    // session and marks `current_db_changed`.
+    p.in_txn = true;
     p.values.collation_database = Some("utf8_bin".into());
     block_on(r.query(&mut p, "USE test")).unwrap();
+    p.in_txn = false;
     assert_eq!(r.new.session().current_db(), "test");
+    assert!(r.new.session().vars().current_db_changed);
     assert_eq!(get(&mut r, "collation_database"), "utf8_bin");
     assert_eq!(get(&mut r, "character_set_database"), "utf8");
-    // COM_INIT_DB.
+    // COM_INIT_DB via PoC path.
     p.values.current_db = Some("other".into());
     p.values.collation_database = Some("latin1_bin".into());
     r.use_db(&p);
     assert_eq!(r.new.session().current_db(), "other");
+    assert!(r.new.session().vars().current_db_changed);
     assert_eq!(get(&mut r, "collation_database"), "latin1_bin");
     assert_eq!(get(&mut r, "character_set_database"), "latin1");
+    // Same-DB `use_db` clears `current_db_changed` (matching Go `dbname.O != vars.CurrentDB`).
+    r.use_db(&p);
+    assert!(!r.new.session().vars().current_db_changed);
     // A value the new session rejects diverges, until it is set back.
     block_on(r.query(&mut p, "SET time_zone = 'not a zone'")).unwrap();
     assert_eq!(
@@ -5187,4 +5202,54 @@ fn prepared_in_list_is_owned_by_the_new_stack() {
     };
     // One binary-protocol row: header 0x00, the NULL bitmap, the BIGINT 1.
     assert_eq!(rs.rows, vec![vec![0, 0, 1, 0, 0, 0, 0, 0, 0, 0]]);
+}
+
+/// `USE <db>` executes on the new stack (`SimpleExec::execute_use`) and syncs `current_db`
+/// and `collation_database` back to the PoC so subsequent PoC fallbacks and `COM_FIELD_LIST`
+/// observe the switched database.
+#[test]
+fn new_stack_use_syncs_db_and_collation_to_poc() {
+    let mut p = poc();
+    let cache = compiled_defaults_cache();
+    let data = tidb_infoschema::new_data();
+    let db_test = tidb_model::DBInfo {
+        id: 1,
+        name: tidb_parser::model::CIStr::new("test"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    };
+    let db_other = tidb_model::DBInfo {
+        id: 2,
+        name: tidb_parser::model::CIStr::new("other"),
+        charset: "latin1".into(),
+        collate: "latin1_bin".into(),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    };
+    let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    block_on(b.init_with_db_infos(vec![db_test, db_other], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    let mut new = NewSession::with_globals(None, None, None, cache, None);
+    new.session_mut().set_domain_info_schema(is);
+    let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
+
+    block_on(r.query(&mut p, "USE other")).unwrap();
+    assert!(
+        !p.log.iter().any(|l| l == "run use"),
+        "USE must run on the new stack, not PoC: {:?}",
+        p.log
+    );
+    assert_eq!(r.new.session().current_db(), "other");
+    assert!(r.new.session().vars().current_db_changed);
+    assert_eq!(get(&mut r, "collation_database"), "latin1_bin");
+    assert_eq!(get(&mut r, "character_set_database"), "latin1");
+    assert_eq!(p.values.current_db.as_deref(), Some("other"));
+    assert_eq!(p.values.collation_database.as_deref(), Some("latin1_bin"));
+
+    // Repeating USE on the same DB clears `current_db_changed`.
+    block_on(r.query(&mut p, "USE other")).unwrap();
+    assert!(!r.new.session().vars().current_db_changed);
 }

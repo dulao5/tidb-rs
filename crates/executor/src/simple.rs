@@ -10,8 +10,9 @@ use tidb_base::blocked::blocked;
 use tidb_base::{Error, config, errors};
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::errors::ErrFunctionsNoopImpl;
+use tidb_parser::model::CIStr;
 use tidb_planner::core::common_plans::{
-    SimpleBeginStmt, SimpleKillStmt, SimpleRollbackStmt, SimpleStmt,
+    SimpleBeginStmt, SimpleKillStmt, SimpleRollbackStmt, SimpleStmt, SimpleUseStmt,
 };
 use tidb_sessionctx::context::InstancePlanCache;
 use tidb_sessionctx::globalconn::parse_conn_id;
@@ -22,7 +23,7 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
 
 use crate::exec::ExecCtx;
-use crate::glue::SessionContext;
+use crate::glue::{InfoSchemaRef, SessionContext};
 use crate::internal::exec::executor::{BaseExecutor, BaseExecutorV2, Executor};
 
 /// `ast.StatementScope` of `ADMIN FLUSH <scope> PLAN_CACHE`.
@@ -184,10 +185,11 @@ pub async fn execute_kill_stmt(
 }
 
 /// `SimpleExec` executes non-relational utility and transaction statements (`KILL`, `BEGIN`,
-/// `COMMIT`, `ROLLBACK`, etc.).
+/// `COMMIT`, `ROLLBACK`, `USE`, etc.).
 pub struct SimpleExec {
     pub(crate) base: BaseExecutor,
     pub(crate) stmt: SimpleStmt,
+    pub(crate) is: Option<InfoSchemaRef>,
     pub(crate) stale_txn_start_ts: u64,
     pub(crate) is_from_remote: bool,
     pub(crate) done: bool,
@@ -199,9 +201,11 @@ pub struct SimpleExec {
 impl SimpleExec {
     /// Constructs a [`SimpleExec`].
     // glue: constructor from ExecutorBuilder::build_simple
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         base: BaseExecutor,
         stmt: SimpleStmt,
+        is: Option<InfoSchemaRef>,
         stale_txn_start_ts: u64,
         is_from_remote: bool,
         session_mgr: Option<Arc<dyn SessionManager>>,
@@ -211,6 +215,7 @@ impl SimpleExec {
         SimpleExec {
             base,
             stmt,
+            is,
             stale_txn_start_ts,
             is_from_remote,
             done: false,
@@ -221,21 +226,22 @@ impl SimpleExec {
     }
 
     /// `SimpleExec.autoNewTxn` (`pkg/executor/simple.go:3040`): none of `KILL`, `BEGIN`,
-    /// `COMMIT`, `ROLLBACK` triggers an implicit auto-new-txn commit here.
-    // glue: SimpleExec.autoNewTxn subset for KILL/BEGIN/COMMIT/ROLLBACK
+    /// `COMMIT`, `ROLLBACK`, `USE` triggers an implicit auto-new-txn commit here.
+    // glue: SimpleExec.autoNewTxn subset for KILL/BEGIN/COMMIT/ROLLBACK/USE
     pub fn auto_new_txn(&self) -> bool {
         match &self.stmt {
             SimpleStmt::Kill(_)
             | SimpleStmt::SetSessionStates(_)
             | SimpleStmt::Begin(_)
             | SimpleStmt::Commit(_)
-            | SimpleStmt::Rollback(_) => false,
+            | SimpleStmt::Rollback(_)
+            | SimpleStmt::Use(_) => false,
         }
     }
 
     /// `SimpleExec.Next`: runs the simple statement on the first call with session context,
     /// then returns empty.
-    // go: SimpleExec.Next L2 (supports KILL, BEGIN, COMMIT, ROLLBACK; remaining SimpleExec arms handled on their paths)
+    // go: SimpleExec.Next L2 (supports KILL, BEGIN, COMMIT, ROLLBACK, USE; remaining SimpleExec arms handled on their paths)
     pub async fn next_with_sctx(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -271,9 +277,46 @@ impl SimpleExec {
                 Ok(())
             }
             SimpleStmt::Rollback(rollback_stmt) => self.execute_rollback(sctx, &rollback_stmt),
+            SimpleStmt::Use(use_stmt) => self.execute_use(sctx, &use_stmt),
         };
         self.done = true;
         res
+    }
+
+    /// `SimpleExec.dbAccessDenied` (`pkg/executor/simple.go:579`).
+    // go: SimpleExec.dbAccessDenied L1
+    fn db_access_denied(sctx: &dyn SessionContext, dbname: &str) -> Error {
+        let (u, h) = match sctx.get_session_vars().user.as_ref() {
+            Some(user) if !user.auth_username.is_empty() && !user.auth_hostname.is_empty() => {
+                (user.auth_username.as_str(), user.auth_hostname.as_str())
+            }
+            Some(user) => (user.username.as_str(), user.hostname.as_str()),
+            None => ("", ""),
+        };
+        tidb_base::dbterror::exeerrors::ErrDBaccessDenied.gen_with_stack_by_args(vec![
+            u.to_owned().into(),
+            h.to_owned().into(),
+            dbname.to_owned().into(),
+        ])
+    }
+
+    /// `SimpleExec.executeUse` (`pkg/executor/simple.go:590`).
+    // go: SimpleExec.executeUse L1
+    fn execute_use(&self, sctx: &mut dyn SessionContext, s: &SimpleUseStmt) -> Result<(), Error> {
+        let dbname = CIStr::new(&s.db_name);
+        if sctx.get_session_vars().user.is_some() && !sctx.db_is_visible(&dbname.o) {
+            return Err(Self::db_access_denied(sctx, &dbname.o));
+        }
+        let is = self.is.clone().or_else(|| sctx.get_info_schema());
+        let Some(dbinfo) = is.as_ref().and_then(|is| is.schema_by_name(&dbname)) else {
+            return Err(tidb_infoschema::error::ErrDatabaseNotExists
+                .gen_with_stack_by_args(vec![dbname.o.into()]));
+        };
+        let vars = sctx.get_session_vars_mut();
+        vars.current_db_changed = dbname.o != vars.current_db;
+        vars.current_db = dbname.o;
+        let db_collate = use_db_collate(&dbinfo.charset, &dbinfo.collate);
+        set_use_db_collation(vars, &db_collate)
     }
 
     /// `SimpleExec.executeBegin` (`pkg/executor/simple.go:618`).
@@ -408,9 +451,12 @@ impl Executor for SimpleExec {
                     tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
                 ),
             ),
-            SimpleStmt::Begin(_) | SimpleStmt::Commit(_) | SimpleStmt::Rollback(_) => Err(
-                errors::new("SimpleExec transaction statement requires SessionContext"),
-            ),
+            SimpleStmt::Begin(_)
+            | SimpleStmt::Commit(_)
+            | SimpleStmt::Rollback(_)
+            | SimpleStmt::Use(_) => {
+                Err(errors::new("SimpleExec statement requires SessionContext"))
+            }
         }
     }
 }
@@ -418,8 +464,7 @@ impl Executor for SimpleExec {
 /// The collation `USE` gives the session's `collation_database` (and through its `SetSession`
 /// hook `character_set_database`): the database's own collation, the default collation of
 /// its charset when it has none, switched to the default collation when new collations do
-/// not support it. The privilege check, the schema lookup and `CurrentDB` are done by the
-/// caller (the statement runs on the prototype, which then syncs the new session).
+/// not support it. Called by [`SimpleExec::execute_use`] and by the PoC fallback `use_db` path.
 // go-part: SimpleExec.executeUse (from `dbCollate := dbinfo.Collate` to the end)
 pub fn use_db_collate(db_charset: &str, db_collate: &str) -> String {
     let mut db_collate = db_collate.to_owned();

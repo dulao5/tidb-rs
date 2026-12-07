@@ -754,6 +754,7 @@ fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
         Stmt::Begin(_) => Ok("Begin".to_owned()),
         Stmt::Commit(_) => Ok("Commit".to_owned()),
         Stmt::Rollback(_) => Ok("Rollback".to_owned()),
+        Stmt::Use(_) => Ok("Use".to_owned()),
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }
