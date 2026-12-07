@@ -1160,10 +1160,17 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
     // go: expressionRewriter.Leave L2 (DEFAULT(), GROUPING() and ORDER BY ? are stubs, spec §4)
     fn leave(&mut self, in_node: &AstExpr) -> Result<(), Error> {
         match in_node {
-            AstExpr::Aggregate(_) => {
+            AstExpr::Aggregate(v) => {
                 // Table-read SELECT privilege is registered unconditionally at DataSource and
                 // PointGet boundaries (specs/D04.1-privilege/spec.md §5.2 item 1, §5.3 item 2,
                 // ruling R29), superseding Go's case-sensitive `collectPrivsForCount` patch.
+                // For lowercase `count` (`v.f == AggFuncCount`, exact Go condition at
+                // expression_rewriter.go:1517), Go's `collectPrivsForCount` would also register
+                // `(db, table, "*")`, so clear `table_read_check_only` on any table not already
+                // present in Go's column visit order (#892).
+                if v.f == tidb_parser::ast::funcs::AggFuncCount {
+                    self.unmark_table_read_check_for_count();
+                }
             }
             AstExpr::Column(_)
             | AstExpr::Paren(_)
@@ -2172,6 +2179,37 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
     }
 
     // go-exception: R29 expressionRewriter.collectPrivsForCount (replaced by single-point table-read SelectPriv registration at DataSource/PointGet boundaries; specs/D04.1-privilege/spec.md §5.3 item 2, §6.2 item 3)
+    /// Clears `table_read_check_only` on table-read `(db, table, "*")` entries (ruling R29) for
+    /// tables referenced in `self.names` when Go's lowercase `collectPrivsForCount` would also
+    /// have registered them, preserving Go's `StmtCtx.Tables` /
+    /// `statements_summary.TABLE_NAMES` without duplicating `VisitInfo` entries (#892). Tables
+    /// that already have an unmarked (Go-path) entry keep their expression-visit order.
+    // glue: clear table_read_check_only for Go's lowercase collectPrivsForCount (#892)
+    fn unmark_table_read_check_for_count(&mut self) {
+        let Some(pc) = self.plan_ctx.as_mut() else {
+            return;
+        };
+        let b = &mut pc.builder;
+        for field_name in self.names {
+            let db = field_name.db_name.l.as_str();
+            let tbl = field_name.orig_tbl_name.l.as_str();
+            if db.is_empty() || tbl.is_empty() {
+                continue;
+            }
+            let already_unmarked = b
+                .visit_info
+                .iter()
+                .any(|vi| !vi.table_read_check_only && vi.db == db && vi.table == tbl);
+            if already_unmarked {
+                continue;
+            }
+            for vi in &mut b.visit_info {
+                if vi.table_read_check_only && vi.db == db && vi.table == tbl && vi.column == "*" {
+                    vi.table_read_check_only = false;
+                }
+            }
+        }
+    }
 
     /// Now TableName in expression only used by sequence function like nextval(seq).
     /// The function arg should be evaluated as a table name rather than normal column name like mysql does.

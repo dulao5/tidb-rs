@@ -7117,3 +7117,302 @@ fn resource_group_tag_reaches_mock_store_on_cop_point_get_and_batch_point_get() 
             .is_none()
     );
 }
+
+/// Fixture with `sbtest.sbtest1`, `tpch.{lineitem,part}`, and `tpcc.{customer,warehouse}` for
+/// `statements_summary.TABLE_NAMES` and table-read privilege (ruling R29) parity tests (#892).
+fn table_names_parity_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+
+    let col = |id: i64, name: &str, tp: u8, pk: bool| {
+        let mut field_type = FieldType::new(tp);
+        if pk {
+            field_type.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
+        }
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let make_table =
+        |id: i64, dbid: i64, name: &str, cols: Vec<Arc<ColumnInfo>>, pk_is_handle: bool| {
+            let max_column_id = cols.len() as i64;
+            Arc::new(TableInfo {
+                id,
+                dbid,
+                name: CIStr::new(name),
+                columns: Some(cols),
+                pk_is_handle,
+                state: StatePublic,
+                version: 5,
+                max_column_id,
+                ..Default::default()
+            })
+        };
+    let make_db = |id: i64, name: &str, tables: Vec<Arc<TableInfo>>| {
+        let mut db = DBInfo {
+            id,
+            name: CIStr::new(name),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(tables);
+        db
+    };
+
+    let sbtest = make_db(
+        10,
+        "sbtest",
+        vec![make_table(
+            110,
+            10,
+            "sbtest1",
+            vec![col(1, "id", tidb_base::mysql::TypeLonglong, true)],
+            true,
+        )],
+    );
+    let tpch = make_db(
+        11,
+        "tpch",
+        vec![
+            make_table(
+                111,
+                11,
+                "lineitem",
+                vec![
+                    col(1, "l_orderkey", tidb_base::mysql::TypeLong, false),
+                    col(2, "l_partkey", tidb_base::mysql::TypeLong, false),
+                ],
+                false,
+            ),
+            make_table(
+                112,
+                11,
+                "part",
+                vec![col(1, "p_partkey", tidb_base::mysql::TypeLong, true)],
+                true,
+            ),
+        ],
+    );
+    let tpcc = make_db(
+        12,
+        "tpcc",
+        vec![
+            make_table(
+                113,
+                12,
+                "customer",
+                vec![
+                    col(1, "c_w_id", tidb_base::mysql::TypeLong, false),
+                    col(2, "c_discount", tidb_base::mysql::TypeLong, false),
+                ],
+                false,
+            ),
+            make_table(
+                114,
+                12,
+                "warehouse",
+                vec![
+                    col(1, "w_id", tidb_base::mysql::TypeLong, true),
+                    col(2, "w_tax", tidb_base::mysql::TypeLong, false),
+                ],
+                true,
+            ),
+        ],
+    );
+
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![sbtest, tpch, tpcc], vec![], vec![], 1)).unwrap();
+    Arc::new(block_on(b.build(1)))
+}
+
+/// `statements_summary.TABLE_NAMES` matches Go v8.5.8 in both membership and table order (#892):
+/// - uppercase `SELECT COUNT(*)` produces an empty `StmtCtx.tables` list and SQL `NULL` for
+///   `TABLE_NAMES` (Go v8.5.8's `convertEmptyToNil` at `pkg/util/stmtsummary/reader.go:363` /
+///   `v2/column.go:183`), matching Go's case-sensitive `expressionRewriter.Leave` check
+///   (`v.F == "count"`);
+/// - lowercase `SELECT count(*)` records `sbtest.sbtest1` (Go's `collectPrivsForCount` path);
+/// - multi-table joins order tables by `WHERE`/expression column-visit order rather than `FROM`
+///   order (`tpch.part,tpch.lineitem` for Q19; `tpcc.warehouse,tpcc.customer` for TPC-C).
+#[test]
+fn statements_summary_table_names_matches_go_membership_and_order() {
+    use tidb_parser::auth::UserIdentity;
+
+    // HashAgg / HashJoin workers run on the Tokio runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let is = table_names_parity_info_schema();
+    // Reads a single nullable text column (`Option<String>`) so SQL `NULL` (`None`) is
+    // distinguished explicitly from `Some("")` or `Some("NULL")`.
+    let read_nullable_col =
+        |s: &mut Session, rs: &mut crate::ExecStmtResult| -> Vec<Option<String>> {
+            let tp = rs.fields(s).unwrap()[0].column_type.clone();
+            let mut out = Vec::new();
+            let mut chk = rs.new_chunk().unwrap();
+            loop {
+                block_on(rs.next(s, &mut chk)).unwrap();
+                if chk.num_rows() == 0 {
+                    return out;
+                }
+                for i in 0..chk.num_rows() {
+                    let d = chk.get_row(i).get_datum(0, &tp);
+                    if d.is_null() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(String::from_utf8(d.to_string().unwrap()).unwrap()));
+                    }
+                }
+            }
+        };
+
+    // Distinct current_db per case isolates process-wide statements_summary buckets (in
+    // particular, uppercase and lowercase COUNT(*) share one normalized SQL digest).
+    let cases: [(&str, &str, Option<&str>); 4] = [
+        (
+            "TableNamesCountUpper",
+            "SELECT COUNT(*) FROM sbtest.sbtest1",
+            None,
+        ),
+        (
+            "TableNamesCountLower",
+            "SELECT count(*) FROM sbtest.sbtest1",
+            Some("sbtest.sbtest1"),
+        ),
+        (
+            "TableNamesTpchQ19",
+            "SELECT l_orderkey FROM tpch.lineitem, tpch.part WHERE p_partkey = l_partkey",
+            Some("tpch.part,tpch.lineitem"),
+        ),
+        (
+            "TableNamesTpccJoin",
+            "SELECT w_tax, c_discount FROM tpcc.customer, tpcc.warehouse WHERE w_id = 1 AND c_w_id = w_id",
+            Some("tpcc.warehouse,tpcc.customer"),
+        ),
+    ];
+
+    for (schema, sql, want_table_names) in cases {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = schema.to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: "root".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .unwrap_or_else(|| panic!("{sql}: no record set"));
+        drain_text(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+        if want_table_names.is_none() {
+            assert!(
+                s.vars().stmt_ctx().tables.is_empty(),
+                "sql={sql}: expected empty StmtCtx.tables"
+            );
+        }
+
+        let query = format!(
+            "SELECT TABLE_NAMES FROM information_schema.statements_summary \
+             WHERE SCHEMA_NAME = '{}'",
+            schema.to_ascii_lowercase()
+        );
+        let mut rs = block_on(s.execute_stmt(parse(&query), &query))
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+            .expect("statements_summary record set");
+        let rows = read_nullable_col(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+        assert_eq!(rows, vec![want_table_names.map(str::to_owned)], "sql={sql}");
+    }
+
+    // Prepared path: PlanCacheStmt.visit_infos must preserve `table_read_check_only` across
+    // PREPARE -> EXECUTE.
+    {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "TableNamesTpccPrep".to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: "root".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        let prep_sql = "SELECT w_tax, c_discount FROM tpcc.customer, tpcc.warehouse \
+                        WHERE w_id = ? AND c_w_id = w_id";
+        let info = block_on(s.prepare_stmt(prep_sql)).unwrap();
+        let mut rs = block_on(
+            s.execute_prepared_stmt(info.stmt_id, vec![tidb_types::datum::new_int_datum(1)]),
+        )
+        .unwrap()
+        .expect("prepared join record set");
+        drain_text(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+
+        let query = "SELECT TABLE_NAMES FROM information_schema.statements_summary \
+                     WHERE SCHEMA_NAME = 'tablenamestpccprep'";
+        let mut rs = block_on(s.execute_stmt(parse(query), query))
+            .unwrap()
+            .expect("statements_summary record set");
+        let rows = read_nullable_col(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+        assert_eq!(
+            rows,
+            vec![Some("tpcc.warehouse,tpcc.customer".to_owned())],
+            "prepared sql={prep_sql}"
+        );
+    }
+}
+
+/// Skipping `table_read_check_only` entries in `get_db_table_info` does not relax table-read
+/// privilege enforcement (ruling R29): a user without `SELECT` privilege still gets error `1142`
+/// on uppercase `COUNT(*)`, lowercase `count(*)`, and both joins (#892).
+#[test]
+fn unauthorized_user_still_gets_1142_for_count_and_joins() {
+    use tidb_base::mysql::PrivilegeType;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{Handle, MySQLPrivilege, UserPrivileges, UserRecord};
+
+    let is = table_names_parity_info_schema();
+    let mut p = MySQLPrivilege::new();
+    p.add_user(UserRecord::new("%", "u_none", PrivilegeType(0)));
+    let handle = Arc::new(Handle::new(p));
+
+    for sql in [
+        "SELECT COUNT(*) FROM sbtest.sbtest1",
+        "SELECT count(*) FROM sbtest.sbtest1",
+        "SELECT l_orderkey FROM tpch.lineitem, tpch.part WHERE p_partkey = l_partkey",
+        "SELECT w_tax, c_discount FROM tpcc.customer, tpcc.warehouse WHERE w_id = 1 AND c_w_id = w_id",
+    ] {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "sbtest".to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: "u_none".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            "u_none",
+            "%",
+            Arc::clone(&handle),
+        ))));
+        let err = block_on(s.execute_stmt(parse(sql), sql))
+            .err()
+            .unwrap_or_else(|| panic!("`{sql}` must be denied for unauthorized user"));
+        assert_eq!(blocked(&err), None, "`{sql}`: {err:?}");
+        assert_eq!(err.code(), 1142, "`{sql}`: {err}");
+        assert!(s.is_idle(), "`{sql}`: {}", s.state_snapshot());
+        assert_eq!(s.vars().stmt_ctx().warning_count(), 0, "`{sql}`");
+    }
+}
