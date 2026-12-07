@@ -93,11 +93,18 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
     // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
     ("D10.3", 54),
+    // The TiFlash replica records (`sys/tiflash`, specs/DEF.MPP-mpp-planner/spec.md §6.2, part
+    // MP0) with the TiFlash paths left (the default engines, or 'tiflash' only): the scan and
+    // the aggregation stop at the TiFlash table scan (find_best_task.rs convert_to_table_scan,
+    // blocked-by:D10.1; MP2 removes it), the join at the MPP hash join
+    // (exhaust_physical_plans.rs, blocked-by:DEF.MPP; MP3). With 'tikv' only they equal Go.
+    ("D10.1", 4),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths
     // (6 of them with `IN`, which build since the IN function class, D08.9, is ported); 35 of
     // them are the index join records with an OR of constants on an inner index column
     // (7 queries x 5 options).
     ("D10.7", 101),
+    ("DEF.MPP", 2),
 ];
 
 fn vectors() -> String {
@@ -677,6 +684,17 @@ fn with_built(
         vars.index_look_up_push_down_policy = policy.to_owned();
         vars.set_system_var("transaction_isolation", "REPEATABLE-READ")
             .unwrap();
+    }
+    // The TiFlash replica option (the tracker's govec/domains/tiflash_opts.go;
+    // specs/DEF.MPP-mpp-planner/spec.md §6.2): the tables carry their replica from the
+    // "tables" record; the record sets tidb_isolation_read_engines and pins
+    // tiflash_fine_grained_shuffle_stream_count.
+    if let Some(engines) = opts["engines"].as_str() {
+        vars.set_system_var("tidb_isolation_read_engines", engines)
+            .unwrap();
+    }
+    if let Some(n) = opts["stream_count"].as_i64() {
+        vars.tiflash_fine_grained_shuffle_stream_count = n;
     }
     let is = InfoSchemaHandle(Arc::clone(tables) as Arc<dyn InfoSchemaLookup>);
 
