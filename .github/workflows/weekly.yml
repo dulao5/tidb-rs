@@ -148,6 +148,11 @@ jobs:
         env:
           LOCKGEN: ${{ github.workspace }}/target/release/lockgen
           SYSBENCH_TIME: "30"
+          # tiflash part, inside the job's 60 minutes: SF 1 (the tpch part's data, so "lost with
+          # TiFlash" compares the same queries on the same data) loads in about 6 minutes on the
+          # runner, the replicas get at most 20; locally the whole part took 4 minutes, TiFlash
+          # used about 0.4 GB of RAM (TiKV 0.65 GB, Go TiDB 1.1 GB) of the runner's 16 GB.
+          TIFLASH_WAIT: "1200"
         run: |
           rc=0
           tools/weekly/run.sh ${{ matrix.part }} out/${{ matrix.part }} || rc=$?

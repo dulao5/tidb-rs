@@ -31,8 +31,10 @@
 #             TiFlash replica (AVAILABLE = 1), Go's default session settings: Go's engine per query
 #             (tikv / tiflash / mpp), then tidb-ab against --new-stack=fallback and
 #             --new-stack=strict; tiflash_tpch.py reports per query what ran it on tidb-rs (new
-#             stack / fell back with DEF.MPP, the deferred TiFlash / MPP block / error) and whether
-#             the rows equal Go's. The progress number is the DEF.MPP fallbacks; 1 TiKV + 1 TiFlash
+#             stack, or the blocker: DEF.MPP, the deferred TiFlash / MPP block, another block,
+#             prototype-rejected, pre-routing failure) and whether the rows equal Go's. The progress
+#             number is the statements off the new stack; tiflash-expected.json is a ratchet (RED
+#             when a statement gets worse or the total rises); 1 TiKV + 1 TiFlash
 #
 # Environment: TIDB_RS_BIN (tidb-server, default target/release/tidb-server), TIDB_AB_BIN
 # (default target/release/ab), SYSBENCH_TIME (seconds per run, default 20),
@@ -678,16 +680,22 @@ tiflash)
     fi
     python3 "$root/tools/weekly/tiflash_tpch.py" report --queries "$queries" \
         --engines "$out/tiflash-go-engines.json" --fallback "$out/ab-tiflash-fallback" \
-        --strict "$out/ab-tiflash-strict" --json "$out/tiflash-queries.json" \
-        >"$out/tiflash-queries.md" 2>"$out/tiflash-queries.log" || worst 2
-    mpp=$(python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1]))['mpp_fallbacks']))" \
-        "$out/tiflash-queries.json" 2>/dev/null) || mpp=null
-    [ "$mpp" = null ] && worst 2
-    write_status "$(status_of "$rc")" "{\"queries\": \"tiflash-queries.json\", \"mpp_fallbacks\": $mpp, \"exit\": $rc}"
+        --strict "$out/ab-tiflash-strict" --expected "$root/tools/weekly/tiflash-expected.json" \
+        --json "$out/tiflash-queries.json" >"$out/tiflash-queries.md" 2>"$out/tiflash-queries.log"
+    # 1: a statement got worse than tiflash-expected.json, or the total rose (RED).
+    gate=$?
+    if [ "$gate" = 1 ]; then worst 1; elif [ "$gate" != 0 ]; then worst 2; fi
+    # The progress number: statements off the new stack (mpp_fallbacks: its DEF.MPP line).
+    nn=$(python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps(r['not_new_stack']), json.dumps(r['mpp_fallbacks']))" \
+        "$out/tiflash-queries.json" 2>/dev/null) || nn="null null"
+    read -r not_new mpp <<<"$nn"
+    [ "$not_new" = null ] && worst 2
+    write_status "$(status_of "$rc")" "{\"queries\": \"tiflash-queries.json\", \"not_new_stack\": $not_new,
+        \"mpp_fallbacks\": $mpp, \"exit\": $rc}"
     exit "$rc"
     ;;
 *)
-    sed -n '2,35p' "$0" >&2
+    sed -n '2,37p' "$0" >&2
     exit 2
     ;;
 esac
