@@ -4473,6 +4473,7 @@ dependencies = [
  "tidb-memory",
  "tidb-metrics",
  "tidb-model",
+ "tidb-observe",
  "tidb-parser",
  "tidb-planner",
  "tidb-privilege",

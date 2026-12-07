@@ -1818,7 +1818,11 @@ async fn lazy_cursor_flag_executes_eagerly_and_closes_result_set() {
         "cursor EXECUTE must drain and close ResultSet eagerly"
     );
     assert!(next_calls.load(Ordering::SeqCst) >= 2);
-    assert_eq!(fetch_notifies.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fetch_notifies.load(Ordering::SeqCst),
+        0,
+        "eager cursor EXECUTE must not call rs.on_fetch_returned (Go tidbCursorResultSet is not a FetchNotifier)"
+    );
     send_pkt(&mut mock_client, 0, &[mysql::ComQuit]).await;
     mock_task.await.unwrap();
 }
