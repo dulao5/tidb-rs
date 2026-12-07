@@ -52,6 +52,8 @@ tidb-tablecodec = { workspace = true }
 tidb-codec = { workspace = true }
 # The pseudo statistics table the plan replayer capture records.
 tidb-statistics = { workspace = true }
+# The plan decoder (the statements summary's PLAN column test).
+tidb-observe = { workspace = true }
 tidb-executor = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 flate2 = "1.0"

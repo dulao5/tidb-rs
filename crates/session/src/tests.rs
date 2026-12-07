@@ -6218,6 +6218,103 @@ fn finished_statements_are_read_back_from_statements_summary() {
     );
 }
 
+/// The `PLAN` column of a statement that finished on the new stack: the summary samples the
+/// encoded plan (`ExecStmt.GetEncodedPlan`, `EncodeFlatPlan` of the flattened plan, with the
+/// runtime columns of the statement's runtime stats) and the reader decodes it
+/// (`plancodec.DecodePlan`). The value read back is compared whole with the decoding of the
+/// encoded plan the statement context keeps afterwards (`SetEncodedPlan`, written back after
+/// the summary), which the slow log's `getPlanTree` wraps; its static columns (id, task, estRows, operator info) are Go's for `SELECT 1`
+/// (a Projection over a TableDual); the runtime columns vary per run (time) and their
+/// encoding is pinned by the govec `plan_encode` records.
+#[test]
+fn plan_column_is_read_back_from_statements_summary() {
+    use tidb_base::mysql;
+    use tidb_parser::auth::UserIdentity;
+    // The projection over the summary reader runs its workers on the runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    // A schema no other test uses keeps this test's rows apart in the process-wide summary.
+    s.vars_mut().current_db = "StmtSummaryPlan".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let sql = "SELECT 1";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .unwrap_or_else(|| panic!("{sql}: no record set"));
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    let encoded = s.vars().stmt_ctx().get_encoded_plan().to_owned();
+    assert!(
+        !encoded.is_empty(),
+        "the summary wrote the encoded plan back"
+    );
+    // The slow log's `Plan` value (getPlanTree, tidb_record_plan_in_slow_log ON by default)
+    // reuses the kept encoded plan.
+    assert_eq!(
+        tidb_executor::adapter::get_plan_tree(&mut s.core),
+        format!("tidb_decode_plan('{encoded}')")
+    );
+    let want =
+        String::from_utf8(tidb_observe::plancodec::codec::decode_plan(&encoded).unwrap()).unwrap();
+
+    let sql = "SELECT PLAN FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'stmtsummaryplan'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let t = &f.column_type;
+            (
+                f.column_name.o.clone(),
+                t.get_type(),
+                t.get_flen(),
+                t.get_charset().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![("PLAN".to_owned(), mysql::TypeBlob, -1, "utf8mb4".to_owned())]
+    );
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(rows, vec![vec![want.clone()]]);
+
+    // The static columns of each line (id, task, estRows, operator info).
+    let static_cols: Vec<Vec<String>> = want
+        .lines()
+        .map(|l| {
+            l.split('\t')
+                .skip(1)
+                .take(4)
+                .map(|c| c.trim_end().to_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        static_cols,
+        vec![
+            vec!["id", "task", "estRows", "operator info"],
+            vec!["Projection_3", "root", "1", "1->Column#1"],
+            vec!["└─TableDual_4", "root", "1", "rows:1"],
+        ]
+    );
+}
+
 /// Reading a statements summary column the new stack does not collect stops at its boundary
 /// stub when the executor is built, before Open, so the router can still fall back (Go
 /// creates the reader at the first `retrieve`; after Open a `blocked` cannot fall back). The

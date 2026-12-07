@@ -15,5 +15,6 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 - [x] S-1 v1 map、evicted 列表、读取器（`tidb-observe::stmtsummary`），系统变量的 `SetGlobal`
 - [x] S-2 `information_schema.statements_summary` / `_history` 的列定义、规划（`LogicalMemTable`、`PhysicalMemTable`、`StatementsSummaryExtractor`）和执行（`MemTableReaderExec`）
 - [x] S-3 `ExecStmt.SummaryStmt`（`FinishExecuteStmt`）、`StmtType`、`SessionVars.StartTime`
-- [ ] S-4 未采集的列（spec.md §3.4）：解析时间（D05.3）、内存 / 磁盘（D15.1）、CPU（Top SQL）、RU（N10）、计划编码、client-go 明细
+- [ ] S-4 未采集的列（spec.md §3.4）：解析时间（D05.3）、内存 / 磁盘（D15.1）、CPU（Top SQL）、RU（N10）、client-go 明细
+- [x] S-4a 计划编码（PE-1，slow log 规格 spec.md §5，随 slow log 规格 PR 合入）：PLAN 列。golang/snappy `Encode` / `Decode`、plancodec 的编码与 `DecodePlan`、`EncodeFlatPlan`、`getEncodedPlan`（genHint=false）、`getPlanTree`、`ExecStmt.GetEncodedPlan`；PLAN_HINT（D13.3）与 BINARY_PLAN（PE-2）仍是读取器边界
 - [ ] S-5 `statements_summary_evicted`、集群表、v2（持久化）

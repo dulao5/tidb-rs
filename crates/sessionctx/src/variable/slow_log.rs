@@ -15,6 +15,13 @@ use tidb_base::terror;
 use super::slow_log_rules::Threshold;
 use crate::stmtctx::StatementContext;
 
+/// SlowLogPlanPrefix is the prefix of the plan value (`ast.TiDBDecodePlan + "('"`).
+#[allow(non_upper_case_globals)]
+pub const SlowLogPlanPrefix: &str = "tidb_decode_plan('";
+/// SlowLogPlanSuffix is the suffix of the plan value.
+#[allow(non_upper_case_globals)]
+pub const SlowLogPlanSuffix: &str = "')";
+
 /// JSONSQLWarnForSlowLog helps to print the SQLWarn through the slow log in JSON format.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JSONSQLWarnForSlowLog {

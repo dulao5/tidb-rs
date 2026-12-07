@@ -1,27 +1,111 @@
 //! go-file: pkg/planner/core/encode.go
 //!
 //! The plan digest: the normalized plan (`NormalizeFlatPlan`, `NormalizePlan`) and its
-//! SHA-256 (specs/D14.2-stmtsummary/spec.md §1). The plan encoding of the slow log
-//! (`EncodeFlatPlan`, `EncodePlan`) comes with the slow log part of D14.2 (tidb-rs issue 855).
+//! SHA-256 (specs/D14.2-stmtsummary/spec.md §1); the encoded plan of the slow log and the
+//! statements summary (`EncodeFlatPlan`, spec §5). The tree form `EncodePlan` has no caller
+//! on the new stack (the executor encodes the flat plan).
 //!
-//! The pooled `planDigester` is not kept (M-POOL): its buffer, hasher and the set of encoded
-//! plans are locals of each call. `ExplainNormalizedInfo` takes the planning context (M-CTX).
+//! The pooled `planDigester` / `planEncoder` are not kept (M-POOL): their buffers, hasher
+//! and the set of encoded plans are locals of each call. `ExplainNormalizedInfo`,
+//! `ExplainInfo` and the runtime info take the planning context (M-CTX).
 
 use std::collections::HashSet;
 
 use sha2::{Digest as _, Sha256};
 use tidb_base::kv::{self, StoreType};
-use tidb_observe::plancodec::codec::{encode_task_type_for_normalize, normalize_plan_node};
+use tidb_observe::plancodec::codec::{
+    compress, encode_plan_node, encode_task_type, encode_task_type_for_normalize,
+    normalize_plan_node,
+};
 use tidb_parser::{Digest, new_digest};
 
 use crate::PhysicalPlanRef;
 use crate::base::PhysicalKind;
-use crate::core::common_plans::Explain;
-use crate::core::flat_plan::FlatPhysicalPlan;
+use crate::core::common_plans::{Explain, get_runtime_info_str};
+use crate::core::flat_plan::{FlatOperator, FlatPhysicalPlan};
 use crate::core::physical_plans::{
     PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalTableReader,
 };
 use crate::planctx::PlanCtx;
+
+/// EncodeFlatPlan encodes a FlatPhysicalPlan with compression.
+///
+/// Go dereferences `flat` first: a nil flat plan (no plan in the statement context) panics,
+/// and the caller (`ExecStmt.GetEncodedPlan`) recovers it. The CTE definitions (`flat.CTEs`)
+/// are not encoded: `FlattenPhysicalPlan` does not build them yet (the CTE block D09.5), so
+/// the list is always empty; the failpoint `mockPlanRowCount` is a test hook of Go.
+// go: EncodeFlatPlan L2 (no CTE definitions: FlattenPhysicalPlan does not build them before D09.5; M-POOL, M-CTX)
+pub fn encode_flat_plan(ctx: &PlanCtx<'_>, flat: Option<&FlatPhysicalPlan>) -> String {
+    let flat = flat.expect("runtime error: invalid memory address or nil pointer dereference");
+    if flat.main.0.is_empty() {
+        return String::new();
+    }
+    // We won't collect the plan when we're in "EXPLAIN FOR" statement and the plan is from EXECUTE statement (please
+    // read comments of InExecute for details about the meaning of InExecute) because we are unable to get some
+    // necessary information when the execution of the plan is finished and some states in the session such as
+    // PreparedParams are cleaned.
+    // The behavior in BinaryPlanStrFromFlatPlan() is also the same.
+    if flat.in_execute {
+        return String::new();
+    }
+    let op_count = flat.main.0.len();
+    // assume an operator costs around 80 bytes, preallocate space for them
+    let mut buf = String::with_capacity(80 * op_count);
+    encode_flat_plan_tree(ctx, &flat.main.0, 0, &mut buf);
+    compress(buf.as_bytes())
+}
+
+// go: encodeFlatPlanTree L1 [M-CTX]
+fn encode_flat_plan_tree(
+    ctx: &PlanCtx<'_>,
+    flat_tree: &[FlatOperator],
+    offset: usize,
+    buf: &mut String,
+) {
+    let mut i = 0;
+    while i < flat_tree.len() {
+        let fop = &flat_tree[i];
+        let task_type_info = encode_task_type(fop.is_root, fop.store_type);
+        let p = &fop.origin;
+        let (act_rows, analyze_info, memory_info, disk_info) =
+            get_runtime_info_str(ctx.vars.stmt_ctx(), i64::from(p.id()), None);
+        let mut est_rows = 0.0;
+        if fop.is_physical_plan {
+            est_rows = p.get_est_row_count_for_display();
+        } else if let Some(stats_info) = p.stats_info() {
+            est_rows = stats_info.row_count;
+        }
+        encode_plan_node(
+            fop.depth as isize,
+            &format!("{}{}", p.id(), fop.label.as_str()),
+            p.tp(),
+            est_rows,
+            &task_type_info,
+            &p.explain_info(ctx),
+            &act_rows,
+            &analyze_info,
+            &memory_info,
+            &disk_info,
+            buf,
+        );
+
+        if fop.need_reverse_driver_side {
+            // If NeedReverseDriverSide is true, we don't rely on the order of flatTree.
+            // Instead, we manually slice the build and probe side children from flatTree and recursively call
+            // encodeFlatPlanTree to keep build side before probe side.
+            let build_side =
+                &flat_tree[fop.children_idx[1] - offset..fop.children_end_idx + 1 - offset];
+            let probe_side = &flat_tree[fop.children_idx[0] - offset..fop.children_idx[1] - offset];
+            encode_flat_plan_tree(ctx, build_side, fop.children_idx[1], buf);
+            encode_flat_plan_tree(ctx, probe_side, fop.children_idx[0], buf);
+            // Skip the children plan tree of the current operator.
+            i = fop.children_end_idx + 1 - offset;
+        } else {
+            // Normally, we just go to the next element in the slice.
+            i += 1;
+        }
+    }
+}
 
 /// NormalizeFlatPlan normalizes a FlatPhysicalPlan and generates plan digest.
 // go: NormalizeFlatPlan L1 [M-POOL, M-CTX, M-INT]
