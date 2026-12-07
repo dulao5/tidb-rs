@@ -1062,7 +1062,11 @@ fn govec_explain() {
         } else if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
-            let label = if op == "plan" || op == "plan_digest" || op == "plan_digest_execute" || op == "analyze" {
+            let label = if op == "plan"
+                || op == "plan_digest"
+                || op == "plan_digest_execute"
+                || op == "analyze"
+            {
                 args[1].as_str().unwrap_or("")
             } else {
                 ""
