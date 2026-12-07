@@ -49,7 +49,7 @@ MAX ONE ROW、UNION ALL（`unionexec/`）、TABLESAMPLE、内存表扫描（`Tab
 | `LimitExec.Open` / `Close`（select.go:550、568） | opentracing span | 不移植；`Close` 超过 1 ms 的日志保留 |
 | `recoveryProjection`（projection.go:488） | 日志带 `zap.Stack` | 日志只有错误，没有栈（`catch_unwind` 拿不到 panic 处的栈） |
 | `select.go:init`（select.go:133） | 把 `globalPanicOnExceed` 装到进程级 tracker 上 | 不移植（属 D12.2 其余部分）：进程级内存 tracker 还没有移植（内存控制，A1）。动作本身已移植并有单测 |
-| `setOptionForTopSQL`（select.go:1304） | 给快照设置 resource group tagger、pipelined 事务的选项 | 什么都不设置：Top SQL 是 D14.2，ROADMAP §3 决定不记录；tidb-rs 没有 pipelined 事务。点查执行器的 `Open` 现在调用它（D12.1 spec §3 原来写的是"不调用"） |
+| `setOptionForTopSQL`（select.go:1304） | 给快照设置 resource group tagger、`sc.KvExecCounter`、pipelined 事务早返回 | 照 Go 无条件调用 `snapshot.SetOption(kv.ResourceGroupTagger, sc.GetResourceGroupTagger())`（#874，见 D14.2 spec §4）；tidb-rs 没有 pipelined 事务，`sc.KvExecCounter`（Top SQL RPC 拦截器）仍未移植 |
 | `buildPointGet`（point_get.go:62） | 分区被裁剪为空 | 原来是 `blocked-by:D12.2` 的桩，现在返回 0 行的 `TableDualExec`，与 Go 相同（目前到不了，D12.1 spec §3） |
 
 ## 4. 与 Go 的其他差异

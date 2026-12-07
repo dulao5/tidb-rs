@@ -246,6 +246,7 @@ async fn reads_the_row_of_an_int_handle() {
         kvopt::TiKVClientReadTimeout,
         kvopt::ResourceGroupName,
         kvopt::ExplicitRequestSourceType,
+        kvopt::ResourceGroupTagger,
     ] {
         assert!(opts.contains(&o), "option {o} not set: {opts:?}");
     }

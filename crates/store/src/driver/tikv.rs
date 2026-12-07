@@ -9,8 +9,10 @@
 //! Forwarding and boundary semantics:
 //!
 //! - `priority`, `request_source`, `not_fill_cache`, `task_id`, `sample_step`,
-//!   `scan_batch_size`, `resource_group_tag`, `resource_group_name`, `replica_read`, and
-//!   `match_store_labels` are forwarded onto `TransactionOptions` / `ScanOptions`;
+//!   `scan_batch_size`, `resource_group_tag`, `resource_group_tagger`, `resource_group_name`,
+//!   `replica_read`, and `match_store_labels` are forwarded onto `TransactionOptions` /
+//!   `ScanOptions`; when `resource_group_tag` is empty and `resource_group_tagger` is set, the
+//!   tag is encoded from the request's first key (matching client-go `txnsnapshot/snapshot.go:811`);
 //!   `read_timeout` (`tikv_client_read_timeout`) is forwarded onto `TransactionOptions` for
 //!   `Get`/`BatchGet` so `client-rust` performs immediate follower failover on short read timeout
 //!   expiration (matching client-go `scan.go:265`, `ScanRequest` never puts `read_timeout` on
@@ -38,6 +40,7 @@ use std::time::Duration;
 
 use tidb_base::Error;
 use tidb_kv::context::RequestSource;
+use tidb_kv::copr::ResourceGroupTagBuilder;
 use tidb_kv::kv::{BatchGetOption, GetOption, KvFuture, Oracle, TsFuture, ValueEntry};
 use tidb_kv::{Context, Key};
 use tidb_runtime::KillCancel;
@@ -479,6 +482,11 @@ impl KVTxn {
         self.snapshot.set_resource_group_tag(tag);
     }
 
+    // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.SetResourceGroupTagger
+    pub fn set_resource_group_tagger(&mut self, tagger: Option<Arc<ResourceGroupTagBuilder>>) {
+        self.snapshot.set_resource_group_tagger(tagger);
+    }
+
     // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.SetResourceGroupName
     pub fn set_resource_group_name(&mut self, name: String) {
         self.snapshot.set_resource_group_name(name);
@@ -583,6 +591,7 @@ struct SnapshotOptions {
     is_staleness: bool,
     match_store_labels: Vec<metapb::StoreLabel>,
     resource_group_tag: Vec<u8>,
+    resource_group_tagger: Option<Arc<ResourceGroupTagBuilder>>,
     read_replica_scope: String,
     request_source: RequestSource,
     scan_batch_size: isize,
@@ -609,6 +618,7 @@ impl Default for SnapshotOptions {
             is_staleness: false,
             match_store_labels: Vec::new(),
             resource_group_tag: Vec::new(),
+            resource_group_tagger: None,
             read_replica_scope: String::new(),
             request_source: RequestSource::default(),
             // DefaultScanBatchSize
@@ -692,9 +702,10 @@ where
 pub struct KVSnapshot {
     store: Arc<KVStore>,
     opts: parking_lot::Mutex<SnapshotOptions>,
-    /// The client-rust snapshot, built at the first read after the timestamp or the read
-    /// timeout changed. Held across the read (an async lock, M-LOCK).
-    inner: tokio::sync::Mutex<Option<(u64, tikv_client::Snapshot)>>,
+    /// The client-rust snapshot `(generation, applied_resource_group_tag, snapshot)`, built at
+    /// the first read after options or the effective resource group tag changed. Held across the
+    /// read (an async lock, M-LOCK).
+    inner: tokio::sync::Mutex<Option<(u64, Vec<u8>, tikv_client::Snapshot)>>,
 }
 
 impl KVSnapshot {
@@ -716,10 +727,28 @@ impl KVSnapshot {
         }
     }
 
-    /// Maps `SnapshotOptions` to `tikv_client::TransactionOptions` (priority, request_source,
-    /// not_fill_cache, task_id, resource_group_tag/name, replica_read, backoff budget, and read_timeout).
+    /// Resolves `Context.resource_group_tag` for a request whose first key is `first_key`:
+    /// an explicit non-empty `resource_group_tag` takes precedence over `resource_group_tagger`,
+    /// mirroring client-go `txnsnapshot/snapshot.go:619,811` and `scan.go:261`.
+    // glue: computes effective resource_group_tag from static tag or dynamic tagger
+    fn resolve_resource_group_tag(o: &SnapshotOptions, first_key: &[u8]) -> Vec<u8> {
+        if !o.resource_group_tag.is_empty() {
+            return o.resource_group_tag.clone();
+        }
+        match &o.resource_group_tagger {
+            Some(tagger) => crate::util::resourcegrouptag::encode_tag_with_key(tagger, first_key),
+            None => Vec::new(),
+        }
+    }
+
+    /// Maps `SnapshotOptions` and a resolved `resource_group_tag` to
+    /// `tikv_client::TransactionOptions` (priority, request_source, not_fill_cache, task_id,
+    /// resource_group_tag/name, replica_read, backoff budget, and read_timeout).
     // glue: translates SnapshotOptions into client-rust TransactionOptions
-    fn transaction_options(o: &SnapshotOptions) -> TransactionOptions {
+    fn transaction_options_with_tag(
+        o: &SnapshotOptions,
+        resource_group_tag: Vec<u8>,
+    ) -> TransactionOptions {
         let mut max_sleep = getMaxBackoff;
         if o.vars.backoff_weight > 0 {
             max_sleep = max_sleep.wrapping_mul(o.vars.backoff_weight);
@@ -734,7 +763,7 @@ impl KVSnapshot {
             .request_source(Self::wire_request_source(&o.request_source))
             .not_fill_cache(o.not_fill_cache)
             .task_id(o.task_id)
-            .resource_group_tag(o.resource_group_tag.clone())
+            .resource_group_tag(resource_group_tag)
             .resource_group_name(o.resource_group_name.clone())
             .replica_read(replica_read);
         if !o.read_timeout.is_zero() {
@@ -743,13 +772,33 @@ impl KVSnapshot {
         options
     }
 
-    /// A client-rust snapshot for the current options: client-go's budget per read
+    /// Maps `SnapshotOptions` to `tikv_client::TransactionOptions` for a request whose first
+    /// key is `first_key`.
+    // glue: translates SnapshotOptions into client-rust TransactionOptions for a request key
+    #[cfg(test)]
+    fn transaction_options_for_key(o: &SnapshotOptions, first_key: &[u8]) -> TransactionOptions {
+        let tag = Self::resolve_resource_group_tag(o, first_key);
+        Self::transaction_options_with_tag(o, tag)
+    }
+
+    /// Maps `SnapshotOptions` to `tikv_client::TransactionOptions` with an empty key (used by
+    /// unit tests that do not exercise dynamic key tagging).
+    // glue: translates SnapshotOptions into client-rust TransactionOptions
+    #[cfg(test)]
+    fn transaction_options(o: &SnapshotOptions) -> TransactionOptions {
+        Self::transaction_options_for_key(o, &[])
+    }
+
+    /// A client-rust snapshot for the given options and resolved tag: client-go's budget per read
     /// (`NewBackofferWithVars(getMaxBackoff, s.vars)`, client-rust#12), for region errors and
     /// lock waits alike, and `tikv_client_read_timeout`.
     // glue: builds the client-rust snapshot the reads go through
-    fn new_client_snapshot(&self) -> tikv_client::Snapshot {
-        let o = self.opts.lock().clone();
-        let options = Self::transaction_options(&o);
+    fn new_client_snapshot_with_tag(
+        &self,
+        o: &SnapshotOptions,
+        resource_group_tag: Vec<u8>,
+    ) -> tikv_client::Snapshot {
+        let options = Self::transaction_options_with_tag(o, resource_group_tag);
         self.store
             .client
             .snapshot(Timestamp::from_version(o.version), options)
@@ -836,7 +885,7 @@ impl KVSnapshot {
             read_timeout,
             async {
                 let mut inner = self.inner.lock().await;
-                self.client_snapshot(&mut inner).get(k.to_vec()).await
+                self.client_snapshot(&mut inner, k).get(k.to_vec()).await
             },
         )
         .await?;
@@ -882,8 +931,9 @@ impl KVSnapshot {
             killed.as_ref(),
             read_timeout,
             async {
+                let first_key = keys.first().map_or(&[][..], Vec::as_slice);
                 let mut inner = self.inner.lock().await;
-                self.client_snapshot(&mut inner)
+                self.client_snapshot(&mut inner, first_key)
                     .batch_get(keys.to_vec())
                     .await
             },
@@ -938,6 +988,8 @@ impl KVSnapshot {
         // with no local per-page timeout.
         let read_timeout = (o.request_source.request_source_internal && !o.read_timeout.is_zero())
             .then_some(o.read_timeout);
+        let first_key = if reverse { end } else { start };
+        let rg_tag = Self::resolve_resource_group_tag(&o, first_key);
         let kill_cancel = ctx.kill_cancel().cloned().or(o.vars.kill_cancel);
         let range = BoundRange::new(
             std::ops::Bound::Included(tikv_client::Key::from(start.to_vec())),
@@ -961,7 +1013,7 @@ impl KVSnapshot {
             .sample_step(o.sample_step)
             .not_fill_cache(o.not_fill_cache)
             .task_id(o.task_id)
-            .resource_group_tag(o.resource_group_tag)
+            .resource_group_tag(rg_tag.clone())
             .resource_group_name(o.resource_group_name)
             .priority(Self::command_priority(o.priority))
             .request_source(Self::wire_request_source(&o.request_source))
@@ -974,7 +1026,7 @@ impl KVSnapshot {
         // and drop the MutexGuard before running network RPCs.
         let scanner = {
             let mut inner = self.inner.lock().await;
-            self.client_snapshot(&mut inner)
+            self.client_snapshot_with_tag(&mut inner, rg_tag)
                 .scanner_with_options(range, scan_opts)
         };
 
@@ -1064,6 +1116,12 @@ impl KVSnapshot {
         self.invalidate();
     }
 
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetResourceGroupTagger
+    pub fn set_resource_group_tagger(&self, tagger: Option<Arc<ResourceGroupTagBuilder>>) {
+        self.opts.lock().resource_group_tagger = tagger;
+        self.invalidate();
+    }
+
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetReadReplicaScope
     pub fn set_read_replica_scope(&self, scope: String) {
         self.opts.lock().read_replica_scope = scope;
@@ -1131,26 +1189,67 @@ impl KVSnapshot {
         o.generation = o.generation.wrapping_add(1);
     }
 
-    /// The client-rust snapshot for the current options, built when there is none or the
-    /// options it was built with changed.
+    /// The client-rust snapshot for the current options and resolved resource group tag, built
+    /// when there is none, when options changed, or when a dynamic `ResourceGroupTagger` produces
+    /// a different tag for `first_key` (e.g., index key followed by row key on one snapshot).
+    /// Clones `SnapshotOptions` only when rebuilding.
     // glue: lazily (re)builds the client-rust snapshot
     fn client_snapshot<'s>(
         &self,
-        inner: &'s mut Option<(u64, tikv_client::Snapshot)>,
+        inner: &'s mut Option<(u64, Vec<u8>, tikv_client::Snapshot)>,
+        first_key: &[u8],
     ) -> &'s mut tikv_client::Snapshot {
-        let (generation, version) = {
+        let (tag, rebuild) = {
             let o = self.opts.lock();
-            (o.generation, o.version)
+            let tag = Self::resolve_resource_group_tag(&o, first_key);
+            let rebuild = if o.version == u64::MAX
+                || inner
+                    .as_ref()
+                    .is_none_or(|(g, applied_tag, _)| *g != o.generation || *applied_tag != tag)
+            {
+                Some(o.clone())
+            } else {
+                None
+            };
+            (tag, rebuild)
         };
         // A MaxTS read reads the latest committed value every time, and client-go caches no
         // read (`s.mu.cached` is filled only by pessimistic locks). The client-rust snapshot
         // keeps every value it read in its buffer, so a MaxTS snapshot that is read again (the
         // point get executor a prepared statement keeps, `ExecStmt.PointGet`) would return
         // the first value forever: build a new one for every MaxTS read.
-        if version == u64::MAX || inner.as_ref().is_none_or(|(g, _)| *g != generation) {
-            *inner = Some((generation, self.new_client_snapshot()));
+        if let Some(o) = rebuild {
+            let snap = self.new_client_snapshot_with_tag(&o, tag.clone());
+            *inner = Some((o.generation, tag, snap));
         }
-        &mut inner.as_mut().expect("just built").1
+        &mut inner.as_mut().expect("just built").2
+    }
+
+    /// Reuses the cached client-rust snapshot when `(generation, applied_tag)` still matches and
+    /// `version != u64::MAX`, taking a pre-resolved tag to avoid resolving it twice on scans.
+    // glue: lazily (re)builds the client-rust snapshot from a pre-resolved tag
+    fn client_snapshot_with_tag<'s>(
+        &self,
+        inner: &'s mut Option<(u64, Vec<u8>, tikv_client::Snapshot)>,
+        tag: Vec<u8>,
+    ) -> &'s mut tikv_client::Snapshot {
+        let rebuild = {
+            let o = self.opts.lock();
+            if o.version == u64::MAX
+                || inner
+                    .as_ref()
+                    .is_none_or(|(g, applied_tag, _)| *g != o.generation || *applied_tag != tag)
+            {
+                Some(o.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(o) = rebuild {
+            let snap = self.new_client_snapshot_with_tag(&o, tag.clone());
+            *inner = Some((o.generation, tag, snap));
+        }
+        &mut inner.as_mut().expect("just built").2
     }
 }
 
@@ -1505,6 +1604,62 @@ mod tests {
             TransactionOptions::new_optimistic()
                 .read_only()
                 .retry_options(RetryOptions::new(budget_20s.clone(), budget_20s))
+        );
+    }
+
+    #[test]
+    fn snapshot_options_resource_group_tagger_and_static_tag_precedence() {
+        use tidb_kv::key::{Handle, IntHandle};
+        use tidb_tablecodec::tablecodec::{encode_index_seek_key, encode_row_key_with_handle};
+
+        let mut builder = tidb_kv::copr::new_resource_group_tag_builder();
+        builder
+            .set_sql_digest(Some(vec![0x11; 32]))
+            .set_plan_digest(Some(vec![0x22; 32]));
+        let builder = Arc::new(builder);
+
+        let row_key = encode_row_key_with_handle(110, &Handle::Int(IntHandle(7))).0;
+        let idx_key = encode_index_seek_key(110, 2, b"k").0;
+
+        let mut opts = SnapshotOptions {
+            resource_group_tagger: Some(Arc::clone(&builder)),
+            ..Default::default()
+        };
+        let row_tag = KVSnapshot::resolve_resource_group_tag(&opts, &row_key);
+        let idx_tag = KVSnapshot::resolve_resource_group_tag(&opts, &idx_key);
+        assert_eq!(
+            row_tag,
+            crate::util::resourcegrouptag::encode_tag_with_key(&builder, &row_key)
+        );
+        assert_eq!(
+            idx_tag,
+            crate::util::resourcegrouptag::encode_tag_with_key(&builder, &idx_key)
+        );
+        assert_ne!(
+            row_tag, idx_tag,
+            "row and index keys carry different labels"
+        );
+
+        let default_budget = Backoff::time_budget(40_000);
+        assert_eq!(
+            KVSnapshot::transaction_options_for_key(&opts, &row_key),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(RetryOptions::new(default_budget.clone(), default_budget))
+                .resource_group_tag(row_tag.clone())
+        );
+
+        // Explicit static ResourceGroupTag overrides ResourceGroupTagger (client-go snapshot.go:811).
+        opts.resource_group_tag = b"explicit-tag".to_vec();
+        assert_eq!(
+            KVSnapshot::resolve_resource_group_tag(&opts, &row_key),
+            b"explicit-tag"
+        );
+        // Clearing static tag falls back to the dynamic tagger.
+        opts.resource_group_tag.clear();
+        assert_eq!(
+            KVSnapshot::resolve_resource_group_tag(&opts, &row_key),
+            row_tag
         );
     }
 }

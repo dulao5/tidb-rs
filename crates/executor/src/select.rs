@@ -914,21 +914,23 @@ pub fn reset_context_of_stmt(
     Ok(())
 }
 
-/// setOptionForTopSQL: the Top SQL options of a snapshot (or transaction).
+/// setOptionForTopSQL sets the Top SQL options of a snapshot (or transaction).
 ///
-/// The resource group tagger (`sc.GetResourceGroupTagger()`) and the KV exec counter's RPC
-/// interceptor (`sc.KvExecCounter`) are Top SQL's (D14.2), which tidb-rs does not record
-/// (ROADMAP §3; D12.1 spec §3, the `Open` row): the statement context has neither, and the
-/// store ignores both options, so nothing is set. A pipelined transaction (Go returns early)
-/// does not exist: tidb-rs transactions never write.
-// go: setOptionForTopSQL L2 (no Top SQL options: D14.2 is not recorded; no pipelined transaction)
+/// Mirrors Go v8.5.8 `pkg/executor/select.go:1304-1316`: unconditionally sets
+/// `kv.ResourceGroupTagger` from `sc.GetResourceGroupTagger()` so point get and batch point get
+/// `Get` / `BatchGet` requests to TiKV carry the SQL and plan digests. A pipelined transaction
+/// (Go returns early) does not exist because tidb-rs transactions never write; `sc.KvExecCounter`
+/// (`kv.RPCInterceptor`) is part of Top SQL (D14.2) and is not yet ported.
+// go: setOptionForTopSQL L2 (no pipelined transaction: read-only; no KvExecCounter RPC interceptor yet)
 pub fn set_option_for_top_sql(sc: &StatementContext, snapshot: Option<&dyn Snapshot>) {
-    let Some(_snapshot) = snapshot else {
+    let Some(snapshot) = snapshot else {
         return;
     };
-    // snapshot.SetOption(kv.ResourceGroupTagger, sc.GetResourceGroupTagger()) and, with
-    // sc.KvExecCounter, snapshot.SetOption(kv.RPCInterceptor, ...): Top SQL (D14.2).
-    let _ = sc;
+    snapshot.set_option(
+        tidb_kv::option::ResourceGroupTagger,
+        Box::new(sc.get_resource_group_tagger()),
+    );
+    // sc.KvExecCounter (kv.RPCInterceptor): Top SQL (D14.2), not yet ported.
 }
 
 /// `plannercore.IsReadOnly(node, vars)` is a boundary stub (`blocked-by:D02.2`), reached only

@@ -273,8 +273,8 @@ impl Transaction for TikvTxn {
     /// `Enable1PC`, `KVFilter`, `CommitTSUpperBoundCheck`, `AssertionLevel`,
     /// `TableToColumnMaps`, `TxnSource`, `SizeLimits`, `SessionID`, the lifecycle hooks and
     /// the prewrite lock policy) are accepted and not kept: there is no commit of a write
-    /// (module doc). The RPC interceptor, the resource group tagger and the replica read
-    /// adjuster have no Rust type (as in the snapshot's `SetOption`).
+    /// (module doc). The RPC interceptor and the replica read adjuster have no Rust type (as
+    /// in the snapshot's `SetOption`).
     // go: tikvTxn.SetOption L2 (the commit and MemDB options are not kept: no writes)
     fn set_option(&mut self, opt: isize, val: OptionValue) {
         use tidb_kv::option as o;
@@ -322,6 +322,18 @@ impl Transaction for TikvTxn {
             o::ResourceGroupTag => self
                 .kv_txn
                 .set_resource_group_tag(assert_type::<Vec<u8>>(&val, "ResourceGroupTag")),
+            o::ResourceGroupTagger => {
+                if let Some(tagger) =
+                    val.downcast_ref::<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>()
+                {
+                    self.kv_txn
+                        .set_resource_group_tagger(Some(Arc::clone(tagger)));
+                } else if let Some(tagger) =
+                    val.downcast_ref::<Option<Arc<tidb_kv::copr::ResourceGroupTagBuilder>>>()
+                {
+                    self.kv_txn.set_resource_group_tagger(tagger.clone());
+                }
+            }
             o::SnapInterceptor => {
                 let interceptor =
                     assert_type::<Arc<dyn SnapshotInterceptor>>(&val, "SnapInterceptor");
