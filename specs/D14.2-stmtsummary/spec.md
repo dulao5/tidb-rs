@@ -114,6 +114,13 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 文件用 `plan_match.py expected --in <结果目录> --expected <旧文件> --out <新文件>` 从一次运行生成；没有在这次运行中的工作负载保留旧条目。新栈多执行了语句的 PR，如果新语句的计划与 Go 不同，要么修正，要么在文件中以 `mismatch` 列出并说明。
 
+**首次运行时已知的不一致**（维护者已定）：
+
+- `select c from sbtest1 where id between ? and ?`（预处理，`mismatch`）：命中计划缓存时，新栈从重建后的计划重新计算 plan digest，Go 沿用该会话规划时存下的 digest。新栈的计划缓存是实例级的（A3 例外），一个会话可能命中它没有规划过的计划，参数使范围为空时算出的 digest 与 Go 报告的都不同。修正见 #869（缓存值中保存规划时的 digest），修正前列在文件中。
+- `select c from sbtest1 where id = ?`（`partial`）：Go 对超出范围的 id（2^63、2^64−1）给出 `TableDual` 计划，新栈这两个值报 1235（边界桩），不是计划错误。
+- integrationtest 部分不纳入：它用 fallback 模式，测试不断建表删表，SQL digest 不稳定。
+- 一个工作负载整体没有结果算未完成（INCOMPLETE）；一致率下降已由逐条的棘轮覆盖，不另设阈值。
+
 ## 3. 第二部分：statements summary 的最小移植（#863）
 
 ### 3.1 目标
