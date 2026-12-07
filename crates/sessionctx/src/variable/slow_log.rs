@@ -366,10 +366,8 @@ pub const SlowLogUseDBLine: &str = "use";
 /// The fields a record may list in its `Blocked_fields` line, in the order Go writes them
 /// (`SlowLogFormat`; `Query` is the SQL text, `use` the `use <db>;` line).
 // glue: the Blocked_fields line (D14.2 spec §5.4)
-const BLOCKABLE_FIELDS: [&str; 11] = [
+const BLOCKABLE_FIELDS: [&str; 9] = [
     SlowLogKeyspaceID,
-    SlowLogMemMax,
-    SlowLogDiskMax,
     SlowLogBinaryPlan,
     SlowLogRRU,
     SlowLogWRU,
@@ -860,10 +858,10 @@ impl SessionVars {
                 }
             }
         }
-        if log_items.mem_max > 0 && !blocked(SlowLogMemMax) {
+        if log_items.mem_max > 0 {
             write_slow_log_item(&mut buf, SlowLogMemMax, &log_items.mem_max.to_string());
         }
-        if log_items.disk_max > 0 && !blocked(SlowLogDiskMax) {
+        if log_items.disk_max > 0 {
             write_slow_log_item(&mut buf, SlowLogDiskMax, &log_items.disk_max.to_string());
         }
 
@@ -1041,20 +1039,16 @@ fn exec_detail_setter(_: &SlowLogCtx, se_vars: &SessionVars, items: &mut SlowQue
     }
 }
 
-/// The `Setter` of the `Mem_max` accessor (`items.MemMax = seVars.MemTracker.MaxConsumed()`):
-/// the statement's memory is not tracked, so the field is listed instead of written as 0.
-// glue: the Mem_max accessor's Setter
-fn mem_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
-    // glue: blocked-by:D14.2 (D15.1 statement tracker gap: SessionVars.MemTracker.MaxConsumed: no statement memory tracker on the new stack)
-    items.blocked_fields.insert(SlowLogMemMax);
+/// The `Setter` of the `Mem_max` accessor (`items.MemMax = seVars.MemTracker.MaxConsumed()`).
+// go-part: SlowLogRuleFieldAccessors L1 (mem_max Setter)
+fn mem_max_setter(_: &SlowLogCtx, se_vars: &SessionVars, items: &mut SlowQueryLogItems) {
+    items.mem_max = se_vars.mem_root.max_consumed();
 }
 
-/// The `Setter` of the `Disk_max` accessor (`items.DiskMax = seVars.DiskTracker.MaxConsumed()`):
-/// the statement's disk use is not tracked, so the field is listed instead of written as 0.
-// glue: the Disk_max accessor's Setter
-fn disk_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
-    // glue: blocked-by:D14.2 (D15.1 statement tracker gap: SessionVars.DiskTracker.MaxConsumed: no statement disk tracker on the new stack)
-    items.blocked_fields.insert(SlowLogDiskMax);
+/// The `Setter` of the `Disk_max` accessor (`items.DiskMax = seVars.DiskTracker.MaxConsumed()`).
+// go-part: SlowLogRuleFieldAccessors L1 (disk_max Setter)
+fn disk_max_setter(_: &SlowLogCtx, se_vars: &SessionVars, items: &mut SlowQueryLogItems) {
+    items.disk_max = se_vars.disk_root.max_consumed();
 }
 
 /// The `Setter` of `makeKVExecDetailAccessor`: copies client-go's `util.ExecDetails`

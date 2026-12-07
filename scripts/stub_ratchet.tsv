@@ -6,11 +6,11 @@ executor	112
 expr-pushdown	1
 expression	5
 infoschema	16
-observe	3
+observe	2
 planner	276
 poc/session	2
 session	23
-sessionctx	5
+sessionctx	2
 sessiontxn	10
 statistics	3
 store	3

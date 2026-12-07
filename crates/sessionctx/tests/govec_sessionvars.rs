@@ -1074,14 +1074,9 @@ fn replay(path: &str) -> (usize, usize, usize) {
 }
 
 /// The records of the committed vectors that set `tidb_slow_log_rules` to a rule on a field
-/// the new stack does not collect (Mem_max, Disk_max):
-/// rejected with `blocked` (D14.2 spec §5.4), where Go accepts them. All of them go through
-/// the strict validation of a `SET` on tidb-rs, where the check runs (`SysVar::validate`):
-/// three `set` (`SetSystemVar`), three `old` (`SetSystemVarWithOldValAsRet`) and three
-/// `set_global_hook` (`Validate` with the global scope, then `SetGlobal`: a `SET GLOBAL`).
-/// None is a `relaxed` or `noval` record (the paths of values loaded from the cluster, which
-/// accept such a rule as Go does).
-const EXPECTED_BLOCKED_UNCOLLECTED_RULES: usize = 9;
+/// the new stack does not collect: 0 since all slow-log rule fields supported by Go (including
+/// `Parse_time`, `KV_total`, `PD_total`, `Mem_max`, `Disk_max`) are now collected (D14.2 spec §5.4).
+const EXPECTED_BLOCKED_UNCOLLECTED_RULES: usize = 0;
 
 /// The cap on the committed vectors' skipped records (see `govec_sessionvars`): 0 since PR C
 /// (T10) ported the hooks of the five tidb_gc_* variables, the last pending ones (332 records

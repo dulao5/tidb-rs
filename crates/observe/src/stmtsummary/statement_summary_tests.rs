@@ -90,6 +90,8 @@ pub(crate) fn exec_info<'a>(
             tot_wait_time: 0,
         }),
         exec_detail,
+        mem_max: 10000,
+        disk_max: 20000,
         start_time: gotime::unix(1_600_000_000, 0),
         is_internal: false,
         succeed: true,

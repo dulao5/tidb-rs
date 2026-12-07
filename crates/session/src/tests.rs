@@ -6954,12 +6954,12 @@ fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
         hostname: "%".to_owned(),
         ..Default::default()
     });
-    let sql = "SELECT AVG_MEM FROM information_schema.statements_summary";
+    let sql = "SELECT PLAN_HINT FROM information_schema.statements_summary";
     let err = match block_on(s.execute_stmt(parse(sql), sql)) {
         Err(e) => e,
         Ok(_) => panic!("{sql}: expected a boundary error before a record set"),
     };
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D15.1"), "{err}");
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D14.2"), "{err}");
 
     let sql = "SELECT SCHEMA_NAME, EXEC_COUNT FROM information_schema.statements_summary \
                WHERE SCHEMA_NAME = 'stmtsummaryboundary'";
