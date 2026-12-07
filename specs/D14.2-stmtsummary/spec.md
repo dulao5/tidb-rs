@@ -173,7 +173,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 ### 3.5 已知差异
 
-- **延迟不含解析时间**：Go 的 `SUM_LATENCY` 等来自 `GetTotalCostDuration`，起点是 `StartTime`（解析之前）。新栈的语句由路由解析，`StartTime` 在解析之后设置，所以总延迟比 Go 少解析时间（`session.go:2031`、`adapter.go:2040`）。只影响时间值，不影响行的分组和计数。
+- **延迟含解析时间（#899 已消除差异）**：此前新栈未计时 `DurationParse`，总延迟比 Go 少解析时间；#899 接上 `DurationParse` 后，`GetTotalCostDuration = time.Since(StartTime) + DurationParse` 与 Go 完全一致（Go 同样在解析之后设 `StartTime`，再加 `DurationParse`）。
 - **系统变量缓存重建不执行 `SetGlobal`**（#537）：其他节点修改这些全局变量后，本节点的缓存重建不调用 `SetGlobal` 钩子，选项要等本节点执行 `SET GLOBAL` 才生效。Go 由 `domain` 的 `NotifyUpdateSysVarCache` 调用钩子。门禁使用默认值，不受影响。`tidb_generate_binary_plan`（默认 ON）的钩子只写进程级开关 `GenerateBinaryPlan`（`sysvar.go:2814`），已加入启动和每次缓存重建都会运行的只读白名单（`sync_readonly_memory_globals`），所以 `BINARY_PLAN` 列与 Go 一样按全局值生成，不等 #537。
 - **`isInternal` 照搬 Go**：Go 的 `stmtSummaryByDigest.isInternal` 从不置为 true，`clearInternal` 实际上不删任何行（`statement_summary.go`）。新栈照搬。
 - **`PLAN` 中的内存列**：Go 只对没有内存跟踪器的算子写 `N/A`（`getRuntimeInfoStr`，`pkg/planner/core/common_plans.go:1085-1114`）；新栈没有语句内存跟踪器（D15.1），所以每个算子都是 `N/A`。这是用户看得到的文本差异，但无法在计划里逐列标成 `blocked`；随 D15.1 消失，记在 #878。
@@ -310,7 +310,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 6 | `Conn_ID` | 332-334 | 有 |
 | 7 | `Session_alias` | 335-337 | 有 |
 | 8–9 | `Exec_retry_time`、`Exec_retry_count` | 338-348，次数 > 0 时 | 有（`ExecStmt.retry_count`；只读语句不重试） |
-| 10 | `Query_time` | 349；`GetTotalCostDuration`（`session.go:2014`） | 有，但不含解析时间（§3.5 第一条） |
+| 10 | `Query_time` | 349；`GetTotalCostDuration`（`session.go:2014`） | 有（#899 接上 `DurationParse` 后已含解析时间，与 Go 一致） |
 | 11 | `Parse_time` | 350；`DurationParse` | 有（#899：`TiDBContext::parse_bytes`、`PocSessionCtx::parse_bytes`、`Router::query_inner` 计时写入 `SessionVars.duration_parse`，`FinishExecuteStmt` 清零） |
 | 12 | `Compile_time` | 351 | 有（`crates/session/src/session.rs:3137`） |
 | 13 | `Rewrite_time` | 353-354；`RewritePhaseInfo.DurationRewrite` | 有（`crates/planner/src/optimize.rs:547` 等） |
@@ -408,7 +408,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 ### 5.7 已知差异与风险
 
 - **只记新栈执行完的语句**：回退到原型执行的语句没有 slow log（原型不写，且已冻结）；在新栈上停在边界（`blocked`）的语句不写，与 statements summary 的规则相同（§3.5 第五条），否则回退模式下会多出一条 Go 没有的失败记录。门禁用 `strict` 模式。
-- **`Query_time` 不含解析时间**（§3.5 第一条）；不参与比较。
+- **`Query_time`**：#899 接上 `DurationParse` 后已与 Go 一致包含解析时间（§3.5 第一条）；时间类字段不参与逐值比较。
 - **Go 运行时 trace**：Go 在 `trace.IsEnabled()` 时强制写（`adapter.go:1781`），Rust 没有 Go 的运行时 trace，按永远关闭处理（只是内部诊断开关，用户无法从 SQL 打开）。
 - **`Plan_from_cache` 与实例级计划缓存引起的 `Warnings` / `SUM_WARNINGS` / `Plan` 差异（A3 / R14、R48、R56）**：新栈只实现不可变的实例级预处理计划缓存（架构例外 A3，裁决 R14），与 Go v8.5.8 默认的会话级缓存（`tidb_enable_instance_plan_cache = OFF`）相比，有三类已确认的期望差异（均列在 `tools/weekly/slowlog-expected.json` 中，不是新缺陷；Go 开启 `tidb_enable_instance_plan_cache = ON` 时行为与新栈一致）：
   1. **跨会话或 `COM_STMT_CLOSE` 后命中（A3 / R14）**：Go 的 `COM_STMT_CLOSE` 只删除会话缓存（`pkg/server/driver_tidb.go:278`），不删实例缓存；新栈命中缓存后不再运行 CBO，因此 `Plan_from_cache` 为 `true` 且不产生 CBO 附加提示（`IsExtra: true`，例如 `prepared_type_change` 第二段重 prepare 后的 `handle of sbtest1 is selected since the path only has point ranges`）。实测 Go v8.5.8 开启 `tidb_enable_instance_plan_cache = ON` 时在第二段同样 `Plan_from_cache: true` 且无 `Warnings`。

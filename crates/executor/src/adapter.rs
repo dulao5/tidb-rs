@@ -1287,8 +1287,7 @@ impl ExecStmt {
 
     /// SummaryStmt collects statements for information_schema.statements_summary
     /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
-    /// `StmtExecInfo` (spec §3.4); `StartTime` is set after parsing, so `SUM_LATENCY` does
-    /// not include parse time (a known difference, spec §3.5).
+    /// `StmtExecInfo` (spec §3.4).
     // go: ExecStmt.SummaryStmt L2 (no memory/disk/write-response/client-go/RU/CPU inputs, spec §3.4; v1 map only)
     pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
         use tidb_observe::stmtsummary::{
