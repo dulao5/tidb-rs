@@ -371,7 +371,7 @@ async fn run_async(
             }
             guard.clear_systable_refusal(SystableSource::SysVar);
         }
-        // Sync the 5 read-only global memory/OOM/log atomics AND `require_secure_transport`
+        // Sync the read-only global atomics (memory/OOM/log, binary plan) AND `require_secure_transport`
         // without running write/DDL/PD hooks.
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             cache.global_var(name).ok()

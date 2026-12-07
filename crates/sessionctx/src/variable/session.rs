@@ -840,14 +840,17 @@ impl SessionVars {
     }
 }
 
-/// Whitelisted read-only global memory/OOM/log system variables synced into process-wide atomics
-/// during `SysVarSync::rebuild` and startup initialization without running write/DDL/PD hooks.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 5] = [
+/// Whitelisted read-only global system variables synced into process-wide atomics during
+/// `SysVarSync::rebuild` and startup initialization without running write/DDL/PD hooks:
+/// the memory/OOM/log atomics, and `tidb_generate_binary_plan`, whose hook only stores
+/// `GenerateBinaryPlan` (read by the statements summary's `BINARY_PLAN` and the slow log).
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 6] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
     "tidb_enable_tmp_storage_on_oom",
     "tidb_query_log_max_len",
+    "tidb_generate_binary_plan",
 ];
 
 struct DefaultOnlyGlobalAccessor;
@@ -872,13 +875,13 @@ impl GlobalVarAccessor for DefaultOnlyGlobalAccessor {
     }
 }
 
-/// Synchronizes the 5 whitelisted read-only global memory/OOM/log atomics from `lookup`
+/// Synchronizes the whitelisted read-only global atomics from `lookup`
 /// (matching Go `pkg/domain/sysvar_cache.go:141-146`: relaxed validation followed by
 /// `SetGlobal`, logging an ERROR and preserving the previous atomic value on error).
 ///
 /// Only runs the pure atomic-updating `SetGlobal` hooks for [`READONLY_MEMORY_GLOBAL_SYSVARS`];
 /// never runs write/DDL/PD hooks.
-// go-part: pkg/domain/sysvar_cache.go rebuildSysVarCache (5-var read-only memory/OOM whitelist)
+// go-part: pkg/domain/sysvar_cache.go rebuildSysVarCache (read-only process-wide whitelist)
 pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
     let mut scratch = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
     for name in READONLY_MEMORY_GLOBAL_SYSVARS {
@@ -894,7 +897,7 @@ pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
     }
 }
 
-/// Initializes the 5 whitelisted read-only global memory/OOM/log atomics from defaults.
+/// Initializes the whitelisted read-only global atomics from defaults.
 // glue: startup default initialization for read-only memory/OOM atomics (#542 Part 2)
 pub fn sync_readonly_memory_globals_from_defaults() {
     sync_readonly_memory_globals(|_| None);

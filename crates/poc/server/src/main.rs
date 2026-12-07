@@ -1759,7 +1759,7 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
         tidb_sessionctx::variable::tidb_vars::ExpensiveTxnTimeThreshold
             .store(cfg.instance.expensive_txn_time_threshold, SeqCst);
     }
-    // Initialize the 5 whitelisted global memory/OOM/log atomics from defaults (and config
+    // Initialize the whitelisted global atomics (memory/OOM/log, binary plan) from defaults (and config
     // query_log_max_len if set) so ServerMemoryLimit is active even when `--schema-sync=false`.
     let cfg_query_log_max_len =
         (cfg.log.query_log_max_len > 0).then(|| cfg.log.query_log_max_len.to_string());

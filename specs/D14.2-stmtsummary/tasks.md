@@ -17,6 +17,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 - [x] S-3 `ExecStmt.SummaryStmt`（`FinishExecuteStmt`）、`StmtType`、`SessionVars.StartTime`
 - [ ] S-4 未采集的列（spec.md §3.4）：解析时间（D05.3）、内存 / 磁盘（D15.1）、CPU（Top SQL）、RU（N10）、client-go 明细
 - [x] S-4a 计划编码（PE-1，slow log 规格 spec.md §5，随 slow log 规格 PR 合入）：PLAN 列。golang/snappy `Encode` / `Decode`、plancodec 的编码与 `DecodePlan`、`EncodeFlatPlan`、`getEncodedPlan`（genHint=false）、`getPlanTree`、`ExecStmt.GetEncodedPlan`；PLAN_HINT（D13.3）与 BINARY_PLAN（PE-2）仍是读取器边界
+- [x] S-4b 二进制计划（PE-2，spec.md §5）：BINARY_PLAN 列。`BinaryPlanStrFromFlatPlan`、`binaryDataFromFlatPlan`、`binaryOpTreeFromFlatOps`、`binaryOpFromFlatOp`（含代价与运行时信息）、`plancodec.BinaryPlanDiscardedEncoded`、gogoproto 的 `ExplainData.Marshal`（`labels` 按 Go 打包写出，rust-protobuf 不打包）、`getBinaryPlan`、`ExecStmt.GetBinaryPlan`；代价模型 v1（例外 B5）与分区表读取的分区（D09.12）沿用已有的边界桩，遇到时读该列报 `blocked`；`EXPLAIN FORMAT='binary'` 仍是边界（D10.9）
 - [ ] S-5 `statements_summary_evicted`、集群表、v2（持久化）
 
 ## slow log 与逐字段比较（#855，spec.md §5）

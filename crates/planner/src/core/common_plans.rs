@@ -9,19 +9,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::json::append_string_opts;
 use tidb_base::gostd::strconv::format_float;
+use tidb_base::kv;
 use tidb_base::mysql::{MaxBlobWidth, TypeBlob, TypeString, TypeVarchar, UnsignedFlag};
 use tidb_base::texttree::pretty_identifier;
-use tidb_execdetails::execdetails::{CopRuntimeStats, RootRuntimeStats, RuntimeStatsColl};
+use tidb_execdetails::execdetails::{
+    BasicRuntimeStats, CopRuntimeStats, RootRuntimeStats, RuntimeStatsColl,
+};
 use tidb_expression::{Column, Schema, new_schema};
 use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::tables::find_primary_index;
 use tidb_memory::tracker::Tracker;
 use tidb_model::TableCacheStatusDisable;
+use tidb_observe::plancodec::codec::compress;
+use tidb_observe::tipb_explain::marshal_explain_data;
 use tidb_parser::ast::{self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::stmtctx::StatementContext;
@@ -37,15 +42,17 @@ use tidb_types::field_name::{FieldName, NameSlice};
 use tidb_types::field_type::default_charset_for_type;
 
 use crate::PhysicalPlanRef;
-use crate::base::{PhysicalKind, PhysicalPlan};
+use crate::base::{AccessObject, PhysicalKind, PhysicalPlan};
 use crate::core::explain::{index_scan_operator_info, table_scan_operator_info};
-use crate::core::flat_plan::{FlatOperator, FlatPhysicalPlan, FlatPlanTree, flatten_physical_plan};
+use crate::core::flat_plan::{
+    FlatOperator, FlatPhysicalPlan, FlatPlanTree, OperatorLabel, flatten_physical_plan,
+};
 use crate::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalProjection,
-    PhysicalTableReader, PhysicalTableScan,
+    BatchCop, Cop, MPP, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalProjection, PhysicalTableReader, PhysicalTableScan,
 };
 use crate::core::plan_cache_utils::PlanCacheStmtRef;
-use crate::core::plan_cost_ver2::get_plan_cost;
+use crate::core::plan_cost_ver2::{get_plan_cost, get_plan_cost_impl};
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::core::resolve::ContextRef;
 use crate::physicalop::{BasePhysicalPlan, new_base_physical_plan};
@@ -913,7 +920,7 @@ impl Explain {
             ExplainFormatBinary => {
                 return Err(blocked(
                     "D10.9",
-                    "EXPLAIN FORMAT='binary' (BinaryPlanStrFromFlatPlan)",
+                    "EXPLAIN FORMAT='binary' (the EXPLAIN rendering of the binary plan; for EXPLAIN ANALYZE its runtime info is read after the target plan ran)",
                 ));
             }
             ExplainFormatTiDBJSON => {
@@ -1407,6 +1414,258 @@ impl Explain {
             buffer.push_str(&line);
         }
     }
+}
+
+/// BinaryPlanStrFromFlatPlan generates the compressed and encoded binary plan from a FlatPhysicalPlan.
+///
+/// An error is a boundary stub of a branch Go takes and the new stack cannot follow yet (the
+/// cost model v1, the partitions a partitioned table reader accesses); Go's own errors are
+/// handled as Go handles them (a failed `Marshal` gives "").
+// go: BinaryPlanStrFromFlatPlan L1 [M-CTX]
+pub fn binary_plan_str_from_flat_plan(
+    explain_ctx: &PlanCtx<'_>,
+    flat: Option<&FlatPhysicalPlan>,
+) -> Result<String, Error> {
+    let Some(binary) = binary_data_from_flat_plan(explain_ctx, flat)? else {
+        return Ok(String::new());
+    };
+    let proto = match marshal_explain_data(&binary) {
+        Ok(proto) => proto,
+        Err(_) => return Ok(String::new()),
+    };
+    Ok(compress(&proto))
+}
+
+/// `binaryDataFromFlatPlan`; `None` is Go's nil. Go dereferences `flat` first: a nil flat
+/// plan panics (the caller of the statements summary recovered the same panic in
+/// `GetEncodedPlan` before).
+// go: binaryDataFromFlatPlan L1 [M-CTX]
+fn binary_data_from_flat_plan(
+    explain_ctx: &PlanCtx<'_>,
+    flat: Option<&FlatPhysicalPlan>,
+) -> Result<Option<tipb::ExplainData>, Error> {
+    let flat = flat.expect("runtime error: invalid memory address or nil pointer dereference");
+    if flat.main.0.is_empty() {
+        return Ok(None);
+    }
+    // Please see comments in EncodeFlatPlan() for this case.
+    // We keep consistency with EncodeFlatPlan() here.
+    if flat.in_execute {
+        return Ok(None);
+    }
+    let mut res = tipb::ExplainData::default();
+    let sc = explain_ctx.vars.stmt_ctx();
+    for op in &flat.main.0 {
+        // We assume that runtime stats are available to this plan tree if any operator in the "Main" has runtime stats.
+        let (root_stats, cop_stats, _, _) = get_runtime_info(sc, i64::from(op.origin.id()), None);
+        if root_stats.is_some() || cop_stats.is_some() {
+            res.set_with_runtime_stats(true);
+            break;
+        }
+    }
+    res.set_main(binary_op_tree_from_flat_ops(explain_ctx, &flat.main.0)?);
+    for explained_cte in &flat.ctes {
+        res.mut_ctes()
+            .push(binary_op_tree_from_flat_ops(explain_ctx, &explained_cte.0)?);
+    }
+    Ok(Some(res))
+}
+
+/// `binaryOpTreeFromFlatOps`. Go fills a slice of operators and links each to its children
+/// by pointer; here the operators are filled in the same order, then each child (whose index
+/// is larger than its parent's) is moved into its parent, from the last operator up.
+// go: binaryOpTreeFromFlatOps L2 (children are moved into their parents instead of pointed to)
+fn binary_op_tree_from_flat_ops(
+    explain_ctx: &PlanCtx<'_>,
+    ops: &[FlatOperator],
+) -> Result<tipb::ExplainOperator, Error> {
+    let mut s: Vec<Option<tipb::ExplainOperator>> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let mut out = tipb::ExplainOperator::default();
+        binary_op_from_flat_op(explain_ctx, op, &mut out)?;
+        s.push(Some(out));
+    }
+    for i in (0..ops.len()).rev() {
+        for &idx in &ops[i].children_idx {
+            let child = s[idx].take().expect("an operator has one parent");
+            s[i].as_mut()
+                .expect("a parent comes before its children")
+                .mut_children()
+                .push(child);
+        }
+    }
+    Ok(s[0].take().expect("the root operator"))
+}
+
+// go: binaryOpFromFlatOp L1 [M-CTX]
+fn binary_op_from_flat_op(
+    explain_ctx: &PlanCtx<'_>,
+    fop: &FlatOperator,
+    out: &mut tipb::ExplainOperator,
+) -> Result<(), Error> {
+    let sc = explain_ctx.vars.stmt_ctx();
+    out.set_name(fop.origin.explain_id(Some(sc)));
+    match fop.label {
+        OperatorLabel::BuildSide => out.set_labels(vec![tipb::OperatorLabel::BuildSide]),
+        OperatorLabel::ProbeSide => out.set_labels(vec![tipb::OperatorLabel::ProbeSide]),
+        OperatorLabel::SeedPart => out.set_labels(vec![tipb::OperatorLabel::SeedPart]),
+        OperatorLabel::RecursivePart => {
+            out.set_labels(vec![tipb::OperatorLabel::RecursivePart]);
+        }
+        OperatorLabel::Empty => {}
+    }
+    match fop.store_type {
+        kv::TiDB => out.set_store_type(tipb::StoreType::Tidb),
+        kv::TiKV => out.set_store_type(tipb::StoreType::Tikv),
+        kv::TiFlash => out.set_store_type(tipb::StoreType::Tiflash),
+        _ => {}
+    }
+    if fop.is_root {
+        out.set_task_type(tipb::TaskType::Root);
+    } else {
+        match fop.req_type {
+            Cop => out.set_task_type(tipb::TaskType::Cop),
+            BatchCop => out.set_task_type(tipb::TaskType::BatchCop),
+            MPP => out.set_task_type(tipb::TaskType::Mpp),
+            _ => {}
+        }
+    }
+
+    let p = fop.origin.as_ref();
+    if fop.is_physical_plan {
+        // Go ignores the error of getPlanCost and keeps the cost returned with it, the zero
+        // cost of every GetPlanCostVer2 that fails; a boundary stub of a branch Go takes (the
+        // cost model v1) is returned instead.
+        let cost = match get_plan_cost_impl(
+            explain_ctx,
+            p,
+            RootTaskType,
+            &new_default_plan_cost_option(),
+        ) {
+            Ok(cost) => cost,
+            Err(e) if blocked_by(&e).is_some() => return Err(e),
+            Err(_) => 0.0,
+        };
+        out.set_cost(cost);
+        out.set_est_rows(p.get_est_row_count_for_display());
+    } else if let Some(stats_info) = p.stats_info() {
+        out.set_est_rows(stats_info.row_count);
+    }
+
+    // Runtime info
+    let plan_id = i64::from(p.id());
+    let (root_stats, cop_stats, mem_tracker, disk_tracker) = get_runtime_info(sc, plan_id, None);
+    if let Some(root_stats) = root_stats {
+        root_stats.merge_stats(|basic, groups| {
+            if let Some(basic) = basic {
+                out.set_root_basic_exec_info(BasicRuntimeStats::string_of(Some(basic)));
+            }
+            for group in groups {
+                let str_ = group.string();
+                if !str_.is_empty() {
+                    out.mut_root_group_exec_info().push(str_);
+                }
+            }
+        });
+        out.set_act_rows(root_stats.get_act_rows() as u64);
+    }
+    if let Some(cop_stats) = cop_stats {
+        let mut cop_stats = cop_stats.lock().unwrap_or_else(|e| e.into_inner());
+        out.set_cop_exec_info(cop_stats.string());
+        out.set_act_rows(cop_stats.get_act_rows() as u64);
+    }
+    // A tracker its executor detached at Close is still found, as in getRuntimeInfoStr.
+    if let Some(mem_tracker) = mem_tracker {
+        out.set_memory_bytes(mem_tracker.max_consumed());
+    } else if let Some(max) = closed_tracker_max(sc.mem_tracker.as_ref(), plan_id) {
+        out.set_memory_bytes(max);
+    } else {
+        out.set_memory_bytes(-1);
+    }
+    if let Some(disk_tracker) = disk_tracker {
+        out.set_disk_bytes(disk_tracker.max_consumed());
+    } else if let Some(max) = closed_tracker_max(sc.disk_tracker.as_ref(), plan_id) {
+        out.set_disk_bytes(max);
+    } else {
+        out.set_disk_bytes(-1);
+    }
+
+    // Operator info and access object: dataAccesser (OperatorInfo(false), AccessObject) and
+    // partitionAccesser (ExplainInfo, accessObject); the other operators' ExplainInfo.
+    let access_object: Option<Box<dyn AccessObject>> = match p.kind() {
+        PhysicalKind::PointGet => {
+            let pg = p
+                .as_any()
+                .downcast_ref::<PointGetPlan>()
+                .expect("PhysicalKind::PointGet must be PointGetPlan");
+            out.set_operator_info(pg.operator_info(false, &explain_ctx.vars.enable_redact_log));
+            Some(pg.access_object())
+        }
+        PhysicalKind::BatchPointGet => {
+            let bpg = p
+                .as_any()
+                .downcast_ref::<BatchPointGetPlan>()
+                .expect("PhysicalKind::BatchPointGet must be BatchPointGetPlan");
+            out.set_operator_info(bpg.operator_info(false));
+            Some(bpg.access_object())
+        }
+        PhysicalKind::TableScan => {
+            let ts = p
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()
+                .expect("PhysicalKind::TableScan must be PhysicalTableScan");
+            out.set_operator_info(table_scan_operator_info(ts, explain_ctx, false));
+            Some(ts.access_object())
+        }
+        PhysicalKind::IndexScan => {
+            let is = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexScan>()
+                .expect("PhysicalKind::IndexScan must be PhysicalIndexScan");
+            out.set_operator_info(index_scan_operator_info(is, explain_ctx, false));
+            Some(is.access_object())
+        }
+        PhysicalKind::MemTable => {
+            let mt = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
+                .expect("PhysicalKind::MemTable must be PhysicalMemTable");
+            out.set_operator_info(crate::core::explain::mem_table_operator_info(mt, false));
+            Some(mt.access_object())
+        }
+        PhysicalKind::TableReader => {
+            out.set_operator_info(p.explain_info(explain_ctx));
+            let tr = p
+                .as_any()
+                .downcast_ref::<PhysicalTableReader>()
+                .expect("PhysicalKind::TableReader must be PhysicalTableReader");
+            Some(tr.access_object(explain_ctx)?)
+        }
+        PhysicalKind::IndexReader => {
+            out.set_operator_info(p.explain_info(explain_ctx));
+            let ir = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexReader>()
+                .expect("PhysicalKind::IndexReader must be PhysicalIndexReader");
+            Some(ir.access_object(explain_ctx)?)
+        }
+        PhysicalKind::IndexLookUpReader => {
+            out.set_operator_info(p.explain_info(explain_ctx));
+            let ilu = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexLookUpReader>()
+                .expect("PhysicalKind::IndexLookUpReader must be PhysicalIndexLookUpReader");
+            Some(ilu.access_object(explain_ctx)?)
+        }
+        _ => {
+            out.set_operator_info(p.explain_info(explain_ctx));
+            None
+        }
+    };
+    if let Some(ao) = access_object {
+        ao.set_into_pb(Some(out));
+    }
+    Ok(())
 }
 
 /// IsPointGetWithPKOrUniqueKeyByAutoCommit returns true when meets following conditions:

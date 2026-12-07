@@ -6315,6 +6315,131 @@ fn plan_column_is_read_back_from_statements_summary() {
     );
 }
 
+/// The `BINARY_PLAN` column of a statement that finished on the new stack, with
+/// `tidb_generate_binary_plan` on: the summary samples the binary plan
+/// (`ExecStmt.GetBinaryPlan`, `BinaryPlanStrFromFlatPlan` of the flattened plan, with the
+/// runtime info of the statement's runtime stats) and the reader returns it as is. The value
+/// read back is compared whole with the binary plan the statement context keeps afterwards
+/// (`SetBinaryPlan`, written back after the summary), which the slow log's `getBinaryPlan`
+/// reuses; its static fields (names, task and store types, estimated rows, cost, operator
+/// info) are Go's for `SELECT 1` (a Projection over a TableDual); the runtime fields vary per
+/// run (time) and their encoding is pinned by the govec `binary_plan` records.
+#[test]
+fn binary_plan_column_is_read_back_from_statements_summary() {
+    use std::sync::atomic::Ordering;
+    use tidb_base::mysql;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
+    // As the server starts (`crates/poc/server/src/main.rs`) and the sysvar loader rebuilds:
+    // the global default (ON) reaches the flag through its SetGlobal hook, no explicit store.
+    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
+    assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
+    // The projection over the summary reader runs its workers on the runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    // A schema no other test uses keeps this test's rows apart in the process-wide summary.
+    s.vars_mut().current_db = "StmtSummaryBinaryPlan".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let sql = "SELECT 1";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .unwrap_or_else(|| panic!("{sql}: no record set"));
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    let want = s.vars().stmt_ctx().get_binary_plan().to_owned();
+    assert!(!want.is_empty(), "the summary wrote the binary plan back");
+    // The slow log's `Binary_plan` value (getBinaryPlan) reuses the kept binary plan.
+    assert_eq!(
+        tidb_executor::adapter::get_binary_plan(&mut s.core).unwrap(),
+        want
+    );
+
+    let sql = "SELECT BINARY_PLAN FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'stmtsummarybinaryplan'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let t = &f.column_type;
+            (
+                f.column_name.o.clone(),
+                t.get_type(),
+                t.get_flen(),
+                t.get_charset().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![(
+            "BINARY_PLAN".to_owned(),
+            mysql::TypeBlob,
+            -1,
+            "utf8mb4".to_owned()
+        )]
+    );
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(rows, vec![vec![want.clone()]]);
+
+    // The static fields of each operator.
+    let raw = tidb_base::gostd::json::base64_std_decode(want.as_bytes()).unwrap();
+    let pb = tidb_observe::snappy::decode(&raw).unwrap();
+    let data: tipb::ExplainData = protobuf::parse_from_bytes(&pb).unwrap();
+    assert!(data.get_with_runtime_stats());
+    fn ops(op: &tipb::ExplainOperator, out: &mut Vec<(String, String, String, String, String)>) {
+        out.push((
+            op.get_name().to_owned(),
+            format!("{:?}/{:?}", op.get_task_type(), op.get_store_type()),
+            op.get_est_rows().to_string(),
+            op.get_cost().to_string(),
+            op.get_operator_info().to_owned(),
+        ));
+        for c in op.get_children() {
+            ops(c, out);
+        }
+    }
+    let mut got = Vec::new();
+    ops(data.get_main(), &mut got);
+    // The projection's cost is per column: Go's binary plan of `SELECT 1, 2 + 3` (govec
+    // `binary_plan` record) has 0.1996 for its two columns.
+    let o = |s: &str| s.to_owned();
+    assert_eq!(
+        got,
+        vec![
+            (
+                o("Projection_3"),
+                o("Root/Tidb"),
+                o("1"),
+                o("0.0998"),
+                o("1->Column#1")
+            ),
+            (
+                o("TableDual_4"),
+                o("Root/Tidb"),
+                o("1"),
+                o("0"),
+                o("rows:1")
+            ),
+        ]
+    );
+}
+
 /// Reading a statements summary column the new stack does not collect stops at its boundary
 /// stub when the executor is built, before Open, so the router can still fall back (Go
 /// creates the reader at the first `retrieve`; after Open a `blocked` cannot fall back). The

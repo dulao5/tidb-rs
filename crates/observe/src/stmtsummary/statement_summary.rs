@@ -34,7 +34,7 @@ use tidb_sessionctx::kvcache::{Key, SimpleLRUCache, new_simple_lru_cache};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::hook_state::stmt_summary as opts;
 
-use crate::plancodec::codec::PlanDiscardedEncoded;
+use crate::plancodec::codec::{BinaryPlanDiscardedEncoded, PlanDiscardedEncoded};
 
 /// StmtDigestKey defines key for stmtSummaryByDigestMap.summaryMap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,6 +148,11 @@ pub(crate) struct ElementInner {
     pub(crate) prev_sql: String,
     /// The encoded plan (`plancodec.Compress` of the flat plan), decoded by the reader.
     pub(crate) sample_plan: String,
+    /// The encoded binary plan (`GetBinaryPlan`).
+    pub(crate) sample_binary_plan: String,
+    /// The boundary error of `GetBinaryPlan` (a branch of the binary plan the new stack cannot
+    /// follow yet, where Go always has a string); the reader returns it for `BINARY_PLAN`.
+    pub(crate) sample_binary_plan_err: Option<Error>,
     pub(crate) index_names: Vec<String>,
     pub(crate) exec_count: i64,
     pub(crate) sum_errors: i64,
@@ -301,6 +306,9 @@ pub trait StmtExecLazyInfo {
     /// boundary (its column `PLAN_HINT` is a boundary of the reader, spec §3.4).
     // glue: interface method of StmtExecLazyInfo
     fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>);
+    /// `GetBinaryPlan`. An error is a boundary stub of the binary plan.
+    // glue: interface method of StmtExecLazyInfo
+    fn get_binary_plan(&self) -> Result<String, Error>;
     /// `GetPlanDigest`.
     // glue: interface method of StmtExecLazyInfo
     fn get_plan_digest(&self) -> String;
@@ -601,11 +609,11 @@ impl StmtSummaryByDigest {
     }
 }
 
-/// newStmtSummaryByDigestElement. `None` is Go's nil (the plan encoding panicked). The binary
-/// plan (`GetBinaryPlan`) and the plan hint are not kept: their columns `BINARY_PLAN` and
-/// `PLAN_HINT` are boundary errors of the reader (spec §3.4) until the binary plan and the
-/// plan hints are ported.
-// go: newStmtSummaryByDigestElement L2 (no binary plan / plan hint: their columns are reader boundaries)
+/// newStmtSummaryByDigestElement. `None` is Go's nil (the plan encoding panicked). The plan
+/// hint is not kept: its column `PLAN_HINT` is a boundary error of the reader (spec §3.4)
+/// until the plan hints are ported. A boundary error of the binary plan is kept for the
+/// reader's `BINARY_PLAN` column.
+// go: newStmtSummaryByDigestElement L2 (no plan hint: its column is a reader boundary; the binary plan's boundary error is kept)
 fn new_stmt_summary_by_digest_element(
     sei: &StmtExecInfo<'_>,
     begin_time: i64,
@@ -620,7 +628,13 @@ fn new_stmt_summary_by_digest_element(
     if sample_plan.len() > MaxEncodedPlanSizeInBytes.load(Ordering::Relaxed) {
         sample_plan = PlanDiscardedEncoded.to_owned();
     }
-    // binPlan := sei.LazyInfo.GetBinaryPlan(): not kept, see above.
+    let (mut bin_plan, sample_binary_plan_err) = match sei.lazy_info.get_binary_plan() {
+        Ok(bin_plan) => (bin_plan, None),
+        Err(e) => (String::new(), Some(e)),
+    };
+    if bin_plan.len() > MaxEncodedPlanSizeInBytes.load(Ordering::Relaxed) {
+        bin_plan = BinaryPlanDiscardedEncoded.clone();
+    }
     let (sample_sql, sample_sql_err) = match sei.lazy_info.get_original_sql() {
         Ok(s) => (format_sql(s.as_bytes()), None),
         Err(e) => (Vec::new(), Some(e)),
@@ -636,6 +650,8 @@ fn new_stmt_summary_by_digest_element(
             prev_sql: sei.prev_sql.clone(),
             // samplePlan needs to be decoded so it can't be truncated.
             sample_plan,
+            sample_binary_plan: bin_plan,
+            sample_binary_plan_err,
             index_names: sei.stmt_ctx.index_names(),
             min_latency: sei.total_latency,
             first_seen: sei.start_time.clone(),

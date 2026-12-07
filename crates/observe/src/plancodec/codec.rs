@@ -6,8 +6,10 @@
 //! `Compress`, and the decoder the statements summary's `PLAN` column reads with
 //! (`DecodePlan`).
 //!
-//! Not ported: `DecodeNormalizedPlan` (no caller on the new stack) and
-//! `BinaryPlanDiscardedEncoded` (the binary plan, a later part of the slow log work).
+//! `BinaryPlanDiscardedEncoded` marks a binary plan the statements summary discards.
+//!
+//! Not ported: `DecodeNormalizedPlan` and `DecodeBinaryPlan` (no caller on the new stack: the
+//! statements summary's `BINARY_PLAN` column is the encoded string).
 //! The pooled `planDecoder` is not kept (M-POOL): each `DecodePlan` call owns its decoder.
 
 // Constants keep their Go names (mapping rule M-GONAME).
@@ -15,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::LazyLock;
 
 use tidb_base::Error;
 use tidb_base::errors;
@@ -26,6 +29,7 @@ use tidb_base::texttree::{TREE_BODY, TREE_LAST_NODE, TREE_MIDDLE_NODE, TREE_NODE
 
 use super::id::{physical_id_to_type_string, type_string_to_physical_id};
 use crate::snappy;
+use crate::tipb_explain::marshal_explain_data;
 
 const rootTaskType: &str = "0";
 const copTaskType: &str = "1";
@@ -37,6 +41,17 @@ const separator: char = '\t';
 /// PlanDiscardedEncoded indicates the discard plan because it is too long
 pub const PlanDiscardedEncoded: &str = "[discard]";
 const planDiscardedDecoded: &str = "(plan discarded because too long)";
+
+/// BinaryPlanDiscardedEncoded is a special binary plan that represents it's discarded because of too long.
+pub static BinaryPlanDiscardedEncoded: LazyLock<String> = LazyLock::new(|| {
+    let mut binary = tipb::ExplainData::default();
+    binary.set_discarded_due_to_too_long(true);
+    let proto = match marshal_explain_data(&binary) {
+        Ok(proto) => proto,
+        Err(_) => return String::new(),
+    };
+    compress(&proto)
+});
 
 /// DecodePlan use to decode the string to plan tree.
 ///
