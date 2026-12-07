@@ -186,6 +186,8 @@ pub struct PlanCacheValue {
     pub output_columns: Arc<NameSlice>,  // 只读
     pub param_types: Box<[FieldType]>,   // NewPlanCacheValue 中逐个 Clone
     pub stmt_hints: Arc<StmtHints>,      // 只读
+    pub normalized_plan: String,         // 只读，生成时的规范化计划（§6a 第 1 条，Go 中只在 PlanCacheStmt 上）
+    pub plan_digest: Option<Digest>,     // 只读，生成时的计划摘要（同上）
     mem_bytes: i64,                      // 放入时算一次（§3.5）
 }
 ```
@@ -313,6 +315,7 @@ Go 中每次命中都得到私有克隆，克隆带着放入时的代价值；�
 5. key 无串接歧义（决定 9）：仅在用户名 / 主机名 / 库名恰好能拼接成相同字符串时，Go 共享而 Rust 不共享（`last_plan_from_cache` 不同）。Go 缺陷的修正，#308，台账 R16，写进 `docs/compatibility.md`。
 6. 默认值与会话级缓存不存在带来的差异：见决定 1、2、3，属**特性例外**，用户可见，台账 R14，写进 `docs/compatibility.md`。附带可观察效果（#665，台账 R48，负责人 2026-12-03 裁定）：Go v8.5.8 默认 `tidb_enable_instance_plan_cache = OFF`（会话级缓存，命中不克隆）时，`buildRangeForTableScan`（`plan_cache_rebuild.go:371-383`）在空范围 `EXECUTE`（如 `BETWEEN 20 AND 10`）上把缓存中 `PhysicalTableScan.Ranges` 原地改成 `[]`，导致下一次非空范围 `EXECUTE` 因 `isSafeRange` 看到 `len == 0` 而误发 `Warning 1105 skip plan-cache: plan rebuild failed, rebuild to get an unsafe range` 并重新优化；tidb-rs 与打开实例级缓存的 Go（`CloneForPlanCache`）一样保持缓存计划不可变，空范围后重建成功、不发该 warning。同类的第二处（#756 维护者选定方案 A，#789 在 tpcc 中观察到，台账 R56，待负责人批准）：会话级缓存下 Go 的执行器把预处理批量点查去重后的 `Handles` 写回缓存计划（`point_get_plan.go:850`），下一次参数互不相同的 `EXECUTE` 因长度检查失败（`plan_cache_rebuild.go:240-242`）而发 `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff` 并重新优化；tidb-rs 的计划不变（§2.3 第 9c 行），命中缓存、不发该 warning（D10.8（点查快速路径）spec §9.5 第 1 条）。
 7. `ADMIN FLUSH INSTANCE PLAN_CACHE` 清空实例级缓存（决定 8）：Go v8.5.8 不清空（flush 后仍 `last_plan_from_cache = 1`，#307 有复现）。按宪章第一条 2（2026-11-21 确认）作为 Go 缺陷修正，台账 R15，写进 `docs/compatibility.md`。
+8. 命中时报告的计划摘要（plan digest）（#869，§6a 第 1 条）：本会话的预处理语句没有自己生成过计划、命中的是别的会话放入的计划时，报告该计划生成时记录的摘要，而不是 Go 打开实例级缓存时那样从重建后的计划重新计算。可见于语句摘要的 `PLAN_DIGEST`。
 
 ## 5. 验收
 
@@ -373,6 +376,16 @@ Go 中每次命中都得到私有克隆，克隆带着放入时的代价值；�
     - 范围见 §1.3：缓存本体、key、重建对两者相同；非预处理特有的常量参数化、可缓存判定、快速解析路径是之后的阶段。
     - 实现顺序：先预处理语句（第 1 阶段），非预处理语句随后接上（§7 第 4 阶段）。在那之前设为 ON 时照常接受、不起作用（D13.1 现状）。
 11. **VS1-39 改为必做**（按建议）。VS1 plan §10-3 原定"read_only < 0.9× 才做"；负责人的性能门槛是"不慢于打开 plan cache 的 Go"，range 语句每次都完整优化，不太可能达到 1.0×。排在 VS1-32 的测量之后、默认值切换之前。
+
+## 6a. 维护者已定
+
+1. **命中时的计划摘要（2026-12-07，#869）。**
+   - Go 的做法：计划摘要（`NormalizedPlan`、`PlanDigest`）存在会话自己的预处理语句 `PlanCacheStmt` 上（`planner/core/plan_cache_utils.go:570-572`），不在缓存值 `PlanCacheValue` 上（`plan_cache_utils.go:425-432`）。`generateNewPlan` 在计划可缓存时用 `NormalizePlan(p)` 算出并写入语句和语句上下文（`plan_cache.go:316-319`）；命中时 `adjustCachedPlan` 把语句上的值原样写进语句上下文（`plan_cache.go:285`），之后 `GetPlanDigest` 发现已有值就不再计算（`executor/adapter.go:1952-1960`）；语句上的值只在下一次 `generateNewPlan` 放入缓存时被覆盖，从不清空。语句上没有值时写进去的是空值，`GetPlanDigest` 从本次（重建后的）计划重新计算。
+   - 因此 Go 默认（会话级缓存）下，命中的总是本会话生成过的计划，报告的是生成时的摘要；例如同一会话先 `EXECUTE (1, 10)`、再 `EXECUTE (20, 10)`（空范围），第二次命中并报告第一次的摘要（v8.5.8 上验证）。新会话的第一次 `EXECUTE (20, 10)` 在 Go 中不命中，重新优化得到 `TableDual`（不可缓存），报告 `TableDual` 计划的摘要。
+   - tidb-rs 的缓存是实例级的（决定 1、2），新会话可能直接命中别的会话放入的计划，此时语句上没有摘要；照 Go 实例级模式从重建后的计划重新计算，会得到 Go 默认配置下从不出现的摘要（空范围的 TableRangeScan）。
+   - 决定：`PlanCacheValue` 另外保存生成时的规范化计划和摘要（`generateNewPlan` 放入前写入，计入条目字节）。命中时，语句上有摘要（本会话生成过计划）就照 Go 用语句上的；没有时用缓存值上的。语句上的值仍只由本会话的 `generateNewPlan` 写入。
+   - 各情况报告的摘要：(a) 本会话生成过计划后命中：与 Go 相同（语句上的，即本会话最近一次放入缓存的计划的摘要）；(b) 新会话命中别的会话放入的计划：放入时的摘要，等于 Go 中生成该计划的会话命中时报告的摘要；(c) 未命中：本次计划的摘要，与 Go 相同。
+   - 仍然存在的差异：情况 (b) 中 Go 默认配置不命中、重新优化，所以参数使优化结果不同时（如空范围得到 `TableDual`），Go 报告新计划的摘要，tidb-rs 报告缓存计划的摘要，`last_plan_from_cache` 也不同（Go 0，tidb-rs 1）；这是决定 1 的跨会话命中带来的，摘要属于 Go 对同一语句也会报告的那一个。与打开实例级缓存的 Go 相比，(b) 报告的是放入时的摘要而不是重新计算的摘要（§4 第 8 条）。测试：`plan_cache_hit_from_another_session_reports_the_planning_digest`（`crates/session/src/tests.rs`）。
 
 ## 7. 分阶段
 
