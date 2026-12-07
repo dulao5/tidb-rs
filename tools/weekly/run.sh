@@ -18,7 +18,8 @@
 #             #612; needs LOCKGEN=path to the lockgen binary); 1 TiKV
 #   tpch      TPC-H queries 1-22 (tools/weekly/tpch/queries.sql) on `tiup bench tpch prepare`
 #             data (SF 1: tiup bench takes an integer scale factor): tidb-ab result comparison
-#             and relative time (tpch_time.py) for --new-stack=off and --new-stack=fallback; 1 TiKV
+#             and relative time (tpch_time.py) for --new-stack=off and --new-stack=fallback; then
+#             the plan-digest comparison against --new-stack=strict (plan_match.py); 1 TiKV
 #   tpcc      TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (W=1):
 #             tidb-ab result comparison + classify.py across --new-stack=off, --new-stack=fallback,
 #             and --new-stack=strict (with strict route metrics); each round's ab-tpcc*/latency.json has
@@ -46,6 +47,10 @@
 # integrationtest part, default 100ms), IT_ANALYZE_WAIT_MS (ab's wait after each ANALYZE on Go TiDB, about two of
 # those leases, default 200), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
 # strict tidb-rs uses RS_STATUS_PORT + 1; the fallback tidb-rs uses RS_STATUS_PORT + 2).
+#
+# The tpch, tpcc and ab parts also write plan-match-<workload>.json: Go TiDB's and the strict
+# tidb-rs's statements summaries compared per SQL digest (plan_match.py; RED when worse than
+# plan-digest-expected.json, PLAN_EXPECTED overrides the path).
 #
 # The side-by-side parts (sysbench, faults, locks, tpch, tpcc) also write <part>-cpu.tsv (CPU
 # seconds of Go TiDB and tidb-rs around each mode's round) and <part>-fallback-routes.txt
@@ -210,6 +215,28 @@ fallback_routes() {
         >"$out/$part-fallback-routes.txt" || true
 }
 
+# The plan-digest match rate (specs/D14.2-stmtsummary/spec.md §2, tools/weekly/plan_match.py):
+# after a workload ran on Go TiDB and on the strict tidb-rs, both statements summaries are read
+# and the plan digests compared per SQL digest; plan-digest-expected.json is a ratchet.
+plan_expected=${PLAN_EXPECTED:-$root/tools/weekly/plan-digest-expected.json}
+plan_py() { python3 "$root/tools/weekly/plan_match.py" "$@" >>"$out/plan-match.log" 2>&1; }
+# plan_snapshot <name> <strict host:port>: EXEC_COUNTs of both servers before a workload.
+plan_snapshot() {
+    plan_py snapshot --ep "$a" --json "$out/plan-before-$1-a.json" &&
+        plan_py snapshot --ep "$2" --json "$out/plan-before-$1-b.json"
+}
+# plan_collect <workload> <strict host:port> <db | tidb-ab out-dir (absolute)> [snapshot]:
+# plan-match-<workload>.json; the exit status of `plan_match.py collect` (1: worse than the
+# expected file, 2: no comparison). With a tidb-ab out-dir, only the statements it sent to both
+# servers (its results.jsonl) count, not its own reads on Go TiDB; otherwise the reads of <db>.
+plan_collect() {
+    local extra=()
+    if [[ $3 == /* ]]; then extra+=(--sent "$3/results.jsonl"); else extra+=(--db "$3"); fi
+    [ -n "${4:-}" ] && extra+=(--a-before "$out/plan-before-$4-a.json" --b-before "$out/plan-before-$4-b.json")
+    plan_py collect --a "$a" --b "$2" --workload "$1" --part "$part" "${extra[@]}" \
+        --expected "$plan_expected" --json "$out/plan-match-$1.json"
+}
+
 case $part in
 ab)
     ROUTE_TRACE=1 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
@@ -252,9 +279,12 @@ ab)
         local n=$1 before after
         shift
         before=$(new_total) || before=
+        # The plan-digest match rate of this workload: what both servers ran after the snapshot.
+        plan_snapshot "$n" "$bs" || worst 2
         "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer workload-strict \
             -D sbtest --tls off --out-dir "$out/ab-strict-$n" "$@" \
             >"$out/ab-strict-$n.log" 2>&1; worst $?
+        plan_collect "$n" "$bs" "$out/ab-strict-$n" "$n"; worst $?
         strict_runs+=("$out/ab-strict-$n/results.jsonl")
         after=$(new_total) || after=
         if [ -n "$before" ] && [ -n "$after" ]; then
@@ -265,6 +295,7 @@ ab)
         fi
     }
     if start_strict; then
+        plan_py reset --a "$a" || worst 2
         printf 'workload\tnew_stack\n' >"$out/ab-strict-new.tsv"
         strict_run sysbench sysbench -n 100
         for w in "$root"/tools/ab/workloads/*.sql; do
@@ -462,9 +493,21 @@ tpch)
     else
         worst 2
     fi
+    # The plan-digest match rate: the 22 queries once on Go TiDB (its statements summary cleared
+    # first) and on a --new-stack=strict tidb-rs (text protocol), then both summaries compared.
+    stop_fallback
+    # shellcheck disable=SC2034
+    rc_strict=0 mode=strict
+    if start_strict && plan_py reset --a "$a"; then
+        plan_py tpch --a "$a" --b "$bs" --db tpch --queries "$root/tools/weekly/tpch/queries.sql" \
+            --json "$out/plan-tpch-run.json" || worst 2
+        plan_collect tpch "$bs" tpch; worst $?
+    else
+        worst 2
+    fi
     write_status "$(status_of $rc)" "{\"classified\": \"tpch-classified.json\", \"time\": \"tpch-time.json\",
         \"fallback_classified\": \"tpch-fallback-classified.json\", \"fallback_time\": \"tpch-fallback-time.json\",
-        $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
+        \"plan_match\": \"plan-match-tpch.json\", $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
 tpcc)
@@ -514,8 +557,11 @@ tpcc)
     stop_fallback
     strict=ok mode=strict
     if start_strict; then
+        # The plan-digest match rate of this round: Go's statements summary cleared first.
+        plan_py reset --a "$a" || worst 2
         "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer tpcc-strict -D tpcc --tls off \
             --out-dir "$out/ab-tpcc-strict" tpcc -n "$tpcc_n" >"$out/ab-tpcc-strict.log" 2>&1; worst $?
+        plan_collect tpcc "$bs" "$out/ab-tpcc-strict"; worst $?
         if [ ! -s "$out/ab-tpcc-strict/results.jsonl" ]; then
             echo "no TPC-C statements compared (strict)" >&2
             strict=incomplete

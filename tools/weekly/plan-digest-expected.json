@@ -1,0 +1,95 @@
+{
+ "_comment": "SQL digests whose plan digests on the new stack (--new-stack=strict) are not Go TiDB's, per workload of the weekly build (tools/weekly/plan_match.py; specs/D14.2-stmtsummary/spec.md \u00a72). A ratchet: a SQL digest that does not match and is not listed with that status is RED; remove entries that match.",
+ "workloads": {
+  "constants": {
+   "45c35787bcaa65306882df79c122d25aac81f413eab38667061c47ae863b1973": {
+    "status": "missing",
+    "text": "select current_user ( )"
+   },
+   "63b542567b1925828bb2880325a8dad632be1066d0dc70a19e91bac43b0cda0c": {
+    "status": "missing",
+    "text": "select database ( )"
+   },
+   "7cba98f8bcfe4d899b53442d7bfd92402c687173d1cb8ff832da44eeb57fc9e9": {
+    "status": "missing",
+    "text": "select schema ( )"
+   }
+  },
+  "prepared": {
+   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
+    "status": "mismatch",
+    "text": "select `c` from `sbtest1` where `id` between ? and ?"
+   }
+  },
+  "prepared_type_change": {},
+  "sample": {},
+  "sql-layer": {
+   "3cd3950b8fb535a2678260e05b6e59e4ecada69b3aef7ba4e6c6e655f0690fb3": {
+    "status": "missing",
+    "text": "select `c` from `sbtest1` where `id` = ( select ? )"
+   },
+   "e9415bd8cbba275ac2eea58f2d5513266000ff13c9d0e6ab0fb4b8186ba64624": {
+    "status": "missing",
+    "text": "select `concat` ( `c` , ? ) from `sbtest1` where `id` = ?"
+   }
+  },
+  "sysbench": {
+   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
+    "status": "partial",
+    "text": "select `c` from `sbtest1` where `id` = ?"
+   }
+  },
+  "tpcc": {
+   "715313516b9ce360150265635114b6bc21f0bcfe0bac234fc038d7aa7ab7535b": {
+    "status": "missing",
+    "text": "select `ol_d_id` , sum ( `ol_amount` ) from `order_line` where ( `ol_w_id` , `ol_d_id` , `ol_o_id` ) in ( ( ... ) ) group by `ol_d_id`"
+   },
+   "b2a5c1b27fbd64c54bd241129b9cb7c1815aba19c3e03d3ff21539725ac6958e": {
+    "status": "partial",
+    "text": "select `s_i_id` , `s_quantity` , `s_data` , `s_dist_01` , `s_dist_02` , `s_dist_03` , `s_dist_04` , `s_dist_05` , `s_dist_06` , `s_dist_07` , `s_dist_08` , `s_dist_09` , `s_dist_10` from `stock` where"
+   }
+  },
+  "tpch": {
+   "010674267496040bbf5d6540bdc85d385f19bd4763e37ffe616918601412ae51": {
+    "status": "missing",
+    "text": "select `s_acctbal` , `s_name` , `n_name` , `p_partkey` , `p_mfgr` , `s_address` , `s_phone` , `s_comment` from `part` , `supplier` , `partsupp` , `nation` , region where `p_partkey` = `ps_partkey` and"
+   },
+   "4cc066fe2e289bc3edb029a4fe6ab5d8f95e5923eaccb1517b55d40ab0740d7f": {
+    "status": "missing",
+    "text": "select `s_suppkey` , `s_name` , `s_address` , `s_phone` , `total_revenue` from `supplier` , `revenue0` where `s_suppkey` = `supplier_no` and `total_revenue` = ( select max ( `total_revenue` ) from `re"
+   },
+   "4ec4e3a0ac8f758727622f7ff0f4421ef705f306bd0f2b454c56cc1bdafd37f3": {
+    "status": "missing",
+    "text": "select `cntrycode` , count ( ? ) as `numcust` , sum ( `c_acctbal` ) as `totacctbal` from ( select substring ( `c_phone` from ? for ? ) as `cntrycode` , `c_acctbal` from `customer` where substring ( `c"
+   },
+   "5c9532a67193887a316ac1ec94f5e4495af345352bf7b3389f52e0af1a899bf9": {
+    "status": "missing",
+    "text": "select `s_name` , `s_address` from `supplier` , `nation` where `s_suppkey` in ( select `ps_suppkey` from `partsupp` where `ps_partkey` in ( select `p_partkey` from `part` where `p_name` like ? ) and `"
+   },
+   "6b2f7142f00c90af4838819b9f7b0fa25829112138dff068ac232809527f6d53": {
+    "status": "missing",
+    "text": "select `p_brand` , `p_type` , `p_size` , count ( distinct `ps_suppkey` ) as `supplier_cnt` from `partsupp` , `part` where `p_partkey` = `ps_partkey` and `p_brand` <> ? and `p_type` not like ? and `p_s"
+   },
+   "7783493f7fde57523b6d1417e2a59b7226d94953ad249adf324199fea3fd648c": {
+    "status": "missing",
+    "text": "select sum ( `l_extendedprice` ) / ? as `avg_yearly` from `lineitem` , `part` where `p_partkey` = `l_partkey` and `p_brand` = ? and `p_container` = ? and `l_quantity` < ( select ? * avg ( `l_quantity`"
+   },
+   "c51d0870a363adc8559c738d2f3e73a4fc5877ba080d9435eae0f077fd05da8a": {
+    "status": "missing",
+    "text": "select `s_name` , count ( ? ) as `numwait` from `supplier` , `lineitem` `l1` , `orders` , `nation` where `s_suppkey` = `l1` . `l_suppkey` and `o_orderkey` = `l1` . `l_orderkey` and `o_orderstatus` = ?"
+   },
+   "caf48210932567cd1852cb09e3db4cd8b5de315644b680211e04ce1f1cfa496c": {
+    "status": "missing",
+    "text": "select `o_orderpriority` , count ( ? ) as `order_count` from `orders` where `o_orderdate` >= ? and `o_orderdate` < date_add ( ? , interval ? month ) and exists ( select * from `lineitem` where `l_orde"
+   },
+   "fab2e0ce00d32d0cadf675b7d6f3294dba153a082cf50c852217de7d7b76224a": {
+    "status": "missing",
+    "text": "select `c_name` , `c_custkey` , `o_orderkey` , `o_orderdate` , `o_totalprice` , sum ( `l_quantity` ) from `customer` , `orders` , `lineitem` where `o_orderkey` in ( select `l_orderkey` from `lineitem`"
+   },
+   "fd9626ea621f773db46fc26434c1085195b0b69a8d0f7f4d30fdc15b54b151bd": {
+    "status": "missing",
+    "text": "select `ps_partkey` , sum ( `ps_supplycost` * `ps_availqty` ) as value from `partsupp` , `supplier` , `nation` where `ps_suppkey` = `s_suppkey` and `s_nationkey` = `n_nationkey` and `n_name` = ? group"
+   }
+  }
+ }
+}

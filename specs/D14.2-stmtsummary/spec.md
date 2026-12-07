@@ -67,8 +67,8 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 ### 2.1 指标与门禁
 
-- 计划一致率 = plan digest 与 Go 相同的读语句数 / 读语句总数，按工作负载（TPC-H、TPC-C 读语句、sysbench、integrationtest）分别统计。
-- 不一致的语句列在 `tools/weekly/plan-digest-expected.json`（按工作负载分组，每项是语句的 SQL digest 和 SQL 文本），只减不增，与 `integrationtest-expected.json` 在 `tools/weekly/run.sh` 中的处理相同：新增的不一致使每周测试失败；消失的项提示从文件中删除。
+- 计划一致率 = plan digest 与 Go 相同的读语句数 / 读语句总数，按工作负载（TPC-H、TPC-C 读语句、sysbench 及 `tools/ab` 的工作负载）分别统计。integrationtest 部分用 fallback 模式、同一服务器上反复建表删表，暂不纳入。
+- 不一致的语句列在 `tools/weekly/plan-digest-expected.json`（按工作负载分组，每项是语句的 SQL digest 和 SQL 文本），只减不增：新增的不一致使每周测试失败；消失的项提示从文件中删除。具体方法见 §2.3。
 
 ### 2.2 tidb-rs 侧的来源
 
@@ -78,6 +78,41 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 2. slow log：需要 slow log 文件和 `slow_query` 表的解析，更大。
 
 在 1 完成之前，`tools/ab` 只能比较 Go 一侧，门禁无法打开。1 已在 §3 完成。
+
+### 2.3 方法（已实现：`tools/weekly/plan_match.py`）
+
+**来源**：两边都读 `information_schema.statements_summary_history`（含当前窗口，避免刷新窗口时丢行）。Go v8.5.8 只在 statements summary 和 slow log 的 `Plan_digest` 中给出语句的 plan digest（§1.4）；statements summary 默认开启、在内存中、执行完立即可查，tidb-rs 新栈也按 Go 的规则记录（§3），所以用它，不用 slow log。只查新栈已采集的列（`DIGEST`、`DIGEST_TEXT`、`PLAN_DIGEST`、`EXEC_COUNT`），不用 `SELECT *`（§3.4）。
+
+**哪些部分、怎么跑**：每周测试中在同一份数据上同时跑 Go 和 `--new-stack=strict` 的 tidb-rs 的部分：
+
+| 部分 | 工作负载（workload） | 做法 |
+|---|---|---|
+| `tpch` | `tpch` | 在 off、fallback 两轮之后启动 strict tidb-rs，清空 Go 的 summary，22 条查询在两边各跑一次（文本协议） |
+| `tpcc` | `tpcc` | strict 轮之前清空 Go 的 summary，strict 轮（`ab tpcc`，文本和预处理两种协议）之后比较 |
+| `ab` | `sysbench` 及 `tools/ab/workloads/*.sql` 各文件 | strict 轮之前清空 Go 的 summary；每个工作负载之前记下两边每个（SQL digest、plan digest）的 `EXEC_COUNT`，之后只取增加的部分，这样同一台服务器上先后跑的工作负载各算各的 |
+
+清空 Go 的 summary 用 `set global tidb_enable_stmt_summary = 0` 再 `= 1`（Go 关闭时清空整个 map）。这是集群的全局设置；每周测试的集群是专用的。
+
+**哪些语句**：`STMT_TYPE = 'Select'`（新栈只执行读语句；SET、SHOW、EXPLAIN 不比较）、`DIGEST` 非空（淘汰后合并的"其他"行没有 digest）、`SCHEMA_NAME` 非空（读 summary 的查询本身不指定默认数据库，记在空 schema 下，不会被比较；文本中含 `statements_summary` 的也排除）。`tpch` 只取 `tpch` 库的语句。`tpcc` 和 `ab` 由 `tools/ab` 发语句，只取它发给两边的语句：把它的 `results.jsonl` 中每条语句的文本用 Go 的 `TIDB_ENCODE_SQL_DIGEST` 算出 SQL digest，只比较这些 SQL digest。`tools/ab` 自己只在 Go 上执行的读（找参数范围的 `SELECT MAX(id) FROM sbtest1`、TPC-C 的键范围和 region 查询）和客户端驱动的会话读（`select @@max_allowed_packet, @@wait_timeout`）因此不计入；不按库过滤，因为有的工作负载（`sample.sql`）在自己的库中执行。
+
+**连接与比较**：按 SQL digest（`DIGEST`）连接。summary 的分组键是（schema、SQL digest、plan digest、前一条语句 digest、资源组），一个 SQL digest 可以有多个 plan digest（例如预处理语句走点查快速路径时，归一化计划从深度 1 开始，§1.3 第 5 条），所以比较的是每个 SQL digest 的 **plan digest 集合**：
+
+- `match`：tidb-rs 的集合等于 Go 的；
+- `partial`：tidb-rs 的集合是 Go 的真子集（跑过的计划都相同，但有的计划没在新栈上跑完，例如一种协议停在边界桩）；
+- `mismatch`：tidb-rs 有 Go 没有的 plan digest；
+- `missing`：tidb-rs 没有这个 SQL digest（没有在新栈上执行完：边界桩、原型、出错）。
+
+只在 tidb-rs 上出现的 SQL digest 单独列出（`rs_only`，说明 SQL digest 本身与 Go 不同），不计入比率。
+
+**指标**：每个工作负载的计划一致率 = `match` 的 SQL digest 数 / Go 上出现的 SQL digest 数；`missing` 单独计数（不在新栈上执行的语句）。报告（`report.py`）列出每个工作负载的四类计数、一致率、与上一次的对比、前 10 条 `mismatch` / `partial`（语句文本和两边的 plan digest），并写出 `plan-match.json`。
+
+**门禁**：`tools/weekly/plan-digest-expected.json` 按工作负载列出当前不是 `match` 的 SQL digest（状态和语句文本），只减不增，与 `tiflash-expected.json` 的处理相同：
+
+- 变差（红）：不是 `match`、又没有以同一状态列在文件中的 SQL digest（新的 `mismatch`、离开新栈变成 `missing` 等）；文件中列出、但这次 Go 上没有出现的 SQL digest（不再被测量）。
+- 改善（提示更新文件）：变成 `match`；从 `missing` 变成 `partial`。
+- 一个部分正常结束却没有比较结果（读不到 summary、Go 上没有读语句、文件缺失）算未完成（INCOMPLETE）。
+
+文件用 `plan_match.py expected --in <结果目录> --expected <旧文件> --out <新文件>` 从一次运行生成；没有在这次运行中的工作负载保留旧条目。新栈多执行了语句的 PR，如果新语句的计划与 Go 不同，要么修正，要么在文件中以 `mismatch` 列出并说明。
 
 ## 3. 第二部分：statements summary 的最小移植（#863）
 

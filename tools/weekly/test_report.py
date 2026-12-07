@@ -55,13 +55,37 @@ def census_file(d, layer, new_stack=1, fallback=2, error=0, skipped=1, equal=1, 
                 f"{control}\t{status}\n")
 
 
-def report(inp, prev=None, parts="ab", expected=None, census=True, extra=()):
+PART_PLAN_WORKLOADS = {"ab": ("sysbench",), "tpch": ("tpch",), "tpcc": ("tpcc",)}
+
+
+def plan_match_file(d, workload, part, digests=None, gate=None, error=None):
+    """A plan-match-<workload>.json as tools/weekly/plan_match.py collect writes it."""
+    digests = {"d1": {"text": "select ?", "go": ["p1"], "rs": ["p1"], "status": "match"}} \
+        if digests is None else digests
+    counts = {s: sum(1 for v in digests.values() if v["status"] == s)
+              for s in ("match", "partial", "mismatch", "missing")}
+    doc = {"part": part, "workload": workload, "db": "x", "go_digests": len(digests), "counts": counts,
+           "match_rate": counts["match"] / len(digests) if digests else None, "digests": digests,
+           "rs_only": {}}
+    if gate is not None:
+        doc["gate"] = gate
+    if error:
+        doc["error"] = error
+    write(d, f"plan-match-{workload}.json", doc)
+
+
+def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), plans=True):
     """Runs report.py; `expected` is the accepted integration-test mismatches (default: none).
-    `census`: give every part that needs one a passing census, unless the test wrote its own."""
+    `census`: give every part that needs one a passing census, unless the test wrote its own.
+    `plans`: likewise a matching plan-digest comparison (plan-match-*.json)."""
     if census and not any("census-summary.tsv" in fs for _, _, fs in os.walk(inp)):
         for part in parts.split(","):
             for layer in PART_LAYERS.get(part, ()):
                 census_file(os.path.join(inp, "census-default", layer), layer)
+    if plans and not any(f.startswith("plan-match-") for _, _, fs in os.walk(inp) for f in fs):
+        for part in parts.split(","):
+            for w in PART_PLAN_WORKLOADS.get(part, ()):
+                plan_match_file(os.path.join(inp, "plan-default"), w, part)
     out = os.path.join(inp, "report.md")
     exp = os.path.join(inp, "it-expected.json")
     with open(exp, "w") as f:
@@ -899,6 +923,118 @@ class TiflashTest(unittest.TestCase):
         st = exp["statements"]
         self.assertEqual(exp["not_new_stack"], sum(1 for v in st.values() if v["outcome"] != "new stack"))
         self.assertTrue(all(k.split()[0].startswith("Q") and k.split()[1] in ("text", "ps") for k in st))
+
+
+class PlanMatchTest(unittest.TestCase):
+    """The plan-digest match rate (#854, tools/weekly/plan_match.py) and its ratchet."""
+
+    @staticmethod
+    def pm():
+        sys.path.insert(0, HERE)
+        import plan_match
+        return plan_match
+
+    def rows(self, pairs):
+        return {(d, p): (n, f"select {d}") for d, p, n in pairs}
+
+    def test_compare_classifies_plan_digest_sets(self):
+        pm = self.pm()
+        go = self.rows([("a", "p1", 2), ("b", "p1", 1), ("b", "p2", 1), ("c", "p1", 1), ("d", "p1", 1)])
+        rs = self.rows([("a", "p1", 2), ("b", "p1", 1), ("c", "p9", 1), ("e", "p1", 1)])
+        res = pm.compare(go, rs)
+        st = {d: v["status"] for d, v in res["digests"].items()}
+        self.assertEqual(st, {"a": "match", "b": "partial", "c": "mismatch", "d": "missing"})
+        self.assertEqual(res["counts"], {"match": 1, "partial": 1, "mismatch": 1, "missing": 1})
+        self.assertEqual(res["go_digests"], 4)
+        self.assertEqual(res["match_rate"], 0.25)
+        self.assertEqual(res["digests"]["b"]["go"], ["p1", "p2"])
+        self.assertEqual(list(res["rs_only"]), ["e"])
+        # A superset of Go's plans is a mismatch, not a match.
+        res = pm.compare(self.rows([("a", "p1", 1)]), self.rows([("a", "p1", 1), ("a", "p2", 1)]))
+        self.assertEqual(res["digests"]["a"]["status"], "mismatch")
+
+    def test_delta_keeps_what_ran_after_the_snapshot(self):
+        pm = self.pm()
+        now = self.rows([("a", "p1", 5), ("b", "p1", 2), ("c", "p1", 1)])
+        got = pm.delta(now, {"a p1": 5, "b p1": 1})
+        self.assertEqual(sorted(got), [("b", "p1"), ("c", "p1")])
+        self.assertEqual(got[("b", "p1")][0], 1)
+        self.assertEqual(pm.delta(now, None), now)
+
+    def test_gate_is_a_ratchet(self):
+        pm = self.pm()
+        cur = {"a": {"text": "a", "go": ["p"], "rs": ["p"], "status": "match"},
+               "b": {"text": "b", "go": ["p"], "rs": [], "status": "missing"},
+               "c": {"text": "c", "go": ["p"], "rs": ["q"], "status": "mismatch"},
+               "d": {"text": "d", "go": ["p", "q"], "rs": ["p"], "status": "partial"},
+               "e": {"text": "e", "go": ["p"], "rs": [], "status": "missing"}}
+        exp = {"a": {"status": "mismatch"}, "b": {"status": "missing"}, "c": {"status": "missing"},
+               "d": {"status": "missing"}, "gone": {"status": "missing", "text": "gone"}}
+        g = pm.gate(cur, exp)
+        self.assertEqual(g["known"], 1)
+        self.assertEqual(g["improved"], ["a (a): mismatch -> match", "d (d): missing -> partial"])
+        worse = "\n".join(g["worse"])
+        self.assertIn("c (c): missing -> mismatch", worse)      # a new wrong plan
+        self.assertIn("e (e): new missing", worse)               # newly off the new stack
+        self.assertIn("gone (gone): listed as missing, not run on Go", worse)
+        self.assertEqual(len(g["worse"]), 3)
+        # partial -> missing is worse
+        g = pm.gate({"d": dict(cur["b"], text="d")}, {"d": {"status": "partial"}})
+        self.assertEqual(len(g["worse"]), 1)
+
+    def test_expected_file_lists_what_does_not_match(self):
+        pm = self.pm()
+        runs = [{"workload": "tpch", "digests": {
+            "a": {"text": "a", "go": ["p"], "rs": ["p"], "status": "match"},
+            "b": {"text": "b", "go": ["p"], "rs": [], "status": "missing"}}},
+            {"workload": "tpcc", "error": "cannot read"}]
+        doc = pm.expected_of(runs, {"workloads": {"tpcc": {"x": {"status": "missing", "text": "x"}},
+                                                  "tpch": {"old": {"status": "missing"}}}})
+        self.assertEqual(doc["workloads"], {"tpcc": {"x": {"status": "missing", "text": "x"}},
+                                            "tpch": {"b": {"status": "missing", "text": "b"}}})
+
+    def test_report_shows_the_rate_and_writes_plan_match_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            plan_match_file(d, "tpch", "tpch", {
+                "a": {"text": "select a", "go": ["p1"], "rs": ["p1"], "status": "match"},
+                "b": {"text": "select b", "go": ["p1"], "rs": ["p2"], "status": "mismatch"}},
+                gate={"worse": [], "improved": [], "known": 1})
+            rc, first = report(d, parts="tpch")
+            text = read(f"{d}/report.md")
+            self.assertIn("| tpch | tpch | 2 | 1 | 0 | 1 | 0 | 50.0% | — |", text)
+            self.assertIn("| tpch | `b` | `` select b `` | `p1` | `p2` |", text)
+            with open(f"{d}/plan-match.json") as f:
+                self.assertEqual(json.load(f)["tpch"]["match_rate"], 0.5)
+
+    def test_worse_than_expected_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            plan_match_file(d, "tpch", "tpch", gate={"worse": ["b (select b): new mismatch"], "improved": []})
+            rc, first = report(d, parts="tpch")
+            self.assertEqual(rc, 1, first)
+            self.assertIn("worse than expected", read(f"{d}/report.md"))
+
+    def test_part_without_its_comparison_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            rc, first = report(d, parts="tpch", plans=False)
+            self.assertEqual(rc, 2, first)
+            self.assertIn("INCOMPLETE", first)
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            plan_match_file(d, "tpch", "tpch", {}, error="cannot read statements_summary: 1235")
+            rc, first = report(d, parts="tpch")
+            self.assertEqual(rc, 2, first)
+
+    def test_shipped_expected_file_is_well_formed(self):
+        with open(os.path.join(HERE, "plan-digest-expected.json")) as f:
+            exp = json.load(f)
+        for w, ds in exp["workloads"].items():
+            for dg, v in ds.items():
+                self.assertRegex(dg, r"^[0-9a-f]{64}$", w)
+                self.assertIn(v["status"], ("partial", "mismatch", "missing"), dg)
+                self.assertIsInstance(v["text"], str)
 
 
 class TikvHeaderTest(unittest.TestCase):

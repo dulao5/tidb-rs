@@ -47,6 +47,12 @@ Against the previous run, fewer statements (the denominator) or less new-stack c
 stack and equal to Go) in a layer is REGRESSED. The merged census goes to census.tsv next to
 --out, for the tracker.
 
+Plan digests (#854, specs/D14.2-stmtsummary/spec.md §2, tools/weekly/plan_match.py): the
+tpch, tpcc and ab parts write plan-match-<workload>.json, Go TiDB's and the strict tidb-rs's
+statements summaries joined on the SQL digest. The match rate per workload is shown (and written
+to plan-match.json next to --out); a SQL digest worse than plan-digest-expected.json is RED, a
+part that ran without its plan comparison is INCOMPLETE.
+
 Divergence ledger (#262, docs/testing/rulings.md): a mismatch an approved ruling covers has the
 verdict `ruled` (not equal, not RED, counted and listed). A full run (one with the
 integrationtest part) writes its hit counts to rulings-run.tsv next to --out; with
@@ -71,6 +77,7 @@ import check_rulings  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tiflash_tpch  # noqa: E402
+import plan_match  # noqa: E402
 
 PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest", "tiflash")
 # Census layers (tools/ab/src/census.rs LAYERS) and the part that runs each.
@@ -1108,6 +1115,84 @@ def section_tiflash(status, cur, prev, lines, lost=None):
     lines.append("")
 
 
+# The plan-digest comparison every run of these parts must write (plan-match-<workload>.json).
+PLAN_MATCH_REQUIRED = {"tpch": ("tpch",), "tpcc": ("tpcc",), "ab": ("sysbench",)}
+
+
+def plan_matches(base):
+    """{workload: plan-match-<workload>.json} of a run (tools/weekly/plan_match.py collect)."""
+    return {d["workload"]: d for d in plan_match.runs_in(base)} if base else {}
+
+
+def plan_match_problems(cur, expected_parts, status):
+    """({part: why} RED: SQL digests worse than plan-digest-expected.json, {part: why} INCOMPLETE:
+    a part that ran without its plan comparison, or one that could not compare)."""
+    red, incomplete = {}, {}
+    for w, d in cur.items():
+        worse = (d.get("gate") or {}).get("worse")
+        if worse:
+            red.setdefault(d.get("part"), []).append(f"{w}: {len(worse)} SQL digests worse than "
+                                                     "plan-digest-expected.json")
+        elif d.get("error"):
+            incomplete.setdefault(d.get("part"), []).append(f"{w}: {d['error']}")
+    for part, wls in PLAN_MATCH_REQUIRED.items():
+        if part in expected_parts and status.get(part) == "ok":
+            for w in wls:
+                if w not in cur:
+                    incomplete.setdefault(part, []).append(f"{w}: no plan-digest comparison")
+    return ({p: "; ".join(v) for p, v in red.items()}, {p: "; ".join(v) for p, v in incomplete.items()})
+
+
+def plan_match_summary(cur):
+    """plan-match.json next to --out: the rate and counts per workload."""
+    return {w: {k: d.get(k) for k in ("part", "go_digests", "counts", "match_rate", "error")}
+            for w, d in sorted(cur.items())}
+
+
+def section_plan_match(cur, prev, lines, top=10):
+    """The plan-digest match rate per workload (ROADMAP §7.2, layer 1)."""
+    lines.append("## Plan digests: new stack (`--new-stack=strict`) against Go TiDB\n")
+    if not cur:
+        lines.append("_No plan-digest comparison in this run._\n")
+        return
+    lines.append("Per SQL digest Go TiDB ran (reads of the workload's database, from both statements summaries): "
+                 "`match` the same plan digests, `partial` a part of Go's plans and every one equal, `mismatch` "
+                 "a plan Go did not use, `not on new stack` tidb-rs did not finish it on the new stack.\n")
+    lines.append("| workload | part | SQL digests (Go) | match | partial | mismatch | not on new stack | "
+                 "match rate | last run |")
+    lines.append("|---|---|--:|--:|--:|--:|--:|--:|--:|")
+    for w, d in sorted(cur.items()):
+        c = d.get("counts") or {}
+        rate = d.get("match_rate")
+        prate = ((prev or {}).get(w) or {}).get("match_rate")
+        if d.get("error"):
+            lines.append(f"| {w} | {d.get('part')} | **{d['error']}** | | | | | | |")
+            continue
+        lines.append(f"| {w} | {d.get('part')} | {d.get('go_digests')} | {c.get('match')} | {c.get('partial')} | "
+                     f"{c.get('mismatch')} | {c.get('missing')} | {pct(c.get('match', 0), d.get('go_digests'))} | "
+                     f"{f'{prate * 100:.1f}%' if prate is not None else '—'} |")
+    lines.append("")
+    for w, d in sorted(cur.items()):
+        g = d.get("gate") or {}
+        for x in g.get("worse", []):
+            lines.append(f"- **{w}: worse than expected**: {x}")
+        for x in g.get("improved", []):
+            lines.append(f"- {w}: improved (update `tools/weekly/plan-digest-expected.json`): {x}")
+    mism = [(w, dg, v) for w, d in sorted(cur.items()) for dg, v in (d.get("digests") or {}).items()
+            if v.get("status") in ("mismatch", "partial")]
+    if mism:
+        lines.append("")
+        lines.append("| workload | SQL digest | statement | Go plan digests | tidb-rs plan digests |")
+        lines.append("|---|---|---|---|---|")
+        for w, dg, v in mism[:top]:
+            text = v.get("text", "")[:100].replace("|", "\\|")
+            lines.append(f"| {w} | `{dg[:12]}` | `` {text} `` | {', '.join(f'`{p[:12]}`' for p in v['go'])} | "
+                         f"{', '.join(f'`{p[:12]}`' for p in v['rs'])} |")
+        if len(mism) > top:
+            lines.append(f"\n{len(mism) - top} more in the plan-match-*.json files.")
+    lines.append("")
+
+
 def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines,
                  latency=None):
     lines.append("## TPC-C read workload (tools/ab tpcc, C5)\n")
@@ -1544,9 +1629,19 @@ def main():
     tf_worse = ((load(args.inp, "tiflash-queries.json") or {}).get("gate") or {}).get("worse")
     if tf_worse and "tiflash" in status:
         wrong["tiflash"] = f"{len(tf_worse)} statements worse than tiflash-expected.json"
+    # The plan-digest ratchet (plan-digest-expected.json): RED whatever the part's exit status.
+    cur_pm = plan_matches(args.inp)
+    pm_red, pm_incomplete = plan_match_problems(cur_pm, expected, status)
+    for p, why in pm_red.items():
+        if p in status:
+            wrong[p] = f"{wrong[p]}; {why}" if p in wrong else why
     for p, why in wrong.items():
         if p in status:
             status[p] = "fail"
+            print(f"{p}: {why}")
+    for p, why in pm_incomplete.items():
+        if status.get(p) == "ok":
+            status[p] = "incomplete"
             print(f"{p}: {why}")
     # The coverage census: incomplete, a negative control that passed or did not run, unknown
     # names, or no census from a part that ran: the gate itself failed.
@@ -1730,6 +1825,10 @@ def main():
         cur_tf = load(args.inp, "tiflash-queries.json")
         section_tiflash(load(args.inp, "tiflash.json"), cur_tf, load(args.previous, "tiflash-queries.json"),
                         lines, tiflash_lost(args.inp, cur_tf))
+    if any(p in expected for p in PLAN_MATCH_REQUIRED):
+        section_plan_match(cur_pm, plan_matches(args.previous), lines)
+        with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "plan-match.json"), "w") as f:
+            json.dump(plan_match_summary(cur_pm), f, indent=1)
     if "integrationtest" in expected:
         section_integration(load(args.inp, "integrationtest.json"), cur_it, prev_it, lines, accepted)
     if cen_rows or cen_problems:
