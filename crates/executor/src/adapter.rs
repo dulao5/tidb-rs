@@ -1003,7 +1003,11 @@ impl ExecStmt {
             self.summary_stmt(sctx, succ);
         }
         // TiFlash query counters: TiFlash is DEF.MPP.
-        self.update_prev_stmt(sctx);
+        // glue: a statement stopped at a boundary does not become the previous statement
+        // either, so `PrevStmt` stays paired with the `PrevStmtDigest` `summary_stmt` keeps.
+        if !stopped_at_boundary {
+            self.update_prev_stmt(sctx);
+        }
         self.record_last_query_info(sctx, err);
         // a.recordAffectedRows2Metrics(): DML affected rows (write path).
         let internal = sctx.get_session_vars().in_restricted_sql;
@@ -1319,8 +1323,11 @@ impl ExecStmt {
             if prev_sql_digest.is_empty() {
                 return;
             }
-            // glue: blocked-by:D14.2 (SessionVars.PrevStmt is not kept: see update_prev_stmt)
-            prev_sql = String::new();
+            let prev_stmt = sctx.get_session_vars_mut().prev_stmt.as_mut();
+            prev_sql = String::from_utf8_lossy(
+                &tidb_sessionctx::variable::lazy_text::LazyStmtText::string(prev_stmt),
+            )
+            .into_owned();
         }
         sctx.get_session_vars_mut().set_prev_stmt_digest(&digest);
         // Generating plan digest is slow, only generate it once if it's 'Point_Get'.
@@ -1419,13 +1426,31 @@ impl ExecStmt {
     }
 
     /// updatePrevStmt is equivalent to `sessVars.PrevStmt = FormatSQL(a.GetTextToLog(false))`
-    ///
-    /// `SessionVars.PrevStmt` (read by the slow log and `@@tidb_last_query_info`'s neighbours)
-    /// is not in tidb-sessionctx yet (D05.2 kept it with the slow log, D14.2).
-    // go: ExecStmt.updatePrevStmt L2 (boundary stub, blocked-by:D14.2)
+    // go: ExecStmt.updatePrevStmt L2 (no SensitiveStmtNode reaches the new stack)
     fn update_prev_stmt(&self, sctx: &mut dyn SessionContext) {
-        let _ = sctx;
-        // glue: stub, blocked-by:D14.2 (SessionVars.PrevStmt)
+        use tidb_sessionctx::variable::lazy_text::LazyStmtText;
+        let sess_vars = sctx.get_session_vars_mut();
+        let rmode = sess_vars.enable_redact_log.clone();
+        let stmt_ctx = sess_vars.stmt_ctx_arc();
+        let prev_stmt = sess_vars.prev_stmt.get_or_insert_with(|| {
+            let mut s = LazyStmtText::default();
+            s.format = Some(Box::new(|text: Vec<u8>| {
+                format_sql(&String::from_utf8_lossy(&text)).into_bytes()
+            }));
+            s
+        });
+        if rmode == tidb_base::errors::RedactLogEnable {
+            let (sql, _) = stmt_ctx.sql_digest();
+            prev_stmt.set_text(sql.as_bytes());
+        } else {
+            // ast.SensitiveStmtNode (SecureText): none reaches the new stack (the router
+            // sends SELECT, BEGIN, COMMIT and ROLLBACK only).
+            prev_stmt.update(
+                &rmode,
+                stmt_ctx.original_sql.as_bytes(),
+                Some(&sess_vars.state.plan_cache_params.lock()),
+            );
+        }
     }
 }
 

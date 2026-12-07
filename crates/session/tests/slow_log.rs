@@ -626,3 +626,133 @@ fn cursor_fetch_writes_a_record_with_more_results() {
         "{text}"
     );
 }
+
+/// Runs `sql`, a statement without a record set (here `COMMIT`), on the new stack.
+fn run_no_result(s: &mut Session, sql: &str) {
+    let rs = futures::executor::block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert!(rs.is_none(), "{sql}: a record set");
+}
+
+/// The slow log record of a `COMMIT` carries the previous statement of the session
+/// (`Prev_stmt`, `SetSlowLogItems` reading `SessionVars.PrevStmt`, which `updatePrevStmt`
+/// sets after each statement's `LogSlowQuery` and `SummaryStmt`): the record is compared
+/// whole. The `COMMIT` itself becomes the previous statement afterwards.
+#[test]
+fn commit_slow_log_carries_prev_stmt() {
+    let mut s = literal_select_session();
+    let select = "SELECT 'prev stmt marker',\n\t1";
+    let text = with_slow_log_threshold_zero(|| {
+        assert_eq!(run(&mut s, select), 1);
+        run_no_result(&mut s, "COMMIT");
+    });
+    let records = slow_log_records_with(&text, "prev stmt marker");
+    assert_eq!(records.len(), 2, "{text}");
+    // The SELECT's record, then the COMMIT's, whose `Prev_stmt` is the SELECT's text as
+    // `FormatSQL` writes it (new lines and tabs replaced by spaces).
+    assert_eq!(
+        mask_slow_log_record(&records[1]),
+        "# Time: <t>\n\
+         # Txn_start_ts: <t>\n\
+         # User@Host: root[root] @ % [%]\n\
+         # Conn_ID: 1\n\
+         # Query_time: <t>\n\
+         # Compile_time: <t>\n\
+         # Rewrite_time: <t>\n\
+         # Optimize_time: <t>\n\
+         # Wait_TS: <t>\n\
+         # DB: slowlogtest\n\
+         # Is_internal: false\n\
+         # Digest: 9505cacb7c710ed17125fcc6cb3669e8ddca6c8cd8af6a31f6b3cd64604c3098\n\
+         # Prepared: false\n\
+         # Plan_from_cache: false\n\
+         # Plan_from_binding: false\n\
+         # Has_more_results: false\n\
+         # Write_sql_response_total: 0\n\
+         # Result_rows: 0\n\
+         # Blocked_fields: Parse_time,Mem_max,Disk_max,KV_total,PD_total,Backoff_total,use\n\
+         # Succ: true\n\
+         # IsExplicitTxn: false\n\
+         # IsSyncStatsFailed: false\n\
+         # Plan: tidb_decode_plan('JpQwCTBfMQkwCTAJCTAJdGltZTowcywgbG9vcHM6MAlOL0EJTi9BCg==')\n\
+         # Resource_group: default\n\
+         # Storage_from_kv: false\n\
+         # Storage_from_mpp: false\n\
+         # Prev_stmt: SELECT 'prev stmt marker',  1\n\
+         COMMIT;\n"
+    );
+    // The COMMIT is the previous statement of the next one.
+    assert_eq!(
+        tidb_sessionctx::variable::lazy_text::LazyStmtText::string(s.vars_mut().prev_stmt.as_mut()),
+        b"COMMIT"
+    );
+}
+
+/// Rules from the cluster naming a field the new stack does not collect (accepted as in Go,
+/// then every statement they judge stops before it executes) are reported by one WARN line
+/// per value, the last value warned about remembered process-wide: new sessions loading the
+/// same global value as their session rules write one line; the sysvar cache rebuild
+/// applying another value twice writes one more; a new session loading the first value
+/// after that writes it again. Compared whole, the time and the caller masked.
+#[test]
+fn uncollected_cluster_slow_log_rules_are_warned_once() {
+    use tidb_sessionctx::variable::get_sys_var;
+    use tidb_sessionctx::variable::variable::ScopeGlobal;
+    fn set_global_rules_from_cluster(s: &mut Session, raw: &str) {
+        let sv = get_sys_var("tidb_slow_log_rules").unwrap();
+        let val = sv.validate_with_relaxed_validation(s.vars_mut(), raw, ScopeGlobal);
+        sv.set_global_from_hook(s.vars_mut(), &val, false).unwrap();
+    }
+    struct RestoreGlobalRules(Session);
+    impl Drop for RestoreGlobalRules {
+        fn drop(&mut self) {
+            set_global_rules_from_cluster(&mut self.0, "");
+        }
+    }
+    /// A new session loading `raw` as the cluster's global value: its first statement loads
+    /// the global variables and stops before it executes.
+    fn load_session(raw: &'static str) {
+        let mut s = literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue(raw)));
+        let err = blocked_before_execution(&mut s, "SELECT 'warned once marker'");
+        assert_eq!(err.code(), 1235, "{err}");
+    }
+    // Values no other test uses (the warned value is remembered process-wide); the global
+    // rules judge only connection 7, which no test of this binary uses.
+    const SESSION_RULES: &str = "Disk_max:7";
+    const GLOBAL_RULES: &str = "Conn_ID:7,PD_total:0.7";
+    let (main, _) = with_slow_log_threshold_zero_logs(|| {
+        load_session(SESSION_RULES);
+        load_session(SESSION_RULES);
+        let mut restore = RestoreGlobalRules(session());
+        set_global_rules_from_cluster(&mut restore.0, GLOBAL_RULES);
+        set_global_rules_from_cluster(&mut restore.0, GLOBAL_RULES);
+        load_session(SESSION_RULES);
+    });
+    const MESSAGE: &str = "slow log rules name a field tidb-rs does not collect, \
+                           statements they judge stop before execution";
+    let warned: Vec<String> = main
+        .lines()
+        .filter(|l| l.contains(MESSAGE))
+        .map(|l| {
+            // `[<time>] [WARN] [<file>:<line>] ...`: the time and the caller masked.
+            let rest = l.split_once("] [WARN] [").expect(l).1;
+            format!(
+                "[<t>] [WARN] [<caller>] {}",
+                rest.split_once("] ").expect(l).1
+            )
+        })
+        .collect();
+    let disk_max = "[<t>] [WARN] [<caller>] [\"slow log rules name a field tidb-rs does not \
+                    collect, statements they judge stop before execution\"] \
+                    [tidb_slow_log_rules=Disk_max:7] \
+                    [error=\"[blocked-by:D14.2]This version of TiDB doesn't yet support \
+                    'a slow log rule on Disk_max (the statement disk use is not tracked) \
+                    (blocked-by:D14.2)'\"]";
+    let pd_total = "[<t>] [WARN] [<caller>] [\"slow log rules name a field tidb-rs does not \
+                    collect, statements they judge stop before execution\"] \
+                    [tidb_slow_log_rules=Conn_ID:7,PD_total:0.7] \
+                    [error=\"[blocked-by:D14.2]This version of TiDB doesn't yet support \
+                    'a slow log rule on PD_total (the PD wait time is not measured) \
+                    (blocked-by:D14.2)'\"]";
+    assert_eq!(warned, [disk_max, pd_total, disk_max], "{main}");
+}
