@@ -726,3 +726,24 @@ fn match_plan_digest() {
     let rules = parse_session_slow_log_rules("Plan_digest:ABC").unwrap();
     assert!(!r#match(&s.vars, Some(&items), rules.as_ref()));
 }
+
+#[test]
+fn slow_log_ctx_prefers_statement_captured_exec_details() {
+    let s = session();
+    let stmt_details = Arc::new(AtomicExecDetails::default());
+    stmt_details.add(clientgo::ExecDetails {
+        backoff_count: 2,
+        backoff_duration: 3 * MILLISECOND,
+        wait_kv_resp_duration: 7 * MILLISECOND,
+        wait_pd_resp_duration: 5 * MILLISECOND,
+    });
+    let mut stmt = ExecStmt::new("select 1".to_owned(), None, None);
+    stmt.kv_exec_details = Some(Arc::clone(&stmt_details));
+
+    let ctx = slow_log_ctx(&stmt, &s);
+    let snap = ctx.kv_exec_details.expect("captured kv_exec_details");
+    assert_eq!(snap.backoff_count, 2);
+    assert_eq!(snap.backoff_duration, 3 * MILLISECOND);
+    assert_eq!(snap.wait_kv_resp_duration, 7 * MILLISECOND);
+    assert_eq!(snap.wait_pd_resp_duration, 5 * MILLISECOND);
+}

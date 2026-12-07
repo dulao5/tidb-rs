@@ -53,6 +53,7 @@ static MC: LazyLock<Mutex<HashMap<String, Arc<TikvStore>>>> =
 
 /// Async callback fetching PD cluster members (overridden in unit tests for hermetic retry checks).
 type MembersFuture = Pin<Box<dyn Future<Output = Result<Vec<pdpb::Member>, Error>> + Send>>;
+type PdMembersFetcher = Arc<dyn Fn(&[String], Option<&TlsConfig>) -> MembersFuture + Send + Sync>;
 
 /// Runs `fut` inside a `tikv_client::with_exec_details` scope when `target` is `Some`,
 /// flushing accumulated KV/PD/backoff wait timings into `target` on completion or drop
@@ -87,7 +88,6 @@ pub(crate) async fn run_with_exec_details<F: Future>(
     };
     tikv_client::with_exec_details(local, fut).await
 }
-type PdMembersFetcher = Arc<dyn Fn(&[String], Option<&TlsConfig>) -> MembersFuture + Send + Sync>;
 
 /// Option is a function that changes some config of [`TiKVDriver`].
 pub type DriverOption = Box<dyn FnOnce(&mut TiKVDriver) + Send>;
