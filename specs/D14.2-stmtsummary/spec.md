@@ -228,7 +228,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 ### 4.4 已知差异
 
 - `ResourceGroupTagBuilder` 保存 digest 的字节而不是 `*parser.Digest`（`EncodeTagWithKey` 只读字节）；空字节与 Go 的 nil digest 一样不写进 tag（Go 中非 nil 的 digest 一定是 32 字节的 SHA-256，只有 `NewDigest(nil)` 的字节为 nil）。
-- **跨多表 / 多物理分区的单次 `BatchGet` 或 `Scan` 的 tag**（`client-go` `txnsnapshot/snapshot.go:619-621`、`scan.go:261-263`）：Go 的 `client-go` 对每个 region 的 RPC 分别调用 `resourceGroupTagger(req)`，以该 region 的 `req.Keys[0]` / `sreq.StartKey` 决定 `table_id` 和 `label`；`client-rust` 目前在 `TransactionOptions` / `ScanOptions` 上只接受静态 `resource_group_tag: Vec<u8>`，因此 `KVSnapshot::batch_get` 与 `scan_stream_with_context` 按整次调用的首 key（`keys[0]`，或扫描起点 `start` / 反向 `end`）编码一次 tag。对非分区表及单分区上的点查与批量点查（含唯一索引两阶段：第一阶段全索引 key、第二阶段全行 key），所有 key 具有相同的 `(table_id, label)`，发往 TiKV 的字节与 Go 逐字节一致；若单次 `BatchGet` 或 `Scan` 跨多个物理分区 / 不同表且落在不同 region，后续 region 会复用首 key 的 `(table_id, label)`（两个 digest 仍相同）。这是内部可观测标签差异，不影响查询结果。
+- **跨多表 / 多物理分区的单次 `BatchGet` 或 `Scan` 的 tag**（`client-go` `txnsnapshot/snapshot.go:619-621`、`scan.go:261-263`，跟踪于 `dulao5/client-rust#126`）：Go 的 `client-go` 对每个 region 的 RPC 分别调用 `resourceGroupTagger(req)`，以该 region 的 `req.Keys[0]` / `sreq.StartKey` 决定 `table_id` 和 `label`；`client-rust` 目前在 `TransactionOptions` / `ScanOptions` 上只接受静态 `resource_group_tag: Vec<u8>`，因此 `KVSnapshot::batch_get` 与 `scan_stream_with_context` 按整次调用的首 key（`keys[0]`，或扫描起点 `start` / 反向 `end`）编码一次 tag。对非分区表及单分区上的点查与批量点查（含唯一索引两阶段：第一阶段全索引 key、第二阶段全行 key），所有 key 具有相同的 `(table_id, label)`，发往 TiKV 的字节与 Go 逐字节一致；若单次 `BatchGet` 或 `Scan` 跨多个物理分区 / 不同表且落在不同 region，后续 region 会复用首 key 的 `(table_id, label)`（两个 digest 仍相同）。这是内部可观测标签差异，不影响查询结果。
 
 ### 4.5 测试
 

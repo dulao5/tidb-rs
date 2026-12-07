@@ -1013,7 +1013,7 @@ impl KVSnapshot {
             .sample_step(o.sample_step)
             .not_fill_cache(o.not_fill_cache)
             .task_id(o.task_id)
-            .resource_group_tag(rg_tag)
+            .resource_group_tag(rg_tag.clone())
             .resource_group_name(o.resource_group_name)
             .priority(Self::command_priority(o.priority))
             .request_source(Self::wire_request_source(&o.request_source))
@@ -1026,7 +1026,7 @@ impl KVSnapshot {
         // and drop the MutexGuard before running network RPCs.
         let scanner = {
             let mut inner = self.inner.lock().await;
-            self.client_snapshot(&mut inner, first_key)
+            self.client_snapshot_with_tag(&mut inner, rg_tag)
                 .scanner_with_options(range, scan_opts)
         };
 
@@ -1192,24 +1192,60 @@ impl KVSnapshot {
     /// The client-rust snapshot for the current options and resolved resource group tag, built
     /// when there is none, when options changed, or when a dynamic `ResourceGroupTagger` produces
     /// a different tag for `first_key` (e.g., index key followed by row key on one snapshot).
+    /// Clones `SnapshotOptions` only when rebuilding.
     // glue: lazily (re)builds the client-rust snapshot
     fn client_snapshot<'s>(
         &self,
         inner: &'s mut Option<(u64, Vec<u8>, tikv_client::Snapshot)>,
         first_key: &[u8],
     ) -> &'s mut tikv_client::Snapshot {
-        let o = self.opts.lock().clone();
-        let tag = Self::resolve_resource_group_tag(&o, first_key);
+        let (tag, rebuild) = {
+            let o = self.opts.lock();
+            let tag = Self::resolve_resource_group_tag(&o, first_key);
+            let rebuild = if o.version == u64::MAX
+                || inner
+                    .as_ref()
+                    .is_none_or(|(g, applied_tag, _)| *g != o.generation || *applied_tag != tag)
+            {
+                Some(o.clone())
+            } else {
+                None
+            };
+            (tag, rebuild)
+        };
         // A MaxTS read reads the latest committed value every time, and client-go caches no
         // read (`s.mu.cached` is filled only by pessimistic locks). The client-rust snapshot
         // keeps every value it read in its buffer, so a MaxTS snapshot that is read again (the
         // point get executor a prepared statement keeps, `ExecStmt.PointGet`) would return
         // the first value forever: build a new one for every MaxTS read.
-        if o.version == u64::MAX
-            || inner
-                .as_ref()
-                .is_none_or(|(g, applied_tag, _)| *g != o.generation || *applied_tag != tag)
-        {
+        if let Some(o) = rebuild {
+            let snap = self.new_client_snapshot_with_tag(&o, tag.clone());
+            *inner = Some((o.generation, tag, snap));
+        }
+        &mut inner.as_mut().expect("just built").2
+    }
+
+    /// Reuses the cached client-rust snapshot when `(generation, applied_tag)` still matches and
+    /// `version != u64::MAX`, taking a pre-resolved tag to avoid resolving it twice on scans.
+    // glue: lazily (re)builds the client-rust snapshot from a pre-resolved tag
+    fn client_snapshot_with_tag<'s>(
+        &self,
+        inner: &'s mut Option<(u64, Vec<u8>, tikv_client::Snapshot)>,
+        tag: Vec<u8>,
+    ) -> &'s mut tikv_client::Snapshot {
+        let rebuild = {
+            let o = self.opts.lock();
+            if o.version == u64::MAX
+                || inner
+                    .as_ref()
+                    .is_none_or(|(g, applied_tag, _)| *g != o.generation || *applied_tag != tag)
+            {
+                Some(o.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(o) = rebuild {
             let snap = self.new_client_snapshot_with_tag(&o, tag.clone());
             *inner = Some((o.generation, tag, snap));
         }
