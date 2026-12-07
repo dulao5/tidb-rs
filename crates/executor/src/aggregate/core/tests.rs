@@ -645,7 +645,7 @@ fn agg(sctx: &MockSession, name: &str, arg: ExprRef) -> AggFuncDesc {
 }
 
 /// The result of one execution: rows, the error, the warnings, compare-mode disagreements.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Outcome {
     rows: Vec<String>,
     err: Option<String>,
@@ -655,6 +655,12 @@ struct Outcome {
 /// Runs `case` under `kernel` (with FIRST_ROW of the keys when single-threaded: its value
 /// is then deterministic).
 async fn run_case(case: &Case, kernel: HashAggKernel, seed: u64) -> Outcome {
+    run_case_counted(case, kernel, seed).await.0
+}
+
+/// [`run_case`], also returning how many non-empty chunks `Next` returned (the `loops` of
+/// EXPLAIN ANALYZE, less the final empty call).
+async fn run_case_counted(case: &Case, kernel: HashAggKernel, seed: u64) -> (Outcome, usize) {
     let _g = KernelGuard::set(kernel);
     super::kernel::set_test_seed(Some(seed));
     let sctx = session(case.partial, case.final_, case.chunk as i64);
@@ -706,6 +712,7 @@ async fn run_case(case: &Case, kernel: HashAggKernel, seed: u64) -> Outcome {
     let ectx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
     let mut rows = Vec::new();
     let mut err = None;
+    let mut chunks = 0;
     e.open(&ectx).await.unwrap();
     assert_eq!(e.kernel.kind(), kernel);
     let mut chk = exec::new_first_chunk(&e);
@@ -717,6 +724,7 @@ async fn run_case(case: &Case, kernel: HashAggKernel, seed: u64) -> Outcome {
         if chk.num_rows() == 0 {
             break;
         }
+        chunks += 1;
         for i in 0..chk.num_rows() {
             let row = chk.get_row(i);
             let cells: Vec<String> = out
@@ -753,11 +761,14 @@ async fn run_case(case: &Case, kernel: HashAggKernel, seed: u64) -> Outcome {
         .iter()
         .map(|w| format!("{} {}", w.level, w.err))
         .collect();
-    Outcome {
-        rows,
-        err,
-        warnings,
-    }
+    (
+        Outcome {
+            rows,
+            err,
+            warnings,
+        },
+        chunks,
+    )
 }
 
 /// C2: random cases run with L1 and the flat kernel give the same rows (single-threaded: in
@@ -1125,4 +1136,34 @@ async fn each_kernel_switches_the_kernel() {
     })
     .await;
     assert_eq!(*seen.lock().unwrap(), KERNELS.to_vec());
+}
+
+/// Ruling R61 (EXPLAIN ANALYZE `loops` of a parallel hash aggregation, spec D12.12 §6 item 8):
+/// each final worker hands its groups to the parent in its own chunk, so the number of
+/// non-empty chunks (and `loops`) is the number of final workers that got a group. Go and
+/// the faithful kernel route a key with `murmur3 % n`: the same count on every run. The flat
+/// kernel (N6) routes with the statement's random hash seed: 2 groups over 5 final workers
+/// land on 1 or 2 workers depending on the seed. The rows are the same either way.
+#[tokio::test]
+async fn parallel_chunk_count_follows_the_seeded_partition() {
+    tidb_types::collate::set_new_collation_enabled_for_test(true);
+    let rows: Vec<Option<u64>> = (0..40).map(|i| Some(i % 2)).collect();
+    let case = rows_case(Kind::Int, &rows, 2, 5, 32);
+    let (faithful, go_chunks) = run_case_counted(&case, HashAggKernel::Faithful, 1).await;
+    assert_eq!(faithful.rows.len(), 2);
+    for seed in [2, 3, 99] {
+        let (o, n) = run_case_counted(&case, HashAggKernel::Faithful, seed).await;
+        assert_eq!(
+            (o, n),
+            (faithful.clone(), go_chunks),
+            "faithful, seed {seed}"
+        );
+    }
+    let mut counts = std::collections::BTreeSet::new();
+    for seed in 0..64u64 {
+        let (o, n) = run_case_counted(&case, HashAggKernel::Flat, seed).await;
+        assert_eq!(o, faithful, "flat, seed {seed}");
+        counts.insert(n);
+    }
+    assert_eq!(counts, [1, 2].into(), "flat chunk counts over 64 seeds");
 }
