@@ -1308,6 +1308,9 @@ impl ExecStmt {
         StmtSummaryByDigestMap.add_statement(&stmt_exec_info);
         let SummaryLazyInfo { sctx, writes, .. } = lazy;
         drop(stmt_ctx_arc);
+        // The encoded plan is written back to the statement context only here, after the
+        // summary has been added: the slow log writer must not rely on the encoded-plan
+        // cache being filled by the summary before it runs.
         writes
             .into_inner()
             .apply(sctx.into_inner().get_session_vars_mut().stmt_ctx_mut());
