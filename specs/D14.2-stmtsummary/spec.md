@@ -1,6 +1,6 @@
 # D14.2 slow log、statements summary、Top SQL：spec
 
-状态：本块尚未整体开工。本文件目前有第一部分"plan digest"（#854，ROADMAP §7.2 第一层，负责人 2026-12-07 决定提前移植）、每周计划一致率门禁的设计（§2）和第二部分"statements summary 的最小移植"（#863，§3）；slow log / statements summary 的字段比较（#855）开工时再补其余各节。
+状态：本块尚未整体开工。本文件目前有第一部分"plan digest"（#854，ROADMAP §7.2 第一层，负责人 2026-12-07 决定提前移植）、每周计划一致率门禁的设计（§2）和第二部分"statements summary 的最小移植"（#863，§3）；slow log 的写出与 slow log / statements summary 的逐字段比较（#855）的设计和切分在 §5（§4 是接上等 SQL digest 的边界，#864）；Top SQL 开工时再补其余各节。
 
 ## 1. 第一部分：plan digest
 
@@ -238,3 +238,222 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 - `GetResourceGroupTagger` 原计划随 Top SQL 做（tasks.md P1-1b）。Go 中它不受 Top SQL 开关控制，只缺 digest，所以在本部分照 Go 接上；它改变发往 TiKV 的请求字节，但方向是与 Go 一致（D07.3 的临时缺口 #416 第 1、2 条）。#416 第 3 条（govec `request_builder` 记录改为全字节比较）不在本部分：现有 Go 记录的 builder 不带 digest，要在 tracker 生成器中加带 digest 的记录。
 - 桩棘轮只降：去掉 `plan_replayer_task_key` 和 `getLazyStmtText` 两处 `D02.1` 边界、`GeneratePlanCacheStmtWithAST` 一处 `D02.2` 桩注释；`GetTextToLog` 的边界从"redact ON"缩小到"redact ON 且 keepHint"，块号改为 `NormalizeKeepHint` 所属的 D02.2。
+
+## 5. 第四部分：slow log 与可观测输出的逐字段比较（#855，设计）
+
+本节只是设计和切分，代码按 §5.5 的各部分分别提交。编号接在 §4（#864 接上等 SQL digest 的边界）之后。
+
+### 5.1 目标
+
+新栈执行完的语句按 Go v8.5.8 的规则写 slow log，格式逐行与 Go 相同；`Plan`、`Plan_digest`、`Binary_plan` 三个字段与 Go 一致；statements summary 的 `PLAN`、`BINARY_PLAN` 列解除边界（§3.4）。然后在每周测试中把两边设成 `tidb_slow_log_threshold=0`（`long_query_time` 在 TiDB 中是 noop 变量），跑同一负载，逐条、逐字段比较 slow log 和 statements summary，得到字段一致率，不一致的项列在只减不增的期望文件中（与 §2 的计划一致率门禁同一套做法）。
+
+### 5.2 Go 的行为（v8.5.8，逐项核对源码）
+
+**写入的时机和条件**（`pkg/executor/adapter.go`）：
+
+- 调用处只有两个：`ExecStmt.FinishExecuteStmt`（`adapter.go:1566`，在 `SummaryStmt` 之前、`updatePrevStmt` 之前调用 `LogSlowQuery`，`adapter.go:1597-1598`）和 `recordSet.OnFetchReturned`（`adapter.go:235-237`，游标取数时，`hasMoreResults=true`）。
+- `ExecStmt.LogSlowQuery`（`adapter.go:1769-1868`）：
+  1. 先写 `StmtCtx.ExecSuccess`、`ExecRetryCount`（`adapter.go:1777-1778`）。
+  2. 语句带 `WRITE_SLOW_LOG` hint（`StmtCtx.WriteSlowLog`，`pkg/util/hint/hint.go:133`、`343`）时直接写，不看开关和阈值。否则：`tidb_enable_slow_log` 关闭且日志级别不是 debug、Go 运行时 trace 未开启时返回（`adapter.go:1779-1784`）；当前会话的有效规则字段（`tidb_slow_log_rules`，会话级、按连接号、全局三层合并）非空时**只按规则**判断（`ShouldWriteSlowLog`），否则按阈值判断 `GetTotalCostDuration() >= tidb_slow_log_threshold`（`adapter.go:1785-1797`）。阈值为 0 时每条语句都写，包括内部 SQL（`Is_internal: true`）。
+  3. 限流：`GlobalSlowLogRateLimiter.Allow()` 不通过时，用每分钟最多一条的采样日志写 `"slow log skipped due to rate limiting"`（字段 `tidb_slow_log_max_per_sec`）后返回（`adapter.go:1800-1803`，`adapter_slow_log.go:46`）。限流对带 hint 的语句同样生效。
+  4. `SetSlowLogItems` 填齐各项（`adapter_slow_log.go:190-277`），`SessionVars.SlowLogFormat` 生成文本（`pkg/sessionctx/variable/slow_log.go:316-537`），`logutil.SlowQueryLogger.Warn` 写出（`adapter.go:1817-1818`）。
+  5. 只有真正命中（不是 debug 级别强制写）时才记指标（`TotalQueryProcHistogram*`、`TotalCopProcHistogram*`、`TotalCopWaitHistogram*`、`CopMVCCRatioHistogramGeneral`）并调用 `Domain.LogSlowQuery`（内存中的 top-N，供 `ADMIN SHOW SLOW`，`adapter.go:1823-1867`，`pkg/domain/domain.go:864`、`topn_slow_query.go`）。
+- 规则：`PrepareSlowLogItemsForRules` / `Match` / `ShouldWriteSlowLog` / `CompleteSlowLogItemsForRules`（`adapter_slow_log.go:91-187`），字段访问器表 `SlowLogRuleFieldAccessors`（`slow_log.go:665-915`，`Plan_digest` 的访问器在 `adapter_slow_log.go:33-44` 的 `init` 中注册）。规则中条件之间是"与"，规则之间是"或"。
+
+**文件与格式**：
+
+- `SlowQueryLogger` 是单独的 zap logger（`pkg/util/logutil/log.go:122`、`152`）：复制主日志的配置，级别固定为默认级别，`log.slow-query-file`（配置默认 `tidb-slow.log`，`pkg/config/config.go:943`）非空时写到这个文件，为空时与主日志同一文件（`pkg/util/logutil/slow_query_logger.go:47-59`）；编码器只写两行：`# Time: <RFC3339Nano 本地时区>` 和消息本身（`slow_query_logger.go:63-68`，`log.go:113`）。
+- `SlowLogFormat` 的输出顺序（`slow_log.go:316-537`；`writeSlowLogItem` 写成 `# <名字>: <值>\n`，`slow_log.go:540-542`）见 §5.3 的表。数字一律用 `strconv.FormatFloat(秒, 'f', -1, 64)`；文本最后是 `FormatSQL(GetTextToLog(true))`，不以 `;` 结尾时补 `;`（`slow_log.go:531-534`）。`CurrentDBChanged` 时在 SQL 之前写 `use <db>;` 并清掉标志（`slow_log.go:526-529`；标志只由 `USE` 设置，`pkg/executor/simple.go:604`）。
+- 执行明细行是 `execdetails.ExecDetails.String()`（`pkg/util/execdetails/execdetails.go:200-313`），为空时不写这一行（`slow_log.go:364-368`）。
+
+**计划字段**：
+
+- `Plan`：`tidb_record_plan_in_slow_log`（默认 1）关闭时为空；否则 `getEncodedPlan(stmtCtx, false)`，外面包上 `tidb_decode_plan('...')`（`adapter.go:1939-1949`，`slow_log.go:109`、`113`）。`getEncodedPlan`（`adapter.go:1964-1993`）用 `getFlatPlan` 和 `plannercore.EncodeFlatPlan`（`pkg/planner/core/encode.go:32-96`，`encodeFlatPlanTree` 在 `encode.go:98-139`），结果缓存在语句上下文（`SetEncodedPlan`）。每个算子一行 `plancodec.EncodePlanNode`（`pkg/util/plancodec/codec.go:345-373`）：深度、`<类型 ID>_<plan id><label>`、任务类型（`EncodeTaskType`，`codec.go:399-404`，与归一化用的不同，TiKV 也写 store 类型）、估计行数（整数不带小数，否则两位）、`ExplainInfo`（制表符和换行转义），有运行时信息时再加 actRows、执行信息、内存、磁盘（`getRuntimeInfoStr`，`pkg/planner/core/common_plans.go:1085-1114`）。整段用 snappy 压缩后 base64（`plancodec.Compress`，`codec.go:432-435`，`github.com/golang/snappy v1.0.0`）。`InExecute`（EXPLAIN FOR 中的 EXECUTE）时为空。
+- `Plan_digest`：`GetPlanDigest`（`adapter.go:1952-1962`，§1 已移植）。
+- `Binary_plan`：全局变量 `tidb_generate_binary_plan`（默认 ON，`sysvar.go:2814`）打开时 `getBinaryPlan`（`adapter.go:1926-1937`）→ `BinaryPlanStrFromFlatPlan`（`common_plans.go:1238-1249`，`binaryDataFromFlatPlan` / `binaryOpTreeFromFlatOps` / `binaryOpFromFlatOp` 在 `common_plans.go:1251-1378`）：`tipb.ExplainData` 序列化后同样 snappy + base64，包上 `tidb_decode_binary_plan('...')`（`adapter_slow_log.go:226-232`）。其中有代价（`getPlanCost`）和运行时信息。
+- statements summary 的 `PLAN`、`PLAN_HINT`、`BINARY_PLAN` 来自同一套函数：`ExecStmt.GetEncodedPlan`（`adapter.go:2131`，`genHint = !InRestrictedSQL`，要 `GenHintsFromFlatPlan`，`pkg/planner/core/hint_utils.go:29`）和 `ExecStmt.GetBinaryPlan`（`adapter.go:2147`）。
+
+**相关变量和配置**：
+
+| 名字 | 作用域 / 默认 | Go 位置 | 作用 |
+|---|---|---|---|
+| `tidb_slow_log_threshold` | INSTANCE，300（ms） | `sysvar.go:472`，`logutil/log.go:44` | 阈值，写到 `config.Instance.SlowThreshold` |
+| `tidb_enable_slow_log` | INSTANCE，ON | `sysvar.go:485` | 开关 |
+| `tidb_record_plan_in_slow_log` | INSTANCE，ON | `sysvar.go:478` | 是否写 `Plan` |
+| `tidb_generate_binary_plan` | GLOBAL，ON | `sysvar.go:2814`，`session.go:3375` | 是否写 `Binary_plan`（也管 summary 的 `BINARY_PLAN`） |
+| `tidb_query_log_max_len` | GLOBAL，4096 | `sysvar.go:1333` | `FormatSQL` 截断长度（`adapter.go:1484-1502`） |
+| `tidb_redact_log` | GLOBAL/SESSION，OFF | `sysvar.go:2571` | ON 时文本是 `NormalizeKeepHint`（`adapter.go:2164-2180`，`pkg/parser/digester.go:117`） |
+| `tidb_slow_log_rules` | GLOBAL/SESSION，空 | `sysvar.go:3676-3702` | 规则（解析已移植，见 §5.3） |
+| `tidb_slow_log_max_per_sec` | GLOBAL，0（不限） | `sysvar.go:3704-3727`，`tidb_vars.go:1732` | 限流 |
+| `tidb_slow_query_file` | SESSION | `sysvar.go:318`，`session.go:1206`、`2270` | 只给 `information_schema.slow_query` 读文件用，不影响写 |
+| `log.slow-query-file` | 配置，`tidb-slow.log` | `config.go:492`、`943` | 写到哪个文件 |
+| `tidb_slow_txn_log_threshold` | SESSION，0 | `sysvar.go:466`，`pkg/session/txnmanager.go:183` | 不属于 slow log：慢事务写主日志 `"slow transaction"`，已在 `tidb-session::txnmanager` 移植 |
+
+**不在本节范围**（只做清点）：`information_schema.slow_query` / `cluster_slow_query` 的读取（`pkg/executor/slow_query.go`，1286 行，属于 D12.13 内存表读取）；`ADMIN SHOW SLOW` 与 `Domain` 的 top-N（`show_slow_queries.go`、`topn_slow_query.go`，读取端属于 D12.12）；慢事务日志（D07.3，已有）。比较工具直接读两边的日志文件，不需要 `slow_query` 表。
+
+### 5.3 字段清单：Go 的来源与新栈现状
+
+按 `SlowLogFormat` 的输出顺序。"现状"一列：**有** = 输入已移植并在新栈上填写；**无关** = Go 的条件在新栈执行的语句上不会成立；**本块** = 本块要做（§5.5）；**边界** = 等其他块，写法见 §5.4。
+
+| # | 字段 | Go（`slow_log.go` 行，输入来源） | 新栈现状 |
+|---|---|---|---|
+| 1 | `Time` | `slow_query_logger.go:65` | 本块：`tidb-log` 只预留了 sink（`crates/log/src/logger.rs:70-77`、`383-386`），没有 slow log 编码器 |
+| 2 | `Txn_start_ts` | 319；`txnTS`，为 0 时取 `TxnCtx.StaleReadTs`（`adapter_slow_log.go:239-242`） | 有（`finish_execute_stmt` 的 `txn_ts`，`stale_read_ts`） |
+| 3–4 | `Keyspace_name`、`Keyspace_ID` | 320-323，只在设置了 keyspace 时 | 无关（新栈不支持 keyspace，未核对） |
+| 5 | `User@Host` | 325-331；`User`、`ConnectionInfo.ClientIP` | 有 |
+| 6 | `Conn_ID` | 332-334 | 有 |
+| 7 | `Session_alias` | 335-337 | 有 |
+| 8–9 | `Exec_retry_time`、`Exec_retry_count` | 338-348，次数 > 0 时 | 有（`ExecStmt.retry_count`；只读语句不重试） |
+| 10 | `Query_time` | 349；`GetTotalCostDuration`（`session.go:2014`） | 有，但不含解析时间（§3.5 第一条） |
+| 11 | `Parse_time` | 350；`DurationParse` | 边界 D05.3：新栈不计时解析（只在 `adapter.rs:1005` 清零） |
+| 12 | `Compile_time` | 351 | 有（`crates/session/src/session.rs:3137`） |
+| 13 | `Rewrite_time` | 353-354；`RewritePhaseInfo.DurationRewrite` | 有（`crates/planner/src/optimize.rs:547` 等） |
+| 14–15 | `Preproc_subqueries`、`Preproc_subqueries_time` | 355-358，> 0 时；由 `EvalSubqueryFirstRow` 累加（`pkg/executor/select.go:605-606`） | 无关：优化时求值的非关联子查询没有移植，这类语句不在新栈上执行 |
+| 16 | `Optimize_time` | 361 | 有（`optimize.rs:634`） |
+| 17 | `Wait_TS` | 362 | 有（`crates/session/src/txn.rs:428`） |
+| 18 | 执行明细行（`Cop_time`、`Process_time`、`Wait_time`、`Backoff_time`、`Request_count`、`Process_keys`、`Total_keys`、`Get_snapshot_time`、`Rocksdb_*`；提交相关的项只在写事务出现） | 364-368；`StmtCtx.GetExecDetails()` | 有：`ExecDetails.String` 已移植（`crates/execdetails/src/execdetails.rs`），coprocessor 读取合并明细（`crates/store/src/distsql/select_result.rs:676`、`1010`）；point get / batch point get 的明细未核对 |
+| 19 | `DB` | 370-372 | 有 |
+| 20 | `Index_names` | 373-375；去重在 `adapter_slow_log.go:198-217` | 有（`append_index_name`，`crates/executor/src/builder.rs:1913` 等） |
+| 21 | `Is_internal` | 377 | 有 |
+| 22 | `Digest` | 378-380；`StmtCtx.SQLDigest()` | 有（§1） |
+| 23 | `Stats` | 381-399；`UsedStatsInfo`，`WriteToSlowLog` | 有（`UsedStatsInfoForTable.WriteToSlowLog` 已移植；规划器记录用到的统计信息，`crates/planner/src/cardinality/trace.rs:72`），逐表的内容未与 Go 核对 |
+| 24 | `Num_cop_tasks` | 401 | 有（`SyncExecDetails.CopTasksDetails`） |
+| 25–27 | `Cop_proc_*`、`Cop_wait_*`、`Cop_backoff_<类型>_*` | 402-446 | 有；backoff 的类型名来自 client-rust 适配层，是否与 client-go 的名字相同未核对 |
+| 28 | `Mem_max` | 449-451，> 0 时；`MemTracker.MaxConsumed()` | 边界 D15.1（与 §3.4 的 `MAX_MEM` 相同） |
+| 29 | `Disk_max` | 452-454，> 0 时 | 边界 D15.1 |
+| 30 | `Prepared` | 456；`a.isPreparedStmt` | 有 |
+| 31 | `Plan_from_cache` | 457 | 有（实例级计划缓存的差异见 §5.7） |
+| 32 | `Plan_from_binding` | 458 | 有 |
+| 33 | `Has_more_results` | 459 | 有 |
+| 34–36 | `KV_total`、`PD_total`、`Backoff_total` | 281-291，**总是写**；上下文里 client-go 的 `util.ExecDetails`（`pkg/server/conn.go:2113`、`conn_stmt.go:237` 放入） | 边界 D07.2：client-rust 适配层不产生这些等待时间（与 §3.4 的 `AVG_KV_TIME` 等同一缺口） |
+| 37 | `Write_sql_response_total` | 461，**总是写**；上下文里的 `StmtExecDetails`（`conn.go:2112`） | 本块：服务器已在 `crates/server/src/conn.rs:2490-2505` 累计，只差传给 `ExecStmt` |
+| 38 | `Result_rows` | 462；`GetResultRowsCount`（`adapter.go:1898`） | 有 |
+| 39 | `Warnings` | 463-472；JSON，`SetEscapeHTML(false)` | 有（`collect_warnings_for_slow_log`，`crates/sessionctx/src/variable/slow_log.rs:44`）；JSON 编码本块做 |
+| 40 | `Succ` | 473 | 有 |
+| 41 | `IsExplicitTxn` | 474 | 有 |
+| 42 | `IsSyncStatsFailed` | 475 | 有 |
+| 43 | `IsWriteCacheTable` | 476-478，`WaitLockLeaseTime > 0` 时 | 无关（写缓存表） |
+| 44 | `Plan` | 479-481 | 本块：`EncodeFlatPlan`、`EncodePlanNode`、`EncodeTaskType`、`Compress` 都没有移植（`tidb-observe::plancodec` 只有归一化部分）；语句上下文已有 `encoded_plan` 槽位（`crates/sessionctx/src/stmtctx.rs:1450-1460`） |
+| 45 | `Plan_digest` | 482-484 | 有（§1） |
+| 46 | `Binary_plan` | 485-487 | 本块：`BinaryPlanStrFromFlatPlan` 等没有移植；槽位已有（`stmtctx.rs:1333-1342`） |
+| 47 | `Resource_group` | 489-491 | 有（`StmtCtx.resource_group_name`） |
+| 48–50 | `Request_unit_read`、`Request_unit_write`、`Time_queued_by_rc` | 492-502，> 0 时 | 边界 N10（资源管控） |
+| 51–52 | `Tidb_cpu_time`、`Tikv_cpu_time` | 503-508，> 0 时；`SQLCPUUsages` | 边界 D14.2（Top SQL，本块后续部分；与 §3.4 相同） |
+| 53–54 | `Storage_from_kv`、`Storage_from_mpp` | 509-510 | 有（执行器构建时设置） |
+| 55 | `Session_connect_attrs` | 511-521；JSON | 有（`ConnectionInfo.attributes`）；JSON 编码本块做 |
+| 56 | `Prev_stmt` | 522-524，只在 `COMMIT` 且有 `PrevStmt` 时 | 本块：`updatePrevStmt` 是桩（`crates/executor/src/adapter.rs:1147`，`blocked-by:D14.2`） |
+| 57 | `use <db>;` | 526-529 | 边界 D12.12：`USE` 不在新栈上执行，`current_db_changed` 没有地方置位 |
+| 58 | SQL 文本 | 531-534；`FormatSQL(GetTextToLog(true))` | 有（`format_sql`、`get_text_to_log`）；`tidb_redact_log=ON` 时边界 D02.2（`NormalizeKeepHint`，§4.3） |
+
+合计 58 项：有 36，无关 5，本块要做 5（`Time`、`Write_sql_response_total`、`Plan`、`Binary_plan`、`Prev_stmt`），边界 12（D05.3 一项、D15.1 两项、D07.2 三项、N10 三项、Top SQL 两项、D12.12 一项）；另有 `tidb_redact_log=ON` 时的 SQL 文本（D02.2）。
+
+已有的周边代码：`CollectWarningsForSlowLog`、规则的匹配辅助函数（`crates/sessionctx/src/variable/slow_log.rs`）、规则的解析与 `tidb_slow_log_rules` 的读写（`slow_log_rules.rs`、`session_hooks_state.rs:715-760`）、上面各变量的钩子（`session_hooks_ext.rs:180-215` 等）、限流的参数（`hook_state.rs` 的 `GlobalSlowLogRateLimit` / `Burst`，没有限流器本身）、`FormatSQL`（`adapter.rs:1494`）。调用处：`recordSet.OnFetchReturned` 是空桩（`adapter.rs:204-209`），`finish_execute_stmt` 中只有注释（`adapter.rs:978-979`）。
+
+### 5.4 未采集的字段怎么写
+
+`LogSlowQuery` 在语句执行完之后才运行，不能返回 `blocked` 让路由器回退，也不能让已经成功的语句失败。Go 的字段分两种：
+
+- 总是写的（`Parse_time`、`KV_total`、`PD_total`、`Backoff_total`）：写 0 就是静默的默认值（CLAUDE.md 规则 3）。
+- 大于 0 才写的（`Mem_max`、`Disk_max`、RU 三项、CPU 两项）和 `use <db>;`：不写与 Go 的"值为 0"无法区分，同样是静默的。
+
+负责人已定（2026-12-07，§5.9 第 1 条选 A）：这些字段**不写**，在 `Succ` 之前（Go 的格式里没有的位置）加一行 `# Blocked_fields: Parse_time,KV_total,...`，列出本条记录中因边界没有写的字段名（只列这条记录 Go 会写或可能写的项）；列表为空时不写这一行。剩下哪些字段由跟踪 issue #878 逐项勾选，全部勾完才关闭。SL-1 加测试 `slow_query_reader_ignores_blocked_fields_line`：Go 的 `slow_query` 表读取器读含这一行的文件时不报错、不产生 warning。理由：
+
+- Go 自己的 `slow_query` 读取器遇到不认识的字段名直接跳过（`pkg/executor/slow_query.go:750-765`，`factory == nil` 时返回 `true`），文件仍能被 Go 的 `information_schema.slow_query` 和按 Go 格式解析的工具读取；
+- 写 `# KV_total: blocked` 之类的值会让 Go 的读取器对每条记录报 "Parse slow log ... failed" 警告（`slow_query.go:766-770`，记录本身保留）；
+- 每个边界块完成时从这一行中去掉对应的名字，最后整行消失，与 Go 一致；
+- 比较工具（§5.6）把这一行中的字段计为 `blocked`，与真正的不一致分开统计。
+
+`tidb_slow_log_rules` 中引用了未采集字段的规则：宪章第五条（不支持的取值报明确的错误），`SET` 时返回 `blocked`（错误 1235），不接受后按 0 匹配。
+
+### 5.5 切分（按依赖顺序）
+
+每部分一个 tracker PR + 一个 tidb-rs PR。测试名按含义命名，不含项目编号。
+
+| 部分 | 内容（Go 函数） | 依赖 | 完成条件与测试 |
+|---|---|---|---|
+| PE-1 计划编码 | `golang/snappy` v1.0.0 的 `Encode`（`encode.go`、`encode_other.go`，`go-dep` L1）；`plancodec.EncodePlanNode`、`escapeString`、`encodeID`、`EncodeTaskType`、`Compress`；`plannercore.EncodeFlatPlan`、`encodeFlatPlanTree`；`ExecStmt` 的 `getEncodedPlan`（`genHint=false` 分支）、`getPlanTree`、`GetEncodedPlan` | §1（已完成） | govec `explain` 领域新增 `plan_encode` 记录（EXPLAIN 记录用到的 SELECT，未执行、无运行时信息时的整串编码）与 `snappy` 记录（含 golang/snappy 的 golden 输入）；`plan_encode_matches_go_records`、`snappy_encode_matches_go_golden`；statements summary 的 `PLAN` 列解除边界（§3.4），`plan_column_is_read_back_from_statements_summary`（整值比较） |
+| PE-2 二进制计划 | `BinaryPlanStrFromFlatPlan`、`binaryDataFromFlatPlan`、`binaryOpTreeFromFlatOps`、`binaryOpFromFlatOp`；`getBinaryPlan`、`ExecStmt.GetBinaryPlan` | PE-1 | govec 记录 `binary_plan`（`tipb.ExplainData` 序列化字节）；`binary_plan_matches_go_records`；summary 的 `BINARY_PLAN` 解除边界 |
+| WK-1 summary 的计划比较 | 比较工具的 statements summary 部分（§5.6 第 5 条），接进每周测试的 `tpch`、`tpcc`、`ab` | PE-1（`BINARY_PLAN` 待 PE-2） | `tools/weekly/test_report.py` 新增用例；本地对一次 TPC-H SF1 跑出期望文件 |
+| SL-1 slow log 写出 | `slowLogEncoder`、`newSlowQueryLogger` / `newSlowQueryLogConfig`；`SlowLogFormat`、`writeSlowLogItem`、`kvExecDetailFormat`、`SlowQueryLogItems`；`SetSlowLogItems`、`CompleteSlowLogItemsForRules`、`SlowLogRuleFieldAccessors` 的 `Setter`；`LogSlowQuery` 的阈值路径（含 hint、开关、指标）；`recordSet.OnFetchReturned`；`StmtExecDetails` 传给 `ExecStmt`；§5.4 的 `Blocked_fields` | PE-1、PE-2 | `slow_log_format_matches_go_text`（Go `slow_log_test.go` 的用例，整段文本比较）；会话级 `slow_log_entry_is_written_with_threshold_zero`（新栈执行一条 SELECT，读 sink，整条记录比较，时间类字段替换后比较）；`uncollected_fields_are_listed_not_written`；`blocked_statement_is_not_slow_logged`；生产调用路径：`finish_execute_stmt`（`--new-stack fallback|strict`） |
+| WK-2 slow log 比较 | 比较工具的 slow log 部分（§5.6），`tools/weekly/slowlog-expected.json` | SL-1 | 同 WK-1；本地跑出期望文件 |
+| SL-2 规则与限流 | `PrepareSlowLogItemsForRules`、`updateAllRuleFields`、`mergeConditionFields`、`Match`、`ShouldWriteSlowLog`、各访问器的 `Match`；`golang.org/x/time/rate` 的 `Limiter.Allow`（`go-dep`）、采样日志 `SampleLoggerFactory`；§5.4 的 `SET` 检查 | SL-1 | Go `adapter_test.go`、`session_test.go` 中规则的用例；`slow_log_rule_on_uncollected_field_is_rejected`；`rate_limited_slow_log_writes_one_sample_message` |
+| SL-3 前一条语句 | `ExecStmt.updatePrevStmt`、`SessionVars.PrevStmt`；`Prev_stmt` 字段与 summary 的 `PREV_SAMPLE_TEXT`（§3.5 第四条） | SL-1 | `commit_slow_log_carries_prev_stmt`；只在 `COMMIT` 走新栈后才可观察，之前写明 |
+| 以后 | `PLAN_HINT`（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）；`Domain.LogSlowQuery` 与 top-N（随 `ADMIN SHOW SLOW`，D12.12）；`slow_query` 表（D12.13） | — | 不在 #855 |
+
+边界项随各自的块解除：`Parse_time`（D05.3）、`Mem_max` / `Disk_max`（D15.1）、`KV_total` 等（D07.2）、RU（N10）、CPU（Top SQL）、`use <db>;`（D12.12）、redact ON 的文本（D02.2）。每个块完成时：从 `Blocked_fields` 中去掉、在比较工具的期望文件中消失（改善会被报告）。
+
+`Domain.LogSlowQuery` 的调用处在 SL-1 写成 `// glue: stub of Domain.LogSlowQuery, blocked-by:D12.12`：唯一的读取者 `ADMIN SHOW SLOW` 不在新栈上，存下来也看不到。
+
+### 5.6 比较方法（#855 的指标）
+
+1. **设置**：每周测试中同一份数据上 Go 与 `--new-stack=strict` 的 tidb-rs 并排（与 §2.3 相同的 `tpch`、`tpcc`、`ab` 部分）。部分开始时在**两个服务器上分别**执行 `SET GLOBAL tidb_slow_log_threshold = 0`（INSTANCE 作用域，只影响所连的那一台），并读回确认；读不回 0 算未完成（INCOMPLETE）。这个变量是实例级、不持久化的：tidb-rs 每次重启后（每个部分各自启动服务器）都要重新设置。tidb-rs 的 slow log 路径由启动参数给出，Go 的从 `SELECT @@tidb_slow_query_file` 读（默认等于配置 `log.slow-query-file`，`session.go:2270`）。
+2. **每个工作负载的范围**：与 `plan_match.py` 的 `snapshot` 相同的位置记下两个文件当前的字节长度，工作负载结束后只读新增的部分（不截断文件）。只保留 `Is_internal: false`、`Digest` 在 `tools/ab` 发给两边的 SQL digest 集合中的记录（`plan_match.py` 的 `sent_digests`；`tpch` 部分按 `DB: tpch`）。
+3. **配对**：按（`Digest`、SQL 文本、`Prepared`）分组，组内按文件中的先后顺序第 k 条配第 k 条。组内条数不同时，多出来的 Go 记录是 `missing`（没在新栈上执行完），多出来的 tidb-rs 记录是 `rs_only`。这种配对依赖两个前提：参数写在 SQL 文本里（预处理语句的文本含参数，`Prepared` 区分），以及 `ab` 在两边按同一顺序**串行**发送语句；并发发送的工作负载组内顺序不保证，只按组统计。
+4. **逐字段比较**：每条记录拆成（字段名、值）；执行明细行、`Cop_*` 行按其中的 `名字: 值` 再拆。
+   - **不比较**（每次运行都会变）：`Time`、`Txn_start_ts`、`Conn_ID`、`Query_time`、`Parse_time`、`Compile_time`、`Rewrite_time`、`Preproc_subqueries_time`、`Optimize_time`、`Wait_TS`、`Exec_retry_time`、执行明细中的 `Cop_time`、`Process_time`、`Wait_time`、`Backoff_time`、`LockKeys_time`、`Get_snapshot_time` 和全部 `Rocksdb_*`、`Cop_proc_*`、`Cop_wait_*`、`Cop_backoff_*`、`Mem_max`、`Disk_max`、`KV_total`、`PD_total`、`Backoff_total`、`Write_sql_response_total`、`Request_unit_read`、`Request_unit_write`、`Time_queued_by_rc`、`Tidb_cpu_time`、`Tikv_cpu_time`。
+   - **整值比较**：其余全部字段（`User@Host`、`Session_alias`、`Exec_retry_count`、`Preproc_subqueries`、`Request_count`、`Process_keys`、`Total_keys`、`DB`、`Index_names`、`Is_internal`、`Digest`、`Stats`、`Num_cop_tasks`、`Prepared`、`Plan_from_cache`、`Plan_from_binding`、`Has_more_results`、`Result_rows`、`Warnings`、`Succ`、`IsExplicitTxn`、`IsSyncStatsFailed`、`IsWriteCacheTable`、`Plan_digest`、`Resource_group`、`Storage_from_kv`、`Storage_from_mpp`、`Session_connect_attrs`、`Prev_stmt`、`use <db>;`、SQL 文本），一边有一边没有也算不一致。
+   - **`Plan`、`Binary_plan`**：压缩后的字节含运行时信息，两次 Go 运行也不同，不比较原文。把两边的值都交给 **Go 服务器**解码（`SELECT tidb_decode_plan(?)`、`SELECT tidb_decode_binary_plan(?)`），所以 tidb-rs 的编码要能被 Go 的解码器读出；按解码结果的表头（`codec.go:177-197`：`id`、`task`、`estRows`、`operator info`、`actRows`、`execution info`、`memory`、`disk`）去掉 `execution info`、`memory`、`disk` 三列后整行比较，二进制计划同样去掉这三列。`estRows` 列用与 TiFlash EXPLAIN 比较（#875）相同的容差：相对误差 1e-4 以内算相同（Go 自己两次运行的统计信息就会在这一范围内变化）。
+   - `Blocked_fields` 中列出的字段记为 `blocked`。
+5. **statements summary**：与 §2.3 相同的读法（`statements_summary_history`，按 `EXEC_COUNT` 快照取每个工作负载的增量），按（`SCHEMA_NAME`、`DIGEST`、`PLAN_DIGEST`）连接，比较 `EXEC_COUNT`、`SUM_ERRORS`、`SUM_WARNINGS`、`STMT_TYPE`、`TABLE_NAMES`、`INDEX_NAMES`、`SAMPLE_USER`、`PREPARED`、`PLAN_IN_CACHE`、`PLAN_CACHE_HITS`、`PLAN_IN_BINDING`、`QUERY_SAMPLE_TEXT`、`MAX_RESULT_ROWS`、`MIN_RESULT_ROWS`、`SUM_COP_TASK_NUM`、`MAX_TOTAL_KEYS`、`MAX_PROCESSED_KEYS`、`RESOURCE_GROUP`、`STORAGE_KV`、`STORAGE_MPP`，以及解码后去掉运行时列的 `PLAN`、`BINARY_PLAN`。时间、内存、RU、CPU 类列和 `FIRST_SEEN` / `LAST_SEEN` 不比较；新栈报 `blocked` 的列（§3.4）不查询，记为 `blocked`。增量只对计数类列有意义；样本类列（`QUERY_SAMPLE_TEXT`、`PLAN`）取当前窗口的值。
+6. **指标**：每个工作负载、每个字段的 `match` / `mismatch` / `blocked` 条数；字段一致率 = `match` / 比较的字段总数（含 `blocked`），记录一致率 = 所有比较字段都一致的记录数 / 配对的记录数；`missing`、`rs_only` 单独计数。报告列出一致率、与上次的对比、前 10 条不一致（字段名、两边的值）。
+7. **门禁**：`tools/weekly/slowlog-expected.json`，按工作负载 → SQL digest → {字段名: 状态}，附语句文本；只减不增，规则与 `plan-digest-expected.json` 相同：没有列出的 `mismatch`（或从 `match` 变成 `blocked`）为红；列出的字段变成 `match` 提示更新文件；没有在这次运行中的工作负载保留旧条目（`plan_match.py` 的 `expected_of`）。statements summary 的结果放在同一文件的 `summary` 键下，按（SQL digest、plan digest）。
+8. **放在哪里**：新脚本 `tools/weekly/slowlog_match.py`，以模块方式复用 `plan_match.py` 的连接、`sent_digests`、`delta`、期望文件的读写；`run.sh` 中在每个 `plan_snapshot` / `plan_collect` 旁边加对应的调用；`report.py` 增加一节并写 `slowlog-match.json`。
+
+### 5.7 已知差异与风险
+
+- **只记新栈执行完的语句**：回退到原型执行的语句没有 slow log（原型不写，且已冻结）；在新栈上停在边界（`blocked`）的语句不写，与 statements summary 的规则相同（§3.5 第五条），否则回退模式下会多出一条 Go 没有的失败记录。门禁用 `strict` 模式。
+- **`Query_time` 不含解析时间**（§3.5 第一条）；不参与比较。
+- **Go 运行时 trace**：Go 在 `trace.IsEnabled()` 时强制写（`adapter.go:1781`），Rust 没有 Go 的运行时 trace，按永远关闭处理（只是内部诊断开关，用户无法从 SQL 打开）。
+- **`Plan_from_cache`**：新栈的预处理计划缓存是实例级的（A3），一个会话可能命中别的会话放进去的计划，Go 不会；这类不一致在期望文件中列出，不算新问题。
+- **snappy 的字节**：比较只看解码结果，但为了让文件逐字节与 Go 一致，PE-1 移植 golang/snappy 的 Go 实现（`encode_other.go`）；它与 Go 在 amd64 / arm64 上使用的汇编实现输出相同（golang/snappy 的说明，未核对），由 golden 记录钉住。golden 记录覆盖各条编码路径：小于 17 字节（不找匹配、只写字面量）、64 KiB 及以上（分块）、不可压缩的数据、长复制（超过 64 字节的匹配）。证明移植与 Go 汇编实现一致的是 govec 在 amd64 和 arm64 两个架构上的 CI 回放（向量来自两个架构上实际运行的 Go），不是本地检查。
+- **tipb 版本**：Rust 用的 tipb 比 Go v8.5.8 的新，`explain.proto` 多了 `subqueries`、`brief_name`、`brief_operator_info` 三个字段（已核对两边的 proto）；PE-2 不设置这三个字段，proto3 的空值不序列化，字节应与 Go 相同，由 govec 记录确认。
+- **全局变量的钩子**：`tidb_generate_binary_plan` 的 `GenerateBinaryPlan` 初值为 false，要靠 `SetGlobal` 打开；系统变量缓存重建不调用 `SetGlobal`（#537），启动时是否调用要在 SL-1 中确认，否则新栈不写 `Binary_plan`。
+- **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。
+- **集群表**：如果 tidb-rs 在拓扑中登记为 TiDB 实例，Go 的 `cluster_slow_query` 会向它请求；这一点未核对，不在本节范围。
+
+### 5.8 维护者已定
+
+- 放在 D14.2 的 spec 中作为第 5 节，不另开目录（本块的 spec 按部分追加，§1–§4 的先例）。
+- 切分和顺序按 §5.5；WK-1 在 SL-1 之前，先用已有的 statements summary 比较计划编码。
+- snappy 移植 golang/snappy v1.0.0 的 Go 实现（`go-dep` L1），不引入新的 Rust 依赖。
+- KV / PD 等待时间的边界块号写 D07.2（缺的是 tidb-store 中 client-rust 适配层的明细）；§3.4 中同一缺口写的是 D14.2，SL-1 中统一改为 D07.2。
+- `tidb_slow_log_rules` 引用未采集字段时 `SET` 报 `blocked`（宪章第五条）。
+- `Domain.LogSlowQuery` 留桩到 `ADMIN SHOW SLOW` 上新栈（D12.12）。
+- 停在边界的语句不写 slow log（与 summary 一致）。
+- 比较只用 Go 的解码器解码两边的计划；不稳定字段的取舍在 WK-2 首次运行后决定。
+
+### 5.9 需要负责人决定
+
+1. **已定（负责人 2026-12-07 选 A）。未采集字段在 tidb-rs 的 slow log 中怎么表示**（用户看得到的可观测输出，宪章第九条 1(a)；每一项都有跟踪的边界块，属于暂时的差异，但多出一行 Go 没有的内容，按第九条 4 提出）。选项：
+   - (A，建议) 不写这些字段，加一行 `# Blocked_fields: <字段名,...>`（§5.4）。Go 的 `slow_query` 读取器忽略这一行，文件仍可被 Go 的工具读取；随边界块完成逐步消失。
+   - (B) 写 Go 的零值（`# KV_total: 0` 等）。格式与 Go 完全相同，但与"不允许静默默认值"的规则冲突，读者无法区分"真的为 0"和"没有采集"。
+   - (C) 写成 `# KV_total: blocked`。显式，但 Go 的 `slow_query` 读取器会对每条记录报解析警告。
+   - (D) 等所有输入都采集了再上线 slow log。#855 要等 D15.1、N10、Top SQL、D07.2 都完成，时间无法估计。
+
+### 5.10 规模
+
+| 部分 | Go 行数（约） | Rust 行数（约，含测试） |
+|---|---|---|
+| PE-1 | snappy 编码 300、plancodec 编码 60、`encode.go` 110、adapter 40 | 900 |
+| PE-2 | 140 | 450 |
+| WK-1 | — | Python 300 |
+| SL-1 | `slow_log.go` 格式与访问器 450、`adapter_slow_log.go` 190、`LogSlowQuery` 100、logger 40 | 1,600 |
+| WK-2 | — | Python 450 |
+| SL-2 | 规则与访问器匹配 150、限流器 120 | 600 |
+| SL-3 | 40 | 200 |
+
+合计 Rust 约 3,750 行、Python 约 750 行，7 个 PR。
+
+### 5.11 本节用到的编号
+
+- A3：实例级预处理计划缓存（例外）。
+- D02.2：parser 运行时（lexer、hint）。
+- D05.3：会话执行主流程。
+- D07.2：coprocessor 客户端与 client-rust 适配层（`tidb-store`）。
+- D07.3：distsql 与事务。
+- D12.12：SHOW、EXPLAIN、SET、SIMPLE 等语句的执行器。
+- D12.13：infoschema / 内存表 / slow query 读取。
+- D14.2：slow log、statements summary、Top SQL（本块）。
+- D15.1：内存跟踪。
+- N10：资源管控。
+- PE-1、PE-2、SL-1、SL-2、SL-3、WK-1、WK-2：§5.5 中本节的部分名。
