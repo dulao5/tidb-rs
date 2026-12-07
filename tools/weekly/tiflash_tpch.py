@@ -235,6 +235,7 @@ def route_get(status, conn):
 
 def cmd_explain(args):
     a = connect(args.a, args.db)
+    # The setup (Q15's view) runs only on Go TiDB: tidb-rs reads the view through the shared schema.
     with a.cursor() as cur:
         for stmt in setup_statements(args.queries):
             cur.execute(stmt)
