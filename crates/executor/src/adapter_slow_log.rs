@@ -23,12 +23,13 @@ use tidb_base::structured_log::LogLevel;
 use tidb_execdetails::clientgo::RUDetails;
 use tidb_parser::ast;
 use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
+use tidb_sessionctx::variable::lazy_text::LazyStmtText;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
     SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogParseTimeStr, SlowLogPlanSuffix,
-    SlowLogPrevStmt, SlowLogQuerySQLStr, SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine,
+    SlowLogQuerySQLStr, SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine,
     SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
     slow_log_rule_field_matcher, slow_log_rule_field_setter,
 };
@@ -500,12 +501,13 @@ pub fn set_slow_log_items(
             - a.retry_start_time
                 .map_or(0, |t| t.elapsed().as_nanos() as i64);
     }
-    if matches!(a.stmt_node.as_deref(), Some(ast::Stmt::Commit(_))) {
-        // sessVars.PrevStmt != nil: the previous statement is not kept (see
-        // ExecStmt::update_prev_stmt).
-        // glue: blocked-by:D14.2 (SessionVars.PrevStmt is not kept: the previous statement of a COMMIT)
-        items.blocked_fields.insert(SlowLogPrevStmt);
+    if matches!(a.stmt_node.as_deref(), Some(ast::Stmt::Commit(_)))
+        && let Some(prev_stmt) = sctx.get_session_vars_mut().prev_stmt.as_mut()
+    {
+        items.prev_stmt =
+            String::from_utf8_lossy(&LazyStmtText::string(Some(prev_stmt))).into_owned();
     }
+    let sess_vars = sctx.get_session_vars();
     if !sess_vars.current_db.is_empty() {
         // SlowLogFormat writes `use <db>;` when CurrentDBChanged: USE runs on the prototype,
         // which does not set the flag, so whether Go writes the line is not known.

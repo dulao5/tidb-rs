@@ -96,6 +96,9 @@ pub struct SessionVars {
     pub state: SessionState,
     /// StartTime is the start time of the last query.
     pub start_time: tidb_base::gostd::time::Time,
+    /// PrevStmt is used to store the previous executed statement in the current session
+    /// (`None`: Go's nil pointer, before the first statement finishes).
+    pub prev_stmt: Option<super::lazy_text::LazyStmtText>,
     /// nonPreparedPlanCacheStmts stores PlanCacheStmts for non-prepared plan cache
     /// (lazily created by `AddNonPreparedPlanCacheStmt`; values are planner objects).
     pub(crate) non_prepared_plan_cache_stmts: Option<StmtCache>,
@@ -487,6 +490,7 @@ impl SessionVars {
             tls_connection_state: None,
             state: SessionState::default(),
             start_time: tidb_base::gostd::time::Time::zero(),
+            prev_stmt: None,
             non_prepared_plan_cache_stmts: None,
             prepare_stmt_dedup_cache: None,
             sequence_state: Arc::new(super::sequence_state::SequenceState::new()),
