@@ -99,8 +99,8 @@ pub struct StoreLabel {
 /// ResourceGroupTagBuilder builds a `tipb.ResourceGroupTag` for KV / coprocessor requests
 /// (Go `pkg/kv/kv.go:836-900`, D07.0 T8).
 ///
-/// `sql_digest` and `plan_digest` remain `None` until `parser.Digest` (D02.2) is ported
-/// (tracking issue `#416`).
+/// Go keeps `*parser.Digest` values; the builder keeps their bytes (`Digest.Bytes`), the only
+/// part `EncodeTagWithKey` reads (`None` is Go's nil digest).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceGroupTagBuilder {
     sql_digest: Option<Vec<u8>>,
@@ -115,14 +115,14 @@ pub fn new_resource_group_tag_builder() -> ResourceGroupTagBuilder {
 
 impl ResourceGroupTagBuilder {
     /// SetSQLDigest sets the sql digest for the request.
-    // go: ResourceGroupTagBuilder.SetSQLDigest L2 (raw digest bytes until D02.2 parser.Digest)
+    // go: ResourceGroupTagBuilder.SetSQLDigest L2 (the digest's bytes, see the type)
     pub fn set_sql_digest(&mut self, digest: Option<Vec<u8>>) -> &mut Self {
         self.sql_digest = digest;
         self
     }
 
     /// SetPlanDigest sets the plan digest for the request.
-    // go: ResourceGroupTagBuilder.SetPlanDigest L2 (raw digest bytes until D02.2 parser.Digest)
+    // go: ResourceGroupTagBuilder.SetPlanDigest L2 (the digest's bytes, see the type)
     pub fn set_plan_digest(&mut self, digest: Option<Vec<u8>>) -> &mut Self {
         self.plan_digest = digest;
         self

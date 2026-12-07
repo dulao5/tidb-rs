@@ -6329,3 +6329,56 @@ fn plan_cache_hit_from_another_session_reports_the_planning_digest() {
     a.drop_prepared_stmt(pa.stmt_id).unwrap();
     b.drop_prepared_stmt(pb.stmt_id).unwrap();
 }
+
+/// The statement's SQL digest (`StmtCtx.SQLDigest`) is the process info's digest
+/// (`SetProcessInfo`, `information_schema.processlist.DIGEST`); for `SELECT 1` it is the
+/// digest a Go v8.5.8 server reports. EXECUTE of a prepared statement takes the normalized
+/// SQL and digest PREPARE computed (`GeneratePlanCacheStmtWithAST` -> `NormalizeDigest`,
+/// `ResetContextOfStmt` -> `InitSQLDigest`) instead of normalizing its text again.
+#[test]
+fn statement_sql_digest_reaches_the_process_info_and_execute() {
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    let sql = "SELECT 1";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap()
+        .expect("a record set");
+    let pi = s.core().show_process_info().expect("process info");
+    assert_eq!(pi.digest, GO_SELECT_LITERAL_DIGEST);
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    let (normalized, digest) = s.vars().stmt_ctx().sql_digest();
+    assert_eq!(
+        (normalized, digest.string()),
+        ("select ?", GO_SELECT_LITERAL_DIGEST)
+    );
+
+    let info = block_on(s.prepare_stmt(SBTEST_POINT)).unwrap();
+    let normalized = "select `c` from `sbtest1` where `id` = ?";
+    let digest = tidb_parser::digest_normalized(normalized);
+    assert_eq!(
+        prepared_of(&s, info.stmt_id, |p| (
+            p.normalized_sql.clone(),
+            p.sql_digest.clone()
+        )),
+        (normalized.to_owned(), digest.clone())
+    );
+    // A different value in the prepared statement shows EXECUTE reads it (InitSQLDigest).
+    {
+        let ps = s.vars().get_prepared_stmt_by_id(info.stmt_id).unwrap();
+        let ps = ps
+            .downcast_ref::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+            .unwrap();
+        let mut ps = ps.lock();
+        ps.normalized_sql = "prepared".to_owned();
+        ps.sql_digest = tidb_parser::digest_normalized("prepared");
+    }
+    execute_point_select(&mut s, info.stmt_id);
+    let (n, d) = s.vars().stmt_ctx().sql_digest();
+    assert_eq!(
+        (n, d),
+        ("prepared", &tidb_parser::digest_normalized("prepared"))
+    );
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+}

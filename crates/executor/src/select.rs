@@ -727,9 +727,13 @@ pub fn reset_context_of_stmt(
     let prepared = prepared.as_ref().map(|p| p.lock());
     let (s, text) = match &prepared {
         Some(prepare_stmt) => {
-            // s = prepareStmt.PreparedAst.Stmt. sc.InitSQLDigest(prepareStmt.NormalizedSQL,
-            // prepareStmt.SQLDigest): both are empty (parser.NormalizeDigest is a boundary
-            // stub, plan_cache_utils), nothing to set; pprof labels and Top SQL: D14.2.
+            // s = prepareStmt.PreparedAst.Stmt
+            sc.init_sql_digest(
+                prepare_stmt.normalized_sql.clone(),
+                prepare_stmt.sql_digest.clone(),
+            );
+            // For `execute stmt` SQL, should reset the SQL digest with the prepare SQL digest.
+            // pprof labels and Top SQL: D14.2.
             // `s.Text()` of the prepared statement is its SQL (`StmtText`).
             (
                 &*prepare_stmt.prepared_ast.stmt,

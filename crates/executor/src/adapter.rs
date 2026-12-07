@@ -638,14 +638,14 @@ impl ExecStmt {
 
         // must set plan according to the `Execute` plan before getting planDigest
         self.inherit_context_from_execute_stmt(sctx);
-        // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
-        // function).
-        self.check_plan_replayer_capture(sctx)?;
         // The runaway checker (resource control, N10) and a.observeStmtBeginForTopSQL (Top
         // SQL, D14.2) both start with GetPlanDigest, which computes the plan digest once and
         // keeps it in the statement context; Go always runs the Top SQL one. Only the digest
         // is made here.
         let _ = get_plan_digest(sctx);
+        // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
+        // function); it reads the plan digest computed above, as in Go.
+        self.check_plan_replayer_capture(sctx)?;
 
         let mut e = self.build_executor(sctx).await?;
 
@@ -1096,47 +1096,57 @@ impl ExecStmt {
 
     /// GetTextToLog return the query text to log.
     ///
-    /// With `tidb_redact_log = ON` Go logs the normalized SQL (`parser.NormalizeKeepHint` /
-    /// `StmtCtx.SQLDigest`), not ported yet (D02.1).
-    // go: ExecStmt.GetTextToLog L2 (redact ON is a boundary stub, blocked-by:D02.1)
+    /// With `tidb_redact_log = ON` and `keep_hint` Go logs `parser.NormalizeKeepHint`, which
+    /// is not ported (the slow log is its only caller, D14.2; no caller on the new stack
+    /// passes `true`): that branch is a boundary.
+    // go: ExecStmt.GetTextToLog L2 (NormalizeKeepHint is a boundary stub, blocked-by:D02.2)
     pub fn get_text_to_log(
         &self,
         sctx: &dyn SessionContext,
         keep_hint: bool,
     ) -> Result<String, Error> {
-        let _ = keep_hint;
         let sess_vars = sctx.get_session_vars();
         let rmode = sess_vars.enable_redact_log.as_str();
-        if rmode == tidb_base::errors::RedactLogEnable {
-            return Err(blocked("D02.1", "the normalized SQL of tidb_redact_log=ON"));
-        }
-        // SensitiveStmtNode: none reaches the new stack (VS1 router: SELECT only).
-        let mut sql = sess_vars.stmt_ctx().original_sql.clone();
-        sql.push_str(&String::from_utf8_lossy(
-            &sess_vars.state.plan_cache_params.lock().string(),
-        ));
-        Ok(tidb_base::redact::string(rmode, &sql))
+        let sql = if rmode == tidb_base::errors::RedactLogEnable {
+            if keep_hint {
+                // glue: blocked-by:D02.2 (parser.NormalizeKeepHint: the lexer's keepHint mode is not ported; only the slow log asks for it)
+                return Err(blocked(
+                    "D02.2",
+                    "parser.NormalizeKeepHint (the slow log text of tidb_redact_log=ON)",
+                ));
+            }
+            sess_vars.stmt_ctx().sql_digest().0.to_owned()
+        } else {
+            // SensitiveStmtNode: none reaches the new stack (VS1 router: SELECT only).
+            let mut sql = sess_vars.stmt_ctx().original_sql.clone();
+            sql.push_str(&String::from_utf8_lossy(
+                &sess_vars.state.plan_cache_params.lock().string(),
+            ));
+            tidb_base::redact::string(rmode, &sql)
+        };
+        Ok(sql)
     }
 
     /// getLazyText is equivalent to `a.GetTextToLog(false)`. Note that the s.Params is a
     /// shallow copy of `sessVars.PlanCacheParams`, so you can only use the lazy text within the
     /// current stmt context.
-    // go: ExecStmt.getLazyStmtText L2 (redact ON is a boundary stub, blocked-by:D02.1)
+    // go: ExecStmt.getLazyStmtText L2 (no SensitiveStmtNode reaches the new stack)
     fn get_lazy_stmt_text(
         &self,
         sctx: &dyn SessionContext,
     ) -> Result<tidb_sessionctx::variable::lazy_text::LazyStmtText, Error> {
         let sess_vars = sctx.get_session_vars();
         let rmode = sess_vars.enable_redact_log.clone();
-        if rmode == tidb_base::errors::RedactLogEnable {
-            // sessVars.StmtCtx.SQLDigest(): the normalized SQL (parser.NormalizeDigest, D02.1).
-            return Err(blocked("D02.1", "the normalized SQL of tidb_redact_log=ON"));
-        }
-        // SensitiveStmtNode: none reaches the new stack.
         let mut s = tidb_sessionctx::variable::lazy_text::LazyStmtText::default();
-        s.redact = rmode;
-        s.sql = sess_vars.stmt_ctx().original_sql.as_bytes().to_vec();
-        s.params = sess_vars.state.plan_cache_params.lock().clone();
+        if rmode == tidb_base::errors::RedactLogEnable {
+            let (sql, _) = sess_vars.stmt_ctx().sql_digest();
+            s.set_text(sql.as_bytes());
+        } else {
+            // SensitiveStmtNode: none reaches the new stack.
+            s.redact = rmode;
+            s.sql = sess_vars.stmt_ctx().original_sql.as_bytes().to_vec();
+            s.params = sess_vars.state.plan_cache_params.lock().clone();
+        }
         Ok(s)
     }
 
@@ -1544,9 +1554,10 @@ fn check_plan_replayer_continues_capture_valid_stmt(stmt_node: Option<&ast::Stmt
 }
 
 /// checkPlanReplayerCaptureTask: sends a dump task when a capture task matches the
-/// statement's SQL and plan digests. Without a handle (not ported) or a task it returns; with
-/// tasks the match needs the digests, which are a boundary ([`plan_replayer_task_key`]).
-// go: checkPlanReplayerCaptureTask L2 (the digests and the dump task are a boundary; the start ts is the dump task's)
+/// statement's SQL and plan digests. Without a handle (not ported) or a task it returns.
+/// The digests are the statement context's: `Exec` and `PointGet` compute the plan digest
+/// before this check, as Go's `observeStmtBeginForTopSQL` does before `FinishExecuteStmt`.
+// go: checkPlanReplayerCaptureTask L2 (the dump task is a boundary; the start ts is the dump task's)
 fn check_plan_replayer_capture_task(sctx: &mut dyn SessionContext) -> Result<(), Error> {
     // dom := domain.GetDomain(sctx); if dom == nil: the session always has its domain.
     let Some(handle) = sctx.get_plan_replayer_handle() else {
@@ -1556,7 +1567,19 @@ fn check_plan_replayer_capture_task(sctx: &mut dyn SessionContext) -> Result<(),
     if tasks.is_empty() {
         return Ok(());
     }
-    let key = plan_replayer_task_key(sctx)?;
+    let key = {
+        let stmt_ctx = sctx.get_session_vars().stmt_ctx();
+        let (_, sql_digest) = stmt_ctx.sql_digest();
+        let (_, plan_digest) = stmt_ctx.get_plan_digest();
+        // sqlDigest == nil: SQLDigest never returns a nil digest.
+        let Some(plan_digest) = plan_digest else {
+            return Ok(());
+        };
+        PlanReplayerTaskKey {
+            sql_digest: sql_digest.string().to_owned(),
+            plan_digest: plan_digest.string().to_owned(),
+        }
+    };
     for task in &tasks {
         if task.sql_digest == key.sql_digest
             && (task.plan_digest == "*" || task.plan_digest == key.plan_digest)
@@ -1568,14 +1591,27 @@ fn check_plan_replayer_capture_task(sctx: &mut dyn SessionContext) -> Result<(),
 }
 
 /// checkPlanReplayerContinuesCapture: sends a dump task for every statement not captured
-/// yet in this session. Without a handle (not ported) it returns; with one the key needs the
-/// digests, which are a boundary.
-// go: checkPlanReplayerContinuesCapture L2 (the digests and the dump task are a boundary; the start ts is the dump task's)
+/// yet in this session. Without a handle (not ported) it returns.
+///
+/// Go calls `planDigest.String()` without a nil check (a nil digest would panic); `Exec` and
+/// `PointGet` compute the plan digest before this check, so it is always set here.
+// go: checkPlanReplayerContinuesCapture L2 (the dump task is a boundary; the start ts is the dump task's)
 fn check_plan_replayer_continues_capture(sctx: &mut dyn SessionContext) -> Result<(), Error> {
     if sctx.get_plan_replayer_handle().is_none() {
         return Ok(());
     }
-    let key = plan_replayer_task_key(sctx)?;
+    let key = {
+        let stmt_ctx = sctx.get_session_vars().stmt_ctx();
+        let (_, sql_digest) = stmt_ctx.sql_digest();
+        let (_, plan_digest) = stmt_ctx.get_plan_digest();
+        PlanReplayerTaskKey {
+            sql_digest: sql_digest.string().to_owned(),
+            plan_digest: plan_digest
+                .expect("the plan digest is computed before the plan replayer capture")
+                .string()
+                .to_owned(),
+        }
+    };
     let existed = sctx
         .get_session_vars_mut()
         .check_plan_replayer_finished_task_key(&key);
@@ -1588,24 +1624,9 @@ fn check_plan_replayer_continues_capture(sctx: &mut dyn SessionContext) -> Resul
     Ok(())
 }
 
-/// `replayer.PlanReplayerTaskKey{SQLDigest: sqlDigest.String(), PlanDigest:
-/// planDigest.String()}` from `StmtCtx.SQLDigest()` and `StmtCtx.GetPlanDigest()`: the
-/// digests are not computed yet (`parser.NormalizeDigest` and the plan's normalization), so
-/// a statement that needs them for the capture stops here, before it runs.
-// glue: the task key of checkPlanReplayerCaptureTask / checkPlanReplayerContinuesCapture
-fn plan_replayer_task_key(sctx: &dyn SessionContext) -> Result<PlanReplayerTaskKey, Error> {
-    let _ = sctx;
-    // glue: blocked-by:D02.1 (the SQL and plan digests that match a plan replayer capture task)
-    Err(blocked(
-        "D02.1",
-        "the SQL and plan digests of the plan replayer capture",
-    ))
-}
-
 /// sendPlanReplayerDumpTask: the dump task (the session bindings, the encoded plan, the
-/// handle's dump worker) is not ported. Not reached while the digests are a boundary
-/// ([`plan_replayer_task_key`]); once they are ported, a statement with a matching task
-/// stops here, still before it executes.
+/// handle's dump worker) is not ported. A statement with a matching task stops here, before
+/// it executes.
 // go: sendPlanReplayerDumpTask L2 (the dump task is not ported: a boundary)
 fn send_plan_replayer_dump_task(key: &PlanReplayerTaskKey) -> Result<(), Error> {
     let _ = key;

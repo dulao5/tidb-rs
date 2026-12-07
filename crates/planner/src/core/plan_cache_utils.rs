@@ -284,8 +284,8 @@ pub struct PlanCacheStmt {
     /// (`generateNewPlan`), set on the statement context on a cache hit.
     pub normalized_plan: String,
     pub plan_digest: Option<tidb_parser::Digest>,
-    /// `SQLDigest`.
-    pub sql_digest: String,
+    /// `SQLDigest` (Go's `*parser.Digest`, never nil once the statement is generated).
+    pub sql_digest: tidb_parser::Digest,
     pub for_update_read: bool,
 
     /// the different between NormalizedSQL, NormalizedSQL4PC and StmtText: see Go.
@@ -351,7 +351,7 @@ impl Default for PlanCacheStmt {
             normalized_sql: String::new(),
             normalized_plan: String::new(),
             plan_digest: None,
-            sql_digest: String::new(),
+            sql_digest: tidb_parser::Digest::default(),
             for_update_read: false,
             stmt_text: String::new(),
             stmt_raw_bytes: Arc::from([] as [u8; 0]),
@@ -472,9 +472,7 @@ pub fn statement_table_names(stmt: &Stmt) -> Vec<(String, String)> {
 /// session's parts like `planner.Optimize`'s ([`crate::planctx::SessionPlanCtx`]).
 ///
 /// Differences (all boundary stubs, see the spec): the statement label is `"Select"` for a
-/// SELECT and `blocked-by:D12.0` otherwise; `parser.NormalizeDigest` is not ported (D02.2)
-/// and leaves the normalized SQL and digest empty (they feed Top SQL, the statement summary
-/// and the plan cache key, none of which the new stack has); `planCacheStmtProcessor` is
+/// SELECT and `blocked-by:D12.0` otherwise; `planCacheStmtProcessor` is
 /// ported except the table list it keeps for the plan cache key (A3); `checkPreparedPriv`
 /// checks the bound `PrivilegeManager` when present and omits table locks (write path).
 ///
@@ -610,9 +608,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         stmt_type: get_stmt_label(&stmt)?,
         stmt,
     };
-    // parser.NormalizeDigest(prepared.Stmt.Text())
-    // glue: stub, blocked-by:D02.2 (parser.NormalizeDigest: the normalized SQL feeds Top SQL, the statement summary and the plan cache key, none on the new stack)
-    let (normalized_sql, digest) = (String::new(), String::new());
+    // prepared.Stmt.Text() is paramSQL (PrepareExec passes stmt0.Text()).
+    let (normalized_sql, digest) = tidb_parser::normalize_digest(param_sql_text);
 
     let (mut cacheable, mut reason, warnings) =
         prepare_cacheability(vars, is_prep_stmt, &prepared.stmt, Some(is))?;

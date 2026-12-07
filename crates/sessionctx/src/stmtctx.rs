@@ -1871,13 +1871,17 @@ impl StatementContext {
         Arc::clone(self.dist_sql_ctx_cache.get_or_init(create))
     }
 
-    /// GetResourceGroupTagger returns a [`ResourceGroupTagBuilder`] for the statement.
-    ///
-    /// `sql_digest` and `plan_digest` remain empty until `parser.Digest` (D02.2) is ported
-    /// (tracking issue `#416`, `blocked-by:D02.2`).
-    // go: StatementContext.GetResourceGroupTagger L2 (sql_digest/plan_digest empty until D02.2, #416)
+    /// GetResourceGroupTagger returns the ResourceGroupTagBuilder with auto-calculated
+    /// sqlDigest and planDigest.
+    // go: StatementContext.GetResourceGroupTagger L2 (the builder keeps the digests' bytes)
     pub fn get_resource_group_tagger(&self) -> Arc<ResourceGroupTagBuilder> {
-        Arc::new(new_resource_group_tag_builder())
+        let mut tagger = new_resource_group_tag_builder();
+        tagger.set_plan_digest(self.plan_digest.as_ref().map(|d| d.bytes().to_vec()));
+        let (normalized, digest) = self.sql_digest();
+        if !normalized.is_empty() {
+            tagger.set_sql_digest(Some(digest.bytes().to_vec()));
+        }
+        Arc::new(tagger)
     }
 
     /// GetOrInitRangerCtxFromCache returns the `RangerContext` inside cache. If it didn't

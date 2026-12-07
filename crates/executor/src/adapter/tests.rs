@@ -734,12 +734,13 @@ impl crate::glue::PlanReplayerHandle for MockPlanReplayerHandle {
 
 /// The plan replayer capture check of `Exec` / `PointGet` (Go's `checkPlanReplayerCapture`
 /// of `FinishExecuteStmt`, run before the statement executes). With the capture on (Go's
-/// default) and no handle (the new stack) or a handle without tasks, the statement runs. With
-/// a capture task the match needs the statement's digests: the statement stops at that
-/// boundary before any executor is built or the start ts is read, so the router can fall
-/// back. Restricted SQL is never captured.
+/// default) and no handle (the new stack) or a handle without tasks, the statement runs. A
+/// task matching the statement's SQL digest and plan digest (or `*`) sends the dump task, which
+/// is a boundary: the statement stops there before any executor is built or the start ts is
+/// read, so the router can fall back. A task that does not match lets it run. Restricted SQL
+/// is never captured.
 #[tokio::test]
-async fn plan_replayer_capture_stops_only_with_a_task() {
+async fn plan_replayer_capture_stops_only_with_a_matching_task() {
     let counters = Arc::new(Counters::default());
     let select = |counters: &Arc<Counters>| {
         ExecStmt::new(
@@ -750,6 +751,7 @@ async fn plan_replayer_capture_stops_only_with_a_task() {
     };
     let mut s = MockSession::new(42);
     s.vars.enable_plan_replayer_capture = true;
+    s.vars.stmt_ctx_mut().original_sql = "select 1".to_owned();
 
     // No handle: the statement runs.
     let mut stmt = select(&counters);
@@ -764,28 +766,66 @@ async fn plan_replayer_capture_stops_only_with_a_task() {
     rs.close(&mut stmt, &mut s).await.unwrap();
     assert_eq!(counters.built.load(Ordering::SeqCst), 2);
 
-    // A capture task: the boundary, before the executor is built.
+    // The statement's digests: the SQL digest of its text, the plan digest `Exec` computed.
+    let sql_digest = tidb_parser::normalize_digest("select 1")
+        .1
+        .string()
+        .to_owned();
+    assert_eq!(
+        s.vars.stmt_ctx().sql_digest().1.string(),
+        sql_digest.as_str()
+    );
+    let plan_digest = s
+        .vars
+        .stmt_ctx()
+        .get_plan_digest()
+        .1
+        .expect("computed by Exec")
+        .string()
+        .to_owned();
+    let task = |sql: &str, plan: &str| PlanReplayerTaskKey {
+        sql_digest: sql.to_owned(),
+        plan_digest: plan.to_owned(),
+    };
+
+    // Tasks that do not match (another SQL digest; the SQL digest with another plan digest):
+    // the statement runs.
     s.plan_replayer_handle = Some(Arc::new(MockPlanReplayerHandle {
-        tasks: vec![PlanReplayerTaskKey {
-            sql_digest: "sql".to_owned(),
-            plan_digest: "*".to_owned(),
-        }],
+        tasks: vec![
+            task(tidb_parser::normalize_digest("select 2, 3").1.string(), "*"),
+            task(&sql_digest, "0123"),
+        ],
     }));
-    let process_info = s.process_info.len();
     let mut stmt = select(&counters);
-    let err = stmt.exec(&mut s).await.err().unwrap();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D02.1"), "{err}");
-    assert_eq!(counters.built.load(Ordering::SeqCst), 2);
-    assert!(!stmt.executor_opened);
-    assert_eq!(s.process_info.len(), process_info);
+    let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
+    rs.close(&mut stmt, &mut s).await.unwrap();
+    assert_eq!(counters.built.load(Ordering::SeqCst), 3);
+
+    // A matching capture task (any plan, or this plan): the dump task's boundary, before the
+    // executor is built.
+    for plan in ["*", plan_digest.as_str()] {
+        s.plan_replayer_handle = Some(Arc::new(MockPlanReplayerHandle {
+            tasks: vec![task(&sql_digest, plan)],
+        }));
+        let process_info = s.process_info.len();
+        let mut stmt = select(&counters);
+        let err = stmt.exec(&mut s).await.err().unwrap();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("X"), "{err}");
+        assert_eq!(counters.built.load(Ordering::SeqCst), 3);
+        assert!(!stmt.executor_opened);
+        assert_eq!(s.process_info.len(), process_info);
+    }
 
     // The point get short path stops before reading the start ts.
+    s.plan_replayer_handle = Some(Arc::new(MockPlanReplayerHandle {
+        tasks: vec![task(&sql_digest, "*")],
+    }));
     s.read_ts = u64::MAX;
     let mut stmt = point_stmt(mock_plan(1, 1, true, &counters));
     let err = stmt.point_get(&mut s).await.err().unwrap();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D02.1"), "{err}");
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("X"), "{err}");
     assert_eq!(s.vars.stmt_ctx().priority, NoPriority);
-    assert_eq!(counters.built.load(Ordering::SeqCst), 2);
+    assert_eq!(counters.built.load(Ordering::SeqCst), 3);
 
     // Restricted SQL or the capture off: no check.
     s.vars.in_restricted_sql = true;
@@ -797,16 +837,17 @@ async fn plan_replayer_capture_stops_only_with_a_task() {
     let mut stmt = select(&counters);
     let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
     rs.close(&mut stmt, &mut s).await.unwrap();
-    assert_eq!(counters.built.load(Ordering::SeqCst), 4);
+    assert_eq!(counters.built.load(Ordering::SeqCst), 5);
 
-    // The continuous capture with a handle: SELECT and EXECUTE need the digests; a
-    // statement without a node is not captured.
+    // The continuous capture with a handle: SELECT and EXECUTE are captured once per
+    // (SQL digest, plan digest); a statement without a node is not captured.
+    s.vars.enable_plan_replayer_capture = true;
     s.vars.enable_plan_replayed_continues_capture = true;
     s.plan_replayer_handle = Some(Arc::new(MockPlanReplayerHandle { tasks: Vec::new() }));
     let mut stmt = select(&counters);
     let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
     rs.close(&mut stmt, &mut s).await.unwrap();
-    assert_eq!(counters.built.load(Ordering::SeqCst), 5);
+    assert_eq!(counters.built.load(Ordering::SeqCst), 6);
     assert!(check_plan_replayer_continues_capture_valid_stmt(Some(
         &ast::Stmt::Select(Box::default())
     )));
@@ -814,7 +855,11 @@ async fn plan_replayer_capture_stops_only_with_a_task() {
         &ast::Stmt::Begin(Box::default())
     )));
     let err = check_plan_replayer_continues_capture(&mut s).err().unwrap();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D02.1"), "{err}");
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("X"), "{err}");
+    // A key already captured in this session is not sent again.
+    s.vars
+        .add_plan_replayer_finished_task_key(task(&sql_digest, &plan_digest));
+    check_plan_replayer_continues_capture(&mut s).unwrap();
 }
 
 /// `Exec` computes the plan digest of the statement context's plan before the executor runs
@@ -867,4 +912,40 @@ async fn plan_digest_is_computed_before_execution() {
     assert_eq!(exec_normalized, format!("1{}", &normalized[1..]));
     assert_ne!(exec_digest, digest);
     rs.close(&mut stmt, &mut s).await.unwrap();
+}
+
+/// `GetTextToLog(false)` and the lazy text of `GetOriginalSQL` with `tidb_redact_log = ON`
+/// are the statement context's normalized SQL (`StmtCtx.SQLDigest`); `GetTextToLog(true)`
+/// needs `parser.NormalizeKeepHint` (the slow log's), a boundary. OFF and MARKER redact the
+/// original text.
+#[test]
+fn text_to_log_with_redact_on_is_the_normalized_sql() {
+    let counters = Arc::new(Counters::default());
+    let stmt = ExecStmt::new(
+        "select".to_owned(),
+        Some(mock_plan(1, 1, false, &counters)),
+        None,
+    );
+    let mut s = MockSession::new(42);
+    s.vars.stmt_ctx_mut().original_sql =
+        "SELECT /*+ use_index(t, a) */ a, 'x' FROM t WHERE b IN (1, 2, 3);".to_owned();
+
+    s.vars.enable_redact_log = tidb_base::errors::RedactLogDisable.to_owned();
+    assert_eq!(
+        stmt.get_text_to_log(&s, false).unwrap(),
+        "SELECT /*+ use_index(t, a) */ a, 'x' FROM t WHERE b IN (1, 2, 3);"
+    );
+    s.vars.enable_redact_log = tidb_base::errors::RedactLogMarker.to_owned();
+    assert_eq!(
+        stmt.get_text_to_log(&s, false).unwrap(),
+        "‹SELECT /*+ use_index(t, a) */ a, 'x' FROM t WHERE b IN (1, 2, 3);›"
+    );
+
+    s.vars.enable_redact_log = tidb_base::errors::RedactLogEnable.to_owned();
+    let normalized = "select `a` , ? from `t` where `b` in ( ... )";
+    assert_eq!(stmt.get_text_to_log(&s, false).unwrap(), normalized);
+    assert_eq!(stmt.get_original_sql(&s).unwrap(), normalized);
+    assert_eq!(s.vars.stmt_ctx().sql_digest().0, normalized);
+    let err = stmt.get_text_to_log(&s, true).unwrap_err();
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D02.2"), "{err}");
 }

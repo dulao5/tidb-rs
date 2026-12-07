@@ -2026,7 +2026,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         };
         // N10: the resource group name only (no RU accounting before resource control).
         let rg_name = req.resource_group_name.clone();
-        // D07.0 T8 / D07.3 #416: encode ResourceGroupTag (TableId + Label; digests wait for D02.2).
+        // D07.0 T8 / D07.3: encode ResourceGroupTag (SQL / plan digests of the statement, TableId, Label).
         let rg_tag = req.resource_group_tagger.as_ref().map(|tagger| {
             let first_key = crate::util::resourcegrouptag::get_first_key_from_cop_request(&cop_req);
             crate::util::resourcegrouptag::encode_tag_with_key(tagger, first_key)

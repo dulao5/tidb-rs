@@ -81,7 +81,7 @@ Session
 - 三种状态照 Go。`txnFuture` 持有 sessiontxn 的 `TxnTsFuture`（`ConstantFuture` 或 TSO 请求），`wait` 等到 ts 后以 `Storage::begin([TxnScope, StartTS])` 得到 `kv::Transaction`。TSO 出错时 Go 不带 start ts 再 begin（client-go 自己取 TSO）；`tidb-kv` 的 `begin` 同样由实现决定（L1）。
 - `kv::Transaction` 没有 `SetVars` / `IsPipelined`（只读路径不需要）：`LazyTxn` 记下 `KVVars`，`IsPipelined` 恒为 false（L2）。
 - 只读事务的提交：`doCommit` 在 `IsReadOnly()` 时直接返回（Go 也是），所以 `CommitTxn` 只做 `changeToInvalid`、`SetInTxn(false)`、`OnTxnEnd`、`TxnCtx.Cleanup` 等状态清理；非只读事务的提交是 `blocked-by:X`（写路径，N11 D8），新栈上不会出现。
-- 事务信息（`txninfo.TxnInfo`，`information_schema.tidb_trx` 用）照 Go 维护最小字段；`TxnDurationHistogram` 等指标是 D05.4 第 2 部分。语句 digest（`StmtCtx.SQLDigest`，D02.1 normalize）还没有，传空串，与 Go 中 digest 为空时一样直接返回。
+- 事务信息（`txninfo.TxnInfo`，`information_schema.tidb_trx` 用）照 Go 维护最小字段；`TxnDurationHistogram` 等指标是 D05.4 第 2 部分。语句 digest 取 `StmtCtx.SQLDigest()`（#864，D14.2 spec §4），`SetProcessInfo` 的 `Digest` 同样。
 
 ### 2.3 中途丢弃的结果集（#222 留下的要求）
 
@@ -99,7 +99,7 @@ Session
 
 Go 的 `ExecuteStmt` 在 `Compile` 之前调用 `executor.ResetContextOfStmt`（`select.go`，D12.2），它安装新的 `StmtCtx`，并写入 `SysWarningCount` / `SysErrorCount`、`PrevAffectedRows`、`PrevLastInsertID`、`PrevFoundInPlanCache`、类型标志与错误级别等——正是 §4.5 / §4.6 关心的"上一条语句"的状态和 warning 计数。plan 把它排在 VS1-35（Phase 3），但 C2a 的点查就需要它，所以本项提前移植（`functions.tsv` 中 `ResetContextOfStmt`、`isWeakConsistencyRead` 改记 VS1-14），放在 `tidb-executor` 的 `select.rs`。
 
-- 不移植的部分（各自是其他块的边界桩，在代码中标注）：会话级内存 / 磁盘 tracker 的重新挂接与 OOM 动作（`SessionVars.MemTracker` 未移植，A1）、`GlobalAnalyzeMemoryTracker`（ANALYZE 委托给 Go TiDB）、EXECUTE 的预处理语句的 SQL 摘要（`parser.NormalizeDigest` 未移植，为空）、Top SQL / pprof 标签（D14.2）、`IndexUsageCollector`（D11.2）、`CTEStorageMap` / `TblInfo2UnionScan`（这些执行器未移植，没有要清的东西）、`SetForcePlanCache` / `SetAlwaysWarnSkipCache`（plan cache，D13.1）、`ctx.GetPlanCtx().Reset()`（会话没有常驻的 `PlanCtx`，N2：每次规划新建）。
+- 不移植的部分（各自是其他块的边界桩，在代码中标注）：会话级内存 / 磁盘 tracker 的重新挂接与 OOM 动作（`SessionVars.MemTracker` 未移植，A1）、`GlobalAnalyzeMemoryTracker`（ANALYZE 委托给 Go TiDB）、Top SQL / pprof 标签（D14.2）、`IndexUsageCollector`（D11.2）、`CTEStorageMap` / `TblInfo2UnionScan`（这些执行器未移植，没有要清的东西）、`SetForcePlanCache` / `SetAlwaysWarnSkipCache`（plan cache，D13.1）、`ctx.GetPlanCtx().Reset()`（会话没有常驻的 `PlanCtx`，N2：每次规划新建）。
 - EXECUTE 照 Go 处理：取预处理语句（`GetPreparedStmt`），按它（不是 EXECUTE 节点）设置语句上下文，`OriginalSQL` 取它的 SQL 文本；预处理语句是不带锁的 SELECT 时先算 EXECUTE 节点的 `isWeakConsistencyRead`（这一步会再取一次语句，所以放在持有语句锁之前，结果相同）。
 - `isWeakConsistencyRead` 调 `plannercore.IsReadOnly`，其中的 `ast.IsReadOnly` 是 `blocked-by:D02.2` 的桩（EXECUTE 分支已移植）；只有 `tidb_read_consistency=weak` 时才会走到（Go 的 `&&` 短路照搬），而这个变量不在同步白名单里，路由器第 0 步已把这种会话交给 PoC。因此它返回 `Result<bool>`，错误向上传播（M-ERRVAL）。
 - govec：`resetstmt` 领域（tracker），见 §5。
