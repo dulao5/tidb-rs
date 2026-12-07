@@ -17,3 +17,15 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 - [x] S-3 `ExecStmt.SummaryStmt`（`FinishExecuteStmt`）、`StmtType`、`SessionVars.StartTime`
 - [ ] S-4 未采集的列（spec.md §3.4）：解析时间（D05.3）、内存 / 磁盘（D15.1）、CPU（Top SQL）、RU（N10）、计划编码、client-go 明细
 - [ ] S-5 `statements_summary_evicted`、集群表、v2（持久化）
+
+## slow log 与逐字段比较（#855，spec.md §5）
+
+按 spec.md §5.5 的顺序；未采集字段的写法等负责人决定（§5.9）后再做 SL-1。
+
+- [ ] PE-1 计划编码：golang/snappy 的 `Encode`、`plancodec.EncodePlanNode` / `Compress`、`EncodeFlatPlan`、`getEncodedPlan`、`getPlanTree`；summary 的 `PLAN` 解除边界
+- [ ] PE-2 二进制计划：`BinaryPlanStrFromFlatPlan` 等、`getBinaryPlan`；summary 的 `BINARY_PLAN` 解除边界
+- [ ] WK-1 每周测试中 statements summary 的逐列比较（`tools/weekly/slowlog_match.py` 的 summary 部分）
+- [ ] SL-1 slow log 写出：编码器与文件、`SlowLogFormat`、`SetSlowLogItems`、`LogSlowQuery` 的阈值路径、`OnFetchReturned`、`Write_sql_response_total` 的传递、未采集字段的标记
+- [ ] WK-2 每周测试中 slow log 的逐字段比较与 `slowlog-expected.json`
+- [ ] SL-2 `tidb_slow_log_rules` 的匹配、`tidb_slow_log_max_per_sec` 的限流
+- [ ] SL-3 `updatePrevStmt` / `SessionVars.PrevStmt`：`Prev_stmt` 与 `PREV_SAMPLE_TEXT`
