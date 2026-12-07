@@ -352,8 +352,10 @@ fn lookup_plan_cache(
 
 /// adjustCachedPlan: the privilege check, the rebuild of the ranges for the current
 /// parameters (path copying, A3 spec §3.2), then what a hit records. `None`: the cached plan
-/// cannot be used (the caller optimizes a new one).
-// go: adjustCachedPlan L2 (the planning context is passed as its parts)
+/// cannot be used (the caller optimizes a new one). When the statement has no plan digest
+/// of its own (it never generated a plan in this session, so the hit is another session's
+/// plan in the instance-wide cache), the digest recorded on the cached value is reported.
+// go: adjustCachedPlan L2 (the planning context is passed as its parts; the cached value's digest when the statement has none, A3)
 #[allow(clippy::too_many_arguments)]
 fn adjust_cached_plan(
     parts: &SessionPlanCtx,
@@ -381,8 +383,19 @@ fn adjust_cached_plan(
     if !is_non_prepared {
         tidb_metrics::plan_cache_hit_prepared();
     }
-    vars.stmt_ctx_mut()
-        .set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
+    if stmt.plan_digest.is_some() {
+        vars.stmt_ctx_mut()
+            .set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
+    } else {
+        // The statement never generated a plan in this session: the hit is a plan another
+        // session generated (the instance-wide cache, A3). Go's session-level cache would
+        // have missed here; report the digest recorded when the cached plan was generated
+        // instead of recomputing one from the rebuilt plan (A3 spec, maintainer decision).
+        vars.stmt_ctx_mut().set_plan_digest(
+            cached_val.normalized_plan.clone(),
+            cached_val.plan_digest.clone(),
+        );
+    }
     vars.stmt_ctx_mut().stmt_hints = cached_val.stmt_hints.clone_hints();
     Ok(Some((plan, cached_val.output_columns.clone())))
 }
@@ -448,9 +461,10 @@ pub fn generate_new_plan(
     }
     if vars.stmt_ctx().plan_cache_tracker.use_cache()
         && let (Some(cache), Some(flush_gen)) = (instance_plan_cache(parts), flush_gen)
-        && let Some(cached) =
+        && let Some(mut cached) =
             new_plan_cache_value(&p, &names, param_types, &vars.stmt_ctx().stmt_hints)
     {
+        cached.set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
         cache.put(&stmt.cache_key, Arc::new(cached), param_types, flush_gen);
     }
     vars.found_in_plan_cache = false;

@@ -114,6 +114,10 @@ pub fn plan_cache_value_heap_size(v: &PlanCacheValue) -> i64 {
             .iter()
             .map(|(k, val)| (k.capacity() + val.capacity()) as i64)
             .sum::<i64>();
+    h.bytes += v.normalized_plan.capacity() as i64
+        + v.plan_digest
+            .as_ref()
+            .map_or(0, |d| (d.bytes().len() + d.string().len()) as i64);
     h.bytes
 }
 

@@ -1430,6 +1430,13 @@ pub struct PlanCacheValue {
     pub param_types: Vec<FieldType>,
     /// read-only, hints which set session variables
     pub stmt_hints: tidb_sessionctx::hint::StmtHints,
+    /// read-only: the normalized plan and plan digest computed when the plan was generated
+    /// (`NormalizePlan` in `generateNewPlan`). Go keeps them only on the session's
+    /// `PlanCacheStmt`; the instance-wide cache keeps them here too, so a session that hits a
+    /// plan another session generated reports the planning digest, not one of the rebuilt
+    /// plan (A3 spec, maintainer decision on the plan digest of a hit).
+    pub normalized_plan: String,
+    pub plan_digest: Option<tidb_parser::Digest>,
     /// read-only: the bytes the entry holds.
     mem_bytes: i64,
 }
@@ -1451,6 +1458,19 @@ impl PlanCacheValue {
     // go: PlanCacheValue.MemoryUsage L2 (the held bytes, A3 decision 4)
     pub fn memory_usage(&self) -> i64 {
         self.mem_bytes
+    }
+
+    /// Records the normalized plan and plan digest of the generated plan on the value, before
+    /// it is shared (the held bytes are recounted).
+    // glue: A3 spec (the planning digest kept with the instance-wide cached plan)
+    pub fn set_plan_digest(
+        &mut self,
+        normalized: String,
+        plan_digest: Option<tidb_parser::Digest>,
+    ) {
+        self.normalized_plan = normalized;
+        self.plan_digest = plan_digest;
+        self.mem_bytes = crate::core::plan_cache_heap_size::plan_cache_value_heap_size(self);
     }
 }
 
@@ -1474,6 +1494,8 @@ pub fn new_plan_cache_value(
         output_columns: names.clone(),
         param_types: param_types.to_vec(),
         stmt_hints: stmt_hints.clone_hints(),
+        normalized_plan: String::new(),
+        plan_digest: None,
         mem_bytes: 0,
     };
     v.mem_bytes = crate::core::plan_cache_heap_size::plan_cache_value_heap_size(&v);
@@ -1504,6 +1526,8 @@ impl PlanCacheValue {
             output_columns: NameSlice::new(),
             param_types,
             stmt_hints: Default::default(),
+            normalized_plan: String::new(),
+            plan_digest: None,
             mem_bytes: mem,
         }
     }

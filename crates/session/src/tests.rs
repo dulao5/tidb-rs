@@ -6252,3 +6252,80 @@ fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
     block_on(rs.close(&mut s)).unwrap();
     assert_eq!(rows, Vec::<Vec<String>>::new());
 }
+
+/// Runs prepared statement `stmt_id` with `params` to the end; returns `FoundInPlanCache`
+/// and the plan digest the statement context recorded.
+fn execute_params_to_end(
+    s: &mut Session,
+    stmt_id: u32,
+    params: Vec<tidb_types::datum::Datum>,
+) -> (bool, Option<String>) {
+    let mut rs = block_on(s.execute_prepared_stmt(stmt_id, params))
+        .unwrap()
+        .expect("a result set");
+    let found = s.vars().found_in_plan_cache;
+    drain_text(s, &mut rs);
+    block_on(rs.close(s)).unwrap();
+    assert!(s.is_idle(), "{}", s.state_snapshot());
+    let (_, digest) = s.vars().stmt_ctx().get_plan_digest();
+    (found, digest.map(|d| d.string().to_owned()))
+}
+
+/// A session that hits a plan another session put into the instance-wide cache reports the
+/// plan digest recorded when that plan was generated, not one recomputed from the rebuilt
+/// plan (#869). Session A executes `id BETWEEN 1 AND 10` (generates and caches the range
+/// scan); a fresh session B executes `id BETWEEN 20 AND 10`: the rebuilt plan has an empty
+/// range, whose recomputed digest Go never reports (Go's session-level cache misses there).
+/// The statements summary has one plan digest for the statement, the planning one.
+#[test]
+fn plan_cache_hit_from_another_session_reports_the_planning_digest() {
+    use tidb_parser::auth::UserIdentity;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    let cache = new_test_cache();
+    let mut a = cached_session(&store, sbtest_info_schema(), &cache);
+    let mut b = cached_session(&store, sbtest_info_schema(), &cache);
+    for s in [&mut a, &mut b] {
+        // A schema no other test uses keeps this test's rows apart in the process-wide summary.
+        s.vars_mut().current_db = "PlanDigestOfHit".to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: "root".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+    }
+    let sql = "select c from test.sbtest1 where id between ? and ?";
+    let int = tidb_types::datum::new_int_datum;
+
+    let pa = block_on(a.prepare_stmt(sql)).unwrap();
+    let (found, planned) = execute_params_to_end(&mut a, pa.stmt_id, vec![int(1), int(10)]);
+    assert!(!found, "the first EXECUTE optimizes");
+    let planned = planned.expect("a plan digest");
+    assert_eq!(cache.size(), 1);
+
+    let pb = block_on(b.prepare_stmt(sql)).unwrap();
+    let (found, hit) = execute_params_to_end(&mut b, pb.stmt_id, vec![int(20), int(10)]);
+    assert!(found, "session B hits session A's plan");
+    assert_eq!(hit.as_deref(), Some(planned.as_str()));
+    // Session A's own hit with the empty range reports its statement's digest, as Go does.
+    let (found, again) = execute_params_to_end(&mut a, pa.stmt_id, vec![int(20), int(10)]);
+    assert!(found);
+    assert_eq!(again.as_deref(), Some(planned.as_str()));
+
+    let q = "SELECT EXEC_COUNT, PLAN_DIGEST FROM information_schema.statements_summary \
+             WHERE SCHEMA_NAME = 'plandigestofhit'";
+    let mut rs = block_on(a.execute_stmt(parse(q), q))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let rows = drain_text(&mut a, &mut rs);
+    block_on(rs.close(&mut a)).unwrap();
+    assert_eq!(rows, vec![vec!["3".to_owned(), planned]]);
+    a.drop_prepared_stmt(pa.stmt_id).unwrap();
+    b.drop_prepared_stmt(pb.stmt_id).unwrap();
+}
