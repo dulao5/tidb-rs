@@ -212,3 +212,38 @@ fn used_stats_info_explain_slow_log_and_reset() {
     assert!(sc.get_used_stats_info(false).is_none());
     assert_eq!(sc.recorded_stats_load_status_cnt(), 0);
 }
+
+/// SQLDigest is computed once from OriginalSQL (sync.Once); InitSQLDigest only takes effect
+/// before it; ResetSQLDigest always replaces it; SetPlanDigest ignores a nil digest; Reset
+/// clears both.
+#[test]
+fn sql_and_plan_digests() {
+    let mut sc = stmtctx::new_stmt_ctx();
+    sc.original_sql = "SELECT * FROM t WHERE a = 1".to_owned();
+    let (n, d) = sc.sql_digest();
+    assert_eq!(n, "select * from `t` where `a` = ?");
+    assert_eq!(*d, tidb_parser::digest_normalized(n));
+    // Already computed: InitSQLDigest and a changed OriginalSQL do not change it.
+    sc.init_sql_digest("x".to_owned(), tidb_parser::digest_normalized("x"));
+    sc.original_sql = "SELECT 2".to_owned();
+    assert_eq!(sc.sql_digest().0, "select * from `t` where `a` = ?");
+    sc.reset_sql_digest("SELECT 2");
+    assert_eq!(sc.sql_digest().0, "select ?");
+
+    // InitSQLDigest before the first SQLDigest wins.
+    let mut sc2 = stmtctx::new_stmt_ctx();
+    sc2.original_sql = "SELECT 3".to_owned();
+    sc2.init_sql_digest("init".to_owned(), tidb_parser::digest_normalized("init"));
+    assert_eq!(sc2.sql_digest().0, "init");
+
+    assert_eq!(sc.get_plan_digest(), ("", None));
+    sc.set_plan_digest("ignored".to_owned(), None);
+    assert_eq!(sc.get_plan_digest(), ("", None));
+    let pd = tidb_parser::digest_normalized("0\t36\t0\t\n");
+    sc.set_plan_digest("0\t36\t0\t\n".to_owned(), Some(pd.clone()));
+    assert_eq!(sc.get_plan_digest(), ("0\t36\t0\t\n", Some(&pd)));
+
+    sc.reset();
+    assert_eq!(sc.get_plan_digest(), ("", None));
+    assert_eq!(sc.sql_digest().0, "");
+}

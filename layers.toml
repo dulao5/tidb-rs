@@ -132,7 +132,6 @@ blocks = ["D06.2", "D06.3", "D06.4", "D06.6"]
 
 [crate.tidb-observe]
 rank = 10
-planned = true
 blocks = ["D14.2", "D15.2"]
 
 [crate.tidb-statistics]

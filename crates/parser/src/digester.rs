@@ -1,6 +1,58 @@
-//! SQL normalization for log redaction (Go `pkg/parser/digester.go` `Normalize`).
+//! go-file: pkg/parser/digester.go
+//!
+//! SQL normalization for log redaction (`Normalize`) and the SQL / plan digests (`Digest`,
+//! `NormalizeDigest`, `DigestNormalized`). The pooled `sqlDigester` is not kept: its buffer
+//! and hasher are locals of each call.
+
+use sha2::{Digest as _, Sha256};
 
 use crate::lexer::{Ids, Lexer, TokenTable};
+
+/// Digest stores the fixed length hash value.
+///
+/// Go's `*Digest` is a pointer whose `nil` means "no digest"; here that is `Option<Digest>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Digest {
+    b: Vec<u8>,
+    str: String,
+}
+
+/// NewDigest returns a new digest.
+// go: NewDigest L1
+pub fn new_digest(b: Vec<u8>) -> Digest {
+    let str = b.iter().map(|x| format!("{x:02x}")).collect();
+    Digest { b, str }
+}
+
+impl Digest {
+    /// String returns the digest hex string.
+    // go: Digest.String L1
+    pub fn string(&self) -> &str {
+        &self.str
+    }
+
+    /// Bytes returns the digest byte slice.
+    // go: Digest.Bytes L1
+    pub fn bytes(&self) -> &[u8] {
+        &self.b
+    }
+}
+
+/// DigestNormalized generates the digest of a normalized sql.
+/// it will generate a hash on a normalized sql.
+/// Normalize + DigestNormalized equals to NormalizeDigest.
+// go: DigestNormalized L2 (no digester pool: doDigestNormalized is inlined)
+pub fn digest_normalized(normalized: &str) -> Digest {
+    new_digest(Sha256::digest(normalized.as_bytes()).to_vec())
+}
+
+/// NormalizeDigest combines Normalize and DigestNormalized into one method.
+// go: NormalizeDigest L2 (no digester pool: doNormalizeDigest is inlined; normalize is normalize_bytes with redact ON)
+pub fn normalize_digest(sql: &str) -> (String, Digest) {
+    let normalized = normalize_bytes(sql.as_bytes(), "ON", crate::token_table());
+    let digest = new_digest(Sha256::digest(normalized.as_bytes()).to_vec());
+    (normalized, digest)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokKind {
@@ -9,6 +61,9 @@ enum TokKind {
     SingleAt,
     UnderscoreCs,
     Identifier,
+    /// Go's `quotedIdentifier` (a backquoted name): the digester's raw `scan` keeps it apart
+    /// from `identifier`, so `` `null` `` is not a literal.
+    QuotedIdentifier,
     IntLit,
     OtherNumLit,
     StringLit,
@@ -56,12 +111,13 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
             Ok(s) => std::borrow::Cow::Borrowed(s),
             Err(_) => std::borrow::Cow::Owned(crate::go_utf8_replace_per_byte(raw_bytes)),
         };
-        let kind = classify(tok.id, ids);
+        let mut kind = classify(tok.id, ids);
         let lit = if kind == TokKind::Identifier
             && raw_slice.starts_with('`')
             && raw_slice.ends_with('`')
             && raw_slice.len() >= 2
         {
+            kind = TokKind::QuotedIdentifier;
             raw_slice[1..raw_slice.len() - 1]
                 .replace("``", "`")
                 .to_lowercase()
@@ -119,7 +175,7 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
                 out.push_str(&t.lit);
             }
             TokKind::UnderscoreCs => out.push_str("(_charset)"),
-            TokKind::Identifier => {
+            TokKind::Identifier | TokKind::QuotedIdentifier => {
                 out.push('`');
                 out.push_str(&t.lit);
                 out.push('`');
@@ -130,6 +186,7 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
     out
 }
 
+// go-part: Normalize (Go token kinds of the lexer-based Normalize, part of the lexer-based L2 Normalize)
 fn classify(id: u32, ids: Ids) -> TokKind {
     if id == ids.identifier {
         TokKind::Identifier
@@ -158,6 +215,7 @@ fn classify(id: u32, ids: Ids) -> TokKind {
 
 /// Strip outer SQL quotes `'...'` / `"..."` for MARKER mode (Go's scanner produces the unquoted
 /// string literal text in `lit`).
+// go-part: Normalize (Go the scanner's unquoted string literal, part of the lexer-based L2 Normalize)
 fn unquote_sql_string(raw: &str) -> String {
     let bytes = raw.as_bytes();
     if bytes.len() < 2 {
@@ -196,10 +254,12 @@ fn unquote_sql_string(raw: &str) -> String {
     out
 }
 
+// go-part: Normalize (Go sqlDigester.isNumLit, part of the lexer-based L2 Normalize)
 fn is_num_lit(k: TokKind) -> bool {
     matches!(k, TokKind::IntLit | TokKind::OtherNumLit)
 }
 
+// go-part: Normalize (Go sqlDigester.isLit, part of the lexer-based L2 Normalize)
 fn is_lit(t: &NormTok) -> bool {
     is_num_lit(t.kind)
         || matches!(
@@ -210,6 +270,7 @@ fn is_lit(t: &NormTok) -> bool {
         || (t.kind == TokKind::Identifier && t.lit == "null")
 }
 
+// go-part: Normalize (Go sqlDigester.isGenericList, part of the lexer-based L2 Normalize)
 fn is_generic_list(tokens: &[NormTok]) -> bool {
     let n = tokens.len();
     if n < 2 {
@@ -222,6 +283,7 @@ fn is_generic_list(tokens: &[NormTok]) -> bool {
         )
 }
 
+// go-part: Normalize (Go sqlDigester.isGenericListWithCharset, part of the lexer-based L2 Normalize)
 fn is_generic_list_with_charset(tokens: &[NormTok]) -> usize {
     let n = tokens.len();
     if n < 3 {
@@ -252,6 +314,7 @@ fn is_generic_list_with_charset(tokens: &[NormTok]) -> usize {
     to_pop + 3
 }
 
+// go-part: Normalize (Go sqlDigester.isGenericLists, part of the lexer-based L2 Normalize)
 fn is_generic_lists(tokens: &[NormTok]) -> bool {
     let n = tokens.len();
     if n < 4 {
@@ -266,6 +329,7 @@ fn is_generic_lists(tokens: &[NormTok]) -> bool {
         && last4[3].lit == "("
 }
 
+// go-part: Normalize (Go sqlDigester.isPrefixByUnary, part of the lexer-based L2 Normalize)
 fn is_prefix_by_unary(tokens: &[NormTok], curr_kind: TokKind) -> bool {
     if !is_num_lit(curr_kind) {
         return false;
@@ -286,6 +350,7 @@ fn is_prefix_by_unary(tokens: &[NormTok], curr_kind: TokKind) -> bool {
     )
 }
 
+// go-part: Normalize (Go sqlDigester.isOrderOrGroupBy, part of the lexer-based L2 Normalize)
 fn is_order_or_group_by(tokens: &[NormTok]) -> bool {
     let mut back = 2usize;
     loop {
@@ -308,6 +373,7 @@ fn is_order_or_group_by(tokens: &[NormTok]) -> bool {
     }
 }
 
+// go-part: Normalize (Go sqlDigester.reduceLit, part of the lexer-based L2 Normalize)
 fn reduce_lit(tokens: &mut Vec<NormTok>, curr: &mut NormTok, redact: &str) {
     if !is_lit(curr) {
         return;

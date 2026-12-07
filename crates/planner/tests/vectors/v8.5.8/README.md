@@ -54,3 +54,11 @@ so both files were generated locally (the owner's choice in #329); the tracker C
 The two targets hold the same records. `tests/govec_postprocess.rs` counts the records whose
 Rust result is a boundary stub before post-processing (string functions, virtual generated
 columns, partitioned tables, index paths, BatchPointGet) and pins the count per block.
+
+## Domain "explain": plan and SQL digest records (tidb-rs issue 854)
+
+| | |
+|---|---|
+| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/plan-digest`), 907 records (609 before, plus 114 `plan_digest`, 110 `sql_digest`, 73 `plancodec`, 1 `tables`; the earlier records are unchanged) |
+| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared) |
+| `amd64/explain.jsonl.gz` | **still the previous 609-record file**: the new amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the digest records. |

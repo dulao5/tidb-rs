@@ -5,9 +5,10 @@
 //! counters, the plan cache tracker and range fallback handler, the statement cache, the
 //! push-down flags and the stale TSO provider.
 //!
-//! Not yet ported (registered as govec exemptions with the block they wait for): the SQL
-//! and plan digests (`parser.Digest`), the resource group tagger, the logical-plan build
-//! state (model.TableInfo keyed maps, intset), and the statement label (ast).
+//! Not yet ported (registered as govec exemptions with the block they wait for): the
+//! resource group tagger (Top SQL), the logical-plan build state (model.TableInfo keyed
+//! maps, intset), and the statement label (ast). The SQL and plan digests are ported
+//! (specs/D14.2-stmtsummary/spec.md §1).
 //! `UsedStatsInfo` / `UsedStatsInfoForTable` (P1-1, VS2-05) are ported in this file.
 //!
 //! Mapping:
@@ -31,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use tidb_parser::{Digest, normalize_digest};
 
 use tidb_base::contextutil::{
     PlanCacheTracker, RangeFallbackHandler, SQLWarn, WarnAppender, WarnHandlerExt,
@@ -430,7 +432,10 @@ pub struct StatementContext {
     pub exec_retry_count: u64,
     pub exec_success: bool,
 
+    /// `digestMemo`: the normalized SQL and SQL digest, computed once (Go's `sync.Once`).
+    digest_memo: OnceLock<(String, Digest)>,
     plan_normalized: String,
+    plan_digest: Option<Digest>,
     encoded_plan: String,
     plan_hint: String,
     plan_hint_set: bool,
@@ -649,7 +654,9 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         bind_sql: String::new(),
         exec_retry_count: 0,
         exec_success: false,
+        digest_memo: OnceLock::new(),
         plan_normalized: String::new(),
+        plan_digest: None,
         encoded_plan: String::new(),
         plan_hint: String::new(),
         plan_hint_set: false,
@@ -850,7 +857,9 @@ impl StatementContext {
             bind_sql,
             exec_retry_count,
             exec_success,
+            digest_memo,
             plan_normalized,
+            plan_digest,
             encoded_plan,
             plan_hint,
             plan_hint_set,
@@ -989,7 +998,9 @@ impl StatementContext {
         clear_reusable_string(bind_sql);
         *exec_retry_count = 0;
         *exec_success = false;
+        *digest_memo = OnceLock::new();
         clear_reusable_string(plan_normalized);
+        *plan_digest = None;
         clear_reusable_string(encoded_plan);
         clear_reusable_string(plan_hint);
         *plan_hint_set = false;
@@ -1244,6 +1255,34 @@ impl StatementContext {
         lock(&self.stmt_cache).data = Some(HashMap::new());
     }
 
+    /// SQLDigest gets normalized and digest for provided sql.
+    /// it will cache result after first calling.
+    // go: StatementContext.SQLDigest L2 (sync.Once is a OnceLock)
+    pub fn sql_digest(&self) -> (&str, &Digest) {
+        let (normalized, digest) = self
+            .digest_memo
+            .get_or_init(|| normalize_digest(&self.original_sql));
+        (normalized, digest)
+    }
+
+    /// InitSQLDigest sets the normalized and digest for sql.
+    // go: StatementContext.InitSQLDigest L2 (sync.Once is a OnceLock)
+    pub fn init_sql_digest(&self, normalized: String, digest: Digest) {
+        let _ = self.digest_memo.get_or_init(|| (normalized, digest));
+    }
+
+    /// ResetSQLDigest sets the normalized and digest for sql anyway, **DO NOT USE THIS UNLESS YOU KNOW WHAT YOU ARE DOING NOW**.
+    // go: StatementContext.ResetSQLDigest L2 (the memo is replaced: a set OnceLock cannot be overwritten)
+    pub fn reset_sql_digest(&mut self, s: &str) {
+        self.digest_memo = OnceLock::from(normalize_digest(s));
+    }
+
+    /// GetPlanDigest gets the normalized plan and plan digest.
+    // go: StatementContext.GetPlanDigest L1
+    pub fn get_plan_digest(&self) -> (&str, Option<&Digest>) {
+        (&self.plan_normalized, self.plan_digest.as_ref())
+    }
+
     /// GetPlan gets the plan field of stmtctx
     // go: StatementContext.GetPlan L1
     pub fn get_plan(&self) -> Option<Arc<dyn Any + Send + Sync>> {
@@ -1278,6 +1317,15 @@ impl StatementContext {
     // go: StatementContext.SetBinaryPlan L1
     pub fn set_binary_plan(&mut self, binary_plan: String) {
         self.binary_plan = binary_plan;
+    }
+
+    /// SetPlanDigest sets the normalized plan and plan digest.
+    // go: StatementContext.SetPlanDigest L1
+    pub fn set_plan_digest(&mut self, normalized: String, plan_digest: Option<Digest>) {
+        if let Some(plan_digest) = plan_digest {
+            self.plan_normalized = normalized;
+            self.plan_digest = Some(plan_digest);
+        }
     }
 
     /// SetUseChunkAlloc set use chunk alloc status
@@ -1881,12 +1929,6 @@ impl StatementContext {
         if let Some(t) = &self.disk_tracker {
             let _ = t.detach_without_resetting_killer();
         }
-    }
-
-    /// The normalized plan of `SetPlanDigest` (the digest itself waits for `parser.Digest`).
-    // glue: planNormalized of GetPlanDigest without the digest
-    pub fn plan_normalized(&self) -> &str {
-        &self.plan_normalized
     }
 
     /// GetUsedStatsInfo returns the map for recording the used stats during query.

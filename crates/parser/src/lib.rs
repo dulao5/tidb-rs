@@ -93,10 +93,10 @@ pub fn normalize(sql: &str, redact: &str) -> String {
 /// Normalize raw SQL bytes for redacted logging (matching Go `parser.Normalize(sql, redact)`
 /// on arbitrary non-UTF-8 wire bytes).
 pub fn normalize_bytes(sql: &[u8], redact: &str) -> String {
-    static TOKENS: OnceLock<TokenTable> = OnceLock::new();
-    let tt = TOKENS.get_or_init(TokenTable::new);
-    digester::normalize_bytes(sql, redact, tt)
+    digester::normalize_bytes(sql, redact, token_table())
 }
+
+pub use digester::{Digest, digest_normalized, new_digest, normalize_digest};
 
 /// Normalize a MySQL/TiDB charset name for parser encoding lookup: ASCII-lowercases and maps
 /// `"utf8mb3"` to `"utf8"` (matching Go `pkg/parser/yy_parser.go` / `charset.FindEncoding`).

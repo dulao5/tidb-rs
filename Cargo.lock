@@ -4317,6 +4317,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-observe"
+version = "0.0.0"
+dependencies = [
+ "tidb-base",
+]
+
+[[package]]
 name = "tidb-parser"
 version = "0.0.0"
 dependencies = [
@@ -4325,6 +4332,7 @@ dependencies = [
  "lrtable",
  "parking_lot 0.12.5",
  "serde_json",
+ "sha2",
  "tidb-base",
 ]
 
@@ -4338,6 +4346,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "protobuf",
  "serde_json",
+ "sha2",
  "smallvec",
  "tidb-base",
  "tidb-chunk",
@@ -4351,6 +4360,7 @@ dependencies = [
  "tidb-memory",
  "tidb-metrics",
  "tidb-model",
+ "tidb-observe",
  "tidb-parser",
  "tidb-privilege",
  "tidb-runtime",

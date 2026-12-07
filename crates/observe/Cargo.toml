@@ -1,0 +1,15 @@
+[package]
+name = "tidb-observe"
+version = "0.0.0"
+description = "Port of Go TiDB v8.5.8 slow log, statements summary and Top SQL (block D14.2); so far the plan codec's normalization (pkg/util/plancodec) used by the plan digest"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# kv.StoreType (plancodec.EncodeTaskTypeForNormalize).
+tidb-base = { workspace = true }
+
+[lints]
+workspace = true

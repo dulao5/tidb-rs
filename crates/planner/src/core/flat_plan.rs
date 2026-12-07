@@ -171,6 +171,37 @@ pub fn flatten_physical_plan(
     Some(res)
 }
 
+/// FlattenPhysicalPlan of an `Execute` plan (the EXECUTE of a prepared statement), which is
+/// not a physical plan here. Go's `flattenRecursively` skips the Execute operator itself
+/// (`flattenSingle`: it has no explain ID) and flattens its inner plan as a root child, at
+/// depth 1 with the parent's context (`case *Execute`, flat_plan.go:419).
+// glue: the Execute arm of Go's FlattenPhysicalPlan / flattenRecursively (Execute is not a PhysicalPlan here)
+pub fn flatten_execute_plan(
+    inner: Option<&PhysicalPlanRef>,
+    build_side_first: bool,
+) -> FlatPhysicalPlan {
+    let mut res = FlatPhysicalPlan {
+        build_side_first,
+        in_execute: true,
+        ..Default::default()
+    };
+    let mut target = FlatPlanTree::default();
+    if let Some(inner) = inner {
+        let child_ctx = OperatorCtx {
+            depth: 1,
+            label: OperatorLabel::Empty,
+            is_root: true,
+            store_type: kv::TiDB,
+            req_type: Cop,
+            indent: String::new(),
+            is_last_child: true,
+        };
+        res.flatten_recursively(inner, &child_ctx, &mut target);
+    }
+    res.main = target;
+    res
+}
+
 impl FlatPhysicalPlan {
     // go: FlatPhysicalPlan.flattenSingle L1
     fn flatten_single(&self, p: &PhysicalPlanRef, info: &OperatorCtx) -> Option<FlatOperator> {

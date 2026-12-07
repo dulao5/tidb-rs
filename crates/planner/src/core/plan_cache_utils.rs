@@ -245,8 +245,7 @@ pub struct PointGetExecutorCache {
 ///
 /// Not ported (with the reason): `BindingInfo` (bindings, D13.2), `SnapshotTSEvaluator`
 /// (stale read, D05.4: the preprocessor returns none), `tables` (the table statistics of the
-/// plan cache key, A3), `NormalizedPlan` / `PlanDigest` (written when a plan is put into the
-/// cache, A3).
+/// plan cache key, A3).
 pub struct PlanCacheStmt {
     pub prepared_ast: Prepared,
     pub resolve_ctx: ContextRef,
@@ -281,6 +280,10 @@ pub struct PlanCacheStmt {
     pub has_subquery: bool,
 
     pub normalized_sql: String,
+    /// The normalized plan and plan digest of the plan generated for the cache
+    /// (`generateNewPlan`), set on the statement context on a cache hit.
+    pub normalized_plan: String,
+    pub plan_digest: Option<tidb_parser::Digest>,
     /// `SQLDigest`.
     pub sql_digest: String,
     pub for_update_read: bool,
@@ -346,6 +349,8 @@ impl Default for PlanCacheStmt {
             limit_params: Vec::new(),
             has_subquery: false,
             normalized_sql: String::new(),
+            normalized_plan: String::new(),
+            plan_digest: None,
             sql_digest: String::new(),
             for_update_read: false,
             stmt_text: String::new(),
@@ -688,6 +693,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         parse_charset_connection,
         parse_collation_connection,
         normalized_sql,
+        normalized_plan: String::new(),
+        plan_digest: None,
         sql_digest: digest,
         for_update_read,
         stmt_cacheable: cacheable,
