@@ -2782,15 +2782,18 @@ fn ported_domain_only_with_the_new_stack_on() {
     assert!(NewStackMode::Strict.uses_ported_domain());
 }
 
-/// Non-`ANALYZE` `EXPLAIN <SELECT>` routes to the new stack when the inner `SELECT` passes
-/// `ast_precheck`, while `EXPLAIN ANALYZE`, `EXPLAIN FOR CONNECTION`, and `DESC <table>` stay
-/// blocked from the new stack (`Reason::Kind`).
+/// `EXPLAIN [ANALYZE] <SELECT>` routes to the new stack when the inner `SELECT` passes
+/// `ast_precheck`, while `EXPLAIN ANALYZE` of DML, `EXPLAIN FOR CONNECTION`, and `DESC <table>`
+/// stay off the new stack (`Reason::Kind`).
 #[test]
-fn explain_routing_unlocks_read_only_and_keeps_analyze_blocked() {
+fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-        // Non-ANALYZE EXPLAIN (and DESC <SELECT>) of a candidate SELECT route to the new stack.
+        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT route to the new stack.
         for sql in [
             format!("EXPLAIN {POINT}"),
+            format!("EXPLAIN ANALYZE {POINT}"),
+            format!("EXPLAIN ANALYZE FORMAT = 'brief' {POINT}"),
+            format!("EXPLAIN ANALYZE FORMAT = 'tidb_json' {POINT}"),
             format!("EXPLAIN FORMAT = 'brief' {POINT}"),
             format!("EXPLAIN FORMAT = 'verbose' {POINT}"),
             format!("EXPLAIN FORMAT = 'dot' {POINT}"),
@@ -2809,10 +2812,12 @@ fn explain_routing_unlocks_read_only_and_keeps_analyze_blocked() {
             );
         }
 
-        // EXPLAIN ANALYZE, EXPLAIN FOR CONNECTION, and table DESC stay off the new stack.
+        // EXPLAIN ANALYZE of DML, EXPLAIN FOR CONNECTION, and table DESC stay off the new
+        // stack.
         for sql in [
-            format!("EXPLAIN ANALYZE {POINT}"),
-            format!("EXPLAIN ANALYZE FORMAT = 'brief' {POINT}"),
+            "EXPLAIN ANALYZE UPDATE sbtest1 SET k = k + 1 WHERE id = 1".to_owned(),
+            "EXPLAIN ANALYZE DELETE FROM sbtest1 WHERE id = 1".to_owned(),
+            "EXPLAIN ANALYZE INSERT INTO sbtest1 (id) VALUES (1)".to_owned(),
             "EXPLAIN FOR CONNECTION 1".to_owned(),
             "DESC sbtest1".to_owned(),
             "EXPLAIN sbtest1".to_owned(),
