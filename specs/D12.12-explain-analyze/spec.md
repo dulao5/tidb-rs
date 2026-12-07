@@ -12,7 +12,7 @@
 1. 数据这一侧大部分已经移植：`RuntimeStatsColl` 与各种 `RuntimeStats`（D14.0）、cop 任务的统计（D07.2 / D07.3）、每个算子 `exec::next` 的时间 / 行数 / 循环次数、算子自己的统计（IndexLookUp、HashAgg、HashJoin v1、IndexJoin、IndexHashJoin、Projection）、按 plan id 挂的内存 tracker。缺的是三样：**语句本身**（执行子计划后再输出带运行时列的行）、**client-rust 拿不到的 KV 客户端统计**（`rpc_info`、按类型的 backoff、点查的快照统计），以及**路由**（原型的预检查现在拒绝 `EXPLAIN ANALYZE`）。
 2. 分五个部分：EA1 语句与输出（先做）；EA2 cop 请求的 RPC 与 backoff 统计、EA3 点查 / 批量点查的快照统计（两者都要改 client-rust fork，之后做）；EA4 对照工具（新代码，不是移植）；EA5 路由与算子核对（在 EA1、EA4 之后）。
 3. 输出中每次运行都会变的值（所有时间）不比较；算子树、`id`、`estRows`、`task`、`access object`、`operator info`、列元数据逐字节比较；`execution info` 比较键的集合与结构，计数类的值在 Go 自身多次运行稳定时逐值比较（§5）。
-4. 需要负责人决定两点（§9.1）：RU 字段怎么显示；EA1 是否先于 EA2 / EA3 上线（上线期间 `rpc_info`、backoff 与点查的 TiKV 统计缺失）。
+4. 负责人已定（§9.1）：输出 `RU:0.00`；EA1 先于 EA2 / EA3 上线，缺的字段登记临时裁定。
 
 ## 1. 目标与范围
 
@@ -201,6 +201,8 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 ## 9. 决定
 
 ### 9.1 需要负责人决定
+
+**负责人已定（2026-12-07，Raft 卡片 070df9ef）**：决定 1 选 A（输出 `RU:0.00`，登记临时裁定，N10 完成后撤销）；决定 2 选 A（EA1 + EA5 先上线，缺的字段登记临时裁定，EA2 / EA3 合入时逐个撤销）。裁定条目随 EA1 的 PR 写入 `docs/testing/rulings.toml`，并配钉住差异的测试。
 
 **决定 1：根算子一行的 `RU:` 字段**（与 Go 的用户可见差异）
 
