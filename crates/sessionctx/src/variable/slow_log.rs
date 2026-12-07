@@ -2,9 +2,9 @@
 //!
 //! The slow log record (D14.2, the slow log writer): `SlowQueryLogItems`,
 //! `SessionVars.SlowLogFormat`, `writeSlowLogItem`, `kvExecDetailFormat`, the `Setter`s of
-//! `SlowLogRuleFieldAccessors`, the warning collection and the threshold matchers. The rule
-//! matching (`Match` of the accessors) belongs to the rule part of the slow log (SL-2); the
-//! rule parser is in [`super::slow_log_rules`].
+//! `SlowLogRuleFieldAccessors` and their `Match`, the warning collection and the threshold
+//! matchers. The rule parser is in [`super::slow_log_rules`]; matching a rule set
+//! (`Match`, `ShouldWriteSlowLog`) is the executor's (`adapter_slow_log`).
 //!
 //! Fields tidb-rs cannot collect yet are not written: the record lists them in one
 //! `# Blocked_fields: a,b,...` line before `Succ` (owner decision 2026-12-07, D14.2 spec
@@ -1043,7 +1043,7 @@ pub fn write_slow_log_item(buf: &mut String, key: &str, value: &str) {
 pub type SlowLogFieldSetter = fn(&SlowLogCtx, &SessionVars, &mut SlowQueryLogItems);
 
 /// The `Setter` of `makeExecDetailAccessor`.
-// go: makeExecDetailAccessor L2 (the Setter only; Parse is in slow_log_rules, Match is the rule part of the slow log)
+// go: makeExecDetailAccessor L2 (the Setter; Parse is in slow_log_rules, the Match is exec_detail_match)
 fn exec_detail_setter(_: &SlowLogCtx, se_vars: &SessionVars, items: &mut SlowQueryLogItems) {
     if items.exec_detail.is_none() {
         items.exec_detail = Some(se_vars.stmt_ctx().get_exec_details());
@@ -1072,7 +1072,7 @@ fn disk_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItem
 /// collected: the storage client adapter does not measure them, and the server puts no value
 /// in the context. Go's server always has one, so the three fields Go always writes are
 /// blocked instead of written as zero.
-// go: makeKVExecDetailAccessor L2 (the Setter only, see exec_detail_setter)
+// go: makeKVExecDetailAccessor L2 (the Setter; the Match is kv_exec_detail_match)
 fn kv_exec_detail_setter(ctx: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
     if items.kv_exec_detail.is_none() {
         match ctx.kv_exec_details {
@@ -1139,6 +1139,257 @@ pub const SLOW_LOG_RULE_FIELD_SETTERS: &[(&str, SlowLogFieldSetter)] = &[
     ("write_size", exec_detail_setter),
     ("prewrite_region", exec_detail_setter),
 ];
+
+/// The `Match` of a `SlowLogFieldAccessor`: whether the field in the items (or the session)
+/// meets the threshold.
+pub type SlowLogFieldMatcher = fn(&SessionVars, &SlowQueryLogItems, &Threshold) -> bool;
+
+/// The string of a string threshold (`threshold.(string)`): the parser of a string field
+/// gives a string; Go panics on another type.
+// glue: the type assertion threshold.(string)
+fn threshold_string(threshold: &Threshold) -> &str {
+    match threshold {
+        Threshold::Str(s) => s,
+        other => unreachable!("a string field's threshold is a string, got {other:?}"),
+    }
+}
+
+/// The `Match` of `makeExecDetailAccessor`.
+// go-part: makeExecDetailAccessor L1 (the Match)
+fn exec_detail_match(
+    items: &SlowQueryLogItems,
+    threshold: &Threshold,
+    m: fn(&ExecDetails, &Threshold) -> bool,
+) -> bool {
+    match &items.exec_detail {
+        None => match_zero(threshold),
+        Some(d) => m(d, threshold),
+    }
+}
+
+/// The `Match` of `makeKVExecDetailAccessor`.
+// go-part: makeKVExecDetailAccessor L1 (the Match)
+fn kv_exec_detail_match(
+    items: &SlowQueryLogItems,
+    threshold: &Threshold,
+    m: fn(&clientgo::ExecDetails, &Threshold) -> bool,
+) -> bool {
+    match &items.kv_exec_detail {
+        None => match_zero(threshold),
+        Some(d) => m(d, threshold),
+    }
+}
+
+/// `ok && matchGE(threshold, v)` of a signed count converted with `uint64FromNonNegative`.
+// glue: the uint64FromNonNegative / matchGE pair of the key and commit accessors
+fn match_ge_non_negative(threshold: &Threshold, v: i64) -> bool {
+    match uint64_from_non_negative(v) {
+        Some(u) => match_ge(threshold, &MatchValue::U64(u)),
+        None => false,
+    }
+}
+
+/// The `Match` of each accessor of `SlowLogRuleFieldAccessors`, keyed by the lower-cased field
+/// name (`Plan_digest`'s is registered by the executor, Go's `init` of
+/// `adapter_slow_log.go`). Every field the rule parser accepts has one.
+// go-part: SlowLogRuleFieldAccessors L1 (the Match of each accessor)
+pub const SLOW_LOG_RULE_FIELD_MATCHERS: &[(&str, SlowLogFieldMatcher)] = &[
+    ("conn_id", |se_vars, _, threshold| {
+        match_ge(threshold, &MatchValue::U64(se_vars.connection_id))
+    }),
+    ("session_alias", |se_vars, _, threshold| {
+        match_equal(threshold, &MatchValue::Str(&se_vars.session_alias))
+    }),
+    ("db", |se_vars, _, threshold| {
+        match_equal(
+            &Threshold::Str(tidb_base::gostd::to_lower(threshold_string(threshold))),
+            &MatchValue::Str(&tidb_base::gostd::to_lower(&se_vars.current_db)),
+        )
+    }),
+    ("exec_retry_count", |_, items, threshold| {
+        match_ge(threshold, &MatchValue::U64(items.exec_retry_count))
+    }),
+    ("query_time", |_, items, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(items.time_total)),
+        )
+    }),
+    ("parse_time", |se_vars, _, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(se_vars.duration_parse)),
+        )
+    }),
+    ("compile_time", |se_vars, _, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(se_vars.duration_compile)),
+        )
+    }),
+    ("rewrite_time", |_, items, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(items.rewrite_info.duration_rewrite)),
+        )
+    }),
+    ("optimize_time", |se_vars, _, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(se_vars.duration_optimization)),
+        )
+    }),
+    ("wait_ts", |se_vars, _, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(se_vars.duration_wait_ts)),
+        )
+    }),
+    ("is_internal", |se_vars, _, threshold| {
+        match_equal(threshold, &MatchValue::Bool(se_vars.in_restricted_sql))
+    }),
+    ("digest", |_, items, threshold| {
+        match_equal(threshold, &MatchValue::Str(&items.digest))
+    }),
+    ("num_cop_tasks", |_, items, threshold| {
+        match &items.cop_tasks {
+            None => match_zero(threshold),
+            Some(cop_tasks) => match_ge(threshold, &MatchValue::I64(cop_tasks.num_cop_tasks)),
+        }
+    }),
+    ("mem_max", |_, items, threshold| {
+        match_ge(threshold, &MatchValue::I64(items.mem_max))
+    }),
+    ("disk_max", |_, items, threshold| {
+        match_ge(threshold, &MatchValue::I64(items.disk_max))
+    }),
+    ("write_sql_response_total", |_, items, threshold| {
+        match_ge(
+            threshold,
+            &MatchValue::F64(duration_seconds(items.write_sql_resp_total)),
+        )
+    }),
+    ("succ", |_, items, threshold| {
+        match_equal(threshold, &MatchValue::Bool(items.succ))
+    }),
+    ("resource_group", |_, items, threshold| {
+        match_equal(
+            &Threshold::Str(tidb_base::gostd::to_lower(threshold_string(threshold))),
+            &MatchValue::Str(&tidb_base::gostd::to_lower(&items.resource_group_name)),
+        )
+    }),
+    // The following fields are related to util.ExecDetails.
+    ("kv_total", |_, items, threshold| {
+        kv_exec_detail_match(items, threshold, |d, threshold| {
+            match_ge(
+                threshold,
+                &MatchValue::F64(duration_seconds(d.wait_kv_resp_duration)),
+            )
+        })
+    }),
+    ("pd_total", |_, items, threshold| {
+        kv_exec_detail_match(items, threshold, |d, threshold| {
+            match_ge(
+                threshold,
+                &MatchValue::F64(duration_seconds(d.wait_pd_resp_duration)),
+            )
+        })
+    }),
+    // The following fields are related to execdetails.ExecDetails.
+    ("process_time", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| {
+            match_ge(
+                threshold,
+                &MatchValue::F64(duration_seconds(
+                    d.details_need_p90.time_detail.process_time,
+                )),
+            )
+        })
+    }),
+    ("backoff_time", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| {
+            match_ge(
+                threshold,
+                &MatchValue::F64(duration_seconds(d.backoff_time)),
+            )
+        })
+    }),
+    ("total_keys", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.scan_detail {
+            None => match_zero(threshold),
+            Some(scan) => match_ge_non_negative(threshold, scan.total_keys),
+        })
+    }),
+    ("process_keys", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.scan_detail {
+            None => match_zero(threshold),
+            Some(scan) => match_ge_non_negative(threshold, scan.processed_keys),
+        })
+    }),
+    ("cop_mvcc_read_amplification", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.scan_detail {
+            Some(scan) if scan.processed_keys > 0 => match_ge(
+                threshold,
+                &MatchValue::F64(scan.total_keys as f64 / scan.processed_keys as f64),
+            ),
+            _ => match_zero(threshold),
+        })
+    }),
+    ("prewrite_time", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.commit_detail {
+            None => match_zero(threshold),
+            Some(c) => match_ge(
+                threshold,
+                &MatchValue::F64(duration_seconds(c.prewrite_time)),
+            ),
+        })
+    }),
+    ("commit_time", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.commit_detail {
+            None => match_zero(threshold),
+            Some(c) => match_ge(threshold, &MatchValue::F64(duration_seconds(c.commit_time))),
+        })
+    }),
+    ("write_keys", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.commit_detail {
+            None => match_zero(threshold),
+            Some(c) => match_ge_non_negative(threshold, c.write_keys),
+        })
+    }),
+    ("write_size", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.commit_detail {
+            None => match_zero(threshold),
+            Some(c) => match_ge_non_negative(threshold, c.write_size),
+        })
+    }),
+    ("prewrite_region", |_, items, threshold| {
+        exec_detail_match(items, threshold, |d, threshold| match &d.commit_detail {
+            None => match_zero(threshold),
+            Some(c) => match_ge_non_negative(threshold, i64::from(c.prewrite_region_num)),
+        })
+    }),
+];
+
+/// The `Match` of the accessor of a lower-cased field name
+/// (`SlowLogRuleFieldAccessors[field].Match`); `None` for the executor's `plan_digest` and
+/// unknown fields.
+// glue: lookup in SLOW_LOG_RULE_FIELD_MATCHERS
+pub fn slow_log_rule_field_matcher(field: &str) -> Option<SlowLogFieldMatcher> {
+    SLOW_LOG_RULE_FIELD_MATCHERS
+        .iter()
+        .find(|(f, _)| *f == field)
+        .map(|(_, m)| *m)
+}
+
+/// The `Setter` of the accessor of a lower-cased field name, `None` when the accessor has
+/// none (or is the executor's `plan_digest`).
+// glue: lookup in SLOW_LOG_RULE_FIELD_SETTERS
+pub fn slow_log_rule_field_setter(field: &str) -> Option<SlowLogFieldSetter> {
+    SLOW_LOG_RULE_FIELD_SETTERS
+        .iter()
+        .find(|(f, _)| *f == field)
+        .map(|(_, m)| *m)
+}
 
 #[cfg(test)]
 #[path = "slow_log_tests.rs"]

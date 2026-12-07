@@ -28,6 +28,7 @@ pub mod metrics;
 pub mod mvmap;
 pub mod mysql;
 pub mod panic_guard;
+pub mod rate;
 pub mod redact;
 pub mod selection;
 pub mod structured_log;

@@ -2,7 +2,7 @@
 # Regenerate with scripts/check_stub_ratchet.py --write after removing stubs.
 area	stubs
 chunk	3
-executor	120
+executor	117
 expr-pushdown	1
 expression	5
 infoschema	16
@@ -10,7 +10,7 @@ observe	5
 planner	276
 poc/session	2
 session	23
-sessionctx	5
+sessionctx	7
 sessiontxn	10
 statistics	3
 store	3

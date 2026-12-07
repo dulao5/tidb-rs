@@ -16,6 +16,7 @@ use tidb_base::structured_log::{LogField, LogLevel, LogRecord, LogTarget, Struct
 use crate::bridges;
 use crate::encoder::{self, EncoderConfig, Entry, LogFormat, OwnedLogField};
 use crate::panic_hook;
+use crate::sampler::{Sampler, new_sampler_with_options};
 use crate::sink::{self, LogSink, StdoutSink};
 use crate::slow_query_logger::{SlowQueryLogger, new_slow_query_logger};
 
@@ -422,6 +423,9 @@ pub fn slow_query_logger() -> Option<Arc<SlowQueryLogger>> {
 pub struct ContextLogger {
     bound: Vec<OwnedLogField>,
     target: LogTargetProxy,
+    /// The sampling core wrapped around the logger (`zap.WrapCore` of
+    /// `zapcore.NewSamplerWithOptions`), shared by the loggers derived from it.
+    sampler: Option<Arc<Sampler>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -454,6 +458,7 @@ impl ContextLogger {
         Self {
             bound: Vec::new(),
             target: LogTargetProxy::ErrVerbose,
+            sampler: None,
         }
     }
 
@@ -462,6 +467,7 @@ impl ContextLogger {
         Self {
             bound: Vec::new(),
             target: LogTargetProxy::General,
+            sampler: None,
         }
     }
 
@@ -473,6 +479,7 @@ impl ContextLogger {
                 OwnedLogField::string("session_alias", session_alias),
             ],
             target: LogTargetProxy::Main,
+            sampler: None,
         }
     }
 
@@ -484,6 +491,14 @@ impl ContextLogger {
 
     /// Emit a structured log entry with this logger's bound fields prepended before `fields`.
     pub fn emit(&self, level: LogLevel, file: &str, line: u32, msg: &str, fields: &[LogField<'_>]) {
+        if let Some(sampler) = &self.sampler {
+            // The sampling core counts only the entries of an enabled level.
+            if !core().enabled(self.target.as_target(), level)
+                || !sampler.check(level, msg, unix_nano_now())
+            {
+                return;
+            }
+        }
         let extra: Vec<LogField<'_>> = self.bound.iter().map(OwnedLogField::as_field).collect();
         core().emit_with_bound(
             &LogRecord {
@@ -497,6 +512,66 @@ impl ContextLogger {
             },
             &extra,
         );
+    }
+}
+
+/// `time.Now().UnixNano()`: the time of a log entry (zap's `Entry.Time`).
+// glue: the wall-clock entry time of the sampling core
+fn unix_nano_now() -> i64 {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// SampleLoggerFactory returns a factory function that creates a sample logger.
+/// the logger is used to sample the log to avoid too many logs, it will only log
+/// the first 'first' log entries with the same level and message in 'tick' time.
+/// NOTE: Because we need to record the log count with the same level and message
+/// in this specific logger, the returned factory function will only create one logger.
+/// this logger support at most 4096 types of logs with the same level and message.
+///
+/// The factory is a value holding Go's `sync.Once` and logger; [`SampleLoggerFactory::get`]
+/// is the returned function. The bound fields are given as a constructor (a `static`
+/// factory cannot hold owned fields).
+// go: SampleLoggerFactory L2 (a struct with the once instead of a returned closure)
+pub struct SampleLoggerFactory {
+    tick: tidb_base::gostd::time::Duration,
+    first: i64,
+    fields: fn() -> Vec<OwnedLogField>,
+    logger: std::sync::OnceLock<ContextLogger>,
+}
+
+impl SampleLoggerFactory {
+    /// The factory of a logger sampling `first` entries per level and message each `tick`,
+    /// with the fields `fields()` bound.
+    // glue: the arguments of SampleLoggerFactory
+    pub const fn new(
+        tick: tidb_base::gostd::time::Duration,
+        first: i64,
+        fields: fn() -> Vec<OwnedLogField>,
+    ) -> Self {
+        Self {
+            tick,
+            first,
+            fields,
+            logger: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The sampled logger, created once: `BgLogger().With(fields...).With(zap.String("sampled",
+    /// "")).WithOptions(sampleCore)`.
+    // glue: the function SampleLoggerFactory returns
+    pub fn get(&self) -> &ContextLogger {
+        self.logger.get_or_init(|| {
+            let mut logger = ContextLogger::bg();
+            for f in (self.fields)() {
+                logger = logger.with_field(f);
+            }
+            let mut logger = logger.with_field(OwnedLogField::string("sampled", ""));
+            logger.sampler = Some(Arc::new(new_sampler_with_options(self.tick, self.first, 0)));
+            logger
+        })
     }
 }
 
