@@ -1532,7 +1532,7 @@ impl SessionCore {
             time,
             state: vars.status(),
             info: sql.to_owned(),
-            digest: String::new(),
+            digest: sc.sql_digest().1.string().to_owned(),
             max_execution_time,
             redact_sql: vars.enable_redact_log.clone(),
             session_alias: vars.session_alias.clone(),
@@ -2851,8 +2851,16 @@ impl Session {
         pre_guard.disarm();
         drop(pre_guard);
 
-        // StmtCtx.SQLDigest: the normalized digest (parser.NormalizeDigest, D02.1).
-        let digest = String::new();
+        // normalizedSQL, digest := StmtCtx.SQLDigest() (normalizedSQL is Top SQL's, D14.2).
+        let digest = self
+            .core
+            .sctx
+            .vars
+            .stmt_ctx()
+            .sql_digest()
+            .1
+            .string()
+            .to_owned();
         let cmd_byte = self.core.sctx.vars.command_value as u8;
         // Top SQL, plan replayer capture, optimizer debug trace: D14.2 / D13.x / D09.13.
 

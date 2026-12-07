@@ -122,7 +122,7 @@ Go v8.5.8 只用第一条被关闭语句的 `PlanCacheStmt` 计算 key，之后�
 ## 5. 与 Go 的差异（均在代码中标注）
 
 1. 不缓存（§1.2）：EXECUTE 从不命中，`@@last_plan_from_cache` 恒为 0。
-2. `parser.NormalizeDigest` 未移植（D02.2）：`NormalizedSQL` / `SQLDigest` 为空，只影响 Top SQL、语句摘要和 cache key，新栈都没有。
+2. `parser.NormalizeDigest`：已照 Go 计算 `NormalizedSQL` / `SQLDigest`（#864，D14.2 spec §4），EXECUTE 时由 `ResetContextOfStmt` 的 `InitSQLDigest` 设到语句上下文。
 3. 语句标签 `stmtctx.GetStmtLabel` 只有 SELECT（其余 `blocked-by:D12.0`）。
 4. `checkPreparedPriv`：没有权限管理器（D04.1，与 Go 未注册权限管理器时相同），`CheckTableLock` 属写路径。
 5. `PlanBuilder.Build` 还不返回计划：`GeneratePlanCacheStmtWithAST` 在 Build 之后返回 `blocked-by:D09.1`，而不是带着空的列定义继续。
@@ -148,7 +148,7 @@ Go v8.5.8 只用第一条被关闭语句的 `PlanCacheStmt` 计算 key，之后�
 | `isPhysicalPlanCacheable` 的 TableReader / TableScan | D10.1 | 物理算子（VS1-27） |
 | `IsASTCacheable` 的 hint、`Unported` 节点 | D13.3、D02.2 | hint 解析、Rust AST |
 | `PrepareExec` 的解析错误 / warning | D02.1 | 错误文本 |
-| `NormalizeDigest`、`GetStmtLabel` | D02.2、D12.0 | 见 §5 |
+| `GetStmtLabel` | D12.0 | 见 §5 |
 | `GeneratePlanCacheStmtWithAST` 的 `?` 个数核对（Go 没有，§5 第 9 条） | D02.2 | `Walker` 代替 visitor，漏掉的 `?` 会编错号；只在遍历与解析器的个数不同时触发 |
 
 ## 7. 验收

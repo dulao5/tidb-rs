@@ -247,3 +247,39 @@ fn sql_and_plan_digests() {
     assert_eq!(sc.get_plan_digest(), ("", None));
     assert_eq!(sc.sql_digest().0, "");
 }
+
+/// GetResourceGroupTagger: the plan digest (nil when not computed) and the SQL digest of a
+/// statement with text; the encoded tag carries both, as Go's `EncodeTagWithKey`.
+#[test]
+fn resource_group_tagger_carries_the_digests() {
+    // No text, no plan digest: neither digest is set.
+    let sc = stmtctx::new_stmt_ctx();
+    let tagger = sc.get_resource_group_tagger();
+    assert_eq!(tagger.sql_digest(), None);
+    assert_eq!(tagger.plan_digest(), None);
+
+    let mut sc = stmtctx::new_stmt_ctx();
+    sc.original_sql = "SELECT a FROM t WHERE b = 1".to_owned();
+    let pd = tidb_parser::digest_normalized("0\t36\t0\t\n");
+    sc.set_plan_digest("0\t36\t0\t\n".to_owned(), Some(pd.clone()));
+    let sd = tidb_parser::digest_normalized("select `a` from `t` where `b` = ?");
+    let tagger = sc.get_resource_group_tagger();
+    assert_eq!(tagger.sql_digest(), Some(sd.bytes()));
+    assert_eq!(tagger.plan_digest(), Some(pd.bytes()));
+
+    // tipb.ResourceGroupTag: sql_digest (field 1), plan_digest (field 2), table_id (field 4,
+    // always written).
+    let mut want = vec![0x0a, 32];
+    want.extend_from_slice(sd.bytes());
+    want.extend_from_slice(&[0x12, 32]);
+    want.extend_from_slice(pd.bytes());
+    want.extend_from_slice(&[0x20, 0]);
+    assert_eq!(
+        tagger.encode_tag_with_key_parts(
+            &[],
+            0,
+            tipb::ResourceGroupTagLabel::ResourceGroupTagLabelUnknown
+        ),
+        want
+    );
+}

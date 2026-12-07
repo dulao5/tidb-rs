@@ -21,7 +21,7 @@
 
 各算子的 `ExplainNormalizedInfo`、`FlattenPhysicalPlan` 已在 EXPLAIN 输出（D10.9）中移植，本部分直接使用。
 
-不在本部分：`StatementContext.GetResourceGroupTagger` 与 `ResourceGroupTagBuilder` 的 digest 参数（Top SQL 的 resource group tag，tasks.md P1-1 / P1-2，随 Top SQL 做）；`ExecStmt.GetPlanDigest`（statements summary 的 `StmtExecLazyInfo`）、`getSQLPlanDigest`（Top SQL）；plancodec 的编码 / 解码（slow log 的 `Plan` 字段，#855）；digester 中绑定和 plan replayer 用的归一化（SQL plan management）。
+不在本部分：`StatementContext.GetResourceGroupTagger` 与 `ResourceGroupTagBuilder` 的 digest 参数（后来在 §4 接上）；`ExecStmt.GetPlanDigest`（statements summary 的 `StmtExecLazyInfo`）、`getSQLPlanDigest`（Top SQL）；plancodec 的编码 / 解码（slow log 的 `Plan` 字段，#855）；digester 中绑定和 plan replayer 用的归一化（SQL plan management）。
 
 ### 1.3 设计
 
@@ -195,3 +195,46 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - 列定义全部移植，未采集的列在读取器创建时报 `blocked`，不在值上返回 0（§3.4）。
 - `StatementContext.stmt_type` 改为加锁字段（§3.3 第 2 条）。
 - 会话和规划器中已有的 `GetStmtLabel` 桩（`tidb-session::glue::get_stmt_label`、`plan_cache_utils::get_stmt_label`，D12.0）本部分不改：改了会让 SET / SHOW / USE 等语句在新栈上走得更远，属于路由变化，另开任务。
+
+## 4. 第三部分：接上等 SQL digest 的边界（#864）
+
+### 4.1 目标
+
+§1 移植了 `parser.NormalizeDigest` 和语句上下文的 `SQLDigest` 之后，其他块里只因为"还没有 SQL digest"而停下或留空的地方，按 Go 接上。每处都调用已有的翻译（`tidb_parser::normalize_digest`、`StatementContext::sql_digest` / `init_sql_digest` / `get_plan_digest`），不另写。
+
+### 4.2 接上的地方（逐个 Go 函数）
+
+| Go 函数 | 所属块 | Rust 位置 | 以前 | 现在 |
+|---|---|---|---|---|
+| `ExecStmt.GetTextToLog`（`adapter.go:2164`） | D12.0 | `tidb-executor::adapter` | `tidb_redact_log=ON` 时 `blocked-by:D02.1` | `keepHint=false` 取 `StmtCtx.SQLDigest()` 的归一化文本；`keepHint=true` 仍是边界（见 4.3） |
+| `ExecStmt.getLazyStmtText`（`adapter.go:2184`） | D12.0 | 同上 | `tidb_redact_log=ON` 时 `blocked-by:D02.1` | 照 Go：`SetText(SQLDigest 的归一化文本)`；statements summary 的 `QUERY_SAMPLE_TEXT` 随之与 Go 相同 |
+| `checkPlanReplayerCaptureTask` / `checkPlanReplayerContinuesCapture`（`adapter.go:2297`、`2329`） | D12.0 | 同上 | 取 digest 处 `blocked-by:D02.1`（`plan_replayer_task_key`，已删） | 照 Go 用语句上下文的 SQL digest 和 plan digest 组成 key、匹配任务；匹配后停在 dump 任务的边界（`blocked-by:X`，不变） |
+| `GeneratePlanCacheStmtWithAST`（`plan_cache_utils.go:135`） | D13.1 | `tidb-planner::core::plan_cache_utils` | `NormalizedSQL` / `SQLDigest` 为空（`blocked-by:D02.2`） | `parser.NormalizeDigest(prepared.Stmt.Text())`；Go 的 `Text()` 就是传进来的 `paramSQL`（`PrepareExec` 传 `stmt0.Text()`），用 `param_sql_text` |
+| `ResetContextOfStmt` 的 `sc.InitSQLDigest`（`select.go:1055`） | D12.0 | `tidb-executor::select` | 两者为空，不设 | EXECUTE 时用预处理语句的归一化文本和 digest 初始化语句上下文 |
+| `session.ExecuteStmt` 的 `SQLDigest`（`session.go:2047`、`2083`） | D05.3 | `tidb-session::session` | digest 传空串，`LazyTxn.onStmtStart` 直接返回 | 传 `digest.String()`：事务信息（`information_schema.tidb_trx` 的 `CURRENT_SQL_DIGEST` / `ALL_SQL_DIGESTS`）记下语句 digest |
+| `session.SetProcessInfo` 的 `pi.Digest`（`session.go:1482`） | D05.3 | 同上 | 空串 | `StmtCtx.SQLDigest()` 的 digest（`information_schema.processlist` 的 `DIGEST`） |
+| `StatementContext.GetResourceGroupTagger`（`stmtctx.go:868`） | D00.1 | `tidb-sessionctx::stmtctx` | 返回空 builder（#416） | 照 Go 设 plan digest（未算时为 nil），归一化文本非空时设 SQL digest；发往 TiKV 的 coprocessor 请求的 `ResourceGroupTag` 随之带上两个 digest，与 Go 相同 |
+
+### 4.3 仍是边界的
+
+- `GetTextToLog(keepHint=true)`：要 `parser.NormalizeKeepHint`，它需要 lexer 的 `keepHint` 模式（把所有 `/*+ */` 当作 hint 保留），没有移植；只有 slow log（`adapter_slow_log.go:247`）这样调用，新栈没有调用方。桩改为 `blocked-by:D02.2`（`NormalizeKeepHint` 属于 parser 运行时）。
+- `txnManager.OnStmtStart` 的事件名 `parser.Normalize(node.OriginalText(), ...)`：`Normalize` 已有，缺的是 Rust AST 节点上的 `OriginalText`（D02.2），事件名仍是语句种类（只进事务事件列表）。
+- `session.ExecuteStmt` 中按 SQL digest 打开优化器 debug trace 的 plan replayer 检查（`session.go:2052-2065`）与 Top SQL 注册：会话没有 plan replayer 句柄（未移植），Top SQL 是本块后续部分；debug trace 本身在规划器是 `blocked-by:D02.2`。
+- `updatePrevStmt`（`SessionVars.PrevStmt`，`blocked-by:D14.2`）、runaway checker（N10）、悲观锁的 resource group tag（写路径）不变。
+
+### 4.4 已知差异
+
+无。`ResourceGroupTagBuilder` 保存 digest 的字节而不是 `*parser.Digest`（`EncodeTagWithKey` 只读字节）；空字节与 Go 的 nil digest 一样不写进 tag（Go 中非 nil 的 digest 一定是 32 字节的 SHA-256，只有 `NewDigest(nil)` 的字节为 nil）。
+
+### 4.5 测试
+
+- `tidb-executor` `adapter::tests::text_to_log_with_redact_on_is_the_normalized_sql`：OFF / MARKER / ON 三种模式下整串比较日志文本；ON 时 `GetOriginalSQL` 与之相同；`keepHint=true` 停在 `D02.2`。
+- `adapter::tests::plan_replayer_capture_stops_only_with_a_matching_task`：不匹配的任务（别的 SQL digest、同 SQL digest 不同 plan digest）语句照常执行；匹配（`*` 或本语句的 plan digest）时在构建执行器之前停在 dump 任务的边界（`X`），point get 快速路径在读 start ts 之前停下；连续采集对已采过的 key 不再发送。
+- `tidb-sessionctx` `resource_group_tagger_carries_the_digests`：没有文本、没有 plan digest 时两者都不设；有时 tag 的编码整串等于手工编码的 `tipb.ResourceGroupTag`。
+- `tidb-session` `statement_sql_digest_reaches_the_process_info_and_execute`：`SELECT 1` 的 process info digest 等于 Go v8.5.8 服务器给出的 digest；PREPARE 存下的归一化文本和 digest 整值比较；EXECUTE 取预处理语句里存的值（`InitSQLDigest`），不重新归一化。
+- 没有新的 govec 记录：用到的纯函数（`NormalizeDigest`、`DigestNormalized`）已由 `explain` 领域的 `sql_digest` 记录覆盖；本部分改的都是调用处。
+
+### 4.6 维护者已定
+
+- `GetResourceGroupTagger` 原计划随 Top SQL 做（tasks.md P1-1b）。Go 中它不受 Top SQL 开关控制，只缺 digest，所以在本部分照 Go 接上；它改变发往 TiKV 的请求字节，但方向是与 Go 一致（D07.3 的临时缺口 #416 第 1、2 条）。#416 第 3 条（govec `request_builder` 记录改为全字节比较）不在本部分：现有 Go 记录的 builder 不带 digest，要在 tracker 生成器中加带 digest 的记录。
+- 桩棘轮只降：去掉 `plan_replayer_task_key` 和 `getLazyStmtText` 两处 `D02.1` 边界、`GeneratePlanCacheStmtWithAST` 一处 `D02.2` 桩注释；`GetTextToLog` 的边界从"redact ON"缩小到"redact ON 且 keepHint"，块号改为 `NormalizeKeepHint` 所属的 D02.2。

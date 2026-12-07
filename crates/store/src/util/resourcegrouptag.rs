@@ -1,8 +1,7 @@
 //! go-file: pkg/util/resourcegrouptag/resource_group_tag.go
 //!
 //! Port of Go TiDB v8.5.8 `pkg/util/resourcegrouptag/resource_group_tag.go` (block D00.3,
-//! 4 functions) for `ResourceGroupTagger` wiring in `tidb-store::copr` (D07.3 spec §2.2,
-//! tracking issue `#416` for empty `SqlDigest`/`PlanDigest` until D02.2).
+//! 4 functions) for `ResourceGroupTagger` wiring in `tidb-store::copr` (D07.3 spec §2.2).
 
 use protobuf::Message;
 use tidb_base::Error;
@@ -13,7 +12,7 @@ use tidb_tablecodec::tablecodec::decode_table_id;
 use tikv_client::proto::coprocessor;
 
 /// EncodeResourceGroupTag encodes sql digest and plan digest into resource group tag.
-// go: EncodeResourceGroupTag L2 (raw digest bytes until D02.2 parser.Digest)
+// go: EncodeResourceGroupTag L2 (the digests' bytes, as in tidb-kv ResourceGroupTagBuilder)
 pub fn encode_resource_group_tag(
     sql_digest: Option<&[u8]>,
     plan_digest: Option<&[u8]>,

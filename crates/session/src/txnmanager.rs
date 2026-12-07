@@ -250,15 +250,16 @@ impl TxnManager {
 
     /// OnStmtStart is the hook that should be called when a new statement started
     ///
-    /// The event name is the normalized SQL (`parser.Normalize`, D02.1); until it is ported
-    /// the event is the statement kind.
+    /// The event name is the node's original text normalized (`parser.Normalize`, ported in
+    /// tidb-parser); the Rust AST does not keep `ast.Node.OriginalText` (D02.2), so the event
+    /// is the statement kind.
     ///
     /// The node is borrowed: the providers read it during the call (the RC provider's
     /// `IsReadOnly`), and the planner, which writes to it, has not run yet. Go also stores
     /// it as the current statement (`m.stmtNode = node`); here the current statement is
     /// cleared and handed over later with [`TxnManager::set_current_stmt`], once the planner
     /// is done with it (spec §9.2: nothing reads it in between).
-    // go: txnManager.OnStmtStart L2 (the event name: parser.Normalize is D02.1; the node is stored after Compile, spec §9.2)
+    // go: txnManager.OnStmtStart L2 (the event name: the AST has no OriginalText, D02.2; the node is stored after Compile, spec §9.2)
     pub fn on_stmt_start(
         &mut self,
         sctx: &mut SessCtx,
@@ -271,7 +272,7 @@ impl TxnManager {
         };
 
         let sql = match node {
-            // node.OriginalText() normalized (parser.Normalize, D02.1).
+            // parser.Normalize(node.OriginalText(), redact): no OriginalText in the Rust AST (D02.2).
             Some(n) => crate::glue::stmt_kind(n).to_owned(),
             None => String::new(),
         };
