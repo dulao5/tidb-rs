@@ -421,7 +421,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **`tidb_redact_log=ON`**：Go 写 `parser.NormalizeKeepHint` 的语句文本（`GetTextToLog(true)`），该函数未移植（`blocked-by:D02.2`，词法器的 keepHint 模式）；新栈不写语句文本，记录正文只剩 `;`，并在 `Blocked_fields` 中列出 `Query`。
 - **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
 - **指标**：慢查询相关的 cop 直方图没有在 tidb-metrics 注册，SL-1 不写；`tidb_server_slow_query_process_duration_seconds` 由原型对两个栈都记录。
-- **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。
+- **不稳定的字段（#887 Go-vs-Go 实测已确认）**：两台 Go v8.5.8 服务器在同一集群上跑完 `ab`（`sysbench` 及 `tools/ab/workloads/*.sql`）、`tpcc` 和 TPC-H SF1 后，确认以下项在两次 Go 运行之间就会变化，已移入"不比较"（或去掉 / 放宽容差）：slow log 的 `Request_count`、`Num_cop_tasks`、`Total_keys`、`Process_keys`（TPC-H Q8/Q10/Q21 的 region 切分与 `TopN` + `IndexJoin` 提前结束，如 Q21 `Num_cop_tasks` 327 vs 333、`Process_keys` 8226144 vs 8226141）与 `Stats`（统计信息异步加载 / 淘汰状态，如 `sbtest1:pseudo` 与带版本号）；statements summary 对应的 `SUM_COP_TASK_NUM`、`MAX_TOTAL_KEYS`、`MAX_PROCESSED_KEYS`；解码后的 `Plan` / `Binary_plan` 去掉 `actRows` 列（TPC-H Q21 `TableReader_74(Probe)` 358863 vs 358855），`Binary_plan` 的 `estCost` 与 `estRows` 一样按 `1e-4` 相对容差比较（TPC-C `orders` `Projection_7` 1187.73 vs 1187.74，相对差 `8.4e-6`）。
 - **集群表**：如果 tidb-rs 在拓扑中登记为 TiDB 实例，Go 的 `cluster_slow_query` 会向它请求；这一点未核对，不在本节范围。
 
 ### 5.8 维护者已定

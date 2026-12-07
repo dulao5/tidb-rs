@@ -74,10 +74,42 @@ def plan_match_file(d, workload, part, digests=None, gate=None, error=None):
     write(d, f"plan-match-{workload}.json", doc)
 
 
-def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), plans=True):
+def slowlog_match_file(d, workload, part, slowlog=None, summary=None, gate=None, summary_gate=None,
+                       error=None):
+    """A slowlog-match-<workload>.json as tools/weekly/slowlog_match.py collect writes it."""
+    if slowlog is None:
+        slowlog = {
+            "go_records": 1, "rs_records": 1, "paired": 1, "missing": 0, "rs_only": 0,
+            "record_matches": 1, "record_match_rate": 1.0,
+            "field_counts": {"match": 10, "mismatch": 0, "blocked": 0},
+            "field_match_rate": 1.0, "by_field": {"DB": {"match": 1, "mismatch": 0, "blocked": 0}},
+            "digests": {"d1": {"text": "select 1;", "paired": 1, "fields": {}}},
+            "mismatches": [],
+        }
+    if summary is None:
+        summary = {
+            "go_rows": 1, "rs_rows": 1, "paired": 1, "missing": 0, "rs_only": 0,
+            "record_matches": 1, "record_match_rate": 1.0,
+            "field_counts": {"match": 10, "mismatch": 0, "blocked": 0},
+            "field_match_rate": 1.0, "by_field": {"EXEC_COUNT": {"match": 1, "mismatch": 0, "blocked": 0}},
+            "keys": {"d1 p1": {"text": "select ?", "paired": 1, "fields": {}}},
+            "mismatches": [],
+        }
+    doc = {"part": part, "workload": workload, "db": "x", "slowlog": slowlog, "summary": summary}
+    if gate is not None:
+        doc["gate"] = gate
+    if summary_gate is not None:
+        doc["summary_gate"] = summary_gate
+    if error:
+        doc["error"] = error
+    write(d, f"slowlog-match-{workload}.json", doc)
+
+
+def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), plans=True, slowlogs=True):
     """Runs report.py; `expected` is the accepted integration-test mismatches (default: none).
     `census`: give every part that needs one a passing census, unless the test wrote its own.
-    `plans`: likewise a matching plan-digest comparison (plan-match-*.json)."""
+    `plans`: likewise a matching plan-digest comparison (plan-match-*.json).
+    `slowlogs`: likewise a matching slow-log comparison (slowlog-match-*.json)."""
     if census and not any("census-summary.tsv" in fs for _, _, fs in os.walk(inp)):
         for part in parts.split(","):
             for layer in PART_LAYERS.get(part, ()):
@@ -86,6 +118,10 @@ def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), pla
         for part in parts.split(","):
             for w in PART_PLAN_WORKLOADS.get(part, ()):
                 plan_match_file(os.path.join(inp, "plan-default"), w, part)
+    if slowlogs and not any(f.startswith("slowlog-match-") for _, _, fs in os.walk(inp) for f in fs):
+        for part in parts.split(","):
+            for w in PART_PLAN_WORKLOADS.get(part, ()):
+                slowlog_match_file(os.path.join(inp, "slowlog-default"), w, part)
     out = os.path.join(inp, "report.md")
     exp = os.path.join(inp, "it-expected.json")
     with open(exp, "w") as f:
@@ -1052,6 +1088,340 @@ class PlanMatchTest(unittest.TestCase):
                 self.assertRegex(dg, r"^[0-9a-f]{64}$", w)
                 self.assertIn(v["status"], ("partial", "mismatch", "missing"), dg)
                 self.assertIsInstance(v["text"], str)
+
+
+class SlowLogMatchTest(unittest.TestCase):
+    """Slow log & statements summary comparison (#887, tools/weekly/slowlog_match.py) and gate."""
+
+    @staticmethod
+    def sm():
+        sys.path.insert(0, HERE)
+        import slowlog_match
+        return slowlog_match
+
+    SAMPLE_GO_LOG = (
+        "# Time: 2026-12-07T16:00:01.123456Z\n"
+        "# Txn_start_ts: 454000000000000001\n"
+        "# User@Host: root[root] @ localhost [127.0.0.1]\n"
+        "# Conn_ID: 42\n"
+        "# Query_time: 0.012345\n"
+        "# Parse_time: 0.000111\n"
+        "# Compile_time: 0.000222\n"
+        "# Rewrite_time: 0.00005 Preproc_subqueries: 0 Preproc_subqueries_time: 0\n"
+        "# Optimize_time: 0.0001\n"
+        "# Wait_TS: 0.00001\n"
+        "# Cop_time: 0.002 Process_time: 0.001 Wait_time: 0.0005 Request_count: 2 Total_keys: 20 Process_keys: 10 Rocksdb_block_cache_hit_count: 5\n"
+        "# DB: tpch\n"
+        "# Index_names: [orders:PRIMARY]\n"
+        "# Is_internal: false\n"
+        "# Digest: " + "a" * 64 + "\n"
+        "# Stats: orders:454000000000000000\n"
+        "# Num_cop_tasks: 2\n"
+        "# Cop_proc_avg: 0.0005 Cop_proc_p90: 0.0006 Cop_proc_max: 0.0007 Cop_proc_addr: 127.0.0.1:20160\n"
+        "# Cop_wait_avg: 0.0002 Cop_wait_p90: 0.0003 Cop_wait_max: 0.0004 Cop_wait_addr: 127.0.0.1:20160\n"
+        "# Cop_backoff_tikvRPC_total_times: 1 Cop_backoff_tikvRPC_total_time: 0.001\n"
+        "# Mem_max: 1024\n"
+        "# Prepared: false\n"
+        "# Plan_from_cache: false\n"
+        "# Plan_from_binding: false\n"
+        "# Has_more_results: false\n"
+        "# KV_total: 0.001\n"
+        "# PD_total: 0.0001\n"
+        "# Backoff_total: 0\n"
+        "# Write_sql_response_total: 0.00002\n"
+        "# Result_rows: 10\n"
+        "# Warnings: [{\"Level\":\"Note\",\"Message\":\"test: colon space\"}]\n"
+        "# Succ: true\n"
+        "# IsExplicitTxn: false\n"
+        "# IsSyncStatsFailed: false\n"
+        "# Plan: tidb_decode_plan('PLAN_A')\n"
+        "# Plan_digest: " + "b" * 64 + "\n"
+        "# Binary_plan: tidb_decode_binary_plan('BIN_A')\n"
+        "# Resource_group: default\n"
+        "# Request_unit_read: 1.5\n"
+        "# Storage_from_kv: true\n"
+        "# Storage_from_mpp: false\n"
+        "# Session_connect_attrs: {\"_client_name\":\"pymysql\",\"_os\":\"Linux\"}\n"
+        "use tpch;\n"
+        "select * from orders where o_orderkey = 1;\n"
+    )
+
+    SAMPLE_RS_LOG = (
+        "# Time: 2026-12-07T16:00:02.654321Z\n"
+        "# Txn_start_ts: 454000000000000999\n"
+        "# User@Host: root[root] @ localhost [127.0.0.1]\n"
+        "# Conn_ID: 99\n"
+        "# Query_time: 0.099999\n"
+        "# Compile_time: 0.000999\n"
+        "# Rewrite_time: 0.00099 Preproc_subqueries: 0 Preproc_subqueries_time: 0\n"
+        "# Optimize_time: 0.0009\n"
+        "# Wait_TS: 0.00009\n"
+        "# Cop_time: 0.009 Process_time: 0.009 Wait_time: 0.009 Request_count: 2 Total_keys: 20 Process_keys: 10 Rocksdb_block_cache_hit_count: 99\n"
+        "# DB: tpch\n"
+        "# Index_names: [orders:PRIMARY]\n"
+        "# Is_internal: false\n"
+        "# Digest: " + "a" * 64 + "\n"
+        "# Stats: orders:454000000000000000\n"
+        "# Num_cop_tasks: 2\n"
+        "# Cop_proc_avg: 0.009 Cop_proc_p90: 0.009 Cop_proc_max: 0.009 Cop_proc_addr: 127.0.0.1:20160\n"
+        "# Cop_wait_avg: 0.009 Cop_wait_p90: 0.009 Cop_wait_max: 0.009 Cop_wait_addr: 127.0.0.1:20160\n"
+        "# Prepared: false\n"
+        "# Plan_from_cache: false\n"
+        "# Plan_from_binding: false\n"
+        "# Has_more_results: false\n"
+        "# Write_sql_response_total: 0.0009\n"
+        "# Result_rows: 10\n"
+        "# Warnings: [{\"Level\":\"Note\",\"Message\":\"test: colon space\"}]\n"
+        "# Blocked_fields: Parse_time,Mem_max,Disk_max,KV_total,PD_total,Backoff_total,Request_unit_read,use\n"
+        "# Succ: true\n"
+        "# IsExplicitTxn: false\n"
+        "# IsSyncStatsFailed: false\n"
+        "# Plan: tidb_decode_plan('PLAN_B')\n"
+        "# Plan_digest: " + "b" * 64 + "\n"
+        "# Binary_plan: tidb_decode_binary_plan('BIN_B')\n"
+        "# Resource_group: default\n"
+        "# Storage_from_kv: true\n"
+        "# Storage_from_mpp: false\n"
+        "# Session_connect_attrs: {\"_client_name\":\"pymysql\",\"_os\":\"Linux\"}\n"
+        "select * from orders where o_orderkey = 1;\n"
+    )
+
+    class FakeDecoder:
+        def __init__(self, plans=None, bins=None):
+            self.plans = plans or {}
+            self.bins = bins or {}
+
+        def decode_plan(self, payload):
+            return self.plans.get(payload, (False, f"unknown plan {payload}"))
+
+        def decode_binary_plan(self, payload):
+            return self.bins.get(payload, (False, f"unknown bin {payload}"))
+
+    def test_parse_slow_log_splits_single_and_multi_field_lines(self):
+        sm = self.sm()
+        recs = sm.parse_slow_log(self.SAMPLE_GO_LOG)
+        self.assertEqual(len(recs), 1)
+        f = recs[0]["fields"]
+        self.assertEqual(f["User@Host"], "root[root] @ localhost [127.0.0.1]")
+        self.assertEqual(f["Request_count"], "2")
+        self.assertEqual(f["Total_keys"], "20")
+        self.assertEqual(f["Process_keys"], "10")
+        self.assertEqual(f["Rocksdb_block_cache_hit_count"], "5")
+        self.assertEqual(f["Cop_proc_addr"], "127.0.0.1:20160")
+        self.assertEqual(f["Cop_backoff_tikvRPC_total_times"], "1")
+        self.assertEqual(f["Preproc_subqueries"], "0")
+        self.assertEqual(f["Warnings"], '[{"Level":"Note","Message":"test: colon space"}]')
+        self.assertEqual(f["Session_connect_attrs"], '{"_client_name":"pymysql","_os":"Linux"}')
+        self.assertEqual(f["use"], "use tpch;")
+        self.assertEqual(f["Query"], "select * from orders where o_orderkey = 1;")
+        self.assertEqual(recs[0]["blocked"], set())
+
+        rs_recs = sm.parse_slow_log(self.SAMPLE_RS_LOG)
+        self.assertEqual(len(rs_recs), 1)
+        self.assertIn("Parse_time", rs_recs[0]["blocked"])
+        self.assertIn("use", rs_recs[0]["blocked"])
+        self.assertNotIn("Blocked_fields", rs_recs[0]["fields"])
+        self.assertNotIn("use", rs_recs[0]["fields"])
+        self.assertEqual(rs_recs[0]["fields"]["Query"], "select * from orders where o_orderkey = 1;")
+
+    def test_pairing_by_digest_sql_prepared_kth_to_kth(self):
+        sm = self.sm()
+        def rec(d, q, prep, rows):
+            return {"fields": {"Digest": d, "Query": q, "Prepared": prep, "Is_internal": "false",
+                               "DB": "tpch", "Result_rows": str(rows)}, "blocked": set()}
+        go = [rec("d1", "select 1;", "false", 1),
+              rec("d1", "select 1;", "false", 2),
+              rec("d1", "select 1;", "true", 10),
+              rec("d2", "select 2;", "false", 1)]
+        rs = [rec("d1", "select 1;", "false", 1),
+              rec("d1", "select 1;", "true", 10),
+              rec("d1", "select 1;", "true", 11)]
+        paired, missing, rs_only = sm.pair_slow_records(go, rs)
+        self.assertEqual(len(paired), 2)
+        self.assertEqual(paired[0][0]["fields"]["Result_rows"], "1")
+        self.assertEqual(paired[0][1]["fields"]["Result_rows"], "1")
+        self.assertEqual(paired[1][0]["fields"]["Prepared"], "true")
+        self.assertEqual(len(missing), 2)   # 2nd ("d1", "select 1;", "false") and ("d2", ...)
+        self.assertEqual(len(rs_only), 1)   # 2nd ("d1", "select 1;", "true")
+
+    def test_not_compared_blocked_and_plan_decoding_with_tolerance(self):
+        sm = self.sm()
+        plan_go = (
+            "\tid             \ttask     \testRows  \toperator info\tactRows\texecution info\tmemory\tdisk\n"
+            "\tTableReader_5  \troot     \t100000.00\tdata:TableFullScan_4\t10\ttime:1ms\t1 KB\tN/A\n"
+            "\t└─TableFullScan_4\tcop[tikv]\t100000.00\ttable:orders\t10\ttikv_task:{time:1ms}\tN/A\tN/A"
+        )
+        # Runtime columns differ and estRows differs by 5e-5 (< 1e-4): must match.
+        plan_rs = (
+            "\tid             \ttask     \testRows  \toperator info\tactRows\texecution info\tmemory\tdisk\n"
+            "\tTableReader_5  \troot     \t100005.00\tdata:TableFullScan_4\t10\ttime:99ms\tN/A\tN/A\n"
+            "\t└─TableFullScan_4\tcop[tikv]\t100000.00\ttable:orders\t10\ttikv_task:{time:99ms}\tN/A\tN/A"
+        )
+        bin_go = (
+            "\n"
+            "| id               | estRows   | estCost | actRows | task      | access object | execution info | operator info       | memory | disk |\n"
+            "| TableReader_5    | 100000.00 | 12.34   | 10      | root      |               | time:1ms       | data:a | b          | 1 KB   | N/A  |\n"
+            "| └─TableFullScan_4| 100000.00 | 10.00   | 10      | cop[tikv] | table:orders  | tikv:1ms       | keep order:false    | N/A    | N/A  |\n"
+        )
+        bin_rs = (
+            "\n"
+            "| id               | estRows   | estCost | actRows | task      | access object | execution info | operator info       | memory | disk |\n"
+            "| TableReader_5    | 100005.00 | 12.3405 | 99      | root      |               | time:88ms      | data:a | b          | N/A    | N/A  |\n"
+            "| └─TableFullScan_4| 100000.00 | 10.00   | 10      | cop[tikv] | table:orders  | tikv:88ms      | keep order:false    | N/A    | N/A  |\n"
+        )
+        dec = self.FakeDecoder(
+            plans={"PLAN_A": (True, plan_go), "PLAN_B": (True, plan_rs)},
+            bins={"BIN_A": (True, bin_go), "BIN_B": (True, bin_rs)},
+        )
+        go_recs = sm.filter_slow_records(sm.parse_slow_log(self.SAMPLE_GO_LOG), db="tpch")
+        rs_recs = sm.filter_slow_records(sm.parse_slow_log(self.SAMPLE_RS_LOG), db="tpch")
+        res = sm.compare_slow_logs(go_recs, rs_recs, dec)
+        self.assertEqual(res["paired"], 1)
+        self.assertEqual(res["field_counts"]["mismatch"], 0, res["mismatches"])
+        self.assertEqual(res["field_counts"]["blocked"], 8)
+        self.assertGreater(res["field_counts"]["match"], 15)
+        # Volatile / Go-vs-Go unstable fields not in Blocked_fields must not appear in by_field.
+        for volatile in ("Time", "Txn_start_ts", "Conn_ID", "Query_time", "Compile_time",
+                         "Cop_time", "Rocksdb_block_cache_hit_count", "Cop_proc_avg",
+                         "Cop_backoff_tikvRPC_total_times", "Write_sql_response_total",
+                         "Request_count", "Num_cop_tasks", "Total_keys", "Process_keys", "Stats"):
+            self.assertNotIn(volatile, res["by_field"])
+        # Exceeding 1e-4 on estRows or estCost must mismatch; differing actRows is dropped.
+        plan_bad = plan_rs.replace("100005.00", "100020.00")
+        self.assertIsNotNone(sm.compare_plan_tables(plan_go, plan_bad, binary=False))
+        bin_bad = bin_rs.replace("data:a | b", "data:a | c")
+        self.assertIsNotNone(sm.compare_plan_tables(bin_go, bin_bad, binary=True))
+        bin_bad_cost = bin_rs.replace("12.3405", "12.50")
+        self.assertIsNotNone(sm.compare_plan_tables(bin_go, bin_bad_cost, binary=True))
+
+    def test_summary_delta_and_compare(self):
+        sm = self.sm()
+        k = ("tpch", "a" * 64, "b" * 64)
+        base_cols = {c: 0 for c in sm.SUMMARY_COUNTER_COLS}
+        base_cols.update({c: "" for c in sm.SUMMARY_VALUE_COLS})
+        base_cols.update({"EXEC_COUNT": 5, "SUM_COP_TASK_NUM": 10, "STMT_TYPE": "Select",
+                          "MAX_RESULT_ROWS": 10, "MIN_RESULT_ROWS": 1, "PREPARED": 0,
+                          "PLAN_IN_CACHE": 0, "PLAN_IN_BINDING": 0, "STORAGE_KV": 1, "STORAGE_MPP": 0,
+                          "MAX_TOTAL_KEYS": 20, "MAX_PROCESSED_KEYS": 10})
+        now_go = {k: {"text": "select ?", "ts": "2026-12-07 16:00:00", "cols": dict(base_cols)}}
+        before = {f"{k[0]}\t{k[1]}\t{k[2]}": {"EXEC_COUNT": 3, "SUM_ERRORS": 0, "SUM_WARNINGS": 0,
+                                               "PLAN_CACHE_HITS": 0, "SUM_COP_TASK_NUM": 6}}
+        d_go = sm.summary_delta(now_go, before)
+        self.assertEqual(d_go[k]["cols"]["EXEC_COUNT"], 2)
+        self.assertEqual(d_go[k]["cols"]["SUM_COP_TASK_NUM"], 4)
+        d_rs = {k: {"text": "select ?", "ts": "2026-12-07 16:00:00",
+                    "cols": dict(d_go[k]["cols"], PLAN_IN_CACHE=1)}}
+        res = sm.compare_summary_rows(d_go, d_rs, self.FakeDecoder())
+        self.assertEqual(res["paired"], 1)
+        self.assertEqual(res["keys"][f"{'a'*64} {'b'*64}"]["fields"],
+                         {"PLAN_IN_CACHE": "mismatch", "PLAN_HINT": "blocked"})
+
+    def test_gate_rules_and_expected_of(self):
+        sm = self.sm()
+        cur = {
+            "d_match": {"text": "select 1", "fields": {}},
+            "d_known": {"text": "select 2", "fields": {"Parse_time": "blocked", "Stats": "mismatch"}},
+            "d_worse": {"text": "select 3", "fields": {"DB": "mismatch", "Plan": "blocked", "Stats": "mismatch"}},
+            "d_imp": {"text": "select 4", "fields": {"Stats": "blocked"}},
+        }
+        exp = {
+            "d_match": {"text": "select 1", "fields": {"Stats": "mismatch", "Parse_time": "blocked"}},
+            "d_known": {"text": "select 2", "fields": {"Parse_time": "blocked", "Stats": "mismatch"}},
+            "d_worse": {"text": "select 3", "fields": {"Stats": "blocked"}},
+            "d_imp": {"text": "select 4", "fields": {"Stats": "mismatch"}},
+            "d_gone": {"text": "select 5", "fields": {"Stats": "mismatch"}},
+        }
+        g = sm.gate_fields(cur, exp)
+        self.assertEqual(g["known"], 2)
+        self.assertEqual(len(g["improved"]), 3)   # d_match (2) + d_imp (mismatch -> blocked)
+        worse = "\n".join(g["worse"])
+        self.assertIn("d_worse (select 3) DB: new mismatch", worse)
+        self.assertIn("d_worse (select 3) Plan: new blocked", worse)
+        self.assertIn("d_worse (select 3) Stats: blocked -> mismatch", worse)
+        self.assertIn("d_gone (select 5): listed (1 field(s)), not paired", worse)
+        self.assertEqual(len(g["worse"]), 4)
+
+        runs = [{"workload": "tpch",
+                 "slowlog": {"digests": {"d1": {"text": "select 1", "fields": {}},
+                                         "d2": {"text": "select 2", "fields": {"Stats": "mismatch"}}}},
+                 "summary": {"keys": {"d1 p1": {"text": "select 1", "fields": {"PLAN_HINT": "blocked"}}}}},
+                {"workload": "tpcc", "error": "setup failed"}]
+        old = {"workloads": {"tpcc": {"x": {"text": "x", "fields": {"DB": "mismatch"}}}},
+               "summary": {"tpcc": {"x p": {"text": "x", "fields": {"PLAN_HINT": "blocked"}}}}}
+        doc = sm.expected_of(runs, old)
+        self.assertEqual(doc["workloads"], {
+            "tpcc": {"x": {"text": "x", "fields": {"DB": "mismatch"}}},
+            "tpch": {"d2": {"text": "select 2", "fields": {"Stats": "mismatch"}}},
+        })
+        self.assertEqual(doc["summary"]["tpch"], {
+            "d1 p1": {"text": "select 1", "fields": {"PLAN_HINT": "blocked"}},
+        })
+
+    def test_report_slowlog_section_json_red_and_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            slowlog_match_file(
+                d, "tpch", "tpch",
+                slowlog={
+                    "go_records": 2, "rs_records": 2, "paired": 2, "missing": 0, "rs_only": 0,
+                    "record_matches": 1, "record_match_rate": 0.5,
+                    "field_counts": {"match": 15, "mismatch": 1, "blocked": 4},
+                    "field_match_rate": 0.75, "by_field": {"Stats": {"match": 1, "mismatch": 1, "blocked": 0}},
+                    "digests": {"a" * 64: {"text": "select 1;", "paired": 2, "fields": {"Stats": "mismatch"}}},
+                    "mismatches": [{"digest": "a" * 64, "field": "Stats", "go": "t:1", "rs": "t:2", "diff": None}],
+                },
+                gate={"worse": [], "improved": [], "known": 1},
+                summary_gate={"worse": [], "improved": [], "known": 1},
+            )
+            rc, first = report(d, parts="tpch")
+            self.assertEqual(rc, 0, first)
+            text = read(f"{d}/report.md")
+            self.assertIn("## Slow log & statements summary:", text)
+            self.assertIn("| tpch | tpch | 2 | 0 | 0 | 15 | 1 | 4 | 75.0% | — | 50.0% |", text)
+            self.assertIn("| slowlog | tpch | `aaaaaaaaaaaa` | `Stats` | `` t:1 `` | `` t:2 `` |", text)
+            with open(f"{d}/slowlog-match.json") as f:
+                smj = json.load(f)
+            self.assertEqual(smj["tpch"]["slowlog"]["field_match_rate"], 0.75)
+
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            slowlog_match_file(d, "tpch", "tpch",
+                               gate={"worse": ["d1 (select 1) DB: new mismatch"], "improved": []})
+            rc, first = report(d, parts="tpch")
+            self.assertEqual(rc, 1, first)
+            self.assertIn("worse than expected", read(f"{d}/report.md"))
+
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            rc, first = report(d, parts="tpch", slowlogs=False)
+            self.assertEqual(rc, 2, first)
+            self.assertIn("INCOMPLETE", first)
+
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            slowlog_match_file(d, "tpch", "tpch", error="slowlog setup failed: threshold was 300")
+            rc, first = report(d, parts="tpch")
+            self.assertEqual(rc, 2, first)
+
+    def test_shipped_slowlog_expected_file_is_well_formed(self):
+        with open(os.path.join(HERE, "slowlog-expected.json")) as f:
+            exp = json.load(f)
+        self.assertIn("workloads", exp)
+        self.assertIn("summary", exp)
+        for w, ds in exp["workloads"].items():
+            for dg, v in ds.items():
+                self.assertRegex(dg, r"^[0-9a-f]{64}$", w)
+                self.assertIsInstance(v["text"], str)
+                self.assertTrue(v["fields"], f"{w}/{dg} has empty fields")
+                for field, st in v["fields"].items():
+                    self.assertIn(st, ("mismatch", "blocked"), f"{w}/{dg}/{field}")
+        for w, ks in exp["summary"].items():
+            for dp, v in ks.items():
+                self.assertRegex(dp, r"^[0-9a-f]{64} [0-9a-f]{64}$", w)
+                self.assertIsInstance(v["text"], str)
+                self.assertTrue(v["fields"], f"summary/{w}/{dp} has empty fields")
+                for field, st in v["fields"].items():
+                    self.assertIn(st, ("mismatch", "blocked"), f"summary/{w}/{dp}/{field}")
 
 
 class TiflashExplainTest(unittest.TestCase):

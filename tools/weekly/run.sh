@@ -50,9 +50,10 @@
 # those leases, default 200), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
 # strict tidb-rs uses RS_STATUS_PORT + 1; the fallback tidb-rs uses RS_STATUS_PORT + 2).
 #
-# The tpch, tpcc and ab parts also write plan-match-<workload>.json: Go TiDB's and the strict
-# tidb-rs's statements summaries compared per SQL digest (plan_match.py; RED when worse than
-# plan-digest-expected.json, PLAN_EXPECTED overrides the path).
+# The tpch, tpcc and ab parts also write plan-match-<workload>.json and slowlog-match-<workload>.json:
+# Go TiDB's and the strict tidb-rs's statements summaries and slow logs compared per SQL digest /
+# field (plan_match.py, slowlog_match.py; RED when worse than plan-digest-expected.json or
+# slowlog-expected.json; PLAN_EXPECTED and SLOWLOG_EXPECTED override the paths).
 #
 # The side-by-side parts (sysbench, faults, locks, tpch, tpcc) also write <part>-cpu.tsv (CPU
 # seconds of Go TiDB and tidb-rs around each mode's round) and <part>-fallback-routes.txt
@@ -152,8 +153,16 @@ start_fallback() {
 
 # A second tidb-rs with --new-stack=strict on 27002 (VS1 plan §4.3: VS1-shaped SELECTs on the
 # new stack, a boundary stub answers 1235, everything else on the PoC).
+# Sets tidb_slow_log_threshold = 0 in config because tidb-rs does not yet support
+# `SET GLOBAL tidb_slow_log_threshold = 0` (slowlog_match.py still tries SET GLOBAL and reads
+# back @@GLOBAL.tidb_slow_log_threshold to confirm 0). With --config, keep host and status-host
+# on 127.0.0.1 as without it.
 start_strict() {
-    TIDB_RS_NEW_STACK=strict "$bin" -P 27002 --status-port "$strict_status_port" --pd "$pd" --auto-tls=false --route-trace \
+    local strict_cfg=$out/$part-tidb-rs-strict.toml
+    printf '[instance]\ntidb_slow_log_threshold = 0\n' >"$strict_cfg"
+    TIDB_RS_NEW_STACK=strict "$bin" -P 27002 --status-port "$strict_status_port" --pd "$pd" \
+        --config "$strict_cfg" --host 127.0.0.1 --status-host 127.0.0.1 \
+        --auto-tls=false --route-trace --log-slow-query "$out/$part-tidb-rs-strict-slow.log" \
         >"$out/$part-tidb-rs-strict.log" 2>&1 &
     strict_pid=$!
     for _ in $(seq 120); do
@@ -239,6 +248,36 @@ plan_collect() {
         --expected "$plan_expected" --json "$out/plan-match-$1.json"
 }
 
+# Slow log and statements summary field-by-field comparison (specs/D14.2-stmtsummary/spec.md §5.6,
+# tools/weekly/slowlog_match.py): sets tidb_slow_log_threshold=0 on both servers, slices both slow
+# logs by byte offset per workload, pairs records by (Digest, SQL, Prepared), and compares fields
+# plus statements_summary_history deltas against slowlog-expected.json.
+slowlog_expected=${SLOWLOG_EXPECTED:-$root/tools/weekly/slowlog-expected.json}
+slowlog_py() { python3 "$root/tools/weekly/slowlog_match.py" "$@" >>"$out/slowlog-match.log" 2>&1; }
+slowlog_setup() {
+    slowlog_py setup --a "$a" --b "$1" \
+        --a-dir "${TIUP_HOME:-$HOME/.tiup}/data/$PLAYGROUND_TAG/tidb-0" \
+        --b-file "$out/$part-tidb-rs-strict-slow.log" \
+        --json "$out/slowlog-setup.json"
+}
+slowlog_snapshot() {
+    local extra=()
+    [ -n "${3:-}" ] && extra+=(--db "$3")
+    slowlog_py snapshot --ep "$a" --setup "$out/slowlog-setup.json" --side a "${extra[@]}" \
+        --json "$out/slowlog-before-$1-a.json" &&
+        slowlog_py snapshot --ep "$2" --setup "$out/slowlog-setup.json" --side b "${extra[@]}" \
+            --json "$out/slowlog-before-$1-b.json"
+}
+slowlog_collect() {
+    local extra=()
+    if [[ $3 == /* ]]; then extra+=(--sent "$3/results.jsonl"); else extra+=(--db "$3"); fi
+    [ -n "${4:-}" ] && extra+=(--a-before "$out/slowlog-before-$4-a.json" --b-before "$out/slowlog-before-$4-b.json")
+    [ -n "${5:-}" ] && extra+=(--queries "$5")
+    slowlog_py collect --a "$a" --b "$2" --setup "$out/slowlog-setup.json" \
+        --workload "$1" --part "$part" "${extra[@]}" \
+        --expected "$slowlog_expected" --json "$out/slowlog-match-$1.json"
+}
+
 case $part in
 ab)
     ROUTE_TRACE=1 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
@@ -281,12 +320,14 @@ ab)
         local n=$1 before after
         shift
         before=$(new_total) || before=
-        # The plan-digest match rate of this workload: what both servers ran after the snapshot.
+        # The plan-digest and slow-log match rates of this workload: what both servers ran after the snapshot.
         plan_snapshot "$n" "$bs" || worst 2
+        slowlog_snapshot "$n" "$bs" || worst 2
         "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer workload-strict \
             -D sbtest --tls off --out-dir "$out/ab-strict-$n" "$@" \
             >"$out/ab-strict-$n.log" 2>&1; worst $?
         plan_collect "$n" "$bs" "$out/ab-strict-$n" "$n"; worst $?
+        slowlog_collect "$n" "$bs" "$out/ab-strict-$n" "$n"; worst $?
         strict_runs+=("$out/ab-strict-$n/results.jsonl")
         after=$(new_total) || after=
         if [ -n "$before" ] && [ -n "$after" ]; then
@@ -298,6 +339,7 @@ ab)
     }
     if start_strict; then
         plan_py reset --a "$a" || worst 2
+        slowlog_setup "$bs" || worst 2
         printf 'workload\tnew_stack\n' >"$out/ab-strict-new.tsv"
         strict_run sysbench sysbench -n 100
         for w in "$root"/tools/ab/workloads/*.sql; do
@@ -501,15 +543,18 @@ tpch)
     # shellcheck disable=SC2034
     rc_strict=0 mode=strict
     if start_strict && plan_py reset --a "$a"; then
+        slowlog_setup "$bs" || worst 2
+        slowlog_snapshot tpch "$bs" tpch || worst 2
         plan_py tpch --a "$a" --b "$bs" --db tpch --queries "$root/tools/weekly/tpch/queries.sql" \
             --json "$out/plan-tpch-run.json" || worst 2
         plan_collect tpch "$bs" tpch; worst $?
+        slowlog_collect tpch "$bs" tpch tpch "$root/tools/weekly/tpch/queries.sql"; worst $?
     else
         worst 2
     fi
     write_status "$(status_of $rc)" "{\"classified\": \"tpch-classified.json\", \"time\": \"tpch-time.json\",
         \"fallback_classified\": \"tpch-fallback-classified.json\", \"fallback_time\": \"tpch-fallback-time.json\",
-        \"plan_match\": \"plan-match-tpch.json\", $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
+        \"plan_match\": \"plan-match-tpch.json\", \"slowlog_match\": \"slowlog-match-tpch.json\", $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
 tpcc)
@@ -559,11 +604,14 @@ tpcc)
     stop_fallback
     strict=ok mode=strict
     if start_strict; then
-        # The plan-digest match rate of this round: Go's statements summary cleared first.
+        # The plan-digest and slow-log match rates of this round: Go's statements summary cleared first.
         plan_py reset --a "$a" || worst 2
+        slowlog_setup "$bs" || worst 2
+        slowlog_snapshot tpcc "$bs" || worst 2
         "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer tpcc-strict -D tpcc --tls off \
             --out-dir "$out/ab-tpcc-strict" tpcc -n "$tpcc_n" >"$out/ab-tpcc-strict.log" 2>&1; worst $?
         plan_collect tpcc "$bs" "$out/ab-tpcc-strict"; worst $?
+        slowlog_collect tpcc "$bs" "$out/ab-tpcc-strict" tpcc; worst $?
         if [ ! -s "$out/ab-tpcc-strict/results.jsonl" ]; then
             echo "no TPC-C statements compared (strict)" >&2
             strict=incomplete
