@@ -185,7 +185,7 @@ pub fn set_slow_log_items(
             .tikv_cpu_time
             .is_zero()
     {
-        // glue: blocked-by:D07.2 (the TiKV time detail of a point get / batch point get snapshot is not given by client-rust)
+        // glue: blocked-by:D14.2 (D07.2 storage client gap: the TiKV time detail of a point get / batch point get snapshot is not given by client-rust)
         items.blocked_fields.insert(SlowLogTikvCPUUsageDuration);
     }
 
@@ -211,7 +211,7 @@ pub fn set_slow_log_items(
     let keyspace_id: u32 = 0;
     let keyspace_name = tidb_base::config::get_global_keyspace_name();
     if !keyspace_name.is_empty() {
-        // glue: blocked-by:D07.1 (Store.GetCodec().GetKeyspaceID(): the store driver's keyspace codec is not on the executor's session)
+        // glue: blocked-by:D14.2 (D07.1 store driver gap: Store.GetCodec().GetKeyspaceID(): the store driver's keyspace codec is not on the executor's session)
         items.blocked_fields.insert(SlowLogKeyspaceID);
     }
     let sess_vars = sctx.get_session_vars();

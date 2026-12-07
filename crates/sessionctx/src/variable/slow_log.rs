@@ -1054,7 +1054,7 @@ fn exec_detail_setter(_: &SlowLogCtx, se_vars: &SessionVars, items: &mut SlowQue
 /// the statement's memory is not tracked, so the field is listed instead of written as 0.
 // glue: the Mem_max accessor's Setter
 fn mem_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
-    // glue: blocked-by:D15.1 (SessionVars.MemTracker.MaxConsumed: no statement memory tracker on the new stack)
+    // glue: blocked-by:D14.2 (D15.1 statement tracker gap: SessionVars.MemTracker.MaxConsumed: no statement memory tracker on the new stack)
     items.blocked_fields.insert(SlowLogMemMax);
 }
 
@@ -1062,7 +1062,7 @@ fn mem_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems
 /// the statement's disk use is not tracked, so the field is listed instead of written as 0.
 // glue: the Disk_max accessor's Setter
 fn disk_max_setter(_: &SlowLogCtx, _: &SessionVars, items: &mut SlowQueryLogItems) {
-    // glue: blocked-by:D15.1 (SessionVars.DiskTracker.MaxConsumed: no statement disk tracker on the new stack)
+    // glue: blocked-by:D14.2 (D15.1 statement tracker gap: SessionVars.DiskTracker.MaxConsumed: no statement disk tracker on the new stack)
     items.blocked_fields.insert(SlowLogDiskMax);
 }
 
@@ -1078,7 +1078,7 @@ fn kv_exec_detail_setter(ctx: &SlowLogCtx, _: &SessionVars, items: &mut SlowQuer
         match ctx.kv_exec_details {
             Some(d) => items.kv_exec_detail = Some(d),
             None => {
-                // glue: blocked-by:D07.2 (client-go's util.ExecDetails: the KV / PD wait and backoff times are not measured by the storage client adapter)
+                // glue: blocked-by:D14.2 (D07.2 storage client gap: client-go's util.ExecDetails: the KV / PD wait and backoff times are not measured by the storage client adapter)
                 items
                     .blocked_fields
                     .extend([SlowLogKVTotal, SlowLogPDTotal, SlowLogBackoffTotal]);
