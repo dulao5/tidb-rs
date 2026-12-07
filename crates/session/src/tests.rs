@@ -6330,8 +6330,10 @@ fn binary_plan_column_is_read_back_from_statements_summary() {
     use tidb_base::mysql;
     use tidb_parser::auth::UserIdentity;
     use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
-    // The global variable's default (ON) reaches the flag through SetGlobal.
-    GenerateBinaryPlan.store(true, Ordering::SeqCst);
+    // As the server starts (`crates/poc/server/src/main.rs`) and the sysvar loader rebuilds:
+    // the global default (ON) reaches the flag through its SetGlobal hook, no explicit store.
+    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
+    assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
     // The projection over the summary reader runs its workers on the runtime.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
