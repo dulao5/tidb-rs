@@ -408,7 +408,11 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **`Plan_from_cache`**：新栈的预处理计划缓存是实例级的（A3），一个会话可能命中别的会话放进去的计划，Go 不会；这类不一致在期望文件中列出，不算新问题。
 - **snappy 的字节**：比较只看解码结果，但为了让文件逐字节与 Go 一致，PE-1 移植 golang/snappy 的 Go 实现（`encode_other.go`）；它与 Go 在 amd64 / arm64 上使用的汇编实现输出相同（golang/snappy 的说明，未核对），由 golden 记录钉住。golden 记录覆盖各条编码路径：小于 17 字节（不找匹配、只写字面量）、64 KiB 及以上（分块）、不可压缩的数据、长复制（超过 64 字节的匹配）。证明移植与 Go 汇编实现一致的是 govec 在 amd64 和 arm64 两个架构上的 CI 回放（向量来自两个架构上实际运行的 Go），不是本地检查。
 - **tipb 版本**：Rust 用的 tipb 比 Go v8.5.8 的新，`explain.proto` 多了 `subqueries`、`brief_name`、`brief_operator_info` 三个字段（已核对两边的 proto）；PE-2 不设置这三个字段，proto3 的空值不序列化，字节应与 Go 相同，由 govec 记录确认。
-- **全局变量的钩子**：`tidb_generate_binary_plan` 的 `GenerateBinaryPlan` 初值为 false，要靠 `SetGlobal` 打开；系统变量缓存重建不调用 `SetGlobal`（#537），启动时是否调用要在 SL-1 中确认，否则新栈不写 `Binary_plan`。
+- **全局变量的钩子**：`tidb_generate_binary_plan` 的钩子只写进程级开关 `GenerateBinaryPlan`，已加入启动和每次缓存重建都运行的只读白名单（#880），`Binary_plan` 与 Go 一样按全局值生成。
+- **SL-1 的 `Blocked_fields` 比 §5.3 多列的项**（按"Go 会写或可能写"的规则）：读过存储时列出 `Time_queued_by_rc`（与 `Request_unit_read` 同属 N10）；TiKV 读的 CPU 时间为 0 时列出 `Tikv_cpu_time`（point get 执行器不记录，D07.2）；设置了 keyspace 名时列出 `Keyspace_ID`（D07.1）；二进制计划停在边界时列出 `Binary_plan`。`Mem_max`、`Disk_max`（D15.1）对每条语句都列出（Go 只在大于 0 时写，新栈无法判断）；有当前库时列出 `use <db>;`（D12.12，新栈不知道当前库是否刚改过）。`Tidb_cpu_time` 只在采集到时写（Go 只在 Top SQL 开启时非 0），不列出。
+- **slow log 规则与限流（SL-2）**：`tidb_slow_log_rules` 有生效的规则、或 `tidb_slow_log_max_per_sec` 不是默认的不限时，语句在执行前停在边界（`blocked-by:D14.2`，回退或报 1235），默认设置下不影响；语句执行中途改了这两个变量时，这条记录不写（桩）。
+- **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
+- **指标**：慢查询相关的 cop 直方图没有在 tidb-metrics 注册，SL-1 不写；`tidb_server_slow_query_process_duration_seconds` 由原型对两个栈都记录。
 - **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。
 - **集群表**：如果 tidb-rs 在拓扑中登记为 TiDB 实例，Go 的 `cluster_slow_query` 会向它请求；这一点未核对，不在本节范围。
 
