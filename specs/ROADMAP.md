@@ -249,7 +249,7 @@ DEF.MPP 不再是"只读阶段之后再说"，而是只读节点的必要能力�
 | 层 | 比较什么 | 指标 | 门禁 |
 |---|---|---|---|
 | 计划本身（#854） | 每条语句的 plan digest（归一化计划的指纹，不受 estRows 抖动影响）与 Go 一致；EXPLAIN 文本照旧比较 | 计划一致率 = 计划相同的语句数 / 总数，按工作负载分别统计 | 每周测试的门禁：不一致的语句列在 expected 文件里，只减不增 |
-| 可观测输出（#855） | slow log 的 `Plan`、`Plan_digest`、`Binary_plan` 字段，statements summary 的 `PLAN_DIGEST`、`PLAN` 和执行次数 | 字段一致率 | 两边 `long_query_time=0` 跑同一负载，逐条整行比较（去掉时间、连接号、start_ts 等每次运行都会变的字段） |
+| 可观测输出（#855） | slow log 的 `Plan`、`Plan_digest`、`Binary_plan` 字段，statements summary 的 `PLAN_DIGEST`、`PLAN` 和执行次数 | 字段一致率 | 两边设 `tidb_slow_log_threshold=0`（`long_query_time` 在 TiDB 中是 noop 变量）跑同一负载，逐条整行比较（去掉时间、连接号、start_ts 等每次运行都会变的字段） |
 | 计划稳定性（#856） | TPC-H 22 条、TPC-C、sysbench 的 plan digest 集合，存为仓库里的基线文件 | 相对基线变化的计划数 | 每周报告；改变计划的 PR 在正文中说明原因 |
 
 第一层所需的 plan digest 从 D14.2 中提前移植；第二层随 D14.2 的 slow log / statements summary 移植完成后加入。
