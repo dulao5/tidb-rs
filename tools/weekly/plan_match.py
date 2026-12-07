@@ -153,8 +153,9 @@ def gate(digests, expected):
     """Against the expected statuses of this workload ({digest: {"status", "text"}}; a ratchet
     that only shrinks). `worse` (RED): a SQL digest that does not match and is not listed with
     that status (a new mismatch, a statement no longer on the new stack, ...), and a listed
-    SQL digest Go no longer ran (no longer measured). Moving to `match`, or from `missing` to
-    `partial` (more of it on the new stack, every plan equal), is `improved`: update the file."""
+    SQL digest Go no longer ran (no longer measured). Moving to `match`, or from `missing` or
+    `mismatch` to `partial` (more of it on the new stack, or no plan Go did not use; every plan
+    tidb-rs ran is one of Go's), is `improved`: update the file."""
     worse, improved, known = [], [], 0
 
     def plans(v):
@@ -173,8 +174,8 @@ def gate(digests, expected):
             worse.append(f"{d} ({text}): new {cur['status']} ({plans(cur)})")
         elif exp == cur["status"]:
             known += 1
-        elif (exp, cur["status"]) == ("missing", "partial"):
-            improved.append(f"{d} ({text}): missing -> partial")
+        elif exp in ("missing", "mismatch") and cur["status"] == "partial":
+            improved.append(f"{d} ({text}): {exp} -> partial")
         else:
             worse.append(f"{d} ({text}): {exp} -> {cur['status']} ({plans(cur)})")
     return {"worse": worse, "improved": improved, "known": known}

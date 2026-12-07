@@ -967,17 +967,23 @@ class PlanMatchTest(unittest.TestCase):
                "b": {"text": "b", "go": ["p"], "rs": [], "status": "missing"},
                "c": {"text": "c", "go": ["p"], "rs": ["q"], "status": "mismatch"},
                "d": {"text": "d", "go": ["p", "q"], "rs": ["p"], "status": "partial"},
-               "e": {"text": "e", "go": ["p"], "rs": [], "status": "missing"}}
+               "e": {"text": "e", "go": ["p"], "rs": [], "status": "missing"},
+               "f": {"text": "f", "go": ["p", "q"], "rs": ["q"], "status": "partial"},
+               "g": {"text": "g", "go": ["p"], "rs": ["p", "q"], "status": "mismatch"}}
         exp = {"a": {"status": "mismatch"}, "b": {"status": "missing"}, "c": {"status": "missing"},
-               "d": {"status": "missing"}, "gone": {"status": "missing", "text": "gone"}}
+               "d": {"status": "missing"}, "gone": {"status": "missing", "text": "gone"},
+               "f": {"status": "mismatch"}, "g": {"status": "partial"}}
         g = pm.gate(cur, exp)
         self.assertEqual(g["known"], 1)
-        self.assertEqual(g["improved"], ["a (a): mismatch -> match", "d (d): missing -> partial"])
+        # The wrong plan is gone (mismatch -> partial): an improvement like missing -> partial.
+        self.assertEqual(g["improved"], ["a (a): mismatch -> match", "d (d): missing -> partial",
+                                         "f (f): mismatch -> partial"])
         worse = "\n".join(g["worse"])
         self.assertIn("c (c): missing -> mismatch", worse)      # a new wrong plan
         self.assertIn("e (e): new missing", worse)               # newly off the new stack
         self.assertIn("gone (gone): listed as missing, not run on Go", worse)
-        self.assertEqual(len(g["worse"]), 3)
+        self.assertIn("g (g): partial -> mismatch", worse)       # a wrong plan appeared
+        self.assertEqual(len(g["worse"]), 4)
         # partial -> missing is worse
         g = pm.gate({"d": dict(cur["b"], text="d")}, {"d": {"status": "partial"}})
         self.assertEqual(len(g["worse"]), 1)

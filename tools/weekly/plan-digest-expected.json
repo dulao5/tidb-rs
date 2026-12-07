@@ -15,12 +15,7 @@
     "text": "select schema ( )"
    }
   },
-  "prepared": {
-   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
-    "status": "mismatch",
-    "text": "select `c` from `sbtest1` where `id` between ? and ?"
-   }
-  },
+  "prepared": {},
   "prepared_type_change": {},
   "sample": {},
   "sql-layer": {
