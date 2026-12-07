@@ -574,6 +574,10 @@ pub use super::slow_log_rules::SlowLogRules;
 pub struct SessionSlowLogRules {
     /// The session rules (`*SlowLogRules`, nil until tidb_slow_log_rules is set).
     pub slow_log_rules: Option<SlowLogRules>,
+    /// All unique fields visible to this session (session + global rules).
+    pub effective_fields: BTreeSet<String>,
+    /// The `RawRulesHash` of the global rules `effective_fields` was computed from.
+    pub global_raw_rules_hash: u64,
     /// NeedUpdateEffectiveFields indicates whether EffectiveFields needs to be updated.
     pub need_update_effective_fields: bool,
 }
@@ -583,6 +587,8 @@ impl Default for SessionSlowLogRules {
     fn default() -> Self {
         SessionSlowLogRules {
             slow_log_rules: None,
+            effective_fields: BTreeSet::new(),
+            global_raw_rules_hash: 0,
             need_update_effective_fields: true,
         }
     }

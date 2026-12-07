@@ -504,3 +504,87 @@ fn slow_query_reader_ignores_blocked_fields_line() {
     ]);
     assert_eq!(se_var.slow_log_format(&log_items), GO_READER_FIXTURE);
 }
+
+/// D14.2 spec §5.4: `SET [GLOBAL] tidb_slow_log_rules` naming a field the new stack does not
+/// collect (Parse_time, Mem_max, Disk_max, KV_total, PD_total) returns `blocked` (error 1235)
+/// and keeps the previous rules; a parse error is still reported first, as Go reports it.
+#[test]
+fn slow_log_rule_on_uncollected_field_is_rejected() {
+    use crate::variable::get_sys_var;
+    use crate::variable::slow_log_rules::GlobalSlowLogRules;
+
+    let sv = get_sys_var("tidb_slow_log_rules").unwrap();
+    let mut se_var = SessionVars::new(Box::new(NoGlobals));
+    sv.set_session_from_hook(&mut se_var, "Succ:false").unwrap();
+    let global_before = GlobalSlowLogRules.read().raw_rules.clone();
+    let cases = [
+        (
+            "Parse_time:1",
+            "D05.3",
+            "a slow log rule on Parse_time (the parse time is not measured)",
+        ),
+        (
+            "Succ:true,Mem_max:100",
+            "D14.2",
+            "a slow log rule on Mem_max (the statement memory is not tracked)",
+        ),
+        (
+            "Query_time:1;Disk_max:1",
+            "D14.2",
+            "a slow log rule on Disk_max (the statement disk use is not tracked)",
+        ),
+        (
+            "KV_total:0.5",
+            "D14.2",
+            "a slow log rule on KV_total (the KV wait time is not measured)",
+        ),
+        (
+            "pd_total:0.5",
+            "D14.2",
+            "a slow log rule on PD_total (the PD wait time is not measured)",
+        ),
+    ];
+    for (raw, block, what) in cases {
+        let want = format!(
+            "[blocked-by:{block}]This version of TiDB doesn't yet support '{what} (blocked-by:{block})'"
+        );
+        let err = sv.set_session_from_hook(&mut se_var, raw).unwrap_err();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
+        assert_eq!(err.to_string(), want, "{raw}");
+        assert_eq!(err.code(), 1235, "{raw}");
+        // The global value of another connection's rules is checked as well.
+        let err = sv
+            .set_global_from_hook(&mut se_var, &format!("Conn_ID:9,{raw}"), false)
+            .unwrap_err();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
+        assert_eq!(
+            se_var
+                .state
+                .slow_log_rules
+                .slow_log_rules
+                .as_ref()
+                .unwrap()
+                .raw_rules,
+            "succ:false"
+        );
+        assert_eq!(GlobalSlowLogRules.read().raw_rules, global_before);
+    }
+    // A rule that does not parse reports the parse error, not the boundary.
+    let err = sv
+        .set_session_from_hook(&mut se_var, "Mem_max:-5")
+        .unwrap_err();
+    assert_eq!(tidb_base::blocked::blocked_by(&err), None);
+    // Collected fields are accepted.
+    sv.set_session_from_hook(&mut se_var, "Query_time:1,Process_keys:2;Plan_digest:abc")
+        .unwrap();
+    assert_eq!(
+        se_var
+            .state
+            .slow_log_rules
+            .slow_log_rules
+            .as_ref()
+            .unwrap()
+            .raw_rules,
+        "process_keys:2,query_time:1;plan_digest:abc"
+    );
+}

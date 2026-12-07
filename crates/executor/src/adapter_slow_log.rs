@@ -4,33 +4,31 @@
 //! writer (D14.2, the statements summary and slow log block) that runs in the executor.
 //!
 //! The slow log rules (`tidb_slow_log_rules`: `PrepareSlowLogItemsForRules`, `Match`,
-//! `ShouldWriteSlowLog`, the effective rule fields) and the rate limiter
-//! (`tidb_slow_log_max_per_sec`) are a later part of the slow log work. A statement that
-//! would be judged by them stops before it executes ([`check_slow_log_boundary`]), so the
-//! router can fall back while nothing has run; with no rule in effect Go's effective fields
-//! are empty, and `CompleteSlowLogItemsForRules` runs every setter.
+//! `ShouldWriteSlowLog`, the effective rule fields) decide whether `LogSlowQuery` writes a
+//! statement's record when a rule is in effect; the rate limiter (`tidb_slow_log_max_per_sec`)
+//! is `GlobalSlowLogRateLimiter` of `tidb-sessionctx`. A rule on a field the new stack does
+//! not collect is rejected when it is set (D14.2 spec §5.4).
 //!
 //! The fields the new stack does not collect are not written and are listed in the
 //! record's `Blocked_fields` line (D14.2 spec §5.4); each is marked where Go reads the value.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::Ordering;
 
-use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::structured_log::LogLevel;
 use tidb_execdetails::clientgo::RUDetails;
 use tidb_parser::ast;
-use tidb_sessionctx::variable::hook_state::{GenerateBinaryPlan, GlobalSlowLogRateLimit};
+use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
-    SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix, SlowLogCtx,
-    SlowLogKeyspaceID, SlowLogParseTimeStr, SlowLogPlanSuffix, SlowLogPrevStmt, SlowLogQuerySQLStr,
-    SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine, SlowLogWaitRUDuration,
-    SlowQueryLogItems, collect_warnings_for_slow_log,
+    MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
+    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogParseTimeStr, SlowLogPlanSuffix,
+    SlowLogPrevStmt, SlowLogQuerySQLStr, SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine,
+    SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
+    slow_log_rule_field_matcher, slow_log_rule_field_setter,
 };
-use tidb_sessionctx::variable::slow_log_rules::{GlobalSlowLogRules, UnsetConnID};
+use tidb_sessionctx::variable::slow_log_rules::{GlobalSlowLogRules, SlowLogRules, UnsetConnID};
 
 use crate::adapter::{
     ExecStmt, format_sql, get_binary_plan, get_plan_digest, get_plan_tree, get_result_rows_count,
@@ -40,45 +38,47 @@ use crate::glue::SessionContext;
 /// The `Setter` of the `Plan_digest` accessor, which Go's `init` adds to
 /// `SlowLogRuleFieldAccessors`: the plan digest needs the session for its planning context
 /// (M-CTX), so it is not in the table of `tidb-sessionctx`.
-// go: init L2 (the Setter of the Plan_digest accessor; its Match is the rule part of the slow log)
+// go: init L2 (the Setter of the Plan_digest accessor; its Match is match_plan_digest_item, its Parse the string parser of slow_log_rules)
 fn set_plan_digest_item(sctx: &mut dyn SessionContext, items: &mut SlowQueryLogItems) {
     let (_, plan_digest) = get_plan_digest(sctx);
     items.plan_digest = plan_digest.string().to_owned();
 }
 
+/// The `Match` of the `Plan_digest` accessor, which Go's `init` adds to
+/// `SlowLogRuleFieldAccessors`.
+// go-part: init L1 (the Match of the Plan_digest accessor)
+fn match_plan_digest_item(
+    _: &SessionVars,
+    items: &SlowQueryLogItems,
+    threshold: &tidb_sessionctx::variable::slow_log_rules::Threshold,
+) -> bool {
+    match_equal(
+        threshold,
+        &MatchValue::Str(&tidb_base::gostd::to_lower(&items.plan_digest)),
+    )
+}
+
+/// `SlowLogRuleFieldAccessors[field].Match` with the executor's `Plan_digest` accessor.
+// glue: the accessor map of the executor (tidb-sessionctx's table plus Go's init)
+fn rule_field_matcher(field: &str) -> Option<SlowLogFieldMatcher> {
+    if field == PLAN_DIGEST_FIELD {
+        return Some(match_plan_digest_item);
+    }
+    slow_log_rule_field_matcher(field)
+}
+
+/// `strings.ToLower(variable.SlowLogPlanDigest)`, the key of the executor's accessor.
+const PLAN_DIGEST_FIELD: &str = "plan_digest";
+
 /// The `GoCtx` values the setters read (M-GOCTX): the server's `StmtExecDetails`. client-go's
 /// `util.ExecDetails` is never in it (the KV / PD / backoff totals are not collected, see the
 /// KV exec detail setter of `tidb-sessionctx`).
 // glue: a.GoCtx of the slow log (M-GOCTX)
-fn slow_log_ctx(sctx: &dyn SessionContext) -> SlowLogCtx {
+pub(crate) fn slow_log_ctx(sctx: &dyn SessionContext) -> SlowLogCtx {
     SlowLogCtx {
         stmt_exec_details: sctx.stmt_exec_details(),
         kv_exec_details: None,
     }
-}
-
-/// Whether `updateAllRuleFields` would find effective rule fields for the session: the
-/// session's rules, the rules of its connection or the cluster rules name a field.
-// glue: the EffectiveFields of updateAllRuleFields, read only to decide the rules boundary
-pub(crate) fn slow_log_rules_in_effect(se_vars: &SessionVars) -> bool {
-    if se_vars
-        .state
-        .slow_log_rules
-        .slow_log_rules
-        .as_ref()
-        .is_some_and(|r| !r.fields.is_empty())
-    {
-        return true;
-    }
-    let global_rules = GlobalSlowLogRules.read();
-    [se_vars.connection_id as i64, UnsetConnID]
-        .iter()
-        .any(|id| {
-            global_rules
-                .rules_map
-                .get(id)
-                .is_some_and(|r| !r.fields.is_empty())
-        })
 }
 
 /// `log.GetLevel() <= zapcore.DebugLevel || trace.IsEnabled()`: the slow log is written for
@@ -89,44 +89,235 @@ pub(crate) fn slow_log_forced() -> bool {
     tidb_log::get_level() as u8 <= LogLevel::Debug as u8
 }
 
-/// Stops a statement before it executes when its slow log would be decided by the slow log
-/// rules or limited by the rate limiter, which are not ported: in fallback mode the
-/// prototype runs it, nothing of it having run here. The conditions are `LogSlowQuery`'s
-/// with what is known before execution (the `WRITE_SLOW_LOG` hint, `tidb_enable_slow_log`,
-/// the debug level).
-// glue: the boundary of the slow log rules and rate limiter, checked where the router can fall back
-pub(crate) fn check_slow_log_boundary(sctx: &dyn SessionContext) -> Result<(), Error> {
-    let se_vars = sctx.get_session_vars();
-    let write_slow_log = se_vars.stmt_ctx().stmt_hints.write_slow_log;
-    let cfg = tidb_base::config::get_global_config();
-    let enabled = cfg.instance.enable_slow_log.load() || slow_log_forced();
-    if !write_slow_log && enabled && slow_log_rules_in_effect(se_vars) {
-        return Err(blocked("D14.2", "slow log rules (tidb_slow_log_rules)"));
+/// The sampled logger of the slow log's rate limiting message: one message per level and
+/// text a minute.
+// glue: the package-level var sampleLoggerFactory (logutil.SampleLoggerFactory(time.Minute, 1, category "slow log"))
+pub(crate) static SAMPLE_LOGGER_FACTORY: tidb_log::SampleLoggerFactory =
+    tidb_log::SampleLoggerFactory::new(60 * tidb_base::gostd::time::SECOND, 1, || {
+        vec![tidb_log::OwnedLogField::string("category", "slow log")]
+    });
+
+// go: mergeConditionFields L1
+fn merge_condition_fields(dst: &mut BTreeSet<String>, src: &BTreeSet<String>) {
+    for k in src {
+        dst.insert(k.clone());
     }
-    if (write_slow_log || enabled) && !GlobalSlowLogRateLimit.load().is_infinite() {
-        return Err(blocked(
-            "D14.2",
-            "the slow log rate limit (tidb_slow_log_max_per_sec)",
-        ));
-    }
-    Ok(())
 }
 
-/// CompleteSlowLogItemsForRules fills in the remaining fields of SlowQueryLogItems that were
-/// not required by the session's effective rule set.
+// go: updateAllRuleFields L1
+fn update_all_rule_fields(global_rules: &GlobalSlowLogRules, se_vars: &mut SessionVars) {
+    let rules = &mut se_vars.state.slow_log_rules;
+    if rules.need_update_effective_fields
+        || global_rules.raw_rules_hash != rules.global_raw_rules_hash
+    {
+        let mut all_rule_fields = BTreeSet::new();
+        if let Some(session_rules) = &rules.slow_log_rules {
+            merge_condition_fields(&mut all_rule_fields, &session_rules.fields);
+        }
+        if let Some(specific_session_rules) =
+            global_rules.rules_map.get(&(se_vars.connection_id as i64))
+        {
+            merge_condition_fields(&mut all_rule_fields, &specific_session_rules.fields);
+        }
+        if let Some(cluster_rules) = global_rules.rules_map.get(&UnsetConnID) {
+            merge_condition_fields(&mut all_rule_fields, &cluster_rules.fields);
+        }
+        let rules = &mut se_vars.state.slow_log_rules;
+        rules.effective_fields = all_rule_fields;
+        rules.global_raw_rules_hash = global_rules.raw_rules_hash;
+        rules.need_update_effective_fields = false;
+    }
+}
+
+/// Runs the `Setter` of a lower-cased field's accessor, if it has one (the executor's
+/// `Plan_digest` setter included); whether it had one.
+// glue: `if gs, ok := variable.SlowLogRuleFieldAccessors[field]; ok && gs.Setter != nil`
+fn run_rule_field_setter(
+    field: &str,
+    sctx: &mut dyn SessionContext,
+    ctx: &SlowLogCtx,
+    items: &mut Option<SlowQueryLogItems>,
+) -> bool {
+    if field == PLAN_DIGEST_FIELD {
+        set_plan_digest_item(sctx, items.get_or_insert_with(Default::default));
+        return true;
+    }
+    match slow_log_rule_field_setter(field) {
+        Some(setter) => {
+            setter(
+                ctx,
+                sctx.get_session_vars(),
+                items.get_or_insert_with(Default::default),
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+/// PrepareSlowLogItemsForRules builds a SlowQueryLogItems containing only the fields referenced by the effective slow log rules.
+/// These pre-collected fields are later used for matching SQL execution details against the rules.
+// Note: no items pool (getSlowLogItems): a fresh value.
+// go: PrepareSlowLogItemsForRules L1 [M-GOCTX]
+pub fn prepare_slow_log_items_for_rules(
+    ctx: &SlowLogCtx,
+    global_rules: &GlobalSlowLogRules,
+    sctx: &mut dyn SessionContext,
+) -> Option<SlowQueryLogItems> {
+    update_all_rule_fields(global_rules, sctx.get_session_vars_mut());
+    if sctx
+        .get_session_vars()
+        .state
+        .slow_log_rules
+        .effective_fields
+        .is_empty()
+    {
+        return None;
+    }
+
+    let mut items: Option<SlowQueryLogItems> = None;
+    let fields: Vec<String> = sctx
+        .get_session_vars()
+        .state
+        .slow_log_rules
+        .effective_fields
+        .iter()
+        .cloned()
+        .collect();
+    for field in &fields {
+        run_rule_field_setter(field, sctx, ctx, &mut items);
+    }
+
+    items
+}
+
+/// Match checks whether the given SlowQueryLogItems satisfies any of the
+/// current session's slow log trigger rules.
 ///
-/// No rule is in effect when the slow log is written (see [`check_slow_log_boundary`]), so
-/// every setter runs.
-// go: CompleteSlowLogItemsForRules L2 (no effective rule fields: rules are a boundary; the Plan_digest setter is the executor's, M-CTX)
+/// Matching is evaluated in two levels of logical relationship:
+///   - Rules are combined with OR: if any rule is satisfied, the function returns true.
+///   - Conditions inside a rule are combined with AND: all conditions must be met for that rule.
+///
+/// Returns true if any rule matches, false otherwise.
+///
+/// `items` is `None` when no effective field has a setter (Go's nil items); only the
+/// accessors without a setter, which read the session, are then evaluated.
+// go: Match L1
+pub fn r#match(
+    se_vars: &SessionVars,
+    items: Option<&SlowQueryLogItems>,
+    rules: Option<&SlowLogRules>,
+) -> bool {
+    let Some(rules) = rules else {
+        return false;
+    };
+    let empty;
+    let items = match items {
+        Some(items) => items,
+        None => {
+            empty = SlowQueryLogItems::default();
+            &empty
+        }
+    };
+
+    // Or logical relationship
+    for rule in &rules.rules {
+        let mut matched = true;
+
+        // And logical relationship
+        for condition in &rule.conditions {
+            // Every parsed field has an accessor (the parser rejects the others); Go calls
+            // the nil Match of an unknown field and panics.
+            let Some(accessor_match) =
+                rule_field_matcher(&tidb_base::gostd::to_lower(&condition.field))
+            else {
+                unreachable!("no slow log field accessor for {}", condition.field)
+            };
+            if !accessor_match(se_vars, items, &condition.threshold) {
+                matched = false;
+                break;
+            }
+        }
+
+        if matched {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// ShouldWriteSlowLog determines whether the current query should be written to the slow log.
+/// The decision is based on the following rule hierarchy:
+///
+/// 1. Session-level rules: if defined, they take precedence.
+/// 2. Global-level rules:
+///   - If a rule specifies a ConnID that matches the current session, it is applied.
+///   - If a rule does not specify ConnID (global default), it is also applied.
+///
+/// 3. All applicable rules are combined with logical OR.
+///
+/// Returns true if any rule matches, otherwise false.
+// go: ShouldWriteSlowLog L1
+pub fn should_write_slow_log(
+    global_rules: &GlobalSlowLogRules,
+    se_vars: &SessionVars,
+    items: Option<&SlowQueryLogItems>,
+) -> bool {
+    if r#match(
+        se_vars,
+        items,
+        se_vars.state.slow_log_rules.slow_log_rules.as_ref(),
+    ) {
+        return true;
+    }
+
+    if let Some(specific_session_rules) =
+        global_rules.rules_map.get(&(se_vars.connection_id as i64))
+        && r#match(se_vars, items, Some(specific_session_rules))
+    {
+        return true;
+    }
+    if let Some(cluster_rules) = global_rules.rules_map.get(&UnsetConnID)
+        && r#match(se_vars, items, Some(cluster_rules))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// CompleteSlowLogItemsForRules fills in the remaining fields of SlowQueryLogItems
+/// that were not required by the session's effective rule set.
+/// It's exporting for testing.
+// go: CompleteSlowLogItemsForRules L2 (the GoCtx values are a SlowLogCtx, M-GOCTX; the Plan_digest setter is the executor's, M-CTX; the setters run in table order, Go's in map order: they write disjoint fields)
 pub fn complete_slow_log_items_for_rules(
     sctx: &mut dyn SessionContext,
     ctx: &SlowLogCtx,
     items: &mut SlowQueryLogItems,
 ) {
-    for (_, setter) in SLOW_LOG_RULE_FIELD_SETTERS {
+    for (field, setter) in SLOW_LOG_RULE_FIELD_SETTERS {
+        if sctx
+            .get_session_vars()
+            .state
+            .slow_log_rules
+            .effective_fields
+            .contains(*field)
+        {
+            continue;
+        }
+
         setter(ctx, sctx.get_session_vars(), items);
     }
-    set_plan_digest_item(sctx, items);
+    if !sctx
+        .get_session_vars()
+        .state
+        .slow_log_rules
+        .effective_fields
+        .contains(PLAN_DIGEST_FIELD)
+    {
+        set_plan_digest_item(sctx, items);
+    }
 }
 
 /// SetSlowLogItems fills the remaining fields of SlowQueryLogItems after SQL execution.
@@ -285,3 +476,7 @@ pub fn set_slow_log_items(
         items.blocked_fields.insert(SlowLogUseDBLine);
     }
 }
+
+#[cfg(test)]
+#[path = "adapter_slow_log_tests.rs"]
+mod tests;

@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64};
 
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
+use tidb_base::rate;
 
-use super::tidb_vars::AtomicF64;
 use super::timeparse::{DayTime, must_parse_full_day_time};
 
 /// Go `kv.StoreLimit` (client-go): the per-store request limit (0: unlimited).
@@ -78,14 +78,11 @@ pub(crate) static TTLJobScheduleWindowEndTime: LazyLock<Mutex<DayTime>> = LazyLo
     ))
 });
 
-/// Go `GlobalSlowLogRateLimiter = rate.NewLimiter(rate.Inf, 1)`: its limit (events per
-/// second; `+Inf` = unlimited) and burst. The limiter itself is consumed by the slow log
-/// (D14.2).
+/// GlobalSlowLogRateLimiter is used to limit the rate of writing slow logs
+/// (`tidb_slow_log_max_per_sec`; `rate.Inf` = unlimited).
 // go-dep: github.com/pingcap/tidb/pkg/sessionctx/variable.GlobalSlowLogRateLimiter L1
-pub static GlobalSlowLogRateLimit: AtomicF64 = AtomicF64::new(f64::INFINITY);
-/// The burst of `GlobalSlowLogRateLimiter`.
-// go-dep: github.com/pingcap/tidb/pkg/sessionctx/variable.GlobalSlowLogRateLimiter L1
-pub static GlobalSlowLogRateBurst: AtomicI64 = AtomicI64::new(1);
+pub static GlobalSlowLogRateLimiter: LazyLock<rate::Limiter> =
+    LazyLock::new(|| rate::new_limiter(rate::Inf, 1));
 
 /// A registered callback (`None`: Go's nil func).
 pub type Callback<F> = RwLock<Option<Arc<F>>>;

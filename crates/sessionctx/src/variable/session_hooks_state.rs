@@ -739,17 +739,25 @@ pub(super) fn gv_rand_seed2(s: &mut SessionVars) -> Result<(String, bool), Error
     Ok((s.state.rng.lock().get_seed2().to_string(), true))
 }
 
-// go-part: defaultSysVars (sysvar.go:L3677 tidb_slow_log_rules SetSession closure) L1
+// go-part: defaultSysVars (sysvar.go:L3677 tidb_slow_log_rules SetSession closure) L2 (rejects a rule on an uncollected field, D14.2 spec §5.4)
 pub(super) fn ss_tidb_slow_log_rules(s: &mut SessionVars, val: &str) -> Result<(), Error> {
     let slow_log_rules = super::slow_log_rules::parse_session_slow_log_rules(val)?;
+    // A rule on a field the new stack does not collect is rejected (D14.2 spec §5.4).
+    if let Some(rules) = &slow_log_rules {
+        super::slow_log_rules::check_slow_log_rule_fields_collected(&rules.fields)?;
+    }
     s.state.slow_log_rules.slow_log_rules = slow_log_rules;
     s.state.slow_log_rules.need_update_effective_fields = true;
     Ok(())
 }
 
-// go-part: defaultSysVars (sysvar.go:L3692 tidb_slow_log_rules SetGlobal closure) L1
+// go-part: defaultSysVars (sysvar.go:L3692 tidb_slow_log_rules SetGlobal closure) L2 (rejects a rule on an uncollected field, D14.2 spec §5.4)
 pub(super) fn sg_tidb_slow_log_rules(_vars: &mut SessionVars, s: &str) -> Result<(), Error> {
     let g_rules = super::slow_log_rules::parse_global_slow_log_rules(s)?;
+    // A rule on a field the new stack does not collect is rejected (D14.2 spec §5.4).
+    super::slow_log_rules::check_slow_log_rule_fields_collected(
+        g_rules.rules_map.values().flat_map(|r| &r.fields),
+    )?;
     *super::slow_log_rules::GlobalSlowLogRules.write() = std::sync::Arc::new(g_rules);
     Ok(())
 }

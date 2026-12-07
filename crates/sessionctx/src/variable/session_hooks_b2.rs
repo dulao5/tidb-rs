@@ -850,15 +850,16 @@ pub(super) fn sg_tidb_cb_pd_metadata_error_rate_threshold_ratio(
 pub(super) fn sg_tidb_slow_log_max_per_sec(_sv: &mut SessionVars, s: &str) -> Result<(), Error> {
     let d = tidb_opt_int(s, 0) as i64;
     // [M-F2I] int(GlobalSlowLogRateLimiter.Limit()): int(rate.Inf) depends on the target.
-    if d == gostd::conv::f64_to_i64(GlobalSlowLogRateLimit.load()) {
+    if d == gostd::conv::f64_to_i64(GlobalSlowLogRateLimiter.limit()) {
         return Ok(());
     }
+
     if d == 0 {
-        GlobalSlowLogRateLimit.store(f64::INFINITY);
+        GlobalSlowLogRateLimiter.set_limit(tidb_base::rate::Inf);
         return Ok(());
     }
-    GlobalSlowLogRateLimit.store(d as f64);
-    GlobalSlowLogRateBurst.store(d, SeqCst);
+    GlobalSlowLogRateLimiter.set_limit(d as tidb_base::rate::Limit);
+    GlobalSlowLogRateLimiter.set_burst(d);
     Ok(())
 }
 
@@ -869,9 +870,13 @@ pub(super) fn gg_tidb_slow_log_max_per_sec(sv: &mut SessionVars) -> Result<Strin
             .global_vars_accessor
             .get_global_sys_var("tidb_slow_log_max_per_sec")?;
         let d = tidb_opt_int(&val, 0) as i64;
-        if d == 0 { f64::INFINITY } else { d as f64 }
+        if d == 0 {
+            tidb_base::rate::Inf
+        } else {
+            d as f64
+        }
     } else {
-        GlobalSlowLogRateLimit.load()
+        GlobalSlowLogRateLimiter.limit()
     };
     // [M-F2I] int(rate.Inf): MinInt64 on amd64, saturated on arm64 (tidb-rs #27).
     Ok(gostd::conv::f64_to_i64(limit).to_string())
@@ -1136,7 +1141,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         }));
-        super::GlobalSlowLogRateLimit.store(f64::INFINITY);
+        super::GlobalSlowLogRateLimiter.set_limit(tidb_base::rate::Inf);
         assert_eq!(
             sv.get_global_from_hook(&mut uncached).unwrap(),
             expected_zero

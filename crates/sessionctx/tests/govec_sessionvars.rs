@@ -928,7 +928,27 @@ fn is_r44_sessionvars_diff(
 enum CheckOutcome {
     Match,
     RuledR44,
+    /// Go accepted a `tidb_slow_log_rules` value with a rule on a field the new stack does
+    /// not collect; tidb-rs rejects it with `blocked` (D14.2 spec §5.4).
+    BlockedUncollectedRule,
     Diff(String),
+}
+
+/// Whether a mismatch is the `SET` check of the slow log rules (D14.2 spec §5.4): Go
+/// accepted the value, tidb-rs returned the boundary error of a rule on an uncollected field
+/// (`check_slow_log_rule_fields_collected`).
+fn is_uncollected_slow_log_rule(args: &[Value], err: Option<&Error>, rec: &Value) -> bool {
+    let names_rules = args
+        .iter()
+        .filter_map(|a| a.as_str())
+        .any(|a| a == "tidb_slow_log_rules");
+    names_rules
+        && rec["err"].is_null()
+        && err.is_some_and(|e| {
+            matches!(tidb_base::blocked::blocked_by(e), Some("D05.3" | "D14.2"))
+                && String::from_utf8_lossy(&e.error())
+                    .contains("This version of TiDB doesn't yet support 'a slow log rule on ")
+        })
 }
 
 fn check(rec: &Value) -> CheckOutcome {
@@ -957,6 +977,9 @@ fn check(rec: &Value) -> CheckOutcome {
     if out != rec["out"] || got_err != want {
         if is_r44_sessionvars_diff(op, args, &out, err.as_ref(), rec) {
             return CheckOutcome::RuledR44;
+        }
+        if is_uncollected_slow_log_rule(args, err.as_ref(), rec) {
+            return CheckOutcome::BlockedUncollectedRule;
         }
         if out != rec["out"] {
             return CheckOutcome::Diff(format!("out: {}", value_diff(&out, &rec["out"])));
@@ -1003,6 +1026,7 @@ fn replay(path: &str) -> (usize, usize, usize) {
     tidb_memory::meminfo::set_mem_hooks(|| Ok(64 << 30), || Ok(0));
     let mut fails = vec![];
     let (mut n, mut skipped, mut r44_ruled) = (0, 0, 0);
+    let mut blocked_rules = 0;
     for line in lines {
         let rec: Value = serde_json::from_str(line).unwrap();
         let op = rec["op"].as_str().unwrap();
@@ -1026,6 +1050,7 @@ fn replay(path: &str) -> (usize, usize, usize) {
         match check(&rec) {
             CheckOutcome::Match => {}
             CheckOutcome::RuledR44 => r44_ruled += 1,
+            CheckOutcome::BlockedUncollectedRule => blocked_rules += 1,
             CheckOutcome::Diff(f) => {
                 fails.push(format!("{op} {}: {f}", rec["args"]));
             }
@@ -1037,8 +1062,21 @@ fn replay(path: &str) -> (usize, usize, usize) {
         fails.len(),
         fails[..fails.len().min(60)].join("\n")
     );
+    // The records whose slow log rules name an uncollected field (D14.2 spec §5.4): pinned
+    // so that no other record turns into this boundary.
+    if std::env::var("GOVEC_SESSIONVARS_FILES_ONLY").is_err() {
+        assert_eq!(
+            blocked_rules, EXPECTED_BLOCKED_UNCOLLECTED_RULES,
+            "records rejected as slow log rules on uncollected fields"
+        );
+    }
     (n, skipped, r44_ruled)
 }
+
+/// The records of the committed vectors that set `tidb_slow_log_rules` to a rule on a field
+/// the new stack does not collect (Parse_time, Mem_max, Disk_max, KV_total, PD_total):
+/// rejected with `blocked` (D14.2 spec §5.4), where Go accepts them.
+const EXPECTED_BLOCKED_UNCOLLECTED_RULES: usize = 9;
 
 /// The cap on the committed vectors' skipped records (see `govec_sessionvars`): 0 since PR C
 /// (T10) ported the hooks of the five tidb_gc_* variables, the last pending ones (332 records

@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+use tidb_base::structured_log::{LogField, LogLevel};
+
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::mysql::{HighPriority, LowPriority, MaxAliasIdentifierLen, NoPriority};
@@ -34,16 +36,18 @@ use tidb_planner::PhysicalKind;
 use tidb_sessionctx::sessionstates::QueryInfo;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
-use tidb_sessionctx::variable::hook_state::GlobalSlowLogRateLimit;
+use tidb_sessionctx::variable::hook_state::GlobalSlowLogRateLimiter;
 use tidb_sessionctx::variable::session_state::PlanReplayerTaskKey;
 use tidb_sessionctx::variable::slow_log::{
     SlowLogPlanPrefix, SlowLogPlanSuffix, SlowQueryLogItems,
 };
+use tidb_sessionctx::variable::slow_log_rules::GlobalSlowLogRules;
 use tidb_types::field_name::FieldName;
 use tidb_types::field_name::NameSlice;
 
 use crate::adapter_slow_log::{
-    check_slow_log_boundary, set_slow_log_items, slow_log_forced, slow_log_rules_in_effect,
+    SAMPLE_LOGGER_FACTORY, prepare_slow_log_items_for_rules, set_slow_log_items,
+    should_write_slow_log, slow_log_ctx, slow_log_forced,
 };
 use crate::builder::new_executor_builder;
 use crate::detach::detach;
@@ -455,8 +459,6 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
-        // The slow log rules and rate limiter are boundaries: checked before anything runs.
-        check_slow_log_boundary(sctx)?;
         let start_ts = sctx.get_stmt_read_ts().await?;
         Self::stmt_ctx_mut(sctx).priority = HighPriority;
 
@@ -654,8 +656,6 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function); it reads the plan digest computed above, as in Go.
         self.check_plan_replayer_capture(sctx)?;
-        // The slow log rules and rate limiter are boundaries: checked before anything runs.
-        check_slow_log_boundary(sctx)?;
 
         let mut e = self.build_executor(sctx).await?;
 
@@ -1172,11 +1172,7 @@ impl ExecStmt {
     }
 
     /// LogSlowQuery is used to print the slow query in the log files.
-    ///
-    /// The slow log rules and the rate limiter are not ported: a statement they would judge
-    /// stops before it executes (`check_slow_log_boundary`); if they are set while it runs,
-    /// its record is not written (the stubs below).
-    // go: ExecStmt.LogSlowQuery L2 (rules and the rate limiter are boundaries; no runtime/trace; the metrics are the prototype's; Domain.LogSlowQuery is a stub)
+    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; the metrics are the prototype's; Domain.LogSlowQuery is a stub)
     pub fn log_slow_query(
         &self,
         sctx: &mut dyn SessionContext,
@@ -1185,41 +1181,67 @@ impl ExecStmt {
         has_more_results: bool,
     ) {
         let cfg = tidb_base::config::get_global_config();
+        let mut slow_items: Option<SlowQueryLogItems> = None;
+
         let retry_count = u64::from(self.retry_count);
         let sess_vars = sctx.get_session_vars_mut();
-        let mut match_rules = sess_vars.stmt_ctx().stmt_hints.write_slow_log;
+        let write_slow_log = sess_vars.stmt_ctx().stmt_hints.write_slow_log;
+        let mut match_rules = write_slow_log;
         // The statement context is shared while a record set is open (a cursor fetch): the
         // two fields are then given to the items directly (below).
-        if let Some(stmt_ctx) = sess_vars.try_stmt_ctx_mut() {
-            stmt_ctx.exec_success = succ;
-            stmt_ctx.exec_retry_count = retry_count;
-        }
-        if !match_rules {
+        let stmt_ctx_written = match sess_vars.try_stmt_ctx_mut() {
+            Some(stmt_ctx) => {
+                stmt_ctx.exec_success = succ;
+                stmt_ctx.exec_retry_count = retry_count;
+                true
+            }
+            None => false,
+        };
+        if !write_slow_log {
             // If the level is Debug, or trace is enabled, print slow logs anyway.
             let force = slow_log_forced();
             if !cfg.instance.enable_slow_log.load() && !force {
                 return;
             }
-            if slow_log_rules_in_effect(sess_vars) {
-                // Rules set while the statement ran (the boundary check before it found none).
-                // glue: stub of pkg/executor/adapter_slow_log.go PrepareSlowLogItemsForRules and ShouldWriteSlowLog, blocked-by:D14.2 (slow log rules are not ported: the record is not written)
-                return;
+            let global_rules = Arc::clone(&GlobalSlowLogRules.read());
+            let ctx = slow_log_ctx(sctx);
+            slow_items = prepare_slow_log_items_for_rules(&ctx, &global_rules, sctx);
+            if !stmt_ctx_written && let Some(items) = &mut slow_items {
+                // The values the Succ / Exec_retry_count setters read from the statement
+                // context Go has just written.
+                items.succ = succ;
+                items.exec_retry_count = retry_count;
             }
-            let threshold = Duration::from_millis(cfg.instance.slow_threshold).as_nanos() as i64;
-            match_rules = sess_vars.get_total_cost_duration() >= threshold;
+            let sess_vars = sctx.get_session_vars();
+            // EffectiveFields is not empty (unique fields for this session including global rules),
+            // so we use these rules to decide whether to write the slow log.
+            if !sess_vars.state.slow_log_rules.effective_fields.is_empty() {
+                match_rules = should_write_slow_log(&global_rules, sess_vars, slow_items.as_ref());
+            } else {
+                let threshold =
+                    Duration::from_millis(cfg.instance.slow_threshold).as_nanos() as i64;
+                match_rules = sess_vars.get_total_cost_duration() >= threshold;
+            }
             if !match_rules && !force {
                 return;
             }
         }
 
-        if !GlobalSlowLogRateLimit.load().is_infinite() {
-            // A rate limit set while the statement ran (the boundary check before it found
-            // none).
-            // glue: stub of golang.org/x/time/rate Limiter.Allow (variable.GlobalSlowLogRateLimiter), blocked-by:D14.2 (the slow log rate limiter is not ported: the record is not written)
+        if !GlobalSlowLogRateLimiter.allow() {
+            SAMPLE_LOGGER_FACTORY.get().emit(
+                LogLevel::Info,
+                file!(),
+                line!(),
+                "slow log skipped due to rate limiting",
+                &[LogField::new(
+                    "tidb_slow_log_max_per_sec",
+                    tidb_base::gostd::conv::f64_to_i64(GlobalSlowLogRateLimiter.limit()),
+                )],
+            );
             return;
         }
 
-        let mut slow_items = SlowQueryLogItems::default();
+        let mut slow_items = slow_items.unwrap_or_default();
         set_slow_log_items(self, sctx, txn_ts, has_more_results, &mut slow_items);
         slow_items.succ = succ;
         slow_items.exec_retry_count = retry_count;
