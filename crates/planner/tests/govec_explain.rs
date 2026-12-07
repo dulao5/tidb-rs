@@ -40,7 +40,7 @@ use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::common_plans::{Explain, get_explain_rows_for_plan};
 use tidb_planner::core::encode::{normalize_flat_plan, normalize_plan};
 use tidb_planner::core::explain::table_reader_operator_info;
-use tidb_planner::core::flat_plan::flatten_physical_plan;
+use tidb_planner::core::flat_plan::{flatten_execute_plan, flatten_physical_plan};
 use tidb_planner::core::physical_plans::PhysicalTableReader;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -618,8 +618,10 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
 
 /// The `plan_digest` record: the plan of a SELECT (or of an EXPLAIN of one) as the `plan`
 /// record optimizes it, then `NormalizeFlatPlan(FlattenPhysicalPlan(p, false))` and
-/// `NormalizePlan(p)`.
-fn run_plan_digest(tables: &Arc<Tables>, args: &[Value]) -> Value {
+/// `NormalizePlan(p)`. With `wrap_execute` (the `plan_digest_execute` record) the plan is the
+/// inner plan of an `Execute`: `NormalizeFlatPlan(FlattenPhysicalPlan(&Execute{Plan: p}))`,
+/// replayed through `flatten_execute_plan`.
+fn run_plan_digest(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> Value {
     collate::set_new_collation_enabled_for_test(true);
     let sql = args[1].as_str().unwrap();
     let opts = &args[2];
@@ -686,6 +688,10 @@ fn run_plan_digest(tables: &Arc<Tables>, args: &[Value]) -> Value {
         Err(e) => return err_out(&e),
     };
     let digest_out = |(norm, d): (String, tidb_parser::Digest)| json!({"norm": gs_str(&norm), "digest": d.string()});
+    if wrap_execute {
+        let flat = flatten_execute_plan(Some(&phys), false);
+        return json!({"flat": digest_out(normalize_flat_plan(&ctx, Some(&flat)))});
+    }
     let flat = flatten_physical_plan(Some(&phys), false);
     json!({
         "flat": digest_out(normalize_flat_plan(&ctx, flat.as_ref())),
@@ -856,7 +862,10 @@ fn govec_explain() {
             "agg" => run_agg(args),
             "plan" => run_plan(tables.as_ref().expect("tables first"), args),
             "ljoin" => run_ljoin(tables.as_ref().expect("tables first"), args),
-            "plan_digest" => run_plan_digest(tables.as_ref().expect("tables first"), args),
+            "plan_digest" => run_plan_digest(tables.as_ref().expect("tables first"), args, false),
+            "plan_digest_execute" => {
+                run_plan_digest(tables.as_ref().expect("tables first"), args, true)
+            }
             "sql_digest" => run_sql_digest(args),
             "plancodec" => run_plancodec(args),
             other => panic!("unknown op {other}"),
@@ -865,7 +874,7 @@ fn govec_explain() {
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
-            let label = if op == "plan" || op == "plan_digest" {
+            let label = if op == "plan" || op == "plan_digest" || op == "plan_digest_execute" {
                 args[1].as_str().unwrap_or("")
             } else {
                 ""
