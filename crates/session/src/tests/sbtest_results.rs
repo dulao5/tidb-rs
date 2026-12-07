@@ -3596,6 +3596,19 @@ fn tiflash_boundary_is_planned_again_with_tikv_paths() {
     // A prepared statement (EXECUTE goes through Compile too). Go's plan is a TiFlash plan,
     // which the plan cache does not keep: every EXECUTE misses with Go's warning.
     let info = block_on(s.prepare_stmt("SELECT id, c FROM sbtest1 WHERE id > ?")).unwrap();
+    // Cache the TiKV plan under a real `tikv,tidb` setting first: the re-plan's cache key is
+    // the same, but Go (TiFlash plan) still misses, so the re-plan must not hit it.
+    s.vars_mut()
+        .set_system_var(TiDBIsolationReadEngines, "tikv,tidb")
+        .unwrap();
+    for _ in 0..2 {
+        run_prepared(&mut s, info.stmt_id, vec![new_int_datum(95)]).unwrap();
+    }
+    assert!(s.vars().found_in_plan_cache, "cached under tikv,tidb");
+    s.vars_mut()
+        .set_system_var(TiDBIsolationReadEngines, "tikv,tiflash,tidb")
+        .unwrap();
+    assert_eq!(engines(&s), engines_before);
     for _ in 0..2 {
         let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![new_int_datum(95)]).unwrap();
         assert_eq!(cols, vec![col_id(), col_c()]);

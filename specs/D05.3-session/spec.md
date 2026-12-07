@@ -475,7 +475,10 @@ VS1-20 时记下的三处可观察差别（新栈不走短路径，Lucky 评审 
 
 重新规划时还在语句上下文记一个标记（`tiflash_replanned`，胶水）。预处理语句的 plan cache 判断（`isPlanCacheable`）见到这个标记，在 Go 原有的三项检查（`LIMIT ?` 开关、子查询开关、计划大小）之后、检查计划树之前返回"不可缓存，原因 `TiFlash plan is un-cacheable`"：这个计划替代的是 Go 的 TiFlash 计划，Go 的 `isPhysicalPlanCacheable` 在 TiFlash 的 TableReader 处给出同样的回答（`plan_cacheable_checker.go:584-587`）。这样 EXECUTE 的 warning（`skip prepared plan-cache: TiFlash plan is un-cacheable`）和"不进 plan cache、每次重新规划"都与 Go 相同。近似之处：Go 的计划树里若在 TiFlash 读之前先遇到其他不可缓存的算子，原因会不同；TPC-H 的 12 条都是本原因（端到端核对过）。
 
-只在规划阶段：重新规划之前没有执行器打开。第一次规划中执行过的非关联子查询只读数据，退回原型时同样会再执行，与现在相同。预处理语句的 EXECUTE 也经过 `Compile`，同样重试；plan cache 的键含隔离读引擎，两种计划不会混用。默认的 `--new-stack=off` 不建新会话，不经过这里。
+只在规划阶段：重新规划之前没有执行器打开。预处理语句的 EXECUTE 也经过 `Compile`，同样重试。默认的 `--new-stack=off` 不建新会话，不经过这里。
+
+- 重新规划时不查计划缓存：Go 的 TiFlash 计划从不缓存，所以总是未命中并给出警告；新栈的缓存键用的是去掉 TiFlash 后的引擎集合，可能命中本会话之前在真正的 `tikv,tidb` 设置下缓存的计划，因此重新规划时直接按未命中处理（`GetPlanFromPlanCache`）。
+- 规划期间执行的非关联子查询在重新规划时会再执行一次，`strict` 模式也一样（只读，结果不变，只多花时间）。
 
 ### 12.3 用户可见的差异（裁定 R62）
 
