@@ -169,7 +169,7 @@ tracker `data/stubs.tsv` 中 `DEF.MPP` 6 行，与 TiFlash / MPP 有关的 `D10.
 
 在 `planner.Optimize`（Go `pkg/planner/optimize.go:138-413`，Rust `crates/planner/src/optimize.rs:234` `optimize_stmt`）得到最终计划之后、返回之前，加一个胶水检查：
 
-- 最终计划（`Explain` 时看它的 `TargetPlan`）中有 `StoreType = TiFlash` 的 `PhysicalTableReader`（MPP、batchCop 或 TiFlash cop 都算）；并且
+- 最终计划中有 `StoreType = TiFlash` 的 `PhysicalTableReader`（MPP、batchCop 或 TiFlash cop 都算）；遍历覆盖：`Explain` 的 `TargetPlan`、非严格 `sql_mode` 下 INSERT / UPDATE / DELETE 的 SELECT 子计划、CTE 的 seed 与 recursive 计划、`Apply` 的内外两侧；并且
 - 语句**不是**不带 ANALYZE 的 `EXPLAIN`（`StmtCtx.InExplainStmt && !InExplainAnalyzeStmt` 为假；Rust `stmtctx.rs:369-370` 的同名字段），
 
 则返回 `blocked("DEF.MPP", "TiFlash / MPP execution")`，标注 `// glue: stub of the MPP execution, blocked-by:DEF.MPP (…)`。
@@ -181,9 +181,9 @@ tracker `data/stubs.tsv` 中 `DEF.MPP` 6 行，与 TiFlash / MPP 有关的 `D10.
 | `SELECT …`（TiFlash 计划） | MPP 执行 | 检查返回 blocked → R62 用 TiKV 路径重新规划并执行：结果相同 |
 | `EXPLAIN SELECT …` | MPP 计划 | MPP 计划，与 Go 相同 |
 | `EXPLAIN ANALYZE SELECT …` | MPP 计划 + 运行时统计 | 检查返回 blocked → R62：TiKV 计划 + 运行时统计（R62 已登记的差异） |
-| 预处理语句 `EXECUTE` | TiFlash 计划不进 plan cache（`plan_cacheable_checker.go:584-587`） | 检查在 plan cache 写入之前返回 blocked，不进缓存；R62 重新规划后按 #868 的标记不缓存，warning 相同 |
+| 预处理语句 `EXECUTE` | TiFlash 计划不进 plan cache（`plan_cacheable_checker.go:584-587`） | `EXECUTE` 的缓存步骤在 `optimize_stmt` 内部、本检查之前执行，但 `plan_cacheable_checker` 的 TiFlash 分支先拒绝了该计划，所以不进缓存；检查随后返回 blocked，R62 重新规划后按 #868 的标记不缓存，warning 相同 |
 | `tidb_isolation_read_engines` 不含 TiKV、或 `tidb_enforce_mpp = ON` | MPP 执行 | 与现在相同：R62 不重试，fallback 回原型 / strict 报 1235 |
-| 规划期间执行的非关联子查询（`EXPLAIN` 时默认也执行：`tidb_opt_enable_non_eval_scalar_subquery` 默认 OFF，`expression_rewriter.go:1106`、`:1400`，`tidb_vars.go:1537`） | 子查询按 MPP 执行 | 子查询的执行器构建返回 blocked（`builder.rs:1614`），错误从 `Compile` 中出来 → R62 重新规划：`EXPLAIN` 显示 TiKV 计划（§7 已知差异 2） |
+| 规划期间执行的非关联子查询（标量子查询与 `EXISTS`（`handleExistSubquery`）；`EXPLAIN` 时默认也执行：`tidb_opt_enable_non_eval_scalar_subquery` 默认 OFF，`expression_rewriter.go:1106`、`:1400`，`tidb_vars.go:1537`） | 子查询按 MPP 执行 | 子查询的执行器构建返回 blocked（`builder.rs:1614`），错误从 `Compile` 中出来 → R62 重新规划：`EXPLAIN` 显示 TiKV 计划（§7 已知差异 2） |
 
 这个检查是**执行**的边界，不是规划的边界：规划过程（包括代价比较、选择 TiKV 还是 TiFlash）照 Go 走完，Go 选了 TiKV 计划的语句不受影响。第 2 步（#853）删除这个检查，连同 R62 的重新规划一起。
 
@@ -201,7 +201,7 @@ R62 的说明（`docs/testing/rulings.toml` 与 D05.3 spec §12.3）现在写"�
 |---|---|---|---|
 | MP0 | 对照工具：①每周 `tiflash` 部分加 EXPLAIN 比较（§6.1）；② govec 生成器支持带 TiFlash 副本的表（`plan` / `explain` / `findbest` 领域的记录选项），固定 `tiflash_fine_grained_shuffle_stream_count`（§6.2） | 新工具代码 | Go 对 Go 自比较全部一致；`tiflash-expected.json` 加 `explain` 字段，第一次运行记录现状（新栈 EXPLAIN 停在哪个块）；tracker 生成器单测 |
 | MP1 | exchange 算子：类型、`Init`、`Clone`、`MemoryUsage`、`ResolveIndices`、`ExplainInfo`、`ExchangeReceiver` 的代价；`pkg/kv/mpp.go` 的名字转换（替换 `hooks.rs` 的两个胶水副本） | 17 / 180 | govec `explain` 领域新记录（手工构造的 exchange 计划的 `operator info`：三种 `ExchangeType`、压缩模式、`Hash Cols`、`stream_count`）、`costver2` 领域新记录（`ExchangeReceiver` 在 MPP 任务下的代价）0 差异；单测 `exchange_sender_clone_is_deep`、`exchange_compression_mode_names` |
-| MP2 | TiFlash 扫描变任务、`MppTask` 转根任务、exchange enforcer、`adjustReadReqType` 的 `ExchangeSender` 分支；**同一个 PR** 加 §4 的执行检查，更新 R62 说明 | 6 / 129（加 §3.3 中两处 L2 → L1） | govec `findbest` / `explain` 单表记录（`t` 有 TiFlash 副本：扫描、过滤、投影、TopN、Limit、StreamAgg；`tidb_allow_tiflash_cop = ON` 的 batchCop / cop；`tidb_enforce_mpp = ON`；`read_from_storage(tiflash[t])` hint）0 差异；会话测试 `tiflash_plan_is_explained_but_not_executed`（`EXPLAIN` 给出 `mpp[tiflash]` 计划，同一条 `SELECT` 由 R62 用 TiKV 计划执行，行与列元数据与没有副本时相同）、`explain_analyze_of_a_tiflash_plan_is_planned_again`；每周 `tiflash` 部分 `not_new_stack` 不升；删除 §3.1 中 MP2 的 4 个桩 |
+| MP2 | TiFlash 扫描变任务、`MppTask` 转根任务、exchange enforcer、`adjustReadReqType` 的 `ExchangeSender` 分支；**同一个 PR** 加 §4 的执行检查，更新 R62 说明 | 6 / 129（加 §3.3 中两处 L2 → L1） | govec `findbest` / `explain` 单表记录（`t` 有 TiFlash 副本：扫描、过滤、投影、TopN、Limit、StreamAgg；`tidb_allow_tiflash_cop = ON` 的 batchCop / cop；`tidb_enforce_mpp = ON`；`read_from_storage(tiflash[t])` hint）0 差异；会话测试 `tiflash_plan_is_explained_but_not_executed`（`EXPLAIN` 给出 `mpp[tiflash]` 计划，同一条 `SELECT` 由 R62 用 TiKV 计划执行，行与列元数据与没有副本时相同）、`explain_analyze_of_a_tiflash_plan_is_planned_again`、`tiflash_subquery_evaluated_during_planning_is_planned_again`（规划期间执行的 TiFlash 子查询在执行器构建处返回的 blocked 不被包装，原样到达 R62 的守卫）；每周 `tiflash` 部分 `not_new_stack` 不升；删除 §3.1 中 MP2 的 4 个桩 |
 | MP3 | MPP join：broadcast / shuffle 候选、`preferMppBCJ`、交换数据量估计、`attach2TaskForTiFlash` / `attach2TaskForMpp`、分区键类型协商 | 13 / 564 | govec `findbest` / `explain` join 记录（内 / 外 / semi / anti、笛卡尔积、`broadcast_join` / `shuffle_join` hint、阈值变量、`tidb_prefer_broadcast_join_by_exchange_data_size`、分区键类型不同需要 cast、`tidb_opt_mpp_outer_join_fixed_build_side`）0 差异；单测 `negotiate_common_type_decimal_and_int`（照 Go 单测）；删除 MP3 的 3 个桩 |
 | MP4 | MPP agg：1 阶段、2 阶段、3 阶段（distinct）、TiDB 侧 final；`avg` 的改写 | 4 / 394 | govec `findbest` / `explain` agg 记录（`mpp_1phase_agg` / `mpp_2phase_agg` hint、`count(distinct)` 单个 / 多个、`tidb_opt_three_stage_distinct_agg`、`avg`、不能下推的聚合函数）0 差异；删除 `task.rs:2038` 的桩 |
 | MP5 | fine-grained shuffle（含 D06.6 的 5 个函数：从 PD 取 TiFlash store、经 diagnostics gRPC 取 CPU 逻辑核数）与 late materialization | 19 / 613 | govec 记录（固定 stream count 时 hash agg / join build / window 的 `stream_count`；late materialization 对各种选择率与重函数的取舍）0 差异；**每周 `tiflash` 部分：Go 计划用 MPP、且新栈能规划的 TPC-H 语句，EXPLAIN 与 Go 相同**（第 1 步完成条件，见 §9.1 决定 2）；PR 正文写 External contract（向 TiFlash 发 diagnostics `server_info`，与 Go 相同） |
@@ -209,7 +209,7 @@ R62 的说明（`docs/testing/rulings.toml` 与 D05.3 spec §12.3）现在写"�
 | MP7 | fragment 切分（`buildFragments`、`untwistPlanAndRemoveUnionAll`、`Fragment.init`、`flipCTEReader`、ID 分配）与 MPP 算子的 `ToPB` | 13 / 478 | govec 新领域 `mppfragment`（fragment 的个数、每个 fragment 的 sender / receiver / 表扫描）与 `pushdown_pb` 新记录 0 差异；`GenerateRootMPPTasks` 不在本步（§1.2），不加调用方（不是生产入口，CLAUDE.md 规则 11 的例外按"第 2 步的前置"写进 PR 正文） |
 | MP8 | 窗口 / UnionAll / Expand / CTE 的 MPP 分支 | 3 / 139（加 §3.7 的条件部分） | 随前提算子的 PR 一起；govec 对应记录 0 差异 |
 
-MP3 与 MP4 都只依赖 MP2，可以并行。MP6、MP7 不影响默认设置下的 `EXPLAIN`，可以在 MP5 之后与第 2 步并行。
+MP3 与 MP4 都只依赖 MP2，可以并行。MP2 合并后、MP3 / MP4 之前，join 与聚合的 `DEF.MPP` 规划桩返回的 blocked 同样被 R62 接住，所以中间状态不退化。MP6、MP7 不影响默认设置下的 `EXPLAIN`，可以在 MP5 之后与第 2 步并行。
 
 ## 6. 与 Go 比较的方式
 
@@ -232,7 +232,7 @@ MP3 与 MP4 都只依赖 MP2，可以并行。MP6、MP7 不影响默认设置下
 **已知差异**（本步完成后、第 2 步之前）：
 
 1. 有 TiFlash 计划的语句实际按 TiKV 计划执行（R62）；`EXPLAIN` 显示 Go 的 MPP 计划，与实际执行的计划不同；`EXPLAIN ANALYZE` 显示 TiKV 计划。见 §9.1 决定 1。
-2. 规划期间执行了用 TiFlash 读取的子查询的语句（TPC-H 中的 Q11、Q15、Q22 一类：非关联标量子查询，`EXPLAIN` 时 Go 默认也执行），`EXPLAIN` 走 R62 重新规划，显示 TiKV 计划，与 Go 不同。第 2 步消除。
+2. 规划期间执行了用 TiFlash 读取的子查询的语句（TPC-H 中的 Q11、Q15、Q22 一类：非关联标量子查询或 `EXISTS` 子查询，`EXPLAIN` 时 Go 默认也执行），`EXPLAIN` 走 R62 重新规划，显示 TiKV 计划，与 Go 不同。第 2 步消除。
 3. 计划缓存：执行的语句不会带 TiFlash 计划进入 plan cache（§4.2），与 Go 相同；不另登记。
 
 **风险**：
