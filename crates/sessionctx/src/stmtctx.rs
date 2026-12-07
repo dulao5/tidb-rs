@@ -550,6 +550,13 @@ pub struct StatementContext {
     /// TiFlashEngineRemovedDueToStrictSQLMode indicates whether tiflash engine is removed
     /// due to strict sql mode.
     pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
+    /// Whether a TiFlash access path of some table was kept by the isolation read filter
+    /// while planning this statement (no Go counterpart). The session re-plans a statement
+    /// that stopped at a TiFlash / MPP boundary with TiKV-only access paths when this is set
+    /// (temporary until MPP execution is ported: ruling R61, D05.3 spec §12). Atomic: the
+    /// planner sets it through the shared statement context.
+    // glue: TiFlash re-plan marker (ruling R61)
+    pub tiflash_access_path_kept: AtomicBool,
     /// StaleTSOProvider is used to provide stale timestamp oracle for read-only queries.
     stale_tso_provider: Arc<Mutex<StaleTSOProvider>>,
     /// RelatedTableIDs records all table ids processing in this stmt.
@@ -711,6 +718,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         table_stats: HashMap::new(),
         use_chunk_alloc: Arc::new(AtomicBool::new(false)),
         tiflash_engine_removed_due_to_strict_sql_mode: false,
+        tiflash_access_path_kept: AtomicBool::new(false),
         stale_tso_provider: Arc::new(Mutex::new(StaleTSOProvider::default())),
         related_table_ids: HashSet::new(),
         for_share_lock_enabled_by_noop: false,
@@ -914,6 +922,7 @@ impl StatementContext {
             table_stats: _, // kept across Reset (Go stmtctx.go:576); cleared in ResetContextOfStmt
             use_chunk_alloc,
             tiflash_engine_removed_due_to_strict_sql_mode,
+            tiflash_access_path_kept,
             stale_tso_provider,
             related_table_ids: _, // kept across Reset (Go stmtctx.go:577); cleared in ResetContextOfStmt
             for_share_lock_enabled_by_noop,
@@ -1067,6 +1076,7 @@ impl StatementContext {
         mpp_allocated_gather_id.store(0, Ordering::SeqCst);
         use_chunk_alloc.store(false, Ordering::SeqCst);
         *tiflash_engine_removed_due_to_strict_sql_mode = false;
+        tiflash_access_path_kept.store(false, Ordering::SeqCst);
 
         if let Some(provider) = Arc::get_mut(stale_tso_provider) {
             provider

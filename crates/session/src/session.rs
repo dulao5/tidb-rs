@@ -136,6 +136,11 @@ pub struct SessCtx {
     pub(crate) domain: Option<Arc<tidb_domain::Domain>>,
     /// Table IDs confirmed absent during an active SIEVE-miss compile retry (dropped between lookup and warm-up).
     pub(crate) nonexistent_domain_tables: std::collections::HashSet<i64>,
+    /// The isolation read engines in effect before a TiKV-only re-plan of the running
+    /// statement (ruling R61, D05.3 spec §12); restored when `Compile` is done, or at the next
+    /// statement if planning panicked.
+    pub(crate) tiflash_replan_saved_engines:
+        Option<std::collections::BTreeSet<tidb_base::kv::StoreType>>,
     /// `domain.GetDomain(s).InfoSchema()`: the domain's InfoSchema snapshot used by the session.
     domain_is: InfoSchemaRef,
     /// `mu.values`.
@@ -497,6 +502,79 @@ async fn handle_external_schema_lag_retry(
     }
     core.reset_plan_ctx();
     Some(Ok(()))
+}
+
+/// The boundaries where planning stops when a TiFlash access path is considered: the MPP
+/// tasks and TiFlash readers (`DEF.MPP`), the TiFlash table scan (`D10.1`) and the index merge
+/// paths that the extra TiFlash path opens (`generateIndexMergePath` with more than one path,
+/// `D10.7`).
+const TIFLASH_REPLAN_BLOCKS: [&str; 3] = ["DEF.MPP", "D10.1", "D10.7"];
+
+/// Whether a statement whose `Compile` failed with `err` is planned again with TiKV-only access
+/// paths (D05.3 spec §12, ruling R61; temporary until MPP execution is ported). All of: the
+/// error is a TiFlash / MPP boundary; a TiFlash access path was kept by the isolation read
+/// filter while planning; the effective isolation read engines contain both TiKV and TiFlash
+/// (a TiFlash-only setting keeps today's behaviour); MPP is not enforced
+/// (`tidb_enforce_mpp`); the statement was not re-planned already.
+// glue: TiFlash / MPP boundary re-plan guard (ruling R61, no Go counterpart)
+pub(crate) fn should_replan_without_tiflash(
+    vars: &SessionVars,
+    err: &Error,
+    already_replanned: bool,
+) -> bool {
+    if already_replanned {
+        return false;
+    }
+    let Some(block) = tidb_base::blocked::blocked_by(err) else {
+        return false;
+    };
+    if !TIFLASH_REPLAN_BLOCKS.contains(&block) {
+        return false;
+    }
+    if !vars
+        .stmt_ctx()
+        .tiflash_access_path_kept
+        .load(Ordering::SeqCst)
+    {
+        return false;
+    }
+    let engines = vars.get_isolation_read_engines();
+    if !engines.contains(&tidb_base::kv::TiKV) || !engines.contains(&tidb_base::kv::TiFlash) {
+        return false;
+    }
+    !vars.is_mpp_enforced()
+}
+
+/// Prepares the TiKV-only re-plan: drops the warnings the first planning appended, takes TiFlash
+/// out of the effective isolation read engines (as `tidb_isolation_read_engines = 'tikv,tidb'`
+/// would; the system variable's value is not changed) and keeps the old set for
+/// [`restore_tiflash_replan_engines`].
+// glue: TiFlash / MPP boundary re-plan (ruling R61, no Go counterpart)
+fn begin_replan_without_tiflash(
+    core: &mut SessionCore,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+) {
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+    }
+    let engines = &mut core.sctx.vars.state.isolation_read_engines;
+    let saved = engines.clone();
+    engines.remove(&tidb_base::kv::TiFlash);
+    core.sctx.tiflash_replan_saved_engines.get_or_insert(saved);
+    core.reset_plan_ctx();
+}
+
+/// Puts back the isolation read engines a TiKV-only re-plan replaced (no-op otherwise).
+// glue: TiFlash / MPP boundary re-plan (ruling R61, no Go counterpart)
+fn restore_tiflash_replan_engines(sctx: &mut SessCtx) {
+    if let Some(saved) = sctx.tiflash_replan_saved_engines.take() {
+        sctx.vars.state.isolation_read_engines = saved;
+    }
 }
 
 /// [`DomainAccessor`] wrapper that maps table IDs confirmed absent during an active SIEVE-miss
@@ -2164,6 +2242,7 @@ impl Session {
                     oracle,
                     domain: None,
                     nonexistent_domain_tables: std::collections::HashSet::new(),
+                    tiflash_replan_saved_engines: None,
                     domain_is: Arc::new(tidb_infoschema::infoschema_v2::new_info_schema_v2(
                         None,
                         None,
@@ -2866,6 +2945,8 @@ impl Session {
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
+        // A re-plan whose planning panicked did not restore the engines (ruling R61).
+        restore_tiflash_replan_engines(&mut self.core.sctx);
         self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
 
         // failpoint mockStmtSlow: not ported.
@@ -2912,6 +2993,7 @@ impl Session {
             });
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
+        let mut tiflash_replanned = false;
         let stmt = loop {
             let cur_stmt = pending_stmt
                 .take()
@@ -2969,6 +3051,23 @@ impl Session {
                                     pending_stmt = Some(returned_stmt);
                                 }
                                 Some(Err(mapped)) => break Err(mapped),
+                                None if should_replan_without_tiflash(
+                                    &self.core.sctx.vars,
+                                    &err,
+                                    tiflash_replanned,
+                                ) =>
+                                {
+                                    // Planning stopped at a TiFlash / MPP boundary before
+                                    // anything ran: plan again with TiKV-only access paths
+                                    // (ruling R61, D05.3 spec §12).
+                                    tiflash_replanned = true;
+                                    begin_replan_without_tiflash(
+                                        &mut self.core,
+                                        warn_count_before,
+                                        extra_warn_count_before,
+                                    );
+                                    pending_stmt = Some(returned_stmt);
+                                }
                                 None => break Err(err),
                             }
                         }
@@ -2990,6 +3089,7 @@ impl Session {
             }
         };
         self.core.sctx.nonexistent_domain_tables.clear();
+        restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
         let stmt = match stmt {
