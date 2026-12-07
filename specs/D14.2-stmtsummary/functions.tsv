@@ -73,3 +73,5 @@ D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	ShouldWriteSlowLog
 D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	CompleteSlowLogItemsForRules		
 D14.2-SLR	D12.0	pkg/executor/adapter.go	ExecStmt.LogSlowQuery		
 D14.2-SLR	D00.3	pkg/util/logutil/log.go	SampleLoggerFactory		
+D14.2-SLP	D12.0	pkg/executor/adapter.go	ExecStmt.updatePrevStmt		
+D14.2-SLP	D05.3	pkg/session/tidb.go	autoCommitAfterStmt		

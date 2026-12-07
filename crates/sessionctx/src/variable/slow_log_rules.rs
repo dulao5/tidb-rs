@@ -234,6 +234,39 @@ pub fn check_slow_log_rules_value_collected(val: &str, scope: ScopeFlag) -> Resu
     Ok(())
 }
 
+/// The last `tidb_slow_log_rules` value [`warn_uncollected_slow_log_rules`] warned about.
+static LAST_WARNED_UNCOLLECTED_RULES: parking_lot::Mutex<Option<String>> =
+    parking_lot::Mutex::new(None);
+
+/// Warns once when rules naming a field the new stack does not collect take effect: a value
+/// set on a Go TiDB and loaded from the cluster (a new session's global variables, the sysvar
+/// cache rebuild), which the relaxed validation accepts as Go does (a `SET` on tidb-rs
+/// rejects it, D14.2 spec §5.4). From then on every statement the rules judge stops before it
+/// executes (`check_slow_log_rules_boundary`), so the warning says why. "Once" is per value,
+/// process-wide: the last value warned about is remembered, and the same value loaded again
+/// (each new session, each rebuild) is not reported until another such value has been.
+// glue: no Go counterpart (Go collects every field); the operator's notice of the statement boundary, D14.2 spec §5.7
+pub fn warn_uncollected_slow_log_rules<'a>(
+    raw: &str,
+    fields: impl IntoIterator<Item = &'a String>,
+) {
+    let Err(err) = check_slow_log_rule_fields_collected(fields) else {
+        return;
+    };
+    {
+        let mut last = LAST_WARNED_UNCOLLECTED_RULES.lock();
+        if last.as_deref() == Some(raw) {
+            return;
+        }
+        *last = Some(raw.to_owned());
+    }
+    tidb_base::log_warn!(
+        "slow log rules name a field tidb-rs does not collect, statements they judge stop before execution",
+        "tidb_slow_log_rules" => raw,
+        "error" => &err,
+    );
+}
+
 /// Rejects a rule set naming a field the new stack does not collect with `blocked` (error
 /// 1235), the first such field in name order: the `SET` check and the executor's boundary
 /// before a statement runs.

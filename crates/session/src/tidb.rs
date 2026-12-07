@@ -9,6 +9,7 @@
 use tidb_base::Error;
 use tidb_executor::adapter::ExecStmt;
 use tidb_parser::ast;
+use tidb_sessionctx::variable::lazy_text::LazyStmtText;
 use tidb_sessionctx::variable::session::SessionVars;
 
 use crate::session::SessionCore;
@@ -83,7 +84,7 @@ pub async fn finish_stmt(
 /// autoCommitAfterStmt: commit (or roll back) the autocommit transaction.
 ///
 /// The deadlock rollback is for pessimistic locks (the write path).
-// go: autoCommitAfterStmt L2 (the pessimistic deadlock rollback is the write path; PrevStmt is D14.2)
+// go: autoCommitAfterStmt L2 (the pessimistic deadlock rollback is the write path)
 pub async fn auto_commit_after_stmt(
     se: &mut SessionCore,
     meets_err: Option<Error>,
@@ -114,8 +115,10 @@ pub async fn auto_commit_after_stmt(
     if !se.sctx.vars.in_txn() {
         if let Err(err) = se.commit_txn().await {
             if let Some(ast::Stmt::Commit(_)) = sql.stmt_node.as_deref() {
-                // errors.Annotatef(err, "previous statement: %s", PrevStmt): PrevStmt is
-                // D14.2's (SessionVars.PrevStmt); M-ERR has no annotations.
+                let prev_stmt = LazyStmtText::string(se.sctx.vars.prev_stmt.as_mut());
+                let mut msg = b"previous statement: ".to_vec();
+                msg.extend_from_slice(&prev_stmt);
+                return Err(tidb_base::errors::annotate(err, msg));
             }
             return Err(err);
         }

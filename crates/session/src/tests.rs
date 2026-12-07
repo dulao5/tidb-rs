@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use futures::FutureExt;
 use parking_lot::Mutex;
@@ -160,6 +160,8 @@ impl Snapshot for MockSnapshot {
 /// A read-only transaction.
 struct MockTxn {
     start_ts: u64,
+    /// The transaction has writes (`MockStore::writes` when it began).
+    writes: bool,
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
     captured_tags: CapturedTags,
@@ -224,7 +226,7 @@ impl Transaction for MockTxn {
         None
     }
     fn is_read_only(&self) -> bool {
-        true
+        !self.writes
     }
     fn start_ts(&self) -> u64 {
         self.start_ts
@@ -248,6 +250,8 @@ impl Transaction for MockTxn {
 #[derive(Default)]
 struct MockStore {
     next: AtomicU64,
+    /// The transactions it begins have writes.
+    writes: AtomicBool,
     step: u64,
     requests: AtomicUsize,
     waits: Arc<AtomicUsize>,
@@ -301,6 +305,7 @@ impl Storage for MockStore {
         Box::pin(async move {
             Ok(Box::new(MockTxn {
                 start_ts,
+                writes: self.writes.load(SeqCst),
                 log,
                 rows,
                 captured_tags,
@@ -558,6 +563,34 @@ fn auto_commit_after_stmt_commits() {
         store.log.lock().as_slice(),
         ["begin 10", "begin 20", "rollback 20"]
     );
+}
+
+/// `autoCommitAfterStmt`: a failed commit of a `COMMIT` names the session's previous
+/// statement (`errors.Annotatef(err, "previous statement: %s", PrevStmt)`, `tidb.go:342`).
+/// The only commit that fails on this node is one with writes (a boundary).
+#[test]
+fn failed_commit_names_the_previous_statement() {
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let mut stmt = compile(&mut s, "SELECT a FROM t", 0);
+    store.writes.store(true, SeqCst);
+    block_on(s.core.get_stmt_read_ts()).unwrap();
+    stmt.stmt_node = Some(Arc::new(parse("COMMIT")));
+    let mut prev = tidb_sessionctx::variable::lazy_text::LazyStmtText::default();
+    prev.update("OFF", b"SELECT a FROM t", None);
+    s.core.sctx.vars.prev_stmt = Some(prev);
+    let e = block_on(crate::tidb::auto_commit_after_stmt(
+        &mut s.core,
+        None,
+        &stmt,
+    ))
+    .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "previous statement: SELECT a FROM t: [blocked-by:X]This version of TiDB doesn't yet \
+         support 'committing a transaction with writes (blocked-by:X)'"
+    );
+    assert_eq!(tidb_base::blocked::blocked_by(&e), Some("X"));
 }
 
 /// A statement that never needed its prefetched ts: `finishStmt` drops the pending future
@@ -6291,6 +6324,109 @@ fn finished_statements_are_read_back_from_statements_summary() {
             "0".to_owned(),
             "SELECT 1".to_owned(),
             GO_SELECT_LITERAL_PLAN_DIGEST.to_owned(),
+        ]]
+    );
+}
+
+/// The summary row of a `COMMIT` samples the previous statement of the session
+/// (`PREV_SAMPLE_TEXT`: `SummaryStmt` reads `SessionVars.PrevStmt`, which `updatePrevStmt`
+/// set when the previous statement finished, formatted by `FormatSQL`) and is keyed by its
+/// digest (`PrevStmtDigest`). The column has Go's name and type (`stmtSummaryCols`).
+#[test]
+fn commit_summary_samples_the_previous_statement() {
+    use tidb_base::mysql;
+    use tidb_parser::auth::UserIdentity;
+    // The projection over the summary reader runs its workers on the runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    // A schema no other test uses keeps this test's rows apart in the process-wide summary.
+    s.vars_mut().current_db = "PrevSampleTest".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let select = "SELECT 'prev sample marker',\n\t1";
+    let mut rs = block_on(s.execute_stmt(parse(select), select))
+        .unwrap()
+        .expect("a record set");
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT"))
+            .unwrap()
+            .is_none()
+    );
+    // The COMMIT is the previous statement now.
+    assert_eq!(
+        tidb_sessionctx::variable::lazy_text::LazyStmtText::string(s.vars_mut().prev_stmt.as_mut()),
+        b"COMMIT"
+    );
+    let sql = "SELECT STMT_TYPE, DIGEST_TEXT, EXEC_COUNT, PREV_SAMPLE_TEXT \
+               FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'prevsampletest' AND STMT_TYPE = 'Commit'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let t = &f.column_type;
+            (
+                f.column_name.o.clone(),
+                t.get_type(),
+                t.get_flen(),
+                t.get_flag() & (mysql::NotNullFlag | mysql::UnsignedFlag),
+                t.get_charset().to_owned(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, u8, isize, usize, String)> = [
+        (
+            "STMT_TYPE",
+            mysql::TypeVarchar,
+            64,
+            mysql::NotNullFlag,
+            "utf8mb4",
+        ),
+        (
+            "DIGEST_TEXT",
+            mysql::TypeBlob,
+            -1,
+            mysql::NotNullFlag,
+            "utf8mb4",
+        ),
+        (
+            "EXEC_COUNT",
+            mysql::TypeLonglong,
+            20,
+            mysql::NotNullFlag | mysql::UnsignedFlag,
+            "binary",
+        ),
+        ("PREV_SAMPLE_TEXT", mysql::TypeBlob, -1, 0, "utf8mb4"),
+    ]
+    .into_iter()
+    .map(|(n, tp, flen, flag, cs)| (n.to_owned(), tp, flen, flag, cs.to_owned()))
+    .collect();
+    assert_eq!(fields, want);
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            "Commit".to_owned(),
+            "commit".to_owned(),
+            "1".to_owned(),
+            "SELECT 'prev sample marker',  1".to_owned(),
         ]]
     );
 }

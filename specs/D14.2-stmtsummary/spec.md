@@ -178,7 +178,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **系统变量缓存重建不执行 `SetGlobal`**（#537）：其他节点修改这些全局变量后，本节点的缓存重建不调用 `SetGlobal` 钩子，选项要等本节点执行 `SET GLOBAL` 才生效。Go 由 `domain` 的 `NotifyUpdateSysVarCache` 调用钩子。门禁使用默认值，不受影响。`tidb_generate_binary_plan`（默认 ON）的钩子只写进程级开关 `GenerateBinaryPlan`（`sysvar.go:2814`），已加入启动和每次缓存重建都会运行的只读白名单（`sync_readonly_memory_globals`），所以 `BINARY_PLAN` 列与 Go 一样按全局值生成，不等 #537。
 - **`isInternal` 照搬 Go**：Go 的 `stmtSummaryByDigest.isInternal` 从不置为 true，`clearInternal` 实际上不删任何行（`statement_summary.go`）。新栈照搬。
 - **`PLAN` 中的内存列**：Go 只对没有内存跟踪器的算子写 `N/A`（`getRuntimeInfoStr`，`pkg/planner/core/common_plans.go:1085-1114`）；新栈没有语句内存跟踪器（D15.1），所以每个算子都是 `N/A`。这是用户看得到的文本差异，但无法在计划里逐列标成 `blocked`；随 D15.1 消失，记在 #878。
-- **`COMMIT` 的 `PREV_SAMPLE_TEXT`**：Go 用 `SessionVars.PrevStmt`，新栈不保存（`update_prev_stmt`），该列为空（blocked-by:D14.2）。新栈不执行写事务，`COMMIT` 后面跟的前一条语句只会是读语句。
+- **`COMMIT` 的 `PREV_SAMPLE_TEXT`（SL-3 已移植）**：与 Go 一样取 `SessionVars.PrevStmt`（`adapter.go:2028`），由 `updatePrevStmt`（`adapter.go:2202-2216`）在每条语句的 `LogSlowQuery`、`SummaryStmt` 之后设置，经 `FormatSQL` 截断并把换行、制表符换成空格。与 Go 的差异只在 `fallback` 模式：`PrevStmt` 与 `PrevStmtDigest` 一样只记新栈上执行完的语句（停在边界的语句两者都不改，见下一条），中间穿插原型执行的语句时，`COMMIT` 的行按新栈上最近执行完的语句分组并取它的文本（Go 取真正的前一条）。两者始终指向同一条语句，不会出现分组用一条、文本是另一条的情况。由测试 `commit_summary_samples_the_previous_statement` 固定（列名、类型与值整值比较）。
 - **只记新栈执行完的语句**：回退到原型执行的语句不记入 summary（原型没有 statements summary）。在新栈上停在边界桩（`blocked`）的语句也不记，`PrevStmtDigest` 不变：回退模式下原型会再执行一次，记下来就多算一次 Go 没有的错误（`FinishExecuteStmt` 中的检查）。所以 `fallback` 模式下行数和计数只反映新栈执行的部分；中间穿插了原型执行的语句时，`PrevStmtDigest` 指向的是新栈上最近执行完的语句，下一条单独的 `COMMIT` 会按它分组（Go 按真正的前一条）。门禁用 `strict` 模式，不受影响。
 - **边界检查提前到构建执行器时**：Go 在第一次 `retrieve`（Open 之后）创建读取器，未采集的列、evicted 表、cluster 表到那时才报错。新栈在构建 `MemTableReaderExec` 时先做同样的检查（`check_boundaries`），`blocked` 在 Open 之前返回，路由器还能回退；Open 之后才报会变成不能回退的错误。这只改变 `blocked` 出现的时机（这些列 Go 本身返回值，见 §3.4），不改变读到的行。
 
@@ -223,7 +223,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - `txnManager.OnStmtStart` 的事件名 `parser.Normalize(node.OriginalText(), ...)`：`Normalize` 已有，缺的是 Rust AST 节点上的 `OriginalText`（D02.2），事件名仍是语句种类（只进事务事件列表）。
 - `session.ExecuteStmt` 中按 SQL digest 打开优化器 debug trace 的 plan replayer 检查（`session.go:2052-2065`）与 Top SQL 注册：会话没有 plan replayer 句柄（未移植），Top SQL 是本块后续部分；debug trace 本身在规划器是 `blocked-by:D02.2`。
 - `setOptionForTopSQL` 中的 `sc.KvExecCounter`（`select.go:1313-1315`，`kv.RPCInterceptor`）：Top SQL 的 KV 执行计数器尚未移植，继续留空。
-- `updatePrevStmt`（`SessionVars.PrevStmt`，`blocked-by:D14.2`）、runaway checker（N10）、悲观锁的 resource group tag（写路径）不变。
+- runaway checker（N10）、悲观锁的 resource group tag（写路径）不变。`updatePrevStmt`（`SessionVars.PrevStmt`）已由 SL-3 移植（§5.5）。
 
 ### 4.4 已知差异
 
@@ -348,7 +348,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 51–52 | `Tidb_cpu_time`、`Tikv_cpu_time` | 503-508，> 0 时；`SQLCPUUsages` | 边界 D14.2（Top SQL，本块后续部分；与 §3.4 相同） |
 | 53–54 | `Storage_from_kv`、`Storage_from_mpp` | 509-510 | 有（执行器构建时设置） |
 | 55 | `Session_connect_attrs` | 511-521；JSON | 有（`ConnectionInfo.attributes`）；JSON 编码本块做 |
-| 56 | `Prev_stmt` | 522-524，只在 `COMMIT` 且有 `PrevStmt` 时 | 本块：`updatePrevStmt` 是桩（`crates/executor/src/adapter.rs:1147`，`blocked-by:D14.2`） |
+| 56 | `Prev_stmt` | 522-524，只在 `COMMIT` 且有 `PrevStmt` 时 | 有（SL-3：`updatePrevStmt`、`SessionVars.prev_stmt`；设计时是桩） |
 | 57 | `use <db>;` | 526-529 | 边界 D12.12：`USE` 不在新栈上执行，`current_db_changed` 没有地方置位 |
 | 58 | SQL 文本 | 531-534；`FormatSQL(GetTextToLog(true))` | 有（`format_sql`、`get_text_to_log`）；`tidb_redact_log=ON` 时边界 D02.2（`NormalizeKeepHint`，§4.3） |
 
@@ -384,7 +384,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | SL-1 slow log 写出 | `slowLogEncoder`、`newSlowQueryLogger` / `newSlowQueryLogConfig`；`SlowLogFormat`、`writeSlowLogItem`、`kvExecDetailFormat`、`SlowQueryLogItems`；`SetSlowLogItems`、`CompleteSlowLogItemsForRules`、`SlowLogRuleFieldAccessors` 的 `Setter`；`LogSlowQuery` 的阈值路径（含 hint、开关、指标）；`recordSet.OnFetchReturned`；`StmtExecDetails` 传给 `ExecStmt`；§5.4 的 `Blocked_fields` | PE-1、PE-2 | `slow_log_format_matches_go_text`（Go `slow_log_test.go` 的用例，整段文本比较）；会话级 `slow_log_entry_is_written_with_threshold_zero`（新栈执行一条 SELECT，读 sink，整条记录比较，时间类字段替换后比较）；`uncollected_fields_are_listed_not_written`；`blocked_statement_is_not_slow_logged`；生产调用路径：`finish_execute_stmt`（`--new-stack fallback|strict`） |
 | WK-2 slow log 比较 | 比较工具的 slow log 部分（§5.6），`tools/weekly/slowlog-expected.json` | SL-1 | 同 WK-1；本地跑出期望文件 |
 | SL-2 规则与限流 | `PrepareSlowLogItemsForRules`、`updateAllRuleFields`、`mergeConditionFields`、`Match`、`ShouldWriteSlowLog`、各访问器的 `Match`；`golang.org/x/time/rate` 的 `Limiter.Allow`（`go-dep`）、采样日志 `SampleLoggerFactory`；§5.4 的 `SET` 检查与执行前的边界 | SL-1 | Go `adapter_test.go`、`session_test.go` 中规则的用例；`slow_log_rule_on_uncollected_field_is_rejected`；会话级 `uncollected_global_slow_log_rule_blocks_statements_before_execution`、`collected_global_slow_log_rule_runs_and_logs`；`rate_limited_slow_log_writes_one_sample_message` |
-| SL-3 前一条语句 | `ExecStmt.updatePrevStmt`、`SessionVars.PrevStmt`；`Prev_stmt` 字段与 summary 的 `PREV_SAMPLE_TEXT`（§3.5 第四条） | SL-1 | `commit_slow_log_carries_prev_stmt`；只在 `COMMIT` 走新栈后才可观察，之前写明 |
+| SL-3 前一条语句 | `ExecStmt.updatePrevStmt`、`SessionVars.PrevStmt`；`Prev_stmt` 字段与 summary 的 `PREV_SAMPLE_TEXT`（§3.5 第四条）；`autoCommitAfterStmt` 中 `COMMIT` 提交失败时的 `previous statement: ...` 注解（`tidb.go:342`） | SL-1 | 会话级 `commit_slow_log_carries_prev_stmt`（整条记录比较）、`commit_summary_samples_the_previous_statement`、`failed_commit_names_the_previous_statement`；`COMMIT` 已经走新栈（路由器的 `candidate` 接受 `COMMIT`），能观察到的范围见 §5.7 |
 | 以后 | `PLAN_HINT`（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）；`Domain.LogSlowQuery` 与 top-N（随 `ADMIN SHOW SLOW`，D12.12）；`slow_query` 表（D12.13） | — | 不在 #855 |
 
 边界项随各自的块解除：`Parse_time`（D05.3）、`Mem_max` / `Disk_max`（D15.1）、`KV_total` 等（D07.2）、RU（N10）、CPU（Top SQL）、`use <db>;`（D12.12）、redact ON 的文本（D02.2）。每个块完成时：从 `Blocked_fields` 中去掉、在比较工具的期望文件中消失（改善会被报告）。
@@ -423,6 +423,8 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
   - **生效字段的顺序**：Go 按 map 的随机顺序运行各 `Setter`（`adapter_slow_log.go:97-104`、`180-188`），tidb-rs 按字段名 / 表的顺序；各 `Setter` 写不同的字段，结果相同。
   - **采样日志的调用位置**：`"slow log skipped due to rate limiting"` 一行中 Go 写 `[adapter.go:1802]`，tidb-rs 写 Rust 源文件的位置（与其他日志相同的已知差异，D00.3）；消息、级别、字段（`category="slow log"`、`sampled=`、`tidb_slow_log_max_per_sec`）与顺序相同，由测试 `rate_limited_slow_log_writes_one_sample_message` 整行比较。
   - **游标取数时的 `Succ` / `Exec_retry_count` 规则**：结果集打开时语句上下文是共享的，不能写 `ExecSuccess` / `ExecRetryCount`；这两个值直接交给规则用的 items，与 Go 读到的值相同。
+- **前一条语句（SL-3，已移植）**：`SessionVars.PrevStmt` 移植为 `SessionVars.prev_stmt: Option<LazyStmtText>`（`None` 即 Go 的 nil，第一条语句结束前没有），`updatePrevStmt` 按 Go 的顺序在 `FinishExecuteStmt` 中 `LogSlowQuery`、`SummaryStmt` 之后运行（`adapter.go:1597-1608`），格式化函数是 `formatSQL`。Go 中 `PrevStmt` 的三个读取方都已接上：`SetSlowLogItems` 的 `Prev_stmt`（`adapter_slow_log.go:274-276`，`Blocked_fields` 中不再列出）、`SummaryStmt` 的 `PREV_SAMPLE_TEXT`（`adapter.go:2028`）、`autoCommitAfterStmt` 中 `COMMIT` 提交失败时的注解 `previous statement: ...`（`tidb.go:342`；新栈上只有带写入的事务提交会失败，它本身是边界 X；注解只进日志，客户端收到的错误文本按 `writeError` 取原错误，与 Go 相同）。`SensitiveStmtNode` 的 `SecureText` 分支没有移植：这类语句（`CREATE USER`、`SET PASSWORD` 等）不会走新栈。**能观察到的范围**：`COMMIT` 现在就走新栈（`fallback` / `strict` 模式，路由器接受 `COMMIT`），所以 `Prev_stmt` 与 `PREV_SAMPLE_TEXT` 现在就能观察到，前提是前一条语句也在新栈上执行完：在新栈上停在边界（`blocked`）的语句不更新 `PrevStmt`（与 `PrevStmtDigest` 相同，`fallback` 模式下由原型重新执行），回退到原型执行的语句也不更新，此时 `COMMIT` 的 `Prev_stmt` 是新栈上更早的一条语句（Go 是真正的前一条）。`strict` 模式下所有语句都在新栈上，与 Go 相同；例外是在边界停下、报 1235 的语句，它同样不更新 `PrevStmt`（Go 中该语句正常执行并更新）。`COMMIT` 的整条 slow log 记录由 `commit_slow_log_carries_prev_stmt` 比较（其中 `Digest`、`Plan` 两个值是新栈算出的，未与 Go 服务器核对）。
+- **集群的全局规则引用未采集字段时，新栈上的每条语句都在执行前停下**：如果整个集群的全局 `tidb_slow_log_rules`（在 Go TiDB 上 `SET GLOBAL`，没有 `Conn_ID` 限定）引用了新栈无法采集的字段（`Parse_time`、`Mem_max`、`Disk_max`、`KV_total`、`PD_total`），这条规则判断的是所有连接的所有语句，因此**新栈上的每一条语句**（slow log 开着或日志级别是 debug、且没有 `WRITE_SLOW_LOG` hint 时）都在执行之前停在 `check_slow_log_rules_boundary`：`strict` 模式下每条语句都返回 1235，`fallback` 模式下所有语句都交给原型执行，新栈实际上不再执行任何语句，直到规则改掉。带 `Conn_ID` 的规则只影响那个连接。为了让运维人员知道原因，tidb-rs 在这样的规则生效时（新会话加载全局变量、sysvar 缓存重建，即接受它的宽松路径）记一条 WARN：`"slow log rules name a field tidb-rs does not collect, statements they judge stop before execution"`，字段 `tidb_slow_log_rules`（规则原文）与 `error`（第一个未采集字段的 `blocked` 错误）。Go 没有这条日志（Go 能采集所有字段），代码中标为 `// glue:`。"一次"的含义是**按值、进程级**：进程记住最近一次警告过的值，同一个值再次生效（每个新会话、每次缓存重建）不再记；换成另一个这样的值时记一次，之后再换回原来的值也会再记一次。由测试 `uncollected_cluster_slow_log_rules_are_warned_once` 整行比较（时间与调用位置除外）。
 - **游标语句**：Go 把结果集留在游标里（`WrapWithRowContainerCursor(rs, reader)`，`conn_stmt.go:452`），游标执行时写一条 `Has_more_results: true`，之后每次 `COM_STMT_FETCH`（`conn.go:2560`）再写一条 `true`，语句重置或关闭时写最后一条 `false`。新栈的服务器（本 PR 之前就如此）建游标时不保留结果集（`wrap_with_row_container_cursor(None, …)`），读完就关闭：执行时写 `true` 和 `false` 两条，之后的 fetch **不写**记录，最后一条记录提前到执行时。按 Go 的生命周期保留结果集是后续 issue #883（惰性游标路径是 D12.12 边界，生产上只有这条预读路径）。`OnFetchReturned` 的转发本身由测试 `cursor_fetch_writes_a_record_with_more_results` 固定。
 - **`tidb_redact_log=ON`**：Go 写 `parser.NormalizeKeepHint` 的语句文本（`GetTextToLog(true)`），该函数未移植（`blocked-by:D02.2`，词法器的 keepHint 模式）；新栈不写语句文本，记录正文只剩 `;`，并在 `Blocked_fields` 中列出 `Query`。
 - **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
@@ -438,6 +440,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - KV / PD 等待时间的边界块号写 D07.2（缺的是 tidb-store 中 client-rust 适配层的明细）；§3.4 中同一缺口写的是 D14.2，SL-1 中统一改为 D07.2。
 - `tidb_slow_log_rules` 引用未采集字段时，在 tidb-rs 上执行的 `SET` 报 `blocked`（宪章第五条），实现为严格校验 `SysVar::validate` 中的检查（`check_slow_log_rules_value_collected`）。字段表与桩在 `check_slow_log_rule_fields_collected` 中，登记在 D05.3（`Parse_time`）与 D14.2（其余四个字段，备注写明 D15.1、D07.2 的缺口）。
 - **（维护者 2026-12-08 决定）Go TiDB 设置的全局 slow log 规则不能让会话加载或 sysvar 缓存重建失败**：集群来的值（会话加载全局变量、sysvar 缓存重建的 `SetGlobal`）照 Go 接受，不检查、不记 ERROR，规则生效；`SET` 检查只留给在 tidb-rs 上执行的 `SET`。生效的规则引用未采集字段时，由执行前的边界 `check_slow_log_rules_boundary` 让语句返回 `blocked`（与 SL-1 删除的 `check_slow_log_boundary` 同一位置），不在执行之后报。边界与 `SET` 检查共用同一张字段表和桩标记。
+- SL-3：`SessionVars.PrevStmt` 放在 `SessionVars` 本身（`prev_stmt`，非标量字段，与 `start_time` 等并列），用已有的 `LazyStmtText`（D05.2）；停在边界的语句不更新它，使它与 `PrevStmtDigest` 始终指向同一条语句。未采集字段的规则生效时的 WARN（§5.7）放在 `SetSession` / `SetGlobal` 钩子解析成功之后（经 `SET` 进来的值已被严格校验拒绝，能到这里的只有集群来的值），"一次"按最近一次警告过的值判断（内存固定，换值即重新提示）。
 - SL-2：`tidb_slow_log_rules`、`tidb_slow_log_max_per_sec` 加入 sysvar 缓存同步的白名单（两者的 `SetGlobal` 只写进程内的规则与限流器）；限流器移植 x/time v0.15.0 的 Go 实现，不引入新的 Rust 依赖。
 - `Domain.LogSlowQuery` 留桩到 `ADMIN SHOW SLOW` 上新栈（D12.12）。
 - 停在边界的语句不写 slow log（与 summary 一致）。
