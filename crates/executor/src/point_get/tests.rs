@@ -658,41 +658,33 @@ async fn close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled() {
         Duration::from_nanos(6_500_000)
     );
 
-    // 3. Cached reuse via Init() (Constitution Art. 9.3, #907): allocates fresh
-    //    SnapshotRuntimeStats for the next execution instead of replaying e1's old process_time.
+    // 3. Cached reuse via Init() (upstream pitfall #907, go-bug-kept): matches Go v8.5.8
+    //    `PointGetExecutor.Init` (`point_get.go:207-231`), which does not reset `e.stats` or
+    //    re-attach `CollectRuntimeStats` after `Close()` cleared it — so reused execution merges
+    //    execution #1's stale `process_time` (2_500_000) rather than the new snapshot's 1_200_000.
     s.vars.sql_cpu_usages.reset_cpu_times();
     snap.process_time_ns.store(1_200_000, Ordering::Relaxed);
     let p2: crate::glue::Plan = Arc::new(plan(&tbl, &[0, 1], 9));
     e1.as_point_get().unwrap().init(&mut s, &p2).unwrap();
-    assert!(snap.runtime_stats.lock().is_some());
+    assert!(snap.runtime_stats.lock().is_none());
     assert_eq!(ints(&rows(e1.as_mut(), &s).await[0]), ["9", "y"]);
     assert!(snap.runtime_stats.lock().is_none());
     assert_eq!(
         s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
-        Duration::from_nanos(1_200_000)
+        Duration::from_nanos(2_500_000)
     );
 
-    // 4. Cached reuse across runtime-stats toggles (#907): turning RuntimeStatsColl off clears
-    //    e1.stats (no stale replay), and turning it back on for an executor built without stats
-    //    (e_off) starts fresh collection on reuse.
-    s_off.vars.sql_cpu_usages.reset_cpu_times();
-    snap.process_time_ns.store(3_300_000, Ordering::Relaxed);
-    e1.as_point_get().unwrap().init(&mut s_off, &p2).unwrap();
-    assert!(snap.runtime_stats.lock().is_none());
-    assert_eq!(ints(&rows(e1.as_mut(), &s_off).await[0]), ["9", "y"]);
-    assert_eq!(
-        s_off.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
-        Duration::ZERO
-    );
-
+    // 4. Cached reuse of an executor built without RuntimeStatsColl (#907, go-bug-kept):
+    //    `e_off.stats` stays `None` even when reused under a session with RuntimeStatsColl,
+    //    so `CollectRuntimeStats` is not attached and `tikv_cpu_time` stays 0 (matches Go).
     s.vars.sql_cpu_usages.reset_cpu_times();
     snap.process_time_ns.store(1_750_000, Ordering::Relaxed);
     e_off.as_point_get().unwrap().init(&mut s, &p2).unwrap();
-    assert!(snap.runtime_stats.lock().is_some());
+    assert!(snap.runtime_stats.lock().is_none());
     assert_eq!(ints(&rows(e_off.as_mut(), &s).await[0]), ["9", "y"]);
     assert!(snap.runtime_stats.lock().is_none());
     assert_eq!(
         s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
-        Duration::from_nanos(1_750_000)
+        Duration::ZERO
     );
 }
