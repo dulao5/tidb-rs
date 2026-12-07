@@ -199,6 +199,7 @@ Go 的 `EXPLAIN ANALYZE`（3 次）中 root `HashAgg` 的 partial + final `tot_e
 ## 5. 后续
 
 - weekly：合入后的第一个 weekly 周期，结果类部分（除 `sysbench`）的 tidb-rs 以 `TIDB_RS_HASHAGG_KERNEL=compare-strict` 运行（`tools/weekly/run.sh`），两种内核在同样的键上比对，不一致时语句失败并被结果比对报告。之后删除这几行（#772）。这个周期 tpch / tpcc 的耗时数字含比对开销，不与其他周期比较。
+  - 已完成：weekly 构建 run 47706757540（main `093a3307`，2026-12-06，weekly 模式，结果类各部分都跑了）以 `compare-strict` 运行，tidb-rs 日志里有 `hash aggregation runs in compare mode`（strict=true），没有一条 `hash aggregation kernels disagree`，结果比对里也没有内核不一致导致的失败。之后这几行已从 `tools/weekly/run.sh` 删除。
 - P3（Q13、Q17、Q18 全语句）在 VS-Join 可用后补测，不阻塞本步（spec §6.3）。
 - L1 内核的去留是第 4 步（spec §7）。
 
