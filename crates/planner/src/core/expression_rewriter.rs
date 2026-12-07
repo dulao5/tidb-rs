@@ -206,6 +206,11 @@ pub enum CheckSelectColumnPrivOption {
     #[default]
     NoCheckOption,
     ReportColumnErrOption,
+    /// Same `1143` column-privilege check as `ReportColumnErrOption`, but marks appended
+    /// `VisitInfo` entries `table_read_check_only = true` so `get_db_table_info` skips them.
+    /// Used by `rewrite_gby_exprs` (where ruling R29 adds column-privilege checking that Go v8.5.8
+    /// omitted) so `StmtCtx.Tables` / `statements_summary.TABLE_NAMES` preserves Go's visit order.
+    ReportColumnErrCheckOnlyOption,
     ReportTableErrOption,
 }
 
@@ -446,6 +451,8 @@ impl<'ast> PlanBuilder<'ast> {
                 }
             }
             _ => {
+                let check_only = self.check_col_priv
+                    == CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
                 for col_name in column_visited {
                     // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`)
                     // while reporting `1143 for column '_tidb_rowid' in table '...'` for partial-column users.
@@ -469,6 +476,9 @@ impl<'ast> PlanBuilder<'ast> {
                         check_col,
                         Some(err),
                     );
+                    if check_only && let Some(last) = self.visit_info.last_mut() {
+                        last.table_read_check_only = true;
+                    }
                 }
             }
         }

@@ -4329,7 +4329,7 @@ impl<'ast> PlanBuilder<'ast> {
         Ok((exprs, resolved_items, col_replacements))
     }
 
-    // go: PlanBuilder.rewriteGbyExprs L2 (R29: sets check_col_priv = ReportColumnErrOption during GROUP BY rewrites; Go v8.5.8 guarded resolveGbyExprs instead, where no expression rewriting runs)
+    // go: PlanBuilder.rewriteGbyExprs L2 (R29: enables privilege-check-only column visits during GROUP BY rewrites when caller had NoCheckOption; Go v8.5.8 guarded resolveGbyExprs instead, where no expression rewriting runs)
     pub fn rewrite_gby_exprs(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -4340,7 +4340,9 @@ impl<'ast> PlanBuilder<'ast> {
         gby_col_replacements: &HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
     ) -> Result<(PlanId, Vec<ExprRef>, bool), Error> {
         let origin_col_priv = self.check_col_priv;
-        self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
+        if origin_col_priv == CheckSelectColumnPrivOption::NoCheckOption {
+            self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
+        }
         let res = self.rewrite_gby_exprs_inner(ctx, p, gby, items, fields, gby_col_replacements);
         self.check_col_priv = origin_col_priv;
         res
