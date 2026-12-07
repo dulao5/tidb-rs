@@ -504,3 +504,113 @@ fn slow_query_reader_ignores_blocked_fields_line() {
     ]);
     assert_eq!(se_var.slow_log_format(&log_items), GO_READER_FIXTURE);
 }
+
+/// D14.2 spec §5.4: `SET [GLOBAL] tidb_slow_log_rules` naming a field the new stack does not
+/// collect (Parse_time, Mem_max, Disk_max, KV_total, PD_total) returns `blocked` (error 1235)
+/// and keeps the previous rules; a parse error is still reported first, as Go reports it.
+#[test]
+fn slow_log_rule_on_uncollected_field_is_rejected() {
+    use crate::variable::get_sys_var;
+    use crate::variable::slow_log_rules::GlobalSlowLogRules;
+    use crate::variable::variable::ScopeGlobal;
+
+    let sv = get_sys_var("tidb_slow_log_rules").unwrap();
+    let mut se_var = SessionVars::new(Box::new(NoGlobals));
+    se_var
+        .set_system_var("tidb_slow_log_rules", "Succ:false")
+        .unwrap();
+    let session_rules = |se_var: &SessionVars| {
+        se_var
+            .state
+            .slow_log_rules
+            .slow_log_rules
+            .as_ref()
+            .unwrap()
+            .raw_rules
+            .clone()
+    };
+    let cases = [
+        (
+            "Parse_time:1",
+            "D05.3",
+            "a slow log rule on Parse_time (the parse time is not measured)",
+        ),
+        (
+            "Succ:true,Mem_max:100",
+            "D14.2",
+            "a slow log rule on Mem_max (the statement memory is not tracked)",
+        ),
+        (
+            "Query_time:1;Disk_max:1",
+            "D14.2",
+            "a slow log rule on Disk_max (the statement disk use is not tracked)",
+        ),
+        (
+            "KV_total:0.5",
+            "D14.2",
+            "a slow log rule on KV_total (the KV wait time is not measured)",
+        ),
+        (
+            "pd_total:0.5",
+            "D14.2",
+            "a slow log rule on PD_total (the PD wait time is not measured)",
+        ),
+    ];
+    for (raw, block, what) in cases {
+        let want = format!(
+            "[blocked-by:{block}]This version of TiDB doesn't yet support '{what} (blocked-by:{block})'"
+        );
+        // A SET on tidb-rs (the strict validation) is rejected.
+        let err = se_var
+            .set_system_var("tidb_slow_log_rules", raw)
+            .unwrap_err();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
+        assert_eq!(err.to_string(), want, "{raw}");
+        assert_eq!(err.code(), 1235, "{raw}");
+        assert_eq!(session_rules(&se_var), "succ:false");
+        // So is a SET GLOBAL of another connection's rules.
+        let global = format!("Conn_ID:9,{raw}");
+        let (_, res) = sv.validate(&mut se_var, &global, ScopeGlobal);
+        let err = res.unwrap_err();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
+        assert_eq!(err.to_string(), want, "{raw}");
+        // A value loaded from the cluster (relaxed validation, then the hook) is accepted as
+        // in Go: the statement boundary of the executor stops what such a rule would judge.
+        let mut loaded = SessionVars::new(Box::new(NoGlobals));
+        loaded
+            .set_system_var_with_relaxed_validation("tidb_slow_log_rules", raw)
+            .unwrap();
+        assert!(
+            loaded.state.slow_log_rules.slow_log_rules.is_some(),
+            "{raw}"
+        );
+        let val = sv.validate_with_relaxed_validation(&mut loaded, &global, ScopeGlobal);
+        assert_eq!(val, global);
+        let global_before = GlobalSlowLogRules.read().raw_rules.clone();
+        sv.set_global_from_hook(&mut loaded, &val, false).unwrap();
+        assert!(
+            GlobalSlowLogRules.read().rules_map.contains_key(&9),
+            "{raw}"
+        );
+        sv.set_global_from_hook(&mut loaded, &global_before, false)
+            .unwrap();
+    }
+    // A rule that does not parse reports the parse error, not the boundary.
+    let err = se_var
+        .set_system_var("tidb_slow_log_rules", "Mem_max:-5")
+        .unwrap_err();
+    assert_eq!(tidb_base::blocked::blocked_by(&err), None);
+    let (_, res) = sv.validate(&mut se_var, "Conn_ID:9,Mem_max:-5", ScopeGlobal);
+    res.unwrap();
+    // Collected fields are accepted.
+    se_var
+        .set_system_var(
+            "tidb_slow_log_rules",
+            "Query_time:1,Process_keys:2;Plan_digest:abc",
+        )
+        .unwrap();
+    assert_eq!(
+        session_rules(&se_var),
+        "process_keys:2,query_time:1;plan_digest:abc"
+    );
+}

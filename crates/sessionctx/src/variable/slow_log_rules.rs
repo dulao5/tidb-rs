@@ -3,7 +3,8 @@
 //!
 //! Parsing of `tidb_slow_log_rules` (D05.2 T7). The `Setter` / `Match` side of
 //! `SlowLogRuleFieldAccessors` evaluates rules against a finished statement and belongs to
-//! the slow log writer (D14.2); only `Parse` is here.
+//! the slow log writer (D14.2, `super::slow_log`); only `Parse` is here, with the check that
+//! rejects a rule on a field the new stack does not collect (D14.2 spec §5.4).
 //!
 //! Deviation (M-MAPORDER, L2): Go builds the conditions of a rule by ranging over a map and
 //! `ParseGlobalSlowLogRules` joins the per-connection rule sets by ranging over a map, so
@@ -24,6 +25,8 @@ use parking_lot::RwLock;
 use tidb_base::Error;
 use tidb_base::errors;
 use tidb_base::gostd;
+
+use super::variable::{ScopeFlag, ScopeGlobal};
 
 /// A parsed threshold (`any` in Go: `uint64`, `int64`, `float64`, `bool` or `string`).
 #[derive(Clone, Debug, PartialEq)]
@@ -132,7 +135,8 @@ fn accessor(field: &str) -> Option<ParseKind> {
         | "write_keys" | "write_size" => Uint64,
         "disk_max" | "mem_max" | "num_cop_tasks" => Int64,
         "is_internal" | "succ" => Bool,
-        "db" | "digest" | "resource_group" | "session_alias" => String,
+        // `plan_digest` is added by the executor's `init` (adapter_slow_log.go).
+        "db" | "digest" | "plan_digest" | "resource_group" | "session_alias" => String,
         _ => return None,
     })
 }
@@ -211,6 +215,73 @@ pub fn parse_slow_log_field_value(field_name: &str, value: &str) -> Result<Thres
         ParseKind::Bool => parse_bool(value),
         ParseKind::String => super::slow_log::parse_string(value),
     }
+}
+
+/// The `SET` check of `tidb_slow_log_rules` (D14.2 spec §5.4): a value naming a field the new
+/// stack does not collect is rejected with `blocked` (1235). A value that does not parse is
+/// accepted here, so the `SetSession` / `SetGlobal` hook returns Go's parse error.
+// glue: the SET check of tidb_slow_log_rules, run by SysVar::validate
+pub fn check_slow_log_rules_value_collected(val: &str, scope: ScopeFlag) -> Result<(), Error> {
+    if scope.0 & ScopeGlobal.0 != 0 {
+        if let Ok(g_rules) = parse_global_slow_log_rules(val) {
+            return check_slow_log_rule_fields_collected(
+                g_rules.rules_map.values().flat_map(|r| &r.fields),
+            );
+        }
+    } else if let Ok(Some(rules)) = parse_session_slow_log_rules(val) {
+        return check_slow_log_rule_fields_collected(&rules.fields);
+    }
+    Ok(())
+}
+
+/// Rejects a rule set naming a field the new stack does not collect with `blocked` (error
+/// 1235), the first such field in name order: the `SET` check and the executor's boundary
+/// before a statement runs.
+// glue: the uncollected rule fields (D14.2 spec §5.4): the SET check and the statement boundary
+pub fn check_slow_log_rule_fields_collected<'a>(
+    fields: impl IntoIterator<Item = &'a String>,
+) -> Result<(), Error> {
+    /// The rule fields whose value the new stack does not collect, with the block that will
+    /// collect it and what is missing (D14.2 spec §5.4). A rule on one of them would match
+    /// against a value Go has and tidb-rs does not (CONSTITUTION art. 5: an unsupported value is
+    /// an explicit error), so a `SET` on tidb-rs rejects it and a statement such a rule (loaded
+    /// from the cluster) would judge stops before it runs.
+    const UNCOLLECTED_RULE_FIELDS: [(&str, &str, &str); 5] = [
+        // glue: blocked-by:D05.3 (SessionVars.DurationParse: the parse time of a statement is not measured; a SET of a rule on Parse_time is rejected and a statement such a rule would judge is blocked before it runs)
+        (
+            "parse_time",
+            "D05.3",
+            "a slow log rule on Parse_time (the parse time is not measured)",
+        ),
+        // glue: blocked-by:D14.2 (D15.1 statement tracker gap: Mem_max / Disk_max; D07.2 storage client gap: KV_total / PD_total; a SET of a rule on these fields is rejected and a statement such a rule would judge is blocked before it runs)
+        (
+            "mem_max",
+            "D14.2",
+            "a slow log rule on Mem_max (the statement memory is not tracked)",
+        ),
+        (
+            "disk_max",
+            "D14.2",
+            "a slow log rule on Disk_max (the statement disk use is not tracked)",
+        ),
+        (
+            "kv_total",
+            "D14.2",
+            "a slow log rule on KV_total (the KV wait time is not measured)",
+        ),
+        (
+            "pd_total",
+            "D14.2",
+            "a slow log rule on PD_total (the PD wait time is not measured)",
+        ),
+    ];
+    let fields: BTreeSet<&str> = fields.into_iter().map(String::as_str).collect();
+    for field in fields {
+        if let Some((_, block, what)) = UNCOLLECTED_RULE_FIELDS.iter().find(|(f, ..)| *f == field) {
+            return Err(tidb_base::blocked::blocked(block, what));
+        }
+    }
+    Ok(())
 }
 
 /// RE2 `\s`: `[\t\n\f\r ]`.

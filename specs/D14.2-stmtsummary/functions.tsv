@@ -60,3 +60,16 @@ D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	kvExecDetailFormat
 D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	makeExecDetailAccessor		
 D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	makeKVExecDetailAccessor		
 D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	writeSlowLogItem		
+D14.2-SLR	D14.2	pkg/sessionctx/variable/slow_log.go	makeExecDetailAccessor		
+D14.2-SLR	D14.2	pkg/sessionctx/variable/slow_log.go	makeKVExecDetailAccessor		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	init		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	mergeConditionFields		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	updateAllRuleFields		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	getSlowLogItems		sync.Pool of the items: Rust builds a fresh value (no pool)
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	putSlowLogItems		sync.Pool of the items: Rust drops the value (no pool)
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	PrepareSlowLogItemsForRules		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	Match		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	ShouldWriteSlowLog		
+D14.2-SLR	D12.0	pkg/executor/adapter_slow_log.go	CompleteSlowLogItemsForRules		
+D14.2-SLR	D12.0	pkg/executor/adapter.go	ExecStmt.LogSlowQuery		
+D14.2-SLR	D00.3	pkg/util/logutil/log.go	SampleLoggerFactory		

@@ -12,13 +12,14 @@ pub mod encoder;
 pub mod logger;
 pub mod panic_hook;
 pub mod printer;
+pub mod sampler;
 pub mod sink;
 pub mod slow_query_logger;
 pub mod versioninfo;
 
 pub use encoder::{EncoderConfig, Entry, LogFormat, OwnedLogField, OwnedLogValue};
 pub use logger::{
-    ContextLogger, get_level, init_logger, init_logger_with_sinks,
+    ContextLogger, SampleLoggerFactory, get_level, init_logger, init_logger_with_sinks,
     init_logger_with_slow_query_sink, is_initialized, replace_logger, set_level, set_level_enum,
     slow_query_logger, sync,
 };

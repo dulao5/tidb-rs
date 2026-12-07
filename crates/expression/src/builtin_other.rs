@@ -1,13 +1,16 @@
 //! go-file: pkg/expression/builtin_other.go
+//! go-file: pkg/expression/builtin_other_vec.go
 //! go-file: pkg/expression/builtin_other_vec_generated.go
 //!
-//! The `in` function class (block D08.9; work item "LIKE and IN expression functions",
-//! specs/D08.9-misc-funcs/spec.md): `inFunctionClass` and the six signatures
-//! `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`, with the hash set of their constant
-//! arguments (`buildHashMapForConstArgs`) and their vector versions. IN over JSON and over
-//! VECTOR (`builtinInJSONSig`, `builtinInVectorFloat32Sig`) is a boundary stub; the rest of
-//! `builtin_other.go` (ROW, user variables, VALUES, BIT_COUNT, GET_LOCK, ...) is a later part
-//! of D08.9.
+//! The `in` and `row` function classes (block D08.9, specs/D08.9-misc-funcs/spec.md):
+//! - `inFunctionClass` and the six signatures `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`,
+//!   with the hash set of their constant arguments (`buildHashMapForConstArgs`) and their vector
+//!   versions (#712; IN over JSON and over VECTOR are boundary stubs);
+//! - `rowFunctionClass` and `builtinRowSig` (#882, spec §8): temporary row tuple constructor
+//!   flattened by `expression_rewriter` before evaluation.
+//!
+//! The rest of `builtin_other.go` and `builtin_other_vec.go` (user variables, VALUES, BIT_COUNT,
+//! GET_LOCK, GETPARAM, ...) is a later part of D08.9.
 #![allow(non_upper_case_globals)]
 
 use std::collections::{HashMap, HashSet};
@@ -750,3 +753,91 @@ in_sig!(builtinInDecimalSig, 4003, IN_DECIMAL);
 in_sig!(builtinInStringSig, 4004, IN_STRING);
 in_sig!(builtinInTimeSig, 4005, IN_TIME);
 in_sig!(builtinInDurationSig, 4006, IN_DURATION);
+
+// ---------------------------------------------------------------- rowFunctionClass (#882)
+
+/// `rowFunctionClass` (`ast.RowFunc`, minArgs = 2, maxArgs = -1).
+pub struct RowFunctionClass {
+    base: BaseFunctionClass,
+}
+
+/// `funcs[ast.RowFunc]`.
+pub static ROW_CLASS: RowFunctionClass = RowFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::RowFunc,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for RowFunctionClass {
+    // go: rowFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let ectx = ctx.get_eval_ctx();
+        let arg_tps: Vec<EvalType> = args
+            .iter()
+            .map(|a| a.get_type(&*ectx).eval_type())
+            .collect();
+        drop(ectx);
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &arg_tps)?;
+        Ok(bf.with_sig(&builtinRowSig))
+    }
+}
+
+/// evalString rowFunc should always be flattened in expression rewrite phrase.
+// go: builtinRowSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinRowSig.evalString L1
+// go: builtinRowSig.vectorized L2 (SigDesc.vectorized)
+fn row_eval_string(
+    _b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _st: &EvalState,
+    _row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    panic!("builtinRowSig.evalString() should never be called.");
+}
+
+/// `SigDrivers::String.vec` slot; vector evaluation goes through
+/// `ArgsFallback::OwnArgs(row_vec_eval_string)` so child arguments are never pre-evaluated.
+// glue: SigDrivers::String requires a VecFn; builtinRowSig dispatches via OwnArgs
+fn row_vec_unreachable(
+    _b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _n: usize,
+    _args: &[&Column],
+    _result: &mut Column,
+) -> Result<(), Error> {
+    panic!("builtinRowSig.vecEvalString() should never be called.");
+}
+
+/// `builtinRowSig.vecEvalString`: panics immediately without evaluating children or
+/// checking row count (including on 0-row chunks), matching Go's `EvalExpr`.
+// go: builtinRowSig.vecEvalString L2 (OwnArgs: skips RPN child pre-evaluation, matching Go)
+fn row_vec_eval_string(
+    _b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _st: &EvalState,
+    _eval_arg: &mut ArgColumnFn<'_>,
+    _input: &Chunk,
+    _result: &mut Column,
+) -> Result<(), Error> {
+    panic!("builtinRowSig.vecEvalString() should never be called.");
+}
+
+/// `builtinRowSig`.
+pub static builtinRowSig: SigDesc = SigDesc {
+    name: "builtinRowSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::String {
+        row: row_eval_string,
+        vec: row_vec_unreachable,
+        args: &[],
+    },
+    args_fallback: crate::eval::ArgsFallback::OwnArgs(row_vec_eval_string),
+};

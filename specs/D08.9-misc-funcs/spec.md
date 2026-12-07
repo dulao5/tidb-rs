@@ -1,6 +1,6 @@
 # D08.9 控制流、信息、杂项函数：spec
 
-状态：做了两部分。IN（工作项"LIKE 与 IN 表达式函数"，#712，与 D08.6 的 LIKE 一起）：`inFunctionClass` 与 6 个签名 `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`（逐行版、向量版、常量哈希表、`Clone`），IN 的 JSON 与 VECTOR 两个签名是边界桩（§4 第 4 条）。CASE WHEN（工作项"CASE WHEN 表达式函数"，#713，§7）：`caseWhenFunctionClass` 与 8 个签名 `builtinCaseWhen{Int,Real,Decimal,String,Time,Duration,JSON,VectorFloat32}Sig`（逐行版、向量版、`Clone`）。本块的其余函数（IF / IFNULL、ROW、用户变量、VALUES、BIT_COUNT、GET_LOCK、信息函数等）是后续部分，仍是 `blocked-by:D08.9`。
+状态：做了三部分。IN（工作项"LIKE 与 IN 表达式函数"，#712，与 D08.6 的 LIKE 一起）：`inFunctionClass` 与 6 个签名 `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`（逐行版、向量版、常量哈希表、`Clone`），IN 的 JSON 与 VECTOR 两个签名是边界桩（§4 第 4 条）。CASE WHEN（工作项"CASE WHEN 表达式函数"，#713，§7）：`caseWhenFunctionClass` 与 8 个签名 `builtinCaseWhen{Int,Real,Decimal,String,Time,Duration,JSON,VectorFloat32}Sig`（逐行版、向量版、`Clone`）。ROW 构造函数（#882，§8）：`rowFunctionClass` 与 `builtinRowSig`（`getFunction`、`Clone`、`evalString`、`vectorized`、`vecEvalString`）。本块的其余函数（IF / IFNULL、用户变量、VALUES、BIT_COUNT、GET_LOCK、信息函数等）是后续部分，仍是 `blocked-by:D08.9`。
 
 收敛检查（IN 部分）：`scripts/converge.py --block D08.9 --part <VS-Join functions.tsv 中 builtin_other.go 与 builtin_other_vec_generated.go 的 VSJ-10 行> --item VSJ-10a`，matched 32/32（另 6 行 `X`：IN 对 JSON / VECTOR，不移植），0 missing，0 extra，0 duplicated（文件：`crates/expression/src/builtin_other.rs`）。CASE WHEN 部分见 §7.6。govec `cast` 领域新增 `inbuild`（4,600 条：来源 `in` 3,000、`inbit` 400、`instr` 800、`inreal` 400）与 `likeinclone`（600 条，其中约一半是 IN），追加在原有记录之后。
 
@@ -140,3 +140,106 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `copr_eval_oracle`：7 个可下推的签名对 TiKV 比对（§7.5 第 4 条）。
 - 规划器的向量回放：`govec_rewrite` 的 `EXPECTED_BLOCKED` 与 `KNOWN_ALIASING_DIFFS` 已按实际结果更新（§7.5 第 5 条）；其他规划器向量测试不变。
 - 会话级测试 `case_when_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中的字符串 CASE（VARCHAR(5)，flag 0，utf8mb4）与简单 CASE 形式的整数 CASE（INT(11)，`BinaryFlag`，binary），以及 WHERE 中下推到协处理器的 `CaseWhenString` / `CaseWhenInt`，逐行比对结果和列元数据（测试的 MockClient 按 TiKV 的 `case_when` 求值）。
+
+## 8. ROW 构造函数（#882）
+
+### 8.1 范围
+
+| Go | Rust |
+|---|---|
+| `rowFunctionClass.getFunction`（`builtin_other.go:859`） | `builtin_other.rs`：`RowFunctionClass`、`ROW_CLASS`（`BaseFunctionClass` 取自 `builtin_registry_gen.rs`，对应 `builtin.go:904` 的 `ast.RowFunc`，`minArgs = 2, maxArgs = -1`），在 `builtin_registry.rs` 的 `PORTED_FUNCTION_CLASSES` 中注册为 `ast::RowFunc`（`"row"`） |
+| `builtinRowSig.Clone`（`builtin_other.go:879`） | `builtin_other.rs`：`builtinRowSig` 静态 `SigDesc`（无额外状态，`SigExtra::None`），克隆经 `BuiltinFunc::clone_from_base` / `BuiltinFunc::clone` 复制 `args`、`tp` 与 collation 信息 |
+| `builtinRowSig.evalString`（`builtin_other.go:886`） | `builtin_other.rs`：`row_eval_string`（`SigDrivers::String` 中的逐行驱动），直接 `panic!("builtinRowSig.evalString() should never be called.")` |
+| `builtinRowSig.vectorized`（`builtin_other_vec.go:42`） | `builtin_other.rs`：`builtinRowSig.vectorized = true` |
+| `builtinRowSig.vecEvalString`（`builtin_other_vec.go:46`） | `builtin_other.rs`：`row_vec_eval_string`（`ArgsFallback::OwnArgs(row_vec_eval_string)`，§8.3），直接 `panic!("builtinRowSig.vecEvalString() should never be called.")` |
+
+说明：
+
+- **`GetBuiltinList` 仍然跳过 `"row"`**：Go 的 `GetBuiltinList`（`builtin.go:1009`）将 `ast.RowFunc` 列在 `notImplementedFunctions` 中；Rust 的 `builtin_registry.rs:87` 已将 `ast::RowFunc` 列在 `not_implemented_functions` 中。将 `ast::RowFunc` 加入 `PORTED_FUNCTION_CLASSES` 后，`get_builtin_list()` 仍跳过 `"row"`，与 Go 一致。
+- **`pbCode = 0`**：Go 的 `rowFunctionClass.getFunction` 不调用 `setPbCode`，`builtinRowSig` 的 `pb_code` 为 0（`tipb.ScalarFuncSig_Unspecified`），`infer_pushdown` 拒绝下推；`distsql_builtin.go` 中没有 `RowFunc` 的签名映射，所以 `D08.3` `getSignatureByPB` 的 57 个边界桩不变。
+- **`PopRowFirstArg` 不在 #882 范围内**：`tasks.md` 的 `P1-2`（`D08.12`，`pkg/expression/util.go:1236`）依赖 `ROW()` 构建剩余元组；Go v8.5.8 中 `PopRowFirstArg` 没有非测试调用方（仅在 `pkg/expression/util_test.go` 中调用），#882 完成后不再阻断它，仍留待需要时再移植。
+- `builtin_other.go` 与 `builtin_other_vec.go` 的其余函数（用户变量 `setVar`/`get*Var`、`lock`/`releaseLock`、`values*`、`bitCount`、`getParam`、`sleep`）是本块的后续部分，仍是 `blocked-by:D08.9`。
+
+### 8.2 构建、类型推导与改写路径
+
+1. **构建与类型推导**（照 Go `builtin_other.go:859-873`、L1）：
+   - `c.verifyArgs(args)` 使用内嵌 `BaseFunctionClass` 检查参数个数：至少 2 个参数，上限不限（`minArgs = 2, maxArgs = -1`），不足 2 个报 `ErrIncorrectParameterCount`（1582）。
+   - `newFunctionImpl`（`scalar_function.go:255-258` / `scalar_function.rs:946-948`，已就位）对 `ast.RowFunc` 跳过 `typeInferForNull`：不让 `ROW` 内的兄弟参数相互推导 `NULL` 参数的类型（例如 `('abc', 1) = (null, 0)` 中的 `null` 要在改写器拆成 `'abc' = null` 时才推成 STRING，不能在 `row(null, 0)` 中被 `0` 推成 INT）。
+   - `argTps` 逐参数取各自当前的 `EvalType()`（`args[i].GetType(ctx.GetEvalCtx()).EvalType()`；其中 `TypeNull`、`TypeEnum`、`TypeSet` 等得 `ETString`，`TypeBit` 得 `ETInt`），然后调用 `newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, argTps...)`。
+   - `deriveCollation`（`collation.go:245-352` / `collation.rs:221-391`）没有 `ast.RowFunc` 分支，走默认分支：返回连接的字符集与排序规则（`ctx.GetCharsetInfo()`）、`CoercibilityCoercible`、ASCII 字符集时 repertoire 为 `ASCII` 否则为 `UNICODE`。多个字符串参数之间的 collation 冲突不在 `ROW` 构建时检查，留给改写展平后的逐列比较推导。`HandleBinaryLiteral`（`builtin_convert_charset.go` / `builtin_convert_charset.rs`）也不包含 `ast.RowFunc`，对字符串参数不做 `to_binary` / `from_binary` 包装。
+   - 结果类型由 `newReturnFieldTypeForBaseBuiltinFunc("row", ETString, ec)` 生成：`TypeVarString`，`flen = UnspecifiedLength`（-1），`decimal = UnspecifiedLength`（-1），flag 为 0（无 `BinaryFlag`、`NotNullFlag`、`IsBooleanFlag`），字符集与排序规则取 `ec`。改写器 `rowToScalarFunc` 虽然把 `rows[0].GetType(...)` 作为 `retType` 传入 `newFunction`，但 `newFunctionImpl`（`scalar_function.go:267-269` / `scalar_function.rs:975-979`）在签名 `getRetTp()` 不为 `TypeUnspecified` 时用签名的 `TypeVarString` 覆盖它。
+   - **函数特征**（`function_traits.go:54`、`:118` / `function_traits.rs:50`、`:107`，已就位）：`ast.RowFunc` 在 `unFoldableFunctions`（`ConstLevel()` 返回 `ConstNone`，常量折叠不折叠 `row(...)`）和 `IllegalFunctions4GeneratedColumns`（生成列禁止使用 `ROW`）中。
+2. **改写路径如何展平 `ROW`**（对照 `pkg/planner/core/expression_rewriter.go` 与 `crates/planner/src/core/expression_rewriter.rs`）：
+   - `Leave` 遇到 `*ast.RowExpr` 时调用 `rowToScalarFunc`（`expression_rewriter.go:2231` / `expression_rewriter.rs:1956`），从 `ctxStack` 弹出子节点并构造 `ast.RowFunc` 标量函数（不在此处限制嵌套行，因此 `ROW(1, ROW(2, 3))` 可以构造，交由外层比较或检查处理）。
+   - **非比较上下文拒绝多列行**：`CheckArgsNotMultiColumnRow`（`util.go:1217` / `util.rs:1457`，`GetRowLen != 1` 时报 `ErrOperandColumns(1)`，`1241 Operand should contain 1 column(s)`）在 `rewriteExprNode` 出口（如顶层 `SELECT (1, 2)`）、`CAST`、`CASE` 的 `WHEN`/`THEN`/`ELSE`（简单 CASE 的 `value` 不查，Go 与 Rust 一致）、`LIKE`/`ILIKE`、`REGEXP`、`BETWEEN`、`FuncCall` 参数以及一元运算（`+` 原样返回、由父节点或顶层检查）、非比较二元运算、`IS NULL`、`IS TRUE/FALSE` 中拦住多列行。`SetCollationExpr` 修改 `ScalarFunction` 的排序规则与 coercibility 后仍保持 `func_name = "row"`，长度仍是列数。
+   - **行比较改写**（`constructBinaryOpFunction`，`expression_rewriter.go:410` / `expression_rewriter.rs:806`）：先用 `GetRowLen` 检查两侧列数是否相等（不等报 `ErrOperandColumns(lLen)`）；`=` / `<=>` 按列递归构建比较并用 `ComposeCNFCondition`（`AND`）连接，`!=` 按列递归并用 `ComposeDNFCondition`（`OR`）连接，`<` / `<=` / `>` / `>=` 按字典序递归展开为 `(l[0] = r[0] AND ... AND l[i] op_i r[i])` 的 `OR` 析取（对 `<=` / `>=`，前缀列退化为 `<` / `>`，末列保留 `<=` / `>=`）。
+   - **行 `IN` 列表改写**（`inToExpression`，`expression_rewriter.go:1981` / `expression_rewriter.rs:1653`）：先检查左操作数与列表每一项的 `GetRowLen` 是否一致（否则报 `ErrOperandColumns(l)`）；因为 `ROW` 的 `l >= 2` 且类型为 `TypeVarString`（`leftIsNull` 为假），不进入单列同类型的 `in` 函数分支，也不做 `deriveCollationForIn` / `castCollationForIn`（两者均在 `colLen != 1` 时直接返回），而是对列表每一项调用 `constructBinaryOpFunction(args[0], item, EQ)` 展平，再用 `ComposeDNFCondition`（`OR`）连接（`NOT IN` 再包 `UnaryNot`）。
+   - **核对结论**：经逐分支核对，`crates/planner/src/core/expression_rewriter.rs` 对行比较与行 `IN` 列表的改写路径、错误码和边界检查与 Go 一致，没有缺失分支或逻辑偏离（子查询相关分支 `buildSemiApplyFromEqualSubq`、`handleCompareSubquery`、`handleInSubquery`、`handleScalarSubquery` 仍按 `D09.2` spec §4 留在 `blocked-by:D09.6`）。
+
+### 8.3 逐行版与向量版
+
+- Go 中 `builtinRowSig.vectorized()` 返回 `true`（`builtin_other_vec.go:43`），`evalString` 与 `vecEvalString` 均直接 panic：
+  - 逐行版：`panic("builtinRowSig.evalString() should never be called.")`（`builtin_other.go:887`）
+  - 向量版：`panic("builtinRowSig.vecEvalString() should never be called.")`（`builtin_other_vec.go:47`）
+- 正常查询在改写阶段就展平或拒绝 `ROW`，不会在求值时见到 `builtinRowSig`；但直接通过 `EvalExpr`（`expression.go:642-785`）对 `builtinRowSig` 求值时，0 行 chunk 与非空 chunk 在两种模式下有明显区别：
+  - **逐行模式**（`!vecEnabled || !expr.Vectorized()`）：`EvalExpr` 按 `input.NumRows()` 迭代调用 `expr.EvalString`。0 行 chunk 时循环 0 次，直接返回空字符串列（**不** panic，也不求子节点）；非空 chunk 时在第 0 行进入 `evalString` 并立即 panic（也不求子节点）。
+  - **向量模式**（`expr.Vectorized() && vecEnabled`）：`EvalExpr` 直接调 `expr.VecEvalString(ctx, input, result)`（`ScalarFunction.VecEvalString` 直接转调 `sf.Function.vecEvalString`），**既不检查 `input.NumRows()`，也不先求子节点**，因此在 0 行和非空 chunk 上都立即 panic。
+- Rust 用 **`ArgsFallback::OwnArgs(row_vec_eval_string)`**（D08.1 spec §3.6）：
+  - 若用 `ArgsFallback::None`，RPN 会先编译并求值所有子节点再调用 `ROW`，当子节点出错或产生 warning 时会先返回错误或写入 warning，偏离 Go。改用 `ArgsFallback::OwnArgs` 编译为 `RpnNode::RowFallback` 后，`row_fallback_call` 只先检查调用方要求的求值类型是否匹配（不匹配时同 Go 返回 `baseBuiltinFunc` 错误），随即直接调用 `row_vec_eval_string`，**不调用 `eval_arg`、也不判断行数**，因此在 0 行与非空 chunk 上都与 Go 同样立即 panic。
+  - 当某个子节点不可向量化（`is_children_vectorized()` 为假，使 `ScalarFunction::vectorized()` 为假）时，`eval_expr` 走逐行循环，0 行返回空列、非空行在第 0 行调用 `row_eval_string` panic，同样与 Go 一致。
+
+### 8.4 已知差异与边界
+
+1. **`rowFunctionClass` 与 `builtinRowSig` 本身没有与 Go 不同的行为**：参数个数检查、跳过 `typeInferForNull`、`TypeVarString` 结果类型与默认字符集/排序规则、`vectorized() = true`、以及逐行与向量驱动在 0 行与非空 chunk 下的求值/panic 行为和消息原文均与 Go v8.5.8 一致。
+2. **参数包装经由 `newBaseBuiltinFuncWithTp`**（`D08.2` spec §4）：`WrapWithCastAs*` 构建失败时 Go 记日志后返回无签名节点、Rust 返回错误；对 `rowFunctionClass` 而言，`argTps[i]` 直接取自 `args[i]` 自己的 `EvalType()`，各 `WrapWithCastAs*` 均直接返回原节点（仅带 `ParseToJSONFlag` 的 JSON 参数会按与 Go 相同的规则包 `CastAsJSON`），不会触发包装失败路径。
+3. **`GetBuiltinList` 与下推**：与 Go 一致，`GetBuiltinList` 跳过 `ast::RowFunc`；`pbCode = 0`，`infer_pushdown` 拒绝下推（`distsql_builtin.go` 无对应 pb code）。
+4. **范围外条目**：`PopRowFirstArg`（`tasks.md` `P1-2`，属 `D08.12`）与子查询路径中构建 `ast.RowFunc` 的分支（`D09.6`）不在 #882 范围内。
+
+### 8.5 决定
+
+按《宪章》第九条（"谁来决定"）：
+
+- **维护者已定**（第九条第 2 款，内部设计与测试方式，不单独询问负责人）：
+  1. `builtinRowSig` 使用 `ArgsFallback::OwnArgs(row_vec_eval_string)`，保证向量路径在 0 行 chunk 与子节点有错时都不先求子节点而直接 panic，与 Go `EvalExpr` 一致（§8.3，沿用 `D08.1` spec §3.6 既定机制）。
+  2. `PopRowFirstArg`（`tasks.md` `P1-2`，属 `D08.12`）与子查询构建 `ast.RowFunc` 的分支（`D09.6`）不在 #882 范围内，保持现有分界。
+  3. govec 在 `cast` 领域追加 `rowbuild` 与 `mathclone`（来源 `rowclone`），规划器用既有 `govec_rewrite` 解堵计数，会话层用 TPC-C 的 `stock` 边界批次与 `del_order_line_sum_batch` 做 strict 模式 `EXPLAIN` 对照。
+- **需要负责人决定**（第九条第 1 款）：无。
+
+### 8.6 收敛与测试
+
+- **收敛检查**：`scripts/converge.py --block D08.9 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/expression/src/builtin_other.rs` 覆盖 `ROW` 全部 5 个 Go 函数（`builtin_other.go` 3 个：`rowFunctionClass.getFunction`、`builtinRowSig.Clone`、`builtinRowSig.evalString`；`builtin_other_vec.go` 2 个：`builtinRowSig.vectorized`、`builtinRowSig.vecEvalString`），matched **37/679**（IN 32 + ROW 5），0 extra，0 duplicated，无新增或删除边界桩（`scripts/check_stub_ratchet.py` 基线不变，仍为 460；`D08.9` 桩数 18 不变）。
+- **govec `cast` 领域**（tracker `govec/domains/cast_zrow.go`，追加在原有记录之后；`pkg/expression/builtin_other_vec.go` 列入 `Files`，其余未移植函数在 `rowExempt` 中说明；同时从 `cast_likein.go` 的豁免表移除了 `ROW` 的 3 个函数），共新增 **720 条**记录，Rust 回放（`crates/expression/tests/govec_cast.rs` / `cast_math`）0 差异：
+  - `rowbuild`（`arbuild` 同一操作：用 `NewFunctionBase` / `NewFunction` / `NewFunctionTryFold` 构建 `row(...)` 后关闭、打开向量化各求值一次）：600 条，覆盖 ≥2 个参数的各类列与常量、`NULL` 常量与 `typeInferForNull` 跳过、0/1 个参数报 `ErrIncorrectParameterCount`（1582）、不同 collation 字符串组合、嵌套 `row`、除零子表达式（验证求值前不先求子节点）、不可向量化子表达式（`CASE` over `VECTOR`），以及 0 行与非空 chunk；
+  - `mathclone`（来源 `rowclone`）：120 条，克隆后在原表达式与克隆上交替以逐行 / 向量模式求值（覆盖 0 行与非空 chunk）。
+  - 提交的 `amd64` 与 `arm64` 向量来自 tracker CI 产物。
+- **单元测试**（`crates/expression/tests/builtin_unit.rs`）：
+  - `row_function_get_builtin_list_and_type_inference`：`function_class("row")` 已注册且 `get_builtin_list()` 仍跳过 `"row"`；0/1 参数报 1582；构建跳过 `typeInferForNull`（`TypeNull` 保留原类型）；`pb_code() == 0`、`vectorized() == true`、结果类型为 `TypeVarString`；`Clone` 正确复制签名与参数；
+  - `row_function_eval_panic_parity_across_row_and_vec_modes`：0 行 chunk（逐行返回空列、向量立即 panic）与非空 chunk（均立即 panic 且不先求 `1 / 0` 子节点，panic 消息与 Go 完全一致），以及不可向量化子节点使 `ROW` 退回逐行模式。
+- **规划器向量回放**（`crates/planner/tests/govec_rewrite.rs` 等 28 个测试套件）：
+  - `govec_rewrite` 中 `EXPECTED_BLOCKED` 的 `D08.9` 计数从 **168 降至 126**（原停在 `ROW` 的 **42 条**记录全部解堵并与 Go v8.5.8 0 差异，覆盖行比较 `=`/`!=`/`<=>`/`<`/`<=`/`>`/`>=`、行 `IN`、嵌套行及 `ErrOperandColumns` 1241 报错，无新增 `KNOWN_ALIASING_DIFFS`）；其余规划器向量套件全部通过且无需调整。
+- **会话级测试**（`crates/session/src/tests/sbtest_results.rs`：`tpcc_row_in_statements_explain_matches_go`）：
+  - 按 `go-tpc` 真实聚簇主键表结构建 `stock`（`PRIMARY KEY(s_w_id, s_i_id) CLUSTERED`）与 `order_line`（`PRIMARY KEY(ol_w_id, ol_d_id, ol_o_id, ol_number) CLUSTERED`），验证 TPC-C `stock` 边界批次（`WHERE (s_w_id, s_i_id) IN ((1,0),(1,-1),(1,100001),(2,1),(1,100002))`）与 `del_order_line_sum_batch`（`WHERE (ol_w_id, ol_d_id, ol_o_id) IN ((1,1,1),(1,2,1),(1,3,1)) GROUP BY ol_d_id`）在新栈规划并通过 `EXPLAIN` / `EXPLAIN FORMAT = 'brief'` 逐行比对 Go v8.5.8 输出（含结果列元数据）；同时验证行比较与行 `IN` 求值结果及列元数据（含 `('abc', 1) = (NULL, 0)` / `('abc', 1) = (NULL, 1)`），以及列数不匹配报 `[expression:1241]Operand should contain 2 column(s)`。
+
+## 本文所用 ID
+
+- `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）
+- `D08.2`：函数注册、类型推导、常量折叠与传播、collation 推导（`funcs`、`GetBuiltinList`、`newBaseBuiltinFunc*`、`deriveCollation`）
+- `D08.3`：下推判定与 protobuf 转换（`infer_pushdown`、`expr_to_pb`、`distsql_builtin`）
+- `D08.4`：比较函数（含 `COALESCE`、`INTERVAL`、`GREATEST`、`LEAST`）
+- `D08.5`：算术、数学与逻辑运算
+- `D08.6`：字符串函数（含 `LIKE`、`ELT`）
+- `D08.7`：时间函数（含 `EXTRACT`、`DATE_ADD` / `DATE_SUB`）
+- `D08.8`：CAST（含 `WrapWithCastAs*`、`TryPushCastIntoControlFunctionForHybridType`）
+- `D08.9`：本块，控制流、信息、杂项、加密、grouping 函数
+- `D08.10`：JSON 函数（例外 A4）
+- `D08.11`：聚合函数描述
+- `D08.12`：表达式工具函数（`util.go`，含 `DisableParseJSONFlag4Expr`、`PopRowFirstArg`）
+- `D09.2`：表达式改写（`expression_rewriter`）
+- `D09.6`：子查询与去关联
+- `D09.14`：逻辑算子公共部分与基本逻辑改写规则
+- `N4`：基础设计 spec，表达式求值框架（RPN、`#[eval_fn]`、双驱动）
+- `VS-Join`：多表连接纵向切片；`VSJ-10`：其表达式函数工作项（`VSJ-10a` 为 `LIKE` 与 `IN`，`VSJ-10b` 为 `CASE WHEN`）
+- `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
+- `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
+- `X`：不移植的 Go 代码（IN 对 JSON / VECTOR、写路径、DDL、测试工具等）
+- `#104`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`：tidb-rs 仓库的 issue / PR 编号

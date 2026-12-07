@@ -311,7 +311,7 @@ impl SysVar {
     }
 
     /// Validate checks if system variable satisfies specific restriction.
-    // go: SysVar.Validate L2 (ruling R44: rejects 'learner' / ordinal 6 of tidb_replica_read with 1235 because client-rust intentionally omits Learner)
+    // go: SysVar.Validate L2 (ruling R44: rejects 'learner' / ordinal 6 of tidb_replica_read with 1235 because client-rust intentionally omits Learner; D14.2 spec §5.4: rejects a tidb_slow_log_rules value naming an uncollected field with 1235)
     pub fn validate(&self, vars: &mut SessionVars, value: &str, scope: ScopeFlag) -> ValResult {
         // Check that the scope is correct first.
         if let Err(err) = self.validate_scope(scope) {
@@ -333,6 +333,18 @@ impl SysVar {
             let err = ErrNotSupportedYet.gen_with_stack_by_args(vec![Arg::from(
                 "tidb_replica_read='learner' ('learner' is not supported)",
             )]);
+            return (normalized_value, Err(err));
+        }
+        // D14.2 spec §5.4: a `SET` on tidb-rs of a slow log rule on a field the new stack does
+        // not collect returns 1235. Only here, the strict validation of a `SET`: the relaxed
+        // validation of a value loaded from the cluster (session load, the sysvar cache
+        // rebuild) accepts it as Go does, and the statement boundary stops what it would judge.
+        if self.name == "tidb_slow_log_rules"
+            && let Err(err) = super::slow_log_rules::check_slow_log_rules_value_collected(
+                &normalized_value,
+                scope,
+            )
+        {
             return (normalized_value, Err(err));
         }
         // If type validation was successful, call the (optional) validation function
