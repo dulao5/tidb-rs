@@ -1,6 +1,6 @@
 # D08.9 控制流、信息、杂项函数（tasks）
 
-本块做了 IN（工作项"LIKE 与 IN 表达式函数"，#712，见 [spec.md](spec.md)；IN 对 JSON / VECTOR 是边界桩）与 CASE WHEN（工作项"CASE WHEN 表达式函数"，#713，spec §7），以及 ROW 构造函数（#882，spec §8，spec 已起草待实现与验证）；其余函数尚未开工。下面是从其他块移交来的条目，正式开工时并入任务列表。
+本块做了 IN（工作项"LIKE 与 IN 表达式函数"，#712，见 [spec.md](spec.md)；IN 对 JSON / VECTOR 是边界桩）与 CASE WHEN（工作项"CASE WHEN 表达式函数"，#713，spec §7），以及 ROW 构造函数（#882，spec §8）；其余函数尚未开工。下面是从其他块移交来的条目，正式开工时并入任务列表。
 
 ## 从 P1 继承
 

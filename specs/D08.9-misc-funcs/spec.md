@@ -1,6 +1,6 @@
 # D08.9 控制流、信息、杂项函数：spec
 
-状态：做了三部分。IN（工作项"LIKE 与 IN 表达式函数"，#712，与 D08.6 的 LIKE 一起）：`inFunctionClass` 与 6 个签名 `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`（逐行版、向量版、常量哈希表、`Clone`），IN 的 JSON 与 VECTOR 两个签名是边界桩（§4 第 4 条）。CASE WHEN（工作项"CASE WHEN 表达式函数"，#713，§7）：`caseWhenFunctionClass` 与 8 个签名 `builtinCaseWhen{Int,Real,Decimal,String,Time,Duration,JSON,VectorFloat32}Sig`（逐行版、向量版、`Clone`）。ROW 构造函数（#882，§8，spec 已起草待实现与验证）：`rowFunctionClass` 与 `builtinRowSig`（`getFunction`、`Clone`、`evalString`、`vectorized`、`vecEvalString`）。本块的其余函数（IF / IFNULL、用户变量、VALUES、BIT_COUNT、GET_LOCK、信息函数等）是后续部分，仍是 `blocked-by:D08.9`。
+状态：做了三部分。IN（工作项"LIKE 与 IN 表达式函数"，#712，与 D08.6 的 LIKE 一起）：`inFunctionClass` 与 6 个签名 `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`（逐行版、向量版、常量哈希表、`Clone`），IN 的 JSON 与 VECTOR 两个签名是边界桩（§4 第 4 条）。CASE WHEN（工作项"CASE WHEN 表达式函数"，#713，§7）：`caseWhenFunctionClass` 与 8 个签名 `builtinCaseWhen{Int,Real,Decimal,String,Time,Duration,JSON,VectorFloat32}Sig`（逐行版、向量版、`Clone`）。ROW 构造函数（#882，§8）：`rowFunctionClass` 与 `builtinRowSig`（`getFunction`、`Clone`、`evalString`、`vectorized`、`vecEvalString`）。本块的其余函数（IF / IFNULL、用户变量、VALUES、BIT_COUNT、GET_LOCK、信息函数等）是后续部分，仍是 `blocked-by:D08.9`。
 
 收敛检查（IN 部分）：`scripts/converge.py --block D08.9 --part <VS-Join functions.tsv 中 builtin_other.go 与 builtin_other_vec_generated.go 的 VSJ-10 行> --item VSJ-10a`，matched 32/32（另 6 行 `X`：IN 对 JSON / VECTOR，不移植），0 missing，0 extra，0 duplicated（文件：`crates/expression/src/builtin_other.rs`）。CASE WHEN 部分见 §7.6。govec `cast` 领域新增 `inbuild`（4,600 条：来源 `in` 3,000、`inbit` 400、`instr` 800、`inreal` 400）与 `likeinclone`（600 条，其中约一半是 IN），追加在原有记录之后。
 
@@ -157,7 +157,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 
 - **`GetBuiltinList` 仍然跳过 `"row"`**：Go 的 `GetBuiltinList`（`builtin.go:1009`）将 `ast.RowFunc` 列在 `notImplementedFunctions` 中；Rust 的 `builtin_registry.rs:87` 已将 `ast::RowFunc` 列在 `not_implemented_functions` 中。将 `ast::RowFunc` 加入 `PORTED_FUNCTION_CLASSES` 后，`get_builtin_list()` 仍跳过 `"row"`，与 Go 一致。
 - **`pbCode = 0`**：Go 的 `rowFunctionClass.getFunction` 不调用 `setPbCode`，`builtinRowSig` 的 `pb_code` 为 0（`tipb.ScalarFuncSig_Unspecified`），`infer_pushdown` 拒绝下推；`distsql_builtin.go` 中没有 `RowFunc` 的签名映射，所以 `D08.3` `getSignatureByPB` 的 57 个边界桩不变。
-- **`PopRowFirstArg` 不在 #882 范围内**：`tasks.md` 的 `P1-2`（`D08.12`，`pkg/expression/util.go:1236`）依赖 `ROW()` 构建剩余元组；#882 完成后不再阻断它，但 `PopRowFirstArg` 的唯一调用方在后续优化规则中，仍留待需要时再移植。
+- **`PopRowFirstArg` 不在 #882 范围内**：`tasks.md` 的 `P1-2`（`D08.12`，`pkg/expression/util.go:1236`）依赖 `ROW()` 构建剩余元组；Go v8.5.8 中 `PopRowFirstArg` 没有非测试调用方（仅在 `pkg/expression/util_test.go` 中调用），#882 完成后不再阻断它，仍留待需要时再移植。
 - `builtin_other.go` 与 `builtin_other_vec.go` 的其余函数（用户变量 `setVar`/`get*Var`、`lock`/`releaseLock`、`values*`、`bitCount`、`getParam`、`sleep`）是本块的后续部分，仍是 `blocked-by:D08.9`。
 
 ### 8.2 构建、类型推导与改写路径
