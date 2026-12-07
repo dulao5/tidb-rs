@@ -1605,4 +1605,39 @@ mod runtime_info_tests {
         let (_, _, memory, disk) = get_runtime_info_str(&sc, 3, None);
         assert_eq!((memory.as_str(), disk.as_str()), ("N/A", "N/A"));
     }
+
+    /// The memory / disk of a tracker its executor detached at `Close` (spec D12.12 §9.2 item
+    /// 11): the first closed one with the plan id; a live tracker with the plan id comes first,
+    /// as Go's `SearchTrackerWithoutLock` reads the statement tracker's children.
+    #[test]
+    fn runtime_info_str_of_trackers_detached_at_close() {
+        use tidb_memory::tracker::{LabelForSQLText, Tracker};
+
+        let mut sc = new_stmt_ctx();
+        sc.runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+        let mem = new_tracker(LabelForSQLText, -1);
+        let disk = new_tracker(LabelForSQLText, -1);
+        sc.mem_tracker = Some(Arc::clone(&mem));
+        sc.disk_tracker = Some(Arc::clone(&disk));
+        let close = |parent: &Arc<Tracker>, label: isize, bytes: i64| {
+            let t = new_tracker(label, -1);
+            t.attach_to(parent).unwrap();
+            t.consume(bytes).unwrap();
+            Tracker::zero_and_detach_keeping_max(&t).unwrap();
+        };
+        close(&mem, 4, 2048);
+        close(&mem, 4, 4096);
+        close(&disk, 4, 0);
+        let (_, _, memory, disk_info) = get_runtime_info_str(&sc, 4, None);
+        assert_eq!((memory.as_str(), disk_info.as_str()), ("2 KB", "0 Bytes"));
+        // A live tracker with the label is found before the closed record.
+        let live = new_tracker(4, -1);
+        live.attach_to(&mem).unwrap();
+        live.consume(100).unwrap();
+        let (_, _, memory, _) = get_runtime_info_str(&sc, 4, None);
+        assert_eq!(memory, "100 Bytes");
+        // Another plan id: nothing.
+        let (_, _, memory, disk_info) = get_runtime_info_str(&sc, 5, None);
+        assert_eq!((memory.as_str(), disk_info.as_str()), ("N/A", "N/A"));
+    }
 }

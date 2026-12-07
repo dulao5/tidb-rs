@@ -152,8 +152,8 @@ pub struct Tracker {
     /// A1: consumption recorded with [`Tracker::record`] grew since the last
     /// [`Tracker::checkpoint`] of this tracker (Go's `bs > 0`).
     grew: AtomicBool,
-    /// Label → max consumed bytes of the children that were zeroed and detached when their
-    /// executor closed (A1, `FinalDetach`), where Go leaves them attached. Read by EXPLAIN
+    /// Label → max consumed bytes of the first child with the label that was zeroed and
+    /// detached when its executor closed (A1, `FinalDetach`), where Go leaves them attached. Read by EXPLAIN
     /// ANALYZE's memory / disk columns when no live child has the label (no Go field).
     closed_children: Mutex<Vec<(isize, i64)>>,
 }
@@ -948,18 +948,18 @@ impl Tracker {
         if let Some(parent) = child.get_parent() {
             let (label, max) = (child.label(), child.max_consumed());
             let mut closed = parent.closed_children.lock();
-            match closed.iter_mut().find(|(l, _)| *l == label) {
-                Some(entry) => entry.1 = entry.1.max(max),
-                None => closed.push((label, max)),
+            // Go's `SearchTrackerWithoutLock` returns `children[label][0]`: the first one.
+            if !closed.iter().any(|(l, _)| *l == label) {
+                closed.push((label, max));
             }
         }
         child.replace_bytes_used(0)?;
         child.detach_without_resetting_killer()
     }
 
-    /// The max consumed bytes of a child labelled `label` that was zeroed and detached at its
-    /// executor's `Close` ([`Tracker::zero_and_detach_keeping_max`]); the largest when several
-    /// were.
+    /// The max consumed bytes of the first child labelled `label` that was zeroed and detached
+    /// at its executor's `Close` ([`Tracker::zero_and_detach_keeping_max`]); Go's
+    /// `SearchTrackerWithoutLock` returns the first child with the label.
     // glue: lookup of a closed child's max consumed bytes (EXPLAIN ANALYZE, A1)
     pub fn closed_child_max_consumed(&self, label: isize) -> Option<i64> {
         let closed = self.closed_children.lock();
@@ -1255,8 +1255,9 @@ mod closed_children_tests {
     use super::*;
 
     /// A child zeroed and detached at its executor's `Close` leaves its label and max consumed
-    /// bytes on the parent (the largest when one label closes twice); the parent's balance
-    /// drops to zero, and reusing the parent forgets them.
+    /// bytes on the parent (the first one when one label closes twice, as Go's
+    /// `SearchTrackerWithoutLock` returns `children[label][0]`); the parent's balance drops to
+    /// zero, and reusing the parent forgets them.
     #[test]
     fn zero_and_detach_keeps_the_max_on_the_parent() {
         let parent = new_tracker(LabelForSQLText, -1);
@@ -1269,11 +1270,15 @@ mod closed_children_tests {
         assert!(parent.search_tracker_without_lock(7).is_none());
         assert_eq!(parent.closed_child_max_consumed(7), Some(300));
         assert_eq!(parent.bytes_consumed(), 0);
+        // A later one with the same label, larger or smaller, does not replace the first.
+        for bytes in [900, 100] {
+            let again = new_tracker(7, -1);
+            again.attach_to(&parent).unwrap();
+            again.consume(bytes).unwrap();
+            Tracker::zero_and_detach_keeping_max(&again).unwrap();
+            assert_eq!(parent.closed_child_max_consumed(7), Some(300));
+        }
         let again = new_tracker(7, -1);
-        again.attach_to(&parent).unwrap();
-        again.consume(100).unwrap();
-        Tracker::zero_and_detach_keeping_max(&again).unwrap();
-        assert_eq!(parent.closed_child_max_consumed(7), Some(300));
         // A detached tracker has no parent to keep it.
         Tracker::zero_and_detach_keeping_max(&again).unwrap();
         let mut parent = Arc::try_unwrap(parent).unwrap();
