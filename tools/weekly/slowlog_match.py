@@ -1049,6 +1049,88 @@ def read_file_slice(path, offset=0):
         return f.read().decode("utf-8", errors="replace")
 
 
+def _stats_warm_literal(data_type):
+    dt = (data_type or "").lower()
+    if dt in ("date", "datetime", "timestamp"):
+        return "'2000-01-01'"
+    if dt == "time":
+        return "'00:00:00'"
+    if dt in ("char", "varchar", "text", "tinytext", "mediumtext", "longtext",
+              "binary", "varbinary", "blob", "tinyblob", "mediumblob", "longblob",
+              "enum", "set"):
+        return "''"
+    if dt == "json":
+        return "'{}'"
+    return "0"
+
+
+def _quote_ident(name):
+    return "`" + str(name).replace("`", "``") + "`"
+
+
+def build_warm_stats_queries(db, column_rows):
+    """Build one EXPLAIN per base table referencing every column in a pushed-down equality
+    predicate so CollectPredicateColumnsPoint + SyncWaitStatsLoadPoint load all column and index
+    histograms into allLoaded state (#891). Runs without USE <db> (qualified db.tbl) so it does
+    not pollute SCHEMA_NAME = db."""
+    by_table = {}
+    for tbl, col, dtype in column_rows:
+        by_table.setdefault(tbl, []).append((col, dtype))
+    queries = []
+    qdb = _quote_ident(db)
+    for tbl, cols in by_table.items():
+        preds = " AND ".join(
+            f"{_quote_ident(col)} = {_stats_warm_literal(dtype)}" for col, dtype in cols
+        )
+        queries.append((tbl, f"EXPLAIN SELECT 1 FROM {qdb}.{_quote_ident(tbl)} WHERE {preds}"))
+    return queries
+
+
+def _warm_stats(ep_a, ep_b, db):
+    """Synchronously load all column and index histograms for every base table in `db` on both
+    servers. Needed alongside lite-init-stats=false because Go TiDB started before CREATE TABLE +
+    ANALYZE skips non-handle col==nil in Update(), and InitStats leaves columns allEvicted
+    (null_count-only not_null_ratio=0 on nullable fixed-width columns) while predicates promote
+    them to allLoaded (#891)."""
+    conn_a = plan_match.connect(ep_a)
+    try:
+        with conn_a.cursor() as cur:
+            cur.execute(
+                "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE "
+                "FROM information_schema.columns c "
+                "JOIN information_schema.tables t "
+                "  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME "
+                "WHERE c.TABLE_SCHEMA = %s AND t.TABLE_TYPE = 'BASE TABLE' "
+                "ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+                (db,),
+            )
+            col_rows = cur.fetchall()
+    finally:
+        conn_a.close()
+
+    queries = build_warm_stats_queries(db, col_rows)
+    if not queries:
+        return []
+
+    for ep in (ep_a, ep_b):
+        conn = plan_match.connect(ep)
+        try:
+            with conn.cursor() as cur:
+                try:
+                    cur.execute("SET SESSION tidb_stats_load_sync_wait = 10000")
+                except Exception as e:  # noqa: BLE001
+                    # strict tidb-rs does not yet support SET SESSION tidb_stats_load_sync_wait
+                    # (error 1235); its default 100 ms sync wait is used there instead.
+                    if "1235" not in str(e):
+                        raise
+                for _, sql in queries:
+                    cur.execute(sql)
+                    cur.fetchall()
+        finally:
+            conn.close()
+    return [tbl for tbl, _ in queries]
+
+
 def cmd_setup(args):
     doc = {"a": args.a, "b": args.b}
     try:
@@ -1056,6 +1138,8 @@ def cmd_setup(args):
         doc["b_file"] = _configure_slow_log(args.b, args.b_file, args.b_dir)
         doc["a_threshold"] = 0
         doc["b_threshold"] = 0
+        if args.db:
+            doc["warmed_tables"] = _warm_stats(args.a, args.b, args.db)
     except Exception as e:  # noqa: BLE001
         doc["error"] = f"slowlog setup failed: {str(e)[:300]}"
         with open(args.json, "w") as f:
@@ -1249,6 +1333,7 @@ def main():
     p.add_argument("--a-dir", help="base directory if Go @@tidb_slow_query_file is relative")
     p.add_argument("--b-file", help="explicit tidb-rs slow log path (from --log-slow-query)")
     p.add_argument("--b-dir", help="base directory if B @@tidb_slow_query_file is relative")
+    p.add_argument("--db", help="database whose base tables should have all stats sync-loaded on both servers")
     p.add_argument("--json", required=True)
 
     p = sub.add_parser("snapshot")

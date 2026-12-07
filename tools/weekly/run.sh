@@ -111,7 +111,17 @@ cleanup() {
 # Cluster, data (sbtest1, 100k rows, 8 regions) and tidb-rs on 27001.
 start_cluster() {
     trap cleanup EXIT
-    "$root/scripts/playground.sh" start ${PLAYGROUND_EXTRA_CONFIG:+-c "$PLAYGROUND_EXTRA_CONFIG"} \
+    local pg_cfg=${PLAYGROUND_EXTRA_CONFIG:-}
+    if [ "${FULL_STATS_INIT:-0}" = 1 ]; then
+        local merged=$out/$part-go-tidb.toml
+        : >"$merged"
+        if [ -n "$pg_cfg" ]; then
+            { cat "$pg_cfg"; echo; } >>"$merged"
+        fi
+        printf '[performance]\nlite-init-stats = false\nforce-init-stats = true\n' >>"$merged"
+        pg_cfg=$merged
+    fi
+    "$root/scripts/playground.sh" start ${pg_cfg:+-c "$pg_cfg"} \
         >"$out/$part-playground.log" 2>&1 || return 2
     "$root/tools/tikv-patched.sh" --inspect-pd "$pd" >"$out/tikv-build.json" \
         2>>"$out/$part-playground.log" || return 2
@@ -155,11 +165,12 @@ start_fallback() {
 # new stack, a boundary stub answers 1235, everything else on the PoC).
 # Sets tidb_slow_log_threshold = 0 in config because tidb-rs does not yet support
 # `SET GLOBAL tidb_slow_log_threshold = 0` (slowlog_match.py still tries SET GLOBAL and reads
-# back @@GLOBAL.tidb_slow_log_threshold to confirm 0). With --config, keep host and status-host
-# on 127.0.0.1 as without it.
+# back @@GLOBAL.tidb_slow_log_threshold to confirm 0), and loads stats fully at startup so
+# Binary_plan estCost matches Go TiDB deterministically (#891). With --config, keep host and
+# status-host on 127.0.0.1 as without it.
 start_strict() {
     local strict_cfg=$out/$part-tidb-rs-strict.toml
-    printf '[instance]\ntidb_slow_log_threshold = 0\n' >"$strict_cfg"
+    printf '[instance]\ntidb_slow_log_threshold = 0\n\n[performance]\nlite-init-stats = false\nforce-init-stats = true\n' >"$strict_cfg"
     TIDB_RS_NEW_STACK=strict "$bin" -P 27002 --status-port "$strict_status_port" --pd "$pd" \
         --config "$strict_cfg" --host 127.0.0.1 --status-host 127.0.0.1 \
         --auto-tls=false --route-trace --log-slow-query "$out/$part-tidb-rs-strict-slow.log" \
@@ -255,9 +266,12 @@ plan_collect() {
 slowlog_expected=${SLOWLOG_EXPECTED:-$root/tools/weekly/slowlog-expected.json}
 slowlog_py() { python3 "$root/tools/weekly/slowlog_match.py" "$@" >>"$out/slowlog-match.log" 2>&1; }
 slowlog_setup() {
+    local extra=()
+    [ -n "${2:-}" ] && extra+=(--db "$2")
     slowlog_py setup --a "$a" --b "$1" \
         --a-dir "${TIUP_HOME:-$HOME/.tiup}/data/$PLAYGROUND_TAG/tidb-0" \
         --b-file "$out/$part-tidb-rs-strict-slow.log" \
+        "${extra[@]}" \
         --json "$out/slowlog-setup.json"
 }
 slowlog_snapshot() {
@@ -280,7 +294,7 @@ slowlog_collect() {
 
 case $part in
 ab)
-    ROUTE_TRACE=1 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
+    ROUTE_TRACE=1 FULL_STATS_INIT=1 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     rc=0 runs=()
     # rc: 1 (a mismatch, or 3: the census / negative control failed) wins over 2 (an error), so
     # a wrong result is never reported as incomplete. report.py also reads the mismatches from
@@ -338,8 +352,8 @@ ab)
         fi
     }
     if start_strict; then
+        slowlog_setup "$bs" sbtest || worst 2
         plan_py reset --a "$a" || worst 2
-        slowlog_setup "$bs" || worst 2
         printf 'workload\tnew_stack\n' >"$out/ab-strict-new.tsv"
         strict_run sysbench sysbench -n 100
         for w in "$root"/tools/ab/workloads/*.sql; do
@@ -492,7 +506,7 @@ faults)
     exit "$rc"
     ;;
 tpch)
-    ROUTE_TRACE=1 LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$root/tools/weekly/tpch/tidb.toml start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
+    ROUTE_TRACE=1 LOAD_SBTEST=0 FULL_STATS_INIT=1 PLAYGROUND_EXTRA_CONFIG=$root/tools/weekly/tpch/tidb.toml start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     tiup bench tpch --sf "${TPCH_SF:-1}" -H 127.0.0.1 -P "$go_port" -D tpch -T 4 prepare --analyze --dropdata \
         >"$out/tpch-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpch prepare failed"}'; exit 2; }
     rc=0 rc_off=0 rc_fb=0 mode=off
@@ -542,8 +556,9 @@ tpch)
     stop_fallback
     # shellcheck disable=SC2034
     rc_strict=0 mode=strict
-    if start_strict && plan_py reset --a "$a"; then
-        slowlog_setup "$bs" || worst 2
+    if start_strict; then
+        slowlog_setup "$bs" tpch || worst 2
+        plan_py reset --a "$a" || worst 2
         slowlog_snapshot tpch "$bs" tpch || worst 2
         plan_py tpch --a "$a" --b "$bs" --db tpch --queries "$root/tools/weekly/tpch/queries.sql" \
             --json "$out/plan-tpch-run.json" || worst 2
@@ -558,7 +573,7 @@ tpch)
     exit "$rc"
     ;;
 tpcc)
-    ROUTE_TRACE=1 LOAD_SBTEST=0 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
+    ROUTE_TRACE=1 LOAD_SBTEST=0 FULL_STATS_INIT=1 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     "$root/scripts/tpcc-prepare.sh" -P "$go_port" -w "${TPCC_WAREHOUSES:-1}" -r "${TPCC_REGIONS:-4}" \
         >"$out/tpcc-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpcc prepare failed"}'; exit 2; }
     # rc_strict: the strict round's, folded by worst() through rc_$mode like the other two.
@@ -604,9 +619,9 @@ tpcc)
     stop_fallback
     strict=ok mode=strict
     if start_strict; then
-        # The plan-digest and slow-log match rates of this round: Go's statements summary cleared first.
+        # The plan-digest and slow-log match rates of this round: warm stats on both servers, then clear Go's summary.
+        slowlog_setup "$bs" tpcc || worst 2
         plan_py reset --a "$a" || worst 2
-        slowlog_setup "$bs" || worst 2
         slowlog_snapshot tpcc "$bs" || worst 2
         "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer tpcc-strict -D tpcc --tls off \
             --out-dir "$out/ab-tpcc-strict" tpcc -n "$tpcc_n" >"$out/ab-tpcc-strict.log" 2>&1; worst $?

@@ -1548,6 +1548,31 @@ class SlowLogMatchTest(unittest.TestCase):
                         allowed = ("partial", "missing") if field == "_pairing" else ("mismatch", "blocked")
                         self.assertIn(st, allowed, f"{section}/{w}/{dg}/{field}")
 
+    def test_build_warm_stats_queries_groups_tables_and_types(self):
+        sys.path.insert(0, HERE)
+        import slowlog_match as sm
+        rows = [
+            ("orders", "o_id", "int"),
+            ("orders", "o_entry_d", "datetime"),
+            ("orders", "o_comment", "varchar"),
+            ("orders", "o_total", "decimal"),
+            ("t`1", "c`1", "date"),
+            ("t`1", "c_time", "time"),
+            ("t`1", "c_json", "json"),
+        ]
+        qs = sm.build_warm_stats_queries("tpcc", rows)
+        self.assertEqual([t for t, _ in qs], ["orders", "t`1"])
+        self.assertEqual(
+            qs[0][1],
+            "EXPLAIN SELECT 1 FROM `tpcc`.`orders` WHERE `o_id` = 0 AND `o_entry_d` = '2000-01-01' "
+            "AND `o_comment` = '' AND `o_total` = 0",
+        )
+        self.assertEqual(
+            qs[1][1],
+            "EXPLAIN SELECT 1 FROM `tpcc`.`t``1` WHERE `c``1` = '2000-01-01' "
+            "AND `c_time` = '00:00:00' AND `c_json` = '{}'",
+        )
+
 
 class TiflashExplainTest(unittest.TestCase):
     """The `tiflash` part's EXPLAIN comparison (spec DEF.MPP §6.1, part MP0): the comparison and

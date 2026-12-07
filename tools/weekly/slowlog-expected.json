@@ -1327,7 +1327,6 @@
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN -100 AND 50;",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1354,13 +1353,11 @@
     "text": "SELECT c FROM sbtest1 WHERE id='33333';",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
      "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
@@ -1429,7 +1426,6 @@
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN -100 AND -1;",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1444,13 +1440,11 @@
     "text": "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN -100 AND -1;",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan": "mismatch",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
@@ -1555,13 +1549,11 @@
     "text": "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN -100 AND 50;",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan": "mismatch",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
@@ -1662,7 +1654,6 @@
     "text": "SELECT o_id, o_carrier_id, o_entry_d FROM orders WHERE o_w_id = 1 AND o_d_id = 1 AND o_c_id = 0 ORDER BY o_id DESC LIMIT 1;",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1691,13 +1682,11 @@
     "text": "SELECT c_balance, c_first, c_middle, c_last FROM customer WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = -1;",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
      "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
@@ -1806,7 +1795,6 @@
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
      "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
@@ -1912,7 +1900,6 @@
     "text": "select  c_count,  count(*) as custdist from  (   select    c_custkey,    count(o_orderkey) as c_count   from    customer left outer join orders on     c_custkey = o_custkey     and o_comment not like ",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1927,7 +1914,6 @@
     "text": "select  supp_nation,  cust_nation,  l_year,  sum(volume) as revenue from  (   select    n1.n_name as supp_nation,    n2.n_name as cust_nation,    extract(year from l_shipdate) as l_year,    l_extended",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1956,7 +1942,6 @@
     "text": "select  100.00 * sum(case   when p_type like 'PROMO%'    then l_extendedprice * (1 - l_discount)   else 0  end) / sum(l_extendedprice * (1 - l_discount)) as promo_revenue from  lineitem,  part where  ",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1971,7 +1956,6 @@
     "text": "select  sum(l_extendedprice * l_discount) as revenue from  lineitem where  l_shipdate >= '1994-01-01'  and l_shipdate < date_add('1994-01-01', interval '1' year)  and l_discount between 0.06 - 0.01 an",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -1998,13 +1982,11 @@
     "text": "select  nation,  o_year,  sum(amount) as sum_profit from  (   select    n_name as nation,    extract(year from o_orderdate) as o_year,    l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantit",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan": "mismatch",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
@@ -2014,13 +1996,11 @@
     "text": "select  n_name,  sum(l_extendedprice * (1 - l_discount)) as revenue from  customer,  orders,  lineitem,  supplier,  nation,  region where  c_custkey = o_custkey  and l_orderkey = o_orderkey  and l_sup",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan": "mismatch",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
@@ -2048,13 +2028,11 @@
     "text": "select  l_orderkey,  sum(l_extendedprice * (1 - l_discount)) as revenue,  o_orderdate,  o_shippriority from  customer,  orders,  lineitem where  c_mktsegment = 'AUTOMOBILE'  and c_custkey = o_custkey ",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan": "mismatch",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
@@ -2064,7 +2042,6 @@
     "text": "select  c_custkey,  c_name,  sum(l_extendedprice * (1 - l_discount)) as revenue,  c_acctbal,  n_name,  c_address,  c_phone,  c_comment from  customer,  orders,  lineitem,  nation where  c_custkey = o_",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -2091,7 +2068,6 @@
     "text": "select  l_shipmode,  sum(case   when o_orderpriority = '1-URGENT'    or o_orderpriority = '2-HIGH'    then 1   else 0  end) as high_line_count,  sum(case   when o_orderpriority <> '1-URGENT'    and o_",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -2106,13 +2082,11 @@
     "text": "select  o_year,  sum(case   when nation = 'INDIA' then volume   else 0  end) / sum(volume) as mkt_share from  (   select    extract(year from o_orderdate) as o_year,    l_extendedprice * (1 - l_discou",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
      "PD_total": "blocked",
      "Parse_time": "blocked",
-     "Plan": "mismatch",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked",
      "use": "blocked"
@@ -2122,7 +2096,6 @@
     "text": "select  l_returnflag,  l_linestatus,  sum(l_quantity) as sum_qty,  sum(l_extendedprice) as sum_base_price,  sum(l_extendedprice * (1 - l_discount)) as sum_disc_price,  sum(l_extendedprice * (1 - l_dis",
     "fields": {
      "Backoff_total": "blocked",
-     "Binary_plan": "mismatch",
      "Disk_max": "blocked",
      "KV_total": "blocked",
      "Mem_max": "blocked",
@@ -2291,7 +2264,6 @@
    "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
     "text": "select `c` from `sbtest1` where `id` between ? and ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked",
      "PLAN_IN_CACHE": "mismatch",
@@ -2479,8 +2451,7 @@
    "15432f394daa7423e8cb5abc22e9a23f39906b311b2831f9162891e68f1f9e6a": {
     "text": "select count ( ? ) from `sbtest1`",
     "fields": {
-     "PLAN_HINT": "blocked",
-     "TABLE_NAMES": "mismatch"
+     "PLAN_HINT": "blocked"
     }
    },
    "2e1df243684c0548036c6b855f8224b6048cf382e997dc505dcd434808008ed7": {
@@ -2739,8 +2710,6 @@
    "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
      "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked",
      "SUM_WARNINGS": "mismatch"
@@ -2755,7 +2724,6 @@
    "21bd532e8b10c927d3ac0c1590ebecc97c133d98a947fc6a5c75850335f2d9fb": {
     "text": "select `c` from `sbtest1` where `id` between - ? and ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -2768,8 +2736,6 @@
    "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
     "text": "select `c` from `sbtest1` where `id` = ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked",
      "_pairing": "partial"
     }
@@ -2783,7 +2749,6 @@
    "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
     "text": "select `c` from `sbtest1` where `id` between ? and ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked",
      "SUM_WARNINGS": "mismatch"
@@ -2804,15 +2769,12 @@
    "6f3ef9ef896b7be1dc0dc813674cb1aa5c5329dabf4e27439ff4a473ccea2103": {
     "text": "select `c` from `sbtest1` where `id` between - ? and - ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
    "8cbfd99f13cd0768521b7a3814bdfdfc0c6af90ae0757494e3de1632e0ebf47e": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and - ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -2859,8 +2821,6 @@
    "fc7d494a96ff6ae5540c0ec068cac9b8235b37548092efc8e1943b7a53415e99": {
     "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    }
@@ -2893,8 +2853,7 @@
    "39601b01e7dd65eca522e2c269a675159880ec0925e552ede4658fa9c077838d": {
     "text": "select `c_discount` , `c_last` , `c_credit` , `w_tax` from `customer` , `warehouse` where `w_id` = ? and `c_w_id` = `w_id` and `c_d_id` = ? and `c_id` = ?",
     "fields": {
-     "PLAN_HINT": "blocked",
-     "TABLE_NAMES": "mismatch"
+     "PLAN_HINT": "blocked"
     }
    },
    "40b6a2ae925999c7135915bb8ecd607704c5b01dc9b900d02b32bbb3a152a521": {
@@ -2906,7 +2865,6 @@
    "44ab0ff9b4a746a154545c1a697ae7db1672e9d1698901648f7e4f40dbc55ef7": {
     "text": "select `o_id` , `o_carrier_id` , `o_entry_d` from `orders` where `o_w_id` = ? and `o_d_id` = ? and `o_c_id` = ? order by `o_id` desc limit ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -2919,8 +2877,6 @@
    "63ba0817a876516719096e99e09163a1d952c20d41ffd23bfc796a024514fc32": {
     "text": "select `c_balance` , `c_first` , `c_middle` , `c_last` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_id` = ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -2966,7 +2922,6 @@
    "b76847f38b7a508fa86dc8676acea21ff5aa073acc15dfec5407ec9d7bcc6e07": {
     "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` = ?",
     "fields": {
-     "PLAN_CACHE_HITS": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -3022,35 +2977,30 @@
    "041dfdaa9c12e45a1af5b3def7a136415db41159ba67ae929f07419464ad8798": {
     "text": "select `c_count` , count ( ? ) as `custdist` from ( select `c_custkey` , count ( `o_orderkey` ) as `c_count` from `customer` left outer join `orders` on `c_custkey` = `o_custkey` and `o_comment` not l",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
    "05175512a0928ce854b5ecf677ac4c5fe3b1d33bc4cfd33e712e1347a3d86dad": {
     "text": "select `supp_nation` , `cust_nation` , `l_year` , sum ( `volume` ) as `revenue` from ( select `n1` . `n_name` as `supp_nation` , `n2` . `n_name` as `cust_nation` , extract ( year from `l_shipdate` ) a",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
    "444dec557d7d49e54673f70783f0ae188acbc4f19635caafabb465ac83a02407": {
     "text": "select sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` from `lineitem` , `part` where ( `p_partkey` = `l_partkey` and `p_brand` = ? and `p_container` in ( ... ) and `l_quantity` >= ? and",
     "fields": {
-     "PLAN_HINT": "blocked",
-     "TABLE_NAMES": "mismatch"
+     "PLAN_HINT": "blocked"
     }
    },
    "478d58e258bdb326109670ad4f324d6df6f6b4ed9c7519da9cf8f6ef65978db5": {
     "text": "select ? * sum ( case when `p_type` like ? then `l_extendedprice` * ( ? - `l_discount` ) else ? end ) / sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `promo_revenue` from `lineitem` , `part` whe",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
    "4a863ed474f5b0991976b428a827464281a525d5504f9d1c56b4678da5fbd74b": {
     "text": "select sum ( `l_extendedprice` * `l_discount` ) as `revenue` from `lineitem` where `l_shipdate` >= ? and `l_shipdate` < date_add ( ? , interval ? year ) and `l_discount` between ? - ? and ? + ? and `l",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -3069,17 +3019,12 @@
    "5072e95333b8cb43ed8dab31a44ef486e7f184017e3e12dc35a112815584bc53": {
     "text": "select `nation` , `o_year` , sum ( `amount` ) as `sum_profit` from ( select `n_name` as `nation` , extract ( year from `o_orderdate` ) as `o_year` , `l_extendedprice` * ( ? - `l_discount` ) - `ps_supp",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
-     "PLAN_HINT": "blocked",
-     "TABLE_NAMES": "mismatch"
+     "PLAN_HINT": "blocked"
     }
    },
    "56a6bc3256f08462c625161e0b9c154538f80c8e138e76d115f9d83a0f389949": {
     "text": "select `n_name` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` from `customer` , `orders` , `lineitem` , `supplier` , `nation` , region where `c_custkey` = `o_custkey` and `l_orderkey",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -3104,15 +3049,12 @@
    "ae01cfcb7171446cf8ecd3496ea62b49de3b90b8938c20d2e5b224d3985db4d7": {
     "text": "select `l_orderkey` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` , `o_orderdate` , `o_shippriority` from `customer` , `orders` , `lineitem` where `c_mktsegment` = ? and `c_custkey` ",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
    "bef1bd6508d11037d6e900d2d75b470012de895ba80fc9a256091a38a69ae74c": {
     "text": "select `c_custkey` , `c_name` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` , `c_acctbal` , `n_name` , `c_address` , `c_phone` , `c_comment` from `customer` , `orders` , `lineitem` ,",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
@@ -3131,23 +3073,18 @@
    "d8670b63c7ae643d0f5bb74896647aad2fc344710abb21082c9cfaa4fae44803": {
     "text": "select `l_shipmode` , sum ( case when `o_orderpriority` = ? or `o_orderpriority` = ? then ? else ? end ) as `high_line_count` , sum ( case when `o_orderpriority` <> ? and `o_orderpriority` <> ? then ?",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
    "db827de78bb3b30624804b7353b5f83778bdc47d715027e5f949e8f9362b6f21": {
     "text": "select `o_year` , sum ( case when `nation` = ? then `volume` else ? end ) / sum ( `volume` ) as `mkt_share` from ( select extract ( year from `o_orderdate` ) as `o_year` , `l_extendedprice` * ( ? - `l",
     "fields": {
-     "BINARY_PLAN": "mismatch",
-     "PLAN": "mismatch",
-     "PLAN_HINT": "blocked",
-     "TABLE_NAMES": "mismatch"
+     "PLAN_HINT": "blocked"
     }
    },
    "f8b12a4fac77d625aa2fdad9da1338f3001b497ca38e4e51d999095760e15982": {
     "text": "select `l_returnflag` , `l_linestatus` , sum ( `l_quantity` ) as `sum_qty` , sum ( `l_extendedprice` ) as `sum_base_price` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `sum_disc_price` , sum ",
     "fields": {
-     "BINARY_PLAN": "mismatch",
      "PLAN_HINT": "blocked"
     }
    },
