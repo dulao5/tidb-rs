@@ -138,6 +138,7 @@ impl Session {
         self.core.txn_manager = crate::txnmanager::new_txn_manager();
         let vars = self.vars_mut();
         vars.stmt_ctx().detach_without_resetting_killer();
+        vars.duration_parse = 0;
         vars.set_status_flag(tidb_base::mysql::ServerStatusInTrans, false);
         vars.state.txn_ctx = Default::default();
         vars.sync_live_mdl();

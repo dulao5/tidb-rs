@@ -515,14 +515,25 @@ fn fallback_after_open(before: u64, after: u64) -> bool {
 
 /// A statement for the new stack.
 enum NewOp<'a> {
-    /// `COM_QUERY` (buffered): the statement (handed over, D05.3 spec §9.2) and its text.
-    Query(ast::Stmt, &'a str),
-    /// `COM_QUERY` (streaming `tidb-server` path), paired with the full query raw bytes for spans.
-    QueryStreaming(tidb_server::driver::QueryStmt, &'a [u8]),
+    /// `COM_QUERY` (buffered): the statement (handed over, D05.3 spec §9.2), its text, and its
+    /// parse duration in nanoseconds (`SessionVars.duration_parse`).
+    Query(ast::Stmt, &'a str, i64),
+    /// `COM_QUERY` (streaming `tidb-server` path), paired with the full query raw bytes for spans
+    /// and its parse duration in nanoseconds (`SessionVars.duration_parse`).
+    QueryStreaming(tidb_server::driver::QueryStmt, &'a [u8], i64),
     /// `COM_STMT_EXECUTE` of the new session's statement (buffered).
     Execute(u32, &'a [Param], &'a RawParams),
     /// `COM_STMT_EXECUTE` of the new session's statement (streaming `tidb-server` path).
     ExecuteStreaming(u32, &'a [tidb_expression::param::BinaryParam]),
+}
+
+impl NewOp<'_> {
+    fn parse_ns(&self) -> Option<i64> {
+        match self {
+            NewOp::Query(_, _, ns) | NewOp::QueryStreaming(_, _, ns) => Some(*ns),
+            NewOp::Execute(..) | NewOp::ExecuteStreaming(..) => None,
+        }
+    }
 }
 
 /// Prepared-execution parameter source shared by buffered [`Router::execute`] and streaming
@@ -1197,6 +1208,7 @@ impl Router {
         stmt: tidb_server::driver::QueryStmt,
         span_bytes: Option<&[u8]>,
         parse: Duration,
+        new_parse: Duration,
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
         self.ensure_globals();
@@ -1225,6 +1237,7 @@ impl Router {
                 span_slice,
                 client_enc,
                 parse,
+                new_parse,
                 true,
             )
             .await
@@ -1264,6 +1277,7 @@ impl Router {
         span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse: Duration,
+        new_parse: Duration,
         streaming: bool,
     ) -> QueryCoreOutcome {
         self.cursor = false;
@@ -1313,6 +1327,7 @@ impl Router {
         }
 
         let opts = self.parse_options();
+        let new_parse_ns = i64::try_from(new_parse.as_nanos()).unwrap_or(i64::MAX);
         let external_shadow = self.new.session().external_read_config().is_some();
         let mut started = false;
         let in_new_txn = self.new.session().vars().in_txn();
@@ -1330,9 +1345,10 @@ impl Router {
                             client_enc,
                         },
                         span_bytes,
+                        new_parse_ns,
                     )
                 } else {
-                    NewOp::Query(stmt, sql)
+                    NewOp::Query(stmt, sql, new_parse_ns)
                 };
                 match self.try_new_core(poc, op, false).await {
                     Ok(Ok(NewExecOutcome::Buffered(resp))) => {
@@ -1403,9 +1419,10 @@ impl Router {
                             client_enc,
                         },
                         span_bytes,
+                        new_parse_ns,
                     )
                 } else {
-                    NewOp::Query(stmt, sql)
+                    NewOp::Query(stmt, sql, new_parse_ns)
                 };
                 match self.try_new_core(poc, op, fallback).await {
                     Ok(Ok(NewExecOutcome::Buffered(resp))) => {
@@ -1685,15 +1702,18 @@ impl Router {
             self.last
                 .apply_reset_inputs(self.new.session_mut().vars_mut());
         }
+        if let Some(parse_ns) = op.parse_ns() {
+            self.new.session_mut().vars_mut().duration_parse = parse_ns;
+        }
         let executed = self.new.executed_stmts();
         let needs_fallback_after_open_append = !matches!(op, NewOp::QueryStreaming(..));
         let r = match op {
-            NewOp::Query(stmt, sql) => self
+            NewOp::Query(stmt, sql, _) => self
                 .new
                 .execute(stmt, sql)
                 .await
                 .map(NewExecOutcome::Buffered),
-            NewOp::QueryStreaming(stmt, span_bytes) => {
+            NewOp::QueryStreaming(stmt, span_bytes, _) => {
                 let guards = self.new.clear_guards();
                 match self
                     .new
@@ -1760,7 +1780,8 @@ impl Router {
                     // and NEVER call StmtCheckpoint::restore or abort_unopened_attempt (which
                     // would destroy the active transaction). Detach statement trackers, preserve
                     // 1235 in SHOW WARNINGS (#691), and return 1235 directly with the txn intact.
-                    let vars = self.new.session().vars();
+                    let vars = self.new.session_mut().vars_mut();
+                    vars.duration_parse = 0;
                     vars.stmt_ctx().detach_mem_disk_tracker();
                     vars.stmt_ctx().append_error(e.clone());
                     self.new.sync_ts_guards();
@@ -1919,8 +1940,6 @@ impl Router {
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
-        self.new.session_mut().vars_mut().duration_parse =
-            i64::try_from(parse.as_nanos()).unwrap_or(i64::MAX);
         match self
             .query_parsed_core(
                 poc,
@@ -1929,6 +1948,7 @@ impl Router {
                 sql.as_bytes(),
                 sql.as_bytes(),
                 client_enc,
+                parse,
                 parse,
                 false,
             )
