@@ -351,9 +351,8 @@ fn lookup_plan_cache(
 
 /// adjustCachedPlan: the privilege check, the rebuild of the ranges for the current
 /// parameters (path copying, A3 spec §3.2), then what a hit records. `None`: the cached plan
-/// cannot be used (the caller optimizes a new one). The plan digest (`SetPlanDigest`) is not
-/// kept: `NormalizePlan` is not ported (plan digests, D14.x), as on the miss path.
-// go: adjustCachedPlan L2 (the plan digest is not kept, as generateNewPlan)
+/// cannot be used (the caller optimizes a new one).
+// go: adjustCachedPlan L2 (the planning context is passed as its parts)
 #[allow(clippy::too_many_arguments)]
 fn adjust_cached_plan(
     parts: &SessionPlanCtx,
@@ -381,6 +380,8 @@ fn adjust_cached_plan(
     if !is_non_prepared {
         tidb_metrics::plan_cache_hit_prepared();
     }
+    vars.stmt_ctx_mut()
+        .set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
     vars.stmt_ctx_mut().stmt_hints = cached_val.stmt_hints.clone_hints();
     Ok(Some((plan, cached_val.output_columns.clone())))
 }
@@ -391,11 +392,12 @@ fn adjust_cached_plan(
 /// The plan goes into the instance cache as it is (no clone: it is sealed and shared, A3
 /// spec §3.3); a plan with an operator the instance cache cannot hold is silently not cached
 /// (Go's failed `CloneForPlanCache`). The flush generation is read before optimizing (A3
-/// spec §3.4). `NormalizePlan` and the plan digest are not ported (D14.x); `SetPlan` is
-/// done by `Compile` for the final plan. The prepared statement's AST keeps spans into the
+/// spec §3.4). The plan digest is computed whenever the plan is cacheable (`UseCache()`), as
+/// in Go, with or without an instance cache; `SetPlan` is done by `Compile` for the final
+/// plan. The prepared statement's AST keeps spans into the
 /// text PREPARE parsed (`StmtText`), which the node wrapper carries to the planner (Go's
 /// nodes keep their own text).
-// go: generateNewPlan L2 (no clone; the flush generation; NormalizePlan / SetPlanDigest are not ported; the node carries the statement text)
+// go: generateNewPlan L2 (no clone; the flush generation; the node carries the statement text)
 pub fn generate_new_plan(
     parts: &SessionPlanCtx,
     vars: &mut SessionVars,
@@ -433,6 +435,16 @@ pub fn generate_new_plan(
     }
 
     // put this plan into the plan cache.
+    if vars.stmt_ctx().plan_cache_tracker.use_cache() {
+        let (normalized_plan, plan_digest) = {
+            let ctx = parts.plan_ctx(vars);
+            crate::core::encode::normalize_plan(&ctx, &p)
+        };
+        stmt.normalized_plan = normalized_plan;
+        stmt.plan_digest = Some(plan_digest);
+        vars.stmt_ctx_mut()
+            .set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
+    }
     if vars.stmt_ctx().plan_cache_tracker.use_cache()
         && let (Some(cache), Some(flush_gen)) = (instance_plan_cache(parts), flush_gen)
         && let Some(cached) =

@@ -55,6 +55,10 @@ foldhash = "0.2"
 crossbeam-utils = "0.8"
 # The plan cache metrics (A3 spec §1.1).
 tidb-metrics = { workspace = true }
+# plancodec.NormalizePlanNode / EncodeTaskTypeForNormalize of the plan digest (core/encode.rs).
+tidb-observe = { workspace = true }
+# SHA-256 of the plan digest (Go crypto/sha256 in core/encode.go).
+sha2 = "0.10"
 
 [dev-dependencies]
 # govec replay (tests/govec_planutil.rs).

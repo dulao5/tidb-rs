@@ -1,7 +1,8 @@
 //! Replays the govec `explain` vectors (VS2-07: expression & aggregate EXPLAIN,
 //! `LogicalAggregation.ExplainInfo`, `Explain` plan rendering, `FlattenPhysicalPlan`, and
-//! VS1+VS2 operator `ExplainInfo`/`ExplainNormalizedInfo`/`OperatorInfo`) against Go TiDB
-//! v8.5.8 (tracker `govec/domains/explain.go`).
+//! VS1+VS2 operator `ExplainInfo`/`ExplainNormalizedInfo`/`OperatorInfo`, and the plan and
+//! SQL digests: `NormalizeFlatPlan`, `NormalizePlan`, `NormalizeDigest`, the plan codec)
+//! against Go TiDB v8.5.8 (tracker `govec/domains/explain.go`, `explain_digest.go`).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -30,11 +31,14 @@ use tidb_expression::{Column, Constant, CorrelatedColumn, Expr, ExprRef, ScalarF
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::TableInfo;
+use tidb_observe::plancodec::codec::{encode_task_type_for_normalize, normalize_plan_node};
+use tidb_observe::plancodec::id::{physical_id_to_type_string, type_string_to_physical_id};
 use tidb_parser::ast::Stmt;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::common_plans::{Explain, get_explain_rows_for_plan};
+use tidb_planner::core::encode::{normalize_flat_plan, normalize_plan};
 use tidb_planner::core::explain::table_reader_operator_info;
 use tidb_planner::core::flat_plan::flatten_physical_plan;
 use tidb_planner::core::physical_plans::PhysicalTableReader;
@@ -612,6 +616,115 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
     Value::Object(out_map)
 }
 
+/// The `plan_digest` record: the plan of a SELECT (or of an EXPLAIN of one) as the `plan`
+/// record optimizes it, then `NormalizeFlatPlan(FlattenPhysicalPlan(p, false))` and
+/// `NormalizePlan(p)`.
+fn run_plan_digest(tables: &Arc<Tables>, args: &[Value]) -> Value {
+    collate::set_new_collation_enabled_for_test(true);
+    let sql = args[1].as_str().unwrap();
+    let opts = &args[2];
+
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.enable_paging = true;
+    vars.enable_chunk_rpc = true;
+    vars.current_db = "test".to_owned();
+    if let Some(join) = opts.get("join") {
+        vars.enable_inl_join_inner_multi_pattern = join["inl_multi"].as_bool() == Some(true);
+        vars.enable_index_merge_join = join["index_merge_join"].as_bool() == Some(true);
+    }
+    let prev_ignore = opts["ignore_inlist"]
+        .as_bool()
+        .map(|b| IgnoreInlistPlanDigest.swap(b, Ordering::SeqCst));
+    struct RestoreIgnore(Option<bool>);
+    impl Drop for RestoreIgnore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0 {
+                IgnoreInlistPlanDigest.store(prev, Ordering::SeqCst);
+            }
+        }
+    }
+    let _guard = RestoreIgnore(prev_ignore);
+
+    let out = match parse(sql, &ParseOptions::default()) {
+        Ok(o) => o,
+        Err(e) => return json!({"err": e.to_string(), "code": 1064}),
+    };
+    let mut stmt = out.stmts.into_iter().next().expect("one stmt");
+    if let Stmt::Explain(ex) = &stmt {
+        let fmt_lower = ex.format.to_ascii_lowercase();
+        let sc = vars.stmt_ctx_mut();
+        sc.in_explain_stmt = true;
+        sc.explain_format = ex.format.clone();
+        sc.ignore_explain_id_suffix = fmt_lower == ExplainFormatBrief;
+        sc.in_verbose_explain = fmt_lower == ExplainFormatVerbose;
+    }
+
+    let is = InfoSchemaHandle(Arc::clone(tables) as Arc<dyn InfoSchemaLookup>);
+    let mut node = new_node_w(&mut stmt);
+    let (_, res) = preprocess(
+        &mut vars,
+        &mut node,
+        vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is.clone()),
+            ..Default::default()
+        })],
+    );
+    if let Err(e) = res {
+        return err_out(&e);
+    }
+
+    vars.state.plan_id.0.store(0, Ordering::SeqCst);
+    vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    let wh = Arc::new(new_static_warn_handler(0));
+    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx(0, "OFF", &wh));
+    ctx.has_dirty_content = Some(Arc::new(|_| false));
+    ctx.client = Some(Arc::new(MockClient));
+
+    let phys = match optimize_stmt(&mut ctx, &mut node, tables.as_ref(), None) {
+        Ok((OptimizedPlan::Physical(p), _)) => p,
+        Ok(_) => panic!("expected a physical plan"),
+        Err(e) => return err_out(&e),
+    };
+    let digest_out = |(norm, d): (String, tidb_parser::Digest)| json!({"norm": gs_str(&norm), "digest": d.string()});
+    let flat = flatten_physical_plan(Some(&phys), false);
+    json!({
+        "flat": digest_out(normalize_flat_plan(&ctx, flat.as_ref())),
+        "tree": digest_out(normalize_plan(&ctx, &phys)),
+    })
+}
+
+/// The `sql_digest` record: `parser.NormalizeDigest` and `DigestNormalized` of its result.
+fn run_sql_digest(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let (norm, d) = tidb_parser::normalize_digest(sql);
+    json!({
+        "norm": gs_str(&norm),
+        "digest": d.string(),
+        "bytes": hex(d.bytes()),
+        "dn": tidb_parser::digest_normalized(&norm).string(),
+    })
+}
+
+/// The `plancodec` record: the plan type ID (and back), the task type and the normalized
+/// plan node.
+fn run_plancodec(args: &[Value]) -> Value {
+    let tp = args[0].as_str().unwrap();
+    let is_root = args[1].as_bool().unwrap();
+    let store = tidb_base::kv::StoreType(args[2].as_u64().unwrap() as u8);
+    let depth = args[3].as_i64().unwrap() as isize;
+    let info = args[4].as_str().unwrap();
+    let id = type_string_to_physical_id(tp);
+    let task = encode_task_type_for_normalize(is_root, store);
+    let mut buf = String::new();
+    normalize_plan_node(depth, tp, &task, info, &mut buf);
+    json!({
+        "id": id,
+        "back": physical_id_to_type_string(id),
+        "task": task,
+        "node": gs_str(&buf),
+    })
+}
+
 /// The `ljoin` record: the logical plan of the SELECT as the Go generator's `fbBuild` builds
 /// it (only-full-group-by mode), then `LogicalJoin.ExplainInfo` of every join in pre-order.
 fn run_ljoin(tables: &Arc<Tables>, args: &[Value]) -> Value {
@@ -743,13 +856,16 @@ fn govec_explain() {
             "agg" => run_agg(args),
             "plan" => run_plan(tables.as_ref().expect("tables first"), args),
             "ljoin" => run_ljoin(tables.as_ref().expect("tables first"), args),
+            "plan_digest" => run_plan_digest(tables.as_ref().expect("tables first"), args),
+            "sql_digest" => run_sql_digest(args),
+            "plancodec" => run_plancodec(args),
             other => panic!("unknown op {other}"),
         };
 
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
-            let label = if op == "plan" {
+            let label = if op == "plan" || op == "plan_digest" {
                 args[1].as_str().unwrap_or("")
             } else {
                 ""

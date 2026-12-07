@@ -32,6 +32,7 @@ members = [
   # Test-only: the coprocessor evaluation oracle of crates/expr-pushdown (layers.toml [test_only]).
   "crates/expr-pushdown-oracle",
   "crates/execdetails",
+  "crates/observe",
   "crates/infoschema",
   "crates/statistics",
   "crates/store",
@@ -139,6 +140,7 @@ tidb-kv = { path = "crates/kv" }
 tidb-codec = { path = "crates/codec" }
 tidb-tablecodec = { path = "crates/tablecodec" }
 tidb-execdetails = { path = "crates/execdetails" }
+tidb-observe = { path = "crates/observe" }
 tidb-infoschema = { path = "crates/infoschema" }
 tidb-statistics = { path = "crates/statistics" }
 tidb-sessiontxn = { path = "crates/sessiontxn" }

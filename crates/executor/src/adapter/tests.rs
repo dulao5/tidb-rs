@@ -816,3 +816,55 @@ async fn plan_replayer_capture_stops_only_with_a_task() {
     let err = check_plan_replayer_continues_capture(&mut s).err().unwrap();
     assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D02.1"), "{err}");
 }
+
+/// `Exec` computes the plan digest of the statement context's plan before the executor runs
+/// (Go's `observeStmtBeginForTopSQL` -> `GetPlanDigest`) and keeps it there with the flat
+/// plan; the point get short path of a prepared statement digests the `Execute` plan, whose
+/// inner plan Go flattens at depth 1.
+#[tokio::test]
+async fn plan_digest_is_computed_before_execution() {
+    let counters = Arc::new(Counters::default());
+
+    // Exec: the physical plan, depth 0.
+    let mut s = MockSession::new(42);
+    let plan = mock_plan(1, 1, false, &counters);
+    s.vars
+        .stmt_ctx_mut()
+        .set_plan(Some(Arc::new(Arc::clone(&plan))));
+    let mut stmt = ExecStmt::new("select".to_owned(), Some(plan), None);
+    let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
+    let (normalized, digest) = {
+        let (n, d) = s.vars.stmt_ctx().get_plan_digest();
+        (n.to_owned(), d.cloned().expect("a plan digest"))
+    };
+    assert!(normalized.starts_with("0\t"), "{normalized:?}");
+    assert_eq!(digest, tidb_parser::digest_normalized(&normalized));
+    assert!(s.vars.stmt_ctx().get_flat_plan().is_some());
+    // A second call returns the kept digest.
+    assert_eq!(
+        get_plan_digest(&mut s),
+        (normalized.clone(), digest.clone())
+    );
+    rs.close(&mut stmt, &mut s).await.unwrap();
+
+    // PointGet with the Execute plan in the statement context: the same operator at depth 1.
+    let mut s = MockSession::new(u64::MAX);
+    let plan = mock_plan(1, 1, true, &counters);
+    let execute = Execute {
+        name: "stmt".to_owned(),
+        params: Vec::new(),
+        prep_stmt: Arc::new(parking_lot::Mutex::new(PlanCacheStmt::default())),
+        plan: Some(Arc::clone(&plan)),
+        output_names: Vec::new(),
+    };
+    s.vars.stmt_ctx_mut().set_plan(Some(Arc::new(execute)));
+    let mut stmt = point_stmt(plan);
+    let mut rs = stmt.point_get(&mut s).await.unwrap();
+    let (exec_normalized, exec_digest) = {
+        let (n, d) = s.vars.stmt_ctx().get_plan_digest();
+        (n.to_owned(), d.cloned().expect("a plan digest"))
+    };
+    assert_eq!(exec_normalized, format!("1{}", &normalized[1..]));
+    assert_ne!(exec_digest, digest);
+    rs.close(&mut stmt, &mut s).await.unwrap();
+}

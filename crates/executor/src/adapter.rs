@@ -42,7 +42,12 @@ use crate::exec::ExecCtx;
 use crate::glue::{InfoSchemaRef, Plan, PlanCacheStmtRef, ResultField, SessionContext};
 use crate::internal::exec::executor::{self as exec, Executor};
 use crate::metrics::{self as executor_metrics, METRICS, Observer};
+use tidb_parser::Digest;
 use tidb_planner::core::common_plans::Execute;
+use tidb_planner::core::encode::normalize_flat_plan;
+use tidb_planner::core::flat_plan::{
+    FlatPhysicalPlan, flatten_execute_plan, flatten_physical_plan,
+};
 
 /// recordSet wraps an executor, implements sqlexec.RecordSet interface
 ///
@@ -437,6 +442,10 @@ impl ExecStmt {
     /// PointGet short path for point exec directly from plan, keep only necessary steps
     // go: ExecStmt.PointGet L2 (no tracing region / Top SQL, D14.2; executor type checks through Executor::as_point_get)
     pub async fn point_get(&mut self, sctx: &mut dyn SessionContext) -> Result<RecordSet, Error> {
+        // ctx = a.observeStmtBeginForTopSQL(ctx) (Top SQL, D14.2): only its GetPlanDigest,
+        // which computes the plan digest of the statement context's plan (the Execute plan
+        // on this path) and keeps it there.
+        let _ = get_plan_digest(sctx);
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
@@ -630,7 +639,11 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
-        // The runaway checker is resource control (N10); Top SQL is D14.2.
+        // The runaway checker (resource control, N10) and a.observeStmtBeginForTopSQL (Top
+        // SQL, D14.2) both start with GetPlanDigest, which computes the plan digest once and
+        // keeps it in the statement context; Go always runs the Top SQL one. Only the digest
+        // is made here.
+        let _ = get_plan_digest(sctx);
 
         let mut e = self.build_executor(sctx).await?;
 
@@ -1123,6 +1136,57 @@ impl ExecStmt {
         let _ = sctx;
         // glue: stub, blocked-by:D14.2 (SessionVars.PrevStmt)
     }
+}
+
+/// getFlatPlan: the flattened plan of the statement context's plan, flattened once and kept
+/// in the statement context. The plan is the physical plan (`Arc<Plan>`) or, on the point
+/// get short path of a prepared statement, the `Execute` plan (`Compile` stores it there).
+// go: getFlatPlan L2 (the any-typed plan is a physical plan or an Execute plan, see flatten_execute_plan)
+fn get_flat_plan(stmt_ctx: &mut StatementContext) -> Option<Arc<FlatPhysicalPlan>> {
+    let pp = stmt_ctx.get_plan()?;
+    if let Some(flat) = stmt_ctx.get_flat_plan()
+        && let Ok(f) = flat.downcast::<FlatPhysicalPlan>()
+    {
+        return Some(f);
+    }
+    let flat = match pp.downcast_ref::<Plan>() {
+        Some(p) => flatten_physical_plan(Some(p), false),
+        None => pp
+            .downcast_ref::<Execute>()
+            .map(|execute| flatten_execute_plan(execute.plan.as_ref(), false)),
+    };
+    let flat = Arc::new(flat?);
+    stmt_ctx.set_flat_plan(Some(
+        Arc::clone(&flat) as Arc<dyn std::any::Any + Send + Sync>
+    ));
+    Some(flat)
+}
+
+/// GetPlanDigest will try to get the select plan tree if the plan is select or the select
+/// plan of delete/update/insert statement.
+///
+/// Go's result is never a nil digest here (`NormalizeFlatPlan` returns `NewDigest(nil)` when
+/// there is no plan), so the digest is not optional.
+// go: GetPlanDigest L2 (the session is passed for the planning context of ExplainNormalizedInfo, M-CTX)
+pub fn get_plan_digest(sctx: &mut dyn SessionContext) -> (String, Digest) {
+    {
+        let (normalized, plan_digest) = sctx.get_session_vars().stmt_ctx().get_plan_digest();
+        if !normalized.is_empty()
+            && let Some(plan_digest) = plan_digest
+        {
+            return (normalized.to_owned(), plan_digest.clone());
+        }
+    }
+    let flat = get_flat_plan(sctx.get_session_vars_mut().stmt_ctx_mut());
+    let (normalized, plan_digest) = {
+        let parts = sctx.get_plan_ctx();
+        let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+        normalize_flat_plan(&ctx, flat.as_deref())
+    };
+    sctx.get_session_vars_mut()
+        .stmt_ctx_mut()
+        .set_plan_digest(normalized.clone(), Some(plan_digest.clone()));
+    (normalized, plan_digest)
 }
 
 /// IsFastPlan exports for testing.
