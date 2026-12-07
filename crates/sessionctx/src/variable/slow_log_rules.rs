@@ -215,47 +215,45 @@ pub fn parse_slow_log_field_value(field_name: &str, value: &str) -> Result<Thres
     }
 }
 
-/// The rule fields whose value the new stack does not collect, with the block that will
-/// collect it and what is missing (D14.2 spec §5.4). A rule on one of them would match
-/// against a value Go has and tidb-rs does not (CONSTITUTION art. 5: an unsupported value is
-/// an explicit error), so `SET` rejects it.
-// glue: the uncollected rule fields of the SET check (D14.2 spec §5.4)
-const UNCOLLECTED_RULE_FIELDS: [(&str, &str, &str); 5] = [
-    // glue: blocked-by:D05.3 (SessionVars.DurationParse: the parse time of a statement is not measured, a rule on Parse_time is rejected)
-    (
-        "parse_time",
-        "D05.3",
-        "a slow log rule on Parse_time (the parse time is not measured)",
-    ),
-    // glue: blocked-by:D14.2 (D15.1 statement tracker gap: Mem_max / Disk_max; D07.2 storage client gap: KV_total / PD_total; a rule on these fields is rejected)
-    (
-        "mem_max",
-        "D14.2",
-        "a slow log rule on Mem_max (the statement memory is not tracked)",
-    ),
-    (
-        "disk_max",
-        "D14.2",
-        "a slow log rule on Disk_max (the statement disk use is not tracked)",
-    ),
-    (
-        "kv_total",
-        "D14.2",
-        "a slow log rule on KV_total (the KV wait time is not measured)",
-    ),
-    (
-        "pd_total",
-        "D14.2",
-        "a slow log rule on PD_total (the PD wait time is not measured)",
-    ),
-];
-
-/// Rejects a rule set naming a field of [`UNCOLLECTED_RULE_FIELDS`] with `blocked` (error
+/// Rejects a rule set naming a field the new stack does not collect with `blocked` (error
 /// 1235), the first such field in name order.
 // glue: the SET check of tidb_slow_log_rules (D14.2 spec §5.4)
 pub fn check_slow_log_rule_fields_collected<'a>(
     fields: impl IntoIterator<Item = &'a String>,
 ) -> Result<(), Error> {
+    /// The rule fields whose value the new stack does not collect, with the block that will
+    /// collect it and what is missing (D14.2 spec §5.4). A rule on one of them would match
+    /// against a value Go has and tidb-rs does not (CONSTITUTION art. 5: an unsupported value is
+    /// an explicit error), so `SET` rejects it.
+    const UNCOLLECTED_RULE_FIELDS: [(&str, &str, &str); 5] = [
+        // glue: blocked-by:D05.3 (SessionVars.DurationParse: the parse time of a statement is not measured, a rule on Parse_time is rejected)
+        (
+            "parse_time",
+            "D05.3",
+            "a slow log rule on Parse_time (the parse time is not measured)",
+        ),
+        // glue: blocked-by:D14.2 (D15.1 statement tracker gap: Mem_max / Disk_max; D07.2 storage client gap: KV_total / PD_total; a rule on these fields is rejected)
+        (
+            "mem_max",
+            "D14.2",
+            "a slow log rule on Mem_max (the statement memory is not tracked)",
+        ),
+        (
+            "disk_max",
+            "D14.2",
+            "a slow log rule on Disk_max (the statement disk use is not tracked)",
+        ),
+        (
+            "kv_total",
+            "D14.2",
+            "a slow log rule on KV_total (the KV wait time is not measured)",
+        ),
+        (
+            "pd_total",
+            "D14.2",
+            "a slow log rule on PD_total (the PD wait time is not measured)",
+        ),
+    ];
     let fields: BTreeSet<&str> = fields.into_iter().map(String::as_str).collect();
     for field in fields {
         if let Some((_, block, what)) = UNCOLLECTED_RULE_FIELDS.iter().find(|(f, ..)| *f == field) {
