@@ -1,0 +1,19 @@
+item	block	file	function	go_lines	not_ported
+EA1	D12.12	pkg/executor/builder.go	executorBuilder.buildExplain	15	
+EA1	D12.12	pkg/executor/explain.go	ExplainExec.Open	6	
+EA1	D12.12	pkg/executor/explain.go	ExplainExec.Close	8	
+EA1	D12.12	pkg/executor/explain.go	ExplainExec.Next	23	
+EA1	D12.12	pkg/executor/explain.go	ExplainExec.executeAnalyzeExec	49	
+EA1	D12.12	pkg/executor/explain.go	ExplainExec.generateExplainInfo	11	
+EA1	D12.12	pkg/executor/explain.go	ExplainExec.getAnalyzeExecToExecutedNoDelay	7	EXPLAIN ANALYZE of DML (write path, X): the router does not admit it
+EA1	D12.12	pkg/executor/explain.go	memoryDebugModeHandler.fetchCurrentMemoryUsage	9	memory debug mode: Go runtime heap statistics and GC (boundary stub memory_debug_mode_blocked, spec §1.2)
+EA1	D12.12	pkg/executor/explain.go	memoryDebugModeHandler.genInfo	12	memory debug mode (spec §1.2)
+EA1	D12.12	pkg/executor/explain.go	memoryDebugModeHandler.getTrackerTreeMemUseLogs	13	memory debug mode (spec §1.2)
+EA1	D12.12	pkg/executor/explain.go	updateTriggerIntervalByHeapInUse	8	memory debug mode (spec §1.2)
+EA1	D12.12	pkg/executor/explain.go	memoryDebugModeHandler.run	72	memory debug mode (spec §1.2)
+EA1	D12.12	pkg/executor/explain.go	getHeapProfile	19	memory debug mode (spec §1.2)
+EA1	D10.1	pkg/planner/core/common_plans.go	Explain.RenderResult	91	
+EA1	D10.1	pkg/planner/core/common_plans.go	Explain.prepareOperatorInfo	31	
+EA1	D10.1	pkg/planner/core/common_plans.go	Explain.prepareOperatorInfoForJSONFormat	20	
+EA1	D10.1	pkg/planner/core/common_plans.go	getRuntimeInfoStr	30	
+EA1	D10.1	pkg/planner/core/common_plans.go	getRuntimeInfo	22	

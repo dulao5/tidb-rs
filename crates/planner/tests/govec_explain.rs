@@ -545,7 +545,18 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
     };
     assert_eq!(phys.kind(), PhysicalKind::Explain);
     let ex_plan = phys.as_any().downcast_ref::<Explain>().unwrap();
-    let rows = match ex_plan.render_result(&ctx) {
+    let rendered = match args.get(3) {
+        // "analyze": the runtime stats of the record, read after rendering the static
+        // columns, as the EXPLAIN executor does once the target plan ran.
+        Some(stats) => {
+            let sc = analyze_stmt_ctx(ex_plan, stats);
+            ex_plan
+                .render_result_deferred(&ctx)
+                .and_then(|r| r.finish(&sc, ex_plan.runtime_stats_coll.as_ref()))
+        }
+        None => ex_plan.render_result(&ctx),
+    };
+    let rows = match rendered {
         Ok(r) => r,
         Err(e) => return err_out(&e),
     };
@@ -794,6 +805,107 @@ fn run_stmt_summary(op: &str, args: &[Value]) -> Value {
     }
 }
 
+/// A statement context holding a runtime stats collection and memory / disk trackers with
+/// the stats of an `analyze` record (Go `exApplyStats`): each entry is for the operator at
+/// position `pos` of the flattened target plan.
+fn analyze_stmt_ctx(
+    ex_plan: &Explain,
+    stats: &Value,
+) -> tidb_sessionctx::stmtctx::StatementContext {
+    use tidb_base::kv::TiKV;
+    use tidb_execdetails::clientgo::{RUDetails, ScanDetail, TimeDetail};
+    use tidb_execdetails::execdetails::{
+        ConcurrencyInfo, RURuntimeStats, RuntimeStatsColl, RuntimeStatsWithConcurrencyInfo,
+    };
+    use tidb_memory::tracker::{LabelForSQLText, new_tracker};
+
+    let i = |v: &Value| v.as_i64().unwrap();
+    let coll = RuntimeStatsColl::new(None);
+    let mem = new_tracker(LabelForSQLText, -1);
+    let disk = new_tracker(LabelForSQLText, -1);
+    let flat = ex_plan
+        .target_plan
+        .as_ref()
+        .and_then(|t| flatten_physical_plan(Some(t), true));
+    if let Some(flat) = flat {
+        for st in stats.as_array().unwrap() {
+            let pos = st["pos"].as_u64().unwrap() as usize;
+            let Some(fop) = flat.main.0.get(pos) else {
+                continue;
+            };
+            let id = i64::from(fop.origin.id());
+            if let Some(b) = st["basic"].as_array() {
+                let basic = coll.get_basic_runtime_stats(id);
+                for _ in 0..i(&b[2]) {
+                    basic.record(i(&b[0]), i(&b[1]));
+                }
+            }
+            if let Some(cop) = st.get("cop") {
+                let scan = cop["scan"].as_array().map(|sc| ScanDetail {
+                    total_keys: i(&sc[0]),
+                    processed_keys: i(&sc[1]),
+                    processed_keys_size: i(&sc[2]),
+                    rocksdb_key_skipped_count: i(&sc[3]) as u64,
+                    rocksdb_block_cache_hit_count: i(&sc[4]) as u64,
+                    rocksdb_block_read_count: i(&sc[5]) as u64,
+                    rocksdb_block_read_byte: i(&sc[6]) as u64,
+                    get_snapshot_duration: i(&sc[7]),
+                    ..Default::default()
+                });
+                let time = cop["time"]
+                    .as_array()
+                    .map(|t| TimeDetail {
+                        process_time: i(&t[0]),
+                        wait_time: i(&t[1]),
+                        kv_read_wall_time: i(&t[2]),
+                        total_rpc_wall_time: i(&t[3]),
+                        ..Default::default()
+                    })
+                    .unwrap_or_default();
+                for task in cop["tasks"].as_array().unwrap() {
+                    let mut summary = tipb::ExecutorExecutionSummary::default();
+                    summary.set_time_processed_ns(i(&task[0]) as u64);
+                    summary.set_num_produced_rows(i(&task[1]) as u64);
+                    summary.set_num_iterations(i(&task[2]) as u64);
+                    coll.record_cop_stats(id, TiKV, scan.as_ref(), time, Some(&summary));
+                }
+            }
+            if let Some(conc) = st.get("conc") {
+                let rs = RuntimeStatsWithConcurrencyInfo::default();
+                rs.set_concurrency_info(&[ConcurrencyInfo::new(
+                    conc["name"].as_str().unwrap(),
+                    i(&conc["num"]),
+                )]);
+                coll.register_stats(id, Box::new(rs));
+            }
+            if let Some(ru) = st["ru"].as_array() {
+                coll.register_stats(
+                    id,
+                    Box::new(RURuntimeStats {
+                        ru_details: Some(RUDetails::new_with(
+                            ru[0].as_f64().unwrap(),
+                            ru[1].as_f64().unwrap(),
+                            0,
+                        )),
+                    }),
+                );
+            }
+            for (key, root) in [("mem", &mem), ("disk", &disk)] {
+                if let Some(bytes) = st[key].as_i64() {
+                    let t = new_tracker(id as isize, -1);
+                    t.attach_to(root).unwrap();
+                    t.consume(bytes).unwrap();
+                }
+            }
+        }
+    }
+    let mut sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+    sc.runtime_stats_coll = Some(coll);
+    sc.mem_tracker = Some(mem);
+    sc.disk_tracker = Some(disk);
+    sc
+}
+
 /// The `ljoin` record: the logical plan of the SELECT as the Go generator's `fbBuild` builds
 /// it (only-full-group-by mode), then `LogicalJoin.ExplainInfo` of every join in pre-order.
 fn run_ljoin(tables: &Arc<Tables>, args: &[Value]) -> Value {
@@ -923,7 +1035,7 @@ fn govec_explain() {
         let got = match op {
             "expr" => run_expr(args),
             "agg" => run_agg(args),
-            "plan" => run_plan(tables.as_ref().expect("tables first"), args),
+            "plan" | "analyze" => run_plan(tables.as_ref().expect("tables first"), args),
             "ljoin" => run_ljoin(tables.as_ref().expect("tables first"), args),
             "plan_digest" => run_plan_digest(tables.as_ref().expect("tables first"), args, false),
             "plan_digest_execute" => {
@@ -943,7 +1055,7 @@ fn govec_explain() {
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
-            let label = if op == "plan" || op == "plan_digest" || op == "plan_digest_execute" {
+            let label = if op == "plan" || op == "plan_digest" || op == "plan_digest_execute" || op == "analyze" {
                 args[1].as_str().unwrap_or("")
             } else {
                 ""

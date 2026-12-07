@@ -2376,10 +2376,6 @@ fn explain_non_analyze_end_to_end() {
     .unwrap_err();
     assert_eq!(err.code(), 1791, "{err}");
 
-    // 7. EXPLAIN ANALYZE remains blocked (D12.12).
-    let err = run_text(&mut s, "EXPLAIN ANALYZE SELECT c FROM sbtest1 WHERE id = 1").unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
-
     // 8. When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
     // cluster), EXPLAIN in row/brief/verbose still bypasses the non-prepared plan cache
     // (Go pkg/planner/optimize.go:72-84), while non-fast-plan EXPLAIN FORMAT = 'plan_cache'
@@ -2403,6 +2399,270 @@ fn explain_non_analyze_end_to_end() {
     .unwrap_err();
     assert_eq!(blocked_by(&err), Some("D13.1"), "{err}");
     s.vars_mut().enable_non_prepared_plan_cache = false;
+}
+
+/// Whether `s` is a duration as Go's `execdetails.FormatDuration` prints one (`1.5ms`, `0s`).
+fn is_formatted_duration(s: &str) -> bool {
+    ["ns", "µs", "ms", "s"].iter().any(|unit| {
+        s.strip_suffix(unit)
+            .is_some_and(|n| !n.is_empty() && n.parse::<f64>().is_ok())
+    })
+}
+
+/// Checks a root operator's `execution info` of the form `time:<d>, loops:<n>[, rest]`:
+/// the time is a formatted duration (its value changes per run), the rest is compared.
+fn assert_basic_exec_info(info: &str, loops: u32, rest: &str) {
+    let (time, tail) = info
+        .strip_prefix("time:")
+        .and_then(|t| t.split_once(", "))
+        .unwrap_or_else(|| panic!("no time: {info}"));
+    assert!(is_formatted_duration(time), "{info}");
+    let want = if rest.is_empty() {
+        format!("loops:{loops}")
+    } else {
+        format!("loops:{loops}, {rest}")
+    };
+    assert_eq!(tail, want, "{info}");
+}
+
+/// EXPLAIN ANALYZE (D12.12, the statement and its output) through the session: the result
+/// columns, the static columns, and the runtime columns read after the target plan ran. The
+/// root operator's row ends with `RU:0.00` (resource control is not ported; temporary ruling
+/// in docs/testing/rulings.toml). The mock store returns no execution details, so the cop
+/// operators have no runtime stats here (`actRows` 0, empty `execution info`, as Go prints an
+/// operator without stats); the cop stats are compared with Go on a cluster.
+#[test]
+fn explain_analyze_end_to_end() {
+    use tidb_base::blocked::blocked_by;
+    use tidb_base::mysql::{MaxBlobWidth, TypeString, UnsignedFlag};
+
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_session();
+    let explain_col = |name: &str| Col {
+        name: name.to_owned(),
+        org_name: String::new(),
+        table: String::new(),
+        org_table: String::new(),
+        schema: "INFORMATION_SCHEMA".to_owned(),
+        tp: TypeString,
+        flen: MaxBlobWidth,
+        decimal: 0,
+        flag: UnsignedFlag as u32,
+        charset: "utf8mb4".to_owned(),
+    };
+    let cols_of = |names: &[&str]| names.iter().map(|n| explain_col(n)).collect::<Vec<_>>();
+    let analyze_cols = cols_of(&[
+        "id",
+        "estRows",
+        "actRows",
+        "task",
+        "access object",
+        "execution info",
+        "operator info",
+        "memory",
+        "disk",
+    ]);
+
+    // 1. Point get, default and brief formats.
+    for (sql, id) in [
+        (
+            "EXPLAIN ANALYZE SELECT c FROM sbtest1 WHERE id = 1",
+            "Point_Get_1",
+        ),
+        (
+            "EXPLAIN ANALYZE FORMAT = 'brief' SELECT c FROM sbtest1 WHERE id = 1",
+            "Point_Get",
+        ),
+    ] {
+        let (cols, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(cols, analyze_cols, "{sql}");
+        assert_eq!(rows.len(), 1, "{sql}");
+        let r = &rows[0];
+        assert_eq!(
+            [&r[..5], &r[6..]].concat(),
+            [
+                id,
+                "1.00",
+                "1",
+                "root",
+                "table:sbtest1",
+                "handle:1",
+                "N/A",
+                "N/A"
+            ],
+            "{sql}"
+        );
+        assert_basic_exec_info(&r[5], 2, "RU:0.00");
+    }
+
+    // 2. Verbose: estCost, a reader over a cop selection.
+    let sql = "EXPLAIN ANALYZE FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE k BETWEEN 10 AND 50";
+    let (cols, rows) = run_text(&mut s, sql).unwrap();
+    assert_eq!(
+        cols,
+        cols_of(&[
+            "id",
+            "estRows",
+            "estCost",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk",
+        ])
+    );
+    let (_, plain) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE k BETWEEN 10 AND 50",
+    )
+    .unwrap();
+    assert_eq!(rows.len(), plain.len());
+    for (r, p) in rows.iter().zip(&plain) {
+        // The static columns are those of EXPLAIN.
+        assert_eq!([&r[..3], &r[4..6], &r[7..8]].concat(), p[..], "{rows:?}");
+    }
+    assert_eq!(rows[0][3], "5");
+    assert_basic_exec_info(&rows[0][6], 2, "RU:0.00");
+    assert_ne!(
+        rows[0][8], "N/A",
+        "the reader's memory tracker: {:?}",
+        rows[0]
+    );
+    assert_eq!(rows[0][9], "N/A");
+    for r in &rows[1..] {
+        assert_eq!(
+            [&r[3][..], &r[6], &r[8], &r[9]],
+            ["0", "", "N/A", "N/A"],
+            "{r:?}"
+        );
+    }
+
+    // 3. A root aggregation registering its own stats, and a projection's concurrency.
+    let sql =
+        "EXPLAIN ANALYZE SELECT k, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY k";
+    let (_, rows) = run_text(&mut s, sql).unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "Projection_5",
+            "└─HashAgg_8",
+            "  └─TableReader_15",
+            "    └─TableRangeScan_14"
+        ]
+    );
+    let act_rows: Vec<&str> = rows.iter().map(|r| r[2].as_str()).collect();
+    assert_eq!(act_rows, ["10", "10", "10", "0"]);
+    let proj = &rows[0][5];
+    assert!(
+        proj.starts_with("time:") && proj.ends_with(", RU:0.00, Concurrency:OFF"),
+        "{proj}"
+    );
+    assert!(
+        rows[1][5].contains(", partial_worker:{wall_time:"),
+        "{:?}",
+        rows[1]
+    );
+    assert!(
+        rows[1][5].contains("}, final_worker:{wall_time:"),
+        "{:?}",
+        rows[1]
+    );
+    assert_eq!(rows[1][8], "0 Bytes", "the aggregation's disk tracker");
+
+    // 4. tidb_json: the runtime fields of each node.
+    let sql = "EXPLAIN ANALYZE FORMAT = 'tidb_json' SELECT c FROM sbtest1 WHERE id IN (1, 2)";
+    let (cols, rows) = run_text(&mut s, sql).unwrap();
+    assert_eq!(cols, cols_of(&["TiDB_JSON"]));
+    let json = &rows[0][0];
+    let info_at = json.find("\"executeInfo\": \"").expect(json) + 16;
+    let info_end = info_at + json[info_at..].find('"').unwrap();
+    assert_basic_exec_info(&json[info_at..info_end], 2, "RU:0.00");
+    let want = format!(
+        "[\n    {{\n        \"id\": \"Batch_Point_Get_1\",\n        \"estRows\": \"2.00\",\n        \"actRows\": \"2\",\n        \"taskType\": \"root\",\n        \"accessObject\": \"table:sbtest1\",\n        \"executeInfo\": \"{}\",\n        \"operatorInfo\": \"handle:[1 2], keep order:false, desc:false\",\n        \"memoryInfo\": \"N/A\",\n        \"diskInfo\": \"N/A\"\n    }}\n]\n",
+        &json[info_at..info_end]
+    );
+    assert_eq!(json, &want);
+
+    // 5. Boundary stubs: the memory debug mode, true_card_cost. The session runs the next
+    // statement normally.
+    s.vars_mut().memory_debug_mode_min_heap_in_use = 1 << 30;
+    s.vars_mut().memory_debug_mode_alarm_ratio = 1;
+    let err = run_text(&mut s, "EXPLAIN ANALYZE SELECT c FROM sbtest1 WHERE id = 1").unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
+    s.vars_mut().memory_debug_mode_min_heap_in_use = 0;
+    s.vars_mut().memory_debug_mode_alarm_ratio = 0;
+    let err = run_text(
+        &mut s,
+        "EXPLAIN ANALYZE FORMAT = 'true_card_cost' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5",
+    )
+    .unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D10.5"), "{err}");
+    let (_, rows) = run_text(&mut s, "SELECT c FROM sbtest1 WHERE id = 3").unwrap();
+    assert_eq!(rows, texts(&[&["c3"]]));
+}
+
+/// The plan id at the end of an EXPLAIN row's `id` (`└─TableReader_7` → 7).
+fn explain_row_plan_id(row: &[String]) -> i64 {
+    row[0]
+        .rsplit('_')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no plan id in {row:?}"))
+}
+
+/// EXPLAIN ANALYZE (D12.12, the statement and its output) spec §8 item 1: the runtime stats
+/// collection the executors record into is the one in the session's statement context, which
+/// EXPLAIN ANALYZE renders from. Two record paths are checked: the basic stats an executor
+/// takes when it is built (`newExecutorStats`, the reader's and the aggregation's rows), and
+/// the stats an executor registers through the statement context it runs with (`ExecCtx.stmt`:
+/// the hash aggregation's `HashAggRuntimeStats`, registered in `Close`). (The mock store returns
+/// no execution details, so the coprocessor client's cop stats are checked against a cluster.) The statement runs twice, so the
+/// second run uses the collection `ResetContextOfStmt` recycles (#685): its numbers are the
+/// second run's only.
+#[test]
+fn executors_record_into_the_statement_contexts_runtime_stats_coll() {
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_session();
+    let sql = "SELECT k, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY k";
+    let (_, plan) = run_text(&mut s, &format!("EXPLAIN {sql}")).unwrap();
+    let ids: Vec<(String, i64)> = plan
+        .iter()
+        .map(|r| (r[0].clone(), explain_row_plan_id(r)))
+        .collect();
+    let id_of = |name: &str| {
+        ids.iter()
+            .find(|(n, _)| {
+                n.trim_start_matches(['└', '─', ' ', '│', '├'])
+                    .starts_with(name)
+            })
+            .unwrap_or_else(|| panic!("no {name} in {ids:?}"))
+            .1
+    };
+    let agg = id_of("HashAgg");
+    let reader = id_of("TableReader");
+    for run in 0..2 {
+        let (_, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(rows.len(), 10, "run {run}");
+        let coll =
+            s.vars().stmt_ctx().runtime_stats_coll.clone().expect(
+                "tidb_enable_collect_execution_info is ON: every statement has a collection",
+            );
+        // newExecutorStats: the reader's basic stats, taken at build time.
+        assert!(coll.exists_root_stats(reader), "run {run}: {ids:?}");
+        assert_eq!(coll.get_plan_act_rows(agg), 10, "run {run}");
+        assert_eq!(coll.get_plan_act_rows(reader), 10, "run {run}");
+        // HashAggExec.Close registers through ExecCtx.stmt.
+        let agg_info = coll.get_root_stats(agg).string();
+        assert!(
+            agg_info.starts_with("time:") && agg_info.contains("partial_worker:"),
+            "run {run}: {agg_info}"
+        );
+    }
 }
 
 /// `LIKE` and `IN` (the LIKE function class, D08.6, and the IN function class, D08.9) run on

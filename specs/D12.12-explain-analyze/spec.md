@@ -234,6 +234,13 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 7. **govec 领域**：渲染放在 tracker 现有的 `explain` 领域（新记录 `analyze`）；client-go 统计类型放在 `execdetails` 领域。
 8. **tracker 归属**：`getRuntimeInfo`、`getRuntimeInfoStr`、`RenderResult`、`prepareOperatorInfo(ForJSONFormat)` 仍属 D10.1（`func_blocks.tsv`），由 EA1 一起做；`explain.go` 与 `buildExplain` 属 D12.12；client-go 的统计类型按 `// go-dep:` 依赖移植（D14.0 的做法）。
 9. **client-rust fork**：只在已有的 fork 中改，不引入新依赖仓库或第三方 crate（若设计时发现需要新 crate，再按第九条 1(d) 问负责人）。
+10. **EA1 实现中的取舍**（2026-12-07，实现时定）：
+    - 渲染分两步：`Explain::render_result_deferred`（Go `RenderResult` 的主体，静态列，记下每行 / 每个 JSON 节点的 plan id）与 `ExplainRendered::finish`（`getRuntimeInfoStr` 的调用，读执行器所用的语句上下文 `ExecCtx.stmt`）；`render_result` 是两步连在一起（govec、`EXPLAIN FOR CONNECTION`）。`getRuntimeInfoStr` / `getRuntimeInfo` 的参数是语句上下文与 plan id（Go 只用这两样）。
+    - Go 的 `RenderResult` 错误在执行之后才返回；渲染产生的边界桩（`blocked`）改在构建执行器时返回，执行器还没打开，语句仍可回退（执行器打开后再遇到 `blocked` 是错误）。非桩的渲染错误照 Go 在第一次 `Next` 返回。
+    - 内存调试模式在构建时返回 `blocked`（`build_explain`；渲染中同样检查，供一次渲染的路径用），不进入 `executeAnalyzeExec`。
+    - `executeAnalyzeExec` 的 `defer Close` 写成函数最后一步（所有路径都经过，中间没有提前返回）：异步的 `Close` 不能放在 drop guard 里。单测覆盖 `Next` 出错、`Close` 出错、两者都出错（`a, b`）与正常结束。
+    - 集合为 nil 时在建 `ExplainExec` 的基础执行器之前新建（基础执行器的统计持有语句上下文的句柄，之后语句上下文就不能原地写了）；Go 先建基础执行器，但 EXPLAIN 的 id 为 0，不取统计，结果相同。
+    - §8 第 1 条的测试：`crates/session/src/tests/sbtest_results.rs::executors_record_into_the_statement_contexts_runtime_stats_coll`（构建时取的基本统计与通过 `ExecCtx.stmt` 注册的 HashAgg 统计都在会话语句上下文的集合中，第二次运行复用集合后仍成立）。mock store 不返回执行明细，cop 统计的归属在集群上对照。
 
 ---
 

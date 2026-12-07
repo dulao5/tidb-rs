@@ -42,6 +42,8 @@ pub mod exec;
 #[cfg(test)]
 mod executor_required_rows_test;
 pub mod explain;
+#[cfg(test)]
+mod explain_tests;
 pub(crate) mod final_detach;
 pub mod glue;
 #[cfg(test)]

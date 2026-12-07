@@ -857,3 +857,47 @@ evidence = "In Go TiDB v8.5.8, baseDateArithmetical.vecGetIntervalFromString (pk
 rationale = "Copying Go would show unrelated (possibly another statement's) data in a warning; tidb-rs has no column buffer pool (M-POOL). Extends R7 from the DOUBLE text to the DECIMAL text of the date arithmetic functions, so it waits for the owner's approval."
 approver = "pending-owner"
 reopen = "Upstream copies the string before keeping it in the error, or tidb-rs introduces column reuse; merge into R7 if the owner widens R7 instead."
+
+# ---- EXPLAIN ANALYZE before resource control and the KV client statistics (D12.12 spec §9.1) ----
+
+[[ruling]]
+id = "R58"
+name = "explain-analyze-ru-zero"
+class = "divergence"
+plane = "explain"
+layer = "none"
+test = "crates/executor/src/explain_tests.rs::next_runs_the_target_and_closes_it_after_registering_ru"
+source = "specs/D12.12-explain-analyze/spec.md §9.1 decision 1 (option A) and §6 item 1; owner decision 2026-12-07 (Raft card 070df9ef); #561"
+evidence = "In Go TiDB v8.5.8, ExplainExec.executeAnalyzeExec (pkg/executor/explain.go:134-142) registers RURuntimeStats with the statement's RUDetails on the target plan, so the root operator's execution info always carries RU:x.xx right after time / loops (execdetails.go:2087-2095); client-go's resource control interceptor adds each request's RU. With tidb_enable_resource_control = OFF Go prints RU:0.00 (observed on v8.5.8 by Lucky, 2026-12-07). tidb-rs has no resource control (N10) and prints RU:0.00 in the same place; with resource control ON Go prints the consumed RU (e.g. RU:0.50 for a one-region TableReader on the shared playground, specs/D12.12-explain-analyze/go-output/)."
+rationale = "No request of tidb-rs goes through resource control, so the RU it charges is 0; the output keeps Go's structure (the comparison needs no special case). Temporary until resource control is ported."
+approver = "zhigang-du"
+approved = "2026-12-07"
+reopen = "Resource control (N10) is ported and the RU details are filled per request (remove this ruling), or the owner revisits decision 1."
+
+[[ruling]]
+id = "R59"
+name = "explain-analyze-no-cop-rpc-info"
+class = "divergence"
+plane = "explain"
+layer = "none"
+test = "crates/store/src/distsql/tests.rs::test_select_result_runtime_stats"
+source = "specs/D12.12-explain-analyze/spec.md §9.1 decision 2 (option A), §6 item 2, §4.2 (EA2); owner decision 2026-12-07 (Raft card 070df9ef); D07.2 spec §6.3 item 4; #561"
+evidence = "In Go TiDB v8.5.8 the execution info of every TableReader / IndexReader / IndexLookUp that sent coprocessor requests ends with rpc_info:{Cop:{num_rpc:N, total_time:D}} and, when they occurred, rpc_errors:{...} and backoff{...} (selectResultRuntimeStats.String, pkg/distsql/select_result.go:1119-1137; collectKVClientRuntimeStats, pkg/store/copr/coprocessor.go:2001-2022; client-go region_request.go:129-302). client-rust does not report the RPCs of a request or the backoff per type, so tidb-rs prints the cop_task block without these fields (e.g. Go 'cop_task: {num: 1, ...}, rpc_info:{Cop:{num_rpc:1, total_time:235.9µs}}' in specs/D12.12-explain-analyze/go-output/table_reader_one_task.default.json, tidb-rs the same without ', rpc_info:{...}')."
+rationale = "The other execution info (operator times, rows, loops, cop tasks, TiKV scan and time details, operator statistics, memory) is useful already; the missing fields need a client-rust fork change (EA2) that does not block the rest."
+approver = "zhigang-du"
+approved = "2026-12-07"
+reopen = "EA2 (the coprocessor RPC and backoff statistics) merges: remove this ruling in that PR."
+
+[[ruling]]
+id = "R60"
+name = "explain-analyze-no-point-get-snapshot-stats"
+class = "divergence"
+plane = "explain"
+layer = "none"
+test = "crates/session/src/tests/sbtest_results.rs::explain_analyze_end_to_end"
+source = "specs/D12.12-explain-analyze/spec.md §9.1 decision 2 (option A), §6 item 3, §4.3 (EA3); owner decision 2026-12-07 (Raft card 070df9ef); #561"
+evidence = "In Go TiDB v8.5.8 the Point_Get / Batch_Point_Get row's execution info continues after time / loops / RU with the client-go snapshot statistics: Get:{num_rpc, total_time} or BatchGet:{...}, <type>_backoff:{...}, time_detail, resolve_lock_time and scan_detail (runtimeStatsWithSnapshot, pkg/executor/point_get.go:820-860; client-go txnsnapshot.SnapshotRuntimeStats.String, snapshot.go:1334-1368), e.g. 'time:169.7µs, loops:2, RU:0.48, Get:{num_rpc:1, total_time:162.5µs}, time_detail: {...}, scan_detail: {...}' (specs/D12.12-explain-analyze/go-output/point_get.default.json). client-rust's snapshot get / batch_get do not return the execution details, RPCs or backoff, so tidb-rs prints 'time:..., loops:2, RU:0.00' only."
+rationale = "Same as R59: the snapshot statistics need a client-rust fork change (EA3); the rest of EXPLAIN ANALYZE is useful without them."
+approver = "zhigang-du"
+approved = "2026-12-07"
+reopen = "EA3 (the point get snapshot statistics) merges: remove this ruling in that PR."

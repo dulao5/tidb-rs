@@ -62,3 +62,11 @@ columns, partitioned tables, index paths, BatchPointGet) and pins the count per 
 | source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/stmt-summary`), 1949 records: 907 of issue 854 (609 before, plus 114 `plan_digest`, 110 `sql_digest`, 73 `plancodec`, 1 `tables`), 14 `plan_digest_execute`, and 1028 `stmtsummary_*` (the pure functions of `pkg/util/stmtsummary/statement_summary.go`: 270 `format_sql`, 251 `format_backoff_types`, 221 `avg_int`, 221 `avg_float`, 5 `convert_empty_to_nil`, 60 `digest_key`); the earlier records are unchanged |
 | `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `bcd3fc00a398bacd477d4e85866daae060272ad940173d606636c197f900ac0b` |
 | `amd64/explain.jsonl.gz` | **still the 907-record file of issue 854** (tracker CI artifact): the new amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the Execute and statements summary records. |
+
+## Domain "explain": EXPLAIN ANALYZE records (D12.12, the statement and its output)
+
+| | |
+|---|---|
+| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `maya/explain-analyze`, rebased on tracker#204), 969 records (the 907 above unchanged, plus 62 `analyze`) |
+| `arm64/explain.jsonl.gz` | generated locally (darwin/arm64; the header's `goos` is not compared), sha256 `df2abcd57bdb91e5eb8f1fc04b05678699e59e0eeae396edb3ddeff030aea098` |
+| `amd64/explain.jsonl.gz` | **not updated**: the amd64 file must come from the tracker CI artifact (never relabel arm64). Until then the amd64 replay does not see the digest or analyze records. |
