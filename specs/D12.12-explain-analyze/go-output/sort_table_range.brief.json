@@ -1,0 +1,245 @@
+{
+ "sql": "select c from explain_analyze.sbtest1 where id between 1 and 100 order by c",
+ "format": "brief",
+ "columns": [
+  {
+   "name": "id",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "estRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "actRows",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "task",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "access object",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "execution info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "operator info",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "memory",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  },
+  {
+   "name": "disk",
+   "org_name": "",
+   "table": "",
+   "org_table": "",
+   "type_code": 254,
+   "length": 67108864,
+   "charsetnr": 46,
+   "flags": 32,
+   "scale": 0
+  }
+ ],
+ "runs": [
+  [
+   [
+    "Sort",
+    "97.53",
+    "100",
+    "root",
+    "",
+    "time:401.3µs, loops:2, RU:0.75",
+    "explain_analyze.sbtest1.c",
+    "14.8 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "97.53",
+    "100",
+    "root",
+    "",
+    "time:346.5µs, loops:2, cop_task: {num: 1, max: 330µs, proc_keys: 100, tot_proc: 81.5µs, tot_wait: 26.8µs, copr_cache_hit_ratio: 0.00, build_task_duration: 1.46µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:326.4µs}}",
+    "data:Projection",
+    "12.1 KB",
+    "N/A"
+   ],
+   [
+    "  └─Projection",
+    "97.53",
+    "100",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 100, total_process_keys_size: 16426, total_keys: 101, get_snapshot_time: 12.7µs, rocksdb: {delete_skipped_count: 100, key_skipped_count: 200, block: {cache_hit_count: 5}}}, time_detail: {total_process_time: 81.5µs, total_wait_time: 26.8µs, tikv_wall_time: 179.3µs}",
+    "explain_analyze.sbtest1.c",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "97.53",
+    "100",
+    "cop[tikv]",
+    "table:sbtest1",
+    "tikv_task:{time:0s, loops:3}",
+    "range:[1,100], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Sort",
+    "97.53",
+    "100",
+    "root",
+    "",
+    "time:451.7µs, loops:2, RU:0.76",
+    "explain_analyze.sbtest1.c",
+    "14.8 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "97.53",
+    "100",
+    "root",
+    "",
+    "time:415.8µs, loops:2, cop_task: {num: 1, max: 387.4µs, proc_keys: 100, tot_proc: 94.1µs, tot_wait: 34.5µs, copr_cache_hit_ratio: 0.00, build_task_duration: 958ns, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:381.6µs}}",
+    "data:Projection",
+    "12.1 KB",
+    "N/A"
+   ],
+   [
+    "  └─Projection",
+    "97.53",
+    "100",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 100, total_process_keys_size: 16426, total_keys: 101, get_snapshot_time: 19.8µs, rocksdb: {delete_skipped_count: 100, key_skipped_count: 200, block: {cache_hit_count: 5}}}, time_detail: {total_process_time: 94.1µs, total_wait_time: 34.5µs, tikv_wall_time: 178.5µs}",
+    "explain_analyze.sbtest1.c",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "97.53",
+    "100",
+    "cop[tikv]",
+    "table:sbtest1",
+    "tikv_task:{time:0s, loops:3}",
+    "range:[1,100], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ],
+  [
+   [
+    "Sort",
+    "97.53",
+    "100",
+    "root",
+    "",
+    "time:490.8µs, loops:2, RU:0.75",
+    "explain_analyze.sbtest1.c",
+    "14.8 KB",
+    "0 Bytes"
+   ],
+   [
+    "└─TableReader",
+    "97.53",
+    "100",
+    "root",
+    "",
+    "time:442.5µs, loops:2, cop_task: {num: 1, max: 418.2µs, proc_keys: 100, tot_proc: 76.7µs, tot_wait: 27.8µs, copr_cache_hit_ratio: 0.00, build_task_duration: 1.92µs, max_distsql_concurrency: 1}, rpc_info:{Cop:{num_rpc:1, total_time:413.4µs}}",
+    "data:Projection",
+    "12.1 KB",
+    "N/A"
+   ],
+   [
+    "  └─Projection",
+    "97.53",
+    "100",
+    "cop[tikv]",
+    "",
+    "tikv_task:{time:0s, loops:3}, scan_detail: {total_process_keys: 100, total_process_keys_size: 16426, total_keys: 101, get_snapshot_time: 13.8µs, rocksdb: {delete_skipped_count: 100, key_skipped_count: 200, block: {cache_hit_count: 5}}}, time_detail: {total_process_time: 76.7µs, total_wait_time: 27.8µs, tikv_wall_time: 164.3µs}",
+    "explain_analyze.sbtest1.c",
+    "N/A",
+    "N/A"
+   ],
+   [
+    "    └─TableRangeScan",
+    "97.53",
+    "100",
+    "cop[tikv]",
+    "table:sbtest1",
+    "tikv_task:{time:0s, loops:3}",
+    "range:[1,100], keep order:false",
+    "N/A",
+    "N/A"
+   ]
+  ]
+ ]
+}
