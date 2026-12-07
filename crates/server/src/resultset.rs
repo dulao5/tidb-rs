@@ -79,9 +79,11 @@ impl ResultSet {
     }
 
     /// `OnFetchReturned` implements `FetchNotifier::on_fetch_returned`.
-    // go: tidbResultSet.OnFetchReturned L2 (ExecStmtResult does not implement FetchNotifier until D12.12)
-    pub fn on_fetch_returned(&mut self) {
-        // When D12.12 adds FetchNotifier to detached ExecStmtResult, forward here.
+    // go: tidbResultSet.OnFetchReturned L2 (the session is passed in: the record set's slow log needs it)
+    pub fn on_fetch_returned(&mut self, se: &mut Session) {
+        if let Some(rs) = self.record_set.as_ref() {
+            rs.on_fetch_returned(se);
+        }
     }
 
     /// Columns gets result columns.

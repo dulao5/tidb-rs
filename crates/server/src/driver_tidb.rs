@@ -2163,8 +2163,11 @@ impl driver::ResultSet for crate::resultset::ResultSet {
     }
 
     // glue: driver::ResultSet bridge for crate::resultset::ResultSet::on_fetch_returned
-    fn on_fetch_returned(&mut self) {
-        crate::resultset::ResultSet::on_fetch_returned(self);
+    fn on_fetch_returned(&mut self, ctx: &mut dyn QueryCtx) {
+        // Go's OnFetchReturned has no error: a context without a session has no slow log.
+        if let Some(se) = ctx.as_tidb_session_mut() {
+            crate::resultset::ResultSet::on_fetch_returned(self, se);
+        }
     }
 }
 

@@ -1002,8 +1002,8 @@ impl ServerResultSet for StreamingNewStackResultSet {
         ServerResultSet::field_types(&mut self.inner, ctx)
     }
 
-    fn on_fetch_returned(&mut self) {
-        ServerResultSet::on_fetch_returned(&mut self.inner);
+    fn on_fetch_returned(&mut self, ctx: &mut dyn QueryCtx) {
+        ServerResultSet::on_fetch_returned(&mut self.inner, ctx);
     }
 }
 

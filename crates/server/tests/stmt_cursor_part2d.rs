@@ -1499,7 +1499,7 @@ impl ResultSet for CursorTestRs {
         Ok(self.fts.clone())
     }
 
-    fn on_fetch_returned(&mut self) {
+    fn on_fetch_returned(&mut self, _ctx: &mut dyn QueryCtx) {
         self.fetch_notifies.fetch_add(1, Ordering::SeqCst);
     }
 }

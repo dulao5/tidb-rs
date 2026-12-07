@@ -538,7 +538,7 @@ impl PartialEq for Time {
 impl Time {
     /// `appendFormatRFC3339` with nanoseconds: `2006-01-02T15:04:05.999999999Z07:00`.
     // go-std: time.Time.appendFormatRFC3339 L1 (nanos = true)
-    fn append_format_rfc3339_nano(&self, b: &mut Vec<u8>) {
+    pub fn append_format_rfc3339_nano(&self, b: &mut Vec<u8>) {
         let (_, offset, abs) = self.locabs();
         let (year, month, day) = AbsDays(abs_seconds_days(abs)).date();
         append_int(b, year, 4);

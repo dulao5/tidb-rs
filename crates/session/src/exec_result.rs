@@ -161,6 +161,22 @@ impl ExecStmtResult {
         r
     }
 
+    /// `OnFetchReturned` of the embedded record set: the slow log of a cursor execute or
+    /// fetch (`Has_more_results: true`). Nothing once the statement is finished.
+    // glue: delegation to recordSet.OnFetchReturned (embedded RecordSet)
+    pub fn on_fetch_returned(&self, se: &mut Session) {
+        if !self.is_current(se) {
+            return;
+        }
+        let slot = self.slot.lock();
+        let Some(rs) = slot.as_ref() else {
+            return;
+        };
+        let Session { core, running, .. } = se;
+        let run = running.as_ref().expect("checked above");
+        rs.on_fetch_returned(&run.stmt, core);
+    }
+
     /// `NewChunk(nil)`.
     // glue: delegation to recordSet.NewChunk (embedded RecordSet)
     pub fn new_chunk(&self) -> Result<Chunk, Error> {

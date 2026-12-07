@@ -27,6 +27,7 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod adapter;
+pub mod adapter_slow_log;
 pub mod aggfuncs;
 pub mod aggregate;
 pub mod analyze_utils;

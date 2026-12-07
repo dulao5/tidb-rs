@@ -16,6 +16,8 @@ use tidb_base::gostd::strconv::{format_float, parse_float};
 use tidb_base::kv::StoreType;
 use tidb_execdetails::clientgo::*;
 use tidb_execdetails::execdetails::*;
+// The statement-level `ExecDetails` (client-go has one of its own name).
+use tidb_execdetails::execdetails::ExecDetails;
 use tidb_execdetails::tdigest::{Centroid, TDigest};
 use tidb_execdetails::tracing::opt_trace::*;
 

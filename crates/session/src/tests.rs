@@ -323,6 +323,9 @@ fn compile_counted(
     rows: i64,
 ) -> (ExecStmt, Arc<tidb_executor::testutil::MockCounters>) {
     block_on(s.finish_unfinished_stmt());
+    // `sessionVars.StartTime` (ExecuteStmt sets it first): the statement's total cost is
+    // measured from it, which decides whether the slow log writes a record.
+    s.core.sctx.vars.start_time = tidb_base::gostd::time::now();
     block_on(s.core.prepare_txn_ctx()).unwrap();
     let node = parse(sql);
     reset_context_of_stmt(&mut s.core, &node, sql).unwrap();
@@ -4409,6 +4412,9 @@ fn index_reader_executes_and_double_read_stops_without_mutating_stmt_ctx() {
 
     // Compile produces a PhysicalIndexReader.
     block_on(s.finish_unfinished_stmt());
+    // `sessionVars.StartTime` (ExecuteStmt sets it first): the statement's total cost is
+    // measured from it, which decides whether the slow log writes a record.
+    s.core.sctx.vars.start_time = tidb_base::gostd::time::now();
     block_on(s.core.prepare_txn_ctx()).unwrap();
     let node = parse(sql);
     reset_context_of_stmt(&mut s.core, &node, sql).unwrap();
@@ -4669,6 +4675,9 @@ fn index_reader_executes_and_double_read_stops_without_mutating_stmt_ctx() {
 /// session is left idle.
 fn compiled_plan_kind(s: &mut Session, sql: &str) -> tidb_planner::base::PhysicalKind {
     block_on(s.finish_unfinished_stmt());
+    // `sessionVars.StartTime` (ExecuteStmt sets it first): the statement's total cost is
+    // measured from it, which decides whether the slow log writes a record.
+    s.core.sctx.vars.start_time = tidb_base::gostd::time::now();
     block_on(s.core.prepare_txn_ctx()).unwrap();
     let node = parse(sql);
     reset_context_of_stmt(&mut s.core, &node, sql).unwrap();
@@ -4814,6 +4823,9 @@ fn multi_group_table_reader_fallback_leaves_stmt_ctx_untouched() {
     let sql = "SELECT * FROM tc_pk WHERE (a = 1 OR a = 3) ORDER BY b LIMIT 3";
 
     block_on(s.finish_unfinished_stmt());
+    // `sessionVars.StartTime` (ExecuteStmt sets it first): the statement's total cost is
+    // measured from it, which decides whether the slow log writes a record.
+    s.core.sctx.vars.start_time = tidb_base::gostd::time::now();
     block_on(s.core.prepare_txn_ctx()).unwrap();
     let node = parse(sql);
     reset_context_of_stmt(&mut s.core, &node, sql).unwrap();

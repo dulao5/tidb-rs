@@ -330,6 +330,7 @@ impl ClientConn {
         use_cursor: bool,
     ) -> Result<(), Error> {
         let mut stmt_detail = StmtExecDetails::default();
+        self.set_stmt_exec_details(stmt_detail);
         let (retryable, err) = self
             .execute_prepared_stmt_and_write_result(stmt, args, use_cursor, &mut stmt_detail)
             .await;
@@ -479,6 +480,8 @@ impl ClientConn {
         let (retryable, write_res) = self
             .write_result_set(&mut *rs, true, status, 0, Some(stmt_detail))
             .await;
+        // The write time as the slow log reads it when the result set closes (M-GOCTX).
+        self.set_stmt_exec_details(*stmt_detail);
         if !rs.is_closed()
             && let Some(ctx) = self.ctx.as_deref_mut()
         {
@@ -576,8 +579,13 @@ impl ClientConn {
 
             let reader = CursorRowContainerReader::new(Arc::clone(&row_container));
             let mut crs = wrap_with_row_container_cursor(None, columns, field_types, reader);
-            rs.on_fetch_returned();
-            crs.on_fetch_returned();
+            {
+                let Some(ctx) = self.ctx.as_deref_mut() else {
+                    return Err(errors::new("clientConn has no QueryCtx"));
+                };
+                rs.on_fetch_returned(ctx);
+                crs.on_fetch_returned(ctx);
+            }
 
             self.write_execute_result_with_cursor(stmt, crs).await
         }

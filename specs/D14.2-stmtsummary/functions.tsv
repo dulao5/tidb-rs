@@ -55,3 +55,8 @@ D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.
 D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.maxSQLLength		
 D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.maxStmtCount		the capacity is set by SetMaxStmtCount from the hook's value; nothing else reads it
 D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.refreshInterval		
+D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	SessionVars.SlowLogFormat		
+D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	kvExecDetailFormat		
+D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	makeExecDetailAccessor		
+D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	makeKVExecDetailAccessor		
+D14.2-SL	D14.2	pkg/sessionctx/variable/slow_log.go	writeSlowLogItem		

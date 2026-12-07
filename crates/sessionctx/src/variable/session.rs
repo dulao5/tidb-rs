@@ -428,6 +428,13 @@ impl SessionVars {
             .expect("statement context is shared; write atomic fields through stmt_ctx()")
     }
 
+    /// [`Self::stmt_ctx_mut`] when nothing else holds the context, `None` while it is shared
+    /// (an open record set's executors hold it).
+    // glue: field writes through s.StmtCtx that may run while a record set is open
+    pub fn try_stmt_ctx_mut(&mut self) -> Option<&mut StatementContext> {
+        Arc::get_mut(&mut self.stmt_ctx)
+    }
+
     // glue: field access for session_methods.rs (chunkPool, cachedStmtCtx)
     pub(super) fn chunk_pool(&self) -> Option<&Arc<dyn tidb_chunk::alloc::Allocator>> {
         self.chunk_pool.as_ref()

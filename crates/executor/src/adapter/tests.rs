@@ -84,8 +84,12 @@ pub(crate) struct MockSession {
 
 impl MockSession {
     pub(crate) fn new(read_ts: u64) -> MockSession {
+        let mut vars = SessionVars::new(Box::new(Acc));
+        // `sessionVars.StartTime` (the session's ExecuteStmt sets it): the statement's total
+        // cost, which decides whether the slow log writes a record, is measured from it.
+        vars.start_time = tidb_base::gostd::time::now();
         MockSession {
-            vars: SessionVars::new(Box::new(Acc)),
+            vars,
             killer: SqlKiller::new(),
             read_ts,
             process_info: Vec::new(),
