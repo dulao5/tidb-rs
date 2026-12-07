@@ -107,14 +107,41 @@ impl GlobalVarAccessor for Defaults {
     }
 }
 
+/// The cluster's global variables at their defaults, `tidb_slow_log_rules` set to a value
+/// (as a `SET GLOBAL` on a Go TiDB leaves it).
+struct GlobalSlowLogRulesValue(&'static str);
+
+impl GlobalVarAccessor for GlobalSlowLogRulesValue {
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        if name == "tidb_slow_log_rules" {
+            return Ok(self.0.to_owned());
+        }
+        Defaults.get_global_sys_var(name)
+    }
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Serializes the tests of this binary: each installs the logger and sets the threshold.
 static PROCESS_LOGGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn session() -> Session {
+    session_with_globals(Box::new(Defaults))
+}
+
+/// A session reading the cluster's global variables from `globals`.
+fn session_with_globals(globals: Box<dyn GlobalVarAccessor>) -> Session {
     let store = Arc::new(MockTestStore);
     let mut s = Session::with_store(
         Dialect::MySQL,
-        Box::new(Defaults),
+        globals,
         Arc::clone(&store) as Arc<dyn Storage>,
         store,
     );
@@ -276,7 +303,12 @@ fn select_literal_record(sql: &str) -> String {
 /// A session with a current database and a user, as the record of
 /// [`select_literal_record`] has them.
 fn literal_select_session() -> Session {
-    let mut s = session();
+    literal_select_session_with_globals(Box::new(Defaults))
+}
+
+/// [`literal_select_session`] reading the cluster's global variables from `globals`.
+fn literal_select_session_with_globals(globals: Box<dyn GlobalVarAccessor>) -> Session {
+    let mut s = session_with_globals(globals);
     s.vars_mut().current_db = "SlowLogTest".to_owned();
     s.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
         username: "root".to_owned(),
@@ -367,6 +399,132 @@ fn slow_log_rule_decides_which_statements_are_written() {
             .iter()
             .collect::<Vec<_>>(),
         ["digest"]
+    );
+}
+
+/// Runs `sql` on the new stack and returns the error it stops with before it executes (no
+/// record set, nothing run).
+fn blocked_before_execution(s: &mut Session, sql: &str) -> Error {
+    match futures::executor::block_on(s.execute_stmt(parse(sql), sql)) {
+        Ok(_) => panic!("{sql}: expected to stop before it executes"),
+        Err(err) => err,
+    }
+}
+
+/// A global slow log rule on a field the new stack does not collect (`Mem_max`), set on a Go
+/// TiDB and loaded from the cluster when the session loads its global variables (session.go
+/// `loadCommonGlobalVariablesIfNeeded`), is accepted as in Go: the session loads. A statement
+/// the rule would judge stops before it executes (D14.2 spec §5.4), so fallback mode runs it
+/// on the prototype and strict mode returns 1235; it writes no record.
+#[test]
+fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
+    let mut s =
+        literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue("Mem_max:100")));
+    let sql = "SELECT 'uncollected rule marker'";
+    let want = "[blocked-by:D14.2]This version of TiDB doesn't yet support \
+                'a slow log rule on Mem_max (the statement memory is not tracked) \
+                (blocked-by:D14.2)'";
+    let text = with_slow_log_threshold_zero(|| {
+        let err = blocked_before_execution(&mut s, sql);
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D14.2"), "{err}");
+        assert_eq!(err.code(), 1235);
+        assert_eq!(err.to_string(), want);
+    });
+    // The session loaded its global variables: the rule is its session rule.
+    assert_eq!(
+        s.vars()
+            .state
+            .slow_log_rules
+            .slow_log_rules
+            .as_ref()
+            .map(|r| r.raw_rules.as_str()),
+        Some("mem_max:100")
+    );
+    assert_eq!(
+        slow_log_records_with(&text, "uncollected rule marker"),
+        Vec::<String>::new()
+    );
+
+    // The cluster's global rules of the sysvar cache rebuild (rebuildSysVarCache: relaxed
+    // validation, then SetGlobal, sysvar_cache.go:137-146) are accepted too, and judge the
+    // statements of the connection they name. They are process-wide: set and restored while
+    // the logger lock is held.
+    use tidb_sessionctx::variable::get_sys_var;
+    use tidb_sessionctx::variable::slow_log_rules::GlobalSlowLogRules;
+    use tidb_sessionctx::variable::variable::ScopeGlobal;
+    fn set_global_rules_from_cluster(s: &mut Session, raw: &str) {
+        let sv = get_sys_var("tidb_slow_log_rules").unwrap();
+        let val = sv.validate_with_relaxed_validation(s.vars_mut(), raw, ScopeGlobal);
+        sv.set_global_from_hook(s.vars_mut(), &val, false).unwrap();
+    }
+    struct RestoreGlobalRules(Session);
+    impl Drop for RestoreGlobalRules {
+        fn drop(&mut self) {
+            set_global_rules_from_cluster(&mut self.0, "");
+        }
+    }
+    let mut s = literal_select_session();
+    let text = with_slow_log_threshold_zero(|| {
+        let mut restore = RestoreGlobalRules(session());
+        set_global_rules_from_cluster(&mut restore.0, "Conn_ID:1,KV_total:0.5");
+        assert_eq!(
+            GlobalSlowLogRules.read().raw_rules,
+            "conn_id:1,kv_total:0.5"
+        );
+        let err = blocked_before_execution(&mut s, sql);
+        assert_eq!(
+            err.to_string(),
+            "[blocked-by:D14.2]This version of TiDB doesn't yet support \
+             'a slow log rule on KV_total (the KV wait time is not measured) \
+             (blocked-by:D14.2)'"
+        );
+        // With the slow log disabled the rules are not used: the statement runs (and
+        // writes no record).
+        struct EnableSlowLog;
+        impl Drop for EnableSlowLog {
+            fn drop(&mut self) {
+                tidb_base::config::get_global_config()
+                    .instance
+                    .enable_slow_log
+                    .store(true);
+            }
+        }
+        let cfg = tidb_base::config::get_global_config();
+        assert!(cfg.instance.enable_slow_log.load());
+        let _enable = EnableSlowLog;
+        cfg.instance.enable_slow_log.store(false);
+        assert_eq!(run(&mut s, sql), 1);
+    });
+    assert_eq!(
+        slow_log_records_with(&text, "uncollected rule marker"),
+        Vec::<String>::new()
+    );
+}
+
+/// A global slow log rule on a collected field (`Query_time`) loaded from the cluster runs
+/// the statement and decides its record as before: a rule every statement matches writes
+/// the record (compared whole).
+#[test]
+fn collected_global_slow_log_rule_runs_and_logs() {
+    let mut s =
+        literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue("Query_time:0")));
+    let sql = "SELECT 'collected rule marker'";
+    let text = with_slow_log_threshold_zero(|| {
+        assert_eq!(run(&mut s, sql), 1);
+    });
+    let records = slow_log_records_with(&text, "collected rule marker");
+    assert_eq!(records.len(), 1, "{text}");
+    let encoded = s.vars().stmt_ctx().get_encoded_plan().to_owned();
+    let got = mask_slow_log_record(&records[0]).replace(&encoded, "<encoded plan>");
+    assert_eq!(got, select_literal_record(sql));
+    assert_eq!(
+        s.vars()
+            .state
+            .slow_log_rules
+            .effective_fields
+            .iter()
+            .collect::<Vec<_>>(),
+        ["query_time"]
     );
 }
 

@@ -935,8 +935,8 @@ enum CheckOutcome {
 }
 
 /// Whether a mismatch is the `SET` check of the slow log rules (D14.2 spec §5.4): Go
-/// accepted the value, tidb-rs returned the boundary error of a rule on an uncollected field
-/// (`check_slow_log_rule_fields_collected`).
+/// accepted the value, tidb-rs's strict validation returned the error of a rule on an
+/// uncollected field (`check_slow_log_rules_value_collected`).
 fn is_uncollected_slow_log_rule(args: &[Value], err: Option<&Error>, rec: &Value) -> bool {
     let names_rules = args
         .iter()
@@ -1075,7 +1075,12 @@ fn replay(path: &str) -> (usize, usize, usize) {
 
 /// The records of the committed vectors that set `tidb_slow_log_rules` to a rule on a field
 /// the new stack does not collect (Parse_time, Mem_max, Disk_max, KV_total, PD_total):
-/// rejected with `blocked` (D14.2 spec §5.4), where Go accepts them.
+/// rejected with `blocked` (D14.2 spec §5.4), where Go accepts them. All of them go through
+/// the strict validation of a `SET` on tidb-rs, where the check runs (`SysVar::validate`):
+/// three `set` (`SetSystemVar`), three `old` (`SetSystemVarWithOldValAsRet`) and three
+/// `set_global_hook` (`Validate` with the global scope, then `SetGlobal`: a `SET GLOBAL`).
+/// None is a `relaxed` or `noval` record (the paths of values loaded from the cluster, which
+/// accept such a rule as Go does).
 const EXPECTED_BLOCKED_UNCOLLECTED_RULES: usize = 9;
 
 /// The cap on the committed vectors' skipped records (see `govec_sessionvars`): 0 since PR C

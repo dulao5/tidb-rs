@@ -512,11 +512,23 @@ fn slow_query_reader_ignores_blocked_fields_line() {
 fn slow_log_rule_on_uncollected_field_is_rejected() {
     use crate::variable::get_sys_var;
     use crate::variable::slow_log_rules::GlobalSlowLogRules;
+    use crate::variable::variable::ScopeGlobal;
 
     let sv = get_sys_var("tidb_slow_log_rules").unwrap();
     let mut se_var = SessionVars::new(Box::new(NoGlobals));
-    sv.set_session_from_hook(&mut se_var, "Succ:false").unwrap();
-    let global_before = GlobalSlowLogRules.read().raw_rules.clone();
+    se_var
+        .set_system_var("tidb_slow_log_rules", "Succ:false")
+        .unwrap();
+    let session_rules = |se_var: &SessionVars| {
+        se_var
+            .state
+            .slow_log_rules
+            .slow_log_rules
+            .as_ref()
+            .unwrap()
+            .raw_rules
+            .clone()
+    };
     let cases = [
         (
             "Parse_time:1",
@@ -548,43 +560,57 @@ fn slow_log_rule_on_uncollected_field_is_rejected() {
         let want = format!(
             "[blocked-by:{block}]This version of TiDB doesn't yet support '{what} (blocked-by:{block})'"
         );
-        let err = sv.set_session_from_hook(&mut se_var, raw).unwrap_err();
+        // A SET on tidb-rs (the strict validation) is rejected.
+        let err = se_var
+            .set_system_var("tidb_slow_log_rules", raw)
+            .unwrap_err();
         assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
         assert_eq!(err.to_string(), want, "{raw}");
         assert_eq!(err.code(), 1235, "{raw}");
-        // The global value of another connection's rules is checked as well.
-        let err = sv
-            .set_global_from_hook(&mut se_var, &format!("Conn_ID:9,{raw}"), false)
-            .unwrap_err();
+        assert_eq!(session_rules(&se_var), "succ:false");
+        // So is a SET GLOBAL of another connection's rules.
+        let global = format!("Conn_ID:9,{raw}");
+        let (_, res) = sv.validate(&mut se_var, &global, ScopeGlobal);
+        let err = res.unwrap_err();
         assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
-        assert_eq!(
-            se_var
-                .state
-                .slow_log_rules
-                .slow_log_rules
-                .as_ref()
-                .unwrap()
-                .raw_rules,
-            "succ:false"
+        assert_eq!(err.to_string(), want, "{raw}");
+        // A value loaded from the cluster (relaxed validation, then the hook) is accepted as
+        // in Go: the statement boundary of the executor stops what such a rule would judge.
+        let mut loaded = SessionVars::new(Box::new(NoGlobals));
+        loaded
+            .set_system_var_with_relaxed_validation("tidb_slow_log_rules", raw)
+            .unwrap();
+        assert!(
+            loaded.state.slow_log_rules.slow_log_rules.is_some(),
+            "{raw}"
         );
-        assert_eq!(GlobalSlowLogRules.read().raw_rules, global_before);
+        let val = sv.validate_with_relaxed_validation(&mut loaded, &global, ScopeGlobal);
+        assert_eq!(val, global);
+        let global_before = GlobalSlowLogRules.read().raw_rules.clone();
+        sv.set_global_from_hook(&mut loaded, &val, false).unwrap();
+        assert!(
+            GlobalSlowLogRules.read().rules_map.contains_key(&9),
+            "{raw}"
+        );
+        sv.set_global_from_hook(&mut loaded, &global_before, false)
+            .unwrap();
     }
     // A rule that does not parse reports the parse error, not the boundary.
-    let err = sv
-        .set_session_from_hook(&mut se_var, "Mem_max:-5")
+    let err = se_var
+        .set_system_var("tidb_slow_log_rules", "Mem_max:-5")
         .unwrap_err();
     assert_eq!(tidb_base::blocked::blocked_by(&err), None);
+    let (_, res) = sv.validate(&mut se_var, "Conn_ID:9,Mem_max:-5", ScopeGlobal);
+    res.unwrap();
     // Collected fields are accepted.
-    sv.set_session_from_hook(&mut se_var, "Query_time:1,Process_keys:2;Plan_digest:abc")
+    se_var
+        .set_system_var(
+            "tidb_slow_log_rules",
+            "Query_time:1,Process_keys:2;Plan_digest:abc",
+        )
         .unwrap();
     assert_eq!(
-        se_var
-            .state
-            .slow_log_rules
-            .slow_log_rules
-            .as_ref()
-            .unwrap()
-            .raw_rules,
+        session_rules(&se_var),
         "process_keys:2,query_time:1;plan_digest:abc"
     );
 }

@@ -46,8 +46,8 @@ use tidb_types::field_name::FieldName;
 use tidb_types::field_name::NameSlice;
 
 use crate::adapter_slow_log::{
-    SAMPLE_LOGGER_FACTORY, prepare_slow_log_items_for_rules, set_slow_log_items,
-    should_write_slow_log, slow_log_ctx, slow_log_forced,
+    SAMPLE_LOGGER_FACTORY, check_slow_log_rules_boundary, prepare_slow_log_items_for_rules,
+    set_slow_log_items, should_write_slow_log, slow_log_ctx, slow_log_forced,
 };
 use crate::builder::new_executor_builder;
 use crate::detach::detach;
@@ -459,6 +459,9 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
+        // A slow log rule on a field the new stack does not collect: checked before anything
+        // runs.
+        check_slow_log_rules_boundary(sctx)?;
         let start_ts = sctx.get_stmt_read_ts().await?;
         Self::stmt_ctx_mut(sctx).priority = HighPriority;
 
@@ -656,6 +659,9 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function); it reads the plan digest computed above, as in Go.
         self.check_plan_replayer_capture(sctx)?;
+        // A slow log rule on a field the new stack does not collect: checked before anything
+        // runs.
+        check_slow_log_rules_boundary(sctx)?;
 
         let mut e = self.build_executor(sctx).await?;
 

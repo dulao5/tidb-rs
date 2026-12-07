@@ -7,14 +7,18 @@
 //! `ShouldWriteSlowLog`, the effective rule fields) decide whether `LogSlowQuery` writes a
 //! statement's record when a rule is in effect; the rate limiter (`tidb_slow_log_max_per_sec`)
 //! is `GlobalSlowLogRateLimiter` of `tidb-sessionctx`. A rule on a field the new stack does
-//! not collect is rejected when it is set (D14.2 spec §5.4).
+//! not collect is rejected by a `SET` on tidb-rs; when one is in effect anyway (set on a Go
+//! TiDB and loaded from the cluster), a statement it would judge stops before it executes
+//! ([`check_slow_log_rules_boundary`], D14.2 spec §5.4).
 //!
 //! The fields the new stack does not collect are not written and are listed in the
 //! record's `Blocked_fields` line (D14.2 spec §5.4); each is marked where Go reads the value.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use tidb_base::Error;
 use tidb_base::structured_log::LogLevel;
 use tidb_execdetails::clientgo::RUDetails;
 use tidb_parser::ast;
@@ -28,7 +32,9 @@ use tidb_sessionctx::variable::slow_log::{
     SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
     slow_log_rule_field_matcher, slow_log_rule_field_setter,
 };
-use tidb_sessionctx::variable::slow_log_rules::{GlobalSlowLogRules, SlowLogRules, UnsetConnID};
+use tidb_sessionctx::variable::slow_log_rules::{
+    GlobalSlowLogRules, SlowLogRules, UnsetConnID, check_slow_log_rule_fields_collected,
+};
 
 use crate::adapter::{
     ExecStmt, format_sql, get_binary_plan, get_plan_digest, get_plan_tree, get_result_rows_count,
@@ -127,6 +133,37 @@ fn update_all_rule_fields(global_rules: &GlobalSlowLogRules, se_vars: &mut Sessi
         rules.global_raw_rules_hash = global_rules.raw_rules_hash;
         rules.need_update_effective_fields = false;
     }
+}
+
+/// Stops a statement before it executes when a slow log rule in effect for its session (the
+/// session's own rules, the global rules of its connection or of the cluster) names a field
+/// the new stack does not collect: the rule would be matched against a value Go has and
+/// tidb-rs does not. In fallback mode the prototype runs the statement, nothing of it having
+/// run here; in strict mode it returns 1235. The conditions are `LogSlowQuery`'s under which
+/// the rules are used, with what is known before execution (no `WRITE_SLOW_LOG` hint, the
+/// slow log enabled or the debug level). The uncollected fields and what each misses are the
+/// blocked-by markers of `check_slow_log_rule_fields_collected` (D14.2, D05.3).
+// glue: the boundary of slow log rules on uncollected fields, checked where the router can fall back
+pub(crate) fn check_slow_log_rules_boundary(sctx: &dyn SessionContext) -> Result<(), Error> {
+    let se_vars = sctx.get_session_vars();
+    if se_vars.stmt_ctx().stmt_hints.write_slow_log {
+        return Ok(());
+    }
+    let cfg = tidb_base::config::get_global_config();
+    if !cfg.instance.enable_slow_log.load() && !slow_log_forced() {
+        return Ok(());
+    }
+    let global_rules = Arc::clone(&GlobalSlowLogRules.read());
+    let mut fields = BTreeSet::new();
+    if let Some(session_rules) = &se_vars.state.slow_log_rules.slow_log_rules {
+        fields.extend(&session_rules.fields);
+    }
+    for conn_id in [se_vars.connection_id as i64, UnsetConnID] {
+        if let Some(rules) = global_rules.rules_map.get(&conn_id) {
+            fields.extend(&rules.fields);
+        }
+    }
+    check_slow_log_rule_fields_collected(fields)
 }
 
 /// Runs the `Setter` of a lower-cased field's accessor, if it has one (the executor's
