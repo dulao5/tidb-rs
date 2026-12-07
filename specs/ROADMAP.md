@@ -182,7 +182,7 @@
 | D13.1 | EXC | Plan Cache（A3） | 2,369 |
 | D14.1 | DONE | metrics | 2,357 |
 | [D15.1](D15.1-memory/spec.md) | EXC | 内存统计与配额（A1） | 819 |
-| DEF.MPP | DEFER | TiFlash / MPP 计划与执行（2026-12-07 起纳入实现目标，见 §7.1） | 5,296 |
+| [DEF.MPP](DEF.MPP-mpp-planner/spec.md) | DEFER | TiFlash / MPP 计划与执行（2026-12-07 起纳入实现目标，见 §7.1；第 1 步规划器 spec 评审中） | 5,296 |
 | EXC.B | EXC | 废弃或非默认路径：cascades（旧/新）、代价模型 v1、静态分区 | 5,158 |
 | X | X | DDL、lightning、BR、disttask、TTL、import、mock store、测试工具等 | 141,776 |
 
