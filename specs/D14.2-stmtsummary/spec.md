@@ -403,7 +403,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
    - `Blocked_fields` 中列出的字段记为 `blocked`。
 5. **statements summary**：与 §2.3 相同的读法（`statements_summary_history`，按 `EXEC_COUNT` 快照取每个工作负载的增量），按（`SCHEMA_NAME`、`DIGEST`、`PLAN_DIGEST`）连接，比较 `EXEC_COUNT`、`SUM_ERRORS`、`SUM_WARNINGS`、`STMT_TYPE`、`TABLE_NAMES`、`INDEX_NAMES`、`SAMPLE_USER`、`PREPARED`、`PLAN_IN_CACHE`、`PLAN_CACHE_HITS`、`PLAN_IN_BINDING`、`QUERY_SAMPLE_TEXT`、`MAX_RESULT_ROWS`、`MIN_RESULT_ROWS`、`SUM_COP_TASK_NUM`、`MAX_TOTAL_KEYS`、`MAX_PROCESSED_KEYS`、`RESOURCE_GROUP`、`STORAGE_KV`、`STORAGE_MPP`，以及解码后去掉运行时列的 `PLAN`、`BINARY_PLAN`。时间、内存、RU、CPU 类列和 `FIRST_SEEN` / `LAST_SEEN` 不比较；新栈报 `blocked` 的列（§3.4）不查询，记为 `blocked`。增量只对计数类列有意义；样本类列（`QUERY_SAMPLE_TEXT`、`PLAN`）取当前窗口的值。
 6. **指标**：每个工作负载、每个字段的 `match` / `mismatch` / `blocked` 条数；字段一致率 = `match` / 比较的字段总数（含 `blocked`），记录一致率 = 所有比较字段都一致的记录数 / 配对的记录数；`missing`、`rs_only` 单独计数。报告列出一致率、与上次的对比、前 10 条不一致（字段名、两边的值）。
-7. **门禁**：`tools/weekly/slowlog-expected.json`，按工作负载 → SQL digest → {字段名: 状态}，附语句文本；只减不增，规则与 `plan-digest-expected.json` 相同：没有列出的 `mismatch`（或从 `match` 变成 `blocked`）为红；列出的字段变成 `match` 提示更新文件；没有在这次运行中的工作负载保留旧条目（`plan_match.py` 的 `expected_of`）。statements summary 的结果放在同一文件的 `summary` 键下，按（SQL digest、plan digest）。
+7. **门禁**：`tools/weekly/slowlog-expected.json`，按工作负载 → SQL digest → {字段名: 状态}，附语句文本；只减不增，规则与 `plan-digest-expected.json` 相同：没有列出的 `mismatch`（或从 `match` 变成 `blocked`）、出现 `rs_only` 记录/行、或 Go 的 SQL digest 配对退化（`_pairing` 从全配对变成 `partial`/`missing`，或从 `partial` 变成 `missing`）均为红；列出的字段变成 `match` 或配对改善提示更新文件；没有在这次运行中的工作负载保留旧条目（`plan_match.py` 的 `expected_of`）。statements summary 的结果放在同一文件的 `summary` 键下：行比较仍按（`SCHEMA_NAME`、`DIGEST`、`PLAN_DIGEST`）连接，门禁条目按 SQL digest 汇总最差状态（避免随机数据导致两边同时出现 1 个或 2 个计划时门禁抖动，例如 TPC-C `os_customer_list_by_last`）。
 8. **放在哪里**：新脚本 `tools/weekly/slowlog_match.py`，以模块方式复用 `plan_match.py` 的连接、`sent_digests`、`delta`、期望文件的读写；`run.sh` 中在每个 `plan_snapshot` / `plan_collect` 旁边加对应的调用；`report.py` 增加一节并写 `slowlog-match.json`。
 
 ### 5.7 已知差异与风险
@@ -432,7 +432,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **`tidb_redact_log=ON`**：Go 写 `parser.NormalizeKeepHint` 的语句文本（`GetTextToLog(true)`），该函数未移植（`blocked-by:D02.2`，词法器的 keepHint 模式）；新栈不写语句文本，记录正文只剩 `;`，并在 `Blocked_fields` 中列出 `Query`。
 - **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
 - **指标**：慢查询相关的 cop 直方图没有在 tidb-metrics 注册，SL-1 不写；`tidb_server_slow_query_process_duration_seconds` 由原型对两个栈都记录。
-- **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。
+- **不稳定的字段（#887 Go-vs-Go 实测已确认）**：两台 Go v8.5.8 服务器在同一集群上跑完 `ab`（`sysbench` 及 `tools/ab/workloads/*.sql`）、`tpcc` 和 TPC-H SF1 后，确认以下项在两次 Go 运行之间就会变化，已移入"不比较"（或去掉 / 放宽容差）：slow log 的 `Request_count`、`Num_cop_tasks`、`Total_keys`、`Process_keys`（TPC-H Q8/Q10/Q21 的 region 切分与 `TopN` + `IndexJoin` 提前结束，如 Q21 `Num_cop_tasks` 327 vs 333、`Process_keys` 8226144 vs 8226141）与 `Stats`（统计信息异步加载 / 淘汰状态，如 `sbtest1:pseudo` 与带版本号）；statements summary 对应的 `SUM_COP_TASK_NUM`、`MAX_TOTAL_KEYS`、`MAX_PROCESSED_KEYS`；解码后的 `Plan` / `Binary_plan` 去掉 `actRows` 列（TPC-H Q21 `TableReader_74(Probe)` 358863 vs 358855），`Binary_plan` 的 `estCost` 与 `estRows` 一样按 `1e-4` 相对容差比较（TPC-C `orders` `Projection_7` 1187.73 vs 1187.74，相对差 `8.4e-6`）。
 - **集群表**：如果 tidb-rs 在拓扑中登记为 TiDB 实例，Go 的 `cluster_slow_query` 会向它请求；这一点未核对，不在本节范围。
 
 ### 5.8 维护者已定

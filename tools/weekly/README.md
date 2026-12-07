@@ -86,6 +86,25 @@ ran, is RED; regenerate it with `plan_match.py expected --in <run dir> --expecte
 tools/weekly/plan-digest-expected.json --out tools/weekly/plan-digest-expected.json`. A part
 without its comparison is INCOMPLETE.
 
+**Slow log & statements summary** (#887; `specs/D14.2-stmtsummary/spec.md` §5.6).
+The `tpch`, `tpcc` and `ab` parts also compare the slow log and `information_schema.statements_summary_history`
+of the strict tidb-rs against Go TiDB field by field (`tools/weekly/slowlog_match.py`). Each part
+starts strict tidb-rs with `--log-slow-query`, sets `SET GLOBAL tidb_slow_log_threshold = 0` on both
+servers and reads it back (INCOMPLETE if either fails), snapshots byte offsets and summary counters
+before each workload, and after the workload pairs slow log records by `(Digest, SQL, Prepared)`
+(k-th to k-th) and summary deltas by `(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`. `Plan` and `Binary_plan`
+are decoded by the Go server (`tidb_decode_plan`, `tidb_decode_binary_plan`), dropping `actRows`,
+`execution info`, `memory`, `disk` and comparing `estRows` / `estCost` within `1e-4`; fields listed
+in `# Blocked_fields:` (and summary's `PLAN_HINT`) count as `blocked`. `slowlog-expected.json` is
+the ratchet (`workloads` for slow log and `summary` for statements summary, both aggregated per
+SQL digest while summary rows are still joined per `(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`): any
+unlisted `mismatch` or `blocked` field, any `rs_only` record/row, any digest whose pairing
+regresses (`_pairing`: `full -> partial/missing` or `partial -> missing`), or a listed digest
+no longer seen in Go, is RED; regenerate
+with `slowlog_match.py expected --in <run dir> --expected tools/weekly/slowlog-expected.json --out
+tools/weekly/slowlog-expected.json`. The report adds a "Slow log & statements summary" section and
+writes `slowlog-match.json`.
+
 **TPC-H and ordering.** Q3, Q10 and Q18 end with `ORDER BY … LIMIT` on keys that can tie. Once tidb-rs runs them, ties may come back in a different order, or a different row may fall at the limit, and that would show as mismatches. When that happens, append the primary key to their `ORDER BY` in `tpch/queries.sql`, on both sides, so the order is total.
 
 **Integration tests.** Only autocommit reads run on tidb-rs; a statement tidb-rs answers with

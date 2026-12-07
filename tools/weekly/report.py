@@ -53,6 +53,13 @@ statements summaries joined on the SQL digest. The match rate per workload is sh
 to plan-match.json next to --out); a SQL digest worse than plan-digest-expected.json is RED, a
 part that ran without its plan comparison is INCOMPLETE.
 
+Slow log & statements summary (#887, specs/D14.2-stmtsummary/spec.md §5.6,
+tools/weekly/slowlog_match.py): the tpch, tpcc and ab parts write slowlog-match-<workload>.json,
+comparing slow log records and statements_summary_history deltas field by field against Go TiDB.
+Per-workload match rates are shown (and written to slowlog-match.json next to --out); any field
+worse than slowlog-expected.json is RED, a part that ran without its slowlog comparison is
+INCOMPLETE.
+
 Divergence ledger (#262, docs/testing/rulings.md): a mismatch an approved ruling covers has the
 verdict `ruled` (not equal, not RED, counted and listed). A full run (one with the
 integrationtest part) writes its hit counts to rulings-run.tsv next to --out; with
@@ -78,6 +85,7 @@ import check_rulings  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tiflash_tpch  # noqa: E402
 import plan_match  # noqa: E402
+import slowlog_match  # noqa: E402
 
 PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest", "tiflash")
 # Census layers (tools/ab/src/census.rs LAYERS) and the part that runs each.
@@ -1207,6 +1215,134 @@ def section_plan_match(cur, prev, lines, top=10):
     lines.append("")
 
 
+# The slow-log & statements-summary comparison every run of these parts must write
+# (slowlog-match-<workload>.json).
+SLOWLOG_MATCH_REQUIRED = PLAN_MATCH_REQUIRED
+
+
+def slowlog_matches(base):
+    """{workload: slowlog-match-<workload>.json} of a run (tools/weekly/slowlog_match.py)."""
+    return {d["workload"]: d for d in slowlog_match.runs_in(base)} if base else {}
+
+
+def slowlog_match_problems(cur, expected_parts, status):
+    """({part: why} RED: fields worse than slowlog-expected.json, {part: why} INCOMPLETE:
+    a part that ran without its slowlog comparison, or one that could not compare)."""
+    red, incomplete = {}, {}
+    for w, d in cur.items():
+        sl_worse = (d.get("gate") or {}).get("worse") or []
+        sm_worse = (d.get("summary_gate") or {}).get("worse") or []
+        total_worse = len(sl_worse) + len(sm_worse)
+        if total_worse:
+            red.setdefault(d.get("part"), []).append(
+                f"{w}: {total_worse} field(s) worse than slowlog-expected.json")
+        elif d.get("error"):
+            incomplete.setdefault(d.get("part"), []).append(f"{w}: {d['error']}")
+    for part, wls in SLOWLOG_MATCH_REQUIRED.items():
+        if part in expected_parts and status.get(part) == "ok":
+            for w in wls:
+                if w not in cur:
+                    incomplete.setdefault(part, []).append(f"{w}: no slowlog comparison")
+    return ({p: "; ".join(v) for p, v in red.items()}, {p: "; ".join(v) for p, v in incomplete.items()})
+
+
+def slowlog_match_summary(cur):
+    """slowlog-match.json next to --out: per-workload slow log and statements summary metrics
+    (specs/D14.2-stmtsummary/spec.md §5.6.6)."""
+    def slim(sec):
+        if not sec:
+            return None
+        return {k: sec.get(k) for k in ("paired", "missing", "rs_only", "record_matches",
+                                        "record_match_rate", "field_counts", "field_match_rate",
+                                        "by_field")}
+
+    return {w: {"part": d.get("part"), "error": d.get("error"),
+                "slowlog": slim(d.get("slowlog")), "summary": slim(d.get("summary"))}
+            for w, d in sorted(cur.items())}
+
+
+def section_slowlog_match(cur, prev, lines, top=10):
+    """The slow-log and statements-summary field match rate per workload (D14.2 §5.6)."""
+    lines.append("## Slow log & statements summary: new stack (`--new-stack=strict`) against Go TiDB\n")
+    if not cur:
+        lines.append("_No slow-log comparison in this run._\n")
+        return
+
+    def rate_str(r):
+        return f"{r * 100:.1f}%" if r is not None else "—"
+
+    lines.append("Slow log records paired by `(Digest, SQL, Prepared)` (k-th to k-th) and "
+                 "`information_schema.statements_summary_history` deltas joined on "
+                 "`(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`. Field match rate = `match / (match + mismatch + blocked)`.\n")
+
+    for title, key, unit in (
+        ("### Slow log", "slowlog", "records"),
+        ("### Statements summary", "summary", "rows"),
+    ):
+        lines.append(f"{title}\n")
+        lines.append(f"| workload | part | paired | missing | rs_only | match | mismatch | blocked | "
+                     f"field match rate | last run | {unit} match rate |")
+        lines.append("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
+        for w, d in sorted(cur.items()):
+            if d.get("error"):
+                lines.append(f"| {w} | {d.get('part')} | **{d['error']}** | | | | | | | | |")
+                continue
+            sec = d.get(key) or {}
+            fc = sec.get("field_counts") or {}
+            psec = ((prev or {}).get(w) or {}).get(key) or {}
+            lines.append(
+                f"| {w} | {d.get('part')} | {sec.get('paired', 0)} | {sec.get('missing', 0)} | "
+                f"{sec.get('rs_only', 0)} | {fc.get('match', 0)} | {fc.get('mismatch', 0)} | "
+                f"{fc.get('blocked', 0)} | {rate_str(sec.get('field_match_rate'))} | "
+                f"{rate_str(psec.get('field_match_rate'))} | {rate_str(sec.get('record_match_rate'))} |"
+            )
+        lines.append("")
+
+    worse_lines, imp_lines = [], []
+    for w, d in sorted(cur.items()):
+        for label, gkey in (("slowlog", "gate"), ("summary", "summary_gate")):
+            g = d.get(gkey) or {}
+            for x in g.get("worse", []):
+                worse_lines.append(f"- **{w} ({label}): worse than expected**: {x}")
+            for x in g.get("improved", []):
+                imp_lines.append(f"- {w} ({label}): improved (update `tools/weekly/slowlog-expected.json`): {x}")
+    gate_cap = 20
+    for glines, kind in ((worse_lines, "worse"), (imp_lines, "improved")):
+        lines.extend(glines[:gate_cap])
+        if len(glines) > gate_cap:
+            lines.append(f"- _... and {len(glines) - gate_cap} more {kind} entries in the slowlog-match-*.json files._")
+
+    mism, seen_mism = [], set()
+    for w, d in sorted(cur.items()):
+        for label, key in (("slowlog", "slowlog"), ("summary", "summary")):
+            for m in ((d.get(key) or {}).get("mismatches") or []):
+                sig = (label, w, m.get("digest") or "", m.get("field") or "")
+                if sig in seen_mism:
+                    continue
+                seen_mism.add(sig)
+                mism.append((label, w, m))
+    if mism:
+        lines.append("")
+        lines.append("| surface | workload | SQL digest | field | Go | tidb-rs |")
+        lines.append("|---|---|---|---|---|---|")
+        for label, w, m in mism[:top]:
+            dg = (m.get("digest") or "")[:12]
+            field = m.get("field", "")
+            diff = m.get("diff")
+            if diff and " vs " in diff:
+                gv, rv = diff.split(" vs ", 1)
+            elif diff:
+                gv, rv = diff, ""
+            else:
+                gv, rv = m.get("go", ""), m.get("rs", "")
+            gv = gv[:80].replace("|", "\\|").replace("\n", " ")
+            rv = rv[:80].replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {label} | {w} | `{dg}` | `{field}` | `` {gv} `` | `` {rv} `` |")
+        if len(mism) > top:
+            lines.append(f"\n{len(mism) - top} more in the slowlog-match-*.json files.")
+    lines.append("")
+
+
 def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines,
                  latency=None):
     lines.append("## TPC-C read workload (tools/ab tpcc, C5)\n")
@@ -1651,11 +1787,21 @@ def main():
     for p, why in pm_red.items():
         if p in status:
             wrong[p] = f"{wrong[p]}; {why}" if p in wrong else why
+    # The slow-log & statements-summary ratchet (slowlog-expected.json): RED whatever the part's exit status.
+    cur_sl = slowlog_matches(args.inp)
+    sl_red, sl_incomplete = slowlog_match_problems(cur_sl, expected, status)
+    for p, why in sl_red.items():
+        if p in status:
+            wrong[p] = f"{wrong[p]}; {why}" if p in wrong else why
     for p, why in wrong.items():
         if p in status:
             status[p] = "fail"
             print(f"{p}: {why}")
     for p, why in pm_incomplete.items():
+        if status.get(p) == "ok":
+            status[p] = "incomplete"
+            print(f"{p}: {why}")
+    for p, why in sl_incomplete.items():
         if status.get(p) == "ok":
             status[p] = "incomplete"
             print(f"{p}: {why}")
@@ -1845,6 +1991,10 @@ def main():
         section_plan_match(cur_pm, plan_matches(args.previous), lines)
         with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "plan-match.json"), "w") as f:
             json.dump(plan_match_summary(cur_pm), f, indent=1)
+    if any(p in expected for p in SLOWLOG_MATCH_REQUIRED):
+        section_slowlog_match(cur_sl, slowlog_matches(args.previous), lines)
+        with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "slowlog-match.json"), "w") as f:
+            json.dump(slowlog_match_summary(cur_sl), f, indent=1)
     if "integrationtest" in expected:
         section_integration(load(args.inp, "integrationtest.json"), cur_it, prev_it, lines, accepted)
     if cen_rows or cen_problems:
