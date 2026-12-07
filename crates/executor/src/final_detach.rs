@@ -94,8 +94,8 @@ impl FinalDetach {
             alloc.flush();
         }
         for tracker in &self.trackers {
-            tracker.replace_bytes_used(0)?;
-            tracker.detach_without_resetting_killer()?;
+            // The statement tracker keeps the max (EXPLAIN ANALYZE's memory / disk columns).
+            Tracker::zero_and_detach_keeping_max(tracker)?;
         }
         self.done.store(true, Ordering::SeqCst);
         Ok(())

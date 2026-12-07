@@ -495,11 +495,23 @@ pub fn get_runtime_info_str(
     }
     if let Some(mem_tracker) = mem_tracker {
         memory_info = mem_tracker.format_bytes(mem_tracker.max_consumed());
+    } else if let Some(max) = closed_tracker_max(sc.mem_tracker.as_ref(), plan_id) {
+        memory_info = tidb_memory::tracker::format_bytes(max);
     }
     if let Some(disk_tracker) = disk_tracker {
         disk_info = disk_tracker.format_bytes(disk_tracker.max_consumed());
+    } else if let Some(max) = closed_tracker_max(sc.disk_tracker.as_ref(), plan_id) {
+        disk_info = tidb_memory::tracker::format_bytes(max);
     }
     (act_rows, analyze_info, memory_info, disk_info)
+}
+
+/// The max consumed bytes of the tracker labelled `plan_id` that its executor zeroed and
+/// detached from the statement tracker `stmt` at `Close`, where Go leaves it attached and
+/// `getRuntimeInfo` finds it (A1; spec D12.12 §9.2).
+// glue: getRuntimeInfoStr's memory / disk for a tracker detached at Close (A1)
+fn closed_tracker_max(stmt: Option<&Arc<Tracker>>, plan_id: i64) -> Option<i64> {
+    stmt?.closed_child_max_consumed(plan_id as isize)
 }
 
 /// The runtime stats of the plan `plan_id` (Go: the root stats, the cop stats, and the

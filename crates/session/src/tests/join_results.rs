@@ -2156,3 +2156,62 @@ fn last_sql_use_alloc_after_join() {
         "tidb_enable_reuse_chunk = OFF"
     );
 }
+
+/// EXPLAIN ANALYZE (D12.12, the statement and its output) spec §9.2 item 11: the executors that
+/// zero and detach their memory / disk trackers at `Close` (projection, sort, hash join, index
+/// join, index hash join; Go leaves them attached) still show their max consumed bytes in the
+/// `memory` / `disk` columns, rendered after the target has closed. Go: a value, not `N/A`
+/// (`getRuntimeInfo` finds the attached tracker; specs/D12.12-explain-analyze/go-output/).
+#[test]
+fn explain_analyze_shows_memory_of_executors_closed_before_render() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = join_tables_store();
+    let mut s = join_tables_session(&store);
+    // (statement, operator, disk column of the operator in Go)
+    let cases = [
+        (
+            "SELECT id + 1, c FROM sbtest1 WHERE id < 5",
+            "Projection_",
+            None,
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 12 ORDER BY c",
+            "Sort_",
+            Some("0 Bytes"),
+        ),
+        (
+            "SELECT x.a, y.b FROM t2 x JOIN t2 y ON x.b = y.b",
+            "HashJoin_",
+            Some("0 Bytes"),
+        ),
+        (
+            "SELECT t2.a, sbtest1.c FROM t2 JOIN sbtest1 ON t2.b = sbtest1.id WHERE t2.a = 1",
+            "IndexHashJoin_",
+            None,
+        ),
+        (
+            "SELECT s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'",
+            "IndexJoin_",
+            None,
+        ),
+    ];
+    for (sql, op, disk) in cases {
+        let sql = format!("EXPLAIN ANALYZE {sql}");
+        let (cols, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(cols[7].name, "memory", "{sql}");
+        let row = rows
+            .iter()
+            .find(|r| {
+                r[0].trim_start_matches(['└', '─', ' ', '│', '├'])
+                    .starts_with(op)
+            })
+            .unwrap_or_else(|| panic!("{sql}: no {op} row in {rows:?}"));
+        let memory = &row[7];
+        assert!(
+            memory.ends_with(" Bytes") || memory.ends_with(" KB") || memory.ends_with(" MB"),
+            "{sql}: memory of {row:?}"
+        );
+        assert_eq!(row[8], disk.unwrap_or("N/A"), "{sql}: disk of {row:?}");
+    }
+}

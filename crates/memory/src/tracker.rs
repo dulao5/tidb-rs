@@ -152,6 +152,10 @@ pub struct Tracker {
     /// A1: consumption recorded with [`Tracker::record`] grew since the last
     /// [`Tracker::checkpoint`] of this tracker (Go's `bs > 0`).
     grew: AtomicBool,
+    /// Label → max consumed bytes of the children that were zeroed and detached when their
+    /// executor closed (A1, `FinalDetach`), where Go leaves them attached. Read by EXPLAIN
+    /// ANALYZE's memory / disk columns when no live child has the label (no Go field).
+    closed_children: Mutex<Vec<(isize, i64)>>,
 }
 
 impl std::fmt::Debug for Tracker {
@@ -184,6 +188,7 @@ impl Default for Tracker {
             is_root_tracker_of_sess: AtomicBool::new(false),
             is_global: AtomicBool::new(false),
             grew: AtomicBool::new(false),
+            closed_children: Mutex::new(Vec::new()),
         }
     }
 }
@@ -931,6 +936,34 @@ impl Tracker {
         self.is_root_tracker_of_sess.store(false, SeqCst);
         self.is_global.store(false, SeqCst);
         self.grew.store(false, SeqCst);
+        self.closed_children.get_mut().clear();
+    }
+
+    /// Zeroes `child` and detaches it from this tracker, its parent, keeping its label and max
+    /// consumed bytes for [`Tracker::closed_child_max_consumed`]: an executor's `Close` that
+    /// gives up its tracker where Go leaves it attached (A1). Does nothing when `child` is not
+    /// attached to a parent.
+    // glue: the zero-and-detach of an executor's tracker at Close, keeping its max (A1)
+    pub fn zero_and_detach_keeping_max(child: &Arc<Tracker>) -> Result<(), Error> {
+        if let Some(parent) = child.get_parent() {
+            let (label, max) = (child.label(), child.max_consumed());
+            let mut closed = parent.closed_children.lock();
+            match closed.iter_mut().find(|(l, _)| *l == label) {
+                Some(entry) => entry.1 = entry.1.max(max),
+                None => closed.push((label, max)),
+            }
+        }
+        child.replace_bytes_used(0)?;
+        child.detach_without_resetting_killer()
+    }
+
+    /// The max consumed bytes of a child labelled `label` that was zeroed and detached at its
+    /// executor's `Close` ([`Tracker::zero_and_detach_keeping_max`]); the largest when several
+    /// were.
+    // glue: lookup of a closed child's max consumed bytes (EXPLAIN ANALYZE, A1)
+    pub fn closed_child_max_consumed(&self, label: isize) -> Option<i64> {
+        let closed = self.closed_children.lock();
+        closed.iter().find(|(l, _)| *l == label).map(|(_, m)| *m)
     }
 }
 
@@ -1214,5 +1247,37 @@ mod limit_tests {
             killer.get_kill_signal(),
             crate::sqlkiller::UnspecifiedKillSignal
         );
+    }
+}
+
+#[cfg(test)]
+mod closed_children_tests {
+    use super::*;
+
+    /// A child zeroed and detached at its executor's `Close` leaves its label and max consumed
+    /// bytes on the parent (the largest when one label closes twice); the parent's balance
+    /// drops to zero, and reusing the parent forgets them.
+    #[test]
+    fn zero_and_detach_keeps_the_max_on_the_parent() {
+        let parent = new_tracker(LabelForSQLText, -1);
+        let child = new_tracker(7, -1);
+        child.attach_to(&parent).unwrap();
+        child.consume(300).unwrap();
+        child.consume(-200).unwrap();
+        assert_eq!(parent.closed_child_max_consumed(7), None);
+        Tracker::zero_and_detach_keeping_max(&child).unwrap();
+        assert!(parent.search_tracker_without_lock(7).is_none());
+        assert_eq!(parent.closed_child_max_consumed(7), Some(300));
+        assert_eq!(parent.bytes_consumed(), 0);
+        let again = new_tracker(7, -1);
+        again.attach_to(&parent).unwrap();
+        again.consume(100).unwrap();
+        Tracker::zero_and_detach_keeping_max(&again).unwrap();
+        assert_eq!(parent.closed_child_max_consumed(7), Some(300));
+        // A detached tracker has no parent to keep it.
+        Tracker::zero_and_detach_keeping_max(&again).unwrap();
+        let mut parent = Arc::try_unwrap(parent).unwrap();
+        parent.reset_for_reuse();
+        assert_eq!(parent.closed_child_max_consumed(7), None);
     }
 }

@@ -175,6 +175,7 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 | 5 | `backoff{…}`、`rpc_errors`、`<类型>_backoff` 中各项的顺序：Go 随机，Rust 按键排序 | `select_result.go:1126-1137`、client-go `region_request.go:245-254`、`snapshot.go:1339` | 不消失 | M-MAPORDER，维护者已定 |
 | 6 | 内存调试模式下报 `blocked`（Go 正常执行并在第一行 memory 后加 "(Total: …)"） | `explain.go:108-124`，`common_plans.go:976-982` | 不定 | 暂不支持并有跟踪（第九条 1(a) 不在此列），见 §9.2 |
 | 7 | `FORMAT='true_card_cost'` 报 `blocked` | `common_plans.go:931-970` | `VS-Explain-Misc` | 同上 |
+| 8 | 并行 HashAgg（及其上的算子）的 `loops`：组数少于 final worker 数时，Go 每次都相同（`murmur3 % n` 分区，确定），Rust 随语句变（N6 的分组表用每条语句随机种子的 foldhash 与乘移分区，几个组落进同一个 final worker 的概率不为 0，这个 worker 只交一个 chunk，`loops` 少 1）。例：§4.4 `hash_agg_group_by_many_tasks`，2 组、5 个 final worker，Go 20/20 次 `loops:3`，Rust 约 1/5 次 `loops:2`。结果行相同 | `agg_hash_partial_worker.go:226`、`agg_hash_final_worker.go:145-177`；Rust `crates/executor/src/aggregate/core/flat.rs:437`（EXC-N6，`specs/exceptions/N6-hashagg/spec.md` §4.3 第 2–3 步） | 待定 | 改 N6 例外（固定种子不够，要与 Go 相同必须用 murmur3 分区），需维护者 / 负责人决定，见 §9.2 第 11 条 |
 
 内部差异（用户看不到）：渲染时机（§4.1）；`build_explain` 在不带 ANALYZE 时不构建子执行器、改为在计划副本上做构建时的写入（已有，`builder.rs:534-545`）。
 
@@ -241,6 +242,8 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
     - `executeAnalyzeExec` 的 `defer Close` 写成函数最后一步（所有路径都经过，中间没有提前返回）：异步的 `Close` 不能放在 drop guard 里。单测覆盖 `Next` 出错、`Close` 出错、两者都出错（`a, b`）与正常结束。
     - 集合为 nil 时在建 `ExplainExec` 的基础执行器之前新建（基础执行器的统计持有语句上下文的句柄，之后语句上下文就不能原地写了）；Go 先建基础执行器，但 EXPLAIN 的 id 为 0，不取统计，结果相同。
     - §8 第 1 条的测试：`crates/session/src/tests/sbtest_results.rs::executors_record_into_the_statement_contexts_runtime_stats_coll`（构建时取的基本统计与通过 `ExecCtx.stmt` 注册的 HashAgg 统计都在会话语句上下文的集合中，第二次运行复用集合后仍成立）。mock store 不返回执行明细，cop 统计的归属在集群上对照。
+11. **执行器在 `Close` 时摘下的 tracker 仍显示内存**（2026-12-07，维护者定；内部表示，输出与 Go 相同）：投影、排序、hash join、index join、index hash join 的执行器在 `Close` 时把自己的内存 / 磁盘 tracker 清零并从语句 tracker 上摘下（N3 §3.5、A1，`crates/executor/src/final_detach.rs`；Go 的 `Close` 不摘，`getRuntimeInfo` 的 `SearchTrackerWithoutLock(id)` 在执行后仍能找到并取 `MaxConsumed`）。保留摘下的设计，摘下前把"label → 最大消耗"记在父 tracker（即语句 tracker）上（`Tracker::zero_and_detach_keeping_max`；同一 label 多次时取最大；语句 tracker 复用时清空）。`getRuntimeInfoStr` 找不到活的 tracker 时查这张表，所以 `memory` / `disk` 是否为 `N/A` 与 Go 相同。测试：`crates/memory/src/tracker.rs::closed_children_tests`，`crates/session/src/tests/join_results.rs::explain_analyze_shows_memory_of_executors_closed_before_render`（五种执行器各一条语句）。
+    - HashAgg 的 `loops`（§6 第 8 条）：原因在 N6 例外的分区函数，不是 goroutine 时序；Go 是确定的。未改，等决定。
 
 ---
 
