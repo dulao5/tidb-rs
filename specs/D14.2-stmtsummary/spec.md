@@ -423,6 +423,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **指标**：慢查询相关的 cop 直方图没有在 tidb-metrics 注册，SL-1 不写；`tidb_server_slow_query_process_duration_seconds` 由原型对两个栈都记录。
 - **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。
 - **集群表**：如果 tidb-rs 在拓扑中登记为 TiDB 实例，Go 的 `cluster_slow_query` 会向它请求；这一点未核对，不在本节范围。
+- **`TABLE_NAMES` 保持 Go v8.5.8 行为（#892）**：Go v8.5.8 的 `StmtCtx.Tables` / `statements_summary.TABLE_NAMES` 直接由 `GetDBTableInfo(visitInfo)` 生成，顺序按 `ON`/`WHERE` 等表达式访问列的先后决定；对 `SELECT COUNT(*)` 这类不访问任何列的语句，Go 只在 `expressionRewriter.Leave` 匹配小写函数名 `v.F == "count"` 时调用 `collectPrivsForCount` 写入表记录，因此大写 `SELECT COUNT(*)` 在 Go 中得到空串（读表返回 `NULL`），小写 `SELECT count(*)` 才记录表名。tidb-rs 因裁决 R29（#438）在数据源和 PointGet 入口统一登记了表级读权限 `("*", 1142)`；为避免该登记改变 `TABLE_NAMES` 的内容和顺序，同时不改动 R29 的权限检查，这些仅由 R29 新增的 `VisitInfo` 项标记为 `r29_only`（若小写 `count(...)` 在 Go 路径也会登记则取消标记），`get_db_table_info` 跳过 `r29_only` 项，从而在保持 R29 1142 权限拒绝不变的前提下与 Go v8.5.8 的 `TABLE_NAMES`（含大写 `SELECT COUNT(*)` 为空）逐字一致。
 
 ### 5.8 维护者已定
 
