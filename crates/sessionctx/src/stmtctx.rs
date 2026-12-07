@@ -557,6 +557,11 @@ pub struct StatementContext {
     /// planner sets it through the shared statement context.
     // glue: TiFlash re-plan marker (ruling R61)
     pub tiflash_access_path_kept: AtomicBool,
+    /// Whether this statement is being planned again with TiKV-only access paths after its
+    /// first planning stopped at a TiFlash / MPP boundary (no Go counterpart; ruling R61, D05.3
+    /// spec §12). The plan stands in for Go's TiFlash plan, which the plan cache does not keep.
+    // glue: TiFlash re-plan marker (ruling R61)
+    pub tiflash_replanned: AtomicBool,
     /// StaleTSOProvider is used to provide stale timestamp oracle for read-only queries.
     stale_tso_provider: Arc<Mutex<StaleTSOProvider>>,
     /// RelatedTableIDs records all table ids processing in this stmt.
@@ -719,6 +724,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         use_chunk_alloc: Arc::new(AtomicBool::new(false)),
         tiflash_engine_removed_due_to_strict_sql_mode: false,
         tiflash_access_path_kept: AtomicBool::new(false),
+        tiflash_replanned: AtomicBool::new(false),
         stale_tso_provider: Arc::new(Mutex::new(StaleTSOProvider::default())),
         related_table_ids: HashSet::new(),
         for_share_lock_enabled_by_noop: false,
@@ -923,6 +929,7 @@ impl StatementContext {
             use_chunk_alloc,
             tiflash_engine_removed_due_to_strict_sql_mode,
             tiflash_access_path_kept,
+            tiflash_replanned,
             stale_tso_provider,
             related_table_ids: _, // kept across Reset (Go stmtctx.go:577); cleared in ResetContextOfStmt
             for_share_lock_enabled_by_noop,
@@ -1077,6 +1084,7 @@ impl StatementContext {
         use_chunk_alloc.store(false, Ordering::SeqCst);
         *tiflash_engine_removed_due_to_strict_sql_mode = false;
         tiflash_access_path_kept.store(false, Ordering::SeqCst);
+        tiflash_replanned.store(false, Ordering::SeqCst);
 
         if let Some(provider) = Arc::get_mut(stale_tso_provider) {
             provider

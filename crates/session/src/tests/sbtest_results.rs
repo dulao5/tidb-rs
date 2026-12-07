@@ -3505,9 +3505,9 @@ fn sbtest1_with_tiflash_replica() -> tidb_model::TableInfo {
     t
 }
 
-/// [`sysbench_session`] whose `sbtest1` has an available TiFlash replica.
+/// [`sysbench_cached_session`] whose `sbtest1` has an available TiFlash replica.
 fn sysbench_tiflash_session() -> (Arc<MockStore>, Session) {
-    let (store, mut s) = sysbench_session();
+    let (store, mut s) = sysbench_cached_session();
     s.set_domain_info_schema(info_schema_with_sbtest1(sbtest1_with_tiflash_replica()));
     (store, s)
 }
@@ -3593,15 +3593,30 @@ fn tiflash_boundary_is_planned_again_with_tikv_paths() {
     assert_eq!(tasks, vec!["root", "cop[tikv]"], "{rows:?}");
     assert_eq!(engines(&s), engines_before);
 
-    // A prepared statement (EXECUTE goes through Compile too).
+    // A prepared statement (EXECUTE goes through Compile too). Go's plan is a TiFlash plan,
+    // which the plan cache does not keep: every EXECUTE misses with Go's warning.
     let info = block_on(s.prepare_stmt("SELECT id, c FROM sbtest1 WHERE id > ?")).unwrap();
-    let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![new_int_datum(95)]).unwrap();
-    assert_eq!(cols, vec![col_id(), col_c()]);
-    let want: Vec<Vec<String>> = (96..=100)
-        .map(|id| vec![id.to_string(), format!("c{id}")])
-        .collect();
-    assert_eq!(rows, want);
-    assert_eq!(engines(&s), engines_before);
+    for _ in 0..2 {
+        let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![new_int_datum(95)]).unwrap();
+        assert_eq!(cols, vec![col_id(), col_c()]);
+        let want: Vec<Vec<String>> = (96..=100)
+            .map(|id| vec![id.to_string(), format!("c{id}")])
+            .collect();
+        assert_eq!(rows, want);
+        assert!(!s.vars().found_in_plan_cache, "FoundInPlanCache");
+        let warns: Vec<String> = s
+            .vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .map(|w| String::from_utf8_lossy(&w.err.error()).into_owned())
+            .collect();
+        assert_eq!(
+            warns,
+            vec!["skip prepared plan-cache: TiFlash plan is un-cacheable".to_owned()]
+        );
+        assert_eq!(engines(&s), engines_before);
+    }
     s.drop_prepared_stmt(info.stmt_id).unwrap();
 }
 

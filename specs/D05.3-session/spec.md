@@ -473,6 +473,8 @@ VS1-20 时记下的三处可观察差别（新栈不走短路径，Lucky 评审 
 
 重新规划时：截掉第一次规划追加的 warning；把会话生效的隔离读引擎集合（Go 的 `SessionVars.IsolationReadEngines`）临时去掉 TiFlash，效果等于 Go 中设 `tidb_isolation_read_engines = 'tikv,tidb'`；系统变量的值不改（`SELECT @@tidb_isolation_read_engines` 看到的仍是用户的设置）；然后再调用一次 `Compile`。`Compile` 的循环结束后恢复原来的集合；万一规划中 panic、没来得及恢复，下一条语句开始时恢复。重新规划后仍停在边界的，按原来的方式回退或报错。
 
+重新规划时还在语句上下文记一个标记（`tiflash_replanned`，胶水）。预处理语句的 plan cache 判断（`isPlanCacheable`）见到这个标记，在 Go 原有的三项检查（`LIMIT ?` 开关、子查询开关、计划大小）之后、检查计划树之前返回"不可缓存，原因 `TiFlash plan is un-cacheable`"：这个计划替代的是 Go 的 TiFlash 计划，Go 的 `isPhysicalPlanCacheable` 在 TiFlash 的 TableReader 处给出同样的回答（`plan_cacheable_checker.go:584-587`）。这样 EXECUTE 的 warning（`skip prepared plan-cache: TiFlash plan is un-cacheable`）和"不进 plan cache、每次重新规划"都与 Go 相同。近似之处：Go 的计划树里若在 TiFlash 读之前先遇到其他不可缓存的算子，原因会不同；TPC-H 的 12 条都是本原因（端到端核对过）。
+
 只在规划阶段：重新规划之前没有执行器打开。第一次规划中执行过的非关联子查询只读数据，退回原型时同样会再执行，与现在相同。预处理语句的 EXECUTE 也经过 `Compile`，同样重试；plan cache 的键含隔离读引擎，两种计划不会混用。默认的 `--new-stack=off` 不建新会话，不经过这里。
 
 ### 12.3 用户可见的差异（裁定 R61）
@@ -485,7 +487,7 @@ MPP 执行（#853）完成后，Go 选 TiFlash / MPP 的语句新栈能照样规
 
 ### 12.5 测试
 
-- `tiflash_boundary_is_planned_again_with_tikv_paths`：`sbtest1` 带可用的 TiFlash 副本；不经重试的 `Compile` 停在 TiFlash / MPP 边界，守卫判断应重试；经会话执行：结果行与列元数据和没有副本时相同（100 行），EXPLAIN 是 TiKV 计划，执行后生效的引擎集合和系统变量都不变；预处理语句的 EXECUTE 同样执行。
+- `tiflash_boundary_is_planned_again_with_tikv_paths`：`sbtest1` 带可用的 TiFlash 副本；不经重试的 `Compile` 停在 TiFlash / MPP 边界，守卫判断应重试；经会话执行：结果行与列元数据和没有副本时相同（100 行），EXPLAIN 是 TiKV 计划，执行后生效的引擎集合和系统变量都不变；预处理语句的 EXECUTE 执行两次，都不命中 plan cache，都带 Go 的 warning `skip prepared plan-cache: TiFlash plan is un-cacheable`。
 - `tiflash_only_engines_are_not_planned_again`：`tidb_isolation_read_engines = 'tiflash'` 时不重试，仍报边界错误，引擎集合不变。
 - `tiflash_replan_guard_takes_only_tiflash_boundaries`：守卫只接受上面三个块；其他块（如 `D12.2`）、非 blocked 错误、没有 TiFlash 路径、已经重试过、强制 MPP、引擎不含 TiKV 或不含 TiFlash 时都不重试。
 - 端到端：带 TiFlash 节点的 playground 上跑每周测试的 `tiflash` 部分（`tools/weekly/tiflash_tpch.py`），上述 12 条在 fallback 和 strict 下执行且结果与 Go 一致，`tools/weekly/tiflash-expected.json` 相应调低。

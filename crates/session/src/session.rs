@@ -566,6 +566,11 @@ fn begin_replan_without_tiflash(
     let saved = engines.clone();
     engines.remove(&tidb_base::kv::TiFlash);
     core.sctx.tiflash_replan_saved_engines.get_or_insert(saved);
+    core.sctx
+        .vars
+        .stmt_ctx()
+        .tiflash_replanned
+        .store(true, Ordering::SeqCst);
     core.reset_plan_ctx();
 }
 
