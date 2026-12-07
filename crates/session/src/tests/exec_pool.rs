@@ -99,6 +99,23 @@ fn executor_tasks_run_on_the_session_exec_pool() {
         per_next: WORK,
         checkpoints: false,
     };
+    // The statements run longer than the slow log threshold, and their hand-built plans (a
+    // sort over a mock reader) have no statistics, which the slow log's plan encoding needs:
+    // the slow log is off while the test runs (no test of this binary reads it).
+    struct SlowLogOff;
+    impl Drop for SlowLogOff {
+        fn drop(&mut self) {
+            tidb_base::config::get_global_config()
+                .instance
+                .enable_slow_log
+                .store(true);
+        }
+    }
+    tidb_base::config::get_global_config()
+        .instance
+        .enable_slow_log
+        .store(false);
+    let _slow_log_off = SlowLogOff;
     for topology in [Topology::Steal, Topology::NoSteal] {
         let rt = runtime(topology);
         let store = MockStore::new(10);

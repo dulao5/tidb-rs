@@ -63,6 +63,13 @@ pub trait SessionContext: Send {
         let killer = self.sql_killer();
         KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle())
     }
+    /// `GoCtx.Value(execdetails.StmtExecDetailKey)`: the statement's execution details the
+    /// server records (the time spent writing the response), read by the slow log. `None`:
+    /// a context without the value (not a statement of a client connection).
+    // glue: the GoCtx value StmtExecDetailKey (M-GOCTX)
+    fn stmt_exec_details(&self) -> Option<tidb_execdetails::execdetails::StmtExecDetails> {
+        None
+    }
     /// `GetSessionManager()` for `KILL` statement execution (`N0` interface inversion).
     // glue: SessionManager accessor on SessionContext
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {

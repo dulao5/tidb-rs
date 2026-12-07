@@ -12,9 +12,10 @@
 //!   executor is opened (N3).
 //!
 //! Not on the read-only node's path, so not ported here (no function of VS1-13): the
-//! pessimistic DML / SELECT FOR UPDATE retry loop, foreign key cascades, the slow log and the
-//! statement summary (D14.2), Top SQL (D14.2), the plan replayer dump task, audit plugins,
-//! the runaway checker (N10). The plan replayer capture check is ported and runs before the
+//! pessimistic DML / SELECT FOR UPDATE retry loop, foreign key cascades, Top SQL (D14.2), the
+//! plan replayer dump task, audit plugins, the runaway checker (N10). The slow log
+//! (`LogSlowQuery`) and the statements summary (`SummaryStmt`) are D14.2's (the statements
+//! summary and slow log block); the slow log items are filled in `adapter_slow_log`. The plan replayer capture check is ported and runs before the
 //! statement executes (`check_plan_replayer_capture`).
 
 use std::sync::Arc;
@@ -33,11 +34,17 @@ use tidb_planner::PhysicalKind;
 use tidb_sessionctx::sessionstates::QueryInfo;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
+use tidb_sessionctx::variable::hook_state::GlobalSlowLogRateLimit;
 use tidb_sessionctx::variable::session_state::PlanReplayerTaskKey;
-use tidb_sessionctx::variable::slow_log::{SlowLogPlanPrefix, SlowLogPlanSuffix};
+use tidb_sessionctx::variable::slow_log::{
+    SlowLogPlanPrefix, SlowLogPlanSuffix, SlowQueryLogItems,
+};
 use tidb_types::field_name::FieldName;
 use tidb_types::field_name::NameSlice;
 
+use crate::adapter_slow_log::{
+    check_slow_log_boundary, set_slow_log_items, slow_log_forced, slow_log_rules_in_effect,
+};
 use crate::builder::new_executor_builder;
 use crate::detach::detach;
 use crate::exec::ExecCtx;
@@ -202,12 +209,9 @@ impl RecordSet {
     }
 
     /// OnFetchReturned implements commandLifeCycle#OnFetchReturned
-    ///
-    /// `LogSlowQuery` is the slow log (D14.2): nothing is logged.
-    // go: recordSet.OnFetchReturned L1
-    pub fn on_fetch_returned(&self) {
-        // a.stmt.LogSlowQuery(a.txnStartTS, len(a.lastErrs) == 0, true)
-        // glue: stub, blocked-by:D14.2 (slow log)
+    // go: recordSet.OnFetchReturned L2 (the statement and the session are passed in)
+    pub fn on_fetch_returned(&self, stmt: &ExecStmt, sctx: &mut dyn SessionContext) {
+        stmt.log_slow_query(sctx, self.txn_start_ts, self.last_errs.is_empty(), true);
     }
 
     /// TryDetach creates a new `RecordSet` which doesn't depend on the current session
@@ -451,6 +455,8 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
+        // The slow log rules and rate limiter are boundaries: checked before anything runs.
+        check_slow_log_boundary(sctx)?;
         let start_ts = sctx.get_stmt_read_ts().await?;
         Self::stmt_ctx_mut(sctx).priority = HighPriority;
 
@@ -648,6 +654,8 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function); it reads the plan digest computed above, as in Go.
         self.check_plan_replayer_capture(sctx)?;
+        // The slow log rules and rate limiter are boundaries: checked before anything runs.
+        check_slow_log_boundary(sctx)?;
 
         let mut e = self.build_executor(sctx).await?;
 
@@ -959,7 +967,7 @@ impl ExecStmt {
     /// 3. record execute duration metric.
     /// 4. update the `PrevStmt` in session variable.
     /// 5. reset `DurationParse` in session variable.
-    // go: ExecStmt.FinishExecuteStmt L2 (no slow log / summary / Top SQL / plan replayer: D14.2; no commit details: read-only)
+    // go: ExecStmt.FinishExecuteStmt L2 (no Top SQL; the plan replayer capture runs before execution; no commit details: read-only)
     pub fn finish_execute_stmt(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -967,7 +975,6 @@ impl ExecStmt {
         err: Option<&Error>,
         has_more_results: bool,
     ) {
-        let _ = (txn_ts, has_more_results);
         // a.checkPlanReplayerCapture(txnTS): run before the statement executes, in `Exec` /
         // `PointGet` (see check_plan_replayer_capture).
         // Commit / lock-keys runtime stats and the write-throughput SLI: the write path.
@@ -978,14 +985,16 @@ impl ExecStmt {
             Self::stmt_ctx_mut(sctx).set_plan(Some(plan));
         }
         // `LowSlowQuery` and `SummaryStmt` must be called before recording `PrevStmt`.
-        // a.LogSlowQuery / a.observeStmtFinishedForTopSQL: D14.2.
+        // a.observeStmtFinishedForTopSQL: Top SQL (D14.2).
         // glue: a statement that stops at a boundary stub (`blocked`) is not finished on the
         // new stack: in fallback mode the prototype runs it again, so recording it here would
-        // count a failure that never happened, and keying the next COMMIT to it (the
-        // PrevStmtDigest written by `summary_stmt`) would be wrong.
+        // count a failure that never happened (or write its slow log twice), and keying the
+        // next COMMIT to it (the PrevStmtDigest written by `summary_stmt`) would be wrong.
         let stopped_at_boundary = err.is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some());
         if !stopped_at_boundary {
-            self.summary_stmt(sctx, err.is_none());
+            let succ = err.is_none();
+            self.log_slow_query(sctx, txn_ts, succ, has_more_results);
+            self.summary_stmt(sctx, succ);
         }
         // TiFlash query counters: TiFlash is DEF.MPP.
         self.update_prev_stmt(sctx);
@@ -1152,11 +1161,6 @@ impl ExecStmt {
         Ok(s)
     }
 
-    /// updatePrevStmt is equivalent to `sessVars.PrevStmt = FormatSQL(a.GetTextToLog(false))`
-    ///
-    /// `SessionVars.PrevStmt` (read by the slow log and `@@tidb_last_query_info`'s neighbours)
-    /// is not in tidb-sessionctx yet (D05.2 kept it with the slow log, D14.2).
-    // go: ExecStmt.updatePrevStmt L2 (boundary stub, blocked-by:D14.2)
     /// `stmtctx.GetStmtLabel(ctx, a.StmtNode)`; a statement without a node (only test
     /// doubles) has Go's label of a nil node, "other".
     // glue: the GetStmtLabel call of Exec / PointGet / SummaryStmt
@@ -1165,6 +1169,75 @@ impl ExecStmt {
             Some(node) => tidb_sessionctx::stmtctx::get_stmt_label(node),
             None => Ok("other".to_owned()),
         }
+    }
+
+    /// LogSlowQuery is used to print the slow query in the log files.
+    ///
+    /// The slow log rules and the rate limiter are not ported: a statement they would judge
+    /// stops before it executes (`check_slow_log_boundary`); if they are set while it runs,
+    /// its record is not written (the stubs below).
+    // go: ExecStmt.LogSlowQuery L2 (rules and the rate limiter are boundaries; no runtime/trace; the metrics are the prototype's; Domain.LogSlowQuery is a stub)
+    pub fn log_slow_query(
+        &self,
+        sctx: &mut dyn SessionContext,
+        txn_ts: u64,
+        succ: bool,
+        has_more_results: bool,
+    ) {
+        let cfg = tidb_base::config::get_global_config();
+        let retry_count = u64::from(self.retry_count);
+        let sess_vars = sctx.get_session_vars_mut();
+        let mut match_rules = sess_vars.stmt_ctx().stmt_hints.write_slow_log;
+        // The statement context is shared while a record set is open (a cursor fetch): the
+        // two fields are then given to the items directly (below).
+        if let Some(stmt_ctx) = sess_vars.try_stmt_ctx_mut() {
+            stmt_ctx.exec_success = succ;
+            stmt_ctx.exec_retry_count = retry_count;
+        }
+        if !match_rules {
+            // If the level is Debug, or trace is enabled, print slow logs anyway.
+            let force = slow_log_forced();
+            if !cfg.instance.enable_slow_log.load() && !force {
+                return;
+            }
+            if slow_log_rules_in_effect(sess_vars) {
+                // Rules set while the statement ran (the boundary check before it found none).
+                // glue: stub of pkg/executor/adapter_slow_log.go PrepareSlowLogItemsForRules and ShouldWriteSlowLog, blocked-by:D14.2 (slow log rules are not ported: the record is not written)
+                return;
+            }
+            let threshold = Duration::from_millis(cfg.instance.slow_threshold).as_nanos() as i64;
+            match_rules = sess_vars.get_total_cost_duration() >= threshold;
+            if !match_rules && !force {
+                return;
+            }
+        }
+
+        if !GlobalSlowLogRateLimit.load().is_infinite() {
+            // A rate limit set while the statement ran (the boundary check before it found
+            // none).
+            // glue: stub of golang.org/x/time/rate Limiter.Allow (variable.GlobalSlowLogRateLimiter), blocked-by:D14.2 (the slow log rate limiter is not ported: the record is not written)
+            return;
+        }
+
+        let mut slow_items = SlowQueryLogItems::default();
+        set_slow_log_items(self, sctx, txn_ts, has_more_results, &mut slow_items);
+        slow_items.succ = succ;
+        slow_items.exec_retry_count = retry_count;
+        let slow_log = sctx.get_session_vars_mut().slow_log_format(&slow_items);
+        if let Some(logger) = tidb_log::slow_query_logger() {
+            logger.warn(&slow_log);
+        }
+
+        // `if !matchRules { return }`, then the metrics and the domain's list, of which
+        // nothing is done here:
+        // - TotalQueryProcHistogram{General,Internal}: the prototype's statement metrics
+        //   observe tidb_server_slow_query_process_duration_seconds for both stacks, so it is
+        //   not observed again here. TotalCopProcHistogram / TotalCopWaitHistogram /
+        //   CopMVCCRatioHistogramGeneral are not registered in tidb-metrics yet.
+        // - dom.LogSlowQuery(&domain.SlowQueryInfo{...}): the domain's top-N slow queries of
+        //   ADMIN SHOW SLOW.
+        // glue: stub of pkg/domain/domain.go Domain.LogSlowQuery, blocked-by:D12.12 (ADMIN SHOW SLOW's in-memory slow query list is not on the executor's session)
+        let _ = match_rules;
     }
 
     /// SummaryStmt collects statements for information_schema.statements_summary
@@ -1317,6 +1390,11 @@ impl ExecStmt {
             .apply(sctx.into_inner().get_session_vars_mut().stmt_ctx_mut());
     }
 
+    /// updatePrevStmt is equivalent to `sessVars.PrevStmt = FormatSQL(a.GetTextToLog(false))`
+    ///
+    /// `SessionVars.PrevStmt` (read by the slow log and `@@tidb_last_query_info`'s neighbours)
+    /// is not in tidb-sessionctx yet (D05.2 kept it with the slow log, D14.2).
+    // go: ExecStmt.updatePrevStmt L2 (boundary stub, blocked-by:D14.2)
     fn update_prev_stmt(&self, sctx: &mut dyn SessionContext) {
         let _ = sctx;
         // glue: stub, blocked-by:D14.2 (SessionVars.PrevStmt)
@@ -1365,13 +1443,12 @@ fn flat_plan_of(stmt_ctx: &StatementContext) -> (Option<Arc<FlatPhysicalPlan>>, 
 /// [`binary_plan_str_from_flat_plan`]); nothing is written then.
 ///
 /// The callers are the statements summary (through [`binary_plan_of`]) and the slow log
-/// (`LogSlowQuery`), which comes with a later part of the slow log work (spec D14.2 §5.5, the
-/// slow log writer).
+/// (`SetSlowLogItems`, with `tidb_generate_binary_plan` on).
 // go: getBinaryPlan L1 [M-CTX]
 pub fn get_binary_plan(sctx: &mut dyn SessionContext) -> Result<String, Error> {
     let mut writes = EncodedPlanWrites::default();
     let res = binary_plan_of(sctx, &mut writes);
-    writes.apply(sctx.get_session_vars_mut().stmt_ctx_mut());
+    writes.apply_if_unshared(sctx);
     res
 }
 
@@ -1409,8 +1486,7 @@ fn binary_plan_of(
 /// getPlanTree will try to get the select plan tree if the plan is select or the select plan
 /// of delete/update/insert statement.
 ///
-/// The caller is the slow log (`LogSlowQuery` through `SetSlowLogItems`), which comes with a
-/// later part of the slow log work (spec D14.2 §5.5, the slow log writer).
+/// The caller is the slow log (`LogSlowQuery` through `SetSlowLogItems`).
 // go: getPlanTree L1 [M-CTX]
 pub fn get_plan_tree(sctx: &mut dyn SessionContext) -> String {
     let cfg = tidb_base::config::get_global_config();
@@ -1434,7 +1510,7 @@ fn get_encoded_plan(
     gen_hint: bool,
 ) -> (String, Result<String, Error>) {
     let (encoded_plan, hint_str, writes) = encoded_plan_of(sctx, gen_hint);
-    writes.apply(sctx.get_session_vars_mut().stmt_ctx_mut());
+    writes.apply_if_unshared(sctx);
     (encoded_plan, hint_str)
 }
 
@@ -1459,6 +1535,16 @@ impl EncodedPlanWrites {
         }
         if let Some(binary_plan) = self.binary_plan {
             stmt_ctx.set_binary_plan(binary_plan);
+        }
+    }
+
+    /// [`Self::apply`] when the statement context is not shared. It is shared while a record
+    /// set is open (the slow log of a cursor fetch, `recordSet.OnFetchReturned`): the values
+    /// are then not kept and are made again when asked for.
+    // glue: the deferred writes of getEncodedPlan / getBinaryPlan while a record set may be open
+    fn apply_if_unshared(self, sctx: &mut dyn SessionContext) {
+        if let Some(stmt_ctx) = sctx.get_session_vars_mut().try_stmt_ctx_mut() {
+            self.apply(stmt_ctx);
         }
     }
 }
@@ -1514,15 +1600,20 @@ pub fn get_plan_digest(sctx: &mut dyn SessionContext) -> (String, Digest) {
             return (normalized.to_owned(), plan_digest.clone());
         }
     }
-    let flat = get_flat_plan(sctx.get_session_vars_mut().stmt_ctx_mut());
+    // The statement context is shared while a record set is open (the slow log of a cursor
+    // fetch): the flat plan and the digest are then not kept.
+    let flat = match sctx.get_session_vars_mut().try_stmt_ctx_mut() {
+        Some(stmt_ctx) => get_flat_plan(stmt_ctx),
+        None => flat_plan_of(sctx.get_session_vars().stmt_ctx()).0,
+    };
     let (normalized, plan_digest) = {
         let parts = sctx.get_plan_ctx();
         let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
         normalize_flat_plan(&ctx, flat.as_deref())
     };
-    sctx.get_session_vars_mut()
-        .stmt_ctx_mut()
-        .set_plan_digest(normalized.clone(), Some(plan_digest.clone()));
+    if let Some(stmt_ctx) = sctx.get_session_vars_mut().try_stmt_ctx_mut() {
+        stmt_ctx.set_plan_digest(normalized.clone(), Some(plan_digest.clone()));
+    }
     (normalized, plan_digest)
 }
 

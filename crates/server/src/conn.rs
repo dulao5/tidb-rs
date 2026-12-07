@@ -2075,6 +2075,11 @@ impl ClientConn {
         if let Some(k) = killer.as_ref() {
             k.reset();
         }
+        // vars.SQLCPUUsages.ResetCPUTimes(): the TiDB / TiKV CPU times of the slow log
+        // (`Tidb_cpu_time`, `Tikv_cpu_time`) are per command.
+        if let Some(se) = self.ctx.as_ref().and_then(|c| c.as_tidb_session()) {
+            se.vars().sql_cpu_usages.reset_cpu_times();
+        }
         let _guard = DispatchGuard {
             limiter,
             token,
@@ -2814,6 +2819,22 @@ impl ClientConn {
             .await
     }
 
+    /// `context.WithValue(ctx, execdetails.StmtExecDetailKey, &stmtDetail)` (M-GOCTX): the
+    /// statement's `StmtExecDetails` as the new stack's session reads it (the slow log's
+    /// `Write_sql_response_total`). Go shares one pointer between the context and the writer;
+    /// here the value is copied to the session when the statement starts and again before its
+    /// result set is closed.
+    // glue: the StmtExecDetailKey context value (M-GOCTX)
+    pub(crate) fn set_stmt_exec_details(&mut self, stmt_detail: StmtExecDetails) {
+        if let Some(se) = self
+            .ctx
+            .as_deref_mut()
+            .and_then(|ctx| ctx.as_tidb_session_mut())
+        {
+            se.set_stmt_exec_details(Some(stmt_detail));
+        }
+    }
+
     // go-part: clientConn.handleStmt L2
     async fn handle_stmt_with_source_bytes(
         &mut self,
@@ -2825,6 +2846,7 @@ impl ClientConn {
         // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Starting) at pkg/server/conn.go:2116
 
         let mut stmt_detail = StmtExecDetails::default();
+        self.set_stmt_exec_details(stmt_detail);
         let checking_alive = self.ctx.as_ref().is_some_and(|c| {
             c.check_connection_alive_during_execute()
                 || c.as_tidb_session().is_some_and(|se| {
@@ -2885,6 +2907,9 @@ impl ClientConn {
             let res = self
                 .write_result_set(&mut *result_set, false, status, 0, Some(&mut stmt_detail))
                 .await;
+            // Go's StmtExecDetails is a pointer in the context: the write time is read by the
+            // slow log when the result set closes.
+            self.set_stmt_exec_details(stmt_detail);
             if !result_set.is_closed()
                 && let Some(ctx) = self.ctx.as_deref_mut()
             {

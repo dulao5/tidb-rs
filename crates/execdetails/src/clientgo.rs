@@ -525,6 +525,17 @@ impl ResolveLockDetail {
     }
 }
 
+/// `ExecDetails` contains execution detail info (the request context value `ExecDetailsKey`
+/// that the slow log's `KV_total`, `PD_total` and `Backoff_total` read). The fields are
+/// nanosecond counts, as in Go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecDetails {
+    pub backoff_count: i64,
+    pub backoff_duration: i64,
+    pub wait_kv_resp_duration: i64,
+    pub wait_pd_resp_duration: i64,
+}
+
 /// `RUDetails` contains RU detail info.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RUDetails {

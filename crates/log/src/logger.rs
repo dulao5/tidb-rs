@@ -1,5 +1,5 @@
 //! Unified runtime logger core, atomic hot-swap (`replace_logger`), `ErrVerboseLogger`,
-//! `GeneralLogger`, reserved `SlowQueryLogger` sink, and `ContextLogger`.
+//! `GeneralLogger`, `SlowQueryLogger` (slow_query_logger.rs), and `ContextLogger`.
 //!
 //! go-file: pkg/util/logutil/log.go
 
@@ -17,6 +17,7 @@ use crate::bridges;
 use crate::encoder::{self, EncoderConfig, Entry, LogFormat, OwnedLogField};
 use crate::panic_hook;
 use crate::sink::{self, LogSink, StdoutSink};
+use crate::slow_query_logger::{SlowQueryLogger, new_slow_query_logger};
 
 /// Immutable snapshot of active logger settings and sinks swapped atomically by `replace_logger`.
 pub struct LoggerState {
@@ -27,8 +28,9 @@ pub struct LoggerState {
     pub config: LogConfig,
     pub main_sink: Arc<dyn LogSink>,
     pub general_sink: Arc<dyn LogSink>,
-    /// Reserved sink for `D14.2` slow query logger (`log.slow-query-file`).
-    pub slow_query_sink: Option<Arc<dyn LogSink>>,
+    /// The slow query logger (`log.slow-query-file`); `None` before the logger is
+    /// initialized (nothing is written then).
+    pub slow_query: Option<Arc<SlowQueryLogger>>,
 }
 
 impl LoggerState {
@@ -42,7 +44,7 @@ impl LoggerState {
             config: LogConfig::default(),
             general_sink: Arc::clone(&main_sink),
             main_sink,
-            slow_query_sink: None,
+            slow_query: None,
         }
     }
 
@@ -51,6 +53,7 @@ impl LoggerState {
         keyspace_name: &str,
         override_main: Option<Arc<dyn LogSink>>,
         override_general: Option<Arc<dyn LogSink>>,
+        override_slow_query: Option<Arc<dyn LogSink>>,
     ) -> Result<(Self, LogLevel), Error> {
         let format = LogFormat::parse(&cfg.format)?;
         let level = LogLevel::parse_level(&cfg.level)?;
@@ -67,14 +70,10 @@ impl LoggerState {
                 sink::build_sink(&gcfg, cfg.timeout)?
             }
         };
-        let slow_query_sink = if cfg.slow_query_file.is_empty() {
-            None
-        } else if cfg.slow_query_file == cfg.file.filename {
-            Some(Arc::clone(&main_sink))
-        } else {
-            // Reserved for D14.2: only eagerly open when an explicit file path is requested
-            // alongside main file, otherwise opened lazily by D14.2.
-            None
+        // init dedicated logger for slow query log
+        let slow_query = match override_slow_query {
+            Some(s) => SlowQueryLogger::with_sink(s),
+            None => new_slow_query_logger(cfg, &main_sink)?,
         };
         let mut bound_fields = Vec::new();
         if !keyspace_name.is_empty() {
@@ -93,7 +92,7 @@ impl LoggerState {
             config: cfg.clone(),
             main_sink,
             general_sink,
-            slow_query_sink,
+            slow_query: Some(Arc::new(slow_query)),
         };
         Ok((state, level))
     }
@@ -240,7 +239,7 @@ pub(crate) fn core() -> &'static UnifiedLoggerCore {
 /// `slog_global::redirect_std_log`), and install the global single-line panic hook.
 // go: InitLogger L2 (registers rank-0 StructuredLogger + log/tracing/slog bridges + panic hook)
 pub fn init_logger(cfg: &LogConfig, keyspace_name: &str) -> Result<(), Error> {
-    init_logger_inner(cfg, keyspace_name, None, None, true)
+    init_logger_inner(cfg, keyspace_name, None, None, None, true)
 }
 
 /// Initialize the logger with custom sinks (e.g. [`crate::sink::MemorySink`]) for deterministic
@@ -252,7 +251,32 @@ pub fn init_logger_with_sinks(
     main_sink: Arc<dyn LogSink>,
     general_sink: Option<Arc<dyn LogSink>>,
 ) -> Result<(), Error> {
-    init_logger_inner(cfg, keyspace_name, Some(main_sink), general_sink, false)
+    init_logger_inner(
+        cfg,
+        keyspace_name,
+        Some(main_sink),
+        general_sink,
+        None,
+        false,
+    )
+}
+
+/// [`init_logger_with_sinks`] with the slow query logger writing to `slow_query_sink`.
+// glue: deterministic test initializer with an injectable slow query sink
+pub fn init_logger_with_slow_query_sink(
+    cfg: &LogConfig,
+    keyspace_name: &str,
+    main_sink: Arc<dyn LogSink>,
+    slow_query_sink: Arc<dyn LogSink>,
+) -> Result<(), Error> {
+    init_logger_inner(
+        cfg,
+        keyspace_name,
+        Some(main_sink),
+        None,
+        Some(slow_query_sink),
+        false,
+    )
 }
 
 fn init_logger_inner(
@@ -260,11 +284,17 @@ fn init_logger_inner(
     keyspace_name: &str,
     override_main: Option<Arc<dyn LogSink>>,
     override_general: Option<Arc<dyn LogSink>>,
+    override_slow_query: Option<Arc<dyn LogSink>>,
     install_panic_hook: bool,
 ) -> Result<(), Error> {
     let _reconf = RECONFIGURE_LOCK.lock();
-    let (new_state, level) =
-        LoggerState::from_config(cfg, keyspace_name, override_main, override_general)?;
+    let (new_state, level) = LoggerState::from_config(
+        cfg,
+        keyspace_name,
+        override_main,
+        override_general,
+        override_slow_query,
+    )?;
     let core = core();
     let old = core.state.swap(Arc::new(new_state));
     let _ = old.main_sink.sync();
@@ -322,7 +352,7 @@ pub fn replace_logger(cfg: &LogConfig) -> Result<(), Error> {
     {
         let _reconf = RECONFIGURE_LOCK.lock();
         let keyspace = core().state().keyspace_name.clone();
-        let (new_state, level) = LoggerState::from_config(cfg, &keyspace, None, None)?;
+        let (new_state, level) = LoggerState::from_config(cfg, &keyspace, None, None, None)?;
         let old = core().state.swap(Arc::new(new_state));
         let _ = old.main_sink.sync();
         if !Arc::ptr_eq(&old.main_sink, &old.general_sink) {
@@ -379,10 +409,11 @@ pub fn sync() -> io::Result<()> {
     core().sync()
 }
 
-/// Reserved slow-query sink accessor for `D14.2` (`tidb-observe`).
-// glue: D14.2 slow_query_log sink reservation
-pub fn slow_query_sink() -> Option<Arc<dyn LogSink>> {
-    core().state().slow_query_sink.clone()
+/// `logutil.SlowQueryLogger`: the slow query logger of the current configuration (`None`
+/// before the logger is initialized).
+// glue: the package variable logutil.SlowQueryLogger
+pub fn slow_query_logger() -> Option<Arc<SlowQueryLogger>> {
+    core().state().slow_query.clone()
 }
 
 /// Per-connection / per-task context logger carrying Go `logutil.Logger(ctx)` bound fields

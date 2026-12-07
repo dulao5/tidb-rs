@@ -177,6 +177,10 @@ pub struct SessCtx {
     pub(crate) ddl_owner_fn: Option<tidb_executor::table_reader::GetDDLOwnerFn>,
     /// Per-session external read-TS configuration and per-statement diagnostic state (N11 §4.4).
     pub(crate) external_read: ExternalReadState,
+    /// `GoCtx.Value(execdetails.StmtExecDetailKey)` of the running statement (M-GOCTX): the
+    /// server sets it when it starts a statement and updates it before closing the result
+    /// set; the slow log reads it.
+    pub(crate) stmt_exec_details: Option<tidb_execdetails::execdetails::StmtExecDetails>,
 }
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
@@ -1852,6 +1856,10 @@ impl SessionContext for SessionCore {
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
         self.sctx.session_manager.clone()
     }
+    // glue: the GoCtx value StmtExecDetailKey (M-GOCTX)
+    fn stmt_exec_details(&self) -> Option<tidb_execdetails::execdetails::StmtExecDetails> {
+        self.sctx.stmt_exec_details
+    }
     // glue: ExpensiveQueryHandle.LogOnQueryExceedMemQuota hook on SessionContext (N0 rank 14)
     fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
         Some(Arc::clone(&self.sctx.mem_exceed_log_hook))
@@ -2267,6 +2275,7 @@ impl Session {
                     privilege_manager: None,
                     ddl_owner_fn: None,
                     external_read: ExternalReadState::default(),
+                    stmt_exec_details: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -2284,6 +2293,19 @@ impl Session {
     // glue: N3 ExecPool handle of the session (N3-A1 §3.1)
     pub fn set_exec_pool(&mut self, pool: Option<tidb_runtime::pool::ExecPool>) {
         self.core.sctx.exec_pool = pool;
+    }
+
+    /// Sets the statement's `StmtExecDetails` context value (Go: `context.WithValue(ctx,
+    /// execdetails.StmtExecDetailKey, &execdetails.StmtExecDetails{})` in `conn.handleStmt`
+    /// and `conn.executePlanCacheStmt`; M-GOCTX). The server calls it again with the
+    /// accumulated write time before the result set is closed, which is when the slow log
+    /// reads it.
+    // glue: the GoCtx value StmtExecDetailKey (M-GOCTX)
+    pub fn set_stmt_exec_details(
+        &mut self,
+        details: Option<tidb_execdetails::execdetails::StmtExecDetails>,
+    ) {
+        self.core.sctx.stmt_exec_details = details;
     }
 
     /// Sets the cached zero-blocking DDL owner lookup passed into `TableReaderExecutor`
