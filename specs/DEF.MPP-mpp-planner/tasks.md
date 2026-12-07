@@ -1,6 +1,6 @@
 # DEF.MPP TiFlash / MPP 的规划器（第 1 步）：tasks
 
-状态截至 2026-12-07：[spec.md](spec.md) 待评审；§9.1 两项待负责人决定。跟踪：#852。
+状态截至 2026-12-07：[spec.md](spec.md) 已评审；§9.1 两项负责人已决定（都选 A）。跟踪：#852。
 
 **通用完成条件**（同 D12.12 tasks.md）：converge 对涉及的每个块达到 100%（`--part specs/DEF.MPP-mpp-planner/functions.tsv --item MPn`）；边界桩在 tracker `data/stubs.tsv` 登记，桩棘轮按 plan §2 更新；govec 新记录 arm64 / amd64 0 差异（amd64 来自 tracker CI）；CI 全绿；PR 正文写明 `PoC replaced:`、External contract（EXPLAIN 输出属于可观测性；MP5 还有对 TiFlash 的 diagnostics 调用）与文末 ID 定义；一位审查者在最新 head 上 Approve，由 Maya 合并；每周 `tiflash` 部分的 `not_new_stack` 不升、`explain_equal` 不降。
 

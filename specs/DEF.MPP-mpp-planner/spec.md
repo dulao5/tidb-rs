@@ -13,7 +13,7 @@
 2. **范围**：要移植 87 个 Go 函数、约 2.8k 行 Go 函数体（§3、§8），分布在 DEF.MPP 与 D06.6、D09.0、D09.13、D10.1、D10.2、D10.3、D10.5、D10.9 中；tracker 中归 DEF.MPP 的 277 个函数里，规划器这一半（fragment 的切分、late materialization、runtime filter、`kv/mpp.go` 的名字转换）在本步，其余（MPP 任务的构造与下发、batch coprocessor、MPP 执行器、TiFlash 副本管理）属于第 2 步（#853）。
 3. **执行仍然 `blocked`**：在第 2 步之前，计划里只要有读 TiFlash 的 `PhysicalTableReader`，而语句不是不带 ANALYZE 的 `EXPLAIN`，规划结束时就返回 `blocked("DEF.MPP")`（§4）。这样 #868 的 TiKV 重新规划（裁定 R62）照常接住，结果与 Go 相同；不带 ANALYZE 的 `EXPLAIN` 显示与 Go 相同的 MPP 计划。
 4. **分 9 个部分**（§5）：MP0 对照工具 → MP1 exchange 算子 → MP2 TiFlash 扫描与根任务、执行边界 → MP3 MPP join、MP4 MPP agg（可并行）→ MP5 fine-grained shuffle 与 late materialization → MP6 runtime filter → MP7 fragment 切分与 ToPB → MP8（随窗口、UnionAll、CTE、Expand 等算子的移植，条件性）。MP5 完成时，第 1 步的完成条件（TPC-H 在有 TiFlash 副本时 `EXPLAIN` 与 Go 相同）对新栈能规划的语句成立；Q7、Q19 还依赖 IndexMerge 路径（D10.7）的一小部分（§7 风险 3）。
-5. **两点请负责人决定**（§9.1）：`EXPLAIN` 显示 Go 的 MPP 计划、而语句实际按 TiKV 计划执行的过渡状态是否可以接受；第 1 步完成条件统计哪些语句。
+5. **两点已由负责人决定（2026-12-07，都选 A）**（§9.1）：`EXPLAIN` 显示 Go 的 MPP 计划、而语句实际按 TiKV 计划执行的过渡状态是否可以接受；第 1 步完成条件统计哪些语句。
 
 ## 1. 目标与范围
 
@@ -260,7 +260,7 @@ MP3 与 MP4 都只依赖 MP2，可以并行。MP2 合并后、MP3 / MP4 之前�
 
 ## 9. 决定
 
-### 9.1 需要负责人决定
+### 9.1 需要负责人决定（负责人 2026-12-07 已决定：两项都选 A）
 
 **决定 1：第 2 步之前，`EXPLAIN` 显示 Go 的 MPP 计划，而语句实际按 TiKV 计划执行，是否接受？**
 
@@ -269,7 +269,7 @@ MP3 与 MP4 都只依赖 MP2，可以并行。MP2 合并后、MP3 / MP4 之前�
 - 选项 A（建议）：不带 ANALYZE 的 `EXPLAIN` 显示 Go 的 MPP 计划（与 Go 相同，正是第 1 步的完成条件）；`SELECT` 与 `EXPLAIN ANALYZE` 仍按 R62 用 TiKV 计划。代价：第 2 步之前，`EXPLAIN` 与实际执行的计划不同（`EXPLAIN ANALYZE` 能看到实际的）。R62 的说明相应改写（§4.3）。
 - 选项 B：`EXPLAIN` 也走 R62，显示实际执行的 TiKV 计划，与执行一致。代价：第 1 步的完成条件在第 2 步之前无法在真实集群上验证，只能靠 govec 向量；MPP 计划的问题要到第 2 步才暴露。
 
-建议 A：第 1 步的目标本来就是"EXPLAIN 与 Go 一致"；差异只存在于第 2 步之前、且有 `EXPLAIN ANALYZE` 可看实际计划；结果不受影响。
+**已决定：A**（负责人 2026-12-07）。建议 A 的理由：第 1 步的目标本来就是"EXPLAIN 与 Go 一致"；差异只存在于第 2 步之前、且有 `EXPLAIN ANALYZE` 可看实际计划；结果不受影响。
 
 **决定 2：第 1 步完成条件统计哪些语句？**
 
@@ -277,6 +277,8 @@ MP3 与 MP4 都只依赖 MP2，可以并行。MP2 合并后、MP3 / MP4 之前�
 
 - 选项 A（建议）：统计"Go 选 TiFlash / MPP、且没有 TiFlash 副本时新栈能规划"的语句（现在是 Q1、3、5、6、7、8、9、10、12、13、14、19 这 12 条），全部相同即完成；Q7、Q19 等 D10.7 的部分合并。其余语句在 `tiflash-expected.json` 中逐条记下停在哪里，随它们自己的块变为相同（ratchet 只升不降）。
 - 选项 B：22 条全部相同才算完成。这需要子查询、视图等其他块和第 2 步先做完，第 1 步实际上变成最后完成。
+
+**已决定：A**（负责人 2026-12-07）。
 
 ### 9.2 维护者已定
 
