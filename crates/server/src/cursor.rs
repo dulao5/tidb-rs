@@ -339,12 +339,11 @@ impl driver::ResultSet for TidbCursorResultSet {
         Ok(self.field_types.clone())
     }
 
-    // glue: forward FetchNotifier hook to wrapped ResultSet if present
-    fn on_fetch_returned(&mut self, ctx: &mut dyn QueryCtx) {
-        if let Some(rs) = self.rs.as_mut() {
-            rs.on_fetch_returned(ctx);
-        }
-    }
+    // glue: Go `tidbCursorResultSet` embeds the `resultset.ResultSet` interface (which omits
+    // `OnFetchReturned`), so `crs.(resultset.FetchNotifier)` is always false at both
+    // `conn_stmt.go:454` and `conn.go:2559`. Keep this a no-op to match Go v8.5.8 even if a
+    // wrapped `rs` is present.
+    fn on_fetch_returned(&mut self, _ctx: &mut dyn QueryCtx) {}
 
     // glue: downcast to CursorResultSet in ClientConn::write_result_set
     fn as_cursor_mut(&mut self) -> Option<&mut dyn CursorResultSet> {

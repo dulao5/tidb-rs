@@ -471,7 +471,7 @@ impl ClientConn {
         // metadata is always freshly computed from this execution's result fields.
 
         if use_cursor {
-            let res = self.execute_with_cursor(stmt, rs).await;
+            let res = self.execute_with_cursor(stmt, rs, Some(stmt_detail)).await;
             drop(alive_guard.take());
             return (false, res);
         }
@@ -512,6 +512,7 @@ impl ClientConn {
         &mut self,
         stmt: &mut dyn PreparedStatement,
         mut rs: Box<dyn ResultSet>,
+        mut stmt_detail: Option<&mut StmtExecDetails>,
     ) -> Result<(), Error> {
         self.init_result_encoder();
 
@@ -583,14 +584,23 @@ impl ClientConn {
                 let Some(ctx) = self.ctx.as_deref_mut() else {
                     return Err(errors::new("clientConn has no QueryCtx"));
                 };
-                rs.on_fetch_returned(ctx);
+                // Go `conn_stmt.go:454` asserts `crs.(resultset.FetchNotifier)`, which is always
+                // false on `tidbCursorResultSet` (embeds the `ResultSet` interface without
+                // `OnFetchReturned`). Call only on `crs` (a no-op on `TidbCursorResultSet`), not
+                // on `rs`, so eager cursor EXECUTE emits a single `Has_more_results: false` record
+                // when `rs.close(ctx)` runs below.
                 crs.on_fetch_returned(ctx);
             }
 
-            self.write_execute_result_with_cursor(stmt, crs).await
+            self.write_execute_result_with_cursor(stmt, crs, stmt_detail.as_deref_mut())
+                .await
         }
         .await;
 
+        // The write time as the slow log reads it when the result set closes (M-GOCTX).
+        if let Some(detail) = stmt_detail {
+            self.set_stmt_exec_details(*detail);
+        }
         if let Some(ctx) = self.ctx.as_deref_mut() {
             let _ = rs.close(ctx).await;
         }
@@ -624,6 +634,7 @@ impl ClientConn {
         &mut self,
         stmt: &mut dyn PreparedStatement,
         mut rs: Box<dyn CursorResultSet>,
+        mut stmt_detail: Option<&mut StmtExecDetails>,
     ) -> Result<(), Error> {
         let columns = match self.ctx.as_deref() {
             Some(ctx) => rs.columns(ctx)?.to_vec(),
@@ -635,8 +646,8 @@ impl ClientConn {
         let write_res: Result<(), Error> = async {
             self.write_column_info(&columns).await?;
             let status = self.ctx.as_ref().map_or(0, |c| c.status());
-            self.write_eof(status, None).await?;
-            self.flush(None).await
+            self.write_eof(status, stmt_detail.as_deref_mut()).await?;
+            self.flush(stmt_detail).await
         }
         .await;
 

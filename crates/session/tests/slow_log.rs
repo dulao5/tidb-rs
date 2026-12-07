@@ -317,10 +317,11 @@ fn blocked_statement_is_not_slow_logged() {
     );
 }
 
-/// A cursor execute and each `COM_STMT_FETCH` call `OnFetchReturned` on the result
-/// (`conn_stmt.go:453`, `conn.go:2560`), which writes a record with
-/// `Has_more_results: true` (`recordSet.OnFetchReturned` → `LogSlowQuery(..., true)`); closing
-/// the result writes the statement's final record, as in Go.
+/// Calling `ExecStmtResult::on_fetch_returned` (`recordSet.OnFetchReturned`, `adapter.go:235`)
+/// directly writes a slow log record with `Has_more_results: true`, and closing the result writes
+/// the final `Has_more_results: false` record. Note: in Go v8.5.8 `tidbCursorResultSet` embeds
+/// the `ResultSet` interface (which omits `OnFetchReturned`), so server-level cursor EXECUTE and
+/// `COM_STMT_FETCH` do not trigger this hook (verified by `crates/server/tests/cursor_slow_log.rs`).
 #[test]
 fn cursor_fetch_writes_a_record_with_more_results() {
     let mut s = session();
