@@ -7172,7 +7172,10 @@ fn table_names_parity_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
             110,
             10,
             "sbtest1",
-            vec![col(1, "id", tidb_base::mysql::TypeLonglong, true)],
+            vec![
+                col(1, "id", tidb_base::mysql::TypeLonglong, true),
+                col(2, "k", tidb_base::mysql::TypeLong, false),
+            ],
             true,
         )],
     );
@@ -7187,6 +7190,7 @@ fn table_names_parity_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
                 vec![
                     col(1, "l_orderkey", tidb_base::mysql::TypeLong, false),
                     col(2, "l_partkey", tidb_base::mysql::TypeLong, false),
+                    col(3, "l_shipmode", tidb_base::mysql::TypeLong, false),
                 ],
                 false,
             ),
@@ -7195,6 +7199,16 @@ fn table_names_parity_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
                 11,
                 "part",
                 vec![col(1, "p_partkey", tidb_base::mysql::TypeLong, true)],
+                true,
+            ),
+            make_table(
+                115,
+                11,
+                "orders",
+                vec![
+                    col(1, "o_orderkey", tidb_base::mysql::TypeLong, true),
+                    col(2, "o_orderpriority", tidb_base::mysql::TypeLong, false),
+                ],
                 true,
             ),
         ],
@@ -7277,7 +7291,7 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
 
     // Distinct current_db per case isolates process-wide statements_summary buckets (in
     // particular, uppercase and lowercase COUNT(*) share one normalized SQL digest).
-    let cases: [(&str, &str, Option<&str>); 4] = [
+    let cases: [(&str, &str, Option<&str>); 6] = [
         (
             "TableNamesCountUpper",
             "SELECT COUNT(*) FROM sbtest.sbtest1",
@@ -7297,6 +7311,19 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
             "TableNamesTpccJoin",
             "SELECT w_tax, c_discount FROM tpcc.customer, tpcc.warehouse WHERE w_id = 1 AND c_w_id = w_id",
             Some("tpcc.warehouse,tpcc.customer"),
+        ),
+        (
+            "TableNamesTpchQ12",
+            "SELECT l_shipmode, SUM(CASE WHEN o_orderpriority = 1 THEN 1 ELSE 0 END) \
+             FROM tpch.orders, tpch.lineitem WHERE o_orderkey = l_orderkey \
+             GROUP BY l_shipmode ORDER BY l_shipmode",
+            Some("tpch.orders,tpch.lineitem"),
+        ),
+        (
+            "TableNamesGroupBySelectOrder",
+            "SELECT l_shipmode FROM tpch.orders, tpch.lineitem \
+             WHERE o_orderkey = 1 GROUP BY l_shipmode",
+            Some("tpch.orders,tpch.lineitem"),
         ),
     ];
 
@@ -7414,5 +7441,89 @@ fn unauthorized_user_still_gets_1142_for_count_and_joins() {
         assert_eq!(err.code(), 1142, "`{sql}`: {err}");
         assert!(s.is_idle(), "`{sql}`: {}", s.state_snapshot());
         assert_eq!(s.vars().stmt_ctx().warning_count(), 0, "`{sql}`");
+    }
+}
+
+/// Marking `rewrite_gby_exprs`'s column visits `table_read_check_only` preserves ruling R29's
+/// column-level privilege enforcement: a user with `SELECT(id)` only still gets error `1143`
+/// when grouping by an unauthorized column `k`.
+#[test]
+fn group_by_column_still_requires_select_privilege() {
+    use tidb_base::mysql::{PrivilegeType, SelectPriv};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_privilege::{ColumnsPrivRecord, Handle, MySQLPrivilege, UserPrivileges, UserRecord};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let is = table_names_parity_info_schema();
+    let mut p = MySQLPrivilege::new();
+    p.add_user(UserRecord::new("%", "u_id_only", PrivilegeType(0)));
+    p.add_column_priv(ColumnsPrivRecord::new(
+        "u_id_only",
+        "%",
+        "sbtest",
+        "sbtest1",
+        "id",
+        SelectPriv,
+    ));
+    let handle = Arc::new(Handle::new(p));
+
+    // Denied: `k` is referenced only in `GROUP BY`.
+    {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "sbtest".to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: "u_id_only".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            "u_id_only",
+            "%",
+            Arc::clone(&handle),
+        ))));
+        let sql = "SELECT COUNT(id) FROM sbtest.sbtest1 GROUP BY k";
+        let err = block_on(s.execute_stmt(parse(sql), sql))
+            .err()
+            .unwrap_or_else(|| panic!("`{sql}` must be denied for SELECT(id)-only user"));
+        assert_eq!(blocked(&err), None, "`{sql}`: {err:?}");
+        assert_eq!(err.code(), 1143, "`{sql}`: {err}");
+        assert!(
+            err.to_string()
+                .contains("for column 'k' in table 'sbtest1'"),
+            "`{sql}`: {err}"
+        );
+        assert!(s.is_idle(), "`{sql}`: {}", s.state_snapshot());
+    }
+
+    // Allowed: grouping by the permitted column `id` succeeds.
+    {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "sbtest".to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: "u_id_only".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            "u_id_only",
+            "%",
+            Arc::clone(&handle),
+        ))));
+        let sql = "SELECT id FROM sbtest.sbtest1 GROUP BY id";
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("`{sql}` should succeed for SELECT(id)-only user: {e}"))
+            .expect("record set");
+        drain_text(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
     }
 }
