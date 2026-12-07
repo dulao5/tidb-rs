@@ -356,7 +356,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - 总是写的（`Parse_time`、`KV_total`、`PD_total`、`Backoff_total`）：写 0 就是静默的默认值（CLAUDE.md 规则 3）。
 - 大于 0 才写的（`Mem_max`、`Disk_max`、RU 三项、CPU 两项）和 `use <db>;`：不写与 Go 的"值为 0"无法区分，同样是静默的。
 
-建议（需要负责人决定，§5.9 第 1 条）：这些字段**不写**，在 `Succ` 之前（Go 的格式里没有的位置）加一行 `# Blocked_fields: Parse_time,KV_total,...`，列出本条记录中因边界没有写的字段名（只列这条记录 Go 会写或可能写的项）。理由：
+建议（需要负责人决定，§5.9 第 1 条）：这些字段**不写**，在 `Succ` 之前（Go 的格式里没有的位置）加一行 `# Blocked_fields: Parse_time,KV_total,...`，列出本条记录中因边界没有写的字段名（只列这条记录 Go 会写或可能写的项）；列表为空时不写这一行。SL-1 加测试 `slow_query_reader_ignores_blocked_fields_line`：Go 的 `slow_query` 表读取器读含这一行的文件时不报错、不产生 warning。理由：
 
 - Go 自己的 `slow_query` 读取器遇到不认识的字段名直接跳过（`pkg/executor/slow_query.go:750-765`，`factory == nil` 时返回 `true`），文件仍能被 Go 的 `information_schema.slow_query` 和按 Go 格式解析的工具读取；
 - 写 `# KV_total: blocked` 之类的值会让 Go 的读取器对每条记录报 "Parse slow log ... failed" 警告（`slow_query.go:766-770`，记录本身保留）；
@@ -386,13 +386,13 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 ### 5.6 比较方法（#855 的指标）
 
-1. **设置**：每周测试中同一份数据上 Go 与 `--new-stack=strict` 的 tidb-rs 并排（与 §2.3 相同的 `tpch`、`tpcc`、`ab` 部分）。部分开始时在**两个服务器上分别**执行 `SET GLOBAL tidb_slow_log_threshold = 0`（INSTANCE 作用域，只影响所连的那一台），并读回确认；读不回 0 算未完成（INCOMPLETE）。tidb-rs 的 slow log 路径由启动参数给出，Go 的从 `SELECT @@tidb_slow_query_file` 读（默认等于配置 `log.slow-query-file`，`session.go:2270`）。
+1. **设置**：每周测试中同一份数据上 Go 与 `--new-stack=strict` 的 tidb-rs 并排（与 §2.3 相同的 `tpch`、`tpcc`、`ab` 部分）。部分开始时在**两个服务器上分别**执行 `SET GLOBAL tidb_slow_log_threshold = 0`（INSTANCE 作用域，只影响所连的那一台），并读回确认；读不回 0 算未完成（INCOMPLETE）。这个变量是实例级、不持久化的：tidb-rs 每次重启后（每个部分各自启动服务器）都要重新设置。tidb-rs 的 slow log 路径由启动参数给出，Go 的从 `SELECT @@tidb_slow_query_file` 读（默认等于配置 `log.slow-query-file`，`session.go:2270`）。
 2. **每个工作负载的范围**：与 `plan_match.py` 的 `snapshot` 相同的位置记下两个文件当前的字节长度，工作负载结束后只读新增的部分（不截断文件）。只保留 `Is_internal: false`、`Digest` 在 `tools/ab` 发给两边的 SQL digest 集合中的记录（`plan_match.py` 的 `sent_digests`；`tpch` 部分按 `DB: tpch`）。
-3. **配对**：按（`Digest`、SQL 文本、`Prepared`）分组，组内按文件中的先后顺序第 k 条配第 k 条。组内条数不同时，多出来的 Go 记录是 `missing`（没在新栈上执行完），多出来的 tidb-rs 记录是 `rs_only`。
+3. **配对**：按（`Digest`、SQL 文本、`Prepared`）分组，组内按文件中的先后顺序第 k 条配第 k 条。组内条数不同时，多出来的 Go 记录是 `missing`（没在新栈上执行完），多出来的 tidb-rs 记录是 `rs_only`。这种配对依赖两个前提：参数写在 SQL 文本里（预处理语句的文本含参数，`Prepared` 区分），以及 `ab` 在两边按同一顺序**串行**发送语句；并发发送的工作负载组内顺序不保证，只按组统计。
 4. **逐字段比较**：每条记录拆成（字段名、值）；执行明细行、`Cop_*` 行按其中的 `名字: 值` 再拆。
    - **不比较**（每次运行都会变）：`Time`、`Txn_start_ts`、`Conn_ID`、`Query_time`、`Parse_time`、`Compile_time`、`Rewrite_time`、`Preproc_subqueries_time`、`Optimize_time`、`Wait_TS`、`Exec_retry_time`、执行明细中的 `Cop_time`、`Process_time`、`Wait_time`、`Backoff_time`、`LockKeys_time`、`Get_snapshot_time` 和全部 `Rocksdb_*`、`Cop_proc_*`、`Cop_wait_*`、`Cop_backoff_*`、`Mem_max`、`Disk_max`、`KV_total`、`PD_total`、`Backoff_total`、`Write_sql_response_total`、`Request_unit_read`、`Request_unit_write`、`Time_queued_by_rc`、`Tidb_cpu_time`、`Tikv_cpu_time`。
    - **整值比较**：其余全部字段（`User@Host`、`Session_alias`、`Exec_retry_count`、`Preproc_subqueries`、`Request_count`、`Process_keys`、`Total_keys`、`DB`、`Index_names`、`Is_internal`、`Digest`、`Stats`、`Num_cop_tasks`、`Prepared`、`Plan_from_cache`、`Plan_from_binding`、`Has_more_results`、`Result_rows`、`Warnings`、`Succ`、`IsExplicitTxn`、`IsSyncStatsFailed`、`IsWriteCacheTable`、`Plan_digest`、`Resource_group`、`Storage_from_kv`、`Storage_from_mpp`、`Session_connect_attrs`、`Prev_stmt`、`use <db>;`、SQL 文本），一边有一边没有也算不一致。
-   - **`Plan`、`Binary_plan`**：压缩后的字节含运行时信息，两次 Go 运行也不同，不比较原文。把两边的值都交给 **Go 服务器**解码（`SELECT tidb_decode_plan(?)`、`SELECT tidb_decode_binary_plan(?)`），所以 tidb-rs 的编码要能被 Go 的解码器读出；按解码结果的表头（`codec.go:177-197`：`id`、`task`、`estRows`、`operator info`、`actRows`、`execution info`、`memory`、`disk`）去掉 `execution info`、`memory`、`disk` 三列后整行比较，二进制计划同样去掉这三列。
+   - **`Plan`、`Binary_plan`**：压缩后的字节含运行时信息，两次 Go 运行也不同，不比较原文。把两边的值都交给 **Go 服务器**解码（`SELECT tidb_decode_plan(?)`、`SELECT tidb_decode_binary_plan(?)`），所以 tidb-rs 的编码要能被 Go 的解码器读出；按解码结果的表头（`codec.go:177-197`：`id`、`task`、`estRows`、`operator info`、`actRows`、`execution info`、`memory`、`disk`）去掉 `execution info`、`memory`、`disk` 三列后整行比较，二进制计划同样去掉这三列。`estRows` 列用与 TiFlash EXPLAIN 比较（#875）相同的容差：相对误差 1e-4 以内算相同（Go 自己两次运行的统计信息就会在这一范围内变化）。
    - `Blocked_fields` 中列出的字段记为 `blocked`。
 5. **statements summary**：与 §2.3 相同的读法（`statements_summary_history`，按 `EXEC_COUNT` 快照取每个工作负载的增量），按（`SCHEMA_NAME`、`DIGEST`、`PLAN_DIGEST`）连接，比较 `EXEC_COUNT`、`SUM_ERRORS`、`SUM_WARNINGS`、`STMT_TYPE`、`TABLE_NAMES`、`INDEX_NAMES`、`SAMPLE_USER`、`PREPARED`、`PLAN_IN_CACHE`、`PLAN_CACHE_HITS`、`PLAN_IN_BINDING`、`QUERY_SAMPLE_TEXT`、`MAX_RESULT_ROWS`、`MIN_RESULT_ROWS`、`SUM_COP_TASK_NUM`、`MAX_TOTAL_KEYS`、`MAX_PROCESSED_KEYS`、`RESOURCE_GROUP`、`STORAGE_KV`、`STORAGE_MPP`，以及解码后去掉运行时列的 `PLAN`、`BINARY_PLAN`。时间、内存、RU、CPU 类列和 `FIRST_SEEN` / `LAST_SEEN` 不比较；新栈报 `blocked` 的列（§3.4）不查询，记为 `blocked`。增量只对计数类列有意义；样本类列（`QUERY_SAMPLE_TEXT`、`PLAN`）取当前窗口的值。
 6. **指标**：每个工作负载、每个字段的 `match` / `mismatch` / `blocked` 条数；字段一致率 = `match` / 比较的字段总数（含 `blocked`），记录一致率 = 所有比较字段都一致的记录数 / 配对的记录数；`missing`、`rs_only` 单独计数。报告列出一致率、与上次的对比、前 10 条不一致（字段名、两边的值）。
@@ -405,7 +405,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **`Query_time` 不含解析时间**（§3.5 第一条）；不参与比较。
 - **Go 运行时 trace**：Go 在 `trace.IsEnabled()` 时强制写（`adapter.go:1781`），Rust 没有 Go 的运行时 trace，按永远关闭处理（只是内部诊断开关，用户无法从 SQL 打开）。
 - **`Plan_from_cache`**：新栈的预处理计划缓存是实例级的（A3），一个会话可能命中别的会话放进去的计划，Go 不会；这类不一致在期望文件中列出，不算新问题。
-- **snappy 的字节**：比较只看解码结果，但为了让文件逐字节与 Go 一致，PE-1 移植 golang/snappy 的 Go 实现（`encode_other.go`）；它与 Go 在 amd64 / arm64 上使用的汇编实现输出相同（golang/snappy 的说明，未核对），由 golden 记录钉住。
+- **snappy 的字节**：比较只看解码结果，但为了让文件逐字节与 Go 一致，PE-1 移植 golang/snappy 的 Go 实现（`encode_other.go`）；它与 Go 在 amd64 / arm64 上使用的汇编实现输出相同（golang/snappy 的说明，未核对），由 golden 记录钉住。golden 记录覆盖各条编码路径：小于 17 字节（不找匹配、只写字面量）、64 KiB 及以上（分块）、不可压缩的数据、长复制（超过 64 字节的匹配）。证明移植与 Go 汇编实现一致的是 govec 在 amd64 和 arm64 两个架构上的 CI 回放（向量来自两个架构上实际运行的 Go），不是本地检查。
 - **tipb 版本**：Rust 用的 tipb 比 Go v8.5.8 的新，`explain.proto` 多了 `subqueries`、`brief_name`、`brief_operator_info` 三个字段（已核对两边的 proto）；PE-2 不设置这三个字段，proto3 的空值不序列化，字节应与 Go 相同，由 govec 记录确认。
 - **全局变量的钩子**：`tidb_generate_binary_plan` 的 `GenerateBinaryPlan` 初值为 false，要靠 `SetGlobal` 打开；系统变量缓存重建不调用 `SetGlobal`（#537），启动时是否调用要在 SL-1 中确认，否则新栈不写 `Binary_plan`。
 - **可能不稳定的字段**：`actRows`（提前结束的算子）、`Request_count`、`Num_cop_tasks`、`Total_keys`（region 切分、重试）、`Stats`（统计信息的加载状态）可能在两次 Go 运行之间就不同。WK-2 首次运行时用两次 Go 运行对比确认；不稳定的移到"不比较"并在本节写明（维护者决定）。
