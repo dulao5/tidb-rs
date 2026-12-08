@@ -314,12 +314,22 @@ fn build_is() -> Arc<MockIs> {
                 "root",
                 None,
             ),
-            // View with unported inner feature (recursive CTE -> blocked-by:D09.5).
+            // View with recursive CTE (D09.5).
             make_view(
                 33,
                 "v_cte_recursive",
                 &["a"],
                 "WITH RECURSIVE `c` AS (SELECT 1 AS `a` UNION ALL SELECT `a` + 1 FROM `c` WHERE `a` < 3) SELECT `a` FROM `c`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // View with unported inner feature (SELECT ... FOR UPDATE -> blocked-by:D09.14).
+            make_view(
+                34,
+                "v_for_update",
+                &["a"],
+                "SELECT `a` FROM `test`.`t1` FOR UPDATE",
                 SecurityDefiner,
                 "root",
                 None,
@@ -605,9 +615,15 @@ fn view_errors_recursive_broken_mismatch_and_unported_boundary() {
     assert_eq!(names[0].col_name.l, "a");
     assert_eq!(p.tp(), "CTEFullScan");
 
-    // Unported inner feature (recursive CTE -> D09.5) must stay blocked-by:D09.5, not ErrViewInvalid.
-    let err = plan_sql(None, "SELECT * FROM v_cte_recursive", false, None).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D09.5"), "{err}");
+    // View wrapping recursive CTE now plans cleanly as materialized CTEFullScan.
+    let (p, names) = plan_sql(None, "SELECT * FROM v_cte_recursive", false, None).unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].col_name.l, "a");
+    assert_eq!(p.tp(), "CTEFullScan");
+
+    // Unported inner feature (FOR UPDATE -> D09.14) must stay blocked-by:D09.14, not ErrViewInvalid.
+    let err = plan_sql(None, "SELECT * FROM v_for_update", false, None).unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D09.14"), "{err}");
 }
 
 #[test]

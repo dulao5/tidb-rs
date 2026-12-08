@@ -4227,3 +4227,48 @@ impl PhysicalPlan for CTEDefinition {
         sum
     }
 }
+
+/// `PhysicalCTETable` is for CTE table (recursive self-reference scan).
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalCTETable {
+    /// Embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+    /// `IDForStorage`: storage ID of the CTE.
+    pub id_for_storage: isize,
+}
+
+impl PhysicalCTETable {
+    /// `Init` only assigns type and context.
+    // go: PhysicalCTETable.Init L1
+    pub fn init(mut self, ctx: &PlanCtx<'_>, stats: Option<Arc<StatsInfo>>) -> Self {
+        self.sp.base = new_base_physical_plan(ctx, crate::logicalop::TYPE_CTE_TABLE, 0);
+        self.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalPlan for PhysicalCTETable {
+    crate::physical_plan_boilerplate!(CTETable, sp);
+
+    /// `ExplainInfo` overrides the `ExplainInfo`.
+    // go: PhysicalCTETable.ExplainInfo L1
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        format!("Scan on CTE_{}", self.id_for_storage)
+    }
+
+    /// `Clone` implements `op.PhysicalPlan` interface.
+    // glue: default Clone for PhysicalCTETable
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let sp = self.sp.clone_with_self()?;
+        Ok(Arc::new(PhysicalCTETable {
+            sp,
+            id_for_storage: self.id_for_storage,
+        }))
+    }
+
+    /// `MemoryUsage` returns the memory usage of `PhysicalCTETable`.
+    // go: PhysicalCTETable.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.sp.memory_usage() + SIZE_OF_INT
+    }
+}

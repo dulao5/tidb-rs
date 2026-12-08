@@ -535,6 +535,18 @@ impl ColumnStatsUsageCollector {
                     }
                 }
             }
+            LogicalKind::CTETable => {
+                let x = node
+                    .as_any()
+                    .downcast_ref::<crate::logicalop::LogicalCTETable>()
+                    .expect("LogicalCTETable");
+                // Schema change from seedPlan to self.
+                for (i, col) in x.schema(&ctx.arena).columns.iter().enumerate() {
+                    if let Some(sc) = x.seed_schema.columns.get(i) {
+                        self.update_col_map(col, &[Arc::clone(sc)]);
+                    }
+                }
+            }
             LogicalKind::Sort => {
                 let x = node
                     .as_any()

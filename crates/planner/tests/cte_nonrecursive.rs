@@ -453,14 +453,7 @@ fn cte_errors_and_boundaries() {
     let err = plan_sql("WITH c(x, y) AS (SELECT 1) SELECT * FROM c").unwrap_err();
     assert_eq!(err.code(), 1353, "{err}");
 
-    // 3. WITH RECURSIVE stays blocked-by:D09.5 until CTE PR 2.
-    let err = plan_sql(
-        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c",
-    )
-    .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D09.5"), "{err}");
-
-    // 4. MPP shared CTE execution stays blocked-by:DEF.MPP.
+    // 3. MPP shared CTE execution stays blocked-by:DEF.MPP.
     let err = plan_sql_with(
         "WITH c AS (SELECT a FROM t1) SELECT c1.a FROM c c1 JOIN c c2 ON c1.a = c2.a",
         |v| v.enable_mpp_shared_cte_execution = true,

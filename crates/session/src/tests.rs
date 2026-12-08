@@ -905,16 +905,15 @@ fn every_fallback_point_restores_the_session() {
             },
         ),
         (
-            "after Compile (derived table: recursive CTE WITH boundary stub)",
+            "after Compile (derived table: FOR UPDATE lock boundary stub)",
             |s| {
-                // A derived table is built on the new stack (buildResultSetNode); a recursive
-                // CTE (`WITH RECURSIVE`) stops at buildWith (D09.5) while the plan is built,
-                // before any executor opens. The router's precheck keeps this shape on the
-                // prototype; the stop is the new stack's own guard.
-                let sql = "SELECT x.c FROM (WITH RECURSIVE cte AS (SELECT 1 AS c UNION ALL SELECT c + 1 FROM cte WHERE c < 2) SELECT c FROM cte) x";
+                // A derived table is built on the new stack (buildResultSetNode); a locking
+                // read (`SELECT ... FOR UPDATE`) stops at buildSelect (D09.14) while the plan
+                // is built, before any executor opens.
+                let sql = "SELECT x.c FROM (SELECT c FROM sbtest1 FOR UPDATE) x";
                 let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-                assert_eq!(blocked(&e), Some("D09.5"), "{e:?}");
-                "D09.5"
+                assert_eq!(blocked(&e), Some("D09.14"), "{e:?}");
+                "D09.14"
             },
         ),
         (
