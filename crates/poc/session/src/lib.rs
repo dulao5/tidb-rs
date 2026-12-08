@@ -887,8 +887,10 @@ const IGNORED_SYSVARS: &[&str] = &[
     "character_set_server",
     "collation_server",
     // Safe/validated switches explicitly allowed on PoC and synced into the new session (#541, #542).
+    "cte_max_recursion_depth",
     "div_precision_increment",
     "tidb_enable_noop_functions",
+    "tidb_opt_force_inline_cte",
     "tidb_skip_isolation_level_check",
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
@@ -6079,6 +6081,123 @@ mod fence_tests {
                 .0,
             "7"
         );
+    }
+
+    #[test]
+    fn cte_sysvars_allowed_and_synced_on_poc() {
+        for var in ["tidb_opt_force_inline_cte", "cte_max_recursion_depth"] {
+            assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+            assert!(
+                router::sync::SYNCED_SYSVARS.contains(&var),
+                "SYNCED_SYSVARS: {var}"
+            );
+        }
+
+        let mut session = validation_session(&[
+            ("tidb_opt_force_inline_cte", "OFF"),
+            ("cte_max_recursion_depth", "1000"),
+        ]);
+
+        // Valid SESSION SETs succeed with no warnings and update SessionVars.
+        for (sql, var, want_val) in [
+            (
+                "SET SESSION tidb_opt_force_inline_cte = ON",
+                "tidb_opt_force_inline_cte",
+                "ON",
+            ),
+            (
+                "SET tidb_opt_force_inline_cte = 0",
+                "tidb_opt_force_inline_cte",
+                "OFF",
+            ),
+            (
+                "SET SESSION tidb_opt_force_inline_cte = 1",
+                "tidb_opt_force_inline_cte",
+                "ON",
+            ),
+            (
+                "SET SESSION cte_max_recursion_depth = 500",
+                "cte_max_recursion_depth",
+                "500",
+            ),
+            (
+                "SET cte_max_recursion_depth = 0",
+                "cte_max_recursion_depth",
+                "0",
+            ),
+        ] {
+            let (changes, res) = run_over(&mut session, sql);
+            res.unwrap();
+            assert!(warnings(&changes).is_empty(), "{sql}");
+            assert_eq!(session.vars().get_system_var(var).0, want_val, "{sql}");
+        }
+        assert!(session.vars().enable_force_inline_cte);
+        assert_eq!(session.vars().cte_max_recursion_depth, 0);
+
+        // Out-of-range integer clamps with warning 1292; bad bool / float / GLOBAL reject.
+        let (changes, res) = run_over(&mut session, "SET SESSION cte_max_recursion_depth = -1");
+        res.unwrap();
+        assert_eq!(warnings(&changes).len(), 1);
+        assert_eq!(warnings(&changes)[0].0, 1292);
+        assert_eq!(
+            session.vars().get_system_var("cte_max_recursion_depth").0,
+            "0"
+        );
+
+        assert_eq!(
+            err("SET SESSION tidb_opt_force_inline_cte = 'invalid'").0,
+            1231
+        );
+        assert_eq!(err("SET SESSION cte_max_recursion_depth = 1.5").0, 1232);
+        assert_eq!(err("SET GLOBAL tidb_opt_force_inline_cte = ON").0, 1235);
+        assert_eq!(err("SET GLOBAL cte_max_recursion_depth = 100").0, 1235);
+
+        // SET DEFAULT restores global values.
+        run_over(
+            &mut session,
+            "SET tidb_opt_force_inline_cte = DEFAULT, cte_max_recursion_depth = DEFAULT",
+        )
+        .1
+        .unwrap();
+        assert_eq!(
+            session.vars().get_system_var("tidb_opt_force_inline_cte").0,
+            "OFF"
+        );
+        assert_eq!(
+            session.vars().get_system_var("cte_max_recursion_depth").0,
+            "1000"
+        );
+
+        // Router sync applies both into NewSession without diverging.
+        let mut new_sess = validation_session(&[]);
+        let mut diverged = std::collections::BTreeSet::new();
+        let mut pending_defaults = std::collections::BTreeMap::new();
+        let Statement::Set(sync_assigns) = tidb_sql::parse_and_lower(
+            "SET SESSION tidb_opt_force_inline_cte = ON, cte_max_recursion_depth = 250",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let poc_vals = PocValues {
+            current_db: None,
+            collation_database: None,
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            results_charset: Some("utf8mb4".to_owned()),
+        };
+        router::sync::sync_set(
+            new_sess.vars_mut(),
+            &mut diverged,
+            &mut pending_defaults,
+            true,
+            &sync_assigns,
+            &poc_vals,
+        );
+        assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
+        assert!(new_sess.vars().enable_force_inline_cte);
+        assert_eq!(new_sess.vars().cte_max_recursion_depth, 250);
     }
 }
 

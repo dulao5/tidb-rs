@@ -343,6 +343,58 @@ fn exhaust_join_over_tiflash_with_mpp_is_the_mpp_boundary() {
 }
 
 #[test]
+fn exhaust_join_over_tiflash_cte_seed_is_the_mpp_boundary() {
+    let mut vars = session();
+    vars.allow_mpp_execution = true;
+    let mut ctx = ctx_of(&mut vars);
+    let seed = data_source(&mut ctx, 0, None, true);
+    let cls = Arc::new(parking_lot::Mutex::new(crate::logicalop::CTEClass {
+        is_distinct: false,
+        seed_part_logical_plan: seed,
+        recursive_part_logical_plan: None,
+        seed_part_physical_plan: None,
+        recursive_part_physical_plan: None,
+        id_for_storage: 1,
+        opt_flag: 0,
+        has_limit: false,
+        limit_beg: 0,
+        limit_end: 0,
+        is_in_apply: false,
+        push_down_predicates: Vec::new(),
+        column_map: Default::default(),
+        is_outer_most_cte: true,
+    }));
+    let seed_stat = Arc::new(parking_lot::Mutex::new(None));
+    let cte_l = {
+        let mut c = crate::logicalop::LogicalCTE::init(
+            &mut ctx,
+            0,
+            Arc::clone(&cls),
+            CIStr::new("c1"),
+            CIStr::new("c"),
+            Arc::clone(&seed_stat),
+        );
+        c.sp.set_schema(Some(new_schema(vec![col(1), col(2)])));
+        ctx.arena.alloc(Box::new(c))
+    };
+    let cte_r = {
+        let mut c = crate::logicalop::LogicalCTE::init(
+            &mut ctx,
+            0,
+            cls,
+            CIStr::new("c2"),
+            CIStr::new("c"),
+            seed_stat,
+        );
+        c.sp.set_schema(Some(new_schema(vec![col(11), col(12)])));
+        ctx.arena.alloc(Box::new(c))
+    };
+    let j = join(&mut ctx, cte_l, cte_r, 0);
+    let err = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap_err();
+    assert_eq!(blocked_by(&err), Some("DEF.MPP"));
+}
+
+#[test]
 fn exhaust_join_merge_join_hint_keeps_only_merge_joins() {
     let mut vars = session();
     let mut ctx = ctx_of(&mut vars);

@@ -504,4 +504,33 @@ fn union_type_inference_and_avoid_column_evaluator() {
     // INT + NULL -> INT.
     let p_null = optimize_sql("SELECT a FROM t1 UNION ALL SELECT NULL").unwrap();
     assert_eq!(p_null.schema().columns[0].ret_type.get_type(), TypeLong);
+
+    // Pure-TableDual UNION ALL allocates and discards the MPP PhysicalUnionAll candidate
+    // identically to Go v8.5.8, matching Go's plan IDs (`Union_...` + `Projection_10` / `Projection_12` etc.).
+    let p_dual = optimize_sql("SELECT 1 AS a UNION ALL SELECT 2").unwrap();
+    assert_eq!(p_dual.kind(), PhysicalKind::UnionAll);
+    let child_ids: Vec<String> = p_dual
+        .children()
+        .iter()
+        .map(|c| c.explain_id(None))
+        .collect();
+    assert_eq!(
+        child_ids,
+        vec!["Projection_10".to_owned(), "Projection_12".to_owned()],
+        "pure-TableDual UNION ALL plan IDs must match Go v8.5.8 (MPP candidate allocates 1 ID)"
+    );
+
+    // Explicit SHUFFLE_JOIN hint on a pure-TableDual UNION ALL join enters DEF.MPP
+    // instead of silently planning a root HashJoin where Go errors with 1815.
+    let err = optimize_sql(
+        "SELECT /*+ SHUFFLE_JOIN(l, r) */ * \
+         FROM (SELECT 1 AS a UNION ALL SELECT 2) l \
+         JOIN (SELECT 1 AS a UNION ALL SELECT 2) r ON l.a = r.a",
+    )
+    .unwrap_err();
+    assert_eq!(
+        tidb_base::blocked::blocked_by(&err),
+        Some("DEF.MPP"),
+        "expected DEF.MPP for SHUFFLE_JOIN on pure-TableDual UNION ALL join, got: {err}"
+    );
 }

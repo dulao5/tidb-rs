@@ -2769,12 +2769,15 @@ pub fn exhaust_physical_plans4_logical_join(
     let can_push_to_ti_flash = p.can_push_to_cop(ctx, kv::TiFlash);
     if ctx.vars.is_mpp_allowed()
         && can_push_to_ti_flash
-        && subtree_has_tiflash_data_source(ctx, p.children())
+        && (subtree_has_tiflash_data_source(ctx, p.children())
+            || has_mpp_join_hints(p.prefer_join_type))
     {
         // The shuffle / broadcast hints and preferMppBCJ choose among tryToGetMppHashJoin's
         // candidates (MPP joins, `DEF.MPP`). Pure TableDual subtrees (e.g. `UNION ALL` of
         // constants under `INTERSECT`/`EXCEPT`) never produce an MPP task in Go because
-        // `LogicalTableDual::FindBestTask` always yields a `RootTask`.
+        // `LogicalTableDual::FindBestTask` always yields a `RootTask`; explicit MPP join
+        // hints (`SHUFFLE_JOIN` / `BROADCAST_JOIN`) still enter `DEF.MPP` so they never
+        // silently plan a root HashJoin where Go errors with 1815.
         // glue: blocked-by:DEF.MPP (tryToGetMppHashJoin: the MPP hash joins of a join TiFlash can run)
         return Err(blocked(
             "DEF.MPP",
@@ -3998,18 +4001,34 @@ pub fn exhaust_physical_plans4_logical_max_one_row(
 }
 
 // glue: check whether a logical subtree contains any DataSource with a TiFlash access path
-fn subtree_has_tiflash_data_source(ctx: &PlanCtx<'_>, roots: &[PlanId]) -> bool {
+pub(crate) fn subtree_has_tiflash_data_source(ctx: &PlanCtx<'_>, roots: &[PlanId]) -> bool {
     let mut stack = roots.to_vec();
+    let mut visited_cte = std::collections::HashSet::new();
     while let Some(id) = stack.pop() {
         let node = ctx.arena.get(id);
-        if node.kind() == LogicalKind::DataSource
-            && let Some(ds) = node.as_any().downcast_ref::<DataSource>()
-            && ds
-                .possible_access_paths
-                .iter()
-                .any(|path| path.store_type == kv::TiFlash)
-        {
-            return true;
+        match node.kind() {
+            LogicalKind::DataSource => {
+                if let Some(ds) = node.as_any().downcast_ref::<DataSource>()
+                    && ds
+                        .possible_access_paths
+                        .iter()
+                        .any(|path| path.store_type == kv::TiFlash)
+                {
+                    return true;
+                }
+            }
+            LogicalKind::CTE => {
+                if let Some(cte) = node.as_any().downcast_ref::<crate::logicalop::LogicalCTE>() {
+                    let cls = cte.cte.lock();
+                    if visited_cte.insert(cls.id_for_storage) {
+                        stack.push(cls.seed_part_logical_plan);
+                        if let Some(rec) = cls.recursive_part_logical_plan {
+                            stack.push(rec);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         stack.extend_from_slice(node.children());
     }
@@ -4017,45 +4036,57 @@ fn subtree_has_tiflash_data_source(ctx: &PlanCtx<'_>, roots: &[PlanId]) -> bool 
 }
 
 /// exhaustPhysicalPlans4LogicalUnionAll generates the physical plan for a logical union all.
-// go: exhaustPhysicalPlans4LogicalUnionAll L2 (MPP TiFlash union is DEF.MPP; root task only)
+// go: exhaustPhysicalPlans4LogicalUnionAll L1 [M-CTX]
 pub fn exhaust_physical_plans4_logical_union_all(
     p: &crate::logicalop::LogicalUnionAll,
     ctx: &PlanCtx<'_>,
     prop: &PhysicalProperty,
 ) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
     // UnionAll cannot pass any order; reject TiFlash non-MPP or non-empty sort items.
-    if !prop.is_sort_item_empty()
-        || (prop.is_flash_prop() && prop.task_tp != crate::property::MppTaskType)
-    {
+    if !prop.is_sort_item_empty() || (prop.is_flash_prop() && prop.task_tp != MppTaskType) {
         return Ok((Vec::new(), true));
     }
-    if prop.task_tp == crate::property::MppTaskType
-        && prop.mpp_partition_tp != crate::property::AnyType
-    {
+    // UnionAll can pass partition info, but for briefness, prevent it from pushing down.
+    if prop.task_tp == MppTaskType && prop.mpp_partition_tp != crate::property::AnyType {
         return Ok((Vec::new(), true));
     }
-    let ch_req_props: Vec<Option<Arc<PhysicalProperty>>> = p
-        .children()
-        .iter()
-        .map(|_| {
-            Some(Arc::new(PhysicalProperty {
-                expected_cnt: prop.expected_cnt,
-                reject_sort: true,
-                cte_producer_status: prop.cte_producer_status,
-                ..Default::default()
-            }))
-        })
-        .collect();
+    let can_use_mpp = ctx.vars.is_mpp_allowed() && can_push_to_cop_impl(p, ctx, kv::TiFlash, true);
+    let make_child_props = |task_tp| -> Vec<Option<Arc<PhysicalProperty>>> {
+        p.children()
+            .iter()
+            .map(|_| {
+                Some(Arc::new(PhysicalProperty {
+                    expected_cnt: prop.expected_cnt,
+                    task_tp,
+                    reject_sort: true,
+                    cte_producer_status: prop.cte_producer_status,
+                    ..Default::default()
+                }))
+            })
+            .collect()
+    };
+    let ua_mpp = can_use_mpp && prop.task_tp == MppTaskType;
+    let ch_req_props = make_child_props(if ua_mpp { MppTaskType } else { RootTaskType });
     let stats = p
         .base()
         .plan
         .stats_info()
         .map(|s| s.scale_by_expect_cnt(prop.expected_cnt));
     let mut ua = crate::core::physical_plans::PhysicalUnionAll {
-        mpp: false,
+        mpp: ua_mpp,
         ..Default::default()
     }
-    .init(ctx, stats, p.query_block_offset(), ch_req_props);
+    .init(ctx, stats.clone(), p.query_block_offset(), ch_req_props);
     ua.set_schema(p.schema(&ctx.arena).clone_schema());
+    if can_use_mpp && prop.task_tp == RootTaskType {
+        let mpp_props = make_child_props(MppTaskType);
+        let mut mpp_ua = crate::core::physical_plans::PhysicalUnionAll {
+            mpp: true,
+            ..Default::default()
+        }
+        .init(ctx, stats, p.query_block_offset(), mpp_props);
+        mpp_ua.set_schema(p.schema(&ctx.arena).clone_schema());
+        return Ok((vec![Arc::new(ua), Arc::new(mpp_ua)], true));
+    }
     Ok((vec![Arc::new(ua)], true))
 }
