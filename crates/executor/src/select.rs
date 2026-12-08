@@ -944,42 +944,7 @@ fn is_weak_consistency_read(session_vars: &SessionVars, node: &ast::Stmt) -> Res
         && tidb_planner::optimize::is_read_only(node, session_vars)?)
 }
 
-/// Internal RFC code identifying a lazy read-timestamp request from [`eval_subquery_first_row`].
-const ERR_SUBQUERY_NEEDS_READ_TS_RFC: &str = "internal:executor:SubqueryNeedsReadTs";
-
-/// Typed sentinel error returned when [`eval_subquery_first_row`] needs a KV read timestamp that
-/// the session's `TxnManager` has not resolved yet, prompting `Session::execute_stmt_started` to
-/// resolve `GetStmtReadTS` once and retry compilation under the shared statement snapshot.
-#[allow(non_upper_case_globals)]
-static ErrSubqueryNeedsReadTs: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
-    tidb_base::errors::normalize(
-        "uncorrelated subquery evaluation requires statement read timestamp",
-        [tidb_base::errors::rfc_code_text(
-            ERR_SUBQUERY_NEEDS_READ_TS_RFC,
-        )],
-    )
-});
-
-/// Constructs the typed sentinel error signaling that [`eval_subquery_first_row`] needs the
-/// session to resolve `GetStmtReadTS` and retry compilation.
-// glue: retry sentinel for lazy statement read-TS resolution during EvalSubqueryFirstRow
-pub fn err_subquery_needs_read_ts() -> Error {
-    ErrSubqueryNeedsReadTs.gen_with_stack_by_args(Vec::new())
-}
-
-/// Returns true if `err` (or any cause in its chain) is the `ErrSubqueryNeedsReadTs` sentinel.
-// glue: retry sentinel detector for Session::execute_stmt_started
-pub fn is_subquery_needs_read_ts(mut err: &Error) -> bool {
-    loop {
-        if err.equal(&ErrSubqueryNeedsReadTs) {
-            return true;
-        }
-        let Some(cause) = err.cause() else {
-            return false;
-        };
-        err = cause;
-    }
-}
+pub use tidb_planner::planctx::{err_subquery_needs_read_ts, is_subquery_needs_read_ts};
 
 /// `plannercore.EvalSubqueryFirstRow` (`pkg/executor/select.go:597-643`): builds and executes an
 /// uncorrelated subquery's physical plan during optimization, returning its first row (or `None`

@@ -4465,3 +4465,187 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
         "{err}"
     );
 }
+
+#[test]
+fn view_with_uncorrelated_exists_and_definer_runs_end_to_end() {
+    use tidb_base::mysql::{PrivilegeType, SelectPriv};
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo, ViewInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+    use tidb_privilege::{Handle, MySQLPrivilege, TablesPrivRecord, UserPrivileges, UserRecord};
+
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+
+    let sb = sbtest1_table_info();
+    let table_id = sb.id;
+
+    let make_view_col = |id: i64, offset: isize, name: &str| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let make_view = |id: i64, name: &str, definer: &str, cols: &[&str], select_stmt: &str| {
+        Arc::new(TableInfo {
+            id,
+            dbid: TEST_DB_ID,
+            name: CIStr::new(name),
+            columns: Some(
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, n)| make_view_col((i + 1) as i64, i as isize, n))
+                    .collect(),
+            ),
+            state: StatePublic,
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: definer.to_owned(),
+                    hostname: "%".to_owned(),
+                    ..Default::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: select_stmt.to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    };
+
+    let v_exists = make_view(
+        9101,
+        "v_exists",
+        "u_definer",
+        &["vid"],
+        "SELECT `test`.`sbtest1`.`id` AS `id` FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` <= 3 AND EXISTS (SELECT 1 FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` = 1)",
+    );
+    let v_not_exists_empty = make_view(
+        9102,
+        "v_not_exists_empty",
+        "u_definer",
+        &["vid"],
+        "SELECT `test`.`sbtest1`.`id` AS `id` FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` <= 3 AND NOT EXISTS (SELECT 1 FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` = 999999)",
+    );
+    let v_not_exists_hit = make_view(
+        9103,
+        "v_not_exists_hit",
+        "u_definer",
+        &["vid"],
+        "SELECT `test`.`sbtest1`.`id` AS `id` FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` <= 3 AND NOT EXISTS (SELECT 1 FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` = 1)",
+    );
+    let v_exists_revoked = make_view(
+        9104,
+        "v_exists_revoked",
+        "u_revoked",
+        &["vid"],
+        "SELECT `test`.`sbtest1`.`id` AS `id` FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` <= 3 AND EXISTS (SELECT 1 FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` = 1)",
+    );
+
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![
+        Arc::new(sb),
+        v_exists,
+        v_not_exists_empty,
+        v_not_exists_hit,
+        v_exists_revoked,
+    ]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    let store = MockStore::new(10);
+    for id in 1..=5 {
+        put_sbtest1_row(&store, table_id, id);
+    }
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+
+    // 1. Top-level views with KV-backed uncorrelated EXISTS / NOT EXISTS, and views inside subqueries.
+    let mut s = session(&store);
+    s.set_domain_info_schema(Arc::clone(&is));
+    s.vars_mut().current_db = "test".to_owned();
+
+    let (_cols, rows) = run_text(&mut s, "SELECT vid FROM v_exists ORDER BY vid").unwrap();
+    assert_eq!(rows, vec![vec!["1"], vec!["2"], vec!["3"]]);
+
+    let (_cols, rows) =
+        run_text(&mut s, "SELECT vid FROM v_not_exists_empty ORDER BY vid").unwrap();
+    assert_eq!(rows, vec![vec!["1"], vec!["2"], vec!["3"]]);
+
+    let (_cols, rows) = run_text(&mut s, "SELECT vid FROM v_not_exists_hit ORDER BY vid").unwrap();
+    assert!(rows.is_empty(), "expected empty rows, got {rows:?}");
+
+    // View with EXISTS used inside an IN subquery and inside an uncorrelated EXISTS subquery.
+    let (_cols, rows) = run_text(
+        &mut s,
+        "SELECT id FROM sbtest1 WHERE id IN (SELECT vid FROM v_exists) ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec!["1"], vec!["2"], vec!["3"]]);
+
+    let (_cols, rows) = run_text(&mut s, "SELECT EXISTS (SELECT 1 FROM v_exists)").unwrap();
+    assert_eq!(rows, vec![vec!["1"]]);
+
+    let (_cols, rows) = run_text(&mut s, "SELECT EXISTS (SELECT 1 FROM v_not_exists_hit)").unwrap();
+    assert_eq!(rows, vec![vec!["0"]]);
+
+    // 2. DEFINER view with KV-backed uncorrelated EXISTS under an active PrivilegeManager:
+    // caller `u_caller` has SELECT only on the views; `u_definer` has SELECT on `sbtest1`;
+    // `u_revoked` has no privileges on `sbtest1`.
+    let mut privs = MySQLPrivilege::new();
+    privs.add_user(UserRecord::new("%", "u_caller", PrivilegeType(0)));
+    privs.add_user(UserRecord::new("%", "u_definer", PrivilegeType(0)));
+    privs.add_user(UserRecord::new("%", "u_revoked", PrivilegeType(0)));
+    privs.add_table_priv(TablesPrivRecord::new(
+        "u_caller", "%", "test", "v_exists", SelectPriv,
+    ));
+    privs.add_table_priv(TablesPrivRecord::new(
+        "u_caller",
+        "%",
+        "test",
+        "v_exists_revoked",
+        SelectPriv,
+    ));
+    privs.add_table_priv(TablesPrivRecord::new(
+        "u_definer",
+        "%",
+        "test",
+        "sbtest1",
+        SelectPriv,
+    ));
+    let handle = Arc::new(Handle::new(privs));
+
+    let mut ps = session(&store);
+    ps.set_domain_info_schema(Arc::clone(&is));
+    ps.vars_mut().current_db = "test".to_owned();
+    ps.core.sctx.vars.user = Some(UserIdentity {
+        username: "u_caller".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    ps.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+        "u_caller",
+        "%",
+        Arc::clone(&handle),
+    ))));
+
+    // Authorized DEFINER view succeeds (retry sentinel propagates out of BuildDataSourceFromView).
+    let (_cols, rows) = run_text(&mut ps, "SELECT vid FROM v_exists ORDER BY vid").unwrap();
+    assert_eq!(rows, vec![vec!["1"], vec!["2"], vec!["3"]]);
+
+    // Authorized DEFINER view used inside an uncorrelated EXISTS subquery succeeds too.
+    let (_cols, rows) = run_text(&mut ps, "SELECT EXISTS (SELECT 1 FROM v_exists)").unwrap();
+    assert_eq!(rows, vec![vec!["1"]]);
+
+    // Revoked DEFINER view still returns 1356 ErrViewInvalid.
+    let err = run_text(&mut ps, "SELECT vid FROM v_exists_revoked").unwrap_err();
+    assert_eq!(err.code(), 1356, "expected 1356 ErrViewInvalid, got {err}");
+}

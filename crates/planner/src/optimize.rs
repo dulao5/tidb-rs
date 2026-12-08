@@ -296,7 +296,10 @@ fn optimize_stmt_with_binding(
             Ok(ok)
         }
         Err(err) => {
-            if blocked_by(&err).is_some() {
+            if blocked_by(&err).is_some()
+                || crate::planctx::is_subquery_needs_read_ts(&err)
+                || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+            {
                 revert_set_var_hints(ctx);
             }
             Err(err)
@@ -528,10 +531,15 @@ fn optimize_stmt_plan(
                 }
                 return Ok((OptimizedPlan::Physical(best_plan), names));
             }
-            Err(err) if blocked_by(&err).is_some() => {
-                // Propagate boundary blocks (e.g. R62 TiFlash replan, D10.7 index merge, D15.2)
+            Err(err)
+                if blocked_by(&err).is_some()
+                    || crate::planctx::is_subquery_needs_read_ts(&err)
+                    || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some() =>
+            {
+                // Propagate boundary blocks and internal retry sentinels (R62 TiFlash replan,
+                // D10.7 index merge, D15.2, lazy EvalSubqueryFirstRow read-TS, SIEVE cache miss)
                 // cleanly instead of treating them as an invalid binding, reverting any SET_VARs
-                // applied before the block so they do not leak into the session.
+                // applied before the stop so they do not leak into the session.
                 revert_set_var_hints(ctx);
                 return Err(err);
             }

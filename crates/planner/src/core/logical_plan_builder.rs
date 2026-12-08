@@ -5060,7 +5060,9 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 self.correlated_agg_funcs.extend(outer_agg_funcs);
                 Ok(())
             }
-            Err(e) if blocked_by(&e).is_some() => Err(e),
+            Err(e) if blocked_by(&e).is_some() || crate::planctx::is_subquery_needs_read_ts(&e) => {
+                Err(e)
+            }
             Err(_) => Ok(()),
         }
     }
@@ -5085,7 +5087,9 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 self.correlated_agg_funcs.extend(outer_agg_funcs);
                 Ok(())
             }
-            Err(e) if blocked_by(&e).is_some() => Err(e),
+            Err(e) if blocked_by(&e).is_some() || crate::planctx::is_subquery_needs_read_ts(&e) => {
+                Err(e)
+            }
             Err(_) => Ok(()),
         }
     }
@@ -8169,6 +8173,14 @@ impl<'ast> PlanBuilder<'ast> {
         let select_logical_plan = match build_res {
             Ok(p) => p,
             Err(err) => {
+                // Internal retry sentinels (lazy read-TS for EvalSubqueryFirstRow, SIEVE
+                // table-cache miss) must propagate unmodified without logging or remapping to
+                // 1356 ErrViewInvalid so Session can resolve and retry compilation.
+                if crate::planctx::is_subquery_needs_read_ts(&err)
+                    || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                {
+                    return Err(err);
+                }
                 tidb_base::log_error!("build plan for view failed", "error" => &err);
                 let preserve = blocked_by(&err).is_some()
                     || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)

@@ -285,3 +285,40 @@ impl<'s> PlanCtx<'s> {
         i32::try_from(self.vars.alloc_new_plan_id()).expect("plan id")
     }
 }
+
+/// Internal RFC code identifying a lazy read-timestamp request from `EvalSubqueryFirstRow`.
+const ERR_SUBQUERY_NEEDS_READ_TS_RFC: &str = "internal:executor:SubqueryNeedsReadTs";
+
+/// Typed sentinel error returned when `EvalSubqueryFirstRow` needs a KV read timestamp that the
+/// session's `TxnManager` has not resolved yet, prompting `Session` to resolve `GetStmtReadTS`
+/// once and retry compilation under the shared statement snapshot.
+#[allow(non_upper_case_globals)]
+static ErrSubqueryNeedsReadTs: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
+    tidb_base::errors::normalize(
+        "uncorrelated subquery evaluation requires statement read timestamp",
+        [tidb_base::errors::rfc_code_text(
+            ERR_SUBQUERY_NEEDS_READ_TS_RFC,
+        )],
+    )
+});
+
+/// Constructs the typed sentinel error signaling that `EvalSubqueryFirstRow` needs the session
+/// to resolve `GetStmtReadTS` and retry compilation.
+// glue: retry sentinel for lazy statement read-TS resolution during EvalSubqueryFirstRow
+pub fn err_subquery_needs_read_ts() -> Error {
+    ErrSubqueryNeedsReadTs.gen_with_stack_by_args(Vec::new())
+}
+
+/// Returns true if `err` (or any cause in its chain) is the `ErrSubqueryNeedsReadTs` sentinel.
+// glue: retry sentinel detector for Session and planner view/binding error preservation
+pub fn is_subquery_needs_read_ts(mut err: &Error) -> bool {
+    loop {
+        if err.equal(&ErrSubqueryNeedsReadTs) {
+            return true;
+        }
+        let Some(cause) = err.cause() else {
+            return false;
+        };
+        err = cause;
+    }
+}
