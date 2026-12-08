@@ -2,9 +2,11 @@
 //!
 //! `AUTO_ID_CACHE = 1` single-point allocator stand-in (`SHOW1B`, `specs/D12.12-show/spec.md`).
 //! In Go TiDB, `singlePointAlloc` communicates over gRPC with the cluster's `autoid_service`
-//! leader, which caches 4000-ID batches in memory above the TiKV meta counter. Until the
-//! `autoid_service` gRPC client (`ClientDiscover`) is ported, `NextGlobalAutoID` returns an
-//! explicit `blocked-by:D06.2` boundary error rather than reading a stale TiKV value.
+//! leader, which persists 4000-ID batch upper bounds in TiKV and serves IDs from leader memory
+//! (so raw TiKV `IncrementID` is ahead of the next unallocated ID). Until the `autoid_service`
+//! gRPC client (`ClientDiscover`) is ported, `check_read_supported` / `NextGlobalAutoID` return
+//! an explicit `blocked-by:D06.2` boundary error (invoked at executor build time before `open`)
+//! rather than reading an inaccurate TiKV counter.
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -46,13 +48,20 @@ impl Allocator for SinglePointAlloc {
         AutoIncrementType
     }
 
-    // glue: stub, blocked-by:D06.2 (singlePointAlloc.NextGlobalAutoID via autoid_service gRPC)
+    // glue: build-time + runtime stub, blocked-by:D06.2 (singlePointAlloc.NextGlobalAutoID via autoid_service gRPC)
+    fn check_read_supported(&self) -> Result<(), Error> {
+        Err(blocked(
+            "D06.2",
+            "singlePointAlloc.NextGlobalAutoID (AUTO_ID_CACHE=1 autoid_service client)",
+        ))
+    }
+
+    // glue: delegates to SinglePointAlloc::check_read_supported
     fn next_global_auto_id(&self) -> BoxFuture<'_, Result<i64, Error>> {
-        Box::pin(async {
-            Err(blocked(
-                "D06.2",
-                "singlePointAlloc.NextGlobalAutoID (AUTO_ID_CACHE=1 autoid_service client)",
-            ))
+        let res = self.check_read_supported();
+        Box::pin(async move {
+            res?;
+            unreachable!("SinglePointAlloc::check_read_supported always returns Err")
         })
     }
 

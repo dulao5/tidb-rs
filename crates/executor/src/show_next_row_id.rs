@@ -20,6 +20,20 @@ use crate::exec::ExecCtx;
 use crate::glue::InfoSchemaRef;
 use crate::internal::exec::executor::{BaseExecutorV2, Executor};
 
+/// Build-time preflight check invoked by `ExecutorBuilder::build_show_next_row_id` before
+/// `Executor::open` so an `AUTO_ID_CACHE = 1` `SinglePointAlloc` fails before `open` and allows
+/// `--new-stack=fallback` to restore `StmtCheckpoint` cleanly.
+// glue: pre-open build-time preflight for ShowNextRowID
+pub(crate) fn check_show_next_row_id_supported(
+    tbl: &dyn tidb_infoschema::table::Table,
+) -> Result<(), Error> {
+    let allocators = table_allocators_for_read(tbl);
+    for alloc in &allocators.allocs {
+        alloc.check_read_supported()?;
+    }
+    Ok(())
+}
+
 /// ShowNextRowIDExec represents a show the next row ID executor.
 pub struct ShowNextRowIDExec {
     pub base: BaseExecutorV2,

@@ -497,6 +497,52 @@ fn default_value_raw_bytes(default_value: &DefaultValueRef<'_>) -> Option<Vec<u8
     }
 }
 
+/// Build-time preflight check invoked by `ExecutorBuilder::build_show` before `Executor::open`
+/// so any unported dependency reached by `SHOW CREATE TABLE` (an `AUTO_ID_CACHE = 1`
+/// `SinglePointAlloc` or a `TIMESTAMP` column with an expression default) fails before `open`
+/// and allows `--new-stack=fallback` to restore `StmtCheckpoint` cleanly.
+// glue: pre-open build-time preflight for ShowCreateTable
+pub(crate) fn check_show_create_table_supported(
+    expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
+    tbl: &dyn tidb_infoschema::table::Table,
+) -> Result<(), Error> {
+    let table_info = tbl.meta();
+    if table_info.is_view() || table_info.is_sequence() {
+        return Ok(());
+    }
+    let mut has_auto_inc_id = false;
+    for col_arc in table_info.cols().iter().flatten() {
+        let col: &ColumnInfo = col_arc;
+        if col.hidden {
+            continue;
+        }
+        if mysql::has_auto_increment_flag(col.get_flag()) {
+            has_auto_inc_id = true;
+            continue;
+        }
+        if !mysql::has_no_default_value_flag(col.get_flag())
+            && !col.is_generated()
+            && col.get_type() == mysql::TypeTimestamp
+            && col.default_is_expr
+        {
+            let default_value = col.get_default_value();
+            if let Some(raw) = default_value_raw_bytes(&default_value)
+                && !(matches!(default_value, DefaultValueRef::Value(_))
+                    && (raw == b"CURRENT_TIMESTAMP" || raw == b"CURRENT_DATE"))
+                && raw != ZeroDatetimeStr.as_bytes()
+            {
+                let _ = get_col_default_value(expr_ctx, col)?;
+            }
+        }
+    }
+    if has_auto_inc_id
+        && let Some(inc_alloc) = table_allocators_for_read(tbl).get(AutoIncrementType)
+    {
+        inc_alloc.check_read_supported()?;
+    }
+    Ok(())
+}
+
 /// ConstructResultOfShowCreateTable constructs the result for show create table.
 // go: ConstructResultOfShowCreateTable L1 [M-CTX]
 pub async fn construct_result_of_show_create_table(

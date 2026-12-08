@@ -420,9 +420,13 @@ impl ExecutorBuilder {
                 if let Some(v) = v
                     .as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
-                    && let Some(exec) = self.build_show(sctx, v)
                 {
-                    return Some(exec);
+                    if let Some(exec) = self.build_show(sctx, v).await {
+                        return Some(exec);
+                    }
+                    if self.err.is_some() {
+                        return None;
+                    }
                 }
             }
             PhysicalKind::ShowNextRowID => {
@@ -430,7 +434,7 @@ impl ExecutorBuilder {
                     .as_any()
                     .downcast_ref::<tidb_planner::core::common_plans::ShowNextRowID>()
                 {
-                    return Some(self.build_show_next_row_id(sctx, v));
+                    return self.build_show_next_row_id(sctx, v).await;
                 }
             }
             _ => {}
@@ -558,12 +562,29 @@ impl ExecutorBuilder {
         )))
     }
 
-    // go: executorBuilder.buildShowNextRowID L1
-    fn build_show_next_row_id(
+    // go: executorBuilder.buildShowNextRowID L2 (preflights allocator read support before Executor::open so fallback restores StmtCheckpoint cleanly)
+    async fn build_show_next_row_id(
         &mut self,
-        sctx: &dyn SessionContext,
+        sctx: &mut dyn SessionContext,
         v: &tidb_planner::core::common_plans::ShowNextRowID,
-    ) -> Box<dyn Executor> {
+    ) -> Option<Box<dyn Executor>> {
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        if let Some(ref is) = is
+            && let Ok(tbl) = is
+                .table_by_name(
+                    tidb_infoschema::infoschema_v2::Ctx::background(),
+                    &v.table_schema,
+                    &v.table_name,
+                )
+                .await
+            && let Err(err) =
+                crate::show_next_row_id::check_show_next_row_id_supported(tbl.as_ref())
+        {
+            self.err = Some(err);
+            return None;
+        }
         let vars = sctx.get_session_vars();
         let base = new_base_executor_v2(
             vars,
@@ -572,21 +593,18 @@ impl ExecutorBuilder {
             v.id() as isize,
             Vec::new(),
         );
-        let is = sctx
-            .get_domain_info_schema()
-            .or_else(|| self.is.as_ref().map(Arc::clone));
-        Box::new(crate::show_next_row_id::ShowNextRowIDExec::new(
+        Some(Box::new(crate::show_next_row_id::ShowNextRowIDExec::new(
             base,
             v.table_schema.clone(),
             v.table_name.clone(),
             is,
-        ))
+        )))
     }
 
-    // go: executorBuilder.buildShow L2 (unported ShowStmtType variants stop here before Executor::open so fallback restores StmtCheckpoint cleanly)
-    fn build_show(
+    // go: executorBuilder.buildShow L2 (unported ShowStmtType variants and unported table dependencies stop here before Executor::open so fallback restores StmtCheckpoint cleanly)
+    async fn build_show(
         &mut self,
-        sctx: &dyn SessionContext,
+        sctx: &mut dyn SessionContext,
         v: &tidb_planner::core::physical_plans::PhysicalShow,
     ) -> Option<Box<dyn Executor>> {
         use tidb_parser::ast::ShowStmtType as T;
@@ -594,6 +612,21 @@ impl ExecutorBuilder {
             v.contents.tp,
             T::CreateTable | T::CreateView | T::CreateSequence | T::CreateDatabase
         ) {
+            return None;
+        }
+        let expr_ctx = sctx.get_expr_ctx();
+        if v.contents.tp == T::CreateTable
+            && let (Some(is), Some(tbl_w)) = (&self.is, &v.contents.table)
+            && let Some(tb) = is
+                .table_by_id(
+                    tidb_infoschema::infoschema_v2::Ctx::background(),
+                    tbl_w.table_info.id,
+                )
+                .await
+            && let Err(err) =
+                crate::show::check_show_create_table_supported(&*expr_ctx, tb.as_ref())
+        {
+            self.err = Some(err);
             return None;
         }
         let vars = sctx.get_session_vars();
@@ -619,7 +652,7 @@ impl ExecutorBuilder {
             v.contents.roles.clone(),
             v.contents.user.clone(),
             self.is.as_ref().map(Arc::clone),
-            sctx.get_expr_ctx(),
+            expr_ctx,
             tidb_base::mysql::SQLMode(vars.sql_mode),
             vars.user.clone(),
             vars.active_roles.clone(),
