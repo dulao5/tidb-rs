@@ -2765,15 +2765,20 @@ pub fn exhaust_physical_plans4_logical_join(
     }
     let mut joins: Vec<PhysicalPlanRef> = Vec::with_capacity(8);
     let can_push_to_ti_flash = p.can_push_to_cop(ctx, kv::TiFlash);
-    if ctx.vars.is_mpp_allowed() && can_push_to_ti_flash {
+    if ctx.vars.is_mpp_allowed()
+        && can_push_to_ti_flash
+        && subtree_has_tiflash_data_source(ctx, p.children())
+    {
         // The shuffle / broadcast hints and preferMppBCJ choose among tryToGetMppHashJoin's
-        // candidates (MPP joins, `DEF.MPP`).
+        // candidates (MPP joins, `DEF.MPP`). Pure TableDual subtrees (e.g. `UNION ALL` of
+        // constants under `INTERSECT`/`EXCEPT`) never produce an MPP task in Go because
+        // `LogicalTableDual::FindBestTask` always yields a `RootTask`.
         // glue: blocked-by:DEF.MPP (tryToGetMppHashJoin: the MPP hash joins of a join TiFlash can run)
         return Err(blocked(
             "DEF.MPP",
             "tryToGetMppHashJoin (the MPP hash join candidates)",
         ));
-    } else {
+    } else if !ctx.vars.is_mpp_allowed() || !can_push_to_ti_flash {
         let mut has_mpp_hints = false;
         let mut err_msg = "";
         if (p.prefer_join_type & PreferShuffleJoin) > 0 {
@@ -3988,6 +3993,25 @@ pub fn exhaust_physical_plans4_logical_max_one_row(
         }))],
     );
     Ok((vec![Arc::new(mor)], true))
+}
+
+// glue: check whether a logical subtree contains any DataSource with a TiFlash access path
+fn subtree_has_tiflash_data_source(ctx: &PlanCtx<'_>, roots: &[PlanId]) -> bool {
+    let mut stack = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        let node = ctx.arena.get(id);
+        if node.kind() == LogicalKind::DataSource
+            && let Some(ds) = node.as_any().downcast_ref::<DataSource>()
+            && ds
+                .possible_access_paths
+                .iter()
+                .any(|path| path.store_type == kv::TiFlash)
+        {
+            return true;
+        }
+        stack.extend_from_slice(node.children());
+    }
+    false
 }
 
 /// exhaustPhysicalPlans4LogicalUnionAll generates the physical plan for a logical union all.

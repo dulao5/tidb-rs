@@ -615,6 +615,16 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM t GROUP BY c HAVING EXISTS (SELECT 1 FROM u)",
         "SELECT GROUP_CONCAT(c ORDER BY (SELECT 1)) FROM t",
         "SELECT c FROM t WHERE id > ANY (SELECT id FROM u)",
+        // D09.5: set operations (UNION / INTERSECT / EXCEPT), including derived tables and subqueries.
+        "SELECT 1 UNION SELECT 2",
+        "SELECT 1 UNION ALL SELECT 2",
+        "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
+        "SELECT c FROM t INTERSECT SELECT c FROM u",
+        "SELECT c FROM t EXCEPT SELECT c FROM u",
+        "SELECT c FROM (SELECT c FROM t UNION SELECT c FROM u) x",
+        "SELECT c FROM t JOIN (SELECT c FROM t UNION ALL SELECT c FROM u) x ON t.c = x.c",
+        "SELECT c FROM t WHERE id IN (SELECT id FROM u UNION SELECT id FROM v)",
+        "EXPLAIN SELECT 1 UNION ALL SELECT 2",
         // `@@tidb_current_ts` without a subquery stays on the new stack.
         "SELECT @@tidb_current_ts",
         "USE test",
@@ -623,10 +633,17 @@ fn kind_and_ast_precheck() {
     }
     for (sql, want) in [
         ("SET NAMES utf8mb4", Reason::Kind),
-        ("SELECT 1 UNION SELECT 2", Reason::Kind),
         (
-            "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
-            Reason::Kind,
+            "WITH c AS (SELECT 1 AS a) SELECT a FROM c UNION SELECT 2",
+            Reason::Ast("CTE"),
+        ),
+        (
+            "SELECT c FROM t UNION SELECT no_such_function(c) FROM u",
+            Reason::Ast("function not ported"),
+        ),
+        (
+            "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
+            Reason::Ast("locking clause"),
         ),
         // Unported functions, AS OF, variables and parameter markers in a join's ON condition
         // or table stay with the PoC.
@@ -648,14 +665,6 @@ fn kind_and_ast_precheck() {
         ),
         // A derived table's SELECT goes through the same checks as the statement (VSJ-12): what
         // the new stack cannot run inside it stays with the PoC, at any depth.
-        (
-            "SELECT c FROM (SELECT c FROM t UNION SELECT c FROM u) x",
-            Reason::Ast("set operation"),
-        ),
-        (
-            "SELECT c FROM t JOIN (SELECT c FROM t UNION ALL SELECT c FROM u) x ON t.c = x.c",
-            Reason::Ast("set operation"),
-        ),
         (
             "SELECT c FROM (WITH w AS (SELECT c FROM t) SELECT c FROM w) x",
             Reason::Ast("CTE"),
@@ -686,8 +695,8 @@ fn kind_and_ast_precheck() {
         ),
         // A subquery's inner SELECT goes through the same checks as the statement (D09.6).
         (
-            "SELECT c FROM t WHERE id IN (SELECT id FROM u UNION SELECT id FROM v)",
-            Reason::Ast("set operation"),
+            "SELECT c FROM t WHERE id IN (WITH w AS (SELECT id FROM u) SELECT id FROM w)",
+            Reason::Ast("CTE"),
         ),
         // `@@tidb_current_ts` combined with any subquery stays on the PoC so lazy read-TS
         // retry cannot expose an activated transaction TS to expressions planned before the
@@ -1760,8 +1769,8 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
     // never starts the statement.
     for sql in [
-        "SELECT x.c FROM (SELECT c FROM sbtest1 UNION SELECT c FROM sbtest1) x",
-        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT MAX(id) FROM sbtest1 UNION SELECT 1)",
+        "SELECT x.c FROM (WITH w AS (SELECT c FROM sbtest1) SELECT c FROM w) x",
+        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (WITH w AS (SELECT MAX(id) AS id FROM sbtest1) SELECT id FROM w)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let mut p = poc();
@@ -4916,14 +4925,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (derived set operation) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (derived set operation) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived CTE) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived CTE) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
             .block_on(r.query(
                 &mut p,
-                "SELECT a.id FROM (SELECT id FROM sbtest1 UNION SELECT id FROM sbtest1) a",
+                "SELECT a.id FROM (WITH w AS (SELECT id FROM sbtest1) SELECT id FROM w) a",
             ))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
@@ -4940,7 +4949,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(
                 &mut p,
                 16,
-                "SELECT a.id FROM (SELECT id FROM sbtest1 UNION SELECT id FROM sbtest1) a",
+                "SELECT a.id FROM (WITH w AS (SELECT id FROM sbtest1) SELECT id FROM w) a",
             ))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
@@ -5922,4 +5931,153 @@ fn naaj_subqueries_run_end_to_end_on_new_stack_without_post_open_block() {
             );
         }
     }
+}
+
+#[test]
+fn set_operations_route_and_execute_end_to_end_on_new_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    type SetOprCase = (&'static str, Vec<Vec<Option<&'static str>>>);
+    let cases: &[SetOprCase] = &[
+        // Basic UNION ALL + ORDER BY
+        (
+            "SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 1 ORDER BY a",
+            vec![vec![Some("1")], vec![Some("1")], vec![Some("2")]],
+        ),
+        // UNION (distinct) + ORDER BY
+        (
+            "SELECT 1 AS a UNION SELECT 2 UNION SELECT 1 ORDER BY a",
+            vec![vec![Some("1")], vec![Some("2")]],
+        ),
+        // Mixed UNION ALL + UNION + UNION ALL (DISTINCT overrides ALL to its left)
+        (
+            "SELECT 1 AS a UNION ALL SELECT 1 UNION SELECT 2 UNION ALL SELECT 1 ORDER BY a",
+            vec![vec![Some("1")], vec![Some("1")], vec![Some("2")]],
+        ),
+        // INTERSECT & EXCEPT (including NULLs via NullEQ)
+        (
+            "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT NULL) l INTERSECT SELECT a FROM (SELECT 2 AS a UNION ALL SELECT NULL UNION ALL SELECT 3) r ORDER BY a",
+            vec![vec![None], vec![Some("2")]],
+        ),
+        (
+            "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 1 UNION ALL SELECT NULL) l EXCEPT SELECT a FROM (SELECT 2 AS a UNION ALL SELECT 3) r ORDER BY a",
+            vec![vec![None], vec![Some("1")]],
+        ),
+        // Precedence: INTERSECT binds tighter than UNION
+        (
+            "SELECT 1 AS a UNION SELECT 2 INTERSECT SELECT 3 ORDER BY a",
+            vec![vec![Some("1")]],
+        ),
+        // Type coercion across branches (INT + VARCHAR -> VARCHAR) & LIMIT
+        (
+            "SELECT 1 AS a UNION ALL SELECT '2' UNION ALL SELECT 10 ORDER BY a LIMIT 2",
+            vec![vec![Some("1")], vec![Some("10")]],
+        ),
+        // Parenthesized per-branch ORDER BY + LIMIT
+        (
+            "(SELECT a FROM (SELECT 3 AS a UNION ALL SELECT 1 UNION ALL SELECT 2) x ORDER BY a LIMIT 1) UNION ALL (SELECT a FROM (SELECT 9 AS a UNION ALL SELECT 7) y ORDER BY a DESC LIMIT 1) ORDER BY a",
+            vec![vec![Some("1")], vec![Some("9")]],
+        ),
+        // Derived table UNION with WHERE predicate pushdown
+        (
+            "SELECT u.a FROM (SELECT 1 AS a, 'x' AS b UNION ALL SELECT 5, 'y' UNION ALL SELECT 2, 'z') u WHERE u.a >= 2 ORDER BY u.a",
+            vec![vec![Some("2")], vec![Some("5")]],
+        ),
+        // Subquery containing UNION (IN)
+        (
+            "SELECT t.a FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3) t WHERE t.a IN (SELECT 1 UNION SELECT 3) ORDER BY t.a",
+            vec![vec![Some("1")], vec![Some("3")]],
+        ),
+    ];
+
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+    new.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    new.session_mut().vars_mut().current_db = "test".to_owned();
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+    r.use_db(&p);
+
+    for (sql, want) in cases {
+        p.log.clear();
+        let resp = rt
+            .block_on(r.query(&mut p, sql))
+            .unwrap_or_else(|e| panic!("strict query failed for `{sql}`: {e:?}"));
+        let (_, rows) = decode_encoded_rows(resp);
+        let expected: Vec<Vec<Option<String>>> = want
+            .iter()
+            .map(|row| row.iter().map(|c| c.map(str::to_owned)).collect())
+            .collect();
+        assert_eq!(rows, expected, "sql: {sql}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "sql: {sql}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "PoC must not execute `{sql}`: {:?}",
+            p.log
+        );
+    }
+
+    // EXPLAIN of UNION ALL runs on new stack and includes Union operator.
+    let exp = rt
+        .block_on(r.query(&mut p, "EXPLAIN SELECT 1 UNION ALL SELECT 2"))
+        .unwrap();
+    let (_, exp_rows) = decode_encoded_rows(exp);
+    assert!(
+        exp_rows
+            .iter()
+            .any(|row| row[0].as_deref().is_some_and(|s| s.contains("Union"))),
+        "EXPLAIN must include Union operator: {exp_rows:?}"
+    );
+    assert_eq!(r.last_stmt().engine, Engine::New);
+
+    // PREPARE + EXECUTE of a parameterized UNION ALL runs on new stack.
+    let prep = rt
+        .block_on(r.prepare(&mut p, 77, "SELECT ? AS a UNION ALL SELECT ? ORDER BY a"))
+        .unwrap();
+    assert_eq!(prep.columns.len(), 1);
+    let raw = {
+        let mut param_types = Vec::new();
+        let mut param_values = Vec::new();
+        for v in [20i64, 10i64] {
+            param_types.push(ColumnType::LongLong as u8);
+            param_types.push(0);
+            param_values.extend_from_slice(&v.to_le_bytes());
+        }
+        RawParams {
+            null_bitmap: vec![0],
+            param_types,
+            param_values,
+            bound: vec![None, None],
+        }
+    };
+    r.set_execute_raw_params(raw);
+    let exec_resp = rt
+        .block_on(r.execute(
+            &mut p,
+            77,
+            vec![
+                Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(20),
+                },
+                Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(10),
+                },
+            ],
+        ))
+        .unwrap();
+    let (_, exec_rows) = decode_binary_rows(exec_resp);
+    assert_eq!(
+        exec_rows,
+        vec![vec![Some("10".to_owned())], vec![Some("20".to_owned())]]
+    );
+    assert_eq!(r.last_stmt().engine, Engine::New);
 }

@@ -4,31 +4,46 @@
 //! still come back from the planner as `Blocked`.
 
 use tidb_parser::ast::{
-    Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, Stmt, TableName,
+    Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, SetOprNode, SetOprSelectList,
+    SetOprStmt, Stmt, TableName,
 };
 
-/// Step 1: only `SELECT` and `EXPLAIN [ANALYZE] <SELECT>` statements are candidates
-/// (EXPLAIN ANALYZE of other statements, DML, stays with the PoC). Prepared statements
-/// (`allow_params == true`) do not accept `EXPLAIN`.
-pub(super) fn select_of(stmt: &Stmt, allow_params: bool) -> Option<&SelectStmt> {
+/// A query statement candidate for the new stack: `SELECT` or a set operation (`UNION` /
+/// `INTERSECT` / `EXCEPT`).
+pub(super) enum QueryStmt<'a> {
+    Select(&'a SelectStmt),
+    SetOpr(&'a SetOprStmt),
+}
+
+/// Step 1: `SELECT`, set operations (`UNION`/`INTERSECT`/`EXCEPT`), and
+/// `EXPLAIN [ANALYZE] <SELECT | SetOpr>` statements are candidates (EXPLAIN ANALYZE of
+/// other statements, DML, stays with the PoC). Prepared statements (`allow_params == true`)
+/// do not accept `EXPLAIN`.
+pub(super) fn query_of(stmt: &Stmt, allow_params: bool) -> Option<QueryStmt<'_>> {
     match stmt {
-        Stmt::Select(sel) => Some(sel),
+        Stmt::Select(sel) => Some(QueryStmt::Select(sel)),
+        Stmt::SetOpr(set) => Some(QueryStmt::SetOpr(set)),
         Stmt::Explain(explain) if !allow_params => match &explain.stmt {
-            Stmt::Select(sel) => Some(sel),
+            Stmt::Select(sel) => Some(QueryStmt::Select(sel)),
+            Stmt::SetOpr(set) => Some(QueryStmt::SetOpr(set)),
             _ => None,
         },
         _ => None,
     }
 }
-/// Step 2: why `sel` is not a VS1 shape, or `Ok`. `allow_params`: `?` is allowed
+
+/// Step 2: why `q` is not a VS1/D09.5 shape, or `Ok`. `allow_params`: `?` is allowed
 /// (prepared statements); in `COM_QUERY` it is left to the PoC, which reports Go's 1064.
-pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &'static str> {
+pub(super) fn ast_precheck(q: QueryStmt<'_>, allow_params: bool) -> Result<(), &'static str> {
     let mut v = Walker {
         allow_params,
         has_subquery: false,
         reads_tidb_current_ts: false,
     };
-    ast_precheck_inner(sel, &mut v)?;
+    match q {
+        QueryStmt::Select(sel) => ast_precheck_inner(sel, false, &mut v)?,
+        QueryStmt::SetOpr(set) => set_opr_precheck_stmt(set, &mut v)?,
+    }
     // Lazy statement read-TS resolution in `Session` retries planning after activating the
     // transaction when an uncorrelated subquery reads TiKV; any `@@tidb_current_ts` evaluated
     // before that subquery would see a non-zero TS instead of Go's 0. Keep the combination on
@@ -39,14 +54,62 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     Ok(())
 }
 
-fn ast_precheck_inner(sel: &SelectStmt, v: &mut Walker) -> Result<(), &'static str> {
+fn set_opr_precheck_stmt(set: &SetOprStmt, v: &mut Walker) -> Result<(), &'static str> {
+    if set.with.is_some() {
+        return Err("CTE");
+    }
+    set_opr_precheck_list(&set.select_list, v)?;
+    if let Some(o) = &set.order_by {
+        for item in &o.items {
+            v.expr(&item.expr)?;
+        }
+    }
+    if let Some(l) = &set.limit {
+        v.expr(&l.count)?;
+        if let Some(o) = &l.offset {
+            v.expr(o)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_opr_precheck_list(list: &SetOprSelectList, v: &mut Walker) -> Result<(), &'static str> {
+    if list.with.is_some() {
+        return Err("CTE");
+    }
+    for node in &list.selects {
+        match node {
+            SetOprNode::Select(sel) => ast_precheck_inner(sel, true, v)?,
+            SetOprNode::List(sub) => set_opr_precheck_list(sub, v)?,
+            SetOprNode::Unported(_) => return Err("unported syntax"),
+        }
+    }
+    if let Some(o) = &list.order_by {
+        for item in &o.items {
+            v.expr(&item.expr)?;
+        }
+    }
+    if let Some(l) = &list.limit {
+        v.expr(&l.count)?;
+        if let Some(o) = &l.offset {
+            v.expr(o)?;
+        }
+    }
+    Ok(())
+}
+
+fn ast_precheck_inner(
+    sel: &SelectStmt,
+    in_set_opr: bool,
+    v: &mut Walker,
+) -> Result<(), &'static str> {
     if sel.kind != SelectStmtKind::Select {
         return Err("TABLE / VALUES statement");
     }
     if sel.with.is_some() {
         return Err("CTE");
     }
-    if sel.after_set_operator.is_some() {
+    if !in_set_opr && sel.after_set_operator.is_some() {
         return Err("set operation");
     }
     if let Some(g) = &sel.group_by
@@ -200,13 +263,13 @@ fn result_set_node(n: &ResultSetNode, v: &mut Walker) -> Result<(), &'static str
         ResultSetNode::TableSource(ts) => match &ts.source {
             ResultSetNode::TableName(t) => table_name(t),
             ResultSetNode::Join(inner) => table_refs(inner, v),
-            ResultSetNode::Select(sel) => ast_precheck_inner(sel, v),
-            ResultSetNode::SetOpr(_) => Err("set operation"),
+            ResultSetNode::Select(sel) => ast_precheck_inner(sel, false, v),
+            ResultSetNode::SetOpr(set) => set_opr_precheck_stmt(set, v),
             ResultSetNode::TableSource(_) | ResultSetNode::Unported(_) => Err("unported syntax"),
         },
         ResultSetNode::Join(inner) => table_refs(inner, v),
-        ResultSetNode::Select(sel) => ast_precheck_inner(sel, v),
-        ResultSetNode::SetOpr(_) => Err("set operation"),
+        ResultSetNode::Select(sel) => ast_precheck_inner(sel, false, v),
+        ResultSetNode::SetOpr(set) => set_opr_precheck_stmt(set, v),
         ResultSetNode::Unported(_) => Err("unported syntax"),
     }
 }
