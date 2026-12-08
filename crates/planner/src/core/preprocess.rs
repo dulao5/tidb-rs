@@ -152,7 +152,9 @@ pub fn try_add_extra_limit(vars: &SessionVars, node: &mut Stmt) {
         Stmt::Explain(explain) => {
             try_add_extra_limit(vars, &mut explain.stmt);
         }
-        // ShowStmt: see the doc comment.
+        Stmt::Show(show) if show.limit.is_none() && show.need_limit_rs_row() => {
+            show.limit = Some(limit());
+        }
         _ => {}
     }
 }
@@ -171,6 +173,7 @@ pub fn preprocess(
         vars,
         flag: 0,
         stmt_tp: TYPE_INVALID,
+        show_tp: ast::ShowStmtType::None,
         table_alias_in_join: Vec::new(),
         preprocess_with: PreprocessWith::default(),
         vars_mutable: HashSet::new(),
@@ -297,6 +300,7 @@ pub struct Preprocessor<'a> {
     vars: &'a mut SessionVars,
     flag: PreprocessorFlag,
     stmt_tp: u8,
+    show_tp: ast::ShowStmtType,
 
     /// tableAliasInJoin is a stack that keeps the table alias names for joins.
     /// len(tableAliasInJoin) may bigger than 1 because the left/right child of join may be subquery that contains `JOIN`
@@ -336,6 +340,7 @@ enum PNode<'n> {
     Variable(&'n ast::VariableExpr),
     Execute(&'n ast::ExecuteStmt),
     Explain(&'n ast::ExplainStmt),
+    Show(&'n mut ast::ShowStmt),
     Other,
 }
 
@@ -365,6 +370,12 @@ impl Preprocessor<'_> {
             PNode::Execute(node) => {
                 self.stmt_tp = TYPE_EXECUTE;
                 self.resolve_execute_stmt(node);
+            }
+            PNode::Show(node) => {
+                self.flag &= !PARENT_IS_JOIN;
+                self.stmt_tp = TYPE_SHOW;
+                self.show_tp = node.tp;
+                self.resolve_show_stmt(node);
             }
             PNode::Join(node) => self.check_non_uniq_table_alias(node),
             PNode::FuncCast(node) => self.check_func_cast_expr(node),
@@ -525,6 +536,24 @@ impl Preprocessor<'_> {
             _ => {}
         }
         self.err.is_none()
+    }
+
+    // go: preprocessor.resolveShowStmt L2 (User/CurrentUser waits for ShowStmt.User in D02.2)
+    fn resolve_show_stmt(&mut self, node: &mut ast::ShowStmt) {
+        let _ = self.show_tp;
+        if node.db_name.is_empty() {
+            if let Some(table) = &node.table
+                && !table.schema.l().is_empty()
+            {
+                node.db_name = table.schema.o.clone();
+            } else {
+                node.db_name = self.vars.current_db.clone();
+            }
+        } else if let Some(table) = &mut node.table
+            && table.schema.l().is_empty()
+        {
+            table.schema = ast::CIStr::new(&node.db_name);
+        }
     }
 
     // go: preprocessor.checkSetOprSelectList L1
@@ -1351,6 +1380,7 @@ impl Walker<'_, '_> {
             Stmt::SetOpr(set_opr) => self.set_opr(set_opr),
             Stmt::Execute(exec) => self.execute(exec),
             Stmt::Explain(explain) => self.explain(explain),
+            Stmt::Show(show) => self.show(show),
             _ => {
                 if self.0.enter(PNode::Other) {
                     return self.0.leave(PNode::Other);
@@ -1384,6 +1414,38 @@ impl Walker<'_, '_> {
             return false;
         }
         self.0.leave(PNode::Explain(n))
+    }
+
+    /// `ShowStmt.Accept`: Table, Column, Pattern, Where, Limit.
+    // glue: AST walk (Go Accept)
+    fn show(&mut self, n: &mut ast::ShowStmt) -> bool {
+        if self.0.enter(PNode::Show(n)) {
+            return self.0.leave(PNode::Show(n));
+        }
+        if let Some(t) = &mut n.table
+            && !self.table_name(t)
+        {
+            return false;
+        }
+        if n.column.is_some() && !self.other(|_| true) {
+            return false;
+        }
+        if let Some(pat) = &mut n.pattern
+            && !self.other(|w| w.expr(pat))
+        {
+            return false;
+        }
+        if let Some(w) = &mut n.where_
+            && !self.expr(w)
+        {
+            return false;
+        }
+        if let Some(l) = &mut n.limit
+            && !self.limit(l)
+        {
+            return false;
+        }
+        self.0.leave(PNode::Show(n))
     }
 
     /// `WithClause.Accept` (the clause itself is a plain node for the preprocessor).

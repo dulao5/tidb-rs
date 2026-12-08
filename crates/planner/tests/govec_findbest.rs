@@ -37,8 +37,8 @@ use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan}
 use tidb_planner::core::physical_plans::{
     BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -85,9 +85,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries; 30 of them are the index join records of the semi / anti semi joins
-    // (EXISTS, IN, NOT EXISTS, NOT IN subqueries: 6 queries x 5 options).
-    ("D09.6", 32),
     // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
     // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
     ("D10.3", 54),
@@ -538,6 +535,23 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
             o.insert("nCmp".into(), json!(x.compare_funcs.len()));
             o.insert("nOuterCmp".into(), json!(x.outer_compare_funcs.len()));
         }
+        PhysicalKind::Show => {
+            let x = any.downcast_ref::<PhysicalShow>().unwrap();
+            o.insert("showTp".into(), json!(x.contents.tp as i32));
+            o.insert("dbName".into(), json!(x.contents.db_name));
+            o.insert("full".into(), json!(x.contents.full));
+            o.insert("ifNotExists".into(), json!(x.contents.if_not_exists));
+            o.insert("globalScope".into(), json!(x.contents.global_scope));
+            o.insert("extended".into(), json!(x.contents.extended));
+            o.insert(
+                "extractor".into(),
+                match &x.extractor {
+                    Some(ext) => json!(ext.explain_info()),
+                    None => Value::Null,
+                },
+            );
+            o.insert("mem".into(), json!(x.memory_usage()));
+        }
         _ => {
             o.insert("other".into(), json!(true));
         }
@@ -733,6 +747,11 @@ fn with_built(
     ctx.client = Some(Arc::new(MockClient));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let p = builder.build(&mut ctx, &stmt)?;
+        // Matches Go's `fbBuild` (`govec/domains/findbest.go:533`), which checks `fbSupported`
+        // on the unoptimized logical plan before calling `DoOptimize`.
+        if let Some(tp) = fb_supported(&ctx, p) {
+            return Ok(json!({"unsupported": tp}));
+        }
         let flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag());
         f(&mut ctx, flag, p)
     }));
@@ -760,6 +779,30 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
             Ok(json!({ "plan": dump(ctx, &*plan) }))
         },
     )
+}
+
+fn fb_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<&'static str> {
+    let node = ctx.arena.get(p);
+    match node.kind() {
+        LogicalKind::DataSource
+        | LogicalKind::Selection
+        | LogicalKind::Projection
+        | LogicalKind::Limit
+        | LogicalKind::Sort
+        | LogicalKind::TableDual
+        | LogicalKind::TopN
+        | LogicalKind::Window
+        | LogicalKind::Aggregation
+        | LogicalKind::Join
+        | LogicalKind::Show => {}
+        _ => return Some(node.tp()),
+    }
+    for &c in node.children() {
+        if let Some(tp) = fb_supported(ctx, c) {
+            return Some(tp);
+        }
+    }
+    None
 }
 
 fn first_data_source(ctx: &PlanCtx<'_>, p: PlanId) -> Option<PlanId> {
@@ -978,7 +1021,7 @@ fn govec_findbest() {
                 continue;
             }
             Outcome::Value(v) => {
-                if out.get("unsupported").is_some() {
+                if out.get("unsupported").is_some() && &v != out {
                     diffs.push(format!(
                         "{sql}: Go plans {}, tidb-rs gives {v}",
                         out["unsupported"]

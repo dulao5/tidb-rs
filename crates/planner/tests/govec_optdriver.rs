@@ -99,8 +99,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries.
-    ("D09.6", 2),
 ];
 
 /// `optimize` records whose plan differs from Go's only by a documented deviation, by SQL.

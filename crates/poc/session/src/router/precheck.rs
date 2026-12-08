@@ -82,11 +82,58 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     Ok(())
 }
 
+/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5):
+/// - Prepared `SHOW` (`allow_params == true`) stays on PoC (`Reason::Kind`).
+/// - `SHOW VARIABLES` and non-`COUNT(*)` `SHOW WARNINGS` / `SHOW ERRORS` stay on PoC so
+///   previous-statement diagnostics and existing PoC `SHOW` coverage remain untouched.
+/// - All other parsed `SHOW` statements validate their `Table`, `Pattern`, `Where`, and
+///   `Limit` expressions before entering the new stack (unported `ShowStmtType` variants
+///   stop at `ExecutorBuilder::build_show` before `open` and fall back cleanly in `fallback`
+///   mode).
+pub(super) fn show_precheck(
+    show: &tidb_parser::ast::ShowStmt,
+    allow_params: bool,
+) -> Result<(), super::Reason> {
+    use tidb_parser::ast::ShowStmtType as T;
+    if allow_params {
+        return Err(super::Reason::Kind);
+    }
+    if show.unported.is_some() {
+        return Err(super::Reason::Ast("unported syntax"));
+    }
+    if show.tp == T::Variables
+        || (matches!(show.tp, T::Warnings | T::Errors) && !show.count_warnings_or_errors)
+    {
+        return Err(super::Reason::Kind);
+    }
+    let v = Walker {
+        allow_params: false,
+    };
+    if let Some(t) = &show.table {
+        table_name(t).map_err(super::Reason::Ast)?;
+    }
+    if let Some(pat) = &show.pattern {
+        v.expr(pat).map_err(super::Reason::Ast)?;
+    }
+    if let Some(w) = &show.where_ {
+        v.expr(w).map_err(super::Reason::Ast)?;
+    }
+    if let Some(l) = &show.limit {
+        v.expr(&l.count).map_err(super::Reason::Ast)?;
+        if let Some(o) = &l.offset {
+            v.expr(o).map_err(super::Reason::Ast)?;
+        }
+    }
+    Ok(())
+}
+
 /// FROM is base tables and derived tables, joined or not (VS-Join plan §4.1 rule b: joins route
 /// to the new stack once their EXPLAIN and executors are ported, VSJ-07; derived tables since
 /// VSJ-12). A derived table's `SELECT` is checked like the statement itself (no CTE, set
-/// operation, window, subquery in an expression, ...); a derived set operation is rejected.
-/// The ON conditions go through the expression walker (no subquery, functions ported).
+/// operation, window, ...); a derived set operation is rejected.
+/// Subqueries in expressions (D09.6) are admitted and their inner `SELECT` goes through the
+/// same check; unported subquery execution shapes (Apply / MaxOneRow / EvalSubqueryFirstRow /
+/// outer-semi / NAAJ) return `Blocked` from the planner or executor builder before opening.
 fn table_refs(j: &tidb_parser::ast::Join, v: &Walker) -> Result<(), &'static str> {
     match &j.left {
         Some(node) => result_set_node(node, v)?,
@@ -136,13 +183,19 @@ impl Walker {
         es.into_iter().try_for_each(|e| self.expr(e))
     }
 
-    /// No subquery, window function or unported node; functions are in the new stack's registry.
+    /// No window function or unported node; functions are in the new stack's registry;
+    /// subqueries recurse into their inner `ResultSetNode` using the same precheck.
     ///
     /// TODO(VS1-22): operators (`a + b`, `a = b`) are left to the planner; the expression
     /// rewriter maps them to functions and returns `Blocked` for unported ones.
     fn expr(&self, e: &Expr) -> Result<(), &'static str> {
         match e {
-            Expr::Subquery(_) | Expr::Exists(_) | Expr::CompareSubquery(_) => Err("subquery"),
+            Expr::Subquery(sq) => result_set_node(&sq.query, self),
+            Expr::Exists(ex) => self.expr(&ex.sel),
+            Expr::CompareSubquery(cs) => {
+                self.expr(&cs.l)?;
+                self.expr(&cs.r)
+            }
             Expr::Aggregate(a) => {
                 self.exprs(&a.args)?;
                 if let Some(o) = &a.order {
@@ -163,10 +216,10 @@ impl Walker {
                 self.exprs(&f.args)
             }
             Expr::PatternIn(p) => {
-                if p.sel.is_some() {
-                    return Err("subquery");
-                }
                 self.expr(&p.expr)?;
+                if let Some(sel) = &p.sel {
+                    self.expr(sel)?;
+                }
                 self.exprs(&p.list)
             }
             Expr::Binary(b) => {

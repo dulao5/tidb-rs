@@ -64,8 +64,14 @@ pub enum LogicalKind {
     Window,
     /// `*logicalop.LogicalJoin`.
     Join,
+    /// `*logicalop.LogicalApply`.
+    Apply,
+    /// `*logicalop.LogicalMaxOneRow`.
+    MaxOneRow,
     /// `*logicalop.LogicalMemTable`.
     MemTable,
+    /// `*logicalop.LogicalShow`.
+    Show,
 }
 
 /// Physical operator kinds (`M-IFACE`). Variants are added with the operators.
@@ -116,12 +122,20 @@ pub enum PhysicalKind {
     IndexHashJoin,
     /// `*PhysicalIndexMergeJoin`.
     IndexMergeJoin,
+    /// `*PhysicalApply`.
+    Apply,
+    /// `*PhysicalMaxOneRow`.
+    MaxOneRow,
     /// `*Simple`.
     Simple,
     /// `*Explain`.
     Explain,
     /// `*PhysicalMemTable`.
     MemTable,
+    /// `*PhysicalShow`.
+    Show,
+    /// `*ShowNextRowID`.
+    ShowNextRowID,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →
@@ -437,6 +451,13 @@ pub trait LogicalPlan: Any + Send {
     // glue: dispatch (Go BaseLogicalPlan.ExtractCorrelatedCols)
     fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
         logicalop::base_logical_plan::extract_correlated_cols()
+    }
+
+    /// `ExtractCorrelatedCols` with arena access (needed by `LogicalApply` to filter out
+    /// columns already present in `children[0].schema()`).
+    // glue: M-PLAN (Go LogicalApply.ExtractCorrelatedCols reads la.Children()[0].Schema())
+    fn extract_correlated_cols_in(&self, _arena: &PlanArena) -> Vec<Arc<CorrelatedColumn>> {
+        self.extract_correlated_cols()
     }
 
     /// `MaxOneRow`.

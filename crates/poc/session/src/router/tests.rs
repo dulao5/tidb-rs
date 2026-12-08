@@ -598,6 +598,23 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM (SELECT c FROM (SELECT c FROM t) y) x",
         "SELECT k, n FROM (SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING n > 1 ORDER BY k LIMIT 3) x",
         "SELECT c FROM t LEFT JOIN (u JOIN (SELECT id FROM v) w ON u.id = w.id) ON t.id = u.id",
+        // D09.6: subqueries in expressions route to the new stack; their inner SELECT is
+        // checked like the statement (unported execution shapes fall back from planner/builder).
+        "SELECT c FROM t JOIN u ON t.id IN (SELECT id FROM v)",
+        "SELECT c FROM (SELECT c FROM t WHERE id IN (SELECT id FROM u)) x",
+        "SELECT c FROM (SELECT (SELECT 1) AS c FROM t) x",
+        "SELECT c FROM (SELECT c FROM (SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)) y) x",
+        "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id = (SELECT MAX(id) FROM u)",
+        "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id IN (SELECT id FROM u)",
+        "SELECT c FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT DISTINCT c FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)",
+        "SELECT (SELECT 1) FROM t",
+        "SELECT SUM((SELECT 1)) FROM t",
+        "SELECT c FROM t GROUP BY (SELECT 1)",
+        "SELECT c FROM t GROUP BY c HAVING EXISTS (SELECT 1 FROM u)",
+        "SELECT GROUP_CONCAT(c ORDER BY (SELECT 1)) FROM t",
+        "SELECT c FROM t WHERE id > ANY (SELECT id FROM u)",
         "USE test",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
@@ -609,12 +626,8 @@ fn kind_and_ast_precheck() {
             "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
             Reason::Kind,
         ),
-        // Subqueries, unported functions and AS OF in a join's ON condition or table stay with
-        // the PoC.
-        (
-            "SELECT c FROM t JOIN u ON t.id IN (SELECT id FROM v)",
-            Reason::Ast("subquery"),
-        ),
+        // Unported functions, AS OF, variables and parameter markers in a join's ON condition
+        // or table stay with the PoC.
         (
             "SELECT c FROM t JOIN u ON no_such_function(t.id) = u.id",
             Reason::Ast("function not ported"),
@@ -646,18 +659,6 @@ fn kind_and_ast_precheck() {
             Reason::Ast("CTE"),
         ),
         (
-            "SELECT c FROM (SELECT c FROM t WHERE id IN (SELECT id FROM u)) x",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT c FROM (SELECT (SELECT 1) AS c FROM t) x",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM (SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)) y) x",
-            Reason::Ast("subquery"),
-        ),
-        (
             "SELECT c FROM (SELECT c FROM t FOR UPDATE) x",
             Reason::Ast("locking clause"),
         ),
@@ -681,42 +682,26 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
             Reason::Ast("parameter marker"),
         ),
-        // A subquery in an expression of a statement with a derived table is still caught.
+        // A subquery's inner SELECT goes through the same checks as the statement (D09.6).
         (
-            "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id = (SELECT MAX(id) FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id IN (SELECT id FROM u UNION SELECT id FROM v)",
+            Reason::Ast("set operation"),
         ),
         (
-            "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id IN (SELECT id FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE EXISTS (WITH w AS (SELECT 1) SELECT * FROM w)",
+            Reason::Ast("CTE"),
         ),
         (
-            "SELECT c FROM t WHERE id IN (SELECT id FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id = (SELECT no_such_function(id) FROM u)",
+            Reason::Ast("function not ported"),
         ),
         (
-            "SELECT DISTINCT c FROM t WHERE id IN (SELECT id FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id > ANY (SELECT id FROM u FOR UPDATE)",
+            Reason::Ast("locking clause"),
         ),
         (
-            "SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)",
-            Reason::Ast("subquery"),
-        ),
-        ("SELECT (SELECT 1) FROM t", Reason::Ast("subquery")),
-        // Subqueries, unported functions, and params nested inside aggregate / GROUP BY / HAVING
-        // are still caught by the AST walker.
-        ("SELECT SUM((SELECT 1)) FROM t", Reason::Ast("subquery")),
-        (
-            "SELECT c FROM t GROUP BY (SELECT 1)",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT c FROM t GROUP BY c HAVING EXISTS (SELECT 1 FROM u)",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT GROUP_CONCAT(c ORDER BY (SELECT 1)) FROM t",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id = (SELECT id FROM u WHERE id = ?)",
+            Reason::Ast("parameter marker"),
         ),
         (
             "SELECT SUM(no_such_function(k)) FROM t",
@@ -1745,7 +1730,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // never starts the statement.
     for sql in [
         "SELECT x.c FROM (SELECT c FROM sbtest1 UNION SELECT c FROM sbtest1) x",
-        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT MAX(id) FROM sbtest1)",
+        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT MAX(id) FROM sbtest1 UNION SELECT 1)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let mut p = poc();
@@ -1760,6 +1745,55 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
             assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {sql}");
             assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?} {sql}");
         }
+    }
+}
+
+/// D09.6: subqueries in expressions enter the new stack; decorrelated subqueries execute on it
+/// and unported subquery shapes (e.g. uncorrelated scalar subquery eval before PR 2b) stop at
+/// `blocked-by:D09.6` before opening any executor, restoring the session cleanly in fallback mode.
+#[test]
+fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    // Decorrelated table-less EXISTS runs on the new stack in both modes.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+        let sql = "SELECT 1 FROM (SELECT 1 AS a) x WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS b) y WHERE y.b = x.a)";
+        let (_cols, rows) = decode_encoded_rows(rt.block_on(r.query(&mut p, sql)).unwrap());
+        assert_eq!(rows, vec![vec![Some("1".to_owned())]], "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
+    }
+
+    // Uncorrelated scalar subquery hits blocked-by:D09.6 (EvalSubqueryFirstRow) before opening:
+    // strict mode returns 1235 blocked-by:D09.6; fallback mode falls back to PoC cleanly.
+    let blocked_sql = "SELECT (SELECT 1) AS x";
+    {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Strict, &p);
+        let e = rt.block_on(r.query(&mut p, blocked_sql)).unwrap_err();
+        assert_eq!(e.code, 1235, "{e:?}");
+        assert!(e.message.contains("blocked-by:D09.6"), "{}", e.message);
+        assert!(!p.log.iter().any(|l| l.starts_with("run")));
+        assert_eq!(r.new.session().executed_stmts(), 0);
+        assert!(r.new.session().is_idle());
+    }
+    {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Fallback, &p);
+        let res = rt.block_on(r.query(&mut p, blocked_sql));
+        assert!(res.is_err());
+        assert!(p.log.iter().any(|l| l == "start Select"), "{:?}", p.log);
+        assert_eq!(r.last_stmt().engine, Engine::Poc);
+        assert_eq!(r.new.session().executed_stmts(), 0);
+        assert!(r.new.session().is_idle());
     }
 }
 
@@ -5285,4 +5319,308 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
     assert!(r.new.session().vars().current_db_changed);
     assert_eq!(p.values.current_db.as_deref(), Some("other"));
     assert_eq!(p.values.collation_database.as_deref(), Some("latin1_bin"));
+}
+
+/// SHOW1A + SHOW1B (`specs/D12.12-show/spec.md`):
+/// - `SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE}` execute on the new stack in `Strict` and `Fallback`,
+///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
+/// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
+///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
+/// - Unported `SHOW INDEX FROM t1` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
+///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
+///   and never touches the new stack in `Off` mode.
+#[test]
+fn show_spine_routing_strict_fallback_and_checkpoint() {
+    use tidb_base::mysql::{
+        AutoIncrementFlag, NotNullFlag, PriKeyFlag, TypeLong, TypeLonglong, TypeTimestamp,
+        TypeVarchar,
+    };
+    use tidb_infoschema::autoid::new_allocators_from_tbl_info;
+    use tidb_infoschema::infoschema_v2::TableItem;
+    use tidb_infoschema::tables::table_from_meta;
+    use tidb_model::{
+        AnyValue, ColumnInfo, DBInfo, SequenceInfo, StatePublic, TableCacheStatusDisable,
+        TableInfo, TableInfoVersion5, ViewInfo,
+    };
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+    use tidb_types::field_type::new_field_type;
+
+    let build_is = || {
+        let data = tidb_infoschema::new_data();
+        let db_test = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+        block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1)).unwrap();
+        let col = |id: i64, name: &str, offset: isize, tp: u8| {
+            Arc::new(ColumnInfo {
+                id,
+                name: CIStr::new(name),
+                offset,
+                state: StatePublic,
+                field_type: new_field_type(tp),
+                ..Default::default()
+            })
+        };
+        let tbl = Arc::new(TableInfo {
+            id: 10,
+            name: CIStr::new("t1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            columns: Some(vec![col(1, "a", 0, TypeLong)]),
+            ..Default::default()
+        });
+        let view = Arc::new(TableInfo {
+            id: 11,
+            name: CIStr::new("v1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            columns: Some(vec![col(1, "a", 0, TypeVarchar)]),
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".into(),
+                    hostname: "localhost".into(),
+                    ..Default::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: "SELECT 'hello' AS `a`".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let seq = Arc::new(TableInfo {
+            id: 12,
+            name: CIStr::new("seq1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            columns: Some(vec![col(1, "next_not_cached_value", 0, TypeLonglong)]),
+            sequence: Some(Box::new(SequenceInfo {
+                start: 1,
+                increment: 1,
+                min_value: 1,
+                max_value: 1000,
+                cache: true,
+                cache_value: 10,
+                cycle: false,
+                comment: String::new(),
+            })),
+            ..Default::default()
+        });
+        let mut auto_pk_ft = new_field_type(TypeLong);
+        auto_pk_ft.add_flag(PriKeyFlag | NotNullFlag | AutoIncrementFlag);
+        let tbl_cache1 = Arc::new(TableInfo {
+            id: 13,
+            name: CIStr::new("t_cache1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            pk_is_handle: true,
+            auto_id_cache: 1,
+            version: TableInfoVersion5,
+            table_cache_status_type: TableCacheStatusDisable,
+            columns: Some(vec![
+                Arc::new(ColumnInfo {
+                    id: 1,
+                    name: CIStr::new("a"),
+                    offset: 0,
+                    state: StatePublic,
+                    field_type: auto_pk_ft,
+                    ..Default::default()
+                }),
+                col(2, "b", 1, TypeLong),
+            ]),
+            ..Default::default()
+        });
+        let tbl_ts_expr = Arc::new(TableInfo {
+            id: 14,
+            name: CIStr::new("t_ts_expr"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            table_cache_status_type: TableCacheStatusDisable,
+            columns: Some(vec![
+                col(1, "c", 0, TypeLong),
+                Arc::new(ColumnInfo {
+                    id: 2,
+                    name: CIStr::new("c2"),
+                    offset: 1,
+                    state: StatePublic,
+                    field_type: new_field_type(TypeTimestamp),
+                    default_is_expr: true,
+                    default_value: AnyValue::Value(tidb_base::gostd::json::Value::String(
+                        "str_to_date('1980-01-01','%Y-%m-%d')".into(),
+                    )),
+                    ..Default::default()
+                }),
+            ]),
+            ..Default::default()
+        });
+        for mut ti in [tbl, view, seq, tbl_cache1, tbl_ts_expr] {
+            Arc::make_mut(&mut ti).table_cache_status_type = TableCacheStatusDisable;
+            let item = TableItem {
+                db_name: CIStr::new("test"),
+                db_id: 1,
+                table_name: ti.name.clone(),
+                table_id: ti.id,
+                schema_version: 1,
+                tomb: false,
+            };
+            let allocs = new_allocators_from_tbl_info(None, 1, &ti);
+            data.add(item, table_from_meta(allocs, ti).unwrap());
+        }
+        Arc::new(block_on(b.build(1)))
+    };
+
+    let make_router = |mode: NewStackMode, p: &FakePoc| {
+        let cache = compiled_defaults_cache();
+        let mut new = NewSession::with_globals(None, None, None, cache, None);
+        new.session_mut().set_domain_info_schema(build_is());
+        Router::new(mode, Box::new(new), &p.values())
+    };
+
+    // 1. Strict mode: SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE} run on new stack with widened wire
+    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW INDEX returns blocked-by:D12.12.
+    {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        p.show_warnings_enabled = true;
+        let mut r = make_router(NewStackMode::Strict, &p);
+
+        for sql in [
+            "SHOW CREATE TABLE t1",
+            "SHOW CREATE VIEW v1",
+            "SHOW CREATE SEQUENCE seq1",
+            "SHOW CREATE DATABASE IF NOT EXISTS test",
+        ] {
+            p.log.clear();
+            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
+                panic!("expected new-stack encoded response for `{sql}`");
+            };
+            assert_eq!(
+                p.log,
+                vec!["start Show"],
+                "PoC::run must not execute for `{sql}`: {:?}",
+                p.log
+            );
+            assert_eq!(rs.rows.len(), 1, "`{sql}` must return 1 row");
+            assert!(
+                rs.columns[1].column_length > 20,
+                "wire column_length must widen beyond placeholder VARCHAR(5)=20 for `{sql}`: {}",
+                rs.columns[1].column_length
+            );
+        }
+
+        p.log.clear();
+        let Ok(Response::ResultSet(w_rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("SHOW WARNINGS must stay on the router/PoC warnings path in Strict mode");
+        };
+        assert_eq!(w_rs.columns[0].name, "Level");
+
+        // SHOW VARIABLES is also kept off the new stack (Reason::Kind -> PoC).
+        let err_vars = block_on(r.query(&mut p, "SHOW VARIABLES")).unwrap_err();
+        assert!(
+            !err_vars.message.contains("blocked-by:"),
+            "SHOW VARIABLES must route to PoC rather than hitting blocked-by:D12.12 in Strict mode: {err_vars:?}"
+        );
+
+        // Unported SHOW variant + build-time blocked SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID
+        // dependencies (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP default expr D09.2)
+        // must all stop BEFORE Executor::open (`executed_stmts` unchanged) in Strict mode.
+        let exec_before = r.new.session().executed_stmts();
+        for (sql, expected_block) in [
+            ("SHOW INDEX FROM t1", "blocked-by:D12.12"),
+            ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
+            ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
+            ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
+        ] {
+            let err = block_on(r.query(&mut p, sql)).unwrap_err();
+            assert_eq!(err.code, 1235, "`{sql}`: {err:?}");
+            assert!(
+                err.message.contains(expected_block),
+                "Strict mode must report `{expected_block}` for `{sql}`: {err:?}"
+            );
+            assert_eq!(
+                r.new.session().executed_stmts(),
+                exec_before,
+                "`{sql}` must fail before Executor::open so fallback can restore cleanly"
+            );
+            assert!(r.new.session().is_idle(), "`{sql}`");
+        }
+    }
+
+    // 2. Fallback mode: unported SHOW INDEX FROM t1 AND build-time blocked SHOW CREATE TABLE /
+    //    SHOW TABLE NEXT_ROW_ID cases (`t_cache1` D06.2, `t_ts_expr` D09.2) all stop before
+    //    Executor::open (`executed_stmts` unchanged), restore StmtCheckpoint on the new stack
+    //    (rolling back plan_id / plan_column_id / session state), and delegate cleanly to PoC
+    //    (returning PoC's unsupported response with zero `blocked-by:` tag and `Engine::Poc`).
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
+        for sql in [
+            "SHOW INDEX FROM t1",
+            "SHOW CREATE TABLE t_cache1",
+            "SHOW TABLE t_cache1 NEXT_ROW_ID",
+            "SHOW CREATE TABLE t_ts_expr",
+        ] {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = make_router(NewStackMode::Fallback, &p);
+            let mut expected = make_router(NewStackMode::Fallback, &p);
+
+            let res = block_on(r.query(&mut p, sql));
+            let err_poc = res.clone().unwrap_err();
+            assert_eq!(
+                (err_poc.code, err_poc.message.as_str()),
+                (1235, POC_SHOW),
+                "Fallback mode must delegate `{sql}` to PoC without surfacing blocked-by: {err_poc:?}"
+            );
+            assert_eq!(r.last_stmt().engine, Engine::Poc, "`{sql}`");
+            assert_eq!(
+                r.new.session().executed_stmts(),
+                0,
+                "`{sql}` must not open any new-stack executor before falling back"
+            );
+            assert!(r.new.session().is_idle(), "`{sql}`");
+            LastStmtInfo::from_poc(&LastStmtInfo::default(), &res)
+                .apply_to(expected.new.session_mut().vars_mut());
+            assert_eq!(
+                snap(&r),
+                snap(&expected),
+                "Full session snapshot must match untouched new-stack session after fallback of `{sql}`"
+            );
+
+            // Also verify non-zero plan_id / plan_column_id / executed_stmts after a prior new-stack
+            // statement roll back cleanly via StmtCheckpoint.
+            let _ = block_on(r.query(&mut p, "SHOW CREATE DATABASE test")).unwrap();
+            let exec_before = r.new.session().executed_stmts();
+            let plan_id_before = r.new.session().vars().state.plan_id.0.load(SeqCst);
+            let col_id_before = r.new.session().vars().state.plan_column_id.0.load(SeqCst);
+            let err_poc2 = block_on(r.query(&mut p, sql)).unwrap_err();
+            assert_eq!((err_poc2.code, err_poc2.message.as_str()), (1235, POC_SHOW));
+            assert_eq!(r.new.session().executed_stmts(), exec_before, "`{sql}`");
+            assert_eq!(
+                r.new.session().vars().state.plan_id.0.load(SeqCst),
+                plan_id_before,
+                "StmtCheckpoint must roll back plan_id for `{sql}`"
+            );
+            assert_eq!(
+                r.new.session().vars().state.plan_column_id.0.load(SeqCst),
+                col_id_before,
+                "StmtCheckpoint must roll back plan_column_id for `{sql}`"
+            );
+        }
+    }
+
+    // 3. Off mode: builds no ported domain / router (`NewStackMode::Off.uses_ported_domain() == false`).
+    assert!(!NewStackMode::Off.uses_ported_domain());
 }

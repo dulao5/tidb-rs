@@ -1221,7 +1221,10 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::TableDual
             | LogicalKind::Window
             | LogicalKind::Join
-            | LogicalKind::MemTable => return None,
+            | LogicalKind::Apply
+            | LogicalKind::MaxOneRow
+            | LogicalKind::MemTable
+            | LogicalKind::Show => return None,
         }
         cur_child = next_child(child);
     }
@@ -3888,4 +3891,100 @@ pub fn exhaust_physical_plans4_logical_aggregation(
             .set_hint_warning("Optimizer Hint STREAM_AGG is inapplicable");
     }
     Ok((aggs, !(prefer_stream || prefer_hash)))
+}
+
+/// exhaustPhysicalPlans4LogicalApply generates the physical plan for a logical apply.
+// go: exhaustPhysicalPlans4LogicalApply L1 [M-CTX, M-PLAN]
+pub fn exhaust_physical_plans4_logical_apply(
+    la: &mut crate::logicalop::LogicalApply,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    let child0 = la.children()[0];
+    if !prop.all_cols_from_schema(ctx.arena.get(child0).schema(&ctx.arena)) || prop.is_flash_prop()
+    {
+        ctx.vars.raise_warning_when_mpp_enforced(
+            "MPP mode may be blocked because operator `Apply` is not supported now.",
+        );
+        return Ok((Vec::new(), true));
+    }
+    if !prop.is_sort_item_empty() && ctx.vars.enable_parallel_apply {
+        ctx.vars.stmt_ctx().append_warning(tidb_base::errors::new(
+            "Parallel Apply rejects the possible order properties of its outer child currently",
+        ));
+        return Ok((Vec::new(), true));
+    }
+    disable_agg_push_down_to_cop(&mut ctx.arena, child0);
+    let join = get_hash_join(&la.join, ctx, prop, 1, false);
+    let columns: Vec<Arc<Column>> = la
+        .cor_cols
+        .iter()
+        .map(|c| Arc::new(c.column.clone()))
+        .collect();
+    let stats_info = la.base().plan.stats_info().cloned();
+    let mut cache_hit_ratio = 0.0;
+    if let Some(stats) = &stats_info
+        && stats.row_count != 0.0
+    {
+        let (ndv, _) = crate::cardinality::ndv::estimate_cols_ndv_with_matched_len(
+            &columns,
+            la.schema(&ctx.arena),
+            stats,
+        );
+        cache_hit_ratio = 1.0 - (ndv / stats.row_count);
+    }
+    let can_use_cache = cache_hit_ratio > 0.1 && ctx.vars.mem_quota_apply_cache > 0;
+    let scaled_stats = stats_info.map(|s| s.scale_by_expect_cnt(prop.expected_cnt));
+    let mut apply = crate::core::physical_plans::PhysicalApply {
+        hash_join: join,
+        outer_schema: la.cor_cols.clone(),
+        can_use_cache,
+        concurrency: 0,
+    }
+    .init(
+        ctx,
+        scaled_stats,
+        la.query_block_offset(),
+        vec![
+            Some(Arc::new(PhysicalProperty {
+                expected_cnt: f64::MAX,
+                sort_items: prop.sort_items.clone(),
+                cte_producer_status: prop.cte_producer_status,
+                ..Default::default()
+            })),
+            Some(Arc::new(PhysicalProperty {
+                expected_cnt: f64::MAX,
+                cte_producer_status: prop.cte_producer_status,
+                ..Default::default()
+            })),
+        ],
+    );
+    apply.set_schema(la.schema(&ctx.arena).clone_schema());
+    Ok((vec![Arc::new(apply)], true))
+}
+
+/// exhaustPhysicalPlans4LogicalMaxOneRow generates the physical plan for a logical maxOneRow.
+// go: exhaustPhysicalPlans4LogicalMaxOneRow L1 [M-CTX]
+pub fn exhaust_physical_plans4_logical_max_one_row(
+    p: &crate::logicalop::LogicalMaxOneRow,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    if !prop.is_sort_item_empty() || prop.is_flash_prop() {
+        ctx.vars.raise_warning_when_mpp_enforced(
+            "MPP mode may be blocked because operator `MaxOneRow` is not supported now.",
+        );
+        return Ok((Vec::new(), true));
+    }
+    let mor = crate::core::physical_plans::PhysicalMaxOneRow::default().init(
+        ctx,
+        p.base().plan.stats_info().cloned(),
+        p.query_block_offset(),
+        vec![Some(Arc::new(PhysicalProperty {
+            expected_cnt: 2.0,
+            cte_producer_status: prop.cte_producer_status,
+            ..Default::default()
+        }))],
+    );
+    Ok((vec![Arc::new(mor)], true))
 }

@@ -241,6 +241,9 @@ Outcome per statement:
   Row reads of `information_schema.statements_summary*` / `cluster_statements_summary*` are
   also skipped (`instance-local statements summary`, #911: A's summary holds the writes and
   DDL B never ran, while non-`ANALYZE` `EXPLAIN` of them still runs).
+  `SHOW CREATE TABLE` and `SHOW INDEX` / `SHOW KEYS` on a table that currently has an active
+  session-local hypothetical index (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only) are
+  skipped (`hypo index`) until `DROP HYPO INDEX` or `DROP TABLE` removes it.
   Also `session diverged`: B rejected a session statement that sets a variable which can change
   a read's answer (`USE`, `SET NAMES`, `character_set_*`, `collation_*`, `sql_mode`,
   `time_zone`, `tidb_mem_quota_query`, `tidb_enable_external_ts_read`, ...; the list is
@@ -286,7 +289,11 @@ pushed them to TiKV as Limit 0, which panics TiKV v8.5.8. Fixed in af157fe.)
 After a B error 1146/1049/1054/1051/1046 on a read that A answered, B is asked again after 1.5 s;
 if the answer changes, the statement's kind gets `retried`. Errors naming system schemas or
 `_tidb_rowid` are not retried (schema-sync lag; ADR 0005 says this
-should not happen because the DDL owner waits for tidb-rs).
+should not happen because the DDL owner waits for tidb-rs). After `FLUSH PRIVILEGES` or an account
+statement (`GRANT`, `REVOKE`, `CREATE`/`DROP`/`ALTER`/`RENAME` `USER`/`ROLE`, `SET PASSWORD`) on A,
+`ab` waits briefly (30 ms settle, plus up to 500 ms bounded retry on privilege-denial disagreement)
+for B's `/tidb/privilege` etcd watch (5 ms batch window) and `mysql.*` scan to swap in the new
+snapshot before the next connection, session, or read statement.
 
 `connect (name, host, user, password, db)` opens a session pair as that user, `connection`
 switches, `disconnect` closes (and falls back to `default`). `--echo`, `--enable_info`,

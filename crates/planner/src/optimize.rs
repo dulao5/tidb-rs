@@ -671,7 +671,7 @@ fn build_and_optimize_with_builder<'ast>(
     builder: &mut PlanBuilder<'ast>,
     checked: &mut bool,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
-    if matches!(*node.node, Stmt::Explain(_)) {
+    if matches!(*node.node, Stmt::Explain(ref e) if !matches!(e.stmt, Stmt::Show(_))) {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
@@ -711,6 +711,19 @@ fn build_and_optimize_with_builder<'ast>(
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = simple.output_names();
         return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0));
+    }
+    if let Stmt::Show(ref show) = *node.node
+        && show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId
+    {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let plan = builder.build_show_next_row_id_plan(ctx, show);
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = plan.output_names();
+        return Ok((Arc::new(plan) as PhysicalPlanRef, names, 0.0));
     }
 
     // todo: you can customize each round's special builder (like semi join rewrite or not by signal)

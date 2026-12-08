@@ -111,6 +111,9 @@ struct Conn {
     prepared_text: BTreeMap<String, String>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
+    /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
+    /// `(db, table) -> (index -> (line, sql))`.
+    hypo_indexes: BTreeMap<(String, String), BTreeMap<String, (usize, String)>>,
     /// Session statements B rejected (still possibly in effect on A).
     rejected: Vec<String>,
     /// Result-affecting session variables (`mysqltest::affects_results`) that A has set and B
@@ -432,6 +435,28 @@ fn apply_ledger(
 const GLOBAL_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 const GLOBAL_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Settle window and bounded retry budget after an A-only privilege reload statement (`GRANT`,
+/// `REVOKE`, `FLUSH PRIVILEGES`, `CREATE`/`DROP`/`ALTER`/`RENAME` `USER`/`ROLE`, `SET PASSWORD`):
+/// B's `PrivilegeSync` coalesces `/tidb/privilege` etcd watch bursts for 5 ms (`domain.go:1928`)
+/// before scanning `mysql.*` from TiKV.
+const PRIVILEGE_SYNC_SETTLE: Duration = Duration::from_millis(30);
+const PRIVILEGE_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
+const PRIVILEGE_SYNC_RETRY_STEP: Duration = Duration::from_millis(40);
+
+fn is_privilege_denied_error(code: Option<u16>) -> bool {
+    matches!(code, Some(1044 | 1045 | 1142 | 1143 | 1227 | 1370 | 3530))
+}
+
+/// Whether `oa` and `ob` disagree in a way caused by `B`'s background privilege reload not having
+/// swapped in `A`'s latest `GRANT` (`A` succeeded, `B` denied) or `REVOKE` (`A` denied, `B`
+/// still allowed). Does not match `1235` (`ER_NOT_SUPPORTED_YET`) or `1146` missing tables.
+fn privilege_outcome_lagged(oa: &Outcome, ob: &Outcome) -> bool {
+    let a_err = error_code(oa);
+    let b_err = error_code(ob);
+    (a_err.is_none() && is_privilege_denied_error(b_err))
+        || (is_privilege_denied_error(a_err) && b_err.is_none())
+}
+
 fn single_cell_result(o: &Outcome) -> Result<String, ()> {
     match o {
         Outcome::Rows { rows, .. } if rows.len() == 1 && rows[0].len() == 1 => {
@@ -491,9 +516,28 @@ struct Runner<'a> {
     /// INSTANCE-scope variables a `SET GLOBAL` changed on A only (`max_connections`): B's
     /// instance keeps its own value, so reads of them are skipped until A's matches B's again.
     instance_set: BTreeSet<String>,
+    /// Timestamp of the last A-only statement that triggered an etcd `/tidb/privilege` reload
+    /// (`mysqltest::reloads_privileges`).
+    last_privilege_reload: Option<tokio::time::Instant>,
 }
 
 impl Runner<'_> {
+    /// Ensures at least [`PRIVILEGE_SYNC_SETTLE`] has elapsed since A's last privilege reload
+    /// before B opens a connection or executes a session/read statement.
+    async fn await_privilege_settle(&self) {
+        if let Some(t) = self.last_privilege_reload {
+            let elapsed = t.elapsed();
+            if elapsed < PRIVILEGE_SYNC_SETTLE {
+                tokio::time::sleep(PRIVILEGE_SYNC_SETTLE - elapsed).await;
+            }
+        }
+    }
+
+    fn privilege_reload_recent(&self) -> bool {
+        self.last_privilege_reload
+            .is_some_and(|t| t.elapsed() < PRIVILEGE_SYNC_TIMEOUT)
+    }
+
     /// After an A-only `SET GLOBAL` succeeds on A, waits until B observes A's new global value
     /// (polling briefly up to `GLOBAL_SYNC_TIMEOUT`), skipping instance-only or unsupported vars.
     async fn sync_global_vars(&mut self, sql: &str) {
@@ -745,6 +789,7 @@ impl Runner<'_> {
             prepared: BTreeMap::new(),
             prepared_text: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
+            hypo_indexes: BTreeMap::new(),
             rejected: Vec::new(),
             diverged: BTreeMap::new(),
             plan_diverged: BTreeMap::new(),
@@ -811,6 +856,7 @@ impl Runner<'_> {
                     password,
                     db: cdb,
                 } => {
+                    self.await_privilege_settle().await;
                     let cdb = (!cdb.is_empty()).then_some(cdb);
                     match self.new_conn(&user, &password, cdb.as_deref()).await {
                         Ok(c) => {
@@ -945,10 +991,39 @@ impl Runner<'_> {
                         self.privilege_dml.extend(names);
                     } else if mysqltest::reloads_privileges(sql) {
                         self.privilege_dml.clear();
+                        self.last_privilege_reload = Some(tokio::time::Instant::now());
                     }
                     if mysqltest::creates_session_binding(sql) {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
+                    }
+                    if let Some(eff) = mysqltest::hypo_index_effect(sql, &conn.db) {
+                        match eff {
+                            mysqltest::HypoIndexEffect::Create { db, table, index } => {
+                                conn.hypo_indexes
+                                    .entry((db, table))
+                                    .or_default()
+                                    .insert(index, (line, sql.to_string()));
+                            }
+                            mysqltest::HypoIndexEffect::Drop { db, table, index } => {
+                                let key = (db, table);
+                                let empty = conn.hypo_indexes.get_mut(&key).is_some_and(|m| {
+                                    m.remove(&index);
+                                    m.is_empty()
+                                });
+                                if empty {
+                                    conn.hypo_indexes.remove(&key);
+                                }
+                            }
+                            mysqltest::HypoIndexEffect::DropTables(tables) => {
+                                for key in tables {
+                                    conn.hypo_indexes.remove(&key);
+                                }
+                            }
+                            mysqltest::HypoIndexEffect::DropDatabase(d) => {
+                                conn.hypo_indexes.retain(|(db, _), _| db != &d);
+                            }
+                        }
                     }
                     if conn.b_login.is_none() {
                         self.sync_global_vars(sql).await;
@@ -983,9 +1058,17 @@ impl Runner<'_> {
                 if conn.b_login.is_some() {
                     return out;
                 }
+                self.await_privilege_settle().await;
                 let mark = self.probe.mark(&conn.b).await;
-                let ob = conn.b.query(sql).await;
-                out.census = Some(self.probe.route(&conn.b, mark).await.path(&ob));
+                let mut ob = conn.b.query(sql).await;
+                let mut route = self.probe.route(&conn.b, mark).await;
+                while self.privilege_reload_recent() && is_privilege_denied_error(error_code(&ob)) {
+                    tokio::time::sleep(PRIVILEGE_SYNC_RETRY_STEP).await;
+                    let mark = self.probe.mark(&conn.b).await;
+                    ob = conn.b.query(sql).await;
+                    route = self.probe.route(&conn.b, mark).await;
+                }
+                out.census = Some(route.path(&ob));
                 let b_failed = matches!(ob, Outcome::Error { .. } | Outcome::Client(_));
                 // A rejected SET of the value B already has changes nothing (#749:
                 // `set tidb_cost_model_version=2`, the default): ask B (whose previous
@@ -1142,6 +1225,26 @@ impl Runner<'_> {
                     out.kind = "local temporary table".into();
                     return out;
                 }
+                if let Some(target) = mysqltest::show_reads_hypo_indexes(sql, &conn.db)
+                    && let Some((idx, (at, stmt))) =
+                        conn.hypo_indexes.get(&target).and_then(|m| m.iter().next())
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = HYPO_INDEX.into();
+                    out.detail = format!(
+                        "A only: `{}` (hypo index `{idx}`, line {at})",
+                        truncate(stmt, 120)
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({
+                            "kind": HYPO_INDEX,
+                            "detail": out.detail,
+                            "cause": {"line": at, "sql": stmt, "index": idx},
+                        }),
+                    ));
+                    return out;
+                }
                 if let Some(e) = &conn.b_login {
                     out.verdict = StmtOutcome::Unsupported;
                     out.kind = "login".into();
@@ -1149,9 +1252,16 @@ impl Runner<'_> {
                     return out;
                 }
                 let mut oa = oa;
+                self.await_privilege_settle().await;
                 let mark = self.probe.mark(&conn.b).await;
                 let mut ob = conn.b.query(sql).await;
                 let mut route = self.probe.route(&conn.b, mark).await;
+                while self.privilege_reload_recent() && privilege_outcome_lagged(&oa, &ob) {
+                    tokio::time::sleep(PRIVILEGE_SYNC_RETRY_STEP).await;
+                    let mark = self.probe.mark(&conn.b).await;
+                    ob = conn.b.query(sql).await;
+                    route = self.probe.route(&conn.b, mark).await;
+                }
                 // A read right after DDL: B's schema sync should already have the new schema
                 // (the DDL owner waits for it). Retry once to detect lag.
                 if !a_failed
@@ -1400,6 +1510,7 @@ pub async fn run(
         show_vars_cache: BTreeMap::new(),
         privilege_dml: BTreeSet::new(),
         instance_set: BTreeSet::new(),
+        last_privilege_reload: None,
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
@@ -1523,6 +1634,10 @@ pub async fn run(
 
 /// The `plan_diverged` key of a session binding A created (a write, never run on B).
 const SESSION_BINDING: &str = "session binding";
+
+/// Skip kind of a `SHOW` read (`SHOW CREATE TABLE` / `SHOW INDEX`) on a table that currently has
+/// an active session-local `HYPO INDEX` created on A only.
+const HYPO_INDEX: &str = "hypo index";
 
 /// Skip kind of a read B's session would answer differently (a result-affecting setting B
 /// rejected, or a plan-source read after plan-only state B lacks).
@@ -1965,5 +2080,25 @@ mod tests {
             );
             assert!(calls >= 2);
         });
+    }
+
+    #[test]
+    fn privilege_lag_detection() {
+        let ok_rows = rows(&["1"]);
+        let denied_1142 = err(1142);
+        let denied_1044 = err(1044);
+        let unsupported_1235 = err(1235);
+        let missing_1146 = err(1146);
+
+        // GRANT lag: A succeeded, B still denied -> retryable privilege lag.
+        assert!(privilege_outcome_lagged(&ok_rows, &denied_1142));
+        assert!(privilege_outcome_lagged(&ok_rows, &denied_1044));
+        // REVOKE lag: A denied, B still succeeded on stale grant -> retryable privilege lag.
+        assert!(privilege_outcome_lagged(&denied_1142, &ok_rows));
+        // Non-privilege errors (1235 unsupported, 1146 missing virtual table) and matching denials -> not lag.
+        assert!(!privilege_outcome_lagged(&ok_rows, &unsupported_1235));
+        assert!(!privilege_outcome_lagged(&ok_rows, &missing_1146));
+        assert!(!privilege_outcome_lagged(&denied_1142, &denied_1142));
+        assert!(!privilege_outcome_lagged(&ok_rows, &ok_rows));
     }
 }

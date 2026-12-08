@@ -118,6 +118,30 @@ pub trait Executor: Send {
     fn schema(&self) -> Schema {
         self.base().meta.schema()
     }
+    /// Returns the live output `Schema`, propagating dynamic `VARCHAR` `Flen` updates
+    /// computed during [`Executor::next`] (`ShowExec.Next` in Go mutates shared `*FieldType`
+    /// pointers in place; `N13` keeps plans immutable and propagates widened lengths through
+    /// unary operators to `RecordSet::fields`).
+    // glue: N13 live schema accessor for dynamic ShowExec VARCHAR flen widening
+    fn runtime_schema(&self) -> Schema {
+        let mut schema = self.schema();
+        if let [child] = self.all_children() {
+            let child_schema = child.runtime_schema();
+            for col in &mut schema.columns {
+                if tidb_types::etc::is_type_varchar(col.ret_type.get_type())
+                    && let Some(c_col) = child_schema
+                        .columns
+                        .iter()
+                        .find(|c| c.unique_id == col.unique_id)
+                    && c_col.ret_type.get_flen() > col.ret_type.get_flen()
+                {
+                    let c = Arc::make_mut(col);
+                    Arc::make_mut(&mut c.ret_type).set_flen(c_col.ret_type.get_flen());
+                }
+            }
+        }
+        schema
+    }
     // glue: Go interface method Executor.RetFieldTypes
     fn ret_field_types(&self) -> &[Arc<FieldType>] {
         self.base().meta.ret_field_types()
@@ -394,6 +418,18 @@ impl ExecutorMeta {
     // go: executorMeta.GetSchema L1
     pub fn get_schema(&self) -> Option<&Schema> {
         self.schema.as_ref()
+    }
+
+    /// Replaces the executor's private output `Schema` (used by `ShowExec::next` to widen
+    /// dynamic `VARCHAR` column lengths without mutating shared `PhysicalPlan` nodes, `N13`).
+    // glue: N13 private executor schema update
+    pub fn set_schema(&mut self, schema: Schema) {
+        self.ret_field_types = schema
+            .columns
+            .iter()
+            .map(|c| Arc::clone(&c.ret_type))
+            .collect();
+        self.schema = Some(schema);
     }
 }
 

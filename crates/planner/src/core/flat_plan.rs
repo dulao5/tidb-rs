@@ -13,9 +13,9 @@ use crate::PhysicalPlanRef;
 use crate::base::PhysicalKind;
 use crate::core::common_plans::Explain;
 use crate::core::physical_plans::{
-    Cop, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalMergeJoin, PhysicalTableReader,
-    ReadReqType,
+    Cop, PhysicalApply, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalMergeJoin,
+    PhysicalTableReader, ReadReqType,
 };
 use crate::logicalop::JoinType;
 
@@ -211,7 +211,10 @@ impl FlatPhysicalPlan {
         if p.tp().is_empty() && p.id() == 0 {
             return None;
         }
-        let is_physical_plan = !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple);
+        let is_physical_plan = !matches!(
+            p.kind(),
+            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+        );
         Some(FlatOperator {
             origin: Arc::clone(p),
             children_idx: Vec::new(),
@@ -253,7 +256,10 @@ impl FlatPhysicalPlan {
         };
 
         // For physical operators, we enumerate their children and collect their information.
-        if !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple) {
+        if !matches!(
+            p.kind(),
+            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+        ) {
             let orig_children = p.children();
             let mut label = vec![OperatorLabel::Empty; orig_children.len()];
             // The inner child of an index join is the probe side (Go's `label[plan.InnerChildIdx]`).
@@ -264,6 +270,13 @@ impl FlatPhysicalPlan {
             };
             let any = p.as_any();
             match p.kind() {
+                PhysicalKind::Apply => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalApply>() {
+                        let inner = plan.hash_join.base_join.inner_child_idx as usize;
+                        label[inner] = OperatorLabel::ProbeSide;
+                        label[1 - inner] = OperatorLabel::BuildSide;
+                    }
+                }
                 PhysicalKind::HashJoin => {
                     if let Some(plan) = any.downcast_ref::<PhysicalHashJoin>() {
                         let inner = plan.base_join.inner_child_idx as usize;

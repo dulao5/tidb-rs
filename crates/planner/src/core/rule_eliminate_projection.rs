@@ -24,7 +24,7 @@ use crate::core::physical_plans::{
 };
 use crate::core::rule_util::resolve_column_and_replace;
 use crate::logicalop::logical_join::build_logical_join_schema;
-use crate::logicalop::{LogicalJoin, LogicalProjection};
+use crate::logicalop::{LogicalApply, LogicalJoin, LogicalProjection};
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan, map_children};
 use crate::planctx::PlanCtx;
 use crate::util::logicaltrace::{TraceId, trace_id};
@@ -210,7 +210,6 @@ impl ProjectionEliminator {
         }
 
         // replace logical plan schema
-        // (*LogicalApply: not ported yet.)
         if kind == LogicalKind::Join {
             let join_type = ctx
                 .arena
@@ -221,6 +220,20 @@ impl ProjectionEliminator {
             ctx.arena
                 .downcast_mut::<LogicalJoin>(p)
                 .expect("LogicalJoin")
+                .sp
+                .set_schema(Some(schema));
+        } else if kind == LogicalKind::Apply {
+            let join_type = ctx
+                .arena
+                .downcast_ref::<LogicalApply>(p)
+                .expect("LogicalApply")
+                .join
+                .join_type;
+            let schema = build_logical_join_schema(join_type, ctx.arena.get(p), &ctx.arena);
+            ctx.arena
+                .downcast_mut::<LogicalApply>(p)
+                .expect("LogicalApply")
+                .join
                 .sp
                 .set_schema(Some(schema));
         } else {

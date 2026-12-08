@@ -20,10 +20,13 @@ use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::{ErrInternal, ErrKeyDoesNotExist};
 use tidb_base::{Arg, errors, go_args, kv, mysql};
 use tidb_execdetails::execdetails::RuntimeStatsColl;
+use tidb_expression::Schema;
+use tidb_expression::column::CorrelatedColumn;
 use tidb_model::{StatePublic, TableInfo};
 use tidb_parser::ast::{
-    ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope, IndexHintType, KillStmt,
-    Op, SelectLockInfo, SelectLockType, SelectStmt, SetSessionStatesStmt, Stmt,
+    AggregateFuncExpr, ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope,
+    IndexHintType, KillStmt, Op, SelectLockInfo, SelectLockType, SelectStmt, SetSessionStatesStmt,
+    Stmt,
 };
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
@@ -185,6 +188,18 @@ impl HandleColHelper {
     }
 }
 
+/// subQueryCtx tracks which kind of subquery the builder is currently building
+/// (Go: `subQueryCtx` constants in `planbuilder.go`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubQueryCtx {
+    #[default]
+    NotHandlingSubquery,
+    HandlingExistsSubquery,
+    HandlingCompareSubquery,
+    HandlingInSubquery,
+    HandlingScalarSubquery,
+}
+
 /// PlanBuilder builds Plan from an ast.Node.
 /// It just builds the ast node straightforwardly.
 ///
@@ -279,6 +294,17 @@ pub struct PlanBuilder<'ast> {
     /// physical lowercase table name so `precollect_col_names` enforces full-table `SELECT`
     /// without polluting `FieldName.orig_tbl_name` (which stays `""` on the MySQL wire, matching Go).
     pub rowid_orig_tbl: BTreeMap<i64, String>,
+    /// outerSchemas / outerNames: enclosing query blocks' schemas and field names visible to
+    /// correlated column references inside a subquery or LATERAL derived table.
+    pub outer_schemas: Vec<Schema>,
+    pub outer_names: Vec<NameSlice>,
+    /// Number of outer schema/name entries pushed specifically for LATERAL sibling visibility.
+    pub lateral_outer_count: usize,
+    /// subQueryCtx: kind of subquery currently being built (for subquery hint validation).
+    pub sub_query_ctx: SubQueryCtx,
+    /// correlatedAggMapper maps correlated aggregate expressions inside subqueries to the
+    /// corresponding `CorrelatedColumn` computed by an outer query block.
+    pub correlated_agg_mapper: HashMap<ByAddr<'ast, AggregateFuncExpr>, Arc<CorrelatedColumn>>,
 }
 
 /// PlanBuilderOpt is used to adjust the plan builder.
@@ -437,6 +463,11 @@ impl<'ast> PlanBuilder<'ast> {
                 }
                 Err(blocked("D12.12", "the Simple plan"))
             }
+            Stmt::Show(x) => self.build_show(ctx, x),
+            Stmt::Explain(x) => match &x.stmt {
+                Stmt::Show(s) => self.build_show(ctx, s),
+                _ => Err(blocked("D12.12", "the Explain plan")),
+            },
             _ => Err(blocked("D12.12", "the plan of this statement")),
         }
     }
@@ -562,9 +593,6 @@ impl<'ast> PlanBuilder<'ast> {
         explain: &mut ExplainStmt,
         is: &dyn InfoSchemaLookup,
     ) -> Result<Explain, Error> {
-        if matches!(explain.stmt, Stmt::Show(_)) {
-            return Err(blocked("D09.16", "PlanBuilder.buildShow"));
-        }
         let is_cost_trace = explain.format.eq_ignore_ascii_case(ExplainFormatCostTrace);
         let origin_trace = ctx.vars.stmt_ctx().enable_optimize_trace;
         if is_cost_trace {
@@ -1489,6 +1517,1460 @@ pub fn try_get_pk_handle_col(
 // go: getTablePath L1
 pub fn get_table_path(paths: &[AccessPath]) -> Option<&AccessPath> {
     paths.iter().find(|p| p.is_table_path())
+}
+
+/// Builds a schema column and `INFORMATION_SCHEMA` [`FieldName`] (`pkg/planner/core/planbuilder.go:3603`).
+// go: buildColumnWithName L1
+pub fn build_column_with_name(
+    table_name: &str,
+    name: &str,
+    tp: u8,
+    size: isize,
+) -> (
+    Arc<tidb_expression::Column>,
+    Arc<tidb_types::field_name::FieldName>,
+) {
+    let (mut cs, mut cl) = tidb_types::field_type::default_charset_for_type(tp);
+    let mut flag = mysql::UnsignedFlag;
+    if tp == mysql::TypeVarchar || tp == mysql::TypeBlob {
+        cs = "utf8mb4";
+        cl = "utf8mb4_bin";
+        flag = 0;
+    }
+    let mut field_type = tidb_types::etc::FieldType::default();
+    field_type.set_type(tp);
+    field_type.set_charset(cs);
+    field_type.set_collate(cl);
+    field_type.set_flen(size);
+    field_type.set_flag(flag);
+    let col = Arc::new(tidb_expression::Column {
+        ret_type: Arc::new(field_type),
+        ..Default::default()
+    });
+    let field_name = Arc::new(tidb_types::field_name::FieldName {
+        db_name: tidb_infoschema::metadef::InformationSchemaName.clone(),
+        tbl_name: CIStr::new(table_name),
+        col_name: CIStr::new(name),
+        ..Default::default()
+    });
+    (col, field_name)
+}
+
+struct ColumnsWithNames {
+    cols: Vec<Arc<tidb_expression::Column>>,
+    names: NameSlice,
+}
+
+// go: newColumnsWithNames L1
+fn new_columns_with_names(_cap: usize) -> ColumnsWithNames {
+    ColumnsWithNames {
+        cols: Vec::with_capacity(2),
+        names: Vec::with_capacity(2),
+    }
+}
+
+impl ColumnsWithNames {
+    // go: columnsWithNames.Append L1
+    fn append(
+        &mut self,
+        (col, name): (
+            Arc<tidb_expression::Column>,
+            Arc<tidb_types::field_name::FieldName>,
+        ),
+    ) {
+        self.cols.push(col);
+        self.names.push(name);
+    }
+
+    // go: columnsWithNames.col2Schema L1
+    fn col2_schema(&self) -> tidb_expression::Schema {
+        tidb_expression::new_schema(self.cols.clone())
+    }
+}
+
+// go: buildShowProcedureSchema L1
+fn build_show_procedure_schema() -> (tidb_expression::Schema, NameSlice) {
+    let tbl_name = "ROUTINES";
+    let mut schema = new_columns_with_names(11);
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Db",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Name",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Type",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Definer",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Modified",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Created",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Security_type",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Comment",
+        mysql::TypeBlob,
+        196605,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "character_set_client",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "collation_connection",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Database Collation",
+        mysql::TypeVarchar,
+        32,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowTriggerSchema L1
+fn build_show_trigger_schema() -> (tidb_expression::Schema, NameSlice) {
+    let tbl_name = "TRIGGERS";
+    let mut schema = new_columns_with_names(11);
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Trigger",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Event",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Table",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Statement",
+        mysql::TypeBlob,
+        196605,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Timing",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Created",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "sql_mode",
+        mysql::TypeBlob,
+        8192,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Definer",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "character_set_client",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "collation_connection",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Database Collation",
+        mysql::TypeVarchar,
+        32,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowEventsSchema L1
+fn build_show_events_schema() -> (tidb_expression::Schema, NameSlice) {
+    let tbl_name = "EVENTS";
+    let mut schema = new_columns_with_names(15);
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Db",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Name",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Time zone",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Definer",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Type",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Execute At",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Interval Value",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Interval Field",
+        mysql::TypeVarchar,
+        128,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Starts",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Ends",
+        mysql::TypeDatetime,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Status",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Originator",
+        mysql::TypeInt24,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "character_set_client",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "collation_connection",
+        mysql::TypeVarchar,
+        32,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Database Collation",
+        mysql::TypeVarchar,
+        32,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowWarningsSchema L1
+fn build_show_warnings_schema() -> (tidb_expression::Schema, NameSlice) {
+    let tbl_name = "WARNINGS";
+    let mut schema = new_columns_with_names(3);
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Level",
+        mysql::TypeVarchar,
+        64,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Code",
+        mysql::TypeLong,
+        19,
+    ));
+    schema.append(build_column_with_name(
+        tbl_name,
+        "Message",
+        mysql::TypeVarchar,
+        64,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: buildShowNextRowID L1
+pub fn build_show_next_row_id() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(4);
+    schema.append(build_column_with_name(
+        "",
+        "DB_NAME",
+        mysql::TypeVarchar,
+        mysql::MaxDatabaseNameLength,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_NAME",
+        mysql::TypeVarchar,
+        mysql::MaxTableNameLength,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "COLUMN_NAME",
+        mysql::TypeVarchar,
+        mysql::MaxColumnNameLength,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "NEXT_GLOBAL_ROW_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "ID_TYPE",
+        mysql::TypeVarchar,
+        15,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
+// go: extractPatternLikeOrIlikeName L1
+fn extract_pattern_like_or_ilike_name(pattern_like: Option<&Expr>) -> String {
+    let Some(Expr::Value(v)) = pattern_like else {
+        return String::new();
+    };
+    v.datum
+        .as_str_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+
+// go: convert2OutputSchemasAndNames L1
+pub fn convert2_output_schemas_and_names(
+    names: &[String],
+    ftypes: &[u8],
+    flags: &[usize],
+) -> (tidb_expression::Schema, NameSlice) {
+    let mut cols = Vec::with_capacity(names.len());
+    let mut output_names = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        output_names.push(Arc::new(tidb_types::field_name::FieldName {
+            col_name: CIStr::new(name),
+            ..Default::default()
+        }));
+        // Use varchar as the default return column type.
+        let mut tp = mysql::TypeVarchar;
+        if !ftypes.is_empty() && ftypes[i] != mysql::TypeUnspecified {
+            tp = ftypes[i];
+        }
+        let mut field_type = tidb_types::field_type::new_field_type(tp);
+        let (flen, decimal) = mysql::get_default_field_length_and_decimal(tp);
+        field_type.set_flen(flen);
+        field_type.set_decimal(decimal);
+        let (charset, collate) = tidb_types::field_type::default_charset_for_type(tp);
+        field_type.set_charset(charset);
+        field_type.set_collate(collate);
+        if !flags.is_empty() {
+            field_type.set_flag(flags[i]);
+        }
+        cols.push(Arc::new(tidb_expression::Column {
+            ret_type: Arc::new(field_type),
+            ..Default::default()
+        }));
+    }
+    (tidb_expression::new_schema(cols), output_names)
+}
+
+/// buildShowSchema builds column info for ShowStmt including column name and type.
+// go: buildShowSchema L2 (ShowCreateUser/ShowGrants User waits for ShowStmt.User in D02.2; ShowRegions/ShowDistributions stop in buildShow)
+pub fn build_show_schema(
+    s: &tidb_parser::ast::ShowStmt,
+    is_view: bool,
+    is_sequence: bool,
+) -> (tidb_expression::Schema, NameSlice) {
+    use tidb_parser::ast::ShowStmtType as T;
+    let strs = |xs: &[&str]| -> Vec<String> { xs.iter().map(|&x| x.to_owned()).collect() };
+    let mut names: Vec<String> = Vec::new();
+    let mut ftypes: Vec<u8> = Vec::new();
+    let mut flags: Vec<usize> = Vec::new();
+
+    match s.tp {
+        T::BinlogStatus => {
+            names = strs(&[
+                "File",
+                "Position",
+                "Binlog_Do_DB",
+                "Binlog_Ignore_DB",
+                "Executed_Gtid_Set",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::ProcedureStatus | T::FunctionStatus => return build_show_procedure_schema(),
+        T::Triggers => return build_show_trigger_schema(),
+        T::Events => return build_show_events_schema(),
+        T::Warnings | T::Errors => {
+            if s.count_warnings_or_errors {
+                names = strs(&["Count"]);
+                ftypes = vec![mysql::TypeLong];
+            } else {
+                return build_show_warnings_schema();
+            }
+        }
+        T::Engines => {
+            names = strs(&[
+                "Engine",
+                "Support",
+                "Comment",
+                "Transactions",
+                "XA",
+                "Savepoints",
+            ]);
+        }
+        T::Config => {
+            names = strs(&["Type", "Instance", "Name", "Value"]);
+        }
+        T::Databases => {
+            let mut field_db = "Database".to_owned();
+            let pattern_name = extract_pattern_like_or_ilike_name(s.pattern.as_ref());
+            if !pattern_name.is_empty() {
+                field_db = format!("{field_db} ({pattern_name})");
+            }
+            names = vec![field_db];
+        }
+        T::OpenTables => {
+            names = strs(&["Database", "Table", "In_use", "Name_locked"]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLong,
+                mysql::TypeLong,
+            ];
+        }
+        T::Tables => {
+            let mut field_table = format!("Tables_in_{}", s.db_name);
+            let pattern_name = extract_pattern_like_or_ilike_name(s.pattern.as_ref());
+            if !pattern_name.is_empty() {
+                field_table = format!("{field_table} ({pattern_name})");
+            }
+            names = vec![field_table];
+            if s.full {
+                names.push("Table_type".to_owned());
+            }
+        }
+        T::TableStatus => {
+            names = strs(&[
+                "Name",
+                "Engine",
+                "Version",
+                "Row_format",
+                "Rows",
+                "Avg_row_length",
+                "Data_length",
+                "Max_data_length",
+                "Index_length",
+                "Data_free",
+                "Auto_increment",
+                "Create_time",
+                "Update_time",
+                "Check_time",
+                "Collation",
+                "Checksum",
+                "Create_options",
+                "Comment",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::Columns => {
+            names = if s.full {
+                strs(&[
+                    "Field",
+                    "Type",
+                    "Collation",
+                    "Null",
+                    "Key",
+                    "Default",
+                    "Extra",
+                    "Privileges",
+                    "Comment",
+                ])
+            } else {
+                strs(&["Field", "Type", "Null", "Key", "Default", "Extra"])
+            };
+        }
+        T::Charset => {
+            names = strs(&["Charset", "Description", "Default collation", "Maxlen"]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::Variables | T::Status => {
+            names = strs(&["Variable_name", "Value"]);
+        }
+        T::Collation => {
+            names = strs(&[
+                "Collation",
+                "Charset",
+                "Id",
+                "Default",
+                "Compiled",
+                "Sortlen",
+                "Pad_attribute",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+            ];
+            flags = vec![0, 0, mysql::UnsignedFlag | mysql::NotNullFlag, 0, 0, 0, 0];
+        }
+        T::CreateTable | T::CreateSequence => {
+            if is_sequence {
+                names = strs(&["Sequence", "Create Sequence"]);
+            } else if is_view {
+                names = strs(&[
+                    "View",
+                    "Create View",
+                    "character_set_client",
+                    "collation_connection",
+                ]);
+            } else {
+                names = strs(&["Table", "Create Table"]);
+            }
+        }
+        T::CreatePlacementPolicy => {
+            names = strs(&["Policy", "Create Policy"]);
+        }
+        T::CreateResourceGroup => {
+            names = strs(&["Resource_Group", "Create Resource Group"]);
+        }
+        T::CreateUser => {}
+        T::CreateView => {
+            names = strs(&[
+                "View",
+                "Create View",
+                "character_set_client",
+                "collation_connection",
+            ]);
+        }
+        T::CreateDatabase => {
+            names = strs(&["Database", "Create Database"]);
+        }
+        T::Grants => {
+            names = strs(&["Grants for User"]);
+        }
+        T::Index => {
+            names = strs(&[
+                "Table",
+                "Non_unique",
+                "Key_name",
+                "Seq_in_index",
+                "Column_name",
+                "Collation",
+                "Cardinality",
+                "Sub_part",
+                "Packed",
+                "Null",
+                "Index_type",
+                "Comment",
+                "Index_comment",
+                "Visible",
+                "Expression",
+                "Clustered",
+                "Global",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::Plugins => {
+            names = strs(&["Name", "Status", "Type", "Library", "License", "Version"]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::ProcessList => {
+            names = strs(&[
+                "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
+            ]);
+            ftypes = vec![
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLong,
+                mysql::TypeVarchar,
+                mysql::TypeString,
+            ];
+        }
+        T::StatsMeta => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Partition_name",
+                "Update_time",
+                "Modify_count",
+                "Row_count",
+                "Last_analyze_time",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeDatetime,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeDatetime,
+            ];
+        }
+        T::StatsExtended => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Stats_name",
+                "Column_names",
+                "Stats_type",
+                "Stats_val",
+                "Last_update_version",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::StatsHistograms => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Partition_name",
+                "Column_name",
+                "Is_index",
+                "Update_time",
+                "Distinct_count",
+                "Null_count",
+                "Avg_col_size",
+                "Correlation",
+                "Load_status",
+                "Total_mem_usage",
+                "Hist_mem_usage",
+                "Topn_mem_usage",
+                "Cms_mem_usage",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeTiny,
+                mysql::TypeDatetime,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeDouble,
+                mysql::TypeDouble,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::StatsBuckets => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Partition_name",
+                "Column_name",
+                "Is_index",
+                "Bucket_id",
+                "Count",
+                "Repeats",
+                "Lower_Bound",
+                "Upper_Bound",
+                "Ndv",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeTiny,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::StatsTopN => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Partition_name",
+                "Column_name",
+                "Is_index",
+                "Value",
+                "Count",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeTiny,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::StatsHealthy => {
+            names = strs(&["Db_name", "Table_name", "Partition_name", "Healthy"]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::HistogramsInFlight => {
+            names = strs(&["HistogramsInFlight"]);
+            ftypes = vec![mysql::TypeLonglong];
+        }
+        T::ColumnStatsUsage => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Partition_name",
+                "Column_name",
+                "Last_used_at",
+                "Last_analyzed_at",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+            ];
+        }
+        T::StatsLocked => {
+            names = strs(&["Db_name", "Table_name", "Partition_name", "Status"]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::Profiles => {
+            names = strs(&["Query_ID", "Duration", "Query"]);
+            ftypes = vec![mysql::TypeLong, mysql::TypeDouble, mysql::TypeVarchar];
+        }
+        T::MasterStatus => {
+            names = strs(&[
+                "File",
+                "Position",
+                "Binlog_Do_DB",
+                "Binlog_Ignore_DB",
+                "Executed_Gtid_Set",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::Privileges => {
+            names = strs(&["Privilege", "Context", "Comment"]);
+            ftypes = vec![mysql::TypeVarchar, mysql::TypeVarchar, mysql::TypeVarchar];
+        }
+        T::Bindings => {
+            names = strs(&[
+                "Original_sql",
+                "Bind_sql",
+                "Default_db",
+                "Status",
+                "Create_time",
+                "Update_time",
+                "Charset",
+                "Collation",
+                "Source",
+                "Sql_digest",
+                "Plan_digest",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::BindingCacheStatus => {
+            names = strs(&[
+                "bindings_in_cache",
+                "bindings_in_table",
+                "memory_usage",
+                "memory_quota",
+            ]);
+            ftypes = vec![
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::AnalyzeStatus => {
+            names = strs(&[
+                "Table_schema",
+                "Table_name",
+                "Partition_name",
+                "Job_info",
+                "Processed_rows",
+                "Start_time",
+                "End_time",
+                "State",
+                "Fail_reason",
+                "Instance",
+                "Process_ID",
+                "Remaining_seconds",
+                "Progress",
+                "Estimated_total_rows",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeDouble,
+                mysql::TypeLonglong,
+            ];
+        }
+        T::Builtins => {
+            names = strs(&["Supported_builtin_functions"]);
+            ftypes = vec![mysql::TypeVarchar];
+        }
+        T::Backups | T::Restores => {
+            names = strs(&[
+                "Id",
+                "Destination",
+                "State",
+                "Progress",
+                "Queue_time",
+                "Execution_time",
+                "Finish_time",
+                "Connection",
+                "Message",
+            ]);
+            ftypes = vec![
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeDouble,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+                mysql::TypeDatetime,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+            ];
+        }
+        T::PlacementLabels => {
+            names = strs(&["Key", "Values"]);
+            ftypes = vec![mysql::TypeVarchar, mysql::TypeJSON];
+        }
+        T::Placement
+        | T::PlacementForDatabase
+        | T::PlacementForTable
+        | T::PlacementForPartition => {
+            names = strs(&["Target", "Placement", "Scheduling_State"]);
+            ftypes = vec![mysql::TypeVarchar, mysql::TypeVarchar, mysql::TypeVarchar];
+        }
+        T::SessionStates => {
+            names = strs(&["Session_states", "Session_token"]);
+            ftypes = vec![mysql::TypeJSON, mysql::TypeJSON];
+        }
+        T::ImportJobs => {
+            names = strs(&[
+                "Job_ID",
+                "Data_Source",
+                "Target_Table",
+                "Table_ID",
+                "Phase",
+                "Status",
+                "Source_File_Size",
+                "Imported_Rows",
+                "Result_Message",
+                "Create_Time",
+                "Start_Time",
+                "End_Time",
+                "Created_By",
+            ]);
+            ftypes = vec![
+                mysql::TypeLonglong,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeLonglong,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeLonglong,
+                mysql::TypeString,
+                mysql::TypeTimestamp,
+                mysql::TypeTimestamp,
+                mysql::TypeTimestamp,
+                mysql::TypeString,
+            ];
+        }
+        T::DistributionJobs => {
+            names = strs(&[
+                "Job_ID",
+                "Database",
+                "Table",
+                "Partition_List",
+                "Engine",
+                "Rule",
+                "Status",
+                "Timeout",
+                "Create_Time",
+                "Start_Time",
+                "Finish_Time",
+            ]);
+            ftypes = vec![
+                mysql::TypeLonglong,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeString,
+                mysql::TypeTimestamp,
+                mysql::TypeTimestamp,
+                mysql::TypeTimestamp,
+            ];
+        }
+        T::Affinity => {
+            names = strs(&[
+                "Db_name",
+                "Table_name",
+                "Partition_name",
+                "Leader_store_id",
+                "Voter_store_ids",
+                "Status",
+                "Region_count",
+                "Affinity_region_count",
+            ]);
+            ftypes = vec![
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeVarchar,
+                mysql::TypeVarchar,
+                mysql::TypeLonglong,
+                mysql::TypeLonglong,
+            ];
+        }
+        _ => {}
+    }
+    convert2_output_schemas_and_names(&names, &ftypes, &flags)
+}
+
+impl<'ast> PlanBuilder<'ast> {
+    /// Builds a [`ShowNextRowID`](crate::core::common_plans::ShowNextRowID) physical plan for
+    /// `SHOW TABLE ... NEXT_ROW_ID` (`pkg/planner/core/planbuilder.go:3740-3744`).
+    // glue: PlanBuilder.buildShow ShowTableNextRowId arm returning non-logical ShowNextRowID
+    pub fn build_show_next_row_id_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        show: &tidb_parser::ast::ShowStmt,
+    ) -> crate::core::common_plans::ShowNextRowID {
+        use crate::core::logical_plan_builder::append_visit_info;
+        use crate::physicalop::new_base_physical_plan;
+        use tidb_base::dbterror::plannererrors::ErrPrivilegeCheckFail;
+
+        let tbl = show
+            .table
+            .as_deref()
+            .expect("SHOW TABLE ... NEXT_ROW_ID must carry a TableName");
+        let table_schema = if tbl.schema.l().is_empty() && !show.db_name.is_empty() {
+            CIStr::new(&show.db_name)
+        } else {
+            CIStr::new(&tbl.schema.o)
+        };
+        let table_name = CIStr::new(&tbl.name.o);
+        let (mut schema, output_names) = build_show_next_row_id();
+        for col in &mut schema.columns {
+            let mut c = (**col).clone();
+            c.unique_id = ctx.vars.alloc_plan_column_id();
+            *col = Arc::new(c);
+        }
+        append_visit_info(
+            &mut self.visit_info,
+            mysql::SelectPriv.0,
+            &table_schema.l,
+            &table_name.l,
+            "",
+            Some(ErrPrivilegeCheckFail.clone()),
+        );
+        crate::core::common_plans::ShowNextRowID {
+            base: new_base_physical_plan(ctx, "", 0),
+            schema,
+            output_names,
+            table_schema,
+            table_name,
+        }
+    }
+
+    /// Builds a logical `SHOW` plan (`pkg/planner/core/planbuilder.go:3664`).
+    // go: PlanBuilder.buildShow L2 (ShowTableNextRowId dispatches via build_show_next_row_id_plan; ShowRegions/ShowDistributions are delegated to Go TiDB)
+    pub fn build_show(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        show: &'ast tidb_parser::ast::ShowStmt,
+    ) -> Result<PlanId, Error> {
+        use crate::core::logical_plan_builder::{append_dynamic_visit_info, append_visit_info};
+        use crate::core::rule::logical_rules::FlagEliminateProjection;
+        use crate::core::show_predicate_extractor::new_show_base_extractor;
+        use crate::logicalop::{LogicalProjection, LogicalShow, LogicalSort, ShowContents};
+        use crate::util::ByItems;
+        use tidb_base::dbterror::plannererrors::{
+            ErrDBaccessDenied, ErrNoDB, ErrSpecificAccessDenied, ErrTableaccessDenied,
+        };
+        use tidb_parser::ast::ShowStmtType as T;
+
+        let tn_w = show.table.as_ref().and_then(|tn| {
+            self.resolve_ctx
+                .as_ref()
+                .and_then(|rc| rc.lock().get_table_name(tn).cloned())
+        });
+        let contents = ShowContents {
+            tp: show.tp,
+            count_warnings_or_errors: show.count_warnings_or_errors,
+            db_name: show.db_name.clone(),
+            table: tn_w,
+            partition: CIStr::default(),
+            column: show.column.as_ref().map(|c| CIStr::new(&c.name.o)),
+            index_name: CIStr::new(&show.index_name.o),
+            resource_group_name: show.resource_group_name.clone(),
+            flag: 0,
+            user: None,
+            roles: Vec::new(),
+            full: show.full,
+            if_not_exists: show.if_not_exists,
+            global_scope: show.global_scope,
+            extended: show.extended,
+            has_limit: show.limit.is_some(),
+            import_job_id: show.import_job_id,
+            distribution_job_id: show.distribution_job_id,
+        };
+        let mut is_view = false;
+        let mut is_sequence = false;
+        // It depends on ShowPredicateExtractor now
+        let mut build_pattern = true;
+        let mut extractor = None;
+
+        match show.tp {
+            T::Databases
+            | T::Variables
+            | T::Tables
+            | T::Columns
+            | T::TableStatus
+            | T::Collation
+            | T::Affinity => {
+                if matches!(show.tp, T::Tables | T::TableStatus) && contents.db_name.is_empty() {
+                    return Err(ErrNoDB.clone());
+                }
+                let mut ext = new_show_base_extractor(show);
+                if ext.extract() {
+                    extractor = Some(Arc::new(ext));
+                    build_pattern = false;
+                }
+            }
+            T::CreateTable
+            | T::CreateSequence
+            | T::PlacementForTable
+            | T::PlacementForPartition => {
+                let tbl = show
+                    .table
+                    .as_ref()
+                    .expect("SHOW CREATE TABLE/SEQUENCE must carry a TableName");
+                if let Some(is) = self.is.as_ref()
+                    && let Ok(table_info) =
+                        is.0.table_by_name(&CIStr::new(&tbl.schema.o), &CIStr::new(&tbl.name.o))
+                {
+                    is_view = table_info.is_view();
+                    is_sequence = table_info.is_sequence();
+                }
+                let user = ctx.vars.user.as_ref();
+                if is_view {
+                    let err = user.map(|u| {
+                        ErrTableaccessDenied.gen_with_stack_by_args(go_args![
+                            "SHOW VIEW",
+                            u.auth_username.clone(),
+                            u.auth_hostname.clone(),
+                            tbl.name.l()
+                        ])
+                    });
+                    append_visit_info(
+                        &mut self.visit_info,
+                        mysql::ShowViewPriv.0,
+                        &tbl.schema.l(),
+                        &tbl.name.l(),
+                        "",
+                        err,
+                    );
+                } else {
+                    let err = user.map(|u| {
+                        ErrTableaccessDenied.gen_with_stack_by_args(go_args![
+                            "SHOW",
+                            u.auth_username.clone(),
+                            u.auth_hostname.clone(),
+                            tbl.name.l()
+                        ])
+                    });
+                    append_visit_info(
+                        &mut self.visit_info,
+                        mysql::AllPrivMask.0,
+                        &tbl.schema.l(),
+                        &tbl.name.l(),
+                        "",
+                        err,
+                    );
+                }
+            }
+            T::Config => {
+                let priv_err = ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["CONFIG"]);
+                append_visit_info(
+                    &mut self.visit_info,
+                    mysql::ConfigPriv.0,
+                    "",
+                    "",
+                    "",
+                    Some(priv_err),
+                );
+            }
+            T::CreateView => {
+                let tbl = show
+                    .table
+                    .as_ref()
+                    .expect("SHOW CREATE VIEW must carry a TableName");
+                let user = ctx.vars.user.as_ref();
+                let err_sel = user.map(|u| {
+                    ErrTableaccessDenied.gen_with_stack_by_args(go_args![
+                        "SELECT",
+                        u.auth_username.clone(),
+                        u.auth_hostname.clone(),
+                        tbl.name.l()
+                    ])
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    mysql::SelectPriv.0,
+                    &tbl.schema.l(),
+                    &tbl.name.l(),
+                    "",
+                    err_sel,
+                );
+                let err_view = user.map(|u| {
+                    ErrTableaccessDenied.gen_with_stack_by_args(go_args![
+                        "SHOW VIEW",
+                        u.auth_username.clone(),
+                        u.auth_hostname.clone(),
+                        tbl.name.l()
+                    ])
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    mysql::ShowViewPriv.0,
+                    &tbl.schema.l(),
+                    &tbl.name.l(),
+                    "",
+                    err_view,
+                );
+            }
+            T::Backups => {
+                let err = ErrSpecificAccessDenied
+                    .gen_with_stack_by_args(go_args!["SUPER or BACKUP_ADMIN"]);
+                append_dynamic_visit_info(
+                    &mut self.visit_info,
+                    vec!["BACKUP_ADMIN".to_owned()],
+                    false,
+                    Some(err),
+                );
+            }
+            T::Restores => {
+                let err = ErrSpecificAccessDenied
+                    .gen_with_stack_by_args(go_args!["SUPER or RESTORE_ADMIN"]);
+                append_dynamic_visit_info(
+                    &mut self.visit_info,
+                    vec!["RESTORE_ADMIN".to_owned()],
+                    false,
+                    Some(err),
+                );
+            }
+            T::Regions | T::Distributions => {
+                // glue: stub (SHOW TABLE ... REGIONS/DISTRIBUTIONS delegated to Go TiDB)
+                return Err(blocked("D09.17", "SHOW TABLE ... REGIONS/DISTRIBUTIONS"));
+            }
+            T::StatsExtended
+            | T::StatsHealthy
+            | T::StatsTopN
+            | T::HistogramsInFlight
+            | T::ColumnStatsUsage => {
+                let err = ctx.vars.user.as_ref().map(|u| {
+                    ErrDBaccessDenied.gen_with_stack_by_args(go_args![
+                        u.auth_username.clone(),
+                        u.auth_hostname.clone(),
+                        mysql::SystemDB
+                    ])
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    mysql::SelectPriv.0,
+                    mysql::SystemDB,
+                    "",
+                    "",
+                    err,
+                );
+                if show.tp == T::StatsHealthy {
+                    let mut ext = new_show_base_extractor(show);
+                    if ext.extract() {
+                        extractor = Some(Arc::new(ext));
+                        build_pattern = false;
+                    }
+                }
+            }
+            T::StatsBuckets | T::StatsHistograms | T::StatsMeta | T::StatsLocked => {
+                let tbl = show
+                    .table
+                    .as_ref()
+                    .expect("SHOW STATS_* must carry mysql.STATS_* TableName");
+                let err = ctx.vars.user.as_ref().map(|u| {
+                    ErrTableaccessDenied.gen_with_stack_by_args(go_args![
+                        "SHOW",
+                        u.auth_username.clone(),
+                        u.auth_hostname.clone(),
+                        tbl.name.l()
+                    ])
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    mysql::SelectPriv.0,
+                    &tbl.schema.l(),
+                    &tbl.name.l(),
+                    "",
+                    err,
+                );
+                if show.tp == T::StatsMeta {
+                    let mut ext = new_show_base_extractor(show);
+                    if ext.extract() {
+                        extractor = Some(Arc::new(ext));
+                        build_pattern = false;
+                    }
+                }
+            }
+            T::ReplicaStatus => {
+                return Err(tidb_base::dbterror::ErrNotSupportedYet
+                    .gen_with_stack_by_args(go_args!["SHOW {REPLICA | SLAVE} STATUS"]));
+            }
+            _ => {}
+        }
+
+        let (mut schema, names) = build_show_schema(show, is_view, is_sequence);
+        for col in &mut schema.columns {
+            let mut c = (**col).clone();
+            c.unique_id = ctx.vars.alloc_plan_column_id();
+            *col = Arc::new(c);
+        }
+        let col0_name = names
+            .first()
+            .map(|f| f.col_name.clone())
+            .unwrap_or_default();
+        let show_cols = schema.columns.clone();
+
+        let mut p_node = LogicalShow::init(ctx, contents, extractor);
+        p_node.sp.set_schema(Some(schema));
+        p_node.sp.set_output_names(names);
+        let p = ctx.arena.alloc(Box::new(p_node));
+
+        let mut np = p;
+        // If we have ShowPredicateExtractor, we do not buildSelection with Pattern
+        if let Some(ref pat) = show.pattern
+            && build_pattern
+        {
+            np = self.build_show_pattern_selection(ctx, np, col0_name, pat)?;
+        }
+        if let Some(ref w) = show.where_ {
+            np = self.build_selection(ctx, np, w, None)?;
+        }
+        if let Some(ref l) = show.limit {
+            np = self.build_limit(ctx, np, l)?;
+        }
+        if np != p {
+            self.opt_flag |= FlagEliminateProjection;
+            let fields_len = show_cols.len();
+            let mut exprs = Vec::with_capacity(fields_len);
+            let mut proj_cols = Vec::with_capacity(fields_len);
+            for col in &show_cols {
+                exprs.push(tidb_expression::Expr::Column((**col).clone()).into_ref());
+                let mut new_col = (**col).clone();
+                new_col.unique_id = ctx.vars.alloc_plan_column_id();
+                proj_cols.push(Arc::new(new_col));
+            }
+            let out_names = ctx.arena.get(np).output_names(&ctx.arena).clone();
+            let mut proj = LogicalProjection::init(exprs, ctx, 0);
+            proj.sp
+                .set_schema(Some(tidb_expression::new_schema(proj_cols)));
+            proj.base.set_children(vec![np]);
+            proj.sp.set_output_names(out_names);
+            np = ctx.arena.alloc(Box::new(proj));
+        }
+        if matches!(show.tp, T::Variables | T::Status) {
+            self.cur_clause = ClauseCode::OrderByClause;
+            let order_by_col = (*ctx.arena.get(np).schema(&ctx.arena).columns[0]).clone();
+            let by_items = vec![ByItems {
+                expr: tidb_expression::Expr::Column(order_by_col).into_ref(),
+                desc: false,
+            }];
+            let mut sort = LogicalSort::init(by_items, ctx, self.get_select_offset());
+            sort.base.set_children(vec![np]);
+            np = ctx.arena.alloc(Box::new(sort));
+        }
+        Ok(np)
+    }
 }
 
 // glue: stub of tryGetCommonHandleCols, blocked-by:D06.4 (tables.TryGetCommonPkColumns; only ADMIN CHECK and the DML statements read it)

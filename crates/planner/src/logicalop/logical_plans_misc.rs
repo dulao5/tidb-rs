@@ -38,14 +38,15 @@ pub fn has_max_one_row<P: LogicalPlan + ?Sized>(p: &P, child_max_one_row: &[bool
         return false;
     }
     match p.kind() {
-        // *LogicalLock, *LogicalApply: not ported yet.
+        // *LogicalLock: not ported yet.
         LogicalKind::Limit
         | LogicalKind::Sort
         | LogicalKind::Selection
+        | LogicalKind::Apply
         | LogicalKind::Projection
         | LogicalKind::Aggregation
         | LogicalKind::Window => child_max_one_row[0],
-        // *LogicalMaxOneRow: true (not ported yet).
+        LogicalKind::MaxOneRow => true,
         LogicalKind::Join => {
             let x = p
                 .as_any()

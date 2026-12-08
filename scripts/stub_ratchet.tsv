@@ -5,9 +5,9 @@ chunk	3
 executor	104
 expr-pushdown	1
 expression	5
-infoschema	16
+infoschema	15
 observe	2
-planner	260
+planner	252
 poc/session	2
 session	23
 sessionctx	2

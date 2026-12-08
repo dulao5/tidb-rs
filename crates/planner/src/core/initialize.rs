@@ -25,11 +25,12 @@ use tidb_base::kv;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalHashAgg, PhysicalHashJoin,
-    PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin,
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
+    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalApply, PhysicalHashAgg,
+    PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
+    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
+    PhysicalMaxOneRow, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
+    PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -43,6 +44,10 @@ const TypeSel: &str = "Selection";
 const TypeProj: &str = "Projection";
 /// `plancodec.TypeSort`.
 const TypeSort: &str = "Sort";
+/// `plancodec.TypeApply`.
+const TypeApply: &str = "Apply";
+/// `plancodec.TypeMaxOneRow`.
+const TypeMaxOneRow: &str = "MaxOneRow";
 /// `plancodec.TypeTopN`.
 const TypeTopN: &str = "TopN";
 /// `plancodec.TypeLimit`.
@@ -178,6 +183,20 @@ impl PhysicalLimit {
     }
 }
 
+impl PhysicalShow {
+    /// Init initializes PhysicalShow.
+    // go: PhysicalShow.Init L1 [M-SELF, M-CTX]
+    pub fn init(mut self, ctx: &PlanCtx<'_>) -> PhysicalShow {
+        self.sp.base = new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeShow, 0);
+        // Just use pseudo stats to avoid panic.
+        self.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
+        self
+    }
+}
+
 impl PhysicalHashJoin {
     /// Init initializes PhysicalHashJoin.
     // go: PhysicalHashJoin.Init L1 [M-SELF, M-CTX]
@@ -192,6 +211,44 @@ impl PhysicalHashJoin {
         self.base_join.sp.base = new_base_physical_plan(ctx, tp, offset);
         self.base_join.sp.base.set_children_req_props(props);
         self.base_join.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalApply {
+    /// Init initializes PhysicalApply.
+    // go: PhysicalApply.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalApply {
+        self.hash_join.base_join.sp.base = new_base_physical_plan(ctx, TypeApply, offset);
+        self.hash_join
+            .base_join
+            .sp
+            .base
+            .set_children_req_props(props);
+        self.hash_join.base_join.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalMaxOneRow {
+    /// Init initializes PhysicalMaxOneRow.
+    // go: PhysicalMaxOneRow.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalMaxOneRow {
+        self.base = new_base_physical_plan(ctx, TypeMaxOneRow, offset);
+        self.base.set_children_req_props(props);
+        self.base.plan.set_stats(stats);
         self
     }
 }

@@ -2,6 +2,8 @@
 //! plan helpers, ported file by file with the VS1 work items.
 
 pub mod access_object;
+#[cfg(test)]
+mod apply_max_one_row_tests;
 pub mod collect_column_stats_usage;
 pub mod common_plans;
 pub mod constraint;
@@ -55,6 +57,7 @@ pub mod rule_aggregation_push_down;
 pub mod rule_aggregation_skew_rewrite;
 pub mod rule_collect_plan_stats;
 pub mod rule_column_pruning;
+pub mod rule_decorrelate;
 pub mod rule_derive_topn_from_window;
 pub mod rule_eliminate_projection;
 pub mod rule_inject_extra_projection;
@@ -65,8 +68,10 @@ pub mod rule_outer_to_inner_join;
 pub mod rule_predicate_push_down;
 pub mod rule_predicate_simplification;
 pub mod rule_result_reorder;
+pub mod rule_semi_join_rewrite;
 pub mod rule_topn_push_down;
 pub mod rule_util;
+pub mod show_predicate_extractor;
 pub mod stats;
 pub mod task;
 pub mod task_base;

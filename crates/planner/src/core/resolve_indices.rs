@@ -770,6 +770,48 @@ impl PhysicalSchemaProducer {
     }
 }
 
+impl crate::core::physical_plans::PhysicalApply {
+    /// ResolveIndices implements Plan interface.
+    ///
+    /// Deduplicates `outer_schema` in deterministic insertion order (`M-MAPORDER`), resolves
+    /// each correlated column against `children[0].schema()`, and re-resolves `equal_conditions`
+    /// and `na_equal_conditions` against `merge_schema(children[0].schema(), children[1].schema())`.
+    // go: PhysicalApply.ResolveIndices L1 [M-CTX, M-EXPR, M-MAPORDER]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.hash_join.resolve_indices(ctx)?;
+        let outer_child_schema = self.hash_join.children()[0].schema().clone_schema();
+        let inner_child_schema = self.hash_join.children()[1].schema().clone_schema();
+
+        let mut seen = std::collections::HashSet::with_capacity(self.outer_schema.len());
+        let mut deduped = Vec::with_capacity(self.outer_schema.len());
+        for col in &self.outer_schema {
+            if seen.insert((col.column.unique_id, col.slot)) {
+                let new_expr = Arc::new(tidb_expression::Expr::Column(col.column.clone()))
+                    .resolve_indices(&outer_child_schema)?;
+                let new_col = resolved_column(&new_expr);
+                deduped.push(Arc::new(tidb_expression::CorrelatedColumn {
+                    column: (*new_col).clone(),
+                    slot: col.slot,
+                }));
+            }
+        }
+        self.outer_schema = deduped;
+
+        // Resolve index for equal conditions again, because apply evaluates equal conditions
+        // against the join result (merged schema of children) instead of single child schemas.
+        let joined_schema =
+            tidb_expression::merge_schema(Some(&outer_child_schema), Some(&inner_child_schema))
+                .expect("both schemas are set");
+        for cond in &mut self.hash_join.equal_conditions {
+            *cond = cond.resolve_indices(&joined_schema)?;
+        }
+        for cond in &mut self.hash_join.na_equal_conditions {
+            *cond = cond.resolve_indices(&joined_schema)?;
+        }
+        Ok(())
+    }
+}
+
 impl BaseSchemaProducer {
     // go: baseSchemaProducer.ResolveIndices L1
     pub fn resolve_indices(&mut self) -> Result<(), Error> {

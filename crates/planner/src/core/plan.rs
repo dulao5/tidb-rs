@@ -101,14 +101,14 @@ pub fn enforce_property(
 }
 
 /// The probe parents are records of the parent's type and outer child
-/// ([`ProbeParent`]); the type switch reads the recorded type (Apply is not ported, so only
-/// the index joins are ever recorded).
+/// ([`ProbeParent`]); the type switch reads the recorded type.
 // go: getEstimatedProbeCntFromProbeParents L1 [M-IFACE]
 pub fn get_estimated_probe_cnt_from_probe_parents(probe_parents: &[ProbeParent]) -> f64 {
     let mut res = 1.0f64;
     for pp in probe_parents {
         match pp.kind {
-            PhysicalKind::IndexHashJoin
+            PhysicalKind::Apply
+            | PhysicalKind::IndexHashJoin
             | PhysicalKind::IndexMergeJoin
             | PhysicalKind::IndexJoin => {
                 let outer_stats = pp
@@ -132,7 +132,8 @@ pub fn get_actual_probe_cnt_from_probe_parents(
     let mut res = 1i64;
     for pp in pps {
         match pp.kind {
-            PhysicalKind::IndexHashJoin
+            PhysicalKind::Apply
+            | PhysicalKind::IndexHashJoin
             | PhysicalKind::IndexMergeJoin
             | PhysicalKind::IndexJoin => {
                 let outer_child_id = i64::from(pp.outer_child_id);
