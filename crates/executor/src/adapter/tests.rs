@@ -920,8 +920,8 @@ async fn plan_digest_is_computed_before_execution() {
 
 /// `GetTextToLog(false)` and the lazy text of `GetOriginalSQL` with `tidb_redact_log = ON`
 /// are the statement context's normalized SQL (`StmtCtx.SQLDigest`); `GetTextToLog(true)`
-/// needs `parser.NormalizeKeepHint` (the slow log's), a boundary. OFF and MARKER redact the
-/// original text.
+/// uses `parser.NormalizeKeepHint` (preserving optimizer hints for the slow log). OFF and
+/// MARKER redact the original text.
 #[test]
 fn text_to_log_with_redact_on_is_the_normalized_sql() {
     let counters = Arc::new(Counters::default());
@@ -936,20 +936,22 @@ fn text_to_log_with_redact_on_is_the_normalized_sql() {
 
     s.vars.enable_redact_log = tidb_base::errors::RedactLogDisable.to_owned();
     assert_eq!(
-        stmt.get_text_to_log(&s, false).unwrap(),
+        stmt.get_text_to_log(&s, false),
         "SELECT /*+ use_index(t, a) */ a, 'x' FROM t WHERE b IN (1, 2, 3);"
     );
     s.vars.enable_redact_log = tidb_base::errors::RedactLogMarker.to_owned();
     assert_eq!(
-        stmt.get_text_to_log(&s, false).unwrap(),
+        stmt.get_text_to_log(&s, false),
         "‹SELECT /*+ use_index(t, a) */ a, 'x' FROM t WHERE b IN (1, 2, 3);›"
     );
 
     s.vars.enable_redact_log = tidb_base::errors::RedactLogEnable.to_owned();
     let normalized = "select `a` , ? from `t` where `b` in ( ... )";
-    assert_eq!(stmt.get_text_to_log(&s, false).unwrap(), normalized);
+    assert_eq!(stmt.get_text_to_log(&s, false), normalized);
     assert_eq!(stmt.get_original_sql(&s).unwrap(), normalized);
     assert_eq!(s.vars.stmt_ctx().sql_digest().0, normalized);
-    let err = stmt.get_text_to_log(&s, true).unwrap_err();
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D02.2"), "{err}");
+    assert_eq!(
+        stmt.get_text_to_log(&s, true),
+        "select /*+ use_index(t, a) */ `a` , ? from `t` where `b` in ( ... )"
+    );
 }

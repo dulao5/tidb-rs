@@ -1,8 +1,8 @@
 //! go-file: pkg/parser/digester.go
 //!
-//! SQL normalization for log redaction (`Normalize`) and the SQL / plan digests (`Digest`,
-//! `NormalizeDigest`, `DigestNormalized`). The pooled `sqlDigester` is not kept: its buffer
-//! and hasher are locals of each call.
+//! SQL normalization for log redaction (`Normalize`, `NormalizeKeepHint`) and the SQL / plan
+//! digests (`Digest`, `NormalizeDigest`, `DigestNormalized`). The pooled `sqlDigester` is not
+//! kept: its buffer and hasher are locals of each call.
 
 use sha2::{Digest as _, Sha256};
 
@@ -95,8 +95,23 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
             Err(_) => crate::go_utf8_replace_per_byte(sql),
         };
     }
+    normalize_bytes_inner(sql, redact, false, tt)
+}
+
+/// Normalize raw SQL bytes while keeping optimizer hints (`/*+ ... */`,
+/// `FORCE/USE/IGNORE INDEX(...)`, `STRAIGHT_JOIN`), matching Go `parser.NormalizeKeepHint(sql)`
+/// on arbitrary non-UTF-8 wire bytes.
+// go: NormalizeKeepHint L2 (no digester pool: doNormalize is inlined; raw-byte entry point)
+pub fn normalize_keep_hint_bytes(sql: &[u8], tt: &TokenTable) -> String {
+    normalize_bytes_inner(sql, "ON", true, tt)
+}
+
+// go-part: Normalize (Go sqlDigester.normalize, shared by Normalize / NormalizeKeepHint / NormalizeDigest)
+fn normalize_bytes_inner(sql: &[u8], redact: &str, keep_hint: bool, tt: &TokenTable) -> String {
     let ids = tt.ids();
-    let raw = Lexer::new_digester(tt, sql).tokenize_raw_lossy();
+    let mut lexer = Lexer::new_digester(tt, sql);
+    lexer.set_keep_hint(keep_hint);
+    let raw = lexer.tokenize_raw_lossy();
     let mut tokens: Vec<NormTok> = Vec::with_capacity(raw.len());
 
     let mut idx = 0;
@@ -129,32 +144,35 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
 
         let mut curr = NormTok { kind, lit };
 
-        // Strip optimizer hints: /*+ ... */, force/use/ignore index(...), straight_join -> join.
-        if curr.kind == TokKind::HintComment {
-            idx += 1;
-            continue;
-        }
-        if curr.lit == "index"
-            && let Some(prev) = tokens.last()
-            && matches!(prev.lit.as_str(), "force" | "use" | "ignore")
-        {
-            let mut j = idx + 1;
-            let mut found = false;
-            while j < raw.len() {
-                if &sql[raw[j].start..raw[j].end] == b")" {
-                    found = true;
-                    break;
-                }
-                j += 1;
-            }
-            if found {
-                tokens.pop();
-                idx = j + 1;
+        // Strip optimizer hints only when !keep_hint (digester.go:235):
+        // /*+ ... */, force/use/ignore index(...), straight_join -> join.
+        if !keep_hint {
+            if curr.kind == TokKind::HintComment {
+                idx += 1;
                 continue;
             }
-        }
-        if curr.lit == "straight_join" {
-            curr.lit = "join".to_owned();
+            if curr.lit == "index"
+                && let Some(prev) = tokens.last()
+                && matches!(prev.lit.as_str(), "force" | "use" | "ignore")
+            {
+                let mut j = idx + 1;
+                let mut found = false;
+                while j < raw.len() {
+                    if &sql[raw[j].start..raw[j].end] == b")" {
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if found {
+                    tokens.pop();
+                    idx = j + 1;
+                    continue;
+                }
+            }
+            if curr.lit == "straight_join" {
+                curr.lit = "join".to_owned();
+            }
         }
 
         reduce_lit(&mut tokens, &mut curr, redact);

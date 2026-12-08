@@ -1116,6 +1116,64 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
     );
 }
 
+/// With `tidb_redact_log = ON`, the slow log writes `parser.NormalizeKeepHint` (`GetTextToLog(true)`):
+/// literals are redacted to `?`/`...`, normal `/* ... */` comments are stripped, optimizer hints
+/// (`/*+ ... */`, `FORCE/USE/IGNORE INDEX(...)`, `STRAIGHT_JOIN`) are preserved, and `Query` is
+/// no longer listed in `# Blocked_fields:`.
+#[test]
+fn slow_log_with_redact_on_writes_normalize_keep_hint_query() {
+    struct GlobalRedactLogValue(&'static str);
+    impl GlobalVarAccessor for GlobalRedactLogValue {
+        fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+            if name == "tidb_redact_log" {
+                return Ok(self.0.to_owned());
+            }
+            Defaults.get_global_sys_var(name)
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let _serial = serial();
+    let mut s = literal_select_session_with_globals(Box::new(GlobalRedactLogValue(
+        tidb_base::errors::RedactLogEnable,
+    )));
+
+    // Put the `/*+ keep_me_hint */` comment after the SELECT list so the parser treats it as a
+    // plain comment (avoiding the optimizer-hint AST boundary) while `NormalizeKeepHint` keeps
+    // every `/*+ ... */` comment under the lexer's `keepHint` mode.
+    let sql = "SELECT /* normal comment */ 'secret_val', 987654321 /*+ keep_me_hint */";
+    let text = with_slow_log_threshold_zero(|| {
+        assert_eq!(run(&mut s, sql), 1);
+    });
+    let records = slow_log_records_with(&text, "keep_me_hint");
+    assert_eq!(records.len(), 1, "{text}");
+    let rec = &records[0];
+    assert!(
+        !rec.contains("secret_val") && !rec.contains("987654321"),
+        "literals must be redacted:\n{rec}"
+    );
+    assert!(
+        !rec.contains("normal comment"),
+        "normal comments must be stripped:\n{rec}"
+    );
+    assert!(
+        rec.contains("# Blocked_fields: use\n"),
+        "Query must not be in Blocked_fields:\n{rec}"
+    );
+    assert!(
+        rec.ends_with("\nselect ... /*+ keep_me_hint */;\n"),
+        "unexpected Query line:\n{rec}"
+    );
+}
+
 /// Masks `# Mem_max: <n>` / `# Disk_max: <n>` to `<bytes>` after asserting `<n>` is a positive
 /// integer, returning `(masked_record, mem_max_opt, disk_max_opt)` so tests can pin the whole
 /// record while keeping Rust tracker byte counts flexible (D14.2 spec §5.7).

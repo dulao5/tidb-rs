@@ -254,9 +254,7 @@ fn execute_sql_panic_fields<'a>(
     sctx: &'a dyn SessionContext,
 ) -> (u64, &'a str, String, String) {
     let vars = sctx.get_session_vars();
-    let sql = stmt
-        .get_text_to_log(sctx, false)
-        .unwrap_or_else(|_| stmt.origin_text().to_owned());
+    let sql = stmt.get_text_to_log(sctx, false);
     let stack =
         tidb_base::errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture());
     (vars.connection_id, vars.session_alias.as_str(), sql, stack)
@@ -1129,27 +1127,16 @@ impl ExecStmt {
     }
 
     /// GetTextToLog return the query text to log.
-    ///
-    /// With `tidb_redact_log = ON` and `keep_hint` Go logs `parser.NormalizeKeepHint`, which
-    /// is not ported (the slow log is its only caller, D14.2; no caller on the new stack
-    /// passes `true`): that branch is a boundary.
-    // go: ExecStmt.GetTextToLog L2 (NormalizeKeepHint is a boundary stub, blocked-by:D02.2)
-    pub fn get_text_to_log(
-        &self,
-        sctx: &dyn SessionContext,
-        keep_hint: bool,
-    ) -> Result<String, Error> {
+    // go: ExecStmt.GetTextToLog L1
+    pub fn get_text_to_log(&self, sctx: &dyn SessionContext, keep_hint: bool) -> String {
         let sess_vars = sctx.get_session_vars();
         let rmode = sess_vars.enable_redact_log.as_str();
-        let sql = if rmode == tidb_base::errors::RedactLogEnable {
+        if rmode == tidb_base::errors::RedactLogEnable {
             if keep_hint {
-                // glue: blocked-by:D02.2 (parser.NormalizeKeepHint: the lexer's keepHint mode is not ported; only the slow log asks for it)
-                return Err(blocked(
-                    "D02.2",
-                    "parser.NormalizeKeepHint (the slow log text of tidb_redact_log=ON)",
-                ));
+                tidb_parser::normalize_keep_hint(&sess_vars.stmt_ctx().original_sql)
+            } else {
+                sess_vars.stmt_ctx().sql_digest().0.to_owned()
             }
-            sess_vars.stmt_ctx().sql_digest().0.to_owned()
         } else {
             // SensitiveStmtNode: none reaches the new stack (VS1 router: SELECT only).
             let mut sql = sess_vars.stmt_ctx().original_sql.clone();
@@ -1157,8 +1144,7 @@ impl ExecStmt {
                 &sess_vars.state.plan_cache_params.lock().string(),
             ));
             tidb_base::redact::string(rmode, &sql)
-        };
-        Ok(sql)
+        }
     }
 
     /// getLazyText is equivalent to `a.GetTextToLog(false)`. Note that the s.Params is a

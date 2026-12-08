@@ -216,7 +216,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 ### 4.3 仍是边界的
 
-- `GetTextToLog(keepHint=true)`：要 `parser.NormalizeKeepHint`，它需要 lexer 的 `keepHint` 模式（把所有 `/*+ */` 当作 hint 保留），没有移植；只有 slow log（`adapter_slow_log.go:247`）这样调用，新栈没有调用方。桩改为 `blocked-by:D02.2`（`NormalizeKeepHint` 属于 parser 运行时）。
+- `GetTextToLog(keepHint=true)`：已移植（`tidb_parser::normalize_keep_hint` 与词法器 `keepHint` 模式；不再是边界）。
 - `txnManager.OnStmtStart` 的事件名 `parser.Normalize(node.OriginalText(), ...)`：`Normalize` 已有，缺的是 Rust AST 节点上的 `OriginalText`（D02.2），事件名仍是语句种类（只进事务事件列表）。
 - `session.ExecuteStmt` 中按 SQL digest 打开优化器 debug trace 的 plan replayer 检查（`session.go:2052-2065`）与 Top SQL 注册：会话没有 plan replayer 句柄（未移植），Top SQL 是本块后续部分；debug trace 本身在规划器是 `blocked-by:D02.2`。
 - `setOptionForTopSQL` 中的 `sc.KvExecCounter`（`select.go:1313-1315`，`kv.RPCInterceptor`）：Top SQL 的 KV 执行计数器尚未移植，继续留空。
@@ -229,7 +229,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 ### 4.5 测试
 
-- `tidb-executor` `adapter::tests::text_to_log_with_redact_on_is_the_normalized_sql`：OFF / MARKER / ON 三种模式下整串比较日志文本；ON 时 `GetOriginalSQL` 与之相同；`keepHint=true` 停在 `D02.2`。
+- `tidb-executor` `adapter::tests::text_to_log_with_redact_on_is_the_normalized_sql`：OFF / MARKER / ON 三种模式下整串比较日志文本；ON 时 `GetOriginalSQL` 与 `GetTextToLog(false)` 等于 `StmtCtx.SQLDigest`，`GetTextToLog(true)` 等于 `parser.NormalizeKeepHint`（保留优化器 hint）。
 - `adapter::tests::plan_replayer_capture_stops_only_with_a_matching_task`：不匹配的任务（别的 SQL digest、同 SQL digest 不同 plan digest）语句照常执行；匹配（`*` 或本语句的 plan digest）时在构建执行器之前停在 dump 任务的边界（`X`），point get 快速路径在读 start ts 之前停下；连续采集对已采过的 key 不再发送。
 - `tidb-sessionctx` `resource_group_tagger_carries_the_digests`：没有文本、没有 plan digest 时两者都不设；有时 tag 的编码整串等于手工编码的 `tipb.ResourceGroupTag`。
 - `tidb-session` `statement_sql_digest_reaches_the_process_info_and_execute`：`SELECT 1` 的 process info digest 等于 Go v8.5.8 服务器给出的 digest；PREPARE 存下的归一化文本和 digest 整值比较；EXECUTE 取预处理语句里存的值（`InitSQLDigest`），不重新归一化。
@@ -348,9 +348,9 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 55 | `Session_connect_attrs` | 511-521；JSON | 有（`ConnectionInfo.attributes`）；JSON 编码本块做 |
 | 56 | `Prev_stmt` | 522-524，只在 `COMMIT` 且有 `PrevStmt` 时 | 有（SL-3：`updatePrevStmt`、`SessionVars.prev_stmt`；设计时是桩） |
 | 57 | `use <db>;` | 526-529 | 边界 D12.12：`USE` 不在新栈上执行，`current_db_changed` 没有地方置位 |
-| 58 | SQL 文本 | 531-534；`FormatSQL(GetTextToLog(true))` | 有（`format_sql`、`get_text_to_log`）；`tidb_redact_log=ON` 时边界 D02.2（`NormalizeKeepHint`，§4.3） |
+| 58 | SQL 文本 | 531-534；`FormatSQL(GetTextToLog(true))` | 有（`format_sql`、`get_text_to_log`、`parser.NormalizeKeepHint`，`tidb_redact_log=ON` 下保留优化器 hint 并脱敏字面量） |
 
-合计 58 项：有 36，无关 5，本块要做 5（`Time`、`Write_sql_response_total`、`Plan`、`Binary_plan`、`Prev_stmt`），边界 12（D05.3 一项、D15.1 两项、D07.2 三项、N10 三项、Top SQL 两项、D12.12 一项）；另有 `tidb_redact_log=ON` 时的 SQL 文本（D02.2）。
+合计 58 项：有 36，无关 5，本块要做 5（`Time`、`Write_sql_response_total`、`Plan`、`Binary_plan`、`Prev_stmt`），边界 12（D05.3 一项、D15.1 两项、D07.2 三项、N10 三项、Top SQL 两项、D12.12 一项）。
 
 已有的周边代码：`CollectWarningsForSlowLog`、规则的匹配辅助函数（`crates/sessionctx/src/variable/slow_log.rs`）、规则的解析与 `tidb_slow_log_rules` 的读写（`slow_log_rules.rs`、`session_hooks_state.rs:715-760`）、上面各变量的钩子（`session_hooks_ext.rs:180-215` 等）、限流的参数（`hook_state.rs` 的 `GlobalSlowLogRateLimit` / `Burst`，没有限流器本身）、`FormatSQL`（`adapter.rs:1494`）。调用处：`recordSet.OnFetchReturned` 是空桩（`adapter.rs:204-209`），`finish_execute_stmt` 中只有注释（`adapter.rs:978-979`）。
 
@@ -430,7 +430,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **游标语句**：Go v8.5.8 的预读游标（`executeWithCursor`，`conn_stmt.go:459`）返回 `lazy = false`，由外层 `defer if !lazy { rs.Close() }`（`conn_stmt.go:333-337`）在 `COM_STMT_EXECUTE` 结束时关闭结果集，写出**一条** `Has_more_results: false` 的 slow log 记录并记入一条 `statements_summary`（同时结束自动提交事务）；此外，`tidbCursorResultSet`（`cursor.go:59-63`）内嵌的是 `resultset.ResultSet` 接口（不含 `OnFetchReturned`），导致 `conn_stmt.go:454` 和 `conn.go:2559` 的 `crs.(resultset.FetchNotifier)` / `rs.(resultset.FetchNotifier)` 类型断言始终为 `false`，Go 在 `EXECUTE`、`COM_STMT_FETCH`、`COM_STMT_RESET`、`COM_STMT_CLOSE` 均**不写** `Has_more_results: true` 记录，也不在 fetch/reset/close 时新增记录（已在 Go v8.5.8 实测确认，上游陷阱见 #898；惰性游标路径是 D12.12 边界，Go 上自动提交惰性游标走 `TryDetach` + `staticRecordSet` 且跳过 `rs.Close()`，写 0 条记录）。新栈与 Go v8.5.8 预读游标保持一致：`COM_STMT_EXECUTE` 关闭结果集并写出 1 条 `Has_more_results: false` 记录（同时把列头 flush 耗时传入 `StmtExecDetails.Write_sql_response_total`）和 1 条 statements summary，`TidbCursorResultSet::on_fetch_returned` 为空操作，`FETCH` / `RESET` / `CLOSE` 不再新增记录（`tidb-server` 集成测试 `cursor_slow_log` 钉住整条链路，#883）。`recordSet.OnFetchReturned`（`adapter.go:235`）本身仍保留移植并由 `cursor_fetch_writes_a_record_with_more_results` 单测覆盖。
 - **`COM_STMT_EXECUTE` 入口清零 `DurationParse`（宪章第九条第 3 款，#899）**：Go 只在 `FinishExecuteStmt` 清零 `SessionVars.DurationParse`（`adapter.go:1618-1619`）；若前一条语句在进入 `FinishExecuteStmt` 之前失败（例如编译错误），Go 会遗留该语句的 `DurationParse`，导致随后不经过解析的 `COM_STMT_EXECUTE` 上报那份过期的 `Parse_time`。tidb-rs 在 `Session::execute_prepared_stmt_with_args` 入口及原型分派结束后将 `duration_parse` 清零，使 `COM_STMT_EXECUTE` 的 `Parse_time` 始终为 `0`（既防止原型执行的语句泄漏解析耗时，也避免了上述 Go 过期值泄漏）。
 - **缓存复用的 `PointGetExecutor::init` 照抄 Go 行为（技术债，`go-bug-kept`，#907）**：Go v8.5.8 的 `PointGetExecutor.Init`（`pkg/executor/point_get.go:207-231`）在复用预处理计划缓存中的点查执行器时只重建 `BaseExecutor` 和索引使用统计，**未**重置 `e.stats` 也未重新设置 `kv.CollectRuntimeStats`。由于首次执行结束时 `Close()` 已把快照上的 `CollectRuntimeStats` 清为 `nil`，后续所有复用执行都不再采集新快照的 `ProcessTime`，而是在 `Close()` 里重复合并首次执行留下的过期 `e.stats`（首次未开启运行时统计时永远为 0）；已在 Go v8.5.8 实测复现（连续 4 次 `COM_STMT_EXECUTE` 全部记录逐字相同的过期 `Tikv_cpu_time`，见 #907）。该问题仅影响诊断字段，不属于宪章第一条第 2 款或第九条第 3 款的例外范围，tidb-rs 照抄 Go 行为（不重置 `self.stats`、不重新挂接 `CollectRuntimeStats`，由 `crates/executor/src/point_get/tests.rs::close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled` 第 3–4 步钉住）；后续是否修复待负责人裁决。另注：`SnapshotRuntimeStats` 当前仅采集 `Get` / `BatchGet` 的 `TimeDetail`（用于 `Tikv_cpu_time` / `AVG_TIKV_CPU_TIME`），RPC 计数（`get_cmd_rpc_count_*` 返回 0）、backoff 与 resolve-lock 仍归 `EXPLAIN ANALYZE` EA3（D12.12 §4.3、R60）与 D07.2 §6.3 第 4 条跟踪，因此 `EXPLAIN ANALYZE` 的 `rpc_num` 在 EA3 之前保持缺省。
-- **`tidb_redact_log=ON`**：Go 写 `parser.NormalizeKeepHint` 的语句文本（`GetTextToLog(true)`），该函数未移植（`blocked-by:D02.2`，词法器的 keepHint 模式）；新栈不写语句文本，记录正文只剩 `;`，并在 `Blocked_fields` 中列出 `Query`。
+- **`tidb_redact_log=ON`**：`parser.NormalizeKeepHint` 与词法器 `keepHint` 模式已移植并接入 `GetTextToLog(true)`（`explain` 领域 `normalize_keep_hint` govec 向量逐字节对齐 Go v8.5.8）；slow log 写出保留优化器 hint（`/*+ ... */`、`FORCE/USE/IGNORE INDEX(...)`、`STRAIGHT_JOIN`）且字面量脱敏为 `?`/`...` 的语句文本，`Query` 不再列入 `Blocked_fields`。
 - **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
 - **指标**：慢查询相关的 cop 直方图没有在 tidb-metrics 注册，SL-1 不写；`tidb_server_slow_query_process_duration_seconds` 由原型对两个栈都记录。
 - **不稳定的字段（#887 Go-vs-Go 实测已确认）**：两台 Go v8.5.8 服务器在同一集群上跑完 `ab`（`sysbench` 及 `tools/ab/workloads/*.sql`）、`tpcc` 和 TPC-H SF1 后，确认以下项在两次 Go 运行之间就会变化，已移入"不比较"（或去掉 / 放宽容差）：slow log 的 `Request_count`、`Num_cop_tasks`、`Total_keys`、`Process_keys`（TPC-H Q8/Q10/Q21 的 region 切分与 `TopN` + `IndexJoin` 提前结束，如 Q21 `Num_cop_tasks` 327 vs 333、`Process_keys` 8226144 vs 8226141）与 `Stats`（统计信息异步加载 / 淘汰状态，如 `sbtest1:pseudo` 与带版本号）；statements summary 对应的 `SUM_COP_TASK_NUM`、`MAX_TOTAL_KEYS`、`MAX_PROCESSED_KEYS`；解码后的 `Plan` / `Binary_plan` 去掉 `actRows` 列（TPC-H Q21 `TableReader_74(Probe)` 358863 vs 358855），`Binary_plan` 的 `estCost` 与 `estRows` 一样按 `1e-4` 相对容差比较（TPC-C `orders` `Projection_7` 1187.73 vs 1187.74，相对差 `8.4e-6`）。

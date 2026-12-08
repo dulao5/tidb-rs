@@ -408,6 +408,7 @@ pub struct Lexer<'a> {
     s: &'a [u8],
     p: usize,
     in_bang: bool,
+    keep_hint: bool,
     pub window_funcs: bool,
     sql_mode: SQLMode,
     client_enc: Encoding,
@@ -426,6 +427,7 @@ impl<'a> Lexer<'a> {
             s,
             p: 0,
             in_bang: false,
+            keep_hint: false,
             window_funcs: opts.window_functions,
             sql_mode: opts.sql_mode,
             client_enc: crate::resolve_parse_encoding(opts.charset_client),
@@ -444,6 +446,7 @@ impl<'a> Lexer<'a> {
             s,
             p: 0,
             in_bang: false,
+            keep_hint: false,
             window_funcs: true,
             sql_mode: SQLMode(0),
             client_enc: Encoding::UTF8,
@@ -454,6 +457,12 @@ impl<'a> Lexer<'a> {
             warnings: Vec::new(),
             upper: String::new(),
         }
+    }
+
+    /// setKeepHint sets the `keepHint` flag when normalizing (`NormalizeKeepHint`).
+    // go: pkg/parser/lexer.go Scanner.setKeepHint L1
+    pub(crate) fn set_keep_hint(&mut self, val: bool) {
+        self.keep_hint = val;
     }
 
     fn peek(&self) -> u8 {
@@ -511,8 +520,21 @@ impl<'a> Lexer<'a> {
 
     /// Tokenize without multi-token fusion and stop cleanly on any lex error, returning all
     /// tokens scanned before the error (for `digester::normalize_bytes`, matching Go `sqlDigester`).
+    ///
+    /// On an unterminated block comment, Go's `startWithSlash` returns `(tok=0, pos=start, lit="")`
+    /// rather than `invalid`, so `sqlDigester.normalize` appends one empty token before stopping
+    /// at EOF; push a zero-length sentinel token so the output matches Go byte for byte.
     pub(crate) fn tokenize_raw_lossy(mut self) -> Vec<Tok> {
-        let _ = self.tokenize_inner();
+        if let Err(e) = self.tokenize_inner()
+            && e.is_unterminated_comment
+        {
+            self.out.push(Tok {
+                id: u32::MAX,
+                start: e.start,
+                end: e.start,
+                val_idx: u32::MAX,
+            });
+        }
         self.out
     }
 
@@ -688,10 +710,14 @@ impl<'a> Lexer<'a> {
     /// `lastKeyword2` and `lastKeyword3` are the keyword ids of the last three tokens
     /// returned (`0` for a token that is not a keyword); here they are the last three tokens
     /// pushed, whose ids are keyword ids exactly when Go records them (`isTokenIdentifier`).
-    /// Go's `keepHint` is only set by the digester (`Normalize` with `KeepHint`), whose
-    /// lexer warnings are never read, so it is not kept here.
+    /// When `keep_hint` is set (only by the digester for `NormalizeKeepHint`, where Go calls
+    /// `scan()` directly and `lastKeyword*` stay `0`), every `/*+ ... */` comment is emitted
+    /// as `hint_comment` without checking `lastKeyword2 == for_kwd` or emitting warnings.
     // go-part: pkg/parser/lexer.go startWithSlash (the '/*+' optimizer hint case) L1
     fn optimizer_hint_at(&mut self, start: usize) -> bool {
+        if self.keep_hint {
+            return true;
+        }
         let n = self.out.len();
         let last_keyword = |k: usize| n.checked_sub(k).map(|i| self.out[i].id);
         if last_keyword(1).is_some_and(|id| self.tt.hinted.contains(&id)) {
