@@ -636,6 +636,30 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
             table_id,
         )
     }
+
+    // glue: delegates to DomainAccessor::has_any_enabled_sql_binding
+    fn has_any_enabled_sql_binding(&self) -> bool {
+        tidb_sessionctx::context::DomainAccessor::has_any_enabled_sql_binding(self.inner.as_ref())
+    }
+
+    // glue: delegates to DomainAccessor::has_enabled_sql_binding
+    fn has_enabled_sql_binding(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+        current_db: &str,
+        stmt_tables: &[(String, String)],
+        enable_fuzzy_binding: bool,
+    ) -> bool {
+        tidb_sessionctx::context::DomainAccessor::has_enabled_sql_binding(
+            self.inner.as_ref(),
+            exact_digest,
+            fuzzy_digest,
+            current_db,
+            stmt_tables,
+            enable_fuzzy_binding,
+        )
+    }
 }
 
 /// [`DomainAccessor`] wrapper pinned to an immutable cached historical [`InfoSchemaV2`]
@@ -699,6 +723,30 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         tidb_sessionctx::context::DomainAccessor::incompatible_table_error_by_id(
             self.inner.as_ref(),
             table_id,
+        )
+    }
+
+    // glue: delegates to DomainAccessor::has_any_enabled_sql_binding
+    fn has_any_enabled_sql_binding(&self) -> bool {
+        tidb_sessionctx::context::DomainAccessor::has_any_enabled_sql_binding(self.inner.as_ref())
+    }
+
+    // glue: delegates to DomainAccessor::has_enabled_sql_binding
+    fn has_enabled_sql_binding(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+        current_db: &str,
+        stmt_tables: &[(String, String)],
+        enable_fuzzy_binding: bool,
+    ) -> bool {
+        tidb_sessionctx::context::DomainAccessor::has_enabled_sql_binding(
+            self.inner.as_ref(),
+            exact_digest,
+            fuzzy_digest,
+            current_db,
+            stmt_tables,
+            enable_fuzzy_binding,
         )
     }
 }

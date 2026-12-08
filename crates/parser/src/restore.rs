@@ -3,9 +3,110 @@
 //! names). Used to verify the hand-ported actions against the `Restore()` texts expected by
 //! parser_test.go. A node built by a still-unported action makes restore fail with `Err`.
 #![allow(missing_docs)]
+use std::cell::RefCell;
+
 use crate::ast::*;
 
 pub type R = Result<(), String>;
+
+/// Scoped restore options used by [`Stmt::restore_with_default_db`] and
+/// [`Stmt::restore_without_db`], mirroring Go's `util/parser.RestoreWithDefaultDB` /
+/// `RestoreWithoutDB` (`defaultRestoreFlag`: `RestoreStringSingleQuotes |
+/// RestoreSpacesAroundBinaryOperation | RestoreStringWithoutCharset | RestoreNameBackQuotes`,
+/// plus `DefaultDB` / `RestoreWithoutSchemaName` and CTE name scoping).
+struct BindRestoreState {
+    default_db: String,
+    without_schema_name: bool,
+    cte_names: Vec<String>,
+}
+
+thread_local! {
+    static BIND_RESTORE: RefCell<Option<BindRestoreState>> = const { RefCell::new(None) };
+}
+
+struct BindRestoreGuard(Option<BindRestoreState>);
+
+impl BindRestoreGuard {
+    fn enter(default_db: &str, without_schema_name: bool) -> Self {
+        let prev = BIND_RESTORE.with(|cell| {
+            cell.borrow_mut().replace(BindRestoreState {
+                default_db: default_db.to_owned(),
+                without_schema_name,
+                cte_names: Vec::new(),
+            })
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for BindRestoreGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        BIND_RESTORE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+struct CteScopeGuard(Option<usize>);
+
+impl CteScopeGuard {
+    fn save() -> Self {
+        let len = BIND_RESTORE.with(|cell| cell.borrow().as_ref().map(|s| s.cte_names.len()));
+        Self(len)
+    }
+}
+
+impl Drop for CteScopeGuard {
+    fn drop(&mut self) {
+        if let Some(len) = self.0 {
+            BIND_RESTORE.with(|cell| {
+                if let Some(s) = cell.borrow_mut().as_mut() {
+                    s.cte_names.truncate(len);
+                }
+            });
+        }
+    }
+}
+
+fn in_binding_restore_mode() -> bool {
+    BIND_RESTORE.with(|cell| cell.borrow().is_some())
+}
+
+fn binding_without_schema_name() -> bool {
+    BIND_RESTORE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|s| s.without_schema_name)
+    })
+}
+
+fn binding_is_cte_name(lower_name: &str) -> bool {
+    BIND_RESTORE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|s| s.cte_names.iter().any(|c| c == lower_name))
+    })
+}
+
+fn binding_push_cte_name(lower_name: String) {
+    BIND_RESTORE.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            s.cte_names.push(lower_name);
+        }
+    });
+}
+
+fn binding_default_db_for_table(lower_table_name: &str) -> Option<String> {
+    BIND_RESTORE.with(|cell| {
+        let borrow = cell.borrow();
+        let s = borrow.as_ref()?;
+        if s.default_db.is_empty() || s.cte_names.iter().any(|c| c == lower_table_name) {
+            return None;
+        }
+        Some(s.default_db.clone())
+    })
+}
 
 /// `ctx.WriteName`.
 fn name(out: &mut String, s: &str) {
@@ -295,7 +396,7 @@ impl Expr {
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         match self {
             Expr::Column(c) => c.restore_ctx(out, raw),
-            Expr::Value(v) => v.restore_with_ctx(out, false, raw),
+            Expr::Value(v) => v.restore_with_ctx(out, in_binding_restore_mode(), raw),
             Expr::ParamMarker(_) => {
                 out.push('?');
                 Ok(())
@@ -303,11 +404,12 @@ impl Expr {
             Expr::Binary(b) => {
                 b.l.restore_ctx(out, raw)?;
                 let (lit, kw) = b.op.literal();
-                if kw {
+                let space = kw || in_binding_restore_mode();
+                if space {
                     out.push(' ');
                 }
                 out.push_str(lit);
-                if kw {
+                if space {
                     out.push(' ');
                 }
                 b.r.restore_ctx(out, raw)
@@ -722,7 +824,10 @@ impl ColumnName {
     }
 
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
-        if !self.schema.o.is_empty() {
+        if !self.schema.o.is_empty()
+            && !binding_without_schema_name()
+            && !binding_is_cte_name(&self.table.l())
+        {
             name_ctx(out, &self.schema.o, raw);
             out.push('.');
         }
@@ -736,6 +841,27 @@ impl ColumnName {
 }
 
 impl Stmt {
+    /// `util/parser.RestoreWithDefaultDB`: restores this statement with `default_db`
+    /// qualifying unqualified non-CTE table names, without string charset prefixes, with
+    /// spaces around binary operators, and skipping unported optimizer hints (which
+    /// `NormalizeDigestForBinding` strips).
+    pub fn restore_with_default_db(&self, default_db: &str) -> Result<String, String> {
+        let _guard = BindRestoreGuard::enter(default_db, false);
+        let mut out = String::new();
+        self.restore(&mut out)?;
+        Ok(out)
+    }
+
+    /// `util/parser.RestoreWithoutDB`: restores this statement without schema names on
+    /// table/column references, without string charset prefixes, with spaces around binary
+    /// operators, and skipping unported optimizer hints.
+    pub fn restore_without_db(&self) -> Result<String, String> {
+        let _guard = BindRestoreGuard::enter("", true);
+        let mut out = String::new();
+        self.restore(&mut out)?;
+        Ok(out)
+    }
+
     pub fn restore(&self, out: &mut String) -> R {
         match self {
             Stmt::Select(s) => s.restore(out),
@@ -1202,6 +1328,7 @@ fn unported_if<T>(o: &Option<T>, what: &str) -> R {
 
 impl SelectStmt {
     pub fn restore(&self, out: &mut String) -> R {
+        let _cte_scope = CteScopeGuard::save();
         if self.with_before_braces {
             self.with
                 .as_ref()
@@ -1266,7 +1393,8 @@ impl SelectStmt {
         out.push_str("SELECT ");
         let o = &self.select_stmt_opts;
         // SelectStmtBasic moves the hints from the options into SelectStmt.TableHints.
-        if !o.table_hints.is_empty() || !self.table_hints.is_empty() {
+        if (!o.table_hints.is_empty() || !self.table_hints.is_empty()) && !in_binding_restore_mode()
+        {
             return Err("unported hints".into());
         }
         match o.priority {
@@ -1416,6 +1544,7 @@ impl SetOprSelectList {
 
 impl SetOprStmt {
     pub fn restore(&self, out: &mut String) -> R {
+        let _cte_scope = CteScopeGuard::save();
         if let Some(w) = &self.with {
             w.restore(out)?;
         }
@@ -1463,7 +1592,13 @@ impl WithClause {
                 out.push(')');
             }
             out.push_str(" AS ");
+            if self.is_recursive {
+                binding_push_cte_name(cte.name.l());
+            }
             cte.query.restore(out)?;
+            if !self.is_recursive {
+                binding_push_cte_name(cte.name.l());
+            }
         }
         out.push(' ');
         Ok(())
@@ -1703,9 +1838,14 @@ impl TableSource {
 
 impl TableName {
     fn restore_name(&self, out: &mut String) {
-        if !self.schema.o.is_empty() {
-            name(out, &self.schema.o);
-            out.push('.');
+        if !binding_without_schema_name() {
+            if !self.schema.o.is_empty() {
+                name(out, &self.schema.o);
+                out.push('.');
+            } else if let Some(db) = binding_default_db_for_table(&self.name.l()) {
+                name(out, &db);
+                out.push('.');
+            }
         }
         name(out, &self.name.o);
     }

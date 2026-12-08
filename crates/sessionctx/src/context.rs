@@ -97,6 +97,34 @@ pub trait DomainAccessor: Send + Sync {
     fn incompatible_table_error_by_id(&self, _table_id: i64) -> Option<tidb_base::Error> {
         None
     }
+
+    /// Fast-path check returning `true` when `mysql.bind_info` has at least one enabled
+    /// global SQL binding. When `false`, callers skip per-statement binding normalization.
+    // glue: D13.2 binding-fallback fast-path empty check
+    fn has_any_enabled_sql_binding(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if `mysql.bind_info` currently has an enabled global SQL binding
+    /// matching this statement (`#832` Option 2 fallback before full `pkg/bindinfo` port).
+    // glue: D13.2 binding-fallback lookup via DomainAccessor
+    fn has_enabled_sql_binding(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+        current_db: &str,
+        stmt_tables: &[(String, String)],
+        enable_fuzzy_binding: bool,
+    ) -> bool {
+        let _ = (
+            exact_digest,
+            fuzzy_digest,
+            current_db,
+            stmt_tables,
+            enable_fuzzy_binding,
+        );
+        false
+    }
 }
 
 /// InstancePlanCache represents the instance/node level plan cache.

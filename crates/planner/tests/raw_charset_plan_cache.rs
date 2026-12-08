@@ -329,6 +329,7 @@ fn plan_cache_key_prevents_raw_bytes_and_charset_collisions() {
     let env = PlanCacheKeyEnv {
         domain_is: None,
         stats_handle: None,
+        domain_accessor: None,
     };
     new_plan_cache_key(&mut vars, &mut pc1, &env).unwrap();
     new_plan_cache_key(&mut vars, &mut pc2, &env).unwrap();
@@ -498,6 +499,7 @@ fn plan_cache_key_guards_raw_bytes_canonicalizes_charsets_and_distinguishes_conn
     let env = PlanCacheKeyEnv {
         domain_is: None,
         stats_handle: None,
+        domain_accessor: None,
     };
 
     // B4 (1): empty `stmt_raw_bytes` must be rejected even when `stmt_text` is populated.
