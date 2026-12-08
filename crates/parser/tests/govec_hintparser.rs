@@ -127,10 +127,12 @@ fn ser_warns(ws: &[Diagnostic]) -> Value {
 
 #[test]
 fn govec_hintparser() {
-    let path = format!(
-        "{}/tests/vectors/v8.5.8/{GO_TARGET}/hintparser.jsonl.gz",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = std::env::var("GOVEC_HINTPARSER_FILE").unwrap_or_else(|_| {
+        format!(
+            "{}/tests/vectors/v8.5.8/{GO_TARGET}/hintparser.jsonl.gz",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    });
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let mut dec = flate2::read::GzDecoder::new(raw.as_slice());
     let mut text = String::new();

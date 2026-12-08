@@ -5,8 +5,9 @@
 
 use tidb_base::go_args;
 use tidb_base::mysql::{
-    self, ErrParse, ErrWarnMemoryQuotaOverflow, ErrWarnOptimizerHintInvalidInteger,
-    ErrWarnOptimizerHintInvalidToken, ErrWarnOptimizerHintUnsupportedHint, SQLMode,
+    ErrParse, ErrWarnMemoryQuotaOverflow, ErrWarnOptimizerHintInvalidInteger,
+    ErrWarnOptimizerHintInvalidToken, ErrWarnOptimizerHintUnsupportedHint,
+    ErrWarnOptimizerHintWrongPos, SQLMode,
 };
 
 use crate::actions_rt::{SrcText, Tok, tok_span};
@@ -20,12 +21,32 @@ use crate::model::CIStr;
 /// Maximum parentheses nesting depth in optimizer hints (`pkg/parser/lexer.go:maxParenthesesDepth`).
 const MAX_PARENTHESES_DEPTH: usize = 10000;
 
+/// Maximum length of the snippet in `ParseErrorWith` (`pkg/parser/mysql/consts.go:ErrTextLength`).
+const ERR_TEXT_LENGTH: usize = 80;
+
 /// Go `parser.go` goyacc token IDs reported by `ErrWarnOptimizerHintInvalidToken`.
+const GO_TOK_UNDERSCORE_CS: i64 = 57352;
+const GO_TOK_DOUBLE_AT_IDENT: i64 = 57355;
+const GO_TOK_INVALID: i64 = 57356;
+const GO_TOK_ANDAND: i64 = 57358;
+const GO_TOK_PIPES: i64 = 57359;
+const GO_TOK_NULL: i64 = 57503;
 const GO_TOK_FLOAT_LIT: i64 = 58175;
 const GO_TOK_DEC_LIT: i64 = 58176;
 const GO_TOK_HEX_LIT: i64 = 58178;
 const GO_TOK_BIT_LIT: i64 = 58179;
-const GO_TOK_INVALID: i64 = 57356;
+const GO_TOK_ANDNOT: i64 = 58180;
+const GO_TOK_ASSIGNMENT_EQ: i64 = 58181;
+const GO_TOK_GE: i64 = 58183;
+const GO_TOK_LE: i64 = 58184;
+const GO_TOK_JSS: i64 = 58185;
+const GO_TOK_JUSS: i64 = 58186;
+const GO_TOK_LSH: i64 = 58187;
+const GO_TOK_NEQ: i64 = 58188;
+const GO_TOK_NEQ_SYNONYM: i64 = 58189;
+const GO_TOK_NULLEQ: i64 = 58190;
+const GO_TOK_PARAM_MARKER: i64 = 58191;
+const GO_TOK_RSH: i64 = 58192;
 
 /// Source position passed to [`parse_hint`], mirroring Go `parser.Pos`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -259,7 +280,27 @@ impl HintTok {
     }
 }
 
-/// Hint scanner implementing Go `hintScanner` (`pkg/parser/hintparserimpl.go`).
+/// Raw token produced by `HintScanner::scan_raw`, matching Go `Scanner.scan()` (`pkg/parser/lexer.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawTok {
+    Eof,
+    IntLit,
+    FloatLit,
+    DecLit,
+    HexLit,
+    BitLit,
+    Ident,
+    QuotedIdent,
+    StringLit,
+    SingleAtIdent,
+    DoubleAtIdent,
+    UnderscoreCs,
+    Eq,
+    Char(u8),
+    Other(i64),
+}
+
+/// Hint scanner implementing Go `hintScanner` (`pkg/parser/hintparserimpl.go` + embedded `Scanner`).
 struct HintScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -275,10 +316,6 @@ struct HintScanner<'a> {
     errs: Vec<Diagnostic>,
 }
 
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
-}
-
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
@@ -287,8 +324,42 @@ fn is_user_var_char(b: u8) -> bool {
     is_ident_char(b) || b == b'.'
 }
 
+/// Matches Go `unicode.IsSpace(rune(b))` for `b: byte`.
 fn is_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' | 0x85 | 0xa0)
+}
+
+/// Matches Go `tidbfeature.CanParseFeature` (`pkg/parser/tidb/features.go`).
+fn can_parse_feature(features: &[String]) -> bool {
+    features.iter().all(|f| {
+        matches!(
+            f.as_str(),
+            "auto_rand"
+                | "auto_id_cache"
+                | "auto_rand_base"
+                | "clustered_index"
+                | "force_inc"
+                | "placement"
+                | "ttl"
+                | "resource_group"
+                | "global_index"
+                | "affinity"
+        )
+    })
+}
+
+/// Matches Go `ParseErrorWith` (`pkg/parser/yy_parser.go:252-257`).
+fn parse_error_with(errstr: &str, lineno: usize) -> String {
+    let snippet = if errstr.len() > ERR_TEXT_LENGTH {
+        let mut end = ERR_TEXT_LENGTH;
+        while end > 0 && !errstr.is_char_boundary(end) {
+            end -= 1;
+        }
+        &errstr[..end]
+    } else {
+        errstr
+    };
+    format!("near '{snippet}' at line {lineno}")
 }
 
 impl<'a> HintScanner<'a> {
@@ -309,12 +380,26 @@ impl<'a> HintScanner<'a> {
         }
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.offset).copied()
+    fn pos(&self) -> Pos {
+        Pos {
+            line: self.line,
+            col: self.col,
+            offset: self.offset,
+        }
     }
 
-    fn peek_at(&self, delta: usize) -> Option<u8> {
-        self.bytes.get(self.offset + delta).copied()
+    fn update_pos(&mut self, p: Pos) {
+        self.line = p.line;
+        self.col = p.col;
+        self.offset = p.offset;
+    }
+
+    fn eof(&self) -> bool {
+        self.offset >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.offset).copied()
     }
 
     fn inc(&mut self) -> Option<u8> {
@@ -328,14 +413,32 @@ impl<'a> HintScanner<'a> {
         Some(b)
     }
 
-    fn skip_whitespace(&mut self) {
-        while let Some(b) = self.peek() {
-            if is_space(b) {
-                self.inc();
-            } else {
-                break;
-            }
+    fn inc_n(&mut self, n: usize) {
+        for _ in 0..n {
+            self.inc();
         }
+    }
+
+    fn read_byte(&mut self) -> u8 {
+        self.inc().unwrap_or(0)
+    }
+
+    fn inc_while<F: Fn(u8) -> bool>(&mut self, pred: F) -> u8 {
+        while let Some(b) = self.peek() {
+            if !pred(b) {
+                return b;
+            }
+            self.inc();
+        }
+        0
+    }
+
+    fn data(&self, from: Pos) -> &'a str {
+        &self.src[from.offset..self.offset]
+    }
+
+    fn skip_whitespace(&mut self) {
+        self.inc_while(is_space);
     }
 
     fn append_error(&mut self, code: u16, msg: String) {
@@ -399,39 +502,38 @@ impl<'a> HintScanner<'a> {
         true
     }
 
-    fn scan_quoted_ident(&mut self) -> Option<String> {
-        let quote = self.inc()?; // '`'
+    fn scan_quoted_ident(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        self.inc(); // '`'
         let mut out = String::new();
         while let Some(b) = self.inc() {
-            if b == quote {
-                if self.peek() == Some(quote) {
+            if b == b'`' {
+                if self.peek() == Some(b'`') {
                     self.inc();
-                    out.push(quote as char);
+                    out.push('`');
                 } else {
-                    return Some(out);
+                    return (RawTok::QuotedIdent, pos, out);
                 }
+            } else if b < 0x80 {
+                out.push(b as char);
             } else {
-                // Preserve UTF-8 characters.
                 let start = self.offset - 1;
-                if b < 0x80 {
-                    out.push(b as char);
-                } else {
-                    while let Some(nb) = self.peek() {
-                        if (nb & 0xc0) == 0x80 {
-                            self.inc();
-                        } else {
-                            break;
-                        }
+                while let Some(nb) = self.peek() {
+                    if (nb & 0xc0) == 0x80 {
+                        self.inc();
+                    } else {
+                        break;
                     }
-                    out.push_str(&self.src[start..self.offset]);
                 }
+                out.push_str(&self.src[start..self.offset]);
             }
         }
-        None
+        (RawTok::Other(GO_TOK_INVALID), pos, String::new())
     }
 
-    fn scan_string(&mut self) -> Option<String> {
-        let quote = self.inc()?;
+    fn scan_string(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        let quote = self.read_byte();
         let backslash_escape = !self.sql_mode.has_no_backslash_escapes_mode();
         let mut out = String::new();
         while let Some(b) = self.inc() {
@@ -440,10 +542,12 @@ impl<'a> HintScanner<'a> {
                     self.inc();
                     out.push(quote as char);
                 } else {
-                    return Some(out);
+                    return (RawTok::StringLit, pos, out);
                 }
             } else if b == b'\\' && backslash_escape {
-                let next = self.inc()?;
+                let Some(next) = self.inc() else {
+                    break;
+                };
                 match next {
                     b'0' => out.push('\0'),
                     b'b' => out.push('\x08'),
@@ -451,7 +555,6 @@ impl<'a> HintScanner<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'Z' => out.push('\x1a'),
-                    b'\\' | b'\'' | b'"' => out.push(next as char),
                     b'%' | b'_' => {
                         out.push('\\');
                         out.push(next as char);
@@ -483,18 +586,519 @@ impl<'a> HintScanner<'a> {
                 out.push_str(&self.src[start..self.offset]);
             }
         }
-        None
+        (RawTok::Other(GO_TOK_INVALID), pos, String::new())
     }
 
-    fn scan_ident_str(&mut self, start: usize) -> String {
-        while let Some(b) = self.peek() {
-            if is_ident_char(b) {
+    fn scan_identifier(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        self.inc_while(is_ident_char);
+        (RawTok::Ident, pos, self.data(pos).to_owned())
+    }
+
+    fn scan_ident_or_string(&mut self) -> (RawTok, String) {
+        match self.peek() {
+            Some(b'\'' | b'"') => {
+                let (tok, _, lit) = self.scan_string();
+                (tok, lit)
+            }
+            Some(b'`') => {
+                let (tok, _, lit) = self.scan_quoted_ident();
+                (tok, lit)
+            }
+            Some(ch1) if is_user_var_char(ch1) => {
+                let pos = self.pos();
+                self.inc_while(is_user_var_char);
+                (RawTok::Ident, self.data(pos).to_owned())
+            }
+            Some(0) | None => (RawTok::Eof, String::new()),
+            Some(ch1) => (RawTok::Char(ch1), String::new()),
+        }
+    }
+
+    fn scan_oct(&mut self) {
+        self.inc_while(|ch| matches!(ch, b'0'..=b'7'));
+    }
+
+    fn scan_hex(&mut self) {
+        self.inc_while(|ch| ch.is_ascii_hexdigit());
+    }
+
+    fn scan_bit(&mut self) {
+        self.inc_while(|ch| ch == b'0' || ch == b'1');
+    }
+
+    fn scan_digits(&mut self) {
+        self.inc_while(|ch| ch.is_ascii_digit());
+    }
+
+    fn scan_version_digits(&mut self, minv: usize, maxv: usize) {
+        let pos = self.pos();
+        for i in 0..maxv {
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.inc();
+            } else if i < minv {
+                self.update_pos(pos);
+                return;
             } else {
                 break;
             }
         }
-        self.src[start..self.offset].to_owned()
+    }
+
+    fn scan_feature_ids(&mut self) -> Vec<String> {
+        let pos = self.pos();
+        const INIT: u8 = 0;
+        const EXPECT_CHAR: u8 = 1;
+        const OBTAIN_CHAR: u8 = 2;
+        let mut state = INIT;
+        let mut cur = String::new();
+        let mut features = Vec::new();
+        while !self.eof() {
+            let ch = self.read_byte();
+            match state {
+                INIT => {
+                    if ch == b'[' {
+                        state = EXPECT_CHAR;
+                    } else {
+                        self.update_pos(pos);
+                        return Vec::new();
+                    }
+                }
+                EXPECT_CHAR => {
+                    if is_ident_char(ch) {
+                        cur.push(ch as char);
+                        state = OBTAIN_CHAR;
+                    } else {
+                        self.update_pos(pos);
+                        return Vec::new();
+                    }
+                }
+                OBTAIN_CHAR => {
+                    if is_ident_char(ch) {
+                        cur.push(ch as char);
+                    } else if ch == b',' {
+                        features.push(std::mem::take(&mut cur));
+                        state = EXPECT_CHAR;
+                    } else if ch == b']' {
+                        features.push(cur);
+                        return features;
+                    } else {
+                        self.update_pos(pos);
+                        return Vec::new();
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        self.update_pos(pos);
+        Vec::new()
+    }
+
+    fn start_with_xx(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        self.inc();
+        if self.peek() == Some(b'\'') {
+            self.inc();
+            self.scan_hex();
+            if self.peek() == Some(b'\'') {
+                self.inc();
+                return (RawTok::HexLit, pos, self.data(pos).to_owned());
+            }
+            return (RawTok::Other(GO_TOK_INVALID), pos, String::new());
+        }
+        self.update_pos(pos);
+        self.scan_identifier()
+    }
+
+    fn start_with_nn(&mut self) -> (RawTok, Pos, String) {
+        let (mut tok, pos, mut lit) = self.scan_identifier();
+        if (lit == "N" || lit == "n") && self.peek() == Some(b'\'') {
+            tok = RawTok::UnderscoreCs;
+            lit = "utf8".to_owned();
+        }
+        (tok, pos, lit)
+    }
+
+    fn start_with_bb(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        self.inc();
+        if self.peek() == Some(b'\'') {
+            self.inc();
+            self.scan_bit();
+            if self.peek() == Some(b'\'') {
+                self.inc();
+                return (RawTok::BitLit, pos, self.data(pos).to_owned());
+            }
+            return (RawTok::Other(GO_TOK_INVALID), pos, String::new());
+        }
+        self.update_pos(pos);
+        self.scan_identifier()
+    }
+
+    fn start_with_at(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        self.inc();
+
+        let (mut tok, mut lit) = self.scan_ident_or_string();
+        match tok {
+            RawTok::Char(b'@') => {
+                self.inc();
+                let stream = &self.bytes[pos.offset + 2..];
+                let mut prefix = "";
+                for v in ["global.", "session.", "local."] {
+                    if stream.len() >= v.len()
+                        && stream[..v.len()].eq_ignore_ascii_case(v.as_bytes())
+                    {
+                        prefix = v;
+                        self.inc_n(v.len());
+                        break;
+                    }
+                }
+                let (t2, l2) = self.scan_ident_or_string();
+                match t2 {
+                    RawTok::StringLit | RawTok::QuotedIdent => {
+                        tok = RawTok::DoubleAtIdent;
+                        lit = format!("@@{prefix}{l2}");
+                    }
+                    RawTok::Ident => {
+                        tok = RawTok::DoubleAtIdent;
+                        lit = self.data(pos).to_owned();
+                    }
+                    other => {
+                        tok = other;
+                        lit = l2;
+                    }
+                }
+            }
+            RawTok::Other(GO_TOK_INVALID) => {}
+            _ => {
+                tok = RawTok::SingleAtIdent;
+            }
+        }
+        (tok, pos, lit)
+    }
+
+    fn start_with_number(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        let mut tok = RawTok::IntLit;
+        let ch0 = self.read_byte();
+        if ch0 == b'0' {
+            tok = RawTok::IntLit;
+            match self.peek() {
+                Some(b'0'..=b'7') => {
+                    self.inc();
+                    self.scan_oct();
+                }
+                Some(b'x' | b'X') => {
+                    self.inc();
+                    let p1 = self.offset;
+                    self.scan_hex();
+                    let p2 = self.offset;
+                    if p1 == p2 || self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.inc_while(is_ident_char);
+                        return (RawTok::Ident, pos, self.data(pos).to_owned());
+                    }
+                    tok = RawTok::HexLit;
+                }
+                Some(b'b') => {
+                    self.inc();
+                    let p1 = self.offset;
+                    self.scan_bit();
+                    let p2 = self.offset;
+                    if p1 == p2 || self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.inc_while(is_ident_char);
+                        return (RawTok::Ident, pos, self.data(pos).to_owned());
+                    }
+                    tok = RawTok::BitLit;
+                }
+                Some(b'.') => {
+                    return self.scan_float(pos);
+                }
+                Some(b'B') => {
+                    self.inc_while(is_ident_char);
+                    return (RawTok::Ident, pos, self.data(pos).to_owned());
+                }
+                _ => {}
+            }
+        }
+
+        self.scan_digits();
+        let ch_next = self.peek();
+        if matches!(ch_next, Some(b'.' | b'e' | b'E')) {
+            return self.scan_float(pos);
+        }
+
+        if let Some(b) = ch_next
+            && is_ident_char(b)
+        {
+            self.inc_while(is_ident_char);
+            return (RawTok::Ident, pos, self.data(pos).to_owned());
+        }
+        (tok, pos, self.data(pos).to_owned())
+    }
+
+    fn start_with_dot(&mut self) -> (RawTok, Pos, String) {
+        let pos = self.pos();
+        self.inc();
+        if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            let (tok, p, l) = self.scan_float(pos);
+            if matches!(tok, RawTok::Ident) {
+                return (RawTok::Other(GO_TOK_INVALID), p, l);
+            }
+            return (tok, p, l);
+        }
+        (RawTok::Char(b'.'), pos, ".".to_owned())
+    }
+
+    fn scan_float(&mut self, beg: Pos) -> (RawTok, Pos, String) {
+        self.update_pos(beg);
+        self.scan_digits();
+        if self.peek() == Some(b'.') {
+            self.inc();
+            self.scan_digits();
+        }
+        let tok = if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.inc();
+            if matches!(self.peek(), Some(b'-' | b'+')) {
+                self.inc();
+            }
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.scan_digits();
+                RawTok::FloatLit
+            } else {
+                self.update_pos(beg);
+                self.inc_while(is_ident_char);
+                RawTok::Ident
+            }
+        } else {
+            RawTok::DecLit
+        };
+        (tok, beg, self.data(beg).to_owned())
+    }
+
+    /// Mirrors Go `Scanner.scan()` (`pkg/parser/lexer.go:424-640` + `misc.go:93-148`).
+    fn scan_raw(&mut self) -> (RawTok, Pos, String) {
+        loop {
+            if self.peek().is_some_and(is_space) {
+                self.skip_whitespace();
+            }
+            let pos = self.pos();
+            let Some(ch0) = self.peek() else {
+                return (RawTok::Eof, pos, String::new());
+            };
+
+            if ch0 >= 0x80 {
+                return self.scan_identifier();
+            }
+
+            match ch0 {
+                // '#' line comment (`startWithSharp`)
+                b'#' => {
+                    self.inc_while(|ch| ch != b'\n');
+                    continue;
+                }
+                // '-' / '--' comment / '->' / '->>' (`startWithDash`)
+                b'-' => {
+                    let rest = &self.bytes[pos.offset..];
+                    if rest.starts_with(b"--") && (rest.len() == 2 || is_space(rest[2])) {
+                        self.inc_while(|ch| ch != b'\n');
+                        continue;
+                    }
+                    if rest.starts_with(b"->>") {
+                        self.inc_n(3);
+                        return (RawTok::Other(GO_TOK_JUSS), pos, String::new());
+                    }
+                    if rest.starts_with(b"->") {
+                        self.inc_n(2);
+                        return (RawTok::Other(GO_TOK_JSS), pos, String::new());
+                    }
+                    self.inc();
+                    return (RawTok::Char(b'-'), pos, "-".to_owned());
+                }
+                // '/' or '/* ... */' comment (`startWithSlash`)
+                b'/' => {
+                    self.inc();
+                    if self.peek() != Some(b'*') {
+                        return (RawTok::Char(b'/'), pos, "/".to_owned());
+                    }
+                    self.inc(); // seen '/*'
+                    let mut current_char_is_star = false;
+                    match self.read_byte() {
+                        b'!' => {
+                            self.scan_version_digits(5, 5);
+                            self.in_bang_comment = true;
+                            continue;
+                        }
+                        b'T' => {
+                            if self.peek() == Some(b'!') {
+                                self.inc();
+                                let features = self.scan_feature_ids();
+                                if can_parse_feature(&features) {
+                                    self.in_bang_comment = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        b'M' => {}
+                        b'+' => {
+                            // Inside hintScanner, lastKeyword == 0 and keepHint == false,
+                            // so nested '/*+' always emits ErrWarnOptimizerHintWrongPos.
+                            let msg = tidb_message(ErrWarnOptimizerHintWrongPos, go_args![]);
+                            self.append_warn(ErrWarnOptimizerHintWrongPos, msg);
+                        }
+                        b'*' => {
+                            current_char_is_star = true;
+                        }
+                        _ => {}
+                    }
+                    let mut closed = false;
+                    loop {
+                        if current_char_is_star || self.inc_while(|ch| ch != b'*') == b'*' {
+                            match self.read_byte() {
+                                b'/' => {
+                                    closed = true;
+                                    break;
+                                }
+                                b'*' => {
+                                    current_char_is_star = true;
+                                    continue;
+                                }
+                                _ => {
+                                    current_char_is_star = false;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if closed {
+                        continue;
+                    }
+                    let msg = parse_error_with(self.data(pos), self.line);
+                    self.append_error(0, msg);
+                    return (RawTok::Eof, pos, String::new());
+                }
+                // '*' or closing '*/' of bang/hint comment (`startWithStar`)
+                b'*' => {
+                    self.inc();
+                    if self.in_bang_comment && self.peek() == Some(b'/') {
+                        self.in_bang_comment = false;
+                        self.inc();
+                        continue;
+                    }
+                    return (RawTok::Char(b'*'), pos, "*".to_owned());
+                }
+                b'@' => return self.start_with_at(),
+                b'x' | b'X' => return self.start_with_xx(),
+                b'n' | b'N' => return self.start_with_nn(),
+                b'b' | b'B' => return self.start_with_bb(),
+                b'.' => return self.start_with_dot(),
+                b'0'..=b'9' => return self.start_with_number(),
+                b'\'' | b'"' => return self.scan_string(),
+                b'`' => return self.scan_quoted_ident(),
+                b'_' | b'$' | b'a'..=b'z' | b'A'..=b'Z' => return self.scan_identifier(),
+                // `ruleTable` operators & punctuation (`pkg/parser/misc.go:98-133`)
+                b'=' => {
+                    self.inc();
+                    return (RawTok::Eq, pos, "=".to_owned());
+                }
+                b'?' => {
+                    self.inc();
+                    return (RawTok::Other(GO_TOK_PARAM_MARKER), pos, "?".to_owned());
+                }
+                b'|' => {
+                    self.inc();
+                    if self.peek() == Some(b'|') {
+                        self.inc();
+                        return (RawTok::Other(GO_TOK_PIPES), pos, "||".to_owned());
+                    }
+                    return (RawTok::Char(b'|'), pos, "|".to_owned());
+                }
+                b'&' => {
+                    self.inc();
+                    match self.peek() {
+                        Some(b'&') => {
+                            self.inc();
+                            return (RawTok::Other(GO_TOK_ANDAND), pos, "&&".to_owned());
+                        }
+                        Some(b'^') => {
+                            self.inc();
+                            return (RawTok::Other(GO_TOK_ANDNOT), pos, "&^".to_owned());
+                        }
+                        _ => return (RawTok::Char(b'&'), pos, "&".to_owned()),
+                    }
+                }
+                b':' => {
+                    self.inc();
+                    if self.peek() == Some(b'=') {
+                        self.inc();
+                        return (RawTok::Other(GO_TOK_ASSIGNMENT_EQ), pos, ":=".to_owned());
+                    }
+                    return (RawTok::Char(b':'), pos, ":".to_owned());
+                }
+                b'<' => {
+                    self.inc();
+                    match self.peek() {
+                        Some(b'=') => {
+                            self.inc();
+                            if self.peek() == Some(b'>') {
+                                self.inc();
+                                return (RawTok::Other(GO_TOK_NULLEQ), pos, "<=>".to_owned());
+                            }
+                            return (RawTok::Other(GO_TOK_LE), pos, "<=".to_owned());
+                        }
+                        Some(b'>') => {
+                            self.inc();
+                            return (RawTok::Other(GO_TOK_NEQ_SYNONYM), pos, "<>".to_owned());
+                        }
+                        Some(b'<') => {
+                            self.inc();
+                            return (RawTok::Other(GO_TOK_LSH), pos, "<<".to_owned());
+                        }
+                        _ => return (RawTok::Char(b'<'), pos, "<".to_owned()),
+                    }
+                }
+                b'>' => {
+                    self.inc();
+                    match self.peek() {
+                        Some(b'=') => {
+                            self.inc();
+                            return (RawTok::Other(GO_TOK_GE), pos, ">=".to_owned());
+                        }
+                        Some(b'>') => {
+                            self.inc();
+                            return (RawTok::Other(GO_TOK_RSH), pos, ">>".to_owned());
+                        }
+                        _ => return (RawTok::Char(b'>'), pos, ">".to_owned()),
+                    }
+                }
+                b'!' => {
+                    self.inc();
+                    if self.peek() == Some(b'=') {
+                        self.inc();
+                        return (RawTok::Other(GO_TOK_NEQ), pos, "!=".to_owned());
+                    }
+                    return (RawTok::Char(b'!'), pos, "!".to_owned());
+                }
+                b'\\' => {
+                    self.inc();
+                    if self.peek() == Some(b'N') {
+                        self.inc();
+                        return (RawTok::Other(GO_TOK_NULL), pos, "\\N".to_owned());
+                    }
+                    return (RawTok::Char(b'\\'), pos, "\\".to_owned());
+                }
+                b'+' | b'(' | b')' | b'[' | b']' | b';' | b',' | b'%' | b'^' | b'~' | b'{'
+                | b'}' => {
+                    self.inc();
+                    return (RawTok::Char(ch0), pos, self.data(pos).to_owned());
+                }
+                _ => {
+                    // Not in `ruleTable`: return `invalid` without advancing (matches Go trie root).
+                    return (RawTok::Other(GO_TOK_INVALID), pos, String::new());
+                }
+            }
+        }
     }
 
     fn invalid_token(&mut self, err_type: &'static str, lit: &str, tok_id: i64) -> HintTok {
@@ -509,258 +1113,64 @@ impl<'a> HintScanner<'a> {
     /// `hintScanner.Lex` (`pkg/parser/hintparserimpl.go:47-118`).
     // go: hintScanner.Lex L1
     fn lex(&mut self) -> HintTok {
-        loop {
-            self.skip_whitespace();
-            let start = self.offset;
-            self.last_scan_offset = start;
-            let Some(ch) = self.peek() else {
-                return HintTok::Eof;
-            };
-
-            // Closing '*/' of the hint comment acts as EOF when in_bang_comment is true.
-            if ch == b'*' && self.in_bang_comment && self.peek_at(1) == Some(b'/') {
-                self.inc();
-                self.inc();
-                self.in_bang_comment = false;
-                continue;
-            }
-
-            // Backtick-quoted identifier -> hintIdentifier (bypasses hintTokenMap).
-            if ch == b'`' {
-                return match self.scan_quoted_ident() {
-                    Some(s) => HintTok::Ident(s),
-                    None => self.invalid_token(
-                        "unknown token",
-                        &self.src[start..self.offset],
-                        GO_TOK_INVALID,
-                    ),
-                };
-            }
-
-            // String literals ('...' or "..."). Under ANSI_QUOTES, "..." becomes hintIdentifier.
-            if ch == b'\'' || ch == b'"' {
-                return match self.scan_string() {
-                    Some(s) => {
-                        if ch == b'"' && self.sql_mode.has_ansi_quotes_mode() {
-                            HintTok::Ident(s)
-                        } else {
-                            HintTok::StringLit(s)
-                        }
-                    }
-                    None => self.invalid_token(
-                        "unknown token",
-                        &self.src[start..self.offset],
-                        GO_TOK_INVALID,
-                    ),
-                };
-            }
-
-            // @identifier / @`quoted` / @'str' / @"str"
-            if ch == b'@' {
-                self.inc();
-                match self.peek() {
-                    Some(b'@') => {
-                        self.inc();
-                        while let Some(b) = self.peek() {
-                            if is_user_var_char(b) {
-                                self.inc();
-                            } else {
-                                break;
-                            }
-                        }
-                        let lit = self.src[start..self.offset].to_owned();
-                        return self.invalid_token("unknown token", &lit, GO_TOK_INVALID);
-                    }
-                    Some(b'`') => {
-                        return match self.scan_quoted_ident() {
-                            Some(s) => HintTok::SingleAtIdent(s),
-                            None => self.invalid_token(
-                                "unknown token",
-                                &self.src[start..self.offset],
-                                GO_TOK_INVALID,
-                            ),
-                        };
-                    }
-                    Some(b'\'' | b'"') => {
-                        return match self.scan_string() {
-                            Some(s) => HintTok::SingleAtIdent(s),
-                            None => self.invalid_token(
-                                "unknown token",
-                                &self.src[start..self.offset],
-                                GO_TOK_INVALID,
-                            ),
-                        };
-                    }
-                    _ => {
-                        let id_start = self.offset;
-                        while let Some(b) = self.peek() {
-                            if is_user_var_char(b) {
-                                self.inc();
-                            } else {
-                                break;
-                            }
-                        }
-                        return HintTok::SingleAtIdent(self.src[id_start..self.offset].to_owned());
-                    }
+        let (tok, pos, lit) = self.scan_raw();
+        self.last_scan_offset = pos.offset;
+        if let RawTok::Char(ch) = tok
+            && !self.update_parentheses_depth(ch)
+        {
+            return HintTok::Invalid;
+        }
+        match tok {
+            RawTok::Eof => HintTok::Eof,
+            RawTok::IntLit => match lit.parse::<u64>() {
+                Ok(n) => HintTok::IntLit(n),
+                Err(_) => {
+                    let msg = tidb_message(ErrWarnOptimizerHintInvalidInteger, go_args![lit]);
+                    self.append_error(ErrWarnOptimizerHintInvalidInteger, msg);
+                    HintTok::Invalid
                 }
-            }
-
-            // b'...' / B'...' (bit-value literal) and x'...' / X'...' (hexadecimal literal)
-            if matches!(ch, b'b' | b'B') && self.peek_at(1) == Some(b'\'') {
-                self.inc();
-                if self.scan_string().is_some() {
-                    let lit = self.src[start..self.offset].to_owned();
-                    return self.invalid_token("bit-value literal", &lit, GO_TOK_BIT_LIT);
-                }
-                let lit = self.src[start..self.offset].to_owned();
-                return self.invalid_token("unknown token", &lit, GO_TOK_INVALID);
-            }
-            if matches!(ch, b'x' | b'X') && self.peek_at(1) == Some(b'\'') {
-                self.inc();
-                if self.scan_string().is_some() {
-                    let lit = self.src[start..self.offset].to_owned();
-                    return self.invalid_token("hexadecimal literal", &lit, GO_TOK_HEX_LIT);
-                }
-                let lit = self.src[start..self.offset].to_owned();
-                return self.invalid_token("unknown token", &lit, GO_TOK_INVALID);
-            }
-
-            // Numbers (including 0x..., 0b..., 16M identifiers, decimals, floats).
-            if ch.is_ascii_digit()
-                || (ch == b'.' && self.peek_at(1).is_some_and(|b| b.is_ascii_digit()))
-            {
-                return self.scan_number(start);
-            }
-
-            // Identifiers & hint keywords.
-            if is_ident_start(ch) {
-                let lit = self.scan_ident_str(start);
+            },
+            RawTok::SingleAtIdent => HintTok::SingleAtIdent(lit),
+            RawTok::Ident => {
                 let upper = lit.to_ascii_uppercase();
                 if let Some(kw) = lookup_hint_keyword(&upper) {
-                    return HintTok::Kw(kw, lit);
-                }
-                return HintTok::Ident(lit);
-            }
-
-            // Single-character punctuation/operators.
-            self.inc();
-            if (ch == b'(' || ch == b')') && !self.update_parentheses_depth(ch) {
-                return HintTok::Invalid;
-            }
-            return HintTok::Char(ch);
-        }
-    }
-
-    fn scan_number(&mut self, start: usize) -> HintTok {
-        let ch0 = self.inc().unwrap();
-        if ch0 == b'0' {
-            match self.peek() {
-                Some(b'x' | b'X') => {
-                    self.inc();
-                    let p1 = self.offset;
-                    while let Some(b) = self.peek() {
-                        if b.is_ascii_hexdigit() {
-                            self.inc();
-                        } else {
-                            break;
-                        }
-                    }
-                    let p2 = self.offset;
-                    if p1 == p2 || self.peek().is_some_and(is_ident_char) {
-                        let lit = self.scan_ident_str(start);
-                        return HintTok::Ident(lit);
-                    }
-                    let lit = self.src[start..self.offset].to_owned();
-                    if lit.starts_with("0x") {
-                        return HintTok::Ident(lit);
-                    }
-                    return self.invalid_token("hexadecimal literal", &lit, GO_TOK_HEX_LIT);
-                }
-                Some(b'b') => {
-                    self.inc();
-                    let p1 = self.offset;
-                    while let Some(b) = self.peek() {
-                        if b == b'0' || b == b'1' {
-                            self.inc();
-                        } else {
-                            break;
-                        }
-                    }
-                    let p2 = self.offset;
-                    if p1 == p2 || self.peek().is_some_and(is_ident_char) {
-                        let lit = self.scan_ident_str(start);
-                        return HintTok::Ident(lit);
-                    }
-                    let lit = self.src[start..self.offset].to_owned();
-                    return HintTok::Ident(lit);
-                }
-                _ => {}
-            }
-        }
-
-        let mut is_dec = ch0 == b'.';
-        let mut is_float = false;
-
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() {
-                self.inc();
-            } else {
-                break;
-            }
-        }
-        if !is_dec && self.peek() == Some(b'.') {
-            is_dec = true;
-            self.inc();
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.inc();
+                    HintTok::Kw(kw, lit)
                 } else {
-                    break;
+                    HintTok::Ident(lit)
                 }
             }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            let mut look = 1;
-            if matches!(self.peek_at(look), Some(b'+' | b'-')) {
-                look += 1;
-            }
-            if self.peek_at(look).is_some_and(|b| b.is_ascii_digit()) {
-                is_float = true;
-                for _ in 0..=look {
-                    self.inc();
+            RawTok::StringLit => {
+                if self.sql_mode.has_ansi_quotes_mode() && self.bytes.get(pos.offset) == Some(&b'"')
+                {
+                    HintTok::Ident(lit)
+                } else {
+                    HintTok::StringLit(lit)
                 }
-                while let Some(b) = self.peek() {
-                    if b.is_ascii_digit() {
-                        self.inc();
-                    } else {
-                        break;
-                    }
+            }
+            RawTok::BitLit => {
+                if lit.starts_with("0b") {
+                    HintTok::Ident(lit)
+                } else {
+                    self.invalid_token("bit-value literal", &lit, GO_TOK_BIT_LIT)
                 }
-            } else if !is_dec {
-                // Digits followed by 'e'/'E' without exponent digits (e.g., 16e -> identifier).
-                let lit = self.scan_ident_str(start);
-                return HintTok::Ident(lit);
             }
-        } else if !is_dec && self.peek().is_some_and(is_ident_char) {
-            // Digits followed by identifier char (e.g., 16M in SET_VAR(sbs = 16M)).
-            let lit = self.scan_ident_str(start);
-            return HintTok::Ident(lit);
-        }
-
-        let lit = self.src[start..self.offset].to_owned();
-        if is_float {
-            return self.invalid_token("floating point number", &lit, GO_TOK_FLOAT_LIT);
-        }
-        if is_dec {
-            return self.invalid_token("decimal number", &lit, GO_TOK_DEC_LIT);
-        }
-        match lit.parse::<u64>() {
-            Ok(n) => HintTok::IntLit(n),
-            Err(_) => {
-                let msg = tidb_message(ErrWarnOptimizerHintInvalidInteger, go_args![lit]);
-                self.append_error(ErrWarnOptimizerHintInvalidInteger, msg);
-                HintTok::Invalid
+            RawTok::HexLit => {
+                if lit.starts_with("0x") {
+                    HintTok::Ident(lit)
+                } else {
+                    self.invalid_token("hexadecimal literal", &lit, GO_TOK_HEX_LIT)
+                }
             }
+            RawTok::QuotedIdent => HintTok::Ident(lit),
+            RawTok::Eq => HintTok::Char(b'='),
+            RawTok::FloatLit => self.invalid_token("floating point number", &lit, GO_TOK_FLOAT_LIT),
+            RawTok::DecLit => self.invalid_token("decimal number", &lit, GO_TOK_DEC_LIT),
+            RawTok::Char(ch) => HintTok::Char(ch),
+            RawTok::DoubleAtIdent => {
+                self.invalid_token("unknown token", &lit, GO_TOK_DOUBLE_AT_IDENT)
+            }
+            RawTok::UnderscoreCs => self.invalid_token("unknown token", &lit, GO_TOK_UNDERSCORE_CS),
+            RawTok::Other(tok_id) => self.invalid_token("unknown token", &lit, tok_id),
         }
     }
 }
@@ -1639,9 +2049,4 @@ pub(crate) fn format_parser_diagnostic(d: &Diagnostic) -> String {
     } else {
         d.msg.clone()
     }
-}
-
-#[allow(dead_code)]
-fn _unused_mysql_import() {
-    let _ = mysql::ErrParse;
 }

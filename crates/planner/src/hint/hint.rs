@@ -4,10 +4,10 @@
 //! `ParseStmtHints`, `ParsePlanHints` and the `PlanHints` lookups. `StmtHints` itself lives
 //! in `tidb_sessionctx::hint` (the statement context embeds it).
 //!
-//! The Rust parser keeps `ast::TableOptimizerHint` opaque: it does not parse the hint
-//! grammar (`hintparser.y`). So every place where Go reads the contents of a hint (a
-//! non-empty hint list) is a boundary stub `blocked-by:D02.2` at the place Go takes the
-//! branch; an empty list gives exactly Go's values.
+//! `ast::TableOptimizerHint` is now parsed by `tidb_parser::hint_parser`, while the
+//! planner-side hint translation (`ParseStmtHints` / `ParsePlanHints`) is still pending
+//! wiring (Step 3 of #832). Non-empty hint lists remain behind boundary stubs until that
+//! wiring lands; an empty list gives Go's values.
 
 // The join preference bits of `hint.go`'s `iota` block (`uint`, M-INT: u64), in Go's order;
 // PreferHashAgg / PreferStreamAgg below continue the same block (1 << 25, 1 << 26).

@@ -154,14 +154,14 @@ impl Visit for CacheableChecker<'_> {
 
 impl CacheableChecker<'_> {
     /// Enter implements Visitor interface. Returns skipChildren.
-    // go: cacheableChecker.Enter L2 (the hint names are not parsed in the Rust AST, D13.3; DELETE / UPDATE / INSERT are not in it)
+    // go: cacheableChecker.Enter L2 (planner hint wiring pending, D13.3; DELETE / UPDATE / INSERT are not in it)
     fn enter(&mut self, input: CNode<'_>) -> bool {
         match input {
             CNode::Select(node) => {
                 if !node.table_hints.is_empty() {
                     // for _, hints := range node.TableHints { if hints.HintName.L ==
-                    // h.HintIgnorePlanCache { ... "ignore plan cache by hint" } }: the hint
-                    // names are not parsed in the Rust AST.
+                    // h.HintIgnorePlanCache { ... "ignore plan cache by hint" } }: planner
+                    // hint wiring is pending (Step 3 of #832).
                     // glue: blocked-by:D13.3 (the optimizer hints of a SELECT)
                     self.err = Some(blocked("D13.3", "optimizer hints (ignore_plan_cache)"));
                     self.cacheable = false;
