@@ -121,11 +121,11 @@ pub trait Executor: Send {
     /// Returns the live output `Schema`, propagating dynamic `VARCHAR` `Flen` updates
     /// computed during [`Executor::next`] (`ShowExec.Next` in Go mutates shared `*FieldType`
     /// pointers in place; `N13` keeps plans immutable and propagates widened lengths through
-    /// unary operators to `RecordSet::fields`).
+    /// parent operators to `RecordSet::fields`).
     // glue: N13 live schema accessor for dynamic ShowExec VARCHAR flen widening
     fn runtime_schema(&self) -> Schema {
         let mut schema = self.schema();
-        if let [child] = self.all_children() {
+        for child in self.all_children() {
             let child_schema = child.runtime_schema();
             for col in &mut schema.columns {
                 if tidb_types::etc::is_type_varchar(col.ret_type.get_type())

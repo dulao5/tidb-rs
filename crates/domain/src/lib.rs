@@ -25,7 +25,8 @@ pub mod upgrade_guard;
 
 pub use bind_info::{
     BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot,
-    DEFAULT_BIND_INFO_LEASE, load_bind_info_snapshot, parse_bind_info_lease,
+    DEFAULT_BIND_INFO_LEASE, load_bind_info_snapshot, load_bind_info_snapshot_with_loc,
+    parse_bind_info_lease,
 };
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, DEFAULT_STATS_LEASE,

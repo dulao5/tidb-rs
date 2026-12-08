@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
-use tidb_base::gostd::time::{parse_duration, utc};
+use tidb_base::gostd::time::{Location, parse_duration, utc};
 use tidb_base::mysql::has_pri_key_flag;
 use tidb_infoschema::InfoCache;
 use tidb_infoschema::infoschema_v2::Ctx;
@@ -112,7 +112,7 @@ pub struct BindInfoRow {
     pub plan_digest: String,
 }
 
-/// Canonical fingerprint of surviving enabled bindings so unchanged periodic reloads keep
+/// Canonical fingerprint of surviving non-deleted bindings so unchanged periodic reloads keep
 /// the existing [`BindInfoSnapshot`] (and its lazily compiled `HintsSet` caches).
 type SnapshotFingerprint = Vec<(
     String,
@@ -121,11 +121,15 @@ type SnapshotFingerprint = Vec<(
     String,
     String,
     String,
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    String,
     String,
     String,
 )>;
 
-/// Immutable snapshot of currently enabled global SQL bindings from `mysql.bind_info`.
+/// Immutable snapshot of global SQL bindings from `mysql.bind_info`.
 #[derive(Clone, Debug, Default)]
 pub struct BindInfoSnapshot {
     /// Exact normalized binding digests (`mysql.bind_info.sql_digest` or
@@ -133,9 +137,12 @@ pub struct BindInfoSnapshot {
     exact_entries: HashMap<String, Arc<SqlBindingEntry>>,
     /// Fuzzy digest (`RestoreWithoutDB` + `NormalizeDigestForBinding`) -> enabled entries.
     fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>>,
+    /// All surviving non-`"deleted"` global bindings (including `"disabled"`), sorted descending
+    /// by `(update_time, create_time)` for `SHOW GLOBAL BINDINGS` (`pkg/executor/show.go:343-350`).
+    all_entries: Vec<Arc<SqlBindingEntry>>,
     /// Number of surviving enabled binding rows in this snapshot.
     enabled_count: usize,
-    /// Sorted canonical metadata fingerprint of surviving enabled rows.
+    /// Sorted canonical metadata fingerprint of surviving non-deleted rows.
     fingerprint: SnapshotFingerprint,
 }
 
@@ -144,8 +151,8 @@ impl BindInfoSnapshot {
     ///
     /// Reconciles multiple rows per `(sql_digest, bind_sql)` in `(update_time, create_time)`
     /// ascending order (mirroring Go's `LoadFromStorageToCache` + `merge` +
-    /// `removeDeletedBindings`), keeping only rows whose final status is `"enabled"` or
-    /// `"using"`.
+    /// `removeDeletedBindings`), keeping all non-`"deleted"` rows in [`Self::all_bindings`] and
+    /// indexing rows whose final status is `"enabled"` or `"using"` for plan matching.
     // glue: reconcile mysql.bind_info rows into an immutable lookup snapshot
     pub fn from_rows(mut rows: Vec<BindInfoRow>) -> Self {
         rows.sort_by(|a, b| {
@@ -156,11 +163,11 @@ impl BindInfoSnapshot {
             compare_time(&a.create_time, &b.create_time)
         });
 
-        // Reconcile per `(sql_digest, bind_sql)` in ascending `(update_time, create_time)`
+        // Reconcile per `(effective_digest, bind_sql)` in ascending `(update_time, create_time)`
         // order: a newer `deleted` / `disabled` row replaces an older `enabled` row and vice
         // versa (Go `merge` compares `UpdateTime >= 0` on matching bindings).
-        let mut latest: HashMap<(String, String), BindInfoRow> = HashMap::new();
-        for mut row in rows {
+        let mut latest: HashMap<(String, String), (String, BindInfoRow)> = HashMap::new();
+        for row in rows {
             if row.original_sql == BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK
                 || row.source.eq_ignore_ascii_case("builtin")
                 || row.status.eq_ignore_ascii_case("builtin")
@@ -174,24 +181,24 @@ impl BindInfoSnapshot {
             } else {
                 continue;
             };
-            row.sql_digest = effective_digest.clone();
-            let key = (effective_digest, row.bind_sql.clone());
+            let key = (effective_digest.clone(), row.bind_sql.clone());
             match latest.get(&key) {
-                Some(prev)
+                Some((_, prev))
                     if compare_time(&row.update_time, &prev.update_time) == CmpOrdering::Less => {}
                 _ => {
-                    latest.insert(key, row);
+                    latest.insert(key, (effective_digest, row));
                 }
             }
         }
 
-        // Deterministic ordering of surviving enabled rows (Go LoadFromStorageToCache orders
-        // by update_time, create_time; break ties by sql_digest, bind_sql).
-        let mut surviving: Vec<BindInfoRow> = latest
+        // Deterministic ascending ordering of surviving non-deleted rows (Go
+        // LoadFromStorageToCache + removeDeletedBindings orders by update_time, create_time;
+        // break ties by effective_digest, bind_sql).
+        let mut surviving: Vec<(String, BindInfoRow)> = latest
             .into_values()
-            .filter(|r| is_binding_enabled(&r.status))
+            .filter(|(_, r)| r.status != "deleted")
             .collect();
-        surviving.sort_by(|a, b| {
+        surviving.sort_by(|(da, a), (db, b)| {
             let u = compare_time(&a.update_time, &b.update_time);
             if u != CmpOrdering::Equal {
                 return u;
@@ -200,15 +207,16 @@ impl BindInfoSnapshot {
             if c != CmpOrdering::Equal {
                 return c;
             }
-            (&a.sql_digest, &a.bind_sql).cmp(&(&b.sql_digest, &b.bind_sql))
+            (da, &a.bind_sql).cmp(&(db, &b.bind_sql))
         });
 
         let mut exact_entries: HashMap<String, Arc<SqlBindingEntry>> = HashMap::new();
         let mut fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>> = HashMap::new();
+        let mut all_entries: Vec<Arc<SqlBindingEntry>> = Vec::with_capacity(surviving.len());
         let mut fingerprint: SnapshotFingerprint = Vec::with_capacity(surviving.len());
-        let enabled_count = surviving.len();
+        let mut enabled_count = 0usize;
 
-        for row in surviving {
+        for (effective_digest, row) in surviving {
             // Go global_handle.go:556-562: map "using" -> "enabled", lowercase Db.
             let status = if row.status == "using" {
                 "enabled".to_owned()
@@ -216,76 +224,85 @@ impl BindInfoSnapshot {
                 row.status
             };
             let default_db = row.default_db.to_lowercase();
-            let parse_opts =
-                ParseOptions::default().with_charsets("utf8mb4", &row.charset, &row.collation);
+            let enabled = is_binding_enabled(&status);
 
             fingerprint.push((
+                effective_digest.clone(),
                 row.sql_digest.clone(),
                 row.original_sql.clone(),
                 row.bind_sql.clone(),
                 default_db.clone(),
                 status.clone(),
+                row.create_time.string(),
+                row.update_time.string(),
                 row.charset.clone(),
                 row.collation.clone(),
+                row.source.clone(),
                 row.plan_digest.clone(),
             ));
 
             let mut is_universal = default_db == "*";
-            // Keep parsed schemas verbatim (no default_db rewrite): Go's CollectTableNames
-            // leaves CTE references with schema "" so a CTE binding matches from any DB.
-            let parsed = match parse_fuzzy_binding(&row.bind_sql, &parse_opts) {
-                ParsedBindingSql::Ok {
-                    fuzzy_digest,
-                    table_names,
-                } => Ok((fuzzy_digest, table_names)),
-                first_err => match parse_fuzzy_binding(&row.original_sql, &parse_opts) {
+            let (fuzzy_digest, table_names, unported_ast) = if enabled {
+                let parse_opts =
+                    ParseOptions::default().with_charsets("utf8mb4", &row.charset, &row.collation);
+                // Keep parsed schemas verbatim (no default_db rewrite): Go's CollectTableNames
+                // leaves CTE references with schema "" so a CTE binding matches from any DB.
+                let parsed = match parse_fuzzy_binding(&row.bind_sql, &parse_opts) {
                     ParsedBindingSql::Ok {
                         fuzzy_digest,
                         table_names,
-                    } => {
-                        // `original_sql` parsed cleanly but `bind_sql` did not: keep `unported_ast`
-                        // accurate so planner can skip Go-invalid `bind_sql` vs fail-closed unported AST.
-                        let unported = matches!(first_err, ParsedBindingSql::UnportedAst);
-                        Err((Some((fuzzy_digest, table_names)), unported))
-                    }
-                    second_err => {
-                        let unported = matches!(first_err, ParsedBindingSql::UnportedAst)
-                            || matches!(second_err, ParsedBindingSql::UnportedAst);
-                        Err((None, unported))
-                    }
-                },
-            };
+                    } => Ok((fuzzy_digest, table_names)),
+                    first_err => match parse_fuzzy_binding(&row.original_sql, &parse_opts) {
+                        ParsedBindingSql::Ok {
+                            fuzzy_digest,
+                            table_names,
+                        } => {
+                            // `original_sql` parsed cleanly but `bind_sql` did not: keep `unported_ast`
+                            // accurate so planner can skip Go-invalid `bind_sql` vs fail-closed unported AST.
+                            let unported = matches!(first_err, ParsedBindingSql::UnportedAst);
+                            Err((Some((fuzzy_digest, table_names)), unported))
+                        }
+                        second_err => {
+                            let unported = matches!(first_err, ParsedBindingSql::UnportedAst)
+                                || matches!(second_err, ParsedBindingSql::UnportedAst);
+                            Err((None, unported))
+                        }
+                    },
+                };
 
-            let (fuzzy_digest, table_names, unported_ast) = match parsed {
-                Ok((fd, tbls)) => {
-                    if tbls.iter().any(|(s, _)| s == "*") {
-                        is_universal = true;
+                match parsed {
+                    Ok((fd, tbls)) => {
+                        if tbls.iter().any(|(s, _)| s == "*") {
+                            is_universal = true;
+                        }
+                        (fd, tbls, false)
                     }
-                    (fd, tbls, false)
+                    Err((Some((fd, tbls)), unported)) => {
+                        if tbls.iter().any(|(s, _)| s == "*") {
+                            is_universal = true;
+                        }
+                        (fd, tbls, unported)
+                    }
+                    Err((None, unported)) => {
+                        if row.original_sql.contains("`*` .") {
+                            is_universal = true;
+                        }
+                        if WARNED_UNPARSABLE_BINDINGS
+                            .lock()
+                            .insert(effective_digest.clone())
+                        {
+                            tidb_base::log_warn!(
+                                "failed to parse mysql.bind_info row for fuzzy matching; falling back to exact digest",
+                                "sqlDigest" => effective_digest.as_str(),
+                                "defaultDB" => default_db.as_str(),
+                                "isUniversal" => is_universal,
+                            );
+                        }
+                        (String::new(), Vec::new(), unported)
+                    }
                 }
-                Err((Some((fd, tbls)), unported)) => {
-                    if tbls.iter().any(|(s, _)| s == "*") {
-                        is_universal = true;
-                    }
-                    (fd, tbls, unported)
-                }
-                Err((None, unported)) => {
-                    if row.original_sql.contains("`*` .") {
-                        is_universal = true;
-                    }
-                    if WARNED_UNPARSABLE_BINDINGS
-                        .lock()
-                        .insert(row.sql_digest.clone())
-                    {
-                        tidb_base::log_warn!(
-                            "failed to parse mysql.bind_info row for fuzzy matching; falling back to exact digest",
-                            "sqlDigest" => row.sql_digest.as_str(),
-                            "defaultDB" => default_db.as_str(),
-                            "isUniversal" => is_universal,
-                        );
-                    }
-                    (String::new(), Vec::new(), unported)
-                }
+            } else {
+                (String::new(), Vec::new(), false)
             };
 
             let entry = Arc::new(SqlBindingEntry {
@@ -293,10 +310,13 @@ impl BindInfoSnapshot {
                 bind_sql: row.bind_sql,
                 default_db,
                 status,
+                create_time: row.create_time,
+                update_time: row.update_time,
                 charset: row.charset,
                 collation: row.collation,
                 source: row.source,
-                sql_digest: row.sql_digest.clone(),
+                sql_digest: effective_digest.clone(),
+                raw_sql_digest: row.sql_digest,
                 plan_digest: row.plan_digest,
                 fuzzy_digest: fuzzy_digest.clone(),
                 table_names,
@@ -306,20 +326,39 @@ impl BindInfoSnapshot {
                 compiled_hints: OnceLock::new(),
             });
 
-            if !fuzzy_digest.is_empty() {
-                fuzzy_entries
-                    .entry(fuzzy_digest)
-                    .or_default()
-                    .push(Arc::clone(&entry));
+            if enabled {
+                enabled_count += 1;
+                if !fuzzy_digest.is_empty() {
+                    fuzzy_entries
+                        .entry(fuzzy_digest)
+                        .or_default()
+                        .push(Arc::clone(&entry));
+                }
+                if !is_universal {
+                    exact_entries.insert(effective_digest, Arc::clone(&entry));
+                }
             }
-            if !is_universal {
-                exact_entries.insert(row.sql_digest, entry);
-            }
+            all_entries.push(entry);
         }
+
+        // Go `ShowExec.fetchShowBind` (`pkg/executor/show.go:343-350`): sort descending by
+        // `(UpdateTime, CreateTime)`.
+        all_entries.sort_by(|a, b| {
+            let u = compare_time(&b.update_time, &a.update_time);
+            if u != CmpOrdering::Equal {
+                return u;
+            }
+            let c = compare_time(&b.create_time, &a.create_time);
+            if c != CmpOrdering::Equal {
+                return c;
+            }
+            (&a.sql_digest, &a.bind_sql).cmp(&(&b.sql_digest, &b.bind_sql))
+        });
 
         Self {
             exact_entries,
             fuzzy_entries,
+            all_entries,
             enabled_count,
             fingerprint,
         }
@@ -329,6 +368,14 @@ impl BindInfoSnapshot {
     // glue: diagnostic count of enabled bindings
     pub fn enabled_count(&self) -> usize {
         self.enabled_count
+    }
+
+    /// All surviving non-`"deleted"` global bindings sorted descending by
+    /// `(update_time, create_time)` (mirrors `BindHandle().GetAllGlobalBindings()` +
+    /// `ShowExec.fetchShowBind`'s `sort.Slice`).
+    // glue: list all non-deleted global bindings for SHOW GLOBAL BINDINGS
+    pub fn all_bindings(&self) -> Vec<Arc<SqlBindingEntry>> {
+        self.all_entries.clone()
     }
 
     /// Returns candidate enabled global bindings matching `fuzzy_digest` (and an optional
@@ -447,6 +494,13 @@ impl BindInfoCache {
         self.load().enabled_count > 0
     }
 
+    /// Returns all surviving non-`"deleted"` global bindings sorted descending by
+    /// `(update_time, create_time)` for `SHOW GLOBAL BINDINGS`.
+    // glue: synchronous list of all non-deleted global bindings
+    pub fn all_bindings(&self) -> Vec<Arc<SqlBindingEntry>> {
+        self.load().all_bindings()
+    }
+
     /// Looks up candidate enabled bindings in the latest loaded snapshot.
     // glue: synchronous candidate lookup called by DomainAccessor::sql_binding_candidates
     pub fn candidates(
@@ -477,17 +531,31 @@ impl BindInfoCache {
     }
 }
 
-/// Scans `mysql.bind_info` directly from TiKV at a consistent snapshot and builds a
-/// [`BindInfoSnapshot`].
+/// Scans `mysql.bind_info` directly from TiKV at a consistent snapshot (decoding `TIMESTAMP`
+/// columns in UTC) and builds a [`BindInfoSnapshot`].
 ///
 /// Returns `Ok(None)` when `InfoSchema` is not initialized or `mysql.bind_info` does not
 /// exist in the schema (e.g. stripped mock stores in unrelated unit tests) without opening a
 /// KV snapshot.
-// glue: direct-KV full scan of mysql.bind_info
+// glue: direct-KV full scan of mysql.bind_info (UTC convenience wrapper)
 pub async fn load_bind_info_snapshot(
     store: &Arc<dyn Storage>,
     info_cache: &InfoCache,
     policy: &MetaReadPolicy,
+) -> Result<Option<BindInfoSnapshot>, Error> {
+    let loc = utc();
+    load_bind_info_snapshot_with_loc(store, info_cache, policy, &loc).await
+}
+
+/// Like [`load_bind_info_snapshot`], decoding `mysql.bind_info` `TIMESTAMP(3)` columns in `loc`
+/// (Go's pooled internal `do.sysSessionPool` session timezone latched once via
+/// `loadCommonGlobalVariablesIfNeeded` / `CommonGlobalLoaded`).
+// glue: direct-KV full scan of mysql.bind_info with explicit timestamp Location
+pub async fn load_bind_info_snapshot_with_loc(
+    store: &Arc<dyn Storage>,
+    info_cache: &InfoCache,
+    policy: &MetaReadPolicy,
+    loc: &Arc<Location>,
 ) -> Result<Option<BindInfoSnapshot>, Error> {
     let Some(is) = info_cache.get_latest() else {
         return Ok(None);
@@ -518,7 +586,6 @@ pub async fn load_bind_info_snapshot(
 
     let start = tc::gen_table_record_prefix(tbl.id);
     let end = start.prefix_next();
-    let loc = utc();
     let mut it = snap.iter(&start, &end).await?;
     let mut rows = Vec::new();
     let mut steps = 0usize;
@@ -526,7 +593,7 @@ pub async fn load_bind_info_snapshot(
         let key_bytes = &it.key().0;
         if tc::is_record_key(key_bytes) {
             let decoded =
-                decode_record_datums(key_bytes, it.value(), &col_types, &handle_cols, &loc)?;
+                decode_record_datums(key_bytes, it.value(), &col_types, &handle_cols, loc)?;
             rows.push(schema.decode(&decoded)?);
         }
         it.next().await?;

@@ -42,6 +42,7 @@ use tidb_planner::core::resolve::TableNameW;
 use tidb_planner::core::show_predicate_extractor::ShowBaseExtractor;
 use tidb_privilege::PrivilegeManagerRef;
 use tidb_privilege::privileges::get_dynamic_privileges;
+use tidb_sessionctx::context::SqlBindingEntry;
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_statistics::handle::Handle as StatsHandle;
 use tidb_types::binary_literal::BinaryLiteral;
@@ -103,6 +104,10 @@ impl From<&str> for ShowCell<'_> {
     }
 }
 
+/// One pre-fetched global SQL binding paired with the `(schema_lower, table_lower)` references
+/// pre-extracted from its `BindSQL` AST (`ExecutorBuilder::build_show`).
+pub type PrecheckedGlobalBinding = (Arc<SqlBindingEntry>, Vec<(String, String)>);
+
 /// ShowExec represents a show executor.
 pub struct ShowExec {
     pub base: BaseExecutorV2,
@@ -142,6 +147,57 @@ pub struct ShowExec {
 
     pub import_job_id: Option<i64>,
     pub distribution_job_id: Option<i64>,
+
+    /// Pre-fetched and pre-parsed `(binding, table_names)` entries for `SHOW GLOBAL BINDINGS`
+    /// (`N2`: loaded at build time from `SessionContext::get_all_global_bindings`).
+    pub global_bindings: Vec<PrecheckedGlobalBinding>,
+}
+
+/// Checks whether every existing table referenced by a SQL binding's `BindSQL` grants
+/// `SelectPriv` to the active session (`pkg/executor/show.go:302-330`).
+struct VisibleChecker<'a> {
+    default_db: &'a str,
+    active_roles: &'a [RoleIdentity],
+    is: Option<&'a tidb_infoschema::InfoSchemaV2>,
+    manager: Option<&'a dyn tidb_privilege::PrivilegeManager>,
+    ok: bool,
+}
+
+impl VisibleChecker<'_> {
+    // go: visibleChecker.Enter L2 (walks pre-collected `*ast.TableName` nodes from `collect_table_names_checked`, which already honors Go's `skipChildren = true` on `TableName`)
+    async fn enter(&mut self, schema_l: &str, name_l: &str) -> bool {
+        let schema = if schema_l.is_empty() {
+            self.default_db
+        } else {
+            schema_l
+        };
+        let Some(is) = self.is else {
+            return true;
+        };
+        if !is
+            .table_exists(&CIStr::new(schema), &CIStr::new(name_l))
+            .await
+        {
+            return true;
+        }
+        if let Some(manager) = self.manager
+            && !manager.request_verification(
+                self.active_roles,
+                schema,
+                name_l,
+                "",
+                mysql::SelectPriv,
+            )
+        {
+            self.ok = false;
+        }
+        true
+    }
+
+    // go: visibleChecker.Leave L1
+    fn leave(&self) -> bool {
+        true
+    }
 }
 
 /// `showInfo` represents the intermediate entry of `SHOW [FULL] TABLES`.
@@ -213,6 +269,8 @@ pub(crate) fn check_show_columns_supported(
         Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
         None => (String::new(), None),
     };
+    // NOTE: keep this column-selection and filter loop (`extended`, `field_filter`,
+    // `field_pattern_like`) in sync with `ShowExec::fetch_show_columns` below.
     let cols = if extended {
         tbl.cols()
     } else {
@@ -303,7 +361,15 @@ impl ShowExec {
             extended,
             import_job_id,
             distribution_job_id,
+            global_bindings: Vec::new(),
         }
+    }
+
+    /// Attaches pre-fetched and pre-parsed global bindings for `SHOW GLOBAL BINDINGS`.
+    // glue: attach build-time global bindings snapshot onto ShowExec
+    pub fn with_global_bindings(mut self, bindings: Vec<PrecheckedGlobalBinding>) -> Self {
+        self.global_bindings = bindings;
+        self
     }
 
     // go: ShowExec.fetchAll L2 (unported ShowStmtType variants stop at ExecutorBuilder::build before Open)
@@ -325,8 +391,50 @@ impl ShowExec {
             ShowStmtType::Privileges => self.fetch_show_privileges(),
             ShowStmtType::Tables => self.fetch_show_tables().await,
             ShowStmtType::Builtins => self.fetch_show_builtins(),
+            ShowStmtType::Bindings => self.fetch_show_bind().await,
             _ => Ok(()),
         }
+    }
+
+    // go: ShowExec.fetchShowBind L2 (session bindings are always empty on a read-only node; global bindings are pre-loaded and pre-parsed in ExecutorBuilder::build_show)
+    async fn fetch_show_bind(&mut self) -> Result<(), Error> {
+        if !self.global_scope {
+            return Ok(());
+        }
+        // `SessionContext::get_all_global_bindings` / `BindInfoSnapshot::all_bindings` already
+        // delivers global bindings sorted descending by `(UpdateTime, CreateTime)` (matching Go
+        // `bindCache.GetAllBindings`).
+        let bindings = std::mem::take(&mut self.global_bindings);
+        for (hint, table_names) in bindings {
+            let mut checker = VisibleChecker {
+                default_db: &hint.default_db,
+                active_roles: &self.active_roles,
+                is: self.is.as_deref(),
+                manager: self.privilege_manager.as_deref(),
+                ok: true,
+            };
+            for (schema_l, name_l) in &table_names {
+                let _ = checker.enter(schema_l, name_l).await;
+                let _ = checker.leave();
+            }
+            if !checker.ok {
+                continue;
+            }
+            self.append_row(&[
+                ShowCell::Str(hint.original_sql.clone()),
+                ShowCell::Str(hint.bind_sql.clone()),
+                ShowCell::Str(hint.default_db.clone()),
+                ShowCell::Str(hint.status.clone()),
+                ShowCell::Time(hint.create_time),
+                ShowCell::Time(hint.update_time),
+                ShowCell::Str(hint.charset.clone()),
+                ShowCell::Str(hint.collation.clone()),
+                ShowCell::Str(hint.source.clone()),
+                ShowCell::Str(hint.raw_sql_digest.clone()),
+                ShowCell::Str(hint.plan_digest.clone()),
+            ]);
+        }
+        Ok(())
     }
 
     // go: ShowExec.fetchShowDatabases L1
@@ -362,6 +470,7 @@ impl ShowExec {
         Ok(())
     }
 
+    /// Go's `fetchShowOpenTables` (`pkg/executor/show.go:425`) is also a no-op returning no rows.
     // go: ShowExec.fetchShowOpenTables L1
     fn fetch_show_open_tables(&mut self) -> Result<(), Error> {
         Ok(())
@@ -536,6 +645,8 @@ impl ShowExec {
 
         try_fill_view_column_type(tb.meta())?;
 
+        // NOTE: keep this column-selection and filter loop (`self.extended`, `field_filter`,
+        // `field_patterns_like`) in sync with `check_show_columns_supported` above.
         let cols = if self.extended {
             tb.cols()
         } else {
@@ -1148,7 +1259,7 @@ impl Executor for ShowExec {
 
     /// Next implements the Executor Next interface.
     // go: ShowExec.Next L1
-    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         req.grow_and_reset(self.max_chunk_size().max(0) as usize);
         if self.result.is_none() {
             self.result = Some(exec::new_first_chunk(self));
@@ -1171,6 +1282,7 @@ impl Executor for ShowExec {
                     if max_flen > col.ret_type.get_flen() {
                         let c = Arc::make_mut(col);
                         Arc::make_mut(&mut c.ret_type).set_flen(max_flen);
+                        ctx.record_show_widened_flen(c.unique_id, max_flen);
                         widened = true;
                     }
                 }

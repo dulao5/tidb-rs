@@ -1169,6 +1169,7 @@ impl Runner<'_> {
                     .filter(|_| mysqltest::reads_last_plan_source(sql));
                 let plan_shown = conn.plan_diverged.iter().find(|(var, _)| {
                     mysqltest::reads_plan(sql)
+                        || (*var == SESSION_BINDING && mysqltest::shows_session_bindings(sql))
                         || (*var != SESSION_BINDING && mysqltest::reads_session_var(sql, var))
                 });
                 let (hit, kind) = match conn.diverged.iter().next().or(plan_last_source) {

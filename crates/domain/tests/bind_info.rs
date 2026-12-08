@@ -543,3 +543,192 @@ async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
         SqlBindingLookup::None
     ));
 }
+
+#[tokio::test]
+async fn all_bindings_retains_disabled_sorts_descending_and_decodes_timezone() {
+    let t1 = make_time(2026, 2, 1, 1, 0, 0);
+    let t2 = make_time(2026, 2, 1, 1, 5, 0);
+    let t3 = make_time(2026, 2, 1, 1, 10, 0);
+
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+    let (orig_c, _) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `c` = 1");
+
+    let row_a = make_row(
+        orig_a,
+        "SELECT * FROM `test`.`t` USE INDEX (`idx_a`) WHERE `a` = 1",
+        "test",
+        "disabled",
+        t1,
+        t2,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT * FROM `test`.`t` USE INDEX (`idx_b`) WHERE `b` = 1",
+        "test",
+        "using",
+        t2,
+        t2,
+        "manual",
+        dig_b.string(),
+    );
+    // Empty raw sql_digest in storage: `raw_sql_digest` stays "" while `sql_digest` is derived.
+    let row_c = make_row(
+        orig_c,
+        "SELECT * FROM `test`.`t` WHERE `c` = 1",
+        "test",
+        "enabled",
+        t1,
+        t3,
+        "capture",
+        "",
+    );
+    let row_del = make_row(
+        "select * from `test` . `t` where `d` = ?",
+        "SELECT * FROM `test`.`t` WHERE `d` = 1",
+        "test",
+        "deleted",
+        t1,
+        t3,
+        "manual",
+        "dead0000",
+    );
+
+    let snap = BindInfoSnapshot::from_rows(vec![row_a.clone(), row_b, row_c, row_del]);
+    assert_eq!(
+        snap.enabled_count(),
+        2,
+        "disabled and deleted rows must not count as enabled"
+    );
+    assert!(
+        !match_sql(&snap, "SELECT * FROM t WHERE a = 9", "test", false),
+        "disabled binding must not match queries"
+    );
+    let all = snap.all_bindings();
+    assert_eq!(all.len(), 3, "deleted must be excluded, disabled kept");
+    // Descending by (update_time, create_time): row_c (u=t3) -> row_b (u=t2, c=t2) -> row_a (u=t2, c=t1).
+    assert_eq!(all[0].source, "capture");
+    assert_eq!(all[0].raw_sql_digest, "");
+    assert!(!all[0].sql_digest.is_empty());
+    assert_eq!(all[1].status, "enabled");
+    assert_eq!(all[1].raw_sql_digest, dig_b.string());
+    assert_eq!(all[2].status, "disabled");
+    assert_eq!(all[2].raw_sql_digest, dig_a.string());
+
+    // Verify `load_bind_info_snapshot_with_loc` decodes UTC-encoded TIMESTAMP in +08:00 (+8 hours).
+    let store = Arc::new(common::MvccStore::default());
+    store
+        .states
+        .write()
+        .push((10, Arc::new(snapshot_with_bind_info_rows(&[(1, row_a)]))));
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+    let plus8 = tidb_base::gostd::time::fixed_zone("+08:00", 8 * 3600);
+    let snap_tz = tidb_domain::load_bind_info_snapshot_with_loc(
+        &(Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>),
+        domain.info_cache(),
+        &domain.meta_read_policy(),
+        &plus8,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let entries = snap_tz.all_bindings();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].create_time.string(), b"2026-02-01 09:00:00");
+    assert_eq!(entries[0].update_time.string(), b"2026-02-01 09:05:00");
+}
+
+#[tokio::test]
+async fn domain_latches_bind_info_time_zone_across_global_time_zone_changes() {
+    use std::collections::HashMap;
+    use tidb_systable::sysvar_cache::SysVarCache;
+
+    let t1 = make_time(2026, 2, 1, 1, 0, 0);
+    let t2 = make_time(2026, 2, 1, 1, 5, 0);
+    let t3 = make_time(2026, 2, 1, 1, 10, 0);
+
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+
+    let row_a = make_row(
+        orig_a,
+        "SELECT * FROM `test`.`t` USE INDEX (`idx_a`) WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t2,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT * FROM `test`.`t` USE INDEX (`idx_b`) WHERE `b` = 1",
+        "test",
+        "enabled",
+        t2,
+        t3,
+        "manual",
+        dig_b.string(),
+    );
+
+    let store = Arc::new(common::MvccStore::default());
+    store.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a.clone())])),
+    ));
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+
+    // 1. Server starts with `@@global.time_zone = '+02:00'`. First `reload_bind_info` latches
+    //    `+02:00`, matching Go's pooled internal `sysSessionPool` session (`CommonGlobalLoaded`).
+    let initial_cache = Arc::new(SysVarCache::new());
+    let mut rows = HashMap::new();
+    rows.insert("time_zone".to_owned(), "+02:00".to_owned());
+    initial_cache
+        .rebuild(None, &mut || Ok(rows.clone()))
+        .unwrap();
+    domain.set_sys_var_cache(initial_cache);
+
+    domain.reload_bind_info().await.unwrap();
+    let first = domain.bind_info_cache().all_bindings();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].create_time.string(), b"2026-02-01 03:00:00");
+    assert_eq!(first[0].update_time.string(), b"2026-02-01 03:05:00");
+
+    // 2. Client runs `SET GLOBAL time_zone = '+08:00'` and creates a new global binding (`row_b`).
+    //    `reload_and_list_global_bindings` must continue decoding BOTH existing and newly created
+    //    bindings in the latched initial `+02:00` timezone (NOT `+08:00`).
+    let updated_cache = Arc::new(SysVarCache::new());
+    rows.insert("time_zone".to_owned(), "+08:00".to_owned());
+    updated_cache
+        .rebuild(None, &mut || Ok(rows.clone()))
+        .unwrap();
+    domain.set_sys_var_cache(updated_cache);
+
+    store.states.write().push((
+        20,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a), (2, row_b)])),
+    ));
+
+    let after = domain.reload_and_list_global_bindings().await.unwrap();
+    assert_eq!(after.len(), 2);
+    // Descending order: row_b (update_time = t3 = 01:10 UTC -> 03:10 in +02:00), then row_a.
+    assert_eq!(after[0].create_time.string(), b"2026-02-01 03:05:00");
+    assert_eq!(after[0].update_time.string(), b"2026-02-01 03:10:00");
+    assert_eq!(after[1].create_time.string(), b"2026-02-01 03:00:00");
+    assert_eq!(after[1].update_time.string(), b"2026-02-01 03:05:00");
+}

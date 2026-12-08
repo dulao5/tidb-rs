@@ -641,6 +641,7 @@ impl ExecutorBuilder {
                 | T::Collation
                 | T::Privileges
                 | T::Builtins
+                | T::Bindings
         ) {
             return None;
         }
@@ -703,6 +704,58 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
+        let mut prechecked_bindings = Vec::new();
+        if v.contents.tp == T::Bindings && v.contents.global_scope {
+            let entries = match sctx.get_all_global_bindings().await {
+                Ok(entries) => entries,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            prechecked_bindings.reserve(entries.len());
+            for hint in entries {
+                let opts = tidb_parser::ParseOptions::default().with_charsets(
+                    "utf8mb4",
+                    &hint.charset,
+                    &hint.collation,
+                );
+                const ERR_PARSE_PREFIX: &str = "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use ";
+                let parsed = match tidb_parser::parse(&hint.bind_sql, &opts) {
+                    Ok(p) => p,
+                    Err(tidb_parser::ParseError::Semantic(ref d)) if d.code != 0 => {
+                        self.err =
+                            Some(tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone()));
+                        return None;
+                    }
+                    Err(pe) => {
+                        // Go `ShowExec.fetchShowBind` calls `parser.New().ParseOneStmt` directly
+                        // (without `session.Parse`'s `ErrParse` wrapper), returning `Scanner.Errorf`'s
+                        // raw `fmt.Errorf("line %d column %d near ...")`.
+                        let full = tidb_parser::format_parse_error(&hint.bind_sql, &pe);
+                        let err_bytes = full.error();
+                        let msg = String::from_utf8_lossy(&err_bytes);
+                        let raw = msg.strip_prefix("[parser:1064]").unwrap_or(&msg);
+                        let raw = raw.strip_prefix(ERR_PARSE_PREFIX).unwrap_or(raw);
+                        self.err = Some(tidb_base::errors::new(raw.to_owned()));
+                        return None;
+                    }
+                };
+                if parsed.stmts.len() != 1 {
+                    self.err =
+                        Some(tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax));
+                    return None;
+                }
+                let Some(tables) = tidb_parser::collect_table_names_checked(&parsed.stmts[0])
+                else {
+                    // Unported AST node (e.g. DML binding): stop cleanly before `Executor::open`
+                    // so `--new-stack=fallback` restores `StmtCheckpoint` and `visibleChecker`
+                    // never silently skips `SelectPriv` checks on unported statement types.
+                    return None;
+                };
+                prechecked_bindings.push((hint, tables));
+            }
+        }
         let vars = sctx.get_session_vars();
         let txn_start_ts = vars.state.txn_ctx.start_ts;
         let base = new_base_executor_v2(
@@ -715,35 +768,38 @@ impl ExecutorBuilder {
         let plan_ctx = sctx.get_plan_ctx();
         let pm = plan_ctx.privilege_manager;
         let stats_handle = plan_ctx.stats_handle;
-        Some(Box::new(crate::show::ShowExec::new(
-            base,
-            v.contents.tp,
-            v.contents.count_warnings_or_errors,
-            tidb_parser::model::CIStr::new(&v.contents.db_name),
-            v.contents.table.clone(),
-            v.contents.partition.clone(),
-            v.contents.column.clone(),
-            v.contents.index_name.clone(),
-            tidb_parser::model::CIStr::new(&v.contents.resource_group_name),
-            v.contents.flag,
-            v.contents.roles.clone(),
-            v.contents.user.clone(),
-            self.is.as_ref().map(Arc::clone),
-            expr_ctx,
-            tidb_base::mysql::SQLMode(vars.sql_mode),
-            vars.user.clone(),
-            vars.active_roles.clone(),
-            pm,
-            stats_handle,
-            txn_start_ts,
-            v.contents.full,
-            v.contents.if_not_exists,
-            v.contents.global_scope,
-            v.contents.extended,
-            v.extractor.clone(),
-            v.contents.import_job_id,
-            v.contents.distribution_job_id,
-        )))
+        Some(Box::new(
+            crate::show::ShowExec::new(
+                base,
+                v.contents.tp,
+                v.contents.count_warnings_or_errors,
+                tidb_parser::model::CIStr::new(&v.contents.db_name),
+                v.contents.table.clone(),
+                v.contents.partition.clone(),
+                v.contents.column.clone(),
+                v.contents.index_name.clone(),
+                tidb_parser::model::CIStr::new(&v.contents.resource_group_name),
+                v.contents.flag,
+                v.contents.roles.clone(),
+                v.contents.user.clone(),
+                self.is.as_ref().map(Arc::clone),
+                expr_ctx,
+                tidb_base::mysql::SQLMode(vars.sql_mode),
+                vars.user.clone(),
+                vars.active_roles.clone(),
+                pm,
+                stats_handle,
+                txn_start_ts,
+                v.contents.full,
+                v.contents.if_not_exists,
+                v.contents.global_scope,
+                v.contents.extended,
+                v.extractor.clone(),
+                v.contents.import_job_id,
+                v.contents.distribution_job_id,
+            )
+            .with_global_bindings(prechecked_bindings),
+        ))
     }
 
     /// buildExplain builds an explain executor.

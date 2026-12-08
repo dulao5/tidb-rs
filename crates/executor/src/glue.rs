@@ -246,6 +246,15 @@ pub trait SessionContext: Send {
     fn db_is_visible(&self, _db: &str) -> bool {
         true
     }
+    /// `domain.GetDomain(ctx).BindHandle().GetAllGlobalBindings()` for
+    /// `ShowExec.fetchShowBind` (`SHOW GLOBAL BINDINGS`). Reloads `mysql.bind_info` on live
+    /// domains so recently created/updated global bindings are visible without lease lag.
+    // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
+    fn get_all_global_bindings(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// `resolve.ResultField`: one column of a result set, as the protocol layer describes it.
