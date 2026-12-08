@@ -784,6 +784,16 @@ pub fn shows_session_bindings(sql: &str) -> bool {
         && (t(1) == "BINDINGS" || (matches!(t(1), "SESSION" | "LOCAL") && t(2) == "BINDINGS"))
 }
 
+/// Whether a statement is `SHOW STATS_HISTOGRAMS ..` (`pkg/executor/show_stats.go:265`).
+/// It dumps the instance's in-memory `StatsCache` (`Load_status` includes `allEvicted` entries
+/// created only on Go after Go-only DML / `ANALYZE`, and Go's `Total_mem_usage` / `Hist_mem_usage`
+/// reflect nondeterministic `Bounds.CopyConstruct` slice capacities).
+pub fn shows_stats_histograms(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    t(0) == "SHOW" && t(1) == "STATS_HISTOGRAMS"
+}
+
 /// Transaction effect of a statement that succeeded on A.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnEffect {
@@ -1423,6 +1433,395 @@ pub fn show_reads_hypo_indexes(sql: &str, db: &str) -> Option<(String, String)> 
         return None;
     }
     Some((target_db, table))
+}
+
+/// Optional literal `Db_name` / `Table_name` filters on `SHOW STATS_TOPN` or `SHOW STATS_BUCKETS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShowStatsFilter {
+    pub db_name: Option<String>,
+    pub table_name: Option<String>,
+}
+
+impl ShowStatsFilter {
+    pub fn matches_table(&self, db: &str, table: &str) -> bool {
+        self.db_name.as_deref().is_none_or(|d| d == db)
+            && self.table_name.as_deref().is_none_or(|t| t == table)
+    }
+}
+
+/// Parses `SHOW STATS_TOPN` or `SHOW STATS_BUCKETS` and any top-level `db_name = '...'` /
+/// `table_name = '...'` (or non-wildcard `LIKE '...'`) filters. Under `lite-init-stats = true`,
+/// both statements read `StatsCache` items loaded on demand by optimizer `SyncLoad`.
+pub fn shows_stats_topn_or_buckets(sql: &str) -> Option<ShowStatsFilter> {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    if !(t(0) == "SHOW" && matches!(t(1), "STATS_TOPN" | "STATS_BUCKETS")) {
+        return None;
+    }
+    let toks = sql::tokens(sql);
+    let mut filter = ShowStatsFilter::default();
+    for win in toks.windows(2) {
+        if win[0].depth == 0
+            && win[0].is_word(sql, "LIKE")
+            && win[1].depth == 0
+            && win[1].kind == TokenKind::Str
+        {
+            let pat = unquote(win[1].text(sql));
+            if !pat.contains('%') && !pat.contains('_') && !pat.contains('\\') {
+                filter.db_name = Some(pat.to_ascii_lowercase());
+            }
+        }
+    }
+    for win in toks.windows(3) {
+        if win[0].depth != 0 || win[1].depth != 0 || win[2].depth != 0 {
+            continue;
+        }
+        if win[1].kind != TokenKind::Punct || win[1].text(sql) != "=" {
+            continue;
+        }
+        let pair = if matches!(win[0].kind, TokenKind::Word | TokenKind::Quoted)
+            && win[2].kind == TokenKind::Str
+        {
+            Some((win[0].ident(sql), unquote(win[2].text(sql))))
+        } else if win[0].kind == TokenKind::Str
+            && matches!(win[2].kind, TokenKind::Word | TokenKind::Quoted)
+        {
+            Some((win[2].ident(sql), unquote(win[0].text(sql))))
+        } else {
+            None
+        };
+        if let Some((col, val)) = pair {
+            if col.eq_ignore_ascii_case("db_name") {
+                filter.db_name = Some(val.to_ascii_lowercase());
+            } else if col.eq_ignore_ascii_case("table_name") {
+                filter.table_name = Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    Some(filter)
+}
+
+/// DDL / stats statements that evict or drop in-memory `StatsCache` TopN and bucket entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatsCacheResetEffect {
+    ClearTables(Vec<(String, String)>),
+    ClearDatabase(String),
+}
+
+pub fn stats_cache_reset_effect(sql: &str, db: &str) -> Option<StatsCacheResetEffect> {
+    let chains = ident_chains(sql, Some(0));
+    let is_kw = |i: usize, kw: &str| {
+        chains
+            .get(i)
+            .is_some_and(|c| c.len() == 1 && c[0].eq_ignore_ascii_case(kw))
+    };
+    let resolve_table = |chain: &[String]| -> Option<(String, String)> {
+        match chain {
+            [t] if !db.is_empty() => Some((db.to_ascii_lowercase(), t.to_ascii_lowercase())),
+            [s, t] => Some((s.to_ascii_lowercase(), t.to_ascii_lowercase())),
+            _ => None,
+        }
+    };
+
+    if is_kw(0, "DROP") {
+        let mut i = 1;
+        if is_kw(i, "DATABASE") || is_kw(i, "SCHEMA") {
+            i += 1;
+            if is_kw(i, "IF") && is_kw(i + 1, "EXISTS") {
+                i += 2;
+            }
+            if let Some([d]) = chains.get(i).map(Vec::as_slice) {
+                return Some(StatsCacheResetEffect::ClearDatabase(d.to_ascii_lowercase()));
+            }
+            return None;
+        }
+        if is_kw(i, "TEMPORARY") {
+            i += 1;
+        }
+        if is_kw(i, "TABLE") {
+            i += 1;
+            if is_kw(i, "IF") && is_kw(i + 1, "EXISTS") {
+                i += 2;
+            }
+            let mut cleared = Vec::new();
+            while let Some(c) = chains.get(i) {
+                if c.len() == 1
+                    && (c[0].eq_ignore_ascii_case("RESTRICT")
+                        || c[0].eq_ignore_ascii_case("CASCADE"))
+                {
+                    break;
+                }
+                if let Some(pair) = resolve_table(c.as_slice()) {
+                    cleared.push(pair);
+                }
+                i += 1;
+            }
+            if !cleared.is_empty() {
+                return Some(StatsCacheResetEffect::ClearTables(cleared));
+            }
+        }
+        return None;
+    }
+
+    if is_kw(0, "TRUNCATE") {
+        let idx = if is_kw(1, "TABLE") { 2 } else { 1 };
+        let pair = resolve_table(chains.get(idx)?.as_slice())?;
+        return Some(StatsCacheResetEffect::ClearTables(vec![pair]));
+    }
+
+    if is_kw(0, "ANALYZE") {
+        let mut i = 1;
+        if is_kw(i, "LOCAL") || is_kw(i, "NO_WRITE_TO_BINLOG") {
+            i += 1;
+        }
+        if is_kw(i, "TABLE") {
+            i += 1;
+        }
+        let mut cleared = Vec::new();
+        while let Some(c) = chains.get(i) {
+            if c.len() == 1
+                && ["PARTITION", "INDEX", "ALL", "PREDICATE", "COLUMNS", "WITH"]
+                    .iter()
+                    .any(|kw| c[0].eq_ignore_ascii_case(kw))
+            {
+                break;
+            }
+            if let Some(pair) = resolve_table(c.as_slice()) {
+                cleared.push(pair);
+            }
+            i += 1;
+        }
+        if !cleared.is_empty() {
+            return Some(StatsCacheResetEffect::ClearTables(cleared));
+        }
+    }
+
+    None
+}
+
+/// Returns `(db, table)` pairs (lower-cased) referenced in `FROM`, `JOIN`, or `UPDATE` clauses of
+/// a statement whose planning on Go can trigger optimizer `SyncLoad` (`SELECT`, `WITH`,
+/// `EXPLAIN`/`DESC` of a query, `UPDATE`, `DELETE`, or `INSERT`/`REPLACE ... SELECT`).
+pub fn stats_syncload_tables(sql: &str, db: &str) -> Vec<(String, String)> {
+    let w = words(sql);
+    let Some(first) = w.first() else {
+        return Vec::new();
+    };
+    let plans_query = match first.text.as_str() {
+        "SELECT" | "WITH" | "UPDATE" | "DELETE" => true,
+        "INSERT" | "REPLACE" => w
+            .iter()
+            .skip(1)
+            .any(|x| matches!(x.text.as_str(), "SELECT" | "WITH")),
+        "EXPLAIN" | "DESC" | "DESCRIBE" => w.iter().skip(1).any(|x| {
+            matches!(
+                x.text.as_str(),
+                "SELECT" | "WITH" | "TABLE" | "UPDATE" | "DELETE" | "INSERT" | "REPLACE"
+            )
+        }),
+        _ => false,
+    };
+    if !plans_query {
+        return Vec::new();
+    }
+
+    let toks = sql::tokens(sql);
+    let mut subquery_depths = std::collections::BTreeSet::from([0u32]);
+    for win in toks.windows(2) {
+        if win[0].kind == TokenKind::Punct
+            && win[0].text(sql) == "("
+            && (win[1].is_word(sql, "SELECT")
+                || win[1].is_word(sql, "WITH")
+                || win[1].is_word(sql, "TABLE"))
+        {
+            subquery_depths.insert(win[1].depth);
+        }
+    }
+
+    const CLAUSE_STOP: &[&str] = &[
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "WINDOW",
+        "ORDER",
+        "LIMIT",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
+        "SET",
+        "INTO",
+        "FOR",
+        "LOCK",
+        "ON",
+        "USING",
+        "LEFT",
+        "RIGHT",
+        "INNER",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "JOIN",
+        "STRAIGHT_JOIN",
+    ];
+    const TABLE_MODIFIERS: &[&str] = &["LOW_PRIORITY", "QUICK", "IGNORE", "ONLY"];
+
+    let read_table_ref = |mut idx: usize, cur_depth: u32| -> (Option<(String, String)>, usize) {
+        while let Some(t) = toks.get(idx) {
+            if t.depth == cur_depth
+                && t.kind == TokenKind::Word
+                && TABLE_MODIFIERS
+                    .iter()
+                    .any(|m| t.text(sql).eq_ignore_ascii_case(m))
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(t0) = toks.get(idx) else {
+            return (None, idx);
+        };
+        if t0.depth != cur_depth || !matches!(t0.kind, TokenKind::Word | TokenKind::Quoted) {
+            return (None, idx);
+        }
+        if t0.kind == TokenKind::Word
+            && CLAUSE_STOP
+                .iter()
+                .any(|kw| t0.text(sql).eq_ignore_ascii_case(kw))
+        {
+            return (None, idx);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if t0.kind == TokenKind::Word {
+            for seg in t0.text(sql).split('.').filter(|s| !s.is_empty()) {
+                parts.push(seg.to_string());
+            }
+        } else {
+            parts.push(unquote(t0.text(sql)));
+        }
+        let mut after_dot = t0.kind == TokenKind::Word && t0.text(sql).ends_with('.');
+        idx += 1;
+        while let Some(t) = toks.get(idx) {
+            if t.depth != cur_depth {
+                break;
+            }
+            if !after_dot && t.kind == TokenKind::Punct && t.text(sql) == "." {
+                after_dot = true;
+                idx += 1;
+                continue;
+            }
+            if after_dot && matches!(t.kind, TokenKind::Word | TokenKind::Quoted) {
+                if t.kind == TokenKind::Word {
+                    for seg in t.text(sql).split('.').filter(|s| !s.is_empty()) {
+                        parts.push(seg.to_string());
+                    }
+                    after_dot = t.text(sql).ends_with('.');
+                } else {
+                    parts.push(unquote(t.text(sql)));
+                    after_dot = false;
+                }
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        let pair = match parts.as_slice() {
+            [tbl] if !db.is_empty() => Some((db.to_ascii_lowercase(), tbl.to_ascii_lowercase())),
+            [sch, tbl, ..] => Some((sch.to_ascii_lowercase(), tbl.to_ascii_lowercase())),
+            _ => None,
+        };
+        (pair, idx)
+    };
+
+    let mut out = Vec::new();
+    let mut push = |(d, t): (String, String)| {
+        let pair = (d, t);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+
+    let mut i = 0;
+    while let Some(tok) = toks.get(i) {
+        let prev_word = i
+            .checked_sub(1)
+            .and_then(|p| toks.get(p))
+            .filter(|p| p.kind == TokenKind::Word)
+            .map(|p| p.text(sql));
+        let is_from = tok.is_word(sql, "FROM") && subquery_depths.contains(&tok.depth);
+        let is_join = tok.is_word(sql, "JOIN") || tok.is_word(sql, "STRAIGHT_JOIN");
+        let is_update = tok.depth == 0
+            && tok.is_word(sql, "UPDATE")
+            && !prev_word
+                .is_some_and(|w| w.eq_ignore_ascii_case("FOR") || w.eq_ignore_ascii_case("KEY"));
+
+        if !(is_from || is_join || is_update) {
+            i += 1;
+            continue;
+        }
+
+        let cur_depth = tok.depth;
+        i += 1;
+        loop {
+            let (pair, next_i) = read_table_ref(i, cur_depth);
+            if let Some(pair) = pair {
+                push(pair);
+                i = next_i;
+            } else if toks.get(i).is_some_and(|t| {
+                t.depth > cur_depth || (t.depth == cur_depth && t.text(sql) == "(")
+            }) {
+                // Derived table or parenthesized join: advance until back to cur_depth past ')'.
+                i += 1;
+                while let Some(t) = toks.get(i) {
+                    if t.depth < cur_depth {
+                        break;
+                    }
+                    if t.depth == cur_depth && t.kind == TokenKind::Punct && t.text(sql) == ")" {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+
+            if is_join {
+                break;
+            }
+
+            // Skip optional alias / PARTITION (...) / INDEX hints until `,` or clause boundary at cur_depth.
+            let mut comma = false;
+            while let Some(t) = toks.get(i) {
+                if t.depth < cur_depth {
+                    break;
+                }
+                if t.depth > cur_depth {
+                    i += 1;
+                    continue;
+                }
+                if t.kind == TokenKind::Punct && t.text(sql) == "," {
+                    comma = true;
+                    i += 1;
+                    break;
+                }
+                if (t.kind == TokenKind::Punct && t.text(sql) == ";")
+                    || (t.kind == TokenKind::Word
+                        && CLAUSE_STOP
+                            .iter()
+                            .any(|kw| t.text(sql).eq_ignore_ascii_case(kw)))
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if !comma {
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -2150,5 +2549,98 @@ mod tests {
             "SHOW GLOBAL BINDINGS WHERE original_sql LIKE '%bindinfo__bind%'"
         ));
         assert!(!shows_session_bindings("show binding_cache status"));
+    }
+
+    #[test]
+    fn classifies_show_stats_and_syncload_divergence_helpers() {
+        assert!(shows_stats_histograms(
+            "show stats_histograms where db_name = 'explain_complext_stats'"
+        ));
+        assert!(shows_stats_histograms("SHOW STATS_HISTOGRAMS"));
+        assert!(!shows_stats_histograms("SHOW STATS_TOPN"));
+        assert!(!shows_stats_histograms("SHOW STATS_BUCKETS"));
+        assert!(!shows_stats_histograms("SHOW STATS_LOCKED"));
+
+        let f1 =
+            shows_stats_topn_or_buckets("show stats_topn where table_name = 'analyze_virtual_col'")
+                .unwrap();
+        assert_eq!(
+            f1,
+            ShowStatsFilter {
+                db_name: None,
+                table_name: Some("analyze_virtual_col".into()),
+            }
+        );
+        assert!(f1.matches_table("executor__analyze", "analyze_virtual_col"));
+        assert!(!f1.matches_table("executor__analyze", "other_tbl"));
+
+        let f2 = shows_stats_topn_or_buckets(
+            "show stats_buckets where db_name = 'planner__cardinality__selectivity'",
+        )
+        .unwrap();
+        assert_eq!(
+            f2,
+            ShowStatsFilter {
+                db_name: Some("planner__cardinality__selectivity".into()),
+                table_name: None,
+            }
+        );
+        assert!(f2.matches_table("planner__cardinality__selectivity", "ct1"));
+        assert!(!f2.matches_table("mysql", "stats_histograms"));
+        assert!(shows_stats_topn_or_buckets("show stats_locked").is_none());
+
+        assert_eq!(
+            stats_syncload_tables(
+                "select * from analyze_virtual_col where a > 1 and b > 1",
+                "executor__analyze"
+            ),
+            vec![("executor__analyze".into(), "analyze_virtual_col".into())]
+        );
+        assert_eq!(
+            stats_syncload_tables(
+                "select stats_ver from mysql.stats_histograms where table_id in (select TIDB_TABLE_ID from information_schema.tables where TABLE_SCHEMA = 'planner__cardinality__selectivity')",
+                "planner__cardinality__selectivity"
+            ),
+            vec![
+                ("mysql".into(), "stats_histograms".into()),
+                ("information_schema".into(), "tables".into()),
+            ]
+        );
+        assert_eq!(
+            stats_syncload_tables(
+                "SELECT EXTRACT(YEAR FROM dt) FROM t1, db2.t2 JOIN `t3` ON t1.id = t3.id FOR UPDATE",
+                "d1"
+            ),
+            vec![
+                ("d1".into(), "t1".into()),
+                ("db2".into(), "t2".into()),
+                ("d1".into(), "t3".into()),
+            ]
+        );
+        assert!(
+            stats_syncload_tables(
+                "INSERT INTO t1 VALUES (1, 2) ON DUPLICATE KEY UPDATE a = 3",
+                "d1"
+            )
+            .is_empty()
+        );
+
+        assert_eq!(
+            stats_cache_reset_effect("drop table t", "planner__cardinality__selectivity"),
+            Some(StatsCacheResetEffect::ClearTables(vec![(
+                "planner__cardinality__selectivity".into(),
+                "t".into()
+            )]))
+        );
+        assert_eq!(
+            stats_cache_reset_effect(
+                "analyze table ct1 all columns with 2 topn, 3 buckets",
+                "planner__cardinality__selectivity"
+            ),
+            Some(StatsCacheResetEffect::ClearTables(vec![(
+                "planner__cardinality__selectivity".into(),
+                "ct1".into()
+            )]))
+        );
     }
 }

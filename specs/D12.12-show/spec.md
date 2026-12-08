@@ -1,6 +1,6 @@
 # D12.12 SHOW 语句（新栈）：spec
 
-状态：维护者已确认切片方案（2026-12-08，`SHOW1A`、`SHOW1B` 已合并，`SHOW2` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
+状态：维护者已确认切片方案（2026-12-08，`SHOW1A`、`SHOW1B`、`SHOW2` 已合并，`SHOW3`、`SHOW4` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
 依据：[CONSTITUTION.md](../../CONSTITUTION.md)（第一条 Go v8.5.8 是规格、第四条 3 边界桩、第五条 不支持就报错、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 3 边界桩、8 defer 顺序、9 共享计划不可变、11 生产调用方、13 原型冻结、15 WIP 上限）、[N1 spec](../exceptions/N1-plan-expr-repr/spec.md)（计划树表示）、[N2 spec](../exceptions/N2-session-split/spec.md)（执行器不持有会话）、[N13 spec](../exceptions/N13-shared-metadata/spec.md)（共享元数据只读）、[VS1 计划](../VS1-vertical-slice/plan.md) §4.3–§4.6（路由器与上一条语句状态）。任务表：[tasks.md](tasks.md)。
 
 ---
@@ -150,7 +150,22 @@
    - `SHOW [FULL] TABLES`：校验 `DBIsVisible`（`1044`）与 `SchemaExists`（`1049`），支持 `fetch_show_info_by_name`、`SchemaTableInfos`（`FULL`）与 `SchemaSimpleTableInfos`，按表级 `AllPrivMask` 过滤可见表并按表名排序输出 `BASE TABLE` / `VIEW` / `SEQUENCE` / `SYSTEM VIEW`。
    - `SHOW [EXTENDED] [FULL] COLUMNS` / `FIELDS` / `DESC`：区分 `Cols`（`EXTENDED` 含隐藏列）与 `VisibleCols`，支持表级与列级（`SelectPriv | InsertPriv | UpdatePriv | ReferencesPriv`）权限可见性过滤及无权限时的 `tableAccessDenied("SELECT")`（`1142`）；在 `ExecutorBuilder::build_show`（`open` 前）对视图（复用 `build_data_source_from_view_blocked()`，`blocked-by:D09.1`）与 `TIMESTAMP` 表达式默认值（`blocked-by:D09.2`）提前拦截，确保 `--new-stack=fallback` 零副作用回退。
    - `SHOW INDEX` / `INDEXES` / `KEYS`：视图直接返回空结果；校验表/列级 `AllPrivMask`（`1142`）；完整覆盖 `PKIsHandle` 整数主键、`IsCommonHandle` 聚簇复合主键与非聚簇 `PRIMARY` 的 `Clustered`（`YES`/`NO`）、`StatsHandle::get_physical_table_stats` 列 `NDV` 基数、前缀长度 `Sub_part`、`Visible`（`YES`/`NO`）、隐藏列函数索引 `Expression`（去掉外层括号，`Column_name` 置 `NULL`）与 `Global`（`YES`/`NO`）。
-   - `SHOW COLLATION`、`SHOW CHARACTER SET` / `CHARSET`、`SHOW OPEN TABLES`（TiDB 无表缓存恒返回空集）、`SHOW MASTER STATUS` / `SHOW BINARY LOG STATUS`（`ExecutorBuilder::build_show` 先调用 `sctx.activate_txn()` 激活惰性事务以获取非零 `TxnCtx.StartTS`）、`SHOW PRIVILEGES`（29 项静态权限 + 16 项动态权限）与 `SHOW BUILTINS`（`tidb_expression::get_builtin_list()`）。
+      - `SHOW COLLATION`、`SHOW CHARACTER SET` / `CHARSET`、`SHOW OPEN TABLES`（TiDB 无表缓存恒返回空集）、`SHOW MASTER STATUS` / `SHOW BINARY LOG STATUS`（`ExecutorBuilder::build_show` 先调用 `sctx.activate_txn()` 激活惰性事务以获取非零 `TxnCtx.StartTS`）、`SHOW PRIVILEGES`（29 项静态权限 + 16 项动态权限）与 `SHOW BUILTINS`（`tidb_expression::get_builtin_list()`）。
+
+---
+
+## 1.8 `SHOW4` 逐层核对（`D11.1`、`D11.2`、`D12.12`）
+
+1. **`SHOW STATS_LOCKED`**（`pkg/executor/show_stats.go:196-263`、`pkg/statistics/handle/lockstats/{lock_stats,query_lock}.go`）：
+   - 权限检查由 `PlanBuilder::build_show` 登记 `mysql.stats_table_locked` 表级 `SelectPriv`（报错动词 `"SHOW"`，错误 `1142`）。
+   - `StatsReadSnapshot::read_stats_table_locked` 与 `DomainStatsReadSnapshot` 直接扫描 `mysql.stats_table_locked` 的 KV 记录行解码 `table_id`，经 `StatsHandle::get_locked_tables` 返回已锁定物理表/分区 ID 集合。
+   - `ShowExec::fetch_show_stats_locked` 读取 `Domain::info_schema()`（最新 `InfoSchema`，对齐 Go `do.InfoSchema()`，显式事务内 DDL 后同样可见最新表与分区）遍历全部 schema 与表：当表未分区或 `SessionVars::is_dynamic_partition_prune_enabled()` 为真时登记表自身（分区表 `Partition_name = "global"`，非分区表 `""`）及各分区定义；静态分区裁剪模式下仅登记各分区定义；最后按 `tid` 升序稳定输出 `[Db_name, Table_name, Partition_name, "locked"]`。
+2. **`SHOW STATS_HISTOGRAMS`、`SHOW STATS_BUCKETS` 与 `SHOW STATS_TOPN`**（`pkg/executor/show_stats.go:265-527`）：
+   - 权限检查：`SHOW STATS_HISTOGRAMS` / `SHOW STATS_BUCKETS` 校验 `mysql.stats_histograms` / `mysql.stats_buckets` 表级 `SelectPriv`（`"SHOW"`，`1142`）；`SHOW STATS_TOPN` 校验 `mysql` 库级 `SelectPriv`（`ErrDBaccessDenied`，`1044`）。
+   - `ExecutorBuilder::build_show` 在构造 `ShowExec` 前对 `StatsHistograms` / `StatsBuckets` / `StatsTopN` 以 `Domain::info_schema()` 调用 `StatsHandle::update(is)`，通过 `idx_ver` 增量同步当前租约周期内刚提交的 `mysql.stats_meta` 更新，消除混合集群写节点 `ANALYZE` 后的租约窗口延迟，同时保持与 Go `StatsCache` 完全一致的按需加载状态（`allLoaded` / `allEvicted` / `unInitialized`）。
+   - `ShowExec::version_to_time` 将 TSO 物理毫秒部分转入进程本地时区（`gostd::time::local()`，对齐 Go `oracle.GetTimeFromTS` -> `time.Unix`），构造 `TypeDatetime`（`fsp = 0`）。
+   - `append_table_for_stats_histograms` 跳过 `pseudo` 统计表与 `!is_stats_initialized()` 的列/索引，输出 `cardinality::avg_col_size(col, stats_tbl.realtime_count, false)`（索引行 `0`）、`Correlation`、`StatsLoadedStatus::status_to_string()` 及 `CacheItemMemoryUsage` 四项内存字节统计。
+   - `append_table_for_stats_buckets` 与 `append_table_for_stats_top_n` 按 `stable_order_col_slice` / `stable_order_idx_slice` 遍历，通过无会话持有的 `value_to_string_with_loc`（传入 `ExprContext::location()`，`N2`）格式化普通列值与单列/复合索引编码键（含 `DATETIME`/`TIMESTAMP` 时区解码与 `FLOAT` 解码）。
 
 ---
 
@@ -174,6 +189,7 @@
 | `pkg/executor/show.go:567-628` | `SHOW [FULL] TABLES FROM information_schema` 枚举全部 `INFORMATION_SCHEMA` 系统视图 | 对精确指向已定义系统视图的 `LIKE '<exact>'`（如 `STATEMENTS\_SUMMARY`、`CLUSTER\_INFO`）正常返回 `SYSTEM VIEW`；全表/通配枚举在 `ExecutorBuilder::build_show`（`open` 前）返回 `blocked("D06.6", ...)`（错误 `1235`）；对 Go v8.5.8 已定义但 `TABLE_NAME_TO_COLUMNS` 尚未收录的 83 张 `INFORMATION_SCHEMA` 表，路由器 `show_precheck` 对 `SHOW {COLUMNS, INDEX, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE, TABLE NEXT_ROW_ID}` 与 `DESC` 统一返回 `Reason::Blocked("D06.6")`（`#933`，`strict` 返回 `1235` `blocked-by:D06.6`，`fallback` 无副作用回退原型 `1235`，不存在的表名仍返回 `1146`） | `memtables.rs` 目前仅登记已移植权限/读取的系统表（`specs/D06.3-infoschema/spec.md` §3 第 8 条）；`open` / 预处理前拦截避免对未移植系统视图误报 `1146`，并保证 `fallback` 无副作用回退 |
 | `pkg/executor/show.go:301-382` | `fetchShowBind` 读取会话绑定（`!GlobalScope`）或全局绑定缓存（`GlobalScope`），按 `(UpdateTime, CreateTime)` 降序排序并通过 `visibleChecker` 过滤当前用户对已存在引用表缺少 `SelectPriv` 的绑定 | 只读节点不执行 `CREATE [SESSION] BINDING`，会话绑定恒为空集（混合集群测试由 `tools/ab` 在 `SESSION_BINDING` 生效连接上跳过 `SHOW [SESSION\|LOCAL] BINDINGS`，保留 `SHOW GLOBAL BINDINGS` 完整比对）；`SHOW GLOBAL BINDINGS` 在 `ExecutorBuilder::build_show` 即时扫描 `mysql.bind_info` 最新快照（消除 `bind_info_lease` 延迟，保留非 `deleted` 的 `enabled`/`disabled` 行与原始 `sql_digest`，并按 `Domain` 首次加载 `bind_info` 时锁定的时区解码 `TIMESTAMP(3)` 以严格复现 Go `sysSessionPool` 内部会话 `CommonGlobalLoaded` 行为），对未移植 DML AST 的 `BindSQL` 在 `open` 前安全停止于 `blocked("D12.12", ...)`（绝不跳过 `SelectPriv` 过滤） | 已移植查询与集合运算绑定在 11 列输出、排序、时间戳时区（含运行时 `SET GLOBAL time_zone` 变更后保持启动时区）与毫秒精度、表存在性及 `SelectPriv` 过滤、语法错误码与文案上与 Go 逐字节一致 |
 | `pkg/bindinfo/global_handle.go:240-279` | `LoadFromStorageToCache` 全量重载（`ADMIN RELOAD BINDINGS` 或重启）时对非通配绑定运行 `newBinding -> prepareHints`（`EXPLAIN FORMAT='hint' <bind_sql>`）；若被引用表已被 `DROP TABLE`，全量重载静默将该绑定丢出内存缓存（但重载前 Go 增量缓存及 `SHOW GLOBAL BINDINGS` 仍列出该行，`mysql.bind_info` 中仍为 `enabled`） | `tidb-rs` 始终一致列出 `mysql.bind_info` 中未删除且通过 `visibleChecker`（`!is.TableExists` 放行，`pkg/executor/show.go:317`）的绑定行，不在重载期因被删表静默丢弃 | Go 全量重载前后自身不一致；已登记上游陷阱 `#938` 待维护者/负责人裁定是否保留一致行为或模拟 `prepareHints` 丢弃 |
+| `pkg/executor/show_stats.go:265-527` | `SHOW STATS_{HISTOGRAMS, BUCKETS, TOPN}` 直接展示当前实例内存 `StatsCache`（`lite-init-stats = true` 下 `SHOW STATS_HISTOGRAMS` 包含写节点 DML/`ANALYZE` 触发 `PseudoTable` 留下的 `allEvicted` 行及 `Bounds.CopyConstruct` 非确定性 `nullBitmap`/`data` 容量字节数，`SHOW STATS_{BUCKETS, TOPN}` 仅输出该实例已触发 `SyncLoad` 的列/索引） | 单节点及双端同步 `SyncLoad` 场景与 Go 逐项一致；混合集群 `tools/ab` 将 `SHOW STATS_HISTOGRAMS` 归为 `instance-local stats cache` 跳过，对 `SHOW STATS_{TOPN, BUCKETS}` 仅在目标表发生过 `A` 侧独占 `SyncLoad`（`B` 未执行或返回 `1235`）且尚未被 `ANALYZE` / `TRUNCATE` / `DROP` 重置时跳过，其余场景保留双端完整比对 | 实例私有内存缓存边界，待相关查询边界（如 `D09.1` 虚拟生成列）移植后自动纳入 `SHOW STATS_{TOPN, BUCKETS}` 比对 |
 
 ---
 

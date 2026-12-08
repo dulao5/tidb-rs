@@ -878,20 +878,28 @@ pub fn value_to_string_with_vars(
     idx_cols: usize,
     idx_column_types: Option<&[u8]>,
 ) -> (Vec<u8>, Result<(), Error>) {
+    let loc = vars.map(|v| v.location());
+    value_to_string_with_loc(loc.as_ref(), value, idx_cols, idx_column_types)
+}
+
+/// Location-parameterized `ValueToString` helper for executors that capture `Location` without
+/// retaining `SessionVars` (`N2`).
+// glue: N2 Location-parameterized inner helper for ValueToString
+pub fn value_to_string_with_loc(
+    loc: Option<&Arc<tidb_base::gostd::time::Location>>,
+    value: &Datum,
+    idx_cols: usize,
+    idx_column_types: Option<&[u8]>,
+) -> (Vec<u8>, Result<(), Error>) {
     if idx_cols == 0 {
         return match value.to_string() {
             Ok(s) => (s, Ok(())),
             Err(e) => (Vec::new(), Err(e)),
         };
     }
-    let loc = vars.map(|v| v.location());
     // Ignore the error and treat remaining part that cannot decode successfully as bytes.
-    let (mut decoded_vals, remained, _err) = tidb_codec::codec::decode_range(
-        value.get_bytes(),
-        idx_cols,
-        idx_column_types,
-        loc.as_ref(),
-    );
+    let (mut decoded_vals, remained, _err) =
+        tidb_codec::codec::decode_range(value.get_bytes(), idx_cols, idx_column_types, loc);
     // Ignore err explicit to pass errcheck.
     if !remained.is_empty() {
         decoded_vals.push(new_bytes_datum(remained.to_vec()));

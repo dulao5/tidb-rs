@@ -1088,6 +1088,21 @@ impl StatsReadSnapshot for DomainStatsReadSnapshot {
         self.scan_records(&start, &end, &col_types, &handle_cols, filter_row)
             .await
     }
+
+    // glue: read all table_id values from mysql.stats_table_locked
+    async fn read_stats_table_locked(&self) -> Result<Vec<i64>, Error> {
+        let tbl = self.stats_table_info("stats_table_locked").await?;
+        let table_id_col = req_col(&tbl, "table_id")?;
+        let mut col_types = HashMap::with_capacity(1);
+        col_types.insert(table_id_col.id, &table_id_col.field_type);
+        let handle_cols = handle_col_ids(&tbl);
+        let start = tc::gen_table_record_prefix(tbl.id);
+        let end = start.prefix_next();
+        self.scan_records(&start, &end, &col_types, &handle_cols, |row| {
+            Ok(Some(datum_i64_or(&row, table_id_col.id, 0)?))
+        })
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

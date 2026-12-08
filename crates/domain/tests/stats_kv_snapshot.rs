@@ -672,8 +672,39 @@ struct StatsSchemaBundle {
     top_n: Arc<TableInfo>,
     fm: Arc<TableInfo>,
     ext: Arc<TableInfo>,
+    locked: Arc<TableInfo>,
     info_cache: Arc<InfoCache>,
     is: Arc<InfoSchemaV2>,
+}
+
+fn build_stats_locked_info(layout: Layout) -> Arc<TableInfo> {
+    let pk_flag = if layout == Layout::Clustered {
+        PriKeyFlag
+    } else {
+        0
+    };
+    let cols = vec![
+        make_col(1, 0, "table_id", TypeLonglong, pk_flag),
+        make_col(2, 1, "modify_count", TypeLonglong, 0),
+        make_col(3, 2, "count", TypeLonglong, 0),
+        make_col(4, 3, "version", TypeLonglong, UnsignedFlag),
+    ];
+    let indices = if layout == Layout::NonClustered {
+        vec![make_idx(1, "tbl", false, true, &[("table_id", 0)])]
+    } else {
+        Vec::new()
+    };
+    Arc::new(TableInfo {
+        id: 17,
+        dbid: MYSQL_DB_ID,
+        name: CIStr::new("stats_table_locked"),
+        columns: Some(cols),
+        indices: Some(indices),
+        pk_is_handle: layout == Layout::Clustered,
+        is_common_handle: false,
+        state: StatePublic,
+        ..TableInfo::default()
+    })
 }
 
 impl StatsSchemaBundle {
@@ -703,8 +734,9 @@ impl StatsSchemaBundle {
         let top_n = build_stats_top_n_info(layout);
         let fm = build_stats_fm_info(layout);
         let ext = build_stats_ext_info(layout);
+        let locked = build_stats_locked_info(layout);
 
-        for sys_tbl in [&meta, &hist, &buckets, &top_n, &fm, &ext] {
+        for sys_tbl in [&meta, &hist, &buckets, &top_n, &fm, &ext, &locked] {
             data.add(
                 TableItem {
                     db_name: CIStr::new("mysql"),
@@ -743,6 +775,7 @@ impl StatsSchemaBundle {
             top_n,
             fm,
             ext,
+            locked,
             info_cache,
             is,
         }
@@ -2518,4 +2551,58 @@ async fn dangling_stats_index_entry_logs_warning_and_continues() {
         output.contains("idx_ver"),
         "expected index name in warning log, got: {output}"
     );
+}
+
+impl KvStatsWriter<'_> {
+    fn write_locked(&mut self, table_id: i64, modify_count: i64, count: i64, version: u64) {
+        let mut enc = Encoder::default();
+        let handle = if self.bundle.layout == Layout::Clustered {
+            Handle::Int(IntHandle(table_id))
+        } else {
+            Handle::Int(IntHandle(self.alloc_rowid()))
+        };
+        let mut col_ids = vec![2i64, 3, 4];
+        let mut datums = vec![
+            new_int_datum(modify_count),
+            new_int_datum(count),
+            new_uint_datum(version),
+        ];
+        if self.bundle.layout == Layout::NonClustered {
+            col_ids.push(1);
+            datums.push(new_int_datum(table_id));
+        }
+        let val = tc::encode_row(None, &datums, &col_ids, None, Some(&mut enc)).unwrap();
+        let rec_key = tc::encode_row_key_with_handle(self.bundle.locked.id, &handle).0;
+        self.pairs.insert(rec_key, val);
+    }
+}
+
+#[tokio::test]
+async fn read_stats_table_locked_and_get_locked_tables_both_layouts() {
+    let _guard = STATS_KV_TEST_LOCK.lock().await;
+    for layout in [Layout::Clustered, Layout::NonClustered] {
+        let t1 = build_user_table_info(701, "t701");
+        let t2 = build_user_table_info(702, "t702");
+        let t3 = build_user_table_info(703, "t703");
+        let bundle = StatsSchemaBundle::new(layout, &[t1, t2, t3]);
+        let mut w = KvStatsWriter::new(&bundle);
+        w.write_locked(701, 5, 100, 10);
+        w.write_locked(703, 0, 50, 20);
+
+        let store = MockMvccStore::new(300);
+        store.put_snapshot(300, w.finish());
+        let reader = Arc::new(DomainStatsStorageReader::new(
+            Arc::new(SharedMockStore(Arc::clone(&store))),
+            Arc::clone(&bundle.info_cache),
+            MetaReadPolicy::default(),
+        ));
+        let handle = new_handle(Duration::from_secs(3), reader, None).unwrap();
+        let locked = handle
+            .get_locked_tables(&[701, 702, 703, 999])
+            .await
+            .expect("get_locked_tables");
+        let mut sorted: Vec<i64> = locked.into_iter().collect();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![701, 703], "layout={layout:?}");
+    }
 }

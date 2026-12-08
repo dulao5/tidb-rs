@@ -127,3 +127,15 @@ SHOW2	D12.12	pkg/executor/show.go	tryFillViewColumnType	30
 SHOW3	D12.12	pkg/executor/show.go	ShowExec.fetchShowBind	51	
 SHOW3	D12.12	pkg/executor/show.go	visibleChecker.Enter	17	
 SHOW3	D12.12	pkg/executor/show.go	visibleChecker.Leave	3	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.appendTableForStatsBuckets	24	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.appendTableForStatsHistograms	21	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.appendTableForStatsLocked	8	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.appendTableForStatsTopN	24	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.bucketsToRows	30	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.fetchShowStatsBuckets	37	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.fetchShowStatsHistogram	31	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.fetchShowStatsLocked	59	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.fetchShowStatsTopN	37	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.histogramToRow	21	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.topNToRows	23	
+SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.versionToTime	4	

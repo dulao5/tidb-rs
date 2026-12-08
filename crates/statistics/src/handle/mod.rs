@@ -211,6 +211,25 @@ impl Handle {
         self.stats_cache.update(is, &[]).await
     }
 
+    /// Returns the subset of `table_ids` currently recorded in `mysql.stats_table_locked`
+    /// (`pkg/statistics/handle/lockstats/{lock_stats,query_lock}.go` `GetLockedTables`).
+    // glue: promoted StatsLock.GetLockedTables over StatsStorageReader::open_snapshot -> read_stats_table_locked
+    pub async fn get_locked_tables(&self, table_ids: &[i64]) -> Result<HashSet<i64>, Error> {
+        let snap = self.storage_reader.open_snapshot(None).await?;
+        let rows = snap.read_stats_table_locked().await?;
+        if rows.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let all_locked: HashSet<i64> = rows.into_iter().collect();
+        let mut out = HashSet::with_capacity(all_locked.len().min(table_ids.len()));
+        for &tid in table_ids {
+            if all_locked.contains(&tid) {
+                out.insert(tid);
+            }
+        }
+        Ok(out)
+    }
+
     /// Loads asynchronously queued column/index histograms into the stats cache.
     // glue: promoted method StatsReader.LoadNeededHistograms on Handle
     pub async fn load_needed_histograms(&self, is: &InfoSchemaV2) -> Result<(), Error> {

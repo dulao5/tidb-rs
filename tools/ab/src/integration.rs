@@ -519,6 +519,11 @@ struct Runner<'a> {
     /// Timestamp of the last A-only statement that triggered an etcd `/tidb/privilege` reload
     /// (`mysqltest::reloads_privileges`).
     last_privilege_reload: Option<tokio::time::Instant>,
+    /// Tables `(db, table)` whose optimizer `SyncLoad` ran on A only (either via an A-only query
+    /// write or a read that B skipped / rejected): `SHOW STATS_TOPN` and `SHOW STATS_BUCKETS`
+    /// inspect `StatsCache` items populated by `SyncLoad`, so reads covering such a table cannot
+    /// agree until the table is re-analyzed, truncated, or dropped.
+    stats_syncload_diverged: BTreeMap<(String, String), (usize, String)>,
 }
 
 impl Runner<'_> {
@@ -630,6 +635,28 @@ impl Runner<'_> {
         if matches!(error_code(&out), Some(1146 | 1049)) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = self.b_admin.query(sql).await;
+        }
+    }
+
+    fn apply_stats_cache_reset(&mut self, sql: &str, db: &str) {
+        match mysqltest::stats_cache_reset_effect(sql, db) {
+            Some(mysqltest::StatsCacheResetEffect::ClearTables(tables)) => {
+                for key in tables {
+                    self.stats_syncload_diverged.remove(&key);
+                }
+            }
+            Some(mysqltest::StatsCacheResetEffect::ClearDatabase(d)) => {
+                self.stats_syncload_diverged.retain(|(db, _), _| db != &d);
+            }
+            None => {}
+        }
+    }
+
+    fn record_a_only_syncload(&mut self, class_sql: &str, db: &str, line: usize, raw_sql: &str) {
+        for key in mysqltest::stats_syncload_tables(class_sql, db) {
+            self.stats_syncload_diverged
+                .entry(key)
+                .or_insert_with(|| (line, raw_sql.to_string()));
         }
     }
 }
@@ -802,6 +829,7 @@ impl Runner<'_> {
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let items = mysqltest::parse(&src);
         let db = db_name(test);
+        self.stats_syncload_diverged.clear();
         let mut counts = FileCounts::default();
         for sql in [
             format!("DROP DATABASE IF EXISTS `{db}`"),
@@ -984,6 +1012,74 @@ impl Runner<'_> {
         if !a_failed && let Some(db) = mysqltest::use_target(sql) {
             conn.db = db;
         }
+        let exec_text = sql
+            .split_whitespace()
+            .next()
+            .filter(|w| w.eq_ignore_ascii_case("execute"))
+            .and_then(|_| sql.split_whitespace().nth(1))
+            .and_then(|n| {
+                conn.prepared_text.get(
+                    &n.trim_end_matches(';')
+                        .trim_matches('`')
+                        .to_ascii_lowercase(),
+                )
+            })
+            .cloned();
+        let class_sql_for_stats = exec_text.as_deref().unwrap_or(sql);
+
+        let res = self
+            .run_stmt_after_a(
+                test,
+                line,
+                conn_name,
+                conn,
+                sql,
+                class_sql_for_stats,
+                &class,
+                p,
+                result_log,
+                counts,
+                out,
+                oa,
+                a_failed,
+                history,
+                prev_on_both,
+            )
+            .await;
+
+        if !a_failed {
+            self.apply_stats_cache_reset(class_sql_for_stats, &conn.db);
+            if matches!(class, Class::Write)
+                || matches!(
+                    res.verdict,
+                    StmtOutcome::Skipped | StmtOutcome::Unsupported | StmtOutcome::BError
+                )
+            {
+                self.record_a_only_syncload(class_sql_for_stats, &conn.db, line, sql);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_stmt_after_a(
+        &mut self,
+        test: &str,
+        line: usize,
+        conn_name: &str,
+        conn: &mut Conn,
+        sql: &str,
+        class_sql_for_stats: &str,
+        class: &Class,
+        p: &Pending,
+        result_log: bool,
+        counts: &mut FileCounts,
+        mut out: Owned,
+        oa: Outcome,
+        a_failed: bool,
+        history: mysqltest::History,
+        prev_on_both: bool,
+    ) -> Owned {
         match class {
             Class::Write => {
                 if !a_failed {
@@ -1138,25 +1234,30 @@ impl Runner<'_> {
                     out.kind = why.into();
                     return out;
                 }
-                let reads_stmt_summary = {
-                    let exec_text = sql
-                        .split_whitespace()
-                        .next()
-                        .filter(|w| w.eq_ignore_ascii_case("execute"))
-                        .and_then(|_| sql.split_whitespace().nth(1))
-                        .and_then(|n| {
-                            conn.prepared_text.get(
-                                &n.trim_end_matches(';')
-                                    .trim_matches('`')
-                                    .to_ascii_lowercase(),
-                            )
-                        });
-                    let class_sql = exec_text.map_or(sql, String::as_str);
-                    mysqltest::reads_statements_summary(class_sql, &conn.db)
-                };
+                let reads_stmt_summary =
+                    mysqltest::reads_statements_summary(class_sql_for_stats, &conn.db);
                 if reads_stmt_summary {
                     out.verdict = StmtOutcome::Skipped;
                     out.kind = "instance-local statements summary".into();
+                    return out;
+                }
+                if mysqltest::shows_stats_histograms(class_sql_for_stats) {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = "instance-local stats cache".into();
+                    return out;
+                }
+                if let Some(filter) = mysqltest::shows_stats_topn_or_buckets(class_sql_for_stats)
+                    && let Some(((d, t), (at, stmt))) = self
+                        .stats_syncload_diverged
+                        .iter()
+                        .find(|((d, t), _)| filter.matches_table(d, t))
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = "instance-local stats cache".into();
+                    out.detail = format!(
+                        "A-only query sync-loaded `{d}.{t}`: `{}` (line {at})",
+                        truncate(stmt, 120)
+                    );
                     return out;
                 }
                 // Plan-only state B lacks hides the reads that show it: where the last plan
@@ -1512,6 +1613,7 @@ pub async fn run(
         privilege_dml: BTreeSet::new(),
         instance_set: BTreeSet::new(),
         last_privilege_reload: None,
+        stats_syncload_diverged: BTreeMap::new(),
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
