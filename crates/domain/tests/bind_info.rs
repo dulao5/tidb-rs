@@ -646,3 +646,89 @@ async fn all_bindings_retains_disabled_sorts_descending_and_decodes_timezone() {
     assert_eq!(entries[0].create_time.string(), b"2026-02-01 09:00:00");
     assert_eq!(entries[0].update_time.string(), b"2026-02-01 09:05:00");
 }
+
+#[tokio::test]
+async fn domain_latches_bind_info_time_zone_across_global_time_zone_changes() {
+    use std::collections::HashMap;
+    use tidb_systable::sysvar_cache::SysVarCache;
+
+    let t1 = make_time(2026, 2, 1, 1, 0, 0);
+    let t2 = make_time(2026, 2, 1, 1, 5, 0);
+    let t3 = make_time(2026, 2, 1, 1, 10, 0);
+
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t` WHERE `b` = 1");
+
+    let row_a = make_row(
+        orig_a,
+        "SELECT * FROM `test`.`t` USE INDEX (`idx_a`) WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t2,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT * FROM `test`.`t` USE INDEX (`idx_b`) WHERE `b` = 1",
+        "test",
+        "enabled",
+        t2,
+        t3,
+        "manual",
+        dig_b.string(),
+    );
+
+    let store = Arc::new(common::MvccStore::default());
+    store.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a.clone())])),
+    ));
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+
+    // 1. Server starts with `@@global.time_zone = '+02:00'`. First `reload_bind_info` latches
+    //    `+02:00`, matching Go's pooled internal `sysSessionPool` session (`CommonGlobalLoaded`).
+    let initial_cache = Arc::new(SysVarCache::new());
+    let mut rows = HashMap::new();
+    rows.insert("time_zone".to_owned(), "+02:00".to_owned());
+    initial_cache
+        .rebuild(None, &mut || Ok(rows.clone()))
+        .unwrap();
+    domain.set_sys_var_cache(initial_cache);
+
+    domain.reload_bind_info().await.unwrap();
+    let first = domain.bind_info_cache().all_bindings();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].create_time.string(), b"2026-02-01 03:00:00");
+    assert_eq!(first[0].update_time.string(), b"2026-02-01 03:05:00");
+
+    // 2. Client runs `SET GLOBAL time_zone = '+08:00'` and creates a new global binding (`row_b`).
+    //    `reload_and_list_global_bindings` must continue decoding BOTH existing and newly created
+    //    bindings in the latched initial `+02:00` timezone (NOT `+08:00`).
+    let updated_cache = Arc::new(SysVarCache::new());
+    rows.insert("time_zone".to_owned(), "+08:00".to_owned());
+    updated_cache
+        .rebuild(None, &mut || Ok(rows.clone()))
+        .unwrap();
+    domain.set_sys_var_cache(updated_cache);
+
+    store.states.write().push((
+        20,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a), (2, row_b)])),
+    ));
+
+    let after = domain.reload_and_list_global_bindings().await.unwrap();
+    assert_eq!(after.len(), 2);
+    // Descending order: row_b (update_time = t3 = 01:10 UTC -> 03:10 in +02:00), then row_a.
+    assert_eq!(after[0].create_time.string(), b"2026-02-01 03:05:00");
+    assert_eq!(after[0].update_time.string(), b"2026-02-01 03:10:00");
+    assert_eq!(after[1].create_time.string(), b"2026-02-01 03:00:00");
+    assert_eq!(after[1].update_time.string(), b"2026-02-01 03:05:00");
+}

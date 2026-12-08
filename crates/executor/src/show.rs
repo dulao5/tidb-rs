@@ -401,15 +401,10 @@ impl ShowExec {
         if !self.global_scope {
             return Ok(());
         }
-        let mut bindings = std::mem::take(&mut self.global_bindings);
-        // For different origin_sql, sort bindings descending by `(UpdateTime, CreateTime)`.
-        bindings.sort_by(|(a, _), (b, _)| {
-            let cmp_update = b.update_time.compare(&a.update_time);
-            if cmp_update != 0 {
-                return cmp_update.cmp(&0);
-            }
-            b.create_time.compare(&a.create_time).cmp(&0)
-        });
+        // `SessionContext::get_all_global_bindings` / `BindInfoSnapshot::all_bindings` already
+        // delivers global bindings sorted descending by `(UpdateTime, CreateTime)` (matching Go
+        // `bindCache.GetAllBindings`).
+        let bindings = std::mem::take(&mut self.global_bindings);
         for (hint, table_names) in bindings {
             let mut checker = VisibleChecker {
                 default_db: &hint.default_db,

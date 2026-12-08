@@ -2178,7 +2178,7 @@ fn show_global_bindings_fixture(
             "",
         )];
     }
-    vec![
+    let mut out = vec![
         mk(
             "select * from `test` . `t_pub` where `id` = ?",
             "SELECT /*+ USE_INDEX(`t_pub`) */ * FROM `test`.`t_pub` WHERE `id` = 1",
@@ -2322,7 +2322,17 @@ fn show_global_bindings_fixture(
             "bbbb3333",
             "",
         ),
-    ]
+    ];
+    // Fulfill `SessionContext::get_all_global_bindings` / `BindInfoSnapshot::all_bindings`
+    // contract: sorted descending by `(update_time, create_time)`.
+    out.sort_by(|a, b| {
+        let cmp_u = b.update_time.compare(&a.update_time);
+        if cmp_u != 0 {
+            return cmp_u.cmp(&0);
+        }
+        b.create_time.compare(&a.create_time).cmp(&0)
+    });
+    out
 }
 
 fn replay_exec_bindings(args: &[Value]) -> Value {

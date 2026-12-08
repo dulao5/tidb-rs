@@ -548,7 +548,8 @@ pub async fn load_bind_info_snapshot(
 }
 
 /// Like [`load_bind_info_snapshot`], decoding `mysql.bind_info` `TIMESTAMP(3)` columns in `loc`
-/// (Go's internal `do.sysSessionPool` session timezone, i.e. global `time_zone`).
+/// (Go's pooled internal `do.sysSessionPool` session timezone latched once via
+/// `loadCommonGlobalVariablesIfNeeded` / `CommonGlobalLoaded`).
 // glue: direct-KV full scan of mysql.bind_info with explicit timestamp Location
 pub async fn load_bind_info_snapshot_with_loc(
     store: &Arc<dyn Storage>,

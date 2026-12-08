@@ -331,6 +331,11 @@ pub struct Domain {
     bind_info_cache: Arc<BindInfoCache>,
     /// Refresh lease for `mysql.bind_info` (`config.performance.bind_info_lease`, default 3s).
     bind_info_lease: RwLock<Option<Duration>>,
+    /// Timezone [`Location`](tidb_base::gostd::time::Location) latched once at the domain's first
+    /// `mysql.bind_info` load (matching Go's pooled internal session in `do.sysSessionPool`, whose
+    /// `loadCommonGlobalVariablesIfNeeded` / `CommonGlobalLoaded` loads `@@global.time_zone` once
+    /// and retains that timezone across subsequent `SET GLOBAL time_zone` changes).
+    bind_info_time_zone: std::sync::OnceLock<Arc<tidb_base::gostd::time::Location>>,
     /// Background task handle for `load_bind_info_loop`.
     bind_info_loop_handle: Mutex<Option<JoinHandle<()>>>,
     /// Configurable control-plane metadata read timeouts, priority, and bounded retry policy.
@@ -481,6 +486,7 @@ pub fn new_domain_with_lease_and_guard(
         bind_info_lease: RwLock::new(parse_bind_info_lease(
             &config::get_global_config().performance.bind_info_lease,
         )),
+        bind_info_time_zone: std::sync::OnceLock::new(),
         bind_info_loop_handle: Mutex::new(None),
         meta_read_policy: RwLock::new(MetaReadPolicy::default()),
         instance_plan_cache: std::sync::OnceLock::new(),
@@ -2201,26 +2207,35 @@ impl Domain {
             .is_ok()
     }
 
-    /// Resolves the cluster's global `time_zone` [`Location`](tidb_base::gostd::time::Location)
-    /// for decoding `mysql.bind_info` `TIMESTAMP(3)` columns (matching Go's internal
-    /// `do.sysSessionPool` session timezone).
-    // glue: global time_zone Location for mysql.bind_info TIMESTAMP decoding
-    fn global_time_zone_location(&self) -> Arc<tidb_base::gostd::time::Location> {
-        let cache = self.sys_var_cache();
-        if !cache.needs_rebuild()
-            && let Ok(tz) = cache.global_var("time_zone")
-            && let Ok(loc) = tidb_sessionctx::variable::varsutil::parse_time_zone(&tz)
-        {
-            return loc;
-        }
-        tidb_base::gostd::time::local()
+    /// Resolves and latches the timezone [`Location`](tidb_base::gostd::time::Location) used to
+    /// decode `mysql.bind_info` `TIMESTAMP(3)` columns (`create_time`, `update_time`).
+    ///
+    /// Go's `globalHandle.readBindingsFromStorage` runs in a pooled internal session from
+    /// `do.sysSessionPool`. Internal sessions call `loadCommonGlobalVariablesIfNeeded` only once
+    /// (`CommonGlobalLoaded = true`), so later `SET GLOBAL time_zone` changes or
+    /// `ADMIN RELOAD BINDINGS` do not alter the internal session's timezone: Go continues decoding
+    /// both existing and newly created `mysql.bind_info` rows in the timezone effective when the
+    /// domain first loaded `mysql.bind_info`. Latching the [`Location`] once on first load
+    /// preserves that exact behavior.
+    // glue: once-latched timezone Location for mysql.bind_info TIMESTAMP(3) decoding
+    fn bind_info_time_zone_location(&self) -> Arc<tidb_base::gostd::time::Location> {
+        Arc::clone(self.bind_info_time_zone.get_or_init(|| {
+            let cache = self.sys_var_cache();
+            if !cache.needs_rebuild()
+                && let Ok(tz) = cache.global_var("time_zone")
+                && let Ok(loc) = tidb_sessionctx::variable::varsutil::parse_time_zone(&tz)
+            {
+                return loc;
+            }
+            tidb_base::gostd::time::local()
+        }))
     }
 
     /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan.
     // glue: D13.2 one-shot mysql.bind_info reload
     pub async fn reload_bind_info(&self) -> Result<(), Error> {
         let policy = self.meta_read_policy();
-        let loc = self.global_time_zone_location();
+        let loc = self.bind_info_time_zone_location();
         if let Some(snapshot) =
             load_bind_info_snapshot_with_loc(&self.store, &self.info_cache, &policy, &loc).await?
         {
@@ -2231,7 +2246,11 @@ impl Domain {
 
     /// Reloads [`Self::bind_info_cache`] from `mysql.bind_info` at the latest KV snapshot and
     /// returns all surviving non-`"deleted"` global bindings sorted descending by
-    /// `(update_time, create_time)` for `SHOW GLOBAL BINDINGS` (avoiding `bind_info_lease` lag).
+    /// `(update_time, create_time)` for `SHOW GLOBAL BINDINGS`.
+    ///
+    /// Trade-off: each `SHOW GLOBAL BINDINGS` performs a full `mysql.bind_info` KV scan
+    /// (cheap at binding-table sizes) so a read-only node observes external `CREATE`/`DROP`
+    /// `GLOBAL BINDING` writes with zero lag instead of waiting up to `bind_info_lease` (3s).
     // glue: D13.2 / D12.12 fresh global bindings read for SHOW GLOBAL BINDINGS
     pub async fn reload_and_list_global_bindings(
         &self,
