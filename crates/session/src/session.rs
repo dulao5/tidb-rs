@@ -642,22 +642,16 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         tidb_sessionctx::context::DomainAccessor::has_any_enabled_sql_binding(self.inner.as_ref())
     }
 
-    // glue: delegates to DomainAccessor::has_enabled_sql_binding
-    fn has_enabled_sql_binding(
+    // glue: delegates to DomainAccessor::sql_binding_candidates
+    fn sql_binding_candidates(
         &self,
         exact_digest: Option<&str>,
         fuzzy_digest: Option<&str>,
-        current_db: &str,
-        stmt_tables: &[(String, String)],
-        enable_fuzzy_binding: bool,
-    ) -> bool {
-        tidb_sessionctx::context::DomainAccessor::has_enabled_sql_binding(
+    ) -> tidb_sessionctx::context::SqlBindingLookup {
+        tidb_sessionctx::context::DomainAccessor::sql_binding_candidates(
             self.inner.as_ref(),
             exact_digest,
             fuzzy_digest,
-            current_db,
-            stmt_tables,
-            enable_fuzzy_binding,
         )
     }
 }
@@ -731,22 +725,16 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
         tidb_sessionctx::context::DomainAccessor::has_any_enabled_sql_binding(self.inner.as_ref())
     }
 
-    // glue: delegates to DomainAccessor::has_enabled_sql_binding
-    fn has_enabled_sql_binding(
+    // glue: delegates to DomainAccessor::sql_binding_candidates
+    fn sql_binding_candidates(
         &self,
         exact_digest: Option<&str>,
         fuzzy_digest: Option<&str>,
-        current_db: &str,
-        stmt_tables: &[(String, String)],
-        enable_fuzzy_binding: bool,
-    ) -> bool {
-        tidb_sessionctx::context::DomainAccessor::has_enabled_sql_binding(
+    ) -> tidb_sessionctx::context::SqlBindingLookup {
+        tidb_sessionctx::context::DomainAccessor::sql_binding_candidates(
             self.inner.as_ref(),
             exact_digest,
             fuzzy_digest,
-            current_db,
-            stmt_tables,
-            enable_fuzzy_binding,
         )
     }
 }

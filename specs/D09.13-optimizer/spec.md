@@ -125,10 +125,15 @@ Rust 的 AST 只存字节区间，所以构建器另有 `sql_text`（D09.1 spec 
    - 优先按 Go 的 `fuzzyDigest` + `fuzzyMatchBindingTableName` 匹配（原样保留 `CollectTableNames` 解析出的空库名，使跨库执行带 CTE 的 binding 与 Go 一致；自动兼容未限定库名 `SELECT * FROM t` 与限定库名 `SELECT * FROM test.t`，并遵守 `tidb_opt_enable_fuzzy_binding` 控制 `*`.`t` 通配 binding）；若 `bind_sql` 无法被 Rust 解析器解析，再尝试解析 `original_sql`；两者皆失败时对每个 `sql_digest` 仅记录一次 `WARN` 日志并退回到精确 `sql_digest` 集合匹配。
    - 会话级 binding（session binding）在 `tidb-rs` 上不可能存在（`CREATE [SESSION] BINDING` 不在 Rust AST 中，且非空 `SessionStates.bindings` 已由 `D13.2` 边界拦截），因此 Go 先查 session binding 的分支不会漏判。
    - 首次加载完成且无启用中的 binding 时，通过 `DomainAccessor::has_any_enabled_sql_binding()` 做 O(1) 快路径短路，不产生额外 AST 还原或哈希开销。
-3. **规划器拦截点与无副作用保证**：
-   - `optimize_stmt_plan`：位于 `try_fast_plan` 返回 `None` 之后、`advise_txn_warmup` / `try_add_extra_limit` / 非预处理 plan cache / `optimize` 之前（与 Go `Optimize` 中 `TryFastPlan` 先于 `MatchSQLBinding` 的顺序一致）。
-   - `new_plan_cache_key`：位于缓存键构建最前端（对齐 Go `MatchSQLBindingForPlanCache`），确保已缓存的预处理语句在集群新创建全局 binding 后，下次 `EXECUTE` 不会继续命中旧缓存计划。
-   - 当 `tidb_use_plan_baselines = OFF` 时跳过检查，与 Go 一致不拦截；命中时返回 `blocked-by:D13.2`（`--new-stack fallback` 下由路由器回退，`--new-stack strict` 下返回错误 1235）。
+3. **规划器接入与执行计划生成（#832 第 4 步，全局 SQL binding 读取、匹配与生效已完成）**：
+   - **Domain 缓存扩展（`crates/sessionctx/src/context.rs`、`crates/domain/src/bind_info.rs`、`crates/domain/src/domain.rs`）**：`BindInfoRow` 补齐 `charset` / `collation` / `plan_digest` 列，归并后统一小写 `default_db` 并将历史状态 `"using"` 规范化为 `"enabled"`；`BindInfoSnapshot` 索引 `Arc<SqlBindingEntry>`（自带 `OnceLock` 懒编译 `HintsSet` 槽位，保持 `tidb-sessionctx < tidb-domain < tidb-planner` 依赖分层）并在 3 秒周期刷新内容不变时保留旧 `Arc<BindInfoSnapshot>` 复用已编译 hint；`DomainAccessor::sql_binding_candidates` 返回 `SqlBindingLookup::{None, CacheNotLoaded, Candidates}`。
+   - **Hint 处理器与 `checkHintedSQL`（`crates/planner/src/hint/hint_processor.rs`、`crates/planner/src/core/planbuilder.rs`）**：按 Go `pkg/util/hint/hint_processor.go` 移植 `HintsSet`、`CollectHint`、`BindHint`、`ParseHintsSet`（含 `qb_name` 规范化、默认库填充；与 Go `FlattenLeadingList` 值拷贝一致，不向 `HintData::Leading` 列表填默认库名，以支持跨库别名 `LEADING`）与 `checkHintedSQL`，移除规划器中最后一个 `D13.3` 桩。
+   - **Binding 匹配与优化器生效（`crates/planner/src/bindinfo.rs`、`crates/planner/src/optimize.rs`、`crates/planner/src/core/plan_cache_utils.rs`）**：
+     - `match_sql_binding` 按 Go `leastWildcards` 优先级从候选中选出最少通配符的启用 binding（遵守 `tidb_use_plan_baselines` 与 `tidb_opt_enable_fuzzy_binding`）；当 `CacheNotLoaded`、命中记录使用了未移植 AST、或存在启用中的 binding 但当前语句无法规范化时 fail-closed 返回 `blocked-by:D13.2`（位于 `advise_txn_warmup` / `try_add_extra_limit` 之前，无副作用）。
+     - `optimize_stmt_plan` 收集 `origin_hints`、调用 `bind_hint` 注入 binding 的优化器 hint 与表级索引 hint、应用 `SET_VAR` 等语句级 hint，优化后无条件恢复 `origin_hints`；成功时写入 `found_in_binding = true`、`stmt_ctx.bind_sql`、`Using the bindSQL: ...`（verbose EXPLAIN 写入 note，其余写入 extra note）以及当原查询带 hint 时的忽略告警；命中内部边界错误（如 TiFlash / `D10.7` / `D15.2`）时回滚 `SET_VAR` 并原样传播边界，普通优化失败则与 Go `optimize.go:339-349` 一致：在内存中标记该缓存条目失效（只读节点不写 `mysql.bind_info`，后续执行跳过该失效条目直至缓存行更新）、记录 `no plan generated from bindings` 告警并回退到 `origin_stmt_hints`（`SET_VAR` 按 Go 在语句结束时恢复）。`build_explain` 通过 `optimize_stmt_for_explain` 传入 `allow_sql_binding = false`，与 Go `norm/normalize.go:113` 对 `EXPLAIN` 子句不重复匹配 binding 的行为一致。
+     - `prepare_entry_hints` 懒编译跳过 Go 加载期的 `EXPLAIN` 校验（`prepareHints -> getHintsForSQL`）；若 `bind_sql` 语法合法但优化期失败，将在首次执行时走上述失效与回退路径。
+     - `new_plan_cache_key` 接入 `match_sql_binding_for_plan_cache`：将匹配的 `bind_sql` 计入 plan cache key，并在 binding 含 `IGNORE_PLAN_CACHE()` 时跳过 plan cache 并记录 `ignore plan cache by binding` 告警；缓存命中时由 `adjust_cached_plan` 设置 `found_in_binding = true`。
+   - **范围边界**：只读计算节点仅读取、匹配并应用全局 SQL binding；`CREATE/DROP/SET BINDING`、自动捕获（`capture`）及会话级 binding 仍在 Go TiDB 侧（会话级 binding 仍由 `D13.2` 边界拦截）。
 
 ## 7. PREPARE 使用同一个规划上下文
 
@@ -161,7 +166,7 @@ Rust 解析器原不解析 hint 语法（Go 用单独的 `hintparser.y`），`as
   - `crates/sessionctx/src/hint.rs` 移除 `dyn Any` 占位，改为强类型 `HintedHypoIndexMap` 与 `Vec<TableOptimizerHint>`；`SessionVars` 增加 `planner_select_block_as_name: Vec<HintTable>`。
   - `crates/planner/src/hint/hint.rs`、`hint_query_block.rs`、`hint_processor.rs` 按 Go v8.5.8 完整移植 `ParseStmtHints`、`ParsePlanHints`、`Restore2JoinHint`/`Restore2TableHint`/`Restore2IndexHint`/`Restore2StorageHint`、`CollectUnmatchedHintWarnings`、`QBHintHandler`（`checkQueryBlockHints`/`handleViewHints`/`isHint4View`/`GetCurrentStmtHints`，且 `Enter` 跳过 `Stmt::Explain` 子节点避免重复告警）。
   - `PlanBuilder`、`LogicalPlanBuilder`、`LogicalJoin`、`DataSource`、`extract_table_alias`、`plan_cacheable_checker`（`IGNORE_PLAN_CACHE`）、`optimize.rs`（`hypoIndexChecker`）、`rule_prune_indexes` 与 `stats.rs`（`USE_INDEX_MERGE` / `NO_INDEX_MERGE` 优先级与告警、剩余索引合并路径生成仍停在 `blocked-by:D10.7`）全部接入真实的 `PlanHints` 栈与 `planner_select_block_as_name`。
-  - 既有 5 个规划器 govec 领域（`findbest`、`joinreorder`、`optdriver`、`plancache`、`selectbuild`）中全部 14 条原 hint 边界记录已打通并与 Go 零差异；唯一保留的 `D13.3` 规划器桩为 `checkHintedSQL`（需 `hint.ParseHintsSet`，随第 4 步 SQL bindings 移植）。
+  - 既有 5 个规划器 govec 领域（`findbest`、`joinreorder`、`optdriver`、`plancache`、`selectbuild`）中全部 14 条原 hint 边界记录已打通并与 Go 零差异；唯一保留的 `D13.3` 规划器桩 `checkHintedSQL` 也已随第 4 步 `ParseHintsSet` 移植并移除。
 - `extractHintWarns` 要比较的解析器错误值（`parser.ErrParse`、`ErrWarnOptimizerHint*` 等）Rust 解析器没有定义，解析器错误类的注册表里也没有这些错误码，所以按 pingcap errors 对规范化错误的 `Equal` 规则，比较错误的标识（RFC 码 `parser:<错误码>`）。
 
 ### 6.查询块编号的表示

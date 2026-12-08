@@ -1,17 +1,14 @@
-//! Direct read-only KV loader and in-memory matcher for `mysql.bind_info` (`D13.2`
-//! Option 2 binding fallback, `#832`).
+//! Direct read-only KV loader and in-memory cache for `mysql.bind_info` (`D13.2`, `#832`).
 //!
-//! While full `pkg/bindinfo` execution (hint injection and plan-cache binding keys) is not
-//! yet ported, the read-only node must never silently execute a query without an active
-//! cluster SQL binding. This module scans `mysql.bind_info` directly from TiKV via
-//! `Storage` + `InfoCache` + `MetaReadPolicy` (mirroring [`crate::stats_kv`]), reconciles
-//! rows by `(update_time, create_time)` order, and serves lock-free O(1) lookups through
-//! [`DomainAccessor::has_enabled_sql_binding`](tidb_sessionctx::context::DomainAccessor::has_enabled_sql_binding).
+//! Scans `mysql.bind_info` directly from TiKV via `Storage` + `InfoCache` + `MetaReadPolicy`
+//! (mirroring [`crate::stats_kv`]), reconciles rows by `(update_time, create_time)` order,
+//! and serves lock-free candidate lookups through
+//! [`DomainAccessor::sql_binding_candidates`](tidb_sessionctx::context::DomainAccessor::sql_binding_candidates).
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -23,11 +20,13 @@ use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_kv::kv::Storage;
 use tidb_kv::txn_scope_var::GlobalTxnScope;
 use tidb_model::{ColumnInfo, TableInfo};
+use tidb_parser::ast::Stmt;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{
     ParseOptions, collect_table_names, digest_normalized, normalize_stmt_for_binding,
 };
+use tidb_sessionctx::context::{SqlBindingEntry, SqlBindingLookup};
 use tidb_tablecodec::tablecodec as tc;
 use tidb_types::datum::{Datum, KindBytes, KindMysqlTime, KindString};
 use tidb_types::time::Time;
@@ -49,16 +48,35 @@ const YIELD_STRIDE: usize = 256;
 static WARNED_UNPARSABLE_BINDINGS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-// glue: parse a SQL string into (fuzzy_digest, table_names) without rewriting empty CTE schemas
-fn parse_fuzzy_binding(sql: &str, opts: &ParseOptions) -> Option<(String, Vec<(String, String)>)> {
-    let parsed = tidb_parser::parse(sql, opts).ok()?;
+enum ParsedBindingSql {
+    Ok {
+        fuzzy_digest: String,
+        table_names: Vec<(String, String)>,
+    },
+    UnportedAst,
+    ParseError,
+}
+
+// glue: parse a binding SQL string into (fuzzy_digest, table_names) without rewriting empty CTE schemas
+fn parse_fuzzy_binding(sql: &str, opts: &ParseOptions) -> ParsedBindingSql {
+    let Ok(parsed) = tidb_parser::parse(sql, opts) else {
+        return ParsedBindingSql::ParseError;
+    };
     if parsed.stmts.len() != 1 {
-        return None;
+        return ParsedBindingSql::ParseError;
     }
     let stmt = &parsed.stmts[0];
-    let (_, fuzzy_digest) = normalize_stmt_for_binding(stmt, "", true)?;
+    if matches!(stmt, Stmt::Unported(_)) {
+        return ParsedBindingSql::UnportedAst;
+    }
+    let Some((_, fuzzy_digest)) = normalize_stmt_for_binding(stmt, "", true) else {
+        return ParsedBindingSql::UnportedAst;
+    };
     let table_names = collect_table_names(stmt);
-    Some((fuzzy_digest, table_names))
+    ParsedBindingSql::Ok {
+        fuzzy_digest,
+        table_names,
+    }
 }
 
 /// Parses `config.performance.bind_info_lease` (Go duration string).
@@ -79,7 +97,7 @@ pub fn parse_bind_info_lease(raw: &str) -> Option<Duration> {
 }
 
 /// One decoded row from `mysql.bind_info`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BindInfoRow {
     pub original_sql: String,
     pub bind_sql: String,
@@ -87,28 +105,38 @@ pub struct BindInfoRow {
     pub status: String,
     pub create_time: Time,
     pub update_time: Time,
+    pub charset: String,
+    pub collation: String,
     pub source: String,
     pub sql_digest: String,
+    pub plan_digest: String,
 }
 
-#[derive(Clone, Debug)]
-struct FuzzyBindingEntry {
-    /// Lowercased `(schema, table)` references in AST pre-order.
-    table_names: Vec<(String, String)>,
-    /// True if any table reference uses the `*` wildcard schema (universal binding).
-    has_wildcard: bool,
-}
+/// Canonical fingerprint of surviving enabled bindings so unchanged periodic reloads keep
+/// the existing [`BindInfoSnapshot`] (and its lazily compiled `HintsSet` caches).
+type SnapshotFingerprint = Vec<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+)>;
 
 /// Immutable snapshot of currently enabled global SQL bindings from `mysql.bind_info`.
 #[derive(Clone, Debug, Default)]
 pub struct BindInfoSnapshot {
     /// Exact normalized binding digests (`mysql.bind_info.sql_digest` or
-    /// `DigestNormalized(original_sql)`) for enabled non-wildcard bindings.
-    exact_digests: HashSet<String>,
+    /// `DigestNormalized(original_sql)`) -> surviving enabled non-universal entry.
+    exact_entries: HashMap<String, Arc<SqlBindingEntry>>,
     /// Fuzzy digest (`RestoreWithoutDB` + `NormalizeDigestForBinding`) -> enabled entries.
-    fuzzy_entries: HashMap<String, Vec<FuzzyBindingEntry>>,
+    fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>>,
     /// Number of surviving enabled binding rows in this snapshot.
     enabled_count: usize,
+    /// Sorted canonical metadata fingerprint of surviving enabled rows.
+    fingerprint: SnapshotFingerprint,
 }
 
 impl BindInfoSnapshot {
@@ -157,60 +185,143 @@ impl BindInfoSnapshot {
             }
         }
 
-        let mut exact_digests = HashSet::new();
-        let mut fuzzy_entries: HashMap<String, Vec<FuzzyBindingEntry>> = HashMap::new();
-        let mut enabled_count = 0usize;
-
-        let parse_opts = ParseOptions::default();
-        for row in latest.into_values() {
-            if !is_binding_enabled(&row.status) {
-                continue;
+        // Deterministic ordering of surviving enabled rows (Go LoadFromStorageToCache orders
+        // by update_time, create_time; break ties by sql_digest, bind_sql).
+        let mut surviving: Vec<BindInfoRow> = latest
+            .into_values()
+            .filter(|r| is_binding_enabled(&r.status))
+            .collect();
+        surviving.sort_by(|a, b| {
+            let u = compare_time(&a.update_time, &b.update_time);
+            if u != CmpOrdering::Equal {
+                return u;
             }
-            enabled_count += 1;
+            let c = compare_time(&a.create_time, &b.create_time);
+            if c != CmpOrdering::Equal {
+                return c;
+            }
+            (&a.sql_digest, &a.bind_sql).cmp(&(&b.sql_digest, &b.bind_sql))
+        });
 
-            let mut is_universal = row.default_db == "*";
+        let mut exact_entries: HashMap<String, Arc<SqlBindingEntry>> = HashMap::new();
+        let mut fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>> = HashMap::new();
+        let mut fingerprint: SnapshotFingerprint = Vec::with_capacity(surviving.len());
+        let enabled_count = surviving.len();
+
+        for row in surviving {
+            // Go global_handle.go:556-562: map "using" -> "enabled", lowercase Db.
+            let status = if row.status == "using" {
+                "enabled".to_owned()
+            } else {
+                row.status
+            };
+            let default_db = row.default_db.to_lowercase();
+            let parse_opts =
+                ParseOptions::default().with_charsets("utf8mb4", &row.charset, &row.collation);
+
+            fingerprint.push((
+                row.sql_digest.clone(),
+                row.original_sql.clone(),
+                row.bind_sql.clone(),
+                default_db.clone(),
+                status.clone(),
+                row.charset.clone(),
+                row.collation.clone(),
+                row.plan_digest.clone(),
+            ));
+
+            let mut is_universal = default_db == "*";
             // Keep parsed schemas verbatim (no default_db rewrite): Go's CollectTableNames
             // leaves CTE references with schema "" so a CTE binding matches from any DB.
-            let fuzzy_parsed = parse_fuzzy_binding(&row.bind_sql, &parse_opts)
-                .or_else(|| parse_fuzzy_binding(&row.original_sql, &parse_opts));
-            if let Some((fuzzy_digest, table_names)) = fuzzy_parsed {
-                let has_wildcard = table_names.iter().any(|(s, _)| s == "*");
-                if has_wildcard {
-                    is_universal = true;
+            let parsed = match parse_fuzzy_binding(&row.bind_sql, &parse_opts) {
+                ParsedBindingSql::Ok {
+                    fuzzy_digest,
+                    table_names,
+                } => Ok((fuzzy_digest, table_names)),
+                first_err => match parse_fuzzy_binding(&row.original_sql, &parse_opts) {
+                    ParsedBindingSql::Ok {
+                        fuzzy_digest,
+                        table_names,
+                    } => {
+                        // `original_sql` parsed cleanly but `bind_sql` did not: keep `unported_ast`
+                        // accurate so planner can skip Go-invalid `bind_sql` vs fail-closed unported AST.
+                        let unported = matches!(first_err, ParsedBindingSql::UnportedAst);
+                        Err((Some((fuzzy_digest, table_names)), unported))
+                    }
+                    second_err => {
+                        let unported = matches!(first_err, ParsedBindingSql::UnportedAst)
+                            || matches!(second_err, ParsedBindingSql::UnportedAst);
+                        Err((None, unported))
+                    }
+                },
+            };
+
+            let (fuzzy_digest, table_names, unported_ast) = match parsed {
+                Ok((fd, tbls)) => {
+                    if tbls.iter().any(|(s, _)| s == "*") {
+                        is_universal = true;
+                    }
+                    (fd, tbls, false)
                 }
+                Err((Some((fd, tbls)), unported)) => {
+                    if tbls.iter().any(|(s, _)| s == "*") {
+                        is_universal = true;
+                    }
+                    (fd, tbls, unported)
+                }
+                Err((None, unported)) => {
+                    if row.original_sql.contains("`*` .") {
+                        is_universal = true;
+                    }
+                    if WARNED_UNPARSABLE_BINDINGS
+                        .lock()
+                        .insert(row.sql_digest.clone())
+                    {
+                        tidb_base::log_warn!(
+                            "failed to parse mysql.bind_info row for fuzzy matching; falling back to exact digest",
+                            "sqlDigest" => row.sql_digest.as_str(),
+                            "defaultDB" => default_db.as_str(),
+                            "isUniversal" => is_universal,
+                        );
+                    }
+                    (String::new(), Vec::new(), unported)
+                }
+            };
+
+            let entry = Arc::new(SqlBindingEntry {
+                original_sql: row.original_sql,
+                bind_sql: row.bind_sql,
+                default_db,
+                status,
+                charset: row.charset,
+                collation: row.collation,
+                source: row.source,
+                sql_digest: row.sql_digest.clone(),
+                plan_digest: row.plan_digest,
+                fuzzy_digest: fuzzy_digest.clone(),
+                table_names,
+                is_universal,
+                unported_ast,
+                invalid: std::sync::atomic::AtomicBool::new(false),
+                compiled_hints: OnceLock::new(),
+            });
+
+            if !fuzzy_digest.is_empty() {
                 fuzzy_entries
                     .entry(fuzzy_digest)
                     .or_default()
-                    .push(FuzzyBindingEntry {
-                        table_names,
-                        has_wildcard,
-                    });
-            } else {
-                if row.original_sql.contains("`*` .") {
-                    is_universal = true;
-                }
-                if WARNED_UNPARSABLE_BINDINGS
-                    .lock()
-                    .insert(row.sql_digest.clone())
-                {
-                    tidb_base::log_warn!(
-                        "failed to parse mysql.bind_info row for fuzzy matching; falling back to exact digest",
-                        "sqlDigest" => row.sql_digest.as_str(),
-                        "defaultDB" => row.default_db.as_str(),
-                        "isUniversal" => is_universal,
-                    );
-                }
+                    .push(Arc::clone(&entry));
             }
-
             if !is_universal {
-                exact_digests.insert(row.sql_digest);
+                exact_entries.insert(row.sql_digest, entry);
             }
         }
 
         Self {
-            exact_digests,
+            exact_entries,
             fuzzy_entries,
             enabled_count,
+            fingerprint,
         }
     }
 
@@ -220,8 +331,36 @@ impl BindInfoSnapshot {
         self.enabled_count
     }
 
+    /// Returns candidate enabled global bindings matching `fuzzy_digest` (and an optional
+    /// exact-digest entry for fail-closed handling when `bind_sql` used an unported AST).
+    // glue: candidate lookup for planner bindinfo matching
+    pub fn candidates(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+    ) -> SqlBindingLookup {
+        if self.exact_entries.is_empty() && self.fuzzy_entries.is_empty() {
+            return SqlBindingLookup::None;
+        }
+        let by_fuzzy = fuzzy_digest
+            .and_then(|fd| self.fuzzy_entries.get(fd))
+            .cloned()
+            .unwrap_or_default();
+        let exact_fallback = exact_digest
+            .and_then(|ed| self.exact_entries.get(ed))
+            .cloned();
+        if by_fuzzy.is_empty() && exact_fallback.is_none() {
+            SqlBindingLookup::None
+        } else {
+            SqlBindingLookup::Candidates {
+                by_fuzzy,
+                exact_fallback,
+            }
+        }
+    }
+
     /// Returns `true` if any enabled global binding matches the statement.
-    // glue: match statement digests and table names against enabled bindings
+    // glue: convenience matcher used by domain unit tests
     pub fn matches(
         &self,
         exact_digest: Option<&str>,
@@ -230,7 +369,7 @@ impl BindInfoSnapshot {
         stmt_tables: &[(String, String)],
         enable_fuzzy_binding: bool,
     ) -> bool {
-        if self.exact_digests.is_empty() && self.fuzzy_entries.is_empty() {
+        if self.exact_entries.is_empty() && self.fuzzy_entries.is_empty() {
             return false;
         }
         if let Some(fd) = fuzzy_digest
@@ -238,7 +377,7 @@ impl BindInfoSnapshot {
         {
             let current_db_lower = current_db.to_lowercase();
             for entry in entries {
-                if entry.has_wildcard && !enable_fuzzy_binding {
+                if entry.is_universal && !enable_fuzzy_binding {
                     continue;
                 }
                 if fuzzy_match_binding_table_name(
@@ -251,7 +390,7 @@ impl BindInfoSnapshot {
             }
         }
         if let Some(ed) = exact_digest
-            && self.exact_digests.contains(ed)
+            && self.exact_entries.contains_key(ed)
         {
             return true;
         }
@@ -283,9 +422,16 @@ impl BindInfoCache {
     }
 
     /// Replaces the active snapshot atomically and marks the cache as loaded.
-    // glue: swap BindInfoCache snapshot
+    ///
+    /// When the new snapshot has the exact same surviving enabled rows as the currently cached
+    /// snapshot, the previous `Arc<BindInfoSnapshot>` is retained so lazily compiled `HintsSet`
+    /// entries survive steady-state `bind_info_lease` reloads.
+    // glue: swap BindInfoCache snapshot (preserving compiled hints when unchanged)
     pub fn store(&self, snapshot: BindInfoSnapshot) {
-        *self.snapshot.write() = Arc::new(snapshot);
+        let mut guard = self.snapshot.write();
+        if !self.loaded.load(Ordering::Relaxed) || guard.fingerprint != snapshot.fingerprint {
+            *guard = Arc::new(snapshot);
+        }
         self.loaded.store(true, Ordering::Release);
     }
 
@@ -301,8 +447,18 @@ impl BindInfoCache {
         self.load().enabled_count > 0
     }
 
+    /// Looks up candidate enabled bindings in the latest loaded snapshot.
+    // glue: synchronous candidate lookup called by DomainAccessor::sql_binding_candidates
+    pub fn candidates(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+    ) -> SqlBindingLookup {
+        self.load().candidates(exact_digest, fuzzy_digest)
+    }
+
     /// Matches a statement against the latest loaded snapshot.
-    // glue: synchronous match helper called by DomainAccessor::has_enabled_sql_binding
+    // glue: synchronous match helper used by domain unit tests
     pub fn matches(
         &self,
         exact_digest: Option<&str>,
@@ -431,8 +587,11 @@ struct BindInfoCols<'a> {
     status: &'a ColumnInfo,
     create_time: Option<&'a ColumnInfo>,
     update_time: Option<&'a ColumnInfo>,
+    charset: Option<&'a ColumnInfo>,
+    collation: Option<&'a ColumnInfo>,
     source: Option<&'a ColumnInfo>,
     sql_digest: Option<&'a ColumnInfo>,
+    plan_digest: Option<&'a ColumnInfo>,
 }
 
 impl<'a> BindInfoCols<'a> {
@@ -445,14 +604,17 @@ impl<'a> BindInfoCols<'a> {
             status: req_col(tbl, "status")?,
             create_time: opt_col(tbl, "create_time"),
             update_time: opt_col(tbl, "update_time"),
+            charset: opt_col(tbl, "charset"),
+            collation: opt_col(tbl, "collation"),
             source: opt_col(tbl, "source"),
             sql_digest: opt_col(tbl, "sql_digest"),
+            plan_digest: opt_col(tbl, "plan_digest"),
         })
     }
 
     // glue: build col_id -> FieldType map for tablecodec row decoding
     fn col_types(&self) -> HashMap<i64, &'a FieldType> {
-        let mut m = HashMap::with_capacity(8);
+        let mut m = HashMap::with_capacity(11);
         m.insert(self.original_sql.id, &self.original_sql.field_type);
         m.insert(self.bind_sql.id, &self.bind_sql.field_type);
         m.insert(self.default_db.id, &self.default_db.field_type);
@@ -463,10 +625,19 @@ impl<'a> BindInfoCols<'a> {
         if let Some(c) = self.update_time {
             m.insert(c.id, &c.field_type);
         }
+        if let Some(c) = self.charset {
+            m.insert(c.id, &c.field_type);
+        }
+        if let Some(c) = self.collation {
+            m.insert(c.id, &c.field_type);
+        }
         if let Some(c) = self.source {
             m.insert(c.id, &c.field_type);
         }
         if let Some(c) = self.sql_digest {
+            m.insert(c.id, &c.field_type);
+        }
+        if let Some(c) = self.plan_digest {
             m.insert(c.id, &c.field_type);
         }
         m
@@ -489,6 +660,16 @@ impl<'a> BindInfoCols<'a> {
                 .map(|c| datum_time_or_zero(row, c.id))
                 .transpose()?
                 .unwrap_or_default(),
+            charset: self
+                .charset
+                .map(|c| datum_string_or_empty(row, c.id))
+                .transpose()?
+                .unwrap_or_default(),
+            collation: self
+                .collation
+                .map(|c| datum_string_or_empty(row, c.id))
+                .transpose()?
+                .unwrap_or_default(),
             source: self
                 .source
                 .map(|c| datum_string_or_empty(row, c.id))
@@ -496,6 +677,11 @@ impl<'a> BindInfoCols<'a> {
                 .unwrap_or_default(),
             sql_digest: self
                 .sql_digest
+                .map(|c| datum_string_or_empty(row, c.id))
+                .transpose()?
+                .unwrap_or_default(),
+            plan_digest: self
+                .plan_digest
                 .map(|c| datum_string_or_empty(row, c.id))
                 .transpose()?
                 .unwrap_or_default(),

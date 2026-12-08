@@ -11,18 +11,18 @@
 //! plan with the same context.
 //!
 //! Boundaries on the way (each explicit, see the spec `specs/D09.13-optimizer/spec.md`):
-//! SQL bindings (`D13.2` Option 2 fallback: enabled bindings in `mysql.bind_info` matching the
-//! statement return `blocked-by:D13.2` before any side effect so the router falls back or
-//! returns error 1235 in strict mode), the non-prepared plan cache (D13.1, off by default),
-//! the alternative logical plan rounds (`tidb_opt_enable_alternative_logical_plans`, off by
-//! default: they need the statement context's build-state save / restore), the cascades
-//! planner (D09.17), the debug trace.
+//! global SQL bindings (`D13.2`) are read from `mysql.bind_info`, matched, and applied via
+//! `hint::bind_hint` (failing closed with `blocked-by:D13.2` only while the initial
+//! `mysql.bind_info` load is pending or when a binding uses an unported AST), the
+//! non-prepared plan cache (D13.1, off by default), the alternative logical plan rounds
+//! (`tidb_opt_enable_alternative_logical_plans`, off by default: they need the statement
+//! context's build-state save / restore), the cascades planner (D09.17), the debug trace.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::dbterror::plannererrors::{
     ErrNotHintUpdatable, ErrSQLInReadOnlyMode, ErrUnresolvedHintName,
 };
@@ -229,15 +229,38 @@ fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Resu
 /// preprocessing (`OptimizeExecStmt`). Differences, all boundaries or recorded in the spec:
 /// Go's `recover` of a panic is the router's (it answers error 1105, port-block rules); the
 /// session keeps no `PointPlanKey` value (multi-statement point plans are not routed to the
-/// new stack); SQL bindings: when `mysql.bind_info` has an enabled binding matching the
-/// statement (`tidb_use_plan_baselines = ON`), `optimize_stmt_plan` returns `blocked-by:D13.2`
-/// before any side effect (`#832` Option 2); the non-prepared plan cache is a boundary.
-// go: Optimize L2 (panics: the router's recovery; matched bindings return blocked-by:D13.2; the non-prepared plan cache is blocked-by:D13.1)
+/// new stack); global SQL bindings from `mysql.bind_info` are matched and applied in
+/// `optimize_stmt_plan` (`#832`); the non-prepared plan cache is a boundary.
+// go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go; non-prepared plan cache is blocked-by:D13.1)
 pub fn optimize_stmt(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
+) -> Result<(OptimizedPlan, NameSlice), Error> {
+    optimize_stmt_with_binding(ctx, node, is, domain_is, true)
+}
+
+/// Internal entry used by `PlanBuilder::build_explain` to optimize the inner statement of an
+/// `EXPLAIN` without re-matching SQL bindings (mirroring Go `norm/normalize.go:113`, where
+/// `len(explain.Stmt.Text()) == 0` suppresses binding lookup inside `buildExplain` after the
+/// outer `Optimize(ExplainStmt)` has already matched and applied `BindHint`).
+// glue: buildExplain inner Optimize call without double-matching SQL bindings
+pub(crate) fn optimize_stmt_for_explain(
+    ctx: &mut PlanCtx<'_>,
+    node: &mut NodeW<'_>,
+    is: &dyn InfoSchemaLookup,
+) -> Result<(OptimizedPlan, NameSlice), Error> {
+    optimize_stmt_with_binding(ctx, node, is, None, false)
+}
+
+// go-part: Optimize (entry) L2
+fn optimize_stmt_with_binding(
+    ctx: &mut PlanCtx<'_>,
+    node: &mut NodeW<'_>,
+    is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
+    allow_sql_binding: bool,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     if ctx.vars.stmt_ctx().enable_optimizer_debug_trace {
         // debugtrace.EnterContextCommon(pctx); defer debugtrace.LeaveContextCommon(pctx)
@@ -258,14 +281,27 @@ pub fn optimize_stmt(
         }
     }
 
-    let res = optimize_stmt_body(ctx, node, is, domain_is);
+    let res = optimize_stmt_body(ctx, node, is, domain_is, allow_sql_binding);
 
     // The deferred function: override the resource group if the hint is set, and handle
     // the SetVars hints for cached plans.
-    if res.is_ok() {
-        optimize_stmt_on_success(ctx)?;
+    match res {
+        Ok(ok) => {
+            if let Err(err) = optimize_stmt_on_success(ctx) {
+                if blocked_by(&err).is_some() {
+                    revert_set_var_hints(ctx);
+                }
+                return Err(err);
+            }
+            Ok(ok)
+        }
+        Err(err) => {
+            if blocked_by(&err).is_some() {
+                revert_set_var_hints(ctx);
+            }
+            Err(err)
+        }
     }
-    res
 }
 
 /// The deferred function of `Optimize` that runs when it succeeds: the resource group hint
@@ -315,6 +351,22 @@ fn set_var_hints(ctx: &mut PlanCtx<'_>) {
     ctx.refresh_expr_ctx();
 }
 
+/// Restores any session variables recorded in `stmt_ctx.set_var_hint_restore` and clears the
+/// restore map, refreshing `ctx`'s snapshotted expression context.
+// glue: revert SET_VAR hints applied before a binding error or boundary block
+fn revert_set_var_hints(ctx: &mut PlanCtx<'_>) {
+    let Some(restore_map) = ctx.vars.stmt_ctx_mut().set_var_hint_restore.take() else {
+        return;
+    };
+    if restore_map.is_empty() {
+        return;
+    }
+    for (name, old_val) in restore_map {
+        let _ = ctx.vars.set_system_var(&name, &old_val);
+    }
+    ctx.refresh_expr_ctx();
+}
+
 /// `Optimize` after the read-only check, up to the deferred functions.
 // go-part: Optimize (the body between the read-only check and the deferred functions) L2 (see optimize_stmt)
 fn optimize_stmt_body(
@@ -322,6 +374,7 @@ fn optimize_stmt_body(
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
+    allow_sql_binding: bool,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     // Handle the execute statement. This calls into the prepared plan cache.
     if let Stmt::Execute(exec_ast) = &*node.node {
@@ -360,7 +413,14 @@ fn optimize_stmt_body(
         }
         tiflash_removed = Some(has_tiflash_access);
     }
-    let res = optimize_stmt_plan(ctx, node, is, origin_stmt_hints, has_table_hints);
+    let res = optimize_stmt_plan(
+        ctx,
+        node,
+        is,
+        origin_stmt_hints,
+        has_table_hints,
+        allow_sql_binding,
+    );
     if let Some(has_tiflash_access) = tiflash_removed {
         // the deferred restore of the TiFlash engine
         ctx.vars
@@ -373,62 +433,6 @@ fn optimize_stmt_body(
     res
 }
 
-/// Checks whether `mysql.bind_info` has an enabled global SQL binding matching `stmt` when
-/// `tidb_use_plan_baselines` is ON, returning `blocked-by:D13.2` before any side effect so
-/// the router falls back (or returns error 1235 in strict mode) instead of silently planning
-/// without the binding (`#832` Option 2).
-// glue: D13.2 binding-fallback check before full pkg/bindinfo port
-pub(crate) fn check_sql_binding_fallback(
-    vars: &SessionVars,
-    domain_accessor: Option<&dyn tidb_sessionctx::context::DomainAccessor>,
-    stmt: &Stmt,
-    stmt_db_override: Option<&str>,
-) -> Result<(), Error> {
-    if !vars.use_plan_baselines {
-        return Ok(());
-    }
-    let Some(accessor) = domain_accessor else {
-        return Ok(());
-    };
-    if !accessor.has_any_enabled_sql_binding() {
-        return Ok(());
-    }
-    if !matches!(stmt, Stmt::Select(_) | Stmt::SetOpr(_) | Stmt::Explain(_)) {
-        return Ok(());
-    }
-    let current_db = stmt_db_override
-        .filter(|db| !db.is_empty())
-        .unwrap_or(&vars.current_db);
-    let exact_digest = tidb_parser::normalize_stmt_for_binding(stmt, current_db, false)
-        .map(|(_, d)| d)
-        .or_else(|| {
-            let orig = &vars.stmt_ctx().original_sql;
-            if orig.is_empty() {
-                None
-            } else {
-                Some(
-                    tidb_parser::normalize_digest_for_binding(orig)
-                        .1
-                        .string()
-                        .to_owned(),
-                )
-            }
-        });
-    let fuzzy_digest =
-        tidb_parser::normalize_stmt_for_binding(stmt, current_db, true).map(|(_, d)| d);
-    let stmt_tables = tidb_parser::collect_table_names(stmt);
-    if accessor.has_enabled_sql_binding(
-        exact_digest.as_deref(),
-        fuzzy_digest.as_deref(),
-        current_db,
-        &stmt_tables,
-        vars.enable_fuzzy_binding,
-    ) {
-        return Err(blocked("D13.2", "SQL bindings (mysql.bind_info)"));
-    }
-    Ok(())
-}
-
 /// `Optimize` from the fast plan on (inside the strict-mode TiFlash defer).
 // go-part: Optimize (the fast plan, bindings, plan cache and optimize) L2 (see optimize_stmt)
 fn optimize_stmt_plan(
@@ -437,6 +441,7 @@ fn optimize_stmt_plan(
     is: &dyn InfoSchemaLookup,
     origin_stmt_hints: StmtHints,
     has_table_hints: bool,
+    allow_sql_binding: bool,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     if ctx.vars.state.isolation_read_engines.contains(&kv::TiKV) {
         // if fpv, ok := sctx.Value(core.PointPlanKey).(core.PointPlanVal): the session keeps
@@ -447,36 +452,106 @@ fn optimize_stmt_plan(
             return Ok((OptimizedPlan::Physical(fp), names));
         }
     }
-    check_sql_binding_fallback(ctx.vars, ctx.domain_accessor.as_deref(), node.node, None)?;
+
+    // Match enabled global SQL bindings before advise_txn_warmup / try_add_extra_limit so a
+    // fail-closed D13.2 boundary (e.g. CacheNotLoaded) returns before any side effects.
+    let matched_binding = if allow_sql_binding {
+        crate::bindinfo::match_sql_binding(
+            ctx.vars,
+            ctx.domain_accessor.as_deref(),
+            node.node,
+            None,
+        )?
+    } else {
+        None
+    };
+
     if let Some(warmup) = &ctx.advise_txn_warmup {
         warmup()?;
     }
 
-    let enable_use_binding = ctx.vars.use_plan_baselines;
-    // Matched bindings have already returned `blocked("D13.2", ...)` above before any side
-    // effects (`advise_txn_warmup`, `try_add_extra_limit`, non-prepared plan cache, optimize).
-    let matched = false;
-    let is_stmt_node = true;
-    let use_binding = enable_use_binding && is_stmt_node && matched;
+    let use_binding = ctx.vars.use_plan_baselines && matched_binding.is_some();
     // add the extra Limit after matching the bind record
     try_add_extra_limit(ctx.vars, node.node);
 
     // try to get Plan from the NonPrepared Plan Cache
-    if ctx.vars.enable_non_prepared_plan_cache && is_stmt_node && !use_binding {
+    if ctx.vars.enable_non_prepared_plan_cache && !use_binding {
         // TODO: support binding
         get_plan_from_non_prepared_plan_cache(ctx, node.node)?;
     }
 
-    // useBinding is false (see above): the binding loop does not run; bestPlanFromBind
-    // stays nil.
-    let _ = has_table_hints;
+    if let Some(matched) = matched_binding
+        && use_binding
+        && matched.entry.is_binding_enabled()
+    {
+        let origin_hints = crate::hint::collect_hint(node.node);
+        crate::hint::bind_hint(node.node, &matched.hints_set);
+        let stmt_hints_list = matched.hints_set.get_stmt_hints();
+        let stmt_hint_refs: Vec<&tidb_parser::ast::TableOptimizerHint> =
+            stmt_hints_list.iter().collect();
+        let current_db = ctx.vars.current_db.clone();
+        let hypo_checker =
+            |db: &CIStr, tbl: &CIStr, col: &CIStr| hypo_index_checker(is, db, tbl, col);
+        let (cur_stmt_hints, _, cur_warns) = parse_stmt_hints(
+            &stmt_hint_refs,
+            &set_var_hint_checker,
+            &hypo_checker,
+            &current_db,
+            tidb_kv::option::ReplicaReadFollower.0,
+        );
+        ctx.vars.stmt_ctx_mut().stmt_hints = cur_stmt_hints.clone_shallow();
+        set_var_hints(ctx);
+
+        let opt_res = optimize(ctx, node, is);
+        // Always restore the original hints to avoid mutating the AST across retries / prepared executes.
+        crate::hint::bind_hint(node.node, &origin_hints);
+
+        match opt_res {
+            Ok((best_plan, names, _cost)) => {
+                ctx.vars.stmt_ctx_mut().stmt_hints = cur_stmt_hints;
+                for warn in cur_warns {
+                    ctx.vars.stmt_ctx().append_warning(warn);
+                }
+                let bind_sql = matched.entry.bind_sql.clone();
+                ctx.vars.stmt_ctx_mut().bind_sql = bind_sql.clone();
+                ctx.vars.found_in_binding = true;
+                let note = Error::plain(format!("Using the bindSQL: {bind_sql}"));
+                if ctx.vars.stmt_ctx().in_verbose_explain {
+                    ctx.vars.stmt_ctx().append_note(note);
+                } else {
+                    ctx.vars.stmt_ctx().append_extra_note(note);
+                }
+                if has_table_hints {
+                    ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+                        "The system ignores the hints in the current query and uses the hints specified in the bindSQL: {bind_sql}"
+                    )));
+                }
+                return Ok((OptimizedPlan::Physical(best_plan), names));
+            }
+            Err(err) if blocked_by(&err).is_some() => {
+                // Propagate boundary blocks (e.g. R62 TiFlash replan, D10.7 index merge, D15.2)
+                // cleanly instead of treating them as an invalid binding, reverting any SET_VARs
+                // applied before the block so they do not leak into the session.
+                revert_set_var_hints(ctx);
+                return Err(err);
+            }
+            Err(_err) => {
+                // Invalid binding: mirror Go `optimize.go:339-349` — mark the cached entry
+                // invalid in memory (read-only node does not write mysql.bind_info), emit
+                // `"no plan generated from bindings"`, and fall back to planning with
+                // `origin_stmt_hints` (keeping Go's SET_VAR restore at end of statement).
+                matched.entry.mark_invalid();
+                ctx.vars
+                    .stmt_ctx()
+                    .append_warning(Error::plain("no plan generated from bindings"));
+            }
+        }
+    }
 
     // No plan found from the bindings, or the bindings are ignored.
     ctx.vars.stmt_ctx_mut().stmt_hints = origin_stmt_hints;
     let (best_plan, names, _) = optimize(ctx, node, is)?;
 
-    // Add a baseline evolution task if the returned plan is from bindings: it is not
-    // (bestPlanFromBind is nil), so the saved hints are restored unchanged.
     Ok((OptimizedPlan::Physical(best_plan), names))
 }
 

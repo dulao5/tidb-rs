@@ -15,8 +15,8 @@ pub use hint::{
     remove_duplicated_hints,
 };
 pub use hint_processor::{
-    NodeType, extract_table_hints_from_stmt_node, restore_optimizer_hints,
-    restore_table_optimizer_hint,
+    HintsSet, NodeType, bind_hint, collect_hint, extract_table_hints_from_stmt_node,
+    parse_hints_set, restore_index_hint, restore_optimizer_hints, restore_table_optimizer_hint,
 };
 pub use hint_query_block::{
     HintAddr, HintWarnHandler, QBHintBuildState, QBHintHandler, generate_qb_name,

@@ -20,7 +20,7 @@ use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, collect_table_names, normalize_stmt_for_binding, parse};
-use tidb_sessionctx::context::DomainAccessor;
+use tidb_sessionctx::context::{DomainAccessor, SqlBindingLookup};
 use tidb_tablecodec::rowcodec::Encoder;
 use tidb_tablecodec::tablecodec as tc;
 use tidb_types::datum::{Datum, new_string_datum, new_time_datum};
@@ -77,11 +77,11 @@ fn encode_bind_info_kv(rowid: i64, row: &BindInfoRow) -> (Vec<u8>, Vec<u8>) {
         new_string_datum(row.status.clone()),
         new_time_datum(row.create_time),
         new_time_datum(row.update_time),
-        new_string_datum("utf8mb4".to_owned()),
-        new_string_datum("utf8mb4_bin".to_owned()),
+        new_string_datum(row.charset.clone()),
+        new_string_datum(row.collation.clone()),
         new_string_datum(row.source.clone()),
         new_string_datum(row.sql_digest.clone()),
-        new_string_datum(String::new()),
+        new_string_datum(row.plan_digest.clone()),
     ];
     let mut enc = Encoder::default();
     let val = enc
@@ -89,6 +89,32 @@ fn encode_bind_info_kv(rowid: i64, row: &BindInfoRow) -> (Vec<u8>, Vec<u8>) {
         .expect("encode mysql.bind_info row");
     let key = tc::encode_row_key_with_handle(BIND_INFO_TID, &IntHandle(rowid).into());
     (key.0, val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_row(
+    original_sql: impl Into<String>,
+    bind_sql: impl Into<String>,
+    default_db: impl Into<String>,
+    status: impl Into<String>,
+    create_time: Time,
+    update_time: Time,
+    source: impl Into<String>,
+    sql_digest: impl Into<String>,
+) -> BindInfoRow {
+    BindInfoRow {
+        original_sql: original_sql.into(),
+        bind_sql: bind_sql.into(),
+        default_db: default_db.into(),
+        status: status.into(),
+        create_time,
+        update_time,
+        charset: "utf8mb4".to_owned(),
+        collation: "utf8mb4_bin".to_owned(),
+        source: source.into(),
+        sql_digest: sql_digest.into(),
+        plan_digest: String::new(),
+    }
 }
 
 fn snapshot_with_bind_info_rows(rows: &[(i64, BindInfoRow)]) -> common::MemSnap {
@@ -151,39 +177,37 @@ fn reconcile_statuses_timestamps_builtin_and_universal() {
 
     // 1. Builtin lock row + disabled + deleted supersede enabled.
     let snap = BindInfoSnapshot::from_rows(vec![
-        BindInfoRow {
-            original_sql: BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK.to_owned(),
-            bind_sql: BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK.to_owned(),
-            default_db: String::new(),
-            status: "builtin".to_owned(),
-            create_time: t1,
-            update_time: t1,
-            source: "builtin".to_owned(),
-            sql_digest: String::new(),
-        },
-        BindInfoRow {
-            original_sql: orig.clone(),
-            bind_sql: "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1"
-                .to_owned(),
-            default_db: "test".to_owned(),
-            status: "enabled".to_owned(),
-            create_time: t1,
-            update_time: t1,
-            source: "manual".to_owned(),
-            sql_digest: digest.string().to_owned(),
-        },
+        make_row(
+            BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK,
+            BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK,
+            "",
+            "builtin",
+            t1,
+            t1,
+            "builtin",
+            "",
+        ),
+        make_row(
+            orig.clone(),
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+            "test",
+            "enabled",
+            t1,
+            t1,
+            "manual",
+            digest.string(),
+        ),
         // Newer deleted row for the same binding must win over the older enabled row.
-        BindInfoRow {
-            original_sql: orig.clone(),
-            bind_sql: "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1"
-                .to_owned(),
-            default_db: "test".to_owned(),
-            status: "deleted".to_owned(),
-            create_time: t1,
-            update_time: t2,
-            source: "manual".to_owned(),
-            sql_digest: digest.string().to_owned(),
-        },
+        make_row(
+            orig.clone(),
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+            "test",
+            "deleted",
+            t1,
+            t2,
+            "manual",
+            digest.string(),
+        ),
     ]);
     assert_eq!(snap.enabled_count(), 0);
     assert!(!match_sql(
@@ -197,30 +221,38 @@ fn reconcile_statuses_timestamps_builtin_and_universal() {
     let (u_orig, u_digest) =
         tidb_parser::normalize_digest_for_binding("SELECT * FROM `*`.`u` WHERE `k` = 1");
     let snap2 = BindInfoSnapshot::from_rows(vec![
-        BindInfoRow {
-            original_sql: orig.clone(),
-            bind_sql: "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1"
-                .to_owned(),
-            default_db: "test".to_owned(),
-            status: "using".to_owned(),
-            create_time: t1,
-            update_time: t3,
-            source: "manual".to_owned(),
+        make_row(
+            orig.clone(),
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` = 1",
+            "Test",
+            "using",
+            t1,
+            t3,
+            "manual",
             // Empty sql_digest must be derived from DigestNormalized(original_sql).
-            sql_digest: String::new(),
-        },
-        BindInfoRow {
-            original_sql: u_orig,
-            bind_sql: "SELECT /*+ USE_INDEX(u, idx_k) */ * FROM `*`.`u` WHERE `k` = 1".to_owned(),
-            default_db: "*".to_owned(),
-            status: "enabled".to_owned(),
-            create_time: t1,
-            update_time: t2,
-            source: "manual".to_owned(),
-            sql_digest: u_digest.string().to_owned(),
-        },
+            "",
+        ),
+        make_row(
+            u_orig,
+            "SELECT /*+ USE_INDEX(u, idx_k) */ * FROM `*`.`u` WHERE `k` = 1",
+            "*",
+            "enabled",
+            t1,
+            t2,
+            "manual",
+            u_digest.string(),
+        ),
     ]);
     assert_eq!(snap2.enabled_count(), 2);
+    // Verify legacy `"using"` normalized to `"enabled"` and `default_db` lowercased.
+    match snap2.candidates(Some(digest.string()), None) {
+        SqlBindingLookup::Candidates { exact_fallback, .. } => {
+            let entry = exact_fallback.expect("exact fallback present");
+            assert_eq!(entry.status, "enabled");
+            assert_eq!(entry.default_db, "test");
+        }
+        other => panic!("expected Candidates, got {other:?}"),
+    }
     // Exact / unqualified match in `test`, no match in `other`.
     assert!(match_sql(
         &snap2,
@@ -261,16 +293,16 @@ fn reconcile_statuses_timestamps_builtin_and_universal() {
     ));
 
     // 3. Unparseable `bind_sql` still matches via `exact_digests` fallback.
-    let snap3 = BindInfoSnapshot::from_rows(vec![BindInfoRow {
-        original_sql: orig,
-        bind_sql: "NOT VALID SQL {{{".to_owned(),
-        default_db: "test".to_owned(),
-        status: "enabled".to_owned(),
-        create_time: t1,
-        update_time: t1,
-        source: "manual".to_owned(),
-        sql_digest: digest.string().to_owned(),
-    }]);
+    let snap3 = BindInfoSnapshot::from_rows(vec![make_row(
+        orig,
+        "NOT VALID SQL {{{",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        digest.string(),
+    )]);
     assert!(match_sql(
         &snap3,
         "SELECT * FROM t WHERE a = 7",
@@ -305,17 +337,19 @@ async fn domain_direct_kv_reload_tracks_create_disable_and_drop() {
     let t1 = make_time(2026, 1, 1, 10, 0, 0);
     let t2 = make_time(2026, 1, 1, 10, 1, 0);
 
-    let enabled_row = BindInfoRow {
-        original_sql: orig.clone(),
-        bind_sql: "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` IN (1, 2)"
-            .to_owned(),
-        default_db: "test".to_owned(),
-        status: "enabled".to_owned(),
-        create_time: t1,
-        update_time: t1,
-        source: "manual".to_owned(),
-        sql_digest: digest.string().to_owned(),
-    };
+    let mut enabled_row = make_row(
+        orig.clone(),
+        "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `test`.`t` WHERE `a` IN (1, 2)",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        digest.string(),
+    );
+    enabled_row.charset = "latin1".to_owned();
+    enabled_row.collation = "latin1_bin".to_owned();
+    enabled_row.plan_digest = "deadbeef".to_owned();
     store.states.write().push((
         10,
         Arc::new(snapshot_with_bind_info_rows(&[(1, enabled_row.clone())])),
@@ -329,6 +363,7 @@ async fn domain_direct_kv_reload_tracks_create_disable_and_drop() {
 
     // Domain::init ran the initial mysql.bind_info load.
     assert!(domain.has_any_enabled_sql_binding());
+    let snap_before = domain.bind_info_cache().load();
     let query_stmt = parse("SELECT * FROM t WHERE a IN (42)", &ParseOptions::default())
         .unwrap()
         .stmts
@@ -336,14 +371,23 @@ async fn domain_direct_kv_reload_tracks_create_disable_and_drop() {
         .unwrap();
     let exact = normalize_stmt_for_binding(&query_stmt, "test", false).map(|(_, d)| d);
     let fuzzy = normalize_stmt_for_binding(&query_stmt, "test", true).map(|(_, d)| d);
-    let tables = collect_table_names(&query_stmt);
-    assert!(domain.has_enabled_sql_binding(
-        exact.as_deref(),
-        fuzzy.as_deref(),
-        "test",
-        &tables,
-        false,
-    ));
+    match domain.sql_binding_candidates(exact.as_deref(), fuzzy.as_deref()) {
+        SqlBindingLookup::Candidates { by_fuzzy, .. } => {
+            assert_eq!(by_fuzzy.len(), 1);
+            assert_eq!(by_fuzzy[0].charset, "latin1");
+            assert_eq!(by_fuzzy[0].collation, "latin1_bin");
+            assert_eq!(by_fuzzy[0].plan_digest, "deadbeef");
+        }
+        other => panic!("expected Candidates, got {other:?}"),
+    }
+
+    // Unchanged reload retains the exact same Arc<BindInfoSnapshot> so lazily compiled hints survive.
+    domain.reload_bind_info().await.unwrap();
+    let snap_after_noop = domain.bind_info_cache().load();
+    assert!(
+        Arc::ptr_eq(&snap_before, &snap_after_noop),
+        "unchanged reload must retain previous BindInfoSnapshot Arc"
+    );
 
     // Update row to disabled at newer TSO and reload: binding must disappear immediately.
     let mut disabled_row = enabled_row;
@@ -355,12 +399,9 @@ async fn domain_direct_kv_reload_tracks_create_disable_and_drop() {
     ));
     domain.reload_bind_info().await.unwrap();
     assert!(!domain.has_any_enabled_sql_binding());
-    assert!(!domain.has_enabled_sql_binding(
-        exact.as_deref(),
-        fuzzy.as_deref(),
-        "test",
-        &tables,
-        false,
+    assert!(matches!(
+        domain.sql_binding_candidates(exact.as_deref(), fuzzy.as_deref()),
+        SqlBindingLookup::None
     ));
 }
 
@@ -374,16 +415,16 @@ fn cte_binding_matches_from_second_database() {
     let (orig, digest) = tidb_parser::normalize_digest_for_binding(
         "WITH `c` AS (SELECT `a` FROM `test`.`t`) SELECT * FROM `c`",
     );
-    let snap = BindInfoSnapshot::from_rows(vec![BindInfoRow {
-        original_sql: orig,
-        bind_sql: bind_sql.to_owned(),
-        default_db: "test".to_owned(),
-        status: "enabled".to_owned(),
-        create_time: t1,
-        update_time: t1,
-        source: "manual".to_owned(),
-        sql_digest: digest.string().to_owned(),
-    }]);
+    let snap = BindInfoSnapshot::from_rows(vec![make_row(
+        orig,
+        bind_sql,
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        digest.string(),
+    )]);
 
     // Same DB (`test`) matches.
     assert!(match_sql(
@@ -416,16 +457,16 @@ fn unparsable_bind_sql_falls_back_to_original_sql_for_wildcard() {
     // for `CREATE GLOBAL BINDING USING SELECT ... FROM *.u`), while `original_sql` parses.
     let (u_orig, u_digest) =
         tidb_parser::normalize_digest_for_binding("SELECT * FROM `*`.`u` WHERE `k` = 1");
-    let snap = BindInfoSnapshot::from_rows(vec![BindInfoRow {
-        original_sql: u_orig,
-        bind_sql: "NOT VALID SQL {{{".to_owned(),
-        default_db: String::new(),
-        status: "enabled".to_owned(),
-        create_time: t1,
-        update_time: t1,
-        source: "manual".to_owned(),
-        sql_digest: u_digest.string().to_owned(),
-    }]);
+    let snap = BindInfoSnapshot::from_rows(vec![make_row(
+        u_orig,
+        "NOT VALID SQL {{{",
+        "",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        u_digest.string(),
+    )]);
 
     assert!(!match_sql(
         &snap,
@@ -444,7 +485,7 @@ fn unparsable_bind_sql_falls_back_to_original_sql_for_wildcard() {
 #[tokio::test]
 async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
     // 1. Store WITH `mysql.bind_info` in InfoSchema, before `reload_bind_info` has ever run:
-    //    must fail closed (`has_any_enabled_sql_binding == true` & `has_enabled_sql_binding == true`).
+    //    must fail closed (`has_any_enabled_sql_binding == true` & `CacheNotLoaded`).
     let store = Arc::new(common::MvccStore::default());
     store
         .states
@@ -466,16 +507,22 @@ async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
         "must fail closed while mysql.bind_info exists and cache is unloaded"
     );
     assert!(
-        domain.has_enabled_sql_binding(None, None, "test", &[], false),
-        "must fail closed on lookup while cache is unloaded"
+        matches!(
+            domain.sql_binding_candidates(None, None),
+            SqlBindingLookup::CacheNotLoaded
+        ),
+        "must fail closed with CacheNotLoaded while cache is unloaded"
     );
 
     // 2. Once the first `reload_bind_info` succeeds (even with 0 enabled rows), cache is loaded
-    //    and normal fast-path lookup returns false.
+    //    and normal fast-path lookup returns None.
     domain.reload_bind_info().await.unwrap();
     assert!(domain.bind_info_cache().is_loaded());
     assert!(!domain.has_any_enabled_sql_binding());
-    assert!(!domain.has_enabled_sql_binding(None, None, "test", &[], false));
+    assert!(matches!(
+        domain.sql_binding_candidates(None, None),
+        SqlBindingLookup::None
+    ));
 
     // 3. Store WITHOUT `mysql.bind_info` in InfoSchema (stripped mock test schema):
     //    does NOT fail closed.
@@ -491,5 +538,8 @@ async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
     ));
     stripped_domain.reload_at(10).await.unwrap();
     assert!(!stripped_domain.has_any_enabled_sql_binding());
-    assert!(!stripped_domain.has_enabled_sql_binding(None, None, "test", &[], false));
+    assert!(matches!(
+        stripped_domain.sql_binding_candidates(None, None),
+        SqlBindingLookup::None
+    ));
 }

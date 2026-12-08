@@ -577,7 +577,7 @@ impl<'ast> PlanBuilder<'ast> {
             self.client_enc
                 .unwrap_or(tidb_parser::gocharset::encoding::Encoding::UTF8),
         );
-        let opt_res = crate::optimize::optimize_stmt(ctx, &mut node_w, is, None);
+        let opt_res = crate::optimize::optimize_stmt_for_explain(ctx, &mut node_w, is);
         if is_cost_trace {
             ctx.vars.stmt_ctx_mut().enable_optimize_trace = origin_trace;
         }
@@ -1426,10 +1426,15 @@ pub fn split_where(where_: Option<&Expr>) -> Vec<&Expr> {
     conditions
 }
 
-/// `checkHintedSQL` parses the hints of a binding (`hint.ParseHintsSet`, D13.3).
-// glue: stub of checkHintedSQL, blocked-by:D13.3 (hint.ParseHintsSet)
-pub fn check_hinted_sql() -> Result<(), Error> {
-    Err(blocked("D13.3", "checkHintedSQL (hint.ParseHintsSet)"))
+/// `checkHintedSQL` parses and validates the hints of a binding SQL (`hint.ParseHintsSet`).
+// go: checkHintedSQL L1
+pub fn check_hinted_sql(sql: &str, charset: &str, collation: &str, db: &str) -> Result<(), Error> {
+    let (hints_set, _, warns) = crate::hint::parse_hints_set(sql, charset, collation, db)?;
+    let hints_str = hints_set.restore()?;
+    if hints_str.is_empty() && !warns.is_empty() {
+        return Err(warns.into_iter().next().expect("non-empty warns"));
+    }
+    Ok(())
 }
 
 // go: isTiKVIndexByName L1
