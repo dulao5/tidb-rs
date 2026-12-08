@@ -8127,6 +8127,13 @@ impl<'ast> PlanBuilder<'ast> {
             window_specs: Vec::new(),
             window_spec_index: BTreeMap::new(),
             rowid_orig_tbl: std::mem::take(&mut self.rowid_orig_tbl),
+            // Deliberately empty: a view body is self-contained and must not bind columns from
+            // an enclosing outer query block (matches MySQL; Go reuses the same builder).
+            outer_schemas: Vec::new(),
+            outer_names: Vec::new(),
+            lateral_outer_count: 0,
+            sub_query_ctx: SubQueryCtx::default(),
+            correlated_agg_mapper: HashMap::new(),
             saved_views: std::mem::take(&mut self.saved_views),
             building_view_stack: std::mem::take(&mut self.building_view_stack),
             definer_visit_infos: Vec::new(),
