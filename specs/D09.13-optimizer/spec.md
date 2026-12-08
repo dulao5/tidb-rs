@@ -118,12 +118,13 @@ Rust 的 AST 只存字节区间，所以构建器另有 `sql_text`（D09.1 spec 
 
 1. **直接 KV 加载与周期刷新（`crates/domain/src/bind_info.rs`）**：
    - `Domain::init` 在首次 schema 加载后执行一次尽力而为的 `reload_bind_info`；`Domain::start` 按 `performance.bind_info_lease`（默认 `3s`）启动后台 `load_bind_info_loop`，并在 `Domain::close` 中优雅退出。
-   - 使用与 `stats_kv` 相同的直接只读 KV 快照读取路径（`Storage` + `InfoCache` + `MetaReadPolicy`，`InternalTxnBindInfo`，每 256 行 `yield_now`）；当 `InfoSchema` 未初始化或 `mysql.bind_info` 不存在时（如精简 mock 单元测试），不打开 KV 快照，直接返回空。
-   - 跳过内部锁记录 `builtin_pseudo_sql_for_bind_lock`（及 `source = 'builtin'`），按 `(update_time, create_time)` 升序归并同一 `(sql_digest, bind_sql)` 的多条历史行（对齐 Go `LoadFromStorageToCache` / `merge` / `removeDeletedBindings`），仅保留最终状态为 `enabled` 或 `using` 的记录；若历史行 `sql_digest` 为空则按 `DigestNormalized(original_sql)` 补算。
+   - **启动阶段 fail-closed**：只要 `mysql.bind_info` 存在于 InfoSchema 中且尚未成功加载过至少一次快照（包括首次加载失败或尚未执行），`DomainAccessor::has_any_enabled_sql_binding` 与 `has_enabled_sql_binding` 均返回 `true`，使新栈返回 `blocked-by:D13.2` 而不会放行可能受 binding 约束的查询；首次成功加载之后的刷新失败则保留上一份快照（与 Go 行为一致）。当已加载的 InfoSchema 不包含 `mysql.bind_info`（如精简 mock 单元测试）时不打开 KV 快照，直接返回 `false`。
+   - 使用与 `stats_kv` 相同的直接只读 KV 快照读取路径（`Storage` + `InfoCache` + `MetaReadPolicy`，`InternalTxnBindInfo`，每 256 行 `yield_now`）；跳过内部锁记录 `builtin_pseudo_sql_for_bind_lock`（及 `source = 'builtin'`），按 `(update_time, create_time)` 升序归并同一 `(sql_digest, bind_sql)` 的多条历史行（对齐 Go `LoadFromStorageToCache` / `merge` / `removeDeletedBindings`），仅保留最终状态为 `enabled` 或 `using` 的记录；若历史行 `sql_digest` 为空则按 `DigestNormalized(original_sql)` 补算。
 2. **解析与匹配规则（`crates/parser/src/digester.rs`、`restore.rs`、`bind_norm.rs`）**：
    - 移植 `NormalizeDigestForBinding`（含 `IN (?) -> IN (...)`、`IN (ROW(...)) -> IN (...)`、`IN (ROW(...), ROW(...)) -> IN (...)`）以及 binding 专用的 AST 还原 `RestoreWithDefaultDB` / `RestoreWithoutDB`（无字符集前缀、二元运算符两侧加空格、跳过尚未移植的 `table_hints`、跟踪 CTE 名称不加默认库前缀）与 `CollectTableNames`。
-   - 优先按 Go 的 `fuzzyDigest` + `fuzzyMatchBindingTableName` 匹配（自动兼容未限定库名 `SELECT * FROM t` 与限定库名 `SELECT * FROM test.t`，并遵守 `tidb_opt_enable_fuzzy_binding` 控制 `*`.`t` 通配 binding）；若某条 `bind_sql` 当前无法被 Rust 解析器解析，则退回到精确 `sql_digest` 集合匹配，保证仍能拦截。
-   - 无启用中的 binding 时通过 `DomainAccessor::has_any_enabled_sql_binding()` 做 O(1) 快路径短路，不产生额外 AST 还原或哈希开销。
+   - 优先按 Go 的 `fuzzyDigest` + `fuzzyMatchBindingTableName` 匹配（原样保留 `CollectTableNames` 解析出的空库名，使跨库执行带 CTE 的 binding 与 Go 一致；自动兼容未限定库名 `SELECT * FROM t` 与限定库名 `SELECT * FROM test.t`，并遵守 `tidb_opt_enable_fuzzy_binding` 控制 `*`.`t` 通配 binding）；若 `bind_sql` 无法被 Rust 解析器解析，再尝试解析 `original_sql`；两者皆失败时对每个 `sql_digest` 仅记录一次 `WARN` 日志并退回到精确 `sql_digest` 集合匹配。
+   - 会话级 binding（session binding）在 `tidb-rs` 上不可能存在（`CREATE [SESSION] BINDING` 不在 Rust AST 中，且非空 `SessionStates.bindings` 已由 `D13.2` 边界拦截），因此 Go 先查 session binding 的分支不会漏判。
+   - 首次加载完成且无启用中的 binding 时，通过 `DomainAccessor::has_any_enabled_sql_binding()` 做 O(1) 快路径短路，不产生额外 AST 还原或哈希开销。
 3. **规划器拦截点与无副作用保证**：
    - `optimize_stmt_plan`：位于 `try_fast_plan` 返回 `None` 之后、`advise_txn_warmup` / `try_add_extra_limit` / 非预处理 plan cache / `optimize` 之前（与 Go `Optimize` 中 `TryFastPlan` 先于 `MatchSQLBinding` 的顺序一致）。
    - `new_plan_cache_key`：位于缓存键构建最前端（对齐 Go `MatchSQLBindingForPlanCache`），确保已缓存的预处理语句在集群新创建全局 binding 后，下次 `EXECUTE` 不会继续命中旧缓存计划。

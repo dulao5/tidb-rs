@@ -10,10 +10,11 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_base::gostd::time::{parse_duration, utc};
 use tidb_base::mysql::has_pri_key_flag;
@@ -42,6 +43,23 @@ pub const BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK: &str = "builtin_pseudo_sql_for_bind_
 /// Cooperative yield stride during KV range scans so 2-thread `ControlRuntime` workers
 /// stay responsive for `mdl_check_loop` and `/health`.
 const YIELD_STRIDE: usize = 256;
+
+/// Tracks `sql_digest` values for which an unparsable `mysql.bind_info` row has already
+/// emitted a warning, so periodic `bind_info_lease` reloads log each bad row once.
+static WARNED_UNPARSABLE_BINDINGS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+// glue: parse a SQL string into (fuzzy_digest, table_names) without rewriting empty CTE schemas
+fn parse_fuzzy_binding(sql: &str, opts: &ParseOptions) -> Option<(String, Vec<(String, String)>)> {
+    let parsed = tidb_parser::parse(sql, opts).ok()?;
+    if parsed.stmts.len() != 1 {
+        return None;
+    }
+    let stmt = &parsed.stmts[0];
+    let (_, fuzzy_digest) = normalize_stmt_for_binding(stmt, "", true)?;
+    let table_names = collect_table_names(stmt);
+    Some((fuzzy_digest, table_names))
+}
 
 /// Parses `config.performance.bind_info_lease` (Go duration string).
 ///
@@ -151,18 +169,11 @@ impl BindInfoSnapshot {
             enabled_count += 1;
 
             let mut is_universal = row.default_db == "*";
-            if let Ok(parsed) = tidb_parser::parse(&row.bind_sql, &parse_opts)
-                && parsed.stmts.len() == 1
-                && let Some((_, fuzzy_digest)) =
-                    normalize_stmt_for_binding(&parsed.stmts[0], "", true)
-            {
-                let default_db_lower = row.default_db.to_lowercase();
-                let mut table_names = collect_table_names(&parsed.stmts[0]);
-                for (schema, _) in &mut table_names {
-                    if schema.is_empty() && !default_db_lower.is_empty() {
-                        *schema = default_db_lower.clone();
-                    }
-                }
+            // Keep parsed schemas verbatim (no default_db rewrite): Go's CollectTableNames
+            // leaves CTE references with schema "" so a CTE binding matches from any DB.
+            let fuzzy_parsed = parse_fuzzy_binding(&row.bind_sql, &parse_opts)
+                .or_else(|| parse_fuzzy_binding(&row.original_sql, &parse_opts));
+            if let Some((fuzzy_digest, table_names)) = fuzzy_parsed {
                 let has_wildcard = table_names.iter().any(|(s, _)| s == "*");
                 if has_wildcard {
                     is_universal = true;
@@ -174,6 +185,21 @@ impl BindInfoSnapshot {
                         table_names,
                         has_wildcard,
                     });
+            } else {
+                if row.original_sql.contains("`*` .") {
+                    is_universal = true;
+                }
+                if WARNED_UNPARSABLE_BINDINGS
+                    .lock()
+                    .insert(row.sql_digest.clone())
+                {
+                    tidb_base::log_warn!(
+                        "failed to parse mysql.bind_info row for fuzzy matching; falling back to exact digest",
+                        "sqlDigest" => row.sql_digest.as_str(),
+                        "defaultDB" => row.default_db.as_str(),
+                        "isUniversal" => is_universal,
+                    );
+                }
             }
 
             if !is_universal {
@@ -237,21 +263,30 @@ impl BindInfoSnapshot {
 #[derive(Default)]
 pub struct BindInfoCache {
     snapshot: RwLock<Arc<BindInfoSnapshot>>,
+    loaded: AtomicBool,
 }
 
 impl BindInfoCache {
-    /// Creates an empty [`BindInfoCache`].
-    // glue: construct empty BindInfoCache
+    /// Creates an unloaded [`BindInfoCache`].
+    // glue: construct unloaded BindInfoCache
     pub fn new() -> Self {
         Self {
             snapshot: RwLock::new(Arc::new(BindInfoSnapshot::default())),
+            loaded: AtomicBool::new(false),
         }
     }
 
-    /// Replaces the active snapshot atomically.
+    /// Returns `true` once at least one [`BindInfoSnapshot`] has been successfully stored.
+    // glue: track whether initial mysql.bind_info load has succeeded
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    /// Replaces the active snapshot atomically and marks the cache as loaded.
     // glue: swap BindInfoCache snapshot
     pub fn store(&self, snapshot: BindInfoSnapshot) {
         *self.snapshot.write() = Arc::new(snapshot);
+        self.loaded.store(true, Ordering::Release);
     }
 
     /// Returns the currently loaded [`BindInfoSnapshot`].

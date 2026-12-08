@@ -2189,6 +2189,18 @@ impl Domain {
         *self.bind_info_lease.write() = lease;
     }
 
+    /// Returns `true` when `mysql.bind_info` exists in the domain's latest InfoSchema (or
+    /// when no InfoSchema has been loaded yet). Returns `false` only when an InfoSchema is
+    /// loaded and confirms `mysql.bind_info` does not exist (e.g. stripped mock unit tests).
+    // glue: D13.2 fail-closed check for unloaded mysql.bind_info
+    fn bind_info_table_exists(&self) -> bool {
+        let Some(is) = self.info_schema() else {
+            return true;
+        };
+        is.table_by_name_resident(&CIStr::new("mysql"), &CIStr::new("bind_info"))
+            .is_ok()
+    }
+
     /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan.
     // glue: D13.2 one-shot mysql.bind_info reload
     pub async fn reload_bind_info(&self) -> Result<(), Error> {
@@ -3447,12 +3459,15 @@ impl DomainAccessor for Domain {
             .and_then(|is| is.data().incompatible_error_by_id(table_id))
     }
 
-    // glue: D13.2 binding-fallback fast-path empty check
+    // glue: D13.2 binding-fallback fast-path empty check (fails closed while mysql.bind_info exists and has not loaded yet)
     fn has_any_enabled_sql_binding(&self) -> bool {
+        if !self.bind_info_cache.is_loaded() {
+            return self.bind_info_table_exists();
+        }
         self.bind_info_cache.has_any()
     }
 
-    // glue: D13.2 binding-fallback lookup via DomainAccessor
+    // glue: D13.2 binding-fallback lookup via DomainAccessor (fails closed until first successful load)
     fn has_enabled_sql_binding(
         &self,
         exact_digest: Option<&str>,
@@ -3461,6 +3476,9 @@ impl DomainAccessor for Domain {
         stmt_tables: &[(String, String)],
         enable_fuzzy_binding: bool,
     ) -> bool {
+        if !self.bind_info_cache.is_loaded() {
+            return self.bind_info_table_exists();
+        }
         self.bind_info_cache.matches(
             exact_digest,
             fuzzy_digest,

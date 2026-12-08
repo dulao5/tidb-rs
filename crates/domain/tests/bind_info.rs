@@ -363,3 +363,133 @@ async fn domain_direct_kv_reload_tracks_create_disable_and_drop() {
         false,
     ));
 }
+
+#[test]
+fn cte_binding_matches_from_second_database() {
+    let t1 = make_time(2026, 1, 1, 10, 0, 0);
+    // Binding created in `test`: real table is qualified (`test`.`t`), CTE reference `c`
+    // has empty schema "" in Go's RestoreWithDefaultDB / CollectTableNames.
+    let bind_sql =
+        "WITH `c` AS (SELECT `a` FROM `test`.`t`) SELECT /*+ USE_INDEX(t, idx_a) */ * FROM `c`";
+    let (orig, digest) = tidb_parser::normalize_digest_for_binding(
+        "WITH `c` AS (SELECT `a` FROM `test`.`t`) SELECT * FROM `c`",
+    );
+    let snap = BindInfoSnapshot::from_rows(vec![BindInfoRow {
+        original_sql: orig,
+        bind_sql: bind_sql.to_owned(),
+        default_db: "test".to_owned(),
+        status: "enabled".to_owned(),
+        create_time: t1,
+        update_time: t1,
+        source: "manual".to_owned(),
+        sql_digest: digest.string().to_owned(),
+    }]);
+
+    // Same DB (`test`) matches.
+    assert!(match_sql(
+        &snap,
+        "WITH c AS (SELECT a FROM t) SELECT * FROM c",
+        "test",
+        false,
+    ));
+    // Executed from a SECOND database (`other`) with explicitly qualified `test.t`:
+    // CTE `c` still has schema "" on both sides, so it MUST match (matching Go).
+    assert!(match_sql(
+        &snap,
+        "WITH c AS (SELECT a FROM test.t) SELECT * FROM c",
+        "other",
+        false,
+    ));
+    // Unqualified `t` in `other` refers to `other.t`, so it must NOT match `test.t`.
+    assert!(!match_sql(
+        &snap,
+        "WITH c AS (SELECT a FROM t) SELECT * FROM c",
+        "other",
+        false,
+    ));
+}
+
+#[test]
+fn unparsable_bind_sql_falls_back_to_original_sql_for_wildcard() {
+    let t1 = make_time(2026, 1, 1, 10, 0, 0);
+    // Universal binding where `bind_sql` fails to parse and `default_db` is "" (as Go writes
+    // for `CREATE GLOBAL BINDING USING SELECT ... FROM *.u`), while `original_sql` parses.
+    let (u_orig, u_digest) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `*`.`u` WHERE `k` = 1");
+    let snap = BindInfoSnapshot::from_rows(vec![BindInfoRow {
+        original_sql: u_orig,
+        bind_sql: "NOT VALID SQL {{{".to_owned(),
+        default_db: String::new(),
+        status: "enabled".to_owned(),
+        create_time: t1,
+        update_time: t1,
+        source: "manual".to_owned(),
+        sql_digest: u_digest.string().to_owned(),
+    }]);
+
+    assert!(!match_sql(
+        &snap,
+        "SELECT * FROM u WHERE k = 5",
+        "anydb",
+        false
+    ));
+    assert!(match_sql(
+        &snap,
+        "SELECT * FROM u WHERE k = 5",
+        "anydb",
+        true
+    ));
+}
+
+#[tokio::test]
+async fn domain_fails_closed_until_first_bind_info_load_succeeds() {
+    // 1. Store WITH `mysql.bind_info` in InfoSchema, before `reload_bind_info` has ever run:
+    //    must fail closed (`has_any_enabled_sql_binding == true` & `has_enabled_sql_binding == true`).
+    let store = Arc::new(common::MvccStore::default());
+    store
+        .states
+        .write()
+        .push((10, Arc::new(snapshot_with_bind_info_rows(&[]))));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    // Load InfoSchema only (simulating initial `reload_bind_info` not yet run or failed).
+    domain.reload_at(10).await.unwrap();
+    assert!(
+        !domain.bind_info_cache().is_loaded(),
+        "cache must start unloaded"
+    );
+    assert!(
+        domain.has_any_enabled_sql_binding(),
+        "must fail closed while mysql.bind_info exists and cache is unloaded"
+    );
+    assert!(
+        domain.has_enabled_sql_binding(None, None, "test", &[], false),
+        "must fail closed on lookup while cache is unloaded"
+    );
+
+    // 2. Once the first `reload_bind_info` succeeds (even with 0 enabled rows), cache is loaded
+    //    and normal fast-path lookup returns false.
+    domain.reload_bind_info().await.unwrap();
+    assert!(domain.bind_info_cache().is_loaded());
+    assert!(!domain.has_any_enabled_sql_binding());
+    assert!(!domain.has_enabled_sql_binding(None, None, "test", &[], false));
+
+    // 3. Store WITHOUT `mysql.bind_info` in InfoSchema (stripped mock test schema):
+    //    does NOT fail closed.
+    let stripped_store = Arc::new(common::MvccStore::default());
+    let tbl = common::table(10, "t");
+    stripped_store
+        .states
+        .write()
+        .push((10, Arc::new(common::state(1, &[&tbl], &[]))));
+    let stripped_domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&stripped_store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    stripped_domain.reload_at(10).await.unwrap();
+    assert!(!stripped_domain.has_any_enabled_sql_binding());
+    assert!(!stripped_domain.has_enabled_sql_binding(None, None, "test", &[], false));
+}
