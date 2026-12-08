@@ -3566,7 +3566,7 @@ SelectStmtOptsList -> Box<SelectStmtOpts>:
   | SelectStmtOpt { $1 }
   ;
 TableOptimizerHints -> Vec<TableOptimizerHint>:
-    hintComment { ph("TableOptimizerHints#0", $span, vec![]) }
+    hintComment { crate::hint_parser::parse_hint_in_action(p, $lexer, &$1) }
   ;
 TableOptimizerHintsOpt -> Vec<TableOptimizerHint>:
      { Vec::new() }

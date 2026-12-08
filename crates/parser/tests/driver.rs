@@ -219,11 +219,19 @@ fn misplaced_optimizer_hint_warns() {
     );
     // A second hint comment right after the first one: the last token is the hint.
     assert_eq!(
-        warns("select /*+ a() */ /*+ b() */ 1")
+        warns("select /*+ hash_agg() */ /*+ b() */ 1")
             .iter()
             .map(|d| d.code)
             .collect::<Vec<_>>(),
         vec![8066]
+    );
+    // Invalid syntax in the first hint emits 1064 before the misplaced second hint emits 8066.
+    assert_eq!(
+        warns("select /*+ a() */ /*+ b() */ 1")
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>(),
+        vec![1064, 8066]
     );
     assert!(warns("select /*+ use_index(t) */ * from t").is_empty());
     assert!(warns("select /* not a hint */ 1").is_empty());

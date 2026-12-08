@@ -153,11 +153,11 @@ Go 的 `pkg/util/hint` 中优化器驱动要调用的部分，放在 `crates/pla
 
 ### 6.边界：hint 的内容（blocked-by:D02.2）
 
-Rust 解析器不解析 hint 语法（Go 用单独的 `hintparser.y`），`ast::TableOptimizerHint` 只是一个不透明的占位节点：能知道"语句里有 hint"，但读不到 hint 的名字和参数。因此：
+Rust 解析器原不解析 hint 语法（Go 用单独的 `hintparser.y`），`ast::TableOptimizerHint` 曾是不透明占位节点：
 
 - hint 列表为空时，各函数的结果与 Go 完全相同。注意 `ParseStmtHints` 在没有 hint 时返回零值的 `StmtHints`，其中 `ForceNthPlan` 是 0 而不是 -1（`DoOptimize` 再把 0 当作 -1 处理）；`ParsePlanHints` 返回各字段为空的 `PlanHints`，子查询 hint 标志为 0，不产生警告。
-- hint 列表不为空时，在 Go 开始读 hint 内容的位置返回 `blocked-by:D02.2`（解析器的 hint 语法），由路由器回退到 PoC。不会把非空列表当成空列表处理。
-- `buildSelect` 中原来的 `blocked-by:D13.3`（"表级 hint"）因此变成 `blocked-by:D02.2`：`selectbuild` 回放中两条 `/*+ USE_INDEX(...) */` 记录的桩从 D13.3 改记为 D02.2；`USE INDEX (...)` 这种写法的索引 hint 解析器能解析，仍然停在 D13.3（索引 hint 的处理）。
+- **更新（#832 第 2 步，hint 解析器已移植）**：`crates/parser/src/hint_ast.rs` 与 `crates/parser/src/hint_parser.rs` 已按 Go v8.5.8 移植 `hintparser.y`、`hintparserimpl.go`、`hintTokenMap` 及 `TableOptimizerHint` / `HintTable` / `LeadingList` 的结构化表示与 `Restore`（含迭代式 `LeadingList` 解析与 `FlattenLeadingList`，避免 10000 层嵌套爆栈），`TableOptimizerHints: hintComment` 与 `SelectStmt::restore` 已接入，并由 522 条 `hintparser` govec 向量（`crates/parser/tests/govec_hintparser.rs`）与 Go 逐条比对零差异；`crates/parser/tests/restore_golden.rs` 覆盖量从 1,149 升至 1,192。同时 `crates/planner/src/core/point_get_plan.rs::index_is_available_by_hints` 的注释样式 hint 逻辑已移植并移除 `D02.2` 边界（`govec_fastplan` 30 条注释 hint 记录全部打通，与 Go 一致）；`crates/planner/src/hint/hint.rs` 直接复用 `tidb_parser::ast::{HintTable, HintTimeRange, LeadingItem, LeadingList}` 消除重复定义。
+- 在第 3 步（规划器 hint 接入）完成之前，`ParseStmtHints` / `ParsePlanHints` / `QBHintHandler` 等规划器侧入口遇到非空 hint 列表仍保持 `blocked(...)` 回退，确保任何 hint 都不会被静默忽略。
 - `extractHintWarns` 要比较的解析器错误值（`parser.ErrParse`、`ErrWarnOptimizerHint*` 等）Rust 解析器没有定义，解析器错误类的注册表里也没有这些错误码，所以按 pingcap errors 对规范化错误的 `Equal` 规则，比较错误的标识（RFC 码 `parser:<错误码>`）。
 
 ### 6.查询块编号的表示

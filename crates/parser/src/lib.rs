@@ -51,6 +51,8 @@ mod driver;
 /// Port of `pkg/parser/charset/charset.go` and the GBK encoder (Go identifiers, M-GONAME).
 #[allow(missing_docs)]
 pub mod gocharset;
+mod hint_ast;
+mod hint_parser;
 /// Stub types for Go AST types the grammar references but which are not ported yet.
 #[allow(missing_docs)]
 #[rustfmt::skip]
@@ -199,6 +201,7 @@ pub fn go_utf8_replace_per_byte(bytes: &[u8]) -> String {
 /// Statistics of the generated LR tables (states, table sizes, reducer count; informational).
 pub const TABLE_STATS: &str = token_map::BUILD_REPORT;
 pub use ctx::{Diagnostic, ScanPos};
+pub use hint_parser::{Pos, parse_hint};
 pub use restore::restore_window_spec_raw;
 pub use span::Span;
 pub use tidb_base::mysql::SQLMode;
@@ -483,6 +486,7 @@ impl Parser {
                 debug_assert_eq!(stmts.len(), stmt_spans.len());
                 let mut warnings = stream.warnings;
                 warnings.extend(ctx.warnings.take());
+                warnings.sort_by_key(|d| d.pos);
                 Ok(ParseOutput {
                     stmts,
                     stmt_spans,

@@ -62,10 +62,12 @@ runtime: src/lexer.rs (hand-written, TiDB token classification, keyword tables f
 
 Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 
-- Queries: SELECT and its options (incl. the ALL+DISTINCT error), field list, FROM with joins
-  (faithful `NewCrossJoin` re-association), derived tables, index hints, AS OF TIMESTAMP,
-  WHERE / GROUP BY [WITH ROLLUP] / HAVING / WINDOW / ORDER BY / LIMIT / FETCH, locking reads
-  (FOR UPDATE/SHARE ... NOWAIT/WAIT/SKIP LOCKED), UNION/EXCEPT/INTERSECT, WITH [RECURSIVE],
+- Queries: SELECT and its options (incl. the ALL+DISTINCT error), optimizer hints (`/*+ ... */`,
+  ported from `hintparser.y` + `hintparserimpl.go` into `src/hint_parser.rs` / `src/hint_ast.rs`
+  with structured `TableOptimizerHint` / `HintTable` / `LeadingList` and `Restore()`), field list,
+  FROM with joins (faithful `NewCrossJoin` re-association), derived tables, index hints, AS OF
+  TIMESTAMP, WHERE / GROUP BY [WITH ROLLUP] / HAVING / WINDOW / ORDER BY / LIMIT / FETCH, locking
+  reads (FOR UPDATE/SHARE ... NOWAIT/WAIT/SKIP LOCKED), UNION/EXCEPT/INTERSECT, WITH [RECURSIVE],
   `TABLE t`, `VALUES ROW(...)`.
 - Expressions: all operators and predicates (IN / BETWEEN / LIKE ... ESCAPE / REGEXP /
   IS [NOT] NULL|TRUE|FALSE / MEMBER OF / MATCH ... AGAINST / ANY / ALL / EXISTS), literals incl.
@@ -80,11 +82,11 @@ Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 
 Placeholder (grammar accepted, AST is a `Node`/stub type from `src/gen_types.rs`): everything
 else, notably DDL, INSERT/UPDATE/DELETE, EXPLAIN, ADMIN, GRANT, SET PASSWORD/ROLE/CONFIG, SHOW
-GRANTS FOR / CREATE USER / PROFILE, TABLESAMPLE, SELECT ... INTO, LATERAL, optimizer hints
-(the nested hint grammar is not ported). Restore reports any placeholder it meets as
-`unported ...`, so a statement is either fully inside the ported subset or flagged. `ParseOptions`
-supports `window_functions` and `sql_mode` (`ANSI_QUOTES`, `PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`,
-`NO_BACKSLASH_ESCAPES`, `IGNORE_SPACE`, `REAL_AS_FLOAT`; no MariaDB / client-charset decoding yet).
+GRANTS FOR / CREATE USER / PROFILE, TABLESAMPLE, SELECT ... INTO, LATERAL. Restore reports any
+placeholder it meets as `unported ...`, so a statement is either fully inside the ported subset or
+flagged. `ParseOptions` supports `window_functions` and `sql_mode` (`ANSI_QUOTES`,
+`PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES`, `IGNORE_SPACE`,
+`REAL_AS_FLOAT`; no MariaDB / client-charset decoding yet).
 
 Semantic actions that reject input in Go but are placeholders here make us accept some invalid
 statements: 616 of 706 invalid corpus statements are rejected today.
@@ -94,10 +96,13 @@ statements: 616 of 706 invalid corpus statements are rejected today.
 - `tests/acceptance.rs`: all 4,140 default-mode cases of TiDB's `parser_test.go`
   (`tests/data/all_cases.jsonl`): 3,434/3,434 valid accepted; invalid rejected 616/706
   (asserted ≥ 616).
-- `tests/restore_golden.rs`: of the 3,434 cases with an expected `Restore()` text, the 1,146
+- `tests/restore_golden.rs`: of the 3,434 cases with an expected `Restore()` text, the 1,192
   that are fully inside the ported subset restore byte-identically (and round-trip through a
   second parse), except one allowlisted case (raw latin1 bytes in the Go source that a `&str`
   cannot carry).
+- `tests/govec_hintparser.rs`: replays 522 Go v8.5.8 vectors (`hintparser.jsonl.gz`) covering
+  `ParseHint`, `TableOptimizerHint` / `HintTable` / `LeadingList` `Restore`, and end-to-end
+  `SELECT /*+ ... */` parse+restore parity.
 - `tests/prototype.rs`: the prototype workload (`tests/data/prototype.sql`: sysbench
   oltp_read_only plus the statements MySQL clients/drivers send around a session) must restore
   byte-identically to TiDB's text, recorded by the Go parser in `tests/data/prototype.jsonl`

@@ -233,9 +233,6 @@ impl FromNode for SampleMethodType { fn from_node(n: Node) -> Self { SampleMetho
 /// Go: ast.SampleClauseUnitType
 #[derive(Debug, Default)] pub struct SampleClauseUnitType(pub Option<Box<Node>>);
 impl FromNode for SampleClauseUnitType { fn from_node(n: Node) -> Self { SampleClauseUnitType(Some(Box::new(n))) } }
-/// Go: ast.TableOptimizerHint
-#[derive(Debug, Default)] pub struct TableOptimizerHint(pub Option<Box<Node>>);
-impl FromNode for TableOptimizerHint { fn from_node(n: Node) -> Self { TableOptimizerHint(Some(Box::new(n))) } }
 /// Go: ast.SelectIntoOption
 #[derive(Debug, Default)] pub struct SelectIntoOption(pub Option<Box<Node>>);
 impl FromNode for SelectIntoOption { fn from_node(n: Node) -> Self { SelectIntoOption(Some(Box::new(n))) } }

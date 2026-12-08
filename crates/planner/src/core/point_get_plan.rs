@@ -1382,7 +1382,7 @@ fn batch_point_get_operand(ctx: &PlanCtx<'_>, e: &Expr) -> Result<Option<BatchOp
 /// part 2): that branch is a boundary stub.
 // go: newBatchPointGetPlan L2 (the partition expression check of a partitioned table is blocked-by:D06.4)
 #[allow(clippy::too_many_arguments)]
-fn new_batch_point_get_plan<T>(
+fn new_batch_point_get_plan(
     ctx: &PlanCtx<'_>,
     pattern_in_expr: &ast::PatternInExpr,
     handle_col: Option<&Arc<ColumnInfo>>,
@@ -1393,7 +1393,7 @@ fn new_batch_point_get_plan<T>(
     index_hints: &[IndexHint],
     db_name: &str,
     tbl_alias: &str,
-    tbl_hints: &[T],
+    tbl_hints: &[ast::TableOptimizerHint],
 ) -> Result<Option<BatchPointGetPlan>, Error> {
     let stats_info = Arc::new(StatsInfo {
         row_count: pattern_in_expr.list.len() as f64,
@@ -1987,7 +1987,7 @@ fn collect_where_col_names(expr: &Expr, tbl_alias: &CIStr, out: &mut Vec<String>
 /// through the embedded `*ast.TableName` (`Schema`, `PartitionNames`, `IndexHints`).
 // go: checkTblIndexForPointPlan L1
 #[allow(clippy::too_many_arguments)]
-fn check_tbl_index_for_point_plan<T>(
+fn check_tbl_index_for_point_plan(
     ctx: &mut PlanCtx<'_>,
     tbl_name: &TableNameW,
     tbl_name_schema: &CIStr,
@@ -1995,7 +1995,7 @@ fn check_tbl_index_for_point_plan<T>(
     tbl_name_index_hints: &[IndexHint],
     schema: Schema,
     tbl_alias: &str,
-    tbl_hints: &[T],
+    tbl_hints: &[ast::TableOptimizerHint],
     names: NameSlice,
     pairs: &[NameValuePair],
     is_table_dual: bool,
@@ -2126,21 +2126,21 @@ const HintIgnoreIndex: &str = "ignore_index";
 const HintForceIndex: &str = "force_index";
 
 /// indexIsAvailableByHints checks whether this index is filtered by these specified index hints.
-/// idxInfo is PK if it's nil
+/// idxInfo is PK if it's nil.
 ///
-/// The comment-style hints (`/*+ USE_INDEX(...) */`, `*ast.TableOptimizerHint`) are not in
-/// the Rust AST yet (the parser keeps them as an unported node, D02.2): a statement with
-/// any is a boundary stub. An index hint the AST does not model (`unported`) is too.
-// go: indexIsAvailableByHints L2 (comment-style hints are not in the Rust AST: blocked-by:D02.2)
-fn index_is_available_by_hints<T>(
+/// An index hint the AST does not model (`unported`) remains a boundary stub (`blocked-by:D02.2`).
+// go: indexIsAvailableByHints L2 (unported IndexHint forms remain blocked-by:D02.2)
+fn index_is_available_by_hints(
     current_db: &str,
     db_name: &str,
     tbl_alias: &str,
     idx_info: Option<&Arc<IndexInfo>>,
-    tbl_hints: &[T],
+    tbl_hints: &[ast::TableOptimizerHint],
     idx_hints: &[IndexHint],
 ) -> Result<bool, Error> {
-    let combined_hints = idx_hints;
+    if idx_hints.iter().any(|h| h.unported.is_some()) {
+        return Err(blocked("D02.2", "an index hint the AST does not model"));
+    }
 
     // Handle *ast.TableOptimizerHint, which is from the comment style hint in the SQL.
     // In normal planner code path, it's processed by ParsePlanHints() + getPossibleAccessPaths().
@@ -2150,27 +2150,40 @@ fn index_is_available_by_hints<T>(
     // USE/IGNORE/FORCE INDEX () syntax hint.
     // Here we try to remove the logic that is not needed in the fast path, and implement a faster and simpler version
     // to fit the fast path.
-    if !tbl_hints.is_empty() {
-        // for _, h := range tblHints: h.HintName, h.Tables, h.Indexes of USE_INDEX /
-        // IGNORE_INDEX / FORCE_INDEX (the parser's TableOptimizerHint is unported).
-        let _ = (
-            current_db,
-            db_name,
-            tbl_alias,
-            HintUseIndex,
-            HintIgnoreIndex,
-            HintForceIndex,
-        );
-        return Err(blocked(
-            "D02.2",
-            "optimizer hints in comments (ast.TableOptimizerHint)",
-        ));
-    }
-    if combined_hints.iter().any(|h| h.unported.is_some()) {
-        return Err(blocked("D02.2", "an index hint the AST does not model"));
+    let mut extra_hints: Vec<IndexHint> = Vec::new();
+    for h in tbl_hints {
+        let hint_type = match h.hint_name.l.as_str() {
+            HintUseIndex => IndexHintType::Use,
+            HintIgnoreIndex => IndexHintType::Ignore,
+            HintForceIndex => IndexHintType::Force,
+            _ => continue,
+        };
+        if h.tables.len() != 1 {
+            // This should not happen. See HintIndexList in hintparser.y.
+            debug_assert!(false, "expected 1 table in index hint");
+            continue;
+        }
+        let hint_db_l = if h.tables[0].db_name.l.is_empty() {
+            tidb_parser::model::CIStr::new(current_db).l
+        } else {
+            h.tables[0].db_name.l.clone()
+        };
+        // The table name matching logic from getPossibleAccessPaths()
+        if h.tables[0].table_name.l == tbl_alias && (hint_db_l == db_name || hint_db_l == "*") {
+            extra_hints.push(IndexHint {
+                index_names: h
+                    .indexes
+                    .iter()
+                    .map(|idx| ast::CIStr::new(idx.o.clone()))
+                    .collect(),
+                hint_type,
+                hint_scope: IndexHintScope::ForScan,
+                unported: None,
+            });
+        }
     }
 
-    if combined_hints.is_empty() {
+    if idx_hints.is_empty() && extra_hints.is_empty() {
         return Ok(true);
     }
     let matches = |name: &ast::CIStr| -> bool {
@@ -2182,7 +2195,7 @@ fn index_is_available_by_hints<T>(
     // NOTICE: it's supposed that ignore hints and use/force hints will not be applied together since the effect of
     // the former will be eliminated by the latter.
     let mut is_ignore = false;
-    for hint in combined_hints {
+    for hint in idx_hints.iter().chain(extra_hints.iter()) {
         if hint.hint_scope != IndexHintScope::ForScan {
             continue;
         }
