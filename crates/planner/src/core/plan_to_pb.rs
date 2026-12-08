@@ -10,8 +10,9 @@
 //!   Go sets the pointer fields `executor_id` (to `""` when there is none), `keep_order` and
 //!   `is_fast_scan` always; the Rust messages set them explicitly, as `expr_to_pb.rs` does for
 //!   `tipb.Expr` (`new_executor`).
-//! - Expressions are converted with an empty evaluation state: a correlated column (Go reads
-//!   `*col.Data`) only occurs under Apply, which the slice does not build (spec §5 item 4).
+//! - Expressions are converted with the evaluation state carried by `BuildPBContext.corr_values`
+//!   (empty while planning; populated with the current outer row's correlated values when an
+//!   Apply inner reader rebuilds its DAG request).
 //! - The operators' `ToPB` are inherent methods here; the `PhysicalPlan` trait methods in
 //!   `core/physical_plans.rs` dispatch to them.
 //! - Fields the slice does not carry (D10.1 spec §3): `runtimeFilterList` and
@@ -62,6 +63,12 @@ fn new_executor(tp: ExecType, executor_id: String) -> tipb::Executor {
     e
 }
 
+/// Reconstructs the `EvalState` carried by `ctx` (empty at plan time, populated under Apply).
+// glue: N4 §3.4 bridge from BuildPBContext.corr_values into EvalState
+fn eval_state_of(ctx: &BuildPBContext) -> EvalState {
+    EvalState::from_corr_values(ctx.corr_values.clone())
+}
+
 /// `expression.SortByItemToPB` of an item the push down check accepted. Go appends a nil
 /// `*tipb.ByItem` when the conversion fails, and marshalling the DAG then dereferences it;
 /// Rust panics here (spec §5 item 5).
@@ -69,7 +76,8 @@ fn new_executor(tp: ExecType, executor_id: String) -> tipb::Executor {
 fn sort_by_item(ctx: &BuildPBContext, expr: &Expr, desc: bool) -> tipb::ByItem {
     let client = ctx.get_client();
     let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
-    sort_by_item_to_pb(&*eval_ctx, &EvalState::new(), &*client, expr, desc)
+    let eval_state = eval_state_of(ctx);
+    sort_by_item_to_pb(&*eval_ctx, &eval_state, &*client, expr, desc)
         .expect("SortByItemToPB of a pushed-down item")
 }
 
@@ -83,12 +91,9 @@ impl PhysicalHashAgg {
     ) -> Result<tipb::Executor, Error> {
         let client = ctx.get_client();
         let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
-        let group_by_exprs = expressions_to_pb_list(
-            &*eval_ctx,
-            &EvalState::new(),
-            &self.group_by_items,
-            &*client,
-        )?;
+        let eval_state = eval_state_of(ctx);
+        let group_by_exprs =
+            expressions_to_pb_list(&*eval_ctx, &eval_state, &self.group_by_items, &*client)?;
         let mut agg_exec = tipb::Aggregation::default();
         agg_exec.set_group_by(group_by_exprs.into());
         // gogoproto non-nullable bool field: Go always marshals streamed = false.
@@ -140,12 +145,9 @@ impl PhysicalStreamAgg {
         let client = ctx.get_client();
         let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
         let push_down_ctx = get_push_down_ctx_from_build_pb_context(ctx);
-        let group_by_exprs = expressions_to_pb_list(
-            &*eval_ctx,
-            &EvalState::new(),
-            &self.group_by_items,
-            &*client,
-        )?;
+        let eval_state = eval_state_of(ctx);
+        let group_by_exprs =
+            expressions_to_pb_list(&*eval_ctx, &eval_state, &self.group_by_items, &*client)?;
         let mut agg_exec = tipb::Aggregation::default();
         agg_exec.set_group_by(group_by_exprs.into());
         // gogoproto non-nullable bool field: Go always marshals streamed = false.
@@ -175,8 +177,9 @@ impl PhysicalSelection {
     ) -> Result<tipb::Executor, Error> {
         let client = ctx.get_client();
         let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+        let eval_state = eval_state_of(ctx);
         let conditions =
-            expressions_to_pb_list(&*eval_ctx, &EvalState::new(), &self.conditions, &*client)?;
+            expressions_to_pb_list(&*eval_ctx, &eval_state, &self.conditions, &*client)?;
         let mut sel_exec = tipb::Selection::default();
         sel_exec.set_conditions(conditions.into());
         let mut executor_id = String::new();
@@ -200,12 +203,9 @@ impl PhysicalProjection {
     ) -> Result<tipb::Executor, Error> {
         let client = ctx.get_client();
         let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
-        let exprs = projection_expressions_to_pb_list(
-            &*eval_ctx,
-            &EvalState::new(),
-            &self.exprs,
-            &*client,
-        )?;
+        let eval_state = eval_state_of(ctx);
+        let exprs =
+            projection_expressions_to_pb_list(&*eval_ctx, &eval_state, &self.exprs, &*client)?;
         let mut proj_exec = tipb::Projection::default();
         proj_exec.set_exprs(exprs.into());
         if !(store_type == TiFlash || store_type == TiKV) {
@@ -276,12 +276,9 @@ impl PhysicalLimit {
             let truncate_key_exprs: Vec<ExprRef> =
                 vec![Arc::new(Expr::Column((**prefix_col).clone()))];
             let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
-            let truncate_key_exprs_pb = expressions_to_pb_list(
-                &*eval_ctx,
-                &EvalState::new(),
-                &truncate_key_exprs,
-                &*client,
-            )?;
+            let eval_state = eval_state_of(ctx);
+            let truncate_key_exprs_pb =
+                expressions_to_pb_list(&*eval_ctx, &eval_state, &truncate_key_exprs, &*client)?;
             limit_exec.set_truncate_key_expr(truncate_key_exprs_pb.into());
         }
         if store_type == TiFlash {
@@ -329,9 +326,10 @@ impl PhysicalTableScan {
         if !self.late_materialization_filter_condition.is_empty() {
             let client = ctx.get_client();
             let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+            let eval_state = eval_state_of(ctx);
             let conditions = expressions_to_pb_list(
                 &*eval_ctx,
-                &EvalState::new(),
+                &eval_state,
                 &self.late_materialization_filter_condition,
                 &*client,
             )?;

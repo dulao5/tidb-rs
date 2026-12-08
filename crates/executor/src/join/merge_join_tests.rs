@@ -832,6 +832,14 @@ async fn builder_builds_a_runnable_merge_join() {
         (JoinType::RightOuterJoin, vec!["0,0", "1,1", "2,2"]),
         (JoinType::SemiJoin, vec!["0", "1", "2"]),
         (JoinType::AntiSemiJoin, vec!["3", "4"]),
+        (
+            JoinType::LeftOuterSemiJoin,
+            vec!["0,1", "1,1", "2,1", "3,0", "4,0"],
+        ),
+        (
+            JoinType::AntiLeftOuterSemiJoin,
+            vec!["0,0", "1,0", "2,0", "3,1", "4,1"],
+        ),
     ] {
         let mut sctx = session_with(1024);
         let ctx = exec_ctx(&sctx);
@@ -853,8 +861,8 @@ async fn builder_builds_a_runnable_merge_join() {
 }
 
 /// The builder's errors: a plan of the merge join kind that is not a `PhysicalMergeJoin`,
-/// conditions on the inner side (Go's `ErrBuildExecutor`), and the joiners of the
-/// LeftOuterSemi / AntiLeftOuterSemi joins (VS-Subquery, a `blocked` error).
+/// and conditions on the inner side (Go's `ErrBuildExecutor`). LeftOuterSemi /
+/// AntiLeftOuterSemi joiners are now ported and build cleanly.
 #[tokio::test]
 async fn builder_errors() {
     let mut sctx = session_with(1024);
@@ -889,10 +897,8 @@ async fn builder_errors() {
     for jt in [JoinType::LeftOuterSemiJoin, JoinType::AntiLeftOuterSemiJoin] {
         let plan: Plan = Arc::new(merge_join_plan(jt, 1, 1));
         let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
-        assert!(b.build(&mut sctx, Some(&plan)).await.is_none());
-        assert!(
-            b.err.unwrap().to_string().contains("blocked-by:D12.6"),
-            "{jt:?}"
-        );
+        let built = b.build(&mut sctx, Some(&plan)).await;
+        assert!(built.is_some(), "{jt:?}: {:?}", b.err);
+        assert!(b.err.is_none());
     }
 }

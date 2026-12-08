@@ -98,7 +98,7 @@ pub struct BuildWorkerV1 {
     pub build_key_col_idx: Vec<usize>,
     pub build_na_key_col_idx: Vec<usize>,
     selected: Vec<bool>,
-    eval_state: EvalState,
+    pub(crate) eval_state: EvalState,
     rpn: RpnState,
 }
 
@@ -220,7 +220,7 @@ pub struct ProbeWorkerV1 {
     /// The probe side's hash context (`runJoinWorker`'s `hCtx`).
     h_ctx: HashContext,
     selected: Vec<bool>,
-    eval_state: EvalState,
+    pub(crate) eval_state: EvalState,
     rpn: RpnState,
     cursor: ProbeCursor,
     /// `handleUnmatchedRowsFromHashTable`'s position: chunk and row.
@@ -280,6 +280,13 @@ impl ProbeWorkerV1 {
             cursor: ProbeCursor::default(),
             unmatched_cursor: None,
         }
+    }
+
+    /// Updates the correlated-column evaluation state for this probe worker and its joiner (N4 §3.4).
+    // glue: N4 §3.4 correlated evaluation state propagation into HashJoinV1 ProbeWorker
+    pub fn set_eval_state(&mut self, st: EvalState) {
+        self.joiner.set_eval_state(st.clone());
+        self.eval_state = st;
     }
 
     /// The start of `runJoinWorker` and of a new execution: the build side slot this

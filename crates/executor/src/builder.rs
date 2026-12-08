@@ -1785,16 +1785,6 @@ impl ExecutorBuilder {
             ));
             return None;
         }
-        if v.table_plans
-            .first()
-            .is_some_and(|p| self.cor_col_in_access(p.as_ref()))
-        {
-            self.err = Some(blocked(
-                "D10.1",
-                "PhysicalTableScan.ResolveCorrelatedColumns (correlated column in TableReader access condition)",
-            ));
-            return None;
-        }
         if ts.grouped_ranges.len() > 1 {
             self.err = Some(blocked(
                 "D07.3",
@@ -2026,16 +2016,6 @@ impl ExecutorBuilder {
             self.err = Some(blocked("D06.4", "reading a cached table in IndexReader"));
             return None;
         }
-        if v.index_plans
-            .first()
-            .is_some_and(|p| self.cor_col_in_access(p.as_ref()))
-        {
-            self.err = Some(blocked(
-                "D10.1",
-                "rebuildIndexRanges (correlated column in IndexReader access condition)",
-            ));
-            return None;
-        }
 
         // Write StatementContext.IndexNames before build_no_range_index_reader shares
         // StatementContext with BaseExecutorV2 (same N2 pattern as buildPointGet /
@@ -2175,17 +2155,6 @@ impl ExecutorBuilder {
             self.err = Some(blocked(
                 "D06.4",
                 "reading a cached table in IndexLookUpReader",
-            ));
-            return None;
-        }
-        if v.index_plans
-            .first()
-            .is_some_and(|p| self.cor_col_in_access(p.as_ref()))
-        {
-            // glue: blocked-by:D10.1 (rebuildIndexRanges correlated column in buildIndexLookUpReader)
-            self.err = Some(blocked(
-                "D10.1",
-                "rebuildIndexRanges (correlated column in IndexLookUpReader access condition)",
             ));
             return None;
         }
@@ -4335,7 +4304,7 @@ impl DataReaderBuilder {
             )?;
             let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
             yield_between_phases().await;
-            e.open_with_kv_ranges(&kv_ctx, kv_ranges).await?;
+            e.open_with_kv_ranges(&kv_ctx, st, kv_ranges).await?;
             return Ok(Box::new(e));
         }
 

@@ -1,9 +1,12 @@
-//! Go's `pkg/executor/join`: hash join v1 and its joiners (block D12.6, task VSJ-04; spec
-//! `specs/D12.6-hash-join/spec.md`), and the index joins (block D12.7, task VSJ-05b; spec
-//! `specs/D12.7-index-join-exec/spec.md`), and the merge join (block D12.8, task VSJ-11; spec
-//! `specs/D12.8-merge-join/spec.md`). Hash join v2, the null-aware anti joins, Apply and the
-//! spill are not ported (spec §2.1).
+//! Go's `pkg/executor/join` and `pkg/executor/parallel_apply.go`: hash join v1 and its
+//! joiners (block D12.6, task VSJ-04; spec `specs/D12.6-hash-join/spec.md`), the index
+//! joins (block D12.7, task VSJ-05b; spec `specs/D12.7-index-join-exec/spec.md`), the merge
+//! join (block D12.8, task VSJ-11; spec `specs/D12.8-merge-join/spec.md`), and the serial
+//! and parallel Apply executors (block D12.6 / D12.10; spec `specs/D12.10-apply/spec.md`).
+//! Hash join v2 and the spill are not ported.
 
+pub mod apply_join;
+pub mod apply_join_core;
 pub mod concurrent_map;
 pub mod hash_join_base;
 pub mod hash_join_v1;
@@ -16,7 +19,10 @@ pub mod index_lookup_join_core;
 pub mod joiner;
 pub mod merge_join;
 pub mod merge_join_core;
+pub mod parallel_apply;
 
+#[cfg(test)]
+mod apply_join_tests;
 #[cfg(test)]
 mod index_join_tests;
 #[cfg(test)]

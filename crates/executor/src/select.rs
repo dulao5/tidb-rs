@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use tidb_base::dbterror::exeerrors::ErrMaxExecTimeExceeded;
+use tidb_base::dbterror::exeerrors::{ErrMaxExecTimeExceeded, ErrSubqueryMoreThan1Row};
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_chunk::chunk_util::ColumnSwapHelper;
 use tidb_expression::ExprRef;
@@ -394,8 +394,8 @@ pub fn new_selection_executor_context(sctx: &dyn SessionContext) -> SelectionExe
 /// Go keeps an iterator over `childResult` and the current row (`inputIter`, `inputRow`)
 /// across `Next` calls; here the current row is its index in `childResult` (`None` is the
 /// iterator's `End()`), the iterator is not kept (M-ROW: no row borrowed across calls).
-/// The evaluation state of the filters (no correlated values: Apply is not ported, and the
-/// vector evaluation's scratch columns) belongs to the executor (N4 §3.4).
+/// The evaluation state of the filters (populated from `ExecCtx.eval_state` on `Open`
+/// under Apply, plus the vector evaluation's scratch columns) belongs to the executor (N4 §3.4).
 pub struct SelectionExec {
     pub(crate) ctx: SelectionExecutorContext,
     pub(crate) base: BaseExecutorV2,
@@ -491,7 +491,8 @@ impl Executor for SelectionExec {
 
 impl SelectionExec {
     // go: SelectionExec.open L1
-    pub(crate) fn open_inner(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    pub(crate) fn open_inner(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.eval_state = ctx.eval_state.clone();
         let mem_tracker = match &self.mem_tracker {
             Some(t) => {
                 t.reset()?;
@@ -552,6 +553,73 @@ impl SelectionExec {
                 return Ok(());
             }
         }
+    }
+}
+
+/// MaxOneRowExec checks if the number of rows that a query returns is at maximum one.
+/// It's built from subquery expression.
+pub struct MaxOneRowExec {
+    pub(crate) base: BaseExecutorV2,
+    pub(crate) evaluated: bool,
+}
+
+/// Constructs a [`MaxOneRowExec`] wrapping `base` (whose child 0 is the subquery executor).
+// glue: Go struct literal MaxOneRowExec{BaseExecutor: ...} (buildMaxOneRow)
+pub fn new_max_one_row_exec(base: BaseExecutorV2) -> MaxOneRowExec {
+    MaxOneRowExec {
+        base,
+        evaluated: false,
+    }
+}
+
+#[async_trait]
+impl Executor for MaxOneRowExec {
+    // glue: M-SELF
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
+
+    // glue: M-SELF
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base
+    }
+
+    /// Open implements the Executor Open interface.
+    // go: MaxOneRowExec.Open L1
+    async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.base.open(ctx).await?;
+        self.evaluated = false;
+        Ok(())
+    }
+
+    /// Next implements the Executor Next interface.
+    // go: MaxOneRowExec.Next L1
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        if self.evaluated {
+            return Ok(());
+        }
+        self.evaluated = true;
+        exec::next(ctx, self.base.meta.children(0).as_mut(), req).await?;
+
+        let num = req.num_rows();
+        if num == 0 {
+            let num_cols = self.base.meta.schema().len();
+            for i in 0..num_cols {
+                req.append_null(i);
+            }
+            return Ok(());
+        } else if num != 1 {
+            return Err(ErrSubqueryMoreThan1Row.clone());
+        }
+
+        let mut child_chunk = exec::try_new_cache_chunk(self.base.meta.children(0).as_ref());
+        exec::next(ctx, self.base.meta.children(0).as_mut(), &mut child_chunk).await?;
+        if child_chunk.num_rows() != 0 {
+            return Err(ErrSubqueryMoreThan1Row.clone());
+        }
+
+        Ok(())
     }
 }
 
@@ -695,6 +763,7 @@ pub fn reset_context_of_stmt(
         armed: bool,
     }
     impl Drop for ResetTrackerGuard {
+        // glue: N3 §3.5 RAII guard detaching trackers on early return from ResetContextOfStmt
         fn drop(&mut self) {
             if self.armed {
                 if let Some(t) = &self.mem {

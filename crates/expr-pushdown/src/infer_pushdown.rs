@@ -15,6 +15,7 @@
 // Go identifiers for constants and statics (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, LazyLock};
@@ -624,7 +625,7 @@ pub struct PushDownContext<'a> {
     group_concat_max_len: u64,
     /// The values of correlated columns the conversion reads (N4 §3.4): Go reads
     /// `CorrelatedColumn.Data`, the zero Datum while planning ([`empty_eval_state`]).
-    st: &'a EvalState,
+    st: Cow<'a, EvalState>,
 }
 
 /// NewPushDownContext returns a new PushDownContext
@@ -651,7 +652,7 @@ pub fn new_push_down_context(
         client,
         warn_handler: new_warn_handler,
         group_concat_max_len,
-        st: empty_eval_state(),
+        st: Cow::Borrowed(empty_eval_state()),
     }
 }
 
@@ -685,7 +686,19 @@ impl<'a> PushDownContext<'a> {
             client: self.client,
             warn_handler: self.warn_handler,
             group_concat_max_len: self.group_concat_max_len,
-            st,
+            st: Cow::Borrowed(st),
+        }
+    }
+
+    /// The context owning an `EvalState` (cheap `Arc`-backed handle, `'static` lifetime).
+    // glue: N4 §3.4 owned EvalState bridge from BuildPBContext
+    pub fn with_owned_eval_state(self, st: EvalState) -> PushDownContext<'static> {
+        PushDownContext {
+            eval_ctx: self.eval_ctx,
+            client: self.client,
+            warn_handler: self.warn_handler,
+            group_concat_max_len: self.group_concat_max_len,
+            st: Cow::Owned(st),
         }
     }
 
@@ -698,7 +711,7 @@ impl<'a> PushDownContext<'a> {
     /// PbConverter returns a new PbConverter
     // go: PushDownContext.PbConverter L1
     pub fn pb_converter(&self) -> PbConverter<'_> {
-        new_pb_converter(&*self.client, &*self.eval_ctx, self.st)
+        new_pb_converter(&*self.client, &*self.eval_ctx, &self.st)
     }
 
     /// Client returns the kv client
@@ -716,7 +729,7 @@ impl<'a> PushDownContext<'a> {
     /// The correlated columns' values the conversion reads (see the `st` field).
     // glue: Go's SortByItemToPB reads CorrelatedColumn.Data itself
     pub(crate) fn eval_state(&self) -> &EvalState {
-        self.st
+        &self.st
     }
 
     /// AppendWarning appends a warning to be handled by the internal handler

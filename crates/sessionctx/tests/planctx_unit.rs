@@ -53,6 +53,7 @@ fn build_pb_context_detach() {
         in_explain_stmt: true,
         warn_handler: None,
         extra_warnghandler: None,
+        corr_values: None,
     };
     assert!(Arc::ptr_eq(&ctx.get_expr_ctx(), &a));
     assert!(Arc::ptr_eq(&ctx.get_client(), &client));

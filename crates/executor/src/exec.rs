@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_execdetails::clientgo::AtomicExecDetails;
+use tidb_expression::expression::EvalState;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_runtime::cancel::KillCancel;
@@ -37,6 +38,9 @@ pub struct ExecCtx {
     pub store_windows: Option<Arc<StoreWindows>>,
     /// Per-statement client-go `util.ExecDetails` accumulator (`KV_total` / `PD_total` / `Backoff_total`).
     pub kv_exec_details: Option<Arc<AtomicExecDetails>>,
+    /// Per-execution correlated column values written by Apply and read by inner operators
+    /// and DistSQL request builders (N4 §3.4). Empty (`None`-backed, zero allocation) outside Apply.
+    pub eval_state: EvalState,
 }
 
 impl ExecCtx {
@@ -53,6 +57,7 @@ impl ExecCtx {
             cpu: None,
             store_windows: None,
             kv_exec_details: None,
+            eval_state: EvalState::new(),
         }
     }
 
@@ -71,7 +76,16 @@ impl ExecCtx {
             cpu: None,
             store_windows: None,
             kv_exec_details: None,
+            eval_state: EvalState::new(),
         }
+    }
+
+    /// Clones this context with a new [`EvalState`] for an Apply inner execution (N4 §3.4).
+    // glue: N4 §3.4 correlated evaluation state propagation into inner executors
+    pub fn with_eval_state(&self, eval_state: EvalState) -> ExecCtx {
+        let mut next = self.clone();
+        next.eval_state = eval_state;
+        next
     }
 
     /// Builds a `tidb_kv::Context` carrying this statement's `KillCancel` and `ExecDetails`.

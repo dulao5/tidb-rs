@@ -924,3 +924,18 @@ rationale = "Returning the rows Go returns is better than error 1235 until MPP e
 approver = "zhigang-du"
 approved = "2026-12-07"
 reopen = "MPP execution (#853) is ported: remove the re-plan, its statement-context marker and this ruling in that PR."
+
+# ---- ParallelNestedLoopApplyExec / NestedLoopApplyExec chunk-full OnMissMatch bug (D12.10, #930) ----
+
+[[ruling]]
+id = "R63"
+name = "parallel-apply-on-miss-match-chunk-full"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/join/apply_join_tests.rs::apply_on_miss_match_chunk_full_boundary_runs_next_outer_inner"
+source = "#930 (upstream-pitfall, go-bug-fixed); specs/D12.10-apply/spec.md Known Differences; Constitution Art. 9.3 (Maya confirmed 2026-12-08)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), ParallelNestedLoopApplyExec.fillInnerChunk (pkg/executor/parallel_apply.go:377-384) calls fetchNextOuterRow even after OnMissMatch fills req (req.IsFull() == true), then returns nil without resetting hasMatch or calling fetchAllInners. On the next call the consumed outer row is falsely emitted via OnMissMatch without executing its inner subquery. Live repro on v8.5.8 (--store=unistore, 2048 alternating 32-row k=0/k=1 blocks, tidb_init_chunk_size=32, tidb_max_chunk_size=32, tidb_executor_concurrency=2): serial Apply (tidb_enable_parallel_apply=0) returns 1024/2048 matched rows; parallel Apply (tidb_enable_parallel_apply=1) returns 1016, 1015, and 1013 matched rows across 3 runs (8-11 matching rows silently turned into NULL). Serial NestedLoopApplyExec.Next (pkg/executor/join/hash_join_v1.go:1347-1353) similarly omits req.IsFull() after OnMissMatch and can overfill req past RequiredRows. tidb-rs returns immediately when req.is_full() after OnMissMatch in both executors, matching serial Apply / MySQL."
+rationale = "Reproducible silent wrong-rows bug in Go v8.5.8 where Go's own serial Apply path and MySQL return the right result (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes parallel_apply.go:377-384 and hash_join_v1.go:1347-1353 and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

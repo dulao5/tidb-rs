@@ -359,7 +359,8 @@ impl IndexNestedLoopHashJoin {
         let mut joiners = joiners.into_iter();
         let mut res = Ok(());
         for (worker_id, rx) in resource_rx.into_iter().enumerate() {
-            let joiner = joiners.next().expect("one joiner per worker");
+            let mut joiner = joiners.next().expect("one joiner per worker");
+            joiner.set_eval_state(ctx.eval_state.clone());
             let iw = match self.new_inner_worker(
                 ctx,
                 joiner,
@@ -1273,6 +1274,10 @@ impl Executor for IndexNestedLoopHashJoin {
             self.lookup.stats = Some(Arc::new(IndexLookUpJoinRuntimeStats::default()));
         }
         self.lookup.stmt_runtime_stats_coll = ctx.stmt.runtime_stats_coll.clone();
+        self.lookup
+            .core
+            .joiner
+            .set_eval_state(ctx.eval_state.clone());
         self.lookup.finished.store(false, Ordering::SeqCst);
         Ok(())
     }

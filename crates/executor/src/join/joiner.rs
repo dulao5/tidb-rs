@@ -1,12 +1,12 @@
 //! go-file: pkg/executor/join/joiner.go
 //!
-//! The joiners of hash join v1: they join an outer row with matched inner rows (or the
-//! reverse when the hash table is built on the outer side), evaluate the other join
-//! conditions and output the unmatched outer rows (spec `specs/D12.6-hash-join/spec.md` §4.8).
+//! The joiners of hash join v1, index join, merge join and Apply: they join an outer row
+//! with matched inner rows (or the reverse when the hash table is built on the outer side),
+//! evaluate the other join conditions and output the unmatched outer rows (specs
+//! `specs/D12.6-hash-join/spec.md` §4.8 and `specs/D12.10-apply/spec.md`).
 //!
-//! Five join types are ported: inner, left outer, right outer, semi and anti semi. The
-//! LeftOuterSemi / AntiLeftOuterSemi joiners and the null-aware ones belong to the slice
-//! VS-Subquery: `NewJoiner` returns a `blocked` error for them.
+//! All nine joiners are ported: inner, left outer, right outer, semi, anti semi, left outer
+//! semi, anti left outer semi, null-aware anti semi and null-aware anti left outer semi.
 //!
 //! Mapping:
 //! - `Joiner` is a trait (M-IFACE); `JoinerType`'s type switch is the trait method
@@ -21,7 +21,6 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_chunk::chunk_util::{
     copy_selected_join_rows_direct, copy_selected_join_rows_with_same_outer_rows,
@@ -64,6 +63,23 @@ impl std::fmt::Debug for JoinerCtx {
     }
 }
 
+/// `NAAJType` classifies the NULL status of left/right NA-EQ keys for null-aware anti
+/// left outer semi joins (`pkg/executor/join/joiner.go:445`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NAAJType {
+    /// Default / unset value matching Go's `Unknown NAAJType = 0`.
+    Unknown = 0,
+    /// Outer NA-EQ key contains NULL, inner NA-EQ key has no NULL.
+    LeftHasNullRightNotNull = 1,
+    /// Both outer and inner NA-EQ keys contain NULL.
+    LeftHasNullRightHasNull = 2,
+    /// Neither outer nor inner NA-EQ key contains NULL (same key matched).
+    LeftNotNullRightNotNull = 3,
+    /// Outer NA-EQ key has no NULL, inner NA-EQ key contains NULL.
+    LeftNotNullRightHasNull = 4,
+}
+
 /// Joiner is used to generate join results according to the join type.
 /// A typical instruction flow is:
 ///
@@ -81,14 +97,6 @@ impl std::fmt::Debug for JoinerCtx {
 /// ```
 ///
 /// NOTE: This interface is **not** thread-safe.
-/// TODO: unit test
-/// for all join type
-///  1. no filter, no inline projection
-///  2. no filter, inline projection
-///  3. no filter, inline projection to empty column
-///  4. filter, no inline projection
-///  5. filter, inline projection
-///  6. filter, inline projection to empty column
 pub trait Joiner: Send {
     /// TryToMatchInners tries to join an outer row with a batch of inner rows. When
     /// 'inners.Len != 0' but all the joined rows are filtered, the outer row is
@@ -102,8 +110,6 @@ pub trait Joiner: Send {
     /// NOTE: Callers need to call this function multiple times to consume all
     /// the inner rows for an outer row, and determine whether the outer row can be
     /// matched.
-    ///
-    /// The `NAAJType` variadic argument (null-aware joiners, VS-Subquery) is not ported.
     // glue: Go interface method
     fn try_to_match_inners<'a>(
         &mut self,
@@ -111,6 +117,24 @@ pub trait Joiner: Send {
         inners: &mut dyn Iterator<'a>,
         chk: &mut Chunk,
     ) -> Result<(bool, bool), Error>;
+
+    /// Null-aware variant of [`Self::try_to_match_inners`] carrying Go's variadic `opt ...NAAJType`.
+    /// Non-null-aware joiners ignore `naaj_type` and delegate to [`Self::try_to_match_inners`].
+    // glue: Go variadic `opt ...NAAJType` on Joiner.TryToMatchInners
+    fn try_to_match_inners_na<'a>(
+        &mut self,
+        outer: Row<'a>,
+        inners: &mut dyn Iterator<'a>,
+        chk: &mut Chunk,
+        _naaj_type: NAAJType,
+    ) -> Result<(bool, bool), Error> {
+        self.try_to_match_inners(outer, inners, chk)
+    }
+
+    /// Updates the correlated-column evaluation state used when evaluating join conditions
+    /// under an Apply executor (N4 §3.4).
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState);
 
     /// TryToMatchOuters tries to join a batch of outer rows with one inner row.
     /// It's used when the join is an outer join and the hash table is built
@@ -175,10 +199,9 @@ pub fn joiner_type(j: &dyn Joiner) -> JoinType {
 
 /// NewJoiner create a joiner
 ///
-/// The LeftOuterSemi / AntiLeftOuterSemi joiners and the null-aware ones (VS-Subquery) are
-/// a `blocked` error; Go's final `panic` for an unknown join type is an internal error.
+/// Go's final `panic` for an unknown join type is an internal error.
 #[allow(clippy::too_many_arguments)]
-// go: NewJoiner L2 (session values from JoinerCtx [M-CTX]; LeftOuterSemi, AntiLeftOuterSemi and null-aware joiners are blocked-by:D12.6 (VS-Subquery); returns an error where Go panics)
+// go: NewJoiner L2 (session values from JoinerCtx [M-CTX]; returns an error where Go panics)
 pub fn new_joiner(
     ctx: &JoinerCtx,
     join_type: JoinType,
@@ -237,13 +260,20 @@ pub fn new_joiner(
         JoinType::AntiSemiJoin => {
             base.shallow_row = Some(mut_row_from_types(&shallow_row_type));
             if is_na {
-                return Err(blocked("D12.6", "null-aware anti semi join (VS-Subquery)"));
+                return Ok(Box::new(NullAwareAntiSemiJoiner { base }));
             }
             Ok(Box::new(AntiSemiJoiner { base }))
         }
-        JoinType::LeftOuterSemiJoin => Err(blocked("D12.6", "left outer semi join (VS-Subquery)")),
+        JoinType::LeftOuterSemiJoin => {
+            base.shallow_row = Some(mut_row_from_types(&shallow_row_type));
+            Ok(Box::new(LeftOuterSemiJoiner { base }))
+        }
         JoinType::AntiLeftOuterSemiJoin => {
-            Err(blocked("D12.6", "anti left outer semi join (VS-Subquery)"))
+            base.shallow_row = Some(mut_row_from_types(&shallow_row_type));
+            if is_na {
+                return Ok(Box::new(NullAwareAntiLeftOuterSemiJoiner { base }));
+            }
+            Ok(Box::new(AntiLeftOuterSemiJoiner { base }))
         }
         JoinType::LeftOuterJoin | JoinType::RightOuterJoin | JoinType::InnerJoin => {
             if !base.conditions.is_empty() {
@@ -639,6 +669,93 @@ impl Joiner for SemiJoiner {
     fn join_type(&self) -> JoinType {
         JoinType::SemiJoin
     }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
+    }
+}
+
+pub struct NullAwareAntiSemiJoiner {
+    base: BaseJoiner,
+}
+
+impl Joiner for NullAwareAntiSemiJoiner {
+    /// tryToMatchInners implements joiner interface.
+    // go: nullAwareAntiSemiJoiner.TryToMatchInners L1
+    fn try_to_match_inners<'a>(
+        &mut self,
+        outer: Row<'a>,
+        inners: &mut dyn Iterator<'a>,
+        _chk: &mut Chunk,
+    ) -> Result<(bool, bool), Error> {
+        // Step1: inner rows come from NULL-bucket OR Same-Key bucket. (no rows mean not matched)
+        if inners.is_empty() {
+            return Ok((false, false));
+        }
+        // Step2: conditions come from other condition.
+        if self.base.conditions.is_empty() {
+            // once there is no other condition, that means right side has non-empty valid rows. (all matched)
+            inners.reach_end();
+            return Ok((true, false));
+        }
+        let mut inner = inners.current();
+        while inner != inners.end() {
+            self.base
+                .make_shallow_join_row(self.base.outer_is_right, inner, outer);
+            let (valid, _) = self.base.eval_conditions_on_shallow_row()?;
+            // since other condition is only from inner where clause, here we can say:
+            // for x NOT IN (y set) semantics, once we found an x in y set, it's determined already.
+            if valid {
+                inners.reach_end();
+                return Ok((true, false));
+            }
+            // false or null means that this merged row can't pass the other condition, not a valid right side row.
+            inner = inners.next();
+        }
+        if let Some(err) = inners.error() {
+            return Err(err.clone());
+        }
+        Ok((false, false))
+    }
+
+    // go: nullAwareAntiSemiJoiner.TryToMatchOuters L1
+    fn try_to_match_outers<'a>(
+        &mut self,
+        _outers: &mut dyn Iterator<'a>,
+        _inner: Row<'a>,
+        _chk: &mut Chunk,
+        outer_row_status: Vec<OuterRowStatusFlag>,
+    ) -> Result<Vec<OuterRowStatusFlag>, Error> {
+        Ok(outer_row_status)
+    }
+
+    // go: nullAwareAntiSemiJoiner.OnMissMatch L1
+    fn on_miss_match(&mut self, _has_null: bool, outer: Row<'_>, chk: &mut Chunk) {
+        chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+    }
+
+    // go: nullAwareAntiSemiJoiner.isSemiJoinWithoutCondition L1
+    fn is_semi_join_without_condition(&self) -> bool {
+        self.base.conditions.is_empty()
+    }
+
+    // go: nullAwareAntiSemiJoiner.Clone L1
+    fn clone_joiner(&self) -> Box<dyn Joiner> {
+        Box::new(NullAwareAntiSemiJoiner {
+            base: self.base.clone_base(),
+        })
+    }
+
+    // glue: M-IFACE (JoinerType default case)
+    fn join_type(&self) -> JoinType {
+        JoinType::InnerJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
+    }
 }
 
 pub struct AntiSemiJoiner {
@@ -743,6 +860,380 @@ impl Joiner for AntiSemiJoiner {
     // glue: M-IFACE (JoinerType case *antiSemiJoiner)
     fn join_type(&self) -> JoinType {
         JoinType::AntiSemiJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
+    }
+}
+
+pub struct LeftOuterSemiJoiner {
+    base: BaseJoiner,
+}
+
+impl LeftOuterSemiJoiner {
+    // go: leftOuterSemiJoiner.onMatch L1
+    fn on_match(&self, outer: Row<'_>, chk: &mut Chunk) {
+        let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+        chk.append_int64(l_wide, 1);
+    }
+}
+
+impl Joiner for LeftOuterSemiJoiner {
+    /// tryToMatchInners implements Joiner interface.
+    // go: leftOuterSemiJoiner.TryToMatchInners L1
+    fn try_to_match_inners<'a>(
+        &mut self,
+        outer: Row<'a>,
+        inners: &mut dyn Iterator<'a>,
+        chk: &mut Chunk,
+    ) -> Result<(bool, bool), Error> {
+        if inners.is_empty() {
+            return Ok((false, false));
+        }
+
+        if self.base.conditions.is_empty() {
+            self.on_match(outer, chk);
+            inners.reach_end();
+            return Ok((true, false));
+        }
+
+        let mut has_null = false;
+        let mut inner = inners.current();
+        while inner != inners.end() {
+            self.base.make_shallow_join_row(false, inner, outer);
+
+            let (matched, is_null) = self.base.eval_conditions_on_shallow_row()?;
+            if matched {
+                self.on_match(outer, chk);
+                inners.reach_end();
+                return Ok((true, false));
+            }
+            has_null = has_null || is_null;
+            inner = inners.next();
+        }
+        if let Some(err) = inners.error() {
+            return Err(err.clone());
+        }
+        Ok((false, has_null))
+    }
+
+    // go: leftOuterSemiJoiner.TryToMatchOuters L1
+    fn try_to_match_outers<'a>(
+        &mut self,
+        outers: &mut dyn Iterator<'a>,
+        inner: Row<'a>,
+        chk: &mut Chunk,
+        mut outer_row_status: Vec<OuterRowStatusFlag>,
+    ) -> Result<Vec<OuterRowStatusFlag>, Error> {
+        outer_row_status.clear();
+        let mut outer = outers.current();
+        let mut num_to_append = num_to_append(chk);
+        if self.base.conditions.is_empty() {
+            while outer != outers.end() && num_to_append > 0 {
+                self.on_match(outer, chk);
+                outer_row_status.push(OuterRowStatusFlag::OuterRowMatched);
+                outer = outers.next();
+                num_to_append -= 1;
+            }
+            return Ok(outer_row_status);
+        }
+
+        while outer != outers.end() && num_to_append > 0 {
+            self.base.make_shallow_join_row(false, inner, outer);
+            let (matched, is_null) = self.base.eval_conditions_on_shallow_row()?;
+            if matched {
+                self.on_match(outer, chk);
+                outer_row_status.push(OuterRowStatusFlag::OuterRowMatched);
+            } else if is_null {
+                outer_row_status.push(OuterRowStatusFlag::OuterRowHasNull);
+            } else {
+                outer_row_status.push(OuterRowStatusFlag::OuterRowUnmatched);
+            }
+            outer = outers.next();
+            num_to_append -= 1;
+        }
+        if let Some(err) = outers.error() {
+            return Err(err.clone());
+        }
+        Ok(outer_row_status)
+    }
+
+    // go: leftOuterSemiJoiner.OnMissMatch L1
+    fn on_miss_match(&mut self, has_null: bool, outer: Row<'_>, chk: &mut Chunk) {
+        let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+        if has_null {
+            chk.append_null(l_wide);
+        } else {
+            chk.append_int64(l_wide, 0);
+        }
+    }
+
+    // go: leftOuterSemiJoiner.isSemiJoinWithoutCondition L1
+    fn is_semi_join_without_condition(&self) -> bool {
+        self.base.conditions.is_empty()
+    }
+
+    // go: leftOuterSemiJoiner.Clone L1
+    fn clone_joiner(&self) -> Box<dyn Joiner> {
+        Box::new(LeftOuterSemiJoiner {
+            base: self.base.clone_base(),
+        })
+    }
+
+    // glue: M-IFACE (JoinerType case *leftOuterSemiJoiner)
+    fn join_type(&self) -> JoinType {
+        JoinType::LeftOuterSemiJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
+    }
+}
+
+pub struct NullAwareAntiLeftOuterSemiJoiner {
+    base: BaseJoiner,
+}
+
+impl NullAwareAntiLeftOuterSemiJoiner {
+    // go: nullAwareAntiLeftOuterSemiJoiner.onMatch L1
+    fn on_match(&self, outer: Row<'_>, chk: &mut Chunk, naaj_type: NAAJType) {
+        match naaj_type {
+            NAAJType::LeftNotNullRightNotNull => {
+                // either side are not null. (x NOT IN (x...)) --> (rhs, 0)
+                let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+                chk.append_int64(l_wide, 0);
+            }
+            NAAJType::LeftNotNullRightHasNull => {
+                // right side has a null NA-EQ key. (x NOT IN (null...)) --> (rhs, null)
+                let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+                chk.append_null(l_wide);
+            }
+            NAAJType::LeftHasNullRightHasNull | NAAJType::LeftHasNullRightNotNull => {
+                // left side has a null NA-EQ key. (null NOT IN (what ever valid inner)) --> (rhs, null)
+                let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+                chk.append_null(l_wide);
+            }
+            NAAJType::Unknown => {}
+        }
+    }
+}
+
+impl Joiner for NullAwareAntiLeftOuterSemiJoiner {
+    // glue: Joiner::try_to_match_inners wrapper delegating to try_to_match_inners_na (Go takes variadic opt ...NAAJType)
+    fn try_to_match_inners<'a>(
+        &mut self,
+        outer: Row<'a>,
+        inners: &mut dyn Iterator<'a>,
+        chk: &mut Chunk,
+    ) -> Result<(bool, bool), Error> {
+        self.try_to_match_inners_na(outer, inners, chk, NAAJType::LeftNotNullRightNotNull)
+    }
+
+    // go: nullAwareAntiLeftOuterSemiJoiner.TryToMatchInners L1
+    fn try_to_match_inners_na<'a>(
+        &mut self,
+        outer: Row<'a>,
+        inners: &mut dyn Iterator<'a>,
+        chk: &mut Chunk,
+        naaj_type: NAAJType,
+    ) -> Result<(bool, bool), Error> {
+        if inners.is_empty() {
+            return Ok((false, false));
+        }
+        if self.base.conditions.is_empty() {
+            // no inner filter other condition means all matched. (inners are valid source)
+            self.on_match(outer, chk, naaj_type);
+            inners.reach_end();
+            return Ok((true, false));
+        }
+
+        let mut inner = inners.current();
+        while inner != inners.end() {
+            self.base.make_shallow_join_row(false, inner, outer);
+
+            let (valid, _) = self.base.eval_conditions_on_shallow_row()?;
+            if valid {
+                // once find a valid inner row, we can determine the result already.
+                self.on_match(outer, chk, naaj_type);
+                inners.reach_end();
+                return Ok((true, false));
+            }
+            inner = inners.next();
+        }
+        if let Some(err) = inners.error() {
+            return Err(err.clone());
+        }
+        Ok((false, false))
+    }
+
+    // go: nullAwareAntiLeftOuterSemiJoiner.TryToMatchOuters L1
+    fn try_to_match_outers<'a>(
+        &mut self,
+        _outers: &mut dyn Iterator<'a>,
+        _inner: Row<'a>,
+        _chk: &mut Chunk,
+        _outer_row_status: Vec<OuterRowStatusFlag>,
+    ) -> Result<Vec<OuterRowStatusFlag>, Error> {
+        Ok(Vec::new())
+    }
+
+    // go: nullAwareAntiLeftOuterSemiJoiner.OnMissMatch L1
+    fn on_miss_match(&mut self, _has_null: bool, outer: Row<'_>, chk: &mut Chunk) {
+        // cases like:
+        // 1: null/x NOT IN (empty set)
+        // 2: x NOT IN (non-empty set without x and null)
+        let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+        chk.append_int64(l_wide, 1);
+    }
+
+    // go: nullAwareAntiLeftOuterSemiJoiner.isSemiJoinWithoutCondition L1
+    fn is_semi_join_without_condition(&self) -> bool {
+        self.base.conditions.is_empty()
+    }
+
+    // go: nullAwareAntiLeftOuterSemiJoiner.Clone L1
+    fn clone_joiner(&self) -> Box<dyn Joiner> {
+        Box::new(NullAwareAntiLeftOuterSemiJoiner {
+            base: self.base.clone_base(),
+        })
+    }
+
+    // glue: M-IFACE (JoinerType default case)
+    fn join_type(&self) -> JoinType {
+        JoinType::InnerJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
+    }
+}
+
+pub struct AntiLeftOuterSemiJoiner {
+    base: BaseJoiner,
+}
+
+impl AntiLeftOuterSemiJoiner {
+    // go: antiLeftOuterSemiJoiner.onMatch L1
+    fn on_match(&self, outer: Row<'_>, chk: &mut Chunk) {
+        let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+        chk.append_int64(l_wide, 0);
+    }
+}
+
+impl Joiner for AntiLeftOuterSemiJoiner {
+    /// tryToMatchInners implements Joiner interface.
+    // go: antiLeftOuterSemiJoiner.TryToMatchInners L1
+    fn try_to_match_inners<'a>(
+        &mut self,
+        outer: Row<'a>,
+        inners: &mut dyn Iterator<'a>,
+        chk: &mut Chunk,
+    ) -> Result<(bool, bool), Error> {
+        if inners.is_empty() {
+            return Ok((false, false));
+        }
+
+        if self.base.conditions.is_empty() {
+            self.on_match(outer, chk);
+            inners.reach_end();
+            return Ok((true, false));
+        }
+
+        let mut has_null = false;
+        let mut inner = inners.current();
+        while inner != inners.end() {
+            self.base.make_shallow_join_row(false, inner, outer);
+
+            let (matched, is_null) = self.base.eval_conditions_on_shallow_row()?;
+            if matched {
+                self.on_match(outer, chk);
+                inners.reach_end();
+                return Ok((true, false));
+            }
+            has_null = has_null || is_null;
+            inner = inners.next();
+        }
+        if let Some(err) = inners.error() {
+            return Err(err.clone());
+        }
+        Ok((false, has_null))
+    }
+
+    // go: antiLeftOuterSemiJoiner.TryToMatchOuters L1
+    fn try_to_match_outers<'a>(
+        &mut self,
+        outers: &mut dyn Iterator<'a>,
+        inner: Row<'a>,
+        chk: &mut Chunk,
+        mut outer_row_status: Vec<OuterRowStatusFlag>,
+    ) -> Result<Vec<OuterRowStatusFlag>, Error> {
+        outer_row_status.clear();
+        let mut outer = outers.current();
+        let mut num_to_append = num_to_append(chk);
+        if self.base.conditions.is_empty() {
+            while outer != outers.end() && num_to_append > 0 {
+                self.on_match(outer, chk);
+                outer_row_status.push(OuterRowStatusFlag::OuterRowMatched);
+                outer = outers.next();
+                num_to_append -= 1;
+            }
+            return Ok(outer_row_status);
+        }
+
+        while outer != outers.end() && num_to_append > 0 {
+            self.base.make_shallow_join_row(false, inner, outer);
+            let (matched, is_null) = self.base.eval_conditions_on_shallow_row()?;
+            if matched {
+                self.on_match(outer, chk);
+                outer_row_status.push(OuterRowStatusFlag::OuterRowMatched);
+            } else if is_null {
+                outer_row_status.push(OuterRowStatusFlag::OuterRowHasNull);
+            } else {
+                outer_row_status.push(OuterRowStatusFlag::OuterRowUnmatched);
+            }
+            outer = outers.next();
+            num_to_append -= 1;
+        }
+        if let Some(err) = outers.error() {
+            return Err(err.clone());
+        }
+        Ok(outer_row_status)
+    }
+
+    // go: antiLeftOuterSemiJoiner.OnMissMatch L1
+    fn on_miss_match(&mut self, has_null: bool, outer: Row<'_>, chk: &mut Chunk) {
+        let l_wide = chk.append_row_by_col_idxs(outer, self.base.l_used.as_deref());
+        if has_null {
+            chk.append_null(l_wide);
+        } else {
+            chk.append_int64(l_wide, 1);
+        }
+    }
+
+    // go: antiLeftOuterSemiJoiner.isSemiJoinWithoutCondition L1
+    fn is_semi_join_without_condition(&self) -> bool {
+        self.base.conditions.is_empty()
+    }
+
+    // go: antiLeftOuterSemiJoiner.Clone L1
+    fn clone_joiner(&self) -> Box<dyn Joiner> {
+        Box::new(AntiLeftOuterSemiJoiner {
+            base: self.base.clone_base(),
+        })
+    }
+
+    // glue: M-IFACE (JoinerType case *antiLeftOuterSemiJoiner)
+    fn join_type(&self) -> JoinType {
+        JoinType::AntiLeftOuterSemiJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
     }
 }
 
@@ -863,6 +1354,11 @@ impl Joiner for LeftOuterJoiner {
     fn join_type(&self) -> JoinType {
         JoinType::LeftOuterJoin
     }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
+    }
 }
 
 pub struct RightOuterJoiner {
@@ -977,6 +1473,11 @@ impl Joiner for RightOuterJoiner {
     // glue: M-IFACE (JoinerType case *rightOuterJoiner)
     fn join_type(&self) -> JoinType {
         JoinType::RightOuterJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
     }
 }
 
@@ -1106,5 +1607,10 @@ impl Joiner for InnerJoiner {
     // glue: M-IFACE (JoinerType case *innerJoiner, the default)
     fn join_type(&self) -> JoinType {
         JoinType::InnerJoin
+    }
+
+    // glue: N4 §3.4 correlated evaluation state propagation into Joiner
+    fn set_eval_state(&mut self, st: EvalState) {
+        self.base.eval_state = st;
     }
 }

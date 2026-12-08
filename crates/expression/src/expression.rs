@@ -88,9 +88,13 @@ pub enum Expr {
 
 /// Per-execution state of row evaluation (N4 §3.4). Part 1: the values of correlated
 /// columns, by slot (spec §3.2); Go keeps them behind `CorrelatedColumn.Data`.
+///
+/// Backed by `Option<Arc<HashMap<i64, Datum>>>` so an empty state allocates nothing,
+/// cloning across `ExecCtx` / worker tasks / `BuildPBContext` is O(1), and `set_correlated`
+/// reuses the map in place via `Arc::make_mut` once the inner execution releases its clone.
 #[derive(Clone, Debug, Default)]
 pub struct EvalState {
-    corr: HashMap<i64, Datum>,
+    corr: Option<Arc<HashMap<i64, Datum>>>,
 }
 
 /// The zero Datum (`new(types.Datum)`) a correlated column reads before Apply writes it.
@@ -103,17 +107,31 @@ impl EvalState {
         EvalState::default()
     }
 
+    /// Reconstructs an `EvalState` from a shared correlated-value map (e.g. `BuildPBContext`).
+    // glue: O(1) bridge across crates below tidb-expression (BuildPBContext -> plan_to_pb)
+    pub fn from_corr_values(corr: Option<Arc<HashMap<i64, Datum>>>) -> EvalState {
+        EvalState { corr }
+    }
+
+    /// Returns a cheap shared handle to the correlated-value map, if any slots are set.
+    // glue: O(1) bridge from ExecCtx into BuildPBContext
+    pub fn corr_values(&self) -> Option<Arc<HashMap<i64, Datum>>> {
+        self.corr.clone()
+    }
+
     /// `*col.Data = d`: Apply writes the outer row's value of a correlated column.
     // glue: write through CorrelatedColumn.Data (spec §3.2)
     pub fn set_correlated(&mut self, col: &CorrelatedColumn, d: Datum) {
-        self.corr.insert(col.slot.0, d);
+        let map = self.corr.get_or_insert_with(|| Arc::new(HashMap::new()));
+        Arc::make_mut(map).insert(col.slot.0, d);
     }
 
     /// `*col.Data`.
     // glue: read through CorrelatedColumn.Data (spec §3.2)
     pub fn correlated(&self, col: &CorrelatedColumn) -> &Datum {
         self.corr
-            .get(&col.slot.0)
+            .as_ref()
+            .and_then(|m| m.get(&col.slot.0))
             .unwrap_or_else(|| NullDatum.get_or_init(Datum::default))
     }
 }

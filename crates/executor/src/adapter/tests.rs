@@ -177,6 +177,7 @@ impl SessionContext for MockSession {
             extra_warnghandler: Some(
                 Arc::clone(&sc.extra_warn_handler) as tidb_base::contextutil::WarnAppenderRef
             ),
+            corr_values: None,
         }))
     }
     fn get_ranger_ctx(&self) -> Arc<tidb_sessionctx::ranger::context::RangerContext> {

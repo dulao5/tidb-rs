@@ -143,7 +143,7 @@
 | L2 | D12.6 | hash join（v1/v2）与 joiner | 7,126 | 18 | D15.1(52) |
 | L2 | D12.8 | merge join | 395 | 2 | D15.1(12) |
 | L2 | D12.9 | window | 903 | 3 | — |
-| L3 | D12.10 | apply、CTE、shuffle、expand | 1,707 | 6 | D15.1(19) |
+| L3 | D12.10 | apply、CTE、shuffle、expand（Apply 见 [spec](D12.10-apply/spec.md)） | 1,707 | 6 | D15.1(19) |
 | L3 | D12.11 | IndexMerge reader | 1,893 | 2 | D15.1(22) |
 | L3 | D12.7 | index join 系列 | 2,933 | 4 | D15.1(42) |
 

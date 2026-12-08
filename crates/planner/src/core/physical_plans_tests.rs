@@ -1175,6 +1175,7 @@ fn physical_index_scan_to_pb_and_check_cover_index() {
         in_explain_stmt: false,
         warn_handler: None,
         extra_warnghandler: None,
+        corr_values: None,
     };
     let exec = is.to_pb(&bctx, kv::TiKV).unwrap();
     assert_eq!(exec.get_tp(), tipb::ExecType::TypeIndexScan);
@@ -1705,6 +1706,7 @@ fn physical_index_lookup_and_local_lookup_unit_parity() {
         in_explain_stmt: false,
         warn_handler: None,
         extra_warnghandler: None,
+        corr_values: None,
     };
     let pb_exec = local.to_pb(&bctx, kv::TiKV).unwrap();
     assert_eq!(pb_exec.get_tp(), tipb::ExecType::TypeIndexLookUp);
@@ -1977,6 +1979,7 @@ fn physical_agg_init_clone_memory_and_boundaries() {
         in_explain_stmt: false,
         warn_handler: None,
         extra_warnghandler: None,
+        corr_values: None,
     };
     let ha_pb = ha.to_pb(&bctx, tidb_base::kv::TiKV).expect("hash agg ToPB");
     assert_eq!(ha_pb.get_tp(), tipb::ExecType::TypeAggregation);
