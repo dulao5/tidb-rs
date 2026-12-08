@@ -83,8 +83,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
-    // WITH and set operations.
-    ("D09.5", 4),
+    // WITH clauses (CTE).
+    ("D09.5", 2),
     // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
     // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
     ("D10.3", 54),

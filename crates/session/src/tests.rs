@@ -905,13 +905,14 @@ fn every_fallback_point_restores_the_session() {
             },
         ),
         (
-            "after Compile (derived table: set operation boundary stub)",
+            "after Compile (derived table: CTE WITH boundary stub)",
             |s| {
-                // A derived table is built on the new stack (buildResultSetNode); a derived set
-                // operation stops at buildSetOpr (D09.5) while the plan is built, before any
+                // A derived table is built on the new stack (buildResultSetNode); a derived CTE
+                // (WITH) stops at buildSelect (D09.5) while the plan is built, before any
                 // executor opens. The router's precheck keeps this shape on the prototype; the
                 // stop is the new stack's own guard.
-                let sql = "SELECT x.c FROM (SELECT c FROM sbtest1 UNION SELECT c FROM sbtest1) x";
+                let sql =
+                    "SELECT x.c FROM (WITH cte AS (SELECT c FROM sbtest1) SELECT c FROM cte) x";
                 let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
                 assert_eq!(blocked(&e), Some("D09.5"), "{e:?}");
                 "D09.5"

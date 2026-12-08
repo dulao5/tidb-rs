@@ -1224,7 +1224,8 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::Apply
             | LogicalKind::MaxOneRow
             | LogicalKind::MemTable
-            | LogicalKind::Show => return None,
+            | LogicalKind::Show
+            | LogicalKind::UnionAll => return None,
         }
         cur_child = next_child(child);
     }
@@ -3987,4 +3988,48 @@ pub fn exhaust_physical_plans4_logical_max_one_row(
         }))],
     );
     Ok((vec![Arc::new(mor)], true))
+}
+
+/// exhaustPhysicalPlans4LogicalUnionAll generates the physical plan for a logical union all.
+// go: exhaustPhysicalPlans4LogicalUnionAll L2 (MPP TiFlash union is DEF.MPP; root task only)
+pub fn exhaust_physical_plans4_logical_union_all(
+    p: &crate::logicalop::LogicalUnionAll,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    // UnionAll cannot pass any order; reject TiFlash non-MPP or non-empty sort items.
+    if !prop.is_sort_item_empty()
+        || (prop.is_flash_prop() && prop.task_tp != crate::property::MppTaskType)
+    {
+        return Ok((Vec::new(), true));
+    }
+    if prop.task_tp == crate::property::MppTaskType
+        && prop.mpp_partition_tp != crate::property::AnyType
+    {
+        return Ok((Vec::new(), true));
+    }
+    let ch_req_props: Vec<Option<Arc<PhysicalProperty>>> = p
+        .children()
+        .iter()
+        .map(|_| {
+            Some(Arc::new(PhysicalProperty {
+                expected_cnt: prop.expected_cnt,
+                reject_sort: true,
+                cte_producer_status: prop.cte_producer_status,
+                ..Default::default()
+            }))
+        })
+        .collect();
+    let stats = p
+        .base()
+        .plan
+        .stats_info()
+        .map(|s| s.scale_by_expect_cnt(prop.expected_cnt));
+    let mut ua = crate::core::physical_plans::PhysicalUnionAll {
+        mpp: false,
+        ..Default::default()
+    }
+    .init(ctx, stats, p.query_block_offset(), ch_req_props);
+    ua.set_schema(p.schema(&ctx.arena).clone_schema());
+    Ok((vec![Arc::new(ua)], true))
 }

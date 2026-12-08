@@ -414,6 +414,12 @@ impl HeapSizer {
             }
             // MaxOneRow holds only BasePhysicalPlan (children walked by visit).
             PhysicalKind::MaxOneRow => {}
+            PhysicalKind::UnionAll => {
+                if let Some(x) = any.downcast_ref::<crate::core::physical_plans::PhysicalUnionAll>()
+                {
+                    self.schema(x.sp.schema());
+                }
+            }
             // Not cacheable yet (instance_cacheable is false): never walked.
             PhysicalKind::Apply
             | PhysicalKind::NominalSort

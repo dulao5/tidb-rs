@@ -13,7 +13,6 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::kv;
 use tidb_expression::{Column, Expr, ExprRef, new_schema};
 
@@ -109,16 +108,70 @@ impl ProjInjector {
                     &by_items,
                 ))
             }
-            // case *PhysicalUnionAll: injectProjBelowUnion (not a ported operator).
+            PhysicalKind::UnionAll => inject_proj_below_union(ctx, plan),
             _ => Ok(plan),
         }
     }
 }
 
-/// `injectProjBelowUnion`: needs `PhysicalUnionAll` (set operations, D09.5).
-// glue: stub of injectProjBelowUnion, blocked-by:D09.5 (PhysicalUnionAll is not ported)
-pub fn inject_proj_below_union() -> Result<(), Error> {
-    Err(blocked("D09.5", "injectProjBelowUnion (PhysicalUnionAll)"))
+/// `injectProjBelowUnion` (`pkg/planner/core/rule_inject_extra_projection.go:83-112`).
+// go: injectProjBelowUnion L1 [M-PLAN, M-CTX]
+pub fn inject_proj_below_union(
+    ctx: &PlanCtx<'_>,
+    mut plan: PhysicalPlanRef,
+) -> Result<PhysicalPlanRef, Error> {
+    let (is_mpp, union_schema, children) = {
+        let un = plan
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalUnionAll>()
+            .expect("a PhysicalUnionAll");
+        if !un.mpp {
+            return Ok(plan);
+        }
+        (un.mpp, un.schema().clone_schema(), un.children().to_vec())
+    };
+    let _ = is_mpp;
+    let mut new_children = children;
+    let mut changed = false;
+    for ch in &mut new_children {
+        let mut exprs = Vec::with_capacity(ch.schema().columns.len());
+        let mut need_change = false;
+        for (i, dst_col) in union_schema.columns.iter().enumerate() {
+            let dst_type = &dst_col.ret_type;
+            let mut src_col = (*ch.schema().columns[i]).clone();
+            src_col.index = i as isize;
+            let src_type = &src_col.ret_type;
+            if !src_type.equal(dst_type)
+                || (tidb_base::mysql::has_not_null_flag(dst_type.get_flag())
+                    != tidb_base::mysql::has_not_null_flag(src_type.get_flag()))
+            {
+                let src_expr = tidb_expression::Expr::Column(src_col).into_ref();
+                exprs.push(tidb_expression::builtin_cast::build_cast_function4_union(
+                    ctx.expr_ctx.as_ref(),
+                    src_expr,
+                    (**dst_type).clone(),
+                )?);
+                need_change = true;
+            } else {
+                exprs.push(tidb_expression::Expr::Column(src_col).into_ref());
+            }
+        }
+        if need_change {
+            let mut proj = PhysicalProjection {
+                exprs,
+                ..Default::default()
+            }
+            .init(ctx, ch.stats_info().cloned(), 0, Vec::new());
+            proj.set_schema(union_schema.clone_schema());
+            proj.set_children(vec![Arc::clone(ch)]);
+            *ch = Arc::new(proj);
+            changed = true;
+        }
+    }
+    if changed {
+        make_mut_plan(&mut plan).set_children(new_children);
+    }
+    Ok(plan)
 }
 
 /// The embedded `BasePhysicalAgg` of a `PhysicalHashAgg` / `PhysicalStreamAgg`, for writing.

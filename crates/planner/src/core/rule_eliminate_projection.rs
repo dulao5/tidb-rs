@@ -198,7 +198,9 @@ impl ProjectionEliminator {
         let kind = ctx.arena.get(p).kind();
         let is_proj = kind == LogicalKind::Projection;
         let mut child_flag = can_eliminate;
-        // *LogicalUnionAll → false (not ported yet).
+        if kind == LogicalKind::UnionAll {
+            child_flag = false;
+        }
         if is_proj || kind == LogicalKind::Aggregation || kind == LogicalKind::Window {
             child_flag = true;
         }

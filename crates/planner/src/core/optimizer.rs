@@ -1313,17 +1313,46 @@ fn take_task_plan(t: Task) -> PhysicalPlanRef {
     plan.expect("the best task's plan")
 }
 
-/// avoidColumnEvaluatorForProjBelowUnion sets AvoidColumnEvaluator to false for the projection operator which is a child of Union operator.
-///
-/// `PhysicalUnionAll` (set operations, D09.5) is not ported: no plan has one yet, so the
-/// pass changes nothing.
-// go: avoidColumnEvaluatorForProjBelowUnion L2 (the PhysicalUnionAll arm comes with the operator)
-fn avoid_column_evaluator_for_proj_below_union(p: PhysicalPlanRef) -> PhysicalPlanRef {
-    iterate_physical_plan(&p, &mut |_p| {
-        // x, ok := p.(*PhysicalUnionAll): not a ported operator.
-        true
+/// avoidColumnEvaluatorForProjBelowUnion sets AvoidColumnEvaluator to true for the projection operator which is a child of Union operator.
+// go: avoidColumnEvaluatorForProjBelowUnion L1 [M-PLAN]
+fn avoid_column_evaluator_for_proj_below_union(mut p: PhysicalPlanRef) -> PhysicalPlanRef {
+    let mut needs_update = false;
+    iterate_physical_plan(&p, &mut |node| {
+        if node.kind() == PhysicalKind::UnionAll {
+            for ch in node.children() {
+                if let Some(proj) = ch
+                    .as_any()
+                    .downcast_ref::<crate::core::physical_plans::PhysicalProjection>()
+                    && !proj.avoid_column_evaluator
+                {
+                    needs_update = true;
+                }
+            }
+        }
+        !needs_update
     });
+    if !needs_update {
+        return p;
+    }
+    rewrite_avoid_column_evaluator_for_proj_below_union(&mut p);
     p
+}
+
+// glue: in-place child traversal for avoid_column_evaluator_for_proj_below_union
+fn rewrite_avoid_column_evaluator_for_proj_below_union(p: &mut PhysicalPlanRef) {
+    let is_union = p.kind() == PhysicalKind::UnionAll;
+    let node = crate::physicalop::make_mut_plan(p);
+    for ch in node.children_mut() {
+        if is_union
+            && ch.kind() == PhysicalKind::Projection
+            && let Some(proj) = crate::physicalop::make_mut_plan(ch)
+                .as_any_mut()
+                .downcast_mut::<crate::core::physical_plans::PhysicalProjection>()
+        {
+            proj.avoid_column_evaluator = true;
+        }
+        rewrite_avoid_column_evaluator_for_proj_below_union(ch);
+    }
 }
 
 /// eliminateUnionScanAndLock set lock property for PointGet and BatchPointGet and eliminates UnionScan and Lock.

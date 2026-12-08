@@ -206,7 +206,12 @@ pub fn can_push_to_cop_impl<P: LogicalPlan + ?Sized>(
                     return false;
                 }
             }
-            // *LogicalUnionAll: not ported yet (default arm).
+            LogicalKind::UnionAll => {
+                if store_tp != kv::TiFlash {
+                    return false;
+                }
+                ret = ret && can_push_to_cop_impl(c, ctx, store_tp, true);
+            }
             LogicalKind::Sort => {
                 if store_tp != kv::TiFlash {
                     return false;

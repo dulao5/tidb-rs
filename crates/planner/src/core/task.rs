@@ -114,6 +114,7 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::IndexMergeJoin => attach2_task_index_merge_join(ctx, p, tasks),
         PhysicalKind::IndexHashJoin => attach2_task_index_hash_join(ctx, p, tasks),
         PhysicalKind::IndexJoin => attach2_task_index_join(ctx, p, tasks),
+        PhysicalKind::UnionAll => attach2_task_union_all(ctx, p, tasks),
         PhysicalKind::PointGet | PhysicalKind::BatchPointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
         }
@@ -825,6 +826,24 @@ fn attach2_task_hash_join(
     let mut task = RootTask::default();
     task.set_plan(p);
     Ok(Task::Root(task))
+}
+
+/// Attach2Task implements PhysicalPlan interface for `PhysicalUnionAll`.
+// go: PhysicalUnionAll.Attach2Task L2 (MPP TiFlash union is DEF.MPP; converts child tasks to root tasks)
+fn attach2_task_union_all(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let mut child_plans = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        let rt = t.convert_to_root_task(ctx)?;
+        child_plans.push(deref(rt.plan().cloned()));
+    }
+    make_mut_plan(&mut p).set_children(child_plans);
+    let mut root = RootTask::default();
+    root.set_plan(p);
+    Ok(Task::Root(root))
 }
 
 /// Attach2Task implements PhysicalPlan interface.

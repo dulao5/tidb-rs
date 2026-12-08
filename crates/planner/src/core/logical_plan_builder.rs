@@ -701,9 +701,9 @@ impl<'ast> PlanBuilder<'ast> {
                         self.opt_flag |= FlagConstantPropagation;
                         self.build_select(ctx, v)?
                     }
-                    ast::ResultSetNode::SetOpr(_) => {
-                        // glue: blocked-by:D09.5 (set operations, buildSetOpr)
-                        return Err(blocked("D09.5", "a set operation (buildSetOpr)"));
+                    ast::ResultSetNode::SetOpr(v) => {
+                        self.opt_flag |= FlagConstantPropagation;
+                        self.build_set_opr(ctx, v)?
                     }
                     ast::ResultSetNode::TableName(v) => {
                         is_table_name = true;
@@ -751,10 +751,7 @@ impl<'ast> PlanBuilder<'ast> {
                 Ok(p)
             }
             ResultSetRef::Node(ast::ResultSetNode::Select(x)) => self.build_select(ctx, x),
-            ResultSetRef::Node(ast::ResultSetNode::SetOpr(_)) => {
-                // glue: blocked-by:D09.5 (set operations, buildSetOpr)
-                Err(blocked("D09.5", "a set operation (buildSetOpr)"))
-            }
+            ResultSetRef::Node(ast::ResultSetNode::SetOpr(x)) => self.build_set_opr(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::Unported(_)) => {
                 // glue: blocked-by:D02.2 (a FROM clause the Rust parser builds as a placeholder)
                 Err(blocked(
@@ -1944,6 +1941,472 @@ impl<'ast> PlanBuilder<'ast> {
         Ok((ctx.arena.alloc(Box::new(proj)), exprs, old_len))
     }
 
+    /// Set the flen of the union column using the max flen in children.
+    // go: PlanBuilder.setUnionFlen L1 [M-CTX]
+    fn set_union_flen(&self, ctx: &PlanCtx<'_>, result_tp: &mut FieldType, cols: &[ExprRef]) {
+        if result_tp.get_flen() == -1 {
+            return;
+        }
+        let is_binary = result_tp.get_charset() == tidb_parser::gocharset::CharsetBin;
+        let eval_ctx = ctx.eval_ctx();
+        let infos = tidb_parser::gocharset::character_set_infos().read();
+        for col in cols {
+            let child_tp = col.get_type(&*eval_ctx);
+            let mut child_tp_char_len = 1isize;
+            if is_binary && let Some(charset_info) = infos.get(child_tp.get_charset()) {
+                child_tp_char_len = charset_info.maxlen;
+            }
+            let flen = result_tp
+                .get_flen()
+                .max(child_tp_char_len * child_tp.get_flen());
+            result_tp.set_flen(flen);
+        }
+    }
+
+    // go: PlanBuilder.buildProjection4Union L1 [M-PLAN, M-CTX]
+    fn build_projection4_union(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        u_id: PlanId,
+    ) -> Result<(), Error> {
+        let children = ctx.arena.get(u_id).children().to_vec();
+        let first_cols = schema_of(&ctx.arena, children[0]).columns.clone();
+        let first_names = names_of(&ctx.arena, children[0]).to_vec();
+        let mut union_cols: Vec<Arc<Column>> = Vec::with_capacity(first_cols.len());
+        let mut names: Vec<Arc<FieldName>> = Vec::with_capacity(first_cols.len());
+
+        // Infer union result types by its children's schema.
+        for (i, col) in first_cols.iter().enumerate() {
+            let mut tmp_exprs: Vec<ExprRef> = Vec::with_capacity(children.len());
+            tmp_exprs.push(tidb_expression::Expr::Column((**col).clone()).into_ref());
+            let mut result_tp = (*col.ret_type).clone();
+            for &ch in &children[1..] {
+                let ch_col = &schema_of(&ctx.arena, ch).columns[i];
+                tmp_exprs.push(tidb_expression::Expr::Column((**ch_col).clone()).into_ref());
+                result_tp = union_join_field_type(&result_tp, &ch_col.ret_type);
+            }
+            let collation = tidb_expression::collation::check_and_derive_collation_from_exprs(
+                ctx.expr_ctx.as_ref(),
+                "UNION",
+                result_tp.eval_type(),
+                &tmp_exprs,
+            );
+            let collation = match collation {
+                Ok(c) if c.coer != tidb_expression::collation::CoercibilityNone => c,
+                _ => {
+                    return Err(tidb_types::collate::ErrIllegalMixCollation
+                        .gen_with_stack_by_args(go_args!["UNION"]));
+                }
+            };
+            result_tp.set_charset(&collation.charset);
+            result_tp.set_collate(&collation.collation);
+            self.set_union_flen(ctx, &mut result_tp, &tmp_exprs);
+            names.push(Arc::new(FieldName {
+                col_name: first_names[i].col_name.clone(),
+                ..Default::default()
+            }));
+            union_cols.push(Arc::new(Column {
+                ret_type: Arc::new(result_tp),
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                ..Column::default()
+            }));
+        }
+        let u_schema = new_schema(union_cols.clone());
+        {
+            let u = ctx
+                .arena
+                .downcast_mut::<crate::logicalop::LogicalUnionAll>(u_id)
+                .expect("a LogicalUnionAll");
+            u.sp.set_schema(Some(u_schema.clone_schema()));
+            u.sp.set_output_names(names);
+        }
+
+        // Process each child and add a projection above original child.
+        // So the schema of `UnionAll` can be the same with its children's.
+        let mut new_children = Vec::with_capacity(children.len());
+        let eval_ctx = ctx.eval_ctx();
+        for child in children {
+            let child_cols = schema_of(&ctx.arena, child).columns.clone();
+            let mut exprs: Vec<ExprRef> = Vec::with_capacity(child_cols.len());
+            for (i, src_col) in child_cols.iter().enumerate() {
+                let dst_type = &union_cols[i].ret_type;
+                let src_type = &src_col.ret_type;
+                let src_expr = tidb_expression::Expr::Column((**src_col).clone()).into_ref();
+                if !src_type.equal(dst_type) {
+                    exprs.push(tidb_expression::builtin_cast::build_cast_function4_union(
+                        ctx.expr_ctx.as_ref(),
+                        src_expr,
+                        (**dst_type).clone(),
+                    )?);
+                } else {
+                    exprs.push(src_expr);
+                }
+            }
+            self.opt_flag |= FlagEliminateProjection;
+            let mut proj_schema = u_schema.clone_schema();
+            // reset the schema type to make the "not null" flag right.
+            for (i, expr) in exprs.iter().enumerate() {
+                Arc::make_mut(&mut proj_schema.columns[i]).ret_type =
+                    Arc::new(expr.get_type(&*eval_ctx).into_owned());
+            }
+            let mut proj = LogicalProjection::init(exprs, ctx, self.get_select_offset());
+            proj.sp.set_schema(Some(proj_schema));
+            proj.set_children(vec![child]);
+            new_children.push(ctx.arena.alloc(Box::new(proj)));
+        }
+        ctx.arena.get_mut(u_id).set_children(new_children);
+        Ok(())
+    }
+
+    // go: PlanBuilder.buildSetOpr L2 (WITH / CTE clause is blocked-by:D09.5)
+    pub fn build_set_opr(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        set_opr: &'ast ast::SetOprStmt,
+    ) -> Result<PlanId, Error> {
+        self.build_set_opr_parts(
+            ctx,
+            &set_opr.select_list,
+            set_opr.with.as_ref(),
+            set_opr.order_by.as_deref(),
+            set_opr.limit.as_deref(),
+        )
+    }
+
+    // glue: lifetime-safe helper for recursive SetOprSelectList without synthesizing a temporary SetOprStmt
+    fn build_set_opr_parts(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        select_list: &'ast ast::SetOprSelectList,
+        with: Option<&'ast Arc<ast::WithClause>>,
+        order_by: Option<&'ast ast::OrderByClause>,
+        limit: Option<&'ast ast::Limit>,
+    ) -> Result<PlanId, Error> {
+        if with.is_some() {
+            return Err(blocked("D09.5", "CTE (WITH clause in set operation)"));
+        }
+
+        // Because INTERSECT has higher precedence than UNION and EXCEPT. We build it first.
+        let selects = &select_list.selects;
+        let mut select_plans: Vec<PlanId> = Vec::with_capacity(selects.len());
+        let mut after_set_oprs: Vec<Option<ast::SetOprType>> = Vec::with_capacity(selects.len());
+        let mut i = 0;
+        while i < selects.len() {
+            let mut intersects: Vec<&'ast ast::SetOprNode> = vec![&selects[i]];
+            while i + 1 < selects.len() {
+                let mut break_iteration = false;
+                match &selects[i + 1] {
+                    ast::SetOprNode::Select(x) => {
+                        if !matches!(
+                            x.after_set_operator,
+                            Some(ast::SetOprType::Intersect | ast::SetOprType::IntersectAll)
+                        ) {
+                            break_iteration = true;
+                        }
+                    }
+                    ast::SetOprNode::List(x) => {
+                        if !matches!(
+                            x.after_set_operator,
+                            Some(ast::SetOprType::Intersect | ast::SetOprType::IntersectAll)
+                        ) {
+                            break_iteration = true;
+                        }
+                        if x.limit.is_some() || x.order_by.is_some() {
+                            // when SetOprSelectList's limit and order-by is not nil, it means itself is converted from
+                            // an independent ast.SetOprStmt in parser, its data should be evaluated first, and ordered
+                            // by given items and conduct a limit on it, then it can only be integrated with other brothers.
+                            break_iteration = true;
+                        }
+                    }
+                    ast::SetOprNode::Unported(_) => {
+                        return Err(blocked(
+                            "D02.2",
+                            "unported set operation operand in parser AST",
+                        ));
+                    }
+                }
+                if break_iteration {
+                    break;
+                }
+                intersects.push(&selects[i + 1]);
+                i += 1;
+            }
+            let (select_plan, after_set_opr) = self.build_intersect(ctx, &intersects)?;
+            select_plans.push(select_plan);
+            after_set_oprs.push(after_set_opr);
+            i += 1;
+        }
+        let mut set_opr_plan = self.build_except(ctx, &select_plans, &after_set_oprs)?;
+
+        let old_len = schema_of(&ctx.arena, set_opr_plan).len();
+
+        for _ in 0..selects.len() {
+            self.handle_helper.pop_map();
+        }
+        self.handle_helper.push_map(None);
+
+        if let Some(ob) = order_by {
+            set_opr_plan = self.build_sort(ctx, set_opr_plan, &ob.items, None, None)?;
+        }
+
+        if let Some(lim) = limit {
+            set_opr_plan = self.build_limit(ctx, set_opr_plan, lim)?;
+        }
+
+        // Fix issue #8189: if there are extra expressions generated from `ORDER BY` clause,
+        // generate a `Projection` to remove them.
+        if old_len != schema_of(&ctx.arena, set_opr_plan).len() {
+            let src_cols = schema_of(&ctx.arena, set_opr_plan).columns[..old_len].to_vec();
+            let src_names = names_of(&ctx.arena, set_opr_plan)[..old_len].to_vec();
+            let exprs = column2_exprs(&src_cols);
+            let mut new_cols = Vec::with_capacity(old_len);
+            for c in &src_cols {
+                let mut cloned = (**c).clone();
+                cloned.unique_id = ctx.vars.alloc_plan_column_id();
+                new_cols.push(Arc::new(cloned));
+            }
+            let mut proj = LogicalProjection::init(exprs, ctx, self.get_select_offset());
+            proj.set_children(vec![set_opr_plan]);
+            proj.sp.set_output_names(src_names);
+            proj.sp.set_schema(Some(new_schema(new_cols)));
+            return Ok(ctx.arena.alloc(Box::new(proj)));
+        }
+        Ok(set_opr_plan)
+    }
+
+    // go: PlanBuilder.buildSemiJoinForSetOperator L1 [M-PLAN, M-CTX]
+    fn build_semi_join_for_set_operator(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        left_origin_plan: PlanId,
+        right_plan: PlanId,
+        join_type: JoinType,
+    ) -> Result<PlanId, Error> {
+        let left_len = schema_of(&ctx.arena, left_origin_plan).len();
+        let left_plan = self.build_distinct(ctx, left_origin_plan, left_len)?;
+
+        let left_schema = schema_of(&ctx.arena, left_plan).clone_schema();
+        let left_names = names_of(&ctx.arena, left_plan).to_vec();
+        let right_cols = schema_of(&ctx.arena, right_plan).columns.clone();
+
+        let mut join_plan = LogicalJoin::init(ctx, self.get_select_offset());
+        join_plan.join_type = join_type;
+        join_plan.set_children(vec![left_plan, right_plan]);
+        join_plan.sp.set_schema(Some(left_schema.clone_schema()));
+        join_plan.sp.set_output_names(left_names);
+
+        for (j, right_col) in right_cols.iter().enumerate() {
+            let left_col = &left_schema.columns[j];
+            let eq_cond = tidb_expression::scalar_function::new_function(
+                ctx.expr_ctx.as_ref(),
+                tidb_expression::scalar_function::ast_func::NullEQ,
+                new_field_type(tidb_base::mysql::TypeTiny),
+                vec![
+                    tidb_expression::Expr::Column((**left_col).clone()).into_ref(),
+                    tidb_expression::Expr::Column((**right_col).clone()).into_ref(),
+                ],
+            )?;
+            let args_are_cols = eq_cond.as_scalar_function().is_some_and(|sf| {
+                sf.get_args().len() == 2
+                    && matches!(&*sf.get_args()[0], tidb_expression::Expr::Column(_))
+                    && matches!(&*sf.get_args()[1], tidb_expression::Expr::Column(_))
+            });
+            if left_col.ret_type.get_type() != right_col.ret_type.get_type() || !args_are_cols {
+                join_plan.other_conditions.push(eq_cond);
+            } else {
+                join_plan.equal_conditions.push(eq_cond);
+            }
+        }
+        Ok(ctx.arena.alloc(Box::new(join_plan)))
+    }
+
+    /// buildIntersect builds the set operator for 'intersect'. It is called before buildExcept
+    /// and buildUnion because of its higher precedence.
+    // go: PlanBuilder.buildIntersect L1 [M-PLAN, M-CTX]
+    fn build_intersect(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        selects: &[&'ast ast::SetOprNode],
+    ) -> Result<(PlanId, Option<ast::SetOprType>), Error> {
+        let (mut left_plan, after_set_operator) = match selects[0] {
+            ast::SetOprNode::Select(x) => (self.build_select(ctx, x)?, x.after_set_operator),
+            ast::SetOprNode::List(x) => (
+                self.build_set_opr_parts(
+                    ctx,
+                    x,
+                    x.with.as_ref(),
+                    x.order_by.as_deref(),
+                    x.limit.as_deref(),
+                )?,
+                x.after_set_operator,
+            ),
+            ast::SetOprNode::Unported(_) => {
+                return Err(blocked(
+                    "D02.2",
+                    "unported set operation operand in parser AST",
+                ));
+            }
+        };
+        if selects.len() == 1 {
+            return Ok((left_plan, after_set_operator));
+        }
+
+        let column_nums = schema_of(&ctx.arena, left_plan).len();
+        for node in &selects[1..] {
+            let right_plan = match node {
+                ast::SetOprNode::Select(x) => {
+                    if x.after_set_operator == Some(ast::SetOprType::IntersectAll) {
+                        return Err(Error::plain("TiDB do not support intersect all"));
+                    }
+                    self.build_select(ctx, x)?
+                }
+                ast::SetOprNode::List(x) => {
+                    if x.after_set_operator == Some(ast::SetOprType::IntersectAll) {
+                        return Err(Error::plain("TiDB do not support intersect all"));
+                    }
+                    self.build_set_opr_parts(
+                        ctx,
+                        x,
+                        x.with.as_ref(),
+                        x.order_by.as_deref(),
+                        x.limit.as_deref(),
+                    )?
+                }
+                ast::SetOprNode::Unported(_) => {
+                    return Err(blocked(
+                        "D02.2",
+                        "unported set operation operand in parser AST",
+                    ));
+                }
+            };
+            if schema_of(&ctx.arena, right_plan).len() != column_nums {
+                return Err(
+                    tidb_base::dbterror::plannererrors::ErrWrongNumberOfColumnsInSelect
+                        .gen_with_stack_by_args(go_args![]),
+                );
+            }
+            left_plan = self.build_semi_join_for_set_operator(
+                ctx,
+                left_plan,
+                right_plan,
+                JoinType::SemiJoin,
+            )?;
+        }
+        Ok((left_plan, after_set_operator))
+    }
+
+    /// buildExcept builds the set operators for 'except', calling buildUnion at the same time
+    /// because UNION and EXCEPT have the same precedence.
+    // go: PlanBuilder.buildExcept L1 [M-PLAN, M-CTX]
+    fn build_except(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        selects: &[PlanId],
+        after_set_opts: &[Option<ast::SetOprType>],
+    ) -> Result<PlanId, Error> {
+        let mut union_plans: Vec<PlanId> = vec![selects[0]];
+        let mut tmp_after_set_opts: Vec<Option<ast::SetOprType>> = vec![None];
+        let column_nums = schema_of(&ctx.arena, selects[0]).len();
+        for i in 1..selects.len() {
+            let right_plan = selects[i];
+            if schema_of(&ctx.arena, right_plan).len() != column_nums {
+                return Err(
+                    tidb_base::dbterror::plannererrors::ErrWrongNumberOfColumnsInSelect
+                        .gen_with_stack_by_args(go_args![]),
+                );
+            }
+            if after_set_opts[i] == Some(ast::SetOprType::Except) {
+                let left_plan = self.build_union(ctx, &union_plans, &tmp_after_set_opts)?;
+                let left_plan = self.build_semi_join_for_set_operator(
+                    ctx,
+                    left_plan,
+                    right_plan,
+                    JoinType::AntiSemiJoin,
+                )?;
+                union_plans = vec![left_plan];
+                tmp_after_set_opts = vec![None];
+            } else if after_set_opts[i] == Some(ast::SetOprType::ExceptAll) {
+                return Err(Error::plain("TiDB do not support except all"));
+            } else {
+                union_plans.push(right_plan);
+                tmp_after_set_opts.push(after_set_opts[i]);
+            }
+        }
+        self.build_union(ctx, &union_plans, &tmp_after_set_opts)
+    }
+
+    // go: PlanBuilder.buildUnion L1 [M-PLAN, M-CTX]
+    fn build_union(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        selects: &[PlanId],
+        after_set_opts: &[Option<ast::SetOprType>],
+    ) -> Result<PlanId, Error> {
+        if selects.len() == 1 {
+            return Ok(selects[0]);
+        }
+        let (distinct_select_plans, mut all_select_plans) =
+            self.divide_union_select_plans(ctx, selects, after_set_opts)?;
+        let mut union_distinct_plan = self.build_union_all(ctx, &distinct_select_plans)?;
+        if let Some(ud) = union_distinct_plan {
+            let ud_len = schema_of(&ctx.arena, ud).len();
+            let ud = self.build_distinct(ctx, ud, ud_len)?;
+            union_distinct_plan = Some(ud);
+            if !all_select_plans.is_empty() {
+                // Can't change the statements order in order to get the correct column info.
+                all_select_plans.insert(0, ud);
+            }
+        }
+        let union_all_plan = self.build_union_all(ctx, &all_select_plans)?;
+        Ok(union_all_plan
+            .or(union_distinct_plan)
+            .expect("selects.len() > 1 guarantees a union plan"))
+    }
+
+    /// divideUnionSelectPlans divides result plans into "union-distinct" and "union-all" parts.
+    /// "Mixed UNION types are treated such that a DISTINCT union overrides any ALL union to its left."
+    // go: PlanBuilder.divideUnionSelectPlans L1
+    fn divide_union_select_plans(
+        &self,
+        ctx: &PlanCtx<'_>,
+        selects: &[PlanId],
+        set_opr_types: &[Option<ast::SetOprType>],
+    ) -> Result<(Vec<PlanId>, Vec<PlanId>), Error> {
+        let mut first_union_all_idx = 0usize;
+        let column_nums = schema_of(&ctx.arena, selects[0]).len();
+        for i in (1..selects.len()).rev() {
+            if first_union_all_idx == 0 && set_opr_types[i] != Some(ast::SetOprType::UnionAll) {
+                first_union_all_idx = i + 1;
+            }
+            if schema_of(&ctx.arena, selects[i]).len() != column_nums {
+                return Err(
+                    tidb_base::dbterror::plannererrors::ErrWrongNumberOfColumnsInSelect
+                        .gen_with_stack_by_args(go_args![]),
+                );
+            }
+        }
+        Ok((
+            selects[..first_union_all_idx].to_vec(),
+            selects[first_union_all_idx..].to_vec(),
+        ))
+    }
+
+    // go: PlanBuilder.buildUnionAll L1 [M-PLAN, M-CTX]
+    fn build_union_all(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        sub_plans: &[PlanId],
+    ) -> Result<Option<PlanId>, Error> {
+        if sub_plans.is_empty() {
+            return Ok(None);
+        }
+        let mut u = crate::logicalop::LogicalUnionAll::init(ctx, self.get_select_offset());
+        u.set_children(sub_plans.to_vec());
+        let u_id = ctx.arena.alloc(Box::new(u));
+        self.build_projection4_union(ctx, u_id)?;
+        Ok(Some(u_id))
+    }
+
     // go: PlanBuilder.buildSort L1 [M-CTX]
     pub fn build_sort(
         &mut self,
@@ -1998,8 +2461,11 @@ impl<'ast> PlanBuilder<'ast> {
         old_len: usize,
         has_distinct: bool,
     ) -> Result<PlanId, Error> {
-        // A LogicalUnionAll (set operations, D09.5) is not built yet.
-        self.cur_clause = ClauseCode::OrderByClause;
+        self.cur_clause = if ctx.arena.get(p).kind() == LogicalKind::UnionAll {
+            ClauseCode::GlobalOrderByClause
+        } else {
+            ClauseCode::OrderByClause
+        };
         let mut sort = LogicalSort::init(Vec::new(), ctx, self.get_select_offset());
         let mut exprs: Vec<ByItems> = Vec::with_capacity(by_items.len());
         for (i, item) in by_items.iter().enumerate() {
@@ -5853,7 +6319,8 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             | LogicalKind::MaxOneRow
             | LogicalKind::TableDual
             | LogicalKind::MemTable
-            | LogicalKind::Show => {}
+            | LogicalKind::Show
+            | LogicalKind::UnionAll => {}
         }
     }
 }
@@ -8463,6 +8930,49 @@ fn is_immediate_lateral_table_source(node: &ast::ResultSetNode) -> bool {
         }
         _ => false,
     }
+}
+
+// go: unionJoinFieldType L1
+fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
+    // We ignore the pure NULL type.
+    if a.get_type() == tidb_base::mysql::TypeNull {
+        return b.clone();
+    } else if b.get_type() == tidb_base::mysql::TypeNull {
+        return a.clone();
+    }
+    let mut result_tp = tidb_types::field_type::agg_field_type(&[a, b]);
+    // This logic will be intelligible when it is associated with the buildProjection4Union logic.
+    if result_tp.get_type() == tidb_base::mysql::TypeNewDecimal {
+        // The decimal result type will be unsigned only when all the decimals to be united are unsigned.
+        result_tp.and_flag(b.get_flag() & tidb_base::mysql::UnsignedFlag);
+    } else {
+        // Non-decimal results will be unsigned when a,b both unsigned.
+        result_tp.add_flag(
+            (a.get_flag() & tidb_base::mysql::UnsignedFlag)
+                & (b.get_flag() & tidb_base::mysql::UnsignedFlag),
+        );
+    }
+    result_tp.set_decimal_under_limit(a.get_decimal().max(b.get_decimal()));
+    // `flen - decimal` is the fraction before '.'
+    if a.get_flen() == -1 || b.get_flen() == -1 {
+        result_tp.set_flen_under_limit(-1);
+    } else {
+        result_tp.set_flen_under_limit(
+            (a.get_flen() - a.get_decimal()).max(b.get_flen() - b.get_decimal())
+                + result_tp.get_decimal(),
+        );
+    }
+    tidb_types::field_type::try_to_fix_flen_of_datetime(&mut result_tp);
+    if result_tp.eval_type() != tidb_parser::types::ETInt
+        && (a.eval_type() == tidb_parser::types::ETInt
+            || b.eval_type() == tidb_parser::types::ETInt)
+        && result_tp.get_flen() < tidb_base::mysql::MaxIntWidth
+        && result_tp.get_flen() != tidb_types::field_type::UnspecifiedLength
+    {
+        result_tp.set_flen(tidb_base::mysql::MaxIntWidth);
+    }
+    tidb_expression::builtin_string::set_bin_flag_or_bin_str(b, &mut result_tp);
+    result_tp
 }
 
 /// findColFromNaturalUsingJoin is used to recursively find the column from the

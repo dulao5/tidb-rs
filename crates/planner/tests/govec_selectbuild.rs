@@ -81,8 +81,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
-    // WITH and set operations.
-    ("D09.5", 4),
+    // WITH clauses (CTE).
+    ("D09.5", 2),
 ];
 
 fn vectors() -> String {
@@ -484,6 +484,23 @@ fn dump(ctx: &PlanCtx<'_>, p: PlanId) -> Value {
     Value::Object(o)
 }
 
+fn sb_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<String> {
+    let node = ctx.arena.get(p);
+    match node.kind() {
+        LogicalKind::DataSource
+        | LogicalKind::Selection
+        | LogicalKind::Projection
+        | LogicalKind::Limit
+        | LogicalKind::Sort
+        | LogicalKind::TableDual
+        | LogicalKind::Aggregation
+        | LogicalKind::Window
+        | LogicalKind::Join => {}
+        _ => return Some(node.tp().to_owned()),
+    }
+    node.children().iter().find_map(|&c| sb_supported(ctx, c))
+}
+
 fn err_out(e: &Error) -> Value {
     json!({"err": gs(&e.error()), "code": e.code()})
 }
@@ -583,6 +600,9 @@ fn run(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
             Outcome::Value(err_out(&e))
         }
         Ok(Ok(p)) => {
+            if let Some(tp) = sb_supported(&ctx, p) {
+                return Outcome::Value(json!({"unsupported": tp}));
+            }
             let plan = dump(&ctx, p);
             let plan_id = ctx.vars.state.plan_id.0.load(Ordering::SeqCst);
             let col_id = ctx.vars.state.plan_column_id.0.load(Ordering::SeqCst);
@@ -1974,7 +1994,7 @@ fn govec_selectbuild() {
                             .collect()
                     })
                     .unwrap_or_default();
-                if out.get("unsupported").is_some() {
+                if out.get("unsupported").is_some() && &got != out {
                     diffs.push(format!(
                         "{sql} {}: Go builds {}, tidb-rs gives {got}",
                         args[2], out["unsupported"]
