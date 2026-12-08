@@ -85,9 +85,9 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries; 30 of them are the index join records of the semi / anti semi joins
-    // (EXISTS, IN, NOT EXISTS, NOT IN subqueries: 6 queries x 5 options).
-    ("D09.6", 32),
+    // Subqueries: the remaining 25 are correlated EXISTS/IN/NOT EXISTS/NOT IN index join
+    // records waiting for DecorrelateSolver (D09.6 PR 3; 7 uncorrelated IN records now pass).
+    ("D09.6", 25),
     // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
     // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
     ("D10.3", 54),

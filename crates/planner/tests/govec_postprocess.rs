@@ -93,13 +93,13 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
-    // The index join queries with an EXISTS / IN / NOT EXISTS / NOT IN subquery (subqueries,
-    // 6 queries): 2 options each, 4 missing records per query.
-    ("missing D09.6", 24),
+    // The index join queries with correlated EXISTS / IN / NOT EXISTS / NOT IN subqueries
+    // (5 remaining queries waiting for DecorrelateSolver, D09.6 PR 3; uncorrelated IN passes).
+    ("missing D09.6", 20),
     ("plan D08.6", 2),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
-    ("plan D09.6", 12),
+    ("plan D09.6", 10),
     // The index join queries with an OR of constants on the next index column (7 queries, the
     // seek-cost records added for the index join executors): they stop at the D10.7 boundary,
     // as in govec_findbest.

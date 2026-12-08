@@ -20,10 +20,13 @@ use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::{ErrInternal, ErrKeyDoesNotExist};
 use tidb_base::{Arg, errors, go_args, kv, mysql};
 use tidb_execdetails::execdetails::RuntimeStatsColl;
+use tidb_expression::Schema;
+use tidb_expression::column::CorrelatedColumn;
 use tidb_model::{StatePublic, TableInfo};
 use tidb_parser::ast::{
-    ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope, IndexHintType, KillStmt,
-    Op, SelectLockInfo, SelectLockType, SelectStmt, SetSessionStatesStmt, Stmt,
+    AggregateFuncExpr, ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope,
+    IndexHintType, KillStmt, Op, SelectLockInfo, SelectLockType, SelectStmt, SetSessionStatesStmt,
+    Stmt,
 };
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
@@ -185,6 +188,18 @@ impl HandleColHelper {
     }
 }
 
+/// subQueryCtx tracks which kind of subquery the builder is currently building
+/// (Go: `subQueryCtx` constants in `planbuilder.go`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubQueryCtx {
+    #[default]
+    NotHandlingSubquery,
+    HandlingExistsSubquery,
+    HandlingCompareSubquery,
+    HandlingInSubquery,
+    HandlingScalarSubquery,
+}
+
 /// PlanBuilder builds Plan from an ast.Node.
 /// It just builds the ast node straightforwardly.
 ///
@@ -279,6 +294,17 @@ pub struct PlanBuilder<'ast> {
     /// physical lowercase table name so `precollect_col_names` enforces full-table `SELECT`
     /// without polluting `FieldName.orig_tbl_name` (which stays `""` on the MySQL wire, matching Go).
     pub rowid_orig_tbl: BTreeMap<i64, String>,
+    /// outerSchemas / outerNames: enclosing query blocks' schemas and field names visible to
+    /// correlated column references inside a subquery or LATERAL derived table.
+    pub outer_schemas: Vec<Schema>,
+    pub outer_names: Vec<NameSlice>,
+    /// Number of outer schema/name entries pushed specifically for LATERAL sibling visibility.
+    pub lateral_outer_count: usize,
+    /// subQueryCtx: kind of subquery currently being built (for subquery hint validation).
+    pub sub_query_ctx: SubQueryCtx,
+    /// correlatedAggMapper maps correlated aggregate expressions inside subqueries to the
+    /// corresponding `CorrelatedColumn` computed by an outer query block.
+    pub correlated_agg_mapper: HashMap<ByAddr<'ast, AggregateFuncExpr>, Arc<CorrelatedColumn>>,
 }
 
 /// PlanBuilderOpt is used to adjust the plan builder.

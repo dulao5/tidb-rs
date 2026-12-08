@@ -30,7 +30,8 @@ use tidb_parser::ast::Stmt;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
-use tidb_planner::core::expression_rewriter::rewrite_ast_expr_with_plan_ctx;
+use tidb_planner::PlanCtx;
+use tidb_planner::core::expression_rewriter::rewrite_ast_expr_with_full_plan_ctx;
 use tidb_sessionctx::errctx::{self, Level, LevelMap};
 use tidb_sessionctx::exprctx::BuildContextRef;
 use tidb_sessionctx::exprstatic as es;
@@ -54,10 +55,10 @@ use tidb_types::datum::{self as dm, Datum};
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.6", 138),
     ("D08.7", 14),
-    ("D08.9", 126),
+    ("D08.9", 130),
     ("D09.15", 4),
     ("D09.4", 2),
-    ("D09.6", 12),
+    ("D09.6", 4),
 ];
 
 struct Acc;
@@ -410,16 +411,16 @@ fn run(rec: &Value) -> Outcome {
     let names: Vec<Arc<_>> = names.into_iter().map(Arc::new).collect();
     let mut vars = SessionVars::new(Box::new(Acc));
     vars.stmt_ctx().set_warn_handler(Arc::clone(&wh) as _);
+    // Align PlanColumnID with Go's TableInfo2SchemaAndNames, which allocates column UniqueIDs
+    // on the same SessionVars before calling rewriteAstExprWithPlanCtx.
+    for _ in 0..schema.len() {
+        vars.alloc_plan_column_id();
+    }
+
+    let mut pctx = PlanCtx::new(&mut vars, Arc::clone(&ctx) as _);
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rewrite_ast_expr_with_plan_ctx(
-            &*ctx_ref,
-            Some(&mut vars),
-            field,
-            Some(&schema),
-            &names,
-            false,
-        )
+        rewrite_ast_expr_with_full_plan_ctx(&mut pctx, field, Some(&schema), &names, false)
     }));
     match res {
         Err(_) => Outcome::Value(json!({"panic": true})),

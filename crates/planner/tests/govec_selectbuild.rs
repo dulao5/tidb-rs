@@ -83,8 +83,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries (2 of them in the ON condition of a join).
-    ("D09.6", 4),
 ];
 
 fn vectors() -> String {
@@ -1630,8 +1628,9 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// entry per base table of the join, and the 57 statements with `IN` that build since the IN
 /// function class (D08.9) is ported, and the 2 window statements with a RANGE INTERVAL bound
 /// that build since DATE_ADD / DATE_SUB (the time functions, D08.7) are ported, and the 2
-/// comment-style optimizer hint statements that build since planner hint wiring (D13.3).
-const EXPECTED_R29_NORMALIZED: usize = 2551;
+/// and the 2 comment-style optimizer hint statements that build since planner hint wiring
+/// (D13.3), and the 2 IN-subquery statements that build since subquery rewriting (D09.6 PR 2a).
+const EXPECTED_R29_NORMALIZED: usize = 2553;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {
