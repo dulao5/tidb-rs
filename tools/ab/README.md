@@ -352,6 +352,11 @@ Only `new_stack` statements the comparator judged equal count as new-stack cover
   `target/sysbench/`. p95 comes from `scripts/oltp_read_only_lat.lua` (the stock workload plus
   a per-event latency histogram) because Homebrew's sysbench 1.0.20 on Apple Silicon prints all
   percentiles as 0.
+  Every performance experiment report records, for A and for B, the TiDB server CPU time and the
+  TiKV CPU time of the run next to its wall-time numbers (QPS, latency): pass `-A` / `-B` and `-K`
+  (status endpoints; `process_cpu_seconds_total` deltas) to `scripts/sysbench-run.sh`, or measure
+  them the same way for another load. tidb-rs is expected to save CPU, so wall time alone does not
+  show the result (owner decision 2026-12-08).
 
 Homebrew's sysbench links MariaDB Connector/C, which wants TLS; both Go TiDB (auto-tls, set by
 playground.sh) and tidb-server (auto-tls by default) provide it. Do not pass `--mysql-ssl=on`.
