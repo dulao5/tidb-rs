@@ -325,7 +325,8 @@ fn fb_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<&'static str> {
         | tidb_planner::LogicalKind::TopN
         | tidb_planner::LogicalKind::Window
         | tidb_planner::LogicalKind::Aggregation
-        | tidb_planner::LogicalKind::Join => {}
+        | tidb_planner::LogicalKind::Join
+        | tidb_planner::LogicalKind::Show => {}
         _ => return Some(node.tp()),
     }
     for &c in node.children() {

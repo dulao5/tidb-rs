@@ -793,7 +793,8 @@ fn fb_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<&'static str> {
         | LogicalKind::TopN
         | LogicalKind::Window
         | LogicalKind::Aggregation
-        | LogicalKind::Join => {}
+        | LogicalKind::Join
+        | LogicalKind::Show => {}
         _ => return Some(node.tp()),
     }
     for &c in node.children() {
