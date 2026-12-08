@@ -16,6 +16,9 @@ use tidb_runtime::slice::CpuRecorder;
 use tidb_runtime::{CheckpointHook, StoreWindows};
 use tidb_sessionctx::stmtctx::StatementContext;
 
+/// Shared per-statement list of `(unique_id, flen)` updates published by `ShowExec::next`.
+pub type ShowWidenedFlens = Arc<std::sync::Mutex<Vec<(i64, isize)>>>;
+
 /// What an executor (and any worker task it spawns) may use while the statement runs (N3
 /// §3.1, N2): cheap to clone, `Send + Sync`, no `SessionVars`.
 #[derive(Clone)]
@@ -41,6 +44,10 @@ pub struct ExecCtx {
     /// Per-execution correlated column values written by Apply and read by inner operators
     /// and DistSQL request builders (N4 §3.4). Empty (`None`-backed, zero allocation) outside Apply.
     pub eval_state: EvalState,
+    /// Per-statement dynamic `VARCHAR` `(unique_id, flen)` updates recorded by `ShowExec::next`
+    /// so `RecordSet::fields` observes widened column lengths even when `ShowExec` runs inside
+    /// a multi-child join/apply task (`None` on non-`SHOW` statements: zero allocation).
+    pub show_widened_flens: Option<ShowWidenedFlens>,
 }
 
 impl ExecCtx {
@@ -58,6 +65,7 @@ impl ExecCtx {
             store_windows: None,
             kv_exec_details: None,
             eval_state: EvalState::new(),
+            show_widened_flens: None,
         }
     }
 
@@ -77,6 +85,48 @@ impl ExecCtx {
             store_windows: None,
             kv_exec_details: None,
             eval_state: EvalState::new(),
+            show_widened_flens: None,
+        }
+    }
+
+    /// Enables dynamic `ShowExec` `VARCHAR` `Flen` propagation across worker tasks for this statement.
+    // glue: N13 dynamic ShowExec VARCHAR flen propagation across join/apply worker tasks
+    pub fn enable_show_widened_flens(&mut self) {
+        self.show_widened_flens = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+    }
+
+    /// Records a widened `VARCHAR` `(unique_id, max_flen)` from `ShowExec::next`.
+    // glue: N13 dynamic ShowExec VARCHAR flen publisher
+    pub fn record_show_widened_flen(&self, unique_id: i64, flen: isize) {
+        if let Some(slot) = &self.show_widened_flens
+            && let Ok(mut guard) = slot.lock()
+        {
+            guard.push((unique_id, flen));
+        }
+    }
+
+    /// Applies any widened `ShowExec` `VARCHAR` `Flen` entries onto `schema` by `unique_id`.
+    // glue: N13 dynamic ShowExec VARCHAR flen consumer for RecordSet::fields
+    pub fn apply_show_widened_flens(&self, schema: &mut tidb_expression::Schema) {
+        let Some(slot) = &self.show_widened_flens else {
+            return;
+        };
+        let Ok(guard) = slot.lock() else {
+            return;
+        };
+        if guard.is_empty() {
+            return;
+        }
+        for col in &mut schema.columns {
+            if !tidb_types::etc::is_type_varchar(col.ret_type.get_type()) {
+                continue;
+            }
+            for &(uid, flen) in guard.iter() {
+                if uid == col.unique_id && flen > col.ret_type.get_flen() {
+                    let c = Arc::make_mut(col);
+                    Arc::make_mut(&mut c.ret_type).set_flen(flen);
+                }
+            }
         }
     }
 

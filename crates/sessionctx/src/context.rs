@@ -47,12 +47,12 @@ pub enum CompiledBindingError {
     UnsupportedAst(String),
 }
 
-/// One enabled global SQL binding loaded from `mysql.bind_info` (`D13.2`).
+/// One global SQL binding loaded from `mysql.bind_info` (`D13.2`).
 ///
 /// Metadata is decoded in `tidb-domain`; the planner compiles `bind_sql` into a `HintsSet`
 /// lazily via [`Self::compiled_hints`] (`OnceLock`) to respect the
 /// `tidb-sessionctx < tidb-domain < tidb-planner` crate layering.
-// glue: N0 SQL binding entry shared between tidb-domain cache and tidb-planner matcher
+// glue: N0 SQL binding entry shared between tidb-domain cache, tidb-planner matcher, and ShowExec
 #[derive(Debug)]
 pub struct SqlBindingEntry {
     pub original_sql: String,
@@ -61,10 +61,17 @@ pub struct SqlBindingEntry {
     pub default_db: String,
     /// Normalized status (`"using"` -> `"enabled"`).
     pub status: String,
+    pub create_time: tidb_types::time::Time,
+    pub update_time: tidb_types::time::Time,
     pub charset: String,
     pub collation: String,
     pub source: String,
+    /// Effective normalized digest (`mysql.bind_info.sql_digest`, or
+    /// `DigestNormalized(original_sql)` when empty in storage).
     pub sql_digest: String,
+    /// Verbatim `mysql.bind_info.sql_digest` column string (Go `global_handle.go:570`,
+    /// surfaced by `SHOW GLOBAL BINDINGS`).
+    pub raw_sql_digest: String,
     pub plan_digest: String,
     /// Fuzzy digest (`RestoreWithoutDB` + `NormalizeDigestForBinding`) when `bind_sql` parsed.
     pub fuzzy_digest: String,

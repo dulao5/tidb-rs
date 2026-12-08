@@ -999,6 +999,120 @@ impl PhysicalTable for infoschemaTable {
     }
 }
 
+/// Sorted lowercase list of all 93 `INFORMATION_SCHEMA` memory/cluster tables defined in
+/// Go TiDB v8.5.8 (`pkg/infoschema/tables.go:tableNameToColumns` + `cluster.go:init`).
+pub const ALL_GO_INFORMATION_SCHEMA_TABLES: &[&str] = &[
+    "analyze_status",
+    "attributes",
+    "character_sets",
+    "check_constraints",
+    "client_errors_summary_by_host",
+    "client_errors_summary_by_user",
+    "client_errors_summary_global",
+    "cluster_config",
+    "cluster_deadlocks",
+    "cluster_hardware",
+    "cluster_info",
+    "cluster_load",
+    "cluster_log",
+    "cluster_memory_usage",
+    "cluster_memory_usage_ops_history",
+    "cluster_processlist",
+    "cluster_slow_query",
+    "cluster_statements_summary",
+    "cluster_statements_summary_evicted",
+    "cluster_statements_summary_history",
+    "cluster_systeminfo",
+    "cluster_tidb_index_usage",
+    "cluster_tidb_trx",
+    "cluster_trx_summary",
+    "collation_character_set_applicability",
+    "collations",
+    "column_privileges",
+    "column_statistics",
+    "columns",
+    "data_lock_waits",
+    "ddl_jobs",
+    "deadlocks",
+    "engines",
+    "events",
+    "files",
+    "global_status",
+    "global_variables",
+    "inspection_result",
+    "inspection_rules",
+    "inspection_summary",
+    "key_column_usage",
+    "keywords",
+    "memory_usage",
+    "memory_usage_ops_history",
+    "metrics_summary",
+    "metrics_summary_by_label",
+    "metrics_tables",
+    "optimizer_trace",
+    "parameters",
+    "partitions",
+    "placement_policies",
+    "plugins",
+    "processlist",
+    "profiling",
+    "referential_constraints",
+    "resource_groups",
+    "routines",
+    "runaway_watches",
+    "schema_privileges",
+    "schemata",
+    "sequences",
+    "session_status",
+    "session_variables",
+    "slow_query",
+    "statements_summary",
+    "statements_summary_evicted",
+    "statements_summary_history",
+    "statistics",
+    "table_constraints",
+    "table_privileges",
+    "table_storage_stats",
+    "tables",
+    "tablespaces",
+    "tidb_check_constraints",
+    "tidb_hot_regions",
+    "tidb_hot_regions_history",
+    "tidb_index_usage",
+    "tidb_indexes",
+    "tidb_servers_info",
+    "tidb_trx",
+    "tiflash_indexes",
+    "tiflash_replica",
+    "tiflash_segments",
+    "tiflash_tables",
+    "tikv_region_peers",
+    "tikv_region_status",
+    "tikv_store_status",
+    "triggers",
+    "trx_summary",
+    "user_attributes",
+    "user_privileges",
+    "variables_info",
+    "views",
+];
+
+/// Returns `true` when `name` is one of Go TiDB v8.5.8's 93 `INFORMATION_SCHEMA` tables that
+/// is not yet registered in [`TABLE_NAME_TO_COLUMNS`] (`D06.6`, `#933`).
+///
+/// Ported tables (such as `statements_summary` and `cluster_info`) and genuinely nonexistent
+/// table names (which must still return MySQL `1146`) both return `false`.
+// glue: D06.6 router precheck helper for unported INFORMATION_SCHEMA tables (#933)
+pub fn is_unported_information_schema_table(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ALL_GO_INFORMATION_SCHEMA_TABLES
+        .binary_search(&lower.as_str())
+        .is_ok()
+        && !TABLE_NAME_TO_COLUMNS
+            .iter()
+            .any(|(ported, _)| ported.eq_ignore_ascii_case(&lower))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,5 +1202,42 @@ mod tests {
                 .map(|t| t.is_none())
                 .unwrap_or(true)
         );
+    }
+
+    #[test]
+    fn unported_information_schema_table_predicate_matches_go_catalog() {
+        assert_eq!(ALL_GO_INFORMATION_SCHEMA_TABLES.len(), 93);
+        for pair in ALL_GO_INFORMATION_SCHEMA_TABLES.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "ALL_GO_INFORMATION_SCHEMA_TABLES must be strictly sorted: {:?}",
+                pair
+            );
+        }
+        for (ported, _) in TABLE_NAME_TO_COLUMNS.iter() {
+            let lower = ported.to_ascii_lowercase();
+            assert!(
+                ALL_GO_INFORMATION_SCHEMA_TABLES
+                    .binary_search(&lower.as_str())
+                    .is_ok(),
+                "ported table {ported} must appear in ALL_GO_INFORMATION_SCHEMA_TABLES"
+            );
+            assert!(
+                !is_unported_information_schema_table(ported),
+                "ported table {ported} must not be classified as unported"
+            );
+        }
+        let unported_count = ALL_GO_INFORMATION_SCHEMA_TABLES
+            .iter()
+            .filter(|name| is_unported_information_schema_table(name))
+            .count();
+        assert_eq!(
+            unported_count,
+            ALL_GO_INFORMATION_SCHEMA_TABLES.len() - TABLE_NAME_TO_COLUMNS.len()
+        );
+        assert!(is_unported_information_schema_table("COLUMNS"));
+        assert!(is_unported_information_schema_table("tables"));
+        assert!(is_unported_information_schema_table("key_column_usage"));
+        assert!(!is_unported_information_schema_table("no_such_table"));
     }
 }

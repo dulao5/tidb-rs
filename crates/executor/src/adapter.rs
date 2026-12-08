@@ -90,13 +90,22 @@ pub struct RecordSet {
 }
 
 impl RecordSet {
+    // glue: N13 live schema resolution (merges Executor::runtime_schema with ExecCtx show_widened_flens across task-moved join/apply children)
+    fn live_schema(&self) -> Schema {
+        let mut schema = self
+            .executor
+            .as_deref()
+            .map_or_else(|| self.schema.clone(), |e| e.runtime_schema());
+        if let Some(ctx) = &self.exec_ctx {
+            ctx.apply_show_widened_flens(&mut schema);
+        }
+        schema
+    }
+
     // go: recordSet.Fields L2 (the statement and the session are passed in)
     pub fn fields(&mut self, stmt: &ExecStmt, sctx: &dyn SessionContext) -> &[ResultField] {
         if self.fields.is_empty() {
-            let schema = self
-                .executor
-                .as_deref()
-                .map_or_else(|| self.schema.clone(), |e| e.runtime_schema());
+            let schema = self.live_schema();
             self.fields = col_names2_result_fields(
                 &schema,
                 &stmt.output_names,
@@ -170,10 +179,11 @@ impl RecordSet {
         let mut result = Ok(());
         if !self.finished {
             self.finished = true;
+            let live = self.live_schema();
             if let Some(e) = self.executor.as_deref_mut() {
-                self.schema = e.runtime_schema();
                 result = exec::close(e).await;
             }
+            self.schema = live;
             // resetCTEStorageMap: the CTE storages are created by the CTE executors only,
             // which are not ported: there is nothing to reset.
             // log-skip: recordSet.Finish:205 CTE storage map is unported (CTE executors not ported)
@@ -453,6 +463,9 @@ impl ExecStmt {
             .kv_exec_details
             .clone()
             .or_else(|| sctx.kv_exec_details_handle());
+        if matches!(self.stmt_node.as_deref(), Some(ast::Stmt::Show(_))) {
+            ctx.enable_show_widened_flens();
+        }
         ctx
     }
 

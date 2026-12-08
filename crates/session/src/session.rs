@@ -2303,6 +2303,19 @@ impl SessionContext for SessionCore {
             None => true,
         }
     }
+    // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind
+    fn get_all_global_bindings(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => d.reload_and_list_global_bindings().await,
+                None => Ok(Vec::new()),
+            }
+        }
+        .boxed()
+    }
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated

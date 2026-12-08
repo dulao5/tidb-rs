@@ -159,6 +159,8 @@ struct MockSession {
     killer: Arc<SqlKiller>,
     expr_ctx: ExprContextRef,
     domain_is: Option<InfoSchemaRef>,
+    privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
+    global_bindings: Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>,
 }
 
 impl SessionContext for MockSession {
@@ -229,7 +231,7 @@ impl SessionContext for MockSession {
             advise_txn_warmup: None,
             domain_info_schema: None,
             instance_plan_cache: None,
-            privilege_manager: None,
+            privilege_manager: self.privilege_manager.clone(),
             session_manager: None,
             domain_accessor: None,
             stats_handle: None,
@@ -240,6 +242,12 @@ impl SessionContext for MockSession {
         &mut self,
     ) -> BoxFuture<'_, Result<Arc<dyn Snapshot>, Error>> {
         Box::pin(async { Err(Error::plain("govec_show: Snapshot unused")) })
+    }
+    fn get_all_global_bindings(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error>> {
+        let out = self.global_bindings.clone();
+        Box::pin(async move { Ok(out) })
     }
 }
 
@@ -284,6 +292,8 @@ fn new_session_with_tz(
         killer: SqlKiller::new(),
         expr_ctx,
         domain_is: None,
+        privilege_manager: None,
+        global_bindings: Vec::new(),
     }
 }
 
@@ -1952,6 +1962,520 @@ fn replay_metrics_def(args: &[Value]) -> Value {
     }
 }
 
+struct MockBindPrivMgr {
+    allowed: std::collections::HashSet<(String, String)>,
+}
+
+impl tidb_privilege::PrivilegeManager for MockBindPrivMgr {
+    fn request_verification(
+        &self,
+        _active_roles: &[tidb_parser::auth::RoleIdentity],
+        db: &str,
+        table: &str,
+        _column: &str,
+        priv_: mysql::PrivilegeType,
+    ) -> bool {
+        priv_ == mysql::SelectPriv
+            && self
+                .allowed
+                .contains(&(db.to_ascii_lowercase(), table.to_ascii_lowercase()))
+    }
+
+    fn request_verification_with_user(
+        &self,
+        db: &str,
+        table: &str,
+        column: &str,
+        priv_: mysql::PrivilegeType,
+        _user: Option<&UserIdentity>,
+    ) -> bool {
+        self.request_verification(&[], db, table, column, priv_)
+    }
+
+    fn request_dynamic_verification(
+        &self,
+        _active_roles: &[tidb_parser::auth::RoleIdentity],
+        _priv_name: &str,
+        _grantable: bool,
+    ) -> bool {
+        false
+    }
+
+    fn request_dynamic_verification_with_user(
+        &self,
+        _priv_name: &str,
+        _grantable: bool,
+        _user: Option<&UserIdentity>,
+    ) -> bool {
+        false
+    }
+
+    fn db_is_visible(&self, _active_roles: &[tidb_parser::auth::RoleIdentity], db: &str) -> bool {
+        let lower = db.to_ascii_lowercase();
+        self.allowed.iter().any(|(d, _)| d == &lower)
+    }
+}
+
+fn must_bind_time(s: &str) -> tidb_types::time::Time {
+    let (t, err) = tidb_types::time::parse_time(
+        &tidb_types::context::DefaultStmtNoWarningContext,
+        s.as_bytes(),
+        mysql::TypeTimestamp,
+        3,
+    );
+    assert!(err.is_ok(), "parse_time({s}): {err:?}");
+    t
+}
+
+async fn show_bindings_mock_is() -> Arc<InfoSchemaV2> {
+    let mk_simple_tbl = |id: i64, name: &str| {
+        let mut ft_id = new_field_type(mysql::TypeLong);
+        ft_id.set_flen(11);
+        let mut ft_v = new_field_type(mysql::TypeVarchar);
+        ft_v.set_flen(32);
+        ft_v.set_charset("utf8mb4");
+        ft_v.set_collate("utf8mb4_bin");
+        Arc::new(TableInfo {
+            id,
+            name: CIStr::new(name),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            version: TableInfoVersion5,
+            columns: Some(vec![
+                Arc::new(ColumnInfo {
+                    id: 1,
+                    name: CIStr::new("id"),
+                    offset: 0,
+                    state: StatePublic,
+                    field_type: ft_id,
+                    ..Default::default()
+                }),
+                Arc::new(ColumnInfo {
+                    id: 2,
+                    name: CIStr::new("v"),
+                    offset: 1,
+                    state: StatePublic,
+                    field_type: ft_v,
+                    ..Default::default()
+                }),
+            ]),
+            ..Default::default()
+        })
+    };
+
+    let mut db_test = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_test.deprecated.tables = Some(vec![
+        mk_simple_tbl(601, "t_pub"),
+        mk_simple_tbl(602, "t_secret"),
+        mk_simple_tbl(603, "t_join"),
+    ]);
+
+    let mut db_other = DBInfo {
+        id: 2,
+        name: CIStr::new("other_db"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_other.deprecated.tables = Some(vec![mk_simple_tbl(604, "t_shared")]);
+
+    let mut db_secret = DBInfo {
+        id: 3,
+        name: CIStr::new("secret_db"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_secret.deprecated.tables = Some(vec![mk_simple_tbl(605, "t_priv")]);
+
+    let data = new_data();
+    let mut b = new_builder(None, None, data);
+    b.init_with_db_infos(vec![db_test, db_other, db_secret], vec![], vec![], 1)
+        .await
+        .expect("init_with_db_infos");
+    Arc::new(b.build(1).await)
+}
+
+fn show_global_bindings_fixture(
+    priv_mode: &str,
+) -> Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use tidb_sessionctx::context::SqlBindingEntry;
+
+    if priv_mode == "empty" {
+        return Vec::new();
+    }
+    let mk = |orig: &str,
+              bind: &str,
+              db: &str,
+              status: &str,
+              ct: &str,
+              ut: &str,
+              cs: &str,
+              coll: &str,
+              src: &str,
+              sql_dig: &str,
+              plan_dig: &str| {
+        Arc::new(SqlBindingEntry {
+            original_sql: orig.to_owned(),
+            bind_sql: bind.to_owned(),
+            default_db: db.to_owned(),
+            status: status.to_owned(),
+            create_time: must_bind_time(ct),
+            update_time: must_bind_time(ut),
+            charset: cs.to_owned(),
+            collation: coll.to_owned(),
+            source: src.to_owned(),
+            sql_digest: sql_dig.to_owned(),
+            raw_sql_digest: sql_dig.to_owned(),
+            plan_digest: plan_dig.to_owned(),
+            fuzzy_digest: String::new(),
+            table_names: Vec::new(),
+            is_universal: false,
+            unported_ast: false,
+            invalid: AtomicBool::new(false),
+            compiled_hints: OnceLock::new(),
+        })
+    };
+    if priv_mode == "bad_sql" {
+        return vec![mk(
+            "select * from `test` . `t_pub`",
+            "SELECT FROM WHERE {{{",
+            "test",
+            "enabled",
+            "2026-03-04 05:00:01.000",
+            "2026-03-04 05:10:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "bad00000",
+            "",
+        )];
+    }
+    if priv_mode == "multi_sql" {
+        return vec![mk(
+            "select * from `test` . `t_pub`",
+            "SELECT 1; SELECT 2",
+            "test",
+            "enabled",
+            "2026-03-04 05:00:01.000",
+            "2026-03-04 05:10:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "multi000",
+            "",
+        )];
+    }
+    vec![
+        mk(
+            "select * from `test` . `t_pub` where `id` = ?",
+            "SELECT /*+ USE_INDEX(`t_pub`) */ * FROM `test`.`t_pub` WHERE `id` = 1",
+            "test",
+            "enabled",
+            "2026-03-04 05:00:01.000",
+            "2026-03-04 05:10:00.250",
+            "utf8mb4",
+            "utf8mb4_general_ci",
+            "manual",
+            "1111aaaa",
+            "plan_1111",
+        ),
+        mk(
+            "select * from `test` . `t_secret`",
+            "SELECT * FROM `t_secret`",
+            "test",
+            "enabled",
+            "2026-03-04 05:03:00.000",
+            "2026-03-04 05:12:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "capture",
+            "3333cccc",
+            "plan_3333",
+        ),
+        mk(
+            "select * from `test` . `t_pub` where `v` = ?",
+            "SELECT * FROM `t_pub` WHERE `v` = 'abc'",
+            "test",
+            "disabled",
+            "2026-03-04 05:02:00.500",
+            "2026-03-04 05:10:00.250",
+            "latin1",
+            "latin1_bin",
+            "manual",
+            "2222bbbb",
+            "",
+        ),
+        mk(
+            "select * from `test` . `t_pub` join `secret_db` . `t_priv` on `t_pub` . `id` = `t_priv` . `id`",
+            "SELECT * FROM `test`.`t_pub` JOIN `secret_db`.`t_priv` ON `t_pub`.`id` = `t_priv`.`id`",
+            "test",
+            "enabled",
+            "2026-03-04 05:05:00.000",
+            "2026-03-04 05:16:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "5555eeee",
+            "",
+        ),
+        mk(
+            "select * from `test` . `t_pub` join `other_db` . `t_shared` on `t_pub` . `id` = `t_shared` . `id`",
+            "SELECT /*+ HASH_JOIN(`t_pub`, `t_shared`) */ * FROM `t_pub` JOIN `other_db`.`t_shared` ON `t_pub`.`id` = `t_shared`.`id`",
+            "test",
+            "enabled",
+            "2026-03-04 05:04:00.000",
+            "2026-03-04 05:15:00.750",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "4444dddd",
+            "plan_4444",
+        ),
+        mk(
+            "select * from `test` . `t_pub` where `id` in ( select `id` from `test` . `t_secret` )",
+            "SELECT * FROM `t_pub` WHERE `id` IN (SELECT `id` FROM `test`.`t_secret`)",
+            "test",
+            "enabled",
+            "2026-03-04 05:06:00.000",
+            "2026-03-04 05:18:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "history",
+            "",
+            "plan_6666",
+        ),
+        mk(
+            "with `cte_1` as ( select `id` from `test` . `t_pub` ) select * from `cte_1`",
+            "WITH `cte_1` AS (SELECT `id` FROM `t_pub`) SELECT * FROM `cte_1`",
+            "test",
+            "enabled",
+            "2026-03-04 05:07:00.000",
+            "2026-03-04 05:20:00.125",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "7777ffff",
+            "",
+        ),
+        mk(
+            "with `cte_1` as ( select `id` from `test` . `t_secret` ) select * from `cte_1`",
+            "WITH `cte_1` AS (SELECT `id` FROM `t_secret`) SELECT * FROM `cte_1`",
+            "test",
+            "enabled",
+            "2026-03-04 05:08:00.000",
+            "2026-03-04 05:21:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "88880000",
+            "",
+        ),
+        mk(
+            "select * from `test` . `t_dropped`",
+            "SELECT * FROM `t_dropped`",
+            "test",
+            "disabled",
+            "2026-03-04 05:09:00.000",
+            "2026-03-04 05:25:00.999",
+            "utf8mb4",
+            "utf8mb4_0900_ai_ci",
+            "manual",
+            "99991111",
+            "",
+        ),
+        mk(
+            "select * from `other_db` . `t_shared` as of timestamp ( select ? from `secret_db` . `t_priv` )",
+            "SELECT * FROM `t_shared` AS OF TIMESTAMP (SELECT '2026-03-04 00:00:00' FROM `secret_db`.`t_priv`)",
+            "other_db",
+            "enabled",
+            "2026-03-04 05:09:30.000",
+            "2026-03-04 05:26:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "aaaa2222",
+            "plan_asof",
+        ),
+        mk(
+            "select `id` from `test` . `t_pub` union select `id` from `other_db` . `t_shared`",
+            "SELECT `id` FROM `t_pub` UNION SELECT `id` FROM `other_db`.`t_shared`",
+            "test",
+            "enabled",
+            "2026-03-04 05:09:45.000",
+            "2026-03-04 05:27:00.000",
+            "utf8mb4",
+            "utf8mb4_bin",
+            "manual",
+            "bbbb3333",
+            "",
+        ),
+    ]
+}
+
+fn replay_exec_bindings(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let current_db = args[1].as_str().unwrap();
+    let priv_mode = args[2].as_str().unwrap();
+    let limit = args[3].as_u64().unwrap();
+    let sel_limit = if limit > 0 { limit } else { u64::MAX };
+
+    let mut sess = new_session_with_tz(current_db, SQLMode(0), sel_limit, Some("UTC"));
+    sess.global_bindings = show_global_bindings_fixture(priv_mode);
+    sess.privilege_manager = match priv_mode {
+        "root" | "empty" | "bad_sql" | "multi_sql" => None,
+        "limited" => {
+            let mut allowed = std::collections::HashSet::new();
+            allowed.insert(("test".to_owned(), "t_pub".to_owned()));
+            allowed.insert(("other_db".to_owned(), "t_shared".to_owned()));
+            Some(Arc::new(MockBindPrivMgr { allowed }))
+        }
+        "none" => Some(Arc::new(MockBindPrivMgr {
+            allowed: std::collections::HashSet::new(),
+        })),
+        other => panic!("unknown priv_mode {other}"),
+    };
+
+    let mut stmt = match parse(sql, &ParseOptions::default()) {
+        Ok(mut out) if !out.stmts.is_empty() => out.stmts.remove(0),
+        Err(e) => panic!("parse error for {sql}: {e:?}"),
+        _ => panic!("empty parse for {sql}"),
+    };
+    try_add_extra_limit(&sess.vars, &mut stmt);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let is = rt.block_on(show_bindings_mock_is());
+    let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let (_, res) = preprocess(
+            &mut sess.vars,
+            &mut node,
+            vec![with_preprocessor_return(PreprocessorReturn {
+                info_schema: Some(is_handle.clone()),
+                ..Default::default()
+            })],
+        );
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+
+    let mut hp = new_qb_hint_handler();
+    if let Err(e) = hp.accept(&stmt, Some(sess.vars.stmt_ctx())) {
+        return err_out(&e);
+    }
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut sess.vars, Some(is_handle), Some(Arc::new(hp)));
+    builder.resolve_ctx = Some(resolve_ctx);
+
+    let expr_ctx = Arc::clone(&sess.expr_ctx);
+    let (names, phys) = {
+        let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
+        let lp = match builder.build(&mut pctx, &stmt) {
+            Ok(lp) => lp,
+            Err(e) => return err_out(&e),
+        };
+        let names = pctx.arena.get(lp).output_names(&pctx.arena).clone();
+        let flag = builder.get_opt_flag()
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let phys = match do_optimize_plan(&mut pctx, flag, lp) {
+            Ok((phys, _)) => phys,
+            Err(e) => return err_out(&e),
+        };
+        (names, phys)
+    };
+
+    rt.block_on(async {
+        let mut eb = new_executor_builder(
+            &sess,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let e = eb.build(&mut sess, Some(&phys)).await;
+        if let Some(err) = eb.err {
+            return err_out(&err);
+        }
+        let mut e = e.expect("ShowExec built");
+        let ectx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        if let Err(err) = exec::open(&ectx, e.as_mut()).await {
+            return err_out(&err);
+        }
+        let fts: Vec<_> = e.ret_field_types().iter().map(|f| (**f).clone()).collect();
+        let mut chk = new_chunk_with_capacity(&fts, 64);
+        let mut rows = Vec::new();
+        loop {
+            if let Err(err) = exec::next(&ectx, e.as_mut(), &mut chk).await {
+                let _ = exec::close(e.as_mut()).await;
+                return err_out(&err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            let rt_schema = e.runtime_schema();
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                let mut vals = Vec::with_capacity(rt_schema.len());
+                for (c, col) in rt_schema.columns.iter().enumerate() {
+                    if r.is_null(c) {
+                        vals.push(Value::Null);
+                        continue;
+                    }
+                    match col.ret_type.get_type() {
+                        mysql::TypeLong | mysql::TypeLonglong => {
+                            if mysql::has_unsigned_flag(col.ret_type.get_flag()) {
+                                vals.push(json!(r.get_uint64(c)));
+                            } else {
+                                vals.push(json!(r.get_int64(c)));
+                            }
+                        }
+                        mysql::TypeDatetime | mysql::TypeTimestamp | mysql::TypeDate => {
+                            vals.push(gs(&r.get_time(c).string()));
+                        }
+                        _ => vals.push(gs(r.get_bytes(c))),
+                    }
+                }
+                rows.push(Value::Array(vals));
+            }
+        }
+        if let Err(err) = exec::close(e.as_mut()).await {
+            return err_out(&err);
+        }
+        let rt_schema = e.runtime_schema();
+        let cols: Vec<Value> = rt_schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                json!([
+                    names[i].col_name.o,
+                    col.ret_type.get_type() as i64,
+                    col.ret_type.get_flen(),
+                ])
+            })
+            .collect();
+        json!({
+            "cols": cols,
+            "rows": rows,
+        })
+    })
+}
+
 #[test]
 fn govec_show() {
     let files: Vec<String> = match std::env::var("GOVEC_SHOW_FILES") {
@@ -1978,6 +2502,7 @@ fn govec_show() {
                 "exec_catalog" => replay_exec_catalog(args),
                 "metrics_def" => replay_metrics_def(args),
                 "next_row_id" => replay_next_row_id(args),
+                "exec_bindings" => replay_exec_bindings(args),
                 other => panic!("unknown show govec op {other}"),
             };
             if &got != want {
@@ -2118,13 +2643,13 @@ fn default_runtime_schema_only_widens_varchar_flen_without_replacing_metadata() 
     let killer = Arc::new(SqlKiller::default());
     let child = DummyExec {
         base: new_base_executor_v2(&vars, &killer, Some(child_schema.clone()), 1, vec![]),
-        rt_schema: Some(child_schema),
+        rt_schema: Some(child_schema.clone()),
     };
     let parent = PassThroughExec {
         base: new_base_executor_v2(
             &vars,
             &killer,
-            Some(parent_schema),
+            Some(parent_schema.clone()),
             2,
             vec![Box::new(child)],
         ),
@@ -2139,4 +2664,40 @@ fn default_runtime_schema_only_widens_varchar_flen_without_replacing_metadata() 
     assert_eq!(got.columns[0].ret_type.get_collate(), "utf8mb4_general_ci");
     assert_eq!(got.columns[1].ret_type.get_flen(), 11);
     assert_eq!(got.columns[1].ret_type.get_flag(), mysql::NotNullFlag);
+
+    // Multi-child join operator (`all_children().len() == 2`) also widens VARCHAR flen:
+    let probe_child = DummyExec {
+        base: new_base_executor_v2(&vars, &killer, Some(child_schema.clone()), 3, vec![]),
+        rt_schema: Some(child_schema),
+    };
+    let build_child = DummyExec {
+        base: new_base_executor_v2(&vars, &killer, Some(new_schema(vec![])), 4, vec![]),
+        rt_schema: None,
+    };
+    let join_parent = PassThroughExec {
+        base: new_base_executor_v2(
+            &vars,
+            &killer,
+            Some(parent_schema.clone()),
+            5,
+            vec![Box::new(probe_child), Box::new(build_child)],
+        ),
+    };
+    let join_got = join_parent.runtime_schema();
+    assert_eq!(join_got.columns[0].ret_type.get_flen(), 96);
+
+    // Task-moved join operator (`all_children().is_empty()` after `HashJoinV1Exec` spawns workers)
+    // still widens VARCHAR flen via `ExecCtx::{enable,record,apply}_show_widened_flens`:
+    let mut ctx = ExecCtx::new(vars.stmt_ctx_arc());
+    ctx.enable_show_widened_flens();
+    ctx.record_show_widened_flen(1, 11);
+    ctx.record_show_widened_flen(2, 99); // INT col 2 must ignore VARCHAR flen widening
+    let mut task_moved_schema = parent_schema;
+    ctx.apply_show_widened_flens(&mut task_moved_schema);
+    assert_eq!(task_moved_schema.columns[0].ret_type.get_flen(), 11);
+    assert_eq!(
+        task_moved_schema.columns[0].ret_type.get_flag(),
+        mysql::NotNullFlag
+    );
+    assert_eq!(task_moved_schema.columns[1].ret_type.get_flen(), 11);
 }

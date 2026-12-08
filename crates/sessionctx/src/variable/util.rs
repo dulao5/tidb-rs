@@ -18,7 +18,7 @@ static ErrUnknownTimeZone: std::sync::LazyLock<Error> =
 /// ParseTimeZone parses the time zone string, returns the location and whether the time zone is valid.
 // glue: port of pkg/util/timeutil.ParseTimeZone (D00.3 file time_zone.go, not yet ported)
 #[allow(non_upper_case_globals)]
-pub(crate) fn parse_time_zone(s: &str) -> Result<Arc<Location>, Error> {
+pub fn parse_time_zone(s: &str) -> Result<Arc<Location>, Error> {
     if gostd::equal_fold(s, "SYSTEM") {
         return Ok(gostd::time::local()); // timeutil.SystemLocation()
     }

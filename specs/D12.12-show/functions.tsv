@@ -124,3 +124,6 @@ SHOW2	D12.12	pkg/executor/show.go	ShowExec.getTableType	12
 SHOW2	D12.12	pkg/executor/show.go	isUTF8MB4AndDefaultCollation	13	
 SHOW2	D12.12	pkg/executor/show.go	moveInfoSchemaToFront	11	
 SHOW2	D12.12	pkg/executor/show.go	tryFillViewColumnType	30	
+SHOW3	D12.12	pkg/executor/show.go	ShowExec.fetchShowBind	51	
+SHOW3	D12.12	pkg/executor/show.go	visibleChecker.Enter	17	
+SHOW3	D12.12	pkg/executor/show.go	visibleChecker.Leave	3	

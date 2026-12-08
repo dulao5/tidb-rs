@@ -72,7 +72,7 @@ use tidb_systable::sysvar_cache::SysVarCache;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::bind_info::{BindInfoCache, load_bind_info_snapshot, parse_bind_info_lease};
+use crate::bind_info::{BindInfoCache, load_bind_info_snapshot_with_loc, parse_bind_info_lease};
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::mdl::{
     DEFAULT_MDL_CHECK_LOOK_DURATION, DualStackMdlFilter, MDL_JOB_CACHE_LIMIT, MdlCheckTableInfo,
@@ -2201,16 +2201,43 @@ impl Domain {
             .is_ok()
     }
 
+    /// Resolves the cluster's global `time_zone` [`Location`](tidb_base::gostd::time::Location)
+    /// for decoding `mysql.bind_info` `TIMESTAMP(3)` columns (matching Go's internal
+    /// `do.sysSessionPool` session timezone).
+    // glue: global time_zone Location for mysql.bind_info TIMESTAMP decoding
+    fn global_time_zone_location(&self) -> Arc<tidb_base::gostd::time::Location> {
+        let cache = self.sys_var_cache();
+        if !cache.needs_rebuild()
+            && let Ok(tz) = cache.global_var("time_zone")
+            && let Ok(loc) = tidb_sessionctx::variable::varsutil::parse_time_zone(&tz)
+        {
+            return loc;
+        }
+        tidb_base::gostd::time::local()
+    }
+
     /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan.
     // glue: D13.2 one-shot mysql.bind_info reload
     pub async fn reload_bind_info(&self) -> Result<(), Error> {
         let policy = self.meta_read_policy();
+        let loc = self.global_time_zone_location();
         if let Some(snapshot) =
-            load_bind_info_snapshot(&self.store, &self.info_cache, &policy).await?
+            load_bind_info_snapshot_with_loc(&self.store, &self.info_cache, &policy, &loc).await?
         {
             self.bind_info_cache.store(snapshot);
         }
         Ok(())
+    }
+
+    /// Reloads [`Self::bind_info_cache`] from `mysql.bind_info` at the latest KV snapshot and
+    /// returns all surviving non-`"deleted"` global bindings sorted descending by
+    /// `(update_time, create_time)` for `SHOW GLOBAL BINDINGS` (avoiding `bind_info_lease` lag).
+    // glue: D13.2 / D12.12 fresh global bindings read for SHOW GLOBAL BINDINGS
+    pub async fn reload_and_list_global_bindings(
+        &self,
+    ) -> Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error> {
+        self.reload_bind_info().await?;
+        Ok(self.bind_info_cache.all_bindings())
     }
 
     /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.

@@ -18,6 +18,7 @@ use super::error::*;
 use super::names::*;
 use super::session::SessionVars;
 use super::tidb_vars::{self, PasswordValidationLength};
+pub use super::util::parse_time_zone;
 use super::variable::{Off, On, ScopeFlag, ScopeGlobal, ScopeSession, ValResult, Warn};
 
 const secondsPerYear: i64 = 60 * 60 * 24 * 365;

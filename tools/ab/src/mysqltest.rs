@@ -774,6 +774,16 @@ pub fn creates_session_binding(sql: &str) -> bool {
     t(0) == "CREATE" && (t(1) == "BINDING" || (t(1) == "SESSION" && t(2) == "BINDING"))
 }
 
+/// Whether a statement lists session bindings (`SHOW [SESSION|LOCAL] BINDINGS ..`; without a
+/// scope `SHOW BINDINGS` reads session bindings, whereas `SHOW GLOBAL BINDINGS` reads global
+/// bindings from `mysql.bind_info`).
+pub fn shows_session_bindings(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    t(0) == "SHOW"
+        && (t(1) == "BINDINGS" || (matches!(t(1), "SESSION" | "LOCAL") && t(2) == "BINDINGS"))
+}
+
 /// Transaction effect of a statement that succeeded on A.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnEffect {
@@ -2123,5 +2133,22 @@ mod tests {
             Some(("db2".into(), "t".into()))
         );
         assert_eq!(show_reads_hypo_indexes("show create view v", "test"), None);
+    }
+
+    #[test]
+    fn classifies_show_session_vs_global_bindings() {
+        assert!(shows_session_bindings("show bindings"));
+        assert!(shows_session_bindings(
+            "SHOW BINDINGS WHERE default_db='bindinfo__bind'"
+        ));
+        assert!(shows_session_bindings(
+            "show session bindings where default_db='executor__executor'"
+        ));
+        assert!(shows_session_bindings("SHOW LOCAL BINDINGS LIKE 'select%'"));
+        assert!(!shows_session_bindings("show global bindings"));
+        assert!(!shows_session_bindings(
+            "SHOW GLOBAL BINDINGS WHERE original_sql LIKE '%bindinfo__bind%'"
+        ));
+        assert!(!shows_session_bindings("show binding_cache status"));
     }
 }

@@ -1002,7 +1002,7 @@ impl Router {
     }
 
     /// Steps 1–2.
-    fn candidate(stmt: &ast::Stmt, allow_params: bool) -> Result<(), Reason> {
+    fn candidate(stmt: &ast::Stmt, allow_params: bool, current_db: &str) -> Result<(), Reason> {
         if let Some(sel) = precheck::select_of(stmt, allow_params) {
             return precheck::ast_precheck(sel, allow_params).map_err(Reason::Ast);
         }
@@ -1023,9 +1023,9 @@ impl Router {
                 }
             }
             ast::Stmt::Use(_) => Ok(()),
-            ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
+            ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
             ast::Stmt::Explain(explain) => match &explain.stmt {
-                ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
+                ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
                 _ => Err(Reason::Kind),
             },
             _ => Err(Reason::Kind),
@@ -1107,7 +1107,7 @@ impl Router {
         if let Err(reason) = self.schema_check(poc) {
             return Route::Poc(reason);
         }
-        match Self::candidate(stmt, allow_params) {
+        match Self::candidate(stmt, allow_params, &self.new.session().vars().current_db) {
             Ok(()) => Route::New,
             Err(r) => Route::Poc(r),
         }
@@ -1436,7 +1436,11 @@ impl Router {
                 // Step-0 session / schema conditions cannot safely run on PoC under an external
                 // read_ts (PoC ignores read_ts). Fail closed with 1235 unsupported.
                 self.note(NOWHERE, reason.label());
-                let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
+                let msg = match &reason {
+                    Reason::Blocked(block) => format!("blocked-by:{block}"),
+                    _ => reason.label().to_owned(),
+                };
+                let err = tidb_server::shadow::shadow_unsupported_error(&msg);
                 let sqle = sql_error(&err);
                 let _ = self.fail(poc, sqle.clone());
                 return if streaming {
@@ -1528,6 +1532,20 @@ impl Router {
                 }
             }
             Route::Poc(reason) => {
+                if let Reason::Blocked(ref block) = reason
+                    && (self.mode == NewStackMode::Strict || in_new_txn)
+                {
+                    poc.start_statement(Self::ast_stmt_type(&stmt), parse);
+                    self.note(NOWHERE, block);
+                    let err = tidb_base::blocked::blocked(block, "this statement on the new stack");
+                    let sqle = sql_error(&err);
+                    let _ = self.fail(poc, sqle.clone());
+                    return if streaming {
+                        QueryCoreOutcome::StreamingError(err)
+                    } else {
+                        QueryCoreOutcome::Buffered(Err(sqle))
+                    };
+                }
                 if in_new_txn
                     && !matches!(stmt, ast::Stmt::Set(_))
                     && !Self::is_show_warnings_stmt(&stmt)
@@ -2113,7 +2131,7 @@ impl Router {
         // InfoSchema has loaded a metadata version (`schema_meta_version() == 0`). Nor before
         // the session's global variables are loaded (step 0): its variables, `sql_mode`
         // included, are not the cluster's.
-        let candidate = Self::candidate(&stmt, true)
+        let candidate = Self::candidate(&stmt, true, &self.new.session().vars().current_db)
             .and_then(|()| self.globals_check())
             .and_then(|()| self.schema_check(poc))
             .and_then(|()| {

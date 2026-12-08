@@ -5614,6 +5614,9 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW COLLATION LIKE 'utf8mb4%'", 2),
             ("SHOW PRIVILEGES", 50),
             ("SHOW BUILTINS", 50),
+            ("SHOW BINDINGS", 0),
+            ("SHOW SESSION BINDINGS", 0),
+            ("SHOW GLOBAL BINDINGS", 0),
         ] {
             p.log.clear();
             let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
@@ -5658,6 +5661,23 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
                 "SHOW FULL TABLES FROM information_schema LIKE 'STATEMENTS_SUMMARY'",
                 "blocked-by:D06.6",
             ),
+            (
+                "SHOW COLUMNS FROM information_schema.columns",
+                "blocked-by:D06.6",
+            ),
+            (
+                "SHOW FULL COLUMNS FROM columns IN INFORMATION_SCHEMA",
+                "blocked-by:D06.6",
+            ),
+            (
+                "SHOW INDEX FROM information_schema.key_column_usage",
+                "blocked-by:D06.6",
+            ),
+            (
+                "SHOW CREATE TABLE information_schema.tables",
+                "blocked-by:D06.6",
+            ),
+            ("DESC information_schema.columns", "blocked-by:D06.6"),
         ] {
             let err = block_on(r.query(&mut p, sql)).unwrap_err();
             assert_eq!(err.code, 1235, "`{sql}`: {err:?}");
@@ -5695,6 +5715,10 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW COLUMNS FROM v1", POC_SHOW),
             ("DESC v1", POC_EXPLAIN),
             ("SHOW TABLES FROM information_schema", POC_SHOW),
+            ("SHOW COLUMNS FROM information_schema.columns", POC_SHOW),
+            ("SHOW INDEX FROM information_schema.tables", POC_SHOW),
+            ("SHOW CREATE TABLE information_schema.columns", POC_SHOW),
+            ("DESC information_schema.columns", POC_EXPLAIN),
         ] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
@@ -5750,4 +5774,38 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
 
     // 3. Off mode: builds no ported domain / router (`NewStackMode::Off.uses_ported_domain() == false`).
     assert!(!NewStackMode::Off.uses_ported_domain());
+
+    // 4. Ported INFORMATION_SCHEMA tables (`statements_summary`) still execute on the new stack,
+    //    genuinely nonexistent tables (`information_schema.no_such_table`) still return 1146, and
+    //    unqualified `DESC columns` after `USE information_schema` blocks cleanly with 1235 (#933).
+    {
+        let mut p = poc();
+        p.values.current_db = Some("information_schema".into());
+        let mut r_strict = make_router(NewStackMode::Strict, &p);
+        let Ok(Response::Encoded(rs)) =
+            block_on(r_strict.query(&mut p, "DESC information_schema.statements_summary"))
+        else {
+            panic!("ported information_schema.statements_summary must execute on the new stack");
+        };
+        assert!(!rs.rows.is_empty());
+
+        let err_missing =
+            block_on(r_strict.query(&mut p, "DESC information_schema.no_such_table")).unwrap_err();
+        assert_eq!(err_missing.code, 1146, "{err_missing:?}");
+
+        let err_unqual_strict = block_on(r_strict.query(&mut p, "DESC columns")).unwrap_err();
+        assert_eq!(err_unqual_strict.code, 1235, "{err_unqual_strict:?}");
+        assert!(
+            err_unqual_strict.message.contains("blocked-by:D06.6"),
+            "{err_unqual_strict:?}"
+        );
+
+        let mut r_fallback = make_router(NewStackMode::Fallback, &p);
+        let err_unqual_fb = block_on(r_fallback.query(&mut p, "DESC columns")).unwrap_err();
+        assert_eq!(err_unqual_fb.code, 1235, "{err_unqual_fb:?}");
+        assert!(
+            !err_unqual_fb.message.contains("blocked-by:"),
+            "{err_unqual_fb:?}"
+        );
+    }
 }
