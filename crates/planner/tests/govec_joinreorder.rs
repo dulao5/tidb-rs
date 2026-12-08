@@ -198,7 +198,7 @@ fn populate_select_block_as_names(vars: &mut SessionVars, sql: &str) {
     if let tidb_parser::ast::Stmt::Select(sel) = stmt {
         walk_sel(sel, &hp, &vars.current_db, &mut block_names);
     }
-    vars.planner_select_block_as_name = block_names;
+    vars.planner_select_block_as_name = Some(block_names);
 }
 
 fn replay(args: &[Value], out: &Value) -> Got {

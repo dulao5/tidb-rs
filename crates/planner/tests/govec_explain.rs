@@ -1155,6 +1155,8 @@ const ENCODE_OPS: &[&str] = &[
     "binary_plan",
     "binary_plan_execute",
     "binary_plan_discarded",
+    "plan_hint",
+    "plan_hint_execute",
 ];
 
 /// The records of the explain vectors (header checked), with the tables record in force
@@ -1273,6 +1275,13 @@ fn run_flat_plan(
     if let Some(join) = opts.get("join") {
         vars.enable_inl_join_inner_multi_pattern = join["inl_multi"].as_bool() == Some(true);
         vars.enable_index_merge_join = join["index_merge_join"].as_bool() == Some(true);
+    }
+    if let Some(engines) = opts["engines"].as_str() {
+        vars.set_system_var("tidb_isolation_read_engines", engines)
+            .unwrap();
+    }
+    if let Some(n) = opts["stream_count"].as_i64() {
+        vars.tiflash_fine_grained_shuffle_stream_count = n;
     }
 
     let out = match parse(sql, &ParseOptions::default()) {
@@ -1484,4 +1493,52 @@ fn binary_plan_matches_go_records() {
     assert!(counts.get("binary_plan").copied().unwrap_or(0) >= 100);
     assert!(counts.get("binary_plan_execute").copied().unwrap_or(0) >= 5);
     assert_eq!(counts.get("binary_plan_discarded"), Some(&1));
+}
+
+/// Replays one `plan_hint` or `plan_hint_execute` record: runs `gen_hints_from_flat_plan`
+/// (+ `gen_hints_from_physical_plan` consistency check when `!wrap_execute`), restores each
+/// hint and the combined string, and for `EXPLAIN FORMAT = 'hint'` also checks that
+/// `Explain::render_result` produces the exact same hint string.
+fn run_plan_hint(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> Value {
+    use tidb_planner::core::hint_utils::{gen_hints_from_flat_plan, gen_hints_from_physical_plan};
+    use tidb_planner::hint::{restore_optimizer_hints, restore_table_optimizer_hint};
+    run_flat_plan(tables, args, wrap_execute, |ctx, flat| {
+        let hints = match flat {
+            Some(flat) => gen_hints_from_flat_plan(ctx.vars, flat),
+            None => Vec::new(),
+        };
+        let restored = restore_optimizer_hints(&hints);
+        let each: Vec<Value> = hints
+            .iter()
+            .map(|h| gs_str(&restore_table_optimizer_hint(h)))
+            .collect();
+        if !wrap_execute
+            && let Some(flat) = flat
+            && let Some(first) = flat.main.0.first()
+        {
+            let from_phys = restore_optimizer_hints(&gen_hints_from_physical_plan(
+                ctx.vars,
+                Some(&first.origin),
+            ));
+            assert_eq!(
+                from_phys, restored,
+                "GenHintsFromPhysicalPlan vs GenHintsFromFlatPlan mismatch"
+            );
+        }
+        json!({"hint": gs_str(&restored), "each": each})
+    })
+}
+
+/// `GenHintsFromFlatPlan`, `GenHintsFromPhysicalPlan`, `RemoveDuplicatedHints`,
+/// `RestoreOptimizerHints`, `RestoreTableOptimizerHint`, `GenerateQBName`, and
+/// `PlannerSelectBlockAsName` against the Go v8.5.8 records (including derived-table joins,
+/// multi-table `leading(...)`, semi-joins, TiFlash `read_from_storage`, `EXPLAIN FORMAT='hint'`,
+/// and `Execute`-wrapped plans).
+#[test]
+fn plan_hint_matches_go_records() {
+    let counts = replay_encode_records(&["plan_hint", "plan_hint_execute"], |op, args, t| {
+        run_plan_hint(t.expect("tables first"), args, op == "plan_hint_execute")
+    });
+    assert!(counts.get("plan_hint").copied().unwrap_or(0) >= 100);
+    assert!(counts.get("plan_hint_execute").copied().unwrap_or(0) >= 6);
 }

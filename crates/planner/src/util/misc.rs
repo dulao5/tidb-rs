@@ -347,7 +347,7 @@ pub fn extract_table_alias(
             }
         }
         let mut qb_offset = p.query_block_offset();
-        let block_as_names = &vars.planner_select_block_as_name;
+        let block_as_names = vars.planner_select_block_as_name.as_deref().unwrap_or(&[]);
         // For sub-queries like `(select * from t) t1`, t1 should belong to its surrounding select block.
         if qb_offset != parent_offset
             && qb_offset >= 0

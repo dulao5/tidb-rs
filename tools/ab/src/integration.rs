@@ -556,6 +556,42 @@ impl Runner<'_> {
         self.show_vars_cache.insert(key, res);
         res
     }
+
+    /// After an A-only `SPLIT TABLE` / `SPLIT REGION` succeeds on Go, TiKV splits the regions
+    /// while `tidb-rs`'s shared `RegionCache` keeps the pre-split 1-region entry until a scan
+    /// hits `EpochNotMatch` (#912). Touching the table (and split secondary index, if any) via
+    /// `b_admin` refreshes `B`'s `RegionCache` without mutating the test connection's session
+    /// state, warnings or plan-cache metrics.
+    async fn warm_split_regions(&mut self, split: &mysqltest::SplitTarget) {
+        let tbl = format!(
+            "{}.{}",
+            backquote_ident(&split.db),
+            backquote_ident(&split.table)
+        );
+        self.warm_split_query(&format!("SELECT COUNT(*) FROM {tbl}"))
+            .await;
+        if let Some(idx) = &split.index
+            && !idx.eq_ignore_ascii_case("primary")
+        {
+            let q = format!(
+                "SELECT COUNT(*) FROM {tbl} FORCE INDEX ({})",
+                backquote_ident(idx)
+            );
+            self.warm_split_query(&q).await;
+        }
+    }
+
+    async fn warm_split_query(&mut self, sql: &str) {
+        let out = self.b_admin.query(sql).await;
+        if matches!(error_code(&out), Some(1146 | 1049)) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = self.b_admin.query(sql).await;
+        }
+    }
+}
+
+fn backquote_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
 }
 
 /// One statement's record.
@@ -916,6 +952,9 @@ impl Runner<'_> {
                     }
                     if conn.b_login.is_none() {
                         self.sync_global_vars(sql).await;
+                        if let Some(split) = mysqltest::split_region_target(sql, &conn.db) {
+                            self.warm_split_regions(&split).await;
+                        }
                     }
                     // B loads the statistics A's ANALYZE wrote on its next stats lease (#811):
                     // give it that time before the next statement reads them.
@@ -1014,6 +1053,27 @@ impl Runner<'_> {
                 if let Some(why) = why {
                     out.verdict = StmtOutcome::Skipped;
                     out.kind = why.into();
+                    return out;
+                }
+                let reads_stmt_summary = {
+                    let exec_text = sql
+                        .split_whitespace()
+                        .next()
+                        .filter(|w| w.eq_ignore_ascii_case("execute"))
+                        .and_then(|_| sql.split_whitespace().nth(1))
+                        .and_then(|n| {
+                            conn.prepared_text.get(
+                                &n.trim_end_matches(';')
+                                    .trim_matches('`')
+                                    .to_ascii_lowercase(),
+                            )
+                        });
+                    let class_sql = exec_text.map_or(sql, String::as_str);
+                    mysqltest::reads_statements_summary(class_sql, &conn.db)
+                };
+                if reads_stmt_summary {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = "instance-local statements summary".into();
                     return out;
                 }
                 // Plan-only state B lacks hides the reads that show it: where the last plan

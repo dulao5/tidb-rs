@@ -1563,26 +1563,21 @@ pub fn get_plan_tree(sctx: &mut dyn SessionContext) -> String {
 }
 
 /// getEncodedPlan gets the encoded plan, and generates the hint string if indicated.
-///
-/// The hint string is an error while the plan hints are a boundary (see
-/// [`encoded_plan_of`]).
 // go: getEncodedPlan L1 [M-CTX]
-fn get_encoded_plan(
-    sctx: &mut dyn SessionContext,
-    gen_hint: bool,
-) -> (String, Result<String, Error>) {
+fn get_encoded_plan(sctx: &mut dyn SessionContext, gen_hint: bool) -> (String, String) {
     let (encoded_plan, hint_str, writes) = encoded_plan_of(sctx, gen_hint);
     writes.apply_if_unshared(sctx);
     (encoded_plan, hint_str)
 }
 
 /// The statement context writes of `getEncodedPlan` and `getBinaryPlan` (`SetFlatPlan`,
-/// `SetEncodedPlan`, `SetBinaryPlan`), applied when the statement context is no longer
-/// shared.
+/// `SetEncodedPlan`, `SetPlanHint`, `SetBinaryPlan`), applied when the statement context is
+/// no longer shared.
 #[derive(Default)]
 struct EncodedPlanWrites {
     flat_plan: Option<Arc<FlatPhysicalPlan>>,
     encoded_plan: Option<String>,
+    plan_hint: Option<String>,
     binary_plan: Option<String>,
 }
 
@@ -1594,6 +1589,9 @@ impl EncodedPlanWrites {
         }
         if let Some(encoded_plan) = self.encoded_plan {
             stmt_ctx.set_encoded_plan(encoded_plan);
+        }
+        if let Some(plan_hint) = self.plan_hint {
+            stmt_ctx.set_plan_hint(plan_hint);
         }
         if let Some(binary_plan) = self.binary_plan {
             stmt_ctx.set_binary_plan(binary_plan);
@@ -1613,18 +1611,18 @@ impl EncodedPlanWrites {
 
 /// The body of `getEncodedPlan` with its statement context writes returned: the statements
 /// summary calls it while the summary entry reads the (shared) statement context.
-// go-part: getEncodedPlan (the SetFlatPlan / SetEncodedPlan writes are returned)
+// go-part: getEncodedPlan (the SetFlatPlan / SetEncodedPlan / SetPlanHint writes are returned)
 fn encoded_plan_of(
     sctx: &mut dyn SessionContext,
     gen_hint: bool,
-) -> (String, Result<String, Error>, EncodedPlanWrites) {
+) -> (String, String, EncodedPlanWrites) {
     let mut writes = EncodedPlanWrites::default();
     let stmt_ctx = sctx.get_session_vars().stmt_ctx();
     let mut encoded_plan = stmt_ctx.get_encoded_plan().to_owned();
     let (hint, hint_set) = stmt_ctx.get_plan_hint();
-    let hint_str = hint.to_owned();
+    let mut hint_str = hint.to_owned();
     if !encoded_plan.is_empty() && (!gen_hint || hint_set) {
-        return (encoded_plan, Ok(hint_str), writes);
+        return (encoded_plan, hint_str, writes);
     }
     let (flat, is_new) = flat_plan_of(stmt_ctx);
     if is_new {
@@ -1636,13 +1634,19 @@ fn encoded_plan_of(
         encoded_plan = encode_flat_plan(&ctx, flat.as_deref());
         writes.encoded_plan = Some(encoded_plan.clone());
     }
-    let mut hint_str = Ok(hint_str);
     if gen_hint {
-        // glue: blocked-by:D13.3 (the plan hints of a plan: GenHintsFromFlatPlan and RestoreOptimizerHints are not ported; the statements summary's PLAN_HINT column is a boundary)
-        hint_str = Err(blocked(
-            "D13.3",
-            "the plan hints of the statements summary (GenHintsFromFlatPlan and RestoreOptimizerHints are not ported)",
-        ));
+        // Original SQL comment hints (stmtCtx.OriginalTableHints) are always empty while
+        // non-empty comment hints stop at the D13.3 planner hint-consumption boundary
+        // (parse_stmt_hints / QBHintHandler; D14.2 spec §6.4).
+        let hints = match flat.as_deref() {
+            Some(flat) => tidb_planner::core::hint_utils::gen_hints_from_flat_plan(
+                sctx.get_session_vars(),
+                flat,
+            ),
+            None => Vec::new(),
+        };
+        hint_str = tidb_planner::hint::restore_optimizer_hints(&hints);
+        writes.plan_hint = Some(hint_str.clone());
     }
     (encoded_plan, hint_str, writes)
 }
@@ -1702,7 +1706,7 @@ impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
     /// A panic of the encoding is recovered and logged as Go's `defer recover()` does; the
     /// third result is its message (Go's `e`).
     // go: ExecStmt.GetEncodedPlan L1 [M-CTX, M-PANIC]
-    fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>) {
+    fn get_encoded_plan(&self) -> (String, String, Option<String>) {
         let mut sctx = self.sctx.borrow_mut();
         let gen_hint = !sctx.get_session_vars().in_restricted_sql;
         let res =
@@ -1722,7 +1726,7 @@ impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
                     "error" => tidb_base::panic_guard::panic_payload_log_value(payload.as_ref())
                 );
                 let e = tidb_base::panic_guard::panic_payload_message(payload.as_ref());
-                (String::new(), Ok(String::new()), Some(e))
+                (String::new(), String::new(), Some(e))
             }
         }
     }

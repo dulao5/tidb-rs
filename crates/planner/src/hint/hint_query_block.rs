@@ -19,16 +19,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tidb_base::Error;
-use tidb_parser::ast::TableOptimizerHint;
-use tidb_parser::ast::{SelectStmt, Stmt};
+use tidb_base::{Arg, Error, errors};
+use tidb_parser::ast::{SelectStmt, Stmt, TableOptimizerHint};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::stmtctx::StatementContext;
 
 use crate::core::expression_rewriter::node_addr;
 use crate::core::plan_cacheable_checker::{CNode, Visit, Walker};
 use crate::hint::hint::HintTable;
-use crate::hint::hint_processor::restore_table_optimizer_hint;
+use crate::hint::hint_processor::{NodeType, restore_table_optimizer_hint};
 
 /// The address of an `ast.TableOptimizerHint` in the statement's AST (Go's pointer identity).
 // glue: Go *ast.TableOptimizerHint pointer identity for dedup in GetCurrentStmtHints
@@ -525,6 +524,26 @@ impl Visit for AcceptVisitor<'_, '_> {
             self.h.walk_err = Some(e);
         }
     }
+}
+
+/// GenerateQBName builds QBName from offset.
+// go: GenerateQBName L1
+pub fn generate_qb_name(node_type: NodeType, qb_offset: isize) -> Result<CIStr, Error> {
+    if qb_offset == 0 {
+        if node_type == NodeType::TypeDelete {
+            return Ok(CIStr::new(DEFAULT_DELETE_BLOCK_NAME));
+        }
+        if node_type == NodeType::TypeUpdate {
+            return Ok(CIStr::new(DEFAULT_UPDATE_BLOCK_NAME));
+        }
+        return Err(errors::errorf(
+            "Unexpected NodeType %d when block offset is 0",
+            &[Arg::Int(node_type as i64, "hint.NodeType")],
+        ));
+    }
+    Ok(CIStr::new(&format!(
+        "{DEFAULT_SELECT_BLOCK_PREFIX}{qb_offset}"
+    )))
 }
 
 #[cfg(test)]

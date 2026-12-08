@@ -107,8 +107,8 @@ use crate::core::rule::logical_rules::{
 };
 use crate::core::util::{AggregateFuncExtractor, WindowFuncExtractor, table_has_dirty_content};
 use crate::hint::hint::{
-    HintTable, PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe,
-    PreferRightAsHJBuild, PreferRightAsHJProbe, PreferShuffleJoin, PreferTiFlash, PreferTiKV,
+    PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferRightAsHJBuild,
+    PreferRightAsHJProbe, PreferShuffleJoin, PreferTiFlash, PreferTiKV,
 };
 use crate::hint::{
     HintedIndex, HintedTable, PlanHints, collect_unmatched_hint_warnings, parse_plan_hints,
@@ -715,18 +715,20 @@ impl<'ast> PlanBuilder<'ast> {
                     set_tbl_name_shared(&mut ctx.arena, p, &ci(&x.as_name));
                 }
                 // `TableName` is not a select block, so we do not need to handle it.
-                if !ctx.vars.planner_select_block_as_name.is_empty() && !is_table_name {
+                if !is_table_name
+                    && let Some(block_as_names) = ctx.vars.planner_select_block_as_name.as_mut()
+                    && !block_as_names.is_empty()
+                {
                     let qb_off = ctx.arena.get(p).query_block_offset();
-                    let names = names_of(&ctx.arena, p);
-                    if qb_off >= 0
-                        && (qb_off as usize) < ctx.vars.planner_select_block_as_name.len()
-                        && let Some(first) = names.first()
-                    {
-                        ctx.vars.planner_select_block_as_name[qb_off as usize] = HintTable {
-                            db_name: first.db_name.clone(),
-                            table_name: first.tbl_name.clone(),
-                            ..Default::default()
-                        };
+                    if qb_off >= 0 && (qb_off as usize) < block_as_names.len() {
+                        let out_names = names_of(&ctx.arena, p);
+                        if let Some(first) = out_names.first() {
+                            block_as_names[qb_off as usize] = crate::hint::HintTable {
+                                db_name: first.db_name.clone(),
+                                table_name: first.tbl_name.clone(),
+                                ..Default::default()
+                            };
+                        }
                     }
                 }
                 // Duplicate column name in one table is not allowed.

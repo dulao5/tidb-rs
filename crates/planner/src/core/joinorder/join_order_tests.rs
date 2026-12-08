@@ -324,7 +324,7 @@ fn legacy_join_reorder_is_a_boundary() {
 #[test]
 fn derived_table_query_block_names_match_leading_hint() {
     let mut vars = SessionVars::new(Box::new(DummyAcc));
-    vars.planner_select_block_as_name = vec![
+    vars.planner_select_block_as_name = Some(vec![
         HintTable::default(),
         HintTable::default(),
         HintTable {
@@ -332,7 +332,7 @@ fn derived_table_query_block_names_match_leading_hint() {
             table_name: CIStr::new("tx"),
             ..HintTable::default()
         },
-    ];
+    ]);
     let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
     let t1 = data_source(&mut ctx, "t1", 1, 10.0, 1);
     let t2 = data_source(&mut ctx, "t2", 2, 10.0, 2);

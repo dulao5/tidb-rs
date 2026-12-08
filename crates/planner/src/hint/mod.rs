@@ -10,11 +10,16 @@ pub mod hint_processor;
 pub mod hint_query_block;
 
 pub use hint::{
-    HintIgnorePlanCache, HintedIndex, HintedTable, IndexJoinHints, PlanHints,
-    collect_unmatched_hint_warnings, parse_plan_hints, parse_stmt_hints,
+    HintIgnorePlanCache, HintTable, HintedIndex, HintedTable, IndexJoinHints, PlanHints,
+    TableOptimizerHint, collect_unmatched_hint_warnings, parse_plan_hints, parse_stmt_hints,
+    remove_duplicated_hints,
 };
-pub use hint_processor::{extract_table_hints_from_stmt_node, restore_table_optimizer_hint};
+pub use hint_processor::{
+    NodeType, extract_table_hints_from_stmt_node, restore_optimizer_hints,
+    restore_table_optimizer_hint,
+};
 pub use hint_query_block::{
-    HintAddr, HintWarnHandler, QBHintBuildState, QBHintHandler, new_qb_hint_handler,
+    HintAddr, HintWarnHandler, QBHintBuildState, QBHintHandler, generate_qb_name,
+    new_qb_hint_handler,
 };
 pub use tidb_sessionctx::hint::StmtHints;

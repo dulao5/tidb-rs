@@ -149,6 +149,8 @@ pub(crate) struct ElementInner {
     pub(crate) prev_sql: String,
     /// The encoded plan (`plancodec.Compress` of the flat plan), decoded by the reader.
     pub(crate) sample_plan: String,
+    /// The generated optimizer hint string (`GenHintsFromFlatPlan` + `RestoreOptimizerHints`).
+    pub(crate) plan_hint: String,
     /// The encoded binary plan (`GetBinaryPlan`).
     pub(crate) sample_binary_plan: String,
     /// The boundary error of `GetBinaryPlan` (a branch of the binary plan the new stack cannot
@@ -317,10 +319,9 @@ pub trait StmtExecLazyInfo {
     // glue: interface method of StmtExecLazyInfo
     fn get_original_sql(&self) -> Result<String, Error>;
     /// `GetEncodedPlan`: the encoded plan, the plan hint and the recovered panic (Go's
-    /// `e any`, here its message). The plan hint is an error while its generation is a
-    /// boundary (its column `PLAN_HINT` is a boundary of the reader, spec §3.4).
+    /// `e any`, here its message).
     // glue: interface method of StmtExecLazyInfo
-    fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>);
+    fn get_encoded_plan(&self) -> (String, String, Option<String>);
     /// `GetBinaryPlan`. An error is a boundary stub of the binary plan.
     // glue: interface method of StmtExecLazyInfo
     fn get_binary_plan(&self) -> Result<String, Error>;
@@ -624,11 +625,9 @@ impl StmtSummaryByDigest {
     }
 }
 
-/// newStmtSummaryByDigestElement. `None` is Go's nil (the plan encoding panicked). The plan
-/// hint is not kept: its column `PLAN_HINT` is a boundary error of the reader (spec §3.4)
-/// until the plan hints are ported. A boundary error of the binary plan is kept for the
-/// reader's `BINARY_PLAN` column.
-// go: newStmtSummaryByDigestElement L2 (no plan hint: its column is a reader boundary; the binary plan's boundary error is kept)
+/// newStmtSummaryByDigestElement. `None` is Go's nil (the plan encoding panicked). A boundary
+/// error of the binary plan is kept for the reader's `BINARY_PLAN` column.
+// go: newStmtSummaryByDigestElement L2 (the binary plan's boundary error is kept)
 fn new_stmt_summary_by_digest_element(
     sei: &StmtExecInfo<'_>,
     begin_time: i64,
@@ -636,7 +635,7 @@ fn new_stmt_summary_by_digest_element(
 ) -> Option<StmtSummaryByDigestElement> {
     // sampleSQL / authUsers(sampleUser) / samplePlan / prevSQL / indexNames store the values
     // shown at the first time, because it compacts performance to update every time.
-    let (mut sample_plan, _plan_hint, e) = sei.lazy_info.get_encoded_plan();
+    let (mut sample_plan, plan_hint, e) = sei.lazy_info.get_encoded_plan();
     if e.is_some() {
         return None;
     }
@@ -665,6 +664,7 @@ fn new_stmt_summary_by_digest_element(
             prev_sql: sei.prev_sql.clone(),
             // samplePlan needs to be decoded so it can't be truncated.
             sample_plan,
+            plan_hint,
             sample_binary_plan: bin_plan,
             sample_binary_plan_err,
             index_names: sei.stmt_ctx.index_names(),

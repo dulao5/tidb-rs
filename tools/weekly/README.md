@@ -99,7 +99,7 @@ before each workload, and after the workload pairs slow log records by `(Digest,
 (k-th to k-th) and summary deltas by `(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`. `Plan` and `Binary_plan`
 are decoded by the Go server (`tidb_decode_plan`, `tidb_decode_binary_plan`), dropping `actRows`,
 `execution info`, `memory`, `disk` and comparing `estRows` / `estCost` within `1e-4`; fields listed
-in `# Blocked_fields:` (and summary's `PLAN_HINT`) count as `blocked`. `slowlog-expected.json` is
+in `# Blocked_fields:` count as `blocked`. `slowlog-expected.json` is
 the ratchet (`workloads` for slow log and `summary` for statements summary, both aggregated per
 SQL digest while summary rows are still joined per `(SCHEMA_NAME, DIGEST, PLAN_DIGEST)`): any
 unlisted `mismatch` or `blocked` field, any `rs_only` record/row, any digest whose pairing

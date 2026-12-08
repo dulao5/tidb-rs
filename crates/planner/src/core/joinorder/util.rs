@@ -156,7 +156,11 @@ pub fn find_and_remove_plan_by_ast_hint<T: Clone>(
     ast_tbl: &HintTable,
     get_plan: &dyn Fn(&T) -> PlanId,
 ) -> Result<(Option<T>, Vec<T>, bool), Error> {
-    let query_block_names = &ctx.vars.planner_select_block_as_name;
+    let query_block_names = ctx
+        .vars
+        .planner_select_block_as_name
+        .as_deref()
+        .unwrap_or(&[]);
 
     // Step 1: Direct match by table name
     for i in 0..plans.len() {
@@ -242,7 +246,11 @@ pub fn is_derived_table_in_leading_hint(
         return Ok(false);
     }
 
-    let query_block_names = &ctx.vars.planner_select_block_as_name;
+    let query_block_names = ctx
+        .vars
+        .planner_select_block_as_name
+        .as_deref()
+        .unwrap_or(&[]);
     let block_offset = ctx.arena.get(p).query_block_offset();
     if block_offset <= 1 || (block_offset as usize) >= query_block_names.len() {
         return Ok(false);

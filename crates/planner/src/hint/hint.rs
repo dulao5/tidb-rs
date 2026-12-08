@@ -257,8 +257,10 @@ use std::sync::Arc;
 use tidb_base::dbterror::plannererrors::ErrWarnConflictingHint;
 use tidb_base::{Error, errors, go_args};
 use tidb_model::{IndexColumn, IndexInfo, StatePublic};
-use tidb_parser::ast::{HintData, IndexHint, IndexHintScope, IndexHintType, TableOptimizerHint};
-pub use tidb_parser::ast::{HintTable, HintTimeRange, LeadingItem, LeadingList};
+use tidb_parser::ast::{HintData, IndexHint, IndexHintScope, IndexHintType};
+pub use tidb_parser::ast::{
+    HintTable, HintTimeRange, LeadingItem, LeadingList, TableOptimizerHint,
+};
 use tidb_parser::model::{CIStr, IndexTypeHypo};
 use tidb_parser::types::UnspecifiedLength;
 

@@ -233,11 +233,7 @@ fn access_privilege() {
 fn uncollected_columns() {
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
-    for (col, block) in [
-        (PlanHint, "D14.2"),
-        (AvgTidbCPUTimeStr, "D14.2"),
-        (MaxRequestUnitReadStr, "N10"),
-    ] {
+    for (col, block) in [(AvgTidbCPUTimeStr, "D14.2"), (MaxRequestUnitReadStr, "N10")] {
         let err = new_stmt_summary_reader_of(
             new_map(),
             None,
@@ -619,4 +615,51 @@ fn memory_and_disk_columns_aggregate_and_merge_on_eviction() {
     assert_eq!(evicted[2].get_int64(), 3000);
     assert_eq!(evicted[3].get_int64(), 250);
     assert_eq!(evicted[4].get_int64(), 500);
+}
+
+/// `PLAN_HINT` returns the stored hint string directly (`GoValue::String`), including empty
+/// string `""` (not SQL `NULL`) for statements without plan hints (Go `reader.go:651`).
+#[test]
+fn plan_hint_column_returns_string_or_empty_not_null() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let m = new_map();
+    let sc = stmt_ctx();
+
+    let mut li_hint = lazy("select * from t");
+    li_hint.plan_hint = "use_index(@`sel_1` `test`.`t` )".to_owned();
+    let mut sei_hint = exec_info(&sc, &li_hint);
+    sei_hint.digest = "d_hint".to_owned();
+    m.add_statement_at(&sei_hint, 1_600_000_100);
+
+    let li_empty = lazy("select 1");
+    let mut sei_empty = exec_info(&sc, &li_empty);
+    sei_empty.digest = "d_empty".to_owned();
+    m.add_statement_at(&sei_empty, 1_600_000_101);
+
+    let reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[DigestStr, PlanHint],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    let by_digest: std::collections::BTreeMap<String, &Datum> = rows
+        .iter()
+        .map(|r| (String::from_utf8(r[0].get_bytes().to_vec()).unwrap(), &r[1]))
+        .collect();
+    assert!(!by_digest["d_hint"].is_null());
+    assert_eq!(
+        by_digest["d_hint"].get_bytes(),
+        b"use_index(@`sel_1` `test`.`t` )"
+    );
+    assert!(
+        !by_digest["d_empty"].is_null(),
+        "empty PLAN_HINT must be '' rather than SQL NULL"
+    );
+    assert_eq!(by_digest["d_empty"].get_bytes(), b"");
 }

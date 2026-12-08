@@ -381,15 +381,17 @@ impl<'ast> PlanBuilder<'ast> {
         vars: &mut SessionVars,
         is: Option<InfoSchemaHandle>,
         processor: Option<Arc<QBHintHandler>>,
-    ) -> Vec<tidb_parser::ast::HintTable> {
-        let saved_block_names = std::mem::take(&mut vars.planner_select_block_as_name);
+    ) -> Option<Vec<crate::hint::HintTable>> {
+        self.is = is;
+        let saved_block_names = vars.planner_select_block_as_name.take();
         if let Some(processor) = &processor {
-            self.hint_state = Some(processor.new_build_state());
             let max_off = processor.max_select_stmt_offset().max(0) as usize;
             vars.planner_select_block_as_name =
-                vec![tidb_parser::ast::HintTable::default(); max_off + 1];
+                Some(vec![crate::hint::HintTable::default(); max_off + 1]);
+            self.hint_state = Some(processor.new_build_state());
+        } else {
+            vars.planner_select_block_as_name = Some(Vec::new());
         }
-        self.is = is;
         self.hint_processor = processor;
         self.is_for_update_read = vars.is_pessimistic_read_consistency();
         self.no_decorrelate = vars.enable_no_decorrelate_in_select;

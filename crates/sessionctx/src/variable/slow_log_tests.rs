@@ -379,7 +379,6 @@ fn uncollected_fields_are_listed_not_written() {
     };
     log_items.sql = String::new();
     log_items.blocked_fields.extend([
-        SlowLogPrevStmt,
         SlowLogTidbCPUUsageDuration,
         SlowLogWaitRUDuration,
         SlowLogWRU,
@@ -402,8 +401,7 @@ fn uncollected_fields_are_listed_not_written() {
         .flat_map(|l| {
             let extra = (l == "# Succ: true").then_some(
                 "# Blocked_fields: Keyspace_ID,Request_unit_read,\
-                 Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,\
-                 Prev_stmt\n",
+                 Request_unit_write,Time_queued_by_rc,Tidb_cpu_time\n",
             );
             let tikv_cpu = (l == "# Storage_from_kv: true").then_some("# Tikv_cpu_time: 0.002\n");
             [extra.unwrap_or(""), tikv_cpu.unwrap_or(""), l, "\n"]
@@ -411,7 +409,7 @@ fn uncollected_fields_are_listed_not_written() {
         .collect();
     assert_eq!(
         se_var.slow_log_format(&log_items),
-        format!("{want}use test;\n;")
+        format!("{want}# Prev_stmt: begin\nuse test;\n;")
     );
     assert!(!se_var.current_db_changed);
 

@@ -99,6 +99,11 @@ pub struct SessionVars {
     /// PrevStmt is used to store the previous executed statement in the current session
     /// (`None`: Go's nil pointer, before the first statement finishes).
     pub prev_stmt: Option<super::lazy_text::LazyStmtText>,
+    /// PlannerSelectBlockAsName stores the derived-table alias (`HintTable`) for each SELECT
+    /// query block offset (Go `SessionVars.PlannerSelectBlockAsName`). `None` means
+    /// `PlanBuilder::init` has not initialized it yet; `Some(vec![])` is Go's empty slice
+    /// `&[]ast.HintTable{}`.
+    pub planner_select_block_as_name: Option<Vec<tidb_parser::ast::HintTable>>,
     /// nonPreparedPlanCacheStmts stores PlanCacheStmts for non-prepared plan cache
     /// (lazily created by `AddNonPreparedPlanCacheStmt`; values are planner objects).
     pub(crate) non_prepared_plan_cache_stmts: Option<StmtCache>,
@@ -115,9 +120,6 @@ pub struct SessionVars {
     pub hypo_indexes: Option<crate::sessionstates::HypoIndexes>,
     /// HypoTiFlashReplicas are for the Index Advisor (`None`: Go's nil map).
     pub hypo_tiflash_replicas: Option<crate::sessionstates::HypoTiFlashReplicas>,
-    /// PlannerSelectBlockAsName records derived-table / subquery aliases per query block offset
-    /// (Go `SessionVars.PlannerSelectBlockAsName`).
-    pub planner_select_block_as_name: Vec<tidb_parser::ast::HintTable>,
     /// SQLCPUUsages records per-SQL TiDB and TiKV CPU usage (Go `SessionVars.SQLCPUUsages`).
     pub sql_cpu_usages: Arc<tidb_execdetails::ppcpuusage::SQLCPUUsages>,
     /// User is the user identity with which the session login (`SessionVars.User`).
@@ -494,6 +496,7 @@ impl SessionVars {
             state: SessionState::default(),
             start_time: tidb_base::gostd::time::Time::zero(),
             prev_stmt: None,
+            planner_select_block_as_name: None,
             non_prepared_plan_cache_stmts: None,
             prepare_stmt_dedup_cache: None,
             sequence_state: Arc::new(super::sequence_state::SequenceState::new()),
@@ -501,7 +504,6 @@ impl SessionVars {
             last_ddl_info: Default::default(),
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
-            planner_select_block_as_name: Vec::new(),
             sql_cpu_usages: Arc::new(tidb_execdetails::ppcpuusage::SQLCPUUsages::default()),
             user: None,
             active_roles: Vec::new(),
