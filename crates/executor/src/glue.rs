@@ -165,6 +165,18 @@ pub trait SessionContext: Send {
     /// `planner.Optimize` and PREPARE build the same planning context.
     // glue: interface method sessionctx.Context.GetPlanCtx (the session's parts of the planning context, N2)
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx;
+    /// Builds the `EvalSubqueryFirstRow` hook used by `PlanBuilder` when evaluating
+    /// uncorrelated subqueries during planning. Only called from `compiler::planner_optimize`
+    /// (for statements that contain a subquery, a view, or `EXECUTE`) and `prepared::prepare_stmt`,
+    /// keeping `get_plan_ctx()` free of subquery-context overhead on the point-get and execution
+    /// paths.
+    // glue: N2 lazy EvalSubqueryFirstRow hook builder
+    fn build_eval_subquery_first_row(
+        &self,
+        _base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
+    ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
+        None
+    }
     /// `GetPlanCtx().SetReadonlyUserVarMap(m)`: the read-only user variables the
     /// preprocessor found, read by the expression context's `IsReadonlyUserVar`. The default
     /// is `EmptyPlanContextExtended`'s (nothing kept), for contexts that are not a session.

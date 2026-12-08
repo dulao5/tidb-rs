@@ -401,6 +401,7 @@ fn new_plan_cache_key_blocks_when_cache_not_loaded() {
         domain_accessor: None,
         privilege_manager: None,
         session_manager: None,
+        eval_subquery_first_row: None,
     };
     let mut plan_ctx = parts.plan_ctx(&mut vars);
     let (mut pc_stmt, _, _) =

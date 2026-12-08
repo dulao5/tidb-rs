@@ -1347,6 +1347,22 @@ impl Router {
         let mut started = false;
         let in_new_txn = self.new.session().vars().in_txn();
         let (poc_stmt, poc_span_bytes) = match self.route(&stmt, poc, false) {
+            Route::Poc(reason @ Reason::Ast("tidb_current_ts with subquery"))
+                if external_shadow =>
+            {
+                // Fail closed under COM_SHADOW_EXEC too: lazy read-TS retry on the new stack
+                // would expose a non-zero `@@tidb_current_ts` to expressions planned before the
+                // first KV subquery.
+                self.note(NOWHERE, reason.label());
+                let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
+                let sqle = sql_error(&err);
+                let _ = self.fail(poc, sqle.clone());
+                return if streaming {
+                    QueryCoreOutcome::StreamingError(err)
+                } else {
+                    QueryCoreOutcome::Buffered(Err(sqle))
+                };
+            }
             Route::New | Route::Poc(Reason::Kind | Reason::Ast(_)) if external_shadow => {
                 // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
                 // run strictly on the new stack so ExternalReadConfig is always enforced.

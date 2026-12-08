@@ -121,7 +121,10 @@ fn planner_optimize(
         // glue: blocked-by:D05.4 (sessiontxn GetTxnInfoSchema)
         return Err(blocked("D05.4", "the transaction's InfoSchema"));
     };
-    let parts = sctx.get_plan_ctx();
+    let mut parts = sctx.get_plan_ctx();
+    if stmt_may_eval_subquery(node_w) {
+        parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
+    }
     let mut ctx = parts.plan_ctx(sctx.get_session_vars_mut());
     let (p, names) = optimize_stmt(
         &mut ctx,
@@ -130,6 +133,163 @@ fn planner_optimize(
         domain_is.map(|d| d.as_ref() as &dyn InfoSchemaLookup),
     )?;
     Ok((p, names))
+}
+
+/// Returns true if compiling `node_w` could invoke `EvalSubqueryFirstRow`: the AST contains a
+/// subquery, a resolved table is a view (whose body may contain a subquery after expansion), or
+/// the statement is `EXECUTE` (whose prepared body is not in `node_w.node`).
+///
+/// Keeping this cheap pre-check in `planner_optimize` avoids allocating the subquery evaluation
+/// closure on point-get and plain base-table queries.
+// glue: N2 lazy EvalSubqueryFirstRow guard
+fn stmt_may_eval_subquery(node_w: &NodeW<'_>) -> bool {
+    if node_w
+        .get_resolve_context()
+        .lock()
+        .get_table_names()
+        .values()
+        .any(|tw| tw.table_info.is_view())
+    {
+        return true;
+    }
+    stmt_has_subquery(node_w.node)
+}
+
+fn set_opr_list_has_subquery(list: &ast::SetOprSelectList) -> bool {
+    list.with.is_some()
+        || list.selects.iter().any(|s| match s {
+            ast::SetOprNode::Select(sel) => select_has_subquery(sel),
+            ast::SetOprNode::List(inner) => set_opr_list_has_subquery(inner),
+            ast::SetOprNode::Unported(_) => false,
+        })
+}
+
+fn stmt_has_subquery(stmt: &ast::Stmt) -> bool {
+    match stmt {
+        ast::Stmt::Select(sel) => select_has_subquery(sel),
+        ast::Stmt::Explain(ex) => stmt_has_subquery(&ex.stmt),
+        ast::Stmt::Execute(_) => true,
+        ast::Stmt::SetOpr(set) => set_opr_list_has_subquery(&set.select_list),
+        ast::Stmt::Show(show) => {
+            show.pattern.as_ref().is_some_and(expr_has_subquery)
+                || show.where_.as_ref().is_some_and(expr_has_subquery)
+        }
+        _ => false,
+    }
+}
+
+fn select_has_subquery(sel: &ast::SelectStmt) -> bool {
+    if sel.with.is_some() {
+        return true;
+    }
+    if let Some(from) = &sel.from
+        && join_has_subquery(&from.table_refs)
+    {
+        return true;
+    }
+    if sel
+        .fields
+        .fields
+        .iter()
+        .any(|f| f.expr.as_ref().is_some_and(expr_has_subquery))
+    {
+        return true;
+    }
+    if sel.where_.as_ref().is_some_and(expr_has_subquery) {
+        return true;
+    }
+    if let Some(g) = &sel.group_by
+        && g.items.iter().any(|i| expr_has_subquery(&i.expr))
+    {
+        return true;
+    }
+    if sel
+        .having
+        .as_ref()
+        .is_some_and(|h| expr_has_subquery(&h.expr))
+    {
+        return true;
+    }
+    if let Some(o) = &sel.order_by
+        && o.items.iter().any(|i| expr_has_subquery(&i.expr))
+    {
+        return true;
+    }
+    if let Some(l) = &sel.limit
+        && (expr_has_subquery(&l.count) || l.offset.as_ref().is_some_and(expr_has_subquery))
+    {
+        return true;
+    }
+    false
+}
+
+fn join_has_subquery(j: &ast::Join) -> bool {
+    j.left.as_ref().is_some_and(rsn_has_subquery)
+        || j.right.as_ref().is_some_and(rsn_has_subquery)
+        || j.on.as_ref().is_some_and(|on| expr_has_subquery(&on.expr))
+}
+
+fn rsn_has_subquery(n: &ast::ResultSetNode) -> bool {
+    match n {
+        ast::ResultSetNode::TableSource(ts) => rsn_has_subquery(&ts.source),
+        ast::ResultSetNode::Join(inner) => join_has_subquery(inner),
+        ast::ResultSetNode::Select(sel) => select_has_subquery(sel),
+        ast::ResultSetNode::SetOpr(set) => set_opr_list_has_subquery(&set.select_list),
+        ast::ResultSetNode::TableName(_) | ast::ResultSetNode::Unported(_) => false,
+    }
+}
+
+fn expr_has_subquery(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::CompareSubquery(_) => true,
+        ast::Expr::Aggregate(a) => {
+            a.args.iter().any(expr_has_subquery)
+                || a.order
+                    .as_ref()
+                    .is_some_and(|o| o.items.iter().any(|i| expr_has_subquery(&i.expr)))
+        }
+        ast::Expr::FuncCall(f) => f.args.iter().any(expr_has_subquery),
+        ast::Expr::PatternIn(p) => {
+            expr_has_subquery(&p.expr)
+                || p.sel.as_ref().is_some_and(expr_has_subquery)
+                || p.list.iter().any(expr_has_subquery)
+        }
+        ast::Expr::Binary(b) => expr_has_subquery(&b.l) || expr_has_subquery(&b.r),
+        ast::Expr::Unary(u) => expr_has_subquery(&u.v),
+        ast::Expr::FuncCast(c) => expr_has_subquery(&c.expr),
+        ast::Expr::JSONSumCrc32(c) => expr_has_subquery(&c.expr),
+        ast::Expr::Paren(inner) => expr_has_subquery(inner),
+        ast::Expr::PatternLike(p) => expr_has_subquery(&p.expr) || expr_has_subquery(&p.pattern),
+        ast::Expr::PatternRegexp(p) => expr_has_subquery(&p.expr) || expr_has_subquery(&p.pattern),
+        ast::Expr::Between(b) => {
+            expr_has_subquery(&b.expr) || expr_has_subquery(&b.left) || expr_has_subquery(&b.right)
+        }
+        ast::Expr::IsNull(i) => expr_has_subquery(&i.expr),
+        ast::Expr::IsTruth(i) => expr_has_subquery(&i.expr),
+        ast::Expr::Case(c) => {
+            c.value.as_ref().is_some_and(expr_has_subquery)
+                || c.when_clauses
+                    .iter()
+                    .any(|w| expr_has_subquery(&w.expr) || expr_has_subquery(&w.result))
+                || c.else_clause.as_ref().is_some_and(expr_has_subquery)
+        }
+        ast::Expr::Row(r) => r.values.iter().any(expr_has_subquery),
+        ast::Expr::SetCollation(s) => expr_has_subquery(&s.expr),
+        ast::Expr::MatchAgainst(m) => expr_has_subquery(&m.against),
+        ast::Expr::Window(_)
+        | ast::Expr::Variable(_)
+        | ast::Expr::Column(_)
+        | ast::Expr::Value(_)
+        | ast::Expr::ParamMarker(_)
+        | ast::Expr::Default(_)
+        | ast::Expr::Values(_)
+        | ast::Expr::TableName(_)
+        | ast::Expr::TimeUnit(_)
+        | ast::Expr::GetFormatSelector(_)
+        | ast::Expr::TrimDirection(_)
+        | ast::Expr::Position(_)
+        | ast::Expr::Unported(_) => false,
+    }
 }
 
 /// Warns at most once per session (until `tidb_replica_read` switches away from

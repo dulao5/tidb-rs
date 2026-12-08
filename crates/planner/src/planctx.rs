@@ -137,6 +137,9 @@ pub struct SessionPlanCtx {
     pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
     /// `domain.GetDomain(sctx).StatsHandle()` (`None`: no stats handle, pseudo stats).
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+    /// `EvalSubqueryFirstRow`: evaluates an uncorrelated subquery physical plan during
+    /// optimization and returns its first row (or `None` if empty).
+    pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
 }
 
 impl SessionPlanCtx {
@@ -154,6 +157,7 @@ impl SessionPlanCtx {
         ctx.session_manager = self.session_manager.as_ref().map(Arc::clone);
         ctx.domain_accessor = self.domain_accessor.as_ref().map(Arc::clone);
         ctx.stats_handle = self.stats_handle.as_ref().map(Arc::clone);
+        ctx.eval_subquery_first_row = self.eval_subquery_first_row.as_ref().map(Arc::clone);
         ctx
     }
 
@@ -173,6 +177,7 @@ impl SessionPlanCtx {
             session_manager: ctx.session_manager.as_ref().map(Arc::clone),
             domain_accessor: ctx.domain_accessor.as_ref().map(Arc::clone),
             stats_handle: ctx.stats_handle.as_ref().map(Arc::clone),
+            eval_subquery_first_row: ctx.eval_subquery_first_row.as_ref().map(Arc::clone),
         }
     }
 }
@@ -278,5 +283,42 @@ impl<'s> PlanCtx<'s> {
     // glue: N1
     pub fn alloc_plan_id(&self) -> i32 {
         i32::try_from(self.vars.alloc_new_plan_id()).expect("plan id")
+    }
+}
+
+/// Internal RFC code identifying a lazy read-timestamp request from `EvalSubqueryFirstRow`.
+const ERR_SUBQUERY_NEEDS_READ_TS_RFC: &str = "internal:executor:SubqueryNeedsReadTs";
+
+/// Typed sentinel error returned when `EvalSubqueryFirstRow` needs a KV read timestamp that the
+/// session's `TxnManager` has not resolved yet, prompting `Session` to resolve `GetStmtReadTS`
+/// once and retry compilation under the shared statement snapshot.
+#[allow(non_upper_case_globals)]
+static ErrSubqueryNeedsReadTs: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
+    tidb_base::errors::normalize(
+        "uncorrelated subquery evaluation requires statement read timestamp",
+        [tidb_base::errors::rfc_code_text(
+            ERR_SUBQUERY_NEEDS_READ_TS_RFC,
+        )],
+    )
+});
+
+/// Constructs the typed sentinel error signaling that `EvalSubqueryFirstRow` needs the session
+/// to resolve `GetStmtReadTS` and retry compilation.
+// glue: retry sentinel for lazy statement read-TS resolution during EvalSubqueryFirstRow
+pub fn err_subquery_needs_read_ts() -> Error {
+    ErrSubqueryNeedsReadTs.gen_with_stack_by_args(Vec::new())
+}
+
+/// Returns true if `err` (or any cause in its chain) is the `ErrSubqueryNeedsReadTs` sentinel.
+// glue: retry sentinel detector for Session and planner view/binding error preservation
+pub fn is_subquery_needs_read_ts(mut err: &Error) -> bool {
+    loop {
+        if err.equal(&ErrSubqueryNeedsReadTs) {
+            return true;
+        }
+        let Some(cause) = err.cause() else {
+            return false;
+        };
+        err = cause;
     }
 }

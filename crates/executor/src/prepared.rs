@@ -113,7 +113,8 @@ impl PrepareExec {
             return Err(blocked("D05.4", "the transaction's InfoSchema"));
         };
         // The statement's planning context, built like planner.Optimize's (GetPlanCtx).
-        let plan_ctx = sctx.get_plan_ctx();
+        let mut plan_ctx = sctx.get_plan_ctx();
+        plan_ctx.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&plan_ctx);
         let (stmt, p, param_cnt) = generate_plan_cache_stmt_with_ast_bytes(
             &mut plan_ctx.plan_ctx(sctx.get_session_vars_mut()),
             true,

@@ -23,6 +23,23 @@ pub(super) fn select_of(stmt: &Stmt, allow_params: bool) -> Option<&SelectStmt> 
 /// Step 2: why `sel` is not a VS1 shape, or `Ok`. `allow_params`: `?` is allowed
 /// (prepared statements); in `COM_QUERY` it is left to the PoC, which reports Go's 1064.
 pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &'static str> {
+    let mut v = Walker {
+        allow_params,
+        has_subquery: false,
+        reads_tidb_current_ts: false,
+    };
+    ast_precheck_inner(sel, &mut v)?;
+    // Lazy statement read-TS resolution in `Session` retries planning after activating the
+    // transaction when an uncorrelated subquery reads TiKV; any `@@tidb_current_ts` evaluated
+    // before that subquery would see a non-zero TS instead of Go's 0. Keep the combination on
+    // the PoC so results stay identical to Go.
+    if v.has_subquery && v.reads_tidb_current_ts {
+        return Err("tidb_current_ts with subquery");
+    }
+    Ok(())
+}
+
+fn ast_precheck_inner(sel: &SelectStmt, v: &mut Walker) -> Result<(), &'static str> {
     if sel.kind != SelectStmtKind::Select {
         return Err("TABLE / VALUES statement");
     }
@@ -48,9 +65,8 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     if sel.select_into_opt.is_some() {
         return Err("SELECT INTO");
     }
-    let v = Walker { allow_params };
     if let Some(from) = &sel.from {
-        table_refs(&from.table_refs, &v)?;
+        table_refs(&from.table_refs, v)?;
     }
     for f in &sel.fields.fields {
         if let Some(e) = &f.expr {
@@ -106,8 +122,10 @@ pub(super) fn show_precheck(
     {
         return Err(super::Reason::Kind);
     }
-    let v = Walker {
+    let mut v = Walker {
         allow_params: false,
+        has_subquery: false,
+        reads_tidb_current_ts: false,
     };
     if let Some(t) = &show.table {
         table_name(t).map_err(super::Reason::Ast)?;
@@ -124,6 +142,9 @@ pub(super) fn show_precheck(
             v.expr(o).map_err(super::Reason::Ast)?;
         }
     }
+    if v.has_subquery && v.reads_tidb_current_ts {
+        return Err(super::Reason::Ast("tidb_current_ts with subquery"));
+    }
     Ok(())
 }
 
@@ -132,9 +153,9 @@ pub(super) fn show_precheck(
 /// VSJ-12). A derived table's `SELECT` is checked like the statement itself (no CTE, set
 /// operation, window, ...); a derived set operation is rejected.
 /// Subqueries in expressions (D09.6) are admitted and their inner `SELECT` goes through the
-/// same check; unported subquery execution shapes (Apply / MaxOneRow / EvalSubqueryFirstRow /
-/// outer-semi / NAAJ) return `Blocked` from the planner or executor builder before opening.
-fn table_refs(j: &tidb_parser::ast::Join, v: &Walker) -> Result<(), &'static str> {
+/// same check; unported subquery execution shapes (Apply / MaxOneRow / outer-semi / NAAJ)
+/// return `Blocked` from the planner or executor builder before opening.
+fn table_refs(j: &tidb_parser::ast::Join, v: &mut Walker) -> Result<(), &'static str> {
     match &j.left {
         Some(node) => result_set_node(node, v)?,
         None => return Err("unported syntax"),
@@ -150,18 +171,18 @@ fn table_refs(j: &tidb_parser::ast::Join, v: &Walker) -> Result<(), &'static str
 
 /// One side of a join: a base table (with or without an alias), a derived table or a nested
 /// join.
-fn result_set_node(n: &ResultSetNode, v: &Walker) -> Result<(), &'static str> {
+fn result_set_node(n: &ResultSetNode, v: &mut Walker) -> Result<(), &'static str> {
     match n {
         ResultSetNode::TableName(t) => table_name(t),
         ResultSetNode::TableSource(ts) => match &ts.source {
             ResultSetNode::TableName(t) => table_name(t),
             ResultSetNode::Join(inner) => table_refs(inner, v),
-            ResultSetNode::Select(sel) => ast_precheck(sel, v.allow_params),
+            ResultSetNode::Select(sel) => ast_precheck_inner(sel, v),
             ResultSetNode::SetOpr(_) => Err("set operation"),
             ResultSetNode::TableSource(_) | ResultSetNode::Unported(_) => Err("unported syntax"),
         },
         ResultSetNode::Join(inner) => table_refs(inner, v),
-        ResultSetNode::Select(sel) => ast_precheck(sel, v.allow_params),
+        ResultSetNode::Select(sel) => ast_precheck_inner(sel, v),
         ResultSetNode::SetOpr(_) => Err("set operation"),
         ResultSetNode::Unported(_) => Err("unported syntax"),
     }
@@ -176,10 +197,12 @@ fn table_name(t: &TableName) -> Result<(), &'static str> {
 
 struct Walker {
     allow_params: bool,
+    has_subquery: bool,
+    reads_tidb_current_ts: bool,
 }
 
 impl Walker {
-    fn exprs<'a>(&self, es: impl IntoIterator<Item = &'a Expr>) -> Result<(), &'static str> {
+    fn exprs<'a>(&mut self, es: impl IntoIterator<Item = &'a Expr>) -> Result<(), &'static str> {
         es.into_iter().try_for_each(|e| self.expr(e))
     }
 
@@ -188,11 +211,18 @@ impl Walker {
     ///
     /// TODO(VS1-22): operators (`a + b`, `a = b`) are left to the planner; the expression
     /// rewriter maps them to functions and returns `Blocked` for unported ones.
-    fn expr(&self, e: &Expr) -> Result<(), &'static str> {
+    fn expr(&mut self, e: &Expr) -> Result<(), &'static str> {
         match e {
-            Expr::Subquery(sq) => result_set_node(&sq.query, self),
-            Expr::Exists(ex) => self.expr(&ex.sel),
+            Expr::Subquery(sq) => {
+                self.has_subquery = true;
+                result_set_node(&sq.query, self)
+            }
+            Expr::Exists(ex) => {
+                self.has_subquery = true;
+                self.expr(&ex.sel)
+            }
             Expr::CompareSubquery(cs) => {
+                self.has_subquery = true;
                 self.expr(&cs.l)?;
                 self.expr(&cs.r)
             }
@@ -260,10 +290,20 @@ impl Walker {
             }
             Expr::Row(r) => self.exprs(&r.values),
             Expr::SetCollation(s) => self.expr(&s.expr),
-            // User-defined `@var` requires D08.9 getvar/setvar; system variables `@@var` run on
-            // the new stack (`expression_rewriter::rewrite_system_variable`).
+            // User-defined `@var` requires D08.9 getvar/setvar; keeping user-variable writes
+            // (along with side-effecting functions such as `sleep` / `nextval`) blocked inside
+            // subqueries also preserves retry safety for `EvalSubqueryFirstRow`, because a
+            // compile-time retry after lazy `GetStmtReadTS` (or fallback after a compile-time
+            // block) re-evaluates any dual subquery planned before the first KV subquery.
+            // System variables `@@var` run on the new stack (`expression_rewriter::rewrite_system_variable`),
+            // except `@@tidb_current_ts` combined with a subquery (checked at the top level).
             Expr::Variable(v) if !v.is_system => Err("variable"),
-            Expr::Variable(_) => Ok(()),
+            Expr::Variable(v) => {
+                if v.name.eq_ignore_ascii_case("tidb_current_ts") {
+                    self.reads_tidb_current_ts = true;
+                }
+                Ok(())
+            }
             Expr::MatchAgainst(m) => self.expr(&m.against),
             Expr::Column(_)
             | Expr::Value(_)

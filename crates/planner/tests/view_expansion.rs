@@ -504,6 +504,7 @@ fn plan_sql(
         session_manager: None,
         domain_accessor: None,
         stats_handle: None,
+        eval_subquery_first_row: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)
 }
@@ -942,6 +943,7 @@ fn prepared_plan_cache_refreshes_definer_privileges_after_view_redefine() {
             session_manager: None,
             domain_accessor: None,
             stats_handle: None,
+            eval_subquery_first_row: None,
         };
         vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
         let _ = get_plan_from_plan_cache_with_privs(

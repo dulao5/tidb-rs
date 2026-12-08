@@ -185,7 +185,14 @@ pub struct SessCtx {
     /// statement entry (matching `pkg/server/conn.go:2113` / `conn_stmt.go:237`) and filled
     /// atomically by `tidb-store` across KV, PD, and backoff waits.
     pub(crate) kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
+    /// Resolved `(stmt_read_ts, snapshot)` populated on demand during the compile loop when an
+    /// uncorrelated subquery evaluated via `EvalSubqueryFirstRow` accesses TiKV, ensuring the
+    /// subquery and outer statement share the same snapshot timestamp. Cleared after compile.
+    pub(crate) subquery_read_ts: Option<SubqueryReadTsSnapshot>,
 }
+
+/// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
+type SubqueryReadTsSnapshot = (u64, Result<Arc<dyn tidb_kv::kv::Snapshot>, Error>);
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
 /// exception A3, whose spec is not confirmed, so this stand-in holds no plan (every lookup of
@@ -2159,7 +2166,71 @@ impl SessionContext for SessionCore {
             session_manager: self.sctx.session_manager.clone(),
             domain_accessor,
             stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
+            eval_subquery_first_row: None,
         }
+    }
+    // glue: N2 lazy EvalSubqueryFirstRow hook builder
+    fn build_eval_subquery_first_row(
+        &self,
+        base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
+    ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
+        let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
+        let sub_shared = SubquerySessionShared {
+            store: Arc::clone(&self.sctx.store),
+            store_wired: self.sctx.store_wired,
+            copr_vars: self.sctx.copr_vars(),
+            has_runaway_rule: self.has_runaway_rule(),
+            killer: Arc::clone(&self.sctx.killer),
+            kill_cancel: self.sctx.kill_cancel.clone(),
+            session_manager: self.sctx.session_manager.clone(),
+            stmt_exec_details: self.sctx.stmt_exec_details,
+            kv_exec_details: Arc::clone(&self.sctx.kv_exec_details),
+            mem_exceed_log_hook: Arc::clone(&self.sctx.mem_exceed_log_hook),
+            info_schema: self.sctx.get_info_schema(),
+            domain_info_schema: self
+                .get_domain_info_schema()
+                .unwrap_or_else(|| self.sctx.get_domain_info_schema()),
+            txn_scope: self.get_txn_scope(),
+            read_replica_scope: self.get_read_replica_scope(),
+            is_stmt_staleness: self.is_stmt_staleness(),
+            exec_pool: self.sctx.exec_pool.clone(),
+            ddl_owner_fn: self.sctx.ddl_owner_fn.clone(),
+            refresh_expr_ctx,
+            plan_ctx: base_plan_ctx.clone(),
+            read_ts: self.sctx.subquery_read_ts.clone(),
+        };
+        Some(Arc::new(
+            move |vars: &mut SessionVars,
+                  plan: &tidb_planner::PhysicalPlanRef,
+                  _is: Option<&tidb_planner::core::preprocess::InfoSchemaHandle>| {
+                let is_v2 = Arc::clone(&sub_shared.info_schema);
+                let mut sub_sctx = SubquerySessionCtx {
+                    vars,
+                    shared: &sub_shared,
+                };
+                let fut =
+                    tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle)
+                        if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(|| handle.block_on(fut))
+                    }
+                    Ok(_) => {
+                        // On a current-thread tokio runtime, `futures::executor::block_on`
+                        // cannot drive the tokio I/O reactor and would deadlock on a TiKV RPC.
+                        if tidb_planner::physicalop::physical_plan_reads_kv(plan.as_ref()) {
+                            return Err(tidb_base::errors::new(
+                                "EvalSubqueryFirstRow cannot execute a KV subquery on a current-thread tokio runtime",
+                            ));
+                        }
+                        futures::executor::block_on(fut)
+                    }
+                    Err(_) => futures::executor::block_on(fut),
+                }
+            },
+        ))
     }
     // glue: interface method sessiontxn.TxnManager.GetSnapshotWithStmtReadTS
     fn get_snapshot_with_stmt_read_ts(
@@ -2224,6 +2295,225 @@ impl SessionContext for SessionCore {
             Some(pm) => pm.db_is_visible(&self.sctx.vars.active_roles, db),
             None => true,
         }
+    }
+}
+
+/// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
+/// subquery during planning (`EvalSubqueryFirstRow`).
+// glue: N2 subquery evaluation context parts without cyclic Arc or &mut SessionCore alias
+struct SubquerySessionShared {
+    store: Arc<dyn Storage>,
+    store_wired: bool,
+    copr_vars: tidb_kv::copr::Variables,
+    has_runaway_rule: bool,
+    killer: Arc<SqlKiller>,
+    kill_cancel: KillCancel,
+    session_manager: Option<Arc<dyn SessionManager>>,
+    stmt_exec_details: Option<tidb_execdetails::execdetails::StmtExecDetails>,
+    kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
+    mem_exceed_log_hook: tidb_memory::action::LogHook,
+    info_schema: InfoSchemaRef,
+    domain_info_schema: InfoSchemaRef,
+    txn_scope: String,
+    read_replica_scope: String,
+    is_stmt_staleness: bool,
+    exec_pool: Option<tidb_runtime::pool::ExecPool>,
+    ddl_owner_fn: Option<tidb_executor::table_reader::GetDDLOwnerFn>,
+    refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn,
+    plan_ctx: tidb_planner::planctx::SessionPlanCtx,
+    read_ts: Option<SubqueryReadTsSnapshot>,
+}
+
+/// Lightweight [`SessionContext`] borrowing the active statement's `&mut SessionVars` alongside
+/// [`SubquerySessionShared`] so `tidb_executor::select::eval_subquery_first_row` can build and
+/// execute an uncorrelated subquery's physical plan during `Compiler::compile`.
+// glue: N2 SessionContext adapter for EvalSubqueryFirstRow
+struct SubquerySessionCtx<'a> {
+    vars: &'a mut SessionVars,
+    shared: &'a SubquerySessionShared,
+}
+
+impl SessionContext for SubquerySessionCtx<'_> {
+    fn get_session_vars(&self) -> &SessionVars {
+        self.vars
+    }
+    fn get_session_vars_mut(&mut self) -> &mut SessionVars {
+        self.vars
+    }
+    fn sql_killer(&self) -> Arc<SqlKiller> {
+        Arc::clone(&self.shared.killer)
+    }
+    fn kill_cancel(&self) -> KillCancel {
+        self.shared.kill_cancel.clone()
+    }
+    fn stmt_exec_details(&self) -> Option<tidb_execdetails::execdetails::StmtExecDetails> {
+        self.shared.stmt_exec_details
+    }
+    fn kv_exec_details_handle(&self) -> Option<Arc<tidb_execdetails::clientgo::AtomicExecDetails>> {
+        Some(Arc::clone(&self.shared.kv_exec_details))
+    }
+    fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
+        self.shared.session_manager.clone()
+    }
+    fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
+        Some(Arc::clone(&self.shared.mem_exceed_log_hook))
+    }
+    fn get_stmt_read_ts(&mut self) -> BoxFuture<'_, Result<u64, Error>> {
+        let res = self
+            .shared
+            .read_ts
+            .as_ref()
+            .map(|(ts, _)| *ts)
+            .ok_or_else(tidb_executor::select::err_subquery_needs_read_ts);
+        async move { res }.boxed()
+    }
+    fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
+        Some(Arc::clone(&self.shared.info_schema))
+    }
+    fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
+        Some(Arc::clone(&self.shared.domain_info_schema))
+    }
+    fn get_txn_scope(&self) -> String {
+        self.shared.txn_scope.clone()
+    }
+    fn get_read_replica_scope(&self) -> String {
+        self.shared.read_replica_scope.clone()
+    }
+    fn is_stmt_staleness(&self) -> bool {
+        self.shared.is_stmt_staleness
+    }
+    fn txn_start_ts(&mut self) -> Result<Option<u64>, Error> {
+        Ok(self.shared.read_ts.as_ref().map(|(ts, _)| *ts))
+    }
+    fn set_process_info(
+        &mut self,
+        _sql: &str,
+        _t: SystemTime,
+        _command: u8,
+        _max_execution_time: u64,
+    ) {
+    }
+    fn advise_optimize_with_plan_and_then_warm_up(&mut self, _plan: &Plan) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_expr_ctx(&self) -> tidb_sessionctx::exprctx::ExprContextRef {
+        (self.shared.refresh_expr_ctx)(self.vars)
+    }
+    fn get_dist_sql_ctx(&self) -> Arc<tidb_sessionctx::distsql_ctx::DistSQLContext> {
+        let vars = &*self.vars;
+        let sc = vars.stmt_ctx();
+        let has_runaway_rule = self.shared.has_runaway_rule;
+        sc.get_or_init_dist_sql_from_cache(|| {
+            let client = self
+                .shared
+                .store_wired
+                .then(|| self.shared.store.get_client());
+            let warn_handler: tidb_base::contextutil::WarnAppenderRef = sc.warn_handler();
+            Arc::new(tidb_sessionctx::distsql_ctx::DistSQLContext {
+                warn_handler: Some(warn_handler),
+                in_restricted_sql: sc.in_restricted_sql,
+                client,
+                enabled_rate_limit_action: vars.enabled_rate_limit_action,
+                enable_chunk_rpc: vars.enable_chunk_rpc,
+                original_sql: sc.original_sql.clone(),
+                kv_vars: self.shared.copr_vars.clone(),
+                session_mem_tracker: Some(Arc::clone(&vars.mem_root)),
+                location: sc.time_zone(),
+                runtime_stats_coll: sc.runtime_stats_coll.clone(),
+                sql_killer: Some(Arc::clone(&self.shared.killer)),
+                kill_cancel: Some(self.shared.kill_cancel.clone()),
+                cpu_usage: Arc::clone(&vars.sql_cpu_usages),
+                err_ctx: sc.err_ctx(),
+                dist_sql_concurrency: vars.dist_sql_scan_concurrency() as isize,
+                replica_read_type: vars.get_replica_read(),
+                weak_consistency: sc.weak_consistency,
+                rc_check_ts: sc.rc_check_ts,
+                not_fill_cache: sc.not_fill_cache,
+                task_id: sc.task_id,
+                priority: sc.priority,
+                resource_group_tagger: Some(sc.get_resource_group_tagger()),
+                enable_paging: vars.enable_paging,
+                min_paging_size: vars.min_paging_size as isize,
+                max_paging_size: vars.max_paging_size as isize,
+                request_source_type: vars.request_source_type.clone(),
+                explicit_request_source_type: vars.explicit_request_source_type.clone(),
+                store_batch_size: vars.store_batch_size as isize,
+                resource_group_name: sc.resource_group_name.clone(),
+                load_based_replica_read_threshold: std::time::Duration::from_nanos(
+                    vars.load_based_replica_read_threshold.max(0) as u64,
+                ),
+                has_runaway_rule,
+                tikv_client_read_timeout: vars.get_tikv_client_read_timeout(),
+                replica_closest_read_threshold: vars.replica_closest_read_threshold,
+                connection_id: vars.connection_id,
+                session_alias: vars.session_alias.clone(),
+                exec_details: Arc::clone(&sc.sync_exec_details),
+                kv_exec_details: Some(Arc::clone(&self.shared.kv_exec_details)),
+                try_cop_lite_worker: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            })
+        })
+    }
+    fn get_build_pb_ctx(&self) -> Result<Arc<tidb_sessionctx::planctx::BuildPBContext>, Error> {
+        let vars = &*self.vars;
+        let sc = vars.stmt_ctx();
+        let cached = sc.get_or_init_build_pb_ctx_from_cache(|| {
+            Arc::new(tidb_sessionctx::planctx::BuildPBContext {
+                expr_ctx: (self.shared.refresh_expr_ctx)(vars)
+                    as tidb_sessionctx::exprctx::BuildContextRef,
+                client: self.shared.store.get_client(),
+                tiflash_fast_scan: vars.tiflash_fast_scan,
+                tiflash_fine_grained_shuffle_batch_size: vars
+                    .tiflash_fine_grained_shuffle_batch_size,
+                group_concat_max_len: vars.group_concat_max_len,
+                in_explain_stmt: sc.in_explain_stmt,
+                warn_handler: Some(sc.warn_handler() as tidb_base::contextutil::WarnAppenderRef),
+                extra_warnghandler: Some(
+                    Arc::clone(&sc.extra_warn_handler) as tidb_base::contextutil::WarnAppenderRef
+                ),
+            })
+        });
+        Ok(cached
+            .downcast::<tidb_sessionctx::planctx::BuildPBContext>()
+            .expect("StatementContext build_pb_ctx_cache holds BuildPBContext"))
+    }
+    fn get_ranger_ctx(&self) -> Arc<tidb_sessionctx::ranger::context::RangerContext> {
+        let vars = &*self.vars;
+        let sc = vars.stmt_ctx();
+        Arc::new(tidb_sessionctx::ranger::context::RangerContext {
+            type_ctx: sc.type_ctx(),
+            err_ctx: sc.err_ctx(),
+            expr_ctx: (self.shared.refresh_expr_ctx)(vars)
+                as tidb_sessionctx::exprctx::BuildContextRef,
+            range_fallback_handler: Arc::clone(&sc.range_fallback_handler),
+            plan_cache_tracker: Arc::clone(&sc.plan_cache_tracker),
+            optimizer_fix_control: vars.get_optimizer_fix_control_map().clone(),
+            use_cache: false,
+            in_prepared_plan_building: sc.in_prepared_plan_building,
+            regard_null_as_point: vars.regard_null_as_point,
+            opt_prefix_index_single_scan: vars.opt_prefix_index_single_scan,
+        })
+    }
+    fn get_info_schema(&self) -> Option<InfoSchemaRef> {
+        Some(Arc::clone(&self.shared.info_schema))
+    }
+    fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
+        self.shared.plan_ctx.clone()
+    }
+    fn get_snapshot_with_stmt_read_ts(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Arc<dyn tidb_kv::kv::Snapshot>, Error>> {
+        let res = match &self.shared.read_ts {
+            Some((_, Ok(snap))) => Ok(Arc::clone(snap)),
+            Some((_, Err(err))) => Err(err.clone()),
+            None => Err(tidb_executor::select::err_subquery_needs_read_ts()),
+        };
+        async move { res }.boxed()
+    }
+    fn exec_pool(&self) -> Option<tidb_runtime::pool::ExecPool> {
+        self.shared.exec_pool.clone()
+    }
+    fn get_ddl_owner_fn(&self) -> Option<tidb_executor::table_reader::GetDDLOwnerFn> {
+        self.shared.ddl_owner_fn.as_ref().map(Arc::clone)
     }
 }
 
@@ -2443,6 +2733,7 @@ impl Session {
                     kv_exec_details: Arc::new(
                         tidb_execdetails::clientgo::AtomicExecDetails::default(),
                     ),
+                    subquery_read_ts: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -3183,7 +3474,11 @@ impl Session {
         // On a synchronous SIEVE table-cache miss in `GetLatestIndexInfo` / MDL fallback, warm
         // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
         self.core.sctx.nonexistent_domain_tables.clear();
+        self.core.sctx.subquery_read_ts = None;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
+        let preprocess_sub_queries_before = self.core.sctx.vars.preprocess_sub_queries;
+        let duration_preprocess_sub_query_before =
+            self.core.sctx.vars.duration_preprocess_sub_query;
         let mdl_before: std::collections::HashSet<i64> = self
             .core
             .sctx
@@ -3197,6 +3492,7 @@ impl Session {
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
+        let mut subquery_read_ts_resolved = false;
         let stmt = loop {
             let cur_stmt = pending_stmt
                 .take()
@@ -3226,6 +3522,39 @@ impl Session {
                     break Ok(exec_stmt);
                 }
                 Err((Some(returned_stmt), err)) => {
+                    if !subquery_read_ts_resolved
+                        && tidb_executor::select::is_subquery_needs_read_ts(&err)
+                    {
+                        // Retry planning once with the statement's shared read TS resolved.
+                        // Re-planning re-evaluates any dual subquery planned before the first KV
+                        // subquery; this stays semantically identical to Go because the router
+                        // precheck keeps side-effecting expressions (`@var := ...`, `sleep`,
+                        // `nextval`) and `@@tidb_current_ts`+subquery off the new stack.
+                        subquery_read_ts_resolved = true;
+                        let ts = match self.core.get_stmt_read_ts().await {
+                            Ok(ts) => ts,
+                            Err(e) => break Err(e),
+                        };
+                        let snap = self.core.get_snapshot_with_stmt_read_ts().await;
+                        self.core.sctx.subquery_read_ts = Some((ts, snap));
+                        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+                        {
+                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+                        }
+                        {
+                            let sc = self.core.sctx.vars.stmt_ctx();
+                            let _ = sc.truncate_warnings(warn_count_before);
+                            let _ = sc
+                                .extra_warn_handler
+                                .truncate_warnings(extra_warn_count_before);
+                        }
+                        self.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                        self.core.sctx.vars.duration_preprocess_sub_query =
+                            duration_preprocess_sub_query_before;
+                        self.core.reset_plan_ctx();
+                        pending_stmt = Some(returned_stmt);
+                        continue;
+                    }
                     match handle_sieve_miss_retry(
                         &mut self.core,
                         &err,
@@ -3292,6 +3621,7 @@ impl Session {
             }
         };
         self.core.sctx.nonexistent_domain_tables.clear();
+        self.core.sctx.subquery_read_ts = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
@@ -3551,8 +3881,12 @@ impl Session {
         }
 
         core.sctx.nonexistent_domain_tables.clear();
+        core.sctx.subquery_read_ts = None;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
+        let preprocess_sub_queries_before = core.sctx.vars.preprocess_sub_queries;
+        let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
         let mut retries = 0usize;
+        let mut subquery_read_ts_resolved = false;
         let (prepare_exec, res) = loop {
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
@@ -3563,6 +3897,29 @@ impl Session {
             let Err(err) = res else {
                 break (prepare_exec, res);
             };
+            if !subquery_read_ts_resolved && tidb_executor::select::is_subquery_needs_read_ts(&err)
+            {
+                // Retry PREPARE once with the statement's shared read TS resolved (see retry
+                // safety invariant in `Session::execute_stmt_started`).
+                subquery_read_ts_resolved = true;
+                let ts = match core.get_stmt_read_ts().await {
+                    Ok(ts) => ts,
+                    Err(e) => break (prepare_exec, Err(e)),
+                };
+                let snap = core.get_snapshot_with_stmt_read_ts().await;
+                core.sctx.subquery_read_ts = Some((ts, snap));
+                {
+                    let sc = core.sctx.vars.stmt_ctx();
+                    let _ = sc.truncate_warnings(warn_count_before);
+                    let _ = sc
+                        .extra_warn_handler
+                        .truncate_warnings(extra_warn_count_before);
+                }
+                core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+                core.reset_plan_ctx();
+                continue;
+            }
             match handle_sieve_miss_retry(
                 core,
                 &err,
@@ -3578,6 +3935,7 @@ impl Session {
             }
         };
         core.sctx.nonexistent_domain_tables.clear();
+        core.sctx.subquery_read_ts = None;
         // Rollback even if err is nil.
         core.rollback_on_error();
         let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());
