@@ -1415,7 +1415,7 @@ impl<'ast> PlanBuilder<'ast> {
         ctx: &mut PlanCtx<'_>,
         mut p: PlanId,
         col0_name: CIStr,
-        pattern_expr: &Expr,
+        pattern_expr: &'ast Expr,
     ) -> Result<PlanId, Error> {
         self.opt_flag |= FlagPredicatePushDown;
         self.opt_flag |= FlagDeriveTopNFromWindow;
@@ -1442,22 +1442,27 @@ impl<'ast> PlanBuilder<'ast> {
                 escape_explicit: false,
                 is_like: true,
             }));
-            let mut repl = crate::core::expression_rewriter::ColReplacements::new();
+            let mut repl = ColReplacements::new();
             if let Expr::PatternLike(ref pl) = like_expr
                 && let Expr::Column(ref placeholder_col) = pl.pattern
             {
-                repl.insert(ByAddr::new(&**placeholder_col), pattern_expr);
+                repl.insert(
+                    ByAddr::new(&**placeholder_col),
+                    VisitExpr::Ast(pattern_expr),
+                );
             }
             let mut expressions = Vec::with_capacity(1);
-            if let Some(expr) = self.rewrite_with_col_replacements(
-                &*ctx.expr_ctx,
-                Some(&mut *ctx.vars),
-                &like_expr,
-                rewrite_plan(&ctx.arena, p),
+            let (expr, np) = self.rewrite_with_preprocess_in_plan(
+                ctx,
+                VisitExpr::Local(&like_expr),
+                p,
+                None,
                 None,
                 Some(&repl),
                 false,
-            )? {
+            )?;
+            p = np;
+            if let Some(expr) = expr {
                 expressions.push(expr);
             }
             self.finish_selection_from_expressions(ctx, &mut p, selection, &expressions)
