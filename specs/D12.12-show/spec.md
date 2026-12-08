@@ -1,6 +1,6 @@
 # D12.12 SHOW 语句（新栈）：spec
 
-状态：维护者已确认切片方案（2026-12-08，`SHOW1A` 实现中）。基线：Go TiDB v8.5.8（`8b857efa2`）。
+状态：维护者已确认切片方案（2026-12-08，`SHOW1A` 已合并，`SHOW1B` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
 依据：[CONSTITUTION.md](../../CONSTITUTION.md)（第一条 Go v8.5.8 是规格、第四条 3 边界桩、第五条 不支持就报错、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 3 边界桩、8 defer 顺序、9 共享计划不可变、11 生产调用方、13 原型冻结、15 WIP 上限）、[N1 spec](../exceptions/N1-plan-expr-repr/spec.md)（计划树表示）、[N2 spec](../exceptions/N2-session-split/spec.md)（执行器不持有会话）、[N13 spec](../exceptions/N13-shared-metadata/spec.md)（共享元数据只读）、[VS1 计划](../VS1-vertical-slice/plan.md) §4.3–§4.6（路由器与上一条语句状态）。任务表：[tasks.md](tasks.md)。
 
 ---
@@ -114,6 +114,24 @@
 
 ---
 
+## 1.6 `SHOW1B` 逐层核对（`D06.2`、`D09.16`、`D12.12`）
+
+1. **`D06.2` 只读 `NextGlobalAutoID` 分配器切片**（`crates/infoschema/src/autoid/`）：
+   - `StoreAllocator`（`pkg/meta/autoid/autoid.go:265-486`）：通过 `run_in_new_txn`（`InternalTxnMeta` 只读内部事务）读取 TiKV meta 哈希中的 `RowID`（`AutoTableIDKey`）、`IncrementID`（`TableInfoVersion5` 起读 `AutoIncrementIDKey`，旧版本表共用 `AutoTableIDKey`）、`RandomID`（`AutoRandomTableIDKey`）与 `SequenceValue`（`SequenceKey`），按 `is_unsigned` 执行无符号或有符号 `+ 1`。
+   - `InMemoryAllocator` 与 `table_allocators_for_read`（`pkg/meta/autoid/memid.go:25-159`、`pkg/table/tblsession/table.go:50-61`）：Go 对 `TempTableGlobal` 在 `tbl.Allocators(e.Ctx().GetTableCtx())` 中总是经 `AlternativeAllocators -> GetTemporaryTable` 返回单个 `RowIDAllocType` 的 `inMemoryAllocator`（按 `tblInfo.AutoIncID - 1` 初始化，`SepAutoInc = false`），不访问 TiKV；`table_allocators_for_read` 复现这一行为，使 `SHOW CREATE TABLE` 与 `SHOW TABLE ... NEXT_ROW_ID` 在全局临时表上均与 Go 逐字节一致。
+   - `SinglePointAlloc`（`pkg/meta/autoid/autoid_service.go:59, 349-354`）：`AUTO_ID_CACHE = 1` 且 `TableInfo.Version >= 5` 时，`AutoIncrementType` 分配器在 Go 中通过 gRPC 向 `autoid_service` leader 查询内存中维护的下一个自增 ID（`autoid_service` 先将 4000 号段的上界持久化到 TiKV，再从 leader 内存逐个分配，因此 TiKV meta 中的 `IncrementID` 超前于真实下一个自增 ID）；在 `autoid_service` gRPC 客户端（`ClientDiscover`）移植前，`SinglePointAlloc` 通过 `check_read_supported` / `next_global_auto_id` 返回显式 `blocked("D06.2", ...)`（错误 `1235`），绝不返回错误的超前计数值。
+   - **建表期边界前置（`Executor::open` 之前）**：`ExecutorBuilder::build_show`（针对 `SHOW CREATE TABLE`）与 `ExecutorBuilder::build_show_next_row_id` 在 `open` 之前调用预检查，使 `AUTO_ID_CACHE = 1` 的 `SinglePointAlloc`（`blocked-by:D06.2`）以及带表达式默认值的 `TIMESTAMP` 列（`get_col_default_expr_value`，`blocked-by:D09.2`）均在执行器打开前终止，确保 `--new-stack=fallback` 无副作用恢复 `StmtCheckpoint` 并回退到原型。
+2. **`SHOW CREATE TABLE` 与 `AppendPartitionInfo`**（`pkg/executor/show.go:1064-1496, 1566-1585`、`pkg/ddl/executor.go:934-949`、`pkg/ddl/partition.go:5028-5194`）：
+   - 视图与序列分流：`tableInfo.IsView()` 复用 `fetchShowCreateTable4View` 并输出 4 列 `[Name, Create View, character_set_client, collation_connection]`；`tableInfo.IsSequence()` 复用 `ConstructResultOfShowCreateSequence` 并输出 2 列。
+   - 列定义：隐藏列跳过；字符集与排序规则按表默认与字符集默认双重比对决定是否显式输出 `CHARACTER SET` / `COLLATE`；生成列（`VIRTUAL` / `STORED`）不输出默认值；`TypeBit` 默认值保留 `DefaultValueBit` 原始非 UTF-8 字节送入 `BinaryLiteral::to_bit_literal_string(true)`；非零 `TIMESTAMP` 字面量默认值通过 `table::column::get_col_default_value` 按会话时区转换；`ON UPDATE CURRENT_TIMESTAMP` 附带 `optional_fsp`；`IsAutoRandomColumnID` 支持 `PKIsHandle` 与 `IsCommonHandle` 聚簇主键并区分默认/自定义 `AutoRandomRangeBits`。
+   - 索引、外键、检查约束与表级选项：聚簇 `PKIsHandle` 主键、公开索引（含前缀长度、隐藏列函数索引、`VECTOR INDEX ((<FN>(<col>)))`、`WHERE` 条件索引、`/*!80000 INVISIBLE */`、`/*T![clustered_index] CLUSTERED|NONCLUSTERED */`、`/*T![global_index] GLOBAL */`）、外键（同库省略库名、跨库带 `<ref_schema>.<ref_table>`、`ON DELETE`/`ON UPDATE`、`< FKVersion1` 的 `/* FOREIGN KEY INVALID */`）、公开 `CHECK` 约束（含 `/*!80016 NOT ENFORCED */`）、`DEFAULT CHARSET`/`COLLATE`（`binary` 省略 `COLLATE`）、`COMPRESSION`、`AUTO_INCREMENT`（`> 1` 时输出）、`AUTO_ID_CACHE`、`AUTO_RANDOM_BASE`（`> 1` 时输出）、`SHARD_ROW_ID_BITS` + `PRE_SPLIT_REGIONS`、`COMMENT`、`ON COMMIT DELETE ROWS`、`PLACEMENT POLICY`、`/* CACHED ON */`、`TTL` / `TTL_ENABLE` / `TTL_JOB_INTERVAL`、`AFFINITY`，以及 `AppendPartitionInfo` / `AppendPartitionDefs` / `hexIfNonPrint`（覆盖 `HASH`、`KEY`、`RANGE`、`RANGE COLUMNS`、`LIST`、`LIST COLUMNS`、`DEFAULT` 分区与控制字符转义/十六进制回退）。
+3. **`SHOW TABLE ... NEXT_ROW_ID`**（`pkg/planner/core/common_plans.go:81`、`planbuilder.go:3370-3378, 3740-3744`、`pkg/executor/builder.go:382-388`、`show_next_row_id.go:28-96`）：
+   - 规划器构造非逻辑计划节点 `ShowNextRowID`（`TP() == ""`，输出 5 列 `DB_NAME`、`TABLE_NAME`、`COLUMN_NAME`、`NEXT_GLOBAL_ROW_ID`、`ID_TYPE`）并登记表级 `SelectPriv`（`ErrPrivilegeCheckFail`）。
+   - `ShowNextRowIDExec` 从 `domain.InfoSchema()` 取最新表对象与 `table_allocators_for_read`，按顺序输出每个分配器的下一个全局 ID。
+4. **`tools/ab` 会话级 `HYPO INDEX` 跳过**：`CREATE [UNIQUE] INDEX ... TYPE HYPO` 仅在写节点 `A` 的会话内存中生效（不落盘 TiKV），`tools/ab` 按连接追踪每张表上的活动虚拟索引，在 `DROP HYPO INDEX` / `DROP TABLE` 清除前跳过该表上的 `SHOW CREATE TABLE` 与 `SHOW INDEX`，清除后恢复双端比对。
+
+---
+
 ## 2. 已知差异
 
 | 位置 | Go v8.5.8 行为 | tidb-rs 行为 | 原因与影响 |
@@ -121,7 +139,12 @@
 | `pkg/executor/show.go:163-180` | `ShowExec.fetchAll` 临时将 `SessionVars.SelectLimit` 设为 `math.MaxUint64` 并 `defer` 恢复，防止内部 `ExecRestrictedSQL` 子查询被截断 | `SHOW1A` 不保存/修改 `SessionVars`（`N2` 执行器不持有会话，且本切片无 `ExecRestrictedSQL` 调用） | 用户不可见；后续接入内部 SQL 时通过受限执行选项隔离 `SelectLimit` |
 | `pkg/executor/show.go:142-153` | `ShowExec.Next` 原地修改 `e.Schema().Columns[colIdx].RetType.SetFlen(valLen)`（与 `PhysicalShow` 共享指针） | `ShowExec` 在自身克隆的 `Schema` 上更新 `flen`，`RecordSet::fields` 从运行中执行器树读取最新列宽，`PhysicalShow` 保持不可变（`N13` / 规则 9） | 线协议列定义 `ColumnLength` 与 Go 逐字节一致，无外部差异 |
 | `pkg/planner/core/preprocess.go:537-539` | `ShowCreateView` / `ShowCreateSequence` 调用 `DetachLocalTemporaryTableInfoSchema` 剥离本地临时表 | 只读节点无本地临时表叠加层，`InfoSchema` 天然只含持久化与虚拟元数据 | 外部行为一致 |
-| `pkg/executor/builder.go:886`、`pkg/executor/show.go:182-298` | `buildShow` 构造所有 `ShowStmtType`，未实现的分支在 `fetchAll` 返回空集 | `SHOW1A` 尚未移植的 `ShowStmtType` 在 `buildShow`（`open` 前）返回 `blocked("D12.12", ...)`（错误 `1235`） | 移植期临时边界桩（宪章第四条 3）；`fallback` 模式自动退回原型，随 `SHOW1B`–`SHOW5` 逐批消除 |
+| `pkg/executor/builder.go:886`、`pkg/executor/show.go:182-298` | `buildShow` 构造所有 `ShowStmtType`，未实现的分支在 `fetchAll` 返回空集 | 尚未移植的 `ShowStmtType` 在 `buildShow`（`open` 前）返回 `blocked("D12.12", ...)`（错误 `1235`） | 移植期临时边界桩（宪章第四条 3）；`fallback` 模式自动退回原型，随 `SHOW2`–`SHOW5` 逐批消除 |
+| `pkg/executor/show.go:1233-1248` | `constructResultOfShowCreateTable` 将 `SessionVars.HypoIndexes` 追加到公开索引列表末尾 | 只读节点不执行 `CREATE INDEX ... TYPE HYPO`，会话无 `HypoIndexes`；混合集群测试由 `tools/ab` 在虚拟索引存活期间按 `hypo index` 跳过 | 写节点会话专属内存状态，只读节点不可达 |
+| `pkg/meta/autoid/autoid_service.go:349-354` | `singlePointAlloc.NextGlobalAutoID` 通过 gRPC 调 `autoid_service` leader `Alloc(0, 1, 1)` | `ExecutorBuilder` 在 `open` 前（经 `SinglePointAlloc::check_read_supported`）返回 `blocked("D06.2", ...)`（错误 `1235`） | `AUTO_ID_CACHE=1` 依赖尚未移植的 `ClientDiscover` gRPC 客户端（TiKV 持久化的是 4000 号段上界，超前于真实下一个 ID）；`open` 前显式报错既避免返回错误计数，又保证 `fallback` 模式无副作用回退 |
+| `pkg/executor/show.go:1166`、`pkg/table/column.go:580` | `SHOW CREATE TABLE` 对 `TIMESTAMP DEFAULT (<expr>)` 调 `getColDefaultExprValue`（`expression.EvalSimpleAst`）转换时区 | `ExecutorBuilder::build_show` 在 `open` 前（经 `get_col_default_value`）返回 `blocked("D09.2", ...)`（错误 `1235`） | `EvalSimpleAst` 随 `D09.2` 移植；`open` 前拦截保证 `fallback` 模式无副作用恢复 `StmtCheckpoint` 并回退 |
+| `pkg/meta/autoid/autoid.go:467`、`autoid_service.go:260` | `allocator.Transfer` 与 `singlePointAlloc.Transfer` 在跨库重命名时向 TiKV 写入 `CopyTo` / `Rebase` | 只读节点仅在内存更新 `(db_id, tb_id)`（KV 元数据迁移已由 Go DDL owner 完成，`X`） | 只读节点禁止写 TiKV，内存 ID 同步后后续读取指向新库 hash |
+| `pkg/meta/autoid/autoid.go:481` | `allocator.NextGlobalAutoID` 上报 `metrics.AutoIDHistogram`（`TableAutoIDNextGlobal`） | `SHOW1B` 暂未接 `AutoIDHistogram` 指标 | 不影响 SQL 结果与线协议，待 `autoid` 指标接入时补齐 |
 
 ---
 
@@ -155,6 +178,7 @@
 
 - `A1`：内存统计与配额例外（`specs/D15.1-memory/spec.md`）
 - `A3`：实例级计划缓存与共享缓存例外（`specs/exceptions/A3-plan-cache/spec.md`）
+- `D00.3`：基础工具库（`pkg/util/format.OutputFormat` 等）
 - `D02.1`：AST 节点与 `Restore`
 - `D02.2`：parser 语法动作与运行时
 - `D04.1`：权限检查与 `SHOW GRANTS`

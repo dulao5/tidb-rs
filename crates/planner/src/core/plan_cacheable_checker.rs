@@ -794,6 +794,7 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::IndexHashJoin
         | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Simple
+        | PhysicalKind::ShowNextRowID
         | PhysicalKind::Explain
         | PhysicalKind::Show => {}
     }

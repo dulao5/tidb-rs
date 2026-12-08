@@ -95,7 +95,10 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::IndexLookUpReader
         | PhysicalKind::IndexScan
         | PhysicalKind::LocalIndexLookUp => true,
-        PhysicalKind::TableDual | PhysicalKind::Simple | PhysicalKind::MemTable => false,
+        PhysicalKind::TableDual
+        | PhysicalKind::Simple
+        | PhysicalKind::ShowNextRowID
+        | PhysicalKind::MemTable => false,
         PhysicalKind::Show => plan
             .as_any()
             .downcast_ref::<crate::core::physical_plans::PhysicalShow>()

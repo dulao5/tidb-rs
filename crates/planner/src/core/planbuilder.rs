@@ -1856,6 +1856,42 @@ fn build_show_warnings_schema() -> (tidb_expression::Schema, NameSlice) {
     (schema.col2_schema(), schema.names)
 }
 
+// go: buildShowNextRowID L1
+pub fn build_show_next_row_id() -> (tidb_expression::Schema, NameSlice) {
+    let mut schema = new_columns_with_names(4);
+    schema.append(build_column_with_name(
+        "",
+        "DB_NAME",
+        mysql::TypeVarchar,
+        mysql::MaxDatabaseNameLength,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "TABLE_NAME",
+        mysql::TypeVarchar,
+        mysql::MaxTableNameLength,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "COLUMN_NAME",
+        mysql::TypeVarchar,
+        mysql::MaxColumnNameLength,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "NEXT_GLOBAL_ROW_ID",
+        mysql::TypeLonglong,
+        4,
+    ));
+    schema.append(build_column_with_name(
+        "",
+        "ID_TYPE",
+        mysql::TypeVarchar,
+        15,
+    ));
+    (schema.col2_schema(), schema.names)
+}
+
 // go: extractPatternLikeOrIlikeName L1
 fn extract_pattern_like_or_ilike_name(pattern_like: Option<&Expr>) -> String {
     let Some(Expr::Value(v)) = pattern_like else {
@@ -2573,8 +2609,53 @@ pub fn build_show_schema(
 }
 
 impl<'ast> PlanBuilder<'ast> {
+    /// Builds a [`ShowNextRowID`](crate::core::common_plans::ShowNextRowID) physical plan for
+    /// `SHOW TABLE ... NEXT_ROW_ID` (`pkg/planner/core/planbuilder.go:3740-3744`).
+    // glue: PlanBuilder.buildShow ShowTableNextRowId arm returning non-logical ShowNextRowID
+    pub fn build_show_next_row_id_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        show: &tidb_parser::ast::ShowStmt,
+    ) -> crate::core::common_plans::ShowNextRowID {
+        use crate::core::logical_plan_builder::append_visit_info;
+        use crate::physicalop::new_base_physical_plan;
+        use tidb_base::dbterror::plannererrors::ErrPrivilegeCheckFail;
+
+        let tbl = show
+            .table
+            .as_deref()
+            .expect("SHOW TABLE ... NEXT_ROW_ID must carry a TableName");
+        let table_schema = if tbl.schema.l().is_empty() && !show.db_name.is_empty() {
+            CIStr::new(&show.db_name)
+        } else {
+            CIStr::new(&tbl.schema.o)
+        };
+        let table_name = CIStr::new(&tbl.name.o);
+        let (mut schema, output_names) = build_show_next_row_id();
+        for col in &mut schema.columns {
+            let mut c = (**col).clone();
+            c.unique_id = ctx.vars.alloc_plan_column_id();
+            *col = Arc::new(c);
+        }
+        append_visit_info(
+            &mut self.visit_info,
+            mysql::SelectPriv.0,
+            &table_schema.l,
+            &table_name.l,
+            "",
+            Some(ErrPrivilegeCheckFail.clone()),
+        );
+        crate::core::common_plans::ShowNextRowID {
+            base: new_base_physical_plan(ctx, "", 0),
+            schema,
+            output_names,
+            table_schema,
+            table_name,
+        }
+    }
+
     /// Builds a logical `SHOW` plan (`pkg/planner/core/planbuilder.go:3664`).
-    // go: PlanBuilder.buildShow L2 (ShowTableNextRowId comes in SHOW1B; ShowRegions/ShowDistributions are blocked-by:D09.17)
+    // go: PlanBuilder.buildShow L2 (ShowTableNextRowId dispatches via build_show_next_row_id_plan; ShowRegions/ShowDistributions are delegated to Go TiDB)
     pub fn build_show(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -2760,13 +2841,9 @@ impl<'ast> PlanBuilder<'ast> {
                     Some(err),
                 );
             }
-            T::TableNextRowId | T::Regions | T::Distributions => {
-                // glue: stub, blocked-by:D09.16, D09.17 (SHOW TABLE ... NEXT_ROW_ID in SHOW1B; REGIONS/DISTRIBUTIONS delegated to Go TiDB)
-                let (blk, what) = match show.tp {
-                    T::TableNextRowId => ("D09.16", "SHOW TABLE ... NEXT_ROW_ID"),
-                    _ => ("D09.17", "SHOW TABLE ... REGIONS/DISTRIBUTIONS"),
-                };
-                return Err(blocked(blk, what));
+            T::Regions | T::Distributions => {
+                // glue: stub (SHOW TABLE ... REGIONS/DISTRIBUTIONS delegated to Go TiDB)
+                return Err(blocked("D09.17", "SHOW TABLE ... REGIONS/DISTRIBUTIONS"));
             }
             T::StatsExtended
             | T::StatsHealthy

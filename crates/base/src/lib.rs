@@ -38,6 +38,7 @@ pub mod texttree;
 pub mod tikvutil;
 pub mod timeutil;
 pub mod tls;
+pub mod util_format;
 
 pub use errors::Error;
 pub use gofmt::Arg;

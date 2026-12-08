@@ -211,7 +211,10 @@ impl FlatPhysicalPlan {
         if p.tp().is_empty() && p.id() == 0 {
             return None;
         }
-        let is_physical_plan = !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple);
+        let is_physical_plan = !matches!(
+            p.kind(),
+            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+        );
         Some(FlatOperator {
             origin: Arc::clone(p),
             children_idx: Vec::new(),
@@ -253,7 +256,10 @@ impl FlatPhysicalPlan {
         };
 
         // For physical operators, we enumerate their children and collect their information.
-        if !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple) {
+        if !matches!(
+            p.kind(),
+            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+        ) {
             let orig_children = p.children();
             let mut label = vec![OperatorLabel::Empty; orig_children.len()];
             // The inner child of an index join is the probe side (Go's `label[plan.InnerChildIdx]`).

@@ -632,7 +632,10 @@ fn reader_order_mode(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanOrderMode {
 // glue: checks whether `plan` produces at most 1 row or deterministically ordered rows
 fn child_is_strictly_ordered(plan: &dyn PhysicalPlan, raw_sql: &str) -> bool {
     match plan.kind() {
-        PhysicalKind::PointGet | PhysicalKind::TableDual | PhysicalKind::Simple => true,
+        PhysicalKind::PointGet
+        | PhysicalKind::TableDual
+        | PhysicalKind::Simple
+        | PhysicalKind::ShowNextRowID => true,
         PhysicalKind::HashAgg => plan
             .as_any()
             .downcast_ref::<PhysicalHashAgg>()
@@ -752,6 +755,7 @@ pub fn format_explain_brief(plan: &dyn PhysicalPlan) -> String {
             PhysicalKind::HashAgg => "HashAgg",
             PhysicalKind::StreamAgg => "StreamAgg",
             PhysicalKind::Simple => "Simple",
+            PhysicalKind::ShowNextRowID => "ShowNextRowID",
             PhysicalKind::Explain => "Explain",
             _ => "PhysicalOp",
         };
@@ -794,6 +798,7 @@ pub fn analyze_physical_plan(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanAnal
     let effective_top = unwrap_order_preserving(plan);
     let order_mode = match effective_top.kind() {
         PhysicalKind::Simple
+        | PhysicalKind::ShowNextRowID
         | PhysicalKind::Explain
         | PhysicalKind::PointGet
         | PhysicalKind::TableDual => PlanOrderMode::StrictOrdered,

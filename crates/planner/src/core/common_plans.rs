@@ -284,6 +284,45 @@ impl PhysicalPlan for Simple {
     }
 }
 
+/// ShowNextRowID is for showing the next global row ID (`pkg/planner/core/common_plans.go:81`).
+#[derive(Clone)]
+pub struct ShowNextRowID {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub table_schema: tidb_parser::model::CIStr,
+    pub table_name: tidb_parser::model::CIStr,
+}
+
+impl PhysicalPlan for ShowNextRowID {
+    crate::physical_plan_boilerplate!(ShowNextRowID);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// Execute represents prepare plan.
 ///
 /// - `Params`: Go's `[]expression.Expression` of the arguments; the new stack's arguments are
@@ -1191,7 +1230,10 @@ impl Explain {
             }
         }
 
-        let is_physical_plan = !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple);
+        let is_physical_plan = !matches!(
+            p.kind(),
+            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+        );
         let mut est_rows = "N/A".to_owned();
         let mut est_cost = "N/A".to_owned();
         let mut cost_formula = "N/A".to_owned();
