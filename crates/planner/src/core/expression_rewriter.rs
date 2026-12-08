@@ -16,7 +16,7 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -36,6 +36,7 @@ use tidb_base::mysql::{
     UnderScoreCharsetFlag, has_not_null_flag,
 };
 use tidb_chunk::Row;
+use tidb_expression::aggregation::new_agg_func_desc;
 use tidb_expression::builtin_cast::{
     build_cast_collation_function, build_cast_function, build_cast_function_with_check,
     wrap_with_cast_as_decimal, wrap_with_cast_as_int, wrap_with_cast_as_real,
@@ -49,12 +50,17 @@ use tidb_expression::collation::{
     ASCII, Coercibility, CoercibilityExplicit, CoercibilityImplicit, CoercibilityNumeric,
     ExprCollation, Repertoire, UNICODE, check_and_derive_collation_from_exprs,
 };
-use tidb_expression::constant::{Constant, new_null};
+use tidb_expression::column::{Column, CorrelatedColumn};
+use tidb_expression::column2_exprs;
+use tidb_expression::constant::{
+    Constant, new_null, new_one, new_signed_one, new_signed_zero, new_zero,
+};
 use tidb_expression::constant_fold::maybe_over_optimized4_plan_cache;
 use tidb_expression::context::BuildContext;
 use tidb_expression::errors::{ErrIncorrectParameterCount, ErrNotSupportedYet, ErrOperandColumns};
 use tidb_expression::expression::{
-    EvalState, Expr, ExprRef, compose_cnf_condition, compose_dnf_condition,
+    EvalState, Expr, ExprRef, compose_cnf_condition, compose_dnf_condition, expr_not_null,
+    split_cnf_items,
 };
 use tidb_expression::function_traits::{
     DisableFoldFunctions, TryFoldFunctions, is_deferred_functions,
@@ -63,13 +69,13 @@ use tidb_expression::scalar_function::{
     ScalarFunctionCallBack, new_function, new_function_base, new_function_try_fold,
     new_function_with_init,
 };
-use tidb_expression::schema::Schema;
+use tidb_expression::schema::{Schema, merge_schema, new_schema};
 use tidb_expression::simple_rewriter::{
     column_name_orig_col_name, column_name_string, find_field_name,
 };
 use tidb_expression::util::{
     check_args_not_multi_column_row, datum_to_constant, get_func_arg, get_int_from_constant,
-    get_row_len, param_marker_expression,
+    get_row_len, param_marker_expression, set_expr_column_in_operand,
 };
 use tidb_model::TableInfo;
 use tidb_parser::ast::funcs as fnames;
@@ -79,19 +85,31 @@ use tidb_parser::gocharset::{
 };
 use tidb_parser::types::{ETDatetime, ETDecimal, ETDuration, ETInt, ETReal, ETString};
 use tidb_sessionctx::variable::session::SessionVars;
-use tidb_types::collate::{get_collation_by_name, new_collation_enabled};
+use tidb_types::collate::{compatible_collate, get_collation_by_name, new_collation_enabled};
 use tidb_types::datum::{GoValue, new_datum, new_int_datum, new_string_datum};
 use tidb_types::etc::{FieldType, op_name};
-use tidb_types::field_name::{EmptyName, FieldName};
+use tidb_types::field_name::{EmptyName, FieldName, NameSlice};
 use tidb_types::field_type::{default_type_for_value, new_field_type, set_bin_chs_cln_flag};
 use tidb_types::fsp::MaxFsp;
 use tidb_types::stringutil::{compile_pattern, is_exact_match};
 
 use crate::arena::{PlanArena, PlanId};
-use crate::base::LogicalKind;
+use crate::base::{LogicalKind, LogicalPlan};
 use crate::core::logical_plan_builder::append_visit_info;
-use crate::core::planbuilder::{PlanBuilder, VisitInfo};
+use crate::core::optimizer::do_optimize_plan;
+use crate::core::planbuilder::{PlanBuilder, SubQueryCtx, VisitInfo};
 use crate::core::point_get_plan::value_expr_datum;
+use crate::core::rule::logical_rules::{
+    FlagEliminateAgg, FlagEliminateProjection, FlagJoinReOrder,
+};
+use crate::hint::hint::{HintFlagNoDecorrelate, HintFlagSemiJoinRewrite};
+use crate::logicalop::{
+    JoinType, LogicalAggregation, LogicalApply, LogicalJoin, LogicalProjection, LogicalTableDual,
+};
+use crate::planctx::PlanCtx;
+use crate::util::coreusage::{
+    extract_cor_columns_by_schema4_logical_plan, extract_correlated_cols4_logical_plan,
+};
 
 /// An AST node as the key of Go's pointer-keyed maps (spec §3 item 4): equal and hashed by
 /// the node's address, and holding a borrow of the node, so that the borrow checker keeps
@@ -239,16 +257,39 @@ pub struct RewritePlan<'a> {
     pub names: &'a [Arc<FieldName>],
 }
 
+/// An AST expression reference passed to [`ExpressionRewriter`]: either directly borrowing
+/// from the statement's AST (`'ast`, so subqueries can invoke `PlanBuilder::build_result_set_node`)
+/// or a locally synthesized expression (e.g. a wildcard-expanded column name, which never
+/// contains subqueries).
+#[derive(Clone, Copy)]
+pub enum VisitExpr<'a, 'ast> {
+    Ast(&'ast AstExpr),
+    Local(&'a AstExpr),
+}
+
+impl<'a, 'ast> VisitExpr<'a, 'ast> {
+    #[inline]
+    pub fn as_expr(&self) -> &AstExpr {
+        match self {
+            VisitExpr::Ast(e) => e,
+            VisitExpr::Local(e) => e,
+        }
+    }
+}
+
 /// exprRewriterPlanCtx.
 ///
 /// `insertPlan` (INSERT ... ON DUPLICATE KEY UPDATE) and `rollExpand` (ROLLUP) are not
 /// here: their branches are stubs (spec §4).
-pub struct ExprRewriterPlanCtx<'b, 'ast> {
-    /// plan (see [`RewritePlan`]).
+pub struct ExprRewriterPlanCtx<'b, 's, 'ast> {
+    /// plan (see [`RewritePlan`]). Updated in place when subqueries wrap the outer plan.
     pub plan: Option<PlanId>,
     /// builder.
     pub builder: &'b mut PlanBuilder<'ast>,
-    /// Session variables (Go: `planCtx.builder.ctx.GetSessionVars()`), read by `@@var`.
+    /// Full planning context (`PlanCtx`) when rewriting inside `PlanBuilder` (gives mutable
+    /// access to `arena`, `vars`, `expr_ctx`, and `eval_subquery_first_row`).
+    pub pctx: Option<&'b mut PlanCtx<'s>>,
+    /// Fallback session variables when called without a full `PlanCtx`.
     pub vars: Option<&'b mut SessionVars>,
     /// curClause tracks which part of the query is being processed
     pub cur_clause: ClauseCode,
@@ -261,21 +302,36 @@ pub struct ExprRewriterPlanCtx<'b, 'ast> {
     pub col_names_for_lazily_privilege_check: Vec<VisitedColumn>,
 }
 
+impl<'b, 's, 'ast> ExprRewriterPlanCtx<'b, 's, 'ast> {
+    fn vars_mut(&mut self) -> Option<&mut SessionVars> {
+        if let Some(pctx) = self.pctx.as_mut() {
+            Some(&mut *pctx.vars)
+        } else {
+            self.vars.as_deref_mut()
+        }
+    }
+
+    fn arena(&self) -> Option<&PlanArena> {
+        self.pctx.as_ref().map(|c| &c.arena)
+    }
+}
+
 /// `map[*ast.ColumnNameExpr]ast.ExprNode`: local AST column-alias replacements for an
 /// immutable AST (`havingWindowAndOrderbyExprResolver.Leave` inside aggregates, and
 /// `gbyResolver` for `GROUP BY` aliases/positions, D09.4 spec §4.3).
-pub type ColReplacements<'a> = HashMap<ByAddr<'a, ast::ColumnName>, &'a AstExpr>;
+pub type ColReplacements<'a, 'ast> = HashMap<ByAddr<'a, ast::ColumnName>, VisitExpr<'a, 'ast>>;
 
 /// expressionRewriter.
 ///
-/// `ctx` (`context.Context`) is not needed outside subqueries; `preprocess` is the hook of
+/// `ctx` (`context.Context`) is not needed; `preprocess` is the hook of
 /// `rewriteWithPreprocess` (a closure over the AST, D09.4's resolver passes it).
-pub struct ExpressionRewriter<'a, 'b, 'ast> {
+pub struct ExpressionRewriter<'a, 'b, 's, 'ast> {
     ctx_stack: Vec<ExprRef>,
     ctx_name_stk: Vec<Arc<FieldName>>,
-    schema: &'a Schema,
-    names: &'a [Arc<FieldName>],
-    arena: Option<&'a PlanArena>,
+    schema: Cow<'a, Schema>,
+    names: Cow<'a, [Arc<FieldName>]>,
+    /// Optional read-only arena reference for legacy callers without `pctx`.
+    readonly_arena: Option<&'a PlanArena>,
 
     sctx: &'a dyn BuildContext,
 
@@ -295,22 +351,77 @@ pub struct ExpressionRewriter<'a, 'b, 'ast> {
     try_fold_counter: i32,
 
     /// Optional local column-alias replacement table for immutable ASTs (D09.4 spec §4.3).
-    col_replacements: Option<&'a ColReplacements<'a>>,
+    col_replacements: Option<&'a ColReplacements<'a, 'ast>>,
 
-    plan_ctx: Option<ExprRewriterPlanCtx<'b, 'ast>>,
+    plan_ctx: Option<ExprRewriterPlanCtx<'b, 's, 'ast>>,
 }
 
 /// The plan builder's state the rewriter reads (Go reads `b.*` through `planCtx.builder`).
-/// `outerSchemas` / `outerNames` exist only inside a subquery (D09.6) and are not here.
 impl<'ast> PlanBuilder<'ast> {
-    /// rewrite function rewrites ast expr to expression.Expression.
-    /// aggMapper maps ast.AggregateFuncExpr to the columns offset in p's output schema.
-    /// asScalar means whether this expression must be treated as a scalar expression.
-    /// And this function returns a result expression, a new plan that may have apply or semi-join.
-    ///
-    /// Outside subqueries the plan never changes (spec §3 item 2), so only the expression is
-    /// returned (`None` is Go's nil expression).
-    // go: PlanBuilder.rewrite L2 (schema and names instead of the plan, spec §3 item 2)
+    /// rewrite function rewrites ast expr to expression.Expression (plan-mutating path with
+    /// full `PlanCtx`, supporting subqueries).
+    // go: PlanBuilder.rewrite L1 [M-PLAN, M-CTX]
+    pub fn rewrite_in_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        expr_node: VisitExpr<'_, 'ast>,
+        p: PlanId,
+        agg_mapper: Option<&AggMapper<'_>>,
+        as_scalar: bool,
+    ) -> Result<(Option<ExprRef>, PlanId), Error> {
+        self.rewrite_with_preprocess_in_plan(ctx, expr_node, p, agg_mapper, None, None, as_scalar)
+    }
+
+    /// rewriteWithPreprocess (plan-mutating path with full `PlanCtx`, supporting subqueries
+    /// and local immutable-AST column-alias replacements).
+    // go: PlanBuilder.rewriteWithPreprocess L2 (no preprocess hook; no rewriter pool, M-POOL)
+    #[allow(clippy::too_many_arguments)]
+    pub fn rewrite_with_preprocess_in_plan(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        expr_node: VisitExpr<'_, 'ast>,
+        p: PlanId,
+        agg_mapper: Option<&AggMapper<'_>>,
+        window_mapper: Option<&WindowMapper<'_>>,
+        col_replacements: Option<&ColReplacements<'_, 'ast>>,
+        as_scalar: bool,
+    ) -> Result<(Option<ExprRef>, PlanId), Error> {
+        let allow_build_cast_array = self.allow_build_cast_array;
+        let cur_clause = self.cur_clause;
+        let schema = ctx.arena.get(p).schema(&ctx.arena).clone();
+        let names = ctx.arena.get(p).output_names(&ctx.arena).to_vec();
+        let expr_ctx = Arc::clone(&ctx.expr_ctx);
+        let sctx: &dyn BuildContext = expr_ctx.as_ref();
+        let mut rewriter = ExpressionRewriter {
+            ctx_stack: Vec::new(),
+            ctx_name_stk: Vec::new(),
+            schema: Cow::Owned(schema),
+            names: Cow::Owned(names),
+            readonly_arena: None,
+            sctx,
+            as_scalar,
+            allow_build_cast_array,
+            source_table: None,
+            disable_fold_counter: 0,
+            try_fold_counter: 0,
+            col_replacements,
+            plan_ctx: Some(ExprRewriterPlanCtx {
+                plan: Some(p),
+                builder: self,
+                pctx: Some(ctx),
+                vars: None,
+                cur_clause,
+                aggr_map: agg_mapper,
+                window_map: window_mapper,
+                col_names_for_lazily_privilege_check: Vec::with_capacity(8),
+            }),
+        };
+        let (expr, new_plan) = rewrite_expr_node_in_plan(&mut rewriter, expr_node, as_scalar)?;
+        Ok((expr, new_plan.unwrap_or(p)))
+    }
+
+    /// Standalone rewrite without a mutable `PlanCtx` (cannot rewrite subqueries).
+    // glue: PlanBuilder.rewrite without PlanCtx (for standalone callers without an arena)
     pub fn rewrite(
         &mut self,
         sctx: &dyn BuildContext,
@@ -323,13 +434,8 @@ impl<'ast> PlanBuilder<'ast> {
         self.rewrite_with_preprocess(sctx, vars, expr_node, p, agg_mapper, None, as_scalar)
     }
 
-    /// rewriteWithPreprocess is for handling the situation that we need to adjust the input ast tree
-    /// before really using its node in `expressionRewriter.Leave`. In that case, we first call
-    /// er.preprocess(expr), which returns a new expr. Then we use the new expr in `Leave`.
-    ///
-    /// The `preprocess` hook is not here: its only caller (`resolveHavingAndOrderBy`'s
-    /// window-function path, D09.4) rewrites the AST before the call instead.
-    // go: PlanBuilder.rewriteWithPreprocess L2 (no preprocess hook; no rewriter pool, M-POOL)
+    /// Standalone `rewriteWithPreprocess` without a mutable `PlanCtx`.
+    // glue: PlanBuilder.rewriteWithPreprocess without PlanCtx
     #[allow(clippy::too_many_arguments)]
     pub fn rewrite_with_preprocess(
         &mut self,
@@ -365,7 +471,7 @@ impl<'ast> PlanBuilder<'ast> {
         expr_node: &'a AstExpr,
         p: RewritePlan<'a>,
         agg_mapper: Option<&AggMapper<'_>>,
-        col_replacements: Option<&'a ColReplacements<'a>>,
+        col_replacements: Option<&'a ColReplacements<'a, 'ast>>,
         as_scalar: bool,
     ) -> Result<Option<ExprRef>, Error> {
         let allow_build_cast_array = self.allow_build_cast_array;
@@ -383,11 +489,11 @@ impl<'ast> PlanBuilder<'ast> {
     /// getExpressionRewriter: a fresh rewriter (Go reuses pooled ones and resets every
     /// field, which is the same thing, M-POOL).
     // go: PlanBuilder.getExpressionRewriter L2 (no pool, M-POOL)
-    pub fn get_expression_rewriter<'a, 'b>(
+    pub fn get_expression_rewriter<'a, 'b, 's>(
         &'b mut self,
         sctx: &'a dyn BuildContext,
         p: RewritePlan<'a>,
-    ) -> ExpressionRewriter<'a, 'b, 'ast>
+    ) -> ExpressionRewriter<'a, 'b, 's, 'ast>
     where
         'a: 'b,
     {
@@ -395,9 +501,9 @@ impl<'ast> PlanBuilder<'ast> {
         ExpressionRewriter {
             ctx_stack: Vec::new(),
             ctx_name_stk: Vec::new(),
-            schema: p.schema,
-            names: p.names,
-            arena: p.arena,
+            schema: Cow::Borrowed(p.schema),
+            names: Cow::Borrowed(p.names),
+            readonly_arena: p.arena,
             sctx,
             as_scalar: false,
             allow_build_cast_array: false,
@@ -408,6 +514,7 @@ impl<'ast> PlanBuilder<'ast> {
             plan_ctx: Some(ExprRewriterPlanCtx {
                 plan: p.id,
                 builder: self,
+                pctx: None,
                 vars: None,
                 cur_clause,
                 aggr_map: None,
@@ -535,14 +642,10 @@ pub fn has_current_datetime_default() -> Result<(), Error> {
     Err(blocked("D09.15", "DEFAULT(col) (column default values)"))
 }
 
-/// rewriteAstExprWithPlanCtx rewrites ast expression directly.
-/// Different with expression.BuildSimpleExpr, it uses planner context and is more powerful to build some special expressions
-/// like subquery, window function, etc.
-///
-/// The fake plan is a TableDual with `schema` / `names` (spec §3 item 2); the builder is
-/// fresh (`NewPlanBuilder().Init`), its clause is `expressionClause` and column privileges
-/// are reported per column. Returns the expression and the builder's visit infos.
-// go: rewriteAstExprWithPlanCtx L2 (the hint handler and saved block names are D13.3)
+/// Standalone `rewriteAstExprWithPlanCtx` wrapper for callers without a mutable `PlanCtx`
+/// (reuses the plan-less `RewritePlan` path; see [`rewrite_ast_expr_with_full_plan_ctx`] for
+/// the full `PlanCtx` translation).
+// glue: standalone wrapper of rewriteAstExprWithPlanCtx without PlanCtx
 pub fn rewrite_ast_expr_with_plan_ctx(
     sctx: &dyn BuildContext,
     vars: Option<&mut SessionVars>,
@@ -573,28 +676,76 @@ pub fn rewrite_ast_expr_with_plan_ctx(
     Ok((new_expr, b.visit_info))
 }
 
-/// rewriteExprNode.
-///
-/// The deferred reset of the plan's output names only matters after a subquery added
-/// columns to the plan (spec §3 item 2): not ported.
-// go: rewriteExprNode L2 (no output-name reset: only subqueries add columns, spec §3)
-pub fn rewrite_expr_node(
-    rewriter: &mut ExpressionRewriter<'_, '_, '_>,
-    expr_node: &AstExpr,
+/// `rewriteAstExprWithPlanCtx` with a full `PlanCtx` (supports subqueries by constructing
+/// a fake `LogicalTableDual` in `ctx.arena`, matching Go `expression_rewriter.go:85`).
+// go: rewriteAstExprWithPlanCtx L1 [M-PLAN, M-CTX]
+pub fn rewrite_ast_expr_with_full_plan_ctx(
+    ctx: &mut PlanCtx<'_>,
+    expr: &AstExpr,
+    schema: Option<&Schema>,
+    names: &[Arc<FieldName>],
+    allow_cast_array: bool,
+) -> Result<(ExprRef, Vec<VisitInfo>), Error> {
+    let mut b = PlanBuilder::default();
+    let saved_block_names = b.init(ctx.vars, None, None);
+    b.allow_build_cast_array = allow_cast_array;
+    let mut fake_plan = LogicalTableDual::init(ctx, 0);
+    if let Some(s) = schema {
+        fake_plan.sp.set_schema(Some(s.clone()));
+        fake_plan.sp.set_output_names(names.to_vec());
+    }
+    let fake_id = ctx.arena.alloc(Box::new(fake_plan));
+    b.cur_clause = ClauseCode::ExpressionClause;
+    b.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
+    let res = b.rewrite_in_plan(ctx, VisitExpr::Ast(expr), fake_id, None, true);
+    ctx.vars.planner_select_block_as_name = saved_block_names;
+    let (new_expr, _) = res?;
+    let new_expr = new_expr.expect("asScalar rewrite returns an expression");
+    Ok((new_expr, b.visit_info))
+}
+
+/// rewriteExprNode (plan-mutating path with full `PlanCtx` and deferred output-name reset).
+// go: rewriteExprNode L1 [M-PLAN, M-CTX]
+pub fn rewrite_expr_node_in_plan<'a, 'b, 's, 'ast>(
+    rewriter: &mut ExpressionRewriter<'a, 'b, 's, 'ast>,
+    expr_node: VisitExpr<'_, 'ast>,
     as_scalar: bool,
-) -> Result<Option<ExprRef>, Error> {
-    let res = rewriter.visit(expr_node);
-    if let Some(pc) = rewriter.plan_ctx.as_mut()
-        && !pc.col_names_for_lazily_privilege_check.is_empty()
-        && pc.builder.check_col_priv != CheckSelectColumnPrivOption::NoCheckOption
-    {
-        let cols = std::mem::take(&mut pc.col_names_for_lazily_privilege_check);
-        pc.builder.append_col_names_to_visit_info(&cols);
+) -> Result<(Option<ExprRef>, Option<PlanId>), Error> {
+    let cur_col_len = rewriter
+        .plan_ctx
+        .as_ref()
+        .and_then(|pc| Some((pc.plan?, pc.arena()?)))
+        .map(|(pid, arena)| arena.get(pid).schema(arena).len());
+
+    let res = rewriter.visit_expr(expr_node);
+
+    // Deferred cleanup (runs on both Ok and Err, matching Go's `defer`).
+    if let Some(pc) = rewriter.plan_ctx.as_mut() {
+        if let (Some(cur_col_len), Some(pid), Some(pctx)) = (cur_col_len, pc.plan, pc.pctx.as_mut())
+        {
+            let schema_len = pctx.arena.get(pid).schema(&pctx.arena).len();
+            let old_names = pctx.arena.get(pid).output_names(&pctx.arena);
+            let keep = cur_col_len.min(old_names.len());
+            let mut names = Vec::with_capacity(schema_len.max(keep));
+            names.extend_from_slice(&old_names[..keep]);
+            for _ in keep..schema_len {
+                names.push(EmptyName.clone());
+            }
+            pctx.arena.set_output_names(pid, names);
+        }
+        if !pc.col_names_for_lazily_privilege_check.is_empty()
+            && pc.builder.check_col_priv != CheckSelectColumnPrivOption::NoCheckOption
+        {
+            let cols = std::mem::take(&mut pc.col_names_for_lazily_privilege_check);
+            pc.builder.append_col_names_to_visit_info(&cols);
+        }
     }
     res?;
 
+    let plan = rewriter.plan_ctx.as_ref().and_then(|pc| pc.plan);
+
     if !as_scalar && rewriter.ctx_stack.is_empty() {
-        return Ok(None);
+        return Ok((None, plan));
     }
     if rewriter.ctx_stack.len() != 1 {
         return Err(go_errorf(
@@ -603,7 +754,18 @@ pub fn rewrite_expr_node(
         ));
     }
     check_args_not_multi_column_row(&rewriter.ctx_stack[..1])?;
-    Ok(Some(Arc::clone(&rewriter.ctx_stack[0])))
+    Ok((Some(Arc::clone(&rewriter.ctx_stack[0])), plan))
+}
+
+/// rewriteExprNode (standalone path without a mutable `PlanCtx`).
+// glue: rewriteExprNode without PlanCtx
+pub fn rewrite_expr_node(
+    rewriter: &mut ExpressionRewriter<'_, '_, '_, '_>,
+    expr_node: &AstExpr,
+    as_scalar: bool,
+) -> Result<Option<ExprRef>, Error> {
+    let (expr, _) = rewrite_expr_node_in_plan(rewriter, VisitExpr::Local(expr_node), as_scalar)?;
+    Ok(expr)
 }
 
 /// Go's `%T` of the AST node for the error texts.
@@ -749,7 +911,7 @@ fn cast_target_type(tp: &ast::FieldType) -> Result<FieldType, Error> {
     Ok(ft)
 }
 
-impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
+impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
     /// A rewriter without a plan context (`buildSimpleExpr`): only the schema and names.
     // glue: the expressionRewriter literal of buildSimpleExpr
     pub fn new_simple(
@@ -758,13 +920,13 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
         names: &'a [Arc<FieldName>],
         source_table: Option<&'a TableInfo>,
         allow_cast_array: bool,
-    ) -> ExpressionRewriter<'a, 'b, 'ast> {
+    ) -> ExpressionRewriter<'a, 'b, 's, 'ast> {
         ExpressionRewriter {
             ctx_stack: Vec::new(),
             ctx_name_stk: Vec::new(),
-            schema,
-            names,
-            arena: None,
+            schema: Cow::Borrowed(schema),
+            names: Cow::Borrowed(names),
+            readonly_arena: None,
             sctx,
             as_scalar: true,
             allow_build_cast_array: allow_cast_array,
@@ -906,13 +1068,20 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
     /// in `Accept`'s order unless `Enter` skips them, `Leave`).
     // glue: ast.Node.Accept (the Rust AST has no visitor, spec §3 item 1)
     pub fn visit(&mut self, node: &AstExpr) -> Result<(), Error> {
-        if let AstExpr::Column(v) = node
+        self.visit_expr(VisitExpr::Local(node))
+    }
+
+    /// Like [`visit`], preserving `'ast` borrows so subquery nodes can invoke
+    /// `PlanBuilder::build_result_set_node`.
+    // glue: ast.Node.Accept preserving 'ast lifetime for subqueries
+    pub fn visit_expr(&mut self, node: VisitExpr<'_, 'ast>) -> Result<(), Error> {
+        if let AstExpr::Column(v) = node.as_expr()
             && let Some(repl) = self
                 .col_replacements
                 .and_then(|m| m.get(&node_addr(&**v)).copied())
         {
             let saved = self.col_replacements.take();
-            let res = self.visit(repl);
+            let res = self.visit_expr(repl);
             self.col_replacements = saved;
             return res;
         }
@@ -920,12 +1089,111 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
         if !skip {
             self.visit_children(node)?;
         }
-        self.leave(node)
+        self.leave(node.as_expr())
     }
 
     /// The children of `node` in the order of its Go `Accept`.
     // glue: the child order of each ast node's Accept
-    fn visit_children(&mut self, node: &AstExpr) -> Result<(), Error> {
+    fn visit_children(&mut self, node: VisitExpr<'_, 'ast>) -> Result<(), Error> {
+        match node {
+            VisitExpr::Ast(ast_node) => self.visit_children_ast(ast_node),
+            VisitExpr::Local(local_node) => self.visit_children_local(local_node),
+        }
+    }
+
+    fn visit_children_ast(&mut self, node: &'ast AstExpr) -> Result<(), Error> {
+        match node {
+            AstExpr::Column(c) => self.visit_column_name(c),
+            AstExpr::Binary(b) => {
+                self.visit_expr(VisitExpr::Ast(&b.l))?;
+                self.visit_expr(VisitExpr::Ast(&b.r))
+            }
+            AstExpr::Unary(u) => self.visit_expr(VisitExpr::Ast(&u.v)),
+            AstExpr::FuncCall(f) => f
+                .args
+                .iter()
+                .try_for_each(|a| self.visit_expr(VisitExpr::Ast(a))),
+            AstExpr::FuncCast(c) => self.visit_expr(VisitExpr::Ast(&c.expr)),
+            AstExpr::JSONSumCrc32(c) => self.visit_expr(VisitExpr::Ast(&c.expr)),
+            AstExpr::Aggregate(a) => a
+                .args
+                .iter()
+                .try_for_each(|x| self.visit_expr(VisitExpr::Ast(x))),
+            AstExpr::Window(w) => w
+                .args
+                .iter()
+                .try_for_each(|x| self.visit_expr(VisitExpr::Ast(x))),
+            AstExpr::Paren(p) => self.visit_expr(VisitExpr::Ast(p)),
+            AstExpr::PatternIn(p) => {
+                self.visit_expr(VisitExpr::Ast(&p.expr))?;
+                p.list
+                    .iter()
+                    .try_for_each(|x| self.visit_expr(VisitExpr::Ast(x)))
+            }
+            AstExpr::PatternLike(p) => {
+                self.visit_expr(VisitExpr::Ast(&p.expr))?;
+                self.visit_expr(VisitExpr::Ast(&p.pattern))
+            }
+            AstExpr::PatternRegexp(p) => {
+                self.visit_expr(VisitExpr::Ast(&p.expr))?;
+                self.visit_expr(VisitExpr::Ast(&p.pattern))
+            }
+            AstExpr::Between(b) => {
+                self.visit_expr(VisitExpr::Ast(&b.expr))?;
+                self.visit_expr(VisitExpr::Ast(&b.left))?;
+                self.visit_expr(VisitExpr::Ast(&b.right))
+            }
+            AstExpr::IsNull(x) => self.visit_expr(VisitExpr::Ast(&x.expr)),
+            AstExpr::IsTruth(x) => self.visit_expr(VisitExpr::Ast(&x.expr)),
+            AstExpr::Case(c) => {
+                if let Some(v) = &c.value {
+                    self.visit_expr(VisitExpr::Ast(v))?;
+                }
+                for w in &c.when_clauses {
+                    // WhenClause: Enter's default branch, then Expr and Result; Leave does nothing.
+                    self.as_scalar = true;
+                    self.visit_expr(VisitExpr::Ast(&w.expr))?;
+                    self.visit_expr(VisitExpr::Ast(&w.result))?;
+                }
+                if let Some(e) = &c.else_clause {
+                    self.visit_expr(VisitExpr::Ast(e))?;
+                }
+                Ok(())
+            }
+            AstExpr::Variable(v) => match &v.value {
+                Some(x) => self.visit_expr(VisitExpr::Ast(x)),
+                None => Ok(()),
+            },
+            AstExpr::Row(r) => r
+                .values
+                .iter()
+                .try_for_each(|x| self.visit_expr(VisitExpr::Ast(x))),
+            AstExpr::SetCollation(s) => self.visit_expr(VisitExpr::Ast(&s.expr)),
+            // DefaultExpr.Accept does not visit its name.
+            AstExpr::Default(_) => Ok(()),
+            AstExpr::MatchAgainst(m) => {
+                for c in &m.column_names {
+                    self.visit_column_name(c)?;
+                }
+                self.visit_expr(VisitExpr::Ast(&m.against))
+            }
+            // Leaves & subquery nodes handled in `enter`.
+            AstExpr::Value(_)
+            | AstExpr::ParamMarker(_)
+            | AstExpr::Subquery(_)
+            | AstExpr::Exists(_)
+            | AstExpr::CompareSubquery(_)
+            | AstExpr::Values(_)
+            | AstExpr::TableName(_)
+            | AstExpr::TimeUnit(_)
+            | AstExpr::GetFormatSelector(_)
+            | AstExpr::TrimDirection(_)
+            | AstExpr::Position(_)
+            | AstExpr::Unported(_) => Ok(()),
+        }
+    }
+
+    fn visit_children_local(&mut self, node: &AstExpr) -> Result<(), Error> {
         match node {
             AstExpr::Column(c) => self.visit_column_name(c),
             AstExpr::Binary(b) => {
@@ -987,7 +1255,7 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
                 }
                 self.visit(&m.against)
             }
-            // Leaves; the subquery nodes are stubs in `enter`.
+            // Leaves & subquery nodes handled in `enter`.
             AstExpr::Value(_)
             | AstExpr::ParamMarker(_)
             | AstExpr::Subquery(_)
@@ -1012,8 +1280,9 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
     }
 
     /// Enter implements Visitor interface. Returns Go's `skipChildren`.
-    // go: expressionRewriter.Enter L2 (subqueries are blocked-by:D09.6; INSERT VALUES() is blocked-by:D09.15)
-    fn enter(&mut self, in_node: &AstExpr) -> Result<bool, Error> {
+    // go: expressionRewriter.Enter L2 (INSERT VALUES() is blocked-by:D09.15)
+    fn enter(&mut self, in_expr: VisitExpr<'_, 'ast>) -> Result<bool, Error> {
+        let in_node = in_expr.as_expr();
         match in_node {
             AstExpr::Aggregate(v) => {
                 self.require_plan_ctx(in_node, "")?;
@@ -1041,8 +1310,12 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
                     }
                     return Ok(true);
                 }
-                // replace correlated aggregate in sub-query with its corresponding correlated column:
-                // b.correlatedAggMapper is only filled inside a subquery (D09.6), empty here.
+                // replace correlated aggregate in sub-query with its corresponding correlated column
+                if let Some(cor_col) = pc.builder.correlated_agg_mapper.get(&node_addr(&**v)) {
+                    let expr = Expr::CorrelatedColumn((**cor_col).clone()).into_ref();
+                    self.ctx_stack_append(expr, EmptyName.clone());
+                    return Ok(true);
+                }
                 Err(ErrInvalidGroupFuncUse.clone())
             }
             AstExpr::Column(v) => {
@@ -1056,22 +1329,34 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
                 }
                 Ok(false)
             }
-            AstExpr::CompareSubquery(_) | AstExpr::Exists(_) | AstExpr::Subquery(_) => {
+            AstExpr::CompareSubquery(_) => {
                 self.require_plan_ctx(in_node, "")?;
-                // glue: blocked-by:D09.6 (subqueries build a sub-plan joined to the outer plan)
-                Err(blocked(
-                    "D09.6",
-                    "a subquery in an expression (it builds a sub-plan joined to the outer plan)",
-                ))
+                let VisitExpr::Ast(AstExpr::CompareSubquery(v)) = in_expr else {
+                    return Err(Error::plain(
+                        "CompareSubquery requires an AST-backed PlanCtx rewrite",
+                    ));
+                };
+                self.handle_compare_subquery(v)
+            }
+            AstExpr::Exists(_) => {
+                self.require_plan_ctx(in_node, "")?;
+                let VisitExpr::Ast(AstExpr::Exists(v)) = in_expr else {
+                    return Err(Error::plain(
+                        "ExistsSubquery requires an AST-backed PlanCtx rewrite",
+                    ));
+                };
+                self.handle_exist_subquery(v)
             }
             AstExpr::PatternIn(v) => {
                 if v.sel.is_some() {
                     self.require_plan_ctx(in_node, "")?;
-                    // glue: blocked-by:D09.6 (IN subquery)
-                    return Err(blocked(
-                        "D09.6",
-                        "an IN subquery (it builds a sub-plan joined to the outer plan)",
-                    ));
+                    let VisitExpr::Ast(AstExpr::PatternIn(pv)) = in_expr else {
+                        return Err(Error::plain(
+                            "IN subquery requires an AST-backed PlanCtx rewrite",
+                        ));
+                    };
+                    let sel = pv.sel.as_ref().expect("sel is Some");
+                    return self.handle_in_subquery(pv, sel);
                 }
                 if v.list.len() != 1 {
                     // IN-list operands are scalar expression children. A nested IN-subquery on the left
@@ -1081,21 +1366,26 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
                 }
                 // For 10 in ((select * from t)), the parser won't set v.Sel.
                 // So we must process this case here.
-                let mut x = &v.list[0];
-                loop {
-                    match x {
-                        AstExpr::Subquery(_) => {
-                            self.require_plan_ctx(in_node, "")?;
-                            // glue: blocked-by:D09.6 (IN subquery)
-                            return Err(blocked(
-                                "D09.6",
-                                "an IN subquery (it builds a sub-plan joined to the outer plan)",
-                            ));
-                        }
-                        AstExpr::Paren(y) => x = y,
-                        _ => return Ok(false),
-                    }
+                if unwrap_paren_subquery(&v.list).is_some() {
+                    self.require_plan_ctx(in_node, "")?;
+                    let VisitExpr::Ast(AstExpr::PatternIn(pv)) = in_expr else {
+                        return Err(Error::plain(
+                            "IN subquery requires an AST-backed PlanCtx rewrite",
+                        ));
+                    };
+                    let sel = unwrap_paren_subquery(&pv.list).expect("subquery");
+                    return self.handle_in_subquery(pv, sel);
                 }
+                Ok(false)
+            }
+            AstExpr::Subquery(_) => {
+                self.require_plan_ctx(in_node, "")?;
+                let VisitExpr::Ast(AstExpr::Subquery(v)) = in_expr else {
+                    return Err(Error::plain(
+                        "Subquery requires an AST-backed PlanCtx rewrite",
+                    ));
+                };
+                self.handle_scalar_subquery(v)
             }
             AstExpr::Paren(_) => Ok(false),
             AstExpr::Values(_) => {
@@ -1310,7 +1600,7 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
             AstExpr::PatternRegexp(v) => self.regexp_to_scalar_func(v)?,
             AstExpr::Row(v) => self.row_to_scalar_func(v)?,
             AstExpr::PatternIn(v) => {
-                if v.sel.is_none() {
+                if v.sel.is_none() && unwrap_paren_subquery(&v.list).is_none() {
                     self.in_to_expression(v.list.len(), v.not)?;
                 }
             }
@@ -1429,7 +1719,7 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
     // go: expressionRewriter.rewriteSystemVariable L2 (no SEM check: SEM is not enabled on this node)
     fn rewrite_system_variable(&mut self, v: &ast::VariableExpr) -> Result<(), Error> {
         let name = v.name.to_lowercase();
-        let Some(vars) = self.plan_ctx.as_mut().and_then(|pc| pc.vars.as_deref_mut()) else {
+        let Some(vars) = self.plan_ctx.as_mut().and_then(|pc| pc.vars_mut()) else {
             return Err(tidb_base::errors::new(
                 "session vars required for system variable rewrite",
             ));
@@ -2200,7 +2490,7 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
             return;
         };
         let b = &mut pc.builder;
-        for field_name in self.names {
+        for field_name in self.names.iter() {
             let db = field_name.db_name.l.as_str();
             let tbl = field_name.orig_tbl_name.l.as_str();
             if db.is_empty() || tbl.is_empty() {
@@ -2264,7 +2554,7 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
     // go: expressionRewriter.toColumn L2 (no outer schemas outside subqueries; UNION's plan is not built yet)
     #[allow(clippy::wrong_self_convention)] // the Go method name
     fn to_column(&mut self, v: &ast::ColumnName) -> Result<(), Error> {
-        let idx = match find_field_name(self.names, v) {
+        let idx = match find_field_name(&self.names, v) {
             Ok(i) => i,
             Err(_) => {
                 return Err(ErrAmbiguous.gen_with_stack_by_args(go_args![
@@ -2307,8 +2597,11 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
             ]));
         }
 
-        let plan = self.plan_ctx.as_ref().expect("plan ctx").plan;
-        if let Some((col, name)) = find_field_name_from_natural_using_join(self.arena, plan, v)? {
+        let (plan, arena_ref) = {
+            let pc = self.plan_ctx.as_ref().expect("plan ctx");
+            (pc.plan, pc.arena().or(self.readonly_arena))
+        };
+        if let Some((col, name)) = find_field_name_from_natural_using_join(arena_ref, plan, v)? {
             let col_uid = match col.as_ref() {
                 Expr::Column(c) => Some(c.unique_id),
                 _ => None,
@@ -2317,7 +2610,38 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
             self.precollect_col_names(&name, col_uid);
             return Ok(());
         }
-        // for i := len(planCtx.builder.outerSchemas) - 1; i >= 0; i--: empty (see the doc).
+        // Check outer query schemas for correlated column references.
+        let mut found_cor: Option<(ExprRef, Arc<FieldName>, i64)> = None;
+        {
+            let pc = self.plan_ctx.as_ref().expect("plan ctx");
+            for i in (0..pc.builder.outer_schemas.len()).rev() {
+                let outer_schema = &pc.builder.outer_schemas[i];
+                let outer_name = &pc.builder.outer_names[i];
+                let idx_res = find_field_name(outer_name, v);
+                match idx_res {
+                    Ok(idx) if idx >= 0 => {
+                        let column = &outer_schema.columns[idx as usize];
+                        let cor = Expr::CorrelatedColumn(CorrelatedColumn::new((**column).clone()))
+                            .into_ref();
+                        found_cor =
+                            Some((cor, Arc::clone(&outer_name[idx as usize]), column.unique_id));
+                        break;
+                    }
+                    Err(_) => {
+                        return Err(ErrAmbiguous.gen_with_stack_by_args(go_args![
+                            v.name.o.clone(),
+                            clause_msg(ClauseCode::FieldList)
+                        ]));
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        if let Some((cor, name, col_uid)) = found_cor {
+            self.ctx_stack_append(cor, Arc::clone(&name));
+            self.precollect_col_names(&name, Some(col_uid));
+            return Ok(());
+        }
         // `*logicalop.LogicalUnionAll` with a table qualifier: UNION is not built yet
         // (D09.5), so the plan is never one.
         let pc = self.plan_ctx.as_mut().expect("plan ctx");
@@ -2364,6 +2688,1171 @@ impl<'a, 'b, 'ast> ExpressionRewriter<'a, 'b, 'ast> {
             pc.col_names_for_lazily_privilege_check.push(col_name);
         }
     }
+
+    /// buildSubquery translates the subquery ast to plan.
+    /// Subquery related hints are returned through `hint_flags`.
+    // go: expressionRewriter.buildSubquery L1 [M-PLAN, M-CTX]
+    fn build_subquery(
+        &mut self,
+        subq: &'ast ast::SubqueryExpr,
+        subquery_ctx: SubQueryCtx,
+    ) -> Result<(PlanId, u64), Error> {
+        let outer_schema = self.schema.as_ref().clone();
+        let outer_names = self.names.as_ref().to_vec();
+        let pc = self.plan_ctx.as_mut().expect("plan ctx");
+        let pctx = pc.pctx.as_deref_mut().ok_or_else(|| {
+            Error::plain("PlanCtx is required when rewriting a subquery expression")
+        })?;
+        let b = &mut *pc.builder;
+
+        b.outer_schemas.push(outer_schema);
+        b.outer_names.push(outer_names);
+        let old_subq_ctx = b.sub_query_ctx;
+        b.sub_query_ctx = subquery_ctx;
+        let old_hint_flags = b.sub_query_hint_flags;
+        b.sub_query_hint_flags = 0;
+        let outer_window_specs = std::mem::take(&mut b.window_specs);
+        let outer_window_spec_index = std::mem::take(&mut b.window_spec_index);
+
+        let build_res = b.build_result_set_node(
+            pctx,
+            crate::core::logical_plan_builder::ResultSetRef::Node(&subq.query),
+            false,
+        );
+        let hint_flags = b.sub_query_hint_flags;
+
+        // Always restore builder stacks/state (Go `defer`).
+        b.window_specs = outer_window_specs;
+        b.window_spec_index = outer_window_spec_index;
+        b.sub_query_ctx = old_subq_ctx;
+        b.sub_query_hint_flags = old_hint_flags;
+        b.outer_schemas.pop();
+        b.outer_names.pop();
+
+        let np = build_res?;
+        // Pop the handle map generated by the subquery.
+        b.handle_helper.pop_map();
+        Ok((np, hint_flags))
+    }
+
+    // go: expressionRewriter.buildSemiApplyFromEqualSubq L1 [M-PLAN, M-CTX]
+    fn build_semi_apply_from_equal_subq(
+        &mut self,
+        np: PlanId,
+        mut l: ExprRef,
+        mut r: ExprRef,
+        not: bool,
+        mark_no_decorrelate: bool,
+    ) -> Result<(), Error> {
+        if self.as_scalar || not {
+            let eval_ctx = self.eval_ctx();
+            if get_row_len(&r) == 1 {
+                let r_col = r.as_column().expect("single column rexpr");
+                // If both input columns of `!= all / = any` expression are not null, we can treat the expression
+                // as normal column equal condition.
+                if !expr_not_null(&*eval_ctx, &l) || !expr_not_null(&*eval_ctx, &r) {
+                    let mut r_col_copy = r_col.clone();
+                    r_col_copy.in_operand = true;
+                    r = Expr::Column(r_col_copy).into_ref();
+                    l = set_expr_column_in_operand(&l);
+                }
+            } else {
+                let row_func = r.as_scalar_function().expect("row function rexpr");
+                let rargs = row_func.get_args();
+                let mut args = Vec::with_capacity(rargs.len());
+                let mut modified = false;
+                for (i, rarg) in rargs.iter().enumerate() {
+                    let larg = get_func_arg(&l, i);
+                    let larg_not_null = larg
+                        .as_ref()
+                        .is_some_and(|la| expr_not_null(&*eval_ctx, la));
+                    if !larg_not_null || !expr_not_null(&*eval_ctx, rarg) {
+                        let mut r_col_copy = rarg.as_column().expect("row arg column").clone();
+                        r_col_copy.in_operand = true;
+                        args.push(Expr::Column(r_col_copy).into_ref());
+                        modified = true;
+                    } else {
+                        args.push(Arc::clone(rarg));
+                    }
+                }
+                if modified {
+                    let ret_tp = args[0].get_type(&*eval_ctx).into_owned();
+                    r = self.new_function(fnames::RowFunc, ret_tp, args)?;
+                    l = set_expr_column_in_operand(&l);
+                }
+            }
+        }
+        let condition = self.construct_binary_op_function(&l, &r, fnames::EQ)?;
+        let as_scalar = self.as_scalar;
+        let pc = self.plan_ctx.as_mut().expect("plan ctx");
+        let cur_plan = pc.plan.expect("outer plan");
+        let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+        let new_plan = pc.builder.build_semi_apply(
+            pctx,
+            cur_plan,
+            np,
+            vec![condition],
+            as_scalar,
+            not,
+            false,
+            mark_no_decorrelate,
+        )?;
+        pc.plan = Some(new_plan);
+        Ok(())
+    }
+
+    // go: expressionRewriter.handleCompareSubquery L1 [M-PLAN, M-CTX]
+    fn handle_compare_subquery(
+        &mut self,
+        v: &'ast ast::CompareSubqueryExpr,
+    ) -> Result<bool, Error> {
+        self.visit_expr(VisitExpr::Ast(&v.l))?;
+        let lexpr = Arc::clone(self.ctx_stack.last().expect("lexpr on ctx_stack"));
+        let AstExpr::Subquery(subq) = &v.r else {
+            return Err(go_errorf(
+                "Unknown compare type %s",
+                go_args![node_type_name(&v.r)],
+            ));
+        };
+        let (np, hint_flags) = self.build_subquery(subq, SubQueryCtx::HandlingCompareSubquery)?;
+        let (no_decorrelate, np_cols) = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let cur_plan = pc.plan.expect("outer plan");
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let outer_schema = pctx.arena.get(cur_plan).schema(&pctx.arena).clone();
+            let cor_cols =
+                extract_cor_columns_by_schema4_logical_plan(&pctx.arena, np, &outer_schema);
+            let no_decor = is_no_decorrelate(
+                pc.cur_clause,
+                pctx.vars,
+                &cor_cols,
+                hint_flags,
+                SubQueryCtx::HandlingCompareSubquery,
+            );
+            let cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+            (no_decor, cols)
+        };
+
+        // Only (a,b,c) = any (...) and (a,b,c) != all (...) can use row expression.
+        let can_multi_col = (!v.all && v.op == Op::EQ) || (v.all && v.op == Op::NE);
+        let l_len = get_row_len(&lexpr);
+        if !can_multi_col && (l_len != 1 || np_cols.len() != 1) {
+            return Err(ErrOperandColumns.gen_with_stack_by_args(go_args![1i64]));
+        }
+        if l_len != np_cols.len() {
+            return Err(ErrOperandColumns.gen_with_stack_by_args(go_args![l_len as i64]));
+        }
+        let rexpr = if np_cols.len() == 1 {
+            Expr::Column((*np_cols[0]).clone()).into_ref()
+        } else {
+            let args: Vec<ExprRef> = np_cols
+                .iter()
+                .map(|c| Expr::Column((**c).clone()).into_ref())
+                .collect();
+            let ret_tp = args[0].get_type(&*self.eval_ctx()).into_owned();
+            self.new_function(fnames::RowFunc, ret_tp, args)?
+        };
+
+        // Lexpr cannot compare with rexpr by different collate
+        let op_str = v.op.literal().0;
+        let _ = check_and_derive_collation_from_exprs(
+            self.sctx,
+            op_str,
+            ETInt,
+            &[Arc::clone(&lexpr), Arc::clone(&rexpr)],
+        )?;
+
+        match v.op {
+            // Only EQ, NE and NullEQ can be composed with and.
+            Op::EQ => {
+                if v.all {
+                    self.handle_eq_all(lexpr, rexpr, np, no_decorrelate)?;
+                } else {
+                    // `a = any(subq)` will be rewriten as `a in (subq)`.
+                    self.as_scalar = true;
+                    self.build_semi_apply_from_equal_subq(np, lexpr, rexpr, false, no_decorrelate)?;
+                }
+            }
+            Op::NE => {
+                if v.all {
+                    // `a != all(subq)` will be rewriten as `a not in (subq)`.
+                    self.as_scalar = true;
+                    self.build_semi_apply_from_equal_subq(np, lexpr, rexpr, true, no_decorrelate)?;
+                } else {
+                    self.handle_ne_any(lexpr, rexpr, np, no_decorrelate)?;
+                }
+            }
+            Op::NullEQ => {
+                return Err(Error::plain("We don't support <=> all or <=> any now"));
+            }
+            _ => {
+                // When < all or > any , the agg function should use min.
+                let use_min = ((v.op == Op::LT || v.op == Op::LE) && v.all)
+                    || ((v.op == Op::GT || v.op == Op::GE) && !v.all);
+                self.handle_other_comparable_subq(
+                    lexpr,
+                    rexpr,
+                    np,
+                    use_min,
+                    op_name(v.op),
+                    v.all,
+                    no_decorrelate,
+                )?;
+            }
+        }
+        if self.as_scalar {
+            // The parent expression only use the last column in schema, which represents whether the condition is matched.
+            let (last_col, last_name) = {
+                let pc = self.plan_ctx.as_ref().expect("plan ctx");
+                let cur_plan = pc.plan.expect("outer plan");
+                let arena = pc.arena().expect("arena");
+                let node = arena.get(cur_plan);
+                let schema = node.schema(arena);
+                let names = node.output_names(arena);
+                let last = schema.len() - 1;
+                (
+                    Expr::Column((*schema.columns[last]).clone()).into_ref(),
+                    Arc::clone(&names[last]),
+                )
+            };
+            let top = self.ctx_stack.len() - 1;
+            self.ctx_stack[top] = last_col;
+            self.ctx_name_stk[top] = last_name;
+        }
+        Ok(true)
+    }
+
+    /// handleOtherComparableSubq handles the queries like `< any`, `< all`, etc.
+    // go: expressionRewriter.handleOtherComparableSubq L1 [M-PLAN, M-CTX]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_other_comparable_subq(
+        &mut self,
+        lexpr: ExprRef,
+        rexpr: ExprRef,
+        np: PlanId,
+        use_min: bool,
+        cmp_func: &str,
+        all: bool,
+        mark_no_decorrelate: bool,
+    ) -> Result<(), Error> {
+        let func_name = if use_min {
+            fnames::AggFuncMin
+        } else {
+            fnames::AggFuncMax
+        };
+        let (plan4_agg, col_max_or_min) = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let offset = pc.builder.get_select_offset();
+            let hints = pc.builder.table_hints().cloned();
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let func_max_or_min =
+                new_agg_func_desc(&*pctx.expr_ctx, func_name, vec![Arc::clone(&rexpr)], false)?;
+            let col_max_or_min = Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&func_max_or_min.base.ret_tp),
+                ..Default::default()
+            };
+            col_max_or_min
+                .collation_info
+                .set_coercibility(rexpr.coercibility());
+            let col_arc = Arc::new(col_max_or_min);
+            let mut plan4_agg =
+                LogicalAggregation::init(vec![func_max_or_min], Vec::new(), pctx, offset);
+            if let Some(hint_info) = hints {
+                plan4_agg.prefer_agg_type = hint_info.prefer_agg_type;
+                plan4_agg.prefer_agg_to_cop = hint_info.prefer_agg_to_cop;
+            }
+            plan4_agg.set_children(vec![np]);
+            plan4_agg.sp.set_output_names(vec![EmptyName.clone()]);
+            plan4_agg
+                .sp
+                .set_schema(Some(new_schema(vec![Arc::clone(&col_arc)])));
+            (plan4_agg, col_arc)
+        };
+        let cond = new_function(
+            self.sctx,
+            cmp_func,
+            new_field_type(TypeTiny),
+            vec![
+                Arc::clone(&lexpr),
+                Expr::Column((*col_max_or_min).clone()).into_ref(),
+            ],
+        )?;
+        self.build_quantifier_plan(plan4_agg, cond, lexpr, rexpr, all, mark_no_decorrelate)
+    }
+
+    /// buildQuantifierPlan adds extra condition for any / all subquery.
+    // go: expressionRewriter.buildQuantifierPlan L1 [M-PLAN, M-CTX]
+    fn build_quantifier_plan(
+        &mut self,
+        mut plan4_agg: LogicalAggregation,
+        mut cond: ExprRef,
+        lexpr: ExprRef,
+        rexpr: ExprRef,
+        all: bool,
+        mark_no_decorrelate: bool,
+    ) -> Result<(), Error> {
+        let inner_is_null = new_function(
+            self.sctx,
+            fnames::IsNull,
+            new_field_type(TypeTiny),
+            vec![rexpr],
+        )?;
+        let outer_is_null = new_function(
+            self.sctx,
+            fnames::IsNull,
+            new_field_type(TypeTiny),
+            vec![lexpr],
+        )?;
+
+        let (col_sum, col_count) = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let func_sum = new_agg_func_desc(
+                &*pctx.expr_ctx,
+                fnames::AggFuncSum,
+                vec![inner_is_null],
+                false,
+            )?;
+            let col_sum = Arc::new(Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&func_sum.base.ret_tp),
+                ..Default::default()
+            });
+            plan4_agg.agg_funcs.push(func_sum);
+            plan4_agg
+                .sp
+                .schema_cell_mut()
+                .append([Arc::clone(&col_sum)]);
+
+            let func_count = new_agg_func_desc(
+                &*pctx.expr_ctx,
+                fnames::AggFuncCount,
+                vec![Expr::Constant(new_one()).into_ref()],
+                false,
+            )?;
+            let col_count = Arc::new(Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&func_count.base.ret_tp),
+                ..Default::default()
+            });
+            plan4_agg.agg_funcs.push(func_count);
+            plan4_agg
+                .sp
+                .schema_cell_mut()
+                .append([Arc::clone(&col_count)]);
+            (col_sum, col_count)
+        };
+
+        let inner_has_null = new_function(
+            self.sctx,
+            fnames::NE,
+            new_field_type(TypeTiny),
+            vec![
+                Expr::Column((*col_sum).clone()).into_ref(),
+                Expr::Constant(new_zero()).into_ref(),
+            ],
+        )?;
+
+        if all {
+            // All of the inner record set should not contain null value. So for t.id < all(select s.id from s), it
+            // should be rewrote to t.id < min(s.id) and if(sum(s.id is null) != 0, null, true).
+            let inner_null_checker = new_function(
+                self.sctx,
+                fnames::If,
+                new_field_type(TypeTiny),
+                vec![
+                    inner_has_null,
+                    Expr::Constant(new_null()).into_ref(),
+                    Expr::Constant(new_one()).into_ref(),
+                ],
+            )?;
+            cond = compose_cnf_condition(self.sctx, &[cond, inner_null_checker]).expect("cnf");
+            // If the subquery is empty, it should always return true.
+            let empty_checker = new_function(
+                self.sctx,
+                fnames::EQ,
+                new_field_type(TypeTiny),
+                vec![
+                    Expr::Column((*col_count).clone()).into_ref(),
+                    Expr::Constant(new_zero()).into_ref(),
+                ],
+            )?;
+            // If outer key is null, and subquery is not empty, it should always return null, even when it is `null = all (1, 2)`.
+            let outer_null_checker = new_function(
+                self.sctx,
+                fnames::If,
+                new_field_type(TypeTiny),
+                vec![
+                    outer_is_null,
+                    Expr::Constant(new_null()).into_ref(),
+                    Expr::Constant(new_zero()).into_ref(),
+                ],
+            )?;
+            cond = compose_dnf_condition(self.sctx, &[cond, empty_checker, outer_null_checker])
+                .expect("dnf");
+        } else {
+            // For "any" expression, if the subquery has null and the cond returns false, the result should be NULL.
+            let inner_null_checker = new_function(
+                self.sctx,
+                fnames::If,
+                new_field_type(TypeTiny),
+                vec![
+                    inner_has_null,
+                    Expr::Constant(new_null()).into_ref(),
+                    Expr::Constant(new_zero()).into_ref(),
+                ],
+            )?;
+            cond = compose_dnf_condition(self.sctx, &[cond, inner_null_checker]).expect("dnf");
+            // If the subquery is empty, it should always return false.
+            let empty_checker = new_function(
+                self.sctx,
+                fnames::NE,
+                new_field_type(TypeTiny),
+                vec![
+                    Expr::Column((*col_count).clone()).into_ref(),
+                    Expr::Constant(new_zero()).into_ref(),
+                ],
+            )?;
+            // If outer key is null, and subquery is not empty, it should return null.
+            let outer_null_checker = new_function(
+                self.sctx,
+                fnames::If,
+                new_field_type(TypeTiny),
+                vec![
+                    outer_is_null,
+                    Expr::Constant(new_null()).into_ref(),
+                    Expr::Constant(new_one()).into_ref(),
+                ],
+            )?;
+            cond = compose_cnf_condition(self.sctx, &[cond, empty_checker, outer_null_checker])
+                .expect("cnf");
+        }
+
+        let as_scalar = self.as_scalar;
+        let cond_ret_tp = cond.get_type(&*self.eval_ctx()).into_owned();
+        let pc = self.plan_ctx.as_mut().expect("plan ctx");
+        let cur_plan = pc.plan.expect("outer plan");
+        let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+        let agg_id = pctx.arena.alloc(Box::new(plan4_agg));
+        if !as_scalar {
+            // For Semi LogicalApply without aux column, the result is no matter false or null. So we can add it to join predicate.
+            let new_plan = pc.builder.build_semi_apply(
+                pctx,
+                cur_plan,
+                agg_id,
+                vec![cond],
+                false,
+                false,
+                false,
+                mark_no_decorrelate,
+            )?;
+            pc.plan = Some(new_plan);
+            return Ok(());
+        }
+        // If we treat the result as a scalar value, we will add a projection with an extra column to output true, false or null.
+        let outer_schema_len = pctx.arena.get(cur_plan).schema(&pctx.arena).len();
+        let apply_id = pc.builder.build_apply_with_join_type(
+            pctx,
+            cur_plan,
+            agg_id,
+            JoinType::InnerJoin,
+            mark_no_decorrelate,
+        );
+        let join_cols: Vec<Arc<Column>> =
+            pctx.arena.get(apply_id).schema(&pctx.arena).columns[..outer_schema_len].to_vec();
+        let mut names: NameSlice = Vec::with_capacity(outer_schema_len + 1);
+        names.extend_from_slice(
+            &pctx.arena.get(apply_id).output_names(&pctx.arena)[..outer_schema_len],
+        );
+        names.push(EmptyName.clone());
+        let mut proj_exprs = column2_exprs(&join_cols);
+        proj_exprs.push(cond);
+        let mut proj_schema = new_schema(join_cols);
+        proj_schema.append([Arc::new(Column {
+            unique_id: pctx.vars.alloc_plan_column_id(),
+            ret_type: Arc::new(cond_ret_tp),
+            ..Default::default()
+        })]);
+        let offset = pc.builder.get_select_offset();
+        let mut proj = LogicalProjection::init(proj_exprs, pctx, offset);
+        proj.sp.set_output_names(names);
+        proj.sp.set_schema(Some(proj_schema));
+        proj.set_children(vec![apply_id]);
+        pc.plan = Some(pctx.arena.alloc(Box::new(proj)));
+        Ok(())
+    }
+
+    /// handleNEAny handles the case of `!= any`.
+    // go: expressionRewriter.handleNEAny L1 [M-PLAN, M-CTX]
+    fn handle_ne_any(
+        &mut self,
+        lexpr: ExprRef,
+        rexpr: ExprRef,
+        np: PlanId,
+        mark_no_decorrelate: bool,
+    ) -> Result<(), Error> {
+        let (plan4_agg, max_result_col, count_col) = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let offset = pc.builder.get_select_offset();
+            let hints = pc.builder.table_hints().cloned();
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let max_func = new_agg_func_desc(
+                &*pctx.expr_ctx,
+                fnames::AggFuncMax,
+                vec![Arc::clone(&rexpr)],
+                false,
+            )?;
+            let count_func = new_agg_func_desc(
+                &*pctx.expr_ctx,
+                fnames::AggFuncCount,
+                vec![Arc::clone(&rexpr)],
+                true,
+            )?;
+            let max_result_col = Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&max_func.base.ret_tp),
+                ..Default::default()
+            };
+            max_result_col
+                .collation_info
+                .set_coercibility(rexpr.coercibility());
+            let max_arc = Arc::new(max_result_col);
+            let count_arc = Arc::new(Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&count_func.base.ret_tp),
+                ..Default::default()
+            });
+            let mut plan4_agg =
+                LogicalAggregation::init(vec![max_func, count_func], Vec::new(), pctx, offset);
+            if let Some(hint_info) = hints {
+                plan4_agg.prefer_agg_type = hint_info.prefer_agg_type;
+                plan4_agg.prefer_agg_to_cop = hint_info.prefer_agg_to_cop;
+            }
+            plan4_agg.set_children(vec![np]);
+            plan4_agg
+                .sp
+                .set_output_names(vec![EmptyName.clone(), EmptyName.clone()]);
+            plan4_agg.sp.set_schema(Some(new_schema(vec![
+                Arc::clone(&max_arc),
+                Arc::clone(&count_arc),
+            ])));
+            (plan4_agg, max_arc, count_arc)
+        };
+        let gt_func = new_function(
+            self.sctx,
+            fnames::GT,
+            new_field_type(TypeTiny),
+            vec![
+                Expr::Column((*count_col).clone()).into_ref(),
+                Expr::Constant(new_one()).into_ref(),
+            ],
+        )?;
+        let ne_cond = new_function(
+            self.sctx,
+            fnames::NE,
+            new_field_type(TypeTiny),
+            vec![
+                Arc::clone(&lexpr),
+                Expr::Column((*max_result_col).clone()).into_ref(),
+            ],
+        )?;
+        let cond = compose_dnf_condition(self.sctx, &[gt_func, ne_cond]).expect("dnf");
+        self.build_quantifier_plan(plan4_agg, cond, lexpr, rexpr, false, mark_no_decorrelate)
+    }
+
+    /// handleEQAll handles the case of `= all`.
+    // go: expressionRewriter.handleEQAll L1 [M-PLAN, M-CTX]
+    fn handle_eq_all(
+        &mut self,
+        lexpr: ExprRef,
+        rexpr: ExprRef,
+        np: PlanId,
+        mark_no_decorrelate: bool,
+    ) -> Result<(), Error> {
+        let (plan4_agg, max_result_col, count_col) = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let offset = pc.builder.get_select_offset();
+            let hints = pc.builder.table_hints().cloned();
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let max_func = new_agg_func_desc(
+                &*pctx.expr_ctx,
+                fnames::AggFuncMax,
+                vec![Arc::clone(&rexpr)],
+                false,
+            )?;
+            let count_func = new_agg_func_desc(
+                &*pctx.expr_ctx,
+                fnames::AggFuncCount,
+                vec![Arc::clone(&rexpr)],
+                true,
+            )?;
+            let max_result_col = Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&max_func.base.ret_tp),
+                ..Default::default()
+            };
+            max_result_col
+                .collation_info
+                .set_coercibility(rexpr.coercibility());
+            let max_arc = Arc::new(max_result_col);
+            let count_arc = Arc::new(Column {
+                unique_id: pctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&count_func.base.ret_tp),
+                ..Default::default()
+            });
+            let mut plan4_agg =
+                LogicalAggregation::init(vec![max_func, count_func], Vec::new(), pctx, offset);
+            if let Some(hint_info) = hints {
+                plan4_agg.prefer_agg_type = hint_info.prefer_agg_type;
+                plan4_agg.prefer_agg_to_cop = hint_info.prefer_agg_to_cop;
+            }
+            plan4_agg.set_children(vec![np]);
+            plan4_agg
+                .sp
+                .set_output_names(vec![EmptyName.clone(), EmptyName.clone()]);
+            plan4_agg.sp.set_schema(Some(new_schema(vec![
+                Arc::clone(&max_arc),
+                Arc::clone(&count_arc),
+            ])));
+            (plan4_agg, max_arc, count_arc)
+        };
+        let le_func = new_function(
+            self.sctx,
+            fnames::LE,
+            new_field_type(TypeTiny),
+            vec![
+                Expr::Column((*count_col).clone()).into_ref(),
+                Expr::Constant(new_one()).into_ref(),
+            ],
+        )?;
+        let eq_cond = new_function(
+            self.sctx,
+            fnames::EQ,
+            new_field_type(TypeTiny),
+            vec![
+                Arc::clone(&lexpr),
+                Expr::Column((*max_result_col).clone()).into_ref(),
+            ],
+        )?;
+        let cond = compose_cnf_condition(self.sctx, &[le_func, eq_cond]).expect("cnf");
+        self.build_quantifier_plan(plan4_agg, cond, lexpr, rexpr, true, mark_no_decorrelate)
+    }
+
+    // go: expressionRewriter.handleExistSubquery L1 [M-PLAN, M-CTX]
+    fn handle_exist_subquery(&mut self, v: &'ast ast::ExistsSubqueryExpr) -> Result<bool, Error> {
+        let AstExpr::Subquery(subq) = &v.sel else {
+            return Err(go_errorf(
+                "Unknown exists type %s",
+                go_args![node_type_name(&v.sel)],
+            ));
+        };
+        let (mut np, hint_flags) =
+            self.build_subquery(subq, SubQueryCtx::HandlingExistsSubquery)?;
+        let as_scalar = self.as_scalar;
+
+        let pc = self.plan_ctx.as_mut().expect("plan ctx");
+        let cur_plan = pc.plan.expect("outer plan");
+        let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+        let outer_schema = pctx.arena.get(cur_plan).schema(&pctx.arena).clone();
+        let cor_cols = extract_cor_columns_by_schema4_logical_plan(&pctx.arena, np, &outer_schema);
+        let mut no_decorrelate = is_no_decorrelate(
+            pc.cur_clause,
+            pctx.vars,
+            &cor_cols,
+            hint_flags,
+            SubQueryCtx::HandlingExistsSubquery,
+        );
+        // When EnableCorrelateSubquery is ON (set by the correlate alternative round),
+        // prevent decorrelation of correlated subqueries so they stay as Apply with index lookups.
+        let semi_join_rewrite_hint = (hint_flags & HintFlagSemiJoinRewrite) > 0;
+        if !no_decorrelate
+            && !cor_cols.is_empty()
+            && !semi_join_rewrite_hint
+            && pctx.vars.enable_correlate_subquery
+        {
+            no_decorrelate = true;
+        }
+        if no_decorrelate && !has_limit(&pctx.arena, np) {
+            let limit_clause = ast::Limit {
+                count: AstExpr::Value(Box::new(ast::ValueExpr {
+                    datum: ast::Datum::Int(1),
+                    charset: "",
+                    collate: "",
+                    underscore_charset: false,
+                    projection_offset: 0,
+                })),
+                offset: None,
+            };
+            np = pc.builder.build_limit(pctx, np, &limit_clause)?;
+        }
+        np = pop_exists_sub_plan(pc.builder, pctx, np);
+        let mut semi_join_rewrite = semi_join_rewrite_hint;
+        if semi_join_rewrite && (hint_flags & HintFlagNoDecorrelate) > 0 {
+            pctx.vars.stmt_ctx().set_hint_warning(
+                "NO_DECORRELATE() and SEMI_JOIN_REWRITE() are in conflict. Both will be ineffective.",
+            );
+            no_decorrelate = false;
+            semi_join_rewrite = false;
+        }
+
+        if pc.builder.disable_sub_query_preprocessing
+            || !extract_correlated_cols4_logical_plan(&pctx.arena, np).is_empty()
+        {
+            let new_plan = pc.builder.build_semi_apply(
+                pctx,
+                cur_plan,
+                np,
+                Vec::new(),
+                as_scalar,
+                v.not,
+                semi_join_rewrite,
+                no_decorrelate,
+            )?;
+            pc.plan = Some(new_plan);
+            if !as_scalar {
+                return Ok(true);
+            }
+            let node = pctx.arena.get(new_plan);
+            let schema = node.schema(&pctx.arena);
+            let names = node.output_names(&pctx.arena);
+            let last = schema.len() - 1;
+            let col = Expr::Column((*schema.columns[last]).clone()).into_ref();
+            let name = Arc::clone(&names[last]);
+            self.ctx_stack_append(col, name);
+            return Ok(true);
+        }
+
+        // Uncorrelated EXISTS: optimize and evaluate (or create ScalarSubQueryExpr under EXPLAIN).
+        let nth_plan_backup = pctx.vars.stmt_ctx().stmt_hints.force_nth_plan;
+        pctx.vars.stmt_ctx_mut().stmt_hints.force_nth_plan = -1;
+        let opt_res = do_optimize_plan(pctx, pc.builder.opt_flag, np);
+        pctx.vars.stmt_ctx_mut().stmt_hints.force_nth_plan = nth_plan_backup;
+        let (physical_plan, _) = opt_res?;
+
+        if pctx.vars.stmt_ctx().in_explain_stmt
+            && !pctx.vars.stmt_ctx().in_explain_analyze_stmt
+            && pctx.vars.explain_non_evaled_sub_query
+        {
+            // glue: blocked-by:D09.6 (ExplainNonEvaledSubQuery: ScalarSubQueryExpr in EXPLAIN)
+            return Err(blocked(
+                "D09.6",
+                "ExplainNonEvaledSubQuery (ScalarSubQueryExpr)",
+            ));
+        }
+
+        let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
+            // glue: blocked-by:D09.6 (EvalSubqueryFirstRow executor callback)
+            blocked(
+                "D09.6",
+                "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
+            )
+        })?;
+        let row = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?;
+        if (row.is_some() && !v.not) || (row.is_none() && v.not) {
+            self.ctx_stack_append(
+                Expr::Constant(new_signed_one()).into_ref(),
+                EmptyName.clone(),
+            );
+        } else {
+            self.ctx_stack_append(
+                Expr::Constant(new_signed_zero()).into_ref(),
+                EmptyName.clone(),
+            );
+        }
+        Ok(true)
+    }
+
+    // go: expressionRewriter.handleInSubquery L1 [M-PLAN, M-CTX]
+    fn handle_in_subquery(
+        &mut self,
+        v: &'ast ast::PatternInExpr,
+        sel_expr: &'ast AstExpr,
+    ) -> Result<bool, Error> {
+        let as_scalar = self.as_scalar;
+        self.as_scalar = true;
+        self.visit_expr(VisitExpr::Ast(&v.expr))?;
+        let mut lexpr = Arc::clone(self.ctx_stack.last().expect("lexpr on ctx_stack"));
+        let AstExpr::Subquery(subq) = sel_expr else {
+            return Err(go_errorf(
+                "Unknown compare type %s",
+                go_args![node_type_name(sel_expr)],
+            ));
+        };
+        let (np, hint_flags) = self.build_subquery(subq, SubQueryCtx::HandlingInSubquery)?;
+        let np_cols: Vec<Arc<Column>> = {
+            let pc = self.plan_ctx.as_ref().expect("plan ctx");
+            let arena = pc.arena().expect("arena");
+            arena.get(np).schema(arena).columns.clone()
+        };
+        let l_len = get_row_len(&lexpr);
+        if l_len != np_cols.len() {
+            return Err(ErrOperandColumns.gen_with_stack_by_args(go_args![l_len as i64]));
+        }
+        let eval_ctx = self.eval_ctx();
+        let rexpr = if np_cols.len() == 1 {
+            let mut r_col = (*np_cols[0]).clone();
+            if v.not || as_scalar {
+                let r_expr = Expr::Column(r_col.clone()).into_ref();
+                if !expr_not_null(&*eval_ctx, &lexpr) || !expr_not_null(&*eval_ctx, &r_expr) {
+                    r_col.in_operand = true;
+                    lexpr = set_expr_column_in_operand(&lexpr);
+                }
+            }
+            Expr::Column(r_col).into_ref()
+        } else {
+            let mut args = Vec::with_capacity(np_cols.len());
+            let mut new_largs: Option<Vec<ExprRef>> = None;
+            for (i, col) in np_cols.iter().enumerate() {
+                let mut col_copy = (**col).clone();
+                if v.not || as_scalar {
+                    let larg = get_func_arg(&lexpr, i);
+                    let r_expr = Expr::Column(col_copy.clone()).into_ref();
+                    let larg_not_null = larg
+                        .as_ref()
+                        .is_some_and(|la| expr_not_null(&*eval_ctx, la));
+                    if !larg_not_null || !expr_not_null(&*eval_ctx, &r_expr) {
+                        col_copy.in_operand = true;
+                        if let Some(la) = larg {
+                            let l_vec = new_largs.get_or_insert_with(|| {
+                                lexpr
+                                    .as_scalar_function()
+                                    .expect("row lexpr")
+                                    .get_args()
+                                    .to_vec()
+                            });
+                            l_vec[i] = set_expr_column_in_operand(&la);
+                        }
+                    }
+                }
+                args.push(Expr::Column(col_copy).into_ref());
+            }
+            if let Some(l_vec) = new_largs {
+                let l_ret_tp = l_vec[0].get_type(&*eval_ctx).into_owned();
+                lexpr = self.new_function(fnames::RowFunc, l_ret_tp, l_vec)?;
+            }
+            let ret_tp = args[0].get_type(&*eval_ctx).into_owned();
+            self.new_function(fnames::RowFunc, ret_tp, args)?
+        };
+        let check_condition = self.construct_binary_op_function(&lexpr, &rexpr, fnames::EQ)?;
+
+        let lt = lexpr.get_type(&*eval_ctx);
+        let rt = rexpr.get_type(&*eval_ctx);
+        let coll_flag = compatible_collate(lt.get_collate(), rt.get_collate());
+
+        let scalar_out: Option<(ExprRef, Arc<FieldName>)> = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let cur_plan = pc.plan.expect("outer plan");
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let outer_schema = pctx.arena.get(cur_plan).schema(&pctx.arena).clone();
+            let cor_cols =
+                extract_cor_columns_by_schema4_logical_plan(&pctx.arena, np, &outer_schema);
+            let mut no_decorrelate = is_no_decorrelate(
+                pc.cur_clause,
+                pctx.vars,
+                &cor_cols,
+                hint_flags,
+                SubQueryCtx::HandlingInSubquery,
+            );
+            if !no_decorrelate && !cor_cols.is_empty() && !v.not {
+                if pctx.vars.enable_alternative_logical_plans {
+                    pctx.vars
+                        .stmt_ctx_mut()
+                        .mark_alternative_logical_plan_prefer_correlate();
+                }
+                if pctx.vars.enable_correlate_subquery {
+                    no_decorrelate = true;
+                }
+            }
+
+            let can_rewrite_to_join_agg = pctx.vars.get_allow_in_subq_to_join_and_agg()
+                && !v.not
+                && !as_scalar
+                && cor_cols.is_empty()
+                && coll_flag;
+            if can_rewrite_to_join_agg && pctx.vars.enable_alternative_logical_plans {
+                pctx.vars
+                    .stmt_ctx_mut()
+                    .mark_alternative_logical_plan_prefer_correlate();
+            }
+            let new_plan = if can_rewrite_to_join_agg && !pctx.vars.enable_correlate_subquery {
+                pc.builder.opt_flag |= FlagEliminateAgg | FlagEliminateProjection | FlagJoinReOrder;
+                let np_len = pctx.arena.get(np).schema(&pctx.arena).len();
+                let agg = pc.builder.build_distinct(pctx, np, np_len)?;
+                let mut join = LogicalJoin::init(pctx, pc.builder.get_select_offset());
+                join.join_type = JoinType::InnerJoin;
+                join.set_children(vec![cur_plan, agg]);
+                let merged_schema = merge_schema(
+                    Some(pctx.arena.get(cur_plan).schema(&pctx.arena)),
+                    Some(pctx.arena.get(agg).schema(&pctx.arena)),
+                )
+                .expect("both schemas set");
+                let mut output_names: NameSlice = Vec::with_capacity(merged_schema.len());
+                output_names.extend_from_slice(pctx.arena.get(cur_plan).output_names(&pctx.arena));
+                output_names.extend_from_slice(pctx.arena.get(agg).output_names(&pctx.arena));
+                join.sp.set_schema(Some(merged_schema));
+                join.sp.set_output_names(output_names);
+                join.attach_on_conds(pctx, &split_cnf_items(&check_condition))?;
+                // set FullSchema and FullNames for this join
+                if let Some(left) = pctx.arena.downcast_ref::<LogicalJoin>(cur_plan)
+                    && left.full_schema.is_some()
+                {
+                    join.full_schema = left.full_schema.clone();
+                    join.full_names = left.full_names.clone();
+                }
+                if let Some(hints) = pc.builder.table_hints() {
+                    join.set_preferred_join_type_and_order(pctx, Some(hints));
+                }
+                pctx.arena.alloc(Box::new(join))
+            } else {
+                let semi_rewrite = (hint_flags & HintFlagSemiJoinRewrite) > 0;
+                let ap_id = pc.builder.build_semi_apply(
+                    pctx,
+                    cur_plan,
+                    np,
+                    split_cnf_items(&check_condition),
+                    as_scalar,
+                    v.not,
+                    semi_rewrite,
+                    no_decorrelate,
+                )?;
+                if cor_cols.is_empty()
+                    && !v.not
+                    && pctx.vars.enable_correlate_subquery
+                    && let Some(ap) = pctx.arena.downcast_mut::<LogicalApply>(ap_id)
+                {
+                    ap.join.prefer_correlate = true;
+                }
+                ap_id
+            };
+            pc.plan = Some(new_plan);
+            if as_scalar {
+                let node = pctx.arena.get(new_plan);
+                let schema = node.schema(&pctx.arena);
+                let names = node.output_names(&pctx.arena);
+                let last = schema.len() - 1;
+                Some((
+                    Expr::Column((*schema.columns[last]).clone()).into_ref(),
+                    Arc::clone(&names[last]),
+                ))
+            } else {
+                None
+            }
+        };
+
+        self.ctx_stack_pop(1);
+        if let Some((col, name)) = scalar_out {
+            self.ctx_stack_append(col, name);
+        }
+        Ok(true)
+    }
+
+    // go: expressionRewriter.handleScalarSubquery L1 [M-PLAN, M-CTX]
+    fn handle_scalar_subquery(&mut self, v: &'ast ast::SubqueryExpr) -> Result<bool, Error> {
+        let (np, hint_flags) = self.build_subquery(v, SubQueryCtx::HandlingScalarSubquery)?;
+        let eval_ctx = self.eval_ctx();
+
+        enum ScalarOutcome {
+            ApplySingle(ExprRef, Arc<FieldName>),
+            ApplyMulti(Vec<ExprRef>),
+            EvalSingle(Box<Constant>),
+            EvalMulti(Vec<ExprRef>),
+        }
+
+        let outcome = {
+            let pc = self.plan_ctx.as_mut().expect("plan ctx");
+            let cur_plan = pc.plan.expect("outer plan");
+            let pctx = pc.pctx.as_deref_mut().expect("PlanCtx");
+            let np = pc.builder.build_max_one_row(pctx, np);
+            let outer_schema = pctx.arena.get(cur_plan).schema(&pctx.arena).clone();
+            let cor_cols =
+                extract_cor_columns_by_schema4_logical_plan(&pctx.arena, np, &outer_schema);
+            let no_decorrelate = is_no_decorrelate(
+                pc.cur_clause,
+                pctx.vars,
+                &cor_cols,
+                hint_flags,
+                SubQueryCtx::HandlingScalarSubquery,
+            );
+
+            if pc.builder.disable_sub_query_preprocessing
+                || !extract_correlated_cols4_logical_plan(&pctx.arena, np).is_empty()
+            {
+                let ap_id = pc.builder.build_apply_with_join_type(
+                    pctx,
+                    cur_plan,
+                    np,
+                    JoinType::LeftOuterJoin,
+                    no_decorrelate,
+                );
+                pc.plan = Some(ap_id);
+                let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+                if np_cols.len() > 1 {
+                    let new_cols: Vec<ExprRef> = np_cols
+                        .iter()
+                        .map(|c| Expr::Column((**c).clone()).into_ref())
+                        .collect();
+                    ScalarOutcome::ApplyMulti(new_cols)
+                } else {
+                    let node = pctx.arena.get(ap_id);
+                    let schema = node.schema(&pctx.arena);
+                    let names = node.output_names(&pctx.arena);
+                    let last = schema.len() - 1;
+                    ScalarOutcome::ApplySingle(
+                        Expr::Column((*schema.columns[last]).clone()).into_ref(),
+                        Arc::clone(&names[last]),
+                    )
+                }
+            } else {
+                let nth_plan_backup = pctx.vars.stmt_ctx().stmt_hints.force_nth_plan;
+                pctx.vars.stmt_ctx_mut().stmt_hints.force_nth_plan = -1;
+                let opt_res = do_optimize_plan(pctx, pc.builder.opt_flag, np);
+                pctx.vars.stmt_ctx_mut().stmt_hints.force_nth_plan = nth_plan_backup;
+                let (physical_plan, _) = opt_res?;
+
+                if pctx.vars.stmt_ctx().in_explain_stmt
+                    && !pctx.vars.stmt_ctx().in_explain_analyze_stmt
+                    && pctx.vars.explain_non_evaled_sub_query
+                {
+                    return Err(blocked(
+                        "D09.6",
+                        "ExplainNonEvaledSubQuery (ScalarSubQueryExpr)",
+                    ));
+                }
+
+                let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
+                    blocked(
+                        "D09.6",
+                        "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
+                    )
+                })?;
+                let mut row_iter = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?
+                    .unwrap_or_default()
+                    .into_iter();
+                let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+                if np_cols.len() > 1 {
+                    let mut new_cols = Vec::with_capacity(np_cols.len());
+                    for col in &np_cols {
+                        let data = row_iter.next().unwrap_or_default();
+                        let c = Constant::new(data, (*col.ret_type).clone());
+                        c.collation_info
+                            .set_coercibility(col.collation_info.coercibility());
+                        new_cols.push(Expr::Constant(c).into_ref());
+                    }
+                    ScalarOutcome::EvalMulti(new_cols)
+                } else {
+                    let datum = row_iter.next().unwrap_or_default();
+                    let c = Constant::new(datum, (*np_cols[0].ret_type).clone());
+                    c.collation_info
+                        .set_coercibility(np_cols[0].collation_info.coercibility());
+                    ScalarOutcome::EvalSingle(Box::new(c))
+                }
+            }
+        };
+
+        match outcome {
+            ScalarOutcome::ApplySingle(col, name) => self.ctx_stack_append(col, name),
+            ScalarOutcome::ApplyMulti(new_cols) | ScalarOutcome::EvalMulti(new_cols) => {
+                let ret_tp = new_cols[0].get_type(&*eval_ctx).into_owned();
+                let row_expr = self.new_function(fnames::RowFunc, ret_tp, new_cols)?;
+                self.ctx_stack_append(row_expr, EmptyName.clone());
+            }
+            ScalarOutcome::EvalSingle(c) => {
+                self.ctx_stack_append(Expr::Constant(*c).into_ref(), EmptyName.clone());
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Unwraps `((SELECT ...))` inside a 1-element `PatternInExpr.list` (Go `expression_rewriter.go:598-611`).
+// glue: immutable-AST helper for PatternInExpr parenthesized subquery
+fn unwrap_paren_subquery(list: &[AstExpr]) -> Option<&AstExpr> {
+    if list.len() != 1 {
+        return None;
+    }
+    let mut x = &list[0];
+    loop {
+        match x {
+            AstExpr::Subquery(_) => return Some(x),
+            AstExpr::Paren(y) => x = y,
+            _ => return None,
+        }
+    }
+}
+
+/// popExistsSubPlan will remove the useless plan in exist's child.
+// go: expressionRewriter.popExistsSubPlan L1 [M-PLAN, M-CTX]
+fn pop_exists_sub_plan(builder: &PlanBuilder<'_>, ctx: &mut PlanCtx<'_>, mut p: PlanId) -> PlanId {
+    loop {
+        match ctx.arena.get(p).kind() {
+            // This can be removed when in exists clause,
+            // e.g. exists(select count(*) from t order by a) is equal to exists t.
+            LogicalKind::Projection | LogicalKind::Sort => {
+                p = ctx.arena.get(p).children()[0];
+            }
+            LogicalKind::Aggregation => {
+                let agg = ctx
+                    .arena
+                    .downcast_ref::<LogicalAggregation>(p)
+                    .expect("LogicalAggregation");
+                if agg.group_by_items.is_empty() {
+                    let mut dual = LogicalTableDual::init(ctx, builder.get_select_offset());
+                    dual.row_count = 1;
+                    p = ctx.arena.alloc(Box::new(dual));
+                    break;
+                }
+                p = ctx.arena.get(p).children()[0];
+            }
+            _ => break,
+        }
+    }
+    p
+}
+
+// go: isNoDecorrelate L1 [M-CTX]
+fn is_no_decorrelate(
+    cur_clause: ClauseCode,
+    vars: &mut SessionVars,
+    cor_cols: &[Arc<CorrelatedColumn>],
+    hint_flags: u64,
+    s_ctx: SubQueryCtx,
+) -> bool {
+    let mut no_decorrelate = (hint_flags & HintFlagNoDecorrelate) > 0;
+    if cor_cols.is_empty() {
+        if no_decorrelate {
+            vars.stmt_ctx().set_hint_warning(
+                "NO_DECORRELATE() is inapplicable because there are no correlated columns.",
+            );
+            no_decorrelate = false;
+        }
+    } else {
+        let semi_join_rewrite = (hint_flags & HintFlagSemiJoinRewrite) > 0;
+        if !(semi_join_rewrite && s_ctx == SubQueryCtx::HandlingExistsSubquery) {
+            let valid_subq_type = matches!(
+                s_ctx,
+                SubQueryCtx::HandlingScalarSubquery | SubQueryCtx::HandlingExistsSubquery
+            );
+            if valid_subq_type
+                && cur_clause == ClauseCode::FieldList
+                && !no_decorrelate
+                && vars.enable_no_decorrelate_in_select
+            {
+                no_decorrelate = true;
+            }
+        }
+    }
+    no_decorrelate
+}
+
+/// hasLimit checks whether `plan` or any descendant in the logical plan tree is a `LogicalLimit`.
+// go: hasLimit L1 [M-PLAN]
+fn has_limit(arena: &PlanArena, plan: PlanId) -> bool {
+    let node = arena.get(plan);
+    if node.kind() == LogicalKind::Limit {
+        return true;
+    }
+    node.children().iter().any(|&child| has_limit(arena, child))
 }
 
 /// `arg.GetType().SetCollate(c)` on the rewriter's own node (spec §3 item 9). Go's

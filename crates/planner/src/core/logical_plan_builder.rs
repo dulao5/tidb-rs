@@ -58,11 +58,11 @@ use tidb_expression::simple_rewriter::{
 };
 use tidb_expression::util::{
     ParamMarkerInPrepareChecker, PositionExpr, const_expr_consider_plan_cache, extract_columns,
-    get_string_from_constant, param_marker_expression, pos_from_position_expr,
+    extract_cor_columns, get_string_from_constant, param_marker_expression, pos_from_position_expr,
 };
 use tidb_expression::{
-    Column, Expr as PExpr, ExprRef, Schema, column2_exprs, eval_bool, gc_column_expr_is_tidb_shard,
-    merge_schema, new_schema,
+    Column, CorrelatedColumn, Expr as PExpr, ExprRef, Schema, column2_exprs, eval_bool,
+    gc_column_expr_is_tidb_shard, merge_schema, new_schema,
 };
 use tidb_infoschema::metadef::is_mem_db;
 use tidb_infoschema::tables::find_primary_index;
@@ -86,15 +86,15 @@ use tidb_types::field_type::{default_type_for_value, new_field_type, set_bin_chs
 use crate::arena::{PlanArena, PlanId, with_detached};
 use crate::base::{LogicalKind, LogicalPlan};
 use crate::core::expression_rewriter::{
-    AggMapper, ByAddr, CheckSelectColumnPrivOption, ClauseCode, ColReplacements, RewritePlan,
+    AggMapper, ByAddr, CheckSelectColumnPrivOption, ClauseCode, ColReplacements, VisitExpr,
     VisitedColumn, WindowMapper, clause_msg, eval_ast_expr, eval_ast_expr_with_plan_ctx, node_addr,
     value_expr_go_value,
 };
 use crate::core::find_best_task::compare_bool;
 use crate::core::plan_cache_utils::table_is_view;
 use crate::core::planbuilder::{
-    PlanBuilder, VisitInfo, filter_path_by_isolation_read, get_possible_access_paths, has_agg_flag,
-    has_window_flag, is_for_update_read_select_lock, split_where,
+    PlanBuilder, SubQueryCtx, VisitInfo, filter_path_by_isolation_read, get_possible_access_paths,
+    has_agg_flag, has_window_flag, is_for_update_read_select_lock, split_where,
 };
 use crate::core::point_get_plan::value_expr_datum;
 use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary;
@@ -121,6 +121,7 @@ use crate::logicalop::{
 use crate::planctx::PlanCtx;
 use crate::property::SortItem;
 use crate::util::column::index_info2_full_cols;
+use crate::util::coreusage::extract_correlated_cols4_logical_plan;
 use crate::util::handle_cols::{new_common_handle_cols, new_int_handle_cols};
 use crate::util::null_misc::reset_not_null_flag;
 use crate::util::{ByItems, HandleCols};
@@ -289,13 +290,22 @@ pub enum FieldExpr<'a> {
     Built(Box<Expr>),
 }
 
-impl FieldExpr<'_> {
+impl<'a> FieldExpr<'a> {
     /// The node.
     // glue: accessor of the builder's select field
     pub fn get(&self) -> &Expr {
         match self {
             FieldExpr::Ast(e) => e,
             FieldExpr::Built(e) => e,
+        }
+    }
+
+    /// The node wrapped as a [`VisitExpr`] preserving `'a` for statement AST nodes.
+    // glue: VisitExpr accessor for FieldExpr
+    pub fn visit(&self) -> VisitExpr<'_, 'a> {
+        match self {
+            FieldExpr::Ast(e) => VisitExpr::Ast(e),
+            FieldExpr::Built(e) => VisitExpr::Local(e),
         }
     }
 }
@@ -398,6 +408,12 @@ impl<'a> SelectFieldW<'a> {
     // glue: accessor of the builder's select field
     pub fn expr(&self) -> Option<&Expr> {
         self.expr.as_ref().map(FieldExpr::get)
+    }
+
+    /// `field.Expr` wrapped as a [`VisitExpr`] preserving `'a` for statement AST nodes.
+    // glue: VisitExpr accessor of the builder's select field
+    pub fn visit_expr(&self) -> Option<VisitExpr<'_, 'a>> {
+        self.expr.as_ref().map(FieldExpr::visit)
     }
 
     /// Match checks if this field matches the column name expression (`ast.SelectField.Match`).
@@ -513,17 +529,6 @@ fn names_of(arena: &PlanArena, p: PlanId) -> &NameSlice {
     arena.get(p).output_names(arena)
 }
 
-/// The plan a rewrite resolves names against (D09.2 spec §3 item 2).
-// glue: the plan argument of b.rewrite
-fn rewrite_plan(arena: &PlanArena, p: PlanId) -> RewritePlan<'_> {
-    RewritePlan {
-        id: Some(p),
-        arena: Some(arena),
-        schema: schema_of(arena, p),
-        names: names_of(arena, p),
-    }
-}
-
 /// A model `CIStr` of an AST one.
 // glue: the AST's CIStr (original string only) as the model's
 fn ci(s: &ast::CIStr) -> CIStr {
@@ -538,16 +543,6 @@ fn column_name_of(name: &FieldName) -> ast::ColumnName {
         table: ast::CIStr::new(name.tbl_name.o.clone()),
         name: ast::CIStr::new(name.col_name.o.clone()),
     }
-}
-
-/// Whether a subquery is in `e` (the subquery nodes are leaves of [`expr_children`]).
-// glue: an ast.Visitor looking for subqueries
-fn has_subquery(e: &Expr) -> bool {
-    matches!(
-        e,
-        Expr::Subquery(_) | Expr::Exists(_) | Expr::CompareSubquery(_)
-    ) || matches!(e, Expr::PatternIn(p) if p.sel.is_some())
-        || expr_children(e).into_iter().any(has_subquery)
 }
 
 /// The expression children of `e` in the order of its Go `Accept`. A subquery
@@ -943,17 +938,13 @@ impl<'ast> PlanBuilder<'ast> {
             self.cur_clause = ClauseCode::OnClause;
             let origin_col_priv = self.check_col_priv;
             self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
-            let res = self.rewrite(
-                &*ctx.expr_ctx,
-                Some(&mut *ctx.vars),
-                &on.expr,
-                rewrite_plan(&ctx.arena, join_id),
-                None,
-                false,
-            );
+            let res = self.rewrite_in_plan(ctx, VisitExpr::Ast(&on.expr), join_id, None, false);
             self.check_col_priv = origin_col_priv;
-            let on_expr = res?.expect("an ON condition rewrites to an expression");
-            // newPlan != joinPlan: the rewriter returns no new plan (see the doc comment).
+            let (on_expr, new_plan) = res?;
+            if new_plan != join_id {
+                return Err(Error::plain("ON condition doesn't support subqueries yet"));
+            }
+            let on_expr = on_expr.expect("an ON condition rewrites to an expression");
             let on_condition = split_cnf_items(&on_expr);
             // Keep these expressions as a LogicalSelection upon the inner join, in order to apply
             // possible decorrelate optimizations. The ON clause is actually treated as a WHERE clause now.
@@ -985,7 +976,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// TableHints returns the *PlanHints of PlanBuilder for the current SELECT block.
     // go: PlanBuilder.TableHints L1
-    fn table_hints(&self) -> Option<&Arc<PlanHints>> {
+    pub(crate) fn table_hints(&self) -> Option<&Arc<PlanHints>> {
         self.table_hint_info.last()
     }
 
@@ -1375,7 +1366,7 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         ctx: &mut PlanCtx<'_>,
         mut p: PlanId,
-        where_: &Expr,
+        where_: &'ast Expr,
         agg_mapper: Option<&AggMapper<'_>>,
     ) -> Result<PlanId, Error> {
         self.opt_flag |= FlagPredicatePushDown;
@@ -1396,21 +1387,16 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         ctx: &mut PlanCtx<'_>,
         p: &mut PlanId,
-        where_: &Expr,
+        where_: &'ast Expr,
         agg_mapper: Option<&AggMapper<'_>>,
     ) -> Result<PlanId, Error> {
         let conditions = split_where(Some(where_));
         let mut expressions: Vec<ExprRef> = Vec::with_capacity(conditions.len());
         let selection = LogicalSelection::init(Vec::new(), ctx, self.get_select_offset());
         for cond in conditions {
-            let expr = self.rewrite(
-                &*ctx.expr_ctx,
-                Some(&mut *ctx.vars),
-                cond,
-                rewrite_plan(&ctx.arena, *p),
-                agg_mapper,
-                false,
-            )?;
+            let (expr, np) =
+                self.rewrite_in_plan(ctx, VisitExpr::Ast(cond), *p, agg_mapper, false)?;
+            *p = np;
             // b.replaceGroupingFunc(expr): the query block has no Expand (ROLLUP is
             // blocked-by:D09.4), so it returns expr.
             let Some(expr) = expr else {
@@ -1429,7 +1415,7 @@ impl<'ast> PlanBuilder<'ast> {
         ctx: &mut PlanCtx<'_>,
         mut p: PlanId,
         col0_name: CIStr,
-        pattern_expr: &Expr,
+        pattern_expr: &'ast Expr,
     ) -> Result<PlanId, Error> {
         self.opt_flag |= FlagPredicatePushDown;
         self.opt_flag |= FlagDeriveTopNFromWindow;
@@ -1456,22 +1442,27 @@ impl<'ast> PlanBuilder<'ast> {
                 escape_explicit: false,
                 is_like: true,
             }));
-            let mut repl = crate::core::expression_rewriter::ColReplacements::new();
+            let mut repl = ColReplacements::new();
             if let Expr::PatternLike(ref pl) = like_expr
                 && let Expr::Column(ref placeholder_col) = pl.pattern
             {
-                repl.insert(ByAddr::new(&**placeholder_col), pattern_expr);
+                repl.insert(
+                    ByAddr::new(&**placeholder_col),
+                    VisitExpr::Ast(pattern_expr),
+                );
             }
             let mut expressions = Vec::with_capacity(1);
-            if let Some(expr) = self.rewrite_with_col_replacements(
-                &*ctx.expr_ctx,
-                Some(&mut *ctx.vars),
-                &like_expr,
-                rewrite_plan(&ctx.arena, p),
+            let (expr, np) = self.rewrite_with_preprocess_in_plan(
+                ctx,
+                VisitExpr::Local(&like_expr),
+                p,
+                None,
                 None,
                 Some(&repl),
                 false,
-            )? {
+            )?;
+            p = np;
+            if let Some(expr) = expr {
                 expressions.push(expr);
             }
             self.finish_selection_from_expressions(ctx, &mut p, selection, &expressions)
@@ -1744,9 +1735,16 @@ impl<'ast> PlanBuilder<'ast> {
                     field.as_name_raw.clone()
                 };
                 (c, oc, t, ot, d, raw)
-            } else if let Expr::Column(_) = inner_node {
-                // !isCol: a correlated column (subqueries, D09.6) or another expression.
-                if !field.as_name.l().is_empty() {
+            } else if let Expr::Column(col_name_field) = inner_node {
+                if matches!(expr.map(AsRef::as_ref), Some(PExpr::CorrelatedColumn(_))) {
+                    // Correlated column reference (e.g., `t.a` in correlated/LATERAL subquery).
+                    // Use the AST column name ("a") not the expression text ("t.a").
+                    if !field.as_name.l().is_empty() {
+                        only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
+                    } else {
+                        only_col_name((ci(&col_name_field.name), None))
+                    }
+                } else if !field.as_name.l().is_empty() {
                     only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
                 } else {
                     only_col_name(self.build_projection_field_name_from_expressions(field)?)
@@ -1774,7 +1772,10 @@ impl<'ast> PlanBuilder<'ast> {
             return Ok((None, name));
         };
         // invalid unique id
-        let correlated_col_unique_id = 0;
+        let correlated_col_unique_id = match expr.as_ref() {
+            tidb_expression::Expr::CorrelatedColumn(cc) => cc.column.unique_id,
+            _ => 0,
+        };
         // for expr projection, we should record the map relationship <hashcode, uniqueID> down.
         let new_col = Column {
             unique_id: ctx.vars.alloc_plan_column_id(),
@@ -1802,12 +1803,12 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         ctx: &mut PlanCtx<'_>,
         p: PlanId,
-        fields: &[SelectFieldW<'_>],
+        fields: &[SelectFieldW<'ast>],
         mapper: Option<&AggMapper<'_>>,
     ) -> Result<(), Error> {
         let mut processor = UserVarTypeProcessor { plan: p, mapper };
         for field in fields {
-            processor.accept(self, ctx, field.expr().expect("expr"))?;
+            processor.accept(self, ctx, field.visit_expr().expect("expr"))?;
         }
         Ok(())
     }
@@ -1818,7 +1819,7 @@ impl<'ast> PlanBuilder<'ast> {
     pub fn build_projection(
         &mut self,
         ctx: &mut PlanCtx<'_>,
-        p: PlanId,
+        mut p: PlanId,
         fields: &[SelectFieldW<'ast>],
         mapper: Option<&AggMapper<'_>>,
         mut window_mapper: Option<&mut WindowMapper<'ast>>,
@@ -1869,17 +1870,18 @@ impl<'ast> PlanBuilder<'ast> {
             } else {
                 self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
             }
-            let new_expr = self.rewrite_with_preprocess(
-                &*ctx.expr_ctx,
-                Some(&mut *ctx.vars),
-                fexpr,
-                rewrite_plan(&ctx.arena, p),
+            let res = self.rewrite_with_preprocess_in_plan(
+                ctx,
+                field.visit_expr().expect("expr"),
+                p,
                 mapper,
                 window_mapper.as_deref(),
+                None,
                 true,
             );
             self.check_col_priv = origin_col_priv;
-            let new_expr = new_expr?.expect("asScalar rewrite returns an expression");
+            let (new_expr, np) = res?;
+            let new_expr = new_expr.expect("asScalar rewrite returns an expression");
 
             // for case: select a+1, b, sum(b), grouping(a) from t group by a, b with rollup.
             // the column inside aggregate (only sum(b) here) should be resolved to original source column,
@@ -1897,7 +1899,7 @@ impl<'ast> PlanBuilder<'ast> {
                 wm.insert(ByAddr::new(&**window_expr), i as isize);
             }
 
-            // p = np: outside subqueries the plan never changes (D09.2 spec §3 item 2).
+            p = np;
             proj.exprs.push(Arc::clone(&new_expr));
 
             let (col, name) = self.build_projection_field(ctx, p, field, Some(&new_expr))?;
@@ -1938,7 +1940,7 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         ctx: &mut PlanCtx<'_>,
         p: PlanId,
-        by_items: &[ast::ByItem],
+        by_items: &'ast [ast::ByItem],
         agg_mapper: Option<&AggMapper<'_>>,
         window_mapper: Option<&WindowMapper<'_>>,
     ) -> Result<PlanId, Error> {
@@ -1951,7 +1953,7 @@ impl<'ast> PlanBuilder<'ast> {
         &mut self,
         ctx: &mut PlanCtx<'_>,
         p: PlanId,
-        by_items: &[ast::ByItem],
+        by_items: &'ast [ast::ByItem],
         agg_mapper: Option<&AggMapper<'_>>,
         window_mapper: Option<&WindowMapper<'_>>,
         proj_exprs: Option<&[ExprRef]>,
@@ -1979,8 +1981,8 @@ impl<'ast> PlanBuilder<'ast> {
     fn build_sort_inner(
         &mut self,
         ctx: &mut PlanCtx<'_>,
-        p: PlanId,
-        by_items: &[ast::ByItem],
+        mut p: PlanId,
+        by_items: &'ast [ast::ByItem],
         agg_mapper: Option<&AggMapper<'_>>,
         window_mapper: Option<&WindowMapper<'_>>,
         proj_exprs: Option<&[ExprRef]>,
@@ -1993,17 +1995,16 @@ impl<'ast> PlanBuilder<'ast> {
         let mut exprs: Vec<ByItems> = Vec::with_capacity(by_items.len());
         for (i, item) in by_items.iter().enumerate() {
             ItemTransformer.accept(&item.expr)?;
-            let it = self
-                .rewrite_with_preprocess(
-                    &*ctx.expr_ctx,
-                    Some(&mut *ctx.vars),
-                    &item.expr,
-                    rewrite_plan(&ctx.arena, p),
-                    agg_mapper,
-                    window_mapper,
-                    true,
-                )?
-                .expect("asScalar rewrite returns an expression");
+            let (it, np) = self.rewrite_with_preprocess_in_plan(
+                ctx,
+                VisitExpr::Ast(&item.expr),
+                p,
+                agg_mapper,
+                window_mapper,
+                None,
+                true,
+            )?;
+            let it = it.expect("asScalar rewrite returns an expression");
             // for case: select a+1, b, sum(b) from t group by a+1, b with rollup order by a+1.
             // (b.replaceGroupingFunc: no Expand here, ROLLUP is blocked-by:D09.4.)
 
@@ -2012,7 +2013,7 @@ impl<'ast> PlanBuilder<'ast> {
                 self.check_order_by_in_distinct(ctx, item, i, &it, p, orig, old_len)?;
             }
 
-            // p = np: outside subqueries the plan never changes (D09.2 spec §3 item 2).
+            p = np;
             exprs.push(ByItems {
                 expr: it,
                 desc: item.desc,
@@ -2105,15 +2106,24 @@ struct UserVarTypeProcessor<'m, 'k> {
 impl UserVarTypeProcessor<'_, '_> {
     /// `Accept` with this visitor: `Enter`, the children unless skipped, `Leave`.
     // glue: ast.Node.Accept (the Rust AST has no visitor, D02.2)
-    fn accept(
+    fn accept<'ast>(
         &mut self,
-        b: &mut PlanBuilder<'_>,
+        b: &mut PlanBuilder<'ast>,
         ctx: &mut PlanCtx<'_>,
-        e: &Expr,
+        e: VisitExpr<'_, 'ast>,
     ) -> Result<(), Error> {
         if !self.enter(b, ctx, e)? {
-            for c in expr_children(e) {
-                self.accept(b, ctx, c)?;
+            match e {
+                VisitExpr::Ast(a) => {
+                    for c in expr_children(a) {
+                        self.accept(b, ctx, VisitExpr::Ast(c))?;
+                    }
+                }
+                VisitExpr::Local(l) => {
+                    for c in expr_children(l) {
+                        self.accept(b, ctx, VisitExpr::Local(c))?;
+                    }
+                }
             }
         }
         let _ = self.leave();
@@ -2122,26 +2132,20 @@ impl UserVarTypeProcessor<'_, '_> {
 
     /// Returns whether to skip the children; Go's `p.err` is the `Result`.
     // go: userVarTypeProcessor.Enter L1
-    fn enter(
+    fn enter<'ast>(
         &mut self,
-        b: &mut PlanBuilder<'_>,
+        b: &mut PlanBuilder<'ast>,
         ctx: &mut PlanCtx<'_>,
-        e: &Expr,
+        e: VisitExpr<'_, 'ast>,
     ) -> Result<bool, Error> {
-        let Expr::Variable(v) = e else {
+        let Expr::Variable(v) = e.as_expr() else {
             return Ok(false);
         };
         if v.is_system || v.value.is_none() {
             return Ok(true);
         }
-        b.rewrite(
-            &*ctx.expr_ctx,
-            Some(&mut *ctx.vars),
-            e,
-            rewrite_plan(&ctx.arena, self.plan),
-            self.mapper,
-            true,
-        )?;
+        let (_, new_plan) = b.rewrite_in_plan(ctx, e, self.plan, self.mapper, true)?;
+        self.plan = new_plan;
         Ok(true)
     }
 
@@ -2189,14 +2193,14 @@ impl ItemTransformer {
 
 /// aggOrderByResolver is currently resolving expressions of order by clause
 /// in aggregate function GROUP_CONCAT.
-struct AggOrderByResolver<'a> {
-    ctx: &'a dyn BuildContext,
+struct AggOrderByResolver<'c, 'a> {
+    ctx: &'c dyn BuildContext,
     in_execute: bool,
     args: &'a [Expr],
     expr_depth: usize,
 }
 
-impl<'a> AggOrderByResolver<'a> {
+impl<'a> AggOrderByResolver<'_, 'a> {
     /// Walk `expr` with this resolver and return the resolved expression (`retExpr`).
     // glue: ast.Node.Accept for aggOrderByResolver (the Rust AST is immutable)
     fn resolve(&mut self, expr: &'a Expr) -> Result<&'a Expr, Error> {
@@ -2307,14 +2311,16 @@ impl<'ast> PlanBuilder<'ast> {
     /// buildAggregation builds a LogicalAggregation plan and returns the plan id and
     /// `aggIndexMap` (mapping input index in `agg_func_list` to deduplicated index in
     /// `plan4Agg.agg_funcs`).
-    // go: PlanBuilder.buildAggregation L2 (ROLLUP Expand is Part C; correlatedAggMap is Part D; the LogicalApply arm of findJoinFullSchema comes with LogicalApply; immutable AST uses agg_col_replacements)
-    pub fn build_aggregation<'a>(
+    // go: PlanBuilder.buildAggregation L2 (ROLLUP Expand is Part C; immutable AST uses agg_col_replacements)
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_aggregation(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         p: PlanId,
-        agg_func_list: &[&'a ast::AggregateFuncExpr],
+        agg_func_list: &[&'ast ast::AggregateFuncExpr],
         gby_items: Vec<ExprRef>,
-        fields: &'a [SelectFieldW<'ast>],
+        correlated_agg_map: Option<&HashMap<ByAddr<'ast, ast::AggregateFuncExpr>, usize>>,
+        fields: &[SelectFieldW<'ast>],
         agg_col_replacements: &HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
     ) -> Result<(PlanId, HashMap<usize, usize>), Error> {
         self.opt_flag |= FlagBuildKeyInfo;
@@ -2335,6 +2341,7 @@ impl<'ast> PlanBuilder<'ast> {
             p,
             agg_func_list,
             gby_items,
+            correlated_agg_map,
             fields,
             agg_col_replacements,
         );
@@ -2343,13 +2350,15 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     // go-part: PlanBuilder.buildAggregation
-    fn build_aggregation_inner<'a>(
+    #[allow(clippy::too_many_arguments)]
+    fn build_aggregation_inner(
         &mut self,
         ctx: &mut PlanCtx<'_>,
-        p: PlanId,
-        agg_func_list: &[&'a ast::AggregateFuncExpr],
+        mut p: PlanId,
+        agg_func_list: &[&'ast ast::AggregateFuncExpr],
         gby_items: Vec<ExprRef>,
-        fields: &'a [SelectFieldW<'ast>],
+        correlated_agg_map: Option<&HashMap<ByAddr<'ast, ast::AggregateFuncExpr>, usize>>,
+        fields: &[SelectFieldW<'ast>],
         agg_col_replacements: &HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
     ) -> Result<(PlanId, HashMap<usize, usize>), Error> {
         if ctx.vars.enable_skew_distinct_agg {
@@ -2375,11 +2384,11 @@ impl<'ast> PlanBuilder<'ast> {
         // aggIdxMap maps the old index to new index after applying common aggregation functions elimination.
         let mut agg_index_map: HashMap<usize, usize> = HashMap::new();
 
-        // Build local column-alias replacement lookup (`ByAddr<ColumnName> -> &Expr`) for
+        // Build local column-alias replacement lookup (`ByAddr<ColumnName> -> VisitExpr`) for
         // immutable AST rewriting inside aggregates (D09.4 spec §4.3).
-        let col_repl_map: ColReplacements<'_> = agg_col_replacements
+        let col_repl_map: ColReplacements<'_, 'ast> = agg_col_replacements
             .iter()
-            .filter_map(|(k, &idx)| fields.get(idx)?.expr().map(|e| (*k, e)))
+            .filter_map(|(k, &idx)| fields.get(idx)?.visit_expr().map(|e| (*k, e)))
             .collect();
         let col_repl = (!col_repl_map.is_empty()).then_some(&col_repl_map);
 
@@ -2388,17 +2397,17 @@ impl<'ast> PlanBuilder<'ast> {
         for (i, agg_func) in agg_func_list.iter().enumerate() {
             let mut new_arg_list = Vec::with_capacity(agg_func.args.len());
             for arg in &agg_func.args {
-                let new_arg = self
-                    .rewrite_with_col_replacements(
-                        &*ctx.expr_ctx,
-                        Some(&mut *ctx.vars),
-                        arg,
-                        rewrite_plan(&ctx.arena, p),
-                        None,
-                        col_repl,
-                        true,
-                    )?
-                    .expect("asScalar rewrite returns an expression");
+                let (new_arg, np) = self.rewrite_with_preprocess_in_plan(
+                    ctx,
+                    VisitExpr::Ast(arg),
+                    p,
+                    None,
+                    None,
+                    col_repl,
+                    true,
+                )?;
+                p = np;
+                let new_arg = new_arg.expect("asScalar rewrite returns an expression");
                 new_arg_list.push(new_arg);
             }
             let mut new_func =
@@ -2408,25 +2417,26 @@ impl<'ast> PlanBuilder<'ast> {
             }
             if let Some(order) = &agg_func.order {
                 let true_args = &agg_func.args[..agg_func.args.len().saturating_sub(1)]; // the last argument is SEPARATOR, remove it.
+                let expr_ctx = Arc::clone(&ctx.expr_ctx);
                 let mut resolver = AggOrderByResolver {
-                    ctx: &*ctx.expr_ctx,
+                    ctx: &*expr_ctx,
                     in_execute,
                     args: true_args,
                     expr_depth: 0,
                 };
                 for by_item in &order.items {
                     let ret_expr = resolver.resolve(&by_item.expr)?;
-                    let new_by_item = self
-                        .rewrite_with_col_replacements(
-                            &*ctx.expr_ctx,
-                            Some(&mut *ctx.vars),
-                            ret_expr,
-                            rewrite_plan(&ctx.arena, p),
-                            None,
-                            col_repl,
-                            true,
-                        )?
-                        .expect("asScalar rewrite returns an expression");
+                    let (new_by_item, np) = self.rewrite_with_preprocess_in_plan(
+                        ctx,
+                        VisitExpr::Ast(ret_expr),
+                        p,
+                        None,
+                        None,
+                        col_repl,
+                        true,
+                    )?;
+                    p = np;
+                    let new_by_item = new_by_item.expect("asScalar rewrite returns an expression");
                     new_func.order_by_items.push(ByItems {
                         expr: new_by_item,
                         desc: by_item.desc,
@@ -2442,6 +2452,22 @@ impl<'ast> PlanBuilder<'ast> {
                     if plan4_agg.agg_funcs[old_idx].equal(&*eval_ctx, &new_func) {
                         agg_index_map.insert(i, old_idx);
                         combined = true;
+                        if correlated_agg_map
+                            .is_some_and(|m| m.contains_key(&ByAddr::new(*agg_func)))
+                        {
+                            let prev_key = ByAddr::new(agg_func_list[j]);
+                            let cor = Arc::clone(
+                                self.correlated_agg_mapper
+                                    .entry(prev_key)
+                                    .or_insert_with(|| {
+                                        Arc::new(CorrelatedColumn::new(
+                                            (*schema4_agg.columns[old_idx]).clone(),
+                                        ))
+                                    }),
+                            );
+                            self.correlated_agg_mapper
+                                .insert(ByAddr::new(*agg_func), cor);
+                        }
                         break;
                     }
                 }
@@ -2457,8 +2483,14 @@ impl<'ast> PlanBuilder<'ast> {
                     ret_type: ret_tp,
                     ..Column::default()
                 };
-                schema4_agg.append([Arc::new(column)]);
+                schema4_agg.append([Arc::new(column.clone())]);
                 names.push(EmptyName.clone());
+                if correlated_agg_map.is_some_and(|m| m.contains_key(&ByAddr::new(*agg_func))) {
+                    self.correlated_agg_mapper.insert(
+                        ByAddr::new(*agg_func),
+                        Arc::new(CorrelatedColumn::new(column)),
+                    );
+                }
             }
         }
         let p_cols: Vec<Arc<Column>> = schema_of(&ctx.arena, p).columns.clone();
@@ -2611,12 +2643,15 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(())
     }
 
-    // go: PlanBuilder.extractAggFuncsInExprs L2 (skip map starts empty; correlated subqueries are blocked-by:D09.6)
-    pub fn extract_agg_funcs_in_exprs<'a>(
+    // go: PlanBuilder.extractAggFuncsInExprs L1
+    pub fn extract_agg_funcs_in_exprs(
         &self,
-        exprs: &'a [Expr],
-    ) -> (Vec<&'a ast::AggregateFuncExpr>, AggMapper<'a>) {
-        let mut extractor = AggregateFuncExtractor::default();
+        exprs: &'ast [Expr],
+    ) -> (Vec<&'ast ast::AggregateFuncExpr>, AggMapper<'ast>) {
+        let mut extractor = AggregateFuncExtractor {
+            skip_agg_map: self.correlated_agg_mapper.keys().copied().collect(),
+            agg_funcs: Vec::new(),
+        };
         for expr in exprs {
             accept_agg_extractor(&mut extractor, expr);
         }
@@ -2628,14 +2663,17 @@ impl<'ast> PlanBuilder<'ast> {
         (agg_list, total_agg_mapper)
     }
 
-    // go: PlanBuilder.extractAggFuncsInSelectFields L2 (skip map starts empty; correlated subqueries are blocked-by:D09.6)
-    pub fn extract_agg_funcs_in_select_fields<'a>(
+    // go: PlanBuilder.extractAggFuncsInSelectFields L1
+    pub fn extract_agg_funcs_in_select_fields(
         &self,
-        fields: &'a [SelectFieldW<'_>],
-    ) -> (Vec<&'a ast::AggregateFuncExpr>, AggMapper<'a>) {
-        let mut extractor = AggregateFuncExtractor::default();
+        fields: &[SelectFieldW<'ast>],
+    ) -> (Vec<&'ast ast::AggregateFuncExpr>, AggMapper<'ast>) {
+        let mut extractor = AggregateFuncExtractor {
+            skip_agg_map: self.correlated_agg_mapper.keys().copied().collect(),
+            agg_funcs: Vec::new(),
+        };
         for f in fields {
-            if let Some(expr) = f.expr() {
+            if let Some(FieldExpr::Ast(expr)) = &f.expr {
                 accept_agg_extractor(&mut extractor, expr);
             }
         }
@@ -2647,12 +2685,15 @@ impl<'ast> PlanBuilder<'ast> {
         (agg_list, total_agg_mapper)
     }
 
-    // go: PlanBuilder.extractAggFuncsInByItems L2 (skip map starts empty; correlated subqueries are blocked-by:D09.6)
-    pub fn extract_agg_funcs_in_by_items<'a>(
+    // go: PlanBuilder.extractAggFuncsInByItems L1
+    pub fn extract_agg_funcs_in_by_items(
         &self,
-        by_items: &'a [ast::ByItem],
-    ) -> Vec<&'a ast::AggregateFuncExpr> {
-        let mut extractor = AggregateFuncExtractor::default();
+        by_items: &'ast [ast::ByItem],
+    ) -> Vec<&'ast ast::AggregateFuncExpr> {
+        let mut extractor = AggregateFuncExtractor {
+            skip_agg_map: self.correlated_agg_mapper.keys().copied().collect(),
+            agg_funcs: Vec::new(),
+        };
         for f in by_items {
             accept_agg_extractor(&mut extractor, &f.expr);
         }
@@ -2739,13 +2780,21 @@ impl<'a> ResolvedExpr<'a> {
             ResolvedExpr::Field(idx) => fields[idx].expr().expect("resolved field has expr"),
         }
     }
+
+    /// Returns the underlying expression as a [`VisitExpr`] preserving `'a` for AST nodes.
+    // glue: VisitExpr accessor for ResolvedExpr
+    fn visit<'f>(&self, fields: &'f [SelectFieldW<'a>]) -> VisitExpr<'f, 'a> {
+        match *self {
+            ResolvedExpr::Ast(e) => VisitExpr::Ast(e),
+            ResolvedExpr::Field(idx) => fields[idx].visit_expr().expect("resolved field has expr"),
+        }
+    }
 }
 
 /// havingWindowAndOrderbyExprResolver visits Expr tree.
 /// It converts ColumnNameExpr to AggregateFuncExpr and collects AggregateFuncExpr.
 ///
-/// `outerSchemas` / `outerNames` are not here: they are non-empty only inside a subquery
-/// (D09.6). Go's `err` field is the `Result` of the walk.
+/// Go's `err` field is the `Result` of the walk.
 struct HavingWindowAndOrderbyExprResolver<'r, 'ast> {
     in_agg_func: bool,
     in_window_func: bool,
@@ -2759,6 +2808,7 @@ struct HavingWindowAndOrderbyExprResolver<'r, 'ast> {
     agg_col_replacements: &'r mut HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
     gby_items: &'r [ResolvedExpr<'ast>],
     gby_col_replacements: &'r HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
+    outer_names: &'r [NameSlice],
     cur_clause: ClauseCode,
     prev_clause: Vec<ClauseCode>,
 }
@@ -3096,7 +3146,12 @@ impl<'ast> HavingWindowAndOrderbyExprResolver<'_, 'ast> {
         }
         if index == -1 {
             // If we can't find it any where, it may be a correlated columns.
-            // (a.outerNames is empty outside subqueries, D09.6.)
+            for names in self.outer_names {
+                let idx = find_field_name(names, v)?;
+                if idx >= 0 {
+                    return Ok(());
+                }
+            }
             return Err(ErrUnknownColumn.gen_with_stack_by_args(go_args![
                 column_name_orig_col_name(v),
                 clause_msg(self.cur_clause)
@@ -3760,6 +3815,7 @@ struct GbyResolver<'r, 'ast> {
     err: Option<Error>,
     in_expr: bool,
     is_param: bool,
+    skip_agg_map: &'r HashMap<ByAddr<'ast, ast::AggregateFuncExpr>, Arc<CorrelatedColumn>>,
     expr_depth: usize,
     use_as_value_in_gby: HashSet<ByAddr<'ast, ast::ParamMarkerExpr>>,
     col_replacements: &'r mut HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
@@ -3833,7 +3889,10 @@ impl<'ast> GbyResolver<'_, 'ast> {
         in_node: &'ast Expr,
         is_root: bool,
     ) -> Result<(ResolvedExpr<'ast>, bool), Error> {
-        let mut extractor = AggregateFuncExtractor::default();
+        let mut extractor = AggregateFuncExtractor {
+            skip_agg_map: self.skip_agg_map.keys().copied().collect(),
+            agg_funcs: Vec::new(),
+        };
         match in_node {
             Expr::Column(v) => {
                 let (idx, mut err) = match find_field_name(self.names, v) {
@@ -3945,7 +4004,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// Returns the aggregate mappers of HAVING and ORDER BY, the select fields with auxiliary
     /// fields appended, and the immutable-AST column replacement map for columns inside
     /// aggregates.
-    // go: PlanBuilder.resolveHavingAndOrderBy L2 (an ORDER BY subquery is blocked-by:D09.6)
+    // go: PlanBuilder.resolveHavingAndOrderBy L1 [M-CTX]
     #[allow(clippy::type_complexity)]
     pub fn resolve_having_and_order_by(
         &mut self,
@@ -3978,6 +4037,7 @@ impl<'ast> PlanBuilder<'ast> {
             agg_col_replacements: &mut agg_col_replacements,
             gby_items: resolved_gby_items,
             gby_col_replacements,
+            outer_names: &self.outer_names,
             cur_clause: ClauseCode::UnknowClause,
             prev_clause: Vec::new(),
         };
@@ -3999,7 +4059,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
         }
         let order_agg_mapper = std::mem::take(&mut extractor.agg_mapper);
-        let fields = extractor.select_fields;
+        let mut fields = extractor.select_fields;
         // this part is used to fetch correlated column from sub-query item in order-by clause, and append the origin
         // auxiliary select filed in select list, otherwise, sub-query itself won't get the name resolved in outer schema.
         if let Some(o) = &sel.order_by {
@@ -4009,21 +4069,36 @@ impl<'ast> PlanBuilder<'ast> {
                 for by_item in &o.items {
                     if let Expr::Subquery(_) = &by_item.expr {
                         // correlated agg will be extracted completely latter.
-                        self.rewrite(
-                            &*ctx.expr_ctx,
-                            Some(&mut *ctx.vars),
-                            &by_item.expr,
-                            rewrite_plan(&ctx.arena, p),
+                        let (_, np) = self.rewrite_in_plan(
+                            ctx,
+                            VisitExpr::Ast(&by_item.expr),
+                            p,
                             None,
                             true,
                         )?;
-                        // The rewriter stops at the subquery first (blocked-by:D09.6), so the
-                        // correlated columns of its plan are never collected here.
-                        // glue: blocked-by:D09.6 (the correlated columns of an ORDER BY subquery)
-                        return Err(blocked(
-                            "D09.6",
-                            "the correlated columns of an ORDER BY subquery",
-                        ));
+                        let correlated_cols = extract_correlated_cols4_logical_plan(&ctx.arena, np);
+                        for cone in correlated_cols {
+                            let col_name =
+                                find_column_name_by_unique_id(&ctx.arena, p, cone.column.unique_id);
+                            if let Some(col_name) = col_name {
+                                let mut dup = false;
+                                for field in &fields {
+                                    if let Some(Expr::Column(c)) = field.expr()
+                                        && column_name_match(c, &col_name)
+                                        && field.as_name.l().is_empty()
+                                    {
+                                        // deduplicate select fields: don't append it once it already has one.
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if !dup {
+                                    fields.push(SelectFieldW::auxiliary(FieldExpr::Built(
+                                        Box::new(Expr::Column(Box::new(col_name))),
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -4421,6 +4496,7 @@ impl<'ast> PlanBuilder<'ast> {
             err: None,
             in_expr: false,
             is_param: false,
+            skip_agg_map: &self.correlated_agg_mapper,
             expr_depth: 0,
             use_as_value_in_gby: HashSet::new(),
             col_replacements: &mut col_replacements,
@@ -4460,62 +4536,132 @@ impl<'ast> PlanBuilder<'ast> {
     fn rewrite_gby_exprs_inner(
         &mut self,
         ctx: &mut PlanCtx<'_>,
-        p: PlanId,
+        mut p: PlanId,
         gby: &ast::GroupByClause,
         items: &[ResolvedExpr<'ast>],
         fields: &[SelectFieldW<'ast>],
         gby_col_replacements: &HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
     ) -> Result<(PlanId, Vec<ExprRef>, bool), Error> {
         let mut exprs = Vec::with_capacity(gby.items.len());
-        let col_repl_map: ColReplacements<'_> = gby_col_replacements
+        let col_repl_map: ColReplacements<'_, 'ast> = gby_col_replacements
             .iter()
-            .filter_map(|(k, &idx)| fields.get(idx)?.expr().map(|e| (*k, e)))
+            .filter_map(|(k, &idx)| fields.get(idx)?.visit_expr().map(|e| (*k, e)))
             .collect();
         let col_repl = (!col_repl_map.is_empty()).then_some(&col_repl_map);
 
         for item in items {
-            let expr_node = item.get(fields);
-            let expr = self
-                .rewrite_with_col_replacements(
-                    &*ctx.expr_ctx,
-                    Some(&mut *ctx.vars),
-                    expr_node,
-                    rewrite_plan(&ctx.arena, p),
-                    None,
-                    col_repl,
-                    true,
-                )?
-                .expect("asScalar rewrite returns an expression");
+            let expr_node = item.visit(fields);
+            let (expr, np) = self
+                .rewrite_with_preprocess_in_plan(ctx, expr_node, p, None, None, col_repl, true)?;
+            p = np;
+            let expr = expr.expect("asScalar rewrite returns an expression");
             exprs.push(expr);
         }
         Ok((p, exprs, gby.rollup))
     }
 
-    /// resolveCorrelatedAggregates extracts the aggregates of the outer query from the
-    /// subqueries of the select fields, HAVING and ORDER BY. Without a subquery there is
-    /// none; with one it is `blocked-by:D09.6`.
-    // glue: stub of PlanBuilder.resolveCorrelatedAggregates, blocked-by:D09.6 (correlated aggregates inside subqueries)
+    /// extractCorrelatedAggFuncs extracts correlated aggregates which belong to outer query
+    /// from aggregate function list.
+    // go: PlanBuilder.extractCorrelatedAggFuncs L1 [M-CTX]
+    fn extract_correlated_agg_funcs(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        agg_funcs: &[(&'ast ast::AggregateFuncExpr, &'ast Expr)],
+    ) -> Result<Vec<(&'ast ast::AggregateFuncExpr, &'ast Expr)>, Error> {
+        let mut outer = Vec::new();
+        let mut cor_cols = Vec::with_capacity(agg_funcs.len());
+        let mut cols = Vec::with_capacity(agg_funcs.len());
+        let mut agg_mapper: AggMapper<'ast> = AggMapper::new();
+        let origin_col_priv = self.check_col_priv;
+        self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
+        let no_decorrelate = ctx.vars.enable_no_decorrelate_in_select;
+        let res: Result<(), Error> = (|| {
+            for &(agg, agg_expr) in agg_funcs {
+                for arg in &agg.args {
+                    let (expr, _) =
+                        self.rewrite_in_plan(ctx, VisitExpr::Ast(arg), p, Some(&agg_mapper), true)?;
+                    if let Some(expr) = expr {
+                        cor_cols.extend(extract_cor_columns(&expr));
+                        cols.extend(extract_columns(&expr));
+                    }
+                }
+                // If decorrelation is disabled, don't extract correlated aggregates
+                if no_decorrelate && !cor_cols.is_empty() {
+                    cor_cols.clear();
+                    cols.clear();
+                    continue;
+                }
+                if !cor_cols.is_empty() && cols.is_empty() {
+                    outer.push((agg, agg_expr));
+                }
+                agg_mapper.insert(ByAddr::new(agg), -1);
+                cor_cols.clear();
+                cols.clear();
+            }
+            Ok(())
+        })();
+        self.check_col_priv = origin_col_priv;
+        res?;
+        Ok(outer)
+    }
+
+    /// resolveCorrelatedAggregates finds and collects all correlated aggregates which should
+    /// be evaluated in the outer query from all the sub-queries inside SELECT fields, HAVING,
+    /// and ORDER BY.
+    // go: PlanBuilder.resolveCorrelatedAggregates L1 [M-CTX]
     fn resolve_correlated_aggregates(
-        &self,
-        sel: &ast::SelectStmt,
-        fields: &[SelectFieldW<'_>],
-    ) -> Result<(), Error> {
-        let any = fields
-            .iter()
-            .filter_map(SelectFieldW::expr)
-            .any(has_subquery)
-            || sel.having.as_ref().is_some_and(|h| has_subquery(&h.expr))
-            || sel
-                .order_by
-                .as_ref()
-                .is_some_and(|o| o.items.iter().any(|i| has_subquery(&i.expr)));
-        if any {
-            return Err(blocked(
-                "D09.6",
-                "resolveCorrelatedAggregates (aggregates of the outer query inside subqueries)",
-            ));
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        sel: &'ast ast::SelectStmt,
+        p: PlanId,
+        fields: &mut Vec<SelectFieldW<'ast>>,
+    ) -> Result<HashMap<ByAddr<'ast, ast::AggregateFuncExpr>, usize>, Error> {
+        let mut resolver = CorrelatedAggregateResolver {
+            b: self,
+            outer_plan: Some(p),
+            correlated_agg_funcs: Vec::new(),
+        };
+        let mut correlated_agg_list: Vec<(&'ast ast::AggregateFuncExpr, &'ast Expr)> = Vec::new();
+        for field in fields.iter() {
+            if let Some(FieldExpr::Ast(e)) = field.expr {
+                resolver.accept_expr(ctx, e)?;
+            }
+            correlated_agg_list.extend_from_slice(&resolver.correlated_agg_funcs);
         }
-        Ok(())
+        if let Some(h) = &sel.having {
+            resolver.accept_expr(ctx, &h.expr)?;
+            correlated_agg_list.extend_from_slice(&resolver.correlated_agg_funcs);
+        }
+        if let Some(o) = &sel.order_by {
+            for item in &o.items {
+                resolver.accept_expr(ctx, &item.expr)?;
+                correlated_agg_list.extend_from_slice(&resolver.correlated_agg_funcs);
+            }
+        }
+        let mut correlated_agg_map: HashMap<ByAddr<'ast, ast::AggregateFuncExpr>, usize> =
+            HashMap::new();
+        for (agg_func, agg_expr) in correlated_agg_list {
+            let mut seen: HashSet<FieldNamePtr> = HashSet::new();
+            let mut cols: Vec<Arc<FieldName>> = Vec::new();
+            all_col_from_agg_expr_node(&ctx.arena, p, agg_expr, &mut seen, &mut cols);
+            for k in cols {
+                let col_name = column_name_of(&k);
+                // Add the column referred in the agg func into the select list. So that we can resolve the agg func correctly.
+                // And we need set the AuxiliaryColInAgg to true to help our only_full_group_by checker work correctly.
+                let mut sf = SelectFieldW::auxiliary(FieldExpr::Built(Box::new(Expr::Column(
+                    Box::new(col_name),
+                ))));
+                sf.auxiliary_col_in_agg = true;
+                fields.push(sf);
+            }
+            let idx = fields.len();
+            correlated_agg_map.insert(ByAddr::new(agg_func), idx);
+            let mut sf = SelectFieldW::auxiliary(FieldExpr::Ast(agg_expr));
+            sf.as_name = ast::CIStr::new(format!("sel_subq_agg_{idx}"));
+            fields.push(sf);
+        }
+        Ok(correlated_agg_map)
     }
 
     // go: PlanBuilder.unfoldWildStar L1
@@ -4608,18 +4754,451 @@ pub fn add_alias_name() -> Result<(), Error> {
     Err(blocked("D09.15", "addAliasName (CREATE VIEW)"))
 }
 
-/// findColumnNameByUniqueID finds the name of an outer column referred by a subquery.
-// glue: stub of findColumnNameByUniqueID, blocked-by:D09.6 (the correlated columns of subqueries)
-pub fn find_column_name_by_unique_id() -> Result<(), Error> {
-    Err(blocked("D09.6", "findColumnNameByUniqueID (subqueries)"))
+/// Extract `(&AggregateFuncExpr, &Expr)` pairs from `expr` skipping `skip_agg_map` and
+/// `SubqueryExpr` subtrees, matching [`AggregateFuncExtractor`].
+// glue: AggregateFuncExtractor paired with its wrapping ast::Expr for immutable-AST pointer identity
+fn extract_agg_expr_pairs<'a>(
+    skip: &HashMap<ByAddr<'a, ast::AggregateFuncExpr>, Arc<CorrelatedColumn>>,
+    expr: &'a Expr,
+    out: &mut Vec<(&'a ast::AggregateFuncExpr, &'a Expr)>,
+) {
+    if matches!(expr, Expr::Subquery(_)) {
+        return;
+    }
+    for c in expr_children(expr) {
+        extract_agg_expr_pairs(skip, c, out);
+    }
+    match expr {
+        Expr::Aggregate(a) => {
+            if let Some(o) = &a.order {
+                for item in &o.items {
+                    extract_agg_expr_pairs(skip, &item.expr, out);
+                }
+            }
+            if !skip.contains_key(&ByAddr::new(&**a)) {
+                out.push((a, expr));
+            }
+        }
+        Expr::Window(w) => {
+            if let Some(pb) = &w.spec.partition_by {
+                for item in &pb.items {
+                    extract_agg_expr_pairs(skip, &item.expr, out);
+                }
+            }
+            if let Some(ob) = &w.spec.order_by {
+                for item in &ob.items {
+                    extract_agg_expr_pairs(skip, &item.expr, out);
+                }
+            }
+            if let Some(fr) = &w.spec.frame {
+                if let Some(e) = &fr.extent.start.expr {
+                    extract_agg_expr_pairs(skip, e, out);
+                }
+                if let Some(e) = &fr.extent.end.expr {
+                    extract_agg_expr_pairs(skip, e, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
-// glue: stub of allColFromAggExprNode, blocked-by:D09.6 (correlated aggregates in subqueries, with the subquery context)
-pub fn all_col_from_agg_expr_node() -> Result<(), Error> {
-    Err(blocked(
-        "D09.6",
-        "allColFromAggExprNode (correlated aggregates)",
-    ))
+/// correlatedAggregateResolver visits Expr tree.
+/// It finds and collects all correlated aggregates which should be evaluated in the outer query.
+struct CorrelatedAggregateResolver<'b, 'ast> {
+    b: &'b mut PlanBuilder<'ast>,
+    outer_plan: Option<PlanId>,
+    correlated_agg_funcs: Vec<(&'ast ast::AggregateFuncExpr, &'ast Expr)>,
+}
+
+impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
+    // glue: ast.Node.Accept for correlatedAggregateResolver
+    fn accept_expr(&mut self, ctx: &mut PlanCtx<'_>, e: &'ast Expr) -> Result<(), Error> {
+        match e {
+            Expr::Subquery(sq) => self.accept_result_set_node(ctx, &sq.query),
+            _ => {
+                for c in expr_children(e) {
+                    self.accept_expr(ctx, c)?;
+                }
+                match e {
+                    Expr::Aggregate(a) => {
+                        if let Some(o) = &a.order {
+                            for item in &o.items {
+                                self.accept_expr(ctx, &item.expr)?;
+                            }
+                        }
+                    }
+                    Expr::Window(w) => {
+                        if let Some(pb) = &w.spec.partition_by {
+                            for item in &pb.items {
+                                self.accept_expr(ctx, &item.expr)?;
+                            }
+                        }
+                        if let Some(ob) = &w.spec.order_by {
+                            for item in &ob.items {
+                                self.accept_expr(ctx, &item.expr)?;
+                            }
+                        }
+                        if let Some(fr) = &w.spec.frame {
+                            if let Some(s) = &fr.extent.start.expr {
+                                self.accept_expr(ctx, s)?;
+                            }
+                            if let Some(en) = &fr.extent.end.expr {
+                                self.accept_expr(ctx, en)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // glue: ast.Node.Accept for ResultSetNode
+    fn accept_result_set_node(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        node: &'ast ast::ResultSetNode,
+    ) -> Result<(), Error> {
+        match node {
+            ast::ResultSetNode::Select(sel) => self.accept_select(ctx, sel),
+            ast::ResultSetNode::SetOpr(so) => {
+                if let Some(w) = &so.with {
+                    for cte in &w.ctes {
+                        self.accept_expr(ctx, &cte.query)?;
+                    }
+                }
+                self.accept_set_opr_list(ctx, &so.select_list)?;
+                if let Some(ob) = &so.order_by {
+                    for item in &ob.items {
+                        self.accept_expr(ctx, &item.expr)?;
+                    }
+                }
+                if let Some(lim) = &so.limit {
+                    self.accept_expr(ctx, &lim.count)?;
+                    if let Some(off) = &lim.offset {
+                        self.accept_expr(ctx, off)?;
+                    }
+                }
+                Ok(())
+            }
+            ast::ResultSetNode::Join(j) => self.accept_join(ctx, j),
+            ast::ResultSetNode::TableSource(ts) => self.accept_result_set_node(ctx, &ts.source),
+            ast::ResultSetNode::TableName(_) | ast::ResultSetNode::Unported(_) => Ok(()),
+        }
+    }
+
+    fn accept_set_opr_list(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        list: &'ast ast::SetOprSelectList,
+    ) -> Result<(), Error> {
+        for s in &list.selects {
+            match s {
+                ast::SetOprNode::Select(sel) => self.accept_select(ctx, sel)?,
+                ast::SetOprNode::List(inner) => self.accept_set_opr_list(ctx, inner)?,
+                ast::SetOprNode::Unported(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_join(&mut self, ctx: &mut PlanCtx<'_>, j: &'ast ast::Join) -> Result<(), Error> {
+        if let Some(l) = &j.left {
+            self.accept_result_set_node(ctx, l)?;
+        }
+        if let Some(r) = &j.right {
+            self.accept_result_set_node(ctx, r)?;
+        }
+        if let Some(on) = &j.on {
+            self.accept_expr(ctx, &on.expr)?;
+        }
+        Ok(())
+    }
+
+    // go: correlatedAggregateResolver.Enter L1 [M-CTX]
+    // go: correlatedAggregateResolver.Leave L1
+    fn accept_select(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        sel: &'ast ast::SelectStmt,
+    ) -> Result<(), Error> {
+        if let Some(outer_plan) = self.outer_plan {
+            let outer_schema = schema_of(&ctx.arena, outer_plan).clone();
+            let outer_names = names_of(&ctx.arena, outer_plan).clone();
+            self.b.outer_schemas.push(outer_schema);
+            self.b.outer_names.push(outer_names);
+        }
+        let res = self.resolve_select(ctx, sel);
+        if self.outer_plan.is_some() {
+            self.b.outer_schemas.pop();
+            self.b.outer_names.pop();
+        }
+        res
+    }
+
+    // go: correlatedAggregateResolver.resolveSelect L1 [M-CTX]
+    fn resolve_select(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        sel: &'ast ast::SelectStmt,
+    ) -> Result<(), Error> {
+        if sel.with.is_some() {
+            // glue: blocked-by:D09.5 (common table expressions, buildWith)
+            return Err(blocked("D09.5", "WITH (common table expressions)"));
+        }
+        // collect correlated aggregate from sub-queries inside FROM clause.
+        self.collect_from_table_refs(ctx, sel.from.as_deref())?;
+        let p = self.b.build_table_refs(ctx, sel.from.as_deref())?;
+
+        let client_enc = self
+            .b
+            .client_enc
+            .unwrap_or(tidb_parser::gocharset::encoding::Encoding::UTF8);
+        let fields: Vec<SelectFieldW<'ast>> = sel
+            .fields
+            .fields
+            .iter()
+            .map(|f| SelectFieldW::of_ast(f, self.b.raw_sql, client_enc))
+            .collect();
+        let mut fields = self.b.unfold_wild_star(&ctx.arena, p, fields)?;
+
+        let has_window_func_field = self.b.detect_select_window(sel);
+        if has_window_func_field {
+            let (_, new_fields, _) = self.b.resolve_window_function(ctx, sel, p, fields)?;
+            fields = new_fields;
+        }
+
+        let gby_items: Vec<ResolvedExpr<'ast>> = sel
+            .group_by
+            .as_deref()
+            .map(|g| {
+                g.items
+                    .iter()
+                    .map(|it| ResolvedExpr::Ast(&it.expr))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let empty_repl = HashMap::new();
+        let (_, _, mut fields, _) =
+            self.b
+                .resolve_having_and_order_by(ctx, sel, p, fields, &gby_items, &empty_repl)?;
+
+        // find and collect correlated aggregates recursively in sub-queries
+        let _ = self
+            .b
+            .resolve_correlated_aggregates(ctx, sel, p, &mut fields)?;
+
+        // collect from SELECT fields, HAVING, ORDER BY and window functions
+        let has_agg = self.b.detect_select_agg(sel)
+            || fields
+                .iter()
+                .any(|f| f.wild_card.is_none() && f.expr().is_some_and(has_agg_flag));
+        if has_agg {
+            self.collect_from_select_fields(ctx, p, &fields)?;
+        }
+
+        // collect from WHERE
+        self.collect_from_where(ctx, p, sel.where_.as_ref())?;
+
+        // collect from GROUP BY
+        self.collect_from_group_by(ctx, p, sel.group_by.as_deref())?;
+
+        // restore the sub-query
+        self.b.handle_helper.pop_map();
+        Ok(())
+    }
+
+    // go: correlatedAggregateResolver.collectFromTableRefs L1 [M-CTX]
+    fn collect_from_table_refs(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        from: Option<&'ast ast::TableRefsClause>,
+    ) -> Result<(), Error> {
+        let Some(from) = from else {
+            return Ok(());
+        };
+        let mut sub_resolver = CorrelatedAggregateResolver {
+            b: self.b,
+            outer_plan: None,
+            correlated_agg_funcs: Vec::new(),
+        };
+        sub_resolver.accept_join(ctx, &from.table_refs)?;
+        if !sub_resolver.correlated_agg_funcs.is_empty() {
+            self.correlated_agg_funcs
+                .extend(sub_resolver.correlated_agg_funcs);
+        }
+        Ok(())
+    }
+
+    // go: correlatedAggregateResolver.collectFromSelectFields L1 [M-CTX]
+    fn collect_from_select_fields(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        fields: &[SelectFieldW<'ast>],
+    ) -> Result<(), Error> {
+        let mut agg_list = Vec::new();
+        for f in fields {
+            if let Some(FieldExpr::Ast(e)) = f.expr {
+                extract_agg_expr_pairs(&self.b.correlated_agg_mapper, e, &mut agg_list);
+            }
+        }
+        self.b.cur_clause = ClauseCode::FieldList;
+        match self.b.extract_correlated_agg_funcs(ctx, p, &agg_list) {
+            Ok(outer_agg_funcs) => {
+                self.correlated_agg_funcs.extend(outer_agg_funcs);
+                Ok(())
+            }
+            Err(e) if blocked_by(&e).is_some() => Err(e),
+            Err(_) => Ok(()),
+        }
+    }
+
+    // go: correlatedAggregateResolver.collectFromGroupBy L1 [M-CTX]
+    fn collect_from_group_by(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        group_by: Option<&'ast ast::GroupByClause>,
+    ) -> Result<(), Error> {
+        let Some(group_by) = group_by else {
+            return Ok(());
+        };
+        let mut agg_list = Vec::new();
+        for item in &group_by.items {
+            extract_agg_expr_pairs(&self.b.correlated_agg_mapper, &item.expr, &mut agg_list);
+        }
+        self.b.cur_clause = ClauseCode::GroupByClause;
+        match self.b.extract_correlated_agg_funcs(ctx, p, &agg_list) {
+            Ok(outer_agg_funcs) => {
+                self.correlated_agg_funcs.extend(outer_agg_funcs);
+                Ok(())
+            }
+            Err(e) if blocked_by(&e).is_some() => Err(e),
+            Err(_) => Ok(()),
+        }
+    }
+
+    // go: correlatedAggregateResolver.collectFromWhere L1 [M-CTX]
+    fn collect_from_where(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        where_: Option<&'ast Expr>,
+    ) -> Result<(), Error> {
+        let Some(where_) = where_ else {
+            return Ok(());
+        };
+        let mut agg_list = Vec::new();
+        extract_agg_expr_pairs(&self.b.correlated_agg_mapper, where_, &mut agg_list);
+        self.b.cur_clause = ClauseCode::WhereClause;
+        let outer_agg_funcs = self.b.extract_correlated_agg_funcs(ctx, p, &agg_list)?;
+        self.correlated_agg_funcs.extend(outer_agg_funcs);
+        Ok(())
+    }
+}
+
+/// findColumnNameByUniqueID finds the name of an outer column referred by a subquery.
+// go: findColumnNameByUniqueID L1 [M-PLAN]
+pub fn find_column_name_by_unique_id(
+    arena: &PlanArena,
+    p: PlanId,
+    unique_id: i64,
+) -> Option<ast::ColumnName> {
+    let cols = &schema_of(arena, p).columns;
+    let out_names = names_of(arena, p);
+    for (idx, p_col) in cols.iter().enumerate() {
+        if unique_id != p_col.unique_id {
+            continue;
+        }
+        let p_name = &out_names[idx];
+        return Some(column_name_of(p_name));
+    }
+    // USING/NATURAL JOIN can keep table-qualified outer references only in FullSchema/FullNames.
+    // LogicalApply embeds LogicalJoin and may carry the same FullSchema/FullNames when a
+    // LATERAL join sits on top of a USING/NATURAL join on the left side.
+    let (full_schema, full_names) = if let Some(x) = arena.downcast_ref::<LogicalJoin>(p) {
+        (x.full_schema.as_ref(), Some(&x.full_names))
+    } else if let Some(x) = arena.downcast_ref::<LogicalApply>(p) {
+        (x.join.full_schema.as_ref(), Some(&x.join.full_names))
+    } else {
+        (None, None)
+    };
+    if let (Some(full_schema), Some(full_names)) = (full_schema, full_names)
+        && !full_names.is_empty()
+    {
+        for (idx, p_col) in full_schema.columns.iter().enumerate() {
+            if unique_id != p_col.unique_id {
+                continue;
+            }
+            return Some(column_name_of(&full_names[idx]));
+        }
+    }
+    // Selection/Projection/Window and similar unary wrappers can sit above the join that keeps
+    // redundant USING/NATURAL JOIN columns only in FullSchema/FullNames.
+    let children = arena.get(p).children();
+    if children.len() == 1 {
+        return find_column_name_by_unique_id(arena, children[0], unique_id);
+    }
+    None
+}
+
+/// allColFromAggExprNode collects every outer column name referenced inside `n`.
+// go: allColFromAggExprNode L1 [M-PLAN]
+pub fn all_col_from_agg_expr_node(
+    arena: &PlanArena,
+    p: PlanId,
+    n: &Expr,
+    seen: &mut HashSet<FieldNamePtr>,
+    names: &mut Vec<Arc<FieldName>>,
+) {
+    if let Expr::Column(v) = n {
+        let out_names = names_of(arena, p);
+        if let Ok(idx) = find_field_name(out_names, v)
+            && idx >= 0
+        {
+            let f = &out_names[idx as usize];
+            if seen.insert(field_name_ptr(f)) {
+                names.push(Arc::clone(f));
+            }
+        }
+        return;
+    }
+    for c in expr_children(n) {
+        all_col_from_agg_expr_node(arena, p, c, seen, names);
+    }
+    match n {
+        Expr::Aggregate(a) => {
+            if let Some(o) = &a.order {
+                for item in &o.items {
+                    all_col_from_agg_expr_node(arena, p, &item.expr, seen, names);
+                }
+            }
+        }
+        Expr::Window(w) => {
+            if let Some(pb) = &w.spec.partition_by {
+                for item in &pb.items {
+                    all_col_from_agg_expr_node(arena, p, &item.expr, seen, names);
+                }
+            }
+            if let Some(ob) = &w.spec.order_by {
+                for item in &ob.items {
+                    all_col_from_agg_expr_node(arena, p, &item.expr, seen, names);
+                }
+            }
+            if let Some(fr) = &w.spec.frame {
+                if let Some(e) = &fr.extent.start.expr {
+                    all_col_from_agg_expr_node(arena, p, e, seen, names);
+                }
+                if let Some(e) = &fr.extent.end.expr {
+                    all_col_from_agg_expr_node(arena, p, e, seen, names);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------- window plan building (D09.4 part B)
@@ -5300,6 +5879,7 @@ impl<'ast> PlanBuilder<'ast> {
             agg_col_replacements: &mut agg_col_replacements,
             gby_items: &[],
             gby_col_replacements: &empty_gby_repl,
+            outer_names: &self.outer_names,
             cur_clause: ClauseCode::FieldList,
             prev_clause: Vec::new(),
         };
@@ -5387,16 +5967,9 @@ impl<'ast> PlanBuilder<'ast> {
 
         let mut new_arg_list = Vec::with_capacity(args.len());
         for &arg in args {
-            let new_arg = self
-                .rewrite(
-                    &*ctx.expr_ctx,
-                    Some(&mut *ctx.vars),
-                    arg,
-                    rewrite_plan(&ctx.arena, p),
-                    agg_map,
-                    true,
-                )?
-                .expect("asScalar rewrite returns an expression");
+            let (new_arg, np) = self.rewrite_in_plan(ctx, VisitExpr::Ast(arg), p, agg_map, true)?;
+            p = np;
+            let new_arg = new_arg.expect("asScalar rewrite returns an expression");
             if matches!(&*new_arg, PExpr::Column(_) | PExpr::Constant(_)) {
                 new_arg_list.push(Arc::new((*new_arg).clone()));
                 continue;
@@ -5430,24 +6003,17 @@ impl<'ast> PlanBuilder<'ast> {
     fn build_args4_window_func(
         &mut self,
         ctx: &mut PlanCtx<'_>,
-        p: PlanId,
-        args: &[Expr],
+        mut p: PlanId,
+        args: &'ast [Expr],
         agg_map: Option<&AggMapper<'_>>,
     ) -> Result<Vec<ExprRef>, Error> {
         self.opt_flag |= FlagEliminateProjection;
 
         let mut new_arg_list = Vec::with_capacity(args.len());
         for arg in args {
-            let new_arg = self
-                .rewrite(
-                    &*ctx.expr_ctx,
-                    Some(&mut *ctx.vars),
-                    arg,
-                    rewrite_plan(&ctx.arena, p),
-                    agg_map,
-                    true,
-                )?
-                .expect("asScalar rewrite returns an expression");
+            let (new_arg, np) = self.rewrite_in_plan(ctx, VisitExpr::Ast(arg), p, agg_map, true)?;
+            p = np;
+            let new_arg = new_arg.expect("asScalar rewrite returns an expression");
             if matches!(&*new_arg, PExpr::Column(_) | PExpr::Constant(_)) {
                 new_arg_list.push(Arc::new((*new_arg).clone()));
                 continue;
@@ -5468,26 +6034,20 @@ impl<'ast> PlanBuilder<'ast> {
     fn build_by_items_for_window(
         &mut self,
         ctx: &mut PlanCtx<'_>,
-        p: PlanId,
+        mut p: PlanId,
         proj: &mut LogicalProjection,
         proj_schema: &mut Schema,
         proj_names: &mut NameSlice,
-        items: &[ast::ByItem],
+        items: &'ast [ast::ByItem],
         ret_items: &mut Vec<SortItem>,
         agg_map: Option<&AggMapper<'_>>,
     ) -> Result<PlanId, Error> {
         for item in items {
             ItemTransformer.accept(&item.expr)?;
-            let it = self
-                .rewrite(
-                    &*ctx.expr_ctx,
-                    Some(&mut *ctx.vars),
-                    &item.expr,
-                    rewrite_plan(&ctx.arena, p),
-                    agg_map,
-                    true,
-                )?
-                .expect("asScalar rewrite returns an expression");
+            let (it, np) =
+                self.rewrite_in_plan(ctx, VisitExpr::Ast(&item.expr), p, agg_map, true)?;
+            p = np;
+            let it = it.expect("asScalar rewrite returns an expression");
             if it.get_type(&*ctx.eval_ctx()).get_type() == TypeNull {
                 continue;
             }
@@ -6398,16 +6958,15 @@ impl<'ast> PlanBuilder<'ast> {
                 .collect(),
         };
         let current_db = &ctx.vars.current_db;
-        // The sub-query context: buildSelect is not reached inside a subquery yet (D09.6).
         let (plan_hints, sub_query_hint_flags) = parse_plan_hints(
             &hints,
             current_level,
             current_db,
             self.hint_processor.as_deref(),
             sc.stmt_hints.straight_join_order,
-            false,
-            false,
-            true,
+            self.sub_query_ctx == SubQueryCtx::HandlingInSubquery,
+            self.sub_query_ctx == SubQueryCtx::HandlingExistsSubquery,
+            self.sub_query_ctx == SubQueryCtx::NotHandlingSubquery,
             sc,
         );
         self.table_hint_info.push(Arc::new(plan_hints));
@@ -6508,7 +7067,7 @@ impl<'ast> PlanBuilder<'ast> {
         // We must resolve having and order by clause before build projection,
         // because when the query is "select a+1 as b from t having sum(b) < 0", we must replace sum(b) to sum(a+1),
         // which only can be done before building projection and extracting Agg functions.
-        let (having_map, order_map, fields, mut agg_col_replacements) = self
+        let (having_map, order_map, mut fields, mut agg_col_replacements) = self
             .resolve_having_and_order_by(
                 ctx,
                 sel,
@@ -6523,7 +7082,7 @@ impl<'ast> PlanBuilder<'ast> {
         // for instance, count(a) inside the sub-query of "select (select count(a)) from t" should be evaluated within
         // the context of the outer query. So we have to extract such aggregates from sub-queries and put them into
         // SELECT field list.
-        self.resolve_correlated_aggregates(sel, &fields)?;
+        let correlated_agg_map = self.resolve_correlated_aggregates(ctx, sel, p, &mut fields)?;
 
         // b.allNames will be used in evalDefaultExpr(). Default function is special because it needs to find the
         // corresponding column name, but does not need the value in the column.
@@ -6543,6 +7102,7 @@ impl<'ast> PlanBuilder<'ast> {
             &window_agg_map,
             &having_map,
             &order_map,
+            &correlated_agg_map,
             &agg_col_replacements,
         );
         self.all_names.pop();
@@ -6563,6 +7123,7 @@ impl<'ast> PlanBuilder<'ast> {
         window_agg_map: &AggMapper<'ast>,
         having_map: &AggMapper<'ast>,
         order_map: &AggMapper<'ast>,
+        correlated_agg_map: &HashMap<ByAddr<'ast, ast::AggregateFuncExpr>, usize>,
         agg_col_replacements: &HashMap<ByAddr<'ast, ast::ColumnName>, usize>,
     ) -> Result<PlanId, Error> {
         if let Some(w) = &sel.where_ {
@@ -6605,8 +7166,15 @@ impl<'ast> PlanBuilder<'ast> {
                 // glue: blocked-by:D09.4 (GROUP BY ... WITH ROLLUP: buildExpand, D09.4 part C)
                 return Err(blocked("D09.4", "GROUP BY ... WITH ROLLUP (buildExpand)"));
             }
-            let (np, agg_index_map) =
-                self.build_aggregation(ctx, p, &agg_funcs, gby_cols, fields, agg_col_replacements)?;
+            let (np, agg_index_map) = self.build_aggregation(
+                ctx,
+                p,
+                &agg_funcs,
+                gby_cols,
+                Some(correlated_agg_map),
+                fields,
+                agg_col_replacements,
+            )?;
             p = np;
             for idx in total_map.values_mut() {
                 *idx = agg_index_map[&(*idx as usize)] as isize;

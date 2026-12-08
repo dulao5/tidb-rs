@@ -19,8 +19,11 @@ use tidb_sessionctx::ranger::context::RangerContext;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::variable::session::SessionVars;
 
+use crate::PhysicalPlanRef;
 use crate::arena::PlanArena;
 use crate::core::plan_cache_utils::InfoSchemaLookup;
+use crate::core::preprocess::InfoSchemaHandle;
+use tidb_types::datum::Datum;
 
 /// The planning context of one statement.
 ///
@@ -69,7 +72,22 @@ pub struct PlanCtx<'s> {
     /// `domain.GetDomain(sctx).StatsHandle()`: the read-only statistics handle (D11.2).
     /// `None` in unit/govec tests without a domain stats handle (uses pseudo statistics).
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+    /// `EvalSubqueryFirstRow`: evaluates an uncorrelated subquery physical plan during
+    /// optimization and returns its first row (or `None` if empty). Injected by the executor
+    /// layer (`N0` interface inversion); `None` stops at a D09.6 boundary.
+    pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
 }
+
+/// `EvalSubqueryFirstRow(ctx, p, is, pctx)` injected by the executor layer.
+pub type EvalSubqueryFirstRowFn = Arc<
+    dyn Fn(
+            &mut SessionVars,
+            &PhysicalPlanRef,
+            Option<&InfoSchemaHandle>,
+        ) -> Result<Option<Vec<Datum>>, Error>
+        + Send
+        + Sync,
+>;
 
 /// `HasDirtyContent(tid)` of the session.
 pub type HasDirtyContentFn = Arc<dyn Fn(i64) -> bool + Send + Sync>;
@@ -169,6 +187,7 @@ impl<'s> PlanCtx<'s> {
             session_manager: None,
             domain_accessor: None,
             stats_handle: None,
+            eval_subquery_first_row: None,
         }
     }
 
