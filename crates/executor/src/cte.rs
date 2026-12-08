@@ -849,7 +849,7 @@ pub(crate) fn get_cor_col_hash_code(cor_col: &CorrelatedColumn, eval_state: &Eva
     res
 }
 
-// go: setupCTEStorageTracker L2 (in-memory RowContainer: no SpillDiskAction until VS-Spill)
+// go: setupCTEStorageTracker L2 (in-memory RowContainer: no SpillDiskAction until VS-Spill; ruling R64)
 fn setup_cte_storage_tracker(
     tbl: &StorageRC,
     parent_mem_tracker: Option<&Arc<Tracker>>,
