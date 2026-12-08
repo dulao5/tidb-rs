@@ -165,7 +165,7 @@
   "util/ranger:105": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN stats:partial vs full stats: Go caches a pseudo stats table before its 3 s stats-lease load so id is allEvicted after ANALYZE, while tidb-rs's 100 ms stats-lease can load t2 with col == nil before line 100 so post-ANALYZE Update skips id and EXPLAIN shows full stats (not folded by T8)",
-    "issue": "#844"
+    "reason": "EXPLAIN stats:partial vs full stats: Go-only INSERT and 3 s stats-lease cache PseudoTable(t2) so id is allEvicted after ANALYZE, while tidb-rs's 100 ms stats-lease can load t2 from stats_meta with col == nil before line 100 so post-ANALYZE Update skips id and EXPLAIN omits stats:partial (not folded by T8)",
+    "issue": "#918"
   }
 }
