@@ -546,3 +546,434 @@ fn row_function_eval_panic_parity_across_row_and_vec_modes() {
     .unwrap();
     assert_eq!(col.rows(), 0);
 }
+
+#[test]
+fn substring_family_multibyte_binary_negative_null_overflow_and_flags() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{
+        BinaryFlag, TypeEnum, TypeLonglong, TypeSet, TypeUnspecified, TypeVarString, TypeVarchar,
+        has_binary_flag,
+    };
+    use tidb_chunk::Chunk;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::BuildContext;
+    use tidb_expression::Column;
+    use tidb_expression::builtin_registry::get_builtin_list;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{new_bytes_datum, new_int_datum, new_string_datum};
+    use tidb_types::etc::is_binary_str;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::field_type_builder::new_field_type_builder;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    // All three aliases are present in GetBuiltinList.
+    let builtins = get_builtin_list();
+    for name in ["substring", "substr", "mid"] {
+        assert!(builtins.contains(&name), "{name} missing from builtin list");
+    }
+
+    let utf8_ft = new_field_type_builder()
+        .set_type(TypeVarchar)
+        .set_flen(32)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_general_ci")
+        .build_p();
+    let bin_ft = new_field_type_builder()
+        .set_type(TypeVarString)
+        .set_flen(32)
+        .set_flag(BinaryFlag)
+        .set_charset("binary")
+        .set_collate("binary")
+        .build_p();
+    let int_ft = new_field_type_builder()
+        .set_type(TypeLonglong)
+        .set_flen(20)
+        .build_p();
+    let enum_ft = new_field_type_builder()
+        .set_type(TypeEnum)
+        .set_flen(5)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_general_ci")
+        .build_p();
+    let set_ft = new_field_type_builder()
+        .set_type(TypeSet)
+        .set_flen(5)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_general_ci")
+        .build_p();
+
+    let eval_both = |expr: &tidb_expression::ExprRef, chk: &Chunk| -> Vec<Option<Vec<u8>>> {
+        let mut rpn_row = RpnState::default();
+        let mut col_row = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn_row,
+            false,
+            expr,
+            ETString,
+            chk,
+            &mut col_row,
+        )
+        .expect("row eval");
+        let mut rpn_vec = RpnState::default();
+        let mut col_vec = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn_vec,
+            true,
+            expr,
+            ETString,
+            chk,
+            &mut col_vec,
+        )
+        .expect("vec eval");
+        assert_eq!(col_row.rows(), col_vec.rows());
+        let mut out = Vec::with_capacity(col_row.rows());
+        for i in 0..col_row.rows() {
+            let r = if col_row.is_null(i) {
+                None
+            } else {
+                Some(col_row.get_bytes(i).to_vec())
+            };
+            let v = if col_vec.is_null(i) {
+                None
+            } else {
+                Some(col_vec.get_bytes(i).to_vec())
+            };
+            assert_eq!(r, v, "row vs vec mismatch at row {i}");
+            out.push(r);
+        }
+        out
+    };
+
+    // 1. SetBinFlagOrBinStr & flen propagation across string, binary, INT, ENUM, SET.
+    let col0_utf8 = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(utf8_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col0_bin = Expr::Column(Column {
+        index: 0,
+        unique_id: 2,
+        ret_type: Arc::new(bin_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col1_int = Expr::Column(Column {
+        index: 1,
+        unique_id: 3,
+        ret_type: Arc::new(int_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col2_int = Expr::Column(Column {
+        index: 2,
+        unique_id: 4,
+        ret_type: Arc::new(int_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+
+    let fn_utf8_3 = new_function(
+        &*ctx,
+        "substring",
+        new_field_type(TypeUnspecified),
+        vec![
+            Arc::clone(&col0_utf8),
+            Arc::clone(&col1_int),
+            Arc::clone(&col2_int),
+        ],
+    )
+    .unwrap();
+    let fn_utf8_2 = new_function(
+        &*ctx,
+        "substr",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col0_utf8), Arc::clone(&col1_int)],
+    )
+    .unwrap();
+    let fn_bin_3 = new_function(
+        &*ctx,
+        "mid",
+        new_field_type(TypeUnspecified),
+        vec![
+            Arc::clone(&col0_bin),
+            Arc::clone(&col1_int),
+            Arc::clone(&col2_int),
+        ],
+    )
+    .unwrap();
+    let fn_bin_2 = new_function(
+        &*ctx,
+        "substring",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col0_bin), Arc::clone(&col1_int)],
+    )
+    .unwrap();
+
+    assert_eq!(fn_utf8_3.get_type(&*ev).get_flen(), 32);
+    assert!(!is_binary_str(&fn_utf8_3.get_type(&*ev)));
+    assert!(!has_binary_flag(fn_utf8_3.get_type(&*ev).get_flag()));
+    assert!(is_binary_str(&fn_bin_3.get_type(&*ev)));
+    assert_eq!(fn_bin_3.get_type(&*ev).get_flen(), 32);
+
+    // Non-string (INT) is wrapped by CastIntAsString (utf8mb4 non-binary string, flag=0),
+    // matching Go's in-place `args[0]` mutation in `newBaseBuiltinFuncWithTp`; direct
+    // `set_bin_flag_or_bin_str` on an INT FieldType sets BinaryFlag while ENUM/SET do not.
+    let fn_int = new_function(
+        &*ctx,
+        "substring",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col1_int), Arc::clone(&col2_int)],
+    )
+    .unwrap();
+    assert!(!has_binary_flag(fn_int.get_type(&*ev).get_flag()));
+    assert!(!is_binary_str(&fn_int.get_type(&*ev)));
+
+    let mut direct_int_res = new_field_type(TypeVarString);
+    tidb_expression::builtin_string::set_bin_flag_or_bin_str(&int_ft, &mut direct_int_res);
+    assert!(has_binary_flag(direct_int_res.get_flag()));
+    for ft in [enum_ft, set_ft] {
+        let mut direct_res = new_field_type(TypeVarString);
+        tidb_expression::builtin_string::set_bin_flag_or_bin_str(&ft, &mut direct_res);
+        assert!(!has_binary_flag(direct_res.get_flag()));
+    }
+
+    // 2. UTF-8 multibyte, invalid UTF-8, negative pos, zero, overflow, NULLs (row + vec + clone).
+    let mut chk = new_chunk_with_capacity(&[utf8_ft.clone(), int_ft.clone(), int_ft.clone()], 12);
+    type SubstrCase<'a> = (
+        Option<&'a [u8]>,
+        Option<i64>,
+        Option<i64>,
+        Option<&'a [u8]>,
+        Option<&'a [u8]>,
+    );
+    let utf8_rows: Vec<SubstrCase<'_>> = vec![
+        // (str, pos, len, want_3arg, want_2arg)
+        (
+            Some(b"13-727-687-7367"),
+            Some(1),
+            Some(2),
+            Some(b"13"),
+            Some(b"13-727-687-7367"),
+        ),
+        (
+            Some("中文测试字符串".as_bytes()),
+            Some(2),
+            Some(3),
+            Some("文测试".as_bytes()),
+            Some("文测试字符串".as_bytes()),
+        ),
+        (
+            Some("a😀b🚀c".as_bytes()),
+            Some(-3),
+            Some(2),
+            Some("b🚀".as_bytes()),
+            Some("b🚀c".as_bytes()),
+        ),
+        (
+            Some("caféß".as_bytes()),
+            Some(0),
+            Some(3),
+            Some(b""),
+            Some(b""),
+        ),
+        (
+            Some("caféß".as_bytes()),
+            Some(-10),
+            Some(2),
+            Some(b""),
+            Some(b""),
+        ),
+        (
+            Some("caféß".as_bytes()),
+            Some(2),
+            Some(-1),
+            Some(b""),
+            Some("aféß".as_bytes()),
+        ),
+        (
+            Some("caféß".as_bytes()),
+            Some(2),
+            Some(0),
+            Some(b""),
+            Some("aféß".as_bytes()),
+        ),
+        // Wrapping pos + len overflow: pos=2 -> 0-based 1, 1 + i64::MAX wraps negative -> ""
+        (
+            Some("a😀b".as_bytes()),
+            Some(2),
+            Some(i64::MAX),
+            Some(b""),
+            Some("😀b".as_bytes()),
+        ),
+        (
+            Some("a😀b".as_bytes()),
+            Some(i64::MIN),
+            Some(2),
+            Some(b""),
+            Some(b""),
+        ),
+        // Invalid UTF-8: Go []rune maps each invalid byte to U+FFFD (\xef\xbf\xbd)
+        (
+            Some(b"a\xff\xfez"),
+            Some(2),
+            Some(2),
+            Some("\u{fffd}\u{fffd}".as_bytes()),
+            Some("\u{fffd}\u{fffd}z".as_bytes()),
+        ),
+        // NULLs in each arg position
+        (None, Some(1), Some(2), None, None),
+        (Some(b"abc"), None, Some(2), None, None),
+        (Some(b"abc"), Some(1), None, None, Some(b"abc")),
+    ];
+    for &(s, p, l, _, _) in &utf8_rows {
+        match s {
+            Some(b) => chk.append_bytes(0, b),
+            None => chk.append_null(0),
+        }
+        match p {
+            Some(v) => chk.append_int64(1, v),
+            None => chk.append_null(1),
+        }
+        match l {
+            Some(v) => chk.append_int64(2, v),
+            None => chk.append_null(2),
+        }
+    }
+    let got_3 = eval_both(&fn_utf8_3, &chk);
+    let got_2 = eval_both(&fn_utf8_2, &chk);
+    let clone_3: tidb_expression::ExprRef = Arc::new((*fn_utf8_3).clone());
+    assert_eq!(got_3, eval_both(&clone_3, &chk));
+    for (i, &(_, _, _, w3, w2)) in utf8_rows.iter().enumerate() {
+        assert_eq!(got_3[i].as_deref(), w3, "utf8 3-arg row {i}");
+        assert_eq!(got_2[i].as_deref(), w2, "utf8 2-arg row {i}");
+    }
+
+    // 3. Binary string: byte-indexed (splits UTF-8 bytes without U+FFFD replacement).
+    let mut bchk = new_chunk_with_capacity(&[bin_ft.clone(), int_ft.clone(), int_ft.clone()], 6);
+    let bin_rows: Vec<SubstrCase<'_>> = vec![
+        (
+            Some(b"\xff\xfe\x00abc"),
+            Some(1),
+            Some(3),
+            Some(b"\xff\xfe\x00"),
+            Some(b"\xff\xfe\x00abc"),
+        ),
+        (
+            Some("中文".as_bytes()),
+            Some(1),
+            Some(2),
+            Some(&"中".as_bytes()[..2]),
+            Some("中文".as_bytes()),
+        ),
+        (
+            Some(b"abcdef"),
+            Some(-2),
+            Some(10),
+            Some(b"ef"),
+            Some(b"ef"),
+        ),
+        (
+            Some(b"abcdef"),
+            Some(2),
+            Some(i64::MAX),
+            Some(b""),
+            Some(b"bcdef"),
+        ),
+        (Some(b"abcdef"), Some(0), Some(2), Some(b""), Some(b"")),
+        (None, Some(1), Some(2), None, None),
+    ];
+    for &(s, p, l, _, _) in &bin_rows {
+        match s {
+            Some(b) => bchk.append_bytes(0, b),
+            None => bchk.append_null(0),
+        }
+        match p {
+            Some(v) => bchk.append_int64(1, v),
+            None => bchk.append_null(1),
+        }
+        match l {
+            Some(v) => bchk.append_int64(2, v),
+            None => bchk.append_null(2),
+        }
+    }
+    let bgot_3 = eval_both(&fn_bin_3, &bchk);
+    let bgot_2 = eval_both(&fn_bin_2, &bchk);
+    let bclone_2: tidb_expression::ExprRef = Arc::new((*fn_bin_2).clone());
+    assert_eq!(bgot_2, eval_both(&bclone_2, &bchk));
+    for (i, &(_, _, _, w3, w2)) in bin_rows.iter().enumerate() {
+        assert_eq!(bgot_3[i].as_deref(), w3, "bin 3-arg row {i}");
+        assert_eq!(bgot_2[i].as_deref(), w2, "bin 2-arg row {i}");
+    }
+
+    // 4. Constant folding + wrong arg counts.
+    let s_const = Expr::Constant(Constant::new(
+        new_string_datum("hello中文".as_bytes().to_vec()),
+        utf8_ft,
+    ))
+    .into_ref();
+    let b_const = Expr::Constant(Constant::new(
+        new_bytes_datum(b"\xde\xad\xbe\xef".to_vec()),
+        bin_ft,
+    ))
+    .into_ref();
+    let p_const = Expr::Constant(Constant::new(new_int_datum(5), int_ft.clone())).into_ref();
+    let l_const = Expr::Constant(Constant::new(new_int_datum(2), int_ft)).into_ref();
+
+    let folded = new_function(
+        &*ctx,
+        "substring",
+        new_field_type(TypeUnspecified),
+        vec![
+            Arc::clone(&s_const),
+            Arc::clone(&p_const),
+            Arc::clone(&l_const),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        folded
+            .eval_string(&*ev, &st, tidb_chunk::Row::default())
+            .unwrap()
+            .as_deref(),
+        Some("o中".as_bytes())
+    );
+    let bfolded = new_function(
+        &*ctx,
+        "mid",
+        new_field_type(TypeUnspecified),
+        vec![b_const, Arc::clone(&p_const)],
+    )
+    .unwrap();
+    assert_eq!(
+        bfolded
+            .eval_string(&*ev, &st, tidb_chunk::Row::default())
+            .unwrap()
+            .as_deref(),
+        Some(&b""[..])
+    );
+
+    assert!(new_function(&*ctx, "substring", new_field_type(TypeUnspecified), vec![]).is_err());
+    assert!(
+        new_function(
+            &*ctx,
+            "substring",
+            new_field_type(TypeUnspecified),
+            vec![s_const]
+        )
+        .is_err()
+    );
+}

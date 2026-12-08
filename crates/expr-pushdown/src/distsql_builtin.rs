@@ -638,7 +638,7 @@ mod gen_tests {
             );
         }
         assert_eq!(
-            stubs, 243,
+            stubs, 239,
             "stubs left (update spec §6.1 when this changes)"
         );
     }

@@ -4081,3 +4081,124 @@ fn tpcc_row_in_statements_explain_matches_go() {
         "[expression:1241]Operand should contain 2 column(s)"
     );
 }
+
+#[test]
+fn substring_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{BinaryFlag, NotNullFlag, TypeVarString};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+
+    // Exercise SUBSTRING(col FROM pos FOR len) (TPC-H Q22 shape), SUBSTR, MID, negative
+    // positions, multibyte UTF-8, binary strings, and NULL propagation on the new stack.
+    for (sql, want_name, want_flen, want_flags, want_cs, want_val) in [
+        (
+            "SELECT SUBSTRING('13-727-687-7367' FROM 1 FOR 2)",
+            "SUBSTRING('13-727-687-7367' FROM 1 FOR 2)",
+            15isize,
+            NotNullFlag as u32,
+            "utf8mb4",
+            "13",
+        ),
+        (
+            "SELECT SUBSTRING('中文测试字符串', 2, 3)",
+            "SUBSTRING('中文测试字符串', 2, 3)",
+            21,
+            NotNullFlag as u32,
+            "utf8mb4",
+            "文测试",
+        ),
+        (
+            "SELECT SUBSTR('a😀b🚀c', -3, 2)",
+            "SUBSTR('a😀b🚀c', -3, 2)",
+            11,
+            NotNullFlag as u32,
+            "utf8mb4",
+            "b🚀",
+        ),
+        (
+            "SELECT MID('abcdef', -2)",
+            "MID('abcdef', -2)",
+            6,
+            NotNullFlag as u32,
+            "utf8mb4",
+            "ef",
+        ),
+        (
+            "SELECT SUBSTRING('abcdef', 0, 3)",
+            "SUBSTRING('abcdef', 0, 3)",
+            6,
+            NotNullFlag as u32,
+            "utf8mb4",
+            "",
+        ),
+        (
+            "SELECT SUBSTRING(NULL, 1, 2)",
+            "SUBSTRING(NULL, 1, 2)",
+            20,
+            0,
+            "binary",
+            "NULL",
+        ),
+        (
+            "SELECT SUBSTRING('abc', NULL, 2)",
+            "SUBSTRING('abc', NULL, 2)",
+            3,
+            0,
+            "utf8mb4",
+            "NULL",
+        ),
+        (
+            "SELECT SUBSTRING('abc', 1, NULL)",
+            "SUBSTRING('abc', 1, NULL)",
+            3,
+            0,
+            "utf8mb4",
+            "NULL",
+        ),
+        (
+            "SELECT SUBSTRING(_binary 'abcdef', 2, 3)",
+            "SUBSTRING(_binary 'abcdef', 2, 3)",
+            6,
+            (NotNullFlag | BinaryFlag) as u32,
+            "binary",
+            "bcd",
+        ),
+    ] {
+        let (cols, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(cols.len(), 1, "{sql}");
+        assert_eq!(cols[0].name, want_name, "{sql}");
+        assert_eq!(cols[0].tp, TypeVarString, "{sql}");
+        assert_eq!(cols[0].flen, want_flen, "{sql}");
+        assert_eq!(cols[0].flag, want_flags, "{sql}");
+        assert_eq!(cols[0].charset, want_cs, "{sql}");
+        assert_eq!(rows, vec![vec![want_val]], "{sql}");
+    }
+
+    // Table scan running SUBSTRING(c FROM 1 FOR 3) in root Projection on sbtest1 rows,
+    // plus EXPLAIN verifying WHERE SUBSTRING(c FROM 1 FOR 1) IN (...) pushes down to cop[tikv].
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT id, SUBSTRING(c FROM 1 FOR 3) AS pfx, SUBSTR(c, -2) AS sfx FROM sbtest1 WHERE id BETWEEN 1 AND 3 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(cols.len(), 3);
+    assert_eq!(cols[1].name, "pfx");
+    assert_eq!(cols[1].tp, TypeVarString);
+    assert_eq!(cols[2].name, "sfx");
+    assert_eq!(cols[2].tp, TypeVarString);
+    assert_eq!(rows.len(), 3);
+
+    let (_ecols, erows) = run_text(
+        &mut s,
+        "EXPLAIN SELECT id FROM sbtest1 WHERE SUBSTRING(c FROM 1 FOR 1) IN ('1', '2')",
+    )
+    .unwrap();
+    assert!(
+        erows
+            .iter()
+            .any(|r| r.get(2).map(String::as_str) == Some("cop[tikv]")
+                && r.get(4).is_some_and(|op| op.contains("substring("))),
+        "expected substring predicate pushed down to cop[tikv], got {erows:?}"
+    );
+}
