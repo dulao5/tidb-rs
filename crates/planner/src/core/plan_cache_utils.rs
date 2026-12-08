@@ -606,7 +606,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 return Err(ErrUnsupportedPs.clone());
             }
         }
-        Stmt::SetOpr(_) | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Use(_) => {}
+        Stmt::SetOpr(_)
+        | Stmt::Begin(_)
+        | Stmt::Commit(_)
+        | Stmt::Rollback(_)
+        | Stmt::Use(_)
+        | Stmt::Set(_) => {}
         // ImportInto, LoadData, Prepare, Execute, Deallocate, NonTransactionalDML (all
         // ErrUnsupportedPs) and the DDL check above need statements the Rust AST does not
         // have.
@@ -697,6 +702,13 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             Some(BuiltPlanInfo {
                 schema: simple.schema.clone(),
                 output_names: simple.output_names.clone(),
+            })
+        }
+        Stmt::Set(set) => {
+            let plan = dest_builder.build_set(ctx, set)?;
+            Some(BuiltPlanInfo {
+                schema: plan.schema.clone(),
+                output_names: plan.output_names.clone(),
             })
         }
         Stmt::Show(show) if show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId => {
@@ -829,6 +841,7 @@ fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
         Stmt::Commit(_) => Ok("Commit".to_owned()),
         Stmt::Rollback(_) => Ok("Rollback".to_owned()),
         Stmt::Use(_) => Ok("Use".to_owned()),
+        Stmt::Set(_) => Ok("Set".to_owned()),
         Stmt::Show(_) => Ok("Show".to_owned()),
         Stmt::SetOpr(_) => Ok("other".to_owned()),
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),

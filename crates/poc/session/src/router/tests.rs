@@ -7008,3 +7008,125 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
         );
     }
 }
+
+#[test]
+fn binary_prepare_and_execute_set_user_var() {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let mut r = real(mode, &p);
+
+        // 1. COM_STMT_PREPARE("SET @v = ?") must report 1 parameter and 0 result columns,
+        //    execute on the new stack, and store `"abc"` with `utf8mb4` / `utf8mb4_bin`.
+        let info = block_on(r.prepare(&mut p, 1, "SET @v = ?")).unwrap();
+        assert_eq!(info.param_count, 1, "{mode:?}");
+        assert!(info.columns.is_empty(), "{mode:?}");
+        assert!(
+            matches!(r.owner(1), Some(Owner::New { .. } | Owner::Both { .. })),
+            "{mode:?}: expected new-stack ownership, got {:?}",
+            r.owner(1)
+        );
+
+        let mut str_payload = Vec::new();
+        str_payload.push(3); // lenenc length of "abc"
+        str_payload.extend_from_slice(b"abc");
+        r.set_execute_raw_params(RawParams {
+            null_bitmap: vec![0],
+            param_types: vec![tidb_base::mysql::TypeVarString, 0],
+            param_values: str_payload,
+            bound: vec![None],
+        });
+        let exec_res = block_on(r.execute(
+            &mut p,
+            1,
+            vec![Param {
+                ty: ColumnType::VarString,
+                unsigned: false,
+                value: Value::Bytes(b"abc".to_vec()),
+            }],
+        ))
+        .unwrap();
+        assert!(
+            matches!(exec_res, Response::Ok { .. }),
+            "{mode:?}: {exec_res:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+
+        let Response::Encoded(enc) = block_on(r.query(&mut p, "SELECT @v")).unwrap() else {
+            panic!("expected Encoded result set");
+        };
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(enc.columns.len(), 1);
+        assert_eq!(enc.columns[0].name, "@v");
+        assert_eq!(enc.columns[0].column_type, ColumnType::VarString);
+        assert_eq!(
+            enc.columns[0].charset,
+            tidb_mysql_protocol::constants::collation::UTF8MB4_BIN
+        );
+        assert_eq!(
+            decode_text_row(&enc.rows[0], 1),
+            vec![Some(b"abc".to_vec())]
+        );
+        let stored_tp = r
+            .new
+            .session()
+            .vars()
+            .state
+            .user_vars
+            .get_user_var_type("v")
+            .expect("@v FieldType must be recorded");
+        assert_eq!(stored_tp.get_charset(), "utf8mb4", "{mode:?}");
+        assert_eq!(stored_tp.get_collate(), "utf8mb4_bin", "{mode:?}");
+
+        // 2. Multi-parameter `SET @i = ?, @j = ? + 1` must report 2 parameters and write both.
+        let info2 = block_on(r.prepare(&mut p, 2, "SET @i = ?, @j = ? + 1")).unwrap();
+        assert_eq!(info2.param_count, 2, "{mode:?}");
+        assert!(info2.columns.is_empty(), "{mode:?}");
+
+        let mut int_payload = Vec::new();
+        int_payload.extend_from_slice(&10i64.to_le_bytes());
+        int_payload.extend_from_slice(&20i64.to_le_bytes());
+        r.set_execute_raw_params(RawParams {
+            null_bitmap: vec![0],
+            param_types: vec![
+                tidb_base::mysql::TypeLonglong,
+                0,
+                tidb_base::mysql::TypeLonglong,
+                0,
+            ],
+            param_values: int_payload,
+            bound: vec![None, None],
+        });
+        let exec_res2 = block_on(r.execute(
+            &mut p,
+            2,
+            vec![
+                Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(10),
+                },
+                Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(20),
+                },
+            ],
+        ))
+        .unwrap();
+        assert!(
+            matches!(exec_res2, Response::Ok { .. }),
+            "{mode:?}: {exec_res2:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+
+        let Response::Encoded(enc2) = block_on(r.query(&mut p, "SELECT @i, @j")).unwrap() else {
+            panic!("expected Encoded result set");
+        };
+        assert_eq!(
+            decode_text_row(&enc2.rows[0], 2),
+            vec![Some(b"10".to_vec()), Some(b"21".to_vec())]
+        );
+    }
+}

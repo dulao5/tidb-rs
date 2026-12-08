@@ -33,14 +33,19 @@ pub trait UserVarsReader: Send + Sync {
 pub type UserVarsReaderRef = Arc<dyn UserVarsReader>;
 
 /// UserVars is used to provide user variable operations.
+///
+/// The inner maps sit behind `Arc` so statement-level checkpoints (`deep_copy` / `copy_from`)
+/// are O(1) copy-on-write snapshots: read-only statements never clone the maps regardless of
+/// how many variables are defined, while writes clone at most once per live snapshot via
+/// `Arc::make_mut`.
 #[derive(Debug, Default)]
 pub struct UserVars {
     /// lock is for user defined variables. values and types is read/write protected.
-    inner: RwLock<UserVarsInner>,
+    inner: RwLock<Arc<UserVarsInner>>,
 }
 
 // glue: the two maps Go guards with UserVars.lock
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct UserVarsInner {
     /// values stores the Datum for user variables
     values: HashMap<String, Datum>,
@@ -58,7 +63,10 @@ impl UserVars {
     /// SetUserVarVal set user defined variables' value
     // go: UserVars.SetUserVarVal L1
     pub fn set_user_var_val(&self, name: &str, dt: Datum) {
-        self.inner.write().values.insert(name.to_owned(), dt);
+        let mut inner = self.inner.write();
+        Arc::make_mut(&mut *inner)
+            .values
+            .insert(name.to_owned(), dt);
     }
 
     /// UnsetUserVar unset an user defined variable by name.
@@ -66,28 +74,30 @@ impl UserVars {
     pub fn unset_user_var(&self, var_name: &str) {
         let var_name = tidb_base::gostd::to_lower(var_name);
         let mut inner = self.inner.write();
+        if !inner.values.contains_key(&var_name) && !inner.types.contains_key(&var_name) {
+            return;
+        }
+        let inner = Arc::make_mut(&mut *inner);
         inner.values.remove(&var_name);
         inner.types.remove(&var_name);
     }
 
-    /// A new table with copies of both maps (the statement checkpoint keeps the values, not
-    /// the shared table).
+    /// A copy-on-write snapshot of both maps (O(1) `Arc::clone`; mutations on either side
+    /// trigger `Arc::make_mut` so the checkpoint keeps the pre-statement values and types).
     // glue: VS1 plan §4.6 (checkpoint of the user variables)
     pub fn deep_copy(&self) -> UserVars {
-        let (values, types) = self.snapshot();
+        let snap = Arc::clone(&*self.inner.read());
         UserVars {
-            inner: RwLock::new(UserVarsInner { values, types }),
+            inner: RwLock::new(snap),
         }
     }
 
-    /// Replaces both maps with copies of `other`'s (restoring a checkpoint into the table
-    /// the expression contexts share).
+    /// Replaces both maps with `other`'s snapshot (O(1) restore into the table shared by
+    /// expression contexts).
     // glue: VS1 plan §4.6 (restore of the user variables)
     pub fn copy_from(&self, other: &UserVars) {
-        let (values, types) = other.snapshot();
-        let mut inner = self.inner.write();
-        inner.values = values;
-        inner.types = types;
+        let snap = Arc::clone(&*other.inner.read());
+        *self.inner.write() = snap;
     }
 
     /// Copies of the values and types maps, read under one lock (Go reads `values` and
@@ -101,7 +111,8 @@ impl UserVars {
     /// SetUserVarType set user defined variables' type
     // go: UserVars.SetUserVarType L1
     pub fn set_user_var_type(&self, name: &str, ft: FieldType) {
-        self.inner.write().types.insert(name.to_owned(), ft);
+        let mut inner = self.inner.write();
+        Arc::make_mut(&mut *inner).types.insert(name.to_owned(), ft);
     }
 }
 
@@ -121,12 +132,49 @@ impl UserVarsReader for UserVars {
     /// Clone clones the user vars
     // go: UserVars.Clone L1
     fn clone_reader(&self) -> UserVarsReaderRef {
-        let inner = self.inner.write();
-        Arc::new(UserVars {
-            inner: RwLock::new(UserVarsInner {
-                values: inner.values.clone(),
-                types: inner.types.clone(),
-            }),
-        })
+        Arc::new(self.deep_copy())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_types::datum::new_int_datum;
+
+    #[test]
+    fn cow_snapshot_isolates_writes_and_avoids_cloning_on_reads() {
+        let uv = new_user_vars();
+        let int_tp = FieldType::new(tidb_base::mysql::TypeLonglong);
+        for i in 0..64 {
+            let k = format!("v{i}");
+            uv.set_user_var_val(&k, new_int_datum(i));
+            uv.set_user_var_type(&k, int_tp.clone());
+        }
+
+        // Snapshot shares the underlying Arc (O(1), zero map clone).
+        let snap = uv.deep_copy();
+        assert!(Arc::ptr_eq(&uv.inner.read(), &snap.inner.read()));
+
+        // Reads do not trigger a clone.
+        assert_eq!(uv.get_user_var_val("v0").unwrap().get_int64(), 0);
+        assert_eq!(uv.get_user_var_type("v0"), Some(int_tp.clone()));
+        assert!(Arc::ptr_eq(&uv.inner.read(), &snap.inner.read()));
+
+        // First write detaches via Arc::make_mut and leaves the snapshot intact.
+        uv.set_user_var_val("v0", new_int_datum(999));
+        assert!(!Arc::ptr_eq(&uv.inner.read(), &snap.inner.read()));
+        assert_eq!(snap.get_user_var_val("v0").unwrap().get_int64(), 0);
+        assert_eq!(uv.get_user_var_val("v0").unwrap().get_int64(), 999);
+
+        // Subsequent writes while unshared mutate in place without re-cloning.
+        let after_first_write = Arc::as_ptr(&uv.inner.read());
+        uv.set_user_var_val("v1", new_int_datum(888));
+        assert_eq!(Arc::as_ptr(&uv.inner.read()), after_first_write);
+
+        // O(1) restore re-shares the snapshot Arc and reverts mutations.
+        uv.copy_from(&snap);
+        assert!(Arc::ptr_eq(&uv.inner.read(), &snap.inner.read()));
+        assert_eq!(uv.get_user_var_val("v0").unwrap().get_int64(), 0);
+        assert_eq!(uv.get_user_var_val("v1").unwrap().get_int64(), 1);
     }
 }
