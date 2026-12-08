@@ -437,6 +437,22 @@ impl ExecutorBuilder {
                     return self.build_show_next_row_id(sctx, v).await;
                 }
             }
+            PhysicalKind::Apply => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalApply>()
+                {
+                    return self.build_apply(sctx, v).await;
+                }
+            }
+            PhysicalKind::MaxOneRow => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalMaxOneRow>()
+                {
+                    return self.build_max_one_row(sctx, v).await;
+                }
+            }
             _ => {}
         }
         // glue: stub, blocked-by:D12.1, D12.0, D12.12, D06.6 (the buildXxx of each executor)
@@ -475,7 +491,9 @@ impl ExecutorBuilder {
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
-            | PhysicalKind::Show => {
+            | PhysicalKind::Show
+            | PhysicalKind::Apply
+            | PhysicalKind::MaxOneRow => {
                 self.err = Some(Error::plain(format!(
                     "a {:?} plan of another plan type",
                     v.kind()
@@ -534,8 +552,6 @@ impl ExecutorBuilder {
                 );
                 return None;
             }
-            PhysicalKind::Apply => ("D12.10", "PhysicalApply"),
-            PhysicalKind::MaxOneRow => ("D12.10", "PhysicalMaxOneRow"),
             _ => ("D12.0", "an executor for this plan"),
         };
         self.err = Some(blocked(block, what));
@@ -553,6 +569,226 @@ impl ExecutorBuilder {
     ) -> Option<Box<dyn Executor>> {
         let child = v.children().first().cloned();
         Box::pin(self.build(sctx, child.as_ref())).await
+    }
+
+    /// `buildMaxOneRow` (`pkg/executor/builder.go:2701-2711`).
+    // go: executorBuilder.buildMaxOneRow L1 [M-CTX]
+    async fn build_max_one_row(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalMaxOneRow,
+    ) -> Option<Box<dyn Executor>> {
+        let child_exec = self.build_child(sctx, v).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let child_exec = child_exec?;
+        let vars = sctx.get_session_vars();
+        let mut base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![child_exec],
+        );
+        base.alloc.set_init_cap(2);
+        base.alloc.set_max_chunk_size(2);
+        Some(Box::new(crate::select::new_max_one_row_exec(base)))
+    }
+
+    /// `buildApply` (`pkg/executor/builder.go:2607-2699`).
+    // go: executorBuilder.buildApply L2 (immutable PhysicalApply per Rule 9: computes outer_schema locally instead of mutating v.OuterSchema; executor metrics D14.1 omitted)
+    async fn build_apply(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalApply,
+    ) -> Option<Box<dyn Executor>> {
+        let inner_idx = v.inner_child_idx as usize;
+        let (inner_plan, outer_plan) = if inner_idx == 0 {
+            (&v.children()[0], &v.children()[1])
+        } else {
+            (&v.children()[1], &v.children()[0])
+        };
+        let outer_schema =
+            tidb_planner::util::coreusage::extract_cor_columns_by_schema4_physical_plan(
+                inner_plan.as_ref(),
+                outer_plan.schema(),
+            );
+        let left_child = Box::pin(self.build(sctx, v.children().first())).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let left_child = left_child?;
+        let right_child = Box::pin(self.build(sctx, v.children().get(1))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let right_child = right_child?;
+
+        let mut other_conditions = Vec::with_capacity(
+            v.equal_conditions.len() + v.na_equal_conditions.len() + v.other_conditions.len(),
+        );
+        other_conditions.extend(v.equal_conditions.iter().cloned());
+        other_conditions.extend(v.na_equal_conditions.iter().cloned());
+        other_conditions.extend(v.other_conditions.iter().cloned());
+
+        let default_values = if v.default_values.is_empty() {
+            vec![tidb_types::datum::Datum::default(); v.children()[inner_idx].schema().len()]
+        } else {
+            v.default_values.clone()
+        };
+
+        let left_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(left_child.as_ref())
+            .iter()
+            .map(|ft| (**ft).clone())
+            .collect();
+        let right_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(right_child.as_ref())
+            .iter()
+            .map(|ft| (**ft).clone())
+            .collect();
+        let (outer_exec, inner_exec, outer_filter, inner_filter) = if inner_idx == 0 {
+            (
+                right_child,
+                left_child,
+                v.right_conditions.clone(),
+                v.left_conditions.clone(),
+            )
+        } else {
+            (
+                left_child,
+                right_child,
+                v.left_conditions.clone(),
+                v.right_conditions.clone(),
+            )
+        };
+
+        let vars = sctx.get_session_vars();
+        let sc = vars.stmt_ctx();
+        let joiner_ctx = JoinerCtx {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            init_chunk_size: vars.init_chunk_size as usize,
+            max_chunk_size: vars.max_chunk_size as usize,
+        };
+        let apply_ctx = crate::join::apply_join_core::ApplyExecCtx {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            mem_quota_apply_cache: vars.mem_quota_apply_cache,
+            stmt_mem_tracker: sc.mem_tracker.clone(),
+            stmt_runtime_stats_coll: sc.runtime_stats_coll.clone(),
+        };
+        let tuple_joiner = match new_joiner(
+            &joiner_ctx,
+            v.join_type,
+            inner_idx == 0,
+            &default_values,
+            other_conditions.clone(),
+            &left_types,
+            &right_types,
+            None,
+            false,
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+
+        let is_outer = v.join_type != JoinType::InnerJoin;
+        // executor_metrics.ExecutorCounterNestedLoopApplyExec.Inc(): executor metrics (D14.1) are not ported.
+
+        // Try parallel mode when concurrency > 1; fall back to serial on any clone/build failure.
+        if v.concurrency > 1 {
+            let mut workers = Vec::with_capacity(v.concurrency);
+            let mut parallel_ok = true;
+            for _ in 0..v.concurrency {
+                let Ok(cloned_inner_plan) =
+                    tidb_planner::core::physical_plans::safe_clone(inner_plan.as_ref())
+                else {
+                    self.err = None;
+                    parallel_ok = false;
+                    break;
+                };
+                let cor_col =
+                    tidb_planner::util::coreusage::extract_cor_columns_by_schema4_physical_plan(
+                        cloned_inner_plan.as_ref(),
+                        outer_plan.schema(),
+                    );
+                let cloned_inner_exec = Box::pin(self.build(sctx, Some(&cloned_inner_plan))).await;
+                if self.err.is_some() || cloned_inner_exec.is_none() {
+                    self.err = None;
+                    parallel_ok = false;
+                    break;
+                }
+                let Ok(worker_joiner) = new_joiner(
+                    &joiner_ctx,
+                    v.join_type,
+                    inner_idx == 0,
+                    &default_values,
+                    other_conditions.clone(),
+                    &left_types,
+                    &right_types,
+                    None,
+                    false,
+                ) else {
+                    self.err = None;
+                    parallel_ok = false;
+                    break;
+                };
+                workers.push(crate::join::parallel_apply::ParallelApplyInnerWorker::new(
+                    cloned_inner_exec.expect("checked Some"),
+                    worker_joiner,
+                    inner_filter.clone(),
+                    cor_col,
+                ));
+            }
+            if parallel_ok {
+                let vars = sctx.get_session_vars();
+                let base = new_base_executor_v2(
+                    vars,
+                    &sctx.sql_killer(),
+                    Some(v.schema().clone()),
+                    v.id() as isize,
+                    vec![outer_exec],
+                );
+                return Some(Box::new(
+                    crate::join::parallel_apply::new_parallel_nested_loop_apply_exec(
+                        crate::join::parallel_apply::ParallelNestedLoopApplyParts {
+                            base,
+                            ctx: apply_ctx,
+                            outer_filter,
+                            outer: is_outer,
+                            inner_workers: workers,
+                            use_cache: v.can_use_cache,
+                        },
+                    ),
+                ));
+            }
+        }
+
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![outer_exec, inner_exec],
+        );
+        Some(Box::new(
+            crate::join::apply_join::new_nested_loop_apply_exec(
+                crate::join::apply_join::NestedLoopApplyParts {
+                    base,
+                    ctx: apply_ctx,
+                    inner_filter,
+                    outer_filter,
+                    joiner: tuple_joiner,
+                    can_use_cache: v.can_use_cache,
+                    outer_schema,
+                    outer: is_outer,
+                },
+            ),
+        ))
     }
 
     // go: executorBuilder.buildSimple L2 (constructs SimpleExec for KILL, BEGIN, COMMIT, ROLLBACK, USE; ACL/BRIE/Flush remain on their paths)

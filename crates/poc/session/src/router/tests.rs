@@ -1835,31 +1835,19 @@ fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
         assert!(r.new.session().is_idle(), "{mode:?}");
     }
 
-    // Uncorrelated scalar subquery evaluates via EvalSubqueryFirstRow and stops at
-    // blocked-by:D12.10 (`PhysicalMaxOneRow`) before opening:
-    // strict mode returns 1235 blocked-by:D12.10; fallback mode falls back to PoC cleanly.
-    let blocked_sql = "SELECT (SELECT 1) AS x";
-    {
+    // Uncorrelated scalar subquery evaluates end-to-end on the new stack via
+    // EvalSubqueryFirstRow + D12.10 MaxOneRowExec in both modes.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         let mut p = poc();
         p.values.current_db = Some("test".into());
-        let mut r = real(NewStackMode::Strict, &p);
-        let e = rt.block_on(r.query(&mut p, blocked_sql)).unwrap_err();
-        assert_eq!(e.code, 1235, "{e:?}");
-        assert!(e.message.contains("blocked-by:D12.10"), "{}", e.message);
-        assert!(!p.log.iter().any(|l| l.starts_with("run")));
-        assert_eq!(r.new.session().executed_stmts(), 0);
-        assert!(r.new.session().is_idle());
-    }
-    {
-        let mut p = poc();
-        p.values.current_db = Some("test".into());
-        let mut r = real(NewStackMode::Fallback, &p);
-        let res = rt.block_on(r.query(&mut p, blocked_sql));
-        assert!(res.is_err());
-        assert!(p.log.iter().any(|l| l == "start Select"), "{:?}", p.log);
-        assert_eq!(r.last_stmt().engine, Engine::Poc);
-        assert_eq!(r.new.session().executed_stmts(), 0);
-        assert!(r.new.session().is_idle());
+        let mut r = real(mode, &p);
+        let (_cols, rows) = decode_encoded_rows(
+            rt.block_on(r.query(&mut p, "SELECT (SELECT 1) AS x"))
+                .unwrap(),
+        );
+        assert_eq!(rows, vec![vec![Some("1".to_owned())]], "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
     }
 }
 
