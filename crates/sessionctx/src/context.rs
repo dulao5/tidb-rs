@@ -74,6 +74,9 @@ pub struct SqlBindingEntry {
     pub is_universal: bool,
     /// True if `bind_sql` parsed into an unported AST node (fail closed rather than skip).
     pub unported_ast: bool,
+    /// Set in-memory when planning with this binding fails (mirrors Go `handleInvalidBinding`
+    /// marking `binding.Status = Invalid` in memory on a read-only node without writing storage).
+    pub invalid: std::sync::atomic::AtomicBool,
     /// Lazily compiled `Arc<tidb_planner::hint::HintsSet>` (type-erased as `dyn Any + Send + Sync`).
     pub compiled_hints: std::sync::OnceLock<
         Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, CompiledBindingError>,
@@ -81,10 +84,20 @@ pub struct SqlBindingEntry {
 }
 
 impl SqlBindingEntry {
-    /// Returns `true` if the binding status is `"enabled"` or `"using"`.
+    /// Returns `true` if the binding status is `"enabled"` or `"using"` and has not been marked
+    /// invalid in memory after a failed optimization attempt.
     // go: pkg/bindinfo/binding.go Binding.IsBindingEnabled L1
     pub fn is_binding_enabled(&self) -> bool {
-        self.status == "enabled" || self.status == "using"
+        (self.status == "enabled" || self.status == "using")
+            && !self.invalid.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Marks this cached binding invalid in memory (matching Go `handleInvalidBinding` skipping
+    /// subsequent executions until the binding row changes in `mysql.bind_info`).
+    // glue: in-memory invalidation on read-only node
+    pub fn mark_invalid(&self) {
+        self.invalid
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

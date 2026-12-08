@@ -302,6 +302,7 @@ impl BindInfoSnapshot {
                 table_names,
                 is_universal,
                 unported_ast,
+                invalid: std::sync::atomic::AtomicBool::new(false),
                 compiled_hints: OnceLock::new(),
             });
 

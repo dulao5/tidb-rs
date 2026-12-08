@@ -157,7 +157,12 @@ pub fn match_sql_binding(
     if !accessor.has_any_enabled_sql_binding() {
         return Ok(None);
     }
-    if !matches!(stmt, Stmt::Select(_) | Stmt::SetOpr(_) | Stmt::Explain(_)) {
+    let bindable_stmt = match stmt {
+        Stmt::Select(_) | Stmt::SetOpr(_) => true,
+        Stmt::Explain(ex) => matches!(ex.stmt, Stmt::Select(_) | Stmt::SetOpr(_)),
+        _ => false,
+    };
+    if !bindable_stmt {
         return Ok(None);
     }
 
@@ -166,7 +171,9 @@ pub fn match_sql_binding(
     let (fuzzy_digest, table_names) = if let Some(info) = info {
         if info.fuzzy_digest.is_empty() {
             let Some((_, fd)) = normalize_stmt_for_binding(stmt, "", true) else {
-                return Ok(None);
+                return Err(binding_boundary(
+                    "SQL statement cannot be normalized for binding matching",
+                ));
             };
             info.fuzzy_digest = fd;
             info.table_names = collect_table_names(stmt);
@@ -174,7 +181,9 @@ pub fn match_sql_binding(
         (info.fuzzy_digest.clone(), info.table_names.clone())
     } else {
         let Some((_, fd)) = normalize_stmt_for_binding(stmt, "", true) else {
-            return Ok(None);
+            return Err(binding_boundary(
+                "SQL statement cannot be normalized for binding matching",
+            ));
         };
         (fd, collect_table_names(stmt))
     };

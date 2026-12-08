@@ -240,6 +240,7 @@ impl MockBindingsDomain {
                 table_names,
                 is_universal,
                 unported_ast: false,
+                invalid: std::sync::atomic::AtomicBool::new(false),
                 compiled_hints: OnceLock::new(),
             });
             fuzzy_entries
@@ -490,6 +491,67 @@ fn exact_db_binding_applies_use_index_force_index_join_and_agg_hints() {
         "expected StreamAgg from binding, got {ops_agg:?}"
     );
     assert!(vars_agg.found_in_binding);
+}
+
+#[test]
+fn cross_db_leading_binding_keeps_empty_db_and_applies_join_order() {
+    // Regression test for Go v8.5.8 `ParseHintsSet` parity: `LEADING(y, x)` must NOT get the
+    // default DB (`test`) filled into `HintData::Leading`, so cross-DB aliases (`other_db.t1 y`)
+    // match and apply the join order cleanly without `1815 leading hint is inapplicable`.
+    collate::set_new_collation_enabled_for_test(true);
+    let is = MockIS::new();
+    let domain = MockBindingsDomain::from_specs(&[(
+        "SELECT `x`.`c` FROM `test`.`t1` AS `x` JOIN `other_db`.`t1` AS `y` ON `x`.`a` = `y`.`a`",
+        "SELECT /*+ LEADING(y, x) HASH_JOIN(x) */ `x`.`c` FROM `test`.`t1` AS `x` JOIN `other_db`.`t1` AS `y` ON `x`.`a` = `y`.`a`",
+        "test",
+    )]);
+    let mut vars = make_vars("test");
+    vars.enable_advanced_join_hint = true; // Go v8.5.8 default: tidb_opt_advanced_join_hint = ON
+    let mut stmt = parse(
+        "SELECT x.c FROM t1 x JOIN other_db.t1 y ON x.a = y.a",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .pop()
+    .unwrap();
+    let explain_info = {
+        let mut ctx = make_plan_ctx(&mut vars, domain as Arc<dyn DomainAccessor>);
+        let mut node = new_node_w(&mut stmt);
+        let (plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None).unwrap();
+        let OptimizedPlan::Physical(p) = plan else {
+            panic!("expected physical plan");
+        };
+        fn find_hj_info(p: &dyn PhysicalPlan, ctx: &PlanCtx<'_>) -> Option<String> {
+            if p.tp() == "HashJoin" {
+                return Some(p.explain_info(ctx));
+            }
+            for ch in p.children() {
+                if let Some(info) = find_hj_info(&**ch, ctx) {
+                    return Some(info);
+                }
+            }
+            None
+        }
+        find_hj_info(&*p, &ctx).expect("expected HashJoin")
+    };
+    assert!(vars.found_in_binding);
+    assert!(
+        explain_info.contains("eq(other_db.t1.a, test.t1.a)"),
+        "expected LEADING(y, x) join order with other_db.t1 on left, got: {explain_info}"
+    );
+    let warns: Vec<String> = vars
+        .stmt_ctx()
+        .get_warnings()
+        .iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert!(
+        !warns
+            .iter()
+            .any(|w| w.contains("leading hint is inapplicable")),
+        "cross-DB LEADING binding must not warn inapplicable: {warns:?}"
+    );
 }
 
 #[test]

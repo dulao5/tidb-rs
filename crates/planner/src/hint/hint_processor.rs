@@ -9,9 +9,8 @@ use tidb_base::errno as errcode;
 use tidb_base::terror::ClassParser;
 use tidb_base::{Error, errors};
 use tidb_parser::ast::{
-    self, Expr, HintData, IndexHint, Join, LeadingItem, LeadingList, OrderByClause, ResultSetNode,
-    SelectStmt, SetOprNode, SetOprSelectList, SetOprStmt, Stmt, TableName, TableOptimizerHint,
-    WindowSpec, WithClause,
+    self, Expr, IndexHint, Join, OrderByClause, ResultSetNode, SelectStmt, SetOprNode,
+    SetOprSelectList, SetOprStmt, Stmt, TableName, TableOptimizerHint, WindowSpec, WithClause,
 };
 use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
@@ -877,21 +876,6 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
     binder.stmt(stmt);
 }
 
-/// Fills empty `db_name` on every [`HintTable`] in a [`LeadingList`] (mirroring Go's shared
-/// `*ast.HintTable` pointers between `TableOptimizerHint.Tables` and `HintData.(*LeadingList)`).
-fn fill_leading_list_db(list: &mut LeadingList, db: &str) {
-    for item in &mut list.items {
-        match item {
-            LeadingItem::Table(tbl) => {
-                if tbl.db_name.o.is_empty() {
-                    tbl.db_name = CIStr::new(db);
-                }
-            }
-            LeadingItem::List(sub) => fill_leading_list_db(sub, db),
-        }
-    }
-}
-
 /// ParseHintsSet parses a SQL string, then collects and normalizes the HintsSet.
 // go: ParseHintsSet L1
 pub fn parse_hints_set(
@@ -952,9 +936,9 @@ pub fn parse_hints_set(
                     tbl.db_name = CIStr::new(db);
                 }
             }
-            if let Some(HintData::Leading(list)) = &mut tbl_hint.hint_data {
-                fill_leading_list_db(list, db);
-            }
+            // Note: do NOT fill `db` into `HintData::Leading`. Go's `ast.FlattenLeadingList`
+            // copies values (`append(result, *t)`), so Go's loop only mutates `tblHint.Tables`,
+            // leaving `LeadingList` tables with empty DB (which matches any DB in join reorder).
             new_hints.push(tbl_hint);
         }
         *tbl_hints = new_hints;
@@ -1060,16 +1044,34 @@ mod tests {
         )
         .unwrap();
         assert!(warns.is_empty());
-        // QB_NAME hints are stripped; LEADING and subquery hints get normalized @sel_N + DB name.
+        // QB_NAME hints are stripped; subquery hints get normalized @sel_N + DB name, while
+        // LEADING list keeps empty DB (matching Go's FlattenLeadingList value copy).
         let restored = hs.restore().unwrap();
         assert!(
-            restored.contains("leading(@`sel_1` `mydb`.`t1`, (`mydb`.`t2`, `mydb`.`t3`))"),
+            restored.contains("leading(@`sel_1` `t1`, (`t2`, `t3`))"),
             "unexpected restored hints: {restored}"
         );
         assert!(
             restored.contains("use_index(@`sel_2` `mydb`.`t4` `idx_k`)"),
             "unexpected restored hints: {restored}"
         );
+
+        // Verify Go v8.5.8 ParseHintsSet restore parity for LEADING + schema-qualified USE_INDEX
+        // under both a concrete DB (`test`) and universal wildcard (`*`).
+        for db in ["test", "*"] {
+            let (hs_lead, _, w_lead) = parse_hints_set(
+                "select /*+ leading(t1, x) use_index(test2.t1, i1) */ * from t1, test2.t1 x",
+                "utf8mb4",
+                "utf8mb4_bin",
+                db,
+            )
+            .unwrap();
+            assert!(w_lead.is_empty());
+            assert_eq!(
+                hs_lead.restore().unwrap(),
+                "leading(@`sel_1` `t1`, `x`), use_index(@`sel_1` `test2`.`t1` `i1`)"
+            );
+        }
 
         // Unknown QB name must error (Go ParseHintsSet error).
         let err = parse_hints_set(

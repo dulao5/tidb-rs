@@ -480,7 +480,6 @@ fn optimize_stmt_plan(
         get_plan_from_non_prepared_plan_cache(ctx, node.node)?;
     }
 
-    let mut binding_failed = false;
     if let Some(matched) = matched_binding
         && use_binding
         && matched.entry.is_binding_enabled()
@@ -537,23 +536,20 @@ fn optimize_stmt_plan(
                 return Err(err);
             }
             Err(_err) => {
-                // Invalid binding: read-only node cannot mark mysql.bind_info invalid in storage,
-                // so emit Go's warning, revert any SET_VARs applied by the failed binding, and
-                // fall back to planning with the query's original hints.
-                binding_failed = true;
+                // Invalid binding: mirror Go `optimize.go:339-349` — mark the cached entry
+                // invalid in memory (read-only node does not write mysql.bind_info), emit
+                // `"no plan generated from bindings"`, and fall back to planning with
+                // `origin_stmt_hints` (keeping Go's SET_VAR restore at end of statement).
+                matched.entry.mark_invalid();
                 ctx.vars
                     .stmt_ctx()
                     .append_warning(Error::plain("no plan generated from bindings"));
-                revert_set_var_hints(ctx);
             }
         }
     }
 
     // No plan found from the bindings, or the bindings are ignored.
     ctx.vars.stmt_ctx_mut().stmt_hints = origin_stmt_hints;
-    if binding_failed {
-        set_var_hints(ctx);
-    }
     let (best_plan, names, _) = optimize(ctx, node, is)?;
 
     Ok((OptimizedPlan::Physical(best_plan), names))

@@ -298,6 +298,7 @@ fn unported_ast_binding_fails_closed_at_d13_2() {
         table_names: collect_table_names(&parsed_orig),
         is_universal: false,
         unported_ast: true,
+        invalid: AtomicBool::new(false),
         compiled_hints: OnceLock::new(),
     });
     let domain = Arc::new(MockBoundaryDomain {
@@ -317,6 +318,64 @@ fn unported_ast_binding_fails_closed_at_d13_2() {
             .err()
             .expect("unported AST binding must fail closed")
     };
+    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
+}
+
+#[test]
+fn unnormalizable_stmt_fails_closed_when_bindings_exist() {
+    // When at least one enabled global binding exists and the incoming SELECT contains an
+    // unported AST node that causes `normalize_stmt_for_binding` to fail, `match_sql_binding`
+    // must fail closed with D13.2 rather than silently running without bindings.
+    let parsed_orig = parse(
+        "SELECT * FROM `test`.`t` WHERE `a` = 1",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .pop()
+    .unwrap();
+    let (orig_norm, exact_digest) =
+        normalize_stmt_for_binding(&parsed_orig, "test", false).unwrap();
+    let (_, fuzzy_digest) = normalize_stmt_for_binding(&parsed_orig, "", true).unwrap();
+    let entry = Arc::new(SqlBindingEntry {
+        original_sql: orig_norm,
+        bind_sql: "SELECT * FROM `test`.`t` WHERE `a` = 1".to_owned(),
+        default_db: "test".to_owned(),
+        status: "enabled".to_owned(),
+        charset: "utf8mb4".to_owned(),
+        collation: "utf8mb4_bin".to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: exact_digest,
+        plan_digest: String::new(),
+        fuzzy_digest,
+        table_names: collect_table_names(&parsed_orig),
+        is_universal: false,
+        unported_ast: false,
+        invalid: AtomicBool::new(false),
+        compiled_hints: OnceLock::new(),
+    });
+    let domain = Arc::new(MockBoundaryDomain {
+        mode: MockBoundaryMode::UnportedEntry(entry),
+    });
+
+    // Construct a SelectStmt containing an Unported expression so restore_without_db returns Err.
+    let mut stmt = parse("SELECT * FROM t WHERE a = 1", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    if let Stmt::Select(sel) = &mut stmt {
+        sel.where_ = Some(tidb_parser::ast::Expr::Unported(Box::new(
+            tidb_parser::Node {
+                kind: "TestUnportedExpr",
+                span: tidb_parser::Span::new(0, 0),
+                children: Vec::new(),
+            },
+        )));
+    }
+    let vars = make_vars("test");
+    let err = tidb_planner::bindinfo::match_sql_binding(&vars, Some(domain.as_ref()), &stmt, None)
+        .expect_err("unnormalizable SELECT must fail closed when enabled bindings exist");
     assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
 }
 

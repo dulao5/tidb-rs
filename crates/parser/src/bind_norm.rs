@@ -78,10 +78,9 @@ pub fn collect_table_names(stmt: &Stmt) -> Vec<(String, String)> {
 }
 
 fn push_table_name(tn: &TableName, out: &mut Vec<(String, String)>) {
+    // Match Go `pkg/bindinfo/binding_match.go:164-168`: return `skipChildren = true` on
+    // `*ast.TableName`, so subqueries inside `AS OF TIMESTAMP (...)` are not visited here.
     out.push((tn.schema.l(), tn.name.l()));
-    if let Some(as_of) = &tn.as_of {
-        walk_expr(&as_of.ts_expr, out);
-    }
 }
 
 fn walk_stmt(stmt: &Stmt, out: &mut Vec<(String, String)>) {
@@ -356,6 +355,20 @@ mod tests {
                 ("d3".to_owned(), "t3".to_owned()),
                 ("d4".to_owned(), "t4".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn collect_table_names_skips_as_of_subquery() {
+        let sql = "SELECT * FROM t1 AS OF TIMESTAMP (SELECT MAX(ts) FROM t9)";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap();
+        assert_eq!(
+            collect_table_names(&stmt),
+            vec![(String::new(), "t1".to_owned())]
         );
     }
 }
