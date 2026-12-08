@@ -232,15 +232,34 @@ fn check_partial_indexes(ds: &DataSource) -> Result<(), Error> {
 /// the statement has no index merge hint (the AND paths need hinted indexes, the OR paths
 /// an `OR` condition, the MV index paths an MV index). Every other case is a boundary.
 // glue: blocked-by:D10.7 (generateIndexMergePath: the index merge paths, outside the first slice)
-fn generate_index_merge_path(ds: &DataSource, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+fn generate_index_merge_path(ds: &mut DataSource, ctx: &PlanCtx<'_>) -> Result<(), Error> {
     let stmt_ctx = ctx.vars.stmt_ctx();
-    let session_and_stmt_permission =
-        ctx.vars.get_enable_index_merge() && !stmt_ctx.stmt_hints.no_index_merge_hint;
+    let has_index_merge_hint = !ds.index_merge_hints.is_empty();
+    let session_and_stmt_permission = (ctx.vars.get_enable_index_merge() || has_index_merge_hint)
+        && !stmt_ctx.stmt_hints.no_index_merge_hint;
     if !session_and_stmt_permission {
+        if has_index_merge_hint {
+            ds.index_merge_hints.clear();
+            stmt_ctx.append_warning(Error::plain(
+                "IndexMerge is inapplicable or disabled. Got no_index_merge hint or tidb_enable_index_merge is off.",
+            ));
+        }
         return Ok(());
     }
     if ds.table_info.temp_table_type == TempTableLocal {
+        if has_index_merge_hint {
+            ds.index_merge_hints.clear();
+            stmt_ctx.append_warning(Error::plain(
+                "IndexMerge is inapplicable or disabled. Cannot use IndexMerge on temporary table.",
+            ));
+        }
         return Ok(());
+    }
+    if has_index_merge_hint {
+        return Err(blocked(
+            "D10.7",
+            "index merge paths (generateIndexMergePath)",
+        ));
     }
     let has_or = ds.all_conds.iter().any(|c| {
         matches!(&**c, Expr::ScalarFunction(sf) if sf.func_name.l == tidb_expression::scalar_function::ast_func::LogicOr)

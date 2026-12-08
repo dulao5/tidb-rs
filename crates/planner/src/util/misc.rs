@@ -326,19 +326,12 @@ use tidb_base::gostd::math::min as go_min;
 /// ExtractTableAlias returns table alias of the base.LogicalPlan's columns.
 /// It will return nil when there are multiple table alias, because the alias is only used to check if
 /// the base.LogicalPlan Match some optimizer hints, and hints are not expected to take effect in this case.
-///
-/// L2: `SessionVars.PlannerSelectBlockAsName` (the derived tables' query block names, filled by
-/// `buildResultSetNode` for the hints, D13.3) is not on the Rust session vars, so Go's
-/// `blockAsNames != nil && blockAsNames[qbOffset].TableName.L != ""` is false here and a
-/// derived table's alias keeps its own query block offset instead of its surrounding one. The
-/// offset is only compared with the table-level join hints, which are empty until the hint
-/// list is parsed (`blocked-by:D02.2`; known difference in the join builder spec, D09.3 §5).
-// go: ExtractTableAlias L2 (PlannerSelectBlockAsName is not on the Rust session vars, see above)
+// go: ExtractTableAlias L1
 pub fn extract_table_alias(
     p: &dyn crate::base::LogicalPlan,
     arena: &crate::arena::PlanArena,
     parent_offset: isize,
-    current_db: &str,
+    vars: &tidb_sessionctx::variable::session::SessionVars,
 ) -> Option<crate::hint::HintedTable> {
     let names = p.output_names(arena);
     if !names.is_empty() && !names[0].tbl_name.l.is_empty() {
@@ -353,13 +346,19 @@ pub fn extract_table_alias(
                 return None;
             }
         }
-        let qb_offset = p.query_block_offset();
-        // For sub-queries like `(select * from t) t1`, t1 should belong to its surrounding
-        // select block: needs PlannerSelectBlockAsName (see the doc comment).
-        let _ = parent_offset;
+        let mut qb_offset = p.query_block_offset();
+        let block_as_names = vars.planner_select_block_as_name.as_deref().unwrap_or(&[]);
+        // For sub-queries like `(select * from t) t1`, t1 should belong to its surrounding select block.
+        if qb_offset != parent_offset
+            && qb_offset >= 0
+            && (qb_offset as usize) < block_as_names.len()
+            && !block_as_names[qb_offset as usize].table_name.l.is_empty()
+        {
+            qb_offset = parent_offset;
+        }
         let mut db_name = first_name.db_name.clone();
         if db_name.l.is_empty() {
-            db_name = CIStr::new(current_db);
+            db_name = CIStr::new(&vars.current_db);
         }
         return Some(crate::hint::HintedTable {
             db_name,

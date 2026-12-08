@@ -89,6 +89,12 @@ pub struct DataSource {
     pub common_handle_lens: Vec<isize>,
     /// PreferStoreType means the DataSource is enforced to which storage.
     pub prefer_store_type: isize,
+    /// PreferPartitions stores the partition list for each preferred store type (`PreferTiKV` / `PreferTiFlash`).
+    pub prefer_partitions: HashMap<isize, Vec<CIStr>>,
+    /// IndexHints holds comment-style index hints from `PlanHints::index_hint_list`.
+    pub index_hints: Vec<crate::hint::HintedIndex>,
+    /// IndexMergeHints holds matched `USE_INDEX_MERGE` hints for this DataSource.
+    pub index_merge_hints: Vec<crate::hint::HintedIndex>,
     /// IsForUpdateRead should be true in either of the following situations
     /// 1. use `inside insert`, `update`, `delete` or `select for update` statement
     /// 2. isolation level is RC
@@ -159,6 +165,9 @@ impl DataSource {
             common_handle_cols: Vec::new(),
             common_handle_lens: Vec::new(),
             prefer_store_type: 0,
+            prefer_partitions: HashMap::new(),
+            index_hints: Vec::new(),
+            index_merge_hints: Vec::new(),
             is_for_update_read: false,
             contain_expr_prefix_uk: false,
             cols_requiring_full_len: Vec::new(),

@@ -38,9 +38,9 @@ use crate::core::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
 use crate::core::preprocess::InfoSchemaHandle;
 use crate::core::resolve::new_node_w_with_ctx;
 use crate::core::rule::logical_rules::FlagPruneColumns;
-use crate::hint::{QBHintBuildState, QBHintHandler};
+use crate::hint::{HintedTable, PlanHints, QBHintBuildState, QBHintHandler};
 use crate::planctx::PlanCtx;
-use crate::util::path::INDEX_LOOK_UP_PUSH_DOWN_BY_SYS_VAR;
+use crate::util::path::{INDEX_LOOK_UP_PUSH_DOWN_BY_HINT, INDEX_LOOK_UP_PUSH_DOWN_BY_SYS_VAR};
 use crate::util::{AccessPath, HandleCols};
 use tidb_sessionctx::stmtctx::TableEntry;
 use tidb_sessionctx::variable::session::SessionVars;
@@ -260,6 +260,12 @@ pub struct PlanBuilder<'ast> {
     /// hintState: the per-build state of the query block hints (`hint.QBHintBuildState`),
     /// created by `Init` when there is a hint processor.
     pub hint_state: Option<QBHintBuildState>,
+    /// tableHintInfo: stack of active per-SELECT `PlanHints` (`pushTableHints` / `popTableHints`).
+    /// Shared via `Arc` so every `LogicalJoin` in the same query block holds the same pointer
+    /// (matching Go's `*hint.TableHints` pointer identity in `CheckAndGenerateLeadingHint`).
+    pub table_hint_info: Vec<Arc<PlanHints>>,
+    /// subQueryHintFlags: accumulated subquery hint flags (`HintFlagSemiJoinRewrite` / `HintFlagNoDecorrelate`).
+    pub sub_query_hint_flags: u64,
     /// resolveCtx: the statement's semantic resolve context (`resolve.Context`), populated by
     /// the preprocessor and read by `tblInfoFromCol` for `ONLY_FULL_GROUP_BY` functional
     /// dependency checks.
@@ -919,17 +925,20 @@ fn check_auto_force_index_look_up_push_down(
 ///
 /// The planner has the table's meta (`tbl.Meta()`); a cluster table (`tbl.Type()
 /// .IsClusterTable()`) is a memory table, which the builder stops at before. The index hints
-/// of the table name (`USE / FORCE / IGNORE INDEX`) are applied as Go applies them; the
-/// planner has no comment-style hints yet (`tableHints`, D13.3: `NO_INDEX_LOOKUP_PUSHDOWN`,
-/// `/*+ USE_INDEX(...) */` and the like). Boundary stubs (D09.1 spec §5): `HYPO_INDEX` hints
-/// are `blocked-by:D13.3`; hypothetical indexes and TiFlash replicas (EXPLAIN only) are
-/// `blocked-by:D10.2`.
-// go: getPossibleAccessPaths L2 (no comment-style hints yet; hypothetical indexes are boundary stubs; the paths a hint picks are indexes into publicPaths instead of shared pointers)
+/// `getPossibleAccessPaths` builds the table's access paths and applies both table-level
+/// (`USE / FORCE / IGNORE INDEX`) and comment-style (`/*+ USE_INDEX(...) */`,
+/// `NO_INDEX_LOOKUP_PUSHDOWN`, `INDEX_LOOKUP_PUSHDOWN`, `HYPO_INDEX`) hints.
+/// Boundary stubs (D09.1 spec §5): session-level hypothetical indexes and TiFlash replicas
+/// (EXPLAIN only) remain `blocked-by:D10.2`.
+// go: getPossibleAccessPaths L2 (session-level hypothetical indexes/TiFlash replicas are D10.2 stubs; paths picked by hints are indexes into publicPaths)
+#[allow(clippy::too_many_arguments)]
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
+    table_hints: Option<&PlanHints>,
     index_hints: &[IndexHint],
     tbl_info: &TableInfo,
     db_name: &CIStr,
+    tbl_name: &CIStr,
     check: bool,
     has_flag_partition_processor: bool,
     domain_accessor: Option<&dyn tidb_sessionctx::context::DomainAccessor>,
@@ -962,7 +971,6 @@ pub fn get_possible_access_paths(
         // glue: blocked-by:D10.2 (hypothetical TiFlash replicas of EXPLAIN)
         return Err(blocked("D10.2", "hypothetical TiFlash replicas (EXPLAIN)"));
     }
-    let _ = db_name;
 
     let optimizer_use_invisible_indexes = vars.optimizer_use_invisible_indexes;
 
@@ -971,11 +979,21 @@ pub fn get_possible_access_paths(
     let mut latest_indexes: Option<std::collections::HashMap<i64, Arc<tidb_model::IndexInfo>>> =
         None;
 
-    // When NO_INDEX_LOOKUP_PUSHDOWN hint is specified, we should set `forceNoIndexLookUpPushDown = true` to avoid
-    // using index look up push down even if other hint or system variable `tidb_index_lookup_pushdown_policy`
-    // tries to enable it.
-    // (tableHints.NoIndexLookUpPushDown: no hints here, D13.3.)
-    let force_no_index_look_up_push_down = false;
+    // When NO_INDEX_LOOKUP_PUSHDOWN hint is specified, set `force_no_index_look_up_push_down = true`
+    // to avoid using index lookup pushdown even if other hints or sysvar try to enable it.
+    let mut force_no_index_look_up_push_down = false;
+    if let Some(th) = table_hints
+        && !th.no_index_look_up_push_down.is_empty()
+    {
+        let probe = HintedTable {
+            db_name: db_name.clone(),
+            tbl_name: tbl_name.clone(),
+            ..Default::default()
+        };
+        if th.if_no_index_look_up_push_down(&[Some(&probe)]) {
+            force_no_index_look_up_push_down = true;
+        }
+    }
 
     for index in tbl_info.indices.iter().flatten() {
         if index.state == StatePublic {
@@ -1038,9 +1056,34 @@ pub fn get_possible_access_paths(
         // glue: blocked-by:D10.2 (hypothetical indexes of EXPLAIN)
         return Err(blocked("D10.2", "hypothetical indexes (EXPLAIN)"));
     }
-    if vars.stmt_ctx().stmt_hints.hinted_hypo_indexes.is_some() {
-        // glue: blocked-by:D13.3 (statement-level hypothetical indexes from hints)
-        return Err(blocked("D13.3", "HYPO_INDEX hints"));
+    let has_hinted_hypo = vars
+        .stmt_ctx()
+        .stmt_hints
+        .hinted_hypo_indexes
+        .as_ref()
+        .is_some_and(|m| !m.is_empty());
+    if has_hinted_hypo {
+        if !vars.stmt_ctx().in_explain_stmt {
+            vars.stmt_ctx().append_warning(tidb_base::errors::new(
+                "can only use HYPO_INDEX hint in explain-statements",
+            ));
+        } else if let Some(tbl_map) = vars
+            .stmt_ctx()
+            .stmt_hints
+            .hinted_hypo_indexes
+            .as_ref()
+            .and_then(|dbs| dbs.get(&db_name.l))
+            .and_then(|tbls| tbls.get(&tbl_info.name.l))
+        {
+            let mut entries: Vec<(&String, &Arc<tidb_model::IndexInfo>)> = tbl_map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            for (_, index) in entries {
+                public_paths.push(AccessPath {
+                    index: Some(Arc::clone(index)),
+                    ..AccessPath::default()
+                });
+            }
+        }
     }
 
     // Go's `available` / `ignored` hold pointers into `publicPaths`, and a hint sets `Forced`
@@ -1051,13 +1094,27 @@ pub fn get_possible_access_paths(
     let mut available_idx: Vec<usize> = Vec::with_capacity(public_paths.len());
     let mut ignored_idx: Vec<usize> = Vec::with_capacity(public_paths.len());
 
-    // Extract comment-style index hint like /*+ INDEX(t, idx1, idx2) */: the planner has no
-    // table hints yet (tableHints, D13.3), so nothing is appended to the index hints of the
-    // table name and `i < index_hints_len` holds for every hint below.
+    // Extract comment-style index hint like /*+ USE_INDEX(t, idx1, idx2) */.
     let index_hints_len = index_hints.len();
+    let mut all_index_hints: Vec<IndexHint> = index_hints.to_vec();
+    let mut index_look_up_push_down_hints: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
+    if let Some(th) = table_hints {
+        for hint in &th.index_hint_list {
+            if hint.matches(db_name, tbl_name)
+                && let Some(ih) = hint.index_hint.as_deref()
+            {
+                all_index_hints.push(ih.clone());
+                hint.matched.set(true);
+                if hint.should_push_down_index_look_up() {
+                    index_look_up_push_down_hints.insert(all_index_hints.len() - 1);
+                }
+            }
+        }
+    }
 
     let isolation_read_engines_has_tikv = vars.get_isolation_read_engines().contains(&kv::TiKV);
-    for (i, hint) in index_hints.iter().enumerate() {
+    for (i, hint) in all_index_hints.iter().enumerate() {
         if hint.hint_scope != IndexHintScope::ForScan {
             continue;
         }
@@ -1124,8 +1181,22 @@ pub fn get_possible_access_paths(
             if hint.hint_type == IndexHintType::NoOrderIndex {
                 public_paths[p].force_no_keep_order = true;
             }
-            // `if i >= indexHintsLen`: the INDEX_LOOKUP_PUSHDOWN hints exist only among the
-            // comment-style hints (D13.3), which are not here (see `index_hints_len`).
+            if i >= index_hints_len && index_look_up_push_down_hints.contains(&i) {
+                if force_no_index_look_up_push_down {
+                    vars.stmt_ctx().set_hint_warning(
+                        "hint INDEX_LOOKUP_PUSHDOWN cannot be inapplicable, NO_INDEX_LOOKUP_PUSHDOWN is specified",
+                    );
+                    continue;
+                }
+                if let Some(idx) = public_paths[p].index.as_deref() {
+                    if !check_index_look_up_push_down_supported(vars, tbl_info, idx, false) {
+                        continue;
+                    }
+                    public_paths[p].index_look_up_push_down_by = INDEX_LOOK_UP_PUSH_DOWN_BY_HINT;
+                } else {
+                    continue;
+                }
+            }
             available_idx.push(p);
         }
     }

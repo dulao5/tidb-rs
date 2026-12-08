@@ -1021,6 +1021,7 @@ fn plan_as(user: &str, sql: &str) -> Result<(), Error> {
     res?;
     let parts = SessionPlanCtx {
         expr_ctx: new_expr_ctx(),
+        refresh_expr_ctx: None,
         client: Some(Arc::new(MockClient)),
         has_dirty_content: Some(Arc::new(|_| false)),
         advise_txn_warmup: None,

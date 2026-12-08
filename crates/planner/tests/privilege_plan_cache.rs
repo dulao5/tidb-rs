@@ -164,6 +164,7 @@ fn parts_with(
     ]);
     SessionPlanCtx {
         expr_ctx,
+        refresh_expr_ctx: None,
         client: Some(Arc::new(MockClient)),
         has_dirty_content: Some(Arc::new(|_| false)),
         advise_txn_warmup: None,

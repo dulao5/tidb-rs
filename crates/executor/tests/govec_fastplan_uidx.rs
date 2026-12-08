@@ -342,6 +342,7 @@ impl SessionContext for Session {
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
         tidb_planner::planctx::SessionPlanCtx {
             expr_ctx: Arc::clone(&self.expr_ctx),
+            refresh_expr_ctx: None,
             client: None,
             has_dirty_content: None,
             advise_txn_warmup: None,

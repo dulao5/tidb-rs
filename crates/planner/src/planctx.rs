@@ -37,6 +37,9 @@ pub struct PlanCtx<'s> {
     /// `p.SCtx().GetExprCtx()`: a shared `Arc<dyn ExprContext>` whose warnings and
     /// column-id allocator are interior-mutable (N4), so reading it never needs `&mut`.
     pub expr_ctx: ExprContextRef,
+    /// Rebuilds `expr_ctx` from updated `SessionVars` after `SET_VAR` hints mutate `vars`
+    /// during planning (Go's `SessionExprCtx` reads `SessionVars` live; Rust snapshots it per view).
+    pub refresh_expr_ctx: Option<RefreshExprCtxFn>,
     /// `p.SCtx().GetClient()`: the store's coprocessor client, read by the push down checks
     /// (`util.GetPushDownCtx`). `None` until the session hands it over with the routed
     /// statement (VS1-24 / VS1-37); the push down functions then return a boundary error.
@@ -74,6 +77,9 @@ pub type HasDirtyContentFn = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 /// `AdviseTxnWarmup()` of the session.
 pub type AdviseTxnWarmupFn = Arc<dyn Fn() -> Result<(), Error> + Send + Sync>;
 
+/// Rebuilds `ExprContextRef` from updated `SessionVars` after `SET_VAR` hints mutate `vars`.
+pub type RefreshExprCtxFn = Arc<dyn Fn(&SessionVars) -> ExprContextRef + Send + Sync>;
+
 /// What the session hands the planner for each statement, besides its session variables:
 /// the expression context, the store client, the transaction's dirty-table check and the
 /// warm-up hook. `planner.Optimize` and PREPARE (`GeneratePlanCacheStmtWithAST`) build their
@@ -84,6 +90,8 @@ pub type AdviseTxnWarmupFn = Arc<dyn Fn() -> Result<(), Error> + Send + Sync>;
 pub struct SessionPlanCtx {
     /// `GetExprCtx()`.
     pub expr_ctx: ExprContextRef,
+    /// Optional hook to rebuild `expr_ctx` from updated `SessionVars` after `SET_VAR` hints.
+    pub refresh_expr_ctx: Option<RefreshExprCtxFn>,
     /// `GetClient()` (`None`: no store client; the push down checks are then a boundary).
     pub client: Option<Arc<dyn Client>>,
     /// `HasDirtyContent(tid)` (`None`: the transaction's dirty tables are unknown; the
@@ -110,6 +118,7 @@ impl SessionPlanCtx {
     // glue: N2 (sctx.GetPlanCtx())
     pub fn plan_ctx<'s>(&self, vars: &'s mut SessionVars) -> PlanCtx<'s> {
         let mut ctx = PlanCtx::new(vars, Arc::clone(&self.expr_ctx));
+        ctx.refresh_expr_ctx = self.refresh_expr_ctx.as_ref().map(Arc::clone);
         ctx.client = self.client.as_ref().map(Arc::clone);
         ctx.has_dirty_content = self.has_dirty_content.as_ref().map(Arc::clone);
         ctx.advise_txn_warmup = self.advise_txn_warmup.as_ref().map(Arc::clone);
@@ -128,6 +137,7 @@ impl SessionPlanCtx {
     pub fn of(ctx: &PlanCtx<'_>) -> SessionPlanCtx {
         SessionPlanCtx {
             expr_ctx: Arc::clone(&ctx.expr_ctx),
+            refresh_expr_ctx: ctx.refresh_expr_ctx.as_ref().map(Arc::clone),
             client: ctx.client.as_ref().map(Arc::clone),
             has_dirty_content: ctx.has_dirty_content.as_ref().map(Arc::clone),
             advise_txn_warmup: ctx.advise_txn_warmup.as_ref().map(Arc::clone),
@@ -149,6 +159,7 @@ impl<'s> PlanCtx<'s> {
             arena: PlanArena::new(),
             vars,
             expr_ctx,
+            refresh_expr_ctx: None,
             client: None,
             has_dirty_content: None,
             advise_txn_warmup: None,
@@ -158,6 +169,14 @@ impl<'s> PlanCtx<'s> {
             session_manager: None,
             domain_accessor: None,
             stats_handle: None,
+        }
+    }
+
+    /// Rebuilds `self.expr_ctx` from the current `self.vars` when a refresh hook is bound.
+    // glue: N2 (keep snapshotted SessionExprCtx in sync after SET_VAR hints mutate SessionVars)
+    pub fn refresh_expr_ctx(&mut self) {
+        if let Some(ref refresh) = self.refresh_expr_ctx {
+            self.expr_ctx = refresh(self.vars);
         }
     }
 

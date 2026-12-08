@@ -11,9 +11,8 @@
 //!   the parser's AST walk), so [`Walker`] calls `enter` / `leave` in the order of Go's
 //!   `Accept` methods for the nodes the checker looks at (the order decides which reason is
 //!   reported first).
-//! - Statements, expressions and table hints the Rust AST does not have (`Unported` nodes,
-//!   the opaque `TableOptimizerHint`) cannot be checked: the result is `blocked-by:D02.2`
-//!   (the parser's AST) or `blocked-by:D13.3` (hint parsing), never a guess.
+//! - Statements and expressions the Rust AST does not have (`Unported` nodes) cannot be
+//!   checked: the result is `blocked-by:D02.2` (the parser's AST), never a guess.
 //! - `infoschema.InfoSchema` is the narrow [`InfoSchemaLookup`] (see plan_cache_utils).
 //! - The non-prepared plan cache checks (`NonPreparedPlanCacheableWithCtx` and its checker)
 //!   are not ported: the new stack never uses the non-prepared plan cache.
@@ -119,6 +118,7 @@ pub(crate) enum CNode<'n> {
     FrameBound(&'n ast::FrameBound),
     TableName(&'n TableName),
     ParamMarker(&'n ast::ParamMarkerExpr),
+    Explain,
     Other,
 }
 
@@ -154,18 +154,16 @@ impl Visit for CacheableChecker<'_> {
 
 impl CacheableChecker<'_> {
     /// Enter implements Visitor interface. Returns skipChildren.
-    // go: cacheableChecker.Enter L2 (planner hint wiring pending, D13.3; DELETE / UPDATE / INSERT are not in it)
+    // go: cacheableChecker.Enter L2 (DELETE / UPDATE / INSERT are not in the Rust AST)
     fn enter(&mut self, input: CNode<'_>) -> bool {
         match input {
             CNode::Select(node) => {
-                if !node.table_hints.is_empty() {
-                    // for _, hints := range node.TableHints { if hints.HintName.L ==
-                    // h.HintIgnorePlanCache { ... "ignore plan cache by hint" } }: planner
-                    // hint wiring is pending (Step 3 of #832).
-                    // glue: blocked-by:D13.3 (the optimizer hints of a SELECT)
-                    self.err = Some(blocked("D13.3", "optimizer hints (ignore_plan_cache)"));
-                    self.cacheable = false;
-                    return true;
+                for hints in &node.table_hints {
+                    if hints.hint_name.l == crate::hint::HintIgnorePlanCache {
+                        self.cacheable = false;
+                        self.reason = "ignore plan cache by hint".to_owned();
+                        return true;
+                    }
                 }
             }
             CNode::PatternIn(node) => {
@@ -258,7 +256,7 @@ impl CacheableChecker<'_> {
                     }
                 }
             }
-            CNode::ParamMarker(_) | CNode::Other => {}
+            CNode::ParamMarker(_) | CNode::Explain | CNode::Other => {}
         }
         false
     }
@@ -303,8 +301,9 @@ impl<V: Visit> Walker<'_, V> {
             Stmt::Execute(exec) => {
                 self.node(CNode::Other, |w| exec.using_vars.iter().all(|v| w.expr(v)))
             }
-            // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables.
-            Stmt::Explain(explain) => self.node(CNode::Other, |w| w.stmt(&explain.stmt)),
+            // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables;
+            // QBHintHandler skips CNode::Explain so EXPLAIN does not double-walk the inner query.
+            Stmt::Explain(explain) => self.node(CNode::Explain, |w| w.stmt(&explain.stmt)),
             _ => self.node(CNode::Other, |_| true),
         }
     }

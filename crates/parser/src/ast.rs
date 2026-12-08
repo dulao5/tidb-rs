@@ -1475,7 +1475,7 @@ impl FromNode for IndexHintScope {
 }
 
 /// `ast.IndexHint` (`USE INDEX (a, b)` ...).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct IndexHint {
     pub index_names: Vec<CIStr>,
     pub hint_type: IndexHintType,

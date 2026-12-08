@@ -2055,8 +2055,24 @@ impl SessionContext for SessionCore {
                     }),
                 )
             };
+        let readonly = self.sctx.readonly_user_vars.clone().unwrap_or_default();
+        let store = Arc::clone(&self.sctx.store);
+        let info_schema = self.sctx.get_info_schema();
+        let dom_is = self.sctx.get_domain_info_schema();
+        let refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn = Arc::new(
+            move |vars: &tidb_sessionctx::variable::session::SessionVars| {
+                crate::sessionexpr::new_expr_context(crate::sessionexpr::SessionView::new(
+                    vars,
+                    &readonly,
+                    Arc::clone(&store),
+                    Arc::clone(&info_schema),
+                    Arc::clone(&dom_is),
+                )) as tidb_sessionctx::exprctx::ExprContextRef
+            },
+        );
         tidb_planner::planctx::SessionPlanCtx {
             expr_ctx: self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef,
+            refresh_expr_ctx: Some(refresh_expr_ctx),
             client: self.sctx.store_wired.then(|| self.sctx.store.get_client()),
             has_dirty_content,
             advise_txn_warmup: None,

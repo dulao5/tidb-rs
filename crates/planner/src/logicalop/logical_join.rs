@@ -718,19 +718,13 @@ impl LogicalJoin {
     }
 
     /// SetPreferredJoinTypeAndOrder sets the preferred join type and order for the LogicalJoin.
-    ///
-    /// L2: Go's `hintInfo` is the builder's shared `*PlanHints`, whose `Matched` flags the
-    /// `IfPrefer*` calls set (read by the "hint is not used" warnings at the end of the build).
-    /// The Rust builder keeps no hint stack (`TableHints()` is an empty `PlanHints`, the hint
-    /// list is not parsed: `blocked-by:D02.2`), so the hints are passed by value and kept in
-    /// `hint_info` when used.
-    // go: LogicalJoin.SetPreferredJoinTypeAndOrder L2 (the hints are passed by value, see above)
+    // go: LogicalJoin.SetPreferredJoinTypeAndOrder L1
     pub fn set_preferred_join_type_and_order(
         &mut self,
         ctx: &PlanCtx<'_>,
-        hint_info: Option<PlanHints>,
+        hint_info: Option<&Arc<PlanHints>>,
     ) {
-        let Some(mut hint_info) = hint_info else {
+        let Some(hint_info) = hint_info else {
             return;
         };
 
@@ -738,13 +732,13 @@ impl LogicalJoin {
             ctx.arena.get(self.children()[0]),
             &ctx.arena,
             self.query_block_offset(),
-            &ctx.vars.current_db,
+            ctx.vars,
         );
         let rhs_alias = extract_table_alias(
             ctx.arena.get(self.children()[1]),
             &ctx.arena,
             self.query_block_offset(),
-            &ctx.vars.current_db,
+            ctx.vars,
         );
         let lhs = [lhs_alias.as_ref()];
         let rhs = [rhs_alias.as_ref()];
@@ -880,16 +874,14 @@ impl LogicalJoin {
         }
         // set the join order
         if !hint_info.leading_join_order.is_empty() {
-            let mut leading = std::mem::take(&mut hint_info.leading_join_order);
             self.prefer_join_order = PlanHints::match_table_name(
                 &[lhs_alias.as_ref(), rhs_alias.as_ref()],
-                &mut leading,
+                &hint_info.leading_join_order,
             );
-            hint_info.leading_join_order = leading;
         }
         // set hintInfo for further usage if this hint info can be used.
         if self.prefer_join_type != 0 || self.prefer_join_order {
-            self.hint_info = Some(Arc::new(hint_info));
+            self.hint_info = Some(Arc::clone(hint_info));
         }
     }
 

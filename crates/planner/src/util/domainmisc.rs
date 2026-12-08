@@ -220,9 +220,11 @@ mod tests {
         vars.connection_id = 1;
         let paths = crate::core::planbuilder::get_possible_access_paths(
             &mut vars,
+            None,
             &[],
             &old_tbl,
             &CIStr::new("test"),
+            &old_tbl.name,
             true,
             false,
             Some(&dom),

@@ -2638,9 +2638,6 @@ fn handle_filter_index_join_hints(
 }
 
 /// handleForceIndexJoinHints handles the force index join hints and returns all plans that can satisfy the hints.
-///
-/// `Err` is the boundary of `Restore2JoinHint` (the hint restore, D13.3), which the warning
-/// of an inapplicable hint needs.
 // go: handleForceIndexJoinHints L1 [M-CTX]
 fn handle_force_index_join_hints(
     p: &LogicalJoin,
@@ -2710,20 +2707,20 @@ fn handle_force_index_join_hints(
             // prefer index join
             err_msg = format!(
                 "Optimizer Hint {} or {} is inapplicable",
-                restore2_join_hint(HintINLJ, index_join_tables)?,
-                restore2_join_hint(TiDBIndexNestedLoopJoin, index_join_tables)?
+                restore2_join_hint(HintINLJ, index_join_tables),
+                restore2_join_hint(TiDBIndexNestedLoopJoin, index_join_tables)
             );
         } else if p.prefer_any(&[PreferLeftAsINLHJInner, PreferRightAsINLHJInner]) {
             // prefer index hash join
             err_msg = format!(
                 "Optimizer Hint {} is inapplicable",
-                restore2_join_hint(HintINLHJ, index_hash_join_tables)?
+                restore2_join_hint(HintINLHJ, index_hash_join_tables)
             );
         } else if p.prefer_any(&[PreferLeftAsINLMJInner, PreferRightAsINLMJInner]) {
             // prefer index merge join
             err_msg = format!(
                 "Optimizer Hint {} is inapplicable",
-                restore2_join_hint(HintINLMJ, index_merge_join_tables)?
+                restore2_join_hint(HintINLMJ, index_merge_join_tables)
             );
         }
         // Append inapplicable reason.

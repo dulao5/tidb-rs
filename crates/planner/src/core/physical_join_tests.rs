@@ -310,16 +310,24 @@ fn exhaust_join_on_the_inner_int_primary_key_gives_the_index_joins() {
 }
 
 /// `INL_JOIN` without any index join candidate warns with the hint restored to its SQL text
-/// (`handleForceIndexJoinHints`, `Restore2JoinHint`), which is the hint restore boundary.
+/// (`handleForceIndexJoinHints`, `Restore2JoinHint`) and falls back to other join candidates.
 #[test]
-fn exhaust_join_with_an_inapplicable_index_join_hint_is_the_hint_restore_boundary() {
+fn exhaust_join_with_an_inapplicable_index_join_hint_warns() {
     let mut vars = session();
     let mut ctx = ctx_of(&mut vars);
     let l = data_source(&mut ctx, 0, None, false);
     let r = data_source(&mut ctx, 10, None, false);
     let j = join(&mut ctx, l, r, PreferLeftAsINLJInner);
-    let err = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D13.3"));
+    let (plans, hint_can_handle) =
+        exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap();
+    assert!(!hint_can_handle);
+    assert!(!plans.is_empty());
+    let warns = ctx.vars.stmt_ctx().get_warnings();
+    assert!(
+        warns.iter().any(|w| w.err.to_string().contains("INL_JOIN")
+            && w.err.to_string().contains("inapplicable")),
+        "expected inapplicable INL_JOIN warning, got {warns:?}"
+    );
 }
 
 #[test]

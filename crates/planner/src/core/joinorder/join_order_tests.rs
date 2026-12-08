@@ -319,12 +319,20 @@ fn legacy_join_reorder_is_a_boundary() {
     assert_eq!(OuterJoinEliminator.name(), "outer_join_eliminate");
 }
 
-/// `IsDerivedTableInLeadingHint` and step 2 of `FindAndRemovePlanByAstHint` read the derived
-/// tables' query block names, which the Rust session vars lack: a vertex in query block 2 or
-/// later is a boundary (spec §4.5), a vertex of blocks 0 / 1 is not.
+/// `IsDerivedTableInLeadingHint` and step 2 of `FindAndRemovePlanByAstHint` read
+/// `SessionVars.planner_select_block_as_name` to match derived tables by alias.
 #[test]
-fn derived_table_query_block_names_are_a_boundary() {
+fn derived_table_query_block_names_match_leading_hint() {
     let mut vars = SessionVars::new(Box::new(DummyAcc));
+    vars.planner_select_block_as_name = Some(vec![
+        HintTable::default(),
+        HintTable::default(),
+        HintTable {
+            db_name: CIStr::new("test"),
+            table_name: CIStr::new("tx"),
+            ..HintTable::default()
+        },
+    ]);
     let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
     let t1 = data_source(&mut ctx, "t1", 1, 10.0, 1);
     let t2 = data_source(&mut ctx, "t2", 2, 10.0, 2);
@@ -338,9 +346,7 @@ fn derived_table_query_block_names_are_a_boundary() {
         ..PlanHints::default()
     };
     assert!(!is_derived_table_in_leading_hint(&ctx, t1, Some(&hints)).unwrap());
-    let err = is_derived_table_in_leading_hint(&ctx, t2, Some(&hints)).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D13.3"));
-    // No leading list: Go returns false before reading the names.
+    assert!(is_derived_table_in_leading_hint(&ctx, t2, Some(&hints)).unwrap());
     assert!(!is_derived_table_in_leading_hint(&ctx, t2, Some(&PlanHints::default())).unwrap());
 
     let tbl = HintTable {
@@ -351,9 +357,11 @@ fn derived_table_query_block_names_are_a_boundary() {
         find_and_remove_plan_by_ast_hint(&ctx, vec![t1], &tbl, &|p: &PlanId| *p).unwrap();
     assert!(found.is_none() && !ok);
     assert_eq!(rest, vec![t1]);
-    let err =
-        find_and_remove_plan_by_ast_hint(&ctx, vec![t1, t2], &tbl, &|p: &PlanId| *p).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D13.3"));
+    let (found, rest, ok) =
+        find_and_remove_plan_by_ast_hint(&ctx, vec![t1, t2], &tbl, &|p: &PlanId| *p).unwrap();
+    assert_eq!(found, Some(t2));
+    assert!(ok);
+    assert_eq!(rest, vec![t1]);
 }
 
 /// Leading hints are compared by pointer (`hintInfo[i] != hintInfo[i-1]`).
