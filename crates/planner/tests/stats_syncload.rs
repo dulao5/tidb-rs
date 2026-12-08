@@ -1071,6 +1071,7 @@ fn make_parts(
         session_manager: None,
         domain_accessor: None,
         stats_handle: domain.stats_handle(),
+        eval_subquery_first_row: None,
     }
 }
 

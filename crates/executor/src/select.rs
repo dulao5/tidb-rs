@@ -943,3 +943,150 @@ fn is_weak_consistency_read(session_vars: &SessionVars, node: &ast::Stmt) -> Res
         && tidb_planner::core::common_plans::is_auto_commit_txn(session_vars)
         && tidb_planner::optimize::is_read_only(node, session_vars)?)
 }
+
+/// Internal RFC code identifying a lazy read-timestamp request from [`eval_subquery_first_row`].
+const ERR_SUBQUERY_NEEDS_READ_TS_RFC: &str = "internal:executor:SubqueryNeedsReadTs";
+
+/// Typed sentinel error returned when [`eval_subquery_first_row`] needs a KV read timestamp that
+/// the session's `TxnManager` has not resolved yet, prompting `Session::execute_stmt_started` to
+/// resolve `GetStmtReadTS` once and retry compilation under the shared statement snapshot.
+#[allow(non_upper_case_globals)]
+static ErrSubqueryNeedsReadTs: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
+    tidb_base::errors::normalize(
+        "uncorrelated subquery evaluation requires statement read timestamp",
+        [tidb_base::errors::rfc_code_text(
+            ERR_SUBQUERY_NEEDS_READ_TS_RFC,
+        )],
+    )
+});
+
+/// Constructs the typed sentinel error signaling that [`eval_subquery_first_row`] needs the
+/// session to resolve `GetStmtReadTS` and retry compilation.
+// glue: retry sentinel for lazy statement read-TS resolution during EvalSubqueryFirstRow
+pub fn err_subquery_needs_read_ts() -> Error {
+    ErrSubqueryNeedsReadTs.gen_with_stack_by_args(Vec::new())
+}
+
+/// Returns true if `err` (or any cause in its chain) is the `ErrSubqueryNeedsReadTs` sentinel.
+// glue: retry sentinel detector for Session::execute_stmt_started
+pub fn is_subquery_needs_read_ts(mut err: &Error) -> bool {
+    loop {
+        if err.equal(&ErrSubqueryNeedsReadTs) {
+            return true;
+        }
+        let Some(cause) = err.cause() else {
+            return false;
+        };
+        err = cause;
+    }
+}
+
+/// `plannercore.EvalSubqueryFirstRow` (`pkg/executor/select.go:597-643`): builds and executes an
+/// uncorrelated subquery's physical plan during optimization, returning its first row (or `None`
+/// if empty).
+///
+/// Enforces `Fix43817`, records `SetSkipPlanCache` + `RewritePhaseInfo` (`PreprocessSubQueries`,
+/// `DurationPreprocessSubQuery`), and drops all executor handles (and `ExecCtx` clones of
+/// `stmt_ctx`) before returning so the outer planner retains exclusive access to `stmt_ctx_mut`.
+// go: EvalSubqueryFirstRow L1 [M-CTX, M-DEFER]
+pub async fn eval_subquery_first_row(
+    sctx: &mut dyn crate::glue::SessionContext,
+    p: &tidb_planner::PhysicalPlanRef,
+    is: crate::glue::InfoSchemaRef,
+) -> Result<Option<Vec<tidb_types::datum::Datum>>, Error> {
+    if tidb_planner::util::fixcontrol::get_bool_with_default(
+        sctx.get_session_vars().get_optimizer_fix_control_map(),
+        tidb_planner::util::fixcontrol::Fix43817,
+        false,
+    ) {
+        return Err(tidb_base::errors::new(
+            "evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817",
+        ));
+    }
+
+    let begin = Instant::now();
+    let res = {
+        let mut b = crate::builder::new_executor_builder(
+            sctx,
+            Some(is),
+            Arc::new(crate::adapter::TelemetryInfo::default()),
+        );
+        let built = b.build(sctx, Some(p)).await;
+        if let Some(err) = b.err {
+            Err(err)
+        } else if let Some(mut executor) = built {
+            let mut exec_ctx = crate::ExecCtx::with_killer(
+                sctx.get_session_vars().stmt_ctx_arc(),
+                sctx.sql_killer(),
+                sctx.kill_cancel(),
+            );
+            exec_ctx.pool = sctx.exec_pool();
+            exec_ctx.kv_exec_details = sctx.kv_exec_details_handle();
+            let row_res = match exec::open(&exec_ctx, executor.as_mut()).await {
+                Err(err) => Err(err),
+                Ok(()) => {
+                    let mut chk = exec::try_new_cache_chunk(executor.as_ref());
+                    match exec::next(&exec_ctx, executor.as_mut(), &mut chk).await {
+                        Err(err) => Err(err),
+                        Ok(()) => {
+                            if chk.num_rows() == 0 {
+                                Ok(None)
+                            } else {
+                                let row = crate::distsql::get_datum_row(
+                                    &chk.get_row(0),
+                                    exec::ret_types(executor.as_ref()),
+                                );
+                                Ok(Some(row))
+                            }
+                        }
+                    }
+                }
+            };
+            tidb_base::terror::log(exec::close(executor.as_mut()).await.err().as_ref());
+            // Drop executor and ExecCtx before returning so stmt_ctx Arc strong_count returns to 1.
+            drop(executor);
+            drop(exec_ctx);
+            row_res
+        } else {
+            Err(tidb_base::errors::new("executor builder returned nil"))
+        }
+    };
+
+    if !matches!(&res, Err(e) if is_subquery_needs_read_ts(e)) {
+        let vars = sctx.get_session_vars_mut();
+        vars.stmt_ctx()
+            .plan_cache_tracker
+            .set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
+        vars.preprocess_sub_queries += 1;
+        vars.duration_preprocess_sub_query += begin.elapsed().as_nanos() as i64;
+    }
+
+    res
+}
+
+#[cfg(test)]
+mod eval_subquery_tests {
+    use super::*;
+
+    #[test]
+    fn subquery_needs_read_ts_sentinel_survives_wrapping() {
+        let err = err_subquery_needs_read_ts();
+        assert!(is_subquery_needs_read_ts(&err));
+        assert!(is_subquery_needs_read_ts(&tidb_base::errors::trace(
+            err.clone()
+        )));
+        assert!(is_subquery_needs_read_ts(&tidb_base::errors::annotate(
+            err.clone(),
+            "outer context"
+        )));
+        assert!(is_subquery_needs_read_ts(
+            &tidb_base::errors::new("outer wrapper").wrap(err)
+        ));
+        assert!(!is_subquery_needs_read_ts(&tidb_base::errors::new(
+            "uncorrelated subquery evaluation requires statement read timestamp"
+        )));
+        assert!(!is_subquery_needs_read_ts(&tidb_base::errors::new(
+            "other error"
+        )));
+    }
+}

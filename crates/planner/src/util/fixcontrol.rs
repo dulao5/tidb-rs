@@ -43,6 +43,8 @@ pub const Fix49736: u64 = 49736;
 pub const Fix47400: u64 = 47400;
 /// Fix45822 controls whether to eliminate Apply when the right-side columns are unused.
 pub const Fix45822: u64 = 45822;
+/// Fix43817 controls whether evaluating non-correlated subqueries during optimization is disallowed.
+pub const Fix43817: u64 = 43817;
 
 /// GetStr fetches the given key from the fix control map as a string type.
 ///

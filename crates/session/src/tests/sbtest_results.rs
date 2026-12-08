@@ -4324,3 +4324,129 @@ fn view_expansion_runs_end_to_end_on_new_stack() {
         "expected EXPLAIN to scan underlying table sbtest1, got {erows:?}"
     );
 }
+
+#[test]
+fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+
+    // 1. TableDual uncorrelated EXISTS / NOT EXISTS (no KV read TS needed).
+    for (sql, want) in [
+        ("SELECT EXISTS (SELECT 1)", "1"),
+        ("SELECT NOT EXISTS (SELECT 1)", "0"),
+        ("SELECT EXISTS (SELECT 1 WHERE 1 = 0)", "0"),
+        ("SELECT NOT EXISTS (SELECT 1 WHERE 1 = 0)", "1"),
+    ] {
+        let (_cols, rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, vec![vec![want]], "{sql}");
+        assert_eq!(s.core.sctx.vars.preprocess_sub_queries, 1, "{sql}");
+        assert!(
+            !s.core.sctx.vars.stmt_ctx().plan_cache_tracker.use_cache(),
+            "{sql} must mark skip_plan_cache"
+        );
+    }
+
+    // 2. KV-backed uncorrelated EXISTS (exercises lazy statement read-TS resolution + snapshot sharing).
+    for (sql, want) in [
+        ("SELECT EXISTS (SELECT id FROM sbtest1 WHERE id = 1)", "1"),
+        (
+            "SELECT EXISTS (SELECT id FROM sbtest1 WHERE id = 999999)",
+            "0",
+        ),
+        (
+            "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = 2",
+            "2",
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = 2)",
+            "1",
+        ),
+    ] {
+        let (_cols, rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, vec![vec![want]], "{sql}");
+        assert!(
+            s.core.sctx.subquery_read_ts.is_none(),
+            "cleared after compile"
+        );
+    }
+
+    // 3. EXPLAIN evaluates uncorrelated EXISTS during optimization (tidb_opt_enable_non_eval_scalar_subquery=OFF).
+    let (_ecols, erows) = run_text(
+        &mut s,
+        "EXPLAIN SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = 2",
+    )
+    .unwrap();
+    assert!(
+        erows.iter().any(|r| r
+            .iter()
+            .any(|c| c.contains("Point_Get") || c.contains("TableRangeScan"))),
+        "expected folded EXISTS plan, got {erows:?}"
+    );
+    assert_eq!(s.core.sctx.vars.preprocess_sub_queries, 1);
+
+    // 4. Prepared statement: PREPARE and EXECUTE both resolve read TS on demand and skip plan
+    // cache (matches Go's GeneratePlanCacheStmtWithAST calling NewPlanBuilder() without NoExecution).
+    let info = block_on(s.prepare_stmt(
+        "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
+    ))
+    .unwrap();
+    let (_cols, rows) = run_prepared(
+        &mut s,
+        info.stmt_id,
+        vec![tidb_types::datum::new_int_datum(2)],
+    )
+    .unwrap();
+    assert_eq!(rows, vec![vec!["2"]]);
+    assert!(!s.core.sctx.vars.found_in_plan_cache);
+
+    // 5. Explicit transaction shares its snapshot start_ts with EvalSubqueryFirstRow.
+    assert!(
+        block_on(s.execute_stmt(parse("BEGIN"), "BEGIN"))
+            .unwrap()
+            .is_none()
+    );
+    let txn_sql =
+        "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = 3";
+    let mut rs = block_on(s.execute_stmt(parse(txn_sql), txn_sql))
+        .unwrap()
+        .expect("a result set");
+    let rows = rows_of(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(rows, vec![vec!["3"]]);
+    assert!(s.core.sctx.subquery_read_ts.is_none());
+    assert!(
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.is_idle());
+
+    // 6. Fix43817 blocks uncorrelated subquery evaluation during optimization.
+    s.core
+        .sctx
+        .vars
+        .state
+        .optimizer_fix_control
+        .insert(tidb_planner::util::fixcontrol::Fix43817, "ON".to_owned());
+    let err = run_text(&mut s, "SELECT EXISTS (SELECT 1)").unwrap_err();
+    assert!(
+        err.to_string().contains("fix-control 43817"),
+        "expected fix-control 43817 error, got {err}"
+    );
+    s.core
+        .sctx
+        .vars
+        .state
+        .optimizer_fix_control
+        .remove(&tidb_planner::util::fixcontrol::Fix43817);
+
+    // 6. Scalar uncorrelated subquery wraps in PhysicalMaxOneRow -> reaches ExecutorBuilder
+    // (will execute once D12.10 MaxOneRowExec lands; cleanly blocked-by:D12.10 until then).
+    let err = run_text(&mut s, "SELECT (SELECT k FROM sbtest1 WHERE id = 1)").unwrap_err();
+    assert_eq!(
+        tidb_base::blocked::blocked_by(&err),
+        Some("D12.10"),
+        "{err}"
+    );
+}

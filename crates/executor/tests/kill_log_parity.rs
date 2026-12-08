@@ -247,6 +247,7 @@ impl SessionContext for KillLogSession {
             session_manager: None,
             domain_accessor: None,
             stats_handle: None,
+            eval_subquery_first_row: None,
         }
     }
     fn get_snapshot_with_stmt_read_ts(

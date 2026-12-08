@@ -137,6 +137,9 @@ pub struct SessionPlanCtx {
     pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
     /// `domain.GetDomain(sctx).StatsHandle()` (`None`: no stats handle, pseudo stats).
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+    /// `EvalSubqueryFirstRow`: evaluates an uncorrelated subquery physical plan during
+    /// optimization and returns its first row (or `None` if empty).
+    pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
 }
 
 impl SessionPlanCtx {
@@ -154,6 +157,7 @@ impl SessionPlanCtx {
         ctx.session_manager = self.session_manager.as_ref().map(Arc::clone);
         ctx.domain_accessor = self.domain_accessor.as_ref().map(Arc::clone);
         ctx.stats_handle = self.stats_handle.as_ref().map(Arc::clone);
+        ctx.eval_subquery_first_row = self.eval_subquery_first_row.as_ref().map(Arc::clone);
         ctx
     }
 
@@ -173,6 +177,7 @@ impl SessionPlanCtx {
             session_manager: ctx.session_manager.as_ref().map(Arc::clone),
             domain_accessor: ctx.domain_accessor.as_ref().map(Arc::clone),
             stats_handle: ctx.stats_handle.as_ref().map(Arc::clone),
+            eval_subquery_first_row: ctx.eval_subquery_first_row.as_ref().map(Arc::clone),
         }
     }
 }

@@ -174,6 +174,7 @@ fn parts_with(
         session_manager: None,
         domain_accessor: None,
         stats_handle: None,
+        eval_subquery_first_row: None,
     }
 }
 
