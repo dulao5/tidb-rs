@@ -126,6 +126,7 @@ impl ParallelApplyInnerWorker {
         }
     }
 
+    // glue: per-worker state initialization in ParallelNestedLoopApplyExec.Open
     fn reset_for_open(
         &mut self,
         parent_eval_state: EvalState,
@@ -157,6 +158,7 @@ impl ParallelApplyInnerWorker {
         Ok(())
     }
 
+    // glue: checks inner_cursor == End() in ParallelNestedLoopApplyExec.fillInnerChunk
     fn inner_exhausted(&self) -> bool {
         match &self.active_inner_list {
             None => true,
@@ -294,6 +296,24 @@ async fn put_result(
     }
 }
 
+/// Logs a recovered worker panic and forwards the error to `result_chk_tx`.
+// go: ParallelNestedLoopApplyExec.handleWorkerPanic L2 (called from catch_unwind_future on panic; WaitGroup guard drops in caller [M-PANIC, M-WG])
+async fn handle_worker_panic(
+    payload: Box<dyn std::any::Any + Send>,
+    bt: Option<String>,
+    result_chk_tx: &mpsc::Sender<ApplyResult>,
+    exit_rx: &mut watch::Receiver<bool>,
+) {
+    let err = get_recover_error(payload);
+    let stack = bt.as_deref().unwrap_or("");
+    tidb_base::log_error!(
+        "parallel nested loop join worker panicked",
+        "error" => &err,
+        "stack" => stack
+    );
+    let _ = put_result(result_chk_tx, exit_rx, None, Some(err)).await;
+}
+
 // go: ParallelNestedLoopApplyExec.outerWorker L2 (tracks outer chunks via TrackedOuterChunk; panic recovery via catch_unwind_future [M-GO, M-PANIC, M-CH])
 async fn outer_worker_task(
     mut outer_exec: Box<dyn Executor>,
@@ -365,14 +385,7 @@ async fn outer_worker_task(
     };
 
     if let Err((payload, bt)) = tidb_base::panic_guard::catch_unwind_future(body).await {
-        let err = get_recover_error(payload);
-        let msg = err.to_string();
-        tidb_base::log_error!(
-            "parallel nested loop join worker panicked",
-            "error" => msg.as_str(),
-            "stack" => bt.as_deref().unwrap_or("")
-        );
-        let _ = put_result(&result_chk_tx, &mut exit_rx, None, Some(err)).await;
+        handle_worker_panic(payload, bt, &result_chk_tx, &mut exit_rx).await;
     }
     drop(outer_row_tx);
     outer_exec
@@ -454,10 +467,7 @@ async fn fetch_all_inners_for_worker(
 
     let child_ctx = ctx.with_eval_state(inner_eval_state.clone());
     if let Err(err) = exec::open(&child_ctx, worker.inner_exec.as_mut()).await {
-        if let Err(close_err) = exec::close(worker.inner_exec.as_mut()).await {
-            let msg = close_err.to_string();
-            tidb_base::log_error!("close inner executor failed", "error" => msg.as_str());
-        }
+        tidb_base::terror::log(exec::close(worker.inner_exec.as_mut()).await.err().as_ref());
         return Err(err);
     }
 
@@ -489,10 +499,7 @@ async fn fetch_all_inners_for_worker(
             }
         };
         if let Err(err) = list.reset() {
-            if let Err(close_err) = exec::close(worker.inner_exec.as_mut()).await {
-                let msg = close_err.to_string();
-                tidb_base::log_error!("close inner executor failed", "error" => msg.as_str());
-            }
+            tidb_base::terror::log(exec::close(worker.inner_exec.as_mut()).await.err().as_ref());
             return Err(err);
         }
         list
@@ -521,10 +528,7 @@ async fn fetch_all_inners_for_worker(
     }
     .await;
 
-    if let Err(close_err) = exec::close(worker.inner_exec.as_mut()).await {
-        let msg = close_err.to_string();
-        tidb_base::log_error!("close inner executor failed", "error" => msg.as_str());
-    }
+    tidb_base::terror::log(exec::close(worker.inner_exec.as_mut()).await.err().as_ref());
     fetch_res?;
 
     let arc_list = Arc::new(target_list);
@@ -662,28 +666,26 @@ async fn inner_worker_task(
     };
 
     if let Err((payload, bt)) = tidb_base::panic_guard::catch_unwind_future(body).await {
-        let err = get_recover_error(payload);
-        let msg = err.to_string();
-        tidb_base::log_error!(
-            "parallel nested loop join worker panicked",
-            "error" => msg.as_str(),
-            "stack" => bt.as_deref().unwrap_or("")
-        );
-        let _ = put_result(&result_chk_tx, &mut exit_rx, None, Some(err)).await;
+        handle_worker_panic(payload, bt, &result_chk_tx, &mut exit_rx).await;
     }
     worker.active_outer = None;
     worker.active_inner_list = None;
     worker
 }
 
-// go: ParallelNestedLoopApplyExec.notifyWorker L2 (awaits WaitGroup then sends None sentinel [M-WG, M-CH])
+// go: ParallelNestedLoopApplyExec.notifyWorker L2 (awaits WaitGroup then sends None sentinel; panic recovery via catch_unwind_future [M-WG, M-CH, M-PANIC])
 async fn notify_worker_task(
     worker_wg: Arc<WaitGroup>,
     result_chk_tx: mpsc::Sender<ApplyResult>,
     mut exit_rx: watch::Receiver<bool>,
 ) {
-    worker_wg.wait().await;
-    let _ = put_result(&result_chk_tx, &mut exit_rx, None, None).await;
+    let body = async {
+        worker_wg.wait().await;
+        let _ = put_result(&result_chk_tx, &mut exit_rx, None, None).await;
+    };
+    if let Err((payload, bt)) = tidb_base::panic_guard::catch_unwind_future(body).await {
+        handle_worker_panic(payload, bt, &result_chk_tx, &mut exit_rx).await;
+    }
 }
 
 impl ParallelNestedLoopApplyExec {

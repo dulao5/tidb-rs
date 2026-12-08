@@ -1454,3 +1454,163 @@ async fn apply_mem_tracker_zeroes_on_close_reopen_and_drop() {
         assert_eq!(stmt_tracker.bytes_consumed(), before);
     }
 }
+
+/// Regression test for Go v8.5.8 wrong-rows bug (`dulao5/tidb-rs#930`, R63):
+/// when `OnMissMatch` fills the final slot of `req` (`max_chunk_size = 1` / `RequiredRows = 1`),
+/// both `ParallelNestedLoopApplyExec` and `NestedLoopApplyExec` must return `req` immediately
+/// without consuming the next outer row or overfilling `req`, so the following matching outer row
+/// executes its inner subquery instead of being mis-emitted as unmatched.
+#[tokio::test]
+async fn apply_on_miss_match_chunk_full_boundary_runs_next_outer_inner() {
+    let s = mock_session(1);
+    let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+    let cor_k = make_cor_col(101, 1);
+
+    // 1. ParallelNestedLoopApplyExec (concurrency=1 and concurrency=2), LeftOuterJoin, RequiredRows=1:
+    //    outer rows alternate unmatched (k=0) and matched (k=1); every chunk must have <= 1 row,
+    //    and every k=1 row must match inner id=100 (never emitted as NULL).
+    let outer_rows = vec![
+        vec![Some(1), Some(0)],
+        vec![Some(2), Some(1)],
+        vec![Some(3), Some(0)],
+        vec![Some(4), Some(1)],
+    ];
+    let inner_rows = vec![vec![Some(100), Some(1)]];
+
+    for concurrency in [1usize, 2usize] {
+        let (outer_src, _) = MockRowsExec::new(&s, 1, 2, vec![make_chunk(&outer_rows, 2)]);
+        let mut workers = Vec::with_capacity(concurrency);
+        for w in 0..concurrency {
+            let (inner_raw, _) =
+                MockRowsExec::new(&s, 10 + w as isize, 2, vec![make_chunk(&inner_rows, 2)]);
+            let inner_sel = wrap_selection(
+                &s,
+                20 + w as isize,
+                2,
+                Box::new(inner_raw),
+                vec![eq_expr(&s, col_expr(2, 1), cor_expr(&cor_k))],
+            );
+            let joiner = new_joiner(
+                &joiner_ctx_from(&s),
+                JoinType::LeftOuterJoin,
+                false,
+                &[Datum::default(), Datum::default()],
+                vec![],
+                &[int_ft(), int_ft()],
+                &[int_ft(), int_ft()],
+                None,
+                false,
+            )
+            .unwrap();
+            workers.push(ParallelApplyInnerWorker::new(
+                inner_sel,
+                joiner,
+                vec![],
+                vec![Arc::clone(&cor_k)],
+            ));
+        }
+
+        let mut papply = new_parallel_nested_loop_apply_exec(ParallelNestedLoopApplyParts {
+            base: make_base(&s, 30, 4, vec![Box::new(outer_src)]),
+            ctx: apply_ctx_from(&s, 1024 * 1024),
+            outer_filter: vec![],
+            outer: true,
+            inner_workers: workers,
+            use_cache: false,
+        });
+        papply.open(&ctx).await.unwrap();
+        let mut chk = exec::new_first_chunk(&papply);
+        chk.set_required_rows(1, 1);
+        let mut got = Vec::new();
+        loop {
+            papply.next(&ctx, &mut chk).await.unwrap();
+            assert!(
+                chk.num_rows() <= 1,
+                "parallel apply overfilled RequiredRows=1: got {} rows",
+                chk.num_rows()
+            );
+            if chk.num_rows() == 0 {
+                break;
+            }
+            got.extend(collect_rows(&chk, 4));
+        }
+        papply.close().await.unwrap();
+        got.sort_by_key(|r| r[0]);
+        assert_eq!(
+            got,
+            vec![
+                vec![Some(1), Some(0), None, None],
+                vec![Some(2), Some(1), Some(100), Some(1)],
+                vec![Some(3), Some(0), None, None],
+                vec![Some(4), Some(1), Some(100), Some(1)],
+            ],
+            "parallel apply (concurrency={concurrency}) mis-emitted matched row after chunk-full OnMissMatch"
+        );
+    }
+
+    // 2. Serial NestedLoopApplyExec, LeftOuterJoin with outer_filter (k > -1), RequiredRows=1:
+    //    row 1 (k=0, selected, unmatched) fills req via OnMissMatch;
+    //    row 2 (k=-1, unselected) must NOT overfill req past RequiredRows=1;
+    //    row 3 (k=1, selected, matched) must execute inner subquery and emit [3, 1, 100, 1].
+    let serial_outer_rows = vec![
+        vec![Some(1), Some(0)],
+        vec![Some(2), Some(-1)],
+        vec![Some(3), Some(1)],
+    ];
+    let (outer_src, _) = MockRowsExec::new(&s, 40, 2, vec![make_chunk(&serial_outer_rows, 2)]);
+    let (inner_raw, _) = MockRowsExec::new(&s, 41, 2, vec![make_chunk(&inner_rows, 2)]);
+    let inner_sel = wrap_selection(
+        &s,
+        42,
+        2,
+        Box::new(inner_raw),
+        vec![eq_expr(&s, col_expr(2, 1), cor_expr(&cor_k))],
+    );
+    let joiner = new_joiner(
+        &joiner_ctx_from(&s),
+        JoinType::LeftOuterJoin,
+        false,
+        &[Datum::default(), Datum::default()],
+        vec![],
+        &[int_ft(), int_ft()],
+        &[int_ft(), int_ft()],
+        None,
+        false,
+    )
+    .unwrap();
+    let mut sapply = new_nested_loop_apply_exec(NestedLoopApplyParts {
+        base: make_base(&s, 43, 4, vec![Box::new(outer_src), inner_sel]),
+        ctx: apply_ctx_from(&s, 1024 * 1024),
+        inner_filter: vec![],
+        outer_filter: vec![gt_expr(&s, col_expr(101, 1), const_int(-1))],
+        joiner,
+        can_use_cache: false,
+        outer_schema: vec![Arc::clone(&cor_k)],
+        outer: true,
+    });
+    sapply.open(&ctx).await.unwrap();
+    let mut chk = exec::new_first_chunk(&sapply);
+    chk.set_required_rows(1, 1);
+    let mut got = Vec::new();
+    loop {
+        sapply.next(&ctx, &mut chk).await.unwrap();
+        assert!(
+            chk.num_rows() <= 1,
+            "serial apply overfilled RequiredRows=1: got {} rows",
+            chk.num_rows()
+        );
+        if chk.num_rows() == 0 {
+            break;
+        }
+        got.extend(collect_rows(&chk, 4));
+    }
+    sapply.close().await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            vec![Some(1), Some(0), None, None],
+            vec![Some(2), Some(-1), None, None],
+            vec![Some(3), Some(1), Some(100), Some(1)],
+        ]
+    );
+}

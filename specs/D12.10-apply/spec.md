@@ -13,7 +13,7 @@
 | Go 文件 | 本 PR 移植 | 内容 |
 |---|---|---|
 | `internal/applycache/apply_cache.go` | 全部 9 个函数 | `ApplyCache`、`NewApplyCache`、`Get`、`Set`、`GetMemTracker`、`applyCacheKVMem`、`applyCacheKey.Hash`、`get`/`put`/`removeOldest` |
-| `join/joiner.go` | 剩余 4 种 joiner（25 个函数） | `leftOuterSemiJoiner`、`antiLeftOuterSemiJoiner`、`nullAwareAntiSemiJoiner`、`nullAwareAntiLeftOuterSemiJoiner` 及 `NewJoiner` 中对应分支（移除 D12.6 全部 3 处 `blocked` 桩） |
+| `join/joiner.go` | 剩余 4 种 joiner（23 个函数） | `leftOuterSemiJoiner`、`antiLeftOuterSemiJoiner`、`nullAwareAntiSemiJoiner`、`nullAwareAntiLeftOuterSemiJoiner` 及 `NewJoiner` 中对应分支（移除 D12.6 全部 3 处 `blocked` 桩） |
 | `join/hash_join_v1.go` | 5 个函数 | `NestedLoopApplyExec.{Open, Next, Close, fetchSelectedOuterRow, fetchAllInners}`（`aggExecutorTreeInputEmpty` 与 `JoinRuntimeStats` 已在 D12.6 移植） |
 | `parallel_apply.go` | 全部 11 个函数 | `ParallelNestedLoopApplyExec.{Open, Next, Close, notifyWorker, outerWorker, innerWorker, putResult, handleWorkerPanic, fetchAllInners, fetchNextOuterRow, fillInnerChunk}` |
 | `select.go` | 2 个函数 | `MaxOneRowExec.{Open, Next}`（`Close` 走 `BaseExecutorV2` 默认实现） |
@@ -70,7 +70,23 @@
 见 `crates/executor/src/join/apply_join_tests.rs` 及更新后的 `merge_join_tests.rs` / `executor_required_rows_test.rs`：
 1. `ApplyCache`：LRU 淘汰、超容跳过、同键覆写内存不泄漏、4 线程并发读写压力测试。
 2. 4 种新 `Joiner`：match / miss / NULL / `TryToMatchOuters` / `NAAJType` 四象限 / `Clone` / `JoinerType`，以及通过 `MergeJoinExec` 的 `LeftOuterSemiJoin` / `AntiLeftOuterSemiJoin` 端到端与 `required_rows` 验证。
-3. `MaxOneRowExec`：0 行补 NULL、单行、同 chunk 2 行报错 1242、跨 chunk 1+1 行报错 1242、关闭后重开。
-4. `NestedLoopApplyExec`：6 种连接类型 × 小 chunk（1/2/16）断点续传、关联内侧 `SelectionExec`、`ApplyCache` 命中率与运行时统计（`concurrency:0`）、`aggExecutorTreeInputEmpty` 规则、`InnerExec` 在 `Open`/`Next` 出错时必被关闭、两层嵌套关联 Apply。
-5. `ParallelNestedLoopApplyExec`：4 并发开/关缓存与串行结果完全一致、重开、`Concurrency:4` 统计、提前 `Close` 不死锁、worker 报错传播、中途 `Drop` 中止任务并归还语句内存。
+3. `MaxOneRowExec`：0 行补 NULL、单行、同 chunk 2 行报错 1242、跨 chunk 1+1 行报错 1242、关闭后重开；另含 `govec` `basicexec` 域的 `max_one_row` 向量回放（`crates/executor/tests/govec_basicexec.rs`）。
+4. `NestedLoopApplyExec`：6 种连接类型 × 小 chunk（1/2/16）断点续传、关联内侧 `SelectionExec`、`ApplyCache` 命中率与运行时统计（`concurrency:0`）、`aggExecutorTreeInputEmpty` 规则、`InnerExec` 在 `Open`/`Next` 出错时必被关闭、两层嵌套关联 Apply、`OnMissMatch` 填满 `RequiredRows = 1` 边界不越界写 chunk。
+5. `ParallelNestedLoopApplyExec`：4 并发开/关缓存与串行结果完全一致、重开、`Concurrency:4` 统计、提前 `Close` 不死锁、worker 报错传播、中途 `Drop` 中止任务并归还语句内存、`OnMissMatch` 填满 `RequiredRows = 1` 边界正确执行下一外侧行内侧子查询（回归测试 `apply_on_miss_match_chunk_full_boundary_runs_next_outer_inner`，对应 `#930` / `R63`）。
 6. `BuildPBContext` 与 `rebuild_index_ranges`：验证不同 `EvalState` 下 `PhysicalSelection::to_pb` 编码出对应常量值，以及 `rebuild_index_ranges` 生成对应点查范围。
+
+## 5. 已知差异（与 Go TiDB v8.5.8 对照）
+
+本切片与 Go TiDB `v8.5.8`（`8b857efa2`）的全部有意差异与记账差异登记如下（机械映射 `N2` / `N4` / `M-CTX` / `M-DEFER` / `M-GO` / `M-PANIC` / `M-ROW` 以及未移植的 failpoint 注入点 `parallelApplyGetCachePanic` / `parallelApplySetCachePanic`、`parallelApplyOuterWorkerPanic` / `parallelApplyInnerWorkerPanic` 见上文 §2）：
+
+1. **`OnMissMatch` 填满输出 chunk 后的提前返回（`go-bug-fixed`，`#930`，`R63`，宪章第一条 2 与第九条 3）**：
+   - **Go `v8.5.8` 行为**：`ParallelNestedLoopApplyExec.fillInnerChunk`（`pkg/executor/parallel_apply.go:377-384`）在 `OnMissMatch` 填满 `req`（`req.IsFull() == true`）后仍调用 `fetchNextOuterRow(id, req)` 消费下一条外侧行 `R2` 存入 `e.outerRow[id]`，随即因 `req.IsFull()` 直接 `return nil`，未重置 `e.hasMatch[id]` 也未执行 `fetchAllInners`。下一次 `fillInnerChunk` 入口见 `innerIter` 已到 `End()` 且 `!hasMatch`，便直接对 `R2` 调 `OnMissMatch`（静默丢弃内侧匹配结果，输出错行）。已在 Go `v8.5.8` 实测复现（`tidb-server --store=unistore`，2048 行交替 32 行未匹配 / 32 行匹配，`tidb_init_chunk_size = tidb_max_chunk_size = 32`、`tidb_executor_concurrency = 2`：串行 Apply 返回 `1024/2048` 匹配，并行 Apply 3 次返回 `1016`、`1015`、`1013`）。串行 `NestedLoopApplyExec.Next`（`pkg/executor/join/hash_join_v1.go:1347-1353`）同样在 `OnMissMatch` 后缺少 `req.IsFull()` 检查，当下一条外侧行未被选中且 `Outer == true` 时会向已满 `req` 越界追加行（超过 `RequiredRows`）。
+   - **Rust 行为**：`NestedLoopApplyExec::next`（`crates/executor/src/join/apply_join.rs`）与 `ParallelNestedLoopApplyExec::fill_inner_chunk`（`crates/executor/src/join/parallel_apply.rs`）在 `on_miss_match` 之后立即清零 `outer_row` 并在 `req.is_full()` 时返回 `Ok(())`，与串行 Apply / MySQL 结果一致且不越界。已登记 `docs/testing/rulings.toml` `R63`（`approver = "pending-owner"`，Maya 按 Art. 9.3 确认）及边界单测 `apply_on_miss_match_chunk_full_boundary_runs_next_outer_inner`。
+
+2. **`ParallelNestedLoopApplyExec` 外侧 chunk 内存生命周期（`A1` 内存记账差异）**：
+   - **Go `v8.5.8` 行为**：`ParallelNestedLoopApplyExec.Open` / `outerWorker`（`pkg/executor/parallel_apply.go:101-103, 221`）将读出的每个外侧 chunk 追加到 `e.outerList`（挂在 `LabelForOuterList` 下）并一直保留到 `Close()`，原因是 Go 通过无引用计数的 `*chunk.Row` 指针跨 channel 传给 `innerWorker`。这使大外侧表扫描的 `Mem_max` 和 `tidb_mem_quota_query`（8175）随外侧总行数线性增长。
+   - **Rust 行为**：`TrackedOuterChunk`（`crates/executor/src/join/parallel_apply.rs`）通过 `Arc` 持有在途外侧 chunk 并在最后一个引用释放时立即在 `LabelForOuterList` 退账 `consume(-mem_bytes)`。在 `A1`（真实分配记账，见 `docs/compatibility.md` 内存记账条目）下，本实现保留 `LabelForOuterList` 记账树与 `8175` 检查点语义，但将外侧扫描峰值内存从 `O(N_outer)` 降为 `O(concurrency)`；相同 `tidb_mem_quota_query` 阈值下更晚触发 8175，`EXPLAIN ANALYZE` 报告的 `Mem_max` 更低。
+
+3. **串行 `NestedLoopApplyExec` 缓存 `InnerList` 的内存 tracker 挂载（`A1` 内存记账差异）**：
+   - **Go `v8.5.8` 行为**：`NestedLoopApplyExec.fetchAllInners`（`pkg/executor/join/hash_join_v1.go:1314-1316`）在 `CanUseCache == true` 时调用 `chunk.NewListWithMemTracker(..., e.InnerList.GetMemTracker())`，使每个进入 `ApplyCache` 的 `List` 同时挂在 `LabelForInnerList` 与 `LabelForApplyCache` 两处重复记账；而 Go 自己的并行实现 `ParallelNestedLoopApplyExec.fetchAllInners`（`pkg/executor/parallel_apply.go:313-315`）使用不挂载父 tracker 的 `chunk.NewList(...)`，仅由 `ApplyCache.Set` 在 `LabelForApplyCache` 下记账一次。
+   - **Rust 行为**：`NestedLoopApplyExec::fetch_all_inners`（`crates/executor/src/join/apply_join.rs`）在 `can_use_cache == true` 时使用不挂载父 tracker 的 `new_list(...)`（与 Go `parallel_apply.go:315` 一致），使每条缓存项仅在 `LabelForApplyCache` 下记账一次，避免 `A1` 下的重复记账与过期引用残留。

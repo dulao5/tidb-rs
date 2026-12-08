@@ -71,6 +71,22 @@ impl ApplyCache {
         cache.get(key).map(Arc::clone)
     }
 
+    // go: ApplyCache.put L2 (caller holds cache mutex so eviction + put are atomic [M-LOCK])
+    fn put_locked(
+        cache: &mut SimpleLRUCache<ApplyCacheKey, Arc<List>>,
+        key: ApplyCacheKey,
+        value: Arc<List>,
+    ) {
+        cache.put(key, value);
+    }
+
+    // go: ApplyCache.removeOldest L2 (caller holds cache mutex so eviction + put are atomic [M-LOCK])
+    fn remove_oldest_locked(
+        cache: &mut SimpleLRUCache<ApplyCacheKey, Arc<List>>,
+    ) -> Option<(ApplyCacheKey, Arc<List>)> {
+        cache.remove_oldest()
+    }
+
     /// Get gets a cache item according to cache key. It's thread-safe.
     // go: ApplyCache.Get L1
     pub fn get(&self, key: &[u8]) -> Result<Option<Arc<List>>, Error> {
@@ -99,7 +115,7 @@ impl ApplyCache {
             let _ = self.mem_tracker.consume(-old_mem);
         }
         while mem + self.mem_tracker.bytes_consumed() > self.mem_capacity {
-            let Some((evicted_key, evicted_value)) = cache.remove_oldest() else {
+            let Some((evicted_key, evicted_value)) = Self::remove_oldest_locked(&mut cache) else {
                 return Ok(false);
             };
             let _ = self
@@ -107,7 +123,7 @@ impl ApplyCache {
                 .consume(-apply_cache_kv_mem(&evicted_key.0, &evicted_value));
         }
         self.mem_tracker.consume(mem)?;
-        cache.put(k, value);
+        Self::put_locked(&mut cache, k, value);
         Ok(true)
     }
 

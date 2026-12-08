@@ -146,10 +146,7 @@ impl NestedLoopApplyExec {
         };
         if let Err(err) = open_res {
             let inner_exec = self.base.meta.children(1);
-            if let Err(close_err) = exec::close(inner_exec.as_mut()).await {
-                let msg = close_err.to_string();
-                tidb_base::log_error!("close inner executor failed", "error" => msg.as_str());
-            }
+            tidb_base::terror::log(exec::close(inner_exec.as_mut()).await.err().as_ref());
             return Err(err);
         }
 
@@ -168,10 +165,7 @@ impl NestedLoopApplyExec {
             };
             if let Err(err) = list.reset() {
                 let inner_exec = self.base.meta.children(1);
-                if let Err(close_err) = exec::close(inner_exec.as_mut()).await {
-                    let msg = close_err.to_string();
-                    tidb_base::log_error!("close inner executor failed", "error" => msg.as_str());
-                }
+                tidb_base::terror::log(exec::close(inner_exec.as_mut()).await.err().as_ref());
                 return Err(err);
             }
             list
@@ -207,10 +201,7 @@ impl NestedLoopApplyExec {
             let inner_exec = self.base.meta.children(1);
             exec::close(inner_exec.as_mut()).await
         };
-        if let Err(close_err) = close_res {
-            let msg = close_err.to_string();
-            tidb_base::log_error!("close inner executor failed", "error" => msg.as_str());
-        }
+        tidb_base::terror::log(close_res.err().as_ref());
         fetch_res?;
 
         let arc_list = Arc::new(target_list);

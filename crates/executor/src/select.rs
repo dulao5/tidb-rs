@@ -763,6 +763,7 @@ pub fn reset_context_of_stmt(
         armed: bool,
     }
     impl Drop for ResetTrackerGuard {
+        // glue: N3 §3.5 RAII guard detaching trackers on early return from ResetContextOfStmt
         fn drop(&mut self) {
             if self.armed {
                 if let Some(t) = &self.mem {

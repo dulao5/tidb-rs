@@ -34,7 +34,7 @@ use crate::glue::{Plan, SessionContext};
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
 };
-use crate::select::LimitExec;
+use crate::select::{LimitExec, new_max_one_row_exec};
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "amd64"
@@ -340,6 +340,121 @@ async fn table_dual(a: &[Value]) -> Result<Value, Error> {
     Ok(Value::Array(out))
 }
 
+/// Fixed-batch child executor for `max_one_row` govec vectors (mirrors `beBatchSource`).
+struct BatchSource {
+    base: BaseExecutorV2,
+    batches: Vec<Vec<Vec<Option<i64>>>>,
+    idx: usize,
+}
+
+#[async_trait]
+impl Executor for BatchSource {
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base
+    }
+    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.idx = 0;
+        Ok(())
+    }
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        if self.idx >= self.batches.len() {
+            return Ok(());
+        }
+        let batch = &self.batches[self.idx];
+        self.idx += 1;
+        for row in batch {
+            for c in 0..req.num_cols() {
+                match row.get(c).copied().flatten() {
+                    Some(v) => req.append_int64(c, v),
+                    None => req.append_null(c),
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn close(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+async fn max_one_row(cfg: &Value) -> Result<Value, Error> {
+    let ncols = cfg["ncols"].as_u64().unwrap() as usize;
+    let max = cfg["max"].as_i64().unwrap();
+    let nexts = cfg["nexts"].as_u64().unwrap() as usize;
+    let reopens = cfg["reopens"].as_i64().unwrap_or(1).max(1) as usize;
+    let batches: Vec<Vec<Vec<Option<i64>>>> = cfg["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            b.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_array().unwrap().iter().map(Value::as_i64).collect())
+                .collect()
+        })
+        .collect();
+
+    let sctx = ctx_with_max(max);
+    let sch = schema(ncols);
+    let child_base = new_base_executor_v2(
+        sctx.get_session_vars(),
+        &sctx.sql_killer(),
+        Some(sch.clone()),
+        1,
+        Vec::new(),
+    );
+    let child = Box::new(BatchSource {
+        base: child_base,
+        batches,
+        idx: 0,
+    });
+    let mut base = new_base_executor_v2(
+        sctx.get_session_vars(),
+        &sctx.sql_killer(),
+        Some(sch),
+        0,
+        vec![child],
+    );
+    base.alloc.set_init_cap(1);
+    let mut e = new_max_one_row_exec(base);
+
+    let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+    let mut cycles = Vec::with_capacity(reopens);
+    for _ in 0..reopens {
+        e.open(&ctx).await?;
+        let mut chk = exec::new_first_chunk(&e);
+        let mut run_nexts = Vec::with_capacity(nexts);
+        for _ in 0..nexts {
+            if let Err(err) = e.next(&ctx, &mut chk).await {
+                let _ = e.close().await;
+                return Err(err);
+            }
+            let mut rows = Vec::with_capacity(chk.num_rows());
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                let mut vals = Vec::with_capacity(chk.num_cols());
+                for c in 0..chk.num_cols() {
+                    if r.is_null(c) {
+                        vals.push(Value::Null);
+                    } else {
+                        vals.push(json!(r.get_int64(c)));
+                    }
+                }
+                rows.push(Value::Array(vals));
+            }
+            run_nexts.push(Value::Array(rows));
+        }
+        e.close().await?;
+        cycles.push(Value::Array(run_nexts));
+    }
+    Ok(Value::Array(cycles))
+}
+
 #[tokio::test]
 async fn govec_basicexec() {
     let path = format!(
@@ -362,6 +477,7 @@ async fn govec_basicexec() {
             "selection" => selection(&a[0]).await,
             "adjust_required_rows" => Ok(adjust_required_rows(a)),
             "table_dual" => table_dual(a).await,
+            "max_one_row" => max_one_row(&a[0]).await,
             op => panic!("unknown op {op}"),
         };
         match (&rec["err"], got) {
