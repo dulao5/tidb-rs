@@ -6483,6 +6483,134 @@ fn summary_stmt_wires_kv_pd_backoff_and_write_sql_resp_timings() {
     );
 }
 
+/// `ExecStmt::summary_stmt` wires `SessionVars.sql_cpu_usages.get_cpu_usages()` into
+/// `information_schema.statements_summary` so `AVG_TIKV_CPU_TIME` returns Go's
+/// `avgInt(sumTikvCPU, execCount)` (including for read-only statements with `commit_count == 0`)
+/// while `AVG_TIDB_CPU_TIME` remains blocked (`D14.2`, Top SQL).
+#[test]
+fn summary_stmt_wires_tikv_cpu_time_and_blocks_tidb_cpu_time() {
+    use std::time::Duration as StdDuration;
+    use tidb_base::blocked::blocked_by;
+    use tidb_base::mysql;
+    use tidb_parser::auth::UserIdentity;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "StmtSummaryTikvCpuTest".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // Compile one plan to satisfy ExecStmt::summary_stmt's encoded-plan extraction.
+    let mut rs = block_on(s.execute_stmt(parse("SELECT 7"), "SELECT 7"))
+        .unwrap()
+        .expect("a record set");
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    let compiled_plan = s.vars().stmt_ctx().get_plan();
+
+    // Two read-only ExecStmt summaries (`commit_count == 0`, `exec_count == 2`) with distinct
+    // TiKV CPU times merged into SessionVars.sql_cpu_usages.
+    for tikv_ns in [1_500_u64, 4_500] {
+        let mut sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        sc.set_stmt_type("Select".to_owned());
+        sc.set_plan(compiled_plan.clone());
+        sc.init_sql_digest(
+            "select `a` from `t` where `a` = ?".to_owned(),
+            tidb_parser::new_digest(vec![0xCD; 32]),
+        );
+        s.vars_mut().set_stmt_ctx(Arc::new(sc));
+        s.vars().sql_cpu_usages.reset_cpu_times();
+        s.vars()
+            .sql_cpu_usages
+            .merge_tikv_cpu_time(StdDuration::from_nanos(tikv_ns));
+        let mut stmt = ExecStmt::new("SELECT a FROM t WHERE a = 1".to_owned(), None, None);
+        stmt.summary_stmt(&mut s.core, true);
+    }
+
+    let sql = "SELECT DIGEST_TEXT, EXEC_COUNT, AVG_TIKV_CPU_TIME \
+               FROM information_schema.statements_summary \
+               WHERE SCHEMA_NAME = 'stmtsummarytikvcputest'";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("a record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let t = &f.column_type;
+            (
+                f.column_name.o.clone(),
+                t.get_type(),
+                t.get_flen(),
+                t.get_flag() & (mysql::NotNullFlag | mysql::UnsignedFlag),
+                t.get_charset().to_owned(),
+            )
+        })
+        .collect();
+    let not_null = mysql::NotNullFlag;
+    let unsigned = mysql::NotNullFlag | mysql::UnsignedFlag;
+    assert_eq!(
+        fields,
+        vec![
+            (
+                "DIGEST_TEXT".to_owned(),
+                mysql::TypeBlob,
+                -1,
+                not_null,
+                "utf8mb4".to_owned()
+            ),
+            (
+                "EXEC_COUNT".to_owned(),
+                mysql::TypeLonglong,
+                20,
+                unsigned,
+                "binary".to_owned()
+            ),
+            (
+                "AVG_TIKV_CPU_TIME".to_owned(),
+                mysql::TypeLonglong,
+                22,
+                unsigned,
+                "binary".to_owned()
+            ),
+        ]
+    );
+    let mut rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["select ?".to_owned(), "1".to_owned(), "0".to_owned(),],
+            vec![
+                "select `a` from `t` where `a` = ?".to_owned(),
+                "2".to_owned(),
+                "3000".to_owned(),
+            ],
+        ]
+    );
+
+    // AVG_TIDB_CPU_TIME still stops at the D14.2 Top SQL boundary.
+    let err = block_on(s.execute_stmt(
+        parse("SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary"),
+        "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary",
+    ))
+    .err()
+    .expect("AVG_TIDB_CPU_TIME must remain blocked");
+    assert_eq!(blocked_by(&err), Some("D14.2"));
+}
+
 /// The summary row of a `COMMIT` samples the previous statement of the session
 /// (`PREV_SAMPLE_TEXT`: `SummaryStmt` reads `SessionVars.PrevStmt`, which `updatePrevStmt`
 /// set when the previous statement finished, formatted by `FormatSQL`) and is keyed by its

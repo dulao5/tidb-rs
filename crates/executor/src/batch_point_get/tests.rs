@@ -38,6 +38,8 @@ use crate::internal::exec::executor as exec;
 struct MemSnapshot {
     data: HashMap<Vec<u8>, Vec<u8>>,
     batch_gets: Mutex<Vec<Vec<Vec<u8>>>>,
+    runtime_stats: Mutex<Option<Arc<SnapshotRuntimeStats>>>,
+    process_time_ns: std::sync::atomic::AtomicI64,
 }
 
 impl Getter for MemSnapshot {
@@ -85,6 +87,17 @@ impl BatchGetter for MemSnapshot {
         self.batch_gets
             .lock()
             .push(keys.iter().map(|k| k.0.clone()).collect());
+        let proc_ns = self
+            .process_time_ns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if proc_ns > 0
+            && let Some(stats) = self.runtime_stats.lock().as_ref()
+        {
+            stats.record_time_detail(tidb_execdetails::clientgo::TimeDetail {
+                process_time: proc_ns,
+                ..Default::default()
+            });
+        }
         let found = keys
             .iter()
             .filter_map(|k| {
@@ -103,7 +116,15 @@ impl BatchGetter for MemSnapshot {
     }
 }
 impl Snapshot for MemSnapshot {
-    fn set_option(&self, _: isize, _: OptionValue) {}
+    fn set_option(&self, opt: isize, val: OptionValue) {
+        if opt == tidb_kv::option::CollectRuntimeStats {
+            if let Some(stats) = val.downcast_ref::<Option<Arc<SnapshotRuntimeStats>>>() {
+                *self.runtime_stats.lock() = stats.clone();
+            } else if let Some(stats) = val.downcast_ref::<Arc<SnapshotRuntimeStats>>() {
+                *self.runtime_stats.lock() = Some(Arc::clone(stats));
+            }
+        }
+    }
 }
 
 /// t(id BIGINT PRIMARY KEY (the int handle), c VARCHAR(10), u INT UNIQUE KEY).
@@ -397,5 +418,49 @@ fn in_select_lock_stmt_is_reset_only_by_the_build_that_set_it() {
     assert!(
         b.in_select_lock_stmt,
         "not reset by a build that did not set it"
+    );
+}
+
+#[tokio::test]
+async fn close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tidb_execdetails::execdetails::RuntimeStatsColl;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+
+    let tbl = table();
+    let mut snap_val = MemSnapshot::default();
+    put_row(&mut snap_val, 1, "a");
+    put_row(&mut snap_val, 2, "b");
+    snap_val.process_time_ns.store(3_200_000, Ordering::Relaxed);
+    let snap = Arc::new(snap_val);
+
+    // 1. Without RuntimeStatsColl (e.runtime_stats() == None): CollectRuntimeStats is not set
+    //    and SQLCPUUsages stays 0 (matches Go batch_point_get.go:181-191).
+    let mut s_off = MockSession::new(u64::MAX);
+    s_off.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
+    let mut e_off = build(&mut s_off, plan(&tbl, &[1, 2])).await.unwrap();
+    assert_eq!(rows(e_off.as_mut(), &s_off).await.unwrap().len(), 2);
+    assert_eq!(
+        s_off.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::ZERO
+    );
+    assert!(snap.runtime_stats.lock().is_none());
+
+    // 2. With RuntimeStatsColl enabled: Close registers stats, merges ProcessTime into
+    //    SQLCPUUsages, and clears CollectRuntimeStats on the snapshot.
+    let mut s = MockSession::new(u64::MAX);
+    let mut sc = new_stmt_ctx();
+    sc.runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+    s.vars.set_stmt_ctx(Arc::new(sc));
+    s.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
+
+    let mut e = build(&mut s, plan(&tbl, &[1, 2])).await.unwrap();
+    assert!(snap.runtime_stats.lock().is_some());
+    assert_eq!(rows(e.as_mut(), &s).await.unwrap().len(), 2);
+    assert!(snap.runtime_stats.lock().is_none());
+    assert_eq!(
+        s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::from_nanos(3_200_000)
     );
 }

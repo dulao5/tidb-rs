@@ -812,8 +812,13 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
     const PD_WAIT_NS: i64 = 15_000_000;
     const BACKOFF_NS: i64 = 5_000_000;
     const PARSE_NS: i64 = 12_345_000;
+    const TIKV_CPU_NS: i64 = 3_500_000;
 
-    struct TimingSnap;
+    #[derive(Default)]
+    struct TimingSnap {
+        runtime_stats:
+            parking_lot::Mutex<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>,
+    }
 
     impl Getter for TimingSnap {
         fn get<'a>(
@@ -825,6 +830,12 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
             if let Some(d) = ctx.exec_details() {
                 d.add(ExecDetails {
                     wait_kv_resp_duration: KV_WAIT_NS,
+                    ..Default::default()
+                });
+            }
+            if let Some(stats) = self.runtime_stats.lock().as_ref() {
+                stats.record_time_detail(tidb_execdetails::clientgo::TimeDetail {
+                    process_time: TIKV_CPU_NS,
                     ..Default::default()
                 });
             }
@@ -847,6 +858,12 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
             if let Some(d) = ctx.exec_details() {
                 d.add(ExecDetails {
                     wait_kv_resp_duration: KV_WAIT_NS,
+                    ..Default::default()
+                });
+            }
+            if let Some(stats) = self.runtime_stats.lock().as_ref() {
+                stats.record_time_detail(tidb_execdetails::clientgo::TimeDetail {
+                    process_time: TIKV_CPU_NS,
                     ..Default::default()
                 });
             }
@@ -882,12 +899,25 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
     }
 
     impl Snapshot for TimingSnap {
-        fn set_option(&self, _: isize, _: OptionValue) {}
+        fn set_option(&self, opt: isize, val: OptionValue) {
+            if opt == tidb_kv::option::CollectRuntimeStats {
+                if let Some(stats) = val
+                    .downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
+                {
+                    *self.runtime_stats.lock() = stats.clone();
+                } else if let Some(stats) =
+                    val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
+                {
+                    *self.runtime_stats.lock() = Some(Arc::clone(stats));
+                }
+            }
+        }
     }
 
     struct TimingTxn {
         ts: u64,
         valid: bool,
+        snap: Arc<TimingSnap>,
     }
 
     impl Getter for TimingTxn {
@@ -897,7 +927,7 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
             k: &'a Key,
             opts: &'a [GetOption],
         ) -> KvFuture<'a, ValueEntry> {
-            TimingSnap.get(ctx, k, opts)
+            self.snap.get(ctx, k, opts)
         }
     }
 
@@ -908,7 +938,7 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
             keys: &'a [Key],
             opts: &'a [BatchGetOption],
         ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
-            TimingSnap.batch_get(ctx, keys, opts)
+            self.snap.batch_get(ctx, keys, opts)
         }
     }
 
@@ -954,9 +984,11 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
             self.ts
         }
         fn get_snapshot(&self) -> Arc<dyn Snapshot> {
-            Arc::new(TimingSnap)
+            Arc::clone(&self.snap) as Arc<dyn Snapshot>
         }
-        fn set_option(&mut self, _: isize, _: OptionValue) {}
+        fn set_option(&mut self, opt: isize, val: OptionValue) {
+            self.snap.set_option(opt, val);
+        }
         fn get_option(&self, _: isize) -> Option<&(dyn Any + Send + Sync)> {
             None
         }
@@ -998,12 +1030,16 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
                     ts = *v;
                 }
             }
-            Box::pin(
-                async move { Ok(Box::new(TimingTxn { ts, valid: true }) as Box<dyn Transaction>) },
-            )
+            Box::pin(async move {
+                Ok(Box::new(TimingTxn {
+                    ts,
+                    valid: true,
+                    snap: Arc::new(TimingSnap::default()),
+                }) as Box<dyn Transaction>)
+            })
         }
         fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
-            Arc::new(TimingSnap)
+            Arc::new(TimingSnap::default())
         }
         fn get_client(&self) -> Arc<dyn Client> {
             Arc::new(MockTestClient)
@@ -1116,16 +1152,41 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
          # Backoff_total: 0.005\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 2\n\
-         # Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc,Tikv_cpu_time,use\n\
+         # Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc,use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
          # Plan: tidb_decode_plan('<encoded plan>')\n\
          # Plan_digest: 66bde693fd7f290a9aa4b38d8f0e404b38a39c608fa9dc8bf3dcc65fb1bce6d5\n\
          # Resource_group: default\n\
+         # Tikv_cpu_time: 0.0035\n\
          # Storage_from_kv: true\n\
          # Storage_from_mpp: false\n\
          SELECT /* timing marker */ a FROM test.t WHERE a IN (1, 2);\n"
+    );
+
+    // 1b. Single-key PointGet also collects Tikv_cpu_time from SnapshotRuntimeStats::TimeDetail.
+    let pg_text = with_slow_log_threshold_zero(|| {
+        s.vars().sql_cpu_usages.reset_cpu_times();
+        assert_eq!(
+            run(
+                &mut s,
+                "SELECT /* pg cpu marker */ a FROM test.t WHERE a = 1"
+            ),
+            1
+        );
+    });
+    let pg_records = slow_log_records_with(&pg_text, "pg cpu marker");
+    assert_eq!(pg_records.len(), 1, "{pg_text}");
+    assert!(
+        pg_records[0].contains("# Tikv_cpu_time: 0.0035\n"),
+        "{}",
+        pg_records[0]
+    );
+    assert!(
+        !pg_records[0].contains("Tikv_cpu_time,"),
+        "{}",
+        pg_records[0]
     );
 
     // 2. Slow-log rules on Parse_time, KV_total, PD_total are accepted and evaluate collected values.

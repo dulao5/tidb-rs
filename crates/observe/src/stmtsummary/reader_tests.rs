@@ -381,6 +381,90 @@ fn commit_avg_timing_columns_average_over_commit_count() {
     );
 }
 
+/// `AVG_TIKV_CPU_TIME` averages `sum_tikv_cpu` over `exec_count` (NOT `commit_count`),
+/// including read-only statements (`commit_count == 0`) and evicted ("other") rows via
+/// `evicted::add_info`, while `AVG_TIDB_CPU_TIME` remains blocked (`D14.2`, Top SQL).
+#[test]
+fn avg_tikv_cpu_time_averages_over_exec_count() {
+    use std::time::Duration as StdDuration;
+    use tidb_base::blocked::blocked_by;
+    use tidb_execdetails::ppcpuusage::CPUUsages;
+
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let cols = &[DigestStr, ExecCountStr, AvgTikvCPUTimeStr];
+
+    let m = new_map();
+    let sc = stmt_ctx();
+    let li = lazy("q");
+
+    // 1. Read-only digest (`commit_count == 0`, `exec_count == 2`) with distinct TiKV CPU times.
+    for tikv_ns in [1_500_u64, 4_500] {
+        let mut ro = exec_info(&sc, &li);
+        ro.digest = "d_point_get".to_string();
+        ro.cpu_usages = CPUUsages {
+            tidb_cpu_time: StdDuration::from_nanos(999),
+            tikv_cpu_time: StdDuration::from_nanos(tikv_ns),
+        };
+        m.add_statement_at(&ro, 1_600_000_100);
+    }
+
+    // 2. Zero TiKV CPU digest.
+    let mut zero = exec_info(&sc, &li);
+    zero.digest = "d_zero".to_string();
+    m.add_statement_at(&zero, 1_600_000_100);
+
+    let reader =
+        new_stmt_summary_reader_of(m, None, false, cols, String::new(), gotime::utc()).unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    for row in &rows {
+        assert_eq!(row[1].kind(), tidb_types::datum::KindInt64);
+        assert_eq!(row[2].kind(), tidb_types::datum::KindInt64);
+    }
+    let mut actual: Vec<Vec<String>> = rows.iter().map(|r| texts(r)).collect();
+    actual.sort();
+    assert_eq!(
+        actual,
+        vec![vec!["d_point_get", "2", "3000"], vec!["d_zero", "1", "0"],]
+    );
+
+    // 3. Evicted ("other") row sums sum_tikv_cpu and exec_count across evicted digests.
+    let m_evict = new_map();
+    m_evict.set_max_stmt_count(1).unwrap();
+    for (digest, tikv_ns) in [("d1", 1_000_u64), ("d2", 5_000), ("d3", 700)] {
+        let mut c = exec_info(&sc, &li);
+        c.digest = digest.to_string();
+        c.cpu_usages.tikv_cpu_time = StdDuration::from_nanos(tikv_ns);
+        m_evict.add_statement_at(&c, 1_600_000_100);
+    }
+    let evict_reader =
+        new_stmt_summary_reader_of(m_evict, None, false, cols, String::new(), gotime::utc())
+            .unwrap();
+    let evict_rows: Vec<Vec<String>> = evict_reader
+        .get_stmt_summary_current_rows()
+        .unwrap()
+        .iter()
+        .map(|r| texts(r))
+        .collect();
+    assert_eq!(
+        evict_rows,
+        vec![vec!["d3", "1", "700"], vec!["<nil>", "2", "3000"]]
+    );
+
+    // 4. AVG_TIDB_CPU_TIME stays blocked (D14.2, Top SQL).
+    let err = new_stmt_summary_reader_of(
+        new_map(),
+        None,
+        false,
+        &[AvgTidbCPUTimeStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .err()
+    .expect("AVG_TIDB_CPU_TIME must remain blocked");
+    assert_eq!(blocked_by(&err), Some("D14.2"));
+}
+
 #[test]
 #[should_panic(expected = "should register new column NO_SUCH_COLUMN")]
 fn unknown_column_panics() {

@@ -29,7 +29,10 @@ use tikv_client::proto::metapb;
 
 use super::batch_getter::{BatchBufferGetter, new_buffer_batch_getter};
 use super::error::extract_key_err;
-use super::snapshot::{TikvSnapshot, assert_type, get_tikv_isolation_level, get_tikv_priority};
+use super::snapshot::{
+    TikvSnapshot, assert_type, extract_snapshot_runtime_stats, get_tikv_isolation_level,
+    get_tikv_priority,
+};
 use super::union_iter::init_parts;
 use crate::driver::tikv::KVTxn;
 
@@ -300,8 +303,7 @@ impl Transaction for TikvTxn {
             }
             o::TaskID => snap.set_task_id(assert_type::<u64>(&val, "TaskID")),
             o::CollectRuntimeStats => {
-                let stats = assert_type::<Option<()>>(&val, "CollectRuntimeStats");
-                snap.set_runtime_stats(stats.is_some());
+                snap.set_runtime_stats(extract_snapshot_runtime_stats(&val));
             }
             o::SampleStep => snap.set_sample_step(assert_type::<u32>(&val, "SampleStep")),
             o::GuaranteeLinearizability => {

@@ -220,6 +220,28 @@ pub(crate) fn assert_type<T: Clone + 'static>(val: &OptionValue, opt: &str) -> T
     }
 }
 
+/// Extracts `kvopt::CollectRuntimeStats` (`Arc<SnapshotRuntimeStats>` or
+/// `Option<Arc<SnapshotRuntimeStats>>`), panicking with the same message shape as [`assert_type`].
+// glue: Go type assertion on SetOption(CollectRuntimeStats)'s `any`
+pub(crate) fn extract_snapshot_runtime_stats(
+    val: &OptionValue,
+) -> Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>> {
+    if let Some(stats) = val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
+    {
+        Some(Arc::clone(stats))
+    } else if let Some(stats) =
+        val.downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
+    {
+        stats.clone()
+    } else {
+        panic!(
+            "interface conversion: interface {{}} is not {} or {} (option CollectRuntimeStats)",
+            std::any::type_name::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>(),
+            std::any::type_name::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>(),
+        );
+    }
+}
+
 // glue: shared Snapshot::set_option dispatcher for TikvSnapshot and RawTikvSnapshot
 fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionValue) {
     use tidb_kv::option as o;
@@ -248,8 +270,7 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             kv_snapshot.set_task_id(assert_type::<u64>(val, "TaskID"));
         }
         o::CollectRuntimeStats => {
-            let stats = assert_type::<Option<()>>(val, "CollectRuntimeStats");
-            kv_snapshot.set_runtime_stats(stats.is_some());
+            kv_snapshot.set_runtime_stats(extract_snapshot_runtime_stats(val));
         }
         o::IsStalenessReadOnly => {
             kv_snapshot.set_is_staleness_read_only(assert_type::<bool>(val, "IsStalenessReadOnly"));
@@ -322,8 +343,8 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
 
 impl Snapshot for TikvSnapshot {
     /// The option values are the Rust types of Go's: `kv.IsoLevel`, `isize` for Go's `int`,
-    /// `bool`, `u64`, `kv.ReplicaReadType`, `u32`, `Option<()>` for the runtime stats (client-
-    /// rust has no `SnapshotRuntimeStats`; `None` is Go's nil), `Vec<metapb::StoreLabel>`,
+    /// `bool`, `u64`, `kv.ReplicaReadType`, `u32`, `Arc<SnapshotRuntimeStats>` /
+    /// `Option<Arc<SnapshotRuntimeStats>>` (`None` is Go's nil), `Vec<metapb::StoreLabel>`,
     /// `Vec<u8>`, `Arc<ResourceGroupTagBuilder>` / `Option<Arc<ResourceGroupTagBuilder>>`,
     /// `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The RPC interceptor has no Rust
     /// type yet, and snapshot `ReplicaReadAdjuster` wiring awaits `D10.5` PointGet/BatchGet

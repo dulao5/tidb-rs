@@ -207,12 +207,11 @@ impl ExecutorBuilder {
             }
         }
         if e.runtime_stats().is_some() {
-            // `SnapshotRuntimeStats` (client-go): client-rust collects none, the stand-in
-            // stays empty (glue::SnapshotRuntimeStats).
+            let snap_stats = Arc::new(SnapshotRuntimeStats::new());
             e.stats = Some(RuntimeStatsWithSnapshot {
-                snapshot_runtime_stats: Some(SnapshotRuntimeStats::default()),
+                snapshot_runtime_stats: Some(Arc::clone(&snap_stats)),
             });
-            snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(Some(())));
+            snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(Some(snap_stats)));
         }
         e.snapshot = Some(snapshot);
 
@@ -697,20 +696,33 @@ impl Executor for BatchPointGetExec {
     // go: BatchPointGetExec.Close L2 (the registered stats are a copy: Go registers its pointer)
     async fn close(&mut self) -> Result<(), Error> {
         if let Some(stats) = &self.stats
-            && let Some(sc) = self.base.ctx()
-            && let Some(coll) = &sc.runtime_stats_coll
             && self.runtime_stats().is_some()
         {
-            // deferred in Go (after the index usage report): the order is not observable.
-            coll.register_stats(self.base.base.meta.id() as i64, Box::new(stats.clone()));
-            // timeDetail := e.stats.SnapshotRuntimeStats.GetTimeDetail(): client-rust gives
-            // none, so no TiKV CPU time is merged into SQLCPUUsages.
+            if let Some(sc) = self.base.ctx()
+                && let Some(coll) = &sc.runtime_stats_coll
+            {
+                // deferred in Go (after the index usage report): the order is not observable.
+                coll.register_stats(self.base.base.meta.id() as i64, Box::new(stats.clone()));
+            }
+            if let Some(snap_stats) = &stats.snapshot_runtime_stats {
+                let td = snap_stats.get_time_detail();
+                if td.process_time > 0 {
+                    self.sess
+                        .sql_cpu_usages
+                        .merge_tikv_cpu_time(std::time::Duration::from_nanos(
+                            td.process_time as u64,
+                        ));
+                }
+            }
         }
 
         if self.runtime_stats().is_some()
             && let Some(snapshot) = &self.snapshot
         {
-            snapshot.set_option(kvopt::CollectRuntimeStats, Box::new(None::<()>));
+            snapshot.set_option(
+                kvopt::CollectRuntimeStats,
+                Box::new(None::<Arc<SnapshotRuntimeStats>>),
+            );
         }
         if let Some(reporter) = &self.index_usage_reporter
             && let Some(stats) = &self.stats

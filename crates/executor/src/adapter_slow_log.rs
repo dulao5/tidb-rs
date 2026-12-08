@@ -29,8 +29,8 @@ use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
     SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogQuerySQLStr,
-    SlowLogRRU, SlowLogTikvCPUUsageDuration, SlowLogUseDBLine, SlowLogWaitRUDuration,
-    SlowQueryLogItems, collect_warnings_for_slow_log, match_equal, slow_log_rule_field_matcher,
+    SlowLogRRU, SlowLogUseDBLine, SlowLogWaitRUDuration, SlowQueryLogItems,
+    collect_warnings_for_slow_log, match_equal, slow_log_rule_field_matcher,
     slow_log_rule_field_setter,
 };
 use tidb_sessionctx::variable::slow_log_rules::{
@@ -407,19 +407,6 @@ pub fn set_slow_log_items(
         // glue: blocked-by:N10 (the request units and the resource group wait of util.RUDetailsCtxKey: resource control does not count them on the new stack)
         items.blocked_fields.insert(SlowLogRRU);
         items.blocked_fields.insert(SlowLogWaitRUDuration);
-    }
-    // SQLCPUUsages: the coprocessor reads merge TiKV's process time (select_result), the point
-    // get executors do not (client-rust gives their snapshot no time detail), so a TiKV read
-    // without CPU time may be a read whose time Go would have written.
-    if stmt_ctx.is_tikv.load(Ordering::SeqCst)
-        && sess_vars
-            .sql_cpu_usages
-            .get_cpu_usages()
-            .tikv_cpu_time
-            .is_zero()
-    {
-        // glue: blocked-by:D14.2 (D07.2 storage client gap: the TiKV time detail of a point get / batch point get snapshot is not given by client-rust)
-        items.blocked_fields.insert(SlowLogTikvCPUUsageDuration);
     }
 
     let mut binary_plan = String::new();

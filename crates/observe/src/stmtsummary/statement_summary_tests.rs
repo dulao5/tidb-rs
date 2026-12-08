@@ -107,6 +107,7 @@ pub(crate) fn exec_info<'a>(
             backoff_duration: 60,
             ..TiKVExecDetails::default()
         },
+        cpu_usages: CPUUsages::default(),
         prepared: false,
         resource_group_name: "rg".to_string(),
         plan_cache_unqualified: String::new(),

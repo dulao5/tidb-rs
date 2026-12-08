@@ -406,7 +406,8 @@ fn add_info(add_to: &StmtSummaryByDigestElement, add_with: &ElementInner) {
     add_to.sum_pd_total += add_with.sum_pd_total;
     add_to.sum_backoff_total += add_with.sum_backoff_total;
     add_to.sum_write_sql_resp_total += add_with.sum_write_sql_resp_total;
-    // sumTidbCPU, sumTikvCPU and StmtRUSummary.Merge: not collected.
+    add_to.sum_tikv_cpu += add_with.sum_tikv_cpu;
+    // sumTidbCPU (Top SQL) and StmtRUSummary.Merge: not collected.
     add_to.sum_errors += add_with.sum_errors;
 
     // resourceGroupName might not be inited because when it is a evicted item.

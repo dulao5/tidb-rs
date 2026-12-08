@@ -913,9 +913,8 @@ async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
         exec_recs[0]
     );
     assert!(
-        exec_recs[0].contains(
-            "# Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc,Tikv_cpu_time\n"
-        ),
+        exec_recs[0]
+            .contains("# Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc\n"),
         "{}",
         exec_recs[0]
     );
