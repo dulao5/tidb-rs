@@ -2253,6 +2253,151 @@ impl PhysicalPlan for PhysicalHashJoin {
     }
 }
 
+/// PhysicalApply gets one row from outer executor and gets one row from inner executor
+/// according to outer row.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalApply {
+    /// Embedded `PhysicalHashJoin`.
+    pub hash_join: PhysicalHashJoin,
+
+    /// Whether the apply cache may be enabled for this Apply operator.
+    pub can_use_cache: bool,
+    /// Parallel apply worker concurrency (0 means single-threaded NestedLoopApply).
+    pub concurrency: usize,
+    /// Correlated outer columns read from child 0 and bound into child 1's `EvalState`.
+    pub outer_schema: Vec<Arc<CorrelatedColumn>>,
+}
+
+impl Deref for PhysicalApply {
+    type Target = PhysicalHashJoin;
+
+    // glue: M-SELF (Go struct embedding of PhysicalHashJoin)
+    fn deref(&self) -> &PhysicalHashJoin {
+        &self.hash_join
+    }
+}
+
+impl DerefMut for PhysicalApply {
+    // glue: M-SELF (Go struct embedding of PhysicalHashJoin)
+    fn deref_mut(&mut self) -> &mut PhysicalHashJoin {
+        &mut self.hash_join
+    }
+}
+
+impl PhysicalPlan for PhysicalApply {
+    crate::physical_plan_boilerplate!(Apply, hash_join);
+
+    /// ExplainInfo implements Plan interface (inherited from `PhysicalHashJoin`).
+    // glue: dispatch (Go PhysicalHashJoin.ExplainInfo)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::hash_join_explain_info(&self.hash_join, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface (inherited from `PhysicalHashJoin`).
+    // glue: dispatch (Go PhysicalHashJoin.ExplainNormalizedInfo)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::hash_join_explain_normalized_info(&self.hash_join, ctx)
+    }
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go PhysicalApply.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalApply::resolve_indices(self, ctx)
+    }
+
+    /// PhysicalApply plans are un-cacheable (`plan_cacheable_checker.go`).
+    // glue: A3 spec §3.3 (Go PhysicalApply is un-cacheable)
+    fn instance_cacheable(&self) -> bool {
+        false
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalApply.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalApply::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalApply.Clone L1 [M-CTX, M-EXPR]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let hj_ref = self.hash_join.clone_plan()?;
+        let hj = hj_ref
+            .as_any()
+            .downcast_ref::<PhysicalHashJoin>()
+            .expect("PhysicalHashJoin")
+            .clone();
+        let outer_schema = self
+            .outer_schema
+            .iter()
+            .map(|col| Arc::new((**col).clone()))
+            .collect();
+        Ok(Arc::new(PhysicalApply {
+            hash_join: hj,
+            can_use_cache: self.can_use_cache,
+            concurrency: self.concurrency,
+            outer_schema,
+        }))
+    }
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: PhysicalApply.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = self.hash_join.extract_correlated_cols();
+        let left_schema = self.children()[0].schema();
+        cor_cols.retain(|c| !left_schema.contains(&c.column));
+        cor_cols
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalApply.
+    // go: PhysicalApply.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.hash_join.memory_usage()
+            + SIZE_OF_BOOL
+            + SIZE_OF_BOOL
+            + SIZE_OF_SLICE
+            + (self.outer_schema.capacity() as i64) * SIZE_OF_POINTER;
+        for corr_col in &self.outer_schema {
+            sum += corr_col.memory_usage();
+        }
+        sum
+    }
+}
+
+/// PhysicalMaxOneRow is the physical operator of maxOneRow.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalMaxOneRow {
+    /// Embedded `BasePhysicalPlan`.
+    pub base: BasePhysicalPlan,
+}
+
+impl PhysicalPlan for PhysicalMaxOneRow {
+    crate::physical_plan_boilerplate!(MaxOneRow);
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached.
+    // glue: A3 spec §3.3
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalMaxOneRow.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let base = self.base.clone_with_self()?;
+        Ok(Arc::new(PhysicalMaxOneRow { base }))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalMaxOneRow.
+    // go: PhysicalMaxOneRow.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.base.memory_usage()
+    }
+}
+
 /// NewPhysicalHashJoin creates a new PhysicalHashJoin from LogicalJoin.
 // go: NewPhysicalHashJoin L1 [M-CTX]
 pub fn new_physical_hash_join(

@@ -1276,9 +1276,9 @@ impl LogicalJoin {
     /// select * from t join (select a from s group by a) s on t.a = s.a;
     /// ```
     ///
-    /// `this` is `p.Self()`. Go returns early when `Self()` is a `*LogicalApply`; there is no
-    /// `LogicalApply` yet (the join builder's part C), so `self` is always a join here.
-    // go: LogicalJoin.SemiJoinRewrite L2 (no LogicalApply yet, see above; [M-SELF, M-PLAN])
+    /// `this` is `p.Self()`. Returns early when `self` is the embedded `LogicalJoin` of a
+    /// `LogicalApply` (matching Go's `if _, ok := p.Self().(*LogicalApply); ok`).
+    // go: LogicalJoin.SemiJoinRewrite L1 [M-SELF, M-PLAN]
     fn semi_join_rewrite(&mut self, ctx: &mut PlanCtx<'_>, this: PlanId) -> Result<PlanId, Error> {
         // If it's not a join, or not a (outer) semi join. We just return it since no optimization is needed.
         // Actually the check of the preferRewriteSemiJoin is a superset of checking the join type. We remain them for a better understanding.
@@ -1286,7 +1286,10 @@ impl LogicalJoin {
         {
             return Ok(this);
         }
-        // (`p.Self().(*LogicalApply)`: no LogicalApply yet.)
+        // If this is a LogicalApply (correlated semi-join), do not rewrite it here.
+        if self.base.plan.tp() == crate::logicalop::logical_apply::TYPE_APPLY {
+            return Ok(this);
+        }
         // Get by hint or session variable.
         if (self.prefer_join_type & PreferRewriteSemiJoin) == 0
             && !ctx.vars.enable_semi_join_rewrite

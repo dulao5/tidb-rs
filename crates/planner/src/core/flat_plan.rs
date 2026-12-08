@@ -13,9 +13,9 @@ use crate::PhysicalPlanRef;
 use crate::base::PhysicalKind;
 use crate::core::common_plans::Explain;
 use crate::core::physical_plans::{
-    Cop, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalMergeJoin, PhysicalTableReader,
-    ReadReqType,
+    Cop, PhysicalApply, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalMergeJoin,
+    PhysicalTableReader, ReadReqType,
 };
 use crate::logicalop::JoinType;
 
@@ -264,6 +264,13 @@ impl FlatPhysicalPlan {
             };
             let any = p.as_any();
             match p.kind() {
+                PhysicalKind::Apply => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalApply>() {
+                        let inner = plan.hash_join.base_join.inner_child_idx as usize;
+                        label[inner] = OperatorLabel::ProbeSide;
+                        label[1 - inner] = OperatorLabel::BuildSide;
+                    }
+                }
                 PhysicalKind::HashJoin => {
                     if let Some(plan) = any.downcast_ref::<PhysicalHashJoin>() {
                         let inner = plan.base_join.inner_child_idx as usize;

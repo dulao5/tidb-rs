@@ -394,8 +394,11 @@ impl HeapSizer {
                     * size_of::<tidb_expression::builtin_compare::CompareFunc>())
                     as i64;
             }
+            // MaxOneRow holds only BasePhysicalPlan (children walked by visit).
+            PhysicalKind::MaxOneRow => {}
             // Not cacheable yet (instance_cacheable is false): never walked.
-            PhysicalKind::NominalSort
+            PhysicalKind::Apply
+            | PhysicalKind::NominalSort
             | PhysicalKind::Simple
             | PhysicalKind::Explain
             | PhysicalKind::MemTable

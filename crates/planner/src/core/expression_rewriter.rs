@@ -2385,11 +2385,9 @@ fn set_type_collate(e: &mut ExprRef, collate: &str) {
 
 /// findFieldNameFromNaturalUsingJoin.
 ///
-/// Walks down Limit / Selection / TopN / Sort to a join's full schema (the merged columns
-/// of NATURAL JOIN / USING). `LogicalMaxOneRow` (built only for subqueries, D09.6) and
-/// `LogicalApply` (the join builder's part C, with D09.6) are not ported: no plan holds one
-/// yet, so their arms come with them.
-// go: findFieldNameFromNaturalUsingJoin L2 (no LogicalMaxOneRow / LogicalApply arm yet, see above)
+/// Walks down Limit / Selection / TopN / Sort / MaxOneRow to a join/apply's full schema
+/// (the merged columns of NATURAL JOIN / USING).
+// go: findFieldNameFromNaturalUsingJoin L1 [M-PLAN]
 pub fn find_field_name_from_natural_using_join(
     arena: Option<&PlanArena>,
     p: Option<PlanId>,
@@ -2400,7 +2398,11 @@ pub fn find_field_name_from_natural_using_join(
     };
     let plan = arena.get(p);
     match plan.kind() {
-        LogicalKind::Limit | LogicalKind::Selection | LogicalKind::TopN | LogicalKind::Sort => {
+        LogicalKind::Limit
+        | LogicalKind::Selection
+        | LogicalKind::TopN
+        | LogicalKind::Sort
+        | LogicalKind::MaxOneRow => {
             find_field_name_from_natural_using_join(Some(arena), Some(plan.children()[0]), v)
         }
         LogicalKind::Join => {
@@ -2416,6 +2418,30 @@ pub fn find_field_name_from_natural_using_join(
                         Arc::clone(&x.full_names[idx as usize]),
                     )));
                 }
+            }
+            Ok(None)
+        }
+        LogicalKind::Apply => {
+            // LogicalApply embeds LogicalJoin, so it also has FullSchema/FullNames for USING/NATURAL joins.
+            // When FullSchema is nil, treat Apply as a transparent wrapper and recurse into the outer
+            // (left) child, which may itself be a LogicalJoin with FullSchema for a USING/NATURAL join.
+            let x = plan
+                .as_any()
+                .downcast_ref::<crate::logicalop::LogicalApply>()
+                .expect("LogicalApply");
+            let Some(full_schema) = &x.join.full_schema else {
+                return find_field_name_from_natural_using_join(
+                    Some(arena),
+                    Some(plan.children()[0]),
+                    v,
+                );
+            };
+            let idx = tidb_expression::simple_rewriter::find_field_name(&x.join.full_names, v)?;
+            if idx >= 0 {
+                return Ok(Some((
+                    Arc::new(Expr::Column((*full_schema.columns[idx as usize]).clone())),
+                    Arc::clone(&x.join.full_names[idx as usize]),
+                )));
             }
             Ok(None)
         }

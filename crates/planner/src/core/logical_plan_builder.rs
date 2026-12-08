@@ -100,23 +100,23 @@ use crate::core::point_get_plan::value_expr_datum;
 use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary;
 use crate::core::resolve::ContextRef;
 use crate::core::rule::logical_rules::{
-    FlagBuildKeyInfo, FlagConstantPropagation, FlagDeriveTopNFromWindow, FlagEliminateAgg,
-    FlagEliminateOuterJoin, FlagEliminateProjection, FlagGcSubstitute, FlagJoinReOrder,
-    FlagMaxMinEliminate, FlagPredicatePushDown, FlagPredicateSimplification, FlagPushDownAgg,
-    FlagPushDownTopN, FlagSkewDistinctAgg,
+    FlagBuildKeyInfo, FlagConstantPropagation, FlagDecorrelate, FlagDeriveTopNFromWindow,
+    FlagEliminateAgg, FlagEliminateOuterJoin, FlagEliminateProjection, FlagGcSubstitute,
+    FlagJoinReOrder, FlagMaxMinEliminate, FlagPredicatePushDown, FlagPredicateSimplification,
+    FlagPushDownAgg, FlagPushDownTopN, FlagSemiJoinRewrite, FlagSkewDistinctAgg,
 };
 use crate::core::util::{AggregateFuncExtractor, WindowFuncExtractor, table_has_dirty_content};
 use crate::hint::hint::{
-    PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferRightAsHJBuild,
-    PreferRightAsHJProbe, PreferShuffleJoin, PreferTiFlash, PreferTiKV,
+    PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferRewriteSemiJoin,
+    PreferRightAsHJBuild, PreferRightAsHJProbe, PreferShuffleJoin, PreferTiFlash, PreferTiKV,
 };
 use crate::hint::{
     HintedIndex, HintedTable, PlanHints, collect_unmatched_hint_warnings, parse_plan_hints,
 };
 use crate::logicalop::{
-    DataSource, FrameBound, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit,
-    LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual, LogicalTopN, LogicalWindow,
-    WindowFrame,
+    DataSource, FrameBound, JoinType, LogicalAggregation, LogicalApply, LogicalJoin, LogicalLimit,
+    LogicalMaxOneRow, LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual,
+    LogicalTopN, LogicalWindow, WindowFrame,
 };
 use crate::planctx::PlanCtx;
 use crate::property::SortItem;
@@ -884,12 +884,16 @@ impl<'ast> PlanBuilder<'ast> {
 
         // Merge sub-plan's FullSchema into this join plan.
         // Please read the comment of LogicalJoin.FullSchema for the details.
-        // (The LogicalApply arms: there is no LogicalApply yet, see the doc comment.)
         let full_of = |p: PlanId| -> (&Schema, &NameSlice) {
             if let Some(x) = ctx.arena.downcast_ref::<LogicalJoin>(p)
                 && let Some(full_schema) = &x.full_schema
             {
                 return (full_schema, &x.full_names);
+            }
+            if let Some(x) = ctx.arena.downcast_ref::<LogicalApply>(p)
+                && let Some(full_schema) = &x.join.full_schema
+            {
+                return (full_schema, &x.join.full_names);
             }
             (schema_of(&ctx.arena, p), names_of(&ctx.arena, p))
         };
@@ -2880,7 +2884,8 @@ impl<'ast> HavingWindowAndOrderbyExprResolver<'_, 'ast> {
                 LogicalKind::Limit
                 | LogicalKind::Selection
                 | LogicalKind::TopN
-                | LogicalKind::Sort => {
+                | LogicalKind::Sort
+                | LogicalKind::MaxOneRow => {
                     let child = arena.get(p).children()[0];
                     return self.resolve_from_plan(v, child, resolve_fields_first);
                 }
@@ -2898,8 +2903,21 @@ impl<'ast> HavingWindowAndOrderbyExprResolver<'_, 'ast> {
                         output_names = &x.full_names;
                     }
                 }
-                // LogicalMaxOneRow and LogicalApply are not built yet (subqueries D09.6,
-                // the apply part of the join block).
+                LogicalKind::Apply => {
+                    let x = arena
+                        .downcast_ref::<LogicalApply>(p)
+                        .expect("an Apply is a LogicalApply");
+                    if !x.join.full_names.is_empty() {
+                        idx = find_field_name(&x.join.full_names, v)?;
+                        schema_cols = &x
+                            .join
+                            .full_schema
+                            .as_ref()
+                            .expect("an apply with FullNames has a FullSchema")
+                            .columns;
+                        output_names = &x.join.full_names;
+                    }
+                }
                 _ => {}
             }
             if idx < 0 {
@@ -4500,7 +4518,7 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(())
     }
 
-    // go: PlanBuilder.unfoldWildStar L2 (no LogicalApply arm yet: the apply part)
+    // go: PlanBuilder.unfoldWildStar L1
     fn unfold_wild_star(
         &self,
         arena: &PlanArena,
@@ -4508,10 +4526,12 @@ impl<'ast> PlanBuilder<'ast> {
         select_fields: Vec<SelectFieldW<'ast>>,
     ) -> Result<Vec<SelectFieldW<'ast>>, Error> {
         // Extract FullSchema/FullNames from LogicalJoin or LogicalApply (which embeds LogicalJoin).
-        // (There is no LogicalApply yet: the apply part of the join block.)
-        let (full_schema, full_names) = match arena.downcast_ref::<LogicalJoin>(p) {
-            Some(x) => (x.full_schema.as_ref(), Some(&x.full_names)),
-            None => (None, None),
+        let (full_schema, full_names) = if let Some(x) = arena.downcast_ref::<LogicalJoin>(p) {
+            (x.full_schema.as_ref(), Some(&x.full_names))
+        } else if let Some(x) = arena.downcast_ref::<LogicalApply>(p) {
+            (x.join.full_schema.as_ref(), Some(&x.join.full_names))
+        } else {
+            (None, None)
         };
         let mut result_list = Vec::with_capacity(select_fields.len().max(2));
         for (i, field) in select_fields.into_iter().enumerate() {
@@ -5187,12 +5207,25 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
                 }
                 clear_not_null_in_frame(&mut win.frame, target_uid);
             }
-            LogicalKind::Join => {
-                // The join's conditions hold the children's columns, and `FullSchema` is a
+            LogicalKind::Join | LogicalKind::Apply => {
+                // The join/apply's conditions hold the children's columns, and `FullSchema` is a
                 // `MergeSchema` of the children's (full) schemas: Go's column copies share the
                 // `*FieldType` (`Column.Clone` is shallow), except the null-supplying side of an
                 // outer join, which `ResetNotNullFlag` copied and which has no NOT NULL flag.
-                let join = node.as_any_mut().downcast_mut::<LogicalJoin>().unwrap();
+                let join = if node.kind() == LogicalKind::Apply {
+                    let ap = node.as_any_mut().downcast_mut::<LogicalApply>().unwrap();
+                    for cor in &mut ap.cor_cols {
+                        if cor.column.unique_id == target_uid
+                            && has_not_null_flag(cor.column.ret_type.get_flag())
+                        {
+                            Arc::make_mut(&mut Arc::make_mut(cor).column.ret_type)
+                                .del_flag(NotNullFlag);
+                        }
+                    }
+                    &mut ap.join
+                } else {
+                    node.as_any_mut().downcast_mut::<LogicalJoin>().unwrap()
+                };
                 for cond in join
                     .equal_conditions
                     .iter_mut()
@@ -5225,6 +5258,7 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
                 }
             }
             LogicalKind::Limit
+            | LogicalKind::MaxOneRow
             | LogicalKind::TableDual
             | LogicalKind::MemTable
             | LogicalKind::Show => {}
@@ -7152,6 +7186,145 @@ impl<'ast> PlanBuilder<'ast> {
         // (D09.1 spec §5).
         Ok(ctx.arena.alloc(Box::new(ds)))
     }
+
+    /// buildApplyWithJoinType builds apply plan with outerPlan and innerPlan, which apply join with
+    /// particular join type for every row from outerPlan and the whole innerPlan.
+    // go: PlanBuilder.buildApplyWithJoinType L1 [M-PLAN, M-CTX]
+    pub fn build_apply_with_join_type(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        outer_plan: PlanId,
+        inner_plan: PlanId,
+        tp: JoinType,
+        mark_no_decorrelate: bool,
+    ) -> PlanId {
+        self.opt_flag |=
+            FlagPredicatePushDown | FlagBuildKeyInfo | FlagDecorrelate | FlagConstantPropagation;
+        let mut ap = LogicalApply::init(ctx, self.get_select_offset());
+        ap.join.join_type = tp;
+        ap.no_decorrelate = mark_no_decorrelate;
+        ap.set_children(vec![outer_plan, inner_plan]);
+
+        let outer_schema = schema_of(&ctx.arena, outer_plan);
+        let inner_schema = schema_of(&ctx.arena, inner_plan);
+        let outer_len = outer_schema.len();
+        let inner_len = inner_schema.len();
+        let mut output_names: NameSlice = Vec::with_capacity(outer_len + inner_len);
+        output_names.extend_from_slice(names_of(&ctx.arena, outer_plan));
+        output_names.resize_with(outer_len + inner_len, || EmptyName.clone());
+        let mut ap_schema =
+            merge_schema(Some(outer_schema), Some(inner_schema)).expect("both schemas are set");
+        // setIsInApplyForCTE(innerPlan, ap.Schema()): LogicalCTE is not ported yet (D09.5).
+        // Note that, tp can only be LeftOuterJoin or InnerJoin, so we don't consider other outer joins.
+        if tp == JoinType::LeftOuterJoin {
+            self.opt_flag |= FlagEliminateOuterJoin;
+            let len = ap_schema.len();
+            reset_not_null_flag(&mut ap_schema, outer_len, len);
+        }
+        ap.join.sp.set_output_names(output_names);
+        ap.join.sp.set_schema(Some(ap_schema));
+        ap.join
+            .set_preferred_join_type_and_order(ctx, self.table_hints());
+        ctx.arena.alloc(Box::new(ap))
+    }
+
+    /// buildSemiApply builds apply plan with outerPlan and innerPlan, which apply semi-join for
+    /// every row from outerPlan and the whole innerPlan.
+    // go: PlanBuilder.buildSemiApply L1 [M-PLAN, M-CTX]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_semi_apply(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        outer_plan: PlanId,
+        inner_plan: PlanId,
+        condition: Vec<ExprRef>,
+        as_scalar: bool,
+        not: bool,
+        consider_rewrite: bool,
+        mark_no_decorrelate: bool,
+    ) -> Result<PlanId, Error> {
+        self.opt_flag |= FlagPredicatePushDown | FlagBuildKeyInfo | FlagDecorrelate;
+        let join = self.build_semi_join(
+            ctx,
+            outer_plan,
+            inner_plan,
+            condition,
+            as_scalar,
+            not,
+            consider_rewrite,
+        )?;
+        // setIsInApplyForCTE(innerPlan, join.Schema()): LogicalCTE is not ported yet (D09.5).
+        let ap = LogicalApply::from_join(join, mark_no_decorrelate);
+        Ok(ctx.arena.alloc(Box::new(ap)))
+    }
+
+    /// buildMaxOneRow wraps `p` in a `LogicalMaxOneRow` sharing `p`'s query block offset.
+    // go: PlanBuilder.buildMaxOneRow L1 [M-PLAN, M-CTX]
+    pub fn build_max_one_row(&self, ctx: &mut PlanCtx<'_>, p: PlanId) -> PlanId {
+        // The query block of the MaxOneRow operator should be the same as that of its child.
+        let offset = ctx.arena.get(p).query_block_offset();
+        let mut max_one_row = LogicalMaxOneRow::init(ctx, offset);
+        max_one_row.set_children(vec![p]);
+        ctx.arena.alloc(Box::new(max_one_row))
+    }
+
+    /// buildSemiJoin builds a `LogicalJoin` for semi-join / anti-semi-join / left-outer-semi-join.
+    // go: PlanBuilder.buildSemiJoin L1 [M-PLAN, M-CTX]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_semi_join(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        outer_plan: PlanId,
+        inner_plan: PlanId,
+        mut on_condition: Vec<ExprRef>,
+        as_scalar: bool,
+        not: bool,
+        force_rewrite: bool,
+    ) -> Result<LogicalJoin, Error> {
+        let mut join_plan = LogicalJoin::init(ctx, self.get_select_offset());
+        let outer_schema = schema_of(&ctx.arena, outer_plan).clone();
+        for expr in &mut on_condition {
+            *expr = expr.decorrelate(&outer_schema);
+        }
+        join_plan.set_children(vec![outer_plan, inner_plan]);
+        join_plan.attach_on_conds(ctx, &on_condition)?;
+        let outer_len = outer_schema.len();
+        let inner_len = schema_of(&ctx.arena, inner_plan).len();
+        let mut output_names: NameSlice = Vec::with_capacity(outer_len + inner_len + 1);
+        output_names.extend_from_slice(names_of(&ctx.arena, outer_plan));
+        if as_scalar {
+            let mut new_schema = outer_schema.clone();
+            new_schema.append([Arc::new(Column {
+                ret_type: Arc::new(new_field_type(TypeTiny)),
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                ..Default::default()
+            })]);
+            output_names.push(EmptyName.clone());
+            join_plan.sp.set_output_names(output_names);
+            join_plan.sp.set_schema(Some(new_schema));
+            join_plan.join_type = if not {
+                JoinType::AntiLeftOuterSemiJoin
+            } else {
+                JoinType::LeftOuterSemiJoin
+            };
+        } else {
+            join_plan.sp.set_output_names(output_names);
+            join_plan.sp.set_schema(Some(outer_schema));
+            join_plan.join_type = if not {
+                JoinType::AntiSemiJoin
+            } else {
+                JoinType::SemiJoin
+            };
+        }
+        // Apply forces to choose hash join currently, so don't worry the hints will take effect if the semi join is in one apply.
+        join_plan.set_preferred_join_type_and_order(ctx, self.table_hints());
+        // Make the session variable behave like the hint by setting the same prefer bit.
+        if force_rewrite || ctx.vars.enable_semi_join_rewrite {
+            join_plan.prefer_join_type |= PreferRewriteSemiJoin;
+            self.opt_flag |= FlagSemiJoinRewrite;
+        }
+        Ok(join_plan)
+    }
 }
 
 /// The `defer` of `coalesceCommonColumns` that restores `checkColPriv` on every return,
@@ -7189,10 +7362,7 @@ impl std::ops::DerefMut for RestoreCheckColPriv<'_, '_> {
 /// with FullSchema. This is needed because USING/NATURAL joins set FullSchema on the
 /// LogicalJoin, but when that join has an ON condition with InnerJoin type, the result is
 /// wrapped in a LogicalSelection, hiding the FullSchema from direct type assertions.
-///
-/// L2: there is no `LogicalApply` yet (the apply part of the join block, with correlated
-/// subqueries), so its arm is not here.
-// go: findJoinFullSchema L2 (no LogicalApply arm yet: the apply part)
+// go: findJoinFullSchema L1 [M-PLAN]
 fn find_join_full_schema(arena: &PlanArena, mut p: PlanId) -> Option<(&Schema, &NameSlice)> {
     loop {
         let node = arena.get(p);
@@ -7202,6 +7372,12 @@ fn find_join_full_schema(arena: &PlanArena, mut p: PlanId) -> Option<(&Schema, &
                     .downcast_ref::<LogicalJoin>(p)
                     .expect("a Join is a LogicalJoin");
                 return x.full_schema.as_ref().map(|s| (s, &x.full_names));
+            }
+            LogicalKind::Apply => {
+                let x = arena
+                    .downcast_ref::<LogicalApply>(p)
+                    .expect("an Apply is a LogicalApply");
+                return x.join.full_schema.as_ref().map(|s| (s, &x.join.full_names));
             }
             LogicalKind::Selection => {
                 // LogicalSelection is a transparent wrapper (e.g., from ON clauses); look through it.
@@ -7279,10 +7455,7 @@ fn is_immediate_lateral_table_source(node: &ast::ResultSetNode) -> bool {
 /// plan will be `join->selection->projection`. The schema of the `selection`
 /// will be `[t1.a]`, thus we need to recursively retrieve the `t2.a` from the
 /// underlying join.
-///
-/// L2: there is no `LogicalMaxOneRow` yet (subqueries, D09.6). A column missing from the
-/// full schema panics, as Go's index -1 does.
-// go: findColFromNaturalUsingJoin L2 (no LogicalMaxOneRow arm yet: subqueries)
+// go: findColFromNaturalUsingJoin L1 [M-PLAN]
 fn find_col_from_natural_using_join(
     arena: &PlanArena,
     p: PlanId,
@@ -7290,7 +7463,11 @@ fn find_col_from_natural_using_join(
 ) -> Option<Arc<FieldName>> {
     let node = arena.get(p);
     match node.kind() {
-        LogicalKind::Limit | LogicalKind::Selection | LogicalKind::TopN | LogicalKind::Sort => {
+        LogicalKind::Limit
+        | LogicalKind::Selection
+        | LogicalKind::TopN
+        | LogicalKind::Sort
+        | LogicalKind::MaxOneRow => {
             find_col_from_natural_using_join(arena, node.children()[0], col)
         }
         LogicalKind::Join => {

@@ -115,6 +115,16 @@ impl PlanArena {
     pub fn schema_mut(&mut self, id: PlanId) -> &mut Schema {
         let mut owner = id;
         while self.get(owner).schema_producer().is_none() {
+            if self.get(owner).kind() == crate::base::LogicalKind::MaxOneRow {
+                let child = self.get(owner).children()[0];
+                let mut s = self.get(child).schema(self).clone_schema();
+                let len = s.len();
+                crate::util::null_misc::reset_not_null_flag(&mut s, 0, len);
+                return self
+                    .downcast_mut::<crate::logicalop::LogicalMaxOneRow>(owner)
+                    .expect("LogicalMaxOneRow")
+                    .set_schema_cache_mut(s);
+            }
             owner = self.get(owner).children()[0];
         }
         let n = self.get(owner);

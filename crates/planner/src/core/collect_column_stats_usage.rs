@@ -24,8 +24,8 @@ use tidb_parser::ast::funcs as ast_funcs;
 use crate::arena::PlanId;
 use crate::base::{LogicalKind, LogicalPlan};
 use crate::logicalop::{
-    DataSource, LogicalAggregation, LogicalJoin, LogicalProjection, LogicalSelection, LogicalSort,
-    LogicalTopN, LogicalWindow,
+    DataSource, LogicalAggregation, LogicalApply, LogicalJoin, LogicalProjection, LogicalSelection,
+    LogicalSort, LogicalTopN, LogicalWindow,
 };
 use crate::planctx::PlanCtx;
 
@@ -296,7 +296,22 @@ impl ColumnStatsUsageCollector {
                         None,
                     ));
                 }
-                // LogicalApply: not ported.
+                LogicalKind::Apply => {
+                    let x = node
+                        .as_any()
+                        .downcast_ref::<LogicalApply>()
+                        .expect("LogicalApply");
+                    current_join_cols.extend(extract_columns_from_expressions(
+                        Vec::new(),
+                        &x.join.equal_conditions,
+                        None,
+                    ));
+                    current_join_cols.extend(extract_columns_from_expressions(
+                        Vec::new(),
+                        &x.join.other_conditions,
+                        None,
+                    ));
+                }
                 LogicalKind::Sort => {
                     let x = node
                         .as_any()
@@ -440,7 +455,19 @@ impl ColumnStatsUsageCollector {
                     .expect("LogicalJoin");
                 self.collect_predicate_columns_for_join(x);
             }
-            // LogicalApply: not ported.
+            LogicalKind::Apply => {
+                let x = node
+                    .as_any()
+                    .downcast_ref::<LogicalApply>()
+                    .expect("LogicalApply");
+                self.collect_predicate_columns_for_join(&x.join);
+                // Assume statistics of correlated columns are needed.
+                // Correlated columns can be found in LogicalApply.Children()[0].Schema(). Since we already visit LogicalApply.Children()[0],
+                // correlated columns must have existed in columnStatsUsageCollector.colMap.
+                for cor_col in &x.cor_cols {
+                    self.add_predicate_column(&cor_col.column, false);
+                }
+            }
             LogicalKind::Sort => {
                 let x = node
                     .as_any()

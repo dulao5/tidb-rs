@@ -976,9 +976,9 @@ fn setup_fine_grained_shuffle(plan: &PhysicalPlanRef) {
 /// see comments in PhysicalPlan for details.
 ///
 /// Probe parents are records of the parent's type and outer child (`ProbeParent`, not the
-/// parent's `Arc`: see the optimizer spec D09.13). `PhysicalApply` and the index merge
-/// reader are not ported, so their arms are absent.
-// go: propagateProbeParents L2 (the Apply / index merge reader arms come with those operators; a parent is recorded as its type and outer child)
+/// parent's `Arc`: see the optimizer spec D09.13). The index merge reader is not ported, so
+/// its arm is absent.
+// go: propagateProbeParents L2 (the index merge reader arm comes with that operator; a parent is recorded as its type and outer child)
 fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbeParent]) {
     if plan.base_physical().probe_parents().is_empty() && probe_parents.is_empty() {
         // Go's SetProbeParents(nil) on a node that has none: nothing to write (and no copy
@@ -988,9 +988,12 @@ fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbePar
     }
     if matches!(
         plan.kind(),
-        PhysicalKind::IndexJoin | PhysicalKind::IndexHashJoin | PhysicalKind::IndexMergeJoin
+        PhysicalKind::Apply
+            | PhysicalKind::IndexJoin
+            | PhysicalKind::IndexHashJoin
+            | PhysicalKind::IndexMergeJoin
     ) {
-        let inner_idx = index_join_inner_child_idx(plan.as_ref());
+        let inner_idx = probe_parent_inner_child_idx(plan.as_ref());
         let outer_idx = 1 - inner_idx;
         let outer = &plan.children()[outer_idx];
         // The core logic of this method:
@@ -1061,20 +1064,22 @@ fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbePar
     });
 }
 
-/// `join.getInnerChildIdx()` of an index join of any of the three kinds.
+/// `join.getInnerChildIdx()` of an apply or index join.
 // glue: M-IFACE (Go's interface{ getInnerChildIdx() int } assertion)
-fn index_join_inner_child_idx(p: &dyn PhysicalPlan) -> usize {
+fn probe_parent_inner_child_idx(p: &dyn PhysicalPlan) -> usize {
     use crate::core::physical_plans::{
-        PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin,
+        PhysicalApply, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin,
     };
     let any = p.as_any();
-    let idx = if let Some(j) = any.downcast_ref::<PhysicalIndexJoin>() {
+    let idx = if let Some(a) = any.downcast_ref::<PhysicalApply>() {
+        a.hash_join.base_join.inner_child_idx
+    } else if let Some(j) = any.downcast_ref::<PhysicalIndexJoin>() {
         j.get_inner_child_idx()
     } else if let Some(j) = any.downcast_ref::<PhysicalIndexHashJoin>() {
         j.get_inner_child_idx()
     } else {
         any.downcast_ref::<PhysicalIndexMergeJoin>()
-            .expect("an index join")
+            .expect("an apply or index join")
             .get_inner_child_idx()
     };
     idx as usize
@@ -1117,9 +1122,9 @@ fn has_probe_parents_below(plan: &PhysicalPlanRef) -> bool {
     found
 }
 
-/// `enableParallelApply`: only `PhysicalApply` (subqueries, D09.6, not ported) is made
-/// parallel; for every ported operator the pass recurses into the children.
-// go: enableParallelApply L2 (the PhysicalApply arm comes with the operator)
+/// `enableParallelApply`: enables parallel execution for `PhysicalApply` when all three
+/// parallel-apply constraints hold.
+// go: enableParallelApply L1 [M-CTX, M-PLAN]
 fn enable_parallel_apply(ctx: &PlanCtx<'_>, mut plan: PhysicalPlanRef) -> PhysicalPlanRef {
     if !ctx.vars.enable_parallel_apply {
         return plan;
@@ -1130,7 +1135,50 @@ fn enable_parallel_apply(ctx: &PlanCtx<'_>, mut plan: PhysicalPlanRef) -> Physic
     // 3. if one Apply is in the inner side of another Apply, it cannot be parallel, for example:
     //		The topology of 3 Apply operators are A1(A2, A3), which means A2 is the outer child of A1
     //		while A3 is the inner child. Then A1 and A2 can be parallel and A3 cannot.
-    // (if apply, ok := plan.(*PhysicalApply): not a ported operator.)
+    if plan.kind() == PhysicalKind::Apply {
+        use crate::core::physical_plans::{PhysicalApply, safe_clone};
+        let (inner_idx, outer_idx, no_order, clone_err, outer_child) = {
+            let apply = plan
+                .as_any()
+                .downcast_ref::<PhysicalApply>()
+                .expect("PhysicalApply");
+            let inner_idx = apply.hash_join.base_join.inner_child_idx as usize;
+            let outer_idx = 1 - inner_idx;
+            let no_order = apply
+                .get_child_req_props(outer_idx as isize)
+                .is_none_or(|p| p.sort_items.is_empty()); // limitation 1
+            let clone_err = safe_clone(apply.children()[inner_idx].as_ref()).err(); // limitation 2
+            (
+                inner_idx,
+                outer_idx,
+                no_order,
+                clone_err,
+                Arc::clone(&apply.children()[outer_idx]),
+            )
+        };
+        let _ = inner_idx;
+        let support_clone = clone_err.is_none();
+        if no_order && support_clone {
+            let apply = make_mut_plan(&mut plan)
+                .as_any_mut()
+                .downcast_mut::<PhysicalApply>()
+                .expect("PhysicalApply");
+            apply.concurrency = ctx.vars.executor_concurrency.max(0) as usize;
+        } else if let Some(err) = clone_err {
+            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+                "Some apply operators can not be executed in parallel: {err}"
+            )));
+        } else {
+            ctx.vars.stmt_ctx().append_warning(Error::plain(
+                "Some apply operators can not be executed in parallel",
+            ));
+        }
+        // because of the limitation 3, we cannot parallelize Apply operators in this Apply's inner size,
+        // so we only invoke recursively for its outer child.
+        let new_outer = enable_parallel_apply(ctx, outer_child);
+        make_mut_plan(&mut plan).set_child(outer_idx as isize, new_outer);
+        return plan;
+    }
     map_children(&mut plan, |child| enable_parallel_apply(ctx, child));
     plan
 }

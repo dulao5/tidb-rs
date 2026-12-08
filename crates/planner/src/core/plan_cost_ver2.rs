@@ -1194,8 +1194,52 @@ pub fn get_number_of_ranges(pp: &dyn PhysicalPlan) -> isize {
     tot_num_ranges
 }
 
-// `PhysicalApply`, `PhysicalUnionAll`, `PhysicalExchangeReceiver`: not ported (see the module
-// doc).
+// `PhysicalUnionAll`, `PhysicalExchangeReceiver`: not ported (see the module doc).
+
+impl crate::core::physical_plans::PhysicalApply {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan.
+    // go: PhysicalApply.GetPlanCostVer2 L1 [M-CTX]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        if let Some(c) = cached_cost(&self.hash_join.base_join.sp.base, option) {
+            return Ok(c);
+        }
+
+        let build_rows = get_cardinality(ctx, self.children()[0].as_ref(), option.cost_flag);
+        let probe_rows_one = get_cardinality(ctx, self.children()[1].as_ref(), option.cost_flag);
+        let probe_rows_tot = build_rows * probe_rows_one;
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+
+        let build_filter_cost = filter_cost_ver2(
+            option,
+            build_rows,
+            &self.hash_join.base_join.left_conditions,
+            cpu_factor,
+        );
+        let build_child_cost = self.children()[0].get_plan_cost_ver2(ctx, task_type, option)?;
+
+        let probe_filter_cost = filter_cost_ver2(
+            option,
+            probe_rows_tot,
+            &self.hash_join.base_join.right_conditions,
+            cpu_factor,
+        );
+        let probe_child_cost = self.children()[1].get_plan_cost_ver2(ctx, task_type, option)?;
+        let probe_cost = mul_cost_ver2(&probe_child_cost, build_rows);
+
+        let total = sum_cost_ver2(&[
+            build_child_cost,
+            build_filter_cost,
+            probe_cost,
+            probe_filter_cost,
+        ]);
+        set_cost(&self.hash_join.base_join.sp.base, total)
+    }
+}
 
 impl PointGetPlan {
     /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:

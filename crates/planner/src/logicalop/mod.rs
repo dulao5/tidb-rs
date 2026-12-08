@@ -9,9 +9,11 @@
 
 pub mod base_logical_plan;
 pub mod logical_aggregation;
+pub mod logical_apply;
 pub mod logical_datasource;
 pub mod logical_join;
 pub mod logical_limit;
+pub mod logical_max_one_row;
 pub mod logical_mem_table;
 pub mod logical_plans_misc;
 pub mod logical_projection;
@@ -26,9 +28,11 @@ pub mod logical_window;
 
 pub use base_logical_plan::{BaseLogicalPlan, new_base_logical_plan};
 pub use logical_aggregation::LogicalAggregation;
+pub use logical_apply::LogicalApply;
 pub use logical_datasource::DataSource;
 pub use logical_join::{JoinType, LogicalJoin};
 pub use logical_limit::LogicalLimit;
+pub use logical_max_one_row::LogicalMaxOneRow;
 pub use logical_mem_table::LogicalMemTable;
 pub use logical_projection::LogicalProjection;
 pub use logical_schema_producer::LogicalSchemaProducer;
