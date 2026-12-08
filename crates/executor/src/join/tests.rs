@@ -1455,3 +1455,303 @@ async fn shell_memory_quota_exceeded_without_spill() {
     b.e.close().await.unwrap();
     assert_eq!(stmt_tracker.bytes_consumed(), 0);
 }
+
+type NaajRow = (Option<i64>, Option<i64>, i64);
+
+fn naaj_chunks(batches: &[&[NaajRow]]) -> Vec<Chunk> {
+    let types = vec![
+        new_field_type(TypeLonglong),
+        new_field_type(TypeLonglong),
+        new_field_type(TypeLonglong),
+    ];
+    batches
+        .iter()
+        .map(|rows| {
+            let mut chk = new_chunk_with_capacity(&types, rows.len().max(1));
+            for &(a, b, c) in *rows {
+                match a {
+                    Some(v) => chk.append_int64(0, v),
+                    None => chk.append_null(0),
+                }
+                match b {
+                    Some(v) => chk.append_int64(1, v),
+                    None => chk.append_null(1),
+                }
+                chk.append_int64(2, c);
+            }
+            chk
+        })
+        .collect()
+}
+
+async fn run_naaj(
+    join_type: JoinType,
+    na_key_cols: Vec<usize>,
+    left: &[&[NaajRow]],
+    right: &[&[NaajRow]],
+    other: Vec<ExprRef>,
+    concurrency: usize,
+) -> Vec<String> {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let side_tp = vec![
+        new_field_type(TypeLonglong),
+        new_field_type(TypeLonglong),
+        new_field_type(TypeLonglong),
+    ];
+    let key_tp: Vec<FieldType> = na_key_cols.iter().map(|&i| side_tp[i].clone()).collect();
+    let out_tp = match join_type {
+        JoinType::AntiSemiJoin => side_tp.clone(),
+        JoinType::AntiLeftOuterSemiJoin => {
+            let mut t = side_tp.clone();
+            t.push(new_field_type(TypeTiny));
+            t
+        }
+        other => panic!("unexpected NAAJ join type {other:?}"),
+    };
+    let make_src = |batches: Vec<Chunk>, id: isize| {
+        Box::new(BatchSource {
+            base: new_base_executor_v2(
+                &sctx.vars,
+                &sctx.sql_killer(),
+                Some(schema_of(&side_tp)),
+                id,
+                vec![],
+            ),
+            batches,
+            ptr: 0,
+            err_at: None,
+            flags: Flags::default(),
+            gate: None,
+        })
+    };
+    let left_exec = make_src(naaj_chunks(left), 10);
+    let right_exec = make_src(naaj_chunks(right), 11);
+    let jctx = joiner_ctx(&sctx);
+    let defaults = vec![Datum::default(); 3];
+    let mut workers = Vec::with_capacity(concurrency);
+    for id in 0..concurrency {
+        let joiner = new_joiner(
+            &jctx,
+            join_type,
+            false,
+            &defaults,
+            other.clone(),
+            &side_tp,
+            &side_tp,
+            None,
+            true,
+        )
+        .unwrap();
+        workers.push(ProbeWorkerV1::new(id, vec![], na_key_cols.clone(), joiner));
+    }
+    let ctx_v1 = HashJoinCtxV1 {
+        sess_ctx: jctx,
+        concurrency,
+        is_null_eq: vec![],
+        join_type,
+        is_null_aware: true,
+        use_outer_to_build: false,
+        is_outer_join: false,
+        probe_types: key_tp.clone(),
+        build_types: key_tp,
+        outer_filter: vec![],
+    };
+    let out_schema = schema_of(&out_tp);
+    let base = new_base_executor(
+        &sctx.vars,
+        &sctx.sql_killer(),
+        Some(out_schema),
+        1,
+        vec![left_exec, right_exec],
+    );
+    let mut exec = new_hash_join_v1_exec(
+        base,
+        ctx_v1,
+        1,
+        BuildWorkerV1::new(vec![], na_key_cols),
+        workers,
+    );
+    exec.open(&ctx).await.unwrap();
+    let (mut rows, err) = run(&ctx, &mut exec).await;
+    assert!(err.is_none(), "unexpected NAAJ error: {err:?}");
+    exec.close().await.unwrap();
+    rows.sort();
+    rows
+}
+
+#[tokio::test]
+async fn shell_naaj_single_and_multi_col_anti_semi_and_left_outer_semi() {
+    // 1. Single-column NAAJ (col 0): empty build side -> all rows (including NULL) accepted / 1.
+    let left_single = &[&[(Some(1), Some(0), 10), (None, Some(0), 20)][..]];
+    assert_eq!(
+        run_naaj(JoinType::AntiSemiJoin, vec![0], left_single, &[], vec![], 2).await,
+        vec!["1,0,10", "NULL,0,20"]
+    );
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiLeftOuterSemiJoin,
+            vec![0],
+            left_single,
+            &[],
+            vec![],
+            2
+        )
+        .await,
+        vec!["1,0,10,1", "NULL,0,20,1"]
+    );
+
+    // 2. Build has both same-key (1) and NULL:
+    //    - AntiLeftOuterSemiJoin MUST return <1, 0> (same-key takes priority over NULL bucket),
+    //      <2, NULL> (hits NULL bucket), and <NULL, NULL> (hits build).
+    //    - AntiSemiJoin rejects all three.
+    let left_mix = &[&[
+        (Some(1), Some(0), 1),
+        (Some(2), Some(0), 2),
+        (None, Some(0), 3),
+    ][..]];
+    let right_same_and_null = &[&[(Some(1), Some(0), 1), (None, Some(0), 2)][..]];
+    assert!(
+        run_naaj(
+            JoinType::AntiSemiJoin,
+            vec![0],
+            left_mix,
+            right_same_and_null,
+            vec![],
+            2
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiLeftOuterSemiJoin,
+            vec![0],
+            left_mix,
+            right_same_and_null,
+            vec![],
+            2
+        )
+        .await,
+        vec!["1,0,1,0", "2,0,2,NULL", "NULL,0,3,NULL"]
+    );
+
+    // 3. Build has ONLY NULL rows (hash table len == 0, only hash_na_null_bucket populated):
+    //    verifies shallow_copy preserves hash_na_null_bucket across probe workers.
+    let right_only_null = &[&[(None, Some(0), 1)][..]];
+    assert!(
+        run_naaj(
+            JoinType::AntiSemiJoin,
+            vec![0],
+            left_mix,
+            right_only_null,
+            vec![],
+            2
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiLeftOuterSemiJoin,
+            vec![0],
+            left_mix,
+            right_only_null,
+            vec![],
+            2
+        )
+        .await,
+        vec!["1,0,1,NULL", "2,0,2,NULL", "NULL,0,3,NULL"]
+    );
+
+    // 4. Multi-column (a, b) NAAJ: non-null column mismatch filters out null-bucket and hash-table rows.
+    let left_multi = &[&[
+        (Some(1), Some(1), 1),
+        (Some(1), None, 2),
+        (Some(3), Some(3), 3),
+    ][..]];
+    let right_multi = &[&[(Some(2), None, 2), (Some(2), Some(2), 2)][..]];
+    // (1,1) vs (2,NULL)/(2,2) -> no match -> 1
+    // (1,NULL) vs (2,NULL)/(2,2) -> col0 1 != 2 -> no match -> 1
+    // (3,3) vs (2,NULL)/(2,2) -> no match -> 1
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiLeftOuterSemiJoin,
+            vec![0, 1],
+            left_multi,
+            right_multi,
+            vec![],
+            2
+        )
+        .await,
+        vec!["1,1,1,1", "1,NULL,2,1", "3,3,3,1"]
+    );
+    // Add (1, NULL): now (1,1) and (1,NULL) hit null bucket -> NULL; (3,3) still 1.
+    let right_multi2 = &[&[
+        (Some(2), None, 2),
+        (Some(1), None, 2),
+        (Some(2), Some(2), 2),
+    ][..]];
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiLeftOuterSemiJoin,
+            vec![0, 1],
+            left_multi,
+            right_multi2,
+            vec![],
+            2
+        )
+        .await,
+        vec!["1,1,1,NULL", "1,NULL,2,NULL", "3,3,3,1"]
+    );
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiSemiJoin,
+            vec![0, 1],
+            left_multi,
+            right_multi2,
+            vec![],
+            2
+        )
+        .await,
+        vec!["3,3,3"]
+    );
+
+    // 5. Other condition (left.c > right.c): build rows failing other_conditions are ignored.
+    let sctx = session();
+    let ectx = sctx.get_expr_ctx();
+    let other_gt = new_function(
+        ectx.as_ref(),
+        ast::GT,
+        new_field_type(TypeLonglong),
+        vec![col(2), col(5)],
+    )
+    .unwrap();
+    // left.c = 1, right.c = 2 -> 1 > 2 is false, so right rows (1, NULL, 2) and (1, 1, 2) do not match.
+    let left_other = &[&[(Some(1), Some(1), 1), (Some(1), None, 1)][..]];
+    let right_other = &[&[(Some(1), Some(1), 2), (Some(1), None, 2)][..]];
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiLeftOuterSemiJoin,
+            vec![0, 1],
+            left_other,
+            right_other,
+            vec![Arc::clone(&other_gt)],
+            2
+        )
+        .await,
+        vec!["1,1,1,1", "1,NULL,1,1"]
+    );
+    assert_eq!(
+        run_naaj(
+            JoinType::AntiSemiJoin,
+            vec![0, 1],
+            left_other,
+            right_other,
+            vec![other_gt],
+            2
+        )
+        .await,
+        vec!["1,1,1", "1,NULL,1"]
+    );
+}
