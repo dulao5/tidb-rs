@@ -4256,6 +4256,22 @@ impl Drop for OnStmtEnd<'_> {
     }
 }
 
+// glue: helper for is_read_only_txn_write_or_lock
+fn select_has_lock(sel: &ast::SelectStmt) -> bool {
+    sel.lock_info
+        .as_ref()
+        .is_some_and(|l| l.lock_type != ast::SelectLockType::None || l.unported.is_some())
+}
+
+// glue: helper for is_read_only_txn_write_or_lock on SetOprStmt
+fn set_opr_list_has_lock(list: &ast::SetOprSelectList) -> bool {
+    list.selects.iter().any(|node| match node {
+        ast::SetOprNode::Select(sel) => select_has_lock(sel),
+        ast::SetOprNode::List(inner) => set_opr_list_has_lock(inner),
+        ast::SetOprNode::Unported(_) => false,
+    })
+}
+
 /// Whether `stmt` is a write DML or locking `SELECT` (`FOR UPDATE` / `FOR SHARE` /
 /// `LOCK IN SHARE MODE`) rejected with MySQL error 1792 inside a read-only transaction
 /// (N11 D8 / VS2-09).
@@ -4269,10 +4285,8 @@ pub fn is_read_only_txn_write_or_lock(stmt: &ast::Stmt, vars: &SessionVars) -> b
                 false
             }
         }
-        ast::Stmt::Select(sel) => sel
-            .lock_info
-            .as_ref()
-            .is_some_and(|l| l.lock_type != ast::SelectLockType::None || l.unported.is_some()),
+        ast::Stmt::Select(sel) => select_has_lock(sel),
+        ast::Stmt::SetOpr(set_opr) => set_opr_list_has_lock(&set_opr.select_list),
         ast::Stmt::Unported(n) => matches!(
             n.kind.split('#').next().unwrap_or(""),
             "InsertIntoStmt"

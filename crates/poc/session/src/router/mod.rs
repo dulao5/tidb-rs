@@ -1003,8 +1003,8 @@ impl Router {
 
     /// Steps 1–2.
     fn candidate(stmt: &ast::Stmt, allow_params: bool, current_db: &str) -> Result<(), Reason> {
-        if let Some(sel) = precheck::select_of(stmt, allow_params) {
-            return precheck::ast_precheck(sel, allow_params).map_err(Reason::Ast);
+        if let Some(q) = precheck::query_of(stmt, allow_params) {
+            return precheck::ast_precheck(q, allow_params).map_err(Reason::Ast);
         }
         match stmt {
             ast::Stmt::Begin(b) => {
@@ -1035,7 +1035,7 @@ impl Router {
     /// Metric statement type for an AST statement routed to the new stack.
     fn ast_stmt_type(stmt: &ast::Stmt) -> StmtType {
         match stmt {
-            ast::Stmt::Select(_) => StmtType::Select,
+            ast::Stmt::Select(_) | ast::Stmt::SetOpr(_) => StmtType::Select,
             ast::Stmt::Begin(_) => StmtType::Begin,
             ast::Stmt::Commit(_) => StmtType::Commit,
             ast::Stmt::Rollback(_) => StmtType::Rollback,

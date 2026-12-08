@@ -143,6 +143,7 @@ pub fn get_stmt_label(node: &ast::Stmt) -> Result<String, Error> {
         ast::Stmt::Rollback(_) => Ok("Rollback".to_owned()),
         ast::Stmt::Use(_) => Ok("Use".to_owned()),
         ast::Stmt::Show(_) => Ok("Show".to_owned()),
+        ast::Stmt::SetOpr(_) => Ok("other".to_owned()),
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }

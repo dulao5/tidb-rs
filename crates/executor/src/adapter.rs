@@ -1084,7 +1084,7 @@ impl ExecStmt {
     fn record_last_query_info(&self, sctx: &mut dyn SessionContext, err: Option<&Error>) {
         // Record diagnostic information for DML statements
         let record_last_query = match self.stmt_node.as_deref() {
-            Some(ast::Stmt::Select(_)) => true,
+            Some(ast::Stmt::Select(_) | ast::Stmt::SetOpr(_)) => true,
             Some(ast::Stmt::Show(s)) if s.tp != ast::ShowStmtType::SessionStates => true,
             // ExecuteStmt and the DML nodes: not routed directly here.
             _ => false,

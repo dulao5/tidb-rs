@@ -299,6 +299,19 @@ impl ExecutorBuilder {
             };
             return self.build_top_n(sctx, top_n).await;
         }
+        if v.kind() == PhysicalKind::UnionAll {
+            // b.buildUnionAll(v): `case *plannercore.PhysicalUnionAll`.
+            let Some(union_all) = v
+                .as_any()
+                .downcast_ref::<tidb_planner::core::physical_plans::PhysicalUnionAll>()
+            else {
+                self.err = Some(Error::plain(
+                    "a UnionAll plan that is not a *core.PhysicalUnionAll".to_owned(),
+                ));
+                return None;
+            };
+            return self.build_union_all(sctx, union_all).await;
+        }
         if v.kind() == PhysicalKind::HashAgg {
             // b.buildHashAgg(v): `case *plannercore.PhysicalHashAgg`.
             let Some(hash_agg) = v.as_any().downcast_ref::<PhysicalHashAgg>() else {
@@ -502,6 +515,7 @@ impl ExecutorBuilder {
             }
             PhysicalKind::Sort
             | PhysicalKind::TopN
+            | PhysicalKind::UnionAll
             | PhysicalKind::HashAgg
             | PhysicalKind::StreamAgg
             | PhysicalKind::TableReader
@@ -1316,6 +1330,37 @@ impl ExecutorBuilder {
         }
         let sort_exec = new_sort_exec_of(sctx, v.schema(), v.id(), child_exec, &v.by_items);
         Some(Box::new(sort_exec))
+    }
+
+    /// buildUnionAll builds a `UnionExec` over all children of a `PhysicalUnionAll`.
+    // go: executorBuilder.buildUnionAll L1
+    async fn build_union_all(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalUnionAll,
+    ) -> Option<Box<dyn Executor>> {
+        use tidb_planner::PhysicalPlan as _;
+        let mut child_execs = Vec::with_capacity(v.children().len());
+        for child in v.children() {
+            let child_exec = Box::pin(self.build(sctx, Some(child))).await;
+            if self.err.is_some() {
+                return None;
+            }
+            let child_exec = child_exec?;
+            child_execs.push(child_exec);
+        }
+        let base = new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            child_execs,
+        );
+        let concurrency = sctx.get_session_vars().union_concurrency().max(1) as usize;
+        Some(Box::new(crate::unionexec::UnionExec::new(
+            base,
+            concurrency,
+        )))
     }
 
     /// buildTopN: a top-n executor over the executor of the plan's child. See `build_sort` for

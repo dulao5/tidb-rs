@@ -68,6 +68,7 @@ pub mod stmtsummary;
 pub mod table_reader;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testutil;
+pub mod unionexec;
 pub mod utils;
 
 pub use exec::{ExecCtx, Executor};
