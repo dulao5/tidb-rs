@@ -28,10 +28,9 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
-    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogQuerySQLStr,
-    SlowLogRRU, SlowLogUseDBLine, SlowLogWaitRUDuration, SlowQueryLogItems,
-    collect_warnings_for_slow_log, match_equal, slow_log_rule_field_matcher,
-    slow_log_rule_field_setter,
+    SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogRRU,
+    SlowLogUseDBLine, SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log,
+    match_equal, slow_log_rule_field_matcher, slow_log_rule_field_setter,
 };
 use tidb_sessionctx::variable::slow_log_rules::{
     GlobalSlowLogRules, SlowLogRules, UnsetConnID, check_slow_log_rule_fields_collected,
@@ -438,14 +437,7 @@ pub fn set_slow_log_items(
     items.txn_ts = txn_ts;
     items.keyspace_name = keyspace_name;
     items.keyspace_id = keyspace_id;
-    items.sql = match a.get_text_to_log(sctx, true) {
-        Ok(sql) => format_sql(&sql),
-        // The text of tidb_redact_log = ON is a boundary stub (see get_text_to_log).
-        Err(_) => {
-            items.blocked_fields.insert(SlowLogQuerySQLStr);
-            String::new()
-        }
-    };
+    items.sql = format_sql(&a.get_text_to_log(sctx, true));
     items.index_names = index_names;
     items.plan = get_plan_tree(sctx);
     items.binary_plan = binary_plan;

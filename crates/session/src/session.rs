@@ -2148,10 +2148,7 @@ fn log_general_query(exec_stmt: &ExecStmt, s: &mut SessionCore, is_prepared: boo
         let mut query = if is_prepared {
             exec_stmt.origin_text().to_owned()
         } else {
-            match exec_stmt.get_text_to_log(s, false) {
-                Ok(q) => q,
-                Err(e) => e.to_string(),
-            }
+            exec_stmt.get_text_to_log(s, false)
         };
 
         query = tidb_executor::adapter::query_replacer_replace(&query);

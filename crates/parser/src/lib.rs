@@ -96,6 +96,18 @@ pub fn normalize_bytes(sql: &[u8], redact: &str) -> String {
     digester::normalize_bytes(sql, redact, token_table())
 }
 
+/// Normalize a SQL statement for redacted logging while keeping optimizer hints (`/*+ ... */`,
+/// `FORCE/USE/IGNORE INDEX(...)`, `STRAIGHT_JOIN`), matching Go `parser.NormalizeKeepHint(sql)`.
+pub fn normalize_keep_hint(sql: &str) -> String {
+    normalize_keep_hint_bytes(sql.as_bytes())
+}
+
+/// Normalize raw SQL bytes while keeping optimizer hints, matching Go
+/// `parser.NormalizeKeepHint(sql)` on arbitrary non-UTF-8 wire bytes.
+pub fn normalize_keep_hint_bytes(sql: &[u8]) -> String {
+    digester::normalize_keep_hint_bytes(sql, token_table())
+}
+
 pub use digester::{Digest, digest_normalized, new_digest, normalize_digest};
 
 /// Normalize a MySQL/TiDB charset name for parser encoding lookup: ASCII-lowercases and maps

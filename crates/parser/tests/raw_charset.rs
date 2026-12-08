@@ -8,7 +8,7 @@ use tidb_base::mysql::{ModeANSIQuotes, ModeNoBackslashEscapes, ModeStrictTransTa
 use tidb_parser::ast::{Datum, Expr, Stmt};
 use tidb_parser::{
     ParseError, ParseOptions, format_parse_error_parts_bytes, go_utf8_replace_per_byte,
-    normalize_bytes, parse_bytes,
+    normalize_bytes, normalize_keep_hint_bytes, parse_bytes,
 };
 
 fn opts(
@@ -429,8 +429,12 @@ fn grammar_raw_bytes_edge_cases_from_clause_comments_concat_and_digester() {
     assert!(parse_bytes(b"SELECT @'\xff\xfe'", &u).is_ok());
     assert!(parse_bytes(b"SELECT @`\x81\x60`", &g).is_ok());
 
-    // Digester normalize_bytes on non-UTF-8 SQL
+    // Digester normalize_bytes / normalize_keep_hint_bytes on non-UTF-8 SQL
     assert_eq!(normalize_bytes(b"SELECT '\xff\xfe'", "ON"), "select ?");
+    assert_eq!(
+        normalize_keep_hint_bytes(b"SELECT /*+ USE_INDEX(t, k) */ '\xff\xfe'"),
+        "select /*+ use_index(t, k) */ ?"
+    );
 
     // Charset name normalization ("UTF8MB3" -> "utf8", "GBK" -> "gbk")
     let upper_gbk = opts("GBK", "UTF8MB3", "", strict());

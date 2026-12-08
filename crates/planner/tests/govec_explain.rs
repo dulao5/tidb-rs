@@ -746,6 +746,16 @@ fn run_sql_digest(args: &[Value]) -> Value {
     })
 }
 
+/// The `normalize_keep_hint` record: `parser.NormalizeKeepHint` (slow log Query under
+/// `tidb_redact_log = ON`).
+fn run_normalize_keep_hint(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let norm = tidb_parser::normalize_keep_hint(sql);
+    json!({
+        "norm": gs_str(&norm),
+    })
+}
+
 /// The `plancodec` record: the plan type ID (and back), the task type and the normalized
 /// plan node.
 fn run_plancodec(args: &[Value]) -> Value {
@@ -1071,6 +1081,7 @@ fn govec_explain() {
                 run_plan_digest(tables.as_ref().expect("tables first"), args, true)
             }
             "sql_digest" => run_sql_digest(args),
+            "normalize_keep_hint" => run_normalize_keep_hint(args),
             "plancodec" => run_plancodec(args),
             "stmtsummary_format_sql"
             | "stmtsummary_format_backoff_types"

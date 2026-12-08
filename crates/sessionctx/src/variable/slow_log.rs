@@ -364,9 +364,9 @@ pub const SlowLogBlockedFieldsStr: &str = "Blocked_fields";
 pub const SlowLogUseDBLine: &str = "use";
 
 /// The fields a record may list in its `Blocked_fields` line, in the order Go writes them
-/// (`SlowLogFormat`; `Query` is the SQL text, `use` the `use <db>;` line).
+/// (`SlowLogFormat`; `use` is the `use <db>;` line).
 // glue: the Blocked_fields line (D14.2 spec §5.4)
-const BLOCKABLE_FIELDS: [&str; 11] = [
+const BLOCKABLE_FIELDS: [&str; 10] = [
     SlowLogKeyspaceID,
     SlowLogMemMax,
     SlowLogDiskMax,
@@ -377,7 +377,6 @@ const BLOCKABLE_FIELDS: [&str; 11] = [
     SlowLogTidbCPUUsageDuration,
     SlowLogPrevStmt,
     SlowLogUseDBLine,
-    SlowLogQuerySQLStr,
 ];
 
 /// SlowQueryLogItems is a collection of items that should be included in the

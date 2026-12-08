@@ -379,7 +379,6 @@ fn uncollected_fields_are_listed_not_written() {
     };
     log_items.sql = String::new();
     log_items.blocked_fields.extend([
-        SlowLogQuerySQLStr,
         SlowLogUseDBLine,
         SlowLogPrevStmt,
         SlowLogTidbCPUUsageDuration,
@@ -409,7 +408,7 @@ fn uncollected_fields_are_listed_not_written() {
             let extra = (l == "# Succ: true").then_some(
                 "# Blocked_fields: Keyspace_ID,Mem_max,Disk_max,Request_unit_read,\
                  Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,\
-                 Prev_stmt,use,Query\n",
+                 Prev_stmt,use\n",
             );
             let tikv_cpu = (l == "# Storage_from_kv: true").then_some("# Tikv_cpu_time: 0.002\n");
             [extra.unwrap_or(""), tikv_cpu.unwrap_or(""), l, "\n"]

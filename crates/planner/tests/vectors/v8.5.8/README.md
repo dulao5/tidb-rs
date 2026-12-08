@@ -86,3 +86,11 @@ records stop at the TiFlash table scan (`blocked-by:D10.1`, findbest 4, explain 
 hash join (`blocked-by:DEF.MPP`, findbest 2), pinned in `EXPECTED_BLOCKED`; with
 `tidb_isolation_read_engines = 'tikv'` (3 findbest records) the replica is filtered out and the
 plan equals Go's.
+
+## Domain "explain": `NormalizeKeepHint` records (D02.2 / slow log `Query` under `tidb_redact_log=ON`)
+
+| | |
+|---|---|
+| source | `tidb-rs-tracker` `vectors/v8.5.8/<target>/explain.jsonl.gz` (branch `nora/redact-query`), 2500 records (the 2449 above unchanged, plus 51 `normalize_keep_hint` records covering `parser.NormalizeKeepHint` and `Scanner.setKeepHint`) |
+| `arm64/explain.jsonl.gz` | generated locally (linux/arm64), sha256 `b7941b393a38d759b2ee0a945942da8b3297ee92ff38b5b827893bd7e76d017a` |
+| `amd64/explain.jsonl.gz` | tracker CI artifact (run `47957331559`, `GOARCH=amd64`, `GOAMD64=v1`), sha256 `e20b2c0c5cd1eac30822b1e5669e38833ad4cf274d4bfaf31eb36d0891887aa2` |
