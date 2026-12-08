@@ -598,6 +598,23 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM (SELECT c FROM (SELECT c FROM t) y) x",
         "SELECT k, n FROM (SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING n > 1 ORDER BY k LIMIT 3) x",
         "SELECT c FROM t LEFT JOIN (u JOIN (SELECT id FROM v) w ON u.id = w.id) ON t.id = u.id",
+        // D09.6: subqueries in expressions route to the new stack; their inner SELECT is
+        // checked like the statement (unported execution shapes fall back from planner/builder).
+        "SELECT c FROM t JOIN u ON t.id IN (SELECT id FROM v)",
+        "SELECT c FROM (SELECT c FROM t WHERE id IN (SELECT id FROM u)) x",
+        "SELECT c FROM (SELECT (SELECT 1) AS c FROM t) x",
+        "SELECT c FROM (SELECT c FROM (SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)) y) x",
+        "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id = (SELECT MAX(id) FROM u)",
+        "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id IN (SELECT id FROM u)",
+        "SELECT c FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT DISTINCT c FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)",
+        "SELECT (SELECT 1) FROM t",
+        "SELECT SUM((SELECT 1)) FROM t",
+        "SELECT c FROM t GROUP BY (SELECT 1)",
+        "SELECT c FROM t GROUP BY c HAVING EXISTS (SELECT 1 FROM u)",
+        "SELECT GROUP_CONCAT(c ORDER BY (SELECT 1)) FROM t",
+        "SELECT c FROM t WHERE id > ANY (SELECT id FROM u)",
         "USE test",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
@@ -609,12 +626,8 @@ fn kind_and_ast_precheck() {
             "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
             Reason::Kind,
         ),
-        // Subqueries, unported functions and AS OF in a join's ON condition or table stay with
-        // the PoC.
-        (
-            "SELECT c FROM t JOIN u ON t.id IN (SELECT id FROM v)",
-            Reason::Ast("subquery"),
-        ),
+        // Unported functions, AS OF, variables and parameter markers in a join's ON condition
+        // or table stay with the PoC.
         (
             "SELECT c FROM t JOIN u ON no_such_function(t.id) = u.id",
             Reason::Ast("function not ported"),
@@ -646,18 +659,6 @@ fn kind_and_ast_precheck() {
             Reason::Ast("CTE"),
         ),
         (
-            "SELECT c FROM (SELECT c FROM t WHERE id IN (SELECT id FROM u)) x",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT c FROM (SELECT (SELECT 1) AS c FROM t) x",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM (SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)) y) x",
-            Reason::Ast("subquery"),
-        ),
-        (
             "SELECT c FROM (SELECT c FROM t FOR UPDATE) x",
             Reason::Ast("locking clause"),
         ),
@@ -681,42 +682,26 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
             Reason::Ast("parameter marker"),
         ),
-        // A subquery in an expression of a statement with a derived table is still caught.
+        // A subquery's inner SELECT goes through the same checks as the statement (D09.6).
         (
-            "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id = (SELECT MAX(id) FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id IN (SELECT id FROM u UNION SELECT id FROM v)",
+            Reason::Ast("set operation"),
         ),
         (
-            "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id IN (SELECT id FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE EXISTS (WITH w AS (SELECT 1) SELECT * FROM w)",
+            Reason::Ast("CTE"),
         ),
         (
-            "SELECT c FROM t WHERE id IN (SELECT id FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id = (SELECT no_such_function(id) FROM u)",
+            Reason::Ast("function not ported"),
         ),
         (
-            "SELECT DISTINCT c FROM t WHERE id IN (SELECT id FROM u)",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id > ANY (SELECT id FROM u FOR UPDATE)",
+            Reason::Ast("locking clause"),
         ),
         (
-            "SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)",
-            Reason::Ast("subquery"),
-        ),
-        ("SELECT (SELECT 1) FROM t", Reason::Ast("subquery")),
-        // Subqueries, unported functions, and params nested inside aggregate / GROUP BY / HAVING
-        // are still caught by the AST walker.
-        ("SELECT SUM((SELECT 1)) FROM t", Reason::Ast("subquery")),
-        (
-            "SELECT c FROM t GROUP BY (SELECT 1)",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT c FROM t GROUP BY c HAVING EXISTS (SELECT 1 FROM u)",
-            Reason::Ast("subquery"),
-        ),
-        (
-            "SELECT GROUP_CONCAT(c ORDER BY (SELECT 1)) FROM t",
-            Reason::Ast("subquery"),
+            "SELECT c FROM t WHERE id = (SELECT id FROM u WHERE id = ?)",
+            Reason::Ast("parameter marker"),
         ),
         (
             "SELECT SUM(no_such_function(k)) FROM t",
@@ -1745,7 +1730,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // never starts the statement.
     for sql in [
         "SELECT x.c FROM (SELECT c FROM sbtest1 UNION SELECT c FROM sbtest1) x",
-        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT MAX(id) FROM sbtest1)",
+        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT MAX(id) FROM sbtest1 UNION SELECT 1)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let mut p = poc();
@@ -1760,6 +1745,55 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
             assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {sql}");
             assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?} {sql}");
         }
+    }
+}
+
+/// D09.6: subqueries in expressions enter the new stack; decorrelated subqueries execute on it
+/// and unported subquery shapes (e.g. uncorrelated scalar subquery eval before PR 2b) stop at
+/// `blocked-by:D09.6` before opening any executor, restoring the session cleanly in fallback mode.
+#[test]
+fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    // Decorrelated table-less EXISTS runs on the new stack in both modes.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+        let sql = "SELECT 1 FROM (SELECT 1 AS a) x WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS b) y WHERE y.b = x.a)";
+        let (_cols, rows) = decode_encoded_rows(rt.block_on(r.query(&mut p, sql)).unwrap());
+        assert_eq!(rows, vec![vec![Some("1".to_owned())]], "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
+    }
+
+    // Uncorrelated scalar subquery hits blocked-by:D09.6 (EvalSubqueryFirstRow) before opening:
+    // strict mode returns 1235 blocked-by:D09.6; fallback mode falls back to PoC cleanly.
+    let blocked_sql = "SELECT (SELECT 1) AS x";
+    {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Strict, &p);
+        let e = rt.block_on(r.query(&mut p, blocked_sql)).unwrap_err();
+        assert_eq!(e.code, 1235, "{e:?}");
+        assert!(e.message.contains("blocked-by:D09.6"), "{}", e.message);
+        assert!(!p.log.iter().any(|l| l.starts_with("run")));
+        assert_eq!(r.new.session().executed_stmts(), 0);
+        assert!(r.new.session().is_idle());
+    }
+    {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Fallback, &p);
+        let res = rt.block_on(r.query(&mut p, blocked_sql));
+        assert!(res.is_err());
+        assert!(p.log.iter().any(|l| l == "start Select"), "{:?}", p.log);
+        assert_eq!(r.last_stmt().engine, Engine::Poc);
+        assert_eq!(r.new.session().executed_stmts(), 0);
+        assert!(r.new.session().is_idle());
     }
 }
 

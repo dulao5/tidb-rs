@@ -36,8 +36,8 @@ use tidb_expression::expression::is_eq_cond_from_in;
 use tidb_expression::scalar_function::{new_function, new_function_internal};
 use tidb_expression::schema::expr_from_schema;
 use tidb_expression::util::{
-    build_not_null_expr, derive_relaxed_filters_from_dnf, extract_columns, extract_cor_columns,
-    extract_filters_from_dnfs, remove_dup_exprs,
+    build_not_null_expr, column_substitute_all, derive_relaxed_filters_from_dnf, extract_columns,
+    extract_cor_columns, extract_filters_from_dnfs, remove_dup_exprs,
 };
 use tidb_expression::{
     Column, CorrelatedColumn, Expr, ExprRef, Schema, column2_exprs, merge_schema, new_schema,
@@ -83,7 +83,7 @@ use crate::util::null_misc::{is_null_rejected, reset_not_null_flag};
 use crate::util::optimizetrace::LogicalOptimizeOp;
 
 /// `plancodec.TypeJoin` (D14.2).
-const TYPE_JOIN: &str = "Join";
+pub const TYPE_JOIN: &str = "Join";
 
 /// JoinType contains CrossJoin, InnerJoin, LeftOuterJoin, RightOuterJoin, SemiJoin, AntiJoin.
 #[repr(u8)]
@@ -1278,8 +1278,123 @@ impl LogicalJoin {
     ///
     /// `this` is `p.Self()`. Returns early when `self` is the embedded `LogicalJoin` of a
     /// `LogicalApply` (matching Go's `if _, ok := p.Self().(*LogicalApply); ok`).
+    /// Decorrelate will try to decorrelate all join conditions against `schema`.
+    // go: LogicalJoin.Decorrelate L1
+    pub fn decorrelate(&mut self, schema: &Schema) {
+        for cond in &mut self.left_conditions {
+            *cond = cond.decorrelate(schema);
+        }
+        for cond in &mut self.right_conditions {
+            *cond = cond.decorrelate(schema);
+        }
+        for cond in &mut self.other_conditions {
+            *cond = cond.decorrelate(schema);
+        }
+        for cond in &mut self.equal_conditions {
+            *cond = cond.decorrelate(schema);
+            debug_assert!(cond.as_scalar_function().is_some());
+        }
+    }
+
+    /// ColumnSubstituteAll is used in projection elimination in apply de-correlation.
+    /// Substitutions for all conditions should be successful, otherwise, we should keep all
+    /// conditions unchanged.
+    // go: LogicalJoin.ColumnSubstituteAll L1 [M-PLAN, M-CTX]
+    pub fn column_substitute_all(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        exprs: &[ExprRef],
+    ) -> bool {
+        let mut cp_left = self.left_conditions.clone();
+        let mut cp_right = self.right_conditions.clone();
+        let mut cp_other = self.other_conditions.clone();
+        let mut cp_equal = self.equal_conditions.clone();
+
+        let expr_ctx = &*ctx.expr_ctx;
+        for cond in &mut cp_left {
+            let (has_fail, new_cond) = column_substitute_all(expr_ctx, cond, schema, exprs);
+            if has_fail {
+                return true;
+            }
+            *cond = new_cond;
+        }
+        for cond in &mut cp_right {
+            let (has_fail, new_cond) = column_substitute_all(expr_ctx, cond, schema, exprs);
+            if has_fail {
+                return true;
+            }
+            *cond = new_cond;
+        }
+        for cond in &mut cp_other {
+            let (has_fail, new_cond) = column_substitute_all(expr_ctx, cond, schema, exprs);
+            if has_fail {
+                return true;
+            }
+            *cond = new_cond;
+        }
+        for cond in &mut cp_equal {
+            let (has_fail, new_cond) = column_substitute_all(expr_ctx, cond, schema, exprs);
+            if has_fail {
+                return true;
+            }
+            assert!(
+                new_cond.as_scalar_function().is_some(),
+                "substituted equal condition must remain a ScalarFunction"
+            );
+            *cond = new_cond;
+        }
+
+        // If all substituted, change them atomically here.
+        self.left_conditions = cp_left;
+        self.right_conditions = cp_right;
+        self.other_conditions = cp_other;
+        self.equal_conditions = cp_equal;
+
+        let left_schema = ctx.arena.get(self.children()[0]).schema(&ctx.arena);
+        let right_schema = ctx.arena.get(self.children()[1]).schema(&ctx.arena);
+        for i in (0..self.equal_conditions.len()).rev() {
+            let new_cond = Arc::clone(&self.equal_conditions[i]);
+
+            // If the columns used in the new filter all come from the left child,
+            // we can push this filter to it.
+            if expr_from_schema(&new_cond, left_schema) {
+                self.left_conditions.push(new_cond);
+                self.equal_conditions.remove(i);
+                continue;
+            }
+
+            // If the columns used in the new filter all come from the right child,
+            // we can push this filter to it.
+            if expr_from_schema(&new_cond, right_schema) {
+                self.right_conditions.push(new_cond);
+                self.equal_conditions.remove(i);
+                continue;
+            }
+
+            let args = eq_cond_args(&new_cond);
+            let lhs_is_col = args[0].as_column().is_some();
+            let rhs_is_col = args[1].as_column().is_some();
+
+            // If the columns used in the new filter are not all expression.Column,
+            // we can not use it as join's equal condition.
+            if !(lhs_is_col && rhs_is_col) {
+                self.other_conditions.push(new_cond);
+                self.equal_conditions.remove(i);
+                continue;
+            }
+
+            self.equal_conditions[i] = new_cond;
+        }
+        false
+    }
+
     // go: LogicalJoin.SemiJoinRewrite L1 [M-SELF, M-PLAN]
-    fn semi_join_rewrite(&mut self, ctx: &mut PlanCtx<'_>, this: PlanId) -> Result<PlanId, Error> {
+    pub fn semi_join_rewrite(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+    ) -> Result<PlanId, Error> {
         // If it's not a join, or not a (outer) semi join. We just return it since no optimization is needed.
         // Actually the check of the preferRewriteSemiJoin is a superset of checking the join type. We remain them for a better understanding.
         if !(self.join_type == JoinType::SemiJoin || self.join_type == JoinType::LeftOuterSemiJoin)

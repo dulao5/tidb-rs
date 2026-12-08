@@ -7931,7 +7931,10 @@ impl std::ops::DerefMut for RestoreCheckColPriv<'_, '_> {
 /// LogicalJoin, but when that join has an ON condition with InnerJoin type, the result is
 /// wrapped in a LogicalSelection, hiding the FullSchema from direct type assertions.
 // go: findJoinFullSchema L1 [M-PLAN]
-fn find_join_full_schema(arena: &PlanArena, mut p: PlanId) -> Option<(&Schema, &NameSlice)> {
+pub(crate) fn find_join_full_schema(
+    arena: &PlanArena,
+    mut p: PlanId,
+) -> Option<(&Schema, &NameSlice)> {
     loop {
         let node = arena.get(p);
         match node.kind() {
