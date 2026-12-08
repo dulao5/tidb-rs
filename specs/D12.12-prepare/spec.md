@@ -14,13 +14,13 @@
    - 二进制协议预处理主链路（`COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`、`PrepareExec`、`GeneratePlanCacheStmtWithAST`、`GetPreparedStmt`、实例级计划缓存 A3、`preprocessor.resolveExecuteStmt`、`UserVars`、`SessionVars::set_string_user_var`）已在新栈就绪；
    - 文本协议还缺两条打通线：(a) 用户变量求值与赋值（`D00.1`/`D05.3` `OptPropSessionVars`、`D08.9` 49 个 `GetVar`/`SetVar` 标量与向量化函数、`D09.2` `rewriteUserVariable`、`D09.16`/`D12.12` 纯用户变量 `SET @var`）；(b) 文本协议 `PREPARE`/`EXECUTE ... USING`/`DEALLOCATE` 语法、计划、参数求值与执行器（`D02.1`/`D02.2` `PrepareStmt`/`DeallocateStmt`、`D09.16` `buildPrepare`/`buildExecute`、`D10.1` `isGetVarBinaryLiteral`、`D13.1` `SetParameterValuesIntoSCtx`/`parseParamTypes`、`D12.12` `PrepareExec` `Executor` 接入/`DeallocateExec`、`session` 预热与 `Router` 放行）。
 3. **两步垂直切片方案（`PREPARE1` + `PREPARE2`）**：
-   - **`PREPARE1`（用户变量表达式 + `SET @var`）**：先补齐 `OptPropSessionVars`（移除 `D05.3` 桩）、49 个 `D08.9` `GetVar`/`SetVar` 函数、`rewriteUserVariable`（移除 `D09.2` 桩）、纯用户变量 `SET @var`（`PlanBuilder.buildSet` + `common_plans::Set` + `SetExecutor`）、`Stmt::Set` AST walker 接入及路由器放行（纯用户变量 `SET @var` 与 `SELECT`/`EXPLAIN`/`SHOW` 中的 `@var`）。合计 **52** 个分块跟踪新增函数（**804** 行 Go）+ **4** 个已完成块补齐函数（`D00.1` `expropt/sessionvars.go`，**22** 行 Go），总计 **826** 行 Go；桩棘轮按 crate 净变：`session` `-1`、`planner` `0`（移除 `expression_rewriter.rs:1546` 1 条、于 `PlanBuilder::build_set` 为系统变量赋值保留 1 条 `blocked("D12.12", ...)`）、`executor` `0`，总计净减 **1** 桩；可独立验证、独立合入，立即解锁 33 条 `SELECT @var` 与 327 条纯用户变量 `SET @var`（消除 `prepare` 测试中的 `b_set_rejected`）。
-   - **`PREPARE2`（文本协议 `PREPARE ... FROM` / `EXECUTE ... USING` / `DEALLOCATE PREPARE`）**：在 `PREPARE1` 之上补齐 `PrepareStmt`/`DeallocateStmt` 语法与 AST、文本参数 `EXECUTE ... USING @var`（含 `isGetVarBinaryLiteral`、`SetParameterValuesIntoSCtx` 与 `parseParamTypes` 升级）、`PrepareExec`/`DeallocateExec` 无延迟执行、会话表预热与 SIEVE 重试、`QueryString` 继承与路由器放行。合计 **6** 个分块跟踪新增函数（**94** 行 Go：`D09.16` 2、`D10.1` 1、`D12.12` 3）+ **2** 个 `D02.1` `Restore` 函数（**21** 行 Go）+ 3 条语法产生式，总计 **115** 行 Go（另不移植无生产调用方的 `ExecuteExec.{Next,Build}` 与 `executorBuilder.buildExecute`，见 §1.5）；桩棘轮净减 **4** 桩（`planner` `planbuilder.rs:666-667` `-2`、`executor` `compiler.rs:47-48` `-2`；若顺带消除 `plan_cache_utils.rs:772,791` 与 `session/src/glue.rs:126,146` 重复 `get_stmt_label` 则再净减 **4** 桩）；一次性解锁 679 条 `ExecuteStmt#N` 与全量 `PREPARE`/`DEALLOCATE`。
+   - **`PREPARE1`（用户变量表达式 + `SET @var`）**：先补齐 `OptPropSessionVars`（移除 `D05.3` 桩）、49 个 `D08.9` `GetVar`/`SetVar` 函数、`rewriteUserVariable`（移除 `D09.2` 桩）、纯用户变量 `SET @var`（`PlanBuilder.buildSet` + `common_plans::Set` + `SetExecutor`）、`Stmt::Set` AST walker 与 `#929` `stmt_has_subquery` 接入（使 `SET @v = (SELECT ...)` 随 `#929` 直接走通）及路由器放行（纯用户变量 `SET @var` 与 `SELECT`/`EXPLAIN`/`SHOW` 中的 `@var`，但**保持子查询体内 `@a := ...` 拦截**以防与 `#929`/SIEVE/TiFlash 重试冲突，见 §1.6）。合计 **52** 个分块跟踪新增函数（**804** 行 Go）+ **4** 个已完成块补齐函数（`D00.1` `expropt/sessionvars.go`，**22** 行 Go），总计 **826** 行 Go；桩棘轮按 crate 净变：`session` `-1`、`planner` `0`（移除 `expression_rewriter.rs:1546` 1 条、于 `PlanBuilder::build_set` 为系统变量赋值保留 1 条 `blocked("D12.12", ...)`）、`executor` `0`，总计净减 **1** 桩；可独立验证、独立合入，立即解锁 **33** 条 `SELECT @var` 与 **336** 条纯用户变量 `SET @var`（含 3 条右侧标量子查询，消除 `prepare` 测试中的 `b_set_rejected`）。
+   - **`PREPARE2`（文本协议 `PREPARE ... FROM` / `EXECUTE ... USING` / `DEALLOCATE PREPARE`）**：在 `PREPARE1` 之上补齐 `PrepareStmt`/`DeallocateStmt` 语法与 AST、文本参数 `EXECUTE ... USING @var`（含 `isGetVarBinaryLiteral`、`SetParameterValuesIntoSCtx` 与 `parseParamTypes` 升级）、`PrepareExec`/`DeallocateExec` 无延迟执行、会话表预热与 SIEVE/read-TS 重试、`QueryString` 继承与路由器放行。合计 **6** 个分块跟踪新增函数（**94** 行 Go：`D09.16` 2、`D10.1` 1、`D12.12` 3）+ **2** 个 `D02.1` `Restore` 函数（**21** 行 Go）+ 3 条语法产生式，总计 **115** 行 Go（另不移植无生产调用方的 `ExecuteExec.{Next,Build}` 与 `executorBuilder.buildExecute`，见 §1.5）；桩棘轮净减 **4** 桩（`planner` `planbuilder.rs:666-667` `-2`、`executor` `compiler.rs:47-48` `-2`；若顺带消除 `plan_cache_utils.rs:772,791` 与 `session/src/glue.rs:126,146` 重复 `get_stmt_label` 则再净减 **4** 桩）；一次性解锁 **679** 条 `ExecuteStmt#N`（27 个文件）与全量 `PREPARE`（299 条）/`DEALLOCATE`（15 条）。
    - **WIP 预算**：当前仅 5 个块处于 `in-progress`（`D07.4`、`D08.6`、`D08.9`、`D10.1`、`D12.12`，上限 15），两切片所用分块跟踪块均在现有 WIP 集合或随 PR 直接标 `done` 合并，不增加长期 WIP。
 4. **范围边界（明确不纳入本 spec）**：
    - 系统变量 `SET <sysvar> = ...`（含 `SET @@sql_mode = @old_sql_mode` 等少数右侧引用 `@var` 的系统变量赋值，全套件仅 10 处）继续走原型 + 路由器同步链路，不改变系统变量既有行为；
    - 写路径语句（`INSERT`/`UPDATE`/`DELETE`/`REPLACE`/`DDL`/`LOAD DATA`/`IMPORT INTO`）在 `tidb-rs` 只读节点维持 `blocked-by:D02.2` / `X`（宪章第五条），不做写路径兼容；
-   - `SET @v = (SELECT ...)` 的标量子查询复用现有 `PlanCtx.eval_subquery_first_row` 钩子（当前返回既有 `blocked-by:D09.6` 桩，零新增桩），待 `EvalSubqueryFirstRow` 接入后自动生效。
+   - **子查询体内的用户变量赋值 `@a := ...`**（如 `SELECT EXISTS(SELECT @a := @a + 1), EXISTS(SELECT 1 FROM t)` 或 `SET @v = (SELECT @a := ...)`）：因 `#929` 的懒加载 read-TS 重试、SIEVE-miss 重试与 TiFlash 重规划均会重跑规划期 `EvalSubqueryFirstRow`，放行会导致 `@a` 重复递增；`PREPARE1` 维持路由器对子查询体内 `SetVar` 的拦截（见 §1.6）。
 5. **需要负责人决定的事项（宪章第九条核对）**：**无**。所有行为严格按 Go v8.5.8 源码与实机探针（`--store=unistore`）逐条对齐，不引入新例外，也不跳过任何 Go 语义（见 §5）。
 
 ---
@@ -98,7 +98,7 @@
      - 若 `!vars.is_system`（用户变量）：
        - 若右值为无表限定符的 `ast::Expr::Column(cn)`（`cn.name.table.l.is_empty()`，例如 `SET @a = hello_ident`），按 Go `:753-757` 用当前 `(charset, collation)` 转为字符串字面量 `ValueExpr(cn.name.name.o)`（实机已验证）；
        - 以单行 `LogicalTableDual { RowCount: 1 }` 为输入调用 `b.rewrite(vars.Value, mockTablePlan, None, true)`；
-       - 若 `possiblePlan` 非 `LogicalTableDual`（右值含子查询，如 `SET @a = (SELECT ...)`），按 Go `:768-782` 调用 `do_optimize` + `ctx.eval_subquery_first_row`（复用已有 `D09.6` 回调钩子，未注入时返回既有 `blocked("D09.6", ...)`）并将首行首列转为 `Constant`。
+       - 若 `possiblePlan` 非 `LogicalTableDual`（右值含子查询，如 `SET @a = (SELECT ...)`），按 Go `:768-782` 调用 `do_optimize` + `ctx.eval_subquery_first_row`（`#929` 合并后该回调在生产路径生效；`PREPARE1` 将 `Stmt::Set` 加入 `compiler::stmt_has_subquery` 并让 `Stmt::Set` 经过同一编译重试循环，确保子查询读取语句快照，见 §1.5）并将首行首列转为 `Constant`。
 2. **`PlanBuilder.buildPrepare` 与 `common_plans::Prepare`**（`pkg/planner/core/planbuilder.go:1607-1626`、`common_plans.go:214-219`）：
    - 构造 `common_plans::Prepare { base, schema: empty, output_names: empty, name, sql_text }`（实现 `PhysicalPlan`，新增 `PhysicalKind::Prepare`，`optimize.rs` 直通返回，`is_physical_plan_cacheable == false`）。
    - 若 `v.SQLVar != nil`（`PREPARE s FROM @var`）：按 `strings.ToLower(v.SQLVar.Name)` 查 `vars.GetUserVarVal`；若不存在则设 `SQLText = "NULL"`；若存在则调用 `val.ToString()`，若 `ToString()` 返回错误则按 Go `:1615-1618` 追加 warning 并设 `SQLText = "NULL"`（实机已验证 unset/`NULL` -> `1064 ... near "NULL"`，数值 `123` -> `1064 ... near "123"`）；
@@ -143,16 +143,23 @@
 4. **`QueryString`、慢日志与 `ResetContextOfStmt`**（`adapter.rs:762`、`select.rs:841`）：
    - `Execute` 计划增加 `stmt_text: String` 字段（来自外层 `ExecuteStmt` 的原始文本，二进制 `COM_STMT_EXECUTE` 为空字符串）；`ExecStmt::inherit_context_from_execute_stmt` 调用 `sctx.set_query_string(execute_plan.stmt_text)`，与 Go `adapter.go:647` 一致。
    - `ResetContextOfStmt`：`PrepareStmt`、`DeallocateStmt`、`SetStmt` 均走 Go `select.go:1182` 的 `default` 分支；`ExecuteStmt` 展开内层准备语句并复用其 `NormalizedSQL`/`SQLDigest`/`StmtText`，`crates/executor/src/select.rs:731-816` 已完整实现；慢日志对 `PREPARE`/`DEALLOCATE` 记录 `Txn_start_ts: 0`, `Prepared: false`, `Result_rows: 0`, `Succ: true`，对 `EXECUTE` 命中 PointGet 快速路径与实例级计划缓存的行为已在本地实机核对一致。
-5. **会话表预热与文本 `PREPARE` SIEVE-miss 重试（`crates/session/src/session.rs:250, 3556`）**：
-   - `load_stmt_tables` 新增 `ast::Stmt::Prepare(prep)` 分支：解析内层 SQL（若为 `SQLVar` 则先从 `sctx.vars.state.user_vars` 读值），提取其中引用的表名一并预热；解析失败则留给后续 `PrepareExec::next_with_sctx` 按 Go 顺序报错。
-   - 同步更新 `load_stmt_tables` 中的 `is_show` 判定（`session.rs:301-305`）：当 `Stmt::Execute` 包装已准备的 `SHOW` / `EXPLAIN SHOW` 或 `Stmt::Prepare` 包装 `SHOW` 时一并置位 `is_show = true`。
-   - **并发 DDL 下的 SIEVE-miss 重试**：二进制 `Session::prepare_stmt_bytes` 在 `handle_sieve_miss_retry` 循环内运行 `PrepareExec::next`（`session.rs:3556-3579`）；文本 `PREPARE` 在 `Session::execute_stmt_started` 中运行 `run_stmt` -> `PrepareExec::next_with_sctx` 时，对 `Stmt::Prepare` 同样接入有界 `handle_sieve_miss_retry`（因未提交前的 SIEVE miss 零状态变更，可直接异步预热缺失表后重试），与二进制 `COM_STMT_PREPARE` 行为一致。
+5. **会话表预热、`#929` 编译重试与 `EvalSubqueryFirstRow` 接入（`crates/session/src/session.rs`、`crates/executor/src/compiler.rs`）**：
+   - **`Stmt::Set` 接入 `#929` `EvalSubqueryFirstRow` 与编译重试循环（`PREPARE1`）**：
+     - `#929` 合并后，`EvalSubqueryFirstRow` 仅在 `compiler::stmt_may_eval_subquery` 返回 `true` 时挂载，而 `stmt_has_subquery` 当前没有 `Stmt::Set` 分支。`PREPARE1` 须为 `stmt_has_subquery` 补齐 `Stmt::Set` 分支（递归检查每项 `VariableAssignment.value` 是否含子查询），并确认 `Stmt::Set` 走同一套编译重试循环（`#929` 的懒加载 read-TS 重试与 SIEVE-miss 重试），使 `SET @v = (SELECT COUNT(*) FROM t)` 在 `REPEATABLE READ` 事务与自动提交下均正确读取语句/事务快照，且不因缺少回调而失败。
+   - **会话表预热与文本 `PREPARE` 重试（`PREPARE2`）**：
+     - `load_stmt_tables` 新增 `ast::Stmt::Prepare(prep)` 分支：解析内层 SQL（若为 `SQLVar` 则先从 `sctx.vars.state.user_vars` 读值），提取其中引用的表名一并预热；解析失败则留给后续 `PrepareExec::next_with_sctx` 按 Go 顺序报错。
+     - 同步更新 `load_stmt_tables` 中的 `is_show` 判定（`session.rs:301-305`）：当 `Stmt::Execute` 包装已准备的 `SHOW` / `EXPLAIN SHOW` 或 `Stmt::Prepare` 包装 `SHOW` 时一并置位 `is_show = true`。
+     - **并发 DDL 下的 SIEVE-miss 与 read-TS 重试**：二进制 `Session::prepare_stmt_bytes` 在 `handle_sieve_miss_retry` 循环内运行 `PrepareExec::next`（`session.rs:3556-3579`）；文本 `PREPARE` 在 `Session::execute_stmt_started` 中运行 `run_stmt` -> `PrepareExec::next_with_sctx` 时，对 `Stmt::Prepare` 同样接入有界 `handle_sieve_miss_retry`，并对 `PREPARE s FROM 'SET @v = (SELECT ...)'`（以及已返回 `true` 的 `EXECUTE`）确认 `EvalSubqueryFirstRow` 回调与 read-TS 重试循环均正确挂载，与二进制 `COM_STMT_PREPARE` / `#929` 行为一致。
 
 ### 1.6 路由器放行与回退语义（`crates/poc/session/src/router/`）
 
 1. **`precheck.rs`**：
-   - 在 `PREPARE1` 中移除 `Expr::Variable(v) if !v.is_system => Err("variable")` 拦截，改为递归检查 `v.value`（若为 `@a := expr` 赋值表达式则预检 `expr`，确保其中无未移植函数/窗口等）。
-   - 新增 `set_precheck(set)`：仅当 `set.variables.iter().all(|v| !v.is_system)` 时放行到新栈，并对每个赋值的 `value` 做表达式预检；任何包含系统变量的 `Stmt::Set` 仍返回 `Err(Reason::Kind)` 走原型 + 同步，确保 `SET <sysvar>` 零退化。
+   - **子查询体内保持拦截 `SetVar`（`PREPARE1`，与 `#929` 对齐）**：移除 `Expr::Variable(v) if !v.is_system => Err("variable")` 全面拦截时，`Walker` 须维护 `in_subquery: bool` 状态：
+     - 读取 `@var`（`v.value.is_none()`）在任意位置放行；
+     - 赋值 `@var := expr`（`v.value.is_some()`）仅在**外层**查询列表/`WHERE`/`HAVING`/`ORDER BY`（执行期求值，位于全部规划重试之后）放行，并递归预检 `expr`；
+     - **任何子查询体内（`in_subquery == true`，包括 `SET @v = (SELECT ...)` 内的子查询）出现 `@var := expr` 必须继续返回拦截错误（`Err("setvar in subquery")`）**！因为非相关子查询在规划期通过 `EvalSubqueryFirstRow` 执行，而 `#929` 的懒加载 read-TS 重试（双子查询中先执行 dual 子查询再遇 KV 子查询触发重试）、SIEVE-miss 重试和 TiFlash 重规划都会重跑规划，放行会导致 `SELECT EXISTS(SELECT @a := @a + 1), EXISTS(SELECT 1 FROM t)` 对 `@a` 递增两次（Go 仅递增一次）。`PREPARE1` 必须保持 `#929` 新增的路由器守卫测试（子查询内 `@a := @a + 1`、`sleep(0)`、`nextval` 留在原型）全绿。
+   - **收窄 `#929` 的 `@@tidb_current_ts` 预检条件**：为 `#929` 新增的 `tidb_current_ts` 变量名预检补上 `v.is_system &&`，避免用户变量 `@tidb_current_ts` 被误判为系统变量而踢出新栈。
+   - 新增 `set_precheck(set)`：仅当 `set.variables.iter().all(|v| !v.is_system)` 时放行到新栈，并对每个赋值的 `value` 做表达式预检（同样对子查询体内的 `@a := ...` 保持拦截）；任何包含系统变量的 `Stmt::Set` 仍返回 `Err(Reason::Kind)` 走原型 + 同步，确保 `SET <sysvar>` 零退化。
    - 在 `PREPARE2` 中新增 `prepare_precheck`、`execute_precheck`（预检 `using_vars`）、`deallocate_precheck`；`Router::candidate` 放行 `Stmt::Prepare`、`Stmt::Execute`、`Stmt::Deallocate` 以及纯用户变量 `Stmt::Set`。
    - `Router::ast_stmt_type` 补齐 `Stmt::Prepare` / `Stmt::Execute` / `Stmt::Deallocate` 指标分类。
 2. **原型边界与检查点恢复**：
@@ -247,26 +254,31 @@ Go 中 `expropt.SessionVarsPropReader.GetSessionVars(ctx)` 返回 `*variable.Ses
    - **`govec` 向量**：
      - 扩展 `expr` / `rewrite` 域覆盖全部 5 种类型（`Int`/`Real`/`Decimal`/`String`/`Time`）的 `GetVar`/`SetVar` 标量与向量化求值、`ETTimestamp`/`ETDuration` 落入 `SetStringVarSig`、`builtinSetTimeVarSig` 非严格模式 `handleInvalidTimeError`、`SELECT @x := NULL` 不覆盖、`convertReadonlyVarToConst`（含 `0x6162` 二进制字面量）、`GetInt`/`GetTime` 直接读取 vs `GetString`/`GetReal`/`GetDecimal` 转换、未定义变量 `GetVar` 默认 `Flen = 65535`、大小写不敏感读写；
      - 扩展 `basicexec`（或新增 `prepare` 域）验证 `SET @a = 1, @b = @a + 5`、`SET @a = NULL` 清除、`SET @a = bare_ident`、`SET @a = @@sql_mode`、`SELECT @acc := @acc + a FROM t ORDER BY id` 串行求值，确保 arm64 与 amd64（tracker CI）均 **0 diff**。
-   - **单元与路由测试**：`OptPropSessionVars` 规划期 + 求值期 provider 测试、`StmtCheckpoint` 恢复 `UserVars`（含 `values` 与 `types`）测试、纯用户变量 `SET @var` 走新栈而 `SET <sysvar>` 保持走原型同步测试、`SET @a = ?` 语法报错测试。
+   - **单元、路由与回滚测试**：
+     - `OptPropSessionVars` 规划期 + 求值期 provider 测试、`StmtCheckpoint` 恢复 `UserVars`（含 `values` 与 `types`）测试；
+     - 纯用户变量 `SET @var` 走新栈而 `SET <sysvar>` 保持走原型同步、`@tidb_current_ts` 用户变量不被误拦、子查询体内 `@a := @a + 1`（含 `SET @v = (SELECT @a := ...)`）保持拦截且 `#929` 路由器守卫测试全绿、`SET @a = ?` 语法报错测试；
+     - **用户变量写入阻断回滚测试**：(a) `fallback` 模式下 `SELECT @a := @a + 1 ...` 命中 `Blocked`（含 `open` 之后触发边界桩的场景与规划期写入 `UserVarType` 后阻断回退的场景）时 `@a` 保持原值与原类型不变；(b) `SET @a = 1, @b = <blocked expr>` 命中 `Blocked` 时 `@a` 不被提前写入。
+   - **真集群快照测试**：本地 patched TiKV 混合集群验证在显式 `REPEATABLE READ` 事务中执行 `SET @v = (SELECT COUNT(*) FROM t)` 时读取事务快照、不可见另一会话随后提交的 `INSERT`，与 Go v8.5.8 行为一致。
 2. **`PREPARE2` 验证**：
    - **`govec` 向量**：
      - `parser` 域新增 `PREPARE ... FROM '...'`、`PREPARE ... FROM @var`、`EXECUTE ... USING ...`、`DEALLOCATE PREPARE`、`DROP PREPARE` 的解析与 `Restore` 向量；
-     - `prepare` / `plancache` 域覆盖：大小写敏感语句名（`8111`）、参数个数不匹配（`8112`）、`PREPARE FROM @var`（已设/未设/`NULL`/数值）、多语句拒绝（`8115`）、嵌套 `PREPARE`/`EXECUTE`/`DEALLOCATE`（`1295`）、`USING` 中 `0x6162` 二进制字面量保持、`USING` 未定义变量求值为 `NULL`、同名重复 `PREPARE`、重复 `DEALLOCATE`（`8111`）、事务内立即 `DEALLOCATE`、`PREPARE` 内含 `EXPLAIN`/`SHOW`/`SET @a = ?`、实例级计划缓存命中与 `parseParamTypes`（含超 64 字节名截断与类型变化重编译）。
+     - `prepare` / `plancache` 域覆盖：大小写敏感语句名（`8111`）、参数个数不匹配（`8112`）、`PREPARE FROM @var`（已设/未设/`NULL`/数值）、多语句拒绝（`8115`）、嵌套 `PREPARE`/`EXECUTE`/`DEALLOCATE`（`1295`）、`USING` 中 `0x6162` 二进制字面量保持、`USING` 未定义变量求值为 `NULL`、同名重复 `PREPARE` 泄漏计数与达到 `max_prepared_stmt_count` 触发 `1461` 及后续 `DEALLOCATE` 报 `1105`（`#934` 向量）、重复 `DEALLOCATE`（`8111`）、事务内立即 `DEALLOCATE`、`PREPARE` 内含 `EXPLAIN`/`SHOW`/`SET @a = ?`/`SET @v = (SELECT ...)`、实例级计划缓存命中与 `parseParamTypes`（含超 64 字节名截断与类型变化重编译）。
    - **真集群端到端与 `ab integrationtest`**：
      - 本地 patched TiKV + Go TiDB v8.5.8 混合集群验证：`BEGIN; SET @v = 1; PREPARE ...; EXECUTE ... USING @v; DEALLOCATE PREPARE ...; COMMIT;`、慢日志 `QueryString`/`Prepared`/`Plan_from_cache`、并发 DDL 触发文本 `PREPARE` SIEVE-miss 重试、以及 `PREPARE s FROM 'INSERT ...'` 干净返回 `1235` 无 `"VS1 router bug"` 错误日志；
-     - 运行 `ab integrationtest` 对比 `planner/core/tests/prepare/prepare` 及抽样覆盖的 27 个含 `ExecuteStmt#N` 测试文件，报告实测 `unsupported → match` 与 `b_set_rejected → match` 增量。
+     - 运行 `ab integrationtest` 对比 `planner/core/tests/prepare/prepare` 及全部 27 个含 `ExecuteStmt#N` 的集成测试文件，在 PR 正文报告实测 `unsupported → match` 与 `b_set_rejected → match` 增量（验收门槛见 `tasks.md`）。
 
 ---
 
 ## 5. 已知行为说明与宪章第九条核对
 
-1. **同名 `PREPARE` 触发 `max_prepared_stmt_count`（`ERROR 1461`）时的 Go 既有行为（`dulao5/tidb-rs#934`，`upstream-pitfall` + `go-bug-kept`）**：
-   - Go `pkg/executor/prepared.go:152-158` 在调用 `AddPreparedStmt` 前先用新 ID 覆盖 `PreparedStmtNameToID[name]`；实机验证当达到上限报 `1461` 后，后续 `DEALLOCATE PREPARE <name>` 会因新 ID 不在 `PreparedStmts` 中而在 `prepared.go:211-215` 报 `1105: invalid PlanCacheStmt type`。
-   - `crates/executor/src/prepared.rs:151-163` 已与 Go 顺序完全一致，本 spec 的 `DeallocateExec.Next` 亦按 `prepared.go:205-226` 保持 Go v8.5.8 L1 对齐，并已登记追踪议题 `dulao5/tidb-rs#934`（`go-bug-kept`）。
+1. **同名重复 `PREPARE` 泄漏旧语句 ID 并在达到 `max_prepared_stmt_count` 时触发 `1461` / `1105`（`dulao5/tidb-rs#934`，`upstream-pitfall` + `go-bug-kept`）**：
+   - **根因（语句泄漏）**：Go `pkg/executor/prepared.go:149-163` 在重复 `PREPARE s1` 时分配新 ID 并直接覆盖 `PreparedStmtNameToID["s1"] = id`，**从未将旧 ID 从 `PreparedStmts` 中删除**（Go 中唯一删除者是 `prepared.go:207-226` 的 `DeallocateExec.Next`）。因此每次同名重 `PREPARE` 都会永久泄漏一条预处理语句（及其计划缓存项）直至会话关闭，且每个泄漏条目都计入 `max_prepared_stmt_count`（`pkg/sessionctx/variable/session.go:2798-2810`）。这正是实机探针中仅使用 3 个语句名就触发 `1461` 的根因（MySQL 会隐式释放同名旧语句并成功）。
+   - **衍生症状（`1105`）**：因 `PrepareExec.Next` 在调用 `AddPreparedStmt` 之前就覆盖了 `PreparedStmtNameToID[name]`，当 `AddPreparedStmt` 报 `1461` 拒绝新 ID 后，映射表指向不存在的新 ID，后续 `DEALLOCATE PREPARE <name>` 在 `prepared.go:211-215` 报 `1105: invalid PlanCacheStmt type`。
+   - 依宪章第一条与第九条 3（资源计数与泄漏行为保持 Go 对等），`crates/executor/src/prepared.rs:151-163` 与 `DeallocateExec.Next` 维持 Go v8.5.8 L1 对齐，已登记 `dulao5/tidb-rs#934`（`go-bug-kept`）并在 §4.2 增加连续 `N` 次同名 `PREPARE` 计数/报错回归向量。
 2. **`SET <sysvar> = @uservar`（全套件 10 处）**：
    - 因系统变量 `SET` 仍由路由器送往原型并同步，而原型不支持读取新栈用户变量，这 10 处语句在 `B2` 阶段继续由原型返回 `1235`（符合宪章第五条），待后续系统变量 `SetExecutor.setSysVariable` 迁入新栈后自然解决。
-3. **`SET @v = (SELECT ...)`（全套件 3 处）**：
-   - 严格按 Go `planbuilder.go:768-782` 走 `PlanCtx.eval_subquery_first_row`；在 `EvalSubqueryFirstRow` 接入前诚实返回既有 `blocked-by:D09.6`（零新增桩）。
+3. **`SET @v = (SELECT ...)`（全套件 3 处）与 `#929` 衔接**：
+   - `#929`（`EvalSubqueryFirstRow` + 懒加载 read-TS 重试）合入后，`SET @v = (SELECT ...)` 在 `PREPARE1` 中**直接可用**（而非保持 `blocked-by:D09.6`）：通过将 `Stmt::Set` 纳入 `stmt_has_subquery` 并走同一编译重试循环，保证子查询正确读取语句/事务快照；仅当子查询体内自身含 `@a := ...` 时由路由器拦截（§1.6）。
 4. **宪章第九条核对**：无需要负责人决定的事项（不涉及新增/修改架构例外、无上游 bug 偏离、无范围外删减）。
 
 ---
