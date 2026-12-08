@@ -350,7 +350,8 @@ impl Executor for ProjectionExec {
 
 impl ProjectionExec {
     // go: ProjectionExec.open L1
-    pub(crate) fn open_inner(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    pub(crate) fn open_inner(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.eval_state = ctx.eval_state.clone();
         self.prepared = false;
         self.parent_req_rows
             .store(self.max_chunk_size() as i64, Ordering::SeqCst);
@@ -539,7 +540,7 @@ impl ProjectionExec {
                 output_rx: worker_output_rx,
                 mem_tracker: Arc::clone(&mem_tracker),
                 alloc: alloc.clone(),
-                eval_state: EvalState::new(),
+                eval_state: ctx.eval_state.clone(),
                 rpn: RpnState::default(),
             });
             worker_chs.push((input_tx, worker_output_tx));

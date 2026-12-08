@@ -515,6 +515,7 @@ impl HashAggExec {
             ));
         }
         self.prepared = false;
+        self.eval_state = ctx.eval_state.clone();
         self.runtime_stats_coll = ctx.stmt.runtime_stats_coll.clone();
 
         // Drop any tracked state left by an earlier Open without Close before resetting the
@@ -700,7 +701,7 @@ impl HashAggExec {
                     partial_results_map,
                     group_by_items: self.group_by_items.clone(),
                     group_key_buf,
-                    eval_state: EvalState::default(),
+                    eval_state: self.eval_state.clone(),
                     rpn: RpnState::default(),
                 },
                 input_rx,

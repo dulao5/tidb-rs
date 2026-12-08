@@ -1014,8 +1014,7 @@ async fn index_reader_required_rows() {
 /// Go `TestMergeJoinRequiredRows`: an outer join without filters pushes the rows `Next` still
 /// needs down to the outer child (`fetchNextOuterGroup`), so the outer data source returns
 /// exactly the required rows of each call. Go draws the required rows at random; here they
-/// come from a fixed sequence. Go's LeftOuterSemi / AntiLeftOuterSemi cases need their
-/// joiners (VS-Subquery): building them is a `blocked` error, checked instead.
+/// come from a fixed sequence across all four outer/semi join types.
 #[tokio::test]
 async fn merge_join_required_rows() {
     use tidb_planner::logicalop::logical_join::JoinType;
@@ -1027,7 +1026,12 @@ async fn merge_join_required_rows() {
         })
     };
     let mut seed = 20261205u64;
-    for join_type in [JoinType::RightOuterJoin, JoinType::LeftOuterJoin] {
+    for join_type in [
+        JoinType::RightOuterJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::LeftOuterSemiJoin,
+        JoinType::AntiLeftOuterSemiJoin,
+    ] {
         let mut ctx = default_ctx();
         let max_chunk_size = ctx.vars.max_chunk_size as usize;
         let required: Vec<usize> = (0..100)
@@ -1065,21 +1069,6 @@ async fn merge_join_required_rows() {
         }
         executor.close().await.unwrap();
         check_num_next_called(&outer_next_called, &required).unwrap();
-    }
-
-    for join_type in [JoinType::LeftOuterSemiJoin, JoinType::AntiLeftOuterSemiJoin] {
-        let mut ctx = default_ctx();
-        let (inner_src, _) = new_required_rows_data_source(&ctx, 1, None);
-        let (outer_src, _) = new_required_rows_data_source(&ctx, 1, None);
-        let err = build_merge_join_exec(
-            &mut ctx,
-            join_type,
-            Box::new(inner_src),
-            Box::new(outer_src),
-        )
-        .err()
-        .unwrap();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.6"), "{err}");
     }
 }
 

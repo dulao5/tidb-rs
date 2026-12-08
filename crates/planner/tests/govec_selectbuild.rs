@@ -1161,6 +1161,7 @@ fn run_winop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                 in_explain_stmt: false,
                 warn_handler: None,
                 extra_warnghandler: None,
+                corr_values: None,
             };
             let ectx = ctx.eval_ctx();
             let dump_bound_op = |b: Option<&mut FrameBound>| -> Result<Value, Error> {

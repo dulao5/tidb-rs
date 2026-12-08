@@ -181,6 +181,7 @@ impl StreamAggExec {
     /// bytes they still hold.
     // go: StreamAggExec.OpenSelf L2 (A1: the tracker comes before the partial results, whose estimated memDelta is not kept; no failpoint)
     pub fn open_self(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.eval_state = ctx.eval_state.clone();
         let child_result = exec::try_new_cache_chunk(self.base.base.meta.children(0).as_ref());
         self.executed = false;
         self.is_child_return_empty = true;

@@ -141,6 +141,7 @@ impl Executor for MergeJoinExec {
         }
 
         self.core.ctx.max_chunk_size = self.max_chunk_size().max(0) as usize;
+        self.core.set_eval_state(ctx.eval_state.clone());
         let core = &mut self.core;
         let meta = &mut self.base.base.meta;
         let inner_child = meta.children(core.inner_table.child_index as isize);

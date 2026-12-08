@@ -1762,6 +1762,7 @@ impl SessionCore {
                 extra_warnghandler: Some(
                     Arc::clone(&sc.extra_warn_handler) as tidb_base::contextutil::WarnAppenderRef
                 ),
+                corr_values: None,
             })
         });
         cached

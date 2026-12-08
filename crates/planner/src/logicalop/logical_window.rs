@@ -191,8 +191,9 @@ impl FrameBound {
             let expr_ctx = ctx.get_expr_ctx();
             let eval_ctx = expr_ctx.get_eval_ctx();
             let client = ctx.get_client();
+            let eval_state = EvalState::from_corr_values(ctx.corr_values.clone());
             let mut range_frame =
-                expressions_to_pb_list(&*eval_ctx, &EvalState::new(), &self.calc_funcs, &*client)?;
+                expressions_to_pb_list(&*eval_ctx, &eval_state, &self.calc_funcs, &*client)?;
             pb_bound.set_frame_range(range_frame.swap_remove(0));
             pb_bound.set_cmp_data_type(self.cmp_data_type);
         }

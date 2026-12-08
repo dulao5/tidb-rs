@@ -483,6 +483,7 @@ fn build_pb_ctx(ctx: &PlanCtx<'_>) -> BuildPBContext {
         in_explain_stmt: false,
         warn_handler: None,
         extra_warnghandler: None,
+        corr_values: None,
     }
 }
 

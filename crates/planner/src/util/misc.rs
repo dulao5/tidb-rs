@@ -379,12 +379,18 @@ pub fn get_push_down_ctx(pctx: &dyn PlanContext) -> PushDownContext<'static> {
 /// GetPushDownCtxFromBuildPBContext creates a PushDownContext from BuildPBContext
 // go: GetPushDownCtxFromBuildPBContext L1
 pub fn get_push_down_ctx_from_build_pb_context(bctx: &BuildPBContext) -> PushDownContext<'static> {
-    new_push_down_context(
+    let ctx = new_push_down_context(
         bctx.get_expr_ctx().get_eval_ctx(),
         bctx.get_client(),
         bctx.in_explain_stmt,
         bctx.warn_handler.clone(),
         bctx.extra_warnghandler.clone(),
         bctx.group_concat_max_len,
-    )
+    );
+    match &bctx.corr_values {
+        Some(corr) => ctx.with_owned_eval_state(tidb_expression::EvalState::from_corr_values(
+            Some(Arc::clone(corr)),
+        )),
+        None => ctx,
+    }
 }

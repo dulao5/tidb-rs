@@ -694,6 +694,16 @@ enum BodyEnd {
 }
 
 impl MergeJoinCore {
+    /// Propagates the correlated-column evaluation state into the merge join core, its joiner,
+    /// and both merge tables (N4 §3.4).
+    // glue: N4 §3.4 correlated evaluation state propagation into MergeJoinCore
+    pub fn set_eval_state(&mut self, st: EvalState) {
+        self.joiner.set_eval_state(st.clone());
+        self.inner_table.eval_state = st.clone();
+        self.outer_table.eval_state = st.clone();
+        self.eval_state = st;
+    }
+
     /// The start of a `Next` call (after `req.Reset()`).
     // glue: the entry of MergeJoinExec.Next's loop (the phase of the resumable core)
     pub fn begin_next(&mut self) {

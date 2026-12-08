@@ -26,8 +26,8 @@ use tidb_execdetails::execdetails::{
     BasicRuntimeStats, RuntimeStats, RuntimeStatsColl, TpIndexLookUpRunTimeStats, format_duration,
 };
 use tidb_expression::context::BuildContext;
-use tidb_expression::util::extract_cor_columns;
-use tidb_expression::{Column, Expr, ExprRef, Schema};
+use tidb_expression::util::substitute_cor_col2_constant;
+use tidb_expression::{Column, EvalState, Schema};
 use tidb_infoschema::context::MetaOnlyInfoSchema;
 use tidb_infoschema::table::{PhysicalTable, TableRef};
 use tidb_kv::copr::RateLimit;
@@ -113,20 +113,12 @@ pub fn close_all(objs: &mut [Option<&mut dyn Closeable>]) -> Result<(), Error> {
     }
 }
 
-// glue: helper to detect deferred constants before SubstituteCorCol2Constant (re-homed to D10.1)
-fn has_deferred_constant(expr: &ExprRef) -> bool {
-    match expr.as_ref() {
-        Expr::Constant(c) => c.deferred_expr.is_some(),
-        Expr::ScalarFunction(sf) => sf.get_args().iter().any(has_deferred_constant),
-        _ => false,
-    }
-}
-
 /// rebuildIndexRanges will be called if there's correlated column in access conditions.
 /// We will rebuild the range by substituting correlated column with the constant.
-// go: rebuildIndexRanges L2 (expression.SubstituteCorCol2Constant stops at D10.1, matching PhysicalTableScan.ResolveCorrelatedColumns)
+// go: rebuildIndexRanges L2 (correlated column values come from EvalState st, N4 §3.4)
 pub fn rebuild_index_ranges(
-    _ectx: &dyn BuildContext,
+    ectx: &dyn BuildContext,
+    st: &EvalState,
     rctx: &RangerContext,
     is: &PhysicalIndexScan,
     idx_cols: &[Arc<Column>],
@@ -134,13 +126,8 @@ pub fn rebuild_index_ranges(
 ) -> Result<Vec<Range>, Error> {
     let mut access = Vec::with_capacity(is.access_condition.len());
     for cond in &is.access_condition {
-        if !extract_cor_columns(cond).is_empty() || has_deferred_constant(cond) {
-            return Err(blocked(
-                "D10.1",
-                "expression.SubstituteCorCol2Constant in rebuildIndexRanges",
-            ));
-        }
-        access.push(Arc::clone(cond));
+        let new_cond = substitute_cor_col2_constant(ectx, st, cond)?;
+        access.push(new_cond);
     }
     // All of access conditions must be used to build ranges, so we don't limit range memory usage.
     let (ranges, _, remained_conds) =
@@ -318,7 +305,7 @@ impl IndexReaderExecutor {
 
     /// Open implements the Executor Open interface.
     // go: IndexReaderExecutor.Open L1 [M-GOCTX]
-    pub async fn open_impl(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if self.cor_col_in_access {
             let is = self.plans[0]
                 .as_any()
@@ -326,6 +313,7 @@ impl IndexReaderExecutor {
                 .expect("IndexReaderExecutor.plans[0] must be PhysicalIndexScan");
             self.ranges = rebuild_index_ranges(
                 &*self.ctx.ectx,
+                &ctx.eval_state,
                 &self.ctx.rctx,
                 is,
                 &self.idx_cols,
@@ -347,7 +335,8 @@ impl IndexReaderExecutor {
         // Build kvRanges considering both partitions and groupedRanges.
         let kv_ranges = self.build_kv_ranges_for_index_reader()?;
         let kv_ctx = kv_ctx_from_dctx(&self.ctx.dctx);
-        self.open_with_kv_ranges(&kv_ctx, kv_ranges).await
+        self.open_with_kv_ranges(&kv_ctx, &ctx.eval_state, kv_ranges)
+            .await
     }
 
     /// buildKVRangesForIndexReader builds kvRanges for IndexReaderExecutor considering both
@@ -416,14 +405,16 @@ impl IndexReaderExecutor {
     }
 
     /// open sends the DAG request(s) for precomputed `kv_ranges` (also called directly by IndexJoin).
-    // go: IndexReaderExecutor.open L2 (closes previously opened SelectResults on mid-loop error, spec §10.3)
+    // go: IndexReaderExecutor.open L2 (closes previously opened SelectResults on mid-loop error, spec §10.3; correlated values from EvalState, N4 §3.4)
     pub async fn open_with_kv_ranges(
         &mut self,
         ctx: &tidb_kv::Context,
+        st: &EvalState,
         mut kv_ranges: Vec<KeyRange>,
     ) -> Result<(), Error> {
         if self.cor_col_in_filter {
-            let execs = construct_list_based_dist_exec(&self.ctx.build_pb_ctx, &self.plans)?;
+            let pb_ctx = self.ctx.build_pb_ctx.with_corr_values(st.corr_values());
+            let execs = construct_list_based_dist_exec(&pb_ctx, &self.plans)?;
             self.dag_pb.set_executors(execs.into());
         }
 
@@ -1419,6 +1410,7 @@ impl IndexLookUpExecutor {
             };
             self.ranges = rebuild_index_ranges(
                 self.ctx.table_ctx.ectx.as_ref(),
+                &ctx.eval_state,
                 &self.ctx.table_ctx.rctx,
                 is,
                 &self.idx_cols,
@@ -1508,8 +1500,8 @@ impl IndexLookUpExecutor {
         Ok(())
     }
 
-    // go: IndexLookUpExecutor.open L2 (watch channel + oneshot result channel, M-CH, M-GOCTX)
-    pub fn open_internal(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    // go: IndexLookUpExecutor.open L2 (watch channel + oneshot result channel, M-CH, M-GOCTX; correlated values from ExecCtx.eval_state, N4 §3.4)
+    pub fn open_internal(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         self.init_runtime_stats();
         let tracker = match &self.mem_tracker {
             Some(t) => {
@@ -1527,21 +1519,30 @@ impl IndexLookUpExecutor {
         }
 
         if self.cor_col_in_idx_side {
+            let pb_ctx = self
+                .ctx
+                .table_ctx
+                .build_pb_ctx
+                .with_corr_values(ctx.eval_state.corr_values());
             let execs = if self.index_look_up_push_down {
                 construct_list_based_dist_exec_for_un_nature_order_plans(
-                    &self.ctx.table_ctx.build_pb_ctx,
+                    &pb_ctx,
                     &self.idx_plans,
                     &self.idx_plan_un_nature_orders,
                 )?
             } else {
-                construct_list_based_dist_exec(&self.ctx.table_ctx.build_pb_ctx, &self.idx_plans)?
+                construct_list_based_dist_exec(&pb_ctx, &self.idx_plans)?
             };
             self.dag_pb.set_executors(execs.into());
         }
 
         if self.cor_col_in_tbl_side {
-            let execs =
-                construct_list_based_dist_exec(&self.ctx.table_ctx.build_pb_ctx, &self.tbl_plans)?;
+            let pb_ctx = self
+                .ctx
+                .table_ctx
+                .build_pb_ctx
+                .with_corr_values(ctx.eval_state.corr_values());
+            let execs = construct_list_based_dist_exec(&pb_ctx, &self.tbl_plans)?;
             self.table_request.set_executors(execs.into());
         }
 
@@ -3276,13 +3277,13 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeLonglong};
-    use tidb_expression::CorrelatedColumn;
     use tidb_expression::constant::Constant;
     use tidb_expression::evaluator::new_evaluator_suite;
     use tidb_expression::expression::EvalState;
     use tidb_expression::scalar_function::ast_func as ast;
     use tidb_expression::scalar_function::new_function;
     use tidb_expression::schema::new_schema;
+    use tidb_expression::{CorrelatedColumn, Expr};
     use tidb_memory::sqlkiller::QueryInterrupted;
     use tidb_model::{
         DBInfo, IndexColumn, PartitionInfo, StatePublic, TableCacheStatusEnable, TableInfo,
@@ -3926,7 +3927,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
 
-        // 4. Correlated column in access condition -> blocked-by:D10.1
+        // 4. Correlated column in access condition builds cleanly with cor_col_in_access = true.
         {
             let (tbl, mut plan) =
                 make_index_table_and_plan(vec![int_range(1, 10)], vec![], vec![], &[0]);
@@ -3951,13 +3952,10 @@ mod tests {
             let is = make_info_schema(tbl).await;
             let mut s = MockSession::new(100);
             let mut b = new_executor_builder(&s, Some(is), Arc::new(TelemetryInfo::default()));
-            assert!(b.build_index_reader(&mut s, &plan).await.is_none());
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D10.1")
-            );
-            assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names().is_empty());
+            let exec = b.build_index_reader(&mut s, &plan).await;
+            assert!(exec.is_some(), "unexpected error: {:?}", b.err);
+            assert!(b.err.is_none());
+            assert!(exec.unwrap().cor_col_in_access);
         }
     }
 
@@ -4889,7 +4887,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
-        // 4. Correlated column in access condition -> blocked-by:D10.1
+        // 4. Correlated column in access condition builds cleanly with cor_col_in_access = true.
         {
             let (tbl, mut plan) = make_lookup_table_and_plan(true, false, false);
             let mut scan = plan.index_plans[0]
@@ -4913,14 +4911,10 @@ mod tests {
             let mut s = MockSession::new(100);
             let ti = Arc::new(TelemetryInfo::default());
             let mut b = new_executor_builder(&s, Some(is), Arc::clone(&ti));
-            assert!(b.build_index_look_up_reader(&mut s, &plan).await.is_none());
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D10.1")
-            );
-            assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names().is_empty());
-            assert!(s.vars.stmt_ctx().table_ids().is_empty());
+            let exec = b.build_index_look_up_reader(&mut s, &plan).await;
+            assert!(exec.is_some(), "unexpected error: {:?}", b.err);
+            assert!(b.err.is_none());
+            assert!(exec.unwrap().cor_col_in_access);
         }
     }
 

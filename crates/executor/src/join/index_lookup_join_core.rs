@@ -143,11 +143,11 @@ pub fn finish_outer_task(
     outer_ctx: &OuterCtx,
     fctx: &OuterFilterCtx,
     outer_exec: &dyn Executor,
+    st: &EvalState,
 ) -> Result<(), Error> {
     let num_chks = task.outer_result.num_chunks();
     if !outer_ctx.filter.is_empty() {
         let mut outer_match_all = vec![Vec::new(); num_chks];
-        let st = EvalState::new();
         let mut rpn = RpnState::default();
         for (i, slot) in outer_match_all.iter_mut().enumerate() {
             let chk = task.outer_result.get_chunk_mut(i);
@@ -155,7 +155,7 @@ pub fn finish_outer_task(
             task.mem_tracker.consume(outer_match.capacity() as i64)?;
             *slot = vectorized_filter(
                 &*fctx.eval_ctx,
-                &st,
+                st,
                 &mut rpn,
                 fctx.enable_vectorized_expression,
                 &outer_ctx.filter,

@@ -229,7 +229,8 @@ impl HashJoinV1Exec {
             (c1, c0)
         };
 
-        let build_worker = self.build_worker.take().expect("checked by start");
+        let mut build_worker = self.build_worker.take().expect("checked by start");
+        build_worker.eval_state = ctx.eval_state.clone();
         let h_ctx = HashContext {
             all_types: self.ctx_v1.build_types.clone(),
             key_col_idx: build_worker.build_key_col_idx.clone(),
@@ -403,6 +404,7 @@ impl HashJoinV1Exec {
             let mut w = self.probe_workers[i]
                 .take()
                 .expect("the probe workers are back after Close");
+            w.set_eval_state(ctx.eval_state.clone());
             w.begin(&self.ctx_v1, Arc::clone(build_side));
             let ctx2 = ctx.clone();
             let base2 = base.clone();

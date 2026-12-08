@@ -11,13 +11,14 @@
 //! - `BuildPBContext` is a plain struct; Go's struct copy in `Detach` is `Clone` (the shared
 //!   interface values are `Arc`s, as Go copies the interface pointers).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::contextutil::WarnAppenderRef;
 use tidb_kv::kv::{Client, Storage};
 use tidb_model::TableItemID;
+use tidb_types::datum::Datum;
 
 use crate::exprctx::{BuildContextRef, ExprContextRef};
 use crate::ranger::context::RangerContext;
@@ -119,6 +120,9 @@ pub struct BuildPBContext {
     pub warn_handler: Option<WarnAppenderRef>,
     /// ExtraWarnghandler receives the extra warnings (Go's spelling of the field).
     pub extra_warnghandler: Option<WarnAppenderRef>,
+    /// Correlated column values by slot (`EvalState` map) used when rebuilding pushed-down
+    /// DAG requests under an Apply executor (N4 §3.4). `None` at plan time.
+    pub corr_values: Option<Arc<HashMap<i64, Datum>>>,
 }
 
 impl BuildPBContext {
@@ -132,6 +136,18 @@ impl BuildPBContext {
     // go: BuildPBContext.GetClient L1
     pub fn get_client(&self) -> Arc<dyn Client> {
         Arc::clone(&self.client)
+    }
+
+    /// Clones this context with the correlated-column evaluation values for the current
+    /// Apply outer row (N4 §3.4).
+    // glue: N4 §3.4 correlated evaluation state for ToPB
+    pub fn with_corr_values(
+        &self,
+        corr_values: Option<Arc<HashMap<i64, Datum>>>,
+    ) -> BuildPBContext {
+        let mut new_ctx = self.clone();
+        new_ctx.corr_values = corr_values;
+        new_ctx
     }
 
     /// Detach detaches this context from the session context.

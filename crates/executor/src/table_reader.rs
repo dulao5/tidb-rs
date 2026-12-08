@@ -28,6 +28,8 @@ use tidb_kv::kv::Request;
 use tidb_memory::tracker::{Tracker, new_tracker};
 use tidb_model::{ColumnInfo, find_column_info_by_id};
 use tidb_parser::types::FieldType;
+use tidb_planner::core::find_best_task::group_ranges_by_cols;
+use tidb_planner::core::physical_plans::PhysicalTableScan;
 use tidb_planner::util::byitem::ByItems;
 use tidb_sessionctx::distsql_ctx::DistSQLContext;
 use tidb_sessionctx::exprctx::ExprContextRef;
@@ -279,8 +281,8 @@ impl TableReaderExecutor {
     }
 
     /// Open initializes necessary variables for using this executor.
-    // go: TableReaderExecutor.Open L2 (corColInAccess stops at blocked-by:D10.1; Drop closes partial SelectResults on error)
-    pub async fn open_impl(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    // go: TableReaderExecutor.Open L2 (Drop closes partial SelectResults on error; correlated column values come from ExecCtx.eval_state, N4 §3.4)
+    pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if let Some(t) = &self.mem_tracker {
             t.reset()?;
         } else {
@@ -292,15 +294,19 @@ impl TableReaderExecutor {
 
         if self.cor_col_in_filter {
             // If there's correlated column in filter, need to rewrite dagPB
+            let pb_ctx = self
+                .ctx
+                .build_pb_ctx
+                .with_corr_values(ctx.eval_state.corr_values());
             if self.store_type == TiFlash {
                 let table_plan = self
                     .table_plan
                     .as_ref()
                     .expect("TableReaderExecutor.table_plan");
-                let mut execs = construct_tree_based_dist_exec(&self.ctx.build_pb_ctx, table_plan)?;
+                let mut execs = construct_tree_based_dist_exec(&pb_ctx, table_plan)?;
                 self.dag_pb.set_root_executor(execs.remove(0));
             } else {
-                let execs = construct_list_based_dist_exec(&self.ctx.build_pb_ctx, &self.plans)?;
+                let execs = construct_list_based_dist_exec(&pb_ctx, &self.plans)?;
                 self.dag_pb.set_executors(execs.into());
             }
         }
@@ -308,11 +314,15 @@ impl TableReaderExecutor {
             self.dag_pb.set_collect_execution_summaries(true);
         }
         if self.cor_col_in_access {
-            // glue: stub, blocked-by:D10.1 (PhysicalTableScan.ResolveCorrelatedColumns / GroupRangesByCols)
-            return Err(blocked(
-                "D10.1",
-                "PhysicalTableScan.ResolveCorrelatedColumns (correlated column in TableReader access condition)",
-            ));
+            let ts = self.plans[0]
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()
+                .expect("TableReaderExecutor.plans[0] must be PhysicalTableScan");
+            self.ranges = ts.resolve_correlated_columns(&self.ctx.rctx, &ctx.eval_state)?;
+            // Rebuild groupedRanges if it was originally set
+            if !self.group_by_col_idxs.is_empty() {
+                self.grouped_ranges = group_ranges_by_cols(&self.ranges, &self.group_by_col_idxs)?;
+            }
         }
 
         self.result_handler = Some(TableResultHandler::default());
@@ -1457,7 +1467,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
-        // 5. Correlated column in access condition -> D10.1
+        // 5. Correlated column in access condition builds successfully with cor_col_in_access = true.
         {
             let mut s = MockSession::new(10);
             let mut plan = make_table_reader_plan(Arc::clone(&tbl), vec![], false, false);
@@ -1478,8 +1488,9 @@ mod tests {
                 Some(Arc::clone(&is)),
                 Arc::new(TelemetryInfo::default()),
             );
-            assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
-            assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D10.1"));
+            let exec = b.build(&mut s, Some(&plan_ref)).await;
+            assert!(exec.is_some(), "unexpected error: {:?}", b.err);
+            assert!(b.err.is_none());
         }
 
         // 6. Multi-group grouped_ranges -> D07.3

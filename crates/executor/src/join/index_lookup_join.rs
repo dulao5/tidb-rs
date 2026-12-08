@@ -394,7 +394,7 @@ impl IndexLookUpJoin {
                 stats: self.stats.clone(),
                 mem_tracker,
                 stmt: Arc::clone(&ctx.stmt),
-                eval_state: EvalState::new(),
+                eval_state: ctx.eval_state.clone(),
             },
             reader_builder: Arc::clone(&self.reader_builder),
             finished: Arc::clone(&self.finished),
@@ -643,6 +643,7 @@ impl OuterWorker {
             &self.outer_ctx,
             &self.filter_ctx,
             self.executor.as_ref(),
+            &ctx.eval_state,
         )?;
         Ok(Some(task))
     }
@@ -986,6 +987,7 @@ impl Executor for IndexLookUpJoin {
             self.stats = Some(stats);
         }
         self.stmt_runtime_stats_coll = ctx.stmt.runtime_stats_coll.clone();
+        self.core.joiner.set_eval_state(ctx.eval_state.clone());
         self.cancel = None;
         Ok(())
     }
