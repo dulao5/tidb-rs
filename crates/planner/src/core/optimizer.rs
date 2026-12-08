@@ -61,6 +61,7 @@ use crate::core::rule_aggregation_elimination::AggregationEliminator;
 use crate::core::rule_aggregation_push_down::AggregationPushDownSolver;
 use crate::core::rule_aggregation_skew_rewrite::SkewDistinctAggRewriter;
 use crate::core::rule_column_pruning::ColumnPruner;
+use crate::core::rule_decorrelate::DecorrelateSolver;
 use crate::core::rule_derive_topn_from_window::DeriveTopNFromWindow;
 use crate::core::rule_eliminate_projection::{ProjectionEliminator, eliminate_physical_projection};
 use crate::core::rule_inject_extra_projection::inject_extra_projection;
@@ -69,6 +70,7 @@ use crate::core::rule_outer_to_inner_join::ConvertOuterToInnerJoin;
 use crate::core::rule_predicate_push_down::PPDSolver;
 use crate::core::rule_predicate_simplification::PredicateSimplification;
 use crate::core::rule_result_reorder::ResultReorder;
+use crate::core::rule_semi_join_rewrite::SemiJoinRewriter;
 use crate::core::rule_topn_push_down::PushDownTopNOptimizer;
 use crate::core::task::get_avg_row_size;
 use crate::core::task_base::Task;
@@ -119,18 +121,6 @@ impl LogicalOptRule for UnportedRule {
 const GC_SUBSTITUTER: UnportedRule = UnportedRule {
     name: "generate_column_substitute",
     block: "D09.13",
-};
-// glue: blocked-by:D09.6 (DecorrelateSolver.Optimize: subqueries)
-// glue: blocked-by:D09.6 (DecorrelateSolver.Name: subqueries)
-const DECORRELATE_SOLVER: UnportedRule = UnportedRule {
-    name: "decorrelate",
-    block: "D09.6",
-};
-// glue: blocked-by:D09.6 (SemiJoinRewriter.Optimize: subqueries)
-// glue: blocked-by:D09.6 (SemiJoinRewriter.Name: subqueries)
-const SEMI_JOIN_REWRITER: UnportedRule = UnportedRule {
-    name: "semi_join_rewrite",
-    block: "D09.6",
 };
 // glue: blocked-by:D09.6 (CorrelateSolver.Optimize: subqueries)
 // glue: blocked-by:D09.6 (CorrelateSolver.Name: subqueries)
@@ -210,8 +200,8 @@ pub fn opt_rule_list() -> [&'static dyn LogicalOptRule; 26] {
         &ColumnPruner,
         &ResultReorder,
         &BuildKeySolver,
-        &DECORRELATE_SOLVER,
-        &SEMI_JOIN_REWRITER,
+        &DecorrelateSolver,
+        &SemiJoinRewriter,
         &AggregationEliminator,
         &SkewDistinctAggRewriter,
         &ProjectionEliminator,

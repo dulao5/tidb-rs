@@ -85,9 +85,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries: the remaining 25 are correlated EXISTS/IN/NOT EXISTS/NOT IN index join
-    // records waiting for DecorrelateSolver (D09.6 PR 3; 7 uncorrelated IN records now pass).
-    ("D09.6", 25),
     // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
     // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
     ("D10.3", 54),
@@ -750,6 +747,11 @@ fn with_built(
     ctx.client = Some(Arc::new(MockClient));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let p = builder.build(&mut ctx, &stmt)?;
+        // Matches Go's `fbBuild` (`govec/domains/findbest.go:533`), which checks `fbSupported`
+        // on the unoptimized logical plan before calling `DoOptimize`.
+        if let Some(tp) = fb_supported(&ctx, p) {
+            return Ok(json!({"unsupported": tp}));
+        }
         let flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag());
         f(&mut ctx, flag, p)
     }));
@@ -777,6 +779,29 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
             Ok(json!({ "plan": dump(ctx, &*plan) }))
         },
     )
+}
+
+fn fb_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<&'static str> {
+    let node = ctx.arena.get(p);
+    match node.kind() {
+        LogicalKind::DataSource
+        | LogicalKind::Selection
+        | LogicalKind::Projection
+        | LogicalKind::Limit
+        | LogicalKind::Sort
+        | LogicalKind::TableDual
+        | LogicalKind::TopN
+        | LogicalKind::Window
+        | LogicalKind::Aggregation
+        | LogicalKind::Join => {}
+        _ => return Some(node.tp()),
+    }
+    for &c in node.children() {
+        if let Some(tp) = fb_supported(ctx, c) {
+            return Some(tp);
+        }
+    }
+    None
 }
 
 fn first_data_source(ctx: &PlanCtx<'_>, p: PlanId) -> Option<PlanId> {
@@ -995,7 +1020,7 @@ fn govec_findbest() {
                 continue;
             }
             Outcome::Value(v) => {
-                if out.get("unsupported").is_some() {
+                if out.get("unsupported").is_some() && &v != out {
                     diffs.push(format!(
                         "{sql}: Go plans {}, tidb-rs gives {v}",
                         out["unsupported"]

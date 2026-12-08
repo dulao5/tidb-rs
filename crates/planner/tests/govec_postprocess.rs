@@ -93,13 +93,9 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
-    // The index join queries with correlated EXISTS / IN / NOT EXISTS / NOT IN subqueries
-    // (5 remaining queries waiting for DecorrelateSolver, D09.6 PR 3; uncorrelated IN passes).
-    ("missing D09.6", 20),
     ("plan D08.6", 2),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
-    ("plan D09.6", 10),
     // The index join queries with an OR of constants on the next index column (7 queries, the
     // seek-cost records added for the index join executors): they stop at the D10.7 boundary,
     // as in govec_findbest.
@@ -302,6 +298,11 @@ fn with_built(
     ctx.client = Some(Arc::new(MockClient));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let p = builder.build(&mut ctx, &stmt)?;
+        // Matches Go's `fbBuild` (`govec/domains/findbest.go:533`), which checks `fbSupported`
+        // on the unoptimized logical plan before calling `DoOptimize`.
+        if let Some(tp) = fb_supported(&ctx, p) {
+            return Ok(json!({"unsupported": tp}));
+        }
         let flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag());
         f(&mut ctx, flag, p)
     }));
@@ -310,6 +311,29 @@ fn with_built(
         Ok(Err(e)) => blocked_or(e),
         Ok(Ok(v)) => Outcome::Value(v),
     }
+}
+
+fn fb_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<&'static str> {
+    let node = ctx.arena.get(p);
+    match node.kind() {
+        tidb_planner::LogicalKind::DataSource
+        | tidb_planner::LogicalKind::Selection
+        | tidb_planner::LogicalKind::Projection
+        | tidb_planner::LogicalKind::Limit
+        | tidb_planner::LogicalKind::Sort
+        | tidb_planner::LogicalKind::TableDual
+        | tidb_planner::LogicalKind::TopN
+        | tidb_planner::LogicalKind::Window
+        | tidb_planner::LogicalKind::Aggregation
+        | tidb_planner::LogicalKind::Join => {}
+        _ => return Some(node.tp()),
+    }
+    for &c in node.children() {
+        if let Some(tp) = fb_supported(ctx, c) {
+            return Some(tp);
+        }
+    }
+    None
 }
 
 fn first_diff(a: &Value, b: &Value, path: String) -> Option<String> {
