@@ -4456,14 +4456,32 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
         .optimizer_fix_control
         .remove(&tidb_planner::util::fixcontrol::Fix43817);
 
-    // 6. Scalar uncorrelated subquery wraps in PhysicalMaxOneRow -> reaches ExecutorBuilder
-    // (will execute once D12.10 MaxOneRowExec lands; cleanly blocked-by:D12.10 until then).
-    let err = run_text(&mut s, "SELECT (SELECT k FROM sbtest1 WHERE id = 1)").unwrap_err();
+    // 7. Scalar uncorrelated subquery wraps in PhysicalMaxOneRow and runs end-to-end via
+    // EvalSubqueryFirstRow + D12.10 MaxOneRowExec (and errors with 1242 on >1 row).
+    let (_cols, rows) = run_text(&mut s, "SELECT (SELECT k FROM sbtest1 WHERE id = 1)").unwrap();
+    assert_eq!(rows, vec![vec!["10"]]);
+    let (_cols, rows) =
+        run_text(&mut s, "SELECT (SELECT k FROM sbtest1 WHERE id = 999999)").unwrap();
+    assert_eq!(rows, vec![vec!["NULL"]]);
+    let err = run_text(&mut s, "SELECT (SELECT k FROM sbtest1 WHERE id IN (1, 2))").unwrap_err();
     assert_eq!(
-        tidb_base::blocked::blocked_by(&err),
-        Some("D12.10"),
-        "{err}"
+        err.code(),
+        1242,
+        "expected 1242 Subquery returns more than 1 row, got {err}"
     );
+
+    // 8. Non-decorrelated correlated subquery (`NO_DECORRELATE()`) runs end-to-end via ApplyExec
+    // (both serial and parallel modes).
+    for parallel in [false, true] {
+        s.core.sctx.vars.enable_parallel_apply = parallel;
+        let (_cols, rows) = run_text(
+            &mut s,
+            "SELECT id FROM sbtest1 s1 WHERE id <= 3 AND EXISTS (SELECT /*+ NO_DECORRELATE() */ 1 FROM sbtest1 s2 WHERE s2.id = s1.id AND s2.k >= 20) ORDER BY id",
+        )
+        .unwrap_or_else(|e| panic!("parallel={parallel}: {e}"));
+        assert_eq!(rows, vec![vec!["2"], vec!["3"]], "parallel={parallel}");
+    }
+    s.core.sctx.vars.enable_parallel_apply = false;
 }
 
 #[test]
