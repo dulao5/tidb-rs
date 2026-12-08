@@ -6,6 +6,7 @@ Format: `key: value` lines, then sections. `#` lines are comments.
 
     sql: <statement>              classified by its text
     cols: a b t2.c x=a            A's (and B's) result columns: [table.]name[=origin column]
+                                  (`%20` is a space: `operator%20info`)
     b_cols: ...                   B's columns when they differ
     sorted: yes                   --sorted_result before it (T2)
     result_log: off               --disable_result_log (T4)

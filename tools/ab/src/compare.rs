@@ -70,6 +70,7 @@ pub const TOLERANCES: &[(&str, &str)] = &[
     ("T5", "go-execute-metadata-drift"),
     ("T6", "prototype-plan-cache-optimizer-reasons"),
     ("T7", "error-message-connection-id"),
+    ("T8", "explain-stats-partial-load-status"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,7 +453,22 @@ pub fn compare(
             },
         ) => {
             let mut d = column_diffs("", ca, cb);
-            d.extend(row_diffs(class, ra, rb, a_full));
+            let mut rd = row_diffs(class, ra, rb, a_full);
+            // T8: the rows differ only in EXPLAIN's stats load status words.
+            if !rd.is_empty()
+                && let Some(col) = ca.iter().position(|c| c.name == EXPLAIN_OPERATOR_INFO)
+                && cb.get(col).is_some_and(|c| c.name == EXPLAIN_OPERATOR_INFO)
+            {
+                let (na, nb) = (
+                    without_stats_load_status(ra, col),
+                    without_stats_load_status(rb, col),
+                );
+                let nf = a_full.map(|f| without_stats_load_status(f, col));
+                if row_diffs(class, &na, &nb, nf.as_deref()).is_empty() {
+                    rd.clear();
+                }
+            }
+            d.extend(rd);
             d
         }
         (
@@ -582,6 +598,70 @@ fn without_conn_id(message: &str) -> &str {
         Some(m) => &message[..m.start()],
         None => message,
     }
+}
+
+/// The EXPLAIN (and EXPLAIN ANALYZE) column that carries `stats:partial[...]`.
+const EXPLAIN_OPERATOR_INFO: &str = "operator info";
+
+/// The two "histogram not in memory" load statuses T8 does not tell apart
+/// (`StatsLoadedStatus.StatusToString`, `pkg/statistics/column.go:234-245`).
+const NOT_LOADED: [&str; 2] = ["allEvicted", "unInitialized"];
+
+/// T8: `rows` with the `allEvicted` / `unInitialized` status words inside EXPLAIN's
+/// `stats:partial[...]` (`UsedStatsInfoForTable.FormatForExplain`,
+/// `pkg/sessionctx/stmtctx/stmtctx.go:1424-1458`) of column `col` replaced by one word. Go
+/// marks an index it cached as pseudo before its first stats load `allEvicted` after ANALYZE,
+/// while a server that never read the table shows `unInitialized`; neither loads it until a
+/// plan estimates on it (#844). The names, their order, the other statuses (`allLoaded`,
+/// `unknown`), the number of entries in `...(more: ...)`, and the presence of `stats:partial`
+/// itself are still compared, as is every other cell.
+fn without_stats_load_status(rows: &[Vec<String>], col: usize) -> Vec<Vec<String>> {
+    static PARTIAL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"stats:partial\[([^\]]*)\]").expect("valid regex"));
+    // `name:status` followed by the next entry, the `...(more: ...)` tail or the end.
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r":(?:allEvicted|unInitialized)(, |\.\.\.\(more: |$)").expect("valid regex")
+    });
+    static MORE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\.\.\.\(more: ([^)]*)\)$").expect("valid regex"));
+    let fold = |inner: &str| -> String {
+        let inner = ENTRY.replace_all(inner, ":notLoaded$1");
+        let Some(m) = MORE.captures(&inner) else {
+            return inner.into_owned();
+        };
+        // Go counts the unlisted entries per status (sorted): merge the two counts.
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for part in m[1].split(", ") {
+            let Some((n, status)) = part.split_once(' ') else {
+                return inner.into_owned();
+            };
+            let Ok(n) = n.parse::<u64>() else {
+                return inner.into_owned();
+            };
+            let status = if NOT_LOADED.contains(&status) {
+                "notLoaded"
+            } else {
+                status
+            };
+            *counts.entry(status.to_string()).or_default() += n;
+        }
+        let more: Vec<String> = counts.iter().map(|(s, n)| format!("{n} {s}")).collect();
+        let start = m.get(0).expect("whole match").start();
+        format!("{}...(more: {})", &inner[..start], more.join(", "))
+    };
+    rows.iter()
+        .map(|r| {
+            let mut r = r.clone();
+            if let Some(c) = r.get_mut(col) {
+                *c = PARTIAL
+                    .replace_all(c, |caps: &regex::Captures<'_>| {
+                        format!("stats:partial[{}]", fold(&caps[1]))
+                    })
+                    .into_owned();
+            }
+            r
+        })
+        .collect()
 }
 
 fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
@@ -1266,6 +1346,85 @@ mod tests {
         assert_eq!(ledger, TOLERANCES, "tolerances.toml and TOLERANCES differ");
     }
 
+    /// T8: inside EXPLAIN's `stats:partial[...]`, `allEvicted` and `unInitialized` are one
+    /// status; the names, the other statuses, the `...(more: ...)` total, `stats:partial`
+    /// itself, other cells, and the same text in another column are still compared.
+    #[test]
+    fn explain_stats_partial_load_status() {
+        let explain = |info: &str| Outcome::Rows {
+            columns: vec![col("id"), col("operator info")],
+            rows: vec![
+                vec!["TableReader".into(), "data:TableFullScan".into()],
+                vec!["└─TableFullScan".into(), info.to_string()],
+            ],
+            warnings: 0,
+        };
+        let e = StmtClass::Exact;
+        let go = "keep order:false, stats:partial[c:allEvicted]";
+        let rs = "keep order:false, stats:partial[c:unInitialized]";
+        assert_eq!(cmp(&explain(go), &explain(rs), &e), Verdict::Match);
+        let fold = |c: &str| without_stats_load_status(&[vec![c.to_string()]], 0)[0][0].clone();
+        assert_eq!(
+            fold("stats:partial[idx:allEvicted, a:unInitialized, b:allLoaded]"),
+            "stats:partial[idx:notLoaded, a:notLoaded, b:allLoaded]"
+        );
+        assert_eq!(
+            fold(
+                "stats:partial[i:allEvicted, a:unInitialized, b:allEvicted...(more: 1 allEvicted, 2 allLoaded, 1 unInitialized)]"
+            ),
+            "stats:partial[i:notLoaded, a:notLoaded, b:notLoaded...(more: 2 allLoaded, 2 notLoaded)]"
+        );
+        // A status word in a name, or a text that is not Go's, is left alone.
+        assert_eq!(
+            fold("stats:partial[allEvicted:allLoaded]"),
+            "stats:partial[allEvicted:allLoaded]"
+        );
+        assert_eq!(
+            fold("stats:partial[c:allEvictedX]"),
+            "stats:partial[c:allEvictedX]"
+        );
+        assert_eq!(fold("c:allEvicted"), "c:allEvicted");
+
+        for (a, b) in [
+            // Partial on one side, full stats on the other.
+            (go, "keep order:false"),
+            // Other names, another order, an extra entry.
+            (go, "keep order:false, stats:partial[d:unInitialized]"),
+            (
+                "keep order:false, stats:partial[c:allEvicted, d:allEvicted]",
+                "keep order:false, stats:partial[d:unInitialized, c:unInitialized]",
+            ),
+            (
+                go,
+                "keep order:false, stats:partial[c:unInitialized, d:unInitialized]",
+            ),
+            // allLoaded is not folded.
+            (go, "keep order:false, stats:partial[c:allLoaded]"),
+            // Another total of unlisted entries.
+            (
+                "stats:partial[a:allEvicted, b:allEvicted, c:allEvicted...(more: 1 allEvicted)]",
+                "stats:partial[a:unInitialized, b:unInitialized, c:unInitialized...(more: 2 unInitialized)]",
+            ),
+            // The rest of the cell still counts.
+            (go, "keep order:true, stats:partial[c:unInitialized]"),
+        ] {
+            assert!(
+                matches!(cmp(&explain(a), &explain(b), &e), Verdict::Mismatch(_)),
+                "{a} vs {b}"
+            );
+        }
+        // Not EXPLAIN's operator info column: compared as is.
+        let other = |info: &str| Outcome::Rows {
+            columns: vec![col("id"), col("note")],
+            rows: vec![vec!["x".into(), info.to_string()]],
+            warnings: 0,
+        };
+        assert!(matches!(
+            cmp(&other(go), &other(rs), &e),
+            Verdict::Mismatch(_)
+        ));
+    }
+
     /// T7: with the same code and SQLSTATE, Go's trailing `[conn=<digits>]` is removed from
     /// both messages and the rest is compared in full; another code or SQLSTATE, a suffix that
     /// is not at the very end, or any other change to the text is still a mismatch.
@@ -1479,6 +1638,9 @@ mod tests {
     fn parse_cols(spec: &str) -> Vec<ColumnMeta> {
         spec.split_whitespace()
             .map(|c| {
+                // `%20` stands for a space (EXPLAIN's `operator%20info`).
+                let c = c.replace("%20", " ");
+                let c = c.as_str();
                 let (table, name) = c.rsplit_once('.').unwrap_or(("t", c));
                 // `name=org`: an alias of column `org`.
                 let (name, org) = name.split_once('=').unwrap_or((name, name));
