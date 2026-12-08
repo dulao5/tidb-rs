@@ -57,6 +57,7 @@ pub mod rule_aggregation_push_down;
 pub mod rule_aggregation_skew_rewrite;
 pub mod rule_collect_plan_stats;
 pub mod rule_column_pruning;
+pub mod rule_correlate;
 pub mod rule_decorrelate;
 pub mod rule_derive_topn_from_window;
 pub mod rule_eliminate_projection;
