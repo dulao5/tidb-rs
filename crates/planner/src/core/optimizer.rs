@@ -61,6 +61,7 @@ use crate::core::rule_aggregation_elimination::AggregationEliminator;
 use crate::core::rule_aggregation_push_down::AggregationPushDownSolver;
 use crate::core::rule_aggregation_skew_rewrite::SkewDistinctAggRewriter;
 use crate::core::rule_column_pruning::ColumnPruner;
+use crate::core::rule_correlate::CorrelateSolver;
 use crate::core::rule_decorrelate::DecorrelateSolver;
 use crate::core::rule_derive_topn_from_window::DeriveTopNFromWindow;
 use crate::core::rule_eliminate_projection::{ProjectionEliminator, eliminate_physical_projection};
@@ -121,12 +122,6 @@ impl LogicalOptRule for UnportedRule {
 const GC_SUBSTITUTER: UnportedRule = UnportedRule {
     name: "generate_column_substitute",
     block: "D09.13",
-};
-// glue: blocked-by:D09.6 (CorrelateSolver.Optimize: subqueries)
-// glue: blocked-by:D09.6 (CorrelateSolver.Name: subqueries)
-const CORRELATE_SOLVER: UnportedRule = UnportedRule {
-    name: "correlate",
-    block: "D09.6",
 };
 // glue: blocked-by:D09.14 (PushDownSequenceSolver.Optimize: the sequence operator)
 // glue: blocked-by:D09.14 (PushDownSequenceSolver.Name: the sequence operator)
@@ -218,7 +213,7 @@ pub fn opt_rule_list() -> [&'static dyn LogicalOptRule; 26] {
         &PushDownTopNOptimizer,
         &SYNC_WAIT_STATS_LOAD_POINT,
         &crate::core::rule_join_reorder::JoinReOrderSolver,
-        &CORRELATE_SOLVER,
+        &CorrelateSolver,
         &ColumnPruner, // column pruning again at last, note it will mess up the results of buildKeySolver
         &PUSH_DOWN_SEQUENCE_SOLVER,
         &RESOLVE_EXPAND,

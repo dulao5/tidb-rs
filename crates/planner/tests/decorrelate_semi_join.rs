@@ -12,13 +12,16 @@ use tidb_base::mysql::{
     NotNullFlag, PriKeyFlag, SQLMode, TypeDate, TypeLong, TypeNewDecimal, TypeVarchar,
 };
 use tidb_expression::column::CorrelatedColumn;
-use tidb_expression::{Column, Expr, new_schema};
+use tidb_expression::scalar_function::new_function_internal;
+use tidb_expression::util::extract_cor_columns;
+use tidb_expression::{Column, Expr, ast_funcs, new_schema};
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::{ColumnInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
+use tidb_planner::base::{LogicalKind, LogicalOptRule, LogicalPlan};
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
     PhysicalApply, PhysicalHashJoin, PhysicalSelection, PhysicalTableDual,
@@ -32,13 +35,20 @@ use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::core::rule::logical_rules::{
     FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
 };
+use tidb_planner::core::rule_correlate::CorrelateSolver;
 use tidb_planner::core::rule_decorrelate::extract_outer_apply_correlated_cols;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
-use tidb_planner::logicalop::{JoinType, LogicalApply};
+use tidb_planner::logicalop::{
+    DataSource, JoinType, LogicalApply, LogicalJoin, LogicalLimit, LogicalTableDual,
+};
 use tidb_planner::physicalop::PhysicalPlanRef;
+use tidb_planner::property::StatsInfo;
+use tidb_planner::util::optimizetrace::LogicalOptimizeOp;
+use tidb_planner::util::path::AccessPath;
 use tidb_planner::{PhysicalKind, PhysicalPlan, PlanCtx};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+use tidb_types::datum::new_int_datum;
 use tidb_types::field_type::new_field_type;
 
 struct Acc;
@@ -586,4 +596,332 @@ fn logical_apply_init_allocates_single_plan_id() {
         "LogicalApply::init must allocate exactly one plan ID (not two via LogicalJoin::init + new_base_logical_plan)"
     );
     assert_eq!(after, before + 2);
+}
+
+fn make_col(uid: i64, id: i64, not_null: bool) -> Arc<Column> {
+    let mut ft = new_field_type(TypeLong);
+    if not_null {
+        ft.add_flag(NotNullFlag);
+    }
+    Arc::new(Column {
+        id,
+        unique_id: uid,
+        ret_type: Arc::new(ft),
+        ..Default::default()
+    })
+}
+
+fn make_ds(
+    ctx: &mut PlanCtx<'_>,
+    table_info: Arc<TableInfo>,
+    cols: Vec<Arc<Column>>,
+) -> tidb_planner::PlanId {
+    let col_infos = table_info.columns.clone().unwrap_or_default();
+    let mut ds = DataSource::init(
+        ctx,
+        table_info,
+        CIStr::new("tpch"),
+        col_infos,
+        new_schema(cols),
+        0,
+    );
+    ds.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 1000.0,
+        ..Default::default()
+    })));
+    ctx.arena.alloc(Box::new(ds))
+}
+
+#[test]
+fn correlate_solver_converts_prefer_correlate_semi_join_and_isolates_original_inner() {
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
+    ctx.client = Some(Arc::new(MockClient));
+    let tbls = tables();
+    let t1_info = tbls
+        .table_by_name(&CIStr::new("tpch"), &CIStr::new("t1"))
+        .unwrap();
+    let t2_info = tbls
+        .table_by_name(&CIStr::new("tpch"), &CIStr::new("t2"))
+        .unwrap();
+
+    let t1_a = make_col(1, 1, true);
+    let t2_a = make_col(2, 1, true);
+    let t2_b = make_col(3, 2, true);
+    let left_ds = make_ds(&mut ctx, t1_info, vec![Arc::clone(&t1_a)]);
+    let right_ds = make_ds(
+        &mut ctx,
+        t2_info,
+        vec![Arc::clone(&t2_a), Arc::clone(&t2_b)],
+    );
+
+    // Seed right_ds with a pre-existing filter (`t2.b = 10`) and a stale AccessPath to verify
+    // `lift_data_source_conds`, `fresh_access_path`, stats reset, and isolation of original inner.
+    let preexisting = new_function_internal(
+        &*ctx.expr_ctx,
+        ast_funcs::EQ,
+        new_field_type(tidb_base::mysql::TypeTiny),
+        vec![
+            Expr::Column((*t2_b).clone()).into_ref(),
+            Expr::Constant(tidb_expression::Constant::new(
+                new_int_datum(10),
+                new_field_type(TypeLong),
+            ))
+            .into_ref(),
+        ],
+    )
+    .unwrap();
+    {
+        let ds = ctx
+            .arena
+            .get_mut(right_ds)
+            .as_any_mut()
+            .downcast_mut::<DataSource>()
+            .unwrap();
+        ds.all_conds = vec![Arc::clone(&preexisting)];
+        ds.pushed_down_conds = vec![Arc::clone(&preexisting)];
+        let stale_path = AccessPath {
+            is_int_handle_path: true,
+            forced: true,
+            access_conds: vec![Arc::clone(&preexisting)],
+            count_after_access: 42.0,
+            ..AccessPath::default()
+        };
+        ds.all_possible_access_paths = vec![stale_path.clone_path()];
+        ds.possible_access_paths = vec![stale_path];
+    }
+
+    let eq_cond = new_function_internal(
+        &*ctx.expr_ctx,
+        ast_funcs::EQ,
+        new_field_type(tidb_base::mysql::TypeTiny),
+        vec![
+            Expr::Column((*t1_a).clone()).into_ref(),
+            Expr::Column((*t2_a).clone()).into_ref(),
+        ],
+    )
+    .unwrap();
+
+    let mut join = LogicalJoin::init(&mut ctx, 0);
+    join.join_type = JoinType::SemiJoin;
+    join.prefer_correlate = true;
+    join.equal_conditions = vec![eq_cond];
+    join.set_children(vec![left_ds, right_ds]);
+    join.sp
+        .set_schema(Some(new_schema(vec![Arc::clone(&t1_a)])));
+    let join_id = ctx.arena.alloc(Box::new(join));
+
+    let (new_root, changed) = CorrelateSolver
+        .optimize(&mut ctx, join_id, &LogicalOptimizeOp::default())
+        .unwrap();
+    assert!(changed);
+    assert_eq!(ctx.arena.get(new_root).kind(), LogicalKind::Apply);
+
+    let (outer_id, inner_id, cor_col_uid) = {
+        let ap = ctx.arena.downcast_ref::<LogicalApply>(new_root).unwrap();
+        assert_eq!(ap.join.join_type, JoinType::SemiJoin);
+        assert_eq!(ap.cor_cols.len(), 1);
+        (
+            ap.children()[0],
+            ap.children()[1],
+            ap.cor_cols[0].column.unique_id,
+        )
+    };
+    assert_eq!(outer_id, left_ds);
+    assert_eq!(cor_col_uid, t1_a.unique_id);
+
+    // Inner side must be wrapped in Limit(1).
+    let lim = ctx
+        .arena
+        .downcast_ref::<LogicalLimit>(inner_id)
+        .expect("expected Limit 1 on inner");
+    assert_eq!(lim.offset, 0);
+    assert_eq!(lim.count, 1);
+
+    // Walk down to the cloned DataSource and verify lifted cond, correlated cond, stats reset,
+    // and fresh AccessPath.
+    let mut cur = lim.children()[0];
+    while ctx.arena.get(cur).kind() != LogicalKind::DataSource {
+        cur = ctx.arena.get(cur).children()[0];
+    }
+    assert_ne!(cur, right_ds, "inner DataSource must be a fresh clone");
+    let cloned_ds = ctx.arena.downcast_ref::<DataSource>(cur).unwrap();
+    assert!(
+        cloned_ds.base.plan.stats_info().is_none(),
+        "stats must be reset for correlated DS"
+    );
+    assert!(
+        cloned_ds
+            .all_conds
+            .iter()
+            .any(|c| !extract_cor_columns(c).is_empty()),
+        "correlated condition must be pushed into cloned DataSource"
+    );
+    assert!(
+        cloned_ds.all_conds.len() >= 2,
+        "pre-existing DataSource filter must be preserved alongside correlated predicate"
+    );
+    assert_eq!(cloned_ds.all_possible_access_paths.len(), 1);
+    let fresh = &cloned_ds.all_possible_access_paths[0];
+    assert!(fresh.is_int_handle_path && fresh.forced);
+    assert!(
+        fresh.access_conds.is_empty(),
+        "analysis fields must be reset by fresh_access_path"
+    );
+    assert_eq!(fresh.count_after_access, 0.0);
+
+    // Original inner DataSource must remain completely untouched.
+    let orig_ds = ctx.arena.downcast_ref::<DataSource>(right_ds).unwrap();
+    assert!(orig_ds.base.plan.stats_info().is_some());
+    assert_eq!(orig_ds.all_conds.len(), 1);
+    assert!(
+        orig_ds
+            .all_conds
+            .iter()
+            .all(|c| extract_cor_columns(c).is_empty())
+    );
+    assert_eq!(orig_ds.all_possible_access_paths[0].access_conds.len(), 1);
+}
+
+#[test]
+fn correlate_solver_left_outer_semi_join_null_safety_and_guards() {
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
+    ctx.client = Some(Arc::new(MockClient));
+    let tbls = tables();
+    let t1_info = tbls
+        .table_by_name(&CIStr::new("tpch"), &CIStr::new("t1"))
+        .unwrap();
+    let t2_info = tbls
+        .table_by_name(&CIStr::new("tpch"), &CIStr::new("t2"))
+        .unwrap();
+
+    let t1_not_null = make_col(10, 1, true);
+    let t1_nullable = make_col(11, 2, false);
+    let t2_not_null = make_col(12, 1, true);
+
+    let left_ds = make_ds(
+        &mut ctx,
+        Arc::clone(&t1_info),
+        vec![Arc::clone(&t1_not_null), Arc::clone(&t1_nullable)],
+    );
+    let right_ds = make_ds(
+        &mut ctx,
+        Arc::clone(&t2_info),
+        vec![Arc::clone(&t2_not_null)],
+    );
+
+    // 1. LeftOuterSemiJoin with nullable outer key must be skipped (3-valued NULL safety).
+    for jt in [JoinType::LeftOuterSemiJoin, JoinType::AntiLeftOuterSemiJoin] {
+        let eq_nullable = new_function_internal(
+            &*ctx.expr_ctx,
+            ast_funcs::EQ,
+            new_field_type(tidb_base::mysql::TypeTiny),
+            vec![
+                Expr::Column((*t1_nullable).clone()).into_ref(),
+                Expr::Column((*t2_not_null).clone()).into_ref(),
+            ],
+        )
+        .unwrap();
+        let mut join = LogicalJoin::init(&mut ctx, 0);
+        join.join_type = jt;
+        join.prefer_correlate = true;
+        join.equal_conditions = vec![eq_nullable];
+        join.set_children(vec![left_ds, right_ds]);
+        join.sp
+            .set_schema(Some(new_schema(vec![Arc::clone(&t1_nullable)])));
+        let join_id = ctx.arena.alloc(Box::new(join));
+
+        let (res, changed) = CorrelateSolver
+            .optimize(&mut ctx, join_id, &LogicalOptimizeOp::default())
+            .unwrap();
+        assert!(!changed, "{jt:?} with nullable key must not correlate");
+        assert_eq!(res, join_id);
+    }
+
+    // 2. LeftOuterSemiJoin with both keys NOT NULL converts cleanly.
+    let eq_not_null = new_function_internal(
+        &*ctx.expr_ctx,
+        ast_funcs::EQ,
+        new_field_type(tidb_base::mysql::TypeTiny),
+        vec![
+            Expr::Column((*t1_not_null).clone()).into_ref(),
+            Expr::Column((*t2_not_null).clone()).into_ref(),
+        ],
+    )
+    .unwrap();
+    {
+        let mut join = LogicalJoin::init(&mut ctx, 0);
+        join.join_type = JoinType::LeftOuterSemiJoin;
+        join.prefer_correlate = true;
+        join.equal_conditions = vec![Arc::clone(&eq_not_null)];
+        join.set_children(vec![left_ds, right_ds]);
+        join.sp
+            .set_schema(Some(new_schema(vec![Arc::clone(&t1_not_null)])));
+        let join_id = ctx.arena.alloc(Box::new(join));
+
+        let (res, changed) = CorrelateSolver
+            .optimize(&mut ctx, join_id, &LogicalOptimizeOp::default())
+            .unwrap();
+        assert!(changed);
+        assert_eq!(ctx.arena.get(res).kind(), LogicalKind::Apply);
+    }
+
+    // 3. Inner subtree that already has a LogicalLimit is NOT double-wrapped with Limit(1).
+    {
+        let mut existing_lim = LogicalLimit::init(0, 5, &ctx, 0);
+        existing_lim.set_children(vec![right_ds]);
+        let lim_id = ctx.arena.alloc(Box::new(existing_lim));
+
+        let mut join = LogicalJoin::init(&mut ctx, 0);
+        join.join_type = JoinType::SemiJoin;
+        join.prefer_correlate = true;
+        join.equal_conditions = vec![Arc::clone(&eq_not_null)];
+        join.set_children(vec![left_ds, lim_id]);
+        join.sp
+            .set_schema(Some(new_schema(vec![Arc::clone(&t1_not_null)])));
+        let join_id = ctx.arena.alloc(Box::new(join));
+
+        let (res, changed) = CorrelateSolver
+            .optimize(&mut ctx, join_id, &LogicalOptimizeOp::default())
+            .unwrap();
+        assert!(changed);
+        let ap = ctx.arena.downcast_ref::<LogicalApply>(res).unwrap();
+        let inner = ap.children()[1];
+        // Count Limit nodes in inner subtree — must be exactly 1 (the cloned original Limit 5).
+        fn count_limits(arena: &tidb_planner::PlanArena, id: tidb_planner::PlanId) -> usize {
+            let here = usize::from(arena.get(id).kind() == LogicalKind::Limit);
+            here + arena
+                .get(id)
+                .children()
+                .iter()
+                .map(|&c| count_limits(arena, c))
+                .sum::<usize>()
+        }
+        assert_eq!(count_limits(&ctx.arena, inner), 1);
+    }
+
+    // 4. Unhandled inner operator (LogicalTableDual) aborts cleanly without mutating the join.
+    {
+        let mut dual = LogicalTableDual::init(&ctx, 0);
+        dual.row_count = 1;
+        dual.sp
+            .set_schema(Some(new_schema(vec![Arc::clone(&t2_not_null)])));
+        let dual_id = ctx.arena.alloc(Box::new(dual));
+
+        let mut join = LogicalJoin::init(&mut ctx, 0);
+        join.join_type = JoinType::SemiJoin;
+        join.prefer_correlate = true;
+        join.equal_conditions = vec![eq_not_null];
+        join.set_children(vec![left_ds, dual_id]);
+        join.sp
+            .set_schema(Some(new_schema(vec![Arc::clone(&t1_not_null)])));
+        let join_id = ctx.arena.alloc(Box::new(join));
+
+        let (res, changed) = CorrelateSolver
+            .optimize(&mut ctx, join_id, &LogicalOptimizeOp::default())
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(res, join_id);
+    }
 }

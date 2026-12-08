@@ -3894,7 +3894,7 @@ fn is_no_decorrelate(
 
 /// hasLimit checks whether `plan` or any descendant in the logical plan tree is a `LogicalLimit`.
 // go: hasLimit L1 [M-PLAN]
-fn has_limit(arena: &PlanArena, plan: PlanId) -> bool {
+pub(crate) fn has_limit(arena: &PlanArena, plan: PlanId) -> bool {
     let node = arena.get(plan);
     if node.kind() == LogicalKind::Limit {
         return true;
