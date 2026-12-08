@@ -51,6 +51,18 @@
     "reason": "Go returns 65 nines (with a warning), B the literal itself",
     "issue": "#192"
   },
+  "executor/point_get:345": {
+    "class": "bug",
+    "category": "explain-only",
+    "reason": "EXPLAIN ANALYZE on Point_Get does not include snapshot RPC runtime stats (Get:{num_rpc:..., total_time:...}) yet (part EA3, R60); rows agree",
+    "issue": "#561"
+  },
+  "executor/point_get:352": {
+    "class": "bug",
+    "category": "explain-only",
+    "reason": "EXPLAIN ANALYZE on Point_Get does not include snapshot RPC runtime stats (Get:{num_rpc:..., total_time:...}) yet (part EA3, R60); rows agree",
+    "issue": "#561"
+  },
   "executor/set:211": {
     "class": "bug",
     "category": "warning/error",
@@ -149,5 +161,11 @@
     "category": "existing issue",
     "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
     "issue": "#604"
+  },
+  "util/ranger:105": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "EXPLAIN stats:partial vs full stats: Go-only INSERT and 3 s stats-lease cache PseudoTable(t2) so id is allEvicted after ANALYZE, while tidb-rs's 100 ms stats-lease can load t2 from stats_meta with col == nil before line 100 so post-ANALYZE Update skips id and EXPLAIN omits stats:partial (not folded by T8)",
+    "issue": "#918"
   }
 }
