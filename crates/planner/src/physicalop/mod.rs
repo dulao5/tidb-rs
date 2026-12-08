@@ -129,7 +129,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
                         .as_deref()
                         .is_some_and(physical_plan_reads_kv)
             }),
-        PhysicalKind::CTEDefinition => false,
+        PhysicalKind::CTEDefinition | PhysicalKind::CTETable => false,
         PhysicalKind::Selection
         | PhysicalKind::Projection
         | PhysicalKind::Limit

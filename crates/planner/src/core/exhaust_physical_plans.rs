@@ -1226,7 +1226,8 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::MemTable
             | LogicalKind::Show
             | LogicalKind::UnionAll
-            | LogicalKind::CTE => return None,
+            | LogicalKind::CTE
+            | LogicalKind::CTETable => return None,
         }
         cur_child = next_child(child);
     }

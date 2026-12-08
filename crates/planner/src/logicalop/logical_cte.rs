@@ -279,7 +279,7 @@ impl LogicalPlan for LogicalCTE {
             cte.seed_part_physical_plan = Some(seed_pp);
         }
 
-        let (seed_lp, seed_pp, has_recur) = {
+        let (seed_lp, seed_pp, recur_lp, recur_pp_present, opt_flag, is_distinct) = {
             let cte = self.cte.lock();
             (
                 cte.seed_part_logical_plan,
@@ -287,7 +287,10 @@ impl LogicalPlan for LogicalCTE {
                     .as_ref()
                     .map(Arc::clone)
                     .expect("seed_part_physical_plan set above"),
-                cte.recursive_part_logical_plan.is_some(),
+                cte.recursive_part_logical_plan,
+                cte.recursive_part_physical_plan.is_some(),
+                cte.opt_flag,
+                cte.is_distinct,
             )
         };
 
@@ -302,7 +305,7 @@ impl LogicalPlan for LogicalCTE {
         // Changing the shared stats so that SeedStat in LogicalCTETable can get the new stat.
         *self.seed_stat.lock() = Some(Arc::clone(&res_stat));
 
-        let self_schema = self.schema(&ctx.arena);
+        let self_schema = self.schema(&ctx.arena).clone_schema();
         let seed_schema = ctx.arena.get(seed_lp).schema(&ctx.arena);
         let mut col_ndvs = HashMap::with_capacity(self_schema.len());
         for (i, col) in self_schema.columns.iter().enumerate() {
@@ -315,17 +318,63 @@ impl LogicalPlan for LogicalCTE {
                 *col_ndvs.entry(col.unique_id).or_insert(0.0) += seed_ndv;
             }
         }
-        let stats = Arc::new(StatsInfo {
+        let mut stats = StatsInfo {
             row_count: res_stat.row_count,
             col_ndvs,
             ..StatsInfo::default()
-        });
-        self.base.plan.set_stats(Some(Arc::clone(&stats)));
+        };
 
-        if has_recur {
-            unreachable!("WITH RECURSIVE is rejected at build_with");
+        if let Some(mut recur_plan_id) = recur_lp {
+            if !recur_pp_present {
+                // Disable parallel apply inside a recursive CTE body (matching Go logical_cte.go:220-227).
+                let saved_parallel_apply = ctx.vars.enable_parallel_apply;
+                ctx.vars.enable_parallel_apply = false;
+                let opt_res = crate::core::optimizer::do_optimize(ctx, opt_flag, recur_plan_id);
+                ctx.vars.enable_parallel_apply = saved_parallel_apply;
+                let (new_recur_lp, recur_pp, _) = opt_res?;
+                recur_plan_id = new_recur_lp;
+                let mut cte = self.cte.lock();
+                cte.recursive_part_logical_plan = Some(new_recur_lp);
+                cte.recursive_part_physical_plan = Some(recur_pp);
+            } else {
+                recur_plan_id = self
+                    .cte
+                    .lock()
+                    .recursive_part_logical_plan
+                    .expect("checked Some above");
+            }
+            let recur_node = ctx.arena.get(recur_plan_id);
+            let recur_stat = recur_node
+                .base()
+                .plan
+                .stats_info()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(StatsInfo::default()));
+            let recur_schema = recur_node.schema(&ctx.arena);
+            for (i, col) in self_schema.columns.iter().enumerate() {
+                if let Some(recur_col) = recur_schema.columns.get(i) {
+                    let recur_ndv = recur_stat
+                        .col_ndvs
+                        .get(&recur_col.unique_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    *stats.col_ndvs.entry(col.unique_id).or_insert(0.0) += recur_ndv;
+                }
+            }
+            if is_distinct {
+                let (ndv, _) = crate::cardinality::ndv::estimate_cols_ndv_with_matched_len(
+                    &self_schema.columns,
+                    &self_schema,
+                    &stats,
+                );
+                stats.row_count = ndv;
+            } else {
+                stats.row_count += recur_stat.row_count;
+            }
         }
 
+        let stats = Arc::new(stats);
+        self.base.plan.set_stats(Some(Arc::clone(&stats)));
         Ok(stats)
     }
 

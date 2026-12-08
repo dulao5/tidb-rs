@@ -27,18 +27,20 @@ use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::dbterror::ErrViewWrongList;
 use tidb_base::dbterror::plannererrors::{
     ErrAggregateInOrderNotSelect, ErrAggregateOrderNonAggQuery, ErrAmbiguous, ErrBadTable,
-    ErrCTERecursiveForbidsAggregation, ErrDupFieldName, ErrFieldInGroupingNotGroupBy,
-    ErrFieldInOrderNotSelect, ErrFieldNotInGroupBy, ErrIllegalReference, ErrInternal,
-    ErrInvalidWildCard, ErrMixOfGroupFuncAndFields, ErrNoSuchTable, ErrNonUniqTable,
-    ErrNotSupportedYet, ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied, ErrUnknown,
-    ErrUnknownColumn, ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain, ErrViewRecursive,
+    ErrCTERecursiveForbiddenJoinOrder, ErrCTERecursiveForbidsAggregation,
+    ErrCTERecursiveRequiresNonRecursiveFirst, ErrCTERecursiveRequiresUnion, ErrDupFieldName,
+    ErrFieldInGroupingNotGroupBy, ErrFieldInOrderNotSelect, ErrFieldNotInGroupBy,
+    ErrIllegalReference, ErrInternal, ErrInvalidRequiresSingleReference, ErrInvalidWildCard,
+    ErrMixOfGroupFuncAndFields, ErrNoSuchTable, ErrNonUniqTable, ErrNotSupportedYet,
+    ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied, ErrUnknown, ErrUnknownColumn,
+    ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain, ErrViewRecursive,
     ErrWindowCircularityInWindowGraph, ErrWindowDuplicateName, ErrWindowFrameEndIllegal,
     ErrWindowFrameIllegal, ErrWindowFrameStartIllegal, ErrWindowFunctionIgnoresFrame,
     ErrWindowInvalidWindowFuncAliasUse, ErrWindowInvalidWindowFuncUse,
     ErrWindowNoChildPartitioning, ErrWindowNoInherentFrame, ErrWindowNoRedefineOrderBy,
     ErrWindowNoSuchWindow, ErrWindowRangeBoundNotConstant, ErrWindowRangeFrameNumericType,
     ErrWindowRangeFrameOrderType, ErrWindowRangeFrameTemporalType, ErrWindowRowsIntervalUse,
-    ErrWrongArguments, ErrWrongGroupField,
+    ErrWrongArguments, ErrWrongGroupField, ErrWrongNumberOfColumnsInSelect,
 };
 use tidb_base::go_args;
 use tidb_base::gostd::is_one_of;
@@ -119,8 +121,8 @@ use crate::hint::{
 };
 use crate::logicalop::{
     CTEClass, DataSource, FrameBound, JoinType, LogicalAggregation, LogicalApply, LogicalCTE,
-    LogicalJoin, LogicalLimit, LogicalMaxOneRow, LogicalProjection, LogicalSelection, LogicalSort,
-    LogicalTableDual, LogicalTopN, LogicalWindow, WindowFrame,
+    LogicalCTETable, LogicalJoin, LogicalLimit, LogicalMaxOneRow, LogicalProjection,
+    LogicalSelection, LogicalSort, LogicalTableDual, LogicalTopN, LogicalWindow, WindowFrame,
 };
 use crate::planctx::PlanCtx;
 use crate::property::SortItem;
@@ -691,6 +693,19 @@ fn set_is_in_apply_for_cte(arena: &PlanArena, p: PlanId, ap_schema: &Schema) {
     }
 }
 
+/// String representation of `ast::SetOprType` (Go `(*ast.SetOprType).String()`).
+// go: SetOprType.String L1
+fn set_opr_type_str(op: ast::SetOprType) -> &'static str {
+    match op {
+        ast::SetOprType::Union => "UNION",
+        ast::SetOprType::UnionAll => "UNION ALL",
+        ast::SetOprType::Except => "EXCEPT",
+        ast::SetOprType::ExceptAll => "EXCEPT ALL",
+        ast::SetOprType::Intersect => "INTERSECT",
+        ast::SetOprType::IntersectAll => "INTERSECT ALL",
+    }
+}
+
 /// The recursive part/CTE's schema is nullable, and the UID should be unique.
 // go: getResultCTESchema L1
 fn get_result_cte_schema(
@@ -746,13 +761,18 @@ impl<'ast> PlanBuilder<'ast> {
                 let mut is_table_name = false;
                 let p = match &x.source {
                     ast::ResultSetNode::Select(v) => {
-                        // ci := b.prepareCTECheckForSubQuery(): no CTE is being built (D09.5).
+                        let ci = self.prepare_cte_check_for_sub_query();
                         self.opt_flag |= FlagConstantPropagation;
-                        self.build_select(ctx, v)?
+                        let r = self.build_select(ctx, v);
+                        self.reset_cte_check_for_sub_query(&ci);
+                        r?
                     }
                     ast::ResultSetNode::SetOpr(v) => {
+                        let ci = self.prepare_cte_check_for_sub_query();
                         self.opt_flag |= FlagConstantPropagation;
-                        self.build_set_opr(ctx, v)?
+                        let r = self.build_set_opr(ctx, v);
+                        self.reset_cte_check_for_sub_query(&ci);
+                        r?
                     }
                     ast::ResultSetNode::TableName(v) => {
                         is_table_name = true;
@@ -881,8 +901,14 @@ impl<'ast> PlanBuilder<'ast> {
 
         let right_plan = self.build_result_set_node(ctx, ResultSetRef::Node(right), false)?;
 
-        // The recursive part in CTE must not be on the right side of a LEFT JOIN: the right
-        // plan is never a LogicalCTETable here (CTEs, D09.5; see the doc comment).
+        // The recursive part in CTE must not be on the right side of a LEFT JOIN.
+        if join_node.tp == ast::JoinType::LeftJoin
+            && let Some(lc) = ctx.arena.downcast_ref::<LogicalCTETable>(right_plan)
+        {
+            return Err(
+                ErrCTERecursiveForbiddenJoinOrder.gen_with_stack_by_args(go_args![lc.name.clone()])
+            );
+        }
 
         let handle_map1 = self.handle_helper.pop_map();
         let handle_map2 = self.handle_helper.pop_map();
@@ -2151,8 +2177,18 @@ impl<'ast> PlanBuilder<'ast> {
         order_by: Option<&'ast ast::OrderByClause>,
         limit: Option<&'ast ast::Limit>,
     ) -> Result<PlanId, Error> {
+        self.build_set_opr_selects(ctx, &select_list.selects, order_by, limit)
+    }
+
+    // go-part: PlanBuilder.buildSetOpr
+    fn build_set_opr_selects(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        selects: &'ast [ast::SetOprNode],
+        order_by: Option<&'ast ast::OrderByClause>,
+        limit: Option<&'ast ast::Limit>,
+    ) -> Result<PlanId, Error> {
         // Because INTERSECT has higher precedence than UNION and EXCEPT. We build it first.
-        let selects = &select_list.selects;
         let mut select_plans: Vec<PlanId> = Vec::with_capacity(selects.len());
         let mut after_set_oprs: Vec<Option<ast::SetOprType>> = Vec::with_capacity(selects.len());
         let mut i = 0;
@@ -6417,7 +6453,8 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             | LogicalKind::MemTable
             | LogicalKind::Show
             | LogicalKind::UnionAll
-            | LogicalKind::CTE => {}
+            | LogicalKind::CTE
+            | LogicalKind::CTETable => {}
         }
     }
 }
@@ -7569,7 +7606,24 @@ impl<'ast> PlanBuilder<'ast> {
         ctx: &mut PlanCtx<'_>,
         sel: &'ast ast::SelectStmt,
     ) -> Result<PlanId, Error> {
-        // b.buildingRecursivePartForCTE: no CTE is built yet (D09.5).
+        if self.building_recursive_part_for_cte {
+            // Check for DISTINCT
+            if sel.distinct {
+                return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
+                    "ORDER BY / LIMIT / SELECT DISTINCT in recursive query block of Common Table Expression"
+                ]));
+            }
+            // Check for ORDER BY and LIMIT
+            if sel.order_by.is_some() || sel.limit.is_some() {
+                return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
+                    "ORDER BY / LIMIT / SELECT DISTINCT in recursive query block of Common Table Expression"
+                ]));
+            }
+            if sel.group_by.is_some() {
+                return Err(ErrCTERecursiveForbidsAggregation
+                    .fast_gen_by_args(go_args![self.gen_cte_table_name_for_error()]));
+            }
+        }
 
         // set for update read to true before building result set node
         if is_for_update_read_select_lock(sel.lock_info.as_deref()) {
@@ -7671,7 +7725,10 @@ impl<'ast> PlanBuilder<'ast> {
         // We don't use the WINDOW w, but if the 'uids' column is not in the table t, we still need to report an error.
         let (window_agg_map, fields, window_agg_col_replacements) =
             if has_window_func_field || !sel.window_specs.is_empty() {
-                // b.buildingRecursivePartForCTE: no CTE is built yet (D09.5).
+                if self.building_recursive_part_for_cte {
+                    return Err(ErrCTERecursiveForbidsAggregation
+                        .fast_gen_by_args(go_args![self.gen_cte_table_name_for_error()]));
+                }
                 self.resolve_window_function(ctx, sel, p, fields)?
             } else {
                 (AggMapper::new(), fields, HashMap::new())
@@ -7765,7 +7822,10 @@ impl<'ast> PlanBuilder<'ast> {
         let mut agg_funcs = Vec::new();
         let mut total_map = AggMapper::new();
         if has_agg {
-            // b.buildingRecursivePartForCTE: no CTE is built yet (D09.5).
+            if self.building_recursive_part_for_cte {
+                return Err(ErrCTERecursiveForbidsAggregation
+                    .gen_with_stack_by_args(go_args![self.gen_cte_table_name_for_error()]));
+            }
             (agg_funcs, total_map) = self.extract_agg_funcs_in_select_fields(fields);
             // len(aggFuncs) == 0 and sel.GroupBy == nil indicates that all the aggregate functions inside the SELECT fields
             // are actually correlated aggregates from the outer query, which have already been built in the outer query.
@@ -8529,16 +8589,12 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// `buildWith` builds the CTEs of a `WITH` clause and returns their index range in `outer_ctes`.
-    // go: PlanBuilder.buildWith L2 (WITH RECURSIVE is blocked-by:D09.5)
+    // go: PlanBuilder.buildWith L1
     pub fn build_with(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         w: &'ast ast::WithClause,
     ) -> Result<std::ops::Range<usize>, Error> {
-        if w.is_recursive {
-            // glue: blocked-by:D09.5 (recursive CTE, buildRecursiveCTE)
-            return Err(blocked("D09.5", "recursive CTE (WITH RECURSIVE)"));
-        }
         // Check CTE name must be unique.
         self.name_map_cte.clear();
         for cte in &w.ctes {
@@ -8596,7 +8652,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// `buildCte` prepares for a CTE. Works together with `build_with`.
     /// It pushes one entry into `self.handle_helper`.
-    // go: PlanBuilder.buildCte L2 (WITH RECURSIVE rejected in build_with)
+    // go: PlanBuilder.buildCte L1
     fn build_cte(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -8606,21 +8662,282 @@ impl<'ast> PlanBuilder<'ast> {
         let save_building_cte = self.building_cte;
         self.building_cte = true;
         let res = (|| -> Result<(), Error> {
-            if is_recursive {
-                unreachable!("WITH RECURSIVE is rejected at build_with");
-            }
             let Expr::Subquery(sq) = &cte.query else {
                 return Err(ErrInternal.gen_with_stack("CTE query is not a subquery", vec![]));
             };
-            let p = self.build_result_set_node(ctx, ResultSetRef::Node(&sq.query), true)?;
-            let p = self.adjust_cte_plan_output_name(ctx, p, cte)?;
-            if let Some(c_info) = self.outer_ctes.last_mut() {
-                c_info.seed_lp = Some(p);
+            if is_recursive {
+                // buildingRecursivePartForCTE acts like a stack for nested recursive CTEs.
+                let save_check = self.building_recursive_part_for_cte;
+                self.building_recursive_part_for_cte = false;
+                let r = self.build_recursive_cte(ctx, &sq.query);
+                self.building_recursive_part_for_cte = save_check;
+                r
+            } else {
+                let p = self.build_result_set_node(ctx, ResultSetRef::Node(&sq.query), true)?;
+                let p = self.adjust_cte_plan_output_name(ctx, p, cte)?;
+                if let Some(c_info) = self.outer_ctes.last_mut() {
+                    c_info.seed_lp = Some(p);
+                }
+                Ok(())
             }
-            Ok(())
         })();
         self.building_cte = save_building_cte;
         res
+    }
+
+    /// `buildRecursiveCTE` handles `WITH RECURSIVE xxx AS (...)`.
+    /// It pushes one entry into `self.handle_helper`.
+    // go: PlanBuilder.buildRecursiveCTE L1
+    fn build_recursive_cte(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        cte: &'ast ast::ResultSetNode,
+    ) -> Result<(), Error> {
+        self.is_cte = true;
+        let c_info_idx = self.outer_ctes.len() - 1;
+        let cte_name_o = self.outer_ctes[c_info_idx].def.name.o.clone();
+        match cte {
+            ast::ResultSetNode::SetOpr(x) => {
+                // 1. Handle the WITH clause if exists (without mutating borrowed AST).
+                let saved_outer_ctes_len = self.outer_ctes.len();
+                if let Some(w) = &x.with
+                    && let Err(e) = self.build_with(ctx, w)
+                {
+                    self.outer_ctes.truncate(saved_outer_ctes_len);
+                    return Err(e);
+                }
+                let res = self.build_recursive_cte_set_opr_body(ctx, x, c_info_idx, &cte_name_o);
+                self.outer_ctes.truncate(saved_outer_ctes_len);
+                res
+            }
+            other => {
+                let p = match self.build_result_set_node(ctx, ResultSetRef::Node(other), true) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if ErrCTERecursiveRequiresNonRecursiveFirst.equal(&err) {
+                            return Err(ErrCTERecursiveRequiresUnion
+                                .gen_with_stack_by_args(go_args![cte_name_o]));
+                        }
+                        return Err(err);
+                    }
+                };
+                let cte_def = self.outer_ctes[c_info_idx].def;
+                let p = self.adjust_cte_plan_output_name(ctx, p, cte_def)?;
+                self.outer_ctes[c_info_idx].seed_lp = Some(p);
+                Ok(())
+            }
+        }
+    }
+
+    // go-part: PlanBuilder.buildRecursiveCTE
+    fn build_recursive_cte_set_opr_body(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        x: &'ast ast::SetOprStmt,
+        c_info_idx: usize,
+        cte_name_o: &str,
+    ) -> Result<(), Error> {
+        let mut recursive: Vec<PlanId> = Vec::new();
+        let mut tmp_after_set_opts_for_recur: Vec<Option<ast::SetOprType>> = vec![None];
+        let mut expect_seed = true;
+
+        let mut i = 0;
+        while i < x.select_list.selects.len() {
+            let original_len = self.handle_helper.stack_tail;
+            let (build_res, after_opr) = match &x.select_list.selects[i] {
+                ast::SetOprNode::Select(y) => (self.build_select(ctx, y), y.after_set_operator),
+                ast::SetOprNode::List(y) => (
+                    self.build_set_opr_parts(
+                        ctx,
+                        y,
+                        y.with.as_ref(),
+                        y.order_by.as_deref(),
+                        y.limit.as_deref(),
+                    ),
+                    y.after_set_operator,
+                ),
+                ast::SetOprNode::Unported(_) => (
+                    Err(blocked(
+                        "D02.2",
+                        "unported set operation operand in parser AST",
+                    )),
+                    None,
+                ),
+            };
+
+            if build_res.is_ok() {
+                self.handle_helper.pop_map();
+            } else {
+                // Restore handleHelper stack on expected error when first hitting recursive part.
+                while self.handle_helper.stack_tail > original_len {
+                    self.handle_helper.pop_map();
+                }
+            }
+
+            if expect_seed {
+                if self.outer_ctes[c_info_idx].use_recursive {
+                    if i == 0 {
+                        return Err(ErrCTERecursiveRequiresNonRecursiveFirst
+                            .gen_with_stack_by_args(go_args![cte_name_o.to_owned()]));
+                    }
+                    if x.order_by.is_some() {
+                        return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
+                            "ORDER BY over UNION in recursive Common Table Expression"
+                        ]));
+                    }
+                    if let Some(op) = after_opr {
+                        if !matches!(op, ast::SetOprType::Union | ast::SetOprType::UnionAll) {
+                            return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
+                                format!(
+                                    "{} between seed part and recursive part, hint: The operator between seed part and recursive part must bu UNION[DISTINCT] or UNION ALL",
+                                    set_opr_type_str(op)
+                                )
+                            ]));
+                        }
+                        self.outer_ctes[c_info_idx].is_distinct = op == ast::SetOprType::Union;
+                    }
+                    expect_seed = false;
+                    self.outer_ctes[c_info_idx].use_recursive = false;
+
+                    // Build seed part plan without outer LIMIT (LIMIT applies to whole CTE).
+                    let p = self.build_set_opr_selects(
+                        ctx,
+                        &x.select_list.selects[..i],
+                        x.order_by.as_deref(),
+                        None,
+                    )?;
+                    self.handle_helper.pop_map();
+                    let cte_def = self.outer_ctes[c_info_idx].def;
+                    let p = self.adjust_cte_plan_output_name(ctx, p, cte_def)?;
+                    self.outer_ctes[c_info_idx].seed_lp = Some(p);
+
+                    // Rebuild the current branch as the first recursive term.
+                    self.building_recursive_part_for_cte = true;
+                    continue;
+                }
+                build_res?;
+            } else {
+                let p = build_res?;
+                if let Some(op) = after_opr
+                    && !matches!(op, ast::SetOprType::Union | ast::SetOprType::UnionAll)
+                {
+                    return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
+                        format!(
+                            "{} between recursive part's selects, hint: The operator between recursive part's selects must bu UNION[DISTINCT] or UNION ALL",
+                            set_opr_type_str(op)
+                        )
+                    ]));
+                }
+                if !self.outer_ctes[c_info_idx].use_recursive {
+                    return Err(ErrCTERecursiveRequiresNonRecursiveFirst
+                        .gen_with_stack_by_args(go_args![cte_name_o.to_owned()]));
+                }
+                self.outer_ctes[c_info_idx].use_recursive = false;
+                recursive.push(p);
+                tmp_after_set_opts_for_recur.push(after_opr);
+            }
+            i += 1;
+        }
+
+        if recursive.is_empty() {
+            // Even if SQL specifies "WITH RECURSIVE", the CTE is non-recursive.
+            let p = self.build_set_opr_selects(
+                ctx,
+                &x.select_list.selects,
+                x.order_by.as_deref(),
+                x.limit.as_deref(),
+            )?;
+            let cte_def = self.outer_ctes[c_info_idx].def;
+            let p = self.adjust_cte_plan_output_name(ctx, p, cte_def)?;
+            self.outer_ctes[c_info_idx].seed_lp = Some(p);
+            return Ok(());
+        }
+
+        let recur_part = self.build_union(ctx, &recursive, &tmp_after_set_opts_for_recur)?;
+        let seed_lp = self.outer_ctes[c_info_idx]
+            .seed_lp
+            .expect("seed_lp set above");
+        let recur_part = self.build_projection4_cte_union(ctx, seed_lp, recur_part)?;
+        self.outer_ctes[c_info_idx].recur_lp = Some(recur_part);
+
+        if let Some(lim) = &x.limit {
+            let limit_id = self.build_limit(ctx, seed_lp, lim)?;
+            ctx.arena.get_mut(limit_id).set_children(Vec::new());
+            self.outer_ctes[c_info_idx].limit_lp = Some(limit_id);
+        }
+        self.handle_helper.push_map(None);
+        Ok(())
+    }
+
+    /// `buildProjection4CTEUnion` wraps the recursive part in a `LogicalProjection` matching the
+    /// seed part's schema types (adding casts where needed).
+    // go: PlanBuilder.buildProjection4CTEUnion L1
+    fn build_projection4_cte_union(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        seed: PlanId,
+        recur: PlanId,
+    ) -> Result<PlanId, Error> {
+        let seed_schema = schema_of(&ctx.arena, seed).clone_schema();
+        let recur_schema = schema_of(&ctx.arena, recur).clone_schema();
+        if seed_schema.len() != recur_schema.len() {
+            return Err(ErrWrongNumberOfColumnsInSelect.gen_with_stack_by_args(go_args![]));
+        }
+        let res_schema = get_result_cte_schema(&seed_schema, ctx.vars);
+        let mut exprs = Vec::with_capacity(seed_schema.len());
+        for (i, col) in recur_schema.columns.iter().enumerate() {
+            let col_expr = PExpr::Column((**col).clone()).into_ref();
+            if !res_schema.columns[i].ret_type.equal(&col.ret_type) {
+                exprs.push(tidb_expression::builtin_cast::build_cast_function4_union(
+                    ctx.expr_ctx.as_ref(),
+                    col_expr,
+                    (*res_schema.columns[i].ret_type).clone(),
+                )?);
+            } else {
+                exprs.push(col_expr);
+            }
+        }
+        self.opt_flag |= FlagEliminateProjection;
+        let mut proj = LogicalProjection::init(exprs, ctx, self.get_select_offset());
+        proj.sp.set_schema(Some(res_schema));
+        proj.set_children(vec![recur]);
+        Ok(ctx.arena.alloc(Box::new(proj)))
+    }
+
+    /// `prepareCTECheckForSubQuery` marks all currently-building CTEs as having entered a subquery
+    /// so recursive self-references inside subqueries are rejected.
+    // go: PlanBuilder.prepareCTECheckForSubQuery L1
+    pub(crate) fn prepare_cte_check_for_sub_query(&mut self) -> Vec<usize> {
+        let mut modified = Vec::new();
+        for (i, cte) in self.outer_ctes.iter_mut().enumerate() {
+            if cte.is_building && !cte.enter_subquery {
+                cte.enter_subquery = true;
+                modified.push(i);
+            }
+        }
+        modified
+    }
+
+    /// `resetCTECheckForSubQuery` resets `enter_subquery` on the CTEs marked by
+    /// [`Self::prepare_cte_check_for_sub_query`].
+    // go: resetCTECheckForSubQuery L1
+    pub(crate) fn reset_cte_check_for_sub_query(&mut self, indices: &[usize]) {
+        for &i in indices {
+            if let Some(cte) = self.outer_ctes.get_mut(i) {
+                cte.enter_subquery = false;
+            }
+        }
+    }
+
+    /// `genCTETableNameForError` finds the nearest CTE name currently being built.
+    // go: PlanBuilder.genCTETableNameForError L1
+    fn gen_cte_table_name_for_error(&self) -> String {
+        for cte in self.outer_ctes.iter().rev() {
+            if cte.is_building {
+                return cte.def.name.o.clone();
+            }
+        }
+        String::new()
     }
 
     /// `adjustCTEPlanOutputName` sets CTE output table/DB names and applies any explicit CTE column list.
@@ -8669,9 +8986,10 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(p)
     }
 
-    /// `tryBuildCTE` considers `tn` as a reference to a CTE and builds a `LogicalCTE` (or inlines it).
+    /// `tryBuildCTE` considers `tn` as a reference to a CTE and builds a `LogicalCTE` (or inlines it),
+    /// or builds a `LogicalCTETable` for a recursive self-reference.
     /// Pushes an entry into `handle_helper` when returning `Ok(Some(_))`.
-    // go: PlanBuilder.tryBuildCTE L2 (WITH RECURSIVE rejected in build_with)
+    // go: PlanBuilder.tryBuildCTE L1
     fn try_build_cte(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -8688,7 +9006,34 @@ impl<'ast> PlanBuilder<'ast> {
                     // Can't see this CTE, try outer definition.
                     continue;
                 }
-                unreachable!("WITH RECURSIVE is rejected at build_with");
+                // Building the recursive part.
+                self.outer_ctes[i].use_recursive = true;
+                let Some(seed_lp) = self.outer_ctes[i].seed_lp else {
+                    return Err(ErrCTERecursiveRequiresNonRecursiveFirst
+                        .fast_gen_by_args(go_args![tn.name.o.clone()]));
+                };
+                if self.outer_ctes[i].enter_subquery || self.outer_ctes[i].recursive_ref {
+                    return Err(ErrInvalidRequiresSingleReference
+                        .fast_gen_by_args(go_args![tn.name.o.clone()]));
+                }
+                self.outer_ctes[i].recursive_ref = true;
+                let cte_name_o = self.outer_ctes[i].def.name.o.clone();
+                let storage_id = self.outer_ctes[i].storage_id;
+                let seed_stat = Arc::clone(&self.outer_ctes[i].seed_stat);
+                let seed_schema = schema_of(&ctx.arena, seed_lp).clone_schema();
+                let seed_names = names_of(&ctx.arena, seed_lp).clone();
+                let mut p = LogicalCTETable::init(
+                    ctx,
+                    self.get_select_offset(),
+                    cte_name_o,
+                    storage_id,
+                    seed_stat,
+                    seed_schema.clone_schema(),
+                );
+                p.sp.set_schema(Some(get_result_cte_schema(&seed_schema, ctx.vars)));
+                p.sp.set_output_names(seed_names);
+                self.handle_helper.push_map(None);
+                return Ok(Some(ctx.arena.alloc(Box::new(p))));
             }
 
             self.handle_helper.push_map(None);

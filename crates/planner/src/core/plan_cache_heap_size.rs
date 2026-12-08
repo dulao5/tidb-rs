@@ -429,7 +429,8 @@ impl HeapSizer {
             | PhysicalKind::MemTable
             | PhysicalKind::Show
             | PhysicalKind::CTE
-            | PhysicalKind::CTEDefinition => {}
+            | PhysicalKind::CTEDefinition
+            | PhysicalKind::CTETable => {}
         }
     }
 

@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
 use tidb_base::gostd::time::utc;
 use tidb_base::mysql::{
     NotNullFlag, PriKeyFlag, SQLMode, TypeLong, TypeNewDecimal, TypeVarchar, UnsignedFlag,
@@ -405,12 +404,12 @@ fn column_mismatch_global_order_by_limit_and_with_boundary() {
             .unwrap();
     assert_eq!(p_with.kind(), PhysicalKind::HashAgg);
 
-    // Recursive WITH clause on set operation remains blocked-by:D09.5 until recursive CTE PR.
-    let err = optimize_sql(
+    // Recursive WITH clause on set operation now plans cleanly as well.
+    let p_rec = optimize_sql(
         "WITH RECURSIVE c(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM c WHERE a < 3) SELECT a FROM c UNION SELECT a FROM t2",
     )
-    .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D09.5"), "{err}");
+    .unwrap();
+    assert_eq!(p_rec.kind(), PhysicalKind::HashAgg);
 }
 
 #[test]

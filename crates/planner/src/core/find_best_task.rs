@@ -3356,3 +3356,24 @@ pub fn find_best_task4_logical_cte(
     }
     Ok((t, 1))
 }
+
+/// `findBestTask4LogicalCTETable` converts a `LogicalCTETable` to a `PhysicalCTETable` root task.
+// go: findBestTask4LogicalCTETable L1
+pub fn find_best_task4_logical_cte_table(
+    p: &crate::logicalop::LogicalCTETable,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Task, i64), Error> {
+    if !prop.is_sort_item_empty() {
+        return Ok((Task::invalid_task(), 0));
+    }
+    let mut pcte_table = crate::core::physical_plans::PhysicalCTETable {
+        sp: Default::default(),
+        id_for_storage: p.id_for_storage,
+    }
+    .init(ctx, p.base.plan.stats_info().cloned());
+    pcte_table.set_schema(p.schema(&ctx.arena).clone_schema());
+    let mut rt = RootTask::default();
+    rt.set_plan(Arc::new(pcte_table));
+    Ok((Task::Root(rt), 1))
+}

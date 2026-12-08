@@ -2775,6 +2775,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         b.sub_query_hint_flags = 0;
         let outer_window_specs = std::mem::take(&mut b.window_specs);
         let outer_window_spec_index = std::mem::take(&mut b.window_spec_index);
+        let modified_ctes = b.prepare_cte_check_for_sub_query();
 
         let build_res = b.build_result_set_node(
             pctx,
@@ -2784,6 +2785,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let hint_flags = b.sub_query_hint_flags;
 
         // Always restore builder stacks/state (Go `defer`).
+        b.reset_cte_check_for_sub_query(&modified_ctes);
         b.window_specs = outer_window_specs;
         b.window_spec_index = outer_window_spec_index;
         b.sub_query_ctx = old_subq_ctx;

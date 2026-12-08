@@ -11,6 +11,7 @@ pub mod base_logical_plan;
 pub mod logical_aggregation;
 pub mod logical_apply;
 pub mod logical_cte;
+pub mod logical_cte_table;
 pub mod logical_datasource;
 pub mod logical_join;
 pub mod logical_limit;
@@ -34,6 +35,7 @@ pub use logical_apply::LogicalApply;
 pub use logical_cte::{
     CTEClass, CTEClassRef, LogicalCTE, SeedStatRef, TYPE_CTE, TYPE_CTE_DEFINITION,
 };
+pub use logical_cte_table::{LogicalCTETable, TYPE_CTE_TABLE};
 pub use logical_datasource::DataSource;
 pub use logical_join::{JoinType, LogicalJoin};
 pub use logical_limit::LogicalLimit;
