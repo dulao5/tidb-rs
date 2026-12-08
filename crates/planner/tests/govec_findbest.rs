@@ -73,8 +73,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// or a new one, fails here: update the pin in the same PR. Set `GOVEC_FINDBEST_BLOCKED=1`
 /// to list the statements. Every `D10.2` record is one where Go plans an index reader.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Built-in function families not ported yet (ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
-    ("D08.9", 8),
+    // Built-in function families not ported yet (ANY_VALUE, IF/IFNULL in agg elimination, ...).
+    ("D08.9", 6),
     // Virtual generated columns.
     ("D09.1", 2),
     // The lock operator (SELECT ... FOR UPDATE).
@@ -637,7 +637,13 @@ enum Outcome {
 fn new_expr_ctx(
     mode: i64,
     wh: &Arc<StaticWarnHandler>,
+    user_vars: Arc<tidb_sessionctx::variable::uservars::UserVars>,
 ) -> tidb_sessionctx::exprctx::ExprContextRef {
+    let static_sv = Arc::new(tidb_sessionctx::expropt::StaticExprSessionVars::new(
+        Arc::clone(&user_vars),
+        "utf8mb4".to_owned(),
+        "utf8mb4_bin".to_owned(),
+    ));
     let ev = es::new_eval_context(vec![
         // StmtCtx's type context (stmtctx.NewStmtCtxWithTimeZone: types.DefaultStmtFlags).
         es::with_type_flags(tidb_types::context::DefaultStmtFlags),
@@ -645,6 +651,10 @@ fn new_expr_ctx(
         es::with_location(Some(utc())),
         es::with_current_db("test".to_owned()),
         es::with_warn_handler(Some(Arc::clone(wh) as _)),
+        es::with_user_vars_reader(user_vars),
+        es::with_optional_property(vec![Arc::new(
+            tidb_sessionctx::expropt::new_session_vars_provider(static_sv),
+        )]),
     ]);
     es::new_expr_context(vec![
         es::with_eval_ctx(ev),
@@ -740,7 +750,8 @@ fn with_built(
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx(mode, &wh));
+    let uv = Arc::clone(&vars.state.user_vars);
+    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx(mode, &wh, uv));
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
