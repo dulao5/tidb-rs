@@ -66,31 +66,38 @@ pub fn extract_cor_columns_by_schema4_physical_plan(
 /// ExtractCorColumnsBySchema only extracts the correlated columns that match the specified
 /// schema.
 ///
-/// In Rust `CorrelatedColumn.slot` is `CorrSlot(column.unique_id)` (N4 §3.4) rather than a
-/// shared `*types.Datum` pointer, so matching columns automatically share the same slot
-/// without mutating the input `cor_cols`.
-// go: ExtractCorColumnsBySchema L2 (CorrSlot(unique_id) replaces Go's shared *types.Datum pointer, N4 §3.4)
+/// In Rust `CorrelatedColumn.slot` is a `CorrSlot` value fixed when the inner reference was
+/// created (N4 §3.4), rather than a shared `*types.Datum` pointer. After projection elimination
+/// rewrites a correlated column to a replacement outer column, the inner expression keeps its
+/// original `slot`, so each matched output entry must preserve `cor_col.slot` (and keep one
+/// entry per distinct slot when multiple inner references map to the same outer column).
+// go: ExtractCorColumnsBySchema L2 (CorrSlot replaces Go's shared *types.Datum pointer, N4 §3.4; preserves each inner reference's slot across column replacement)
 pub fn extract_cor_columns_by_schema(
     cor_cols: &[Arc<CorrelatedColumn>],
     schema: &Schema,
     resolve_index: bool,
 ) -> Vec<Arc<CorrelatedColumn>> {
-    let mut result_cor_cols: Vec<Option<CorrelatedColumn>> = vec![None; schema.len()];
+    let mut result_cor_cols: Vec<Vec<CorrelatedColumn>> = vec![Vec::new(); schema.len()];
     for cor_col in cor_cols {
         let idx = schema.column_index(&cor_col.column);
         if idx >= 0 {
             let idx = idx as usize;
-            if result_cor_cols[idx].is_none() {
-                result_cor_cols[idx] = Some(CorrelatedColumn::new((*schema.columns[idx]).clone()));
+            if !result_cor_cols[idx].iter().any(|c| c.slot == cor_col.slot) {
+                result_cor_cols[idx].push(CorrelatedColumn {
+                    column: (*schema.columns[idx]).clone(),
+                    slot: cor_col.slot,
+                });
             }
         }
     }
     let mut out = Vec::new();
-    for mut col in result_cor_cols.into_iter().flatten() {
-        if resolve_index {
-            col.column.index = schema.column_index(&col.column);
+    for bucket in result_cor_cols {
+        for mut col in bucket {
+            if resolve_index {
+                col.column.index = schema.column_index(&col.column);
+            }
+            out.push(Arc::new(col));
         }
-        out.push(Arc::new(col));
     }
     out
 }

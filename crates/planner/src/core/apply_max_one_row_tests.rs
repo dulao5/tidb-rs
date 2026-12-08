@@ -12,11 +12,13 @@ use tidb_expression::constant::new_one;
 use tidb_expression::scalar_function::new_function_internal;
 use tidb_expression::{Column, Expr, ExprRef, new_schema};
 use tidb_parser::ast::funcs as ast_funcs;
+use tidb_parser::model::CIStr;
 use tidb_types::field_name::FieldName;
 use tidb_types::field_type::new_field_type;
 
 use crate::base::{
-    self, LogicalKind, LogicalPlan, PhysicalKind, PhysicalPlan, ReplaceMap, exhaust_physical_plans,
+    self, LogicalKind, LogicalOptRule, LogicalPlan, PhysicalKind, PhysicalPlan, ReplaceMap,
+    exhaust_physical_plans,
 };
 use crate::core::flat_plan::{OperatorLabel, flatten_physical_plan};
 use crate::core::optimizer::post_optimize;
@@ -31,13 +33,15 @@ use crate::core::planbuilder::new_plan_builder;
 use crate::core::rule::logical_rules::{
     FlagDecorrelate, FlagEliminateOuterJoin, FlagSemiJoinRewrite,
 };
+use crate::core::rule_column_pruning::ColumnPruner;
+use crate::core::rule_eliminate_projection::ProjectionEliminator;
 use crate::core::task::attach2_task;
 use crate::core::task_base::{RootTask, Task};
 use crate::hint::hint::PreferRewriteSemiJoin;
 use crate::logicalop::logical_plans_misc::has_max_one_row;
 use crate::logicalop::{
-    JoinType, LogicalAggregation, LogicalApply, LogicalMaxOneRow, LogicalSelection,
-    LogicalTableDual,
+    JoinType, LogicalAggregation, LogicalApply, LogicalMaxOneRow, LogicalProjection,
+    LogicalSelection, LogicalTableDual,
 };
 use crate::physicalop::{PhysicalPlanRef, physical_plan_reads_kv};
 use crate::property::{MppTaskType, PhysicalProperty, SortItem, StatsInfo};
@@ -874,4 +878,237 @@ fn plan_builder_apply_semi_apply_and_max_one_row_helpers() {
     let mor_id = b2.build_max_one_row(&mut ctx, inner);
     assert_eq!(ctx.arena.get(mor_id).kind(), LogicalKind::MaxOneRow);
     assert_eq!(ctx.arena.get(mor_id).query_block_offset(), 7);
+}
+
+#[test]
+fn projection_elimination_preserves_correlated_slots_in_apply_and_outer_schema() {
+    let mut vars = session();
+    let mut ctx = ctx_of(&mut vars);
+    // Outer base table `t1(a)` (unique_id 10), wrapped in derived-table projection
+    // `v(x = t1.a, y = t1.a)` (unique_ids 20 and 21).
+    let col_a = col_not_null(10);
+    let col_x = col_not_null(20);
+    let col_y = col_not_null(21);
+    let t1 = logical_dual(&mut ctx, vec![Arc::clone(&col_a)], 10.0);
+
+    let mut proj = LogicalProjection::init(
+        vec![
+            Arc::new(Expr::Column((*col_a).clone())),
+            Arc::new(Expr::Column((*col_a).clone())),
+        ],
+        &ctx,
+        0,
+    );
+    proj.set_children(vec![t1]);
+    proj.sp.set_schema(Some(new_schema(vec![
+        Arc::clone(&col_x),
+        Arc::clone(&col_y),
+    ])));
+    proj.sp.set_output_names(vec![
+        Arc::new(FieldName {
+            col_name: CIStr::new("x"),
+            ..Default::default()
+        }),
+        Arc::new(FieldName {
+            col_name: CIStr::new("y"),
+            ..Default::default()
+        }),
+    ]);
+    let proj_id = ctx.arena.alloc(Box::new(proj));
+
+    // Inner side `t2(c1, c2)` filtered by `t2.c1 = cor(v.x) AND t2.c2 = cor(v.y)`.
+    let t2_c1 = col_not_null(30);
+    let t2_c2 = col_not_null(31);
+    let t2 = logical_dual(&mut ctx, vec![Arc::clone(&t2_c1), Arc::clone(&t2_c2)], 5.0);
+    let cor_x = CorrelatedColumn::new((*col_x).clone());
+    let cor_y = CorrelatedColumn::new((*col_y).clone());
+    assert_eq!(cor_x.slot, CorrSlot(20));
+    assert_eq!(cor_y.slot, CorrSlot(21));
+
+    let eq1 = eq_expr(
+        &ctx,
+        Arc::new(Expr::Column((*t2_c1).clone())),
+        Arc::new(Expr::CorrelatedColumn(cor_x)),
+    );
+    let eq2 = eq_expr(
+        &ctx,
+        Arc::new(Expr::Column((*t2_c2).clone())),
+        Arc::new(Expr::CorrelatedColumn(cor_y)),
+    );
+    let mut sel = LogicalSelection::init(vec![eq1, eq2], &ctx, 1);
+    sel.set_children(vec![t2]);
+    let sel_id = ctx.arena.alloc(Box::new(sel));
+
+    let mut b = new_plan_builder(&[]);
+    let ap_id =
+        b.build_apply_with_join_type(&mut ctx, proj_id, sel_id, JoinType::LeftOuterJoin, true);
+
+    // Wrap Apply in a top-level projection (matching `SELECT t2.c1 FROM (SELECT a AS x, a AS y
+    // FROM t1) v`), which sets `can_eliminate = true` for child projections in
+    // `ProjectionEliminator`.
+    let out_col = col_not_null(40);
+    let mut top_proj =
+        LogicalProjection::init(vec![Arc::new(Expr::Column((*t2_c1).clone()))], &ctx, 0);
+    top_proj.set_children(vec![ap_id]);
+    top_proj
+        .sp
+        .set_schema(Some(new_schema(vec![Arc::clone(&out_col)])));
+    top_proj.sp.set_output_names(vec![Arc::new(FieldName {
+        col_name: CIStr::new("out_c1"),
+        ..Default::default()
+    })]);
+    let root_id = ctx.arena.alloc(Box::new(top_proj));
+
+    // Eliminate `v`'s projection, then run ColumnPruner (which calls
+    // `extract_cor_columns_by_schema4_logical_plan` on the rewritten inner plan).
+    let opt = LogicalOptimizeOp::default();
+    let (root_after_pe, _) = ProjectionEliminator
+        .optimize(&mut ctx, root_id, &opt)
+        .expect("ProjectionEliminator");
+    let (root_after_cp, _) = ColumnPruner
+        .optimize(&mut ctx, root_after_pe, &opt)
+        .expect("ColumnPruner");
+
+    let ap_after_cp = ctx.arena.get(root_after_cp).children()[0];
+    let ap = ctx
+        .arena
+        .downcast_ref::<LogicalApply>(ap_after_cp)
+        .expect("LogicalApply");
+    // Outer child is now `t1` directly (projection eliminated).
+    assert_eq!(
+        ctx.arena.get(ap.children()[0]).kind(),
+        LogicalKind::TableDual
+    );
+    // `LogicalApply.cor_cols` must reference `t1.a` (unique_id 10) while preserving BOTH
+    // original inner slots (`CorrSlot(20)` and `CorrSlot(21)`).
+    assert_eq!(ap.cor_cols.len(), 2);
+    assert!(ap.cor_cols.iter().all(|c| c.column.unique_id == 10));
+    let ap_slots: Vec<CorrSlot> = ap.cor_cols.iter().map(|c| c.slot).collect();
+    assert_eq!(ap_slots, vec![CorrSlot(20), CorrSlot(21)]);
+
+    // Inner expressions must agree on the exact same slots.
+    let inner_sel = ctx
+        .arena
+        .downcast_ref::<LogicalSelection>(ap.children()[1])
+        .expect("LogicalSelection");
+    let inner_slots: Vec<CorrSlot> = inner_sel
+        .extract_correlated_cols()
+        .into_iter()
+        .map(|c| c.slot)
+        .collect();
+    assert_eq!(inner_slots, vec![CorrSlot(20), CorrSlot(21)]);
+
+    // PhysicalApply::resolve_indices must retain BOTH distinct slots in `outer_schema`
+    // and resolve both to outer column index 0 (`t1.a`).
+    let outer_phys = physical_dual(&ctx, vec![Arc::clone(&col_a)], 10.0);
+    let inner_phys_dual = physical_dual(&ctx, vec![Arc::clone(&t2_c1), Arc::clone(&t2_c2)], 5.0);
+    let mut inner_phys_sel = PhysicalSelection {
+        conditions: inner_sel.conditions.clone(),
+        ..Default::default()
+    }
+    .init(&ctx, None, 1, vec![None]);
+    inner_phys_sel.set_children(vec![inner_phys_dual]);
+    let inner_phys: PhysicalPlanRef = Arc::new(inner_phys_sel);
+
+    let mut phys_ap = PhysicalApply {
+        hash_join: PhysicalHashJoin {
+            base_join: BasePhysicalJoin {
+                join_type: JoinType::LeftOuterJoin,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        outer_schema: ap.cor_cols.clone(),
+        ..Default::default()
+    }
+    .init(&ctx, None, 0, vec![None, None]);
+    phys_ap.set_children(vec![outer_phys, inner_phys]);
+    phys_ap.resolve_indices(&ctx).expect("resolve_indices");
+
+    assert_eq!(phys_ap.outer_schema.len(), 2);
+    assert!(
+        phys_ap
+            .outer_schema
+            .iter()
+            .all(|c| c.column.unique_id == 10 && c.column.index == 0)
+    );
+    let phys_slots: Vec<CorrSlot> = phys_ap.outer_schema.iter().map(|c| c.slot).collect();
+    assert_eq!(phys_slots, vec![CorrSlot(20), CorrSlot(21)]);
+}
+
+#[test]
+fn logical_apply_init_allocates_single_plan_id() {
+    let mut vars = session();
+    let mut ctx = ctx_of(&mut vars);
+    let before = ctx.vars.alloc_new_plan_id();
+    let ap = LogicalApply::init(&mut ctx, 0);
+    let after = ctx.vars.alloc_new_plan_id();
+    assert_eq!(i64::from(ap.join.base.plan.id()), before + 1);
+    assert_eq!(after, before + 2);
+}
+
+#[test]
+fn logical_apply_build_key_info_uses_apply_max_one_row_rule() {
+    let mut vars = session();
+    let mut ctx = ctx_of(&mut vars);
+    let c1 = col_not_null(1);
+    let c2 = col_not_null(2);
+
+    // Outer child is guaranteed max_one_row (via LogicalMaxOneRow); inner child is NOT.
+    let outer_base = logical_dual(&mut ctx, vec![Arc::clone(&c1)], 10.0);
+    let mut b = new_plan_builder(&[]);
+    let outer_mor = b.build_max_one_row(&mut ctx, outer_base);
+    let inner_many = logical_dual(&mut ctx, vec![Arc::clone(&c2)], 50.0);
+
+    for jt in [JoinType::InnerJoin, JoinType::LeftOuterJoin] {
+        let ap_id = b.build_apply_with_join_type(&mut ctx, outer_mor, inner_many, jt, false);
+        base::build_key_info(&mut ctx, outer_mor).expect("outer build_key_info");
+        base::build_key_info(&mut ctx, inner_many).expect("inner build_key_info");
+        base::build_key_info(&mut ctx, ap_id).expect("apply build_key_info");
+        assert!(ctx.arena.get(outer_mor).max_one_row());
+        assert!(!ctx.arena.get(inner_many).max_one_row());
+        assert!(
+            ctx.arena.get(ap_id).max_one_row(),
+            "LogicalApply({jt:?}) must inherit child0 max_one_row (not child0 && child1)"
+        );
+    }
+}
+
+#[test]
+fn logical_max_one_row_schema_cache_refreshes_and_protects_child() {
+    let mut vars = session();
+    let mut ctx = ctx_of(&mut vars);
+    let c1 = col_not_null(1);
+    let c2 = col_not_null(2);
+    let child1 = logical_dual(&mut ctx, vec![Arc::clone(&c1)], 10.0);
+    let child2 = logical_dual(&mut ctx, vec![Arc::clone(&c2)], 10.0);
+
+    let b = new_plan_builder(&[]);
+    let mor_id = b.build_max_one_row(&mut ctx, child1);
+
+    // Prime cache on child1.
+    assert_eq!(
+        ctx.arena.get(mor_id).schema(&ctx.arena).columns[0].unique_id,
+        1
+    );
+
+    // Mutating mor.schema_mut must NOT mutate child1's real schema.
+    ctx.arena.schema_mut(mor_id).columns.clear();
+    assert_eq!(ctx.arena.get(child1).schema(&ctx.arena).len(), 1);
+
+    // Swapping child via children_mut invalidates the cache.
+    ctx.arena.get_mut(mor_id).children_mut()[0] = child2;
+    assert_eq!(
+        ctx.arena.get(mor_id).schema(&ctx.arena).columns[0].unique_id,
+        2
+    );
+
+    // Updating child2's keys then calling mor.build_key_info refreshes the cached schema.
+    ctx.arena
+        .schema_mut(child2)
+        .keys
+        .push(vec![Arc::clone(&c2)]);
+    base::build_key_info(&mut ctx, mor_id).expect("mor build_key_info");
+    assert_eq!(ctx.arena.get(mor_id).schema(&ctx.arena).keys.len(), 1);
+    assert!(ctx.arena.get(mor_id).max_one_row());
 }

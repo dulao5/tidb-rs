@@ -785,7 +785,7 @@ impl crate::core::physical_plans::PhysicalApply {
         let mut seen = std::collections::HashSet::with_capacity(self.outer_schema.len());
         let mut deduped = Vec::with_capacity(self.outer_schema.len());
         for col in &self.outer_schema {
-            if seen.insert(col.column.unique_id) {
+            if seen.insert((col.column.unique_id, col.slot)) {
                 let new_expr = Arc::new(tidb_expression::Expr::Column(col.column.clone()))
                     .resolve_indices(&outer_child_schema)?;
                 let new_col = resolved_column(&new_expr);

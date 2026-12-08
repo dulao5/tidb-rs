@@ -18,7 +18,7 @@ use crate::base::{self, LogicalKind, LogicalPlan, ReplaceMap};
 use crate::cardinality::cross_estimation::SelectionFactor;
 use crate::cardinality::join::estimate_full_join_row_count;
 use crate::cardinality::ndv::estimate_cols_ndv_with_matched_len;
-use crate::logicalop::base_logical_plan::{BaseLogicalPlan, new_base_logical_plan};
+use crate::logicalop::base_logical_plan::{self, BaseLogicalPlan};
 use crate::logicalop::logical_join::{JoinType, LogicalJoin};
 use crate::logicalop::logical_schema_producer::LogicalSchemaProducer;
 use crate::physicalop::PhysicalPlanRef;
@@ -68,7 +68,7 @@ impl LogicalApply {
     // go: LogicalApply.Init L1 [M-SELF, M-CTX]
     pub fn init(ctx: &mut PlanCtx<'_>, offset: isize) -> LogicalApply {
         let mut join = LogicalJoin::init(ctx, offset);
-        join.base = new_base_logical_plan(ctx, TYPE_APPLY, offset);
+        join.base.plan.set_tp(TYPE_APPLY);
         LogicalApply {
             join,
             cor_cols: Vec::new(),
@@ -311,10 +311,13 @@ impl LogicalPlan for LogicalApply {
         Ok(this)
     }
 
-    /// BuildKeyInfo is promoted from embedded `LogicalJoin`.
-    // glue: Go promoted method LogicalJoin.BuildKeyInfo
+    /// BuildKeyInfo is promoted from embedded `LogicalJoin`, then recomputes `max_one_row`
+    /// using `LogicalKind::Apply` (matching Go's `BaseLogicalPlan.BuildKeyInfo` dispatch on
+    /// `p.self`, where Apply inherits `child0`'s `max_one_row` rather than `child0 && child1`).
+    // glue: Go promoted method LogicalJoin.BuildKeyInfo (with BaseLogicalPlan.BuildKeyInfo self = LogicalApply)
     fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         self.join.build_key_info(&mut ctx.arena);
+        base_logical_plan::build_key_info(self, &ctx.arena);
         Ok(())
     }
 

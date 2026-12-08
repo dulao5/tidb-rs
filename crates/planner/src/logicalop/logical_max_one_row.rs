@@ -40,6 +40,15 @@ impl LogicalMaxOneRow {
             schema_cache: OnceCell::new(),
         }
     }
+
+    /// Stores a freshly cloned nullable schema in `schema_cache` and returns `&mut Schema`
+    /// so mutations through `PlanArena::schema_mut` cannot modify the child's real schema.
+    // glue: PlanArena::schema_mut helper for LogicalMaxOneRow
+    pub(crate) fn set_schema_cache_mut(&mut self, s: Schema) -> &mut Schema {
+        self.schema_cache = OnceCell::new();
+        let _ = self.schema_cache.set(s);
+        self.schema_cache.get_mut().expect("just set")
+    }
 }
 
 /// Exists and MaxOneRow produce at most one row, so we set the RowCount of stats to one.
@@ -71,6 +80,12 @@ impl LogicalPlan for LogicalMaxOneRow {
         self.base.set_child(i, child);
     }
 
+    // glue: invalidate cached schema when children slice may be mutated
+    fn children_mut(&mut self) -> &mut [PlanId] {
+        self.schema_cache = OnceCell::new();
+        &mut self.base.children
+    }
+
     /// Schema implements the Plan.Schema interface.
     // go: LogicalMaxOneRow.Schema L1 [M-PLAN]
     fn schema<'a>(&'a self, arena: &'a PlanArena) -> &'a Schema {
@@ -85,11 +100,24 @@ impl LogicalPlan for LogicalMaxOneRow {
         })
     }
 
-    // glue: invalidate cached schema before mutating underlying child schema
+    // glue: materialize nullable cloned schema into cache so callers cannot mutate child's real schema
     fn schema_mut<'a>(&'a mut self, arena: &'a mut PlanArena) -> &'a mut Schema {
+        let mut s = arena
+            .get(self.base.children[0])
+            .schema(arena)
+            .clone_schema();
+        let len = s.len();
+        reset_not_null_flag(&mut s, 0, len);
         self.schema_cache = OnceCell::new();
-        let child = self.base.children[0];
-        arena.schema_mut(child)
+        let _ = self.schema_cache.set(s);
+        self.schema_cache.get_mut().expect("just set")
+    }
+
+    // glue: invalidate cached schema when child keys change during BuildKeyInfo
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        self.schema_cache = OnceCell::new();
+        base_logical_plan::build_key_info(self, &ctx.arena);
+        Ok(())
     }
 
     /// PredicatePushDown implements base.LogicalPlan.<1st> interface.
