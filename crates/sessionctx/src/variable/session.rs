@@ -115,6 +115,9 @@ pub struct SessionVars {
     pub hypo_indexes: Option<crate::sessionstates::HypoIndexes>,
     /// HypoTiFlashReplicas are for the Index Advisor (`None`: Go's nil map).
     pub hypo_tiflash_replicas: Option<crate::sessionstates::HypoTiFlashReplicas>,
+    /// PlannerSelectBlockAsName records derived-table / subquery aliases per query block offset
+    /// (Go `SessionVars.PlannerSelectBlockAsName`).
+    pub planner_select_block_as_name: Vec<tidb_parser::ast::HintTable>,
     /// SQLCPUUsages records per-SQL TiDB and TiKV CPU usage (Go `SessionVars.SQLCPUUsages`).
     pub sql_cpu_usages: Arc<tidb_execdetails::ppcpuusage::SQLCPUUsages>,
     /// User is the user identity with which the session login (`SessionVars.User`).
@@ -498,6 +501,7 @@ impl SessionVars {
             last_ddl_info: Default::default(),
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
+            planner_select_block_as_name: Vec::new(),
             sql_cpu_usages: Arc::new(tidb_execdetails::ppcpuusage::SQLCPUUsages::default()),
             user: None,
             active_roles: Vec::new(),

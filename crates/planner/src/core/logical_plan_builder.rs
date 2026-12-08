@@ -107,10 +107,12 @@ use crate::core::rule::logical_rules::{
 };
 use crate::core::util::{AggregateFuncExtractor, WindowFuncExtractor, table_has_dirty_content};
 use crate::hint::hint::{
-    PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferRightAsHJBuild,
-    PreferRightAsHJProbe, PreferShuffleJoin,
+    HintTable, PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe,
+    PreferRightAsHJBuild, PreferRightAsHJProbe, PreferShuffleJoin, PreferTiFlash, PreferTiKV,
 };
-use crate::hint::{PlanHints, parse_plan_hints};
+use crate::hint::{
+    HintedIndex, HintedTable, PlanHints, collect_unmatched_hint_warnings, parse_plan_hints,
+};
 use crate::logicalop::{
     DataSource, FrameBound, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit,
     LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual, LogicalTopN, LogicalWindow,
@@ -673,9 +675,8 @@ impl<'ast> PlanBuilder<'ast> {
         self.build_result_set_node(ctx, ResultSetRef::Join(&from.table_refs), false)
     }
 
-    /// buildResultSetNode. The LATERAL derived tables, the column alias list of `AS dt(c1,
-    /// ...)` and `PlannerSelectBlockAsName` (hints, D13.3) are not in the Rust AST or not
-    /// ported (spec §5); a set operation is `blocked-by:D09.5`.
+    /// buildResultSetNode. The LATERAL derived tables and the column alias list of `AS dt(c1,
+    /// ...)` are not in the Rust AST (spec §5); a set operation is `blocked-by:D09.5`.
     // go: PlanBuilder.buildResultSetNode L2 (LATERAL and the column alias list are not in the Rust AST; set operations are blocked-by:D09.5)
     pub fn build_result_set_node(
         &mut self,
@@ -709,11 +710,24 @@ impl<'ast> PlanBuilder<'ast> {
                             .gen_with_stack_by_args(go_args![format!("{other:?}")]));
                     }
                 };
-                let _ = is_table_name;
-
                 if !x.as_name.l().is_empty() {
                     // Non-LATERAL: preserve original behavior — update TblName in place.
                     set_tbl_name_shared(&mut ctx.arena, p, &ci(&x.as_name));
+                }
+                // `TableName` is not a select block, so we do not need to handle it.
+                if !ctx.vars.planner_select_block_as_name.is_empty() && !is_table_name {
+                    let qb_off = ctx.arena.get(p).query_block_offset();
+                    let names = names_of(&ctx.arena, p);
+                    if qb_off >= 0
+                        && (qb_off as usize) < ctx.vars.planner_select_block_as_name.len()
+                        && let Some(first) = names.first()
+                    {
+                        ctx.vars.planner_select_block_as_name[qb_off as usize] = HintTable {
+                            db_name: first.db_name.clone(),
+                            table_name: first.tbl_name.clone(),
+                            ..Default::default()
+                        };
+                    }
                 }
                 // Duplicate column name in one table is not allowed.
                 // "select * from (select 1, 1) as a;" is duplicate
@@ -905,7 +919,7 @@ impl<'ast> PlanBuilder<'ast> {
         join_plan.full_names = full_names;
 
         // Set preferred join algorithm if some join hints is specified by user.
-        join_plan.set_preferred_join_type_and_order(ctx, self.table_hints());
+        join_plan.set_preferred_join_type_and_order(ctx, self.table_hints_mut());
 
         // "NATURAL JOIN" doesn't have "ON" or "USING" conditions.
         //
@@ -963,13 +977,17 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(ctx.arena.alloc(Box::new(join_plan)))
     }
 
-    /// TableHints returns the table hints of the query block being built. The builder keeps
-    /// no hint stack: `buildSelect` stops at a non-empty hint list (`blocked-by:D02.2` /
-    /// D13.3), so the hints Go pushes for the current SELECT are always empty, which is what
-    /// this returns (Go returns nil only outside any SELECT, where no join is built).
-    // go: PlanBuilder.TableHints L2 (no hint stack: the current SELECT's hints are always empty, see buildSelect)
-    fn table_hints(&self) -> Option<PlanHints> {
-        Some(PlanHints::default())
+    /// TableHints returns the *PlanHints of PlanBuilder for the current SELECT block.
+    // go: PlanBuilder.TableHints L1
+    fn table_hints(&self) -> Option<&PlanHints> {
+        self.table_hint_info.last()
+    }
+
+    /// Mutable borrow of the current SELECT block's `PlanHints` (so `IfPrefer*` / index
+    /// lookups can mark entries `matched = true` before `pop_table_hints`).
+    // glue: mutable counterpart of PlanBuilder.TableHints
+    fn table_hints_mut(&mut self) -> Option<&mut PlanHints> {
+        self.table_hint_info.last_mut()
     }
 
     /// buildUsingClause eliminate the redundant columns and ordering columns based
@@ -1966,8 +1984,9 @@ impl<'ast> PlanBuilder<'ast> {
             return Ok(ctx.arena.alloc(Box::new(table_dual)));
         }
         let mut li = LogicalLimit::init(offset, count, ctx, self.get_select_offset());
-        // hint.PreferLimitToCop: the statement has no table hints (D13.3).
-        li.prefer_limit_to_cop = false;
+        if let Some(hint) = self.table_hints() {
+            li.prefer_limit_to_cop = hint.prefer_limit_to_cop;
+        }
         li.set_children(vec![src]);
         Ok(ctx.arena.alloc(Box::new(li)))
     }
@@ -2276,7 +2295,10 @@ impl<'ast> PlanBuilder<'ast> {
             ctx,
             self.get_select_offset(),
         );
-        // TableHints(): statement has no table hints (D13.3).
+        if let Some(hintinfo) = self.table_hints() {
+            plan4_agg.prefer_agg_type = hintinfo.prefer_agg_type;
+            plan4_agg.prefer_agg_to_cop = hintinfo.prefer_agg_to_cop;
+        }
 
         let p_schema_len = schema_of(&ctx.arena, p).len();
         let mut schema4_agg = new_schema(Vec::with_capacity(agg_func_list.len() + p_schema_len));
@@ -2442,7 +2464,10 @@ impl<'ast> PlanBuilder<'ast> {
             ctx,
             child_qb,
         );
-        // TableHints(): statement has no table hints (D13.3).
+        if let Some(hintinfo) = self.table_hints() {
+            plan4_agg.prefer_agg_type = hintinfo.prefer_agg_type;
+            plan4_agg.prefer_agg_to_cop = hintinfo.prefer_agg_to_cop;
+        }
         for col in &child_schema_clone.columns {
             let agg_desc = new_agg_func_desc(
                 &*ctx.expr_ctx,
@@ -6202,19 +6227,17 @@ pub fn is_join_hint_supported_in_mpp_mode(prefer_join_type: u64) -> bool {
 
 impl<'ast> PlanBuilder<'ast> {
     /// buildSelect. The branches the slice does not need stop at the place Go takes them
-    /// (D09.1 spec §5): table hints (D13.3), WITH (D09.5), GROUP BY, window functions,
-    /// aggregation and DISTINCT (D09.4), subqueries (D09.6), the lock clause (the lock
-    /// operator, D09.14). The recursive-CTE checks and `tryToBuildSequence` only act inside
-    /// CTEs, which are not built yet.
+    /// (D09.1 spec §5): WITH (D09.5), GROUP BY, window functions, aggregation and DISTINCT
+    /// (D09.4), subqueries (D09.6), the lock clause (the lock operator, D09.14). The
+    /// recursive-CTE checks and `tryToBuildSequence` only act inside CTEs, which are not built
+    /// yet.
     ///
     /// `sel.QueryBlockOffset` is the hint handler's ([`QBHintHandler::query_block_offset`],
     /// D13.3): 0 without a handler or for a SELECT it did not walk, as with Go's
-    /// `BuildLogicalPlanForTest`. `pushTableHints` goes through the handler's
-    /// `GetCurrentStmtHints` and `ParsePlanHints`, which stop at a non-empty hint list
-    /// (`blocked-by:D02.2`, the parser's hint grammar); with no hints the pushed `PlanHints`
-    /// is empty, so `popTableHints` has no unmatched-hint warning and the builder keeps no
-    /// hint stack (`TableHints()` is always the empty hints, see [`NoTableHints`]).
-    // go: PlanBuilder.buildSelect L2 (the branches of hints, CTEs, windows, ROLLUP, subqueries and locks are boundary stubs)
+    /// `BuildLogicalPlanForTest`. `push_table_hints` resolves current-block hints through
+    /// `GetCurrentStmtHints` and `ParsePlanHints`, and `pop_table_hints` reports unmatched
+    /// table/index/storage hints on exit.
+    // go: PlanBuilder.buildSelect L2 (CTEs, windows, ROLLUP, subqueries and locks are boundary stubs)
     pub fn build_select(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -6225,51 +6248,56 @@ impl<'ast> PlanBuilder<'ast> {
             .as_ref()
             .map_or(0, |hp| hp.query_block_offset(sel));
         self.push_select_offset(qb_offset);
-        if let Err(e) = self.push_table_hints(ctx, sel, qb_offset) {
-            self.pop_select_offset();
-            return Err(e);
-        }
+        self.push_table_hints(ctx, sel, qb_offset);
         let origin = self.in_straight_join;
         self.in_straight_join = sel.select_stmt_opts.straight_join;
         let res = self.build_select_inner(ctx, sel);
         self.in_straight_join = origin;
         self.pop_select_offset();
         // table hints are only visible in the current SELECT statement.
-        // (b.popTableHints: the statement has none.)
+        self.pop_table_hints(ctx);
         res
     }
 
-    /// Go ignores the error of `ParsePlanHints` (a hint whose restore fails); the boundary
-    /// of a non-empty list (`blocked-by:D02.2`) is returned instead, never dropped. The
-    /// `SelectStmtOpts` hints are the same list in Go (the parser copies them into
-    /// `TableHints`); the Rust parser keeps both fields, so both are read.
-    // go: PlanBuilder.pushTableHints L2 (no hint stack is kept: the hints of a statement without hints are empty, see buildSelect)
+    // go: PlanBuilder.pushTableHints L1
     fn push_table_hints(
         &mut self,
         ctx: &PlanCtx<'_>,
         sel: &'ast ast::SelectStmt,
         current_level: isize,
-    ) -> Result<(), Error> {
-        let hints: Vec<&tidb_parser::ast::TableOptimizerHint> = sel
-            .table_hints
-            .iter()
-            .chain(sel.select_stmt_opts.table_hints.iter())
-            .collect();
+    ) {
         let sc = ctx.vars.stmt_ctx();
-        let hints = match &self.hint_processor {
-            Some(hp) => hp.get_current_stmt_hints(
-                &hints,
-                current_level,
-                self.hint_state.as_mut(),
-                Some(sc),
-            )?,
-            // Go's nil processor panics here; the builder is always given one by optimize and
-            // BuildLogicalPlanForTest. Without one the list is read as is.
-            None => hints,
+        let hints: Vec<tidb_parser::ast::TableOptimizerHint> = match &self.hint_processor {
+            Some(hp) => {
+                let raw_with_addrs: Vec<(
+                    crate::hint::HintAddr,
+                    tidb_parser::ast::TableOptimizerHint,
+                )> = if let Some(left) = hp.select_left_hints(sel) {
+                    left.to_vec()
+                } else {
+                    sel.table_hints
+                        .iter()
+                        .chain(sel.select_stmt_opts.table_hints.iter())
+                        .map(|h| (h as *const _ as usize, h.clone()))
+                        .collect()
+                };
+                hp.get_current_stmt_hints(
+                    &raw_with_addrs,
+                    current_level,
+                    self.hint_state.as_mut(),
+                    Some(sc),
+                )
+            }
+            None => sel
+                .table_hints
+                .iter()
+                .chain(sel.select_stmt_opts.table_hints.iter())
+                .cloned()
+                .collect(),
         };
         let current_db = &ctx.vars.current_db;
         // The sub-query context: buildSelect is not reached inside a subquery yet (D09.6).
-        let (_plan_hints, _sub_query_hint_flags) = parse_plan_hints(
+        let (plan_hints, sub_query_hint_flags) = parse_plan_hints(
             &hints,
             current_level,
             current_db,
@@ -6279,9 +6307,18 @@ impl<'ast> PlanBuilder<'ast> {
             false,
             true,
             sc,
-        )?;
-        // b.tableHintInfo = append(b.tableHintInfo, planHints): the hints are empty here.
-        Ok(())
+        );
+        self.table_hint_info.push(plan_hints);
+        self.sub_query_hint_flags |= sub_query_hint_flags;
+    }
+
+    // go: PlanBuilder.popTableHints L1
+    fn pop_table_hints(&mut self, ctx: &PlanCtx<'_>) {
+        if let Some(hint_info) = self.table_hint_info.pop() {
+            for warning in collect_unmatched_hint_warnings(&hint_info) {
+                ctx.vars.stmt_ctx().set_hint_warning(&warning);
+            }
+        }
     }
 
     // go-part: PlanBuilder.buildSelect
@@ -6297,7 +6334,12 @@ impl<'ast> PlanBuilder<'ast> {
             self.is_for_update_read = true;
         }
 
-        // hints.CTEMerge: the statement has no table hints (D13.3).
+        if self.table_hints().is_some_and(|h| h.cte_merge) {
+            // Not building a CTE (CTEs are D09.5): warn like Go's `!b.buildingCTE && !b.isCTE`.
+            ctx.vars.stmt_ctx().set_hint_warning(
+                "Hint merge() is inapplicable. Please check whether the hint is used in the right place, you should use this hint inside the CTE.",
+            );
+        }
 
         if sel.with.is_some() {
             // glue: blocked-by:D09.5 (common table expressions, buildWith)
@@ -6678,8 +6720,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// (this block, part 2), virtual generated columns (part 2), table samples (D02.2) and the
     /// union scan of a table the transaction wrote, of a local temporary table or of a cached
     /// table (`LogicalUnionScan`, D09.14). The statement's tables are read through the
-    /// InfoSchema lookup ([`PlanBuilder::is`]); the hint-related fields of `DataSource` stay
-    /// empty because the statement has no hints (D13.3).
+    /// InfoSchema lookup ([`PlanBuilder::is`]).
     // go: PlanBuilder.buildDataSource L2 (CTEs, memory tables, partitions, views, virtual generated columns, samples and union scans are boundary stubs)
     pub fn build_data_source(
         &mut self,
@@ -6749,9 +6790,11 @@ impl<'ast> PlanBuilder<'ast> {
 
         let mut possible_paths = get_possible_access_paths(
             ctx.vars,
+            self.table_hint_info.last_mut(),
             &tn.index_hints,
             &table_info,
             &db_name,
+            &tbl_name,
             self.is_for_update_read,
             self.opt_flag & crate::core::rule::logical_rules::FlagPartitionProcessor > 0,
             ctx.domain_accessor.as_deref(),
@@ -6812,8 +6855,57 @@ impl<'ast> PlanBuilder<'ast> {
             .filter(|c| c.state == StatePublic)
             .map(Arc::clone)
             .collect();
-        // extract the IndexMergeHint: the statement has no table hints (D13.3).
+        // extract the IndexMergeHint
+        let mut index_merge_hints: Vec<HintedIndex> = Vec::new();
+        if let Some(hints) = self.table_hints_mut() {
+            for hint in &mut hints.index_merge_hint_list {
+                if hint.matches(&db_name, &tbl_name) {
+                    hint.matched = true;
+                    let mut invalid_idx_names: Vec<String> = Vec::new();
+                    if let Some(ih) = hint.index_hint.as_deref() {
+                        for idx_name in &ih.index_names {
+                            let idx_name_l = idx_name.l();
+                            let mut has_idx_name = false;
+                            for path in &possible_paths {
+                                if path.is_table_path() {
+                                    if idx_name_l == "primary" {
+                                        has_idx_name = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if path
+                                    .index
+                                    .as_deref()
+                                    .is_some_and(|idx| idx_name_l == idx.name.l)
+                                {
+                                    has_idx_name = true;
+                                    break;
+                                }
+                            }
+                            if !has_idx_name {
+                                invalid_idx_names.push(idx_name.o.clone());
+                            }
+                        }
+                    }
+                    if invalid_idx_names.is_empty() {
+                        index_merge_hints.push(hint.clone());
+                    } else {
+                        let err_msg = format!(
+                            "use_index_merge({}) is inapplicable, check whether the indexes ({}) exist, or the indexes are conflicted with use_index/ignore_index/force_index hints.",
+                            hint.index_string(),
+                            invalid_idx_names.join(", "),
+                        );
+                        ctx.vars.stmt_ctx().set_hint_warning(&err_msg);
+                    }
+                }
+            }
+        }
         let all_paths: Vec<_> = possible_paths.clone();
+        let ds_index_hints = self
+            .table_hints()
+            .map(|h| h.index_hint_list.clone())
+            .unwrap_or_default();
 
         let count_cnt = columns.len() + 1; // +1 for an extra handle column
         let mut ds = DataSource::init(
@@ -6825,6 +6917,8 @@ impl<'ast> PlanBuilder<'ast> {
             self.get_select_offset(),
         );
         ds.table_as_name = Some(ci(as_name));
+        ds.index_hints = ds_index_hints;
+        ds.index_merge_hints = index_merge_hints;
         ds.possible_access_paths = possible_paths;
         ds.all_possible_access_paths = all_paths;
         ds.partition_names = tn.partition_names.iter().map(ci).collect();
@@ -6902,7 +6996,7 @@ impl<'ast> PlanBuilder<'ast> {
         // setPreferredStoreType will mark user preferred path, which should be shared by all ds alternative. Here
         // we only mark it for the AllPossibleAccessPaths(since the element inside is shared by PossibleAccessPaths),
         // and the following ds alternative will clone/inherit this mark from DS copying.
-        set_preferred_store_type(&mut ds, None);
+        set_preferred_store_type(&mut ds, ctx, self.table_hint_info.last_mut());
         if tn.table_sample.is_some() {
             // ds.SampleInfo = tablesampler.NewTableSampleInfo(tn.TableSample, ...)
             // glue: blocked-by:D02.2 (TABLESAMPLE)
@@ -7145,20 +7239,92 @@ fn find_col_from_natural_using_join(
     }
 }
 
-/// The table hints of a query block (Go's `*h.PlanHints`): there are none here, because
-/// `buildSelect` stops at any table hint (`blocked-by:D13.3`).
-#[derive(Debug)]
-pub enum NoTableHints {}
+/// Formats Go `map[kv.StoreType]struct{}` with `%v` (`map[0:{} 1:{} 2:{}]`).
+fn format_isolation_read_engines_map(
+    engines: &std::collections::BTreeSet<tidb_base::kv::StoreType>,
+) -> String {
+    let mut keys: Vec<u8> = engines.iter().map(|s| s.0).collect();
+    keys.sort_unstable();
+    let entries: Vec<String> = keys.into_iter().map(|k| format!("{k}:{{}}")).collect();
+    format!("map[{}]", entries.join(" "))
+}
 
-/// setPreferredStoreType marks the storage the `READ_FROM_STORAGE` hint prefers. Without
-/// table hints (`hintInfo` is never set, see [`NoTableHints`]) there is nothing to mark.
-// go: setPreferredStoreType L2 (the statement has no table hints: they are blocked-by:D13.3)
-fn set_preferred_store_type(ds: &mut DataSource, hint_info: Option<&NoTableHints>) {
+/// setPreferredStoreType marks the storage the `READ_FROM_STORAGE` hint prefers.
+// go: setPreferredStoreType L1 [M-CTX]
+fn set_preferred_store_type(
+    ds: &mut DataSource,
+    ctx: &PlanCtx<'_>,
+    hint_info: Option<&mut PlanHints>,
+) {
     let Some(hint_info) = hint_info else {
         return;
     };
-    let _ = ds;
-    match *hint_info {}
+
+    let tbl_name = match &ds.table_as_name {
+        Some(as_name) if !as_name.l.is_empty() => as_name.clone(),
+        _ => ds.table_info.name.clone(),
+    };
+    let alias = HintedTable {
+        db_name: ds.db_name.clone(),
+        tbl_name,
+        select_offset: ds.query_block_offset(),
+        ..Default::default()
+    };
+
+    if let Some(hint_tbl) = hint_info.if_prefer_tikv(Some(&alias)) {
+        for path in &ds.all_possible_access_paths {
+            if path.store_type == tidb_base::kv::TiKV {
+                ds.prefer_store_type |= PreferTiKV;
+                ds.prefer_partitions
+                    .insert(PreferTiKV, hint_tbl.partitions.clone());
+                break;
+            }
+        }
+        if ds.prefer_store_type & PreferTiKV == 0 {
+            let err_msg = format!(
+                "No available path for table {}.{} with the store type {} of the hint /*+ read_from_storage */, please check the status of the table replica and variable value of tidb_isolation_read_engines({})",
+                ds.db_name.o,
+                ds.table_info.name.o,
+                tidb_base::kv::TiKV.name(),
+                format_isolation_read_engines_map(ctx.vars.get_isolation_read_engines()),
+            );
+            ctx.vars.stmt_ctx().set_hint_warning(&err_msg);
+        } else {
+            ctx.vars.raise_warning_when_mpp_enforced(&format!(
+                "MPP mode may be blocked because you have set a hint to read table `{}` from TiKV.",
+                hint_tbl.tbl_name.o
+            ));
+        }
+    }
+
+    if let Some(hint_tbl) = hint_info.if_prefer_tiflash(Some(&alias)) {
+        if ds.prefer_store_type != 0 {
+            ctx.vars.stmt_ctx().set_hint_warning(&format!(
+                "Storage hints are conflict, you can only specify one storage type of table {}.{}",
+                alias.db_name.l, alias.tbl_name.l
+            ));
+            ds.prefer_store_type = 0;
+            return;
+        }
+        for path in &ds.all_possible_access_paths {
+            if path.store_type == tidb_base::kv::TiFlash {
+                ds.prefer_store_type |= PreferTiFlash;
+                ds.prefer_partitions
+                    .insert(PreferTiFlash, hint_tbl.partitions.clone());
+                break;
+            }
+        }
+        if ds.prefer_store_type & PreferTiFlash == 0 {
+            let err_msg = format!(
+                "No available path for table {}.{} with the store type {} of the hint /*+ read_from_storage */, please check the status of the table replica and variable value of tidb_isolation_read_engines({})",
+                ds.db_name.o,
+                ds.table_info.name.o,
+                tidb_base::kv::TiFlash.name(),
+                format_isolation_read_engines_map(ctx.vars.get_isolation_read_engines()),
+            );
+            ctx.vars.stmt_ctx().set_hint_warning(&err_msg);
+        }
+    }
 }
 
 /// getStatsTable gets statistics information for a table specified by "tableID".

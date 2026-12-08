@@ -156,8 +156,12 @@ Go 的 `pkg/util/hint` 中优化器驱动要调用的部分，放在 `crates/pla
 Rust 解析器原不解析 hint 语法（Go 用单独的 `hintparser.y`），`ast::TableOptimizerHint` 曾是不透明占位节点：
 
 - hint 列表为空时，各函数的结果与 Go 完全相同。注意 `ParseStmtHints` 在没有 hint 时返回零值的 `StmtHints`，其中 `ForceNthPlan` 是 0 而不是 -1（`DoOptimize` 再把 0 当作 -1 处理）；`ParsePlanHints` 返回各字段为空的 `PlanHints`，子查询 hint 标志为 0，不产生警告。
-- **更新（#832 第 2 步，hint 解析器已移植）**：`crates/parser/src/hint_ast.rs` 与 `crates/parser/src/hint_parser.rs` 已按 Go v8.5.8 移植 `hintparser.y`、`hintparserimpl.go`、`hintTokenMap` 及 `TableOptimizerHint` / `HintTable` / `LeadingList` 的结构化表示与 `Restore`（含迭代式 `LeadingList` 解析与 `FlattenLeadingList`，避免 10000 层嵌套爆栈），`TableOptimizerHints: hintComment` 与 `SelectStmt::restore` 已接入，并由 522 条 `hintparser` govec 向量（`crates/parser/tests/govec_hintparser.rs`）与 Go 逐条比对零差异；`crates/parser/tests/restore_golden.rs` 覆盖量从 1,149 升至 1,192。同时 `crates/planner/src/core/point_get_plan.rs::index_is_available_by_hints` 的注释样式 hint 逻辑已移植并移除 `D02.2` 边界（`govec_fastplan` 30 条注释 hint 记录全部打通，与 Go 一致）；`crates/planner/src/hint/hint.rs` 直接复用 `tidb_parser::ast::{HintTable, HintTimeRange, LeadingItem, LeadingList}` 消除重复定义。
-- 在第 3 步（规划器 hint 接入）完成之前，`ParseStmtHints` / `ParsePlanHints` / `QBHintHandler` 等规划器侧入口遇到非空 hint 列表仍保持 `blocked(...)` 回退，确保任何 hint 都不会被静默忽略。
+- **更新（#832 第 2 步，hint 解析器已移植）**：`crates/parser/src/hint_ast.rs` 与 `crates/parser/src/hint_parser.rs` 已按 Go v8.5.8 移植 `hintparser.y`、`hintparserimpl.go`、`hintTokenMap` 及 `TableOptimizerHint` / `HintTable` / `LeadingList` 的结构化表示与 `Restore`（含迭代式 `LeadingList` 解析与 `FlattenLeadingList`，避免 10000 层嵌套爆栈），`TableOptimizerHints: hintComment` 与 `SelectStmt::restore` 已接入，并由 3,034 条 `hintparser` govec 向量（`crates/parser/tests/govec_hintparser.rs`）与 Go 逐条比对零差异；`crates/parser/tests/restore_golden.rs` 覆盖量从 1,149 升至 1,192。同时 `crates/planner/src/core/point_get_plan.rs::index_is_available_by_hints` 的注释样式 hint 逻辑已移植并移除 `D02.2` 边界（`govec_fastplan` 30 条注释 hint 记录全部打通，与 Go 一致）；`crates/planner/src/hint/hint.rs` 直接复用 `tidb_parser::ast::{HintTable, HintTimeRange, LeadingItem, LeadingList}` 消除重复定义。
+- **更新（#832 第 3 步，规划器 hint 接入已完成）**：
+  - `crates/sessionctx/src/hint.rs` 移除 `dyn Any` 占位，改为强类型 `HintedHypoIndexMap` 与 `Vec<TableOptimizerHint>`；`SessionVars` 增加 `planner_select_block_as_name: Vec<HintTable>`。
+  - `crates/planner/src/hint/hint.rs`、`hint_query_block.rs`、`hint_processor.rs` 按 Go v8.5.8 完整移植 `ParseStmtHints`、`ParsePlanHints`、`Restore2JoinHint`/`Restore2TableHint`/`Restore2IndexHint`/`Restore2StorageHint`、`CollectUnmatchedHintWarnings`、`QBHintHandler`（`checkQueryBlockHints`/`handleViewHints`/`isHint4View`/`GetCurrentStmtHints`，且 `Enter` 跳过 `Stmt::Explain` 子节点避免重复告警）。
+  - `PlanBuilder`、`LogicalPlanBuilder`、`LogicalJoin`、`DataSource`、`extract_table_alias`、`plan_cacheable_checker`（`IGNORE_PLAN_CACHE`）、`optimize.rs`（`hypoIndexChecker`）、`rule_prune_indexes` 与 `stats.rs`（`USE_INDEX_MERGE` / `NO_INDEX_MERGE` 优先级与告警、剩余索引合并路径生成仍停在 `blocked-by:D10.7`）全部接入真实的 `PlanHints` 栈与 `planner_select_block_as_name`。
+  - 既有 5 个规划器 govec 领域（`findbest`、`joinreorder`、`optdriver`、`plancache`、`selectbuild`）中全部 14 条原 hint 边界记录已打通并与 Go 零差异；唯一保留的 `D13.3` 规划器桩为 `checkHintedSQL`（需 `hint.ParseHintsSet`，随第 4 步 SQL bindings 移植）。
 - `extractHintWarns` 要比较的解析器错误值（`parser.ErrParse`、`ErrWarnOptimizerHint*` 等）Rust 解析器没有定义，解析器错误类的注册表里也没有这些错误码，所以按 pingcap errors 对规范化错误的 `Equal` 规则，比较错误的标识（RFC 码 `parser:<错误码>`）。
 
 ### 6.查询块编号的表示
@@ -169,9 +173,8 @@ Go 在 `QBHintHandler.Enter` 中把编号写进 AST 节点（`SelectStmt.QueryBl
 ### 6.已知差异
 
 - Go 的处理器保存一个警告处理器（语句上下文）；这里会产生警告的方法把它作为参数传入，`None` 等同于 Go 的 nil。
-- UPDATE、DELETE、INSERT、EXPLAIN、CREATE BINDING 不在 Rust AST 中，`Enter` 和 `ExtractTableHintsFromStmtNode` 中这些分支没有对应代码（文档注释中写明）。
-- `SessionVars.PlannerSelectBlockAsName`（由计划生成 hint 时用到的查询块名，属于 SQL binding）不在 Rust 的会话变量中：`PlanBuilder.Init` 保存的旧值总是空，Go 为每个查询块准备的新列表也不保存（`Init` 标 L2）。
-- `pushTableHints` 不保存 hint 栈：没有 hint 时压入的 `PlanHints` 为空，`popTableHints` 不会产生未匹配 hint 的警告，`TableHints()` 始终是空 hint（构建器原有的 `NoTableHints` 不变）。Go 忽略 `ParsePlanHints` 的错误（只有 hint 还原失败时才有），这里非空列表的边界错误照常返回，不丢弃。
+- UPDATE、DELETE、INSERT、CREATE BINDING 不在 Rust AST 中，`Enter` 和 `ExtractTableHintsFromStmtNode` 中这些分支没有对应代码（文档注释中写明）；`Stmt::Explain` 已在 `QBHintHandler::enter` 中跳过子节点（同 Go `hint_query_block.go:96-97`）。
+- ~~`SessionVars.PlannerSelectBlockAsName` 与 `pushTableHints` 栈~~：已随 #832 第 3 步按 Go 完整接入（`PlanBuilder::init`、`build_result_set_node`、`push_table_hints`/`pop_table_hints`、`extract_table_alias`）。
 - Rust 解析器把 `SelectStmtOpts` 的 hint 和 `TableHints` 分开保存（Go 的解析器把前者复制到后者），所以两个字段都读。
 
 

@@ -60,6 +60,14 @@ fn is_parser_hint_error(w: &Error) -> bool {
             .any(|c| w.id() == format!("{}:{c}", ClassParser.string()))
 }
 
+/// RestoreTableOptimizerHint returns string format of TableOptimizerHint.
+// go: RestoreTableOptimizerHint L1
+pub fn restore_table_optimizer_hint(hint: &TableOptimizerHint) -> String {
+    let mut sb = String::new();
+    hint.restore_with_flags(&mut sb, false);
+    sb.to_lowercase()
+}
+
 // go: extractHintWarns L1
 pub fn extract_hint_warns(warns: &[Error]) -> Vec<Error> {
     for w in warns {

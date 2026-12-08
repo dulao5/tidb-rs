@@ -40,8 +40,8 @@
 |---|---|---|---|
 | `LogicalJoin.DeriveStats`、`cardinality.EstimateFullJoinRowCount` | VSJ-01（D09.3 第 B 部分 / D10.6，#710，并行进行中） | `MakeJoin` 对每个新 join 推导统计信息（`conflict_detector.go:700`） | **与 VSJ-01 重叠**：没有它任何两个以上顶点的重排都会停在 `blocked-by:D10.6`，govec 无法验证。本分支在**单独一个提交**里照 Go 移植这两个函数（L1）；VSJ-01 先合入时丢弃这个提交（维护者已定第 1 条） |
 | 谓词下推、列裁剪、外连接转内连接对 join 的部分 | VSJ-01 | 规则表中在本块规则之前运行 | 端到端要等 VSJ-01；govec 从 Go 记录的输入计划开始（§7.2），不依赖它们 |
-| `SessionVars.PlannerSelectBlockAsName` | D13.3（hint，派生表的查询块名） | LEADING hint 按派生表别名匹配（`util.go:183-186`、`:263-268`） | Rust 会话变量上没有它（`planbuilder.rs` 模块文档）。只在**有 LEADING hint 且**顶点的查询块偏移 `> 1`（可能是派生表）时读到；这时返回 `blocked-by:D13.3`，不静默当作"没有名字"（§5） |
-| LEADING hint 的语法（`ast.LeadingList`） | D02.2（hint 语法） | `PlanHints.LeadingList` | 解析器还不解析 hint，生产路径上 `LeadingList` 总是空。本块把 `LeadingList` 从空枚举改成真实结构（§4.4），govec 直接喂入已解析的结构 |
+| `SessionVars.PlannerSelectBlockAsName` | D13.3（hint，派生表的查询块名） | LEADING hint 按派生表别名匹配（`util.go:183-186`、`:263-268`） | 已随 #832 第 3 步接入 `SessionVars`、`PlanBuilder::init`、`build_result_set_node` 与 `extract_table_alias`，原 `blocked-by:D13.3` 已移除（`govec_joinreorder` 3 条派生表 LEADING 记录全部打通，506/506 零差异） |
+| LEADING hint 的语法（`ast.LeadingList`） | D02.2（hint 语法） | `PlanHints.LeadingList` | 已随 #832 第 2 步在 `tidb-parser` 移植 |
 | `LogicalCTE` | D09.5 | `optimizeRecursive`、`doOptimize` 遇到 CTE 直接返回 | 算子还不存在，计划中不会出现；D09.5 加入 CTE 算子时必须同时在这两处加上判断（写进 D09.5 的完成条件，同 D09.9 spec §5 的做法） |
 
 ## 3. 函数清单与划分
@@ -147,7 +147,7 @@ Go 的 `FastIntSet` 是值，含 `small uint64` 和 `large *intsets.Sparse`；�
 | Rust 位置 | Go 位置 | 类型 | 何时解除 |
 |---|---|---|---|
 | `JoinReOrderSolver::optimize` 中 `tidb_opt_enable_advanced_join_reorder = OFF` 一支 | `rule_join_reorder.go:274-279` | 永久 `blocked-by:X`（旧框架不移植，§3.3） | 不解除；负责人若要求支持旧框架另行排期 |
-| `joinorder::util` 读 `PlannerSelectBlockAsName` 处（有 LEADING 且顶点查询块偏移 `> 1`） | `util.go:183-186`、`:263-268` | 临时 `blocked-by:D13.3` | 会话变量加上派生表的查询块名时（随 hint，D13.3） |
+| `joinorder::util` 读 `PlannerSelectBlockAsName` 处（有 LEADING 且顶点查询块偏移 `> 1`） | `util.go:183-186`、`:263-268` | **已解除**（#832 第 3 步） | 已随 `SessionVars.planner_select_block_as_name` 移除 |
 | `optimizer.rs` 的 `OUTER_JOIN_ELIMINATOR`、`JOIN_RE_ORDER_SOLVER` | — | **删除**（原 `blocked-by:D09.10`） | 本项 |
 | `rule_aggregation_push_down.rs` join 一支、`rule_max_min_eliminate.rs` 的 compose | — | **删除**（原 `blocked-by:D09.3`） | 本项 |
 | `logical_join.rs` 的 `derive_stats` | — | **删除**（原 `blocked-by:D10.6`，§3.2；与 VSJ-01 重叠的提交） | 本项或 VSJ-01，先合入者 |

@@ -1,7 +1,6 @@
 //! Replay of the D05.2 PR E ops of the govec domain "sessionvars" (`stmtvars`, `stmthints`;
 //! tracker govec/domains/sessionvars_e.go). Included by `govec_sessionvars.rs`.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -181,7 +180,7 @@ fn hints_in(m: &serde_json::Map<String, Value>) -> StmtHints {
             .collect();
     }
     if bo("Hypo") {
-        h.hinted_hypo_indexes = Some(Arc::new(()) as Arc<dyn Any + Send + Sync>);
+        h.hinted_hypo_indexes = Some(std::collections::HashMap::new());
     }
     h
 }

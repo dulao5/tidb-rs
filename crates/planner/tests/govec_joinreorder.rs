@@ -48,9 +48,7 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// `GOVEC_JOINREORDER_BLOCKED=1` to list the statements.
 /// - `join_reorder:X`: `tidb_opt_enable_advanced_join_reorder` OFF runs the legacy framework,
 ///   which is not ported (record `sys/legacy`).
-/// - `join_reorder:D13.3`: a LEADING hint over a join group with a derived table reads the
-///   query block names of the derived tables (`PlannerSelectBlockAsName`, spec §4.5).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[("join_reorder:D13.3", 3), ("join_reorder:X", 1)];
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[("join_reorder:X", 1)];
 
 fn vectors() -> String {
     format!(
@@ -133,6 +131,76 @@ struct Got {
     logs: Vec<Value>,
 }
 
+/// Populate `SessionVars.planner_select_block_as_name` from the SQL AST for records that
+/// replay Go's serialized logical plan directly (without running `PlanBuilder`).
+fn populate_select_block_as_names(vars: &mut SessionVars, sql: &str) {
+    let Ok(out) = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default()) else {
+        return;
+    };
+    let Some(stmt) = out.stmts.first() else {
+        return;
+    };
+    let mut hp = tidb_planner::hint::new_qb_hint_handler();
+    if hp.accept(stmt, None).is_err() {
+        return;
+    }
+    let max_off = hp.max_select_stmt_offset().max(0) as usize;
+    let mut block_names = vec![tidb_parser::ast::HintTable::default(); max_off + 1];
+    fn walk_rsn(
+        rsn: &tidb_parser::ast::ResultSetNode,
+        hp: &tidb_planner::hint::QBHintHandler,
+        db: &str,
+        out: &mut [tidb_parser::ast::HintTable],
+    ) {
+        match rsn {
+            tidb_parser::ast::ResultSetNode::Join(j) => {
+                if let Some(l) = j.left.as_ref() {
+                    walk_rsn(l, hp, db, out);
+                }
+                if let Some(r) = j.right.as_ref() {
+                    walk_rsn(r, hp, db, out);
+                }
+            }
+            tidb_parser::ast::ResultSetNode::TableSource(ts) => {
+                if let tidb_parser::ast::ResultSetNode::Select(sel) = &ts.source {
+                    let off = hp.query_block_offset(sel);
+                    if off > 0 && (off as usize) < out.len() && !ts.as_name.o.is_empty() {
+                        out[off as usize] = tidb_parser::ast::HintTable {
+                            db_name: tidb_parser::model::CIStr::new(db),
+                            table_name: tidb_parser::model::CIStr::new(&ts.as_name.o),
+                            ..Default::default()
+                        };
+                    }
+                    walk_sel(sel, hp, db, out);
+                } else {
+                    walk_rsn(&ts.source, hp, db, out);
+                }
+            }
+            tidb_parser::ast::ResultSetNode::Select(sel) => walk_sel(sel, hp, db, out),
+            _ => {}
+        }
+    }
+    fn walk_sel(
+        sel: &tidb_parser::ast::SelectStmt,
+        hp: &tidb_planner::hint::QBHintHandler,
+        db: &str,
+        out: &mut [tidb_parser::ast::HintTable],
+    ) {
+        if let Some(from) = &sel.from {
+            if let Some(l) = from.table_refs.left.as_ref() {
+                walk_rsn(l, hp, db, out);
+            }
+            if let Some(r) = from.table_refs.right.as_ref() {
+                walk_rsn(r, hp, db, out);
+            }
+        }
+    }
+    if let tidb_parser::ast::Stmt::Select(sel) = stmt {
+        walk_sel(sel, &hp, &vars.current_db, &mut block_names);
+    }
+    vars.planner_select_block_as_name = block_names;
+}
+
 fn replay(args: &[Value], out: &Value) -> Got {
     collate::set_new_collation_enabled_for_test(true);
     let logs = log_capture();
@@ -140,6 +208,9 @@ fn replay(args: &[Value], out: &Value) -> Got {
     let mut vars = SessionVars::new(Box::new(Acc));
     let opts = &args[4];
     vars.current_db = "test".to_owned();
+    if let Some(sql) = args[1].as_str() {
+        populate_select_block_as_names(&mut vars, sql);
+    }
     vars.tidb_opt_enable_advanced_join_reorder = opts["advanced"].as_bool().unwrap();
     vars.enable_outer_join_reorder = opts["outer"].as_bool().unwrap();
     vars.tidb_opt_join_reorder_through_sel = opts["through_sel"].as_bool().unwrap();

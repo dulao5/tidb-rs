@@ -60,7 +60,7 @@ use tidb_types::collate;
 use tidb_types::datum::{Datum, new_int_datum};
 
 /// The number of records answered by each boundary stub.
-const EXPECTED_BLOCKED: [(&str, usize); 2] = [("D02.2", 16), ("D13.3", 2)];
+const EXPECTED_BLOCKED: [(&str, usize); 1] = [("D02.2", 16)];
 /// The number of records Go parses and the Rust parser does not.
 const EXPECTED_UNPARSED: usize = 0;
 

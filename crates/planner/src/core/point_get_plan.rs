@@ -25,8 +25,7 @@
 //! - **Not ported here (stubs):** point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual`
 //!   for an impossible condition (`blocked-by:D10.1`); the optimizer trace of the fast plan (`blocked-by:D10.9`);
 //!   partition pruning by value and the partition expression of a batch point get
-//!   (`blocked-by:D06.4`); optimizer hints in comments
-//!   (`blocked-by:D02.2`). (The latest-schema index check of `FOR UPDATE` / read-committed
+//!   (`blocked-by:D06.4`). (The latest-schema index check of `FOR UPDATE` / read-committed
 //!   sessions goes through the domain accessor, `domainmisc::get_latest_index_info`.)
 
 #![allow(non_upper_case_globals)]

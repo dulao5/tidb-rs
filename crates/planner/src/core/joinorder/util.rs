@@ -7,15 +7,13 @@
 //!   `default:` branch of `BuildLeadingTreeFromList` (an unexpected element type, which Go's
 //!   parser never produces) has no Rust counterpart and the `warn` callback is not taken
 //!   (spec §8 item 3).
-//! - `SessionVars.PlannerSelectBlockAsName` (the derived tables' query block names, D13.3) is
-//!   not on the Rust session vars: where Go reads it for a vertex that may be a derived table
-//!   (query block offset > 1) this returns `blocked-by:D13.3` (spec §4.5).
+//! - `SessionVars.PlannerSelectBlockAsName` is populated by `PlanBuilder::init` and
+//!   `build_result_set_node`, so derived-table aliases match `LEADING` hints directly.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 
 use crate::arena::PlanId;
 use crate::hint::hint::{HintTable, LeadingItem, LeadingList, PlanHints};
@@ -151,26 +149,20 @@ pub fn build_leading_tree_from_list<S, T: Clone>(
 ///  1. Match by regular table name (db/table/*)
 ///  2. Match by query-block alias (subquery name, e.g., tx)
 ///  3. If multiple join groups belong to the same block alias, mark as ambiguous and skip (consistent with old logic)
-///
-/// Step 2 reads `PlannerSelectBlockAsName`, which the Rust session vars lack: a plan whose
-/// query block offset is > 1 (a possible derived table) returns `blocked-by:D13.3` there
-/// (spec §4.5).
-// go: FindAndRemovePlanByAstHint L2 (step 2 returns blocked where Go reads PlannerSelectBlockAsName, spec §4.5)
+// go: FindAndRemovePlanByAstHint L1
 pub fn find_and_remove_plan_by_ast_hint<T: Clone>(
     ctx: &PlanCtx<'_>,
     mut plans: Vec<T>,
     ast_tbl: &HintTable,
     get_plan: &dyn Fn(&T) -> PlanId,
 ) -> Result<(Option<T>, Vec<T>, bool), Error> {
+    let query_block_names = &ctx.vars.planner_select_block_as_name;
+
     // Step 1: Direct match by table name
     for i in 0..plans.len() {
         let plan = ctx.arena.get(get_plan(&plans[i]));
-        let table_alias = extract_table_alias(
-            plan,
-            &ctx.arena,
-            plan.query_block_offset(),
-            &ctx.vars.current_db,
-        );
+        let table_alias =
+            extract_table_alias(plan, &ctx.arena, plan.query_block_offset(), ctx.vars);
         if let Some(table_alias) = table_alias {
             // Match db/table (supports astTbl.DBName == "*")
             let db_match = ast_tbl.db_name.l.is_empty()
@@ -199,15 +191,25 @@ pub fn find_and_remove_plan_by_ast_hint<T: Clone>(
 
     // Step 2: Match by query-block alias (subquery name)
     // Only execute this step if no direct table name match was found
-    for t in &plans {
+    let mut match_idx: Option<usize> = None;
+    for (i, t) in plans.iter().enumerate() {
         let block_offset = ctx.arena.get(get_plan(t)).query_block_offset();
-        if block_offset > 1 {
-            // glue: blocked-by:D13.3 (FindAndRemovePlanByAstHint step 2 reads SessionVars.PlannerSelectBlockAsName, the derived tables' query block names)
-            return Err(blocked(
-                "D13.3",
-                "FindAndRemovePlanByAstHint: the derived tables' query block names (PlannerSelectBlockAsName)",
-            ));
+        if block_offset > 1 && (block_offset as usize) < query_block_names.len() {
+            let block_name = &query_block_names[block_offset as usize];
+            let db_match =
+                ast_tbl.db_name.l.is_empty() || ast_tbl.db_name.l == block_name.db_name.l;
+            let table_match = ast_tbl.table_name.l == block_name.table_name.l;
+            if db_match && table_match {
+                if match_idx.is_some() {
+                    return Ok((None, plans, false));
+                }
+                match_idx = Some(i);
+            }
         }
+    }
+    if let Some(idx) = match_idx {
+        let matched = plans.remove(idx);
+        return Ok((Some(matched), plans, true));
     }
 
     Ok((None, plans, false))
@@ -227,10 +229,7 @@ fn extract_select_offset(qb_name: &str) -> isize {
 
 /// IsDerivedTableInLeadingHint checks if a plan node represents a derived table (subquery)
 /// that is explicitly referenced in the LEADING hint.
-///
-/// Go reads `PlannerSelectBlockAsName` for a plan whose query block offset is > 1; the Rust
-/// session vars lack it, so that case returns `blocked-by:D13.3` (spec §4.5).
-// go: IsDerivedTableInLeadingHint L2 (blocked where Go reads PlannerSelectBlockAsName, spec §4.5)
+// go: IsDerivedTableInLeadingHint L1
 pub fn is_derived_table_in_leading_hint(
     ctx: &PlanCtx<'_>,
     p: PlanId,
@@ -243,20 +242,22 @@ pub fn is_derived_table_in_leading_hint(
         return Ok(false);
     }
 
-    // Get the block offset of this plan node
+    let query_block_names = &ctx.vars.planner_select_block_as_name;
     let block_offset = ctx.arena.get(p).query_block_offset();
-
-    // Only blockOffset values in [2, len(queryBlockNames)-1] can represent
-    // subqueries / derived tables. Offsets 0 and 1 are typically main query
-    // or CTE, and offsets beyond the end of queryBlockNames are invalid.
-    if block_offset <= 1 {
+    if block_offset <= 1 || (block_offset as usize) >= query_block_names.len() {
         return Ok(false);
     }
 
-    // glue: blocked-by:D13.3 (IsDerivedTableInLeadingHint reads SessionVars.PlannerSelectBlockAsName, the derived tables' query block names)
-    Err(blocked(
-        "D13.3",
-        "IsDerivedTableInLeadingHint: the derived tables' query block names (PlannerSelectBlockAsName)",
+    let derived_table_alias = &query_block_names[block_offset as usize].table_name.l;
+    if derived_table_alias.is_empty() {
+        return Ok(false);
+    }
+    let derived_db_name = &query_block_names[block_offset as usize].db_name.l;
+
+    Ok(contains_table_in_leading_list(
+        leading_hint.leading_list.as_deref(),
+        derived_db_name,
+        derived_table_alias,
     ))
 }
 

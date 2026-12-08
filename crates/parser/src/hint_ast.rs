@@ -120,20 +120,40 @@ pub fn flatten_leading_list(list: &LeadingList) -> Vec<HintTable> {
     result
 }
 
-fn write_name(out: &mut String, s: &str) {
-    out.push('`');
-    out.push_str(&s.replace('`', "``"));
-    out.push('`');
+#[derive(Clone, Copy)]
+struct HintRestoreFmt {
+    default_flags: bool,
+    without_schema: bool,
 }
 
-fn write_string(out: &mut String, s: &str) {
-    out.push('\'');
-    out.push_str(&s.replace('\'', "''"));
-    out.push('\'');
-}
+impl HintRestoreFmt {
+    fn write_name(self, out: &mut String, s: &str) {
+        if self.default_flags {
+            out.push('`');
+            out.push_str(&s.replace('`', "``"));
+            out.push('`');
+        } else {
+            out.push_str(s);
+        }
+    }
 
-fn write_keyword(out: &mut String, s: &str) {
-    out.push_str(&s.to_uppercase());
+    fn write_string(self, out: &mut String, s: &str) {
+        if self.default_flags {
+            out.push('\'');
+            out.push_str(&s.replace('\'', "''"));
+            out.push('\'');
+        } else {
+            out.push_str(s);
+        }
+    }
+
+    fn write_keyword(self, out: &mut String, s: &str) {
+        if self.default_flags {
+            out.push_str(&s.to_uppercase());
+        } else {
+            out.push_str(s);
+        }
+    }
 }
 
 impl HintTable {
@@ -141,23 +161,33 @@ impl HintTable {
     /// (`RestoreWithoutSchemaName`).
     // go: HintTable.Restore L1
     pub fn restore(&self, out: &mut String, without_schema: bool) {
-        if !without_schema && !self.db_name.l.is_empty() {
-            write_name(out, &self.db_name.o);
-            write_keyword(out, ".");
+        self.restore_fmt(
+            out,
+            HintRestoreFmt {
+                default_flags: true,
+                without_schema,
+            },
+        );
+    }
+
+    fn restore_fmt(&self, out: &mut String, fmt: HintRestoreFmt) {
+        if !fmt.without_schema && !self.db_name.l.is_empty() {
+            fmt.write_name(out, &self.db_name.o);
+            fmt.write_keyword(out, ".");
         }
-        write_name(out, &self.table_name.o);
+        fmt.write_name(out, &self.table_name.o);
         if !self.qb_name.l.is_empty() {
-            write_keyword(out, "@");
-            write_name(out, &self.qb_name.o);
+            fmt.write_keyword(out, "@");
+            fmt.write_name(out, &self.qb_name.o);
         }
         if !self.partition_list.is_empty() {
-            write_keyword(out, " PARTITION");
+            fmt.write_keyword(out, " PARTITION");
             out.push('(');
             for (i, p) in self.partition_list.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_name(out, &p.o);
+                fmt.write_name(out, &p.o);
             }
             out.push(')');
         }
@@ -175,6 +205,26 @@ impl LeadingList {
         need_paren: bool,
         qb_on_table: bool,
         without_schema: bool,
+    ) {
+        self.restore_with_qb_fmt(
+            out,
+            qb_name,
+            need_paren,
+            qb_on_table,
+            HintRestoreFmt {
+                default_flags: true,
+                without_schema,
+            },
+        );
+    }
+
+    fn restore_with_qb_fmt(
+        &self,
+        out: &mut String,
+        qb_name: &CIStr,
+        need_paren: bool,
+        qb_on_table: bool,
+        fmt: HintRestoreFmt,
     ) {
         if self.items.is_empty() {
             return;
@@ -218,12 +268,12 @@ impl LeadingList {
                         && !qb_on_table
                         && let Some(qb) = top.current_qb.take()
                     {
-                        write_keyword(out, "@");
-                        write_name(out, &qb.o);
+                        fmt.write_keyword(out, "@");
+                        fmt.write_name(out, &qb.o);
                         out.push(' ');
-                        t.restore(out, without_schema);
+                        t.restore_fmt(out, fmt);
                     } else {
-                        t.restore(out, without_schema);
+                        t.restore_fmt(out, fmt);
                     }
                 }
                 LeadingItem::List(sub) => {
@@ -249,18 +299,40 @@ impl TableOptimizerHint {
         self.restore_with_flags(out, false);
     }
 
+    /// Restore `TableOptimizerHint` with `RestoreFlags(0)` (Go `format.NewRestoreCtx(0, &sb)`),
+    /// used by `ParsePlanHints` when reporting inapplicable table-requiring hints with empty tables.
+    pub fn restore_zero_flags(&self, out: &mut String) {
+        self.restore_fmt(
+            out,
+            HintRestoreFmt {
+                default_flags: false,
+                without_schema: false,
+            },
+        );
+    }
+
     /// Restore `TableOptimizerHint` with `DefaultRestoreFlags`, optionally with
     /// `RestoreWithoutSchemaName`.
     // go: TableOptimizerHint.Restore L1
     pub fn restore_with_flags(&self, out: &mut String, without_schema: bool) {
-        write_keyword(out, &self.hint_name.o);
+        self.restore_fmt(
+            out,
+            HintRestoreFmt {
+                default_flags: true,
+                without_schema,
+            },
+        );
+    }
+
+    fn restore_fmt(&self, out: &mut String, fmt: HintRestoreFmt) {
+        fmt.write_keyword(out, &self.hint_name.o);
         out.push('(');
         let name_l = self.hint_name.l.as_str();
         if name_l != "leading" && !self.qb_name.l.is_empty() {
             if name_l != "qb_name" {
-                write_keyword(out, "@");
+                fmt.write_keyword(out, "@");
             }
-            write_name(out, &self.qb_name.o);
+            fmt.write_name(out, &self.qb_name.o);
         }
         if name_l == "qb_name" && self.tables.is_empty() {
             out.push(')');
@@ -297,7 +369,7 @@ impl TableOptimizerHint {
             }
             "resource_group" => {
                 if let Some(HintData::ResourceGroup(s)) = &self.hint_data {
-                    write_name(out, s);
+                    fmt.write_name(out, s);
                 }
             }
             "nth_plan" => {
@@ -308,13 +380,13 @@ impl TableOptimizerHint {
             "leading" => {
                 if let Some(HintData::Leading(list)) = &self.hint_data {
                     let qb_on_table = self.tables.first().is_some_and(|t| !t.qb_name.l.is_empty());
-                    list.restore_with_qb(out, &self.qb_name, false, qb_on_table, without_schema);
+                    list.restore_with_qb_fmt(out, &self.qb_name, false, qb_on_table, fmt);
                 } else {
                     for (i, table) in self.tables.iter().enumerate() {
                         if i != 0 {
                             out.push_str(", ");
                         }
-                        table.restore(out, without_schema);
+                        table.restore_fmt(out, fmt);
                     }
                 }
             }
@@ -339,7 +411,7 @@ impl TableOptimizerHint {
                     if i != 0 {
                         out.push_str(", ");
                     }
-                    table.restore(out, without_schema);
+                    table.restore_fmt(out, fmt);
                 }
             }
             "use_index"
@@ -351,14 +423,14 @@ impl TableOptimizerHint {
             | "index_lookup_pushdown"
             | "no_index_lookup_pushdown" => {
                 if let Some(tbl) = self.tables.first() {
-                    tbl.restore(out, without_schema);
+                    tbl.restore_fmt(out, fmt);
                 }
                 out.push(' ');
                 for (i, index) in self.indexes.iter().enumerate() {
                     if i != 0 {
                         out.push_str(", ");
                     }
-                    write_name(out, &index.o);
+                    fmt.write_name(out, &index.o);
                 }
             }
             "qb_name" => {
@@ -368,7 +440,7 @@ impl TableOptimizerHint {
                         if i != 0 {
                             out.push_str(". ");
                         }
-                        table.restore(out, without_schema);
+                        table.restore_fmt(out, fmt);
                     }
                 }
             }
@@ -379,7 +451,7 @@ impl TableOptimizerHint {
             }
             "query_type" => {
                 if let Some(HintData::QueryType(qt)) = &self.hint_data {
-                    write_keyword(out, &qt.o);
+                    fmt.write_keyword(out, &qt.o);
                 }
             }
             "memory_quota" => {
@@ -389,13 +461,13 @@ impl TableOptimizerHint {
             }
             "read_from_storage" => {
                 if let Some(HintData::ReadFromStorage(st)) = &self.hint_data {
-                    write_keyword(out, &st.o);
+                    fmt.write_keyword(out, &st.o);
                 }
                 for (i, table) in self.tables.iter().enumerate() {
                     if i == 0 {
                         out.push('[');
                     }
-                    table.restore(out, without_schema);
+                    table.restore_fmt(out, fmt);
                     if i == self.tables.len() - 1 {
                         out.push(']');
                     } else {
@@ -405,16 +477,16 @@ impl TableOptimizerHint {
             }
             "time_range" => {
                 if let Some(HintData::TimeRange(tr)) = &self.hint_data {
-                    write_string(out, &tr.from);
+                    fmt.write_string(out, &tr.from);
                     out.push_str(", ");
-                    write_string(out, &tr.to);
+                    fmt.write_string(out, &tr.to);
                 }
             }
             "set_var" => {
                 if let Some(HintData::SetVar(sv)) = &self.hint_data {
                     out.push_str(&sv.var_name);
                     out.push_str(" = ");
-                    write_string(out, &sv.value);
+                    fmt.write_string(out, &sv.value);
                 }
             }
             _ => {}

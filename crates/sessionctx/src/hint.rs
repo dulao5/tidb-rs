@@ -8,14 +8,18 @@
 //! statement context; the planner re-exports them when D13.3 is ported. Hint parsing
 //! (`ParseStmtHints`, `addHypoIndex`) stays in D13.3.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tidb_model::IndexInfo;
+use tidb_parser::ast::TableOptimizerHint;
+
+/// Statement-level hypothetical indexes map: `dbName -> tblName -> idxName -> idxInfo`.
+pub type HintedHypoIndexMap = HashMap<String, HashMap<String, HashMap<String, Arc<IndexInfo>>>>;
+
 /// StmtHints are SessionVars related sql hints.
-// go-part: StmtHints (hint.go struct) L2 (HintedHypoIndexes and OriginalTableHints are opaque
-// until D13.3: the index info map and the AST hints are only read by the planner)
-// Not `Clone`: Go's `Clone` drops HintedHypoIndexes; use `clone_hints`.
+// go-part: StmtHints (hint.go struct) L1
+// Not `Clone`: Go's `Clone` drops HintedHypoIndexes; use `clone_hints` or `clone_shallow`.
 #[derive(Debug, Default)]
 pub struct StmtHints {
     // Hint Information
@@ -44,13 +48,11 @@ pub struct StmtHints {
     /// reader: `len(SetVars) > 0` and ranging).
     pub set_vars: HashMap<String, String>,
 
-    /// Hypo Indexes from Hints: dbName -> tblName -> idxName -> idxInfo. Opaque until D13.3
-    /// (`addHypoIndex`); `None` is Go's nil map.
-    pub hinted_hypo_indexes: Option<Arc<dyn Any + Send + Sync>>,
+    /// Hypo Indexes from Hints: dbName -> tblName -> idxName -> idxInfo (`None` is Go's nil map).
+    pub hinted_hypo_indexes: Option<HintedHypoIndexMap>,
 
-    /// the original table hints (`[]*ast.TableOptimizerHint`), opaque until D13.3. Go's
-    /// `Clone` copies the slice of pointers, so the elements are shared (`Arc`).
-    pub original_table_hints: Vec<Arc<dyn Any + Send + Sync>>,
+    /// the original table hints (`[]*ast.TableOptimizerHint`).
+    pub original_table_hints: Vec<TableOptimizerHint>,
 }
 
 impl StmtHints {
@@ -58,6 +60,27 @@ impl StmtHints {
     // go: StmtHints.TaskMapNeedBackUp L1
     pub fn task_map_need_back_up(&self) -> bool {
         self.force_nth_plan != -1
+    }
+
+    /// Add a statement-level hypothetical index (`StmtHints.addHypoIndex`).
+    // go: StmtHints.addHypoIndex L1
+    pub fn add_hypo_index(&mut self, db: &str, tbl: &str, idx: &str, idx_info: Arc<IndexInfo>) {
+        self.hinted_hypo_indexes
+            .get_or_insert_with(HashMap::new)
+            .entry(db.to_owned())
+            .or_default()
+            .entry(tbl.to_owned())
+            .or_default()
+            .insert(idx.to_owned(), idx_info);
+    }
+
+    /// Shallow struct copy (Go's value assignment `stmtCtx.StmtHints = originStmtHints`),
+    /// preserving `hinted_hypo_indexes`.
+    // glue: Go struct value copy of StmtHints
+    pub fn clone_shallow(&self) -> StmtHints {
+        let mut copy = self.clone_hints();
+        copy.hinted_hypo_indexes = self.hinted_hypo_indexes.clone();
+        copy
     }
 
     /// Clone the StmtHints struct and returns the pointer of the new one.

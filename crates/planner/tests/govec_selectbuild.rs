@@ -71,9 +71,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// stands for. Set `GOVEC_SELECTBUILD_BLOCKED=1` to list the statements (except the built-in
 /// function families of D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Comment-style optimizer hints (`/*+ ... */`): the Rust parser does not parse the hint
-    // grammar, so the hint skeleton stops at a non-empty hint list.
-    ("D02.2", 2),
     // Built-in function families not ported yet (ANY_VALUE, user variables, ...).
     ("D08.9", 6),
     // Virtual generated columns.
@@ -1632,8 +1629,9 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// and the 165 join statements that build (join plan building part A, D09.3): one exact `R29`
 /// entry per base table of the join, and the 57 statements with `IN` that build since the IN
 /// function class (D08.9) is ported, and the 2 window statements with a RANGE INTERVAL bound
-/// that build since DATE_ADD / DATE_SUB (the time functions, D08.7) are ported.
-const EXPECTED_R29_NORMALIZED: usize = 2549;
+/// that build since DATE_ADD / DATE_SUB (the time functions, D08.7) are ported, and the 2
+/// comment-style optimizer hint statements that build since planner hint wiring (D13.3).
+const EXPECTED_R29_NORMALIZED: usize = 2551;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {

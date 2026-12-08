@@ -73,8 +73,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// or a new one, fails here: update the pin in the same PR. Set `GOVEC_FINDBEST_BLOCKED=1`
 /// to list the statements. Every `D10.2` record is one where Go plans an index reader.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Comment-style hints (`/*+ USE_INDEX(...) */`, `/*+ HASH_AGG() */`, ...): the parser keeps them opaque.
-    ("D02.2", 5),
     // Built-in function families not ported yet (ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
     ("D08.9", 8),
     // Virtual generated columns.

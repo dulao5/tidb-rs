@@ -271,9 +271,7 @@ pub fn optimize_stmt(
 }
 
 /// The deferred function of `Optimize` that runs when it succeeds: the resource group hint
-/// and the `SET_VAR` hints. Hints are not parsed by the Rust parser (D02.2), so a statement
-/// that reaches here has the default `StmtHints` (no resource group, no `SET_VAR`); the
-/// branches are ported for when they come.
+/// and the `SET_VAR` hints.
 // go-part: Optimize (the deferred resource group / SetVars handling) L2 (the privilege manager of the strict resource control mode is D04.1)
 fn optimize_stmt_on_success(ctx: &mut PlanCtx<'_>) -> Result<(), Error> {
     // Override the resource group if the hint is set.
@@ -330,16 +328,17 @@ fn optimize_stmt_body(
 
     let table_hints = extract_table_hints_from_stmt_node(node.node);
     let current_db = ctx.vars.current_db.clone();
+    let hypo_checker = |db: &CIStr, tbl: &CIStr, col: &CIStr| hypo_index_checker(is, db, tbl, col);
     let (origin_stmt_hints, _, warns) = parse_stmt_hints(
         &table_hints,
         &set_var_hint_checker,
-        &hypo_index_checker,
+        &hypo_checker,
         &current_db,
         tidb_kv::option::ReplicaReadFollower.0,
-    )?;
+    );
     let has_table_hints = !table_hints.is_empty();
     drop(table_hints);
-    ctx.vars.stmt_ctx_mut().stmt_hints = origin_stmt_hints.clone_hints();
+    ctx.vars.stmt_ctx_mut().stmt_hints = origin_stmt_hints.clone_shallow();
     for warn in warns {
         ctx.vars.stmt_ctx().append_warning(warn);
     }
@@ -810,13 +809,31 @@ pub fn set_var_hint_checker(var_name: &str, hint: &str) -> (bool, Option<Error>)
     (true, warning)
 }
 
-/// `hypoIndexChecker(ctx, is)`: the column offset of a `HYPO_INDEX` hint's column. Only
-/// `ParseStmtHints` calls it, for a `HYPO_INDEX` hint, which the Rust parser does not parse
-/// (D02.2): never called.
-// glue: stub of hypoIndexChecker, blocked-by:D02.2 (only HYPO_INDEX hints call it; the parser's hint grammar is not ported)
-fn hypo_index_checker(db: &CIStr, tbl: &CIStr, col: &CIStr) -> Result<isize, Error> {
-    let _ = (db, tbl, col);
-    Err(blocked("D02.2", "HYPO_INDEX hints (hypoIndexChecker)"))
+/// `hypoIndexChecker(ctx, is)`: resolves the column offset of a `HYPO_INDEX` hint's column.
+// go: hypoIndexChecker L1
+fn hypo_index_checker(
+    is: &dyn InfoSchemaLookup,
+    db: &CIStr,
+    tbl: &CIStr,
+    col: &CIStr,
+) -> Result<isize, Error> {
+    let Ok(t) = is.table_by_name(db, tbl) else {
+        return Err(tidb_base::errors::new(format!(
+            "table '{}.{}' doesn't exist",
+            db.o, tbl.o
+        )));
+    };
+    if let Some(cols) = &t.columns {
+        for (i, tbl_col) in cols.iter().enumerate() {
+            if tbl_col.name.l == col.l {
+                return Ok(i as isize);
+            }
+        }
+    }
+    Err(tidb_base::errors::new(format!(
+        "can't find column {} in table {}.{}",
+        col.o, db.o, tbl.o
+    )))
 }
 
 // Go's `init` stores `Optimize` / `IsReadOnly` into function variables of `core`,

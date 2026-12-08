@@ -7,8 +7,8 @@
 //!
 //! Mapping: Go's `[]*util.AccessPath` in and out is a mutable slice of paths in and the
 //! positions of the kept paths out (Go's pointer identity; the function writes
-//! `path.IsSingleScan`). The DataSource's `IndexMergeHints` are empty: the statement has no
-//! table hints (the hint handling of D13.3 keeps comment hints opaque).
+//! `path.IsSingleScan`). `DataSource::index_merge_hints` controls whether index-merge
+//! pruning preserves hinted indexes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,8 +45,9 @@ struct ColumnRequirements {
 /// hints or fix control.
 // go: ShouldPreferIndexMerge L1 [M-CTX]
 pub fn should_prefer_index_merge(ds: &DataSource, ctx: &PlanCtx<'_>) -> bool {
-    // len(ds.IndexMergeHints) > 0: no table hints (module doc).
-    let _ = ds;
+    if !ds.index_merge_hints.is_empty() {
+        return true;
+    }
     fixcontrol::get_bool_with_default(
         ctx.vars.get_optimizer_fix_control_map(),
         fixcontrol::Fix52869,
@@ -98,11 +99,15 @@ pub fn prune_indexes_by_where_and_order(
     let mut preferred_indexes: Vec<IndexWithScore> = Vec::with_capacity(paths.len());
     let mut table_paths: Vec<usize> = Vec::with_capacity(1);
     let mut mv_index_paths: Vec<usize> = Vec::with_capacity(1);
-    let index_merge_index_paths: Vec<usize> = Vec::new();
+    let mut index_merge_index_paths: Vec<usize> = Vec::with_capacity(1);
     let prefer_merge = should_prefer_index_merge(ds, ctx);
 
-    // Check if IndexMerge hints specify specific index names: no table hints (module doc).
-    let has_specified_indexes = false;
+    // Check if IndexMerge hints specify specific index names.
+    let has_specified_indexes = ds.index_merge_hints.iter().any(|h| {
+        h.index_hint
+            .as_deref()
+            .is_some_and(|ih| !ih.index_names.is_empty())
+    });
 
     // Categorize each index path
     for (i, path) in paths.iter_mut().enumerate() {
@@ -137,7 +142,21 @@ pub fn prune_indexes_by_where_and_order(
                 ds.is_single_scan(ctx, &path.full_idx_cols, &path.full_idx_col_lens);
         }
 
-        // Check if this index is specified in IndexMerge hints: has_specified_indexes is false.
+        // Check if this index is specified in IndexMerge hints.
+        if has_specified_indexes && let Some(index) = path.index.as_deref() {
+            let index_name = &index.name.l;
+            let is_specified = ds.index_merge_hints.iter().any(|hint| {
+                hint.index_hint.as_deref().is_some_and(|ih| {
+                    ih.index_names
+                        .iter()
+                        .any(|hint_name| index_name.eq_ignore_ascii_case(&hint_name.o))
+                })
+            });
+            if is_specified {
+                index_merge_index_paths.push(i);
+                continue;
+            }
+        }
 
         // If index merge is preferred (via general hints without index names, or fix control),
         // keep indexes that have any coverage. Note: When specific indexes are mentioned in hints,
