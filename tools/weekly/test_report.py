@@ -1313,8 +1313,7 @@ class SlowLogMatchTest(unittest.TestCase):
                     "cols": dict(d_go[k]["cols"], PLAN_IN_CACHE=1)}}
         res = sm.compare_summary_rows(d_go, d_rs, self.FakeDecoder())
         self.assertEqual(res["paired"], 1)
-        self.assertEqual(res["keys"]["a" * 64]["fields"],
-                         {"PLAN_IN_CACHE": "mismatch", "PLAN_HINT": "blocked"})
+        self.assertEqual(res["keys"]["a" * 64]["fields"], {"PLAN_IN_CACHE": "mismatch"})
 
         # Multi-plan SQL digest (e.g. TPC-C c_last picking 2 plans identically on Go and tidb-rs):
         # rows are joined per (SCHEMA_NAME, DIGEST, PLAN_DIGEST), while ratchet entries aggregate
@@ -1324,14 +1323,14 @@ class SlowLogMatchTest(unittest.TestCase):
         d_go2[k2] = {"text": "select ?", "ts": "2026-12-07 16:00:00", "cols": dict(d_go[k]["cols"])}
         d_rs2 = dict(d_rs)
         d_rs2[k2] = {"text": "select ?", "ts": "2026-12-07 16:00:00",
-                     "cols": dict(d_go[k]["cols"], TABLE_NAMES="tpch.other")}
+                     "cols": dict(d_go[k]["cols"], TABLE_NAMES="tpch.other", PLAN_HINT="use_index(@`sel_1` `tpch`.`t` )")}
         res2 = sm.compare_summary_rows(d_go2, d_rs2, self.FakeDecoder())
         self.assertEqual(res2["paired"], 2)
         self.assertEqual(list(res2["keys"].keys()), ["a" * 64])
         self.assertEqual(res2["keys"]["a" * 64]["fields"], {
             "PLAN_IN_CACHE": "mismatch",
             "TABLE_NAMES": "mismatch",
-            "PLAN_HINT": "blocked",
+            "PLAN_HINT": "mismatch",
         })
 
     def test_read_summary_takes_plan_in_cache_from_newest_window(self):

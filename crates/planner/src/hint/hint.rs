@@ -107,14 +107,18 @@ pub const PreferTiKV: isize = 1;
 #[allow(non_upper_case_globals)]
 pub const PreferTiFlash: isize = 1 << 1;
 
+use std::collections::HashSet;
+
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_parser::ast::IndexHint;
-use tidb_parser::ast::TableOptimizerHint;
-pub use tidb_parser::ast::{HintTable, HintTimeRange, LeadingItem, LeadingList};
+pub use tidb_parser::ast::{
+    HintTable, HintTimeRange, LeadingItem, LeadingList, TableOptimizerHint,
+};
 use tidb_parser::model::CIStr;
 
 use crate::hint::StmtHints;
+use crate::hint::hint_processor::restore_table_optimizer_hint;
 use crate::hint::hint_query_block::{HintWarnHandler, QBHintHandler};
 
 /// Go's `hypoIndexChecker func(db, tbl, col pmodel.CIStr) (colOffset int, err error)`.
@@ -154,6 +158,12 @@ pub fn parse_stmt_hints(
     ))
 }
 
+/// HintSMJ is hint enforce merge join.
+#[allow(non_upper_case_globals)]
+pub const HintSMJ: &str = "merge_join";
+/// HintLeading specifies the set of tables to be used as the prefix in the execution plan.
+#[allow(non_upper_case_globals)]
+pub const HintLeading: &str = "leading";
 /// TiDBIndexNestedLoopJoin is hint enforce index nested loop join.
 #[allow(non_upper_case_globals)]
 pub const TiDBIndexNestedLoopJoin: &str = "tidb_inlj";
@@ -166,6 +176,61 @@ pub const HintINLHJ: &str = "inl_hash_join";
 /// Deprecated: HintINLMJ is hint enforce index nested loop merge join.
 #[allow(non_upper_case_globals)]
 pub const HintINLMJ: &str = "inl_merge_join";
+/// HintHJ is hint enforce hash join.
+#[allow(non_upper_case_globals)]
+pub const HintHJ: &str = "hash_join";
+/// HintHashJoinBuild is hint enforce hash join's build side.
+#[allow(non_upper_case_globals)]
+pub const HintHashJoinBuild: &str = "hash_join_build";
+/// HintHashJoinProbe is hint enforce hash join's probe side.
+#[allow(non_upper_case_globals)]
+pub const HintHashJoinProbe: &str = "hash_join_probe";
+/// HintHashAgg is hint enforce hash aggregation.
+#[allow(non_upper_case_globals)]
+pub const HintHashAgg: &str = "hash_agg";
+/// HintStreamAgg is hint enforce stream aggregation.
+#[allow(non_upper_case_globals)]
+pub const HintStreamAgg: &str = "stream_agg";
+/// HintUseIndex is hint enforce using some indexes.
+#[allow(non_upper_case_globals)]
+pub const HintUseIndex: &str = "use_index";
+/// HintOrderIndex is hint enforce using some indexes and keep the index's order.
+#[allow(non_upper_case_globals)]
+pub const HintOrderIndex: &str = "order_index";
+/// HintNoOrderIndex is hint enforce using some indexes and not keep the index's order.
+#[allow(non_upper_case_globals)]
+pub const HintNoOrderIndex: &str = "no_order_index";
+/// HintAggToCop is hint enforce pushing aggregation to coprocessor.
+#[allow(non_upper_case_globals)]
+pub const HintAggToCop: &str = "agg_to_cop";
+/// HintReadFromStorage is hint enforce some tables read from specific type of storage.
+#[allow(non_upper_case_globals)]
+pub const HintReadFromStorage: &str = "read_from_storage";
+/// HintIndexMerge is a hint to enforce using some indexes at the same time.
+#[allow(non_upper_case_globals)]
+pub const HintIndexMerge: &str = "use_index_merge";
+/// HintLimitToCop is a hint enforce pushing limit or topn to coprocessor.
+#[allow(non_upper_case_globals)]
+pub const HintLimitToCop: &str = "limit_to_cop";
+
+/// RemoveDuplicatedHints removes duplicated hints in this hint list.
+// go: RemoveDuplicatedHints L1
+pub fn remove_duplicated_hints(hints: Vec<TableOptimizerHint>) -> Vec<TableOptimizerHint> {
+    if hints.len() < 2 {
+        return hints;
+    }
+    let mut m = HashSet::with_capacity(hints.len());
+    let mut res = Vec::with_capacity(hints.len());
+    for hint in hints {
+        let key = restore_table_optimizer_hint(&hint);
+        if m.contains(&key) {
+            continue;
+        }
+        m.insert(key);
+        res.push(hint);
+    }
+    res
+}
 
 /// Restore2JoinHint restores join hint to string.
 // glue: stub of Restore2JoinHint, blocked-by:D13.3 (restoring a hint to its SQL text is not ported; only the warning of an index join hint that cannot be applied needs it)

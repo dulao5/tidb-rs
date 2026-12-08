@@ -1,6 +1,6 @@
 # D14.2 slow log、statements summary、Top SQL：spec
 
-状态：本块尚未整体开工。本文件目前有第一部分"plan digest"（#854，ROADMAP §7.2 第一层，负责人 2026-12-07 决定提前移植）、每周计划一致率门禁的设计（§2）和第二部分"statements summary 的最小移植"（#863，§3）；slow log 的写出与 slow log / statements summary 的逐字段比较（#855）的设计和切分在 §5（§4 是接上等 SQL digest 的边界，#864）；Top SQL 开工时再补其余各节。
+状态：本块尚未整体开工。本文件目前有第一部分"plan digest"（#854，ROADMAP §7.2 第一层，负责人 2026-12-07 决定提前移植）、每周计划一致率门禁的设计（§2）、第二部分"statements summary 的最小移植"（#863，§3）、第三部分"接上等 SQL digest 的边界"（#864，§4）、第四部分"slow log 与可观测输出的逐字段比较"（#855，§5）以及第五部分"statements summary 的 `PLAN_HINT` 与 `EXPLAIN FORMAT='hint'`"（#878，§6）；Top SQL 开工时再补其余各节。
 
 ## 1. 第一部分：plan digest
 
@@ -165,9 +165,8 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 |---|---|---|
 | `AVG_TIDB_CPU_TIME` | D14.2（Top SQL） | 不采集 TiDB 侧 CPU 时间（`AVG_TIKV_CPU_TIME` 已接上 `SQLCPUUsages.TikvCPUTime`，覆盖 coprocessor 与 `PointGet`/`BatchPointGet`） |
 | `AVG_REQUEST_UNIT_READ` 等 6 个 RU / 排队列 | N10（资源管控） | 不采集 RU |
-| `PLAN_HINT` | D13.3 | 计划 hint（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）未移植；`PLAN` 由 PE-1（#879）、`BINARY_PLAN` 由 PE-2 接上 |
 
-其余列（含已由 #899 接上的 `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY`，随后的 `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME`、`AVG_TIKV_CPU_TIME`，以及已由 #878 接上 `SessionVars.mem_root` / `disk_root` 的 `AVG_MEM`、`MAX_MEM`、`AVG_DISK`、`MAX_DISK`）按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
+其余列（含 `PLAN`（PE-1，#879）、`BINARY_PLAN`（PE-2）、`PLAN_HINT`（§6，#878）、已由 #899 接上的 `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY`、随后的 `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME`、`AVG_TIKV_CPU_TIME`，以及已由 #878 接上 `SessionVars.mem_root` / `disk_root` 的 `AVG_MEM`、`MAX_MEM`、`AVG_DISK`、`MAX_DISK`）均按 Go 计算。因此 `SELECT *` 仍会报 `blocked`（剩余 7 个边界列）；门禁和测试只查需要的列。
 
 ### 3.5 已知差异
 
@@ -383,7 +382,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | WK-2 slow log 比较 | 比较工具的 slow log 部分（§5.6），`tools/weekly/slowlog-expected.json` | SL-1 | 同 WK-1；本地跑出期望文件 |
 | SL-2 规则与限流 | `PrepareSlowLogItemsForRules`、`updateAllRuleFields`、`mergeConditionFields`、`Match`、`ShouldWriteSlowLog`、各访问器的 `Match`；`golang.org/x/time/rate` 的 `Limiter.Allow`（`go-dep`）、采样日志 `SampleLoggerFactory`；§5.4 的 `SET` 检查与执行前的边界 | SL-1 | Go `adapter_test.go`、`session_test.go` 中规则的用例；`slow_log_rule_on_uncollected_field_is_rejected`；会话级 `uncollected_global_slow_log_rule_blocks_statements_before_execution`、`collected_global_slow_log_rule_runs_and_logs`；`rate_limited_slow_log_writes_one_sample_message` |
 | SL-3 前一条语句 | `ExecStmt.updatePrevStmt`、`SessionVars.PrevStmt`；`Prev_stmt` 字段与 summary 的 `PREV_SAMPLE_TEXT`（§3.5 第四条）；`autoCommitAfterStmt` 中 `COMMIT` 提交失败时的 `previous statement: ...` 注解（`tidb.go:342`） | SL-1 | 会话级 `commit_slow_log_carries_prev_stmt`（整条记录比较）、`commit_summary_samples_the_previous_statement`、`failed_commit_names_the_previous_statement`；`COMMIT` 已经走新栈（路由器的 `candidate` 接受 `COMMIT`），能观察到的范围见 §5.7 |
-| 以后 | `PLAN_HINT`（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）；`Domain.LogSlowQuery` 与 top-N（随 `ADMIN SHOW SLOW`，D12.12）；`slow_query` 表（D12.13） | — | 不在 #855 |
+| 以后 | `Domain.LogSlowQuery` 与 top-N（随 `ADMIN SHOW SLOW`，D12.12）；`slow_query` 表（D12.13）（`PLAN_HINT` 与 `EXPLAIN FORMAT='hint'` 已独立为 §6，#878） | — | 不在 #855 |
 
 边界项随各自的块解除：`Parse_time`（D05.3）、`Mem_max` / `Disk_max`（D15.1）、`KV_total` 等（D07.2）、RU（N10）、CPU（Top SQL）、`use <db>;`（D12.12）、redact ON 的文本（D02.2）。每个块完成时：从 `Blocked_fields` 中去掉、在比较工具的期望文件中消失（改善会被报告）。
 
@@ -487,3 +486,118 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - D15.1：内存跟踪。
 - N10：资源管控。
 - PE-1、PE-2、SL-1、SL-2、SL-3、WK-1、WK-2：§5.5 中本节的部分名。
+
+## 6. 第五部分：statements summary 的 PLAN_HINT 与 EXPLAIN FORMAT='hint'（#878）
+
+### 6.1 目标
+
+按 Go v8.5.8 移植物理计划的优化器 hint 生成、派生表查询块别名追踪与 hint 文本还原，解除两处诊断输出边界：
+
+1. `information_schema.statements_summary`（含 `_history`）的 `PLAN_HINT` 列（§3.4），并在每周对照中将该列从 `blocked` 转为逐值比较。
+2. `EXPLAIN [ANALYZE] FORMAT='hint'`（`Explain.RenderResult`）。
+3. 顺带清理 `crates/sessionctx/src/variable/slow_log.rs` 中已随 SL-3 失效的 `BLOCKABLE_FIELDS` 残留项 `SlowLogPrevStmt`。
+
+### 6.2 范围（逐个 Go 函数）
+
+| Go 文件 | 函数 | 所属块 | Rust |
+|---|---|---|---|
+| `pkg/planner/core/hint_utils.go` | `GenHintsFromFlatPlan`、`GenHintsFromPhysicalPlan`、`genHintsFromSingle`、`getTableName`、`genJoinMethodHintForSinglePhysicalJoin`、`genHintTblForJoinNodes`、`genHintTblForSingleJoinNode`、`extractTableAsName`、`genJoinOrderHintFromRootPhysicalJoin`、`extractOrderedPhysicalJoinGroup` | D13.3 | `tidb-planner::core::hint_utils` |
+| `pkg/util/hint/hint_processor.go` | `RestoreOptimizerHints`、`RestoreTableOptimizerHint`（`:156-180`） | D13.3 | `tidb-planner::hint::hint_processor` |
+| `pkg/util/hint/hint.go` | `RemoveDuplicatedHints`（`:991-1006`） | D13.3 | `tidb-planner::hint::hint` |
+| `pkg/util/hint/hint_query_block.go` | `GenerateQBName`、`NodeType`（`:352-363`） | D13.3 | `tidb-planner::hint::hint_query_block` |
+| `pkg/parser/ast/misc.go` | `TableOptimizerHint.Restore`（`:4009-4121`）、`HintTable.Restore`（`:3942-3965`） | D02.2 / D13.3 | `tidb-parser::hint_ast`（复用 `#917` 的 `ast::{TableOptimizerHint, HintTable, HintData}` 及其 `Restore`） |
+| `pkg/sessionctx/variable/session.go` | `SessionVars.PlannerSelectBlockAsName`（`:1306`） | D05.2 / D13.3 | `tidb-sessionctx::variable::session` |
+| `pkg/planner/core/planbuilder.go` | `PlanBuilder.Init` 中 `PlannerSelectBlockAsName` 的初始化与旧值返回（`:490-511`） | D13.3 | `tidb-planner::core::planbuilder` |
+| `pkg/planner/core/logical_plan_builder.go` | `PlanBuilder.buildResultSetNode` 写入派生表查询块名（`:560-572`） | D13.3 | `tidb-planner::core::logical_plan_builder` |
+| `pkg/planner/optimize.go` | `OptimizeExecStmt`（`:793` 经 `builder.Init(..., nil)` 清空 `PlannerSelectBlockAsName`） | D09.13 / D13.3 | `tidb-planner::optimize` |
+| `pkg/executor/adapter.go` | `getEncodedPlan` 的 `genHint` 分支（`:1964-1993`）、`ExecStmt.GetEncodedPlan`（`:2131-2144`） | D12.0 / D14.2 | `tidb-executor::adapter` |
+| `pkg/util/stmtsummary/statement_summary.go` | `stmtSummaryByDigestElement.planHint`、`newStmtSummaryByDigestElement`（`:665-705`） | D14.2 | `tidb-observe::stmtsummary::statement_summary` |
+| `pkg/util/stmtsummary/reader.go` | `columnValueFactoryMap[PlanHint]`（`:651-653`）与解除 `uncollected` 边界 | D14.2 | `tidb-observe::stmtsummary::reader` |
+| `pkg/planner/core/common_plans.go` | `Explain.RenderResult` 的 `ExplainFormatHint` 分支（`:988-992`） | D10.9 / D13.3 | `tidb-planner::core::common_plans` |
+| `crates/sessionctx/src/variable/slow_log.rs`（清理） | 从 `BLOCKABLE_FIELDS` 移除残留的 `SlowLogPrevStmt` | D14.2 | `tidb-sessionctx::variable::slow_log` |
+
+### 6.3 设计
+
+1. **`SessionVars.PlannerSelectBlockAsName` 与生命周期**：
+   - Go 在 `SessionVars` 上用 `atomic.Pointer[[]ast.HintTable]`（`session.go:1306`）；Rust 在规划期间通过 `PlanCtx` 独占持有 `&mut SessionVars`，不需要原子包装，在 `SessionVars` 上设为 `Option<Vec<tidb_parser::ast::HintTable>>`（直接复用 `tidb-parser::hint_ast::HintTable` 并由 `tidb-planner::hint::hint` 重导出）。
+   - `None` 与 `Some(vec![])` 语义分开：`None` 表示本次规划从未经过 `PlanBuilder::init`（如跳过逻辑构建的测试向量回放），`Some(vec![])` 表示 Go 存入的空切片 `&[]ast.HintTable{}`。
+   - **写入与重置时机完全对齐 Go**：
+     - `PlanBuilder::init`（`planbuilder.go:491-497`）：`processor == None` 时置为 `Some(Vec::new())`；`Some(hp)` 时分配 `Some(vec![HintTable::default(); (hp.max_select_stmt_offset().max(0) as usize) + 1])`，并返回旧值（用于调用方按需恢复）。
+     - `PlanBuilder::build_result_set_node`（`logical_plan_builder.go:560-572`）：仅当 `planner_select_block_as_name` 非空且 `!is_table_name`（即派生表），且已在 `set_tbl_name_shared` 更新 `TblName`、校验并拿到 `output_names` 之后，将 `[p.query_block_offset()]` 写为 `HintTable { db_name: names[0].db_name, table_name: names[0].tbl_name, .. }`。
+     - `optimize_exec_stmt`（`optimize.go:793`）：在查缓存前调用 `builder.init(..., None)` 清空该表；只有缓存未命中走 `optimize_ast_node -> optimize` 时才重新初始化并填充。
+     - `rewrite_ast_expr_with_plan_ctx`（`expression_rewriter.go:91,104`）：若后续改为调用 `PlanBuilder::init`，须与 Go 一样保存并在结束时写回外层的 `planner_select_block_as_name`；`buildView`（`logical_plan_builder.go:5706-5715`，`D09.1`）与 `saveLogicalPlanBuildCtx` / `restoreLogicalPlanBuildCtx`（`optimize.go:487-503`，`D09.13`）仍是边界桩，各随所在块解锁。
+
+2. **结构化 hint 类型与还原（复用 `tidb_parser::ast`）**：
+   - 直接复用 `#917`（`D02.2`）在 `crates/parser/src/hint_ast.rs` 中落地的规范 AST 类型 `tidb_parser::ast::{TableOptimizerHint, HintTable, HintData}` 及其 `HintTable::restore`、`TableOptimizerHint::restore` 实现（不另起平行结构体，避免违反 `one-translation` 规则）。
+   - `RestoreTableOptimizerHint` 调用 `TableOptimizerHint::restore`（严格遵循 Go 的 `format.DefaultRestoreFlags`）后，在结尾统一调用 `to_lowercase()`（`hint_processor.go:179` 的 `strings.ToLower`）。
+   - **必须对齐的 Go 格式细节（`pkg/parser/ast/misc.go:3942-4121`）**：
+     - `use_index`、`order_index`、`no_order_index`、`ignore_index`、`use_index_merge`、`force_index`、`index_lookup_pushdown`、`no_index_lookup_pushdown`：输出 `tables[0].restore()` 后**无条件**追加一个空格 `" "` 再输出逗号分隔的 `indexes`（`misc.go:4068`）。因此 `PhysicalTableReader`（TiKV）生成无索引的 `use_index` 时会带尾随空格，形如 ``use_index(@`sel_1` `test`.`t1` )``。
+     - `leading`：当 `HintData` 不是 `*LeadingList`（`GenHintsFromFlatPlan` 始终为空）时，`TableOptimizerHint.Restore`（`:4012, :4028, :4049-4056`）会忽略 hint 自身的 `qb_name`（即使 `genJoinOrderHintFromRootPhysicalJoin` 已写入 `res.QBName`），只逗号分隔输出 `tables`（含各 `HintTable` 自己的 ``@`sel_n` ``）。
+     - `HintTable.Restore`（`:3942-3965`）：`db_name` 非空时写 `` `db`.`tbl` ``，否则仅 `` `tbl` ``；`qb_name` 非空时写 ``@`qb` ``；`partition_list` 非空时写 `` partition(`p1`, `p2`)``。
+     - `read_from_storage`（`:4095-4107`）：先写不带反引号的关键字 `HintData`（小写后为 `tiflash`），再写 `[`、逗号空格分隔的 `HintTable.Restore`、`]`。
+     - **去重与拼接**：`RemoveDuplicatedHints`（`hint.go:991-1006`）在 `hints.len() >= 2` 时按单条 `RestoreTableOptimizerHint` 文本去重并保持首次出现顺序；`RestoreOptimizerHints`（`hint_processor.go:156-168`）对整组（含后续拼入的 `OriginalTableHints` / `ExtractTableHintsFromStmtNode`）再次按还原字符串去重保序，并用 `", "` 拼接。
+
+3. **算子 hint 提取（`pkg/planner/core/hint_utils.go`）与 Rust 字段注意点**：
+   - `GenHintsFromFlatPlan` 按 `selectPlan` 遍历各算子调 `genHintsFromSingle`，对实现了 `PhysicalJoin` 的算子额外调 `genJoinOrderHintFromRootPhysicalJoin`（共享 `visitedPhysicalJoinIDs`），最后调 `RemoveDuplicatedHints`。
+   - 算子规则：
+     - `PhysicalLimit` / `PhysicalTopN`：`fop.store_type == kv::TiKV` → `limit_to_cop(@qb)`。
+     - `PhysicalTableReader`：`table_plans.first()` 为 `PhysicalTableScan`（不是则直接跳过）：`ts.store_type == kv::TiFlash` → `read_from_storage(@qb tiflash[tbl])`；否则 → `use_index(@qb tbl )`（空索引），且仅当 `ts.table.pk_is_handle || ts.table.is_common_handle` 时再生成 `order_index` 或 `no_order_index`（`ts.keep_order`，`indexes = ["primary"]`）。
+     - `PhysicalIndexReader` / `PhysicalIndexLookUpReader`：取 `index_plans[0]`（`PhysicalIndexScan`），生成 `use_index(@qb tbl idx)` 与 `order_index` / `no_order_index(@qb tbl idx)`。
+     - `PhysicalHashAgg` / `PhysicalStreamAgg`：`hash_agg(@qb)` / `stream_agg(@qb)`；若 `fop.store_type == kv::TiKV` 追加 `agg_to_cop(@qb)`。
+     - `PhysicalMergeJoin`：`merge_join`（`only_first_tbl = false`）；`PhysicalHashJoin`：若 `join_type.is_semi_join()` 用 `hash_join`（`only_first_tbl = false`），否则按 `right_is_build_side()` 先试 `hash_join_build`（`only_first_tbl = true`, `[build, probe]`），返回空时回退试 `hash_join_probe`（`only_first_tbl = true`, `[probe, build]`）；`PhysicalIndexJoin` / `PhysicalIndexMergeJoin` / `PhysicalIndexHashJoin`：`inl_join` / `inl_merge_join` / `inl_hash_join`（`only_first_tbl = true`, `[children[inner_child_idx], children[1 - inner_child_idx]]`）。
+   - **`get_table_name` 空别名处理**：Go 的 `TableAsName` 无别名时为 `nil`，而 Rust `logical_plan_builder.rs:6827` 会设为 `Some(CIStr::default())`。Rust 的 `get_table_name` 必须检查 `as_name.as_ref().is_some_and(|n| !n.l.is_empty())`（同 `access_object.rs:452,476`），否则会用空串覆盖表名。
+   - **QB offset 边界、派生表别名与 `guess_qb_offset`**：
+     - `GenerateQBName(TypeSelect, 0)` 在 Go 返回错误（`genHintsFromSingle` 跳过）；`qb_offset < 0` 返回 `"sel_-1"`（join 方法 hint 在 `parent_qb_offset == -1` 时直接返回空，`gen_hint_tbl_for_single_join_node` 在 `self_offset == -1` 时返回 `(-1, false, None)`）。
+     - `genHintTblForSingleJoinNode` 在 `self_offset != parent_offset` 时读 `PlannerSelectBlockAsName`（越界则返回失败，不会 panic），拿到派生表别名后把 `qb_offset` 改为 `parent_offset`；若此时 `self_offset > 1 && qb_offset == -1`（join reorder 清除了父 join 的偏移），置 `guess_qb_offset = true`、`qb_offset = self_offset - 1`。`genHintTblForJoinNodes` 对两个或多个同时猜出相同 `qb_offset` 的子节点把后续节点判为无效（`-1 / None`），从而阻止错位生成 `leading`。若表名为空则重置 `guess_qb_offset` 并回退到 `extractTableAsName`（支持沿单孩子穿透 `Sort`、`Selection`、`Projection`、`HashAgg`、`StreamAgg` 到达三个 Reader）。
+     - `extractOrderedPhysicalJoinGroup` 在检查之前就把 `p.id()` 加入 `visited_ids`；拒绝对等值条件为空的笛卡尔 `PhysicalHashJoin`、非 `InnerJoin`/`LeftOuterJoin`/`RightOuterJoin`、bushy join（两侧皆 join）以及子组长度 `< 2`；仅当组长度 `> 2` 且每个成员都得到有效 `HintTable` 时生成 `leading`。
+
+4. **`getEncodedPlan`、`SummaryStmt` 与 `StmtSummaryReader`**：
+   - `crates/executor/src/adapter.rs` 的 `encoded_plan_of`：解除 `if gen_hint` 的 `blocked("D13.3")` 桩；保持 `!encoded_plan.is_empty() && (!gen_hint || hint_set)` 早退缓存逻辑，确保 `LogSlowQuery`（`gen_hint = false`）先生成 `encoded_plan` 后，`SummaryStmt`（`gen_hint = !in_restricted_sql`）不会重复编码 `PLAN`，只补算 `plan_hint` 并通过 `EncodedPlanWrites`（新增 `plan_hint: Option<String>`）在 `stmt_ctx` 不再被 `StmtExecInfo` 共享后写入 `stmt_ctx.set_plan_hint`。
+   - `crates/observe/src/stmtsummary/statement_summary.rs`：`ElementInner` 增加 `plan_hint: String`，`new_stmt_summary_by_digest_element` 记下 `SummaryLazyInfo::get_encoded_plan` 返回的 `plan_hint`（仅首次创建该组摘要元素时计算并保存，与 Go 一致；`StmtExecLazyInfo::get_encoded_plan` 可由 `(String, Result<String, Error>, Option<String>)` 收敛为 `(String, String, Option<String>)`）。
+   - `crates/observe/src/stmtsummary/reader.rs`：从 `uncollected` 移出 `PlanHint`；按 Go `reader.go:651` 直接返回 `GoValue::String(e.plan_hint.clone())`，**不使用** `convert_empty_to_nil`——无 hint 的语句（如 `SELECT 1`、`PointGet`、`COMMIT`、`InRestrictedSQL`）在 `PLAN_HINT` 列读出空串 `""` 而非 SQL `NULL`。
+
+5. **`EXPLAIN [ANALYZE] FORMAT='hint'`**：
+   - `crates/planner/src/core/common_plans.rs` 的 `Explain::render_result_deferred`：解除 `ExplainFormatHint` 的 `blocked("D13.3")` 桩，按 Go `common_plans.go:988-992` 用 `flatten_physical_plan(Some(target_plan), false)` 展平并调用 `gen_hints_from_flat_plan` + `restore_optimizer_hints`，写入单行单列 `vec![vec![hint_str]]`（`prepare_schema` 已设列名为 `"hint"`）。
+   - `crates/poc/session/src/router/precheck.rs:16` 已放行 `EXPLAIN [ANALYZE] <SELECT>`，`crates/executor/src/builder.rs:542-598` 与 `crates/executor/src/explain.rs:119-128` 会在 `ANALYZE` 模式下先执行子计划再输出该静态行（`D12.12 spec` §1.2 同步更新）。
+
+6. **清理 `BLOCKABLE_FIELDS` 残留 `SlowLogPrevStmt`**：
+   - SL-3 已完成 `Prev_stmt` 的采集与写出，`crates/executor/src/adapter_slow_log.rs` 从不将其放入 `blocked_fields`；从 `crates/sessionctx/src/variable/slow_log.rs:369-379` 的 `BLOCKABLE_FIELDS` 删去 `SlowLogPrevStmt`（并调整 `crates/sessionctx/src/variable/slow_log_tests.rs:384`），使可边界字段表只保留当前真实存在边界的字段。
+
+### 6.4 已知差异与边界
+
+- **规划层注释 hint 消费（`D13.3`）未接通前的 `OriginalTableHints` 与 `Explain.ExecStmt`**：
+  - Go 的 `getEncodedPlan`（`adapter.go:1978-1987`）在 `genHint` 分支还会从 `stmtCtx.OriginalTableHints` 挑选 9 类原 SQL hint（`memory_quota`、`use_toja`、`no_index_merge`、`max_execution_time`、`ignore_index`、`read_from_storage`、`merge`、`semi_join_rewrite`、`no_decorrelate`）追加到结果；Go 的 `Explain.RenderResult`（`common_plans.go:991`）会追加 `hint.ExtractTableHintsFromStmtNode(e.ExecStmt, nil)` 返回的全部语句级表 hint。
+  - `#917`（`D02.2`）已将 `/*+ ... */` 解析为 `SelectStmt.table_hints: Vec<ast::TableOptimizerHint>`，但非空注释 hint 在规划早期仍停在 `D13.3` 的 hint 消费边界（`parse_stmt_hints` / `QBHintHandler::enter`）；能执行到本节路径的语句，`stmt_ctx.stmt_hints.original_table_hints` 与 `extract_table_hints_from_stmt_node` 必然为空。因此 `Explain` 暂不新增 `exec_stmt` 字段，`getEncodedPlan` 暂不需读取 `original_table_hints`，待 `D13.3` 放开注释 hint 消费时直接读取已统一的 `ast::TableOptimizerHint` 补齐。
+- **尚未进入 `PhysicalKind` / `FlattenPhysicalPlan` 的算子与语句**：
+  - `PhysicalIndexMergeReader`（`use_index_merge`）、`PhysicalUnionScan`（`extractTableAsName` 穿透）、`PhysicalCTE` 与 `flat.CTEs`（`D09.5`）、DML `Update` / `Delete`（`X`，`upd_1`/`del_1`）及 `PhysicalApply`（`D09.3` / `D09.6`）当前不在新栈算子或扁平计划中；对应语句不会在本栈执行，待相关块完成时自然接通。
+- **与 `D09.10` / `govec_joinreorder` 的接口边界**：
+  - `crates/planner/src/core/joinorder/util.rs:204-210, 256-261`（`FindAndRemovePlanByAstHint` / `IsDerivedTableInLeadingHint`）在本切面中保持原状，遇到 `block_offset > 1` 的 `LEADING` 顶点仍无条件返回 `blocked-by:D13.3`，与 `crates/planner/tests/govec_joinreorder.rs:53` 钉住的 `("join_reorder:D13.3", 3)` 完全一致；`LEADING` 注释 hint 的消费接入留给 `D13.3` 后续切面处理。
+- **PlanCache 命中与 `PlannerSelectBlockAsName`（含 A3 实例缓存差异）**：
+  - 在 Go 中，`OptimizeExecStmt`（`optimize.go:793`）总在查缓存前以 `processor = nil` 清空 `PlannerSelectBlockAsName`；**缓存未命中**会跑 `optimize` 重新写回派生表别名，而**缓存命中**时 `PlanCacheValue` 不保存 `PlannerSelectBlockAsName`，导致含派生表 join 的预处理语句在命中 Go 缓存时丢失 `leading(...)` 等跨块 join hint。Rust 遵循同样的 `builder.init(..., None)` 时机，单次语义与 Go 一致；但受 A3（实例缓存 vs Go 会话缓存，`§5.7`）命中时机差异影响，若一条含派生表 join 的预处理语句在 Go 恰好命中/未命中而 tidb-rs 相反，其首次入 summary 时的 `PLAN_HINT` 可能不同（发现时归入 A3 差异登记于 `tools/weekly/slowlog-expected.json`）。
+- **`InExecute` 行为与 `PLAN` 列不同**：
+  - 不同于 `EncodeFlatPlan`（`encode.rs:48`）在 `flat.InExecute == true` 时返回空串，Go 的 `GenHintsFromFlatPlan` **不检查** `flat.InExecute`——预处理 `EXECUTE` 语句的 `PLAN` 为空而 `PLAN_HINT` 仍正常生成（`PointGetPlan` 本身无算子 hint，生成 `""`）。另注：Rust `PlanBuilder::build_explain`（`planbuilder.rs:574-577`）会把 `OptimizedPlan::Execute(e)` 解包为 `e.plan`（当前路由器 `precheck.rs:13-22` 不路由预处理 `EXPLAIN`）；因 `GenHintsFromFlatPlan` 不看 `InExecute`，结果也不受影响。
+
+### 6.5 测试与验证计划
+
+- **govec（`explain` 领域）**：
+  - 新增 `plan_hint` 与 `plan_hint_execute` 两种记录（先在 tracker 导出 Go v8.5.8 向量，并在 `crates/planner/tests/govec_explain.rs` 回放），覆盖：`TableReader`（TiKV 空索引尾随空格、聚簇主键 `order_index` / `no_order_index`、TiFlash `read_from_storage`）、`IndexReader` / `IndexLookUpReader`（二级索引 `use_index` + `[no_]order_index`）、`HashAgg` / `StreamAgg` + `agg_to_cop`、`Limit` / `TopN` + `limit_to_cop`、join 方法 hint（`merge_join`、`hash_join` semi-join、`hash_join_build` 及其回退 `hash_join_probe`、`inl_join` / `inl_hash_join` / `inl_merge_join`）、多表 `leading`（含派生表别名、`QueryBlockOffset = -1` 触发 `guess_qb_offset` 与冲突退化）、去重排序以及 `Execute` 包裹路径。
+- **单元测试**：
+  - `tidb-planner`：验证 `RestoreTableOptimizerHint`（反引号包裹、内部 `` ` `` 双写、全局小写、`use_index` 尾随空格、`leading` 省略 hint 级 `@qb`、`read_from_storage(tiflash[...])`）、`RemoveDuplicatedHints`、`get_table_name` 空别名处理、`guess_qb_offset` 冲突淘汰、`extract_ordered_physical_join_group` 拒绝笛卡尔积/半连接/bushy join，以及 `PlannerSelectBlockAsName` 在 `PlanBuilder::init` / `build_result_set_node` / `optimize_exec_stmt`（miss vs hit）的生命周期。
+  - `tidb-observe::stmtsummary`：从 `reader_tests.rs::uncollected_columns` 移出 `PlanHint`，新增读取测试验证带 hint 与无 hint（空串 `""` 而非 `NULL`）两类行。
+  - `tidb-sessionctx`：更新 `slow_log_tests.rs` 对应断言以反映 `BLOCKABLE_FIELDS` 移除 `SlowLogPrevStmt`。
+- **会话级测试（`crates/session/src/tests.rs`）**：
+  - 新增 `plan_hint_column_is_read_back_from_statements_summary`（校验普通扫描 / join / 无 hint 语句写回的 `PLAN_HINT` 值）及 `EXPLAIN [ANALYZE] FORMAT='hint'` 会话测试。
+  - 将 `uncollected_summary_column_stops_before_open_and_is_not_summarized` 改为查询仍未采集的列（如 `AVG_TIDB_CPU_TIME`），继续验证边界列在 Open 前被拦截且不记入 summary。
+- **每周对照工具（`tools/weekly/slowlog_match.py`）**：
+  - 将 `"PLAN_HINT"` 从 `SUMMARY_BLOCKED_COLS` 移入 `SUMMARY_VALUE_COLS`，随周跑更新 `tools/weekly/slowlog-expected.json`（消除此前因边界而全量记为 `"PLAN_HINT": "blocked"` 的条目）。
+
+### 6.6 本节用到的编号
+
+- A3：实例级预处理计划缓存（例外）。
+- D02.2：parser 运行时（hint 语法）。
+- D09.1 / D09.3 / D09.5 / D09.6 / D09.10 / D09.13：视图、join、CTE、子查询、join 重排、优化器驱动。
+- D10.9：扁平物理计划与 EXPLAIN。
+- D12.0 / D12.12：执行器主路径与 EXPLAIN ANALYZE。
+- D13.3：hint（查询块编号、表/语句级 hint 生成与还原）。
+- D14.2：slow log、statements summary、Top SQL（本块）。
+- X：不在移植范围内的功能（DML 写路径）。
