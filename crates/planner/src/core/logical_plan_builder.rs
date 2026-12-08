@@ -7416,7 +7416,11 @@ impl<'ast> PlanBuilder<'ast> {
             db_name = CIStr::new(&ctx.vars.current_db);
         }
 
-        // is := b.is (the view stack is empty: views are not built yet).
+        // is := b.is
+        // Note: when `!self.building_view_stack.is_empty()`, Go detaches local temporary tables
+        // (`temptable.DetachLocalTemporaryTableInfoSchema(is)`, logical_plan_builder.go:5088-5093).
+        // Local temporary tables are not yet ported in tidb-rs (`blocked-by:D09.14`); wire
+        // detachment here when they land.
         let Some(is) = self.is.clone() else {
             // glue: blocked-by:D05.4 (the statement's InfoSchema, PlanBuilder.Init)
             return Err(blocked("D05.4", "the InfoSchema of the plan builder"));
@@ -7989,6 +7993,7 @@ impl<'ast> PlanBuilder<'ast> {
         // itself before pushing onto `saved_views` or expanding the inner SelectStmt.
         self.append_table_select_visit_info(&db_name.l, &table_info.name.l);
         if view_depth == 0
+            && !self.skip_view_select_priv_check
             && let Some(pm) = ctx.privilege_manager.as_deref()
             && !pm.request_verification(
                 &ctx.vars.active_roles,
@@ -8109,7 +8114,7 @@ impl<'ast> PlanBuilder<'ast> {
             disable_sub_query_preprocessing: self.disable_sub_query_preprocessing,
             allow_build_cast_array: self.allow_build_cast_array,
             cur_clause: ClauseCode::FieldList,
-            check_col_priv: CheckSelectColumnPrivOption::ReportColumnErrOption,
+            check_col_priv: self.check_col_priv,
             col_mapper: HashMap::new(),
             in_straight_join: self.in_straight_join,
             handle_helper: std::mem::take(&mut self.handle_helper),
@@ -8125,6 +8130,7 @@ impl<'ast> PlanBuilder<'ast> {
             saved_views: std::mem::take(&mut self.saved_views),
             building_view_stack: std::mem::take(&mut self.building_view_stack),
             definer_visit_infos: Vec::new(),
+            skip_view_select_priv_check: false,
         };
 
         let build_res = child.build(ctx, select_node);
@@ -8165,7 +8171,8 @@ impl<'ast> PlanBuilder<'ast> {
                     || ErrFieldNotInGroupBy.equal(&err)
                     || ErrMixOfGroupFuncAndFields.equal(&err)
                     || ErrViewNoExplain.equal(&err)
-                    || ErrNotSupportedYet.equal(&err);
+                    || ErrNotSupportedYet.equal(&err)
+                    || tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied.equal(&err);
                 if !preserve {
                     return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
                         db_name.o.clone(),
@@ -8252,11 +8259,7 @@ impl<'ast> PlanBuilder<'ast> {
         let src_names = names_of(&ctx.arena, select_logical_plan);
         let mut cols: Vec<Arc<Column>> = src_schema.columns.clone();
         let mut output_names_of_underlying_select: NameSlice = src_names.to_vec();
-        let view_cols = table_info
-            .view
-            .as_deref()
-            .and_then(|v| v.cols.as_deref())
-            .filter(|vc| !vc.is_empty());
+        let view_cols = table_info.view.as_deref().and_then(|v| v.cols.as_deref());
         // In the old version of VIEW implementation, TableInfo.View.Cols is used to
         // store the origin columns' names of the underlying SelectStmt used when
         // creating the view.

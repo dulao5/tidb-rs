@@ -76,6 +76,14 @@ pub struct PlanCtx<'s> {
     /// optimization and returns its first row (or `None` if empty). Injected by the executor
     /// layer (`N0` interface inversion); `None` stops at a D09.6 boundary.
     pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
+    /// `(visit_infos, definer_visit_infos)` captured from the winning `PlanBuilder` round so
+    /// prepared plan-cache rebuilds refresh both `PlanCacheStmt` and `PlanCacheValue` after
+    /// schema changes (e.g. `CREATE OR REPLACE VIEW`).
+    // glue: refresh prepared plan-cache VisitInfos / DefinerViewVisitInfos on rebuild
+    pub built_visit_infos: Option<(
+        Vec<crate::core::planbuilder::VisitInfo>,
+        Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
+    )>,
 }
 
 /// `EvalSubqueryFirstRow(ctx, p, is, pctx)` injected by the executor layer.
@@ -188,6 +196,7 @@ impl<'s> PlanCtx<'s> {
             domain_accessor: None,
             stats_handle: None,
             eval_subquery_first_row: None,
+            built_visit_infos: None,
         }
     }
 

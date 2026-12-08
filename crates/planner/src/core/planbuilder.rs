@@ -314,6 +314,11 @@ pub struct PlanBuilder<'ast> {
     /// for `PlanCacheStmt` re-verification (`specs/D04.1-privilege/spec.md` §5.2 item 8).
     // glue: definer view inner VisitInfo for PlanCacheStmt re-verification (R29/R30)
     pub definer_visit_infos: Vec<DefinerViewVisitInfo>,
+    /// When `true`, `build_data_source_from_view` skips the immediate top-level R29 `SelectPriv`
+    /// check so metadata callers (`SHOW COLUMNS`, `INFORMATION_SCHEMA.COLUMNS`) that only hold
+    /// `SHOW VIEW` can resolve view column types without requiring `SELECT` on the view.
+    // glue: metadata-caller opt-out for immediate view SelectPriv check
+    pub skip_view_select_priv_check: bool,
 }
 
 /// Underlying `VisitInfo`s collected while expanding a `SQL SECURITY DEFINER` view, saved on

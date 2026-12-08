@@ -16,7 +16,8 @@ use tidb_parser::model::{
     AlgorithmUndefined, CIStr, SecurityDefiner, SecurityInvoker, ViewSecurity,
 };
 use tidb_parser::{ParseOptions, parse};
-use tidb_planner::core::plan_cache::check_prepared_priv;
+use tidb_planner::core::plan_cache::{check_prepared_priv, get_plan_from_plan_cache_with_privs};
+use tidb_planner::core::plan_cache_instance::new_instance_plan_cache;
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, generate_plan_cache_stmt_with_ast};
 use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
 use tidb_planner::core::preprocess::{
@@ -24,7 +25,7 @@ use tidb_planner::core::preprocess::{
     with_privilege_manager,
 };
 use tidb_planner::core::resolve::new_node_w;
-use tidb_planner::optimize::optimize_ast_node;
+use tidb_planner::optimize::{optimize_ast_node, optimize_ast_node_with_visit_infos};
 use tidb_planner::planctx::{PlanCtx, SessionPlanCtx};
 use tidb_privilege::{
     ColumnsPrivRecord, Handle, MySQLPrivilege, PrivilegeManagerRef, TablesPrivRecord,
@@ -66,15 +67,32 @@ impl Client for MockClient {
     }
 }
 
-struct MockIs(Vec<Arc<TableInfo>>);
+struct MockIs {
+    version: i64,
+    tables: Vec<Arc<TableInfo>>,
+}
+
+impl MockIs {
+    fn new(version: i64, tables: Vec<Arc<TableInfo>>) -> Self {
+        Self { version, tables }
+    }
+}
 
 impl InfoSchemaLookup for MockIs {
     fn schema_meta_version(&self) -> i64 {
-        1
+        self.version
     }
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
-        if schema.l == "test"
-            && let Some(t) = self.0.iter().find(|t| t.name.l == table.l)
+        let want_db = match schema.l.as_str() {
+            "test" => Some(1),
+            "information_schema" => Some(2),
+            _ => None,
+        };
+        if let Some(dbid) = want_db
+            && let Some(t) = self
+                .tables
+                .iter()
+                .find(|t| t.dbid == dbid && t.name.l == table.l)
         {
             return Ok(Arc::clone(t));
         }
@@ -82,22 +100,28 @@ impl InfoSchemaLookup for MockIs {
             .fast_gen_by_args(tidb_base::go_args![schema.o.clone(), table.o.clone()]))
     }
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        Ok(self.0.iter().find(|t| t.id == id).cloned())
+        Ok(self.tables.iter().find(|t| t.id == id).cloned())
     }
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
-        (id == 1).then(|| CIStr::new("test"))
+        match id {
+            1 => Some(CIStr::new("test")),
+            2 => Some(CIStr::new("information_schema")),
+            _ => None,
+        }
     }
     fn schema_by_id(&self, id: i64) -> Option<Arc<DBInfo>> {
-        (id == 1).then(|| {
-            Arc::new(DBInfo {
-                id: 1,
-                name: CIStr::new("test"),
-                ..Default::default()
-            })
-        })
+        let name = self.schema_name_by_id(id)?;
+        Some(Arc::new(DBInfo {
+            id,
+            name,
+            ..Default::default()
+        }))
     }
     fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
-        Arc::new(MockIs(self.0.clone()))
+        Arc::new(MockIs {
+            version: self.version,
+            tables: self.tables.clone(),
+        })
     }
 }
 
@@ -167,127 +191,148 @@ fn make_view(
 }
 
 fn build_is() -> Arc<MockIs> {
-    Arc::new(MockIs(vec![
-        make_table(
-            10,
-            "t1",
-            vec![int_col(1, 0, "a", true), int_col(2, 1, "b", false)],
-        ),
-        make_table(
-            11,
-            "t2",
-            vec![int_col(1, 0, "a", true), int_col(2, 1, "c", false)],
-        ),
-        // Standard DEFINER view with column rename.
-        make_view(
-            20,
-            "v_def",
-            &["x", "y"],
-            "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
-            SecurityDefiner,
-            "definer_ok",
-            None,
-        ),
-        // DEFINER view whose definer lacks privileges on t1.
-        make_view(
-            21,
-            "v_def_bad",
-            &["x", "y"],
-            "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
-            SecurityDefiner,
-            "definer_no_priv",
-            None,
-        ),
-        // INVOKER view.
-        make_view(
-            22,
-            "v_inv",
-            &["x", "y"],
-            "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
-            SecurityInvoker,
-            "root",
-            None,
-        ),
-        // Aggregation view (TPC-H Q15 revenue0 shape).
-        make_view(
-            23,
-            "v_agg",
-            &["k", "total"],
-            "SELECT `test`.`t1`.`a` AS `k`, SUM(`test`.`t1`.`b`) AS `total` FROM `test`.`t1` WHERE `test`.`t1`.`a` > 0 GROUP BY `test`.`t1`.`a`",
-            SecurityDefiner,
-            "root",
-            None,
-        ),
-        // Nested view v_nested -> v_def -> t1.
-        make_view(
-            24,
-            "v_nested",
-            &["nx"],
-            "SELECT `test`.`v_def`.`x` AS `nx` FROM `test`.`v_def`",
-            SecurityInvoker,
-            "root",
-            None,
-        ),
-        // Recursive cycle: v_rec1 -> v_rec2 -> v_rec1.
-        make_view(
-            25,
-            "v_rec1",
-            &["a"],
-            "SELECT `a` FROM `test`.`v_rec2`",
-            SecurityDefiner,
-            "root",
-            None,
-        ),
-        make_view(
-            26,
-            "v_rec2",
-            &["a"],
-            "SELECT `a` FROM `test`.`v_rec1`",
-            SecurityDefiner,
-            "root",
-            None,
-        ),
-        // Broken view: references dropped table.
-        make_view(
-            27,
-            "v_broken_tbl",
-            &["a"],
-            "SELECT `a` FROM `test`.`dropped_tbl`",
-            SecurityDefiner,
-            "definer_ok",
-            None,
-        ),
-        // Broken view: column count mismatch (view declares 1 col, select returns 2).
-        make_view(
-            28,
-            "v_col_mismatch",
-            &["only_one"],
-            "SELECT `test`.`t1`.`a`, `test`.`t1`.`b` FROM `test`.`t1`",
-            SecurityDefiner,
-            "root",
-            None,
-        ),
-        // View with unported inner feature (UNION -> blocked-by:D09.5).
-        make_view(
-            29,
-            "v_union",
-            &["a"],
-            "SELECT `a` FROM `test`.`t1` UNION SELECT `a` FROM `test`.`t2`",
-            SecurityDefiner,
-            "root",
-            None,
-        ),
-        // Old-format ViewInfo.cols reordering columns by name.
-        make_view(
-            30,
-            "v_old_cols",
-            &["b", "a"],
-            "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
-            SecurityDefiner,
-            "root",
-            Some(&["orig_b", "orig_a"]),
-        ),
-    ]))
+    Arc::new(MockIs::new(
+        1,
+        vec![
+            make_table(
+                10,
+                "t1",
+                vec![int_col(1, 0, "a", true), int_col(2, 1, "b", false)],
+            ),
+            make_table(
+                11,
+                "t2",
+                vec![int_col(1, 0, "a", true), int_col(2, 1, "c", false)],
+            ),
+            // Standard DEFINER view with column rename.
+            make_view(
+                20,
+                "v_def",
+                &["x", "y"],
+                "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
+                SecurityDefiner,
+                "definer_ok",
+                None,
+            ),
+            // DEFINER view whose definer lacks privileges on t1.
+            make_view(
+                21,
+                "v_def_bad",
+                &["x", "y"],
+                "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
+                SecurityDefiner,
+                "definer_no_priv",
+                None,
+            ),
+            // INVOKER view.
+            make_view(
+                22,
+                "v_inv",
+                &["x", "y"],
+                "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
+                SecurityInvoker,
+                "root",
+                None,
+            ),
+            // Aggregation view (TPC-H Q15 revenue0 shape).
+            make_view(
+                23,
+                "v_agg",
+                &["k", "total"],
+                "SELECT `test`.`t1`.`a` AS `k`, SUM(`test`.`t1`.`b`) AS `total` FROM `test`.`t1` WHERE `test`.`t1`.`a` > 0 GROUP BY `test`.`t1`.`a`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // Nested view v_nested -> v_def -> t1.
+            make_view(
+                24,
+                "v_nested",
+                &["nx"],
+                "SELECT `test`.`v_def`.`x` AS `nx` FROM `test`.`v_def`",
+                SecurityInvoker,
+                "root",
+                None,
+            ),
+            // Recursive cycle: v_rec1 -> v_rec2 -> v_rec1.
+            make_view(
+                25,
+                "v_rec1",
+                &["a"],
+                "SELECT `a` FROM `test`.`v_rec2`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            make_view(
+                26,
+                "v_rec2",
+                &["a"],
+                "SELECT `a` FROM `test`.`v_rec1`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // Broken view: references dropped table.
+            make_view(
+                27,
+                "v_broken_tbl",
+                &["a"],
+                "SELECT `a` FROM `test`.`dropped_tbl`",
+                SecurityDefiner,
+                "definer_ok",
+                None,
+            ),
+            // Broken view: column count mismatch (view declares 1 col, select returns 2).
+            make_view(
+                28,
+                "v_col_mismatch",
+                &["only_one"],
+                "SELECT `test`.`t1`.`a`, `test`.`t1`.`b` FROM `test`.`t1`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // View with unported inner feature (UNION -> blocked-by:D09.5).
+            make_view(
+                29,
+                "v_union",
+                &["a"],
+                "SELECT `a` FROM `test`.`t1` UNION SELECT `a` FROM `test`.`t2`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // Old-format ViewInfo.cols reordering columns by name.
+            make_view(
+                30,
+                "v_old_cols",
+                &["b", "a"],
+                "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
+                SecurityDefiner,
+                "root",
+                Some(&["orig_b", "orig_a"]),
+            ),
+            // Information_schema.cluster_info mock table + view referencing it (1227 preservation test).
+            Arc::new(TableInfo {
+                id: 99,
+                dbid: 2,
+                name: CIStr::new("cluster_info"),
+                columns: Some(vec![int_col(1, 0, "status_address", false)]),
+                state: StatePublic,
+                ..Default::default()
+            }),
+            make_view(
+                31,
+                "v_cluster",
+                &["addr"],
+                "SELECT `information_schema`.`cluster_info`.`status_address` AS `addr` FROM `information_schema`.`cluster_info`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+        ],
+    ))
 }
 
 fn new_vars(user: Option<UserIdentity>) -> SessionVars {
@@ -755,4 +800,347 @@ fn direct_build_data_source_from_view_for_show_columns_schema_lookup() {
     assert_eq!(names[1].col_name.o, "total");
     assert_eq!(names[0].tbl_name.o, "v_agg");
     assert_eq!(schema.columns[0].ret_type.get_type(), TypeLong);
+}
+
+#[test]
+fn prepared_plan_cache_refreshes_definer_privileges_after_view_redefine() {
+    use tidb_sessionctx::context::InstancePlanCache;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+    use tidb_types::datum::new_int_datum;
+
+    let make_schema = |version: i64, definer: &str, body: &str| -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(MockIs::new(
+            version,
+            vec![
+                make_table(
+                    10,
+                    "t1",
+                    vec![int_col(1, 0, "a", true), int_col(2, 1, "b", false)],
+                ),
+                make_table(
+                    11,
+                    "t2",
+                    vec![int_col(1, 0, "a", true), int_col(2, 1, "c", false)],
+                ),
+                make_view(
+                    40,
+                    "v_redef",
+                    &["x", "y"],
+                    body,
+                    SecurityDefiner,
+                    definer,
+                    None,
+                ),
+            ],
+        ))
+    };
+
+    let make_privs = |u1_exists_with_t1: bool, u2_has_t2: bool| -> PrivilegeManagerRef {
+        let mut mp = MySQLPrivilege::new();
+        mp.add_user(UserRecord::new("%", "u_caller", PrivilegeType(0)));
+        mp.add_table_priv(TablesPrivRecord::new(
+            "u_caller", "%", "test", "v_redef", SelectPriv,
+        ));
+        if u1_exists_with_t1 {
+            mp.add_user(UserRecord::new("%", "definer_u1", PrivilegeType(0)));
+            mp.add_table_priv(TablesPrivRecord::new(
+                "definer_u1",
+                "%",
+                "test",
+                "t1",
+                SelectPriv,
+            ));
+        }
+        mp.add_user(UserRecord::new("%", "definer_u2", PrivilegeType(0)));
+        if u2_has_t2 {
+            mp.add_table_priv(TablesPrivRecord::new(
+                "definer_u2",
+                "%",
+                "test",
+                "t2",
+                SelectPriv,
+            ));
+        }
+        Arc::new(UserPrivileges::new(
+            "u_caller",
+            "%",
+            Arc::new(Handle::new(mp)),
+        ))
+    };
+
+    let sql = "SELECT x FROM v_redef WHERE x = ?";
+    let prepare_at_v1 = |is_v1: &Arc<dyn InfoSchemaLookup>,
+                         pm: &PrivilegeManagerRef|
+     -> tidb_planner::core::plan_cache_utils::PlanCacheStmt {
+        let out = parse(sql, &ParseOptions::default()).unwrap();
+        let param_count = out.param_markers;
+        let stmt = out.stmts.into_iter().next().unwrap();
+        let mut vars = new_vars(Some(UserIdentity {
+            username: "u_caller".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        }));
+        vars.enable_prepared_plan_cache = true;
+        let ev = es::new_eval_context(vec![
+            es::with_type_flags(tidb_types::context::DefaultStmtFlags),
+            es::with_sql_mode(SQLMode(0)),
+            es::with_location(Some(utc())),
+            es::with_current_db("test".to_owned()),
+            es::with_param_list(&[new_int_datum(1)]),
+        ]);
+        let expr_ctx = es::new_expr_context(vec![
+            es::with_eval_ctx(ev),
+            es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+            es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+        ]);
+        let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+        ctx.client = Some(Arc::new(MockClient));
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        ctx.privilege_manager = Some(Arc::clone(pm));
+        let (prep_stmt, _, _) = generate_plan_cache_stmt_with_ast(
+            &mut ctx,
+            true,
+            sql,
+            stmt,
+            param_count,
+            &**is_v1,
+            Some(&**is_v1),
+        )
+        .unwrap();
+        prep_stmt
+    };
+
+    let cache: Arc<dyn InstancePlanCache> = Arc::new(new_instance_plan_cache(64 << 20, 64 << 20));
+    let exec_once = |vars: &mut SessionVars,
+                     prep: &mut tidb_planner::core::plan_cache_utils::PlanCacheStmt,
+                     is: &Arc<dyn InfoSchemaLookup>,
+                     pm: &PrivilegeManagerRef,
+                     param: i64|
+     -> Result<bool, Error> {
+        let params = [new_int_datum(param)];
+        let ev = es::new_eval_context(vec![
+            es::with_type_flags(tidb_types::context::DefaultStmtFlags),
+            es::with_sql_mode(SQLMode(0)),
+            es::with_location(Some(utc())),
+            es::with_current_db("test".to_owned()),
+            es::with_param_list(&params),
+        ]);
+        let expr_ctx = es::new_expr_context(vec![
+            es::with_eval_ctx(ev),
+            es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+            es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+        ]);
+        let parts = SessionPlanCtx {
+            expr_ctx,
+            refresh_expr_ctx: None,
+            client: Some(Arc::new(MockClient)),
+            has_dirty_content: Some(Arc::new(|_| false)),
+            advise_txn_warmup: None,
+            domain_info_schema: Some(Arc::clone(is)),
+            instance_plan_cache: Some(Arc::clone(&cache)),
+            privilege_manager: Some(Arc::clone(pm)),
+            session_manager: None,
+            domain_accessor: None,
+            stats_handle: None,
+        };
+        vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
+        let _ = get_plan_from_plan_cache_with_privs(
+            &parts,
+            vars,
+            false,
+            &**is,
+            Some(&**is),
+            prep,
+            &params,
+            &mut |v, n, is_ref| optimize_ast_node_with_visit_infos(&parts, v, n, is_ref),
+        )?;
+        Ok(vars.found_in_plan_cache)
+    };
+
+    // Schema v1: v_redef -> t1 with definer_u1.
+    let is_v1 = make_schema(
+        1,
+        "definer_u1",
+        "SELECT `test`.`t1`.`a` AS `a`, `test`.`t1`.`b` AS `b` FROM `test`.`t1`",
+    );
+    let pm_v1 = make_privs(true, true);
+    let mut prep_a = prepare_at_v1(&is_v1, &pm_v1);
+    let mut prep_b = prepare_at_v1(&is_v1, &pm_v1);
+    assert_eq!(prep_a.definer_visit_infos.len(), 1);
+    assert_eq!(
+        prep_a.definer_visit_infos[0]
+            .definer
+            .as_ref()
+            .unwrap()
+            .username,
+        "definer_u1"
+    );
+
+    let mut vars_a = new_vars(Some(UserIdentity {
+        username: "u_caller".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    }));
+    vars_a.enable_prepared_plan_cache = true;
+
+    // Warm v1 cache: miss then hit.
+    assert!(!exec_once(&mut vars_a, &mut prep_a, &is_v1, &pm_v1, 1).unwrap());
+    assert!(exec_once(&mut vars_a, &mut prep_a, &is_v1, &pm_v1, 2).unwrap());
+
+    // Schema v2: CREATE OR REPLACE DEFINER=definer_u2 VIEW v_redef AS SELECT ... FROM t2,
+    // and DROP USER definer_u1 (definer_u1 no longer exists / has no privilege on t1).
+    let is_v2 = make_schema(
+        2,
+        "definer_u2",
+        "SELECT `test`.`t2`.`a` AS `a`, `test`.`t2`.`c` AS `c` FROM `test`.`t2`",
+    );
+    let pm_v2_ok = make_privs(false, true);
+
+    // 1. Redefine-then-hit: first EXECUTE rebuilds at v2 with definer_u2/t2 (cache miss),
+    // second EXECUTE hits the v2 cached plan and succeeds (no stale definer_u1 1356).
+    assert!(!exec_once(&mut vars_a, &mut prep_a, &is_v2, &pm_v2_ok, 3).unwrap());
+    assert_eq!(prep_a.definer_visit_infos.len(), 1);
+    assert_eq!(
+        prep_a.definer_visit_infos[0]
+            .definer
+            .as_ref()
+            .unwrap()
+            .username,
+        "definer_u2"
+    );
+    assert_eq!(prep_a.definer_visit_infos[0].visit_infos[0].table, "t2");
+    assert!(exec_once(&mut vars_a, &mut prep_a, &is_v2, &pm_v2_ok, 4).unwrap());
+
+    // 2. Redefine-then-revoke-then-hit: revoke SELECT on t2 from definer_u2; cached EXECUTE fails
+    // with 1356 ErrViewInvalid.
+    let pm_v2_revoked = make_privs(false, false);
+    let err = exec_once(&mut vars_a, &mut prep_a, &is_v2, &pm_v2_revoked, 5).unwrap_err();
+    assert_eq!(err.code(), 1356, "{err}");
+
+    // 3. Cross-session hit after redefine: prep_b was prepared at v1 (still holds old schema v1
+    // metadata), hits Session A's cached v2 entry directly in InstancePlanCache, and must enforce
+    // definer_u2/t2 (succeed when granted, fail 1356 when revoked).
+    let mut vars_b = new_vars(Some(UserIdentity {
+        username: "u_caller".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    }));
+    vars_b.enable_prepared_plan_cache = true;
+    let err = exec_once(&mut vars_b, &mut prep_b, &is_v2, &pm_v2_revoked, 6).unwrap_err();
+    assert_eq!(err.code(), 1356, "{err}");
+    assert!(exec_once(&mut vars_b, &mut prep_b, &is_v2, &pm_v2_ok, 7).unwrap());
+    assert_eq!(prep_b.definer_visit_infos.len(), 1);
+    assert_eq!(
+        prep_b.definer_visit_infos[0]
+            .definer
+            .as_ref()
+            .unwrap()
+            .username,
+        "definer_u2"
+    );
+}
+
+#[test]
+fn direct_build_data_source_from_view_skip_select_priv_for_show_columns() {
+    let tables = build_is();
+    let is_dyn: Arc<dyn InfoSchemaLookup> = Arc::clone(&tables) as Arc<dyn InfoSchemaLookup>;
+    let view_ok = is_dyn
+        .table_by_name(&CIStr::new("test"), &CIStr::new("v_def"))
+        .unwrap();
+    let view_bad = is_dyn
+        .table_by_name(&CIStr::new("test"), &CIStr::new("v_def_bad"))
+        .unwrap();
+
+    // Caller has ONLY ShowViewPriv on v_def and v_def_bad (NO SelectPriv).
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "definer_ok", PrivilegeType(0)));
+    mp.add_table_priv(TablesPrivRecord::new(
+        "definer_ok",
+        "%",
+        "test",
+        "t1",
+        SelectPriv,
+    ));
+    mp.add_user(UserRecord::new("%", "definer_no_priv", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "u_show_only", PrivilegeType(0)));
+    for v in ["v_def", "v_def_bad"] {
+        mp.add_table_priv(TablesPrivRecord::new(
+            "u_show_only",
+            "%",
+            "test",
+            v,
+            ShowViewPriv,
+        ));
+    }
+    let pm: PrivilegeManagerRef = Arc::new(UserPrivileges::new(
+        "u_show_only",
+        "%",
+        Arc::new(Handle::new(mp)),
+    ));
+
+    let run = |view_info: Arc<TableInfo>, skip_select_priv: bool| -> Result<Vec<String>, Error> {
+        let mut vars = new_vars(Some(UserIdentity {
+            username: "u_show_only".to_owned(),
+            hostname: "%".to_owned(),
+            ..Default::default()
+        }));
+        let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
+        ctx.client = Some(Arc::new(MockClient));
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        ctx.privilege_manager = Some(Arc::clone(&pm));
+        let mut builder = new_plan_builder(&[&PlanBuilderOptNoExecution]);
+        let _ = builder.init(ctx.vars, Some(InfoSchemaHandle(Arc::clone(&is_dyn))), None);
+        builder.skip_view_select_priv_check = skip_select_priv;
+        let plan_id = builder.build_data_source_from_view(
+            &mut ctx,
+            CIStr::new("test"),
+            view_info,
+            HashMap::new(),
+            HashMap::new(),
+        )?;
+        Ok(ctx
+            .arena
+            .get(plan_id)
+            .output_names(&ctx.arena)
+            .iter()
+            .map(|n| n.col_name.o.clone())
+            .collect())
+    };
+
+    // Without opt-out: denied with 1142 before expanding the view.
+    let err = run(Arc::clone(&view_ok), false).unwrap_err();
+    assert_eq!(err.code(), 1142, "{err}");
+
+    // With opt-out (SHOW COLUMNS caller already checked ShowViewPriv): succeeds on v_def,
+    // and still rejects v_def_bad with 1356 when the definer lacks inner-table privileges.
+    assert_eq!(run(view_ok, true).unwrap(), vec!["x", "y"]);
+    let err = run(view_bad, true).unwrap_err();
+    assert_eq!(err.code(), 1356, "{err}");
+}
+
+#[test]
+fn view_over_cluster_table_preserves_1227_specific_access_denied() {
+    // Caller has SELECT on v_cluster, NO ProcessPriv. Selecting from a view over
+    // information_schema.cluster_info must preserve 1227 ErrSpecificAccessDenied instead of
+    // wrapping it into 1356 ErrViewInvalid.
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "root", SelectPriv | ShowViewPriv));
+    mp.add_user(UserRecord::new("%", "u_cluster_view", PrivilegeType(0)));
+    mp.add_table_priv(TablesPrivRecord::new(
+        "u_cluster_view",
+        "%",
+        "test",
+        "v_cluster",
+        SelectPriv,
+    ));
+    let h = Arc::new(Handle::new(mp));
+
+    let err = plan_sql(
+        Some("u_cluster_view"),
+        "SELECT addr FROM v_cluster",
+        false,
+        Some(h),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 1227, "{err}");
 }

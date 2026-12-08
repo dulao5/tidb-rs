@@ -296,10 +296,35 @@ pub fn load_stmt_tables(
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
     let parse_opts = sctx.vars.parse_options(false);
+    let pm = sctx.privilege_manager.clone();
+    let active_roles = sctx.vars.active_roles.clone();
+    let is_show = match stmt {
+        ast::Stmt::Show(_) => true,
+        ast::Stmt::Explain(e) => matches!(e.stmt, ast::Stmt::Show(_)),
+        _ => false,
+    };
     async move {
-        load_tables(is, &names, &default_db, &parse_opts).await?;
+        load_tables(
+            is,
+            &names,
+            &default_db,
+            &parse_opts,
+            pm.as_deref(),
+            &active_roles,
+            is_show,
+        )
+        .await?;
         if let Some(live) = live_domain_is {
-            load_tables(live, &names, &default_db, &parse_opts).await?;
+            load_tables(
+                live,
+                &names,
+                &default_db,
+                &parse_opts,
+                pm.as_deref(),
+                &active_roles,
+                is_show,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -311,13 +336,19 @@ async fn load_tables(
     names: &[(String, String)],
     default_db: &str,
     parse_opts: &tidb_parser::ParseOptions,
+    pm: Option<&dyn tidb_privilege::PrivilegeManager>,
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+    is_show: bool,
 ) -> Result<(), Error> {
-    let mut queue: std::collections::VecDeque<(String, String)> = names.iter().cloned().collect();
+    let mut queue: std::collections::VecDeque<(String, String, bool)> = names
+        .iter()
+        .map(|(s, t)| (s.clone(), t.clone(), true))
+        .collect();
     let mut seen: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::with_capacity(names.len());
-    while let Some((schema, table)) = queue.pop_front() {
+    while let Some((schema, table, is_top_level)) = queue.pop_front() {
         let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
-        if !seen.insert(key) {
+        if !seen.insert(key.clone()) {
             continue;
         }
         match is
@@ -329,20 +360,43 @@ async fn load_tables(
             .await
         {
             Ok(tbl) => {
-                if let Some(view) = tbl.meta().view.as_deref()
-                    && let Ok(out) = tidb_parser::parse(&view.select_stmt, parse_opts)
-                    && let [view_stmt] = out.stmts.as_slice()
-                {
-                    for (inner_schema, inner_table) in
-                        tidb_planner::core::plan_cache_utils::statement_table_names(view_stmt)
+                if let Some(view) = tbl.meta().view.as_deref() {
+                    // R29/R30: do not preload inner tables of a top-level view if the caller lacks
+                    // privilege on the view itself, preventing inner-table metadata errors from
+                    // preempting 1142.
+                    if is_top_level && let Some(pm) = pm {
+                        let allowed = pm.request_verification(
+                            active_roles,
+                            &key.0,
+                            &key.1,
+                            "*",
+                            tidb_base::mysql::SelectPriv,
+                        ) || (is_show
+                            && pm.request_verification(
+                                active_roles,
+                                &key.0,
+                                &key.1,
+                                "",
+                                tidb_base::mysql::ShowViewPriv,
+                            ));
+                        if !allowed {
+                            continue;
+                        }
+                    }
+                    if let Ok(out) = tidb_parser::parse(&view.select_stmt, parse_opts)
+                        && let [view_stmt] = out.stmts.as_slice()
                     {
-                        let inner_schema = if inner_schema.is_empty() {
-                            default_db.to_owned()
-                        } else {
-                            inner_schema
-                        };
-                        if !inner_schema.is_empty() {
-                            queue.push_back((inner_schema, inner_table));
+                        for (inner_schema, inner_table) in
+                            tidb_planner::core::plan_cache_utils::statement_table_names(view_stmt)
+                        {
+                            let inner_schema = if inner_schema.is_empty() {
+                                default_db.to_owned()
+                            } else {
+                                inner_schema
+                            };
+                            if !inner_schema.is_empty() {
+                                queue.push_back((inner_schema, inner_table, false));
+                            }
                         }
                     }
                 }

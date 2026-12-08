@@ -203,6 +203,9 @@ pub fn plan_cache_preprocess(
         }
         stmt.resolve_ctx = node_w.get_resolve_context();
         stmt.schema_version = is.schema_meta_version();
+        // Clear stale definer view visit_infos captured under the old schema version;
+        // rebuilt plans refresh both `stmt` and `PlanCacheValue`.
+        stmt.definer_visit_infos.clear();
     }
 
     // step 5: handle expiration: no cached plan to delete (A3).
@@ -220,6 +223,23 @@ fn schema_change_caused_error(err: &Error) -> Error {
         )],
     )
 }
+
+/// Built `(visit_infos, definer_visit_infos)` returned alongside a newly generated plan so
+/// `PlanCacheStmt` and `PlanCacheValue` stay current after schema changes (`CREATE OR REPLACE VIEW`).
+// glue: schema-change-safe privilege snapshot callback output
+pub type BuiltPrivInfos = (
+    Vec<crate::core::planbuilder::VisitInfo>,
+    Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
+);
+
+/// Variant of [`OptimizeAstNodeFn`] that also returns the freshly built [`BuiltPrivInfos`].
+// glue: internal callback for optimize_exec_stmt -> plan_cache
+pub type OptimizeAstNodeWithPrivsFn<'f> =
+    &'f mut dyn FnMut(
+        &mut SessionVars,
+        &mut NodeW<'_>,
+        &dyn InfoSchemaLookup,
+    ) -> Result<(PhysicalPlanRef, NameSlice, Option<BuiltPrivInfos>), Error>;
 
 /// GetPlanFromPlanCache is the entry point of Plan Cache.
 /// It tries to get a valid cached plan from plan cache.
@@ -240,6 +260,33 @@ pub fn get_plan_from_plan_cache(
     stmt: &mut PlanCacheStmt,
     params: &[Datum],
     optimize_ast_node: OptimizeAstNodeFn<'_>,
+) -> Result<(PhysicalPlanRef, NameSlice), Error> {
+    get_plan_from_plan_cache_with_privs(
+        parts,
+        vars,
+        is_non_prepared,
+        is,
+        domain_is,
+        stmt,
+        params,
+        &mut |v, n, is| optimize_ast_node(v, n, is).map(|(p, names)| (p, names, None)),
+    )
+}
+
+/// Like [`get_plan_from_plan_cache`], capturing freshly built `VisitInfo`s and
+/// `DefinerViewVisitInfo`s on cache miss so both `stmt` and the cached `PlanCacheValue`
+/// refresh after schema changes (`CREATE OR REPLACE VIEW`).
+// go-part: GetPlanFromPlanCache
+#[allow(clippy::too_many_arguments)]
+pub fn get_plan_from_plan_cache_with_privs(
+    parts: &SessionPlanCtx,
+    vars: &mut SessionVars,
+    is_non_prepared: bool,
+    is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
+    stmt: &mut PlanCacheStmt,
+    params: &[Datum],
+    optimize_ast_node: OptimizeAstNodeWithPrivsFn<'_>,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
     plan_cache_preprocess(
         vars,
@@ -314,7 +361,7 @@ pub fn get_plan_from_plan_cache(
         return Ok(res);
     }
 
-    generate_new_plan(
+    generate_new_plan_with_privs(
         parts,
         vars,
         is_non_prepared,
@@ -373,10 +420,22 @@ fn adjust_cached_plan(
     cached_val: &PlanCacheValue,
     is_non_prepared: bool,
     bind_sql: &str,
-    stmt: &PlanCacheStmt,
+    stmt: &mut PlanCacheStmt,
 ) -> Result<Option<(PhysicalPlanRef, NameSlice)>, Error> {
     vars.found_in_plan_cache = false;
-    check_prepared_priv(vars, is, parts.privilege_manager.as_deref(), stmt)?;
+    check_prepared_priv_with_cached(
+        vars,
+        is,
+        parts.privilege_manager.as_deref(),
+        stmt,
+        Some(cached_val),
+    )?;
+    if let Some(vis) = &cached_val.visit_infos {
+        stmt.visit_infos = vis.clone();
+    }
+    if let Some(dvis) = &cached_val.definer_visit_infos {
+        stmt.definer_visit_infos = dvis.clone();
+    }
     let plan = {
         let mut ctx = parts.plan_ctx(vars);
         match rebuild_plan4_cached_plan(&mut ctx, &cached_val.plan)? {
@@ -430,6 +489,27 @@ pub fn generate_new_plan(
     param_types: &[FieldType],
     optimize_ast_node: OptimizeAstNodeFn<'_>,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
+    generate_new_plan_with_privs(
+        parts,
+        vars,
+        is_non_prepared,
+        is,
+        stmt,
+        param_types,
+        &mut |v, n, is| optimize_ast_node(v, n, is).map(|(p, names)| (p, names, None)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_new_plan_with_privs(
+    parts: &SessionPlanCtx,
+    vars: &mut SessionVars,
+    is_non_prepared: bool,
+    is: &dyn InfoSchemaLookup,
+    stmt: &mut PlanCacheStmt,
+    param_types: &[FieldType],
+    optimize_ast_node: OptimizeAstNodeWithPrivsFn<'_>,
+) -> Result<(PhysicalPlanRef, NameSlice), Error> {
     if !is_non_prepared {
         tidb_metrics::plan_cache_miss_prepared();
     }
@@ -444,7 +524,11 @@ pub fn generate_new_plan(
     );
     let res = optimize_ast_node(vars, &mut node_w, is);
     vars.stmt_ctx_mut().in_prepared_plan_building = false;
-    let (p, names) = res?;
+    let (p, names, built_privs) = res?;
+    if let Some((ref vis, ref dvis)) = built_privs {
+        stmt.visit_infos = vis.clone();
+        stmt.definer_visit_infos = dvis.clone();
+    }
 
     // check whether this plan is cacheable.
     if vars.stmt_ctx().plan_cache_tracker.use_cache() {
@@ -474,6 +558,9 @@ pub fn generate_new_plan(
             new_plan_cache_value(&p, &names, param_types, &vars.stmt_ctx().stmt_hints)
     {
         cached.set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
+        if let Some((vis, dvis)) = built_privs {
+            cached.set_visit_infos(vis, dvis);
+        }
         cache.put(&stmt.cache_key, Arc::new(cached), param_types, flush_gen);
     }
     vars.found_in_plan_cache = false;
@@ -510,14 +597,34 @@ pub fn check_prepared_priv(
     pm: Option<&dyn tidb_privilege::PrivilegeManager>,
     stmt: &PlanCacheStmt,
 ) -> Result<(), Error> {
+    check_prepared_priv_with_cached(vars, is, pm, stmt, None)
+}
+
+/// Checks prepared privileges using `cached_val`'s refreshed `visit_infos` / `definer_visit_infos`
+/// when available (covering post-DDL `CREATE OR REPLACE VIEW` rebuilds and cross-session
+/// instance plan cache hits), falling back to `stmt`'s fields otherwise.
+// go-part: checkPreparedPriv
+fn check_prepared_priv_with_cached(
+    vars: &SessionVars,
+    is: &dyn InfoSchemaLookup,
+    pm: Option<&dyn tidb_privilege::PrivilegeManager>,
+    stmt: &PlanCacheStmt,
+    cached_val: Option<&PlanCacheValue>,
+) -> Result<(), Error> {
     if let Some(pm) = pm {
+        let raw_visit_infos = cached_val
+            .and_then(|c| c.visit_infos.as_deref())
+            .unwrap_or(&stmt.visit_infos);
         let visit_info = crate::core::optimizer::visit_info4_priv_check(
             is,
             Some(&stmt.prepared_ast.stmt),
-            &stmt.visit_infos,
+            raw_visit_infos,
         );
         crate::core::optimizer::check_privilege(&vars.active_roles, pm, &visit_info)?;
-        for dv in &stmt.definer_visit_infos {
+        let definer_visit_infos = cached_val
+            .and_then(|c| c.definer_visit_infos.as_deref())
+            .unwrap_or(&stmt.definer_visit_infos);
+        for dv in definer_visit_infos {
             for v in &dv.visit_infos {
                 if !pm.request_verification_with_user(
                     &v.db,
