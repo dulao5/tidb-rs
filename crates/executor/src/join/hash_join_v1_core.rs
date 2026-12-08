@@ -44,7 +44,7 @@ use tidb_types::context::Context as TypeContext;
 
 use super::hash_join_base::{HashStatistic, HashStatisticValues};
 use super::hash_table_v1::{HashContext, HashRowContainer};
-use super::joiner::{Joiner, JoinerCtx, OuterRowStatusFlag};
+use super::joiner::{Joiner, JoinerCtx, NAAJType, OuterRowStatusFlag};
 use crate::internal::exec::executor::Executor;
 
 /// HashJoinCtxV1 is the context used in hash join
@@ -213,6 +213,11 @@ pub struct ProbeWorkerV1 {
     build_side_rows: Vec<Row<'static>>,
     build_side_row_ptrs: Vec<RowPtr>,
     outer_match_status: Vec<OuterRowStatusFlag>,
+    /// Reusable scratch buffers for NAAJ null-bucket and all-matched-rows filtering.
+    need_check_build_col_pos: Vec<usize>,
+    need_check_probe_col_pos: Vec<usize>,
+    need_check_build_types: Vec<FieldType>,
+    need_check_probe_types: Vec<FieldType>,
 
     /// The published build side and this worker's shallow copy of its row container.
     build_side: Option<BuildSideSlot>,
@@ -271,6 +276,10 @@ impl ProbeWorkerV1 {
             build_side_rows: Vec::new(),
             build_side_row_ptrs: Vec::new(),
             outer_match_status: Vec::new(),
+            need_check_build_col_pos: Vec::new(),
+            need_check_probe_col_pos: Vec::new(),
+            need_check_build_types: Vec::new(),
+            need_check_probe_types: Vec::new(),
             build_side: None,
             row_container_for_probe: None,
             h_ctx: HashContext::default(),
@@ -346,9 +355,8 @@ impl ProbeWorkerV1 {
     /// The join of one probe chunk when the hash table is built on the inner side.
     ///
     /// Resumable (module doc): returns `Full` where Go sends the result, `Done` when the
-    /// chunk is joined. The null-aware branch (`isNAAJ`) is VS-Subquery: no null-aware
-    /// joiner is built (`NewJoiner`), so it is an internal error here.
-    // go: ProbeWorkerV1.join2Chunk L2 (resumable: returns Full where Go calls sendingResultAndCheckSignal, module doc; the NAAJ branch is blocked-by:D12.6 (VS-Subquery); failpoint killedInJoin2Chunk not ported)
+    /// chunk is joined.
+    // go: ProbeWorkerV1.join2Chunk L2 (resumable: returns Full where Go calls sendingResultAndCheckSignal, module doc; failpoint killedInJoin2Chunk not ported)
     pub fn join2_chunk(
         &mut self,
         ctx: &HashJoinCtxV1,
@@ -389,13 +397,31 @@ impl ProbeWorkerV1 {
                     ignore_null,
                 )?;
             }
-            // 2: write the how data of NA join key to hashVals. (NA EQ key should collect all how including null value, store null value in a special position)
-            if !h_ctx.na_key_col_idx.is_empty() {
-                // glue: blocked-by:D12.6 (the null-aware anti join probe, isNAAJ, is VS-Subquery; NewJoiner builds no null-aware joiner, so it is not reached)
-                return Err(tidb_base::blocked::blocked(
-                    "D12.6",
-                    "null-aware anti join probe (VS-Subquery)",
-                ));
+            // 2: write the row data of NA join key to hashVals. (NA EQ key should collect all rows including null value, store null value in a special position)
+            for key_idx in 0..h_ctx.na_key_col_idx.len() {
+                let i = h_ctx.na_key_col_idx[key_idx];
+                // NAAJ won't ignore any null values, but collect them up to probe.
+                codec::hash_chunk_selected(
+                    type_ctx,
+                    &mut h_ctx.hash_vals,
+                    probe_side_chk,
+                    &h_ctx.all_types[key_idx],
+                    i,
+                    &mut h_ctx.buf,
+                    &mut h_ctx.has_null,
+                    Some(&self.selected),
+                    false,
+                )?;
+                // after fetch one NA column, collect the null value to null bitmap for every row. (use hasNull flag to accelerate)
+                // eg: if a NA Join cols is (a, b, c), for every probe row here we maintained a 3-bit map to mark which column is null for them.
+                for (row_idx, has_null) in h_ctx.has_null.iter_mut().enumerate().take(num_rows) {
+                    if *has_null {
+                        h_ctx.na_col_null_bit_map[row_idx].unsafe_set(key_idx as isize);
+                        // clean and try fetch next NA join col.
+                        *has_null = false;
+                        h_ctx.na_has_null[row_idx] = true;
+                    }
+                }
             }
 
             killer.handle_signal()?;
@@ -406,27 +432,57 @@ impl ProbeWorkerV1 {
             };
         }
 
+        let is_naaj = !self.h_ctx.na_key_col_idx.is_empty();
         while self.cursor.row < self.selected.len() {
             let i = self.cursor.row;
-            if matches!(self.cursor.phase, ProbePhase::Start) {
-                // since this is the case of using inner to build, so for an outer row unselected, we should fill the result when it's outer join.
-                if !self.selected[i] || self.h_ctx.has_null[i] {
-                    // process unmatched probe side rows
-                    self.joiner
-                        .on_miss_match(false, probe_side_chk.get_row(i), chk);
+            if is_naaj {
+                if matches!(self.cursor.phase, ProbePhase::Start) {
+                    if !self.selected[i] {
+                        // since this is the case of using inner to build, so for an outer row unselected, we should fill the result when it's outer join.
+                        self.joiner
+                            .on_miss_match(false, probe_side_chk.get_row(i), chk);
+                    } else if self.h_ctx.na_has_null[i] {
+                        // probe join connecting column has null value in it: probe null bucket and all hash buckets.
+                        let probe_row = probe_side_chk.get_row(i);
+                        let probe_null_bits = self.h_ctx.na_col_null_bit_map[i].clone_bitmap();
+                        self.join_naaj_match_probe_side_row2_chunk(
+                            ctx,
+                            0,
+                            Some(&probe_null_bits),
+                            probe_row,
+                            chk,
+                        )?;
+                    } else {
+                        // probe join connecting column has no null values: probe same-key bucket and null bucket in join-type priority order.
+                        let probe_key = self.h_ctx.hash_vals[i].sum64();
+                        let probe_row = probe_side_chk.get_row(i);
+                        self.join_naaj_match_probe_side_row2_chunk(
+                            ctx, probe_key, None, probe_row, chk,
+                        )?;
+                    }
                     self.cursor.phase = ProbePhase::AfterRow;
                 }
-            }
-            if !matches!(self.cursor.phase, ProbePhase::AfterRow) {
-                // process matched probe side rows
-                let probe_key = self.h_ctx.hash_vals[i].sum64();
-                let probe_row = probe_side_chk.get_row(i);
-                if self.join_matched_probe_side_row2_chunk(probe_key, probe_row, chk)?
-                    == ProbeStep::Full
-                {
-                    return Ok(ProbeStep::Full);
+            } else {
+                if matches!(self.cursor.phase, ProbePhase::Start) {
+                    // since this is the case of using inner to build, so for an outer row unselected, we should fill the result when it's outer join.
+                    if !self.selected[i] || self.h_ctx.has_null[i] {
+                        // process unmatched probe side rows
+                        self.joiner
+                            .on_miss_match(false, probe_side_chk.get_row(i), chk);
+                        self.cursor.phase = ProbePhase::AfterRow;
+                    }
                 }
-                self.cursor.phase = ProbePhase::AfterRow;
+                if !matches!(self.cursor.phase, ProbePhase::AfterRow) {
+                    // process matched probe side rows
+                    let probe_key = self.h_ctx.hash_vals[i].sum64();
+                    let probe_row = probe_side_chk.get_row(i);
+                    if self.join_matched_probe_side_row2_chunk(probe_key, probe_row, chk)?
+                        == ProbeStep::Full
+                    {
+                        return Ok(ProbeStep::Full);
+                    }
+                    self.cursor.phase = ProbePhase::AfterRow;
+                }
             }
             self.cursor.row += 1;
             self.cursor.phase = ProbePhase::Start;
@@ -436,6 +492,337 @@ impl ProbeWorkerV1 {
         }
         self.cursor = ProbeCursor::default();
         Ok(ProbeStep::Done)
+    }
+
+    /// Matching priority dispatch for NA-AntiSemiJoin and NA-AntiLeftOuterSemiJoin.
+    // go: ProbeWorkerV1.joinNAAJMatchProbeSideRow2Chunk L2 (emits at most 1 row per probe row; caller handles chunk-full sending)
+    fn join_naaj_match_probe_side_row2_chunk(
+        &mut self,
+        ctx: &HashJoinCtxV1,
+        probe_key: u64,
+        probe_key_null_bits: Option<&ConcurrentBitmap>,
+        probe_side_row: Row<'_>,
+        chk: &mut Chunk,
+    ) -> Result<(), Error> {
+        let na_anti_semi_join = ctx.join_type == JoinType::AntiSemiJoin && ctx.is_null_aware;
+        let na_anti_left_outer_semi_join =
+            ctx.join_type == JoinType::AntiLeftOuterSemiJoin && ctx.is_null_aware;
+        if na_anti_semi_join {
+            return self.join_naasj_match_probe_side_row2_chunk(
+                probe_key,
+                probe_key_null_bits,
+                probe_side_row,
+                chk,
+            );
+        }
+        if na_anti_left_outer_semi_join {
+            return self.join_naalosj_match_probe_side_row2_chunk(
+                probe_key,
+                probe_key_null_bits,
+                probe_side_row,
+                chk,
+            );
+        }
+        Err(Error::plain(
+            "internal error: invalid join type for null-aware anti join",
+        ))
+    }
+
+    /// Matching logic for NA-AntiSemiJoin (`x NOT IN (SELECT ...)` in `WHERE`).
+    // go: ProbeWorkerV1.joinNAASJMatchProbeSideRow2Chunk L2 (NullAwareAntiSemiJoiner never emits on match and emits at most 1 row via OnMissMatch, so chk cannot fill mid-row)
+    fn join_naasj_match_probe_side_row2_chunk(
+        &mut self,
+        probe_key: u64,
+        probe_key_null_bits: Option<&ConcurrentBitmap>,
+        probe_side_row: Row<'_>,
+        chk: &mut Chunk,
+    ) -> Result<(), Error> {
+        let ProbeWorkerV1 {
+            joiner,
+            build_side_rows,
+            need_check_build_col_pos,
+            need_check_probe_col_pos,
+            need_check_build_types,
+            need_check_probe_types,
+            row_container_for_probe,
+            h_ctx,
+            ..
+        } = self;
+        let rc = row_container_for_probe
+            .as_ref()
+            .expect("join2Chunk took the row container");
+
+        if probe_key_null_bits.is_none() {
+            // step 1: match null bucket first (any valid rhs null rejects lhs row immediately).
+            let rows = rc.get_null_bucket_rows(
+                h_ctx,
+                probe_side_row,
+                None,
+                recycle_rows(std::mem::take(build_side_rows)),
+                need_check_build_col_pos,
+                need_check_probe_col_pos,
+                need_check_build_types,
+                need_check_probe_types,
+            )?;
+            if !rows.is_empty() {
+                let mut iter = new_iterator4_slice(rows);
+                iter.begin();
+                while iter.current() != iter.end() {
+                    let (matched, _) =
+                        joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                    if matched {
+                        *build_side_rows = recycle_rows(iter.take_rows());
+                        return Ok(());
+                    }
+                }
+                *build_side_rows = recycle_rows(iter.take_rows());
+            } else {
+                *build_side_rows = recycle_rows(rows);
+            }
+
+            // step 2: match same-key bucket.
+            let rows = rc.get_matched_rows(
+                probe_key,
+                probe_side_row,
+                h_ctx,
+                recycle_rows(std::mem::take(build_side_rows)),
+            )?;
+            if rows.is_empty() {
+                *build_side_rows = recycle_rows(rows);
+                joiner.on_miss_match(false, probe_side_row, chk);
+                return Ok(());
+            }
+            let mut iter = new_iterator4_slice(rows);
+            iter.begin();
+            while iter.current() != iter.end() {
+                let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                if matched {
+                    *build_side_rows = recycle_rows(iter.take_rows());
+                    return Ok(());
+                }
+            }
+            *build_side_rows = recycle_rows(iter.take_rows());
+
+            // step 3: no valid match in either null bucket or same-key bucket -> accept lhs row.
+            joiner.on_miss_match(false, probe_side_row, chk);
+            return Ok(());
+        }
+
+        // Left side has null: accept lhs row iff the right side has no valid matching rows at all.
+        // step 1: match null bucket first.
+        let rows = rc.get_null_bucket_rows(
+            h_ctx,
+            probe_side_row,
+            probe_key_null_bits,
+            recycle_rows(std::mem::take(build_side_rows)),
+            need_check_build_col_pos,
+            need_check_probe_col_pos,
+            need_check_build_types,
+            need_check_probe_types,
+        )?;
+        if !rows.is_empty() {
+            let mut iter = new_iterator4_slice(rows);
+            iter.begin();
+            while iter.current() != iter.end() {
+                let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+                if matched {
+                    *build_side_rows = recycle_rows(iter.take_rows());
+                    return Ok(());
+                }
+            }
+            *build_side_rows = recycle_rows(iter.take_rows());
+        } else {
+            *build_side_rows = recycle_rows(rows);
+        }
+
+        // step 2: match all hash table bucket rows (filtered by non-null probe positions).
+        let rows = rc.get_all_matched_rows(
+            h_ctx,
+            probe_side_row,
+            probe_key_null_bits,
+            recycle_rows(std::mem::take(build_side_rows)),
+            need_check_build_col_pos,
+            need_check_probe_col_pos,
+            need_check_build_types,
+            need_check_probe_types,
+        )?;
+        if rows.is_empty() {
+            *build_side_rows = recycle_rows(rows);
+            joiner.on_miss_match(false, probe_side_row, chk);
+            return Ok(());
+        }
+        let mut iter = new_iterator4_slice(rows);
+        iter.begin();
+        while iter.current() != iter.end() {
+            let (matched, _) = joiner.try_to_match_inners(probe_side_row, &mut iter, chk)?;
+            if matched {
+                *build_side_rows = recycle_rows(iter.take_rows());
+                return Ok(());
+            }
+        }
+        *build_side_rows = recycle_rows(iter.take_rows());
+
+        // step 3: no valid inner row passed other conditions -> empty set -> accept lhs row.
+        joiner.on_miss_match(false, probe_side_row, chk);
+        Ok(())
+    }
+
+    /// Matching logic for NA-AntiLeftOuterSemiJoin (`x NOT IN (SELECT ...)` as scalar expression).
+    // go: ProbeWorkerV1.joinNAALOSJMatchProbeSideRow2Chunk L2 (NullAwareAntiLeftOuterSemiJoiner emits at most 1 row per probe row, so chk cannot fill mid-row)
+    fn join_naalosj_match_probe_side_row2_chunk(
+        &mut self,
+        probe_key: u64,
+        probe_key_null_bits: Option<&ConcurrentBitmap>,
+        probe_side_row: Row<'_>,
+        chk: &mut Chunk,
+    ) -> Result<(), Error> {
+        let ProbeWorkerV1 {
+            joiner,
+            build_side_rows,
+            need_check_build_col_pos,
+            need_check_probe_col_pos,
+            need_check_build_types,
+            need_check_probe_types,
+            row_container_for_probe,
+            h_ctx,
+            ..
+        } = self;
+        let rc = row_container_for_probe
+            .as_ref()
+            .expect("join2Chunk took the row container");
+
+        if probe_key_null_bits.is_none() {
+            // step 1: match same-key bucket FIRST so `<lhs, 0>` takes priority over `<lhs, NULL>`.
+            let rows = rc.get_matched_rows(
+                probe_key,
+                probe_side_row,
+                h_ctx,
+                recycle_rows(std::mem::take(build_side_rows)),
+            )?;
+            if !rows.is_empty() {
+                let mut iter = new_iterator4_slice(rows);
+                iter.begin();
+                while iter.current() != iter.end() {
+                    let (matched, _) = joiner.try_to_match_inners_na(
+                        probe_side_row,
+                        &mut iter,
+                        chk,
+                        NAAJType::LeftNotNullRightNotNull,
+                    )?;
+                    if matched {
+                        *build_side_rows = recycle_rows(iter.take_rows());
+                        return Ok(());
+                    }
+                }
+                *build_side_rows = recycle_rows(iter.take_rows());
+            } else {
+                *build_side_rows = recycle_rows(rows);
+            }
+
+            // step 2: match null bucket -> valid row emits `<lhs, NULL>`.
+            let rows = rc.get_null_bucket_rows(
+                h_ctx,
+                probe_side_row,
+                None,
+                recycle_rows(std::mem::take(build_side_rows)),
+                need_check_build_col_pos,
+                need_check_probe_col_pos,
+                need_check_build_types,
+                need_check_probe_types,
+            )?;
+            if rows.is_empty() {
+                *build_side_rows = recycle_rows(rows);
+                joiner.on_miss_match(false, probe_side_row, chk);
+                return Ok(());
+            }
+            let mut iter = new_iterator4_slice(rows);
+            iter.begin();
+            while iter.current() != iter.end() {
+                let (matched, _) = joiner.try_to_match_inners_na(
+                    probe_side_row,
+                    &mut iter,
+                    chk,
+                    NAAJType::LeftNotNullRightHasNull,
+                )?;
+                if matched {
+                    *build_side_rows = recycle_rows(iter.take_rows());
+                    return Ok(());
+                }
+            }
+            *build_side_rows = recycle_rows(iter.take_rows());
+
+            // step 3: no valid match in either bucket -> emit `<lhs, 1>`.
+            joiner.on_miss_match(false, probe_side_row, chk);
+            return Ok(());
+        }
+
+        // Left side has null: emit `<lhs, NULL>` if any valid inner row matches, else `<lhs, 1>`.
+        // step 1: match null bucket first.
+        let rows = rc.get_null_bucket_rows(
+            h_ctx,
+            probe_side_row,
+            probe_key_null_bits,
+            recycle_rows(std::mem::take(build_side_rows)),
+            need_check_build_col_pos,
+            need_check_probe_col_pos,
+            need_check_build_types,
+            need_check_probe_types,
+        )?;
+        if !rows.is_empty() {
+            let mut iter = new_iterator4_slice(rows);
+            iter.begin();
+            while iter.current() != iter.end() {
+                let (matched, _) = joiner.try_to_match_inners_na(
+                    probe_side_row,
+                    &mut iter,
+                    chk,
+                    NAAJType::LeftHasNullRightHasNull,
+                )?;
+                if matched {
+                    *build_side_rows = recycle_rows(iter.take_rows());
+                    return Ok(());
+                }
+            }
+            *build_side_rows = recycle_rows(iter.take_rows());
+        } else {
+            *build_side_rows = recycle_rows(rows);
+        }
+
+        // step 2: match all hash table bucket rows (filtered by non-null probe positions).
+        let rows = rc.get_all_matched_rows(
+            h_ctx,
+            probe_side_row,
+            probe_key_null_bits,
+            recycle_rows(std::mem::take(build_side_rows)),
+            need_check_build_col_pos,
+            need_check_probe_col_pos,
+            need_check_build_types,
+            need_check_probe_types,
+        )?;
+        if rows.is_empty() {
+            *build_side_rows = recycle_rows(rows);
+            joiner.on_miss_match(false, probe_side_row, chk);
+            return Ok(());
+        }
+        let mut iter = new_iterator4_slice(rows);
+        iter.begin();
+        while iter.current() != iter.end() {
+            let (matched, _) = joiner.try_to_match_inners_na(
+                probe_side_row,
+                &mut iter,
+                chk,
+                NAAJType::LeftHasNullRightNotNull,
+            )?;
+            if matched {
+                *build_side_rows = recycle_rows(iter.take_rows());
+                return Ok(());
+            }
+        }
+        *build_side_rows = recycle_rows(iter.take_rows());
+
+        // step 3: no valid inner row passed other conditions -> empty set -> emit `<lhs, 1>`.
+        joiner.on_miss_match(false, probe_side_row, chk);
+        Ok(())
     }
 
     /// The join of one probe row with its matched build rows (inner side builds).

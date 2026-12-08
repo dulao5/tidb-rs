@@ -101,8 +101,7 @@ impl HashContext {
     }
 }
 
-/// hashNANullBucket stores the null-key rows of a null-aware anti join (VS-Subquery: no
-/// null-aware joiner is built, the bucket stays empty).
+/// hashNANullBucket stores the null-key rows of a null-aware anti join.
 #[derive(Debug, Default)]
 pub struct HashNaNullBucket {
     pub entries: Vec<NaEntry>,
@@ -121,7 +120,7 @@ pub struct HashRowContainer {
     hash_table: Arc<dyn BaseHashTable>,
     /// hashNANullBucket stores the rows with any null value in NAAJ join key columns.
     /// After build process, NANUllBucket is read only here for multi probe worker.
-    pub hash_na_null_bucket: Option<HashNaNullBucket>,
+    pub hash_na_null_bucket: Option<Arc<HashNaNullBucket>>,
 
     row_container: RowContainer,
     mem_tracker: Arc<Tracker>,
@@ -149,7 +148,7 @@ pub fn new_hash_row_container(
     let mem_tracker = new_tracker(LabelForRowContainer, -1);
     let alloc = TrackedAlloc::new(Arc::clone(&mem_tracker));
     let hash_na_null_bucket = if !h_ctx.na_key_col_idx.is_empty() {
-        Some(HashNaNullBucket::default())
+        Some(Arc::new(HashNaNullBucket::default()))
     } else {
         None
     };
@@ -193,7 +192,7 @@ impl HashRowContainer {
             h_ctx: self.h_ctx.clone_keys(),
             stat: Arc::clone(&self.stat),
             hash_table: Arc::clone(&self.hash_table),
-            hash_na_null_bucket: None,
+            hash_na_null_bucket: self.hash_na_null_bucket.as_ref().map(Arc::clone),
             row_container: self.row_container.shallow_copy_with_new_mutex(),
             mem_tracker: Arc::clone(&self.mem_tracker),
             alloc: self.alloc.clone(),
@@ -259,7 +258,7 @@ impl HashRowContainer {
     }
 
     /// GetAllMatchedRows gets all the rows of the hash table that may match the probe row
-    /// (the null-aware anti join's probe of a row with null keys, VS-Subquery).
+    /// (the null-aware anti join's probe of a row with null keys).
     #[allow(clippy::too_many_arguments)]
     // go: hashRowContainer.GetAllMatchedRows L1
     pub fn get_all_matched_rows<'a>(
@@ -268,10 +267,10 @@ impl HashRowContainer {
         probe_side_row: Row<'_>,
         probe_key_null_bits: Option<&ConcurrentBitmap>,
         mut matched: Vec<Row<'a>>,
-        mut need_check_build_col_pos: Vec<usize>,
-        mut need_check_probe_col_pos: Vec<usize>,
-        mut need_check_build_types: Vec<FieldType>,
-        mut need_check_probe_types: Vec<FieldType>,
+        need_check_build_col_pos: &mut Vec<usize>,
+        need_check_probe_col_pos: &mut Vec<usize>,
+        need_check_build_types: &mut Vec<FieldType>,
+        need_check_probe_types: &mut Vec<FieldType>,
     ) -> Result<Vec<Row<'a>>, Error> {
         let mut inner_ptrs: Vec<RowPtr> = Vec::new();
         self.hash_table.iter(&mut |_, e| {
@@ -322,17 +321,107 @@ impl HashRowContainer {
                 let ok = codec::equal_chunk_row(
                     &self.type_ctx,
                     may_matched_row,
-                    &need_check_build_types,
-                    &need_check_build_col_pos,
+                    need_check_build_types,
+                    need_check_build_col_pos,
                     probe_side_row,
-                    &need_check_probe_types,
-                    &need_check_probe_col_pos,
+                    need_check_probe_types,
+                    need_check_probe_col_pos,
                 )?;
                 if !ok {
                     continue;
                 }
                 // once ok. just append the (maybe) valid build row for latter other conditions check if any.
             }
+            matched.push(may_matched_row);
+        }
+        Ok(matched)
+    }
+
+    /// GetNullBucketRows gets rows from `hash_na_null_bucket` whose non-null NA join key
+    /// positions match `probe_side_row`.
+    #[allow(clippy::too_many_arguments)]
+    // go: hashRowContainer.GetNullBucketRows L1
+    pub fn get_null_bucket_rows<'a>(
+        &'a self,
+        probe_h_ctx: &HashContext,
+        probe_side_row: Row<'_>,
+        probe_key_null_bits: Option<&ConcurrentBitmap>,
+        mut matched: Vec<Row<'a>>,
+        need_check_build_col_pos: &mut Vec<usize>,
+        need_check_probe_col_pos: &mut Vec<usize>,
+        need_check_build_types: &mut Vec<FieldType>,
+        need_check_probe_types: &mut Vec<FieldType>,
+    ) -> Result<Vec<Row<'a>>, Error> {
+        matched.clear();
+        let Some(bucket) = self.hash_na_null_bucket.as_ref() else {
+            return Ok(matched);
+        };
+        let key_col_len = self.h_ctx.na_key_col_idx.len();
+        for null_entry in &bucket.entries {
+            let (may_matched_row, _) = self
+                .row_container
+                .get_row_and_append_to_chunk_if_in_disk(null_entry.ptr, None)?;
+            // since null bucket is a unified bucket. cases like below:
+            // case1: left side (probe side) has null
+            //    left side key <1,null>, actually we can fetch all bucket <1, ?> and filter 1 at the first join key, once
+            //    got a valid right row after other condition, then we can just return.
+            // case2: left side (probe side) don't have null
+            //    left side key <1, 2>, actually we should fetch <1,null>, <null, 2>, <null, null> from the null bucket because
+            //    case like <3,null> is obviously not matched with the probe key.
+            need_check_probe_col_pos.clear();
+            need_check_build_col_pos.clear();
+            need_check_build_types.clear();
+            need_check_probe_types.clear();
+            if let Some(bits) = probe_key_null_bits {
+                // when probeKeyNullBits is not nil, check only positions that are non-null on both sides.
+                for i in 0..key_col_len {
+                    if bits.unsafe_is_set(i as isize)
+                        || null_entry.null_bit_map.unsafe_is_set(i as isize)
+                    {
+                        continue;
+                    }
+                    need_check_build_col_pos.push(self.h_ctx.na_key_col_idx[i]);
+                    need_check_build_types.push(self.h_ctx.all_types[i].clone());
+                    need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
+                    need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
+                }
+                let ok = codec::equal_chunk_row(
+                    &self.type_ctx,
+                    may_matched_row,
+                    need_check_build_types,
+                    need_check_build_col_pos,
+                    probe_side_row,
+                    need_check_probe_types,
+                    need_check_probe_col_pos,
+                )?;
+                if !ok {
+                    continue;
+                }
+            } else {
+                // when probeKeyNullBits is nil, check every position that is non-null on the build side.
+                for i in 0..key_col_len {
+                    if null_entry.null_bit_map.unsafe_is_set(i as isize) {
+                        continue;
+                    }
+                    need_check_build_col_pos.push(self.h_ctx.na_key_col_idx[i]);
+                    need_check_build_types.push(self.h_ctx.all_types[i].clone());
+                    need_check_probe_col_pos.push(probe_h_ctx.na_key_col_idx[i]);
+                    need_check_probe_types.push(probe_h_ctx.all_types[i].clone());
+                }
+                let ok = codec::equal_chunk_row(
+                    &self.type_ctx,
+                    may_matched_row,
+                    need_check_build_types,
+                    need_check_build_col_pos,
+                    probe_side_row,
+                    need_check_probe_types,
+                    need_check_probe_col_pos,
+                )?;
+                if !ok {
+                    continue;
+                }
+            }
+            // once ok. just append the (maybe) valid build row for later other conditions check if any.
             matched.push(may_matched_row);
         }
         Ok(matched)
@@ -557,13 +646,18 @@ impl HashRowContainer {
                         row_idx: i as u32,
                     };
                     // do not directly ref the null bits map here, because the bit map will be reset and reused in next batch of chunk data.
-                    self.hash_na_null_bucket
-                        .get_or_insert_with(HashNaNullBucket::default)
-                        .entries
-                        .push(NaEntry {
-                            ptr: row_ptr,
-                            null_bit_map: h_ctx.na_col_null_bit_map[i].clone_bitmap(),
-                        });
+                    let bucket = self
+                        .hash_na_null_bucket
+                        .get_or_insert_with(|| Arc::new(HashNaNullBucket::default()));
+                    let bucket = Arc::get_mut(bucket).ok_or_else(|| {
+                        Error::plain(
+                            "internal error: the hash NA null bucket written after ShallowCopy",
+                        )
+                    })?;
+                    bucket.entries.push(NaEntry {
+                        ptr: row_ptr,
+                        null_bit_map: h_ctx.na_col_null_bit_map[i].clone_bitmap(),
+                    });
                 } else {
                     // insert the not-null rows to hash table.
                     let key = h_ctx.hash_vals[i].sum64();

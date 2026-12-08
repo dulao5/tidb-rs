@@ -5797,3 +5797,129 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         );
     }
 }
+
+/// Null-aware anti join (`NOT IN (SELECT ...)` and `!= ALL (SELECT ...)`, both `AntiSemiJoin`
+/// and `AntiLeftOuterSemiJoin`, single-column and multi-column, with NULLs on either side)
+/// must run end-to-end on the new stack without returning a post-`open()` `blocked` error.
+#[test]
+fn naaj_subqueries_run_end_to_end_on_new_stack_without_post_open_block() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    type NaajCase<'a> = (&'a str, &'a [&'a [Option<&'a str>]], &'a str);
+    // `MAX(N)` over a single-row derived table produces a nullable, non-constant `Column`
+    // (because `MAX` can return NULL on empty input), forcing `Null-aware anti [left outer] semi
+    // join` HashJoinV1 plans through the real Router in both Fallback and Strict modes.
+    let new_stack_cases: &[NaajCase<'_>] = &[
+        // 1. Single-column AntiSemiJoin: right has NULL -> rejected.
+        (
+            "SELECT x.a FROM (SELECT MAX(1) AS a) x WHERE x.a NOT IN (SELECT y.a FROM (SELECT CAST(NULL AS SIGNED) AS a) y)",
+            &[],
+            "Null-aware anti semi join",
+        ),
+        // 2. Single-column AntiSemiJoin: right has non-matching nullable value (2) -> accepted.
+        (
+            "SELECT x.a FROM (SELECT MAX(1) AS a) x WHERE x.a NOT IN (SELECT y.a FROM (SELECT MAX(2) AS a) y)",
+            &[&[Some("1")]],
+            "Null-aware anti semi join",
+        ),
+        // 3. Single-column AntiSemiJoin: right is empty -> NULL probe row accepted!
+        (
+            "SELECT x.a FROM (SELECT CAST(NULL AS SIGNED) AS a) x WHERE x.a NOT IN (SELECT y.a FROM (SELECT MAX(1) AS a) y WHERE 0)",
+            &[&[None]],
+            "Null-aware anti semi join",
+        ),
+        // 4. Single-column AntiLeftOuterSemiJoin: probe 1 vs build NULL -> NULL.
+        (
+            "SELECT x.a NOT IN (SELECT y.a FROM (SELECT CAST(NULL AS SIGNED) AS a) y) FROM (SELECT MAX(1) AS a) x",
+            &[&[None]],
+            "Null-aware anti left outer semi join",
+        ),
+        // 5. Single-column AntiLeftOuterSemiJoin: probe 1 vs build 1 -> 0.
+        (
+            "SELECT x.a NOT IN (SELECT y.a FROM (SELECT MAX(1) AS a) y) FROM (SELECT MAX(1) AS a) x",
+            &[&[Some("0")]],
+            "Null-aware anti left outer semi join",
+        ),
+        // 6. Single-column AntiLeftOuterSemiJoin: probe NULL vs build 1 -> NULL.
+        (
+            "SELECT x.a NOT IN (SELECT y.a FROM (SELECT MAX(1) AS a) y) FROM (SELECT CAST(NULL AS SIGNED) AS a) x",
+            &[&[None]],
+            "Null-aware anti left outer semi join",
+        ),
+        // 7. Single-column AntiLeftOuterSemiJoin: probe NULL vs empty build -> 1.
+        (
+            "SELECT x.a NOT IN (SELECT y.a FROM (SELECT MAX(1) AS a) y WHERE 0) FROM (SELECT CAST(NULL AS SIGNED) AS a) x",
+            &[&[Some("1")]],
+            "Null-aware anti left outer semi join",
+        ),
+        // 8. Multi-column tuple `!= ALL` AntiLeftOuterSemiJoin: (1, 1) vs (2, NULL) -> 1 (col0 mismatch filters null bucket).
+        (
+            "SELECT (x.a, x.b) != ALL (SELECT y.a, y.b FROM (SELECT MAX(2) AS a, CAST(NULL AS SIGNED) AS b) y) FROM (SELECT MAX(1) AS a, MAX(1) AS b) x",
+            &[&[Some("1")]],
+            "Null-aware anti left outer semi join",
+        ),
+        // 9. Multi-column tuple `!= ALL` AntiLeftOuterSemiJoin: (1, 1) vs (1, NULL) -> NULL.
+        (
+            "SELECT (x.a, x.b) != ALL (SELECT y.a, y.b FROM (SELECT MAX(1) AS a, CAST(NULL AS SIGNED) AS b) y) FROM (SELECT MAX(1) AS a, MAX(1) AS b) x",
+            &[&[None]],
+            "Null-aware anti left outer semi join",
+        ),
+        // 10. Multi-column tuple `NOT IN` AntiSemiJoin: (1, NULL) vs (2, 2) -> accepted (col0 mismatch filters all-matched rows).
+        (
+            "SELECT x.a, x.b FROM (SELECT MAX(1) AS a, CAST(NULL AS SIGNED) AS b) x WHERE (x.a, x.b) NOT IN (SELECT y.a, y.b FROM (SELECT MAX(2) AS a, MAX(2) AS b) y)",
+            &[&[Some("1"), None]],
+            "Null-aware anti semi join",
+        ),
+        // 11. Multi-column tuple `NOT IN` AntiSemiJoin: (1, NULL) vs (1, 2) -> rejected.
+        (
+            "SELECT x.a, x.b FROM (SELECT MAX(1) AS a, CAST(NULL AS SIGNED) AS b) x WHERE (x.a, x.b) NOT IN (SELECT y.a, y.b FROM (SELECT MAX(1) AS a, MAX(2) AS b) y)",
+            &[],
+            "Null-aware anti semi join",
+        ),
+    ];
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        for (sql, expected_rows, expected_join_label) in new_stack_cases {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+
+            // Confirm EXPLAIN uses HashJoin with NA anti join (proving NAAJ probe path is exercised).
+            let explain_sql = format!("EXPLAIN FORMAT='brief' {sql}");
+            let (_ecols, erows) =
+                decode_encoded_rows(rt.block_on(r.query(&mut p, &explain_sql)).unwrap());
+            let explain_text = erows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.as_deref().unwrap_or("NULL"))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                explain_text.contains("HashJoin") && explain_text.contains(expected_join_label),
+                "expected HashJoin + `{expected_join_label}` in EXPLAIN for `{sql}` ({mode:?}):\n{explain_text}"
+            );
+
+            // Execute and verify exact rows on the new stack with zero PoC fallback.
+            let (_cols, rows) = decode_encoded_rows(rt.block_on(r.query(&mut p, sql)).unwrap());
+            let expected: Vec<Vec<Option<String>>> = expected_rows
+                .iter()
+                .map(|row| row.iter().map(|c| c.map(str::to_owned)).collect())
+                .collect();
+            assert_eq!(rows, expected, "row mismatch for `{sql}` ({mode:?})");
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{sql}` ({mode:?})");
+            assert!(
+                !p.log.iter().any(|l| l.starts_with("run")),
+                "must not fall back for `{sql}` ({mode:?}): {:?}",
+                p.log
+            );
+        }
+    }
+}
