@@ -1348,7 +1348,8 @@ class SlowLogMatchTest(unittest.TestCase):
                 "DIGEST_TEXT": "select ?", "SUMMARY_BEGIN_TIME": ts,
                 "EXEC_COUNT": exec_count, "PLAN_IN_CACHE": plan_in_cache, "PREPARED": prepared,
                 "MAX_RESULT_ROWS": 1, "MIN_RESULT_ROWS": 1, "MAX_TOTAL_KEYS": 10,
-                "MAX_PROCESSED_KEYS": 5, "STORAGE_KV": 1, "STORAGE_MPP": 0,
+                "MAX_PROCESSED_KEYS": 5, "AVG_MEM": 0, "MAX_MEM": 0, "AVG_DISK": 0, "MAX_DISK": 0,
+                "STORAGE_KV": 1, "STORAGE_MPP": 0,
                 "STMT_TYPE": "Select",
             })
             return tuple(m[c] for c in cols)
@@ -1655,6 +1656,45 @@ class SlowLogMatchTest(unittest.TestCase):
             sleep_fn=fake_sleep, now_fn=lambda: 0.0,
         )
         self.assertEqual(sum(1 for s in cur_empty.executed if s.startswith("EXPLAIN")), 1)
+
+    def test_mem_and_disk_compared_for_presence_and_same_zero_ness(self):
+        sys.path.insert(0, HERE)
+        import slowlog_match as sm
+
+        # Slow log: different positive byte counts match; present vs absent mismatches.
+        g = {"fields": {"Mem_max": "1280", "Disk_max": "512"}, "blocked": set()}
+        r = {"fields": {"Mem_max": "4096", "Disk_max": "1024"}, "blocked": set()}
+        res = sm.compare_slow_record(g, r, None)
+        self.assertEqual(res["Mem_max"][0], "match")
+        self.assertEqual(res["Disk_max"][0], "match")
+
+        r_missing = {"fields": {"Mem_max": "4096"}, "blocked": set()}
+        res2 = sm.compare_slow_record(g, r_missing, None)
+        self.assertEqual(res2["Mem_max"][0], "match")
+        self.assertEqual(res2["Disk_max"][0], "mismatch")
+
+        r_zero = {"fields": {"Mem_max": "0", "Disk_max": "1024"}, "blocked": set()}
+        res3 = sm.compare_slow_record(g, r_zero, None)
+        self.assertEqual(res3["Mem_max"][0], "mismatch")
+        self.assertEqual(res3["Disk_max"][0], "match")
+
+        # Summary: AVG_MEM / MAX_MEM / AVG_DISK / MAX_DISK compared for same-zero-ness.
+        key = ("sbtest", "a" * 64, "b" * 64)
+        base_cols = {c: 0 for c in sm.SUMMARY_COMPARED_COLS}
+        g_cols = dict(base_cols, AVG_MEM=1024, MAX_MEM=2048, AVG_DISK=0, MAX_DISK=0)
+        r_cols = dict(base_cols, AVG_MEM=4096, MAX_MEM=8192, AVG_DISK=0, MAX_DISK=0)
+        go_rows = {key: {"text": "select ?", "ts": "2026-12-07 00:00:00", "cols": g_cols}}
+        rs_rows = {key: {"text": "select ?", "ts": "2026-12-07 00:00:00", "cols": r_cols}}
+        cmp_ok = sm.compare_summary_rows(go_rows, rs_rows, None)
+        for col in ("AVG_MEM", "MAX_MEM", "AVG_DISK", "MAX_DISK"):
+            self.assertEqual(cmp_ok["by_field"][col]["match"], 1, col)
+            self.assertEqual(cmp_ok["by_field"][col]["mismatch"], 0, col)
+
+        r_cols_bad = dict(base_cols, AVG_MEM=0, MAX_MEM=0, AVG_DISK=10, MAX_DISK=10)
+        rs_rows_bad = {key: {"text": "select ?", "ts": "2026-12-07 00:00:00", "cols": r_cols_bad}}
+        cmp_bad = sm.compare_summary_rows(go_rows, rs_rows_bad, None)
+        for col in ("AVG_MEM", "MAX_MEM", "AVG_DISK", "MAX_DISK"):
+            self.assertEqual(cmp_bad["by_field"][col]["mismatch"], 1, col)
 
 
 class TiflashExplainTest(unittest.TestCase):

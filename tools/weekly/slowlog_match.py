@@ -91,8 +91,6 @@ SLOWLOG_NOT_COMPARED = frozenset({
     "Total_keys",
     "Process_keys",
     "Stats",
-    "Mem_max",
-    "Disk_max",
     "KV_total",
     "PD_total",
     "Backoff_total",
@@ -103,6 +101,10 @@ SLOWLOG_NOT_COMPARED = frozenset({
     "Tidb_cpu_time",
     "Tikv_cpu_time",
 })
+
+# Slow log fields whose Rust tracker accounting differs in exact bytes from Go (spec D14.2 §5.7):
+# compared for presence and same-zero-ness, not exact byte value.
+SLOWLOG_PRESENCE_ZERO_FIELDS = frozenset({"Mem_max", "Disk_max"})
 
 SLOWLOG_NOT_COMPARED_PREFIXES = (
     "Rocksdb_",
@@ -142,13 +144,27 @@ SUMMARY_VALUE_COLS = (
     "MIN_RESULT_ROWS",
     "MAX_TOTAL_KEYS",
     "MAX_PROCESSED_KEYS",
+    "AVG_MEM",
+    "MAX_MEM",
+    "AVG_DISK",
+    "MAX_DISK",
     "RESOURCE_GROUP",
     "STORAGE_KV",
     "STORAGE_MPP",
     "PLAN",
     "BINARY_PLAN",
 )
-SUMMARY_MAX_COLS = frozenset({"MAX_RESULT_ROWS", "MAX_TOTAL_KEYS", "MAX_PROCESSED_KEYS"})
+SUMMARY_MAX_COLS = frozenset({
+    "MAX_RESULT_ROWS",
+    "MAX_TOTAL_KEYS",
+    "MAX_PROCESSED_KEYS",
+    "AVG_MEM",
+    "MAX_MEM",
+    "AVG_DISK",
+    "MAX_DISK",
+})
+# Summary columns compared for presence and same-zero-ness (Rust vs Go tracker bytes, spec §5.7).
+SUMMARY_PRESENCE_ZERO_COLS = frozenset({"AVG_MEM", "MAX_MEM", "AVG_DISK", "MAX_DISK"})
 SUMMARY_MIN_COLS = frozenset({"MIN_RESULT_ROWS"})
 SUMMARY_BOOL_COLS = frozenset({"PREPARED", "PLAN_IN_CACHE", "PLAN_IN_BINDING", "STORAGE_KV", "STORAGE_MPP"})
 # Boolean columns aggregated with max() across 30-minute summary windows. PLAN_IN_CACHE reflects
@@ -519,6 +535,20 @@ def compare_plan_field(go_val, rs_val, decoder, binary=False, wrapped=True):
     return compare_plan_tables(da, db, binary=binary)
 
 
+def _presence_and_zero_match(gv, rv):
+    """Compare two values for presence (non-None / non-empty) and same-zero-ness (spec §5.7)."""
+    g_present = gv is not None and gv != ""
+    r_present = rv is not None and rv != ""
+    if g_present != r_present:
+        return False
+    if not g_present:
+        return True
+    try:
+        return (int(gv) == 0) == (int(rv) == 0)
+    except (TypeError, ValueError):
+        return gv == rv
+
+
 def compare_slow_record(go_rec, rs_rec, decoder):
     """Compare one paired (go_rec, rs_rec). Returns {field: (status, detail_or_None)} where
     status is 'match', 'mismatch', or 'blocked'."""
@@ -540,6 +570,11 @@ def compare_slow_record(go_rec, rs_rec, decoder):
         elif field == "Binary_plan":
             diff = compare_plan_field(gv, rv, decoder, binary=True, wrapped=True)
             out[field] = ("match", None) if diff is None else ("mismatch", (gv or "", rv or "", diff))
+        elif field in SLOWLOG_PRESENCE_ZERO_FIELDS:
+            if _presence_and_zero_match(gv, rv):
+                out[field] = ("match", None)
+            else:
+                out[field] = ("mismatch", (gv, rv, None))
         else:
             if gv == rv:
                 out[field] = ("match", None)
@@ -798,6 +833,9 @@ def compare_summary_rows(go_rows, rs_rows, decoder, max_samples=50):
             elif col == "BINARY_PLAN":
                 diff = compare_plan_field(gv, rv, decoder, binary=True, wrapped=False)
                 st = "match" if diff is None else "mismatch"
+            elif col in SUMMARY_PRESENCE_ZERO_COLS:
+                st = "match" if _presence_and_zero_match(gv, rv) else "mismatch"
+                diff = None
             else:
                 st = "match" if gv == rv else "mismatch"
                 diff = None

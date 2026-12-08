@@ -274,30 +274,9 @@ pub fn warn_uncollected_slow_log_rules<'a>(
 pub fn check_slow_log_rule_fields_collected<'a>(
     fields: impl IntoIterator<Item = &'a String>,
 ) -> Result<(), Error> {
-    /// The rule fields whose value the new stack does not collect, with the block that will
-    /// collect it and what is missing (D14.2 spec §5.4). A rule on one of them would match
-    /// against a value Go has and tidb-rs does not (CONSTITUTION art. 5: an unsupported value is
-    /// an explicit error), so a `SET` on tidb-rs rejects it and a statement such a rule (loaded
-    /// from the cluster) would judge stops before it runs.
-    const UNCOLLECTED_RULE_FIELDS: [(&str, &str, &str); 2] = [
-        // glue: blocked-by:D14.2 (D15.1 statement tracker gap: Mem_max / Disk_max; a SET of a rule on these fields is rejected and a statement such a rule would judge is blocked before it runs)
-        (
-            "mem_max",
-            "D14.2",
-            "a slow log rule on Mem_max (the statement memory is not tracked)",
-        ),
-        (
-            "disk_max",
-            "D14.2",
-            "a slow log rule on Disk_max (the statement disk use is not tracked)",
-        ),
-    ];
-    let fields: BTreeSet<&str> = fields.into_iter().map(String::as_str).collect();
-    for field in fields {
-        if let Some((_, block, what)) = UNCOLLECTED_RULE_FIELDS.iter().find(|(f, ..)| *f == field) {
-            return Err(tidb_base::blocked::blocked(block, what));
-        }
-    }
+    // All slow-log rule fields supported by Go (`Parse_time`, `KV_total`, `PD_total`, `Mem_max`,
+    // `Disk_max`, etc.) are now collected by the new stack (D14.2 spec §5.4).
+    let _ = fields;
     Ok(())
 }
 

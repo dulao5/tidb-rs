@@ -300,7 +300,7 @@ fn select_literal_record(sql: &str) -> String {
          # Backoff_total: 0\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 1\n\
-         # Blocked_fields: Mem_max,Disk_max,use\n\
+         # Blocked_fields: use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -418,36 +418,18 @@ fn slow_log_rule_decides_which_statements_are_written() {
     );
 }
 
-/// Runs `sql` on the new stack and returns the error it stops with before it executes (no
-/// record set, nothing run).
-fn blocked_before_execution(s: &mut Session, sql: &str) -> Error {
-    match futures::executor::block_on(s.execute_stmt(parse(sql), sql)) {
-        Ok(_) => panic!("{sql}: expected to stop before it executes"),
-        Err(err) => err,
-    }
-}
-
-/// A global slow log rule on a field the new stack does not collect (`Mem_max`), set on a Go
-/// TiDB and loaded from the cluster when the session loads its global variables (session.go
-/// `loadCommonGlobalVariablesIfNeeded`), is accepted as in Go: the session loads. A statement
-/// the rule would judge stops before it executes (D14.2 spec §5.4), so fallback mode runs it
-/// on the prototype and strict mode returns 1235; it writes no record.
+/// Cluster global slow log rules naming fields that were previously uncollected (`KV_total`,
+/// `Mem_max`, `Disk_max`) are now collected: sessions load them from the cluster without warning,
+/// and statements execute normally instead of stopping before execution.
 #[test]
-fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
+fn cluster_global_slow_log_rules_on_collected_fields_run_without_blocking() {
     let _serial = serial();
     let mut s =
-        literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue("Mem_max:100")));
-    let sql = "SELECT 'uncollected rule marker'";
-    let want = "[blocked-by:D14.2]This version of TiDB doesn't yet support \
-                'a slow log rule on Mem_max (the statement memory is not tracked) \
-                (blocked-by:D14.2)'";
-    let text = with_slow_log_threshold_zero(|| {
-        let err = blocked_before_execution(&mut s, sql);
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D14.2"), "{err}");
-        assert_eq!(err.code(), 1235);
-        assert_eq!(err.to_string(), want);
+        literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue("KV_total:1")));
+    let sql = "SELECT 'collected cluster rule marker'";
+    let (main, _) = with_slow_log_threshold_zero_logs(|| {
+        assert_eq!(run(&mut s, sql), 1);
     });
-    // The session loaded its global variables: the rule is its session rule.
     assert_eq!(
         s.vars()
             .state
@@ -455,17 +437,13 @@ fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
             .slow_log_rules
             .as_ref()
             .map(|r| r.raw_rules.as_str()),
-        Some("mem_max:100")
+        Some("kv_total:1")
     );
-    assert_eq!(
-        slow_log_records_with(&text, "uncollected rule marker"),
-        Vec::<String>::new()
+    assert!(
+        !main.contains("slow log rules name a field tidb-rs does not collect"),
+        "{main}"
     );
 
-    // The cluster's global rules of the sysvar cache rebuild (rebuildSysVarCache: relaxed
-    // validation, then SetGlobal, sysvar_cache.go:137-146) are accepted too, and judge the
-    // statements of the connection they name. They are process-wide: set and restored while
-    // the logger lock is held.
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::slow_log_rules::GlobalSlowLogRules;
     use tidb_sessionctx::variable::variable::ScopeGlobal;
@@ -481,37 +459,18 @@ fn uncollected_global_slow_log_rule_blocks_statements_before_execution() {
         }
     }
     let mut s = literal_select_session();
-    let text = with_slow_log_threshold_zero(|| {
+    let (main, _) = with_slow_log_threshold_zero_logs(|| {
         let mut restore = RestoreGlobalRules(session());
-        set_global_rules_from_cluster(&mut restore.0, "Conn_ID:1,Mem_max:100");
-        assert_eq!(GlobalSlowLogRules.read().raw_rules, "conn_id:1,mem_max:100");
-        let err = blocked_before_execution(&mut s, sql);
+        set_global_rules_from_cluster(&mut restore.0, "Conn_ID:1,Mem_max:100,Disk_max:50");
         assert_eq!(
-            err.to_string(),
-            "[blocked-by:D14.2]This version of TiDB doesn't yet support \
-             'a slow log rule on Mem_max (the statement memory is not tracked) \
-             (blocked-by:D14.2)'"
+            GlobalSlowLogRules.read().raw_rules,
+            "conn_id:1,disk_max:50,mem_max:100"
         );
-        // With the slow log disabled the rules are not used: the statement runs (and
-        // writes no record).
-        struct EnableSlowLog;
-        impl Drop for EnableSlowLog {
-            fn drop(&mut self) {
-                tidb_base::config::get_global_config()
-                    .instance
-                    .enable_slow_log
-                    .store(true);
-            }
-        }
-        let cfg = tidb_base::config::get_global_config();
-        assert!(cfg.instance.enable_slow_log.load());
-        let _enable = EnableSlowLog;
-        cfg.instance.enable_slow_log.store(false);
         assert_eq!(run(&mut s, sql), 1);
     });
-    assert_eq!(
-        slow_log_records_with(&text, "uncollected rule marker"),
-        Vec::<String>::new()
+    assert!(
+        !main.contains("slow log rules name a field tidb-rs does not collect"),
+        "{main}"
     );
 }
 
@@ -692,7 +651,7 @@ fn commit_slow_log_carries_prev_stmt() {
          # Backoff_total: 0\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 0\n\
-         # Blocked_fields: Mem_max,Disk_max,use\n\
+         # Blocked_fields: use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -708,76 +667,6 @@ fn commit_slow_log_carries_prev_stmt() {
         tidb_sessionctx::variable::lazy_text::LazyStmtText::string(s.vars_mut().prev_stmt.as_mut()),
         b"COMMIT"
     );
-}
-
-/// Rules from the cluster naming a field the new stack does not collect (accepted as in Go,
-/// then every statement they judge stops before it executes) are reported by one WARN line
-/// per value, the last value warned about remembered process-wide: new sessions loading the
-/// same global value as their session rules write one line; the sysvar cache rebuild
-/// applying another value twice writes one more; a new session loading the first value
-/// after that writes it again. Compared whole, the time and the caller masked.
-#[test]
-fn uncollected_cluster_slow_log_rules_are_warned_once() {
-    let _serial = serial();
-    use tidb_sessionctx::variable::get_sys_var;
-    use tidb_sessionctx::variable::variable::ScopeGlobal;
-    fn set_global_rules_from_cluster(s: &mut Session, raw: &str) {
-        let sv = get_sys_var("tidb_slow_log_rules").unwrap();
-        let val = sv.validate_with_relaxed_validation(s.vars_mut(), raw, ScopeGlobal);
-        sv.set_global_from_hook(s.vars_mut(), &val, false).unwrap();
-    }
-    struct RestoreGlobalRules(Session);
-    impl Drop for RestoreGlobalRules {
-        fn drop(&mut self) {
-            set_global_rules_from_cluster(&mut self.0, "");
-        }
-    }
-    /// A new session loading `raw` as the cluster's global value: its first statement loads
-    /// the global variables and stops before it executes.
-    fn load_session(raw: &'static str) {
-        let mut s = literal_select_session_with_globals(Box::new(GlobalSlowLogRulesValue(raw)));
-        let err = blocked_before_execution(&mut s, "SELECT 'warned once marker'");
-        assert_eq!(err.code(), 1235, "{err}");
-    }
-    // Values no other test uses (the warned value is remembered process-wide); the global
-    // rules judge only connection 7, which no test of this binary uses.
-    const SESSION_RULES: &str = "Disk_max:7";
-    const GLOBAL_RULES: &str = "Conn_ID:7,Mem_max:7";
-    let (main, _) = with_slow_log_threshold_zero_logs(|| {
-        load_session(SESSION_RULES);
-        load_session(SESSION_RULES);
-        let mut restore = RestoreGlobalRules(session());
-        set_global_rules_from_cluster(&mut restore.0, GLOBAL_RULES);
-        set_global_rules_from_cluster(&mut restore.0, GLOBAL_RULES);
-        load_session(SESSION_RULES);
-    });
-    const MESSAGE: &str = "slow log rules name a field tidb-rs does not collect, \
-                           statements they judge stop before execution";
-    let warned: Vec<String> = main
-        .lines()
-        .filter(|l| l.contains(MESSAGE))
-        .map(|l| {
-            // `[<time>] [WARN] [<file>:<line>] ...`: the time and the caller masked.
-            let rest = l.split_once("] [WARN] [").expect(l).1;
-            format!(
-                "[<t>] [WARN] [<caller>] {}",
-                rest.split_once("] ").expect(l).1
-            )
-        })
-        .collect();
-    let disk_max = "[<t>] [WARN] [<caller>] [\"slow log rules name a field tidb-rs does not \
-                    collect, statements they judge stop before execution\"] \
-                    [tidb_slow_log_rules=Disk_max:7] \
-                    [error=\"[blocked-by:D14.2]This version of TiDB doesn't yet support \
-                    'a slow log rule on Disk_max (the statement disk use is not tracked) \
-                    (blocked-by:D14.2)'\"]";
-    let mem_max = "[<t>] [WARN] [<caller>] [\"slow log rules name a field tidb-rs does not \
-                    collect, statements they judge stop before execution\"] \
-                    [tidb_slow_log_rules=Conn_ID:7,Mem_max:7] \
-                    [error=\"[blocked-by:D14.2]This version of TiDB doesn't yet support \
-                    'a slow log rule on Mem_max (the statement memory is not tracked) \
-                    (blocked-by:D14.2)'\"]";
-    assert_eq!(warned, [disk_max, mem_max, disk_max], "{main}");
 }
 
 /// Pins whole-record emission and slow-log rule evaluation for `Parse_time`, `KV_total`,
@@ -1152,7 +1041,7 @@ fn timing_fields_and_rules_collect_parse_kv_pd_backoff() {
          # Backoff_total: 0.005\n\
          # Write_sql_response_total: 0\n\
          # Result_rows: 2\n\
-         # Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc,use\n\
+         # Blocked_fields: Request_unit_read,Time_queued_by_rc,use\n\
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
@@ -1276,11 +1165,278 @@ fn slow_log_with_redact_on_writes_normalize_keep_hint_query() {
         "normal comments must be stripped:\n{rec}"
     );
     assert!(
-        rec.contains("# Blocked_fields: Mem_max,Disk_max,use\n"),
+        rec.contains("# Blocked_fields: use\n"),
         "Query must not be in Blocked_fields:\n{rec}"
     );
     assert!(
         rec.ends_with("\nselect ... /*+ keep_me_hint */;\n"),
         "unexpected Query line:\n{rec}"
+    );
+}
+
+/// Masks `# Mem_max: <n>` / `# Disk_max: <n>` to `<bytes>` after asserting `<n>` is a positive
+/// integer, returning `(masked_record, mem_max_opt, disk_max_opt)` so tests can pin the whole
+/// record while keeping Rust tracker byte counts flexible (D14.2 spec §5.7).
+fn mask_mem_disk_fields(record: &str) -> (String, Option<i64>, Option<i64>) {
+    let mut mem = None;
+    let mut disk = None;
+    let mut out = String::new();
+    for line in record.lines() {
+        if let Some(rest) = line.strip_prefix("# Mem_max: ") {
+            let n: i64 = rest
+                .parse()
+                .unwrap_or_else(|e| panic!("non-integer Mem_max {rest:?}: {e}"));
+            assert!(n > 0, "Mem_max must only be written when > 0, got {n}");
+            mem = Some(n);
+            out.push_str("# Mem_max: <bytes>");
+        } else if let Some(rest) = line.strip_prefix("# Disk_max: ") {
+            let n: i64 = rest
+                .parse()
+                .unwrap_or_else(|e| panic!("non-integer Disk_max {rest:?}: {e}"));
+            assert!(n > 0, "Disk_max must only be written when > 0, got {n}");
+            disk = Some(n);
+            out.push_str("# Disk_max: <bytes>");
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    (out, mem, disk)
+}
+
+/// Executes `sql`, drains all rows, invokes `before_close(&mut s)` while the statement's
+/// trackers are still attached to `mem_root` / `disk_root`, and closes the result set.
+fn run_with_hook(s: &mut Session, sql: &str, before_close: impl FnOnce(&mut Session)) -> usize {
+    futures::executor::block_on(async {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .unwrap_or_else(|| panic!("{sql}: no record set"));
+        let mut rows = 0;
+        loop {
+            let mut chk = rs.new_chunk().unwrap();
+            rs.next(s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            rows += chk.num_rows();
+        }
+        before_close(s);
+        rs.close(s).await.unwrap();
+        rows
+    })
+}
+
+/// Runs `sql` and returns all rows as `(i64, i64, i64, i64)` tuples.
+fn query_i64x4(s: &mut Session, sql: &str) -> Vec<(i64, i64, i64, i64)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .unwrap_or_else(|| panic!("{sql}: no record set"));
+        let mut out = Vec::new();
+        loop {
+            let mut chk = rs.new_chunk().unwrap();
+            rs.next(s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for row_idx in 0..chk.num_rows() {
+                let row = chk.get_row(row_idx);
+                out.push((
+                    row.get_int64(0),
+                    row.get_int64(1),
+                    row.get_int64(2),
+                    row.get_int64(3),
+                ));
+            }
+        }
+        rs.close(s).await.unwrap();
+        out
+    })
+}
+
+/// A statement whose statement memory / disk trackers consume `> 0` bytes emits `# Mem_max:`
+/// and `# Disk_max:` (and omits each when `0`), pins the whole masked slow-log record, and
+/// exposes `AVG_MEM`, `MAX_MEM`, `AVG_DISK`, `MAX_DISK` in `information_schema.statements_summary`.
+#[test]
+fn slow_log_and_summary_record_mem_max_and_disk_max() {
+    let _serial = serial();
+    let mut s = literal_select_session();
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    futures::executor::block_on(b.init_with_db_infos(vec![], vec![], vec![], 1)).unwrap();
+    s.set_domain_info_schema(Arc::new(futures::executor::block_on(b.build(1))));
+    // Dedicated schema keeps this test's summary rows isolated in the process-wide map.
+    s.vars_mut().current_db = "MemDiskSummaryTest".to_owned();
+
+    // 1. Non-zero Mem_max only (Disk_max == 0 -> omitted in slow log, 0 in summary).
+    let sql_mem = "SELECT 'mem only marker'";
+    let text_mem = with_slow_log_threshold_zero(|| {
+        assert_eq!(
+            run_with_hook(&mut s, sql_mem, |se| {
+                se.vars()
+                    .stmt_ctx()
+                    .mem_tracker
+                    .as_ref()
+                    .expect("stmt mem_tracker attached")
+                    .consume(2048)
+                    .unwrap();
+            }),
+            1
+        );
+    });
+    let records = slow_log_records_with(&text_mem, "mem only marker");
+    assert_eq!(records.len(), 1, "{text_mem}");
+    let encoded = s.vars().stmt_ctx().get_encoded_plan().to_owned();
+    let masked = mask_slow_log_record(&records[0]).replace(&encoded, "<encoded plan>");
+    let (got, mem_val, disk_val) = mask_mem_disk_fields(&masked);
+    assert!(mem_val.unwrap() >= 2048);
+    assert_eq!(disk_val, None);
+    let want_mem = select_literal_record(sql_mem)
+        .replace("# DB: slowlogtest\n", "# DB: memdisksummarytest\n")
+        .replace(
+            "# Prepared: false\n",
+            "# Mem_max: <bytes>\n# Prepared: false\n",
+        );
+    assert_eq!(got, want_mem);
+
+    let summary = query_i64x4(
+        &mut s,
+        "SELECT AVG_MEM, MAX_MEM, AVG_DISK, MAX_DISK \
+         FROM information_schema.statements_summary \
+         WHERE SCHEMA_NAME = 'memdisksummarytest' \
+           AND DIGEST = 'e1c71d1661ae46e09b7aaec1c390957f0d6260410df4e4bc71b9c8d681021471'",
+    );
+    assert_eq!(summary, vec![(mem_val.unwrap(), mem_val.unwrap(), 0, 0)]);
+
+    // 2. Second execution of the same digest with higher Mem_max AND non-zero Disk_max.
+    let sql_both = "SELECT 'mem and disk marker'";
+    let text_both = with_slow_log_threshold_zero(|| {
+        assert_eq!(
+            run_with_hook(&mut s, sql_both, |se| {
+                se.vars()
+                    .stmt_ctx()
+                    .mem_tracker
+                    .as_ref()
+                    .expect("stmt mem_tracker attached")
+                    .consume(4096)
+                    .unwrap();
+                se.vars()
+                    .stmt_ctx()
+                    .disk_tracker
+                    .as_ref()
+                    .expect("stmt disk_tracker attached")
+                    .consume(1024)
+                    .unwrap();
+            }),
+            1
+        );
+    });
+    let records = slow_log_records_with(&text_both, "mem and disk marker");
+    assert_eq!(records.len(), 1, "{text_both}");
+    let encoded = s.vars().stmt_ctx().get_encoded_plan().to_owned();
+    let masked = mask_slow_log_record(&records[0]).replace(&encoded, "<encoded plan>");
+    let (got, mem_val2, disk_val2) = mask_mem_disk_fields(&masked);
+    assert!(mem_val2.unwrap() >= 4096);
+    assert_eq!(disk_val2, Some(1024));
+    let want_both = select_literal_record(sql_both)
+        .replace("# DB: slowlogtest\n", "# DB: memdisksummarytest\n")
+        .replace(
+            "# Prepared: false\n",
+            "# Mem_max: <bytes>\n# Disk_max: <bytes>\n# Prepared: false\n",
+        );
+    assert_eq!(got, want_both);
+
+    let summary = query_i64x4(
+        &mut s,
+        "SELECT AVG_MEM, MAX_MEM, AVG_DISK, MAX_DISK \
+         FROM information_schema.statements_summary \
+         WHERE SCHEMA_NAME = 'memdisksummarytest' \
+           AND DIGEST = 'e1c71d1661ae46e09b7aaec1c390957f0d6260410df4e4bc71b9c8d681021471'",
+    );
+    let m1 = mem_val.unwrap();
+    let m2 = mem_val2.unwrap();
+    assert_eq!(summary, vec![((m1 + m2) / 2, m1.max(m2), 512, 1024)]);
+}
+
+/// `tidb_slow_log_rules` on `Mem_max` and `Disk_max` are accepted and match statements using
+/// the session's `mem_root` / `disk_root` peak bytes.
+#[test]
+fn mem_max_and_disk_max_slow_log_rules_filter_statements() {
+    let _serial = serial();
+    let mut s = literal_select_session();
+    s.vars_mut()
+        .set_system_var("tidb_slow_log_rules", "Mem_max:1024;Disk_max:512")
+        .unwrap();
+
+    // Raise threshold above normal query time so only the rules decide whether to log.
+    let main_sink = tidb_log::MemorySink::new();
+    let slow_sink = tidb_log::MemorySink::new();
+    tidb_log::init_logger_with_slow_query_sink(
+        &tidb_base::config::LogConfig {
+            level: "info".to_owned(),
+            ..Default::default()
+        },
+        "",
+        Arc::clone(&main_sink) as Arc<dyn tidb_log::LogSink>,
+        Arc::clone(&slow_sink) as Arc<dyn tidb_log::LogSink>,
+    )
+    .unwrap();
+    let prev_threshold = tidb_base::config::get_global_config()
+        .instance
+        .slow_threshold;
+    tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 60_000);
+
+    // 0-byte literal select does not match either rule.
+    assert_eq!(run(&mut s, "SELECT 'rule below threshold'"), 1);
+    // Mem_max >= 1024 matches the first rule.
+    assert_eq!(
+        run_with_hook(&mut s, "SELECT 'rule matches mem'", |se| {
+            se.vars()
+                .stmt_ctx()
+                .mem_tracker
+                .as_ref()
+                .unwrap()
+                .consume(2048)
+                .unwrap();
+        }),
+        1
+    );
+    // Disk_max >= 512 matches the second rule even with Mem_max == 0.
+    assert_eq!(
+        run_with_hook(&mut s, "SELECT 'rule matches disk'", |se| {
+            se.vars()
+                .stmt_ctx()
+                .disk_tracker
+                .as_ref()
+                .unwrap()
+                .consume(768)
+                .unwrap();
+        }),
+        1
+    );
+
+    tidb_base::config::update_global_config(|c| c.instance.slow_threshold = prev_threshold);
+    let text = slow_sink.snapshot_string();
+    assert_eq!(
+        slow_log_records_with(&text, "rule below threshold").len(),
+        0,
+        "{text}"
+    );
+    assert_eq!(
+        slow_log_records_with(&text, "rule matches mem").len(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        slow_log_records_with(&text, "rule matches disk").len(),
+        1,
+        "{text}"
     );
 }

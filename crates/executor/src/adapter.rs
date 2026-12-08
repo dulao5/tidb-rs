@@ -1274,7 +1274,7 @@ impl ExecStmt {
     /// SummaryStmt collects statements for information_schema.statements_summary
     /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
     /// `StmtExecInfo` (spec §3.4).
-    // go: ExecStmt.SummaryStmt L2 (no memory/disk/RU/CPU inputs, spec §3.4; v1 map only)
+    // go: ExecStmt.SummaryStmt L2 (no RU/CPU inputs, spec §3.4; v1 map only)
     pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
         use tidb_observe::stmtsummary::{
             StmtExecInfo, StmtSummaryByDigestMap, enabled, enabled_internal,
@@ -1377,6 +1377,8 @@ impl ExecStmt {
         let schema_name = sess_vars.current_db.to_lowercase();
         let parse_latency = sess_vars.duration_parse;
         let compile_latency = sess_vars.duration_compile;
+        let mem_max = sess_vars.mem_root.max_consumed();
+        let disk_max = sess_vars.disk_root.max_consumed();
         let start_time = sess_vars.start_time.clone();
         let is_internal = sess_vars.in_restricted_sql;
         let plan_in_cache = sess_vars.found_in_plan_cache;
@@ -1402,6 +1404,8 @@ impl ExecStmt {
             stmt_ctx,
             cop_tasks: cop_task_info,
             exec_detail,
+            mem_max,
+            disk_max,
             start_time,
             is_internal,
             succeed: succ,

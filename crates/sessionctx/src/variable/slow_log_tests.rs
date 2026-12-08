@@ -367,7 +367,7 @@ select <a> & 'b';"
 
 /// Fields tidb-rs does not collect are not written: they are listed, in Go's output order, in
 /// one `# Blocked_fields:` line before `Succ` (D14.2 spec §5.4), also when Go would have
-/// written them with a value (`Mem_max`, the RU and CPU fields, `Prev_stmt`, `use <db>;`).
+/// written them with a value (the RU and CPU fields, `Prev_stmt`, `use <db>;`).
 /// An empty list writes no line (the Go test above).
 #[test]
 fn uncollected_fields_are_listed_not_written() {
@@ -385,8 +385,6 @@ fn uncollected_fields_are_listed_not_written() {
         SlowLogWaitRUDuration,
         SlowLogWRU,
         SlowLogRRU,
-        SlowLogDiskMax,
-        SlowLogMemMax,
         SlowLogKeyspaceID,
     ]);
     se_var.current_db_changed = true;
@@ -395,8 +393,6 @@ fn uncollected_fields_are_listed_not_written() {
         .filter(|l| {
             ![
                 "# Keyspace_ID:",
-                "# Mem_max:",
-                "# Disk_max:",
                 "# Request_unit_read:",
                 "# Request_unit_write:",
                 "# Time_queued_by_rc:",
@@ -406,7 +402,7 @@ fn uncollected_fields_are_listed_not_written() {
         })
         .flat_map(|l| {
             let extra = (l == "# Succ: true").then_some(
-                "# Blocked_fields: Keyspace_ID,Mem_max,Disk_max,Request_unit_read,\
+                "# Blocked_fields: Keyspace_ID,Request_unit_read,\
                  Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,\
                  Prev_stmt,use\n",
             );
@@ -419,20 +415,21 @@ fn uncollected_fields_are_listed_not_written() {
 
     // One blocked field: the line lists it alone.
     let (mut se_var, mut log_items) = go_test_input();
-    log_items.blocked_fields.insert(SlowLogMemMax);
+    log_items.blocked_fields.insert(SlowLogRRU);
     let want = format!("{RESULT_FIELDS}\nselect * from t;")
-        .replace("# Mem_max: 2333\n", "")
+        .replace("# Request_unit_read: 50\n", "")
         .replace(
             "# Succ: true\n",
-            "# Blocked_fields: Mem_max\n# Succ: true\n",
+            "# Blocked_fields: Request_unit_read\n# Succ: true\n",
         );
     assert_eq!(se_var.slow_log_format(&log_items), want);
 }
 
 /// The record Go v8.5.8's `information_schema.slow_query` reader reads without an error or a
 /// warning: Go's slow log reader ignores any `# Blocked_fields:` comment line while parsing
-/// the remaining collected fields (`Parse_time`, `KV_total`, `PD_total`, `Backoff_total` are
-/// now collected; `Mem_max` and `Disk_max` remain blocked on D15.1).
+/// the remaining collected fields (`Parse_time`, `Mem_max`, `Disk_max`, `KV_total`, `PD_total`,
+/// `Backoff_total` are all collected; `Request_unit_read` and `Request_unit_write` remain blocked
+/// on N10).
 const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Keyspace_name: keyspace_a
 # Keyspace_ID: 1
@@ -458,6 +455,8 @@ const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Cop_backoff_regionMiss_total_times: 200 Cop_backoff_regionMiss_total_time: 0.2 Cop_backoff_regionMiss_max_time: 0.2 Cop_backoff_regionMiss_max_addr: 127.0.0.1 Cop_backoff_regionMiss_avg_time: 0.2 Cop_backoff_regionMiss_p90_time: 0.2
 # Cop_backoff_rpcPD_total_times: 200 Cop_backoff_rpcPD_total_time: 0.2 Cop_backoff_rpcPD_max_time: 0.2 Cop_backoff_rpcPD_max_addr: 127.0.0.1 Cop_backoff_rpcPD_avg_time: 0.2 Cop_backoff_rpcPD_p90_time: 0.2
 # Cop_backoff_rpcTiKV_total_times: 200 Cop_backoff_rpcTiKV_total_time: 0.2 Cop_backoff_rpcTiKV_max_time: 0.2 Cop_backoff_rpcTiKV_max_addr: 127.0.0.1 Cop_backoff_rpcTiKV_avg_time: 0.2 Cop_backoff_rpcTiKV_p90_time: 0.2
+# Mem_max: 2333
+# Disk_max: 6666
 # Prepared: true
 # Plan_from_cache: true
 # Plan_from_binding: true
@@ -467,14 +466,12 @@ const GO_READER_FIXTURE: &str = "# Txn_start_ts: 406649736972468225
 # Backoff_total: 12
 # Write_sql_response_total: 1
 # Result_rows: 12345
-# Blocked_fields: Mem_max,Disk_max
+# Blocked_fields: Request_unit_read,Request_unit_write
 # Succ: true
 # IsExplicitTxn: true
 # IsSyncStatsFailed: false
 # IsWriteCacheTable: true
 # Resource_group: rg1
-# Request_unit_read: 50
-# Request_unit_write: 100.56
 # Time_queued_by_rc: 0.134
 # Storage_from_kv: true
 # Storage_from_mpp: false
@@ -485,27 +482,20 @@ select * from t;";
 fn slow_query_reader_ignores_blocked_fields_line() {
     let (mut se_var, mut log_items) = go_test_input();
     se_var.current_db_changed = false;
-    log_items
-        .blocked_fields
-        .extend([SlowLogMemMax, SlowLogDiskMax]);
+    log_items.blocked_fields.extend([SlowLogRRU, SlowLogWRU]);
     assert_eq!(se_var.slow_log_format(&log_items), GO_READER_FIXTURE);
 }
 
-/// D14.2 spec §5.4: `SET [GLOBAL] tidb_slow_log_rules` naming a field the new stack does not
-/// collect (Mem_max, Disk_max) returns `blocked` (error 1235) and keeps the previous rules;
-/// a parse error is still reported first, as Go reports it. Rules on collected fields
-/// (including `Parse_time`, `KV_total`, `PD_total`) are accepted.
+/// D14.2 spec §5.4: all Go `tidb_slow_log_rules` fields (including `Parse_time`, `KV_total`,
+/// `PD_total`, `Mem_max`, `Disk_max`) are collected and accepted by `SET [GLOBAL] tidb_slow_log_rules`,
+/// while invalid threshold values still return Go's parse error.
 #[test]
-fn slow_log_rule_on_uncollected_field_is_rejected() {
+fn slow_log_rule_fields_are_all_collected() {
     use crate::variable::get_sys_var;
-    use crate::variable::slow_log_rules::GlobalSlowLogRules;
     use crate::variable::variable::ScopeGlobal;
 
     let sv = get_sys_var("tidb_slow_log_rules").unwrap();
     let mut se_var = SessionVars::new(Box::new(NoGlobals));
-    se_var
-        .set_system_var("tidb_slow_log_rules", "Succ:false")
-        .unwrap();
     let session_rules = |se_var: &SessionVars| {
         se_var
             .state
@@ -516,73 +506,29 @@ fn slow_log_rule_on_uncollected_field_is_rejected() {
             .raw_rules
             .clone()
     };
-    let cases = [
-        (
-            "Succ:true,Mem_max:100",
-            "D14.2",
-            "a slow log rule on Mem_max (the statement memory is not tracked)",
-        ),
-        (
-            "Query_time:1;Disk_max:1",
-            "D14.2",
-            "a slow log rule on Disk_max (the statement disk use is not tracked)",
-        ),
-    ];
-    for (raw, block, what) in cases {
-        let want = format!(
-            "[blocked-by:{block}]This version of TiDB doesn't yet support '{what} (blocked-by:{block})'"
-        );
-        // A SET on tidb-rs (the strict validation) is rejected.
-        let err = se_var
-            .set_system_var("tidb_slow_log_rules", raw)
-            .unwrap_err();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
-        assert_eq!(err.to_string(), want, "{raw}");
-        assert_eq!(err.code(), 1235, "{raw}");
-        assert_eq!(session_rules(&se_var), "succ:false");
-        // So is a SET GLOBAL of another connection's rules.
-        let global = format!("Conn_ID:9,{raw}");
-        let (_, res) = sv.validate(&mut se_var, &global, ScopeGlobal);
-        let err = res.unwrap_err();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some(block), "{raw}");
-        assert_eq!(err.to_string(), want, "{raw}");
-        // A value loaded from the cluster (relaxed validation, then the hook) is accepted as
-        // in Go: the statement boundary of the executor stops what such a rule would judge.
-        let mut loaded = SessionVars::new(Box::new(NoGlobals));
-        loaded
-            .set_system_var_with_relaxed_validation("tidb_slow_log_rules", raw)
-            .unwrap();
-        assert!(
-            loaded.state.slow_log_rules.slow_log_rules.is_some(),
-            "{raw}"
-        );
-        let val = sv.validate_with_relaxed_validation(&mut loaded, &global, ScopeGlobal);
-        assert_eq!(val, global);
-        let global_before = GlobalSlowLogRules.read().raw_rules.clone();
-        sv.set_global_from_hook(&mut loaded, &val, false).unwrap();
-        assert!(
-            GlobalSlowLogRules.read().rules_map.contains_key(&9),
-            "{raw}"
-        );
-        sv.set_global_from_hook(&mut loaded, &global_before, false)
-            .unwrap();
-    }
-    // A rule that does not parse reports the parse error, not the boundary.
+    // A rule that does not parse reports the parse error, not a blocked boundary.
     let err = se_var
         .set_system_var("tidb_slow_log_rules", "Mem_max:-5")
         .unwrap_err();
     assert_eq!(tidb_base::blocked::blocked_by(&err), None);
     let (_, res) = sv.validate(&mut se_var, "Conn_ID:9,Mem_max:-5", ScopeGlobal);
     res.unwrap();
-    // Collected fields (including Parse_time, KV_total, PD_total) are accepted.
+    // All previously uncollected fields (Parse_time, KV_total, PD_total, Mem_max, Disk_max)
+    // are accepted for both session and global scopes.
     se_var
         .set_system_var(
             "tidb_slow_log_rules",
-            "Query_time:1,Parse_time:0.1,KV_total:0.2,PD_total:0.3,Process_keys:2;Plan_digest:abc",
+            "Query_time:1,Parse_time:0.1,KV_total:0.2,PD_total:0.3,Mem_max:100,Disk_max:50,Process_keys:2;Plan_digest:abc",
         )
         .unwrap();
     assert_eq!(
         session_rules(&se_var),
-        "kv_total:0.2,parse_time:0.1,pd_total:0.3,process_keys:2,query_time:1;plan_digest:abc"
+        "disk_max:50,kv_total:0.2,mem_max:100,parse_time:0.1,pd_total:0.3,process_keys:2,query_time:1;plan_digest:abc"
     );
+    let (_, res) = sv.validate(
+        &mut se_var,
+        "Conn_ID:9,Parse_time:0.1,KV_total:0.2,PD_total:0.3,Mem_max:100,Disk_max:50",
+        ScopeGlobal,
+    );
+    res.unwrap();
 }
