@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tidb_model::{DBInfo, TableInfo};
-use tidb_parser::ast::{Stmt, TableName};
+use tidb_parser::ast::{CommonTableExpression, Stmt, TableName};
 use tidb_parser::gocharset::encoding::Encoding;
 
 /// The identity of an AST table name (Go: the `*ast.TableName` pointer).
@@ -129,6 +129,8 @@ impl<'a> NodeW<'a> {
 #[derive(Debug, Default)]
 pub struct Context {
     table_names: HashMap<TableNameKey, TableNameW>,
+    /// `CommonTableExpression.ConsumerCount` side table populated by `preprocess` (D09.5).
+    cte_consumer_count: HashMap<usize, isize>,
 }
 
 /// NewContext creates a Context.
@@ -136,6 +138,7 @@ pub struct Context {
 pub fn new_context() -> Context {
     Context {
         table_names: HashMap::new(),
+        cte_consumer_count: HashMap::new(),
     }
 }
 
@@ -160,5 +163,20 @@ impl Context {
     // go: Context.GetTableNames L1
     pub fn get_table_names(&self) -> &HashMap<TableNameKey, TableNameW> {
         &self.table_names
+    }
+
+    /// Stores the `CommonTableExpression.ConsumerCount` map computed by `preprocess`.
+    // glue: ast.CommonTableExpression.ConsumerCount side table (D09.5)
+    pub fn set_cte_consumer_counts(&mut self, counts: HashMap<usize, isize>) {
+        self.cte_consumer_count = counts;
+    }
+
+    /// Returns `cte.ConsumerCount` recorded by `preprocess` (0 when absent, e.g. inside a view).
+    // glue: ast.CommonTableExpression.ConsumerCount lookup (D09.5)
+    pub fn cte_consumer_count(&self, cte: &CommonTableExpression) -> isize {
+        self.cte_consumer_count
+            .get(&(cte as *const CommonTableExpression as usize))
+            .copied()
+            .unwrap_or(0)
     }
 }

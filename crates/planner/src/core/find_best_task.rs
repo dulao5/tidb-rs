@@ -3304,3 +3304,55 @@ fn push_down_not_conds(ctx: &PlanCtx<'_>, conds: &mut [ExprRef]) -> Vec<ExprRef>
     }
     conds.to_vec()
 }
+
+/// `findBestTask4LogicalCTE` converts a `LogicalCTE` to a `PhysicalCTE` task.
+// go: findBestTask4LogicalCTE L2 (MPP CTE reader receiver is blocked-by:DEF.MPP)
+pub fn find_best_task4_logical_cte(
+    p: &mut crate::logicalop::LogicalCTE,
+    ctx: &mut PlanCtx<'_>,
+    this: PlanId,
+    memo: &mut TaskMap,
+    prop: &PhysicalProperty,
+    counter: &mut PlanCounterTp,
+    pop: &PhysicalOptimizeOp,
+) -> Result<(Task, i64), Error> {
+    if !p.children().is_empty() {
+        return crate::logicalop::base_logical_plan::find_best_task(
+            p, ctx, this, memo, prop, counter, pop,
+        );
+    }
+    if !prop.is_sort_item_empty() && !prop.can_add_enforcer {
+        return Ok((Task::invalid_task(), 1));
+    }
+    let (seed_plan, recur_plan) = {
+        let cte = p.cte.lock();
+        (
+            cte.seed_part_physical_plan.clone(),
+            cte.recursive_part_physical_plan.clone(),
+        )
+    };
+    let mut pcte = crate::core::physical_plans::PhysicalCTE {
+        sp: Default::default(),
+        seed_plan,
+        recur_plan,
+        cte: Arc::clone(&p.cte),
+        cte_as_name: p.cte_as_name.clone(),
+        cte_name: p.cte_name.clone(),
+    }
+    .init(ctx, p.base.plan.stats_info().cloned());
+    pcte.set_schema(p.schema(&ctx.arena).clone_schema());
+
+    if prop.is_flash_prop() && prop.cte_producer_status == crate::property::AllCTECanMpp {
+        unreachable!(
+            "AllCTECanMpp is only set by LogicalSequence, rejected at try_to_build_sequence"
+        );
+    }
+    let mut rt = RootTask::default();
+    rt.set_plan(Arc::new(pcte));
+    rt.set_empty(false);
+    let mut t = Task::Root(rt);
+    if prop.can_add_enforcer {
+        t = crate::core::plan::enforce_property(prop, t, ctx)?;
+    }
+    Ok((t, 1))
+}

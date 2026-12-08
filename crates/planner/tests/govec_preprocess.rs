@@ -29,7 +29,7 @@ use tidb_planner::core::resolve::new_node_w;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 
 /// The number of records answered by each boundary stub.
-const EXPECTED_BLOCKED: [(&str, usize); 2] = [("D02.2", 4), ("D09.5", 3)];
+const EXPECTED_BLOCKED: [(&str, usize); 1] = [("D02.2", 4)];
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "amd64"

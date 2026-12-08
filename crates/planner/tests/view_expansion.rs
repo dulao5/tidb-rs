@@ -303,12 +303,23 @@ fn build_is() -> Arc<MockIs> {
                 "root",
                 None,
             ),
-            // View with unported inner feature (CTE WITH -> blocked-by:D09.5).
+            // View with non-recursive CTE (D09.5): materialized inside a view because preprocess
+            // does not count CTE consumers inside view definitions (Go issue #56582).
             make_view(
                 31,
                 "v_cte",
                 &["a"],
                 "WITH `c` AS (SELECT `a` FROM `test`.`t1`) SELECT `a` FROM `c`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // View with unported inner feature (recursive CTE -> blocked-by:D09.5).
+            make_view(
+                33,
+                "v_cte_recursive",
+                &["a"],
+                "WITH RECURSIVE `c` AS (SELECT 1 AS `a` UNION ALL SELECT `a` + 1 FROM `c` WHERE `a` < 3) SELECT `a` FROM `c`",
                 SecurityDefiner,
                 "root",
                 None,
@@ -587,8 +598,15 @@ fn view_errors_recursive_broken_mismatch_and_unported_boundary() {
     assert_eq!(names[0].col_name.l, "a");
     assert_eq!(p.tp(), "HashAgg");
 
-    // Unported inner feature (CTE WITH -> D09.5) must stay blocked-by:D09.5, not ErrViewInvalid.
-    let err = plan_sql(None, "SELECT * FROM v_cte", false, None).unwrap_err();
+    // View wrapping non-recursive CTE now plans cleanly (materialized PhysicalCTE since
+    // consumerCount == 0 inside a view, matching Go issue #56582).
+    let (p, names) = plan_sql(None, "SELECT * FROM v_cte", false, None).unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].col_name.l, "a");
+    assert_eq!(p.tp(), "CTEFullScan");
+
+    // Unported inner feature (recursive CTE -> D09.5) must stay blocked-by:D09.5, not ErrViewInvalid.
+    let err = plan_sql(None, "SELECT * FROM v_cte_recursive", false, None).unwrap_err();
     assert_eq!(blocked_by(&err), Some("D09.5"), "{err}");
 }
 

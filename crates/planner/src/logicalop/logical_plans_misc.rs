@@ -241,7 +241,27 @@ pub fn can_push_to_cop_impl<P: LogicalPlan + ?Sized>(
             LogicalKind::Limit | LogicalKind::TopN => {
                 return false;
             }
-            // *LogicalSequence, *LogicalCTE: not ported yet (default arm, reached by the
+            LogicalKind::CTE => {
+                if store_tp != kv::TiFlash {
+                    return false;
+                }
+                let cte = c
+                    .as_any()
+                    .downcast_ref::<crate::logicalop::LogicalCTE>()
+                    .expect("LogicalCTE");
+                let (has_recur, seed_lp) = {
+                    let guard = cte.cte.lock();
+                    (
+                        guard.recursive_part_logical_plan.is_some(),
+                        guard.seed_part_logical_plan,
+                    )
+                };
+                if has_recur || !ctx.arena.get(seed_lp).can_push_to_cop(ctx, store_tp) {
+                    return false;
+                }
+                return true;
+            }
+            // *LogicalSequence: not ported yet (default arm, reached by the
             // operators added later).
             #[allow(unreachable_patterns)]
             _ => {

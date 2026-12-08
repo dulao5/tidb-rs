@@ -49,6 +49,7 @@ pub mod planbuilder;
 pub mod point_get_plan;
 pub mod preprocess;
 pub mod property_cols_prune;
+pub mod recheck_cte;
 pub mod resolve;
 pub mod resolve_indices;
 pub mod rule;

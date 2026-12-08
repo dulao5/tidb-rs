@@ -1636,7 +1636,7 @@ fn estimate_reusable_chunk_rows_for_overlong_type(plan: &dyn PhysicalPlan) -> (f
 
 /// `BuildLogicalPlanForTest`: the plan builder with plan / column ids from 0 (the replays
 /// do the same in their harness).
-// go: BuildLogicalPlanForTest L2 (RecheckCTE is a no-op without CTEs, D09.5)
+// go: BuildLogicalPlanForTest L1
 pub fn build_logical_plan_for_test<'ast>(
     ctx: &mut PlanCtx<'_>,
     node: &'ast Stmt,
@@ -1644,7 +1644,9 @@ pub fn build_logical_plan_for_test<'ast>(
 ) -> Result<PlanId, Error> {
     ctx.vars.state.plan_id.0.store(0, Ordering::SeqCst);
     ctx.vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
-    builder.build(ctx, node)
+    let p = builder.build(ctx, node)?;
+    crate::core::recheck_cte::recheck_cte(&ctx.arena, p);
+    Ok(p)
 }
 
 /// The arena node of `constant_propagation`, for the solver (`currentPlan.ConstantPropagation`).

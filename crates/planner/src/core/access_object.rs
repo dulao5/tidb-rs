@@ -509,5 +509,20 @@ impl crate::core::physical_plans::PhysicalIndexLookUpReader {
     }
 }
 
+impl crate::core::physical_plans::PhysicalCTE {
+    /// `AccessObject` implements `physicalScan` interface.
+    // go: PhysicalCTE.AccessObject L1
+    pub fn access_object(&self) -> Box<dyn AccessObject> {
+        if self.cte_name == self.cte_as_name {
+            Box::new(OtherAccessObject(format!("CTE:{}", self.cte_name.l)))
+        } else {
+            Box::new(OtherAccessObject(format!(
+                "CTE:{} AS {}",
+                self.cte_name.l, self.cte_as_name.l
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

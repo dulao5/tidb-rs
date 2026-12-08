@@ -200,6 +200,44 @@ pub enum SubQueryCtx {
     HandlingScalarSubquery,
 }
 
+/// `cteInfo` records state while building a CTE in [`PlanBuilder`].
+// go-part: cteInfo (planbuilder.go) L1
+#[derive(Debug)]
+pub struct CteInfo<'ast> {
+    pub def: &'ast tidb_parser::ast::CommonTableExpression,
+    /// `nonRecursive`: if a CTE starts with `WITH RECURSIVE`, this is false so it is visible in its definition.
+    pub non_recursive: bool,
+    /// `useRecursive`: whether a sub-select in the CTE definition refers to itself.
+    pub use_recursive: bool,
+    pub is_building: bool,
+    /// `isDistinct`: whether the union between seed part and recursive part is DISTINCT.
+    pub is_distinct: bool,
+    /// `seedLP`: logical plan of the seed part.
+    pub seed_lp: Option<PlanId>,
+    /// `recurLP`: logical plan of the recursive part.
+    pub recur_lp: Option<PlanId>,
+    /// `storageID`: storage ID for this CTE.
+    pub storage_id: isize,
+    /// `optFlag`: optimization flag for the whole CTE.
+    pub opt_flag: u64,
+    /// `enterSubquery` and `recursiveRef`: used for recursive CTE single-reference validation.
+    pub enter_subquery: bool,
+    pub recursive_ref: bool,
+    pub limit_lp: Option<PlanId>,
+    /// `seedStat`: shared between `LogicalCTE` and `LogicalCTETable`.
+    pub seed_stat: crate::logicalop::SeedStatRef,
+    /// `cteClass`: shared across all `LogicalCTE` references to the same CTE.
+    pub cte_class: Option<crate::logicalop::CTEClassRef>,
+    /// `isInline`: whether the CTE can be inlined at use sites.
+    pub is_inline: bool,
+    /// `forceInlineByHintOrVar`: true when `/*+ MERGE() */` or `tidb_opt_force_inline_cte` is set.
+    pub force_inline_by_hint_or_var: bool,
+    /// `containRecursiveForbiddenOperator`: true if CTE contains agg/window/order by/distinct/limit.
+    pub contain_recursive_forbidden_operator: bool,
+    /// `consumerCount`: number of consumers computed during preprocess (0 when skipped, e.g. inside a view).
+    pub consumer_count: isize,
+}
+
 /// PlanBuilder builds Plan from an ast.Node.
 /// It just builds the ast node straightforwardly.
 ///
@@ -298,6 +336,18 @@ pub struct PlanBuilder<'ast> {
     /// correlated column references inside a subquery or LATERAL derived table.
     pub outer_schemas: Vec<Schema>,
     pub outer_names: Vec<NameSlice>,
+    /// outerCTEs: visible CTE definitions from enclosing WITH clauses.
+    pub outer_ctes: Vec<CteInfo<'ast>>,
+    /// allocIDForCTEStorage: next storage ID for a CTE in this statement.
+    pub alloc_id_for_cte_storage: isize,
+    /// buildingRecursivePartForCTE: whether currently building the recursive part of a CTE.
+    pub building_recursive_part_for_cte: bool,
+    /// buildingCTE: whether currently building a CTE definition.
+    pub building_cte: bool,
+    /// isCTE: whether the current building query is directly a CTE query.
+    pub is_cte: bool,
+    /// nameMapCTE: CTE table names in lower case for the active WITH clause.
+    pub name_map_cte: HashSet<String>,
     /// Number of outer schema/name entries pushed specifically for LATERAL sibling visibility.
     pub lateral_outer_count: usize,
     /// subQueryCtx: kind of subquery currently being built (for subquery hint validation).

@@ -194,8 +194,11 @@ impl ProjectionEliminator {
         can_eliminate: bool,
         opt: &LogicalOptimizeOp,
     ) -> PlanId {
-        // LogicalCTE's logical optimization is independent. (no CTE operator yet)
+        // LogicalCTE's logical optimization is independent.
         let kind = ctx.arena.get(p).kind();
+        if kind == LogicalKind::CTE {
+            return p;
+        }
         let is_proj = kind == LogicalKind::Projection;
         let mut child_flag = can_eliminate;
         if kind == LogicalKind::UnionAll {

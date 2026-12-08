@@ -74,6 +74,8 @@ pub enum LogicalKind {
     Show,
     /// `*logicalop.LogicalUnionAll`.
     UnionAll,
+    /// `*logicalop.LogicalCTE`.
+    CTE,
 }
 
 /// Physical operator kinds (`M-IFACE`). Variants are added with the operators.
@@ -140,6 +142,10 @@ pub enum PhysicalKind {
     ShowNextRowID,
     /// `*PhysicalUnionAll`.
     UnionAll,
+    /// `*PhysicalCTE`.
+    CTE,
+    /// `*CTEDefinition`.
+    CTEDefinition,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →

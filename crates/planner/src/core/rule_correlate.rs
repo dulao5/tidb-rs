@@ -51,6 +51,10 @@ impl LogicalOptRule for CorrelateSolver {
 impl CorrelateSolver {
     // go: CorrelateSolver.correlate L1 [M-PLAN, M-CTX]
     fn correlate(&self, ctx: &mut PlanCtx<'_>, p: PlanId) -> Result<(PlanId, bool), Error> {
+        // CTE's logical optimization is independent.
+        if ctx.arena.get(p).kind() == LogicalKind::CTE {
+            return Ok((p, false));
+        }
         // First recurse into children.
         let child_ids: Vec<PlanId> = ctx.arena.get(p).children().to_vec();
         let mut plan_changed = false;

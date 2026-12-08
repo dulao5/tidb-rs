@@ -201,6 +201,11 @@ pub fn preprocess(
     }
     let mut ret = v.ret.take().expect("set above");
     ret.readonly_user_vars = v.vars_readonly.clone();
+    if !v.preprocess_with.consumer_count.is_empty() {
+        v.resolve_ctx
+            .lock()
+            .set_cte_consumer_counts(std::mem::take(&mut v.preprocess_with.consumer_count));
+    }
     if !v.vars_readonly.is_empty() {
         v.vars
             .stmt_ctx()
@@ -269,24 +274,32 @@ pub struct PreprocessWith {
     cte_can_used: Vec<String>,
     cte_before_offset: Vec<usize>,
     /// A stack is implemented using a two-dimensional array.
-    /// Each layer stores the cteList of the current query block.
+    /// Each layer stores `(cte.name.l(), cte_ptr)` of the current query block without
+    /// cloning the `Arc<WithClause>` (so `Arc::get_mut` remains unique during AST walk).
     /// ** Only the cteStack of SelectStmt and SetOprStmt will be set. **
-    cte_stack: Vec<Arc<WithClause>>,
+    cte_stack: Vec<Vec<(String, usize)>>,
     /// `CommonTableExpression.ConsumerCount`, by CTE (see the module doc).
     pub consumer_count: HashMap<usize, isize>,
 }
 
 impl PreprocessWith {
+    // glue: push current query block's CTE entries without bumping Arc<WithClause> refcount
+    fn push_with(&mut self, with: &WithClause) {
+        let entries = with
+            .ctes
+            .iter()
+            .map(|cte| (cte.name.l(), cte as *const CommonTableExpression as usize))
+            .collect();
+        self.cte_stack.push(entries);
+    }
+
     // go: preprocessWith.UpdateCTEConsumerCount L2 (ConsumerCount is a side table, module doc)
     pub fn update_cte_consumer_count(&mut self, table_name: &str) {
         // must search from the back to the front (from the inner layer to the outer layer)
-        for with in self.cte_stack.iter().rev() {
-            for cte in &with.ctes {
-                if cte.name.l() == table_name {
-                    *self
-                        .consumer_count
-                        .entry(cte as *const CommonTableExpression as usize)
-                        .or_insert(0) += 1;
+        for ctes in self.cte_stack.iter().rev() {
+            for (name, ptr) in ctes {
+                if name == table_name {
+                    *self.consumer_count.entry(*ptr).or_insert(0) += 1;
                     return;
                 }
             }
@@ -351,19 +364,19 @@ impl Preprocessor<'_> {
             PNode::Select(node) => {
                 self.stmt_tp = TYPE_SELECT;
                 if let Some(with) = &node.with {
-                    self.preprocess_with.cte_stack.push(Arc::clone(with));
+                    self.preprocess_with.push_with(with);
                 }
                 self.check_select_noop_funcs(node);
                 // pushLockSelectCtx: the lock clause belongs to buildSelectLock (outside VS1-10).
             }
             PNode::SetOpr(node) => {
                 if let Some(with) = &node.with {
-                    self.preprocess_with.cte_stack.push(Arc::clone(with));
+                    self.preprocess_with.push_with(with);
                 }
             }
             PNode::SetOprList(node) => {
                 if let Some(with) = &node.with {
-                    self.preprocess_with.cte_stack.push(Arc::clone(with));
+                    self.preprocess_with.push_with(with);
                 }
                 self.check_set_opr_select_list(node);
             }
@@ -1455,8 +1468,8 @@ impl Walker<'_, '_> {
             return self.0.leave(PNode::Other);
         }
         let Some(with) = Arc::get_mut(with) else {
-            // A WITH clause shared with an enclosing set operation (CTE, D09.5).
-            self.0.err = Some(blocked("D09.5", "shared WITH clause"));
+            self.0.err =
+                Some(ErrInternal.gen_with_stack("shared WithClause during preprocess", vec![]));
             return false;
         };
         for cte in &mut with.ctes {
@@ -1646,23 +1659,124 @@ impl Walker<'_, '_> {
     /// `SetOprSelectList.Accept`.
     // glue: AST walk (Go Accept)
     fn set_opr_list(&mut self, n: &mut SetOprSelectList) -> bool {
+        fn detach_shared_with(
+            nodes: &mut [SetOprNode],
+            target: &Arc<WithClause>,
+        ) -> Vec<Vec<usize>> {
+            fn rec(
+                nodes: &mut [SetOprNode],
+                target: &Arc<WithClause>,
+                path: &mut Vec<usize>,
+                out: &mut Vec<Vec<usize>>,
+            ) {
+                for (i, node) in nodes.iter_mut().enumerate() {
+                    path.push(i);
+                    match node {
+                        SetOprNode::Select(sel) => {
+                            if sel.with.as_ref().is_some_and(|sw| Arc::ptr_eq(sw, target)) {
+                                sel.with = None;
+                                out.push(path.clone());
+                            }
+                        }
+                        SetOprNode::List(sub) => {
+                            if sub.with.as_ref().is_some_and(|sw| Arc::ptr_eq(sw, target)) {
+                                sub.with = None;
+                                out.push(path.clone());
+                            }
+                            rec(&mut sub.selects, target, path, out);
+                        }
+                        SetOprNode::Unported(_) => {}
+                    }
+                    path.pop();
+                }
+            }
+            let mut out = Vec::new();
+            rec(nodes, target, &mut Vec::new(), &mut out);
+            out
+        }
+        fn reattach_shared_with(
+            nodes: &mut [SetOprNode],
+            paths: &[Vec<usize>],
+            w: &Arc<WithClause>,
+        ) {
+            for path in paths {
+                let mut cur = &mut *nodes;
+                for (depth, &idx) in path.iter().enumerate() {
+                    let is_last = depth + 1 == path.len();
+                    match &mut cur[idx] {
+                        SetOprNode::Select(sel) if is_last => {
+                            sel.with = Some(Arc::clone(w));
+                            break;
+                        }
+                        SetOprNode::List(sub) if is_last => {
+                            sub.with = Some(Arc::clone(w));
+                            break;
+                        }
+                        SetOprNode::List(sub) => {
+                            cur = &mut sub.selects;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        fn get_with_at(nodes: &[SetOprNode], path: &[usize]) -> Option<Arc<WithClause>> {
+            let mut cur = nodes;
+            for (depth, &idx) in path.iter().enumerate() {
+                let is_last = depth + 1 == path.len();
+                match &cur[idx] {
+                    SetOprNode::Select(sel) if is_last => {
+                        return sel.with.as_ref().map(Arc::clone);
+                    }
+                    SetOprNode::List(sub) if is_last => {
+                        return sub.with.as_ref().map(Arc::clone);
+                    }
+                    SetOprNode::List(sub) => cur = &sub.selects,
+                    _ => return None,
+                }
+            }
+            None
+        }
+
         if self.0.enter(PNode::SetOprList(n)) {
             return self.0.leave(PNode::SetOprList(n));
         }
-        if let Some(with) = &mut n.with
-            && !self.with(with)
-        {
-            return false;
+        let mut restore_from: Option<Result<Vec<usize>, Arc<WithClause>>> = None;
+        if let Some(mut with) = n.with.take() {
+            let shared_paths = detach_shared_with(&mut n.selects, &with);
+            let ok = self.with(&mut with);
+            reattach_shared_with(&mut n.selects, &shared_paths, &with);
+            if !ok {
+                n.with = Some(with);
+                return false;
+            }
+            if let Some(first) = shared_paths.first() {
+                drop(with);
+                restore_from = Some(Ok(first.clone()));
+            } else {
+                restore_from = Some(Err(with));
+            }
         }
+        let mut ok = true;
         for sel in &mut n.selects {
-            let ok = match sel {
+            let sel_ok = match sel {
                 SetOprNode::Select(s) => self.select(s),
                 SetOprNode::List(l) => self.set_opr_list(l),
                 SetOprNode::Unported(_) => true,
             };
-            if !ok {
-                return false;
+            if !sel_ok {
+                ok = false;
+                break;
             }
+        }
+        if let Some(r) = restore_from {
+            n.with = match r {
+                Ok(path) => get_with_at(&n.selects, &path),
+                Err(w) => Some(w),
+            };
+        }
+        if !ok {
+            return false;
         }
         if let Some(o) = &mut n.order_by
             && !self.other(|w| w.by_items(&mut o.items))

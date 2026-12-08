@@ -1912,3 +1912,28 @@ pub fn get_table_info(p: &dyn PhysicalPlan) -> Option<&TableInfo> {
         }
     }
 }
+
+impl crate::core::physical_plans::PhysicalCTE {
+    /// `GetPlanCostVer2` implements `PhysicalPlan` interface.
+    // go: PhysicalCTE.GetPlanCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+        let input_rows = get_cardinality(ctx, self, option.cost_flag);
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+        let proj_cost = filter_cost_ver2(
+            option,
+            input_rows,
+            &column2_exprs(&self.sp.schema().columns),
+            cpu_factor,
+        );
+        set_cost(base, proj_cost)
+    }
+}

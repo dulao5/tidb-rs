@@ -399,9 +399,17 @@ fn column_mismatch_global_order_by_limit_and_with_boundary() {
     assert_eq!(p_paren.kind(), PhysicalKind::UnionAll);
     assert_eq!(p_paren.children().len(), 2);
 
-    // WITH clause on set operation remains blocked-by:D09.5 (CTE track).
-    let err = optimize_sql("WITH c AS (SELECT a FROM t1) SELECT a FROM c UNION SELECT a FROM t2")
-        .unwrap_err();
+    // Non-recursive WITH clause on set operation now plans cleanly.
+    let p_with =
+        optimize_sql("WITH c AS (SELECT a FROM t1) SELECT a FROM c UNION SELECT a FROM t2")
+            .unwrap();
+    assert_eq!(p_with.kind(), PhysicalKind::HashAgg);
+
+    // Recursive WITH clause on set operation remains blocked-by:D09.5 until recursive CTE PR.
+    let err = optimize_sql(
+        "WITH RECURSIVE c(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM c WHERE a < 3) SELECT a FROM c UNION SELECT a FROM t2",
+    )
+    .unwrap_err();
     assert_eq!(blocked_by(&err), Some("D09.5"), "{err}");
 }
 

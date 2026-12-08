@@ -42,7 +42,9 @@ impl LogicalOptRule for SemiJoinRewriter {
 impl SemiJoinRewriter {
     // go: SemiJoinRewriter.recursivePlan L1 [M-PLAN, M-CTX]
     fn recursive_plan(&self, ctx: &mut PlanCtx<'_>, p: PlanId) -> Result<PlanId, Error> {
-        // LogicalCTE is not ported yet (D09.5).
+        if ctx.arena.get(p).kind() == LogicalKind::CTE {
+            return Ok(p);
+        }
         let children: Vec<PlanId> = ctx.arena.get(p).children().to_vec();
         let mut new_children = Vec::with_capacity(children.len());
         for child in children {

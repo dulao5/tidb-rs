@@ -364,13 +364,17 @@ impl MaxMinEliminator {
     }
 
     /// eliminateMaxMin tries to convert max/min to Limit+Sort operators.
-    // go: MaxMinEliminator.eliminateMaxMin L2 (Result for blocked propagation; LogicalCTE wait for D09.5)
+    // go: MaxMinEliminator.eliminateMaxMin L2 (Result for blocked propagation)
     fn eliminate_max_min(
         &self,
         ctx: &mut PlanCtx<'_>,
         p: PlanId,
         opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
+        // CTE's logical optimization is independent.
+        if ctx.arena.get(p).kind() == LogicalKind::CTE {
+            return Ok(p);
+        }
         let children = ctx.arena.get(p).children().to_vec();
         let mut new_children = Vec::with_capacity(children.len());
         for child in children {

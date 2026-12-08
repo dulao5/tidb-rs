@@ -4018,3 +4018,212 @@ fn replace_leaf_table_scan_with_local_lookup(
         qb_offset,
     )
 }
+
+/// `PhysicalCTE` is for CTE.
+#[derive(Clone, Debug)]
+pub struct PhysicalCTE {
+    /// Embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+    /// `SeedPlan`: physical plan for the seed part.
+    pub seed_plan: Option<PhysicalPlanRef>,
+    /// `RecurPlan`: physical plan for the recursive part.
+    pub recur_plan: Option<PhysicalPlanRef>,
+    /// `CTE`: shared `CTEClass`.
+    pub cte: crate::logicalop::CTEClassRef,
+    /// `cteAsName`: alias name if given, else CTE name.
+    pub cte_as_name: CIStr,
+    /// `cteName`: CTE name.
+    pub cte_name: CIStr,
+}
+
+impl PhysicalCTE {
+    /// `Init` only assigns type and context.
+    // go: PhysicalCTE.Init L1
+    pub fn init(mut self, ctx: &PlanCtx<'_>, stats: Option<Arc<StatsInfo>>) -> Self {
+        self.sp.base = new_base_physical_plan(ctx, crate::logicalop::TYPE_CTE, 0);
+        self.sp.base.plan.set_stats(stats);
+        self
+    }
+
+    /// `OperatorInfo` implements `dataAccesser` interface.
+    // go: PhysicalCTE.OperatorInfo L1
+    pub fn operator_info(&self, _normalized: bool) -> String {
+        format!("data:CTE_{}", self.cte.lock().id_for_storage)
+    }
+
+    /// Converts this `PhysicalCTE` into a `CTEDefinition` for `EXPLAIN` (clearing `probe_parents`).
+    // glue: (*CTEDefinition)(p) in flat_plan.go
+    pub fn to_cte_definition(&self) -> CTEDefinition {
+        let mut copy = self.clone();
+        copy.sp.base.set_probe_parents(Vec::new());
+        CTEDefinition {
+            sp: copy.sp,
+            seed_plan: copy.seed_plan,
+            recur_plan: copy.recur_plan,
+            cte: copy.cte,
+            cte_as_name: copy.cte_as_name,
+            cte_name: copy.cte_name,
+        }
+    }
+}
+
+impl PhysicalPlan for PhysicalCTE {
+    crate::physical_plan_boilerplate!(CTE, sp);
+
+    /// `ExtractCorrelatedCols` implements `op.PhysicalPlan` interface.
+    // go: PhysicalCTE.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = self
+            .seed_plan
+            .as_deref()
+            .map(extract_correlated_cols4_physical_plan)
+            .unwrap_or_default();
+        if let Some(recur) = self.recur_plan.as_deref() {
+            cor_cols.extend(extract_correlated_cols4_physical_plan(recur));
+        }
+        cor_cols
+    }
+
+    /// `ExplainInfo` implements `Plan` interface.
+    // go: PhysicalCTE.ExplainInfo L1
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        format!(
+            "{}, {}",
+            self.access_object().to_string(),
+            self.operator_info(false)
+        )
+    }
+
+    /// `ExplainID` overrides the `ExplainID`.
+    // go: PhysicalCTE.ExplainID L1
+    fn explain_id(&self, sc: Option<&StatementContext>) -> String {
+        if sc.is_some_and(|s| s.ignore_explain_id_suffix) {
+            return self.tp().to_owned();
+        }
+        format!("{}_{}", self.tp(), self.id())
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalCTE.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalCTE::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `Clone` implements `op.PhysicalPlan` interface.
+    // go: PhysicalCTE.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let sp = self.sp.clone_with_self()?;
+        let seed_plan = match &self.seed_plan {
+            Some(p) => Some(p.clone_plan()?),
+            None => None,
+        };
+        let recur_plan = match &self.recur_plan {
+            Some(p) => Some(p.clone_plan()?),
+            None => None,
+        };
+        Ok(Arc::new(PhysicalCTE {
+            sp,
+            seed_plan,
+            recur_plan,
+            cte: Arc::clone(&self.cte),
+            cte_as_name: self.cte_as_name.clone(),
+            cte_name: self.cte_name.clone(),
+        }))
+    }
+
+    /// `MemoryUsage` returns the memory usage of `PhysicalCTE`.
+    // go: PhysicalCTE.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.sp.memory_usage()
+            + 32
+            + self.cte_as_name.o.len() as i64
+            + self.cte_as_name.l.len() as i64;
+        if let Some(p) = &self.seed_plan {
+            sum += p.memory_usage();
+        }
+        if let Some(p) = &self.recur_plan {
+            sum += p.memory_usage();
+        }
+        sum += self.cte.lock().memory_usage();
+        sum
+    }
+}
+
+/// `CTEDefinition` is CTE definition for `EXPLAIN` (Go: `type CTEDefinition PhysicalCTE`).
+#[derive(Clone, Debug)]
+pub struct CTEDefinition {
+    /// Embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+    /// `SeedPlan`: physical plan for the seed part.
+    pub seed_plan: Option<PhysicalPlanRef>,
+    /// `RecurPlan`: physical plan for the recursive part.
+    pub recur_plan: Option<PhysicalPlanRef>,
+    /// `CTE`: shared `CTEClass`.
+    pub cte: crate::logicalop::CTEClassRef,
+    /// `cteAsName`: alias name if given, else CTE name.
+    pub cte_as_name: CIStr,
+    /// `cteName`: CTE name.
+    pub cte_name: CIStr,
+}
+
+impl PhysicalPlan for CTEDefinition {
+    crate::physical_plan_boilerplate!(CTEDefinition, sp);
+
+    /// `ExplainInfo` overrides the `ExplainInfo`.
+    // go: CTEDefinition.ExplainInfo L1
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        let mut res = if self.recur_plan.is_some() {
+            "Recursive CTE".to_owned()
+        } else {
+            "Non-Recursive CTE".to_owned()
+        };
+        let (has_limit, limit_beg, limit_end) = {
+            let cte = self.cte.lock();
+            (cte.has_limit, cte.limit_beg, cte.limit_end)
+        };
+        if has_limit {
+            let (offset, count) = (limit_beg, limit_end.saturating_sub(limit_beg));
+            match ctx.vars.enable_redact_log.as_str() {
+                tidb_base::errors::RedactLogMarker => {
+                    res.push_str(&format!(", limit(offset:‹{offset}›, count:‹{count}›)"));
+                }
+                tidb_base::errors::RedactLogDisable => {
+                    res.push_str(&format!(", limit(offset:{offset}, count:{count})"));
+                }
+                tidb_base::errors::RedactLogEnable => {
+                    res.push_str(", limit(offset:?, count:?)");
+                }
+                _ => {}
+            }
+        }
+        res
+    }
+
+    /// `ExplainID` overrides the `ExplainID`.
+    // go: CTEDefinition.ExplainID L1
+    fn explain_id(&self, _sc: Option<&StatementContext>) -> String {
+        format!("CTE_{}", self.cte.lock().id_for_storage)
+    }
+
+    /// `MemoryUsage` returns the memory usage of `CTEDefinition`.
+    // go: CTEDefinition.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.sp.memory_usage()
+            + 32
+            + self.cte_as_name.o.len() as i64
+            + self.cte_as_name.l.len() as i64;
+        if let Some(p) = &self.seed_plan {
+            sum += p.memory_usage();
+        }
+        if let Some(p) = &self.recur_plan {
+            sum += p.memory_usage();
+        }
+        sum += self.cte.lock().memory_usage();
+        sum
+    }
+}
