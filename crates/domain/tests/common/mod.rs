@@ -22,10 +22,10 @@ use tidb_model::{ActionCreateTable, ColumnInfo, DBInfo, SchemaDiff, StatePublic,
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 
-type Pairs = BTreeMap<Vec<u8>, Vec<u8>>;
+pub type Pairs = BTreeMap<Vec<u8>, Vec<u8>>;
 
 /// A snapshot: sorted pairs with Go's `kv.Retriever` semantics (forward only).
-pub struct MemSnap(Pairs);
+pub struct MemSnap(pub Pairs);
 
 impl Getter for MemSnap {
     fn get<'a>(

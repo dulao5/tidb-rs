@@ -72,6 +72,7 @@ use tidb_systable::sysvar_cache::SysVarCache;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::bind_info::{BindInfoCache, load_bind_info_snapshot, parse_bind_info_lease};
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::mdl::{
     DEFAULT_MDL_CHECK_LOOK_DURATION, DualStackMdlFilter, MDL_JOB_CACHE_LIMIT, MdlCheckTableInfo,
@@ -326,6 +327,12 @@ pub struct Domain {
     stats_updating: AtomicBool,
     /// Background task handles for `loadStatsWorker`, `asyncLoadHistogram`, and `SubLoadWorker`s.
     stats_loop_handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Cached enabled bindings from `mysql.bind_info` (`#832` Option 2 binding fallback, D13.2).
+    bind_info_cache: Arc<BindInfoCache>,
+    /// Refresh lease for `mysql.bind_info` (`config.performance.bind_info_lease`, default 3s).
+    bind_info_lease: RwLock<Option<Duration>>,
+    /// Background task handle for `load_bind_info_loop`.
+    bind_info_loop_handle: Mutex<Option<JoinHandle<()>>>,
     /// Configurable control-plane metadata read timeouts, priority, and bounded retry policy.
     meta_read_policy: RwLock<MetaReadPolicy>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
@@ -470,6 +477,11 @@ pub fn new_domain_with_lease_and_guard(
         stats_handle: RwLock::new(None),
         stats_updating: AtomicBool::new(false),
         stats_loop_handles: Mutex::new(Vec::new()),
+        bind_info_cache: Arc::new(BindInfoCache::new()),
+        bind_info_lease: RwLock::new(parse_bind_info_lease(
+            &config::get_global_config().performance.bind_info_lease,
+        )),
+        bind_info_loop_handle: Mutex::new(None),
         meta_read_policy: RwLock::new(MetaReadPolicy::default()),
         instance_plan_cache: std::sync::OnceLock::new(),
         upgrade_guard,
@@ -2003,6 +2015,14 @@ impl Domain {
             );
             let _ = reload_or_refuse(None).await?;
         }
+        // Best-effort initial load of `mysql.bind_info` so the first query sees active
+        // bindings immediately without waiting for the first lease tick.
+        if let Err(err) = self.reload_bind_info().await {
+            tidb_base::log_warn!(
+                "initial mysql.bind_info load failed; background loop will retry",
+                "error" => &err,
+            );
+        }
         Ok(())
     }
 
@@ -2062,6 +2082,15 @@ impl Domain {
         if self.stats_lease().is_some() && self.stats_handle().is_none() {
             self.load_and_update_stats_loop(handle)?;
         }
+        if self.bind_info_lease().is_some() {
+            let mut slot = self.bind_info_loop_handle.lock();
+            if slot.is_none() {
+                let domain = Arc::clone(self);
+                *slot = Some(handle.spawn(async move {
+                    domain.load_bind_info_loop().await;
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -2091,6 +2120,7 @@ impl Domain {
             self.info_keeper_handle.lock().take(),
             self.topology_keeper_handle.lock().take(),
             self.gc_old_version_handle.lock().take(),
+            self.bind_info_loop_handle.lock().take(),
         ]
         .into_iter()
         .flatten()
@@ -2139,6 +2169,72 @@ impl Domain {
     // glue: statsLease setter (for tests and server startup)
     pub fn set_stats_lease(&self, lease: Option<Duration>) {
         *self.stats_lease.write() = lease;
+    }
+
+    /// Returns the shared [`BindInfoCache`] holding enabled bindings from `mysql.bind_info`.
+    // glue: D13.2 binding-fallback cache accessor
+    pub fn bind_info_cache(&self) -> Arc<BindInfoCache> {
+        Arc::clone(&self.bind_info_cache)
+    }
+
+    /// Returns the configured `mysql.bind_info` refresh lease (`None` disables the background loop).
+    // glue: D13.2 bind_info_lease getter
+    pub fn bind_info_lease(&self) -> Option<Duration> {
+        *self.bind_info_lease.read()
+    }
+
+    /// Configures the `mysql.bind_info` refresh lease (`None` disables the background loop).
+    // glue: D13.2 bind_info_lease setter (for tests and server startup)
+    pub fn set_bind_info_lease(&self, lease: Option<Duration>) {
+        *self.bind_info_lease.write() = lease;
+    }
+
+    /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan.
+    // glue: D13.2 one-shot mysql.bind_info reload
+    pub async fn reload_bind_info(&self) -> Result<(), Error> {
+        let policy = self.meta_read_policy();
+        if let Some(snapshot) =
+            load_bind_info_snapshot(&self.store, &self.info_cache, &policy).await?
+        {
+            self.bind_info_cache.store(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.
+    // glue: D13.2 periodic mysql.bind_info loader (Option 2 fallback; full LoadBindInfoLoop is D13.2)
+    async fn load_bind_info_loop(self: Arc<Self>) {
+        let mut exit_rx = self.exit_tx.subscribe();
+        if *exit_rx.borrow() {
+            return;
+        }
+        if let Err(err) = self.reload_bind_info().await {
+            tidb_base::log_warn!(
+                "mysql.bind_info reload failed",
+                "error" => &err,
+            );
+        }
+        loop {
+            let Some(lease) = self.bind_info_lease() else {
+                return;
+            };
+            if lease.is_zero() {
+                return;
+            }
+            tokio::select! {
+                _ = wait_watch_true(&mut exit_rx) => return,
+                _ = tokio::time::sleep(lease) => {}
+            }
+            if *exit_rx.borrow() {
+                return;
+            }
+            if let Err(err) = self.reload_bind_info().await {
+                tidb_base::log_warn!(
+                    "mysql.bind_info reload failed",
+                    "error" => &err,
+                );
+            }
+        }
     }
 
     /// Returns whether the background stats updater has been started.
@@ -3349,6 +3445,29 @@ impl DomainAccessor for Domain {
     fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
         self.info_schema()
             .and_then(|is| is.data().incompatible_error_by_id(table_id))
+    }
+
+    // glue: D13.2 binding-fallback fast-path empty check
+    fn has_any_enabled_sql_binding(&self) -> bool {
+        self.bind_info_cache.has_any()
+    }
+
+    // glue: D13.2 binding-fallback lookup via DomainAccessor
+    fn has_enabled_sql_binding(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+        current_db: &str,
+        stmt_tables: &[(String, String)],
+        enable_fuzzy_binding: bool,
+    ) -> bool {
+        self.bind_info_cache.matches(
+            exact_digest,
+            fuzzy_digest,
+            current_db,
+            stmt_tables,
+            enable_fuzzy_binding,
+        )
     }
 }
 

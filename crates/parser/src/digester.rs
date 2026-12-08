@@ -54,6 +54,15 @@ pub fn normalize_digest(sql: &str) -> (String, Digest) {
     (normalized, digest)
 }
 
+/// NormalizeDigestForBinding combines Normalize and DigestNormalized into one method with
+/// additional SQL-binding rules (`IN (?)` -> `IN (...)`, `IN (ROW(...))` -> `IN (...)`).
+// go: NormalizeDigestForBinding L2 (no digester pool: doNormalizeDigestForBinding is inlined)
+pub fn normalize_digest_for_binding(sql: &str) -> (String, Digest) {
+    let normalized = normalize_for_binding_bytes(sql.as_bytes(), false, crate::token_table());
+    let digest = new_digest(Sha256::digest(normalized.as_bytes()).to_vec());
+    (normalized, digest)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TokKind {
     GenericSymbol,
@@ -95,7 +104,7 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
             Err(_) => crate::go_utf8_replace_per_byte(sql),
         };
     }
-    normalize_bytes_inner(sql, redact, false, tt)
+    normalize_bytes_inner(sql, redact, false, false, tt)
 }
 
 /// Normalize raw SQL bytes while keeping optimizer hints (`/*+ ... */`,
@@ -103,11 +112,24 @@ pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
 /// on arbitrary non-UTF-8 wire bytes.
 // go: NormalizeKeepHint L2 (no digester pool: doNormalize is inlined; raw-byte entry point)
 pub fn normalize_keep_hint_bytes(sql: &[u8], tt: &TokenTable) -> String {
-    normalize_bytes_inner(sql, "ON", true, tt)
+    normalize_bytes_inner(sql, "ON", true, false, tt)
 }
 
-// go-part: Normalize (Go sqlDigester.normalize, shared by Normalize / NormalizeKeepHint / NormalizeDigest)
-fn normalize_bytes_inner(sql: &[u8], redact: &str, keep_hint: bool, tt: &TokenTable) -> String {
+/// Normalize raw SQL bytes with SQL-binding rules (`IN (?)` -> `IN (...)`,
+/// `IN (ROW(...))` -> `IN (...)`), matching Go `parser.NormalizeForBinding(sql, keepHint)`.
+// go: NormalizeForBinding L2 (no digester pool: doNormalizeForBinding is inlined; raw-byte entry point)
+pub fn normalize_for_binding_bytes(sql: &[u8], keep_hint: bool, tt: &TokenTable) -> String {
+    normalize_bytes_inner(sql, "ON", keep_hint, true, tt)
+}
+
+// go-part: Normalize (Go sqlDigester.normalize, shared by Normalize / NormalizeKeepHint / NormalizeDigest / NormalizeDigestForBinding)
+fn normalize_bytes_inner(
+    sql: &[u8],
+    redact: &str,
+    keep_hint: bool,
+    for_binding: bool,
+    tt: &TokenTable,
+) -> String {
     let ids = tt.ids();
     let mut lexer = Lexer::new_digester(tt, sql);
     lexer.set_keep_hint(keep_hint);
@@ -175,7 +197,12 @@ fn normalize_bytes_inner(sql: &[u8], redact: &str, keep_hint: bool, tt: &TokenTa
             }
         }
 
-        reduce_lit(&mut tokens, &mut curr, redact);
+        reduce_lit(&mut tokens, &mut curr, redact, for_binding);
+        if for_binding {
+            // Apply binding matching specific rules: IN (?) => IN (...), IN (ROW(...)) => IN (...).
+            reduce_in_list_with_single_literal(&mut tokens, &curr);
+            reduce_in_row_list_with_single_literal(&mut tokens, &curr);
+        }
         tokens.push(curr);
         idx += 1;
     }
@@ -391,12 +418,83 @@ fn is_order_or_group_by(tokens: &[NormTok]) -> bool {
     }
 }
 
+// go-part: Normalize (Go sqlDigester.isGenericRowListsWithIn, part of the lexer-based L2 NormalizeForBinding)
+fn is_generic_row_lists_with_in(tokens: &[NormTok]) -> bool {
+    let n = tokens.len();
+    if n < 9 {
+        return false;
+    }
+    let last9 = &tokens[n - 9..];
+    last9[0].kind == TokKind::Other
+        && last9[0].lit == "in"
+        && last9[1].lit == "("
+        && last9[2].kind == TokKind::Other
+        && last9[2].lit == "row"
+        && last9[3].lit == "("
+        && matches!(
+            last9[4].kind,
+            TokKind::GenericSymbol | TokKind::GenericSymbolList
+        )
+        && last9[5].lit == ")"
+        && last9[6].lit == ","
+        && last9[7].kind == TokKind::Other
+        && last9[7].lit == "row"
+        && last9[8].lit == "("
+}
+
+// go-part: Normalize (Go sqlDigester.reduceInListWithSingleLiteral, IN (?) => IN (...))
+fn reduce_in_list_with_single_literal(tokens: &mut Vec<NormTok>, curr: &NormTok) {
+    let n = tokens.len();
+    if n < 3 || curr.lit != ")" {
+        return;
+    }
+    let last3 = &tokens[n - 3..];
+    if last3[0].kind == TokKind::Other
+        && last3[0].lit == "in"
+        && last3[1].lit == "("
+        && last3[2].kind == TokKind::GenericSymbol
+    {
+        tokens.pop();
+        tokens.push(NormTok {
+            kind: TokKind::GenericSymbolList,
+            lit: "...".to_owned(),
+        });
+    }
+}
+
+// go-part: Normalize (Go sqlDigester.reduceInRowListWithSingleLiteral, IN (ROW(...)) => IN (...))
+fn reduce_in_row_list_with_single_literal(tokens: &mut Vec<NormTok>, curr: &NormTok) {
+    let n = tokens.len();
+    if n < 6 || curr.lit != ")" {
+        return;
+    }
+    let last6 = &tokens[n - 6..];
+    if last6[0].kind == TokKind::Other
+        && last6[0].lit == "in"
+        && last6[1].lit == "("
+        && last6[2].kind == TokKind::Other
+        && last6[2].lit == "row"
+        && last6[3].lit == "("
+        && matches!(
+            last6[4].kind,
+            TokKind::GenericSymbol | TokKind::GenericSymbolList
+        )
+        && last6[5].lit == ")"
+    {
+        tokens.truncate(n - 4);
+        tokens.push(NormTok {
+            kind: TokKind::GenericSymbolList,
+            lit: "...".to_owned(),
+        });
+    }
+}
+
 // go-part: Normalize (Go sqlDigester.reduceLit, part of the lexer-based L2 Normalize)
-fn reduce_lit(tokens: &mut Vec<NormTok>, curr: &mut NormTok, redact: &str) {
+fn reduce_lit(tokens: &mut Vec<NormTok>, curr: &mut NormTok, redact: &str, for_binding: bool) {
     if !is_lit(curr) {
         return;
     }
-    if redact == "MARKER" {
+    if redact == "MARKER" && !for_binding {
         if curr.lit == "?" || curr.lit == "*" {
             return;
         }
@@ -447,6 +545,14 @@ fn reduce_lit(tokens: &mut Vec<NormTok>, curr: &mut NormTok, redact: &str) {
 
     if is_generic_lists(tokens) {
         tokens.truncate(tokens.len() - 4);
+        curr.kind = TokKind::GenericSymbolList;
+        curr.lit = "...".to_owned();
+        return;
+    }
+
+    // IN (ROW(...), ROW(...)) => IN (ROW(...)) -> ultimately IN (...)
+    if for_binding && is_generic_row_lists_with_in(tokens) {
+        tokens.truncate(tokens.len() - 5);
         curr.kind = TokKind::GenericSymbolList;
         curr.lit = "...".to_owned();
         return;

@@ -83,7 +83,7 @@ Go 把同一个 `*Column` 同时放进底层投影的表达式和 schema（子�
 - panic 的恢复：Go 在 `Optimize` 里 `recover`；新栈由路由器统一恢复成 1105（port-block 规则）。
 - `ast.IsReadOnly`（解析器包）原是 `blocked-by:D02.2` 的桩，严格模式默认打开，使每条语句都停在这里；现在按 Go 移植 SELECT（含 `readOnlyChecker` 对用户变量赋值的检查）、集合运算、SHOW 三个分支。为此计划缓存检查器的遍历器 `CNode::Variable` 带上了变量节点。
 - 多语句的 `PointPlanKey`：新栈不路由多语句查询，会话不保存这个值。
-- SQL binding：新栈只在集群没有 binding 时运行（VS1 plan §3.2），`MatchSQLBinding` 永远不匹配，binding 循环和基线演进不会执行。
+- SQL binding（`#832` 方案 2 回退边界）：在完整 `pkg/bindinfo` 移植前，`tidb-domain` 直接通过 KV 快照扫描 `mysql.bind_info` 并按 `bind_info_lease`（默认 `3s`）周期刷新启用中的全局 binding 缓存；`optimize_stmt_plan` 与 `new_plan_cache_key` 在 `tidb_use_plan_baselines = ON` 且命中启用中的全局 binding 时，于任何副作用之前返回 `blocked-by:D13.2`（见 §5.2），由路由器回退（或在严格模式下返回 1235），不再静默忽略 binding。binding 循环和基线演进留待 `D13.2` 完整移植。
 - 非预处理 plan cache（默认关闭）：打开时返回 `blocked-by:D13.1`（plan cache 例外 A3）。
 - alternative logical plan（`tidb_opt_enable_alternative_logical_plans`，默认关闭）：需要语句上下文的构建状态保存 / 恢复（`StmtCtx.SaveLogicalPlanBuildState`，D09.13 继承项 P1-1），打开时返回 `blocked-by:D09.13`；关闭时只有一轮，这一轮的计划就是最优计划。
 - cascades planner：返回 `blocked-by:D09.17`。
@@ -109,6 +109,25 @@ Rust 的 AST 只存字节区间，所以构建器另有 `sql_text`（D09.1 spec 
 - `OptimizeExecStmt` 的构建器只构建 EXECUTE 节点（`buildExecute`），不构建选择列表，不需要原文。
 
 这只是表示方式不同（原文放在包装里，而不是放在每个节点上），行为与 Go 相同：文本协议、PREPARE、EXECUTE 未命中、EXECUTE 命中的列名都和 Go v8.5.8 一致。命中时沿用未命中时放进缓存的列名。会话测试 `expression_columns_are_named_by_their_text` 逐条核对（D05.3 spec §9.4）。
+
+### 5.2 SQL binding 安全回退边界（`#832` 方案 2，D13.2）
+
+在 `pkg/bindinfo` 完整移植完成前，如果集群中存在通过 Go TiDB 创建的启用中全局 SQL binding，新栈绝不能在不知情的情况下静默按无 binding 的路径生成执行计划。
+
+做法：
+
+1. **直接 KV 加载与周期刷新（`crates/domain/src/bind_info.rs`）**：
+   - `Domain::init` 在首次 schema 加载后执行一次尽力而为的 `reload_bind_info`；`Domain::start` 按 `performance.bind_info_lease`（默认 `3s`）启动后台 `load_bind_info_loop`，并在 `Domain::close` 中优雅退出。
+   - 使用与 `stats_kv` 相同的直接只读 KV 快照读取路径（`Storage` + `InfoCache` + `MetaReadPolicy`，`InternalTxnBindInfo`，每 256 行 `yield_now`）；当 `InfoSchema` 未初始化或 `mysql.bind_info` 不存在时（如精简 mock 单元测试），不打开 KV 快照，直接返回空。
+   - 跳过内部锁记录 `builtin_pseudo_sql_for_bind_lock`（及 `source = 'builtin'`），按 `(update_time, create_time)` 升序归并同一 `(sql_digest, bind_sql)` 的多条历史行（对齐 Go `LoadFromStorageToCache` / `merge` / `removeDeletedBindings`），仅保留最终状态为 `enabled` 或 `using` 的记录；若历史行 `sql_digest` 为空则按 `DigestNormalized(original_sql)` 补算。
+2. **解析与匹配规则（`crates/parser/src/digester.rs`、`restore.rs`、`bind_norm.rs`）**：
+   - 移植 `NormalizeDigestForBinding`（含 `IN (?) -> IN (...)`、`IN (ROW(...)) -> IN (...)`、`IN (ROW(...), ROW(...)) -> IN (...)`）以及 binding 专用的 AST 还原 `RestoreWithDefaultDB` / `RestoreWithoutDB`（无字符集前缀、二元运算符两侧加空格、跳过尚未移植的 `table_hints`、跟踪 CTE 名称不加默认库前缀）与 `CollectTableNames`。
+   - 优先按 Go 的 `fuzzyDigest` + `fuzzyMatchBindingTableName` 匹配（自动兼容未限定库名 `SELECT * FROM t` 与限定库名 `SELECT * FROM test.t`，并遵守 `tidb_opt_enable_fuzzy_binding` 控制 `*`.`t` 通配 binding）；若某条 `bind_sql` 当前无法被 Rust 解析器解析，则退回到精确 `sql_digest` 集合匹配，保证仍能拦截。
+   - 无启用中的 binding 时通过 `DomainAccessor::has_any_enabled_sql_binding()` 做 O(1) 快路径短路，不产生额外 AST 还原或哈希开销。
+3. **规划器拦截点与无副作用保证**：
+   - `optimize_stmt_plan`：位于 `try_fast_plan` 返回 `None` 之后、`advise_txn_warmup` / `try_add_extra_limit` / 非预处理 plan cache / `optimize` 之前（与 Go `Optimize` 中 `TryFastPlan` 先于 `MatchSQLBinding` 的顺序一致）。
+   - `new_plan_cache_key`：位于缓存键构建最前端（对齐 Go `MatchSQLBindingForPlanCache`），确保已缓存的预处理语句在集群新创建全局 binding 后，下次 `EXECUTE` 不会继续命中旧缓存计划。
+   - 当 `tidb_use_plan_baselines = OFF` 时跳过检查，与 Go 一致不拦截；命中时返回 `blocked-by:D13.2`（`--new-stack fallback` 下由路由器回退，`--new-stack strict` 下返回错误 1235）。
 
 ## 7. PREPARE 使用同一个规划上下文
 

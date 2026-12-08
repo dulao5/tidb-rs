@@ -468,6 +468,7 @@ fn plan_cache_key_isolates_users_and_avoids_user_host_collisions() {
         &PlanCacheKeyEnv {
             domain_is: None,
             stats_handle: None,
+            domain_accessor: None,
         },
     )
     .unwrap();
@@ -481,6 +482,7 @@ fn plan_cache_key_isolates_users_and_avoids_user_host_collisions() {
         &PlanCacheKeyEnv {
             domain_is: None,
             stats_handle: None,
+            domain_accessor: None,
         },
     )
     .unwrap();

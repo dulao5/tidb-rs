@@ -278,6 +278,7 @@ pub fn get_plan_from_plan_cache(
             &PlanCacheKeyEnv {
                 domain_is,
                 stats_handle: parts.stats_handle.as_deref(),
+                domain_accessor: parts.domain_accessor.as_deref(),
             },
         )?;
         binding = b;

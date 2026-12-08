@@ -34,6 +34,7 @@ pub mod ast_ddl;
 pub mod ast_misc;
 /// `pkg/parser/auth`: user and role identities (block D02.3).
 pub mod auth;
+mod bind_norm;
 #[allow(missing_docs)]
 mod charset;
 /// `pkg/parser/duration`: TTL job interval durations (block D02.3).
@@ -108,7 +109,16 @@ pub fn normalize_keep_hint_bytes(sql: &[u8]) -> String {
     digester::normalize_keep_hint_bytes(sql, token_table())
 }
 
-pub use digester::{Digest, digest_normalized, new_digest, normalize_digest};
+/// Normalize a SQL statement with SQL-binding rules (`IN (?)` -> `IN (...)`,
+/// `IN (ROW(...))` -> `IN (...)`), matching Go `parser.NormalizeForBinding(sql, keepHint)`.
+pub fn normalize_for_binding(sql: &str, keep_hint: bool) -> String {
+    digester::normalize_for_binding_bytes(sql.as_bytes(), keep_hint, token_table())
+}
+
+pub use bind_norm::{collect_table_names, normalize_stmt_for_binding};
+pub use digester::{
+    Digest, digest_normalized, new_digest, normalize_digest, normalize_digest_for_binding,
+};
 
 /// Normalize a MySQL/TiDB charset name for parser encoding lookup: ASCII-lowercases and maps
 /// `"utf8mb3"` to `"utf8"` (matching Go `pkg/parser/yy_parser.go` / `charset.FindEncoding`).

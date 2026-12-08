@@ -10,6 +10,7 @@
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
+pub mod bind_info;
 pub mod domain;
 pub mod domain_sysvars;
 pub mod infosync;
@@ -22,6 +23,10 @@ pub mod stats_kv;
 pub mod syncer;
 pub mod upgrade_guard;
 
+pub use bind_info::{
+    BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot,
+    DEFAULT_BIND_INFO_LEASE, load_bind_info_snapshot, parse_bind_info_lease,
+};
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, DEFAULT_STATS_LEASE,
     Domain, DomainInitConfig, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,

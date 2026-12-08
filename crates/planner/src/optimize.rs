@@ -11,10 +11,12 @@
 //! plan with the same context.
 //!
 //! Boundaries on the way (each explicit, see the spec `specs/D09.13-optimizer/spec.md`):
-//! SQL bindings (the new stack runs only without bindings, VS1 plan §3.2), the non-prepared
-//! plan cache (D13.1, off by default), the alternative logical plan rounds
-//! (`tidb_opt_enable_alternative_logical_plans`, off by default: they need the statement
-//! context's build-state save / restore), the cascades planner (D09.17), the debug trace.
+//! SQL bindings (`D13.2` Option 2 fallback: enabled bindings in `mysql.bind_info` matching the
+//! statement return `blocked-by:D13.2` before any side effect so the router falls back or
+//! returns error 1235 in strict mode), the non-prepared plan cache (D13.1, off by default),
+//! the alternative logical plan rounds (`tidb_opt_enable_alternative_logical_plans`, off by
+//! default: they need the statement context's build-state save / restore), the cascades
+//! planner (D09.17), the debug trace.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -229,9 +231,10 @@ fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Resu
 /// preprocessing (`OptimizeExecStmt`). Differences, all boundaries or recorded in the spec:
 /// Go's `recover` of a panic is the router's (it answers error 1105, port-block rules); the
 /// session keeps no `PointPlanKey` value (multi-statement point plans are not routed to the
-/// new stack); SQL bindings: the new stack runs only when the cluster has none (VS1 plan
-/// §3.2), so `MatchSQLBinding` never matches; the non-prepared plan cache is a boundary.
-// go: Optimize L2 (panics: the router's recovery; bindings never match on the new stack, VS1 plan §3.2; the non-prepared plan cache is blocked-by:D13.1)
+/// new stack); SQL bindings: when `mysql.bind_info` has an enabled binding matching the
+/// statement (`tidb_use_plan_baselines = ON`), `optimize_stmt_plan` returns `blocked-by:D13.2`
+/// before any side effect (`#832` Option 2); the non-prepared plan cache is a boundary.
+// go: Optimize L2 (panics: the router's recovery; matched bindings return blocked-by:D13.2; the non-prepared plan cache is blocked-by:D13.1)
 pub fn optimize_stmt(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
@@ -368,6 +371,62 @@ fn optimize_stmt_body(
     res
 }
 
+/// Checks whether `mysql.bind_info` has an enabled global SQL binding matching `stmt` when
+/// `tidb_use_plan_baselines` is ON, returning `blocked-by:D13.2` before any side effect so
+/// the router falls back (or returns error 1235 in strict mode) instead of silently planning
+/// without the binding (`#832` Option 2).
+// glue: D13.2 binding-fallback check before full pkg/bindinfo port
+pub(crate) fn check_sql_binding_fallback(
+    vars: &SessionVars,
+    domain_accessor: Option<&dyn tidb_sessionctx::context::DomainAccessor>,
+    stmt: &Stmt,
+    stmt_db_override: Option<&str>,
+) -> Result<(), Error> {
+    if !vars.use_plan_baselines {
+        return Ok(());
+    }
+    let Some(accessor) = domain_accessor else {
+        return Ok(());
+    };
+    if !accessor.has_any_enabled_sql_binding() {
+        return Ok(());
+    }
+    if !matches!(stmt, Stmt::Select(_) | Stmt::SetOpr(_) | Stmt::Explain(_)) {
+        return Ok(());
+    }
+    let current_db = stmt_db_override
+        .filter(|db| !db.is_empty())
+        .unwrap_or(&vars.current_db);
+    let exact_digest = tidb_parser::normalize_stmt_for_binding(stmt, current_db, false)
+        .map(|(_, d)| d)
+        .or_else(|| {
+            let orig = &vars.stmt_ctx().original_sql;
+            if orig.is_empty() {
+                None
+            } else {
+                Some(
+                    tidb_parser::normalize_digest_for_binding(orig)
+                        .1
+                        .string()
+                        .to_owned(),
+                )
+            }
+        });
+    let fuzzy_digest =
+        tidb_parser::normalize_stmt_for_binding(stmt, current_db, true).map(|(_, d)| d);
+    let stmt_tables = tidb_parser::collect_table_names(stmt);
+    if accessor.has_enabled_sql_binding(
+        exact_digest.as_deref(),
+        fuzzy_digest.as_deref(),
+        current_db,
+        &stmt_tables,
+        vars.enable_fuzzy_binding,
+    ) {
+        return Err(blocked("D13.2", "SQL bindings (mysql.bind_info)"));
+    }
+    Ok(())
+}
+
 /// `Optimize` from the fast plan on (inside the strict-mode TiFlash defer).
 // go-part: Optimize (the fast plan, bindings, plan cache and optimize) L2 (see optimize_stmt)
 fn optimize_stmt_plan(
@@ -386,13 +445,14 @@ fn optimize_stmt_plan(
             return Ok((OptimizedPlan::Physical(fp), names));
         }
     }
+    check_sql_binding_fallback(ctx.vars, ctx.domain_accessor.as_deref(), node.node, None)?;
     if let Some(warmup) = &ctx.advise_txn_warmup {
         warmup()?;
     }
 
     let enable_use_binding = ctx.vars.use_plan_baselines;
-    // binding, match, scope := bindinfo.MatchSQLBinding(sctx, stmtNode): no binding on the
-    // new stack (VS1 plan §3.2), so nothing matches.
+    // Matched bindings have already returned `blocked("D13.2", ...)` above before any side
+    // effects (`advise_txn_warmup`, `try_add_extra_limit`, non-prepared plan cache, optimize).
     let matched = false;
     let is_stmt_node = true;
     let use_binding = enable_use_binding && is_stmt_node && matched;

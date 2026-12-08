@@ -1081,6 +1081,7 @@ fn plan_cache_key_distinguishes_parse_sql_mode() {
         let env = PlanCacheKeyEnv {
             domain_is: None,
             stats_handle: None,
+            domain_accessor: None,
         };
         let (_, ok1, r1) = new_plan_cache_key(&mut v, &mut s_old, &env).unwrap();
         let (_, ok2, r2) = new_plan_cache_key(&mut v, &mut s_new, &env).unwrap();

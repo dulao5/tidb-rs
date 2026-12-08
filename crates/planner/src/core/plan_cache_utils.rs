@@ -1163,6 +1163,8 @@ pub struct PlanCacheKeyEnv<'a> {
     pub domain_is: Option<&'a dyn InfoSchemaLookup>,
     /// The domain's read-only statistics handle (`None`: no stats handle, version 0).
     pub stats_handle: Option<&'a tidb_statistics::handle::Handle>,
+    /// The domain accessor for `mysql.bind_info` fallback checks (`None`: no binding check).
+    pub domain_accessor: Option<&'a dyn tidb_sessionctx::context::DomainAccessor>,
 }
 
 /// NewPlanCacheKey creates the plan cache key for this statement.
@@ -1172,17 +1174,24 @@ pub struct PlanCacheKeyEnv<'a> {
 ///
 /// The key is written into `stmt.cache_key` (the statement's reusable buffer); returns
 /// `(binding, cacheable, reason)`. Fields the new stack does not carry take the value Go has
-/// in the same situation: no binding (bindinfo, D13.2: `MatchSQLBindingForPlanCache` finds
-/// none), no user identity (the session has none: Go's nil `User` in tests, empty names),
-/// the statistics version 0 of tables without a statistics handle (pseudo statistics), no
-/// dirty table (`TblInfo2UnionScan`, the write path).
-// go: NewPlanCacheKey L2 (writes into the statement's key buffer; bindings, user identity, statistics versions and dirty tables take Go's values when they are absent)
+/// in the same situation: when `mysql.bind_info` has an enabled binding matching the prepared
+/// statement (`tidb_use_plan_baselines = ON`), this returns `blocked-by:D13.2` before hitting
+/// or building a cached plan (`#832` Option 2); otherwise `binding` is empty. User identity
+/// (the session has none: Go's nil `User` in tests, empty names), statistics version 0 of
+/// tables without a statistics handle (pseudo statistics), and no dirty table
+/// (`TblInfo2UnionScan`, the write path) take Go's absent values.
+// go: NewPlanCacheKey L2 (writes into the statement's key buffer; matched bindings return blocked-by:D13.2; user identity, statistics versions and dirty tables take Go's values when they are absent)
 pub fn new_plan_cache_key(
     vars: &mut SessionVars,
     stmt: &mut PlanCacheStmt,
     env: &PlanCacheKeyEnv<'_>,
 ) -> Result<(String, bool, String), Error> {
-    // binding, ignored := bindinfo.MatchSQLBindingForPlanCache(...): no bindings (D13.2).
+    crate::optimize::check_sql_binding_fallback(
+        vars,
+        env.domain_accessor,
+        &stmt.prepared_ast.stmt,
+        Some(&stmt.stmt_db),
+    )?;
     let binding = String::new();
 
     // In rc or for update read, we need the latest schema version to decide whether we need to

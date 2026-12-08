@@ -1330,6 +1330,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
             &PlanCacheKeyEnv {
                 domain_is: Some(&*is_dyn),
                 stats_handle: Some(&sh),
+                domain_accessor: None,
             },
         )
         .unwrap();
