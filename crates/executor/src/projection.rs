@@ -225,6 +225,32 @@ impl Executor for ProjectionExec {
     fn as_projection(&self) -> Option<&ProjectionExec> {
         Some(self)
     }
+    // glue: N13 live schema accessor propagating dynamic VARCHAR flen across direct column projections
+    fn runtime_schema(&self) -> tidb_expression::Schema {
+        let mut schema = self.schema();
+        if let ([child], Some(helper)) =
+            (self.all_children(), &self.evaluator_suit.column_swap_helper)
+        {
+            let child_schema = child.runtime_schema();
+            for (&input_idx, output_idxes) in &helper.input_idx_to_output_idxes {
+                if let Some(c_col) = child_schema.columns.get(input_idx)
+                    && tidb_types::etc::is_type_varchar(c_col.ret_type.get_type())
+                {
+                    let flen = c_col.ret_type.get_flen();
+                    for &out_idx in output_idxes {
+                        if let Some(out_col) = schema.columns.get_mut(out_idx)
+                            && tidb_types::etc::is_type_varchar(out_col.ret_type.get_type())
+                            && flen > out_col.ret_type.get_flen()
+                        {
+                            let c = Arc::make_mut(out_col);
+                            Arc::make_mut(&mut c.ret_type).set_flen(flen);
+                        }
+                    }
+                }
+            }
+        }
+        schema
+    }
 
     /// Open implements the Executor Open interface.
     // go: ProjectionExec.Open L2 (no failpoint)

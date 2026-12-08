@@ -33,6 +33,7 @@ pub use logical_mem_table::LogicalMemTable;
 pub use logical_projection::LogicalProjection;
 pub use logical_schema_producer::LogicalSchemaProducer;
 pub use logical_selection::LogicalSelection;
+pub use logical_show::{LogicalShow, ShowContents};
 pub use logical_sort::LogicalSort;
 pub use logical_table_dual::LogicalTableDual;
 pub use logical_top_n::LogicalTopN;

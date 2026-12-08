@@ -1221,7 +1221,8 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::TableDual
             | LogicalKind::Window
             | LogicalKind::Join
-            | LogicalKind::MemTable => return None,
+            | LogicalKind::MemTable
+            | LogicalKind::Show => return None,
         }
         cur_child = next_child(child);
     }

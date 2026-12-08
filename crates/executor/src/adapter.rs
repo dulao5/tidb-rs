@@ -93,8 +93,12 @@ impl RecordSet {
     // go: recordSet.Fields L2 (the statement and the session are passed in)
     pub fn fields(&mut self, stmt: &ExecStmt, sctx: &dyn SessionContext) -> &[ResultField] {
         if self.fields.is_empty() {
+            let schema = self
+                .executor
+                .as_deref()
+                .map_or_else(|| self.schema.clone(), |e| e.runtime_schema());
             self.fields = col_names2_result_fields(
-                &self.schema,
+                &schema,
                 &stmt.output_names,
                 &sctx.get_session_vars().current_db,
             );
@@ -167,6 +171,7 @@ impl RecordSet {
         if !self.finished {
             self.finished = true;
             if let Some(e) = self.executor.as_deref_mut() {
+                self.schema = e.runtime_schema();
                 result = exec::close(e).await;
             }
             // resetCTEStorageMap: the CTE storages are created by the CTE executors only,
@@ -1067,8 +1072,8 @@ impl ExecStmt {
         // Record diagnostic information for DML statements
         let record_last_query = match self.stmt_node.as_deref() {
             Some(ast::Stmt::Select(_)) => true,
-            // ShowStmt (not SHOW SESSION_STATES), ExecuteStmt and the DML nodes: the new
-            // stack runs SELECT only (VS1 router).
+            Some(ast::Stmt::Show(s)) if s.tp != ast::ShowStmtType::SessionStates => true,
+            // ExecuteStmt and the DML nodes: not routed directly here.
             _ => false,
         };
         if record_last_query {

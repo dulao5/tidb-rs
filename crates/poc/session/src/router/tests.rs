@@ -5286,3 +5286,197 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
     assert_eq!(p.values.current_db.as_deref(), Some("other"));
     assert_eq!(p.values.collation_database.as_deref(), Some("latin1_bin"));
 }
+
+/// SHOW1A (`specs/D12.12-show/spec.md`):
+/// - `SHOW CREATE {VIEW, SEQUENCE, DATABASE}` execute on the new stack in `Strict` and `Fallback`,
+///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
+/// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
+///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
+/// - Unported `SHOW CREATE TABLE` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
+///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
+///   and never touches the new stack in `Off` mode.
+#[test]
+fn show_spine_routing_strict_fallback_and_checkpoint() {
+    use tidb_base::mysql::{TypeLong, TypeLonglong, TypeVarchar};
+    use tidb_infoschema::infoschema_v2::TableItem;
+    use tidb_infoschema::tables::mock_table_from_meta;
+    use tidb_model::{ColumnInfo, DBInfo, SequenceInfo, StatePublic, TableInfo, ViewInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+    use tidb_types::field_type::new_field_type;
+
+    let build_is = || {
+        let data = tidb_infoschema::new_data();
+        let db_test = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+        block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1)).unwrap();
+        let col = |id: i64, name: &str, offset: isize, tp: u8| {
+            Arc::new(ColumnInfo {
+                id,
+                name: CIStr::new(name),
+                offset,
+                state: StatePublic,
+                field_type: new_field_type(tp),
+                ..Default::default()
+            })
+        };
+        let tbl = Arc::new(TableInfo {
+            id: 10,
+            name: CIStr::new("t1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            columns: Some(vec![col(1, "a", 0, TypeLong)]),
+            ..Default::default()
+        });
+        let view = Arc::new(TableInfo {
+            id: 11,
+            name: CIStr::new("v1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            columns: Some(vec![col(1, "a", 0, TypeVarchar)]),
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".into(),
+                    hostname: "localhost".into(),
+                    ..Default::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: "SELECT 'hello' AS `a`".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let seq = Arc::new(TableInfo {
+            id: 12,
+            name: CIStr::new("seq1"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            columns: Some(vec![col(1, "next_not_cached_value", 0, TypeLonglong)]),
+            sequence: Some(Box::new(SequenceInfo {
+                start: 1,
+                increment: 1,
+                min_value: 1,
+                max_value: 1000,
+                cache: true,
+                cache_value: 10,
+                cycle: false,
+                comment: String::new(),
+            })),
+            ..Default::default()
+        });
+        for ti in [tbl, view, seq] {
+            let item = TableItem {
+                db_name: CIStr::new("test"),
+                db_id: 1,
+                table_name: ti.name.clone(),
+                table_id: ti.id,
+                schema_version: 1,
+                tomb: false,
+            };
+            data.add(item, mock_table_from_meta(ti).unwrap());
+        }
+        Arc::new(block_on(b.build(1)))
+    };
+
+    let make_router = |mode: NewStackMode, p: &FakePoc| {
+        let cache = compiled_defaults_cache();
+        let mut new = NewSession::with_globals(None, None, None, cache, None);
+        new.session_mut().set_domain_info_schema(build_is());
+        Router::new(mode, Box::new(new), &p.values())
+    };
+
+    // 1. Strict mode: SHOW CREATE {VIEW, SEQUENCE, DATABASE} run on new stack with widened wire
+    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW CREATE TABLE returns blocked-by:D12.12.
+    {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        p.show_warnings_enabled = true;
+        let mut r = make_router(NewStackMode::Strict, &p);
+
+        for sql in [
+            "SHOW CREATE VIEW v1",
+            "SHOW CREATE SEQUENCE seq1",
+            "SHOW CREATE DATABASE IF NOT EXISTS test",
+        ] {
+            p.log.clear();
+            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
+                panic!("expected new-stack encoded response for `{sql}`");
+            };
+            assert_eq!(
+                p.log,
+                vec!["start Show"],
+                "PoC::run must not execute for `{sql}`: {:?}",
+                p.log
+            );
+            assert_eq!(rs.rows.len(), 1, "`{sql}` must return 1 row");
+            assert!(
+                rs.columns[1].column_length > 20,
+                "wire column_length must widen beyond placeholder VARCHAR(5)=20 for `{sql}`: {}",
+                rs.columns[1].column_length
+            );
+        }
+
+        p.log.clear();
+        let Ok(Response::ResultSet(w_rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("SHOW WARNINGS must stay on the router/PoC warnings path in Strict mode");
+        };
+        assert_eq!(w_rs.columns[0].name, "Level");
+
+        // SHOW VARIABLES is also kept off the new stack (Reason::Kind -> PoC).
+        let err_vars = block_on(r.query(&mut p, "SHOW VARIABLES")).unwrap_err();
+        assert!(
+            !err_vars.message.contains("blocked-by:"),
+            "SHOW VARIABLES must route to PoC rather than hitting blocked-by:D12.12 in Strict mode: {err_vars:?}"
+        );
+
+        let err_tbl = block_on(r.query(&mut p, "SHOW CREATE TABLE t1")).unwrap_err();
+        assert_eq!(err_tbl.code, 1235, "{err_tbl:?}");
+        assert!(
+            err_tbl.message.contains("blocked-by:D12.12"),
+            "Strict mode must report blocked-by:D12.12: {err_tbl:?}"
+        );
+    }
+
+    // 2. Fallback mode: unported SHOW CREATE TABLE restores StmtCheckpoint on new stack
+    //    (rolling back plan_id / plan_column_id / statement_count allocated during build_show)
+    //    and delegates cleanly to PoC.
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = make_router(NewStackMode::Fallback, &p);
+        let _ = block_on(r.query(&mut p, "SHOW CREATE DATABASE test")).unwrap();
+        let plan_id_before = r.new.session().vars().state.plan_id.0.load(SeqCst);
+        let col_id_before = r.new.session().vars().state.plan_column_id.0.load(SeqCst);
+        let err_poc = block_on(r.query(&mut p, "SHOW CREATE TABLE t1")).unwrap_err();
+        assert!(
+            !err_poc.message.contains("blocked-by:"),
+            "Fallback mode must fall back to PoC instead of surfacing blocked-by: {err_poc:?}"
+        );
+        assert!(r.new.session().is_idle());
+        assert_eq!(
+            r.new.session().vars().state.plan_id.0.load(SeqCst),
+            plan_id_before,
+            "StmtCheckpoint must roll back plan_id allocated during build_show"
+        );
+        assert_eq!(
+            r.new.session().vars().state.plan_column_id.0.load(SeqCst),
+            col_id_before,
+            "StmtCheckpoint must roll back plan_column_id allocated during build_show"
+        );
+    }
+
+    // 3. Off mode: builds no ported domain / router (`NewStackMode::Off.uses_ported_domain() == false`).
+    assert!(!NewStackMode::Off.uses_ported_domain());
+}

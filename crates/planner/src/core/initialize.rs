@@ -28,8 +28,8 @@ use crate::core::physical_plans::{
     BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalHashAgg, PhysicalHashJoin,
     PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin,
     PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
+    PhysicalSelection, PhysicalShow, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -174,6 +174,20 @@ impl PhysicalLimit {
         self.sp.base = new_base_physical_plan(ctx, TypeLimit, offset);
         self.sp.base.set_children_req_props(props);
         self.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalShow {
+    /// Init initializes PhysicalShow.
+    // go: PhysicalShow.Init L1 [M-SELF, M-CTX]
+    pub fn init(mut self, ctx: &PlanCtx<'_>) -> PhysicalShow {
+        self.sp.base = new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeShow, 0);
+        // Just use pseudo stats to avoid panic.
+        self.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
         self
     }
 }

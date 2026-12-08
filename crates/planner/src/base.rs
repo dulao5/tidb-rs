@@ -66,6 +66,8 @@ pub enum LogicalKind {
     Join,
     /// `*logicalop.LogicalMemTable`.
     MemTable,
+    /// `*logicalop.LogicalShow`.
+    Show,
 }
 
 /// Physical operator kinds (`M-IFACE`). Variants are added with the operators.
@@ -122,6 +124,8 @@ pub enum PhysicalKind {
     Explain,
     /// `*PhysicalMemTable`.
     MemTable,
+    /// `*PhysicalShow`.
+    Show,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →

@@ -123,7 +123,7 @@ fn write_string(out: &mut Vec<u8>, s: &[u8]) {
 /// `format.OutputFormat`: escapes `\0`, `'`, `\n`, `\r`; iterates runes, so an invalid
 /// UTF-8 byte becomes U+FFFD.
 // go: pkg/parser/format/format.go OutputFormat L1
-fn output_format(s: &[u8]) -> String {
+pub fn output_format(s: &[u8]) -> String {
     let mut buf = String::new();
     for r in tidb_base::gostd::runes(s) {
         match r {

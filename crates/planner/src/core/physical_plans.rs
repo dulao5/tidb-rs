@@ -3504,6 +3504,36 @@ impl PhysicalPlan for PhysicalMemTable {
     }
 }
 
+/// PhysicalShow represents a show plan.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalShow {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// The embedded `logicalop.ShowContents`.
+    pub contents: crate::logicalop::ShowContents,
+
+    /// Extractor.
+    pub extractor: Option<Arc<crate::core::show_predicate_extractor::ShowBaseExtractor>>,
+}
+
+impl PhysicalPlan for PhysicalShow {
+    crate::physical_plan_boilerplate!(Show, sp);
+
+    /// CloneForPlanCache: PhysicalShow is un-cacheable (`BasePhysicalPlan.CloneForPlanCache`).
+    // glue: A3 spec §3.3 (PhysicalShow is un-cacheable)
+    fn instance_cacheable(&self) -> bool {
+        false
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalShow
+    // go: PhysicalShow.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        const SIZE_OF_INTERFACE: i64 = 16;
+        self.sp.memory_usage() + self.contents.memory_usage() + SIZE_OF_INTERFACE
+    }
+}
+
 /// PhysicalTableDual is the physical operator of dual.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalTableDual {

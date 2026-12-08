@@ -15,13 +15,12 @@ use tidb_base::gofmt::Arg;
 use tidb_base::gostd::json::append_string_opts;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::kv;
-use tidb_base::mysql::{MaxBlobWidth, TypeBlob, TypeString, TypeVarchar, UnsignedFlag};
+use tidb_base::mysql::{MaxBlobWidth, TypeString};
 use tidb_base::texttree::pretty_identifier;
 use tidb_execdetails::execdetails::{
     BasicRuntimeStats, CopRuntimeStats, RootRuntimeStats, RuntimeStatsColl,
 };
-use tidb_expression::{Column, Schema, new_schema};
-use tidb_infoschema::metadef::InformationSchemaName;
+use tidb_expression::{Schema, new_schema};
 use tidb_infoschema::tables::find_primary_index;
 use tidb_memory::tracker::Tracker;
 use tidb_model::TableCacheStatusDisable;
@@ -30,18 +29,15 @@ use tidb_observe::tipb_explain::marshal_explain_data;
 use tidb_parser::ast::{
     self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt, UseStmt,
 };
-use tidb_parser::model::CIStr;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::datum::Datum;
-use tidb_types::etc::FieldType;
 use tidb_types::explain_format::{
     ExplainFormatBinary, ExplainFormatBrief, ExplainFormatCostTrace, ExplainFormatDOT,
     ExplainFormatHint, ExplainFormatPlanCache, ExplainFormatROW, ExplainFormatTiDBJSON,
     ExplainFormatTraditional, ExplainFormatTrueCardCost, ExplainFormatVerbose,
 };
-use tidb_types::field_name::{FieldName, NameSlice};
-use tidb_types::field_type::default_charset_for_type;
+use tidb_types::field_name::NameSlice;
 
 use crate::PhysicalPlanRef;
 use crate::base::{AccessObject, PhysicalKind, PhysicalPlan};
@@ -627,41 +623,6 @@ fn apply_build_writes(
     Ok(())
 }
 
-/// Helper matching Go `buildColumnWithName` (`pkg/planner/core/planbuilder.go:3603`) for EXPLAIN
-/// schema columns.
-// glue: helper matching buildColumnWithName for Explain.prepareSchema
-fn build_explain_column_with_name(
-    table_name: &str,
-    name: &str,
-    tp: u8,
-    size: isize,
-) -> (Arc<Column>, Arc<FieldName>) {
-    let (mut cs, mut cl) = default_charset_for_type(tp);
-    let mut flag = UnsignedFlag;
-    if tp == TypeVarchar || tp == TypeBlob {
-        cs = "utf8mb4";
-        cl = "utf8mb4_bin";
-        flag = 0;
-    }
-    let mut field_type = FieldType::default();
-    field_type.set_type(tp);
-    field_type.set_charset(cs);
-    field_type.set_collate(cl);
-    field_type.set_flen(size);
-    field_type.set_flag(flag);
-    let col = Arc::new(Column {
-        ret_type: Arc::new(field_type),
-        ..Default::default()
-    });
-    let field_name = Arc::new(FieldName {
-        db_name: InformationSchemaName.clone(),
-        tbl_name: CIStr::new(table_name),
-        col_name: CIStr::new(name),
-        ..Default::default()
-    });
-    (col, field_name)
-}
-
 /// Explain represents an explain plan.
 #[derive(Clone, Default)]
 pub struct Explain {
@@ -841,8 +802,12 @@ impl Explain {
         let mut cols = Vec::with_capacity(field_names.len());
         let mut names = Vec::with_capacity(field_names.len());
         for &field_name in field_names {
-            let (col, name) =
-                build_explain_column_with_name("", field_name, TypeString, MaxBlobWidth);
+            let (col, name) = crate::core::planbuilder::build_column_with_name(
+                "",
+                field_name,
+                TypeString,
+                MaxBlobWidth,
+            );
             cols.push(col);
             names.push(name);
         }

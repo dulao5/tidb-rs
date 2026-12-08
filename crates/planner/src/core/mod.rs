@@ -67,6 +67,7 @@ pub mod rule_predicate_simplification;
 pub mod rule_result_reorder;
 pub mod rule_topn_push_down;
 pub mod rule_util;
+pub mod show_predicate_extractor;
 pub mod stats;
 pub mod task;
 pub mod task_base;

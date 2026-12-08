@@ -33,6 +33,7 @@ tidb-types = { workspace = true }
 tidb-execdetails = { workspace = true }
 tidb-memory = { workspace = true }
 tidb-model = { workspace = true }
+tidb-privilege = { workspace = true }
 tidb-metrics = { workspace = true }
 tidb-infoschema = { workspace = true }
 # The statements summary (its reader, and the statements the adapter adds to it).
