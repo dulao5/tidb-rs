@@ -2,8 +2,9 @@
 //! (`specs/D04.1-privilege/spec.md` §3.2 matrix, §5.2, §5.3 item 1, §6.1 D1/D3/D4):
 //! - R29: unauthorized queries without column references (`SELECT 1`, `COUNT(*)`, `SUM(1)`,
 //!   PointGet overflow `IsTableDual`) are rejected with `1142` / `1143`.
-//! - R30: users with zero `SELECT` privilege on a table receive `1142` (`for table 't'`)
-//!   before `1143` (`for column 'a' in table 't'`), closing the `1143` vs `1142` existence oracle.
+//! - R30: users with zero `SELECT` privilege on a table or view receive `1142` (`for table 't'`)
+//!   before `1143` (`for column 'a' in table 't'`) and before inner view expansion errors (`1356`
+//!   `ErrViewInvalid`), closing the `1143`/`1356` vs `1142` existence and view-validity oracles.
 //! - R31: missing-table checks in `preprocess::table_by_name` check `SelectPriv` (`column = "*"`)
 //!   for read statements so non-SELECT grantees (`u_db_ins` holding `INSERT ON test.*`) receive
 //!   `1142` instead of `1146`, while `SELECT ON test.*` (`u_db_sel`) and `root` receive `1146`.
@@ -92,6 +93,14 @@ impl InfoSchemaLookup for MockIs {
     }
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
         (id == 1).then(|| CIStr::new("test"))
+    }
+    fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        let name = self.schema_name_by_id(id)?;
+        Some(Arc::new(tidb_model::DBInfo {
+            id,
+            name,
+            ..Default::default()
+        }))
     }
     fn schema_meta_version(&self) -> i64 {
         1
@@ -534,4 +543,168 @@ fn check_privilege_dynamic_and_fallback_error_formatting() {
         msg.contains("'Select'"),
         "unexpected static fallback: {msg}"
     );
+}
+
+/// Pins ruling R30 on views (`privilege/privileges:18` `TestSelectViewSecurity`):
+/// when a caller lacks `SELECT` on a `DEFINER` or `INVOKER` view whose inner expansion would fail
+/// with `1356` (`ErrViewInvalid` — e.g. definer `selectusr` created `selectviewsecurity` via
+/// `CREATE VIEW ON test.*` and subsequently had `SELECT ON test.viewsecurity` revoked, or the view
+/// references a dropped inner table), `tidb-rs` checks caller `SelectPriv` on the view first and
+/// returns `1142`, never leaking `1356` until the caller actually holds `SELECT` on the view.
+#[test]
+fn r30_view_denied_1142_precedes_inner_view_invalid_1356() {
+    use tidb_base::mysql::CreateViewPriv;
+    use tidb_model::ViewInfo;
+    use tidb_parser::model::{AlgorithmUndefined, SecurityDefiner, SecurityInvoker, ViewSecurity};
+
+    let make_view = |id: i64, name: &str, sql: &str, security: ViewSecurity, definer: &str| {
+        Arc::new(TableInfo {
+            id,
+            dbid: 1,
+            name: CIStr::new(name),
+            columns: Some(vec![int_col(1, 0, "c", false)]),
+            state: StatePublic,
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: definer.to_owned(),
+                    hostname: "%".to_owned(),
+                    ..Default::default()
+                })),
+                security,
+                select_stmt: sql.to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    };
+
+    let viewsecurity = Arc::new(TableInfo {
+        id: 20,
+        dbid: 1,
+        name: CIStr::new("viewsecurity"),
+        columns: Some(vec![int_col(1, 0, "c", false)]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let selectviewsecurity = make_view(
+        21,
+        "selectviewsecurity",
+        "SELECT `test`.`viewsecurity`.`c` AS `c` FROM `test`.`viewsecurity`",
+        SecurityDefiner,
+        "selectusr",
+    );
+    let broken_view = make_view(
+        22,
+        "brokenviewsecurity",
+        "SELECT `test`.`missing_inner`.`c` AS `c` FROM `test`.`missing_inner`",
+        SecurityDefiner,
+        "root",
+    );
+    let invoker_view = make_view(
+        23,
+        "invokerviewsecurity",
+        "SELECT `test`.`viewsecurity`.`c` AS `c` FROM `test`.`viewsecurity`",
+        SecurityInvoker,
+        "root",
+    );
+    let tables = Arc::new(MockIs(vec![
+        viewsecurity,
+        selectviewsecurity,
+        broken_view,
+        invoker_view,
+    ]));
+
+    let build_handle = |definer_has_base_select: bool| {
+        let mut mp = MySQLPrivilege::new();
+        mp.add_user(UserRecord::new("%", "root", SelectPriv));
+        // selectusr: holds CREATE VIEW ON test.*, never granted SELECT on selectviewsecurity.
+        mp.add_user(UserRecord::new("%", "selectusr", PrivilegeType(0)));
+        mp.add_db(DbRecord::new("selectusr", "%", "test", CreateViewPriv));
+        if definer_has_base_select {
+            mp.add_table_priv(TablesPrivRecord::new(
+                "selectusr",
+                "%",
+                "test",
+                "viewsecurity",
+                SelectPriv,
+            ));
+        }
+        // u_view_sel: holds SELECT on the views, zero grants on base table viewsecurity.
+        mp.add_user(UserRecord::new("%", "u_view_sel", PrivilegeType(0)));
+        for v in [
+            "selectviewsecurity",
+            "brokenviewsecurity",
+            "invokerviewsecurity",
+        ] {
+            mp.add_table_priv(TablesPrivRecord::new(
+                "u_view_sel",
+                "%",
+                "test",
+                v,
+                SelectPriv,
+            ));
+        }
+        Arc::new(Handle::new(mp))
+    };
+
+    // Before revoking definer's SELECT on viewsecurity (privileges.test:13): root & u_view_sel succeed,
+    // while selectusr (who lacks SELECT on selectviewsecurity itself) is denied with 1142.
+    let h_before_revoke = build_handle(true);
+    for caller in ["root", "u_view_sel"] {
+        assert_privilege_passed(
+            plan_as_user(
+                &tables,
+                &h_before_revoke,
+                Some(caller),
+                "test",
+                "SELECT * FROM test.selectviewsecurity",
+            ),
+            caller,
+            "SELECT * FROM test.selectviewsecurity",
+        );
+    }
+    let err = plan_as_user(
+        &tables,
+        &h_before_revoke,
+        Some("selectusr"),
+        "test",
+        "select * from test.selectviewsecurity",
+    )
+    .expect_err("selectusr lacks SELECT on selectviewsecurity");
+    assert_eq!(err.code(), 1142, "{err}");
+
+    // After revoking definer's SELECT on viewsecurity (privileges.test:14-18):
+    // - Go v8.5.8 returns 1356 (ErrViewInvalid) to selectusr because caller view SelectPriv is not checked.
+    // - tidb-rs (R30) checks caller view SelectPriv first and returns 1142 on all views selectusr cannot read.
+    let h_after_revoke = build_handle(false);
+    for sql in [
+        "select * from test.selectviewsecurity",
+        "SELECT c FROM test.selectviewsecurity",
+        "SELECT 1 FROM test.selectviewsecurity",
+        "SELECT * FROM test.brokenviewsecurity",
+        "SELECT * FROM test.invokerviewsecurity",
+    ] {
+        let err = plan_as_user(&tables, &h_after_revoke, Some("selectusr"), "test", sql)
+            .expect_err(&format!("selectusr must be denied with 1142 on `{sql}`"));
+        assert_eq!(err.code(), 1142, "selectusr on `{sql}`: {err}");
+        let raw = err.error();
+        let msg = String::from_utf8_lossy(&raw);
+        assert!(
+            msg.contains("'selectusr'@'%'"),
+            "unexpected 1142 message on `{sql}`: {msg}"
+        );
+    }
+
+    // Callers who DO hold SELECT on the view (`root` and `u_view_sel`) pass the view gate and receive 1356.
+    for (caller, sql) in [
+        ("root", "select * from test.selectviewsecurity"),
+        ("u_view_sel", "select * from test.selectviewsecurity"),
+        ("u_view_sel", "SELECT * FROM test.brokenviewsecurity"),
+        ("u_view_sel", "SELECT * FROM test.invokerviewsecurity"),
+    ] {
+        let err = plan_as_user(&tables, &h_after_revoke, Some(caller), "test", sql)
+            .expect_err(&format!("{caller} on invalid view `{sql}` must fail 1356"));
+        assert_eq!(err.code(), 1356, "{caller} on `{sql}`: {err}");
+    }
 }
