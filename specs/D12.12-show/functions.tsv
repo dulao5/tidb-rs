@@ -139,3 +139,14 @@ SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.fetchShowStatsTopN	37
 SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.histogramToRow	21	
 SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.topNToRows	23	
 SHOW4	D12.12	pkg/executor/show_stats.go	ShowExec.versionToTime	4	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	MySQLPrivilege.showGrants	246	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	PrivToString	11	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	collectColumnGrant	22	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	computePrivMask	7	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	dbPrivToString	6	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	privOnColumnsToString	30	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	tablePrivToString	6	
+SHOW5	D04.1	pkg/privilege/privileges/cache.go	userPrivToString	6	
+SHOW5	D04.1	pkg/privilege/privileges/privileges.go	UserPrivileges.FindEdge	11	
+SHOW5	D04.1	pkg/privilege/privileges/privileges.go	UserPrivileges.ShowGrants	19	
+SHOW5	D12.12	pkg/executor/show.go	ShowExec.fetchShowGrants	42	

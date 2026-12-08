@@ -1045,7 +1045,7 @@ ViewAlgorithm -> ViewAlgorithm:
   | algorithm eq temptable { ph("ViewAlgorithm#3", $span, vec![]) }
   ;
 ViewDefiner -> Box<AuthUserIdentity>:
-     { ph("ViewDefiner#0", $span, vec![]) }
+     { Box::new(AuthUserIdentity { current_user: true, ..Default::default() }) }
   | definer eq Username { $3 }
   ;
 ViewSQLSecurity -> ViewSecurity:
@@ -3937,14 +3937,14 @@ UserVariable -> Expr:
     singleAtIdentifier { Expr::Variable(Box::new(VariableExpr { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), ..Default::default() })) }
   ;
 Username -> Box<AuthUserIdentity>:
-    StringName { ph("Username#0", $span, vec![Box::new($1) as Item]) }
-  | StringName '@' StringName { ph("Username#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
-  | StringName singleAtIdentifier { ph("Username#2", $span, vec![Box::new($1) as Item]) }
-  | currentUser OptionalBraces { ph("Username#3", $span, vec![Box::new($2) as Item]) }
+    StringName { Box::new(AuthUserIdentity { username: $1, hostname: "%".to_owned(), ..Default::default() }) }
+  | StringName '@' StringName { Box::new(AuthUserIdentity { username: $1, hostname: $3.to_lowercase(), ..Default::default() }) }
+  | StringName singleAtIdentifier { Box::new(AuthUserIdentity { username: $1, hostname: at_ident_bytes($lexer.src_bytes(tok_span(&$2)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase(), ..Default::default() }) }
+  | currentUser OptionalBraces { Box::new(AuthUserIdentity { current_user: true, ..Default::default() }) }
   ;
 UsernameList -> Vec<AuthUserIdentity>:
-    Username { ph("UsernameList#0", $span, vec![Box::new($1) as Item]) }
-  | UsernameList ',' Username { ph("UsernameList#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    Username { vec![*$1] }
+  | UsernameList ',' Username { { let mut v = $1; v.push(*$3); v } }
   ;
 PasswordOpt -> String:
     stringLit { tok_text($lexer, &$1) }
@@ -3957,21 +3957,21 @@ RoleNameString -> String:
     stringLit { tok_text($lexer, &$1) }
   | identifier { tok_text($lexer, &$1) }
   ;
-RolenameComposed -> Item:
-    StringName '@' StringName { ph("RolenameComposed#0", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
-  | StringName singleAtIdentifier { ph("RolenameComposed#1", $span, vec![Box::new($1) as Item]) }
+RolenameComposed -> Box<AuthRoleIdentity>:
+    StringName '@' StringName { Box::new(AuthRoleIdentity { username: $1, hostname: $3.to_lowercase() }) }
+  | StringName singleAtIdentifier { Box::new(AuthRoleIdentity { username: $1, hostname: at_ident_bytes($lexer.src_bytes(tok_span(&$2)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase() }) }
   ;
-RolenameWithoutIdent -> Item:
-    stringLit { ph("RolenameWithoutIdent#0", $span, vec![]) }
+RolenameWithoutIdent -> Box<AuthRoleIdentity>:
+    stringLit { Box::new(AuthRoleIdentity { username: tok_text($lexer, &$1), hostname: "%".to_owned() }) }
   | RolenameComposed { $1 }
   ;
 Rolename -> Box<AuthRoleIdentity>:
-    RoleNameString { ph("Rolename#0", $span, vec![Box::new($1) as Item]) }
-  | RolenameComposed { ph("Rolename#1", $span, vec![Box::new($1) as Item]) }
+    RoleNameString { Box::new(AuthRoleIdentity { username: $1, hostname: "%".to_owned() }) }
+  | RolenameComposed { $1 }
   ;
 RolenameList -> Vec<AuthRoleIdentity>:
-    Rolename { ph("RolenameList#0", $span, vec![Box::new($1) as Item]) }
-  | RolenameList ',' Rolename { ph("RolenameList#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    Rolename { vec![*$1] }
+  | RolenameList ',' Rolename { { let mut v = $1; v.push(*$3); v } }
   ;
 AdminStmtLimitOpt -> Box<LimitSimple>:
     limit LengthNum { ph("AdminStmtLimitOpt#0", $span, vec![Box::new($2) as Item]) }
@@ -4059,7 +4059,7 @@ ShowStmt -> Stmt:
   | show create sequence TableName { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::CreateSequence, table: Some($4), ..Default::default() })) }
   | show create placement policy PolicyName { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::CreatePlacementPolicy, db_name: $5, ..Default::default() })) }
   | show create resource group ResourceGroupName { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::CreateResourceGroup, resource_group_name: $5, ..Default::default() })) }
-  | show create user Username { ph("ShowStmt#7", $span, vec![Box::new($4) as Item]) }
+  | show create user Username { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::CreateUser, user: Some($4), ..Default::default() })) }
   | show masking policies forKwd TableName WhereClauseOptional { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::MaskingPolicies, table: Some($5), where_: $6, ..Default::default() })) }
   | show tableKwd TableName PartitionNameListOpt regions WhereClauseOptional { {
         let mut table = $3;
@@ -4073,7 +4073,7 @@ ShowStmt -> Stmt:
         Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Regions, table: Some(table), index_name: CIStr::new($6), where_: $8, ..Default::default() }))
     } }
   | show grants { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Grants, ..Default::default() })) }
-  | show grants forKwd Username UsingRoles { ph("ShowStmt#13", $span, vec![Box::new($4) as Item, Box::new($5) as Item]) }
+  | show grants forKwd Username UsingRoles { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Grants, user: Some($4), roles: $5, ..Default::default() })) }
   | show master status { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::MasterStatus, ..Default::default() })) }
   | show binaryType log status { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::BinlogStatus, ..Default::default() })) }
   | show Replica status { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::ReplicaStatus, ..Default::default() })) }
@@ -4122,7 +4122,7 @@ ShowProfileArgsOpt -> Item:
   ;
 UsingRoles -> Vec<AuthRoleIdentity>:
      { Vec::new() }
-  | using RolenameList { ph("UsingRoles#1", $span, vec![Box::new($2) as Item]) }
+  | using RolenameList { $2 }
   ;
 ShowIndexKwd -> String:
     index { tok_text($lexer, &$1) }

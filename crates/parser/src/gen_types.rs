@@ -152,9 +152,6 @@ impl FromNode for CreateTableStmt { fn from_node(n: Node) -> Self { CreateTableS
 /// Go: ast.ViewAlgorithm
 #[derive(Debug, Default)] pub struct ViewAlgorithm(pub Option<Box<Node>>);
 impl FromNode for ViewAlgorithm { fn from_node(n: Node) -> Self { ViewAlgorithm(Some(Box::new(n))) } }
-/// Go: auth.UserIdentity
-#[derive(Debug, Default)] pub struct AuthUserIdentity(pub Option<Box<Node>>);
-impl FromNode for AuthUserIdentity { fn from_node(n: Node) -> Self { AuthUserIdentity(Some(Box::new(n))) } }
 /// Go: ast.ViewSecurity
 #[derive(Debug, Default)] pub struct ViewSecurity(pub Option<Box<Node>>);
 impl FromNode for ViewSecurity { fn from_node(n: Node) -> Self { ViewSecurity(Some(Box::new(n))) } }
@@ -239,9 +236,6 @@ impl FromNode for SelectIntoOption { fn from_node(n: Node) -> Self { SelectIntoO
 /// Go: ast.SetRoleStmt
 #[derive(Debug, Default)] pub struct SetRoleStmt(pub Option<Box<Node>>);
 impl FromNode for SetRoleStmt { fn from_node(n: Node) -> Self { SetRoleStmt(Some(Box::new(n))) } }
-/// Go: auth.RoleIdentity
-#[derive(Debug, Default)] pub struct AuthRoleIdentity(pub Option<Box<Node>>);
-impl FromNode for AuthRoleIdentity { fn from_node(n: Node) -> Self { AuthRoleIdentity(Some(Box::new(n))) } }
 /// Go: ast.LimitSimple
 #[derive(Debug, Default)] pub struct LimitSimple(pub Option<Box<Node>>);
 impl FromNode for LimitSimple { fn from_node(n: Node) -> Self { LimitSimple(Some(Box::new(n))) } }

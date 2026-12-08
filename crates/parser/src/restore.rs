@@ -1150,6 +1150,13 @@ impl ShowStmt {
                 out.push_str("CREATE RESOURCE GROUP ");
                 name(out, &self.resource_group_name);
             }
+            T::CreateUser => {
+                out.push_str("CREATE USER ");
+                self.user
+                    .as_ref()
+                    .ok_or("SHOW CREATE USER without user")?
+                    .restore(out);
+            }
             T::MaskingPolicies => {
                 out.push_str("MASKING POLICIES FOR ");
                 table(out)?;
@@ -1158,8 +1165,22 @@ impl ShowStmt {
                     w.restore(out)?;
                 }
             }
-            // `SHOW GRANTS` without FOR (the user / role forms are not ported).
-            T::Grants => out.push_str("GRANTS"),
+            T::Grants => {
+                out.push_str("GRANTS");
+                if let Some(u) = &self.user {
+                    out.push_str(" FOR ");
+                    u.restore(out);
+                }
+                if !self.roles.is_empty() {
+                    out.push_str(" USING ");
+                    for (i, r) in self.roles.iter().enumerate() {
+                        r.restore(out);
+                        if i + 1 != self.roles.len() {
+                            out.push_str(", ");
+                        }
+                    }
+                }
+            }
             T::MasterStatus => out.push_str("MASTER STATUS"),
             T::ProcessList => {
                 full(out);
@@ -2142,6 +2163,56 @@ mod raw_restore_tests {
                 parse(bad, &ParseOptions::default()).is_err(),
                 "expected parse error for `{bad}`"
             );
+        }
+    }
+
+    #[test]
+    fn parse_and_restore_show_grants_and_create_user_matches_go() {
+        let cases = [
+            ("SHOW GRANTS", "SHOW GRANTS"),
+            ("show grants for 'u1'@'%'", "SHOW GRANTS FOR `u1`@`%`"),
+            (
+                "SHOW GRANTS FOR u1@'LOCALHOST'",
+                "SHOW GRANTS FOR `u1`@`localhost`",
+            ),
+            ("SHOW GRANTS FOR u1", "SHOW GRANTS FOR `u1`@`%`"),
+            (
+                "SHOW GRANTS FOR CURRENT_USER",
+                "SHOW GRANTS FOR CURRENT_USER",
+            ),
+            (
+                "SHOW GRANTS FOR CURRENT_USER()",
+                "SHOW GRANTS FOR CURRENT_USER",
+            ),
+            (
+                "SHOW GRANTS FOR 'u1'@'%' USING 'r1'@'%', r2, 'r3'@LOCALHOST",
+                "SHOW GRANTS FOR `u1`@`%` USING `r1`@`%`, `r2`@`%`, `r3`@`localhost`",
+            ),
+            (
+                "SHOW GRANTS FOR 'aa@bb' USING 'r`1'@'%'",
+                "SHOW GRANTS FOR `aa@bb`@`%` USING `r``1`@`%`",
+            ),
+            (
+                "SHOW CREATE USER 'u1'@'LOCALHOST'",
+                "SHOW CREATE USER `u1`@`localhost`",
+            ),
+            (
+                "SHOW CREATE USER CURRENT_USER()",
+                "SHOW CREATE USER CURRENT_USER",
+            ),
+        ];
+        for (sql, expected) in cases {
+            let out = parse(sql, &ParseOptions::default()).unwrap_or_else(|e| {
+                panic!("failed to parse `{sql}`: {e}");
+            });
+            assert_eq!(out.stmts.len(), 1);
+            let ast::Stmt::Show(s) = &out.stmts[0] else {
+                panic!("expected ShowStmt for `{sql}`");
+            };
+            assert!(s.unported.is_none(), "unexpected unported on `{sql}`");
+            let mut restored = String::new();
+            out.stmts[0].restore(&mut restored).unwrap();
+            assert_eq!(restored, expected, "restore mismatch for `{sql}`");
         }
     }
 }

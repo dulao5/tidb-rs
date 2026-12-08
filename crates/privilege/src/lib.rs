@@ -25,8 +25,8 @@ pub use cache::{
     Handle, MySQLPrivilege, PasswordExpireStatus, SslType, TablesPrivRecord, UserRecord,
 };
 pub use privileges::{
-    ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, UserPrivileges,
-    VerificationInfo,
+    ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, ErrNonexistingGrant,
+    UserPrivileges, VerificationInfo,
 };
 pub use session_token::{
     ErrCannotMigrateSession, GLOBAL_SESSION_TOKEN_CERT, LOAD_CERT_INTERVAL, OLD_CERT_VALID_TIME,
@@ -93,6 +93,23 @@ pub trait PrivilegeManager: Send + Sync {
     // glue: interface method Manager.GetUserResources
     fn get_user_resources(&self, _user: &str, _host: &str) -> Result<i64, tidb_base::Error> {
         Ok(0)
+    }
+
+    /// ShowGrants shows grants for `user` (including effective privileges from `roles`).
+    // glue: interface method Manager.ShowGrants
+    fn show_grants(
+        &self,
+        _user: &UserIdentity,
+        _roles: &[RoleIdentity],
+        _sql_mode: tidb_base::mysql::SQLMode,
+    ) -> Result<Vec<String>, tidb_base::Error> {
+        Ok(Vec::new())
+    }
+
+    /// FindEdge checks whether `role` is directly granted to `user` in `mysql.role_edges`.
+    // glue: interface method Manager.FindEdge
+    fn find_edge(&self, _role: &RoleIdentity, _user: &UserIdentity) -> bool {
+        false
     }
 }
 

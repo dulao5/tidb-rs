@@ -12,15 +12,17 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use tidb_base::gomap::GoMap;
 use tidb_base::gostd::time as gotime;
 use tidb_base::mysql::{
-    AlterPriv, CreatePriv, CreateViewPriv, DeletePriv, DropPriv, ExecutePriv, GrantPriv, IndexPriv,
-    InsertPriv, PrivilegeType, ProcessPriv, ReferencesPriv, SelectPriv, ShowDBPriv, ShowViewPriv,
-    SuperPriv, TriggerPriv, UpdatePriv, UsagePriv,
+    AllColumnPrivs, AllDBPrivs, AllGlobalPrivs, AllPrivilegeLiteral, AllTablePrivs, AlterPriv,
+    CreatePriv, CreateViewPriv, DeletePriv, DropPriv, ExecutePriv, GrantPriv, IndexPriv,
+    InsertPriv, Priv2SetStr, Priv2Str, PrivilegeType, ProcessPriv, ReferencesPriv, SQLMode,
+    SelectPriv, ShowDBPriv, ShowViewPriv, SuperPriv, TriggerPriv, UpdatePriv, UsagePriv,
 };
 use tidb_base::tls::SanType;
 use tidb_parser::auth::RoleIdentity;
-use tidb_types::stringutil::{compile_pattern_binary, do_match_binary};
+use tidb_types::stringutil::{compile_pattern_binary, do_match_binary, escape as escape_sql_ident};
 
 /// Unicode case-insensitive comparison matching Go `strings.EqualFold` (with ASCII fast path).
 // glue: Go strings.EqualFold
@@ -116,6 +118,124 @@ const globalDBVisible: u64 = CreatePriv.0
     | TriggerPriv.0
     | ReferencesPriv.0
     | ExecutePriv.0;
+
+// go: computePrivMask L1
+fn compute_priv_mask(privs: &[PrivilegeType]) -> PrivilegeType {
+    let mut mask = 0u64;
+    for p in privs {
+        mask |= p.0;
+    }
+    PrivilegeType(mask)
+}
+
+// glue: stringutil.Escape UTF-8 wrapper for grant formatting
+fn escape_ident(s: &str, sql_mode: SQLMode) -> String {
+    String::from_utf8_lossy(&escape_sql_ident(s.as_bytes(), sql_mode)).into_owned()
+}
+
+type PrivOnColumns = HashMap<PrivilegeType, HashSet<String>>;
+
+// go: privOnColumnsToString L1
+fn priv_on_columns_to_string(p: &PrivOnColumns, sql_mode: SQLMode) -> String {
+    let mut buf = String::new();
+    let mut idx = 0usize;
+    for &priv_ in AllColumnPrivs {
+        let Some(v) = p.get(&priv_) else {
+            continue;
+        };
+        if v.is_empty() {
+            continue;
+        }
+        if idx > 0 {
+            buf.push_str(", ");
+        }
+        let priv_str = priv_to_string(priv_, AllColumnPrivs, &Priv2Str);
+        buf.push_str(&priv_str);
+        buf.push('(');
+        let mut columns: Vec<&str> = v.iter().map(String::as_str).collect();
+        columns.sort_unstable();
+        for (i, col) in columns.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            buf.push_str(&escape_ident(col, sql_mode));
+        }
+        buf.push(')');
+        idx += 1;
+    }
+    buf
+}
+
+// go: collectColumnGrant L1
+fn collect_column_grant(
+    record: &ColumnsPrivRecord,
+    user: &str,
+    host: &str,
+    column_priv_table: &mut HashMap<String, PrivOnColumns>,
+    sql_mode: SQLMode,
+) -> bool {
+    if record.base.fully_match(user, host) {
+        let record_key = format!(
+            "{}.{}",
+            escape_ident(&record.db, sql_mode),
+            escape_ident(&record.table_name, sql_mode)
+        );
+        for &priv_ in AllColumnPrivs {
+            if (priv_.0 & record.column_priv.0) > 0 {
+                column_priv_table
+                    .entry(record_key.clone())
+                    .or_default()
+                    .entry(priv_)
+                    .or_default()
+                    .insert(record.column_name.clone());
+            }
+        }
+        return true;
+    }
+    false
+}
+
+// go: userPrivToString L1
+fn user_priv_to_string(privs: PrivilegeType) -> String {
+    if PrivilegeType(privs.0 & !GrantPriv.0) == compute_priv_mask(AllGlobalPrivs) {
+        return AllPrivilegeLiteral.to_owned();
+    }
+    priv_to_string(privs, AllGlobalPrivs, &Priv2Str)
+}
+
+// go: dbPrivToString L1
+fn db_priv_to_string(privs: PrivilegeType) -> String {
+    if PrivilegeType(privs.0 & !GrantPriv.0) == compute_priv_mask(AllDBPrivs) {
+        return AllPrivilegeLiteral.to_owned();
+    }
+    priv_to_string(privs, AllDBPrivs, &Priv2SetStr)
+}
+
+// go: tablePrivToString L1
+fn table_priv_to_string(privs: PrivilegeType) -> String {
+    if PrivilegeType(privs.0 & !GrantPriv.0) == compute_priv_mask(AllTablePrivs) {
+        return AllPrivilegeLiteral.to_owned();
+    }
+    priv_to_string(privs, AllTablePrivs, &Priv2Str)
+}
+
+/// PrivToString converts the privileges to string.
+// go: PrivToString L1
+pub fn priv_to_string(
+    priv_: PrivilegeType,
+    all_privs: &[PrivilegeType],
+    all_priv_names: &GoMap<PrivilegeType, &str>,
+) -> String {
+    let mut pstrs = Vec::with_capacity(20);
+    for &p in all_privs {
+        if (priv_.0 & p.0) == 0 {
+            continue;
+        }
+        let s = all_priv_names.get(&p).copied().unwrap_or("").to_uppercase();
+        pstrs.push(s);
+    }
+    pstrs.join(",")
+}
 
 /// IPv4 network (`<host_ip>/<netmask>`) parsed by [`parse_host_ip_net`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -707,6 +827,7 @@ pub struct MySQLPrivilege {
 }
 
 impl Default for MySQLPrivilege {
+    // glue: Default constructor
     fn default() -> Self {
         Self {
             user: HashMap::new(),
@@ -766,7 +887,7 @@ impl MySQLPrivilege {
     /// - Effective lifetime `days > 0`: expired iff `password_last_changed` is missing/NULL/zero
     ///   or `password_last_changed.add_date(0, 0, days).before(now)` (strict `<` in
     ///   `password_last_changed`'s timezone, preserving Go's calendar-day & DST behavior).
-    // go: UserPrivileges.CheckPasswordExpired L2 (takes explicit `now` for deterministic tests; sandbox mode omitted on read-only node)
+    // go: pkg/privilege/privileges/privileges.go UserPrivileges.CheckPasswordExpired L2 (takes explicit `now` for deterministic tests; sandbox mode omitted on read-only node)
     pub fn check_password_expired_at(
         &self,
         rec: &UserRecord,
@@ -1335,6 +1456,231 @@ impl MySQLPrivilege {
             }
         }
         false
+    }
+
+    // go: MySQLPrivilege.showGrants L2 (takes explicit SQLMode instead of sessionctx.Context)
+    pub fn show_grants(
+        &self,
+        user: &str,
+        host: &str,
+        roles: &[RoleIdentity],
+        sql_mode: SQLMode,
+    ) -> Vec<String> {
+        let mut gs: Vec<String> = Vec::new();
+        let mut has_global_grant = false;
+        let all_roles = self.find_all_user_effective_roles(user, host, roles);
+
+        // Show global grants.
+        let mut current_priv = PrivilegeType(0);
+        let mut user_exists = false;
+        if let Some(user_list) = self.user.get(user) {
+            for record in user_list {
+                if record.base.fully_match(user, host) {
+                    user_exists = true;
+                    has_global_grant = true;
+                    current_priv.0 |= record.privileges.0;
+                    break;
+                }
+            }
+            if !user_exists {
+                return gs;
+            }
+        }
+
+        for r in &all_roles {
+            if let Some(user_list) = self.user.get(&r.username) {
+                for record in user_list {
+                    if record.base.fully_match(&r.username, &r.hostname) {
+                        has_global_grant = true;
+                        current_priv.0 |= record.privileges.0;
+                    }
+                }
+            }
+        }
+        let g = user_priv_to_string(current_priv);
+        if !g.is_empty() {
+            let s = if (current_priv.0 & GrantPriv.0) > 0 {
+                format!("GRANT {g} ON *.* TO '{user}'@'{host}' WITH GRANT OPTION")
+            } else {
+                format!("GRANT {g} ON *.* TO '{user}'@'{host}'")
+            };
+            gs.push(s);
+        }
+
+        // MySQL convention: USAGE line when a global user row exists with no non-GRANT privileges.
+        if gs.is_empty() && has_global_grant {
+            let s = if (current_priv.0 & GrantPriv.0) > 0 {
+                format!("GRANT USAGE ON *.* TO '{user}'@'{host}' WITH GRANT OPTION")
+            } else {
+                format!("GRANT USAGE ON *.* TO '{user}'@'{host}'")
+            };
+            gs.push(s);
+        }
+
+        // Show db scope grants.
+        let mut sort_from_idx = gs.len();
+        let mut db_priv_table: HashMap<String, PrivilegeType> = HashMap::new();
+        for records in self.db.values() {
+            for record in records {
+                if record.base.fully_match(user, host) {
+                    db_priv_table.entry(record.db.clone()).or_default().0 |= record.privileges.0;
+                } else {
+                    for r in &all_roles {
+                        if record.base.matches(&r.username, &r.hostname) {
+                            db_priv_table.entry(record.db.clone()).or_default().0 |=
+                                record.privileges.0;
+                        }
+                    }
+                }
+            }
+        }
+        for (db_name_raw, priv_) in db_priv_table {
+            let db_name = escape_ident(&db_name_raw, sql_mode);
+            let g = db_priv_to_string(priv_);
+            if !g.is_empty() {
+                let s = if (priv_.0 & GrantPriv.0) > 0 {
+                    format!("GRANT {g} ON {db_name}.* TO '{user}'@'{host}' WITH GRANT OPTION")
+                } else {
+                    format!("GRANT {g} ON {db_name}.* TO '{user}'@'{host}'")
+                };
+                gs.push(s);
+            } else if (priv_.0 & GrantPriv.0) > 0 {
+                gs.push(format!(
+                    "GRANT USAGE ON {db_name}.* TO '{user}'@'{host}' WITH GRANT OPTION"
+                ));
+            }
+        }
+        gs[sort_from_idx..].sort_unstable();
+
+        // Show table scope grants.
+        sort_from_idx = gs.len();
+        let mut table_priv_table: HashMap<String, PrivilegeType> = HashMap::new();
+        for records in self.tables_priv.values() {
+            for record in records {
+                let record_key = format!(
+                    "{}.{}",
+                    escape_ident(&record.db, sql_mode),
+                    escape_ident(&record.table_name, sql_mode)
+                );
+                if user == record.base.user && host == record.base.host {
+                    table_priv_table.entry(record_key).or_default().0 |= record.table_priv.0;
+                } else {
+                    for r in &all_roles {
+                        if record.base.matches(&r.username, &r.hostname) {
+                            table_priv_table.entry(record_key.clone()).or_default().0 |=
+                                record.table_priv.0;
+                        }
+                    }
+                }
+            }
+        }
+        for (k, priv_) in table_priv_table {
+            let g = table_priv_to_string(priv_);
+            if !g.is_empty() {
+                let s = if (priv_.0 & GrantPriv.0) > 0 {
+                    format!("GRANT {g} ON {k} TO '{user}'@'{host}' WITH GRANT OPTION")
+                } else {
+                    format!("GRANT {g} ON {k} TO '{user}'@'{host}'")
+                };
+                gs.push(s);
+            } else if (priv_.0 & GrantPriv.0) > 0 {
+                gs.push(format!(
+                    "GRANT USAGE ON {k} TO '{user}'@'{host}' WITH GRANT OPTION"
+                ));
+            }
+        }
+        gs[sort_from_idx..].sort_unstable();
+
+        // Show column scope grants, column and table are combined.
+        sort_from_idx = gs.len();
+        let mut column_priv_table: HashMap<String, PrivOnColumns> = HashMap::new();
+        // log-skip: pkg/privilege/privileges/cache.go:1861 BTree internal node debug trace omitted (HashMap bucket storage)
+        for records in self.columns_priv.values() {
+            for record in records {
+                // log-skip: pkg/privilege/privileges/cache.go:1864 unsafe.StringData pointer-address debug dump omitted
+                if !collect_column_grant(record, user, host, &mut column_priv_table, sql_mode) {
+                    for r in &all_roles {
+                        collect_column_grant(
+                            record,
+                            &r.username,
+                            &r.hostname,
+                            &mut column_priv_table,
+                            sql_mode,
+                        );
+                    }
+                }
+            }
+        }
+        for (k, v) in &column_priv_table {
+            let priv_cols = priv_on_columns_to_string(v, sql_mode);
+            gs.push(format!("GRANT {priv_cols} ON {k} TO '{user}'@'{host}'"));
+        }
+        gs[sort_from_idx..].sort_unstable();
+
+        // Show role grants.
+        let graph_key = RoleKey {
+            username: user.to_owned(),
+            hostname: host.to_owned(),
+        };
+        if let Some(edge_table) = self.role_graph.get(&graph_key)
+            && !edge_table.role_list.is_empty()
+        {
+            let mut sorted_res: Vec<String> = edge_table
+                .role_list
+                .keys()
+                .map(|k| format!("'{}'@'{}'", k.username, k.hostname))
+                .collect();
+            sorted_res.sort_unstable();
+            let g = sorted_res.join(", ");
+            gs.push(format!("GRANT {g} TO '{user}'@'{host}'"));
+        }
+
+        // Merge dynamic privileges assigned to the user with inherited dynamic privileges from all_roles.
+        let mut dynamic_privs_map: HashMap<String, bool> = HashMap::new();
+        if let Some(records) = self.dynamic_priv.get(user) {
+            for record in records {
+                if record.base.fully_match(user, host) {
+                    dynamic_privs_map.insert(record.privilege_name.clone(), record.grant_option);
+                }
+            }
+        }
+        for r in &all_roles {
+            if let Some(records) = self.dynamic_priv.get(&r.username) {
+                for record in records {
+                    if record.base.fully_match(&r.username, &r.hostname) {
+                        if dynamic_privs_map.get(&record.privilege_name) == Some(&true) {
+                            continue;
+                        }
+                        dynamic_privs_map
+                            .insert(record.privilege_name.clone(), record.grant_option);
+                    }
+                }
+            }
+        }
+        let mut dynamic_privs = Vec::new();
+        let mut grantable_dynamic_privs = Vec::new();
+        for (priv_name, grantable) in dynamic_privs_map {
+            if grantable {
+                grantable_dynamic_privs.push(priv_name);
+            } else {
+                dynamic_privs.push(priv_name);
+            }
+        }
+        if !dynamic_privs.is_empty() {
+            dynamic_privs.sort_unstable();
+            gs.push(format!(
+                "GRANT {} ON *.* TO '{user}'@'{host}'",
+                dynamic_privs.join(",")
+            ));
+        }
+        if !grantable_dynamic_privs.is_empty() {
+            grantable_dynamic_privs.sort_unstable();
+            gs.push(format!(
+                "GRANT {} ON *.* TO '{user}'@'{host}' WITH GRANT OPTION",
+                grantable_dynamic_privs.join(",")
+            ));
+        }
+        gs
     }
 }
 
