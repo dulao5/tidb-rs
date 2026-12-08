@@ -1392,11 +1392,6 @@ impl SelectStmt {
     fn restore_select_core(&self, out: &mut String) -> R {
         out.push_str("SELECT ");
         let o = &self.select_stmt_opts;
-        // SelectStmtBasic moves the hints from the options into SelectStmt.TableHints.
-        if (!o.table_hints.is_empty() || !self.table_hints.is_empty()) && !in_binding_restore_mode()
-        {
-            return Err("unported hints".into());
-        }
         match o.priority {
             1 => out.push_str("LOW_PRIORITY "),
             2 => out.push_str("HIGH_PRIORITY "),
@@ -1417,6 +1412,21 @@ impl SelectStmt {
         }
         if o.calc_found_rows {
             out.push_str("SQL_CALC_FOUND_ROWS ");
+        }
+        let hints = if !self.table_hints.is_empty() {
+            &self.table_hints
+        } else {
+            &o.table_hints
+        };
+        if !hints.is_empty() {
+            out.push_str("/*+ ");
+            for (i, h) in hints.iter().enumerate() {
+                if i != 0 {
+                    out.push(' ');
+                }
+                h.restore(out);
+            }
+            out.push_str("*/ ");
         }
         if self.distinct {
             out.push_str("DISTINCT ");

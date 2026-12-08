@@ -219,11 +219,19 @@ fn misplaced_optimizer_hint_warns() {
     );
     // A second hint comment right after the first one: the last token is the hint.
     assert_eq!(
-        warns("select /*+ a() */ /*+ b() */ 1")
+        warns("select /*+ hash_agg() */ /*+ b() */ 1")
             .iter()
             .map(|d| d.code)
             .collect::<Vec<_>>(),
         vec![8066]
+    );
+    // Invalid syntax in the first hint emits 1064 before the misplaced second hint emits 8066.
+    assert_eq!(
+        warns("select /*+ a() */ /*+ b() */ 1")
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>(),
+        vec![1064, 8066]
     );
     assert!(warns("select /*+ use_index(t) */ * from t").is_empty());
     assert!(warns("select /* not a hint */ 1").is_empty());
@@ -235,5 +243,44 @@ fn misplaced_optimizer_hint_warns() {
             code: 0,
             scan: None,
         }]
+    );
+}
+
+#[test]
+fn nested_comment_and_utf8_at_in_optimizer_hints() {
+    let o = ParseOptions::default();
+    for (sql, want_name) in [
+        (
+            "SELECT /*+ SET_VAR(max_execution_time=1) /* note */ * FROM t WHERE a = 1",
+            "set_var",
+        ),
+        (
+            "SELECT /*+ USE_INDEX(t, idx_b) /* pin idx */ * FROM t WHERE a = 1",
+            "use_index",
+        ),
+    ] {
+        let out = parse(sql, &o).expect(sql);
+        assert!(out.warnings.is_empty(), "{sql}: {:?}", out.warnings);
+        let tidb_parser::ast::Stmt::Select(sel) = &out.stmts[0] else {
+            panic!("expected Select");
+        };
+        assert_eq!(sel.table_hints.len(), 1, "{sql}");
+        assert_eq!(sel.table_hints[0].hint_name.l, want_name, "{sql}");
+    }
+
+    // Multi-byte UTF-8 immediately after `@@` must not slice inside a UTF-8 codepoint.
+    let (hints, warns) = tidb_parser::parse_hint(
+        "/*+ @@\u{1f680} */",
+        tidb_base::mysql::SQLMode(0),
+        tidb_parser::Pos {
+            line: 1,
+            col: 0,
+            offset: 0,
+        },
+    );
+    assert!(hints.is_empty());
+    assert_eq!(
+        warns.iter().map(|d| d.code).collect::<Vec<_>>(),
+        vec![8062, 1064]
     );
 }

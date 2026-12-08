@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_parser::ast::TableOptimizerHint;
 use tidb_parser::ast::{SelectStmt, Stmt};
-use tidb_parser::gen_types::TableOptimizerHint;
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::stmtctx::StatementContext;
 

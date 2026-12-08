@@ -48,17 +48,15 @@ use tidb_types::field_name::NameSlice;
 
 /// The records answered by each boundary stub, and Go's outcome for them.
 ///
-/// - D02.2: optimizer hints in comments are not in the Rust AST;
+/// - D06.4: partitioned-table partition expression check;
 /// - D10.1: `PhysicalTableDual`;
 /// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
 ///   get and for a batch point get.
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
-    ("D02.2", "Point_Get", 13),
-    ("D02.2", "nil", 17),
     ("D06.4", "nil", 10),
     ("D10.1", "TableDual", 62),
     ("D10.9", "Batch_Point_Get", 23),
-    ("D10.9", "Point_Get", 38),
+    ("D10.9", "Point_Get", 39),
 ];
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {

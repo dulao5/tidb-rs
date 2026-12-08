@@ -6250,7 +6250,7 @@ impl<'ast> PlanBuilder<'ast> {
         sel: &'ast ast::SelectStmt,
         current_level: isize,
     ) -> Result<(), Error> {
-        let hints: Vec<&tidb_parser::gen_types::TableOptimizerHint> = sel
+        let hints: Vec<&tidb_parser::ast::TableOptimizerHint> = sel
             .table_hints
             .iter()
             .chain(sel.select_stmt_opts.table_hints.iter())

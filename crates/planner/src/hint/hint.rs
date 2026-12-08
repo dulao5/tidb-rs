@@ -4,10 +4,10 @@
 //! `ParseStmtHints`, `ParsePlanHints` and the `PlanHints` lookups. `StmtHints` itself lives
 //! in `tidb_sessionctx::hint` (the statement context embeds it).
 //!
-//! The Rust parser keeps `ast::TableOptimizerHint` opaque: it does not parse the hint
-//! grammar (`hintparser.y`). So every place where Go reads the contents of a hint (a
-//! non-empty hint list) is a boundary stub `blocked-by:D02.2` at the place Go takes the
-//! branch; an empty list gives exactly Go's values.
+//! `ast::TableOptimizerHint` is now parsed by `tidb_parser::hint_parser`, while the
+//! planner-side hint translation (`ParseStmtHints` / `ParsePlanHints`) is still pending
+//! wiring (Step 3 of #832). Non-empty hint lists remain behind boundary stubs until that
+//! wiring lands; an empty list gives Go's values.
 
 // The join preference bits of `hint.go`'s `iota` block (`uint`, M-INT: u64), in Go's order;
 // PreferHashAgg / PreferStreamAgg below continue the same block (1 << 25, 1 << 26).
@@ -110,49 +110,12 @@ pub const PreferTiFlash: isize = 1 << 1;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_parser::ast::IndexHint;
-use tidb_parser::gen_types::TableOptimizerHint;
+use tidb_parser::ast::TableOptimizerHint;
+pub use tidb_parser::ast::{HintTable, HintTimeRange, LeadingItem, LeadingList};
 use tidb_parser::model::CIStr;
 
 use crate::hint::StmtHints;
 use crate::hint::hint_query_block::{HintWarnHandler, QBHintHandler};
-
-/// `ast.HintTable` (the table argument of a hint): not in the Rust AST, which does not
-/// parse the hint grammar (D02.2); used by the query block handler's maps.
-// glue: ast.HintTable (the parser's hint grammar is not ported, D02.2)
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HintTable {
-    pub db_name: CIStr,
-    pub table_name: CIStr,
-    pub qb_name: CIStr,
-    pub partition_list: Vec<CIStr>,
-}
-
-/// `ast.HintTimeRange` (the argument of `TIME_RANGE`): not in the Rust AST (D02.2).
-// glue: ast.HintTimeRange (the parser's hint grammar is not ported, D02.2)
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HintTimeRange {
-    pub from: String,
-    pub to: String,
-}
-
-/// `ast.LeadingList` (the argument of a recursive `LEADING`, e.g.
-/// `LEADING(t1, (t2, t3))`): not in the Rust AST, which does not parse the hint grammar
-/// (D02.2), so `PlanHints.LeadingList` is nil on the production path until the parser
-/// produces it. Go's `Items []interface{}` only ever holds `*ast.HintTable` or
-/// `*ast.LeadingList`, which [`LeadingItem`] spells out (the join reorder spec D09.10 §4.4).
-// glue: ast.LeadingList (the parser's hint grammar is not ported, D02.2)
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LeadingList {
-    pub items: Vec<LeadingItem>,
-}
-
-/// An element of `ast.LeadingList.Items`.
-// glue: ast.LeadingList.Items element (*ast.HintTable or *ast.LeadingList)
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LeadingItem {
-    Table(HintTable),
-    List(LeadingList),
-}
 
 /// Go's `hypoIndexChecker func(db, tbl, col pmodel.CIStr) (colOffset int, err error)`.
 pub type HypoIndexChecker<'a> = &'a dyn Fn(&CIStr, &CIStr, &CIStr) -> Result<isize, Error>;

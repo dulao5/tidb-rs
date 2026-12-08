@@ -512,3 +512,50 @@ fn batch_prune_drops_null_index_values() {
     let (out, _) = prune(&p).unwrap();
     assert_eq!(out.index_values.len(), 1);
 }
+
+#[test]
+fn comment_style_index_hints_filter_indexes() {
+    let parse_hints = |body: &str| {
+        let (hints, warns) = tidb_parser::parse_hint(
+            &format!("/*+{body}*/"),
+            tidb_base::mysql::SQLMode(0),
+            tidb_parser::Pos {
+                line: 1,
+                col: 0,
+                offset: 0,
+            },
+        );
+        assert!(warns.is_empty(), "{body}: unexpected warns {warns:?}");
+        hints
+    };
+    let t = table();
+    let uk = Arc::clone(&t.indices.as_ref().unwrap()[0]);
+
+    // USE_INDEX(t, PRIMARY): PK allowed, uk rejected.
+    let h = parse_hints("USE_INDEX(t, PRIMARY)");
+    assert!(index_is_available_by_hints("test", "test", "t", None, &h, &[]).unwrap());
+    assert!(!index_is_available_by_hints("test", "test", "t", Some(&uk), &h, &[]).unwrap());
+
+    // IGNORE_INDEX(t, PRIMARY): PK rejected, uk allowed.
+    let h = parse_hints("IGNORE_INDEX(t, PRIMARY)");
+    assert!(!index_is_available_by_hints("test", "test", "t", None, &h, &[]).unwrap());
+    assert!(index_is_available_by_hints("test", "test", "t", Some(&uk), &h, &[]).unwrap());
+
+    // FORCE_INDEX(test.t, <uk>): matches qualified DB, uk allowed, PK rejected.
+    let h = parse_hints(&format!("FORCE_INDEX(test.t, {})", uk.name.o));
+    assert!(!index_is_available_by_hints("other", "test", "t", None, &h, &[]).unwrap());
+    assert!(index_is_available_by_hints("other", "test", "t", Some(&uk), &h, &[]).unwrap());
+
+    // Non-matching DB or table alias: hint does not apply, all indexes remain available.
+    let h = parse_hints(&format!("USE_INDEX(other.t, {})", uk.name.o));
+    assert!(index_is_available_by_hints("test", "test", "t", None, &h, &[]).unwrap());
+
+    // USE_INDEX(t) with no index names disables all indexes (forces table scan).
+    let h = parse_hints("USE_INDEX(t)");
+    assert!(!index_is_available_by_hints("test", "test", "t", None, &h, &[]).unwrap());
+    assert!(!index_is_available_by_hints("test", "test", "t", Some(&uk), &h, &[]).unwrap());
+
+    // Non-index optimizer hint does not filter indexes.
+    let h = parse_hints("HASH_JOIN(t)");
+    assert!(index_is_available_by_hints("test", "test", "t", None, &h, &[]).unwrap());
+}

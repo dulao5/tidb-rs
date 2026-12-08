@@ -11,6 +11,10 @@ use crate::span::Span;
 
 use crate::actions_rt::{FromNode, Node};
 use crate::gen_types::*;
+pub use crate::hint_ast::{
+    HintData, HintSetVar, HintTable, HintTimeRange, LeadingItem, LeadingList, TableOptimizerHint,
+    flatten_leading_list,
+};
 
 /// glue: poc — hand-written stand-in for `model.CIStr` used by the PoC AST; the faithful
 /// port is [`crate::model::CIStr`] (D02.3). Replaced when the AST nodes are ported.

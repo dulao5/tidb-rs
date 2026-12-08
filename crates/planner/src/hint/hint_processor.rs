@@ -7,8 +7,8 @@
 use tidb_base::errno as errcode;
 use tidb_base::terror::ClassParser;
 use tidb_base::{Error, errors};
+use tidb_parser::ast::TableOptimizerHint;
 use tidb_parser::ast::{SetOprNode, Stmt};
-use tidb_parser::gen_types::TableOptimizerHint;
 
 /// ExtractTableHintsFromStmtNode extracts table hints from this node.
 ///

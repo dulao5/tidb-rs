@@ -1484,7 +1484,7 @@ impl Walker<'_, '_> {
         {
             return false;
         }
-        // TableHints: not ported (TableOptimizerHint, D13.3); leaves for the preprocessor.
+        // TableHints: leaves for the preprocessor (parsed in AST; planner wiring in Step 3 of #832).
         for _ in &n.table_hints {
             if !self.other(|_| true) {
                 return false;
