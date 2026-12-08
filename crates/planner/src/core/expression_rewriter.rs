@@ -2704,9 +2704,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
     }
 
     /// precollectColNames.
-    ///
-    /// `b.nameMapCTE` needs the CTE builder (D09.5) and is not ported yet.
-    // go: expressionRewriter.precollectColNames L2 (no CTE names yet)
+    // go: expressionRewriter.precollectColNames L1
     fn precollect_col_names(&mut self, field_name: &FieldName, col_unique_id: Option<i64>) {
         let Some(pc) = self.plan_ctx.as_mut() else {
             return;
@@ -2745,6 +2743,10 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         // When checking a derived table, its colName.Schema.L would be empty, we can just skip it.
         // Because the column privilege is checked in the definition of derived table.
         if !col_name.name.is_empty() && !col_name.table.is_empty() && !col_name.schema.is_empty() {
+            // The column privilege is checked in the definition of CTE.
+            if pc.builder.name_map_cte.contains(&col_name.table) {
+                return;
+            }
             pc.col_names_for_lazily_privilege_check.push(col_name);
         }
     }
@@ -3458,6 +3460,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
 
         if pc.builder.disable_sub_query_preprocessing
             || !extract_correlated_cols4_logical_plan(&pctx.arena, np).is_empty()
+            || has_cte_consumer_in_sub_plan(&pctx.arena, np)
         {
             let new_plan = pc.builder.build_semi_apply(
                 pctx,
@@ -3737,6 +3740,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
 
             if pc.builder.disable_sub_query_preprocessing
                 || !extract_correlated_cols4_logical_plan(&pctx.arena, np).is_empty()
+                || has_cte_consumer_in_sub_plan(&pctx.arena, np)
             {
                 let ap_id = pc.builder.build_apply_with_join_type(
                     pctx,
@@ -3839,6 +3843,20 @@ fn unwrap_paren_subquery(list: &[AstExpr]) -> Option<&AstExpr> {
             _ => return None,
         }
     }
+}
+
+/// `hasCTEConsumerInSubPlan` checks whether a subquery plan contains a `LogicalCTE` consumer.
+// go: hasCTEConsumerInSubPlan L1
+fn has_cte_consumer_in_sub_plan(arena: &crate::arena::PlanArena, p: PlanId) -> bool {
+    if arena.get(p).kind() == LogicalKind::CTE {
+        return true;
+    }
+    for &child in arena.get(p).children() {
+        if has_cte_consumer_in_sub_plan(arena, child) {
+            return true;
+        }
+    }
+    false
 }
 
 /// popExistsSubPlan will remove the useless plan in exist's child.

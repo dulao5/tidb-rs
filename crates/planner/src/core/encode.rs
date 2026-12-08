@@ -48,10 +48,53 @@ pub fn encode_flat_plan(ctx: &PlanCtx<'_>, flat: Option<&FlatPhysicalPlan>) -> S
     if flat.in_execute {
         return String::new();
     }
-    let op_count = flat.main.0.len();
+    let mut op_count = flat.main.0.len();
+    for cte in &flat.ctes {
+        op_count += cte.0.len();
+    }
     // assume an operator costs around 80 bytes, preallocate space for them
     let mut buf = String::with_capacity(80 * op_count);
     encode_flat_plan_tree(ctx, &flat.main.0, 0, &mut buf);
+    for cte in &flat.ctes {
+        let Some(fop) = cte.0.first() else {
+            continue;
+        };
+        let Some(cte_def) = fop
+            .origin
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::CTEDefinition>()
+        else {
+            continue;
+        };
+        let id = cte_def.cte.lock().id_for_storage;
+        let tp = crate::logicalop::TYPE_CTE_DEFINITION;
+        let task_type_info = encode_task_type(fop.is_root, fop.store_type);
+        let p = &fop.origin;
+        let (act_rows, analyze_info, memory_info, disk_info) =
+            get_runtime_info_str(ctx.vars.stmt_ctx(), i64::from(p.id()), None);
+        let mut est_rows = 0.0;
+        if fop.is_physical_plan {
+            est_rows = p.get_est_row_count_for_display();
+        } else if let Some(stats_info) = p.stats_info() {
+            est_rows = stats_info.row_count;
+        }
+        encode_plan_node(
+            fop.depth as isize,
+            &format!("{}{}", id, fop.label.as_str()),
+            tp,
+            est_rows,
+            &task_type_info,
+            &p.explain_info(ctx),
+            &act_rows,
+            &analyze_info,
+            &memory_info,
+            &disk_info,
+            &mut buf,
+        );
+        if cte.0.len() > 1 {
+            encode_flat_plan_tree(ctx, &cte.0[1..], 1, &mut buf);
+        }
+    }
     compress(buf.as_bytes())
 }
 

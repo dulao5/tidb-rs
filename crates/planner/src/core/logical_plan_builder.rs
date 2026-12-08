@@ -24,19 +24,21 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::{blocked, blocked_by};
+use tidb_base::dbterror::ErrViewWrongList;
 use tidb_base::dbterror::plannererrors::{
     ErrAggregateInOrderNotSelect, ErrAggregateOrderNonAggQuery, ErrAmbiguous, ErrBadTable,
-    ErrDupFieldName, ErrFieldInGroupingNotGroupBy, ErrFieldInOrderNotSelect, ErrFieldNotInGroupBy,
-    ErrIllegalReference, ErrInternal, ErrInvalidWildCard, ErrMixOfGroupFuncAndFields,
-    ErrNoSuchTable, ErrNotSupportedYet, ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied,
-    ErrUnknown, ErrUnknownColumn, ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain,
-    ErrViewRecursive, ErrWindowCircularityInWindowGraph, ErrWindowDuplicateName,
-    ErrWindowFrameEndIllegal, ErrWindowFrameIllegal, ErrWindowFrameStartIllegal,
-    ErrWindowFunctionIgnoresFrame, ErrWindowInvalidWindowFuncAliasUse,
-    ErrWindowInvalidWindowFuncUse, ErrWindowNoChildPartitioning, ErrWindowNoInherentFrame,
-    ErrWindowNoRedefineOrderBy, ErrWindowNoSuchWindow, ErrWindowRangeBoundNotConstant,
-    ErrWindowRangeFrameNumericType, ErrWindowRangeFrameOrderType, ErrWindowRangeFrameTemporalType,
-    ErrWindowRowsIntervalUse, ErrWrongArguments, ErrWrongGroupField,
+    ErrCTERecursiveForbidsAggregation, ErrDupFieldName, ErrFieldInGroupingNotGroupBy,
+    ErrFieldInOrderNotSelect, ErrFieldNotInGroupBy, ErrIllegalReference, ErrInternal,
+    ErrInvalidWildCard, ErrMixOfGroupFuncAndFields, ErrNoSuchTable, ErrNonUniqTable,
+    ErrNotSupportedYet, ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied, ErrUnknown,
+    ErrUnknownColumn, ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain, ErrViewRecursive,
+    ErrWindowCircularityInWindowGraph, ErrWindowDuplicateName, ErrWindowFrameEndIllegal,
+    ErrWindowFrameIllegal, ErrWindowFrameStartIllegal, ErrWindowFunctionIgnoresFrame,
+    ErrWindowInvalidWindowFuncAliasUse, ErrWindowInvalidWindowFuncUse,
+    ErrWindowNoChildPartitioning, ErrWindowNoInherentFrame, ErrWindowNoRedefineOrderBy,
+    ErrWindowNoSuchWindow, ErrWindowRangeBoundNotConstant, ErrWindowRangeFrameNumericType,
+    ErrWindowRangeFrameOrderType, ErrWindowRangeFrameTemporalType, ErrWindowRowsIntervalUse,
+    ErrWrongArguments, ErrWrongGroupField,
 };
 use tidb_base::go_args;
 use tidb_base::gostd::is_one_of;
@@ -94,9 +96,9 @@ use crate::core::expression_rewriter::{
 use crate::core::find_best_task::compare_bool;
 use crate::core::plan_cache_utils::table_is_view;
 use crate::core::planbuilder::{
-    DefinerViewVisitInfo, PlanBuilder, SubQueryCtx, VisitInfo, filter_path_by_isolation_read,
-    get_possible_access_paths, has_agg_flag, has_window_flag, is_for_update_read_select_lock,
-    split_where,
+    CteInfo, DefinerViewVisitInfo, PlanBuilder, SubQueryCtx, VisitInfo,
+    filter_path_by_isolation_read, get_possible_access_paths, has_agg_flag, has_window_flag,
+    is_for_update_read_select_lock, split_where,
 };
 use crate::core::point_get_plan::value_expr_datum;
 use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary;
@@ -105,7 +107,7 @@ use crate::core::rule::logical_rules::{
     FlagBuildKeyInfo, FlagConstantPropagation, FlagDecorrelate, FlagDeriveTopNFromWindow,
     FlagEliminateAgg, FlagEliminateOuterJoin, FlagEliminateProjection, FlagGcSubstitute,
     FlagJoinReOrder, FlagMaxMinEliminate, FlagPredicatePushDown, FlagPredicateSimplification,
-    FlagPushDownAgg, FlagPushDownTopN, FlagSemiJoinRewrite, FlagSkewDistinctAgg,
+    FlagPruneColumns, FlagPushDownAgg, FlagPushDownTopN, FlagSemiJoinRewrite, FlagSkewDistinctAgg,
 };
 use crate::core::util::{AggregateFuncExtractor, WindowFuncExtractor, table_has_dirty_content};
 use crate::hint::hint::{
@@ -116,14 +118,16 @@ use crate::hint::{
     HintedIndex, HintedTable, PlanHints, collect_unmatched_hint_warnings, parse_plan_hints,
 };
 use crate::logicalop::{
-    DataSource, FrameBound, JoinType, LogicalAggregation, LogicalApply, LogicalJoin, LogicalLimit,
-    LogicalMaxOneRow, LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual,
-    LogicalTopN, LogicalWindow, WindowFrame,
+    CTEClass, DataSource, FrameBound, JoinType, LogicalAggregation, LogicalApply, LogicalCTE,
+    LogicalJoin, LogicalLimit, LogicalMaxOneRow, LogicalProjection, LogicalSelection, LogicalSort,
+    LogicalTableDual, LogicalTopN, LogicalWindow, WindowFrame,
 };
 use crate::planctx::PlanCtx;
 use crate::property::SortItem;
 use crate::util::column::index_info2_full_cols;
-use crate::util::coreusage::extract_correlated_cols4_logical_plan;
+use crate::util::coreusage::{
+    extract_cor_columns_by_schema4_logical_plan, extract_correlated_cols4_logical_plan,
+};
 use crate::util::handle_cols::{new_common_handle_cols, new_int_handle_cols};
 use crate::util::null_misc::reset_not_null_flag;
 use crate::util::{ByItems, HandleCols};
@@ -663,6 +667,47 @@ fn set_tbl_name_shared(arena: &mut PlanArena, p: PlanId, as_name: &CIStr) {
     }
 }
 
+/// `setIsInApplyForCTE` indicates a CTE is on the inner side of an Apply and correlated,
+/// so its storage must be reset for each outer row.
+// go: setIsInApplyForCTE L1
+fn set_is_in_apply_for_cte(arena: &PlanArena, p: PlanId, ap_schema: &Schema) {
+    if let Some(cte_node) = arena.downcast_ref::<LogicalCTE>(p) {
+        let has_cor = !extract_cor_columns_by_schema4_logical_plan(arena, p, ap_schema).is_empty();
+        let (seed_lp, recur_lp) = {
+            let mut cte = cte_node.cte.lock();
+            if has_cor {
+                cte.is_in_apply = true;
+            }
+            (cte.seed_part_logical_plan, cte.recursive_part_logical_plan)
+        };
+        set_is_in_apply_for_cte(arena, seed_lp, ap_schema);
+        if let Some(recur) = recur_lp {
+            set_is_in_apply_for_cte(arena, recur, ap_schema);
+        }
+        return;
+    }
+    for &child in arena.get(p).children() {
+        set_is_in_apply_for_cte(arena, child, ap_schema);
+    }
+}
+
+/// The recursive part/CTE's schema is nullable, and the UID should be unique.
+// go: getResultCTESchema L1
+fn get_result_cte_schema(
+    seed_schema: &Schema,
+    svar: &tidb_sessionctx::variable::session::SessionVars,
+) -> Schema {
+    let mut res = seed_schema.clone_schema();
+    for col in &mut res.columns {
+        let c = Arc::make_mut(col);
+        c.unique_id = svar.alloc_plan_column_id();
+        Arc::make_mut(&mut c.ret_type).del_flag(NotNullFlag);
+        // Since we reallocated unique id here, the old cached hash code is no longer valid.
+        c.clean_hash_code();
+    }
+    res
+}
+
 // ---------------------------------------------------------------- building
 
 impl<'ast> PlanBuilder<'ast> {
@@ -675,21 +720,25 @@ impl<'ast> PlanBuilder<'ast> {
         let Some(from) = from else {
             return Ok(self.build_table_dual(ctx));
         };
-        // defer: reset cte.recursiveRef of b.outerCTEs (no CTEs here, D09.5).
-        self.build_result_set_node(ctx, ResultSetRef::Join(&from.table_refs), false)
+        let res = self.build_result_set_node(ctx, ResultSetRef::Join(&from.table_refs), false);
+        // After build the resultSetNode, need to reset it so that it can be referenced by outer level.
+        for cte in &mut self.outer_ctes {
+            cte.recursive_ref = false;
+        }
+        res
     }
 
     /// buildResultSetNode. The LATERAL derived tables and the column alias list of `AS dt(c1,
-    /// ...)` are not in the Rust AST (spec §5); a set operation is `blocked-by:D09.5`.
-    // go: PlanBuilder.buildResultSetNode L2 (LATERAL and the column alias list are not in the Rust AST; set operations are blocked-by:D09.5)
+    /// ...)` are not in the Rust AST (spec §5).
+    // go: PlanBuilder.buildResultSetNode L2 (LATERAL and the column alias list are not in the Rust AST)
     pub fn build_result_set_node(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         node: ResultSetRef<'ast>,
         is_cte: bool,
     ) -> Result<PlanId, Error> {
-        // b.isCTE = isCTE (CTEs are D09.5).
-        let _ = is_cte;
+        // If it is building the CTE queries, we will mark them.
+        self.is_cte = is_cte;
         match node {
             ResultSetRef::Join(x) => self.build_join(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::Join(x)) => self.build_join(ctx, x),
@@ -2082,10 +2131,26 @@ impl<'ast> PlanBuilder<'ast> {
         order_by: Option<&'ast ast::OrderByClause>,
         limit: Option<&'ast ast::Limit>,
     ) -> Result<PlanId, Error> {
-        if with.is_some() {
-            return Err(blocked("D09.5", "CTE (WITH clause in set operation)"));
+        let saved_outer_ctes_len = self.outer_ctes.len();
+        if let Some(w) = with
+            && let Err(e) = self.build_with(ctx, w)
+        {
+            self.outer_ctes.truncate(saved_outer_ctes_len);
+            return Err(e);
         }
+        let res = self.build_set_opr_parts_body(ctx, select_list, order_by, limit);
+        self.outer_ctes.truncate(saved_outer_ctes_len);
+        res
+    }
 
+    // go-part: PlanBuilder.buildSetOpr
+    fn build_set_opr_parts_body(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        select_list: &'ast ast::SetOprSelectList,
+        order_by: Option<&'ast ast::OrderByClause>,
+        limit: Option<&'ast ast::Limit>,
+    ) -> Result<PlanId, Error> {
         // Because INTERSECT has higher precedence than UNION and EXCEPT. We build it first.
         let selects = &select_list.selects;
         let mut select_plans: Vec<PlanId> = Vec::with_capacity(selects.len());
@@ -2507,6 +2572,12 @@ impl<'ast> PlanBuilder<'ast> {
         limit: &ast::Limit,
     ) -> Result<PlanId, Error> {
         self.opt_flag |= FlagPushDownTopN;
+        // flag it if cte contain limit
+        if self.building_cte
+            && let Some(cur) = self.outer_ctes.last_mut()
+        {
+            cur.contain_recursive_forbidden_operator = true;
+        }
         // flag it if cte contain limit (no CTE is being built, D09.5)
         let (mut count, offset) = extract_limit_count_offset(
             &*ctx.expr_ctx,
@@ -2808,6 +2879,12 @@ impl<'ast> PlanBuilder<'ast> {
         self.opt_flag |= FlagPredicatePushDown;
         self.opt_flag |= FlagEliminateAgg;
         self.opt_flag |= FlagEliminateProjection;
+        // flag it if cte contain aggregation
+        if self.building_cte
+            && let Some(cur) = self.outer_ctes.last_mut()
+        {
+            cur.contain_recursive_forbidden_operator = true;
+        }
 
         let origin_col_priv = self.check_col_priv;
         self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
@@ -3029,7 +3106,12 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<PlanId, Error> {
         self.opt_flag |= FlagBuildKeyInfo;
         self.opt_flag |= FlagPushDownAgg;
-        // flag it if cte contain distinct (no CTE is built yet, D09.5)
+        // flag it if cte contain distinct
+        if self.building_cte
+            && let Some(cur) = self.outer_ctes.last_mut()
+        {
+            cur.contain_recursive_forbidden_operator = true;
+        }
         let child_qb = ctx.arena.get(child).query_block_offset();
         let child_schema_clone = schema_of(&ctx.arena, child).clone_schema();
         let child_names = names_of(&ctx.arena, child).clone();
@@ -5419,10 +5501,24 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
         ctx: &mut PlanCtx<'_>,
         sel: &'ast ast::SelectStmt,
     ) -> Result<(), Error> {
-        if sel.with.is_some() {
-            // glue: blocked-by:D09.5 (common table expressions, buildWith)
-            return Err(blocked("D09.5", "WITH (common table expressions)"));
+        let saved_outer_ctes_len = self.b.outer_ctes.len();
+        if let Some(w) = &sel.with
+            && let Err(e) = self.b.build_with(ctx, w)
+        {
+            self.b.outer_ctes.truncate(saved_outer_ctes_len);
+            return Err(e);
         }
+        let res = self.resolve_select_body(ctx, sel);
+        self.b.outer_ctes.truncate(saved_outer_ctes_len);
+        res
+    }
+
+    // go-part: correlatedAggregateResolver.resolveSelect
+    fn resolve_select_body(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        sel: &'ast ast::SelectStmt,
+    ) -> Result<(), Error> {
         // collect correlated aggregate from sub-queries inside FROM clause.
         self.collect_from_table_refs(ctx, sel.from.as_deref())?;
         let p = self.b.build_table_refs(ctx, sel.from.as_deref())?;
@@ -6320,7 +6416,8 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             | LogicalKind::TableDual
             | LogicalKind::MemTable
             | LogicalKind::Show
-            | LogicalKind::UnionAll => {}
+            | LogicalKind::UnionAll
+            | LogicalKind::CTE => {}
         }
     }
 }
@@ -6816,7 +6913,11 @@ impl<'ast> PlanBuilder<'ast> {
         local_specs: &[WindowSpecW<'ast>],
         agg_map: Option<&AggMapper<'_>>,
     ) -> Result<(PlanId, WindowMapper<'ast>), Error> {
-        // b.buildingCTE: no CTE is built yet (D09.5).
+        if self.building_cte
+            && let Some(cur) = self.outer_ctes.last_mut()
+        {
+            cur.contain_recursive_forbidden_operator = true;
+        }
         let origin_col_priv = self.check_col_priv;
         self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
         let res = self.build_window_functions_inner(
@@ -7476,17 +7577,48 @@ impl<'ast> PlanBuilder<'ast> {
         }
 
         if self.table_hints().is_some_and(|h| h.cte_merge) {
-            // Not building a CTE (CTEs are D09.5): warn like Go's `!b.buildingCTE && !b.isCTE`.
-            ctx.vars.stmt_ctx().set_hint_warning(
-                "Hint merge() is inapplicable. Please check whether the hint is used in the right place, you should use this hint inside the CTE.",
-            );
+            if self.building_cte {
+                if self.is_cte {
+                    if let Some(cur) = self.outer_ctes.last_mut() {
+                        cur.force_inline_by_hint_or_var = true;
+                    }
+                } else if !self.building_recursive_part_for_cte {
+                    // If there has subquery which is not CTE and using `MERGE()` hint, show warning.
+                    ctx.vars.stmt_ctx().set_hint_warning(
+                        "Hint merge() is inapplicable. Please check whether the hint is used in the right place, you should use this hint inside the CTE.",
+                    );
+                }
+            } else if !self.building_cte && !self.is_cte {
+                ctx.vars.stmt_ctx().set_hint_warning(
+                    "Hint merge() is inapplicable. Please check whether the hint is used in the right place, you should use this hint inside the CTE.",
+                );
+            }
         }
 
-        if sel.with.is_some() {
-            // glue: blocked-by:D09.5 (common table expressions, buildWith)
-            return Err(blocked("D09.5", "WITH (common table expressions)"));
-        }
+        let saved_outer_ctes_len = self.outer_ctes.len();
+        let current_layer_ctes = if let Some(with) = &sel.with {
+            match self.build_with(ctx, with) {
+                Ok(range) => Some(range),
+                Err(e) => {
+                    self.outer_ctes.truncate(saved_outer_ctes_len);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let res = self.build_select_after_with(ctx, sel, current_layer_ctes);
+        self.outer_ctes.truncate(saved_outer_ctes_len);
+        res
+    }
 
+    // go-part: PlanBuilder.buildSelect
+    fn build_select_after_with(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        sel: &'ast ast::SelectStmt,
+        current_layer_ctes: Option<std::ops::Range<usize>>,
+    ) -> Result<PlanId, Error> {
         let mut p = self.build_table_refs(ctx, sel.from.as_deref())?;
 
         let client_enc = self
@@ -7586,7 +7718,8 @@ impl<'ast> PlanBuilder<'ast> {
             &agg_col_replacements,
         );
         self.all_names.pop();
-        res
+        let p = res?;
+        self.try_to_build_sequence(ctx, current_layer_ctes, p)
     }
 
     // go-part: PlanBuilder.buildSelect
@@ -7724,7 +7857,12 @@ impl<'ast> PlanBuilder<'ast> {
         }
 
         if let Some(o) = &sel.order_by {
-            // flag it if cte contain order by (no CTE is being built, D09.5)
+            // flag it if cte contain order by
+            if self.building_cte
+                && let Some(cur) = self.outer_ctes.last_mut()
+            {
+                cur.contain_recursive_forbidden_operator = true;
+            }
 
             // We need to keep the ORDER BY clause for the following cases:
             // 1. The select is top level query, order should be honored
@@ -7769,11 +7907,9 @@ impl<'ast> PlanBuilder<'ast> {
             proj.sp
                 .set_output_names(names_of(&ctx.arena, p)[..old_len].to_vec());
             proj.sp.set_schema(Some(schema));
-            // b.tryToBuildSequence(currentLayerCTEs, proj): no CTE of this query block.
             return Ok(ctx.arena.alloc(Box::new(proj)));
         }
 
-        // b.tryToBuildSequence(currentLayerCTEs, p): no CTE of this query block.
         Ok(p)
     }
 
@@ -7882,8 +8018,10 @@ impl<'ast> PlanBuilder<'ast> {
         let mut db_name = ci(&tn.schema);
 
         if db_name.l.is_empty() {
-            // Try CTE: b.tryBuildCTE finds nothing, b.outerCTEs is empty (WITH stops
-            // before, D09.5).
+            // Try CTE.
+            if let Some(p) = self.try_build_cte(ctx, tn, as_name)? {
+                return Ok(p);
+            }
             db_name = CIStr::new(&ctx.vars.current_db);
         }
 
@@ -8309,7 +8447,7 @@ impl<'ast> PlanBuilder<'ast> {
         output_names.resize_with(outer_len + inner_len, || EmptyName.clone());
         let mut ap_schema =
             merge_schema(Some(outer_schema), Some(inner_schema)).expect("both schemas are set");
-        // setIsInApplyForCTE(innerPlan, ap.Schema()): LogicalCTE is not ported yet (D09.5).
+        set_is_in_apply_for_cte(&ctx.arena, inner_plan, &ap_schema);
         // Note that, tp can only be LeftOuterJoin or InnerJoin, so we don't consider other outer joins.
         if tp == JoinType::LeftOuterJoin {
             self.opt_flag |= FlagEliminateOuterJoin;
@@ -8348,7 +8486,8 @@ impl<'ast> PlanBuilder<'ast> {
             not,
             consider_rewrite,
         )?;
-        // setIsInApplyForCTE(innerPlan, join.Schema()): LogicalCTE is not ported yet (D09.5).
+        let join_schema = join.schema(&ctx.arena).clone_schema();
+        set_is_in_apply_for_cte(&ctx.arena, inner_plan, &join_schema);
         let ap = LogicalApply::from_join(join, mark_no_decorrelate);
         Ok(ctx.arena.alloc(Box::new(ap)))
     }
@@ -8361,6 +8500,400 @@ impl<'ast> PlanBuilder<'ast> {
         let mut max_one_row = LogicalMaxOneRow::init(ctx, offset);
         max_one_row.set_children(vec![p]);
         ctx.arena.alloc(Box::new(max_one_row))
+    }
+
+    // go: PlanBuilder.tryToBuildSequence L2 (MPP LogicalSequence is blocked-by:DEF.MPP)
+    fn try_to_build_sequence(
+        &self,
+        ctx: &PlanCtx<'_>,
+        current_layer_ctes: Option<std::ops::Range<usize>>,
+        p: PlanId,
+    ) -> Result<PlanId, Error> {
+        if !ctx.vars.enable_mpp_shared_cte_execution {
+            return Ok(p);
+        }
+        let Some(range) = current_layer_ctes else {
+            return Ok(p);
+        };
+        for cte in self.outer_ctes[range].iter().rev() {
+            if !cte.non_recursive || cte.is_inline || cte.cte_class.is_none() {
+                continue;
+            }
+            // glue: blocked-by:DEF.MPP (LogicalSequence for tidb_opt_enable_mpp_shared_cte_execution)
+            return Err(blocked(
+                "DEF.MPP",
+                "MPP shared CTE execution (LogicalSequence)",
+            ));
+        }
+        Ok(p)
+    }
+
+    /// `buildWith` builds the CTEs of a `WITH` clause and returns their index range in `outer_ctes`.
+    // go: PlanBuilder.buildWith L2 (WITH RECURSIVE is blocked-by:D09.5)
+    pub fn build_with(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        w: &'ast ast::WithClause,
+    ) -> Result<std::ops::Range<usize>, Error> {
+        if w.is_recursive {
+            // glue: blocked-by:D09.5 (recursive CTE, buildRecursiveCTE)
+            return Err(blocked("D09.5", "recursive CTE (WITH RECURSIVE)"));
+        }
+        // Check CTE name must be unique.
+        self.name_map_cte.clear();
+        for cte in &w.ctes {
+            let name_l = cte.name.l();
+            if !self.name_map_cte.insert(name_l) {
+                return Err((*ErrNonUniqTable).clone());
+            }
+        }
+        let start = self.outer_ctes.len();
+        for cte in &w.ctes {
+            let consumer_count = self
+                .resolve_ctx
+                .as_ref()
+                .map(|rc| rc.lock().cte_consumer_count(cte))
+                .unwrap_or(0);
+            let storage_id = self.alloc_id_for_cte_storage;
+            self.alloc_id_for_cte_storage += 1;
+            self.outer_ctes.push(CteInfo {
+                def: cte,
+                non_recursive: !w.is_recursive,
+                use_recursive: false,
+                is_building: true,
+                is_distinct: false,
+                seed_lp: None,
+                recur_lp: None,
+                storage_id,
+                opt_flag: 0,
+                enter_subquery: false,
+                recursive_ref: false,
+                limit_lp: None,
+                seed_stat: Arc::new(parking_lot::Mutex::new(None)),
+                cte_class: None,
+                is_inline: false,
+                force_inline_by_hint_or_var: ctx.vars.enable_force_inline_cte(),
+                contain_recursive_forbidden_operator: false,
+                consumer_count,
+            });
+            let save_flag = self.opt_flag;
+            // Init the flag to FlagPruneColumns, otherwise it's missing.
+            self.opt_flag = FlagPruneColumns;
+            let build_res = self.build_cte(ctx, cte, w.is_recursive);
+            let cte_opt_flag = self.opt_flag;
+            self.opt_flag = save_flag;
+            build_res?;
+            if let Some(cur) = self.outer_ctes.last_mut() {
+                cur.opt_flag = cte_opt_flag;
+                cur.is_building = false;
+            }
+            // buildCte() pushes one entry into handleHelper; pop it so buildWith() does not
+            // modify the handleColHelper stack.
+            self.handle_helper.pop_map();
+        }
+        Ok(start..self.outer_ctes.len())
+    }
+
+    /// `buildCte` prepares for a CTE. Works together with `build_with`.
+    /// It pushes one entry into `self.handle_helper`.
+    // go: PlanBuilder.buildCte L2 (WITH RECURSIVE rejected in build_with)
+    fn build_cte(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        cte: &'ast ast::CommonTableExpression,
+        is_recursive: bool,
+    ) -> Result<(), Error> {
+        let save_building_cte = self.building_cte;
+        self.building_cte = true;
+        let res = (|| -> Result<(), Error> {
+            if is_recursive {
+                unreachable!("WITH RECURSIVE is rejected at build_with");
+            }
+            let Expr::Subquery(sq) = &cte.query else {
+                return Err(ErrInternal.gen_with_stack("CTE query is not a subquery", vec![]));
+            };
+            let p = self.build_result_set_node(ctx, ResultSetRef::Node(&sq.query), true)?;
+            let p = self.adjust_cte_plan_output_name(ctx, p, cte)?;
+            if let Some(c_info) = self.outer_ctes.last_mut() {
+                c_info.seed_lp = Some(p);
+            }
+            Ok(())
+        })();
+        self.building_cte = save_building_cte;
+        res
+    }
+
+    /// `adjustCTEPlanOutputName` sets CTE output table/DB names and applies any explicit CTE column list.
+    // go: PlanBuilder.adjustCTEPlanOutputName L1
+    fn adjust_cte_plan_output_name(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        def: &'ast ast::CommonTableExpression,
+    ) -> Result<PlanId, Error> {
+        let out_put_names = names_of(&ctx.arena, p);
+        let cte_name = ci(&def.name);
+        let current_db = CIStr::new(&ctx.vars.current_db);
+        let mut cloned_names: Vec<FieldName> = out_put_names
+            .iter()
+            .map(|name| {
+                let mut f = FieldName {
+                    db_name: name.db_name.clone(),
+                    orig_tbl_name: name.orig_tbl_name.clone(),
+                    orig_col_name: name.orig_col_name.clone(),
+                    tbl_name: cte_name.clone(),
+                    col_name: name.col_name.clone(),
+                    raw_col_name: name.raw_col_name.clone(),
+                    not_explicit_usable: name.not_explicit_usable,
+                    redundant: name.redundant,
+                    hidden: name.hidden,
+                };
+                if f.db_name.o.is_empty() {
+                    f.db_name = current_db.clone();
+                }
+                f
+            })
+            .collect();
+        if !def.col_name_list.is_empty() {
+            if def.col_name_list.len() != cloned_names.len() {
+                return Err((*ErrViewWrongList).clone());
+            }
+            for (i, n) in def.col_name_list.iter().enumerate() {
+                let col_ci = ci(n);
+                cloned_names[i].col_name = col_ci.clone();
+                cloned_names[i].orig_col_name = col_ci;
+            }
+        }
+        ctx.arena
+            .set_output_names(p, cloned_names.into_iter().map(Arc::new).collect());
+        Ok(p)
+    }
+
+    /// `tryBuildCTE` considers `tn` as a reference to a CTE and builds a `LogicalCTE` (or inlines it).
+    /// Pushes an entry into `handle_helper` when returning `Ok(Some(_))`.
+    // go: PlanBuilder.tryBuildCTE L2 (WITH RECURSIVE rejected in build_with)
+    fn try_build_cte(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        tn: &'ast ast::TableName,
+        as_name: &'ast ast::CIStr,
+    ) -> Result<Option<PlanId>, Error> {
+        let tn_name_l = tn.name.l();
+        for i in (0..self.outer_ctes.len()).rev() {
+            if self.outer_ctes[i].def.name.l() != tn_name_l {
+                continue;
+            }
+            if self.outer_ctes[i].is_building {
+                if self.outer_ctes[i].non_recursive {
+                    // Can't see this CTE, try outer definition.
+                    continue;
+                }
+                unreachable!("WITH RECURSIVE is rejected at build_with");
+            }
+
+            self.handle_helper.push_map(None);
+
+            let mut has_limit = false;
+            let mut limit_beg = 0u64;
+            let mut limit_end = 0u64;
+            if let Some(limit_lp) = self.outer_ctes[i].limit_lp {
+                has_limit = true;
+                match ctx.arena.get(limit_lp).kind() {
+                    LogicalKind::Limit => {
+                        let x = ctx
+                            .arena
+                            .downcast_ref::<LogicalLimit>(limit_lp)
+                            .expect("LogicalLimit");
+                        limit_beg = x.offset;
+                        limit_end = x.offset + x.count;
+                    }
+                    LogicalKind::TableDual => {
+                        // Beg and End will both be 0.
+                    }
+                    LogicalKind::Sort => {
+                        let children = ctx.arena.get(limit_lp).children();
+                        if let Some(&child) = children.first()
+                            && ctx.arena.get(child).kind() == LogicalKind::Limit
+                        {
+                            let lc = ctx
+                                .arena
+                                .downcast_ref::<LogicalLimit>(child)
+                                .expect("LogicalLimit");
+                            limit_beg = lc.offset;
+                            limit_end = lc.offset + lc.count;
+                        } else {
+                            has_limit = false;
+                        }
+                    }
+                    other => {
+                        return Err(Error::plain(format!(
+                            "invalid type for limit plan: {other:?}"
+                        )));
+                    }
+                }
+            }
+
+            let seed_lp = self.outer_ctes[i]
+                .seed_lp
+                .expect("completed CTE must have seed_lp");
+            let recur_lp = self.outer_ctes[i].recur_lp;
+            if self.outer_ctes[i].cte_class.is_none() {
+                let cte = &self.outer_ctes[i];
+                let class = Arc::new(parking_lot::Mutex::new(CTEClass {
+                    is_distinct: cte.is_distinct,
+                    seed_part_logical_plan: seed_lp,
+                    recursive_part_logical_plan: cte.recur_lp,
+                    seed_part_physical_plan: None,
+                    recursive_part_physical_plan: None,
+                    id_for_storage: cte.storage_id,
+                    opt_flag: cte.opt_flag,
+                    has_limit,
+                    limit_beg,
+                    limit_end,
+                    is_in_apply: false,
+                    push_down_predicates: Vec::new(),
+                    column_map: HashMap::new(),
+                    is_outer_most_cte: false,
+                }));
+                self.outer_ctes[i].cte_class = Some(class);
+            }
+            let cte_class = Arc::clone(self.outer_ctes[i].cte_class.as_ref().expect("set above"));
+            let seed_stat = Arc::clone(&self.outer_ctes[i].seed_stat);
+            let tn_ci = ci(&tn.name);
+            let mut lp = LogicalCTE::init(
+                ctx,
+                self.get_select_offset(),
+                Arc::clone(&cte_class),
+                tn_ci.clone(),
+                tn_ci,
+                seed_stat,
+            );
+            // Use cteClass.SeedPartLogicalPlan.Schema() so all references to the same CTE
+            // use a consistent schema.
+            let class_seed_lp = cte_class.lock().seed_part_logical_plan;
+            let prev_schema = schema_of(&ctx.arena, class_seed_lp).clone_schema();
+            let result_schema = get_result_cte_schema(&prev_schema, ctx.vars);
+            let result_cols = result_schema.columns.clone();
+            lp.sp.set_schema(Some(result_schema));
+
+            // If current CTE query contains another CTE which has containRecursiveForbiddenOperator,
+            // propagate it to the current CTE.
+            if self.building_cte {
+                let forbidden = self.outer_ctes[i].contain_recursive_forbidden_operator;
+                if let Some(cur) = self.outer_ctes.last_mut() {
+                    cur.contain_recursive_forbidden_operator =
+                        forbidden || cur.contain_recursive_forbidden_operator;
+                }
+            }
+            // Compute CTE inline flag.
+            self.compute_cte_inline_flag(ctx, i);
+
+            if recur_lp.is_none() && self.outer_ctes[i].is_inline {
+                let cte_def = self.outer_ctes[i].def;
+                let save_cte = self.outer_ctes.split_off(i);
+                let saved_building = self.building_cte;
+                self.building_cte = false;
+                let res = self.build_data_source_from_cte_merge(ctx, cte_def);
+                self.outer_ctes.extend(save_cte);
+                self.building_cte = saved_building;
+                return res.map(Some);
+            }
+
+            {
+                let mut guard = cte_class.lock();
+                for (idx, col) in result_cols.iter().enumerate() {
+                    guard.column_map.insert(
+                        col.hash_code().to_vec(),
+                        Arc::clone(&prev_schema.columns[idx]),
+                    );
+                }
+            }
+            let mut out_names = names_of(&ctx.arena, seed_lp).clone();
+            if !as_name.o.is_empty() {
+                let as_ci = ci(as_name);
+                lp.cte_as_name = as_ci.clone();
+                out_names = out_names
+                    .into_iter()
+                    .map(|name| {
+                        let mut cp = (*name).clone();
+                        cp.tbl_name = as_ci.clone();
+                        Arc::new(cp)
+                    })
+                    .collect();
+            }
+            lp.sp.set_output_names(out_names);
+            return Ok(Some(ctx.arena.alloc(Box::new(lp))));
+        }
+        Ok(None)
+    }
+
+    /// `computeCTEInlineFlag` combines the declaration and use of a CTE to decide whether it can be inlined.
+    // go: PlanBuilder.computeCTEInlineFlag L1
+    fn compute_cte_inline_flag(&mut self, ctx: &PlanCtx<'_>, idx: usize) {
+        let building_recur = self.building_recursive_part_for_cte;
+        let cte = &mut self.outer_ctes[idx];
+        if cte.recur_lp.is_some() {
+            if cte.force_inline_by_hint_or_var {
+                ctx.vars.stmt_ctx().set_hint_warning(&format!(
+                    "Recursive CTE {} can not be inlined by merge() or tidb_opt_force_inline_cte.",
+                    cte.def.name.o
+                ));
+            }
+            cte.is_inline = false;
+        } else if cte.contain_recursive_forbidden_operator && building_recur {
+            if cte.force_inline_by_hint_or_var {
+                ctx.vars.stmt_ctx().append_warning(
+                    ErrCTERecursiveForbidsAggregation
+                        .fast_gen_by_args(go_args![cte.def.name.o.clone()]),
+                );
+            }
+            cte.is_inline = false;
+        } else if cte.consumer_count != 1 {
+            if cte.force_inline_by_hint_or_var {
+                cte.is_inline = true;
+            } else {
+                // Consumer count > 1 or = 0 (e.g. inside a view where UpdateCTEConsumerCount is skipped).
+                cte.is_inline = false;
+            }
+        } else {
+            cte.is_inline = true;
+        }
+    }
+
+    /// `buildDataSourceFromCTEMerge` inlines a non-recursive CTE directly as a derived-table query.
+    // go: PlanBuilder.buildDataSourceFromCTEMerge L1
+    fn build_data_source_from_cte_merge(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        cte: &'ast ast::CommonTableExpression,
+    ) -> Result<PlanId, Error> {
+        let Expr::Subquery(sq) = &cte.query else {
+            return Err(ErrInternal.gen_with_stack("CTE query is not a subquery", vec![]));
+        };
+        let p = self.build_result_set_node(ctx, ResultSetRef::Node(&sq.query), true)?;
+        self.handle_helper.pop_map();
+        let cte_name = ci(&cte.name);
+        let current_db = CIStr::new(&ctx.vars.current_db);
+        let mut out_put_names: Vec<FieldName> = names_of(&ctx.arena, p)
+            .iter()
+            .map(|name| {
+                let mut f = (**name).clone();
+                f.tbl_name = cte_name.clone();
+                f.db_name = current_db.clone();
+                f
+            })
+            .collect();
+        if !cte.col_name_list.is_empty() {
+            if cte.col_name_list.len() != out_put_names.len() {
+                return Err(Error::plain("CTE columns length is not consistent"));
+            }
+            for (i, n) in cte.col_name_list.iter().enumerate() {
+                out_put_names[i].col_name = ci(n);
+            }
+        }
+        ctx.arena
+            .set_output_names(p, out_put_names.into_iter().map(Arc::new).collect());
+        Ok(p)
     }
 
     /// buildSemiJoin builds a `LogicalJoin` for semi-join / anti-semi-join / left-outer-semi-join.
@@ -8602,6 +9135,12 @@ impl<'ast> PlanBuilder<'ast> {
             // an enclosing outer query block (matches MySQL; Go reuses the same builder).
             outer_schemas: Vec::new(),
             outer_names: Vec::new(),
+            outer_ctes: Vec::new(),
+            alloc_id_for_cte_storage: self.alloc_id_for_cte_storage,
+            building_recursive_part_for_cte: false,
+            building_cte: false,
+            is_cte: false,
+            name_map_cte: HashSet::new(),
             lateral_outer_count: 0,
             sub_query_ctx: SubQueryCtx::default(),
             correlated_agg_mapper: HashMap::new(),
@@ -8625,6 +9164,7 @@ impl<'ast> PlanBuilder<'ast> {
         ctx.vars.planner_select_block_as_name = origin_block_as_names;
 
         self.opt_flag |= child.opt_flag;
+        self.alloc_id_for_cte_storage = child.alloc_id_for_cte_storage;
         self.sub_query_hint_flags |= child.sub_query_hint_flags;
         self.qb_offset = child.qb_offset;
         self.handle_helper = child.handle_helper;

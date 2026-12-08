@@ -119,6 +119,17 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
                         .as_deref()
                         .is_some_and(physical_plan_reads_kv)
             }),
+        PhysicalKind::CTE => plan
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
+            .is_some_and(|cte| {
+                cte.seed_plan.as_deref().is_some_and(physical_plan_reads_kv)
+                    || cte
+                        .recur_plan
+                        .as_deref()
+                        .is_some_and(physical_plan_reads_kv)
+            }),
+        PhysicalKind::CTEDefinition => false,
         PhysicalKind::Selection
         | PhysicalKind::Projection
         | PhysicalKind::Limit

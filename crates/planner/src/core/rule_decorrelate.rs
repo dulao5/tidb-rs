@@ -68,8 +68,18 @@ fn extract_outer_apply_correlated_cols_helper(
             all_cor_cols.extend(child_cor_cols);
             all_outer_schemas.extend(child_outer_schemas);
         }
+    } else if p.kind() == PhysicalKind::CTE {
+        let v = p
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
+            .expect("PhysicalCTE");
+        for child in v.seed_plan.iter().chain(v.recur_plan.iter()) {
+            let (child_cor_cols, child_outer_schemas) =
+                extract_outer_apply_correlated_cols_helper(child);
+            all_cor_cols.extend(child_cor_cols);
+            all_outer_schemas.extend(child_outer_schemas);
+        }
     } else {
-        // PhysicalCTE is D09.5 (not ported yet).
         for child in p.children() {
             let (child_cor_cols, child_outer_schemas) =
                 extract_outer_apply_correlated_cols_helper(child);
@@ -752,7 +762,10 @@ impl LogicalOptRule for DecorrelateSolver {
         }
 
         // NoOptimize:
-        // LogicalCTE is D09.5 (not ported yet).
+        // CTE's logical optimization is independent.
+        if ctx.arena.get(p).kind() == LogicalKind::CTE {
+            return Ok((p, plan_changed));
+        }
         let children: Vec<PlanId> = ctx.arena.get(p).children().to_vec();
         let mut new_children = Vec::with_capacity(children.len());
         let mut changed = plan_changed;

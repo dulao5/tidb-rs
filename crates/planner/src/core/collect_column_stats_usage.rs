@@ -493,6 +493,48 @@ impl ColumnStatsUsageCollector {
                     .expect("LogicalUnionAll");
                 self.collect_predicate_columns_for_union_all(ctx, x);
             }
+            LogicalKind::CTE => {
+                let x = node
+                    .as_any()
+                    .downcast_ref::<crate::logicalop::LogicalCTE>()
+                    .expect("LogicalCTE");
+                let (seed_lp, recur_lp, is_distinct) = {
+                    let cte = x.cte.lock();
+                    (
+                        cte.seed_part_logical_plan,
+                        cte.recursive_part_logical_plan,
+                        cte.is_distinct,
+                    )
+                };
+                // Visit SeedPartLogicalPlan and RecursivePartLogicalPlan first.
+                self.collect_from_plan(ctx, &[], seed_lp, &[], &[]);
+                if let Some(recur) = recur_lp {
+                    self.collect_from_plan(ctx, &[], recur, &[], &[]);
+                }
+                // Schema change from seedPlan/recursivePlan to self.
+                let columns = x.schema(&ctx.arena).columns.clone();
+                let seed_columns = ctx.arena.get(seed_lp).schema(&ctx.arena).columns.clone();
+                let recur_columns =
+                    recur_lp.map(|r| ctx.arena.get(r).schema(&ctx.arena).columns.clone());
+                let mut related_cols = Vec::with_capacity(2);
+                for (i, col) in columns.iter().enumerate() {
+                    related_cols.clear();
+                    if let Some(sc) = seed_columns.get(i) {
+                        related_cols.push(Arc::clone(sc));
+                    }
+                    if let Some(rc) = recur_columns.as_ref().and_then(|cols| cols.get(i)) {
+                        related_cols.push(Arc::clone(rc));
+                    }
+                    self.update_col_map(col, &related_cols);
+                }
+                // If IsDistinct is true, then we use getColsNDV to calculate row count
+                // (see (*LogicalCTE).DeriveStats). In this case statistics of all columns are needed.
+                if is_distinct {
+                    for col in &columns {
+                        self.add_predicate_column(col, false);
+                    }
+                }
+            }
             LogicalKind::Sort => {
                 let x = node
                     .as_any()

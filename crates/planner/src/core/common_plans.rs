@@ -1232,7 +1232,10 @@ impl Explain {
 
         let is_physical_plan = !matches!(
             p.kind(),
-            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+            PhysicalKind::Explain
+                | PhysicalKind::Simple
+                | PhysicalKind::ShowNextRowID
+                | PhysicalKind::CTEDefinition
         );
         let mut est_rows = "N/A".to_owned();
         let mut est_cost = "N/A".to_owned();
@@ -1304,6 +1307,13 @@ impl Explain {
                     mt.access_object().to_string(),
                     crate::core::explain::mem_table_operator_info(mt, false),
                 )
+            }
+            PhysicalKind::CTE => {
+                let cte = p
+                    .as_any()
+                    .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
+                    .expect("PhysicalKind::CTE must be PhysicalCTE");
+                (cte.access_object().to_string(), cte.operator_info(false))
             }
             // partitionAccesser implementations
             PhysicalKind::TableReader => {
@@ -1668,6 +1678,14 @@ fn binary_op_from_flat_op(
                 .expect("PhysicalKind::MemTable must be PhysicalMemTable");
             out.set_operator_info(crate::core::explain::mem_table_operator_info(mt, false));
             Some(mt.access_object())
+        }
+        PhysicalKind::CTE => {
+            let cte = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
+                .expect("PhysicalKind::CTE must be PhysicalCTE");
+            out.set_operator_info(cte.operator_info(false));
+            Some(cte.access_object())
         }
         PhysicalKind::TableReader => {
             out.set_operator_info(p.explain_info(explain_ctx));

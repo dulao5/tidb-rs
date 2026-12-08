@@ -767,7 +767,7 @@ fn build_and_optimize_with_builder<'ast>(
 
     check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
 
-    // core.RecheckCTE(logic): CTEs are D09.5 (the builder stops at WITH).
+    crate::core::recheck_cte::recheck_cte(&ctx.arena, p);
 
     // todo: also you can customize each round's special logical opt flag here (like decorrelate rule or not)
     let opt_flag = builder.get_opt_flag();

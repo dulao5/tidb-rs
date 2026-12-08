@@ -3,6 +3,7 @@
 //! `FlatPhysicalPlan` and `FlattenPhysicalPlan` (block D10.9): flattens a physical plan tree
 //! in depth-first traversal order with indentation and parent-child index links for EXPLAIN.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,9 +14,9 @@ use crate::PhysicalPlanRef;
 use crate::base::PhysicalKind;
 use crate::core::common_plans::Explain;
 use crate::core::physical_plans::{
-    Cop, PhysicalApply, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
-    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalMergeJoin,
-    PhysicalTableReader, ReadReqType,
+    CTEDefinition, Cop, PhysicalApply, PhysicalCTE, PhysicalHashJoin, PhysicalIndexHashJoin,
+    PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader,
+    PhysicalMergeJoin, PhysicalTableReader, ReadReqType,
 };
 use crate::logicalop::JoinType;
 
@@ -31,6 +32,7 @@ pub struct FlatPhysicalPlan {
     pub in_explain: bool,
     /// The fields below are only used when building the FlatPhysicalPlan.
     build_side_first: bool,
+    ctes_to_flatten: Vec<PhysicalCTE>,
 }
 
 /// FlatPlanTree is a simplified plan tree.
@@ -145,7 +147,7 @@ struct OperatorCtx {
 }
 
 /// FlattenPhysicalPlan generates a FlatPhysicalPlan from a PhysicalPlan (or Explain).
-// go: FlattenPhysicalPlan L2 (CTE and MapScalarSubQ flattening come with D09.5/VS-Subquery)
+// go: FlattenPhysicalPlan L2 (MapScalarSubQ flattening comes with scalar subquery eval ctx)
 pub fn flatten_physical_plan(
     p: Option<&PhysicalPlanRef>,
     build_side_first: bool,
@@ -167,7 +169,7 @@ pub fn flatten_physical_plan(
     let mut target = FlatPlanTree::default();
     res.flatten_recursively(p, &init_info, &mut target);
     res.main = target;
-    // PhysicalCTE (D09.5) and MapScalarSubQ (VS-Subquery) are not built on the new stack yet.
+    res.flatten_queued_ctes(&init_info);
     Some(res)
 }
 
@@ -199,10 +201,81 @@ pub fn flatten_execute_plan(
         res.flatten_recursively(inner, &child_ctx, &mut target);
     }
     res.main = target;
+    let init_info = OperatorCtx {
+        depth: 0,
+        label: OperatorLabel::Empty,
+        is_root: true,
+        store_type: kv::TiDB,
+        req_type: Cop,
+        indent: String::new(),
+        is_last_child: true,
+    };
+    res.flatten_queued_ctes(&init_info);
     res
 }
 
 impl FlatPhysicalPlan {
+    // glue: CTE flattening loop shared by flatten_physical_plan / flatten_execute_plan
+    fn flatten_queued_ctes(&mut self, init_info: &OperatorCtx) {
+        let mut flattened_cte_plan: HashSet<isize> =
+            HashSet::with_capacity(self.ctes_to_flatten.len());
+        // Note that ctes_to_flatten may grow during the loop as nested CTEs are discovered.
+        let mut i = 0;
+        while i < self.ctes_to_flatten.len() {
+            let cte_def = self.ctes_to_flatten[i].to_cte_definition();
+            i += 1;
+            let id_for_storage = cte_def.cte.lock().id_for_storage;
+            if !flattened_cte_plan.insert(id_for_storage) {
+                continue;
+            }
+            let cte_explained = self.flatten_cte_recursively(cte_def, init_info);
+            self.ctes.push(cte_explained);
+        }
+    }
+
+    // go: FlatPhysicalPlan.flattenCTERecursively L1
+    fn flatten_cte_recursively(
+        &mut self,
+        cte_def: CTEDefinition,
+        info: &OperatorCtx,
+    ) -> FlatPlanTree {
+        let seed_plan = cte_def.seed_plan.clone();
+        let recur_plan = cte_def.recur_plan.clone();
+        let cte_ref: PhysicalPlanRef = Arc::new(cte_def);
+        let mut target = FlatPlanTree::default();
+        let flat_idx = self.flatten_single(&cte_ref, info).map(|flat| {
+            target.0.push(flat);
+            target.0.len() - 1
+        });
+        let mut child_idxs = Vec::new();
+        let mut child_info = OperatorCtx {
+            depth: info.depth + 1,
+            label: OperatorLabel::SeedPart,
+            is_root: true,
+            store_type: kv::TiDB,
+            req_type: Cop,
+            indent: indent4_child(&info.indent, info.is_last_child),
+            is_last_child: recur_plan.is_none(),
+        };
+        if let Some(seed) = &seed_plan
+            && let Some(cidx) = self.flatten_recursively(seed, &child_info, &mut target)
+        {
+            child_idxs.push(cidx);
+        }
+        if let Some(recur) = &recur_plan {
+            child_info.label = OperatorLabel::RecursivePart;
+            child_info.is_last_child = true;
+            if let Some(cidx) = self.flatten_recursively(recur, &child_info, &mut target) {
+                child_idxs.push(cidx);
+            }
+        }
+        if let Some(idx) = flat_idx {
+            target.0[idx].children_idx = child_idxs;
+            target.0[idx].children_end_idx = target.0.len() - 1;
+        }
+        target
+    }
+
     // go: FlatPhysicalPlan.flattenSingle L1
     fn flatten_single(&self, p: &PhysicalPlanRef, info: &OperatorCtx) -> Option<FlatOperator> {
         // Some operators are not initialized and given an ExplainID. So their explain IDs are "_0"
@@ -213,7 +286,10 @@ impl FlatPhysicalPlan {
         }
         let is_physical_plan = !matches!(
             p.kind(),
-            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+            PhysicalKind::Explain
+                | PhysicalKind::Simple
+                | PhysicalKind::ShowNextRowID
+                | PhysicalKind::CTEDefinition
         );
         Some(FlatOperator {
             origin: Arc::clone(p),
@@ -393,6 +469,15 @@ impl FlatPhysicalPlan {
                         {
                             child_idxs.push(cidx);
                         }
+                    }
+                }
+            }
+            PhysicalKind::CTE => {
+                if let Some(plan) = p.as_any().downcast_ref::<PhysicalCTE>() {
+                    let mut copied = plan.clone();
+                    copied.sp.base.set_probe_parents(Vec::new());
+                    if info.is_root {
+                        self.ctes_to_flatten.push(copied);
                     }
                 }
             }

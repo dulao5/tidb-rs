@@ -233,8 +233,11 @@ pub fn optimize(ctx: &mut PlanCtx<'_>, p: PlanId) -> Result<PlanId, Error> {
     optimize_recursive(ctx, p)
 }
 
-// go: optimizeRecursive L2 (no LogicalCTE yet, D09.5; the group is never empty, so the error that prints p is unreachable, spec §8 item 4)
+// go: optimizeRecursive L2 (the group is never empty, so the error that prints p is unreachable, spec §8 item 4)
 fn optimize_recursive(ctx: &mut PlanCtx<'_>, mut p: PlanId) -> Result<PlanId, Error> {
+    if ctx.arena.get(p).kind() == LogicalKind::CTE {
+        return Ok(p);
+    }
     let mut join_group = extract_join_group(ctx, p)?;
 
     // Only one vertex, no need to reorder. Only need to optimize its children.

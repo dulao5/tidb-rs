@@ -81,8 +81,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
-    // WITH clauses (CTE).
-    ("D09.5", 2),
 ];
 
 fn vectors() -> String {

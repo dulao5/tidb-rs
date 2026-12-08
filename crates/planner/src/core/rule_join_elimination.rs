@@ -204,7 +204,7 @@ impl OuterJoinEliminator {
         Ok(false)
     }
 
-    // go: OuterJoinEliminator.doOptimize L2 (each level owns its parentCols / aggCols vectors, spec §4.7; no LogicalCTE yet, D09.5)
+    // go: OuterJoinEliminator.doOptimize L2 (each level owns its parentCols / aggCols vectors, spec §4.7)
     fn do_optimize(
         &self,
         ctx: &mut PlanCtx<'_>,
@@ -213,6 +213,10 @@ impl OuterJoinEliminator {
         mut parent_cols: Vec<Arc<Column>>,
         opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
+        // CTE's logical optimization is independent.
+        if ctx.arena.get(p).kind() == LogicalKind::CTE {
+            return Ok(p);
+        }
         while ctx.arena.get(p).kind() == LogicalKind::Join {
             let (new_p, is_eliminated) =
                 self.try_to_eliminate_outer_join(ctx, p, &agg_cols, &parent_cols, opt)?;
