@@ -2077,6 +2077,13 @@ impl SessionContext for SessionCore {
     fn rollback_active_txn(&mut self) -> Result<(), Error> {
         self.sctx.txn.rollback()
     }
+    // glue: interface method privilege.Manager.DBIsVisible for SimpleExec.executeUse
+    fn db_is_visible(&self, db: &str) -> bool {
+        match &self.sctx.privilege_manager {
+            Some(pm) => pm.db_is_visible(&self.sctx.vars.active_roles, db),
+            None => true,
+        }
+    }
 }
 
 impl tidb_sessiontxn::TxnManager for SessionCore {

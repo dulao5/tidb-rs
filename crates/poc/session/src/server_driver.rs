@@ -2657,6 +2657,12 @@ mod tests {
         fn values(&self) -> PocValues {
             self.values.clone()
         }
+        fn set_db_from_new(&mut self, db: Option<String>, collation_database: Option<String>) {
+            self.values.current_db = db;
+            if collation_database.is_some() {
+                self.values.collation_database = collation_database;
+            }
+        }
         fn set_applied(&self) -> usize {
             self.set_applied
         }
@@ -5408,6 +5414,12 @@ mod tests {
         }
         fn values(&self) -> PocValues {
             self.values.clone()
+        }
+        fn set_db_from_new(&mut self, db: Option<String>, collation_database: Option<String>) {
+            self.values.current_db = db;
+            if collation_database.is_some() {
+                self.values.collation_database = collation_database;
+            }
         }
         fn set_applied(&self) -> usize {
             self.set_applied

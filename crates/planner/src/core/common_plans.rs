@@ -27,7 +27,9 @@ use tidb_memory::tracker::Tracker;
 use tidb_model::TableCacheStatusDisable;
 use tidb_observe::plancodec::codec::compress;
 use tidb_observe::tipb_explain::marshal_explain_data;
-use tidb_parser::ast::{self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt};
+use tidb_parser::ast::{
+    self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt, UseStmt,
+};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
@@ -97,6 +99,12 @@ pub struct SimpleRollbackStmt {
     pub savepoint_name: String,
 }
 
+/// Lowered fields of `ast.UseStmt` carried by [`Simple`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleUseStmt {
+    pub db_name: String,
+}
+
 /// Statements handled directly by `SimpleExec`.
 #[derive(Clone, Debug)]
 pub enum SimpleStmt {
@@ -105,11 +113,12 @@ pub enum SimpleStmt {
     Begin(SimpleBeginStmt),
     Commit(SimpleCommitStmt),
     Rollback(SimpleRollbackStmt),
+    Use(SimpleUseStmt),
 }
 
 /// `plannercore.Simple`: non-relational utility statement plan (`KILL`, `SET SESSION_STATES`,
-/// `BEGIN`, `COMMIT`, `ROLLBACK`, etc.).
-// go: plannercore.Simple L2 (covers KILL, SET SESSION_STATES, BEGIN, COMMIT, ROLLBACK; USE/SET/ACL remain on their paths)
+/// `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, etc.).
+// go: plannercore.Simple L2 (covers KILL, SET SESSION_STATES, BEGIN, COMMIT, ROLLBACK, USE; SET/ACL remain on their paths)
 #[derive(Clone)]
 pub struct Simple {
     pub base: BasePhysicalPlan,
@@ -215,6 +224,19 @@ impl Simple {
             SimpleStmt::Rollback(SimpleRollbackStmt {
                 completion_type: raw.completion_type,
                 savepoint_name: raw.savepoint_name.clone(),
+            }),
+            0,
+            resolve_ctx,
+        )
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::UseStmt`.
+    // glue: constructor of plannercore.Simple for UseStmt
+    pub fn from_use(ctx: &PlanCtx<'_>, raw: &UseStmt, resolve_ctx: Option<ContextRef>) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::Use(SimpleUseStmt {
+                db_name: raw.db_name.clone(),
             }),
             0,
             resolve_ctx,

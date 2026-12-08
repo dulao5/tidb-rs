@@ -29,8 +29,8 @@ use tidb_sessionctx::variable::session_methods::RewritePhaseInfo;
 use tidb_sessionctx::variable::slow_log::{
     MatchValue, SLOW_LOG_RULE_FIELD_SETTERS, SlowLogBinaryPlan, SlowLogBinaryPlanPrefix,
     SlowLogCtx, SlowLogFieldMatcher, SlowLogKeyspaceID, SlowLogPlanSuffix, SlowLogRRU,
-    SlowLogUseDBLine, SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log,
-    match_equal, slow_log_rule_field_matcher, slow_log_rule_field_setter,
+    SlowLogWaitRUDuration, SlowQueryLogItems, collect_warnings_for_slow_log, match_equal,
+    slow_log_rule_field_matcher, slow_log_rule_field_setter,
 };
 use tidb_sessionctx::variable::slow_log_rules::{
     GlobalSlowLogRules, SlowLogRules, UnsetConnID, check_slow_log_rule_fields_collected,
@@ -484,13 +484,6 @@ pub fn set_slow_log_items(
     {
         items.prev_stmt =
             String::from_utf8_lossy(&LazyStmtText::string(Some(prev_stmt))).into_owned();
-    }
-    let sess_vars = sctx.get_session_vars();
-    if !sess_vars.current_db.is_empty() {
-        // SlowLogFormat writes `use <db>;` when CurrentDBChanged: USE runs on the prototype,
-        // which does not set the flag, so whether Go writes the line is not known.
-        // glue: blocked-by:D12.12 (SessionVars.CurrentDBChanged: USE / COM_INIT_DB do not run on the new stack)
-        items.blocked_fields.insert(SlowLogUseDBLine);
     }
 }
 

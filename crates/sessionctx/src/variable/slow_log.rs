@@ -357,16 +357,10 @@ pub const SlowLogSessionConnectAttrs: &str = "Session_connect_attrs";
 // glue: the Blocked_fields line (owner decision 2026-12-07, D14.2 spec §5.4)
 #[allow(non_upper_case_globals)]
 pub const SlowLogBlockedFieldsStr: &str = "Blocked_fields";
-/// The name of the `use <db>;` line in the `Blocked_fields` list (one token: Go's reader
-/// splits the values of a `# ` line at spaces).
-// glue: the Blocked_fields line (D14.2 spec §5.4)
-#[allow(non_upper_case_globals)]
-pub const SlowLogUseDBLine: &str = "use";
-
 /// The fields a record may list in its `Blocked_fields` line, in the order Go writes them
-/// (`SlowLogFormat`; `use` is the `use <db>;` line).
+/// (`SlowLogFormat`).
 // glue: the Blocked_fields line (D14.2 spec §5.4)
-const BLOCKABLE_FIELDS: [&str; 8] = [
+const BLOCKABLE_FIELDS: [&str; 7] = [
     SlowLogKeyspaceID,
     SlowLogBinaryPlan,
     SlowLogRRU,
@@ -374,7 +368,6 @@ const BLOCKABLE_FIELDS: [&str; 8] = [
     SlowLogWaitRUDuration,
     SlowLogTidbCPUUsageDuration,
     SlowLogPrevStmt,
-    SlowLogUseDBLine,
 ];
 
 /// SlowQueryLogItems is a collection of items that should be included in the
@@ -1001,9 +994,7 @@ impl SessionVars {
         }
 
         if self.current_db_changed {
-            if !blocked(SlowLogUseDBLine) {
-                buf.push_str(&format!("use {};\n", self.current_db.to_lowercase()));
-            }
+            buf.push_str(&format!("use {};\n", self.current_db.to_lowercase()));
             self.current_db_changed = false;
         }
 

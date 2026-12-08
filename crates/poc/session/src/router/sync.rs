@@ -247,7 +247,9 @@ pub(crate) fn sync_set(
 
 /// After the PoC changed the current database (`USE`, `COM_INIT_DB`, the handshake).
 pub(super) fn sync_db(vars: &mut SessionVars, poc: &PocValues) {
-    vars.current_db = poc.current_db.clone().unwrap_or_default();
+    let new_db = poc.current_db.clone().unwrap_or_default();
+    vars.current_db_changed = new_db != vars.current_db;
+    vars.current_db = new_db;
     // Go `executeUse` also sets `collation_database` (and through it
     // `character_set_database`) to the database's collation.
     if let Some(co) = &poc.collation_database {

@@ -507,7 +507,7 @@ impl ExecutorBuilder {
         Box::pin(self.build(sctx, child.as_ref())).await
     }
 
-    // go: executorBuilder.buildSimple L2 (constructs SimpleExec for KILL, BEGIN, COMMIT, ROLLBACK; ACL/BRIE/Flush remain on their paths)
+    // go: executorBuilder.buildSimple L2 (constructs SimpleExec for KILL, BEGIN, COMMIT, ROLLBACK, USE; ACL/BRIE/Flush remain on their paths)
     fn build_simple(&mut self, sctx: &dyn SessionContext, v: &Simple) -> Option<Box<dyn Executor>> {
         let vars = sctx.get_session_vars();
         let base = new_base_executor(
@@ -521,6 +521,7 @@ impl ExecutorBuilder {
         Some(Box::new(SimpleExec::new(
             base,
             v.stmt.clone(),
+            self.is.clone(),
             v.stale_txn_start_ts,
             v.is_from_remote,
             sctx.session_manager(),

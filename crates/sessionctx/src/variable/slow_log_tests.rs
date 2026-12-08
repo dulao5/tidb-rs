@@ -379,7 +379,6 @@ fn uncollected_fields_are_listed_not_written() {
     };
     log_items.sql = String::new();
     log_items.blocked_fields.extend([
-        SlowLogUseDBLine,
         SlowLogPrevStmt,
         SlowLogTidbCPUUsageDuration,
         SlowLogWaitRUDuration,
@@ -404,13 +403,16 @@ fn uncollected_fields_are_listed_not_written() {
             let extra = (l == "# Succ: true").then_some(
                 "# Blocked_fields: Keyspace_ID,Request_unit_read,\
                  Request_unit_write,Time_queued_by_rc,Tidb_cpu_time,\
-                 Prev_stmt,use\n",
+                 Prev_stmt\n",
             );
             let tikv_cpu = (l == "# Storage_from_kv: true").then_some("# Tikv_cpu_time: 0.002\n");
             [extra.unwrap_or(""), tikv_cpu.unwrap_or(""), l, "\n"]
         })
         .collect();
-    assert_eq!(se_var.slow_log_format(&log_items), format!("{want};"));
+    assert_eq!(
+        se_var.slow_log_format(&log_items),
+        format!("{want}use test;\n;")
+    );
     assert!(!se_var.current_db_changed);
 
     // One blocked field: the line lists it alone.

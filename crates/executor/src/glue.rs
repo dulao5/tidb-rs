@@ -221,6 +221,13 @@ pub trait SessionContext: Send {
     fn rollback_active_txn(&mut self) -> Result<(), Error> {
         Ok(())
     }
+    /// `privilege.GetPrivilegeManager(ctx).DBIsVisible(active_roles, db)` for
+    /// `SimpleExec::execute_use`. Returns `true` when no privilege manager is bound
+    /// (matching Go `checker == nil`).
+    // glue: interface method privilege.Manager.DBIsVisible for SimpleExec.executeUse
+    fn db_is_visible(&self, _db: &str) -> bool {
+        true
+    }
 }
 
 /// `resolve.ResultField`: one column of a result set, as the protocol layer describes it.
