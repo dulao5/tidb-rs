@@ -11,7 +11,7 @@
 //!   `SessionVars.PlannerSelectBlockAsName` (the query block names the hints generated from a
 //!   plan read, SQL bindings D13.2) is not on the Rust session vars.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::sync::Arc;
 use tidb_base::Error;
@@ -305,6 +305,36 @@ pub struct PlanBuilder<'ast> {
     /// correlatedAggMapper maps correlated aggregate expressions inside subqueries to the
     /// corresponding `CorrelatedColumn` computed by an outer query block.
     pub correlated_agg_mapper: HashMap<ByAddr<'ast, AggregateFuncExpr>, Arc<CorrelatedColumn>>,
+    /// SavedViews is a stack of `(db_name, view_name)` currently being expanded, used to know
+    /// whether the AST node is under a view and report `1356 ErrViewInvalid` for inner privileges.
+    pub saved_views: Vec<(CIStr, CIStr)>,
+    /// buildingViewStack tracks `db.view` (lowercase) currently being built to detect recursive views.
+    pub building_view_stack: HashSet<String>,
+    /// Underlying `VisitInfo`s collected while expanding `SQL SECURITY DEFINER` views, preserved
+    /// for `PlanCacheStmt` re-verification (`specs/D04.1-privilege/spec.md` §5.2 item 8).
+    // glue: definer view inner VisitInfo for PlanCacheStmt re-verification (R29/R30)
+    pub definer_visit_infos: Vec<DefinerViewVisitInfo>,
+    /// When `true`, `build_data_source_from_view` skips the immediate top-level R29 `SelectPriv`
+    /// check so metadata callers (`SHOW COLUMNS`, `INFORMATION_SCHEMA.COLUMNS`) that only hold
+    /// `SHOW VIEW` can resolve view column types without requiring `SELECT` on the view.
+    // glue: metadata-caller opt-out for immediate view SelectPriv check
+    pub skip_view_select_priv_check: bool,
+}
+
+/// Underlying `VisitInfo`s collected while expanding a `SQL SECURITY DEFINER` view, saved on
+/// [`crate::core::plan_cache_utils::PlanCacheStmt`] so `check_prepared_priv` re-verifies the
+/// definer's privileges on every cached `EXECUTE` (`specs/D04.1-privilege/spec.md` §5.2 item 8).
+// glue: definer view inner VisitInfo for PlanCacheStmt re-verification (R29/R30)
+#[derive(Clone, Debug)]
+pub struct DefinerViewVisitInfo {
+    /// View database original name (for `1356 ErrViewInvalid`).
+    pub db: String,
+    /// View table original name (for `1356 ErrViewInvalid`).
+    pub view: String,
+    /// View definer identity.
+    pub definer: Option<tidb_parser::auth::UserIdentity>,
+    /// Inner `VisitInfo`s required of `definer`.
+    pub visit_infos: Vec<VisitInfo>,
 }
 
 /// PlanBuilderOpt is used to adjust the plan builder.

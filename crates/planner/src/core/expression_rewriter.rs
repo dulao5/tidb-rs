@@ -525,13 +525,39 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// appendColNamesToVisitInfo.
-    ///
-    /// `b.SavedViews` (views, D09.1 `BuildDataSourceFromView`) is always empty here.
-    // go: PlanBuilder.appendColNamesToVisitInfo L2 (no saved views: views are not built yet)
+    // go: PlanBuilder.appendColNamesToVisitInfo L1
     pub fn append_col_names_to_visit_info(&mut self, column_visited: &[VisitedColumn]) {
         let user = self.user_name.as_str();
         let host = self.host_name.as_str();
         let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
+        let check_only =
+            self.check_col_priv == CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
+        if let Some((view_db, view_name)) = self.saved_views.last() {
+            let view_db_o = view_db.o.clone();
+            let view_name_o = view_name.o.clone();
+            for col_name in column_visited {
+                // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`).
+                let check_col = if col_name.name == tidb_model::ExtraHandleName.l {
+                    ""
+                } else {
+                    &col_name.name
+                };
+                let err =
+                    ErrViewInvalid.gen_with_stack_by_args(vec![gs(&view_db_o), gs(&view_name_o)]);
+                append_visit_info(
+                    &mut self.visit_info,
+                    SelectPriv.0,
+                    &col_name.schema,
+                    &col_name.table,
+                    check_col,
+                    Some(err),
+                );
+                if check_only && let Some(last) = self.visit_info.last_mut() {
+                    last.table_read_check_only = true;
+                }
+            }
+            return;
+        }
         match self.check_col_priv {
             CheckSelectColumnPrivOption::ReportTableErrOption => {
                 for col_name in column_visited {
@@ -558,8 +584,6 @@ impl<'ast> PlanBuilder<'ast> {
                 }
             }
             _ => {
-                let check_only = self.check_col_priv
-                    == CheckSelectColumnPrivOption::ReportColumnErrCheckOnlyOption;
                 for col_name in column_visited {
                     // R32 (D5 option A): hidden `_tidb_rowid` requires full-table SELECT (`column = ""`)
                     // while reporting `1143 for column '_tidb_rowid' in table '...'` for partial-column users.
@@ -589,7 +613,6 @@ impl<'ast> PlanBuilder<'ast> {
                 }
             }
         }
-        let _ = &ErrViewInvalid; // the saved-view branch (see the doc)
     }
 }
 
@@ -2492,7 +2515,19 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let b = &mut pc.builder;
         for field_name in self.names.iter() {
             let db = field_name.db_name.l.as_str();
-            let tbl = field_name.orig_tbl_name.l.as_str();
+            let is_view = b.is.as_ref().is_some_and(|is| {
+                crate::core::plan_cache_utils::table_is_view(
+                    &*is.0,
+                    &field_name.db_name,
+                    &field_name.tbl_name,
+                )
+                .unwrap_or(false)
+            });
+            let tbl = if is_view {
+                field_name.tbl_name.l.as_str()
+            } else {
+                field_name.orig_tbl_name.l.as_str()
+            };
             if db.is_empty() || tbl.is_empty() {
                 continue;
             }
@@ -2657,27 +2692,39 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
 
     /// precollectColNames.
     ///
-    /// `infoschema.TableIsView` needs the builder's InfoSchema (not there yet; views are not
-    /// built, D09.1) and `b.nameMapCTE` the CTE builder (D09.5): neither applies.
-    // go: expressionRewriter.precollectColNames L2 (no view or CTE names yet)
+    /// `b.nameMapCTE` needs the CTE builder (D09.5) and is not ported yet.
+    // go: expressionRewriter.precollectColNames L2 (no CTE names yet)
     fn precollect_col_names(&mut self, field_name: &FieldName, col_unique_id: Option<i64>) {
         let Some(pc) = self.plan_ctx.as_mut() else {
             return;
         };
-        // R32 (D5 option A): `_tidb_rowid` keeps `orig_tbl_name == ""` on the wire (matching Go),
-        // so resolve its physical table name via `PlanBuilder.rowid_orig_tbl`.
-        let table = if !field_name.orig_tbl_name.l.is_empty() {
-            field_name.orig_tbl_name.l.clone()
-        } else if field_name.orig_col_name.l == tidb_model::ExtraHandleName.l
-            && let Some(uid) = col_unique_id
-            && let Some(tbl) = pc.builder.rowid_orig_tbl.get(&uid)
-        {
-            tbl.clone()
+        let is_view = pc.builder.is.as_ref().is_some_and(|is| {
+            crate::core::plan_cache_utils::table_is_view(
+                &*is.0,
+                &field_name.db_name,
+                &field_name.tbl_name,
+            )
+            .unwrap_or(false)
+        });
+        let (name, table) = if is_view {
+            (field_name.col_name.l.clone(), field_name.tbl_name.l.clone())
         } else {
-            String::new()
+            // R32 (D5 option A): `_tidb_rowid` keeps `orig_tbl_name == ""` on the wire (matching Go),
+            // so resolve its physical table name via `PlanBuilder.rowid_orig_tbl`.
+            let table = if !field_name.orig_tbl_name.l.is_empty() {
+                field_name.orig_tbl_name.l.clone()
+            } else if field_name.orig_col_name.l == tidb_model::ExtraHandleName.l
+                && let Some(uid) = col_unique_id
+                && let Some(tbl) = pc.builder.rowid_orig_tbl.get(&uid)
+            {
+                tbl.clone()
+            } else {
+                String::new()
+            };
+            (field_name.orig_col_name.l.clone(), table)
         };
         let col_name = VisitedColumn {
-            name: field_name.orig_col_name.l.clone(),
+            name,
             table,
             schema: field_name.db_name.l.clone(),
         };

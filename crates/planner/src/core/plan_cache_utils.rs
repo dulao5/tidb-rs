@@ -255,6 +255,9 @@ pub struct PlanCacheStmt {
     /// `VisitInfos` collected during `PREPARE`, re-checked against the session's live
     /// `PrivilegeManager` and `active_roles` on every `EXECUTE` cache hit (D04.1 / D13.1).
     pub visit_infos: Vec<crate::core::planbuilder::VisitInfo>,
+    /// Underlying `VisitInfo`s of `SQL SECURITY DEFINER` views expanded during `PREPARE`,
+    /// re-checked against each view's definer on every `EXECUTE` cache hit (R29/R30 §5.2 item 8).
+    pub definer_visit_infos: Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
     /// The offsets of the parameter markers, in order (see the module doc).
     pub params: Vec<usize>,
 
@@ -341,6 +344,7 @@ impl Default for PlanCacheStmt {
             binding_info: crate::bindinfo::BindingMatchInfo::default(),
             stmt_db: String::new(),
             visit_infos: Vec::new(),
+            definer_visit_infos: Vec::new(),
             params: Vec::new(),
             point_get: PointGetExecutorCache::default(),
             schema_version: 0,
@@ -671,6 +675,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     let opt_flag = dest_builder.get_opt_flag();
     let for_update_read = dest_builder.get_is_for_update_read();
     let visit_infos = dest_builder.get_visit_info().to_vec();
+    let definer_visit_infos = dest_builder.definer_visit_infos.clone();
     drop(dest_builder);
     let vars = &mut *ctx.vars;
 
@@ -709,6 +714,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         binding_info: crate::bindinfo::BindingMatchInfo::default(),
         stmt_db: vars.current_db.clone(),
         visit_infos,
+        definer_visit_infos,
         stmt_text: param_sql_text.to_owned(),
         stmt_raw_bytes: Arc::from(param_sql_bytes),
         parse_sql_mode: vars.sql_mode,
@@ -1474,6 +1480,12 @@ pub struct PlanCacheValue {
     /// plan (A3 spec, maintainer decision on the plan digest of a hit).
     pub normalized_plan: String,
     pub plan_digest: Option<tidb_parser::Digest>,
+    /// Optional refreshed `VisitInfo`s / `DefinerViewVisitInfo`s captured when this cached plan
+    /// was generated, so cross-session and post-DDL (`CREATE OR REPLACE VIEW`) cache hits
+    /// verify privileges against the schema version that produced `self.plan` (R29/R30 §5.2 item 8).
+    // glue: cached plan privilege snapshot for schema-change-safe R30 re-verification
+    pub visit_infos: Option<Vec<crate::core::planbuilder::VisitInfo>>,
+    pub definer_visit_infos: Option<Vec<crate::core::planbuilder::DefinerViewVisitInfo>>,
     /// read-only: the bytes the entry holds.
     mem_bytes: i64,
 }
@@ -1509,6 +1521,19 @@ impl PlanCacheValue {
         self.plan_digest = plan_digest;
         self.mem_bytes = crate::core::plan_cache_heap_size::plan_cache_value_heap_size(self);
     }
+
+    /// Records the refreshed `VisitInfo`s and `DefinerViewVisitInfo`s of the generated plan on
+    /// the cached value before it is shared (the held bytes are recounted).
+    // glue: R29/R30 schema-change-safe privilege snapshot on PlanCacheValue
+    pub fn set_visit_infos(
+        &mut self,
+        visit_infos: Vec<crate::core::planbuilder::VisitInfo>,
+        definer_visit_infos: Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
+    ) {
+        self.visit_infos = Some(visit_infos);
+        self.definer_visit_infos = Some(definer_visit_infos);
+        self.mem_bytes = crate::core::plan_cache_heap_size::plan_cache_value_heap_size(self);
+    }
 }
 
 /// NewPlanCacheValue creates a SQLCacheValue, for the instance plan cache: `None` when the
@@ -1533,6 +1558,8 @@ pub fn new_plan_cache_value(
         stmt_hints: stmt_hints.clone_hints(),
         normalized_plan: String::new(),
         plan_digest: None,
+        visit_infos: None,
+        definer_visit_infos: None,
         mem_bytes: 0,
     };
     v.mem_bytes = crate::core::plan_cache_heap_size::plan_cache_value_heap_size(&v);
@@ -1565,6 +1592,8 @@ impl PlanCacheValue {
             stmt_hints: Default::default(),
             normalized_plan: String::new(),
             plan_digest: None,
+            visit_infos: None,
+            definer_visit_infos: None,
             mem_bytes: mem,
         }
     }

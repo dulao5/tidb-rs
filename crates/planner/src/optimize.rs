@@ -44,7 +44,7 @@ use crate::core::common_plans::Execute;
 use crate::core::optimizer::{
     check_table_lock, check_table_mode, do_optimize_plan, visit_info4_priv_check,
 };
-use crate::core::plan_cache::get_plan_from_plan_cache;
+use crate::core::plan_cache::get_plan_from_plan_cache_with_privs;
 use crate::core::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
 use crate::core::plan_cacheable_checker::{CNode, Visit, Walker};
 use crate::core::planbuilder::{PlanBuilder, get_db_table_info, new_plan_builder};
@@ -565,10 +565,31 @@ pub fn optimize_ast_node(
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
+    let (p, names, _) = optimize_ast_node_with_visit_infos(parts, vars, node, is)?;
+    Ok((p, names))
+}
+
+/// Like [`optimize_ast_node`], also returning the freshly built `(visit_infos, definer_visit_infos)`
+/// so prepared plan-cache rebuilds refresh `PlanCacheStmt` and `PlanCacheValue` after schema changes.
+// glue: OptimizeAstNode returning rebuilt privilege VisitInfos for plan cache
+pub fn optimize_ast_node_with_visit_infos(
+    parts: &SessionPlanCtx,
+    vars: &mut SessionVars,
+    node: &mut NodeW<'_>,
+    is: &dyn InfoSchemaLookup,
+) -> Result<
+    (
+        PhysicalPlanRef,
+        NameSlice,
+        Option<crate::core::plan_cache::BuiltPrivInfos>,
+    ),
+    Error,
+> {
     let mut ctx = parts.plan_ctx(vars);
     let (p, names) = optimize_stmt(&mut ctx, node, is, None)?;
+    let built_privs = ctx.built_visit_infos.take();
     match p {
-        OptimizedPlan::Physical(p) => Ok((p, names)),
+        OptimizedPlan::Physical(p) => Ok((p, names, built_privs)),
         // A prepared statement is never an EXECUTE (PREPARE rejects it).
         OptimizedPlan::Execute(_) => Err(tidb_base::errors::new(
             "invalid result plan type, should be a physical plan",
@@ -634,6 +655,12 @@ fn build_and_optimize_logical_plan_round(
     let res = build_and_optimize_with_builder(ctx, node, is, &mut builder, checked);
     // defer builder.HandleUnusedViewHints()
     builder.handle_unused_view_hints(ctx.vars);
+    if res.is_ok() {
+        ctx.built_visit_infos = Some((
+            builder.get_visit_info().to_vec(),
+            builder.definer_visit_infos.clone(),
+        ));
+    }
     res
 }
 
@@ -816,7 +843,7 @@ pub fn optimize_exec_stmt(
     let parts = SessionPlanCtx::of(ctx);
     let prep_stmt = Arc::clone(&exec.prep_stmt);
     let mut prep_stmt = prep_stmt.lock();
-    let (plan, names) = get_plan_from_plan_cache(
+    let (plan, names) = get_plan_from_plan_cache_with_privs(
         &parts,
         ctx.vars,
         false,
@@ -824,8 +851,9 @@ pub fn optimize_exec_stmt(
         domain_is,
         &mut prep_stmt,
         &exec.params,
-        &mut |vars, node, is| optimize_ast_node(&parts, vars, node, is),
+        &mut |vars, node, is| optimize_ast_node_with_visit_infos(&parts, vars, node, is),
     )?;
+    ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&prep_stmt_visit_infos(&prep_stmt));
     exec.plan = Some(plan);
     exec.output_names = names.clone();
     Ok((exec, names))
