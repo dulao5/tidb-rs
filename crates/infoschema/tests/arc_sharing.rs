@@ -126,8 +126,13 @@ fn assert_table_object_shares(t: &dyn tidb_infoschema::table::Table) {
     }
 }
 
+/// Serializes tests in this binary because `arc_sharing_ddl_rounds_free_old_versions`
+/// temporarily overrides the process-global `tidb_vars::SchemaCacheSize` atomic.
+static SCHEMA_CACHE_SIZE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn table_objects_share_column_and_index_infos() {
+    let _g = SCHEMA_CACHE_SIZE_LOCK.lock().unwrap();
     let env = Env::new();
     let anchor = env.table(ANCHOR_ID);
     assert_table_object_shares(anchor.as_ref());
@@ -143,6 +148,7 @@ fn table_objects_share_column_and_index_infos() {
 /// old version is unchanged.
 #[test]
 fn modify_column_diff_shares_unchanged_tables_only() {
+    let _g = SCHEMA_CACHE_SIZE_LOCK.lock().unwrap();
     let mut env = Env::new();
     let t = table_info(10, 4, 1);
     env.apply(ActionCreateTable, 10, &[&table_info(ANCHOR_ID, 30, 3), &t]);
@@ -197,14 +203,16 @@ fn modify_column_diff_shares_unchanged_tables_only() {
 /// after evicting the cache none is alive.
 #[test]
 fn arc_sharing_ddl_rounds_free_old_versions() {
+    let _g = SCHEMA_CACHE_SIZE_LOCK.lock().unwrap();
     let rounds: usize = std::env::var("ARC_SHARING_ROUNDS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
+    let mut env = Env::new();
     // tidb_schema_cache_size (NewBuilder sets the cache capacity from it).
     tidb_sessionctx::variable::tidb_vars::SchemaCacheSize
         .store(256 << 10, std::sync::atomic::Ordering::SeqCst);
-    let mut env = Env::new();
+    env.data.set_cache_capacity(256 << 10);
     env.drop_old_states = true;
     let anchor_info = table_info(ANCHOR_ID, 30, 3);
     let mut weak_tables: Vec<Weak<TableInfo>> = vec![];

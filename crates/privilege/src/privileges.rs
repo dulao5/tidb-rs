@@ -971,6 +971,33 @@ impl PrivilegeManager for UserPrivileges {
     }
 }
 
+/// Built-in dynamic privileges registered by Go TiDB v8.5.8 (`pkg/privilege/privileges/privileges.go:55-72`).
+const DYNAMIC_PRIVS: &[&str] = &[
+    "BACKUP_ADMIN",
+    "RESTORE_ADMIN",
+    "SYSTEM_USER",
+    "SYSTEM_VARIABLES_ADMIN",
+    "ROLE_ADMIN",
+    "CONNECTION_ADMIN",
+    "PLACEMENT_ADMIN",
+    "DASHBOARD_CLIENT",
+    "RESTRICTED_TABLES_ADMIN",
+    "RESTRICTED_STATUS_ADMIN",
+    "RESTRICTED_VARIABLES_ADMIN",
+    "RESTRICTED_USER_ADMIN",
+    "RESTRICTED_CONNECTION_ADMIN",
+    "RESTRICTED_REPLICA_WRITER_ADMIN",
+    "RESOURCE_GROUP_ADMIN",
+    "RESOURCE_GROUP_USER",
+];
+
+/// GetDynamicPrivileges returns the list of registered DYNAMIC privileges
+/// for use in meta data commands (i.e. SHOW PRIVILEGES).
+// go: GetDynamicPrivileges L2 (returns static built-in dynamicPrivs; extension plugins are not supported)
+pub fn get_dynamic_privileges() -> Vec<&'static str> {
+    DYNAMIC_PRIVS.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

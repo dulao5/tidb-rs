@@ -96,3 +96,11 @@ fn column_info_literal() -> tipb::ColumnInfo {
     pc.set_array(false);
     pc
 }
+
+/// IsSystemView is similar to IsMemOrSysDB, but does not include the mysql schema.
+// go: IsSystemView L1
+pub fn is_system_view(db_lower_name: &str) -> bool {
+    db_lower_name == crate::metadef::InformationSchemaName.l
+        || db_lower_name == crate::metadef::PerformanceSchemaName.l
+        || db_lower_name == crate::metadef::MetricSchemaName.l
+}

@@ -2094,21 +2094,9 @@ pub fn build_show_schema(
             ];
         }
         T::Columns => {
-            names = if s.full {
-                strs(&[
-                    "Field",
-                    "Type",
-                    "Collation",
-                    "Null",
-                    "Key",
-                    "Default",
-                    "Extra",
-                    "Privileges",
-                    "Comment",
-                ])
-            } else {
-                strs(&["Field", "Type", "Null", "Key", "Default", "Extra"])
-            };
+            names = strs(&tidb_infoschema::table::column::col_desc_field_names(
+                s.full,
+            ));
         }
         T::Charset => {
             names = strs(&["Charset", "Description", "Default collation", "Maxlen"]);

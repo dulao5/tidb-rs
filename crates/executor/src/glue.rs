@@ -127,6 +127,12 @@ pub trait SessionContext: Send {
     /// `sctx.Txn(false)`: the start ts of the transaction when it is valid, `None` otherwise.
     // glue: interface method sessionctx.Context.Txn (VS1-14)
     fn txn_start_ts(&mut self) -> Result<Option<u64>, Error>;
+    /// `sctx.Txn(true)`: activates the lazy transaction so `TxnCtx.StartTS` is populated
+    /// (`ExecutorBuilder::build_show` for `SHOW MASTER STATUS` / `SHOW BINARY LOG STATUS`).
+    // glue: interface method sessionctx.Context.Txn(true)
+    fn activate_txn(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
     /// `SetValue(sessionctx.QueryString, text)`: the current statement's text in the
     /// session values. The default (contexts that are not a session) keeps nothing.
     // glue: interface method sessionctx.Context.SetValue with the key sessionctx.QueryString

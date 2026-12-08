@@ -1024,6 +1024,10 @@ impl Router {
             }
             ast::Stmt::Use(_) => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
+            ast::Stmt::Explain(explain) => match &explain.stmt {
+                ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
+                _ => Err(Reason::Kind),
+            },
             _ => Err(Reason::Kind),
         }
     }

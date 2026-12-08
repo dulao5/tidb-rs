@@ -439,9 +439,25 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.1, D12.0, D12.12 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.1, D12.0, D12.12, D06.6 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
+            PhysicalKind::Show
+                if v.as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
+                    .is_some_and(|ps| {
+                        ps.contents.tp == tidb_parser::ast::ShowStmtType::Tables
+                            && ps
+                                .contents
+                                .db_name
+                                .eq_ignore_ascii_case("information_schema")
+                    }) =>
+            {
+                (
+                    "D06.6",
+                    "SHOW TABLES FROM information_schema (remaining INFORMATION_SCHEMA table definitions)",
+                )
+            }
             PhysicalKind::Show
                 if v.as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
@@ -610,9 +626,39 @@ impl ExecutorBuilder {
         use tidb_parser::ast::ShowStmtType as T;
         if !matches!(
             v.contents.tp,
-            T::CreateTable | T::CreateView | T::CreateSequence | T::CreateDatabase
+            T::CreateTable
+                | T::CreateView
+                | T::CreateSequence
+                | T::CreateDatabase
+                | T::Databases
+                | T::OpenTables
+                | T::Tables
+                | T::Columns
+                | T::Index
+                | T::Charset
+                | T::MasterStatus
+                | T::BinlogStatus
+                | T::Collation
+                | T::Privileges
+                | T::Builtins
         ) {
             return None;
+        }
+        if v.contents.tp == T::Tables
+            && v.contents
+                .db_name
+                .eq_ignore_ascii_case("information_schema")
+        {
+            let exact_defined = v.extractor.as_ref().is_some_and(|ext| {
+                let f = ext.field();
+                !f.is_empty()
+                    && tidb_infoschema::memtables::TABLE_NAME_TO_COLUMNS
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(f))
+            });
+            if !exact_defined {
+                return None;
+            }
         }
         let expr_ctx = sctx.get_expr_ctx();
         if v.contents.tp == T::CreateTable
@@ -629,7 +675,36 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
+        if v.contents.tp == T::Columns
+            && let (Some(is), Some(tbl_w)) = (&self.is, &v.contents.table)
+            && let Some(tb) = is
+                .table_by_id(
+                    tidb_infoschema::infoschema_v2::Ctx::background(),
+                    tbl_w.table_info.id,
+                )
+                .await
+        {
+            if tb.meta().is_view() {
+                return None;
+            }
+            if let Err(err) = crate::show::check_show_columns_supported(
+                &*expr_ctx,
+                tb.as_ref(),
+                v.contents.extended,
+                v.extractor.as_deref(),
+            ) {
+                self.err = Some(err);
+                return None;
+            }
+        }
+        if matches!(v.contents.tp, T::MasterStatus | T::BinlogStatus)
+            && let Err(err) = sctx.activate_txn().await
+        {
+            self.err = Some(err);
+            return None;
+        }
         let vars = sctx.get_session_vars();
+        let txn_start_ts = vars.state.txn_ctx.start_ts;
         let base = new_base_executor_v2(
             vars,
             &sctx.sql_killer(),
@@ -637,7 +712,9 @@ impl ExecutorBuilder {
             v.id() as isize,
             Vec::new(),
         );
-        let pm = sctx.get_plan_ctx().privilege_manager;
+        let plan_ctx = sctx.get_plan_ctx();
+        let pm = plan_ctx.privilege_manager;
+        let stats_handle = plan_ctx.stats_handle;
         Some(Box::new(crate::show::ShowExec::new(
             base,
             v.contents.tp,
@@ -657,6 +734,8 @@ impl ExecutorBuilder {
             vars.user.clone(),
             vars.active_roles.clone(),
             pm,
+            stats_handle,
+            txn_start_ts,
             v.contents.full,
             v.contents.if_not_exists,
             v.contents.global_scope,
