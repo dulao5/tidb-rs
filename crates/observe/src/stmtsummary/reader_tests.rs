@@ -235,8 +235,6 @@ fn uncollected_columns() {
     let _o = Opts::set(1800, 24, 4096);
     for (col, block) in [
         (PlanHint, "D14.2"),
-        (AvgMemStr, "D15.1"),
-        (MaxDiskStr, "D15.1"),
         (AvgTidbCPUTimeStr, "D14.2"),
         (MaxRequestUnitReadStr, "N10"),
     ] {
@@ -561,4 +559,64 @@ fn binary_plan_column_is_the_sampled_binary_plan() {
     li.binary_plan = Err(blocked("EXC.B", "the cost model v1"));
     let err = read(&li).unwrap_err();
     assert_eq!(blocked_by(&err), Some("EXC.B"));
+}
+
+#[test]
+fn memory_and_disk_columns_aggregate_and_merge_on_eviction() {
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let m = new_map();
+    m.set_max_stmt_count(1).unwrap();
+    let sc = stmt_ctx();
+    let li = lazy("q");
+    let mut sei1 = exec_info(&sc, &li);
+    sei1.digest = "d1".to_string();
+    sei1.mem_max = 1000;
+    sei1.disk_max = 0;
+    m.add_statement_at(&sei1, 1_600_000_100);
+
+    let mut sei2 = exec_info(&sc, &li);
+    sei2.digest = "d1".to_string();
+    sei2.mem_max = 3000;
+    sei2.disk_max = 500;
+    m.add_statement_at(&sei2, 1_600_000_101);
+
+    let reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[DigestStr, AvgMemStr, MaxMemStr, AvgDiskStr, MaxDiskStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1].get_int64(), 2000);
+    assert_eq!(rows[0][2].get_int64(), 3000);
+    assert_eq!(rows[0][3].get_int64(), 250);
+    assert_eq!(rows[0][4].get_int64(), 500);
+
+    // Adding a second distinct digest evicts d1 into the "other" row (max_stmt_count = 1).
+    let mut sei3 = exec_info(&sc, &li);
+    sei3.digest = "d2".to_string();
+    sei3.mem_max = 400;
+    sei3.disk_max = 80;
+    m.add_statement_at(&sei3, 1_600_000_102);
+
+    let reader = new_stmt_summary_reader_of(
+        m,
+        None,
+        false,
+        &[DigestStr, AvgMemStr, MaxMemStr, AvgDiskStr, MaxDiskStr],
+        String::new(),
+        gotime::utc(),
+    )
+    .unwrap();
+    let rows = reader.get_stmt_summary_current_rows().unwrap();
+    let evicted = rows.iter().find(|r| r[0].is_null()).expect("evicted row");
+    assert_eq!(evicted[1].get_int64(), 2000);
+    assert_eq!(evicted[2].get_int64(), 3000);
+    assert_eq!(evicted[3].get_int64(), 250);
+    assert_eq!(evicted[4].get_int64(), 500);
 }

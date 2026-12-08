@@ -185,15 +185,25 @@ fn prepare_and_complete_slow_log_items_for_rules() {
     assert_eq!(items.exec_retry_count, 0);
     assert_eq!(items.mem_max, 0);
 
-    // fill the rest
+    // fill the rest (seed mem_root / disk_root to verify both setters read MaxConsumed)
+    let killer = s.sql_killer();
+    s.vars.mem_root.set_killer(Some(Arc::clone(&killer)));
+    s.vars.disk_root.set_killer(Some(killer));
+    s.vars.mem_root.consume(4096).unwrap();
+    s.vars.disk_root.consume(8192).unwrap();
     complete_slow_log_items_for_rules(&mut s, &ctx, &mut items);
     assert_eq!(items.exec_retry_count, 2);
     assert_eq!(items.succ, s.vars.stmt_ctx().exec_success);
     assert!(m(&s, "kv_total", &items, Threshold::F64(10.0)));
     assert!(m(&s, "pd_total", &items, Threshold::F64(11.0)));
-    // The statement trackers are not on the new stack (D15.1 gap): listed, not zero-filled.
-    assert!(items.blocked_fields.contains("Mem_max"));
-    assert!(items.blocked_fields.contains("Disk_max"));
+    assert_eq!(items.mem_max, 4096);
+    assert_eq!(items.disk_max, 8192);
+    assert!(m(&s, "mem_max", &items, Threshold::I64(4096)));
+    assert!(!m(&s, "mem_max", &items, Threshold::I64(4097)));
+    assert!(m(&s, "disk_max", &items, Threshold::I64(8192)));
+    assert!(!m(&s, "disk_max", &items, Threshold::I64(8193)));
+    assert!(!items.blocked_fields.contains("Mem_max"));
+    assert!(!items.blocked_fields.contains("Disk_max"));
 }
 
 /// `TestShouldWriteSlowLog`: session rules, the rules of the connection and the cluster

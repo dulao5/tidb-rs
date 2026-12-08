@@ -852,8 +852,8 @@ async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
     assert!(recs[0].contains("# PD_total: 0\n"), "{}", recs[0]);
     assert!(recs[0].contains("# Backoff_total: 0\n"), "{}", recs[0]);
     assert!(
-        recs[0].contains("# Blocked_fields: Mem_max,Disk_max\n"),
-        "{}",
+        !recs[0].contains("# Blocked_fields:"),
+        "no blocked fields expected for literal SELECT without current DB:\n{}",
         recs[0]
     );
 
@@ -913,8 +913,7 @@ async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
         exec_recs[0]
     );
     assert!(
-        exec_recs[0]
-            .contains("# Blocked_fields: Mem_max,Disk_max,Request_unit_read,Time_queued_by_rc\n"),
+        exec_recs[0].contains("# Blocked_fields: Request_unit_read,Time_queued_by_rc\n"),
         "{}",
         exec_recs[0]
     );

@@ -227,6 +227,10 @@ pub(crate) struct ElementInner {
     pub(crate) sum_backoff_total: Duration,
     pub(crate) sum_write_sql_resp_total: Duration,
     pub(crate) sum_tikv_cpu: Duration,
+    pub(crate) sum_mem: i64,
+    pub(crate) max_mem: i64,
+    pub(crate) sum_disk: i64,
+    pub(crate) max_disk: i64,
     pub(crate) sum_result_rows: i64,
     pub(crate) max_result_rows: i64,
     pub(crate) min_result_rows: i64,
@@ -266,10 +270,10 @@ pub struct StmtSummaryByDigestElement {
 
 /// StmtExecInfo records execution information of each statement.
 ///
-/// Go's fields `MemMax`, `DiskMax`, `RUDetail`, `KeyspaceName` and `KeyspaceID`
-/// are not here: the new stack does not collect them (their columns are boundary errors,
-/// spec §3.4; the keyspace is not used by v1). `cpu_usages.tidb_cpu_time` stays 0 while
-/// Top SQL is unported (`AVG_TIDB_CPU_TIME` remains a boundary error).
+/// Go's fields `RUDetail`, `KeyspaceName` and `KeyspaceID` are not here: the new stack does not
+/// collect them (their columns are boundary errors, spec §3.4; the keyspace is not used by v1).
+/// `cpu_usages.tidb_cpu_time` stays 0 while Top SQL is unported (`AVG_TIDB_CPU_TIME` remains a
+/// boundary error).
 pub struct StmtExecInfo<'a> {
     pub schema_name: String,
     pub charset: String,
@@ -286,6 +290,8 @@ pub struct StmtExecInfo<'a> {
     pub stmt_ctx: &'a StatementContext,
     pub cop_tasks: Option<CopTasksSummary>,
     pub exec_detail: ExecDetails,
+    pub mem_max: i64,
+    pub disk_max: i64,
     pub start_time: gotime::Time,
     pub is_internal: bool,
     pub succeed: bool,
@@ -867,7 +873,14 @@ impl StmtSummaryByDigestElement {
 
         // other
         e.sum_affected_rows += sei.stmt_ctx.affected_rows();
-        // sumMem / maxMem / sumDisk / maxDisk (sei.MemMax, sei.DiskMax): not collected.
+        e.sum_mem += sei.mem_max;
+        if sei.mem_max > e.max_mem {
+            e.max_mem = sei.mem_max;
+        }
+        e.sum_disk += sei.disk_max;
+        if sei.disk_max > e.max_disk {
+            e.max_disk = sei.disk_max;
+        }
         if sei.start_time.before(&e.first_seen) {
             e.first_seen = sei.start_time.clone();
         }

@@ -411,13 +411,9 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
 }
 
 /// The boundary error of a column whose input the new stack does not collect (spec §3.4).
-// glue: boundary of the columns of spec §3.4: blocked-by:D15.1 (memory, disk), blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the plan hints)
+// glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the plan hints)
 fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
     let (block, what) = match column {
-        AvgMemStr | MaxMemStr | AvgDiskStr | MaxDiskStr => (
-            "D15.1",
-            "the statements summary memory and disk usage (no session memory tracker)",
-        ),
         AvgTidbCPUTimeStr => (
             "D14.2",
             "the statements summary TiDB CPU time (the Top SQL CPU usage is not collected)",
@@ -617,6 +613,10 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
                 None => GoValue::Nil,
             })
         },
+        AvgMemStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_mem, e.exec_count))),
+        MaxMemStr => |_, _, e, _| Ok(GoValue::Int64(e.max_mem)),
+        AvgDiskStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_disk, e.exec_count))),
+        MaxDiskStr => |_, _, e, _| Ok(GoValue::Int64(e.max_disk)),
         AvgKvTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_kv_total, e.commit_count))),
         AvgPdTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_pd_total, e.commit_count))),
         AvgBackoffTotalTimeStr => {

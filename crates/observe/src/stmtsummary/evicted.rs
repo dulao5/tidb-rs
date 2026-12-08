@@ -393,7 +393,14 @@ fn add_info(add_to: &StmtSummaryByDigestElement, add_with: &ElementInner) {
 
     // other
     add_to.sum_affected_rows += add_with.sum_affected_rows;
-    // sumMem / maxMem / sumDisk / maxDisk: not collected.
+    add_to.sum_mem += add_with.sum_mem;
+    if add_to.max_mem < add_with.max_mem {
+        add_to.max_mem = add_with.max_mem;
+    }
+    add_to.sum_disk += add_with.sum_disk;
+    if add_to.max_disk < add_with.max_disk {
+        add_to.max_disk = add_with.max_disk;
+    }
     if add_to.first_seen.after(&add_with.first_seen) {
         add_to.first_seen = add_with.first_seen.clone();
     }
