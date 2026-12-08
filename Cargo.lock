@@ -4085,6 +4085,7 @@ dependencies = [
  "tidb-observe",
  "tidb-parser",
  "tidb-planner",
+ "tidb-privilege",
  "tidb-runtime",
  "tidb-sessionctx",
  "tidb-statistics",

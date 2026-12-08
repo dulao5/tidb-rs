@@ -7932,3 +7932,263 @@ fn set_var_div_precision_increment_affects_constant_folding_and_restores() {
     block_on(rs2.close(&mut s)).unwrap();
     assert_eq!(rows2, vec![vec!["0.3333".to_owned()]]);
 }
+
+/// SHOW1A (`specs/D12.12-show/spec.md`): `SHOW CREATE VIEW`, `SHOW CREATE SEQUENCE`, and
+/// `SHOW CREATE DATABASE [IF NOT EXISTS]` through `Session` + `RecordSet`, verifying:
+/// 1. Post-`next()` dynamic `VARCHAR` `flen` widening via `RecordSet::fields()` (including when
+///    wrapped in `ProjectionExec` + `SelectionExec` from a `WHERE` clause),
+/// 2. `1347` (`ErrWrongObject`) and `1049` (`ErrBadDB`),
+/// 3. Dual `SELECT` + `SHOW VIEW` check on `SHOW CREATE VIEW` (`1142`), `AllPrivMask` check on
+///    `SHOW CREATE SEQUENCE` (`1142`), and `db_is_visible` check on `SHOW CREATE DATABASE` (`1044`).
+#[test]
+fn show_create_view_sequence_database_runtime_flen_and_privileges() {
+    use tidb_base::mysql::{
+        InsertPriv, PrivilegeType, SelectPriv, ShowViewPriv, TypeLong, TypeLonglong, TypeVarchar,
+    };
+    use tidb_infoschema::infoschema_v2::{TableItem, new_data, new_info_schema_v2};
+    use tidb_infoschema::tables::mock_table_from_meta;
+    use tidb_model::{ColumnInfo, DBInfo, SequenceInfo, StatePublic, TableInfo, ViewInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmMerge, CIStr, SecurityInvoker};
+    use tidb_privilege::{
+        DbRecord, Handle, MySQLPrivilege, TablesPrivRecord, UserPrivileges, UserRecord,
+    };
+    use tidb_types::field_type::new_field_type;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let data = new_data();
+    data.add_db(
+        0,
+        DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        },
+    );
+    data.add_db(
+        0,
+        DBInfo {
+            id: 2,
+            name: CIStr::new("secret_db"),
+            charset: "latin1".to_owned(),
+            collate: "latin1_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        },
+    );
+
+    let col = |id: i64, name: &str, offset: isize, tp: u8| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            state: StatePublic,
+            field_type: new_field_type(tp),
+            ..Default::default()
+        })
+    };
+    let tbl_base = Arc::new(TableInfo {
+        id: 101,
+        name: CIStr::new("tbl_base"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![col(1, "id", 0, TypeLong)]),
+        ..Default::default()
+    });
+    let v_alg = Arc::new(TableInfo {
+        id: 102,
+        name: CIStr::new("v_alg"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_general_ci".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![
+            col(1, "c1", 0, TypeLong),
+            col(2, "c2", 1, TypeVarchar),
+        ]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmMerge,
+            definer: Some(Box::new(UserIdentity {
+                username: "alice".to_owned(),
+                hostname: "127.0.0.1".to_owned(),
+                ..Default::default()
+            })),
+            security: SecurityInvoker,
+            select_stmt: "SELECT `id` AS `c1`, 'ok' AS `c2` FROM `test`.`tbl_base`".to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let seq_1 = Arc::new(TableInfo {
+        id: 103,
+        name: CIStr::new("seq_1"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![col(1, "next_not_cached_value", 0, TypeLonglong)]),
+        sequence: Some(Box::new(SequenceInfo {
+            start: 1,
+            increment: 1,
+            min_value: 1,
+            max_value: 1000,
+            cache: true,
+            cache_value: 10,
+            cycle: false,
+            comment: "seq comment".to_owned(),
+        })),
+        ..Default::default()
+    });
+    for ti in [tbl_base, v_alg, seq_1] {
+        let item = TableItem {
+            db_name: CIStr::new("test"),
+            db_id: 1,
+            table_name: ti.name.clone(),
+            table_id: ti.id,
+            schema_version: 0,
+            tomb: false,
+        };
+        data.add(item, mock_table_from_meta(ti).unwrap());
+    }
+    let is = Arc::new(new_info_schema_v2(None, None, data));
+
+    // 1. Execution + dynamic VARCHAR Flen widening (both direct ShowExec and ProjectionExec
+    //    above LimitExec when sql_select_limit is active on NeedLimitRSRow statements).
+    for (sql, select_limit) in [
+        ("SHOW CREATE VIEW v_alg", u64::MAX),
+        ("SHOW CREATE VIEW v_alg", 1),
+        ("SHOW CREATE SEQUENCE seq_1", u64::MAX),
+        ("SHOW CREATE DATABASE IF NOT EXISTS test", u64::MAX),
+    ] {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "test".to_owned();
+        s.vars_mut().select_limit = select_limit;
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"))
+            .expect("record set");
+        let mut chk = rs.new_chunk().unwrap();
+        block_on(rs.next(&mut s, &mut chk)).unwrap();
+        assert_eq!(chk.num_rows(), 1, "`{sql}` should return 1 row");
+        let ddl_len = chk.get_row(0).get_bytes(1).len() as isize;
+        assert!(ddl_len > 20, "unexpected short DDL ({ddl_len}) for `{sql}`");
+        // As in Go `writeChunks`, `rs.Fields()` is read after the first `rs.Next()` so it
+        // captures `ShowExec`'s widened runtime `VARCHAR` column length (not the plan's `5`).
+        assert_eq!(
+            rs.fields(&s).unwrap()[1].column_type.get_flen(),
+            ddl_len,
+            "post-next widened flen must match DDL byte length for `{sql}`"
+        );
+        block_on(rs.close(&mut s)).unwrap();
+        assert!(s.is_idle(), "`{sql}`: {}", s.state_snapshot());
+    }
+
+    // 2. Wrong object (1347) and unknown database (1049).
+    {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "test".to_owned();
+        for (sql, want_code) in [
+            ("SHOW CREATE VIEW tbl_base", 1347),
+            ("SHOW CREATE SEQUENCE v_alg", 1347),
+            ("SHOW CREATE DATABASE nosuchdb", 1049),
+        ] {
+            let rs_or_err = block_on(s.execute_stmt(parse(sql), sql));
+            let err = match rs_or_err {
+                Err(e) => e,
+                Ok(Some(mut rs)) => {
+                    let mut chk = rs.new_chunk().unwrap();
+                    let err = block_on(rs.next(&mut s, &mut chk)).unwrap_err();
+                    let _ = block_on(rs.close(&mut s));
+                    err
+                }
+                Ok(None) => panic!("`{sql}` returned Ok(None)"),
+            };
+            assert_eq!(err.code(), want_code, "`{sql}`: {err}");
+        }
+    }
+
+    // 3. Privilege checks:
+    //    - u_sel_only: SELECT only on test.v_alg -> denied (1142, needs SHOW VIEW too)
+    //    - u_view_only: SHOW VIEW only on test.v_alg -> denied (1142, needs SELECT too)
+    //    - u_both: SELECT | SHOW VIEW on test.v_alg -> allowed!
+    //    - u_seq: InsertPriv on test.seq_1 -> allowed on seq_1, denied (1044) on invisible secret_db!
+    let mut privs = MySQLPrivilege::new();
+    for u in ["u_sel_only", "u_view_only", "u_both", "u_seq"] {
+        privs.add_user(UserRecord::new("%", u, PrivilegeType(0)));
+    }
+    privs.add_table_priv(TablesPrivRecord::new(
+        "u_sel_only",
+        "%",
+        "test",
+        "v_alg",
+        SelectPriv,
+    ));
+    privs.add_table_priv(TablesPrivRecord::new(
+        "u_view_only",
+        "%",
+        "test",
+        "v_alg",
+        ShowViewPriv,
+    ));
+    privs.add_table_priv(TablesPrivRecord::new(
+        "u_both",
+        "%",
+        "test",
+        "v_alg",
+        PrivilegeType(SelectPriv.0 | ShowViewPriv.0),
+    ));
+    privs.add_db(DbRecord::new("u_seq", "%", "test", InsertPriv));
+    let handle = Arc::new(Handle::new(privs));
+
+    let run_as = |user: &str, sql: &str| -> Result<(), Error> {
+        let store = MockStore::new(10);
+        let mut s = session(&store);
+        s.set_domain_info_schema(Arc::clone(&is));
+        s.vars_mut().current_db = "test".to_owned();
+        s.core.sctx.vars.user = Some(UserIdentity {
+            username: user.to_owned(),
+            hostname: "%".to_owned(),
+            auth_username: user.to_owned(),
+            auth_hostname: "%".to_owned(),
+            ..Default::default()
+        });
+        s.set_privilege_manager(Some(Arc::new(UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&handle),
+        ))));
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))?.expect("record set");
+        let mut chk = rs.new_chunk().unwrap();
+        let res = block_on(rs.next(&mut s, &mut chk));
+        let _ = block_on(rs.close(&mut s));
+        res
+    };
+
+    let e1 = run_as("u_sel_only", "SHOW CREATE VIEW v_alg").unwrap_err();
+    assert_eq!(e1.code(), 1142, "{e1}");
+    let e2 = run_as("u_view_only", "SHOW CREATE VIEW v_alg").unwrap_err();
+    assert_eq!(e2.code(), 1142, "{e2}");
+    run_as("u_both", "SHOW CREATE VIEW v_alg")
+        .expect("SELECT + SHOW VIEW must allow SHOW CREATE VIEW");
+
+    let e3 = run_as("u_sel_only", "SHOW CREATE SEQUENCE seq_1").unwrap_err();
+    assert_eq!(e3.code(), 1142, "{e3}");
+    run_as("u_seq", "SHOW CREATE SEQUENCE seq_1")
+        .expect("AllPrivMask on test must allow SHOW CREATE SEQUENCE");
+
+    run_as("u_seq", "SHOW CREATE DATABASE test")
+        .expect("visible test db must allow SHOW CREATE DATABASE");
+    let e4 = run_as("u_seq", "SHOW CREATE DATABASE secret_db").unwrap_err();
+    assert_eq!(e4.code(), 1044, "{e4}");
+}

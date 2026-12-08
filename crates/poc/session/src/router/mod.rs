@@ -1023,6 +1023,7 @@ impl Router {
                 }
             }
             ast::Stmt::Use(_) => Ok(()),
+            ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
             _ => Err(Reason::Kind),
         }
     }

@@ -398,7 +398,8 @@ impl HeapSizer {
             PhysicalKind::NominalSort
             | PhysicalKind::Simple
             | PhysicalKind::Explain
-            | PhysicalKind::MemTable => {}
+            | PhysicalKind::MemTable
+            | PhysicalKind::Show => {}
         }
     }
 

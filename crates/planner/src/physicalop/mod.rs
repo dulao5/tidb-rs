@@ -96,6 +96,16 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::IndexScan
         | PhysicalKind::LocalIndexLookUp => true,
         PhysicalKind::TableDual | PhysicalKind::Simple | PhysicalKind::MemTable => false,
+        PhysicalKind::Show => plan
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalShow>()
+            .is_some_and(|s| {
+                matches!(
+                    s.contents.tp,
+                    tidb_parser::ast::ShowStmtType::MasterStatus
+                        | tidb_parser::ast::ShowStmtType::BinlogStatus
+                )
+            }),
         PhysicalKind::Explain => plan
             .as_any()
             .downcast_ref::<crate::core::common_plans::Explain>()

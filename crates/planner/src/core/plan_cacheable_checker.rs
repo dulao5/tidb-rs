@@ -304,6 +304,33 @@ impl<V: Visit> Walker<'_, V> {
             // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables;
             // QBHintHandler skips CNode::Explain so EXPLAIN does not double-walk the inner query.
             Stmt::Explain(explain) => self.node(CNode::Explain, |w| w.stmt(&explain.stmt)),
+            // ShowStmt.Accept: Table, Column, Pattern, Where, Limit.
+            Stmt::Show(show) => {
+                if show.unported.is_some() {
+                    return self.unported();
+                }
+                self.node(CNode::Other, |w| {
+                    if let Some(t) = &show.table
+                        && !w.table_name(t)
+                    {
+                        return false;
+                    }
+                    if show.column.is_some() && !w.node(CNode::Other, |_| true) {
+                        return false;
+                    }
+                    if let Some(p) = &show.pattern
+                        && !w.node(CNode::Other, |w| w.expr(p))
+                    {
+                        return false;
+                    }
+                    if let Some(e) = &show.where_
+                        && !w.expr(e)
+                    {
+                        return false;
+                    }
+                    show.limit.as_ref().is_none_or(|l| w.limit(l))
+                })
+            }
             _ => self.node(CNode::Other, |_| true),
         }
     }
@@ -763,7 +790,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::IndexHashJoin
         | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Simple
-        | PhysicalKind::Explain => {}
+        | PhysicalKind::Explain
+        | PhysicalKind::Show => {}
     }
 
     sub_plans.extend(p.children());

@@ -671,7 +671,7 @@ fn build_and_optimize_with_builder<'ast>(
     builder: &mut PlanBuilder<'ast>,
     checked: &mut bool,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
-    if matches!(*node.node, Stmt::Explain(_)) {
+    if matches!(*node.node, Stmt::Explain(ref e) if !matches!(e.stmt, Stmt::Show(_))) {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();

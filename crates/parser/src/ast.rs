@@ -1106,6 +1106,7 @@ pub struct ShowStmt {
     pub tp: ShowStmtType,
     pub db_name: String,
     pub table: Option<Box<TableName>>,
+    pub column: Option<Box<ColumnName>>,
     pub procedure: Option<Box<TableName>>,
     pub index_name: CIStr,
     pub resource_group_name: String,
@@ -1117,12 +1118,34 @@ pub struct ShowStmt {
     /// `Pattern.Pattern` of `SHOW ... LIKE pattern`.
     pub pattern: Option<Expr>,
     pub where_: Option<Expr>,
+    pub limit: Option<Box<Limit>>,
     pub show_group_key: String,
     pub import_job_id: Option<i64>,
     pub import_job_raw: bool,
     pub distribution_job_id: Option<i64>,
     /// Built by a placeholder action (kind of the production).
     pub unported: Option<&'static str>,
+}
+impl ShowStmt {
+    /// Allow limit result set for partial SHOW cmd
+    // go: pkg/parser/ast/dml.go ShowStmt.NeedLimitRSRow L1
+    pub fn need_limit_rs_row(&self) -> bool {
+        matches!(
+            self.tp,
+            ShowStmtType::Engines
+                | ShowStmtType::Databases
+                | ShowStmtType::Tables
+                | ShowStmtType::Columns
+                | ShowStmtType::TableStatus
+                | ShowStmtType::Warnings
+                | ShowStmtType::Charset
+                | ShowStmtType::Variables
+                | ShowStmtType::Status
+                | ShowStmtType::Collation
+                | ShowStmtType::Index
+                | ShowStmtType::Plugins
+        )
+    }
 }
 impl FromNode for ShowStmt {
     fn from_node(n: Node) -> Self {

@@ -1397,7 +1397,7 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<PlanId, Error> {
         let conditions = split_where(Some(where_));
         let mut expressions: Vec<ExprRef> = Vec::with_capacity(conditions.len());
-        let mut selection = LogicalSelection::init(Vec::new(), ctx, self.get_select_offset());
+        let selection = LogicalSelection::init(Vec::new(), ctx, self.get_select_offset());
         for cond in conditions {
             let expr = self.rewrite(
                 &*ctx.expr_ctx,
@@ -1414,9 +1414,79 @@ impl<'ast> PlanBuilder<'ast> {
             };
             expressions.push(expr);
         }
+        self.finish_selection_from_expressions(ctx, p, selection, &expressions)
+    }
+
+    /// Rewrites and attaches `col0 LIKE pattern_expr ESCAPE '\\'` as a `LogicalSelection`
+    /// without mutating or cloning the AST (`PlanBuilder.buildShow`).
+    // glue: immutable-AST helper for PlanBuilder.buildShow LIKE selection
+    pub(crate) fn build_show_pattern_selection(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        mut p: PlanId,
+        col0_name: CIStr,
+        pattern_expr: &Expr,
+    ) -> Result<PlanId, Error> {
+        self.opt_flag |= FlagPredicatePushDown;
+        self.opt_flag |= FlagDeriveTopNFromWindow;
+        self.opt_flag |= FlagPredicateSimplification;
+        if self.cur_clause != ClauseCode::HavingClause {
+            self.cur_clause = ClauseCode::WhereClause;
+        }
+        let origin_col_priv = self.check_col_priv;
+        self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
+
+        let res = (|| -> Result<PlanId, Error> {
+            let selection = LogicalSelection::init(Vec::new(), ctx, self.get_select_offset());
+            let like_expr = Expr::PatternLike(Box::new(ast::PatternLikeOrIlikeExpr {
+                expr: Expr::Column(Box::new(ast::ColumnName {
+                    name: ast::CIStr::new(&col0_name.o),
+                    ..Default::default()
+                })),
+                pattern: Expr::Column(Box::new(ast::ColumnName {
+                    name: ast::CIStr::new("__show_pattern__"),
+                    ..Default::default()
+                })),
+                not: false,
+                escape: b'\\',
+                escape_explicit: false,
+                is_like: true,
+            }));
+            let mut repl = crate::core::expression_rewriter::ColReplacements::new();
+            if let Expr::PatternLike(ref pl) = like_expr
+                && let Expr::Column(ref placeholder_col) = pl.pattern
+            {
+                repl.insert(ByAddr::new(&**placeholder_col), pattern_expr);
+            }
+            let mut expressions = Vec::with_capacity(1);
+            if let Some(expr) = self.rewrite_with_col_replacements(
+                &*ctx.expr_ctx,
+                Some(&mut *ctx.vars),
+                &like_expr,
+                rewrite_plan(&ctx.arena, p),
+                None,
+                Some(&repl),
+                false,
+            )? {
+                expressions.push(expr);
+            }
+            self.finish_selection_from_expressions(ctx, &mut p, selection, &expressions)
+        })();
+        self.check_col_priv = origin_col_priv;
+        res
+    }
+
+    // go-part: PlanBuilder.buildSelection (CNF split, constant-false TableDual fold, hybrid-type cast)
+    fn finish_selection_from_expressions(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: &mut PlanId,
+        mut selection: LogicalSelection,
+        expressions: &[ExprRef],
+    ) -> Result<PlanId, Error> {
         let mut cnf_expres: Vec<ExprRef> = Vec::new();
         let use_cache = ctx.vars.stmt_ctx().plan_cache_tracker.use_cache();
-        for expr in &expressions {
+        for expr in expressions {
             let cnf_items = split_cnf_items(expr);
             for item in cnf_items {
                 if let Some(con) = item.as_constant()
@@ -5154,7 +5224,10 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
                     clear_not_null_in_expr(&mut item.expr, target_uid);
                 }
             }
-            LogicalKind::Limit | LogicalKind::TableDual | LogicalKind::MemTable => {}
+            LogicalKind::Limit
+            | LogicalKind::TableDual
+            | LogicalKind::MemTable
+            | LogicalKind::Show => {}
         }
     }
 }

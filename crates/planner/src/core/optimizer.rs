@@ -360,13 +360,15 @@ fn need_check_tmp_table_priv(is: &dyn InfoSchemaLookup, v: &VisitInfo) -> bool {
 
 /// CheckTableMode checks if the table is accessible by table mode, only TableModeNormal can be accessed.
 ///
-/// `SHOW` / `EXPLAIN` are not in the Rust AST (D02.2). The error of a protected table
-/// (`dbutil.CheckTableModeIsNormal`, `ErrProtectedTableMode`) is block X (import / restore
-/// table modes): a table that is not in the normal mode is a boundary.
-// go: CheckTableMode L2 (the protected-mode error is blocked-by:X; SHOW / EXPLAIN are not in the Rust AST)
+/// The error of a protected table (`dbutil.CheckTableModeIsNormal`, `ErrProtectedTableMode`)
+/// is block X (import / restore table modes): a table that is not in the normal mode is a boundary.
+// go: CheckTableMode L2 (the protected-mode error is blocked-by:X)
 pub fn check_table_mode(node: &NodeW<'_>) -> Result<(), Error> {
     // First make exceptions for stmt that only visit table meta;
     // For example, `describe <table_name>` and `show create table <table_name>`;
+    if matches!(*node.node, Stmt::Show(_) | Stmt::Explain(_)) {
+        return Ok(());
+    }
     let resolve_ctx = node.get_resolve_context();
     let resolve_ctx = resolve_ctx.lock();
     for tbl_name_w in resolve_ctx.get_table_names().values() {

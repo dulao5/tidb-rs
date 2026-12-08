@@ -461,6 +461,22 @@ impl Visit for TableNameCollector {
 pub fn statement_table_names(stmt: &Stmt) -> Vec<(String, String)> {
     let mut c = TableNameCollector::default();
     Walker(&mut c).stmt(stmt);
+    let show = match stmt {
+        Stmt::Show(s) => Some(s.as_ref()),
+        Stmt::Explain(e) => match &e.stmt {
+            Stmt::Show(s) => Some(s.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(show) = show
+        && !show.db_name.is_empty()
+        && show.table.as_ref().is_some_and(|t| t.schema.l().is_empty())
+        && let Some(first) = c.names.first_mut()
+        && first.0.is_empty()
+    {
+        first.0 = show.db_name.clone();
+    }
     c.names
 }
 
@@ -758,6 +774,7 @@ fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
         Stmt::Commit(_) => Ok("Commit".to_owned()),
         Stmt::Rollback(_) => Ok("Rollback".to_owned()),
         Stmt::Use(_) => Ok("Use".to_owned()),
+        Stmt::Show(_) => Ok("Show".to_owned()),
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }

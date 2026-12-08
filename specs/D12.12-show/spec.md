@@ -1,0 +1,185 @@
+# D12.12 SHOW 语句（新栈）：spec
+
+状态：维护者已确认切片方案（2026-12-08，`SHOW1A` 实现中）。基线：Go TiDB v8.5.8（`8b857efa2`）。
+依据：[CONSTITUTION.md](../../CONSTITUTION.md)（第一条 Go v8.5.8 是规格、第四条 3 边界桩、第五条 不支持就报错、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 3 边界桩、8 defer 顺序、9 共享计划不可变、11 生产调用方、13 原型冻结、15 WIP 上限）、[N1 spec](../exceptions/N1-plan-expr-repr/spec.md)（计划树表示）、[N2 spec](../exceptions/N2-session-split/spec.md)（执行器不持有会话）、[N13 spec](../exceptions/N13-shared-metadata/spec.md)（共享元数据只读）、[VS1 计划](../VS1-vertical-slice/plan.md) §4.3–§4.6（路由器与上一条语句状态）。任务表：[tasks.md](tasks.md)。
+
+---
+
+## 0. 结论先行
+
+1. 在每周 `integrationtest`（`--new-stack=fallback`，run `47950066293`）中，`SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS` 是第四大 `unsupported` 来源（共 **600** 条语句，覆盖 23 种 `SHOW` 变体；另有 **22** 条 `DESC <tbl>` / `DESCRIBE <tbl>` 停在语法占位符 `ExplainStmt#5/#6`，**25** 条 `SHOW GRANTS FOR` 停在 `ShowStmt#13`，以及 **72** 条 `SHOW VARIABLES` / `SHOW WARNINGS` 由原型返回匹配结果）。
+2. 所有 23 种变体在 `tidb-parser` 中均已解析为类型化 `Stmt::Show(ShowStmt)`，但路由器（`crates/poc/session/src/router/`）目前在步骤 1 将非 `SELECT` / `EXPLAIN <SELECT>` 的 `SHOW` 一律以 `Reason::Kind` 送往原型，由 `crates/sql/src/ir.rs:474` 返回错误 `1235`。
+3. 按语句数从高到低、兼顾评审粒度与 WIP 块上限（当前 `6 / 15`），分为六个子切片推进（`SHOW1A`、`SHOW1B`、`SHOW2`、`SHOW3`、`SHOW4`、`SHOW5`）：
+   - **`SHOW1A`（本切片，37 条）**：打通 `SHOW` 全链路骨架（`preprocessor.resolveShowStmt`、`LogicalShow` / `PhysicalShow`、`PlanBuilder.buildShow`、`buildShowSchema`、`ShowBaseExtractor`、`ExecutorBuilder.buildShow`、`ShowExec` 骨架与动态 `VARCHAR` 列宽更新、路由器放行），并率先实现无跨块前置依赖的三类 `SHOW CREATE`：`SHOW CREATE VIEW`（18 条）、`SHOW CREATE SEQUENCE`（18 条）、`SHOW CREATE DATABASE`（1 条）。`SHOW WARNINGS` / `SHOW ERRORS` / `SHOW VARIABLES` 保持走原型路径，确保 `--new-stack=strict` 零退化；其余尚未移植的 `ShowStmtType` 在 `ExecutorBuilder.buildShow`（`open` 之前）返回显式 `blocked("D12.12", ...)`，在 `fallback` 模式下无副作用退回原型。
+   - **`SHOW1B`（381 条）**：`SHOW CREATE TABLE`（375 条，含 `AppendPartitionInfo` 159 条分区表与 `D06.2` 只读 `NextGlobalAutoID`）+ `SHOW TABLE ... NEXT_ROW_ID`（6 条，`ShowNextRowID` / `ShowNextRowIDExec`），并在 `tools/ab` 补齐 `A` 侧会话独有的 `CREATE INDEX ... TYPE HYPO` 跳过判定。
+   - **`SHOW2`（116 条 + 22 条 `DESC <tbl>`）**：目录与元数据类 `SHOW`（`SHOW INDEX` 44、`SHOW COLUMNS` 37、`SHOW [FULL] TABLES` 17、`SHOW DATABASES` 8、`SHOW COLLATION` 4、`SHOW CHARACTER SET` 2、`SHOW OPEN TABLES` 2、`SHOW MASTER STATUS` 1、`SHOW PRIVILEGES` 1、`SHOW BUILTINS` 1），补齐 `D06.4` `NewColDesc`、`D06.6` `PERFORMANCE_SCHEMA` / `METRICS_SCHEMA` 虚拟库注册、`D08.2` `GetBuiltinList` 以及 `D02.2` `ExplainStmt#5/#6`（`DESC <tbl>`）。视图上的 `SHOW COLUMNS`（4 条）与含子查询 `WHERE`（5 条）诚实保持 `blocked-by:D09.4`。
+   - **`SHOW3`（34 条）**：`SHOW [GLOBAL|SESSION] BINDINGS`（`D12.12` + `D13.2` 完整 11 列 `mysql.bind_info` 实时读取 25 条；`tools/ab` `SESSION_BINDING` 跳过 `A` 侧会话绑定生效期间的 `SHOW [SESSION] BINDINGS` 9 条）。
+   - **`SHOW4`（19 条）**：`SHOW STATS_{HISTOGRAMS, TOPN, LOCKED, BUCKETS}`（`D12.12` + `D11.2` `GetLockedTables` 与按需完整统计信息加载）。
+   - **`SHOW5`（8 条 + 25 条 `SHOW GRANTS FOR`）**：`SHOW GRANTS`（`D12.12` + `D04.1` `ShowGrants` / `FindEdge` + `D02.2` `ShowStmt#13`）。
+   - 依赖 `information_schema.tables` / `information_schema.engines` 内存表内部 SQL 执行的 `SHOW TABLE STATUS`（3 条）与 `SHOW ENGINES`（1 条）保持 `blocked-by:D10.11`。
+
+---
+
+## 1. Go v8.5.8 行为逐层核对（`SHOW1A` 范围）
+
+### 1.1 语法与 AST（`D02.1`）
+
+1. **`ShowStmt.NeedLimitRSRow`**（`pkg/parser/ast/dml.go:3574-3603`）：
+   - 当会话设置了 `@@sql_select_limit`（不等于 `math.MaxUint64` 且非 `InRestrictedSQL`）时，`TryAddExtraLimit`（`pkg/planner/core/preprocess.go:101-111`）仅在 `show.Limit == nil && show.NeedLimitRSRow()` 为真时追加 `LIMIT <SelectLimit>`。
+   - 返回 `true` 的 12 种类型：`ShowEngines`、`ShowDatabases`、`ShowTables`、`ShowColumns`、`ShowTableStatus`、`ShowWarnings`、`ShowCharset`、`ShowVariables`、`ShowStatus`、`ShowCollation`、`ShowIndex`、`ShowPlugins`；其余（含 `ShowCreate*`、`ShowGrants`、`ShowBindings`、`ShowStats*`、`ShowOpenTables`、`ShowErrors` 等）一律返回 `false`。
+   - Rust `ast::ShowStmt`（`crates/parser/src/ast.rs:1105`）补齐 `pub column: Option<Box<ColumnName>>` 与 `pub limit: Option<Box<Limit>>` 字段（供 `TryAddExtraLimit` 与后续 `DESC tbl col` 使用），并移植 `ShowStmt::need_limit_rs_row`。
+
+### 1.2 预处理与名字解析（`D09.0`）
+
+1. **`Preprocessor::enter` 与 `resolveShowStmt`**（`pkg/planner/core/preprocess.go:324-327, 1889-1909`）：
+   - 进入 `*ast.ShowStmt` 时设置 `p.stmtTp = TypeShow`、`p.showTp = node.Tp`，并调用 `resolveShowStmt(node)`：
+     - 若 `node.DBName == ""`：当 `node.Table != nil && node.Table.Schema.L != ""` 时设 `node.DBName = node.Table.Schema.O`，否则设 `node.DBName = CurrentDB`；
+     - 否则（`node.DBName != ""`）若 `node.Table != nil && node.Table.Schema.L == ""`，则设 `node.Table.Schema = NewCIStr(node.DBName)`。
+     - `node.User != nil && node.User.CurrentUser` 分支：当前 Rust AST 尚未承载 `ShowStmt.User`（`SHOW CREATE USER` / `SHOW GRANTS FOR` 停在 `ShowStmt#7/#13`，在 `SHOW5` 补齐 `User` 字段时一并接入）。
+2. **`ShowStmt.Accept` 子节点遍历顺序**（`pkg/parser/ast/dml.go:3528-3571`）：
+   - 依次访问 `Table`、`Column`、`Pattern`、`Where`、`Limit`（同时在 `plan_cacheable_checker::Walker::stmt` 与 `statement_table_names` 中按相同顺序收集 `show.table` 与 `WHERE` 子查询中的表名，供会话在同步规划前预热 `InfoSchema` SIEVE 表缓存）。
+   - 访问 `Table` 时触发 `Leave` 中的 `handleTableName`（`preprocess.go:536-553, 1615`）：对不存在的表结合 `PrivilegeManager` 按 `TypeShow`（`AllPrivMask`）做缺失表防探测权限检查（`1142` vs `1146`，裁定 `R31`），成功后将 `TableNameW` 写入 `ResolveContext`。
+   - 注：Go `tableByName` 第 537 行对 `ShowCreateView` / `ShowCreateSequence` 调用 `temptable.DetachLocalTemporaryTableInfoSchema(is)` 忽略会话本地临时表；`tidb-rs` 为只读节点，不支持 `CREATE TEMPORARY TABLE`（会话没有 `LocalTemporaryTables` 叠加层），`is` 天然不含本地临时表，语义与 Go 一致。
+
+### 1.3 逻辑计划、谓词提取与物理计划（`D09.16`、`D10.1`、`D10.2`、`D10.6`、`D10.11`）
+
+1. **`ShowContents`、`LogicalShow` 与 `PhysicalShow`**：
+   - `LogicalShow`（`pkg/planner/core/operator/logicalop/logical_show.go:34-155`）：内嵌 `LogicalSchemaProducer`、`ShowContents` 与 `Extractor: Option<Arc<ShowBaseExtractor>>`。
+     - `Init`（`:81`，`D10.11`）：算子类型 `plancodec.TypeShow`（`"Show"`），`selectOffset = 0`。
+     - `DeriveStats`（`:114`，`D10.6`）与 `getFakeStats`（`:146`，`D10.11`）：`RowCount = 1`，每个输出列 `ColNDVs[UniqueID] = 1`。
+     - `FindBestTask`（`:95`，`D10.2`）转调 `findBestTask4LogicalShow`（`pkg/planner/core/find_best_task.go:120-131`）：当 `!prop.IsSortItemEmpty() || planCounter.Empty()` 时返回 `InvalidTask`；否则构造 `PhysicalShow`（`PhysicalShow.Init`，`pkg/planner/core/initialize.go:156`，`D09.0`），扣减 `planCounter.Dec(1)`，装入 `RootTask` 返回。
+   - `PhysicalShow`（`pkg/planner/core/physical_plans.go:2791-2807`，`D10.1`）：
+     - `MemoryUsage`（`:2800`）与 `ShowContents.MemoryUsage`（`logical_show.go:70`）按 Go 64 位结构体尺寸常量实现；
+     - 实例级计划缓存（`A3`）：与 Go `isPhysicalPlanCacheable` 一致，`PhysicalShow` 不可缓存（`instance_cacheable() == false`）。
+2. **`ShowBaseExtractor`**（`pkg/planner/core/show_predicate_extractor.go:43-130`，`D10.11`）：
+   - `Extract()`（`:56`）：
+     - 若 `show.Pattern` 存在且模式表达式是字符串字面量（`*ValueExpr`）：用 `stringutil.CompilePattern(ptn, '\\')` 编译；若 `stringutil.IsExactMatch(patTypes)` 为真，设 `field = strings.ToLower(string(patValue))`，否则设 `fieldPattern = strings.ToLower(ptn)`，返回 `true`；
+     - 若模式表达式是列名（`*ColumnNameExpr`，如 `SHOW COLUMNS FROM t LIKE id`），返回 `false`（交由上层 `buildSelection` 报错 `1054 Unknown column`）；
+     - 若无 `Pattern` 但 `show.Column` 非空（`DESCRIBE t col`），设 `field = show.Column.Name.L`，返回 `true`；
+     - 其余情况返回 `false`。
+   - `FieldPatternLike()`（`:123`）：`fieldPattern == ""` 返回 `None`；否则取 `utf8mb4_bin`（`mysql.UTF8MB4DefaultCollation`）对应的 `WildcardPattern`，以转义符 `'\\'` 编译 `fieldPattern`。
+   - `ExplainInfo()`（`:85`）：按 `Tp` 选择键名（`field` / `table` / `database` / `collation` / `db_name`；`ShowAffinity` 与 `ShowStatsMeta` 在 Go 中未进 `switch`，`key` 为 `""`，照搬 Go），格式化 `key:[...]` / `key_pattern:[...]`。
+3. **`PlanBuilder.buildShow` 与 `buildShowSchema`**（`pkg/planner/core/planbuilder.go:3664-3846, 5934-6217, 6365-6373`，`D09.16`）：
+   - 从 `b.resolveCtx.GetTableName(show.Table)` 取出预处理阶段解析好的 `TableNameW` 填入 `ShowContents.Table`。
+   - 按 `show.Tp` 分支执行：
+     - `ShowDatabases | ShowVariables | ShowTables | ShowColumns | ShowTableStatus | ShowCollation | ShowAffinity`：对 `ShowTables` / `ShowTableStatus` 若 `p.DBName == ""` 返回 `ErrNoDB`（`1046`）；若 `ShowBaseExtractor.Extract()` 成功则挂载 `p.Extractor` 并置 `buildPattern = false`。
+     - `ShowCreateTable | ShowCreateSequence | ShowPlacementForTable | ShowPlacementForPartition`：在 `b.is` 中查表判断 `isView` / `isSequence`，并按 `isView` 追加 `ShowViewPriv`（报错动词 `"SHOW VIEW"`）或 `AllPrivMask`（报错动词 `"SHOW"`）到 `b.visitInfo`。
+     - `ShowConfig`：追加 `ConfigPriv`（`ErrSpecificAccessDenied("CONFIG")`）。
+     - `ShowCreateView`：依次追加两条 `visitInfo`——`SelectPriv`（`"SELECT"`）与 `ShowViewPriv`（`"SHOW VIEW"`）。
+     - `ShowBackups` / `ShowRestores`：追加动态权限 `BACKUP_ADMIN` / `RESTORE_ADMIN`。
+     - `ShowStatsExtended | ShowStatsHealthy | ShowStatsTopN | ShowHistogramsInFlight | ShowColumnStatsUsage`：追加 `mysql` 库级 `SelectPriv`（`ErrDBaccessDenied`）；`ShowStatsHealthy` 尝试 `ShowBaseExtractor`。
+     - `ShowStatsBuckets | ShowStatsHistograms | ShowStatsMeta | ShowStatsLocked`：追加 `show.Table`（语法已填 `mysql.STATS_*`）的 `SelectPriv`（`"SHOW"`）；`ShowStatsMeta` 尝试 `ShowBaseExtractor`。
+     - `ShowReplicaStatus`：返回 `ErrNotSupportedYet("SHOW {REPLICA | SLAVE} STATUS")`（`1235`，这是 Go 自身的永久报错，非边界桩）。
+     - `ShowTableNextRowId`（`SHOW1B` 移植）与 `ShowRegions` / `ShowDistributions`（`D09.17`，`X`）：返回各自块的 `blocked(...)` 边界桩。
+   - 调用 `buildShowSchema(show, isView, isSequence)` 生成输出 `Schema` 与 `NameSlice`，并为每列分配 `AllocPlanColumnID()`。
+   - 若 `show.Pattern != nil && buildPattern`：以输出第 0 列列名构造 `Column LIKE Pattern`（`Escape = '\\'`），调用 `b.buildSelection` 包裹 `LogicalSelection`。
+   - 若 `show.Where != nil`：调用 `b.buildSelection` 包裹 `LogicalSelection`。
+   - 若 `show.Limit != nil`：调用 `b.buildLimit` 包裹 `LogicalLimit`。
+   - 若包裹了上述任一算子（`np != p`）：置 `b.optFlag |= FlagEliminateProjection`，并在顶部包裹恒等 `LogicalProjection`（克隆各列并分配新 `UniqueID`）。
+   - 若 `show.Tp == ShowVariables || show.Tp == ShowStatus`：按第 0 列包裹升序 `LogicalSort`。
+4. **`PlanBuilder.buildExplain` 中的 `DESC` 分支与 `CheckTableMode` 豁免**（`planbuilder.go:5885-5887`、`optimizer.go:250-252`）：
+   - 当 `explain.Stmt` 是 `*ast.ShowStmt` 时，Go `buildExplain` 直接返回 `b.buildShow(ctx, show)`（走普通逻辑/物理优化，而非 `Explain` 算子）。移除 `planbuilder.rs:559` 原有的 `blocked("D09.16", "PlanBuilder.buildShow")` 桩（与 `buildShow` 中登记的 `SHOW TABLE ... NEXT_ROW_ID` / `REGIONS` 边界桩相抵，桩棘轮零净增），由 `optimize.rs` 与 `PlanBuilder::build` 将 `Stmt::Explain` 内嵌 `Stmt::Show` 的分支转入 `build_show`。
+   - `CheckTableMode`（`crates/planner/src/core/optimizer.rs:369`）与 Go `optimizer.go:251` 对齐：对 `Stmt::Show` 与 `Stmt::Explain` 直接放行，允许在表处于导入/恢复模式时查看元数据。
+
+### 1.4 执行器与动态列宽（`D12.12`）
+
+1. **`ExecutorBuilder.buildShow`**（`pkg/executor/builder.go:886-918`）：
+   - 从 `SessionContext` 提取 `ShowExec` 所需的只读会话快照（`sql_mode`、`user`、`active_roles`、`privilege_manager`、`is` 等，遵循 `N2` 不持有 `&mut SessionContext`）。
+   - 对本切片已移植的 `ShowStmtType`（`ShowCreateView`、`ShowCreateSequence`、`ShowCreateDatabase`）构造 `ShowExec`；对尚未移植的 `ShowStmtType` 在 `build_show` 阶段设置 `self.err = Some(blocked("D12.12", ...))`（此时执行器尚未 `open`，`executed_stmts` 不增加，路由器在 `fallback` 模式下恢复检查点并退回原型）。
+2. **`ShowExec.Next` 与动态 `VARCHAR` 列宽更新**（`pkg/executor/show.go:133-161`）：
+   - 首次 `Next` 时分配结果 `Chunk`，调用 `fetchAll` 填充全部结果行；随后扫描每个 `types.IsTypeVarchar(retType.GetType())` 的列，若某行字符串字节长度 `valLen > retType.GetFlen()`，则将 `retType.SetFlen(valLen)`（Go 默认给 `SHOW` 的 `VARCHAR` 列初始 `Flen = 5`，必须在首批 `Next` 后把实际最大字节长度反映到线协议列定义包的 `ColumnLength` 中）。
+   - **不可变计划与 `RecordSet.fields` 衔接（`N13` / `CLAUDE.md` 规则 9）**：
+     - `ExecutorBuilder.buildShow` 为 `ShowExec` 克隆独立的 `Schema`（绝不修改共享的 `PhysicalShow` 计划节点）；
+     - `ShowExec::next` 通过 `Arc::make_mut` 仅更新自身 `BaseExecutor` 的 `Schema`（并在 `ShowExec` 位于 `SelectionExec` / `LimitExec` / `SortExec` / 恒等 `ProjectionExec` 之下时，通过 `Executor::runtime_schema` 或叶节点列宽同步让顶层 `RecordSet::fields` 在首次 `next` 之后读取到更新后的 `flen`，`RecordSet::close` 在释放 `executor` 前将最新 `schema` 写回 `RecordSet.schema`）。
+3. **本切片实现的三个 `fetchShowCreate*` 方法**：
+   - **`SHOW CREATE SEQUENCE`**（`show.go:1499-1536`）：
+     - `getTable()` 取 `TableInfo`（已由 `preprocess` 解析并校验 `AllPrivMask` 权限）；若 `!tableInfo.IsSequence()`，返回 `exeerrors.ErrWrongObject`（`1347: '<db>.<tbl>' is not SEQUENCE`，注意库名用 `e.DBName.O`）。
+     - `ConstructResultOfShowCreateSequence`：按 `sql_mode`（`ANSI_QUOTES` 下双引号，否则反引号，`stringutil::escape`）转义表名，输出：
+       `CREATE SEQUENCE <name> start with <Start> minvalue <MinValue> maxvalue <MaxValue> increment by <Increment> {cache <CacheValue> | nocache } {cycle | nocycle }ENGINE=InnoDB[ COMMENT='<output_format(Comment)>']`。
+   - **`SHOW CREATE VIEW`**（`show.go:1587-1625`）：
+     - 先查 `e.is.SchemaByName(e.DBName)`，不存在返回 `infoschema.ErrDatabaseNotExists`（`1049`）；再 `getTable()`，若 `!tb.IsView()` 返回 `exeerrors.ErrWrongObject`（`1347: '<db.Name.O>.<tb.Name.O>' is not VIEW`）。
+     - `fetchShowCreateTable4View`：输出 `CREATE ALGORITHM=<Algorithm> DEFINER=<user>@<host> SQL SECURITY <Security> VIEW <name> (<col0>, <col1>, ...) AS <SelectStmt>`（当 `Definer.AuthUsername == "" || Definer.AuthHostname == ""` 时用 `Username` / `Hostname`，否则用 `AuthUsername` / `AuthHostname`，均经 `stringutil::escape` 转义），追加 4 列 `[tb.Name.O, buf, tb.Charset, tb.Collate]`。
+   - **`SHOW CREATE DATABASE`**（`show.go:1628-1695`）：
+     - 若绑定了 `PrivilegeManager` 且 `User != nil`，检查 `checker.DBIsVisible(activeRoles, e.DBName.O)`，不可见返回 `dbAccessDenied()`（`1044: Access denied for user '<u>'@'<h>' to database '<DBName>'`，优先取非空 `AuthUsername`/`AuthHostname`）。
+     - 查 `e.is.SchemaByName(e.DBName)`，不存在返回 `infoschema.ErrDatabaseNotExists`（`1049`）。
+     - `ConstructResultOfShowCreateDatabase`：输出 `CREATE DATABASE [IF NOT EXISTS ]<escaped_db>`；若 `dbInfo.Charset != ""` 输出 ` /*!40100 DEFAULT CHARACTER SET <Charset> [COLLATE <Collate> ]*/`（仅当 `Collate != ""` 且不等于该字符集默认排序规则时输出 `COLLATE`）；否则若 `dbInfo.Collate != ""` 由 `collate::get_collation_by_name` 反查字符集与 `is_default`；若 `dbInfo.PlacementPolicyRef != nil` 追加 ` /*T![placement] PLACEMENT POLICY=<escaped_policy> */`。
+
+### 1.5 路由器（`crates/poc/session/src/router/`）
+
+1. 在 `Router::candidate` / `precheck` 中新增 `Stmt::Show(show)` 分支：
+   - `show.unported.is_some()` 返回 `Err(Reason::Ast("unported syntax"))`；
+   - `ShowStmtType::Variables` 以及非 `COUNT(*)` 的 `ShowStmtType::Warnings | ShowStmtType::Errors` 返回 `Err(Reason::Kind)`，继续走原型（满足 VS1 §4.5 上一条语句警告归属规则，且不破坏原型已支持的 72 条 `SHOW` 语句）；`SHOW COUNT(*) WARNINGS` / `SHOW COUNT(*) ERRORS`（`count_warnings_or_errors = true`，原型本就返回 `1235`）进入新栈并在 `ExecutorBuilder::build_show` 返回 `blocked("D12.12", ...)`；
+   - 对 `show.table`、`show.pattern`、`show.where_`、`show.limit` 复用 `precheck` 的表达式与表名预检查（过滤子查询、未移植函数、非预处理 `?`、用户变量 `@var`）。
+2. `stmtctx.GetStmtLabel` 胶水（`crates/session/src/glue.rs:127` 与 `crates/planner/src/core/plan_cache_utils.rs:741`）：补齐 `Stmt::Show(_) => Ok("Show".to_owned())`（与 Go `pkg/parser/ast/ast.go:228` 一致）。
+
+---
+
+## 2. 已知差异
+
+| 位置 | Go v8.5.8 行为 | tidb-rs 行为 | 原因与影响 |
+|---|---|---|---|
+| `pkg/executor/show.go:163-180` | `ShowExec.fetchAll` 临时将 `SessionVars.SelectLimit` 设为 `math.MaxUint64` 并 `defer` 恢复，防止内部 `ExecRestrictedSQL` 子查询被截断 | `SHOW1A` 不保存/修改 `SessionVars`（`N2` 执行器不持有会话，且本切片无 `ExecRestrictedSQL` 调用） | 用户不可见；后续接入内部 SQL 时通过受限执行选项隔离 `SelectLimit` |
+| `pkg/executor/show.go:142-153` | `ShowExec.Next` 原地修改 `e.Schema().Columns[colIdx].RetType.SetFlen(valLen)`（与 `PhysicalShow` 共享指针） | `ShowExec` 在自身克隆的 `Schema` 上更新 `flen`，`RecordSet::fields` 从运行中执行器树读取最新列宽，`PhysicalShow` 保持不可变（`N13` / 规则 9） | 线协议列定义 `ColumnLength` 与 Go 逐字节一致，无外部差异 |
+| `pkg/planner/core/preprocess.go:537-539` | `ShowCreateView` / `ShowCreateSequence` 调用 `DetachLocalTemporaryTableInfoSchema` 剥离本地临时表 | 只读节点无本地临时表叠加层，`InfoSchema` 天然只含持久化与虚拟元数据 | 外部行为一致 |
+| `pkg/executor/builder.go:886`、`pkg/executor/show.go:182-298` | `buildShow` 构造所有 `ShowStmtType`，未实现的分支在 `fetchAll` 返回空集 | `SHOW1A` 尚未移植的 `ShowStmtType` 在 `buildShow`（`open` 前）返回 `blocked("D12.12", ...)`（错误 `1235`） | 移植期临时边界桩（宪章第四条 3）；`fallback` 模式自动退回原型，随 `SHOW1B`–`SHOW5` 逐批消除 |
+
+---
+
+## 3. 决定（宪章第九条）
+
+### 3.1 需要负责人决定
+
+无（本切片行为、列元数据、错误码与文本均严格对齐 Go v8.5.8，不新增裁定）。
+
+### 3.2 维护者已定
+
+1. **切片拆分与顺序**（Maya 确认，2026-12-08）：按 `integrationtest` 语句数排序，将第一批拆为 `SHOW1A`（共享骨架 + `SHOW CREATE {VIEW, SEQUENCE, DATABASE}`，37 条）与 `SHOW1B`（`SHOW CREATE TABLE` + `SHOW TABLE ... NEXT_ROW_ID`，381 条），随后依次推进 `SHOW2`（含 `+22` 条 `DESC <tbl>`）、`SHOW3`、`SHOW4`、`SHOW5`（含 `+25` 条 `SHOW GRANTS FOR`）；`SHOW TABLE STATUS`（3 条）与 `SHOW ENGINES`（1 条）保持 `blocked-by:D10.11`。
+2. **原型路径保留**：在 `fetchShowWarnings` 与 `fetchShowVariables` 迁入新栈并与跨引擎 `LastStmtInfo` 对接之前，路由器保持 `SHOW WARNINGS` / `SHOW ERRORS` / `SHOW VARIABLES` 走原型，确保 `--new-stack=strict` 下现有负载零退化。
+3. **未移植变体的边界位置**：放在 `ExecutorBuilder::build_show`（执行器 `open` 之前），使规划器与权限检查对所有已路由的 `SHOW` 完整运行並受向量测试覆盖，同时保证 `fallback` 模式下零副作用回退。
+
+---
+
+## 4. 验证与向量覆盖（`SHOW1A`）
+
+1. **govec 向量**：
+   - `preprocess` 领域：撤销 `preprocess_exempt.go` 中 `preprocessor.resolveShowStmt` 与 `PhysicalShow.Init` 的未移植豁免，新增 `SHOW` 名字解析与表权限/存在性记录；
+   - `findbest` 领域：撤销 `findbest_exempt.go` 中 `findBestTask4LogicalShow` 与 `LogicalShow.FindBestTask` 的豁免，以及 `cardinality_exempt.go` 中 `LogicalShow.DeriveStats` 的豁免，新增带 `LIKE`（走 `ShowBaseExtractor` 与走 `LogicalSelection` 两种）、`WHERE`、`LIMIT`、`ORDER BY`（`SHOW VARIABLES`）的 `SHOW` 物理计划与内存占用记录；
+   - `show` 领域（新增 `govec/domains/show.go`）：覆盖 `PlanBuilder.buildShow` / `buildShowSchema`（所有 `ShowStmtType` 的输出列名、类型、长度、标志位）、`ShowBaseExtractor`（精确匹配、通配符、`ExplainInfo`、列名回退）以及 `ConstructResultOfShowCreateDatabase` / `ConstructResultOfShowCreateSequence` / `fetchShowCreateTable4View`（不同 `sql_mode`、字符集与排序规则、`IF NOT EXISTS`、`DEFINER`、`COMMENT` 转义、`PLACEMENT POLICY`）。
+2. **会话与实机端到端测试**：
+   - `tidb-session` 与路由器单测：验证 `SHOW CREATE {VIEW, SEQUENCE, DATABASE}`（含 `WHERE` / `@@sql_select_limit`、长 DDL 字符串的线协议 `ColumnLength` 动态扩展、`1049` / `1044` / `1142` / `1347` 错误码与文案、未移植 `SHOW` 变体在 `strict` 返回 `1235` 且在 `fallback` 无副作用回退、`--new-stack=off` 不触发新栈）。
+   - 本地 patched TiKV 混合集群与 Go TiDB v8.5.8 逐字节比对（行数据 + 列定义元数据 + 错误码/SQLSTATE/文案）。
+
+---
+
+## 所用 ID 定义
+
+- `A1`：内存统计与配额例外（`specs/D15.1-memory/spec.md`）
+- `A3`：实例级计划缓存与共享缓存例外（`specs/exceptions/A3-plan-cache/spec.md`）
+- `D02.1`：AST 节点与 `Restore`
+- `D02.2`：parser 语法动作与运行时
+- `D04.1`：权限检查与 `SHOW GRANTS`
+- `D06.2`：TiKV 元数据与 `autoid` 读取
+- `D06.4`：`table` 抽象与列描述（`ColDesc`）
+- `D06.6`：`information_schema` / `performance_schema` / `metrics_schema` 虚拟表定义
+- `D08.2`：表达式函数框架与内置函数清单
+- `D09.0`：规划器骨架、`Preprocess` 与物理算子 `Init`
+- `D09.4`：聚合、窗口与视图/子查询构建
+- `D09.6`：子查询去关联化
+- `D09.16`：`SHOW` / `EXPLAIN` / `SIMPLE` 等语句的计划构建
+- `D09.17`：`ANALYZE` / `DDL` / `REGIONS` 等委托给 Go TiDB 的计划构建（`X`）
+- `D10.1`：物理算子定义与 `Task`
+- `D10.2`：`FindBestTask` 与访问路径选择
+- `D10.6`：统计基数推导（`DeriveStats`）
+- `D10.11`：内存表与 `SHOW` 谓词提取器（`ShowBaseExtractor`、`LogicalShow`）
+- `D11.1`：统计信息内存结构
+- `D11.2`：统计信息存储读取与按需加载
+- `D12.0`：执行器基础接口与语句标签
+- `D12.12`：`SHOW`、`EXPLAIN`、`SIMPLE` 等只读语句执行器
+- `D13.2`：SQL 执行计划绑定（`mysql.bind_info`）
+- `N1`：计划树与表达式树 Arena 表示（`specs/exceptions/N1-plan-expr-repr/spec.md`）
+- `N2`：会话状态拆分，执行器不持有会话（`specs/exceptions/N2-session-split/spec.md`）
+- `N13`：共享元数据不可变规则（`specs/exceptions/N13-shared-metadata/spec.md`）
+- `R31`：缺失表权限优先检查、防止泄露表存在性的已批准裁定（`docs/testing/rulings.toml`）
+- `SHOW1A`–`SHOW5`：本 spec 第 0 节定义的六个 `SHOW` 移植子任务（见 `tasks.md`）
+- `VS1`：第一条只读 `SELECT` 纵向切片（`specs/VS1-vertical-slice/plan.md`）
+- `X`：写路径或委托给集群中 Go TiDB 节点的非移植范围

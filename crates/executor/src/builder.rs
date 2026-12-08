@@ -416,11 +416,27 @@ impl ExecutorBuilder {
                     };
                 }
             }
+            PhysicalKind::Show => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
+                    && let Some(exec) = self.build_show(sctx, v)
+                {
+                    return Some(exec);
+                }
+            }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.1, D12.0 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.1, D12.0, D12.12 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
+            PhysicalKind::Show
+                if v.as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
+                    .is_some() =>
+            {
+                ("D12.12", "unported SHOW statement")
+            }
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
             PhysicalKind::Limit
@@ -429,7 +445,8 @@ impl ExecutorBuilder {
             | PhysicalKind::TableDual
             | PhysicalKind::Simple
             | PhysicalKind::Explain
-            | PhysicalKind::MemTable => {
+            | PhysicalKind::MemTable
+            | PhysicalKind::Show => {
                 self.err = Some(Error::plain(format!(
                     "a {:?} plan of another plan type",
                     v.kind()
@@ -527,6 +544,56 @@ impl ExecutorBuilder {
             sctx.session_manager(),
             vars.connection_id,
             source_addr,
+        )))
+    }
+
+    // go: executorBuilder.buildShow L2 (unported ShowStmtType variants stop here before Executor::open so fallback restores StmtCheckpoint cleanly)
+    fn build_show(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalShow,
+    ) -> Option<Box<dyn Executor>> {
+        use tidb_parser::ast::ShowStmtType as T;
+        if !matches!(
+            v.contents.tp,
+            T::CreateView | T::CreateSequence | T::CreateDatabase
+        ) {
+            return None;
+        }
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        let pm = sctx.get_plan_ctx().privilege_manager;
+        Some(Box::new(crate::show::ShowExec::new(
+            base,
+            v.contents.tp,
+            v.contents.count_warnings_or_errors,
+            tidb_parser::model::CIStr::new(&v.contents.db_name),
+            v.contents.table.clone(),
+            v.contents.partition.clone(),
+            v.contents.column.clone(),
+            v.contents.index_name.clone(),
+            tidb_parser::model::CIStr::new(&v.contents.resource_group_name),
+            v.contents.flag,
+            v.contents.roles.clone(),
+            v.contents.user.clone(),
+            self.is.clone(),
+            tidb_base::mysql::SQLMode(vars.sql_mode),
+            vars.user.clone(),
+            vars.active_roles.clone(),
+            pm,
+            v.contents.full,
+            v.contents.if_not_exists,
+            v.contents.global_scope,
+            v.contents.extended,
+            v.extractor.clone(),
+            v.contents.import_job_id,
+            v.contents.distribution_job_id,
         )))
     }
 

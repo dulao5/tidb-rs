@@ -37,8 +37,8 @@ use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan}
 use tidb_planner::core::physical_plans::{
     BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -537,6 +537,23 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
             o.insert("desc".into(), json!(x.desc));
             o.insert("nCmp".into(), json!(x.compare_funcs.len()));
             o.insert("nOuterCmp".into(), json!(x.outer_compare_funcs.len()));
+        }
+        PhysicalKind::Show => {
+            let x = any.downcast_ref::<PhysicalShow>().unwrap();
+            o.insert("showTp".into(), json!(x.contents.tp as i32));
+            o.insert("dbName".into(), json!(x.contents.db_name));
+            o.insert("full".into(), json!(x.contents.full));
+            o.insert("ifNotExists".into(), json!(x.contents.if_not_exists));
+            o.insert("globalScope".into(), json!(x.contents.global_scope));
+            o.insert("extended".into(), json!(x.contents.extended));
+            o.insert(
+                "extractor".into(),
+                match &x.extractor {
+                    Some(ext) => json!(ext.explain_info()),
+                    None => Value::Null,
+                },
+            );
+            o.insert("mem".into(), json!(x.memory_usage()));
         }
         _ => {
             o.insert("other".into(), json!(true));
