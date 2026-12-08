@@ -86,6 +86,8 @@ mysqltest 指令 `--sorted_result` 使下一条语句按 unordered 比较（带 
 - 值：按线上协议渲染的文本逐字节比较（带类型标记，`1` 与 `'1'` 不同；二进制协议下 `1.5f64` 与
   `1.5f32` 不同）。
 - OK 包：比较 affected rows 与 warning 数。
+- 计划：EXPLAIN 的输出按 `exact` 逐字节比较；唯一的例外是容差 T8：`stats:partial[...]` 中统计信息加载状态
+  `allEvicted` 与 `unInitialized`（都表示直方图不在内存中）不区分，名字照常比较；一边 `stats:partial`、另一边完整统计信息仍是不一致。
 - 形状不同（结果集 vs OK vs 错误）即不一致。
 
 ## 4. 错误与 warning
@@ -122,6 +124,7 @@ mysqltest 指令 `--sorted_result` 使下一条语句按 unordered 比较（带 
 | T5 | go-execute-metadata-drift | Go 自己的 EXECUTE/PREPARE 列定义漂移，B 漂移到同一值不算差异 |
 | T6 | prototype-plan-cache-optimizer-reasons | 只限 B 在原型上答复的语句：A 多出的 Go 优化或缓存重建阶段 plan cache 跳过原因 warning（按原因文本逐条匹配）比较前去掉，其余照常比较；新栈完整比较 |
 | T7 | error-message-connection-id | 两边错误码和 SQLSTATE 相同时，比较前去掉两边消息末尾的 `[conn=<数字>]`，其余部分完整比较（#812） |
+| T8 | explain-stats-partial-load-status | EXPLAIN 的 `operator info` 列中，两边的 `stats:partial[...]` 里 `allEvicted` 与 `unInitialized` 视为同一状态（`...(more: ...)` 中两者的计数合并）；列/索引名、顺序、其他状态、`stats:partial` 本身的有无及其余文本照常逐字节比较，只在不加容差的比较不一致时使用（#844） |
 
 ## 7. fixture
 

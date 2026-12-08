@@ -80,3 +80,14 @@ since = "2026-12-08"
 # 2026-12-08 负责人批准（#812）。
 approver = "zhigang-du"
 approved = "2026-12-08"
+
+[[tolerance]]
+id = "T8"
+name = "explain-stats-partial-load-status"
+scope = "所有层（EXPLAIN / EXPLAIN ANALYZE 的 operator info 列）"
+rule = "两边的 stats:partial[...] 中，统计信息加载状态 allEvicted 与 unInitialized 视为同一状态（...(more: ...) 中两者的计数合并），列名/索引名、顺序、其他状态（allLoaded、unknown）照常比较；一边 stats:partial、另一边没有（完整统计信息）是差异；计划的其余部分逐字节比较"
+reason = "Go 在第一次加载统计信息之前读到表时缓存 pseudo 统计表，ANALYZE 后其索引为 allEvicted；没读过该表的服务器显示 unInitialized。两者都表示直方图不在内存中，直到某个计划在该列/索引上做估算才会加载，重试不会收敛（Go v8.5.8 实测 6 s 内 12 次都是 allEvicted，#844）"
+since = "2026-12-08"
+# 2026-12-08 负责人批准（#844，选项 (b) 的变体）。
+approver = "zhigang-du"
+approved = "2026-12-08"

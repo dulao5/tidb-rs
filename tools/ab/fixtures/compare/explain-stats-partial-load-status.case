@@ -1,0 +1,13 @@
+# T8: inside EXPLAIN's stats:partial[...], Go's allEvicted (an index it cached as pseudo before
+# its first stats load, #844) and unInitialized are the same "not loaded" status.
+sql: EXPLAIN FORMAT='brief' SELECT * FROM t1
+cols: id estRows task access%20object operator%20info
+tolerance: T8
+class: exact
+verdict: match
+[a]
+TableReader|3.00|root||data:TableFullScan
+└─TableFullScan|3.00|cop[tikv]|table:t1|keep order:false, stats:partial[c:allEvicted]
+[b]
+TableReader|3.00|root||data:TableFullScan
+└─TableFullScan|3.00|cop[tikv]|table:t1|keep order:false, stats:partial[c:unInitialized]

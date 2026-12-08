@@ -1,0 +1,12 @@
+# T8 folds only the status words: stats:partial on one side and full stats on the other differ.
+sql: EXPLAIN FORMAT='brief' SELECT * FROM t1
+cols: id estRows task access%20object operator%20info
+class: exact
+verdict: mismatch
+diff: first differing row #1
+[a]
+TableReader|3.00|root||data:TableFullScan
+└─TableFullScan|3.00|cop[tikv]|table:t1|keep order:false, stats:partial[c:allEvicted]
+[b]
+TableReader|3.00|root||data:TableFullScan
+└─TableFullScan|3.00|cop[tikv]|table:t1|keep order:false

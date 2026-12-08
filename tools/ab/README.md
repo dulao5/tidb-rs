@@ -49,6 +49,9 @@ parameters):
   top-level ORDER BY) as multisets; `ordered K` (ORDER BY resolved to result columns K) runs of
   equal keys as multisets, the runs in order; `limited` (top-level LIMIT) also accepts other
   members of A's result without the LIMIT, which is then fetched from A.
+  In EXPLAIN's `operator info`, `allEvicted` and `unInitialized` inside `stats:partial[...]`
+  count as one status (tolerance T8, #844); the names inside the brackets, the other
+  statuses and whether `stats:partial` is there at all are still compared.
 - column definitions: name, org_name, schema, table, org_table, type, length, decimals, flags,
   charset/collation; for prepared statements also the parameter count and the columns returned
   by COM_STMT_PREPARE, and that B's EXECUTE returns the columns its PREPARE returned (a
