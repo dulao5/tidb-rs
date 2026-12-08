@@ -1767,7 +1767,10 @@ impl<'ast> PlanBuilder<'ast> {
             return Ok((None, name));
         };
         // invalid unique id
-        let correlated_col_unique_id = 0;
+        let correlated_col_unique_id = match expr.as_ref() {
+            tidb_expression::Expr::CorrelatedColumn(cc) => cc.column.unique_id,
+            _ => 0,
+        };
         // for expr projection, we should record the map relationship <hashcode, uniqueID> down.
         let new_col = Column {
             unique_id: ctx.vars.alloc_plan_column_id(),
@@ -2136,7 +2139,8 @@ impl UserVarTypeProcessor<'_, '_> {
         if v.is_system || v.value.is_none() {
             return Ok(true);
         }
-        b.rewrite_in_plan(ctx, e, self.plan, self.mapper, true)?;
+        let (_, new_plan) = b.rewrite_in_plan(ctx, e, self.plan, self.mapper, true)?;
+        self.plan = new_plan;
         Ok(true)
     }
 
@@ -4854,7 +4858,26 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
     ) -> Result<(), Error> {
         match node {
             ast::ResultSetNode::Select(sel) => self.accept_select(ctx, sel),
-            ast::ResultSetNode::SetOpr(so) => self.accept_set_opr_list(ctx, &so.select_list),
+            ast::ResultSetNode::SetOpr(so) => {
+                if let Some(w) = &so.with {
+                    for cte in &w.ctes {
+                        self.accept_expr(ctx, &cte.query)?;
+                    }
+                }
+                self.accept_set_opr_list(ctx, &so.select_list)?;
+                if let Some(ob) = &so.order_by {
+                    for item in &ob.items {
+                        self.accept_expr(ctx, &item.expr)?;
+                    }
+                }
+                if let Some(lim) = &so.limit {
+                    self.accept_expr(ctx, &lim.count)?;
+                    if let Some(off) = &lim.offset {
+                        self.accept_expr(ctx, off)?;
+                    }
+                }
+                Ok(())
+            }
             ast::ResultSetNode::Join(j) => self.accept_join(ctx, j),
             ast::ResultSetNode::TableSource(ts) => self.accept_result_set_node(ctx, &ts.source),
             ast::ResultSetNode::TableName(_) | ast::ResultSetNode::Unported(_) => Ok(()),
@@ -4942,10 +4965,20 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
             fields = new_fields;
         }
 
+        let gby_items: Vec<ResolvedExpr<'ast>> = sel
+            .group_by
+            .as_deref()
+            .map(|g| {
+                g.items
+                    .iter()
+                    .map(|it| ResolvedExpr::Ast(&it.expr))
+                    .collect()
+            })
+            .unwrap_or_default();
         let empty_repl = HashMap::new();
         let (_, _, mut fields, _) =
             self.b
-                .resolve_having_and_order_by(ctx, sel, p, fields, &[], &empty_repl)?;
+                .resolve_having_and_order_by(ctx, sel, p, fields, &gby_items, &empty_repl)?;
 
         // find and collect correlated aggregates recursively in sub-queries
         let _ = self

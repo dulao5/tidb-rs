@@ -3845,17 +3845,14 @@ fn is_no_decorrelate(
     no_decorrelate
 }
 
-/// hasLimit checks whether `plan` (or a single-child wrapper above it) already has a Limit/TopN.
+/// hasLimit checks whether `plan` or any descendant in the logical plan tree is a `LogicalLimit`.
 // go: hasLimit L1 [M-PLAN]
 fn has_limit(arena: &PlanArena, plan: PlanId) -> bool {
     let node = arena.get(plan);
-    match node.kind() {
-        LogicalKind::Limit | LogicalKind::TopN => true,
-        _ => {
-            let children = node.children();
-            children.len() == 1 && has_limit(arena, children[0])
-        }
+    if node.kind() == LogicalKind::Limit {
+        return true;
     }
+    node.children().iter().any(|&child| has_limit(arena, child))
 }
 
 /// `arg.GetType().SetCollate(c)` on the rewriter's own node (spec §3 item 9). Go's

@@ -533,4 +533,29 @@ fn correlated_aggregates_having_order_by_and_on_clause_rejection() {
     // 4. Subquery in JOIN ON clause is rejected with Go's exact error.
     let err = build_err("SELECT * FROM t1 JOIN t2 ON t1.a IN (SELECT a FROM t3)");
     assert_eq!(err_str(&err), "ON condition doesn't support subqueries yet");
+
+    // 5. Correlated-aggregate pre-pass forwards GROUP BY items to resolve_having_and_order_by,
+    // so HAVING resolves `a` against `GROUP BY t2.a` instead of failing with 1052 ambiguous.
+    let (arena, root, _) = build_ok_with(
+        "SELECT EXISTS(SELECT t2.a, t2.b AS a FROM t2 GROUP BY t2.a HAVING a > 0) FROM t1",
+        Arc::new(|_, _, _| Ok(Some(vec![new_int_datum(1)]))),
+    );
+    assert!(count_kind(&arena, root, LogicalKind::Projection) >= 1);
+    let (arena, root, _) = build_ok(
+        "SELECT EXISTS(SELECT t2.a, t2.b AS a FROM t2 WHERE t2.b = t1.b GROUP BY t2.a HAVING a > 0) FROM t1",
+    );
+    assert!(find_first_kind(&arena, root, LogicalKind::Apply).is_some());
+
+    // 6. has_limit recurses into multi-child nodes (e.g. Join), so EXISTS over a join with a
+    // derived table containing LIMIT does NOT wrap the inner plan in an extra Limit 1.
+    let (arena, root, _) = build_ok(
+        "SELECT EXISTS (SELECT /*+ NO_DECORRELATE() */ 1 FROM t2 JOIN (SELECT a FROM t3 LIMIT 10) x ON t2.a = x.a WHERE t2.b = t1.b) FROM t1",
+    );
+    let apply_id = find_first_kind(&arena, root, LogicalKind::Apply).expect("LogicalApply");
+    let apply = arena.downcast_ref::<LogicalApply>(apply_id).unwrap();
+    assert_eq!(
+        count_kind(&arena, apply.children()[1], LogicalKind::Limit),
+        1,
+        "only the inner derived table's LIMIT 10 should exist (no extra Limit 1 from EXISTS)"
+    );
 }
