@@ -6360,3 +6360,74 @@ fn cte_end_to_end_execution_recursion_limit_no_fallback_and_sysvars() {
         assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
     }
 }
+
+/// Ruling R64: CTE storage over `tidb_mem_quota_query` without spill returns 8175 directly
+/// after `open()`, with no PoC fallback in either `Fallback` or `Strict` mode, and clears
+/// `StmtCtx.cte_storage_map`.
+#[test]
+fn cte_storage_over_quota_without_spill_returns_8175() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pad = "a".repeat(1024);
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(sbtest_info_schema());
+        new.session_mut().vars_mut().current_db = "test".to_owned();
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+        r.use_db(&p);
+
+        // 1 MiB quota: plenty for open() and small CTEs, exceeded by CTE StorageRC mid-recursion.
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("tidb_mem_quota_query", "1048576")
+            .unwrap();
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("cte_max_recursion_depth", "10000")
+            .unwrap();
+
+        // 1. Small recursive CTE succeeds under the same 1 MiB quota (proving open() does not OOM).
+        let small_sql = format!(
+            "WITH RECURSIVE r(n, s) AS (SELECT 1, '{pad}' UNION ALL SELECT n + 1, s FROM r WHERE n < 5) SELECT COUNT(*) FROM r"
+        );
+        let (_, small_rows) =
+            decode_encoded_rows(rt.block_on(r.query(&mut p, &small_sql)).unwrap());
+        assert_eq!(
+            small_rows,
+            vec![vec![Some("5".to_owned())]],
+            "mode={mode:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+
+        // 2. Large recursive CTE exceeds 1 MiB in CTE StorageRC -> 8175, no fallback, clean map.
+        p.log.clear();
+        let large_sql = format!(
+            "WITH RECURSIVE r(n, s) AS (SELECT 1, '{pad}' UNION ALL SELECT n + 1, s FROM r WHERE n < 4000) SELECT COUNT(*) FROM r"
+        );
+        let err = rt.block_on(r.query(&mut p, &large_sql)).unwrap_err();
+        assert_eq!(err.code, 8175, "mode={mode:?}: {err:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: 8175 after open() must NEVER fall back to PoC: {:?}",
+            p.log
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .take_cte_storage_map()
+                .is_none(),
+            "CTEStorageMap must be cleared after 8175 OOM error (mode={mode:?})"
+        );
+    }
+}
