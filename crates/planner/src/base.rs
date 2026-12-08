@@ -134,6 +134,8 @@ pub enum PhysicalKind {
     MaxOneRow,
     /// `*Simple`.
     Simple,
+    /// `*Set`.
+    Set,
     /// `*Explain`.
     Explain,
     /// `*PhysicalMemTable`.

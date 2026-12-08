@@ -278,7 +278,7 @@ fn get_select_plan(p: &PhysicalPlanRef) -> Option<PhysicalPlanRef> {
             .downcast_ref::<Explain>()
             .and_then(|x| x.target_plan.as_ref())
             .and_then(get_select_plan),
-        PhysicalKind::Simple | PhysicalKind::ShowNextRowID => None,
+        PhysicalKind::Simple | PhysicalKind::Set | PhysicalKind::ShowNextRowID => None,
         _ => Some(PhysicalPlanRef::clone(p)),
     }
 }

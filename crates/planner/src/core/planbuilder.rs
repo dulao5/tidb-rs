@@ -549,6 +549,125 @@ impl<'ast> PlanBuilder<'ast> {
         }
     }
 
+    /// `PlanBuilder.buildSet` (`pkg/planner/core/planbuilder.go:736`): builds a [`Set`] plan.
+    ///
+    /// System variable assignments (`SET @@var = ...` / `SET NAMES`) stay on the PoC+sync path
+    /// (`blocked("D12.12", ...)` before executor open); pure user-variable assignments
+    /// (`SET @var = <expr>`) run on the new stack, including scalar subqueries via
+    /// `EvalSubqueryFirstRow`.
+    // go: PlanBuilder.buildSet L2 (system variables stay blocked-by:D12.12)
+    pub fn build_set(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &'ast tidb_parser::ast::SetStmt,
+    ) -> Result<crate::core::common_plans::Set, Error> {
+        let mut var_assigns = Vec::with_capacity(v.variables.len());
+        for var in &v.variables {
+            if var.is_system
+                || var.unported.is_some()
+                || var.name == tidb_parser::ast::SET_NAMES
+                || var.name == tidb_parser::ast::SET_CHARSET
+            {
+                // System-variable SET and SET NAMES/CHARSET stay on PoC+sync for now.
+                return Err(blocked("D12.12", "SET system variable"));
+            }
+            let mut assign = tidb_expression::VarAssignment {
+                name: var.name.clone(),
+                expr: None,
+                is_default: false,
+                is_global: var.is_global,
+                is_system: var.is_system,
+                extend_value: None,
+            };
+            if matches!(var.value, tidb_parser::ast::Expr::Default(_)) {
+                assign.is_default = true;
+            } else {
+                // Convert bare `ColumnNameExpr` (no table qualifier) to string constant using
+                // the session's connection charset and collation (Go `planbuilder.go:753-757`).
+                if let tidb_parser::ast::Expr::Column(cn) = &var.value
+                    && cn.table.l().is_empty()
+                {
+                    let (cs, co) = ctx.vars.get_charset_info();
+                    let mut ft = tidb_types::etc::FieldType::new(tidb_base::mysql::TypeVarString);
+                    ft.set_flen(cn.name.o.len() as isize);
+                    ft.set_charset(&cs);
+                    ft.set_collate(&co);
+                    ft.add_flag(tidb_base::mysql::NotNullFlag);
+                    let dt = tidb_types::datum::new_collation_string_datum(
+                        cn.name.o.as_bytes().to_vec(),
+                        co,
+                    );
+                    let mut c = tidb_expression::Constant::new(dt, ft);
+                    crate::core::expression_rewriter::init_constant_repertoire(
+                        &*ctx.expr_ctx.get_eval_ctx(),
+                        &mut c,
+                    );
+                    assign.expr = Some(Arc::new(tidb_expression::Expr::Constant(c)));
+                } else {
+                    // The mocked plan needs one output for complex subquery cases.
+                    let mut dual = crate::logicalop::logical_table_dual::LogicalTableDual::init(
+                        ctx,
+                        self.get_select_offset(),
+                    );
+                    dual.row_count = 1;
+                    let mock_table_plan = ctx.arena.alloc(Box::new(dual));
+                    let (rewritten, possible_plan) = self.rewrite_in_plan(
+                        ctx,
+                        crate::core::expression_rewriter::VisitExpr::Ast(&var.value),
+                        mock_table_plan,
+                        None,
+                        true,
+                    )?;
+                    let mut expr = rewritten.ok_or_else(|| {
+                        tidb_base::errors::new(
+                            "SET assignment expression rewrote to empty".to_owned(),
+                        )
+                    })?;
+                    // If a complex subquery wrapped `mock_table_plan`, optimize and evaluate its first row.
+                    let is_dual = ctx
+                        .arena
+                        .get(possible_plan)
+                        .as_any()
+                        .is::<crate::logicalop::logical_table_dual::LogicalTableDual>();
+                    if !is_dual {
+                        let (physical_plan, _) = crate::core::optimizer::do_optimize_plan(
+                            ctx,
+                            self.opt_flag,
+                            possible_plan,
+                        )?;
+                        let eval_fn = ctx.eval_subquery_first_row.clone().ok_or_else(|| {
+                            tidb_base::errors::new(
+                                "EvalSubqueryFirstRow callback is not set for SET subquery"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let row = eval_fn(ctx.vars, &physical_plan, self.is.as_ref())?;
+                        let val = row
+                            .and_then(|mut r| (!r.is_empty()).then(|| r.remove(0)))
+                            .unwrap_or_default();
+                        let ret_tp = expr.get_type(&*ctx.expr_ctx.get_eval_ctx()).into_owned();
+                        expr = Arc::new(tidb_expression::Expr::Constant(
+                            tidb_expression::Constant::new(val, ret_tp),
+                        ));
+                    }
+                    assign.expr = Some(expr);
+                }
+            }
+            if let Some(ext) = &var.extend_value {
+                let mut dt = tidb_types::datum::Datum::default();
+                if let tidb_parser::ast::Datum::Str(s) = &ext.datum {
+                    dt.set_string(s.as_bytes().to_vec(), ext.collate.to_owned());
+                }
+                let mut ft = tidb_types::etc::FieldType::new(tidb_base::mysql::TypeVarString);
+                ft.set_charset(ext.charset);
+                ft.set_collate(ext.collate);
+                assign.extend_value = Some(tidb_expression::Constant::new(dt, ft));
+            }
+            var_assigns.push(assign);
+        }
+        Ok(crate::core::common_plans::Set::new(ctx, var_assigns))
+    }
+
     /// `PlanBuilder.buildSimple` (`pkg/planner/core/planbuilder.go:3848`): builds a [`Simple`]
     /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`).
     // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, and UseStmt; ACL/BRIE/Flush/stale-read AS OF remain stubs)

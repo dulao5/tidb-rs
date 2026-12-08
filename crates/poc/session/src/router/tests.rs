@@ -248,6 +248,8 @@ enum Answer {
     /// Opens the executors (the executed-statement count moves), then a boundary stub: a
     /// bug of the new stack (plan §4.3).
     BlockedAfterOpen(&'static str),
+    /// Mutates `@a` and adds `@b` before returning a post-open `Blocked` error.
+    BlockedAfterOpenMutatingUserVars(&'static str),
 }
 
 #[derive(Default)]
@@ -317,6 +319,22 @@ impl FakeNew {
             }
             Answer::BlockedAfterOpen(block) => {
                 write_statement_state(&mut self.session);
+                script.executed += 1;
+                Err(blocked(block, "something after the executors opened"))
+            }
+            Answer::BlockedAfterOpenMutatingUserVars(block) => {
+                write_statement_state(&mut self.session);
+                let uv = &self.session.vars().state.user_vars;
+                uv.set_user_var_val("a", tidb_types::datum::new_int_datum(999));
+                uv.set_user_var_type(
+                    "a",
+                    tidb_parser::types::FieldType::new(tidb_base::mysql::TypeLonglong),
+                );
+                uv.set_user_var_val("b", tidb_types::datum::new_string_datum("leaked"));
+                uv.set_user_var_type(
+                    "b",
+                    tidb_parser::types::FieldType::new(tidb_base::mysql::TypeVarString),
+                );
                 script.executed += 1;
                 Err(blocked(block, "something after the executors opened"))
             }
@@ -641,6 +659,9 @@ fn kind_and_ast_precheck() {
     }
     for (sql, want) in [
         ("SET NAMES utf8mb4", Reason::Kind),
+        ("SET CHARACTER SET utf8mb4", Reason::Kind),
+        ("SET @@sql_mode = ''", Reason::Kind),
+        ("SET @a = 1, @@sql_mode = ''", Reason::Kind),
         (
             "WITH c AS (SELECT no_such_function(c) FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
@@ -653,7 +674,7 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
             Reason::Ast("locking clause"),
         ),
-        // Unported functions, AS OF, variables and parameter markers in a join's ON condition
+        // Unported functions, AS OF, and parameter markers in a join's ON condition
         // or table stay with the PoC.
         (
             "SELECT c FROM t JOIN u ON no_such_function(t.id) = u.id",
@@ -662,10 +683,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
             Reason::Ast("AS OF"),
-        ),
-        (
-            "SELECT c FROM t JOIN u ON t.id = @x",
-            Reason::Ast("variable"),
         ),
         (
             "SELECT c FROM t JOIN u ON t.id = ?",
@@ -688,10 +705,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
             Reason::Ast("AS OF"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM t WHERE id = @x) x",
-            Reason::Ast("variable"),
         ),
         (
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
@@ -717,6 +730,12 @@ fn kind_and_ast_precheck() {
         (
             "SELECT EXISTS (SELECT @a := @a + 1), EXISTS (SELECT 1 FROM t)",
             Reason::Ast("variable"),
+        ),
+        ("SET @v = (SELECT @a := @a + 1)", Reason::Ast("variable")),
+        ("SELECT (SELECT @a := 1)", Reason::Ast("variable")),
+        (
+            "SET @v = (SELECT 1), @t = @@tidb_current_ts",
+            Reason::Ast("tidb_current_ts with subquery"),
         ),
         (
             "SELECT EXISTS (SELECT sleep(0)), EXISTS (SELECT 1 FROM t)",
@@ -784,14 +803,22 @@ fn kind_and_ast_precheck() {
             "SELECT k, SUM(id) FROM t GROUP BY k HAVING SUM(id) > ?",
             Reason::Ast("parameter marker"),
         ),
-        ("SELECT c FROM t WHERE id = @x", Reason::Ast("variable")),
     ] {
         assert_eq!(route(sql), Route::Poc(want), "{sql}");
     }
-    assert_eq!(
-        route("SELECT @@max_allowed_packet, @@wait_timeout"),
-        Route::New
-    );
+    for ok in [
+        "SELECT @@max_allowed_packet, @@wait_timeout",
+        "SELECT @x",
+        "SELECT c FROM t WHERE id = @x",
+        "SELECT c FROM t JOIN u ON t.id = @x",
+        "SELECT c FROM (SELECT c FROM t WHERE id = @x) x",
+        "SELECT @a := @a + 1 FROM t",
+        "SET @a = 1, @b = @a + 5",
+        "SET @v = (SELECT COUNT(*) FROM t)",
+        "SELECT @tidb_current_ts, EXISTS (SELECT 1 FROM t)",
+    ] {
+        assert_eq!(route(ok), Route::New, "{ok}");
+    }
     // Prepared statements may have `?` (including in aggregate / GROUP BY / HAVING / DISTINCT).
     for ok in [
         "SELECT c FROM t WHERE id = ?",
@@ -6718,5 +6745,266 @@ fn partitioned_router_pre_open_guards_fallback_and_strict() {
                 "fallback `{sql}` must not leave warnings on new session"
             );
         }
+    }
+}
+
+/// Pure user-variable `SET @var = expr` and `SELECT @var` / `SELECT @var := expr` execute
+/// end-to-end on the new stack with matching column metadata and values.
+#[test]
+fn user_vars_and_set_end_to_end() {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let mut r = real(mode, &p);
+
+        // Multi-assignment SET with sequential reference (@b reads @a written in same SET).
+        // Because @a is unset at compile time, @a + 5 infers TypeDouble (Go plusReal) while
+        // still reading @a = 1 at execution time; a subsequent SET sees @a as LongLong.
+        let res = block_on(r.query(&mut p, "SET @a = 1, @b = @a + 5")).unwrap();
+        assert!(matches!(res, Response::Ok { .. }), "{mode:?}: {res:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+
+        let res = block_on(r.query(&mut p, "SET @c = @a + 5")).unwrap();
+        assert!(matches!(res, Response::Ok { .. }), "{mode:?}: {res:?}");
+
+        let res = block_on(r.query(&mut p, "SELECT @a, @b, @c")).unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        let Response::Encoded(enc) = res else {
+            panic!("expected Encoded result set, got {res:?}");
+        };
+        assert_eq!(enc.columns.len(), 3);
+        assert_eq!(enc.columns[0].name, "@a");
+        assert_eq!(enc.columns[0].column_type, ColumnType::LongLong);
+        assert_eq!(enc.columns[1].name, "@b");
+        assert_eq!(enc.columns[1].column_type, ColumnType::Double);
+        assert_eq!(enc.columns[2].name, "@c");
+        assert_eq!(enc.columns[2].column_type, ColumnType::LongLong);
+        assert_eq!(
+            decode_text_row(&enc.rows[0], 3),
+            vec![
+                Some(b"1".to_vec()),
+                Some(b"6".to_vec()),
+                Some(b"6".to_vec())
+            ]
+        );
+
+        // Case-insensitivity of user variable names.
+        block_on(r.query(&mut p, "SET @MixedCase = 42")).unwrap();
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @mixedcase"))),
+            b"42"
+        );
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @MIXEDCASE"))),
+            b"42"
+        );
+
+        // SET @var = NULL unsets the user variable; SELECT @var returns NULL with TypeVarString.
+        block_on(r.query(&mut p, "SET @a = NULL")).unwrap();
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .state
+                .user_vars
+                .get_user_var_val("a")
+                .is_none(),
+            "SET @a = NULL must unset @a"
+        );
+        let Response::Encoded(enc) = block_on(r.query(&mut p, "SELECT @a")).unwrap() else {
+            panic!("expected Encoded");
+        };
+        assert_eq!(enc.columns[0].name, "@a");
+        assert_eq!(enc.columns[0].column_type, ColumnType::VarString);
+        assert_eq!(decode_text_row(&enc.rows[0], 1), vec![None]);
+
+        // SELECT @u3 := NULL returns NULL and leaves existing @u3 untouched (Go evalString no-op).
+        block_on(r.query(&mut p, "SET @u3 = 'keep'")).unwrap();
+        let Response::Encoded(enc) = block_on(r.query(&mut p, "SELECT @u3 := NULL")).unwrap()
+        else {
+            panic!("expected Encoded");
+        };
+        assert_eq!(decode_text_row(&enc.rows[0], 1), vec![None]);
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @u3"))),
+            b"keep"
+        );
+
+        // Hex literal stored in user var + numeric coercion via convertReadonlyVarToConst.
+        block_on(r.query(&mut p, "SET @bi = 0x6162")).unwrap();
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @bi + 0"))),
+            b"24930"
+        );
+
+        // Bare identifier RHS in SET @id = bare_ident is rewritten to string constant.
+        block_on(r.query(&mut p, "SET @id = bare_ident")).unwrap();
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @id"))),
+            b"bare_ident"
+        );
+
+        // SET @sm = @@sql_mode reads session system variable.
+        block_on(r.query(&mut p, "SET @sm = @@sql_mode")).unwrap();
+        let expected_sm = r
+            .new
+            .session()
+            .vars()
+            .get_system_var("sql_mode")
+            .0
+            .into_bytes();
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @sm"))),
+            expected_sm
+        );
+
+        // SELECT @acc := @acc + 1 mutates @acc on the new stack.
+        block_on(r.query(&mut p, "SET @acc = 10")).unwrap();
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @acc := @acc + 5"))),
+            b"15"
+        );
+        assert_eq!(
+            encoded_cell(&block_on(r.query(&mut p, "SELECT @acc"))),
+            b"15"
+        );
+
+        // `SET @x = ?` in COM_QUERY returns Go's exact 1149 (no PoC fallback to 1235).
+        let err = block_on(r.query(&mut p, "SET @x = ?")).unwrap_err();
+        assert_eq!(err.code, 1149, "{mode:?}: {err:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+    }
+}
+
+/// When a statement hits a `Blocked` boundary (in `Fallback` or `Strict` mode, before or after
+/// executor open, or inside an active new-stack transaction), any user-variable mutations (values
+/// and types) are rolled back so `@var` keeps its prior state and newly written vars do not leak.
+#[test]
+fn fallback_and_strict_rollback_preserves_user_vars() {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+
+    // 1. Pre-open Blocked in real NewSession (both Fallback and Strict modes):
+    //    `SET @a = 99, @b = 1 + DEFAULT(id)` and `SELECT @a := 'str', DEFAULT(id)` hit D09.15
+    //    before open; rollback preserves @a = 10 (Int) and leaves @b unset.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let mut r = real(mode, &p);
+        block_on(r.query(&mut p, "SET @a = 10")).unwrap();
+        let orig_val = r
+            .new
+            .session()
+            .vars()
+            .state
+            .user_vars
+            .get_user_var_val("a")
+            .expect("@a must be set");
+        let orig_tp = r
+            .new
+            .session()
+            .vars()
+            .state
+            .user_vars
+            .get_user_var_type("a");
+        assert_eq!(orig_val.get_int64(), 10);
+
+        for sql in [
+            "SET @a = 99, @b = 1 + DEFAULT(id)",
+            "SELECT @a := 'str', DEFAULT(id)",
+        ] {
+            let _ = block_on(r.query(&mut p, sql));
+            if mode == NewStackMode::Fallback {
+                assert_eq!(r.last_stmt().engine, Engine::Poc, "{sql}");
+            }
+            let val = r
+                .new
+                .session()
+                .vars()
+                .state
+                .user_vars
+                .get_user_var_val("a")
+                .expect("@a must remain set");
+            assert_eq!(
+                val.get_int64(),
+                10,
+                "{mode:?} {sql}: @a value must be preserved"
+            );
+            assert_eq!(
+                r.new
+                    .session()
+                    .vars()
+                    .state
+                    .user_vars
+                    .get_user_var_type("a"),
+                orig_tp,
+                "{mode:?} {sql}: @a type must be preserved"
+            );
+            assert!(
+                r.new
+                    .session()
+                    .vars()
+                    .state
+                    .user_vars
+                    .get_user_var_val("b")
+                    .is_none(),
+                "{mode:?} {sql}: @b must remain unset"
+            );
+        }
+    }
+
+    // 2. Post-open Blocked in both Fallback and Strict modes:
+    //    Even when a statement mutates `@a` and creates `@b` after executors opened before
+    //    hitting a `Blocked` boundary, rollback restores both `@a` and `@b`.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        let orig_tp = tidb_parser::types::FieldType::new(tidb_base::mysql::TypeLonglong);
+        let uv = &r.new.session().vars().state.user_vars;
+        uv.set_user_var_val("a", tidb_types::datum::new_int_datum(10));
+        uv.set_user_var_type("a", orig_tp.clone());
+        script.lock().unwrap().answer = Some(Answer::BlockedAfterOpenMutatingUserVars("D12.2"));
+
+        let err = block_on(r.query(&mut p, "SELECT @a := @a + 1")).unwrap_err();
+        assert_eq!(err.code, 1235, "{mode:?}");
+        assert!(err.message.contains("blocked-by:D12.2"), "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "{mode:?}: post-open Blocked must not fall back to PoC"
+        );
+
+        let val = r
+            .new
+            .session()
+            .vars()
+            .state
+            .user_vars
+            .get_user_var_val("a")
+            .expect("@a must remain set after post-open rollback");
+        assert_eq!(
+            val.get_int64(),
+            10,
+            "{mode:?}: @a must roll back from 999 to 10"
+        );
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .state
+                .user_vars
+                .get_user_var_type("a"),
+            Some(orig_tp),
+            "{mode:?}: @a FieldType must be preserved"
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .state
+                .user_vars
+                .get_user_var_val("b")
+                .is_none(),
+            "{mode:?}: newly written @b must be removed on post-open rollback"
+        );
     }
 }

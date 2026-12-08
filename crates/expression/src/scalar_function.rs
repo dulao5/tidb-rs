@@ -906,10 +906,11 @@ fn new_function_impl_inner(
             return build_cast_function(ctx, Arc::clone(&args[0]), ret_type);
         }
         ast_func::GetVar => {
-            // BuildGetVarFunction is D08.9.
-            return Err(Error::plain(format!(
-                "function {func_name} is not ported yet (D08.9)"
-            )));
+            return crate::builtin_other::build_get_var_function(
+                ctx,
+                Arc::clone(&args[0]),
+                ret_type,
+            );
         }
         InternalFuncFromBinary => {
             return Ok(build_from_binary_function(

@@ -3511,6 +3511,11 @@ impl Session {
             .map_or_else(Default::default, |mdl| {
                 mdl.0.lock().keys().copied().collect()
             });
+        // Snapshot `UserVars` before the compile loop: `rewrite_user_variable` records written
+        // `@var` field types during expression rewriting, so any compile retry (lazy subquery
+        // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
+        // pre-compile `UserVars` snapshot before re-planning.
+        let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
@@ -3573,6 +3578,12 @@ impl Session {
                         self.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
                         self.core.sctx.vars.duration_preprocess_sub_query =
                             duration_preprocess_sub_query_before;
+                        self.core
+                            .sctx
+                            .vars
+                            .state
+                            .user_vars
+                            .copy_from(&user_vars_before);
                         self.core.reset_plan_ctx();
                         pending_stmt = Some(returned_stmt);
                         continue;
@@ -3587,6 +3598,12 @@ impl Session {
                     .await
                     {
                         Some(Ok(())) => {
+                            self.core
+                                .sctx
+                                .vars
+                                .state
+                                .user_vars
+                                .copy_from(&user_vars_before);
                             pending_stmt = Some(returned_stmt);
                         }
                         Some(Err(mapped)) => break Err(mapped),
@@ -3602,6 +3619,12 @@ impl Session {
                             .await
                             {
                                 Some(Ok(())) => {
+                                    self.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .user_vars
+                                        .copy_from(&user_vars_before);
                                     pending_stmt = Some(returned_stmt);
                                 }
                                 Some(Err(mapped)) => break Err(mapped),
@@ -3615,6 +3638,12 @@ impl Session {
                                     // anything ran: plan again with TiKV-only access paths
                                     // (ruling R62, D05.3 spec §12).
                                     tiflash_replanned = true;
+                                    self.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .user_vars
+                                        .copy_from(&user_vars_before);
                                     begin_replan_without_tiflash(
                                         &mut self.core,
                                         warn_count_before,
@@ -3909,6 +3938,7 @@ impl Session {
         let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
+        let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
         let (prepare_exec, res) = loop {
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
@@ -3939,6 +3969,7 @@ impl Session {
                 }
                 core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
                 core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+                core.sctx.vars.state.user_vars.copy_from(&user_vars_before);
                 core.reset_plan_ctx();
                 continue;
             }
@@ -3951,7 +3982,10 @@ impl Session {
             )
             .await
             {
-                Some(Ok(())) => continue,
+                Some(Ok(())) => {
+                    core.sctx.vars.state.user_vars.copy_from(&user_vars_before);
+                    continue;
+                }
                 Some(Err(mapped)) => break (prepare_exec, Err(mapped)),
                 None => break (prepare_exec, Err(err)),
             }

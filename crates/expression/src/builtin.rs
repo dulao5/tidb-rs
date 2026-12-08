@@ -417,8 +417,21 @@ pub fn new_base_builtin_func_with_field_type(
 
 impl BuiltinFunc {
     // go: baseBuiltinFunc.RequiredOptionalEvalProps L1
+    // go: builtinSetStringVarSig.RequiredOptionalEvalProps L1
+    // go: builtinSetRealVarSig.RequiredOptionalEvalProps L1
+    // go: builtinSetDecimalVarSig.RequiredOptionalEvalProps L1
+    // go: builtinSetIntVarSig.RequiredOptionalEvalProps L1
+    // go: builtinSetTimeVarSig.RequiredOptionalEvalProps L1
     pub fn required_optional_eval_props(&self) -> OptionalEvalPropKeySet {
-        OptionalEvalPropKeySet::default()
+        use tidb_sessionctx::expropt::{RequireOptionalEvalProps, SessionVarsPropReader};
+        match self.sig.name {
+            "builtinSetStringVarSig"
+            | "builtinSetRealVarSig"
+            | "builtinSetDecimalVarSig"
+            | "builtinSetIntVarSig"
+            | "builtinSetTimeVarSig" => SessionVarsPropReader.required_optional_eval_props(),
+            _ => OptionalEvalPropKeySet::default(),
+        }
     }
 
     /// metadata returns the metadata of a function: the inner fields that are not in

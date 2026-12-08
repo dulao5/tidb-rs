@@ -61,6 +61,7 @@ pub mod point_get;
 pub mod prepared;
 pub mod projection;
 pub mod select;
+pub mod set;
 pub mod show;
 pub mod show_ddl;
 pub mod show_next_row_id;

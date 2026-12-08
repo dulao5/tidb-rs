@@ -37,6 +37,7 @@ pub(super) fn query_of(stmt: &Stmt, allow_params: bool) -> Option<QueryStmt<'_>>
 pub(super) fn ast_precheck(q: QueryStmt<'_>, allow_params: bool) -> Result<(), &'static str> {
     let mut v = Walker {
         allow_params,
+        in_subquery: 0,
         has_subquery: false,
         reads_tidb_current_ts: false,
     };
@@ -198,6 +199,7 @@ pub(super) fn show_precheck(
     }
     let mut v = Walker {
         allow_params: false,
+        in_subquery: 0,
         has_subquery: false,
         reads_tidb_current_ts: false,
     };
@@ -237,6 +239,44 @@ pub(super) fn show_precheck(
         if let Some(o) = &l.offset {
             v.expr(o).map_err(super::Reason::Ast)?;
         }
+    }
+    if v.has_subquery && v.reads_tidb_current_ts {
+        return Err(super::Reason::Ast("tidb_current_ts with subquery"));
+    }
+    Ok(())
+}
+
+/// Step 1–2 for `SET` statements (`specs/D12.12-prepare/spec.md` §1.6):
+/// - Any assignment touching a system variable (`v.is_system`) or unported syntax stays on the
+///   PoC+sync path (`Reason::Kind`).
+/// - Pure user-variable `SET @var = <expr>` statements route to the new stack after checking
+///   each RHS expression with [`Walker`] (keeping `@a := ...` blocked inside any subquery body).
+pub(super) fn set_precheck(
+    set: &tidb_parser::ast::SetStmt,
+    _allow_params: bool,
+) -> Result<(), super::Reason> {
+    if set.variables.is_empty()
+        || set.variables.iter().any(|v| {
+            v.is_system
+                || v.unported.is_some()
+                || v.name == tidb_parser::ast::SET_NAMES
+                || v.name == tidb_parser::ast::SET_CHARSET
+        })
+    {
+        return Err(super::Reason::Kind);
+    }
+    // Admit `?` on the new stack for pure user-variable `SET`: the PoC rejects user variables
+    // with 1235 before checking parameter markers, whereas the new stack's ported preprocessor
+    // returns Go's exact 1149 (`syntax error, unexpected '?'`) in COM_QUERY and binds `?` in
+    // COM_STMT_PREPARE.
+    let mut v = Walker {
+        allow_params: true,
+        in_subquery: 0,
+        has_subquery: false,
+        reads_tidb_current_ts: false,
+    };
+    for assign in &set.variables {
+        v.expr(&assign.value).map_err(super::Reason::Ast)?;
     }
     if v.has_subquery && v.reads_tidb_current_ts {
         return Err(super::Reason::Ast("tidb_current_ts with subquery"));
@@ -293,6 +333,7 @@ fn table_name(t: &TableName) -> Result<(), &'static str> {
 
 struct Walker {
     allow_params: bool,
+    in_subquery: usize,
     has_subquery: bool,
     reads_tidb_current_ts: bool,
 }
@@ -311,16 +352,25 @@ impl Walker {
         match e {
             Expr::Subquery(sq) => {
                 self.has_subquery = true;
-                result_set_node(&sq.query, self)
+                self.in_subquery += 1;
+                let res = result_set_node(&sq.query, self);
+                self.in_subquery -= 1;
+                res
             }
             Expr::Exists(ex) => {
                 self.has_subquery = true;
-                self.expr(&ex.sel)
+                self.in_subquery += 1;
+                let res = self.expr(&ex.sel);
+                self.in_subquery -= 1;
+                res
             }
             Expr::CompareSubquery(cs) => {
                 self.has_subquery = true;
                 self.expr(&cs.l)?;
-                self.expr(&cs.r)
+                self.in_subquery += 1;
+                let res = self.expr(&cs.r);
+                self.in_subquery -= 1;
+                res
             }
             Expr::Aggregate(a) => {
                 self.exprs(&a.args)?;
@@ -386,16 +436,23 @@ impl Walker {
             }
             Expr::Row(r) => self.exprs(&r.values),
             Expr::SetCollation(s) => self.expr(&s.expr),
-            // User-defined `@var` requires D08.9 getvar/setvar; keeping user-variable writes
-            // (along with side-effecting functions such as `sleep` / `nextval`) blocked inside
-            // subqueries also preserves retry safety for `EvalSubqueryFirstRow`, because a
-            // compile-time retry after lazy `GetStmtReadTS` (or fallback after a compile-time
-            // block) re-evaluates any dual subquery planned before the first KV subquery.
+            // User-defined `@var` reads run on the new stack everywhere; outer-query `@var := expr`
+            // assignments run at execution time (after any compile retries). Keeping user-variable
+            // writes (`SetVar`) blocked inside subquery bodies preserves retry safety for
+            // `EvalSubqueryFirstRow` (#929 lazy read-TS retry, SIEVE-miss retry, TiFlash replan).
             // System variables `@@var` run on the new stack (`expression_rewriter::rewrite_system_variable`),
             // except `@@tidb_current_ts` combined with a subquery (checked at the top level).
-            Expr::Variable(v) if !v.is_system => Err("variable"),
+            Expr::Variable(v) if !v.is_system => {
+                if let Some(val) = &v.value {
+                    if self.in_subquery > 0 {
+                        return Err("variable");
+                    }
+                    self.expr(val)?;
+                }
+                Ok(())
+            }
             Expr::Variable(v) => {
-                if v.name.eq_ignore_ascii_case("tidb_current_ts") {
+                if v.is_system && v.name.eq_ignore_ascii_case("tidb_current_ts") {
                     self.reads_tidb_current_ts = true;
                 }
                 Ok(())

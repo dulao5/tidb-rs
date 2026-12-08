@@ -174,6 +174,7 @@ fn stmt_has_subquery(stmt: &ast::Stmt) -> bool {
             show.pattern.as_ref().is_some_and(expr_has_subquery)
                 || show.where_.as_ref().is_some_and(expr_has_subquery)
         }
+        ast::Stmt::Set(set) => set.variables.iter().any(|v| expr_has_subquery(&v.value)),
         _ => false,
     }
 }
@@ -276,8 +277,8 @@ fn expr_has_subquery(e: &ast::Expr) -> bool {
         ast::Expr::Row(r) => r.values.iter().any(expr_has_subquery),
         ast::Expr::SetCollation(s) => expr_has_subquery(&s.expr),
         ast::Expr::MatchAgainst(m) => expr_has_subquery(&m.against),
+        ast::Expr::Variable(v) => v.value.as_ref().is_some_and(expr_has_subquery),
         ast::Expr::Window(_)
-        | ast::Expr::Variable(_)
         | ast::Expr::Column(_)
         | ast::Expr::Value(_)
         | ast::Expr::ParamMarker(_)

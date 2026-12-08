@@ -97,6 +97,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::LocalIndexLookUp => true,
         PhysicalKind::TableDual
         | PhysicalKind::Simple
+        | PhysicalKind::Set
         | PhysicalKind::ShowNextRowID
         | PhysicalKind::MemTable => false,
         PhysicalKind::Show => plan

@@ -288,6 +288,7 @@ impl FlatPhysicalPlan {
             p.kind(),
             PhysicalKind::Explain
                 | PhysicalKind::Simple
+                | PhysicalKind::Set
                 | PhysicalKind::ShowNextRowID
                 | PhysicalKind::CTEDefinition
         );
@@ -334,7 +335,10 @@ impl FlatPhysicalPlan {
         // For physical operators, we enumerate their children and collect their information.
         if !matches!(
             p.kind(),
-            PhysicalKind::Explain | PhysicalKind::Simple | PhysicalKind::ShowNextRowID
+            PhysicalKind::Explain
+                | PhysicalKind::Simple
+                | PhysicalKind::Set
+                | PhysicalKind::ShowNextRowID
         ) {
             let orig_children = p.children();
             let mut label = vec![OperatorLabel::Empty; orig_children.len()];

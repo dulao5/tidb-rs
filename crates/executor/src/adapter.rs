@@ -835,8 +835,8 @@ impl ExecStmt {
         // delay.
         if to_check.schema().is_empty() {
             let handled = !is_explain_analyze;
-            let is_simple = to_check.as_simple_mut().is_some();
-            if is_pessimistic && !is_simple {
+            let is_non_dml = to_check.as_simple_mut().is_some() || to_check.as_set_mut().is_some();
+            if is_pessimistic && !is_non_dml {
                 // a.handlePessimisticDML(ctx, toCheck): the write path.
                 return (
                     handled,
@@ -890,6 +890,11 @@ impl ExecStmt {
         let err = if let Some(simple) = e.as_simple_mut() {
             let start = Instant::now();
             let r = simple.next_with_sctx(sctx, ctx, &mut chk).await;
+            self.phase_next_durations[0] += start.elapsed();
+            r
+        } else if let Some(set_exec) = e.as_set_mut() {
+            let start = Instant::now();
+            let r = set_exec.next_with_sctx(sctx, &mut chk);
             self.phase_next_durations[0] += start.elapsed();
             r
         } else {

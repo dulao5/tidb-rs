@@ -140,9 +140,9 @@ fn prepare_builds_the_plan_after_the_cacheability_warning() {
         .unwrap()
         .stmts
         .remove(0);
-    // The plan builder runs (with the statement's planning context) and stops at the user
-    // variable `@a` (its builtin function family is not ported).
-    let e = generate_plan_cache_stmt_with_ast(
+    // The plan builder runs (with the statement's planning context) and builds the plan
+    // with user variable `@a` ported, while marking the prepared statement un-cacheable.
+    let (ps, _, param_count) = generate_plan_cache_stmt_with_ast(
         &mut test_parts().plan_ctx(&mut v),
         true,
         sql,
@@ -151,9 +151,9 @@ fn prepare_builds_the_plan_after_the_cacheability_warning() {
         &Is(1),
         None,
     )
-    .err()
     .unwrap();
-    assert_eq!(blocked_by(&e), Some("D08.9"));
+    assert!(!ps.stmt_cacheable);
+    assert_eq!(param_count, 1);
     assert_eq!(
         warnings(&v),
         ["skip prepared plan-cache: query has user-defined variables is un-cacheable"]
@@ -165,7 +165,7 @@ fn prepare_builds_the_plan_after_the_cacheability_warning() {
         .unwrap()
         .stmts
         .remove(0);
-    let e = generate_plan_cache_stmt_with_ast(
+    let (ps, _, param_count) = generate_plan_cache_stmt_with_ast(
         &mut test_parts().plan_ctx(&mut v),
         true,
         sql,
@@ -174,9 +174,9 @@ fn prepare_builds_the_plan_after_the_cacheability_warning() {
         &Is(1),
         None,
     )
-    .err()
     .unwrap();
-    assert_eq!(blocked_by(&e), Some("D08.9"));
+    assert!(!ps.stmt_cacheable);
+    assert_eq!(param_count, 1);
     assert!(warnings(&v).is_empty());
 
     // PlanBuilder.Build is called again: a statement it builds gives PREPARE the plan's

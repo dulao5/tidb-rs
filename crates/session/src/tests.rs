@@ -3524,7 +3524,7 @@ fn session_eval_context_privileges_and_optional_props() {
     use tidb_sessionctx::expropt::{
         AdvisoryLockPropReader, CurrentUserPropReader, DDLOwnerPropReader, InfoSchemaPropReader,
         PrivilegeChecker, PrivilegeCheckerPropReader, SQLExecutorPropReader,
-        SequenceOperatorPropReader,
+        SequenceOperatorPropReader, SessionVarsPropReader,
     };
     let store = MockStore::new(10);
     let s = sbtest_session(&store);
@@ -3562,10 +3562,20 @@ fn session_eval_context_privileges_and_optional_props() {
         .err()
         .unwrap();
     assert_eq!(blocked(&e), Some("D05.3"));
-    let e = tidb_sessionctx::expropt::get_prop_provider::<()>(dyn_ctx, OptPropSessionVars)
-        .err()
-        .unwrap();
-    assert_eq!(blocked(&e), Some("D05.3"));
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+    let sv = SessionVarsPropReader.get_session_vars(dyn_ctx).unwrap();
+    sv.set_string_user_var("Foo", b"bar", "");
+    assert_eq!(
+        s.core
+            .sctx
+            .vars
+            .state
+            .user_vars
+            .get_user_var_val("foo")
+            .unwrap()
+            .get_string(),
+        b"bar"
+    );
     assert_eq!(
         InfoSchemaPropReader
             .get_session_info_schema(dyn_ctx)
@@ -8190,4 +8200,134 @@ fn show_create_view_sequence_database_runtime_flen_and_privileges() {
         .expect("visible test db must allow SHOW CREATE DATABASE");
     let e4 = run_as("u_seq", "SHOW CREATE DATABASE secret_db").unwrap_err();
     assert_eq!(e4.code(), 1044, "{e4}");
+}
+
+/// User-variable `SET` with subqueries, multi-row `@acc := @acc + id`, compile-retry
+/// `UserVars.types` rollback, and column metadata checks.
+#[test]
+fn set_subquery_and_multi_row_user_vars() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    put_row(&store, 110, 2, 2, "two");
+    put_row(&store, 110, 3, 2, "three");
+
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+
+    let read_i64_col = |s: &mut Session, sql: &str, expect_col_name: &str| -> Vec<i64> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql} failed: {e}"))
+            .expect("result set");
+        let fields = rs.fields(s).unwrap();
+        assert_eq!(fields.len(), 1, "{sql}");
+        assert_eq!(fields[0].column_as_name.o, expect_col_name, "{sql}");
+        assert_eq!(
+            fields[0].column_type.get_type(),
+            tidb_base::mysql::TypeLonglong,
+            "{sql}"
+        );
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                out.push(chk.get_row(i).get_int64(0));
+            }
+        }
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+
+    // 1. Autocommit `SET @v = (EXISTS (SELECT 1 FROM sbtest1))` evaluates a KV subquery via
+    //    `stmt_has_subquery` + lazy `GetStmtReadTS` retry loop.
+    assert!(
+        rt.block_on(s.execute_stmt(
+            parse("SET @v = (EXISTS (SELECT 1 FROM sbtest1))"),
+            "SET @v = (EXISTS (SELECT 1 FROM sbtest1))"
+        ))
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(read_i64_col(&mut s, "SELECT @v", "@v"), vec![1]);
+
+    // 2. Inside explicit RR transaction, `SET @v2 = (EXISTS (SELECT 1 FROM sbtest1 WHERE id = 2))`
+    //    reuses the transaction's exact `start_ts` without advancing the snapshot.
+    rt.block_on(s.execute_stmt(parse("BEGIN"), "BEGIN"))
+        .unwrap();
+    let txn_start_ts = s.vars().state.txn_ctx.start_ts;
+    assert!(txn_start_ts > 0);
+    rt.block_on(s.execute_stmt(
+        parse("SET @v2 = (EXISTS (SELECT 1 FROM sbtest1 WHERE id = 2))"),
+        "SET @v2 = (EXISTS (SELECT 1 FROM sbtest1 WHERE id = 2))",
+    ))
+    .unwrap();
+    assert_eq!(s.vars().state.txn_ctx.start_ts, txn_start_ts);
+    assert_eq!(read_i64_col(&mut s, "SELECT @v2", "@v2"), vec![1]);
+    rt.block_on(s.execute_stmt(parse("COMMIT"), "COMMIT"))
+        .unwrap();
+
+    // 3. Multi-row `SELECT @acc := @acc + id FROM sbtest1 ORDER BY id` accumulates 1, 3, 6.
+    rt.block_on(s.execute_stmt(parse("SET @acc = 0"), "SET @acc = 0"))
+        .unwrap();
+    assert_eq!(
+        read_i64_col(
+            &mut s,
+            "SELECT @acc := @acc + id FROM sbtest1 ORDER BY id",
+            "@acc := @acc + id",
+        ),
+        vec![1, 3, 6]
+    );
+    assert_eq!(read_i64_col(&mut s, "SELECT @acc", "@acc"), vec![6]);
+
+    // 4. Compile retry (`is_subquery_needs_read_ts`) restores `UserVars` before pass 2 so
+    //    `SELECT @a, (@b := 456), EXISTS(SELECT 1 FROM sbtest1)` reads `@a` as string `'hello'`,
+    //    writes `@b = 456` once, and returns matching column metadata on all three columns.
+    rt.block_on(s.execute_stmt(parse("SET @a = 'hello'"), "SET @a = 'hello'"))
+        .unwrap();
+    let sql_retry = "SELECT @a, (@b := 456), EXISTS(SELECT 1 FROM sbtest1)";
+    let mut rs = rt
+        .block_on(s.execute_stmt(parse(sql_retry), sql_retry))
+        .unwrap()
+        .expect("result set");
+    let fields = rs.fields(&s).unwrap();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0].column_as_name.o, "@a");
+    assert_eq!(
+        fields[0].column_type.get_type(),
+        tidb_base::mysql::TypeVarString
+    );
+    assert_eq!(
+        fields[1].column_type.get_type(),
+        tidb_base::mysql::TypeLonglong
+    );
+    let mut chk = rs.new_chunk().unwrap();
+    rt.block_on(rs.next(&mut s, &mut chk)).unwrap();
+    assert_eq!(chk.num_rows(), 1);
+    assert_eq!(chk.get_row(0).get_string(0), b"hello");
+    assert_eq!(chk.get_row(0).get_int64(1), 456);
+    assert_eq!(chk.get_row(0).get_int64(2), 1);
+    rt.block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(read_i64_col(&mut s, "SELECT @b", "@b"), vec![456]);
+
+    // 5. `SET @a = ?` outside a prepared statement fails with Go's exact 1149 (not Blocked).
+    let err = rt
+        .block_on(s.execute_stmt(parse("SET @a = ?"), "SET @a = ?"))
+        .err()
+        .expect("SET @a = ? outside prepared statement must error");
+    assert_eq!(err.code(), 1149, "{err}");
+    assert!(
+        tidb_base::blocked::blocked_by(&err).is_none(),
+        "SET @a = ? must return a Go error, not Blocked: {err}"
+    );
 }

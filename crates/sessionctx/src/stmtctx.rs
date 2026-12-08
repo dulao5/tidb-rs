@@ -403,7 +403,7 @@ pub struct StatementContext {
     ///
     /// Atomic: `LAST_INSERT_ID(expr)` writes it while the statement runs
     /// (`SessionVars.SetLastInsertID`); read with [`StatementContext::last_insert_id`].
-    last_insert_id: AtomicU64,
+    last_insert_id: Arc<AtomicU64>,
     /// InsertID is the given insert ID of an auto_increment column.
     pub insert_id: u64,
     /// ReservedRowIDAlloc is used to alloc auto ID from the reserved IDs.
@@ -656,7 +656,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         extra_warn_handler: Arc::new(new_static_warn_handler(0)),
         prev_affected_rows: 0,
         prev_last_insert_id: 0,
-        last_insert_id: AtomicU64::new(0),
+        last_insert_id: Arc::new(AtomicU64::new(0)),
         insert_id: 0,
         reserved_row_id_alloc: ReservedRowIDAlloc::default(),
         priority: PriorityEnum::default(),
@@ -1392,6 +1392,12 @@ impl StatementContext {
     // glue: accessor of the LastInsertID field (atomic, see the field)
     pub fn set_last_insert_id(&self, id: u64) {
         self.last_insert_id.store(id, Ordering::SeqCst);
+    }
+
+    /// Shared handle to `LastInsertID` for `SessionView` (`N2`).
+    // glue: shared atomic handle for SessionView ExprSessionVars (N2)
+    pub fn last_insert_id_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.last_insert_id)
     }
 
     /// StmtType (Go reads the field; a copy, the field is behind a lock).

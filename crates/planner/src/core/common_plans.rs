@@ -284,6 +284,58 @@ impl PhysicalPlan for Simple {
     }
 }
 
+/// Set represents a plan for set stmt (`pkg/planner/core/common_plans.go:255`).
+// go: plannercore.Set L1
+#[derive(Clone)]
+pub struct Set {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub var_assigns: Vec<tidb_expression::VarAssignment>,
+}
+
+impl Set {
+    /// Constructs an empty [`Set`] plan.
+    // glue: constructor of plannercore.Set
+    pub fn new(ctx: &PlanCtx<'_>, var_assigns: Vec<tidb_expression::VarAssignment>) -> Set {
+        Set {
+            base: new_base_physical_plan(ctx, "Set", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            var_assigns,
+        }
+    }
+}
+
+impl PhysicalPlan for Set {
+    crate::physical_plan_boilerplate!(Set);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// ShowNextRowID is for showing the next global row ID (`pkg/planner/core/common_plans.go:81`).
 #[derive(Clone)]
 pub struct ShowNextRowID {
@@ -1234,6 +1286,7 @@ impl Explain {
             p.kind(),
             PhysicalKind::Explain
                 | PhysicalKind::Simple
+                | PhysicalKind::Set
                 | PhysicalKind::ShowNextRowID
                 | PhysicalKind::CTEDefinition
         );

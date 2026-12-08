@@ -448,6 +448,14 @@ impl ExecutorBuilder {
                     return self.build_simple(sctx, v);
                 }
             }
+            PhysicalKind::Set => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::Set>()
+                {
+                    return self.build_set(sctx, v);
+                }
+            }
             PhysicalKind::Explain => {
                 if let Some(v) = v.as_any().downcast_ref::<Explain>() {
                     return self.build_explain(sctx, v).await;
@@ -539,6 +547,7 @@ impl ExecutorBuilder {
             | PhysicalKind::Projection
             | PhysicalKind::TableDual
             | PhysicalKind::Simple
+            | PhysicalKind::Set
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
@@ -843,6 +852,26 @@ impl ExecutorBuilder {
                 },
             ),
         ))
+    }
+
+    // go: executorBuilder.buildSet L1
+    fn build_set(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::common_plans::Set,
+    ) -> Option<Box<dyn Executor>> {
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::set::SetExecutor::new(
+            base,
+            v.var_assigns.clone(),
+        )))
     }
 
     // go: executorBuilder.buildSimple L2 (constructs SimpleExec for KILL, BEGIN, COMMIT, ROLLBACK, USE; ACL/BRIE/Flush remain on their paths)

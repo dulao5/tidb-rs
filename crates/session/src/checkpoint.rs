@@ -62,6 +62,15 @@ pub struct StmtCheckpoint {
     idle: bool,
 }
 
+impl StmtCheckpoint {
+    /// Restores only `UserVars` (values and types) from the checkpoint when a statement hits
+    /// a `Blocked` boundary after executor `open` (so partial `@var := ...` writes never leak).
+    // glue: user-variable rollback on post-open Blocked error
+    pub fn restore_user_vars(&self, vars: &tidb_sessionctx::variable::session::SessionVars) {
+        vars.state.user_vars.copy_from(&self.state.user_vars);
+    }
+}
+
 impl Session {
     /// The state to restore if the statement falls back (VS1 plan §4.6).
     // glue: VS1-02

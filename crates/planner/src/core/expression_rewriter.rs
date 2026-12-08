@@ -968,7 +968,10 @@ fn set_charset_and_collation(e: &mut ExprRef, chs: &str, coll: &str) {
 
 /// initConstantRepertoire.
 // go: initConstantRepertoire L1
-fn init_constant_repertoire(ctx: &dyn tidb_expression::context::EvalContext, c: &mut Constant) {
+pub(crate) fn init_constant_repertoire(
+    ctx: &dyn tidb_expression::context::EvalContext,
+    c: &mut Constant,
+) {
     c.collation_info.set_repertoire(ASCII);
     if c.ret_type.eval_type() == ETString {
         let _ = ctx;
@@ -1632,11 +1635,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     )?;
                     self.rewrite_system_variable(v)?;
                 } else {
-                    // glue: stub of expressionRewriter.rewriteUserVariable, blocked-by:D08.9 (getvar / setvar functions)
-                    return Err(blocked(
-                        "D08.9",
-                        "a user variable in an expression (the getvar / setvar functions)",
-                    ));
+                    self.rewrite_user_variable(v)?;
                 }
             }
             AstExpr::FuncCall(v) => {
@@ -1822,6 +1821,60 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             arg_tp.get_charset(),
             arg_tp.get_collate(),
         );
+        Ok(())
+    }
+
+    // go: expressionRewriter.rewriteUserVariable L1
+    fn rewrite_user_variable(&mut self, v: &ast::VariableExpr) -> Result<(), Error> {
+        let stk_len = self.ctx_stack.len();
+        let name = tidb_base::gostd::to_lower(&v.name);
+        let eval_ctx = self.eval_ctx();
+        if v.value.is_some() {
+            let opt_key = tidb_sessionctx::exprctx::OptPropSessionVars;
+            if !eval_ctx.get_optional_prop_set().contains(opt_key) {
+                return Err(tidb_base::errors::new(format!(
+                    "rewriting user variable requires '{}' in evalCtx",
+                    opt_key.string()
+                )));
+            }
+            let session_vars =
+                tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(&*eval_ctx)?;
+            let rhs = Arc::clone(&self.ctx_stack[stk_len - 1]);
+            let tp = rhs.get_type(&*eval_ctx).into_owned();
+            drop(eval_ctx);
+            let name_const = Expr::Constant(datum_to_constant(
+                new_string_datum(name.as_bytes().to_vec()),
+                mysql::TypeString,
+                0,
+            ))
+            .into_ref();
+            let f = self.new_function(fnames::SetVar, tp.clone(), vec![name_const, rhs])?;
+            self.ctx_stack[stk_len - 1] = f;
+            self.ctx_name_stk[stk_len - 1] = EmptyName.clone();
+            // Store the field type of the variable into SessionVars.UserVarTypes.
+            // Normally we can infer the type from SessionVars.User, but we need SessionVars.UserVarTypes when
+            // GetVar has not been executed to fill the SessionVars.Users.
+            session_vars.user_vars().set_user_var_type(&name, tp);
+            return Ok(());
+        }
+        let tp = eval_ctx
+            .get_user_vars_reader()
+            .get_user_var_type(&name)
+            .unwrap_or_else(|| {
+                let mut ft = FieldType::new(mysql::TypeVarString);
+                ft.set_flen(mysql::MaxFieldVarCharLength);
+                ft
+            });
+        drop(eval_ctx);
+        let name_const = Expr::Constant(datum_to_constant(
+            new_string_datum(name.as_bytes().to_vec()),
+            mysql::TypeString,
+            0,
+        ))
+        .into_ref();
+        let f = self.new_function(fnames::GetVar, tp, vec![name_const])?;
+        set_coercibility(&f, tidb_expression::CoercibilityImplicit);
+        self.ctx_stack_append(f, EmptyName.clone());
         Ok(())
     }
 

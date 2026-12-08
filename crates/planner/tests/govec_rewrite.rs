@@ -45,17 +45,17 @@ use tidb_types::datum::{self as dm, Datum};
 /// The records answered by each boundary stub (D09.2 spec §4).
 ///
 /// - D02.2: AST nodes the Rust parser does not model;
-/// - D08.9: user variables;
 /// - D09.4: GROUPING(); D09.6: subqueries; D09.15: DEFAULT() and VALUES().
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
 ///   (string functions; time functions; IF / IFNULL / NULLIF, ...): the rewriter
 ///   builds the call, the registry stops it. LIKE, SUBSTRING/SUBSTR/MID, IN, CASE, ROW,
-///   EXTRACT and DATE_ADD / DATE_SUB compare against Go since their function classes are ported
-///   (a CASE record that also calls a string function is now stopped at that function, D08.6).
+///   EXTRACT, DATE_ADD / DATE_SUB, and user variables (`@a`, `@a := ...`) compare against Go
+///   since their function classes are ported (a CASE record that also calls a string function
+///   is now stopped at that function, D08.6).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.6", 136),
     ("D08.7", 14),
-    ("D08.9", 130),
+    ("D08.9", 126),
     ("D09.15", 4),
     ("D09.4", 2),
     ("D09.6", 4),
@@ -386,6 +386,7 @@ fn run(rec: &Value) -> Outcome {
         errctx::LevelError
     };
     let wh = Arc::new(new_static_warn_handler(0));
+    let uv = tidb_sessionctx::variable::uservars::new_user_vars();
     let ev = es::new_eval_context(vec![
         es::with_type_flags(Flags(o["flags"].as_u64().unwrap() as u16)),
         es::with_err_level_map(lm),
@@ -394,6 +395,12 @@ fn run(rec: &Value) -> Outcome {
         es::with_location(Some(utc())),
         es::with_param_list(&params),
         es::with_current_db("test".to_owned()),
+        es::with_user_vars_reader(Arc::clone(&uv) as _),
+        es::with_optional_property(vec![Arc::new(
+            tidb_sessionctx::expropt::new_session_vars_provider(Arc::new(
+                tidb_sessionctx::expropt::StaticExprSessionVars::new(uv, "utf8mb4", "utf8mb4_bin"),
+            )),
+        )]),
     ]);
     let tracker = Arc::new(new_plan_cache_tracker(Some(Arc::clone(&wh) as _)));
     if o["cache"].as_bool().unwrap() {

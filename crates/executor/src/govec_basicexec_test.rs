@@ -455,6 +455,178 @@ async fn max_one_row(cfg: &Value) -> Result<Value, Error> {
     Ok(Value::Array(cycles))
 }
 
+fn datum_out_val(d: &tidb_types::datum::Datum) -> Value {
+    use tidb_types::datum as dm;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let gs = |b: &[u8]| match std::str::from_utf8(b) {
+        Ok(s) => json!(s),
+        Err(_) => json!({ "hex": hex(b) }),
+    };
+    match d.kind() {
+        dm::KindNull => json!([d.kind()]),
+        dm::KindInt64 => json!([d.kind(), d.get_int64()]),
+        dm::KindUint64 => json!([d.kind(), d.get_uint64()]),
+        dm::KindFloat64 => json!([d.kind(), d.get_float64().to_bits()]),
+        dm::KindString => json!([d.kind(), gs(d.get_string()), d.collation()]),
+        dm::KindMysqlDecimal => json!([d.kind(), d.get_mysql_decimal().string()]),
+        dm::KindBytes => json!([d.kind(), hex(d.get_bytes())]),
+        dm::KindMysqlTime => json!([d.kind(), d.get_mysql_time().raw().0]),
+        dm::KindMysqlDuration => {
+            let x = d.get_mysql_duration();
+            json!([d.kind(), x.duration, x.fsp])
+        }
+        dm::KindBinaryLiteral | dm::KindMysqlBit => json!([d.kind(), hex(d.get_bytes())]),
+        k => panic!("datum_out_val: unsupported kind {k}"),
+    }
+}
+
+fn ft_out_val(ft: &tidb_parser::types::FieldType) -> Value {
+    let elems = match ft.get_elems() {
+        Some(es) => Value::Array(
+            es.iter()
+                .map(|e| json!(String::from_utf8_lossy(e).into_owned()))
+                .collect(),
+        ),
+        None => Value::Null,
+    };
+    json!([
+        ft.get_type(),
+        ft.get_flag(),
+        ft.get_flen(),
+        ft.get_decimal(),
+        ft.get_charset(),
+        ft.get_collate(),
+        elems
+    ])
+}
+
+async fn set_user_var(cfg: &Value) -> Result<Value, Error> {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+    use tidb_sessionctx::expropt::{StaticExprSessionVars, new_session_vars_provider};
+    use tidb_sessionctx::exprstatic as es;
+
+    let mut sctx = ctx_with_max(1024);
+    let _ = sctx
+        .vars
+        .set_system_var("character_set_connection", "utf8mb4");
+    let _ = sctx
+        .vars
+        .set_system_var("collation_connection", "utf8mb4_bin");
+    let _ = sctx.vars.set_system_var(
+        "sql_mode",
+        "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    );
+    sctx.vars.sql_mode = 0;
+
+    let uv = Arc::clone(&sctx.vars.state.user_vars);
+    let prov = Arc::new(new_session_vars_provider(Arc::new(
+        StaticExprSessionVars::new(Arc::clone(&uv), "utf8mb4", "utf8mb4_bin"),
+    )));
+    let ev = es::new_eval_context(vec![
+        es::with_sql_mode(tidb_base::mysql::SQLMode(0)),
+        es::with_user_vars_reader(Arc::clone(&uv) as _),
+        es::with_optional_property(vec![prov]),
+    ]);
+    sctx.expr_ctx = es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+    ]);
+
+    let mut errs = Vec::new();
+    for sql_v in cfg["sqls"].as_array().unwrap() {
+        let sql = sql_v.as_str().unwrap();
+        let parsed = match tidb_parser::parse(sql, &tidb_parser::ParseOptions::default()) {
+            Ok(mut r) if !r.stmts.is_empty() => r.stmts.remove(0),
+            Ok(_) => {
+                errs.push(json!("empty statement"));
+                continue;
+            }
+            Err(e) => {
+                errs.push(json!(e.to_string()));
+                continue;
+            }
+        };
+        let tidb_parser::ast::Stmt::Set(ref set_stmt) = parsed else {
+            errs.push(json!("expected Set stmt"));
+            continue;
+        };
+        let plan_res = {
+            let expr_ctx = sctx.get_expr_ctx();
+            let mut pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
+            let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
+            pb.build_set(&mut pctx, set_stmt)
+        };
+        let set_plan = match plan_res {
+            Ok(p) => Arc::new(p) as Plan,
+            Err(e) => {
+                errs.push(json!(e.to_string()));
+                continue;
+            }
+        };
+        let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
+        let mut e = match b.build(&mut sctx, Some(&set_plan)).await {
+            Some(e) => e,
+            None => {
+                errs.push(json!(
+                    b.err.expect("no executor without an error").to_string()
+                ));
+                continue;
+            }
+        };
+        let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+        if let Err(err) = e.open(&ctx).await {
+            errs.push(json!(err.to_string()));
+            continue;
+        }
+        let mut chk = exec::new_first_chunk(e.as_ref());
+        let step1 = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+        if let Err(err) = step1 {
+            let _ = e.close().await;
+            errs.push(json!(err.to_string()));
+            continue;
+        }
+        // Second Next must be a no-op (SetExecutor.done == true).
+        let step2 = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+        if let Err(err) = step2 {
+            let _ = e.close().await;
+            errs.push(json!(err.to_string()));
+            continue;
+        }
+        if let Err(err) = e.close().await {
+            errs.push(json!(err.to_string()));
+            continue;
+        }
+        errs.push(json!(""));
+    }
+
+    let mut probe: Vec<String> = cfg["probe"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    probe.sort();
+    let mut vals = Vec::with_capacity(probe.len());
+    for k in probe {
+        let lk = tidb_base::gostd::to_lower(&k);
+        match sctx.vars.state.user_vars.get_user_var_val(&lk) {
+            None => vals.push(json!([k, Value::Null, Value::Null])),
+            Some(d) => {
+                let ft = sctx
+                    .vars
+                    .state
+                    .user_vars
+                    .get_user_var_type(&lk)
+                    .map(|f| ft_out_val(&f))
+                    .unwrap_or(Value::Null);
+                vals.push(json!([k, datum_out_val(&d), ft]));
+            }
+        }
+    }
+    Ok(json!({ "errs": errs, "vars": vals }))
+}
+
 #[tokio::test]
 async fn govec_basicexec() {
     let path = format!(
@@ -478,6 +650,7 @@ async fn govec_basicexec() {
             "adjust_required_rows" => Ok(adjust_required_rows(a)),
             "table_dual" => table_dual(a).await,
             "max_one_row" => max_one_row(&a[0]).await,
+            "set_user_var" => set_user_var(&a[0]).await,
             op => panic!("unknown op {op}"),
         };
         match (&rec["err"], got) {
