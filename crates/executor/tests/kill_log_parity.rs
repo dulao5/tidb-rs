@@ -237,6 +237,7 @@ impl SessionContext for KillLogSession {
     fn get_plan_ctx(&self) -> SessionPlanCtx {
         SessionPlanCtx {
             expr_ctx: Arc::clone(&self.expr_ctx),
+            refresh_expr_ctx: None,
             client: None,
             has_dirty_content: None,
             advise_txn_warmup: None,

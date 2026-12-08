@@ -366,6 +366,7 @@ fn new_plan_cache_key_blocks_prepared_stmt_when_binding_enabled() {
     let mut vars = make_vars("test");
     let parts = SessionPlanCtx {
         expr_ctx: make_expr_ctx(&vars),
+        refresh_expr_ctx: None,
         client: Some(Arc::new(MockClient)),
         advise_txn_warmup: None,
         has_dirty_content: Some(Arc::new(|_| false)),

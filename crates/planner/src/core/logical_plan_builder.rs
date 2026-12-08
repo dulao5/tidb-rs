@@ -919,7 +919,7 @@ impl<'ast> PlanBuilder<'ast> {
         join_plan.full_names = full_names;
 
         // Set preferred join algorithm if some join hints is specified by user.
-        join_plan.set_preferred_join_type_and_order(ctx, self.table_hints_mut());
+        join_plan.set_preferred_join_type_and_order(ctx, self.table_hints());
 
         // "NATURAL JOIN" doesn't have "ON" or "USING" conditions.
         //
@@ -979,15 +979,8 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// TableHints returns the *PlanHints of PlanBuilder for the current SELECT block.
     // go: PlanBuilder.TableHints L1
-    fn table_hints(&self) -> Option<&PlanHints> {
+    fn table_hints(&self) -> Option<&Arc<PlanHints>> {
         self.table_hint_info.last()
-    }
-
-    /// Mutable borrow of the current SELECT block's `PlanHints` (so `IfPrefer*` / index
-    /// lookups can mark entries `matched = true` before `pop_table_hints`).
-    // glue: mutable counterpart of PlanBuilder.TableHints
-    fn table_hints_mut(&mut self) -> Option<&mut PlanHints> {
-        self.table_hint_info.last_mut()
     }
 
     /// buildUsingClause eliminate the redundant columns and ordering columns based
@@ -6308,7 +6301,7 @@ impl<'ast> PlanBuilder<'ast> {
             true,
             sc,
         );
-        self.table_hint_info.push(plan_hints);
+        self.table_hint_info.push(Arc::new(plan_hints));
         self.sub_query_hint_flags |= sub_query_hint_flags;
     }
 
@@ -6790,7 +6783,7 @@ impl<'ast> PlanBuilder<'ast> {
 
         let mut possible_paths = get_possible_access_paths(
             ctx.vars,
-            self.table_hint_info.last_mut(),
+            self.table_hints().map(Arc::as_ref),
             &tn.index_hints,
             &table_info,
             &db_name,
@@ -6857,10 +6850,10 @@ impl<'ast> PlanBuilder<'ast> {
             .collect();
         // extract the IndexMergeHint
         let mut index_merge_hints: Vec<HintedIndex> = Vec::new();
-        if let Some(hints) = self.table_hints_mut() {
-            for hint in &mut hints.index_merge_hint_list {
+        if let Some(hints) = self.table_hints() {
+            for hint in &hints.index_merge_hint_list {
                 if hint.matches(&db_name, &tbl_name) {
-                    hint.matched = true;
+                    hint.matched.set(true);
                     let mut invalid_idx_names: Vec<String> = Vec::new();
                     if let Some(ih) = hint.index_hint.as_deref() {
                         for idx_name in &ih.index_names {
@@ -6996,7 +6989,7 @@ impl<'ast> PlanBuilder<'ast> {
         // setPreferredStoreType will mark user preferred path, which should be shared by all ds alternative. Here
         // we only mark it for the AllPossibleAccessPaths(since the element inside is shared by PossibleAccessPaths),
         // and the following ds alternative will clone/inherit this mark from DS copying.
-        set_preferred_store_type(&mut ds, ctx, self.table_hint_info.last_mut());
+        set_preferred_store_type(&mut ds, ctx, self.table_hints().map(Arc::as_ref));
         if tn.table_sample.is_some() {
             // ds.SampleInfo = tablesampler.NewTableSampleInfo(tn.TableSample, ...)
             // glue: blocked-by:D02.2 (TABLESAMPLE)
@@ -7251,11 +7244,7 @@ fn format_isolation_read_engines_map(
 
 /// setPreferredStoreType marks the storage the `READ_FROM_STORAGE` hint prefers.
 // go: setPreferredStoreType L1 [M-CTX]
-fn set_preferred_store_type(
-    ds: &mut DataSource,
-    ctx: &PlanCtx<'_>,
-    hint_info: Option<&mut PlanHints>,
-) {
+fn set_preferred_store_type(ds: &mut DataSource, ctx: &PlanCtx<'_>, hint_info: Option<&PlanHints>) {
     let Some(hint_info) = hint_info else {
         return;
     };

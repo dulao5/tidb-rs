@@ -48,6 +48,7 @@ impl MockIS {
         let mut tables = HashMap::new();
         tables.insert(("test".into(), "t1".into()), make_table(1, "t1"));
         tables.insert(("test".into(), "t2".into()), make_table(2, "t2"));
+        tables.insert(("test".into(), "t3".into()), make_table(3, "t3"));
         Self { tables }
     }
 }
@@ -176,7 +177,16 @@ fn plan_sql_with(
     configure(&mut vars);
     let is = MockIS::new();
     let mut node = new_node_w(&mut stmt);
-    let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+    let make_ectx = |v: &SessionVars| -> tidb_sessionctx::exprctx::ExprContextRef {
+        let ev = es::new_eval_context(vec![
+            es::with_div_precision_increment(v.get_div_precision_increment()),
+            es::with_sql_mode(SQLMode(v.sql_mode)),
+        ]);
+        es::new_expr_context(vec![es::with_eval_ctx(ev)])
+    };
+    let expr_ctx = make_ectx(&vars);
+    let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+    ctx.refresh_expr_ctx = Some(Arc::new(make_ectx));
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(govec_plan::MockClient));
     let (plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None)?;
@@ -405,4 +415,58 @@ fn qb_name_storage_hypo_index_and_index_merge_hints() {
         "EXPLAIN accept should skip inner SELECT: {:?}",
         vars_ex.stmt_ctx().get_warnings()
     );
+}
+
+#[test]
+fn leading_hint_across_three_tables_and_resource_group_and_set_var_folding() {
+    // Regression: a single LEADING hint across a 3-way join where the hinted tables are not
+    // directly joined must share one Arc<PlanHints> pointer across every LogicalJoin in the
+    // query block so CheckAndGenerateLeadingHint does not warn "multiple leading hints" (1815).
+    for sql in [
+        "SELECT /*+ LEADING(t3, t2) */ t1.id FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t3.a = t1.b",
+        "SELECT /*+ LEADING(t1, t3) */ t1.id FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t3.a = t1.b",
+        "SELECT /*+ LEADING(t2, t1) */ t1.id FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t3.a = t1.b",
+        "SELECT /*+ LEADING(t3) */ t1.id FROM t1 JOIN t2 ON t1.a = t2.a JOIN t3 ON t3.a = t1.b",
+    ] {
+        let (_, warns, _) = plan_sql(sql).unwrap();
+        assert!(warns.is_empty(), "sql={sql} unexpected warns={warns:?}");
+    }
+
+    // Regression: RESOURCE_GROUP hint must fail closed at D15.2 rather than emitting warning 8250.
+    let err = plan_sql("SELECT /*+ RESOURCE_GROUP(rg1) */ a FROM t1")
+        .err()
+        .expect("expected D15.2 boundary");
+    assert_eq!(blocked_by(&err), Some("D15.2"));
+
+    // Regression: SET_VAR(div_precision_increment=8) refreshes expr_ctx before constant folding
+    // so `1/3` folds with scale 8 (`0.33333333`) rather than stale default 4 (`0.3333`).
+    let (plan, warns, _) =
+        plan_sql("SELECT /*+ SET_VAR(div_precision_increment=8) */ 1/3").unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("might not be affected by SET_VAR")),
+        "expected 3637 warning, got {warns:?}"
+    );
+    let OptimizedPlan::Physical(phys) = plan else {
+        panic!("expected Physical plan");
+    };
+    let proj = phys
+        .as_any()
+        .downcast_ref::<tidb_planner::core::physical_plans::PhysicalProjection>()
+        .expect("expected PhysicalProjection");
+    assert_eq!(proj.exprs.len(), 1);
+    let expr = &proj.exprs[0];
+    if let tidb_expression::Expr::Constant(c) = expr.as_ref() {
+        assert_eq!(
+            c.ret_type.get_decimal(),
+            8,
+            "expected decimal scale 8 after SET_VAR(div_precision_increment=8), got {:?}",
+            c.ret_type
+        );
+        let val = c.value.get_mysql_decimal();
+        assert_eq!(val.to_string(), b"0.333333333");
+    } else {
+        panic!("expected folded Constant, got {:?}", expr);
+    }
 }

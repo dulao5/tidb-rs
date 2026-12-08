@@ -722,7 +722,7 @@ impl LogicalJoin {
     pub fn set_preferred_join_type_and_order(
         &mut self,
         ctx: &PlanCtx<'_>,
-        hint_info: Option<&mut PlanHints>,
+        hint_info: Option<&Arc<PlanHints>>,
     ) {
         let Some(hint_info) = hint_info else {
             return;
@@ -874,16 +874,14 @@ impl LogicalJoin {
         }
         // set the join order
         if !hint_info.leading_join_order.is_empty() {
-            let mut leading = std::mem::take(&mut hint_info.leading_join_order);
             self.prefer_join_order = PlanHints::match_table_name(
                 &[lhs_alias.as_ref(), rhs_alias.as_ref()],
-                &mut leading,
+                &hint_info.leading_join_order,
             );
-            hint_info.leading_join_order = leading;
         }
         // set hintInfo for further usage if this hint info can be used.
         if self.prefer_join_type != 0 || self.prefer_join_order {
-            self.hint_info = Some(Arc::new(hint_info.clone()));
+            self.hint_info = Some(Arc::clone(hint_info));
         }
     }
 

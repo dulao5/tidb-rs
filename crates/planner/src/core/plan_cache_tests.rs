@@ -787,6 +787,7 @@ fn test_parts() -> crate::planctx::SessionPlanCtx {
                 tidb_base::contextutil::new_plan_cache_tracker(None),
             )),
         ]),
+        refresh_expr_ctx: None,
         client: None,
         has_dirty_content: Some(Arc::new(|_| false)),
         advise_txn_warmup: None,

@@ -261,7 +261,9 @@ pub struct PlanBuilder<'ast> {
     /// created by `Init` when there is a hint processor.
     pub hint_state: Option<QBHintBuildState>,
     /// tableHintInfo: stack of active per-SELECT `PlanHints` (`pushTableHints` / `popTableHints`).
-    pub table_hint_info: Vec<PlanHints>,
+    /// Shared via `Arc` so every `LogicalJoin` in the same query block holds the same pointer
+    /// (matching Go's `*hint.TableHints` pointer identity in `CheckAndGenerateLeadingHint`).
+    pub table_hint_info: Vec<Arc<PlanHints>>,
     /// subQueryHintFlags: accumulated subquery hint flags (`HintFlagSemiJoinRewrite` / `HintFlagNoDecorrelate`).
     pub sub_query_hint_flags: u64,
     /// resolveCtx: the statement's semantic resolve context (`resolve.Context`), populated by
@@ -930,7 +932,7 @@ fn check_auto_force_index_look_up_push_down(
 #[allow(clippy::too_many_arguments)]
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
-    mut table_hints: Option<&mut PlanHints>,
+    table_hints: Option<&PlanHints>,
     index_hints: &[IndexHint],
     tbl_info: &TableInfo,
     db_name: &CIStr,
@@ -978,7 +980,7 @@ pub fn get_possible_access_paths(
     // When NO_INDEX_LOOKUP_PUSHDOWN hint is specified, set `force_no_index_look_up_push_down = true`
     // to avoid using index lookup pushdown even if other hints or sysvar try to enable it.
     let mut force_no_index_look_up_push_down = false;
-    if let Some(th) = table_hints.as_deref_mut()
+    if let Some(th) = table_hints
         && !th.no_index_look_up_push_down.is_empty()
     {
         let probe = HintedTable {
@@ -1096,12 +1098,12 @@ pub fn get_possible_access_paths(
     let mut index_look_up_push_down_hints: std::collections::HashSet<usize> =
         std::collections::HashSet::new();
     if let Some(th) = table_hints {
-        for hint in &mut th.index_hint_list {
+        for hint in &th.index_hint_list {
             if hint.matches(db_name, tbl_name)
                 && let Some(ih) = hint.index_hint.as_deref()
             {
                 all_index_hints.push(ih.clone());
-                hint.matched = true;
+                hint.matched.set(true);
                 if hint.should_push_down_index_look_up() {
                     index_look_up_push_down_hints.insert(all_index_hints.len() - 1);
                 }

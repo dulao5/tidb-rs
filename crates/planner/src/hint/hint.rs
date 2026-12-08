@@ -631,6 +631,49 @@ pub struct PlanHints {
     pub time_range_hint: HintTimeRange,
 }
 
+/// Interior-mutable match flag on [`HintedTable`] / [`HintedIndex`] so a single
+/// `Arc<PlanHints>` can be shared across `PlanBuilder` and every `LogicalJoin` in the same
+/// query block (matching Go's `*hint.TableHints` pointer identity for `CheckAndGenerateLeadingHint`).
+#[derive(Default)]
+pub struct MatchedFlag(std::sync::atomic::AtomicBool);
+
+impl MatchedFlag {
+    /// Creates a new `MatchedFlag`.
+    pub const fn new(v: bool) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(v))
+    }
+
+    /// Reads the current matched state.
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the matched state.
+    pub fn set(&self, v: bool) {
+        self.0.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Clone for MatchedFlag {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl std::fmt::Debug for MatchedFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.get(), f)
+    }
+}
+
+impl PartialEq for MatchedFlag {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for MatchedFlag {}
+
 /// HintedTable indicates which table this hint should take effect on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HintedTable {
@@ -643,7 +686,7 @@ pub struct HintedTable {
     /// the select block offset of this hint
     pub select_offset: isize,
     /// whether this hint is applied successfully
-    pub matched: bool,
+    pub matched: MatchedFlag,
 }
 
 impl HintedTable {
@@ -675,7 +718,7 @@ pub struct HintedIndex {
     /// has been successfully applied to a DataSource.
     /// If an HintedIndex is not Matched after building
     /// a Select statement, we will generate a warning for it.
-    pub matched: bool,
+    pub matched: MatchedFlag,
 }
 
 impl HintedIndex {
@@ -733,104 +776,104 @@ impl HintedIndex {
 impl PlanHints {
     /// IfPreferMergeJoin checks whether the join hint is merge join.
     // go: PlanHints.IfPreferMergeJoin L1
-    pub fn if_prefer_merge_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.sort_merge_join)
+    pub fn if_prefer_merge_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.sort_merge_join)
     }
 
     /// IfPreferBroadcastJoin checks whether the join hint is broadcast join.
     // go: PlanHints.IfPreferBroadcastJoin L1
-    pub fn if_prefer_broadcast_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.broadcast_join)
+    pub fn if_prefer_broadcast_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.broadcast_join)
     }
 
     /// IfPreferShuffleJoin checks whether the join hint is shuffle join.
     // go: PlanHints.IfPreferShuffleJoin L1
-    pub fn if_prefer_shuffle_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.shuffle_join)
+    pub fn if_prefer_shuffle_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.shuffle_join)
     }
 
     /// IfPreferHashJoin checks whether the join hint is hash join.
     // go: PlanHints.IfPreferHashJoin L1
-    pub fn if_prefer_hash_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.hash_join)
+    pub fn if_prefer_hash_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.hash_join)
     }
 
     /// IfPreferNoHashJoin checks whether the join hint is no hash join.
     // go: PlanHints.IfPreferNoHashJoin L1
-    pub fn if_prefer_no_hash_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.no_hash_join)
+    pub fn if_prefer_no_hash_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.no_hash_join)
     }
 
     /// IfPreferNoMergeJoin checks whether the join hint is no merge join.
     // go: PlanHints.IfPreferNoMergeJoin L1
-    pub fn if_prefer_no_merge_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.no_merge_join)
+    pub fn if_prefer_no_merge_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.no_merge_join)
     }
 
     /// IfPreferHJBuild checks whether the join hint is hash join build side.
     // go: PlanHints.IfPreferHJBuild L1
-    pub fn if_prefer_hj_build(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.hj_build)
+    pub fn if_prefer_hj_build(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.hj_build)
     }
 
     /// IfPreferHJProbe checks whether the join hint is hash join probe side.
     // go: PlanHints.IfPreferHJProbe L1
-    pub fn if_prefer_hj_probe(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.hj_probe)
+    pub fn if_prefer_hj_probe(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.hj_probe)
     }
 
     /// IfPreferINLJ checks whether the join hint is index nested loop join.
     // go: PlanHints.IfPreferINLJ L1
-    pub fn if_prefer_inlj(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.index_join.inlj_tables)
+    pub fn if_prefer_inlj(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.index_join.inlj_tables)
     }
 
     /// IfPreferINLHJ checks whether the join hint is index nested loop hash join.
     // go: PlanHints.IfPreferINLHJ L1
-    pub fn if_prefer_inlhj(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.index_join.inlhj_tables)
+    pub fn if_prefer_inlhj(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.index_join.inlhj_tables)
     }
 
     /// IfPreferINLMJ checks whether the join hint is index nested loop merge join.
     // go: PlanHints.IfPreferINLMJ L1
-    pub fn if_prefer_inlmj(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.index_join.inlmj_tables)
+    pub fn if_prefer_inlmj(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.index_join.inlmj_tables)
     }
 
     /// IfPreferNoIndexJoin checks whether the join hint is no index join.
     // go: PlanHints.IfPreferNoIndexJoin L1
-    pub fn if_prefer_no_index_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.no_index_join.inlj_tables)
+    pub fn if_prefer_no_index_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.no_index_join.inlj_tables)
     }
 
     /// IfPreferNoIndexHashJoin checks whether the join hint is no index hash join.
     // go: PlanHints.IfPreferNoIndexHashJoin L1
-    pub fn if_prefer_no_index_hash_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.no_index_join.inlhj_tables)
+    pub fn if_prefer_no_index_hash_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.no_index_join.inlhj_tables)
     }
 
     /// IfPreferNoIndexMergeJoin checks whether the join hint is no index merge join.
     // go: PlanHints.IfPreferNoIndexMergeJoin L1
-    pub fn if_prefer_no_index_merge_join(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.no_index_join.inlmj_tables)
+    pub fn if_prefer_no_index_merge_join(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.no_index_join.inlmj_tables)
     }
 
     /// IfNoIndexLookUpPushDown checks whether to disable push down index lookup for the table.
     // go: PlanHints.IfNoIndexLookUpPushDown L1
-    pub fn if_no_index_look_up_push_down(&mut self, table_names: &[Option<&HintedTable>]) -> bool {
-        Self::match_table_name(table_names, &mut self.no_index_look_up_push_down)
+    pub fn if_no_index_look_up_push_down(&self, table_names: &[Option<&HintedTable>]) -> bool {
+        Self::match_table_name(table_names, &self.no_index_look_up_push_down)
     }
 
     /// IfPreferTiFlash checks whether the hint hit the need of TiFlash.
     // go: PlanHints.IfPreferTiFlash L1
-    pub fn if_prefer_tiflash(&mut self, table_name: Option<&HintedTable>) -> Option<HintedTable> {
-        Self::match_tikv_or_tiflash(table_name, &mut self.tiflash_tables)
+    pub fn if_prefer_tiflash(&self, table_name: Option<&HintedTable>) -> Option<HintedTable> {
+        Self::match_tikv_or_tiflash(table_name, &self.tiflash_tables)
     }
 
     /// IfPreferTiKV checks whether the hint hit the need of TiKV.
     // go: PlanHints.IfPreferTiKV L1
-    pub fn if_prefer_tikv(&mut self, table_name: Option<&HintedTable>) -> Option<HintedTable> {
-        Self::match_tikv_or_tiflash(table_name, &mut self.tikv_tables)
+    pub fn if_prefer_tikv(&self, table_name: Option<&HintedTable>) -> Option<HintedTable> {
+        Self::match_tikv_or_tiflash(table_name, &self.tikv_tables)
     }
 
     /// Go returns `&tbl`, the loop variable: a copy of the entry taken before its `Matched`
@@ -838,13 +881,13 @@ impl PlanHints {
     // go: PlanHints.matchTiKVOrTiFlash L1
     fn match_tikv_or_tiflash(
         table_name: Option<&HintedTable>,
-        hint_tables: &mut [HintedTable],
+        hint_tables: &[HintedTable],
     ) -> Option<HintedTable> {
         let table_name = table_name?;
-        for tbl in hint_tables.iter_mut() {
+        for tbl in hint_tables {
             if tbl.matches(table_name) {
                 let copy = tbl.clone();
-                tbl.matched = true;
+                tbl.matched.set(true);
                 return Some(copy);
             }
         }
@@ -860,18 +903,15 @@ impl PlanHints {
     /// and without reorder, user might adjust themselves.
     /// This is similar to MySQL hints.
     // go: PlanHints.MatchTableName L1
-    pub fn match_table_name(
-        tables: &[Option<&HintedTable>],
-        hint_tables: &mut [HintedTable],
-    ) -> bool {
+    pub fn match_table_name(tables: &[Option<&HintedTable>], hint_tables: &[HintedTable]) -> bool {
         let mut hint_matched = false;
         for table in tables {
-            for cur_entry in hint_tables.iter_mut() {
+            for cur_entry in hint_tables {
                 let Some(table) = table else {
                     continue;
                 };
                 if cur_entry.matches(table) {
-                    cur_entry.matched = true;
+                    cur_entry.matched.set(true);
                     hint_matched = true;
                     break;
                 }
@@ -1170,7 +1210,7 @@ pub fn parse_plan_hints(
                         unported: None,
                     })),
                     push_down_look_up,
-                    matched: false,
+                    matched: MatchedFlag::new(false),
                 });
             }
             HintReadFromStorage => {
@@ -1222,7 +1262,7 @@ pub fn parse_plan_hints(
                         unported: None,
                     })),
                     push_down_look_up: false,
-                    matched: false,
+                    matched: MatchedFlag::new(false),
                 });
             }
             HintTimeRange => {
@@ -1377,7 +1417,7 @@ fn table_names2_hint_table_info(
             tbl_name: hint_table.table_name.clone(),
             partitions: hint_table.partition_list.clone(),
             select_offset,
-            matched: false,
+            matched: MatchedFlag::new(false),
         };
         if table_info.db_name.l.is_empty() {
             table_info.db_name = default_db_name.clone();
@@ -1503,7 +1543,7 @@ pub fn restore2_storage_hint(
 pub fn extract_unmatched_tables(hint_tables: &[HintedTable]) -> Vec<String> {
     hint_tables
         .iter()
-        .filter(|t| !t.matched)
+        .filter(|t| !t.matched.get())
         .map(|t| t.tbl_name.o.clone())
         .collect()
 }
@@ -1584,7 +1624,7 @@ fn collect_unmatched_index_hint_warning(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     for hint in index_hints {
-        if !hint.matched {
+        if !hint.matched.get() {
             let hint_type_string = if used_for_index_merge {
                 "use_index_merge"
             } else {
@@ -1741,25 +1781,29 @@ mod tests {
 
     #[test]
     fn match_table_name_marks_the_first_match() {
-        let mut ph = PlanHints {
+        let ph = PlanHints {
             hash_join: vec![t("test", "t1", 1), t("*", "t2", 1), t("test", "t2", 1)],
             ..Default::default()
         };
         assert!(ph.if_prefer_hash_join(&[None, Some(&t("x", "t2", 1))]));
-        assert!(!ph.hash_join[0].matched && ph.hash_join[1].matched && !ph.hash_join[2].matched);
+        assert!(
+            !ph.hash_join[0].matched.get()
+                && ph.hash_join[1].matched.get()
+                && !ph.hash_join[2].matched.get()
+        );
         assert!(!ph.if_prefer_hash_join(&[Some(&t("test", "t1", 2))]));
         assert!(!ph.if_prefer_merge_join(&[Some(&t("test", "t1", 1))]));
     }
 
     #[test]
     fn tikv_or_tiflash_returns_the_entry_before_matching() {
-        let mut ph = PlanHints {
+        let ph = PlanHints {
             tiflash_tables: vec![t("test", "t1", 1)],
             ..Default::default()
         };
         let got = ph.if_prefer_tiflash(Some(&t("test", "t1", 1))).unwrap();
-        assert!(!got.matched);
-        assert!(ph.tiflash_tables[0].matched);
+        assert!(!got.matched.get());
+        assert!(ph.tiflash_tables[0].matched.get());
         assert!(ph.if_prefer_tiflash(None).is_none());
         assert!(ph.if_prefer_tikv(Some(&t("test", "t1", 1))).is_none());
     }

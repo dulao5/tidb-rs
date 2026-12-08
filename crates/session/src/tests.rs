@@ -7810,3 +7810,29 @@ fn group_by_column_still_requires_select_privilege() {
         block_on(rs.close(&mut s)).unwrap();
     }
 }
+
+#[test]
+fn set_var_div_precision_increment_affects_constant_folding_and_restores() {
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "sbtest".to_owned();
+
+    // SET_VAR(div_precision_increment=8) refreshes SessionExprCtx before constant folding.
+    let sql = "SELECT /*+ SET_VAR(div_precision_increment=8) */ 1/3";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .expect("record set");
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(rows, vec![vec!["0.33333333".to_owned()]]);
+
+    // After the statement closes, div_precision_increment is restored to 4.
+    let sql2 = "SELECT 1/3";
+    let mut rs2 = block_on(s.execute_stmt(parse(sql2), sql2))
+        .unwrap_or_else(|e| panic!("{sql2}: {e}"))
+        .expect("record set");
+    let rows2 = drain_text(&mut s, &mut rs2);
+    block_on(rs2.close(&mut s)).unwrap();
+    assert_eq!(rows2, vec![vec!["0.3333".to_owned()]]);
+}
