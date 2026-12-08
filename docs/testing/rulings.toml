@@ -122,16 +122,18 @@ reopen = "上游修复该问题（差异消失），或决定照 Go"
 
 [[ruling]]
 id = "R7"
-name = "truncated-double-warning-value"
+name = "truncated-warning-value-from-pooled-buffer"
 class = "divergence"
 plane = "warnings"
 layer = "none"
-source = "docs/compatibility.md 有意偏离第 2 行；#97"
-evidence = "v8.5.8 向量化求值时 Truncated incorrect DOUBLE value 的文案在读取时才从可能已被复用的列缓冲格式化，SHOW WARNINGS 可能显示其他行的值（2000 条中 976 条）；tidb-rs 显示本行的值"
-rationale = "照搬会在 warning 中显示无关（可能是其他会话的）数据；tidb-rs 没有全局列池（M-POOL）"
+test = "crates/expression/tests/govec_cast.rs::govec_cast"
+source = "docs/compatibility.md 有意偏离第 2 行；#97（DOUBLE）；#800（upstream-pitfall，DATE_ADD / DATE_SUB 的 DECIMAL）、#714、specs/D08.7-time-funcs/spec.md §8 第 1 条；负责人 2026-12-08 决定把原 R57 并入本条"
+evidence = "（1）DOUBLE：v8.5.8 向量化求值时 Truncated incorrect DOUBLE value 的文案在读取时才从可能已被复用的列缓冲格式化，SHOW WARNINGS 可能显示其他行的值（2000 条中 976 条）；tidb-rs 显示本行的值。（2）DECIMAL（#800）：In Go TiDB v8.5.8, baseDateArithmetical.vecGetIntervalFromString (pkg/expression/builtin_time.go:3277-3303) evaluates the string interval into a buffer from bufAllocator, put back by defer, and passes buf.GetString(i) (no copy) to intervalReformatString (:2875-2905), whose ErrTruncatedWrongVal.GenWithStackByArgs(\"DECIMAL\", str) formats the message only when read: SHOW WARNINGS can show bytes of another row or of a later evaluation. The row-by-row path shows the row's interval. tidb-rs shows the row's interval in both paths; the govec cast domain (dateaddbuild) records this warning's argument as '<pooled>' in the vector path on both sides (235 local records)."
+rationale = "照搬会在 warning 中显示无关（可能是其他会话或其他语句的）数据；tidb-rs 没有全局列池（M-POOL）。DOUBLE 文案与日期运算函数（DATE_ADD / DATE_SUB / ADDDATE / SUBDATE 字符串间隔）的 DECIMAL 文案是同一类缺陷，按负责人 2026-12-08 的决定合为一条"
+# 2026-11-21 负责人批准（DOUBLE 文案，#97）；2026-12-08 负责人把范围扩大到日期运算函数的 DECIMAL 文案（#800，原 R57 并入）。
 approver = "zhigang-du"
-approved = "2026-11-21"
-reopen = "上游修复，或 tidb-rs 引入列复用"
+approved = "2026-12-08"
+reopen = "上游在把字符串保存进错误之前复制它（两处都修复：差异消失，删除本条；只修复一处：收窄本条），或 tidb-rs 引入列复用"
 
 [[ruling]]
 id = "R8"
@@ -794,8 +796,9 @@ layer = "none"
 test = "crates/executor/src/join/index_join_tests.rs::outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys"
 source = "Constitution Article 9.3 (go-bug-fixed); #770; specs/D12.7-index-join-exec/spec.md §5.1 and §6 item 14"
 evidence = "Reproduced on Go TiDB v8.5.8: tj1(id pk,a,b,c) rows (1,1,0,1),(2,1,0,10),(3,1,5,2),(4,1,5,20); ti1(id pk,a,b,v, key ab(a,b)) rows (1,1,3,100),(2,1,7,200),(3,2,9,300); SELECT /*+ INL_JOIN(ti1) */ * FROM tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5 joins tj1 rows 1 and 3 (rejected by the outer filter tj1.c > 5) with the fetched ti1 rows instead of NULL-padding them. indexJoinPathBuild accepts zero equal join keys here (pkg/planner/core/index_join_path.go:268-286). A rejected row gets no lookup key (constructDatumLookupKey, pkg/executor/join/index_lookup_join.go:645-647), so its encoded key is a NULL with empty bytes; with zero join keys every inner row's encoded key is empty too, lookUpMatchedInners (:366-376) finds all of them and Next (:276-332) never reads outerMatch. The correct result (tj1 1 and 3 NULL-padded, tj1 2 joins ti1 1 and 2, tj1 4 joins ti1 2) is what Go's IndexNestedLoopHashJoin (buildHashTableForOuterResult skips rejected rows, index_lookup_hash_join.go:644-646) and HashJoin return. tidb-rs's IndexLookUpJoin gives a rejected outer row no matched inner rows, so the joiner's on_miss_match NULL-pads it (left outer) or treats it as unmatched (inner, semi, anti semi); with join keys nothing changes."
-rationale = "Constitution Article 9.3: a reproducible Go v8.5.8 wrong-rows bug where another Go path (IndexNestedLoopHashJoin, HashJoin) returns the correct rows; copying Go would join outer rows that fail the ON condition."
-approver = "pending-owner"
+rationale = "Constitution Article 9.3: a reproducible Go v8.5.8 wrong-rows bug where another Go path (IndexNestedLoopHashJoin, HashJoin) returns the correct rows; copying Go would join outer rows that fail the ON condition. Approved by the owner on 2026-12-08."
+approver = "zhigang-du"
+approved = "2026-12-08"
 reopen = "Upstream makes IndexLookUpJoin skip outer rows rejected by the outer filter (divergence disappears), or owner overrides this Article 9.3 ruling; add layer/unit/stmt once a test layer runs index joins without join keys."
 
 [[ruling]]
@@ -807,8 +810,9 @@ layer = "none"
 test = "crates/expression/tests/builtin_unit.rs::like_clone_keeps_the_collator_of_the_original"
 source = "Constitution Article 9.3 (maintainer ruling on #766); #766; specs/D08.6-string-funcs/spec.md §4 item 2"
 evidence = "In Go TiDB v8.5.8, baseBuiltinFunc.cloneFrom (pkg/expression/builtin.go:421, b.ctor = from.ctor.Clone() at :430) clones the collator of a signature. derivedBinCollator (pkg/util/collate/bin.go:52) embeds binCollator and overrides only Pattern() (:57), so its Clone() is binCollator.Clone() (:48), which returns a binCollator: a cloned builtinLikeSig matches _ and % byte by byte. Under utf8mb4_0900_bin, 'ß' LIKE '_' and 'é' LIKE '_' return 1 on the original and 0 on the clone (govec likeinclone record; live, SELECT c LIKE '_' returns 0 for those rows on Go while the predicate pushed down to TiKV returns them, and MySQL returns 1). With the new collations disabled, GetCollator returns derivedBinCollator for every collation, so LIKE under every collation is affected in that mode. tidb-rs keeps the same collator after a clone in both modes; no code change. The directed test covers utf8mb4_0900_bin with the new collations and utf8mb4_general_ci with them disabled, on the original and on the clone, with both drivers."
-rationale = "Constitution Article 9.3: a reproducible wrong result in Go v8.5.8 (the rows depend on whether TiDB evaluates a cloned signature or TiKV evaluates the pushed-down predicate) where TiKV and MySQL give the correct result; copying Go would return wrong rows. Ruling by the maintainer on #766; the owner's approval is pending."
-approver = "pending-owner"
+rationale = "Constitution Article 9.3: a reproducible wrong result in Go v8.5.8 (the rows depend on whether TiDB evaluates a cloned signature or TiKV evaluates the pushed-down predicate) where TiKV and MySQL give the correct result; copying Go would return wrong rows. Ruling by the maintainer on #766; approved by the owner on 2026-12-08."
+approver = "zhigang-du"
+approved = "2026-12-08"
 reopen = "Upstream gives derivedBinCollator its own Clone() (divergence disappears: remove this ruling), or the owner overrides this Article 9.3 ruling."
 
 [[ruling]]
@@ -820,8 +824,9 @@ layer = "none"
 test = "crates/executor/src/join/merge_join_tests.rs::memory_quota_exceeded_without_spill"
 source = "Extends the owner decision 2026-12-05 on specs/VS-Join/plan.md §9.1 decision 2 (option A, recorded for the hash join as R51) to the merge join; specs/D12.8-merge-join/spec.md §6 item 1"
 evidence = "In Go TiDB v8.5.8, mergeJoinTable.init (pkg/executor/join/merge_join.go:100-108) registers the inner row container's ActionSpill() on the session memory tracker with FallbackOldAndSetNewAction when tidb_enable_tmp_storage_on_oom = ON (the default), so a merge join whose inner group goes over tidb_mem_quota_query first spills the row container to disk and keeps running. tidb-rs has not ported the row container spill (VS-Spill) and registers no spill action: the statement tracker's remaining action chain runs as in Go with the spill disabled, and the statement fails with error 8175 (Go's text)."
-rationale = "Same temporary divergence as R51 (VS-Join plan §9.1 decision 2, option A), applied to the merge join executor ported in VSJ-11: until the spill is ported, a merge join over its memory quota ends with Go's 8175 error instead of spilling. The owner's decision named the hash join and the index join, so this extension waits for the owner's approval."
-approver = "pending-owner"
+rationale = "Same temporary divergence as R51 (VS-Join plan §9.1 decision 2, option A), applied to the merge join executor ported in VSJ-11: until the spill is ported, a merge join over its memory quota ends with Go's 8175 error instead of spilling. The owner's decision named the hash join and the index join; the owner approved this extension to the merge join on 2026-12-08."
+approver = "zhigang-du"
+approved = "2026-12-08"
 reopen = "VS-Spill ports the row container spill and the merge join registers its spill action (remove this ruling together with R51)."
 
 # ---- Go SessionPlanCache keeping BatchPointGet's deduplicated handles (#789, #756; same class as R48) ----
@@ -837,26 +842,14 @@ stmt = '^(?:SELECT id, k FROM sbtest[0-9]+ WHERE id IN \(\?, \?, \?\)|SELECT i_p
 detail = '^warnings: count A=1 B=0; warnings: first differing row #0: A="Warning", "1105", "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff" B=\(none\)$'
 example = "tools/ab/workloads/prepared.sql:33"
 test = "crates/session/src/tests/sbtest_results.rs::prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache"
-source = "Maintainer decision 2026-12-05 on #756 (option A: keep the instance-cache behaviour, extend R48 to this case pending the owner, https://github.com/dulao5/tidb-rs/issues/756#issuecomment-7433118104); #789 (weekly run 47510706367, tpcc no_item_batch); specs/D10.8-point-get/spec.md §9.5 item 1; specs/exceptions/A3-plan-cache/spec.md §0 and §2.3 row 9c; R14, R48"
+source = "Maintainer decision 2026-12-05 on #756 (option A: keep the instance-cache behaviour, extend R48 to this case, approved by the owner 2026-12-08; https://github.com/dulao5/tidb-rs/issues/756#issuecomment-7433118104); #789 (weekly run 47510706367, tpcc no_item_batch); specs/D10.8-point-get/spec.md §9.5 item 1; specs/exceptions/A3-plan-cache/spec.md §0 and §2.3 row 9c; R14, R48"
 evidence = "In Go TiDB v8.5.8, buildBatchPointGet (pkg/executor/builder.go:5554) calls PrunePartitionsAndValues, which deduplicates the int handles and assigns p.Handles = handles on the plan (pkg/planner/core/point_get_plan.go:788-797, 850; unique-index values without NULLs at :746-753). Under Go's default tidb_enable_instance_plan_cache = OFF (SessionPlanCache, no clone on hit, pkg/planner/core/plan_cache.go:258-260) this writes the cached plan in place, so after an EXECUTE with a duplicate handle the next EXECUTE with as many distinct handles as parameters fails rebuildRange (pkg/planner/core/plan_cache_rebuild.go:240-242) and RebuildPlan4CachedPlan (:39-41) adds Warning 1105 'skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff' and plans again; the rows are the same. Observed in tools/ab: tpcc no_item_batch (tools/ab/src/tpcc.rs edge cases 500, 1, 500, 100000, 42 then 0, -1, 100001, 100002, 100003; answered on the new stack in both fallback and strict mode) and prepared.sql:33 (5, 5, 5 then 3, 2, 1). With tidb_enable_instance_plan_cache = ON, Go clones the plan before Put (plan_cache.go:320-328) and on every hit (:253-256), and BatchPointGetPlan.CloneForPlanCache deep-copies Handles and IndexValues (pkg/planner/core/plan_clone_generated.go:301-304), so the next EXECUTE hits the cache with 0 warnings. tidb-rs ports only the instance-level cache (A3, R14): the executor keeps the pruned values and the shared plan is unchanged, so it hits the cache with 0 warnings, as Go does with the instance cache on."
-rationale = "Same class as R48: a Go SessionPlanCache in-place plan write that only causes a rebuild-failed warning on a later EXECUTE, rows unchanged; tidb-rs follows Go with the instance plan cache on (A3 §0 and §2.3 row 9c, owner-confirmed in #305; R14). The maintainer chose this on #756 and asked for the extension of R48 to wait for the owner, R48's approver."
-approver = "pending-owner"
+rationale = "Same class as R48: a Go SessionPlanCache in-place plan write that only causes a rebuild-failed warning on a later EXECUTE, rows unchanged; tidb-rs follows Go with the instance plan cache on (A3 §0 and §2.3 row 9c, owner-confirmed in #305; R14). The maintainer chose this on #756 and asked for the extension of R48 to wait for the owner, R48's approver; the owner approved it on 2026-12-08."
+approver = "zhigang-du"
+approved = "2026-12-08"
 reopen = "Upstream stops writing the pruned handles into a cached plan, or ab runs Go with tidb_enable_instance_plan_cache = ON (divergence disappears), or the owner overrides #756 option A; extend unit and stmt when another workload template shows the same warning."
 
-# ---- Go vectorized DATE_ADD / DATE_SUB warning reading a pooled buffer (#800; same class as R7) ----
-
-[[ruling]]
-id = "R57"
-name = "truncated-decimal-interval-warning-value"
-class = "divergence"
-plane = "warnings"
-layer = "none"
-test = "crates/expression/tests/govec_cast.rs::govec_cast"
-source = "#800 (upstream-pitfall); #714; specs/D08.7-time-funcs/spec.md §8 item 1; same class as R7 (#97)"
-evidence = "In Go TiDB v8.5.8, baseDateArithmetical.vecGetIntervalFromString (pkg/expression/builtin_time.go:3277-3303) evaluates the string interval into a buffer from bufAllocator, put back by defer, and passes buf.GetString(i) (no copy) to intervalReformatString (:2875-2905), whose ErrTruncatedWrongVal.GenWithStackByArgs(\"DECIMAL\", str) formats the message only when read: SHOW WARNINGS can show bytes of another row or of a later evaluation. The row-by-row path shows the row's interval. tidb-rs shows the row's interval in both paths; the govec cast domain (dateaddbuild) records this warning's argument as '<pooled>' in the vector path on both sides (235 local records)."
-rationale = "Copying Go would show unrelated (possibly another statement's) data in a warning; tidb-rs has no column buffer pool (M-POOL). Extends R7 from the DOUBLE text to the DECIMAL text of the date arithmetic functions, so it waits for the owner's approval."
-approver = "pending-owner"
-reopen = "Upstream copies the string before keeping it in the error, or tidb-rs introduces column reuse; merge into R7 if the owner widens R7 instead."
+# R57 merged into R7 2026-12-08: owner widened R7 to the DECIMAL text of the date arithmetic functions (#800); id not reused
 
 # ---- EXPLAIN ANALYZE before resource control and the KV client statistics (D12.12 spec §9.1) ----
 

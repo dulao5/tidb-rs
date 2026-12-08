@@ -127,7 +127,7 @@ Go 的向量版与逐行版的求值顺序不同，照 Go 移植：
 
 ## 8. 第二部分已知差异与边界
 
-1. **向量版的 `Truncated incorrect DECIMAL value` warning 读到池化缓冲区的字节**（Go 的内存别名，`builtin_time.go:2875-2905` `intervalReformatString` 与 `:3277-3303` `vecGetIntervalFromString`）：Go 的向量版从对象池取缓冲列，把列中的字节当作 Go 字符串（不复制）传下去，warning 的参数在 `SHOW WARNINGS` 时才格式化，那时缓冲列已经还回池中并被后面的求值覆盖，所以 Go 显示的串可能是别的行或别的表达式的字节。Rust 显示的是当行的间隔串。与 DOUBLE 的池化 warning（裁定 R7，#97，映射规则 M-POOL）是同一类；govec 两边都把向量路径中这条 warning 的参数记为 `'<pooled>'`，逐行路径照常比对。已按 CLAUDE.md 规则 6 写入 `docs/testing/rulings.toml`（裁定 R57，`approver = "pending-owner"`），并在 upstream-pitfall issue #800 中给出 v8.5.8 的复现方法，等负责人批准。
+1. **向量版的 `Truncated incorrect DECIMAL value` warning 读到池化缓冲区的字节**（Go 的内存别名，`builtin_time.go:2875-2905` `intervalReformatString` 与 `:3277-3303` `vecGetIntervalFromString`）：Go 的向量版从对象池取缓冲列，把列中的字节当作 Go 字符串（不复制）传下去，warning 的参数在 `SHOW WARNINGS` 时才格式化，那时缓冲列已经还回池中并被后面的求值覆盖，所以 Go 显示的串可能是别的行或别的表达式的字节。Rust 显示的是当行的间隔串。与 DOUBLE 的池化 warning（裁定 R7，#97，映射规则 M-POOL）是同一类；govec 两边都把向量路径中这条 warning 的参数记为 `'<pooled>'`，逐行路径照常比对。已按 CLAUDE.md 规则 6 写入 `docs/testing/rulings.toml`，upstream-pitfall issue #800 中给出 v8.5.8 的复现方法；负责人 2026-12-08 决定不单列裁定，把裁定 R7 扩大到覆盖这条 DECIMAL 文案（原 R57 并入 R7，编号不复用）。
 2. **TIME 日期配日期单位读挂钟**（`builtin_time.go:4075-4098`，`Duration.ConvertToTime` 取当天日期）：结果随运行的日期变化。govec 把这类表达式（DURATION 日期、DATETIME 结果）非 NULL 的逐行与向量结果都记为 `<clock>`（NULL、错误与 warning 照常比对），生成器不用 TIME 常量（构建时折叠会取生成当天的日期），间隔避开在今天附近某天才溢出的值。会话级测试也不用这个组合。
 3. **VECTOR 日期 panic**（§7.1）：Go 的 nil 签名在 `setPbCode` 时 panic，Rust 照样 panic，不改成错误。SQL 中 `DATE_ADD(vec_col, ...)` 会使 Go TiDB 的这条语句 panic（被会话恢复为错误），Rust 相同。
 4. **`builtinAddSubDateDurationAnySig` 的另一种求值方法不可达**：结果是 TIME 的实例上 Go 的 `evalTime`、结果是 DATETIME 的实例上 Go 的 `evalDuration` 只有类型不符的调用者才会走到，v8.5.8 中没有这样的调用者；Rust 的两个 `SigDesc` 各只有一种求值类型（§6），没有行为差异。
@@ -147,6 +147,6 @@ Go 的向量版与逐行版的求值顺序不同，照 Go 移植：
 ## 所用 ID
 
 - D01.3：时间类型（`pkg/types/time.go`）；D08.1：表达式框架；D08.3：表达式下推（pb）；D08.5：算术与数学函数；D08.7：时间函数；D08.8：CAST 函数；D10.3：物理计划枚举（`ExhaustPhysicalPlans`）。
-- N13：共享元数据只读的基础设计；M-EVAL：内置函数一份函数体、两种驱动的映射规则；M-ERRVAL：Go 的（值，错误）返回写成 `Result` 的映射规则；M-POOL：池化缓冲区别名的映射规则；R7：DOUBLE 池化 warning 的裁定；R57：本部分 DECIMAL 池化 warning 的裁定（待批准）；R29：规划器向量的精确比对记录。
+- N13：共享元数据只读的基础设计；M-EVAL：内置函数一份函数体、两种驱动的映射规则；M-ERRVAL：Go 的（值，错误）返回写成 `Result` 的映射规则；M-POOL：池化缓冲区别名的映射规则；R7：池化缓冲区 warning 的裁定（DOUBLE 文案与本部分的 DECIMAL 文案）；R29：规划器向量的精确比对记录。
 - VS-Join：连接垂直切片；VSJ-10：其表达式函数工作项；VSJ-10c：本工作项（EXTRACT 与 DATE_ADD / DATE_SUB，#714）。
 - L1 / L2：逐行移植 / 改写移植（来源标注等级）；upstream-pitfall：Go 本身问题的 issue 标签。

@@ -766,7 +766,7 @@ fn is_minus_int_ruling_diff(rec: &Value, got: &Value) -> bool {
     })
 }
 
-/// Records on which ruling R54 (#766, maintainer ruling, owner approval pending) changes the
+/// Records on which ruling R54 (#766, maintainer ruling, approved by the owner 2026-12-08) changes the
 /// result: one "likeinclone" record, `'ß' LIKE '_'` under `utf8mb4_0900_bin`. Go v8.5.8's
 /// `cloneFrom` turns `derivedBinCollator` into `binCollator`, so its clone matches `_` byte by
 /// byte and returns 0 where the original returns 1; tidb-rs's clone keeps the collator and

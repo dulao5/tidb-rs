@@ -149,7 +149,7 @@ Go 的 `groupRowsIter` / `childChunkIter` 是持有 chunk 指针的迭代器，�
 
 ### 7.1 需要负责人决定
 
-无（没有宪章第九条 1 的四类事项）。说明：§6 第 1 条的超额行为按 plan §9.1 决定 2（已批复 A）的同一原则处理；该决定与裁定 R51 的文字只写了 hash join / index join，所以 merge join 另登记裁定 R55（`approver = "pending-owner"`），由协调人请负责人批准。
+无（没有宪章第九条 1 的四类事项）。说明：§6 第 1 条的超额行为按 plan §9.1 决定 2（已批复 A）的同一原则处理；该决定与裁定 R51 的文字只写了 hash join / index join，所以 merge join 另登记裁定 R55，负责人 2026-12-08 已批准。
 
 ### 7.2 维护者已定（按本 spec 的建议）
 
@@ -179,7 +179,7 @@ Go 的 `groupRowsIter` / `childChunkIter` 是持有 chunk 指针的迭代器，�
 - D14.1：执行器的指标
 - N0：crate 分层；N2：会话与语句上下文的设计；N3：并发、取消与错误边界
 - R51：偏差台账中 hash join 超额不落盘的裁定
-- R55：偏差台账中 merge join 超额不落盘的裁定（待负责人批准）
+- R55：偏差台账中 merge join 超额不落盘的裁定（负责人 2026-12-08 批准）
 - VS-Join：多表连接纵向切片；VSJ-07：join 的 EXPLAIN 与路由放开；VSJ-11：本任务；VSJ-12：第二期验收
 - VS-Spill、VS-Subquery：承接落盘与子查询 join 的后续命名切片
 - M-CTX、M-ROW：`docs/porting/mappings.md` 中的映射规则
