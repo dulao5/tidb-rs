@@ -542,11 +542,11 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 return Err(ErrUnsupportedPs.clone());
             }
         }
-        Stmt::SetOpr(_) | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) => {}
+        Stmt::SetOpr(_) | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Use(_) => {}
         // ImportInto, LoadData, Prepare, Execute, Deallocate, NonTransactionalDML (all
         // ErrUnsupportedPs) and the DDL check above need statements the Rust AST does not
         // have.
-        // glue: blocked-by:D02.2 (statements other than SELECT/BEGIN/COMMIT/ROLLBACK in the Rust AST)
+        // glue: blocked-by:D02.2 (statements other than SELECT/BEGIN/COMMIT/ROLLBACK/USE in the Rust AST)
         _ => return Err(blocked("D02.2", "preparing statements other than SELECT")),
     }
 
@@ -628,7 +628,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     dest_builder.client_enc = Some(client_enc);
     dest_builder.resolve_ctx = Some(Arc::clone(&resolve_ctx));
     let p = match &*prepared.stmt {
-        Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) => {
+        Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) | Stmt::Use(_) => {
             let simple = dest_builder.build_simple(ctx, &prepared.stmt)?;
             Some(BuiltPlanInfo {
                 schema: simple.schema.clone(),

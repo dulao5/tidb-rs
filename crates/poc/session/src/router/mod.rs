@@ -1349,7 +1349,8 @@ impl Router {
             Route::New | Route::Poc(Reason::Kind | Reason::Ast(_)) if external_shadow => {
                 // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
                 // run strictly on the new stack so ExternalReadConfig is always enforced.
-                poc.start_statement(Self::ast_stmt_type(&stmt), parse);
+                let stmt_type = Self::ast_stmt_type(&stmt);
+                poc.start_statement(stmt_type, parse);
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1364,7 +1365,10 @@ impl Router {
                 } else {
                     NewOp::Query(stmt, sql, new_parse_ns)
                 };
-                match self.try_new_core(poc, op, false).await {
+                match self
+                    .try_new_core(poc, op, false, stmt_type == StmtType::Use)
+                    .await
+                {
                     Ok(Ok(NewExecOutcome::Buffered(resp))) => {
                         return QueryCoreOutcome::Buffered(Ok(resp));
                     }
@@ -1421,7 +1425,8 @@ impl Router {
                 };
             }
             Route::New => {
-                poc.start_statement(Self::ast_stmt_type(&stmt), parse);
+                let stmt_type = Self::ast_stmt_type(&stmt);
+                poc.start_statement(stmt_type, parse);
                 started = true;
                 let fallback = self.mode != NewStackMode::Strict && !in_new_txn;
                 let op = if streaming {
@@ -1438,7 +1443,10 @@ impl Router {
                 } else {
                     NewOp::Query(stmt, sql, new_parse_ns)
                 };
-                match self.try_new_core(poc, op, fallback).await {
+                match self
+                    .try_new_core(poc, op, fallback, stmt_type == StmtType::Use)
+                    .await
+                {
                     Ok(Ok(NewExecOutcome::Buffered(resp))) => {
                         return QueryCoreOutcome::Buffered(Ok(resp));
                     }
@@ -1683,6 +1691,7 @@ impl Router {
         poc: &mut dyn PocEngine,
         op: NewOp<'_>,
         fallback: bool,
+        is_use_op: bool,
     ) -> Result<Result<NewExecOutcome, Error>, NotRun> {
         // A result dropped before it was closed is finished first: the checkpoint must not
         // undo that finish (spec §2.3).
@@ -1719,11 +1728,6 @@ impl Router {
         if let Some(parse_ns) = op.parse_ns() {
             self.new.session_mut().vars_mut().duration_parse = parse_ns;
         }
-        let is_use_op = match &op {
-            NewOp::Query(ast::Stmt::Use(_), ..) => true,
-            NewOp::QueryStreaming(q, ..) => matches!(&*q.node, ast::Stmt::Use(_)),
-            _ => false,
-        };
         let executed = self.new.executed_stmts();
         let needs_fallback_after_open_append = !matches!(op, NewOp::QueryStreaming(..));
         let r = match op {
@@ -2473,13 +2477,23 @@ impl Router {
                     let (new_res, fallback_exec) = match exec_params {
                         ExecParams::Poc(params, raw) => {
                             let res = self
-                                .try_new_core(poc, NewOp::Execute(new_id, &params, raw), fallback)
+                                .try_new_core(
+                                    poc,
+                                    NewOp::Execute(new_id, &params, raw),
+                                    fallback,
+                                    stmt_type == StmtType::Use,
+                                )
                                 .await;
                             (res, fallback.then_some(ExecParams::Poc(params, raw)))
                         }
                         ExecParams::Binary(args) => {
                             let res = self
-                                .try_new_core(poc, NewOp::ExecuteStreaming(new_id, args), fallback)
+                                .try_new_core(
+                                    poc,
+                                    NewOp::ExecuteStreaming(new_id, args),
+                                    fallback,
+                                    stmt_type == StmtType::Use,
+                                )
                                 .await;
                             (res, fallback.then_some(ExecParams::Binary(args)))
                         }
@@ -2605,7 +2619,12 @@ impl Router {
                 let op = match exec_params {
                     ExecParams::Poc(params, raw) => {
                         let r = self
-                            .try_new_core(poc, NewOp::Execute(new_id, &params, raw), false)
+                            .try_new_core(
+                                poc,
+                                NewOp::Execute(new_id, &params, raw),
+                                false,
+                                stmt_type == StmtType::Use,
+                            )
                             .await;
                         poc.start_statement(stmt_type, Duration::ZERO);
                         return match r {
@@ -2631,7 +2650,9 @@ impl Router {
                     }
                     ExecParams::Binary(args) => NewOp::ExecuteStreaming(new_id, args),
                 };
-                let r = self.try_new_core(poc, op, false).await;
+                let r = self
+                    .try_new_core(poc, op, false, stmt_type == StmtType::Use)
+                    .await;
                 poc.start_statement(stmt_type, Duration::ZERO);
                 return match r {
                     Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
@@ -2677,6 +2698,9 @@ impl Router {
             }
         };
         self.cursor = false;
+        if stmt_type == StmtType::Use && result.is_ok() {
+            sync::sync_db(self.new.session_mut().vars_mut(), &poc.values());
+        }
         let is_select = self.select_stmts.contains(&stmt_id);
         self.finish_poc(poc, &result, is_select);
         QueryCoreOutcome::Poc(result)

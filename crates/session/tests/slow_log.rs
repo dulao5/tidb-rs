@@ -1163,8 +1163,8 @@ fn slow_log_with_redact_on_writes_normalize_keep_hint_query() {
         "normal comments must be stripped:\n{rec}"
     );
     assert!(
-        rec.contains("# Blocked_fields: use\n"),
-        "Query must not be in Blocked_fields:\n{rec}"
+        !rec.contains("# Blocked_fields:"),
+        "neither Query nor use should be in Blocked_fields:\n{rec}"
     );
     assert!(
         rec.ends_with("\nselect ... /*+ keep_me_hint */;\n"),
@@ -1671,4 +1671,120 @@ fn use_db_slow_log_emits_use_line_and_tracks_current_db_changed() {
     );
     assert_eq!(s.vars().current_db, "DbOne");
     assert!(s.vars().current_db_changed);
+}
+
+/// Prepared `USE <db>` (`COM_STMT_PREPARE` + `COM_STMT_EXECUTE`) builds the `Simple` plan at
+/// prepare time (enforcing `1046 ErrNoDB` on empty DB name) and runs `SimpleExec::execute_use`
+/// on execute, emitting `use <lowercase_db>;` with `# Prepared: true` in the slow log.
+#[test]
+fn prepared_use_db_emits_slow_log_use_line_and_enforces_empty_db_at_prepare() {
+    use tidb_infoschema::infoschema_v2::new_data;
+    use tidb_infoschema::new_builder;
+    use tidb_model::{DBInfo, StatePublic};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::CIStr;
+
+    let _lock = serial();
+    let is = futures::executor::block_on(async {
+        let db1 = DBInfo {
+            id: 1,
+            name: CIStr::new("DbOne"),
+            charset: "utf8".to_owned(),
+            collate: "utf8_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let db2 = DBInfo {
+            id: 2,
+            name: CIStr::new("db_two"),
+            charset: "latin1".to_owned(),
+            collate: "latin1_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![db1, db2], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        Arc::new(b.build(u64::MAX).await)
+    });
+
+    let mut s = session();
+    s.set_domain_info_schema(is);
+    s.vars_mut().user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // Empty DB name fails at prepare time with 1046 ErrNoDB (matching Go plan_cache_utils.go).
+    let err_empty = futures::executor::block_on(s.prepare_stmt("USE ``"))
+        .expect_err("empty prepared USE must fail at prepare time");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err_empty).code,
+        tidb_base::errno::ErrNoDB,
+        "{err_empty:?}"
+    );
+
+    let p_two = futures::executor::block_on(s.prepare_stmt("USE db_two")).unwrap();
+    assert_eq!(p_two.param_count, 0);
+    assert!(p_two.fields.is_empty());
+
+    let p_one = futures::executor::block_on(s.prepare_stmt("USE DbOne")).unwrap();
+    assert_eq!(p_one.param_count, 0);
+    assert!(p_one.fields.is_empty());
+
+    // 1. Fast prepared USE (high threshold): leaves `current_db_changed = true` for next SELECT.
+    let out1 = with_slow_log_threshold_zero(|| {
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 60_000);
+        let rs =
+            futures::executor::block_on(s.execute_prepared_stmt(p_two.stmt_id, vec![])).unwrap();
+        assert!(rs.is_none());
+        assert_eq!(s.vars().current_db, "db_two");
+        assert!(s.vars().current_db_changed);
+        assert_eq!(
+            s.vars()
+                .systems()
+                .get("collation_database")
+                .map(String::as_str),
+            Some("latin1_bin")
+        );
+
+        tidb_base::config::update_global_config(|c| c.instance.slow_threshold = 0);
+        assert_eq!(run(&mut s, "SELECT /* after fast prep use */ 1"), 1);
+        assert!(!s.vars().current_db_changed);
+    });
+    let sel_recs = slow_log_records_with(&out1, "after fast prep use");
+    assert_eq!(sel_recs.len(), 1, "{out1}");
+    assert!(
+        sel_recs[0].ends_with("use db_two;\nSELECT /* after fast prep use */ 1;\n"),
+        "expected `use db_two;` after fast prepared USE:\n{}",
+        sel_recs[0]
+    );
+
+    // 2. Slow prepared USE (threshold = 0): logs `use dbone;\nUSE DbOne;\n` with Prepared: true
+    //    and clears `current_db_changed`.
+    let out2 = with_slow_log_threshold_zero(|| {
+        let rs =
+            futures::executor::block_on(s.execute_prepared_stmt(p_one.stmt_id, vec![])).unwrap();
+        assert!(rs.is_none());
+        assert_eq!(s.vars().current_db, "DbOne");
+        assert!(!s.vars().current_db_changed);
+        assert_eq!(run(&mut s, "SELECT /* after slow prep use */ 2"), 1);
+    });
+    let use_recs = slow_log_records_with(&out2, "USE DbOne;");
+    assert_eq!(use_recs.len(), 1, "{out2}");
+    assert!(
+        use_recs[0].contains("# Prepared: true\n"),
+        "{}",
+        use_recs[0]
+    );
+    assert!(
+        use_recs[0].ends_with("use dbone;\nUSE DbOne;\n"),
+        "expected `use dbone;` on slow prepared USE:\n{}",
+        use_recs[0]
+    );
+    let sel2 = slow_log_records_with(&out2, "after slow prep use");
+    assert_eq!(sel2.len(), 1, "{out2}");
+    assert!(!sel2[0].contains("\nuse "), "{}", sel2[0]);
 }

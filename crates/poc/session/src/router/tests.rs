@@ -5252,4 +5252,37 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
     // Repeating USE on the same DB clears `current_db_changed`.
     block_on(r.query(&mut p, "USE other")).unwrap();
     assert!(!r.new.session().vars().current_db_changed);
+
+    // Prepared `USE <db>` (`COM_STMT_PREPARE` + `COM_STMT_EXECUTE`) also executes on the new
+    // stack and mirrors `current_db` / `collation_database` back to PoC (both `Owner::Both`
+    // and `Owner::New`).
+    let err_empty = block_on(r.prepare(&mut p, 1, "USE ``")).unwrap_err();
+    assert_eq!(err_empty.code, tidb_base::errno::ErrNoDB, "{err_empty:?}");
+
+    block_on(r.prepare(&mut p, 2, "USE test")).unwrap();
+    assert!(matches!(r.owner(2), Some(Owner::Both { .. })));
+    block_on(r.execute(&mut p, 2, vec![])).unwrap();
+    assert!(
+        !p.log.iter().any(|l| l.starts_with("execute ")),
+        "prepared USE (Owner::Both) must run on the new stack, not PoC: {:?}",
+        p.log
+    );
+    assert_eq!(r.new.session().current_db(), "test");
+    assert!(r.new.session().vars().current_db_changed);
+    assert_eq!(p.values.current_db.as_deref(), Some("test"));
+    assert_eq!(p.values.collation_database.as_deref(), Some("utf8mb4_bin"));
+
+    p.prepare_fails = true;
+    block_on(r.prepare(&mut p, 3, "USE other")).unwrap();
+    assert!(matches!(r.owner(3), Some(Owner::New { .. })));
+    block_on(r.execute(&mut p, 3, vec![])).unwrap();
+    assert!(
+        !p.log.iter().any(|l| l.starts_with("execute ")),
+        "prepared USE (Owner::New) must run on the new stack, not PoC: {:?}",
+        p.log
+    );
+    assert_eq!(r.new.session().current_db(), "other");
+    assert!(r.new.session().vars().current_db_changed);
+    assert_eq!(p.values.current_db.as_deref(), Some("other"));
+    assert_eq!(p.values.collation_database.as_deref(), Some("latin1_bin"));
 }

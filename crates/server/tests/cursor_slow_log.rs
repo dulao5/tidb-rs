@@ -1033,6 +1033,41 @@ async fn com_init_db_and_use_emit_slow_log_use_line() {
     assert!(r3[0].contains("# DB: test\n"), "{}", r3[0]);
     assert!(!r3[0].contains("\nuse "), "{}", r3[0]);
 
+    // 3. Prepared `USE db2` (`COM_STMT_PREPARE` + `COM_STMT_EXECUTE`) on the wire:
+    //    succeeds with OK and logs `# Prepared: true` + `use db2;\nUSE db2;\n`.
+    let (use_stmt_id, num_cols, num_params) = prepare_on_wire(&mut client, b"USE db2").await;
+    assert_eq!(num_cols, 0);
+    assert_eq!(num_params, 0);
+    let mut exec_use_pkt = vec![mysql::ComStmtExecute];
+    exec_use_pkt.extend_from_slice(&use_stmt_id.to_le_bytes());
+    exec_use_pkt.push(0); // CURSOR_TYPE_NO_CURSOR
+    exec_use_pkt.extend_from_slice(&1u32.to_le_bytes());
+    send_pkt(&mut client, 0, &exec_use_pkt).await;
+    let (_, use_resp) = recv_pkt(&mut client).await;
+    assert_eq!(
+        use_resp[0],
+        mysql::OKHeader,
+        "expected OK for prepared USE db2, got {use_resp:?}"
+    );
+    run_text_select(&mut client, "SELECT /* after prep wire use */ 4").await;
+
+    let prep_use_recs = guard.records_with("USE db2;");
+    assert_eq!(prep_use_recs.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(
+        prep_use_recs[0].contains("# Prepared: true\n"),
+        "{}",
+        prep_use_recs[0]
+    );
+    assert!(
+        prep_use_recs[0].ends_with("use db2;\nUSE db2;\n"),
+        "expected `use db2;` before `USE db2;`:\n{}",
+        prep_use_recs[0]
+    );
+    let r4 = guard.records_with("after prep wire use");
+    assert_eq!(r4.len(), 1, "{}", guard.sink.snapshot_string());
+    assert!(r4[0].contains("# DB: db2\n"), "{}", r4[0]);
+    assert!(!r4[0].contains("\nuse "), "{}", r4[0]);
+
     send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
     server_task.await.unwrap();
 }
