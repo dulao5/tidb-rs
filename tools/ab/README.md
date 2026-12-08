@@ -207,7 +207,10 @@ B loads the statistics an `ANALYZE` on A wrote on its next stats lease (`[perfor
 stats-lease` in tidb-server's `--config` file, 3 s by default, as in Go). `--analyze-wait-ms MS`
 (default 0) waits that long after each `ANALYZE` that succeeded on A, so the reads after it do
 not see pseudo statistics on B (#811); `tools/weekly` gives tidb-rs `stats-lease = "100ms"` and
-waits 200 ms.
+waits 200 ms. `SPLIT TABLE` / `SPLIT REGION` runs on A only, leaving B's shared `RegionCache`
+with the pre-split region until a scan hits `EpochNotMatch`; `ab` touches the split table (and
+split secondary index, when named) on B's admin session right after so later `EXPLAIN ANALYZE`
+reads see the post-split region count (#912).
 
 Outcome per statement:
 
@@ -235,6 +238,9 @@ Outcome per statement:
   depending on session history B does not share: SHOW WARNINGS/ERRORS, `@@warning_count`,
   `ROW_COUNT()`, `FOUND_ROWS()`, `@@last_plan_from_cache`, ... unless the previous statement
   ran on both and matched (after an error A lists it as a warning, B does not), and `LAST_INSERT_ID()` / `@@tidb_last_txn_info` / `@@tidb_last_query_info` always.
+  Row reads of `information_schema.statements_summary*` / `cluster_statements_summary*` are
+  also skipped (`instance-local statements summary`, #911: A's summary holds the writes and
+  DDL B never ran, while non-`ANALYZE` `EXPLAIN` of them still runs).
   Also `session diverged`: B rejected a session statement that sets a variable which can change
   a read's answer (`USE`, `SET NAMES`, `character_set_*`, `collation_*`, `sql_mode`,
   `time_zone`, `tidb_mem_quota_query`, `tidb_enable_external_ts_read`, ...; the list is

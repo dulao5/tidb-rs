@@ -1071,6 +1071,175 @@ pub fn parse_show_variables(sql: &str) -> Option<ShowVariablesQuery> {
     })
 }
 
+/// Instance-local `information_schema` statement summary tables (`pkg/infoschema/tables.go`).
+/// In hybrid `ab integrationtest`, writes and DDL run on Go (`A`) only, so Go's in-memory
+/// statement summary buffer records digests, counts and plan-cache hits that `tidb-rs` (`B`)
+/// never executed (#911).
+const STATEMENTS_SUMMARY_TABLES: &[&str] = &[
+    "statements_summary",
+    "statements_summary_history",
+    "statements_summary_evicted",
+    "cluster_statements_summary",
+    "cluster_statements_summary_history",
+    "cluster_statements_summary_evicted",
+];
+
+/// Dotted identifier chains (`Word` and backquoted `Quoted` parts joined by `.`), preserving
+/// unquoted identifier text. Non-identifier tokens (string literals, numbers, parentheses,
+/// commas, operators) and parenthesis-depth changes break chains.
+fn ident_chains(sql: &str, depth_filter: Option<u32>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut joinable = false;
+    let mut after_dot = false;
+    let mut prev_depth: Option<u32> = None;
+    let flush = |out: &mut Vec<Vec<String>>, cur: &mut Vec<String>| {
+        if !cur.is_empty() {
+            out.push(std::mem::take(cur));
+        }
+    };
+    for t in sql::tokens(sql) {
+        if depth_filter.is_some_and(|d| t.depth != d) {
+            flush(&mut out, &mut cur);
+            joinable = false;
+            after_dot = false;
+            prev_depth = None;
+            continue;
+        }
+        if prev_depth != Some(t.depth) {
+            flush(&mut out, &mut cur);
+            joinable = false;
+            after_dot = false;
+            prev_depth = Some(t.depth);
+        }
+        let text = t.text(sql);
+        match t.kind {
+            TokenKind::Word => {
+                if !after_dot {
+                    flush(&mut out, &mut cur);
+                }
+                for seg in text.split('.').filter(|s| !s.is_empty()) {
+                    cur.push(seg.to_string());
+                }
+                after_dot = text.ends_with('.');
+                joinable = !after_dot && !cur.is_empty();
+            }
+            TokenKind::Quoted => {
+                if !after_dot {
+                    flush(&mut out, &mut cur);
+                }
+                cur.push(unquote(text));
+                after_dot = false;
+                joinable = true;
+            }
+            TokenKind::Punct if text == "." && joinable => {
+                after_dot = true;
+                joinable = false;
+            }
+            _ => {
+                flush(&mut out, &mut cur);
+                after_dot = false;
+                joinable = false;
+            }
+        }
+    }
+    flush(&mut out, &mut cur);
+    out
+}
+
+fn is_statements_summary_table(name: &str) -> bool {
+    STATEMENTS_SUMMARY_TABLES
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t))
+}
+
+/// Whether `sql` executes a row read of an instance-local `information_schema` statement summary
+/// table (`db` is the connection's current database; #911). Static `EXPLAIN` / `DESC` (without
+/// `ANALYZE`) and `SHOW` metadata reads do not inspect the summary rows and return `false`.
+pub fn reads_statements_summary(sql: &str, db: &str) -> bool {
+    let w = words(sql);
+    let executes_rows = match w.first().map(|x| x.text.as_str()) {
+        Some("SELECT" | "TABLE" | "VALUES" | "WITH") => true,
+        Some("EXPLAIN" | "DESC" | "DESCRIBE") => {
+            w.iter().skip(1).take(3).any(|x| x.text == "ANALYZE")
+        }
+        _ => false,
+    };
+    if !executes_rows {
+        return false;
+    }
+    let in_info_schema = db.eq_ignore_ascii_case("information_schema");
+    ident_chains(sql, None)
+        .iter()
+        .any(|chain| match chain.as_slice() {
+            [schema, table, ..] if schema.eq_ignore_ascii_case("information_schema") => {
+                is_statements_summary_table(table)
+            }
+            [table, ..] if in_info_schema => is_statements_summary_table(table),
+            _ => false,
+        })
+}
+
+/// Target of a `SPLIT [REGION FOR] [PARTITION] TABLE` statement (`pkg/parser/parser.y:3219`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitTarget {
+    pub db: String,
+    pub table: String,
+    pub index: Option<String>,
+}
+
+/// Parses `SPLIT [REGION FOR] [PARTITION] TABLE [<db>.]<table> [PARTITION (...)] [INDEX <idx>]
+/// (BETWEEN ... | BY ...)` (`db` is the connection's current database; #912).
+pub fn split_region_target(sql: &str, db: &str) -> Option<SplitTarget> {
+    let chains = ident_chains(sql, Some(0));
+    let is_kw = |i: usize, kw: &str| {
+        chains
+            .get(i)
+            .is_some_and(|c| c.len() == 1 && c[0].eq_ignore_ascii_case(kw))
+    };
+    if !is_kw(0, "SPLIT") {
+        return None;
+    }
+    let mut i = 1;
+    if is_kw(i, "REGION") && is_kw(i + 1, "FOR") {
+        i += 2;
+    }
+    if is_kw(i, "PARTITION") {
+        i += 1;
+    }
+    if !is_kw(i, "TABLE") {
+        return None;
+    }
+    i += 1;
+    let (target_db, table) = match chains.get(i)?.as_slice() {
+        [t] if !db.is_empty() => (db.to_string(), t.clone()),
+        [s, t] => (s.clone(), t.clone()),
+        _ => return None,
+    };
+    i += 1;
+    if is_kw(i, "PARTITION") {
+        i += 1;
+    }
+    let index = if is_kw(i, "INDEX") {
+        let idx = match chains.get(i + 1)?.as_slice() {
+            [name] => name.clone(),
+            _ => return None,
+        };
+        i += 2;
+        Some(idx)
+    } else {
+        None
+    };
+    if !is_kw(i, "BETWEEN") && !is_kw(i, "BY") {
+        return None;
+    }
+    Some(SplitTarget {
+        db: target_db,
+        table,
+        index,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,5 +1729,165 @@ mod tests {
         for q in ["flush tables", "create table user (a int)", "set @@x = 1"] {
             assert!(!reloads_privileges(q), "{q}");
         }
+    }
+
+    #[test]
+    fn statements_summary_reads() {
+        for (q, db) in [
+            (
+                "select exec_count from information_schema.statements_summary where digest_text like 'insert%'",
+                "test",
+            ),
+            (
+                "SELECT DIGEST_TEXT, DIGEST FROM `INFORMATION_SCHEMA`.`STATEMENTS_SUMMARY`",
+                "test",
+            ),
+            (
+                "SELECT DIGEST FROM `INFORMATION_SCHEMA`.`STATEMENTS_SUMMARY_HISTORY`",
+                "test",
+            ),
+            (
+                "select * from information_schema.`statements_summary_evicted`",
+                "test",
+            ),
+            (
+                "select * from `information_schema`.cluster_statements_summary",
+                "test",
+            ),
+            (
+                "select * from information_schema . cluster_statements_summary_history",
+                "test",
+            ),
+            (
+                "table information_schema.cluster_statements_summary_evicted",
+                "test",
+            ),
+            (
+                "select count(c1) from (select count(1) c1 from information_schema.statements_summary) dt",
+                "test",
+            ),
+            (
+                "with s as (select * from information_schema.statements_summary) select * from s",
+                "test",
+            ),
+            (
+                "explain analyze select * from information_schema.statements_summary",
+                "test",
+            ),
+            ("select * from statements_summary", "information_schema"),
+            (
+                "select statements_summary_history.digest from `STATEMENTS_SUMMARY_HISTORY`",
+                "INFORMATION_SCHEMA",
+            ),
+        ] {
+            assert!(reads_statements_summary(q, db), "{q} (db={db})");
+        }
+        for (q, db) in [
+            (
+                "select table_name from information_schema.tables where table_name = 'statements_summary'",
+                "test",
+            ),
+            ("select * from statements_summary", "test"),
+            (
+                "select * from test.statements_summary",
+                "information_schema",
+            ),
+            (
+                "desc format='brief' select * from information_schema.statements_summary where digest = 'abc'",
+                "test",
+            ),
+            (
+                "explain select count(1) from information_schema.statements_summary",
+                "test",
+            ),
+            (
+                "show columns from information_schema.statements_summary",
+                "test",
+            ),
+            (
+                "show index from performance_schema.events_statements_summary_by_digest",
+                "test",
+            ),
+        ] {
+            assert!(!reads_statements_summary(q, db), "{q} (db={db})");
+        }
+    }
+
+    #[test]
+    fn parses_split_region_targets() {
+        assert_eq!(
+            split_region_target("split table t between (0) and (40960) regions 30", "test"),
+            Some(SplitTarget {
+                db: "test".into(),
+                table: "t".into(),
+                index: None,
+            })
+        );
+        assert_eq!(
+            split_region_target("SPLIT TABLE `db1`.`pt` BY (5), (10)", "test"),
+            Some(SplitTarget {
+                db: "db1".into(),
+                table: "pt".into(),
+                index: None,
+            })
+        );
+        assert_eq!(
+            split_region_target(
+                "split table t index idx1 by (10000,\"abcd\"),(10000000)",
+                "executor__split_table"
+            ),
+            Some(SplitTarget {
+                db: "executor__split_table".into(),
+                table: "t".into(),
+                index: Some("idx1".into()),
+            })
+        );
+        assert_eq!(
+            split_region_target(
+                "split table t index `primary` between (0) and (1000) regions 2",
+                "test"
+            ),
+            Some(SplitTarget {
+                db: "test".into(),
+                table: "t".into(),
+                index: Some("primary".into()),
+            })
+        );
+        assert_eq!(
+            split_region_target(
+                "split region for partition table t partition (p3,p4) between (100) and (200) regions 5",
+                "test"
+            ),
+            Some(SplitTarget {
+                db: "test".into(),
+                table: "t".into(),
+                index: None,
+            })
+        );
+        assert_eq!(
+            split_region_target(
+                "split region for table db.`t1` partition (p0) index `ia` between (0) and (10) regions 2",
+                ""
+            ),
+            Some(SplitTarget {
+                db: "db".into(),
+                table: "t1".into(),
+                index: Some("ia".into()),
+            })
+        );
+        assert_eq!(
+            split_region_target("split partition table t by (1)", "test"),
+            Some(SplitTarget {
+                db: "test".into(),
+                table: "t".into(),
+                index: None,
+            })
+        );
+        assert_eq!(split_region_target("split table t by (1)", ""), None);
+        assert_eq!(split_region_target("select * from t", "test"), None);
+        assert_eq!(
+            split_region_target("create table split (a int)", "test"),
+            None
+        );
     }
 }
