@@ -555,8 +555,8 @@ approver = "pending-owner"
     }
 
     /// R56 (#789, #756): Go's SessionPlanCache keeps a prepared batch point get's deduplicated
-    /// handles in the cached plan, so the next EXECUTE warns "Handles length diff"; pending the
-    /// owner, so it is named on the mismatch but rules nothing out. R48 and R56 do not match
+    /// handles in the cached plan, so the next EXECUTE warns "Handles length diff"; approved by
+    /// the owner 2026-12-08, so the covered mismatches are `ruled:R56`. R48 and R56 do not match
     /// each other's warning text.
     #[test]
     fn shipped_r56_names_only_the_batch_point_get_handles_length_warning() {
@@ -580,10 +580,10 @@ approver = "pending-owner"
             let hit = l.rule("workload", unit, sql, "warnings", r56_detail);
             assert_eq!(
                 hit.as_ref().map(|h| h.kind("warnings")).as_deref(),
-                Some("warnings (pending ruling R56)"),
+                Some("ruled:R56"),
                 "{unit}: {sql}"
             );
-            assert!(!hit.unwrap().approved, "{unit}: pending rules nothing out");
+            assert!(hit.unwrap().approved, "{unit}: approved by the owner");
             assert_eq!(
                 l.rule("workload", unit, sql, "warnings", r48_detail),
                 None,

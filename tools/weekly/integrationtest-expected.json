@@ -66,7 +66,7 @@
   "expression/time:296": {
     "class": "bug",
     "category": "existing issue",
-    "reason": "ruling R57: Go's warning shows the pooled buffer bytes, tidb-rs the value",
+    "reason": "ruling R7 (#800): Go's warning shows the pooled buffer bytes, tidb-rs the value",
     "issue": "#800"
   },
   "new_character_set:125": {

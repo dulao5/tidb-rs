@@ -56,7 +56,8 @@ parameters):
   EXECUTE that falls back to the PoC must carry the new stack's PREPARE metadata,
   vertical-slice plan §4.7).
 - errors: both fail with the same code, SQLSTATE and message => `both_error` (counts as
-  agreement); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer or one
+  agreement; with the same code and SQLSTATE a trailing `[conn=<digits>]`, Go's connection id,
+  is removed from both messages first, tolerance T7); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer or one
   of the prototype's fixed answers in `prototype-not-supported.txt`) while A did not answer the
   same 1235 => `unsupported` (tolerance T1; A answering 1235 with another text counts the same); any other 1235 is a normal error; anything else (one side errors, another code / SQLSTATE / message, connection errors,
   timeouts) => `mismatch`.
@@ -351,6 +352,11 @@ Only `new_stack` statements the comparator judged equal count as new-stack cover
   `target/sysbench/`. p95 comes from `scripts/oltp_read_only_lat.lua` (the stock workload plus
   a per-event latency histogram) because Homebrew's sysbench 1.0.20 on Apple Silicon prints all
   percentiles as 0.
+  Every performance experiment report records, for A and for B, the TiDB server CPU time and the
+  TiKV CPU time of the run next to its wall-time numbers (QPS, latency): pass `-A` / `-B` and `-K`
+  (status endpoints; `process_cpu_seconds_total` deltas) to `scripts/sysbench-run.sh`, or measure
+  them the same way for another load. tidb-rs is expected to save CPU, so wall time alone does not
+  show the result (owner decision 2026-12-08).
 
 Homebrew's sysbench links MariaDB Connector/C, which wants TLS; both Go TiDB (auto-tls, set by
 playground.sh) and tidb-server (auto-tls by default) provide it. Do not pass `--mysql-ssl=on`.

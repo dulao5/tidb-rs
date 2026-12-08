@@ -69,3 +69,14 @@ since = "2026-11-28"
 # 来自 convertConstant2Datum -> ConvertTo -> overflow）纳入 T6。
 approver = "zhigang-du"
 approved = "2026-12-04"
+
+[[tolerance]]
+id = "T7"
+name = "error-message-connection-id"
+scope = "所有层"
+rule = "两边都返回错误且错误码和 SQLSTATE 相同时，比较前从两边的消息去掉末尾的 [conn=<数字>]，其余部分完整比较；[conn=...] 不在消息末尾、错误码或 SQLSTATE 不同时照常完整比较"
+reason = "Go 在部分错误消息（内存配额 8175 / 8176 等）末尾附加会话的连接 id，两个服务器各自分配连接 id，数值不可能相同（#812）"
+since = "2026-12-08"
+# 2026-12-08 负责人批准（#812）。
+approver = "zhigang-du"
+approved = "2026-12-08"

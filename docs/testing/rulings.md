@@ -89,3 +89,8 @@ tidb-rs 缺陷，没有一个是裁定：57 个属于已有 issue（#183 #184 #1
 2026-11-28：加入 R37（D08.5 算术，负责人在 #499 决定并批准：有符号 BIGINT `0 - (-9223372036854775808)` 报 1690，同 MySQL 和 TiKV），`layer = "none"`（固定版本的 integrationtest 中没有这条语句），钉住它的是会话测试；它改变的下推签名 `MinusInt` 在 `rulings_pushdown.tsv` 中按 `tikv-oracle` 登记。
 
 尚未定稿的例外 spec（N10、N11、N12 草案）中的用户可见差异，在负责人确认时加进台账。
+
+2026-12-08（负责人决定）：R53–R56 由负责人批准（`approver = "zhigang-du"`），比较器把它们覆盖的不一致记为
+`ruled:<id>`（现在只有 R56 有匹配规则）；R57（日期运算函数字符串间隔的 `Truncated incorrect DECIMAL value`
+池化 warning，#800）不单列，并入 R7（R7 改名为 `truncated-warning-value-from-pooled-buffer`，覆盖 DOUBLE 与
+DECIMAL 两种文案），R57 编号不复用。

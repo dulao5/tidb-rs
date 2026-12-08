@@ -69,6 +69,7 @@ pub const TOLERANCES: &[(&str, &str)] = &[
     ("T4", "result-log-off"),
     ("T5", "go-execute-metadata-drift"),
     ("T6", "prototype-plan-cache-optimizer-reasons"),
+    ("T7", "error-message-connection-id"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,10 +558,30 @@ fn error_diffs(a: &Outcome, b: &Outcome) -> Vec<String> {
     if sa != sb {
         d.push(format!("error: sqlstate A={sa} B={sb}"));
     }
-    if ma != mb {
+    // T7: with the same code and SQLSTATE, a trailing `[conn=<digits>]` is not compared.
+    let same_error = ca == cb && sa == sb;
+    let messages_differ = if same_error {
+        without_conn_id(ma) != without_conn_id(mb)
+    } else {
+        ma != mb
+    };
+    if messages_differ {
         d.push(format!("error: message A={ma:?} B={mb:?}"));
     }
     d
+}
+
+/// T7: an error message without the `[conn=<digits>]` Go appends at its very end (the
+/// session's connection id, e.g. the memory quota errors 8175 / 8176). The two servers number
+/// their connections independently; everything before the suffix is compared in full, and a
+/// `[conn=...]` anywhere but at the end is part of the message.
+fn without_conn_id(message: &str) -> &str {
+    static CONN_ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[conn=[0-9]+\]$").expect("valid regex"));
+    match CONN_ID.find(message) {
+        Some(m) => &message[..m.start()],
+        None => message,
+    }
 }
 
 fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
@@ -1243,6 +1264,63 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), names.len(), "every entry needs an id and a name");
         assert_eq!(ledger, TOLERANCES, "tolerances.toml and TOLERANCES differ");
+    }
+
+    /// T7: with the same code and SQLSTATE, Go's trailing `[conn=<digits>]` is removed from
+    /// both messages and the rest is compared in full; another code or SQLSTATE, a suffix that
+    /// is not at the very end, or any other change to the text is still a mismatch.
+    #[test]
+    fn error_message_connection_id_suffix() {
+        const QUOTA: &str = "Your query has been cancelled due to exceeding the allowed memory \
+            limit for a single SQL query. Please try narrowing your query scope or increase the \
+            tidb_mem_quota_query limit and try again.";
+        let e = |code: u16, state: &str, message: String| Outcome::Error {
+            code,
+            state: state.into(),
+            message,
+        };
+        let u = StmtClass::Unordered;
+        assert_eq!(without_conn_id("m[conn=2097154]"), "m");
+        assert_eq!(without_conn_id("m [conn=7]"), "m ");
+        assert_eq!(without_conn_id("m[conn=7] x"), "m[conn=7] x");
+        assert_eq!(without_conn_id("m[conn=]"), "m[conn=]");
+        assert_eq!(without_conn_id("m[conn=-1]"), "m[conn=-1]");
+        assert_eq!(without_conn_id("m"), "m");
+
+        let a = e(8175, "HY000", format!("{QUOTA}[conn=2097154]"));
+        // Different connection ids, or B without the suffix: equal.
+        let b = e(8175, "HY000", format!("{QUOTA}[conn=10485852]"));
+        assert_eq!(cmp(&a, &b, &u), Verdict::BothError);
+        assert_eq!(
+            cmp(&a, &e(8175, "HY000", QUOTA.to_string()), &u),
+            Verdict::BothError
+        );
+        // Another code or SQLSTATE: the message is compared as is (suffix included).
+        let Verdict::Mismatch(d) = cmp(&a, &e(8176, "HY000", format!("{QUOTA}[conn=1]")), &u)
+        else {
+            panic!()
+        };
+        assert!(d.iter().any(|s| s.starts_with("error: message")), "{d:?}");
+        let Verdict::Mismatch(d) = cmp(&a, &e(8175, "42000", format!("{QUOTA}[conn=1]")), &u)
+        else {
+            panic!()
+        };
+        assert!(d.iter().any(|s| s.starts_with("error: message")), "{d:?}");
+        // The rest of the message still counts.
+        for other in [
+            format!("{QUOTA} [conn=1]"),
+            format!("{QUOTA}[conn=1] "),
+            format!("{QUOTA}[conn=1].[conn=2]"),
+            format!("{}[conn=1]", QUOTA.replace("query.", "query!")),
+        ] {
+            assert!(
+                matches!(
+                    cmp(&a, &e(8175, "HY000", other.clone()), &u),
+                    Verdict::Mismatch(_)
+                ),
+                "{other}"
+            );
+        }
     }
 
     #[test]
