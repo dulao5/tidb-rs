@@ -4371,6 +4371,21 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
         );
     }
 
+    // 2b. Dual subquery followed by KV subquery triggers lazy read-TS retry once and must NOT
+    // double-count `preprocess_sub_queries` from the discarded first attempt (expected 2, not 3).
+    {
+        let (_cols, rows) = run_text(
+            &mut s,
+            "SELECT EXISTS (SELECT 1), EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1)",
+        )
+        .unwrap();
+        assert_eq!(rows, vec![vec!["1", "1"]]);
+        assert_eq!(
+            s.core.sctx.vars.preprocess_sub_queries, 2,
+            "retry must restore preprocess_sub_queries so dual subqueries are not double-counted"
+        );
+    }
+
     // 3. EXPLAIN evaluates uncorrelated EXISTS during optimization (tidb_opt_enable_non_eval_scalar_subquery=OFF).
     let (_ecols, erows) = run_text(
         &mut s,

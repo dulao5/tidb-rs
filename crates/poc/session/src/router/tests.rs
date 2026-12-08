@@ -615,6 +615,8 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM t GROUP BY c HAVING EXISTS (SELECT 1 FROM u)",
         "SELECT GROUP_CONCAT(c ORDER BY (SELECT 1)) FROM t",
         "SELECT c FROM t WHERE id > ANY (SELECT id FROM u)",
+        // `@@tidb_current_ts` without a subquery stays on the new stack.
+        "SELECT @@tidb_current_ts",
         "USE test",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
@@ -686,6 +688,35 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM t WHERE id IN (SELECT id FROM u UNION SELECT id FROM v)",
             Reason::Ast("set operation"),
+        ),
+        // `@@tidb_current_ts` combined with any subquery stays on the PoC so lazy read-TS
+        // retry cannot expose an activated transaction TS to expressions planned before the
+        // first KV subquery.
+        (
+            "SELECT @@tidb_current_ts > 0, EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("tidb_current_ts with subquery"),
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 FROM dual WHERE @@tidb_current_ts > 0), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("tidb_current_ts with subquery"),
+        ),
+        (
+            "SELECT @@session.tidb_current_ts, (SELECT 1)",
+            Reason::Ast("tidb_current_ts with subquery"),
+        ),
+        // Side-effecting expressions inside subqueries must remain rejected by the router
+        // precheck so compile-time retry after lazy `GetStmtReadTS` cannot replay side effects.
+        (
+            "SELECT EXISTS (SELECT @a := @a + 1), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("variable"),
+        ),
+        (
+            "SELECT EXISTS (SELECT sleep(0)), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("function not ported"),
+        ),
+        (
+            "SELECT EXISTS (SELECT nextval(seq)), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("function not ported"),
         ),
         (
             "SELECT c FROM t WHERE EXISTS (WITH w AS (SELECT 1) SELECT * FROM w)",
@@ -1770,8 +1801,43 @@ fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
         assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
     }
 
-    // Uncorrelated scalar subquery hits blocked-by:D09.6 (EvalSubqueryFirstRow) before opening:
-    // strict mode returns 1235 blocked-by:D09.6; fallback mode falls back to PoC cleanly.
+    // Uncorrelated EXISTS runs end-to-end on the new stack via EvalSubqueryFirstRow (D09.6 PR 2b).
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+        let (_cols, rows) = decode_encoded_rows(
+            rt.block_on(r.query(&mut p, "SELECT EXISTS (SELECT 1) AS x"))
+                .unwrap(),
+        );
+        assert_eq!(rows, vec![vec![Some("1".to_owned())]], "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
+    }
+
+    // `@@tidb_current_ts` combined with a subquery is rejected by the router precheck:
+    // both strict and fallback modes route it off the new stack (PoC returns 1235 for
+    // subqueries; new stack never runs it).
+    let ts_subq_sql = "SELECT @@tidb_current_ts > 0, EXISTS (SELECT 1)";
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+        assert_eq!(
+            r.route(&parse(ts_subq_sql), &p, false),
+            Route::Poc(Reason::Ast("tidb_current_ts with subquery")),
+            "{mode:?}"
+        );
+        let e = rt.block_on(r.query(&mut p, ts_subq_sql)).unwrap_err();
+        assert_eq!(e.code, 1235, "{mode:?}: {e:?}");
+        assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?}");
+        assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?}");
+        assert!(r.new.session().is_idle(), "{mode:?}");
+    }
+
+    // Uncorrelated scalar subquery evaluates via EvalSubqueryFirstRow and stops at
+    // blocked-by:D12.10 (`PhysicalMaxOneRow`) before opening:
+    // strict mode returns 1235 blocked-by:D12.10; fallback mode falls back to PoC cleanly.
     let blocked_sql = "SELECT (SELECT 1) AS x";
     {
         let mut p = poc();
@@ -1779,7 +1845,7 @@ fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
         let mut r = real(NewStackMode::Strict, &p);
         let e = rt.block_on(r.query(&mut p, blocked_sql)).unwrap_err();
         assert_eq!(e.code, 1235, "{e:?}");
-        assert!(e.message.contains("blocked-by:D09.6"), "{}", e.message);
+        assert!(e.message.contains("blocked-by:D12.10"), "{}", e.message);
         assert!(!p.log.iter().any(|l| l.starts_with("run")));
         assert_eq!(r.new.session().executed_stmts(), 0);
         assert!(r.new.session().is_idle());

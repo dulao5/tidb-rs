@@ -2153,9 +2153,9 @@ impl SessionContext for SessionCore {
                 )) as tidb_sessionctx::exprctx::ExprContextRef
             },
         );
-        let mut base_plan_ctx = tidb_planner::planctx::SessionPlanCtx {
+        tidb_planner::planctx::SessionPlanCtx {
             expr_ctx: self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef,
-            refresh_expr_ctx: Some(Arc::clone(&refresh_expr_ctx)),
+            refresh_expr_ctx: Some(refresh_expr_ctx),
             client: self.sctx.store_wired.then(|| self.sctx.store.get_client()),
             has_dirty_content,
             advise_txn_warmup: None,
@@ -2166,7 +2166,14 @@ impl SessionContext for SessionCore {
             domain_accessor,
             stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
             eval_subquery_first_row: None,
-        };
+        }
+    }
+    // glue: N2 lazy EvalSubqueryFirstRow hook builder
+    fn build_eval_subquery_first_row(
+        &self,
+        base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
+    ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
+        let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
         let sub_shared = SubquerySessionShared {
             store: Arc::clone(&self.sctx.store),
             store_wired: self.sctx.store_wired,
@@ -2191,7 +2198,7 @@ impl SessionContext for SessionCore {
             plan_ctx: base_plan_ctx.clone(),
             read_ts: self.sctx.subquery_read_ts.clone(),
         };
-        let eval_subquery_first_row: tidb_planner::planctx::EvalSubqueryFirstRowFn = Arc::new(
+        Some(Arc::new(
             move |vars: &mut SessionVars,
                   plan: &tidb_planner::PhysicalPlanRef,
                   _is: Option<&tidb_planner::core::preprocess::InfoSchemaHandle>| {
@@ -2209,12 +2216,20 @@ impl SessionContext for SessionCore {
                     {
                         tokio::task::block_in_place(|| handle.block_on(fut))
                     }
-                    _ => futures::executor::block_on(fut),
+                    Ok(_) => {
+                        // On a current-thread tokio runtime, `futures::executor::block_on`
+                        // cannot drive the tokio I/O reactor and would deadlock on a TiKV RPC.
+                        if tidb_planner::physicalop::physical_plan_reads_kv(plan.as_ref()) {
+                            return Err(tidb_base::errors::new(
+                                "EvalSubqueryFirstRow cannot execute a KV subquery on a current-thread tokio runtime",
+                            ));
+                        }
+                        futures::executor::block_on(fut)
+                    }
+                    Err(_) => futures::executor::block_on(fut),
                 }
             },
-        );
-        base_plan_ctx.eval_subquery_first_row = Some(eval_subquery_first_row);
-        base_plan_ctx
+        ))
     }
     // glue: interface method sessiontxn.TxnManager.GetSnapshotWithStmtReadTS
     fn get_snapshot_with_stmt_read_ts(
@@ -3460,6 +3475,9 @@ impl Session {
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
+        let preprocess_sub_queries_before = self.core.sctx.vars.preprocess_sub_queries;
+        let duration_preprocess_sub_query_before =
+            self.core.sctx.vars.duration_preprocess_sub_query;
         let mdl_before: std::collections::HashSet<i64> = self
             .core
             .sctx
@@ -3506,6 +3524,11 @@ impl Session {
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
+                        // Retry planning once with the statement's shared read TS resolved.
+                        // Re-planning re-evaluates any dual subquery planned before the first KV
+                        // subquery; this stays semantically identical to Go because the router
+                        // precheck keeps side-effecting expressions (`@var := ...`, `sleep`,
+                        // `nextval`) and `@@tidb_current_ts`+subquery off the new stack.
                         subquery_read_ts_resolved = true;
                         let ts = match self.core.get_stmt_read_ts().await {
                             Ok(ts) => ts,
@@ -3524,6 +3547,9 @@ impl Session {
                                 .extra_warn_handler
                                 .truncate_warnings(extra_warn_count_before);
                         }
+                        self.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                        self.core.sctx.vars.duration_preprocess_sub_query =
+                            duration_preprocess_sub_query_before;
                         self.core.reset_plan_ctx();
                         pending_stmt = Some(returned_stmt);
                         continue;
@@ -3856,6 +3882,8 @@ impl Session {
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
+        let preprocess_sub_queries_before = core.sctx.vars.preprocess_sub_queries;
+        let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let (prepare_exec, res) = loop {
@@ -3870,6 +3898,8 @@ impl Session {
             };
             if !subquery_read_ts_resolved && tidb_executor::select::is_subquery_needs_read_ts(&err)
             {
+                // Retry PREPARE once with the statement's shared read TS resolved (see retry
+                // safety invariant in `Session::execute_stmt_started`).
                 subquery_read_ts_resolved = true;
                 let ts = match core.get_stmt_read_ts().await {
                     Ok(ts) => ts,
@@ -3884,6 +3914,8 @@ impl Session {
                         .extra_warn_handler
                         .truncate_warnings(extra_warn_count_before);
                 }
+                core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
                 core.reset_plan_ctx();
                 continue;
             }
