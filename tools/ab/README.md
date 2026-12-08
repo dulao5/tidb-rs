@@ -56,7 +56,8 @@ parameters):
   EXECUTE that falls back to the PoC must carry the new stack's PREPARE metadata,
   vertical-slice plan §4.7).
 - errors: both fail with the same code, SQLSTATE and message => `both_error` (counts as
-  agreement); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer or one
+  agreement; with the same code and SQLSTATE a trailing `[conn=<digits>]`, Go's connection id,
+  is removed from both messages first, tolerance T7); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer or one
   of the prototype's fixed answers in `prototype-not-supported.txt`) while A did not answer the
   same 1235 => `unsupported` (tolerance T1; A answering 1235 with another text counts the same); any other 1235 is a normal error; anything else (one side errors, another code / SQLSTATE / message, connection errors,
   timeouts) => `mismatch`.

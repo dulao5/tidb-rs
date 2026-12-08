@@ -1,0 +1,9 @@
+# T7 removes [conn=<digits>] only at the very end of the message: elsewhere it is compared.
+sql: SELECT * FROM t
+class: unordered
+verdict: mismatch
+diff: error: message
+[a_error]
+8175|HY000|Out Of Memory Quota![conn=2097154] query cancelled
+[b_error]
+8175|HY000|Out Of Memory Quota![conn=10485852] query cancelled

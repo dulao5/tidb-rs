@@ -1,0 +1,10 @@
+# T7 applies only with the same code and SQLSTATE: another code compares the whole message.
+sql: SELECT * FROM t
+class: unordered
+verdict: mismatch
+diff: error: code A=8175 B=8176
+diff: error: message
+[a_error]
+8175|HY000|Your query has been cancelled due to exceeding the allowed memory limit for a single SQL query. Please try narrowing your query scope or increase the tidb_mem_quota_query limit and try again.[conn=2097154]
+[b_error]
+8176|HY000|Your query has been cancelled due to exceeding the allowed memory limit for a single SQL query. Please try narrowing your query scope or increase the tidb_mem_quota_query limit and try again.[conn=10485852]
