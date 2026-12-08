@@ -229,7 +229,7 @@ impl LogicalPlan for LogicalCTE {
         opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
         if let Some(top_n_id) = top_n {
-            return Ok(LogicalTopN::attach_child(ctx, top_n_id, this, opt));
+            return Ok(LogicalTopN::attach_child_to(ctx, top_n_id, this, self, opt));
         }
         Ok(this)
     }

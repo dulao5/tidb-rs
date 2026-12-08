@@ -576,6 +576,8 @@ pub struct StatementContext {
     pub disk_tracker: Option<Arc<Tracker>>,
     /// UsedStatsInfo records the stats used during the query (physical table id -> UsedStatsInfoForTable).
     used_stats_info: OnceLock<Arc<UsedStatsInfo>>,
+    /// `CTEStorageMap`: weak/type-erased registry of CTE storage leases for `resetCTEStorageMap`.
+    cte_storage_map: Mutex<Option<Box<dyn Any + Send + Sync>>>,
     /// Reusable unshared memory tracker & its default `LogOnExceed` action (Go `sc.cache`, #685 / I1).
     cached_mem_tracker: Option<Arc<Tracker>>,
     cached_mem_log_action: Option<Arc<LogOnExceed>>,
@@ -731,6 +733,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         mem_tracker: None,
         disk_tracker: None,
         used_stats_info: OnceLock::new(),
+        cte_storage_map: Mutex::new(None),
         cached_mem_tracker: None,
         cached_mem_log_action: None,
         cached_disk_tracker: None,
@@ -936,6 +939,7 @@ impl StatementContext {
             mem_tracker,
             disk_tracker,
             used_stats_info,
+            cte_storage_map,
             cached_mem_tracker,
             cached_mem_log_action: _, // released when recycled mem_tracker drops its hard-limit action
             cached_disk_tracker,
@@ -1099,7 +1103,24 @@ impl StatementContext {
         recycle_tracker(mem_tracker, cached_mem_tracker);
         recycle_tracker(disk_tracker, cached_disk_tracker);
         *used_stats_info = OnceLock::new();
+        *lock(cte_storage_map) = None;
         true
+    }
+
+    /// Reads/mutates the type-erased `CTEStorageMap` slot (`Go: sc.CTEStorageMap`).
+    // glue: typed accessor for StatementContext.CTEStorageMap
+    pub fn with_cte_storage_map<R>(
+        &self,
+        f: impl FnOnce(&mut Option<Box<dyn Any + Send + Sync>>) -> R,
+    ) -> R {
+        let mut guard = lock(&self.cte_storage_map);
+        f(&mut guard)
+    }
+
+    /// Takes and clears `CTEStorageMap` (`Go: sc.CTEStorageMap = nil` in `resetCTEStorageMap`).
+    // glue: take/clear StatementContext.CTEStorageMap
+    pub fn take_cte_storage_map(&self) -> Option<Box<dyn Any + Send + Sync>> {
+        lock(&self.cte_storage_map).take()
     }
 
     /// ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the

@@ -133,6 +133,15 @@ use crate::sortexec::topn::new_top_n_exec;
 /// `placement.DCLabelKey` (`pkg/ddl/placement/common.go`): the store label of a zone.
 const DCLabelKey: &str = "zone";
 
+/// `CTEStorages` stores `resTbl`, `iterInTbl` (via [`crate::cteutil::CteStorageLease`]),
+/// and the shared [`crate::cte::CteProducer`] for all `CTEExec` / `CTETableReaderExec`
+/// referencing the same materialized CTE within one statement.
+// go: CTEStorages L2 (RAII CteStorageLease + Arc<AsyncMutex<CteProducer>>)
+struct CteStorages {
+    lease: Arc<crate::cteutil::CteStorageLease>,
+    producer: Option<Arc<tokio::sync::Mutex<crate::cte::CteProducer>>>,
+}
+
 /// executorBuilder builds an Executor from a Plan.
 /// The InfoSchema must not change during execution.
 ///
@@ -157,6 +166,8 @@ pub struct ExecutorBuilder {
     pub data_reader_ts: u64,
     /// Used when building MPPGather.
     pub encounter_union_scan: bool,
+    /// Shared CTE storages indexed by `CTEClass.id_for_storage` during one build pass.
+    cte_storage_map: HashMap<isize, CteStorages>,
 }
 
 // go: newExecutorBuilder L1 [M-GOCTX]
@@ -180,6 +191,7 @@ pub fn new_executor_builder(
         for_data_reader_builder: false,
         data_reader_ts: 0,
         encounter_union_scan: false,
+        cte_storage_map: HashMap::new(),
     }
 }
 
@@ -311,6 +323,32 @@ impl ExecutorBuilder {
                 return None;
             };
             return self.build_union_all(sctx, union_all).await;
+        }
+        if v.kind() == PhysicalKind::CTE {
+            // b.buildCTE(v): `case *plannercore.PhysicalCTE`.
+            let Some(cte) = v
+                .as_any()
+                .downcast_ref::<tidb_planner::core::physical_plans::PhysicalCTE>()
+            else {
+                self.err = Some(Error::plain(
+                    "a CTE plan that is not a *core.PhysicalCTE".to_owned(),
+                ));
+                return None;
+            };
+            return self.build_cte(sctx, cte).await;
+        }
+        if v.kind() == PhysicalKind::CTETable {
+            // b.buildCTETableReader(v): `case *plannercore.PhysicalCTETable`.
+            let Some(cte_tbl) = v
+                .as_any()
+                .downcast_ref::<tidb_planner::core::physical_plans::PhysicalCTETable>()
+            else {
+                self.err = Some(Error::plain(
+                    "a CTETable plan that is not a *core.PhysicalCTETable".to_owned(),
+                ));
+                return None;
+            };
+            return self.build_cte_table_reader(sctx, cte_tbl);
         }
         if v.kind() == PhysicalKind::HashAgg {
             // b.buildHashAgg(v): `case *plannercore.PhysicalHashAgg`.
@@ -516,6 +554,8 @@ impl ExecutorBuilder {
             PhysicalKind::Sort
             | PhysicalKind::TopN
             | PhysicalKind::UnionAll
+            | PhysicalKind::CTE
+            | PhysicalKind::CTETable
             | PhysicalKind::HashAgg
             | PhysicalKind::StreamAgg
             | PhysicalKind::TableReader
@@ -1360,6 +1400,192 @@ impl ExecutorBuilder {
         Some(Box::new(crate::unionexec::UnionExec::new(
             base,
             concurrency,
+        )))
+    }
+
+    /// `buildCTE` builds a [`crate::cte::CTEExec`] for a `PhysicalCTE`, sharing storage and
+    /// producer state across all consumers referencing the same `id_for_storage`.
+    // go: executorBuilder.buildCTE L1 [M-LOCK]
+    async fn build_cte(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalCTE,
+    ) -> Option<Box<dyn Executor>> {
+        use tidb_planner::PhysicalPlan as _;
+        self.ti.use_non_recursive.store(true, Ordering::Relaxed);
+        if v.recur_plan.is_some() {
+            self.ti.use_recursive.store(true, Ordering::Relaxed);
+        }
+
+        let (id_for_storage, is_distinct, has_limit, limit_beg, limit_end) = {
+            let cls = v.cte.lock();
+            (
+                cls.id_for_storage,
+                cls.is_distinct,
+                cls.has_limit,
+                cls.limit_beg,
+                cls.limit_end,
+            )
+        };
+
+        let producer = if let Some(existing) = self.cte_storage_map.get(&id_for_storage) {
+            match &existing.producer {
+                Some(p) => Arc::clone(p),
+                None => {
+                    self.err = Some(Error::plain(format!(
+                        "CTE producer for id {id_for_storage} is not initialized"
+                    )));
+                    return None;
+                }
+            }
+        } else {
+            let Some(seed_plan) = &v.seed_plan else {
+                self.err = Some(Error::plain("cte.seedPlan cannot be nil".to_owned()));
+                return None;
+            };
+
+            let mut cor_cols =
+                tidb_planner::core::rule_decorrelate::extract_outer_apply_correlated_cols(
+                    seed_plan,
+                );
+            let seed_exec = Box::pin(self.build(sctx, Some(seed_plan))).await;
+            if self.err.is_some() {
+                return None;
+            }
+            let seed_exec = seed_exec?;
+
+            let chk_size = sctx.get_session_vars().max_chunk_size.max(1) as usize;
+            let tps: Vec<tidb_parser::types::FieldType> = seed_exec
+                .ret_field_types()
+                .iter()
+                .map(|ft| (**ft).clone())
+                .collect();
+            let lease = match crate::cteutil::CteStorageLease::open(tps, chk_size) {
+                Ok(l) => l,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+
+            // Register weak lease on StatementContext for `reset_cte_storage_map` at finish.
+            let weak_lease = Arc::downgrade(&lease);
+            sctx.get_session_vars()
+                .stmt_ctx()
+                .with_cte_storage_map(|slot| {
+                    let list = slot
+                        .get_or_insert_with(|| {
+                            Box::new(Vec::<std::sync::Weak<crate::cteutil::CteStorageLease>>::new())
+                        })
+                        .downcast_mut::<Vec<std::sync::Weak<crate::cteutil::CteStorageLease>>>()
+                        .expect("CTEStorageMap holds Vec<Weak<CteStorageLease>>");
+                    list.push(weak_lease);
+                });
+
+            self.cte_storage_map.insert(
+                id_for_storage,
+                CteStorages {
+                    lease: Arc::clone(&lease),
+                    producer: None,
+                },
+            );
+
+            // Build recursive part (may call `build_cte_table_reader` referencing `cte_storage_map`).
+            let recursive_exec = if let Some(recur_plan) = &v.recur_plan {
+                let rec = Box::pin(self.build(sctx, Some(recur_plan))).await;
+                if self.err.is_some() {
+                    return None;
+                }
+                cor_cols.extend(
+                    tidb_planner::core::rule_decorrelate::extract_outer_apply_correlated_cols(
+                        recur_plan,
+                    ),
+                );
+                rec
+            } else {
+                None
+            };
+
+            let sel = if is_distinct {
+                (0..chk_size).collect()
+            } else {
+                Vec::new()
+            };
+
+            let empty_eval_state = EvalState::new();
+            let cor_col_hash_codes: Vec<Vec<u8>> = cor_cols
+                .iter()
+                .map(|c| crate::cte::get_cor_col_hash_code(c, &empty_eval_state))
+                .collect();
+
+            let vars = sctx.get_session_vars();
+            let stmt_ctx = vars.stmt_ctx();
+            let stmt_mem_tracker = stmt_ctx.mem_tracker.clone().unwrap_or_else(|| {
+                tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForCTEStorage, -1)
+            });
+            let stmt_disk_tracker = stmt_ctx.disk_tracker.clone().unwrap_or_else(|| {
+                tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForCTEStorage, -1)
+            });
+            let producer = Arc::new(tokio::sync::Mutex::new(crate::cte::CteProducer::new(
+                crate::cte::CteProducerInit {
+                    seed_exec: Some(seed_exec),
+                    recursive_exec,
+                    lease,
+                    is_distinct,
+                    sel,
+                    has_limit,
+                    limit_beg,
+                    limit_end,
+                    type_ctx: stmt_ctx.type_ctx(),
+                    cte_max_recursion_depth: vars.cte_max_recursion_depth,
+                    stmt_mem_tracker,
+                    stmt_disk_tracker,
+                    cor_cols,
+                    cor_col_hash_codes,
+                },
+            )));
+            if let Some(entry) = self.cte_storage_map.get_mut(&id_for_storage) {
+                entry.producer = Some(Arc::clone(&producer));
+            }
+            producer
+        };
+
+        let base = new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::cte::CTEExec::new(base, producer)))
+    }
+
+    /// `buildCTETableReader` builds a [`crate::cte_table_reader::CTETableReaderExec`] reading
+    /// the `iter_in_tbl` storage registered by the enclosing `build_cte`.
+    // go: executorBuilder.buildCTETableReader L1
+    fn build_cte_table_reader(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalCTETable,
+    ) -> Option<Box<dyn Executor>> {
+        use tidb_planner::PhysicalPlan as _;
+        let Some(storages) = self.cte_storage_map.get(&v.id_for_storage) else {
+            self.err = Some(tidb_base::errors::errorf(
+                "iterInTbl should already be set up by CTEExec(id: %d)",
+                &[tidb_base::gofmt::Arg::from(v.id_for_storage)],
+            ));
+            return None;
+        };
+        let base = new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::cte_table_reader::CTETableReaderExec::new(
+            base,
+            Arc::clone(storages.lease.iter_in_tbl()),
         )))
     }
 
@@ -2483,6 +2709,7 @@ impl ExecutorBuilder {
             for_data_reader_builder: true,
             data_reader_ts: ts,
             encounter_union_scan: self.encounter_union_scan,
+            cte_storage_map: HashMap::new(),
         }
     }
 

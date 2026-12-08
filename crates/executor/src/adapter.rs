@@ -184,9 +184,15 @@ impl RecordSet {
                 result = exec::close(e).await;
             }
             self.schema = live;
-            // resetCTEStorageMap: the CTE storages are created by the CTE executors only,
-            // which are not ported: there is nothing to reset.
-            // log-skip: recordSet.Finish:205 CTE storage map is unported (CTE executors not ported)
+            if let Err(cte_err) = reset_cte_storage_map(sctx) {
+                tidb_base::log_error!(
+                    "got error when reset cte storage, should check if the spill disk file deleted or not",
+                    "error" => &cte_err,
+                );
+                if result.is_ok() {
+                    result = Err(cte_err);
+                }
+            }
             let executor = self.executor.take();
             if let (Some(cache), Some(mut e)) = (self.point_get_cache.take(), executor) {
                 // The session writes the statement context after this (`FinishExecuteStmt`):
@@ -277,6 +283,24 @@ fn execute_sql_panic_fields<'a>(
 
 /// `errors.Join(errs...)`: `None` for none, the messages joined by newlines otherwise.
 // go-std: errors.Join L1
+/// `resetCTEStorageMap` closes all CTE storage leases registered on the statement context
+/// and clears `StmtCtx.cte_storage_map`.
+// go: resetCTEStorageMap L1 [M-LOCK]
+pub(crate) fn reset_cte_storage_map(sctx: &dyn SessionContext) -> Result<(), Error> {
+    let Some(raw) = sctx.get_session_vars().stmt_ctx().take_cte_storage_map() else {
+        return Ok(());
+    };
+    let leases = raw
+        .downcast::<Vec<std::sync::Weak<crate::cteutil::CteStorageLease>>>()
+        .map_err(|_| Error::plain("type assertion for CTEStorageMap failed"))?;
+    for weak in *leases {
+        if let Some(lease) = weak.upgrade() {
+            lease.close()?;
+        }
+    }
+    Ok(())
+}
+
 fn join_errors(errs: &[Error]) -> Option<Error> {
     match errs {
         [] => None,
@@ -356,8 +380,8 @@ fn truncate_bytes(s: &str, n: usize) -> String {
 /// The partition and account-lock telemetry are the DDL / user statements' (not ported).
 #[derive(Debug, Default)]
 pub struct TelemetryInfo {
-    pub use_non_recursive: bool,
-    pub use_recursive: bool,
+    pub use_non_recursive: std::sync::atomic::AtomicBool,
+    pub use_recursive: std::sync::atomic::AtomicBool,
     pub use_multi_schema_change: bool,
     pub use_exchange_partition: bool,
     pub use_flashback_to_cluster: bool,
@@ -636,6 +660,7 @@ impl ExecStmt {
     ) -> Result<Option<RecordSet>, Error> {
         let mut res = self.exec_inner(sctx).await;
         if let Err(err) = &mut res {
+            let _ = reset_cte_storage_map(sctx);
             if (tidb_base::dbterror::exeerrors::ErrMemoryExceedForQuery.equal(err)
                 || tidb_base::dbterror::exeerrors::ErrMemoryExceedForInstance.equal(err))
                 && let Err(kill_err) = sctx.sql_killer().handle_signal()
@@ -818,11 +843,17 @@ impl ExecStmt {
                     Err(blocked("X", "DML in a pessimistic transaction")),
                 );
             }
-            let r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
+            let mut r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
             if handled {
-                // Go adapter.go:864-865: explicitly detach from session root (`children` holds
-                // strong `Arc<Tracker>` references, so dropping `StatementContext` does not detach).
+                // Go adapter.go:864-866: explicitly detach from session root (`children` holds
+                // strong `Arc<Tracker>` references, so dropping `StatementContext` does not detach)
+                // and close any CTE storage leases.
                 sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
+                if let Err(cte_err) = reset_cte_storage_map(sctx)
+                    && r.is_ok()
+                {
+                    r = Err(cte_err);
+                }
             }
             return (handled, r);
         }
@@ -833,8 +864,13 @@ impl ExecStmt {
             // Currently this is only for the "DO" statement. Take "DO 1, @a=2;" as an example:
             // the Projection has two expressions and two columns in the schema, but we should
             // not return the result of the two expressions.
-            let r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
+            let mut r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
             sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
+            if let Err(cte_err) = reset_cte_storage_map(sctx)
+                && r.is_ok()
+            {
+                r = Err(cte_err);
+            }
             return (true, r);
         }
 
