@@ -2398,6 +2398,49 @@ impl PhysicalPlan for PhysicalMaxOneRow {
     }
 }
 
+/// PhysicalUnionAll is the physical operator of UnionAll.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalUnionAll {
+    /// Embedded `PhysicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+    /// Whether this UnionAll executes on TiFlash MPP.
+    pub mpp: bool,
+}
+
+impl PhysicalPlan for PhysicalUnionAll {
+    crate::physical_plan_boilerplate!(UnionAll, sp);
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalUnionAll.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalUnionAll::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached.
+    // glue: A3 spec §3.3
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalUnionAll.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let sp = self.sp.clone_with_self()?;
+        Ok(Arc::new(PhysicalUnionAll { sp, mpp: self.mpp }))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalUnionAll.
+    // go: PhysicalUnionAll.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.sp.memory_usage() + SIZE_OF_BOOL
+    }
+}
+
 /// NewPhysicalHashJoin creates a new PhysicalHashJoin from LogicalJoin.
 // go: NewPhysicalHashJoin L1 [M-CTX]
 pub fn new_physical_hash_join(

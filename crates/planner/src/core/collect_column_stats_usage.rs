@@ -25,7 +25,7 @@ use crate::arena::PlanId;
 use crate::base::{LogicalKind, LogicalPlan};
 use crate::logicalop::{
     DataSource, LogicalAggregation, LogicalApply, LogicalJoin, LogicalProjection, LogicalSelection,
-    LogicalSort, LogicalTopN, LogicalWindow,
+    LogicalSort, LogicalTopN, LogicalUnionAll, LogicalWindow,
 };
 use crate::planctx::PlanCtx;
 
@@ -251,6 +251,24 @@ impl ColumnStatsUsageCollector {
         self.add_predicate_columns_from_expressions(&exprs, false);
     }
 
+    // go: columnStatsUsageCollector.collectPredicateColumnsForUnionAll L1 [M-PLAN]
+    fn collect_predicate_columns_for_union_all(&mut self, ctx: &PlanCtx<'_>, p: &LogicalUnionAll) {
+        // statistics of the ith column of UnionAll come from statistics of the ith column of each child.
+        let children = p.children();
+        let schemas: Vec<_> = children
+            .iter()
+            .map(|&ch| ctx.arena.get(ch).schema(&ctx.arena))
+            .collect();
+        let mut related_cols = Vec::with_capacity(children.len());
+        for (i, col) in p.schema(&ctx.arena).columns.iter().enumerate() {
+            related_cols.clear();
+            for schema in &schemas {
+                related_cols.push(Arc::clone(&schema.columns[i]));
+            }
+            self.update_col_map(col, &related_cols);
+        }
+    }
+
     /// collectFromPlan will dive into the tree to collect base column stats usage, in this
     /// process we also make the use of the dive process down to passing the parent
     /// operator's column groups requirement to notify the underlying datasource to maintain
@@ -467,6 +485,13 @@ impl ColumnStatsUsageCollector {
                 for cor_col in &x.cor_cols {
                     self.add_predicate_column(&cor_col.column, false);
                 }
+            }
+            LogicalKind::UnionAll => {
+                let x = node
+                    .as_any()
+                    .downcast_ref::<LogicalUnionAll>()
+                    .expect("LogicalUnionAll");
+                self.collect_predicate_columns_for_union_all(ctx, x);
             }
             LogicalKind::Sort => {
                 let x = node

@@ -293,12 +293,22 @@ fn build_is() -> Arc<MockIs> {
                 "root",
                 None,
             ),
-            // View with unported inner feature (UNION -> blocked-by:D09.5).
+            // View with UNION (set operation, D09.5).
             make_view(
                 29,
                 "v_union",
                 &["a"],
                 "SELECT `a` FROM `test`.`t1` UNION SELECT `a` FROM `test`.`t2`",
+                SecurityDefiner,
+                "root",
+                None,
+            ),
+            // View with unported inner feature (CTE WITH -> blocked-by:D09.5).
+            make_view(
+                31,
+                "v_cte",
+                &["a"],
+                "WITH `c` AS (SELECT `a` FROM `test`.`t1`) SELECT `a` FROM `c`",
                 SecurityDefiner,
                 "root",
                 None,
@@ -571,8 +581,14 @@ fn view_errors_recursive_broken_mismatch_and_unported_boundary() {
     let err = plan_sql(None, "SELECT * FROM v_col_mismatch", false, None).unwrap_err();
     assert_eq!(err.code(), 1356, "{err}");
 
-    // Unported inner feature (UNION -> D09.5) must stay blocked-by:D09.5, not ErrViewInvalid.
-    let err = plan_sql(None, "SELECT * FROM v_union", false, None).unwrap_err();
+    // View wrapping UNION now plans cleanly.
+    let (p, names) = plan_sql(None, "SELECT * FROM v_union", false, None).unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].col_name.l, "a");
+    assert_eq!(p.tp(), "HashAgg");
+
+    // Unported inner feature (CTE WITH -> D09.5) must stay blocked-by:D09.5, not ErrViewInvalid.
+    let err = plan_sql(None, "SELECT * FROM v_cte", false, None).unwrap_err();
     assert_eq!(blocked_by(&err), Some("D09.5"), "{err}");
 }
 

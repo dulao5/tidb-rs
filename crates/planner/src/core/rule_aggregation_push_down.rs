@@ -24,7 +24,7 @@ use tidb_expression::aggregation::{
     AggFuncDesc, AggFunctionMode, is_all_first_row, new_agg_func_desc,
 };
 use tidb_expression::util::{
-    column_substitute_impl, exprs_has_side_effects, extract_columns,
+    column_substitute, column_substitute_impl, exprs_has_side_effects, extract_columns,
     extract_columns_from_expressions,
 };
 use tidb_expression::{
@@ -35,9 +35,11 @@ use tidb_parser::ast::funcs as ast;
 use crate::arena::PlanId;
 use crate::base::{LogicalKind, LogicalOptRule, LogicalPlan};
 use crate::core::rule::rule_build_key_info::build_key_info;
-use crate::core::rule_aggregation_elimination::AggregationEliminateChecker;
+use crate::core::rule_aggregation_elimination::{AggregationEliminateChecker, convert_agg_to_proj};
 use crate::core::task::{AggInfo, build_final_mode_aggregation};
-use crate::logicalop::{JoinType, LogicalAggregation, LogicalJoin, LogicalProjection};
+use crate::logicalop::{
+    JoinType, LogicalAggregation, LogicalJoin, LogicalProjection, LogicalUnionAll,
+};
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
 use crate::util::logicaltrace::{TraceId, trace_id};
@@ -71,6 +73,26 @@ impl AggregationPushDownSolver {
             | ast::AggFuncStddevSamp => false,
             ast::AggFuncMax | ast::AggFuncMin | ast::AggFuncFirstRow => true,
             ast::AggFuncSum | ast::AggFuncCount => !fun.has_distinct,
+            _ => false,
+        }
+    }
+
+    // go: AggregationPushDownSolver.isDecomposableWithUnion L1
+    fn is_decomposable_with_union(&self, fun: &AggFuncDesc) -> bool {
+        if !fun.order_by_items.is_empty() {
+            return false;
+        }
+        match fun.base.name.as_str() {
+            ast::AggFuncGroupConcat
+            | ast::AggFuncVarPop
+            | ast::AggFuncJsonArrayagg
+            | ast::AggFuncApproxPercentile
+            | ast::AggFuncJsonObjectAgg => false,
+            ast::AggFuncMax | ast::AggFuncMin | ast::AggFuncFirstRow => true,
+            ast::AggFuncSum
+            | ast::AggFuncCount
+            | ast::AggFuncAvg
+            | ast::AggFuncApproxCountDistinct => true,
             _ => false,
         }
     }
@@ -597,6 +619,140 @@ impl AggregationPushDownSolver {
         Some(pushed_agg)
     }
 
+    /// pushAggCrossUnion pushes a partial aggregation down to one child of `LogicalUnionAll`.
+    /// If the child's unique keys already satisfy the group-by columns, converts the pushed agg to a projection.
+    // go: AggregationPushDownSolver.pushAggCrossUnion L1 [M-PLAN, M-CTX]
+    fn push_agg_cross_union(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        agg: &LogicalAggregation,
+        union_schema: &Schema,
+        union_child: PlanId,
+    ) -> Result<PlanId, Error> {
+        let child_schema = ctx.arena.get(union_child).schema(&ctx.arena).clone_schema();
+        let child_col_exprs = column2_exprs(&child_schema.columns);
+        let mut new_agg_funcs = Vec::with_capacity(agg.agg_funcs.len() + agg.group_by_items.len());
+        for agg_func in &agg.agg_funcs {
+            let mut new_agg_func = agg_func.clone_desc();
+            let mut new_args = Vec::with_capacity(new_agg_func.base.args.len());
+            for arg in &new_agg_func.base.args {
+                new_args.push(column_substitute(
+                    ctx.expr_ctx.as_ref(),
+                    arg,
+                    union_schema,
+                    &child_col_exprs,
+                ));
+            }
+            new_agg_func.base.args = new_args;
+            new_agg_funcs.push(new_agg_func);
+        }
+        let mut new_gby_items = Vec::with_capacity(agg.group_by_items.len());
+        let first_row_mode = agg
+            .agg_funcs
+            .first()
+            .map_or(AggFunctionMode::Partial1Mode, |f| f.mode);
+        for gby_expr in &agg.group_by_items {
+            let new_expr = column_substitute(
+                ctx.expr_ctx.as_ref(),
+                gby_expr,
+                union_schema,
+                &child_col_exprs,
+            );
+            new_gby_items.push(new_expr);
+            let mut first_row = new_agg_func_desc(
+                ctx.expr_ctx.as_ref(),
+                ast::AggFuncFirstRow,
+                vec![Arc::clone(gby_expr)],
+                false,
+            )?;
+            first_row.mode = first_row_mode;
+            new_agg_funcs.push(first_row);
+        }
+        let mut new_agg =
+            LogicalAggregation::init(new_agg_funcs, new_gby_items, ctx, agg.query_block_offset());
+        new_agg.prefer_agg_type = agg.prefer_agg_type;
+        new_agg.prefer_agg_to_cop = agg.prefer_agg_to_cop;
+        let agg_schema = agg.schema(&ctx.arena).clone_schema();
+        new_agg.sp.set_schema(Some(agg_schema.clone_schema()));
+
+        let tmp_schema = new_schema(new_agg.get_group_by_cols());
+        for key in &child_schema.keys {
+            if tmp_schema.columns_indices(key).is_some() {
+                if let Some(mut proj) = convert_agg_to_proj(ctx, &new_agg, &agg_schema)? {
+                    proj.set_children(vec![union_child]);
+                    return Ok(ctx.arena.alloc(Box::new(proj)));
+                }
+                break;
+            }
+        }
+        new_agg.set_children(vec![union_child]);
+        Ok(ctx.arena.alloc(Box::new(new_agg)))
+    }
+
+    // go: AggregationPushDownSolver.tryAggPushDownForUnion L1 [M-PLAN, M-CTX]
+    fn try_agg_push_down_for_union(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        union_id: PlanId,
+        agg_id: PlanId,
+        opt: &LogicalOptimizeOp,
+    ) -> Result<(), Error> {
+        {
+            let agg = ctx
+                .arena
+                .downcast_ref::<LogicalAggregation>(agg_id)
+                .expect("a LogicalAggregation");
+            for agg_func in &agg.agg_funcs {
+                if !self.is_decomposable_with_union(agg_func) {
+                    return Ok(());
+                }
+            }
+        }
+        let Some(mut pushed_agg) = self.split_partial_agg(ctx, agg_id) else {
+            return Ok(());
+        };
+        for agg_func in &mut pushed_agg.agg_funcs {
+            if agg_func.mode == AggFunctionMode::CompleteMode {
+                agg_func.mode = AggFunctionMode::Partial1Mode;
+            } else if agg_func.mode == AggFunctionMode::FinalMode {
+                agg_func.mode = AggFunctionMode::Partial2Mode;
+            }
+        }
+
+        let (union_schema, union_children) = {
+            let union = ctx
+                .arena
+                .downcast_ref::<LogicalUnionAll>(union_id)
+                .expect("a LogicalUnionAll");
+            (
+                union.schema(&ctx.arena).clone_schema(),
+                union.children().to_vec(),
+            )
+        };
+        let mut new_children = Vec::with_capacity(union_children.len());
+        for child in union_children {
+            let new_child = self.push_agg_cross_union(ctx, &pushed_agg, &union_schema, child)?;
+            new_children.push(new_child);
+        }
+        let new_union_schema = new_schema(
+            ctx.arena
+                .get(new_children[0])
+                .schema(&ctx.arena)
+                .clone_schema()
+                .columns,
+        );
+        {
+            let union = ctx
+                .arena
+                .downcast_mut::<LogicalUnionAll>(union_id)
+                .expect("a LogicalUnionAll");
+            union.sp.set_schema(Some(new_union_schema));
+            union.set_children(new_children);
+        }
+        append_agg_push_down_across_union_trace_step(ctx, union_id, agg_id, opt);
+        Ok(())
+    }
+
     /// The join branch of `aggPushDown` (Go lines 495-559): pushes the decomposable aggregate
     /// functions to the two sides of the join, then retries the aggregation elimination.
     // go-part: AggregationPushDownSolver.aggPushDown (the join branch) L1 [M-PLAN]
@@ -948,7 +1104,13 @@ impl AggregationPushDownSolver {
                     }
                     _ => {}
                 }
-                // LogicalUnionAll / LogicalPartitionUnionAll pushdown waits for D09.5 & D09.9 Part 3.
+                // After merging any underlying Projection into Agg, check whether the child is now a LogicalUnionAll.
+                let cur_child = ctx.arena.get(p).children()[0];
+                if ctx.arena.get(cur_child).kind() == LogicalKind::UnionAll
+                    && ctx.vars.allow_agg_push_down
+                {
+                    self.try_agg_push_down_for_union(ctx, cur_child, p, opt)?;
+                }
             }
         }
         let children = ctx.arena.get(p).children().to_vec();
@@ -959,6 +1121,59 @@ impl AggregationPushDownSolver {
         ctx.arena.get_mut(p).set_children(new_children);
         Ok(p)
     }
+}
+
+// go: appendAggPushDownAcrossUnionTraceStep L1 [M-CTX]
+fn append_agg_push_down_across_union_trace_step(
+    ctx: &PlanCtx<'_>,
+    union_id: PlanId,
+    agg_id: PlanId,
+    opt: &LogicalOptimizeOp,
+) {
+    let agg = ctx
+        .arena
+        .downcast_ref::<LogicalAggregation>(agg_id)
+        .expect("a LogicalAggregation");
+    let union = ctx
+        .arena
+        .downcast_ref::<LogicalUnionAll>(union_id)
+        .expect("a LogicalUnionAll");
+    let eval_ctx = ctx.eval_ctx();
+    let reason = || {
+        let mut buffer = format!("{}_{} functions[", agg.tp(), agg.id());
+        for (i, agg_func) in agg.agg_funcs.iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            let s = agg_func.string_with_ctx(&*eval_ctx, RedactLogDisable);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        }
+        buffer.push_str(&format!(
+            "] are decomposable with {}_{}",
+            union.tp(),
+            union.id()
+        ));
+        buffer
+    };
+    let action = || {
+        let mut buffer = format!(
+            "{}_{} pushed down, and {}_{}'s children changed into[",
+            agg.tp(),
+            agg.id(),
+            union.tp(),
+            union.id()
+        );
+        for (i, &child_id) in union.children().iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            let ch = ctx.arena.get(child_id);
+            buffer.push_str(&format!("{}_{}", ch.tp(), ch.id()));
+        }
+        buffer.push(']');
+        buffer
+    };
+    opt.append_step_to_current(union.id() as isize, union.tp(), reason, action);
 }
 
 // go: appendAggPushDownAcrossJoinTraceStep L1 [M-CTX]

@@ -2677,9 +2677,22 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             self.precollect_col_names(&name, Some(col_uid));
             return Ok(());
         }
-        // `*logicalop.LogicalUnionAll` with a table qualifier: UNION is not built yet
-        // (D09.5), so the plan is never one.
+        let is_union_all = self.plan_ctx.as_ref().is_some_and(|pc| {
+            pc.plan
+                .zip(pc.arena())
+                .is_some_and(|(p, a)| a.get(p).kind() == crate::base::LogicalKind::UnionAll)
+        });
         let pc = self.plan_ctx.as_mut().expect("plan ctx");
+        if is_union_all && !v.table.o.is_empty() {
+            return Err(
+                tidb_base::dbterror::plannererrors::ErrTablenameNotAllowedHere
+                    .gen_with_stack_by_args(go_args![
+                        v.table.o.clone(),
+                        "SELECT",
+                        clause_msg(pc.builder.cur_clause)
+                    ]),
+            );
+        }
         if pc.builder.cur_clause == ClauseCode::GlobalOrderByClause {
             pc.builder.cur_clause = ClauseCode::OrderByClause;
         }

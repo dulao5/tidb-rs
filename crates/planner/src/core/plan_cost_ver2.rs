@@ -1194,7 +1194,32 @@ pub fn get_number_of_ranges(pp: &dyn PhysicalPlan) -> isize {
     tot_num_ranges
 }
 
-// `PhysicalUnionAll`, `PhysicalExchangeReceiver`: not ported (see the module doc).
+// `PhysicalExchangeReceiver`: not ported (see the module doc).
+
+impl crate::core::physical_plans::PhysicalUnionAll {
+    /// GetPlanCostVer2 calculates the cost of the plan if it has not been calculated yet and returns the cost.
+    /// plan-cost = sum(child-cost) / concurrency
+    // go: PhysicalUnionAll.GetPlanCostVer2 L1 [M-CTX]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        if let Some(c) = cached_cost(&self.sp.base, option) {
+            return Ok(c);
+        }
+
+        let concurrency = ctx.vars.union_concurrency() as f64;
+        let mut child_costs = Vec::with_capacity(self.children().len());
+        for child in self.children() {
+            let child_cost = child.get_plan_cost_ver2(ctx, task_type, option)?;
+            child_costs.push(child_cost);
+        }
+        let cost = div_cost_ver2(&sum_cost_ver2(&child_costs), concurrency);
+        set_cost(&self.sp.base, cost)
+    }
+}
 
 impl crate::core::physical_plans::PhysicalApply {
     /// GetPlanCostVer2 returns the plan-cost of this sub-plan.

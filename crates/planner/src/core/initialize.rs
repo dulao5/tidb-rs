@@ -30,7 +30,7 @@ use crate::core::physical_plans::{
     PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
     PhysicalMaxOneRow, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow,
     PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
-    PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
+    PhysicalTopN, PhysicalUnionAll, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -249,6 +249,23 @@ impl PhysicalMaxOneRow {
         self.base = new_base_physical_plan(ctx, TypeMaxOneRow, offset);
         self.base.set_children_req_props(props);
         self.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalUnionAll {
+    /// Init initializes PhysicalUnionAll.
+    // go: PhysicalUnionAll.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalUnionAll {
+        self.sp.base = new_base_physical_plan(ctx, "Union", offset);
+        self.sp.base.set_children_req_props(props);
+        self.sp.base.plan.set_stats(stats);
         self
     }
 }

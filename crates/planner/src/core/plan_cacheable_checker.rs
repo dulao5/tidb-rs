@@ -796,7 +796,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::Simple
         | PhysicalKind::ShowNextRowID
         | PhysicalKind::Explain
-        | PhysicalKind::Show => {}
+        | PhysicalKind::Show
+        | PhysicalKind::UnionAll => {}
     }
 
     sub_plans.extend(p.children());

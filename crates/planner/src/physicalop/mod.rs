@@ -133,7 +133,8 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::IndexHashJoin
         | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Apply
-        | PhysicalKind::MaxOneRow => plan
+        | PhysicalKind::MaxOneRow
+        | PhysicalKind::UnionAll => plan
             .children()
             .iter()
             .any(|c| physical_plan_reads_kv(c.as_dyn())),

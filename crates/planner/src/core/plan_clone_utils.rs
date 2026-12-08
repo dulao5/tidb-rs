@@ -12,7 +12,7 @@ use crate::logicalop::logical_aggregation::LogicalAggregation;
 use crate::logicalop::logical_schema_producer::LogicalSchemaProducer;
 use crate::logicalop::{
     DataSource, LogicalJoin, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
-    LogicalTopN,
+    LogicalTopN, LogicalUnionAll,
 };
 use crate::planctx::PlanCtx;
 use crate::util::path::AccessPath;
@@ -33,6 +33,7 @@ pub fn clone_logical_subtree(ctx: &mut PlanCtx<'_>, p: PlanId) -> Option<PlanId>
         LogicalKind::Limit => clone_limit(ctx, p),
         LogicalKind::Sort => clone_sort(ctx, p),
         LogicalKind::TopN => clone_top_n(ctx, p),
+        LogicalKind::UnionAll => clone_union_all(ctx, p),
         _ => None,
     }
 }
@@ -507,4 +508,27 @@ pub fn clone_aggregation(
         no_cop_push_down,
     };
     Some(ctx.arena.alloc(Box::new(clone)))
+}
+
+// glue: cloneLogicalSubtree arm for LogicalUnionAll
+fn clone_union_all(ctx: &mut PlanCtx<'_>, ua_id: PlanId) -> Option<PlanId> {
+    let children = clone_with_children(ctx, ua_id)?;
+    let (tp, offset, orig_stats, schema, output_names) = {
+        let ua = ctx.arena.downcast_ref::<LogicalUnionAll>(ua_id)?;
+        (
+            ua.tp(),
+            ua.query_block_offset(),
+            ua.base.plan.stats_info().cloned(),
+            ua.schema(&ctx.arena).clone_schema(),
+            ua.sp.output_names_opt().cloned(),
+        )
+    };
+    let mut base = new_base_logical_plan(ctx, tp, offset);
+    base.children = children;
+    base.plan.set_stats(orig_stats);
+    let mut sp = LogicalSchemaProducer::new(Some(schema));
+    if let Some(names) = output_names {
+        sp.set_output_names(names);
+    }
+    Some(ctx.arena.alloc(Box::new(LogicalUnionAll { base, sp })))
 }

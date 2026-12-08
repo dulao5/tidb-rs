@@ -483,10 +483,7 @@ impl<'ast> PlanBuilder<'ast> {
                 }
                 self.build_select(ctx, x)
             }
-            Stmt::SetOpr(_) => {
-                // glue: blocked-by:D09.5 (set operations: buildSetOpr)
-                Err(blocked("D09.5", "a set operation (buildSetOpr)"))
-            }
+            Stmt::SetOpr(x) => self.build_set_opr(ctx, x),
             Stmt::Use(raw) => {
                 if raw.db_name.is_empty() {
                     return Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone());
