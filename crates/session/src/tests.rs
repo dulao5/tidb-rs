@@ -6954,7 +6954,7 @@ fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
         hostname: "%".to_owned(),
         ..Default::default()
     });
-    let sql = "SELECT PLAN_HINT FROM information_schema.statements_summary";
+    let sql = "SELECT AVG_TIDB_CPU_TIME FROM information_schema.statements_summary";
     let err = match block_on(s.execute_stmt(parse(sql), sql)) {
         Err(e) => e,
         Ok(_) => panic!("{sql}: expected a boundary error before a record set"),
@@ -6969,6 +6969,102 @@ fn uncollected_summary_column_stops_before_open_and_is_not_summarized() {
     let rows = drain_text(&mut s, &mut rs);
     block_on(rs.close(&mut s)).unwrap();
     assert_eq!(rows, Vec::<Vec<String>>::new());
+}
+
+/// New-stack statements populate `PLAN_HINT` in `information_schema.statements_summary` (with
+/// non-NULL `""` for hintless statements like `SELECT 1`), and `EXPLAIN [ANALYZE] FORMAT='hint'`
+/// returns the single-column `hint` row matching Go v8.5.8 (D14.2 spec §6).
+#[test]
+fn plan_hint_column_is_read_back_from_statements_summary() {
+    use tidb_base::mysql;
+    use tidb_parser::auth::UserIdentity;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "StmtSummaryPlanHint".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Range scan on test.sbtest1 -> TableReader with clustered PK.
+    let range_sql = "SELECT c FROM test.sbtest1 WHERE id BETWEEN 1 AND 10";
+    let mut rs = block_on(s.execute_stmt(parse(range_sql), range_sql))
+        .unwrap_or_else(|e| panic!("{range_sql}: {e}"))
+        .expect("record set");
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    let want_range_hint = "use_index(@`sel_1` `test`.`sbtest1` ), no_order_index(@`sel_1` `test`.`sbtest1` `primary`)";
+    assert_eq!(s.vars().stmt_ctx().get_plan_hint(), (want_range_hint, true));
+
+    // 2. Hintless query (`SELECT 1`) -> empty string "" (not NULL).
+    let const_sql = "SELECT 1";
+    let mut rs = block_on(s.execute_stmt(parse(const_sql), const_sql))
+        .unwrap_or_else(|e| panic!("{const_sql}: {e}"))
+        .expect("record set");
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(s.vars().stmt_ctx().get_plan_hint(), ("", true));
+
+    // Read PLAN_HINT back from statements_summary and verify metadata + non-NULL empty string.
+    let query = "SELECT DIGEST_TEXT, PLAN_HINT, PLAN_HINT IS NULL \
+                 FROM information_schema.statements_summary \
+                 WHERE SCHEMA_NAME = 'stmtsummaryplanhint' \
+                 ORDER BY DIGEST_TEXT";
+    let mut rs = block_on(s.execute_stmt(parse(query), query))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("record set");
+    let fields: Vec<_> = rs
+        .fields(&s)
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.column_name.o.clone(), f.column_type.get_type()))
+        .collect();
+    assert_eq!(fields[1], ("PLAN_HINT".to_owned(), mysql::TypeVarchar));
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["select ?".to_owned(), String::new(), "0".to_owned()],
+            vec![
+                "select `c` from `test` . `sbtest1` where `id` between ? and ?".to_owned(),
+                want_range_hint.to_owned(),
+                "0".to_owned(),
+            ],
+        ]
+    );
+
+    // 3. EXPLAIN FORMAT='hint' and EXPLAIN ANALYZE FORMAT='hint' both return column `hint`.
+    for explain_sql in [
+        format!("EXPLAIN FORMAT = 'hint' {range_sql}"),
+        format!("EXPLAIN ANALYZE FORMAT = 'hint' {range_sql}"),
+    ] {
+        let mut rs = block_on(s.execute_stmt(parse(&explain_sql), &explain_sql))
+            .unwrap_or_else(|e| panic!("{explain_sql}: {e}"))
+            .expect("record set");
+        let col_names: Vec<_> = rs
+            .fields(&s)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.column_name.o.clone())
+            .collect();
+        assert_eq!(col_names, vec!["hint".to_owned()], "{explain_sql}");
+        let rows = drain_text(&mut s, &mut rs);
+        block_on(rs.close(&mut s)).unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![want_range_hint.to_owned()]],
+            "{explain_sql}"
+        );
+    }
 }
 
 /// Runs prepared statement `stmt_id` with `params` to the end; returns `FoundInPlanCache`

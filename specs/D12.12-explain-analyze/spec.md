@@ -29,7 +29,8 @@
 | DML 的 EXPLAIN ANALYZE（`getAnalyzeExecToExecutedNoDelay`、`IsExplainAnalyzeDML`） | `pkg/executor/explain.go:163-169`、`pkg/executor/adapter.go:875-886` | 写路径，X；路由只放开 `EXPLAIN ANALYZE <SELECT>`，DML 仍由原型答 1235 |
 | `FORMAT='true_card_cost'` 的代价校准分支 | `pkg/planner/core/common_plans.go:931-968` | `blocked`，归 `VS-Explain-Misc` |
 | 内存调试模式（`tidb_memory_debug_mode_min_heap_inuse` 与 `tidb_memory_debug_mode_alarm_ratio` 都不为 0） | `explain.go:108-124`、`:182-319`（`memoryDebugModeHandler`、`getHeapProfile`），`common_plans.go:976-982`、`:1000-1006`（"(Total: …)" 与 JSON 的 `totalMemoryConsumed`） | 两个变量都不为 0 时返回 `blocked`（Go runtime 的堆统计与 GC，没有对应物）；为 0 时（默认）照 Go |
-| `FORMAT='hint'`、`'binary'` | `common_plans.go:988-997` | 不带 ANALYZE 时已是 `blocked`（D13.3、D10.9），带 ANALYZE 时相同 |
+| `FORMAT='binary'` | `common_plans.go:993-997` | 不带 ANALYZE 时已是 `blocked`（D10.9），带 ANALYZE 时相同 |
+| `FORMAT='hint'` | `common_plans.go:988-992` | 见 [D14.2 spec](../D14.2-stmtsummary/spec.md) §6（#878）：不带/带 `ANALYZE` 均已解除边界（`ANALYZE` 先执行子计划，再输出单行单列 `hint`） |
 | `EXPLAIN FOR CONNECTION` | `planbuilder.go:5859` 起 | `VS-Explain-Misc` |
 | `FORMAT='cost_trace'`（带不带 ANALYZE 都一样） | `planbuilder.go:5894-5900` 打开优化器 trace | 已有的边界桩：优化器 trace 未移植（`optimizer.rs`，blocked-by:D02.2；点查的快速计划 `point_get_plan.rs`，blocked-by:D10.9）。govec 有 10 条 `cost_trace` 的 analyze 记录（ANALYZE 下唯一多一列 `costFormula` 的格式），Rust 回放按块计数并钉住 |
 | TiFlash / MPP 的执行摘要 | `execdetails.go` TiFlash 部分 | DEF.MPP（ROADMAP §7.1） |

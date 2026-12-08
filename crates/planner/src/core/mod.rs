@@ -14,6 +14,7 @@ pub mod expression_codec_fn;
 pub mod expression_rewriter;
 pub mod find_best_task;
 pub mod flat_plan;
+pub mod hint_utils;
 pub mod index_join_path;
 #[cfg(test)]
 mod index_join_tests;

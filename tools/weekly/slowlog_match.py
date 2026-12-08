@@ -153,6 +153,7 @@ SUMMARY_VALUE_COLS = (
     "STORAGE_MPP",
     "PLAN",
     "BINARY_PLAN",
+    "PLAN_HINT",
 )
 SUMMARY_MAX_COLS = frozenset({
     "MAX_RESULT_ROWS",
@@ -173,8 +174,8 @@ SUMMARY_BOOL_COLS = frozenset({"PREPARED", "PLAN_IN_CACHE", "PLAN_IN_BINDING", "
 SUMMARY_MAX_BOOL_COLS = SUMMARY_BOOL_COLS - {"PLAN_IN_CACHE"}
 SUMMARY_COMPARED_COLS = SUMMARY_COUNTER_COLS + SUMMARY_VALUE_COLS
 # Non-volatile columns refused by tidb-rs as blocked (spec §3.4, §5.6.5): not queried, counted
-# as `blocked` on every paired summary row.
-SUMMARY_BLOCKED_COLS = ("PLAN_HINT",)
+# as `blocked` on every paired summary row. Empty once PLAN_HINT is collected (#878).
+SUMMARY_BLOCKED_COLS = ()
 # Confirmed unstable between two Go v8.5.8 runs (spec §5.7): same counters as Num_cop_tasks /
 # Total_keys / Process_keys in the slow log.
 SUMMARY_NOT_COMPARED = frozenset({"SUM_COP_TASK_NUM", "MAX_TOTAL_KEYS", "MAX_PROCESSED_KEYS"})

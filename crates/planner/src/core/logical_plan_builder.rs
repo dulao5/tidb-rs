@@ -709,11 +709,26 @@ impl<'ast> PlanBuilder<'ast> {
                             .gen_with_stack_by_args(go_args![format!("{other:?}")]));
                     }
                 };
-                let _ = is_table_name;
-
                 if !x.as_name.l().is_empty() {
                     // Non-LATERAL: preserve original behavior — update TblName in place.
                     set_tbl_name_shared(&mut ctx.arena, p, &ci(&x.as_name));
+                }
+                // `TableName` is not a select block, so we do not need to handle it.
+                if !is_table_name
+                    && let Some(block_as_names) = ctx.vars.planner_select_block_as_name.as_mut()
+                    && !block_as_names.is_empty()
+                {
+                    let qb_off = ctx.arena.get(p).query_block_offset();
+                    if qb_off >= 0 && (qb_off as usize) < block_as_names.len() {
+                        let out_names = names_of(&ctx.arena, p);
+                        if let Some(first) = out_names.first() {
+                            block_as_names[qb_off as usize] = crate::hint::HintTable {
+                                db_name: first.db_name.clone(),
+                                table_name: first.tbl_name.clone(),
+                                ..Default::default()
+                            };
+                        }
+                    }
                 }
                 // Duplicate column name in one table is not allowed.
                 // "select * from (select 1, 1) as a;" is duplicate

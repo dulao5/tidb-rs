@@ -4,11 +4,27 @@
 //! `ExtractTableHintsFromStmtNode` and `extractHintWarns`. The binding-related functions
 //! (`ParseHintsSet`, `BindHint`, `CollectHint`, ...) are SQL bindings' (D13.2).
 
+use std::collections::HashSet;
+
 use tidb_base::errno as errcode;
 use tidb_base::terror::ClassParser;
 use tidb_base::{Error, errors};
 use tidb_parser::ast::TableOptimizerHint;
 use tidb_parser::ast::{SetOprNode, Stmt};
+
+/// NodeType represents the statement kind used by hint generation and query block naming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum NodeType {
+    /// TypeUpdate for Update.
+    TypeUpdate = 0,
+    /// TypeDelete for DELETE.
+    TypeDelete = 1,
+    /// TypeSelect for SELECT.
+    TypeSelect = 2,
+    /// TypeInvalid for unexpected statements.
+    TypeInvalid = 3,
+}
 
 /// ExtractTableHintsFromStmtNode extracts table hints from this node.
 ///
@@ -70,6 +86,30 @@ pub fn extract_hint_warns(warns: &[Error]) -> Vec<Error> {
         }
     }
     Vec::new()
+}
+
+/// RestoreOptimizerHints restores these hints.
+// go: RestoreOptimizerHints L1
+pub fn restore_optimizer_hints(hints: &[TableOptimizerHint]) -> String {
+    let mut hints_str = Vec::with_capacity(hints.len());
+    let mut hints_map = HashSet::with_capacity(hints.len());
+    for hint in hints {
+        let hint_str = restore_table_optimizer_hint(hint);
+        if hints_map.contains(&hint_str) {
+            continue;
+        }
+        hints_map.insert(hint_str.clone());
+        hints_str.push(hint_str);
+    }
+    hints_str.join(", ")
+}
+
+/// RestoreTableOptimizerHint returns string format of TableOptimizerHint.
+// go: RestoreTableOptimizerHint L1
+pub fn restore_table_optimizer_hint(hint: &TableOptimizerHint) -> String {
+    let mut sb = String::new();
+    hint.restore(&mut sb);
+    sb.to_lowercase()
 }
 
 #[cfg(test)]

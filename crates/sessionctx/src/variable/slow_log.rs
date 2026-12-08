@@ -360,14 +360,13 @@ pub const SlowLogBlockedFieldsStr: &str = "Blocked_fields";
 /// The fields a record may list in its `Blocked_fields` line, in the order Go writes them
 /// (`SlowLogFormat`).
 // glue: the Blocked_fields line (D14.2 spec §5.4)
-const BLOCKABLE_FIELDS: [&str; 7] = [
+const BLOCKABLE_FIELDS: [&str; 6] = [
     SlowLogKeyspaceID,
     SlowLogBinaryPlan,
     SlowLogRRU,
     SlowLogWRU,
     SlowLogWaitRUDuration,
     SlowLogTidbCPUUsageDuration,
-    SlowLogPrevStmt,
 ];
 
 /// SlowQueryLogItems is a collection of items that should be included in the
@@ -989,7 +988,7 @@ impl SessionVars {
             // Encode already appends \n
             encode_attrs(&mut buf, attrs);
         }
-        if !log_items.prev_stmt.is_empty() && !blocked(SlowLogPrevStmt) {
+        if !log_items.prev_stmt.is_empty() {
             write_slow_log_item(&mut buf, SlowLogPrevStmt, &log_items.prev_stmt);
         }
 

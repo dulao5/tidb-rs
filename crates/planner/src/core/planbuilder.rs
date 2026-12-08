@@ -369,27 +369,29 @@ impl<'ast> PlanBuilder<'ast> {
     /// Init initialize a PlanBuilder.
     /// Return the original PlannerSelectBlockAsName as well, callers decide if
     /// PlannerSelectBlockAsName should be restored after using this builder.
-    ///
-    /// `PlannerSelectBlockAsName` is not on the Rust session vars (see the module doc): the
-    /// saved block names are always empty, and the new list Go stores (one empty entry per
-    /// query block, `MaxSelectStmtOffset() + 1`) is not kept.
-    // go: PlanBuilder.Init L2 (PlannerSelectBlockAsName is not on the Rust session vars: SQL bindings, D13.2)
+    // go: PlanBuilder.Init L1
     pub fn init(
         &mut self,
         vars: &mut SessionVars,
         is: Option<InfoSchemaHandle>,
         processor: Option<Arc<QBHintHandler>>,
-    ) -> Vec<String> {
+    ) -> Option<Vec<crate::hint::HintTable>> {
         self.is = is;
+        let saved_block_names = vars.planner_select_block_as_name.take();
         if let Some(processor) = &processor {
+            let max_off = processor.max_select_stmt_offset().max(0) as usize;
+            vars.planner_select_block_as_name =
+                Some(vec![crate::hint::HintTable::default(); max_off + 1]);
             self.hint_state = Some(processor.new_build_state());
+        } else {
+            vars.planner_select_block_as_name = Some(Vec::new());
         }
         self.hint_processor = processor;
         self.is_for_update_read = vars.is_pessimistic_read_consistency();
         self.no_decorrelate = vars.enable_no_decorrelate_in_select;
         (self.user_name, self.host_name) =
             tidb_parser::auth::get_user_and_host_name(vars.user.as_ref());
-        Vec::new()
+        saved_block_names
     }
 
     /// ResetForReuse reset the plan builder, put it into pool for reuse.

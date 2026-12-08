@@ -411,7 +411,7 @@ fn timestamp(reader: &StmtSummaryReader, t: &gotime::Time) -> GoValue {
 }
 
 /// The boundary error of a column whose input the new stack does not collect (spec §3.4).
-// glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units), blocked-by:D14.2 (CPU time, the plan hints)
+// glue: boundary of the columns of spec §3.4: blocked-by:N10 (request units), blocked-by:D14.2 (TiDB CPU time)
 fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
     let (block, what) = match column {
         AvgTidbCPUTimeStr => (
@@ -426,10 +426,6 @@ fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
         | MaxQueuedRcTimeStr => (
             "N10",
             "the statements summary request units (resource control is not collected)",
-        ),
-        PlanHint => (
-            "D14.2",
-            "the statements summary plan hints (the plan hint generation is not ported)",
         ),
         _ => return None,
     };
@@ -671,6 +667,7 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
             Some(err) => Err(err.clone()),
             None => Ok(s(&e.sample_binary_plan)),
         },
+        PlanHint => |_, _, e, _| Ok(s(&e.plan_hint)),
         Charset => |_, _, e, _| Ok(s(&e.charset)),
         Collation => |_, _, e, _| Ok(s(&e.collation)),
         ResourceGroupName => |_, _, e, _| Ok(s(&e.resource_group_name)),

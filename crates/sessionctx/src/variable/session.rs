@@ -99,6 +99,11 @@ pub struct SessionVars {
     /// PrevStmt is used to store the previous executed statement in the current session
     /// (`None`: Go's nil pointer, before the first statement finishes).
     pub prev_stmt: Option<super::lazy_text::LazyStmtText>,
+    /// PlannerSelectBlockAsName stores the derived-table alias (`HintTable`) for each SELECT
+    /// query block offset (Go `SessionVars.PlannerSelectBlockAsName`). `None` means
+    /// `PlanBuilder::init` has not initialized it yet; `Some(vec![])` is Go's empty slice
+    /// `&[]ast.HintTable{}`.
+    pub planner_select_block_as_name: Option<Vec<tidb_parser::ast::HintTable>>,
     /// nonPreparedPlanCacheStmts stores PlanCacheStmts for non-prepared plan cache
     /// (lazily created by `AddNonPreparedPlanCacheStmt`; values are planner objects).
     pub(crate) non_prepared_plan_cache_stmts: Option<StmtCache>,
@@ -491,6 +496,7 @@ impl SessionVars {
             state: SessionState::default(),
             start_time: tidb_base::gostd::time::Time::zero(),
             prev_stmt: None,
+            planner_select_block_as_name: None,
             non_prepared_plan_cache_stmts: None,
             prepare_stmt_dedup_cache: None,
             sequence_state: Arc::new(super::sequence_state::SequenceState::new()),
