@@ -445,13 +445,15 @@ class = "divergence"
 plane = "error"
 layer = "integrationtest"
 unit = '^(executor/simple|privilege/privileges)$'
-# Denied statements (users with no table read access): executor/simple:171 (testflush; ab
+# Denied statements (users with no table/view read access): executor/simple:171 (testflush; ab
 # currently skips it as "privileges diverged", so it was not in the expected json), :447, and
-# privilege/privileges:228. The same text at simple:175 runs after FLUSH PRIVILEGES and succeeds
-# on both sides, so it never reaches this rule. The authentication_string branch is limited to
-# testflush so root reads of mysql.user (simple:63, privileges:802) stay unruled.
-stmt = '(?i)^select (authentication_string from mysql\.user where user="testflush"|user, host, user_attributes from mysql\.user |\* from privilege__privileges\.t where id = 1)'
-detail = '^error: code A=1143 B=1142(;|$)'
+# privilege/privileges:18 (selectviewsecurity as selectusr, whose inner table SELECT was revoked;
+# the same text at privileges:13 runs as root and succeeds on both sides), :228. The same text at
+# simple:175 runs after FLUSH PRIVILEGES and succeeds on both sides, so it never reaches this
+# rule. The authentication_string branch is limited to testflush so root reads of mysql.user
+# (simple:63, privileges:802) stay unruled.
+stmt = '(?i)^select (authentication_string from mysql\.user where user="testflush"|user, host, user_attributes from mysql\.user |\* from privilege__privileges\.t where id = 1|\* from privilege__privileges\.selectviewsecurity(\s*;)?$)'
+detail = '^error: code A=(1143|1356) B=1142(;|$)'
 example = "executor/simple:447"
 test = "crates/planner/tests/privilege_r30_r31.rs::r30_table_denied_1142_precedes_column_denied_1143"
 source = "Constitution Article 1 item 2 and Article 9.1 (owner decision 2026-11-26, D3 option A); specs/D04.1-privilege/spec.md §5.3 item 1 and §6.1 D3; docs/compatibility.md Privilege checks row 2; #438"

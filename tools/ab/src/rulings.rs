@@ -644,8 +644,9 @@ approver = "pending-owner"
     #[test]
     fn shipped_r30_covers_only_the_table_denied_integrationtest_statements() {
         let mut l = Ledger::parse(BUILT_IN).unwrap();
-        // Go answers 1143 (first column), tidb-rs 1142 (table read checked first, R30).
+        // Go answers 1143 (first column) or 1356 (inner view invalid), tidb-rs 1142 (table/view read checked first, R30).
         let d = "error: code A=1143 B=1142; error: message A=\"SELECT command denied ... for column 'user' in table 'user'\" B=\"...\"";
+        let d_view = "error: code A=1356 B=1142; error: sqlstate A=HY000 B=42000; error: message A=\"View 'privilege__privileges.selectviewsecurity' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them\" B=\"SELECT command denied to user 'selectusr'@'localhost' for table 'selectviewsecurity'\"";
         for (unit, sql) in [
             (
                 "executor/simple",
@@ -659,6 +660,10 @@ approver = "pending-owner"
                 "privilege/privileges",
                 "select * from privilege__privileges.t where id = 1;",
             ),
+            (
+                "privilege/privileges",
+                "select * from privilege__privileges.selectviewsecurity;",
+            ),
         ] {
             let hit = l.rule("integrationtest", unit, sql, "error", d);
             assert_eq!(
@@ -667,12 +672,32 @@ approver = "pending-owner"
                 "{unit}: {sql}"
             );
         }
+        for view_sql in [
+            "select * from privilege__privileges.selectviewsecurity",
+            "select * from privilege__privileges.selectviewsecurity;",
+        ] {
+            let hit = l.rule(
+                "integrationtest",
+                "privilege/privileges",
+                view_sql,
+                "error",
+                d_view,
+            );
+            assert_eq!(
+                hit.as_ref().map(|h| h.kind("error")).as_deref(),
+                Some("ruled:R30"),
+                "{view_sql}"
+            );
+        }
         let sql = "select * from privilege__privileges.t where id = 1;";
         // Another code pair, another plane, another file or statement: not R30.
         for bad in [
             "error: code A=1143 B=1105; error: message ...",
             "error: code A=1142 B=1143; error: message ...",
             "error: code A=11430 B=1142",
+            "error: code A=1356 B=1105; error: message ...",
+            "error: code A=1142 B=1356; error: message ...",
+            "error: code A=13560 B=1142",
         ] {
             assert_eq!(
                 l.rule("integrationtest", "privilege/privileges", sql, "error", bad),
@@ -680,6 +705,16 @@ approver = "pending-owner"
                 "{bad}"
             );
         }
+        assert_eq!(
+            l.rule(
+                "integrationtest",
+                "privilege/privileges",
+                "select * from privilege__privileges.selectviewsecurity where c = 1;",
+                "error",
+                d_view
+            ),
+            None
+        );
         assert_eq!(
             l.rule("integrationtest", "privilege/privileges", sql, "rows", d),
             None
