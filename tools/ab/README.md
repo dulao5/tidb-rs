@@ -286,7 +286,11 @@ pushed them to TiKV as Limit 0, which panics TiKV v8.5.8. Fixed in af157fe.)
 After a B error 1146/1049/1054/1051/1046 on a read that A answered, B is asked again after 1.5 s;
 if the answer changes, the statement's kind gets `retried`. Errors naming system schemas or
 `_tidb_rowid` are not retried (schema-sync lag; ADR 0005 says this
-should not happen because the DDL owner waits for tidb-rs).
+should not happen because the DDL owner waits for tidb-rs). After `FLUSH PRIVILEGES` or an account
+statement (`GRANT`, `REVOKE`, `CREATE`/`DROP`/`ALTER`/`RENAME` `USER`/`ROLE`, `SET PASSWORD`) on A,
+`ab` waits briefly (30 ms settle, plus up to 500 ms bounded retry on privilege-denial disagreement)
+for B's `/tidb/privilege` etcd watch (5 ms batch window) and `mysql.*` scan to swap in the new
+snapshot before the next connection, session, or read statement.
 
 `connect (name, host, user, password, db)` opens a session pair as that user, `connection`
 switches, `disconnect` closes (and falls back to `default`). `--echo`, `--enable_info`,
