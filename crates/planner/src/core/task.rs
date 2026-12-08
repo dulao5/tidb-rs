@@ -109,6 +109,7 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::StreamAgg => attach2_task_stream_agg(ctx, p, tasks),
         PhysicalKind::HashAgg => attach2_task_hash_agg(ctx, p, tasks),
         PhysicalKind::HashJoin => attach2_task_hash_join(ctx, p, tasks),
+        PhysicalKind::Apply => attach2_task_apply(ctx, p, tasks),
         PhysicalKind::MergeJoin => attach2_task_merge_join(ctx, p, tasks),
         PhysicalKind::IndexMergeJoin => attach2_task_index_merge_join(ctx, p, tasks),
         PhysicalKind::IndexHashJoin => attach2_task_index_hash_join(ctx, p, tasks),
@@ -824,6 +825,30 @@ fn attach2_task_hash_join(
     let mut task = RootTask::default();
     task.set_plan(p);
     Ok(Task::Root(task))
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+// go: PhysicalApply.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_apply(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let l_task = tasks[0].convert_to_root_task(ctx)?;
+    let r_task = tasks[1].convert_to_root_task(ctx)?;
+    make_mut_plan(&mut p).set_children(vec![
+        deref(l_task.plan().cloned()),
+        deref(r_task.plan().cloned()),
+    ]);
+    let join_type = downcast::<crate::core::physical_plans::PhysicalApply>(p.as_ref())
+        .hash_join
+        .base_join
+        .join_type;
+    let schema = crate::core::util::build_physical_join_schema(join_type, p.as_ref());
+    make_mut_plan(&mut p).set_schema(schema);
+    let mut t = RootTask::default();
+    t.set_plan(p);
+    Ok(Task::Root(t))
 }
 
 /// Attach2Task implements PhysicalPlan interface.

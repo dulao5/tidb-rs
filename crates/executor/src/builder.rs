@@ -505,6 +505,8 @@ impl ExecutorBuilder {
                 );
                 return None;
             }
+            PhysicalKind::Apply => ("D12.10", "PhysicalApply"),
+            PhysicalKind::MaxOneRow => ("D12.10", "PhysicalMaxOneRow"),
             _ => ("D12.0", "an executor for this plan"),
         };
         self.err = Some(blocked(block, what));

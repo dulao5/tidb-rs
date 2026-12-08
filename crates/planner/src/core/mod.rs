@@ -2,6 +2,8 @@
 //! plan helpers, ported file by file with the VS1 work items.
 
 pub mod access_object;
+#[cfg(test)]
+mod apply_max_one_row_tests;
 pub mod collect_column_stats_usage;
 pub mod common_plans;
 pub mod constraint;

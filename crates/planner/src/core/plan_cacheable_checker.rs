@@ -774,11 +774,15 @@ pub fn is_physical_plan_cacheable(
                 return Err(blocked("D10.9", "PhysicalTableScan.isFullScan"));
             }
         }
+        PhysicalKind::Apply => {
+            return Ok((false, "PhysicalApply plan is un-cacheable".to_owned()));
+        }
         PhysicalKind::PointGet
         | PhysicalKind::BatchPointGet
         | PhysicalKind::Selection
         | PhysicalKind::Projection
         | PhysicalKind::Limit
+        | PhysicalKind::MaxOneRow
         | PhysicalKind::Sort
         | PhysicalKind::TopN
         | PhysicalKind::NominalSort

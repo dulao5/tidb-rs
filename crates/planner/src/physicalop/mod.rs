@@ -128,7 +128,9 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::MergeJoin
         | PhysicalKind::IndexJoin
         | PhysicalKind::IndexHashJoin
-        | PhysicalKind::IndexMergeJoin => plan
+        | PhysicalKind::IndexMergeJoin
+        | PhysicalKind::Apply
+        | PhysicalKind::MaxOneRow => plan
             .children()
             .iter()
             .any(|c| physical_plan_reads_kv(c.as_dyn())),
@@ -306,6 +308,45 @@ macro_rules! physical_plan_boilerplate {
         // glue: dispatch (Go physicalSchemaProducer.SetSchema, generated per operator)
         fn set_schema(&mut self, schema: $crate::Schema) {
             self.index_join.base_join.sp.set_schema(Some(schema));
+        }
+    };
+    ($kind:ident, hash_join) => {
+        // glue: M-IFACE (generated per operator)
+        fn kind(&self) -> $crate::PhysicalKind {
+            $crate::PhysicalKind::$kind
+        }
+        // glue: M-IFACE (generated per operator)
+        fn as_any(&self) -> &dyn ::std::any::Any {
+            self
+        }
+        // glue: M-IFACE (generated per operator)
+        fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+            self
+        }
+        // glue: M-SELF (generated per operator)
+        fn as_dyn(&self) -> &dyn $crate::PhysicalPlan {
+            self
+        }
+        // glue: M-SELF (generated per operator)
+        fn base_physical(&self) -> &$crate::physicalop::BasePhysicalPlan {
+            &self.hash_join.base_join.sp.base
+        }
+        // glue: M-SELF (generated per operator)
+        fn base_physical_mut(&mut self) -> &mut $crate::physicalop::BasePhysicalPlan {
+            &mut self.hash_join.base_join.sp.base
+        }
+        // glue: M-IFACE (generated per operator)
+        fn clone_node(&self) -> $crate::PhysicalPlanRef {
+            $crate::physicalop::count_clone_node();
+            ::std::sync::Arc::new(self.clone())
+        }
+        // glue: dispatch (Go physicalSchemaProducer.Schema, generated per operator)
+        fn schema(&self) -> &$crate::Schema {
+            self.hash_join.base_join.sp.schema()
+        }
+        // glue: dispatch (Go physicalSchemaProducer.SetSchema, generated per operator)
+        fn set_schema(&mut self, schema: $crate::Schema) {
+            self.hash_join.base_join.sp.set_schema(Some(schema));
         }
     };
     ($kind:ident) => {

@@ -41,6 +41,8 @@ pub const Fix45798: u64 = 45798;
 pub const Fix49736: u64 = 49736;
 /// Fix47400 controls whether cardinality estimation may return 0 rows instead of clamping to 1.
 pub const Fix47400: u64 = 47400;
+/// Fix45822 controls whether to eliminate Apply when the right-side columns are unused.
+pub const Fix45822: u64 = 45822;
 
 /// GetStr fetches the given key from the fix control map as a string type.
 ///
