@@ -653,6 +653,13 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 output_names: simple.output_names.clone(),
             })
         }
+        Stmt::Show(show) if show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId => {
+            let plan = dest_builder.build_show_next_row_id_plan(ctx, show);
+            Some(BuiltPlanInfo {
+                schema: plan.schema.clone(),
+                output_names: plan.output_names.clone(),
+            })
+        }
         _ => {
             let built = dest_builder.build(ctx, &prepared.stmt)?;
             Some(BuiltPlanInfo {

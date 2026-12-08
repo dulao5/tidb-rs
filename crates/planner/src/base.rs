@@ -134,6 +134,8 @@ pub enum PhysicalKind {
     MemTable,
     /// `*PhysicalShow`.
     Show,
+    /// `*ShowNextRowID`.
+    ShowNextRowID,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →

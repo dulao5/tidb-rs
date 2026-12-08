@@ -111,6 +111,9 @@ struct Conn {
     prepared_text: BTreeMap<String, String>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
+    /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
+    /// `(db, table) -> (index -> (line, sql))`.
+    hypo_indexes: BTreeMap<(String, String), BTreeMap<String, (usize, String)>>,
     /// Session statements B rejected (still possibly in effect on A).
     rejected: Vec<String>,
     /// Result-affecting session variables (`mysqltest::affects_results`) that A has set and B
@@ -786,6 +789,7 @@ impl Runner<'_> {
             prepared: BTreeMap::new(),
             prepared_text: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
+            hypo_indexes: BTreeMap::new(),
             rejected: Vec::new(),
             diverged: BTreeMap::new(),
             plan_diverged: BTreeMap::new(),
@@ -993,6 +997,34 @@ impl Runner<'_> {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
                     }
+                    if let Some(eff) = mysqltest::hypo_index_effect(sql, &conn.db) {
+                        match eff {
+                            mysqltest::HypoIndexEffect::Create { db, table, index } => {
+                                conn.hypo_indexes
+                                    .entry((db, table))
+                                    .or_default()
+                                    .insert(index, (line, sql.to_string()));
+                            }
+                            mysqltest::HypoIndexEffect::Drop { db, table, index } => {
+                                let key = (db, table);
+                                let empty = conn.hypo_indexes.get_mut(&key).is_some_and(|m| {
+                                    m.remove(&index);
+                                    m.is_empty()
+                                });
+                                if empty {
+                                    conn.hypo_indexes.remove(&key);
+                                }
+                            }
+                            mysqltest::HypoIndexEffect::DropTables(tables) => {
+                                for key in tables {
+                                    conn.hypo_indexes.remove(&key);
+                                }
+                            }
+                            mysqltest::HypoIndexEffect::DropDatabase(d) => {
+                                conn.hypo_indexes.retain(|(db, _), _| db != &d);
+                            }
+                        }
+                    }
                     if conn.b_login.is_none() {
                         self.sync_global_vars(sql).await;
                         if let Some(split) = mysqltest::split_region_target(sql, &conn.db) {
@@ -1191,6 +1223,26 @@ impl Runner<'_> {
                 if mysqltest::mentions(sql, &conn.temp_tables) {
                     out.verdict = StmtOutcome::Skipped;
                     out.kind = "local temporary table".into();
+                    return out;
+                }
+                if let Some(target) = mysqltest::show_reads_hypo_indexes(sql, &conn.db)
+                    && let Some((idx, (at, stmt))) =
+                        conn.hypo_indexes.get(&target).and_then(|m| m.iter().next())
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = HYPO_INDEX.into();
+                    out.detail = format!(
+                        "A only: `{}` (hypo index `{idx}`, line {at})",
+                        truncate(stmt, 120)
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({
+                            "kind": HYPO_INDEX,
+                            "detail": out.detail,
+                            "cause": {"line": at, "sql": stmt, "index": idx},
+                        }),
+                    ));
                     return out;
                 }
                 if let Some(e) = &conn.b_login {
@@ -1582,6 +1634,10 @@ pub async fn run(
 
 /// The `plan_diverged` key of a session binding A created (a write, never run on B).
 const SESSION_BINDING: &str = "session binding";
+
+/// Skip kind of a `SHOW` read (`SHOW CREATE TABLE` / `SHOW INDEX`) on a table that currently has
+/// an active session-local `HYPO INDEX` created on A only.
+const HYPO_INDEX: &str = "hypo index";
 
 /// Skip kind of a read B's session would answer differently (a result-affecting setting B
 /// rejected, or a plan-source read after plan-only state B lacks).

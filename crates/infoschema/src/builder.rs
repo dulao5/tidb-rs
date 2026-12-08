@@ -777,31 +777,44 @@ impl Builder {
         mut allocs: Allocators,
     ) -> Allocators {
         if !allocs.allocs.is_empty() {
-            let new_alloc =
-                |is_unsigned: bool, alloc_type: AllocatorType| -> Option<Arc<dyn Allocator>> {
-                    autoid::new_allocator(
-                        self.requirement.as_ref(),
-                        db_info.id,
-                        tbl_info.id,
-                        is_unsigned,
-                        alloc_type,
-                    )
-                };
+            let tbl_ver = autoid::AllocOption::TableInfoVersion(
+                autoid::AllocOptionTableInfoVersion(tbl_info.version),
+            );
+            let new_alloc = |is_unsigned: bool,
+                             alloc_type: AllocatorType,
+                             opts: &[autoid::AllocOption]|
+             -> Option<Arc<dyn Allocator>> {
+                autoid::new_allocator(
+                    self.requirement.as_ref(),
+                    db_info.id,
+                    tbl_info.id,
+                    is_unsigned,
+                    alloc_type,
+                    opts,
+                )
+            };
             match tp {
                 ActionRebaseAutoID | ActionModifyTableAutoIDCache => {
+                    let id_cache_opt = autoid::AllocOption::CustomAutoIncCache(
+                        autoid::CustomAutoIncCacheOption(tbl_info.auto_id_cache),
+                    );
+                    let opts = [tbl_ver, id_cache_opt];
                     // If the allocator type might be AutoIncrementType, create both AutoIncrementType
                     // and RowIDAllocType allocator for it. Because auto id and row id could share the same allocator.
                     // Allocate auto id may route to allocate row id, if row id allocator is nil, the program panic!
                     for tp in [AutoIncrementType, RowIDAllocType] {
-                        if let Some(a) = new_alloc(tbl_info.is_auto_inc_col_unsigned(), tp) {
+                        if let Some(a) = new_alloc(tbl_info.is_auto_inc_col_unsigned(), tp, &opts) {
                             allocs = allocs.append(a);
                         }
                     }
                 }
                 ActionRebaseAutoRandomBase => {
-                    if let Some(a) =
-                        new_alloc(tbl_info.is_auto_random_bit_col_unsigned(), AutoRandomType)
-                    {
+                    let opts = [tbl_ver];
+                    if let Some(a) = new_alloc(
+                        tbl_info.is_auto_random_bit_col_unsigned(),
+                        AutoRandomType,
+                        &opts,
+                    ) {
                         allocs = allocs.append(a);
                     }
                 }
@@ -810,16 +823,17 @@ impl Builder {
                     if tbl_info.contains_auto_random_bits()
                         && allocs.get(AutoRandomType).is_none() =>
                 {
-                    {
-                        // Remove auto_increment allocator.
-                        allocs = allocs.filter(|a| {
-                            a.get_type() != AutoIncrementType && a.get_type() != RowIDAllocType
-                        });
-                        if let Some(a) =
-                            new_alloc(tbl_info.is_auto_random_bit_col_unsigned(), AutoRandomType)
-                        {
-                            allocs = allocs.append(a);
-                        }
+                    let opts = [tbl_ver];
+                    // Remove auto_increment allocator.
+                    allocs = allocs.filter(|a| {
+                        a.get_type() != AutoIncrementType && a.get_type() != RowIDAllocType
+                    });
+                    if let Some(a) = new_alloc(
+                        tbl_info.is_auto_random_bit_col_unsigned(),
+                        AutoRandomType,
+                        &opts,
+                    ) {
+                        allocs = allocs.append(a);
                     }
                 }
                 _ => {}
@@ -1338,6 +1352,9 @@ mod tests {
     impl Allocator for MockAlloc {
         fn get_type(&self) -> AllocatorType {
             self.0
+        }
+        fn next_global_auto_id(&self) -> futures::future::BoxFuture<'_, Result<i64, Error>> {
+            Box::pin(async { Ok(1) })
         }
         fn transfer(&self, _: i64, _: i64) -> Result<(), Error> {
             Ok(())

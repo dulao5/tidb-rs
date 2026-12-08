@@ -425,6 +425,14 @@ impl ExecutorBuilder {
                     return Some(exec);
                 }
             }
+            PhysicalKind::ShowNextRowID => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::ShowNextRowID>()
+                {
+                    return Some(self.build_show_next_row_id(sctx, v));
+                }
+            }
             _ => {}
         }
         // glue: stub, blocked-by:D12.1, D12.0, D12.12 (the buildXxx of each executor)
@@ -444,6 +452,7 @@ impl ExecutorBuilder {
             | PhysicalKind::Projection
             | PhysicalKind::TableDual
             | PhysicalKind::Simple
+            | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
             | PhysicalKind::Show => {
@@ -549,6 +558,31 @@ impl ExecutorBuilder {
         )))
     }
 
+    // go: executorBuilder.buildShowNextRowID L1
+    fn build_show_next_row_id(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::common_plans::ShowNextRowID,
+    ) -> Box<dyn Executor> {
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor_v2(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone_schema()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        let is = sctx
+            .get_domain_info_schema()
+            .or_else(|| self.is.as_ref().map(Arc::clone));
+        Box::new(crate::show_next_row_id::ShowNextRowIDExec::new(
+            base,
+            v.table_schema.clone(),
+            v.table_name.clone(),
+            is,
+        ))
+    }
+
     // go: executorBuilder.buildShow L2 (unported ShowStmtType variants stop here before Executor::open so fallback restores StmtCheckpoint cleanly)
     fn build_show(
         &mut self,
@@ -558,7 +592,7 @@ impl ExecutorBuilder {
         use tidb_parser::ast::ShowStmtType as T;
         if !matches!(
             v.contents.tp,
-            T::CreateView | T::CreateSequence | T::CreateDatabase
+            T::CreateTable | T::CreateView | T::CreateSequence | T::CreateDatabase
         ) {
             return None;
         }
@@ -584,7 +618,8 @@ impl ExecutorBuilder {
             v.contents.flag,
             v.contents.roles.clone(),
             v.contents.user.clone(),
-            self.is.clone(),
+            self.is.as_ref().map(Arc::clone),
+            sctx.get_expr_ctx(),
             tidb_base::mysql::SQLMode(vars.sql_mode),
             vars.user.clone(),
             vars.active_roles.clone(),

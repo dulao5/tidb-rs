@@ -167,6 +167,90 @@ impl Snapshot for MemSnap {
     fn set_option(&self, _: isize, _: OptionValue) {}
 }
 
+/// Read-only in-memory transaction used by [`MvccStore::begin`] (`run_in_new_txn`).
+struct MemTxn {
+    snap: Arc<dyn Snapshot>,
+    opts: HashMap<isize, OptionValue>,
+}
+
+impl Getter for MemTxn {
+    fn get<'a>(
+        &'a self,
+        ctx: &'a Context,
+        k: &'a Key,
+        opts: &'a [GetOption],
+    ) -> KvFuture<'a, ValueEntry> {
+        self.snap.get(ctx, k, opts)
+    }
+}
+
+impl Retriever for MemTxn {
+    fn iter<'a: 'f, 'f>(
+        &'a self,
+        k: &'f Key,
+        upper_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+        self.snap.iter(k, upper_bound)
+    }
+    fn iter_reverse<'a: 'f, 'f>(
+        &'a self,
+        k: &'f Key,
+        lower_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+        self.snap.iter_reverse(k, lower_bound)
+    }
+}
+
+impl BatchGetter for MemTxn {
+    fn batch_get<'a>(
+        &'a self,
+        ctx: &'a Context,
+        keys: &'a [Key],
+        opts: &'a [BatchGetOption],
+    ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+        self.snap.batch_get(ctx, keys, opts)
+    }
+}
+
+impl Transaction for MemTxn {
+    fn size(&self) -> isize {
+        0
+    }
+    fn len(&self) -> isize {
+        0
+    }
+    fn commit<'a>(&'a mut self, _: &'a Context) -> KvFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn rollback(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn string(&self) -> String {
+        String::new()
+    }
+    fn set_option(&mut self, opt: isize, val: OptionValue) {
+        self.opts.insert(opt, val);
+    }
+    fn get_option(&self, opt: isize) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.opts.get(&opt).map(|v| &**v)
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    fn start_ts(&self) -> u64 {
+        1
+    }
+    fn valid(&self) -> bool {
+        true
+    }
+    fn get_snapshot(&self) -> Arc<dyn Snapshot> {
+        Arc::clone(&self.snap)
+    }
+    fn is_pessimistic(&self) -> bool {
+        false
+    }
+}
+
 /// The states by commit ts: `GetSnapshot(v)` is the newest state with ts <= v.
 #[derive(Default)]
 pub struct MvccStore {
@@ -175,7 +259,13 @@ pub struct MvccStore {
 
 impl Storage for MvccStore {
     fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
-        unimplemented!("updateAutoIDForExchangePartition is X")
+        let snap = self.get_snapshot(tidb_kv::version::MaxVersion);
+        Box::pin(async move {
+            Ok(Box::new(MemTxn {
+                snap,
+                opts: HashMap::new(),
+            }) as Box<dyn Transaction>)
+        })
     }
     fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
         let mut snap = Arc::new(MemSnap::from_pairs([]));

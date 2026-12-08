@@ -1240,6 +1240,181 @@ pub fn split_region_target(sql: &str, db: &str) -> Option<SplitTarget> {
     })
 }
 
+/// Session-local `HYPO INDEX` state changes executed on A only (`CREATE [UNIQUE] INDEX ... TYPE HYPO`,
+/// `DROP HYPO INDEX`, `DROP TABLE`, `DROP DATABASE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HypoIndexEffect {
+    Create {
+        db: String,
+        table: String,
+        index: String,
+    },
+    Drop {
+        db: String,
+        table: String,
+        index: String,
+    },
+    DropTables(Vec<(String, String)>),
+    DropDatabase(String),
+}
+
+pub fn hypo_index_effect(sql: &str, db: &str) -> Option<HypoIndexEffect> {
+    let chains = ident_chains(sql, Some(0));
+    let is_kw = |i: usize, kw: &str| {
+        chains
+            .get(i)
+            .is_some_and(|c| c.len() == 1 && c[0].eq_ignore_ascii_case(kw))
+    };
+    let resolve_table = |chain: &[String]| -> Option<(String, String)> {
+        match chain {
+            [t] if !db.is_empty() => Some((db.to_ascii_lowercase(), t.to_ascii_lowercase())),
+            [s, t] => Some((s.to_ascii_lowercase(), t.to_ascii_lowercase())),
+            _ => None,
+        }
+    };
+
+    if is_kw(0, "CREATE") {
+        let mut i = 1;
+        if is_kw(i, "UNIQUE") {
+            i += 1;
+        }
+        if !is_kw(i, "INDEX") {
+            return None;
+        }
+        i += 1;
+        if is_kw(i, "IF") && is_kw(i + 1, "NOT") && is_kw(i + 2, "EXISTS") {
+            i += 3;
+        }
+        let index = match chains.get(i)?.as_slice() {
+            [idx] => idx.to_ascii_lowercase(),
+            _ => return None,
+        };
+        i += 1;
+        if !is_kw(i, "TYPE") || !is_kw(i + 1, "HYPO") || !is_kw(i + 2, "ON") {
+            return None;
+        }
+        i += 3;
+        let (target_db, table) = resolve_table(chains.get(i)?.as_slice())?;
+        return Some(HypoIndexEffect::Create {
+            db: target_db,
+            table,
+            index,
+        });
+    }
+
+    if is_kw(0, "DROP") && is_kw(1, "HYPO") && is_kw(2, "INDEX") {
+        let mut i = 3;
+        if is_kw(i, "IF") && is_kw(i + 1, "EXISTS") {
+            i += 2;
+        }
+        let index = match chains.get(i)?.as_slice() {
+            [idx] => idx.to_ascii_lowercase(),
+            _ => return None,
+        };
+        i += 1;
+        if !is_kw(i, "ON") {
+            return None;
+        }
+        i += 1;
+        let (target_db, table) = resolve_table(chains.get(i)?.as_slice())?;
+        return Some(HypoIndexEffect::Drop {
+            db: target_db,
+            table,
+            index,
+        });
+    }
+
+    if is_kw(0, "DROP") {
+        let mut i = 1;
+        if is_kw(i, "DATABASE") || is_kw(i, "SCHEMA") {
+            i += 1;
+            if is_kw(i, "IF") && is_kw(i + 1, "EXISTS") {
+                i += 2;
+            }
+            if let Some([d]) = chains.get(i).map(Vec::as_slice) {
+                return Some(HypoIndexEffect::DropDatabase(d.to_ascii_lowercase()));
+            }
+            return None;
+        }
+        if is_kw(i, "TEMPORARY") {
+            i += 1;
+        }
+        if is_kw(i, "TABLE") {
+            i += 1;
+            if is_kw(i, "IF") && is_kw(i + 1, "EXISTS") {
+                i += 2;
+            }
+            let mut dropped = Vec::new();
+            while let Some(c) = chains.get(i) {
+                if c.len() == 1
+                    && (c[0].eq_ignore_ascii_case("RESTRICT")
+                        || c[0].eq_ignore_ascii_case("CASCADE"))
+                {
+                    break;
+                }
+                if let Some(pair) = resolve_table(c.as_slice()) {
+                    dropped.push(pair);
+                }
+                i += 1;
+            }
+            if !dropped.is_empty() {
+                return Some(HypoIndexEffect::DropTables(dropped));
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns `(db, table)` (lower-cased) when `sql` is a `SHOW` statement whose output includes
+/// session-local `HYPO INDEX` definitions (`SHOW CREATE TABLE` or `SHOW [EXTENDED] [FULL]
+/// {INDEX | INDEXES | KEYS}`).
+pub fn show_reads_hypo_indexes(sql: &str, db: &str) -> Option<(String, String)> {
+    let chains = ident_chains(sql, Some(0));
+    let is_kw = |i: usize, kw: &str| {
+        chains
+            .get(i)
+            .is_some_and(|c| c.len() == 1 && c[0].eq_ignore_ascii_case(kw))
+    };
+    if !is_kw(0, "SHOW") {
+        return None;
+    }
+    if is_kw(1, "CREATE") && is_kw(2, "TABLE") {
+        return match chains.get(3)?.as_slice() {
+            [t] if !db.is_empty() => Some((db.to_ascii_lowercase(), t.to_ascii_lowercase())),
+            [s, t] => Some((s.to_ascii_lowercase(), t.to_ascii_lowercase())),
+            _ => None,
+        };
+    }
+    let mut i = 1;
+    while is_kw(i, "EXTENDED") || is_kw(i, "FULL") {
+        i += 1;
+    }
+    if !(is_kw(i, "INDEX") || is_kw(i, "INDEXES") || is_kw(i, "KEYS")) {
+        return None;
+    }
+    i += 1;
+    if !(is_kw(i, "FROM") || is_kw(i, "IN")) {
+        return None;
+    }
+    i += 1;
+    let (mut target_db, table) = match chains.get(i)?.as_slice() {
+        [t] => (db.to_ascii_lowercase(), t.to_ascii_lowercase()),
+        [s, t] => (s.to_ascii_lowercase(), t.to_ascii_lowercase()),
+        _ => return None,
+    };
+    i += 1;
+    if (is_kw(i, "FROM") || is_kw(i, "IN"))
+        && let Some([s]) = chains.get(i + 1).map(Vec::as_slice)
+    {
+        target_db = s.to_ascii_lowercase();
+    }
+    if target_db.is_empty() {
+        return None;
+    }
+    Some((target_db, table))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1889,5 +2064,64 @@ mod tests {
             split_region_target("create table split (a int)", "test"),
             None
         );
+    }
+
+    #[test]
+    fn tracks_hypo_index_ddl_and_show_targets() {
+        assert_eq!(
+            hypo_index_effect("create index hypo_a type hypo on t (a)", "test"),
+            Some(HypoIndexEffect::Create {
+                db: "test".into(),
+                table: "t".into(),
+                index: "hypo_a".into(),
+            })
+        );
+        assert_eq!(
+            hypo_index_effect(
+                "CREATE UNIQUE INDEX `Hypo_BC` TYPE HYPO ON `Db1`.`T1` (b, c)",
+                "test"
+            ),
+            Some(HypoIndexEffect::Create {
+                db: "db1".into(),
+                table: "t1".into(),
+                index: "hypo_bc".into(),
+            })
+        );
+        assert_eq!(
+            hypo_index_effect("drop hypo index hypo_a on t", "test"),
+            Some(HypoIndexEffect::Drop {
+                db: "test".into(),
+                table: "t".into(),
+                index: "hypo_a".into(),
+            })
+        );
+        assert_eq!(
+            hypo_index_effect("drop table if exists t, db2.t2", "test"),
+            Some(HypoIndexEffect::DropTables(vec![
+                ("test".into(), "t".into()),
+                ("db2".into(), "t2".into()),
+            ]))
+        );
+        assert_eq!(
+            hypo_index_effect("create index idx_a on t (a)", "test"),
+            None
+        );
+
+        assert_eq!(
+            show_reads_hypo_indexes("show create table t", "Test"),
+            Some(("test".into(), "t".into()))
+        );
+        assert_eq!(
+            show_reads_hypo_indexes("SHOW CREATE TABLE `Db1`.`T2`", "test"),
+            Some(("db1".into(), "t2".into()))
+        );
+        assert_eq!(
+            show_reads_hypo_indexes(
+                "SHOW EXTENDED KEYS FROM t IN db2 WHERE Key_name != 'PRIMARY'",
+                "test"
+            ),
+            Some(("db2".into(), "t".into()))
+        );
+        assert_eq!(show_reads_hypo_indexes("show create view v", "test"), None);
     }
 }

@@ -5287,12 +5287,12 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
     assert_eq!(p.values.collation_database.as_deref(), Some("latin1_bin"));
 }
 
-/// SHOW1A (`specs/D12.12-show/spec.md`):
-/// - `SHOW CREATE {VIEW, SEQUENCE, DATABASE}` execute on the new stack in `Strict` and `Fallback`,
+/// SHOW1A + SHOW1B (`specs/D12.12-show/spec.md`):
+/// - `SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE}` execute on the new stack in `Strict` and `Fallback`,
 ///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
 /// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
 ///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
-/// - Unported `SHOW CREATE TABLE` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
+/// - Unported `SHOW INDEX FROM t1` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
 ///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
 ///   and never touches the new stack in `Off` mode.
 #[test]
@@ -5396,8 +5396,8 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         Router::new(mode, Box::new(new), &p.values())
     };
 
-    // 1. Strict mode: SHOW CREATE {VIEW, SEQUENCE, DATABASE} run on new stack with widened wire
-    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW CREATE TABLE returns blocked-by:D12.12.
+    // 1. Strict mode: SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE} run on new stack with widened wire
+    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW INDEX returns blocked-by:D12.12.
     {
         let mut p = poc();
         p.values.current_db = Some("test".into());
@@ -5405,6 +5405,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         let mut r = make_router(NewStackMode::Strict, &p);
 
         for sql in [
+            "SHOW CREATE TABLE t1",
             "SHOW CREATE VIEW v1",
             "SHOW CREATE SEQUENCE seq1",
             "SHOW CREATE DATABASE IF NOT EXISTS test",
@@ -5440,15 +5441,15 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "SHOW VARIABLES must route to PoC rather than hitting blocked-by:D12.12 in Strict mode: {err_vars:?}"
         );
 
-        let err_tbl = block_on(r.query(&mut p, "SHOW CREATE TABLE t1")).unwrap_err();
-        assert_eq!(err_tbl.code, 1235, "{err_tbl:?}");
+        let err_idx = block_on(r.query(&mut p, "SHOW INDEX FROM t1")).unwrap_err();
+        assert_eq!(err_idx.code, 1235, "{err_idx:?}");
         assert!(
-            err_tbl.message.contains("blocked-by:D12.12"),
-            "Strict mode must report blocked-by:D12.12: {err_tbl:?}"
+            err_idx.message.contains("blocked-by:D12.12"),
+            "Strict mode must report blocked-by:D12.12: {err_idx:?}"
         );
     }
 
-    // 2. Fallback mode: unported SHOW CREATE TABLE restores StmtCheckpoint on new stack
+    // 2. Fallback mode: unported SHOW INDEX FROM t1 restores StmtCheckpoint on new stack
     //    (rolling back plan_id / plan_column_id / statement_count allocated during build_show)
     //    and delegates cleanly to PoC.
     {
@@ -5459,7 +5460,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         let _ = block_on(r.query(&mut p, "SHOW CREATE DATABASE test")).unwrap();
         let plan_id_before = r.new.session().vars().state.plan_id.0.load(SeqCst);
         let col_id_before = r.new.session().vars().state.plan_column_id.0.load(SeqCst);
-        let err_poc = block_on(r.query(&mut p, "SHOW CREATE TABLE t1")).unwrap_err();
+        let err_poc = block_on(r.query(&mut p, "SHOW INDEX FROM t1")).unwrap_err();
         assert!(
             !err_poc.message.contains("blocked-by:"),
             "Fallback mode must fall back to PoC instead of surfacing blocked-by: {err_poc:?}"

@@ -31,16 +31,23 @@ use tidb_executor::builder::new_executor_builder;
 use tidb_executor::exec::ExecCtx;
 use tidb_executor::glue::{InfoSchemaRef, Plan, SessionContext};
 use tidb_executor::internal::exec::executor as exec;
-use tidb_executor::show::construct_result_of_show_create_database;
+use tidb_executor::show::{
+    construct_result_of_show_create_database, construct_result_of_show_create_table,
+};
 use tidb_infoschema::InfoSchemaV2;
+use tidb_infoschema::autoid::{
+    Allocator, AllocatorType, AutoIncrementType, AutoRandomType, RowIDAllocType, SequenceType,
+    new_allocators,
+};
 use tidb_infoschema::infoschema_v2::{TableItem, new_data, new_info_schema_v2};
-use tidb_infoschema::tables::mock_table_from_meta;
+use tidb_infoschema::tables::{mock_table_from_meta, table_from_meta};
 use tidb_kv::kv::Snapshot;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_model::{
-    ColumnInfo, DBInfo, PolicyRefInfo, SequenceInfo, StatePublic, TableInfo, ViewInfo,
+    ColumnInfo, DBInfo, PolicyRefInfo, SequenceInfo, StatePublic, TableInfo, TableInfoVersion5,
+    TempTableGlobal, ViewInfo,
 };
-use tidb_parser::ast::Stmt;
+use tidb_parser::ast::{ShowStmtType, Stmt};
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::model::{
     AlgorithmMerge, AlgorithmUndefined, CIStr, SecurityDefiner, SecurityInvoker,
@@ -118,10 +125,35 @@ impl GlobalVarAccessor for Acc {
     }
 }
 
+struct FixedNextAlloc {
+    tp: AllocatorType,
+    next: i64,
+}
+
+impl Allocator for FixedNextAlloc {
+    fn base(&self) -> i64 {
+        self.next - 1
+    }
+    fn end(&self) -> i64 {
+        self.next - 1
+    }
+    fn get_type(&self) -> AllocatorType {
+        self.tp
+    }
+    fn next_global_auto_id(&self) -> BoxFuture<'_, Result<i64, Error>> {
+        let next = self.next;
+        Box::pin(async move { Ok(next) })
+    }
+    fn transfer(&self, _: i64, _: i64) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 struct MockSession {
     vars: SessionVars,
     killer: Arc<SqlKiller>,
     expr_ctx: ExprContextRef,
+    domain_is: Option<InfoSchemaRef>,
 }
 
 impl SessionContext for MockSession {
@@ -139,6 +171,9 @@ impl SessionContext for MockSession {
     }
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
         None
+    }
+    fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
+        self.domain_is.as_ref().map(Arc::clone)
     }
     fn get_txn_scope(&self) -> String {
         "global".to_owned()
@@ -203,12 +238,27 @@ impl SessionContext for MockSession {
 }
 
 fn new_session(current_db: &str, sql_mode: SQLMode, select_limit: u64) -> MockSession {
+    new_session_with_tz(current_db, sql_mode, select_limit, None)
+}
+
+fn new_session_with_tz(
+    current_db: &str,
+    sql_mode: SQLMode,
+    select_limit: u64,
+    tz_name: Option<&str>,
+) -> MockSession {
     collate::set_new_collation_enabled_for_test(true);
+    let loc = match tz_name {
+        Some(tz) if !tz.is_empty() => {
+            tidb_base::gostd::time::load_location(tz).expect("load_location")
+        }
+        _ => utc(),
+    };
     let wh = Arc::new(new_static_warn_handler(0));
     let ev = es::new_eval_context(vec![
         es::with_type_flags(tidb_types::context::DefaultStmtFlags),
         es::with_sql_mode(sql_mode),
-        es::with_location(Some(utc())),
+        es::with_location(Some(Arc::clone(&loc))),
         es::with_current_db(current_db.to_owned()),
         es::with_warn_handler(Some(wh)),
     ]);
@@ -221,10 +271,13 @@ fn new_session(current_db: &str, sql_mode: SQLMode, select_limit: u64) -> MockSe
     vars.current_db = current_db.to_owned();
     vars.sql_mode = sql_mode.0;
     vars.select_limit = select_limit;
+    vars.time_zone = Some(Arc::clone(&loc));
+    vars.stmt_ctx_mut().set_time_zone(loc);
     MockSession {
         vars,
         killer: SqlKiller::new(),
         expr_ctx,
+        domain_is: None,
     }
 }
 
@@ -254,16 +307,38 @@ fn show_mock_is() -> Arc<InfoSchemaV2> {
         },
     );
 
+    let mut ft_id = new_field_type(mysql::TypeLong);
+    ft_id.set_flen(11);
+    ft_id.set_flag(mysql::NotNullFlag | mysql::PriKeyFlag);
+    let col_id = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        state: StatePublic,
+        field_type: ft_id,
+        ..Default::default()
+    });
+    let mut ft_name = new_field_type(mysql::TypeVarchar);
+    ft_name.set_flen(64);
+    ft_name.set_charset("utf8mb4");
+    ft_name.set_collate("utf8mb4_bin");
+    let col_name = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("val`col"),
+        offset: 1,
+        state: StatePublic,
+        field_type: ft_name,
+        ..Default::default()
+    });
     let base_tbl = Arc::new(TableInfo {
         id: 101,
         name: CIStr::new("tbl_base"),
         charset: "utf8mb4".to_owned(),
         collate: "utf8mb4_bin".to_owned(),
+        pk_is_handle: true,
         state: StatePublic,
-        columns: Some(vec![
-            col_info(1, "id", 0, mysql::TypeLong),
-            col_info(2, "val`col", 1, mysql::TypeVarchar),
-        ]),
+        version: TableInfoVersion5,
+        columns: Some(vec![col_id, col_name]),
         ..Default::default()
     });
     let view1 = Arc::new(TableInfo {
@@ -456,16 +531,28 @@ fn replay_plan_schema(args: &[Value]) -> Value {
 
     let expr_ctx = Arc::clone(&sess.expr_ctx);
     let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
-    let lp = match builder.build(&mut pctx, &stmt) {
-        Ok(lp) => lp,
-        Err(e) => return err_out(&e),
-    };
-    let names = pctx.arena.get(lp).output_names(&pctx.arena).clone();
-    let flag =
-        builder.get_opt_flag() & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
-    let phys = match do_optimize_plan(&mut pctx, flag, lp) {
-        Ok((phys, _)) => phys,
-        Err(e) => return err_out(&e),
+    let (names, phys): (
+        tidb_types::field_name::NameSlice,
+        tidb_planner::PhysicalPlanRef,
+    ) = if let Stmt::Show(ref sh) = stmt
+        && sh.tp == ShowStmtType::TableNextRowId
+    {
+        let plan = builder.build_show_next_row_id_plan(&mut pctx, sh);
+        let names = plan.output_names();
+        (names, Arc::new(plan))
+    } else {
+        let lp = match builder.build(&mut pctx, &stmt) {
+            Ok(lp) => lp,
+            Err(e) => return err_out(&e),
+        };
+        let names = pctx.arena.get(lp).output_names(&pctx.arena).clone();
+        let flag = builder.get_opt_flag()
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let phys = match do_optimize_plan(&mut pctx, flag, lp) {
+            Ok((phys, _)) => phys,
+            Err(e) => return err_out(&e),
+        };
+        (names, phys)
     };
 
     let cols: Vec<Value> = phys
@@ -560,6 +647,491 @@ fn replay_create_db(args: &[Value]) -> Value {
         Ok(()) => json!({ "ddl": gs(buf.as_bytes()) }),
         Err(e) => err_out(&e),
     }
+}
+
+fn replay_create_table(args: &[Value]) -> Value {
+    let tbl_json = args[0].as_str().unwrap();
+    let db_name = args[1].as_str().unwrap();
+    let mode = args[2].as_u64().unwrap() as i64;
+    let tz_name = args[3].as_str().unwrap();
+    let auto_inc_next = args[4].as_i64().unwrap();
+    let auto_rand_next = args[5].as_i64().unwrap();
+
+    let mut tbl_info = TableInfo::default();
+    tbl_info
+        .unmarshal_json(tbl_json.as_bytes())
+        .expect("TableInfo::unmarshal_json");
+
+    let mut sess = new_session_with_tz("test", SQLMode(mode), u64::MAX, Some(tz_name));
+    let mut allocs: Vec<Arc<dyn Allocator>> = Vec::new();
+    if auto_inc_next > 0 {
+        allocs.push(Arc::new(FixedNextAlloc {
+            tp: AutoIncrementType,
+            next: auto_inc_next,
+        }));
+    }
+    if auto_rand_next > 0 {
+        allocs.push(Arc::new(FixedNextAlloc {
+            tp: AutoRandomType,
+            next: auto_rand_next,
+        }));
+    }
+    let alloc_set = new_allocators(true, allocs);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+
+    if db_name.is_empty() {
+        return rt.block_on(async {
+            let mut buf = String::new();
+            match construct_result_of_show_create_table(
+                &*sess.expr_ctx,
+                SQLMode(mode),
+                &tbl_info,
+                &alloc_set,
+                &mut buf,
+            )
+            .await
+            {
+                Ok(()) => json!({ "ddl": gs(buf.as_bytes()) }),
+                Err(e) => err_out(&e),
+            }
+        });
+    }
+
+    let data = new_data();
+    data.add_db(
+        0,
+        DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        },
+    );
+    let tbl_arc = Arc::new(tbl_info);
+    let tbl = table_from_meta(alloc_set, Arc::clone(&tbl_arc)).expect("table_from_meta");
+    data.add(
+        TableItem {
+            db_name: CIStr::new("test"),
+            db_id: 1,
+            table_name: tbl_arc.name.clone(),
+            table_id: tbl_arc.id,
+            schema_version: 0,
+            tomb: false,
+        },
+        tbl,
+    );
+    let is = Arc::new(new_info_schema_v2(None, None, data));
+    let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
+
+    let sql = format!("SHOW CREATE TABLE `{}`", tbl_arc.name.o.replace('`', "``"));
+    let mut stmt = parse(&sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let (_, res) = preprocess(
+            &mut sess.vars,
+            &mut node,
+            vec![with_preprocessor_return(PreprocessorReturn {
+                info_schema: Some(is_handle.clone()),
+                ..Default::default()
+            })],
+        );
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+    if let Stmt::Show(ref mut sh) = stmt {
+        sh.db_name = db_name.to_owned();
+    }
+    let mut hp = new_qb_hint_handler();
+    let _ = hp.accept(&stmt, Some(sess.vars.stmt_ctx()));
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut sess.vars, Some(is_handle), Some(Arc::new(hp)));
+    builder.resolve_ctx = Some(resolve_ctx);
+    let expr_ctx = Arc::clone(&sess.expr_ctx);
+    let phys = {
+        let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
+        let lp = match builder.build(&mut pctx, &stmt) {
+            Ok(lp) => lp,
+            Err(e) => return err_out(&e),
+        };
+        let flag = builder.get_opt_flag()
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        match do_optimize_plan(&mut pctx, flag, lp) {
+            Ok((phys, _)) => phys,
+            Err(e) => return err_out(&e),
+        }
+    };
+    rt.block_on(async {
+        let mut eb = new_executor_builder(
+            &sess,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut e = eb.build(&mut sess, Some(&phys)).await.expect("ShowExec");
+        let ectx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        if let Err(err) = exec::open(&ectx, e.as_mut()).await {
+            return err_out(&err);
+        }
+        let fts: Vec<_> = e.ret_field_types().iter().map(|f| (**f).clone()).collect();
+        let mut chk = new_chunk_with_capacity(&fts, 4);
+        if let Err(err) = exec::next(&ectx, e.as_mut(), &mut chk).await {
+            let _ = exec::close(e.as_mut()).await;
+            return err_out(&err);
+        }
+        let _ = exec::close(e.as_mut()).await;
+        json!({ "ddl": gs(chk.get_row(0).get_bytes(1)) })
+    })
+}
+
+fn show_next_row_id_mock_is() -> Arc<InfoSchemaV2> {
+    let data = new_data();
+    let db_id = 1;
+    data.add_db(
+        0,
+        DBInfo {
+            id: db_id,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        },
+    );
+    let mk_col = |id: i64, name: &str, tp: u8, flag: usize| -> Arc<ColumnInfo> {
+        let mut ft = new_field_type(tp);
+        ft.set_flag(flag);
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            state: StatePublic,
+            field_type: ft,
+            ..Default::default()
+        })
+    };
+
+    let t_pk_auto = Arc::new(TableInfo {
+        id: 201,
+        name: CIStr::new("t_pk_auto"),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![mk_col(
+            1,
+            "id",
+            mysql::TypeLong,
+            mysql::PriKeyFlag | mysql::AutoIncrementFlag | mysql::NotNullFlag,
+        )]),
+        ..Default::default()
+    });
+    let t_nonpk_auto = Arc::new(TableInfo {
+        id: 202,
+        name: CIStr::new("t_nonpk_auto"),
+        pk_is_handle: false,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        auto_id_cache: 2,
+        columns: Some(vec![mk_col(
+            1,
+            "a",
+            mysql::TypeLong,
+            mysql::AutoIncrementFlag | mysql::NotNullFlag,
+        )]),
+        ..Default::default()
+    });
+    let t_autorand = Arc::new(TableInfo {
+        id: 203,
+        name: CIStr::new("t_autorand"),
+        pk_is_handle: true,
+        state: StatePublic,
+        auto_random_bits: 5,
+        version: TableInfoVersion5,
+        columns: Some(vec![mk_col(
+            1,
+            "rid",
+            mysql::TypeLonglong,
+            mysql::PriKeyFlag | mysql::NotNullFlag,
+        )]),
+        ..Default::default()
+    });
+    let t_seq = Arc::new(TableInfo {
+        id: 204,
+        name: CIStr::new("t_seq"),
+        state: StatePublic,
+        columns: Some(vec![mk_col(
+            1,
+            "next_not_cached_value",
+            mysql::TypeLonglong,
+            0,
+        )]),
+        sequence: Some(Box::new(SequenceInfo {
+            start: 1,
+            increment: 1,
+            min_value: 1,
+            max_value: 1000,
+            cache: true,
+            cache_value: 10,
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let t_gtemp = Arc::new(TableInfo {
+        id: 205,
+        name: CIStr::new("t_gtemp"),
+        pk_is_handle: true,
+        state: StatePublic,
+        temp_table_type: TempTableGlobal,
+        auto_inc_id: 100,
+        version: TableInfoVersion5,
+        columns: Some(vec![mk_col(
+            1,
+            "gid",
+            mysql::TypeLong,
+            mysql::PriKeyFlag | mysql::AutoIncrementFlag | mysql::NotNullFlag,
+        )]),
+        ..Default::default()
+    });
+    let t_bad_alloc = Arc::new(TableInfo {
+        id: 206,
+        name: CIStr::new("t_bad_alloc"),
+        pk_is_handle: false,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![mk_col(1, "v", mysql::TypeLong, 0)]),
+        ..Default::default()
+    });
+
+    let entries: Vec<(Arc<TableInfo>, _)> = vec![
+        (
+            t_pk_auto,
+            new_allocators(
+                false,
+                vec![
+                    Arc::new(FixedNextAlloc {
+                        tp: RowIDAllocType,
+                        next: 30001,
+                    }),
+                    Arc::new(FixedNextAlloc {
+                        tp: AutoIncrementType,
+                        next: 1,
+                    }),
+                ],
+            ),
+        ),
+        (
+            t_nonpk_auto,
+            new_allocators(
+                true,
+                vec![
+                    Arc::new(FixedNextAlloc {
+                        tp: RowIDAllocType,
+                        next: 5001,
+                    }),
+                    Arc::new(FixedNextAlloc {
+                        tp: AutoIncrementType,
+                        next: 42,
+                    }),
+                ],
+            ),
+        ),
+        (
+            t_autorand,
+            new_allocators(
+                false,
+                vec![Arc::new(FixedNextAlloc {
+                    tp: AutoRandomType,
+                    next: 9001,
+                })],
+            ),
+        ),
+        (
+            t_seq,
+            new_allocators(
+                false,
+                vec![Arc::new(FixedNextAlloc {
+                    tp: SequenceType,
+                    next: 11,
+                })],
+            ),
+        ),
+        (
+            t_gtemp,
+            new_allocators(
+                false,
+                vec![
+                    Arc::new(FixedNextAlloc {
+                        tp: RowIDAllocType,
+                        next: 1,
+                    }),
+                    Arc::new(FixedNextAlloc {
+                        tp: AutoIncrementType,
+                        next: 1,
+                    }),
+                ],
+            ),
+        ),
+        (
+            t_bad_alloc,
+            new_allocators(
+                false,
+                vec![Arc::new(FixedNextAlloc {
+                    tp: AllocatorType(99),
+                    next: 7,
+                })],
+            ),
+        ),
+    ];
+
+    for (ti, allocs) in entries {
+        let item = TableItem {
+            db_name: CIStr::new("test"),
+            db_id,
+            table_name: ti.name.clone(),
+            table_id: ti.id,
+            schema_version: 0,
+            tomb: false,
+        };
+        let tbl = table_from_meta(allocs, ti).expect("table_from_meta");
+        data.add(item, tbl);
+    }
+
+    Arc::new(new_info_schema_v2(None, None, data))
+}
+
+fn replay_next_row_id(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let current_db = args[1].as_str().unwrap();
+    let drop_after_plan = args[2].as_bool().unwrap();
+
+    let mut sess = new_session(current_db, SQLMode(0), u64::MAX);
+    let is = show_next_row_id_mock_is();
+    sess.domain_is = Some(Arc::clone(&is));
+    let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
+
+    let mut stmt = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let (_, res) = preprocess(
+            &mut sess.vars,
+            &mut node,
+            vec![with_preprocessor_return(PreprocessorReturn {
+                info_schema: Some(is_handle.clone()),
+                ..Default::default()
+            })],
+        );
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+
+    let mut hp = new_qb_hint_handler();
+    let _ = hp.accept(&stmt, Some(sess.vars.stmt_ctx()));
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut sess.vars, Some(is_handle), Some(Arc::new(hp)));
+    builder.resolve_ctx = Some(resolve_ctx);
+    let expr_ctx = Arc::clone(&sess.expr_ctx);
+    let (names, phys): (
+        tidb_types::field_name::NameSlice,
+        tidb_planner::PhysicalPlanRef,
+    ) = {
+        let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
+        let Stmt::Show(ref sh) = stmt else {
+            unreachable!()
+        };
+        let plan = builder.build_show_next_row_id_plan(&mut pctx, sh);
+        let names = plan.output_names();
+        (names, Arc::new(plan))
+    };
+
+    if drop_after_plan {
+        let empty_data = new_data();
+        empty_data.add_db(
+            0,
+            DBInfo {
+                id: 1,
+                name: CIStr::new("test"),
+                charset: "utf8mb4".to_owned(),
+                collate: "utf8mb4_bin".to_owned(),
+                state: StatePublic,
+                ..Default::default()
+            },
+        );
+        sess.domain_is = Some(Arc::new(new_info_schema_v2(None, None, empty_data)));
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut eb = new_executor_builder(
+            &sess,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let mut e = eb
+            .build(&mut sess, Some(&phys))
+            .await
+            .expect("ShowNextRowIDExec");
+        let ectx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        if let Err(err) = exec::open(&ectx, e.as_mut()).await {
+            return err_out(&err);
+        }
+        let fts: Vec<_> = e.ret_field_types().iter().map(|f| (**f).clone()).collect();
+        let mut chk = new_chunk_with_capacity(&fts, 32);
+        let mut rows = Vec::new();
+        loop {
+            if let Err(err) = exec::next(&ectx, e.as_mut(), &mut chk).await {
+                let _ = exec::close(e.as_mut()).await;
+                return err_out(&err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                rows.push(json!([
+                    gs(r.get_string(0)),
+                    gs(r.get_string(1)),
+                    gs(r.get_string(2)),
+                    r.get_int64(3),
+                    gs(r.get_string(4)),
+                ]));
+            }
+        }
+        if let Err(err) = exec::close(e.as_mut()).await {
+            return err_out(&err);
+        }
+        let rt_schema = e.runtime_schema();
+        let cols: Vec<Value> = rt_schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                json!([
+                    names[i].col_name.o,
+                    col.ret_type.get_type() as i64,
+                    col.ret_type.get_flen(),
+                ])
+            })
+            .collect();
+        json!({
+            "cols": cols,
+            "rows": rows,
+        })
+    })
 }
 
 fn replay_exec_create(args: &[Value]) -> Value {
@@ -725,7 +1297,9 @@ fn govec_show() {
             let got = match op {
                 "plan_schema" => replay_plan_schema(args),
                 "create_db" => replay_create_db(args),
+                "create_table" => replay_create_table(args),
                 "exec_create" => replay_exec_create(args),
+                "next_row_id" => replay_next_row_id(args),
                 other => panic!("unknown show govec op {other}"),
             };
             if &got != want {
