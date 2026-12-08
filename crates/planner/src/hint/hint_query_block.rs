@@ -412,9 +412,9 @@ impl QBHintHandler {
         current_offset
     }
 
-    /// Called by `GetCurrentStmtHints` for each parsed hint.
+    /// Called by `GetCurrentStmtHints` and `ParseHintsSet` for each parsed hint.
     // go: QBHintHandler.checkTableQBName L1
-    fn check_table_qb_name(&self, tables: &[HintTable]) -> bool {
+    pub(crate) fn check_table_qb_name(&self, tables: &[HintTable]) -> bool {
         for table in tables {
             if !table.qb_name.l.is_empty() && self.get_block_offset(&table.qb_name) < 0 {
                 return false;

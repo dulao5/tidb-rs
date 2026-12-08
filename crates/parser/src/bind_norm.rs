@@ -79,6 +79,9 @@ pub fn collect_table_names(stmt: &Stmt) -> Vec<(String, String)> {
 
 fn push_table_name(tn: &TableName, out: &mut Vec<(String, String)>) {
     out.push((tn.schema.l(), tn.name.l()));
+    if let Some(as_of) = &tn.as_of {
+        walk_expr(&as_of.ts_expr, out);
+    }
 }
 
 fn walk_stmt(stmt: &Stmt, out: &mut Vec<(String, String)>) {
@@ -96,9 +99,33 @@ fn walk_with(w: &WithClause, out: &mut Vec<(String, String)>) {
     }
 }
 
+fn walk_window_spec(ws: &crate::ast::WindowSpec, out: &mut Vec<(String, String)>) {
+    if let Some(pb) = &ws.partition_by {
+        walk_by_items(&pb.items, out);
+    }
+    if let Some(ob) = &ws.order_by {
+        walk_by_items(&ob.items, out);
+    }
+    if let Some(frame) = &ws.frame {
+        if let Some(e) = &frame.extent.start.expr {
+            walk_expr(e, out);
+        }
+        if let Some(e) = &frame.extent.end.expr {
+            walk_expr(e, out);
+        }
+    }
+}
+
 fn walk_select(s: &SelectStmt, out: &mut Vec<(String, String)>) {
+    // Match Go `SelectStmt.Accept` order:
+    // With -> Fields -> From -> Where -> GroupBy -> Having -> Lists -> WindowSpecs -> OrderBy -> Limit -> LockInfo.Tables
     if let Some(w) = &s.with {
         walk_with(w, out);
+    }
+    for f in &s.fields.fields {
+        if let Some(e) = &f.expr {
+            walk_expr(e, out);
+        }
     }
     if let Some(from) = &s.from {
         walk_join(&from.table_refs, out);
@@ -106,24 +133,19 @@ fn walk_select(s: &SelectStmt, out: &mut Vec<(String, String)>) {
     if let Some(where_) = &s.where_ {
         walk_expr(where_, out);
     }
-    for f in &s.fields.fields {
-        if let Some(e) = &f.expr {
-            walk_expr(e, out);
-        }
-    }
     if let Some(gb) = &s.group_by {
         walk_by_items(&gb.items, out);
     }
     if let Some(hv) = &s.having {
         walk_expr(&hv.expr, out);
     }
+    for row in &s.lists {
+        for e in &row.values {
+            walk_expr(e, out);
+        }
+    }
     for ws in &s.window_specs {
-        if let Some(pb) = &ws.partition_by {
-            walk_by_items(&pb.items, out);
-        }
-        if let Some(ob) = &ws.order_by {
-            walk_by_items(&ob.items, out);
-        }
+        walk_window_spec(ws, out);
     }
     if let Some(ob) = &s.order_by {
         walk_by_items(&ob.items, out);
@@ -134,9 +156,9 @@ fn walk_select(s: &SelectStmt, out: &mut Vec<(String, String)>) {
             walk_expr(off, out);
         }
     }
-    for row in &s.lists {
-        for e in &row.values {
-            walk_expr(e, out);
+    if let Some(lock) = &s.lock_info {
+        for tn in &lock.tables {
+            push_table_name(tn, out);
         }
     }
 }
@@ -168,6 +190,15 @@ fn walk_set_opr_node(node: &SetOprNode, out: &mut Vec<(String, String)>) {
             }
             for child in &list.selects {
                 walk_set_opr_node(child, out);
+            }
+            if let Some(ob) = &list.order_by {
+                walk_by_items(&ob.items, out);
+            }
+            if let Some(lim) = &list.limit {
+                walk_expr(&lim.count, out);
+                if let Some(off) = &lim.offset {
+                    walk_expr(off, out);
+                }
             }
         }
         SetOprNode::Unported(_) => {}
@@ -229,12 +260,7 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, String)>) {
             for arg in &w.args {
                 walk_expr(arg, out);
             }
-            if let Some(pb) = &w.spec.partition_by {
-                walk_by_items(&pb.items, out);
-            }
-            if let Some(ob) = &w.spec.order_by {
-                walk_by_items(&ob.items, out);
-            }
+            walk_window_spec(&w.spec, out);
         }
         Expr::Paren(inner) => walk_expr(inner, out),
         Expr::PatternIn(p) => {
@@ -302,5 +328,34 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, String)>) {
         | Expr::TrimDirection(_)
         | Expr::Position(_)
         | Expr::Unported(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ParseOptions, parse};
+
+    #[test]
+    fn collect_table_names_follows_go_accept_order() {
+        let sql = "WITH c AS (SELECT a FROM d0.t0) \
+                   SELECT (SELECT x FROM d1.t1) FROM d2.t2 \
+                   WHERE a IN (SELECT y FROM d3.t3) FOR UPDATE OF d4.t4";
+        let stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap();
+        let got = collect_table_names(&stmt);
+        assert_eq!(
+            got,
+            vec![
+                ("d0".to_owned(), "t0".to_owned()),
+                ("d1".to_owned(), "t1".to_owned()),
+                ("d2".to_owned(), "t2".to_owned()),
+                ("d3".to_owned(), "t3".to_owned()),
+                ("d4".to_owned(), "t4".to_owned()),
+            ]
+        );
     }
 }

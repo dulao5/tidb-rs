@@ -38,6 +38,71 @@ impl std::fmt::Display for BasicCtxType {
     }
 }
 
+/// Compilation failure for a cached [`SqlBindingEntry`]'s `bind_sql` hints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledBindingError {
+    /// `bind_sql` has invalid SQL/hints or an unknown query block name (Go skips the row).
+    InvalidHintOrSql(String),
+    /// `bind_sql` parses into an AST node not yet ported in `tidb-parser` (must fail closed).
+    UnsupportedAst(String),
+}
+
+/// One enabled global SQL binding loaded from `mysql.bind_info` (`D13.2`).
+///
+/// Metadata is decoded in `tidb-domain`; the planner compiles `bind_sql` into a `HintsSet`
+/// lazily via [`Self::compiled_hints`] (`OnceLock`) to respect the
+/// `tidb-sessionctx < tidb-domain < tidb-planner` crate layering.
+// glue: N0 SQL binding entry shared between tidb-domain cache and tidb-planner matcher
+#[derive(Debug)]
+pub struct SqlBindingEntry {
+    pub original_sql: String,
+    pub bind_sql: String,
+    /// Lowercased default DB (Go `global_handle.go:562`).
+    pub default_db: String,
+    /// Normalized status (`"using"` -> `"enabled"`).
+    pub status: String,
+    pub charset: String,
+    pub collation: String,
+    pub source: String,
+    pub sql_digest: String,
+    pub plan_digest: String,
+    /// Fuzzy digest (`RestoreWithoutDB` + `NormalizeDigestForBinding`) when `bind_sql` parsed.
+    pub fuzzy_digest: String,
+    /// Lowercased `(schema, table)` references from `collect_table_names(bind_sql)`.
+    pub table_names: Vec<(String, String)>,
+    /// True if `default_db == "*"` or any table reference has schema `"*"`.
+    pub is_universal: bool,
+    /// True if `bind_sql` parsed into an unported AST node (fail closed rather than skip).
+    pub unported_ast: bool,
+    /// Lazily compiled `Arc<tidb_planner::hint::HintsSet>` (type-erased as `dyn Any + Send + Sync`).
+    pub compiled_hints: std::sync::OnceLock<
+        Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, CompiledBindingError>,
+    >,
+}
+
+impl SqlBindingEntry {
+    /// Returns `true` if the binding status is `"enabled"` or `"using"`.
+    // go: pkg/bindinfo/binding.go Binding.IsBindingEnabled L1
+    pub fn is_binding_enabled(&self) -> bool {
+        self.status == "enabled" || self.status == "using"
+    }
+}
+
+/// Result of querying [`DomainAccessor::sql_binding_candidates`].
+#[derive(Clone, Debug)]
+pub enum SqlBindingLookup {
+    /// Cache is loaded and no candidates match the requested digests.
+    None,
+    /// `mysql.bind_info` exists in the schema but has not been loaded yet (must fail closed).
+    CacheNotLoaded,
+    /// Candidate enabled bindings sharing the fuzzy digest (plus an optional exact-digest
+    /// fallback entry if `bind_sql` was unparsable / unported).
+    Candidates {
+        by_fuzzy: Vec<std::sync::Arc<SqlBindingEntry>>,
+        exact_fallback: Option<std::sync::Arc<SqlBindingEntry>>,
+    },
+}
+
 /// Outcome of a synchronous in-memory lookup of a table by ID from the domain's latest
 /// InfoSchema (`N0` interface inversion at rank 7, avoiding any dependency on `tidb-infoschema`).
 #[derive(Clone, Debug)]
@@ -105,25 +170,16 @@ pub trait DomainAccessor: Send + Sync {
         false
     }
 
-    /// Returns `true` if `mysql.bind_info` currently has an enabled global SQL binding
-    /// matching this statement (`#832` Option 2 fallback before full `pkg/bindinfo` port).
-    // glue: D13.2 binding-fallback lookup via DomainAccessor
-    fn has_enabled_sql_binding(
+    /// Looks up candidate enabled global SQL bindings from `mysql.bind_info` by fuzzy/exact
+    /// digest (`D13.2`).
+    // glue: D13.2 SQL binding candidate lookup via DomainAccessor
+    fn sql_binding_candidates(
         &self,
         exact_digest: Option<&str>,
         fuzzy_digest: Option<&str>,
-        current_db: &str,
-        stmt_tables: &[(String, String)],
-        enable_fuzzy_binding: bool,
-    ) -> bool {
-        let _ = (
-            exact_digest,
-            fuzzy_digest,
-            current_db,
-            stmt_tables,
-            enable_fuzzy_binding,
-        );
-        false
+    ) -> SqlBindingLookup {
+        let _ = (exact_digest, fuzzy_digest);
+        SqlBindingLookup::None
     }
 }
 

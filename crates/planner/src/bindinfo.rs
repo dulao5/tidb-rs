@@ -1,0 +1,272 @@
+//! go-file: pkg/bindinfo/binding_match.go
+//!
+//! Global SQL binding hint preparation and matching (`D13.2`, `#832`).
+//!
+//! `tidb-domain` owns the KV loader and lock-free `BindInfoCache` snapshot; this module
+//! compiles each candidate's `bind_sql` into a [`HintsSet`] lazily via
+//! [`SqlBindingEntry::compiled_hints`] and scores candidates using Go's `leastWildcards`
+//! precedence (`pkg/bindinfo/binding_cache.go:getFromMemory` +
+//! `pkg/bindinfo/binding_match.go:matchSQLBinding`).
+
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::Mutex;
+use tidb_base::Error;
+use tidb_base::blocked::{blocked, blocked_by};
+use tidb_parser::ast::Stmt;
+use tidb_parser::{collect_table_names, normalize_stmt_for_binding};
+use tidb_sessionctx::context::{
+    CompiledBindingError, DomainAccessor, SqlBindingEntry, SqlBindingLookup,
+};
+use tidb_sessionctx::variable::session::SessionVars;
+
+use crate::hint::{HintIgnorePlanCache, HintsSet, parse_hints_set};
+
+/// Tracks `sql_digest` values whose `bind_sql` failed hint compilation so we log at most once.
+static WARNED_INVALID_BINDINGS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Scope label matching Go `bindinfo.ScopeGlobal`.
+pub const SCOPE_GLOBAL: &str = "global";
+
+/// Cached statement matching metadata stored on `PlanCacheStmt` (Go `bindinfo.BindingMatchInfo`).
+#[derive(Clone, Debug, Default)]
+pub struct BindingMatchInfo {
+    /// Fuzzy digest (`RestoreWithoutDB` + `NormalizeDigestForBinding`).
+    pub fuzzy_digest: String,
+    /// Lowercased `(schema, table)` references from `collect_table_names`.
+    pub table_names: Vec<(String, String)>,
+}
+
+/// A matched global SQL binding together with its compiled [`HintsSet`].
+#[derive(Clone, Debug)]
+pub struct MatchedBinding {
+    pub entry: Arc<SqlBindingEntry>,
+    pub hints_set: Arc<HintsSet>,
+    pub scope: &'static str,
+}
+
+/// Compiles (once per cached snapshot entry) and returns the [`HintsSet`] for `entry`,
+/// mirroring Go `pkg/bindinfo/binding.go:prepareHints`.
+// go: pkg/bindinfo/binding.go prepareHints L2 (EXPLAIN validation skipped on read-only cache load)
+pub fn prepare_entry_hints(entry: &SqlBindingEntry) -> Result<Arc<HintsSet>, CompiledBindingError> {
+    let compiled = entry.compiled_hints.get_or_init(|| {
+        if entry.unported_ast {
+            return Err(CompiledBindingError::UnsupportedAst(
+                "bind_sql uses an unported AST".to_owned(),
+            ));
+        }
+        let db_name = if entry.is_universal {
+            "*"
+        } else {
+            entry.default_db.as_str()
+        };
+        let (hints_set, _stmt, warns) =
+            match parse_hints_set(&entry.bind_sql, &entry.charset, &entry.collation, db_name) {
+                Ok(res) => res,
+                Err(err) => {
+                    return if blocked_by(&err).is_some() {
+                        Err(CompiledBindingError::UnsupportedAst(err.to_string()))
+                    } else {
+                        Err(CompiledBindingError::InvalidHintOrSql(err.to_string()))
+                    };
+                }
+            };
+        match hints_set.restore() {
+            Ok(hints_str) => {
+                if hints_str.is_empty() && !warns.is_empty() {
+                    return Err(CompiledBindingError::InvalidHintOrSql(warns[0].to_string()));
+                }
+            }
+            Err(err) => {
+                return Err(CompiledBindingError::InvalidHintOrSql(err.to_string()));
+            }
+        }
+        Ok(Arc::new(hints_set) as Arc<dyn std::any::Any + Send + Sync>)
+    });
+
+    match compiled {
+        Ok(any_hints) => {
+            let hs = Arc::clone(any_hints)
+                .downcast::<HintsSet>()
+                .expect("SqlBindingEntry.compiled_hints always stores HintsSet");
+            Ok(hs)
+        }
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// Matches `stmt_tables` against `binding_tables`, returning `(num_wildcards, matched)`.
+// go: fuzzyMatchBindingTableName L1
+pub fn fuzzy_match_binding_table_name(
+    current_db_lower: &str,
+    stmt_tables: &[(String, String)],
+    binding_tables: &[(String, String)],
+) -> (usize, bool) {
+    if stmt_tables.len() != binding_tables.len() {
+        return (0, false);
+    }
+    let mut num_wildcards = 0usize;
+    for ((stmt_schema, stmt_name), (bind_schema, bind_name)) in
+        stmt_tables.iter().zip(binding_tables.iter())
+    {
+        if stmt_name != bind_name {
+            return (0, false);
+        }
+        if bind_schema == "*" {
+            num_wildcards += 1;
+            continue;
+        }
+        if bind_schema == stmt_schema || (stmt_schema.is_empty() && bind_schema == current_db_lower)
+        {
+            continue;
+        }
+        return (0, false);
+    }
+    (num_wildcards, true)
+}
+
+// glue: fail-closed D13.2 boundary when mysql.bind_info is not yet loaded or uses an unported AST
+fn binding_boundary(reason: impl AsRef<str>) -> Error {
+    blocked("D13.2", reason.as_ref())
+}
+
+/// Matches a statement against enabled global SQL bindings in `mysql.bind_info`.
+///
+/// Mirrors Go `pkg/bindinfo/binding_match.go:matchSQLBinding` +
+/// `pkg/bindinfo/binding_cache.go:getFromMemory`:
+/// - Returns `Ok(None)` when `tidb_use_plan_baselines = OFF` or no enabled bindings exist.
+/// - Fails closed with `blocked("D13.2", ...)` when `mysql.bind_info` has not completed its
+///   initial load yet or when a matching binding uses an unported AST.
+/// - Selects the enabled binding with the fewest wildcard schemas (`leastWildcards`),
+///   respecting `tidb_opt_enable_fuzzy_binding`.
+// go: matchSQLBinding L2 (global bindings only; session bindings stay on Go TiDB)
+pub fn match_sql_binding(
+    vars: &SessionVars,
+    domain_accessor: Option<&dyn DomainAccessor>,
+    stmt: &Stmt,
+    info: Option<&mut BindingMatchInfo>,
+) -> Result<Option<MatchedBinding>, Error> {
+    if !vars.use_plan_baselines {
+        return Ok(None);
+    }
+    let Some(accessor) = domain_accessor else {
+        return Ok(None);
+    };
+    if !accessor.has_any_enabled_sql_binding() {
+        return Ok(None);
+    }
+    if !matches!(stmt, Stmt::Select(_) | Stmt::SetOpr(_) | Stmt::Explain(_)) {
+        return Ok(None);
+    }
+
+    let current_db_lower = vars.current_db.to_lowercase();
+
+    let (fuzzy_digest, table_names) = if let Some(info) = info {
+        if info.fuzzy_digest.is_empty() {
+            let Some((_, fd)) = normalize_stmt_for_binding(stmt, "", true) else {
+                return Ok(None);
+            };
+            info.fuzzy_digest = fd;
+            info.table_names = collect_table_names(stmt);
+        }
+        (info.fuzzy_digest.clone(), info.table_names.clone())
+    } else {
+        let Some((_, fd)) = normalize_stmt_for_binding(stmt, "", true) else {
+            return Ok(None);
+        };
+        (fd, collect_table_names(stmt))
+    };
+
+    let exact_digest = normalize_stmt_for_binding(stmt, &current_db_lower, false).map(|(_, d)| d);
+
+    let lookup = accessor.sql_binding_candidates(exact_digest.as_deref(), Some(&fuzzy_digest));
+    let (by_fuzzy, exact_fallback) = match lookup {
+        SqlBindingLookup::None => return Ok(None),
+        SqlBindingLookup::CacheNotLoaded => {
+            return Err(binding_boundary(
+                "SQL bindings cache (mysql.bind_info) not loaded yet",
+            ));
+        }
+        SqlBindingLookup::Candidates {
+            by_fuzzy,
+            exact_fallback,
+        } => (by_fuzzy, exact_fallback),
+    };
+
+    let mut best: Option<MatchedBinding> = None;
+    let mut least_wildcards = table_names.len() + 1;
+    let enable_fuzzy = vars.enable_fuzzy_binding;
+
+    for entry in by_fuzzy {
+        if !entry.is_binding_enabled() {
+            continue;
+        }
+        let (num_wildcards, matched) =
+            fuzzy_match_binding_table_name(&current_db_lower, &table_names, &entry.table_names);
+        if !matched || (num_wildcards > 0 && !enable_fuzzy) {
+            continue;
+        }
+        if num_wildcards >= least_wildcards {
+            continue;
+        }
+        match prepare_entry_hints(&entry) {
+            Ok(hints_set) => {
+                least_wildcards = num_wildcards;
+                best = Some(MatchedBinding {
+                    entry,
+                    hints_set,
+                    scope: SCOPE_GLOBAL,
+                });
+            }
+            Err(CompiledBindingError::UnsupportedAst(msg)) => {
+                return Err(binding_boundary(format!(
+                    "SQL binding uses unported AST: {msg}"
+                )));
+            }
+            Err(CompiledBindingError::InvalidHintOrSql(msg)) => {
+                if WARNED_INVALID_BINDINGS
+                    .lock()
+                    .insert(entry.sql_digest.clone())
+                {
+                    tidb_base::log_warn!(
+                        "skipping invalid mysql.bind_info row during hint compilation",
+                        "sqlDigest" => entry.sql_digest.as_str(),
+                        "error" => msg.as_str(),
+                    );
+                }
+            }
+        }
+    }
+
+    if least_wildcards > 0
+        && let Some(entry) = exact_fallback
+        && entry.unported_ast
+    {
+        return Err(binding_boundary(
+            "SQL binding uses an unported AST (mysql.bind_info)",
+        ));
+    }
+
+    Ok(best)
+}
+
+/// Matches a prepared statement against enabled global SQL bindings for plan-cache keying.
+///
+/// Returns `(bind_sql, ignore_plan_cache)`.
+// go: MatchSQLBindingForPlanCache L1
+pub fn match_sql_binding_for_plan_cache(
+    vars: &SessionVars,
+    domain_accessor: Option<&dyn DomainAccessor>,
+    stmt: &Stmt,
+    info: &mut BindingMatchInfo,
+) -> Result<(String, bool), Error> {
+    match match_sql_binding(vars, domain_accessor, stmt, Some(info))? {
+        Some(matched) => Ok((
+            matched.entry.bind_sql.clone(),
+            matched.hints_set.contain_table_hint(HintIgnorePlanCache),
+        )),
+        None => Ok((String::new(), false)),
+    }
+}

@@ -1,0 +1,806 @@
+//! End-to-end global SQL binding tests (`D13.2`, `#832`):
+//! - Exact-DB and wildcard (`*`) matching with `leastWildcards` precedence
+//! - Applying optimizer hints (`USE_INDEX`, `MERGE_JOIN`, `HASH_JOIN`, `LEADING`, `STREAM_AGG`,
+//!   `HASH_AGG`) and table index hints (`FORCE INDEX`)
+//! - Inline hint replacement, `"The system ignores the hints..."` warning, `"Using the bindSQL: ..."`
+//!   note / extra-note, `found_in_binding`, and unconditional AST `originHints` restoration
+//! - `EXPLAIN` and `EXPLAIN FORMAT='verbose'` (applied once, no double-matching)
+//! - `SET_VAR` / `MAX_EXECUTION_TIME` / `IGNORE_PLAN_CACHE` inside `bind_sql`
+//! - `PREPARE` / `EXECUTE` plan cache key differentiation and `IGNORE_PLAN_CACHE`
+//! - Invalid binding skipping and clean propagation of boundary blocks (`D15.2`) without leaking `SET_VAR`
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use tidb_base::Error;
+use tidb_base::blocked::blocked_by;
+use tidb_base::gostd::time::utc;
+use tidb_base::mysql::{NotNullFlag, PriKeyFlag, SQLMode, TypeLong, TypeVarchar};
+use tidb_kv::checker::RequestTypeSupportedChecker;
+use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
+use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+use tidb_parser::model::CIStr;
+use tidb_parser::types::FieldType;
+use tidb_parser::{ParseOptions, collect_table_names, normalize_stmt_for_binding, parse};
+use tidb_planner::core::common_plans::Explain;
+use tidb_planner::core::physical_plans::{
+    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
+    PhysicalTableScan,
+};
+use tidb_planner::core::plan_cache_utils::{
+    InfoSchemaLookup, PlanCacheKeyEnv, generate_plan_cache_stmt_with_ast, new_plan_cache_key,
+};
+use tidb_planner::core::resolve::new_node_w;
+use tidb_planner::hint::collect_hint;
+use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
+use tidb_planner::planctx::SessionPlanCtx;
+use tidb_planner::{PhysicalPlan, PlanCtx};
+use tidb_sessionctx::context::{
+    DomainAccessor, LatestTableByNameLookup, LatestTableLookup, SqlBindingEntry, SqlBindingLookup,
+};
+use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::stmtctx::new_stmt_ctx_with_time_zone;
+use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+use tidb_types::collate;
+
+struct DummyGlobals;
+impl GlobalVarAccessor for DummyGlobals {
+    fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+struct MockClient;
+impl Client for MockClient {
+    fn send(
+        &self,
+        _: &tidb_kv::Context,
+        _: &Request,
+        _: Option<tidb_kv::kv::OptionValue>,
+        _: &ClientSendOption,
+    ) -> Box<dyn Response> {
+        unreachable!("MockClient::send")
+    }
+    fn is_request_type_supported(&self, req_type: i64, sub_type: i64) -> bool {
+        RequestTypeSupportedChecker.is_request_type_supported(req_type, sub_type)
+    }
+}
+
+struct MockIS {
+    tables: HashMap<(String, String), Arc<TableInfo>>,
+}
+
+impl MockIS {
+    fn new() -> Self {
+        let mut tables = HashMap::new();
+        for (db_offset, db) in ["test", "other_db"].iter().enumerate() {
+            let base = (db_offset as i64) * 10;
+            tables.insert(((*db).into(), "t1".into()), make_table(base + 1, "t1"));
+            tables.insert(((*db).into(), "t2".into()), make_table(base + 2, "t2"));
+            tables.insert(((*db).into(), "t3".into()), make_table(base + 3, "t3"));
+        }
+        Self { tables }
+    }
+}
+
+impl InfoSchemaLookup for MockIS {
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        self.tables
+            .get(&(schema.l.clone(), table.l.clone()))
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                tidb_base::errors::new(format!("table {}.{} not found", schema.o, table.o))
+            })
+    }
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        Ok(self.tables.values().find(|t| t.id == id).map(Arc::clone))
+    }
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        if id <= 10 {
+            Some(CIStr::new("test"))
+        } else {
+            Some(CIStr::new("other_db"))
+        }
+    }
+    fn schema_meta_version(&self) -> i64 {
+        1
+    }
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(Self {
+            tables: self.tables.clone(),
+        })
+    }
+}
+
+fn make_int_col(id: i64, offset: isize, name: &str, pk: bool) -> Arc<ColumnInfo> {
+    let mut ft = FieldType::default();
+    ft.set_type(TypeLong);
+    ft.set_flen(11);
+    ft.set_charset("binary");
+    ft.set_collate("binary");
+    if pk {
+        ft.add_flag(PriKeyFlag | NotNullFlag);
+    }
+    Arc::new(ColumnInfo {
+        id,
+        name: CIStr::new(name),
+        offset,
+        field_type: ft,
+        state: StatePublic,
+        ..Default::default()
+    })
+}
+
+fn make_str_col(id: i64, offset: isize, name: &str) -> Arc<ColumnInfo> {
+    let mut ft = FieldType::default();
+    ft.set_type(TypeVarchar);
+    ft.set_flen(64);
+    ft.set_charset("utf8mb4");
+    ft.set_collate("utf8mb4_bin");
+    Arc::new(ColumnInfo {
+        id,
+        name: CIStr::new(name),
+        offset,
+        field_type: ft,
+        state: StatePublic,
+        ..Default::default()
+    })
+}
+
+fn make_table(id: i64, name: &str) -> Arc<TableInfo> {
+    let cols = vec![
+        make_int_col(1, 0, "id", true),
+        make_int_col(2, 1, "a", false),
+        make_int_col(3, 2, "b", false),
+        make_str_col(4, 3, "c"),
+    ];
+    let idx_a = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_a"),
+        table: CIStr::new(name),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("a"),
+            offset: 1,
+            length: tidb_parser::types::UnspecifiedLength,
+            ..Default::default()
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let idx_b = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("idx_b"),
+        table: CIStr::new(name),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("b"),
+            offset: 2,
+            length: tidb_parser::types::UnspecifiedLength,
+            ..Default::default()
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    Arc::new(TableInfo {
+        id,
+        name: CIStr::new(name),
+        columns: Some(cols),
+        indices: Some(vec![idx_a, idx_b]),
+        pk_is_handle: true,
+        state: StatePublic,
+        ..Default::default()
+    })
+}
+
+struct MockBindingsDomain {
+    fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>>,
+    exact_entries: HashMap<String, Arc<SqlBindingEntry>>,
+}
+
+impl MockBindingsDomain {
+    fn from_specs(specs: &[(&str, &str, &str)]) -> Arc<Self> {
+        let mut fuzzy_entries: HashMap<String, Vec<Arc<SqlBindingEntry>>> = HashMap::new();
+        let mut exact_entries: HashMap<String, Arc<SqlBindingEntry>> = HashMap::new();
+        for (orig_sql, bind_sql, default_db) in specs {
+            let db_lower = default_db.to_lowercase();
+            let orig_stmt = parse(orig_sql, &ParseOptions::default())
+                .unwrap()
+                .stmts
+                .pop()
+                .unwrap();
+            let (orig_norm, exact_digest) =
+                normalize_stmt_for_binding(&orig_stmt, &db_lower, false).unwrap();
+            let parsed_for_fuzzy = parse(bind_sql, &ParseOptions::default())
+                .ok()
+                .and_then(|mut o| o.stmts.pop())
+                .unwrap_or(orig_stmt);
+            let (_, fuzzy_digest) =
+                normalize_stmt_for_binding(&parsed_for_fuzzy, "", true).unwrap();
+            let table_names = collect_table_names(&parsed_for_fuzzy);
+            let is_universal = db_lower == "*" || table_names.iter().any(|(s, _)| s == "*");
+            let entry = Arc::new(SqlBindingEntry {
+                original_sql: orig_norm,
+                bind_sql: (*bind_sql).to_owned(),
+                default_db: db_lower,
+                status: "enabled".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                source: "manual".to_owned(),
+                sql_digest: exact_digest.clone(),
+                plan_digest: String::new(),
+                fuzzy_digest: fuzzy_digest.clone(),
+                table_names,
+                is_universal,
+                unported_ast: false,
+                compiled_hints: OnceLock::new(),
+            });
+            fuzzy_entries
+                .entry(fuzzy_digest)
+                .or_default()
+                .push(Arc::clone(&entry));
+            if !is_universal {
+                exact_entries.insert(exact_digest, entry);
+            }
+        }
+        Arc::new(Self {
+            fuzzy_entries,
+            exact_entries,
+        })
+    }
+}
+
+impl DomainAccessor for MockBindingsDomain {
+    fn latest_schema_version(&self) -> Option<i64> {
+        Some(1)
+    }
+    fn latest_table_by_id_resident(&self, _: i64) -> LatestTableLookup {
+        LatestTableLookup::NotFound
+    }
+    fn latest_table_by_name_resident(&self, _: &CIStr, _: &CIStr) -> LatestTableByNameLookup {
+        LatestTableByNameLookup::NotFound
+    }
+    fn has_any_enabled_sql_binding(&self) -> bool {
+        !self.fuzzy_entries.is_empty() || !self.exact_entries.is_empty()
+    }
+    fn sql_binding_candidates(
+        &self,
+        exact_digest: Option<&str>,
+        fuzzy_digest: Option<&str>,
+    ) -> SqlBindingLookup {
+        let by_fuzzy = fuzzy_digest
+            .and_then(|fd| self.fuzzy_entries.get(fd))
+            .cloned()
+            .unwrap_or_default();
+        let exact_fallback = exact_digest
+            .and_then(|ed| self.exact_entries.get(ed))
+            .cloned();
+        if by_fuzzy.is_empty() && exact_fallback.is_none() {
+            SqlBindingLookup::None
+        } else {
+            SqlBindingLookup::Candidates {
+                by_fuzzy,
+                exact_fallback,
+            }
+        }
+    }
+}
+
+fn make_vars(db: &str) -> SessionVars {
+    let mut vars = SessionVars::new(Box::new(DummyGlobals));
+    vars.current_db = db.to_owned();
+    vars.sql_mode = SQLMode(0).0;
+    vars.set_system_var("div_precision_increment", "4").unwrap();
+    vars.set_stmt_ctx(Arc::new(new_stmt_ctx_with_time_zone(utc())));
+    vars
+}
+
+fn build_expr_ctx(vars: &SessionVars) -> tidb_sessionctx::exprctx::ExprContextRef {
+    let ev = es::new_eval_context(vec![es::with_div_precision_increment(
+        vars.get_div_precision_increment(),
+    )]);
+    es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_plan_cache_tracker(Arc::clone(&vars.stmt_ctx().plan_cache_tracker)),
+    ])
+}
+
+fn make_plan_ctx<'a>(vars: &'a mut SessionVars, domain: Arc<dyn DomainAccessor>) -> PlanCtx<'a> {
+    let expr_ctx = build_expr_ctx(vars);
+    let mut ctx = PlanCtx::new(vars, expr_ctx);
+    ctx.refresh_expr_ctx = Some(Arc::new(|v| build_expr_ctx(v)));
+    ctx.client = Some(Arc::new(MockClient));
+    ctx.has_dirty_content = Some(Arc::new(|_| false));
+    ctx.domain_accessor = Some(domain);
+    ctx
+}
+
+fn collect_ops(p: &dyn PhysicalPlan, out: &mut Vec<String>) {
+    if let Some(e) = p.as_any().downcast_ref::<Explain>() {
+        if let Some(target) = &e.target_plan {
+            collect_ops(&**target, out);
+        }
+        return;
+    }
+    let mut label = p.tp().to_owned();
+    if let Some(scan) = p.as_any().downcast_ref::<PhysicalIndexScan>() {
+        label.push('(');
+        label.push_str(&scan.index.name.o);
+        label.push(')');
+    } else if let Some(scan) = p.as_any().downcast_ref::<PhysicalTableScan>() {
+        label.push('(');
+        label.push_str(&scan.table.name.o);
+        label.push(')');
+    }
+    out.push(label);
+    for ch in p.children() {
+        collect_ops(&**ch, out);
+    }
+    if let Some(r) = p.as_any().downcast_ref::<PhysicalTableReader>()
+        && let Some(tp) = &r.table_plan
+    {
+        collect_ops(&**tp, out);
+    } else if let Some(r) = p.as_any().downcast_ref::<PhysicalIndexReader>()
+        && let Some(ip) = &r.index_plan
+    {
+        collect_ops(&**ip, out);
+    } else if let Some(r) = p.as_any().downcast_ref::<PhysicalIndexLookUpReader>() {
+        if let Some(ip) = &r.index_plan {
+            collect_ops(&**ip, out);
+        }
+        if let Some(tp) = &r.table_plan {
+            collect_ops(&**tp, out);
+        }
+    }
+}
+
+fn plan_with_binding(
+    sql: &str,
+    db: &str,
+    domain: Arc<dyn DomainAccessor>,
+    configure: impl FnOnce(&mut SessionVars),
+) -> (Vec<String>, SessionVars, tidb_parser::ast::Stmt) {
+    collate::set_new_collation_enabled_for_test(true);
+    let is = MockIS::new();
+    let mut vars = make_vars(db);
+    configure(&mut vars);
+    let mut stmt = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let ops = {
+        let mut ctx = make_plan_ctx(&mut vars, domain);
+        let mut node = new_node_w(&mut stmt);
+        let (plan, _) = optimize_stmt(&mut ctx, &mut node, &is, None)
+            .unwrap_or_else(|e| panic!("optimize failed for `{sql}`: {e}"));
+        let OptimizedPlan::Physical(p) = plan else {
+            panic!("expected physical plan");
+        };
+        let mut ops = Vec::new();
+        collect_ops(&*p, &mut ops);
+        ops
+    };
+    (ops, vars, stmt)
+}
+
+#[test]
+fn exact_db_binding_applies_use_index_force_index_join_and_agg_hints() {
+    // 1. USE_INDEX optimizer hint + single-element IN-list normalization.
+    let domain_idx = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` IN (1, 2) AND `b` = 3",
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` IN (1, 2) AND `b` = 3",
+        "test",
+    )]);
+    let (ops_a, vars_a, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a IN (42) AND b = 9",
+        "test",
+        Arc::clone(&domain_idx) as Arc<dyn DomainAccessor>,
+        |_| {},
+    );
+    assert!(
+        ops_a.iter().any(|o| o.contains("Scan(idx_a)")),
+        "expected index scan on idx_a, got {ops_a:?}"
+    );
+    assert!(vars_a.found_in_binding);
+    assert!(
+        vars_a
+            .stmt_ctx()
+            .get_extra_warnings()
+            .iter()
+            .any(|w| w.err.to_string().contains("Using the bindSQL:")),
+        "expected Using the bindSQL extra note"
+    );
+
+    // Turning off `tidb_use_plan_baselines` skips the binding.
+    let (_, vars_off, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a IN (42) AND b = 9",
+        "test",
+        Arc::clone(&domain_idx) as Arc<dyn DomainAccessor>,
+        |v| v.use_plan_baselines = false,
+    );
+    assert!(!vars_off.found_in_binding);
+
+    // Different database (`other_db`) does NOT match `test.t1` binding.
+    let (_, vars_other, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a IN (42) AND b = 9",
+        "other_db",
+        domain_idx,
+        |_| {},
+    );
+    assert!(!vars_other.found_in_binding);
+
+    // 2. Table index hint (`FORCE INDEX`) without `USE db` (explicitly qualified `test.t1`).
+    let domain_force = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `b` = 1",
+        "SELECT * FROM `test`.`t1` FORCE INDEX (`idx_b`) WHERE `b` = 1",
+        "test",
+    )]);
+    let (ops_force, vars_force, _) = plan_with_binding(
+        "SELECT * FROM test.t1 WHERE b = 7",
+        "",
+        domain_force,
+        |_| {},
+    );
+    assert!(
+        ops_force.iter().any(|o| o.contains("Scan(idx_b)")),
+        "expected index scan on idx_b from FORCE INDEX binding, got {ops_force:?}"
+    );
+    assert!(vars_force.found_in_binding);
+
+    // 3. MERGE_JOIN vs HASH_JOIN binding on a two-table join.
+    let domain_mj = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` JOIN `test`.`t2` ON `t1`.`a` = `t2`.`a`",
+        "SELECT /*+ MERGE_JOIN(t1, t2) */ * FROM `test`.`t1` JOIN `test`.`t2` ON `t1`.`a` = `t2`.`a`",
+        "test",
+    )]);
+    let (ops_mj, vars_mj, _) = plan_with_binding(
+        "SELECT * FROM t1 JOIN t2 ON t1.a = t2.a",
+        "test",
+        domain_mj,
+        |_| {},
+    );
+    assert!(
+        ops_mj.iter().any(|o| o == "MergeJoin"),
+        "expected MergeJoin from binding, got {ops_mj:?}"
+    );
+    assert!(vars_mj.found_in_binding);
+
+    // 4. STREAM_AGG binding.
+    let domain_agg = MockBindingsDomain::from_specs(&[(
+        "SELECT `a`, COUNT(*) FROM `test`.`t1` GROUP BY `a`",
+        "SELECT /*+ STREAM_AGG() */ `a`, COUNT(*) FROM `test`.`t1` GROUP BY `a`",
+        "test",
+    )]);
+    let (ops_agg, vars_agg, _) = plan_with_binding(
+        "SELECT a, COUNT(*) FROM t1 GROUP BY a",
+        "test",
+        domain_agg,
+        |_| {},
+    );
+    assert!(
+        ops_agg.iter().any(|o| o == "StreamAgg"),
+        "expected StreamAgg from binding, got {ops_agg:?}"
+    );
+    assert!(vars_agg.found_in_binding);
+}
+
+#[test]
+fn wildcard_binding_respects_fuzzy_flag_and_least_wildcards_precedence() {
+    let domain = MockBindingsDomain::from_specs(&[
+        // Wildcard binding (`*.t1`, 1 wildcard) forces idx_b.
+        (
+            "SELECT * FROM `*`.`t1` WHERE `a` = 1 AND `b` = 2",
+            "SELECT /*+ USE_INDEX(t1, idx_b) */ * FROM `*`.`t1` WHERE `a` = 1 AND `b` = 2",
+            "*",
+        ),
+        // Exact DB binding (`test.t1`, 0 wildcards) forces idx_a.
+        (
+            "SELECT * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2",
+            "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2",
+            "test",
+        ),
+    ]);
+
+    // In `other_db` with `enable_fuzzy_binding = OFF`: wildcard binding is NOT applied.
+    let (_, vars_no_fuzzy, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 5 AND b = 6",
+        "other_db",
+        Arc::clone(&domain) as Arc<dyn DomainAccessor>,
+        |v| v.enable_fuzzy_binding = false,
+    );
+    assert!(!vars_no_fuzzy.found_in_binding);
+
+    // In `other_db` with `enable_fuzzy_binding = ON`: wildcard binding IS applied (idx_b).
+    let (ops_fuzzy, vars_fuzzy, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 5 AND b = 6",
+        "other_db",
+        Arc::clone(&domain) as Arc<dyn DomainAccessor>,
+        |v| v.enable_fuzzy_binding = true,
+    );
+    assert!(vars_fuzzy.found_in_binding);
+    assert!(
+        ops_fuzzy.iter().any(|o| o.contains("Scan(idx_b)")),
+        "expected wildcard idx_b in other_db, got {ops_fuzzy:?}"
+    );
+
+    // In `test` with `enable_fuzzy_binding = ON`: exact binding (0 wildcards) MUST beat wildcard (1 wildcard)!
+    let (ops_exact, vars_exact, _) = plan_with_binding(
+        "SELECT * FROM t1 WHERE a = 5 AND b = 6",
+        "test",
+        domain,
+        |v| v.enable_fuzzy_binding = true,
+    );
+    assert!(vars_exact.found_in_binding);
+    assert!(
+        ops_exact.iter().any(|o| o.contains("Scan(idx_a)")),
+        "exact binding must beat wildcard binding, got {ops_exact:?}"
+    );
+}
+
+#[test]
+fn inline_hints_replaced_with_warning_and_origin_ast_restored() {
+    let bind_sql =
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2";
+    let domain = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2",
+        bind_sql,
+        "test",
+    )]);
+
+    let (ops, vars, stmt) = plan_with_binding(
+        "SELECT /*+ USE_INDEX(t1, idx_b) */ * FROM t1 WHERE a = 5 AND b = 6",
+        "test",
+        domain,
+        |_| {},
+    );
+    assert!(vars.found_in_binding);
+    assert!(
+        ops.iter().any(|o| o.contains("Scan(idx_a)")),
+        "binding hint idx_a must override inline hint idx_b, got {ops:?}"
+    );
+    assert!(
+        vars.stmt_ctx().get_warnings().iter().any(|w| w.err.to_string().contains(
+            "The system ignores the hints in the current query and uses the hints specified in the bindSQL:"
+        )),
+        "expected inline-hint-ignored warning, got {:?}",
+        vars.stmt_ctx().get_warnings()
+    );
+    // Caller's AST must be restored to its original inline hint after optimize_stmt!
+    assert_eq!(
+        collect_hint(&stmt).restore().unwrap(),
+        "use_index(`t1` `idx_b`)",
+        "originHints must be restored on the AST"
+    );
+}
+
+#[test]
+fn explain_and_verbose_explain_apply_binding_once_with_expected_notes() {
+    let bind_sql =
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2";
+    let domain = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1 AND `b` = 2",
+        bind_sql,
+        "test",
+    )]);
+
+    // 1. Standard EXPLAIN: binding applied once, Using the bindSQL in extra_warnings, no ignores warning.
+    let (ops, vars, _) = plan_with_binding(
+        "EXPLAIN SELECT * FROM t1 WHERE a = 5 AND b = 6",
+        "test",
+        Arc::clone(&domain) as Arc<dyn DomainAccessor>,
+        |_| {},
+    );
+    assert!(vars.found_in_binding);
+    assert!(
+        ops.iter().any(|o| o.contains("Scan(idx_a)")),
+        "EXPLAIN must apply binding, got {ops:?}"
+    );
+    let extra_bind_notes = vars
+        .stmt_ctx()
+        .get_extra_warnings()
+        .iter()
+        .filter(|w| w.err.to_string().contains("Using the bindSQL:"))
+        .count();
+    assert_eq!(
+        extra_bind_notes, 1,
+        "EXPLAIN must emit Using the bindSQL exactly once"
+    );
+    assert!(
+        !vars
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .any(|w| w.err.to_string().contains("ignores the hints")),
+        "EXPLAIN without inline hints must not warn about ignoring hints"
+    );
+
+    // 2. EXPLAIN FORMAT='verbose': executor::select::reset_context_of_stmt sets in_verbose_explain;
+    //    Using the bindSQL appears once in warnings/notes (not extra_warnings).
+    let (ops_v, vars_v, _) = plan_with_binding(
+        "EXPLAIN FORMAT='verbose' SELECT * FROM t1 WHERE a = 5 AND b = 6",
+        "test",
+        domain,
+        |v| v.stmt_ctx_mut().in_verbose_explain = true,
+    );
+    assert!(vars_v.found_in_binding);
+    assert!(ops_v.iter().any(|o| o.contains("Scan(idx_a)")));
+    let verbose_bind_notes = vars_v
+        .stmt_ctx()
+        .get_warnings()
+        .iter()
+        .filter(|w| w.err.to_string().contains("Using the bindSQL:"))
+        .count();
+    assert_eq!(
+        verbose_bind_notes, 1,
+        "EXPLAIN FORMAT='verbose' must emit Using the bindSQL note exactly once"
+    );
+}
+
+#[test]
+fn set_var_and_stmt_hints_inside_binding_apply_and_record_restore() {
+    let domain = MockBindingsDomain::from_specs(&[(
+        "SELECT 1 / 3 FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ SET_VAR(div_precision_increment=8) MAX_EXECUTION_TIME(1234) */ 1 / 3 FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+
+    let (_, vars, _) =
+        plan_with_binding("SELECT 1 / 3 FROM t1 WHERE a = 5", "test", domain, |_| {});
+    assert!(vars.found_in_binding);
+    assert_eq!(vars.div_precision_increment, 8);
+    assert_eq!(vars.stmt_ctx().stmt_hints.max_execution_time, 1234);
+    assert_eq!(
+        vars.stmt_ctx()
+            .set_var_hint_restore
+            .as_ref()
+            .and_then(|m| m.get("div_precision_increment"))
+            .map(String::as_str),
+        Some("4"),
+        "original div_precision_increment must be recorded for post-statement restore"
+    );
+}
+
+#[test]
+fn prepared_plan_cache_key_includes_binding_and_respects_ignore_plan_cache() {
+    let is = MockIS::new();
+    let sql = "SELECT * FROM t1 WHERE a = ?";
+    let stmt = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let mut vars = make_vars("test");
+    let parts = SessionPlanCtx {
+        expr_ctx: build_expr_ctx(&vars),
+        refresh_expr_ctx: None,
+        client: Some(Arc::new(MockClient)),
+        advise_txn_warmup: None,
+        has_dirty_content: Some(Arc::new(|_| false)),
+        instance_plan_cache: None,
+        domain_info_schema: None,
+        stats_handle: None,
+        domain_accessor: None,
+        privilege_manager: None,
+        session_manager: None,
+    };
+    let mut plan_ctx = parts.plan_ctx(&mut vars);
+    let (mut pc_stmt, _, _) =
+        generate_plan_cache_stmt_with_ast(&mut plan_ctx, false, sql, stmt, 1, &is, None).unwrap();
+
+    // 1. Different bindings produce different plan cache keys.
+    let dom1 = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    let dom2 = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ USE_INDEX(t1, idx_b) */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    let (binding1, cacheable1, reason1) = new_plan_cache_key(
+        &mut vars,
+        &mut pc_stmt,
+        &PlanCacheKeyEnv {
+            domain_is: None,
+            stats_handle: None,
+            domain_accessor: Some(dom1.as_ref()),
+        },
+    )
+    .unwrap();
+    let key1 = pc_stmt.cache_key.clone();
+    let (binding2, cacheable2, reason2) = new_plan_cache_key(
+        &mut vars,
+        &mut pc_stmt,
+        &PlanCacheKeyEnv {
+            domain_is: None,
+            stats_handle: None,
+            domain_accessor: Some(dom2.as_ref()),
+        },
+    )
+    .unwrap();
+    let key2 = pc_stmt.cache_key.clone();
+    assert!(cacheable1 && reason1.is_empty());
+    assert!(cacheable2 && reason2.is_empty());
+    assert_ne!(binding1, binding2);
+    assert_ne!(
+        key1, key2,
+        "different BindSQL must yield different plan cache keys"
+    );
+
+    // 2. ignore_plan_cache() in binding skips plan cache with Go's reason.
+    let dom_ignore = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ ignore_plan_cache() */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    vars.set_stmt_ctx(Arc::new(new_stmt_ctx_with_time_zone(utc())));
+    let (binding_ign, cacheable_ign, reason_ign) = new_plan_cache_key(
+        &mut vars,
+        &mut pc_stmt,
+        &PlanCacheKeyEnv {
+            domain_is: None,
+            stats_handle: None,
+            domain_accessor: Some(dom_ignore.as_ref()),
+        },
+    )
+    .unwrap();
+    assert!(!binding_ign.is_empty());
+    assert!(
+        !cacheable_ign,
+        "IGNORE_PLAN_CACHE binding must mark statement uncacheable"
+    );
+    assert_eq!(reason_ign, "ignore plan cache by binding");
+}
+
+#[test]
+fn invalid_binding_is_skipped_and_boundary_block_propagates_without_leaking_set_var() {
+    // 1. Completely invalid hint in bind_sql (`non_exist_hint()`) is skipped like Go prepareHints.
+    let dom_invalid = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ non_exist_hint() */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    let (_, vars_inv, _) =
+        plan_with_binding("SELECT * FROM t1 WHERE a = 9", "test", dom_invalid, |_| {});
+    assert!(
+        !vars_inv.found_in_binding,
+        "invalid hint binding must be skipped"
+    );
+
+    // 2. Binding with RESOURCE_GROUP + SET_VAR must propagate blocked-by:D15.2 cleanly and
+    //    NOT leak the SET_VAR value into SessionVars.
+    let is = MockIS::new();
+    let dom_rg = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 1",
+        "SELECT /*+ SET_VAR(div_precision_increment=9) RESOURCE_GROUP(rg1) */ * FROM `test`.`t1` WHERE `a` = 1",
+        "test",
+    )]);
+    let mut vars = make_vars("test");
+    assert_eq!(vars.div_precision_increment, 4);
+    let mut stmt = parse("SELECT * FROM t1 WHERE a = 9", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let err = {
+        let mut ctx = make_plan_ctx(&mut vars, dom_rg as Arc<dyn DomainAccessor>);
+        let mut node = new_node_w(&mut stmt);
+        optimize_stmt(&mut ctx, &mut node, &is, None)
+            .err()
+            .expect("RESOURCE_GROUP binding must fail closed at D15.2")
+    };
+    assert_eq!(blocked_by(&err), Some("D15.2"), "unexpected error: {err}");
+    assert_eq!(
+        vars.div_precision_increment, 4,
+        "SET_VAR must be reverted when binding hits a boundary block"
+    );
+}

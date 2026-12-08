@@ -1,11 +1,11 @@
-//! Planner SQL-binding fallback tests: verifies that when `mysql.bind_info` has an enabled
-//! global binding matching a statement (and `tidb_use_plan_baselines = ON`), `optimize_stmt`
-//! and `new_plan_cache_key` return `blocked-by:D13.2` before any side effect (`advise_txn_warmup`,
-//! `try_add_extra_limit`, plan cache hit, or optimization).
+//! Fail-closed `D13.2` SQL-binding boundary tests: verifies that when `mysql.bind_info` has not
+//! completed its initial load yet (`SqlBindingLookup::CacheNotLoaded`) or a matching binding uses
+//! an unported AST (`SqlBindingEntry::unported_ast`), `optimize_stmt` and `new_plan_cache_key`
+//! return `blocked-by:D13.2` before any side effect (`advise_txn_warmup`, `try_add_extra_limit`,
+//! or optimization), while `tidb_use_plan_baselines = OFF` bypasses binding lookup cleanly.
 
-use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
@@ -17,14 +17,16 @@ use tidb_model::{ColumnInfo, StatePublic, TableInfo};
 use tidb_parser::ast::Stmt;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
-use tidb_parser::{ParseOptions, parse};
+use tidb_parser::{ParseOptions, collect_table_names, normalize_stmt_for_binding, parse};
 use tidb_planner::core::plan_cache_utils::{
     InfoSchemaLookup, PlanCacheKeyEnv, generate_plan_cache_stmt_with_ast, new_plan_cache_key,
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::optimize::optimize_stmt;
 use tidb_planner::planctx::{PlanCtx, SessionPlanCtx};
-use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
+use tidb_sessionctx::context::{
+    DomainAccessor, LatestTableByNameLookup, LatestTableLookup, SqlBindingEntry, SqlBindingLookup,
+};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::stmtctx::new_stmt_ctx_with_time_zone;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
@@ -90,34 +92,16 @@ impl InfoSchemaLookup for MockIs {
     }
 }
 
-struct MockBindingDomain {
-    exact_digests: HashSet<String>,
-    fuzzy_wildcard_digests: HashSet<String>,
+enum MockBoundaryMode {
+    CacheNotLoaded,
+    UnportedEntry(Arc<SqlBindingEntry>),
 }
 
-impl MockBindingDomain {
-    fn with_exact(sql: &str) -> Arc<Self> {
-        let (_, digest) = tidb_parser::normalize_digest_for_binding(sql);
-        let mut exact_digests = HashSet::new();
-        exact_digests.insert(digest.string().to_owned());
-        Arc::new(Self {
-            exact_digests,
-            fuzzy_wildcard_digests: HashSet::new(),
-        })
-    }
-
-    fn with_wildcard_fuzzy(sql_without_db: &str) -> Arc<Self> {
-        let (_, digest) = tidb_parser::normalize_digest_for_binding(sql_without_db);
-        let mut fuzzy_wildcard_digests = HashSet::new();
-        fuzzy_wildcard_digests.insert(digest.string().to_owned());
-        Arc::new(Self {
-            exact_digests: HashSet::new(),
-            fuzzy_wildcard_digests,
-        })
-    }
+struct MockBoundaryDomain {
+    mode: MockBoundaryMode,
 }
 
-impl DomainAccessor for MockBindingDomain {
+impl DomainAccessor for MockBoundaryDomain {
     fn latest_schema_version(&self) -> Option<i64> {
         Some(1)
     }
@@ -128,23 +112,36 @@ impl DomainAccessor for MockBindingDomain {
         LatestTableByNameLookup::NotFound
     }
     fn has_any_enabled_sql_binding(&self) -> bool {
-        !self.exact_digests.is_empty() || !self.fuzzy_wildcard_digests.is_empty()
+        true
     }
-    fn has_enabled_sql_binding(
+    fn sql_binding_candidates(
         &self,
         exact_digest: Option<&str>,
         fuzzy_digest: Option<&str>,
-        _current_db: &str,
-        _stmt_tables: &[(String, String)],
-        enable_fuzzy_binding: bool,
-    ) -> bool {
-        if enable_fuzzy_binding
-            && let Some(fd) = fuzzy_digest
-            && self.fuzzy_wildcard_digests.contains(fd)
-        {
-            return true;
+    ) -> SqlBindingLookup {
+        match &self.mode {
+            MockBoundaryMode::CacheNotLoaded => SqlBindingLookup::CacheNotLoaded,
+            MockBoundaryMode::UnportedEntry(entry) => {
+                let by_fuzzy = if fuzzy_digest == Some(entry.fuzzy_digest.as_str()) {
+                    vec![Arc::clone(entry)]
+                } else {
+                    Vec::new()
+                };
+                let exact_fallback = if exact_digest == Some(entry.sql_digest.as_str()) {
+                    Some(Arc::clone(entry))
+                } else {
+                    None
+                };
+                if by_fuzzy.is_empty() && exact_fallback.is_none() {
+                    SqlBindingLookup::None
+                } else {
+                    SqlBindingLookup::Candidates {
+                        by_fuzzy,
+                        exact_fallback,
+                    }
+                }
+            }
         }
-        exact_digest.is_some_and(|ed| self.exact_digests.contains(ed))
     }
 }
 
@@ -209,12 +206,14 @@ fn make_plan_ctx<'a>(
 }
 
 #[test]
-fn optimize_stmt_blocks_matching_binding_before_side_effects() {
+fn cache_not_loaded_blocks_before_side_effects_and_respects_flag() {
     let is = MockIs(vec![make_table_t()]);
-    let domain = MockBindingDomain::with_exact("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let domain = Arc::new(MockBoundaryDomain {
+        mode: MockBoundaryMode::CacheNotLoaded,
+    });
 
-    // 1. Matching query with `sql_select_limit = 5` and a txn warmup callback:
-    //    must return blocked-by:D13.2 BEFORE warming up txn or mutating AST with extra LIMIT.
+    // 1. With `sql_select_limit = 5` and a txn warmup callback: CacheNotLoaded must fail closed
+    //    at D13.2 BEFORE warming up txn or mutating AST with extra LIMIT.
     let mut vars = make_vars("test");
     vars.select_limit = 5;
     let warmup_called = Arc::new(AtomicBool::new(false));
@@ -232,22 +231,22 @@ fn optimize_stmt_blocks_matching_binding_before_side_effects() {
         let mut node = new_node_w(&mut stmt);
         optimize_stmt(&mut ctx, &mut node, &is, None)
             .err()
-            .expect("matching binding must block")
+            .expect("CacheNotLoaded must fail closed")
     };
     assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
     assert!(
         !warmup_called.load(Ordering::SeqCst),
-        "advise_txn_warmup must not run before binding fallback"
+        "advise_txn_warmup must not run before D13.2 boundary"
     );
     match &stmt {
         Stmt::Select(sel) => assert!(
             sel.limit.is_none(),
-            "try_add_extra_limit must not mutate AST before binding fallback"
+            "try_add_extra_limit must not mutate AST before D13.2 boundary"
         ),
         other => panic!("expected SelectStmt, got {other:?}"),
     }
 
-    // 2. Same query with `tidb_use_plan_baselines = OFF`: must NOT block on D13.2.
+    // 2. With `tidb_use_plan_baselines = OFF`: must NOT block on D13.2.
     let mut vars_off = make_vars("test");
     vars_off.use_plan_baselines = false;
     let mut stmt_off = parse("SELECT * FROM t WHERE a = 99", &ParseOptions::default())
@@ -269,93 +268,60 @@ fn optimize_stmt_blocks_matching_binding_before_side_effects() {
         "tidb_use_plan_baselines=OFF should plan normally, got: {:?}",
         res_off.err()
     );
-
-    // 3. Different database (`other_db`): must NOT match binding for `test.t`.
-    let mut vars_other = make_vars("other_db");
-    let mut stmt_other = parse("SELECT * FROM t WHERE a = 99", &ParseOptions::default())
-        .unwrap()
-        .stmts
-        .pop()
-        .unwrap();
-    let res_other = {
-        let mut ctx = make_plan_ctx(
-            &mut vars_other,
-            Arc::clone(&domain) as Arc<dyn DomainAccessor>,
-            None,
-        );
-        let mut node = new_node_w(&mut stmt_other);
-        optimize_stmt(&mut ctx, &mut node, &is, None)
-    };
-    assert!(
-        res_other.is_ok(),
-        "binding on test.t must not block other_db.t, got: {:?}",
-        res_other.err()
-    );
 }
 
 #[test]
-fn optimize_stmt_handles_single_in_list_and_fuzzy_binding_flag() {
+fn unported_ast_binding_fails_closed_at_d13_2() {
     let is = MockIs(vec![make_table_t()]);
+    let parsed_orig = parse(
+        "SELECT * FROM `test`.`t` WHERE `a` = 1",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .pop()
+    .unwrap();
+    let (orig_norm, exact_digest) =
+        normalize_stmt_for_binding(&parsed_orig, "test", false).unwrap();
+    let (_, fuzzy_digest) = normalize_stmt_for_binding(&parsed_orig, "", true).unwrap();
+    let entry = Arc::new(SqlBindingEntry {
+        original_sql: orig_norm,
+        bind_sql: "SELECT * FROM `test`.`t` WHERE `a` = 1".to_owned(),
+        default_db: "test".to_owned(),
+        status: "enabled".to_owned(),
+        charset: "utf8mb4".to_owned(),
+        collation: "utf8mb4_bin".to_owned(),
+        source: "manual".to_owned(),
+        sql_digest: exact_digest,
+        plan_digest: String::new(),
+        fuzzy_digest,
+        table_names: collect_table_names(&parsed_orig),
+        is_universal: false,
+        unported_ast: true,
+        compiled_hints: OnceLock::new(),
+    });
+    let domain = Arc::new(MockBoundaryDomain {
+        mode: MockBoundaryMode::UnportedEntry(entry),
+    });
 
-    // 1. Binding created for `IN (1, 2)` must block `IN (42)`.
-    let in_domain = MockBindingDomain::with_exact("SELECT * FROM `test`.`t` WHERE `a` IN (1, 2)");
     let mut vars = make_vars("test");
-    let mut stmt = parse("SELECT * FROM t WHERE a IN (42)", &ParseOptions::default())
+    let mut stmt = parse("SELECT * FROM t WHERE a = 42", &ParseOptions::default())
         .unwrap()
         .stmts
         .pop()
         .unwrap();
     let err = {
-        let mut ctx = make_plan_ctx(&mut vars, in_domain as Arc<dyn DomainAccessor>, None);
+        let mut ctx = make_plan_ctx(&mut vars, domain as Arc<dyn DomainAccessor>, None);
         let mut node = new_node_w(&mut stmt);
         optimize_stmt(&mut ctx, &mut node, &is, None)
             .err()
-            .expect("single-element IN list must match binding")
+            .expect("unported AST binding must fail closed")
     };
-    assert_eq!(blocked_by(&err), Some("D13.2"));
-
-    // 2. Universal/fuzzy binding respects `tidb_opt_enable_fuzzy_binding`.
-    let fuzzy_domain = MockBindingDomain::with_wildcard_fuzzy("SELECT * FROM `t` WHERE `a` = 1");
-    let mut vars_no_fuzzy = make_vars("other_db");
-    vars_no_fuzzy.enable_fuzzy_binding = false;
-    let mut stmt1 = parse("SELECT * FROM t WHERE a = 7", &ParseOptions::default())
-        .unwrap()
-        .stmts
-        .pop()
-        .unwrap();
-    {
-        let mut ctx = make_plan_ctx(
-            &mut vars_no_fuzzy,
-            Arc::clone(&fuzzy_domain) as Arc<dyn DomainAccessor>,
-            None,
-        );
-        let mut node = new_node_w(&mut stmt1);
-        assert!(optimize_stmt(&mut ctx, &mut node, &is, None).is_ok());
-    }
-
-    let mut vars_fuzzy = make_vars("other_db");
-    vars_fuzzy.enable_fuzzy_binding = true;
-    let mut stmt2 = parse("SELECT * FROM t WHERE a = 7", &ParseOptions::default())
-        .unwrap()
-        .stmts
-        .pop()
-        .unwrap();
-    let err_fuzzy = {
-        let mut ctx = make_plan_ctx(
-            &mut vars_fuzzy,
-            fuzzy_domain as Arc<dyn DomainAccessor>,
-            None,
-        );
-        let mut node = new_node_w(&mut stmt2);
-        optimize_stmt(&mut ctx, &mut node, &is, None)
-            .err()
-            .expect("fuzzy binding must block when tidb_opt_enable_fuzzy_binding=ON")
-    };
-    assert_eq!(blocked_by(&err_fuzzy), Some("D13.2"));
+    assert_eq!(blocked_by(&err), Some("D13.2"), "unexpected error: {err}");
 }
 
 #[test]
-fn new_plan_cache_key_blocks_prepared_stmt_when_binding_enabled() {
+fn new_plan_cache_key_blocks_when_cache_not_loaded() {
     let is = MockIs(vec![make_table_t()]);
     let sql = "SELECT * FROM t WHERE a = ?";
     let stmt = parse(sql, &ParseOptions::default())
@@ -382,7 +348,9 @@ fn new_plan_cache_key_blocks_prepared_stmt_when_binding_enabled() {
         generate_plan_cache_stmt_with_ast(&mut plan_ctx, false, sql, stmt, 1, &is, None)
             .expect("prepare should succeed without bindings");
 
-    let domain = MockBindingDomain::with_exact("SELECT * FROM `test`.`t` WHERE `a` = 1");
+    let domain = Arc::new(MockBoundaryDomain {
+        mode: MockBoundaryMode::CacheNotLoaded,
+    });
     let err = new_plan_cache_key(
         &mut vars,
         &mut pc_stmt,
@@ -392,10 +360,9 @@ fn new_plan_cache_key_blocks_prepared_stmt_when_binding_enabled() {
             domain_accessor: Some(domain.as_ref()),
         },
     )
-    .expect_err("new_plan_cache_key must block on enabled global binding");
+    .expect_err("new_plan_cache_key must fail closed when bind_info cache is not loaded");
     assert_eq!(blocked_by(&err), Some("D13.2"));
 
-    // Turning off `tidb_use_plan_baselines` allows the prepared statement to proceed.
     vars.use_plan_baselines = false;
     let res = new_plan_cache_key(
         &mut vars,

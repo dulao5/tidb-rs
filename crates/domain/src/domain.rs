@@ -3467,25 +3467,20 @@ impl DomainAccessor for Domain {
         self.bind_info_cache.has_any()
     }
 
-    // glue: D13.2 binding-fallback lookup via DomainAccessor (fails closed until first successful load)
-    fn has_enabled_sql_binding(
+    // glue: D13.2 SQL binding candidate lookup via DomainAccessor (fails closed until first successful load)
+    fn sql_binding_candidates(
         &self,
         exact_digest: Option<&str>,
         fuzzy_digest: Option<&str>,
-        current_db: &str,
-        stmt_tables: &[(String, String)],
-        enable_fuzzy_binding: bool,
-    ) -> bool {
+    ) -> tidb_sessionctx::context::SqlBindingLookup {
         if !self.bind_info_cache.is_loaded() {
-            return self.bind_info_table_exists();
+            return if self.bind_info_table_exists() {
+                tidb_sessionctx::context::SqlBindingLookup::CacheNotLoaded
+            } else {
+                tidb_sessionctx::context::SqlBindingLookup::None
+            };
         }
-        self.bind_info_cache.matches(
-            exact_digest,
-            fuzzy_digest,
-            current_db,
-            stmt_tables,
-            enable_fuzzy_binding,
-        )
+        self.bind_info_cache.candidates(exact_digest, fuzzy_digest)
     }
 }
 

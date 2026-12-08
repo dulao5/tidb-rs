@@ -243,12 +243,13 @@ pub struct PointGetExecutorCache {
 
 /// PlanCacheStmt store prepared ast from PrepareExec and other related fields
 ///
-/// Not ported (with the reason): `BindingInfo` (bindings, D13.2), `SnapshotTSEvaluator`
-/// (stale read, D05.4: the preprocessor returns none), `tables` (the table statistics of the
-/// plan cache key, A3).
+/// Not ported (with the reason): `SnapshotTSEvaluator` (stale read, D05.4: the preprocessor
+/// returns none), `tables` (the table statistics of the plan cache key, A3).
 pub struct PlanCacheStmt {
     pub prepared_ast: Prepared,
     pub resolve_ctx: ContextRef,
+    /// Cached SQL binding matching metadata (`bindinfo.BindingMatchInfo`, D13.2).
+    pub binding_info: crate::bindinfo::BindingMatchInfo,
     /// which DB the statement will be processed over
     pub stmt_db: String,
     /// `VisitInfos` collected during `PREPARE`, re-checked against the session's live
@@ -337,6 +338,7 @@ impl Default for PlanCacheStmt {
                 stmt_type: String::new(),
             },
             resolve_ctx: Arc::new(parking_lot::Mutex::new(crate::core::resolve::new_context())),
+            binding_info: crate::bindinfo::BindingMatchInfo::default(),
             stmt_db: String::new(),
             visit_infos: Vec::new(),
             params: Vec::new(),
@@ -681,6 +683,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     let mut prepared_obj = PlanCacheStmt {
         prepared_ast: prepared,
         resolve_ctx,
+        binding_info: crate::bindinfo::BindingMatchInfo::default(),
         stmt_db: vars.current_db.clone(),
         visit_infos,
         stmt_text: param_sql_text.to_owned(),
@@ -1177,23 +1180,26 @@ pub struct PlanCacheKeyEnv<'a> {
 /// `(binding, cacheable, reason)`. Fields the new stack does not carry take the value Go has
 /// in the same situation: when `mysql.bind_info` has an enabled binding matching the prepared
 /// statement (`tidb_use_plan_baselines = ON`), this returns `blocked-by:D13.2` before hitting
-/// or building a cached plan (`#832` Option 2); otherwise `binding` is empty. User identity
+/// statement (`tidb_use_plan_baselines = ON`), its `bind_sql` is hashed into the plan cache
+/// key (and `IGNORE_PLAN_CACHE` marks the execution uncacheable). User identity
 /// (the session has none: Go's nil `User` in tests, empty names), statistics version 0 of
 /// tables without a statistics handle (pseudo statistics), and no dirty table
 /// (`TblInfo2UnionScan`, the write path) take Go's absent values.
-// go: NewPlanCacheKey L2 (writes into the statement's key buffer; matched bindings return blocked-by:D13.2; user identity, statistics versions and dirty tables take Go's values when they are absent)
+// go: NewPlanCacheKey L2 (writes into the statement's key buffer; global SQL bindings matched; user identity, statistics versions and dirty tables take Go's values when they are absent)
 pub fn new_plan_cache_key(
     vars: &mut SessionVars,
     stmt: &mut PlanCacheStmt,
     env: &PlanCacheKeyEnv<'_>,
 ) -> Result<(String, bool, String), Error> {
-    crate::optimize::check_sql_binding_fallback(
+    let (binding, ignore_binding) = crate::bindinfo::match_sql_binding_for_plan_cache(
         vars,
         env.domain_accessor,
         &stmt.prepared_ast.stmt,
-        Some(&stmt.stmt_db),
+        &mut stmt.binding_info,
     )?;
-    let binding = String::new();
+    if ignore_binding {
+        return Ok((binding, false, "ignore plan cache by binding".to_owned()));
+    }
 
     // In rc or for update read, we need the latest schema version to decide whether we need to
     // rebuild the plan. So we set this value in rc or for update read. In other cases, let it be 0.

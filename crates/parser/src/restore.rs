@@ -1911,7 +1911,8 @@ impl TableName {
 }
 
 impl IndexHint {
-    fn restore(&self, out: &mut String) -> R {
+    /// Restores an `IndexHint` using `DefaultRestoreFlags` (Go `IndexHint.Restore`).
+    pub fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported index hint {kind}"));
         }
