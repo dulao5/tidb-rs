@@ -295,28 +295,62 @@ pub fn load_stmt_tables(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
+    let parse_opts = sctx.vars.parse_options(false);
     async move {
-        load_tables(is, &names).await?;
+        load_tables(is, &names, &default_db, &parse_opts).await?;
         if let Some(live) = live_domain_is {
-            load_tables(live, &names).await?;
+            load_tables(live, &names, &default_db, &parse_opts).await?;
         }
         Ok(())
     }
 }
 
-// glue: the table loads before planning (D06.3 spec §11.2)
-async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) -> Result<(), Error> {
-    for (schema, table) in names {
-        if let Err(err) = is
+// glue: the table loads before planning (D06.3 spec §11.2), recursively preloading view targets
+async fn load_tables(
+    is: InfoSchemaRef,
+    names: &[(String, String)],
+    default_db: &str,
+    parse_opts: &tidb_parser::ParseOptions,
+) -> Result<(), Error> {
+    let mut queue: std::collections::VecDeque<(String, String)> = names.iter().cloned().collect();
+    let mut seen: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::with_capacity(names.len());
+    while let Some((schema, table)) = queue.pop_front() {
+        let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+        if !seen.insert(key) {
+            continue;
+        }
+        match is
             .table_by_name(
                 tidb_infoschema::infoschema_v2::Ctx::background(),
-                &tidb_parser::model::CIStr::new(schema),
-                &tidb_parser::model::CIStr::new(table),
+                &tidb_parser::model::CIStr::new(&schema),
+                &tidb_parser::model::CIStr::new(&table),
             )
             .await
-            && tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
         {
-            return Err(err);
+            Ok(tbl) => {
+                if let Some(view) = tbl.meta().view.as_deref()
+                    && let Ok(out) = tidb_parser::parse(&view.select_stmt, parse_opts)
+                    && let [view_stmt] = out.stmts.as_slice()
+                {
+                    for (inner_schema, inner_table) in
+                        tidb_planner::core::plan_cache_utils::statement_table_names(view_stmt)
+                    {
+                        let inner_schema = if inner_schema.is_empty() {
+                            default_db.to_owned()
+                        } else {
+                            inner_schema
+                        };
+                        if !inner_schema.is_empty() {
+                            queue.push_back((inner_schema, inner_table));
+                        }
+                    }
+                }
+            }
+            Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
     Ok(())

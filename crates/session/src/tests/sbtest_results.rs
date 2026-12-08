@@ -4202,3 +4202,125 @@ fn substring_runs_on_new_stack_with_exact_rows_and_column_metadata() {
         "expected substring predicate pushed down to cop[tikv], got {erows:?}"
     );
 }
+
+#[test]
+fn view_expansion_runs_end_to_end_on_new_stack() {
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo, ViewInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+
+    let sb = sbtest1_table_info();
+    let table_id = sb.id;
+
+    let make_view_col = |id: i64, offset: isize, name: &str| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let make_view = |id: i64, name: &str, cols: &[&str], select_stmt: &str| {
+        Arc::new(TableInfo {
+            id,
+            dbid: TEST_DB_ID,
+            name: CIStr::new(name),
+            columns: Some(
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, n)| make_view_col((i + 1) as i64, i as isize, n))
+                    .collect(),
+            ),
+            state: StatePublic,
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".to_owned(),
+                    hostname: "%".to_owned(),
+                    ..Default::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: select_stmt.to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    };
+
+    let v_sb = make_view(
+        9001,
+        "v_sb",
+        &["vid", "vk"],
+        "SELECT `test`.`sbtest1`.`id` AS `id`, `test`.`sbtest1`.`k` AS `k` FROM `test`.`sbtest1` WHERE `test`.`sbtest1`.`id` <= 3",
+    );
+    let v_agg = make_view(
+        9002,
+        "v_agg",
+        &["cnt", "sum_k"],
+        "SELECT COUNT(*) AS `cnt`, SUM(`test`.`v_sb`.`vk`) AS `sum_k` FROM `test`.`v_sb`",
+    );
+
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(sb), v_sb, v_agg]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    let store = MockStore::new(10);
+    for id in 1..=5 {
+        put_sbtest1_row(&store, table_id, id);
+    }
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+    let mut s = session(&store);
+    s.set_domain_info_schema(is);
+    s.vars_mut().current_db = "test".to_owned();
+
+    // 1. Plain view with column rename & filter pushdown.
+    let (cols, rows) = run_text(&mut s, "SELECT * FROM v_sb ORDER BY vid").unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].name, "vid");
+    assert_eq!(cols[1].name, "vk");
+    assert_eq!(
+        rows,
+        vec![vec!["1", "10"], vec!["2", "20"], vec!["3", "30"]]
+    );
+
+    // 2. Nested aggregation view v_agg -> v_sb -> sbtest1.
+    let (cols, rows) = run_text(&mut s, "SELECT cnt, sum_k FROM v_agg").unwrap();
+    assert_eq!(cols[0].name, "cnt");
+    assert_eq!(cols[1].name, "sum_k");
+    assert_eq!(rows, vec![vec!["3", "60"]]);
+
+    // 3. Join view with base table.
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT v_sb.vid, sbtest1.c FROM v_sb JOIN sbtest1 ON v_sb.vid = sbtest1.id WHERE v_sb.vid = 2",
+    )
+    .unwrap();
+    assert_eq!(cols[0].name, "vid");
+    assert_eq!(cols[1].name, "c");
+    assert_eq!(rows, vec![vec!["2", "c2"]]);
+
+    // 4. EXPLAIN on view produces a real physical plan over sbtest1.
+    let (_ecols, erows) =
+        run_text(&mut s, "EXPLAIN SELECT vid, vk FROM v_sb WHERE vid = 2").unwrap();
+    assert!(
+        erows
+            .iter()
+            .any(|r| r.iter().any(|c| c.contains("table:sbtest1"))),
+        "expected EXPLAIN to scan underlying table sbtest1, got {erows:?}"
+    );
+}

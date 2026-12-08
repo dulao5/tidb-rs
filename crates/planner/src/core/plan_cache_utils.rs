@@ -255,6 +255,9 @@ pub struct PlanCacheStmt {
     /// `VisitInfos` collected during `PREPARE`, re-checked against the session's live
     /// `PrivilegeManager` and `active_roles` on every `EXECUTE` cache hit (D04.1 / D13.1).
     pub visit_infos: Vec<crate::core::planbuilder::VisitInfo>,
+    /// Underlying `VisitInfo`s of `SQL SECURITY DEFINER` views expanded during `PREPARE`,
+    /// re-checked against each view's definer on every `EXECUTE` cache hit (R29/R30 §5.2 item 8).
+    pub definer_visit_infos: Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
     /// The offsets of the parameter markers, in order (see the module doc).
     pub params: Vec<usize>,
 
@@ -341,6 +344,7 @@ impl Default for PlanCacheStmt {
             binding_info: crate::bindinfo::BindingMatchInfo::default(),
             stmt_db: String::new(),
             visit_infos: Vec::new(),
+            definer_visit_infos: Vec::new(),
             params: Vec::new(),
             point_get: PointGetExecutorCache::default(),
             schema_version: 0,
@@ -671,6 +675,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     let opt_flag = dest_builder.get_opt_flag();
     let for_update_read = dest_builder.get_is_for_update_read();
     let visit_infos = dest_builder.get_visit_info().to_vec();
+    let definer_visit_infos = dest_builder.definer_visit_infos.clone();
     drop(dest_builder);
     let vars = &mut *ctx.vars;
 
@@ -709,6 +714,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         binding_info: crate::bindinfo::BindingMatchInfo::default(),
         stmt_db: vars.current_db.clone(),
         visit_infos,
+        definer_visit_infos,
         stmt_text: param_sql_text.to_owned(),
         stmt_raw_bytes: Arc::from(param_sql_bytes),
         parse_sql_mode: vars.sql_mode,

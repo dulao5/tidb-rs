@@ -27,9 +27,10 @@ use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::dbterror::plannererrors::{
     ErrAggregateInOrderNotSelect, ErrAggregateOrderNonAggQuery, ErrAmbiguous, ErrBadTable,
     ErrDupFieldName, ErrFieldInGroupingNotGroupBy, ErrFieldInOrderNotSelect, ErrFieldNotInGroupBy,
-    ErrIllegalReference, ErrInvalidWildCard, ErrMixOfGroupFuncAndFields, ErrNotSupportedYet,
-    ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied, ErrUnknown, ErrUnknownColumn,
-    ErrUnsupportedType, ErrWindowCircularityInWindowGraph, ErrWindowDuplicateName,
+    ErrIllegalReference, ErrInternal, ErrInvalidWildCard, ErrMixOfGroupFuncAndFields,
+    ErrNoSuchTable, ErrNotSupportedYet, ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied,
+    ErrUnknown, ErrUnknownColumn, ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain,
+    ErrViewRecursive, ErrWindowCircularityInWindowGraph, ErrWindowDuplicateName,
     ErrWindowFrameEndIllegal, ErrWindowFrameIllegal, ErrWindowFrameStartIllegal,
     ErrWindowFunctionIgnoresFrame, ErrWindowInvalidWindowFuncAliasUse,
     ErrWindowInvalidWindowFuncUse, ErrWindowNoChildPartitioning, ErrWindowNoInherentFrame,
@@ -40,9 +41,9 @@ use tidb_base::dbterror::plannererrors::{
 use tidb_base::go_args;
 use tidb_base::gostd::is_one_of;
 use tidb_base::mysql::{
-    DefaultCharset, DefaultCollationName, ExtendedPriv, MaxRealWidth, NotNullFlag, RangeGraph,
-    SQLMode, SelectPriv, TypeDouble, TypeNull, TypeTiny, TypeVarchar, has_not_null_flag,
-    has_pri_key_flag,
+    DefaultCharset, DefaultCollationName, ExtendedPriv, MaxRealWidth, NotNullFlag, PrivilegeType,
+    RangeGraph, SQLMode, SelectPriv, ShowViewPriv, TypeDouble, TypeNull, TypeTiny, TypeVarchar,
+    has_not_null_flag, has_pri_key_flag,
 };
 use tidb_chunk::Row;
 use tidb_expression::aggregation::{
@@ -54,7 +55,7 @@ use tidb_expression::constant::{Constant, new_zero};
 use tidb_expression::expression::{EvalState, split_cnf_items};
 use tidb_expression::scalar_function::{new_function, new_function_base};
 use tidb_expression::simple_rewriter::{
-    column_name_orig_col_name, column_name_string, find_field_name,
+    column_name_orig_col_name, column_name_string, find_field_name, find_field_name_idx_by_col_name,
 };
 use tidb_expression::util::{
     ParamMarkerInPrepareChecker, PositionExpr, const_expr_consider_plan_cache, extract_columns,
@@ -93,8 +94,9 @@ use crate::core::expression_rewriter::{
 use crate::core::find_best_task::compare_bool;
 use crate::core::plan_cache_utils::table_is_view;
 use crate::core::planbuilder::{
-    PlanBuilder, SubQueryCtx, VisitInfo, filter_path_by_isolation_read, get_possible_access_paths,
-    has_agg_flag, has_window_flag, is_for_update_read_select_lock, split_where,
+    DefinerViewVisitInfo, PlanBuilder, SubQueryCtx, VisitInfo, filter_path_by_isolation_read,
+    get_possible_access_paths, has_agg_flag, has_window_flag, is_for_update_read_select_lock,
+    split_where,
 };
 use crate::core::point_get_plan::value_expr_datum;
 use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary;
@@ -248,19 +250,26 @@ pub fn append_visit_info(
 }
 
 impl PlanBuilder<'_> {
-    /// Registers the table-read `SELECT` privilege entry (`column = "*"`, error `1142`) at a
-    /// data-source boundary so queries without column references (e.g. `SELECT 1 FROM t`,
+    /// Registers the table-read `SELECT` privilege entry (`column = "*"`) at a data-source
+    /// boundary so queries without column references (e.g. `SELECT 1 FROM t`,
     /// `SELECT COUNT(*) FROM t`, `SUM(1)`, `EXISTS(SELECT 1 FROM t)`) cannot bypass table
-    /// privilege checks (specs/D04.1-privilege/spec.md §5.2 item 1, ruling R29).
-    // glue: R29 table-read SelectPriv single-point registration
+    /// privilege checks (specs/D04.1-privilege/spec.md §5.2 items 1 & 3, ruling R29/R30).
+    ///
+    /// When `self.saved_views` is non-empty (expanding inside a view), the denial error is
+    /// `1356 ErrViewInvalid` for the enclosing view instead of `1142` for the underlying table.
+    // glue: R29/R30 table-read SelectPriv single-point registration
     pub fn append_table_select_visit_info(&mut self, db: &str, table: &str) {
         let gs = |s: &str| tidb_base::gofmt::Arg::from(s.to_owned());
-        let err = ErrTableaccessDenied.fast_gen_by_args(vec![
-            gs("SELECT"),
-            gs(&self.user_name),
-            gs(&self.host_name),
-            gs(table),
-        ]);
+        let err = if let Some((view_db, view_name)) = self.saved_views.last() {
+            ErrViewInvalid.gen_with_stack_by_args(vec![gs(&view_db.o), gs(&view_name.o)])
+        } else {
+            ErrTableaccessDenied.fast_gen_by_args(vec![
+                gs("SELECT"),
+                gs(&self.user_name),
+                gs(&self.host_name),
+                gs(table),
+            ])
+        };
         append_visit_info(
             &mut self.visit_info,
             SelectPriv.0,
@@ -7385,13 +7394,13 @@ impl<'ast> PlanBuilder<'ast> {
         ctx.arena.alloc(Box::new(dual))
     }
 
-    /// buildDataSource: the data source of a table (D09.1 spec §4). Boundary stubs (spec
-    /// §5): CTE names (D09.5), memory tables (D10.11), partitioned tables (D09.12), views
-    /// (this block, part 2), virtual generated columns (part 2), table samples (D02.2) and the
-    /// union scan of a table the transaction wrote, of a local temporary table or of a cached
-    /// table (`LogicalUnionScan`, D09.14). The statement's tables are read through the
-    /// InfoSchema lookup ([`PlanBuilder::is`]).
-    // go: PlanBuilder.buildDataSource L2 (CTEs, memory tables, partitions, views, virtual generated columns, samples and union scans are boundary stubs)
+    /// buildDataSource: the data source of a table (D09.1 spec §4). Views expand via
+    /// [`Self::build_data_source_from_view`]. Boundary stubs (spec §5): CTE names (D09.5),
+    /// memory tables (D10.11), partitioned tables (D09.12), virtual generated columns (part 2),
+    /// table samples (D02.2) and the union scan of a table the transaction wrote, of a local
+    /// temporary table or of a cached table (`LogicalUnionScan`, D09.14). The statement's tables
+    /// are read through the InfoSchema lookup ([`PlanBuilder::is`]).
+    // go: PlanBuilder.buildDataSource L2 (CTEs, memory tables, partitions, virtual generated columns, samples and union scans are boundary stubs)
     pub fn build_data_source(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -7471,11 +7480,54 @@ impl<'ast> PlanBuilder<'ast> {
         )?;
 
         if table_info.is_view() {
-            // Get the hints belong to the current view, then b.BuildDataSourceFromView.
-            // Note (R29/R30, specs/D04.1-privilege/spec.md §5.2 item 3): BuildDataSourceFromView
-            // must register and enforce caller SelectPriv on the view itself before inner expansion.
-            // glue: blocked-by:D09.1 (views: BuildDataSourceFromView, part 2 of this block)
-            return Err(blocked("D09.1", "a view (BuildDataSourceFromView)"));
+            if tn.table_sample.is_some() {
+                return Err(tidb_expression::errors::ErrInvalidTableSample
+                    .gen_with_stack_by_args(go_args!["Unsupported TABLESAMPLE in views"]));
+            }
+            // Get the hints belonging to the current view.
+            let mut current_qb_name_map4_view: HashMap<String, Vec<crate::hint::HintTable>> =
+                HashMap::new();
+            let mut current_view_hints: HashMap<String, Vec<ast::TableOptimizerHint>> =
+                HashMap::new();
+            if let Some(hp) = self.hint_processor.clone()
+                && let Some(view_tables) = &hp.view_qb_name_to_table
+            {
+                let view_select_offset = self.get_select_offset();
+                for (qb_name, view_qb_name_hint_table) in view_tables {
+                    if view_qb_name_hint_table.is_empty() {
+                        continue;
+                    }
+                    let view_hint_select_offset = if view_qb_name_hint_table[0].qb_name.l.is_empty()
+                    {
+                        // If we do not explicitly set the qbName, set the empty qb name to @sel_1.
+                        1
+                    } else {
+                        hp.get_hint_offset(&view_qb_name_hint_table[0].qb_name, view_select_offset)
+                    };
+                    // Check whether the current view can match the view name in the hint.
+                    if view_qb_name_hint_table[0].table_name.l == tbl_name.l
+                        && view_hint_select_offset == view_select_offset
+                    {
+                        current_qb_name_map4_view
+                            .insert(qb_name.clone(), view_qb_name_hint_table[1..].to_vec());
+                        if let Some(hints) = hp
+                            .view_qb_name_to_hints
+                            .as_ref()
+                            .and_then(|m| m.get(qb_name))
+                        {
+                            current_view_hints.insert(qb_name.clone(), hints.clone());
+                        }
+                        hp.mark_view_qb_name_used(qb_name, self.hint_state.as_mut());
+                    }
+                }
+            }
+            return self.build_data_source_from_view(
+                ctx,
+                db_name,
+                table_info,
+                current_qb_name_map4_view,
+                current_view_hints,
+            );
         }
 
         // Single-point table-read SELECT privilege registration (R29, specs/D04.1-privilege/spec.md
@@ -7892,6 +7944,377 @@ impl<'ast> PlanBuilder<'ast> {
             self.opt_flag |= FlagSemiJoinRewrite;
         }
         Ok(join_plan)
+    }
+
+    /// checkRecursiveView checks whether this view is recursively defined.
+    ///
+    /// L2: `renameView` (`RENAME TABLE` DDL) is not ported in the read-only builder.
+    // go: PlanBuilder.checkRecursiveView L2 (renameView DDL is not ported)
+    fn check_recursive_view(
+        &mut self,
+        db_name: &CIStr,
+        table_name: &CIStr,
+    ) -> Result<String, Error> {
+        let view_full_name = format!("{}.{}", db_name.l, table_name.l);
+        if self.building_view_stack.contains(&view_full_name) {
+            return Err(ErrViewRecursive
+                .gen_with_stack_by_args(go_args![db_name.o.clone(), table_name.o.clone()]));
+        }
+        self.building_view_stack.insert(view_full_name.clone());
+        Ok(view_full_name)
+    }
+
+    /// BuildDataSourceFromView is used to build a `LogicalPlan` from a view.
+    ///
+    /// `qb_name_map4_view` and `view_hints` are used for view-targeted optimizer hints.
+    ///
+    /// L2: per R29/R30 (`specs/D04.1-privilege/spec.md` §5.2 item 3 & item 8), registers caller
+    /// `SelectPriv` on the view itself before inner expansion, enforces it immediately at top
+    /// level (`view_depth == 0`) when a `PrivilegeManager` is present to prevent `1356` probing
+    /// of broken/revoked `DEFINER` views, preserves `blocked-by` / incompatible-metadata errors
+    /// when inner expansion hits an unported boundary, and records `DEFINER` inner `VisitInfo`s
+    /// for `PlanCacheStmt` re-verification.
+    // go: PlanBuilder.BuildDataSourceFromView L2 (R29/R30 caller SelectPriv on view before expansion; preserves blocked-by errors; definer VisitInfo recorded for PlanCacheStmt)
+    pub fn build_data_source_from_view(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        db_name: CIStr,
+        table_info: Arc<TableInfo>,
+        mut qb_name_map4_view: HashMap<String, Vec<crate::hint::HintTable>>,
+        mut view_hints: HashMap<String, Vec<ast::TableOptimizerHint>>,
+    ) -> Result<PlanId, Error> {
+        let view_depth = self.saved_views.len();
+
+        // R29/R30 (§5.2 item 3): register caller (or enclosing view's) SelectPriv on the view
+        // itself before pushing onto `saved_views` or expanding the inner SelectStmt.
+        self.append_table_select_visit_info(&db_name.l, &table_info.name.l);
+        if view_depth == 0
+            && let Some(pm) = ctx.privilege_manager.as_deref()
+            && !pm.request_verification(
+                &ctx.vars.active_roles,
+                &db_name.l,
+                &table_info.name.l,
+                "*",
+                SelectPriv,
+            )
+        {
+            return Err(ErrTableaccessDenied.fast_gen_by_args(go_args![
+                "SELECT",
+                self.user_name.clone(),
+                self.host_name.clone(),
+                table_info.name.l.clone()
+            ]));
+        }
+
+        let Some(view_info) = table_info.view.as_deref() else {
+            return Err(ErrViewInvalid
+                .gen_with_stack_by_args(go_args![db_name.o.clone(), table_info.name.o.clone()]));
+        };
+
+        let view_full_name = self.check_recursive_view(&db_name, &table_info.name)?;
+        self.saved_views
+            .push((db_name.clone(), table_info.name.clone()));
+
+        let parse_opts = ctx.vars.parse_options(false);
+        let parsed = match tidb_parser::parse(&view_info.select_stmt, &parse_opts) {
+            Ok(out) => out,
+            Err(e) => {
+                self.saved_views.pop();
+                self.building_view_stack.remove(&view_full_name);
+                return Err(tidb_parser::format_parse_error_bytes(
+                    view_info.select_stmt.as_bytes(),
+                    &e,
+                ));
+            }
+        };
+        if parsed.stmts.len() != 1 {
+            self.saved_views.pop();
+            self.building_view_stack.remove(&view_full_name);
+            return Err(ErrViewInvalid
+                .gen_with_stack_by_args(go_args![db_name.o.clone(), table_info.name.o.clone()]));
+        }
+        let select_node = &parsed.stmts[0];
+
+        // Set up view query-block hint handler (Go lines 5668-5716).
+        let mut view_hp = crate::hint::hint_query_block::new_qb_hint_handler();
+        if let Err(e) = view_hp.accept(select_node, Some(ctx.vars.stmt_ctx())) {
+            self.saved_views.pop();
+            self.building_view_stack.remove(&view_full_name);
+            return Err(e);
+        }
+        let mut current_qb_hints: HashMap<
+            isize,
+            Vec<(crate::hint::HintAddr, ast::TableOptimizerHint)>,
+        > = HashMap::new();
+        let mut current_qb_name_map: HashMap<String, isize> = HashMap::new();
+        let mut next_hint_addr: usize = 1;
+        let qb_names: Vec<String> = qb_name_map4_view.keys().cloned().collect();
+        for qb_name in qb_names {
+            let view_qb_name_hint = &qb_name_map4_view[&qb_name];
+            let qb_offset = if view_qb_name_hint.is_empty() {
+                1
+            } else if view_qb_name_hint.len() == 1 && view_qb_name_hint[0].table_name.l.is_empty() {
+                view_hp.get_hint_offset(&view_qb_name_hint[0].qb_name, -1)
+            } else {
+                -1
+            };
+            if qb_offset != -1 {
+                if let Some(hints) = view_hints.remove(&qb_name) {
+                    let entry = current_qb_hints.entry(qb_offset).or_default();
+                    for h in hints {
+                        let addr = next_hint_addr;
+                        next_hint_addr += 1;
+                        entry.push((addr, h));
+                    }
+                }
+                current_qb_name_map.insert(qb_name.clone(), qb_offset);
+                qb_name_map4_view.remove(&qb_name);
+            }
+        }
+        if !qb_name_map4_view.is_empty() {
+            view_hp.view_qb_name_to_table = Some(qb_name_map4_view);
+        }
+        if !view_hints.is_empty() {
+            view_hp.view_qb_name_to_hints = Some(view_hints);
+        }
+        if !current_qb_name_map.is_empty() {
+            view_hp.qb_name_to_sel_offset = Some(current_qb_name_map);
+        }
+        let mut view_hint_state = view_hp.new_build_state();
+        if !current_qb_hints.is_empty() {
+            view_hint_state.qb_offset_to_hints = Some(current_qb_hints);
+        }
+        let max_off = view_hp.max_select_stmt_offset().max(0) as usize;
+        let view_hp = Arc::new(view_hp);
+
+        let origin_block_as_names = ctx
+            .vars
+            .planner_select_block_as_name
+            .replace(vec![crate::hint::HintTable::default(); max_off + 1]);
+
+        // Build the view's inner SELECT in a child PlanBuilder borrowing the parsed view AST.
+        let mut child = PlanBuilder {
+            is: self.is.clone(),
+            domain_is: self.domain_is.clone(),
+            raw_sql: view_info.select_stmt.as_bytes(),
+            client_enc: None,
+            visit_info: Vec::new(),
+            user_name: self.user_name.clone(),
+            host_name: self.host_name.clone(),
+            opt_flag: self.opt_flag,
+            is_for_update_read: self.is_for_update_read,
+            qb_offset: std::mem::take(&mut self.qb_offset),
+            is_sampling: self.is_sampling,
+            no_decorrelate: self.no_decorrelate,
+            disable_sub_query_preprocessing: self.disable_sub_query_preprocessing,
+            allow_build_cast_array: self.allow_build_cast_array,
+            cur_clause: ClauseCode::FieldList,
+            check_col_priv: CheckSelectColumnPrivOption::ReportColumnErrOption,
+            col_mapper: HashMap::new(),
+            in_straight_join: self.in_straight_join,
+            handle_helper: std::mem::take(&mut self.handle_helper),
+            all_names: Vec::new(),
+            hint_processor: Some(Arc::clone(&view_hp)),
+            hint_state: Some(view_hint_state),
+            table_hint_info: std::mem::take(&mut self.table_hint_info),
+            sub_query_hint_flags: self.sub_query_hint_flags,
+            resolve_ctx: None,
+            window_specs: Vec::new(),
+            window_spec_index: BTreeMap::new(),
+            rowid_orig_tbl: std::mem::take(&mut self.rowid_orig_tbl),
+            saved_views: std::mem::take(&mut self.saved_views),
+            building_view_stack: std::mem::take(&mut self.building_view_stack),
+            definer_visit_infos: Vec::new(),
+        };
+
+        let build_res = child.build(ctx, select_node);
+
+        // Always restore builder state, unused-view-hint warnings, and PlannerSelectBlockAsName.
+        if let Some(hp) = &child.hint_processor {
+            let warns = hp.handle_unused_view_hints(
+                child.hint_state.as_ref(),
+                Some(ctx.vars.stmt_ctx()),
+                Vec::new(),
+            );
+            hp.set_warns(Some(ctx.vars.stmt_ctx()), &warns);
+        }
+        ctx.vars.planner_select_block_as_name = origin_block_as_names;
+
+        self.opt_flag |= child.opt_flag;
+        self.sub_query_hint_flags |= child.sub_query_hint_flags;
+        self.qb_offset = child.qb_offset;
+        self.handle_helper = child.handle_helper;
+        self.table_hint_info = child.table_hint_info;
+        self.rowid_orig_tbl = child.rowid_orig_tbl;
+        self.saved_views = child.saved_views;
+        self.saved_views.pop();
+        self.building_view_stack = child.building_view_stack;
+        self.building_view_stack.remove(&view_full_name);
+        self.definer_visit_infos.extend(child.definer_visit_infos);
+        let child_visit_info = child.visit_info;
+
+        let select_logical_plan = match build_res {
+            Ok(p) => p,
+            Err(err) => {
+                tidb_base::log_error!("build plan for view failed", "error" => &err);
+                let preserve = blocked_by(&err).is_some()
+                    || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                    || ErrViewRecursive.equal(&err)
+                    || ErrNoSuchTable.equal(&err)
+                    || ErrInternal.equal(&err)
+                    || ErrFieldNotInGroupBy.equal(&err)
+                    || ErrMixOfGroupFuncAndFields.equal(&err)
+                    || ErrViewNoExplain.equal(&err)
+                    || ErrNotSupportedYet.equal(&err);
+                if !preserve {
+                    return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
+                        db_name.o.clone(),
+                        table_info.name.o.clone()
+                    ]));
+                }
+                return Err(err);
+            }
+        };
+
+        let in_explain_stmt = ctx.vars.stmt_ctx().in_explain_stmt;
+        if view_depth > 0
+            && in_explain_stmt
+            && let Some(pm) = ctx.privilege_manager.as_deref()
+            && !pm.request_verification(
+                &ctx.vars.active_roles,
+                &db_name.l,
+                &table_info.name.l,
+                "",
+                SelectPriv,
+            )
+        {
+            return Err(ErrViewNoExplain.clone());
+        }
+
+        if view_info.security == tidb_parser::model::SecurityDefiner {
+            if let Some(pm) = ctx.privilege_manager.as_deref() {
+                // DEFINER VIEWs always use default roles.
+                for v in &child_visit_info {
+                    if !pm.request_verification_with_user(
+                        &v.db,
+                        &v.table,
+                        &v.column,
+                        PrivilegeType(v.privilege),
+                        view_info.definer.as_deref(),
+                    ) {
+                        return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
+                            db_name.o.clone(),
+                            table_info.name.o.clone()
+                        ]));
+                    }
+                }
+            }
+            self.definer_visit_infos.push(DefinerViewVisitInfo {
+                db: db_name.o.clone(),
+                view: table_info.name.o.clone(),
+                definer: view_info.definer.as_deref().cloned(),
+                visit_infos: child_visit_info,
+            });
+        } else {
+            self.visit_info.extend(child_visit_info);
+        }
+
+        if in_explain_stmt {
+            append_visit_info(
+                &mut self.visit_info,
+                ShowViewPriv.0,
+                &db_name.l,
+                &table_info.name.l,
+                "",
+                Some(ErrViewNoExplain.clone()),
+            );
+        }
+
+        let view_col_count = table_info.columns.as_ref().map_or(0, Vec::len);
+        if view_col_count != schema_of(&ctx.arena, select_logical_plan).len() {
+            return Err(ErrViewInvalid
+                .gen_with_stack_by_args(go_args![db_name.o.clone(), table_info.name.o.clone()]));
+        }
+
+        self.build_proj_upon_view(ctx, &db_name, &table_info, select_logical_plan)
+    }
+
+    // go: PlanBuilder.buildProjUponView L1 [M-PLAN, M-CTX]
+    fn build_proj_upon_view(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        db_name: &CIStr,
+        table_info: &TableInfo,
+        select_logical_plan: PlanId,
+    ) -> Result<PlanId, Error> {
+        let column_info = table_info.cols();
+        let src_schema = schema_of(&ctx.arena, select_logical_plan);
+        let src_names = names_of(&ctx.arena, select_logical_plan);
+        let mut cols: Vec<Arc<Column>> = src_schema.columns.clone();
+        let mut output_names_of_underlying_select: NameSlice = src_names.to_vec();
+        let view_cols = table_info
+            .view
+            .as_deref()
+            .and_then(|v| v.cols.as_deref())
+            .filter(|vc| !vc.is_empty());
+        // In the old version of VIEW implementation, TableInfo.View.Cols is used to
+        // store the origin columns' names of the underlying SelectStmt used when
+        // creating the view.
+        if view_cols.is_some() {
+            cols.clear();
+            output_names_of_underlying_select.clear();
+            for info in &column_info {
+                let Some(info) = info else {
+                    return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
+                        db_name.o.clone(),
+                        table_info.name.o.clone()
+                    ]));
+                };
+                let idx = find_field_name_idx_by_col_name(src_names, &info.name.l);
+                if idx == -1 {
+                    return Err(ErrViewInvalid.gen_with_stack_by_args(go_args![
+                        db_name.o.clone(),
+                        table_info.name.o.clone()
+                    ]));
+                }
+                let idx = idx as usize;
+                cols.push(Arc::clone(&src_schema.columns[idx]));
+                output_names_of_underlying_select.push(Arc::clone(&src_names[idx]));
+            }
+        }
+
+        let col_count = table_info.columns.as_ref().map_or(0, Vec::len);
+        let mut proj_schema = new_schema(Vec::with_capacity(col_count));
+        let mut proj_exprs: Vec<ExprRef> = Vec::with_capacity(col_count);
+        let mut proj_names: NameSlice = Vec::with_capacity(col_count);
+        for (i, name) in output_names_of_underlying_select.iter().enumerate() {
+            let orig_col_name = match view_cols {
+                Some(vc) => vc.get(i).cloned().unwrap_or_else(|| name.col_name.clone()),
+                None => name.col_name.clone(),
+            };
+            let col_name = column_info[i].map(|c| c.name.clone()).unwrap_or_default();
+            proj_names.push(Arc::new(FieldName {
+                // TblName is that of the view instead of the underlying table.
+                tbl_name: table_info.name.clone(),
+                orig_tbl_name: name.orig_tbl_name.clone(),
+                col_name,
+                orig_col_name,
+                db_name: db_name.clone(),
+                ..Default::default()
+            }));
+            proj_schema.append([Arc::new(Column {
+                unique_id: cols[i].unique_id,
+                ret_type: Arc::clone(&cols[i].ret_type),
+                ..Default::default()
+            })]);
+            proj_exprs.push(Arc::new(PExpr::Column((*cols[i]).clone())));
+        }
+
+        let mut proj_upon_view = LogicalProjection::init(proj_exprs, ctx, self.get_select_offset());
+        proj_upon_view.sp.set_output_names(proj_names);
+        proj_upon_view.set_children(vec![select_logical_plan]);
+        proj_upon_view.sp.set_schema(Some(proj_schema));
+        Ok(ctx.arena.alloc(Box::new(proj_upon_view)))
     }
 }
 

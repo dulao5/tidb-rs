@@ -517,6 +517,23 @@ pub fn check_prepared_priv(
             &stmt.visit_infos,
         );
         crate::core::optimizer::check_privilege(&vars.active_roles, pm, &visit_info)?;
+        for dv in &stmt.definer_visit_infos {
+            for v in &dv.visit_infos {
+                if !pm.request_verification_with_user(
+                    &v.db,
+                    &v.table,
+                    &v.column,
+                    tidb_base::mysql::PrivilegeType(v.privilege),
+                    dv.definer.as_ref(),
+                ) {
+                    return Err(tidb_base::dbterror::plannererrors::ErrViewInvalid
+                        .gen_with_stack_by_args(tidb_base::go_args![
+                            dv.db.clone(),
+                            dv.view.clone()
+                        ]));
+                }
+            }
+        }
     }
     Ok(())
 }

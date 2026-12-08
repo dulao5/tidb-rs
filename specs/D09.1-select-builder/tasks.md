@@ -8,9 +8,9 @@ converge 37/48（`scripts/converge.py --block D09.1`，按 `// go:` 标注计数
 
 ### 等待后续视图切片（留在本块）
 
-- [ ] 视图的 3 个函数：`PlanBuilder.BuildDataSourceFromView`、`PlanBuilder.buildProjUponView`、`PlanBuilder.checkRecursiveView`（`logical_plan_builder.go`）
-- [ ] `buildDataSource` 中仍标 `blocked-by:D09.1` 的 3 个临时桩（`logical_plan_builder.rs`，tracker `data/stubs.tsv` 中 `build_data_source` 一行）：
-  - 视图（`BuildDataSourceFromView`）
+- [x] 视图的 3 个函数：`PlanBuilder.BuildDataSourceFromView`、`PlanBuilder.buildProjUponView`、`PlanBuilder.checkRecursiveView`（`logical_plan_builder.go`）
+- [ ] `buildDataSource` 中仍标 `blocked-by:D09.1` 的 2 个临时桩（`logical_plan_builder.rs`；视图桩已解除）：
+  - ~~视图（`BuildDataSourceFromView`）~~（已移植）
   - 虚拟生成列（列的生成表达式要从表定义解析）
   - 聚簇主键含非公开列
 
