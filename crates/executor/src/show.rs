@@ -1,28 +1,34 @@
 //! go-file: pkg/executor/show.go
 //!
-//! `ShowExec` and `SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE}` helpers (`D12.12`,
-//! `specs/D12.12-show/spec.md`).
+//! `ShowExec`, `SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE}`, and catalog/metadata `SHOW`
+//! variants (`D12.12`, `specs/D12.12-show/spec.md`).
 
 #![allow(non_upper_case_globals)]
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tidb_base::dbterror::exeerrors::{ErrDBaccessDenied, ErrTableaccessDenied, ErrWrongObject};
+use tidb_base::dbterror::exeerrors::{
+    ErrBadDB, ErrDBaccessDenied, ErrTableaccessDenied, ErrWrongObject,
+};
 use tidb_base::gofmt;
 use tidb_base::mysql::SQLMode;
 use tidb_base::util_format::output_format;
-use tidb_base::{Error, errors, go_args, mysql};
+use tidb_base::{Error, errors, go_args, gostd, mysql};
 use tidb_chunk::chunk::Chunk;
+use tidb_expression::builtin_registry::get_builtin_list;
 use tidb_infoschema::autoid::{
     Allocators, AutoIncrementType, AutoRandomRangeBitsDefault, AutoRandomType,
     table_allocators_for_read,
 };
-use tidb_infoschema::error::ErrDatabaseNotExists;
+use tidb_infoschema::error::{ErrDatabaseNotExists, ErrTableNotExists};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
+use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::table::TableRef;
-use tidb_infoschema::table::column::{get_col_default_value, optional_fsp};
+use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, optional_fsp};
+use tidb_infoschema::util::misc::is_system_view;
 use tidb_model::{
     AnyValue, ColumnInfo, DBInfo, DefaultJobIntervalStr, DefaultValueRef, FKVersion1, StatePublic,
     TableCacheStatusEnable, TableInfo, TempTableGlobal, TempTableLocal,
@@ -35,7 +41,9 @@ use tidb_parser::types::{UnspecifiedLength, has_charset};
 use tidb_planner::core::resolve::TableNameW;
 use tidb_planner::core::show_predicate_extractor::ShowBaseExtractor;
 use tidb_privilege::PrivilegeManagerRef;
+use tidb_privilege::privileges::get_dynamic_privileges;
 use tidb_sessionctx::exprctx::ExprContextRef;
+use tidb_statistics::handle::Handle as StatsHandle;
 use tidb_types::binary_literal::BinaryLiteral;
 use tidb_types::collate;
 use tidb_types::enum_type::Enum;
@@ -119,6 +127,8 @@ pub struct ShowExec {
     pub session_user: Option<UserIdentity>,
     pub active_roles: Vec<RoleIdentity>,
     pub privilege_manager: Option<PrivilegeManagerRef>,
+    pub stats_handle: Option<Arc<StatsHandle>>,
+    pub txn_start_ts: u64,
 
     pub count_warnings_or_errors: bool,
 
@@ -132,6 +142,102 @@ pub struct ShowExec {
 
     pub import_job_id: Option<i64>,
     pub distribution_job_id: Option<i64>,
+}
+
+/// `showInfo` represents the intermediate entry of `SHOW [FULL] TABLES`.
+struct ShowInfo {
+    name: CIStr,
+    table_type: String,
+}
+
+/// Moves `INFORMATION_SCHEMA` to index 0 while preserving ascending order of all other names.
+// go: moveInfoSchemaToFront L1
+pub fn move_info_schema_to_front(dbs: &mut [String]) {
+    let info_schema = InformationSchemaName.o.as_str();
+    if let Some(first) = dbs.first()
+        && gostd::equal_fold(first, info_schema)
+    {
+        return;
+    }
+    let i = dbs.partition_point(|s| s.as_str() < info_schema);
+    if i < dbs.len() && gostd::equal_fold(&dbs[i], info_schema) {
+        dbs[0..=i].rotate_right(1);
+        dbs[0] = info_schema.to_owned();
+    }
+}
+
+/// Returns `(is_utf8mb4, is_default)` for `(cs, co)` given the session's `default_collation_for_utf8mb4`.
+// go: isUTF8MB4AndDefaultCollation L2 (reads pre-captured default_collation_for_utf8mb4 from ExprContext, N2)
+pub fn is_utf8mb4_and_default_collation(
+    default_collation_for_utf8mb4: &str,
+    cs: &str,
+    co: &str,
+) -> (bool, bool) {
+    if cs != gocharset::CharsetUTF8MB4 {
+        return (false, false);
+    }
+    (true, co == default_collation_for_utf8mb4)
+}
+
+/// Expands view column types via `runWithSystemSession` + `PlanBuilder.BuildDataSourceFromView`
+/// (views are stopped before `Executor::open` in `ExecutorBuilder::build_show` until
+/// `runWithSystemSession` / `BaseExecutor.GetSysSession` is wired).
+// go: tryFillViewColumnType L2 (view column expansion needs runWithSystemSession / BaseExecutor.GetSysSession internal session pool; views are stopped pre-open in ExecutorBuilder::build_show)
+fn try_fill_view_column_type(table_info: &TableInfo) -> Result<(), Error> {
+    if !table_info.is_view() {
+        return Ok(());
+    }
+    Err(Error::plain(
+        "tryFillViewColumnType requires runWithSystemSession (stopped in build_show)".to_owned(),
+    ))
+}
+
+// glue: ASCII case-insensitive byte prefix check
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Build-time preflight check invoked by `ExecutorBuilder::build_show` before `Executor::open`
+/// for `SHOW [FULL] [EXTENDED] COLUMNS` / `DESC <tbl> [col]`: stops on views (`blocked-by:D09.4`)
+/// and on visible/selected `TIMESTAMP` columns with expression defaults (`blocked-by:D09.2`) so
+/// `--new-stack=fallback` restores `StmtCheckpoint` cleanly without post-`open` `1235` errors.
+// glue: pre-open build-time preflight for ShowColumns / DESC
+pub(crate) fn check_show_columns_supported(
+    expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
+    tbl: &dyn tidb_infoschema::table::Table,
+    extended: bool,
+    extractor: Option<&ShowBaseExtractor>,
+) -> Result<(), Error> {
+    try_fill_view_column_type(tbl.meta())?;
+    let (field_filter, field_pattern_like) = match extractor {
+        Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
+        None => (String::new(), None),
+    };
+    let cols = if extended {
+        tbl.cols()
+    } else {
+        tbl.visible_cols()
+    };
+    for col in cols {
+        if !field_filter.is_empty() && col.name.l != field_filter {
+            continue;
+        }
+        if let Some(ref pat) = field_pattern_like
+            && !pat.do_match(col.name.l.as_bytes())
+        {
+            continue;
+        }
+        let desc = new_col_desc(col);
+        if let Some(ref raw) = desc.default_value
+            && col.get_type() == mysql::TypeTimestamp
+            && col.default_is_expr
+            && raw.as_slice() != ZeroDatetimeStr.as_bytes()
+            && !starts_with_ignore_ascii_case(raw, b"CURRENT_TIMESTAMP")
+        {
+            let _ = get_col_default_value(expr_ctx, col.to_info())?;
+        }
+    }
+    Ok(())
 }
 
 impl ShowExec {
@@ -157,6 +263,8 @@ impl ShowExec {
         session_user: Option<UserIdentity>,
         active_roles: Vec<RoleIdentity>,
         privilege_manager: Option<PrivilegeManagerRef>,
+        stats_handle: Option<Arc<StatsHandle>>,
+        txn_start_ts: u64,
         full: bool,
         if_not_exists: bool,
         global_scope: bool,
@@ -184,6 +292,8 @@ impl ShowExec {
             session_user,
             active_roles,
             privilege_manager,
+            stats_handle,
+            txn_start_ts,
             count_warnings_or_errors,
             result: None,
             cursor: 0,
@@ -199,12 +309,651 @@ impl ShowExec {
     // go: ShowExec.fetchAll L2 (unported ShowStmtType variants stop at ExecutorBuilder::build before Open)
     async fn fetch_all(&mut self) -> Result<(), Error> {
         match self.tp {
+            ShowStmtType::Charset => self.fetch_show_charset(),
+            ShowStmtType::Collation => self.fetch_show_collation(),
+            ShowStmtType::Columns => self.fetch_show_columns().await,
             ShowStmtType::CreateTable => self.fetch_show_create_table().await,
             ShowStmtType::CreateSequence => self.fetch_show_create_sequence().await,
             ShowStmtType::CreateView => self.fetch_show_create_view().await,
             ShowStmtType::CreateDatabase => self.fetch_show_create_database(),
+            ShowStmtType::Databases => self.fetch_show_databases(),
+            ShowStmtType::Index => self.fetch_show_index().await,
+            ShowStmtType::MasterStatus | ShowStmtType::BinlogStatus => {
+                self.fetch_show_master_status()
+            }
+            ShowStmtType::OpenTables => self.fetch_show_open_tables(),
+            ShowStmtType::Privileges => self.fetch_show_privileges(),
+            ShowStmtType::Tables => self.fetch_show_tables().await,
+            ShowStmtType::Builtins => self.fetch_show_builtins(),
             _ => Ok(()),
         }
+    }
+
+    // go: ShowExec.fetchShowDatabases L1
+    fn fetch_show_databases(&mut self) -> Result<(), Error> {
+        let mut dbs: Vec<String> = self
+            .is
+            .as_ref()
+            .map(|is| is.all_schema_names().into_iter().map(|c| c.o).collect())
+            .unwrap_or_default();
+        dbs.sort();
+        let (field_filter, field_patterns_like) = match self.extractor.as_deref() {
+            Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
+            None => (String::new(), None),
+        };
+        move_info_schema_to_front(&mut dbs);
+        for d in dbs {
+            if let Some(checker) = self.privilege_manager.as_deref()
+                && !checker.db_is_visible(&self.active_roles, &d)
+            {
+                continue;
+            }
+            let lower_d = gostd::to_lower(&d);
+            if !field_filter.is_empty() && lower_d != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_patterns_like
+                && !pat.do_match(lower_d.as_bytes())
+            {
+                continue;
+            }
+            self.append_row(&[ShowCell::Str(d)]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowOpenTables L1
+    fn fetch_show_open_tables(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // go: ShowExec.getTableType L1
+    fn get_table_type(&self, tb: &TableInfo) -> &'static str {
+        if tb.is_view() {
+            "VIEW"
+        } else if tb.is_sequence() {
+            "SEQUENCE"
+        } else if is_system_view(&self.db_name.l) {
+            "SYSTEM VIEW"
+        } else {
+            "BASE TABLE"
+        }
+    }
+
+    // go: ShowExec.fetchShowInfoByName L1
+    async fn fetch_show_info_by_name(&mut self, name: &str) -> Result<Vec<ShowInfo>, Error> {
+        let Some(ref is) = self.is else {
+            return Ok(Vec::new());
+        };
+        let tb = match is
+            .table_by_name(IsCtx::background(), &self.db_name, &CIStr::new(name))
+            .await
+        {
+            Ok(tb) => tb,
+            Err(err) => {
+                if ErrTableNotExists.equal(&err) {
+                    return Ok(Vec::new());
+                }
+                return Err(err);
+            }
+        };
+        if tb.meta().temp_table_type == TempTableLocal {
+            return Ok(Vec::new());
+        }
+        Ok(vec![ShowInfo {
+            name: tb.meta().name.clone(),
+            table_type: self.get_table_type(tb.meta()).to_owned(),
+        }])
+    }
+
+    // go: ShowExec.fetchShowSimpleTables L1
+    fn fetch_show_simple_tables(&self) -> Result<Vec<ShowInfo>, Error> {
+        let Some(ref is) = self.is else {
+            return Ok(Vec::new());
+        };
+        let tb = is
+            .schema_simple_table_infos(&self.db_name)
+            .unwrap_or_default();
+        let mut show_infos = Vec::with_capacity(tb.len());
+        for v in tb {
+            show_infos.push(ShowInfo {
+                name: v.name,
+                table_type: String::new(),
+            });
+        }
+        Ok(show_infos)
+    }
+
+    // go: ShowExec.fetchShowFullTables L1
+    async fn fetch_show_full_tables(&mut self) -> Result<Vec<ShowInfo>, Error> {
+        let Some(ref is) = self.is else {
+            return Ok(Vec::new());
+        };
+        let tb = is
+            .schema_table_infos(IsCtx::background(), &self.db_name)
+            .await?
+            .unwrap_or_default();
+        let mut show_infos = Vec::with_capacity(tb.len());
+        for v in tb {
+            show_infos.push(ShowInfo {
+                name: v.name.clone(),
+                table_type: self.get_table_type(&v).to_owned(),
+            });
+        }
+        Ok(show_infos)
+    }
+
+    // go: ShowExec.fetchShowTables L1
+    async fn fetch_show_tables(&mut self) -> Result<(), Error> {
+        if let (Some(checker), Some(_)) = (self.privilege_manager.as_deref(), &self.session_user)
+            && !checker.db_is_visible(&self.active_roles, &self.db_name.o)
+        {
+            return Err(self.db_access_denied());
+        }
+        if !self
+            .is
+            .as_ref()
+            .is_some_and(|is| is.schema_exists(&self.db_name))
+        {
+            return Err(ErrBadDB.gen_with_stack_by_args(go_args![self.db_name.o.clone()]));
+        }
+        let (field_filter, field_patterns_like) = match self.extractor.as_deref() {
+            Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
+            None => (String::new(), None),
+        };
+        let show_infos = if !field_filter.is_empty() {
+            self.fetch_show_info_by_name(&field_filter).await?
+        } else if self.full {
+            self.fetch_show_full_tables().await?
+        } else {
+            self.fetch_show_simple_tables()?
+        };
+
+        let mut table_names = Vec::new();
+        let mut table_types: HashMap<String, String> = HashMap::new();
+        for v in show_infos {
+            if let Some(checker) = self.privilege_manager.as_deref()
+                && !checker.request_verification(
+                    &self.active_roles,
+                    &self.db_name.o,
+                    &v.name.o,
+                    "",
+                    mysql::AllPrivMask,
+                )
+            {
+                continue;
+            }
+            if !field_filter.is_empty() && v.name.l != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_patterns_like
+                && !pat.do_match(v.name.l.as_bytes())
+            {
+                continue;
+            }
+            if self.full {
+                table_types.insert(v.name.o.clone(), v.table_type);
+            }
+            table_names.push(v.name.o);
+        }
+        table_names.sort();
+        for v in table_names {
+            if self.full {
+                let tt = table_types.remove(&v).unwrap_or_default();
+                self.append_row(&[ShowCell::Str(v), ShowCell::Str(tt)]);
+            } else {
+                self.append_row(&[ShowCell::Str(v)]);
+            }
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowColumns L1
+    async fn fetch_show_columns(&mut self) -> Result<(), Error> {
+        let tb = self.get_table().await?;
+        let (field_filter, field_patterns_like) = match self.extractor.as_deref() {
+            Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
+            None => (String::new(), None),
+        };
+
+        let priv_mask =
+            mysql::InsertPriv | mysql::SelectPriv | mysql::UpdatePriv | mysql::ReferencesPriv;
+        let mut pass_tbl_priv_check = false;
+        let mut pass_col_priv_check = false;
+        if let (Some(checker), Some(_)) = (self.privilege_manager.as_deref(), &self.session_user) {
+            if checker.request_verification(
+                &self.active_roles,
+                &self.db_name.o,
+                &tb.meta().name.o,
+                "",
+                priv_mask,
+            ) {
+                pass_tbl_priv_check = true;
+            }
+        } else {
+            pass_tbl_priv_check = true;
+        }
+
+        try_fill_view_column_type(tb.meta())?;
+
+        let cols = if self.extended {
+            tb.cols()
+        } else {
+            tb.visible_cols()
+        };
+        let mut rows_to_append: Vec<Vec<ShowCell<'static>>> = Vec::new();
+        for col in cols {
+            if !field_filter.is_empty() && col.name.l != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_patterns_like
+                && !pat.do_match(col.name.l.as_bytes())
+            {
+                continue;
+            }
+            if !pass_tbl_priv_check {
+                if let Some(checker) = self.privilege_manager.as_deref()
+                    && !checker.request_verification(
+                        &self.active_roles,
+                        &self.db_name.o,
+                        &tb.meta().name.o,
+                        &col.name.o,
+                        priv_mask,
+                    )
+                {
+                    continue;
+                }
+                pass_col_priv_check = true;
+            }
+            let desc = new_col_desc(col);
+            let column_default = match desc.default_value {
+                None => ShowCell::Null,
+                Some(raw) => {
+                    if col.get_type() == mysql::TypeTimestamp
+                        && raw.as_slice() != ZeroDatetimeStr.as_bytes()
+                        && !starts_with_ignore_ascii_case(&raw, b"CURRENT_TIMESTAMP")
+                    {
+                        let time_value = get_col_default_value(&*self.expr_ctx, col.to_info())?;
+                        ShowCell::Bytes(time_value.get_mysql_time().string())
+                    } else if col.get_type() == mysql::TypeBit {
+                        ShowCell::Str(BinaryLiteral(raw).to_bit_literal_string(true))
+                    } else {
+                        ShowCell::Bytes(raw)
+                    }
+                }
+            };
+            if self.full {
+                let collation_cell = match desc.collation {
+                    Some(c) => ShowCell::Str(c),
+                    None => ShowCell::Null,
+                };
+                rows_to_append.push(vec![
+                    ShowCell::Str(desc.field),
+                    ShowCell::Str(desc.type_),
+                    collation_cell,
+                    ShowCell::Str(desc.null),
+                    ShowCell::Str(desc.key),
+                    column_default,
+                    ShowCell::Str(desc.extra),
+                    ShowCell::Str(desc.privileges),
+                    ShowCell::Str(desc.comment),
+                ]);
+            } else {
+                rows_to_append.push(vec![
+                    ShowCell::Str(desc.field),
+                    ShowCell::Str(desc.type_),
+                    ShowCell::Str(desc.null),
+                    ShowCell::Str(desc.key),
+                    column_default,
+                    ShowCell::Str(desc.extra),
+                ]);
+            }
+        }
+        if !pass_tbl_priv_check && !pass_col_priv_check {
+            return Err(self.table_access_denied("SELECT", &tb.meta().name.o));
+        }
+        for row in rows_to_append {
+            self.append_row(&row);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowIndex L1
+    async fn fetch_show_index(&mut self) -> Result<(), Error> {
+        let tb = self.get_table().await?;
+        let stats_tbl = self
+            .stats_handle
+            .as_ref()
+            .map(|h| h.get_physical_table_stats(tb.meta().id, tb.meta()));
+
+        if let (Some(checker), Some(_)) = (self.privilege_manager.as_deref(), &self.session_user) {
+            let mut pass_check = false;
+            for col in tb.visible_cols() {
+                if checker.request_verification(
+                    &self.active_roles,
+                    &self.db_name.o,
+                    &tb.meta().name.o,
+                    &col.name.o,
+                    mysql::AllPrivMask,
+                ) {
+                    pass_check = true;
+                    break;
+                }
+            }
+            if !pass_check {
+                return Err(self.table_access_denied("SELECT", &tb.meta().name.o));
+            }
+        }
+
+        let mut rows_to_append: Vec<[ShowCell<'static>; 17]> = Vec::new();
+        if tb.meta().pk_is_handle
+            && let Some(pk_col) = tb
+                .cols()
+                .iter()
+                .find(|col| mysql::has_pri_key_flag(col.get_flag()))
+        {
+            let ndv = stats_tbl
+                .as_ref()
+                .and_then(|s| s.get_col(pk_col.id))
+                .map_or(0, |c| c.histogram.ndv);
+            rows_to_append.push([
+                ShowCell::Str(tb.meta().name.o.clone()),
+                ShowCell::Int64(0),
+                ShowCell::Str("PRIMARY".to_owned()),
+                ShowCell::Int64(1),
+                ShowCell::Str(pk_col.name.o.clone()),
+                ShowCell::Str("A".to_owned()),
+                ShowCell::Int64(ndv),
+                ShowCell::Null,
+                ShowCell::Null,
+                ShowCell::Str(String::new()),
+                ShowCell::Str("BTREE".to_owned()),
+                ShowCell::Str(String::new()),
+                ShowCell::Str(String::new()),
+                ShowCell::Str("YES".to_owned()),
+                ShowCell::Null,
+                ShowCell::Str("YES".to_owned()),
+                ShowCell::Str("NO".to_owned()),
+            ]);
+        }
+
+        let meta_cols = tb.meta().columns.as_deref().unwrap_or(&[]);
+        for idx in tb.indices() {
+            let idx_info = idx.meta();
+            if idx_info.state != StatePublic {
+                continue;
+            }
+            let is_clustered = if tb.meta().is_common_handle && idx_info.primary {
+                "YES"
+            } else {
+                "NO"
+            };
+            let is_global_index = if idx_info.global { "YES" } else { "NO" };
+
+            for (i, col) in idx_info.columns.iter().flatten().enumerate() {
+                let non_uniq = if idx_info.unique { 0 } else { 1 };
+                let sub_part = if col.length != UnspecifiedLength {
+                    ShowCell::Int64(col.length as i64)
+                } else {
+                    ShowCell::Null
+                };
+                let tbl_col = &meta_cols[col.offset as usize];
+                let null_val = if mysql::has_not_null_flag(tbl_col.get_flag()) {
+                    ""
+                } else {
+                    "YES"
+                };
+                let visible = if idx_info.invisible { "NO" } else { "YES" };
+                let (col_name, expression) = if tbl_col.hidden {
+                    (
+                        "NULL".to_owned(),
+                        ShowCell::Str(tbl_col.generated_expr_string.clone()),
+                    )
+                } else {
+                    (col.name.o.clone(), ShowCell::Null)
+                };
+                let ndv = stats_tbl
+                    .as_ref()
+                    .and_then(|s| s.get_col(tbl_col.id))
+                    .map_or(0, |c| c.histogram.ndv);
+                rows_to_append.push([
+                    ShowCell::Str(tb.meta().name.o.clone()),
+                    ShowCell::Int64(non_uniq),
+                    ShowCell::Str(idx_info.name.o.clone()),
+                    ShowCell::Int64((i + 1) as i64),
+                    ShowCell::Str(col_name),
+                    ShowCell::Str("A".to_owned()),
+                    ShowCell::Int64(ndv),
+                    sub_part,
+                    ShowCell::Null,
+                    ShowCell::Str(null_val.to_owned()),
+                    ShowCell::Str(idx_info.tp.to_string().to_owned()),
+                    ShowCell::Str(String::new()),
+                    ShowCell::Str(idx_info.comment.clone()),
+                    ShowCell::Str(visible.to_owned()),
+                    expression,
+                    ShowCell::Str(is_clustered.to_owned()),
+                    ShowCell::Str(is_global_index.to_owned()),
+                ]);
+            }
+        }
+        for row in rows_to_append {
+            self.append_row(&row);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowCharset L1
+    fn fetch_show_charset(&mut self) -> Result<(), Error> {
+        let descs = gocharset::get_supported_charsets();
+        let utf8mb4_default = self.expr_ctx.get_default_collation_for_utf8mb4();
+        for desc in descs {
+            let default_collation = if desc.name == gocharset::CharsetUTF8MB4 {
+                utf8mb4_default.clone()
+            } else {
+                desc.default_collation()
+            };
+            self.append_row(&[
+                ShowCell::Str(desc.name.clone()),
+                ShowCell::Str(desc.desc.clone()),
+                ShowCell::Str(default_collation),
+                ShowCell::Int64(desc.maxlen as i64),
+            ]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowMasterStatus L1
+    fn fetch_show_master_status(&mut self) -> Result<(), Error> {
+        self.append_row(&[
+            ShowCell::Str("tidb-binlog".to_owned()),
+            ShowCell::Uint64(self.txn_start_ts),
+            ShowCell::Str(String::new()),
+            ShowCell::Str(String::new()),
+            ShowCell::Str(String::new()),
+        ]);
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowCollation L1
+    fn fetch_show_collation(&mut self) -> Result<(), Error> {
+        let (field_filter, field_patterns_like) = match self.extractor.as_deref() {
+            Some(ext) => (ext.field().to_owned(), ext.field_pattern_like()),
+            None => (String::new(), None),
+        };
+        let utf8mb4_default = self.expr_ctx.get_default_collation_for_utf8mb4();
+        let collations = collate::get_supported_collations();
+        for v in collations {
+            let (is_utf8mb4, is_default_collation) =
+                is_utf8mb4_and_default_collation(&utf8mb4_default, &v.charset_name, &v.name);
+            let is_default =
+                if (is_utf8mb4 && is_default_collation) || (!is_utf8mb4 && v.is_default()) {
+                    "Yes"
+                } else {
+                    ""
+                };
+            if !field_filter.is_empty() && gostd::to_lower(&v.name) != field_filter {
+                continue;
+            }
+            if let Some(ref pat) = field_patterns_like
+                && !pat.do_match(v.name.as_bytes())
+            {
+                continue;
+            }
+            self.append_row(&[
+                ShowCell::Str(v.name.clone()),
+                ShowCell::Str(v.charset_name.clone()),
+                ShowCell::Int64(v.id as i64),
+                ShowCell::Str(is_default.to_owned()),
+                ShowCell::Str("Yes".to_owned()),
+                ShowCell::Int64(v.sortlen as i64),
+                ShowCell::Str(v.pad_attribute.clone()),
+            ]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowPrivileges L1
+    fn fetch_show_privileges(&mut self) -> Result<(), Error> {
+        const STATIC_PRIVS: &[(&str, &str, &str)] = &[
+            ("Alter", "Tables", "To alter the table"),
+            (
+                "Alter routine",
+                "Functions,Procedures",
+                "To alter or drop stored functions/procedures",
+            ),
+            (
+                "Config",
+                "Server Admin",
+                "To use SHOW CONFIG and SET CONFIG statements",
+            ),
+            (
+                "Create",
+                "Databases,Tables,Indexes",
+                "To create new databases and tables",
+            ),
+            (
+                "Create routine",
+                "Databases",
+                "To use CREATE FUNCTION/PROCEDURE",
+            ),
+            ("Create role", "Server Admin", "To create new roles"),
+            (
+                "Create temporary tables",
+                "Databases",
+                "To use CREATE TEMPORARY TABLE",
+            ),
+            ("Create view", "Tables", "To create new views"),
+            ("Create user", "Server Admin", "To create new users"),
+            ("Delete", "Tables", "To delete existing rows"),
+            (
+                "Drop",
+                "Databases,Tables",
+                "To drop databases, tables, and views",
+            ),
+            ("Drop role", "Server Admin", "To drop roles"),
+            (
+                "Event",
+                "Server Admin",
+                "To create, alter, drop and execute events",
+            ),
+            (
+                "Execute",
+                "Functions,Procedures",
+                "To execute stored routines",
+            ),
+            (
+                "File",
+                "File access on server",
+                "To read and write files on the server",
+            ),
+            (
+                "Grant option",
+                "Databases,Tables,Functions,Procedures",
+                "To give to other users those privileges you possess",
+            ),
+            ("Index", "Tables", "To create or drop indexes"),
+            ("Insert", "Tables", "To insert data into tables"),
+            (
+                "Lock tables",
+                "Databases",
+                "To use LOCK TABLES (together with SELECT privilege)",
+            ),
+            (
+                "Process",
+                "Server Admin",
+                "To view the plain text of currently executing queries",
+            ),
+            ("Proxy", "Server Admin", "To make proxy user possible"),
+            (
+                "References",
+                "Databases,Tables",
+                "To have references on tables",
+            ),
+            (
+                "Reload",
+                "Server Admin",
+                "To reload or refresh tables, logs and privileges",
+            ),
+            (
+                "Replication client",
+                "Server Admin",
+                "To ask where the slave or master servers are",
+            ),
+            (
+                "Replication slave",
+                "Server Admin",
+                "To read binary log events from the master",
+            ),
+            ("Select", "Tables", "To retrieve rows from table"),
+            (
+                "Show databases",
+                "Server Admin",
+                "To see all databases with SHOW DATABASES",
+            ),
+            ("Show view", "Tables", "To see views with SHOW CREATE VIEW"),
+            ("Shutdown", "Server Admin", "To shut down the server"),
+            (
+                "Super",
+                "Server Admin",
+                "To use KILL thread, SET GLOBAL, CHANGE MASTER, etc.",
+            ),
+            ("Trigger", "Tables", "To use triggers"),
+            (
+                "Create tablespace",
+                "Server Admin",
+                "To create/alter/drop tablespaces",
+            ),
+            ("Update", "Tables", "To update existing rows"),
+            (
+                "Usage",
+                "Server Admin",
+                "No privileges - allow connect only",
+            ),
+        ];
+        for &(p, ctx, comment) in STATIC_PRIVS {
+            self.append_row(&[
+                ShowCell::Str(p.to_owned()),
+                ShowCell::Str(ctx.to_owned()),
+                ShowCell::Str(comment.to_owned()),
+            ]);
+        }
+        for priv_name in get_dynamic_privileges() {
+            self.append_row(&[
+                ShowCell::Str(priv_name.to_owned()),
+                ShowCell::Str("Server Admin".to_owned()),
+                ShowCell::Str(String::new()),
+            ]);
+        }
+        Ok(())
+    }
+
+    // go: ShowExec.fetchShowBuiltins L1
+    fn fetch_show_builtins(&mut self) -> Result<(), Error> {
+        for f in get_builtin_list() {
+            self.append_row(&[ShowCell::Str(f.to_owned())]);
+        }
+        Ok(())
     }
 
     // go: ShowExec.fetchShowCreateTable L1

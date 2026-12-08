@@ -39,18 +39,23 @@ use tidb_infoschema::autoid::{
     Allocator, AllocatorType, AutoIncrementType, AutoRandomType, RowIDAllocType, SequenceType,
     new_allocators,
 };
+use tidb_infoschema::builder::new_builder;
 use tidb_infoschema::infoschema_v2::{TableItem, new_data, new_info_schema_v2};
+use tidb_infoschema::metrics_schema::{get_metric_table_def, is_metric_table};
+use tidb_infoschema::perfschema;
 use tidb_infoschema::tables::{mock_table_from_meta, table_from_meta};
 use tidb_kv::kv::Snapshot;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_model::{
-    ColumnInfo, DBInfo, PolicyRefInfo, SequenceInfo, StatePublic, TableInfo, TableInfoVersion5,
-    TempTableGlobal, ViewInfo,
+    AnyValue, ColumnInfo, ColumnInfoVersion1, DBInfo, IndexColumn, IndexInfo, PolicyRefInfo,
+    SequenceInfo, StatePublic, StateWriteOnly, TableInfo, TableInfoVersion5, TempTableGlobal,
+    ViewInfo,
 };
-use tidb_parser::ast::{ShowStmtType, Stmt};
+use tidb_parser::ast::{ShowStmt, ShowStmtType, Stmt};
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::model::{
-    AlgorithmMerge, AlgorithmUndefined, CIStr, SecurityDefiner, SecurityInvoker,
+    AlgorithmMerge, AlgorithmUndefined, CIStr, IndexTypeBtree, IndexTypeHash, SecurityDefiner,
+    SecurityInvoker,
 };
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::optimizer::do_optimize_plan;
@@ -470,6 +475,17 @@ fn find_physical_show(p: &dyn PhysicalPlan) -> Option<&PhysicalShow> {
     None
 }
 
+fn inner_show(stmt: &Stmt) -> Option<&ShowStmt> {
+    match stmt {
+        Stmt::Show(sh) => Some(sh),
+        Stmt::Explain(ex) => match &ex.stmt {
+            Stmt::Show(sh) => Some(sh),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn replay_plan_schema(args: &[Value]) -> Value {
     let sql = args[0].as_str().unwrap();
     let current_db = args[1].as_str().unwrap();
@@ -485,15 +501,9 @@ fn replay_plan_schema(args: &[Value]) -> Value {
         Err(e) => panic!("parse error for {sql}: {e:?}"),
         _ => panic!("empty parse for {sql}"),
     };
-    let need_limit = match &stmt {
-        Stmt::Show(sh) => sh.need_limit_rs_row(),
-        _ => false,
-    };
+    let need_limit = inner_show(&stmt).is_some_and(ShowStmt::need_limit_rs_row);
     try_add_extra_limit(&sess.vars, &mut stmt);
-    let has_limit = match &stmt {
-        Stmt::Show(sh) => sh.limit.is_some(),
-        _ => false,
-    };
+    let has_limit = inner_show(&stmt).is_some_and(|sh| sh.limit.is_some());
     let is = show_mock_is();
     let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
     let resolve_ctx = {
@@ -511,15 +521,15 @@ fn replay_plan_schema(args: &[Value]) -> Value {
         }
         node.get_resolve_context()
     };
-    let (resolved_db, resolved_schema) = match &stmt {
-        Stmt::Show(sh) => (
+    let (resolved_db, resolved_schema) = match inner_show(&stmt) {
+        Some(sh) => (
             sh.db_name.clone(),
             sh.table
                 .as_ref()
                 .map(|t| t.schema.o.clone())
                 .unwrap_or_default(),
         ),
-        _ => (String::new(), String::new()),
+        None => (String::new(), String::new()),
     };
 
     let mut hp = new_qb_hint_handler();
@@ -1277,6 +1287,671 @@ fn replay_exec_create(args: &[Value]) -> Value {
     out
 }
 
+async fn show_catalog_mock_is() -> Arc<InfoSchemaV2> {
+    let mk_ft = |tp: u8, flen: isize, dec: isize, flag: usize, chs: &str, coll: &str| {
+        let mut ft = new_field_type(tp);
+        ft.set_flen(flen);
+        ft.set_decimal(dec);
+        ft.set_flag(flag);
+        ft.set_charset(chs);
+        ft.set_collate(coll);
+        ft
+    };
+    let str_val = |s: &str| AnyValue::Value(tidb_base::gostd::json::Value::String(s.to_owned()));
+
+    let t_upper = Arc::new(TableInfo {
+        id: 501,
+        name: CIStr::new("t_upper"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            state: StatePublic,
+            field_type: mk_ft(
+                mysql::TypeLong,
+                11,
+                0,
+                mysql::PriKeyFlag | mysql::NotNullFlag,
+                "binary",
+                "binary",
+            ),
+            ..Default::default()
+        })]),
+        ..Default::default()
+    });
+    let mut db_a_upper = DBInfo {
+        id: 10,
+        name: CIStr::new("A_DB"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_a_upper.deprecated.tables = Some(vec![t_upper]);
+
+    let db_empty = DBInfo {
+        id: 11,
+        name: CIStr::new("empty_db"),
+        charset: "latin1".to_owned(),
+        collate: "latin1_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+
+    let c_bit = Arc::new(ColumnInfo {
+        id: 4,
+        name: CIStr::new("b_raw"),
+        offset: 3,
+        state: StatePublic,
+        field_type: mk_ft(mysql::TypeBit, 8, 0, 0, "binary", "binary"),
+        default_value_bit: Some(Box::new([0x81])),
+        ..Default::default()
+    });
+    let t_cols = Arc::new(TableInfo {
+        id: 510,
+        name: CIStr::new("t_cols"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeLonglong,
+                    20,
+                    0,
+                    mysql::PriKeyFlag
+                        | mysql::AutoIncrementFlag
+                        | mysql::NotNullFlag
+                        | mysql::UnsignedFlag,
+                    "binary",
+                    "binary",
+                ),
+                comment: "pk cmt".to_owned(),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("u_code"),
+                offset: 1,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeVarchar,
+                    32,
+                    0,
+                    mysql::NotNullFlag | mysql::UniqueKeyFlag,
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ),
+                default_value: str_val("abc"),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 3,
+                name: CIStr::new("m_tag"),
+                offset: 2,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeVarchar,
+                    24,
+                    0,
+                    mysql::MultipleKeyFlag,
+                    "utf8mb4",
+                    "utf8mb4_general_ci",
+                ),
+                ..Default::default()
+            }),
+            c_bit,
+            Arc::new(ColumnInfo {
+                id: 5,
+                name: CIStr::new("ts_now3"),
+                offset: 4,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeTimestamp,
+                    23,
+                    3,
+                    mysql::NotNullFlag | mysql::OnUpdateNowFlag,
+                    "binary",
+                    "binary",
+                ),
+                default_value: str_val("CURRENT_TIMESTAMP"),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 6,
+                name: CIStr::new("ts_fixed"),
+                offset: 5,
+                state: StatePublic,
+                version: ColumnInfoVersion1,
+                field_type: mk_ft(mysql::TypeTimestamp, 19, 0, 0, "binary", "binary"),
+                default_value: str_val("2024-06-01 00:00:00"),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 7,
+                name: CIStr::new("v_expr"),
+                offset: 6,
+                state: StatePublic,
+                field_type: mk_ft(mysql::TypeVarchar, 32, 0, 0, "utf8mb4", "utf8mb4_bin"),
+                default_value: str_val("concat(_utf8mb4'a', _utf8mb4'b')"),
+                default_is_expr: true,
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 8,
+                name: CIStr::new("g_virt"),
+                offset: 7,
+                state: StatePublic,
+                field_type: mk_ft(mysql::TypeLong, 11, 0, 0, "binary", "binary"),
+                generated_expr_string: "`id` + 1".to_owned(),
+                generated_stored: false,
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 9,
+                name: CIStr::new("g_stor"),
+                offset: 8,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeLong,
+                    11,
+                    0,
+                    mysql::NotNullFlag,
+                    "binary",
+                    "binary",
+                ),
+                generated_expr_string: "`id` * 2".to_owned(),
+                generated_stored: true,
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 10,
+                name: CIStr::new("_V$_idx_expr_0"),
+                offset: 9,
+                state: StatePublic,
+                hidden: true,
+                field_type: mk_ft(mysql::TypeLonglong, 20, 0, 0, "binary", "binary"),
+                generated_expr_string: "`id` + 10".to_owned(),
+                ..Default::default()
+            }),
+        ]),
+        indices: Some(vec![
+            Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("uk_code"),
+                table: CIStr::new("t_cols"),
+                unique: true,
+                tp: IndexTypeBtree,
+                comment: "uk cmt".to_owned(),
+                state: StatePublic,
+                columns: Some(vec![IndexColumn {
+                    name: CIStr::new("u_code"),
+                    offset: 1,
+                    length: tidb_types::field_type::UnspecifiedLength,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            Arc::new(IndexInfo {
+                id: 2,
+                name: CIStr::new("idx_multi_inv"),
+                table: CIStr::new("t_cols"),
+                unique: false,
+                invisible: true,
+                global: true,
+                tp: IndexTypeHash,
+                state: StatePublic,
+                columns: Some(vec![
+                    IndexColumn {
+                        name: CIStr::new("m_tag"),
+                        offset: 2,
+                        length: 8,
+                        ..Default::default()
+                    },
+                    IndexColumn {
+                        name: CIStr::new("u_code"),
+                        offset: 1,
+                        length: tidb_types::field_type::UnspecifiedLength,
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            Arc::new(IndexInfo {
+                id: 3,
+                name: CIStr::new("idx_expr"),
+                table: CIStr::new("t_cols"),
+                unique: false,
+                tp: IndexTypeBtree,
+                state: StatePublic,
+                columns: Some(vec![IndexColumn {
+                    name: CIStr::new("_V$_idx_expr_0"),
+                    offset: 9,
+                    length: tidb_types::field_type::UnspecifiedLength,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            Arc::new(IndexInfo {
+                id: 4,
+                name: CIStr::new("idx_writeonly"),
+                table: CIStr::new("t_cols"),
+                unique: false,
+                tp: IndexTypeBtree,
+                state: StateWriteOnly,
+                columns: Some(vec![IndexColumn {
+                    name: CIStr::new("m_tag"),
+                    offset: 2,
+                    length: tidb_types::field_type::UnspecifiedLength,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        ]),
+        ..Default::default()
+    });
+
+    let t_common = Arc::new(TableInfo {
+        id: 511,
+        name: CIStr::new("t_common"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        is_common_handle: true,
+        common_handle_version: 1,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("k1"),
+                offset: 0,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeVarchar,
+                    16,
+                    0,
+                    mysql::PriKeyFlag | mysql::NotNullFlag,
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("k2"),
+                offset: 1,
+                state: StatePublic,
+                field_type: mk_ft(
+                    mysql::TypeVarchar,
+                    32,
+                    0,
+                    mysql::PriKeyFlag | mysql::NotNullFlag,
+                    "utf8mb4",
+                    "utf8mb4_bin",
+                ),
+                ..Default::default()
+            }),
+        ]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("PRIMARY"),
+            table: CIStr::new("t_common"),
+            primary: true,
+            unique: true,
+            tp: IndexTypeBtree,
+            state: StatePublic,
+            columns: Some(vec![
+                IndexColumn {
+                    name: CIStr::new("k1"),
+                    offset: 0,
+                    length: tidb_types::field_type::UnspecifiedLength,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("k2"),
+                    offset: 1,
+                    length: 10,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        })]),
+        ..Default::default()
+    });
+
+    let t_nonclust = Arc::new(TableInfo {
+        id: 512,
+        name: CIStr::new("t_nonclust"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        pk_is_handle: false,
+        is_common_handle: false,
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            state: StatePublic,
+            field_type: mk_ft(
+                mysql::TypeLong,
+                11,
+                0,
+                mysql::PriKeyFlag | mysql::NotNullFlag,
+                "binary",
+                "binary",
+            ),
+            ..Default::default()
+        })]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("PRIMARY"),
+            table: CIStr::new("t_nonclust"),
+            primary: true,
+            unique: true,
+            tp: IndexTypeBtree,
+            state: StatePublic,
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("id"),
+                offset: 0,
+                length: tidb_types::field_type::UnspecifiedLength,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })]),
+        ..Default::default()
+    });
+
+    let v_cat = Arc::new(TableInfo {
+        id: 513,
+        name: CIStr::new("v_cat"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("c1"),
+            offset: 0,
+            state: StatePublic,
+            field_type: mk_ft(mysql::TypeLong, 11, 0, 0, "binary", "binary"),
+            ..Default::default()
+        })]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            definer: Some(Box::new(UserIdentity {
+                username: "root".to_owned(),
+                hostname: "localhost".to_owned(),
+                ..Default::default()
+            })),
+            security: SecurityDefiner,
+            select_stmt: "SELECT 1 AS `c1`".to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    let seq_cat = Arc::new(TableInfo {
+        id: 514,
+        name: CIStr::new("seq_cat"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("next_not_cached_value"),
+            offset: 0,
+            state: StatePublic,
+            field_type: mk_ft(mysql::TypeLonglong, 20, 0, 0, "binary", "binary"),
+            ..Default::default()
+        })]),
+        sequence: Some(Box::new(SequenceInfo {
+            start: 1,
+            increment: 1,
+            min_value: 1,
+            max_value: 1000,
+            cache: true,
+            cache_value: 10,
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    let mut db_test = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_test.deprecated.tables = Some(vec![t_cols, t_common, t_nonclust, v_cat, seq_cat]);
+
+    let data = new_data();
+    let mut b = new_builder(None, None, data);
+    b.init_with_db_infos(vec![db_a_upper, db_empty, db_test], vec![], vec![], 1)
+        .await
+        .expect("init_with_db_infos");
+    Arc::new(b.build(1).await)
+}
+
+fn replay_exec_catalog(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let current_db = args[1].as_str().unwrap();
+    let mode = args[2].as_u64().unwrap() as i64;
+    let tz_name = args[3].as_str().unwrap();
+
+    let mut sess = new_session_with_tz(current_db, SQLMode(mode), u64::MAX, Some(tz_name));
+    sess.vars.state.txn_ctx.start_ts = 445_566_778_899;
+
+    let mut stmt = match parse(sql, &ParseOptions::default()) {
+        Ok(mut out) if !out.stmts.is_empty() => out.stmts.remove(0),
+        Err(e) => panic!("parse error for {sql}: {e:?}"),
+        _ => panic!("empty parse for {sql}"),
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let is = rt.block_on(show_catalog_mock_is());
+    let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let (_, res) = preprocess(
+            &mut sess.vars,
+            &mut node,
+            vec![with_preprocessor_return(PreprocessorReturn {
+                info_schema: Some(is_handle.clone()),
+                ..Default::default()
+            })],
+        );
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+
+    let mut hp = new_qb_hint_handler();
+    if let Err(e) = hp.accept(&stmt, Some(sess.vars.stmt_ctx())) {
+        return err_out(&e);
+    }
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut sess.vars, Some(is_handle), Some(Arc::new(hp)));
+    builder.resolve_ctx = Some(resolve_ctx);
+
+    let expr_ctx = Arc::clone(&sess.expr_ctx);
+    let (names, phys) = {
+        let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
+        let lp = match builder.build(&mut pctx, &stmt) {
+            Ok(lp) => lp,
+            Err(e) => return err_out(&e),
+        };
+        let names = pctx.arena.get(lp).output_names(&pctx.arena).clone();
+        let flag = builder.get_opt_flag()
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let phys = match do_optimize_plan(&mut pctx, flag, lp) {
+            Ok((phys, _)) => phys,
+            Err(e) => return err_out(&e),
+        };
+        (names, phys)
+    };
+
+    let pre_plan_flens: Vec<isize> = phys
+        .schema()
+        .columns
+        .iter()
+        .map(|c| c.ret_type.get_flen())
+        .collect();
+
+    let out = rt.block_on(async {
+        let mut eb = new_executor_builder(
+            &sess,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let e = eb.build(&mut sess, Some(&phys)).await;
+        if let Some(err) = eb.err {
+            return err_out(&err);
+        }
+        let mut e = e.expect("ShowExec built");
+        let ectx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        if let Err(err) = exec::open(&ectx, e.as_mut()).await {
+            return err_out(&err);
+        }
+        let fts: Vec<_> = e.ret_field_types().iter().map(|f| (**f).clone()).collect();
+        let mut chk = new_chunk_with_capacity(&fts, 64);
+        let mut rows = Vec::new();
+        loop {
+            if let Err(err) = exec::next(&ectx, e.as_mut(), &mut chk).await {
+                let _ = exec::close(e.as_mut()).await;
+                return err_out(&err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            let rt_schema = e.runtime_schema();
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                let mut vals = Vec::with_capacity(rt_schema.len());
+                for (c, col) in rt_schema.columns.iter().enumerate() {
+                    if r.is_null(c) {
+                        vals.push(Value::Null);
+                        continue;
+                    }
+                    match col.ret_type.get_type() {
+                        mysql::TypeLong | mysql::TypeLonglong => {
+                            if mysql::has_unsigned_flag(col.ret_type.get_flag()) {
+                                vals.push(json!(r.get_uint64(c)));
+                            } else {
+                                vals.push(json!(r.get_int64(c)));
+                            }
+                        }
+                        _ => vals.push(gs(r.get_bytes(c))),
+                    }
+                }
+                rows.push(Value::Array(vals));
+            }
+        }
+        if let Err(err) = exec::close(e.as_mut()).await {
+            return err_out(&err);
+        }
+        let rt_schema = e.runtime_schema();
+        let cols: Vec<Value> = rt_schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                json!([
+                    names[i].col_name.o,
+                    col.ret_type.get_type() as i64,
+                    col.ret_type.get_flen(),
+                ])
+            })
+            .collect();
+        json!({
+            "cols": cols,
+            "rows": rows,
+        })
+    });
+
+    let post_plan_flens: Vec<isize> = phys
+        .schema()
+        .columns
+        .iter()
+        .map(|c| c.ret_type.get_flen())
+        .collect();
+    assert_eq!(
+        pre_plan_flens, post_plan_flens,
+        "ShowExec dynamic VARCHAR widening must not mutate the PhysicalShow plan schema"
+    );
+
+    out
+}
+
+fn replay_metrics_def(args: &[Value]) -> Value {
+    use std::collections::{HashMap, HashSet};
+    let name = args[0].as_str().unwrap();
+    let range_dur = args[1].as_i64().unwrap();
+    let mut labels: HashMap<String, HashSet<String>> = HashMap::new();
+    if let Some(obj) = args[2].as_object() {
+        for (k, vs) in obj {
+            let set: HashSet<String> = vs
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect();
+            labels.insert(k.clone(), set);
+        }
+    }
+    let quantile = args[3].as_f64().unwrap();
+
+    perfschema::init();
+    let is_perf = perfschema::is_predefined_table(name);
+    let is_metric = is_metric_table(name);
+    match get_metric_table_def(name) {
+        Err(err) => json!({
+            "isPerf": is_perf,
+            "isMetric": is_metric,
+            "err": String::from_utf8_lossy(&err.error()),
+        }),
+        Ok(def) => {
+            let mut q = quantile;
+            if q <= 0.0 && def.quantile > 0.0 {
+                q = def.quantile;
+            }
+            let lbls = if def.labels.is_empty() {
+                Value::Null
+            } else {
+                json!(def.labels)
+            };
+            let q_val = if def.quantile == 0.0 {
+                json!(0)
+            } else {
+                json!(def.quantile)
+            };
+            json!({
+                "isPerf": is_perf,
+                "isMetric": is_metric,
+                "labels": lbls,
+                "quantile": q_val,
+                "comment": def.comment,
+                "promql": def.gen_prom_ql(range_dur, &labels, q),
+            })
+        }
+    }
+}
+
 #[test]
 fn govec_show() {
     let files: Vec<String> = match std::env::var("GOVEC_SHOW_FILES") {
@@ -1300,6 +1975,8 @@ fn govec_show() {
                 "create_db" => replay_create_db(args),
                 "create_table" => replay_create_table(args),
                 "exec_create" => replay_exec_create(args),
+                "exec_catalog" => replay_exec_catalog(args),
+                "metrics_def" => replay_metrics_def(args),
                 "next_row_id" => replay_next_row_id(args),
                 other => panic!("unknown show govec op {other}"),
             };

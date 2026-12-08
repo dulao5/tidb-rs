@@ -913,6 +913,10 @@ impl ExplainStmt {
             if let Some(table) = &show_stmt.table {
                 table.restore(out)?;
             }
+            if let Some(col) = &show_stmt.column {
+                out.push(' ');
+                col.restore(out)?;
+            }
             return Ok(());
         }
         out.push_str("EXPLAIN ");

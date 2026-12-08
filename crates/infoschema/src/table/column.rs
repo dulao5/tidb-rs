@@ -1,8 +1,8 @@
 //! go-file: pkg/table/column.go
 //!
-//! Column metadata, value casting for columns and column default values (block D06.4 part
-//! 1). Not here: `NewColDesc` / `ColDescFieldNames` (SHOW COLUMNS, part 2), and the write
-//! path (`CheckOnce`, `CheckNotNull`, `HandleBadNull`, `CheckNoDefaultValueForInsert`,
+//! Column metadata, column descriptors (`ColDesc`, `NewColDesc`, `ColDescFieldNames`), value
+//! casting for columns and column default values (block D06.4). Not here: the write path
+//! (`CheckOnce`, `CheckNotNull`, `HandleBadNull`, `CheckNoDefaultValueForInsert`,
 //! `FindOnUpdateCols`, `CastColumnValueWithStrictMode`), permanent exemption "write path".
 //!
 //! AST values (`GeneratedExpr`, `DefaultExpr`) are not kept in the column: the parser AST is
@@ -854,6 +854,140 @@ pub fn fill_virtual_column_value<F: std::borrow::Borrow<FieldType>>(
         req.set_col(idx, vir_cols.column_arc(i).clone());
     }
     Ok(())
+}
+
+/// ColDesc describes column information like MySQL desc and show columns do (`table.ColDesc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColDesc {
+    pub field: String,
+    pub type_: String,
+    /// Charset is `None` if the column doesn't have a charset, or `Some` indicating the charset name.
+    pub charset: Option<String>,
+    /// Collation is `None` if the column doesn't have a collation, or `Some` indicating the collation name.
+    pub collation: Option<String>,
+    pub null: String,
+    pub key: String,
+    /// Raw Go string / formatted `%v` bytes of the default value, or `None` for SQL `NULL`.
+    pub default_value: Option<Vec<u8>>,
+    pub extra: String,
+    pub privileges: String,
+    pub comment: String,
+}
+
+#[allow(non_upper_case_globals)]
+const defaultPrivileges: &str = "select,insert,update,references";
+
+// glue: formats DefaultValueRef into Go string bytes (preserving non-UTF8 DefaultValueBit bytes)
+fn col_desc_default_bytes(col: &Column) -> Option<Vec<u8>> {
+    use tidb_base::gostd::json::Value;
+    if mysql::has_no_default_value_flag(col.get_flag()) {
+        return None;
+    }
+    let (mut bytes, is_string) = match col.get_default_value() {
+        DefaultValueRef::Bytes(b) => (b.to_vec(), true),
+        DefaultValueRef::Value(a) if a.is_nil() => return None,
+        DefaultValueRef::Value(tidb_model::AnyValue::GoString(b)) => (b.clone(), true),
+        DefaultValueRef::Value(tidb_model::AnyValue::Value(v)) => match v {
+            Value::Null => return None,
+            Value::String(s) => (s.as_bytes().to_vec(), true),
+            Value::Bool(b) => (
+                (if *b { &b"true"[..] } else { &b"false"[..] }).to_vec(),
+                false,
+            ),
+            Value::Int(i) => (i.to_string().into_bytes(), false),
+            Value::Number(f) => (tidb_base::gofmt::sprintf("%v", &[Arg::from(*f)]), false),
+            other => (format!("{other:?}").into_bytes(), false),
+        },
+    };
+    if is_string
+        && (col.get_type() == TypeTimestamp || col.get_type() == TypeDatetime)
+        && bytes.eq_ignore_ascii_case(b"CURRENT_TIMESTAMP")
+        && col.get_decimal() > 0
+    {
+        bytes.extend_from_slice(format!("({})", col.get_decimal()).as_bytes());
+    }
+    Some(bytes)
+}
+
+/// NewColDesc returns a new ColDesc for a column.
+// go: NewColDesc L1
+pub fn new_col_desc(col: &Column) -> ColDesc {
+    let null_flag = if mysql::has_not_null_flag(col.get_flag()) {
+        "NO"
+    } else {
+        "YES"
+    };
+    let key_flag = if mysql::has_pri_key_flag(col.get_flag()) {
+        "PRI"
+    } else if mysql::has_uni_key_flag(col.get_flag()) {
+        "UNI"
+    } else if mysql::has_multiple_key_flag(col.get_flag()) {
+        "MUL"
+    } else {
+        ""
+    };
+    let default_value = col_desc_default_bytes(col);
+
+    let extra = if mysql::has_auto_increment_flag(col.get_flag()) {
+        "auto_increment".to_owned()
+    } else if mysql::has_on_update_now_flag(col.get_flag()) {
+        format!(
+            "DEFAULT_GENERATED on update CURRENT_TIMESTAMP{}",
+            optional_fsp(&col.field_type)
+        )
+    } else if col.is_generated() {
+        if col.generated_stored {
+            "STORED GENERATED".to_owned()
+        } else {
+            "VIRTUAL GENERATED".to_owned()
+        }
+    } else if col.default_is_expr {
+        "DEFAULT_GENERATED".to_owned()
+    } else {
+        String::new()
+    };
+
+    let (charset, collation) = if tidb_parser::types::has_charset(&col.field_type) {
+        (
+            Some(col.get_charset().to_owned()),
+            Some(col.get_collate().to_owned()),
+        )
+    } else {
+        (None, None)
+    };
+
+    ColDesc {
+        field: col.name.o.clone(),
+        type_: col.get_type_desc(),
+        charset,
+        collation,
+        null: null_flag.to_owned(),
+        key: key_flag.to_owned(),
+        default_value,
+        extra,
+        privileges: defaultPrivileges.to_owned(),
+        comment: col.comment.clone(),
+    }
+}
+
+/// ColDescFieldNames returns the fields name in result set for desc and show columns.
+// go: ColDescFieldNames L1
+pub fn col_desc_field_names(full: bool) -> Vec<&'static str> {
+    if full {
+        vec![
+            "Field",
+            "Type",
+            "Collation",
+            "Null",
+            "Key",
+            "Default",
+            "Extra",
+            "Privileges",
+            "Comment",
+        ]
+    } else {
+        vec!["Field", "Type", "Null", "Key", "Default", "Extra"]
+    }
 }
 
 #[cfg(test)]

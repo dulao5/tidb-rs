@@ -1410,6 +1410,10 @@ act("KillStmt", "KillOrKillTiDB BuiltinFunction",
     "Stmt::Kill(Box::new(KillStmt { tidb_extension: $1, expr: Some($2), ..Default::default() }))")
 
 # --- ExplainStmt ---------------------------------------------------------------------------------
+act("ExplainStmt", "ExplainSym TableName",
+    "Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), ..Default::default() })), format: String::new(), analyze: false }))")
+act("ExplainStmt", "ExplainSym TableName ColumnName",
+    "Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), column: Some($3), ..Default::default() })), format: String::new(), analyze: false }))")
 act("ExplainStmt", "ExplainSym ExplainableStmt",
     'Stmt::Explain(Box::new(ExplainStmt { stmt: $2, format: "row".to_owned(), analyze: false }))')
 act("ExplainStmt", "ExplainSym format eq stringLit ExplainableStmt",

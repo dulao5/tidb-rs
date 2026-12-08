@@ -1,6 +1,6 @@
 # D12.12 SHOW 语句（新栈）：spec
 
-状态：维护者已确认切片方案（2026-12-08，`SHOW1A` 已合并，`SHOW1B` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
+状态：维护者已确认切片方案（2026-12-08，`SHOW1A`、`SHOW1B` 已合并，`SHOW2` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
 依据：[CONSTITUTION.md](../../CONSTITUTION.md)（第一条 Go v8.5.8 是规格、第四条 3 边界桩、第五条 不支持就报错、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 3 边界桩、8 defer 顺序、9 共享计划不可变、11 生产调用方、13 原型冻结、15 WIP 上限）、[N1 spec](../exceptions/N1-plan-expr-repr/spec.md)（计划树表示）、[N2 spec](../exceptions/N2-session-split/spec.md)（执行器不持有会话）、[N13 spec](../exceptions/N13-shared-metadata/spec.md)（共享元数据只读）、[VS1 计划](../VS1-vertical-slice/plan.md) §4.3–§4.6（路由器与上一条语句状态）。任务表：[tasks.md](tasks.md)。
 
 ---
@@ -12,7 +12,7 @@
 3. 按语句数从高到低、兼顾评审粒度与 WIP 块上限（当前 `6 / 15`），分为六个子切片推进（`SHOW1A`、`SHOW1B`、`SHOW2`、`SHOW3`、`SHOW4`、`SHOW5`）：
    - **`SHOW1A`（本切片，37 条）**：打通 `SHOW` 全链路骨架（`preprocessor.resolveShowStmt`、`LogicalShow` / `PhysicalShow`、`PlanBuilder.buildShow`、`buildShowSchema`、`ShowBaseExtractor`、`ExecutorBuilder.buildShow`、`ShowExec` 骨架与动态 `VARCHAR` 列宽更新、路由器放行），并率先实现无跨块前置依赖的三类 `SHOW CREATE`：`SHOW CREATE VIEW`（18 条）、`SHOW CREATE SEQUENCE`（18 条）、`SHOW CREATE DATABASE`（1 条）。`SHOW WARNINGS` / `SHOW ERRORS` / `SHOW VARIABLES` 保持走原型路径，确保 `--new-stack=strict` 零退化；其余尚未移植的 `ShowStmtType` 在 `ExecutorBuilder.buildShow`（`open` 之前）返回显式 `blocked("D12.12", ...)`，在 `fallback` 模式下无副作用退回原型。
    - **`SHOW1B`（381 条）**：`SHOW CREATE TABLE`（375 条，含 `AppendPartitionInfo` 159 条分区表与 `D06.2` 只读 `NextGlobalAutoID`）+ `SHOW TABLE ... NEXT_ROW_ID`（6 条，`ShowNextRowID` / `ShowNextRowIDExec`），并在 `tools/ab` 补齐 `A` 侧会话独有的 `CREATE INDEX ... TYPE HYPO` 跳过判定。
-   - **`SHOW2`（116 条 + 22 条 `DESC <tbl>`）**：目录与元数据类 `SHOW`（`SHOW INDEX` 44、`SHOW COLUMNS` 37、`SHOW [FULL] TABLES` 17、`SHOW DATABASES` 8、`SHOW COLLATION` 4、`SHOW CHARACTER SET` 2、`SHOW OPEN TABLES` 2、`SHOW MASTER STATUS` 1、`SHOW PRIVILEGES` 1、`SHOW BUILTINS` 1），补齐 `D06.4` `NewColDesc`、`D06.6` `PERFORMANCE_SCHEMA` / `METRICS_SCHEMA` 虚拟库注册、`D08.2` `GetBuiltinList` 以及 `D02.2` `ExplainStmt#5/#6`（`DESC <tbl>`）。视图上的 `SHOW COLUMNS`（4 条）与含子查询 `WHERE`（5 条）诚实保持 `blocked-by:D09.4`。
+   - **`SHOW2`（116 条 + 22 条 `DESC <tbl>`）**：目录与元数据类 `SHOW`（`SHOW INDEX` 44、`SHOW COLUMNS` 37、`SHOW [FULL] TABLES` 17、`SHOW DATABASES` 8、`SHOW COLLATION` 4、`SHOW CHARACTER SET` 2、`SHOW OPEN TABLES` 2、`SHOW MASTER STATUS` 1 + `SHOW BINARY LOG STATUS`、`SHOW PRIVILEGES` 1、`SHOW BUILTINS` 1），补齐 `D06.4` `NewColDesc` / `ColDescFieldNames`、`D06.6` `PERFORMANCE_SCHEMA`（33 张预定义虚拟表及索引）与 `METRICS_SCHEMA`（637 张指标虚拟表）注册、`D04.1` `GetDynamicPrivileges`、`D00.3` `IsSystemView`、`D08.2` `GetBuiltinList` 以及 `D02.2` `ExplainStmt#5/#6`（`DESC` / `DESCRIBE` / `EXPLAIN <tbl> [col]`）。视图上的 `SHOW COLUMNS` / `DESC`（4 条）在 `ExecutorBuilder::build_show`（`open` 前）诚实保持 `blocked-by:D09.1`（`BuildDataSourceFromView`）。
    - **`SHOW3`（34 条）**：`SHOW [GLOBAL|SESSION] BINDINGS`（`D12.12` + `D13.2` 完整 11 列 `mysql.bind_info` 实时读取 25 条；`tools/ab` `SESSION_BINDING` 跳过 `A` 侧会话绑定生效期间的 `SHOW [SESSION] BINDINGS` 9 条）。
    - **`SHOW4`（19 条）**：`SHOW STATS_{HISTOGRAMS, TOPN, LOCKED, BUCKETS}`（`D12.12` + `D11.2` `GetLockedTables` 与按需完整统计信息加载）。
    - **`SHOW5`（8 条 + 25 条 `SHOW GRANTS FOR`）**：`SHOW GRANTS`（`D12.12` + `D04.1` `ShowGrants` / `FindEdge` + `D02.2` `ShowStmt#13`）。
@@ -132,6 +132,28 @@
 
 ---
 
+## 1.7 `SHOW2` 逐层核对（`D00.3`、`D02.2`、`D04.1`、`D06.4`、`D06.6`、`D12.12`）
+
+1. **`D02.2` `DESC` / `DESCRIBE` / `EXPLAIN <tbl> [col]` 语法、`Restore` 与路由**：
+   - `ExplainStmt#5`（`ExplainSym TableName`）与 `ExplainStmt#6`（`ExplainSym TableName ColumnName`）（`crates/parser/grammar/tidb_typed.y:1285-1286`、`tools/parser-port/handport.py`）消除未移植占位符，构造内嵌 `Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), column: None / Some($3), .. }))` 的 `ExplainStmt`。
+   - `ExplainStmt::restore`（`crates/parser/src/restore.rs:910-922`）对齐 `pkg/parser/ast/misc.go:216-229`，当 `show_stmt.column` 存在时还原 `DESC <tbl> <col>`。
+   - `Router::candidate`（`crates/poc/session/src/router/mod.rs:1026-1030`）将内嵌 `Stmt::Show` 的 `Stmt::Explain` 纳入 `precheck::show_precheck`。
+2. **`D06.4` `ColDesc`、`D04.1` `GetDynamicPrivileges` 与 `D00.3` `IsSystemView`**：
+   - `ColDesc` / `new_col_desc` / `col_desc_field_names`（`crates/infoschema/src/table/column.rs:859-988`，对齐 `pkg/table/column.go:196-306`）：`default_value` 使用 `Option<Vec<u8>>` 保留原始字节（确保非 UTF-8 `DefaultValueBit` 的 `BIT` 默认值与二进制字符串默认值无损写回 `Chunk`）；覆盖 `CURRENT_TIMESTAMP(<fsp>)`、按会话时区转换的 `TIMESTAMP` 字面量默认值、`PRI`/`UNI`/`MUL` 键标记、`DEFAULT_GENERATED`、`on update CURRENT_TIMESTAMP(<fsp>)`、`VIRTUAL`/`STORED GENERATED` 与 `PlanBuilder` 的 `col_desc_field_names(s.full)`。
+   - `get_dynamic_privileges`（`crates/privilege/src/privileges.rs:974-1000`，对齐 `pkg/privilege/privileges/privileges.go:55, 1094`）：返回 Go v8.5.8 内置的 16 项动态权限。
+   - `is_system_view`（`crates/infoschema/src/util/misc.rs:100-106`，对齐 `pkg/util/misc.go:258`）：仅 `information_schema` 返回 `true`（`SYSTEM VIEW`），`performance_schema` 与 `metrics_schema` 返回 `false`（`BASE TABLE`）。
+3. **`D06.6` `PERFORMANCE_SCHEMA` 与 `METRICS_SCHEMA` 虚拟库注册**：
+   - `crates/infoschema/src/perfschema/`（对齐 `pkg/infoschema/perfschema/{const.go, init.go, tables.go}`）：注册 33 张预定义虚拟表及其 `IndexInfo`（通过 `tables::index::new_index` 初始化 `IndexImpl`，列标志位严格保留 Go `ddl.BuildTableInfoFromAST` 产物，例如复合唯一键首列的 `MultipleKeyFlag`）。
+   - `crates/infoschema/src/metric_table_def.rs` 与 `metrics_schema.rs`（对齐 `pkg/infoschema/{metric_table_def.go, metrics_schema.go}`）：按字典序注册全部 637 张指标虚拟表定义，移植 `init`、`is_metric_table`、`get_metric_table_def`、`gen_column_infos`、`gen_prom_ql`、`gen_label_condition`、`gen_label_condition_values`、`table_from_meta_for_metrics_table`，并在 `Builder::init_virtual_tables` 中接入两个虚拟库驱动。
+4. **`D12.12` 10 类目录与元数据 `SHOW` 执行器方法**（`crates/executor/src/show.rs`、`builder.rs`）：
+   - `SHOW DATABASES` / `SHOW SCHEMAS`：`AllSchemaNames` 排序后调用 `move_info_schema_to_front` 将 `INFORMATION_SCHEMA` 旋至首位，并按 `PrivilegeManager::db_is_visible`、`ShowBaseExtractor` 精确/通配过滤输出。
+   - `SHOW [FULL] TABLES`：校验 `DBIsVisible`（`1044`）与 `SchemaExists`（`1049`），支持 `fetch_show_info_by_name`、`SchemaTableInfos`（`FULL`）与 `SchemaSimpleTableInfos`，按表级 `AllPrivMask` 过滤可见表并按表名排序输出 `BASE TABLE` / `VIEW` / `SEQUENCE` / `SYSTEM VIEW`。
+   - `SHOW [EXTENDED] [FULL] COLUMNS` / `FIELDS` / `DESC`：区分 `Cols`（`EXTENDED` 含隐藏列）与 `VisibleCols`，支持表级与列级（`SelectPriv | InsertPriv | UpdatePriv | ReferencesPriv`）权限可见性过滤及无权限时的 `tableAccessDenied("SELECT")`（`1142`）；在 `ExecutorBuilder::build_show`（`open` 前）对视图（复用 `build_data_source_from_view_blocked()`，`blocked-by:D09.1`）与 `TIMESTAMP` 表达式默认值（`blocked-by:D09.2`）提前拦截，确保 `--new-stack=fallback` 零副作用回退。
+   - `SHOW INDEX` / `INDEXES` / `KEYS`：视图直接返回空结果；校验表/列级 `AllPrivMask`（`1142`）；完整覆盖 `PKIsHandle` 整数主键、`IsCommonHandle` 聚簇复合主键与非聚簇 `PRIMARY` 的 `Clustered`（`YES`/`NO`）、`StatsHandle::get_physical_table_stats` 列 `NDV` 基数、前缀长度 `Sub_part`、`Visible`（`YES`/`NO`）、隐藏列函数索引 `Expression`（去掉外层括号，`Column_name` 置 `NULL`）与 `Global`（`YES`/`NO`）。
+   - `SHOW COLLATION`、`SHOW CHARACTER SET` / `CHARSET`、`SHOW OPEN TABLES`（TiDB 无表缓存恒返回空集）、`SHOW MASTER STATUS` / `SHOW BINARY LOG STATUS`（`ExecutorBuilder::build_show` 先调用 `sctx.activate_txn()` 激活惰性事务以获取非零 `TxnCtx.StartTS`）、`SHOW PRIVILEGES`（29 项静态权限 + 16 项动态权限）与 `SHOW BUILTINS`（`tidb_expression::get_builtin_list()`）。
+
+---
+
 ## 2. 已知差异
 
 | 位置 | Go v8.5.8 行为 | tidb-rs 行为 | 原因与影响 |
@@ -145,6 +167,11 @@
 | `pkg/executor/show.go:1166`、`pkg/table/column.go:580` | `SHOW CREATE TABLE` 对 `TIMESTAMP DEFAULT (<expr>)` 调 `getColDefaultExprValue`（`expression.EvalSimpleAst`）转换时区 | `ExecutorBuilder::build_show` 在 `open` 前（经 `get_col_default_value`）返回 `blocked("D09.2", ...)`（错误 `1235`） | `EvalSimpleAst` 随 `D09.2` 移植；`open` 前拦截保证 `fallback` 模式无副作用恢复 `StmtCheckpoint` 并回退 |
 | `pkg/meta/autoid/autoid.go:467`、`autoid_service.go:260` | `allocator.Transfer` 与 `singlePointAlloc.Transfer` 在跨库重命名时向 TiKV 写入 `CopyTo` / `Rebase` | 只读节点仅在内存更新 `(db_id, tb_id)`（KV 元数据迁移已由 Go DDL owner 完成，`X`） | 只读节点禁止写 TiKV，内存 ID 同步后后续读取指向新库 hash |
 | `pkg/meta/autoid/autoid.go:481` | `allocator.NextGlobalAutoID` 上报 `metrics.AutoIDHistogram`（`TableAutoIDNextGlobal`） | `SHOW1B` 暂未接 `AutoIDHistogram` 指标 | 不影响 SQL 结果与线协议，待 `autoid` 指标接入时补齐 |
+| `pkg/executor/show.go:725-765` | `SHOW COLUMNS` / `DESC` 对视图调 `tryFillViewColumnType` -> `BuildDataSourceFromView` 推导列类型 | `ExecutorBuilder::build_show` 在 `open` 前（复用 `build_data_source_from_view_blocked`）返回 `blocked("D09.1", ...)`（错误 `1235`） | 视图逻辑展开属于 `D09.1`；`open` 前拦截保证 `--new-stack=fallback` 无副作用回退到原型，且不增加桩棘轮基线 |
+| `pkg/executor/show.go:889-914` | `fetchShowIndex` 将 `SessionVars.HypoIndexes` 追加到索引列表末尾 | 只读节点不执行 `CREATE INDEX ... TYPE HYPO`，会话无 `HypoIndexes`；混合集群测试由 `tools/ab` 在虚拟索引存活期间按 `hypo index` 跳过 | 写节点会话专属内存状态，只读节点不可达 |
+| `pkg/privilege/privileges/privileges.go:1070` | `RegisterDynamicPrivilege` 允许扩展插件在运行时追加动态权限 | `tidb-rs` 不加载 Go 扩展插件（`D08.2` spec §4），`get_dynamic_privileges` 返回 v8.5.8 全部 16 项内置动态权限 | 无扩展时与 Go 逐项一致 |
+| `pkg/infoschema/perfschema/tables.go:236-318` | `perfSchemaTable.IterRecords` / `getRows` / `dataForRemoteProfile` 为 `SELECT ... FROM performance_schema.*` 生成内存行 | `SHOW2` 移植 `PERFORMANCE_SCHEMA` / `METRICS_SCHEMA` 的全部库表与索引元数据注册，`SELECT` 行读取留在 `D06.6` 后续切片（`VirtualTable::records` 返回 `blocked-by:D06.6`） | 目录类 `SHOW` 与 `DESC` 全部只读元数据，与 Go 逐字节一致 |
+| `pkg/executor/show.go:567-628` | `SHOW [FULL] TABLES FROM information_schema` 枚举全部 `INFORMATION_SCHEMA` 系统视图 | 对精确指向已定义系统视图的 `LIKE '<exact>'`（如 `STATEMENTS\_SUMMARY`、`CLUSTER\_INFO`）正常返回 `SYSTEM VIEW`；全表/通配枚举在 `ExecutorBuilder::build_show`（`open` 前）返回 `blocked("D06.6", ...)`（错误 `1235`） | `memtables.rs` 目前仅登记已移植权限/读取的系统表（`specs/D06.3-infoschema/spec.md` §3 第 8 条）；`open` 前拦截避免返回不完整的部分表清单，并保证 `fallback` 无副作用回退 |
 
 ---
 
@@ -187,7 +214,9 @@
 - `D06.6`：`information_schema` / `performance_schema` / `metrics_schema` 虚拟表定义
 - `D08.2`：表达式函数框架与内置函数清单
 - `D09.0`：规划器骨架、`Preprocess` 与物理算子 `Init`
-- `D09.4`：聚合、窗口与视图/子查询构建
+- `D09.1`：`SELECT` 逻辑计划构建与视图展开（`BuildDataSourceFromView`）
+- `D09.2`：表达式重写与常量 AST 求值（`EvalSimpleAst`）
+- `D09.4`：聚合、窗口与子查询构建
 - `D09.6`：子查询去关联化
 - `D09.16`：`SHOW` / `EXPLAIN` / `SIMPLE` 等语句的计划构建
 - `D09.17`：`ANALYZE` / `DDL` / `REGIONS` 等委托给 Go TiDB 的计划构建（`X`）

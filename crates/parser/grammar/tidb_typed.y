@@ -1282,8 +1282,8 @@ ExplainStmt -> Stmt:
   | ExplainSym explore replayer stringLit { ph("ExplainStmt#2", $span, vec![Box::new($1) as Item]) }
   | ExplainSym explore analyze SelectStmt { ph("ExplainStmt#3", $span, vec![Box::new($1) as Item, Box::new($4) as Item]) }
   | ExplainSym explore analyze stringLit { ph("ExplainStmt#4", $span, vec![Box::new($1) as Item]) }
-  | ExplainSym TableName { ph("ExplainStmt#5", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
-  | ExplainSym TableName ColumnName { ph("ExplainStmt#6", $span, vec![Box::new($1) as Item, Box::new($2) as Item, Box::new($3) as Item]) }
+  | ExplainSym TableName { Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), ..Default::default() })), format: String::new(), analyze: false })) }
+  | ExplainSym TableName ColumnName { Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), column: Some($3), ..Default::default() })), format: String::new(), analyze: false })) }
   | ExplainSym ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $2, format: "row".to_owned(), analyze: false })) }
   | ExplainSym stringLit { ph("ExplainStmt#8", $span, vec![Box::new($1) as Item]) }
   | ExplainSym forKwd connection NUM { ph("ExplainStmt#9", $span, vec![Box::new($1) as Item, Box::new($4) as Item]) }

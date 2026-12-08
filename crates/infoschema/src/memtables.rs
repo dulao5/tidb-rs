@@ -876,13 +876,13 @@ pub(crate) fn create_info_schema_table(
 /// of Go's methods is here (the record mutations are the write path, D06.4 spec §1.2).
 #[allow(non_camel_case_types)]
 pub struct infoschemaTable {
-    meta: Arc<TableInfo>,
-    cols: Vec<ColumnRef>,
-    tp: Type,
+    pub(crate) meta: Arc<TableInfo>,
+    pub(crate) cols: Vec<ColumnRef>,
+    pub(crate) tp: Type,
     /// The heap size the schema cache charges (exception A3).
-    mem_size: u64,
+    pub(crate) mem_size: u64,
     /// Go's `RecordPrefix` / `IndexPrefix` return `nil`.
-    no_key: Key,
+    pub(crate) no_key: Key,
 }
 
 impl Table for infoschemaTable {

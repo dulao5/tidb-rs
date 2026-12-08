@@ -2051,6 +2051,13 @@ impl SessionContext for SessionCore {
         }
         Ok(None)
     }
+    // glue: interface method sessionctx.Context.Txn(true)
+    fn activate_txn(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+        if !self.sctx.store_wired {
+            return Box::pin(async { Ok(()) });
+        }
+        async move { self.txn(true).await.map(|_| ()) }.boxed()
+    }
     // glue: interface method processinfoSetter.SetProcessInfo (D05.3)
     fn set_process_info(&mut self, sql: &str, t: SystemTime, command: u8, max_execution_time: u64) {
         SessionCore::set_process_info(self, sql, t, command, max_execution_time);

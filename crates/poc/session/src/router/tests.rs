@@ -2903,7 +2903,8 @@ fn ported_domain_only_with_the_new_stack_on() {
 #[test]
 fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT route to the new stack.
+        // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT, plus table DESC / EXPLAIN
+        // (`ExplainStmt` wrapping `ShowStmt`), route to the new stack.
         for sql in [
             format!("EXPLAIN {POINT}"),
             format!("EXPLAIN ANALYZE {POINT}"),
@@ -2913,6 +2914,9 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             format!("EXPLAIN FORMAT = 'verbose' {POINT}"),
             format!("EXPLAIN FORMAT = 'dot' {POINT}"),
             format!("DESC {POINT}"),
+            "DESC sbtest1".to_owned(),
+            "DESC sbtest1 id".to_owned(),
+            "EXPLAIN sbtest1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
@@ -2927,15 +2931,12 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             );
         }
 
-        // EXPLAIN ANALYZE of DML, EXPLAIN FOR CONNECTION, and table DESC stay off the new
-        // stack.
+        // EXPLAIN ANALYZE of DML and EXPLAIN FOR CONNECTION stay off the new stack.
         for sql in [
             "EXPLAIN ANALYZE UPDATE sbtest1 SET k = k + 1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE DELETE FROM sbtest1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE INSERT INTO sbtest1 (id) VALUES (1)".to_owned(),
             "EXPLAIN FOR CONNECTION 1".to_owned(),
-            "DESC sbtest1".to_owned(),
-            "EXPLAIN sbtest1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
@@ -5392,7 +5393,7 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
 ///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
 /// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
 ///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
-/// - Unported `SHOW INDEX FROM t1` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
+/// - Unported `SHOW TRIGGERS` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
 ///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
 ///   and never touches the new stack in `Off` mode.
 #[test]
@@ -5555,7 +5556,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
     };
 
     // 1. Strict mode: SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE} run on new stack with widened wire
-    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW INDEX returns blocked-by:D12.12.
+    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW TRIGGERS returns blocked-by:D12.12.
     {
         let mut p = poc();
         p.values.current_db = Some("test".into());
@@ -5586,6 +5587,45 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             );
         }
 
+        // SHOW2 catalog & metadata variants + DESC/DESCRIBE/EXPLAIN <tbl> [col] + virtual schemas.
+        for (sql, min_rows) in [
+            ("SHOW DATABASES", 4usize),
+            ("SHOW OPEN TABLES", 0),
+            ("SHOW TABLES", 5),
+            ("SHOW FULL TABLES LIKE 'v%'", 1),
+            ("SHOW TABLES FROM metrics_schema LIKE 'tidb_qps'", 1),
+            (
+                "SHOW FULL TABLES FROM information_schema LIKE 'STATEMENTS\\_SUMMARY'",
+                1,
+            ),
+            ("SHOW COLUMNS FROM t1", 1),
+            ("SHOW EXTENDED FULL COLUMNS FROM t_cache1", 2),
+            ("DESC t1", 1),
+            ("DESCRIBE t_cache1 b", 1),
+            ("DESC t_ts_expr c", 1),
+            ("SHOW INDEX FROM t_cache1", 1),
+            (
+                "SHOW INDEX FROM performance_schema.events_statements_summary_by_digest",
+                2,
+            ),
+            ("SHOW CHARACTER SET", 5),
+            ("SHOW MASTER STATUS", 1),
+            ("SHOW BINARY LOG STATUS", 1),
+            ("SHOW COLLATION LIKE 'utf8mb4%'", 2),
+            ("SHOW PRIVILEGES", 50),
+            ("SHOW BUILTINS", 50),
+        ] {
+            p.log.clear();
+            let Ok(Response::Encoded(rs)) = block_on(r.query(&mut p, sql)) else {
+                panic!("expected new-stack encoded response for `{sql}`");
+            };
+            assert!(
+                rs.rows.len() >= min_rows,
+                "`{sql}` expected >= {min_rows} rows, got {}",
+                rs.rows.len()
+            );
+        }
+
         p.log.clear();
         let Ok(Response::ResultSet(w_rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
             panic!("SHOW WARNINGS must stay on the router/PoC warnings path in Strict mode");
@@ -5599,15 +5639,25 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "SHOW VARIABLES must route to PoC rather than hitting blocked-by:D12.12 in Strict mode: {err_vars:?}"
         );
 
-        // Unported SHOW variant + build-time blocked SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID
-        // dependencies (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP default expr D09.2)
-        // must all stop BEFORE Executor::open (`executed_stmts` unchanged) in Strict mode.
+        // Unported SHOW variant + build-time blocked SHOW CREATE TABLE / SHOW TABLE NEXT_ROW_ID /
+        // SHOW COLUMNS / DESC dependencies (AUTO_ID_CACHE=1 SinglePointAlloc D06.2, TIMESTAMP
+        // default expr D09.2, view column expansion D09.4) must all stop BEFORE Executor::open
+        // (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
-            ("SHOW INDEX FROM t1", "blocked-by:D12.12"),
+            ("SHOW TRIGGERS", "blocked-by:D12.12"),
             ("SHOW CREATE TABLE t_cache1", "blocked-by:D06.2"),
             ("SHOW TABLE t_cache1 NEXT_ROW_ID", "blocked-by:D06.2"),
             ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
+            ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
+            ("DESC t_ts_expr", "blocked-by:D09.2"),
+            ("SHOW COLUMNS FROM v1", "blocked-by:D12.12"),
+            ("DESC v1", "blocked-by:D12.12"),
+            ("SHOW TABLES FROM information_schema", "blocked-by:D06.6"),
+            (
+                "SHOW FULL TABLES FROM information_schema LIKE 'STATEMENTS_SUMMARY'",
+                "blocked-by:D06.6",
+            ),
         ] {
             let err = block_on(r.query(&mut p, sql)).unwrap_err();
             assert_eq!(err.code, 1235, "`{sql}`: {err:?}");
@@ -5624,19 +5674,27 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         }
     }
 
-    // 2. Fallback mode: unported SHOW INDEX FROM t1 AND build-time blocked SHOW CREATE TABLE /
-    //    SHOW TABLE NEXT_ROW_ID cases (`t_cache1` D06.2, `t_ts_expr` D09.2) all stop before
-    //    Executor::open (`executed_stmts` unchanged), restore StmtCheckpoint on the new stack
-    //    (rolling back plan_id / plan_column_id / session state), and delegate cleanly to PoC
-    //    (returning PoC's unsupported response with zero `blocked-by:` tag and `Engine::Poc`).
+    // 2. Fallback mode: unported SHOW TRIGGERS AND build-time blocked SHOW CREATE TABLE /
+    //    SHOW TABLE NEXT_ROW_ID / SHOW COLUMNS / DESC cases (`t_cache1` D06.2, `t_ts_expr` D09.2,
+    //    `v1` D09.4) all stop before Executor::open (`executed_stmts` unchanged), restore
+    //    StmtCheckpoint on the new stack (rolling back plan_id / plan_column_id / session state),
+    //    and delegate cleanly to PoC (returning PoC's unsupported response with zero `blocked-by:`
+    //    tag and `Engine::Poc`).
     {
         use std::sync::atomic::Ordering::SeqCst;
         const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
-        for sql in [
-            "SHOW INDEX FROM t1",
-            "SHOW CREATE TABLE t_cache1",
-            "SHOW TABLE t_cache1 NEXT_ROW_ID",
-            "SHOW CREATE TABLE t_ts_expr",
+        const POC_EXPLAIN: &str =
+            "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
+        for (sql, expected_poc_msg) in [
+            ("SHOW TRIGGERS", POC_SHOW),
+            ("SHOW CREATE TABLE t_cache1", POC_SHOW),
+            ("SHOW TABLE t_cache1 NEXT_ROW_ID", POC_SHOW),
+            ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
+            ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
+            ("DESC t_ts_expr", POC_EXPLAIN),
+            ("SHOW COLUMNS FROM v1", POC_SHOW),
+            ("DESC v1", POC_EXPLAIN),
+            ("SHOW TABLES FROM information_schema", POC_SHOW),
         ] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
@@ -5647,7 +5705,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             let err_poc = res.clone().unwrap_err();
             assert_eq!(
                 (err_poc.code, err_poc.message.as_str()),
-                (1235, POC_SHOW),
+                (1235, expected_poc_msg),
                 "Fallback mode must delegate `{sql}` to PoC without surfacing blocked-by: {err_poc:?}"
             );
             assert_eq!(r.last_stmt().engine, Engine::Poc, "`{sql}`");
@@ -5672,7 +5730,10 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             let plan_id_before = r.new.session().vars().state.plan_id.0.load(SeqCst);
             let col_id_before = r.new.session().vars().state.plan_column_id.0.load(SeqCst);
             let err_poc2 = block_on(r.query(&mut p, sql)).unwrap_err();
-            assert_eq!((err_poc2.code, err_poc2.message.as_str()), (1235, POC_SHOW));
+            assert_eq!(
+                (err_poc2.code, err_poc2.message.as_str()),
+                (1235, expected_poc_msg)
+            );
             assert_eq!(r.new.session().executed_stmts(), exec_before, "`{sql}`");
             assert_eq!(
                 r.new.session().vars().state.plan_id.0.load(SeqCst),

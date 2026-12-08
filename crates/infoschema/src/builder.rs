@@ -1048,6 +1048,8 @@ impl Builder {
     async fn init_virtual_tables(&mut self, schema_version: i64) -> Result<(), Error> {
         // glue: Go's package init registered the drivers before any builder runs.
         crate::infoschema::init();
+        crate::metrics_schema::init();
+        crate::perfschema::init();
         // Initialize virtual tables.
         let drivers: Vec<Arc<VirtualTableDriver>> = DRIVERS.read().clone();
         for driver in drivers {
@@ -1287,6 +1289,8 @@ pub fn register_virtual_table(db_info: DBInfo, table_from_meta: TableFromMetaFun
 #[doc(hidden)]
 pub fn clear_virtual_tables_for_tests() {
     crate::infoschema::init();
+    crate::metrics_schema::init();
+    crate::perfschema::init();
     DRIVERS.write().clear();
 }
 

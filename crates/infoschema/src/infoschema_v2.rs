@@ -1721,6 +1721,21 @@ impl InfoSchemaV2 {
             return Ok(None); // something wrong?
         }
 
+        if self.r.is_none() {
+            // In-memory mock InfoSchemaV2 without an `autoid.Requirement` (test substitute for
+            // Go's v1 `MockInfoSchemaWithSchemaVer`).
+            let Some(simple) = self.schema_simple_table_infos(schema) else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(simple.len());
+            for item in simple {
+                if let Some(tbl) = self.table_by_id(_ctx, item.id).await {
+                    out.push(Arc::clone(tbl.meta()));
+                }
+            }
+            return Ok(Some(out));
+        }
+
         self.keep_alive();
         loop {
             let Some(db_info) = self.schema_by_name(schema) else {
