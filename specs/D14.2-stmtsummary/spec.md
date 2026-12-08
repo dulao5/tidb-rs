@@ -351,7 +351,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | 57 | `use <db>;` | 526-529 | 边界 D12.12：`USE` 不在新栈上执行，`current_db_changed` 没有地方置位 |
 | 58 | SQL 文本 | 531-534；`FormatSQL(GetTextToLog(true))` | 有（`format_sql`、`get_text_to_log`、`parser.NormalizeKeepHint`，`tidb_redact_log=ON` 下保留优化器 hint 并脱敏字面量） |
 
-合计 58 项：有 36，无关 5，本块要做 5（`Time`、`Write_sql_response_total`、`Plan`、`Binary_plan`、`Prev_stmt`），边界 12（D05.3 一项、D15.1 两项、D07.2 三项、N10 三项、Top SQL 两项、D12.12 一项）；另有 `tidb_redact_log=ON` 时的 SQL 文本（D02.2）。
+合计 58 项：有 36，无关 5，本块要做 5（`Time`、`Write_sql_response_total`、`Plan`、`Binary_plan`、`Prev_stmt`），边界 12（D05.3 一项、D15.1 两项、D07.2 三项、N10 三项、Top SQL 两项、D12.12 一项）。
 
 已有的周边代码：`CollectWarningsForSlowLog`、规则的匹配辅助函数（`crates/sessionctx/src/variable/slow_log.rs`）、规则的解析与 `tidb_slow_log_rules` 的读写（`slow_log_rules.rs`、`session_hooks_state.rs:715-760`）、上面各变量的钩子（`session_hooks_ext.rs:180-215` 等）、限流的参数（`hook_state.rs` 的 `GlobalSlowLogRateLimit` / `Burst`，没有限流器本身）、`FormatSQL`（`adapter.rs:1494`）。调用处：`recordSet.OnFetchReturned` 是空桩（`adapter.rs:204-209`），`finish_execute_stmt` 中只有注释（`adapter.rs:978-979`）。
 

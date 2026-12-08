@@ -1257,9 +1257,9 @@ fn slow_log_with_redact_on_writes_normalize_keep_hint_query() {
         tidb_base::errors::RedactLogEnable,
     )));
 
-    // Use a valid SQL query that executes on the new stack without hitting a hint-parsing
-    // boundary (here a bare literal SELECT with a non-optimizer-position `/*+ ... */` hint, which
-    // Go's `NormalizeKeepHint` preserves because `sqlDigester` sets `keepHint = true`).
+    // Put the `/*+ keep_me_hint */` comment after the SELECT list so the parser treats it as a
+    // plain comment (avoiding the optimizer-hint AST boundary) while `NormalizeKeepHint` keeps
+    // every `/*+ ... */` comment under the lexer's `keepHint` mode.
     let sql = "SELECT /* normal comment */ 'secret_val', 987654321 /*+ keep_me_hint */";
     let text = with_slow_log_threshold_zero(|| {
         assert_eq!(run(&mut s, sql), 1);

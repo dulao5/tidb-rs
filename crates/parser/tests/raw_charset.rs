@@ -429,12 +429,15 @@ fn grammar_raw_bytes_edge_cases_from_clause_comments_concat_and_digester() {
     assert!(parse_bytes(b"SELECT @'\xff\xfe'", &u).is_ok());
     assert!(parse_bytes(b"SELECT @`\x81\x60`", &g).is_ok());
 
-    // Digester normalize_bytes / normalize_keep_hint_bytes on non-UTF-8 SQL
+    // Digester normalize_bytes / normalize_keep_hint_bytes on non-UTF-8 SQL and unclosed comments
+    // (Go startWithSlash returns (0, start, "") on unterminated comments, leaving a trailing space).
     assert_eq!(normalize_bytes(b"SELECT '\xff\xfe'", "ON"), "select ?");
+    assert_eq!(normalize_bytes(b"SELECT /* unclosed", "ON"), "select ");
     assert_eq!(
         normalize_keep_hint_bytes(b"SELECT /*+ USE_INDEX(t, k) */ '\xff\xfe'"),
         "select /*+ use_index(t, k) */ ?"
     );
+    assert_eq!(normalize_keep_hint_bytes(b"SELECT /*+ unclosed"), "select ");
 
     // Charset name normalization ("UTF8MB3" -> "utf8", "GBK" -> "gbk")
     let upper_gbk = opts("GBK", "UTF8MB3", "", strict());
