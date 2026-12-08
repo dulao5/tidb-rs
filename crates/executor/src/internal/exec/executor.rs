@@ -127,15 +127,6 @@ pub trait Executor: Send {
         let mut schema = self.schema();
         if let [child] = self.all_children() {
             let child_schema = child.runtime_schema();
-            if child_schema.columns.len() == schema.columns.len()
-                && schema
-                    .columns
-                    .iter()
-                    .zip(&child_schema.columns)
-                    .all(|(a, b)| a.unique_id == b.unique_id)
-            {
-                return child_schema;
-            }
             for col in &mut schema.columns {
                 if tidb_types::etc::is_type_varchar(col.ret_type.get_type())
                     && let Some(c_col) = child_schema

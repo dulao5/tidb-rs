@@ -37,7 +37,7 @@
      - 否则（`node.DBName != ""`）若 `node.Table != nil && node.Table.Schema.L == ""`，则设 `node.Table.Schema = NewCIStr(node.DBName)`。
      - `node.User != nil && node.User.CurrentUser` 分支：当前 Rust AST 尚未承载 `ShowStmt.User`（`SHOW CREATE USER` / `SHOW GRANTS FOR` 停在 `ShowStmt#7/#13`，在 `SHOW5` 补齐 `User` 字段时一并接入）。
 2. **`ShowStmt.Accept` 子节点遍历顺序**（`pkg/parser/ast/dml.go:3528-3571`）：
-   - 依次访问 `Table`、`Column`、`Pattern`、`Where`、`Limit`。
+   - 依次访问 `Table`、`Column`、`Pattern`、`Where`、`Limit`（同时在 `plan_cacheable_checker::Walker::stmt` 与 `statement_table_names` 中按相同顺序收集 `show.table` 与 `WHERE` 子查询中的表名，供会话在同步规划前预热 `InfoSchema` SIEVE 表缓存）。
    - 访问 `Table` 时触发 `Leave` 中的 `handleTableName`（`preprocess.go:536-553, 1615`）：对不存在的表结合 `PrivilegeManager` 按 `TypeShow`（`AllPrivMask`）做缺失表防探测权限检查（`1142` vs `1146`，裁定 `R31`），成功后将 `TableNameW` 写入 `ResolveContext`。
    - 注：Go `tableByName` 第 537 行对 `ShowCreateView` / `ShowCreateSequence` 调用 `temptable.DetachLocalTemporaryTableInfoSchema(is)` 忽略会话本地临时表；`tidb-rs` 为只读节点，不支持 `CREATE TEMPORARY TABLE`（会话没有 `LocalTemporaryTables` 叠加层），`is` 天然不含本地临时表，语义与 Go 一致。
 
@@ -108,7 +108,7 @@
 
 1. 在 `Router::candidate` / `precheck` 中新增 `Stmt::Show(show)` 分支：
    - `show.unported.is_some()` 返回 `Err(Reason::Ast("unported syntax"))`；
-   - `ShowStmtType::Variables` 以及非 `COUNT(*)` 的 `ShowStmtType::Warnings | ShowStmtType::Errors` 返回 `Err(Reason::Kind)`，继续走原型（满足 VS1 §4.5 上一条语句警告归属规则，且不破坏原型已支持的 72 条 `SHOW` 语句）；
+   - `ShowStmtType::Variables` 以及非 `COUNT(*)` 的 `ShowStmtType::Warnings | ShowStmtType::Errors` 返回 `Err(Reason::Kind)`，继续走原型（满足 VS1 §4.5 上一条语句警告归属规则，且不破坏原型已支持的 72 条 `SHOW` 语句）；`SHOW COUNT(*) WARNINGS` / `SHOW COUNT(*) ERRORS`（`count_warnings_or_errors = true`，原型本就返回 `1235`）进入新栈并在 `ExecutorBuilder::build_show` 返回 `blocked("D12.12", ...)`；
    - 对 `show.table`、`show.pattern`、`show.where_`、`show.limit` 复用 `precheck` 的表达式与表名预检查（过滤子查询、未移植函数、非预处理 `?`、用户变量 `@var`）。
 2. `stmtctx.GetStmtLabel` 胶水（`crates/session/src/glue.rs:127` 与 `crates/planner/src/core/plan_cache_utils.rs:741`）：补齐 `Stmt::Show(_) => Ok("Show".to_owned())`（与 Go `pkg/parser/ast/ast.go:228` 一致）。
 

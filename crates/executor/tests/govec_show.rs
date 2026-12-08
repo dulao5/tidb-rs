@@ -747,3 +747,144 @@ fn govec_show() {
         "govec_show: expected >= 100 records, got {total}"
     );
 }
+
+#[test]
+fn default_runtime_schema_only_widens_varchar_flen_without_replacing_metadata() {
+    use async_trait::async_trait;
+    use tidb_chunk::Chunk;
+    use tidb_executor::ExecCtx;
+    use tidb_executor::internal::exec::executor::{BaseExecutorV2, Executor, new_base_executor_v2};
+    use tidb_expression::{Column, Schema, new_schema};
+
+    struct DummyExec {
+        base: BaseExecutorV2,
+        rt_schema: Option<Schema>,
+    }
+
+    #[async_trait]
+    impl Executor for DummyExec {
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+            &mut self.base
+        }
+        fn runtime_schema(&self) -> Schema {
+            if let Some(s) = &self.rt_schema {
+                return s.clone();
+            }
+            let mut schema = self.schema();
+            if let [child] = self.all_children() {
+                let child_schema = child.runtime_schema();
+                for col in &mut schema.columns {
+                    if tidb_types::etc::is_type_varchar(col.ret_type.get_type())
+                        && let Some(c_col) = child_schema
+                            .columns
+                            .iter()
+                            .find(|c| c.unique_id == col.unique_id)
+                        && c_col.ret_type.get_flen() > col.ret_type.get_flen()
+                    {
+                        let c = Arc::make_mut(col);
+                        Arc::make_mut(&mut c.ret_type).set_flen(c_col.ret_type.get_flen());
+                    }
+                }
+            }
+            schema
+        }
+        async fn next(&mut self, _: &ExecCtx, _: &mut Chunk) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct PassThroughExec {
+        base: BaseExecutorV2,
+    }
+
+    #[async_trait]
+    impl Executor for PassThroughExec {
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+            &mut self.base
+        }
+        async fn next(&mut self, _: &ExecCtx, _: &mut Chunk) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    // Child has VARCHAR(96) without NotNullFlag and INT(11) without NotNullFlag.
+    let mut child_vc = new_field_type(mysql::TypeVarchar);
+    child_vc.set_flen(96);
+    child_vc.set_charset("utf8mb4");
+    child_vc.set_collate("utf8mb4_bin");
+    let mut child_int = new_field_type(mysql::TypeLong);
+    child_int.set_flen(20);
+
+    let child_schema = new_schema(vec![
+        Arc::new(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(child_vc),
+            ..Default::default()
+        }),
+        Arc::new(Column {
+            unique_id: 2,
+            index: 1,
+            ret_type: Arc::new(child_int),
+            ..Default::default()
+        }),
+    ]);
+
+    // Parent keeps same unique_ids [1, 2], has NotNullFlag + utf8mb4_general_ci on col 1
+    // (flen=5) and NotNullFlag + flen=11 on INT col 2.
+    let mut parent_vc = new_field_type(mysql::TypeVarchar);
+    parent_vc.set_flen(5);
+    parent_vc.set_flag(mysql::NotNullFlag);
+    parent_vc.set_charset("utf8mb4");
+    parent_vc.set_collate("utf8mb4_general_ci");
+    let mut parent_int = new_field_type(mysql::TypeLong);
+    parent_int.set_flen(11);
+    parent_int.set_flag(mysql::NotNullFlag);
+
+    let parent_schema = new_schema(vec![
+        Arc::new(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(parent_vc),
+            ..Default::default()
+        }),
+        Arc::new(Column {
+            unique_id: 2,
+            index: 1,
+            ret_type: Arc::new(parent_int),
+            ..Default::default()
+        }),
+    ]);
+
+    let vars = SessionVars::new(Box::new(Acc));
+    let killer = Arc::new(SqlKiller::default());
+    let child = DummyExec {
+        base: new_base_executor_v2(&vars, &killer, Some(child_schema.clone()), 1, vec![]),
+        rt_schema: Some(child_schema),
+    };
+    let parent = PassThroughExec {
+        base: new_base_executor_v2(
+            &vars,
+            &killer,
+            Some(parent_schema),
+            2,
+            vec![Box::new(child)],
+        ),
+    };
+
+    // Call the default `Executor::runtime_schema` on `PassThroughExec`:
+    // - VARCHAR flen widens 5 -> 96, while parent's NotNullFlag and utf8mb4_general_ci stay intact!
+    // - Non-VARCHAR INT column keeps parent's flen=11 and NotNullFlag untouched!
+    let got = parent.runtime_schema();
+    assert_eq!(got.columns[0].ret_type.get_flen(), 96);
+    assert_eq!(got.columns[0].ret_type.get_flag(), mysql::NotNullFlag);
+    assert_eq!(got.columns[0].ret_type.get_collate(), "utf8mb4_general_ci");
+    assert_eq!(got.columns[1].ret_type.get_flen(), 11);
+    assert_eq!(got.columns[1].ret_type.get_flag(), mysql::NotNullFlag);
+}

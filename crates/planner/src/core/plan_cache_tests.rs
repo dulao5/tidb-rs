@@ -1094,3 +1094,51 @@ fn plan_cache_key_distinguishes_parse_sql_mode() {
         );
     }
 }
+
+#[test]
+fn statement_table_names_walks_show_stmt() {
+    use crate::core::plan_cache_utils::statement_table_names;
+
+    let names_of = |sql: &str| -> Vec<(String, String)> {
+        let parsed = parse(sql, &ParseOptions::default()).unwrap();
+        statement_table_names(&parsed.stmts[0])
+    };
+
+    assert_eq!(
+        names_of("SHOW CREATE VIEW s921.v1"),
+        vec![("s921".to_owned(), "v1".to_owned())]
+    );
+    assert_eq!(
+        names_of("SHOW CREATE VIEW v1"),
+        vec![(String::new(), "v1".to_owned())]
+    );
+    assert_eq!(
+        names_of("SHOW CREATE SEQUENCE s921.seq1"),
+        vec![("s921".to_owned(), "seq1".to_owned())]
+    );
+    assert_eq!(
+        names_of("SHOW CREATE TABLE s921.t1"),
+        vec![("s921".to_owned(), "t1".to_owned())]
+    );
+    assert_eq!(
+        names_of("SHOW COLUMNS FROM t1 IN db1 WHERE Field IN (SELECT c FROM t2)"),
+        vec![
+            ("db1".to_owned(), "t1".to_owned()),
+            (String::new(), "t2".to_owned()),
+        ]
+    );
+    // `DESC <tbl>` / `EXPLAIN <tbl>` wraps `Stmt::Show(ShowColumns)` inside `Stmt::Explain`.
+    let inner_show = parse("SHOW COLUMNS FROM t1 IN db1", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    let desc_stmt = tidb_parser::ast::Stmt::Explain(Box::new(tidb_parser::ast::ExplainStmt {
+        stmt: inner_show,
+        format: "row".to_owned(),
+        analyze: false,
+    }));
+    assert_eq!(
+        statement_table_names(&desc_stmt),
+        vec![("db1".to_owned(), "t1".to_owned())]
+    );
+}

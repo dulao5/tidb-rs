@@ -1090,3 +1090,168 @@ async fn compile_retry_truncates_warnings_without_duplication() {
         "SIEVE-miss compile retry must not duplicate warnings: retry={warnings_after_retry:?} single={warnings_single_compile:?}"
     );
 }
+
+#[tokio::test]
+async fn show_create_view_and_sequence_preload_non_resident_tables() {
+    use tidb_model::{SequenceInfo, ViewInfo};
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::model::{AlgorithmMerge, SecurityDefiner};
+
+    let mut id_ft = FieldType::new(TypeLonglong);
+    id_ft.set_flag(mysql::NotNullFlag);
+
+    let view_cold = TableInfo {
+        id: 201,
+        name: CIStr::new("v_cold"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_general_ci".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("c1"),
+            offset: 0,
+            field_type: id_ft.clone(),
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmMerge,
+            definer: Some(Box::new(UserIdentity {
+                username: "root".to_owned(),
+                hostname: "%".to_owned(),
+                current_user: false,
+                auth_username: "root".to_owned(),
+                auth_hostname: "%".to_owned(),
+                auth_plugin: String::new(),
+            })),
+            security: SecurityDefiner,
+            select_stmt: "SELECT 42 AS `c1`".to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    let seq_cold = TableInfo {
+        id: 202,
+        name: CIStr::new("seq_cold"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("next_not_cached_value"),
+            offset: 0,
+            field_type: id_ft,
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        sequence: Some(Box::new(SequenceInfo {
+            start: 100,
+            increment: -5,
+            min_value: -1000,
+            max_value: 1000,
+            cache: false,
+            cache_value: 10,
+            cycle: true,
+            comment: "cold cache seq".to_owned(),
+        })),
+        ..Default::default()
+    };
+
+    let d1 = create_diff(1, 201);
+    let d2 = create_diff(2, 202);
+    let store = Arc::new(MvccStore::default());
+    store.states.write().push((
+        10,
+        Arc::new(build_meta_state(2, &[&view_cold, &seq_cold], &[d1, d2])),
+    ));
+
+    // Fresh domain loaded via full reload: neither `v_cold` (201) nor `seq_cold` (202)
+    // is resident in the InfoSchema SIEVE table cache before the queries run.
+    let fresh_domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    let r = fresh_domain.reload_at(10).await.unwrap();
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(201),
+        LatestTableLookup::NotResident { table_id: 201, .. }
+    ));
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(202),
+        LatestTableLookup::NotResident { table_id: 202, .. }
+    ));
+
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(10)),
+    );
+    session.set_domain(Some(Arc::clone(&fresh_domain)));
+    session.set_domain_info_schema(Arc::clone(&r.is));
+    session.vars_mut().connection_id = 1;
+
+    // 1. Qualified `SHOW CREATE VIEW test.v_cold` with empty `current_db`.
+    session.vars_mut().current_db.clear();
+    let sql_view = "SHOW CREATE VIEW test.v_cold";
+    let stmt_view = parse(sql_view, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    let mut rs_view = session
+        .execute_stmt(stmt_view, sql_view)
+        .await
+        .expect("SHOW CREATE VIEW on cold InfoSchema must preload view 201")
+        .expect("SHOW CREATE VIEW returns a RecordSet");
+    let mut chk = rs_view.new_chunk().unwrap();
+    rs_view.next(&mut session, &mut chk).await.unwrap();
+    assert_eq!(chk.num_rows(), 1);
+    let row = chk.get_row(0);
+    let want_view_ddl = "CREATE ALGORITHM=MERGE DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v_cold` (`c1`) AS SELECT 42 AS `c1`";
+    assert_eq!(row.get_string(0), b"v_cold");
+    assert_eq!(row.get_string(1), want_view_ddl.as_bytes());
+    assert_eq!(row.get_string(2), b"utf8mb4");
+    assert_eq!(row.get_string(3), b"utf8mb4_general_ci");
+    let view_fields = rs_view.fields(&session).unwrap();
+    assert_eq!(
+        view_fields[1].column_type.get_flen(),
+        want_view_ddl.len() as isize
+    );
+    rs_view.close(&mut session).await.unwrap();
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(201),
+        LatestTableLookup::Found(_)
+    ));
+
+    // 2. Unqualified `SHOW CREATE SEQUENCE seq_cold` resolved via `current_db = "test"`.
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(202),
+        LatestTableLookup::NotResident { table_id: 202, .. }
+    ));
+    session.vars_mut().current_db = "test".to_owned();
+    let sql_seq = "SHOW CREATE SEQUENCE seq_cold";
+    let stmt_seq = parse(sql_seq, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    let mut rs_seq = session
+        .execute_stmt(stmt_seq, sql_seq)
+        .await
+        .expect("SHOW CREATE SEQUENCE on cold InfoSchema must preload sequence 202")
+        .expect("SHOW CREATE SEQUENCE returns a RecordSet");
+    let mut chk_seq = rs_seq.new_chunk().unwrap();
+    rs_seq.next(&mut session, &mut chk_seq).await.unwrap();
+    assert_eq!(chk_seq.num_rows(), 1);
+    let seq_row = chk_seq.get_row(0);
+    let want_seq_ddl = "CREATE SEQUENCE `seq_cold` start with 100 minvalue -1000 maxvalue 1000 increment by -5 nocache cycle ENGINE=InnoDB COMMENT='cold cache seq'";
+    assert_eq!(seq_row.get_string(0), b"seq_cold");
+    assert_eq!(seq_row.get_string(1), want_seq_ddl.as_bytes());
+    let seq_fields = rs_seq.fields(&session).unwrap();
+    assert_eq!(
+        seq_fields[1].column_type.get_flen(),
+        want_seq_ddl.len() as isize
+    );
+    rs_seq.close(&mut session).await.unwrap();
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(202),
+        LatestTableLookup::Found(_)
+    ));
+}
