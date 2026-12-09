@@ -158,7 +158,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ### TIME7：日历构造、周期与周历函数
 
-- [ ] **T7.1 Rust 实现（`crates/expression/src/builtin_time_week.rs`）**
+- [x] **T7.1 Rust 实现（`crates/expression/src/builtin_time_week.rs`）**
   - 函数类与辅助（53 个 Go 函数：`builtin_time.go` 32、`builtin_time_vec.go` 21）：
     - `makeDateFunctionClass` / `builtinMakeDateSig`；
     - `makeTimeFunctionClass` / `builtinMakeTimeSig`（含 `makeTime`、`getVecIntParam`、`OwnArgs`）；
@@ -167,7 +167,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
     - `weekFunctionClass` / `builtinWeekWithModeSig`、`builtinWeekWithoutModeSig`（含 `DefaultWeekFormatMode` 与 `OwnArgs`）；
     - `yearWeekFunctionClass` / `builtinYearWeekWithModeSig`、`builtinYearWeekWithoutModeSig`。
   - 注册 8 个 `ast::*` 函数名。
-- [ ] **T7.2 下游解锁、系统变量同步、PB 下推与测试**
+- [x] **T7.2 下游解锁、系统变量同步、PB 下推与测试**
   - **移除 `crates/planner/src/util/null_misc.rs:701-704` 中 4 个 `week_*` / `yearweek_*` `BLOCKED` 条目**并跑通单元测试。
   - 将 `"default_week_format"` 加入 `IGNORED_SYSVARS`、`SYNCED_SYSVARS` 与 `tools/ab/src/mysqltest.rs:512`（`affects_results`）。
   - 重跑 `gen_pb_sigs.py` 消除 **10 个 PB 桩**：`MakeDate`、`MakeTime`、`PeriodAdd`、`PeriodDiff`、`SecToTime`、`TimeToSec`、`WeekWithMode`、`WeekWithoutMode`、`YearWeekWithMode`、`YearWeekWithoutMode`（`distsql_builtin.rs` `-10`，`173 -> 163`）。
