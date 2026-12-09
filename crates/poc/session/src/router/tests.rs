@@ -7302,7 +7302,9 @@ fn show_warnings_resets_last_plan_from_cache_and_binding() {
     assert!(!r.last_stmt().plan_from_cache, "@@last_plan_from_cache");
     assert!(!r.last_stmt().plan_from_binding, "@@last_plan_from_binding");
     assert!(!r.last_stmt().use_chunk_alloc, "@@last_sql_use_alloc");
+    assert_eq!(r.last_stmt().query_info.txn_scope, "global");
     assert_eq!(r.last_stmt().query_info.start_ts, 0);
+    assert!(r.last_stmt().query_info.err_msg.is_empty());
     // Underlying SessionVars inputs for the next new-stack ResetContextOfStmt are also cleared.
     let vars = r.new.session().vars();
     assert!(!vars.found_in_plan_cache);
@@ -7392,16 +7394,59 @@ fn show_warnings_resets_last_plan_from_cache_and_binding() {
                 Response::ResultSet(_)
             ));
             let Response::Encoded(enc_after) = rt
-                .block_on(r.query(&mut p, "SELECT @@last_plan_from_cache"))
+                .block_on(r.query(
+                    &mut p,
+                    "SELECT @@last_plan_from_cache, @@tidb_last_query_info",
+                ))
                 .unwrap()
             else {
                 panic!("{mode:?}: expected Encoded after {diag_stmt}");
             };
-            assert_eq!(
-                decode_text_row(&enc_after.rows[0], 1),
-                vec![Some(b"0".to_vec())],
-                "{mode:?}: after {diag_stmt}"
+            let row = decode_text_row(&enc_after.rows[0], 2);
+            assert_eq!(row[0], Some(b"0".to_vec()), "{mode:?}: after {diag_stmt}");
+            let qi_str = String::from_utf8(row[1].clone().unwrap()).unwrap();
+            assert!(
+                qi_str.contains("\"txn_scope\":\"global\"") && qi_str.contains("\"start_ts\":0"),
+                "{mode:?}: after {diag_stmt}, unexpected @@tidb_last_query_info: {qi_str}"
             );
         }
+
+        // Inside an explicit transaction, SHOW WARNINGS preserves `txn_scope` and the active
+        // transaction's `start_ts` in `@@tidb_last_query_info`, matching Go's `recordLastQueryInfo`.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "BEGIN")).unwrap(),
+            Response::Ok { .. }
+        ));
+        let txn_start_ts = r.new.session().vars().state.txn_ctx.start_ts;
+        assert!(txn_start_ts > 0, "{mode:?}: BEGIN must assign start_ts");
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "EXECUTE z USING @a")).unwrap(),
+            Response::Encoded(_)
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap(),
+            Response::ResultSet(_)
+        ));
+        let Response::Encoded(enc_txn) = rt
+            .block_on(r.query(
+                &mut p,
+                "SELECT @@last_plan_from_cache, @@tidb_last_query_info",
+            ))
+            .unwrap()
+        else {
+            panic!("{mode:?}: expected Encoded in txn after SHOW WARNINGS");
+        };
+        let row_txn = decode_text_row(&enc_txn.rows[0], 2);
+        assert_eq!(row_txn[0], Some(b"0".to_vec()), "{mode:?}: in txn");
+        let qi_txn = String::from_utf8(row_txn[1].clone().unwrap()).unwrap();
+        assert!(
+            qi_txn.contains("\"txn_scope\":\"global\"")
+                && qi_txn.contains(&format!("\"start_ts\":{txn_start_ts}")),
+            "{mode:?}: in txn after SHOW WARNINGS, unexpected @@tidb_last_query_info: {qi_txn}"
+        );
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "COMMIT")).unwrap(),
+            Response::Ok { .. }
+        ));
     }
 }

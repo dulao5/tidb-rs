@@ -1637,8 +1637,28 @@ impl Router {
             self.last.plan_from_cache = false;
             self.last.plan_from_binding = false;
             self.last.use_chunk_alloc = false;
-            self.last.query_info = Default::default();
             let vars = self.new.session_mut().vars_mut();
+            // Match Go's `PrepareTxnCtx` + `ExecStmt.recordLastQueryInfo`
+            // (`crates/executor/src/adapter.rs:1161`): `ShowStmt` does not activate a new
+            // transaction, so outside an active transaction (`!vars.in_txn()`) `start_ts` and
+            // `for_update_ts` are `0` (while `txn_scope` is preserved); inside a transaction they
+            // reflect the active transaction.
+            let in_txn = vars.in_txn();
+            self.last.query_info = tidb_sessionctx::sessionstates::QueryInfo {
+                txn_scope: vars.check_and_get_txn_scope(),
+                start_ts: if in_txn {
+                    vars.state.txn_ctx.start_ts
+                } else {
+                    0
+                },
+                for_update_ts: if in_txn {
+                    vars.state.txn_ctx.get_for_update_ts()
+                } else {
+                    0
+                },
+                ru_consumption: 0.0,
+                err_msg: String::new(),
+            };
             self.last.apply_to(vars);
             vars.found_in_plan_cache = false;
             vars.found_in_binding = false;
