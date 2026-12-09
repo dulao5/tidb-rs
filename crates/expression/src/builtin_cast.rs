@@ -811,12 +811,14 @@ fn handle_overflow(
 }
 
 /// Go first sends hybrid (ENUM/SET/BIT) arguments, binary literals and functions with an
-/// implicit int path (`CanImplicitEvalInt`) to `args[0].EvalInt`; the function class never
-/// builds this signature over such an argument (it picks `builtinCastIntAsIntSig`), so the
-/// body starts at the string path (spec §4).
-// go: builtinCastStringAsIntSig.evalInt L2 (the hybrid/binary-literal/implicit-int prologue is unreachable from castAsIntFunctionClass)
+/// implicit int path (`CanImplicitEvalInt`, i.e. `DAYNAME`, D08.7 spec §12.1) to
+/// `args[0].EvalInt`/`VecEvalInt`. Hybrid and binary-literal arguments never reach this signature
+/// (`castAsIntFunctionClass` picks `builtinCastIntAsIntSig`), while `CanImplicitEvalInt` is
+/// dispatched before this body in `eval/mod.rs` (`BuiltinFunc::eval_int` and
+/// `RpnProgram::compile_into`).
+// go: builtinCastStringAsIntSig.evalInt L2 (hybrid/binary-literal prologue unreachable; CanImplicitEvalInt dispatched in eval/mod.rs per D08.7 §12.1)
 // go: builtinCastStringAsIntSig.Clone L2 (BuiltinFunc::clone_from_base)
-// go: builtinCastStringAsIntSig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinCastStringAsIntSig.vecEvalInt L2 (the vector driver of this body, M-EVAL; CanImplicitEvalInt dispatched in RpnProgram::compile_into)
 // go: builtinCastStringAsIntSig.vectorized L2 (SigDesc.vectorized)
 #[eval_fn(Int)]
 pub fn cast_string_as_int(
@@ -851,9 +853,9 @@ pub fn cast_string_as_int(
     Ok(Some(res))
 }
 
-// go: builtinCastStringAsRealSig.evalReal L2 (the binary-literal/implicit-real prologue is unreachable from castAsRealFunctionClass)
+// go: builtinCastStringAsRealSig.evalReal L2 (binary-literal prologue unreachable; CanImplicitEvalReal dispatched in eval/mod.rs per D08.7 §12.1)
 // go: builtinCastStringAsRealSig.Clone L2 (BuiltinFunc::clone_from_base)
-// go: builtinCastStringAsRealSig.vecEvalReal L2 (the vector driver of this body, M-EVAL)
+// go: builtinCastStringAsRealSig.vecEvalReal L2 (the vector driver of this body, M-EVAL; CanImplicitEvalReal dispatched in RpnProgram::compile_into)
 // go: builtinCastStringAsRealSig.vectorized L2 (SigDesc.vectorized)
 #[eval_fn(Real)]
 pub fn cast_string_as_real(
