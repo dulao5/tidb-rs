@@ -89,12 +89,6 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
-        if let Err(err) =
-            crate::builder::check_no_global_index(&p.tbl_info, p.index_info.as_deref())
-        {
-            self.err = Some(err);
-            return None;
-        }
 
         // Go prunes on the plan itself (`PrunePartitions` sets `PartitionIdx` on the cached
         // plan); the plan is shared here (N1 §3.4), so a partitioned table's plan is pruned on
