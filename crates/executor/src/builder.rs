@@ -17,7 +17,8 @@
 // Go identifiers for package constants (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -36,10 +37,12 @@ use tidb_expression::util::extract_cor_columns;
 use tidb_expression::{Column, Expr, ExprRef, Schema};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
 use tidb_infoschema::table::column::get_col_origin_default_value;
-use tidb_infoschema::table::{PartitionedTable, PhysicalTable, TableRef};
+use tidb_infoschema::table::{
+    ErrNoPartitionForGivenValue, PartitionedTable, PhysicalTable, TableRef,
+};
 use tidb_infoschema::tables::{find_primary_index, try_get_common_pk_column_ids};
 use tidb_kv::copr::StoreLabel;
-use tidb_kv::key::{Handle, KeyRange};
+use tidb_kv::key::{Handle, IntHandle, KeyRange};
 use tidb_kv::kv::{CoprRequestAdjuster, Request, Snapshot};
 use tidb_kv::option::{
     self as kvopt, ReplicaReadClosestAdaptive, ReplicaReadLeader, ReplicaReadMixed, ReplicaReadType,
@@ -58,14 +61,16 @@ use tidb_planner::core::physical_plans::{
 };
 use tidb_planner::util::handle_cols::{HandleCols, new_common_handle_cols, new_int_handle_cols};
 use tidb_sessionctx::distsql_ctx::DistSQLContext;
-use tidb_sessionctx::exprctx::ExprContextRef;
+use tidb_sessionctx::exprctx::{ExprContext, ExprContextRef};
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::ranger::context::RangerContext;
 use tidb_store::distsql::{
     RequestBuilder, common_handle_ranges_to_kv_ranges,
     index_ranges_to_kv_ranges_with_interrupt_signal, table_handle_ranges_to_kv_ranges,
+    table_handles_to_kv_ranges,
 };
 use tidb_tablecodec::rowcodec::decoder::{ChunkDecoder, ColInfo, DefDatumFn, new_chunk_decoder};
+use tidb_types::datum::Datum;
 use tidb_types::field_type::new_field_type;
 use tikv_client::proto::metapb;
 
@@ -2477,10 +2482,10 @@ pub fn assert_by_items_are_columns(by_items: &[ByItems]) {
     );
 }
 
-/// Pre-`open()` guard for global indexes on partitioned tables in `build_index_reader` and
-/// `build_index_look_up_reader` (plus `prepare_index_join_inner` in `PART4`).
+/// Pre-`open()` guard for global indexes on partitioned tables in `build_index_reader`,
+/// `build_index_look_up_reader`, and `prepare_index_join_inner`.
 /// `getPartitionIDsAfterPruning` on global index read paths is out of scope for dynamic pruning MVP.
-// glue: pre-open global-index guard for partitioned IndexReader / IndexLookUpReader (A3 PART3)
+// glue: pre-open global-index guard for partitioned IndexReader / IndexLookUpReader / IndexJoin inner readers (A3 PART3/PART4)
 pub(crate) fn check_no_global_index(
     tbl: &TableInfo,
     index: Option<&IndexInfo>,
@@ -4506,22 +4511,43 @@ impl ExecutorBuilder {
 /// copy (`build_executor_for_index_join_internal`).
 ///
 /// The readers are held by value: one node per inner plan node, made once per join.
+/// Pre-computed condition-based partition pruning state for an `IndexJoin` partitioned inner
+/// reader (N2: `dataReaderBuilder.partitionPruning` runs once pre-`open()` in
+/// `prepare_index_join_inner`, matching Go's `sync.Once` result without holding `sctx`).
+// glue: pre-computed dataReaderBuilder.partitionPruning state (N2, spec D12.7 §4.3)
+#[derive(Clone)]
+pub struct IndexJoinPartState {
+    pub tbl: TableRef,
+    pub pruned_partitions: Vec<Arc<dyn PhysicalTable>>,
+}
+
+impl IndexJoinPartState {
+    fn partitioned_table(&self) -> Result<&dyn PartitionedTable, Error> {
+        self.tbl.get_partitioned_table().ok_or_else(|| {
+            Error::plain("partitioned inner table does not implement PartitionedTable")
+        })
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum IndexJoinInner {
     TableReader {
         plan: Plan,
         reader: TableReaderExecutor,
         use_dynamic_partition_prune: bool,
+        part_state: Option<IndexJoinPartState>,
     },
     IndexReader {
         plan: Plan,
         reader: IndexReaderExecutor,
         use_dynamic_partition_prune: bool,
+        part_state: Option<IndexJoinPartState>,
     },
     IndexLookUpReader {
         plan: Plan,
         reader: IndexLookUpExecutor,
         use_dynamic_partition_prune: bool,
+        part_state: Option<IndexJoinPartState>,
     },
     Projection {
         plan: Plan,
@@ -4561,28 +4587,34 @@ impl IndexJoinInner {
                 plan,
                 reader,
                 use_dynamic_partition_prune,
+                part_state,
             } => IndexJoinInner::TableReader {
                 plan: Arc::clone(plan),
                 reader: copy_table_reader(reader),
                 use_dynamic_partition_prune: *use_dynamic_partition_prune,
+                part_state: part_state.clone(),
             },
             IndexJoinInner::IndexReader {
                 plan,
                 reader,
                 use_dynamic_partition_prune,
+                part_state,
             } => IndexJoinInner::IndexReader {
                 plan: Arc::clone(plan),
                 reader: copy_index_reader(reader),
                 use_dynamic_partition_prune: *use_dynamic_partition_prune,
+                part_state: part_state.clone(),
             },
             IndexJoinInner::IndexLookUpReader {
                 plan,
                 reader,
                 use_dynamic_partition_prune,
+                part_state,
             } => IndexJoinInner::IndexLookUpReader {
                 plan: Arc::clone(plan),
                 reader: copy_index_look_up_reader(reader),
                 use_dynamic_partition_prune: *use_dynamic_partition_prune,
+                part_state: part_state.clone(),
             },
             IndexJoinInner::Projection {
                 plan,
@@ -4628,10 +4660,40 @@ impl IndexJoinInner {
     }
 }
 
+/// Resolves the [`PartitionedTable`] for a partitioned `IndexJoin` inner reader, checks its
+/// `partition_expr` pre-`open()` (so deferred `blocked-by:D08.*` errors surface before any
+/// executor opens), and runs condition-based `dataReaderBuilder.partitionPruning` once.
+// glue: pre-open partition preparation for IndexJoin inner readers (N2, A3 PART4)
+async fn prepare_index_join_part_state(
+    b: &ExecutorBuilder,
+    sctx: &mut dyn SessionContext,
+    tbl: &TableRef,
+    plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
+) -> Result<IndexJoinPartState, Error> {
+    let tb_id = tbl.meta().id;
+    let resolved = match &b.is {
+        Some(is) => is.table_by_id(IsCtx::background(), tb_id).await,
+        None => None,
+    };
+    let part_tbl = match resolved {
+        Some(t) if t.get_partitioned_table().is_some() => t,
+        _ => Arc::clone(tbl),
+    };
+    let pt = part_tbl.get_partitioned_table().ok_or_else(|| {
+        Error::plain("partitioned inner table does not implement PartitionedTable")
+    })?;
+    let _ = pt.partition_expr()?;
+    let pruned_partitions = data_reader_partition_pruning(sctx, pt, plan_part_info)?;
+    Ok(IndexJoinPartState {
+        tbl: part_tbl,
+        pruned_partitions,
+    })
+}
+
 /// Prepares the inner side of an index join (spec D12.7 §4.3): walks the inner plan as
 /// `buildExecutorForIndexJoinInternal` does, and does the part of each case that needs the
-/// session. The branches Go stops at in the first task (a UnionScan, a partitioned inner side
-/// with dynamic pruning) stop here, before any executor is opened.
+/// session. The branches Go stops at in the first task (a UnionScan, a global index on a
+/// partitioned table) stop here, before any executor is opened.
 // glue: build-time half of dataReaderBuilder.buildExecutorForIndexJoinInternal (N2, spec D12.7 §4.3)
 pub async fn prepare_index_join_inner(
     b: &mut ExecutorBuilder,
@@ -4646,47 +4708,77 @@ pub async fn prepare_index_join_inner(
     let any = plan.as_any();
     if let Some(v) = any.downcast_ref::<PhysicalTableReader>() {
         let reader = build_no_range_table_reader(b, sctx, v).await?;
-        let partitioned = reader
-            .table
-            .as_ref()
-            .is_some_and(|t| t.meta().get_partition_info().is_some());
-        if partitioned && use_dynamic_partition_prune {
-            partition_pruning(v.plan_part_info.as_deref())?;
-        }
+        let part_state = if let Some(tbl) = reader.table.as_ref()
+            && tbl.meta().get_partition_info().is_some()
+            && use_dynamic_partition_prune
+        {
+            Some(prepare_index_join_part_state(b, sctx, tbl, v.plan_part_info.as_deref()).await?)
+        } else {
+            None
+        };
         return Ok(IndexJoinInner::TableReader {
             plan: Arc::clone(plan),
             reader,
             use_dynamic_partition_prune,
+            part_state,
         });
     }
     if let Some(v) = any.downcast_ref::<PhysicalIndexReader>() {
         let reader = build_no_range_index_reader(b, sctx, v).await?;
-        let partitioned = reader
-            .table
-            .as_ref()
-            .is_some_and(|t| t.meta().get_partition_info().is_some());
-        if partitioned && use_dynamic_partition_prune {
-            prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
-        }
+        let part_state = if let Some(tbl) = reader.table.as_ref()
+            && tbl.meta().get_partition_info().is_some()
+        {
+            let idx = v
+                .index_plans
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+                .map(|is| is.index.as_ref());
+            check_no_global_index(tbl.meta(), idx)?;
+            if use_dynamic_partition_prune {
+                Some(
+                    prepare_index_join_part_state(b, sctx, tbl, v.plan_part_info.as_deref())
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         return Ok(IndexJoinInner::IndexReader {
             plan: Arc::clone(plan),
             reader,
             use_dynamic_partition_prune,
+            part_state,
         });
     }
     if let Some(v) = any.downcast_ref::<PhysicalIndexLookUpReader>() {
         let reader = build_no_range_index_look_up_reader(b, sctx, v).await?;
-        let partitioned = reader
-            .table
-            .as_ref()
-            .is_some_and(|t| t.meta().get_partition_info().is_some());
-        if partitioned && use_dynamic_partition_prune {
-            prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
-        }
+        let part_state = if let Some(tbl) = reader.table.as_ref()
+            && tbl.meta().get_partition_info().is_some()
+        {
+            let idx = v
+                .index_plans
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+                .map(|is| is.index.as_ref());
+            check_no_global_index(tbl.meta(), idx)?;
+            if use_dynamic_partition_prune {
+                Some(
+                    prepare_index_join_part_state(b, sctx, tbl, v.plan_part_info.as_deref())
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         return Ok(IndexJoinInner::IndexLookUpReader {
             plan: Arc::clone(plan),
             reader,
             use_dynamic_partition_prune,
+            part_state,
         });
     }
     // case *plannercore.PhysicalUnionScan: the plan does not exist yet (the planner stops at
@@ -4885,30 +4977,151 @@ pub fn build_union_scan_for_index_join(v: &Plan) -> Error {
     )
 }
 
-/// partitionPruning of the data reader builder: the partitions an index join's partitioned
-/// inner table reader reads (dynamic pruning).
-// glue: stub of dataReaderBuilder.partitionPruning, blocked-by:D09.12 (a partitioned inner side with dynamic pruning, spec D12.7 §3)
-pub fn partition_pruning(
+/// `dataReaderBuilder.partitionPruning`: condition-based dynamic partition pruning for an
+/// index join's partitioned inner side (runs once pre-`open()` in `prepare_index_join_inner`,
+/// avoiding Go's `sync.Once` while keeping `DataReaderBuilder` session-free under N2).
+// go: dataReaderBuilder.partitionPruning L2 (runs once pre-open in prepare_index_join_inner instead of lazy sync.Once, N2)
+pub fn data_reader_partition_pruning(
+    sctx: &mut dyn SessionContext,
+    tbl: &dyn PartitionedTable,
     plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
 ) -> Result<Vec<Arc<dyn PhysicalTable>>, Error> {
-    let _ = plan_part_info;
-    Err(blocked(
-        "D09.12",
-        "partition pruning of an index join's inner side",
-    ))
+    partition_pruning_exec(sctx, tbl, plan_part_info)
 }
 
-/// prunePartitionForInnerExecutor: the partitions an index join's partitioned inner index
-/// reader / index lookup reader reads, by the lookup keys (dynamic pruning).
-// glue: stub of dataReaderBuilder.prunePartitionForInnerExecutor, blocked-by:D09.12 (a partitioned inner side with dynamic pruning, spec D12.7 §3)
+/// `buildIndexRangeForEachPartition` partitions `lookup_contents` by `content_pos` (physical
+/// partition ID) and builds per-partition index ranges for each used partition.
+#[allow(clippy::too_many_arguments)]
+// go: buildIndexRangeForEachPartition L1
+pub fn build_index_range_for_each_partition(
+    rctx: &RangerContext,
+    used_partitions: &[Arc<dyn PhysicalTable>],
+    content_pos: &[i64],
+    lookup_contents: &[IndexJoinLookUpContent<'_>],
+    index_ranges: &mut [Range],
+    key_off2_idx_off: &[isize],
+    mut cwc: Option<&mut ColWithCmpFuncManager>,
+    st: &EvalState,
+) -> Result<HashMap<i64, Vec<Range>>, Error> {
+    let mut content_bucket: HashMap<i64, Vec<&IndexJoinLookUpContent<'_>>> =
+        HashMap::with_capacity(used_partitions.len());
+    for p in used_partitions {
+        content_bucket.insert(p.get_physical_id(), Vec::with_capacity(8));
+    }
+    for (i, &pos) in content_pos.iter().enumerate() {
+        if let Some(bucket) = content_bucket.get_mut(&pos) {
+            bucket.push(&lookup_contents[i]);
+        }
+    }
+    let mut next_range: HashMap<i64, Vec<Range>> = HashMap::with_capacity(used_partitions.len());
+    for p in used_partitions {
+        let pid = p.get_physical_id();
+        let bucket = content_bucket.get(&pid).map_or(&[][..], |v| v.as_slice());
+        let ranges = build_ranges_for_index_join(
+            rctx,
+            bucket,
+            index_ranges,
+            key_off2_idx_off,
+            cwc.as_deref_mut(),
+            st,
+        )?;
+        next_range.insert(pid, ranges);
+    }
+    Ok(next_range)
+}
+
+/// `getPartitionKeyColOffsets` maps join key column IDs to table column offsets and verifies that
+/// every column referenced by `pt.partition_expr()` is covered by those join keys.
+/// Returns an empty `Vec` (matching Go `nil`) when per-row partition pruning is not possible.
+// go: getPartitionKeyColOffsets L1
+pub fn get_partition_key_col_offsets(
+    key_col_ids: &[i64],
+    pt: &dyn PartitionedTable,
+) -> Result<Vec<usize>, Error> {
+    let cols = pt.cols();
+    let mut key_col_offsets = Vec::with_capacity(key_col_ids.len());
+    for &col_id in key_col_ids {
+        let Some(offset) = cols.iter().position(|col| col_id == col.id) else {
+            return Ok(Vec::new());
+        };
+        key_col_offsets.push(offset);
+    }
+    let Some(pe) = pt.partition_expr()? else {
+        return Ok(Vec::new());
+    };
+    let offset_set: HashSet<usize> = key_col_offsets.iter().copied().collect();
+    for &offset in &pe.column_offset {
+        if !offset_set.contains(&offset) {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(key_col_offsets)
+}
+
+/// Return value of [`prune_partition_for_inner_executor`].
+pub struct InnerPartitionPruneResult {
+    pub used_partitions: Vec<Arc<dyn PhysicalTable>>,
+    pub can_prune: bool,
+    pub content_pos: Vec<i64>,
+}
+
+/// `dataReaderBuilder.prunePartitionForInnerExecutor` intersects pre-computed condition pruning
+/// with per-row partition lookup using the batch's outer join keys.
+// go: dataReaderBuilder.prunePartitionForInnerExecutor L1
 pub fn prune_partition_for_inner_executor(
-    plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
-) -> Result<Vec<Arc<dyn PhysicalTable>>, Error> {
-    let _ = plan_part_info;
-    Err(blocked(
-        "D09.12",
-        "partition pruning of an index join's inner side",
-    ))
+    ectx: &dyn ExprContext,
+    part_state: &IndexJoinPartState,
+    lookup_contents: &[IndexJoinLookUpContent<'_>],
+) -> Result<InnerPartitionPruneResult, Error> {
+    let cond_prune_result = &part_state.pruned_partitions;
+    if lookup_contents.is_empty() {
+        return Ok(InnerPartitionPruneResult {
+            used_partitions: Vec::new(),
+            can_prune: false,
+            content_pos: Vec::new(),
+        });
+    }
+    let pt = part_state.partitioned_table()?;
+    let key_col_offsets = get_partition_key_col_offsets(&lookup_contents[0].key_col_ids, pt)?;
+    if key_col_offsets.is_empty() {
+        return Ok(InnerPartitionPruneResult {
+            used_partitions: cond_prune_result.clone(),
+            can_prune: false,
+            content_pos: Vec::new(),
+        });
+    }
+
+    let mut locate_key = vec![Datum::default(); pt.cols().len()];
+    let mut partitions: HashMap<i64, Arc<dyn PhysicalTable>> = HashMap::new();
+    let mut content_pos = vec![0i64; lookup_contents.len()];
+    let eval_ctx = ectx.get_eval_ctx();
+    for (idx, content) in lookup_contents.iter().enumerate() {
+        for (i, data) in content.keys.iter().enumerate() {
+            locate_key[key_col_offsets[i]] = data.clone();
+        }
+        let p = match pt.get_partition_by_row(eval_ctx.as_ref(), &locate_key) {
+            Ok(p) => p,
+            Err(err) if ErrNoPartitionForGivenValue.equal(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let pid = p.get_physical_id();
+        partitions.entry(pid).or_insert(p);
+        content_pos[idx] = pid;
+    }
+
+    let mut used_partitions = Vec::with_capacity(partitions.len());
+    for p in cond_prune_result {
+        if partitions.contains_key(&p.get_physical_id()) {
+            used_partitions.push(Arc::clone(p));
+        }
+    }
+    // To make the final key ranges involving multiple partitions ordered.
+    used_partitions.sort_by_key(|p| p.get_physical_id());
+    Ok(InnerPartitionPruneResult {
+        used_partitions,
+        can_prune: true,
+        content_pos,
+    })
 }
 
 impl DataReaderBuilder {
@@ -4970,6 +5183,7 @@ impl DataReaderBuilder {
                     plan,
                     reader,
                     use_dynamic_partition_prune,
+                    part_state,
                 } => {
                     let v = plan
                         .as_any()
@@ -4979,6 +5193,7 @@ impl DataReaderBuilder {
                         v,
                         reader,
                         use_dynamic_partition_prune,
+                        part_state,
                         lookup_contents,
                         index_ranges,
                         key_off2_idx_off,
@@ -4994,15 +5209,18 @@ impl DataReaderBuilder {
                     plan,
                     reader,
                     use_dynamic_partition_prune,
+                    part_state,
                 } => {
                     let v = plan
                         .as_any()
                         .downcast_ref::<PhysicalIndexReader>()
                         .expect("an IndexReader inner side");
                     self.build_index_reader_for_index_join(
+                        ctx,
                         v,
                         reader,
                         use_dynamic_partition_prune,
+                        part_state,
                         lookup_contents,
                         index_ranges,
                         key_off2_idx_off,
@@ -5017,6 +5235,7 @@ impl DataReaderBuilder {
                     plan,
                     reader,
                     use_dynamic_partition_prune,
+                    part_state,
                 } => {
                     let v = plan
                         .as_any()
@@ -5027,6 +5246,7 @@ impl DataReaderBuilder {
                         v,
                         reader,
                         use_dynamic_partition_prune,
+                        part_state,
                         lookup_contents,
                         index_ranges,
                         key_off2_idx_off,
@@ -5166,16 +5386,17 @@ impl DataReaderBuilder {
     /// The table reader of a task: the prepared reader's copy (Go's `buildNoRangeTableReader`)
     /// reading the task's handles or common handle ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader is the prepared copy; the partitioned branch is the partitionPruning stub, blocked-by:D09.12; a time-sliced yield between building the ranges or handles and building the reader, N3 §3.1 item 5 [M-GOCTX])
+    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader and condition-pruned partitions are prepared pre-open in prepare_index_join_inner; a time-sliced yield between building the ranges or handles and building the reader, N2, N3 §3.1 item 5 [M-GOCTX])
     async fn build_table_reader_for_index_join(
         &self,
         v: &PhysicalTableReader,
         mut e: TableReaderExecutor,
         use_dynamic_partition_prune: bool,
+        part_state: Option<IndexJoinPartState>,
         lookup_contents: &[IndexJoinLookUpContent<'_>],
         index_ranges: &mut [Range],
         key_off2_idx_off: &[isize],
-        cwc: Option<&mut ColWithCmpFuncManager>,
+        mut cwc: Option<&mut ColWithCmpFuncManager>,
         st: &EvalState,
         can_reorder_handles: bool,
         mem_tracker: Option<&Arc<Tracker>>,
@@ -5192,8 +5413,8 @@ impl DataReaderBuilder {
             .clone()
             .ok_or_else(|| Error::plain("buildTableReaderForIndexJoin: table is None"))?;
         let tb_info = tbl.meta();
+        let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
         if tb_info.get_partition_info().is_none() || !use_dynamic_partition_prune {
-            let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
             if v.is_common_handle {
                 let kv_ranges = build_kv_ranges_for_index_join(
                     Some(&e.ctx.dctx),
@@ -5220,11 +5441,127 @@ impl DataReaderBuilder {
                 .await
                 .map(|e| Box::new(e) as Box<dyn Executor>);
         }
-        partition_pruning(v.plan_part_info.as_deref())?;
-        Err(blocked(
-            "D09.12",
-            "partition pruning of an index join's inner side",
-        ))
+
+        let part_state = part_state.ok_or_else(|| {
+            Error::plain("buildTableReaderForIndexJoin: missing prepared partition state")
+        })?;
+        let pt = part_state.partitioned_table()?;
+        let used_partition_list = &part_state.pruned_partitions;
+        let used_partitions: HashSet<i64> = used_partition_list
+            .iter()
+            .map(|p| p.get_physical_id())
+            .collect();
+        let key_col_offsets = if !lookup_contents.is_empty() {
+            get_partition_key_col_offsets(&lookup_contents[0].key_col_ids, pt)?
+        } else {
+            Vec::new()
+        };
+
+        if v.is_common_handle {
+            let mut kv_ranges: Vec<KeyRange> = if !key_col_offsets.is_empty() {
+                let mut locate_key = vec![Datum::default(); pt.cols().len()];
+                // Group lookup_contents by pid so KV ranges for the same partition can be merged.
+                let mut lookup_contents_by_pid: BTreeMap<i64, Vec<&IndexJoinLookUpContent<'_>>> =
+                    BTreeMap::new();
+                let eval_ctx = e.ctx.ectx.get_eval_ctx();
+                for content in lookup_contents {
+                    for (i, data) in content.keys.iter().enumerate() {
+                        locate_key[key_col_offsets[i]] = data.clone();
+                    }
+                    let p = match pt.get_partition_by_row(eval_ctx.as_ref(), &locate_key) {
+                        Ok(p) => p,
+                        Err(err) if ErrNoPartitionForGivenValue.equal(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    let pid = p.get_physical_id();
+                    if !used_partitions.contains(&pid) {
+                        continue;
+                    }
+                    lookup_contents_by_pid.entry(pid).or_default().push(content);
+                }
+                let mut out = Vec::with_capacity(lookup_contents.len());
+                for (pid, contents) in lookup_contents_by_pid {
+                    let tmp = build_kv_ranges_for_index_join(
+                        Some(&e.ctx.dctx),
+                        &e.ctx.rctx,
+                        pid,
+                        -1,
+                        &contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc.as_deref_mut(),
+                        st,
+                        None,
+                        Some(interrupt_signal),
+                    )?;
+                    out.extend(tmp);
+                }
+                out
+            } else {
+                let mut out = Vec::with_capacity(used_partitions.len() * lookup_contents.len());
+                for p in used_partition_list {
+                    let tmp = build_kv_ranges_for_index_join(
+                        Some(&e.ctx.dctx),
+                        &e.ctx.rctx,
+                        p.get_physical_id(),
+                        -1,
+                        lookup_contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc.as_deref_mut(),
+                        st,
+                        mem_tracker,
+                        Some(interrupt_signal),
+                    )?;
+                    out.extend(tmp);
+                }
+                out
+            };
+            // The key ranges should be ordered.
+            kv_ranges.sort_by(|a, b| a.start_key.0.cmp(&b.start_key.0));
+            yield_between_phases().await;
+            return self
+                .build_table_reader_from_kv_ranges(&kv_ctx, e, kv_ranges)
+                .await;
+        }
+
+        let (handles, valid_contents) = dedup_handles(lookup_contents);
+        let mut kv_ranges: Vec<KeyRange> = if !key_col_offsets.is_empty() {
+            let mut locate_key = vec![Datum::default(); pt.cols().len()];
+            let mut out = Vec::with_capacity(valid_contents.len());
+            let eval_ctx = e.ctx.ectx.get_eval_ctx();
+            for content in valid_contents {
+                for (i, data) in content.keys.iter().enumerate() {
+                    locate_key[key_col_offsets[i]] = data.clone();
+                }
+                let p = match pt.get_partition_by_row(eval_ctx.as_ref(), &locate_key) {
+                    Ok(p) => p,
+                    Err(err) if ErrNoPartitionForGivenValue.equal(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+                let pid = p.get_physical_id();
+                if !used_partitions.contains(&pid) {
+                    continue;
+                }
+                let handle = Handle::Int(IntHandle(content.keys[0].get_int64()));
+                let (ranges, _) = table_handles_to_kv_ranges(pid, &[handle]);
+                out.extend(ranges);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(used_partition_list.len() * handles.len());
+            for p in used_partition_list {
+                let (ranges, _) = table_handles_to_kv_ranges(p.get_physical_id(), &handles);
+                out.extend(ranges);
+            }
+            out
+        };
+
+        // The key ranges should be ordered.
+        kv_ranges.sort_by(|a, b| a.start_key.0.cmp(&b.start_key.0));
+        yield_between_phases().await;
+        self.build_table_reader_from_kv_ranges(&kv_ctx, e, kv_ranges)
+            .await
     }
 
     /// buildTableReaderFromKvRanges: the table reader over `ranges`.
@@ -5245,12 +5582,14 @@ impl DataReaderBuilder {
     /// The index reader of a task: the prepared reader's copy opened over the task's kv
     /// ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildIndexReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12; a time-sliced yield between building the ranges and opening the reader, N3 §3.1 item 5 [M-GOCTX])
+    // go: dataReaderBuilder.buildIndexReaderForIndexJoin L2 (the no-range reader and condition-pruned partitions are prepared pre-open; global index stops at check_no_global_index; a time-sliced yield between building the ranges and opening the reader, N2, N3 §3.1 item 5 [M-GOCTX])
     async fn build_index_reader_for_index_join(
         &self,
+        ctx: &ExecCtx,
         v: &PhysicalIndexReader,
         mut e: IndexReaderExecutor,
         use_dynamic_partition_prune: bool,
+        part_state: Option<IndexJoinPartState>,
         lookup_contents: &[IndexJoinLookUpContent<'_>],
         index_ranges: &mut [Range],
         key_off2_idx_off: &[isize],
@@ -5283,35 +5622,72 @@ impl DataReaderBuilder {
             return Ok(Box::new(e));
         }
 
-        let is_global = v
-            .index_plans
-            .first()
-            .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
-            .is_some_and(|is| is.index.global);
-        if is_global {
-            // glue: stub, blocked-by:D09.12 (getPartitionIDsAfterPruning of a global index on an index join's inner side)
-            return Err(blocked(
-                "D09.12",
-                "a global index on an index join's inner side",
-            ));
+        if let Some(tbl) = e.table.as_ref() {
+            let idx = v
+                .index_plans
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+                .map(|is| is.index.as_ref());
+            check_no_global_index(tbl.meta(), idx)?;
         }
-        prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
-        Err(blocked(
-            "D09.12",
-            "partition pruning of an index join's inner side",
-        ))
+        let part_state = part_state.ok_or_else(|| {
+            Error::plain("buildIndexReaderForIndexJoin: missing prepared partition state")
+        })?;
+        let InnerPartitionPruneResult {
+            used_partitions: used_partition,
+            can_prune,
+            content_pos,
+        } = prune_partition_for_inner_executor(e.ctx.ectx.as_ref(), &part_state, lookup_contents)?;
+        if !used_partition.is_empty() {
+            if can_prune {
+                let range_map = build_index_range_for_each_partition(
+                    &e.ctx.rctx,
+                    &used_partition,
+                    &content_pos,
+                    lookup_contents,
+                    index_ranges,
+                    key_off2_idx_off,
+                    cwc,
+                    st,
+                )?;
+                e.partitions = used_partition;
+                e.ranges = index_ranges.to_vec();
+                e.part_range_map = range_map;
+            } else {
+                e.partitions = used_partition;
+                e.ranges = build_ranges_for_index_join(
+                    &e.ctx.rctx,
+                    lookup_contents,
+                    index_ranges,
+                    key_off2_idx_off,
+                    cwc,
+                    st,
+                )?;
+            }
+            yield_between_phases().await;
+            e.open_impl(ctx).await?;
+            return Ok(Box::new(e));
+        }
+        let mut ret = TableDualExec {
+            base: e.base.clone_without_children(),
+            num_dual_rows: 0,
+            num_returned: 0,
+        };
+        ret.open(ctx).await?;
+        Ok(Box::new(ret))
     }
 
     /// The index lookup reader of a task: the prepared reader's copy opened over the task's
     /// kv ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildIndexLookUpReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12; a time-sliced yield between building the ranges and opening the reader, N3 §3.1 item 5 [M-GOCTX])
+    // go: dataReaderBuilder.buildIndexLookUpReaderForIndexJoin L2 (the no-range reader and condition-pruned partitions are prepared pre-open; global index stops at check_no_global_index; a time-sliced yield between building the ranges and opening the reader, N2, N3 §3.1 item 5 [M-GOCTX])
     async fn build_index_look_up_reader_for_index_join(
         &self,
         ctx: &ExecCtx,
         v: &PhysicalIndexLookUpReader,
         mut e: IndexLookUpExecutor,
         use_dynamic_partition_prune: bool,
+        part_state: Option<IndexJoinPartState>,
         lookup_contents: &[IndexJoinLookUpContent<'_>],
         index_ranges: &mut [Range],
         key_off2_idx_off: &[isize],
@@ -5354,23 +5730,63 @@ impl DataReaderBuilder {
             return Ok(Box::new(e));
         }
 
-        let is_global = v
+        let idx = v
             .index_plans
             .first()
             .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
-            .is_some_and(|is| is.index.global);
-        if is_global {
-            // glue: stub, blocked-by:D09.12 (getPartitionIDsAfterPruning of a global index on an index join's inner side)
-            return Err(blocked(
-                "D09.12",
-                "a global index on an index join's inner side",
-            ));
+            .map(|is| is.index.as_ref());
+        check_no_global_index(tb_info, idx)?;
+
+        let part_state = part_state.ok_or_else(|| {
+            Error::plain("buildIndexLookUpReaderForIndexJoin: missing prepared partition state")
+        })?;
+        let InnerPartitionPruneResult {
+            used_partitions: used_partition,
+            can_prune,
+            content_pos,
+        } = prune_partition_for_inner_executor(
+            e.ctx.table_ctx.ectx.as_ref(),
+            &part_state,
+            lookup_contents,
+        )?;
+        if !used_partition.is_empty() {
+            if can_prune {
+                let range_map = build_index_range_for_each_partition(
+                    &e.ctx.table_ctx.rctx,
+                    &used_partition,
+                    &content_pos,
+                    lookup_contents,
+                    index_ranges,
+                    key_off2_idx_off,
+                    cwc,
+                    st,
+                )?;
+                e.pruned_partitions = used_partition;
+                e.ranges = index_ranges.to_vec();
+                e.partition_range_map = range_map;
+            } else {
+                e.pruned_partitions = used_partition;
+                e.ranges = build_ranges_for_index_join(
+                    &e.ctx.table_ctx.rctx,
+                    lookup_contents,
+                    index_ranges,
+                    key_off2_idx_off,
+                    cwc,
+                    st,
+                )?;
+            }
+            e.partition_table_mode = true;
+            yield_between_phases().await;
+            e.open(ctx).await?;
+            return Ok(Box::new(e));
         }
-        prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
-        Err(blocked(
-            "D09.12",
-            "partition pruning of an index join's inner side",
-        ))
+        let mut ret = TableDualExec {
+            base: e.base.clone_without_children(),
+            num_dual_rows: 0,
+            num_returned: 0,
+        };
+        ret.open(ctx).await?;
+        Ok(Box::new(ret))
     }
 
     /// The projection over a task's inner executor. Go's deferred recover (for a failpoint's
@@ -5508,18 +5924,22 @@ pub fn dedup_handles<'c, 'a>(
 
 /// buildRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
 // go: buildRangesForIndexJoin L2 (the compare filters' evaluation state is passed in [N4])
-pub fn build_ranges_for_index_join(
+pub fn build_ranges_for_index_join<'a, C: Borrow<IndexJoinLookUpContent<'a>>>(
     rctx: &RangerContext,
-    lookup_contents: &[IndexJoinLookUpContent<'_>],
+    lookup_contents: &[C],
     ranges: &mut [Range],
     key_off2_idx_off: &[isize],
     mut cwc: Option<&mut ColWithCmpFuncManager>,
     st: &EvalState,
 ) -> Result<Vec<Range>, Error> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut ret_ranges = Vec::with_capacity(ranges.len() * lookup_contents.len());
     let last_pos = ranges[0].low_val.len() - 1;
     let mut tmp_datum_ranges = Vec::with_capacity(lookup_contents.len());
     for content in lookup_contents {
+        let content = content.borrow();
         for ran in ranges.iter_mut() {
             for (key_off, &idx_off) in key_off2_idx_off.iter().enumerate() {
                 ran.low_val[idx_off as usize] = content.keys[key_off].clone();
@@ -5556,12 +5976,12 @@ pub fn build_ranges_for_index_join(
 /// buildKvRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
 #[allow(clippy::too_many_arguments)]
 // go: buildKvRangesForIndexJoin L2 (the compare filters' evaluation state is passed in; failpoint testIssue49033 not ported [N4, M-MEM])
-pub fn build_kv_ranges_for_index_join(
+pub fn build_kv_ranges_for_index_join<'a, C: Borrow<IndexJoinLookUpContent<'a>>>(
     dctx: Option<&DistSQLContext>,
     pctx: &RangerContext,
     table_id: i64,
     index_id: i64,
-    lookup_contents: &[IndexJoinLookUpContent<'_>],
+    lookup_contents: &[C],
     ranges: &mut [Range],
     key_off2_idx_off: &[isize],
     mut cwc: Option<&mut ColWithCmpFuncManager>,
@@ -5577,6 +5997,7 @@ pub fn build_kv_ranges_for_index_join(
     let last_pos = ranges[0].low_val.len() - 1;
     let mut tmp_datum_ranges = Vec::with_capacity(lookup_contents.len());
     for content in lookup_contents {
+        let content = content.borrow();
         for ran in ranges.iter_mut() {
             for (key_off, &idx_off) in key_off2_idx_off.iter().enumerate() {
                 ran.low_val[idx_off as usize] = content.keys[key_off].clone();
@@ -6078,5 +6499,133 @@ mod tests {
         assert_eq!(handles[1].int_value(), 4);
         assert_eq!(valid.len(), 2);
         assert_eq!(valid[1].keys[0].get_int64(), 4);
+    }
+
+    #[test]
+    fn index_join_inner_partition_pruning_and_per_partition_ranges() {
+        tidb_planner::register_expression_hooks();
+        let make_col = |id: i64, name: &str, offset: isize| {
+            let mut ft = new_field_type(tidb_base::mysql::TypeLong);
+            ft.set_flen(11);
+            Arc::new(ColumnInfo {
+                id,
+                name: tidb_parser::model::CIStr::new(name),
+                offset,
+                field_type: ft,
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            })
+        };
+        let def = |id: i64, name: &str, lt: &str| tidb_model::PartitionDefinition {
+            id,
+            name: tidb_parser::model::CIStr::new(name),
+            less_than: Some(vec![lt.to_owned()]),
+            ..Default::default()
+        };
+        let tbl_info = Arc::new(TableInfo {
+            id: 77,
+            dbid: 1,
+            name: tidb_parser::model::CIStr::new("t_part_ij"),
+            columns: Some(vec![make_col(1, "a", 0), make_col(2, "b", 1)]),
+            state: tidb_model::StatePublic,
+            version: 5,
+            max_column_id: 3,
+            partition: Some(Box::new(tidb_model::PartitionInfo {
+                type_: tidb_parser::model::PartitionTypeRange,
+                expr: "`a`".to_owned(),
+                enable: true,
+                num: 3,
+                definitions: Some(vec![
+                    def(101, "p0", "10"),
+                    def(102, "p1", "20"),
+                    def(103, "p2", "30"),
+                ]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let tbl = tidb_infoschema::tables::table_from_meta(Default::default(), tbl_info).unwrap();
+        let pt = tbl.get_partitioned_table().unwrap();
+
+        // get_partition_key_col_offsets:
+        assert_eq!(get_partition_key_col_offsets(&[1], pt).unwrap(), vec![0]);
+        assert_eq!(
+            get_partition_key_col_offsets(&[2, 1], pt).unwrap(),
+            vec![1, 0]
+        );
+        assert!(get_partition_key_col_offsets(&[2], pt).unwrap().is_empty());
+        assert!(
+            get_partition_key_col_offsets(&[999], pt)
+                .unwrap()
+                .is_empty()
+        );
+
+        let s = MockSession::new(1);
+        let ectx = s.get_expr_ctx();
+        let rctx = s.get_ranger_ctx();
+
+        // Condition pruning kept p0 (101) and p2 (103), excluding p1 (102).
+        let part_state = IndexJoinPartState {
+            tbl: Arc::clone(&tbl),
+            pruned_partitions: vec![
+                pt.get_partition(101).unwrap(),
+                pt.get_partition(103).unwrap(),
+            ],
+        };
+        let make_lc = |k: i64, col_ids: &[i64]| {
+            let mut lc = lookup_content(&[k]);
+            lc.key_col_ids = Arc::from(col_ids.to_vec());
+            lc
+        };
+
+        // Lookup keys: 5 -> p0 (101), 15 -> p1 (102, filtered out by cond prune),
+        // 25 -> p2 (103), 50 -> ErrNoPartitionForGivenValue (skipped cleanly).
+        let contents = vec![
+            make_lc(5, &[1]),
+            make_lc(15, &[1]),
+            make_lc(25, &[1]),
+            make_lc(50, &[1]),
+        ];
+        let res =
+            prune_partition_for_inner_executor(ectx.as_ref(), &part_state, &contents).unwrap();
+        assert!(res.can_prune);
+        let pids: Vec<i64> = res
+            .used_partitions
+            .iter()
+            .map(|p| p.get_physical_id())
+            .collect();
+        assert_eq!(pids, vec![101, 103]);
+        assert_eq!(res.content_pos, vec![101, 102, 103, 0]);
+
+        let mut base_ranges = vec![generate_index_range(&[0])];
+        let range_map = build_index_range_for_each_partition(
+            &rctx,
+            &res.used_partitions,
+            &res.content_pos,
+            &contents,
+            &mut base_ranges,
+            &[0],
+            None,
+            &EvalState::new(),
+        )
+        .unwrap();
+        assert_eq!(range_map.len(), 2);
+        assert_eq!(range_map[&101].len(), 1);
+        assert_eq!(range_map[&101][0].low_val[0].get_int64(), 5);
+        assert_eq!(range_map[&103].len(), 1);
+        assert_eq!(range_map[&103][0].low_val[0].get_int64(), 25);
+
+        // Non-partition join key (col b = id 2): cannot prune per row, keeps cond_prune_result.
+        let non_part_contents = vec![make_lc(7, &[2])];
+        let res2 =
+            prune_partition_for_inner_executor(ectx.as_ref(), &part_state, &non_part_contents)
+                .unwrap();
+        assert!(!res2.can_prune);
+        assert_eq!(res2.used_partitions.len(), 2);
+
+        // Empty lookup contents: returns empty used_partitions.
+        let res3 = prune_partition_for_inner_executor(ectx.as_ref(), &part_state, &[]).unwrap();
+        assert!(!res3.can_prune);
+        assert!(res3.used_partitions.is_empty());
     }
 }
