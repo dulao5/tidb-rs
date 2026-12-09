@@ -4667,3 +4667,71 @@ fn view_with_uncorrelated_exists_and_definer_runs_end_to_end() {
     let err = run_text(&mut ps, "SELECT vid FROM v_exists_revoked").unwrap_err();
     assert_eq!(err.code(), 1356, "expected 1356 ErrViewInvalid, got {err}");
 }
+
+/// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` and ODBC `{d/t/ts '...'}` literals (D08.7 TIME1)
+/// run on the new stack with Go v8.5.8 exact values, `FieldType` metadata, and `NO_ZERO_DATE` errors.
+#[test]
+fn temporal_literals_run_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{
+        BinaryFlag, ModeNoZeroDate, NotNullFlag, TypeDate, TypeDatetime, TypeDuration,
+    };
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT DATE '2020-01-02', TIME '12:34:56.78', TIMESTAMP '2020-01-02 03:04:05.123456'",
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            "2020-01-02",
+            "12:34:56.78",
+            "2020-01-02 03:04:05.123456"
+        ]]
+    );
+    assert_eq!(cols.len(), 3);
+    assert_eq!(cols[0].tp, TypeDate);
+    assert_eq!(cols[0].decimal, 0);
+    assert_eq!(cols[1].tp, TypeDuration);
+    assert_eq!(cols[1].decimal, 2);
+    assert_eq!(cols[2].tp, TypeDatetime);
+    assert_eq!(cols[2].decimal, 6);
+    for c in &cols {
+        assert_ne!(c.flag & (BinaryFlag as u32), 0);
+        assert_ne!(c.flag & (NotNullFlag as u32), 0);
+    }
+
+    // ODBC escape syntax lowers to the same DateLiteral / TimeLiteral / TimestampLiteral builtins.
+    let (_cols2, rows2) = run_text(
+        &mut s,
+        "SELECT {d '2020-01-02'}, {t '12:34:56.78'}, {ts '2020-01-02 03:04:05.123456'}",
+    )
+    .unwrap();
+    assert_eq!(rows2, rows);
+
+    // Pattern-matching invalid calendar date and non-matching string both fail with 1292 ErrWrongValue.
+    let err = run_text(&mut s, "SELECT DATE '2023-02-29'").unwrap_err();
+    assert_eq!(err.code(), 1292, "expected 1292 ErrWrongValue, got {err}");
+    let err2 = run_text(&mut s, "SELECT DATE 'abc'").unwrap_err();
+    assert_eq!(err2.code(), 1292, "expected 1292 ErrWrongValue, got {err2}");
+
+    // Zero date succeeds when NO_ZERO_DATE is off, and fails with 1292 when NO_ZERO_DATE is set.
+    s.vars_mut().sql_mode = 0;
+    let (_zcols, zrows) = run_text(&mut s, "SELECT DATE '0000-00-00'").unwrap();
+    assert_eq!(zrows, vec![vec!["0000-00-00"]]);
+
+    s.vars_mut().sql_mode = ModeNoZeroDate.0;
+    let mut rs = block_on(s.execute_stmt(
+        parse("SELECT DATE '0000-00-00'"),
+        "SELECT DATE '0000-00-00'",
+    ))
+    .unwrap()
+    .expect("a result set");
+    let mut chk = rs.new_chunk().unwrap();
+    let zerr = block_on(rs.next(&mut s, &mut chk)).unwrap_err();
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(zerr.code(), 1292, "expected 1292 ErrWrongValue, got {zerr}");
+}

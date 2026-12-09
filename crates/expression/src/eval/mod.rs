@@ -350,6 +350,12 @@ pub enum SigExtra {
     /// `timeOp`/`durationOp`, chosen by `addSubDateFunctionClass.getFunction`; their `Clone`
     /// copies them.
     DateArith(crate::builtin_time::DateArithFns),
+    /// Parsed `types.Time` literal of `builtinDateLiteralSig` / `builtinTimestampLiteralSig`
+    /// (D08.7 TIME1); their `Clone` copies it.
+    TimeLiteral(tidb_types::time::Time),
+    /// Parsed `types.Duration` literal of `builtinTimeLiteralSig` (D08.7 TIME1); its `Clone`
+    /// copies it.
+    DurationLiteral(tidb_types::time::Duration),
 }
 
 impl PartialEq for SigExtra {
@@ -403,6 +409,8 @@ impl PartialEq for SigExtra {
                 },
             ) => a0 == b0 && a1 == b1 && a2 == b2,
             (SigExtra::DateArith(a), SigExtra::DateArith(b)) => a == b,
+            (SigExtra::TimeLiteral(a), SigExtra::TimeLiteral(b)) => a == b,
+            (SigExtra::DurationLiteral(a), SigExtra::DurationLiteral(b)) => a == b,
             _ => false,
         }
     }

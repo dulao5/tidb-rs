@@ -2320,3 +2320,108 @@ pub static builtinAddSubDateDurationAnyAsDatetimeSig: SigDesc = SigDesc {
     drivers: ADD_SUB_DATE_DURATION_ANY_AS_DATETIME,
     args_fallback: crate::eval::ArgsFallback::OwnArgs(add_sub_date_duration_any_as_datetime_vec),
 };
+
+// ---------------------------------------------------------------- Shared D08.7 helpers
+
+/// RE2 `\s` character class (`[\t\n\f\r ]`), matching Go `regexp`.
+// glue: RE2 ASCII whitespace predicate for builtin_time.go regex matchers
+#[inline]
+pub(crate) fn is_re2_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+}
+
+/// Match `0*\d{min_d, max_d}` against the entire leading ASCII-digit run of `s`.
+// glue: RE2 `0*\d{min,max}` digit-run matcher for builtin_time.go regex matchers
+pub(crate) fn consume_zero_padded_digits(s: &[u8], min_d: usize, max_d: usize) -> Option<&[u8]> {
+    let run_len = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    if run_len < min_d {
+        return None;
+    }
+    let zeros = s[..run_len].iter().take_while(|&&b| b == b'0').count();
+    if run_len - zeros > max_d {
+        return None;
+    }
+    Some(&s[run_len..])
+}
+
+/// Match `0*\d{0,3}(:0*\d{1,2}){0,2}` against all of `s`.
+// glue: helper for RE2 durationPattern matcher
+fn match_duration_hms(s: &[u8]) -> bool {
+    let Some(mut rest) = consume_zero_padded_digits(s, 0, 3) else {
+        return false;
+    };
+    for _ in 0..2 {
+        if let Some(after_colon) = rest.strip_prefix(b":") {
+            let Some(next) = consume_zero_padded_digits(after_colon, 1, 2) else {
+                return false;
+            };
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    rest.is_empty()
+}
+
+/// Exact matcher for Go `durationPattern`:
+/// `^\s*[-]?(((\d{1,2}\s+)?0*\d{0,3}(:0*\d{1,2}){0,2})|(\d{1,7}))?(\.\d*)?\s*$`.
+// glue: fixed RE2 matcher for durationPattern (pkg/expression/builtin_time.go:67)
+fn match_duration_pattern(s: &[u8]) -> bool {
+    let mut s = s;
+    while let Some(&first) = s.first() {
+        if is_re2_space(first) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_prefix(b"-") {
+        s = rest;
+    }
+    while let Some(&last) = s.last() {
+        if is_re2_space(last) {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let body = if let Some(dot) = s.iter().position(|&b| b == b'.') {
+        if !s[dot + 1..].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        &s[..dot]
+    } else {
+        s
+    };
+    if body.is_empty() {
+        return true;
+    }
+    if body.len() <= 7 && body.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if match_duration_hms(body) {
+        return true;
+    }
+    for dlen in 1..=2 {
+        if body.len() > dlen
+            && body[..dlen].iter().all(u8::is_ascii_digit)
+            && is_re2_space(body[dlen])
+        {
+            let ws_end = dlen
+                + body[dlen..]
+                    .iter()
+                    .take_while(|&&b| is_re2_space(b))
+                    .count();
+            if match_duration_hms(&body[ws_end..]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// isDuration returns a boolean indicating whether the str matches the format of duration.
+// go: isDuration L1
+pub(crate) fn is_duration(str: &[u8]) -> bool {
+    match_duration_pattern(str)
+}
