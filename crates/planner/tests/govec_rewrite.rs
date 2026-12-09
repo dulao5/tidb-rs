@@ -48,14 +48,14 @@ use tidb_types::datum::{self as dm, Datum};
 /// - D09.4: GROUPING(); D09.6: subqueries; D09.15: DEFAULT() and VALUES().
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
 ///   (string functions; time functions; IF / IFNULL / NULLIF, ...): the rewriter
-///   builds the call, the registry stops it. LIKE, SUBSTRING/SUBSTR/MID, IN, CASE, ROW,
-///   EXTRACT, DATE_ADD / DATE_SUB, and user variables (`@a`, `@a := ...`) compare against Go
-///   since their function classes are ported (a CASE record that also calls a string function
-///   is now stopped at that function, D08.6).
+///   builds the call, the registry stops it. LIKE, SUBSTRING/SUBSTR/MID, CONCAT/CONCAT_WS,
+///   IN, CASE, ROW, EXTRACT, DATE_ADD / DATE_SUB, and user variables (`@a`, `@a := ...`)
+///   compare against Go since their function classes are ported (a CONCAT record that also
+///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("D08.6", 136),
+    ("D08.6", 101),
     ("D08.7", 14),
-    ("D08.9", 126),
+    ("D08.9", 130),
     ("D09.15", 4),
     ("D09.4", 2),
     ("D09.6", 4),

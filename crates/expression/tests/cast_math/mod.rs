@@ -37,6 +37,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zsubstring.go`: batch 1's "arbuild" under its own op name;
         // their clones are "mathclone" records.
         "substringbuild" => super::cast_arith::exec("arbuild", p),
+        // CONCAT / CONCAT_WS (the string functions, D08.6 STR1),
+        // `govec/domains/cast_zconcat.go`: batch 1's "arbuild" under its own op name;
+        // their clones are "mathclone" records.
+        "concatbuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),

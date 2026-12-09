@@ -707,6 +707,9 @@ fn pb_dump(e: &Expr) -> Value {
                     "cannotConvertStringAsWarning",
                     cannot_convert_string_as_warning
                 ]]),
+                SigExtra::MaxAllowedPacket { max_allowed_packet } => {
+                    json!([["maxAllowedPacket", max_allowed_packet]])
+                }
                 _ => json!([]),
             };
             json!({"f": [f.func_name.o, f.function.sig.name, ft_dump(f.ret_type()), args,

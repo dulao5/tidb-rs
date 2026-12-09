@@ -3,7 +3,9 @@
 //!
 //! String functions (`pkg/expression/builtin_string.go`, block D08.6,
 //! `specs/D08.6-string-funcs/spec.md`):
-//! - `SetBinFlagOrBinStr`
+//! - `SetBinFlagOrBinStr`, `addBinFlag`
+//! - `CONCAT` / `CONCAT_WS`: `concatFunctionClass`, `concatWSFunctionClass`,
+//!   `builtinConcatSig`, `builtinConcatWSSig` (STR1)
 //! - `SUBSTRING` / `SUBSTR` / `MID`: `substringFunctionClass` and its four signatures
 //!   `builtinSubstring2ArgsSig`, `builtinSubstring2ArgsUTF8Sig`, `builtinSubstring3ArgsSig`,
 //!   `builtinSubstring3ArgsUTF8Sig` with their row and vector versions.
@@ -15,7 +17,7 @@ use std::sync::Arc;
 
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::decode_rune;
-use tidb_base::{Error, errors, mysql};
+use tidb_base::{Error, errors, log_debug, mysql};
 use tidb_parser::types::{ETInt, ETString, EvalType, FieldType};
 use tidb_types::etc::{is_binary_str, is_non_binary_str};
 use tidb_types::field_type::set_bin_chs_cln_flag;
@@ -24,7 +26,8 @@ use crate::ast_funcs as ast;
 use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
 use crate::builtin_registry::FunctionClass;
 use crate::context::{BuildContext, EvalContext};
-use crate::eval::{BuiltinFunc, SigDesc, SigView};
+use crate::errors::handle_allowed_packet_overflowed;
+use crate::eval::{Args, BuiltinFunc, SigDesc, SigExtra, SigView};
 use crate::expression::ExprRef;
 use tidb_expression_macros::eval_fn;
 
@@ -43,6 +46,226 @@ pub fn set_bin_flag_or_bin_str(arg_tp: &FieldType, res_tp: &mut FieldType) {
         res_tp.add_flag(mysql::BinaryFlag);
     }
 }
+
+/// `addBinFlag` adds the binary flag to `tp` if its charset is binary.
+// go: addBinFlag L1
+pub(crate) fn add_bin_flag(tp: &mut FieldType) {
+    let arg_tp = tp.clone();
+    set_bin_flag_or_bin_str(&arg_tp, tp);
+}
+
+/// Reads `maxAllowedPacket` from `SigExtra::MaxAllowedPacket`.
+// glue: field read of SigExtra::MaxAllowedPacket (D08.1 spec §3.5 (a))
+#[inline]
+pub(crate) fn max_allowed_packet_of(f: &BuiltinFunc) -> u64 {
+    match f.extra {
+        SigExtra::MaxAllowedPacket { max_allowed_packet } => max_allowed_packet,
+        _ => unreachable!("expected SigExtra::MaxAllowedPacket on {}", f.sig.name),
+    }
+}
+
+/// `concatFunctionClass`.
+#[derive(Debug)]
+pub struct ConcatFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `concat`.
+pub static CONCAT_CLASS: ConcatFunctionClass = ConcatFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Concat,
+        min_args: 1,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for ConcatFunctionClass {
+    // go: concatFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let arg_tps = vec![ETString; args.len()];
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &arg_tps)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let tp = Arc::make_mut(&mut bf.tp);
+        add_bin_flag(tp);
+        tp.set_flen(0);
+        for (i, arg) in bf.args.iter().enumerate() {
+            let arg_type = arg.get_type(&*eval_ctx);
+            if arg_type.get_flen() < 0 {
+                tp.set_flen(mysql::MaxBlobWidth);
+                log_debug!(
+                    "unexpected `Flen` value(-1) in CONCAT's args",
+                    "arg's index" => i,
+                );
+            }
+            tp.set_flen(tp.get_flen() + arg_type.get_flen());
+        }
+        if tp.get_flen() >= mysql::MaxBlobWidth {
+            tp.set_flen(mysql::MaxBlobWidth);
+        }
+        bf.extra = SigExtra::MaxAllowedPacket {
+            max_allowed_packet: eval_ctx.get_max_allowed_packet(),
+        };
+        Ok(bf.with_sig(&builtinConcatSig))
+    }
+}
+
+/// evalString evals `CONCAT(str1, str2, ...)`.
+// go: builtinConcatSig.evalString L1
+// go: builtinConcatSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinConcatSig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinConcatSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String))]
+pub fn concat(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let max_allowed_packet = max_allowed_packet_of(f);
+    for i in 0..args.len() {
+        let Some(d) = args.string(ctx, i)? else {
+            return Ok(None);
+        };
+        if (out.len() + d.len()) as u64 > max_allowed_packet {
+            handle_allowed_packet_overflowed(ctx, "concat", max_allowed_packet)?;
+            return Ok(None);
+        }
+        out.extend_from_slice(&d);
+    }
+    Ok(Some(()))
+}
+
+/// `builtinConcatSig` (go-tipb `ScalarFuncSig_Concat` = 7006).
+pub static builtinConcatSig: SigDesc = SigDesc {
+    name: "builtinConcatSig",
+    pb_code: 7006,
+    vectorized: true,
+    drivers: CONCAT,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `concatWSFunctionClass`.
+#[derive(Debug)]
+pub struct ConcatWSFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `concat_ws`.
+pub static CONCAT_WS_CLASS: ConcatWSFunctionClass = ConcatWSFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::ConcatWS,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for ConcatWSFunctionClass {
+    // go: concatWSFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let arg_tps = vec![ETString; args.len()];
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &arg_tps)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(0);
+        add_bin_flag(tp);
+        for (i, arg) in bf.args.iter().enumerate() {
+            if i != 0 {
+                let arg_type = arg.get_type(&*eval_ctx);
+                if arg_type.get_flen() < 0 {
+                    tp.set_flen(mysql::MaxBlobWidth);
+                    log_debug!(
+                        "unexpected `Flen` value(-1) in CONCAT_WS's args",
+                        "arg's index" => i,
+                    );
+                }
+                tp.set_flen(tp.get_flen() + arg_type.get_flen());
+            }
+        }
+        let seps_len = (bf.args.len() as i64 - 2) as isize;
+        let sep_flen = bf.args[0].get_type(&*eval_ctx).get_flen();
+        tp.set_flen(tp.get_flen() + seps_len * sep_flen);
+        if tp.get_flen() >= mysql::MaxBlobWidth {
+            tp.set_flen(mysql::MaxBlobWidth);
+        }
+        bf.extra = SigExtra::MaxAllowedPacket {
+            max_allowed_packet: eval_ctx.get_max_allowed_packet(),
+        };
+        Ok(bf.with_sig(&builtinConcatWSSig))
+    }
+}
+
+/// evalString evals `CONCAT_WS(separator, str1, str2, ...)`.
+///
+/// Both row and vector paths count separator length on argument index `i > 1` (matching Go's row
+/// path and MySQL; Go v8.5.8's `vecEvalString` checks row index `i > 1` by mistake, #969 / R65).
+// go: builtinConcatWSSig.evalString L1
+// go: builtinConcatWSSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinConcatWSSig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL; fixes #969 / R65)
+// go: builtinConcatWSSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String))]
+pub fn concat_ws(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let max_allowed_packet = max_allowed_packet_of(f);
+    let n = args.len();
+    let sep = if n > 0 {
+        let Some(val) = args.string(ctx, 0)? else {
+            // If the separator is NULL, the result is NULL.
+            return Ok(None);
+        };
+        val.into_owned()
+    } else {
+        Vec::new()
+    };
+    let mut target_length: usize = 0;
+    let mut has_part = false;
+    for i in 1..n {
+        let Some(val) = args.string(ctx, i)? else {
+            // CONCAT_WS() does not skip empty strings, only NULL values after the separator.
+            continue;
+        };
+        target_length += val.len();
+        if i > 1 {
+            target_length += sep.len();
+        }
+        if target_length as u64 > max_allowed_packet {
+            handle_allowed_packet_overflowed(ctx, "concat_ws", max_allowed_packet)?;
+            return Ok(None);
+        }
+        if has_part {
+            out.extend_from_slice(&sep);
+        }
+        out.extend_from_slice(&val);
+        has_part = true;
+    }
+    Ok(Some(()))
+}
+
+/// `builtinConcatWSSig` (go-tipb `ScalarFuncSig_ConcatWS` = 7007).
+pub static builtinConcatWSSig: SigDesc = SigDesc {
+    name: "builtinConcatWSSig",
+    pb_code: 7007,
+    vectorized: true,
+    drivers: CONCAT_WS,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
 
 /// `substringFunctionClass`.
 #[derive(Debug)]

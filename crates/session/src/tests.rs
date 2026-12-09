@@ -5461,10 +5461,15 @@ fn prepare_stmt_and_execute_respect_session_sql_mode() {
     s.drop_prepared_stmt(nbe.stmt_id).unwrap();
 
     s.vars_mut().sql_mode = ModePipesAsConcat.0;
-    let concat = block_on(s.prepare_stmt("SELECT 'a' || 'b'")).err().unwrap();
-    // `concatFunctionClass` is not ported (D08.6) -> prepare reaches rewriter and stops cleanly
-    // instead of preparing `OR`.
-    assert_eq!(blocked_by(&concat), Some("D08.6"), "{concat}");
+    let concat = block_on(s.prepare_stmt("SELECT 'a' || 'b'")).unwrap();
+    let mut rs = block_on(s.execute_prepared_stmt(concat.stmt_id, vec![]))
+        .unwrap()
+        .expect("result set");
+    let mut chk = rs.new_chunk().unwrap();
+    block_on(rs.next(&mut s, &mut chk)).unwrap();
+    assert_eq!(chk.get_row(0).get_string(0), b"ab");
+    block_on(rs.close(&mut s)).unwrap();
+    s.drop_prepared_stmt(concat.stmt_id).unwrap();
 }
 
 #[test]
