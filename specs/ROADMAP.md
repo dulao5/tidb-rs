@@ -155,7 +155,7 @@
 | L1 | D04.1 | 权限检查与认证。注：`crates/mysql-protocol` 中 PoC 手写的 scramble（`auth.rs`）要换成 `parser/auth` 认证插件（`mysql_native_password.go`、`caching_sha2.go`、`tidb_sm3.go`）的忠实移植（D02.3 spec §2） | 3,557 | 8 | D01.5(20) |
 | L1 | D06.6 | infoschema 内存表定义与 cluster 表 | 1,336 | 7 | — |
 | L1 | D08.6 | 字符串函数（含 like、regexp；字符集转换的 `builtin_convert_charset.go` 已移到 D08.8） | 8,001 | 9 | — |
-| L1 | D08.7 | 时间函数 | 8,231 | 2 | — |
+| L1 | [D08.7](D08.7-time-funcs/spec.md) | 时间函数（[切片计划](D08.7-time-funcs/tasks.md)） | 8,231 | 2 | — |
 | L1 | D08.9 | 控制流、信息、杂项、加密、grouping 函数 | 7,958 | 10 | — |
 | L1 | D09.16 | SHOW / ADMIN / SET / SIMPLE / EXPLAIN 等语句的计划构建 | 1,269 | 1 | D09.17(12) |
 | L1 | D13.2 | SQL binding | 1,478 | 9 | — |
