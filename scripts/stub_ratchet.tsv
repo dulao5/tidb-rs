@@ -7,7 +7,7 @@ expr-pushdown	1
 expression	5
 infoschema	10
 observe	2
-planner	224
+planner	223
 poc/session	2
 session	20
 sessionctx	2

@@ -364,9 +364,10 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
 
     // 2. Full SET SESSION_STATES with empty bindings "[]", unknown experimental sysvar
     //    (WARN + continue), exact 64-bit user var & query-info, binary RO stmt (id=7 with
-    //    saved param_types for BIGINT), named text RO stmt (id=9), AND binary/named DML
-    //    prepared statements (id=5, id=6) that must be isolated as tombstones without poisoning
-    //    the rest of the session.
+    //    saved param_types for BIGINT), named text RO stmt (id=9), binary DML stmt (id=8,
+    //    restored as a live prepared stmt per #978 and rejected at EXECUTE), AND binary/named
+    //    unported prepared statements (id=5, id=6) that must be isolated as tombstones without
+    //    poisoning the rest of the session.
     let states_json = r#"{
         "user-var-values": {
             "big": {"k": 1, "i": 9007199254740993}
@@ -380,9 +381,10 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
             "sql_mode": "STRICT_TRANS_TABLES"
         },
         "prepared-stmts": {
-            "5": {"text": "INSERT INTO t VALUES (?)", "db": "test", "types": "CAA="},
-            "6": {"name": "ins_named", "text": "DELETE FROM t", "db": "test"},
+            "5": {"text": "SELECT JSON_EXTRACT(?, '$')", "db": "test", "types": "CAA="},
+            "6": {"name": "ins_named", "text": "CREATE TABLE t2 (a INT)", "db": "test"},
             "7": {"text": "SELECT ? + 10", "db": "test", "types": "CAA="},
+            "8": {"text": "INSERT INTO t VALUES (?)", "db": "test", "types": "CAA="},
             "9": {"name": "ps_ro", "text": "SELECT 99", "db": "test"}
         },
         "prepared-stmt-id": 15,
@@ -434,6 +436,18 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
     assert_eq!(stmt7.get_params_type(), &[0x08, 0x00]);
     assert!(ctx.tombstone_error(7).is_none());
 
+    // Verify restored DML binary stmt id=8 succeeds at restore (not a tombstone per #978),
+    // preserves param_types, and fails at execute (1792 in read-only txn / 1235 outside).
+    let mut stmt8 = ctx.take_statement(8).expect("stmt 8 restored");
+    assert_eq!(stmt8.get_params_type(), &[0x08, 0x00]);
+    assert!(ctx.tombstone_error(8).is_none());
+    let dml_err = stmt8.execute(&mut ctx, Vec::new()).await.err().unwrap();
+    assert!(
+        dml_err.code() == 1792 || blocked_by(&dml_err).is_some(),
+        "restored DML stmt execute must reject with 1792 or blocked-by, got: {dml_err}"
+    );
+    stmt8.close(&mut ctx).await.expect("stmt 8 close succeeds");
+
     // Verify tombstone binary stmt id=5 exists, preserves param_types, fails loudly on execute,
     // and closes cleanly.
     let mut tomb5 = ctx.take_statement(5).expect("tombstone stmt 5 present");
@@ -481,11 +495,11 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
 
     // B6.2: Tombstone prepared statement with empty `param_types` (prepared on Go but never
     // executed before `SHOW SESSION_STATES`) derives `num_params` from `tidb_parser::parse`.
-    let empty_types_tomb_sql = r#"SET SESSION_STATES '{"current-db":"test","prepared-stmt-id":11,"prepared-stmts":{"11":{"text":"INSERT INTO t VALUES (?, ?)","db":"test"}}}'"#;
+    let empty_types_tomb_sql = r#"SET SESSION_STATES '{"current-db":"test","prepared-stmt-id":11,"prepared-stmts":{"11":{"text":"SELECT JSON_EXTRACT(?, ?)","db":"test"}}}'"#;
     let (tomb_stmts, _) = ctx.parse(empty_types_tomb_sql).unwrap();
     ctx.execute_stmt(tomb_stmts.into_iter().next().unwrap())
         .await
-        .expect("prepared-only DML tombstone with empty types should succeed");
+        .expect("prepared-only blocked tombstone with empty types should succeed");
     let tomb11 = ctx.get_statement(11).expect("tombstone 11 present");
     assert_eq!(
         tomb11.num_params(),

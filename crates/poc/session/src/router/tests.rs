@@ -5009,11 +5009,43 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             assert!(r.new.session().vars().in_txn());
             assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
         }
-        let e_prep_w = rt
-            .block_on(r.prepare(&mut p, 17, "INSERT INTO sbtest1 VALUES (1, 1, 'a', 'b')"))
-            .unwrap_err();
-        assert_eq!((e_prep_w.code, e_prep_w.state), (1792, "25006"));
+        // Inside an active new-stack read-only txn, COM_STMT_PREPARE of DML and locking reads
+        // succeeds (matching Go v8.5.8, #978), and COM_STMT_EXECUTE returns 1792 (SQLSTATE 25006)
+        // without ending or corrupting the active transaction.
+        let prep_ins = rt
+            .block_on(r.prepare(&mut p, 17, "INSERT INTO sbtest1 VALUES (?, ?, ?, ?)"))
+            .unwrap();
+        assert_eq!(prep_ins.param_count, 4);
+        assert!(prep_ins.columns.is_empty());
         assert!(r.new.session().vars().in_txn());
+        r.set_execute_raw_params(raw_i64s(&[1, 1, 2, 3]));
+        let e_exec_ins = rt
+            .block_on(r.execute(
+                &mut p,
+                17,
+                vec![int_param(1), int_param(1), int_param(2), int_param(3)],
+            ))
+            .unwrap_err();
+        assert_eq!((e_exec_ins.code, e_exec_ins.state), (1792, "25006"));
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+
+        let prep_lock = rt
+            .block_on(r.prepare(
+                &mut p,
+                18,
+                "SELECT id, c FROM sbtest1 WHERE id = ? FOR UPDATE",
+            ))
+            .unwrap();
+        assert_eq!(prep_lock.param_count, 1);
+        assert_eq!(prep_lock.columns.len(), 2);
+        r.set_execute_raw_params(raw_i64s(&[1]));
+        let e_exec_lock = rt
+            .block_on(r.execute(&mut p, 18, vec![int_param(1)]))
+            .unwrap_err();
+        assert_eq!((e_exec_lock.code, e_exec_lock.state), (1792, "25006"));
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 8. Execute prepared COMMIT -> SERVER_STATUS_IN_TRANS flips 1 -> 0, StartTsGuard drops,
         //    deferred closed stmt 13 is cleaned up, and metric stmt_type is StmtType::Commit.
@@ -7199,9 +7231,9 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
         assert_eq!(Router::candidate(&stmt, false, ""), Ok(()), "{ok}");
     }
 
-    // 2. Unported inner SQL (e.g. INSERT) stops inside PrepareExec::next before registering
-    //    `id`, resets `executor_opened = false`, and returns clean 1235 in both Fallback and
-    //    Strict modes without triggering `"VS1 router bug"`.
+    // 2. Unported inner SQL (e.g. DDL CREATE TABLE) stops inside PrepareExec::next before
+    //    registering `id`, resets `executor_opened = false`, and returns clean 1235 in both
+    //    Fallback and Strict modes without triggering `"VS1 router bug"`.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -7213,9 +7245,9 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
         let err = rt
             .block_on(r.query(
                 &mut p,
-                "PREPARE s_ins FROM 'INSERT INTO sbtest1 VALUES (9)'",
+                "PREPARE s_ddl FROM 'CREATE TABLE sbtest_unported (id INT)'",
             ))
-            .expect_err("PREPARE INSERT must fail with 1235");
+            .expect_err("PREPARE DDL must fail with 1235");
         assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
         assert!(
             !err.message.contains("VS1 router bug"),
@@ -7227,8 +7259,8 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
                 .vars()
                 .state
                 .prepared_stmt_name_to_id
-                .contains_key("s_ins"),
-            "{mode:?}: blocked PREPARE must not leave s_ins registered"
+                .contains_key("s_ddl"),
+            "{mode:?}: blocked PREPARE must not leave s_ddl registered"
         );
 
         // 3. End-to-end text PREPARE / EXECUTE ... USING / DEALLOCATE through Router.
@@ -7454,6 +7486,277 @@ fn show_warnings_resets_last_plan_from_cache_and_binding() {
         assert!(matches!(
             rt.block_on(r.query(&mut p, "COMMIT")).unwrap(),
             Response::Ok { .. }
+        ));
+    }
+}
+
+/// Regression & E2E test for `#978` / `#979`:
+/// - `COM_STMT_PREPARE` and SQL-text `PREPARE` of `SELECT ... FOR UPDATE` (both PointGet and
+///   non-PointGet shapes, plus `NOWAIT`/`WAIT n`/`OF tbl`) succeed with Go-exact column/param
+///   metadata, fail with `1235` at `EXECUTE` outside a txn (and `1792` inside a read-only txn),
+///   and leave the connection usable.
+/// - `COM_STMT_PREPARE` and SQL-text `PREPARE` of parsed DML (`INSERT`/`REPLACE`/`UPDATE`/`DELETE`)
+///   succeed with `columns = []`, exact `param_count`, and `0` warnings, fail with `1235` at
+///   `EXECUTE` outside a txn (`1210` on wrong param count, `1792` inside a read-only txn), and
+///   leave the connection usable.
+#[test]
+fn prepare_locking_reads_and_dml_succeed_with_metadata_and_reject_at_execute() {
+    let int_param = |n: i64| Param {
+        ty: ColumnType::LongLong,
+        unsigned: false,
+        value: Value::Int(n),
+    };
+    let raw_i64s = |vals: &[i64]| {
+        let mut param_types = Vec::with_capacity(vals.len() * 2);
+        let mut param_values = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            param_types.push(tidb_base::mysql::TypeLonglong);
+            param_types.push(0);
+            param_values.extend_from_slice(&v.to_le_bytes());
+        }
+        RawParams {
+            null_bitmap: vec![0; vals.len().div_ceil(8)],
+            param_types,
+            param_values,
+            bound: vec![None; vals.len()],
+        }
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sbtest_is = sbtest_info_schema();
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        tidb_sessionctx::variable::tidb_vars::EnableMDL
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(Arc::clone(&sbtest_is));
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+
+        // 1. Baseline plain SELECT metadata vs SELECT ... FOR UPDATE (PointGet + non-PointGet +
+        //    NOWAIT / WAIT / OF tbl): column metadata and param_count must match byte-for-byte.
+        let plain_pg = rt
+            .block_on(r.prepare(&mut p, 100, "SELECT id, c FROM sbtest1 WHERE id = ?"))
+            .unwrap();
+        for (idx, sql) in [
+            "SELECT id, c FROM sbtest1 WHERE id = ? FOR UPDATE",
+            "SELECT id, c FROM sbtest1 WHERE id = ? FOR UPDATE NOWAIT",
+            "SELECT id, c FROM sbtest1 WHERE id = ? FOR UPDATE WAIT 5",
+            "SELECT id, c FROM sbtest1 WHERE id = ? FOR UPDATE OF sbtest1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stmt_id = 101 + idx as u32;
+            let lock_info = rt.block_on(r.prepare(&mut p, stmt_id, sql)).unwrap();
+            assert_eq!(
+                lock_info.param_count, plain_pg.param_count,
+                "{mode:?} {sql}"
+            );
+            assert_eq!(lock_info.columns, plain_pg.columns, "{mode:?} {sql}");
+            assert_eq!(r.last_stmt().warning_count, 0, "{mode:?} {sql}");
+
+            // EXECUTE outside a transaction must return 1235 (even for PointGet shape).
+            r.set_execute_raw_params(raw_i64s(&[1]));
+            let err = rt
+                .block_on(r.execute(&mut p, stmt_id, vec![int_param(1)]))
+                .unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?} execute {sql}: {err:?}");
+            r.close(&mut p, stmt_id);
+        }
+
+        // Non-PointGet locking read (ORDER BY ... LIMIT 1 FOR UPDATE, TPC-C Delivery shape).
+        let plain_scan = rt
+            .block_on(r.prepare(
+                &mut p,
+                110,
+                "SELECT id, c FROM sbtest1 WHERE id > ? ORDER BY id ASC LIMIT 1",
+            ))
+            .unwrap();
+        let lock_scan = rt
+            .block_on(r.prepare(
+                &mut p,
+                111,
+                "SELECT id, c FROM sbtest1 WHERE id > ? ORDER BY id ASC LIMIT 1 FOR UPDATE",
+            ))
+            .unwrap();
+        assert_eq!(lock_scan.param_count, plain_scan.param_count, "{mode:?}");
+        assert_eq!(lock_scan.columns, plain_scan.columns, "{mode:?}");
+        r.set_execute_raw_params(raw_i64s(&[0]));
+        let err = rt
+            .block_on(r.execute(&mut p, 111, vec![int_param(0)]))
+            .unwrap_err();
+        assert_eq!(err.code, 1235, "{mode:?} non-PointGet execute: {err:?}");
+        r.close(&mut p, 111);
+
+        // Locking read PREPARE still validates tables/columns & LOCK IN SHARE MODE noop as Go does.
+        let e_notbl = rt
+            .block_on(r.prepare(
+                &mut p,
+                112,
+                "SELECT id FROM no_such_tbl WHERE id = ? FOR UPDATE",
+            ))
+            .unwrap_err();
+        assert_eq!(e_notbl.code, 1146, "{mode:?}: {e_notbl:?}");
+        let e_share = rt
+            .block_on(r.prepare(
+                &mut p,
+                113,
+                "SELECT id FROM sbtest1 WHERE id = ? LOCK IN SHARE MODE",
+            ))
+            .unwrap_err();
+        assert_eq!(e_share.code, 1235, "{mode:?}: {e_share:?}");
+
+        // 2. Binary COM_STMT_PREPARE of INSERT / REPLACE / UPDATE / DELETE: 0 columns, exact
+        //    param_count, 0 warnings; EXECUTE -> 1235 outside txn; syntax error -> 1064.
+        let dml_cases = [
+            (
+                120u32,
+                "UPDATE sbtest1 SET c = ? WHERE id = ?",
+                2u16,
+                vec![1i64, 1],
+            ),
+            (
+                121,
+                "INSERT INTO sbtest1 (id, c) VALUES (?, ?), (?, ?)",
+                4,
+                vec![1, 2, 3, 4],
+            ),
+            (
+                122,
+                "REPLACE INTO sbtest1 (id, c) VALUES (?, ?)",
+                2,
+                vec![1, 2],
+            ),
+            (
+                123,
+                "DELETE FROM sbtest1 WHERE (id, c) IN ((?, ?), (?, ?))",
+                4,
+                vec![1, 2, 3, 4],
+            ),
+        ];
+        for (stmt_id, sql, want_params, args) in dml_cases {
+            let info = rt.block_on(r.prepare(&mut p, stmt_id, sql)).unwrap();
+            assert_eq!(info.param_count, want_params, "{mode:?} {sql}");
+            assert!(info.columns.is_empty(), "{mode:?} {sql}");
+            assert_eq!(r.last_stmt().warning_count, 0, "{mode:?} {sql}");
+
+            r.set_execute_raw_params(raw_i64s(&args));
+            let params: Vec<Param> = args.iter().map(|&v| int_param(v)).collect();
+            let err = rt.block_on(r.execute(&mut p, stmt_id, params)).unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?} execute {sql}: {err:?}");
+            r.close(&mut p, stmt_id);
+        }
+        let e_syn = rt
+            .block_on(r.prepare(&mut p, 124, "UPDATE sbtest1 SET"))
+            .unwrap_err();
+        assert_eq!(e_syn.code, 1064, "{mode:?}: {e_syn:?}");
+
+        // R66 (#979): syntactically valid DML referencing a nonexistent table/column defers
+        // table/column/privilege checks from PREPARE (Go 1146/1054/1142) to EXECUTE (1235).
+        let deferred = rt
+            .block_on(r.prepare(
+                &mut p,
+                125,
+                "UPDATE no_such_tbl SET no_such_col = ? WHERE id = ?",
+            ))
+            .unwrap();
+        assert_eq!(deferred.param_count, 2, "{mode:?}");
+        assert!(deferred.columns.is_empty(), "{mode:?}");
+        r.set_execute_raw_params(raw_i64s(&[1, 2]));
+        let deferred_err = rt
+            .block_on(r.execute(&mut p, 125, vec![int_param(1), int_param(2)]))
+            .unwrap_err();
+        assert_eq!(deferred_err.code, 1235, "{mode:?}: {deferred_err:?}");
+        r.close(&mut p, 125);
+
+        // 3. Connection stays completely usable after rejected executes (plain SELECT + prepared).
+        r.set_execute_raw_params(raw_i64s(&[1]));
+        let ok_exec = rt
+            .block_on(r.execute(&mut p, 100, vec![int_param(1)]))
+            .unwrap();
+        assert!(matches!(ok_exec, Response::Encoded(_)), "{mode:?}");
+        let ok_q = rt
+            .block_on(r.query(&mut p, "SELECT id FROM sbtest1 WHERE id = 1"))
+            .unwrap();
+        assert!(matches!(ok_q, Response::Encoded(_)), "{mode:?}");
+
+        // 4. SQL-text PREPARE / EXECUTE ... USING / DEALLOCATE for locking read & DML, both
+        //    outside and inside a read-only transaction (1235 outside, 1792 inside, 1210 on bad
+        //    param count).
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @p1 = 1, @p2 = 2"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(
+                &mut p,
+                "PREPARE s_lock FROM 'SELECT id, c FROM sbtest1 WHERE id = ? FOR UPDATE'"
+            ))
+            .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(
+                &mut p,
+                "PREPARE s_upd FROM 'UPDATE sbtest1 SET c = ? WHERE id = ?'"
+            ))
+            .unwrap(),
+            Response::Ok { .. }
+        ));
+        let e_lock_txt = rt
+            .block_on(r.query(&mut p, "EXECUTE s_lock USING @p1"))
+            .unwrap_err();
+        assert_eq!(e_lock_txt.code, 1235, "{mode:?}: {e_lock_txt:?}");
+        let e_upd_cnt = rt
+            .block_on(r.query(&mut p, "EXECUTE s_upd USING @p1"))
+            .unwrap_err();
+        assert_eq!(e_upd_cnt.code, 8112, "{mode:?}: {e_upd_cnt:?}");
+        let e_upd_txt = rt
+            .block_on(r.query(&mut p, "EXECUTE s_upd USING @p1, @p2"))
+            .unwrap_err();
+        assert_eq!(e_upd_txt.code, 1235, "{mode:?}: {e_upd_txt:?}");
+
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "BEGIN")).unwrap(),
+            Response::Ok { .. }
+        ));
+        let e_lock_ro = rt
+            .block_on(r.query(&mut p, "EXECUTE s_lock USING @p1"))
+            .unwrap_err();
+        assert_eq!(
+            (e_lock_ro.code, e_lock_ro.state),
+            (1792, "25006"),
+            "{mode:?}"
+        );
+        let e_upd_ro = rt
+            .block_on(r.query(&mut p, "EXECUTE s_upd USING @p1, @p2"))
+            .unwrap_err();
+        assert_eq!((e_upd_ro.code, e_upd_ro.state), (1792, "25006"), "{mode:?}");
+        assert!(r.new.session().vars().in_txn(), "{mode:?}");
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "COMMIT")).unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "DEALLOCATE PREPARE s_lock"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "DEALLOCATE PREPARE s_upd"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        // Connection still usable after all of the above.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SELECT 42")).unwrap(),
+            Response::Encoded(_)
         ));
     }
 }

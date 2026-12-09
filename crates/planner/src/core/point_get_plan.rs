@@ -84,6 +84,7 @@ use crate::core::plan::{
 use crate::core::planbuilder::VisitInfo;
 use crate::core::planbuilder::is_for_update_read_select_lock;
 use crate::core::resolve::{ContextRef, NodeW, TableNameW};
+use crate::logicalop::logical_lock::is_supported_select_lock_type;
 use crate::physicalop::{BasePhysicalPlan, PhysicalPlanRef};
 use crate::planctx::PlanCtx;
 use crate::property::{PhysicalProperty, StatsInfo, TaskType};
@@ -1421,25 +1422,6 @@ pub fn try_fast_plan(
         }
         _ => Ok(None),
     }
-}
-
-/// `logicalop.IsSupportedSelectLockType` (`logical_lock.go`, D09.14) checks if the lockType
-/// is supported to acquire pessimsitic locks if necessary.
-// go: pkg/planner/core/operator/logicalop/logical_lock.go IsSupportedSelectLockType L1
-fn is_supported_select_lock_type(lock_type: SelectLockType) -> bool {
-    is_select_for_update_lock_type(lock_type) || is_select_for_share_lock_type(lock_type)
-}
-
-// go: pkg/planner/core/operator/logicalop/logical_lock.go isSelectForUpdateLockType L1
-fn is_select_for_update_lock_type(lock_type: SelectLockType) -> bool {
-    lock_type == SelectLockType::ForUpdate
-        || lock_type == SelectLockType::ForUpdateNoWait
-        || lock_type == SelectLockType::ForUpdateWaitN
-}
-
-// go: pkg/planner/core/operator/logicalop/logical_lock.go isSelectForShareLockType L1
-fn is_select_for_share_lock_type(lock_type: SelectLockType) -> bool {
-    lock_type == SelectLockType::ForShare || lock_type == SelectLockType::ForShareNoWait
 }
 
 /// `SessionVars.PessimisticLockEligible` (D05.2) indicates whether pessimistic lock should

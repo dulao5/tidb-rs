@@ -45,9 +45,9 @@ use tidb_base::dbterror::plannererrors::{
 use tidb_base::go_args;
 use tidb_base::gostd::is_one_of;
 use tidb_base::mysql::{
-    DefaultCharset, DefaultCollationName, ExtendedPriv, MaxRealWidth, NotNullFlag, PrivilegeType,
-    RangeGraph, SQLMode, SelectPriv, ShowViewPriv, TypeDouble, TypeNull, TypeTiny, TypeVarchar,
-    has_not_null_flag, has_pri_key_flag,
+    DefaultCharset, DefaultCollationName, DeletePriv, ExtendedPriv, LockTablesPriv, MaxRealWidth,
+    NotNullFlag, PrivilegeType, RangeGraph, SQLMode, SelectPriv, ShowViewPriv, TypeDouble,
+    TypeLonglong, TypeNull, TypeTiny, TypeVarchar, UpdatePriv, has_not_null_flag, has_pri_key_flag,
 };
 use tidb_chunk::Row;
 use tidb_expression::aggregation::{
@@ -72,8 +72,9 @@ use tidb_expression::{
 use tidb_infoschema::metadef::is_mem_db;
 use tidb_infoschema::tables::find_primary_index;
 use tidb_model::{
-    ColumnInfo, ExtraHandleID, ExtraHandleName, ExtraPhysTblID, StatePublic,
+    ColumnInfo, ExtraHandleID, ExtraHandleName, ExtraPhysTblID, ExtraPhysTblIDName, StatePublic,
     TableCacheStatusEnable, TableInfo, TempTableLocal, new_extra_handle_col_info,
+    new_extra_phys_tbl_id_col_info,
 };
 use tidb_parser::ast::{self, Expr, expression_deep_equal_with};
 use tidb_parser::model::CIStr;
@@ -6449,6 +6450,7 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
             }
             LogicalKind::Limit
             | LogicalKind::MaxOneRow
+            | LogicalKind::Lock
             | LogicalKind::TableDual
             | LogicalKind::MemTable
             | LogicalKind::Show
@@ -7413,14 +7415,43 @@ impl<'ast> PlanBuilder<'ast> {
     }
 }
 
-/// addExtraPhysTblIDColumn4DS for partition table (SELECT FOR UPDATE and union scans of
-/// partitioned tables).
-// glue: stub of addExtraPhysTblIDColumn4DS, blocked-by:D09.12 (partitioned tables)
-pub fn add_extra_phys_tbl_id_column4_ds() -> Result<(), Error> {
-    Err(blocked(
-        "D09.12",
-        "addExtraPhysTblIDColumn4DS (partitioned tables)",
-    ))
+/// `addExtraPhysTblIDColumn4DS` (`pkg/planner/core/logical_plan_builder.go:4725`): appends
+/// the `_tidb_tid` extra physical table ID column to a partitioned `DataSource` (for
+/// `SELECT ... FOR UPDATE` and union scans of partitioned tables).
+// go: addExtraPhysTblIDColumn4DS L1 [M-CTX]
+pub fn add_extra_phys_tbl_id_column4_ds(ds: &mut DataSource, unique_id: i64) -> Arc<Column> {
+    // Avoid adding multiple times (should never happen!)
+    for col in ds.tbl_cols.iter().rev() {
+        if col.id == ExtraPhysTblID as i64 {
+            return Arc::clone(col);
+        }
+    }
+    let pid_col = Arc::new(Column {
+        ret_type: Arc::new(new_field_type(TypeLonglong)),
+        unique_id,
+        id: ExtraPhysTblID as i64,
+        orig_name: format!(
+            "{}.{}.{}",
+            ds.db_name.o, ds.table_info.name.o, ExtraPhysTblIDName.o
+        ),
+        ..Default::default()
+    });
+
+    ds.columns.push(Arc::new(new_extra_phys_tbl_id_col_info()));
+    if ds.sp.schema_opt().is_some() {
+        ds.sp.schema_cell_mut().append([Arc::clone(&pid_col)]);
+    }
+    let mut names = ds.sp.output_names_opt().cloned().unwrap_or_default();
+    names.push(Arc::new(FieldName {
+        db_name: ds.db_name.clone(),
+        tbl_name: ds.table_info.name.clone(),
+        col_name: ExtraPhysTblIDName.clone(),
+        orig_col_name: ExtraPhysTblIDName.clone(),
+        ..Default::default()
+    }));
+    ds.sp.set_output_names(names);
+    ds.append_table_col(Arc::clone(&pid_col));
+    pid_col
 }
 
 /// UPDATE / DELETE helpers.
@@ -7802,12 +7833,43 @@ impl<'ast> PlanBuilder<'ast> {
         if let Some(l) = &sel.lock_info
             && l.lock_type != ast::SelectLockType::None
         {
-            // The lock tables' visit infos and StmtCtx.LockTableIDs, then b.buildSelectLock.
-            // glue: blocked-by:D09.14 (SELECT ... FOR UPDATE / FOR SHARE: the lock operator LogicalLock and buildSelectLock)
-            return Err(blocked(
-                "D09.14",
-                "a locking read (LogicalLock, buildSelectLock)",
-            ));
+            for t_name in &l.tables {
+                // CTE has no *model.HintedTable, we need to skip it.
+                let resolved = self.resolve_ctx.as_ref().and_then(|rc| {
+                    let guard = rc.lock();
+                    guard.get_table_name(t_name).map(|w| {
+                        (
+                            w.table_info.id,
+                            w.table_info.name.l.clone(),
+                            w.db_info.as_ref().map(|d| d.name.l.clone()),
+                        )
+                    })
+                });
+                let Some((tbl_id, tbl_name_l, db_name_opt)) = resolved else {
+                    continue;
+                };
+                ctx.vars.stmt_ctx_mut().lock_table_ids.insert(tbl_id);
+                let db_name = db_name_opt.unwrap_or_else(|| {
+                    crate::core::util::get_lower_db(&ci(&t_name.schema), ctx.vars)
+                });
+                let auth_err = ctx.vars.user.as_ref().map(|user| {
+                    ErrTableaccessDenied.gen_with_stack_by_args(go_args![
+                        "SELECT with locking clause",
+                        user.auth_username.clone(),
+                        user.auth_hostname.clone(),
+                        tbl_name_l.clone(),
+                    ])
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    (DeletePriv | UpdatePriv | LockTablesPriv).0,
+                    &db_name,
+                    &tbl_name_l,
+                    "",
+                    auth_err,
+                );
+            }
+            p = self.build_select_lock(ctx, p, l)?;
         }
         self.handle_helper.pop_map();
         self.handle_helper.push_map(None);
@@ -8131,6 +8193,7 @@ impl<'ast> PlanBuilder<'ast> {
 
         let mut full_tbl_opt: Option<tidb_infoschema::table::TableRef> = None;
         if table_info.get_partition_info().is_some() {
+            self.has_partitioned_table = true;
             // Go `logical_plan_builder.go:5121-5175`: dynamic partition pruning check,
             // global stats check, and explicit `PARTITION (...)` validation.
             if !ctx.vars.is_dynamic_partition_prune_enabled()
@@ -9523,6 +9586,7 @@ impl<'ast> PlanBuilder<'ast> {
             check_col_priv: self.check_col_priv,
             col_mapper: HashMap::new(),
             in_straight_join: self.in_straight_join,
+            has_partitioned_table: false,
             handle_helper: std::mem::take(&mut self.handle_helper),
             all_names: Vec::new(),
             hint_processor: Some(Arc::clone(&view_hp)),

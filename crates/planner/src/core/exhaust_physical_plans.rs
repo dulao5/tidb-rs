@@ -1223,6 +1223,7 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::Join
             | LogicalKind::Apply
             | LogicalKind::MaxOneRow
+            | LogicalKind::Lock
             | LogicalKind::MemTable
             | LogicalKind::Show
             | LogicalKind::UnionAll

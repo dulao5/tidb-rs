@@ -3502,7 +3502,12 @@ impl Session {
         if let ast::Stmt::Execute(exec_stmt) = &stmt_node
             && let Ok(prepare_stmt) = get_prepared_stmt(exec_stmt, &self.core.sctx.vars)
         {
-            stmt_label = crate::glue::get_stmt_label(&prepare_stmt.lock().prepared_ast.stmt)?;
+            let ps = prepare_stmt.lock();
+            stmt_label = if !ps.prepared_ast.stmt_type.is_empty() {
+                ps.prepared_ast.stmt_type.clone()
+            } else {
+                crate::glue::get_stmt_label(&ps.prepared_ast.stmt)?
+            };
         }
         if stmt_label.is_empty() {
             stmt_label = crate::glue::get_stmt_label(&stmt_node)?;

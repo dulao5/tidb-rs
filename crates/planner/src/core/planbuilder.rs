@@ -292,6 +292,9 @@ pub struct PlanBuilder<'ast> {
     /// inStraightJoin represents whether the current "SELECT" statement has
     /// "STRAIGHT_JOIN" option.
     pub in_straight_join: bool,
+    /// Whether the current query built any partitioned table (`len(b.partitionedTable) > 0`),
+    /// used by `build_select_lock` to attach extra `_tidb_tid` columns on partitioned DataSources.
+    pub has_partitioned_table: bool,
     /// handleHelper records the handle column position for tables. Delete/Update/SelectLock/UnionScan may need this information.
     /// It collects the information by the following procedure:
     ///
@@ -3228,10 +3231,75 @@ impl<'ast> PlanBuilder<'ast> {
         }
         Ok(np)
     }
+    /// `buildSelectLock` (`pkg/planner/core/planbuilder.go:1570`): wraps `src` in a
+    /// [`crate::logicalop::LogicalLock`] collecting handle columns from `handle_helper` and
+    /// attaching `_tidb_tid` columns on partitioned DataSources when needed.
+    // go: PlanBuilder.buildSelectLock L1 [M-PLAN]
+    pub fn build_select_lock(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        src: PlanId,
+        lock: &SelectLockInfo,
+    ) -> Result<PlanId, Error> {
+        let mut tbl_id2_phys_tbl_id_col = HashMap::new();
+        if self.has_partitioned_table {
+            set_extra_phys_tbl_id_cols_on_data_source(ctx, src, &mut tbl_id2_phys_tbl_id_col);
+        }
+        let tbl_id2_handle = self.handle_helper.tail_map().cloned().unwrap_or_default();
+        let mut select_lock = crate::logicalop::LogicalLock::init(
+            ctx,
+            lock.lock_type,
+            lock.wait_sec,
+            tbl_id2_handle,
+            tbl_id2_phys_tbl_id_col,
+        );
+        select_lock.base.set_children(vec![src]);
+        Ok(ctx.arena.alloc(Box::new(select_lock)))
+    }
+}
+
+/// `setExtraPhysTblIDColsOnDataSource` (`pkg/planner/core/planbuilder.go:1593`).
+// go: setExtraPhysTblIDColsOnDataSource L1 [M-PLAN]
+fn set_extra_phys_tbl_id_cols_on_data_source(
+    ctx: &mut PlanCtx<'_>,
+    p: PlanId,
+    tbl_id2_phys_tbl_id_col: &mut HashMap<i64, Arc<tidb_expression::Column>>,
+) {
+    if ctx.arena.get(p).kind() == crate::base::LogicalKind::DataSource {
+        let (has_part, tbl_id) = {
+            let ds = ctx
+                .arena
+                .get(p)
+                .as_any()
+                .downcast_ref::<crate::logicalop::DataSource>()
+                .expect("DataSource");
+            (
+                ds.table_info.get_partition_info().is_some(),
+                ds.table_info.id,
+            )
+        };
+        if !has_part {
+            return;
+        }
+        let col_id = ctx.vars.alloc_plan_column_id();
+        let ds = ctx
+            .arena
+            .get_mut(p)
+            .as_any_mut()
+            .downcast_mut::<crate::logicalop::DataSource>()
+            .expect("DataSource");
+        let pid_col =
+            crate::core::logical_plan_builder::add_extra_phys_tbl_id_column4_ds(ds, col_id);
+        tbl_id2_phys_tbl_id_col.insert(tbl_id, pid_col);
+        return;
+    }
+    let children: Vec<PlanId> = ctx.arena.get(p).children().to_vec();
+    for child in children {
+        set_extra_phys_tbl_id_cols_on_data_source(ctx, child, tbl_id2_phys_tbl_id_col);
+    }
 }
 
 // glue: stub of tryGetCommonHandleCols, blocked-by:D06.4 (tables.TryGetCommonPkColumns; only ADMIN CHECK and the DML statements read it)
-// glue: stub of setExtraPhysTblIDColsOnDataSource, blocked-by:D09.12 (the physical table id column of partitioned tables)
 // glue: stub of PlanBuilder.addColumnsWithVirtualExprs, blocked-by:D09.17 (ANALYZE: the virtual columns of the analyzed indexes)
 // glue: stub of checkIsAllSpecialGlobalIndex, blocked-by:D09.17 (ANALYZE of global indexes)
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables

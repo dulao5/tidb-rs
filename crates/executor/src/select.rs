@@ -889,6 +889,17 @@ pub fn reset_context_of_stmt(
                     .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode()),
             );
         }
+        // Read-only node DML PREPARE (`#978`, `#979`): `COM_STMT_PREPARE` (and `EXECUTE`,
+        // which rejects with 1792 in a read-only transaction or 1235 outside) resets the
+        // statement context on the parsed `Stmt::Unported` DML AST without executing DML.
+        s if tidb_planner::core::plan_cache_utils::is_prepare_only_dml(s) => {
+            sc.set_type_flags(
+                sc.type_flags()
+                    .with_ignore_truncate_err(true)
+                    .with_ignore_zero_in_date(true)
+                    .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode()),
+            );
+        }
         // UPDATE, DELETE, INSERT, CREATE / ALTER TABLE, LOAD DATA, IMPORT INTO, SPLIT
         // REGION and the other statements Go distinguishes here are not
         // in the Rust AST. ADMIN statements (also outside it) take Go's `default` arm.

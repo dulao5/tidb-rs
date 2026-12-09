@@ -747,9 +747,13 @@ fn reset_context_of_stmt_counts_and_flags() {
     assert_eq!(s.vars().stmt_ctx().get_warnings().len(), 1);
     assert_eq!(s.vars().sys_warning_count, 1);
 
-    // A statement outside the Rust AST is a boundary stub.
+    // Parsed DML statements succeed in ResetContextOfStmt for read-only PREPARE (#978, #979),
+    // while other unported statements (e.g. DDL) remain a D02.2 boundary stub.
     let node = unported();
-    let e = reset_context_of_stmt(&mut s.core, &node, "INSERT").unwrap_err();
+    reset_context_of_stmt(&mut s.core, &node, "INSERT").unwrap();
+    let ddl = parse("CREATE TABLE unported_ddl (id INT)");
+    let e =
+        reset_context_of_stmt(&mut s.core, &ddl, "CREATE TABLE unported_ddl (id INT)").unwrap_err();
     assert_eq!(blocked(&e), Some("D02.2"));
 }
 

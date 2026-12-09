@@ -572,11 +572,66 @@ pub fn generate_plan_cache_stmt_with_ast(
     )
 }
 
-/// Raw-bytes variant of [`generate_plan_cache_stmt_with_ast`] taking the raw wire bytes
-/// `param_sql_bytes`, decoded UTF-8 `param_sql_text` (for logging/diagnostics), and the
-/// prepare-time [`tidb_parser::ParseOptions`] `(charset_client, charset_connection,
-/// collation_connection)` used to parse `param_stmt`.
-// go: GeneratePlanCacheStmtWithAST L2 (raw-bytes + prepare-time charset variant)
+/// Maps an unported parsed DML [`Stmt::Unported`] node to Go's statement label (`"Insert"`,
+/// `"Replace"`, `"Update"`, `"Delete"`), or `None` for any other statement.
+// glue: read-only node DML PREPARE classification (#978, #979)
+pub fn unported_dml_label(stmt: &Stmt) -> Option<&'static str> {
+    let Stmt::Unported(n) = stmt else {
+        return None;
+    };
+    match n.kind.split('#').next().unwrap_or("") {
+        "InsertIntoStmt" => Some("Insert"),
+        "ReplaceIntoStmt" => Some("Replace"),
+        "UpdateStmt" | "UpdateStmtNoWith" => Some("Update"),
+        "DeleteFromStmt" | "DeleteWithoutUsingStmt" | "DeleteWithUsingStmt" => Some("Delete"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `stmt` is a parsed DML statement (`INSERT`/`REPLACE`/`UPDATE`/`DELETE`)
+/// represented as `Stmt::Unported` on the read-only node (`#978`, `#979`).
+// glue: read-only node DML PREPARE predicate
+pub fn is_prepare_only_dml(stmt: &Stmt) -> bool {
+    unported_dml_label(stmt).is_some()
+}
+
+/// Returns `true` if `stmt` contains a `SELECT ... FOR UPDATE` / `FOR SHARE` /
+/// `LOCK IN SHARE MODE` locking clause (recursively across set-operation branches).
+// glue: locking-read predicate shared by EXECUTE fast-plan bypass and read-only checks
+pub fn stmt_has_select_lock(stmt: &Stmt) -> bool {
+    fn select_has_lock(sel: &tidb_parser::ast::SelectStmt) -> bool {
+        sel.lock_info.as_ref().is_some_and(|l| {
+            l.lock_type != tidb_parser::ast::SelectLockType::None || l.unported.is_some()
+        })
+    }
+    fn list_has_lock(list: &tidb_parser::ast::SetOprSelectList) -> bool {
+        list.selects.iter().any(|node| match node {
+            tidb_parser::ast::SetOprNode::Select(sel) => select_has_lock(sel),
+            tidb_parser::ast::SetOprNode::List(inner) => list_has_lock(inner),
+            tidb_parser::ast::SetOprNode::Unported(_) => false,
+        })
+    }
+    match stmt {
+        Stmt::Select(sel) => select_has_lock(sel),
+        Stmt::SetOpr(set_opr) => list_has_lock(&set_opr.select_list),
+        _ => false,
+    }
+}
+
+/// `GeneratePlanCacheStmtWithAST`: parses the parameter markers, preprocesses, builds the
+/// plan once for its schema, and collects the metadata lock tables.
+///
+/// Known difference vs Go TiDB v8.5.8 for DML `PREPARE` (tracked in `#979` and
+/// `specs/D12.12-prepare/spec.md` §5):
+/// On the read-only node, DML ASTs (`INSERT`, `REPLACE`, `UPDATE`, `DELETE`) are not ported
+/// (`Stmt::Unported`), so `Preprocess` and `PlanBuilder.Build` (`buildInsert` / `buildUpdate` /
+/// `buildDelete`) cannot run. To allow benchmark harnesses and drivers that eagerly prepare all
+/// statements at startup (e.g. `tiup bench tpcc --weight 0,0,50,0,50`, `#978`), `PREPARE`
+/// accepts syntactically valid DML parsed by the full Go grammar and returns Go's wire metadata
+/// (`column_count = 0`, exact `param_count = parsed_param_markers`), while `EXECUTE` rejects it
+/// with `1235` (or `1792` inside a read-only transaction). Consequently, invalid table/column
+/// names or missing write privileges in a DML `PREPARE` are not caught until `EXECUTE`.
+// go: GeneratePlanCacheStmtWithAST L2 (see module doc; read-only DML PREPARE defers table/column validation to EXECUTE, #979)
 #[allow(clippy::too_many_arguments)]
 pub fn generate_plan_cache_stmt_with_ast_bytes(
     ctx: &mut PlanCtx<'_>,
@@ -591,6 +646,54 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
 ) -> Result<(PlanCacheStmt, Option<BuiltPlanInfo>, usize), Error> {
     let vars = &mut *ctx.vars;
     let client_enc = tidb_parser::resolve_parse_encoding(parse_opts.charset_client);
+
+    // Read-only node DML PREPARE (`#978`, `#979`): accept parsed INSERT/REPLACE/UPDATE/DELETE
+    // with Go's exact wire metadata (`column_count = 0`, `param_count = parsed_param_markers`)
+    // and defer execution rejection (`1235` / `1792`) to `EXECUTE`.
+    if let Some(dml_label) = unported_dml_label(&param_stmt) {
+        if parsed_param_markers > u16::MAX as usize {
+            return Err(ErrPsManyParam.clone());
+        }
+        let (normalized_sql, digest) = tidb_parser::normalize_digest(param_sql_text);
+        let (parse_charset_client, parse_charset_connection, parse_collation_connection) =
+            parse_opts.canonical_charsets();
+        let prepared_obj = PlanCacheStmt {
+            prepared_ast: Prepared {
+                stmt_type: dml_label.to_owned(),
+                stmt: Box::new(param_stmt),
+            },
+            resolve_ctx: Arc::new(parking_lot::Mutex::new(crate::core::resolve::new_context())),
+            binding_info: crate::bindinfo::BindingMatchInfo::default(),
+            stmt_db: vars.current_db.clone(),
+            visit_infos: Vec::new(),
+            definer_visit_infos: Vec::new(),
+            stmt_text: param_sql_text.to_owned(),
+            stmt_raw_bytes: Arc::from(param_sql_bytes),
+            parse_sql_mode: vars.sql_mode,
+            parse_charset_client,
+            parse_charset_connection,
+            parse_collation_connection,
+            normalized_sql,
+            normalized_plan: String::new(),
+            plan_digest: None,
+            sql_digest: digest,
+            for_update_read: false,
+            stmt_cacheable: false,
+            uncacheable_reason: "DML statement on read-only node".to_owned(),
+            db_name: Vec::new(),
+            tbls: Vec::new(),
+            schema_version: is.schema_meta_version(),
+            relate_version: HashMap::new(),
+            params: (0..parsed_param_markers).collect(),
+            point_get: PointGetExecutorCache::default(),
+            limits: 0,
+            limit_params: Vec::new(),
+            has_subquery: false,
+            cache_key: PlanCacheKey::default(),
+        };
+        return Ok((prepared_obj, None, parsed_param_markers));
+    }
+
     let mut extractor = ParamMarkerExtractor::default();
     Walker(&mut extractor).stmt(&param_stmt);
     if let Some(e) = extractor.err {
