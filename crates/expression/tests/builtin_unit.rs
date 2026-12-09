@@ -1980,3 +1980,199 @@ fn str2_length_bit_length_char_length_hex_unhex() {
         .is_err()
     );
 }
+
+#[test]
+fn str3a_upper_lower_utf8_gbk_binary() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarchar};
+    use tidb_chunk::Chunk;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::eval_expr;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, EvalState, Expr, ExprRef};
+    use tidb_parser::types::ETString;
+    use tidb_types::datum::{new_bytes_datum, new_string_datum};
+    use tidb_types::field_type::{new_field_type, set_bin_chs_cln_flag};
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    let mut utf8_ft = new_field_type(TypeVarchar);
+    utf8_ft.set_charset("utf8mb4");
+    utf8_ft.set_collate("utf8mb4_bin");
+    utf8_ft.set_flen(32);
+
+    let mut gbk_ft = new_field_type(TypeVarchar);
+    gbk_ft.set_charset("gbk");
+    gbk_ft.set_collate("gbk_chinese_ci");
+    gbk_ft.set_flen(32);
+
+    let mut bin_ft = new_field_type(TypeVarchar);
+    set_bin_chs_cln_flag(&mut bin_ft);
+    bin_ft.set_flen(32);
+
+    let col = |id: i64, idx: isize, ft: tidb_types::etc::FieldType| -> ExprRef {
+        Expr::Column(Column {
+            unique_id: id,
+            index: idx,
+            ret_type: Arc::new(ft),
+            orig_name: format!("c{id}"),
+            ..Column::default()
+        })
+        .into_ref()
+    };
+
+    type BytesRows = Vec<Option<Vec<u8>>>;
+    let eval_bytes = |e: &ExprRef, chk: &Chunk| -> (BytesRows, BytesRows) {
+        let mut res = Vec::new();
+        for vec_on in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_on, e, ETString, chk, &mut out).unwrap();
+            let mut vals = Vec::with_capacity(chk.num_rows());
+            for i in 0..chk.num_rows() {
+                if out.is_null(i) {
+                    vals.push(None);
+                } else {
+                    vals.push(Some(out.get_bytes(i).to_vec()));
+                }
+            }
+            res.push(vals);
+        }
+        (res.remove(0), res.remove(0))
+    };
+
+    let mut chk = new_chunk_with_capacity(&[utf8_ft.clone(), gbk_ft.clone(), bin_ft.clone()], 4);
+    for (u, g, b) in [
+        (
+            Some("AbC café Ω".as_bytes()),
+            Some("AbC".as_bytes()),
+            Some(b"AbC".as_slice()),
+        ),
+        (
+            Some("ßİı".as_bytes()),
+            Some("hello WORLD".as_bytes()),
+            Some(b"xYz".as_slice()),
+        ),
+        (
+            Some(b"a\xffB".as_slice()),
+            Some("".as_bytes()),
+            Some(b"\xffAb".as_slice()),
+        ),
+        (None, None, None),
+    ] {
+        match u {
+            Some(v) => chk.append_datum(0, &new_string_datum(v.to_vec())),
+            None => chk.append_null(0),
+        }
+        match g {
+            Some(v) => chk.append_datum(1, &new_string_datum(v.to_vec())),
+            None => chk.append_null(1),
+        }
+        match b {
+            Some(v) => chk.append_datum(2, &new_bytes_datum(v.to_vec())),
+            None => chk.append_null(2),
+        }
+    }
+
+    // UPPER / UCASE on UTF8MB4
+    for name in ["upper", "ucase"] {
+        let f = new_function_base(
+            &*ctx,
+            name,
+            new_field_type(TypeUnspecified),
+            vec![col(1, 0, utf8_ft.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            f.as_scalar_function().unwrap().function.sig.name,
+            "builtinUpperUTF8Sig"
+        );
+        assert_eq!(f.get_type(&*ev).get_flen(), 32);
+        let (r, v) = eval_bytes(&f, &chk);
+        assert_eq!(r, v);
+        assert_eq!(r[0].as_deref(), Some("ABC CAFÉ Ω".as_bytes()));
+        assert_eq!(r[2].as_deref(), Some("A\u{FFFD}B".as_bytes()));
+        assert_eq!(r[3], None);
+    }
+
+    // LOWER / LCASE on UTF8MB4
+    for name in ["lower", "lcase"] {
+        let f = new_function_base(
+            &*ctx,
+            name,
+            new_field_type(TypeUnspecified),
+            vec![col(1, 0, utf8_ft.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            f.as_scalar_function().unwrap().function.sig.name,
+            "builtinLowerUTF8Sig"
+        );
+        let (r, v) = eval_bytes(&f, &chk);
+        assert_eq!(r, v);
+        assert_eq!(r[0].as_deref(), Some("abc café ω".as_bytes()));
+        assert_eq!(r[2].as_deref(), Some("a\u{FFFD}b".as_bytes()));
+        assert_eq!(r[3], None);
+    }
+
+    // Binary strings pass through unchanged
+    let ub = new_function_base(
+        &*ctx,
+        "upper",
+        new_field_type(TypeUnspecified),
+        vec![col(3, 2, bin_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(
+        ub.as_scalar_function().unwrap().function.sig.name,
+        "builtinUpperSig"
+    );
+    let (r, v) = eval_bytes(&ub, &chk);
+    assert_eq!(r, v);
+    assert_eq!(r[0].as_deref(), Some(b"AbC".as_slice()));
+    assert_eq!(r[2].as_deref(), Some(b"\xffAb".as_slice()));
+
+    let lb = new_function_base(
+        &*ctx,
+        "lower",
+        new_field_type(TypeUnspecified),
+        vec![col(3, 2, bin_ft)],
+    )
+    .unwrap();
+    assert_eq!(
+        lb.as_scalar_function().unwrap().function.sig.name,
+        "builtinLowerSig"
+    );
+    let (r, v) = eval_bytes(&lb, &chk);
+    assert_eq!(r, v);
+    assert_eq!(r[0].as_deref(), Some(b"AbC".as_slice()));
+    assert_eq!(r[2].as_deref(), Some(b"\xffAb".as_slice()));
+
+    // GBK case folding
+    let ug = new_function_base(
+        &*ctx,
+        "upper",
+        new_field_type(TypeUnspecified),
+        vec![col(2, 1, gbk_ft.clone())],
+    )
+    .unwrap();
+    let (r, v) = eval_bytes(&ug, &chk);
+    assert_eq!(r, v);
+    assert_eq!(r[0].as_deref(), Some(b"ABC".as_slice()));
+    assert_eq!(r[1].as_deref(), Some(b"HELLO WORLD".as_slice()));
+
+    let lg = new_function_base(
+        &*ctx,
+        "lower",
+        new_field_type(TypeUnspecified),
+        vec![col(2, 1, gbk_ft)],
+    )
+    .unwrap();
+    let (r, v) = eval_bytes(&lg, &chk);
+    assert_eq!(r, v);
+    assert_eq!(r[0].as_deref(), Some(b"abc".as_slice()));
+    assert_eq!(r[1].as_deref(), Some(b"hello world".as_slice()));
+}

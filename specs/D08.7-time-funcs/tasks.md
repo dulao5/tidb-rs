@@ -35,7 +35,7 @@
 
 P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的块。每个函数在 tracker 的豁免表中写的是"owned by <本块>"，本块完成前要移植并由 govec 覆盖（或改为正式豁免），然后从 tracker 豁免表中删除。
 
-- [ ] `P1-1`（D08.12）`pkg/expression/util.go:timeZone2int`：时间函数用的时区偏移 → **分配至 `TIME4`**（放 `crates/expression/src/util.rs`，更新 `govec/domains/cast_pending_d0812.go:54` 为已移植并通过单元测试及 `timefuncs` `ConvertTz` 回放；不进入 `timefuncsCoverage`）。
+- [ ] `P1-1`（D08.12）`timeZone2int`（`pkg/expression/util.go`）：时间函数用的时区偏移 → **分配至 `TIME4`**（放 `crates/expression/src/util.rs`，更新 `govec/domains/cast_pending_d0812.go:54` 为已移植并通过单元测试及 `timefuncs` `ConvertTz` 回放；不进入 `timefuncsCoverage`）。
 
 ## 从 D08.3 继承
 
