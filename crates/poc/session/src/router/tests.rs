@@ -7273,3 +7273,180 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
         ));
     }
 }
+
+/// Regression test for `#965`: `SHOW WARNINGS` / `SHOW ERRORS` after a new-stack statement
+/// resets `@@last_plan_from_cache`, `@@last_plan_from_binding`, `@@last_sql_use_alloc`, and
+/// `@@tidb_last_query_info` (both on `LastStmtInfo` and on `SessionVars` inputs to the next
+/// `ResetContextOfStmt`) while keeping the previous statement's warnings intact.
+#[test]
+fn show_warnings_resets_last_plan_from_cache_and_binding() {
+    // 1. Scripted router check: all per-statement flags reset while warnings stay readable.
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    script.lock().unwrap().answer = Some(Answer::Rows);
+    block_on(r.query(&mut p, POINT)).unwrap();
+    assert!(r.last_stmt().plan_from_cache);
+    assert!(r.last_stmt().plan_from_binding);
+    assert!(r.last_stmt().use_chunk_alloc);
+    assert_eq!(r.last_stmt().query_info.start_ts, 99);
+
+    let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+        panic!("expected ResultSet from SHOW WARNINGS");
+    };
+    assert_eq!(rs.rows.len(), 2);
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(r.last_stmt().warning_count, 2);
+    assert_eq!(r.last_stmt().error_count, 1);
+    assert_eq!(r.last_stmt().affected_rows, 0);
+    assert_eq!(r.last_stmt().found_rows, 2);
+    assert!(!r.last_stmt().plan_from_cache, "@@last_plan_from_cache");
+    assert!(!r.last_stmt().plan_from_binding, "@@last_plan_from_binding");
+    assert!(!r.last_stmt().use_chunk_alloc, "@@last_sql_use_alloc");
+    assert_eq!(r.last_stmt().query_info.txn_scope, "global");
+    assert_eq!(r.last_stmt().query_info.start_ts, 0);
+    assert!(r.last_stmt().query_info.err_msg.is_empty());
+    // Underlying SessionVars inputs for the next new-stack ResetContextOfStmt are also cleared.
+    let vars = r.new.session().vars();
+    assert!(!vars.found_in_plan_cache);
+    assert!(!vars.found_in_binding);
+    assert!(!vars.prev_found_in_plan_cache);
+    assert!(!vars.prev_found_in_binding);
+    assert!(!vars.stmt_ctx().get_use_chunk_alloc_status());
+    assert!(!vars.stmt_ctx().in_select_stmt);
+
+    // A second SHOW WARNINGS still sees the same warnings.
+    let Ok(Response::ResultSet(rs2)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+        panic!("expected ResultSet from second SHOW WARNINGS");
+    };
+    assert_eq!(rs2.rows, rs.rows);
+
+    // 2. Real NewStack end-to-end repro from #965 (both Strict and Fallback modes):
+    //    `PREPARE z; EXECUTE z; EXECUTE z; SHOW WARNINGS; SELECT @@last_plan_from_cache` -> 0.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sbtest_is = sbtest_info_schema();
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        tidb_sessionctx::variable::tidb_vars::EnableMDL
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(Arc::clone(&sbtest_is));
+        let cache = Arc::new(
+            tidb_planner::core::plan_cache_instance::new_instance_plan_cache(90 << 20, 100 << 20),
+        );
+        new.session_mut().set_instance_plan_cache(Some(cache as _));
+        new.session_mut().vars_mut().enable_prepared_plan_cache = true;
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @a = 1")).unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(
+                &mut p,
+                "PREPARE z FROM 'SELECT id FROM test.sbtest1 WHERE id = ?'"
+            ))
+            .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "EXECUTE z USING @a")).unwrap(),
+            Response::Encoded(_)
+        ));
+        // Second EXECUTE hits the prepared plan cache.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "EXECUTE z USING @a")).unwrap(),
+            Response::Encoded(_)
+        ));
+        assert!(
+            r.last_stmt().plan_from_cache,
+            "{mode:?}: second EXECUTE must hit plan cache"
+        );
+        // Directly after EXECUTE, SELECT @@last_plan_from_cache returns 1.
+        let Response::Encoded(enc_hit) = rt
+            .block_on(r.query(&mut p, "SELECT @@last_plan_from_cache"))
+            .unwrap()
+        else {
+            panic!("{mode:?}: expected Encoded for SELECT @@last_plan_from_cache");
+        };
+        assert_eq!(
+            decode_text_row(&enc_hit.rows[0], 1),
+            vec![Some(b"1".to_vec())],
+            "{mode:?}: before SHOW WARNINGS"
+        );
+
+        // Execute again (plan cache hit), run SHOW WARNINGS / SHOW ERRORS, then read
+        // @@last_plan_from_cache -> must be 0, matching Go v8.5.8.
+        for diag_stmt in ["SHOW WARNINGS", "SHOW ERRORS"] {
+            assert!(matches!(
+                rt.block_on(r.query(&mut p, "EXECUTE z USING @a")).unwrap(),
+                Response::Encoded(_)
+            ));
+            assert!(r.last_stmt().plan_from_cache, "{mode:?} ({diag_stmt})");
+            assert!(matches!(
+                rt.block_on(r.query(&mut p, diag_stmt)).unwrap(),
+                Response::ResultSet(_)
+            ));
+            let Response::Encoded(enc_after) = rt
+                .block_on(r.query(
+                    &mut p,
+                    "SELECT @@last_plan_from_cache, @@tidb_last_query_info",
+                ))
+                .unwrap()
+            else {
+                panic!("{mode:?}: expected Encoded after {diag_stmt}");
+            };
+            let row = decode_text_row(&enc_after.rows[0], 2);
+            assert_eq!(row[0], Some(b"0".to_vec()), "{mode:?}: after {diag_stmt}");
+            let qi_str = String::from_utf8(row[1].clone().unwrap()).unwrap();
+            assert!(
+                qi_str.contains("\"txn_scope\":\"global\"") && qi_str.contains("\"start_ts\":0"),
+                "{mode:?}: after {diag_stmt}, unexpected @@tidb_last_query_info: {qi_str}"
+            );
+        }
+
+        // Inside an explicit transaction, SHOW WARNINGS preserves `txn_scope` and the active
+        // transaction's `start_ts` in `@@tidb_last_query_info`, matching Go's `recordLastQueryInfo`.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "BEGIN")).unwrap(),
+            Response::Ok { .. }
+        ));
+        let txn_start_ts = r.new.session().vars().state.txn_ctx.start_ts;
+        assert!(txn_start_ts > 0, "{mode:?}: BEGIN must assign start_ts");
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "EXECUTE z USING @a")).unwrap(),
+            Response::Encoded(_)
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap(),
+            Response::ResultSet(_)
+        ));
+        let Response::Encoded(enc_txn) = rt
+            .block_on(r.query(
+                &mut p,
+                "SELECT @@last_plan_from_cache, @@tidb_last_query_info",
+            ))
+            .unwrap()
+        else {
+            panic!("{mode:?}: expected Encoded in txn after SHOW WARNINGS");
+        };
+        let row_txn = decode_text_row(&enc_txn.rows[0], 2);
+        assert_eq!(row_txn[0], Some(b"0".to_vec()), "{mode:?}: in txn");
+        let qi_txn = String::from_utf8(row_txn[1].clone().unwrap()).unwrap();
+        assert!(
+            qi_txn.contains("\"txn_scope\":\"global\"")
+                && qi_txn.contains(&format!("\"start_ts\":{txn_start_ts}")),
+            "{mode:?}: in txn after SHOW WARNINGS, unexpected @@tidb_last_query_info: {qi_txn}"
+        );
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "COMMIT")).unwrap(),
+            Response::Ok { .. }
+        ));
+    }
+}
