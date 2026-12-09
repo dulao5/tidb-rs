@@ -747,6 +747,28 @@ fn build_and_optimize_with_builder<'ast>(
         let names = set_plan.output_names();
         return Ok((Arc::new(set_plan) as PhysicalPlanRef, names, 0.0));
     }
+    if let Stmt::Prepare(ref raw) = *node.node {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let prep_plan = builder.build_prepare(ctx, raw);
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = prep_plan.output_names();
+        return Ok((Arc::new(prep_plan) as PhysicalPlanRef, names, 0.0));
+    }
+    if let Stmt::Deallocate(ref raw) = *node.node {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let dealloc_plan = builder.build_deallocate(ctx, raw);
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = dealloc_plan.output_names();
+        return Ok((Arc::new(dealloc_plan) as PhysicalPlanRef, names, 0.0));
+    }
     if let Stmt::SetSessionStates(ref raw) = *node.node {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
@@ -853,7 +875,7 @@ pub fn optimize_exec_stmt(
     builder.init(ctx.vars, Some(InfoSchemaHandle(is.snapshot())), None);
 
     reset_for_build(ctx.vars);
-    let mut exec = builder.build_execute(ctx.vars, exec_ast)?;
+    let mut exec = builder.build_execute(ctx, exec_ast)?;
     {
         let prep_stmt = exec.prep_stmt.lock();
         let tables = get_db_table_info(&prep_stmt_visit_infos(&prep_stmt));

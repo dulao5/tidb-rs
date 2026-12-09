@@ -453,6 +453,22 @@ impl ExecutorBuilder {
                     return self.build_set(sctx, v);
                 }
             }
+            PhysicalKind::Prepare => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::Prepare>()
+                {
+                    return self.build_prepare(sctx, v);
+                }
+            }
+            PhysicalKind::Deallocate => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::Deallocate>()
+                {
+                    return self.build_deallocate(sctx, v);
+                }
+            }
             PhysicalKind::Explain => {
                 if let Some(v) = v.as_any().downcast_ref::<Explain>() {
                     return self.build_explain(sctx, v).await;
@@ -545,6 +561,8 @@ impl ExecutorBuilder {
             | PhysicalKind::TableDual
             | PhysicalKind::Simple
             | PhysicalKind::Set
+            | PhysicalKind::Prepare
+            | PhysicalKind::Deallocate
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
@@ -868,6 +886,48 @@ impl ExecutorBuilder {
         Some(Box::new(crate::set::SetExecutor::new(
             base,
             v.var_assigns.clone(),
+        )))
+    }
+
+    // go: executorBuilder.buildPrepare L1
+    fn build_prepare(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::common_plans::Prepare,
+    ) -> Option<Box<dyn Executor>> {
+        let vars = sctx.get_session_vars();
+        let mut base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        base.base
+            .alloc
+            .set_init_cap(tidb_chunk::chunk::ZeroCapacity as isize);
+        Some(Box::new(
+            crate::prepared::new_prepare_exec_bytes(v.sql_text.as_bytes().to_vec(), false)
+                .with_base(base)
+                .with_name(&v.name),
+        ))
+    }
+
+    // go: executorBuilder.buildDeallocate L1
+    fn build_deallocate(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::common_plans::Deallocate,
+    ) -> Option<Box<dyn Executor>> {
+        let vars = sctx.get_session_vars();
+        let mut base =
+            new_base_executor(vars, &sctx.sql_killer(), None, v.id() as isize, Vec::new());
+        base.base
+            .alloc
+            .set_init_cap(tidb_chunk::chunk::ZeroCapacity as isize);
+        Some(Box::new(crate::prepared::DeallocateExec::new(
+            base,
+            v.name.clone(),
         )))
     }
 

@@ -20,8 +20,8 @@ use tidb_base::blocked::blocked;
 use tidb_base::dbterror::plannererrors::{ErrInternal, ErrKeyDoesNotExist};
 use tidb_base::{Arg, errors, go_args, kv, mysql};
 use tidb_execdetails::execdetails::RuntimeStatsColl;
-use tidb_expression::Schema;
 use tidb_expression::column::CorrelatedColumn;
+use tidb_expression::{ExprRef, Schema};
 use tidb_model::{StatePublic, TableInfo};
 use tidb_parser::ast::{
     AggregateFuncExpr, ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope,
@@ -819,30 +819,93 @@ impl<'ast> PlanBuilder<'ast> {
         )
     }
 
-    /// buildExecute: the `Execute` plan of an `EXECUTE` statement. `Build` returns no plan
-    /// yet (its arms are other blocks), so `OptimizeExecStmt` calls this arm directly.
-    ///
-    /// The text protocol's `USING @var, ...` needs the expression rewriter (`b.rewrite`, D09.2);
-    /// the binary protocol's arguments are the values of constants (see [`Execute`]).
-    // go: PlanBuilder.buildExecute L2 (USING variables need the expression rewriter; the binary arguments are values)
-    pub fn build_execute(&mut self, vars: &SessionVars, v: &ExecuteStmt) -> Result<Execute, Error> {
-        let mut params: Vec<Datum> = Vec::with_capacity(v.using_vars.len());
+    /// buildPrepare builds a [`Prepare`] plan (`pkg/planner/core/planbuilder.go:1607`).
+    // go: PlanBuilder.buildPrepare L1
+    pub fn build_prepare(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        x: &tidb_parser::ast::PrepareStmt,
+    ) -> crate::core::common_plans::Prepare {
+        use tidb_sessionctx::exprctx::UserVarsReader as _;
+        let sql_text = if let Some(sql_var) = &x.sql_var {
+            let key = tidb_base::gostd::to_lower(&sql_var.name);
+            if let Some(v) = ctx.vars.state.user_vars.get_user_var_val(&key) {
+                match v.to_string() {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(err) => {
+                        ctx.vars.stmt_ctx().append_warning(err);
+                        "NULL".to_owned()
+                    }
+                }
+            } else {
+                "NULL".to_owned()
+            }
+        } else {
+            x.sql_text.clone()
+        };
+        crate::core::common_plans::Prepare::new(ctx, x.name.clone(), sql_text)
+    }
+
+    /// Builds a [`Deallocate`] plan (`pkg/planner/core/planbuilder.go:563`).
+    // go-part: PlanBuilder.Build (DeallocateStmt)
+    pub fn build_deallocate(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        x: &tidb_parser::ast::DeallocateStmt,
+    ) -> crate::core::common_plans::Deallocate {
+        crate::core::common_plans::Deallocate::new(ctx, x.name.clone())
+    }
+
+    /// buildExecute: the `Execute` plan of an `EXECUTE` statement (`pkg/planner/core/planbuilder.go:657`).
+    // go: PlanBuilder.buildExecute L1
+    pub fn build_execute(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        v: &ExecuteStmt,
+    ) -> Result<Execute, Error> {
+        let mut params: Vec<ExprRef> = Vec::with_capacity(v.using_vars.len());
         if !v.using_vars.is_empty() {
-            // newExpr, _, err := b.rewrite(ctx, expr, nil, nil, true) for each variable.
-            // glue: blocked-by:D09.2 (the expression rewriter, b.rewrite of EXECUTE ... USING)
-            return Err(blocked("D09.2", "b.rewrite of EXECUTE ... USING"));
+            let empty_schema = tidb_expression::new_schema(Vec::new());
+            let expr_ctx = Arc::clone(&ctx.expr_ctx);
+            for expr in &v.using_vars {
+                let p = crate::core::expression_rewriter::RewritePlan {
+                    id: None,
+                    arena: None,
+                    schema: &empty_schema,
+                    names: &[],
+                };
+                let new_expr = self
+                    .rewrite(expr_ctx.as_ref(), Some(&mut *ctx.vars), expr, p, None, true)?
+                    .ok_or_else(|| {
+                        tidb_base::errors::new("empty EXECUTE USING expression".to_owned())
+                    })?;
+                params.push(new_expr);
+            }
         }
 
-        let prep_stmt = get_prepared_stmt(v, vars)?;
+        let prep_stmt = get_prepared_stmt(v, ctx.vars)?;
         if let Some(args) = &v.binary_args {
-            // v.BinaryArgs.([]expression.Expression): Go's type assertion panics on another
-            // type; the session always sets the values.
-            let Some(args) = args.downcast_ref::<Vec<Datum>>() else {
+            if let Some(exprs) = args.downcast_ref::<Vec<ExprRef>>() {
+                params = exprs.clone();
+            } else if let Some(datums) = args.downcast_ref::<Vec<Datum>>() {
+                params = datums
+                    .iter()
+                    .map(|d| {
+                        let mut ft = tidb_types::etc::FieldType::default();
+                        tidb_types::field_type::infer_param_type_from_underlying_value(
+                            &d.get_value(),
+                            &mut ft,
+                        );
+                        Arc::new(tidb_expression::Expr::Constant(
+                            tidb_expression::Constant::new(d.clone(), ft),
+                        )) as ExprRef
+                    })
+                    .collect();
+            } else {
                 return Err(tidb_base::errors::new(
                     "invalid EXECUTE binary arguments".to_owned(),
                 ));
-            };
-            params = args.clone();
+            }
         }
         Ok(Execute {
             name: v.name.clone(),
@@ -850,6 +913,7 @@ impl<'ast> PlanBuilder<'ast> {
             prep_stmt,
             plan: None,
             output_names: NameSlice::default(),
+            stmt_text: String::new(),
         })
     }
 

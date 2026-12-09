@@ -8327,3 +8327,262 @@ fn set_subquery_and_multi_row_user_vars() {
         "SET @a = ? must return a Go error, not Blocked: {err}"
     );
 }
+
+#[test]
+fn text_protocol_prepare_execute_deallocate_parity() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    put_row(&store, 110, 2, 2, "two");
+    put_row(&store, 110, 3, 2, "three");
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+    let parse = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+    let exec_ok = |s: &mut Session, sql: &str| {
+        let rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        if let Some(mut rs) = rs {
+            let mut chk = rs.new_chunk().unwrap();
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            rt.block_on(rs.close(s)).unwrap();
+        }
+    };
+    let exec_err = |s: &mut Session, sql: &str| {
+        rt.block_on(s.execute_stmt(parse(sql), sql))
+            .err()
+            .unwrap_or_else(|| panic!("expected error for `{sql}`"))
+    };
+    let query_i64 = |s: &mut Session, sql: &str| -> Vec<Option<i64>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("expected result set");
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                out.push(if row.is_null(0) {
+                    None
+                } else {
+                    Some(row.get_int64(0))
+                });
+            }
+        }
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+    let query_str = |s: &mut Session, sql: &str| -> Vec<Option<Vec<u8>>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("expected result set");
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                out.push(if row.is_null(0) {
+                    None
+                } else {
+                    Some(row.get_string(0).to_vec())
+                });
+            }
+        }
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+
+    // 1. Basic PREPARE + EXECUTE ... USING + case-sensitive name + DEALLOCATE / DROP PREPARE.
+    exec_ok(
+        &mut s,
+        "PREPARE s1 FROM 'SELECT c FROM sbtest1 WHERE id = ?'",
+    );
+    exec_ok(&mut s, "SET @id = 2");
+    assert_eq!(
+        query_str(&mut s, "EXECUTE s1 USING @id"),
+        vec![Some(b"two".to_vec())]
+    );
+
+    // Case-sensitive statement names: `S1` != `s1` -> 8111 (ErrStmtNotFound).
+    assert_eq!(exec_err(&mut s, "EXECUTE S1 USING @id").code(), 8111);
+    assert_eq!(exec_err(&mut s, "DEALLOCATE PREPARE S1").code(), 8111);
+
+    // Parameter count mismatch -> 8112.
+    assert_eq!(exec_err(&mut s, "EXECUTE s1").code(), 8112);
+    assert_eq!(exec_err(&mut s, "EXECUTE s1 USING @id, @id").code(), 8112);
+
+    // Undefined USING variable evaluates to NULL.
+    exec_ok(&mut s, "PREPARE s_null FROM 'SELECT ?'");
+    assert_eq!(
+        query_str(&mut s, "EXECUTE s_null USING @no_such_var"),
+        vec![None]
+    );
+    exec_ok(&mut s, "DROP PREPARE s_null");
+    assert_eq!(exec_err(&mut s, "DEALLOCATE PREPARE s_null").code(), 8111);
+
+    // 2. Binary literal preserved across `SET @h = 0x6162; EXECUTE ... USING @h`.
+    exec_ok(&mut s, "SET @h = 0x6162");
+    exec_ok(&mut s, "PREPARE s_hex FROM 'SELECT ?'");
+    assert_eq!(
+        query_str(&mut s, "EXECUTE s_hex USING @h"),
+        vec![Some(b"ab".to_vec())]
+    );
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_hex");
+
+    // 3. `PREPARE s FROM @sql_var`: valid string, unset -> syntax error near 'NULL',
+    //    explicit NULL -> syntax error near 'NULL', numeric -> syntax error near '123'.
+    exec_ok(&mut s, "SET @sql = 'SELECT ? + 10'");
+    exec_ok(&mut s, "PREPARE s_var FROM @sql");
+    exec_ok(&mut s, "SET @x = 5");
+    assert_eq!(query_i64(&mut s, "EXECUTE s_var USING @x"), vec![Some(15)]);
+    // Non-PointGet `EXECUTE` sets `QueryString` to the prepared statement's SQL text
+    // (`executePlan.Stmt.Text()`, Go `pkg/executor/adapter.go:678`).
+    let qs = s
+        .core
+        .sctx
+        .value(crate::session::QueryString)
+        .and_then(|v| v.downcast_ref::<String>())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(qs, "SELECT ? + 10");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_var");
+
+    assert_eq!(
+        exec_err(&mut s, "PREPARE s_bad1 FROM @unset_var").code(),
+        1064
+    );
+    exec_ok(&mut s, "SET @null_sql = NULL");
+    assert_eq!(
+        exec_err(&mut s, "PREPARE s_bad2 FROM @null_sql").code(),
+        1064
+    );
+    exec_ok(&mut s, "SET @num_sql = 123");
+    assert_eq!(
+        exec_err(&mut s, "PREPARE s_bad3 FROM @num_sql").code(),
+        1064
+    );
+
+    // 4. Multi-statement rejected (8115) and nested PREPARE/EXECUTE/DEALLOCATE rejected (1295).
+    assert_eq!(
+        exec_err(&mut s, "PREPARE s_multi FROM 'SELECT 1; SELECT 2'").code(),
+        8115
+    );
+    assert_eq!(
+        exec_err(
+            &mut s,
+            "PREPARE s_nest1 FROM 'PREPARE s2 FROM \"SELECT 1\"'"
+        )
+        .code(),
+        1295
+    );
+    assert_eq!(
+        exec_err(&mut s, "PREPARE s_nest2 FROM 'EXECUTE s1'").code(),
+        1295
+    );
+    assert_eq!(
+        exec_err(&mut s, "PREPARE s_nest3 FROM 'DEALLOCATE PREPARE s1'").code(),
+        1295
+    );
+
+    // 5. Explicit transaction: BEGIN; SET; PREPARE; EXECUTE; immediate DEALLOCATE; COMMIT.
+    exec_ok(&mut s, "BEGIN");
+    exec_ok(&mut s, "SET @txv = 3");
+    exec_ok(
+        &mut s,
+        "PREPARE s_tx FROM 'SELECT c FROM sbtest1 WHERE id = ?'",
+    );
+    assert_eq!(
+        query_str(&mut s, "EXECUTE s_tx USING @txv"),
+        vec![Some(b"three".to_vec())]
+    );
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_tx");
+    // Unlike binary COM_STMT_CLOSE, text DEALLOCATE removes immediately even inside a txn.
+    assert_eq!(exec_err(&mut s, "EXECUTE s_tx USING @txv").code(), 8111);
+    exec_ok(&mut s, "COMMIT");
+
+    // 6. PREPARE wrapping EXPLAIN, SHOW, SET @a = ?, and SET @v = (SELECT COUNT(*) FROM sbtest1).
+    exec_ok(
+        &mut s,
+        "PREPARE s_exp FROM 'EXPLAIN SELECT c FROM sbtest1 WHERE id = ?'",
+    );
+    exec_ok(&mut s, "EXECUTE s_exp USING @id");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_exp");
+
+    exec_ok(&mut s, "PREPARE s_show FROM 'SHOW DATABASES'");
+    exec_ok(&mut s, "EXECUTE s_show");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_show");
+
+    exec_ok(&mut s, "PREPARE s_set FROM 'SET @out_v = ? + 1'");
+    exec_ok(&mut s, "EXECUTE s_set USING @id");
+    assert_eq!(query_i64(&mut s, "SELECT @out_v"), vec![Some(3)]);
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_set");
+
+    exec_ok(
+        &mut s,
+        "PREPARE s_subq FROM 'SET @cnt = (SELECT COUNT(*) FROM sbtest1)'",
+    );
+    exec_ok(&mut s, "EXECUTE s_subq");
+    assert_eq!(query_i64(&mut s, "SELECT @cnt"), vec![Some(3)]);
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_subq");
+
+    // 7. Type change on USING variable recompiles cleanly (INT -> VARCHAR).
+    exec_ok(&mut s, "PREPARE s_tc FROM 'SELECT ?'");
+    exec_ok(&mut s, "SET @tc = 100");
+    assert_eq!(query_i64(&mut s, "EXECUTE s_tc USING @tc"), vec![Some(100)]);
+    exec_ok(&mut s, "SET @tc = 'abc'");
+    assert_eq!(
+        query_str(&mut s, "EXECUTE s_tc USING @tc"),
+        vec![Some(b"abc".to_vec())]
+    );
+    exec_ok(&mut s, "DEALLOCATE PREPARE s_tc");
+    exec_ok(&mut s, "DEALLOCATE PREPARE s1");
+
+    // 8. Go-bug-kept #934: repeated same-name PREPARE leaks old IDs in `prepared_stmts`
+    //    (without mutating process-global `MaxPreparedStmtCountValue` across parallel tests),
+    //    and a dangling `prepared_stmt_name_to_id` entry (the state left when `AddPreparedStmt`
+    //    rejects with 1461) causes `DEALLOCATE PREPARE` to return 1105 `invalid PlanCacheStmt type`.
+    let before_cnt = s.vars().state.prepared_stmts.len();
+    exec_ok(&mut s, "PREPARE leak_s FROM 'SELECT 1'");
+    exec_ok(&mut s, "PREPARE leak_s FROM 'SELECT 2'");
+    exec_ok(&mut s, "PREPARE leak_s FROM 'SELECT 3'");
+    assert_eq!(
+        s.vars().state.prepared_stmts.len(),
+        before_cnt + 3,
+        "repeated same-name PREPARE must leak old IDs in prepared_stmts (Go #934)"
+    );
+    s.vars_mut()
+        .state
+        .prepared_stmt_name_to_id
+        .insert("dangling_1461".to_owned(), u32::MAX);
+    let err_1105 = exec_err(&mut s, "DEALLOCATE PREPARE dangling_1461");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err_1105).code,
+        1105,
+        "{err_1105}"
+    );
+    assert!(
+        err_1105.to_string().contains("invalid PlanCacheStmt type"),
+        "{err_1105}"
+    );
+}

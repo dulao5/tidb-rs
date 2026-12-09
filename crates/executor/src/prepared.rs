@@ -1,28 +1,36 @@
 //! go-file: pkg/executor/prepared.go
 //!
-//! `PrepareExec` (block D12.12, the prepare executor; the part prepared-statement planning
-//! needs, VS1-15): parses the statement of a binary-protocol PREPARE, builds its
-//! `PlanCacheStmt` (D13.1) and adds it to the session. `ExecuteExec` and `DeallocateExec`
-//! serve the text-protocol `EXECUTE` / `DEALLOCATE`, which are not in the Rust AST (D02.2).
-//!
-//! Go's `PrepareExec` is an executor whose `Next` does the work and returns no rows; nothing
-//! drives it but the session, so here it is a plain struct with `next` (no `BaseExecutor`:
-//! no children, no chunk).
+//! `PrepareExec` and `DeallocateExec` (block D12.12):
+//! - `PrepareExec` parses and prepares a statement for both binary `COM_STMT_PREPARE`
+//!   (`need_reset = true`) and text-protocol `PREPARE <name> FROM ...` (`need_reset = false`),
+//!   building its `PlanCacheStmt` (D13.1) and registering it in the session.
+//! - `DeallocateExec` immediately releases a named text-protocol prepared statement
+//!   (`DEALLOCATE PREPARE <name>` / `DROP PREPARE <name>`).
+//! - `ExecuteExec` is unreachable in production because `ExecStmt::inherit_context_from_execute_stmt`
+//!   unwraps `execute_plan.plan` before `build_executor` (CLAUDE.md Rule 11).
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::exeerrors::ErrPrepareMulti;
+use tidb_base::dbterror::plannererrors::ErrStmtNotFound;
+use tidb_chunk::chunk::Chunk;
 use tidb_parser::{format_parse_error_bytes, parse_bytes};
-use tidb_planner::core::plan_cache_utils::generate_plan_cache_stmt_with_ast_bytes;
+use tidb_planner::core::plan_cache_utils::{
+    PlanCacheStmt, generate_plan_cache_stmt_with_ast_bytes,
+};
 
 use crate::adapter::col_names2_result_fields;
+use crate::exec::ExecCtx;
 use crate::glue::{PlanCacheStmtRef, ResultField, SessionContext};
+use crate::internal::exec::executor::{BaseExecutor, BaseExecutorV2, Executor};
 use crate::select::reset_context_of_stmt;
 
 /// PrepareExec represents a PREPARE executor.
 pub struct PrepareExec {
+    base: Option<BaseExecutor>,
     name: String,
     sql_bytes: Vec<u8>,
 
@@ -50,6 +58,7 @@ pub fn new_prepare_exec(sql_txt: &str) -> PrepareExec {
 // go: NewPrepareExec L2 (raw-byte entry point, #582)
 pub fn new_prepare_exec_bytes(sql_bytes: Vec<u8>, need_reset: bool) -> PrepareExec {
     PrepareExec {
+        base: None,
         name: String::new(),
         sql_bytes,
         id: 0,
@@ -61,8 +70,15 @@ pub fn new_prepare_exec_bytes(sql_bytes: Vec<u8>, need_reset: bool) -> PrepareEx
 }
 
 impl PrepareExec {
-    /// Attaches a statement name for restoring named text-protocol prepared statements
-    /// (`PREPARE <name> FROM '...'`) during `SET SESSION_STATES`.
+    /// Attaches a [`BaseExecutor`] when constructed by `executorBuilder.buildPrepare`.
+    // glue: text-protocol PrepareExec builder
+    pub fn with_base(mut self, base: BaseExecutor) -> Self {
+        self.base = Some(base);
+        self
+    }
+
+    /// Attaches a statement name for text-protocol `PREPARE <name> FROM '...'`
+    /// and `SET SESSION_STATES` restoration.
     // glue: named text-protocol prepare builder
     pub fn with_name(mut self, name: &str) -> Self {
         self.name = name.to_owned();
@@ -162,5 +178,109 @@ impl PrepareExec {
         let stmt: PlanCacheStmtRef = Arc::new(parking_lot::Mutex::new(stmt));
         self.stmt = Some(Arc::clone(&stmt));
         vars.add_prepared_stmt(self.id, stmt)
+    }
+}
+
+#[async_trait]
+impl Executor for PrepareExec {
+    // glue: Go struct embedding of BaseExecutor
+    fn base(&self) -> &BaseExecutorV2 {
+        &self
+            .base
+            .as_ref()
+            .expect("PrepareExec used as Executor without BaseExecutor")
+            .base
+    }
+
+    // glue: Go struct embedding of BaseExecutor
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self
+            .base
+            .as_mut()
+            .expect("PrepareExec used as Executor without BaseExecutor")
+            .base
+    }
+
+    // glue: M-IFACE (type assertion to *PrepareExec)
+    fn as_prepare_mut(&mut self) -> Option<&mut PrepareExec> {
+        Some(self)
+    }
+
+    // glue: fallback Executor::next; handle_no_delay_executor invokes PrepareExec::next directly
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        Err(tidb_base::errors::new(
+            "PrepareExec requires SessionContext via handle_no_delay_executor".to_owned(),
+        ))
+    }
+}
+
+/// DeallocateExec represents a DEALLOCATE executor (`pkg/executor/prepared.go:198`).
+pub struct DeallocateExec {
+    base: BaseExecutor,
+    pub name: String,
+}
+
+impl DeallocateExec {
+    /// Creates a new [`DeallocateExec`].
+    // glue: constructor of DeallocateExec (used by executorBuilder.buildDeallocate)
+    pub fn new(base: BaseExecutor, name: String) -> Self {
+        Self { base, name }
+    }
+
+    /// Next implements the Executor Next interface with `&mut dyn SessionContext` (N2)
+    /// (`pkg/executor/prepared.go:205`).
+    // go: DeallocateExec.Next L1
+    pub fn next_with_sctx(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        req: &mut Chunk,
+    ) -> Result<(), Error> {
+        req.reset();
+        let vars = sctx.get_session_vars_mut();
+        let Some(&id) = vars.state.prepared_stmt_name_to_id.get(&self.name) else {
+            return Err(ErrStmtNotFound.clone());
+        };
+        let is_valid = vars
+            .state
+            .prepared_stmts
+            .get(&id)
+            .is_some_and(|p| p.is::<parking_lot::Mutex<PlanCacheStmt>>());
+        if !is_valid {
+            return Err(tidb_base::errors::new(
+                "invalid PlanCacheStmt type".to_owned(),
+            ));
+        }
+        vars.state.prepared_stmt_name_to_id.remove(&self.name);
+        // A3: tidb-rs uses only the shared instance-level plan cache, so there is no
+        // per-session plan cache entry to delete here.
+        vars.remove_prepared_stmt(id);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Executor for DeallocateExec {
+    // glue: Go struct embedding of BaseExecutor
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base.base
+    }
+
+    // glue: Go struct embedding of BaseExecutor
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base.base
+    }
+
+    // glue: M-IFACE (type assertion to *DeallocateExec)
+    fn as_deallocate_mut(&mut self) -> Option<&mut DeallocateExec> {
+        Some(self)
+    }
+
+    // glue: fallback Executor::next; handle_no_delay_executor invokes next_with_sctx directly
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        Err(tidb_base::errors::new(
+            "DeallocateExec requires SessionContext via handle_no_delay_executor".to_owned(),
+        ))
     }
 }

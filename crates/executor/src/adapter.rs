@@ -732,8 +732,11 @@ impl ExecStmt {
         }
         sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
 
-        let ctx = self.exec_ctx(sctx);
-        if let Err(err) = self.open_executor(&ctx, e.as_mut()).await {
+        let mut ctx = Some(self.exec_ctx(sctx));
+        if let Err(err) = self
+            .open_executor(ctx.as_ref().expect("exec_ctx present"), e.as_mut())
+            .await
+        {
             tidb_base::terror::log(exec::close(e.as_mut()).await.err().as_ref());
             return Err(err);
         }
@@ -762,10 +765,21 @@ impl ExecStmt {
 
         // a.prepareFKCascadeContext(e): foreign key cascades are the write path.
         let (handled, result) = self
-            .handle_no_delay(sctx, &ctx, e.as_mut(), is_pessimistic)
+            .handle_no_delay(sctx, &mut ctx, e.as_mut(), is_pessimistic)
             .await;
         match result {
-            Err(err) => return Err(err),
+            Err(err) => {
+                // PrepareExec does zero I/O in `open`; inner SQL parsing and planning run in
+                // `next`. If it stops before registering a statement (`id == 0`), clear
+                // `executor_opened` so the router takes its clean pre-open Blocked path and
+                // retry loops do not double-count executed statements.
+                if let Some(prep) = e.as_prepare_mut()
+                    && prep.id == 0
+                {
+                    self.executor_opened = false;
+                }
+                return Err(err);
+            }
             Ok(()) if handled => return Ok(None),
             Ok(()) => {}
         }
@@ -786,7 +800,7 @@ impl ExecStmt {
             last_errs: Vec::new(),
             txn_start_ts,
             finished: false,
-            exec_ctx: Some(ctx),
+            exec_ctx: ctx,
             point_get_cache: None,
         }))
     }
@@ -797,7 +811,7 @@ impl ExecStmt {
     // go: ExecStmt.inheritContextFromExecuteStmt L1
     fn inherit_context_from_execute_stmt(&mut self, sctx: &mut dyn SessionContext) {
         if let Some(execute_plan) = self.execute_plan.take() {
-            sctx.set_query_string(String::new());
+            sctx.set_query_string(execute_plan.stmt_text.clone());
             self.output_names = execute_plan.output_names.clone();
             self.is_prepared_stmt = true;
             self.plan = execute_plan.plan.clone();
@@ -823,7 +837,7 @@ impl ExecStmt {
     async fn handle_no_delay(
         &mut self,
         sctx: &mut dyn SessionContext,
-        ctx: &ExecCtx,
+        ctx: &mut Option<ExecCtx>,
         e: &mut dyn Executor,
         is_pessimistic: bool,
     ) -> (bool, Result<(), Error>) {
@@ -835,7 +849,10 @@ impl ExecStmt {
         // delay.
         if to_check.schema().is_empty() {
             let handled = !is_explain_analyze;
-            let is_non_dml = to_check.as_simple_mut().is_some() || to_check.as_set_mut().is_some();
+            let is_non_dml = to_check.as_simple_mut().is_some()
+                || to_check.as_set_mut().is_some()
+                || to_check.as_prepare_mut().is_some()
+                || to_check.as_deallocate_mut().is_some();
             if is_pessimistic && !is_non_dml {
                 // a.handlePessimisticDML(ctx, toCheck): the write path.
                 return (
@@ -881,7 +898,7 @@ impl ExecStmt {
     async fn handle_no_delay_executor(
         &mut self,
         sctx: &mut dyn SessionContext,
-        ctx: &ExecCtx,
+        ctx: &mut Option<ExecCtx>,
         e: &mut dyn Executor,
     ) -> Result<(), Error> {
         // The "tidb_snapshot" / low-resolution TSO check is for the write executors (Delete,
@@ -889,7 +906,9 @@ impl ExecStmt {
         let mut chk = exec::try_new_cache_chunk(e);
         let err = if let Some(simple) = e.as_simple_mut() {
             let start = Instant::now();
-            let r = simple.next_with_sctx(sctx, ctx, &mut chk).await;
+            let r = simple
+                .next_with_sctx(sctx, ctx.as_ref().expect("exec_ctx present"), &mut chk)
+                .await;
             self.phase_next_durations[0] += start.elapsed();
             r
         } else if let Some(set_exec) = e.as_set_mut() {
@@ -897,8 +916,25 @@ impl ExecStmt {
             let r = set_exec.next_with_sctx(sctx, &mut chk);
             self.phase_next_durations[0] += start.elapsed();
             r
+        } else if let Some(prep_exec) = e.as_prepare_mut() {
+            // PrepareExec runs inner preprocess/planning, which writes non-atomic fields on
+            // `StatementContext` via `stmt_ctx_mut()`. Release both the outer `ExecCtx` clone
+            // and `PrepareExec`'s `ExecutorStats` clone of `Arc<StatementContext>` first so
+            // `stmt_ctx` has unique ownership.
+            ctx.take();
+            prep_exec.base_mut().stats.release_stmt_ctx();
+            let start = Instant::now();
+            let r = prep_exec.next(sctx);
+            self.phase_next_durations[0] += start.elapsed();
+            r
+        } else if let Some(dealloc_exec) = e.as_deallocate_mut() {
+            let start = Instant::now();
+            let r = dealloc_exec.next_with_sctx(sctx, &mut chk);
+            self.phase_next_durations[0] += start.elapsed();
+            r
         } else {
-            self.next(ctx, e, &mut chk).await
+            self.next(ctx.as_ref().expect("exec_ctx present"), e, &mut chk)
+                .await
         };
         // defer: exec.Close(e), a.logAudit() (audit plugins are not ported).
         tidb_base::terror::log(exec::close(e).await.err().as_ref());

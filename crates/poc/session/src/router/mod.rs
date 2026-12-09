@@ -1024,6 +1024,9 @@ impl Router {
             }
             ast::Stmt::Use(_) => Ok(()),
             ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
+            ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
+            ast::Stmt::Execute(exec) => precheck::execute_precheck(exec),
+            ast::Stmt::Deallocate(_) => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
             ast::Stmt::Explain(explain) => match &explain.stmt {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
@@ -1108,8 +1111,23 @@ impl Router {
         if let Err(reason) = self.schema_check(poc) {
             return Route::Poc(reason);
         }
-        match Self::candidate(stmt, allow_params, &self.new.session().vars().current_db) {
-            Ok(()) => Route::New,
+        let current_db = self.new.session().vars().current_db.as_str();
+        match Self::candidate(stmt, allow_params, current_db) {
+            Ok(()) => {
+                if let ast::Stmt::Execute(exec) = stmt
+                    && let Ok(prep_stmt) = tidb_planner::core::plan_cache_utils::get_prepared_stmt(
+                        exec,
+                        self.new.session().vars(),
+                    )
+                    && let Err(reason) = precheck::check_prepared_inner_stmt(
+                        &prep_stmt.lock().prepared_ast.stmt,
+                        current_db,
+                    )
+                {
+                    return Route::Poc(reason);
+                }
+                Route::New
+            }
             Err(r) => Route::Poc(r),
         }
     }

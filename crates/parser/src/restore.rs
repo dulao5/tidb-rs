@@ -575,29 +575,7 @@ impl Expr {
                 out.push_str(if c.all { "ALL " } else { "ANY " });
                 c.r.restore_ctx(out, raw)
             }
-            Expr::Variable(v) => {
-                if v.is_system {
-                    out.push_str("@@");
-                    if v.explicit_scope {
-                        out.push_str(if v.is_global {
-                            "GLOBAL"
-                        } else if v.is_instance {
-                            "INSTANCE"
-                        } else {
-                            "SESSION"
-                        });
-                        out.push('.');
-                    }
-                } else {
-                    out.push('@');
-                }
-                name_ctx(out, &v.name, raw);
-                if let Some(val) = &v.value {
-                    out.push_str(":=");
-                    val.restore_ctx(out, raw)?;
-                }
-                Ok(())
-            }
+            Expr::Variable(v) => v.restore_ctx(out, raw),
             Expr::Row(r) => {
                 out.push_str("ROW(");
                 list_ctx(out, &r.values, ",", raw)?;
@@ -898,7 +876,9 @@ impl Stmt {
             }
             Stmt::SetSessionStates(s) => s.restore(out),
             Stmt::Show(s) => s.restore(out),
+            Stmt::Prepare(p) => p.restore(out),
             Stmt::Execute(e) => e.restore(out),
+            Stmt::Deallocate(d) => d.restore(out),
             Stmt::Kill(k) => k.restore(out),
             Stmt::Explain(e) => e.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
@@ -957,6 +937,61 @@ impl SetSessionStatesStmt {
     fn restore(&self, out: &mut String) -> R {
         out.push_str("SET SESSION_STATES ");
         string(out, &self.session_states);
+        Ok(())
+    }
+}
+
+impl VariableExpr {
+    fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
+        if self.is_system {
+            out.push_str("@@");
+            if self.explicit_scope {
+                out.push_str(if self.is_global {
+                    "GLOBAL"
+                } else if self.is_instance {
+                    "INSTANCE"
+                } else {
+                    "SESSION"
+                });
+                out.push('.');
+            }
+        } else {
+            out.push('@');
+        }
+        name_ctx(out, &self.name, raw);
+        if let Some(val) = &self.value {
+            out.push_str(":=");
+            val.restore_ctx(out, raw)?;
+        }
+        Ok(())
+    }
+}
+
+impl PrepareStmt {
+    // go: PrepareStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("PREPARE ");
+        name(out, &self.name);
+        out.push_str(" FROM ");
+        if !self.sql_text.is_empty() {
+            string(out, &self.sql_text);
+            return Ok(());
+        }
+        if let Some(sql_var) = &self.sql_var {
+            sql_var
+                .restore_ctx(out, false)
+                .map_err(|e| format!("An error occurred while restore PrepareStmt.SQLVar: {e}"))?;
+            return Ok(());
+        }
+        Err("An error occurred while restore PrepareStmt".to_owned())
+    }
+}
+
+impl DeallocateStmt {
+    // go: DeallocateStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("DEALLOCATE PREPARE ");
+        name(out, &self.name);
         Ok(())
     }
 }
@@ -2214,5 +2249,56 @@ mod raw_restore_tests {
             out.stmts[0].restore(&mut restored).unwrap();
             assert_eq!(restored, expected, "restore mismatch for `{sql}`");
         }
+    }
+
+    #[test]
+    fn parse_and_restore_prepare_execute_deallocate_matches_go() {
+        let cases = [
+            (
+                "PREPARE s1 FROM 'SELECT ? + ?'",
+                "PREPARE `s1` FROM 'SELECT ? + ?'",
+                "Prepare",
+            ),
+            (
+                "PREPARE `MyStmt` FROM 'SELECT ''a'''",
+                "PREPARE `MyStmt` FROM 'SELECT ''a'''",
+                "Prepare",
+            ),
+            (
+                "PREPARE s2 FROM @sql_var",
+                "PREPARE `s2` FROM @`sql_var`",
+                "Prepare",
+            ),
+            ("EXECUTE s1", "EXECUTE `s1`", "Execute"),
+            (
+                "EXECUTE s1 USING @a, @b",
+                "EXECUTE `s1` USING @`a`,@`b`",
+                "Execute",
+            ),
+            (
+                "DEALLOCATE PREPARE s1",
+                "DEALLOCATE PREPARE `s1`",
+                "Deallocate",
+            ),
+            ("DROP PREPARE s1", "DEALLOCATE PREPARE `s1`", "Deallocate"),
+        ];
+        for (sql, want_restored, want_label) in cases {
+            let out = parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(out.stmts.len(), 1, "{sql}");
+            assert_eq!(
+                ast::get_stmt_label(&out.stmts[0]),
+                Some(want_label),
+                "{sql}"
+            );
+            let mut restored = String::new();
+            out.stmts[0].restore(&mut restored).unwrap();
+            assert_eq!(restored, want_restored, "{sql}");
+        }
+
+        // Empty SQLText with no SQLVar matches Go `PrepareStmt.Restore` error.
+        let out_empty = parse("PREPARE s_empty FROM ''", &ParseOptions::default()).unwrap();
+        let mut restored = String::new();
+        let err = out_empty.stmts[0].restore(&mut restored).unwrap_err();
+        assert_eq!(err, "An error occurred while restore PrepareStmt");
     }
 }

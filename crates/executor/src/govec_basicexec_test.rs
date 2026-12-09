@@ -524,6 +524,7 @@ async fn set_user_var(cfg: &Value) -> Result<Value, Error> {
     )));
     let ev = es::new_eval_context(vec![
         es::with_sql_mode(tidb_base::mysql::SQLMode(0)),
+        es::with_param_list(&vec![tidb_types::datum::Datum::default(); 8]),
         es::with_user_vars_reader(Arc::clone(&uv) as _),
         es::with_optional_property(vec![prov]),
     ]);
@@ -627,6 +628,337 @@ async fn set_user_var(cfg: &Value) -> Result<Value, Error> {
     Ok(json!({ "errs": errs, "vars": vals }))
 }
 
+async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+    use tidb_sessionctx::expropt::{StaticExprSessionVars, new_session_vars_provider};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
+
+    let mut sctx = ctx_with_max(1024);
+    let _ = sctx
+        .vars
+        .set_system_var("character_set_connection", "utf8mb4");
+    let _ = sctx
+        .vars
+        .set_system_var("collation_connection", "utf8mb4_bin");
+    let _ = sctx.vars.set_system_var(
+        "sql_mode",
+        "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    );
+    sctx.vars.sql_mode = 0;
+
+    let mut is_builder = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    is_builder
+        .init_with_db_infos(vec![], vec![], vec![], 1)
+        .await
+        .unwrap();
+    let empty_is = Arc::new(is_builder.build(1).await);
+    sctx.info_schema = Some(Arc::clone(&empty_is) as crate::glue::InfoSchemaRef);
+
+    let uv = Arc::clone(&sctx.vars.state.user_vars);
+    let prov = Arc::new(new_session_vars_provider(Arc::new(
+        StaticExprSessionVars::new(Arc::clone(&uv), "utf8mb4", "utf8mb4_bin"),
+    )));
+    let ev = es::new_eval_context(vec![
+        es::with_sql_mode(tidb_base::mysql::SQLMode(0)),
+        es::with_param_list(&vec![tidb_types::datum::Datum::default(); 8]),
+        es::with_user_vars_reader(Arc::clone(&uv) as _),
+        es::with_optional_property(vec![prov]),
+    ]);
+    sctx.expr_ctx = es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+    ]);
+
+    struct MaxGuard(Option<i64>);
+    impl Drop for MaxGuard {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                MaxPreparedStmtCountValue.store(old, SeqCst);
+            }
+        }
+    }
+    let max_stmts = cfg.get("max_stmts").and_then(Value::as_i64).unwrap_or(0);
+    let _max_guard = if max_stmts > 0 {
+        let old = MaxPreparedStmtCountValue.swap(max_stmts, SeqCst);
+        MaxGuard(Some(old))
+    } else {
+        MaxGuard(None)
+    };
+
+    let check_restore = cfg
+        .get("check_restore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut errs = Vec::new();
+    let mut restored = Vec::new();
+    let mut exec_params = Vec::new();
+
+    for sql_v in cfg["sqls"].as_array().unwrap() {
+        let sql = sql_v.as_str().unwrap();
+        let parsed = match tidb_parser::parse(sql, &tidb_parser::ParseOptions::default()) {
+            Ok(mut r) if !r.stmts.is_empty() => r.stmts.remove(0),
+            Ok(_) => {
+                errs.push(json!("empty statement"));
+                exec_params.push(Value::Null);
+                continue;
+            }
+            Err(e) => {
+                errs.push(json!(e.to_string()));
+                exec_params.push(Value::Null);
+                continue;
+            }
+        };
+        if check_restore {
+            let mut buf = String::new();
+            match parsed.restore(&mut buf) {
+                Ok(()) => restored.push(json!(buf)),
+                Err(e) => restored.push(json!(format!("ERR:{e}"))),
+            }
+        }
+
+        match &parsed {
+            tidb_parser::ast::Stmt::Execute(exec_stmt) => {
+                let expr_ctx = sctx.get_expr_ctx();
+                let mut pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
+                let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
+                let exec_plan = match pb.build_execute(&mut pctx, exec_stmt) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errs.push(json!(e.to_string()));
+                        exec_params.push(Value::Null);
+                        continue;
+                    }
+                };
+                let expected_params = exec_plan.prep_stmt.lock().params.len();
+                if exec_plan.params.len() != expected_params {
+                    errs.push(json!(
+                        tidb_base::dbterror::plannererrors::ErrWrongParamCount
+                            .clone()
+                            .to_string()
+                    ));
+                    exec_params.push(Value::Null);
+                    continue;
+                }
+                let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+                if let Err(e) = tidb_planner::core::plan_cache::set_parameter_values_into_sctx(
+                    &mut sctx.vars,
+                    eval_ctx.as_ref(),
+                    false,
+                    &exec_plan.params,
+                ) {
+                    errs.push(json!(e.to_string()));
+                    exec_params.push(Value::Null);
+                    continue;
+                }
+                let mut p_types = Vec::new();
+                tidb_planner::core::plan_cache_utils::parse_param_types(
+                    &sctx.vars,
+                    eval_ctx.as_ref(),
+                    &exec_plan.params,
+                    &mut p_types,
+                );
+                let p_vals = sctx
+                    .vars
+                    .state
+                    .plan_cache_params
+                    .lock()
+                    .all_param_values()
+                    .to_vec();
+                let out_vals: Vec<Value> = p_vals.iter().map(datum_out_val).collect();
+                let out_types: Vec<Value> = p_types.iter().map(ft_out_val).collect();
+                exec_params.push(json!({ "vals": out_vals, "types": out_types }));
+                errs.push(json!(""));
+                continue;
+            }
+            tidb_parser::ast::Stmt::Set(set_stmt) => {
+                let plan_res = {
+                    let expr_ctx = sctx.get_expr_ctx();
+                    let mut pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
+                    let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
+                    pb.build_set(&mut pctx, set_stmt)
+                };
+                let plan = match plan_res {
+                    Ok(p) => Arc::new(p) as Plan,
+                    Err(e) => {
+                        errs.push(json!(e.to_string()));
+                        exec_params.push(Value::Null);
+                        continue;
+                    }
+                };
+                let mut b = new_executor_builder(
+                    &sctx,
+                    sctx.info_schema.clone(),
+                    Arc::new(TelemetryInfo::default()),
+                );
+                let mut e = match b.build(&mut sctx, Some(&plan)).await {
+                    Some(e) => e,
+                    None => {
+                        errs.push(json!(
+                            b.err.expect("no executor without an error").to_string()
+                        ));
+                        exec_params.push(Value::Null);
+                        continue;
+                    }
+                };
+                let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+                if let Err(err) = e.open(&ctx).await {
+                    errs.push(json!(err.to_string()));
+                    exec_params.push(Value::Null);
+                    continue;
+                }
+                let mut chk = exec::new_first_chunk(e.as_ref());
+                let r = e.as_set_mut().unwrap().next_with_sctx(&mut sctx, &mut chk);
+                let _ = e.close().await;
+                match r {
+                    Ok(()) => errs.push(json!("")),
+                    Err(err) => errs.push(json!(err.to_string())),
+                }
+                exec_params.push(Value::Null);
+                continue;
+            }
+            tidb_parser::ast::Stmt::Prepare(prep_stmt) => {
+                let plan: Plan = {
+                    let expr_ctx = sctx.get_expr_ctx();
+                    let pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
+                    let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
+                    Arc::new(pb.build_prepare(&pctx, prep_stmt))
+                };
+                let mut b = new_executor_builder(
+                    &sctx,
+                    sctx.info_schema.clone(),
+                    Arc::new(TelemetryInfo::default()),
+                );
+                let mut e = match b.build(&mut sctx, Some(&plan)).await {
+                    Some(e) => e,
+                    None => {
+                        errs.push(json!(
+                            b.err.expect("no executor without an error").to_string()
+                        ));
+                        exec_params.push(Value::Null);
+                        continue;
+                    }
+                };
+                let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+                if let Err(err) = e.open(&ctx).await {
+                    errs.push(json!(err.to_string()));
+                    exec_params.push(Value::Null);
+                    continue;
+                }
+                drop(ctx);
+                let prep_exec = e.as_prepare_mut().unwrap();
+                prep_exec.base_mut().stats.release_stmt_ctx();
+                let r = prep_exec.next(&mut sctx);
+                let _ = e.close().await;
+                match r {
+                    Ok(()) => errs.push(json!("")),
+                    Err(err) => errs.push(json!(err.to_string())),
+                }
+                exec_params.push(Value::Null);
+                continue;
+            }
+            tidb_parser::ast::Stmt::Deallocate(dealloc_stmt) => {
+                let plan: Plan = {
+                    let expr_ctx = sctx.get_expr_ctx();
+                    let pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
+                    let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
+                    Arc::new(pb.build_deallocate(&pctx, dealloc_stmt))
+                };
+                let mut b = new_executor_builder(
+                    &sctx,
+                    sctx.info_schema.clone(),
+                    Arc::new(TelemetryInfo::default()),
+                );
+                let mut e = match b.build(&mut sctx, Some(&plan)).await {
+                    Some(e) => e,
+                    None => {
+                        errs.push(json!(
+                            b.err.expect("no executor without an error").to_string()
+                        ));
+                        exec_params.push(Value::Null);
+                        continue;
+                    }
+                };
+                let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+                if let Err(err) = e.open(&ctx).await {
+                    errs.push(json!(err.to_string()));
+                    exec_params.push(Value::Null);
+                    continue;
+                }
+                let mut chk = exec::new_first_chunk(e.as_ref());
+                let r = e
+                    .as_deallocate_mut()
+                    .unwrap()
+                    .next_with_sctx(&mut sctx, &mut chk);
+                let _ = e.close().await;
+                match r {
+                    Ok(()) => errs.push(json!("")),
+                    Err(err) => errs.push(json!(err.to_string())),
+                }
+                exec_params.push(Value::Null);
+                continue;
+            }
+            _ => {
+                errs.push(json!("unexpected statement"));
+                exec_params.push(Value::Null);
+            }
+        }
+    }
+
+    let stmt_count = sctx.vars.state.prepared_stmts.len();
+    let mut names: Vec<String> = sctx
+        .vars
+        .state
+        .prepared_stmt_name_to_id
+        .keys()
+        .cloned()
+        .collect();
+    names.sort();
+
+    let mut probe: Vec<String> = cfg
+        .get("probe_vars")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default();
+    probe.sort();
+    let mut vals = Vec::with_capacity(probe.len());
+    for k in probe {
+        let lk = tidb_base::gostd::to_lower(&k);
+        match sctx.vars.state.user_vars.get_user_var_val(&lk) {
+            None => vals.push(json!([k, Value::Null, Value::Null])),
+            Some(d) => {
+                let ft = sctx
+                    .vars
+                    .state
+                    .user_vars
+                    .get_user_var_type(&lk)
+                    .map(|f| ft_out_val(&f))
+                    .unwrap_or(Value::Null);
+                vals.push(json!([k, datum_out_val(&d), ft]));
+            }
+        }
+    }
+
+    // Clean up all prepared statements so global PreparedStmtCount returns to 0.
+    let ids: Vec<u32> = sctx.vars.state.prepared_stmts.keys().copied().collect();
+    for id in ids {
+        sctx.vars.remove_prepared_stmt(id);
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("errs".to_owned(), json!(errs));
+    out.insert("exec_params".to_owned(), json!(exec_params));
+    out.insert("stmt_count".to_owned(), json!(stmt_count));
+    out.insert("names".to_owned(), json!(names));
+    out.insert("vars".to_owned(), json!(vals));
+    if check_restore {
+        out.insert("restored".to_owned(), json!(restored));
+    }
+    Ok(Value::Object(out))
+}
+
 #[tokio::test]
 async fn govec_basicexec() {
     let path = format!(
@@ -651,6 +983,7 @@ async fn govec_basicexec() {
             "table_dual" => table_dual(a).await,
             "max_one_row" => max_one_row(&a[0]).await,
             "set_user_var" => set_user_var(&a[0]).await,
+            "prepare_exec" => prepare_exec(&a[0]).await,
             op => panic!("unknown op {op}"),
         };
         match (&rec["err"], got) {

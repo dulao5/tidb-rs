@@ -373,7 +373,10 @@ fn run_agg_cache(args: &[Value]) -> Value {
     let init_params = &params_list[0];
     vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
     vars.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
-    set_parameter_values_into_sctx(&mut vars, false, init_params);
+    let init_exprs = tidb_planner::core::plan_cache::datums_to_const_exprs(init_params);
+    let init_ectx = agg_expr_ctx(mode, Some(init_params), true, &wh);
+    set_parameter_values_into_sctx(&mut vars, &*init_ectx.get_eval_ctx(), false, &init_exprs)
+        .expect("set init params");
 
     let resolve_ctx = {
         let mut node = new_node_w(&mut pc_stmt.prepared_ast.stmt);
@@ -443,8 +446,11 @@ fn run_agg_cache(args: &[Value]) -> Value {
         for (idx, params) in params_list[1..].iter().enumerate() {
             vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
             vars.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
-            set_parameter_values_into_sctx(&mut vars, false, params);
-            let mut ctx = PlanCtx::new(&mut vars, agg_expr_ctx(mode, Some(params), true, &wh));
+            let param_exprs = tidb_planner::core::plan_cache::datums_to_const_exprs(params);
+            let ectx = agg_expr_ctx(mode, Some(params), true, &wh);
+            set_parameter_values_into_sctx(&mut vars, &*ectx.get_eval_ctx(), false, &param_exprs)
+                .expect("set params");
+            let mut ctx = PlanCtx::new(&mut vars, ectx);
             ctx.has_dirty_content = Some(Arc::new(|_| false));
             ctx.client = Some(Arc::new(MockClient));
 

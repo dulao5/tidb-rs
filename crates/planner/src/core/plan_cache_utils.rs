@@ -606,16 +606,20 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 return Err(ErrUnsupportedPs.clone());
             }
         }
+        Stmt::Prepare(_) | Stmt::Execute(_) | Stmt::Deallocate(_) => {
+            return Err(ErrUnsupportedPs.clone());
+        }
         Stmt::SetOpr(_)
         | Stmt::Begin(_)
         | Stmt::Commit(_)
         | Stmt::Rollback(_)
         | Stmt::Use(_)
-        | Stmt::Set(_) => {}
-        // ImportInto, LoadData, Prepare, Execute, Deallocate, NonTransactionalDML (all
-        // ErrUnsupportedPs) and the DDL check above need statements the Rust AST does not
-        // have.
-        // glue: blocked-by:D02.2 (statements other than SELECT/BEGIN/COMMIT/ROLLBACK/USE in the Rust AST)
+        | Stmt::Set(_)
+        | Stmt::Show(_)
+        | Stmt::Explain(_) => {}
+        // ImportInto, LoadData, NonTransactionalDML (all ErrUnsupportedPs) and the DDL
+        // check above need statements the Rust AST does not have.
+        // glue: blocked-by:D02.2 (statements other than SELECT/BEGIN/COMMIT/ROLLBACK/USE/SET/SHOW/EXPLAIN in the Rust AST)
         _ => return Err(blocked("D02.2", "preparing statements other than SELECT")),
     }
 
@@ -673,8 +677,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     // for i := 0; i < paramCount; i++ { extractor.markers[i].SetOrder(i) }
     set_param_marker_orders(&stmt, &extractor.markers);
 
-    let prepared = Prepared {
-        stmt_type: get_stmt_label(&stmt)?,
+    let mut prepared = Prepared {
+        stmt_type: tidb_sessionctx::stmtctx::get_stmt_label(&stmt)?,
         stmt,
     };
     // prepared.Stmt.Text() is paramSQL (PrepareExec passes stmt0.Text()).
@@ -696,34 +700,45 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     dest_builder.raw_sql = param_sql_bytes;
     dest_builder.client_enc = Some(client_enc);
     dest_builder.resolve_ctx = Some(Arc::clone(&resolve_ctx));
-    let p = match &*prepared.stmt {
-        Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) | Stmt::Use(_) => {
-            let simple = dest_builder.build_simple(ctx, &prepared.stmt)?;
-            Some(BuiltPlanInfo {
-                schema: simple.schema.clone(),
-                output_names: simple.output_names.clone(),
-            })
-        }
-        Stmt::Set(set) => {
-            let plan = dest_builder.build_set(ctx, set)?;
-            Some(BuiltPlanInfo {
-                schema: plan.schema.clone(),
-                output_names: plan.output_names.clone(),
-            })
-        }
-        Stmt::Show(show) if show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId => {
-            let plan = dest_builder.build_show_next_row_id_plan(ctx, show);
-            Some(BuiltPlanInfo {
-                schema: plan.schema.clone(),
-                output_names: plan.output_names.clone(),
-            })
-        }
-        _ => {
-            let built = dest_builder.build(ctx, &prepared.stmt)?;
-            Some(BuiltPlanInfo {
-                schema: ctx.arena.get(built).schema(&ctx.arena).clone(),
-                output_names: ctx.arena.get(built).output_names(&ctx.arena).clone(),
-            })
+    let p = if matches!(&*prepared.stmt, Stmt::Explain(ex) if !matches!(ex.stmt, Stmt::Show(_))) {
+        let Stmt::Explain(ref mut explain) = *prepared.stmt else {
+            unreachable!()
+        };
+        let explain_plan = dest_builder.build_explain(ctx, explain, is)?;
+        Some(BuiltPlanInfo {
+            schema: explain_plan.schema.clone(),
+            output_names: explain_plan.output_names.clone(),
+        })
+    } else {
+        match &*prepared.stmt {
+            Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) | Stmt::Use(_) => {
+                let simple = dest_builder.build_simple(ctx, &prepared.stmt)?;
+                Some(BuiltPlanInfo {
+                    schema: simple.schema.clone(),
+                    output_names: simple.output_names.clone(),
+                })
+            }
+            Stmt::Set(set) => {
+                let plan = dest_builder.build_set(ctx, set)?;
+                Some(BuiltPlanInfo {
+                    schema: plan.schema.clone(),
+                    output_names: plan.output_names.clone(),
+                })
+            }
+            Stmt::Show(show) if show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId => {
+                let plan = dest_builder.build_show_next_row_id_plan(ctx, show);
+                Some(BuiltPlanInfo {
+                    schema: plan.schema.clone(),
+                    output_names: plan.output_names.clone(),
+                })
+            }
+            _ => {
+                let built = dest_builder.build(ctx, &prepared.stmt)?;
+                Some(BuiltPlanInfo {
+                    schema: ctx.arena.get(built).schema(&ctx.arena).clone(),
+                    output_names: ctx.arena.get(built).output_names(&ctx.arena).clone(),
+                })
+            }
         }
     };
     let opt_flag = dest_builder.get_opt_flag();
@@ -821,32 +836,6 @@ pub struct BuiltPlanInfo {
 /// the new stack runs.
 // glue: rule.FlagPartitionProcessor (D09.12)
 const FLAG_PARTITION_PROCESSOR: u64 = 1 << 14;
-
-/// `stmtctx.GetStmtLabel(ctx, node)` for the statements the new stack prepares.
-// glue: stub, blocked-by:D12.0 (stmtctx.GetStmtLabel: the labels of statements other than SELECT/KILL/BEGIN/COMMIT/ROLLBACK)
-fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
-    match node {
-        Stmt::Select(_) => Ok("Select".to_owned()),
-        Stmt::Kill(_) => Ok("Kill".to_owned()),
-        Stmt::Explain(e) => {
-            if matches!(e.stmt, Stmt::Show(_)) {
-                Ok("DescTable".to_owned())
-            } else if e.analyze {
-                Ok("ExplainAnalyzeSQL".to_owned())
-            } else {
-                Ok("ExplainSQL".to_owned())
-            }
-        }
-        Stmt::Begin(_) => Ok("Begin".to_owned()),
-        Stmt::Commit(_) => Ok("Commit".to_owned()),
-        Stmt::Rollback(_) => Ok("Rollback".to_owned()),
-        Stmt::Use(_) => Ok("Use".to_owned()),
-        Stmt::Set(_) => Ok("Set".to_owned()),
-        Stmt::Show(_) => Ok("Show".to_owned()),
-        Stmt::SetOpr(_) => Ok("other".to_owned()),
-        _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
-    }
-}
 
 /// `planCacheStmtProcessor` (`paramStmt.Accept(stmtProcessor)`): records the LIMIT clauses
 /// (all of them, as Go) and whether there is a subquery, and the tables (for the plan cache key's
@@ -1457,18 +1446,41 @@ pub fn new_plan_cache_key(
 }
 
 /// parseParamTypes get parameters' types in PREPARE statement
+/// (`pkg/planner/core/plan_cache_utils.go:778`).
 ///
-/// The parameters are the binary protocol's constants, whose type is inferred from the
-/// value (`ExecBinaryParam`: `InferParamTypeFromUnderlyingValue` on a new field type); the
-/// session hands the planner the values, so the type is inferred here the same way. The
-/// text protocol's `GetVar` arm (`EXECUTE ... USING @v`) needs the expression rewriter
-/// (D09.2), as `SetParameterValuesIntoSCtx`. `out` is the caller's buffer (A3 spec §3.4).
-// go: parseParamTypes L2 (binary-protocol constants: the type is inferred from the value)
-pub fn parse_param_types(params: &[tidb_types::datum::Datum], out: &mut Vec<FieldType>) {
+/// `out` is the caller's buffer (A3 spec §3.4).
+// go: parseParamTypes L1
+pub fn parse_param_types(
+    vars: &SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+    params: &[tidb_expression::ExprRef],
+    out: &mut Vec<FieldType>,
+) {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
     out.clear();
     for param in params {
-        let mut tp = FieldType::default();
-        tidb_types::field_type::infer_param_type_from_underlying_value(&param.get_value(), &mut tp);
+        if let tidb_expression::Expr::Constant(c) = param.as_ref() {
+            // from binary protocol
+            out.push(
+                c.get_type(eval_ctx)
+                    .map_or_else(|| c.ret_type.clone(), std::borrow::Cow::into_owned),
+            );
+            continue;
+        }
+        // from text protocol, there must be a GetVar function
+        let name = if let tidb_expression::Expr::ScalarFunction(sf) = param.as_ref()
+            && let Some(arg0) = sf.get_args().first()
+        {
+            let bytes = arg0.string_with_ctx(eval_ctx, tidb_base::errors::RedactLogDisable);
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            String::new()
+        };
+        let tp = vars
+            .state
+            .user_vars
+            .get_user_var_type(&name)
+            .unwrap_or_else(|| tidb_types::field_type::new_field_type(tidb_base::mysql::TypeNull));
         out.push(tp);
     }
 }

@@ -48,22 +48,55 @@ pub type OptimizeAstNodeFn<'f> = &'f mut dyn FnMut(
     &dyn InfoSchemaLookup,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error>;
 
-/// SetParameterValuesIntoSCtx sets these parameters into session context.
+/// Wraps raw parameter [`Datum`] values into constant expressions with inferred types
+/// (for binary-protocol callers and unit tests).
+// glue: helper converting binary-protocol Datum slices to ExprRef slices
+pub fn datums_to_const_exprs(params: &[Datum]) -> Vec<tidb_expression::ExprRef> {
+    params
+        .iter()
+        .map(|d| {
+            let mut ft = tidb_types::etc::FieldType::default();
+            tidb_types::field_type::infer_param_type_from_underlying_value(&d.get_value(), &mut ft);
+            Arc::new(tidb_expression::Expr::Constant(
+                tidb_expression::Constant::new(d.clone(), ft),
+            )) as tidb_expression::ExprRef
+        })
+        .collect()
+}
+
+/// SetParameterValuesIntoSCtx sets these parameters into session context
+/// (`pkg/planner/core/plan_cache.go:61`).
 ///
-/// `params` are the values of Go's `[]expression.Expression`: the binary protocol's arguments
-/// are constants, whose `Eval` is the value. `EXECUTE ... USING @var` (text protocol, a
-/// `GetVar` function, and its `isGetVarBinaryLiteral`) needs the expression rewriter (D09.2). The markers are
-/// not written (plan_cache_utils module doc), and the debug trace of the parameters is not
-/// ported (optimizer debug trace, D09.13).
-// go: SetParameterValuesIntoSCtx L2 (constants only: EXECUTE ... USING needs the expression rewriter)
-pub fn set_parameter_values_into_sctx(vars: &mut SessionVars, is_non_prep: bool, params: &[Datum]) {
-    let mut plan_cache_params = vars.state.plan_cache_params.lock();
-    plan_cache_params.reset();
-    for usage_param in params {
-        let val = usage_param.clone();
-        plan_cache_params.append(std::slice::from_ref(&val));
+/// The markers are not written (plan_cache_utils module doc), and the optimizer debug trace
+/// of the parameters is not ported (D09.13).
+// go: SetParameterValuesIntoSCtx L2 (no optimizer debug trace, D09.13)
+pub fn set_parameter_values_into_sctx(
+    vars: &mut SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+    is_non_prep: bool,
+    params: &[tidb_expression::ExprRef],
+) -> Result<(), Error> {
+    vars.state.plan_cache_params.lock().reset();
+    for using_param in params {
+        let mut val = using_param.eval(
+            eval_ctx,
+            &tidb_expression::EvalState::default(),
+            tidb_chunk::Row::default(),
+        )?;
+        if crate::core::common_plans::is_get_var_binary_literal(vars, eval_ctx, using_param) {
+            let bin_val = val.to_bytes()?;
+            val.set_binary_literal(tidb_types::binary_literal::BinaryLiteral(bin_val));
+        }
+        vars.state
+            .plan_cache_params
+            .lock()
+            .append(std::slice::from_ref(&val));
     }
-    plan_cache_params.set_for_non_prep_cache(is_non_prep);
+    vars.state
+        .plan_cache_params
+        .lock()
+        .set_for_non_prep_cache(is_non_prep);
+    Ok(())
 }
 
 /// planCachePreprocess: the parameter count and values, the metadata lock and schema version
@@ -76,13 +109,14 @@ pub fn set_parameter_values_into_sctx(vars: &mut SessionVars, is_non_prep: bool,
 #[allow(clippy::too_many_arguments)]
 pub fn plan_cache_preprocess(
     vars: &mut SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
     is_non_prepared: bool,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
     domain_accessor: Option<&Arc<dyn tidb_sessionctx::context::DomainAccessor>>,
     pm: Option<&tidb_privilege::PrivilegeManagerRef>,
     stmt: &mut PlanCacheStmt,
-    params: &[Datum],
+    params: &[tidb_expression::ExprRef],
 ) -> Result<(), Error> {
     vars.stmt_ctx()
         .set_stmt_type(stmt.prepared_ast.stmt_type.clone());
@@ -93,7 +127,7 @@ pub fn plan_cache_preprocess(
     }
 
     // step 2: set parameter values
-    set_parameter_values_into_sctx(vars, is_non_prepared, params);
+    set_parameter_values_into_sctx(vars, eval_ctx, is_non_prepared, params)?;
 
     // step 3: add metadata lock and check each table's schema version
     let mut schema_not_match = false;
@@ -258,7 +292,7 @@ pub fn get_plan_from_plan_cache(
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
     stmt: &mut PlanCacheStmt,
-    params: &[Datum],
+    params: &[tidb_expression::ExprRef],
     optimize_ast_node: OptimizeAstNodeFn<'_>,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
     get_plan_from_plan_cache_with_privs(
@@ -285,11 +319,13 @@ pub fn get_plan_from_plan_cache_with_privs(
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
     stmt: &mut PlanCacheStmt,
-    params: &[Datum],
+    params: &[tidb_expression::ExprRef],
     optimize_ast_node: OptimizeAstNodeWithPrivsFn<'_>,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
+    let eval_ctx = parts.expr_ctx.get_eval_ctx();
     plan_cache_preprocess(
         vars,
+        eval_ctx.as_ref(),
         is_non_prepared,
         is,
         domain_is,
@@ -337,7 +373,7 @@ pub fn get_plan_from_plan_cache_with_privs(
     }
 
     let mut param_types = Vec::with_capacity(params.len());
-    parse_param_types(params, &mut param_types);
+    parse_param_types(vars, eval_ctx.as_ref(), params, &mut param_types);
     // glue: a TiKV-only re-plan of a statement Go plans on TiFlash always misses in Go (its
     // TiFlash plan is never cached), even when this session cached the same key earlier under
     // a real `tikv,tidb` setting (ruling R62, D05.3 spec §12)

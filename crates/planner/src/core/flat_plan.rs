@@ -289,6 +289,8 @@ impl FlatPhysicalPlan {
             PhysicalKind::Explain
                 | PhysicalKind::Simple
                 | PhysicalKind::Set
+                | PhysicalKind::Prepare
+                | PhysicalKind::Deallocate
                 | PhysicalKind::ShowNextRowID
                 | PhysicalKind::CTEDefinition
         );
@@ -338,6 +340,8 @@ impl FlatPhysicalPlan {
             PhysicalKind::Explain
                 | PhysicalKind::Simple
                 | PhysicalKind::Set
+                | PhysicalKind::Prepare
+                | PhysicalKind::Deallocate
                 | PhysicalKind::ShowNextRowID
         ) {
             let orig_children = p.children();

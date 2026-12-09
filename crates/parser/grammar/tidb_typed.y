@@ -3045,10 +3045,10 @@ QuickOptional -> bool:
   | quick { true }
   ;
 PreparedStmt -> Stmt:
-    prepare Identifier from PrepareSQL { ph("PreparedStmt#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item]) }
+    prepare Identifier from PrepareSQL { make_prepare_stmt($2, $4) }
   ;
 PrepareSQL -> Expr:
-    stringLit { ph("PrepareSQL#0", $span, vec![]) }
+    stringLit { Expr::Value(Box::new(ValueExpr::new(Datum::Str(tok_text($lexer, &$1)), "", ""))) }
   | UserVariable { $1 }
   ;
 ExecuteStmt -> Stmt:
@@ -3060,7 +3060,7 @@ UserVariableList -> Vec<Expr>:
   | UserVariableList ',' UserVariable { { let mut v = $1; v.push($3); v } }
   ;
 DeallocateStmt -> Stmt:
-    DeallocateSym prepare Identifier { ph("DeallocateStmt#0", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    DeallocateSym prepare Identifier { Stmt::Deallocate(Box::new(DeallocateStmt { name: $3 })) }
   ;
 DeallocateSym -> String:
     deallocate { tok_text($lexer, &$1) }

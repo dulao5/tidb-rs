@@ -301,6 +301,16 @@ impl<V: Visit> Walker<'_, V> {
             Stmt::Execute(exec) => {
                 self.node(CNode::Other, |w| exec.using_vars.iter().all(|v| w.expr(v)))
             }
+            // PrepareStmt.Accept: SQLVar when present.
+            Stmt::Prepare(prep) => self.node(CNode::Other, |w| {
+                prep.sql_var.as_ref().is_none_or(|v| {
+                    w.node(CNode::Variable(v), |w| {
+                        v.value.as_ref().is_none_or(|x| w.expr(x))
+                    })
+                })
+            }),
+            // DeallocateStmt.Accept: leaf statement.
+            Stmt::Deallocate(_) => self.node(CNode::Other, |_| true),
             // SetStmt.Accept: the VariableAssignment values.
             Stmt::Set(set) => self.node(CNode::Other, |w| {
                 set.variables.iter().all(|v| {
@@ -804,6 +814,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Simple
         | PhysicalKind::Set
+        | PhysicalKind::Prepare
+        | PhysicalKind::Deallocate
         | PhysicalKind::ShowNextRowID
         | PhysicalKind::Explain
         | PhysicalKind::Show

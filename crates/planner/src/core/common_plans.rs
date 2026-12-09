@@ -17,10 +17,11 @@ use tidb_base::gostd::strconv::format_float;
 use tidb_base::kv;
 use tidb_base::mysql::{MaxBlobWidth, TypeString};
 use tidb_base::texttree::pretty_identifier;
+use tidb_chunk::Row;
 use tidb_execdetails::execdetails::{
     BasicRuntimeStats, CopRuntimeStats, RootRuntimeStats, RuntimeStatsColl,
 };
-use tidb_expression::{Schema, new_schema};
+use tidb_expression::{ExprRef, Schema, new_schema};
 use tidb_infoschema::tables::find_primary_index;
 use tidb_memory::tracker::Tracker;
 use tidb_model::TableCacheStatusDisable;
@@ -31,7 +32,6 @@ use tidb_parser::ast::{
 };
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
-use tidb_types::datum::Datum;
 use tidb_types::explain_format::{
     ExplainFormatBinary, ExplainFormatBrief, ExplainFormatCostTrace, ExplainFormatDOT,
     ExplainFormatHint, ExplainFormatPlanCache, ExplainFormatROW, ExplainFormatTiDBJSON,
@@ -336,6 +336,110 @@ impl PhysicalPlan for Set {
     }
 }
 
+/// Prepare represents prepare plan (`pkg/planner/core/common_plans.go:214`).
+#[derive(Clone)]
+pub struct Prepare {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub name: String,
+    pub sql_text: String,
+}
+
+impl Prepare {
+    /// Constructs a [`Prepare`] plan.
+    // glue: constructor of plannercore.Prepare
+    pub fn new(ctx: &PlanCtx<'_>, name: String, sql_text: String) -> Prepare {
+        Prepare {
+            base: new_base_physical_plan(ctx, "Prepare", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            name,
+            sql_text,
+        }
+    }
+}
+
+impl PhysicalPlan for Prepare {
+    crate::physical_plan_boilerplate!(Prepare);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// Deallocate represents deallocate plan (`pkg/planner/core/common_plans.go:248`).
+#[derive(Clone)]
+pub struct Deallocate {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub name: String,
+}
+
+impl Deallocate {
+    /// Constructs a [`Deallocate`] plan.
+    // glue: constructor of plannercore.Deallocate
+    pub fn new(ctx: &PlanCtx<'_>, name: String) -> Deallocate {
+        Deallocate {
+            base: new_base_physical_plan(ctx, "Deallocate", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            name,
+        }
+    }
+}
+
+impl PhysicalPlan for Deallocate {
+    crate::physical_plan_boilerplate!(Deallocate);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// ShowNextRowID is for showing the next global row ID (`pkg/planner/core/common_plans.go:81`).
 #[derive(Clone)]
 pub struct ShowNextRowID {
@@ -375,21 +479,47 @@ impl PhysicalPlan for ShowNextRowID {
     }
 }
 
-/// Execute represents prepare plan.
+/// Execute represents prepare plan (`pkg/planner/core/common_plans.go:222`).
 ///
-/// - `Params`: Go's `[]expression.Expression` of the arguments; the new stack's arguments are
-///   the binary protocol's constants (the text protocol's `USING @var` needs the expression
-///   rewriter, D09.2), so their values are kept, as `SetParameterValuesIntoSCtx` reads them.
-/// - `Stmt` (Go: the prepared statement's AST, `PrepStmt.PreparedAst.Stmt`) is reached
-///   through `prep_stmt`: the AST is owned by the `PlanCacheStmt`.
-/// - `baseSchemaProducer`: only the output names are kept (the schema comes with the
-///   physical plan, `plan`).
+/// - `params`: Go's `[]expression.Expression` of the arguments (`Constant` for binary
+///   protocol `COM_STMT_EXECUTE`, `ScalarFunction(GetVar)` for text protocol `EXECUTE ... USING`).
+/// - `stmt_text`: the prepared statement's SQL text (Go `executePlan.Stmt.Text()`), copied into
+///   `QueryString` by `inherit_context_from_execute_stmt`.
+/// - `prep_stmt`: the `PlanCacheStmt` holding the prepared AST.
 pub struct Execute {
     pub name: String,
-    pub params: Vec<Datum>,
+    pub params: Vec<ExprRef>,
     pub prep_stmt: PlanCacheStmtRef,
     pub plan: Option<PhysicalPlanRef>,
     pub output_names: NameSlice,
+    pub stmt_text: String,
+}
+
+/// Returns whether `expr` is a `GetVar` call whose user variable currently holds a
+/// `KindBinaryLiteral` datum (`pkg/planner/core/common_plans.go:234`).
+// go: isGetVarBinaryLiteral L1
+pub fn is_get_var_binary_literal(
+    vars: &SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+    expr: &ExprRef,
+) -> bool {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+    let mut res = false;
+    if let tidb_expression::Expr::ScalarFunction(sf) = expr.as_ref()
+        && sf.func_name.l == tidb_parser::ast::funcs::GetVar
+        && let Some(arg0) = sf.get_args().first()
+        && let Ok(Some(name_bytes)) = arg0.eval_string(
+            eval_ctx,
+            &tidb_expression::EvalState::default(),
+            Row::default(),
+        )
+    {
+        let name = String::from_utf8_lossy(&name_bytes);
+        if let Some(dt) = vars.state.user_vars.get_user_var_val(&name) {
+            res = dt.kind() == tidb_types::datum::KindBinaryLiteral;
+        }
+    }
+    res
 }
 
 /// ExplainInfoForEncode store explain info for JSON encode.
@@ -1279,6 +1409,8 @@ impl Explain {
             PhysicalKind::Explain
                 | PhysicalKind::Simple
                 | PhysicalKind::Set
+                | PhysicalKind::Prepare
+                | PhysicalKind::Deallocate
                 | PhysicalKind::ShowNextRowID
                 | PhysicalKind::CTEDefinition
         );
