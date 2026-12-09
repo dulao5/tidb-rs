@@ -123,12 +123,6 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
-        if let Err(err) =
-            crate::builder::check_no_global_index(&plan.tbl_info, plan.index_info.as_deref())
-        {
-            self.err = Some(err);
-            return None;
-        }
 
         let mut b = InSelectLockStmtReset {
             builder: self,

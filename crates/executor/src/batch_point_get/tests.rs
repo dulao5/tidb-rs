@@ -360,7 +360,8 @@ async fn boundaries_stop_at_their_blocks() {
     let err = build(&mut s, p).await.err().unwrap();
     assert_eq!(blocked_by(&err), Some("X"));
 
-    // Partitioned table with global index -> blocked-by:D09.12 pre-open.
+    // Partitioned table with global unique index: BatchPointGetExec preserves the L1 global-index
+    // read path; SQL global-index queries are gated pre-open in the planner.
     let pt = tweak(|t| {
         t.partition = Some(Box::new(tidb_model::PartitionInfo {
             enable: true,
@@ -371,8 +372,7 @@ async fn boundaries_stop_at_their_blocks() {
     let mut gidx = (*pt.indices.as_ref().unwrap()[0]).clone();
     gidx.global = true;
     gp.index_info = Some(Arc::new(gidx));
-    let err = build(&mut s, gp).await.err().unwrap();
-    assert_eq!(blocked_by(&err), Some("D09.12"));
+    assert!(build(&mut s, gp).await.is_ok());
 
     // Cached table: D06.4 part 2.
     let ct = tweak(|t| t.table_cache_status_type = tidb_model::TableCacheStatusEnable);

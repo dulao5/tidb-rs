@@ -2417,8 +2417,10 @@ pub fn assert_by_items_are_columns(by_items: &[ByItems]) {
     );
 }
 
-/// Pre-`open()` guard for global indexes on partitioned tables (A3 `PART3`).
+/// Pre-`open()` guard for global indexes on partitioned tables in `build_index_reader` and
+/// `build_index_look_up_reader` (plus `prepare_index_join_inner` in `PART4`).
 /// `getPartitionIDsAfterPruning` on global index read paths is out of scope for dynamic pruning MVP.
+// glue: pre-open global-index guard for partitioned IndexReader / IndexLookUpReader (A3 PART3)
 pub(crate) fn check_no_global_index(
     tbl: &TableInfo,
     index: Option<&IndexInfo>,

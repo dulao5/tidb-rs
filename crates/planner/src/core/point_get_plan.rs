@@ -526,7 +526,6 @@ impl PointGetPlan {
             // and the fast path does not convert the values to `sortKey`.
             for col in &self.idx_cols {
                 // TODO: We could check whether `col` belongs to the partition columns to avoid unnecessary ranger building.
-                // https://github.com/pingcap/tidb/pull/62002#discussion_r2171420731
                 if !collate::is_bin_collation(col.ret_type.get_collate()) {
                     // If a non-binary collation is used, the values in `p.IndexValues` are sort keys and cannot be used for partition pruning.
                     let rctx = ctx.ranger_ctx();
@@ -1019,6 +1018,7 @@ impl BatchPointGetPlan {
             out.partition_idxs.clear();
         }
 
+        // glue: resolve PartitionedTable from optional executor override or domain InfoSchema
         fn resolve_pt<'a>(
             ctx: &PlanCtx<'_>,
             tbl_info: &Arc<TableInfo>,
