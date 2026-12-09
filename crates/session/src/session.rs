@@ -254,8 +254,14 @@ pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
 ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
-    let (raw_names, default_db): (Vec<(String, String)>, String) =
-        if let ast::Stmt::Execute(exec_stmt) = stmt {
+    let parse_opts = sctx.vars.parse_options(false);
+    let is_show_stmt = |s: &ast::Stmt| match s {
+        ast::Stmt::Show(_) => true,
+        ast::Stmt::Explain(e) => matches!(e.stmt, ast::Stmt::Show(_)),
+        _ => false,
+    };
+    let (raw_names, default_db, is_show): (Vec<(String, String)>, String, bool) = match stmt {
+        ast::Stmt::Execute(exec_stmt) => {
             if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &sctx.vars) {
                 let guard = prep_stmt.lock();
                 let db = if !guard.stmt_db.is_empty() {
@@ -268,16 +274,44 @@ pub fn load_stmt_tables(
                         &guard.prepared_ast.stmt,
                     ),
                     db,
+                    is_show_stmt(&guard.prepared_ast.stmt),
                 )
             } else {
-                (Vec::new(), sctx.vars.current_db.clone())
+                (Vec::new(), sctx.vars.current_db.clone(), false)
             }
-        } else {
-            (
-                tidb_planner::core::plan_cache_utils::statement_table_names(stmt),
-                sctx.vars.current_db.clone(),
-            )
-        };
+        }
+        ast::Stmt::Prepare(prep) => {
+            use tidb_sessionctx::exprctx::UserVarsReader as _;
+            let sql_bytes: Option<Vec<u8>> = if let Some(sql_var) = &prep.sql_var {
+                let key = tidb_base::gostd::to_lower(&sql_var.name);
+                sctx.vars
+                    .state
+                    .user_vars
+                    .get_user_var_val(&key)
+                    .and_then(|v| v.to_string().ok())
+            } else {
+                Some(prep.sql_text.as_bytes().to_vec())
+            };
+            if let Some(bytes) = sql_bytes
+                && let Ok(out) = tidb_parser::parse_bytes(&bytes, &parse_opts)
+                && out.stmts.len() == 1
+            {
+                let inner = &out.stmts[0];
+                (
+                    tidb_planner::core::plan_cache_utils::statement_table_names(inner),
+                    sctx.vars.current_db.clone(),
+                    is_show_stmt(inner),
+                )
+            } else {
+                (Vec::new(), sctx.vars.current_db.clone(), false)
+            }
+        }
+        _ => (
+            tidb_planner::core::plan_cache_utils::statement_table_names(stmt),
+            sctx.vars.current_db.clone(),
+            is_show_stmt(stmt),
+        ),
+    };
     let names: Vec<(String, String)> = raw_names
         .into_iter()
         .filter_map(|(schema, table)| {
@@ -302,14 +336,8 @@ pub fn load_stmt_tables(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
-    let parse_opts = sctx.vars.parse_options(false);
     let pm = sctx.privilege_manager.clone();
     let active_roles = sctx.vars.active_roles.clone();
-    let is_show = match stmt {
-        ast::Stmt::Show(_) => true,
-        ast::Stmt::Explain(e) => matches!(e.stmt, ast::Stmt::Show(_)),
-        _ => false,
-    };
     async move {
         load_tables(
             is,
@@ -3348,8 +3376,11 @@ impl Session {
         {
             let type_ctx = self.core.sctx.vars.stmt_ctx().type_ctx();
             let consts = exec_binary_param(&type_ctx, bin_params)?;
-            let datums: Vec<Datum> = consts.into_iter().map(|c| c.value).collect();
-            exec_stmt.binary_args = Some(Arc::new(datums));
+            let exprs: Vec<tidb_expression::ExprRef> = consts
+                .into_iter()
+                .map(|c| Arc::new(tidb_expression::Expr::Constant(c)) as tidb_expression::ExprRef)
+                .collect();
+            exec_stmt.binary_args = Some(Arc::new(exprs));
         }
         pre_guard.disarm();
         drop(pre_guard);
@@ -4170,16 +4201,10 @@ impl Session {
 }
 
 /// The node `PrepareStmt` starts the transaction manager's statement with (Go
-/// `&ast.PrepareStmt{SQLText: sql}`): `PREPARE` is not in the Rust AST, so it is the
-/// grammar's unported production. The providers only ask whether a node is a `SELECT` or a
-/// transaction statement, which it is not.
-// glue: ast.PrepareStmt (not in the Rust AST)
+/// `&ast.PrepareStmt{SQLText: sql}`).
+// glue: ast.PrepareStmt
 fn prepare_stmt_node() -> ast::Stmt {
-    ast::Stmt::Unported(Box::new(tidb_parser::Node {
-        kind: "PreparedStmt#0",
-        span: tidb_parser::Span::default(),
-        children: Vec::new(),
-    }))
+    ast::Stmt::Prepare(Box::default())
 }
 
 /// resolvePreparedStmt: the statement an `EXECUTE` runs (`Go: (ast.StmtNode, error)`).
@@ -4393,7 +4418,79 @@ pub(crate) async fn run_stmt(
         crate::tidb::check_stmt_limit(&mut se.core, false).await?;
     }
 
-    let r = s.exec(&mut se.core).await;
+    let r = if matches!(s.stmt_node.as_deref(), Some(ast::Stmt::Prepare(_))) {
+        // Text-protocol `PREPARE <name> FROM ...` runs inner parsing and planning inside
+        // `PrepareExec::next`, so attach the same bounded lazy subquery-read-TS and SIEVE-miss
+        // retry loop used by `Session::prepare_stmt_bytes`.
+        let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&se.core.sctx);
+        let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
+        let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
+        let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
+        let mut retries = 0usize;
+        let mut subquery_read_ts_resolved = false;
+        let res = loop {
+            match s.exec(&mut se.core).await {
+                Ok(ok) => break Ok(ok),
+                Err(err) => {
+                    if !subquery_read_ts_resolved
+                        && tidb_executor::select::is_subquery_needs_read_ts(&err)
+                    {
+                        subquery_read_ts_resolved = true;
+                        let ts = match se.core.get_stmt_read_ts().await {
+                            Ok(ts) => ts,
+                            Err(e) => break Err(e),
+                        };
+                        let snap = se.core.get_snapshot_with_stmt_read_ts().await;
+                        se.core.sctx.subquery_read_ts = Some((ts, snap));
+                        {
+                            let sc = se.core.sctx.vars.stmt_ctx();
+                            let _ = sc.truncate_warnings(warn_count_before);
+                            let _ = sc
+                                .extra_warn_handler
+                                .truncate_warnings(extra_warn_count_before);
+                        }
+                        se.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                        se.core.sctx.vars.duration_preprocess_sub_query =
+                            duration_preprocess_sub_query_before;
+                        se.core
+                            .sctx
+                            .vars
+                            .state
+                            .user_vars
+                            .copy_from(&user_vars_before);
+                        se.core.reset_plan_ctx();
+                        continue;
+                    }
+                    match handle_sieve_miss_retry(
+                        &mut se.core,
+                        &err,
+                        &mut retries,
+                        warn_count_before,
+                        extra_warn_count_before,
+                    )
+                    .await
+                    {
+                        Some(Ok(())) => {
+                            se.core
+                                .sctx
+                                .vars
+                                .state
+                                .user_vars
+                                .copy_from(&user_vars_before);
+                            continue;
+                        }
+                        Some(Err(mapped)) => break Err(mapped),
+                        None => break Err(err),
+                    }
+                }
+            }
+        };
+        se.core.sctx.nonexistent_domain_tables.clear();
+        se.core.sctx.subquery_read_ts = None;
+        res
+    } else {
+        s.exec(&mut se.core).await
+    };
     if s.executor_opened {
         se.executed_stmts += 1;
     }

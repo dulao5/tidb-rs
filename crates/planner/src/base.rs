@@ -136,6 +136,10 @@ pub enum PhysicalKind {
     Simple,
     /// `*Set`.
     Set,
+    /// `*Prepare`.
+    Prepare,
+    /// `*Deallocate`.
+    Deallocate,
     /// `*Explain`.
     Explain,
     /// `*PhysicalMemTable`.

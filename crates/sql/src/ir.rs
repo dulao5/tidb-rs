@@ -476,8 +476,14 @@ pub fn lower_statement_bytes(
             }
         },
         ast::Stmt::SetOpr(_) => return Err(unsupported("UNION/EXCEPT/INTERSECT")),
+        ast::Stmt::Prepare(_) => {
+            return Err(unsupported("PREPARE statements (read-only prototype)"));
+        }
         ast::Stmt::Execute(_) => {
             return Err(unsupported("EXECUTE statements (read-only prototype)"));
+        }
+        ast::Stmt::Deallocate(_) => {
+            return Err(unsupported("DEALLOCATE statements (read-only prototype)"));
         }
         ast::Stmt::Kill(k) => {
             let (expr_name, expr_invalid) = match &k.expr {

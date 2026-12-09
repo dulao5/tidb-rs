@@ -425,6 +425,8 @@ impl HeapSizer {
             | PhysicalKind::NominalSort
             | PhysicalKind::Simple
             | PhysicalKind::Set
+            | PhysicalKind::Prepare
+            | PhysicalKind::Deallocate
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable

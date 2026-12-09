@@ -189,6 +189,18 @@ pub trait Executor: Send {
     fn as_set_mut(&mut self) -> Option<&mut crate::set::SetExecutor> {
         None
     }
+    /// Go's type assertion `e.(*PrepareExec)` (`M-IFACE`, D12.12): `PrepareExec` returns itself
+    /// so `ExecStmt::handle_no_delay` runs text-protocol `PREPARE` with `&mut dyn SessionContext`.
+    // glue: M-IFACE (type assertion to *PrepareExec)
+    fn as_prepare_mut(&mut self) -> Option<&mut crate::prepared::PrepareExec> {
+        None
+    }
+    /// Go's type assertion `e.(*DeallocateExec)` (`M-IFACE`, D12.12): `DeallocateExec` returns
+    /// itself so `ExecStmt::handle_no_delay` runs `DEALLOCATE PREPARE` with `&mut dyn SessionContext`.
+    // glue: M-IFACE (type assertion to *DeallocateExec)
+    fn as_deallocate_mut(&mut self) -> Option<&mut crate::prepared::DeallocateExec> {
+        None
+    }
     /// Go's type assertions `e.(*aggregate.HashAggExec)` / `e.(*aggregate.StreamAggExec)` in
     /// `aggExecutorTreeInputEmpty` (`M-IFACE`, D12.6): an aggregation executor returns its
     /// `IsChildReturnEmpty`.

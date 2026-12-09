@@ -1401,6 +1401,13 @@ impl Walker<'_, '_> {
             Stmt::Select(sel) => self.select(sel),
             Stmt::SetOpr(set_opr) => self.set_opr(set_opr),
             Stmt::Execute(exec) => self.execute(exec),
+            Stmt::Prepare(prep) => self.prepare(prep),
+            Stmt::Deallocate(_) => {
+                if self.0.enter(PNode::Other) {
+                    return self.0.leave(PNode::Other);
+                }
+                self.0.leave(PNode::Other)
+            }
             Stmt::Explain(explain) => self.explain(explain),
             Stmt::Show(show) => self.show(show),
             Stmt::Set(set) => self.set_stmt(set),
@@ -1411,6 +1418,31 @@ impl Walker<'_, '_> {
                 self.0.leave(PNode::Other)
             }
         }
+    }
+
+    /// `PrepareStmt.Accept`: visits `SQLVar` when present.
+    // glue: AST walk (Go Accept)
+    fn prepare(&mut self, n: &mut ast::PrepareStmt) -> bool {
+        if self.0.enter(PNode::Other) {
+            return self.0.leave(PNode::Other);
+        }
+        if let Some(v) = &mut n.sql_var {
+            if self.0.enter(PNode::Variable(v)) {
+                if !self.0.leave(PNode::Variable(v)) {
+                    return false;
+                }
+            } else {
+                if let Some(val) = &mut v.value
+                    && !self.expr(val)
+                {
+                    return false;
+                }
+                if !self.0.leave(PNode::Variable(v)) {
+                    return false;
+                }
+            }
+        }
+        self.0.leave(PNode::Other)
     }
 
     /// `SetStmt.Accept`: visits each `VariableAssignment.value`.

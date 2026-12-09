@@ -36,20 +36,6 @@ use crate::glue::{InfoSchemaRef, Plan, PlanCacheStmtRef, SessionContext};
 #[derive(Default)]
 pub struct Compiler;
 
-/// `EXECUTE ... USING @v` (the text protocol, which the router never sends to the new stack)
-/// stops where `buildExecute` would (the expression rewriter of the `USING` variables, D09.2),
-/// before the preprocessor (D05.3 spec §9.1).
-// glue: the USING variables of a text-protocol EXECUTE (D09.2 boundary)
-fn check_execute_using(stmt_node: &ast::Stmt) -> Result<(), Error> {
-    if let ast::Stmt::Execute(e) = stmt_node
-        && !e.using_vars.is_empty()
-    {
-        // glue: blocked-by:D09.2 (the expression rewriter, b.rewrite of EXECUTE ... USING)
-        return Err(blocked("D09.2", "b.rewrite of EXECUTE ... USING"));
-    }
-    Ok(())
-}
-
 /// `plannercore.Preprocess(ctx, sctx, nodeW, WithPreprocessorReturn(ret),
 /// InitTxnContextProvider)`, then the session's `SetReadonlyUserVarMap` that Go's
 /// `Preprocess` makes.
@@ -417,9 +403,6 @@ impl Compiler {
         sctx.get_session_vars_mut().stmt_ctx_mut().is_read_only = is_read_only;
 
         // Do preprocess and validate.
-        if let Err(e) = check_execute_using(&stmt_node) {
-            return Err((Some(stmt_node), e));
-        }
         let domain_is = sctx.get_domain_info_schema();
         let (is, prepared_obj, final_plan, names) = {
             let mut node_w = new_node_w(&mut stmt_node);
@@ -481,9 +464,10 @@ impl Compiler {
                 stmt.plan = Some(Arc::clone(&p));
                 Arc::new(p)
             }
-            OptimizedPlan::Execute(exec) => {
+            OptimizedPlan::Execute(mut exec) => {
                 // One Execute plan, shared by the statement context and the statement (Go
                 // stores the same pointer in both).
+                exec.stmt_text = text.to_owned();
                 let exec: Arc<Execute> = Arc::from(exec);
                 stmt.execute_plan = Some(Arc::clone(&exec));
                 exec

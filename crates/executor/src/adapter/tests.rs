@@ -117,7 +117,7 @@ impl SessionContext for MockSession {
         Box::pin(async move { Ok(ts) })
     }
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
-        None
+        self.info_schema.clone()
     }
     fn get_txn_scope(&self) -> String {
         "global".to_owned()
@@ -908,6 +908,7 @@ async fn plan_digest_is_computed_before_execution() {
         prep_stmt: Arc::new(parking_lot::Mutex::new(PlanCacheStmt::default())),
         plan: Some(Arc::clone(&plan)),
         output_names: Vec::new(),
+        stmt_text: String::new(),
     };
     s.vars.stmt_ctx_mut().set_plan(Some(Arc::new(execute)));
     let mut stmt = point_stmt(plan);

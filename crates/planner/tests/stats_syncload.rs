@@ -1235,6 +1235,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
 
         // 1st EXECUTE (cold lite): computes stats_ver_hash=0 before syncload, sync-loads col k & idx k_1 (v100).
         vars.stmt_ctx_mut().reset();
+        let param_exprs = tidb_planner::core::plan_cache::datums_to_const_exprs(&params);
         vars.found_in_plan_cache = false;
         let exec1_parts = make_parts(&vars, &is_dyn, &domain, Some(Arc::clone(&cache)), &params);
         get_plan_from_plan_cache(
@@ -1244,7 +1245,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
             &*is_dyn,
             Some(&*is_dyn),
             &mut pc_stmt,
-            &params,
+            &param_exprs,
             &mut |v, node, is| optimize_ast_node(&exec1_parts, v, node, is),
         )
         .expect("exec1");
@@ -1269,7 +1270,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
             &*is_dyn,
             Some(&*is_dyn),
             &mut pc_stmt,
-            &params,
+            &param_exprs,
             &mut |v, node, is| optimize_ast_node(&exec2_parts, v, node, is),
         )
         .expect("exec2");
@@ -1286,7 +1287,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
             &*is_dyn,
             Some(&*is_dyn),
             &mut pc_stmt,
-            &params,
+            &param_exprs,
             &mut |v, node, is| optimize_ast_node(&exec2b_parts, v, node, is),
         )
         .expect("exec2b");
@@ -1352,7 +1353,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
             &*is_dyn,
             Some(&*is_dyn),
             &mut pc_stmt,
-            &params,
+            &param_exprs,
             &mut |v, node, is| optimize_ast_node(&exec3_parts, v, node, is),
         )
         .expect("exec3");
@@ -1372,7 +1373,7 @@ fn simulated_analyze_idx_ver_update_invalidates_plan_cache_both_layouts() {
             &*is_dyn,
             Some(&*is_dyn),
             &mut pc_stmt,
-            &params,
+            &param_exprs,
             &mut |v, node, is| optimize_ast_node(&exec4_parts, v, node, is),
         )
         .expect("exec4");

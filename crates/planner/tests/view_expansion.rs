@@ -996,6 +996,7 @@ fn prepared_plan_cache_refreshes_definer_privileges_after_view_redefine() {
             eval_subquery_first_row: None,
         };
         vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
+        let param_exprs = tidb_planner::core::plan_cache::datums_to_const_exprs(&params);
         let _ = get_plan_from_plan_cache_with_privs(
             &parts,
             vars,
@@ -1003,7 +1004,7 @@ fn prepared_plan_cache_refreshes_definer_privileges_after_view_redefine() {
             &**is,
             Some(&**is),
             prep,
-            &params,
+            &param_exprs,
             &mut |v, n, is_ref| optimize_ast_node_with_visit_infos(&parts, v, n, is_ref),
         )?;
         Ok(vars.found_in_plan_cache)

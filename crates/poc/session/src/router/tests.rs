@@ -7172,3 +7172,104 @@ fn binary_prepare_and_execute_set_user_var() {
         );
     }
 }
+
+#[test]
+fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
+    // 1. Text-protocol PREPARE / EXECUTE / DEALLOCATE route to New.
+    for ok in [
+        "PREPARE s1 FROM 'SELECT 1'",
+        "PREPARE s1 FROM 'SELECT ? + ?'",
+        "PREPARE s1 FROM @sql",
+        "EXECUTE s1",
+        "EXECUTE s1 USING @a, @b",
+        "DEALLOCATE PREPARE s1",
+        "DROP PREPARE s1",
+    ] {
+        let stmt = tidb_parser::parse(ok, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        assert_eq!(Router::candidate(&stmt, false, ""), Ok(()), "{ok}");
+    }
+
+    // 2. Unported inner SQL (e.g. INSERT) stops inside PrepareExec::next before registering
+    //    `id`, resets `executor_opened = false`, and returns clean 1235 in both Fallback and
+    //    Strict modes without triggering `"VS1 router bug"`.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let mut r = real(mode, &p);
+        let err = rt
+            .block_on(r.query(
+                &mut p,
+                "PREPARE s_ins FROM 'INSERT INTO sbtest1 VALUES (9)'",
+            ))
+            .expect_err("PREPARE INSERT must fail with 1235");
+        assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
+        assert!(
+            !err.message.contains("VS1 router bug"),
+            "{mode:?}: must not report post-open router bug: {err:?}"
+        );
+        assert!(
+            !r.new
+                .session()
+                .vars()
+                .state
+                .prepared_stmt_name_to_id
+                .contains_key("s_ins"),
+            "{mode:?}: blocked PREPARE must not leave s_ins registered"
+        );
+
+        // 3. End-to-end text PREPARE / EXECUTE ... USING / DEALLOCATE through Router.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @k_arg = 2")).unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "PREPARE s_sel FROM 'SELECT ? + 40'"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+
+        let Response::Encoded(enc) = rt
+            .block_on(r.query(&mut p, "EXECUTE s_sel USING @k_arg"))
+            .unwrap()
+        else {
+            panic!("expected Encoded result set");
+        };
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(decode_text_row(&enc.rows[0], 1), vec![Some(b"42".to_vec())]);
+
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "DEALLOCATE PREPARE s_sel"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+
+        // 4. Prepared statement with `@a := @a + 1` inside a subquery body is guarded on
+        //    EXECUTE by `check_prepared_inner_stmt` (routes to Poc -> 1235, never double-inc).
+        assert!(matches!(
+            rt.block_on(r.query(
+                &mut p,
+                "PREPARE s_subq_setvar FROM 'SELECT EXISTS(SELECT @a := @a + 1)'"
+            ))
+            .unwrap(),
+            Response::Ok { .. }
+        ));
+        let err_subq = rt
+            .block_on(r.query(&mut p, "EXECUTE s_subq_setvar"))
+            .expect_err("EXECUTE with SetVar in subquery must be guarded");
+        assert_eq!(err_subq.code, 1235, "{mode:?}: {err_subq:?}");
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "DEALLOCATE PREPARE s_subq_setvar"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+    }
+}

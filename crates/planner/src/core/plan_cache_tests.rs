@@ -211,29 +211,33 @@ fn prepare_builds_the_plan_after_the_cacheability_warning() {
 
 #[test]
 fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
+    use crate::core::plan_cache::datums_to_const_exprs;
     let mut v = vars();
+    let ev = tidb_sessionctx::exprstatic::new_eval_context(vec![]);
     let mut s = stmt("select ?, ?", vec![7, 10], 1);
     let e = plan_cache_preprocess(
         &mut v,
+        ev.as_ref(),
         false,
         &Is(1),
         None,
         None,
         None,
         &mut s,
-        &[new_int_datum(1)],
+        &datums_to_const_exprs(&[new_int_datum(1)]),
     )
     .unwrap_err();
     assert_eq!(e.code(), 8112, "{e}"); // ErrWrongParamCount
     plan_cache_preprocess(
         &mut v,
+        ev.as_ref(),
         false,
         &Is(1),
         None,
         None,
         None,
         &mut s,
-        &[new_int_datum(1), new_string_datum("a")],
+        &datums_to_const_exprs(&[new_int_datum(1), new_string_datum("a")]),
     )
     .unwrap();
     let vals = v.state.plan_cache_params.lock().all_param_values().to_vec();
@@ -248,19 +252,22 @@ fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
 /// updated; a preprocess error becomes `ErrSchemaChanged`.
 #[test]
 fn execute_after_a_schema_change_preprocesses_again() {
+    use crate::core::plan_cache::datums_to_const_exprs;
     let mut v = vars();
+    let ev = tidb_sessionctx::exprstatic::new_eval_context(vec![]);
     let mut s = stmt("select ?", vec![7], 1);
     s.point_get.executor = Some(Box::new(1u8));
     let ctx_before = Arc::clone(&s.resolve_ctx);
     plan_cache_preprocess(
         &mut v,
+        ev.as_ref(),
         false,
         &Is(2),
         None,
         None,
         None,
         &mut s,
-        &[Datum::default()],
+        &datums_to_const_exprs(&[Datum::default()]),
     )
     .unwrap();
     assert_eq!(s.schema_version, 2);
@@ -270,20 +277,31 @@ fn execute_after_a_schema_change_preprocesses_again() {
     s.point_get.executor = Some(Box::new(1u8));
     plan_cache_preprocess(
         &mut v,
+        ev.as_ref(),
         false,
         &Is(2),
         None,
         None,
         None,
         &mut s,
-        &[Datum::default()],
+        &datums_to_const_exprs(&[Datum::default()]),
     )
     .unwrap();
     assert!(s.point_get.executor.is_some());
 
     let mut s = stmt("select * from (select 1) a, (select 2) a", vec![], 1);
-    let e =
-        plan_cache_preprocess(&mut v, false, &Is(2), None, None, None, &mut s, &[]).unwrap_err();
+    let e = plan_cache_preprocess(
+        &mut v,
+        ev.as_ref(),
+        false,
+        &Is(2),
+        None,
+        None,
+        None,
+        &mut s,
+        &[],
+    )
+    .unwrap_err();
     assert_eq!(e.code(), 8113, "{e}");
     assert_eq!(
         String::from_utf8_lossy(&e.get_msg()),
@@ -306,7 +324,7 @@ fn miss_path_checks_the_new_plan() {
         &Is(1),
         None,
         &mut s,
-        &[new_int_datum(1)],
+        &crate::core::plan_cache::datums_to_const_exprs(&[new_int_datum(1)]),
         &mut |v, _, _| {
             calls += 1;
             assert!(v.stmt_ctx().in_prepared_plan_building);
@@ -730,9 +748,20 @@ fn optimize_exec_stmt_reaches_the_statement_optimizer() {
         prep_stmt_id: 1,
         ..Default::default()
     };
-    let exec = new_plan_builder(&[]).build_execute(&v, &node).unwrap();
+    let parts = test_parts();
+    let exec = new_plan_builder(&[])
+        .build_execute(&mut parts.plan_ctx(&mut v), &node)
+        .unwrap();
     assert_eq!(exec.params.len(), 1);
-    assert_eq!(exec.params[0].get_int64(), 5);
+    let ev_check = tidb_sessionctx::exprstatic::new_eval_context(vec![]);
+    let d0 = exec.params[0]
+        .eval(
+            ev_check.as_ref(),
+            &tidb_expression::EvalState::default(),
+            tidb_chunk::Row::default(),
+        )
+        .unwrap();
+    assert_eq!(d0.get_int64(), 5);
     assert!(Arc::ptr_eq(&exec.prep_stmt, &prep));
     assert!(exec.plan.is_none());
 
@@ -761,7 +790,8 @@ fn optimize_exec_stmt_reaches_the_statement_optimizer() {
         .unwrap();
     assert_eq!(e.code(), 8112, "{e}");
 
-    // EXECUTE s USING @a: the variables go through the expression rewriter.
+    // EXECUTE s USING @a: the variables go through the expression rewriter, and an unknown
+    // prepared statement name returns 8111 (ErrStmtNotFound).
     let Stmt::Execute(node) = parse("EXECUTE s USING @a", &ParseOptions::default())
         .unwrap()
         .stmts
@@ -774,7 +804,45 @@ fn optimize_exec_stmt_reaches_the_statement_optimizer() {
     let e = optimize_exec_stmt(&mut test_parts().plan_ctx(&mut v), &node, &Is(1), None)
         .err()
         .unwrap();
-    assert_eq!(blocked_by(&e), Some("D09.2"), "{e}");
+    assert_eq!(e.code(), 8111, "{e}");
+
+    // Registering "s" lets `EXECUTE s USING @a` bind `@a` (including binary literal preservation).
+    let id = v.get_next_prepared_stmt_id();
+    v.state.prepared_stmt_name_to_id.insert("s".to_owned(), id);
+    let prep_any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(&prep) as _;
+    v.add_prepared_stmt(id, prep_any).unwrap();
+    v.set_user_var_val("a", tidb_types::datum::new_int_datum(42));
+    v.state.user_vars.set_user_var_type(
+        "a",
+        tidb_parser::types::FieldType::new(tidb_base::mysql::TypeLonglong),
+    );
+    let uv_reader: Arc<dyn tidb_sessionctx::exprctx::UserVarsReader> =
+        Arc::clone(&v.state.user_vars) as _;
+    let static_sv = Arc::new(tidb_sessionctx::expropt::StaticExprSessionVars::new(
+        Arc::clone(&v.state.user_vars),
+        "utf8mb4".to_owned(),
+        "utf8mb4_bin".to_owned(),
+    ));
+    let ev_uv = tidb_sessionctx::exprstatic::new_eval_context(vec![
+        tidb_sessionctx::exprstatic::with_user_vars_reader(uv_reader),
+        tidb_sessionctx::exprstatic::with_param_list(&[new_int_datum(42)]),
+        tidb_sessionctx::exprstatic::with_optional_property(vec![Arc::new(
+            tidb_sessionctx::expropt::new_session_vars_provider(static_sv),
+        )]),
+    ]);
+    let mut parts_with_uv = test_parts();
+    parts_with_uv.expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+        tidb_sessionctx::exprstatic::with_eval_ctx(ev_uv),
+        tidb_sessionctx::exprstatic::with_plan_cache_tracker(Arc::clone(
+            &v.stmt_ctx().plan_cache_tracker,
+        )),
+    ]);
+    let (exec_plan, _) =
+        optimize_exec_stmt(&mut parts_with_uv.plan_ctx(&mut v), &node, &Is(1), None).unwrap();
+    assert_eq!(exec_plan.params.len(), 1);
+    let bound = v.state.plan_cache_params.lock().all_param_values().to_vec();
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0].get_int64(), 42);
 }
 
 /// The session's parts of the planning context, for the tests that plan: a static
@@ -1142,4 +1210,120 @@ fn statement_table_names_walks_show_stmt() {
         statement_table_names(&desc_stmt),
         vec![("db1".to_owned(), "t1".to_owned())]
     );
+}
+
+#[test]
+fn prepare2_parse_param_types_binary_literal_and_nested_ps() {
+    use crate::core::common_plans::is_get_var_binary_literal;
+    use crate::core::plan_cache::set_parameter_values_into_sctx;
+    use crate::core::plan_cache_utils::parse_param_types;
+    use tidb_expression::Expr;
+    use tidb_expression::scalar_function::new_function;
+    use tidb_types::etc::FieldType;
+
+    let mut v = vars();
+    let uv_reader: Arc<dyn tidb_sessionctx::exprctx::UserVarsReader> =
+        Arc::clone(&v.state.user_vars) as _;
+    let ev_uv = tidb_sessionctx::exprstatic::new_eval_context(vec![
+        tidb_sessionctx::exprstatic::with_user_vars_reader(uv_reader),
+    ]);
+    let expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+        tidb_sessionctx::exprstatic::with_eval_ctx(ev_uv),
+    ]);
+    let eval_ctx = expr_ctx.get_static_eval_ctx();
+
+    // 1. `parse_param_types` reads `UserVars` type for `GetVar`, falls back to `TypeNull` for
+    //    undefined variables, and truncates variable names > 64 bytes via `StringWithCtx`.
+    let mut ft_int = FieldType::new(tidb_base::mysql::TypeLonglong);
+    ft_int.set_flen(20);
+    v.state.user_vars.set_user_var_val("a", new_int_datum(42));
+    v.state.user_vars.set_user_var_type("a", ft_int.clone());
+
+    let long_name = "v".repeat(70);
+    v.state
+        .user_vars
+        .set_user_var_val(&long_name, new_int_datum(7));
+    v.state
+        .user_vars
+        .set_user_var_type(&long_name, ft_int.clone());
+
+    let make_get_var = |name: &str| -> tidb_expression::ExprRef {
+        let arg = Arc::new(Expr::Constant(tidb_expression::Constant::new(
+            new_string_datum(name.as_bytes().to_vec()),
+            FieldType::new(tidb_base::mysql::TypeVarString),
+        )));
+        new_function(
+            expr_ctx.as_ref(),
+            tidb_parser::ast::funcs::GetVar,
+            FieldType::new(tidb_base::mysql::TypeVarString),
+            vec![arg],
+        )
+        .unwrap()
+    };
+
+    let mut out_types = Vec::new();
+    parse_param_types(
+        &v,
+        eval_ctx.as_ref(),
+        &[
+            make_get_var("a"),
+            make_get_var("undef"),
+            make_get_var(&long_name),
+        ],
+        &mut out_types,
+    );
+    assert_eq!(out_types.len(), 3);
+    assert_eq!(out_types[0].get_type(), tidb_base::mysql::TypeLonglong);
+    assert_eq!(out_types[1].get_type(), tidb_base::mysql::TypeNull);
+    // >64-byte variable name is truncated by `StringWithCtx` (`truncated_stringify`) so lookup
+    // misses the 70-byte key and falls back to `TypeNull`, matching Go v8.5.8 `parseParamTypes`.
+    assert_eq!(out_types[2].get_type(), tidb_base::mysql::TypeNull);
+
+    // 2. `is_get_var_binary_literal` + `set_parameter_values_into_sctx` preserve
+    //    `KindBinaryLiteral` for `EXECUTE ... USING @hex_var`.
+    let mut bin_d = Datum::default();
+    bin_d.set_binary_literal(tidb_types::binary_literal::BinaryLiteral(b"ab".to_vec()));
+    v.state.user_vars.set_user_var_val("hexv", bin_d);
+    let hex_get_var = make_get_var("hexv");
+    let str_get_var = make_get_var("a");
+    assert!(is_get_var_binary_literal(
+        &v,
+        eval_ctx.as_ref(),
+        &hex_get_var
+    ));
+    assert!(!is_get_var_binary_literal(
+        &v,
+        eval_ctx.as_ref(),
+        &str_get_var
+    ));
+
+    set_parameter_values_into_sctx(&mut v, eval_ctx.as_ref(), false, &[hex_get_var]).unwrap();
+    let stored = v.state.plan_cache_params.lock().all_param_values().to_vec();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].kind(), tidb_types::datum::KindBinaryLiteral);
+    assert_eq!(stored[0].get_bytes(), b"ab");
+
+    // 3. Nested `PREPARE` / `EXECUTE` / `DEALLOCATE` return `ErrUnsupportedPs` (1295).
+    let is = Is(1);
+    for nested_sql in [
+        "PREPARE s2 FROM 'SELECT 1'",
+        "EXECUTE s2",
+        "DEALLOCATE PREPARE s2",
+    ] {
+        let p = test_parts();
+        let mut pctx = p.plan_ctx(&mut v);
+        let parsed = parse(nested_sql, &ParseOptions::default()).unwrap();
+        let err = generate_plan_cache_stmt_with_ast(
+            &mut pctx,
+            true,
+            nested_sql,
+            parsed.stmts.into_iter().next().unwrap(),
+            parsed.param_markers,
+            &is,
+            None,
+        )
+        .err()
+        .expect("nested prepare/execute/deallocate must return ErrUnsupportedPs");
+        assert_eq!(err.code(), 1295, "{nested_sql}: {err}");
+    }
 }

@@ -278,3 +278,23 @@ pub fn trim_go_space_start_len(bytes: &[u8]) -> usize {
 pub fn tok_span(t: &Tok) -> Span {
     Span::new(t.start, t.end)
 }
+
+/// Builds a [`crate::ast::Stmt::Prepare`] from `PREPARE Identifier FROM PrepareSQL` (`parser.y:9154`).
+pub fn make_prepare_stmt(name: String, sql: crate::ast::Expr) -> crate::ast::Stmt {
+    let mut sql_text = String::new();
+    let mut sql_var = None;
+    match sql {
+        crate::ast::Expr::Variable(v) => sql_var = Some(v),
+        crate::ast::Expr::Value(v) => {
+            if let Datum::Str(s) = v.datum {
+                sql_text = s;
+            }
+        }
+        _ => {}
+    }
+    crate::ast::Stmt::Prepare(Box::new(crate::ast::PrepareStmt {
+        name,
+        sql_text,
+        sql_var,
+    }))
+}

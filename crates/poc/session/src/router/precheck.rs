@@ -284,6 +284,51 @@ pub(super) fn set_precheck(
     Ok(())
 }
 
+/// Step 1–2 for text-protocol `PREPARE <name> FROM '...' | @var`.
+///
+/// Unported inner statements (DML/DDL) stop at `PrepareExec::next` before registering a
+/// prepared statement (`id == 0`), resetting `executor_opened = false` for clean pre-open
+/// `Blocked` handling.
+pub(super) fn prepare_precheck(prep: &tidb_parser::ast::PrepareStmt) -> Result<(), super::Reason> {
+    if let Some(var) = &prep.sql_var
+        && (var.is_system || var.value.is_some())
+    {
+        return Err(super::Reason::Ast("variable"));
+    }
+    Ok(())
+}
+
+/// Step 1–2 for text-protocol `EXECUTE <name> [USING @v1, ...]`.
+pub(super) fn execute_precheck(exec: &tidb_parser::ast::ExecuteStmt) -> Result<(), super::Reason> {
+    let mut v = Walker {
+        allow_params: false,
+        in_subquery: 0,
+        has_subquery: false,
+        reads_tidb_current_ts: false,
+    };
+    for expr in &exec.using_vars {
+        v.expr(expr).map_err(super::Reason::Ast)?;
+    }
+    Ok(())
+}
+
+/// Guards prepared inner statements against retry-unsafe subquery shapes (`@var := ...` inside a
+/// subquery body, or `@@tidb_current_ts` paired with a subquery) and unported `SHOW` / `SET` /
+/// set-operation shapes when executed via text-protocol `EXECUTE`.
+pub(super) fn check_prepared_inner_stmt(
+    stmt: &Stmt,
+    current_db: &str,
+) -> Result<(), super::Reason> {
+    match stmt {
+        Stmt::Select(sel) => ast_precheck(QueryStmt::Select(sel), true).map_err(super::Reason::Ast),
+        Stmt::SetOpr(set) => ast_precheck(QueryStmt::SetOpr(set), true).map_err(super::Reason::Ast),
+        Stmt::Set(set) => set_precheck(set, true),
+        Stmt::Show(show) => show_precheck(show, true, current_db),
+        Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt, current_db),
+        _ => Ok(()),
+    }
+}
+
 /// FROM is base tables and derived tables, joined or not (VS-Join plan §4.1 rule b: joins route
 /// to the new stack once their EXPLAIN and executors are ported, VSJ-07; derived tables since
 /// VSJ-12). A derived table's `SELECT` is checked like the statement itself (no CTE, set

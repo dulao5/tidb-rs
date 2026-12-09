@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_kv::kv::Oracle as KvOracle;
 use tidb_parser::ast;
 use tidb_planner::{PhysicalKind, PhysicalPlan};
@@ -107,7 +106,9 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::Set(_) => "Set",
         ast::Stmt::SetSessionStates(_) => "SetSessionStates",
         ast::Stmt::Show(_) => "Show",
+        ast::Stmt::Prepare(_) => "Prepare",
         ast::Stmt::Execute(_) => "Execute",
+        ast::Stmt::Deallocate(_) => "Deallocate",
         ast::Stmt::Kill(_) => "Kill",
         ast::Stmt::Explain(e) => {
             if matches!(e.stmt, ast::Stmt::Show(_)) {
@@ -122,31 +123,10 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
     }
 }
 
-/// `stmtctx.GetStmtLabel(ctx, node)`: `"Select"`, `"Kill"`, `"Begin"`, `"Commit"`, `"Rollback"`.
-// glue: stub, blocked-by:D12.0 (stmtctx.GetStmtLabel, inherited from D00.1)
+/// Delegates to `tidb_sessionctx::stmtctx::get_stmt_label`.
+// glue: delegates to tidb_sessionctx::stmtctx::get_stmt_label
 pub fn get_stmt_label(node: &ast::Stmt) -> Result<String, Error> {
-    match node {
-        ast::Stmt::Select(_) => Ok("Select".to_owned()),
-        ast::Stmt::Kill(_) => Ok("Kill".to_owned()),
-        ast::Stmt::SetSessionStates(_) => Ok("SetSessionStates".to_owned()),
-        ast::Stmt::Explain(e) => {
-            if matches!(e.stmt, ast::Stmt::Show(_)) {
-                Ok("DescTable".to_owned())
-            } else if e.analyze {
-                Ok("ExplainAnalyzeSQL".to_owned())
-            } else {
-                Ok("ExplainSQL".to_owned())
-            }
-        }
-        ast::Stmt::Begin(_) => Ok("Begin".to_owned()),
-        ast::Stmt::Commit(_) => Ok("Commit".to_owned()),
-        ast::Stmt::Rollback(_) => Ok("Rollback".to_owned()),
-        ast::Stmt::Use(_) => Ok("Use".to_owned()),
-        ast::Stmt::Set(_) => Ok("Set".to_owned()),
-        ast::Stmt::Show(_) => Ok("Show".to_owned()),
-        ast::Stmt::SetOpr(_) => Ok("other".to_owned()),
-        _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
-    }
+    tidb_sessionctx::stmtctx::get_stmt_label(node)
 }
 
 /// The store driver's PD oracle (`tikvStore.GetOracle()`) as the oracle sessiontxn calls.

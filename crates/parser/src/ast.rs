@@ -518,7 +518,9 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::Select(_) => "Select",
         Stmt::Set(_) => "Set",
         Stmt::Show(_) => "Show",
+        Stmt::Prepare(_) => "Prepare",
         Stmt::Execute(_) => "Execute",
+        Stmt::Deallocate(_) => "Deallocate",
         Stmt::Use(_) => "Use",
         Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) => "other",
         Stmt::Unported(_) => return None,
@@ -881,8 +883,12 @@ pub enum Stmt {
     /// `SetSessionStatesStmt` (`SET SESSION_STATES '<json>'`).
     SetSessionStates(Box<SetSessionStatesStmt>),
     Show(Box<ShowStmt>),
+    /// `PrepareStmt` (`PREPARE <name> FROM '<sql>' | @var`).
+    Prepare(Box<PrepareStmt>),
     /// `ExecuteStmt` (EXECUTE of a prepared statement).
     Execute(Box<ExecuteStmt>),
+    /// `DeallocateStmt` (`{DEALLOCATE | DROP} PREPARE <name>`).
+    Deallocate(Box<DeallocateStmt>),
     /// `KillStmt` (`KILL [TIDB] [CONNECTION | QUERY] <id | expr>`).
     Kill(Box<KillStmt>),
     /// `ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
@@ -951,6 +957,22 @@ pub struct CommitStmt {
 pub struct RollbackStmt {
     pub completion_type: CompletionType,
     pub savepoint_name: String,
+}
+
+/// `ast.PrepareStmt`: `PREPARE name FROM 'sql'` or `PREPARE name FROM @var`.
+// go: ast.PrepareStmt L1
+#[derive(Debug, Default)]
+pub struct PrepareStmt {
+    pub name: String,
+    pub sql_text: String,
+    pub sql_var: Option<Box<VariableExpr>>,
+}
+
+/// `ast.DeallocateStmt`: `DEALLOCATE PREPARE name` / `DROP PREPARE name`.
+// go: ast.DeallocateStmt L1
+#[derive(Debug, Default)]
+pub struct DeallocateStmt {
+    pub name: String,
 }
 
 /// `ast.ExecuteStmt`: a statement to execute a prepared statement (`EXECUTE name [USING
