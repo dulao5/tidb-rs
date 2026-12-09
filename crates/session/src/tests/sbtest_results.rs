@@ -4796,4 +4796,41 @@ fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
             vec!["4", "2020/01/04"],
         ]
     );
+
+    // TIME_FORMAT Go (dur, isNull, err) triple parity across cast wrappers:
+    let run_err = |s: &mut Session, sql: &str| -> Error {
+        match block_on(s.execute_stmt(parse(sql), sql)) {
+            Err(e) => e,
+            Ok(Some(mut rs)) => {
+                let mut chk = rs.new_chunk().unwrap();
+                let err =
+                    block_on(rs.next(s, &mut chk)).expect_err(&format!("expected error for {sql}"));
+                let _ = block_on(rs.close(s));
+                err
+            }
+            Ok(None) => panic!("expected result set or error for {sql}"),
+        }
+    };
+    // 1. CastTimeAsDuration over DATE '0000-00-00' (isNull=true) propagates error 1292.
+    let err = run_err(&mut s, "SELECT TIME_FORMAT(DATE '0000-00-00', '%H:%i:%s')");
+    assert!(
+        err.to_string().contains("1292"),
+        "expected error 1292 for TIME_FORMAT(DATE '0000-00-00', ...), got {err}"
+    );
+    // 2. Nested CastDurationAsDuration preserves overflow truncation ('838:59:59') and returns NULL
+    //    (with 1292 warning in SELECT; 1292 error under strictLevels in govec_timefuncs) on bad time;
+    //    CastJSONAsDuration formats string JSON ('838:59:59', '00:00:00') and returns NULL on non-string JSON.
+    let (_, rows3) = run_text(
+        &mut s,
+        "SELECT TIME_FORMAT(CAST(CAST('999:00:00' AS TIME(6)) AS TIME(0)), '%H:%i:%s'), \
+                TIME_FORMAT(CAST(CAST('not-a-time' AS TIME(6)) AS TIME(0)), '%H:%i:%s'), \
+                TIME_FORMAT(CAST('\"999:00:00\"' AS JSON), '%H:%i:%s'), \
+                TIME_FORMAT(CAST('\"not-a-time\"' AS JSON), '%H:%i:%s'), \
+                TIME_FORMAT(CAST('123' AS JSON), '%H:%i:%s')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows3,
+        vec![vec!["838:59:59", "NULL", "838:59:59", "00:00:00", "NULL"]]
+    );
 }

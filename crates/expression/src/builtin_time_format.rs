@@ -15,19 +15,24 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::gofmt::Arg;
+use tidb_base::gostd::strconv::format_float;
 use tidb_base::mysql;
 use tidb_chunk::{Chunk, Column, Row};
 use tidb_expression_macros::eval_fn;
 use tidb_parser::types::{ETDatetime, ETDuration, ETString};
-use tidb_types::errors::{DateTimeStr, ErrWrongValue, ErrWrongValueForType};
+use tidb_types::errors::{DateTimeStr, ErrTruncatedWrongVal, ErrWrongValue, ErrWrongValueForType};
 use tidb_types::fsp::{MaxFsp, MinFsp};
+use tidb_types::json::{
+    JSONTypeCodeDate, JSONTypeCodeDatetime, JSONTypeCodeDuration, JSONTypeCodeString,
+    JSONTypeCodeTimestamp,
+};
 use tidb_types::time::{Duration, Time, ZeroDuration, get_format_type, parse_duration};
 
 use crate::ast_funcs as ast;
 use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
 use crate::builtin_cast::wrap_with_cast_as_string;
 use crate::builtin_registry::FunctionClass;
-use crate::context::{BuildContext, EvalContext, sql_mode, type_ctx};
+use crate::context::{BuildContext, EvalContext, err_ctx, location, sql_mode, type_ctx};
 use crate::errors::handle_invalid_time_error;
 use crate::eval::{ArgColumnFn, Args, ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, SigView, rt};
 use crate::expression::{EvalState, Expr, ExprRef};
@@ -501,35 +506,141 @@ fn format_time(t: Duration, format_mask: &[u8]) -> Result<Vec<u8>, Error> {
     t.duration_format(format_mask)
 }
 
-// glue: recover Go's `(dur, isNull, err)` triple for `TIME_FORMAT` arg 0 when `EvalDuration` returns Err
-// (Go `builtinTimeFormatSig.evalString` continues formatting `dur` whenever `!isNull`, e.g. ParseDuration overflow truncation).
+// glue: evaluate `TIME_FORMAT` arg 0 top-down preserving Go's `(dur, isNull, err)` triple in a single pass.
+// Go `builtinTimeFormatSig.evalString` continues formatting `dur` whenever `!isNull` even if `err != nil`
+// (e.g. `ParseDuration` overflow truncation or `CAST(JSON_STR AS TIME)`), whereas `Expr::eval_duration`
+// collapses `(dur, false, err)` into `Err(err)`. Evaluating cast/forwarding wrappers top-down avoids
+// double-evaluating `args[0]` and preserves Go `builtin_cast.go` `isNull` semantics for every cast wrapper.
 fn eval_duration_go_triple(
     expr: &ExprRef,
     ctx: &dyn EvalContext,
     st: &EvalState,
     row: Row<'_>,
 ) -> (Duration, bool, Option<Error>) {
+    if let Expr::ScalarFunction(sf) = expr.as_ref() {
+        let fsp = sf.function.tp.get_decimal();
+        match sf.function.sig.name {
+            "builtinCastStringAsDurationSig" => {
+                let val = match sf.function.args[0].eval_string(ctx, st, row) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return (ZeroDuration, true, None),
+                    Err(e) => return (ZeroDuration, true, Some(e)),
+                };
+                let (res, is_null, err) = parse_duration(&type_ctx(ctx), &val, fsp);
+                let err = match err {
+                    Err(e) if ErrTruncatedWrongVal.equal(&e) => err_ctx(ctx).handle_error(e).err(),
+                    other => other.err(),
+                };
+                return (res, is_null, err);
+            }
+            "builtinCastTimeAsDurationSig" => {
+                let val = match sf.function.args[0].eval_time(ctx, st, row) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return (ZeroDuration, true, None),
+                    Err(e) => return (ZeroDuration, true, Some(e)),
+                };
+                let res = match val.convert_to_duration() {
+                    Ok(d) => d,
+                    Err(e) => return (ZeroDuration, false, Some(e)),
+                };
+                let (res, err) = res.round_frac(fsp, &location(ctx));
+                return (res, false, err.err());
+            }
+            "builtinCastDurationAsDurationSig" => {
+                let (res, is_null, err) =
+                    eval_duration_go_triple(&sf.function.args[0], ctx, st, row);
+                if is_null || err.is_some() {
+                    return (res, is_null, err);
+                }
+                let (res, err) = res.round_frac(fsp, &location(ctx));
+                return (res, false, err.err());
+            }
+            "builtinCastJSONAsDurationSig" => {
+                let val = match sf.function.args[0].eval_json(ctx, st, row) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return (ZeroDuration, true, None),
+                    Err(e) => return (ZeroDuration, true, Some(e)),
+                };
+                let tc = type_ctx(ctx);
+                match val.type_code {
+                    JSONTypeCodeDate | JSONTypeCodeDatetime | JSONTypeCodeTimestamp => {
+                        let time = val.get_time_with_fsp(fsp);
+                        let res = match time.convert_to_duration() {
+                            Ok(d) => d,
+                            Err(e) => return (ZeroDuration, false, Some(e)),
+                        };
+                        let (res, err) = res.round_frac(fsp, &location(ctx));
+                        return (res, false, err.err());
+                    }
+                    JSONTypeCodeDuration => return (val.get_duration(), false, None),
+                    JSONTypeCodeString => {
+                        let s = match val.unquote() {
+                            Ok(s) => s,
+                            Err(e) => return (ZeroDuration, false, Some(e)),
+                        };
+                        let (res, _, err) = parse_duration(&tc, &s, fsp);
+                        let err = match err {
+                            Err(e) if ErrTruncatedWrongVal.equal(&e) => {
+                                tc.handle_truncate(Err(e)).err()
+                            }
+                            other => other.err(),
+                        };
+                        return (res, false, err);
+                    }
+                    _ => {
+                        let err = ErrTruncatedWrongVal.gen_with_stack_by_args(vec![
+                            Arg::from("TIME"),
+                            Arg::go_string(val.string()),
+                        ]);
+                        return (ZeroDuration, true, tc.handle_truncate(Err(err)).err());
+                    }
+                }
+            }
+            "builtinCastRealAsDurationSig" => {
+                let val = match sf.function.args[0].eval_real(ctx, st, row) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return (ZeroDuration, true, None),
+                    Err(e) => return (ZeroDuration, true, Some(e)),
+                };
+                let tc = type_ctx(ctx);
+                let (res, _, err) =
+                    parse_duration(&tc, format_float(val, b'f', -1, 64).as_bytes(), fsp);
+                if let Err(e) = err {
+                    if ErrTruncatedWrongVal.equal(&e) {
+                        return (res, true, tc.handle_truncate(Err(e)).err());
+                    }
+                    return (res, false, Some(e));
+                }
+                return (res, false, None);
+            }
+            "builtinCastDecimalAsDurationSig" => {
+                let val = match sf.function.args[0].eval_decimal(ctx, st, row) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return (ZeroDuration, true, None),
+                    Err(e) => return (ZeroDuration, true, Some(e)),
+                };
+                let (res, _, err) = parse_duration(&type_ctx(ctx), &val.to_string(), fsp);
+                if let Err(e) = err {
+                    if ErrTruncatedWrongVal.equal(&e) {
+                        return (res, true, err_ctx(ctx).handle_error(e).err());
+                    }
+                    return (res, false, Some(e));
+                }
+                return (res, false, None);
+            }
+            "builtinDurationAnyValueSig" => {
+                return eval_duration_go_triple(&sf.function.args[0], ctx, st, row);
+            }
+            "builtinNameConstDurationSig" if sf.function.args.len() > 1 => {
+                return eval_duration_go_triple(&sf.function.args[1], ctx, st, row);
+            }
+            _ => {}
+        }
+    }
     match expr.eval_duration(ctx, st, row) {
         Ok(Some(d)) => (d, false, None),
         Ok(None) => (ZeroDuration, true, None),
-        Err(err) => {
-            if let Expr::ScalarFunction(sf) = expr.as_ref() {
-                match sf.function.sig.name {
-                    "builtinCastStringAsDurationSig" => {
-                        if let Ok(Some(val)) = sf.function.args[0].eval_string(ctx, st, row) {
-                            let (res, is_null, _) =
-                                parse_duration(&type_ctx(ctx), &val, sf.function.tp.get_decimal());
-                            return (res, is_null, Some(err));
-                        }
-                    }
-                    "builtinCastTimeAsDurationSig" | "builtinCastDurationAsDurationSig" => {
-                        return (ZeroDuration, false, Some(err));
-                    }
-                    _ => {}
-                }
-            }
-            (ZeroDuration, true, Some(err))
-        }
+        Err(err) => (ZeroDuration, true, Some(err)),
     }
 }
 
