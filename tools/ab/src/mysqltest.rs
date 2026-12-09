@@ -852,7 +852,7 @@ pub fn session_binding_effect(sql: &str, db: &str) -> Option<SessionBindingEffec
     if is_create && orig_end == toks.len() {
         return None;
     }
-    let norm = normalize_binding_tokens(&toks[orig_start..orig_end], sql);
+    let norm = normalize_binding_tokens(&toks[orig_start..orig_end], sql, db);
     if norm.is_empty() {
         return None;
     }
@@ -903,11 +903,11 @@ pub fn hinted_session_binding_key(sql: &str, db: &str) -> Option<(String, String
     {
         return None;
     }
-    let norm = normalize_binding_tokens(&toks, sql);
+    let norm = normalize_binding_tokens(&toks, sql, db);
     (!norm.is_empty()).then(|| (db.to_ascii_lowercase(), norm))
 }
 
-fn normalize_binding_tokens(toks: &[sql::Token], sql: &str) -> String {
+fn normalize_binding_tokens(toks: &[sql::Token], sql: &str, default_db: &str) -> String {
     let mut items: Vec<String> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -1007,10 +1007,22 @@ fn normalize_binding_tokens(toks: &[sql::Token], sql: &str) -> String {
         }
         i += 1;
     }
-    // Collapse `IN ( ? , ? , ... )` to `IN ( ? )`, matching Go's `parser.Normalize`.
+    // Collapse `IN ( ? , ? , ... )` to `IN ( ? )` and strip redundant `<default_db> .` table
+    // qualifiers after `FROM` / `JOIN`, matching Go's schema-qualified binding normalization.
+    let db_up = default_db.to_ascii_uppercase();
     let mut collapsed: Vec<String> = Vec::with_capacity(items.len());
     let mut k = 0;
     while k < items.len() {
+        if !db_up.is_empty()
+            && matches!(items[k].as_str(), "FROM" | "JOIN")
+            && items.get(k + 1).map(String::as_str) == Some(db_up.as_str())
+            && items.get(k + 2).map(String::as_str) == Some(".")
+            && items.get(k + 3).is_some()
+        {
+            collapsed.push(std::mem::take(&mut items[k]));
+            k += 3;
+            continue;
+        }
         if items[k] == "IN"
             && items.get(k + 1).map(String::as_str) == Some("(")
             && items.get(k + 2).map(String::as_str) == Some("?")
@@ -3060,10 +3072,18 @@ mod tests {
             hinted_session_binding_key("select * from t where a > 1 and a < 10 order by b", db),
             None
         );
-        // Same normalized query carrying an optimizer hint matches (Go emits Warning 1105).
+        // Same normalized query carrying an optimizer hint matches (Go emits Warning 1105),
+        // including when qualified with the current default database (`FROM <db>.t`).
         assert_eq!(
             hinted_session_binding_key(
                 "select /*+ use_index(t, idx_b) */ * from t where a > 5 and a < 20 order by b",
+                db
+            ),
+            Some(key.clone())
+        );
+        assert_eq!(
+            hinted_session_binding_key(
+                "select /*+ use_index(t, idx_b) */ * from planner__core__integration.t where a > 5 and a < 20 order by b",
                 db
             ),
             Some(key.clone())
