@@ -38,7 +38,7 @@
    - 应用 `pushed_limit_counting_down`（先扣 `offset`，再扣 `count`，归零即停止发射任务）。
 3. **`OrderByUnionCore`**（对应 `handleHeap` + `fetchLoopUnionWithOrderBy` + `pruneTableWorkerTaskIdxRows`）：
    - 维护带 `ByItems` 比较器（`CompareFunc`）的二叉堆（有 `required_cnt` 时为大顶堆，堆顶保存当前保留集合中的最差项以便 O(log K) 淘汰；无界时按顺序归并）与 `HandleMap<bool>` 去重、按 `IndexLookupSize` 切分带 `index_order: HandleMap<usize>` 的回表任务；
-   - **修复 Go v8.5.8 静默丢行 Bug（见 §5.1，宪章 Art. 9.3）**：预分配容量 `pre_alloc = required_cnt.min(1024)`，但堆逻辑上限 `required_cnt` 保持真实的 `offset.saturating_add(count)`，绝不截断于 `1024`。
+   - **修复 Go v8.5.8 静默丢行 Bug（`dulao5/tidb-rs#988`，见 §5.1 与 §5.4）**：预分配容量保持上限 `pre_alloc = required_cnt.min(1024)`，堆逻辑上限 `required_cnt` 保持真实的 `offset.saturating_add(count)`，并将堆内存记账至 reader 的 `MemoryTracker`（使 `tidb_mem_quota_query` 生效）。
 4. **`IntersectionShardCore` & `IntersectionLimitCore`**（对应 `intersectionProcessWorker` + `intersectionCollectWorker`）：
    - 按分区维护 `MemAwareHandleMap<i64>`（记录内存增量经 `consume_mem_delta` 上报 `MemoryTracker`），统计每个 handle 在各 partial worker 中的出现次数；当 `count == partial_cnt` 时凑满 `IndexLookupSize` 批量发射回表任务；
    - 有 `pushed_limit` 时由 `IntersectionLimitCore` 汇总各分区输出并执行 `pushed_limit_counting_down`。
@@ -48,7 +48,7 @@
 6. **`IndexMergeRuntimeStat`**（`crates/execdetails/src/execdetails.rs` 或 `crates/executor/src/index_merge_core.rs` 接入 `RuntimeStatsColl`）：
    - `tp() -> TpIndexMergeRunTimeStats (13)`；
    - `to_string()` 输出与 Go v8.5.8 实机格式一致：`index_task:{fetch_handle:<dur>, merge:<dur>}, table_task:{num:<n>, concurrency:<c>, fetch_row:<dur>, wait_time:<dur>}`；
-   - `merge()` 正确累加 `self.wait_time += other.wait_time`（修复 Go 第 2100 行笔误，见 §5.2）。
+   - `merge()` 与 Go v8.5.8 L1 对齐（保留 `self.wait_time += self.wait_time` 并附 `// go-bug:` 注释，见 §5.2，不改动 `EXPLAIN ANALYZE` 输出语义）。
 
 ### 2.2 异步外壳（`crates/executor/src/index_merge.rs`）与 Builder（`crates/executor/src/builder.rs`）
 
@@ -96,12 +96,13 @@
 1. **同步核心单测（`crates/executor/src/index_merge_core.rs`）**：
    - `ExtractHandlesCore`：int handle / common handle / partition handle、`batch_size` 倍增、`pushed_limit` 截断；
    - `UnionProcessCore`：跨 partial path 重复 handle 去重、分区表同 handle 不同 `pid` 不误去重、`offset` + `count` 边界（含 `count = 0`）；
-   - `OrderByUnionCore`：`ByItems` ASC/DESC 多列归并、相等键稳定去重、**`LIMIT 1200` / `LIMIT 100 OFFSET 1000` / `LIMIT 10 OFFSET 1024` 全量回归校验（锁定 §5.1 修复）**；
+   - `OrderByUnionCore`：`ByItems` ASC/DESC 多列归并、相等键稳定去重、**`LIMIT 1200` / `LIMIT 100 OFFSET 1000` / `LIMIT 10 OFFSET 1024` 全量行数回归校验与 `MemoryTracker` 堆内存记账/配额校验（锁定 `#988` / §5.1）**；
    - `IntersectionShardCore` + `IntersectionLimitCore`：2/3 索引交集、多分区并行分片、空分区列表不除零、`MemoryTracker` 增量与释放归零、`pushed_limit` 截断；
    - `TableTaskReorderCore`：乱序回表结果按 `index_order` 还原、纯回表行数不匹配报错；
-   - `IndexMergeRuntimeStat`：`String` 格式化与 `Merge`（校验 `wait_time` 累加两个不同值而非翻倍，锁定 §5.2 修复）。
+   - `IndexMergeRuntimeStat`：`String` 格式化与 `Merge`（L1 对齐 Go v8.5.8 行为，含 §5.2 `go-bug` 回归校验）。
 2. **`govec` 向量（`tidb-rs-tracker` 新增独立 `indexmerge` 域）**：
-   - 基于 Go v8.5.8 模拟 `SelectResultHook` 生成双架构（`arm64` + `amd64`）向量，覆盖 Union 无序/保序、Intersection、Partial Table + Partial Index 混合、动态分区、错误传播与早停（对命中 §5.1 `LIMIT > 1024` Bug 的记录按宪章 Art. 9.3 与既有 `STR1`/`STR4a`/`STR4b` 范式，单独以单元测试与真集群对比锁定正确语义）。
+   - 基于 Go v8.5.8 模拟 `SelectResultHook` 生成双架构（`arm64` + `amd64`）向量，覆盖 Union 无序/保序、Intersection、Partial Table + Partial Index 混合、动态分区、错误传播与早停；
+   - 对命中 `#988`（`OFFSET + COUNT > 1024`）的向量记录，采用显式精确谓词 `isIndexMerge1024Bug`（与 `isConcatWSVecPacketBug` / `isFindInSetVecLastMatchBug` 相同范式）校验 Go 仅因 1024 截断偏离正确行数，确保偏离始终受机器校验而非静默排除。
 3. **异步外壳与真集群端到端验证**：
    - 提前 `Close` / `Drop` 无泄漏、并发 worker 报错与 panic 传播、关联子查询内层 IndexMerge（`EvalState` 传播含 `cor_col_in_table_filter` 与 `cor_col_in_partial_filters`）；
    - 在隔离的 `tiup playground v8.5.8 --kv.binpath "$(tools/tikv-patched.sh)"` 上与 Go TiDB v8.5.8 实测对比：
@@ -129,12 +130,18 @@
   - `SELECT /*+ USE_INDEX_MERGE(t, idx_a, idx_b) */ id FROM t WHERE a = 1 OR b = 1 ORDER BY id LIMIT 1200`：**Go IndexMerge 返回 `1024` 行**；同查询加 `NO_INDEX_MERGE()` 返回 **`1200` 行**（静默丢失 176 行）。
   - `... ORDER BY id LIMIT 100 OFFSET 1000`：**Go IndexMerge 返回 `24` 行**；`NO_INDEX_MERGE()` 返回 **`100` 行**（静默丢失 76 行）。
   - `... ORDER BY id LIMIT 10 OFFSET 1024`：**Go IndexMerge 返回 `0` 行**；`IGNORE_INDEX(t, idx_a, idx_b)` 返回 **`10` 行**（结果全丢）。
-- **Rust 处理与裁定依赖（宪章 Art. 1.2 & Art. 9.3）**：`IM2` 中保序 `IndexMerge` 在 `OFFSET + COUNT > 1024` 时不截断于 1024 行的行为**依赖于 `dulao5/tidb-rs#988` 的 Art. 9.3 维护者确认与对应 `docs/testing/rulings.toml` 偏离裁定**。获确认后，`OrderByUnionCore` 将预分配容量 `pre_alloc = required_cnt.min(1024)` 与堆逻辑上限 `required_cnt = offset.saturating_add(count)` 分离，返回与 Go `NO_INDEX_MERGE()` 及 MySQL 一致的正确结果，并在 `IM2` PR 中随裁定（`plane = "rows"`、`approver = "pending-owner"`，`rulings_pushdown.tsv` `-` / `none`，纯 TiDB 侧归并堆逻辑，不改变 TiKV 下推）一同合入；若裁定未获批准则回退为保持 Go v8.5.8 1024 截断行为。
+- **Rust 处理与裁定依赖（`dulao5/tidb-rs#988`，宪章 Art. 1.2 & Art. 9.3 资源行为例外）**：
+  - 维护者（Maya）已在 `#988` 确认该问题为真实静默丢行 Bug，但因修复将堆保留上限从 `<= 1024` 变为 `offset + count`，涉及内存上界变化（Art. 9.3 资源行为例外），已排入次日负责人决策文档由负责人确认（本 spec PR `#986` 与 `IM1a`/`IM1b` 均可先合入，仅 **`IM2` 需等负责人确认后再合入**）。
+  - `IM2` 实现要求：
+    1. 保持切片预分配上限为 `1024`（`pre_alloc = required_cnt.min(1024)`）；
+    2. 将 `OrderByUnionCore` 堆内存记账至 reader 的 `MemoryTracker`，使 `tidb_mem_quota_query` 照常约束内存上限；
+    3. 单元测试同时锁定 `> 1024` 行数正确性与堆内存记账；
+    4. 在 `docs/testing/rulings.toml` 登记 `class = "divergence"`、`plane = "rows"`、`approver = "pending-owner"`（标注 `go-bug-fixed`、`#988` 及堆内存从 `<= 1024` 变为 `offset + count` 的资源行为差异；`rulings_pushdown.tsv` 记 `-` / `none`，纯 TiDB 侧归并堆逻辑，不改变 TiKV 下推）；若负责人否决，则回退为保持 Go v8.5.8 的 1024 截断行为。
 
-### 5.2 Go v8.5.8 `IndexMergeRuntimeStat.Merge` `WaitTime` 自加翻倍笔误（`index_merge_reader.go:2100`）
+### 5.2 Go v8.5.8 `IndexMergeRuntimeStat.Merge` `WaitTime` 自加翻倍笔误（`index_merge_reader.go:2100`，`go-bug-kept`）
 
-- **Go 源码**：`pkg/executor/index_merge_reader.go:2100` 写为 `e.WaitTime += e.WaitTime`（应为 `e.WaitTime += tmp.WaitTime`）。
-- **Rust 处理**：在 `IndexMergeRuntimeStat::merge` 中写 `self.wait_time += other.wait_time`；`EXPLAIN ANALYZE` 计时字段本身是非确定性延迟统计（不在 `govec` 精确比对面），登记于已知差异供追踪。
+- **Go 源码**：`pkg/executor/index_merge_reader.go:2100` 写为 `e.WaitTime += e.WaitTime`（而非 `e.WaitTime += tmp.WaitTime`）。
+- **Rust 处理（L1 保持 Go 行为）**：`EXPLAIN ANALYZE` 文本属于宪章 Art. 9.3 排除项（仅覆盖错误行/panic，不覆盖元信息与说明文本），因此 `IndexMergeRuntimeStat::merge` 原样保持 Go v8.5.8 行为（`self.wait_time += self.wait_time`），附 `// go-bug:` 注释并在 `IM2` 登记跟踪 `upstream-pitfall` + `go-bug-kept` issue，无需引入额外偏离或负责人决定。
 
 ### 5.3 Go v8.5.8 内部并发/越界安全加固（对合法查询无外部行为差异）
 
@@ -144,7 +151,7 @@
 
 ### 5.4 需要负责人决定的事项
 
-**无**（§5.1 为可实机复现的 Go 静默丢行 Bug，按宪章 Art. 9.3 走 `upstream-pitfall` + 维护者确认 + `rulings.toml` `pending-owner` 登记流程，不涉及新增或修改架构例外）。
+1. **`dulao5/tidb-rs#988`（§5.1，`IM2` 合入前确认）**：修复 Go v8.5.8 `NewHandleHeap` 1024 行静默截断 Bug 同时将保序堆保留上限从 `<= 1024` 调整为 `offset + count`（已挂接 reader `MemoryTracker` 受 `tidb_mem_quota_query` 约束），属于宪章 Art. 9.3 资源行为例外，已由维护者排入次日负责人决策文档。本事项不阻塞规范 PR `#986` 及规划器切片 `IM1a`/`IM1b`，仅作为 `IM2` 的合入前置条件。除此之外无其他需要负责人决定的事项。
 
 ---
 
