@@ -140,6 +140,8 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::Least, &crate::builtin_compare::LEAST_CLASS),
     (ast::Interval, &crate::builtin_compare::INTERVAL_CLASS),
     (ast::Like, &crate::builtin_like::LIKE_CLASS),
+    (ast::Concat, &crate::builtin_string::CONCAT_CLASS),
+    (ast::ConcatWS, &crate::builtin_string::CONCAT_WS_CLASS),
     (ast::Substring, &crate::builtin_string::SUBSTRING_CLASS),
     (ast::Substr, &crate::builtin_string::SUBSTR_CLASS),
     (ast::Mid, &crate::builtin_string::MID_CLASS),

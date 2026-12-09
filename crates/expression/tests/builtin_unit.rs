@@ -977,3 +977,405 @@ fn substring_family_multibyte_binary_negative_null_overflow_and_flags() {
         .is_err()
     );
 }
+
+#[test]
+fn concat_and_concat_ws_row_vec_and_metadata() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{
+        BinaryFlag, MaxBlobWidth, TypeBlob, TypeLonglong, TypeUnspecified, TypeVarString,
+        TypeVarchar, has_binary_flag,
+    };
+    use tidb_chunk::Chunk;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::BuildContext;
+    use tidb_expression::Column;
+    use tidb_expression::builtin_registry::get_builtin_list;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_parser::types::{ETString, UnspecifiedLength};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{Datum, new_bytes_datum, new_int_datum, new_string_datum};
+    use tidb_types::etc::is_binary_str;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::field_type_builder::new_field_type_builder;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    let builtins = get_builtin_list();
+    for name in ["concat", "concat_ws"] {
+        assert!(builtins.contains(&name), "{name} missing from builtin list");
+    }
+
+    let utf8_ft = new_field_type_builder()
+        .set_type(TypeVarchar)
+        .set_flen(10)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_general_ci")
+        .build_p();
+    let bin_ft = new_field_type_builder()
+        .set_type(TypeBlob)
+        .set_flen(8)
+        .set_flag(BinaryFlag)
+        .set_charset("binary")
+        .set_collate("binary")
+        .build_p();
+    let int_ft = new_field_type_builder()
+        .set_type(TypeLonglong)
+        .set_flen(20)
+        .build_p();
+    let unspec_ft = new_field_type_builder()
+        .set_type(TypeVarString)
+        .set_flen(UnspecifiedLength)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_general_ci")
+        .build_p();
+
+    let eval_both = |expr: &tidb_expression::ExprRef, chk: &Chunk| -> Vec<Option<Vec<u8>>> {
+        let mut rpn_row = RpnState::default();
+        let mut col_row = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn_row,
+            false,
+            expr,
+            ETString,
+            chk,
+            &mut col_row,
+        )
+        .expect("row eval");
+        let mut rpn_vec = RpnState::default();
+        let mut col_vec = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn_vec,
+            true,
+            expr,
+            ETString,
+            chk,
+            &mut col_vec,
+        )
+        .expect("vec eval");
+        assert_eq!(col_row.rows(), col_vec.rows());
+        let mut out = Vec::with_capacity(col_row.rows());
+        for i in 0..col_row.rows() {
+            let r = if col_row.is_null(i) {
+                None
+            } else {
+                Some(col_row.get_bytes(i).to_vec())
+            };
+            let v = if col_vec.is_null(i) {
+                None
+            } else {
+                Some(col_vec.get_bytes(i).to_vec())
+            };
+            assert_eq!(r, v, "row vs vec mismatch at row {i}");
+            out.push(r);
+        }
+        out
+    };
+
+    // 1. Metadata: flen, binary flag, pb_code, Clone.
+    let col_a = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(utf8_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col_b = Expr::Column(Column {
+        index: 1,
+        unique_id: 2,
+        ret_type: Arc::new(utf8_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col_bin = Expr::Column(Column {
+        index: 2,
+        unique_id: 3,
+        ret_type: Arc::new(bin_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col_unspec = Expr::Column(Column {
+        index: 3,
+        unique_id: 4,
+        ret_type: Arc::new(unspec_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+
+    let c_utf8 = new_function(
+        &*ctx,
+        "concat",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_a), Arc::clone(&col_b)],
+    )
+    .unwrap();
+    let c_utf8_tp = c_utf8.get_type(&*ev);
+    assert_eq!(c_utf8_tp.get_flen(), 20);
+    assert!(!is_binary_str(&c_utf8_tp));
+    assert!(!has_binary_flag(c_utf8_tp.get_flag()));
+    assert_eq!(
+        c_utf8.as_scalar_function().unwrap().function.pb_code(),
+        7006
+    );
+
+    let c_bin = new_function(
+        &*ctx,
+        "concat",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_a), Arc::clone(&col_bin)],
+    )
+    .unwrap();
+    assert!(is_binary_str(&c_bin.get_type(&*ev)));
+    assert!(has_binary_flag(c_bin.get_type(&*ev).get_flag()));
+
+    // Go flen arithmetic for UnspecifiedLength (-1): sets MaxBlobWidth then adds -1.
+    let c_unspec = new_function(
+        &*ctx,
+        "concat",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_unspec), Arc::clone(&col_b)],
+    )
+    .unwrap();
+    assert_eq!(c_unspec.get_type(&*ev).get_flen(), MaxBlobWidth);
+
+    let c_unspec_only = new_function(
+        &*ctx,
+        "concat",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_unspec)],
+    )
+    .unwrap();
+    assert_eq!(c_unspec_only.get_type(&*ev).get_flen(), MaxBlobWidth - 1);
+
+    // CONCAT_WS flen: sum(args[1..]) + (len(args)-2)*args[0].flen.
+    let cws = new_function(
+        &*ctx,
+        "concat_ws",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_a), Arc::clone(&col_b), Arc::clone(&col_b)],
+    )
+    .unwrap();
+    assert_eq!(cws.get_type(&*ev).get_flen(), 30);
+    assert_eq!(cws.as_scalar_function().unwrap().function.pb_code(), 7007);
+
+    // Clone preserves SigExtra::MaxAllowedPacket and evaluates identically.
+    let c_cloned: tidb_expression::ExprRef = Arc::new((*c_utf8).clone());
+    let cws_cloned: tidb_expression::ExprRef = Arc::new((*cws).clone());
+
+    // 2. Row vs vector parity (NULL propagation in CONCAT, NULL skip in CONCAT_WS, empty strings).
+    let mut chk = new_chunk_with_capacity(&[utf8_ft.clone(), utf8_ft.clone()], 4);
+    chk.append_bytes(0, b",");
+    chk.append_bytes(1, b"a");
+    chk.append_bytes(0, b"");
+    chk.append_null(1);
+    chk.append_null(0);
+    chk.append_bytes(1, b"b");
+    chk.append_bytes(0, "中文".as_bytes());
+    chk.append_bytes(1, b"");
+
+    let got_c = eval_both(&c_utf8, &chk);
+    assert_eq!(got_c, eval_both(&c_cloned, &chk));
+    assert_eq!(
+        got_c,
+        vec![
+            Some(b",a".to_vec()),
+            None,
+            None,
+            Some("中文".as_bytes().to_vec()),
+        ]
+    );
+
+    let got_ws = eval_both(&cws, &chk);
+    assert_eq!(got_ws, eval_both(&cws_cloned, &chk));
+    assert_eq!(
+        got_ws,
+        vec![
+            Some(b"a,a".to_vec()),
+            Some(b"".to_vec()),
+            None,
+            Some("中文".as_bytes().to_vec()),
+        ]
+    );
+
+    // Check exact CONCAT_WS semantics with NULL middle arg and empty string.
+    let cws_vals = new_function(
+        &*ctx,
+        "concat_ws",
+        new_field_type(TypeUnspecified),
+        vec![
+            Expr::Constant(Constant::new(
+                new_string_datum(b"-".to_vec()),
+                utf8_ft.clone(),
+            ))
+            .into_ref(),
+            Expr::Constant(Constant::new(Datum::default(), utf8_ft.clone())).into_ref(),
+            Expr::Constant(Constant::new(
+                new_string_datum(b"".to_vec()),
+                utf8_ft.clone(),
+            ))
+            .into_ref(),
+            Expr::Constant(Constant::new(
+                new_string_datum(b"x".to_vec()),
+                utf8_ft.clone(),
+            ))
+            .into_ref(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        cws_vals
+            .eval_string(&*ev, &st, tidb_chunk::Row::default())
+            .unwrap()
+            .as_deref(),
+        Some(b"-x".as_slice())
+    );
+
+    // Non-string + binary constant folding & wrong arg counts.
+    let c_int = new_function(
+        &*ctx,
+        "concat",
+        new_field_type(TypeUnspecified),
+        vec![
+            Expr::Constant(Constant::new(new_int_datum(42), int_ft)).into_ref(),
+            Expr::Constant(Constant::new(new_bytes_datum(b"\xde\xad".to_vec()), bin_ft)).into_ref(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        c_int
+            .eval_string(&*ev, &st, tidb_chunk::Row::default())
+            .unwrap()
+            .as_deref(),
+        Some(&b"42\xde\xad"[..])
+    );
+
+    assert!(new_function(&*ctx, "concat", new_field_type(TypeUnspecified), vec![]).is_err());
+    assert!(new_function(&*ctx, "concat_ws", new_field_type(TypeUnspecified), vec![]).is_err());
+    assert!(
+        new_function(
+            &*ctx,
+            "concat_ws",
+            new_field_type(TypeUnspecified),
+            vec![col_a]
+        )
+        .is_err()
+    );
+}
+
+/// Pins ruling R65 (#969, Constitution Art. 9.3): Go TiDB v8.5.8 `builtinConcatWSSig.vecEvalString`
+/// checks row index `i > 1` instead of arg index `j > 1` when counting separator bytes toward
+/// `max_allowed_packet`, letting rows 0 and 1 bypass the limit. tidb-rs enforces `max_allowed_packet`
+/// identically on every row in both row and vector modes.
+#[test]
+fn concat_ws_max_allowed_packet_enforced_on_every_row_in_vec_mode() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
+    use tidb_base::mysql::{TypeUnspecified, TypeVarchar};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::BuildContext;
+    use tidb_expression::Column;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::context::FlagTruncateAsWarning;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::field_type_builder::new_field_type_builder;
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let ev = es::new_eval_context(vec![
+        es::with_max_allowed_packet(1024),
+        es::with_type_flags(FlagTruncateAsWarning),
+        es::with_warn_handler(Some(Arc::clone(&wh) as Arc<dyn WarnHandler + Send + Sync>)),
+    ]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+    let ev = BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    let ft = new_field_type_builder()
+        .set_type(TypeVarchar)
+        .set_flen(500)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_general_ci")
+        .build_p();
+
+    let expr = new_function(
+        &*ctx,
+        "concat_ws",
+        new_field_type(TypeUnspecified),
+        vec![
+            Expr::Column(Column {
+                index: 0,
+                unique_id: 1,
+                ret_type: Arc::new(ft.clone()),
+                ..Default::default()
+            })
+            .into_ref(),
+            Expr::Column(Column {
+                index: 1,
+                unique_id: 2,
+                ret_type: Arc::new(ft.clone()),
+                ..Default::default()
+            })
+            .into_ref(),
+            Expr::Column(Column {
+                index: 2,
+                unique_id: 3,
+                ret_type: Arc::new(ft.clone()),
+                ..Default::default()
+            })
+            .into_ref(),
+        ],
+    )
+    .unwrap();
+
+    // 3 identical rows: sep=400B, a=400B, b=400B -> 1200B > 1024B.
+    let mut chk = new_chunk_with_capacity(&[ft.clone(), ft.clone(), ft.clone()], 3);
+    let sep = vec![b'x'; 400];
+    let a = vec![b'a'; 400];
+    let b = vec![b'b'; 400];
+    for _ in 0..3 {
+        chk.append_bytes(0, &sep);
+        chk.append_bytes(1, &a);
+        chk.append_bytes(2, &b);
+    }
+
+    for vec_mode in [false, true] {
+        wh.truncate_warnings(0);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.rows(), 3, "vec_mode={vec_mode}");
+        for row in 0..3 {
+            assert!(
+                out.is_null(row),
+                "vec_mode={vec_mode}: row {row} must be NULL on max_allowed_packet overflow (#969 / R65)"
+            );
+        }
+        let warns = wh.truncate_warnings(0);
+        assert_eq!(
+            warns.len(),
+            3,
+            "vec_mode={vec_mode}: expected 3 warning 1301 entries"
+        );
+        for w in &warns {
+            assert!(
+                w.err.to_string().contains("1301") && w.err.to_string().contains("concat_ws"),
+                "unexpected warning: {}",
+                w.err
+            );
+        }
+    }
+}

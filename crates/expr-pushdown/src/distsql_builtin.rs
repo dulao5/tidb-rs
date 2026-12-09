@@ -167,7 +167,7 @@ fn get_signature_by_pb(
     let field_tp = pb_type_to_field_type(tp);
     let base = new_base_builtin_func_with_field_type(field_tp, args)?;
     // maxAllowedPacket: read by the D08.6 literals (stubs until D08.6).
-    let _max_allowed_packet = ctx.get_eval_ctx().get_max_allowed_packet();
+    let max_allowed_packet = ctx.get_eval_ctx().get_max_allowed_packet();
     let Some(&(go, ctor, block)) = INDEX.cases.get(&sig_code) else {
         return Err(ErrFunctionNotExists.gen_with_stack_by_args(vec![
             Arg::from("FUNCTION"),
@@ -208,9 +208,8 @@ fn get_signature_by_pb(
                 cannot_convert_string_as_warning,
             }
         }
-        // The fields of these literals come with their family (D08.6).
         Ctor::MaxAllowedPacket => {
-            return Err(not_ported(go, sig_code, block));
+            f.extra = SigExtra::MaxAllowedPacket { max_allowed_packet };
         }
         // Built by the function class above.
         Ctor::AddSubDate { .. } => unreachable!("addSubDateFunctionClass is built above"),
@@ -619,8 +618,7 @@ mod gen_tests {
         let mut stubs = 0;
         for &(code, go, ctor, block) in PB_SIGS {
             // addSubDateFunctionClass builds its signature itself (no SigDesc by pb code).
-            let stub = (ported_sig(go, code).is_none() && !matches!(ctor, Ctor::AddSubDate { .. }))
-                || matches!(ctor, Ctor::MaxAllowedPacket);
+            let stub = ported_sig(go, code).is_none() && !matches!(ctor, Ctor::AddSubDate { .. });
             if !stub {
                 continue;
             }
@@ -638,7 +636,7 @@ mod gen_tests {
             );
         }
         assert_eq!(
-            stubs, 237,
+            stubs, 235,
             "stubs left (update spec §6.1 when this changes)"
         );
     }

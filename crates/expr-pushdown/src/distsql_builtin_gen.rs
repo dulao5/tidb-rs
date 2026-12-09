@@ -2282,6 +2282,8 @@ pub(crate) static PORTED: &[&SigDesc] = &[
     &tidb_expression::builtin_other::builtinGetRealVarSig,
     &tidb_expression::builtin_other::builtinGetDecimalVarSig,
     &tidb_expression::builtin_other::builtinGetTimeVarSig,
+    &tidb_expression::builtin_string::builtinConcatSig,
+    &tidb_expression::builtin_string::builtinConcatWSSig,
     &tidb_expression::builtin_string::builtinSubstring2ArgsSig,
     &tidb_expression::builtin_string::builtinSubstring2ArgsUTF8Sig,
     &tidb_expression::builtin_string::builtinSubstring3ArgsSig,
