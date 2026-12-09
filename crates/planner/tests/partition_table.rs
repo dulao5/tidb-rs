@@ -525,3 +525,148 @@ fn list_and_list_columns_partition_expr_locate_and_ranges() {
     assert_eq!(val.kind(), tidb_types::datum::KindMysqlTime);
     let _ = Datum::default();
 }
+
+#[test]
+fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
+    tidb_planner::register_expression_hooks();
+
+    // 1. Unported builtin in PARTITION BY (`UNIX_TIMESTAMP(ts)` -> blocked-by:D08.7):
+    //    `table_from_meta` must succeed so InfoSchema/MDL reload never deadlocks Go TiDB's DDL
+    //    syncer, while `partition_expr()` and `get_partition_idx_by_row()` surface the deferred
+    //    `blocked-by:D08.7` error pre-`open()`.
+    let t_unported = make_table(
+        70,
+        "t_unix_ts",
+        vec![make_col(1, "ts", 0, tidb_base::mysql::TypeTimestamp, false)],
+        PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "unix_timestamp(`ts`)".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: Some(vec![
+                PartitionDefinition {
+                    id: 701,
+                    name: CIStr::new("p0"),
+                    less_than: Some(vec!["1700000000".to_owned()]),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    id: 702,
+                    name: CIStr::new("pmax"),
+                    less_than: Some(vec!["MAXVALUE".to_owned()]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        },
+    );
+    let tbl = table_from_meta(Allocators::default(), t_unported)
+        .expect("table_from_meta must defer blocked-by:* partition expr errors");
+    let pt = tbl.get_partitioned_table().expect("partitioned table");
+    let pe_err = pt.partition_expr().err().expect("expected deferred error");
+    assert_eq!(
+        tidb_base::blocked::blocked_by(&pe_err),
+        Some("D08.7"),
+        "unexpected error: {pe_err}"
+    );
+    let ctx = new_partition_expr_build_ctx();
+    let ectx = ctx.get_eval_ctx();
+    let row_err = pt
+        .get_partition_idx_by_row(ectx.as_ref(), &[new_int_datum(1)])
+        .unwrap_err();
+    assert_eq!(
+        tidb_base::blocked::blocked_by(&row_err),
+        Some("D08.7"),
+        "unexpected row error: {row_err}"
+    );
+
+    // 2. Real Go error (unknown column in PARTITION BY) still fails eagerly in `table_from_meta`.
+    let t_bad_col = make_table(
+        71,
+        "t_bad_col",
+        vec![make_col(1, "a", 0, TypeLong, false)],
+        PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "`no_such_col`".to_owned(),
+            enable: true,
+            num: 1,
+            definitions: Some(vec![PartitionDefinition {
+                id: 711,
+                name: CIStr::new("p0"),
+                less_than: Some(vec!["10".to_owned()]),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+    );
+    let bad_err = table_from_meta(Allocators::default(), t_bad_col)
+        .err()
+        .expect("expected eager Go error");
+    assert!(
+        tidb_base::blocked::blocked_by(&bad_err).is_none(),
+        "real Go error must not be deferred or treated as blocked-by: {bad_err}"
+    );
+
+    // 3. Partitioned table with a multi-valued index hidden virtual generated column using
+    //    `CAST(j AS UNSIGNED ARRAY)`: `register_expression_hooks` must allow cast-to-array and
+    //    use `generatedexpr::{parse_expression, simple_resolve_name}` + `build_simple_expr`
+    //    matching Go v8.5.8 `ColumnInfos2ColumnsAndNames`.
+    let mut mvi_col = (*make_col(3, "_V$_idx_0", 2, TypeLonglong, true)).clone();
+    mvi_col.hidden = true;
+    mvi_col.generated_expr_string = "cast(`j` as unsigned array)".to_owned();
+    mvi_col.generated_stored = false;
+    mvi_col.field_type.set_array(true);
+    let t_mvi = make_table(
+        72,
+        "t_part_mvi_cast",
+        vec![
+            make_col(1, "id", 0, TypeLong, false),
+            make_col(2, "j", 1, tidb_base::mysql::TypeJSON, false),
+            Arc::new(mvi_col),
+        ],
+        PartitionInfo {
+            type_: PartitionTypeHash,
+            expr: "`id`".to_owned(),
+            enable: true,
+            num: 4,
+            definitions: Some(vec![
+                PartitionDefinition {
+                    id: 721,
+                    name: CIStr::new("p0"),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    id: 722,
+                    name: CIStr::new("p1"),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    id: 723,
+                    name: CIStr::new("p2"),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    id: 724,
+                    name: CIStr::new("p3"),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        },
+    );
+    let mvi_tbl = table_from_meta(Allocators::default(), t_mvi).expect(
+        "table_from_meta must build partitioned table with CAST(... AS ... ARRAY) virtual column",
+    );
+    let mvi_pt = mvi_tbl.get_partitioned_table().expect("partitioned table");
+    let pe = mvi_pt
+        .partition_expr()
+        .expect("partition_expr must not fail on CAST(... AS ... ARRAY) virtual column")
+        .expect("partition_expr present");
+    assert!(pe.expr.is_some());
+    assert_eq!(
+        mvi_pt
+            .get_partition_idx_by_row(ectx.as_ref(), &[new_int_datum(5)])
+            .unwrap(),
+        1
+    );
+}

@@ -721,18 +721,18 @@ pub fn register_expression_hooks() {
             if col.generated_expr_string.is_empty() {
                 return Ok(None);
             }
+            let expr =
+                tidb_infoschema::util::generatedexpr::parse_expression(&col.generated_expr_string)?;
+            let expr = tidb_infoschema::util::generatedexpr::simple_resolve_name(expr, tbl_info)?;
             let arc_names: Vec<Arc<FieldName>> = names.iter().cloned().map(Arc::new).collect();
             let opts = tidb_expression::simple_rewriter::BuildOptions::with_input_schema_and_names(
                 Some(schema),
                 Some(&arc_names),
                 Some(tbl_info),
-            );
-            let expr = tidb_expression::simple_rewriter::parse_simple_expr(
-                ctx,
-                &col.generated_expr_string,
-                &opts,
-            )?;
-            Ok(Some(expr))
+            )
+            .with_allow_cast_array(true);
+            let built = build_simple_expr(ctx, &expr, &opts)?;
+            Ok(Some(built))
         },
     ));
 }

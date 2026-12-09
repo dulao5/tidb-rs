@@ -192,7 +192,7 @@ pub struct PartitionedTableImpl {
     /// Built eagerly in [`new_partitioned_table`] whenever `expression.BuildSimpleExpr` is
     /// registered; lazily built on first [`PartitionedTable::partition_expr`] call if loaded
     /// in a lower-rank `tidb-infoschema` unit test before planner registration.
-    partition_expr: OnceLock<Option<Arc<PartitionExpr>>>,
+    partition_expr: OnceLock<Result<Option<Arc<PartitionExpr>>, Error>>,
     partitions: HashMap<i64, Arc<Partition>>,
     eval_buffer_types: Vec<FieldType>,
     /// Double-write partitions during DDL reorganize (excluded by `GetAllPartitionIDs`).
@@ -222,14 +222,25 @@ pub fn new_partitioned_table(
 
     let partition_expr_cell = OnceLock::new();
     if is_simple_expr_builder_registered() {
-        let pe = new_partition_expr(
+        match new_partition_expr(
             tbl_info,
             pi.type_,
             &pi.expr,
             pi.columns.as_deref().unwrap_or(&[]),
             pi.definitions.as_deref().unwrap_or(&[]),
-        )?;
-        let _ = partition_expr_cell.set(pe.map(Arc::new));
+        ) {
+            Ok(pe) => {
+                let _ = partition_expr_cell.set(Ok(pe.map(Arc::new)));
+            }
+            Err(err) if tidb_base::blocked::blocked_by(&err).is_some() => {
+                // Defer unported-builtin (`blocked-by:*`) errors until `partition_expr()` /
+                // row-locator calls so `InfoSchema` reload and MDL schema-version sync never
+                // stall on partitioned tables whose `PARTITION BY` or virtual columns use an
+                // unported builtin. Real Go errors still propagate eagerly.
+                let _ = partition_expr_cell.set(Err(err));
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     let eval_buffer_types = init_eval_buffer_type(&common);
@@ -1581,25 +1592,33 @@ fn generate_hash_partition_expr(
 }
 
 impl PartitionedTableImpl {
-    // glue: lazy OnceLock initializer for PartitionExpr (supports rank-9 infoschema unit tests without planner hooks)
+    // glue: lazy OnceLock initializer for PartitionExpr (supports rank-9 infoschema unit tests without planner hooks and defers blocked-by:* errors out of InfoSchema reload)
     fn ensure_partition_expr(&self) -> Result<Option<Arc<PartitionExpr>>, Error> {
-        if let Some(pe) = self.partition_expr.get() {
-            return Ok(pe.clone());
+        if let Some(res) = self.partition_expr.get() {
+            return res.clone();
         }
         let tbl_info = self.common.meta();
         let Some(pi) = tbl_info.get_partition_info() else {
             return Ok(None);
         };
-        let pe = new_partition_expr(
+        let built = new_partition_expr(
             tbl_info,
             pi.type_,
             &pi.expr,
             pi.columns.as_deref().unwrap_or(&[]),
             pi.definitions.as_deref().unwrap_or(&[]),
-        )?
-        .map(Arc::new);
-        let _ = self.partition_expr.set(pe.clone());
-        Ok(self.partition_expr.get().cloned().unwrap_or(pe))
+        )
+        .map(|opt| opt.map(Arc::new));
+        match &built {
+            Ok(_) => {
+                let _ = self.partition_expr.set(built.clone());
+            }
+            Err(err) if tidb_base::blocked::blocked_by(err).is_some() => {
+                let _ = self.partition_expr.set(Err(err.clone()));
+            }
+            Err(_) => {}
+        }
+        built
     }
 
     // go: partitionedTable.getPartition L1
