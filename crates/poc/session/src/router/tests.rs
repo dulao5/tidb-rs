@@ -6640,6 +6640,48 @@ fn partitioned_router_pre_open_guards_fallback_and_strict() {
             "mode={mode:?}: 1735 must not fall back to PoC: {:?}",
             p.log
         );
+        // Dynamic EXPLAIN on PointGet / BatchPointGet runs on Engine::New with partition:p0 / dual.
+        p.log.clear();
+        let res = rt
+            .block_on(r.query(&mut p, "EXPLAIN SELECT * FROM t_part_pk WHERE id = 5"))
+            .expect("dynamic PointGet EXPLAIN");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        let (_, rows) = decode_encoded_rows(res);
+        let joined = format!("{rows:?}");
+        assert!(
+            joined.contains("Point_Get") && joined.contains("partition:p0"),
+            "mode={mode:?}: expected Point_Get + partition:p0 in {joined}"
+        );
+
+        p.log.clear();
+        let res = rt
+            .block_on(r.query(
+                &mut p,
+                "EXPLAIN SELECT * FROM t_part_pk PARTITION (p0) WHERE id = 15",
+            ))
+            .expect("dynamic PointGet dual EXPLAIN");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        let (_, rows) = decode_encoded_rows(res);
+        let joined = format!("{rows:?}");
+        assert!(
+            joined.contains("Point_Get") && joined.contains("partition:dual"),
+            "mode={mode:?}: expected Point_Get + partition:dual in {joined}"
+        );
+
+        p.log.clear();
+        let res = rt
+            .block_on(r.query(
+                &mut p,
+                "EXPLAIN SELECT * FROM t_part_pk WHERE id IN (5, 15)",
+            ))
+            .expect("dynamic BatchPointGet EXPLAIN");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        let (_, rows) = decode_encoded_rows(res);
+        let joined = format!("{rows:?}");
+        assert!(
+            joined.contains("Batch_Point_Get") && joined.contains("partition:p0,p1"),
+            "mode={mode:?}: expected Batch_Point_Get + partition:p0,p1 in {joined}"
+        );
     }
 
     // 3. Pre-open blocked cases: Fallback cleanly routes to PoC; Strict returns the blocked error.
@@ -6667,17 +6709,17 @@ fn partitioned_router_pre_open_guards_fallback_and_strict() {
             false,
         ),
         (
-            "dynamic",
+            "static",
             "EXPLAIN SELECT * FROM t_part_pk WHERE id = 5",
             true,
-            "D09.12",
+            "EXC.B",
             true,
         ),
         (
-            "dynamic",
+            "static",
             "SELECT * FROM t_part_pk WHERE id = 5",
             true,
-            "D09.12",
+            "EXC.B",
             false,
         ),
         (

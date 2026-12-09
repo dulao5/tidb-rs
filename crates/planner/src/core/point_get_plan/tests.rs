@@ -49,16 +49,20 @@ fn table() -> TableInfo {
 
 fn with_partitions(mut t: TableInfo) -> TableInfo {
     t.partition = Some(Box::new(PartitionInfo {
+        type_: tidb_parser::model::PartitionTypeRange,
+        expr: "`a`".to_owned(),
         enable: true,
         definitions: Some(vec![
             PartitionDefinition {
                 id: 101,
                 name: CIStr::new("p0"),
+                less_than: Some(vec!["10".to_owned()]),
                 ..Default::default()
             },
             PartitionDefinition {
                 id: 102,
                 name: CIStr::new("P1"),
+                less_than: Some(vec!["20".to_owned()]),
                 ..Default::default()
             },
         ]),
@@ -136,16 +140,20 @@ fn trivial_methods() {
 
 #[test]
 fn prune_partitions_and_explicit_partitions() {
+    crate::core::expression_rewriter::register_expression_hooks();
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+
     // No partitions: nothing to prune.
     let mut p = plan_of(table());
-    assert!(!p.prune_partitions(false).unwrap());
+    assert!(!p.prune_partitions(&ctx, None).unwrap());
 
     // _tidb_rowid + one explicit partition (a table without a clustered index).
     let mut t = with_partitions(table());
     t.pk_is_handle = false;
     let mut p = plan_of(t);
     p.partition_names = vec![CIStr::new("p1")];
-    assert!(!p.prune_partitions(false).unwrap());
+    assert!(!p.prune_partitions(&ctx, None).unwrap());
     assert_eq!(p.partition_idx, Some(1));
 
     // A global index reads the table ID.
@@ -154,24 +162,32 @@ fn prune_partitions_and_explicit_partitions() {
     let mut idx = (*t.indices.as_ref().unwrap()[0]).clone();
     idx.global = true;
     p.index_info = Some(Arc::new(idx));
-    assert!(!p.prune_partitions(false).unwrap());
+    assert!(!p.prune_partitions(&ctx, None).unwrap());
 
-    // Pruning by value: the partitioned table (D06.4 part 2).
+    // Pruning by value: handle=15 -> p1 (idx 1), handle=25 -> no match (dual, idx -1).
     let mut p = plan_of(t.clone());
-    assert_eq!(
-        blocked_by(&p.prune_partitions(false).unwrap_err()),
-        Some("D06.4")
-    );
+    p.handle = Some(Handle::Int(IntHandle(15)));
+    assert!(!p.prune_partitions(&ctx, None).unwrap());
+    assert_eq!(p.partition_idx, Some(1));
+
+    // With use_cache=false and partition_idx already set, PrunePartitions is a no-op.
     p.partition_idx = Some(0);
-    assert!(!p.prune_partitions(false).unwrap());
-    assert_eq!(
-        blocked_by(&p.prune_partitions(true).unwrap_err()),
-        Some("D06.4")
-    );
+    assert!(!p.prune_partitions(&ctx, None).unwrap());
+    assert_eq!(p.partition_idx, Some(0));
+
+    // With use_cache=true, PrunePartitions recomputes partition_idx from the handle.
+    let mut state = ctx.vars.stmt_ctx().plan_cache_tracker.save();
+    state.use_cache = true;
+    ctx.vars.stmt_ctx().plan_cache_tracker.restore(state);
+    assert!(!p.prune_partitions(&ctx, None).unwrap());
+    assert_eq!(p.partition_idx, Some(1));
+
+    // Out-of-range handle -> TableDual (Ok(true), partition_idx = Some(-1)).
+    p.handle = Some(Handle::Int(IntHandle(25)));
+    assert!(p.prune_partitions(&ctx, None).unwrap());
+    assert_eq!(p.partition_idx, Some(-1));
+
     // LoadTableStats of no matching partition loads nothing.
-    p.partition_idx = Some(-1);
-    let mut vars = SessionVars::new(Box::new(Acc));
-    let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
     p.load_table_stats(&ctx).unwrap();
     assert!(ctx.vars.stmt_ctx().get_used_stats_info(false).is_none());
 
@@ -183,11 +199,39 @@ fn prune_partitions_and_explicit_partitions() {
     assert!(!is_in_explicit_partitions(pi, 2, &[CIStr::new("p0")]));
     assert!(!is_in_explicit_partitions(None, 0, &[CIStr::new("p0")]));
     assert_eq!(
-        blocked_by(&get_hash_or_key_partition_column_name(&t).unwrap_err()),
-        Some("D06.4")
+        get_hash_or_key_partition_column_name(&ctx, &t).unwrap(),
+        None
+    );
+    struct SingleTableIS(Arc<TableInfo>);
+    impl crate::core::plan_cache_utils::InfoSchemaLookup for SingleTableIS {
+        fn table_by_name(&self, _: &CIStr, _: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            Ok(Arc::clone(&self.0))
+        }
+        fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            Ok((self.0.id == id).then(|| Arc::clone(&self.0)))
+        }
+        fn schema_name_by_id(&self, _: i64) -> Option<CIStr> {
+            Some(CIStr::new("test"))
+        }
+        fn schema_meta_version(&self) -> i64 {
+            1
+        }
+        fn snapshot(&self) -> Arc<dyn crate::core::plan_cache_utils::InfoSchemaLookup> {
+            Arc::new(SingleTableIS(Arc::clone(&self.0)))
+        }
+    }
+    let mut th = with_partitions(table());
+    th.partition.as_mut().unwrap().type_ = tidb_parser::model::PartitionTypeHash;
+    th.partition.as_mut().unwrap().num = 2;
+    let th_arc = Arc::new(th.clone());
+    let mut ctx_hash = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+    ctx_hash.domain_info_schema = Some(Arc::new(SingleTableIS(th_arc)));
+    assert_eq!(
+        get_hash_or_key_partition_column_name(&ctx_hash, &th).unwrap(),
+        Some(CIStr::new("a"))
     );
     assert_eq!(
-        get_hash_or_key_partition_column_name(&table()).unwrap(),
+        get_hash_or_key_partition_column_name(&ctx_hash, &table()).unwrap(),
         None
     );
 }
@@ -366,8 +410,10 @@ fn batch_of(t: TableInfo) -> BatchPointGetPlan {
 }
 
 fn prune(p: &BatchPointGetPlan) -> Result<(BatchPointGetValues, bool), Error> {
-    let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
-    p.prune_partitions_and_values(&sc, tidb_base::mysql::SQLMode(0), 0)
+    crate::core::expression_rewriter::register_expression_hooks();
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+    p.prune_partitions_and_values(&ctx, None)
 }
 
 #[test]
@@ -441,10 +487,9 @@ fn explain_shows_the_deduplicated_handles_of_the_build() {
         target_plan: Some(Arc::clone(&shared)),
         ..Default::default()
     };
-    let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
-    explain
-        .apply_target_build_writes(&sc, tidb_base::mysql::SQLMode(0), 0)
-        .unwrap();
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+    explain.apply_target_build_writes(&ctx).unwrap();
     let written = explain.target_plan.as_ref().unwrap();
     let bpg = written
         .as_any()
@@ -476,10 +521,28 @@ fn batch_prune_deduplicates_handles() {
     // The shared plan keeps its handles (N1).
     assert_eq!(p.handles.len(), 5);
 
-    // A partitioned table maps each handle to its partition (D06.4).
+    // A partitioned table maps each handle to its partition and drops out-of-range handles.
     let mut p = batch_of(with_partitions(table()));
-    p.handles = vec![Handle::Int(IntHandle(1))];
-    assert_eq!(blocked_by(&prune(&p).unwrap_err()), Some("D06.4"));
+    p.handles = [1, 15, 25]
+        .into_iter()
+        .map(|h| Handle::Int(IntHandle(h)))
+        .collect();
+    let (out, dual) = prune(&p).unwrap();
+    assert!(!dual);
+    assert_eq!(
+        out.handles
+            .iter()
+            .map(|h| h.int_value())
+            .collect::<Vec<_>>(),
+        vec![1, 15]
+    );
+    assert_eq!(out.partition_idxs, vec![0, 1]);
+
+    // All handles out of range -> TableDual.
+    p.handles = vec![Handle::Int(IntHandle(25))];
+    let (out, dual) = prune(&p).unwrap();
+    assert!(dual);
+    assert!(out.partition_idxs.is_empty());
 }
 
 #[test]
@@ -499,18 +562,32 @@ fn batch_prune_drops_null_index_values() {
     let got: Vec<i64> = out.index_values.iter().map(|v| v[0].get_int64()).collect();
     assert_eq!(got, vec![1, 2]);
 
-    // The partitioned table: values are mapped to partitions (D06.4) ...
-    let t = with_partitions(table());
+    // The partitioned table (partitioned on `b`): values are mapped to partitions ...
+    let mut t = with_partitions(table());
+    t.partition.as_mut().unwrap().expr = "`b`".to_owned();
     let mut p = batch_of(t.clone());
     p.index_info = Some(Arc::clone(&t.indices.as_ref().unwrap()[0]));
-    p.index_values = vec![vec![tidb_types::datum::new_int_datum(1)]];
-    assert_eq!(blocked_by(&prune(&p).unwrap_err()), Some("D06.4"));
+    p.index_values = vec![
+        vec![tidb_types::datum::new_int_datum(1)],
+        vec![tidb_types::datum::new_int_datum(15)],
+        vec![tidb_types::datum::new_int_datum(25)],
+    ];
+    let (out, dual) = prune(&p).unwrap();
+    assert!(!dual);
+    assert_eq!(
+        out.index_values
+            .iter()
+            .map(|v| v[0].get_int64())
+            .collect::<Vec<_>>(),
+        vec![1, 15]
+    );
+    assert_eq!(out.partition_idxs, vec![0, 1]);
     // ... unless the index is global, which reads the table ID.
     let mut idx = (*t.indices.as_ref().unwrap()[0]).clone();
     idx.global = true;
     p.index_info = Some(Arc::new(idx));
     let (out, _) = prune(&p).unwrap();
-    assert_eq!(out.index_values.len(), 1);
+    assert_eq!(out.index_values.len(), 3);
 }
 
 #[test]

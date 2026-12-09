@@ -440,18 +440,20 @@ fn plan_and_explain(
     let OptimizedPlan::Physical(plan) = opt_plan else {
         panic!("expected Physical plan for {sql}");
     };
-    let explain_plan = Explain {
+    let mut explain_plan = Explain {
         target_plan: Some(plan.clone()),
         format: "brief".to_owned(),
         ..Default::default()
     };
+    explain_plan.apply_target_build_writes(&ctx)?;
     let rows = explain_plan.render_result(&ctx)?;
+    let target = explain_plan.target_plan.unwrap_or(plan);
     let explain = rows
         .into_iter()
         .map(|r| r.join("\t"))
         .collect::<Vec<_>>()
         .join("\n");
-    let (norm, _) = normalize_plan(&ctx, &plan);
+    let (norm, _) = normalize_plan(&ctx, &target);
     Ok((explain, norm))
 }
 
@@ -597,7 +599,7 @@ fn static_mode_missing_stats_and_fast_plan_guards_stop_before_open() {
     .unwrap_err();
     assert_eq!(blocked_by(&err_hint), Some("EXC.B"), "got: {err_hint}");
 
-    // 4. Partitioned PointGet fast plan gated in PART2: EXC.B in static, D09.12 in dynamic
+    // 4. Partitioned PointGet fast plan: EXC.B in static, dynamic prunes to p0 / p1 / dual.
     let err_pg_static =
         plan_and_explain(&is, "SELECT * FROM t_range_pk WHERE id = 5", "static", true).unwrap_err();
     assert_eq!(
@@ -606,14 +608,71 @@ fn static_mode_missing_stats_and_fast_plan_guards_stop_before_open() {
         "got: {err_pg_static}"
     );
 
-    let err_pg_dyn = plan_and_explain(
+    let (ex_pg_p0, norm_pg_p0) = plan_and_explain(
         &is,
         "SELECT * FROM t_range_pk WHERE id = 5",
         "dynamic",
         true,
     )
-    .unwrap_err();
-    assert_eq!(blocked_by(&err_pg_dyn), Some("D09.12"), "got: {err_pg_dyn}");
+    .unwrap();
+    assert!(ex_pg_p0.contains("Point_Get"), "got:\n{ex_pg_p0}");
+    assert!(ex_pg_p0.contains("partition:p0"), "got:\n{ex_pg_p0}");
+    let (ex_pg_p1, norm_pg_p1) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range_pk WHERE id = 15",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_pg_p1.contains("partition:p1"), "got:\n{ex_pg_p1}");
+    assert_eq!(norm_pg_p0, norm_pg_p1);
+    let (ex_pg_dual, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range_pk PARTITION (p0) WHERE id = 15",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_pg_dual.contains("partition:dual"), "got:\n{ex_pg_dual}");
+
+    // RANGE PK (`PARTITION BY RANGE (id)`) with IN (5, 15): `new_batch_point_get_plan` builds a
+    // `BatchPointGetPlan` and `apply_target_build_writes` populates `partition:p0,p1`.
+    let (ex_in, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range_pk WHERE id IN (5, 15)",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_in.contains("Batch_Point_Get"), "got:\n{ex_in}");
+    assert!(ex_in.contains("partition:p0,p1"), "got:\n{ex_in}");
+    let (ex_bpg_dual, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range_pk PARTITION (p0) WHERE id IN (15, 25)",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    // With explicit PARTITION (p0), tryWhereIn2BatchPointGet returns nil and CBO find_best_task
+    // skips BatchPointGet under dynamic pruning (Go find_best_task.go:1946), producing TableReader
+    // with partition:dual.
+    assert!(ex_bpg_dual.contains("TableReader"), "got:\n{ex_bpg_dual}");
+    assert!(
+        ex_bpg_dual.contains("partition:dual"),
+        "got:\n{ex_bpg_dual}"
+    );
+
+    // ORDER BY on partitioned IN (...) goes through CBO TableReader (not BatchPointGet) and sets
+    // by_items for cross-partition merge-sort (Go find_best_task.go:1946, 3162).
+    let (ex_ord, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range_pk WHERE id IN (5, 15) ORDER BY id DESC LIMIT 1",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_ord.contains("TableReader"), "got:\n{ex_ord}");
+    assert!(ex_ord.contains("partition:all"), "got:\n{ex_ord}");
 
     // Sanity: ensure mock_table_from_meta works with partitioned table
     let _ = mock_table_from_meta(is.by_name["t_range"].clone());
@@ -723,17 +782,39 @@ fn in_list_and_cbo_point_get_guards_match_go() {
     assert!(ex_list_in.contains("TableReader"), "got:\n{ex_list_in}");
     assert!(ex_list_in.contains("partition:p0,p1"), "got:\n{ex_list_in}");
 
-    // RANGE PK (`PARTITION BY RANGE (id)`) and HASH PK (`PARTITION BY HASH (id)`) both have
-    // `part_expr.expr == Some(Column(id))`, so `new_batch_point_get_plan` builds a
-    // `BatchPointGetPlan` in `try_fast_plan` and stops at PART2's `check_partitioned_fast_plan`
-    // `D09.12` guard.
-    for sql in [
+    // RANGE PK (`PARTITION BY RANGE (id)`) and HASH PK (`PARTITION BY HASH (id)`) both build
+    // `BatchPointGetPlan` in `try_fast_plan` and render pruned partitions via `apply_target_build_writes`.
+    let (ex_range_bpg, _) = plan_and_explain(
+        &is,
         "SELECT * FROM t_range_pk WHERE id IN (1, 5)",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(
+        ex_range_bpg.contains("Batch_Point_Get"),
+        "got:\n{ex_range_bpg}"
+    );
+    assert!(
+        ex_range_bpg.contains("partition:p0"),
+        "got:\n{ex_range_bpg}"
+    );
+
+    let (ex_hash_bpg, _) = plan_and_explain(
+        &is,
         "SELECT * FROM t_hash_pk WHERE id IN (1, 2)",
-    ] {
-        let err = plan_and_explain(&is, sql, "dynamic", true).unwrap_err();
-        assert_eq!(blocked_by(&err), Some("D09.12"), "{sql}: {err}");
-    }
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(
+        ex_hash_bpg.contains("Batch_Point_Get"),
+        "got:\n{ex_hash_bpg}"
+    );
+    assert!(
+        ex_hash_bpg.contains("partition:p1,p2"),
+        "got:\n{ex_hash_bpg}"
+    );
 
     // CBO multi-point queries on partitioned PK under dynamic pruning (PARTITION (...) or ORDER BY)
     // must set can_convert_point_get = false (Go find_best_task.go:1946-1948) and plan TableReader.

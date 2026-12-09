@@ -48,12 +48,12 @@ use tidb_types::field_name::NameSlice;
 
 /// The records answered by each boundary stub, and Go's outcome for them.
 ///
-/// - D06.4: partitioned-table partition expression check;
+/// - D09.12: global unique index on a partitioned table (guarded pre-`open()`);
 /// - D10.1: `PhysicalTableDual`;
 /// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
 ///   get and for a batch point get.
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
-    ("D09.12", "Point_Get", 22),
+    ("D09.12", "Point_Get", 5),
     ("D10.1", "TableDual", 62),
     ("D10.9", "Batch_Point_Get", 23),
     ("D10.9", "Point_Get", 39),
@@ -361,7 +361,8 @@ fn spec_out(h: &Handle) -> Value {
 
 /// Go's fpBatchOut: the batch point get plan (VSJ-06), then what `PrunePartitionsAndValues`
 /// gives the executor builder.
-fn batch_out(p: &BatchPointGetPlan, vars: &SessionVars) -> Value {
+fn batch_out(p: &BatchPointGetPlan, ctx: &PlanCtx<'_>) -> Value {
+    let vars: &SessionVars = ctx.vars;
     let mut o = serde_json::Map::new();
     o.insert("tp".into(), json!("Batch_Point_Get"));
     o.insert("id".into(), json!(p.id()));
@@ -482,11 +483,7 @@ fn batch_out(p: &BatchPointGetPlan, vars: &SessionVars) -> Value {
                 .collect(),
         ),
     );
-    let prune = match p.prune_partitions_and_values(
-        vars.stmt_ctx(),
-        SQLMode(vars.sql_mode),
-        vars.connection_id,
-    ) {
+    let prune = match p.prune_partitions_and_values(ctx, None) {
         Ok((v, dual)) => json!({
             "handles": v.handles.iter().map(spec_out).collect::<Vec<_>>(),
             "index_values": rows_out(&v.index_values),
@@ -517,6 +514,7 @@ enum Outcome {
 }
 
 fn run(rec: &Value) -> Outcome {
+    tidb_planner::core::expression_rewriter::register_expression_hooks();
     let args = rec["args"].as_array().unwrap();
     let sess = &args[1];
     collate::set_new_collation_enabled_for_test(sess["nc"].as_bool().unwrap());
@@ -608,7 +606,6 @@ fn run(rec: &Value) -> Outcome {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         try_fast_plan(&mut ctx, &node)
     }));
-    drop(ctx);
     let p = match res {
         Err(_) => return Outcome::Value(json!({"p": {"panic": true}})),
         Ok(Err(e)) => {
@@ -620,16 +617,17 @@ fn run(rec: &Value) -> Outcome {
         Ok(Ok(None)) => Value::Null,
         Ok(Ok(Some(p))) => {
             if let Some(bp) = p.as_any().downcast_ref::<BatchPointGetPlan>() {
-                batch_out(bp, &vars)
+                batch_out(bp, &ctx)
             } else {
                 let pg = p
                     .as_any()
                     .downcast_ref::<PointGetPlan>()
                     .expect("a point get");
-                plan_out(pg, &vars)
+                plan_out(pg, ctx.vars)
             }
         }
     };
+    drop(ctx);
     let w: Vec<Value> = vars
         .stmt_ctx()
         .get_warnings()

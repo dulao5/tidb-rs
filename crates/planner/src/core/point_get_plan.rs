@@ -23,10 +23,9 @@
 //!   text (`ExplainInfo`, `OperatorInfo`; `AccessObject` in `access_object.rs`) is ported
 //!   with the join EXPLAIN (VSJ-07).
 //! - **Not ported here (stubs):** point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual`
-//!   for an impossible condition (`blocked-by:D10.1`); the optimizer trace of the fast plan (`blocked-by:D10.9`);
-//!   partition pruning by value and the partition expression of a batch point get
-//!   (`blocked-by:D06.4`). (The latest-schema index check of `FOR UPDATE` / read-committed
-//!   sessions goes through the domain accessor, `domainmisc::get_latest_index_info`.)
+//!   for an impossible condition (`blocked-by:D10.1`); the optimizer trace of the fast plan (`blocked-by:D10.9`).
+//!   (The latest-schema index check of `FOR UPDATE` / read-committed sessions goes through the
+//!   domain accessor, `domainmisc::get_latest_index_info`.)
 
 #![allow(non_upper_case_globals)]
 
@@ -48,6 +47,7 @@ use tidb_expression::expression::{EvalState, ExprRef};
 use tidb_expression::util::param_marker_expression;
 use tidb_expression::{Column, Schema, new_schema};
 use tidb_infoschema::metadef::is_mem_db;
+use tidb_infoschema::table::{ErrNoPartitionForGivenValue, PartitionedTable, TableRef};
 use tidb_kv::key::{Handle, IntHandle, new_handle_map};
 use tidb_model::{
     ColumnInfo, ExtraHandleName, ExtraRowChecksumID, IndexInfo, PartitionInfo, StatePublic,
@@ -59,7 +59,7 @@ use tidb_parser::ast::{
 };
 use tidb_parser::auth::get_user_and_host_name;
 use tidb_parser::gocharset::CollationBin;
-use tidb_parser::model::CIStr;
+use tidb_parser::model::{CIStr, PartitionTypeHash, PartitionTypeKey};
 use tidb_parser::types::{ETString, FieldType};
 use tidb_sessionctx::stmtctx::{StatementContext, TableEntry};
 use tidb_sessionctx::variable::session::SessionVars;
@@ -460,13 +460,12 @@ impl PointGetPlan {
 
     /// PrunePartitions will check which partition to use
     /// returns true if no matching partition
-    ///
-    /// `use_cache` is `p.SCtx().GetSessionVars().StmtCtx.UseCache()` (`M-CTX`). Pruning by the
-    /// handle or index values needs the partitioned table (`GetPartitionIdxByRow`, D06.4 part
-    /// 2) and, for non-binary collations, the ranger (D10.4): those branches are a boundary
-    /// stub.
-    // go: PointGetPlan.PrunePartitions L2 (pruning by value is blocked-by:D06.4: GetPartitionedTable / GetPartitionIdxByRow)
-    pub fn prune_partitions(&mut self, use_cache: bool) -> Result<bool, Error> {
+    // go: PointGetPlan.PrunePartitions L1 [M-CTX]
+    pub fn prune_partitions(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        pt_override: Option<&dyn PartitionedTable>,
+    ) -> Result<bool, Error> {
         let Some(pi) = self.tbl_info.get_partition_info() else {
             return Ok(false);
         };
@@ -494,16 +493,106 @@ impl PointGetPlan {
         //    - This should NOT be cached and should already be having PartitionIdx set!
         // 2) Converted to PointGet from checkTblIndexForPointPlan
         //    and it does not have the PartitionIdx set
-        if !use_cache && self.partition_idx.is_some() {
+        if !ctx.vars.stmt_ctx().plan_cache_tracker.use_cache() && self.partition_idx.is_some() {
             return Ok(false);
         }
-        // is.TableByID(...).GetPartitionedTable(), then GetPartitionIdxByRow of the handle or
-        // the index values (via the ranger for non-binary collations).
-        // glue: blocked-by:D06.4 (GetPartitionIdxByRow of the partitioned table)
-        Err(blocked(
-            "D06.4",
-            "partition pruning of a point get (GetPartitionIdxByRow)",
-        ))
+        let owned_tbl: Option<TableRef>;
+        let pt: &dyn PartitionedTable = if let Some(pt) = pt_override {
+            pt
+        } else {
+            let tbl = match ctx.domain_info_schema.as_deref() {
+                Some(is) => is.full_table_by_id(self.tbl_info.id)?,
+                None => tidb_infoschema::table::mock_table_from_meta(Arc::clone(&self.tbl_info)),
+            };
+            let Some(tbl) = tbl else {
+                return Err(tidb_base::errors::new(format!(
+                    "table {} not found",
+                    self.tbl_info.id
+                )));
+            };
+            owned_tbl = Some(tbl);
+            owned_tbl
+                .as_ref()
+                .unwrap()
+                .get_partitioned_table()
+                .ok_or_else(|| {
+                    tidb_base::errors::new(format!("table {} is not partitioned", self.tbl_info.id))
+                })?
+        };
+        let mut row = vec![Datum::default(); sl(&self.tbl_info.columns).len()];
+        if self.handle_constant.is_none() && !self.index_values.is_empty() {
+            let mut owned_index_values: Option<Vec<Datum>> = None;
+            // If the plan is created via the fast path, `IdxCols` will be nil here,
+            // and the fast path does not convert the values to `sortKey`.
+            for col in &self.idx_cols {
+                // TODO: We could check whether `col` belongs to the partition columns to avoid unnecessary ranger building.
+                if !collate::is_bin_collation(col.ret_type.get_collate()) {
+                    // If a non-binary collation is used, the values in `p.IndexValues` are sort keys and cannot be used for partition pruning.
+                    let rctx = ctx.ranger_ctx();
+                    let r = crate::ranger::detacher::detach_cond_and_build_range_for_partition(
+                        &rctx,
+                        &self.access_conditions,
+                        &self.idx_cols,
+                        &self.idx_col_lens,
+                        ctx.vars.range_max_size,
+                    )?;
+                    if r.ranges.len() != 1 || !r.ranges[0].is_point(&rctx) {
+                        return Err(tidb_base::errors::new(
+                            "internal error, build ranger for PointGet failed",
+                        ));
+                    }
+                    owned_index_values = Some(r.ranges[0].low_val.clone());
+                    break;
+                }
+            }
+            let index_values: &[Datum] = owned_index_values
+                .as_deref()
+                .unwrap_or(self.index_values.as_slice());
+            if let Some(idx_info) = &self.index_info {
+                for (i, ic) in sl(&idx_info.columns).iter().enumerate() {
+                    // TODO: Skip copying non-partitioning columns?
+                    row[ic.offset as usize] = index_values[i].clone();
+                }
+            }
+        } else {
+            let h = self.handle.as_ref().expect("PointGetPlan handle");
+            let d_val = if self.unsigned_handle {
+                tidb_types::datum::new_uint_datum(h.int_value() as u64)
+            } else {
+                tidb_types::datum::new_int_datum(h.int_value())
+            };
+            row[self.handle_col_offset] = d_val;
+        }
+        let eval_ctx = ctx.eval_ctx();
+        let (part_idx, err) = match pt.get_partition_idx_by_row(eval_ctx.as_ref(), &row) {
+            Ok(idx) => (idx, None),
+            Err(e) => (-1, Some(e)),
+        };
+        if let Some(ref e) = err
+            && blocked_by(e).is_some()
+        {
+            return Err(e.clone());
+        }
+        let (part_idx, err) = pt
+            .meta()
+            .partition
+            .as_ref()
+            .map(|p| p.replace_with_overlapping_partition_idx(part_idx, err))
+            .unwrap_or((part_idx, None));
+        let no_match = !is_in_explicit_partitions(Some(pi), part_idx, &self.partition_names);
+        if err.is_some() || no_match || part_idx < 0 {
+            // TODO: check BatchPointGet as well!
+            self.partition_idx = Some(-1);
+            if let Some(e) = err {
+                if ErrNoPartitionForGivenValue.equal(&e) || no_match {
+                    return Ok(true);
+                }
+                return Err(e);
+            }
+            return Ok(true);
+        }
+        self.partition_idx = Some(part_idx);
+        Ok(false)
     }
 }
 
@@ -858,35 +947,60 @@ impl BatchPointGetPlan {
     }
 
     /// Map each index value to Partition ID
-    ///
-    /// Needs the partitioned table of the info schema (`GetPartitionIdxByRow`, D06.4 part 2).
-    /// A batch point get of a partitioned table stops before it is built (in
-    /// `newBatchPointGetPlan` and in `FindBestTask`, D09.12), so no plan reaches this.
-    // glue: stub of BatchPointGetPlan.getPartitionIdxs, blocked-by:D06.4 (GetPartitionIdxByRow of the partitioned table)
-    fn get_partition_idxs(&self) -> Result<Vec<isize>, Error> {
-        Err(blocked(
-            "D06.4",
-            "partition pruning of a batch point get (GetPartitionIdxByRow)",
-        ))
+    // go: BatchPointGetPlan.getPartitionIdxs L1 [M-CTX]
+    fn get_partition_idxs(
+        &self,
+        ctx: &PlanCtx<'_>,
+        pt: &dyn PartitionedTable,
+        rows: &[Vec<Datum>],
+    ) -> Result<Vec<isize>, Error> {
+        let Some(idx_info) = &self.index_info else {
+            return Ok(Vec::new());
+        };
+        let pi = pt
+            .meta()
+            .get_partition_info()
+            .expect("BatchPointGetPlan.getPartitionIdxs requires partitioned table");
+        let idx_cols = sl(&idx_info.columns);
+        let mut r = vec![Datum::default(); pt.cols().len()];
+        let mut idxs = Vec::with_capacity(rows.len());
+        let eval_ctx = ctx.eval_ctx();
+        for row in rows {
+            for (j, d) in row.iter().enumerate() {
+                r[idx_cols[j].offset as usize] = d.clone();
+            }
+            let (p_idx, err) = match pt.get_partition_idx_by_row(eval_ctx.as_ref(), &r) {
+                Ok(idx) => (idx, None),
+                Err(e) => (-1, Some(e)),
+            };
+            if let Some(ref e) = err
+                && blocked_by(e).is_some()
+            {
+                return Err(e.clone());
+            }
+            let (p_idx, err) = pi.replace_with_overlapping_partition_idx(p_idx, err);
+            if err.is_some() {
+                // Skip on any error, like No matching partition, overflow etc.
+                idxs.push(-1);
+                continue;
+            }
+            idxs.push(p_idx);
+        }
+        Ok(idxs)
     }
 
     /// PrunePartitionsAndValues will check which partition to use
     /// returns:
-    /// slice of non-duplicated handles (or nil if IndexValues is used)
+    /// slice of non-duplicated handles (or empty if IndexValues is used)
     /// true if no matching partition (TableDual plan can be used)
     ///
     /// Go writes the pruned `Handles` / `IndexValues` / `PartitionIdxs` into the plan; the plan
-    /// is shared (N1 §3.4), so they go into the returned [`BatchPointGetValues`] (its
-    /// `handles` are Go's returned handles, empty for Go's nil). `sc`, `sql_mode` and
-    /// `connection_id` are what `EncodeUniqueIndexValuesForKey` reads from the session
-    /// (`M-CTX`). Mapping a value to its partition needs the partitioned table (D06.4): those
-    /// branches are a boundary stub.
-    // go: BatchPointGetPlan.PrunePartitionsAndValues L2 (returns the pruned values instead of writing the shared plan, N1; mapping values to partitions is blocked-by:D06.4)
+    /// is shared (N1 §3.4), so they go into the returned [`BatchPointGetValues`].
+    // go: BatchPointGetPlan.PrunePartitionsAndValues L2 (returns the pruned values instead of writing the shared plan, N1)
     pub fn prune_partitions_and_values(
         &self,
-        sc: &StatementContext,
-        sql_mode: tidb_base::mysql::SQLMode,
-        connection_id: u64,
+        ctx: &PlanCtx<'_>,
+        pt_override: Option<&dyn PartitionedTable>,
     ) -> Result<(BatchPointGetValues, bool), Error> {
         let mut pi = self.tbl_info.get_partition_info();
         if self.index_info.as_ref().is_some_and(|i| i.global) {
@@ -903,22 +1017,78 @@ impl BatchPointGetPlan {
         if pi.is_some() && !self.single_partition {
             out.partition_idxs.clear();
         }
+
+        // glue: resolve PartitionedTable from optional executor override or domain InfoSchema
+        fn resolve_pt<'a>(
+            ctx: &PlanCtx<'_>,
+            tbl_info: &Arc<TableInfo>,
+            pt_override: Option<&'a dyn PartitionedTable>,
+            owned: &'a mut Option<TableRef>,
+        ) -> Result<&'a dyn PartitionedTable, Error> {
+            if let Some(pt) = pt_override {
+                return Ok(pt);
+            }
+            let tbl = match ctx.domain_info_schema.as_deref() {
+                Some(is) => is.full_table_by_id(tbl_info.id)?,
+                None => tidb_infoschema::table::mock_table_from_meta(Arc::clone(tbl_info)),
+            };
+            let Some(tbl) = tbl else {
+                return Err(tidb_base::errors::new(format!(
+                    "table {} not found",
+                    tbl_info.id
+                )));
+            };
+            *owned = Some(tbl);
+            owned
+                .as_ref()
+                .unwrap()
+                .get_partitioned_table()
+                .ok_or_else(|| {
+                    tidb_base::errors::new(format!("table {} is not partitioned", tbl_info.id))
+                })
+        }
+
         if let Some(idx_info) = &self.index_info
             && !(self.tbl_info.is_common_handle && idx_info.primary)
         {
             // For all x, 'x IN (null)' evaluate to null, so the query get no result.
             out.index_values
                 .retain(|idx_vals| !tidb_types::datum::datums_contain_null(idx_vals));
-            if pi.is_some() {
-                // partIdxs := p.getPartitionIdxs(sctx), then the values that match no
-                // partition (or another one) are removed: the mapping is a boundary stub.
-                let Err(err) = self.get_partition_idxs() else {
-                    unreachable!("getPartitionIdxs is a boundary stub (D06.4)");
-                };
-                return Err(err);
+            if let Some(pi) = pi {
+                let mut owned = None;
+                let pt = resolve_pt(ctx, &self.tbl_info, pt_override, &mut owned)?;
+                let mut part_idxs = self.get_partition_idxs(ctx, pt, &out.index_values)?;
+                let mut partitions_found = 0usize;
+                for idx in &mut part_idxs {
+                    if *idx < 0
+                        || (self.single_partition && *idx != self.partition_idxs[0])
+                        || !is_in_explicit_partitions(Some(pi), *idx, &self.partition_names)
+                    {
+                        *idx = -1;
+                    } else {
+                        partitions_found += 1;
+                    }
+                }
+                if partitions_found == 0 {
+                    return Ok((out, true));
+                }
+                let mut new_vals = Vec::with_capacity(partitions_found);
+                for (val, idx) in out.index_values.into_iter().zip(part_idxs) {
+                    if idx >= 0 {
+                        new_vals.push(val);
+                        if !self.single_partition {
+                            out.partition_idxs.push(idx);
+                        }
+                    }
+                }
+                out.index_values = new_vals;
             }
             return Ok((out, false));
         }
+
+        let sc = ctx.vars.stmt_ctx();
+        let sql_mode = tidb_base::mysql::SQLMode(ctx.vars.sql_mode);
+        let connection_id = ctx.vars.connection_id;
         let mut handles: Vec<Handle> = Vec::with_capacity(self.handles.len());
         let mut dedup = new_handle_map::<bool>();
         if self.index_info.is_none() {
@@ -929,14 +1099,59 @@ impl BatchPointGetPlan {
                 dedup.set(handle, true);
                 handles.push(handle.clone());
             }
-            if pi.is_some() {
-                // is.TableByID(...).(table.PartitionedTable), then GetPartitionIdxByRow of
-                // each handle.
-                // glue: blocked-by:D06.4 (GetPartitionIdxByRow of the partitioned table)
-                return Err(blocked(
-                    "D06.4",
-                    "partition pruning of a batch point get (GetPartitionIdxByRow)",
-                ));
+            if let Some(pi) = pi {
+                let mut owned = None;
+                let pt = resolve_pt(ctx, &self.tbl_info, pt_override, &mut owned)?;
+                let eval_ctx = ctx.eval_ctx();
+                let mut r = vec![Datum::default(); self.handle_col_offset + 1];
+                let cols = sl(&self.tbl_info.columns);
+                let is_unsigned = has_unsigned_flag(cols[self.handle_col_offset].get_flag());
+                let mut part_idxs = Vec::with_capacity(handles.len());
+                let mut partitions_found = 0usize;
+                for handle in &handles {
+                    r[self.handle_col_offset] = if is_unsigned {
+                        tidb_types::datum::new_uint_datum(handle.int_value() as u64)
+                    } else {
+                        tidb_types::datum::new_int_datum(handle.int_value())
+                    };
+                    let (p_idx, err) = match pt.get_partition_idx_by_row(eval_ctx.as_ref(), &r) {
+                        Ok(idx) => (idx, None),
+                        Err(e) => (-1, Some(e)),
+                    };
+                    if let Some(ref e) = err
+                        && blocked_by(e).is_some()
+                    {
+                        return Err(e.clone());
+                    }
+                    let (mut p_idx, err) = pi.replace_with_overlapping_partition_idx(p_idx, err);
+                    if let Some(e) = err {
+                        if ErrNoPartitionForGivenValue.equal(&e) {
+                            p_idx = -1;
+                        } else {
+                            return Err(e);
+                        }
+                    } else if !is_in_explicit_partitions(Some(pi), p_idx, &self.partition_names)
+                        || (self.single_partition && self.partition_idxs[0] != p_idx)
+                    {
+                        p_idx = -1;
+                    } else if p_idx >= 0 {
+                        partitions_found += 1;
+                    }
+                    part_idxs.push(p_idx);
+                }
+                if partitions_found == 0 {
+                    return Ok((out, true));
+                }
+                let mut new_handles = Vec::with_capacity(partitions_found);
+                for (h, idx) in handles.into_iter().zip(part_idxs) {
+                    if idx >= 0 {
+                        new_handles.push(h);
+                        if !self.single_partition {
+                            out.partition_idxs.push(idx);
+                        }
+                    }
+                }
+                handles = new_handles;
             }
             out.handles = handles;
         } else {
@@ -976,13 +1191,33 @@ impl BatchPointGetPlan {
             let mut used = used_values.into_iter();
             out.index_values
                 .retain(|_| used.next().expect("one flag per value"));
-            if pi.is_some() {
-                // partIdxs := p.getPartitionIdxs(sctx), then the handles and values of other
-                // partitions are removed: the mapping is a boundary stub.
-                let Err(err) = self.get_partition_idxs() else {
-                    unreachable!("getPartitionIdxs is a boundary stub (D06.4)");
-                };
-                return Err(err);
+            if let Some(pi) = pi {
+                let mut owned = None;
+                let pt = resolve_pt(ctx, &self.tbl_info, pt_override, &mut owned)?;
+                let part_idxs = self.get_partition_idxs(ctx, pt, &out.index_values)?;
+                let mut new_handles = Vec::with_capacity(handles.len());
+                let mut new_vals = Vec::with_capacity(out.index_values.len());
+                let mut partitions_found = 0usize;
+                for ((h, val), idx) in handles.into_iter().zip(out.index_values).zip(part_idxs) {
+                    if idx < 0
+                        || (self.single_partition && idx != self.partition_idxs[0])
+                        || !is_in_explicit_partitions(Some(pi), idx, &self.partition_names)
+                    {
+                        continue;
+                    }
+                    if !self.single_partition {
+                        out.partition_idxs.push(idx);
+                    }
+                    new_handles.push(h);
+                    new_vals.push(val);
+                    partitions_found += 1;
+                }
+                if partitions_found == 0 {
+                    out.index_values = new_vals;
+                    return Ok((out, true));
+                }
+                handles = new_handles;
+                out.index_values = new_vals;
             }
             out.handles = handles;
         }
@@ -991,17 +1226,15 @@ impl BatchPointGetPlan {
 
     /// Writes what `PrunePartitionsAndValues` writes into Go's plan: the non-NULL index
     /// values that match a row, the pruned partition indexes, and (on the handle path only,
-    /// Go's `p.Handles = handles`) the de-duplicated handles. Only a plan nothing else shares
-    /// may be written (N1 §3.4): the EXPLAIN of a statement writes a private copy, as Go's
-    /// `buildExplain` writes the target plan by building its executor.
+    /// Go's `p.Handles = handles` when not table-dual) the de-duplicated handles.
     // glue: the plan writes of BatchPointGetPlan.PrunePartitionsAndValues (the values are returned instead, N1 §3.4)
-    pub fn set_pruned_values(&mut self, values: BatchPointGetValues) {
+    pub fn set_pruned_values(&mut self, values: BatchPointGetValues, is_table_dual: bool) {
         let BatchPointGetValues {
             handles,
             index_values,
             partition_idxs,
         } = values;
-        if self.index_info.is_none() {
+        if !is_table_dual && self.index_info.is_none() {
             self.handles = handles;
         }
         self.index_values = index_values;
@@ -1031,23 +1264,25 @@ pub fn is_in_explicit_partitions(pi: Option<&PartitionInfo>, idx: isize, names: 
     false
 }
 
-/// Pre-`open()` guards for partitioned tables in `try_fast_plan` (A3 `PART2`):
+/// Pre-`open()` guards for partitioned tables in `try_fast_plan` (A3 `PART3`):
 /// 1. Static pruning mode (`EXC.B`, B1);
-/// 2. Partitioned fast-plan gate (`D09.12`) until `PART3` wires `PrunePartitions` /
-///    `PrunePartitionsAndValues` and `Explain::apply_target_build_writes`.
-// glue: pre-open partitioned fast-plan guard (A3 PART2)
-fn check_partitioned_fast_plan(ctx: &PlanCtx<'_>, tbl_info: &TableInfo) -> Result<(), Error> {
+/// 2. Global index on partitioned table (`D09.12`).
+// glue: pre-open partitioned fast-plan guard (A3 PART3)
+fn check_partitioned_fast_plan(
+    ctx: &PlanCtx<'_>,
+    tbl_info: &TableInfo,
+    index_info: Option<&IndexInfo>,
+) -> Result<(), Error> {
     if tbl_info.get_partition_info().is_none() {
         return Ok(());
     }
     if !ctx.vars.is_dynamic_partition_prune_enabled() {
         return Err(blocked("EXC.B", "static partition pruning mode (B1)"));
     }
-    // glue: blocked-by:D09.12 (partitioned fast plan gated until PART3 wires PrunePartitions & apply_target_build_writes)
-    Err(blocked(
-        "D09.12",
-        "partitioned table fast plan (PointGet/BatchPointGet)",
-    ))
+    if index_info.is_some_and(|i| i.global) {
+        return Err(blocked("D09.12", "global index on partitioned table"));
+    }
+    Ok(())
 }
 
 /// TryFastPlan tries to use the PointGetPlan for the query.
@@ -1173,9 +1408,9 @@ pub fn try_fast_plan(
             }
             if let Some(ref plan) = p {
                 if let Some(pg) = plan.as_any().downcast_ref::<PointGetPlan>() {
-                    check_partitioned_fast_plan(ctx, &pg.tbl_info)?;
+                    check_partitioned_fast_plan(ctx, &pg.tbl_info, pg.index_info.as_deref())?;
                 } else if let Some(bpg) = plan.as_any().downcast_ref::<BatchPointGetPlan>() {
-                    check_partitioned_fast_plan(ctx, &bpg.tbl_info)?;
+                    check_partitioned_fast_plan(ctx, &bpg.tbl_info, bpg.index_info.as_deref())?;
                 }
             }
             Ok(p)
@@ -2869,17 +3104,46 @@ pub fn build_handle_cols(
     new_int_handle_cols(handle_col)
 }
 
-/// The partition column of a hash / key partitioned table for the batch point get. Reading
-/// the partition expression needs the partitioned table (D06.4 part 2).
-// glue: stub of getHashOrKeyPartitionColumnName, blocked-by:D06.4 (the partition expression of a partitioned table)
-pub fn get_hash_or_key_partition_column_name(tbl: &TableInfo) -> Result<Option<CIStr>, Error> {
-    if tbl.get_partition_info().is_none() {
+/// The partition column of a hash / key partitioned table for the batch point get.
+// go: getHashOrKeyPartitionColumnName L1
+pub fn get_hash_or_key_partition_column_name(
+    ctx: &PlanCtx<'_>,
+    tbl: &TableInfo,
+) -> Result<Option<CIStr>, Error> {
+    let Some(pi) = tbl.get_partition_info() else {
+        return Ok(None);
+    };
+    if pi.type_ != PartitionTypeHash && pi.type_ != PartitionTypeKey {
         return Ok(None);
     }
-    Err(blocked(
-        "D06.4",
-        "the partition column of a hash / key partitioned table",
-    ))
+    let Some(is) = ctx.domain_info_schema.as_deref() else {
+        return Ok(None);
+    };
+    let Some(full_tbl) = is.full_table_by_id(tbl.id)? else {
+        return Ok(None);
+    };
+    let Some(pt) = full_tbl.get_partitioned_table() else {
+        return Ok(None);
+    };
+    let part_expr = pt.partition_expr()?;
+    if pi.type_ == PartitionTypeKey {
+        // used to judge whether the key partition contains only one field
+        let cols = sl(&pi.columns);
+        if cols.len() != 1 {
+            return Ok(None);
+        }
+        return Ok(Some(cols[0].clone()));
+    }
+    let Some(pe) = part_expr else {
+        return Ok(None);
+    };
+    let Some(orig) = &pe.orig_expr else {
+        return Ok(None);
+    };
+    if let Expr::Column(col_name) = orig.as_ref() {
+        return Ok(Some(CIStr::new(&col_name.name.o)));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ use tidb_expression::util::extract_cor_columns;
 use tidb_expression::{Column, Expr, ExprRef, Schema};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
 use tidb_infoschema::table::column::get_col_origin_default_value;
-use tidb_infoschema::table::{PhysicalTable, TableRef};
+use tidb_infoschema::table::{PartitionedTable, PhysicalTable, TableRef};
 use tidb_infoschema::tables::{find_primary_index, try_get_common_pk_column_ids};
 use tidb_kv::copr::StoreLabel;
 use tidb_kv::key::{Handle, KeyRange};
@@ -46,8 +46,8 @@ use tidb_kv::option::{
 };
 use tidb_kv::txn_scope_var::GlobalTxnScope;
 use tidb_model::{
-    ColumnInfo, ExtraHandleID, IndexColumn, TableCacheStatusDisable, TableInfo, TempTableLocal,
-    TempTableNone,
+    ColumnInfo, ExtraHandleID, IndexColumn, IndexInfo, TableCacheStatusDisable, TableInfo,
+    TempTableLocal, TempTableNone,
 };
 use tidb_planner::PhysicalKind;
 use tidb_planner::base::PhysicalPlan;
@@ -259,10 +259,7 @@ impl ExecutorBuilder {
                 ));
                 return None;
             };
-            return self
-                .build_table_reader(sctx, tr)
-                .await
-                .map(|e| Box::new(e) as Box<dyn Executor>);
+            return self.build_table_reader(sctx, tr).await;
         }
         if v.kind() == PhysicalKind::IndexReader {
             // b.buildIndexReader(v): `case *plannercore.PhysicalIndexReader`.
@@ -1186,16 +1183,12 @@ impl ExecutorBuilder {
         }
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
+        let plan_ctx = parts.plan_ctx(vars);
         let mut v = v.clone();
-        if let Err(err) = v.apply_target_build_writes(
-            vars.stmt_ctx(),
-            tidb_base::mysql::SQLMode(vars.sql_mode),
-            vars.connection_id,
-        ) {
+        if let Err(err) = v.apply_target_build_writes(&plan_ctx) {
             self.err = Some(err);
             return None;
         }
-        let plan_ctx = parts.plan_ctx(vars);
         let rendered = v.render_result_deferred(&plan_ctx);
         // Go returns a rendering error from Next, after the target plan ran. A boundary stub
         // (`blocked`) is returned here instead, before any executor opens, so the statement
@@ -2424,19 +2417,169 @@ pub fn assert_by_items_are_columns(by_items: &[ByItems]) {
     );
 }
 
+/// Pre-`open()` guard for global indexes on partitioned tables in `build_index_reader` and
+/// `build_index_look_up_reader` (plus `prepare_index_join_inner` in `PART4`).
+/// `getPartitionIDsAfterPruning` on global index read paths is out of scope for dynamic pruning MVP.
+// glue: pre-open global-index guard for partitioned IndexReader / IndexLookUpReader (A3 PART3)
+pub(crate) fn check_no_global_index(
+    tbl: &TableInfo,
+    index: Option<&IndexInfo>,
+) -> Result<(), Error> {
+    if tbl.get_partition_info().is_some() && index.is_some_and(|i| i.global) {
+        return Err(blocked("D09.12", "global index on partitioned table"));
+    }
+    Ok(())
+}
+
+/// Result of [`ExecutorBuilder::build_table_reader_inner`]: either a `TableReaderExecutor`
+/// or a zero-row `TableDualExec` when dynamic partition pruning eliminates every partition.
+// glue: typed variant of Go's buildTableReader return (TableReaderExecutor vs TableDualExec)
+pub enum TableReaderBuild {
+    Reader(Box<TableReaderExecutor>),
+    Dual(Box<TableDualExec>),
+}
+
+// go: fullRangePartition L1
+pub(crate) fn full_range_partition(idx_arr: &[isize]) -> bool {
+    idx_arr.len() == 1 && idx_arr[0] == tidb_planner::core::rule_partition_processor::FullRange
+}
+
+// go: partitionPruning L1
+pub(crate) fn partition_pruning_exec(
+    sctx: &mut dyn SessionContext,
+    tbl: &dyn PartitionedTable,
+    plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
+) -> Result<Vec<Arc<dyn PhysicalTable>>, Error> {
+    let (pruning_conds, partition_names, columns, column_names) = match plan_part_info {
+        Some(info) => (
+            info.pruning_conds.as_slice(),
+            info.partition_names.as_slice(),
+            info.columns.as_slice(),
+            &info.column_names,
+        ),
+        None => (
+            &[][..],
+            &[][..],
+            &[][..],
+            &tidb_types::field_name::NameSlice::default(),
+        ),
+    };
+    let idx_arr = {
+        let parts = sctx.get_plan_ctx();
+        let vars = sctx.get_session_vars_mut();
+        let plan_ctx = parts.plan_ctx(vars);
+        tidb_planner::core::partition_prune::partition_pruning(
+            &plan_ctx,
+            tbl,
+            pruning_conds,
+            partition_names,
+            columns,
+            column_names,
+        )?
+    };
+    let pi = tbl
+        .meta()
+        .get_partition_info()
+        .ok_or_else(|| Error::plain(format!("table {} is not partitioned", tbl.meta().id)))?;
+    let defs = pi.definitions.as_deref().unwrap_or(&[]);
+    if full_range_partition(&idx_arr) {
+        let mut ret = Vec::with_capacity(defs.len());
+        for def in defs {
+            let p = tbl.get_partition(def.id).ok_or_else(|| {
+                Error::plain(format!(
+                    "partition {} not found on table {}",
+                    def.id,
+                    tbl.meta().id
+                ))
+            })?;
+            ret.push(p);
+        }
+        Ok(ret)
+    } else {
+        let mut ret = Vec::with_capacity(idx_arr.len());
+        for &idx in &idx_arr {
+            let pid = defs[idx as usize].id;
+            let p = tbl.get_partition(pid).ok_or_else(|| {
+                Error::plain(format!(
+                    "partition {} not found on table {}",
+                    pid,
+                    tbl.meta().id
+                ))
+            })?;
+            ret.push(p);
+        }
+        Ok(ret)
+    }
+}
+
+// go: getPartitionIDsAfterPruning L1
+#[allow(dead_code)]
+pub(crate) fn get_partition_ids_after_pruning(
+    sctx: &mut dyn SessionContext,
+    tbl: &dyn PartitionedTable,
+    phys_plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
+) -> Result<HashSet<i64>, Error> {
+    let Some(info) = phys_plan_part_info else {
+        return Err(Error::plain(
+            "physPlanPartInfo in getPartitionIDsAfterPruning must not be nil",
+        ));
+    };
+    let idx_arr = {
+        let parts = sctx.get_plan_ctx();
+        let vars = sctx.get_session_vars_mut();
+        let plan_ctx = parts.plan_ctx(vars);
+        tidb_planner::core::partition_prune::partition_pruning(
+            &plan_ctx,
+            tbl,
+            &info.pruning_conds,
+            &info.partition_names,
+            &info.columns,
+            &info.column_names,
+        )?
+    };
+    let pi = tbl
+        .meta()
+        .get_partition_info()
+        .ok_or_else(|| Error::plain(format!("table {} is not partitioned", tbl.meta().id)))?;
+    let defs = pi.definitions.as_deref().unwrap_or(&[]);
+    if full_range_partition(&idx_arr) {
+        let mut ret = HashSet::with_capacity(defs.len());
+        for def in defs {
+            ret.insert(def.id);
+        }
+        Ok(ret)
+    } else {
+        let mut ret = HashSet::with_capacity(idx_arr.len());
+        for &idx in &idx_arr {
+            ret.insert(defs[idx as usize].id);
+        }
+        Ok(ret)
+    }
+}
+
 impl ExecutorBuilder {
-    /// buildTableReader builds a table reader executor. It first builds a no-range table
-    /// reader, and then updates its ranges from the table scan plan.
-    ///
-    /// Unsupported branches (TiFlash/MPP, static/dynamic partitioned tables, correlated
-    /// columns in access conditions, multi-group `grouped_ranges`) stop here before any
-    /// executor opens so the router can fall back cleanly (spec §11.1, §11.2).
-    // go: executorBuilder.buildTableReader L2 (A3 read-only table_reader_schema; TiFlash/MPP blocked-by:DEF.MPP; dynamic partition pruning blocked-by:D09.12; pre-Open fallback guards)
+    /// buildTableReader builds a table reader executor (or a zero-row [`TableDualExec`] when
+    /// dynamic partition pruning eliminates every partition).
+    // go: executorBuilder.buildTableReader L2 (A3 read-only table_reader_schema; TiFlash/MPP blocked-by:DEF.MPP; static partition blocked-by:D06.4; pre-Open fallback guards)
     pub async fn build_table_reader(
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &PhysicalTableReader,
-    ) -> Option<TableReaderExecutor> {
+    ) -> Option<Box<dyn Executor>> {
+        match self.build_table_reader_inner(sctx, v).await? {
+            TableReaderBuild::Reader(e) => Some(e),
+            TableReaderBuild::Dual(d) => Some(d),
+        }
+    }
+
+    /// Typed inner helper for [`ExecutorBuilder::build_table_reader`] (used by tests that attach
+    /// a [`SelectResultHook`] directly to [`TableReaderExecutor`]).
+    // glue: typed inner helper for buildTableReader
+    pub async fn build_table_reader_inner(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalTableReader,
+    ) -> Option<TableReaderBuild> {
         // Check TiFlash / MPP before mutating statement state so fallback leaves SessionVars clean.
         if v.store_type == TiFlash || v.read_req_type != Cop {
             // TiFlash / MPP / BatchCop TableReader is not ported (DEF.MPP).
@@ -2459,26 +2602,6 @@ impl ExecutorBuilder {
             self.err = Some(blocked(
                 "D06.4",
                 "static partitioned table read (PartitionedTable.GetPartition)",
-            ));
-            return None;
-        }
-        if sctx
-            .get_session_vars()
-            .stmt_ctx()
-            .use_dynamic_partition_prune()
-            && ts.table.get_partition_info().is_some()
-        {
-            // glue: stub, blocked-by:D09.12 (dynamic partition pruning in buildTableReader)
-            self.err = Some(blocked(
-                "D09.12",
-                "dynamic partition pruning in buildTableReader",
-            ));
-            return None;
-        }
-        if ts.grouped_ranges.len() > 1 {
-            self.err = Some(blocked(
-                "D07.3",
-                "distsql.NewSortedSelectResults for multi-group TableReader",
             ));
             return None;
         }
@@ -2524,7 +2647,50 @@ impl ExecutorBuilder {
         ret.grouped_ranges = ts.grouped_ranges.clone();
         ret.group_by_col_idxs = ts.group_by_col_idxs.clone();
 
-        Some(ret)
+        if sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .use_dynamic_partition_prune()
+            && !ts.is_partition().0
+            && ts.table.get_partition_info().is_some()
+        {
+            let tbl_ref = ret.table.as_ref().map(Arc::clone);
+            let pt_res: Result<Vec<Arc<dyn PhysicalTable>>, Error> =
+                match tbl_ref.as_deref().and_then(|t| t.get_partitioned_table()) {
+                    Some(pt) => partition_pruning_exec(sctx, pt, v.plan_part_info.as_deref()),
+                    None => Err(Error::plain(format!(
+                        "table {} is not partitioned",
+                        ts.table.id
+                    ))),
+                };
+            let mut partitions = match pt_res {
+                Ok(p) => p,
+                Err(err) => {
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .is_tikv
+                        .store(prev_is_tikv, Ordering::SeqCst);
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .truncate_table_ids(prev_table_ids_len);
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            if partitions.is_empty() {
+                return Some(TableReaderBuild::Dual(Box::new(TableDualExec {
+                    base: ret.base,
+                    num_dual_rows: 0,
+                    num_returned: 0,
+                })));
+            }
+            // Sort the partition is necessary to make the final multiple partition key ranges ordered.
+            partitions.sort_by_key(|p| p.get_physical_id());
+            ret.kv_range_builder =
+                Some(Arc::new(KvRangeBuilderFromRangeAndPartition { partitions }));
+        }
+
+        Some(TableReaderBuild::Reader(Box::new(ret)))
     }
 }
 
@@ -2690,16 +2856,8 @@ impl ExecutorBuilder {
             ));
             return None;
         }
-        if sctx
-            .get_session_vars()
-            .stmt_ctx()
-            .use_dynamic_partition_prune()
-            && is.table.get_partition_info().is_some()
-        {
-            self.err = Some(blocked(
-                "D09.12",
-                "dynamic partition pruning in buildIndexReader",
-            ));
+        if let Err(err) = check_no_global_index(&is.table, Some(&is.index)) {
+            self.err = Some(err);
             return None;
         }
         if is.table.table_cache_status_type != TableCacheStatusDisable {
@@ -2736,6 +2894,39 @@ impl ExecutorBuilder {
         };
 
         ret.ranges = is.ranges.clone();
+
+        if sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .use_dynamic_partition_prune()
+            && !is.is_partition().0
+            && is.table.get_partition_info().is_some()
+        {
+            let tbl_ref = ret.table.as_ref().map(Arc::clone);
+            let pt_res: Result<Vec<Arc<dyn PhysicalTable>>, Error> =
+                match tbl_ref.as_deref().and_then(|t| t.get_partitioned_table()) {
+                    Some(pt) => partition_pruning_exec(sctx, pt, v.plan_part_info.as_deref()),
+                    None => Err(Error::plain(format!(
+                        "table {} is not partitioned",
+                        is.table.id
+                    ))),
+                };
+            match pt_res {
+                Ok(partitions) => ret.partitions = partitions,
+                Err(err) => {
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .is_tikv
+                        .store(prev_is_tikv, Ordering::SeqCst);
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .truncate_index_names(prev_index_names_len);
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        }
+
         Some(ret)
     }
 
@@ -2828,17 +3019,8 @@ impl ExecutorBuilder {
             ));
             return None;
         }
-        if sctx
-            .get_session_vars()
-            .stmt_ctx()
-            .use_dynamic_partition_prune()
-            && is.table.get_partition_info().is_some()
-        {
-            // glue: blocked-by:D09.12 (dynamic partition pruning in buildIndexLookUpReader)
-            self.err = Some(blocked(
-                "D09.12",
-                "dynamic partition pruning in buildIndexLookUpReader",
-            ));
+        if let Err(err) = check_no_global_index(&is.table, Some(&is.index)) {
+            self.err = Some(err);
             return None;
         }
         if is.table.table_cache_status_type != TableCacheStatusDisable {
@@ -2892,6 +3074,48 @@ impl ExecutorBuilder {
 
         assert_by_items_are_columns(&ts.by_items);
         ret.ranges = is.ranges.clone();
+
+        if sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .use_dynamic_partition_prune()
+            && !is.is_partition().0
+            && is.table.get_partition_info().is_some()
+        {
+            let tbl_ref = ret.table.as_ref().map(Arc::clone);
+            let pt_res: Result<Vec<Arc<dyn PhysicalTable>>, Error> =
+                match tbl_ref.as_deref().and_then(|t| t.get_partitioned_table()) {
+                    Some(pt) => partition_pruning_exec(sctx, pt, v.plan_part_info.as_deref()),
+                    None => Err(Error::plain(format!(
+                        "table {} is not partitioned",
+                        is.table.id
+                    ))),
+                };
+            match pt_res {
+                Ok(partitions) => {
+                    ret.partition_table_mode = true;
+                    ret.pruned_partitions = partitions;
+                }
+                Err(err) => {
+                    self.ti
+                        .use_table_look_up
+                        .store(prev_use_table_look_up, Ordering::SeqCst);
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .is_tikv
+                        .store(prev_is_tikv, Ordering::SeqCst);
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .truncate_index_names(prev_index_names_len);
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .truncate_table_ids(prev_table_ids_len);
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        }
+
         Some(ret)
     }
 }

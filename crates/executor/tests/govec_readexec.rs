@@ -836,8 +836,11 @@ async fn replay_table_reader(args: &[Value]) -> Result<Value, Error> {
         Some(Arc::clone(&is)),
         Arc::new(TelemetryInfo::default()),
     );
-    let mut tr = match b.build_table_reader(&mut sctx, &reader_plan).await {
-        Some(tr) => tr,
+    let mut tr = match b.build_table_reader_inner(&mut sctx, &reader_plan).await {
+        Some(tidb_executor::builder::TableReaderBuild::Reader(tr)) => *tr,
+        Some(tidb_executor::builder::TableReaderBuild::Dual(_)) => {
+            return Err(Error::plain("unexpected TableDualExec"));
+        }
         None => return Err(b.err.take().unwrap_or_else(|| Error::plain("build failed"))),
     };
 

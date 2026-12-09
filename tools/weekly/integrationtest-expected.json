@@ -22,18 +22,6 @@
     "category": "harness",
     "reason": "which row raises the first truncation warning depends on join order; Go itself answers 'a' or '-' between runs"
   },
-  "ddl/db_partition:245": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
-  "ddl/db_partition:247": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
   "executor/executor:2358": {
     "class": "nondeterministic",
     "category": "harness",
@@ -50,6 +38,34 @@
     "class": "bug",
     "reason": "Go returns 65 nines (with a warning), B the literal itself",
     "issue": "#192"
+  },
+  "executor/partition/partition_with_expression:127": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "same rows and identical 5 1292 truncation warnings across partitions; warning order depends on concurrent copIteratorWorker completion while ab compares SHOW WARNINGS with exact_diff"
+  },
+  "executor/partition/partition_with_expression:132": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "same rows and identical 5 1292 truncation warnings across partitions; warning order depends on concurrent copIteratorWorker completion while ab compares SHOW WARNINGS with exact_diff"
+  },
+  "executor/partition/table:278": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "EXPLAIN estRows 2.00 vs 3.00: Go's 3 s DDL stats worker flushes DROP PARTITION stats_meta count 3->2 during ADD PARTITION, which tidb-rs's 100 ms stats-lease reloads before Go's 3 s statsCache ticker",
+    "issue": "#918"
+  },
+  "executor/partition/table:281": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "EXPLAIN estRows 2.00 vs 3.00: Go's 3 s DDL stats worker flushes DROP PARTITION stats_meta count 3->2 during ADD PARTITION, which tidb-rs's 100 ms stats-lease reloads before Go's 3 s statsCache ticker",
+    "issue": "#918"
+  },
+  "executor/partition/table:284": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "EXPLAIN estRows 2.00 vs 3.00: Go's 3 s DDL stats worker flushes DROP PARTITION stats_meta count 3->2 during ADD PARTITION, which tidb-rs's 100 ms stats-lease reloads before Go's 3 s statsCache ticker",
+    "issue": "#918"
   },
   "executor/point_get:345": {
     "class": "bug",

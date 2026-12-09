@@ -4914,17 +4914,17 @@ fn index_hints_pick_access_paths_and_unknown_index_is_1176() {
 }
 
 /// Multi-group `GroupRangesByCols` on a clustered common-handle `TableReader` produces
-/// grouped ranges in the planner and falls back cleanly at the executor builder boundary
-/// (`D07.3`) without mutating `StatementContext` or leaving session state behind.
+/// grouped ranges in the planner and now builds and executes cleanly via
+/// `distsql::new_sorted_select_results` (`D07.3` retired in A3 `PART3`).
 #[test]
-fn multi_group_table_reader_fallback_leaves_stmt_ctx_untouched() {
-    use std::sync::atomic::Ordering;
+fn multi_group_table_reader_builds_and_executes_with_sorted_merge() {
     use tidb_planner::base::{PhysicalKind, PhysicalPlan};
     use tidb_planner::core::physical_plans::{PhysicalTableReader, PhysicalTableScan};
 
     let store = MockStore::new(10);
     let cache = new_test_cache();
-    let mut s = cached_session(&store, sbtest_with_secondary_index_info_schema(), &cache);
+    let is = sbtest_with_secondary_index_info_schema();
+    let mut s = cached_session(&store, Arc::clone(&is), &cache);
     // Use non-adjacent keys (1 and 3) so ranger keeps two separate point ranges instead of
     // coalescing adjacent integers [1,1] U [2,2] into a single range [1,2].
     let sql = "SELECT * FROM tc_pk WHERE (a = 1 OR a = 3) ORDER BY b LIMIT 3";
@@ -4960,29 +4960,25 @@ fn multi_group_table_reader_fallback_leaves_stmt_ctx_untouched() {
     assert_eq!(ts.grouped_ranges.len(), 2);
     assert_eq!(plan.kind(), PhysicalKind::Limit);
 
-    let warnings_before = s.vars().stmt_ctx().warning_count();
-    let table_ids_before = s.vars().stmt_ctx().related_table_ids.clone();
-    let is_tikv_before = s.vars().stmt_ctx().is_tikv.load(Ordering::Relaxed);
     let mut b = tidb_executor::builder::new_executor_builder(
         &s.core,
-        None,
+        Some(is as tidb_executor::glue::InfoSchemaRef),
         Arc::new(tidb_executor::adapter::TelemetryInfo::default()),
     );
-    assert!(block_on(b.build(&mut s.core, Some(plan))).is_none());
-    let err = b.err.expect("executor boundary error");
-    assert_eq!(blocked_by(&err), Some("D07.3"), "{err}");
-    assert_eq!(s.vars().stmt_ctx().warning_count(), warnings_before);
-    assert_eq!(s.vars().stmt_ctx().related_table_ids, table_ids_before);
-    assert_eq!(
-        s.vars().stmt_ctx().is_tikv.load(Ordering::Relaxed),
-        is_tikv_before
-    );
+    let exec = block_on(b.build(&mut s.core, Some(plan)));
+    assert!(exec.is_some(), "unexpected build error: {:?}", b.err);
+    assert!(b.err.is_none());
     s.core.rollback_on_error();
     s.core.txn_manager.on_stmt_end();
     assert!(s.is_idle(), "{}", s.state_snapshot());
 
-    let err = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-    assert_eq!(blocked_by(&err), Some("D07.3"), "{err}");
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .expect("a result set");
+    let mut chk = rs.new_chunk().unwrap();
+    block_on(rs.next(&mut s, &mut chk)).unwrap();
+    assert_eq!(chk.num_rows(), 0);
+    block_on(rs.close(&mut s)).unwrap();
     assert!(s.is_idle(), "{}", s.state_snapshot());
 }
 
