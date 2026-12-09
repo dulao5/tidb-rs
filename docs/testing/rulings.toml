@@ -939,7 +939,8 @@ test = "crates/executor/src/join/apply_join_tests.rs::apply_on_miss_match_chunk_
 source = "#930 (upstream-pitfall, go-bug-fixed); specs/D12.10-apply/spec.md Known Differences; Constitution Art. 9.3 (Maya confirmed 2026-12-08)"
 evidence = "In Go TiDB v8.5.8 (8b857efa2), ParallelNestedLoopApplyExec.fillInnerChunk (pkg/executor/parallel_apply.go:377-384) calls fetchNextOuterRow even after OnMissMatch fills req (req.IsFull() == true), then returns nil without resetting hasMatch or calling fetchAllInners. On the next call the consumed outer row is falsely emitted via OnMissMatch without executing its inner subquery. Live repro on v8.5.8 (--store=unistore, 2048 alternating 32-row k=0/k=1 blocks, tidb_init_chunk_size=32, tidb_max_chunk_size=32, tidb_executor_concurrency=2): serial Apply (tidb_enable_parallel_apply=0) returns 1024/2048 matched rows; parallel Apply (tidb_enable_parallel_apply=1) returns 1016, 1015, and 1013 matched rows across 3 runs (8-11 matching rows silently turned into NULL). Serial NestedLoopApplyExec.Next (pkg/executor/join/hash_join_v1.go:1347-1353) similarly omits req.IsFull() after OnMissMatch and can overfill req past RequiredRows. tidb-rs returns immediately when req.is_full() after OnMissMatch in both executors, matching serial Apply / MySQL."
 rationale = "Reproducible silent wrong-rows bug in Go v8.5.8 where Go's own serial Apply path and MySQL return the right result (Constitution Art. 1.2 & Art. 9.3)."
-approver = "pending-owner"
+approver = "zhigang-du"
+approved = "2026-12-09"
 reopen = "Upstream fixes parallel_apply.go:377-384 and hash_join_v1.go:1347-1353 and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
 
 # ---- CTE storage over memory quota without spill (D09.5, #950; extends R51 / R55) ----
@@ -954,5 +955,6 @@ test = "crates/poc/session/src/router/tests.rs::cte_storage_over_quota_without_s
 source = "Extends the owner decision 2026-12-05 on specs/VS-Join/plan.md §9.1 decision 2 (option A, recorded for hash join as R51 and merge join as R55) to CTE storage (#950)"
 evidence = "In Go TiDB v8.5.8, setupCTEStorageTracker (pkg/executor/cte.go:578-598) registers each CTE storage row container's ActionSpill() on the session memory tracker with FallbackOldAndSetNewAction when tidb_enable_tmp_storage_on_oom = ON (the default), so a materialized or recursive CTE whose row containers exceed tidb_mem_quota_query (e.g. a 200k-row recursive CTE under a 1 MiB quota) spills to disk and returns all rows. tidb-rs has not ported the row container spill (VS-Spill / D01.10) and registers no spill action on CTE StorageRC: the statement tracker's remaining action chain runs as in Go with spill disabled, returning error 8175 (ErrMemoryExceedForQuery) directly with no post-open() fallback to PoC."
 rationale = "Same temporary divergence as R51 (hash join) and R55 (merge join) under VS-Join plan §9.1 decision 2, option A: until the row container spill is ported in VS-Spill, CTE storage over tidb_mem_quota_query fails cleanly with Go's 8175 error instead of spilling."
-approver = "pending-owner"
+approver = "zhigang-du"
+approved = "2026-12-09"
 reopen = "VS-Spill ports the row container spill and setupCTEStorageTracker registers ActionSpill() on CTE StorageRC (remove this ruling together with R51 and R55)."
