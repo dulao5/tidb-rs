@@ -4735,3 +4735,102 @@ fn temporal_literals_run_on_new_stack_with_exact_rows_and_column_metadata() {
     block_on(rs.close(&mut s)).unwrap();
     assert_eq!(zerr.code(), 1292, "expected 1292 ErrWrongValue, got {zerr}");
 }
+
+/// `STR_TO_DATE`, `DATE_FORMAT`, `TIME_FORMAT`, and `GET_FORMAT` (D08.7 TIME2) run on the new
+/// stack with Go v8.5.8 exact rows and column metadata (`flen`, `charset`, `tp`, `decimal`).
+#[test]
+fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
+    use tidb_base::mysql::{TypeDate, TypeDatetime, TypeDuration, TypeVarString};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT STR_TO_DATE('01,5,2013', '%d,%m,%Y'), \
+                STR_TO_DATE('2020-01-02 03:04:05.123456', '%Y-%m-%d %H:%i:%s.%f'), \
+                STR_TO_DATE('12:34:56', '%H:%i:%s'), \
+                DATE_FORMAT('2020-01-02 03:04:05', '%Y/%m/%d %H:%i'), \
+                TIME_FORMAT('100:00:00', '%H %k %h %I %l'), \
+                GET_FORMAT(DATE, 'USA')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            "2013-05-01",
+            "2020-01-02 03:04:05.123456",
+            "12:34:56",
+            "2020/01/02 03:04",
+            "100 100 04 04 4",
+            "%m.%d.%Y",
+        ]]
+    );
+    assert_eq!(cols.len(), 6);
+    assert_eq!(cols[0].tp, TypeDate);
+    assert_eq!(cols[0].decimal, 0);
+    assert_eq!(cols[1].tp, TypeDatetime);
+    assert_eq!(cols[1].decimal, 6);
+    assert_eq!(cols[2].tp, TypeDuration);
+    assert_eq!(cols[2].decimal, 0);
+    assert_eq!(cols[3].tp, TypeVarString);
+    assert_eq!(cols[3].charset, "utf8mb4");
+    assert_eq!(cols[4].tp, TypeVarString);
+    assert_eq!(cols[4].charset, "utf8mb4");
+    assert_eq!(cols[5].tp, TypeVarString);
+    assert_eq!(cols[5].flen, 17);
+    assert_eq!(cols[5].charset, "utf8mb4");
+
+    // Non-constant column expression through table scan + filter.
+    let (_cols2, rows2) = run_text(
+        &mut s,
+        "SELECT id, DATE_FORMAT(STR_TO_DATE(CAST(20200100 + id AS CHAR), '%Y%m%d'), '%Y/%m/%d') \
+         FROM sbtest1 WHERE id BETWEEN 2 AND 4 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(
+        rows2,
+        vec![
+            vec!["2", "2020/01/02"],
+            vec!["3", "2020/01/03"],
+            vec!["4", "2020/01/04"],
+        ]
+    );
+
+    // TIME_FORMAT Go (dur, isNull, err) triple parity across cast wrappers:
+    let run_err = |s: &mut Session, sql: &str| -> Error {
+        match block_on(s.execute_stmt(parse(sql), sql)) {
+            Err(e) => e,
+            Ok(Some(mut rs)) => {
+                let mut chk = rs.new_chunk().unwrap();
+                let err =
+                    block_on(rs.next(s, &mut chk)).expect_err(&format!("expected error for {sql}"));
+                let _ = block_on(rs.close(s));
+                err
+            }
+            Ok(None) => panic!("expected result set or error for {sql}"),
+        }
+    };
+    // 1. CastTimeAsDuration over DATE '0000-00-00' (isNull=true) propagates error 1292.
+    let err = run_err(&mut s, "SELECT TIME_FORMAT(DATE '0000-00-00', '%H:%i:%s')");
+    assert!(
+        err.to_string().contains("1292"),
+        "expected error 1292 for TIME_FORMAT(DATE '0000-00-00', ...), got {err}"
+    );
+    // 2. Nested CastDurationAsDuration preserves overflow truncation ('838:59:59') and returns NULL
+    //    (with 1292 warning in SELECT; 1292 error under strictLevels in govec_timefuncs) on bad time;
+    //    CastJSONAsDuration formats string JSON ('838:59:59', '00:00:00') and returns NULL on non-string JSON.
+    let (_, rows3) = run_text(
+        &mut s,
+        "SELECT TIME_FORMAT(CAST(CAST('999:00:00' AS TIME(6)) AS TIME(0)), '%H:%i:%s'), \
+                TIME_FORMAT(CAST(CAST('not-a-time' AS TIME(6)) AS TIME(0)), '%H:%i:%s'), \
+                TIME_FORMAT(CAST('\"999:00:00\"' AS JSON), '%H:%i:%s'), \
+                TIME_FORMAT(CAST('\"not-a-time\"' AS JSON), '%H:%i:%s'), \
+                TIME_FORMAT(CAST('123' AS JSON), '%H:%i:%s')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows3,
+        vec![vec!["838:59:59", "NULL", "838:59:59", "00:00:00", "NULL"]]
+    );
+}

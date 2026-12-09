@@ -566,7 +566,7 @@ fn exec_clone(p: &[Value]) -> Value {
 
 fn exec(op: &str, p: &[Value]) -> Value {
     match op {
-        "litbuild" => exec_build(p),
+        "litbuild" | "fmtbuild" => exec_build(p),
         "timeclone" => exec_clone(p),
         _ => panic!("timefuncs: unknown op {op}"),
     }

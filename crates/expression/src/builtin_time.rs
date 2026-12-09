@@ -2425,3 +2425,24 @@ fn match_duration_pattern(s: &[u8]) -> bool {
 pub(crate) fn is_duration(str: &[u8]) -> bool {
     match_duration_pattern(str)
 }
+
+/// getExpressionFsp calculates the fsp from given expression.
+/// This function must be called before calling `new_base_builtin_func_with_tp`.
+// go: getExpressionFsp L1
+pub fn get_expression_fsp(ctx: &dyn BuildContext, expr: &ExprRef) -> Result<isize, Error> {
+    if let crate::expression::Expr::Constant(const_exp) = expr.as_ref() {
+        let eval_ctx = ctx.get_eval_ctx();
+        let st = EvalState::new();
+        return match const_exp.eval_string(&*eval_ctx, &st, Row::default())? {
+            None => Ok(0),
+            Some(s) => Ok(tidb_types::time::get_fsp(&s)),
+        };
+    }
+    let warp_expr = crate::builtin_cast::wrap_with_cast_as_time(
+        ctx,
+        Arc::clone(expr),
+        tidb_types::field_type::new_field_type(mysql::TypeDatetime),
+    )?;
+    let eval_ctx = ctx.get_eval_ctx();
+    Ok(warp_expr.get_type(&*eval_ctx).get_decimal().min(MaxFsp))
+}

@@ -115,6 +115,11 @@ struct Conn {
     /// prepared statement. Cleared when a subsequent `PREPARE <name>` succeeds on both sides
     /// or `DEALLOCATE PREPARE` / `DROP PREPARE <name>` succeeds on A.
     prepared_diverged: BTreeMap<String, (usize, String)>,
+    /// User-defined variable names (`@x`, lower-cased without `@`) whose latest assignment
+    /// (`SET @x =/ := ...` or `SELECT ... INTO @x`) succeeded on A but was rejected by B:
+    /// `name -> (line, sql)`. While present, reads referencing `@x` are skipped
+    /// (`REJECTED_USER_VAR`). Cleared when a later assignment to `@x` succeeds on both sides.
+    user_vars_diverged: BTreeMap<String, (usize, String)>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
     /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
@@ -875,6 +880,7 @@ impl Runner<'_> {
             prepared: BTreeMap::new(),
             prepared_text: BTreeMap::new(),
             prepared_diverged: BTreeMap::new(),
+            user_vars_diverged: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
             hypo_indexes: BTreeMap::new(),
             set_roles: BTreeMap::new(),
@@ -1281,6 +1287,7 @@ impl Runner<'_> {
                     &agree,
                 );
                 track_prepared_divergence(&mut conn.prepared_diverged, line, sql, b_failed);
+                track_user_var_divergence(&mut conn.user_vars_diverged, line, sql, b_failed);
                 if b_failed {
                     counts.b_set_rejected += 1;
                     if mysqltest::is_use(sql) {
@@ -1443,6 +1450,26 @@ impl Runner<'_> {
                             "kind": REJECTED_PREPARE,
                             "detail": out.detail,
                             "cause": {"line": at, "sql": stmt, "stmt": name},
+                        }),
+                    ));
+                    return out;
+                }
+                if let Some((var, (at, stmt))) = mysqltest::referenced_user_vars(sql)
+                    .into_iter()
+                    .find_map(|v| conn.user_vars_diverged.get(&v).map(|entry| (v, entry)))
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = REJECTED_USER_VAR.into();
+                    out.detail = format!(
+                        "B rejected assignment to `@{var}`: `{}` (line {at})",
+                        truncate(stmt, 120)
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({
+                            "kind": REJECTED_USER_VAR,
+                            "detail": out.detail,
+                            "cause": {"line": at, "sql": stmt, "var": format!("@{var}")},
                         }),
                     ));
                     return out;
@@ -1895,6 +1922,10 @@ const HYPO_INDEX: &str = "hypo index";
 /// by B (so B either lacks `<name>` or still holds an older statement under that name).
 const REJECTED_PREPARE: &str = "rejected prepare";
 
+/// Skip kind of a read that references a user variable (`@x`) whose latest `SET @x =/ := ...`
+/// or `SELECT ... INTO @x` succeeded on A but was rejected by B.
+const REJECTED_USER_VAR: &str = "rejected user variable";
+
 /// Skip kind of a read B's session would answer differently (a result-affecting setting B
 /// rejected, or a plan-source read after plan-only state B lacks).
 const SESSION_DIVERGED: &str = "session diverged";
@@ -1958,6 +1989,24 @@ fn track_prepared_divergence(
         }
     } else if let Some(name) = mysqltest::deallocate_name(sql) {
         prepared_diverged.remove(&name);
+    }
+}
+
+/// After a session statement A succeeded on: records user-defined variables (`@x`) whose
+/// assignment (`SET @x =/ := ...` or `SELECT ... INTO @x`) B rejected, and clears them once a
+/// later assignment succeeds on both sides.
+fn track_user_var_divergence(
+    user_vars_diverged: &mut BTreeMap<String, (usize, String)>,
+    line: usize,
+    sql: &str,
+    b_failed: bool,
+) {
+    for var in mysqltest::assigned_user_vars(sql) {
+        if b_failed {
+            user_vars_diverged.insert(var, (line, sql.to_string()));
+        } else {
+            user_vars_diverged.remove(&var);
+        }
     }
 }
 
@@ -2514,5 +2563,28 @@ mod tests {
         assert!(div.contains_key("s4"));
         track_prepared_divergence(&mut div, 55, "DROP PREPARE `S4`", true);
         assert!(div.is_empty());
+    }
+
+    #[test]
+    fn user_var_divergence_tracks_rejected_set_and_select_into() {
+        let mut div = BTreeMap::new();
+
+        // 1. SET @x succeeds on both A and B -> not diverged.
+        track_user_var_divergence(&mut div, 10, "SET @x = 1", false);
+        assert!(div.is_empty());
+
+        // 2. SET @x := NOW() fails on B -> marked diverged (case-insensitive).
+        track_user_var_divergence(&mut div, 20, "SET @X := NOW()", true);
+        assert_eq!(div.get("x"), Some(&(20, "SET @X := NOW()".to_string())));
+
+        // 3. SELECT ... INTO @y failing on B marks @y too without clearing @x.
+        track_user_var_divergence(&mut div, 25, "SELECT NOW() INTO @y", true);
+        assert!(div.contains_key("x"));
+        assert!(div.contains_key("y"));
+
+        // 4. Subsequent SET @x = 2 succeeding on both sides clears @x only.
+        track_user_var_divergence(&mut div, 30, "SET @x = 2", false);
+        assert!(!div.contains_key("x"));
+        assert!(div.contains_key("y"));
     }
 }

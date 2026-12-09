@@ -538,7 +538,156 @@ pub fn affects_results(var: &str) -> bool {
                 | "tidb_enable_new_only_full_group_by_check"
                 | "tidb_opt_range_max_size"
                 | "tidb_enable_non_prepared_plan_cache"
+                // Changes 2-stage skewed COUNT(DISTINCT) wire column NotNullFlag (0x0080 vs 0x0081).
+                | "tidb_opt_skew_distinct_agg"
         )
+}
+
+/// User-defined variable names (`@x`, lower-cased, without leading `@`) assigned by a session
+/// statement (`SET @x = ..., @y := ...` or `SELECT ... INTO @x, @y`).
+pub fn assigned_user_vars(sql: &str) -> Vec<String> {
+    let toks = sql::tokens(sql);
+    let Some(first) = toks.first() else {
+        return Vec::new();
+    };
+    if first.kind != TokenKind::Word {
+        return Vec::new();
+    }
+    let head = first.text(sql);
+    let mut out = Vec::new();
+    if head.eq_ignore_ascii_case("set") {
+        let t = sql.trim_start();
+        if !t.get(..3).is_some_and(|k| k.eq_ignore_ascii_case("set")) {
+            return out;
+        }
+        let body = t[3..].trim_end().trim_end_matches(';');
+        let b = body.as_bytes();
+        let mut items = Vec::new();
+        let (mut depth, mut start, mut i) = (0u32, 0, 0);
+        while i < b.len() {
+            match b[i] {
+                b'\'' | b'"' | b'`' => {
+                    i = skip_quoted(b, i);
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    items.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        items.push(&body[start..]);
+        for item in items {
+            let Some(eq) = item.find('=') else { continue };
+            let target = item[..eq].trim_end_matches(':').trim();
+            if let Some(rest) = target.strip_prefix('@')
+                && !rest.starts_with('@')
+            {
+                let name = normalize_user_var_name(rest);
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        return out;
+    }
+
+    // `SELECT ... INTO @a, @b` (also `WITH ... SELECT ... INTO @a`).
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].kind == TokenKind::Word && toks[i].text(sql).eq_ignore_ascii_case("into") {
+            let mut j = i + 1;
+            while j < toks.len() {
+                if let Some((name, consumed)) = parse_user_var_token(&toks, j, sql, false) {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                    j += consumed;
+                    if j < toks.len()
+                        && toks[j].kind == TokenKind::Punct
+                        && toks[j].text(sql) == ","
+                    {
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// User-defined variable names (`@x`, lower-cased, without leading `@`) referenced in `sql`
+/// outside string literals and comments. Skips system variables (`@@...`) and `'u'@'host'` pairs.
+pub fn referenced_user_vars(sql: &str) -> Vec<String> {
+    let toks = sql::tokens(sql);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let prev_is_user_host =
+            i > 0 && matches!(toks[i - 1].kind, TokenKind::Str | TokenKind::Quoted);
+        if let Some((name, consumed)) = parse_user_var_token(&toks, i, sql, prev_is_user_host) {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+            i += consumed;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn normalize_user_var_name(raw: &str) -> String {
+    let s = raw.trim();
+    let unquoted = if (s.starts_with('`') && s.ends_with('`') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+    {
+        unquote(s)
+    } else {
+        s.to_string()
+    };
+    unquoted.to_ascii_lowercase()
+}
+
+fn parse_user_var_token(
+    toks: &[sql::Token],
+    i: usize,
+    sql: &str,
+    prev_is_ident_or_str: bool,
+) -> Option<(String, usize)> {
+    let tok = toks.get(i)?;
+    if tok.kind != TokenKind::Word {
+        return None;
+    }
+    let t = tok.text(sql);
+    if t == "@" {
+        if prev_is_ident_or_str {
+            return None;
+        }
+        let next = toks.get(i + 1)?;
+        if matches!(next.kind, TokenKind::Quoted | TokenKind::Str) {
+            let name = normalize_user_var_name(next.text(sql));
+            if !name.is_empty() {
+                return Some((name, 2));
+            }
+        }
+        return None;
+    }
+    let rest = t.strip_prefix('@')?;
+    if rest.is_empty() || rest.starts_with('@') {
+        return None;
+    }
+    Some((rest.to_ascii_lowercase(), 1))
 }
 
 /// Whether a read shows a plan (`EXPLAIN` / `DESC` of a statement, any `FORMAT`): its answer
@@ -3206,5 +3355,31 @@ mod tests {
         assert!(!has_optimizer_hint(
             "select '/*+ use_index(t, idx_b) */' from t"
         ));
+    }
+
+    #[test]
+    fn user_vars_and_skew_distinct_agg() {
+        assert!(affects_results("tidb_opt_skew_distinct_agg"));
+
+        assert_eq!(assigned_user_vars("SET @x := NOW()"), vec!["x"]);
+        assert_eq!(
+            assigned_user_vars("set @A = 1, @@tidb_x = 2, @`my_var` := 'hi'"),
+            vec!["a", "my_var"]
+        );
+        assert_eq!(
+            assigned_user_vars("SELECT a, b INTO @u1, @`U2` FROM t"),
+            vec!["u1", "u2"]
+        );
+        assert!(assigned_user_vars("SET @@session.time_zone = '+00:00'").is_empty());
+
+        assert_eq!(
+            referenced_user_vars("SELECT DATE_FORMAT(@X, '%Y-%m-%d'), @@time_zone, 'a@b.c'"),
+            vec!["x"]
+        );
+        assert_eq!(
+            referenced_user_vars("SELECT @`MyVar` + @'other'"),
+            vec!["myvar", "other"]
+        );
+        assert!(referenced_user_vars("SHOW GRANTS FOR 'u'@'localhost'").is_empty());
     }
 }
