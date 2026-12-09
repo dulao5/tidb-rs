@@ -912,7 +912,11 @@ def gate_fields(current_entries, expected_entries, label="digest", rs_only_items
       * improving (`missing -> partial/full`, `partial -> full`): IMPROVED;
       * when currently `"missing"` (`paired == 0`), other fields are not reported as improved.
     - Regular field is `mismatch` and expected != `mismatch` (unlisted or `blocked`): WORSE.
-    - Regular field is `blocked` and expected is None: WORSE (`match -> blocked` / newly blocked).
+    - Regular field is `blocked` and expected is None:
+      * when expected `_pairing == "missing"` (`paired == 0` previously, so no per-field statuses
+        could be recorded): IMPROVED (`missing -> blocked`, an explicit `# Blocked_fields:` stub
+        on a newly unlocked statement; spec §5.6.7 only marks `match -> blocked` RED);
+      * otherwise (`match -> blocked`): WORSE.
     - Regular field is `blocked` and expected == `mismatch`: IMPROVED (`mismatch -> blocked`).
     - Regular field in expected (`mismatch` or `blocked`) is now absent from current non-matching
       fields (matched on every paired record, or unblocked volatile field): IMPROVED (`-> match`).
@@ -962,7 +966,10 @@ def gate_fields(current_entries, expected_entries, label="digest", rs_only_items
                 if est:
                     improved.append(f"{key} ({text}) {field}: {est} -> match")
             elif est is None:
-                worse.append(f"{key} ({text}) {field}: new {cst}")
+                if exp_pair == "missing" and cst == "blocked":
+                    improved.append(f"{key} ({text}) {field}: missing -> blocked")
+                else:
+                    worse.append(f"{key} ({text}) {field}: new {cst}")
             elif cst == est:
                 known += 1
             elif est == "mismatch" and cst == "blocked":

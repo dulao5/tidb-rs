@@ -2,64 +2,10 @@
  "_comment": "Slow log and statements summary fields on the new stack (--new-stack=strict) that do not match Go TiDB, per workload of the weekly build (tools/weekly/slowlog_match.py; specs/D14.2-stmtsummary/spec.md \u00a75.6). Both `workloads` and `summary` are keyed by SQL digest. A ratchet: any unlisted mismatch or blocked field, any rs_only record/row, any pairing regression (_pairing: full -> partial/missing or partial -> missing), or any listed digest no longer seen in Go, is RED; remove entries that match.",
  "workloads": {
   "constants": {
-   "043cde8f21942820e7ea576d132a72eca1f6d48bf4e8f8c9c8c7747918f2ec16": {
-    "text": "SELECT @@lower_case_table_names;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "117b1c54ac5d3b7b7a1260c83fb3d893edbf5a6f50415bb869ca9aad67c1d316": {
-    "text": "SELECT @@transaction_isolation;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "1441a7f9a2e0ab2b28f841dcc32f7db9742255cce19b37666a8cb3e0e0ecc57d": {
-    "text": "SELECT 'a' AS x;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "3380bc1a5260a81505d77c4b1a857e0369643e0446534e9879d53f127932df46": {
-    "text": "SELECT 1, 2, 3;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "389ebcaee4e3c84a117e5ac6d3ed8c6d96c9d218ef5c28f8433491436f2c80b8": {
-    "text": "SELECT @@max_allowed_packet;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
    "45c35787bcaa65306882df79c122d25aac81f413eab38667061c47ae863b1973": {
     "text": "SELECT CURRENT_USER();",
     "fields": {
      "_pairing": "missing"
-    }
-   },
-   "5d55db44200484864c38b76b55faf3ddb5af2666bcda29985e1119802679e222": {
-    "text": "SELECT @@autocommit;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "63b542567b1925828bb2880325a8dad632be1066d0dc70a19e91bac43b0cda0c": {
@@ -73,73 +19,19 @@
     "fields": {
      "_pairing": "missing"
     }
-   },
-   "7f7b460b38c0d28afdfb557d45aa27daf9d6e434dcf20a9024ec4489aba5a308": {
-    "text": "SELECT @@character_set_client, @@collation_connection;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "91c2d3516e146d35202d3545d41ab180459e2d95196a7de2be1233cabb7eca20": {
-    "text": "SELECT 1 LIMIT 1;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "9761a92de435d6cb2abf38c8413a9c37e5fdbf98e55dbc835fdaf03f74ec3195": {
-    "text": "SELECT 1 + 1;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "cf7f58f458d9764c912bc839d567658d45044e46466641bda9b65a7432ffc88d": {
-    "text": "SELECT @@session.wait_timeout;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
-   },
-   "e1c71d1661ae46e09b7aaec1c390957f0d6260410df4e4bc71b9c8d681021471": {
-    "text": "SELECT '';",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
-    }
    }
   },
   "prepared": {
    "0ab79e2c4c3428ed30d7d4b9bce319bbfc9bef75d7ebbad4fb21341a69ea5476": {
     "text": "SELECT id, k FROM sbtest1 WHERE k >= 0 AND id = 42;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "0b1f9fdf0e2547a592ef4475c5e7879cea17fd85056d91d59c3dae320d75b79e": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY id LIMIT 3 OFFSET 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -147,15 +39,10 @@
    "0caa9156fa3c9a74e234cc33bb2bbb9da8fe0777046d7dcc8ae95b5149a151e2": {
     "text": "SELECT id, k FROM sbtest1 WHERE id IN (1, 2, 3);",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -163,15 +50,10 @@
    "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 10;",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -179,22 +61,13 @@
    "2470ca7cfb9cb16855ac55af0aa14616e495db9410dc7437d7521e15f3945f90": {
     "text": "SELECT id, k FROM sbtest1 WHERE id >= 1 AND id <= 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "3173510e3ba21d41e11d4af80bb641b03efa9e09d0f66419d6cfdc239f020744": {
     "text": "SELECT id, c FROM sbtest1 WHERE id > 0 AND id < 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -202,39 +75,24 @@
    "34b1515f532ea44f3381638d79ee5f7b335d621a989408d4ca799420b5405471": {
     "text": "SELECT 'a', 2, c FROM sbtest1 WHERE id = 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "4cb7cedc0c7a8b7730e17d9751174af00041df561d691925b5e2152cd4a64245": {
     "text": "SELECT id + 100 FROM sbtest1 WHERE id = 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 10 AND 20;",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -242,10 +100,6 @@
    "61c68458022cbccfb39609e3f23035ada3a166e3611d26ca8bcb6ca0c14756ac": {
     "text": "SELECT id FROM sbtest1 WHERE id >= 1000 AND id < 1010;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -253,46 +107,27 @@
    "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1": {
     "text": "SELECT c FROM sbtest1 WHERE id = 5 LIMIT 1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "6d931d0383701ce7f9648f0052630ddb4244657d96f5f047b9cc4127011a7fcb": {
     "text": "SELECT id FROM sbtest1 WHERE id IN (10, 20, 30);",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "70dc61a200c39c5f1d875791bd66299b3ed520fc0d0c3529d0d88ae127eb9cf5": {
     "text": "SELECT id FROM sbtest1 WHERE id = 7 AND k < 2147483647;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "734e74375933a2a88a25d8f93e39e08a421de772ee9f578bcb5db83906456bbb": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 10 ORDER BY id DESC;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -300,22 +135,13 @@
    "77c3221c8fa742d8623a6012297dbb08338ea8164b914893a79c5b8a02437e78": {
     "text": "SELECT id, k FROM sbtest1 WHERE k = -1 AND id = 7;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "797aa1d6481de8a6f527b8a0bb10e18bb1fa810d8e9ade9b7cc4e733d1408308": {
     "text": "SELECT id FROM sbtest1 WHERE id >= 1 ORDER BY id LIMIT 2;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -323,22 +149,13 @@
    "8f491e3deebb03477b1138be08c0669d9be7bde1178c0418176c1a2416167d4c": {
     "text": "SELECT 100, id FROM sbtest1 WHERE id = 100001;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "bc02603356a25d24ea8ac1906f7103daf6a98602f0100228815a7fc98dd96dac": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN -5 AND 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -346,10 +163,6 @@
    "d2af7e0c58305d8d367139e20236d1f5214efb9eb491682bf352b9e1bae0d17f": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY id LIMIT 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -357,10 +170,6 @@
    "dab005897652d3924b5da16c4dbea213e19f5fb81b169ec94cc0fcd45201ecac": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY id LIMIT 5, 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -368,22 +177,13 @@
    "e353cefaefe0096f8880c47f574a496b06e74eeb1bb2ab0e525ad8ed862a705b": {
     "text": "SELECT c FROM sbtest1 WHERE id IN (1, 50) AND id BETWEEN 1 AND 10;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "ec119c9c1d36c1e9e5d4356d1777be0ad12613270a506af76d182f69272db8bf": {
     "text": "SELECT id, 0 FROM sbtest1 WHERE id BETWEEN 1 AND 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -393,36 +193,17 @@
    "3941e40227f47ec0a779ef377a0c2184d395c829df1325be9fc8a010cff3c366": {
     "text": "SELECT 18446744073709551615, c FROM sbtest1 WHERE id = 1 ORDER BY c LIMIT 1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
-    }
-   },
-   "6da1590693f4aba9db3b57912d213b625d9f5a4f735c4a70f95614bb6df69a09": {
-    "text": "SELECT 'x' FROM DUAL ORDER BY RAND();",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f": {
     "text": "SELECT 18446744073709551615, c FROM sbtest1 WHERE id = 1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -432,10 +213,6 @@
    "04d2f692545a9a07d73d851ffc71119d19a4f638cade3bbc7c4f8a4b13665c9d": {
     "text": "SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -443,10 +220,6 @@
    "0b2aee49e52a01556439d2e3b1fb1574566fcf1de3c305b55955138fbbabf320": {
     "text": "SELECT * FROM t ORDER BY id;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -454,10 +227,6 @@
    "13fc3a1b312cea0e8a2a41861a688174b49ff2a63fd4413594a3568229feb420": {
     "text": "SELECT b FROM t WHERE id > 1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -465,10 +234,6 @@
    "1ebfa01d389342eb5f77a8884a74ff612d4bc9c507a74020064029f32e525862": {
     "text": "SELECT * FROM t WHERE b = 'none';",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -476,10 +241,6 @@
    "61ecdeea50cbfe903e3f6cf8398c4887cd8a67aca236407360fdd96c22e22e6a": {
     "text": "SELECT id, a FROM t WHERE a = 10;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -487,10 +248,6 @@
    "9f68befc29c216e0717ec835847012c863b00dd42d6f149a6a762f8450a1141e": {
     "text": "SELECT COUNT(*), SUM(a), SUM(c), MIN(d), MAX(b) FROM t;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -500,10 +257,6 @@
    "0b1f9fdf0e2547a592ef4475c5e7879cea17fd85056d91d59c3dae320d75b79e": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY id LIMIT 2 OFFSET 4;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -511,30 +264,13 @@
    "0cbce468a9ab09f76733a71ec2a1c4f3d99f70d4770c90ac1e9a32147f9ee173": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 50 ORDER BY c DESC;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
-    }
-   },
-   "0e8bae55ae158ecd6a7590f6c47f2ced4e7242c3ad56b82224fbd7211b7c2d8c": {
-    "text": "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 100 AND 50;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "1063e39f7d32ac69a28887a0b95b4f599426e35c8e1810b6b8429342c6f91546": {
     "text": "SELECT SUM(id) FROM sbtest1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -542,10 +278,6 @@
    "1407ff7e2e976b5260969d7317d87aa510d8efda3b565240a6b1b49cdebc71b5": {
     "text": "SELECT DISTINCT k FROM sbtest1 WHERE id BETWEEN 1 AND 500 ORDER BY k DESC;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -553,10 +285,6 @@
    "143db29e5e8b5506191e97cf5fa96da360dacc2772c338dcfcbf34b65dd9745c": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 12490 AND 12510;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -564,10 +292,6 @@
    "15432f394daa7423e8cb5abc22e9a23f39906b311b2831f9162891e68f1f9e6a": {
     "text": "SELECT COUNT(*) FROM sbtest1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -575,10 +299,6 @@
    "2e1df243684c0548036c6b855f8224b6048cf382e997dc505dcd434808008ed7": {
     "text": "SELECT k, SUM(id) FROM sbtest1 WHERE id BETWEEN 1 AND 2000 GROUP BY k ORDER BY 2 DESC, k LIMIT 10;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -586,10 +306,6 @@
    "36c41878ed649debd95ba424a437d81a064a99fa15f08e9882b0c9eaa67539e7": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY id DESC LIMIT 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -597,42 +313,28 @@
    "3b0533e959be05c7036493b5a233817d9f29a6cf80a52bf8cca5a4a08276433c": {
     "text": "SELECT ID, K FROM SBTEST1 WHERE ID = 11;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "3cd3950b8fb535a2678260e05b6e59e4ecada69b3aef7ba4e6c6e655f0690fb3": {
     "text": "SELECT c FROM sbtest1 WHERE id = (SELECT 1);",
     "fields": {
-     "_pairing": "missing"
+     "Request_unit_read": "blocked",
+     "Time_queued_by_rc": "blocked"
     }
    },
    "45e3b8c58b654eaef17d4e6dba31ba24a1169bccc9ca1634fcd39a74e792486f": {
     "text": "SELECT c FROM sbtest1 WHERE 5 = id;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
     "text": "SELECT c FROM sbtest1 WHERE id = '12';",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "_pairing": "partial"
     }
@@ -640,22 +342,13 @@
    "4cb7cedc0c7a8b7730e17d9751174af00041df561d691925b5e2152cd4a64245": {
     "text": "SELECT id + 1 FROM sbtest1 WHERE id = 1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "4e3e747328d13e39131ae32f02073e5f53cc3c43711c81768092b619156b61bd": {
     "text": "SELECT id, k FROM sbtest1 WHERE id BETWEEN 1 AND 100 LIMIT 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -663,34 +356,20 @@
    "4f5175e50f4199560335dea793a4f2f8271a6b12285c7dcd336eada80c5b90b2": {
     "text": "SELECT c FROM sbtest1 WHERE id IN (1, 2);",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "5a3ded7f745919704956c608cb4fd139660556ce5b4824286175fb62b3dc155f": {
     "text": "SELECT c FROM sbtest1 WHERE id = 1 OR id = 2;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "61c68458022cbccfb39609e3f23035ada3a166e3611d26ca8bcb6ca0c14756ac": {
     "text": "SELECT id FROM sbtest1 WHERE id >= 99990 AND id < 99995;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -698,10 +377,6 @@
    "62f38ed7f455ef4bb8532c8879983c007c9b9e7d0fe1b5ddeb535a1ece17a185": {
     "text": "SELECT AVG(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -709,22 +384,13 @@
    "64bfb1443612727046aead0b003a37b5726ea87a760695bdeacdeab1be76c0e1": {
     "text": "SELECT c FROM sbtest1 WHERE id = 5 LIMIT 0;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "6935dc1ddfe4c7cbe49fb38a522b83551a8fc53d8dc623a9268cc6b05deeb38f": {
     "text": "SELECT id, c FROM sbtest1 WHERE id BETWEEN 1 AND 50 ORDER BY 2;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -732,34 +398,20 @@
    "6bff0e27cd774fb581b1b843e1b9198f388c43fa442d008b702fb45f808f4dc3": {
     "text": "SELECT DISTINCT c FROM sbtest1 WHERE id = 77 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "6eb229d11c939ab99383bc8a7aca495225d658bb6992722c27f97d754c88b5a0": {
     "text": "SELECT * FROM sbtest1 WHERE id = 7;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "734e74375933a2a88a25d8f93e39e08a421de772ee9f578bcb5db83906456bbb": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY id DESC;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -767,55 +419,27 @@
    "797d2eea31ecfdf1b3ede57d430676317f50bde74dbb34306b2947a527cfdcb9": {
     "text": "SELECT t.* FROM sbtest1 AS t WHERE id = 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "7cdeb73bf749af7379d7b505e8b97687eb1e0592914da2b2fda8a99280215ec1": {
     "text": "SELECT sbtest.sbtest1.id FROM sbtest.sbtest1 WHERE sbtest.sbtest1.id = 42;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
-    }
-   },
-   "80ac88b879f8f4d08809fed79cc8fe459c10b3199b4864b14d32b1b1c9d0594f": {
-    "text": "SELECT c FROM sbtest1 WHERE id = 5 AND id = 6;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "81eebbc4ed0af193e18e7b4871c6cd86e7f180ff9afd3ac372378ebde389f9d3": {
     "text": "SELECT c AS cc, k kk FROM sbtest1 WHERE id = 9;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "9366d6f16090da8f14c9c795528c4b6b57dd5dc5aa34a2d7363f661d05399358": {
     "text": "SELECT k FROM sbtest1 GROUP BY k HAVING COUNT(*) > 1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -823,10 +447,6 @@
    "9d0c722322d0c7486c00a403edeb9d0b319a41af9a32bb5757e0525d135830c9": {
     "text": "SELECT DISTINCT k, c FROM sbtest1 WHERE id BETWEEN 1 AND 20 ORDER BY k, c;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -834,10 +454,6 @@
    "9f94847f991136814ccd48de85ac162466b60e8b2a84fc31ee7c66cd295a2a6a": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 50 ORDER BY k, id;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -845,10 +461,6 @@
    "a4c57f9782cdcf6de4f636742bb837e2ce5c2c0861541d7a9eac4807638b2d94": {
     "text": "SELECT id, k FROM sbtest1 WHERE id BETWEEN 1 AND 100 LIMIT 5, 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -856,10 +468,6 @@
    "ab9d1f098aef33c9394ef5286ff83bee2148f13c3aeb17ffd59e1a14dc8f1db9": {
     "text": "SELECT c FROM sbtest1 WHERE k = 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -867,10 +475,6 @@
    "b5f68690ff94edbbe5499e87ed22a55ea89117ea8e7f84a88a19400c800d465e": {
     "text": "SELECT COUNT(1), COUNT(k), SUM(k), MIN(k), MAX(k), MIN(c), MAX(pad) FROM sbtest1 WHERE id BETWEEN 1 AND 30000;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -878,10 +482,6 @@
    "b8457f2422667d892fc89945ea1f943675e1addd9b0931d1b106b1298e333d48": {
     "text": "SELECT DISTINCT k FROM sbtest1 WHERE id BETWEEN 1 AND 500;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -889,10 +489,6 @@
    "bc02603356a25d24ea8ac1906f7103daf6a98602f0100228815a7fc98dd96dac": {
     "text": "SELECT id FROM sbtest1 WHERE id BETWEEN -5 AND 3;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -900,22 +496,13 @@
    "bd14712ee02e179ab4b004b4830594d817876976b2349becd17562dc4e3231d1": {
     "text": "SELECT SUM(k) AS s, COUNT(*) AS n FROM sbtest1 WHERE id = 1000000;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "c3adec90e014c67157dcb51f7e7198f50ee4243c7420e96c636feaf2e11664c6": {
     "text": "SELECT id FROM sbtest1 WHERE id > 99990;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -923,10 +510,6 @@
    "c556333ae6745c745b596b59827cba668b0b9af954de65ec64eca668c8646ded": {
     "text": "SELECT id FROM sbtest1 WHERE id <= 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -934,10 +517,6 @@
    "d2c35fca46d662936b84fe6c3006605738ee7e4aed7836d7ff45bbcfcb826ecf": {
     "text": "SELECT MAX(id), MIN(id) FROM sbtest1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -945,10 +524,6 @@
    "d342eac0d0ab72a21f2fc61f7b83c9937e57c7fe9537c64ac87d0be05484f79e": {
     "text": "SELECT id, k, c, pad FROM sbtest1 WHERE id BETWEEN 10 AND 20;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -956,10 +531,6 @@
    "dd9876e8a459120a53fc117a920a68d4d143b100efa105b692c2a9ea3619b84c": {
     "text": "SELECT id FROM sbtest1 WHERE id < 5.5 AND id > 1.5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -967,10 +538,6 @@
    "de7c87d638a24feecc8a565d7b41173c7569057ca042c822fde0e8b3f093393b": {
     "text": "SELECT k, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 2000 GROUP BY k ORDER BY k;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -978,10 +545,6 @@
    "e3842922b12aed45572e4e40e6d30e6a6f8027dc72d882a13229d565a0f982f1": {
     "text": "SELECT id, c AS x FROM sbtest1 WHERE id BETWEEN 1 AND 50 ORDER BY x DESC;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -995,10 +558,6 @@
    "f2955c8f2c0d6dd06b83a6dd57a861b929f3ec0723fc00b731b90aebfa190c03": {
     "text": "SELECT DISTINCT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1006,10 +565,6 @@
    "f364308e00b27b24c09fc36cf49cefd44cb2d418fc4895e58fa272c102dc939c": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 50 ORDER BY c LIMIT 7;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1017,12 +572,7 @@
    "fd31c63baf8cae4c4ce49b83282f93c222044f83143e844afc06554f71e45e42": {
     "text": "SELECT SUM(k) FROM sbtest1 WHERE id = 5;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    }
@@ -1031,82 +581,36 @@
    "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c": {
     "text": "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 0 AND 0;",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
-    }
-   },
-   "0a936ec19b67b8be6efe95bba8effcec49ffdd046013241d81258d62c34cde79": {
-    "text": "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 9223372036854775807 AND -9223372036854775808 ORDER BY c;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "21bd532e8b10c927d3ac0c1590ebecc97c133d98a947fc6a5c75850335f2d9fb": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN -100 AND 50;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
-    }
-   },
-   "2c742bbae092411718f02f64ed4d1d87bdc7db24e84e74dd6668a58d240c2ec9": {
-    "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 9223372036854775807 AND -9223372036854775808;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
     "text": "SELECT c FROM sbtest1 WHERE id='33333';",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "_pairing": "partial"
-    }
-   },
-   "4e643f3d2a4a1c4587c45a12e8300acee29f69edcb515dd0db574bada7602fc9": {
-    "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 9223372036854775807 AND -9223372036854775808 ORDER BY c;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 0 AND 0;",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -1114,30 +618,13 @@
    "57d881fe42489092e62f9f9df91112af616e72fcbf1e8828a5de70598ce64196": {
     "text": "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN -100 AND -1 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
-    }
-   },
-   "6d669e9f56ec6e10db438f9f0a1434c5dd2f9a52abf9665d9d1f8b846e174b38": {
-    "text": "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 9223372036854775807 AND -9223372036854775808;",
-    "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked"
     }
    },
    "6f3ef9ef896b7be1dc0dc813674cb1aa5c5329dabf4e27439ff4a473ccea2103": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN -100 AND -1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1145,10 +632,6 @@
    "8cbfd99f13cd0768521b7a3814bdfdfc0c6af90ae0757494e3de1632e0ebf47e": {
     "text": "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN -100 AND -1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1156,22 +639,13 @@
    "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f": {
     "text": "SELECT 'x', c FROM sbtest1 WHERE id=1;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked"
     }
    },
    "920c70182608ac2a364ddbe916ddb50054da298dff7498c164daa0e85007c838": {
     "text": "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN -100 AND 50 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1179,15 +653,10 @@
    "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9": {
     "text": "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 0 AND 0 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -1195,10 +664,6 @@
    "a903bf17f0b3e5a80718086305b3491f6d9b2a5863466e5667934e0174e02040": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN -100 AND 50 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1206,15 +671,10 @@
    "b5b38322b7be560edb04f33f15b15a885e7c6209a22b56b0804622e397199b54": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN 0 AND 0 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
      "Binary_plan": "mismatch",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Plan": "mismatch",
      "Plan_from_cache": "mismatch",
      "Request_unit_read": "blocked",
-     "Tikv_cpu_time": "blocked",
      "Time_queued_by_rc": "blocked",
      "Warnings": "mismatch"
     }
@@ -1222,10 +682,6 @@
    "b9e7f647fb51fa13037976dc9fd02bd80ed41b794b0ade19a60b9b96facfa3b5": {
     "text": "SELECT c FROM sbtest1 WHERE id BETWEEN -100 AND -1 ORDER BY c;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1233,10 +689,6 @@
    "fc7d494a96ff6ae5540c0ec068cac9b8235b37548092efc8e1943b7a53415e99": {
     "text": "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN -100 AND 50;",
     "fields": {
-     "Backoff_total": "blocked",
-     "KV_total": "blocked",
-     "PD_total": "blocked",
-     "Parse_time": "blocked",
      "Request_unit_read": "blocked",
      "Time_queued_by_rc": "blocked"
     }
@@ -1764,12 +1216,6 @@
   },
   "sample": {},
   "sql-layer": {
-   "3cd3950b8fb535a2678260e05b6e59e4ecada69b3aef7ba4e6c6e655f0690fb3": {
-    "text": "select `c` from `sbtest1` where `id` = ( select ? )",
-    "fields": {
-     "_pairing": "missing"
-    }
-   },
    "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
     "text": "select `c` from `sbtest1` where `id` = ?",
     "fields": {
