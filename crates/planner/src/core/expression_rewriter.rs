@@ -641,11 +641,100 @@ pub fn eval_ast_expr() -> Result<(), Error> {
     ))
 }
 
-/// buildSimpleExpr: the rewriter without a plan (`ParseSimpleExpr`, the `BuildOption`s;
-/// handed over from P1). [`ExpressionRewriter::new_simple`] is its rewriter.
-// glue: stub of buildSimpleExpr, blocked-by:D09.2 (part 2: the build options and the source-table columns)
-pub fn build_simple_expr() -> Result<(), Error> {
-    Err(blocked("D09.2", "buildSimpleExpr (the plan-less rewriter)"))
+/// buildSimpleExpr builds a simple expression from an AST node without a logical plan
+/// (`pkg/planner/core/expression_rewriter.go:buildSimpleExpr`).
+// go: buildSimpleExpr L1
+pub fn build_simple_expr(
+    ctx: &tidb_sessionctx::exprctx::BuildContextRef,
+    node: &AstExpr,
+    options: &tidb_expression::simple_rewriter::BuildOptions<'_>,
+) -> Result<ExprRef, Error> {
+    let input_names_slice = options.input_names.unwrap_or(&[]);
+    if options.input_schema.is_none() && !input_names_slice.is_empty() {
+        return Err(tidb_base::errors::new(
+            "InputSchema and InputNames should be specified at the same time",
+        ));
+    }
+    if let Some(schema) = options.input_schema
+        && schema.len() != input_names_slice.len()
+    {
+        return Err(tidb_base::errors::new(
+            "InputSchema and InputNames should be the same length",
+        ));
+    }
+
+    let (schema, names): (Cow<'_, Schema>, Cow<'_, [Arc<FieldName>]>) = if let (Some(tbl), None) =
+        (options.source_table, options.input_schema)
+    {
+        let col_refs: Vec<&tidb_model::ColumnInfo> =
+            tbl.cols().into_iter().flatten().map(Arc::as_ref).collect();
+        let (cols, built_names) = tidb_expression::expression::column_infos_to_columns_and_names(
+            ctx,
+            &options.source_table_db,
+            &tbl.name,
+            &col_refs,
+            tbl,
+        )?;
+        (
+            Cow::Owned(new_schema(cols)),
+            Cow::Owned(built_names.into_iter().map(Arc::new).collect()),
+        )
+    } else if let Some(s) = options.input_schema {
+        (Cow::Borrowed(s), Cow::Borrowed(input_names_slice))
+    } else {
+        (Cow::Owned(new_schema(Vec::new())), Cow::Borrowed(&[]))
+    };
+
+    let mut rewriter = ExpressionRewriter {
+        ctx_stack: Vec::new(),
+        ctx_name_stk: Vec::new(),
+        schema,
+        names,
+        readonly_arena: None,
+        sctx: ctx.as_ref(),
+        as_scalar: true,
+        allow_build_cast_array: options.allow_cast_array,
+        source_table: options.source_table,
+        disable_fold_counter: 0,
+        try_fold_counter: 0,
+        col_replacements: None,
+        plan_ctx: None,
+    };
+
+    let mut expr = rewrite_expr_node(&mut rewriter, node, true)?
+        .ok_or_else(|| tidb_base::errors::new("expression node should be present"))?;
+
+    if let Some(ft) = options.target_field_type {
+        expr = build_cast_function(ctx.as_ref(), expr, ft.clone())?;
+    }
+
+    Ok(expr)
+}
+
+/// Registers planner-side expression hooks in `tidb-expression` (Go's `pkg/planner/core`
+/// `init()` assignments to `expression.BuildSimpleExpr`). Idempotent.
+// glue: pkg/planner/core init() registration of expression.BuildSimpleExpr
+pub fn register_expression_hooks() {
+    tidb_expression::simple_rewriter::register_simple_expr_builder(Box::new(build_simple_expr));
+    tidb_expression::expression::register_build_simple_expr(Box::new(
+        |ctx, col, tbl_info, schema, names| {
+            if col.generated_expr_string.is_empty() {
+                return Ok(None);
+            }
+            let expr =
+                tidb_infoschema::util::generatedexpr::parse_expression(&col.generated_expr_string)?;
+            let expr = tidb_infoschema::util::generatedexpr::simple_resolve_name(expr, tbl_info)?;
+            let arc_names: Vec<Arc<FieldName>> = names.iter().cloned().map(Arc::new).collect();
+            let opts = tidb_expression::simple_rewriter::BuildOptions::with_input_schema_and_names(
+                Some(schema),
+                Some(&arc_names),
+                Some(tbl_info),
+            )
+            .with_allow_cast_array(true);
+            let built = build_simple_expr(ctx, &expr, &opts)?;
+            Ok(Some(built))
+        },
+    ));
 }
 
 /// The DEFAULT(col) helpers of the rewriter read column default values; DEFAULT() is a
@@ -2617,12 +2706,26 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             && let Some(src) = self.source_table
             && (v.table.o.is_empty() || src.name.l == v.table.l())
         {
-            // glue: blocked-by:D09.2 (part 2: the column of buildSimpleExpr's source table, ParseSimpleExpr)
-            let _ = src;
-            return Err(blocked(
-                "D09.2",
-                "a column of the source table of a simple expression (ParseSimpleExpr)",
-            ));
+            let col_info = src.find_public_column_by_name(&v.name.l());
+            let Some(col_info) = col_info.filter(|c| !c.hidden) else {
+                return Err(ErrUnknownColumn.gen_with_stack_by_args(go_args![
+                    v.name.o.clone(),
+                    clause_msg(self.clause())
+                ]));
+            };
+            let col = Expr::Column(tidb_expression::column::Column {
+                ret_type: Arc::new(col_info.field_type.clone()),
+                id: col_info.id,
+                unique_id: col_info.id,
+                ..Default::default()
+            })
+            .into_ref();
+            let name = Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new(&v.name.o),
+                ..Default::default()
+            });
+            self.ctx_stack_append(col, name);
+            return Ok(());
         }
 
         if self.plan_ctx.is_none() {

@@ -402,6 +402,7 @@ impl NewSession {
         globals: Arc<SysVarCache>,
         tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> NewSession {
+        tidb_planner::register_expression_hooks();
         if let Some(d) = &domain {
             // `Domain::init` (domain sync engine) and `SysVarSync` (poc sync engine) already
             // initialize `EnableMDL` from cluster meta/global vars during startup bootstrap.

@@ -1,16 +1,179 @@
 //! go-file: pkg/expression/simple_rewriter.go
 //!
-//! The name lookups of `simple_rewriter.go` that the planner's expression rewriter (D09.2)
-//! uses (`FindFieldName`, `FindFieldNameIdxByColName`); the rest of the file
-//! (`ParseSimpleExpr*`, the `BuildOption`s) comes with `buildSimpleExpr`.
+//! Simple expression parsing/building hooks (`BuildOptions`, `BuildSimpleExpr`,
+//! `ParseSimpleExpr`, `ParseSimpleExprWithTableInfo`) and name lookups (`FindFieldName`,
+//! `FindFieldNameIdxByColName`). The planner registers `buildSimpleExpr` (D09.2) once at
+//! init via [`register_simple_expr_builder`], mirroring Go's package-level `BuildSimpleExpr`
+//! function variable.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use tidb_base::Error;
+use tidb_base::{Error, errno, go_args, terror::ClassParser};
+use tidb_model::TableInfo;
 use tidb_parser::ast;
+use tidb_parser::model::CIStr;
+use tidb_parser::types::FieldType;
+use tidb_parser::{ParseOptions, parse};
+use tidb_sessionctx::exprctx::BuildContextRef;
 use tidb_types::field_name::FieldName;
 
 use crate::errors::errNonUniq;
+use crate::expression::ExprRef;
+use crate::schema::Schema;
+
+/// `expression.BuildOptions` (`pkg/expression/expression.go`).
+#[derive(Clone, Default)]
+pub struct BuildOptions<'a> {
+    /// InputSchema is the input schema for expression to build.
+    pub input_schema: Option<&'a Schema>,
+    /// InputNames is the input names for expression to build.
+    pub input_names: Option<&'a [Arc<FieldName>]>,
+    /// SourceTableDB is the database that the source table located.
+    pub source_table_db: CIStr,
+    /// SourceTable is used to provide some extra column info.
+    pub source_table: Option<&'a TableInfo>,
+    /// AllowCastArray specifies whether to allow casting to an array type.
+    pub allow_cast_array: bool,
+    /// TargetFieldType indicates to cast the expression to the target field type if it is not nil.
+    pub target_field_type: Option<&'a FieldType>,
+}
+
+impl<'a> BuildOptions<'a> {
+    /// WithTableInfo specifies table meta for the expression to build.
+    // glue: BuildOptions constructor mirroring pkg/expression/expression.go WithTableInfo
+    pub fn with_table_info(db: &str, tbl_info: &'a TableInfo) -> Self {
+        Self {
+            source_table_db: CIStr::new(db),
+            source_table: Some(tbl_info),
+            ..Self::default()
+        }
+    }
+
+    /// WithInputSchemaAndNames specifies the input schema and names for the expression to build.
+    // glue: BuildOptions constructor mirroring pkg/expression/expression.go WithInputSchemaAndNames
+    pub fn with_input_schema_and_names(
+        schema: Option<&'a Schema>,
+        names: Option<&'a [Arc<FieldName>]>,
+        table: Option<&'a TableInfo>,
+    ) -> Self {
+        Self {
+            input_schema: schema,
+            input_names: names,
+            source_table: table,
+            ..Self::default()
+        }
+    }
+
+    /// WithAllowCastArray specifies whether to allow casting to an array type.
+    // glue: BuildOptions builder mirroring pkg/expression/expression.go WithAllowCastArray
+    pub fn with_allow_cast_array(mut self, allow: bool) -> Self {
+        self.allow_cast_array = allow;
+        self
+    }
+
+    /// WithCastExprTo indicates that we need to cast the generated expression to the target type.
+    // glue: BuildOptions builder mirroring pkg/expression/expression.go WithCastExprTo
+    pub fn with_cast_expr_to(mut self, target_ft: &'a FieldType) -> Self {
+        self.target_field_type = Some(target_ft);
+        self
+    }
+}
+
+/// Callback backing Go's package-level `expression.BuildSimpleExpr` function variable,
+/// registered by `tidb-planner` (D09.2 `buildSimpleExpr`).
+pub type SimpleExprBuilderFn =
+    dyn Fn(&BuildContextRef, &ast::Expr, &BuildOptions<'_>) -> Result<ExprRef, Error> + Send + Sync;
+
+static SIMPLE_EXPR_BUILDER: OnceLock<Box<SimpleExprBuilderFn>> = OnceLock::new();
+
+/// Registers the planner's `buildSimpleExpr` callback (idempotent).
+// glue: assignment to the package-level func variable expression.BuildSimpleExpr
+pub fn register_simple_expr_builder(f: Box<SimpleExprBuilderFn>) {
+    let _ = SIMPLE_EXPR_BUILDER.set(f);
+}
+
+/// Reports whether [`register_simple_expr_builder`] has been called.
+// glue: check whether expression.BuildSimpleExpr is initialized
+pub fn is_simple_expr_builder_registered() -> bool {
+    SIMPLE_EXPR_BUILDER.get().is_some()
+}
+
+/// `expression.BuildSimpleExpr` (`pkg/expression/expression.go:110`).
+// glue: dispatch to registered expression.BuildSimpleExpr
+pub fn build_simple_expr(
+    ctx: &BuildContextRef,
+    node: &ast::Expr,
+    opts: &BuildOptions<'_>,
+) -> Result<ExprRef, Error> {
+    let f = SIMPLE_EXPR_BUILDER.get().ok_or_else(|| {
+        tidb_base::errors::new("expression.BuildSimpleExpr is not registered (nil func in Go)")
+    })?;
+    f(ctx, node, opts)
+}
+
+/// ParseSimpleExprWithTableInfo parses simple expression string using table meta.
+// go: ParseSimpleExprWithTableInfo L1
+pub fn parse_simple_expr_with_table_info(
+    ctx: &BuildContextRef,
+    expr_str: &str,
+    table_info: &TableInfo,
+) -> Result<ExprRef, Error> {
+    parse_simple_expr(
+        ctx,
+        expr_str,
+        &BuildOptions::with_table_info("", table_info),
+    )
+}
+
+/// ParseSimpleExpr parses simple expression string to Expression.
+/// The expression string must only reference the column in table Info.
+// go: ParseSimpleExpr L2 (uses tidb_parser::parse with default options; parse error text is Rust parser's)
+pub fn parse_simple_expr(
+    ctx: &BuildContextRef,
+    expr_str: &str,
+    opts: &BuildOptions<'_>,
+) -> Result<ExprRef, Error> {
+    if expr_str.is_empty() {
+        return Err(tidb_base::errors::new(
+            "expression should not be an empty string",
+        ));
+    }
+    let sql = format!("select {expr_str}");
+    let out = match parse(&sql, &ParseOptions::default()) {
+        Ok(out) => out,
+        Err(e) => {
+            return Err(ClassParser
+                .new_std(errno::ErrParse)
+                .gen_with_stack_by_args(go_args![
+                    "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use",
+                    e.to_string()
+                ]));
+        }
+    };
+    for warn in &out.warnings {
+        ctx.get_eval_ctx()
+            .append_warning(ClassParser.new_std(errno::ErrParse).gen_with_stack_by_args(
+                go_args![
+                    "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use",
+                    warn.msg.clone()
+                ],
+            ));
+    }
+    let expr = match out.stmts.first() {
+        Some(ast::Stmt::Select(sel)) => {
+            match sel.fields.fields.first().and_then(|f| f.expr.as_ref()) {
+                Some(e) => e,
+                None => {
+                    return Err(tidb_base::errors::new("expression node should be present"));
+                }
+            }
+        }
+        _ => {
+            return Err(tidb_base::errors::new("expression node should be present"));
+        }
+    };
+    build_simple_expr(ctx, expr, opts)
+}
 
 /// `ast.ColumnName.String()`: the lower-case `schema.table.name`, empty parts omitted.
 // glue: ast.ColumnName.String (pkg/parser/ast, D02.2)

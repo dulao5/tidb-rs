@@ -327,6 +327,7 @@ fn cli_tikv_connections(matches: &clap::ArgMatches, args: &Args) -> Option<usize
 }
 
 fn main() {
+    tidb_planner::register_expression_hooks();
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let is_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);

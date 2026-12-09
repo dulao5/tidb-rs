@@ -243,11 +243,39 @@ pub trait PhysicalTable: Table {
 
 /// PartitionedTable is a Table, and it has a GetPartition() method. GetPartition() gets the
 /// partition from a partition table by a physical table ID.
-///
-/// Part 1 marker: Go's methods (`GetPartition`, `GetPartitionByRow`, `GetAllPartitionIDs`,
-/// ...) come with `partition.go` in part 2 (blocked-by:D06.4); until then a caller that
-/// finds a partitioned table must stop at its own boundary stub.
-pub trait PartitionedTable: Table {}
+pub trait PartitionedTable: Table {
+    // glue: interface method PartitionedTable.GetPartition
+    fn get_partition(&self, pid: i64) -> Option<Arc<dyn PhysicalTable>>;
+
+    // glue: interface method PartitionedTable.GetPartitionByRow
+    fn get_partition_by_row(
+        &self,
+        ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+        r: &[tidb_types::datum::Datum],
+    ) -> Result<Arc<dyn PhysicalTable>, Error>;
+
+    // glue: interface method PartitionedTable.GetPartitionIdxByRow
+    fn get_partition_idx_by_row(
+        &self,
+        ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+        r: &[tidb_types::datum::Datum],
+    ) -> Result<isize, Error>;
+
+    // glue: interface method PartitionedTable.GetAllPartitionIDs
+    fn get_all_partition_ids(&self) -> Vec<i64>;
+
+    // glue: interface method PartitionedTable.GetPartitionColumnIDs
+    fn get_partition_column_ids(&self) -> Vec<i64>;
+
+    // glue: interface method PartitionedTable.GetPartitionColumnNames
+    fn get_partition_column_names(&self) -> Vec<tidb_parser::model::CIStr>;
+
+    /// Returns the built [`crate::tables::partition::PartitionExpr`] (Go's
+    /// `partitionedTable.PartitionExpr()`).
+    // glue: interface method partitionedTable.PartitionExpr
+    fn partition_expr(&self)
+    -> Result<Option<Arc<crate::tables::partition::PartitionExpr>>, Error>;
+}
 
 /// CachedTable is a Table, and it has a UpdateLockForRead() method. UpdateLockForRead()
 /// according to the reasons for not meeting the read conditions, update the lock information,
