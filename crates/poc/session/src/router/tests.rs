@@ -1027,9 +1027,8 @@ fn step0_sql_mode_bits_route_with_session_sql_mode() {
 
 /// The three W48 statements of #509 (Go's integration test `types/const`, lines 13, 141 and
 /// 142) now parse with the active session `sql_mode`:
-/// 1. `SELECT 'hello' || 'world'` under `PIPES_AS_CONCAT` parses as `CONCAT(...)`, so precheck
-///    routes it to `Poc(Reason::Ast("function not ported"))` and it returns 1235 rather than
-///    wrong `0`.
+/// 1. `SELECT 'hello' || 'world'` under `PIPES_AS_CONCAT` parses as `CONCAT(...)` (ported in
+///    D08.6 STR1), routes to `Route::New`, and returns `"helloworld"` rather than `0`.
 /// 2. `SELECT * FROM sbtest1 WHERE NOT id BETWEEN 2 AND 3` under `HIGH_NOT_PRECEDENCE` parses
 ///    as `Between(Not2, ...)` and routes `Route::New` rather than falling behind a guard.
 /// 3. `SELECT NOT 1 BETWEEN -5 AND 5` executes on the real new stack and flips from `0`
@@ -1046,12 +1045,11 @@ fn w48_sql_mode_cases_match_go() {
         );
         block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
         let stmt = parse_with("SELECT 'hello' || 'world'", &r);
+        assert_eq!(r.route(&stmt, &p, false), Route::New);
         assert_eq!(
-            r.route(&stmt, &p, false),
-            Route::Poc(Reason::Ast("function not ported"))
+            encoded_cell(&block_on(r.query(&mut p, "SELECT 'hello' || 'world'"))),
+            b"helloworld"
         );
-        let e = block_on(r.query(&mut p, "SELECT 'hello' || 'world'")).unwrap_err();
-        assert_eq!(e.code, 1235, "{}", e.message);
         block_on(r.query(&mut p, "SET @@sql_mode = DEFAULT")).unwrap();
         assert_eq!(
             encoded_cell(&block_on(r.query(&mut p, "SELECT 'hello' || 'world'"))),
@@ -1059,12 +1057,13 @@ fn w48_sql_mode_cases_match_go() {
         );
     }
 
-    // Also verify scripted strict mode does not touch the new stack under PIPES_AS_CONCAT.
+    // Also verify scripted strict mode still rejects unported functions without touching the new
+    // stack under PIPES_AS_CONCAT (SOUNDEX is outside Wave 1).
     {
         let mut p = poc();
         let (mut r, script) = scripted(NewStackMode::Strict, &p);
         block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
-        let e = block_on(r.query(&mut p, "SELECT 'hello' || 'world'")).unwrap_err();
+        let e = block_on(r.query(&mut p, "SELECT SOUNDEX('hello' || 'world')")).unwrap_err();
         assert_eq!(e.code, 1235, "{}", e.message);
         assert!(script.lock().unwrap().log.is_empty());
     }
@@ -1233,10 +1232,8 @@ fn all_sql_mode_bits_execute_and_fallback_reparse_with_session_mode() {
             1054
         );
         assert_eq!(
-            block_on(r.query(&mut p, "SELECT 'a' || 'b'"))
-                .unwrap_err()
-                .code,
-            1235
+            encoded_cell(&block_on(r.query(&mut p, "SELECT 'a' || 'b'"))),
+            b"ab"
         );
     }
 }
@@ -1308,10 +1305,20 @@ fn prepared_under_sql_mode_uses_prepare_time_mode() {
     let def_info = block_on(r.prepare(&mut p, 3, "SELECT CAST(? AS REAL)")).unwrap();
     assert_eq!(def_info.columns[0].column_type, ColumnType::Double);
 
-    // 3. PIPES_AS_CONCAT: `SELECT 'hello' || 'world'` parses as CONCAT -> PoC-owned at PREPARE.
+    // 3. PIPES_AS_CONCAT: `SELECT 'hello' || 'world'` parses as CONCAT -> new-stack owned at
+    //    PREPARE (D08.6 STR1), and executing after SET sql_mode = DEFAULT preserves CONCAT.
     block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
-    let e = block_on(r.prepare(&mut p, 4, "SELECT 'hello' || 'world'")).unwrap_err();
-    assert_eq!(e.code, 1235, "{}", e.message);
+    let concat_info = block_on(r.prepare(&mut p, 4, "SELECT 'hello' || 'world'")).unwrap();
+    assert_eq!(concat_info.columns[0].column_type, ColumnType::VarString);
+    assert!(matches!(r.owner(4), Some(Owner::New { .. })));
+
+    block_on(r.query(&mut p, "SET sql_mode = DEFAULT")).unwrap();
+    let Ok(Response::Encoded(concat_rs)) = block_on(r.execute(&mut p, 4, vec![])) else {
+        panic!("expected new-stack encoded execute result");
+    };
+    let row = &concat_rs.rows[0];
+    let len = row[2] as usize;
+    assert_eq!(&row[3..3 + len], b"helloworld");
 }
 
 /// #509 / #555: `PREPARE -> EXECUTE -> SET sql_mode -> EXECUTE -> CLOSE -> re-PREPARE -> EXECUTE`
