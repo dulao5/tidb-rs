@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
 use tidb_base::gostd::time::utc;
 use tidb_base::mysql::{NotNullFlag, SQLMode, TypeLong};
@@ -473,13 +472,12 @@ fn compare_subquery_equal_any_ne_all_errors_and_quantifier_boundary() {
         err_str(&err)
     );
 
-    // 5. `> ANY` builds quantifier plan and cleanly surfaces D08.9 (`if` builtin) without panicking.
-    let err = build_err("SELECT a FROM t1 WHERE a > ANY (SELECT a FROM t2)");
-    assert_eq!(
-        blocked_by(&err),
-        Some("D08.9"),
-        "expected D08.9 boundary for `if`, got: {}",
-        err_str(&err)
+    // 5. `> ANY` builds quantifier plan cleanly now that `if` (D08.9) is ported.
+    let (arena, root, _) = build_ok("SELECT a FROM t1 WHERE a > ANY (SELECT a FROM t2)");
+    assert!(
+        count_kind(&arena, root, LogicalKind::Apply) >= 1
+            || count_kind(&arena, root, LogicalKind::Join) >= 1,
+        "`> ANY` must build a quantifier join/apply plan"
     );
 }
 

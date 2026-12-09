@@ -193,9 +193,15 @@ pub enum ArgsFallback {
     /// The arguments are evaluated by the parent RPN program (`RpnNode::Call`).
     None,
     /// `builtinLogicAndSig` / `builtinLogicOrSig`: `args[0]` is evaluated (its error is
-    /// returned); when `args[1]` fails or adds warnings, the warnings since `args[0]` are
-    /// truncated and the chunk is evaluated by the row version.
+    /// returned); when `args[1]` fails or adds warnings, the warnings since before `args[0]`
+    /// are truncated and the chunk is evaluated by the row version.
     SecondArg,
+    /// `builtinIf*Sig` / `builtinIfNull*Sig`: `args[0]` is evaluated first (its error is
+    /// returned directly); then `before_warns` is recorded and `args[1..]` are evaluated in
+    /// order. When any `args[i]` (`i >= 1`) fails or adds warnings past `before_warns`, the
+    /// warnings are truncated back to `before_warns` (keeping `args[0]`'s warnings, matching
+    /// Go `builtin_control_vec_generated.go`) and the chunk is evaluated by the row version.
+    AfterFirstArg,
     /// `builtinCoalesce*Sig` and `builtinCaseWhen*Sig`: the arguments are evaluated in order;
     /// when any of them (the first one too) fails or adds warnings, the warnings it added
     /// are truncated (only when there are new ones) and the chunk is evaluated by the row
@@ -1409,8 +1415,13 @@ fn sig_eval_type(func: &ExprRef) -> EvalType {
 ///
 /// - `SecondArg` (`builtinLogicAndSig` / `builtinLogicOrSig.vecEvalInt`): `args[0]` is
 ///   evaluated (its error is returned), then `args[1]`; when that fails or adds warnings,
-///   the warnings since `args[0]` are truncated and the chunk is evaluated by the row
+///   the warnings since before `args[0]` are truncated and the chunk is evaluated by the row
 ///   version (`fallbackEvalInt`).
+/// - `AfterFirstArg` (`builtinIf*Sig.vecEvalXxx`, `builtinIfNull*Sig.vecEvalXxx`): `args[0]`
+///   is evaluated first (its error is returned directly), then `before` is updated to the
+///   current warning count; each remaining `args[i]` (`i >= 1`) is evaluated in order, and
+///   when one fails or adds warnings past `before`, warnings are truncated to `before` (when
+///   `after > before`) and the chunk is evaluated by the row version (`fallbackEvalXxx`).
 /// - `EveryArg` (`builtinCoalesce*Sig.vecEvalXxx`, `builtinCaseWhen*Sig.vecEvalXxx`): every
 ///   argument in order; when one of them fails or adds warnings (counted from before
 ///   `args[0]`), the warnings are truncated to before `args[0]` if there are new ones and the
@@ -1448,7 +1459,7 @@ fn row_fallback_call(
         };
         return vec_fn(f, ctx, st, &mut eval_arg, input, result);
     }
-    let before = ctx.warning_count();
+    let mut before = ctx.warning_count();
     let mut cols: Vec<Column> = Vec::with_capacity(args.len());
     let mut fallback = false;
     let mut err = None;
@@ -1468,6 +1479,22 @@ fn row_fallback_call(
             ArgsFallback::SecondArg => {
                 if r.is_err() || after > before_arg {
                     ctx.truncate_warnings(before);
+                    fallback = true;
+                    break;
+                }
+            }
+            ArgsFallback::AfterFirstArg if i == 0 => {
+                if let Err(e) = r {
+                    err = Some(e);
+                    break;
+                }
+                before = after;
+            }
+            ArgsFallback::AfterFirstArg => {
+                if r.is_err() || after > before {
+                    if after > before {
+                        ctx.truncate_warnings(before);
+                    }
                     fallback = true;
                     break;
                 }
@@ -1514,6 +1541,20 @@ fn row_fallback_call(
 // go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenTimeSig.fallbackEvalTime L1
 // go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenDurationSig.fallbackEvalDuration L1
 // go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenJSONSig.fallbackEvalJSON L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfIntSig.fallbackEvalInt L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfRealSig.fallbackEvalReal L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfDecimalSig.fallbackEvalDecimal L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfStringSig.fallbackEvalString L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfTimeSig.fallbackEvalTime L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfDurationSig.fallbackEvalDuration L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfJSONSig.fallbackEvalJSON L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullIntSig.fallbackEvalInt L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullRealSig.fallbackEvalReal L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullDecimalSig.fallbackEvalDecimal L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullStringSig.fallbackEvalString L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullTimeSig.fallbackEvalTime L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullDurationSig.fallbackEvalDuration L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinIfNullJSONSig.fallbackEvalJSON L1
 fn eval_rows_into(
     ctx: &dyn EvalContext,
     st: &EvalState,

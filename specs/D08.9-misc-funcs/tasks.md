@@ -17,8 +17,8 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 - [ ] P1-1 （D08.12）TIDB_DECODE_SQL_DIGESTS 的 digest 文本查询（需要对 statements_summary 的 SQLExecutor；infoschema reader D12.13 也用）：`NewSQLDigestTextRetriever`、`SQLDigestTextRetriever.RetrieveGlobal`、`SQLDigestTextRetriever.RetrieveLocal`、`SQLDigestTextRetriever.runFetchDigestQuery`、`SQLDigestTextRetriever.runMockQuery`、`SQLDigestTextRetriever.updateDigestInfo`
 - [ ] P1-2 （D08.12）`PopRowFirstArg`：需要 ROW()（#882：`ROW()` 本身按 spec §8 移植后将解除此依赖，但 `PopRowFirstArg` 不在 #882 范围内，留待需要时再做）
-- [ ] P1-3 （D08.1 T6e，Lucky 评审 #108）IF/IFNULL 的第三种 `ArgsFallback`（warning 基准在 `args[0]` 之后，回退时 `args[0]` 的 warning 出现两次）；守护测试（目前尚未在 `crates/expression` 建立，随 **MISC1b** 新建）：Go 中有 `fallbackEvalXxx` 的 30 个签名，已注册的都必须 `args_fallback != None`；`builtin_control.rs` 的 7 个函数仍归 D08.9，D08.9 第一批要覆盖 IF/IFNULL/CASE 的所有分支后再列入覆盖清单（#713：CASE WHEN 的 7 个签名注册为 `ArgsFallback::EveryArg`，`InferType4ControlFuncs` 及其 6 个辅助函数列入 tracker govec `casebuild` 的覆盖清单；IF/IFNULL 的第三种 `ArgsFallback::AfterFirstArg` 纳入 **MISC1b**）
-- [ ] P1-4 （D08.2）`constant_fold.go` 的 `ifFoldHandler`、`ifNullFoldHandler`、`caseWhenHandler` 已移植（`constant_fold.rs`），IF / IFNULL / CASE WHEN 注册后由 govec 覆盖（#713：CASE WHEN 已注册；IF / IFNULL 纳入 **MISC1b**）
+- [x] P1-3 （D08.1 T6e，Lucky 评审 #108）IF/IFNULL 的第三种 `ArgsFallback`（warning 基准在 `args[0]` 之后，回退时 `args[0]` 的 warning 出现两次）；守护测试（`crates/expression/tests/builtin_unit.rs::fallback_eval_signatures_all_declare_args_fallback`）：Go 中有 `fallbackEvalXxx` 的 30 个签名全部已注册且 `args_fallback != None`；`builtin_control.rs` 的 7 个函数列入覆盖清单（#713 完成 CASE WHEN 7 签名，**MISC1b** 完成 IF/IFNULL 14 签名 `ArgsFallback::AfterFirstArg` 及 30 签名守护测试）
+- [x] P1-4 （D08.2）`constant_fold.go` 的 `ifFoldHandler`、`ifNullFoldHandler`、`caseWhenHandler` 已移植（`constant_fold.rs`），IF / IFNULL / CASE WHEN 注册后由 govec 覆盖（#713：CASE WHEN 已注册；**MISC1b**：IF / IFNULL 已注册并由 `ifbuild` 覆盖）
 
 ## 从 D08.3 继承
 

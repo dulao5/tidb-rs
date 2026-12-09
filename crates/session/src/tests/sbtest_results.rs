@@ -1110,8 +1110,8 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
 
 /// End-to-end aggregation (`COUNT`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`) and
 /// `DISTINCT c ... ORDER BY c` execution on the new stack, verifying rows, column metadata,
-/// and prepared plan cache hits/rebuilds against Go TiDB v8.5.8.
-/// `GROUP BY id` with `COUNT(*)` remains pinned at `D08.9` (`rewriteCount -> ast.If`).
+/// and prepared plan cache hits/rebuilds against Go TiDB v8.5.8 (including `GROUP BY id`
+/// with `COUNT(*)`, eliminated via `rewriteCount -> ast.If`).
 #[test]
 fn aggregates_and_distinct_run_on_new_stack() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1282,11 +1282,17 @@ fn aggregates_and_distinct_run_on_new_stack() {
     s.drop_prepared_stmt(info.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
 
-    // 6. GROUP BY PK still eliminates the agg via rewriteCount -> ast.If (D08.9).
-    let pk_cnt_sql = "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id";
-    let before = s.executed_stmts();
-    let r = run_text(&mut s, pk_cnt_sql);
-    assert_eq!(assert_falls_back(&s, pk_cnt_sql, before, r), "D08.9");
+    // 6. GROUP BY PK eliminates the agg via rewriteCount -> ast.If (D08.9) and runs on the new stack.
+    let pk_cnt_sql =
+        "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id ORDER BY id";
+    let (cols, rows) = run_text(&mut s, pk_cnt_sql).unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].name, "id");
+    assert_eq!(cols[1].name, "COUNT(*)");
+    let expected: Vec<Vec<String>> = (1..=10)
+        .map(|id| vec![id.to_string(), "1".to_owned()])
+        .collect();
+    assert_eq!(rows, expected);
 }
 
 /// The name of an expression column is the text of its select field, as Go v8.5.8 sends it

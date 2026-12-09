@@ -110,7 +110,6 @@ fn eliminates_column_projection_under_aggregation() {
 /// reproduced on v8.5.8, report §3.3.1 and #148). With copy-on-write only the projection's copy
 /// changes. This test pins the Rust behaviour; the divergence is a finding, not a fix.
 #[test]
-#[ignore = "blocked-by:D08.9 (the IF function class is not ported; run when it is)"]
 fn fold_then_set_flag_is_copy_on_write() {
     let mut vars = session();
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx());

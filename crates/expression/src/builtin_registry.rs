@@ -165,6 +165,8 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::In, &crate::builtin_other::IN_CLASS),
     (ast::RowFunc, &crate::builtin_other::ROW_CLASS),
     (ast::Case, &crate::builtin_control::CASE_WHEN_CLASS),
+    (ast::If, &crate::builtin_control::IF_CLASS),
+    (ast::Ifnull, &crate::builtin_control::IF_NULL_CLASS),
     (ast::Charset, &crate::builtin_info::CHARSET_CLASS),
     (ast::Coercibility, &crate::builtin_info::COERCIBILITY_CLASS),
     (ast::Collation, &crate::builtin_info::COLLATION_CLASS),

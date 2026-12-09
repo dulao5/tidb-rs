@@ -2807,7 +2807,7 @@ pub fn build_cast_function_with_check(
 /// path is unreachable (D08.9 spec §7.5 item 2). IF and ELT are not ported, so no
 /// node built by tidb-rs can be one of them: their branches stay a temporary stub
 /// (constitution art. 4.3; IF with D08.9, ELT with the string functions D08.6).
-// go: TryPushCastIntoControlFunctionForHybridType L2 (shared nodes copied before the change; the IF and ELT branches are a temporary stub: IF / ELT are not ported, D08.9 / D08.6)
+// go: TryPushCastIntoControlFunctionForHybridType L2 (shared nodes copied before the change; the ELT branch is a temporary stub: ELT is not ported, D08.6)
 pub fn try_push_cast_into_control_function_for_hybrid_type(
     ctx: &dyn BuildContext,
     expr: ExprRef,
@@ -2831,9 +2831,27 @@ pub fn try_push_cast_into_control_function_for_hybrid_type(
     let mut args = sf.get_args().to_vec();
     match sf.func_name.l.as_str() {
         ast::If if is_hybrid(&args[1]) || is_hybrid(&args[2]) => {
-            unimplemented!(
-                "TryPushCastIntoControlFunctionForHybridType: if is not ported yet (D08.9)"
-            );
+            drop(ectx);
+            let Ok(a1) = wrap_cast_func(ctx, Arc::clone(&args[1])) else {
+                return expr;
+            };
+            let Ok(a2) = wrap_cast_func(ctx, Arc::clone(&args[2])) else {
+                return expr;
+            };
+            args[1] = a1;
+            args[2] = a2;
+            let Some(class) = crate::builtin_registry::function_class(ast::If) else {
+                return expr;
+            };
+            let Ok(mut f) = class.get_function(ctx, args) else {
+                return expr;
+            };
+            f.get_ret_tp();
+            let mut expr = expr;
+            if let Expr::ScalarFunction(sf) = Arc::make_mut(&mut expr) {
+                sf.function = f;
+            }
+            return expr;
         }
         ast::Case => {
             let mut has_hybrid = false;

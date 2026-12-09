@@ -1004,3 +1004,18 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinLocate2ArgsUTF8Sig.evalInt and
 rationale = "Reproducible silent wrong-result bug in Go v8.5.8 vectorized evaluation where Go's own row path, TiKV, and MySQL all return the correct collation-aware match index (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream fixes builtinLocate{2,3}ArgsUTF8Sig.vecEvalInt to use locateStringWithCollation and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- IFNULL JSON / VECTOR row-path arg0 error swallowing bug (D08.9 MISC1b, #984) ----
+
+[[ruling]]
+id = "R68"
+name = "ifnull-json-vector-row-arg0-error-propagation"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::ifnull_json_and_vector_propagate_arg0_error_in_both_drivers"
+source = "#984 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §9.2; Constitution Art. 9.3 (Maya confirmed 2026-12-09)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinIfNullJSONSig.evalJSON (pkg/expression/builtin_control.go:1092) and builtinIfNullVectorFloat32Sig.evalVectorFloat32 (pkg/expression/builtin_control.go:1111) check `if !isNull` instead of `if !isNull || err != nil`, silently swallowing errors from args[0] when args[0] returns `(zero, true, err)` (e.g. a nested IF or CASE whose condition overflows BIGINT) and evaluating args[1] instead. Live repro on Go v8.5.8 (--store=unistore, CREATE TABLE t (a BIGINT); INSERT INTO t VALUES (9223372036854775807)): `SELECT IFNULL(IF(a + 1, CAST('1' AS JSON), CAST('2' AS JSON)), CAST('3' AS JSON)) FROM t` returns `3` (rc=0) at tidb_enable_vectorized_expression=0 but ERROR 1690 at vec=1; the VECTOR equivalent returns `[3]` (rc=0) even at vec=1 because builtinIfNullVectorFloat32Sig is novec. Meanwhile Go's own vecEvalJSON and all six other builtinIfNull*Sig types return ERROR 1690. tidb-rs propagates args[0] errors immediately in both row and vector drivers."
+rationale = "Reproducible silent wrong-result bug in Go v8.5.8 row evaluation where Go's own vecEvalJSON, the other six IFNULL types, and MySQL return the error (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes builtin_control.go:1092,1111 (`if !isNull || err != nil`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
