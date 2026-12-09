@@ -2636,3 +2636,25 @@ pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
     haystack.windows(needle.len()).position(|w| w == needle)
 }
+
+/// timeZone2int converts a validated time zone offset string (`[+-]H[H]:M[M]`) into seconds.
+// go: timeZone2int L1
+pub fn time_zone2int(tz: &str) -> i32 {
+    let sign = if tz.starts_with('-') { -1 } else { 1 };
+    let i = tz.find(':').expect("validated timezone offset has ':'");
+    let h: i32 = match tz[1..i].parse() {
+        Ok(v) => v,
+        Err(e) => {
+            tidb_base::terror::log(Some(&Error::plain(e.to_string())));
+            0
+        }
+    };
+    let m: i32 = match tz[i + 1..].parse() {
+        Ok(v) => v,
+        Err(e) => {
+            tidb_base::terror::log(Some(&Error::plain(e.to_string())));
+            0
+        }
+    };
+    sign * ((h * 3600) + (m * 60))
+}

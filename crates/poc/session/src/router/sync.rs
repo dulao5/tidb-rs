@@ -43,6 +43,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "sql_safe_updates",
     "tidb_batch_pending_tiflash_count",
     "tidb_enable_noop_functions",
+    "timestamp",
     "tidb_enable_parallel_apply",
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
@@ -155,8 +156,17 @@ pub(crate) fn value_text(vars: &mut SessionVars, name: &str, v: &SetValue) -> Op
         // `if err != nil || nativeVal.IsNull() { return "", err }`.
         SetValue::Literal(Literal::Null) => Some(String::new()),
         // `SET x = DEFAULT` of a session variable: the global value (Go
-        // `SetExecutor.getVarValue` with no sysVar: `GetGlobalSystemVar`).
-        SetValue::Default => vars.get_global_system_var(name).ok(),
+        // `SetExecutor.getVarValue` with no sysVar: `GetGlobalSystemVar`), or for session-only
+        // variables (`!sv.has_global_scope()`, e.g. `timestamp`), the sysvar's own default value.
+        SetValue::Default => {
+            if let Some(sv) = tidb_sessionctx::variable::get_sys_var(name)
+                && !sv.has_global_scope()
+            {
+                Some(sv.value.to_owned())
+            } else {
+                vars.get_global_system_var(name).ok()
+            }
+        }
         _ => None,
     }
 }
@@ -228,7 +238,11 @@ pub(crate) fn sync_set(
                 global: false,
                 value,
             } => {
-                if *value == SetValue::Default && !globals_loaded {
+                if *value == SetValue::Default
+                    && !globals_loaded
+                    && tidb_sessionctx::variable::get_sys_var(name)
+                        .is_none_or(|sv| sv.has_global_scope())
+                {
                     if let Some(canonical) =
                         clear_aliases_in(diverged, Some(pending_defaults), name)
                     {

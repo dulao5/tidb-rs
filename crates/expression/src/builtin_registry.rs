@@ -252,6 +252,15 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::Year, &crate::builtin_time_parts::YEAR_CLASS),
     (ast::Time, &crate::builtin_time_parts::TIME_CLASS),
     (ast::Quarter, &crate::builtin_time_parts::QUARTER_CLASS),
+    (
+        ast::UnixTimestamp,
+        &crate::builtin_time_tz::UNIX_TIMESTAMP_CLASS,
+    ),
+    (
+        ast::FromUnixTime,
+        &crate::builtin_time_tz::FROM_UNIX_TIME_CLASS,
+    ),
+    (ast::ConvertTz, &crate::builtin_time_tz::CONVERT_TZ_CLASS),
     (ast::LE, &crate::builtin_compare::LE_CLASS),
     (ast::GT, &crate::builtin_compare::GT_CLASS),
     (ast::GE, &crate::builtin_compare::GE_CLASS),
