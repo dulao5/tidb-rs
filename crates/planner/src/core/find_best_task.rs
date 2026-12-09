@@ -18,7 +18,7 @@
 //! - a `candidatePath` owns a copy of its access path (Go points into the DataSource's
 //!   path); `matchProperty`'s writes to the path are written back to the DataSource's path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -28,10 +28,15 @@ use tidb_base::gostd::conv::f64_to_u64;
 use tidb_base::gostd::time::utc;
 use tidb_base::kv;
 use tidb_base::mysql::{TypeLonglong, has_binary_flag, has_pri_key_flag, has_unsigned_flag};
-use tidb_expr_pushdown::infer_pushdown::push_down_exprs;
-use tidb_expression::{Column, Expr, ExprRef, new_schema};
+use tidb_expr_pushdown::infer_pushdown::{can_exprs_push_down, push_down_exprs};
+use tidb_expression::column::col_info_to_col;
+use tidb_expression::expression::{compose_cnf_condition, compose_dnf_condition};
+use tidb_expression::{Column, Expr, ExprRef, Schema, new_schema};
 use tidb_kv::key::{Handle, IntHandle};
-use tidb_model::{ExtraHandleID, ExtraHandleName, ExtraPhysTblID, ExtraPhysTblIDName, StatePublic};
+use tidb_model::{
+    ExtraHandleID, ExtraHandleName, ExtraPhysTblID, ExtraPhysTblIDName, StatePublic,
+    find_column_info_by_id,
+};
 use tidb_parser::types::UnspecifiedLength;
 use tidb_sessionctx::planbase::PlanCounterTp;
 use tidb_sessionctx::ranger::Range;
@@ -40,8 +45,9 @@ use tidb_types::datum::Datum;
 use tidb_types::field_type::new_field_type;
 
 use crate::arena::PlanId;
-use crate::base::{self, LogicalPlan, PhysicalPlan};
+use crate::base::{self, LogicalPlan, PhysicalKind, PhysicalPlan};
 use crate::core::cost::{SelectionFactor, ToleranceFactor};
+use crate::core::indexmerge_path::is_mv_index_path;
 use crate::core::physical_plans::{
     PhysPlanPartInfo, PhysicalIndexScan, PhysicalSelection, PhysicalTableDual, PhysicalTableScan,
 };
@@ -61,6 +67,7 @@ use crate::property::{
     PropMatchedNeedMergeSort, PropNotMatched, RootTaskType, SortItem, StatsInfo, TaskType,
 };
 use crate::util::fixcontrol;
+use crate::util::handle_cols::new_int_handle_cols;
 use crate::util::misc::clone_col_infos;
 use crate::util::optimizetrace::{PhysicalOptimizeOp, new_default_plan_cost_option};
 use crate::util::path::{Col2Len, compare_col2_len, extract_col2_len};
@@ -744,6 +751,10 @@ pub struct CandidatePath {
     pub match_prop_result: PhysicalPropMatchResult,
     /// partialOrderMatchResult records whether this path can provide partial order using prefix index.
     pub partial_order_match_result: PartialOrderMatchResult,
+    /// matchWithAdvisorySortItems indicates whether the path matched using AdvisorySortItems.
+    pub match_with_advisory_sort_items: bool,
+    /// partialPathMatchResults stores matchProperty result for each partial path in IndexMerge.
+    pub partial_path_match_results: Vec<PhysicalPropMatchResult>,
     /// how many index columns are used in access conditions in this IndexJoin.
     pub index_join_cols: isize,
     /// cached result of whether this path covers the full scan range.
@@ -787,12 +798,6 @@ fn compare_global_index(lhs: &CandidatePath, rhs: &CandidatePath) -> isize {
         lhs.path.index.as_ref().expect("index path").global,
         rhs.path.index.as_ref().expect("index path").global,
     )
-}
-
-/// `isMVIndexPath` (`indexmerge_path.go`): whether the path is a multi-valued index path.
-// glue: isMVIndexPath of indexmerge_path.go (D10.7), the one check skyline pruning needs
-fn is_mv_index_path(path: &AccessPath) -> bool {
-    !path.is_table_path() && path.index.as_ref().is_some_and(|i| i.mv_index)
 }
 
 /// compareCandidates is the core of skyline pruning, which is used to decide which
@@ -1390,13 +1395,449 @@ pub(crate) fn get_index_candidate_for_index_join(
     candidate
 }
 
-// glue: stub of expressionContainsHash, blocked-by:D10.7 (the filters of index merge paths)
-// glue: stub of checkColinSchema, blocked-by:D10.7 (the partial table scans of index merge)
+// go: matchPropForIndexMergeAlternatives L1 [M-CTX]
+#[allow(clippy::type_complexity)]
+fn match_prop_for_index_merge_alternatives(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    path: &AccessPath,
+    prop: &PhysicalProperty,
+) -> Result<
+    (
+        Option<AccessPath>,
+        Vec<PhysicalPropMatchResult>,
+        bool,
+        PhysicalPropMatchResult,
+    ),
+    Error,
+> {
+    // target:
+    //  1: index merge case, try to match the every alternative partial path to the order property as long as
+    //  possible, and generate that property-matched index merge path out if any.
+    //  2: If the prop is empty (means no sort requirement) but AdvisorySortItems is set, prefer alternatives
+    //  that can satisfy the advisory sort items for potential Limit pushdown.
+    //  3: If neither, generate a random index partial combination path from all alternatives.
+
+    // Execution part doesn't support the merge operation for intersection case yet.
+    if path.index_merge_is_intersection {
+        return Ok((None, Vec::new(), false, PropNotMatched));
+    }
+
+    let no_sort_item = prop.is_sort_item_empty();
+    let (all_same, _) = prop.all_same_order();
+    if !all_same {
+        return Ok((None, Vec::new(), false, PropNotMatched));
+    }
+
+    // When SortItems is empty and AdvisorySortItems is set, use advisory items
+    // as soft sort requirements. Alternatives that satisfy AdvisorySortItems
+    // can benefit from Limit pushdown.
+    let use_advisory_sort_items = no_sort_item && !prop.advisory_sort_items.is_empty();
+    let advisory_prop = if use_advisory_sort_items {
+        let mut ap = prop.clone_essential_fields();
+        ap.sort_items = ap.advisory_sort_items.clone();
+        Some(ap)
+    } else {
+        None
+    };
+
+    // step1: match the property from all the index partial alternative paths.
+    let mut determined_index_partial_paths: Vec<AccessPath> =
+        Vec::with_capacity(path.partial_alternative_index_paths.len());
+    let mut partial_path_match_results: Vec<PhysicalPropMatchResult> =
+        Vec::with_capacity(path.partial_alternative_index_paths.len());
+    let mut used_index_map: HashSet<i64> = HashSet::with_capacity(1);
+    for one_or_branch_orig in &path.partial_alternative_index_paths {
+        let mut one_or_branch: Vec<AccessPath> = one_or_branch_orig.clone();
+        let mut match_idxes: Vec<usize> = Vec::with_capacity(1);
+        // altMatchResults[i] stores the matchProperty result for
+        // oneORBranch[i]. It is populated during advisory or fallback matching.
+        let mut alt_match_results: Vec<PhysicalPropMatchResult> =
+            vec![PropNotMatched; one_or_branch.len()];
+
+        if let Some(ref ap) = advisory_prop {
+            // First pass: prefer alternatives that satisfy AdvisorySortItems.
+            for (i, one_alternative) in one_or_branch.iter_mut().enumerate() {
+                let result = match_property(ds, ctx, one_alternative, ap)?;
+                alt_match_results[i] = result;
+                if result.matched() {
+                    match_idxes.push(i);
+                }
+            }
+        }
+
+        // If no matches are found with advisory items, fall back to the default
+        // matching logic.
+        if match_idxes.is_empty() {
+            for (i, one_alternative) in one_or_branch.iter_mut().enumerate() {
+                // if there is some sort items and this path doesn't match this prop, continue.
+                let result = if !no_sort_item {
+                    match_property(ds, ctx, one_alternative, prop)?
+                } else {
+                    PropNotMatched
+                };
+                alt_match_results[i] = result;
+                if !no_sort_item && !result.matched() {
+                    continue;
+                }
+                // two possibilities here:
+                // 1. no sort items requirement.
+                // 2. matched with sorted items.
+                match_idxes.push(i);
+            }
+        }
+        if match_idxes.is_empty() {
+            // if all index alternative of one of the cnf item's couldn't match the sort property,
+            // the entire index merge union path can be ignored for this sort property, return false.
+            return Ok((None, Vec::new(), false, PropNotMatched));
+        }
+        if match_idxes.len() > 1 {
+            // if matchIdxes greater than 1, we should sort this match alternative path by its CountAfterAccess.
+            let tmp_one_item_alternatives = &one_or_branch;
+            match_idxes.sort_by(|&a, &b| {
+                let lhs_count_after = if !tmp_one_item_alternatives[a].index_filters.is_empty() {
+                    tmp_one_item_alternatives[a].count_after_index
+                } else {
+                    tmp_one_item_alternatives[a].count_after_access
+                };
+                let rhs_count_after = if !tmp_one_item_alternatives[b].index_filters.is_empty() {
+                    tmp_one_item_alternatives[b].count_after_index
+                } else {
+                    tmp_one_item_alternatives[b].count_after_access
+                };
+                let res = lhs_count_after.total_cmp(&rhs_count_after);
+                if res != std::cmp::Ordering::Equal {
+                    return res;
+                }
+                // If CountAfterAccess is same, any path is global index should be the first one.
+                let l_is_global_index: i32 = if !tmp_one_item_alternatives[a].is_table_path()
+                    && tmp_one_item_alternatives[a]
+                        .index
+                        .as_ref()
+                        .is_some_and(|i| i.global)
+                {
+                    1
+                } else {
+                    0
+                };
+                let r_is_global_index: i32 = if !tmp_one_item_alternatives[b].is_table_path()
+                    && tmp_one_item_alternatives[b]
+                        .index
+                        .as_ref()
+                        .is_some_and(|i| i.global)
+                {
+                    1
+                } else {
+                    0
+                };
+                r_is_global_index.cmp(&l_is_global_index)
+            });
+        }
+        let lowest_count_after_access_idx = match_idxes[0];
+        let chosen = one_or_branch[lowest_count_after_access_idx].clone();
+        // record the index usage info to avoid choosing a single index for all partial paths
+        let index_id = if chosen.is_table_path() {
+            -1
+        } else {
+            chosen.index.as_ref().expect("index path").id
+        };
+        // record the lowestCountAfterAccessIdx's chosen index.
+        used_index_map.insert(index_id);
+        determined_index_partial_paths.push(chosen);
+        partial_path_match_results.push(alt_match_results[lowest_count_after_access_idx]);
+    }
+    // since all the choice is done, check the all single index limitation, skip check for mv index.
+    // since ds index merge hints will prune other path ahead, lift the all single index limitation here.
+    if used_index_map.len() == 1 && ds.index_merge_hints.is_empty() {
+        // if all partial path are using a same index, meaningless and fail over.
+        return Ok((None, Vec::new(), false, PropNotMatched));
+    }
+
+    // Some top-level AND filters have already been used to build every chosen partial path.
+    // For example, `a = 1 AND (b = 2 OR c = 3)` for index (a,b) and (a,c) doesn't need any global Selection.
+    // Remove them after the alternatives are fixed, so the global Selection only keeps predicates that are not
+    // guaranteed by all partial paths.
+    let mut table_filters = remove_covered_index_merge_top_level_filters(
+        ds,
+        ctx,
+        &path.table_filters,
+        &determined_index_partial_paths,
+    );
+
+    // step2: gen a new **concrete** index merge path.
+    // path.ShouldBeKeptCurrentFilter record that whether there are some part of the cnf item couldn't be pushed down to tikv already.
+    let mut should_keep_current_filter = path.keep_index_merge_or_source_filter;
+    let push_down_ctx = ctx.push_down_ctx()?;
+    for partial_path in &mut determined_index_partial_paths {
+        // If any partial path contains table filters, we need to keep the whole DNF filter in the Selection.
+        if !partial_path.table_filters.is_empty() {
+            if !can_exprs_push_down(&push_down_ctx, &partial_path.table_filters, kv::TiKV) {
+                // if this table filters can't be pushed down, all of them should be kept in the table side, cleaning the lookup side here.
+                partial_path.table_filters.clear();
+            }
+            should_keep_current_filter = true;
+        }
+        // If any partial path's index filter cannot be pushed to TiKV, we should keep the whole DNF filter.
+        if !partial_path.index_filters.is_empty()
+            && !can_exprs_push_down(&push_down_ctx, &partial_path.index_filters, kv::TiKV)
+        {
+            should_keep_current_filter = true;
+            // Clear IndexFilter, the whole filter will be put in indexMergePath.TableFilters.
+            partial_path.index_filters.clear();
+        }
+    }
+    // Keep this filter as a part of table filters for safety if it has any parameter.
+    if let Some(ref src_filter) = path.index_merge_or_source_filter {
+        if tidb_expression::constant_fold::maybe_over_optimized4_plan_cache(
+            &*ctx.expr_ctx,
+            std::slice::from_ref(src_filter),
+        ) {
+            should_keep_current_filter = true;
+        }
+        if should_keep_current_filter {
+            // add the cnf expression back as table filter.
+            table_filters.push(Arc::clone(src_filter));
+        }
+    }
+
+    // step3: after the index merge path is determined, compute the countAfterAccess as usual.
+    let mut access_conds: Vec<ExprRef> = Vec::with_capacity(determined_index_partial_paths.len());
+    for p in &determined_index_partial_paths {
+        let mut index_conds_for_p = p.access_conds.clone();
+        index_conds_for_p.extend(p.index_filters.iter().map(Arc::clone));
+        if !index_conds_for_p.is_empty()
+            && let Some(composed) = compose_cnf_condition(&*ctx.expr_ctx, &index_conds_for_p)
+        {
+            access_conds.push(composed);
+        }
+    }
+    let table_stats = ds.table_stats.as_ref().expect("initStats");
+    let default_coll = tidb_statistics::HistColl::default();
+    let hist_coll = table_stats.hist_coll.as_deref().unwrap_or(&default_coll);
+    let sel = if let Some(access_dnf) = compose_dnf_condition(&*ctx.expr_ctx, &access_conds) {
+        match crate::cardinality::selectivity::selectivity(ctx, hist_coll, &[access_dnf], &[]) {
+            Ok((s, _)) => s,
+            Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => return Err(e),
+            Err(e) => {
+                tidb_base::log_debug!(
+                    "something wrong happened, use the default selectivity",
+                    "error" => &e,
+                );
+                SelectionFactor
+            }
+        }
+    } else {
+        1.0
+    };
+    let index_merge_path = AccessPath {
+        partial_index_paths: determined_index_partial_paths,
+        index_merge_is_intersection: false,
+        table_filters,
+        count_after_access: sel * table_stats.row_count,
+        ..Default::default()
+    };
+    if no_sort_item {
+        // since there is no sort property, index merge case is generated by random combination, each alternative with the lower/lowest
+        // countAfterAccess, here the returned matchProperty should be PropNotMatched.
+        return Ok((
+            Some(index_merge_path),
+            partial_path_match_results,
+            use_advisory_sort_items,
+            PropNotMatched,
+        ));
+    }
+    Ok((
+        Some(index_merge_path),
+        partial_path_match_results,
+        use_advisory_sort_items,
+        PropMatched,
+    ))
+}
+
+// go: removeCoveredIndexMergeTopLevelFilters L1 [M-CTX]
+fn remove_covered_index_merge_top_level_filters(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    filters: &[ExprRef],
+    partial_paths: &[AccessPath],
+) -> Vec<ExprRef> {
+    if filters.is_empty() || partial_paths.is_empty() {
+        return filters.to_vec();
+    }
+    let mut remaining = Vec::with_capacity(filters.len());
+    for filter in filters {
+        if index_merge_top_level_filter_covered(ds, ctx, filter, partial_paths) {
+            continue;
+        }
+        remaining.push(Arc::clone(filter));
+    }
+    remaining
+}
+
+// go: indexMergeTopLevelFilterCovered L1 [M-CTX]
+fn index_merge_top_level_filter_covered(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    filter: &ExprRef,
+    partial_paths: &[AccessPath],
+) -> bool {
+    if tidb_expression::constant_fold::maybe_over_optimized4_plan_cache(
+        &*ctx.expr_ctx,
+        std::slice::from_ref(filter),
+    ) {
+        return false;
+    }
+    for path in partial_paths {
+        if !index_merge_partial_path_covers_filter(ds, ctx, path, filter) {
+            return false;
+        }
+    }
+    true
+}
+
+// go: indexMergePartialPathCoversFilter L1 [M-CTX]
+fn index_merge_partial_path_covers_filter(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    partial_path: &AccessPath,
+    filter: &ExprRef,
+) -> bool {
+    let filter_hash = filter.hash_code();
+    // Be conservative: only remove a filter when a normal index partial path
+    // carries the exact predicate in AccessConds. Filters handled by table/MV
+    // paths or by residual TableFilters still need the global Selection.
+    if partial_path.is_table_path() || is_mv_index_path(partial_path) {
+        return false;
+    }
+    if !is_index_covering_condition(
+        ds,
+        ctx,
+        filter,
+        &partial_path.full_idx_cols,
+        &partial_path.full_idx_col_lens,
+    ) {
+        return false;
+    }
+    if expression_contains_hash(&partial_path.table_filters, filter_hash) {
+        return false;
+    }
+    expression_contains_hash(&partial_path.access_conds, filter_hash)
+}
+
+// go: expressionContainsHash L1
+fn expression_contains_hash(exprs: &[ExprRef], hash: &[u8]) -> bool {
+    for expr in exprs {
+        if expr.hash_code() == hash {
+            return true;
+        }
+    }
+    false
+}
+
+// go: isMatchPropForIndexMerge L1 [M-CTX]
+fn is_match_prop_for_index_merge(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    path: &mut AccessPath,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPropMatchResult>, PhysicalPropMatchResult), Error> {
+    // Execution part doesn't support the merge operation for intersection case yet.
+    if path.index_merge_is_intersection {
+        return Ok((Vec::new(), PropNotMatched));
+    }
+    let (all_same, _) = prop.all_same_order();
+    if !all_same {
+        return Ok((Vec::new(), PropNotMatched));
+    }
+    let mut results = Vec::with_capacity(path.partial_index_paths.len());
+    for partial_path in &mut path.partial_index_paths {
+        let result = match_property(ds, ctx, partial_path, prop)?;
+        results.push(result);
+        if !result.matched() {
+            return Ok((Vec::new(), PropNotMatched));
+        }
+    }
+    Ok((results, PropMatched))
+}
+
+// go: convergeIndexMergeCandidate L1 [M-CTX]
+fn converge_index_merge_candidate(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    path: &AccessPath,
+    prop: &PhysicalProperty,
+) -> Result<Option<CandidatePath>, Error> {
+    // since the all index path alternative paths is collected and undetermined, and we should determine a possible and concrete path for this prop.
+    let (possible_path, partial_match_results, match_with_advisory, matched) =
+        match_prop_for_index_merge_alternatives(ds, ctx, path, prop)?;
+    let Some(possible_path) = possible_path else {
+        return Ok(None);
+    };
+    let mut candidate = CandidatePath {
+        is_full_range: possible_path.is_full_scan_range(&ds.table_info),
+        path: possible_path,
+        match_prop_result: matched,
+        match_with_advisory_sort_items: match_with_advisory,
+        partial_path_match_results: partial_match_results,
+        ..Default::default()
+    };
+    candidate.eq_or_in_count = candidate.equal_predicate_count();
+    Ok(Some(candidate))
+}
+
+// go: getIndexMergeCandidate L1 [M-CTX]
+fn get_index_merge_candidate(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    mut path: AccessPath,
+    prop: &PhysicalProperty,
+) -> Result<CandidatePath, Error> {
+    let table_filters = remove_covered_index_merge_top_level_filters(
+        ds,
+        ctx,
+        &path.table_filters,
+        &path.partial_index_paths,
+    );
+    if table_filters.len() != path.table_filters.len() {
+        path.table_filters = table_filters;
+    }
+
+    let (all_same_order, _) = prop.all_same_order();
+    let (match_with_advisory, partial_path_match_results, match_prop_result) =
+        // When SortItems is empty and AdvisorySortItems is set, check which partial
+        // paths satisfy the advisory items for Limit pushdown.
+        if prop.is_sort_item_empty()
+            && !prop.advisory_sort_items.is_empty()
+            && !path.index_merge_is_intersection
+            && all_same_order
+        {
+            let mut advisory_prop = prop.clone_essential_fields();
+            advisory_prop.sort_items = advisory_prop.advisory_sort_items.clone();
+            let (partial_results, _) =
+                is_match_prop_for_index_merge(ds, ctx, &mut path, &advisory_prop)?;
+            // When using advisory items, there are no real sort items, so the
+            // overall match against the original property is PropNotMatched.
+            (true, partial_results, PropNotMatched)
+        } else {
+            let (partial_results, match_res) =
+                is_match_prop_for_index_merge(ds, ctx, &mut path, prop)?;
+            (false, partial_results, match_res)
+        };
+    let mut candidate = CandidatePath {
+        is_full_range: path.is_full_scan_range(&ds.table_info),
+        path,
+        match_prop_result,
+        match_with_advisory_sort_items: match_with_advisory,
+        partial_path_match_results,
+        ..Default::default()
+    };
+    candidate.eq_or_in_count = candidate.equal_predicate_count();
+    Ok(candidate)
+}
+
 // glue: stub of PhysicalTableScan.addPushedDownSelectionToMppTask, blocked-by:D10.1 (the MPP task of a TiFlash table scan)
-// glue: stub of isMatchPropForIndexMerge, blocked-by:D10.7 (index merge paths; no such path reaches skyline pruning)
-/// The functions of index merge and MPP that FindBestTask does not reach in the first slice:
-/// skyline pruning and the table path return their boundaries (index merge paths, TiFlash scans)
-/// before them.
+/// The functions of MPP that FindBestTask does not reach in the first slice:
+/// the table path returns its boundary (TiFlash scans) before them.
 pub fn find_best_task_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
 }
@@ -1446,18 +1887,15 @@ pub fn skyline_pruning(
         }
         if !path.partial_alternative_index_paths.is_empty() {
             // OR normal index merge path, try to determine every index partial path for this property.
-            // glue: blocked-by:D10.7 (convergeIndexMergeCandidate: index merge)
-            return Err(blocked(
-                "D10.7",
-                "an index merge path (convergeIndexMergeCandidate)",
-            ));
+            if let Some(candidate) = converge_index_merge_candidate(ds, ctx, path, prop)? {
+                candidates.push(candidate);
+            }
+            continue;
         }
         if !path.partial_index_paths.is_empty() {
-            // glue: blocked-by:D10.7 (getIndexMergeCandidate: index merge)
-            return Err(blocked(
-                "D10.7",
-                "an index merge path (getIndexMergeCandidate)",
-            ));
+            let candidate = get_index_merge_candidate(ds, ctx, path.clone(), prop)?;
+            candidates.push(candidate);
+            continue;
         }
         // if we already know the range of the scan is empty, just return a TableDual
         if path.ranges.is_empty() {
@@ -1896,11 +2334,33 @@ fn convert_candidates(
     for candidate in candidates {
         let path = &candidate.path;
         if !path.partial_index_paths.is_empty() {
-            // glue: blocked-by:D10.7 (convertToIndexMergeScan: index merge)
-            return Err(blocked(
-                "D10.7",
-                "an index merge path (convertToIndexMergeScan)",
-            ));
+            // prefer tiflash, while current table path is tikv, skip it.
+            if ds.prefer_store_type & crate::hint::hint::PreferTiFlash != 0
+                && path.store_type == kv::TiKV
+            {
+                continue;
+            }
+            // prefer tikv, while current table path is tiflash, skip it.
+            if ds.prefer_store_type & crate::hint::hint::PreferTiKV != 0
+                && path.store_type == kv::TiFlash
+            {
+                continue;
+            }
+            let idx_merge_task = convert_to_index_merge_scan(ds, ctx, prop, &candidate, opt)?;
+            if !idx_merge_task.invalid() {
+                cnt_plan += 1;
+                plan_counter.dec(1);
+            }
+            append_candidate(Some(&idx_merge_task), prop, opt);
+
+            let cur_is_better = compare_task_cost(ctx, &idx_merge_task, t, opt)?;
+            if cur_is_better || plan_counter.empty() {
+                *t = idx_merge_task;
+            }
+            if plan_counter.empty() {
+                return Ok(cnt_plan);
+            }
+            continue;
         }
         // if we already know the range of the scan is empty, just return a TableDual
         if path.ranges.is_empty() {
@@ -2087,6 +2547,543 @@ fn convert_candidates(
         }
     }
     Ok(cnt_plan)
+}
+
+/// convertToIndexMergeScan builds the index merge scan for intersection or union cases.
+// go: convertToIndexMergeScan L1 [M-CTX]
+fn convert_to_index_merge_scan(
+    ds: &mut DataSource,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    candidate: &CandidatePath,
+    _opt: &PhysicalOptimizeOp,
+) -> Result<Task, Error> {
+    if prop.is_flash_prop() || prop.task_tp == CopSingleReadTaskType {
+        return Ok(Task::invalid_task());
+    }
+    // lift the limitation of that double read can not build index merge **COP** task with intersection.
+    // that means we can output a cop task here without encapsulating it as root task, for the convenience of attaching limit to its table side.
+
+    debug_assert_ne!(
+        candidate.match_prop_result, PropMatchedNeedMergeSort,
+        "index merge path should not match property using merge sort"
+    );
+
+    if !prop.is_sort_item_empty() && !candidate.match_prop_result.matched() {
+        return Ok(Task::invalid_task());
+    }
+    // while for now, we still can not push the sort prop to the intersection index plan side, temporarily banned here.
+    if !prop.is_sort_item_empty() && candidate.path.index_merge_is_intersection {
+        return Ok(Task::invalid_task());
+    }
+    let path = &candidate.path;
+    let mut scans: Vec<PhysicalPlanRef> = Vec::with_capacity(path.partial_index_paths.len());
+    let mut cop = CopTask {
+        index_plan_finished: false,
+        tbl_col_hists: ds.tbl_col_hists.clone(),
+        ..Default::default()
+    };
+    let pruning_conds = push_down_not_conds(ctx, &mut ds.all_conds);
+    cop.phys_plan_part_info = Some(Arc::new(PhysPlanPartInfo {
+        pruning_conds,
+        partition_names: ds.partition_names.clone(),
+        columns: ds.tbl_cols.clone(),
+        column_names: ds.output_names(&ctx.arena).clone(),
+    }));
+
+    let advisory_prop = if candidate.match_with_advisory_sort_items {
+        let mut ap = prop.clone_essential_fields();
+        ap.sort_items = ap.advisory_sort_items.clone();
+        Some(ap)
+    } else {
+        None
+    };
+    // Add sort items for index scan for merge-sort operation between partitions.
+    let by_items: Vec<ByItems> = prop
+        .sort_items
+        .iter()
+        .map(|si| ByItems {
+            expr: Arc::new(Expr::Column(Column::clone(&si.col))),
+            desc: si.desc,
+        })
+        .collect();
+    let mut global_remaining_filters: Vec<ExprRef> = Vec::with_capacity(3);
+    for (i, part_path) in path.partial_index_paths.iter().enumerate() {
+        let part_match_prop_result =
+            if candidate.partial_path_match_results.len() == path.partial_index_paths.len() {
+                candidate.partial_path_match_results[i]
+            } else {
+                PropNotMatched
+            };
+        // If matchWithAdvisorySortItems is true and this partial path can match the property,
+        // it means it actually matches the advisory property.
+        let effective_prop = if candidate.match_with_advisory_sort_items
+            && part_match_prop_result.matched()
+            && let Some(ref ap) = advisory_prop
+        {
+            ap
+        } else {
+            prop
+        };
+        let scan = if part_path.is_table_path() {
+            convert_to_partial_table_scan(
+                ds,
+                ctx,
+                effective_prop,
+                part_path,
+                part_match_prop_result,
+                &by_items,
+            )?
+        } else {
+            let (scan, remaining_filters) = convert_to_partial_index_scan(
+                ds,
+                ctx,
+                cop.phys_plan_part_info.as_deref(),
+                effective_prop,
+                part_path,
+                part_match_prop_result,
+                &by_items,
+            )?;
+            if prop.task_tp != RootTaskType && !remaining_filters.is_empty() {
+                return Ok(Task::invalid_task());
+            }
+            global_remaining_filters.extend(remaining_filters);
+            scan
+        };
+        scans.push(scan);
+    }
+    let mut total_row_count = path.count_after_access;
+    // Add an arbitrary tolerance factor to account for comparison with floating point
+    let ds_stats = ds_stats_of(ds);
+    if (prop.expected_cnt + ToleranceFactor) < ds_stats.row_count {
+        total_row_count *= prop.expected_cnt / ds_stats.row_count;
+    }
+    let (ts, remaining_filters2, more_column) = build_index_merge_table_scan(
+        ds,
+        ctx,
+        &path.table_filters,
+        total_row_count,
+        candidate.match_prop_result == PropMatched,
+    )?;
+    if prop.task_tp != RootTaskType && !remaining_filters2.is_empty() {
+        return Ok(Task::invalid_task());
+    }
+    global_remaining_filters.extend(remaining_filters2);
+    cop.keep_order = candidate.match_prop_result == PropMatched;
+    let pure_table_scan = ts.kind() == PhysicalKind::TableScan;
+    cop.table_plan = Some(ts);
+    cop.idx_merge_part_plans = Some(scans);
+    cop.idx_merge_is_intersection = path.index_merge_is_intersection;
+    cop.idx_merge_access_mv_index = path.index_merge_access_mv_index;
+    cop.idx_merge_part_plans_match_results = candidate.partial_path_match_results.clone();
+    cop.idx_merge_match_with_advisory_sort_items = candidate.match_with_advisory_sort_items;
+    if more_column {
+        cop.need_extra_proj = true;
+        cop.origin_schema = Some(Arc::new(ds.schema(&ctx.arena).clone_schema()));
+    }
+    if !global_remaining_filters.is_empty() {
+        cop.root_task_conds = global_remaining_filters;
+    }
+    // after we lift the limitation of intersection and cop-type task in the code in this
+    // function above, we could set its index plan finished as true once we found its table
+    // plan is pure table scan below.
+    // And this will cause cost underestimation when we estimate the cost of the entire cop
+    // task plan in function `getTaskPlanCost`.
+    if prop.task_tp == RootTaskType {
+        cop.index_plan_finished = true;
+        return Task::Cop(cop).convert_to_root_task(ctx);
+    }
+    if !pure_table_scan {
+        cop.index_plan_finished = true;
+    }
+    Ok(Task::Cop(cop))
+}
+
+// go: convertToPartialIndexScan L1 [M-CTX]
+fn convert_to_partial_index_scan(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    phys_plan_part_info: Option<&PhysPlanPartInfo>,
+    prop: &PhysicalProperty,
+    path: &AccessPath,
+    match_prop: PhysicalPropMatchResult,
+    by_items: &[ByItems],
+) -> Result<(PhysicalPlanRef, Vec<ExprRef>), Error> {
+    let mut is =
+        get_original_physical_index_scan(ds, ctx, prop, path, match_prop.matched(), false)?;
+    // TODO: Consider using isIndexCoveringColumns() to avoid another TableRead
+    let index_conds = path.index_filters.clone();
+    if match_prop.matched() {
+        if is.table.get_partition_info().is_some()
+            && !is.index.global
+            && ctx.vars.stmt_ctx().use_dynamic_partition_prune()
+        {
+            let cols = std::mem::take(&mut is.columns);
+            let schema = is.sp.schema().clone_schema();
+            let (new_cols, new_schema, _) =
+                crate::core::physical_plans::add_extra_phys_tbl_id_column(ctx, cols, schema);
+            is.columns = new_cols;
+            is.sp.set_schema(Some(new_schema));
+        }
+        // Add sort items for index scan for merge-sort operation between partitions or range groups.
+        is.by_items = by_items.to_vec();
+        // Copy GroupedRanges for merge sort within this partial path (for IN conditions).
+        if !path.grouped_ranges.is_empty() {
+            is.grouped_ranges = path.grouped_ranges.clone();
+            is.group_by_col_idxs = path.group_by_col_idxs.clone();
+        }
+    }
+
+    // Add a `Selection` for `IndexScan` with global index.
+    // It should pushdown to TiKV, DataSource schema doesn't contain partition id column.
+    let index_conds =
+        is.add_selection_condition_for_global_index(ds, phys_plan_part_info, index_conds)?;
+
+    if !index_conds.is_empty() {
+        let pctx = ctx.push_down_ctx()?;
+        let (pushed_filters, remaining_filter) =
+            extract_filters_for_index_merge(&pctx, &index_conds);
+        let selectivity = if path.count_after_access > 0.0 {
+            path.count_after_index / path.count_after_access
+        } else {
+            0.0
+        };
+        let row_count = is.stats_info().expect("the scan's stats").row_count * selectivity;
+        let stat_tbl = ds.statistic_table.as_deref().expect("initStats");
+        let stats_version = if stat_tbl.hist_coll.pseudo {
+            tidb_statistics::table::PseudoVersion
+        } else {
+            stat_tbl.version
+        };
+        let stats = Arc::new(StatsInfo {
+            row_count,
+            stats_version,
+            ..Default::default()
+        });
+        let mut index_plan = PhysicalSelection {
+            conditions: pushed_filters,
+            ..Default::default()
+        }
+        .init(ctx, Some(stats), ds.query_block_offset(), Vec::new());
+        index_plan.set_children(vec![Arc::new(is)]);
+        return Ok((Arc::new(index_plan), remaining_filter));
+    }
+    Ok((Arc::new(is), Vec::new()))
+}
+
+// go: checkColinSchema L1
+fn check_col_in_schema(cols: &[Arc<Column>], schema: &Schema) -> bool {
+    for col in cols {
+        if schema.column_index(col) == -1 {
+            return false;
+        }
+    }
+    true
+}
+
+// go: convertToPartialTableScan L1 [M-CTX]
+fn convert_to_partial_table_scan(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    path: &AccessPath,
+    match_prop: PhysicalPropMatchResult,
+    by_items: &[ByItems],
+) -> Result<PhysicalPlanRef, Error> {
+    let (mut ts, row_count) =
+        get_original_physical_table_scan(ds, ctx, prop, path, match_prop.matched())?;
+    overwrite_partial_table_scan_schema(ds, ctx, &mut ts);
+    // remove ineffective filter condition after overwriting physicalscan schema
+    let mut new_filter_conds: Vec<ExprRef> = Vec::with_capacity(path.table_filters.len());
+    for cond in &ts.filter_condition {
+        let cols = tidb_expression::util::extract_columns(cond);
+        if check_col_in_schema(&cols, ts.sp.schema()) {
+            new_filter_conds.push(Arc::clone(cond));
+        }
+    }
+    ts.filter_condition = new_filter_conds;
+    if match_prop.matched() {
+        if ts.table.get_partition_info().is_some()
+            && ctx.vars.stmt_ctx().use_dynamic_partition_prune()
+        {
+            let cols = std::mem::take(&mut ts.columns);
+            let schema = ts.sp.schema().clone_schema();
+            let (new_cols, new_schema, _) =
+                crate::core::physical_plans::add_extra_phys_tbl_id_column(ctx, cols, schema);
+            ts.columns = new_cols;
+            ts.sp.set_schema(Some(new_schema));
+        }
+        ts.by_items = by_items.to_vec();
+        if !path.grouped_ranges.is_empty() {
+            ts.grouped_ranges = path.grouped_ranges.clone();
+            ts.group_by_col_idxs = path.group_by_col_idxs.clone();
+        }
+    }
+    if !ts.filter_condition.is_empty() {
+        let table_stats = ds.table_stats.as_ref().expect("initStats");
+        let default_coll = tidb_statistics::HistColl::default();
+        let hist_coll = table_stats.hist_coll.as_deref().unwrap_or(&default_coll);
+        let selectivity = match crate::cardinality::selectivity::selectivity(
+            ctx,
+            hist_coll,
+            &ts.filter_condition,
+            &[],
+        ) {
+            Ok((s, _)) => s,
+            Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => return Err(e),
+            Err(e) => {
+                tidb_base::log_debug!(
+                    "calculate selectivity failed, use selection factor",
+                    "error" => &e,
+                );
+                SelectionFactor
+            }
+        };
+        let sel_stats = ts
+            .stats_info()
+            .expect("the scan's stats")
+            .scale_by_expect_cnt(selectivity * row_count);
+        let mut table_plan = PhysicalSelection {
+            conditions: ts.filter_condition.clone(),
+            ..Default::default()
+        }
+        .init(ctx, Some(sel_stats), ds.query_block_offset(), Vec::new());
+        table_plan.set_children(vec![Arc::new(ts)]);
+        return Ok(Arc::new(table_plan));
+    }
+    Ok(Arc::new(ts))
+}
+
+/// overwritePartialTableScanSchema change the schema of partial table scan to handle columns.
+// go: overwritePartialTableScanSchema L1 [M-CTX]
+fn overwrite_partial_table_scan_schema(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    ts: &mut PhysicalTableScan,
+) {
+    let handle_cols = ds
+        .handle_cols
+        .clone()
+        .unwrap_or_else(|| new_int_handle_cols(Arc::new(ds.new_extra_handle_schema_col(ctx))));
+    let hd_col_num = handle_cols.num_cols();
+    let mut expr_cols: Vec<Arc<Column>> = Vec::with_capacity(hd_col_num as usize);
+    let mut info_cols: Vec<Arc<tidb_model::ColumnInfo>> = Vec::with_capacity(hd_col_num as usize);
+    let table_cols = ds.table_info.columns.as_deref().unwrap_or(&[]);
+    for i in 0..hd_col_num {
+        let col = Arc::clone(handle_cols.get_col(i).expect("handle col"));
+        if let Some(c) = find_column_info_by_id(table_cols, col.id) {
+            info_cols.push(Arc::clone(c));
+        } else {
+            info_cols.push(Arc::new(col.to_info()));
+        }
+        expr_cols.push(col);
+    }
+    ts.sp.set_schema(Some(new_schema(expr_cols)));
+    ts.columns = info_cols;
+}
+
+/// setIndexMergeTableScanHandleCols set the handle columns of the table scan.
+// go: setIndexMergeTableScanHandleCols L1 [M-CTX]
+fn set_index_merge_table_scan_handle_cols(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    ts: &mut PhysicalTableScan,
+) -> Result<(), Error> {
+    let handle_cols = ds
+        .handle_cols
+        .clone()
+        .unwrap_or_else(|| new_int_handle_cols(Arc::new(ds.new_extra_handle_schema_col(ctx))));
+    let hd_col_num = handle_cols.num_cols();
+    let mut expr_cols: Vec<Arc<Column>> = Vec::with_capacity(hd_col_num as usize);
+    for i in 0..hd_col_num {
+        expr_cols.push(Arc::clone(handle_cols.get_col(i).expect("handle col")));
+    }
+    ts.handle_cols = Some(handle_cols.resolve_indices(&new_schema(expr_cols))?);
+    Ok(())
+}
+
+/// buildIndexMergeTableScan() returns Selection that will be pushed to TiKV.
+/// Filters that cannot be pushed to TiKV are also returned, and an extra Selection above IndexMergeReader will be constructed later.
+// go: buildIndexMergeTableScan L1 [M-CTX]
+fn build_index_merge_table_scan(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    table_filters: &[ExprRef],
+    total_row_count: f64,
+    match_prop: bool,
+) -> Result<(PhysicalPlanRef, Vec<ExprRef>, bool), Error> {
+    let mut ts = PhysicalTableScan {
+        table: Arc::clone(&ds.table_info),
+        columns: clone_col_infos(&ds.columns),
+        table_as_name: ds.table_as_name.clone(),
+        db_name: ds.db_name.clone(),
+        is_partition: ds.partition_def_idx.is_some(),
+        physical_table_id: ds.physical_table_id,
+        handle_cols: ds.handle_cols.clone(),
+        tbl_cols: ds.tbl_cols.clone(),
+        tbl_col_hists: ds.tbl_col_hists.clone(),
+        ..Default::default()
+    }
+    .init(ctx, ds.query_block_offset());
+    ts.set_schema(ds.schema(&ctx.arena).clone_schema());
+    set_index_merge_table_scan_handle_cols(ds, ctx, &mut ts)?;
+    let table_stats = ds.table_stats.as_ref().expect("initStats");
+    let mut ts_stats = (*table_stats.scale_by_expect_cnt(total_row_count)).clone();
+    if ds
+        .statistic_table
+        .as_deref()
+        .expect("initStats")
+        .hist_coll
+        .pseudo
+    {
+        ts_stats.stats_version = tidb_statistics::table::PseudoVersion;
+    }
+    ts.set_stats(Some(Arc::new(ts_stats)));
+    if let Some(used_stats) = ctx.vars.stmt_ctx().get_used_stats_info(false)
+        && let Some(used_info) = used_stats.get_used_info(ts.physical_table_id)
+    {
+        ts.used_stats_info = Some(used_info);
+    }
+
+    let mut pushed_filters: Vec<ExprRef> = Vec::new();
+    let mut remaining_filters: Vec<ExprRef> = Vec::new();
+    let mut sel_stats: Option<Arc<StatsInfo>> = None;
+    if !table_filters.is_empty() {
+        let pctx = ctx.push_down_ctx()?;
+        let (pf, mut rf) = extract_filters_for_index_merge(&pctx, table_filters);
+        let (pf1, rf1) = split_sel_conds_with_virtual_column(&pf);
+        rf.extend(rf1);
+        if !pf1.is_empty() {
+            let default_coll = tidb_statistics::HistColl::default();
+            let hist_coll = table_stats.hist_coll.as_deref().unwrap_or(&default_coll);
+            let selectivity =
+                match crate::cardinality::selectivity::selectivity(ctx, hist_coll, &pf1, &[]) {
+                    Ok((s, _)) => s,
+                    Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => return Err(e),
+                    Err(e) => {
+                        tidb_base::log_debug!(
+                            "calculate selectivity failed, use selection factor",
+                            "error" => &e,
+                        );
+                        SelectionFactor
+                    }
+                };
+            sel_stats = Some(
+                ts.stats_info()
+                    .expect("the scan's stats")
+                    .scale_by_expect_cnt(selectivity * total_row_count),
+            );
+            pushed_filters = pf1;
+        }
+        remaining_filters = rf;
+    }
+
+    // Mutate `ts` BEFORE wrapping it in `Arc` / `PhysicalSelection` (N1 §3.4): in Go,
+    // `sel.SetChildren(ts)` holds a pointer to `ts`, so lines below mutate `ts.schema` and
+    // `ts.Columns` in place (only when `remainingFilters` is empty and `matchProp` is true).
+    let mut column_added = false;
+    if remaining_filters.is_empty() && match_prop {
+        // Add the row handle into the schema.
+        if ts.table.pk_is_handle {
+            let pk = Arc::clone(
+                ts.table
+                    .get_pk_col_info()
+                    .expect("PKIsHandle table must have PK column"),
+            );
+            let pk_col =
+                Arc::clone(col_info_to_col(&ts.tbl_cols, &pk).expect("PK column in tblCols"));
+            if !ts.sp.schema().contains(&pk_col) {
+                ts.sp.schema_mut().append([pk_col]);
+                ts.columns.push(pk);
+                column_added = true;
+            }
+        } else if ts.table.is_common_handle {
+            let idx_info = ts
+                .table
+                .get_primary_key()
+                .expect("IsCommonHandle table must have primary key");
+            if let Some(idx_cols) = &idx_info.columns {
+                for idx_col in idx_cols {
+                    let col = Arc::clone(&ts.tbl_cols[idx_col.offset as usize]);
+                    if !ts.sp.schema().contains(&col) {
+                        column_added = true;
+                        ts.sp.schema_mut().append([Arc::clone(&col)]);
+                        ts.columns.push(Arc::new(col.to_info()));
+                    }
+                }
+            }
+        } else {
+            let handle_col = Arc::clone(
+                ts.handle_cols
+                    .as_ref()
+                    .and_then(|hc| hc.get_col(0))
+                    .expect("setIndexMergeTableScanHandleCols sets handleCols"),
+            );
+            if !ts.sp.schema().contains(&handle_col) {
+                ts.sp.schema_mut().append([handle_col]);
+                ts.columns
+                    .push(Arc::new(tidb_model::new_extra_handle_col_info()));
+                column_added = true;
+            }
+        }
+
+        // For the global index of the partitioned table, we also need the PhysicalTblID to identify the rows from each partition.
+        if ts.table.get_partition_info().is_some()
+            && ctx.vars.stmt_ctx().use_dynamic_partition_prune()
+        {
+            let cols = std::mem::take(&mut ts.columns);
+            let schema = ts.sp.schema().clone_schema();
+            let (new_cols, new_schema, new_col_added) =
+                crate::core::physical_plans::add_extra_phys_tbl_id_column(ctx, cols, schema);
+            ts.columns = new_cols;
+            ts.sp.set_schema(Some(new_schema));
+            column_added = column_added || new_col_added;
+        }
+    }
+
+    let ts_qb_offset = ts.query_block_offset();
+    let current_top_plan: PhysicalPlanRef = if !pushed_filters.is_empty() {
+        let mut sel = PhysicalSelection {
+            conditions: pushed_filters,
+            ..Default::default()
+        }
+        .init(ctx, sel_stats, ts_qb_offset, Vec::new());
+        sel.set_children(vec![Arc::new(ts)]);
+        Arc::new(sel)
+    } else {
+        Arc::new(ts)
+    };
+
+    if !remaining_filters.is_empty() {
+        return Ok((current_top_plan, remaining_filters, false));
+    }
+    Ok((current_top_plan, Vec::new(), column_added))
+}
+
+/// extractFiltersForIndexMerge returns:
+/// `pushed`: exprs that can be pushed to TiKV.
+/// `remaining`: exprs that can NOT be pushed to TiKV but can be pushed to other storage engines.
+/// Why do we need this func?
+/// IndexMerge only works on TiKV, so we need to find all exprs that cannot be pushed to TiKV, and add a new Selection above IndexMergeReader.
+/// But the new Selection should exclude the exprs that can NOT be pushed to ALL the storage engines.
+/// Because these exprs have already been put in another Selection(check rule_predicate_push_down).
+// go: extractFiltersForIndexMerge L1
+fn extract_filters_for_index_merge(
+    ctx: &tidb_expr_pushdown::PushDownContext<'_>,
+    filters: &[ExprRef],
+) -> (Vec<ExprRef>, Vec<ExprRef>) {
+    let mut pushed = Vec::new();
+    let mut remaining = Vec::new();
+    for expr in filters {
+        if can_exprs_push_down(ctx, std::slice::from_ref(expr), kv::TiKV) {
+            pushed.push(Arc::clone(expr));
+            continue;
+        }
+        if can_exprs_push_down(ctx, std::slice::from_ref(expr), kv::UnSpecified) {
+            remaining.push(Arc::clone(expr));
+        }
+    }
+    (pushed, remaining)
 }
 
 /// convertToIndexScan converts the DataSource to index scan with idx.

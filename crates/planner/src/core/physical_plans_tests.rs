@@ -365,15 +365,27 @@ fn cop_task_converts_to_a_table_reader() {
         .unwrap();
     assert!(ts_leaf.is_child_of_index_look_up);
 
-    // An index merge is outside D10.2 part 2B (D10.7).
+    // An index merge cop task converts to PhysicalIndexMergeReader with table_plans[0] marked as TableRowIDScan.
     let merge_cop = CopTask {
         idx_merge_part_plans: Some(vec![table_scan(&ctx, 1.0)]),
         table_plan: Some(table_scan(&ctx, 1.0)),
         index_plan_finished: true,
         ..Default::default()
     };
-    let err = Task::Cop(merge_cop).convert_to_root_task(&ctx).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D10.1"), "{err}");
+    let merge_t = Task::Cop(merge_cop).convert_to_root_task(&ctx).unwrap();
+    let merge_p = root_plan(&merge_t);
+    assert_eq!(merge_p.kind(), PhysicalKind::IndexMergeReader);
+    let imr = merge_p
+        .as_any()
+        .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+        .unwrap();
+    assert_eq!(imr.partial_plans.len(), 1);
+    assert_eq!(imr.table_plans.len(), 1);
+    let im_ts = imr.table_plans[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .unwrap();
+    assert!(im_ts.is_child_of_index_look_up);
 }
 
 /// Limit over a table cop task: a pushed-down limit of offset + count in the cop task, the
@@ -429,14 +441,31 @@ fn limit_attach_pushes_offset_plus_count_into_the_cop_task() {
     let t = attach2_task(&ctx, Arc::new(limit), &[Task::Cop(cop)]).unwrap();
     assert_eq!(root_plan(&t).kind(), PhysicalKind::TableReader);
 
-    // An index merge cop task is a boundary stub.
+    // An index merge cop task attaches PhysicalLimit and pushes Limit down to each partial plan.
     let cop = CopTask {
-        idx_merge_part_plans: Some(vec![table_scan(&ctx, 1.0)]),
+        idx_merge_part_plans: Some(vec![table_scan(&ctx, 100.0)]),
         ..Default::default()
     };
-    let limit = PhysicalLimit::default().init(&ctx, stats(1.0), 0, Vec::new());
-    let err = attach2_task(&ctx, Arc::new(limit), &[Task::Cop(cop)]).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D10.1"));
+    let limit = PhysicalLimit {
+        offset: 2,
+        count: 5,
+        ..Default::default()
+    }
+    .init(&ctx, stats(5.0), 0, Vec::new());
+    let t = attach2_task(&ctx, Arc::new(limit), &[Task::Cop(cop)]).unwrap();
+    let p = root_plan(&t);
+    assert_eq!(p.kind(), PhysicalKind::Limit);
+    let imr = p.children()[0]
+        .as_any()
+        .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+        .expect("IndexMergeReader under root Limit");
+    assert_eq!(imr.partial_plans_flat[0].len(), 2);
+    let pushed_lim = imr.partial_plans_flat[0][1]
+        .as_any()
+        .downcast_ref::<PhysicalLimit>()
+        .expect("pushed Limit on partial plan");
+    assert_eq!(pushed_lim.offset, 0);
+    assert_eq!(pushed_lim.count, 7);
 }
 
 #[test]

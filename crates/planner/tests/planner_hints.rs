@@ -354,12 +354,20 @@ fn qb_name_storage_hypo_index_and_index_merge_hints() {
     .unwrap();
     assert!(warns_ex.is_empty(), "warns_ex={warns_ex:?}");
 
-    // USE_INDEX_MERGE with valid indexes hits the D10.7 index-merge boundary instead of silently skipping.
-    let err =
+    // USE_INDEX_MERGE with valid indexes plans an Intersection PhysicalIndexMergeReader.
+    let (plan, warns, _) =
         plan_sql("SELECT /*+ USE_INDEX_MERGE(t1, idx_a, idx_b) */ * FROM t1 WHERE a = 1 AND b = 2")
-            .err()
-            .expect("expected D10.7 boundary");
-    assert_eq!(blocked_by(&err), Some("D10.7"));
+            .unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let tidb_planner::optimize::OptimizedPlan::Physical(phys) = plan else {
+        panic!("expected Physical plan");
+    };
+    let imr = phys
+        .as_any()
+        .downcast_ref::<tidb_planner::core::physical_plans::PhysicalIndexMergeReader>()
+        .expect("expected PhysicalIndexMergeReader");
+    assert!(imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 2);
 
     // Empty-table hint uses flags=0 restore in warning text (including trailing space after @qb_name).
     let (_, warns, _) = plan_sql("SELECT /*+ hash_join() */ a FROM t1").unwrap();

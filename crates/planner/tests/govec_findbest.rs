@@ -88,11 +88,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // blocked-by:D10.1; MP2 removes it), the join at the MPP hash join
     // (exhaust_physical_plans.rs, blocked-by:DEF.MPP; MP3). With 'tikv' only they equal Go.
     ("D10.1", 4),
-    // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths
-    // (6 of them with `IN`, which build since the IN function class, D08.9, is ported); 35 of
-    // them are the index join records with an OR of constants on an inner index column
-    // (7 queries x 5 options).
-    ("D10.7", 101),
     ("DEF.MPP", 2),
     // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
     ("EXC.B", 4),
@@ -372,6 +367,43 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
                 "commonHandleCols".into(),
                 cols_out(ctx, &x.common_handle_cols),
             );
+        }
+        PhysicalKind::IndexMergeReader => {
+            let x = any
+                .downcast_ref::<tidb_planner::core::physical_plans::PhysicalIndexMergeReader>()
+                .unwrap();
+            let mut part_plans = Vec::with_capacity(x.partial_plans_flat.len());
+            let mut parts = Vec::with_capacity(x.partial_plans_flat.len());
+            for pp in &x.partial_plans_flat {
+                let flat: Vec<Value> = pp.iter().map(|p| json!([p.tp(), p.id()])).collect();
+                part_plans.push(Value::Array(flat));
+                if let Some(last) = pp.last() {
+                    parts.push(dump(ctx, &**last));
+                }
+            }
+            o.insert("partialPlans".into(), Value::Array(part_plans));
+            o.insert("parts".into(), Value::Array(parts));
+            o.insert(
+                "tablePlans".into(),
+                Value::Array(
+                    x.table_plans
+                        .iter()
+                        .map(|tp| json!([tp.tp(), tp.id()]))
+                        .collect(),
+                ),
+            );
+            if let Some(tp) = x.table_plans.last() {
+                o.insert("tbl".into(), dump(ctx, &**tp));
+            }
+            o.insert("isIntersection".into(), json!(x.is_intersection_type));
+            o.insert("keepOrder".into(), json!(x.keep_order));
+            o.insert("byItems".into(), by_out(ctx, &x.by_items));
+            if let Some(lim) = &x.pushed_limit {
+                o.insert(
+                    "pushedLimit".into(),
+                    json!({"offset": lim.offset, "count": lim.count}),
+                );
+            }
         }
         PhysicalKind::LocalIndexLookUp => {
             let x = any
@@ -949,6 +981,33 @@ fn first_diff(a: &Value, b: &Value, path: String) -> Option<String> {
     }
 }
 
+/// Exact SQL for the single `findbest` record affected by upstream-pitfall #989:
+/// Go's `mergeInAndNotEQLists` (`pkg/planner/core/rule_predicate_simplification.go:175`) checks
+/// `*Column` pointer equality (`iCol == jCol`), which breaks after `ProjectionEliminator`'s
+/// `resolveColumnAndReplace` clones `*Column` per expression (`pkg/planner/core/rule/util/misc.go:55`),
+/// leaving a redundant `Selection(ne(test.t2.a, 5))` on `IndexRangeScan`. `tidb-rs` compares
+/// `UniqueID` (`specs/D09.14-logical-operators/spec.md:86`) and simplifies the redundant `NE`.
+const KNOWN_DIFF_989_SQL: &str = "SELECT s.d, 's2', d * 2 FROM (SELECT a, b, c, d, e FROM t2 WHERE (d = 2 OR d = 1) AND a < 4 ORDER BY c DESC) s WHERE a != 5 AND a IN (1, 3, 2) LIMIT 1";
+
+fn is_known_diff_989(sql: &str, go: &Value, rust: &Value) -> bool {
+    if sql != KNOWN_DIFF_989_SQL {
+        return false;
+    }
+    let go_lu = &go["plan"]["children"][0]["children"][0];
+    let rust_lu = &rust["plan"]["children"][0]["children"][0];
+    go_lu["tp"] == "IndexLookUp"
+        && rust_lu["tp"] == "IndexLookUp"
+        && go_lu["idx"]["tp"] == "Selection"
+        && go_lu["idx"]["conds"] == json!(["ne(test.t2.a, 5)"])
+        && go_lu["idx"]["children"][0]["tp"] == "IndexRangeScan"
+        && rust_lu["idx"]["tp"] == "IndexRangeScan"
+        && go_lu["idx"]["children"][0]["access"] == rust_lu["idx"]["access"]
+        && go_lu["idx"]["children"][0]["ranges"] == rust_lu["idx"]["ranges"]
+        && go_lu["tbl"]["children"][0]["conds"] == rust_lu["tbl"]["children"][0]["conds"]
+        && rust["plan_id"].as_i64().map(|n| n + 2) == go["plan_id"].as_i64()
+        && go["w"] == rust["w"]
+}
+
 #[test]
 fn govec_findbest() {
     let mut s = String::new();
@@ -961,6 +1020,7 @@ fn govec_findbest() {
     let mut tables: Option<Arc<Tables>> = None;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
+    let mut known_diff_989_hits = 0usize;
     let (mut diffs, mut unparsed, mut vs1_index) = (Vec::new(), Vec::new(), Vec::new());
     let (mut vs1_records, mut vs1_equal) = (0usize, 0usize);
     let mut go_index = 0usize;
@@ -1047,6 +1107,8 @@ fn govec_findbest() {
             if src == "sys/vs1" {
                 vs1_equal += 1;
             }
+        } else if is_known_diff_989(sql, out, &got) {
+            known_diff_989_hits += 1;
         } else {
             diffs.push(format!(
                 "{op} {sql}: {}",
@@ -1057,7 +1119,7 @@ fn govec_findbest() {
     collate::set_new_collation_enabled_for_test(true);
     assert_eq!(records as u64, header["records"].as_u64().unwrap());
     eprintln!(
-        "findbest: {records} records, equal to Go {counts:?}, blocked {blocked:?} (Go plans an index reader in {go_index}), {} not parsed, {} differences",
+        "findbest: {records} records, equal to Go {counts:?}, known_diff_989={known_diff_989_hits}, blocked {blocked:?} (Go plans an index reader in {go_index}), {} not parsed, {} differences",
         unparsed.len(),
         diffs.len()
     );
@@ -1067,6 +1129,10 @@ fn govec_findbest() {
     assert!(
         vs1_index.is_empty(),
         "statements of the first slice on sbtest1 stop at an index reader in Go: {vs1_index:?}"
+    );
+    assert_eq!(
+        known_diff_989_hits, 1,
+        "expected exact #989 hit count; remove pin once D09.14 #989 is resolved"
     );
     assert!(diffs.is_empty(), "{} differences", diffs.len());
     assert_eq!(
