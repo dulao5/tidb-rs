@@ -27,10 +27,10 @@ use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
     BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalApply, PhysicalHashAgg,
     PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMaxOneRow, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow,
-    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
-    PhysicalTopN, PhysicalUnionAll, set_mpp_or_batch_cop_for_table_scan,
+    PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalMaxOneRow, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
+    PhysicalShow, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN, PhysicalUnionAll, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -64,6 +64,8 @@ const TypeIdxScan: &str = "IndexScan";
 const TypeIndexReader: &str = "IndexReader";
 /// `plancodec.TypeIndexLookUp`.
 const TypeIndexLookUp: &str = "IndexLookUp";
+/// `plancodec.TypeIndexMerge`.
+const TypeIndexMerge: &str = "IndexMerge";
 /// `plancodec.TypeLocalIndexLookUp`.
 pub(crate) const TypeLocalIndexLookUp: &str = "LocalIndexLookUp";
 /// `plancodec.TypeHashJoin`.
@@ -492,6 +494,65 @@ impl PhysicalIndexLookUpReader {
         );
         self.index_plans = index_plans;
         self.index_plans_un_nature_orders = uno.unwrap_or_default();
+        self
+    }
+}
+
+impl PhysicalIndexMergeReader {
+    /// Init initializes PhysicalIndexMergeReader.
+    // go: PhysicalIndexMergeReader.Init L1 [M-SELF, M-CTX, M-PLAN]
+    pub fn init(mut self, ctx: &PlanCtx<'_>, offset: isize) -> PhysicalIndexMergeReader {
+        self.sp.base = new_base_physical_plan(ctx, TypeIndexMerge, offset);
+        if let Some(tp) = &self.table_plan {
+            self.set_stats(tp.stats_info().map(Arc::clone));
+        } else {
+            let mut total_row_count = 0.0_f64;
+            for part_plan in &self.partial_plans {
+                total_row_count += part_plan.stats_count();
+            }
+            let first_stats = self.partial_plans[0]
+                .stats_info()
+                .expect("runtime error: invalid memory address or nil pointer dereference");
+            let mut scaled = first_stats.scale_by_expect_cnt(total_row_count);
+            Arc::make_mut(&mut scaled).stats_version = first_stats.stats_version;
+            self.set_stats(Some(scaled));
+        }
+        self.partial_plans_flat = Vec::with_capacity(self.partial_plans.len());
+        for partial_plan in &self.partial_plans {
+            let temp_plans = flatten_list_push_down_plan(partial_plan);
+            self.partial_plans_flat.push(temp_plans);
+        }
+        if let Some(tp) = &self.table_plan {
+            self.table_plans = flatten_list_push_down_plan(tp);
+            self.sp.set_schema(Some(tp.schema().clone_schema()));
+            let ts = self.table_plans[0]
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()
+                .expect("interface conversion: base.PhysicalPlan is not *core.PhysicalTableScan");
+            self.handle_cols = ts.handle_cols.clone();
+        } else {
+            let first_leaf = &self.partial_plans_flat[0][0];
+            if first_leaf.kind() == PhysicalKind::TableScan {
+                self.sp.set_schema(Some(first_leaf.schema().clone_schema()));
+            } else {
+                let is = first_leaf
+                    .as_any()
+                    .downcast_ref::<PhysicalIndexScan>()
+                    .expect(
+                        "interface conversion: base.PhysicalPlan is not *core.PhysicalIndexScan",
+                    );
+                self.sp
+                    .set_schema(is.data_source_schema.as_ref().map(|s| s.clone_schema()));
+            }
+        }
+        if self.keep_order {
+            let first_leaf = &self.partial_plans_flat[0][0];
+            if let Some(ts) = first_leaf.as_any().downcast_ref::<PhysicalTableScan>() {
+                self.by_items = ts.by_items.clone();
+            } else if let Some(is) = first_leaf.as_any().downcast_ref::<PhysicalIndexScan>() {
+                self.by_items = is.by_items.clone();
+            }
+        }
         self
     }
 }

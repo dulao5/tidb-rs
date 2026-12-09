@@ -24,9 +24,9 @@ use tidb_parser::types::UnspecifiedLength;
 use tidb_planner::baseimpl::new_base_plan;
 use tidb_planner::core::physical_plans::{
     BasePhysicalAgg, BasePhysicalJoin, PhysPlanPartInfo, PhysicalHashJoin,
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PushedDownLimit,
 };
 use tidb_planner::core::plan_cost_ver1::get_tbl_stats;
 use tidb_planner::core::plan_cost_ver2::{
@@ -250,6 +250,7 @@ fn type_name(p: &dyn PhysicalPlan) -> &'static str {
         PhysicalKind::TableScan => "PhysicalTableScan",
         PhysicalKind::IndexReader => "PhysicalIndexReader",
         PhysicalKind::IndexLookUpReader => "PhysicalIndexLookUpReader",
+        PhysicalKind::IndexMergeReader => "PhysicalIndexMergeReader",
         PhysicalKind::IndexScan => "PhysicalIndexScan",
         PhysicalKind::LocalIndexLookUp => "PhysicalLocalIndexLookUp",
         PhysicalKind::Selection => "PhysicalSelection",
@@ -286,6 +287,14 @@ fn collect(p: &dyn PhysicalPlan, out: &mut Vec<Value>) {
     {
         if let Some(ip) = r.index_plan.as_deref() {
             collect(ip, out);
+        }
+        if let Some(tp) = r.table_plan.as_deref() {
+            collect(tp, out);
+        }
+    }
+    if let Some(r) = p.as_any().downcast_ref::<PhysicalIndexMergeReader>() {
+        for pp in &r.partial_plans {
+            collect(pp.as_ref(), out);
         }
         if let Some(tp) = r.table_plan.as_deref() {
             collect(tp, out);
@@ -334,6 +343,12 @@ fn plan(c: &Value) -> Result<Value, Error> {
         .unwrap_or(false);
     vars.limit_cost_factor = c
         .get("limit_factor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| fl(&json!(s)))
+        .unwrap_or(1.0);
+    vars.index_merge_cost_factor = c
+        .get("index_merge_factor")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| fl(&json!(s)))
@@ -636,6 +651,129 @@ fn plan(c: &Value) -> Result<Value, Error> {
                 f(reader.get_avg_table_row_size(&ctx))
             ]));
             Arc::new(reader)
+        } else if c
+            .get("index_merge_reader")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let tbl_arc = Arc::new(tbl);
+            let n_parts = c
+                .get("index_merge_parts")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .max(2) as usize;
+            let mix_table = c
+                .get("index_merge_mix_table")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let no_table = c
+                .get("index_merge_no_table")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut partial_plans: Vec<PhysicalPlanRef> = Vec::with_capacity(n_parts);
+            for pi in 0..n_parts {
+                if pi == 1 && mix_table {
+                    let mut ts = PhysicalTableScan {
+                        table: Arc::clone(&tbl_arc),
+                        store_type: tidb_base::kv::TiKV,
+                        desc: c["desc"].as_bool().unwrap(),
+                        ranges: ranges.clone(),
+                        tbl_cols: tbl_cols.clone(),
+                        tbl_col_hists: Some(Arc::clone(&hist)),
+                        ..Default::default()
+                    }
+                    .init(&ctx, 0);
+                    ts.set_schema(new_schema(tbl_cols[..schema_n].to_vec()));
+                    ts.set_stats(stats(&c["scan_rows"]));
+                    partial_plans.push(Arc::new(ts));
+                } else {
+                    let idx_cols: Vec<IndexColumn> = (0..schema_n)
+                        .map(|i| IndexColumn {
+                            offset: i as isize,
+                            length: UnspecifiedLength,
+                            ..Default::default()
+                        })
+                        .collect();
+                    let idx = Arc::new(IndexInfo {
+                        id: (pi + 1) as i64,
+                        name: CIStr::new(&format!("idx{}", pi + 1)),
+                        columns: Some(idx_cols),
+                        unique: c["unique"].as_bool().unwrap_or(false),
+                        ..Default::default()
+                    });
+                    let mut is = PhysicalIndexScan {
+                        table: Arc::clone(&tbl_arc),
+                        index: idx,
+                        desc: c["desc"].as_bool().unwrap(),
+                        ranges: ranges.clone(),
+                        data_source_schema: Some(new_schema(tbl_cols.clone())),
+                        tbl_col_hists: Some(Arc::clone(&hist)),
+                        ..Default::default()
+                    }
+                    .init(&ctx, 0);
+                    is.set_schema(new_schema(tbl_cols[..schema_n].to_vec()));
+                    is.set_stats(stats(&c["scan_rows"]));
+                    let mut part_cur: PhysicalPlanRef = Arc::new(is);
+                    if pi == 0 {
+                        for o in c["cop"].as_array().into_iter().flatten() {
+                            part_cur = build(&mut ctx, part_cur, o);
+                        }
+                    }
+                    partial_plans.push(part_cur);
+                }
+            }
+            let table_plan = if !no_table {
+                let mut ts = PhysicalTableScan {
+                    table: tbl_arc,
+                    store_type: tidb_base::kv::TiKV,
+                    desc: false,
+                    ranges,
+                    tbl_cols: tbl_cols.clone(),
+                    tbl_col_hists: Some(Arc::clone(&hist)),
+                    ..Default::default()
+                }
+                .init(&ctx, 0);
+                ts.set_schema(new_schema(tbl_cols));
+                ts.set_stats(stats(&c["table_rows"]));
+                Some(Arc::new(ts) as PhysicalPlanRef)
+            } else {
+                None
+            };
+            let first_part = Arc::clone(&partial_plans[0]);
+            let mut reader = PhysicalIndexMergeReader {
+                is_intersection_type: c
+                    .get("index_merge_intersection")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                partial_plans,
+                table_plan,
+                ..Default::default()
+            }
+            .init(&ctx, 0);
+            if c.get("has_pushed_limit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                reader.pushed_limit = Some(PushedDownLimit {
+                    offset: 0,
+                    count: c
+                        .get("pushed_limit_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                });
+            }
+            reader.set_stats(stats(&c["reader_rows"]));
+            let partial_net =
+                reader.get_partial_reader_net_data_size(ctx.vars, first_part.as_ref());
+            if !no_table {
+                reader_size = Some(json!([
+                    f(reader.get_avg_table_row_size(&ctx)),
+                    f(partial_net)
+                ]));
+            } else {
+                reader_size = Some(json!([f(partial_net)]));
+            }
+            Arc::new(reader)
         } else {
             let mut cur: PhysicalPlanRef = if is_index {
                 let idx_cols: Vec<IndexColumn> = (0..schema_n)
@@ -738,6 +876,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
     }
     ctx.vars.stream_agg_cost_factor *= 2.0;
     ctx.vars.hash_agg_cost_factor *= 2.0;
+    ctx.vars.index_merge_cost_factor *= 2.0;
     let again = get_plan_cost(&ctx, root.as_ref(), task_type, &opt)?;
     let mut out = serde_json::Map::new();
     out.insert("cost".into(), json!(f(cost)));
@@ -824,6 +963,38 @@ fn factor(args: &[Value]) -> Value {
             ),
         )
     };
+    let merge_reader = |with_table: bool| -> PhysicalPlanRef {
+        let mut is_m = (*is
+            .as_any()
+            .downcast_ref::<PhysicalIndexScan>()
+            .expect("PhysicalIndexScan"))
+        .clone();
+        is_m.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..Default::default()
+        })));
+        let mut ts_m = (*ts
+            .as_any()
+            .downcast_ref::<PhysicalTableScan>()
+            .expect("PhysicalTableScan"))
+        .clone();
+        ts_m.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 10.0,
+            ..Default::default()
+        })));
+        Arc::new(
+            PhysicalIndexMergeReader {
+                partial_plans: vec![Arc::new(is_m)],
+                table_plan: if with_table {
+                    Some(Arc::new(ts_m))
+                } else {
+                    None
+                },
+                ..Default::default()
+            }
+            .init(&ctx, 0),
+        )
+    };
     let sel = |child: PhysicalPlanRef| -> PhysicalPlanRef {
         let mut s = PhysicalSelection {
             conditions: vec![Arc::new(Expr::Column((*col).clone()))],
@@ -852,6 +1023,10 @@ fn factor(args: &[Value]) -> Value {
         "sel_ireader" => sel(idx_reader(is)),
         "lookup_reader" => lookup_reader(),
         "sel_lookup_reader" => sel(lookup_reader()),
+        "merge_reader" => merge_reader(true),
+        "sel_merge_reader" => sel(merge_reader(true)),
+        "merge_reader_notbl" => merge_reader(false),
+        "sel_merge_reader_notbl" => sel(merge_reader(false)),
         "pg" => {
             let mut pg = PointGetPlan {
                 tbl_info: Arc::clone(&tbl),

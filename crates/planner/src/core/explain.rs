@@ -28,9 +28,9 @@ use tidb_types::field_type::new_field_type;
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
     BasePhysicalAgg, MPP, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableDual,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
@@ -409,6 +409,24 @@ pub fn index_look_up_reader_explain_info(p: &PhysicalIndexLookUpReader) -> Strin
     if let Some(lim) = &p.pushed_limit {
         str_s.push_str(&format!(
             "limit embedded(offset:{}, count:{})",
+            lim.offset, lim.count
+        ));
+    }
+    str_s
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalIndexMergeReader.ExplainInfo L1
+pub fn index_merge_reader_explain_info(p: &PhysicalIndexMergeReader) -> String {
+    let mut str_s = String::new();
+    if p.is_intersection_type {
+        str_s.push_str("type: intersection");
+    } else {
+        str_s.push_str("type: union");
+    }
+    if let Some(lim) = &p.pushed_limit {
+        str_s.push_str(&format!(
+            ", limit embedded(offset:{}, count:{})",
             lim.offset, lim.count
         ));
     }

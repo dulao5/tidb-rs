@@ -45,9 +45,10 @@ use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
     PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
-    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexMergeReader,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalMergeJoin, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan,
+    PhysicalTopN,
 };
 use crate::core::plan_cost_ver1::{get_cardinality, get_tbl_stats, has_cost_flag, modelVer2};
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
@@ -546,7 +547,65 @@ impl PhysicalTableReader {
     }
 }
 
-// `PhysicalIndexMergeReader.GetPlanCostVer2`: not ported (see the module doc).
+impl PhysicalIndexMergeReader {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    /// plan-cost = table-side-cost + sum(index-side-cost)
+    /// index-side-cost = (index-child-cost + index-net-cost) / dist-concurrency # same with IndexReader
+    /// table-side-cost = (table-child-cost + table-net-cost) / dist-concurrency # same with TableReader
+    // go: PhysicalIndexMergeReader.GetPlanCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+
+        let net_factor = get_task_net_factor_ver2(self, task_type);
+        let dist_concurrency = ctx.vars.dist_sql_scan_concurrency() as f64;
+
+        let mut table_side_cost = ZeroCostVer2.clone();
+        if let Some(table_path) = self.table_plan.as_deref() {
+            let rows = get_cardinality(ctx, table_path, option.cost_flag);
+            let row_size = get_avg_row_size(stats_of(table_path), &table_path.schema().columns);
+
+            let table_net_cost = net_cost_ver2(option, rows, row_size, net_factor);
+            let table_child_cost = table_path.get_plan_cost_ver2(ctx, task_type, option)?;
+            table_side_cost = div_cost_ver2(
+                &sum_cost_ver2(&[table_net_cost, table_child_cost]),
+                dist_concurrency,
+            );
+        }
+
+        let mut index_side_cost = Vec::with_capacity(self.partial_plans.len());
+        for index_path in &self.partial_plans {
+            let rows = get_cardinality(ctx, index_path.as_ref(), option.cost_flag);
+            let row_size =
+                get_avg_row_size(stats_of(index_path.as_ref()), &index_path.schema().columns);
+
+            let index_net_cost = net_cost_ver2(option, rows, row_size, net_factor);
+            let index_child_cost = index_path.get_plan_cost_ver2(ctx, task_type, option)?;
+            index_side_cost.push(div_cost_ver2(
+                &sum_cost_ver2(&[index_net_cost, index_child_cost]),
+                dist_concurrency,
+            ));
+        }
+        let sum_index_side_cost = sum_cost_ver2(&index_side_cost);
+
+        let mut plan_cost = sum_cost_ver2(&[table_side_cost, sum_index_side_cost]);
+        if self.pushed_limit.is_some() {
+            plan_cost = mul_cost_ver2(&plan_cost, 0.99);
+            // Multiply by limit cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+            plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.limit_cost_factor);
+        }
+        // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+        plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.index_merge_cost_factor);
+        set_cost(base, plan_cost)
+    }
+}
 
 impl PhysicalStreamAgg {
     /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
@@ -1878,6 +1937,17 @@ pub fn get_table_info(p: &dyn PhysicalPlan) -> Option<&TableInfo> {
                     .as_deref()
                     .expect("runtime error: invalid memory address or nil pointer dereference"),
             )
+        }
+        PhysicalKind::IndexMergeReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexMergeReader>()
+                .expect("type assertion");
+            if let Some(table_plan) = x.table_plan.as_deref() {
+                get_table_info(table_plan)
+            } else {
+                get_table_info(x.partial_plans[0].as_ref())
+            }
         }
         PhysicalKind::TableReader => {
             let x = p

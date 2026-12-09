@@ -22,7 +22,8 @@ use tidb_statistics::HistColl;
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::cardinality::row_size::get_avg_row_size_with_vars;
 use crate::core::physical_plans::{
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader, PhysicalTableScan,
+    PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
+    PhysicalTableScan,
 };
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::planctx::PlanCtx;
@@ -178,5 +179,29 @@ impl PhysicalTableReader {
         let row_size =
             get_avg_row_size_with_vars(vars, tbl_stats, &table_plan.schema().columns, false, false);
         table_plan.stats_count() * row_size
+    }
+}
+
+impl PhysicalIndexMergeReader {
+    /// GetPartialReaderNetDataSize returns the estimated total response data size of a partial read.
+    // go: PhysicalIndexMergeReader.GetPartialReaderNetDataSize L1 [M-CTX]
+    pub fn get_partial_reader_net_data_size(
+        &self,
+        vars: &SessionVars,
+        plan: &dyn PhysicalPlan,
+    ) -> f64 {
+        let is_idx_scan = plan.kind() == PhysicalKind::IndexScan;
+        let default_coll = HistColl::default();
+        let tbl_stats = get_tbl_stats(plan)
+            .map(Arc::as_ref)
+            .unwrap_or(&default_coll);
+        plan.stats_count()
+            * get_avg_row_size_with_vars(
+                vars,
+                tbl_stats,
+                &plan.schema().columns,
+                is_idx_scan,
+                false,
+            )
     }
 }

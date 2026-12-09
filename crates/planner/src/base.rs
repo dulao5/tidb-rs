@@ -98,6 +98,8 @@ pub enum PhysicalKind {
     IndexReader,
     /// `*PhysicalIndexLookUpReader`.
     IndexLookUpReader,
+    /// `*PhysicalIndexMergeReader`.
+    IndexMergeReader,
     /// `*PhysicalIndexScan`.
     IndexScan,
     /// `*PhysicalLocalIndexLookUp`.

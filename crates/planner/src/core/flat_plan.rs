@@ -15,8 +15,8 @@ use crate::base::PhysicalKind;
 use crate::core::common_plans::Explain;
 use crate::core::physical_plans::{
     CTEDefinition, Cop, PhysicalApply, PhysicalCTE, PhysicalHashJoin, PhysicalIndexHashJoin,
-    PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader,
-    PhysicalMergeJoin, PhysicalTableReader, ReadReqType,
+    PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexMergeReader,
+    PhysicalIndexReader, PhysicalMergeJoin, PhysicalTableReader, ReadReqType,
 };
 use crate::logicalop::JoinType;
 
@@ -467,6 +467,28 @@ impl FlatPhysicalPlan {
                         child_ctx.is_last_child = false;
                         if let Some(cidx) = self.flatten_recursively(index_plan, &child_ctx, target)
                         {
+                            child_idxs.push(cidx);
+                        }
+                    }
+                    if let Some(table_plan) = &plan.table_plan {
+                        child_ctx.label = OperatorLabel::ProbeSide;
+                        child_ctx.is_last_child = true;
+                        if let Some(cidx) = self.flatten_recursively(table_plan, &child_ctx, target)
+                        {
+                            child_idxs.push(cidx);
+                        }
+                    }
+                }
+            }
+            PhysicalKind::IndexMergeReader => {
+                if let Some(plan) = p.as_any().downcast_ref::<PhysicalIndexMergeReader>() {
+                    child_ctx.is_root = false;
+                    child_ctx.req_type = Cop;
+                    child_ctx.store_type = kv::TiKV;
+                    for pchild in &plan.partial_plans {
+                        child_ctx.label = OperatorLabel::BuildSide;
+                        child_ctx.is_last_child = false;
+                        if let Some(cidx) = self.flatten_recursively(pchild, &child_ctx, target) {
                             child_idxs.push(cidx);
                         }
                     }

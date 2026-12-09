@@ -541,6 +541,45 @@ impl crate::core::physical_plans::PhysicalIndexLookUpReader {
     }
 }
 
+impl crate::core::physical_plans::PhysicalIndexMergeReader {
+    /// ResolveIndices implements Plan interface.
+    ///
+    /// Clears `table_plans` and `partial_plans_flat` before resolving so each `Arc` chain keeps
+    /// unique ownership (N1 §3.4), copies resolved column indices back into `self.sp.schema`
+    /// (N1 §3.3), and deliberately does NOT resolve `self.by_items` (matching Go
+    /// `resolve_indices.go:461-485`, where `ByItems` refers to `PartialPlans[0][0].Schema()`).
+    // go: PhysicalIndexMergeReader.ResolveIndices L1 [M-CTX]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        let schema = self.sp.schema().clone();
+        if self.table_plan.is_some() {
+            resolve_indices_for_virtual_column(&mut self.sp.schema_mut().columns, &schema)?;
+            self.table_plans.clear();
+        }
+        if let Some(tp) = self.table_plan.as_mut() {
+            let res = make_mut_plan(tp).resolve_indices(ctx);
+            self.table_plans = flatten_list_push_down_plan(tp);
+            let table_schema = tp.schema().clone();
+            copy_resolved_indices(&mut self.sp.schema_mut().columns, &table_schema);
+            res?;
+        }
+        self.partial_plans_flat.clear();
+        for partial_plan in &mut self.partial_plans {
+            make_mut_plan(partial_plan).resolve_indices(ctx)?;
+        }
+        self.partial_plans_flat = Vec::with_capacity(self.partial_plans.len());
+        for partial_plan in &self.partial_plans {
+            self.partial_plans_flat
+                .push(flatten_list_push_down_plan(partial_plan));
+        }
+        if self.keep_order
+            && let Some(handle_cols) = &self.handle_cols
+        {
+            self.handle_cols = Some(handle_cols.resolve_indices(self.sp.schema())?);
+        }
+        Ok(())
+    }
+}
+
 impl crate::core::physical_plans::PhysicalLocalIndexLookUp {
     /// `ResolveIndices` (inherits `BasePhysicalPlan.ResolveIndices`), plus N1 §3.3
     /// `copy_resolved_indices` from `children[1]` (`TableRowIDScan`) because Go's

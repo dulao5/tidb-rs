@@ -2333,3 +2333,465 @@ fn resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value()
     assert_eq!(ranges_of(-3), vec!["[-3,-3]"]);
     assert!(ts.ranges.is_empty());
 }
+
+#[test]
+fn physical_index_merge_reader_im1a_unit_parity() {
+    use crate::core::common_plans::Explain;
+    use crate::core::encode::normalize_plan;
+    use crate::core::flat_plan::{OperatorLabel, flatten_physical_plan};
+    use crate::core::hint_utils::gen_hints_from_physical_plan;
+    use crate::core::optimizer::propagate_probe_parents;
+    use crate::core::physical_plans::{
+        PhysicalIndexMergeReader, PhysicalIndexScan, PhysicalSelection, PushedDownLimit,
+    };
+    use crate::core::plan_cache_heap_size::{
+        plan_cache_value_heap_size, plan_structure_hash, seal_plan,
+    };
+    use crate::core::plan_cache_rebuild::rebuild_plan4_cached_plan;
+    use crate::core::plan_cache_utils::new_plan_cache_value;
+    use crate::core::plan_cacheable_checker::is_physical_plan_cacheable;
+    use crate::physicalop::physical_plan_reads_kv;
+    use crate::util::ByItems;
+    use crate::util::handle_cols::new_int_handle_cols;
+    use crate::util::optimizetrace::PhysicalOptimizeOp;
+    use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeTiny};
+    use tidb_expression::{Constant, CorrSlot, CorrelatedColumn, ParamMarker};
+    use tidb_model::{IndexColumn, IndexInfo};
+    use tidb_parser::types::UnspecifiedLength;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::ranger::types::{Range, full_int_range};
+    use tidb_types::datum::{Datum, new_int_datum};
+
+    fn make_ctx<'a>(vars: &'a mut SessionVars, params: &[Datum]) -> PlanCtx<'a> {
+        let ev = es::new_eval_context(vec![es::with_param_list(params)]);
+        let ectx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        PlanCtx::new(vars, ectx)
+    }
+
+    let mut vars = session();
+    vars.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
+    let ctx = make_ctx(&mut vars, &[new_int_datum(5)]);
+
+    let mut pk_ft = new_field_type(TypeLonglong);
+    pk_ft.set_flag(NotNullFlag | PriKeyFlag);
+    let mut c1_raw = (*col(1)).clone();
+    c1_raw.index = 99; // sentinel unresolved index
+    let c1 = Arc::new(c1_raw);
+    let mut c2_raw = (*col(2)).clone();
+    c2_raw.index = 99;
+    let c2 = Arc::new(c2_raw);
+
+    let tbl = Arc::new(TableInfo {
+        id: 42,
+        name: CIStr::new("t_im"),
+        pk_is_handle: true,
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("a"),
+                field_type: pk_ft.clone(),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("b"),
+                field_type: new_field_type(TypeLonglong),
+                ..Default::default()
+            }),
+        ]),
+        ..Default::default()
+    });
+    let idx1 = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_b"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("b"),
+            offset: 1,
+            length: UnspecifiedLength,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+
+    let point_range = Range {
+        low_val: vec![new_int_datum(5)],
+        high_val: vec![new_int_datum(5)],
+        collators: vec![tidb_types::collate::get_binary_collator()],
+        ..Default::default()
+    };
+
+    // Partial plan 0: IndexScan with keep_order by_items + data_source_schema != is.schema()
+    let is1_cond = tidb_expression::scalar_function::new_function_internal(
+        &*ctx.expr_ctx,
+        "eq",
+        new_field_type(TypeTiny),
+        vec![
+            col_expr(&c2),
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(5),
+                new_field_type(TypeLonglong),
+            ))),
+        ],
+    )
+    .unwrap();
+    let by_item_orig = ByItems {
+        expr: Arc::new(Expr::Column((*c2).clone())),
+        desc: true,
+    };
+    let mut is1 = PhysicalIndexScan {
+        table: Arc::clone(&tbl),
+        index: Arc::clone(&idx1),
+        access_condition: vec![is1_cond],
+        idx_cols: vec![Arc::clone(&c2)],
+        idx_col_lens: vec![UnspecifiedLength],
+        ranges: vec![point_range.clone()],
+        by_items: vec![by_item_orig.clone()],
+        data_source_schema: Some(new_schema(vec![Arc::clone(&c1), Arc::clone(&c2)])),
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    is1.set_schema(new_schema(vec![Arc::clone(&c2)]));
+    is1.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        stats_version: 55,
+        ..Default::default()
+    })));
+    let is1_ref: PhysicalPlanRef = Arc::new(is1);
+
+    // Partial plan 1: TableScan with correlated column in a Selection above it + parameterized access_condition
+    let mut param_c = Constant::new(new_int_datum(5), new_field_type(TypeLonglong));
+    param_c.param_marker = Some(ParamMarker { order: 0 });
+    let param = Arc::new(Expr::Constant(param_c));
+    let access_cond = tidb_expression::scalar_function::new_function_internal(
+        &*ctx.expr_ctx,
+        "eq",
+        new_field_type(TypeTiny),
+        vec![col_expr(&c1), param],
+    )
+    .unwrap();
+    let mut ts_part = PhysicalTableScan {
+        table: Arc::clone(&tbl),
+        store_type: kv::TiKV,
+        ranges: vec![point_range.clone()],
+        access_condition: vec![access_cond],
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts_part.set_schema(new_schema(vec![Arc::clone(&c1)]));
+    ts_part.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 20.0,
+        stats_version: 55,
+        ..Default::default()
+    })));
+    let cor = CorrelatedColumn {
+        column: (*c2).clone(),
+        slot: CorrSlot(7),
+    };
+    let sel_cond = tidb_expression::scalar_function::new_function_internal(
+        &*ctx.expr_ctx,
+        "eq",
+        new_field_type(TypeTiny),
+        vec![col_expr(&c1), Arc::new(Expr::CorrelatedColumn(cor))],
+    )
+    .unwrap();
+    let mut sel_part = PhysicalSelection {
+        conditions: vec![sel_cond],
+        ..Default::default()
+    }
+    .init(&ctx, ts_part.stats_info().cloned(), 0, Vec::new());
+    sel_part.set_children(vec![Arc::new(ts_part)]);
+    let part1_ref: PhysicalPlanRef = Arc::new(sel_part);
+
+    // Table plan: PhysicalTableScan (TableRowIDScan has empty ranges) with IntHandleCols
+    let mut ts_tbl = PhysicalTableScan {
+        table: Arc::clone(&tbl),
+        store_type: kv::TiKV,
+        is_child_of_index_look_up: true,
+        handle_cols: Some(new_int_handle_cols(Arc::clone(&c1))),
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts_tbl.set_schema(new_schema(vec![Arc::clone(&c1), Arc::clone(&c2)]));
+    ts_tbl.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 25.0,
+        stats_version: 55,
+        ..Default::default()
+    })));
+    let ts_tbl_ref: PhysicalPlanRef = Arc::new(ts_tbl);
+
+    // 1. Init with table_plan = Some + keep_order = true (offset=1 so gen_hints_from_physical_plan generates QB name)
+    let mut im = PhysicalIndexMergeReader {
+        is_intersection_type: false,
+        partial_plans: vec![Arc::clone(&is1_ref), Arc::clone(&part1_ref)],
+        table_plan: Some(Arc::clone(&ts_tbl_ref)),
+        keep_order: true,
+        ..Default::default()
+    }
+    .init(&ctx, 1);
+    assert_eq!(im.kind(), PhysicalKind::IndexMergeReader);
+    assert_eq!(im.tp(), "IndexMerge");
+    assert!(physical_plan_reads_kv(&im));
+    assert_eq!(im.stats_count(), 25.0);
+    assert_eq!(im.schema().columns.len(), 2);
+    assert_eq!(im.partial_plans_flat.len(), 2);
+    assert_eq!(im.partial_plans_flat[0].len(), 1);
+    assert_eq!(im.partial_plans_flat[1].len(), 2);
+    assert_eq!(im.table_plans.len(), 1);
+    assert!(im.handle_cols.is_some());
+    assert_eq!(im.by_items.len(), 1);
+    assert!(im.by_items[0].desc);
+
+    // 2. Init with table_plan = None: ScaleByExpectCnt clamps totalRowCount (30) to partial[0].row_count (10),
+    // preserves stats_version, and uses data_source_schema (2 cols) rather than is.schema() (1 col).
+    let im_notbl = PhysicalIndexMergeReader {
+        partial_plans: vec![Arc::clone(&is1_ref), Arc::clone(&part1_ref)],
+        table_plan: None,
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    assert_eq!(im_notbl.stats_count(), 10.0);
+    assert_eq!(im_notbl.stats_info().unwrap().stats_version, 55);
+    assert_eq!(im_notbl.schema().columns.len(), 2);
+
+    // 3. MemoryUsage (exact Go formula), ExtractCorrelatedCols, BuildPlanTrace, AppendChildCandidate, LoadTableStats
+    let expected_mem = im.sp.memory_usage()
+        + im.table_plan.as_ref().unwrap().memory_usage()
+        + im.partial_plans_flat
+            .iter()
+            .flatten()
+            .map(|p| p.memory_usage())
+            .sum::<i64>()
+        + im.table_plans.iter().map(|p| p.memory_usage()).sum::<i64>()
+        + im.partial_plans
+            .iter()
+            .map(|p| p.memory_usage())
+            .sum::<i64>();
+    assert_eq!(im.memory_usage(), expected_mem);
+    // part1_ref is Selection(cor) over TableScan, visited via partial_plans AND partial_plans_flat
+    assert_eq!(im.extract_correlated_cols().len(), 2);
+    let trace = im.build_plan_trace(&ctx);
+    assert_eq!(trace.children.len(), 3); // table_plan + 2 partial_plans
+    let tracer = Arc::new(parking_lot::Mutex::new(
+        tidb_execdetails::tracing::opt_trace::PhysicalOptimizeTracer {
+            candidates: Some(std::collections::BTreeMap::new()),
+            ..Default::default()
+        },
+    ));
+    let mut opt_op = PhysicalOptimizeOp::default();
+    opt_op.with_enable_optimize_tracer(Some(Arc::clone(&tracer)));
+    opt_op.append_candidate(tidb_execdetails::tracing::opt_trace::CandidatePlanTrace {
+        plan_trace: Some(im.build_plan_trace(&ctx)),
+        ..Default::default()
+    });
+    im.append_child_candidate(&ctx, &opt_op);
+    assert_eq!(tracer.lock().candidates.as_ref().unwrap().len(), 5);
+    im.load_table_stats(&ctx).unwrap();
+
+    // 4. ExplainInfo / ExplainNormalizedInfo / accessObject
+    assert_eq!(im.explain_info(&ctx), "type: union");
+    assert_eq!(im.explain_normalized_info(&ctx), "");
+    im.is_intersection_type = true;
+    im.pushed_limit = Some(PushedDownLimit {
+        offset: 5,
+        count: 10,
+    });
+    assert_eq!(
+        im.explain_info(&ctx),
+        "type: intersection, limit embedded(offset:5, count:10)"
+    );
+    assert_eq!(im.access_object(&ctx).unwrap().to_string(), "");
+
+    // 5. ResolveIndices: resolves table_plan, copies indices to self.schema, resolves handle_cols,
+    // and DELIBERATELY leaves by_items untouched (sentinel index 99 stays 99).
+    im.resolve_indices(&ctx).unwrap();
+    assert_eq!(im.schema().columns[0].index, 0);
+    assert_eq!(im.schema().columns[1].index, 1);
+    assert_eq!(
+        im.handle_cols.as_ref().unwrap().get_col(0).unwrap().index,
+        0
+    );
+    if let Expr::Column(by_col) = im.by_items[0].expr.as_ref() {
+        assert_eq!(
+            by_col.index, 99,
+            "PhysicalIndexMergeReader::resolve_indices must NOT resolve by_items"
+        );
+    } else {
+        panic!("expected column in by_items");
+    }
+
+    // 6. FlatPlan, Encode/Normalize, HintUtils, EXPLAIN DOT
+    let im_ref: PhysicalPlanRef = Arc::new(im.clone());
+    let flat = flatten_physical_plan(Some(&im_ref), false).unwrap();
+    assert_eq!(flat.main.0[0].origin.kind(), PhysicalKind::IndexMergeReader);
+    assert_eq!(flat.main.0[1].label, OperatorLabel::BuildSide);
+    assert!(!flat.main.0[1].is_last_child);
+    let last_probe = flat
+        .main
+        .0
+        .iter()
+        .find(|n| n.label == OperatorLabel::ProbeSide)
+        .expect("table_plan must be ProbeSide");
+    assert!(last_probe.is_last_child);
+
+    let (norm, digest) = normalize_plan(&ctx, &im_ref);
+    assert!(!norm.is_empty());
+    assert_eq!(norm.lines().count(), 5);
+    assert!(!digest.bytes().is_empty());
+
+    let hints = gen_hints_from_physical_plan(ctx.vars, Some(&im_ref));
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].hint_name.l, "use_index_merge");
+    assert_eq!(hints[0].tables[0].db_name.o, "");
+    assert_eq!(hints[0].tables[0].table_name.o, "t_im");
+    let idx_names: Vec<&str> = hints[0].indexes.iter().map(|s| s.o.as_str()).collect();
+    assert_eq!(idx_names, vec!["idx_b", "PRIMARY"]);
+
+    let exp = Explain {
+        target_plan: Some(Arc::clone(&im_ref)),
+        format: "dot".to_owned(),
+        ..Default::default()
+    };
+    let dot_rows = exp.render_result(&ctx).unwrap();
+    assert!(dot_rows[0][0].contains("IndexMerge_"));
+
+    // 7. PlanCacheableChecker:
+    // (a) range-scan partial plans + empty-range TableRowIDScan table_plan => cacheable!
+    let (ok, reason) = is_physical_plan_cacheable(ctx.vars, &im_ref, 1, 0, false).unwrap();
+    assert!(ok, "expected cacheable, got: {reason}");
+    // (b) access_mv_index: cacheable under default Fix45798=ON, uncacheable when Fix45798=OFF
+    let mut im_mv = im.clone();
+    im_mv.access_mv_index = true;
+    let im_mv_ref: PhysicalPlanRef = Arc::new(im_mv);
+    let (ok_default, _) = is_physical_plan_cacheable(ctx.vars, &im_mv_ref, 1, 0, false).unwrap();
+    assert!(ok_default);
+    let mut vars_no_gc = session();
+    vars_no_gc
+        .state
+        .optimizer_fix_control
+        .insert(crate::util::fixcontrol::Fix45798, "OFF".to_owned());
+    let (ok, reason) = is_physical_plan_cacheable(&vars_no_gc, &im_mv_ref, 1, 0, false).unwrap();
+    assert!(!ok);
+    assert_eq!(
+        reason,
+        "the plan with IndexMerge accessing Multi-Valued Index is un-cacheable"
+    );
+    // (c) partial TableScan with full range => uncacheable (exercises TableScan is_full_scan)
+    let mut ts_full = PhysicalTableScan {
+        table: Arc::clone(&tbl),
+        store_type: kv::TiKV,
+        ranges: full_int_range(false),
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts_full.set_schema(new_schema(vec![Arc::clone(&c1)]));
+    ts_full.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 100.0,
+        ..Default::default()
+    })));
+    let im_full: PhysicalPlanRef = Arc::new(
+        PhysicalIndexMergeReader {
+            partial_plans: vec![Arc::clone(&is1_ref), Arc::new(ts_full)],
+            table_plan: Some(Arc::clone(&ts_tbl_ref)),
+            ..Default::default()
+        }
+        .init(&ctx, 0),
+    );
+    let (ok, reason) = is_physical_plan_cacheable(ctx.vars, &im_full, 1, 0, false).unwrap();
+    assert!(!ok);
+    assert_eq!(reason, "IndexMerge plan with full-scan is un-cacheable");
+
+    // 8. PlanCache heap size, seal_plan, plan_structure_hash, instance_cacheable, rebuild_plan4_cached_plan (N1 CoW)
+    assert!(im_ref.instance_cacheable());
+    seal_plan(im_ref.as_ref());
+    assert!(im_ref.base_physical().is_sealed());
+    assert!(
+        im.partial_plans[0].base_physical().is_sealed()
+            && im.table_plan.as_ref().unwrap().base_physical().is_sealed()
+    );
+    let pcv = new_plan_cache_value(&im_ref, &Vec::new(), &[], &Default::default())
+        .expect("IndexMergeReader plan is instance_cacheable");
+    assert!(plan_cache_value_heap_size(&pcv) > 0);
+    let h_inter = plan_structure_hash(im_ref.as_ref());
+    let mut im_union = im.clone();
+    im_union.is_intersection_type = false;
+    assert_ne!(h_inter, plan_structure_hash(&im_union));
+
+    // rebuild_plan4_cached_plan with new param value 99 updates partial_plans[1] & partial_plans_flat[1] via CoW
+    let mut vars2 = session();
+    vars2.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
+    let mut ctx2 = make_ctx(&mut vars2, &[new_int_datum(99)]);
+    let rebuilt = rebuild_plan4_cached_plan(&mut ctx2, &pcv.plan)
+        .unwrap()
+        .expect("rebuild IndexMergeReader with new param");
+    assert!(!Arc::ptr_eq(&rebuilt, &pcv.plan));
+    let rebuilt_im = rebuilt
+        .as_any()
+        .downcast_ref::<PhysicalIndexMergeReader>()
+        .unwrap();
+    let rebuilt_ts = rebuilt_im.partial_plans_flat[1][0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .unwrap();
+    assert_eq!(rebuilt_ts.ranges[0].low_val[0].get_int64(), 99);
+    // Original sealed cached plan retains range [5, 5].
+    let orig_ts = pcv
+        .plan
+        .as_any()
+        .downcast_ref::<PhysicalIndexMergeReader>()
+        .unwrap()
+        .partial_plans_flat[1][0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .unwrap();
+    assert_eq!(orig_ts.ranges[0].low_val[0].get_int64(), 5);
+
+    // 9. propagate_probe_parents propagates and clears probe parents across partial_plans + table_plan
+    let mut prop_plan = Arc::new(im_union) as PhysicalPlanRef;
+    let dummy_probe = crate::physicalop::base_physical_plan::ProbeParent {
+        kind: PhysicalKind::Apply,
+        outer_child_id: 1,
+        outer_child_stats: None,
+    };
+    propagate_probe_parents(&mut prop_plan, &[dummy_probe]);
+    let prop_im = prop_plan
+        .as_any()
+        .downcast_ref::<PhysicalIndexMergeReader>()
+        .unwrap();
+    assert_eq!(
+        prop_im.partial_plans[0]
+            .base_physical()
+            .probe_parents()
+            .len(),
+        1
+    );
+    assert_eq!(
+        prop_im
+            .table_plan
+            .as_ref()
+            .unwrap()
+            .base_physical()
+            .probe_parents()
+            .len(),
+        1
+    );
+    propagate_probe_parents(&mut prop_plan, &[]);
+    let cleared_im = prop_plan
+        .as_any()
+        .downcast_ref::<PhysicalIndexMergeReader>()
+        .unwrap();
+    assert!(
+        cleared_im.partial_plans[0]
+            .base_physical()
+            .probe_parents()
+            .is_empty()
+    );
+    assert!(
+        cleared_im
+            .table_plan
+            .as_ref()
+            .unwrap()
+            .base_physical()
+            .probe_parents()
+            .is_empty()
+    );
+}

@@ -80,6 +80,20 @@ fn inner_plans(p: &dyn PhysicalPlan) -> Vec<&crate::PhysicalPlanRef> {
             }
             out
         }
+        PhysicalKind::IndexMergeReader => {
+            let mut out = Vec::new();
+            if let Some(r) = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+            {
+                out.reserve(r.partial_plans.len() + usize::from(r.table_plan.is_some()));
+                out.extend(r.partial_plans.iter());
+                if let Some(tp) = r.table_plan.as_ref() {
+                    out.push(tp);
+                }
+            }
+            out
+        }
         _ => Vec::new(),
     }
 }
@@ -252,6 +266,40 @@ impl HeapSizer {
                 self.bytes += (x.common_handle_cols.capacity() * size_of::<usize>()) as i64;
                 for c in &x.common_handle_cols {
                     self.column(c);
+                }
+            }
+            PhysicalKind::IndexMergeReader => {
+                let Some(x) =
+                    any.downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+                else {
+                    return; // a test double of the kind
+                };
+                self.schema(p.schema());
+                self.bytes +=
+                    (x.partial_plans.capacity() * size_of::<crate::PhysicalPlanRef>()) as i64;
+                for pp in &x.partial_plans {
+                    self.plan(pp);
+                }
+                if let Some(tp) = &x.table_plan {
+                    self.plan(tp);
+                }
+                self.bytes += (x.partial_plans_flat.capacity()
+                    * size_of::<Vec<crate::PhysicalPlanRef>>())
+                    as i64;
+                for flat in &x.partial_plans_flat {
+                    self.bytes += (flat.capacity() * size_of::<crate::PhysicalPlanRef>()) as i64;
+                    for pp in flat {
+                        self.plan(pp);
+                    }
+                }
+                self.bytes +=
+                    (x.table_plans.capacity() * size_of::<crate::PhysicalPlanRef>()) as i64;
+                for tp in &x.table_plans {
+                    self.plan(tp);
+                }
+                self.bytes += (x.by_items.capacity() * size_of::<crate::util::ByItems>()) as i64;
+                for item in &x.by_items {
+                    self.expr(&item.expr);
                 }
             }
             PhysicalKind::LocalIndexLookUp => {
@@ -861,6 +909,18 @@ pub fn plan_structure_hash(p: &dyn PhysicalPlan) -> u64 {
             x.paging.load(std::sync::atomic::Ordering::Relaxed).hash(h);
             x.pushed_limit.map(|l| (l.offset, l.count)).hash(h);
             x.index_plans.len().hash(h);
+            x.table_plans.len().hash(h);
+        }
+        if let Some(x) = p
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+        {
+            x.is_intersection_type.hash(h);
+            x.access_mv_index.hash(h);
+            x.keep_order.hash(h);
+            x.pushed_limit.map(|l| (l.offset, l.count)).hash(h);
+            x.partial_plans.len().hash(h);
+            x.partial_plans_flat.len().hash(h);
             x.table_plans.len().hash(h);
         }
         if let Some(x) = p
