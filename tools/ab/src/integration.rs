@@ -116,6 +116,8 @@ struct Conn {
     hypo_indexes: BTreeMap<(String, String), BTreeMap<String, (usize, String)>>,
     /// Session-local active roles modified by A-only `SET ROLE ...` (`role -> (line, sql)`).
     set_roles: BTreeMap<String, (usize, String)>,
+    /// Active A-only session SQL bindings (`(default_db, normalized_sql) -> (line, sql)`).
+    session_bindings: BTreeMap<(String, String), (usize, String)>,
     /// Session statements B rejected (still possibly in effect on A).
     rejected: Vec<String>,
     /// Result-affecting session variables (`mysqltest::affects_results`) that A has set and B
@@ -464,6 +466,48 @@ fn privilege_outcome_lagged(oa: &Outcome, ob: &Outcome) -> bool {
 
 fn show_grants_outcome_lagged(is_show_grants: bool, oa: &Outcome, ob: &Outcome) -> bool {
     is_show_grants && oa != ob && error_code(ob) != Some(1235)
+}
+
+/// Whether a judged read under an active A-only session binding should be downgraded from
+/// `Mismatch` to `Skipped` (`REJECTED_SETTING`): rows, columns, order, and errors must have
+/// already agreed (`kind == "warnings"`), and the sole warning difference between `wa` and `wb`
+/// must be Go's `Warning 1105: The system ignores the hints in the current query and uses the
+/// hints specified in the bindSQL: ...`.
+fn should_downgrade_hinted_session_binding_warning(
+    verdict: StmtOutcome,
+    kind: &str,
+    has_hinted_binding: bool,
+    wa: Option<&[Vec<String>]>,
+    wb: Option<&[Vec<String>]>,
+) -> bool {
+    if verdict != StmtOutcome::Mismatch || kind != "warnings" || !has_hinted_binding {
+        return false;
+    }
+    let (Some(wa), Some(wb)) = (wa, wb) else {
+        return false;
+    };
+    let is_bind_hint_warn = |row: &Vec<String>| {
+        row.get(1).is_some_and(|c| c.trim_matches('"') == "1105")
+            && row.get(2).is_some_and(|m| {
+                m.trim_matches('"')
+                    .starts_with("The system ignores the hints in the current query")
+            })
+    };
+    let mut stripped_any = false;
+    let wa_rest: Vec<&Vec<String>> = wa
+        .iter()
+        .filter(|r| {
+            if is_bind_hint_warn(r) {
+                stripped_any = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    stripped_any
+        && wa_rest.len() == wb.len()
+        && wa_rest.into_iter().zip(wb.iter()).all(|(a, b)| a == b)
 }
 
 fn single_cell_result(o: &Outcome) -> Result<String, ()> {
@@ -827,6 +871,7 @@ impl Runner<'_> {
             temp_tables: BTreeSet::new(),
             hypo_indexes: BTreeMap::new(),
             set_roles: BTreeMap::new(),
+            session_bindings: BTreeMap::new(),
             rejected: Vec::new(),
             diverged: BTreeMap::new(),
             plan_diverged: BTreeMap::new(),
@@ -1113,6 +1158,16 @@ impl Runner<'_> {
                     if mysqltest::creates_session_binding(sql) {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
+                    }
+                    if let Some(eff) = mysqltest::session_binding_effect(sql, &conn.db) {
+                        match eff {
+                            mysqltest::SessionBindingEffect::Create(key) => {
+                                conn.session_bindings.insert(key, (line, sql.to_string()));
+                            }
+                            mysqltest::SessionBindingEffect::Drop(key) => {
+                                conn.session_bindings.remove(&key);
+                            }
+                        }
                     }
                     if let Some(eff) = mysqltest::set_role_effect(sql) {
                         match eff {
@@ -1502,6 +1557,35 @@ impl Runner<'_> {
                         (v, kind, detail, _) =
                             judge_with_diffs(&class, obs_a, obs_b, Some(rows), false);
                     }
+                }
+                let hinted_binding = mysqltest::hinted_session_binding_key(class_sql, &conn.db)
+                    .and_then(|k| conn.session_bindings.get(&k));
+                if let Some((at, stmt)) = hinted_binding
+                    && should_downgrade_hinted_session_binding_warning(
+                        v,
+                        &kind,
+                        true,
+                        wa.as_deref(),
+                        wb.as_deref(),
+                    )
+                {
+                    conn.last_on_both = false;
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = REJECTED_SETTING.into();
+                    out.detail = format!(
+                        "A only: `{}` ({SESSION_BINDING}, line {at})",
+                        truncate(stmt, 120)
+                    );
+                    out.census = None;
+                    out.result = Some((
+                        "skipped",
+                        json!({
+                            "kind": REJECTED_SETTING,
+                            "detail": out.detail,
+                            "cause": {"line": at, "sql": stmt, "var": SESSION_BINDING},
+                        }),
+                    ));
+                    return out;
                 }
                 let (v, kind) = apply_ledger(self.ledger, test, sql, v, kind, &detail);
                 let kind = if out.kind.is_empty() {
@@ -2271,5 +2355,87 @@ mod tests {
         assert!(!privilege_outcome_lagged(&ok_rows, &missing_1146));
         assert!(!privilege_outcome_lagged(&denied_1142, &denied_1142));
         assert!(!privilege_outcome_lagged(&ok_rows, &ok_rows));
+    }
+
+    #[test]
+    fn hinted_session_binding_compares_rows_and_only_downgrades_1105_warning() {
+        let bind_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1105\"".to_string(),
+            "\"The system ignores the hints in the current query and uses the hints specified in the bindSQL: select /*+ use_index(`t` `idx_a`)*/ * from `test`.`t` where `a` > 1 and `a` < 10 order by `b`\"".to_string(),
+        ];
+        let other_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1292\"".to_string(),
+            "\"Truncated incorrect DOUBLE value: 'x'\"".to_string(),
+        ];
+        let rows_with_warn = |v: &[&str], w: u16| Outcome::Rows {
+            columns: Vec::new(),
+            rows: v.iter().map(|s| vec![s.to_string()]).collect(),
+            warnings: w,
+        };
+
+        // 1. Identical rows + Go's 1105 bindSQL hint warning under a matched A-only session binding
+        //    -> downgraded to Skipped (`REJECTED_SETTING`).
+        let oa_same = rows_with_warn(&["1", "2"], 1);
+        let ob_same = rows_with_warn(&["1", "2"], 0);
+        let wa_bind = vec![bind_warn.clone()];
+        let wb_empty: Vec<Vec<String>> = Vec::new();
+        let (v, kind, _, _) = judge_with_diffs(
+            &StmtClass::Exact,
+            Observed::new(&oa_same, Some(&wa_bind)),
+            Observed::new(&ob_same, Some(&wb_empty)),
+            None,
+            false,
+        );
+        assert_eq!((v, kind.as_str()), (StmtOutcome::Mismatch, "warnings"));
+        assert!(should_downgrade_hinted_session_binding_warning(
+            v,
+            &kind,
+            true,
+            Some(&wa_bind),
+            Some(&wb_empty),
+        ));
+
+        // 2. Different rows under a matched A-only session binding (even with Go's 1105 warning!)
+        //    -> MUST stay a `"rows"` Mismatch and never be hidden by the skip.
+        let ob_diff_rows = rows_with_warn(&["1", "999"], 0);
+        let (v_rows, kind_rows, _, _) = judge_with_diffs(
+            &StmtClass::Exact,
+            Observed::new(&oa_same, Some(&wa_bind)),
+            Observed::new(&ob_diff_rows, Some(&wb_empty)),
+            None,
+            false,
+        );
+        assert_eq!(
+            (v_rows, kind_rows.as_str()),
+            (StmtOutcome::Mismatch, "rows")
+        );
+        assert!(!should_downgrade_hinted_session_binding_warning(
+            v_rows,
+            &kind_rows,
+            true,
+            Some(&wa_bind),
+            Some(&wb_empty),
+        ));
+
+        // 3. Different warning (not 1105 bindSQL) under a matched binding -> stays Mismatch.
+        let wa_other = vec![other_warn];
+        assert!(!should_downgrade_hinted_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            true,
+            Some(&wa_other),
+            Some(&wb_empty),
+        ));
+
+        // 4. Unmatched binding (`has_hinted_binding = false`) -> stays Mismatch.
+        assert!(!should_downgrade_hinted_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            false,
+            Some(&wa_bind),
+            Some(&wb_empty),
+        ));
     }
 }

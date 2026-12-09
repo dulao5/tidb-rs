@@ -1,8 +1,11 @@
-//! The privilege checks of the cluster diagnostics memory tables (`CLUSTER_CONFIG`,
+//! The privilege checks of the cluster diagnostics and deadlock memory tables (`CLUSTER_CONFIG`,
 //! `CLUSTER_HARDWARE`: CONFIG; `CLUSTER_INFO`, `CLUSTER_LOAD`, `CLUSTER_SYSTEMINFO`,
-//! `CLUSTER_LOG`: PROCESS) come before the memory-table boundary stub, so a user without the
-//! privilege gets Go's 1227 (`executor/memtable_reader.go`, `infoschema_reader.go`) and a user
-//! with it reaches the stub (1235). Go's `privilege/privileges.test` lines 700-746.
+//! `CLUSTER_LOG`, `DEADLOCKS`: PROCESS) come before the memory-table
+//! boundary stub, so a user without the privilege gets Go's 1227 (`executor/memtable_reader.go`,
+//! `infoschema_reader.go`) and a user with it reaches the stub (1235). (`CLUSTER_DEADLOCKS` is
+//! a `ClusterTable` whose coprocessor RPC in Go wraps `1227` into `1105`, so it stays on the
+//! `D10.11` stub.) Go's `privilege/privileges.test` lines 700-746 and `infoschema/tables.test`
+//! lines 151-166.
 
 use std::sync::Arc;
 
@@ -163,6 +166,7 @@ fn cluster_memtables_check_privileges_before_the_stub() {
             "SELECT * FROM information_schema.cluster_log WHERE time BETWEEN '2021-07-13 00:00:00' AND '2021-07-13 02:00:00' AND message like '%'",
             process,
         ),
+        ("SELECT * FROM information_schema.deadlocks", process),
     ];
     for (sql, msg) in cases {
         // No privilege: Go's 1227.
@@ -195,4 +199,14 @@ fn cluster_memtables_check_privileges_before_the_stub() {
             "{sql}: {e}"
         );
     }
+
+    // `CLUSTER_DEADLOCKS` is a `ClusterTable` (coprocessor RPC in Go wraps 1227 into 1105),
+    // so it must stop at the `D10.11` boundary stub rather than returning 1227 directly.
+    let e = build_err(
+        &tables,
+        "SELECT * FROM information_schema.cluster_deadlocks",
+        "ccnobody",
+        PrivilegeType(0),
+    );
+    assert_eq!(tidb_base::blocked::blocked_by(&e), Some("D10.11"), "{e}");
 }
