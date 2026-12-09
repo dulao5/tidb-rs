@@ -1618,8 +1618,11 @@ impl Router {
         }
         // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
         // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
-        // `ResetContextOfStmt` copies them), so the previous statement stays the new stack's
-        // while `ROW_COUNT()` resets to `0` and `FOUND_ROWS()` updates to the warning rows.
+        // `ResetContextOfStmt` copies them), while resetting `ROW_COUNT()` to `0`,
+        // `FOUND_ROWS()` to the warning rows, and per-statement plan/query flags
+        // (`@@last_plan_from_cache`, `@@last_plan_from_binding`, `@@last_sql_use_alloc`,
+        // `@@tidb_last_query_info`) because SHOW WARNINGS itself did not use a cached plan
+        // or binding (#965).
         if let Statement::ShowWarnings { errors } = &lowered.stmt
             && self.last.engine == Engine::New
         {
@@ -1631,9 +1634,21 @@ impl Router {
             }
             self.last.affected_rows = 0;
             self.last.found_rows = rs.rows.len() as u64;
+            self.last.plan_from_cache = false;
+            self.last.plan_from_binding = false;
+            self.last.use_chunk_alloc = false;
+            self.last.query_info = Default::default();
             let vars = self.new.session_mut().vars_mut();
             self.last.apply_to(vars);
-            vars.stmt_ctx_mut().in_select_stmt = false;
+            vars.found_in_plan_cache = false;
+            vars.found_in_binding = false;
+            let sc = vars.stmt_ctx_mut();
+            sc.in_select_stmt = false;
+            sc.in_update_stmt = false;
+            sc.in_delete_stmt = false;
+            sc.in_insert_stmt = false;
+            sc.in_set_session_states_stmt = false;
+            sc.clear_use_chunk_alloc();
             return Ok(Response::ResultSet(rs));
         }
         let was_in_new_txn = self.new.session().vars().in_txn();
