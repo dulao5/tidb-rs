@@ -178,6 +178,22 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         ast::TimestampLiteral,
         &crate::builtin_time_literals::TIMESTAMP_LITERAL_CLASS,
     ),
+    (
+        ast::DateFormat,
+        &crate::builtin_time_format::DATE_FORMAT_CLASS,
+    ),
+    (
+        ast::GetFormat,
+        &crate::builtin_time_format::GET_FORMAT_CLASS,
+    ),
+    (
+        ast::StrToDate,
+        &crate::builtin_time_format::STR_TO_DATE_CLASS,
+    ),
+    (
+        ast::TimeFormat,
+        &crate::builtin_time_format::TIME_FORMAT_CLASS,
+    ),
     (ast::LE, &crate::builtin_compare::LE_CLASS),
     (ast::GT, &crate::builtin_compare::GT_CLASS),
     (ast::GE, &crate::builtin_compare::GE_CLASS),

@@ -54,7 +54,7 @@ use tidb_types::datum::{self as dm, Datum};
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.6", 65),
-    ("D08.7", 14),
+    ("D08.7", 12),
     ("D08.9", 132),
     ("D09.15", 4),
     ("D09.4", 2),

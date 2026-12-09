@@ -4735,3 +4735,65 @@ fn temporal_literals_run_on_new_stack_with_exact_rows_and_column_metadata() {
     block_on(rs.close(&mut s)).unwrap();
     assert_eq!(zerr.code(), 1292, "expected 1292 ErrWrongValue, got {zerr}");
 }
+
+/// `STR_TO_DATE`, `DATE_FORMAT`, `TIME_FORMAT`, and `GET_FORMAT` (D08.7 TIME2) run on the new
+/// stack with Go v8.5.8 exact rows and column metadata (`flen`, `charset`, `tp`, `decimal`).
+#[test]
+fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
+    use tidb_base::mysql::{TypeDate, TypeDatetime, TypeDuration, TypeVarString};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT STR_TO_DATE('01,5,2013', '%d,%m,%Y'), \
+                STR_TO_DATE('2020-01-02 03:04:05.123456', '%Y-%m-%d %H:%i:%s.%f'), \
+                STR_TO_DATE('12:34:56', '%H:%i:%s'), \
+                DATE_FORMAT('2020-01-02 03:04:05', '%Y/%m/%d %H:%i'), \
+                TIME_FORMAT('100:00:00', '%H %k %h %I %l'), \
+                GET_FORMAT(DATE, 'USA')",
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            "2013-05-01",
+            "2020-01-02 03:04:05.123456",
+            "12:34:56",
+            "2020/01/02 03:04",
+            "100 100 04 04 4",
+            "%m.%d.%Y",
+        ]]
+    );
+    assert_eq!(cols.len(), 6);
+    assert_eq!(cols[0].tp, TypeDate);
+    assert_eq!(cols[0].decimal, 0);
+    assert_eq!(cols[1].tp, TypeDatetime);
+    assert_eq!(cols[1].decimal, 6);
+    assert_eq!(cols[2].tp, TypeDuration);
+    assert_eq!(cols[2].decimal, 0);
+    assert_eq!(cols[3].tp, TypeVarString);
+    assert_eq!(cols[3].charset, "utf8mb4");
+    assert_eq!(cols[4].tp, TypeVarString);
+    assert_eq!(cols[4].charset, "utf8mb4");
+    assert_eq!(cols[5].tp, TypeVarString);
+    assert_eq!(cols[5].flen, 17);
+    assert_eq!(cols[5].charset, "utf8mb4");
+
+    // Non-constant column expression through table scan + filter.
+    let (_cols2, rows2) = run_text(
+        &mut s,
+        "SELECT id, DATE_FORMAT(STR_TO_DATE(CAST(20200100 + id AS CHAR), '%Y%m%d'), '%Y/%m/%d') \
+         FROM sbtest1 WHERE id BETWEEN 2 AND 4 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(
+        rows2,
+        vec![
+            vec!["2", "2020/01/02"],
+            vec!["3", "2020/01/03"],
+            vec!["4", "2020/01/04"],
+        ]
+    );
+}
