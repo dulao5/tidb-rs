@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+/// Fix44262 controls whether dynamic partition pruning can be enabled without global stats.
+pub const Fix44262: u64 = 44262;
 /// Fix44389 controls whether to consider non-point ranges of some CNF item when building ranges.
 pub const Fix44389: u64 = 44389;
 /// Fix54337 controls whether to apply or not range intersection for index access.

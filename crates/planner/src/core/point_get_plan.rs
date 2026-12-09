@@ -1031,6 +1031,25 @@ pub fn is_in_explicit_partitions(pi: Option<&PartitionInfo>, idx: isize, names: 
     false
 }
 
+/// Pre-`open()` guards for partitioned tables in `try_fast_plan` (A3 `PART2`):
+/// 1. Static pruning mode (`EXC.B`, B1);
+/// 2. Partitioned fast-plan gate (`D09.12`) until `PART3` wires `PrunePartitions` /
+///    `PrunePartitionsAndValues` and `Explain::apply_target_build_writes`.
+// glue: pre-open partitioned fast-plan guard (A3 PART2)
+fn check_partitioned_fast_plan(ctx: &PlanCtx<'_>, tbl_info: &TableInfo) -> Result<(), Error> {
+    if tbl_info.get_partition_info().is_none() {
+        return Ok(());
+    }
+    if !ctx.vars.is_dynamic_partition_prune_enabled() {
+        return Err(blocked("EXC.B", "static partition pruning mode (B1)"));
+    }
+    // glue: blocked-by:D09.12 (partitioned fast plan gated until PART3 wires PrunePartitions & apply_target_build_writes)
+    Err(blocked(
+        "D09.12",
+        "partitioned table fast plan (PointGet/BatchPointGet)",
+    ))
+}
+
 /// TryFastPlan tries to use the PointGetPlan for the query.
 ///
 /// Go returns a `base.Plan` (nil: no fast plan); here `Ok(None)` is nil and `Ok(Some(p))` the
@@ -1151,6 +1170,13 @@ pub fn try_fast_plan(
                     "D10.9",
                     "the optimizer trace of a fast plan (ExplainInfo)",
                 ));
+            }
+            if let Some(ref plan) = p {
+                if let Some(pg) = plan.as_any().downcast_ref::<PointGetPlan>() {
+                    check_partitioned_fast_plan(ctx, &pg.tbl_info)?;
+                } else if let Some(bpg) = plan.as_any().downcast_ref::<BatchPointGetPlan>() {
+                    check_partitioned_fast_plan(ctx, &bpg.tbl_info)?;
+                }
             }
             Ok(p)
         }
@@ -1376,10 +1402,7 @@ fn batch_point_get_operand(ctx: &PlanCtx<'_>, e: &Expr) -> Result<Option<BatchOp
 }
 
 /// `newBatchPointGetPlan` (Go's nil is `Ok(None)`).
-///
-/// A partitioned table needs its partition expression (`partitionTable.PartitionExpr`, D06.4
-/// part 2): that branch is a boundary stub.
-// go: newBatchPointGetPlan L2 (the partition expression check of a partitioned table is blocked-by:D06.4)
+// go: newBatchPointGetPlan L1
 #[allow(clippy::too_many_arguments)]
 fn new_batch_point_get_plan(
     ctx: &PlanCtx<'_>,
@@ -1402,12 +1425,25 @@ fn new_batch_point_get_plan(
         // TODO: remove this limitation
         // Only keeping it for now to limit impact of
         // enable plan cache for partitioned tables PR.
-        // (is.TableByID(tbl.ID).(partitionTable).PartitionExpr(): a column, or no plan.)
-        // glue: blocked-by:D06.4 (partitionTable.PartitionExpr of the partitioned table)
-        return Err(blocked(
-            "D06.4",
-            "the partition expression of a batch point get (PartitionExpr)",
-        ));
+        let Some(is) = ctx.domain_info_schema.as_deref() else {
+            return Ok(None);
+        };
+        let Some(full_tbl) = is.full_table_by_id(tbl.id)? else {
+            return Ok(None);
+        };
+        let Some(pt) = full_tbl.get_partitioned_table() else {
+            return Ok(None);
+        };
+        // PartitionExpr don't need columns and names for hash partition.
+        let Some(part_expr) = pt.partition_expr()? else {
+            return Ok(None);
+        };
+        let Some(expr) = &part_expr.expr else {
+            return Ok(None);
+        };
+        if !matches!(expr.as_ref(), tidb_expression::Expr::Column(_)) {
+            return Ok(None);
+        }
     }
 
     if let Some(handle_col) = handle_col {

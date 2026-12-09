@@ -91,16 +91,16 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("missing D08.6", 6),
     // Virtual generated columns (table tg).
     ("missing D09.1", 18),
-    // Partitioned tables (table tp).
-    ("missing D09.12", 18),
     ("plan D08.6", 2),
     ("plan D09.1", 6),
-    ("plan D09.12", 6),
     // The index join queries with an OR of constants on the next index column (7 queries, the
     // seek-cost records added for the index join executors): they stop at the D10.7 boundary,
     // as in govec_findbest.
     ("missing D10.7", 28),
     ("plan D10.7", 14),
+    // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
+    ("missing EXC.B", 18),
+    ("plan EXC.B", 6),
 ];
 
 fn vectors() -> String {

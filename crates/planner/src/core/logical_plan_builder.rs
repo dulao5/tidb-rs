@@ -8129,13 +8129,69 @@ impl<'ast> PlanBuilder<'ast> {
             ci(as_name)
         };
 
+        let mut full_tbl_opt: Option<tidb_infoschema::table::TableRef> = None;
         if table_info.get_partition_info().is_some() {
-            // The partition processor flags, the global stats check and the partition names.
-            // glue: blocked-by:D09.12 (partitioned tables: the table layer only marks them, D06.4 part 1)
-            return Err(blocked(
-                "D09.12",
-                "a partitioned table (partition pruning and the partitioned table)",
-            ));
+            // Go `logical_plan_builder.go:5121-5175`: dynamic partition pruning check,
+            // global stats check, and explicit `PARTITION (...)` validation.
+            if !ctx.vars.is_dynamic_partition_prune_enabled()
+                || !ctx.vars.stmt_ctx().use_dynamic_partition_prune()
+            {
+                self.opt_flag |= crate::core::rule::logical_rules::FlagPartitionProcessor;
+            } else {
+                let is_dynamic_enabled = ctx.vars.is_dynamic_partition_prune_enabled();
+                let global_stats_ready = ctx
+                    .stats_handle
+                    .as_deref()
+                    .map(|h| {
+                        h.get_physical_table_stats(table_info.id, &table_info)
+                            .is_analyzed()
+                    })
+                    .unwrap_or(false);
+                let skip_missing_partition = ctx.vars.skip_missing_partition_stats;
+                let allow_dynamic_without_stats = crate::util::fixcontrol::get_bool_with_default(
+                    &ctx.vars.state.optimizer_fix_control,
+                    crate::util::fixcontrol::Fix44262,
+                    skip_missing_partition,
+                );
+                let use_partition_processor =
+                    !is_dynamic_enabled || (!global_stats_ready && !allow_dynamic_without_stats);
+                if use_partition_processor {
+                    self.opt_flag |= crate::core::rule::logical_rules::FlagPartitionProcessor;
+                    ctx.vars.stmt_ctx_mut().use_dynamic_prune_mode = false;
+                    if is_dynamic_enabled {
+                        ctx.vars
+                            .stmt_ctx()
+                            .append_warning(tidb_base::Error::plain(format!(
+                                "disable dynamic pruning due to {} has no global stats",
+                                table_info.name.o
+                            )));
+                    }
+                }
+            }
+            let tbl_ref = match self.is {
+                Some(ref is) => is.0.full_table_by_name(&db_name, &table_info.name)?,
+                None => None,
+            }
+            .or_else(|| tidb_infoschema::table::mock_table_from_meta(Arc::clone(&table_info)));
+            if !tn.partition_names.is_empty() {
+                let mut pids = HashSet::with_capacity(tn.partition_names.len());
+                for name in &tn.partition_names {
+                    let pid = tidb_infoschema::tables::partition::find_partition_by_name(
+                        &table_info,
+                        &name.l(),
+                    )?;
+                    pids.insert(pid);
+                }
+                if let Some(t) = tbl_ref {
+                    full_tbl_opt = Some(
+                        tidb_infoschema::tables::partition::new_partition_table_with_given_sets(
+                            t, pids,
+                        ),
+                    );
+                }
+            } else {
+                full_tbl_opt = tbl_ref;
+            }
         } else if !tn.partition_names.is_empty() {
             return Err(ErrPartitionClauseOnNonpartitioned.clone());
         }
@@ -8311,6 +8367,7 @@ impl<'ast> PlanBuilder<'ast> {
             new_schema(Vec::new()),
             self.get_select_offset(),
         );
+        ds.table = full_tbl_opt;
         ds.table_as_name = Some(ci(as_name));
         ds.index_hints = ds_index_hints;
         ds.index_merge_hints = index_merge_hints;

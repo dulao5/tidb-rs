@@ -25,6 +25,7 @@ pub mod joinorder;
 pub mod logical_plan_builder;
 pub mod memtable_predicate_extractor;
 pub mod optimizer;
+pub mod partition_prune;
 #[cfg(test)]
 mod physical_join_tests;
 pub mod physical_plans;
@@ -67,6 +68,7 @@ pub mod rule_join_elimination;
 pub mod rule_join_reorder;
 pub mod rule_max_min_eliminate;
 pub mod rule_outer_to_inner_join;
+pub mod rule_partition_processor;
 pub mod rule_predicate_push_down;
 pub mod rule_predicate_simplification;
 pub mod rule_result_reorder;

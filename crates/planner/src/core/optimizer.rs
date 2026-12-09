@@ -142,15 +142,15 @@ const COLLECT_PREDICATE_COLUMNS_POINT:
 const SYNC_WAIT_STATS_LOAD_POINT: crate::core::rule_collect_plan_stats::SyncWaitStatsLoadPoint =
     crate::core::rule_collect_plan_stats::SyncWaitStatsLoadPoint;
 
-/// The partition pruning rule (D09.12) for the plans the new stack builds: the plan
-/// builder stops at partitioned tables (`blocked-by:D09.12`), and Go's rule leaves the
-/// data source of a table without partitions unchanged (`rewriteDataSource` returns it as
-/// is). A partitioned data source here would be a boundary.
+/// The static partition pruning rule (`FlagPartitionProcessor`, architecture exception B1 /
+/// `EXC.B`): non-partitioned tables pass through unchanged; any partitioned table that enters
+/// static mode (via `SET`/`SET_VAR` `tidb_partition_prune_mode = 'static'` or missing global
+/// stats with `tidb_skip_missing_partition_stats = OFF`) is rejected before `open()`.
 #[derive(Clone, Copy, Debug)]
 pub struct PartitionProcessorBoundary;
 
 impl LogicalOptRule for PartitionProcessorBoundary {
-    // glue: blocked-by:D09.12 (PartitionProcessor.Optimize: partition pruning: a table without partitions is left as is, a partitioned one is a boundary)
+    // glue: blocked-by:EXC.B (PartitionProcessor.Optimize: static partition pruning mode B1)
     fn optimize(
         &self,
         ctx: &mut PlanCtx<'_>,
@@ -161,15 +161,14 @@ impl LogicalOptRule for PartitionProcessorBoundary {
         Ok((p, false))
     }
 
-    // glue: blocked-by:D09.12 (PartitionProcessor.Name: partition pruning)
+    // glue: blocked-by:EXC.B (PartitionProcessor.Name: static partition pruning mode B1)
     fn name(&self) -> &'static str {
         "partition_processor"
     }
 }
 
-/// `rewriteDataSource` of the partition pruning rule for a tree without partitioned
-/// tables: the boundary for a partitioned data source.
-// glue: the partitioned-table check of PartitionProcessor (D09.12)
+/// Rejects any partitioned `DataSource` that entered static pruning mode (`EXC.B`).
+// glue: static partition pruning boundary (B1 / EXC.B)
 fn check_no_partitioned_data_source(ctx: &PlanCtx<'_>, p: PlanId) -> Result<(), Error> {
     let node = ctx.arena.get(p);
     if node.kind() == LogicalKind::DataSource {
@@ -178,7 +177,7 @@ fn check_no_partitioned_data_source(ctx: &PlanCtx<'_>, p: PlanId) -> Result<(), 
             .downcast_ref::<DataSource>()
             .expect("a DataSource");
         if ds.table_info.get_partition_info().is_some() {
-            return Err(blocked("D09.12", "partition pruning (PartitionProcessor)"));
+            return Err(blocked("EXC.B", "static partition pruning mode (B1)"));
         }
     }
     for &child in node.children() {
