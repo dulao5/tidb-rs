@@ -1033,3 +1033,203 @@ pub static builtinUnHexSig: SigDesc = SigDesc {
     drivers: UNHEX_EVAL,
     args_fallback: crate::eval::ArgsFallback::None,
 };
+
+// ---------------------------------------------------------------------------
+// STR3a: LOWER / LCASE, UPPER / UCASE
+// ---------------------------------------------------------------------------
+
+/// `lowerFunctionClass`.
+#[derive(Debug)]
+pub struct LowerFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `lower`.
+pub static LOWER_CLASS: LowerFunctionClass = LowerFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Lower,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+/// The function class of `lcase`.
+pub static LCASE_CLASS: LowerFunctionClass = LowerFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Lcase,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for LowerFunctionClass {
+    // go: lowerFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let arg_tp = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_tp.get_flen());
+        set_bin_flag_or_bin_str(&arg_tp, tp);
+        if is_binary_str(&arg_tp) {
+            Ok(bf.with_sig(&builtinLowerSig))
+        } else {
+            Ok(bf.with_sig(&builtinLowerUTF8Sig))
+        }
+    }
+}
+
+/// `evalString` evaluates `LOWER(str)` for non-binary strings using `args[0]`'s charset encoding.
+// go: builtinLowerUTF8Sig.evalString L1
+// go: builtinLowerUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLowerUTF8Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinLowerUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn lower_utf8_eval(
+    _ctx: &dyn EvalContext,
+    f: &impl SigView,
+    val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let enc = tidb_parser::gocharset::encoding::find_encoding(f.arg_type(0).get_charset());
+    out.extend_from_slice(&enc.to_lower(val));
+    Ok(Some(()))
+}
+
+/// `builtinLowerUTF8Sig` (go-tipb `ScalarFuncSig_LowerUTF8` = 7066).
+pub static builtinLowerUTF8Sig: SigDesc = SigDesc {
+    name: "builtinLowerUTF8Sig",
+    pb_code: 7066,
+    vectorized: true,
+    drivers: LOWER_UTF8_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalString` evaluates `LOWER(str)` for binary strings (returns bytes unchanged).
+// go: builtinLowerSig.evalString L1
+// go: builtinLowerSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLowerSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinLowerSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn lower_bin_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    out.extend_from_slice(val);
+    Ok(Some(()))
+}
+
+/// `builtinLowerSig` (go-tipb `ScalarFuncSig_Lower` = 7034).
+pub static builtinLowerSig: SigDesc = SigDesc {
+    name: "builtinLowerSig",
+    pb_code: 7034,
+    vectorized: true,
+    drivers: LOWER_BIN_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `upperFunctionClass`.
+#[derive(Debug)]
+pub struct UpperFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `upper`.
+pub static UPPER_CLASS: UpperFunctionClass = UpperFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Upper,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+/// The function class of `ucase`.
+pub static UCASE_CLASS: UpperFunctionClass = UpperFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Ucase,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for UpperFunctionClass {
+    // go: upperFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let arg_tp = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_tp.get_flen());
+        set_bin_flag_or_bin_str(&arg_tp, tp);
+        if is_binary_str(&arg_tp) {
+            Ok(bf.with_sig(&builtinUpperSig))
+        } else {
+            Ok(bf.with_sig(&builtinUpperUTF8Sig))
+        }
+    }
+}
+
+/// `evalString` evaluates `UPPER(str)` for non-binary strings using `args[0]`'s charset encoding.
+// go: builtinUpperUTF8Sig.evalString L1
+// go: builtinUpperUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinUpperUTF8Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinUpperUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn upper_utf8_eval(
+    _ctx: &dyn EvalContext,
+    f: &impl SigView,
+    val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let enc = tidb_parser::gocharset::encoding::find_encoding(f.arg_type(0).get_charset());
+    out.extend_from_slice(&enc.to_upper(val));
+    Ok(Some(()))
+}
+
+/// `builtinUpperUTF8Sig` (go-tipb `ScalarFuncSig_UpperUTF8` = 7063).
+pub static builtinUpperUTF8Sig: SigDesc = SigDesc {
+    name: "builtinUpperUTF8Sig",
+    pb_code: 7063,
+    vectorized: true,
+    drivers: UPPER_UTF8_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalString` evaluates `UPPER(str)` for binary strings (returns bytes unchanged).
+// go: builtinUpperSig.evalString L1
+// go: builtinUpperSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinUpperSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinUpperSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn upper_bin_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    out.extend_from_slice(val);
+    Ok(Some(()))
+}
+
+/// `builtinUpperSig` (go-tipb `ScalarFuncSig_Upper` = 7064).
+pub static builtinUpperSig: SigDesc = SigDesc {
+    name: "builtinUpperSig",
+    pb_code: 7064,
+    vectorized: true,
+    drivers: UPPER_BIN_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
