@@ -32,6 +32,7 @@ use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::PhysicalPlan;
+use tidb_planner::core::physical_plans::PhysicalTableDual;
 use tidb_planner::core::point_get_plan::{
     BatchPointGetPlan, PointGetPlan, get_single_table_name_and_alias, try_fast_plan,
 };
@@ -49,14 +50,13 @@ use tidb_types::field_name::NameSlice;
 /// The records answered by each boundary stub, and Go's outcome for them.
 ///
 /// - D09.12: global unique index on a partitioned table (guarded pre-`open()`);
-/// - D10.1: `PhysicalTableDual`;
 /// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
-///   get and for a batch point get.
+///   get, a batch point get, or a `TableDual`.
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
     ("D09.12", "Point_Get", 5),
-    ("D10.1", "TableDual", 62),
     ("D10.9", "Batch_Point_Get", 23),
     ("D10.9", "Point_Get", 39),
+    ("D10.9", "TableDual", 2),
 ];
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
@@ -618,6 +618,8 @@ fn run(rec: &Value) -> Outcome {
         Ok(Ok(Some(p))) => {
             if let Some(bp) = p.as_any().downcast_ref::<BatchPointGetPlan>() {
                 batch_out(bp, &ctx)
+            } else if p.as_any().downcast_ref::<PhysicalTableDual>().is_some() {
+                json!({"tp": "TableDual"})
             } else {
                 let pg = p
                     .as_any()

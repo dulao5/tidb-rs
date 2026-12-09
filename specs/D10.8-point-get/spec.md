@@ -52,7 +52,7 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 | WHERE 不是 `AND` 连接的 `列 = 常量`；常量为 NULL（`a = NULL` 不是点查）；视图；列名限定不符 | `getNameValuePairs` | nil |
 | 字符串列配数值常量、BIT 列配字符串常量 | `checkCanConvertInPointGet` | nil |
 | 常量转成列类型时出错（截断除外）或转换前后不等（按列的 collation 比较） | `getNameValuePairs` | nil |
-| 转换溢出 | `getNameValuePairs` | TableDual（Rust：`blocked-by:D10.1`） |
+| 转换溢出 | `getNameValuePairs` | `PhysicalTableDual`（已接通，`rows:0`） |
 | 分区表上的 `_tidb_rowid` | `getNameValuePairs` | nil |
 | 条件里有 handle 列但条件不止一个，或 handle 被 hint 排除 | `tryPointGetPlan` | nil |
 | 索引非唯一、非 public、不可见（且未开 `tidb_optimizer_use_invisible_indexes`）、MV 索引、带条件的部分索引、被 hint 排除 | `checkTblIndexForPointPlan` | 跳过该索引 |
@@ -73,7 +73,6 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 
 | 位置 | 情况 | 处理 |
 |---|---|---|
-| `TryFastPlan` | 条件不可能成立时的 `PhysicalTableDual` | `blocked-by:D10.1`（物理算子，VS1-27）；`sql_select_limit` 已设置时与 Go 一样不出计划 |
 | `TryFastPlan` | `tidb_enable_optimize_trace`：`SetFastPlan(p.BuildPlanTrace())` 要 `ExplainInfo` | `blocked-by:D10.9` |
 | `TryFastPlan` | UPDATE / DELETE（`tryUpdatePointPlan` / `tryDeletePointPlan`） | `blocked-by:X`（写路径，永久） |
 | `newBatchPointGetPlan` | 分区表的分区表达式（`PartitionExpr`） | `blocked-by:D06.4`（§9.4） |

@@ -22,8 +22,8 @@
 //!   plan is shared here, so the pruned values are returned to the executor. Its explain
 //!   text (`ExplainInfo`, `OperatorInfo`; `AccessObject` in `access_object.rs`) is ported
 //!   with the join EXPLAIN (VSJ-07).
-//! - **Not ported here (stubs):** point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual`
-//!   for an impossible condition (`blocked-by:D10.1`); the optimizer trace of the fast plan (`blocked-by:D10.9`).
+//! - **Not ported here (stubs):** point UPDATE / DELETE (`blocked-by:X`); the optimizer trace of
+//!   the fast plan (`blocked-by:D10.9`).
 //!   (The latest-schema index check of `FOR UPDATE` / read-committed sessions goes through the
 //!   domain accessor, `domainmisc::get_latest_index_info`.)
 
@@ -78,6 +78,7 @@ use crate::base::PhysicalPlan;
 use crate::baseimpl::new_base_plan;
 use crate::core::logical_plan_builder::extract_limit_count_offset;
 use crate::core::optimizer::{check_stable_result_mode, check_table_lock};
+use crate::core::physical_plans::PhysicalTableDual;
 use crate::core::plan::{
     get_actual_probe_cnt_from_probe_parents, get_estimated_probe_cnt_from_probe_parents,
 };
@@ -1289,10 +1290,10 @@ fn check_partitioned_fast_plan(
 /// TryFastPlan tries to use the PointGetPlan for the query.
 ///
 /// Go returns a `base.Plan` (nil: no fast plan); here `Ok(None)` is nil and `Ok(Some(p))` the
-/// point get or the batch point get. The other results of Go are boundary stubs
-/// (`Err(blocked)`): the table dual of an impossible condition, the point UPDATE / DELETE
-/// plans and the optimizer trace (see the module doc).
-// go: TryFastPlan L2 (TableDual, point UPDATE / DELETE and the optimizer trace are stubs)
+/// point get, batch point get, or `PhysicalTableDual` for an impossible point-get condition. The
+/// other results of Go are boundary stubs (`Err(blocked)`): the point UPDATE / DELETE plans and
+/// the optimizer trace (see the module doc).
+// go: TryFastPlan L2 (point UPDATE / DELETE and the optimizer trace are stubs)
 pub fn try_fast_plan(
     ctx: &mut PlanCtx<'_>,
     node: &NodeW<'_>,
@@ -1322,8 +1323,6 @@ pub fn try_fast_plan(
                 return Ok(None);
             }
             let mut p: Option<PhysicalPlanRef> = None;
-            // `p` is a PhysicalTableDual (not ported: D10.1).
-            let mut table_dual = false;
             // Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
             // `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
             if let Some(mut fp) =
@@ -1373,10 +1372,17 @@ pub fn try_fast_plan(
                     return Ok(None);
                 }
                 if fp.is_table_dual {
-                    // tableDual := PhysicalTableDual{names: fp.outputNames}, schema fp.Schema(),
-                    // Init(ctx, &property.StatsInfo{}, 0): stopped below, after the deferred
-                    // checks that would drop it.
-                    table_dual = true;
+                    let schema = fp.schema().clone();
+                    let mut table_dual = PhysicalTableDual {
+                        names: fp.output_names,
+                        ..PhysicalTableDual::default()
+                    };
+                    table_dual.sp.set_schema(Some(schema));
+                    p = Some(Arc::new(table_dual.init(
+                        ctx,
+                        Some(Arc::new(StatsInfo::default())),
+                        0,
+                    )));
                 } else {
                     (fp.lock, fp.lock_wait_time) =
                         get_lock_wait_time(ctx.vars, x.lock_info.as_deref())?;
@@ -1384,19 +1390,11 @@ pub fn try_fast_plan(
                 }
             }
             // The deferred function of Go.
-            if ctx.vars.select_limit != u64::MAX && (p.is_some() || table_dual) {
+            if ctx.vars.select_limit != u64::MAX && p.is_some() {
                 ctx.vars.stmt_ctx().append_warning(Error::plain(
                     "sql_select_limit is set, so point get plan is not activated".to_owned(),
                 ));
                 p = None;
-                table_dual = false;
-            }
-            if table_dual {
-                // glue: blocked-by:D10.1 (PhysicalTableDual)
-                return Err(blocked(
-                    "D10.1",
-                    "PhysicalTableDual (a point get condition that matches no row)",
-                ));
             }
             if ctx.vars.stmt_ctx().enable_optimize_trace && p.is_some() {
                 // vars.StmtCtx.OptimizeTracer.SetFastPlan(p.BuildPlanTrace()): the trace
