@@ -203,13 +203,10 @@ pub fn classify(sql: &str, prepared_read: impl Fn(&str) -> Option<bool>) -> Clas
         "PREPARE" => Class::Session,
         "DEALLOCATE" => Class::Session,
         "DROP" if second == "PREPARE" => Class::Session,
-        "EXECUTE" => {
-            let name = sql.split_whitespace().nth(1).unwrap_or("");
-            match prepared_read(&name.to_ascii_lowercase()) {
-                Some(true) => Class::Read("select"),
-                _ => Class::Write,
-            }
-        }
+        "EXECUTE" => match execute_name(sql).and_then(|n| prepared_read(&n)) {
+            Some(true) => Class::Read("select"),
+            _ => Class::Write,
+        },
         "SET" => {
             if matches!(
                 second,
@@ -271,17 +268,30 @@ fn select_class(w: &[Word]) -> Class {
 
 /// For `PREPARE name FROM 'sql'`: the name (lower-cased) and the statement text, if literal.
 pub fn prepare_parts(sql: &str) -> Option<(String, Option<String>)> {
-    let mut it = sql.split_whitespace();
-    if !it.next()?.eq_ignore_ascii_case("prepare") {
+    let toks = sql::tokens(sql);
+    let mut it = toks
+        .iter()
+        .filter(|t| t.kind != TokenKind::Punct || t.text(sql) != ";");
+    let first = it.next()?;
+    if first.kind != TokenKind::Word || !first.text(sql).eq_ignore_ascii_case("prepare") {
         return None;
     }
-    let name = it.next()?.trim_matches('`').to_ascii_lowercase();
-    let from = sql.to_ascii_lowercase().find(" from")? + 5;
-    let rest = sql[from..].trim();
-    let q = rest.chars().next()?;
-    if q != '\'' && q != '"' {
+    let name_tok = it.next()?;
+    let name = match name_tok.kind {
+        TokenKind::Word => name_tok.text(sql).to_ascii_lowercase(),
+        TokenKind::Quoted => unquote(name_tok.text(sql)).to_ascii_lowercase(),
+        _ => return None,
+    };
+    let from = it.next()?;
+    if from.kind != TokenKind::Word || !from.text(sql).eq_ignore_ascii_case("from") {
+        return None;
+    }
+    let body_tok = it.next()?;
+    if body_tok.kind != TokenKind::Str {
         return Some((name, None));
     }
+    let rest = body_tok.text(sql);
+    let q = rest.chars().next()?;
     let body = &rest[1..];
     let mut text = String::new();
     let mut chars = body.chars().peekable();
@@ -302,6 +312,50 @@ pub fn prepare_parts(sql: &str) -> Option<(String, Option<String>)> {
         }
     }
     Some((name, None))
+}
+
+/// For `EXECUTE name [USING ...]`: the prepared statement name (lower-cased, unquoted).
+pub fn execute_name(sql: &str) -> Option<String> {
+    let toks = sql::tokens(sql);
+    let mut it = toks
+        .iter()
+        .filter(|t| t.kind != TokenKind::Punct || t.text(sql) != ";");
+    let first = it.next()?;
+    if first.kind != TokenKind::Word || !first.text(sql).eq_ignore_ascii_case("execute") {
+        return None;
+    }
+    let name_tok = it.next()?;
+    match name_tok.kind {
+        TokenKind::Word => Some(name_tok.text(sql).to_ascii_lowercase()),
+        TokenKind::Quoted => Some(unquote(name_tok.text(sql)).to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// For `DEALLOCATE PREPARE name` / `DROP PREPARE name`: the prepared statement name (lower-cased,
+/// unquoted).
+pub fn deallocate_name(sql: &str) -> Option<String> {
+    let toks = sql::tokens(sql);
+    let mut it = toks
+        .iter()
+        .filter(|t| t.kind != TokenKind::Punct || t.text(sql) != ";");
+    let first = it.next()?;
+    if first.kind != TokenKind::Word
+        || !(first.text(sql).eq_ignore_ascii_case("deallocate")
+            || first.text(sql).eq_ignore_ascii_case("drop"))
+    {
+        return None;
+    }
+    let second = it.next()?;
+    if second.kind != TokenKind::Word || !second.text(sql).eq_ignore_ascii_case("prepare") {
+        return None;
+    }
+    let name_tok = it.next()?;
+    match name_tok.kind {
+        TokenKind::Word => Some(name_tok.text(sql).to_ascii_lowercase()),
+        TokenKind::Quoted => Some(unquote(name_tok.text(sql)).to_ascii_lowercase()),
+        _ => None,
+    }
 }
 
 /// The session variables a session statement assigns, lower-cased without `@@session.` /
@@ -2377,6 +2431,22 @@ mod tests {
             Some(("stmt".into(), Some("select ? from t where a='x'".into())))
         );
         assert_eq!(prepare_parts("PREPARE s FROM @q"), Some(("s".into(), None)));
+        assert_eq!(
+            prepare_parts("/* c */ PREPARE `S1` FROM 'select 1'"),
+            Some(("s1".into(), Some("select 1".into())))
+        );
+        assert_eq!(execute_name("EXECUTE s1 USING @a"), Some("s1".into()));
+        assert_eq!(
+            execute_name("/* c */ execute `MyStmt`;"),
+            Some("mystmt".into())
+        );
+        assert_eq!(execute_name("SELECT 1"), None);
+        assert_eq!(deallocate_name("DEALLOCATE PREPARE s1"), Some("s1".into()));
+        assert_eq!(
+            deallocate_name("/* c */ DROP PREPARE `S1`;"),
+            Some("s1".into())
+        );
+        assert_eq!(deallocate_name("DROP TABLE s1"), None);
         assert_eq!(txn_effect("begin"), TxnEffect::Begin);
         assert_eq!(txn_effect("start transaction read only"), TxnEffect::Begin);
         assert_eq!(txn_effect("commit"), TxnEffect::End);
