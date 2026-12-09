@@ -53,7 +53,6 @@ use tidb_types::field_name::NameSlice;
 /// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
 ///   get and for a batch point get.
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
-    ("D06.4", "nil", 10),
     ("D09.12", "Point_Get", 22),
     ("D10.1", "TableDual", 62),
     ("D10.9", "Batch_Point_Get", 23),

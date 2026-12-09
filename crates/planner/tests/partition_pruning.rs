@@ -18,6 +18,9 @@ use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::common_plans::Explain;
 use tidb_planner::core::encode::normalize_plan;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
+use tidb_planner::core::preprocess::{
+    InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
+};
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
 use tidb_planner::planctx::PlanCtx;
@@ -96,6 +99,12 @@ impl InfoSchemaLookup for TestIS {
     }
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
         Ok(self.by_id.get(&id).cloned())
+    }
+    fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        let Some(t) = self.by_id.get(&id) else {
+            return Ok(None);
+        };
+        tidb_infoschema::tables::table_from_meta(Default::default(), Arc::clone(t)).map(Some)
     }
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
         (id == 1).then(|| self.db.name.clone())
@@ -344,6 +353,28 @@ fn build_fixture_is() -> Arc<TestIS> {
             ..Default::default()
         }),
     );
+    let t_hash_pk = part_tbl(
+        22,
+        "t_hash_pk",
+        vec![
+            col(1, "id", 0, TypeLong, true),
+            col(2, "v", 1, TypeLong, false),
+        ],
+        true,
+        Some(PartitionInfo {
+            type_: PartitionTypeHash,
+            expr: "`id`".to_owned(),
+            enable: true,
+            num: 4,
+            definitions: Some(vec![
+                def_plain(221, "p0"),
+                def_plain(222, "p1"),
+                def_plain(223, "p2"),
+                def_plain(224, "p3"),
+            ]),
+            ..Default::default()
+        }),
+    );
     let t_plain = part_tbl(
         40,
         "t_plain",
@@ -358,6 +389,7 @@ fn build_fixture_is() -> Arc<TestIS> {
         t_range_year,
         t_rc,
         t_hash,
+        t_hash_pk,
         t_key,
         t_list,
         t_lc,
@@ -374,9 +406,28 @@ fn plan_and_explain(
     tidb_planner::register_expression_hooks();
     let mut vars = SessionVars::new(Box::new(NoopGlobal));
     vars.current_db = "test".to_owned();
+    vars.state
+        .isolation_read_engines
+        .insert(tidb_base::kv::TiKV);
+    vars.state
+        .isolation_read_engines
+        .insert(tidb_base::kv::TiDB);
     vars.state.partition_prune_mode = prune_mode.to_owned();
     vars.skip_missing_partition_stats = skip_missing_stats;
     vars.stmt_ctx_mut().use_dynamic_prune_mode = prune_mode == "dynamic";
+
+    let mut stmts = parse(sql, &ParseOptions::default()).unwrap().stmts;
+    let mut node = new_node_w(&mut stmts[0]);
+    node.set_text(sql);
+    let (_, pre_res) = preprocess(
+        &mut vars,
+        &mut node,
+        vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(InfoSchemaHandle(Arc::clone(is) as Arc<dyn InfoSchemaLookup>)),
+            ..Default::default()
+        })],
+    );
+    pre_res?;
 
     let ev = es::new_eval_context(vec![]);
     let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
@@ -385,8 +436,6 @@ fn plan_and_explain(
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
 
-    let mut stmts = parse(sql, &ParseOptions::default()).unwrap().stmts;
-    let mut node = new_node_w(&mut stmts[0]);
     let (opt_plan, _) = optimize_stmt(&mut ctx, &mut node, is.as_ref(), Some(is.as_ref()))?;
     let OptimizedPlan::Physical(plan) = opt_plan else {
         panic!("expected Physical plan for {sql}");
@@ -634,4 +683,89 @@ fn range_columns_ci_collation_and_deferred_blocked_explain() {
     let err =
         plan_and_explain(&is, "SELECT * FROM t_ts WHERE ts = 50", "dynamic", true).unwrap_err();
     assert_eq!(blocked_by(&err), Some("D08.7"), "got: {err}");
+    // Also propagates out of new_batch_point_get_plan when WHERE ... IN (...) hits try_fast_plan.
+    let err = plan_and_explain(
+        &is,
+        "SELECT * FROM t_ts WHERE ts IN (50, 150)",
+        "dynamic",
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D08.7"), "got: {err}");
+}
+
+#[test]
+fn in_list_and_cbo_point_get_guards_match_go() {
+    let is = build_fixture_is();
+
+    // Non-PK WHERE col IN (...) enters try_fast_plan -> new_batch_point_get_plan, returns Ok(None),
+    // and plans cleanly via PlanBuilder as TableReader with dynamic pruning.
+    let (ex_range_in, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range WHERE a IN (5, 25)",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_range_in.contains("TableReader"), "got:\n{ex_range_in}");
+    assert!(
+        ex_range_in.contains("partition:p0,p2"),
+        "got:\n{ex_range_in}"
+    );
+
+    let (ex_list_in, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_list WHERE a IN (1, 10)",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_list_in.contains("TableReader"), "got:\n{ex_list_in}");
+    assert!(ex_list_in.contains("partition:p0,p1"), "got:\n{ex_list_in}");
+
+    // RANGE PK (`PARTITION BY RANGE (id)`) and HASH PK (`PARTITION BY HASH (id)`) both have
+    // `part_expr.expr == Some(Column(id))`, so `new_batch_point_get_plan` builds a
+    // `BatchPointGetPlan` in `try_fast_plan` and stops at PART2's `check_partitioned_fast_plan`
+    // `D09.12` guard.
+    for sql in [
+        "SELECT * FROM t_range_pk WHERE id IN (1, 5)",
+        "SELECT * FROM t_hash_pk WHERE id IN (1, 2)",
+    ] {
+        let err = plan_and_explain(&is, sql, "dynamic", true).unwrap_err();
+        assert_eq!(blocked_by(&err), Some("D09.12"), "{sql}: {err}");
+    }
+
+    // CBO multi-point queries on partitioned PK under dynamic pruning (PARTITION (...) or ORDER BY)
+    // must set can_convert_point_get = false (Go find_best_task.go:1946-1948) and plan TableReader.
+    let (ex_part_in, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_hash_pk PARTITION (p0, p1) WHERE id IN (1, 2)",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_part_in.contains("TableReader"), "got:\n{ex_part_in}");
+    assert!(ex_part_in.contains("partition:p1"), "got:\n{ex_part_in}");
+
+    let (ex_ord_in, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_hash_pk WHERE id IN (1, 2) ORDER BY v",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_ord_in.contains("TableReader"), "got:\n{ex_ord_in}");
+    assert!(ex_ord_in.contains("partition:p1,p2"), "got:\n{ex_ord_in}");
+
+    // Non-PK _tidb_rowid = 1 without a single explicit PARTITION (...) must set
+    // can_convert_point_get = false (Go find_best_task.go:1969-1971) and plan TableReader.
+    let (ex_rowid, _) = plan_and_explain(
+        &is,
+        "SELECT * FROM t_range WHERE _tidb_rowid = 1",
+        "dynamic",
+        true,
+    )
+    .unwrap();
+    assert!(ex_rowid.contains("TableReader"), "got:\n{ex_rowid}");
+    assert!(ex_rowid.contains("partition:all"), "got:\n{ex_rowid}");
 }

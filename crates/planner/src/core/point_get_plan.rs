@@ -1402,10 +1402,7 @@ fn batch_point_get_operand(ctx: &PlanCtx<'_>, e: &Expr) -> Result<Option<BatchOp
 }
 
 /// `newBatchPointGetPlan` (Go's nil is `Ok(None)`).
-///
-/// A partitioned table needs its partition expression (`partitionTable.PartitionExpr`, D06.4
-/// part 2): that branch is a boundary stub.
-// go: newBatchPointGetPlan L2 (the partition expression check of a partitioned table is blocked-by:D06.4)
+// go: newBatchPointGetPlan L1
 #[allow(clippy::too_many_arguments)]
 fn new_batch_point_get_plan(
     ctx: &PlanCtx<'_>,
@@ -1428,12 +1425,25 @@ fn new_batch_point_get_plan(
         // TODO: remove this limitation
         // Only keeping it for now to limit impact of
         // enable plan cache for partitioned tables PR.
-        // (is.TableByID(tbl.ID).(partitionTable).PartitionExpr(): a column, or no plan.)
-        // glue: blocked-by:D06.4 (partitionTable.PartitionExpr of the partitioned table)
-        return Err(blocked(
-            "D06.4",
-            "the partition expression of a batch point get (PartitionExpr)",
-        ));
+        let Some(is) = ctx.domain_info_schema.as_deref() else {
+            return Ok(None);
+        };
+        let Some(full_tbl) = is.full_table_by_id(tbl.id)? else {
+            return Ok(None);
+        };
+        let Some(pt) = full_tbl.get_partitioned_table() else {
+            return Ok(None);
+        };
+        // PartitionExpr don't need columns and names for hash partition.
+        let Some(part_expr) = pt.partition_expr()? else {
+            return Ok(None);
+        };
+        let Some(expr) = &part_expr.expr else {
+            return Ok(None);
+        };
+        if !matches!(expr.as_ref(), tidb_expression::Expr::Column(_)) {
+            return Ok(None);
+        }
     }
 
     if let Some(handle_col) = handle_col {

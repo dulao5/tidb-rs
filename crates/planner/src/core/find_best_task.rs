@@ -1955,6 +1955,34 @@ fn convert_candidates(
                 }
             }
         }
+        if can_convert_point_get && ds.table_info.get_partition_info().is_some() {
+            // partition table with dynamic prune not support batchPointGet
+            // Due to sorting?
+            // Please make sure handle `where _tidb_rowid in (xx, xx)` correctly when delete this if statements.
+            if can_convert_point_get
+                && path.ranges.len() > 1
+                && ctx.vars.stmt_ctx().use_dynamic_partition_prune()
+            {
+                can_convert_point_get = false;
+            }
+            if can_convert_point_get && path.ranges.len() > 1 {
+                let hash_part_col_name =
+                    crate::core::point_get_plan::get_hash_or_key_partition_column_name(
+                        &ds.table_info,
+                    )?;
+                if hash_part_col_name.is_none() {
+                    can_convert_point_get = false;
+                }
+            }
+            // Partition table can't use `_tidb_rowid` to generate PointGet Plan unless one partition is explicitly specified.
+            if can_convert_point_get
+                && path.is_int_handle_path
+                && !ds.table_info.pk_is_handle
+                && ds.partition_names.len() != 1
+            {
+                can_convert_point_get = false;
+            }
+        }
         if can_convert_point_get {
             let mut all_range_is_point = true;
             let tc = ctx.vars.stmt_ctx().type_ctx();
