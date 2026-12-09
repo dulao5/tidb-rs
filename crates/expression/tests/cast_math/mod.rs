@@ -53,6 +53,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zcasefold.go`: batch 1's "arbuild" under its own op name;
         // their clones are "mathclone" records.
         "casefoldbuild" => super::cast_arith::exec("arbuild", p),
+        // LOCATE / POSITION / INSTR (the string functions, D08.6 STR3b),
+        // `govec/domains/cast_zlocate.go`: batch 1's "arbuild" under its own op name;
+        // their clones are "mathclone" records.
+        "locatebuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),

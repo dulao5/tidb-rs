@@ -2595,3 +2595,44 @@ mod substitute_cor_col_tests {
         assert!(matches!(&*alone, Expr::Constant(c) if c.value.get_int64() == 5));
     }
 }
+
+/// `locateStringWithCollation` searches for `substr` in `str` under collation `coll` and returns
+/// the 1-based rune index of the first match, or `0` if not found (`pkg/expression/util.go:711-732`).
+// go: locateStringWithCollation L1
+pub fn locate_string_with_collation(s: &[u8], substr: &[u8], coll: &str) -> i64 {
+    let collator = tidb_types::collate::get_collator(coll);
+    let str_key = collator.key_without_trim_right_space(s);
+    let sub_key = collator.key_without_trim_right_space(substr);
+
+    let Some(idx) = find_bytes(&str_key, &sub_key) else {
+        return 0;
+    };
+    if idx == 0 {
+        return 1;
+    }
+
+    let mut index = idx as isize;
+    let mut count: i64 = 0;
+    let mut rest = s;
+    loop {
+        let (r, size) = tidb_base::gostd::decode_rune(rest);
+        count += 1;
+        let mut buf = [0u8; 4];
+        let rs = r.encode_utf8(&mut buf);
+        index -= collator.key_without_trim_right_space(rs.as_bytes()).len() as isize;
+        if index <= 0 {
+            return count + 1;
+        }
+        rest = &rest[size..];
+    }
+}
+
+/// Byte-slice substring search matching Go's `bytes.Index` / `strings.Index`.
+// glue: substring byte search for locateStringWithCollation and LOCATE/INSTR
+#[inline]
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}

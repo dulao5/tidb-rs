@@ -2176,3 +2176,222 @@ fn str3a_upper_lower_utf8_gbk_binary() {
     assert_eq!(r[0].as_deref(), Some(b"abc".as_slice()));
     assert_eq!(r[1].as_deref(), Some(b"hello world".as_slice()));
 }
+
+#[test]
+fn str3b_locate_and_instr_collation_and_vec_parity() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarchar};
+    use tidb_chunk::Chunk;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::eval_expr;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, EvalState, Expr, ExprRef};
+    use tidb_parser::types::ETInt;
+    use tidb_types::datum::{new_bytes_datum, new_int_datum, new_string_datum};
+    use tidb_types::field_type::{new_field_type, set_bin_chs_cln_flag};
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    let mut uni_ft = new_field_type(TypeVarchar);
+    uni_ft.set_charset("utf8mb4");
+    uni_ft.set_collate("utf8mb4_unicode_ci");
+    uni_ft.set_flen(32);
+
+    let mut gen_ft = new_field_type(TypeVarchar);
+    gen_ft.set_charset("utf8mb4");
+    gen_ft.set_collate("utf8mb4_general_ci");
+    gen_ft.set_flen(32);
+
+    let mut bin_ft = new_field_type(TypeVarchar);
+    set_bin_chs_cln_flag(&mut bin_ft);
+    bin_ft.set_flen(32);
+
+    let int_ft = new_field_type(TypeLonglong);
+
+    let col = |id: i64, idx: isize, ft: tidb_types::etc::FieldType| -> ExprRef {
+        Expr::Column(Column {
+            unique_id: id,
+            index: idx,
+            ret_type: Arc::new(ft),
+            orig_name: format!("c{id}"),
+            ..Column::default()
+        })
+        .into_ref()
+    };
+
+    let eval_i64 = |e: &ExprRef, chk: &Chunk| -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let mut res = Vec::new();
+        for vec_on in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_on, e, ETInt, chk, &mut out).unwrap();
+            let mut vals = Vec::with_capacity(chk.num_rows());
+            for i in 0..chk.num_rows() {
+                if out.is_null(i) {
+                    vals.push(None);
+                } else {
+                    vals.push(Some(out.get_int64(i)));
+                }
+            }
+            res.push(vals);
+        }
+        (res.remove(0), res.remove(0))
+    };
+
+    // 1. R67 / #970 regression: LOCATE 2-arg and 3-arg under utf8mb4_unicode_ci must be
+    //    collation-aware in BOTH row and vectorized modes (Go vec mode wrongly returns 0).
+    let mut chk = new_chunk_with_capacity(&[uni_ft.clone(), uni_ft.clone(), int_ft.clone()], 5);
+    for (sub, s, pos) in [
+        (Some("e"), Some("café"), Some(1)),
+        (Some("ss"), Some("aßb"), Some(1)),
+        (Some("E"), Some("café"), Some(3)),
+        (Some(""), Some("abc"), Some(4)),
+        (Some("e"), None, Some(1)),
+    ] {
+        match sub {
+            Some(v) => chk.append_datum(0, &new_string_datum(v.as_bytes().to_vec())),
+            None => chk.append_null(0),
+        }
+        match s {
+            Some(v) => chk.append_datum(1, &new_string_datum(v.as_bytes().to_vec())),
+            None => chk.append_null(1),
+        }
+        match pos {
+            Some(v) => chk.append_datum(2, &new_int_datum(v)),
+            None => chk.append_null(2),
+        }
+    }
+
+    let loc2 = new_function_base(
+        &*ctx,
+        "locate",
+        new_field_type(TypeUnspecified),
+        vec![col(1, 0, uni_ft.clone()), col(2, 1, uni_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(
+        loc2.as_scalar_function().unwrap().function.sig.name,
+        "builtinLocate2ArgsUTF8Sig"
+    );
+    let (r, v) = eval_i64(&loc2, &chk);
+    assert_eq!(r, vec![Some(4), Some(2), Some(4), Some(1), None]);
+    assert_eq!(r, v);
+
+    let loc3 = new_function_base(
+        &*ctx,
+        "locate",
+        new_field_type(TypeUnspecified),
+        vec![
+            col(1, 0, uni_ft.clone()),
+            col(2, 1, uni_ft),
+            col(3, 2, int_ft.clone()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        loc3.as_scalar_function().unwrap().function.sig.name,
+        "builtinLocate3ArgsUTF8Sig"
+    );
+    let (r, v) = eval_i64(&loc3, &chk);
+    assert_eq!(r, vec![Some(4), Some(2), Some(4), Some(4), None]);
+    assert_eq!(r, v);
+
+    // 2. Lucky spec note: locate('i', 'İxi', 2) = 3 (ToLower before 3-arg rune slice).
+    let mut chk_dot = new_chunk_with_capacity(&[gen_ft.clone(), gen_ft.clone(), int_ft.clone()], 1);
+    chk_dot.append_datum(0, &new_string_datum(b"i".to_vec()));
+    chk_dot.append_datum(1, &new_string_datum("İxi".as_bytes().to_vec()));
+    chk_dot.append_datum(2, &new_int_datum(2));
+    let loc3_gen = new_function_base(
+        &*ctx,
+        "locate",
+        new_field_type(TypeUnspecified),
+        vec![
+            col(1, 0, gen_ft.clone()),
+            col(2, 1, gen_ft.clone()),
+            col(3, 2, int_ft.clone()),
+        ],
+    )
+    .unwrap();
+    let (r, v) = eval_i64(&loc3_gen, &chk_dot);
+    assert_eq!(r, vec![Some(3)]);
+    assert_eq!(r, v);
+
+    // 3. POSITION (2-arg alias) and INSTR (flen=11, ToLower+find on CI, byte-indexed on binary).
+    let pos_fn = new_function_base(
+        &*ctx,
+        "position",
+        new_field_type(TypeUnspecified),
+        vec![col(1, 0, gen_ft.clone()), col(2, 1, gen_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(
+        pos_fn.as_scalar_function().unwrap().function.sig.name,
+        "builtinLocate2ArgsUTF8Sig"
+    );
+    assert!(
+        new_function_base(
+            &*ctx,
+            "position",
+            new_field_type(TypeUnspecified),
+            vec![
+                col(1, 0, gen_ft.clone()),
+                col(2, 1, gen_ft.clone()),
+                col(3, 2, int_ft),
+            ],
+        )
+        .is_err()
+    );
+
+    let instr_utf8 = new_function_base(
+        &*ctx,
+        "instr",
+        new_field_type(TypeUnspecified),
+        vec![col(2, 1, gen_ft.clone()), col(1, 0, gen_ft)],
+    )
+    .unwrap();
+    assert_eq!(instr_utf8.get_type(&*ev).get_flen(), 11);
+    let (r, v) = eval_i64(&instr_utf8, &chk_dot);
+    assert_eq!(r, vec![Some(1)]);
+    assert_eq!(r, v);
+
+    // Binary collation LOCATE & INSTR (byte-indexed)
+    let mut chk_bin = new_chunk_with_capacity(&[bin_ft.clone(), bin_ft.clone()], 2);
+    chk_bin.append_datum(0, &new_bytes_datum("文".as_bytes().to_vec()));
+    chk_bin.append_datum(1, &new_bytes_datum("中文".as_bytes().to_vec()));
+    chk_bin.append_datum(0, &new_bytes_datum(b"B".to_vec()));
+    chk_bin.append_datum(1, &new_bytes_datum(b"abc".to_vec()));
+
+    let loc_bin = new_function_base(
+        &*ctx,
+        "locate",
+        new_field_type(TypeUnspecified),
+        vec![col(1, 0, bin_ft.clone()), col(2, 1, bin_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(
+        loc_bin.as_scalar_function().unwrap().function.sig.name,
+        "builtinLocate2ArgsSig"
+    );
+    let (r, v) = eval_i64(&loc_bin, &chk_bin);
+    // "中" is 3 UTF-8 bytes so "文" starts at byte index 4 (1-based); binary is case-sensitive
+    assert_eq!(r, vec![Some(4), Some(0)]);
+    assert_eq!(r, v);
+
+    let instr_bin = new_function_base(
+        &*ctx,
+        "instr",
+        new_field_type(TypeUnspecified),
+        vec![col(2, 1, bin_ft.clone()), col(1, 0, bin_ft)],
+    )
+    .unwrap();
+    assert_eq!(
+        instr_bin.as_scalar_function().unwrap().function.sig.name,
+        "builtinInstrSig"
+    );
+    let (r, v) = eval_i64(&instr_bin, &chk_bin);
+    assert_eq!(r, vec![Some(4), Some(0)]);
+    assert_eq!(r, v);
+}

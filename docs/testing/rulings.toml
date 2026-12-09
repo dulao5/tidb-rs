@@ -989,3 +989,18 @@ rationale = "Unblocks benchmarks and client drivers (such as tiup bench tpcc --w
 approver = "zhigang-du"
 approved = "2026-12-09"
 reopen = "DML execution and its PREPARE-time table/column/privilege checks are ported to tidb-rs."
+
+# ---- LOCATE vectorized path ignores collation-aware search (D08.6 STR3b, #970) ----
+
+[[ruling]]
+id = "R67"
+name = "locate-utf8-vec-collation-aware"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::str3b_locate_and_instr_collation_and_vec_parity"
+source = "#970 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.4; Constitution Art. 9.3 (Maya confirmed 2026-12-09)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinLocate2ArgsUTF8Sig.evalInt and builtinLocate3ArgsUTF8Sig.evalInt (pkg/expression/builtin_string.go:1507,1590) call locateStringWithCollation, whereas their vectorized counterparts builtinLocate2ArgsUTF8Sig.vecEvalInt and builtinLocate3ArgsUTF8Sig.vecEvalInt (pkg/expression/builtin_string_vec.go:2259-2266,452-459) use strings.ToLower + strings.Index and completely ignore the collator. Live repro on v8.5.8 (--store=unistore, utf8mb4_unicode_ci): LOCATE('ss', 'aßb') and LOCATE('e', 'café') return 2 and 4 with tidb_enable_vectorized_expression=0 (matching MySQL and TiKV) but return 0 and 0 with tidb_enable_vectorized_expression=1. tidb-rs runs the unified collation-aware locate_string_with_collation body in both row and vectorized modes, matching Go's row path, TiKV, and MySQL."
+rationale = "Reproducible silent wrong-result bug in Go v8.5.8 vectorized evaluation where Go's own row path, TiKV, and MySQL all return the correct collation-aware match index (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes builtinLocate{2,3}ArgsUTF8Sig.vecEvalInt to use locateStringWithCollation and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
