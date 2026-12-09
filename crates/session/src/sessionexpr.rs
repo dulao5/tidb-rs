@@ -61,9 +61,11 @@ use tidb_sessionctx::expropt::{
     SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
-use tidb_sessionctx::stmtctx::{StaleTSOSource, StmtWarnSink};
+use tidb_sessionctx::stmtctx::{
+    StaleTSOSource, StmtCache, StmtCacheKey, StmtCacheValue, StmtWarnSink,
+};
 use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
-use tidb_sessionctx::variable::names::Timestamp;
+use tidb_sessionctx::variable::names::{TiDBCurrentTS, Timestamp};
 use tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::tidb_defs::{DefTimestamp, DefaultWeekFormat};
@@ -117,6 +119,8 @@ pub struct SessionView {
     warn_sink: Arc<StmtWarnSink>,
     plan_cache_tracker: Arc<PlanCacheTracker>,
     stale_tso: StaleTSOSource,
+    stmt_cache: Arc<std::sync::Mutex<StmtCache>>,
+    tidb_current_ts: u64,
 
     // The cells shared with the session variables.
     user_vars: Arc<UserVars>,
@@ -171,6 +175,8 @@ impl SessionView {
             warn_sink: sc.warn_appender(),
             plan_cache_tracker: Arc::clone(&sc.plan_cache_tracker),
             stale_tso: sc.stale_tso_source(),
+            stmt_cache: sc.stmt_cache_handle(),
+            tidb_current_ts: vars.state.txn_ctx.start_ts,
             user_vars: Arc::clone(&vars.state.user_vars),
             plan_cache_params: vars.state.plan_cache_params.share(),
             plan_column_id: vars.state.plan_column_id.share(),
@@ -217,12 +223,23 @@ impl ExprSessionVars for SessionView {
                 None => (DefTimestamp.to_owned(), true),
             };
         }
+        if name.eq_ignore_ascii_case(TiDBCurrentTS) {
+            return (self.tidb_current_ts.to_string(), true);
+        }
         (String::new(), false)
     }
 
     // glue: N2 narrow interface over SessionView
     fn get_charset_info(&self) -> (String, String) {
         self.charset_info.clone()
+    }
+
+    // glue: N2 narrow interface over SessionView
+    fn get_or_store_stmt_cache(&self, key: StmtCacheKey, value: StmtCacheValue) -> StmtCacheValue {
+        self.stmt_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_store(key, value)
     }
 }
 

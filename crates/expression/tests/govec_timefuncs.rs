@@ -274,6 +274,70 @@ fn parse_tz(s: &str) -> Arc<tidb_base::gostd::time::Location> {
     panic!("unknown tz: {s}");
 }
 
+struct MockSafeTsStore(u64);
+
+impl tidb_kv::kv::Oracle for MockSafeTsStore {
+    fn get_timestamp_async(&self, _: &str) -> tidb_kv::kv::TsFuture {
+        Box::pin(async { Ok(1) })
+    }
+    fn get_low_resolution_timestamp_async(&self, _: &str) -> tidb_kv::kv::TsFuture {
+        Box::pin(async { Ok(1) })
+    }
+}
+
+impl tidb_kv::kv::Storage for MockSafeTsStore {
+    fn begin<'a>(
+        &'a self,
+        _: &'a [tidb_kv::kv::TxnOption],
+    ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+        Box::pin(async { Err(tidb_base::errors::new("unused")) })
+    }
+    fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+        unreachable!()
+    }
+    fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+        unreachable!()
+    }
+    fn close(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn uuid(&self) -> String {
+        "mock".to_owned()
+    }
+    fn current_version<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+        Box::pin(async { Ok(tidb_kv::version::new_version(1)) })
+    }
+    fn name(&self) -> String {
+        "mock".to_owned()
+    }
+    fn describe(&self) -> String {
+        "mock".to_owned()
+    }
+    fn get_min_safe_ts(&self, _: &str) -> u64 {
+        self.0
+    }
+}
+
+fn mask_clock_vals(v: Value) -> Value {
+    match v {
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|x| {
+                    if x.is_null() {
+                        Value::Null
+                    } else {
+                        json!("<clock>")
+                    }
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn ctx_of(v: &Value) -> Ctxs {
     let a = v.as_array().unwrap();
     let mut lm: LevelMap = Default::default();
@@ -308,6 +372,27 @@ fn ctx_of(v: &Value) -> Ctxs {
         let dwf = a[8].as_str().unwrap();
         if !dwf.is_empty() {
             opts.push(es::with_default_week_format_mode(dwf.to_owned()));
+        }
+    }
+    if a.len() > 10 {
+        let mut props: Vec<tidb_sessionctx::exprctx::OptionalEvalPropProviderRef> = Vec::new();
+        if let Some(tso) = a[10].as_str() {
+            let vars = tidb_sessionctx::expropt::StaticExprSessionVars::with_defaults()
+                .with_tidb_current_ts(tso.to_owned());
+            props.push(Arc::new(
+                tidb_sessionctx::expropt::new_session_vars_provider(Arc::new(vars)),
+            ));
+        }
+        if a.len() > 11
+            && let Some(safe_ts) = a[11].as_u64()
+        {
+            let store: Arc<dyn tidb_kv::kv::Storage> = Arc::new(MockSafeTsStore(safe_ts));
+            props.push(Arc::new(tidb_sessionctx::expropt::KVStorePropProvider(
+                Arc::new(move || Arc::clone(&store)),
+            )));
+        }
+        if !props.is_empty() {
+            opts.push(es::with_optional_property(props));
         }
     }
     let ev = es::new_eval_context(opts);
@@ -479,6 +564,10 @@ fn exec_build(p: &[Value]) -> Value {
     );
     m.insert("bwarns".into(), warns(&ev.truncate_warnings(0)));
     if let Some(e) = built {
+        let mask_clock = p[1]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case("sysdate"))
+            && !ctx.0.get_sysdate_is_now();
         let tp = e.get_type(&**ev).into_owned();
         let et = tp.eval_type();
         for (key, on) in [("row", false), ("vec", true)] {
@@ -492,7 +581,8 @@ fn exec_build(p: &[Value]) -> Value {
                     o.insert("err".into(), err_or_null(&r));
                     o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
                     if r.is_ok() {
-                        o.insert("v".into(), column(&col, &tp, col.rows()));
+                        let v = column(&col, &tp, col.rows());
+                        o.insert("v".into(), if mask_clock { mask_clock_vals(v) } else { v });
                     }
                     Value::Object(o)
                 }),
@@ -541,6 +631,10 @@ fn exec_clone(p: &[Value]) -> Value {
     let Some((e, c)) = built else {
         return Value::Object(m);
     };
+    let mask_clock = p[1]
+        .as_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case("sysdate"))
+        && !ctx.0.get_sysdate_is_now();
     let tp = e.get_type(&**ev).into_owned();
     let et = tp.eval_type();
     let mut out = vec![];
@@ -555,7 +649,8 @@ fn exec_clone(p: &[Value]) -> Value {
             o.insert("err".into(), err_or_null(&r));
             o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
             if r.is_ok() {
-                o.insert("v".into(), column(&col, &tp, col.rows()));
+                let v = column(&col, &tp, col.rows());
+                o.insert("v".into(), if mask_clock { mask_clock_vals(v) } else { v });
             }
             Value::Object(o)
         }));
@@ -655,9 +750,8 @@ fn exec_part_imp(p: &[Value]) -> Value {
 
 fn exec(op: &str, p: &[Value]) -> Value {
     match op {
-        "litbuild" | "fmtbuild" | "partbuild" | "tzbuild" | "arithbuild" | "weekbuild" => {
-            exec_build(p)
-        }
+        "litbuild" | "fmtbuild" | "partbuild" | "tzbuild" | "arithbuild" | "weekbuild"
+        | "clockbuild" => exec_build(p),
         "partimp" => exec_part_imp(p),
         "timeclone" => exec_clone(p),
         _ => panic!("timefuncs: unknown op {op}"),

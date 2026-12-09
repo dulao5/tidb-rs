@@ -9,8 +9,8 @@
 //! immutable snapshots) and `GetSessionVars` returns `Arc<dyn ExprSessionVars>`.
 
 use std::any::Any;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tidb_base::Error;
 
@@ -19,7 +19,9 @@ use crate::exprctx::{
     EvalContext, OptPropSessionVars, OptionalEvalPropDesc, OptionalEvalPropKeySet,
     OptionalEvalPropProvider,
 };
+use crate::stmtctx::{StmtCache, StmtCacheKey, StmtCacheValue};
 use crate::variable::expr_vars::ExprSessionVars;
+use crate::variable::names::TiDBCurrentTS;
 use crate::variable::uservars::{UserVars, new_user_vars};
 
 /// Shared handle to the narrow N2 view of `SessionVars`.
@@ -79,6 +81,8 @@ pub struct StaticExprSessionVars {
     charset: String,
     collation: String,
     last_insert_id: AtomicU64,
+    tidb_current_ts: String,
+    stmt_cache: Mutex<StmtCache>,
 }
 
 impl StaticExprSessionVars {
@@ -94,6 +98,8 @@ impl StaticExprSessionVars {
             charset: charset.into(),
             collation: collation.into(),
             last_insert_id: AtomicU64::new(0),
+            tidb_current_ts: "0".to_owned(),
+            stmt_cache: Mutex::new(StmtCache::default()),
         }
     }
 
@@ -105,6 +111,13 @@ impl StaticExprSessionVars {
             tidb_base::mysql::DefaultCharset,
             tidb_base::mysql::DefaultCollationName,
         )
+    }
+
+    /// Sets the `tidb_current_ts` system variable value returned by `get_system_var`.
+    // glue: builder helper for tests and govec
+    pub fn with_tidb_current_ts(mut self, ts: impl Into<String>) -> Self {
+        self.tidb_current_ts = ts.into();
+        self
     }
 }
 
@@ -130,12 +143,23 @@ impl ExprSessionVars for StaticExprSessionVars {
     }
 
     // glue: N2 narrow interface
-    fn get_system_var(&self, _name: &str) -> (String, bool) {
+    fn get_system_var(&self, name: &str) -> (String, bool) {
+        if name.eq_ignore_ascii_case(TiDBCurrentTS) {
+            return (self.tidb_current_ts.clone(), true);
+        }
         (String::new(), false)
     }
 
     // glue: N2 narrow interface
     fn get_charset_info(&self) -> (String, String) {
         (self.charset.clone(), self.collation.clone())
+    }
+
+    // glue: N2 narrow interface
+    fn get_or_store_stmt_cache(&self, key: StmtCacheKey, value: StmtCacheValue) -> StmtCacheValue {
+        self.stmt_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_store(key, value)
     }
 }

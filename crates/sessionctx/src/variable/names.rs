@@ -226,3 +226,5 @@ pub const CharacterSetResults: &str = "character_set_results";
 pub const TiDBEnableLocalTxn: &str = "tidb_enable_local_txn";
 /// Go constant `TiDBEnableAutoAnalyze`.
 pub const TiDBEnableAutoAnalyze: &str = "tidb_enable_auto_analyze";
+/// Go constant `TiDBCurrentTS`.
+pub const TiDBCurrentTS: &str = "tidb_current_ts";
