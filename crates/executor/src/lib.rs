@@ -62,6 +62,7 @@ pub mod show;
 pub mod show_ddl;
 pub mod show_next_row_id;
 pub mod show_partition;
+pub mod show_stats;
 pub mod simple;
 pub mod sortexec;
 pub mod stmtsummary;

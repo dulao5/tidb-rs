@@ -125,6 +125,9 @@ pub struct ShowExec {
     pub extractor: Option<Arc<ShowBaseExtractor>>,
 
     pub is: Option<InfoSchemaRef>,
+    /// Domain's latest `InfoSchema` (`do.InfoSchema()` in Go `pkg/executor/show_stats.go`);
+    /// falls back to `is` when `None` (e.g. unit/govec mocks without a `Domain`).
+    pub domain_is: Option<InfoSchemaRef>,
 
     /// Read-only session snapshot captured at build time (`N2`: executors do not hold `SessionContext`).
     pub expr_ctx: ExprContextRef,
@@ -151,6 +154,9 @@ pub struct ShowExec {
     /// Pre-fetched and pre-parsed `(binding, table_names)` entries for `SHOW GLOBAL BINDINGS`
     /// (`N2`: loaded at build time from `SessionContext::get_all_global_bindings`).
     pub global_bindings: Vec<PrecheckedGlobalBinding>,
+
+    /// Whether `SessionVars::is_dynamic_partition_prune_enabled()` was active at build time (`N2`).
+    pub dynamic_partition_prune: bool,
 }
 
 /// Checks whether every existing table referenced by a SQL binding's `BindSQL` grants
@@ -345,6 +351,7 @@ impl ShowExec {
             user,
             extractor,
             is,
+            domain_is: None,
             expr_ctx,
             sql_mode,
             session_user,
@@ -362,6 +369,7 @@ impl ShowExec {
             import_job_id,
             distribution_job_id,
             global_bindings: Vec::new(),
+            dynamic_partition_prune: true,
         }
     }
 
@@ -369,6 +377,20 @@ impl ShowExec {
     // glue: attach build-time global bindings snapshot onto ShowExec
     pub fn with_global_bindings(mut self, bindings: Vec<PrecheckedGlobalBinding>) -> Self {
         self.global_bindings = bindings;
+        self
+    }
+
+    /// Sets the build-time `SessionVars::is_dynamic_partition_prune_enabled()` flag (`N2`).
+    // glue: attach build-time dynamic partition prune mode onto ShowExec
+    pub fn with_dynamic_partition_prune(mut self, enabled: bool) -> Self {
+        self.dynamic_partition_prune = enabled;
+        self
+    }
+
+    /// Attaches the domain's latest `InfoSchema` (`do.InfoSchema()` in Go `show_stats.go`).
+    // glue: attach Domain.InfoSchema() onto ShowExec
+    pub fn with_domain_info_schema(mut self, domain_is: Option<InfoSchemaRef>) -> Self {
+        self.domain_is = domain_is;
         self
     }
 
@@ -392,6 +414,10 @@ impl ShowExec {
             ShowStmtType::Tables => self.fetch_show_tables().await,
             ShowStmtType::Builtins => self.fetch_show_builtins(),
             ShowStmtType::Bindings => self.fetch_show_bind().await,
+            ShowStmtType::StatsLocked => self.fetch_show_stats_locked().await,
+            ShowStmtType::StatsHistograms => self.fetch_show_stats_histogram().await,
+            ShowStmtType::StatsBuckets => self.fetch_show_stats_buckets().await,
+            ShowStmtType::StatsTopN => self.fetch_show_stats_top_n().await,
             _ => Ok(()),
         }
     }

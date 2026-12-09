@@ -244,6 +244,12 @@ pub trait StatsReadSnapshot: Send + Sync {
         table_id: i64,
         last_version: u64,
     ) -> Result<Vec<StatsExtendedRow>, Error>;
+
+    /// Reads all locked `table_id`s from `mysql.stats_table_locked`.
+    // glue: SELECT table_id FROM mysql.stats_table_locked
+    async fn read_stats_table_locked(&self) -> Result<Vec<i64>, Error> {
+        Ok(Vec::new())
+    }
 }
 
 /// Inverted read-only storage provider trait (defined in `tidb-statistics` rank 10,

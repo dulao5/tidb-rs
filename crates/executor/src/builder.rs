@@ -892,6 +892,10 @@ impl ExecutorBuilder {
                 | T::Privileges
                 | T::Builtins
                 | T::Bindings
+                | T::StatsLocked
+                | T::StatsHistograms
+                | T::StatsBuckets
+                | T::StatsTopN
         ) {
             return None;
         }
@@ -1008,6 +1012,10 @@ impl ExecutorBuilder {
         }
         let vars = sctx.get_session_vars();
         let txn_start_ts = vars.state.txn_ctx.start_ts;
+        let dynamic_partition_prune = vars.is_dynamic_partition_prune_enabled();
+        let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
+        let session_user = vars.user.clone();
+        let active_roles = vars.active_roles.clone();
         let base = new_base_executor_v2(
             vars,
             &sctx.sql_killer(),
@@ -1018,6 +1026,14 @@ impl ExecutorBuilder {
         let plan_ctx = sctx.get_plan_ctx();
         let pm = plan_ctx.privilege_manager;
         let stats_handle = plan_ctx.stats_handle;
+        let domain_is = sctx.get_domain_info_schema();
+        if matches!(
+            v.contents.tp,
+            T::StatsHistograms | T::StatsBuckets | T::StatsTopN
+        ) && let (Some(h), Some(is)) = (&stats_handle, domain_is.as_ref().or(self.is.as_ref()))
+        {
+            let _ = h.update(is).await;
+        }
         Some(Box::new(
             crate::show::ShowExec::new(
                 base,
@@ -1034,9 +1050,9 @@ impl ExecutorBuilder {
                 v.contents.user.clone(),
                 self.is.as_ref().map(Arc::clone),
                 expr_ctx,
-                tidb_base::mysql::SQLMode(vars.sql_mode),
-                vars.user.clone(),
-                vars.active_roles.clone(),
+                sql_mode,
+                session_user,
+                active_roles,
                 pm,
                 stats_handle,
                 txn_start_ts,
@@ -1048,7 +1064,9 @@ impl ExecutorBuilder {
                 v.contents.import_job_id,
                 v.contents.distribution_job_id,
             )
-            .with_global_bindings(prechecked_bindings),
+            .with_global_bindings(prechecked_bindings)
+            .with_dynamic_partition_prune(dynamic_partition_prune)
+            .with_domain_info_schema(domain_is),
         ))
     }
 

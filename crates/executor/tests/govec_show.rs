@@ -161,6 +161,7 @@ struct MockSession {
     domain_is: Option<InfoSchemaRef>,
     privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
     global_bindings: Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>,
+    stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
 }
 
 impl SessionContext for MockSession {
@@ -234,7 +235,7 @@ impl SessionContext for MockSession {
             privilege_manager: self.privilege_manager.clone(),
             session_manager: None,
             domain_accessor: None,
-            stats_handle: None,
+            stats_handle: self.stats_handle.as_ref().map(Arc::clone),
             eval_subquery_first_row: None,
         }
     }
@@ -294,6 +295,7 @@ fn new_session_with_tz(
         domain_is: None,
         privilege_manager: None,
         global_bindings: Vec::new(),
+        stats_handle: None,
     }
 }
 
@@ -518,14 +520,16 @@ fn replay_plan_schema(args: &[Value]) -> Value {
     let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
     let resolve_ctx = {
         let mut node = new_node_w(&mut stmt);
-        let (_, res) = preprocess(
-            &mut sess.vars,
-            &mut node,
-            vec![with_preprocessor_return(PreprocessorReturn {
-                info_schema: Some(is_handle.clone()),
-                ..Default::default()
-            })],
-        );
+        let mut pp_opts = vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is_handle.clone()),
+            ..Default::default()
+        })];
+        if let Some(pm) = sess.privilege_manager.as_ref() {
+            pp_opts.push(tidb_planner::core::preprocess::with_privilege_manager(
+                Arc::clone(pm),
+            ));
+        }
+        let (_, res) = preprocess(&mut sess.vars, &mut node, pp_opts);
         if let Err(e) = res {
             return err_out(&e);
         }
@@ -1170,14 +1174,16 @@ fn replay_exec_create(args: &[Value]) -> Value {
     let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
     let resolve_ctx = {
         let mut node = new_node_w(&mut stmt);
-        let (_, res) = preprocess(
-            &mut sess.vars,
-            &mut node,
-            vec![with_preprocessor_return(PreprocessorReturn {
-                info_schema: Some(is_handle.clone()),
-                ..Default::default()
-            })],
-        );
+        let mut pp_opts = vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is_handle.clone()),
+            ..Default::default()
+        })];
+        if let Some(pm) = sess.privilege_manager.as_ref() {
+            pp_opts.push(tidb_planner::core::preprocess::with_privilege_manager(
+                Arc::clone(pm),
+            ));
+        }
+        let (_, res) = preprocess(&mut sess.vars, &mut node, pp_opts);
         if let Err(e) = res {
             return err_out(&e);
         }
@@ -1777,14 +1783,16 @@ fn replay_exec_catalog(args: &[Value]) -> Value {
     let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
     let resolve_ctx = {
         let mut node = new_node_w(&mut stmt);
-        let (_, res) = preprocess(
-            &mut sess.vars,
-            &mut node,
-            vec![with_preprocessor_return(PreprocessorReturn {
-                info_schema: Some(is_handle.clone()),
-                ..Default::default()
-            })],
-        );
+        let mut pp_opts = vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is_handle.clone()),
+            ..Default::default()
+        })];
+        if let Some(pm) = sess.privilege_manager.as_ref() {
+            pp_opts.push(tidb_planner::core::preprocess::with_privilege_manager(
+                Arc::clone(pm),
+            ));
+        }
+        let (_, res) = preprocess(&mut sess.vars, &mut node, pp_opts);
         if let Err(e) = res {
             return err_out(&e);
         }
@@ -2372,14 +2380,16 @@ fn replay_exec_bindings(args: &[Value]) -> Value {
     let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
     let resolve_ctx = {
         let mut node = new_node_w(&mut stmt);
-        let (_, res) = preprocess(
-            &mut sess.vars,
-            &mut node,
-            vec![with_preprocessor_return(PreprocessorReturn {
-                info_schema: Some(is_handle.clone()),
-                ..Default::default()
-            })],
-        );
+        let mut pp_opts = vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is_handle.clone()),
+            ..Default::default()
+        })];
+        if let Some(pm) = sess.privilege_manager.as_ref() {
+            pp_opts.push(tidb_planner::core::preprocess::with_privilege_manager(
+                Arc::clone(pm),
+            ));
+        }
+        let (_, res) = preprocess(&mut sess.vars, &mut node, pp_opts);
         if let Err(e) = res {
             return err_out(&e);
         }
@@ -2486,6 +2496,864 @@ fn replay_exec_bindings(args: &[Value]) -> Value {
     })
 }
 
+struct MockStatsSnap {
+    locked: Vec<i64>,
+}
+
+#[async_trait::async_trait]
+impl tidb_statistics::handle::storage_read::StatsReadSnapshot for MockStatsSnap {
+    fn snapshot_ts(&self) -> u64 {
+        1
+    }
+    async fn read_stats_meta_all(
+        &self,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_meta_since(
+        &self,
+        _: u64,
+        _: Option<&[i64]>,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_meta_by_table_id(
+        &self,
+        _: i64,
+    ) -> Result<Option<tidb_statistics::handle::storage_read::StatsMetaRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histograms(
+        &self,
+        _: Option<(i64, i64)>,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_histograms_by_table_id(
+        &self,
+        _: i64,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_histogram_meta(
+        &self,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> Result<Option<tidb_statistics::handle::storage_read::StatsHistogramRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histogram_exists(
+        &self,
+        _: i64,
+        _: i64,
+        _: Option<i64>,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+    async fn read_stats_buckets_for_indexes(
+        &self,
+        _: Option<(i64, i64)>,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsBucketRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_buckets(
+        &self,
+        _: i64,
+        _: i64,
+        _: i64,
+        _: isize,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsBucketRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n_for_indexes(
+        &self,
+        _: Option<(i64, i64)>,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsTopNRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n(
+        &self,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsTopNRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch_all(
+        &self,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsFMSketchRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch(&self, _: i64, _: i64, _: i64) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_extended(
+        &self,
+        _: i64,
+        _: u64,
+    ) -> Result<Vec<tidb_statistics::handle::storage_read::StatsExtendedRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_table_locked(&self) -> Result<Vec<i64>, Error> {
+        Ok(self.locked.clone())
+    }
+}
+
+struct MockStatsReader {
+    locked: Vec<i64>,
+}
+
+#[async_trait::async_trait]
+impl tidb_statistics::handle::storage_read::StatsStorageReader for MockStatsReader {
+    async fn open_snapshot(
+        &self,
+        _: Option<u64>,
+    ) -> Result<Arc<dyn tidb_statistics::handle::storage_read::StatsReadSnapshot>, Error> {
+        Ok(Arc::new(MockStatsSnap {
+            locked: self.locked.clone(),
+        }))
+    }
+}
+
+fn show_encode_stats_key(datums: &[tidb_types::datum::Datum]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    tidb_codec::codec::encode_key(&utc(), &mut buf, datums).expect("encode_key");
+    buf.into_boxed_slice().into_vec()
+}
+
+fn show_must_stats_dec(s: &str) -> tidb_types::mydecimal::MyDecimal {
+    let mut d = tidb_types::mydecimal::MyDecimal::default();
+    d.from_string(s.as_bytes()).expect("from_string decimal");
+    d
+}
+
+fn show_must_stats_time(s: &str, tp: u8) -> tidb_types::time::Time {
+    let tc = tidb_types::context::new_context(
+        tidb_types::context::DefaultStmtFlags,
+        utc(),
+        Arc::new(new_static_warn_handler(0)),
+    );
+    let (t, res) = tidb_types::time::parse_time(&tc, s.as_bytes(), tp, 0);
+    res.expect("parse_time");
+    t
+}
+
+async fn show_stats_fixture() -> (Arc<InfoSchemaV2>, Arc<tidb_statistics::handle::Handle>) {
+    use tidb_model::{PartitionDefinition, PartitionInfo};
+    use tidb_parser::model::PartitionTypeHash;
+    use tidb_statistics::cmsketch::{new_cm_sketch, new_top_n};
+    use tidb_statistics::column::Column as StatsCol;
+    use tidb_statistics::handle::cache::CacheUpdate;
+    use tidb_statistics::handle::new_handle;
+    use tidb_statistics::histogram::{
+        Version2, new_histogram, new_stats_all_evicted_status, new_stats_full_load_status,
+    };
+    use tidb_statistics::index::Index as StatsIdx;
+    use tidb_statistics::table::{Table as StatsTable, new_hist_coll, pseudo_table};
+    use tidb_types::datum::{
+        new_bytes_datum, new_decimal_datum, new_int_datum, new_string_datum, new_time_datum,
+    };
+
+    let mut ft_int = new_field_type(mysql::TypeLong);
+    ft_int.set_flen(11);
+    ft_int.set_charset("binary");
+    ft_int.set_collate("binary");
+
+    let mut ft_vc = new_field_type(mysql::TypeVarchar);
+    ft_vc.set_flen(32);
+    ft_vc.set_charset("utf8mb4");
+    ft_vc.set_collate("utf8mb4_bin");
+
+    let mut ft_ts = new_field_type(mysql::TypeTimestamp);
+    ft_ts.set_flen(19);
+    ft_ts.set_decimal(0);
+    ft_ts.set_charset("binary");
+    ft_ts.set_collate("binary");
+
+    let mut ft_dec = new_field_type(mysql::TypeNewDecimal);
+    ft_dec.set_flen(10);
+    ft_dec.set_decimal(2);
+    ft_dec.set_charset("binary");
+    ft_dec.set_collate("binary");
+
+    let ft_blob = new_field_type(mysql::TypeBlob);
+
+    let col_a = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("a"),
+        offset: 0,
+        state: StatePublic,
+        field_type: ft_int.clone(),
+        ..Default::default()
+    });
+    let col_b = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("b"),
+        offset: 1,
+        state: StatePublic,
+        field_type: ft_vc.clone(),
+        ..Default::default()
+    });
+    let col_dt = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("dt"),
+        offset: 2,
+        state: StatePublic,
+        field_type: ft_ts.clone(),
+        ..Default::default()
+    });
+    let col_ev = Arc::new(ColumnInfo {
+        id: 4,
+        name: CIStr::new("ev_col"),
+        offset: 3,
+        state: StatePublic,
+        field_type: ft_int.clone(),
+        ..Default::default()
+    });
+    let col_uninit = Arc::new(ColumnInfo {
+        id: 5,
+        name: CIStr::new("uninit_col"),
+        offset: 4,
+        state: StatePublic,
+        field_type: ft_int.clone(),
+        ..Default::default()
+    });
+
+    let idx_a = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_a"),
+        table: CIStr::new("t_plain"),
+        state: StatePublic,
+        tp: IndexTypeBtree,
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("a"),
+            offset: 0,
+            length: tidb_types::field_type::UnspecifiedLength,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+    let idx_b_dt = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("idx_b_dt"),
+        table: CIStr::new("t_plain"),
+        state: StatePublic,
+        tp: IndexTypeBtree,
+        columns: Some(vec![
+            IndexColumn {
+                name: CIStr::new("b"),
+                offset: 1,
+                length: tidb_types::field_type::UnspecifiedLength,
+                ..Default::default()
+            },
+            IndexColumn {
+                name: CIStr::new("dt"),
+                offset: 2,
+                length: tidb_types::field_type::UnspecifiedLength,
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    });
+
+    let t_plain = Arc::new(TableInfo {
+        id: 801,
+        name: CIStr::new("t_plain"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![
+            Arc::clone(&col_a),
+            Arc::clone(&col_b),
+            Arc::clone(&col_dt),
+            Arc::clone(&col_ev),
+            Arc::clone(&col_uninit),
+        ]),
+        indices: Some(vec![Arc::clone(&idx_a), Arc::clone(&idx_b_dt)]),
+        ..Default::default()
+    });
+
+    let col_p = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("p"),
+        offset: 0,
+        state: StatePublic,
+        field_type: ft_int.clone(),
+        ..Default::default()
+    });
+    let t_part = Arc::new(TableInfo {
+        id: 802,
+        name: CIStr::new("t_part"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![Arc::clone(&col_p)]),
+        partition: Some(Box::new(PartitionInfo {
+            type_: PartitionTypeHash,
+            expr: "`p`".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: Some(vec![
+                PartitionDefinition {
+                    id: 803,
+                    name: CIStr::new("p0"),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    id: 804,
+                    name: CIStr::new("p1"),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    let t_unanal = Arc::new(TableInfo {
+        id: 805,
+        name: CIStr::new("t_unanal"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("x"),
+            offset: 0,
+            state: StatePublic,
+            field_type: ft_int.clone(),
+            ..Default::default()
+        })]),
+        ..Default::default()
+    });
+
+    let col_d = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("d"),
+        offset: 0,
+        state: StatePublic,
+        field_type: ft_dec.clone(),
+        ..Default::default()
+    });
+    let idx_d = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_d"),
+        table: CIStr::new("t_dec"),
+        state: StatePublic,
+        tp: IndexTypeBtree,
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("d"),
+            offset: 0,
+            length: tidb_types::field_type::UnspecifiedLength,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    });
+    let t_dec = Arc::new(TableInfo {
+        id: 806,
+        name: CIStr::new("t_dec"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        version: TableInfoVersion5,
+        columns: Some(vec![Arc::clone(&col_d)]),
+        indices: Some(vec![Arc::clone(&idx_d)]),
+        ..Default::default()
+    });
+
+    let mut db_stats = DBInfo {
+        id: 1,
+        name: CIStr::new("stats_db"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_stats.deprecated.tables = Some(vec![
+        Arc::clone(&t_plain),
+        Arc::clone(&t_part),
+        Arc::clone(&t_unanal),
+    ]);
+
+    let mut db_other = DBInfo {
+        id: 2,
+        name: CIStr::new("other_stats_db"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_other.deprecated.tables = Some(vec![Arc::clone(&t_dec)]);
+
+    let mk_mysql_sys_tbl = |id: i64, name: &str| {
+        Arc::new(TableInfo {
+            id,
+            name: CIStr::new(name),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            version: TableInfoVersion5,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("table_id"),
+                offset: 0,
+                state: StatePublic,
+                field_type: ft_int.clone(),
+                ..Default::default()
+            })]),
+            ..Default::default()
+        })
+    };
+    let mut db_mysql = DBInfo {
+        id: 3,
+        name: CIStr::new("mysql"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db_mysql.deprecated.tables = Some(vec![
+        mk_mysql_sys_tbl(807, "stats_table_locked"),
+        mk_mysql_sys_tbl(808, "stats_histograms"),
+        mk_mysql_sys_tbl(809, "stats_buckets"),
+    ]);
+
+    let mut b = new_builder(None, None, new_data());
+    b.init_with_db_infos(vec![db_stats, db_other, db_mysql], vec![], vec![], 1)
+        .await
+        .unwrap();
+    let is = Arc::new(b.build(1).await);
+
+    const VER1: u64 = 1_772_601_000_000u64 << 18;
+    const VER2: u64 = 1_772_601_060_000u64 << 18;
+
+    let mut st_plain = StatsTable {
+        hist_coll: new_hist_coll(801, false, 10, 2, 5, 2),
+        version: VER2,
+        ..StatsTable::default()
+    };
+    st_plain.stats_ver = Version2 as isize;
+
+    let mut hg_a = new_histogram(1, 5, 1, VER1, Arc::new(ft_int.clone()), 2, 40);
+    hg_a.correlation = 0.75;
+    hg_a.append_bucket_with_ndv(&new_int_datum(10), &new_int_datum(20), 3, 1, 2);
+    hg_a.append_bucket_with_ndv(&new_int_datum(30), &new_int_datum(50), 6, 2, 3);
+    let mut topn_a = new_top_n(2);
+    topn_a.append_top_n(show_encode_stats_key(&[new_int_datum(1)]), 5);
+    topn_a.append_top_n(show_encode_stats_key(&[new_int_datum(2)]), 4);
+    let mut c_a = StatsCol::with_histogram(hg_a);
+    c_a.physical_id = 801;
+    c_a.info = Some(Arc::clone(&col_a));
+    c_a.cm_sketch = Some(Arc::new(new_cm_sketch(2, 8)));
+    c_a.top_n = Some(Arc::new(topn_a));
+    c_a.stats_ver = Version2;
+    c_a.stats_loaded_status = new_stats_full_load_status();
+    st_plain.set_col(1, Arc::new(c_a));
+
+    let mut hg_b = new_histogram(2, 4, 0, VER2, Arc::new(ft_vc), 2, 28);
+    hg_b.correlation = -0.25;
+    hg_b.append_bucket_with_ndv(
+        &new_bytes_datum(b"alpha".to_vec()),
+        &new_bytes_datum(b"delta".to_vec()),
+        2,
+        1,
+        2,
+    );
+    hg_b.append_bucket_with_ndv(
+        &new_bytes_datum(b"echo".to_vec()),
+        &new_bytes_datum(b"omega".to_vec()),
+        4,
+        1,
+        2,
+    );
+    let mut topn_b = new_top_n(2);
+    topn_b.append_top_n(show_encode_stats_key(&[new_string_datum("beta")]), 7);
+    topn_b.append_top_n(show_encode_stats_key(&[new_string_datum("gamma")]), 3);
+    let mut c_b = StatsCol::with_histogram(hg_b);
+    c_b.physical_id = 801;
+    c_b.info = Some(Arc::clone(&col_b));
+    c_b.top_n = Some(Arc::new(topn_b));
+    c_b.stats_ver = Version2;
+    c_b.stats_loaded_status = new_stats_full_load_status();
+    st_plain.set_col(2, Arc::new(c_b));
+
+    let ts05 = show_must_stats_time("2026-03-04 05:00:00", mysql::TypeTimestamp);
+    let ts0530 = show_must_stats_time("2026-03-04 05:30:00", mysql::TypeTimestamp);
+    let ts06 = show_must_stats_time("2026-03-04 06:00:00", mysql::TypeTimestamp);
+    let mut hg_dt = new_histogram(3, 2, 0, VER1, Arc::new(ft_ts), 1, 16);
+    hg_dt.correlation = 1.0;
+    hg_dt.append_bucket_with_ndv(&new_time_datum(ts05), &new_time_datum(ts06), 2, 1, 2);
+    let mut topn_dt = new_top_n(1);
+    topn_dt.append_top_n(show_encode_stats_key(&[new_time_datum(ts0530)]), 8);
+    let mut c_dt = StatsCol::with_histogram(hg_dt);
+    c_dt.physical_id = 801;
+    c_dt.info = Some(Arc::clone(&col_dt));
+    c_dt.top_n = Some(Arc::new(topn_dt));
+    c_dt.stats_ver = Version2;
+    c_dt.stats_loaded_status = new_stats_full_load_status();
+    st_plain.set_col(3, Arc::new(c_dt));
+
+    let hg_ev = new_histogram(4, 9, 2, VER1, Arc::new(ft_int.clone()), 0, 72);
+    let mut c_ev = StatsCol::with_histogram(hg_ev);
+    c_ev.physical_id = 801;
+    c_ev.info = Some(Arc::clone(&col_ev));
+    c_ev.stats_ver = Version2;
+    c_ev.stats_loaded_status = new_stats_all_evicted_status();
+    st_plain.set_col(4, Arc::new(c_ev));
+
+    let hg_uninit = new_histogram(5, 0, 0, 0, Arc::new(ft_int.clone()), 0, 0);
+    let mut c_uninit = StatsCol::with_histogram(hg_uninit);
+    c_uninit.physical_id = 801;
+    c_uninit.info = Some(Arc::clone(&col_uninit));
+    st_plain.set_col(5, Arc::new(c_uninit));
+
+    let mut hg_idx_a = new_histogram(1, 5, 1, VER1, Arc::new(ft_blob.clone()), 1, 0);
+    hg_idx_a.append_bucket_with_ndv(
+        &new_bytes_datum(show_encode_stats_key(&[new_int_datum(10)])),
+        &new_bytes_datum(show_encode_stats_key(&[new_int_datum(50)])),
+        6,
+        2,
+        4,
+    );
+    let mut topn_idx_a = new_top_n(2);
+    topn_idx_a.append_top_n(show_encode_stats_key(&[new_int_datum(1)]), 5);
+    topn_idx_a.append_top_n(show_encode_stats_key(&[new_int_datum(2)]), 4);
+    let mut i_a = StatsIdx::with_histogram(hg_idx_a);
+    i_a.physical_id = 801;
+    i_a.info = Some(Arc::clone(&idx_a));
+    i_a.cm_sketch = Some(Arc::new(new_cm_sketch(2, 4)));
+    i_a.top_n = Some(Arc::new(topn_idx_a));
+    i_a.stats_ver = Version2;
+    i_a.stats_loaded_status = new_stats_full_load_status();
+    st_plain.set_idx(1, Arc::new(i_a));
+
+    let mut hg_idx_b_dt = new_histogram(2, 3, 0, VER2, Arc::new(ft_blob.clone()), 1, 0);
+    hg_idx_b_dt.append_bucket_with_ndv(
+        &new_bytes_datum(show_encode_stats_key(&[
+            new_string_datum("alpha"),
+            new_time_datum(ts05),
+        ])),
+        &new_bytes_datum(show_encode_stats_key(&[
+            new_string_datum("omega"),
+            new_time_datum(ts06),
+        ])),
+        4,
+        1,
+        3,
+    );
+    let mut topn_idx_b_dt = new_top_n(1);
+    topn_idx_b_dt.append_top_n(
+        show_encode_stats_key(&[new_string_datum("beta"), new_time_datum(ts0530)]),
+        7,
+    );
+    let mut i_b_dt = StatsIdx::with_histogram(hg_idx_b_dt);
+    i_b_dt.physical_id = 801;
+    i_b_dt.info = Some(Arc::clone(&idx_b_dt));
+    i_b_dt.top_n = Some(Arc::new(topn_idx_b_dt));
+    i_b_dt.stats_ver = Version2;
+    i_b_dt.stats_loaded_status = new_stats_full_load_status();
+    st_plain.set_idx(2, Arc::new(i_b_dt));
+
+    let mk_part_stats = |pid: i64, count: i64, ndv: i64, hi_val: i64, top_cnt: u64| {
+        let mut st = StatsTable {
+            hist_coll: new_hist_coll(pid, false, count, 0, 1, 0),
+            version: VER1,
+            ..StatsTable::default()
+        };
+        st.stats_ver = Version2 as isize;
+        let mut hg = new_histogram(1, ndv, 0, VER1, Arc::new(ft_int.clone()), 1, count * 8);
+        hg.correlation = 0.5;
+        hg.append_bucket_with_ndv(
+            &new_int_datum(1),
+            &new_int_datum(hi_val),
+            count - top_cnt as i64,
+            1,
+            ndv - 1,
+        );
+        let mut tn = new_top_n(1);
+        tn.append_top_n(show_encode_stats_key(&[new_int_datum(1)]), top_cnt);
+        let mut c = StatsCol::with_histogram(hg);
+        c.physical_id = pid;
+        c.info = Some(Arc::clone(&col_p));
+        c.top_n = Some(Arc::new(tn));
+        c.stats_ver = Version2;
+        c.stats_loaded_status = new_stats_full_load_status();
+        st.set_col(1, Arc::new(c));
+        Arc::new(st)
+    };
+    let st_part_global = mk_part_stats(802, 8, 4, 4, 3);
+    let st_part_p0 = mk_part_stats(803, 5, 2, 2, 2);
+    let mut st_part_p1_pseudo = pseudo_table(&t_part, false, true);
+    st_part_p1_pseudo.physical_id = 804;
+    let mut st_unanal_pseudo = pseudo_table(&t_unanal, false, true);
+    st_unanal_pseudo.physical_id = 805;
+
+    let mut st_dec = StatsTable {
+        hist_coll: new_hist_coll(806, false, 6, 0, 1, 1),
+        version: VER2,
+        ..StatsTable::default()
+    };
+    st_dec.stats_ver = Version2 as isize;
+    let dec_lo = new_decimal_datum(show_must_stats_dec("12.34"));
+    let dec_hi = new_decimal_datum(show_must_stats_dec("56.78"));
+    let dec_top = new_decimal_datum(show_must_stats_dec("99.95"));
+    let mut hg_dec = new_histogram(1, 3, 0, VER2, Arc::new(ft_dec), 1, 36);
+    hg_dec.correlation = 0.125;
+    hg_dec.append_bucket_with_ndv(&dec_lo, &dec_hi, 2, 1, 2);
+    let mut tn_dec = new_top_n(1);
+    tn_dec.append_top_n(show_encode_stats_key(std::slice::from_ref(&dec_top)), 4);
+    let mut c_dec = StatsCol::with_histogram(hg_dec);
+    c_dec.physical_id = 806;
+    c_dec.info = Some(Arc::clone(&col_d));
+    c_dec.top_n = Some(Arc::new(tn_dec));
+    c_dec.stats_ver = Version2;
+    c_dec.stats_loaded_status = new_stats_full_load_status();
+    st_dec.set_col(1, Arc::new(c_dec));
+
+    let mut hg_idx_dec = new_histogram(1, 3, 0, VER2, Arc::new(ft_blob), 1, 0);
+    hg_idx_dec.append_bucket_with_ndv(
+        &new_bytes_datum(show_encode_stats_key(std::slice::from_ref(&dec_lo))),
+        &new_bytes_datum(show_encode_stats_key(std::slice::from_ref(&dec_hi))),
+        2,
+        1,
+        2,
+    );
+    let mut tn_idx_dec = new_top_n(1);
+    tn_idx_dec.append_top_n(show_encode_stats_key(&[dec_top]), 4);
+    let mut i_dec = StatsIdx::with_histogram(hg_idx_dec);
+    i_dec.physical_id = 806;
+    i_dec.info = Some(Arc::clone(&idx_d));
+    i_dec.top_n = Some(Arc::new(tn_idx_dec));
+    i_dec.stats_ver = Version2;
+    i_dec.stats_loaded_status = new_stats_full_load_status();
+    st_dec.set_idx(1, Arc::new(i_dec));
+
+    let reader = Arc::new(MockStatsReader {
+        locked: vec![801, 802, 803, 805, 999_999],
+    });
+    let h = new_handle(std::time::Duration::ZERO, reader, None).unwrap();
+    h.stats_cache().update_stats_cache(CacheUpdate {
+        updated: vec![
+            Arc::new(st_plain),
+            st_part_global,
+            st_part_p0,
+            Arc::new(st_part_p1_pseudo),
+            Arc::new(st_unanal_pseudo),
+            Arc::new(st_dec),
+        ],
+        ..CacheUpdate::default()
+    });
+    (is, h)
+}
+
+fn replay_exec_stats(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let prune_mode = args[1].as_str().unwrap();
+    let tz = args[2].as_str().unwrap();
+    let priv_mode = args[3].as_str().unwrap();
+
+    let mut sess = new_session_with_tz("stats_db", SQLMode(0), u64::MAX, Some(tz));
+    sess.vars.state.partition_prune_mode = prune_mode.to_owned();
+    if priv_mode == "denied" {
+        sess.vars.user = Some(UserIdentity {
+            username: "u1".to_owned(),
+            hostname: "%".to_owned(),
+            auth_username: "u1".to_owned(),
+            auth_hostname: "%".to_owned(),
+            current_user: false,
+            auth_plugin: String::new(),
+        });
+        sess.privilege_manager = Some(Arc::new(MockBindPrivMgr {
+            allowed: std::collections::HashSet::new(),
+        }));
+    }
+
+    let mut stmt = match parse(sql, &ParseOptions::default()) {
+        Ok(mut out) if !out.stmts.is_empty() => out.stmts.remove(0),
+        Err(e) => panic!("parse error for {sql}: {e:?}"),
+        _ => panic!("empty parse for {sql}"),
+    };
+    try_add_extra_limit(&sess.vars, &mut stmt);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (is, stats_handle) = rt.block_on(show_stats_fixture());
+    sess.stats_handle = Some(stats_handle);
+
+    let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let mut pp_opts = vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is_handle.clone()),
+            ..Default::default()
+        })];
+        if let Some(pm) = sess.privilege_manager.as_ref() {
+            pp_opts.push(tidb_planner::core::preprocess::with_privilege_manager(
+                Arc::clone(pm),
+            ));
+        }
+        let (_, res) = preprocess(&mut sess.vars, &mut node, pp_opts);
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+
+    let mut hp = new_qb_hint_handler();
+    if let Err(e) = hp.accept(&stmt, Some(sess.vars.stmt_ctx())) {
+        return err_out(&e);
+    }
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut sess.vars, Some(is_handle), Some(Arc::new(hp)));
+    builder.resolve_ctx = Some(resolve_ctx);
+
+    let expr_ctx = Arc::clone(&sess.expr_ctx);
+    let (names, phys) = {
+        let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
+        let lp = match builder.build(&mut pctx, &stmt) {
+            Ok(lp) => lp,
+            Err(e) => return err_out(&e),
+        };
+        if let Some(pm) = sess.privilege_manager.as_deref()
+            && let Err(p_err) = tidb_planner::core::optimizer::check_privilege(
+                &pctx.vars.active_roles,
+                pm,
+                &builder.visit_info,
+            )
+        {
+            return err_out(&p_err);
+        }
+        let names = pctx.arena.get(lp).output_names(&pctx.arena).clone();
+        let flag = builder.get_opt_flag()
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let phys = match do_optimize_plan(&mut pctx, flag, lp) {
+            Ok((phys, _)) => phys,
+            Err(e) => return err_out(&e),
+        };
+        (names, phys)
+    };
+
+    rt.block_on(async {
+        let mut eb = new_executor_builder(
+            &sess,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let e = eb.build(&mut sess, Some(&phys)).await;
+        if let Some(err) = eb.err {
+            return err_out(&err);
+        }
+        let mut e = e.expect("ShowExec built");
+        let ectx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        if let Err(err) = exec::open(&ectx, e.as_mut()).await {
+            return err_out(&err);
+        }
+        let fts: Vec<_> = e.ret_field_types().iter().map(|f| (**f).clone()).collect();
+        let mut chk = new_chunk_with_capacity(&fts, 64);
+        let mut collected: Vec<(String, Value)> = Vec::new();
+        loop {
+            if let Err(err) = exec::next(&ectx, e.as_mut(), &mut chk).await {
+                let _ = exec::close(e.as_mut()).await;
+                return err_out(&err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            let rt_schema = e.runtime_schema();
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                let mut vals = Vec::with_capacity(rt_schema.len());
+                for (c, col) in rt_schema.columns.iter().enumerate() {
+                    if r.is_null(c) {
+                        vals.push(Value::Null);
+                        continue;
+                    }
+                    match col.ret_type.get_type() {
+                        mysql::TypeTiny
+                        | mysql::TypeShort
+                        | mysql::TypeInt24
+                        | mysql::TypeLong
+                        | mysql::TypeLonglong => {
+                            if mysql::has_unsigned_flag(col.ret_type.get_flag()) {
+                                vals.push(json!(r.get_uint64(c)));
+                            } else {
+                                vals.push(json!(r.get_int64(c)));
+                            }
+                        }
+                        mysql::TypeDouble => {
+                            let f = r.get_float64(c);
+                            if f.is_finite()
+                                && f.fract() == 0.0
+                                && f >= (i64::MIN as f64)
+                                && f < (i64::MAX as f64)
+                            {
+                                vals.push(json!(f as i64));
+                            } else {
+                                vals.push(json!(f));
+                            }
+                        }
+                        mysql::TypeFloat => {
+                            let f = r.get_float32(c) as f64;
+                            if f.is_finite()
+                                && f.fract() == 0.0
+                                && f >= (i64::MIN as f64)
+                                && f < (i64::MAX as f64)
+                            {
+                                vals.push(json!(f as i64));
+                            } else {
+                                vals.push(json!(f));
+                            }
+                        }
+                        mysql::TypeDatetime | mysql::TypeTimestamp | mysql::TypeDate => {
+                            let (gt, gt_res) =
+                                r.get_time(c).go_time(&tidb_base::gostd::time::local());
+                            gt_res.expect("go_time");
+                            let gt = gt.in_loc(&utc());
+                            let norm = tidb_types::time::new_time(
+                                tidb_types::time::from_go_time(&gt),
+                                mysql::TypeDatetime,
+                                0,
+                            );
+                            vals.push(gs(&norm.string()));
+                        }
+                        _ => vals.push(gs(r.get_bytes(c))),
+                    }
+                }
+                let arr = Value::Array(vals);
+                let key = serde_json::to_string(&arr).unwrap();
+                collected.push((key, arr));
+            }
+        }
+        if let Err(err) = exec::close(e.as_mut()).await {
+            return err_out(&err);
+        }
+        collected.sort_by(|a, b| a.0.cmp(&b.0));
+        let rows: Vec<Value> = collected.into_iter().map(|(_, v)| v).collect();
+        let rt_schema = e.runtime_schema();
+        let cols: Vec<Value> = rt_schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                json!([
+                    names[i].col_name.o,
+                    col.ret_type.get_type() as i64,
+                    col.ret_type.get_flen(),
+                ])
+            })
+            .collect();
+        json!({
+            "cols": cols,
+            "rows": rows,
+        })
+    })
+}
+
 #[test]
 fn govec_show() {
     let files: Vec<String> = match std::env::var("GOVEC_SHOW_FILES") {
@@ -2513,6 +3381,7 @@ fn govec_show() {
                 "metrics_def" => replay_metrics_def(args),
                 "next_row_id" => replay_next_row_id(args),
                 "exec_bindings" => replay_exec_bindings(args),
+                "exec_stats" => replay_exec_stats(args),
                 other => panic!("unknown show govec op {other}"),
             };
             if &got != want {
