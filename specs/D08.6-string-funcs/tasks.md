@@ -20,7 +20,7 @@
 P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的块。每个函数在 tracker 的豁免表中写的是"owned by <本块>"，本块完成前要移植并由 govec 覆盖（或改为正式豁免），然后从 tracker 豁免表中删除。
 
 - [ ] P1-1 （D08.2 T9）`builtin_func_param.go`（REGEXP_* / ILIKE 的参数辅助）：`funcParam.setStrVal`、`funcParam.setIntVal`、`funcParam.setCol`、`funcParam.getCol`、`funcParam.getStringVal`、`funcParam.getIntVal`、`buildStringParam`、`buildIntParam`（留待 REGEXP / ILIKE 切片）
-- [ ] P1-2 （D08.12）`locateStringWithCollation`：LOCATE / INSTR 的按 collation 查找（纳入 **STR3b**）
+- [x] P1-2 （D08.12）`locateStringWithCollation`：LOCATE / INSTR 的按 collation 查找（纳入 **STR3b**，`crates/expression/src/util.rs::locate_string_with_collation`，已从 tracker `cast_pending_d0812.go` 移除）
 - [x] P1-3 （D08.2 T8d）govec 配方覆盖 `ColumnSubstituteImpl` 的 #53730 `LENGTH` 分支（替换进 `LENGTH(col)` 的参数时检查 collation/类型），纳入 **STR2**（govec `cast` `cprop` 源 `len53730`）
 - [ ] P1-4 （D08.1 T6c (b)）第一个带状态的签名（LIKE / REGEXP 的 `builtinFuncCache`）按 D08.1 spec §3.5 对照 Go 的 `Clone`；`builtinFuncCache.getCache` / `getOrInitCache` 随这些函数族进入 govec 覆盖清单
   - LIKE 已对照（#712）：Go 的 `Clone` 不复制 `patternCache`；tidb-rs 的 LIKE 不缓存 pattern（spec §2.1），govec `mathclone`（来源 `likeinclone`）克隆后交替求值。`builtinFuncCache` 的 govec 覆盖留给 ILIKE / REGEXP。

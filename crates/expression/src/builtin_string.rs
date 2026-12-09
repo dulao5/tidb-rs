@@ -1233,3 +1233,337 @@ pub static builtinUpperSig: SigDesc = SigDesc {
     drivers: UPPER_BIN_EVAL,
     args_fallback: crate::eval::ArgsFallback::None,
 };
+
+// ---------------------------------------------------------------------------
+// STR3b: LOCATE / POSITION, INSTR
+// ---------------------------------------------------------------------------
+
+/// Returns `string([]rune(bytes)[start..])` matching Go's UTF-8 rune decoding (each invalid
+/// byte decodes to U+FFFD).
+// glue: Go []rune(str)[pos:] helper for builtinLocate3ArgsUTF8Sig
+fn go_rune_slice_from(bytes: &[u8], start: usize) -> Vec<u8> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let byte_off = s.char_indices().nth(start).map_or(bytes.len(), |(i, _)| i);
+        return bytes[byte_off..].to_vec();
+    }
+    let mut rest = bytes;
+    let mut skipped = 0usize;
+    while skipped < start && !rest.is_empty() {
+        let (_, size) = decode_rune(rest);
+        rest = &rest[size..];
+        skipped += 1;
+    }
+    let mut out = Vec::with_capacity(rest.len());
+    let mut buf = [0u8; 4];
+    while !rest.is_empty() {
+        let (r, size) = decode_rune(rest);
+        out.extend_from_slice(r.encode_utf8(&mut buf).as_bytes());
+        rest = &rest[size..];
+    }
+    out
+}
+
+/// `locateFunctionClass`.
+#[derive(Debug)]
+pub struct LocateFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `locate`.
+pub static LOCATE_CLASS: LocateFunctionClass = LocateFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Locate,
+        min_args: 2,
+        max_args: 3,
+    },
+};
+
+/// The function class of `position` (2-arg alias of `locate`).
+pub static POSITION_CLASS: LocateFunctionClass = LocateFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Position,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for LocateFunctionClass {
+    // go: locateFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let has_start_pos = args.len() == 3;
+        let arg_tps: &[EvalType] = if has_start_pos {
+            &[ETString, ETString, ETInt]
+        } else {
+            &[ETString, ETString]
+        };
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, arg_tps)?;
+        // Locate is multibyte safe.
+        let use_binary = bf.collation_info.collation == tidb_parser::gocharset::CollationBin;
+        let sig = match (has_start_pos, use_binary) {
+            (true, true) => &builtinLocate3ArgsSig,
+            (true, false) => &builtinLocate3ArgsUTF8Sig,
+            (false, true) => &builtinLocate2ArgsSig,
+            (false, false) => &builtinLocate2ArgsUTF8Sig,
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// `evalInt` evaluates `LOCATE(substr, str)` for binary collation (byte-indexed).
+// go: builtinLocate2ArgsSig.evalInt L1
+// go: builtinLocate2ArgsSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLocate2ArgsSig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinLocate2ArgsSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn locate_2_args_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    sub_str: &[u8],
+    str_val: &[u8],
+) -> Result<Option<i64>, Error> {
+    if sub_str.is_empty() {
+        return Ok(Some(1));
+    }
+    let ret = match crate::util::find_bytes(str_val, sub_str) {
+        Some(idx) => (idx as i64) + 1,
+        None => 0,
+    };
+    Ok(Some(ret))
+}
+
+/// `builtinLocate2ArgsSig` (go-tipb `ScalarFuncSig_Locate2Args` = 7032).
+pub static builtinLocate2ArgsSig: SigDesc = SigDesc {
+    name: "builtinLocate2ArgsSig",
+    pb_code: 7032,
+    vectorized: true,
+    drivers: LOCATE_2_ARGS_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalInt` evaluates `LOCATE(substr, str)` using `locate_string_with_collation`.
+/// Uses the collation-aware path in both row and vectorized modes (R67 / #970).
+// go: builtinLocate2ArgsUTF8Sig.evalInt L1
+// go: builtinLocate2ArgsUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLocate2ArgsUTF8Sig.vecEvalInt L2 (unified collation-aware driver, R67 / #970)
+// go: builtinLocate2ArgsUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn locate_2_args_utf8_eval(
+    _ctx: &dyn EvalContext,
+    f: &impl SigView,
+    sub_str: &[u8],
+    str_val: &[u8],
+) -> Result<Option<i64>, Error> {
+    if go_rune_count(sub_str) == 0 {
+        return Ok(Some(1));
+    }
+    Ok(Some(crate::util::locate_string_with_collation(
+        str_val,
+        sub_str,
+        &f.collation_info.collation,
+    )))
+}
+
+/// `builtinLocate2ArgsUTF8Sig` (go-tipb `ScalarFuncSig_Locate2ArgsUTF8` = 7030).
+pub static builtinLocate2ArgsUTF8Sig: SigDesc = SigDesc {
+    name: "builtinLocate2ArgsUTF8Sig",
+    pb_code: 7030,
+    vectorized: true,
+    drivers: LOCATE_2_ARGS_UTF8_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalInt` evaluates `LOCATE(substr, str, pos)` for binary collation (byte-indexed).
+// go: builtinLocate3ArgsSig.evalInt L1
+// go: builtinLocate3ArgsSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLocate3ArgsSig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinLocate3ArgsSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn locate_3_args_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    sub_str: &[u8],
+    str_val: &[u8],
+    pos: i64,
+) -> Result<Option<i64>, Error> {
+    let pos = pos.wrapping_sub(1);
+    let sub_len = sub_str.len() as i64;
+    let str_len = str_val.len() as i64;
+    if pos < 0 || pos > str_len - sub_len {
+        return Ok(Some(0));
+    } else if sub_len == 0 {
+        return Ok(Some(pos + 1));
+    }
+    let slice = &str_val[pos as usize..];
+    let ret = match crate::util::find_bytes(slice, sub_str) {
+        Some(idx) => pos + (idx as i64) + 1,
+        None => 0,
+    };
+    Ok(Some(ret))
+}
+
+/// `builtinLocate3ArgsSig` (go-tipb `ScalarFuncSig_Locate3Args` = 7033).
+pub static builtinLocate3ArgsSig: SigDesc = SigDesc {
+    name: "builtinLocate3ArgsSig",
+    pb_code: 7033,
+    vectorized: true,
+    drivers: LOCATE_3_ARGS_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalInt` evaluates `LOCATE(substr, str, pos)` using `locate_string_with_collation`.
+/// Uses the collation-aware path in both row and vectorized modes (R67 / #970).
+// go: builtinLocate3ArgsUTF8Sig.evalInt L1
+// go: builtinLocate3ArgsUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLocate3ArgsUTF8Sig.vecEvalInt L2 (unified collation-aware driver, R67 / #970)
+// go: builtinLocate3ArgsUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn locate_3_args_utf8_eval(
+    _ctx: &dyn EvalContext,
+    f: &impl SigView,
+    sub_str: &[u8],
+    str_val: &[u8],
+    pos: i64,
+) -> Result<Option<i64>, Error> {
+    let coll = f.collation_info.collation.as_str();
+    let (sub_owned, str_owned);
+    let (sub_bytes, str_bytes) = if tidb_types::collate::is_ci_collation(coll) {
+        sub_owned = tidb_parser::gocharset::encoding::Encoding::UTF8.to_lower(sub_str);
+        str_owned = tidb_parser::gocharset::encoding::Encoding::UTF8.to_lower(str_val);
+        (sub_owned.as_slice(), str_owned.as_slice())
+    } else {
+        (sub_str, str_val)
+    };
+    let pos = pos.wrapping_sub(1);
+    let sub_len = go_rune_count(sub_bytes);
+    let str_len = go_rune_count(str_bytes);
+    if pos < 0 || pos > str_len - sub_len {
+        return Ok(Some(0));
+    } else if sub_len == 0 {
+        return Ok(Some(pos + 1));
+    }
+    let slice = go_rune_slice_from(str_bytes, pos as usize);
+    let idx = crate::util::locate_string_with_collation(&slice, sub_bytes, coll);
+    if idx != 0 {
+        Ok(Some(pos + idx))
+    } else {
+        Ok(Some(0))
+    }
+}
+
+/// `builtinLocate3ArgsUTF8Sig` (go-tipb `ScalarFuncSig_Locate3ArgsUTF8` = 7031).
+pub static builtinLocate3ArgsUTF8Sig: SigDesc = SigDesc {
+    name: "builtinLocate3ArgsUTF8Sig",
+    pb_code: 7031,
+    vectorized: true,
+    drivers: LOCATE_3_ARGS_UTF8_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `instrFunctionClass`.
+#[derive(Debug)]
+pub struct InstrFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `instr`.
+pub static INSTR_CLASS: InstrFunctionClass = InstrFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Instr,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for InstrFunctionClass {
+    // go: instrFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETInt,
+            &[ETString, ETString],
+        )?;
+        Arc::make_mut(&mut bf.tp).set_flen(11);
+        if bf.collation_info.collation == tidb_parser::gocharset::CollationBin {
+            Ok(bf.with_sig(&builtinInstrSig))
+        } else {
+            Ok(bf.with_sig(&builtinInstrUTF8Sig))
+        }
+    }
+}
+
+/// `evalInt` evaluates `INSTR(str, substr)` for non-binary collations.
+// go: builtinInstrUTF8Sig.evalInt L1
+// go: builtinInstrUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinInstrUTF8Sig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinInstrUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn instr_utf8_eval(
+    _ctx: &dyn EvalContext,
+    f: &impl SigView,
+    str_val: &[u8],
+    sub_str: &[u8],
+) -> Result<Option<i64>, Error> {
+    let (str_owned, sub_owned);
+    let (str_bytes, sub_bytes) =
+        if tidb_types::collate::is_ci_collation(&f.collation_info.collation) {
+            str_owned = tidb_parser::gocharset::encoding::Encoding::UTF8.to_lower(str_val);
+            sub_owned = tidb_parser::gocharset::encoding::Encoding::UTF8.to_lower(sub_str);
+            (str_owned.as_slice(), sub_owned.as_slice())
+        } else {
+            (str_val, sub_str)
+        };
+    let Some(idx) = crate::util::find_bytes(str_bytes, sub_bytes) else {
+        return Ok(Some(0));
+    };
+    Ok(Some(go_rune_count(&str_bytes[..idx]) + 1))
+}
+
+/// `builtinInstrUTF8Sig` (go-tipb `ScalarFuncSig_InstrUTF8` = 7024).
+pub static builtinInstrUTF8Sig: SigDesc = SigDesc {
+    name: "builtinInstrUTF8Sig",
+    pb_code: 7024,
+    vectorized: true,
+    drivers: INSTR_UTF8_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalInt` evaluates `INSTR(str, substr)` for binary collation (byte-indexed).
+// go: builtinInstrSig.evalInt L1
+// go: builtinInstrSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinInstrSig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinInstrSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn instr_bin_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    sub_str: &[u8],
+) -> Result<Option<i64>, Error> {
+    let Some(idx) = crate::util::find_bytes(str_val, sub_str) else {
+        return Ok(Some(0));
+    };
+    Ok(Some((idx as i64) + 1))
+}
+
+/// `builtinInstrSig` (go-tipb `ScalarFuncSig_Instr` = 7025).
+pub static builtinInstrSig: SigDesc = SigDesc {
+    name: "builtinInstrSig",
+    pb_code: 7025,
+    vectorized: true,
+    drivers: INSTR_BIN_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
