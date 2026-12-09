@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use tidb_base::mysql::{self, NotNullFlag};
 use tidb_chunk::Row;
+use tidb_parser::types::UnspecifiedLength;
 use tidb_types::datum::Datum;
 
 use crate::ast_funcs as ast;
@@ -397,6 +398,17 @@ fn fold_constant_inner(
                     return (Arc::clone(expr), is_deferred_const);
                 }
             };
+            // Go's `builtinToBase64Sig.evalString` normalizes `b.tp.Flen` to `MaxBlobWidth` when
+            // encoding succeeds (non-NULL, within `max_allowed_packet`), before `foldConstant`
+            // clones `b.tp` into `Constant.RetType` (`builtin_string.go:3578-3580`). Mirror that
+            // normalization here so `BuiltinFunc.tp` remains immutable (M-FT / M-EXPR).
+            if x.func_name.l == ast::ToBase64
+                && !value.is_null()
+                && (ret_type.get_flen() == UnspecifiedLength
+                    || ret_type.get_flen() > mysql::MaxBlobWidth)
+            {
+                ret_type.set_flen(mysql::MaxBlobWidth);
+            }
             if !has_null_arg {
                 // set right not null flag for constant value
                 if value.is_null() {

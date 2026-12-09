@@ -1019,3 +1019,18 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinIfNullJSONSig.evalJSON (pkg/ex
 rationale = "Reproducible silent wrong-result bug in Go v8.5.8 row evaluation where Go's own vecEvalJSON, the other six IFNULL types, and MySQL return the error (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream fixes builtin_control.go:1092,1111 (`if !isNull || err != nil`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- REVERSE UTF-8 vecEvalString invalid-UTF-8 SetRaw truncation bug (D08.6 STR4a, #985) ----
+
+[[ruling]]
+id = "R69"
+name = "reverse-utf8-vec-invalid-utf8-setraw-truncation"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::reverse_utf8_does_not_truncate_invalid_utf8_in_vec_mode"
+source = "#985 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.4; Constitution Art. 9.3 (Maya confirmed 2026-12-09)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinReverseUTF8Sig.vecEvalString (pkg/expression/builtin_string_vec.go:329-342) evaluates args[0] into result and overwrites each row in place via result.SetRaw(i, []byte(string(reversed))) (pkg/util/chunk/column.go:740-742: copy(c.data[start:end], bs)). Whenever an input contains invalid UTF-8 bytes, []rune(str) expands each invalid byte into 3-byte U+FFFD, so SetRaw silently truncates the reversed string to the original input byte length: `abc\\xc3(xyz` (8B) gives `zyx(\\uFFFDcba` (10B) in Go row eval but `zyx(\\uFFFDc` (8B, dropping `ba`) in Go vec eval; `a\\xffb` (3B) gives `b\\uFFFDa` (5B) in Go row eval but `b\\xef\\xbf` (3B, slicing U+FFFD mid-rune and dropping `a`) in Go vec eval; `\\xff\\xfe\\x80abc` (6B) gives `cba\\uFFFD\\uFFFD\\uFFFD` (12B) in Go row eval but `cba\\uFFFD` (6B) in Go vec eval. tidb-rs writes the reversed UTF-8 string into a fresh output buffer in both row and vector modes, matching Go's own row-eval path without truncation."
+rationale = "Reproducible silent data-truncation / mid-rune UTF-8 corruption bug in Go v8.5.8 vectorized evaluation where Go's own row-eval path returns the full reversed result (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes builtin_string_vec.go:329-342 to append to a fresh buffer instead of SetRaw in place and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

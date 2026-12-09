@@ -18,11 +18,12 @@ use std::sync::Arc;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::decode_rune;
 use tidb_base::{Error, errors, log_debug, mysql};
+use tidb_parser::ast::TrimDirectionType;
 use tidb_parser::types::{
     ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp, EvalType,
     FieldType, UnspecifiedLength,
 };
-use tidb_types::etc::{is_binary_str, is_non_binary_str};
+use tidb_types::etc::{is_binary_str, is_non_binary_str, is_type_bit};
 use tidb_types::field_type::set_bin_chs_cln_flag;
 
 use crate::ast_funcs as ast;
@@ -1565,5 +1566,1154 @@ pub static builtinInstrSig: SigDesc = SigDesc {
     pb_code: 7025,
     vectorized: true,
     drivers: INSTR_BIN_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------------------
+// STR4a: FROM_BASE64, TO_BASE64, QUOTE, REVERSE, LEFT, RIGHT, TRIM, LTRIM, RTRIM
+// ---------------------------------------------------------------------------
+
+/// `reverseBytes` reverses a byte slice in place and appends it to `out`.
+// go: reverseBytes L1
+fn reverse_bytes(origin: &[u8], out: &mut Vec<u8>) {
+    out.extend(origin.iter().rev().copied());
+}
+
+/// `reverseRunes` reverses a UTF-8 rune sequence (matching Go's `[]rune(str)` for invalid UTF-8)
+/// and appends the UTF-8 encoded result to `out`.
+// go: reverseRunes L1
+fn reverse_runes(origin: &[u8], out: &mut Vec<u8>) {
+    if let Ok(s) = std::str::from_utf8(origin) {
+        if s.is_ascii() {
+            out.extend(origin.iter().rev().copied());
+            return;
+        }
+        let mut buf = [0u8; 4];
+        for ch in s.chars().rev() {
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        return;
+    }
+    let mut runes = Vec::with_capacity(origin.len());
+    let mut rem = origin;
+    while !rem.is_empty() {
+        let (ch, width) = decode_rune(rem);
+        runes.push(ch);
+        rem = &rem[width..];
+    }
+    let mut buf = [0u8; 4];
+    for &ch in runes.iter().rev() {
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
+/// `leftFunctionClass`.
+#[derive(Debug)]
+pub struct LeftFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `left`.
+pub static LEFT_CLASS: LeftFunctionClass = LeftFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Left,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for LeftFunctionClass {
+    // go: leftFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETString,
+            &[ETString, ETInt],
+        )?;
+        let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_type.get_flen());
+        set_bin_flag_or_bin_str(&arg_type, tp);
+        let sig = if is_binary_str(&arg_type) {
+            &builtinLeftSig
+        } else {
+            &builtinLeftUTF8Sig
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// evalString evals `LEFT(str, len)` on a binary string (byte-indexed).
+// go: builtinLeftSig.evalString L1
+// go: builtinLeftSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLeftSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinLeftSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn left(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    left: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let left_len = left.clamp(0, str_val.len() as i64) as usize;
+    out.extend_from_slice(&str_val[..left_len]);
+    Ok(Some(()))
+}
+
+/// `builtinLeftSig` (go-tipb `ScalarFuncSig_Left` = 7028).
+pub static builtinLeftSig: SigDesc = SigDesc {
+    name: "builtinLeftSig",
+    pb_code: 7028,
+    vectorized: true,
+    drivers: LEFT,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// evalString evals `LEFT(str, len)` on a non-binary string (UTF-8 rune-indexed).
+// go: builtinLeftUTF8Sig.evalString L1
+// go: builtinLeftUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLeftUTF8Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinLeftUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn left_utf8(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    left: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    if left <= 0 {
+        return Ok(Some(()));
+    }
+    let left_len = left as usize;
+    if let Ok(s) = std::str::from_utf8(str_val) {
+        if s.is_ascii() {
+            let take = left_len.min(str_val.len());
+            out.extend_from_slice(&str_val[..take]);
+            return Ok(Some(()));
+        }
+        let byte_end = s
+            .char_indices()
+            .nth(left_len)
+            .map_or(str_val.len(), |(idx, _)| idx);
+        out.extend_from_slice(&str_val[..byte_end]);
+        return Ok(Some(()));
+    }
+    let mut rem = str_val;
+    let mut count = 0;
+    let mut buf = [0u8; 4];
+    while !rem.is_empty() && count < left_len {
+        let (ch, width) = decode_rune(rem);
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        rem = &rem[width..];
+        count += 1;
+    }
+    Ok(Some(()))
+}
+
+/// `builtinLeftUTF8Sig` (go-tipb `ScalarFuncSig_LeftUTF8` = 7027).
+pub static builtinLeftUTF8Sig: SigDesc = SigDesc {
+    name: "builtinLeftUTF8Sig",
+    pb_code: 7027,
+    vectorized: true,
+    drivers: LEFT_UTF8,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `rightFunctionClass`.
+#[derive(Debug)]
+pub struct RightFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `right`.
+pub static RIGHT_CLASS: RightFunctionClass = RightFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Right,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for RightFunctionClass {
+    // go: rightFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETString,
+            &[ETString, ETInt],
+        )?;
+        let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_type.get_flen());
+        set_bin_flag_or_bin_str(&arg_type, tp);
+        let sig = if is_binary_str(&arg_type) {
+            &builtinRightSig
+        } else {
+            &builtinRightUTF8Sig
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// evalString evals `RIGHT(str, len)` on a binary string (byte-indexed).
+// go: builtinRightSig.evalString L1
+// go: builtinRightSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinRightSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinRightSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn right(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    right: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let str_len = str_val.len();
+    let right_len = right.clamp(0, str_len as i64) as usize;
+    out.extend_from_slice(&str_val[str_len - right_len..]);
+    Ok(Some(()))
+}
+
+/// `builtinRightSig` (go-tipb `ScalarFuncSig_Right` = 7048).
+pub static builtinRightSig: SigDesc = SigDesc {
+    name: "builtinRightSig",
+    pb_code: 7048,
+    vectorized: true,
+    drivers: RIGHT,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// evalString evals `RIGHT(str, len)` on a non-binary string (UTF-8 rune-indexed).
+// go: builtinRightUTF8Sig.evalString L1
+// go: builtinRightUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinRightUTF8Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinRightUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn right_utf8(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    right: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    if right <= 0 {
+        return Ok(Some(()));
+    }
+    let right_len = right as usize;
+    if let Ok(s) = std::str::from_utf8(str_val) {
+        if s.is_ascii() {
+            let take = right_len.min(str_val.len());
+            out.extend_from_slice(&str_val[str_val.len() - take..]);
+            return Ok(Some(()));
+        }
+        let total = s.chars().count();
+        let take = right_len.min(total);
+        let skip = total - take;
+        let byte_start = if skip == 0 {
+            0
+        } else {
+            s.char_indices()
+                .nth(skip)
+                .map_or(str_val.len(), |(idx, _)| idx)
+        };
+        out.extend_from_slice(&str_val[byte_start..]);
+        return Ok(Some(()));
+    }
+    let mut runes = Vec::with_capacity(str_val.len());
+    let mut rem = str_val;
+    while !rem.is_empty() {
+        let (ch, width) = decode_rune(rem);
+        runes.push(ch);
+        rem = &rem[width..];
+    }
+    let take = right_len.min(runes.len());
+    let mut buf = [0u8; 4];
+    for &ch in &runes[runes.len() - take..] {
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    Ok(Some(()))
+}
+
+/// `builtinRightUTF8Sig` (go-tipb `ScalarFuncSig_RightUTF8` = 7047).
+pub static builtinRightUTF8Sig: SigDesc = SigDesc {
+    name: "builtinRightUTF8Sig",
+    pb_code: 7047,
+    vectorized: true,
+    drivers: RIGHT_UTF8,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `reverseFunctionClass`.
+#[derive(Debug)]
+pub struct ReverseFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `reverse`.
+pub static REVERSE_CLASS: ReverseFunctionClass = ReverseFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Reverse,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for ReverseFunctionClass {
+    // go: reverseFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let arg_tp = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_tp.get_flen());
+        add_bin_flag(tp);
+        let sig = if is_binary_str(&arg_tp) || is_type_bit(&arg_tp) {
+            &builtinReverseSig
+        } else {
+            &builtinReverseUTF8Sig
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// evalString evals `REVERSE(str)` on a binary/bit string (byte-reversed).
+// go: builtinReverseSig.evalString L1
+// go: builtinReverseSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinReverseSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinReverseSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn reverse(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    reverse_bytes(str_val, out);
+    Ok(Some(()))
+}
+
+/// `builtinReverseSig` (go-tipb `ScalarFuncSig_Reverse` = 7046).
+pub static builtinReverseSig: SigDesc = SigDesc {
+    name: "builtinReverseSig",
+    pb_code: 7046,
+    vectorized: true,
+    drivers: REVERSE,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// evalString evals `REVERSE(str)` on a non-binary string (UTF-8 rune-reversed).
+// go: builtinReverseUTF8Sig.evalString L1
+// go: builtinReverseUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinReverseUTF8Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinReverseUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn reverse_utf8(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    reverse_runes(str_val, out);
+    Ok(Some(()))
+}
+
+/// `builtinReverseUTF8Sig` (go-tipb `ScalarFuncSig_ReverseUTF8` = 7045).
+pub static builtinReverseUTF8Sig: SigDesc = SigDesc {
+    name: "builtinReverseUTF8Sig",
+    pb_code: 7045,
+    vectorized: true,
+    drivers: REVERSE_UTF8,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// Strips leading ASCII `' '` bytes (Go `strings.TrimLeft(s, " ")`).
+// glue: Go strings.TrimLeft(s, spaceChars) helper
+#[inline]
+fn trim_left_spaces(mut s: &[u8]) -> &[u8] {
+    while let Some(rest) = s.strip_prefix(b" ") {
+        s = rest;
+    }
+    s
+}
+
+/// Strips trailing ASCII `' '` bytes (Go `strings.TrimRight(s, " ")`).
+// glue: Go strings.TrimRight(s, spaceChars) helper
+#[inline]
+fn trim_right_spaces(mut s: &[u8]) -> &[u8] {
+    while let Some(rest) = s.strip_suffix(b" ") {
+        s = rest;
+    }
+    s
+}
+
+/// `trimLeft` repeatedly strips prefix `remstr` from `str_val`.
+// go: trimLeft L1
+fn trim_left<'a>(mut str_val: &'a [u8], remstr: &[u8]) -> &'a [u8] {
+    if remstr.is_empty() {
+        return str_val;
+    }
+    while let Some(rest) = str_val.strip_prefix(remstr) {
+        str_val = rest;
+    }
+    str_val
+}
+
+/// `trimRight` repeatedly strips suffix `remstr` from `str_val`.
+// go: trimRight L1
+fn trim_right<'a>(mut str_val: &'a [u8], remstr: &[u8]) -> &'a [u8] {
+    if remstr.is_empty() {
+        return str_val;
+    }
+    while let Some(rest) = str_val.strip_suffix(remstr) {
+        str_val = rest;
+    }
+    str_val
+}
+
+/// `trimFunctionClass`.
+#[derive(Debug)]
+pub struct TrimFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `trim`.
+pub static TRIM_CLASS: TrimFunctionClass = TrimFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Trim,
+        min_args: 1,
+        max_args: 3,
+    },
+};
+
+impl FunctionClass for TrimFunctionClass {
+    // go: trimFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        match args.len() {
+            1 => {
+                let mut bf = new_base_builtin_func_with_tp(
+                    ctx,
+                    self.base.func_name,
+                    args,
+                    ETString,
+                    &[ETString],
+                )?;
+                let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+                let tp = Arc::make_mut(&mut bf.tp);
+                tp.set_flen(arg_type.get_flen());
+                set_bin_flag_or_bin_str(&arg_type, tp);
+                Ok(bf.with_sig(&builtinTrim1ArgSig))
+            }
+            2 => {
+                let mut bf = new_base_builtin_func_with_tp(
+                    ctx,
+                    self.base.func_name,
+                    args,
+                    ETString,
+                    &[ETString, ETString],
+                )?;
+                let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+                let tp = Arc::make_mut(&mut bf.tp);
+                // Go's 2-arg TRIM intentionally does not call bf.tp.SetFlen(argType.GetFlen()).
+                set_bin_flag_or_bin_str(&arg_type, tp);
+                Ok(bf.with_sig(&builtinTrim2ArgsSig))
+            }
+            3 => {
+                let mut bf = new_base_builtin_func_with_tp(
+                    ctx,
+                    self.base.func_name,
+                    args,
+                    ETString,
+                    &[ETString, ETString, ETInt],
+                )?;
+                let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+                let tp = Arc::make_mut(&mut bf.tp);
+                tp.set_flen(arg_type.get_flen());
+                set_bin_flag_or_bin_str(&arg_type, tp);
+                Ok(bf.with_sig(&builtinTrim3ArgsSig))
+            }
+            _ => {
+                self.base.verify_args(&args)?;
+                unreachable!("verify_args enforces 1..=3 args for trim")
+            }
+        }
+    }
+}
+
+/// evalString evals `TRIM(str)`.
+// go: builtinTrim1ArgSig.evalString L1
+// go: builtinTrim1ArgSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTrim1ArgSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinTrim1ArgSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn trim_1_arg(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    out.extend_from_slice(trim_right_spaces(trim_left_spaces(str_val)));
+    Ok(Some(()))
+}
+
+/// `builtinTrim1ArgSig` (go-tipb `ScalarFuncSig_Trim1Arg` = 7059).
+pub static builtinTrim1ArgSig: SigDesc = SigDesc {
+    name: "builtinTrim1ArgSig",
+    pb_code: 7059,
+    vectorized: true,
+    drivers: TRIM_1_ARG,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// evalString evals `TRIM(str, remstr)`.
+// go: builtinTrim2ArgsSig.evalString L1
+// go: builtinTrim2ArgsSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTrim2ArgsSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinTrim2ArgsSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn trim_2_args(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    remstr: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let trimmed = trim_right(trim_left(str_val, remstr), remstr);
+    out.extend_from_slice(trimmed);
+    Ok(Some(()))
+}
+
+/// `builtinTrim2ArgsSig` (go-tipb `ScalarFuncSig_Trim2Args` = 7060).
+pub static builtinTrim2ArgsSig: SigDesc = SigDesc {
+    name: "builtinTrim2ArgsSig",
+    pb_code: 7060,
+    vectorized: true,
+    drivers: TRIM_2_ARGS,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// evalString evals `TRIM(str, remstr, direction)`.
+// go: builtinTrim3ArgsSig.evalString L1
+// go: builtinTrim3ArgsSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTrim3ArgsSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinTrim3ArgsSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn trim_3_args(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    remstr: &[u8],
+    direction: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    const LEADING: i64 = TrimDirectionType::Leading as i64;
+    const TRAILING: i64 = TrimDirectionType::Trailing as i64;
+    let trimmed = match direction {
+        LEADING => trim_left(str_val, remstr),
+        TRAILING => trim_right(str_val, remstr),
+        _ => trim_right(trim_left(str_val, remstr), remstr),
+    };
+    out.extend_from_slice(trimmed);
+    Ok(Some(()))
+}
+
+/// `builtinTrim3ArgsSig` (go-tipb `ScalarFuncSig_Trim3Args` = 7061).
+pub static builtinTrim3ArgsSig: SigDesc = SigDesc {
+    name: "builtinTrim3ArgsSig",
+    pb_code: 7061,
+    vectorized: true,
+    drivers: TRIM_3_ARGS,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `lTrimFunctionClass`.
+#[derive(Debug)]
+pub struct LTrimFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `ltrim`.
+pub static LTRIM_CLASS: LTrimFunctionClass = LTrimFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::LTrim,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for LTrimFunctionClass {
+    // go: lTrimFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_type.get_flen());
+        set_bin_flag_or_bin_str(&arg_type, tp);
+        Ok(bf.with_sig(&builtinLTrimSig))
+    }
+}
+
+/// evalString evals `LTRIM(str)`.
+// go: builtinLTrimSig.evalString L1
+// go: builtinLTrimSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLTrimSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinLTrimSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn ltrim(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    out.extend_from_slice(trim_left_spaces(str_val));
+    Ok(Some(()))
+}
+
+/// `builtinLTrimSig` (go-tipb `ScalarFuncSig_LTrim` = 7026).
+pub static builtinLTrimSig: SigDesc = SigDesc {
+    name: "builtinLTrimSig",
+    pb_code: 7026,
+    vectorized: true,
+    drivers: LTRIM,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `rTrimFunctionClass`.
+#[derive(Debug)]
+pub struct RTrimFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `rtrim`.
+pub static RTRIM_CLASS: RTrimFunctionClass = RTrimFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::RTrim,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for RTrimFunctionClass {
+    // go: rTrimFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(arg_type.get_flen());
+        set_bin_flag_or_bin_str(&arg_type, tp);
+        Ok(bf.with_sig(&builtinRTrimSig))
+    }
+}
+
+/// evalString evals `RTRIM(str)`.
+// go: builtinRTrimSig.evalString L1
+// go: builtinRTrimSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinRTrimSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinRTrimSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn rtrim(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    out.extend_from_slice(trim_right_spaces(str_val));
+    Ok(Some(()))
+}
+
+/// `builtinRTrimSig` (go-tipb `ScalarFuncSig_RTrim` = 7042).
+pub static builtinRTrimSig: SigDesc = SigDesc {
+    name: "builtinRTrimSig",
+    pb_code: 7042,
+    vectorized: true,
+    drivers: RTRIM,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `quoteFunctionClass`.
+#[derive(Debug)]
+pub struct QuoteFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `quote`.
+pub static QUOTE_CLASS: QuoteFunctionClass = QuoteFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Quote,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for QuoteFunctionClass {
+    // go: quoteFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let arg_type = bf.args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let tp = Arc::make_mut(&mut bf.tp);
+        set_bin_flag_or_bin_str(&arg_type, tp);
+        let flen = arg_type.get_flen();
+        let new_flen = if flen == UnspecifiedLength {
+            UnspecifiedLength
+        } else {
+            2 * flen + 2
+        };
+        tp.set_flen(new_flen);
+        if tp.get_flen() > mysql::MaxBlobWidth {
+            tp.set_flen(mysql::MaxBlobWidth);
+        }
+        Ok(bf.with_sig(&builtinQuoteSig))
+    }
+}
+
+/// `Quote` produces a SQL single-quoted string with `\\`, `\'`, `\0`, and `\032` (`\Z`) escaped,
+/// iterating over runes (mapping invalid UTF-8 bytes to `U+FFFD` as in Go's `[]rune(str)`).
+// go: Quote L1
+pub fn quote_into(str_val: &[u8], out: &mut Vec<u8>) {
+    out.push(b'\'');
+    let mut write_rune = |ch: char| match ch {
+        '\\' | '\'' => {
+            out.push(b'\\');
+            out.push(ch as u8);
+        }
+        '\0' => out.extend_from_slice(b"\\0"),
+        '\x1a' => out.extend_from_slice(b"\\Z"),
+        _ => {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    };
+    if let Ok(s) = std::str::from_utf8(str_val) {
+        for ch in s.chars() {
+            write_rune(ch);
+        }
+    } else {
+        let mut rem = str_val;
+        while !rem.is_empty() {
+            let (ch, width) = decode_rune(rem);
+            write_rune(ch);
+            rem = &rem[width..];
+        }
+    }
+    out.push(b'\'');
+}
+
+/// evalString evals `QUOTE(str)`. When `str` is NULL, returns `"NULL"` (non-NULL).
+// go: builtinQuoteSig.evalString L1
+// go: builtinQuoteSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinQuoteSig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinQuoteSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String))]
+pub fn quote(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(str_val) = args.string(ctx, 0)? else {
+        out.extend_from_slice(b"NULL");
+        return Ok(Some(()));
+    };
+    quote_into(&str_val, out);
+    Ok(Some(()))
+}
+
+/// `builtinQuoteSig` (go-tipb `ScalarFuncSig_Quote` = 7041).
+pub static builtinQuoteSig: SigDesc = SigDesc {
+    name: "builtinQuoteSig",
+    pb_code: 7041,
+    vectorized: true,
+    drivers: QUOTE,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `fromBase64FunctionClass`.
+#[derive(Debug)]
+pub struct FromBase64FunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `from_base64`.
+pub static FROM_BASE64_CLASS: FromBase64FunctionClass = FromBase64FunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::FromBase64,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for FromBase64FunctionClass {
+    // go: fromBase64FunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let arg_flen = bf.args[0].get_type(&*eval_ctx).get_flen();
+        let tp = Arc::make_mut(&mut bf.tp);
+        if arg_flen == UnspecifiedLength {
+            tp.set_flen(UnspecifiedLength);
+        } else {
+            tp.set_flen(arg_flen * 3);
+            if tp.get_flen() > mysql::MaxBlobWidth {
+                tp.set_flen(mysql::MaxBlobWidth);
+            }
+        }
+        set_bin_chs_cln_flag(tp);
+        bf.extra = SigExtra::MaxAllowedPacket {
+            max_allowed_packet: eval_ctx.get_max_allowed_packet(),
+        };
+        Ok(bf.with_sig(&builtinFromBase64Sig))
+    }
+}
+
+/// `base64NeededDecodedLength` returns the base64 decoded byte length, or `-1` on overflow.
+// go: base64NeededDecodedLength L1
+fn base64_needed_decoded_length(n: isize) -> isize {
+    if n > isize::MAX / 3 {
+        return -1;
+    }
+    n * 3 / 4
+}
+
+/// Standard base64 decode lookup table (0xff = invalid).
+// glue: Go encoding/base64.StdEncoding decode map
+const BASE64_DECODE_MAP: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut i = 0;
+    while i < 64 {
+        table[alphabet[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+/// Decodes standard base64 matching Go's `fromBase64` (`strings.ReplaceAll` of `\t` and `' '`
+/// followed by `base64.StdEncoding.DecodeString`, which ignores `\r`/`\n`, requires `=` padding,
+/// and does not reject non-zero trailing bits). Returns `false` on corrupt input.
+// glue: Go encoding/base64.StdEncoding.DecodeString after stripping '\t' and ' '
+fn decode_base64_std(src: &[u8], out: &mut Vec<u8>) -> bool {
+    let start_len = out.len();
+    let mut si = 0;
+    let is_ignored = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    while si < src.len() {
+        let mut dbuf = [0u8; 4];
+        let mut dlen = 4usize;
+        let mut j = 0usize;
+        let mut padded = false;
+        while j < 4 {
+            if si == src.len() {
+                if j == 0 {
+                    return true;
+                }
+                out.truncate(start_len);
+                return false;
+            }
+            let b = src[si];
+            si += 1;
+            let v = BASE64_DECODE_MAP[b as usize];
+            if v != 0xff {
+                dbuf[j] = v;
+                j += 1;
+                continue;
+            }
+            if is_ignored(b) {
+                continue;
+            }
+            if b != b'=' {
+                out.truncate(start_len);
+                return false;
+            }
+            // Padding '=' reached.
+            match j {
+                0 | 1 => {
+                    out.truncate(start_len);
+                    return false;
+                }
+                2 => {
+                    while si < src.len() && is_ignored(src[si]) {
+                        si += 1;
+                    }
+                    if si == src.len() || src[si] != b'=' {
+                        out.truncate(start_len);
+                        return false;
+                    }
+                    si += 1;
+                }
+                _ => {} // j == 3: single '=' already consumed.
+            }
+            while si < src.len() && is_ignored(src[si]) {
+                si += 1;
+            }
+            if si < src.len() {
+                out.truncate(start_len);
+                return false;
+            }
+            dlen = j;
+            padded = true;
+            break;
+        }
+        let val = ((dbuf[0] as u32) << 18)
+            | ((dbuf[1] as u32) << 12)
+            | ((dbuf[2] as u32) << 6)
+            | (dbuf[3] as u32);
+        match dlen {
+            4 => {
+                out.push((val >> 16) as u8);
+                out.push((val >> 8) as u8);
+                out.push(val as u8);
+            }
+            3 => {
+                out.push((val >> 16) as u8);
+                out.push((val >> 8) as u8);
+            }
+            2 => {
+                out.push((val >> 16) as u8);
+            }
+            _ => unreachable!(),
+        }
+        if padded {
+            break;
+        }
+    }
+    true
+}
+
+/// evalString evals `FROM_BASE64(str)`.
+// go: builtinFromBase64Sig.evalString L1
+// go: builtinFromBase64Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinFromBase64Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinFromBase64Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn from_base64(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let need_decode_len = base64_needed_decoded_length(str_val.len() as isize);
+    if need_decode_len == -1 {
+        return Ok(None);
+    }
+    let max_allowed_packet = max_allowed_packet_of(f);
+    if need_decode_len > max_allowed_packet as isize {
+        handle_allowed_packet_overflowed(ctx, "from_base64", max_allowed_packet)?;
+        return Ok(None);
+    }
+    if !decode_base64_std(str_val, out) {
+        return Ok(None);
+    }
+    Ok(Some(()))
+}
+
+/// `builtinFromBase64Sig` (go-tipb `ScalarFuncSig_FromBase64` = 7019).
+pub static builtinFromBase64Sig: SigDesc = SigDesc {
+    name: "builtinFromBase64Sig",
+    pb_code: 7019,
+    vectorized: true,
+    drivers: FROM_BASE64,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `toBase64FunctionClass`.
+#[derive(Debug)]
+pub struct ToBase64FunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `to_base64`.
+pub static TO_BASE64_CLASS: ToBase64FunctionClass = ToBase64FunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::ToBase64,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for ToBase64FunctionClass {
+    // go: toBase64FunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let (chs, cln) = ctx.get_charset_info();
+        let eval_ctx = ctx.get_eval_ctx();
+        let arg_flen = bf.args[0].get_type(&*eval_ctx).get_flen();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_charset(&chs);
+        tp.set_collate(&cln);
+        if arg_flen == UnspecifiedLength {
+            tp.set_flen(UnspecifiedLength);
+        } else {
+            tp.set_flen(base64_needed_encoded_length(arg_flen));
+        }
+        bf.extra = SigExtra::MaxAllowedPacket {
+            max_allowed_packet: eval_ctx.get_max_allowed_packet(),
+        };
+        Ok(bf.with_sig(&builtinToBase64Sig))
+    }
+}
+
+/// `base64NeededEncodedLength` returns the base64 encoded length (including `\n` line breaks
+/// every 76 characters), or `-1` on overflow.
+// go: base64NeededEncodedLength L1
+fn base64_needed_encoded_length(n: isize) -> isize {
+    #[cfg(target_pointer_width = "64")]
+    const MAX_N: isize = 6_827_690_988_321_067_803;
+    #[cfg(target_pointer_width = "32")]
+    const MAX_N: isize = 1_589_695_686;
+    if n > MAX_N {
+        return -1;
+    }
+    let length = (n + 2) / 3 * 4;
+    length + (length - 1) / 76
+}
+
+/// `splitToSubN` appends `s` to `out` with `'\n'` inserted every `n` bytes (for ASCII base64
+/// output, every `n` runes equals every `n` bytes).
+// go: splitToSubN L1
+fn split_to_sub_n(mut s: &[u8], n: usize, out: &mut Vec<u8>) {
+    while s.len() > n {
+        out.extend_from_slice(&s[..n]);
+        out.push(b'\n');
+        s = &s[n..];
+    }
+    out.extend_from_slice(s);
+}
+
+/// Encodes `src` using standard base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=` padding).
+// glue: Go encoding/base64.StdEncoding.EncodeToString
+fn encode_base64_std(src: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut dst = Vec::with_capacity(src.len().div_ceil(3) * 4);
+    let (chunks, rem) = src.as_chunks::<3>();
+    for c in chunks {
+        let v = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        dst.push(ALPHABET[((v >> 18) & 0x3f) as usize]);
+        dst.push(ALPHABET[((v >> 12) & 0x3f) as usize]);
+        dst.push(ALPHABET[((v >> 6) & 0x3f) as usize]);
+        dst.push(ALPHABET[(v & 0x3f) as usize]);
+    }
+    match rem.len() {
+        1 => {
+            let v = (rem[0] as u32) << 16;
+            dst.push(ALPHABET[((v >> 18) & 0x3f) as usize]);
+            dst.push(ALPHABET[((v >> 12) & 0x3f) as usize]);
+            dst.push(b'=');
+            dst.push(b'=');
+        }
+        2 => {
+            let v = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            dst.push(ALPHABET[((v >> 18) & 0x3f) as usize]);
+            dst.push(ALPHABET[((v >> 12) & 0x3f) as usize]);
+            dst.push(ALPHABET[((v >> 6) & 0x3f) as usize]);
+            dst.push(b'=');
+        }
+        _ => {}
+    }
+    dst
+}
+
+/// evalString evals `TO_BASE64(str)`.
+///
+/// Note: per `N13` §8 (`M-FT` / `M-EXPR`), `BuiltinFunc.tp` is immutable during evaluation; the
+/// `MaxBlobWidth` flen normalization that Go performs on `b.tp` during evaluation is mirrored in
+/// `constant_fold.rs` when folding `ast::ToBase64` so folded and unfolded outputs match Go 100%.
+// go: builtinToBase64Sig.evalString L1
+// go: builtinToBase64Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinToBase64Sig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinToBase64Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn to_base64(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let need_encode_len = base64_needed_encoded_length(str_val.len() as isize);
+    if need_encode_len == -1 {
+        return Ok(None);
+    }
+    let max_allowed_packet = max_allowed_packet_of(f);
+    if need_encode_len > max_allowed_packet as isize {
+        handle_allowed_packet_overflowed(ctx, "to_base64", max_allowed_packet)?;
+        return Ok(None);
+    }
+    let encoded = encode_base64_std(str_val);
+    if encoded.len() > 76 {
+        split_to_sub_n(&encoded, 76, out);
+    } else {
+        out.extend_from_slice(&encoded);
+    }
+    Ok(Some(()))
+}
+
+/// `builtinToBase64Sig` (go-tipb `ScalarFuncSig_ToBase64` = 7058).
+pub static builtinToBase64Sig: SigDesc = SigDesc {
+    name: "builtinToBase64Sig",
+    pb_code: 7058,
+    vectorized: true,
+    drivers: TO_BASE64,
     args_fallback: crate::eval::ArgsFallback::None,
 };

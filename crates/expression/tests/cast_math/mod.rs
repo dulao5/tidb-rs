@@ -60,6 +60,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zlocate.go`: batch 1's "arbuild" under its own op name;
         // their clones are "mathclone" records.
         "locatebuild" => super::cast_arith::exec("arbuild", p),
+        // FROM_BASE64 / TO_BASE64 / QUOTE / REVERSE / LEFT / RIGHT / TRIM / LTRIM / RTRIM
+        // (the string functions, D08.6 STR4a), `govec/domains/cast_zstr4a.go`: batch 1's
+        // "arbuild" under its own op name; their clones are "mathclone" records.
+        "strutilbuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
