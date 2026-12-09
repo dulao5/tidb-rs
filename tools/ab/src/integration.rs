@@ -109,6 +109,12 @@ struct Conn {
     prepared: BTreeMap<String, bool>,
     /// Prepared statement name -> its text, when literal (an EXECUTE is classified by it).
     prepared_text: BTreeMap<String, String>,
+    /// Prepared statement names whose latest `PREPARE` succeeded on A but was rejected by B:
+    /// `name -> (line, sql)`. While present, `EXECUTE <name>` is skipped (`REJECTED_PREPARE`)
+    /// so B does not run against a missing (`8111`) or stale prior (`8112` / wrong-query)
+    /// prepared statement. Cleared when a subsequent `PREPARE <name>` succeeds on both sides
+    /// or `DEALLOCATE PREPARE` / `DROP PREPARE <name>` succeeds on A.
+    prepared_diverged: BTreeMap<String, (usize, String)>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
     /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
@@ -868,6 +874,7 @@ impl Runner<'_> {
             autocommit_off: false,
             prepared: BTreeMap::new(),
             prepared_text: BTreeMap::new(),
+            prepared_diverged: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
             hypo_indexes: BTreeMap::new(),
             set_roles: BTreeMap::new(),
@@ -1078,18 +1085,8 @@ impl Runner<'_> {
         if !a_failed && let Some(db) = mysqltest::use_target(sql) {
             conn.db = db;
         }
-        let exec_text = sql
-            .split_whitespace()
-            .next()
-            .filter(|w| w.eq_ignore_ascii_case("execute"))
-            .and_then(|_| sql.split_whitespace().nth(1))
-            .and_then(|n| {
-                conn.prepared_text.get(
-                    &n.trim_end_matches(';')
-                        .trim_matches('`')
-                        .to_ascii_lowercase(),
-                )
-            })
+        let exec_text = mysqltest::execute_name(sql)
+            .and_then(|n| conn.prepared_text.get(&n))
             .cloned();
         let class_sql_for_stats = exec_text.as_deref().unwrap_or(sql);
 
@@ -1241,6 +1238,9 @@ impl Runner<'_> {
                         Some(t) => conn.prepared_text.insert(name, t),
                         None => conn.prepared_text.remove(&name),
                     };
+                } else if let Some(name) = mysqltest::deallocate_name(sql) {
+                    conn.prepared.remove(&name);
+                    conn.prepared_text.remove(&name);
                 }
                 conn.a.log_session(sql);
                 if conn.b_login.is_some() {
@@ -1280,6 +1280,7 @@ impl Runner<'_> {
                     b_failed,
                     &agree,
                 );
+                track_prepared_divergence(&mut conn.prepared_diverged, line, sql, b_failed);
                 if b_failed {
                     counts.b_set_rejected += 1;
                     if mysqltest::is_use(sql) {
@@ -1427,6 +1428,25 @@ impl Runner<'_> {
                     out.kind = "local temporary table".into();
                     return out;
                 }
+                if let Some(name) = mysqltest::execute_name(sql)
+                    && let Some((at, stmt)) = conn.prepared_diverged.get(&name)
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = REJECTED_PREPARE.into();
+                    out.detail = format!(
+                        "B rejected PREPARE `{name}`: `{}` (line {at})",
+                        truncate(stmt, 120)
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({
+                            "kind": REJECTED_PREPARE,
+                            "detail": out.detail,
+                            "cause": {"line": at, "sql": stmt, "stmt": name},
+                        }),
+                    ));
+                    return out;
+                }
                 if let Some(target) = mysqltest::show_reads_hypo_indexes(sql, &conn.db)
                     && let Some((idx, (at, stmt))) =
                         conn.hypo_indexes.get(&target).and_then(|m| m.iter().next())
@@ -1499,12 +1519,8 @@ impl Runner<'_> {
                 rewrite(&mut oa, p);
                 rewrite(&mut ob, p);
                 // An EXECUTE is classified by its prepared text.
-                let exec_text = sql
-                    .split_whitespace()
-                    .next()
-                    .filter(|w| w.eq_ignore_ascii_case("execute"))
-                    .and_then(|_| sql.split_whitespace().nth(1))
-                    .and_then(|n| conn.prepared_text.get(&n.to_ascii_lowercase()));
+                let exec_text =
+                    mysqltest::execute_name(sql).and_then(|n| conn.prepared_text.get(&n));
                 let class_sql = exec_text.map_or(sql, String::as_str);
                 let cols = match &oa {
                     Outcome::Rows { columns, .. } => columns.clone(),
@@ -1875,6 +1891,10 @@ const SESSION_BINDING: &str = "session binding";
 /// an active session-local `HYPO INDEX` created on A only.
 const HYPO_INDEX: &str = "hypo index";
 
+/// Skip kind of an `EXECUTE <name>` whose latest `PREPARE <name>` succeeded on A but was rejected
+/// by B (so B either lacks `<name>` or still holds an older statement under that name).
+const REJECTED_PREPARE: &str = "rejected prepare";
+
 /// Skip kind of a read B's session would answer differently (a result-affecting setting B
 /// rejected, or a plan-source read after plan-only state B lacks).
 const SESSION_DIVERGED: &str = "session diverged";
@@ -1918,6 +1938,26 @@ fn track_divergence(
         } else {
             map.remove(&var);
         }
+    }
+}
+
+/// After a session statement A succeeded on: records a prepared statement name when B rejected its
+/// `PREPARE`, and forgets it once a later `PREPARE` succeeds on both sides or `DEALLOCATE PREPARE`
+/// / `DROP PREPARE` removes it on A.
+fn track_prepared_divergence(
+    prepared_diverged: &mut BTreeMap<String, (usize, String)>,
+    line: usize,
+    sql: &str,
+    b_failed: bool,
+) {
+    if let Some((name, _)) = mysqltest::prepare_parts(sql) {
+        if b_failed {
+            prepared_diverged.insert(name, (line, sql.to_string()));
+        } else {
+            prepared_diverged.remove(&name);
+        }
+    } else if let Some(name) = mysqltest::deallocate_name(sql) {
+        prepared_diverged.remove(&name);
     }
 }
 
@@ -2437,5 +2477,42 @@ mod tests {
             Some(&wa_bind),
             Some(&wb_empty),
         ));
+    }
+
+    #[test]
+    fn prepared_divergence_tracks_rejected_reprepare_and_deallocate() {
+        let mut div = BTreeMap::new();
+
+        // 1. PREPARE succeeds on both A and B -> not diverged.
+        track_prepared_divergence(&mut div, 10, "PREPARE s1 FROM 'SELECT ?'", false);
+        assert!(div.is_empty());
+
+        // 2. Re-PREPARE of the same name fails on B (leaving stale s1 on B) -> marked diverged.
+        track_prepared_divergence(&mut div, 20, "PREPARE `S1` FROM 'SELECT IF(?, 1, 0)'", true);
+        assert_eq!(
+            div.get("s1"),
+            Some(&(20, "PREPARE `S1` FROM 'SELECT IF(?, 1, 0)'".to_string()))
+        );
+
+        // 3. Another prepared statement succeeding on both sides does not clear s1.
+        track_prepared_divergence(&mut div, 25, "PREPARE s2 FROM 'SELECT 1'", false);
+        assert!(div.contains_key("s1"));
+        assert!(!div.contains_key("s2"));
+
+        // 4. Later PREPARE of s1 succeeding on both sides clears the divergence.
+        track_prepared_divergence(&mut div, 30, "PREPARE s1 FROM 'SELECT ? + 1'", false);
+        assert!(div.is_empty());
+
+        // 5. Rejected PREPARE followed by DEALLOCATE PREPARE / DROP PREPARE clears the entry
+        //    even when B returns 8111 (b_failed = true) because s3 was never registered on B.
+        track_prepared_divergence(&mut div, 40, "PREPARE s3 FROM 'SELECT SLEEP(?)'", true);
+        assert!(div.contains_key("s3"));
+        track_prepared_divergence(&mut div, 45, "DEALLOCATE PREPARE s3", true);
+        assert!(div.is_empty());
+
+        track_prepared_divergence(&mut div, 50, "PREPARE s4 FROM 'SELECT SLEEP(?)'", true);
+        assert!(div.contains_key("s4"));
+        track_prepared_divergence(&mut div, 55, "DROP PREPARE `S4`", true);
+        assert!(div.is_empty());
     }
 }
