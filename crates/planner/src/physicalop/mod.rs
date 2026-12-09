@@ -93,6 +93,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::TableScan
         | PhysicalKind::IndexReader
         | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::IndexMergeReader
         | PhysicalKind::IndexScan
         | PhysicalKind::LocalIndexLookUp => true,
         PhysicalKind::TableDual

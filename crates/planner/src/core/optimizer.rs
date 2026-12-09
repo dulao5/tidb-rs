@@ -614,6 +614,51 @@ pub(crate) fn rewrite_index_look_up_plans(
     Ok(())
 }
 
+/// Applies `f_partial` to each `partial_plan` and `f_table` to `table_plan` of a
+/// `PhysicalIndexMergeReader`, clearing `partial_plans_flat` and `table_plans` first so the
+/// reader's sub-plans stay uniquely owned and rebuilding them afterwards (N1 §3.4).
+// glue: N1 §3.4 (in-place mutation of PhysicalIndexMergeReader.partialPlans / tablePlan)
+pub(crate) fn rewrite_index_merge_plans(
+    plan: &mut PhysicalPlanRef,
+    mut f_partial: impl FnMut(PhysicalPlanRef) -> Result<PhysicalPlanRef, Error>,
+    f_table: impl FnOnce(PhysicalPlanRef) -> Result<PhysicalPlanRef, Error>,
+) -> Result<(), Error> {
+    let (partial_plans, table_plan) = {
+        let imr = make_mut_plan(plan)
+            .as_any_mut()
+            .downcast_mut::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+            .expect("a PhysicalIndexMergeReader");
+        imr.partial_plans_flat.clear();
+        imr.table_plans.clear();
+        (
+            std::mem::take(&mut imr.partial_plans),
+            imr.table_plan.take(),
+        )
+    };
+    let mut new_partials = Vec::with_capacity(partial_plans.len());
+    for pp in partial_plans {
+        new_partials.push(f_partial(pp)?);
+    }
+    let new_table = match table_plan {
+        Some(tp) => Some(f_table(tp)?),
+        None => None,
+    };
+    let imr = make_mut_plan(plan)
+        .as_any_mut()
+        .downcast_mut::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+        .expect("a PhysicalIndexMergeReader");
+    imr.partial_plans_flat = new_partials
+        .iter()
+        .map(flatten_list_push_down_plan)
+        .collect();
+    imr.partial_plans = new_partials;
+    if let Some(tp) = new_table {
+        imr.table_plans = flatten_list_push_down_plan(&tp);
+        imr.table_plan = Some(tp);
+    }
+    Ok(())
+}
+
 /// `postOptimize`: the passes over the physical plan, in Go's order.
 // go: postOptimize L1 [M-CTX]
 pub fn post_optimize(
@@ -960,10 +1005,9 @@ fn setup_fine_grained_shuffle(plan: &PhysicalPlanRef) {
 /// see comments in PhysicalPlan for details.
 ///
 /// Probe parents are records of the parent's type and outer child (`ProbeParent`, not the
-/// parent's `Arc`: see the optimizer spec D09.13). The index merge reader is not ported, so
-/// its arm is absent.
-// go: propagateProbeParents L2 (the index merge reader arm comes with that operator; a parent is recorded as its type and outer child)
-fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbeParent]) {
+/// parent's `Arc`: see the optimizer spec D09.13).
+// go: propagateProbeParents L1 [M-PLAN]
+pub(crate) fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbeParent]) {
     if plan.base_physical().probe_parents().is_empty() && probe_parents.is_empty() {
         // Go's SetProbeParents(nil) on a node that has none: nothing to write (and no copy
         // of a shared node).
@@ -1042,6 +1086,24 @@ fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbePar
         .expect("propagating probe parents does not fail");
         return;
     }
+    if plan.kind() == PhysicalKind::IndexMergeReader {
+        if probe_parents.is_empty() && !has_probe_parents_below(plan) {
+            return;
+        }
+        rewrite_index_merge_plans(
+            plan,
+            |mut partial_plan| {
+                propagate_probe_parents(&mut partial_plan, probe_parents);
+                Ok(partial_plan)
+            },
+            |mut table_plan| {
+                propagate_probe_parents(&mut table_plan, probe_parents);
+                Ok(table_plan)
+            },
+        )
+        .expect("propagating probe parents does not fail");
+        return;
+    }
     map_children(plan, |mut child| {
         propagate_probe_parents(&mut child, probe_parents);
         child
@@ -1100,6 +1162,16 @@ fn has_probe_parents_below(plan: &PhysicalPlanRef) -> bool {
             check(p);
         }
         if let Some(p) = ilr.table_plan.as_ref() {
+            check(p);
+        }
+    } else if let Some(imr) = plan
+        .as_any()
+        .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+    {
+        for p in &imr.partial_plans {
+            check(p);
+        }
+        if let Some(p) = imr.table_plan.as_ref() {
             check(p);
         }
     }
@@ -1446,7 +1518,7 @@ fn disable_reuse_chunk_if_needed(ctx: &mut PlanCtx<'_>, plan: &PhysicalPlanRef) 
 /// traversal should continue.
 ///
 /// The index merge reader is not a ported operator.
-// go: checkSkipReuseChunkForOverlongType L2 (the index merge arm comes with that operator)
+// go: checkSkipReuseChunkForOverlongType L1
 fn check_skip_reuse_chunk_for_overlong_type(
     ctx: &mut PlanCtx<'_>,
     plan: &PhysicalPlanRef,
@@ -1455,6 +1527,7 @@ fn check_skip_reuse_chunk_for_overlong_type(
         PhysicalKind::TableReader
         | PhysicalKind::IndexReader
         | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::IndexMergeReader
         | PhysicalKind::PointGet
         | PhysicalKind::BatchPointGet => {
             if should_skip_reuse_chunk_for_physical_plan(ctx, &**plan) {
@@ -1605,7 +1678,7 @@ fn has_usable_overlong_type_size_stats(
 /// estimate together with a flag indicating whether the caller may use observed average row sizes.
 /// Point gets and batch point gets have an exact operator-level row bound. Non-point readers only
 /// enter the relaxed path when row-count stats are trusted.
-// go: estimateReusableChunkRowsForOverlongType L2 (the index merge reader arm comes with that operator)
+// go: estimateReusableChunkRowsForOverlongType L1
 fn estimate_reusable_chunk_rows_for_overlong_type(plan: &dyn PhysicalPlan) -> (f64, bool) {
     let Some(stats_info) = plan.stats_info() else {
         return (0.0, false);
@@ -1620,7 +1693,10 @@ fn estimate_reusable_chunk_rows_for_overlong_type(plan: &dyn PhysicalPlan) -> (f
             Some(h) if !h.pseudo => (stats_info.row_count.ceil(), true),
             _ => (stats_info.row_count.ceil(), false),
         },
-        PhysicalKind::TableReader | PhysicalKind::IndexReader | PhysicalKind::IndexLookUpReader => {
+        PhysicalKind::TableReader
+        | PhysicalKind::IndexReader
+        | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::IndexMergeReader => {
             // Non-point readers only take the relaxed path when row-count stats are trusted.
             match &stats_info.hist_coll {
                 Some(h) if !h.pseudo && h.realtime_count != 0 && h.col_num() != 0 => {

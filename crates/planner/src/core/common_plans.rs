@@ -46,8 +46,8 @@ use crate::core::flat_plan::{
     FlatOperator, FlatPhysicalPlan, FlatPlanTree, OperatorLabel, flatten_physical_plan,
 };
 use crate::core::physical_plans::{
-    BatchCop, Cop, MPP, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalProjection, PhysicalTableReader, PhysicalTableScan,
+    BatchCop, Cop, MPP, PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalProjection, PhysicalTableReader, PhysicalTableScan,
 };
 use crate::core::plan_cache_utils::PlanCacheStmtRef;
 use crate::core::plan_cost_ver2::{get_plan_cost, get_plan_cost_impl};
@@ -1514,6 +1514,13 @@ impl Explain {
                     .expect("PhysicalKind::IndexLookUpReader must be PhysicalIndexLookUpReader");
                 (ilu.access_object(ctx)?.to_string(), ilu.explain_info(ctx))
             }
+            PhysicalKind::IndexMergeReader => {
+                let im = p
+                    .as_any()
+                    .downcast_ref::<PhysicalIndexMergeReader>()
+                    .expect("PhysicalKind::IndexMergeReader must be PhysicalIndexMergeReader");
+                (im.access_object(ctx)?.to_string(), im.explain_info(ctx))
+            }
             _ => (String::new(), p.explain_info(ctx)),
         };
         Ok((
@@ -1540,7 +1547,7 @@ impl Explain {
         rows.push(vec![buffer]);
     }
 
-    // go: Explain.prepareTaskDot L2 (IndexMergeReader is outside VS1+VS2)
+    // go: Explain.prepareTaskDot L1 [M-CTX]
     fn prepare_task_dot(
         &self,
         ctx: &PlanCtx<'_>,
@@ -1613,6 +1620,28 @@ impl Explain {
                                 ip.explain_id(sc)
                             ));
                             cop_tasks.push(ip.as_ref());
+                        }
+                    }
+                }
+                PhysicalKind::IndexMergeReader => {
+                    if let Some(cop_plan) =
+                        cur_plan.as_any().downcast_ref::<PhysicalIndexMergeReader>()
+                    {
+                        for partial in &cop_plan.partial_plans {
+                            pipelines.push(format!(
+                                "\"{}\" -> \"{}\"\n",
+                                cop_plan.explain_id(sc),
+                                partial.explain_id(sc)
+                            ));
+                            cop_tasks.push(partial.as_ref());
+                        }
+                        if let Some(tp) = &cop_plan.table_plan {
+                            pipelines.push(format!(
+                                "\"{}\" -> \"{}\"\n",
+                                cop_plan.explain_id(sc),
+                                tp.explain_id(sc)
+                            ));
+                            cop_tasks.push(tp.as_ref());
                         }
                     }
                 }
@@ -1887,6 +1916,14 @@ fn binary_op_from_flat_op(
                 .downcast_ref::<PhysicalIndexLookUpReader>()
                 .expect("PhysicalKind::IndexLookUpReader must be PhysicalIndexLookUpReader");
             Some(ilu.access_object(explain_ctx)?)
+        }
+        PhysicalKind::IndexMergeReader => {
+            out.set_operator_info(p.explain_info(explain_ctx));
+            let im = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexMergeReader>()
+                .expect("PhysicalKind::IndexMergeReader must be PhysicalIndexMergeReader");
+            Some(im.access_object(explain_ctx)?)
         }
         _ => {
             out.set_operator_info(p.explain_info(explain_ctx));

@@ -941,6 +941,179 @@ impl PhysicalPlan for PhysicalIndexLookUpReader {
     }
 }
 
+/// PhysicalIndexMergeReader is the reader using multiple indexes in tidb.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalIndexMergeReader {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+    /// IsIntersectionType means whether it's intersection type or union type.
+    /// Intersection type is for expressions connected by `AND` and union type is for `OR`.
+    pub is_intersection_type: bool,
+    /// AccessMVIndex indicates whether this IndexMergeReader access a MVIndex.
+    pub access_mv_index: bool,
+    /// PushedLimit is used to avoid unnecessary table scan tasks of IndexMergeReader.
+    pub pushed_limit: Option<PushedDownLimit>,
+    /// ByItems is used to support sorting the handles returned by partialPlans.
+    pub by_items: Vec<ByItems>,
+    /// partialPlans are the partial plans that have not been flatted. The type of each element
+    /// is permitted PhysicalIndexScan or PhysicalTableScan.
+    pub partial_plans: Vec<PhysicalPlanRef>,
+    /// tablePlan is a PhysicalTableScan to get the table tuples. Current, it must be not nil.
+    pub table_plan: Option<PhysicalPlanRef>,
+    /// PartialPlans flats the partialPlans to construct executor pb.
+    pub partial_plans_flat: Vec<Vec<PhysicalPlanRef>>,
+    /// TablePlans flats the tablePlan to construct executor pb.
+    pub table_plans: Vec<PhysicalPlanRef>,
+    /// Used by partition table.
+    pub plan_part_info: Option<Arc<PhysPlanPartInfo>>,
+    /// KeepOrder indicates whether the output order of partialPlans should be preserved.
+    pub keep_order: bool,
+    /// HandleCols is the handle columns of the table scan.
+    pub handle_cols: Option<HandleCols>,
+}
+
+impl PhysicalIndexMergeReader {
+    /// GetAvgTableRowSize return the average row size of table plan.
+    // go: PhysicalIndexMergeReader.GetAvgTableRowSize L1 [M-CTX]
+    pub fn get_avg_table_row_size(&self, ctx: &PlanCtx<'_>) -> f64 {
+        self.get_avg_table_row_size_with_vars(ctx.vars)
+    }
+
+    /// `GetAvgTableRowSize` taking `&SessionVars` directly (used by `tidb-executor` where no
+    /// mutable `PlanCtx` is available, matching `PhysicalIndexLookUpReader::get_avg_table_row_size_with_vars`).
+    // glue: PhysicalIndexMergeReader.GetAvgTableRowSize for &SessionVars callers
+    pub fn get_avg_table_row_size_with_vars(
+        &self,
+        vars: &tidb_sessionctx::variable::session::SessionVars,
+    ) -> f64 {
+        let last_table_plan = self.table_plans[self.table_plans.len() - 1].as_ref();
+        let default_coll = HistColl::default();
+        let tbl_stats = get_tbl_stats(last_table_plan);
+        let coll = tbl_stats.map_or(&default_coll, |v| &**v);
+        crate::cardinality::row_size::get_avg_row_size_with_vars(
+            vars,
+            coll,
+            &self.schema().columns,
+            false,
+            false,
+        )
+    }
+
+    /// LoadTableStats preloads the stats data for the physical table.
+    // go: PhysicalIndexMergeReader.LoadTableStats L1
+    pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        let ts = self.table_plans[0]
+            .as_any()
+            .downcast_ref::<PhysicalTableScan>()
+            .expect("interface conversion: base.PhysicalPlan is not *core.PhysicalTableScan");
+        crate::core::stats::load_table_stats(ctx, &ts.table, ts.physical_table_id)
+    }
+}
+
+impl PhysicalPlan for PhysicalIndexMergeReader {
+    crate::physical_plan_boilerplate!(IndexMergeReader, sp);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go PhysicalIndexMergeReader.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalIndexMergeReader::resolve_indices(self, ctx)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: the children, all partial plans, and the
+    /// table plan must be cacheable (A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalIndexMergeReader.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+            && self.partial_plans.iter().all(|p| p.instance_cacheable())
+            && self
+                .table_plan
+                .as_ref()
+                .is_none_or(|p| p.instance_cacheable())
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalIndexMergeReader.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalIndexMergeReader::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalIndexMergeReader.
+    // go: PhysicalIndexMergeReader.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum =
+            self.sp.memory_usage() + PhysPlanPartInfo::memory_usage(self.plan_part_info.as_deref());
+        if let Some(p) = &self.table_plan {
+            sum += p.memory_usage();
+        }
+        for plans in &self.partial_plans_flat {
+            for plan in plans {
+                sum += plan.memory_usage();
+            }
+        }
+        for plan in &self.table_plans {
+            sum += plan.memory_usage();
+        }
+        for plan in &self.partial_plans {
+            sum += plan.memory_usage();
+        }
+        sum
+    }
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: PhysicalIndexMergeReader.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = Vec::new();
+        for child in &self.table_plans {
+            cor_cols.extend(extract_correlated_cols4_physical_plan(child.as_ref()));
+        }
+        for child in &self.partial_plans {
+            cor_cols.extend(extract_correlated_cols4_physical_plan(child.as_ref()));
+        }
+        for partial_plan in &self.partial_plans_flat {
+            for child in partial_plan {
+                cor_cols.extend(extract_correlated_cols4_physical_plan(child.as_ref()));
+            }
+        }
+        cor_cols
+    }
+
+    /// BuildPlanTrace implements op.PhysicalPlan interface.
+    // go: PhysicalIndexMergeReader.BuildPlanTrace L1 [M-SELF, M-CTX]
+    fn build_plan_trace(&self, ctx: &PlanCtx<'_>) -> PlanTrace {
+        let mut rp = base_physical_plan::build_plan_trace(self, ctx);
+        if let Some(table_plan) = &self.table_plan {
+            rp.children.push(table_plan.build_plan_trace(ctx));
+        }
+        for partial_plan in &self.partial_plans {
+            rp.children.push(partial_plan.build_plan_trace(ctx));
+        }
+        rp
+    }
+
+    /// AppendChildCandidate implements PhysicalPlan interface.
+    // go: PhysicalIndexMergeReader.AppendChildCandidate L1 [M-SELF, M-CTX]
+    fn append_child_candidate(&self, ctx: &PlanCtx<'_>, op: &PhysicalOptimizeOp) {
+        base_physical_plan::append_child_candidate(self, ctx, op);
+        if let Some(table_plan) = &self.table_plan {
+            append_child_candidate(self, table_plan.as_ref(), ctx, op);
+        }
+        for partial_plan in &self.partial_plans {
+            append_child_candidate(self, partial_plan.as_ref(), ctx, op);
+        }
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexMergeReader.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_merge_reader_explain_info(self)
+    }
+}
+
 /// PhysicalLocalIndexLookUp is the local index look up operator pushed down to TiKV.
 /// It contains two parts: indexPlan and tablePlan.
 #[derive(Clone, Debug, Default)]

@@ -15,13 +15,13 @@ use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::flat_plan::{FlatPhysicalPlan, flatten_physical_plan};
 use crate::core::physical_plans::{
     PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
-    PhysicalTableScan,
+    PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalTableReader, PhysicalTableScan,
 };
 use crate::hint::hint::{
     HintAggToCop, HintHJ, HintHashAgg, HintHashJoinBuild, HintHashJoinProbe, HintINLHJ, HintINLJ,
-    HintINLMJ, HintLeading, HintLimitToCop, HintNoOrderIndex, HintOrderIndex, HintReadFromStorage,
-    HintSMJ, HintStreamAgg, HintUseIndex, remove_duplicated_hints,
+    HintINLMJ, HintIndexMerge, HintLeading, HintLimitToCop, HintNoOrderIndex, HintOrderIndex,
+    HintReadFromStorage, HintSMJ, HintStreamAgg, HintUseIndex, remove_duplicated_hints,
 };
 use crate::hint::hint_processor::NodeType;
 use crate::hint::hint_query_block::generate_qb_name;
@@ -133,7 +133,7 @@ fn physical_join_type(p: &dyn PhysicalPlan) -> Option<JoinType> {
     }
 }
 
-// go: genHintsFromSingle L2 (PhysicalIndexMergeReader is not in PhysicalKind yet; SessionVars passed per M-CTX)
+// go: genHintsFromSingle L1 [M-CTX]
 fn gen_hints_from_single(
     vars: &SessionVars,
     p: &dyn PhysicalPlan,
@@ -286,6 +286,36 @@ fn gen_hints_from_single(
                     ..Default::default()
                 }],
                 indexes: vec![index.index.name.clone()],
+                ..Default::default()
+            });
+        }
+        PhysicalKind::IndexMergeReader => {
+            let Some(pp) = p.as_any().downcast_ref::<PhysicalIndexMergeReader>() else {
+                return;
+            };
+            let mut indexes = Vec::with_capacity(2);
+            let mut table_name = CIStr::default();
+            let mut table_as_name: Option<CIStr> = None;
+            for partial_plan in &pp.partial_plans_flat {
+                if let Some(index) = partial_plan
+                    .first()
+                    .and_then(|ip| ip.as_any().downcast_ref::<PhysicalIndexScan>())
+                {
+                    indexes.push(index.index.name.clone());
+                    table_name = index.table.name.clone();
+                    table_as_name = index.table_as_name.clone();
+                } else {
+                    indexes.push(CIStr::new("PRIMARY"));
+                }
+            }
+            res.push(TableOptimizerHint {
+                qb_name,
+                hint_name: CIStr::new(HintIndexMerge),
+                tables: vec![HintTable {
+                    table_name: get_table_name(&table_name, table_as_name.as_ref()),
+                    ..Default::default()
+                }],
+                indexes,
                 ..Default::default()
             });
         }

@@ -568,6 +568,32 @@ impl crate::core::physical_plans::PhysicalIndexLookUpReader {
     }
 }
 
+impl crate::core::physical_plans::PhysicalIndexMergeReader {
+    /// `accessObject` of `partitionAccesser`.
+    // go: PhysicalIndexMergeReader.accessObject L2 (Result for the partition pruning boundary)
+    pub fn access_object(&self, sctx: &PlanCtx<'_>) -> Result<Box<dyn AccessObject>, Error> {
+        if !sctx.vars.stmt_ctx().use_dynamic_partition_prune() {
+            return Ok(Box::new(DynamicPartitionAccessObjects(Vec::new())));
+        }
+        let ts = self.table_plans[0]
+            .as_any()
+            .downcast_ref::<PhysicalTableScan>()
+            .expect("interface conversion: base.PhysicalPlan is not *core.PhysicalTableScan");
+        let mut as_name = "";
+        if let Some(n) = &ts.table_as_name
+            && !n.o.is_empty()
+        {
+            as_name = &n.o;
+        }
+        let res =
+            get_dynamic_access_partition(sctx, &ts.table, self.plan_part_info.as_deref(), as_name)?;
+        match res {
+            None => Ok(Box::new(DynamicPartitionAccessObjects(Vec::new()))),
+            Some(res) => Ok(Box::new(DynamicPartitionAccessObjects(vec![res]))),
+        }
+    }
+}
+
 impl crate::core::physical_plans::PhysicalCTE {
     /// `AccessObject` implements `physicalScan` interface.
     // go: PhysicalCTE.AccessObject L1

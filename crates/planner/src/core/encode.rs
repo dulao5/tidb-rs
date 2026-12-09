@@ -24,7 +24,7 @@ use crate::base::PhysicalKind;
 use crate::core::common_plans::{Explain, get_runtime_info_str};
 use crate::core::flat_plan::{FlatOperator, FlatPhysicalPlan};
 use crate::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalTableReader,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalTableReader,
 };
 use crate::planctx::PlanCtx;
 
@@ -208,8 +208,6 @@ impl PlanDigester {
         self.normalize_plan(ctx, p, true, kv::TiKV, 0);
     }
 
-    /// Go's `switch x := p.(type)` has an arm for `*PhysicalIndexMergeReader`, an operator
-    /// the new stack does not build (no `PhysicalKind` for it).
     // go: planDigester.normalizePlan L1 [M-CTX, M-INT]
     fn normalize_plan(
         &mut self,
@@ -256,6 +254,16 @@ impl PlanDigester {
                 if let Some(x) = any.downcast_ref::<PhysicalIndexLookUpReader>() {
                     if let Some(index_plan) = &x.index_plan {
                         self.normalize_plan(ctx, index_plan, false, store, depth);
+                    }
+                    if let Some(table_plan) = &x.table_plan {
+                        self.normalize_plan(ctx, table_plan, false, store, depth);
+                    }
+                }
+            }
+            PhysicalKind::IndexMergeReader => {
+                if let Some(x) = any.downcast_ref::<PhysicalIndexMergeReader>() {
+                    for partial in &x.partial_plans {
+                        self.normalize_plan(ctx, partial, false, store, depth);
                     }
                     if let Some(table_plan) = &x.table_plan {
                         self.normalize_plan(ctx, table_plan, false, store, depth);

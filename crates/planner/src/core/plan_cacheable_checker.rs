@@ -716,14 +716,14 @@ pub fn is_plan_cacheable(
 /// (IndexReader, IndexLookUp, IndexMerge, IndexScan, Shuffle, MemTable, Apply) cannot be
 /// reached; without an index merge `underIndexMerge` stays false, so the table scan's
 /// `isFullScan` (D10.9) is a boundary stub that cannot be reached either.
-// go: isPhysicalPlanCacheable L2 (the arms of the operators the new stack does not build are absent; isFullScan is blocked-by:D10.9)
-#[allow(clippy::only_used_in_recursion)] // Go reads sctx in the IndexMerge arm (no index merge on the new stack)
+// go: isPhysicalPlanCacheable L1
+#[allow(clippy::only_used_in_recursion)] // limit_param_num matches Go's signature
 pub fn is_physical_plan_cacheable(
     sctx: &SessionVars,
     p: &PhysicalPlanRef,
     param_num: usize,
     limit_param_num: usize,
-    under_index_merge: bool,
+    mut under_index_merge: bool,
 ) -> Result<(bool, String), Error> {
     let mut sub_plans: Vec<&PhysicalPlanRef> = Vec::new();
     match p.kind() {
@@ -768,6 +768,21 @@ pub fn is_physical_plan_cacheable(
                 sub_plans.push(table_plan);
             }
         }
+        PhysicalKind::IndexMergeReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+                .expect("PhysicalIndexMergeReader");
+            if x.access_mv_index && !enable_plan_cache_for_generated_cols(Some(sctx)) {
+                return Ok((
+                    false,
+                    "the plan with IndexMerge accessing Multi-Valued Index is un-cacheable"
+                        .to_owned(),
+                ));
+            }
+            under_index_merge = true;
+            sub_plans.extend(x.partial_plans.iter());
+        }
         PhysicalKind::LocalIndexLookUp => {}
         PhysicalKind::IndexScan => {
             let x = p
@@ -788,9 +803,15 @@ pub fn is_physical_plan_cacheable(
             }
         }
         PhysicalKind::TableScan => {
-            if under_index_merge {
-                // glue: blocked-by:D10.9 (PhysicalTableScan.isFullScan of explain.go; no index merge on the new stack)
-                return Err(blocked("D10.9", "PhysicalTableScan.isFullScan"));
+            let x = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalTableScan>()
+                .expect("PhysicalTableScan");
+            if under_index_merge && crate::core::explain::is_full_scan(x) {
+                return Ok((
+                    false,
+                    "IndexMerge plan with full-scan is un-cacheable".to_owned(),
+                ));
             }
         }
         PhysicalKind::Apply => {

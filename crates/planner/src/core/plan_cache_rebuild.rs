@@ -193,6 +193,35 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
                 x.index_plan = Some(new_chain);
             }
         }
+        PhysicalKind::IndexMergeReader => {
+            // rebuildRange(partialPlans[0]) for each partial plan; skip TablePlans because
+            // TablePlans only contains (Selection) + TableRowIDScan (no range to rebuild).
+            let chains: Vec<PhysicalPlanRef> = {
+                let x = p
+                    .as_any()
+                    .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+                    .expect("PhysicalIndexMergeReader");
+                x.partial_plans.clone()
+            };
+            let mut changed = false;
+            let mut new_chains = Vec::with_capacity(chains.len());
+            for chain in &chains {
+                let mut new_chain = Arc::clone(chain);
+                rebuild_chain_bottom(ctx, &mut new_chain)?;
+                if !Arc::ptr_eq(&new_chain, chain) {
+                    changed = true;
+                }
+                new_chains.push(new_chain);
+            }
+            if changed {
+                let x = make_mut_plan(p)
+                    .as_any_mut()
+                    .downcast_mut::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+                    .expect("PhysicalIndexMergeReader");
+                x.partial_plans_flat = new_chains.iter().map(flatten_list_push_down_plan).collect();
+                x.partial_plans = new_chains;
+            }
+        }
         PhysicalKind::IndexHashJoin | PhysicalKind::IndexMergeJoin | PhysicalKind::IndexJoin => {
             rebuild_index_join_range(ctx, p)?
         }
