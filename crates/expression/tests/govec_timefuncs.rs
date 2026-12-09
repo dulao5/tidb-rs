@@ -564,9 +564,99 @@ fn exec_clone(p: &[Value]) -> Value {
     Value::Object(m)
 }
 
+fn exec_part_imp(p: &[Value]) -> Value {
+    let st = EvalState::new();
+    let mode = p[0].as_i64().unwrap();
+    let ctx = ctx_of(&p[2]);
+    let ev = &ctx.1;
+    let (fts, mut input) = input_of(&p[3], &p[4], &p[5]);
+    let mut m = Map::new();
+    let args: Vec<ExprRef> = p[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| expr_of(&ctx, r, &fts))
+        .collect();
+    ev.truncate_warnings(0);
+    let dn = new_function_base(
+        &*ctx.0,
+        ast_funcs::DayName,
+        new_field_type(mysql::TypeUnspecified),
+        args,
+    )
+    .unwrap();
+    if mode == 3 {
+        m.insert("expr".into(), dump(&dn));
+        for (key, on) in [("row", false), ("vec", true)] {
+            m.insert(
+                key.into(),
+                ex_try(|| {
+                    let mut rpn = RpnState::default();
+                    let r = expression::vec_eval_bool(
+                        &**ev,
+                        &st,
+                        &mut rpn,
+                        on,
+                        std::slice::from_ref(&dn),
+                        &mut input,
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                    let mut o = Map::new();
+                    let err_v = match &r {
+                        Ok(_) => Value::Null,
+                        Err(e) => gs(&e.error()),
+                    };
+                    o.insert("err".into(), err_v);
+                    o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                    if let Ok((sel, nulls)) = r {
+                        o.insert("sel".into(), json!(sel));
+                        o.insert("nulls".into(), json!(nulls));
+                    }
+                    Value::Object(o)
+                }),
+            );
+        }
+        return Value::Object(m);
+    }
+    let target = match mode {
+        0 => new_field_type(mysql::TypeLonglong),
+        1 => {
+            let mut ft = new_field_type(mysql::TypeLonglong);
+            ft.add_flag(mysql::UnsignedFlag);
+            ft
+        }
+        _ => new_field_type(mysql::TypeDouble),
+    };
+    let e = build_cast_function_with_check(&*ctx.0, dn, target, false, false).unwrap();
+    m.insert("expr".into(), dump(&e));
+    m.insert("bwarns".into(), warns(&ev.truncate_warnings(0)));
+    let tp = e.get_type(&**ev).into_owned();
+    let et = tp.eval_type();
+    for (key, on) in [("row", false), ("vec", true)] {
+        m.insert(
+            key.into(),
+            ex_try(|| {
+                let mut rpn = RpnState::default();
+                let mut col = rt::empty_column();
+                let r = eval_expr(&**ev, &st, &mut rpn, on, &e, et, &input, &mut col);
+                let mut o = Map::new();
+                o.insert("err".into(), err_or_null(&r));
+                o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                if r.is_ok() {
+                    o.insert("v".into(), column(&col, &tp, col.rows()));
+                }
+                Value::Object(o)
+            }),
+        );
+    }
+    Value::Object(m)
+}
+
 fn exec(op: &str, p: &[Value]) -> Value {
     match op {
-        "litbuild" | "fmtbuild" => exec_build(p),
+        "litbuild" | "fmtbuild" | "partbuild" => exec_build(p),
+        "partimp" => exec_part_imp(p),
         "timeclone" => exec_clone(p),
         _ => panic!("timefuncs: unknown op {op}"),
     }

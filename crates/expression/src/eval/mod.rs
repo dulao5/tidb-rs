@@ -53,6 +53,21 @@ pub type VecFn =
 /// argument as its own evaluation type.
 pub type ArgEvalTypes = &'static [EvalType];
 
+/// Implicit numeric evaluation drivers for a string-returning signature (`builtinDayNameSig`,
+/// D08.7 spec §12.1): Go implements `evalInt`/`vecEvalInt` and `evalReal`/`vecEvalReal`
+/// alongside `evalString`/`vecEvalString` while still reading `args[0]` as `ETDatetime`.
+#[derive(Clone, Copy)]
+pub struct ImplicitNumericDrivers {
+    /// Implicit `evalInt` row driver.
+    pub int_row: RowFn<i64>,
+    /// Implicit `vecEvalInt` vector driver.
+    pub int_vec: VecFn,
+    /// Implicit `evalReal` row driver.
+    pub real_row: RowFn<f64>,
+    /// Implicit `vecEvalReal` vector driver.
+    pub real_vec: VecFn,
+}
+
 /// The drivers `#[eval_fn]` generates for one signature: one variant per evaluation type
 /// (a Go signature implements the `evalXxx`/`vecEvalXxx` pair of its result type).
 #[derive(Clone, Copy)]
@@ -80,6 +95,13 @@ pub enum SigDrivers {
         row: RowFn<Vec<u8>>,
         vec: VecFn,
         args: ArgEvalTypes,
+    },
+    /// `evalString` with implicit `evalInt`/`evalReal` drivers (`builtinDayNameSig`, D08.7 spec §12.1).
+    StringWithImplicitNumeric {
+        row: RowFn<Vec<u8>>,
+        vec: VecFn,
+        args: ArgEvalTypes,
+        implicit: &'static ImplicitNumericDrivers,
     },
     /// `evalTime`.
     Time {
@@ -126,13 +148,22 @@ impl SigDrivers {
             SigDrivers::Int { .. } => ETInt,
             SigDrivers::Real { .. } => ETReal,
             SigDrivers::Decimal { .. } => ETDecimal,
-            SigDrivers::String { .. } => ETString,
+            SigDrivers::String { .. } | SigDrivers::StringWithImplicitNumeric { .. } => ETString,
             SigDrivers::Time { .. } => ETDatetime,
             SigDrivers::Duration { .. } => ETDuration,
             SigDrivers::Json { .. } => ETJson,
             SigDrivers::VectorFloat32 { .. } => ETVectorFloat32,
             SigDrivers::Unsupported { .. } | SigDrivers::None => return None,
         })
+    }
+
+    /// Whether this signature supports evaluating directly as `et` via implicit numeric drivers.
+    // glue: N4 §3 evaluation framework (DAYNAME implicit numeric path, D08.7 spec §12.1)
+    pub fn supports_implicit(&self, et: EvalType) -> bool {
+        matches!(
+            (self, et),
+            (SigDrivers::StringWithImplicitNumeric { .. }, ETInt | ETReal)
+        )
     }
 
     /// The type argument `i` is read as (`None`: its own evaluation type, a `lazy` body
@@ -145,6 +176,7 @@ impl SigDrivers {
             | SigDrivers::Real { args, .. }
             | SigDrivers::Decimal { args, .. }
             | SigDrivers::String { args, .. }
+            | SigDrivers::StringWithImplicitNumeric { args, .. }
             | SigDrivers::Time { args, .. }
             | SigDrivers::Duration { args, .. }
             | SigDrivers::Json { args, .. }
@@ -162,6 +194,7 @@ impl SigDrivers {
             | SigDrivers::Real { vec, .. }
             | SigDrivers::Decimal { vec, .. }
             | SigDrivers::String { vec, .. }
+            | SigDrivers::StringWithImplicitNumeric { vec, .. }
             | SigDrivers::Time { vec, .. }
             | SigDrivers::Duration { vec, .. }
             | SigDrivers::Json { vec, .. }
@@ -714,13 +747,78 @@ impl BuiltinFunc {
     }
 
     // go: baseBuiltinFunc.evalInt L2 (dispatch: the error when the signature has no evalInt driver)
-    row_dispatch!(eval_int, Int, i64, "evalInt");
+    pub fn eval_int(
+        &self,
+        ctx: &dyn EvalContext,
+        st: &EvalState,
+        row: Row<'_>,
+    ) -> Result<Option<i64>, Error> {
+        // Go builtin_cast.go:1699: builtinCastStringAsIntSig delegates CanImplicitEvalInt (DAYNAME)
+        // directly to args[0].EvalInt.
+        if self.sig.name == "builtinCastStringAsIntSig"
+            && let Some(arg0) = self.args.first()
+            && crate::builtin_cast::can_implicit_eval_int(arg0)
+        {
+            return arg0.eval_int(ctx, st, row);
+        }
+        match self.sig.drivers {
+            SigDrivers::Int { row: f, .. } => f(self, ctx, st, row),
+            SigDrivers::StringWithImplicitNumeric { implicit, .. } => {
+                (implicit.int_row)(self, ctx, st, row)
+            }
+            SigDrivers::Unsupported { err } => Err(err(self, ctx)),
+            _ => Err(Error::plain(
+                "baseBuiltinFunc.evalInt() should never be called, please contact the TiDB team for help",
+            )),
+        }
+    }
+
     // go: baseBuiltinFunc.evalReal L2 (dispatch: the error when the signature has no evalReal driver)
-    row_dispatch!(eval_real, Real, f64, "evalReal");
+    pub fn eval_real(
+        &self,
+        ctx: &dyn EvalContext,
+        st: &EvalState,
+        row: Row<'_>,
+    ) -> Result<Option<f64>, Error> {
+        // Go builtin_cast.go:1753: builtinCastStringAsRealSig delegates CanImplicitEvalReal (DAYNAME)
+        // directly to args[0].EvalReal.
+        if self.sig.name == "builtinCastStringAsRealSig"
+            && let Some(arg0) = self.args.first()
+            && crate::builtin_cast::can_implicit_eval_real(arg0)
+        {
+            return arg0.eval_real(ctx, st, row);
+        }
+        match self.sig.drivers {
+            SigDrivers::Real { row: f, .. } => f(self, ctx, st, row),
+            SigDrivers::StringWithImplicitNumeric { implicit, .. } => {
+                (implicit.real_row)(self, ctx, st, row)
+            }
+            SigDrivers::Unsupported { err } => Err(err(self, ctx)),
+            _ => Err(Error::plain(
+                "baseBuiltinFunc.evalReal() should never be called, please contact the TiDB team for help",
+            )),
+        }
+    }
+
     // go: baseBuiltinFunc.evalDecimal L2 (dispatch: the error when the signature has no evalDecimal driver)
     row_dispatch!(eval_decimal, Decimal, MyDecimal, "evalDecimal");
+
     // go: baseBuiltinFunc.evalString L2 (dispatch: the error when the signature has no evalString driver)
-    row_dispatch!(eval_string, String, Vec<u8>, "evalString");
+    pub fn eval_string(
+        &self,
+        ctx: &dyn EvalContext,
+        st: &EvalState,
+        row: Row<'_>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        match self.sig.drivers {
+            SigDrivers::String { row: f, .. }
+            | SigDrivers::StringWithImplicitNumeric { row: f, .. } => f(self, ctx, st, row),
+            SigDrivers::Unsupported { err } => Err(err(self, ctx)),
+            _ => Err(Error::plain(
+                "baseBuiltinFunc.evalString() should never be called, please contact the TiDB team for help",
+            )),
+        }
+    }
     // go: baseBuiltinFunc.evalTime L2 (dispatch: the error when the signature has no evalTime driver)
     row_dispatch!(eval_time, Time, Time, "evalTime");
     // go: baseBuiltinFunc.evalDuration L2 (dispatch: the error when the signature has no evalDuration driver)
@@ -760,11 +858,19 @@ impl BuiltinFunc {
         // (`#[eval_fn(novec)]` makes it return the base error), not `SigDesc::vectorized`:
         // Go's `ScalarFunction.VecEvalXxx` calls the signature's `vecEvalXxx` whatever its
         // `vectorized()` says (D08.1 spec §3.5; Lucky, review of #88).
-        match self.sig.drivers.vec() {
-            Some(f) if self.sig.drivers.eval_type() == Some(normalize_et(et)) => {
-                f(self, ctx, n, cols, result)
-            }
-            _ => Err(base_vec_eval_error(et)),
+        match self.sig.drivers {
+            SigDrivers::StringWithImplicitNumeric { vec, implicit, .. } => match normalize_et(et) {
+                ETString => vec(self, ctx, n, cols, result),
+                ETInt => (implicit.int_vec)(self, ctx, n, cols, result),
+                ETReal => (implicit.real_vec)(self, ctx, n, cols, result),
+                _ => Err(base_vec_eval_error(et)),
+            },
+            _ => match self.sig.drivers.vec() {
+                Some(f) if self.sig.drivers.eval_type() == Some(normalize_et(et)) => {
+                    f(self, ctx, n, cols, result)
+                }
+                _ => Err(base_vec_eval_error(et)),
+            },
         }
     }
 }
@@ -1036,6 +1142,10 @@ pub enum RpnNode {
         func: ExprRef,
         /// The number of arguments.
         nargs: usize,
+        /// Optional explicit target evaluation type when invoking implicit numeric drivers
+        /// (e.g. `CAST(DAYNAME(d) AS SIGNED/DOUBLE)` or nested `CAST(DAYNAME(d) AS SIGNED) + 1`,
+        /// D08.7 spec §12.1).
+        as_type: Option<EvalType>,
     },
     /// A function call whose Go vector version evaluates its arguments itself and falls back
     /// to its row version ([`SigDesc::args_fallback`]): the arguments are separate programs.
@@ -1310,7 +1420,11 @@ impl RpnProgram {
                     }
                     r?;
                 }
-                RpnNode::Call { func, nargs } => {
+                RpnNode::Call {
+                    func,
+                    nargs,
+                    as_type,
+                } => {
                     let f = &func
                         .as_scalar_function()
                         .expect("Call node holds a ScalarFunction")
@@ -1333,22 +1447,17 @@ impl RpnProgram {
                             Some(c) => c,
                             None => &mut *result,
                         };
-                        f.vec_eval(
-                            ctx,
-                            match self.root_as {
-                                Some(et) if pos == last => et,
+                        let target_et = as_type
+                            .or(if pos == last { self.root_as } else { None })
+                            .unwrap_or_else(|| {
                                 // A signature without drivers of one type: Go calls
                                 // VecEvalXxx of the function's result type.
-                                _ => f
-                                    .sig
+                                f.sig
                                     .drivers
                                     .eval_type()
-                                    .unwrap_or_else(|| f.tp.eval_type()),
-                            },
-                            n,
-                            &cols,
-                            dst,
-                        )
+                                    .unwrap_or_else(|| f.tp.eval_type())
+                            });
+                        f.vec_eval(ctx, target_et, n, &cols, dst)
                     };
                     for s in stack.drain(base..) {
                         if let Slot::Temp(c) = s {
@@ -1383,6 +1492,29 @@ fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
             expr: Arc::clone(e),
             as_type,
         }),
+        // Go builtin_cast_vec.go:951, 1680: CastStringAsInt / CastStringAsReal delegate
+        // CanImplicitEvalInt / CanImplicitEvalReal (DAYNAME, D08.7 spec §12.1) directly to
+        // args[0].VecEvalInt / VecEvalReal without running string-to-number conversion.
+        Expr::ScalarFunction(sf)
+            if sf.function.sig.name == "builtinCastStringAsIntSig"
+                && sf
+                    .function
+                    .args
+                    .first()
+                    .is_some_and(|a| crate::builtin_cast::can_implicit_eval_int(a)) =>
+        {
+            compile_into(&sf.function.args[0], ETInt, nodes);
+        }
+        Expr::ScalarFunction(sf)
+            if sf.function.sig.name == "builtinCastStringAsRealSig"
+                && sf
+                    .function
+                    .args
+                    .first()
+                    .is_some_and(|a| crate::builtin_cast::can_implicit_eval_real(a)) =>
+        {
+            compile_into(&sf.function.args[0], ETReal, nodes);
+        }
         Expr::ScalarFunction(sf) if sf.function.sig.args_fallback != ArgsFallback::None => {
             let drivers = &sf.function.sig.drivers;
             nodes.push(RpnNode::RowFallback {
@@ -1413,6 +1545,7 @@ fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
             nodes.push(RpnNode::Call {
                 func: Arc::clone(e),
                 nargs: sf.function.args.len(),
+                as_type: drivers.supports_implicit(as_type).then_some(as_type),
             });
         }
     }
