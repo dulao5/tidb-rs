@@ -1955,10 +1955,6 @@ fn convert_candidates(
                 }
             }
         }
-        if can_convert_point_get && ds.table_info.get_partition_info().is_some() {
-            // glue: blocked-by:D09.12 (partitioned tables stop in the plan builder; the point get of a partition comes with them)
-            return Err(blocked("D09.12", "the point get of a partitioned table"));
-        }
         if can_convert_point_get {
             let mut all_range_is_point = true;
             let tc = ctx.vars.stmt_ctx().type_ctx();
@@ -1970,6 +1966,10 @@ fn convert_candidates(
                 }
             }
             if all_range_is_point {
+                if ds.table_info.get_partition_info().is_some() {
+                    // glue: blocked-by:D09.12 (partitioned tables stop in the plan builder; the point get of a partition comes with them)
+                    return Err(blocked("D09.12", "the point get of a partitioned table"));
+                }
                 let point_get_task = if path.ranges.len() == 1 {
                     convert_to_point_get(ds, ctx, prop, &candidate)?
                 } else {

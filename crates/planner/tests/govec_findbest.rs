@@ -77,8 +77,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.9", 8),
     // Virtual generated columns.
     ("D09.1", 2),
-    // Partitioned tables.
-    ("D09.12", 4),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
@@ -98,6 +96,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // (7 queries x 5 options).
     ("D10.7", 101),
     ("DEF.MPP", 2),
+    // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
+    ("EXC.B", 4),
 ];
 
 fn vectors() -> String {

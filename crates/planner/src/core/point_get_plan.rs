@@ -1031,6 +1031,25 @@ pub fn is_in_explicit_partitions(pi: Option<&PartitionInfo>, idx: isize, names: 
     false
 }
 
+/// Pre-`open()` guards for partitioned tables in `try_fast_plan` (A3 `PART2`):
+/// 1. Static pruning mode (`EXC.B`, B1);
+/// 2. Partitioned fast-plan gate (`D09.12`) until `PART3` wires `PrunePartitions` /
+///    `PrunePartitionsAndValues` and `Explain::apply_target_build_writes`.
+// glue: pre-open partitioned fast-plan guard (A3 PART2)
+fn check_partitioned_fast_plan(ctx: &PlanCtx<'_>, tbl_info: &TableInfo) -> Result<(), Error> {
+    if tbl_info.get_partition_info().is_none() {
+        return Ok(());
+    }
+    if !ctx.vars.is_dynamic_partition_prune_enabled() {
+        return Err(blocked("EXC.B", "static partition pruning mode (B1)"));
+    }
+    // glue: blocked-by:D09.12 (partitioned fast plan gated until PART3 wires PrunePartitions & apply_target_build_writes)
+    Err(blocked(
+        "D09.12",
+        "partitioned table fast plan (PointGet/BatchPointGet)",
+    ))
+}
+
 /// TryFastPlan tries to use the PointGetPlan for the query.
 ///
 /// Go returns a `base.Plan` (nil: no fast plan); here `Ok(None)` is nil and `Ok(Some(p))` the
@@ -1151,6 +1170,13 @@ pub fn try_fast_plan(
                     "D10.9",
                     "the optimizer trace of a fast plan (ExplainInfo)",
                 ));
+            }
+            if let Some(ref plan) = p {
+                if let Some(pg) = plan.as_any().downcast_ref::<PointGetPlan>() {
+                    check_partitioned_fast_plan(ctx, &pg.tbl_info)?;
+                } else if let Some(bpg) = plan.as_any().downcast_ref::<BatchPointGetPlan>() {
+                    check_partitioned_fast_plan(ctx, &bpg.tbl_info)?;
+                }
             }
             Ok(p)
         }

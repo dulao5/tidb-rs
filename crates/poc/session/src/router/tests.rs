@@ -6431,3 +6431,292 @@ fn cte_storage_over_quota_without_spill_returns_8175() {
         );
     }
 }
+
+fn partitioned_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
+    use tidb_model::{
+        ColumnInfo, DBInfo, IndexColumn, IndexInfo, PartitionDefinition, PartitionInfo,
+        StatePublic, TableInfo,
+    };
+    use tidb_parser::model::{CIStr, PartitionTypeRange};
+    use tidb_parser::types::FieldType;
+
+    tidb_planner::register_expression_hooks();
+
+    let col = |id: i64, name: &str, offset: isize, tp: u8, pk: bool| {
+        let mut ft = FieldType::new(tp);
+        if pk {
+            ft.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
+        }
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let def = |id: i64, name: &str, lt: &str| PartitionDefinition {
+        id,
+        name: CIStr::new(name),
+        less_than: Some(vec![lt.to_owned()]),
+        ..Default::default()
+    };
+
+    let t_part = Arc::new(TableInfo {
+        id: 210,
+        dbid: 2,
+        name: CIStr::new("t_part"),
+        columns: Some(vec![
+            col(1, "a", 0, tidb_base::mysql::TypeLong, false),
+            col(2, "b", 1, tidb_base::mysql::TypeLong, false),
+        ]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 2,
+        partition: Some(Box::new(PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "`a`".to_owned(),
+            enable: true,
+            num: 3,
+            definitions: Some(vec![
+                def(211, "p0", "10"),
+                def(212, "p1", "20"),
+                def(213, "p2", "MAXVALUE"),
+            ]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    let t_part_pk = Arc::new(TableInfo {
+        id: 220,
+        dbid: 2,
+        name: CIStr::new("t_part_pk"),
+        columns: Some(vec![
+            col(1, "id", 0, tidb_base::mysql::TypeLong, true),
+            col(2, "v", 1, tidb_base::mysql::TypeLong, false),
+        ]),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 2,
+        partition: Some(Box::new(PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "`id`".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: Some(vec![def(221, "p0", "10"), def(222, "p1", "MAXVALUE")]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    let t_part_global = Arc::new(TableInfo {
+        id: 230,
+        dbid: 2,
+        name: CIStr::new("t_part_global"),
+        columns: Some(vec![
+            col(1, "a", 0, tidb_base::mysql::TypeLong, false),
+            col(2, "g", 1, tidb_base::mysql::TypeLong, false),
+        ]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_g"),
+            table: CIStr::new("t_part_global"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("g"),
+                offset: 1,
+                length: tidb_parser::types::UnspecifiedLength,
+                ..Default::default()
+            }]),
+            state: StatePublic,
+            global: true,
+            unique: true,
+            ..Default::default()
+        })]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 2,
+        partition: Some(Box::new(PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "`a`".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: Some(vec![def(231, "p0", "10"), def(232, "p1", "MAXVALUE")]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+
+    let mut db = DBInfo {
+        id: 2,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![t_part, t_part_pk, t_part_global]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    Arc::new(block_on(b.build(1)))
+}
+
+#[test]
+fn partitioned_router_pre_open_guards_fallback_and_strict() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let is = partitioned_info_schema();
+
+    let make_router = |mode: NewStackMode| {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut().set_domain_info_schema(Arc::clone(&is));
+        new.session_mut().vars_mut().current_db = "test".to_owned();
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+        r.use_db(&p);
+        (p, r)
+    };
+
+    // 1. Dynamic EXPLAIN with skip_missing_partition_stats=ON succeeds on new stack with partition:p0.
+    {
+        let (mut p, mut r) = make_router(NewStackMode::Strict);
+        r.new.session_mut().vars_mut().skip_missing_partition_stats = true;
+        let resp = rt
+            .block_on(r.query(&mut p, "EXPLAIN SELECT * FROM t_part WHERE a = 5"))
+            .unwrap();
+        let (_, rows) = decode_encoded_rows(resp);
+        assert!(
+            rows.iter()
+                .flatten()
+                .flatten()
+                .any(|cell| cell.contains("partition:p0")),
+            "expected partition:p0 in EXPLAIN rows: {rows:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New);
+    }
+
+    // 2. Unknown partition name (1735) is a real Go error: no fallback in either mode.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let (mut p, mut r) = make_router(mode);
+        r.new.session_mut().vars_mut().skip_missing_partition_stats = true;
+        p.log.clear();
+        let err = rt
+            .block_on(r.query(&mut p, "SELECT * FROM t_part PARTITION (no_such_p)"))
+            .unwrap_err();
+        assert_eq!(err.code, 1735, "mode={mode:?}: {err:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: 1735 must not fall back to PoC: {:?}",
+            p.log
+        );
+    }
+
+    // 3. Pre-open blocked cases: Fallback cleanly routes to PoC; Strict returns the blocked error.
+    let blocked_cases: &[(&str, &str, bool, &str, bool)] = &[
+        // (prune_mode, sql, skip_missing_stats, expected_block_tag, poc_rejects_syntax)
+        (
+            "static",
+            "SELECT * FROM t_part WHERE a = 5",
+            true,
+            "EXC.B",
+            false,
+        ),
+        (
+            "dynamic",
+            "SELECT /*+ SET_VAR(tidb_partition_prune_mode='static') */ * FROM t_part WHERE a = 5",
+            true,
+            "EXC.B",
+            true,
+        ),
+        (
+            "dynamic",
+            "SELECT * FROM t_part WHERE a = 5",
+            false,
+            "EXC.B",
+            false,
+        ),
+        (
+            "dynamic",
+            "EXPLAIN SELECT * FROM t_part_pk WHERE id = 5",
+            true,
+            "D09.12",
+            true,
+        ),
+        (
+            "dynamic",
+            "SELECT * FROM t_part_pk WHERE id = 5",
+            true,
+            "D09.12",
+            false,
+        ),
+        (
+            "dynamic",
+            "EXPLAIN SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g = 5",
+            true,
+            "D09.12",
+            true,
+        ),
+        (
+            "dynamic",
+            "SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g = 5",
+            true,
+            "D09.12",
+            false,
+        ),
+        (
+            "dynamic",
+            "SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g > 5",
+            true,
+            "D09.12",
+            false,
+        ),
+    ];
+
+    for &(prune_mode, sql, skip_missing, want_block, poc_rejects_syntax) in blocked_cases {
+        // Strict mode: returns blocked error containing the block tag.
+        {
+            let (mut p, mut r) = make_router(NewStackMode::Strict);
+            r.new.session_mut().vars_mut().state.partition_prune_mode = prune_mode.to_owned();
+            r.new.session_mut().vars_mut().skip_missing_partition_stats = skip_missing;
+            let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
+            assert!(
+                err.message.contains(want_block),
+                "strict `{sql}` ({prune_mode}, skip={skip_missing}): expected `{want_block}` in `{}`",
+                err.message
+            );
+        }
+
+        // Fallback mode: cleanly falls back to PoC without session contamination.
+        {
+            let (mut p, mut r) = make_router(NewStackMode::Fallback);
+            r.new.session_mut().vars_mut().state.partition_prune_mode = prune_mode.to_owned();
+            r.new.session_mut().vars_mut().skip_missing_partition_stats = skip_missing;
+            p.log.clear();
+            let res = rt.block_on(r.query(&mut p, sql));
+            if poc_rejects_syntax {
+                // FakePoc rejects EXPLAIN/hints with 1235 before `run`; verify the router fell back to PoC.
+                assert_eq!(res.unwrap_err().code, 1235, "fallback `{sql}`");
+            } else {
+                assert!(
+                    res.is_ok(),
+                    "fallback `{sql}` ({prune_mode}, skip={skip_missing}): {res:?}"
+                );
+                assert!(
+                    p.log.iter().any(|l| l.starts_with("run")),
+                    "fallback `{sql}` must run on PoC: {:?}",
+                    p.log
+                );
+            }
+            assert_eq!(r.last_stmt().engine, Engine::Poc, "fallback `{sql}`");
+            assert_eq!(
+                r.new.session().vars().stmt_ctx().warning_count(),
+                0,
+                "fallback `{sql}` must not leave warnings on new session"
+            );
+        }
+    }
+}

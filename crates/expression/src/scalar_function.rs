@@ -603,6 +603,8 @@ impl ScalarFunction {
         self.function
             .collation_info
             .set_charset_and_collation(chs, coll);
+        self.function
+            .set_collator(tidb_types::collate::get_collator(coll));
     }
 
     /// Repertoire returns the repertoire value which is used to check collations.

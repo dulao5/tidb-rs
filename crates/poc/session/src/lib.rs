@@ -897,6 +897,8 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
     "tidb_adaptive_closest_read_threshold",
+    "tidb_partition_prune_mode",
+    "tidb_skip_missing_partition_stats",
 ];
 
 /// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
@@ -6200,6 +6202,94 @@ mod fence_tests {
         assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
         assert!(new_sess.vars().enable_force_inline_cte);
         assert_eq!(new_sess.vars().cte_max_recursion_depth, 250);
+    }
+
+    #[test]
+    fn partition_sysvars_allowed_and_synced_on_poc() {
+        for var in [
+            "tidb_partition_prune_mode",
+            "tidb_skip_missing_partition_stats",
+        ] {
+            assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+            assert!(
+                router::sync::SYNCED_SYSVARS.contains(&var),
+                "SYNCED_SYSVARS: {var}"
+            );
+        }
+
+        let mut session = validation_session(&[
+            ("tidb_partition_prune_mode", "dynamic"),
+            ("tidb_skip_missing_partition_stats", "OFF"),
+        ]);
+
+        // Session SET succeeds for both partition pruning sysvars.
+        run_over(
+            &mut session,
+            "SET SESSION tidb_partition_prune_mode = 'static', tidb_skip_missing_partition_stats = ON",
+        )
+        .1
+        .unwrap();
+        assert_eq!(
+            session.vars().get_system_var("tidb_partition_prune_mode").0,
+            "static"
+        );
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_skip_missing_partition_stats")
+                .0,
+            "ON"
+        );
+
+        // SET DEFAULT restores defaults.
+        run_over(
+            &mut session,
+            "SET tidb_partition_prune_mode = DEFAULT, tidb_skip_missing_partition_stats = DEFAULT",
+        )
+        .1
+        .unwrap();
+        assert_eq!(
+            session.vars().get_system_var("tidb_partition_prune_mode").0,
+            "dynamic"
+        );
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_skip_missing_partition_stats")
+                .0,
+            "OFF"
+        );
+
+        // Router sync applies both into NewSession without diverging.
+        let mut new_sess = validation_session(&[]);
+        let mut diverged = std::collections::BTreeSet::new();
+        let mut pending_defaults = std::collections::BTreeMap::new();
+        let Statement::Set(sync_assigns) = tidb_sql::parse_and_lower(
+            "SET SESSION tidb_partition_prune_mode = 'static', tidb_skip_missing_partition_stats = ON",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let poc_vals = PocValues {
+            current_db: None,
+            collation_database: None,
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            results_charset: Some("utf8mb4".to_owned()),
+        };
+        router::sync::sync_set(
+            new_sess.vars_mut(),
+            &mut diverged,
+            &mut pending_defaults,
+            true,
+            &sync_assigns,
+            &poc_vals,
+        );
+        assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
+        assert_eq!(new_sess.vars().state.partition_prune_mode, "static");
+        assert!(new_sess.vars().skip_missing_partition_stats);
     }
 }
 

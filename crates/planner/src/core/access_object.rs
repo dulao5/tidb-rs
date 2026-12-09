@@ -18,7 +18,6 @@
 use std::fmt;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_model::TableInfo;
 use tipb::ExplainOperator;
 
@@ -411,25 +410,85 @@ impl BatchPointGetPlan {
     }
 }
 
-/// `getDynamicAccessPartition`. Go returns nil for a table that is not partitioned or when
-/// the statement does not use dynamic pruning (`Ok(None)`); for a partitioned table it runs
-/// `PartitionPruning`, which is not ported: partitioned tables stop in the plan builder.
-// go: getDynamicAccessPartition L2 (the partition pruning part is blocked-by:D09.12)
+/// `getDynamicAccessPartition` (`pkg/planner/core/access_object.go:380`).
+// go: getDynamicAccessPartition L1
 pub fn get_dynamic_access_partition(
     sctx: &PlanCtx<'_>,
     tbl_info: &TableInfo,
-    _phys_plan_part_info: Option<&PhysPlanPartInfo>,
-    _as_name: &str,
+    phys_plan_part_info: Option<&PhysPlanPartInfo>,
+    as_name: &str,
 ) -> Result<Option<DynamicPartitionAccessObject>, Error> {
-    let pi = tbl_info.get_partition_info();
-    if pi.is_none() || !sctx.vars.stmt_ctx().use_dynamic_partition_prune() {
+    let Some(pi) = tbl_info.get_partition_info() else {
+        return Ok(None);
+    };
+    if !sctx.vars.stmt_ctx().use_dynamic_partition_prune() {
         return Ok(None);
     }
-    // glue: blocked-by:D09.12 (the access object of a partitioned table needs PartitionPruning)
-    Err(blocked(
-        "D09.12",
-        "the partitions a partitioned table reader accesses (PartitionPruning)",
-    ))
+
+    let mut res = DynamicPartitionAccessObject {
+        table: if !as_name.is_empty() {
+            as_name.to_owned()
+        } else {
+            tbl_info.name.o.clone()
+        },
+        ..Default::default()
+    };
+    if let Some(is) = sctx.domain_info_schema.as_deref() {
+        if let Some(db) = is.schema_by_id(tbl_info.dbid) {
+            res.database = db.name.o.clone();
+        } else if let Some(db_name) = is.schema_name_by_id(tbl_info.dbid) {
+            res.database = db_name.o;
+        }
+    }
+
+    let tmp = match sctx.domain_info_schema.as_deref() {
+        Some(is) => is.full_table_by_id(tbl_info.id)?,
+        None => tidb_infoschema::table::mock_table_from_meta(std::sync::Arc::new(tbl_info.clone())),
+    };
+    let Some(tbl_ref) = tmp else {
+        res.err = format!("partition table not found:{}", tbl_info.id);
+        return Ok(Some(res));
+    };
+    let Some(pt) = tbl_ref.get_partitioned_table() else {
+        res.err = format!("partition table not found:{}", tbl_info.id);
+        return Ok(Some(res));
+    };
+
+    let empty_info = PhysPlanPartInfo::default();
+    let part_info = phys_plan_part_info.unwrap_or(&empty_info);
+    let idx_arr = match crate::core::partition_prune::partition_pruning(
+        sctx,
+        pt,
+        &part_info.pruning_conds,
+        &part_info.partition_names,
+        &part_info.columns,
+        &part_info.column_names,
+    ) {
+        Ok(arr) => arr,
+        Err(err) => {
+            if tidb_base::blocked::blocked_by(&err).is_some() {
+                return Err(err);
+            }
+            res.err = format!(
+                "partition pruning error:{}",
+                String::from_utf8_lossy(&err.error())
+            );
+            return Ok(Some(res));
+        }
+    };
+
+    if idx_arr.len() == 1 && idx_arr[0] == crate::core::rule_partition_processor::FullRange {
+        res.all_partitions = true;
+        return Ok(Some(res));
+    }
+
+    let defs = pi.definitions.as_deref().unwrap_or(&[]);
+    for idx in idx_arr {
+        if let Some(def) = defs.get(idx as usize) {
+            res.partitions.push(def.name.o.clone());
+        }
+    }
+    Ok(Some(res))
 }
 
 impl PhysicalTableReader {

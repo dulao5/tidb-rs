@@ -75,8 +75,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.9", 6),
     // Virtual generated columns.
     ("D09.1", 2),
-    // Partitioned tables (2 of them in a join).
-    ("D09.12", 6),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
@@ -1649,7 +1647,7 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// that build since DATE_ADD / DATE_SUB (the time functions, D08.7) are ported, and the 2
 /// and the 2 comment-style optimizer hint statements that build since planner hint wiring
 /// (D13.3), and the 2 IN-subquery statements that build since subquery rewriting (D09.6 PR 2a).
-const EXPECTED_R29_NORMALIZED: usize = 2553;
+const EXPECTED_R29_NORMALIZED: usize = 2559;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {
