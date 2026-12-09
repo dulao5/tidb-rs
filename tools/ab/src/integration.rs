@@ -116,6 +116,8 @@ struct Conn {
     hypo_indexes: BTreeMap<(String, String), BTreeMap<String, (usize, String)>>,
     /// Session-local active roles modified by A-only `SET ROLE ...` (`role -> (line, sql)`).
     set_roles: BTreeMap<String, (usize, String)>,
+    /// Active A-only session SQL bindings (`(default_db, normalized_sql) -> (line, sql)`).
+    session_bindings: BTreeMap<(String, String), (usize, String)>,
     /// Session statements B rejected (still possibly in effect on A).
     rejected: Vec<String>,
     /// Result-affecting session variables (`mysqltest::affects_results`) that A has set and B
@@ -827,6 +829,7 @@ impl Runner<'_> {
             temp_tables: BTreeSet::new(),
             hypo_indexes: BTreeMap::new(),
             set_roles: BTreeMap::new(),
+            session_bindings: BTreeMap::new(),
             rejected: Vec::new(),
             diverged: BTreeMap::new(),
             plan_diverged: BTreeMap::new(),
@@ -1114,6 +1117,16 @@ impl Runner<'_> {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
                     }
+                    if let Some(eff) = mysqltest::session_binding_effect(sql, &conn.db) {
+                        match eff {
+                            mysqltest::SessionBindingEffect::Create(key) => {
+                                conn.session_bindings.insert(key, (line, sql.to_string()));
+                            }
+                            mysqltest::SessionBindingEffect::Drop(key) => {
+                                conn.session_bindings.remove(&key);
+                            }
+                        }
+                    }
                     if let Some(eff) = mysqltest::set_role_effect(sql) {
                         match eff {
                             mysqltest::SetRoleEffect::Default => conn.set_roles.clear(),
@@ -1313,11 +1326,34 @@ impl Runner<'_> {
                     .iter()
                     .next()
                     .filter(|_| mysqltest::reads_last_plan_source(sql));
+                let hinted_binding =
+                    mysqltest::hinted_session_binding_key(class_sql_for_stats, &conn.db)
+                        .and_then(|k| conn.session_bindings.get(&k));
                 let plan_shown = conn.plan_diverged.iter().find(|(var, _)| {
                     mysqltest::reads_plan(sql)
                         || (*var == SESSION_BINDING && mysqltest::shows_session_bindings(sql))
                         || (*var != SESSION_BINDING && mysqltest::reads_session_var(sql, var))
                 });
+                if plan_last_source.is_none()
+                    && conn.diverged.is_empty()
+                    && let Some((at, stmt)) = hinted_binding
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = REJECTED_SETTING.into();
+                    out.detail = format!(
+                        "A only: `{}` ({SESSION_BINDING}, line {at})",
+                        truncate(stmt, 120)
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({
+                            "kind": REJECTED_SETTING,
+                            "detail": out.detail,
+                            "cause": {"line": at, "sql": stmt, "var": SESSION_BINDING},
+                        }),
+                    ));
+                    return out;
+                }
                 let (hit, kind) = match conn.diverged.iter().next().or(plan_last_source) {
                     Some(h) => (Some(h), SESSION_DIVERGED),
                     None => (plan_shown, REJECTED_SETTING),

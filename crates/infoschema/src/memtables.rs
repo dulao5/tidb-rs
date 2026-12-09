@@ -5,10 +5,12 @@
 //! (`createInfoSchemaTable`, `infoschemaTable`).
 //!
 //! Defined so far: the cluster diagnostics tables `CLUSTER_INFO`, `CLUSTER_CONFIG`,
-//! `CLUSTER_LOG`, `CLUSTER_LOAD`, `CLUSTER_HARDWARE` and `CLUSTER_SYSTEMINFO`, whose reads
+//! `CLUSTER_LOG`, `CLUSTER_LOAD`, `CLUSTER_HARDWARE` and `CLUSTER_SYSTEMINFO`, and the deadlock
+//! tables `DEADLOCKS` and `CLUSTER_DEADLOCKS`, whose reads
 //! (the planner's memory-table path and the retrievers) are boundary stubs; defining them
 //! lets the privilege check of their retrievers run before that stub, as in Go
-//! (`executor/memtable_reader.go`). And the statements summary tables `STATEMENTS_SUMMARY`
+//! (`executor/memtable_reader.go`, `executor/infoschema_reader.go`). And the statements summary
+//! tables `STATEMENTS_SUMMARY`
 //! and `STATEMENTS_SUMMARY_HISTORY` (read on the new stack, D14.2 spec §3), with their
 //! cluster tables (whose reads are boundary stubs). The other entries of Go's `tableNameToColumns` and
 //! `tableIDMap` are not defined yet (D06.6): a query of such a table is `1146` (table
@@ -89,6 +91,11 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (
         crate::cluster::ClusterTableStatementsSummaryHistory,
         InformationSchemaDBID + 62,
+    ),
+    (TableDeadlocks, InformationSchemaDBID + 72),
+    (
+        crate::cluster::ClusterTableDeadlocks,
+        InformationSchemaDBID + 73,
     ),
 ];
 
@@ -737,6 +744,57 @@ fn table_statements_summary_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableDeadlocksCols` (the names are `pkg/util/deadlockhistory`'s column constants).
+fn table_deadlocks_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "The ID to distinguish different deadlock events",
+            ..col("DEADLOCK_ID", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            decimal: 6,
+            comment: "The physical time when the deadlock occurs",
+            ..col("OCCUR_TIME", mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Whether the deadlock is retryable. Retryable deadlocks are usually not reported to the client",
+            ..col("RETRYABLE", mysql::TypeTiny, 1)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "The transaction ID (start ts) of the transaction that's trying to acquire the lock",
+            ..col("TRY_LOCK_TRX_ID", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            comment: "The digest of the SQL that's being blocked",
+            ..col("CURRENT_SQL_DIGEST", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "The normalized SQL that's being blocked",
+            ..col(
+                "CURRENT_SQL_DIGEST_TEXT",
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+        columnInfo {
+            comment: "The key on which a transaction is waiting for another",
+            ..col("KEY", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            comment: "Information of the key",
+            ..col("KEY_INFO", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            comment: "The transaction ID (start ts) of the transaction that's currently holding the lock",
+            ..col("TRX_HOLDING_LOCK", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -754,6 +812,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 TableStatementsSummaryHistory,
                 table_statements_summary_cols(),
             ),
+            (TableDeadlocks, table_deadlocks_cols()),
         ];
         crate::cluster::init(&mut m);
         m
@@ -1238,6 +1297,72 @@ mod tests {
         assert!(is_unported_information_schema_table("COLUMNS"));
         assert!(is_unported_information_schema_table("tables"));
         assert!(is_unported_information_schema_table("key_column_usage"));
+        assert!(!is_unported_information_schema_table("deadlocks"));
+        assert!(!is_unported_information_schema_table("cluster_deadlocks"));
         assert!(!is_unported_information_schema_table("no_such_table"));
+    }
+
+    #[test]
+    fn deadlocks_meta_matches_go() {
+        let cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableDeadlocks)
+            .unwrap()
+            .1;
+        let mut meta = build_table_meta(TableDeadlocks, cols);
+        meta.id = table_id(TableDeadlocks).unwrap();
+        assert_eq!(meta.id, InformationSchemaDBID + 72);
+        assert_eq!(meta.name.o, "DEADLOCKS");
+        let meta_cols = meta.columns.as_ref().unwrap();
+        let names: Vec<&str> = meta_cols.iter().map(|c| c.name.o.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "DEADLOCK_ID",
+                "OCCUR_TIME",
+                "RETRYABLE",
+                "TRY_LOCK_TRX_ID",
+                "CURRENT_SQL_DIGEST",
+                "CURRENT_SQL_DIGEST_TEXT",
+                "KEY",
+                "KEY_INFO",
+                "TRX_HOLDING_LOCK",
+            ]
+        );
+        assert_eq!(meta_cols[0].field_type.get_type(), mysql::TypeLonglong);
+        assert_eq!(meta_cols[0].field_type.get_flen(), 21);
+        assert_eq!(meta_cols[0].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(meta_cols[1].field_type.get_type(), mysql::TypeTimestamp);
+        assert_eq!(meta_cols[1].field_type.get_flen(), 26);
+        assert_eq!(meta_cols[1].field_type.get_decimal(), 6);
+        assert_eq!(
+            meta_cols[3].field_type.get_flag(),
+            mysql::NotNullFlag | mysql::UnsignedFlag
+        );
+        assert_eq!(meta_cols[4].field_type.get_type(), mysql::TypeVarchar);
+        assert_eq!(meta_cols[4].field_type.get_flen(), 64);
+        assert_eq!(meta_cols[5].field_type.get_type(), mysql::TypeBlob);
+        assert_eq!(meta_cols[5].field_type.get_flen(), UnspecifiedLength);
+        assert_eq!(
+            meta_cols[8].field_type.get_flag(),
+            mysql::NotNullFlag | mysql::UnsignedFlag
+        );
+        let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+        assert!(tbl.type_().is_virtual_table());
+
+        let cluster_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == crate::cluster::ClusterTableDeadlocks)
+            .unwrap()
+            .1;
+        let mut cluster_meta =
+            build_table_meta(crate::cluster::ClusterTableDeadlocks, cluster_cols);
+        cluster_meta.id = table_id(crate::cluster::ClusterTableDeadlocks).unwrap();
+        assert_eq!(cluster_meta.id, InformationSchemaDBID + 73);
+        assert_eq!(cluster_meta.columns.as_ref().unwrap().len(), 10);
+        assert_eq!(cluster_meta.columns.as_ref().unwrap()[0].name.o, "INSTANCE");
+        let cluster_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(cluster_meta)).unwrap();
+        assert!(cluster_tbl.type_().is_cluster_table());
     }
 }

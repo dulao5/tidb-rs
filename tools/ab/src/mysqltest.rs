@@ -774,6 +774,272 @@ pub fn creates_session_binding(sql: &str) -> bool {
     t(0) == "CREATE" && (t(1) == "BINDING" || (t(1) == "SESSION" && t(2) == "BINDING"))
 }
 
+/// Session-local SQL binding state change executed on A only (`CREATE [SESSION] BINDING FOR
+/// <orig> USING <bind>`, `DROP [SESSION] BINDING FOR <orig>`), keyed by `(default_db,
+/// normalized_sql)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionBindingEffect {
+    Create((String, String)),
+    Drop((String, String)),
+}
+
+/// Extracts the `(default_db, normalized_sql)` key affected by an A-only `CREATE [SESSION]
+/// BINDING FOR <orig> USING <bind>` or `DROP [SESSION] BINDING FOR <orig>` statement.
+pub fn session_binding_effect(sql: &str, db: &str) -> Option<SessionBindingEffect> {
+    let toks = sql::tokens(sql);
+    let is_w = |i: usize, kw: &str| toks.get(i).is_some_and(|t| t.is_word(sql, kw));
+    let (is_create, after_binding) = if is_w(0, "CREATE") || is_w(0, "DROP") {
+        let create = is_w(0, "CREATE");
+        if is_w(1, "BINDING") {
+            (create, 2)
+        } else if is_w(1, "SESSION") && is_w(2, "BINDING") {
+            (create, 3)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    if !is_w(after_binding, "FOR") {
+        return None;
+    }
+    let orig_start = after_binding + 1;
+    // `DROP BINDING FOR SQL DIGEST '...'` has no `<orig>` SQL text here.
+    if is_w(orig_start, "SQL") && is_w(orig_start + 1, "DIGEST") {
+        return None;
+    }
+    if orig_start >= toks.len() {
+        return None;
+    }
+    let is_stmt_lead = |i: usize| {
+        toks.get(i).is_some_and(|t| {
+            matches!(
+                t.text(sql).to_ascii_uppercase().as_str(),
+                "SELECT" | "WITH" | "TABLE" | "VALUES" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE"
+            ) || t.text(sql) == "("
+        })
+    };
+    let mut orig_end = toks.len();
+    for i in orig_start..toks.len() {
+        if toks[i].depth == 0
+            && toks[i].is_word(sql, "USING")
+            && (i + 1 < toks.len())
+            && !toks[i + 1].text(sql).eq_ignore_ascii_case("(")
+            && is_stmt_lead(i + 1)
+        {
+            orig_end = i;
+            break;
+        }
+    }
+    // Also handle parenthesized `USING (SELECT ...)` where token after `(` is a statement keyword.
+    if orig_end == toks.len() {
+        for i in orig_start..toks.len() {
+            if toks[i].depth == 0
+                && toks[i].is_word(sql, "USING")
+                && toks.get(i + 1).is_some_and(|t| t.text(sql) == "(")
+                && toks.get(i + 2).is_some_and(|t| {
+                    matches!(
+                        t.text(sql).to_ascii_uppercase().as_str(),
+                        "SELECT" | "WITH" | "TABLE" | "VALUES"
+                    )
+                })
+            {
+                orig_end = i;
+                break;
+            }
+        }
+    }
+    if is_create && orig_end == toks.len() {
+        return None;
+    }
+    let norm = normalize_binding_tokens(&toks[orig_start..orig_end], sql);
+    if norm.is_empty() {
+        return None;
+    }
+    let key = (db.to_ascii_lowercase(), norm);
+    Some(if is_create {
+        SessionBindingEffect::Create(key)
+    } else {
+        SessionBindingEffect::Drop(key)
+    })
+}
+
+/// Whether `sql` contains an optimizer hint comment `/*+ ... */` outside quotes and line
+/// comments.
+pub fn has_optimizer_hint(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            b'#' => i = sql::skip_line(b, i),
+            b'-' if sql::is_dash_comment(b, i) => i = sql::skip_line(b, i),
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                if b.get(i + 2) == Some(&b'+') {
+                    return true;
+                }
+                i = sql::skip_block(b, i);
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// When `sql` is a read query carrying an optimizer hint (`/*+ ... */`), returns its
+/// `(default_db, normalized_sql)` key so the runner can check if an active A-only session
+/// binding overrides those hints on A (emitting Go's `Warning 1105: The system ignores the
+/// hints in the current query and uses the hints specified in the bindSQL: ...`).
+pub fn hinted_session_binding_key(sql: &str, db: &str) -> Option<(String, String)> {
+    if !has_optimizer_hint(sql) || reads_plan(sql) {
+        return None;
+    }
+    let toks = sql::tokens(sql);
+    let first = toks.first()?;
+    if !matches!(
+        first.text(sql).to_ascii_uppercase().as_str(),
+        "SELECT" | "WITH" | "TABLE" | "VALUES"
+    ) && first.text(sql) != "("
+    {
+        return None;
+    }
+    let norm = normalize_binding_tokens(&toks, sql);
+    (!norm.is_empty()).then(|| (db.to_ascii_lowercase(), norm))
+}
+
+fn normalize_binding_tokens(toks: &[sql::Token], sql: &str) -> String {
+    let mut items: Vec<String> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let tok = &toks[i];
+        // Strip table index hints: `USE|FORCE|IGNORE {INDEX|KEY} [FOR {JOIN|ORDER BY|GROUP BY}] (...)`.
+        if tok.kind == TokenKind::Word
+            && matches!(
+                tok.text(sql).to_ascii_uppercase().as_str(),
+                "USE" | "FORCE" | "IGNORE"
+            )
+            && toks.get(i + 1).is_some_and(|n| {
+                n.kind == TokenKind::Word
+                    && matches!(n.text(sql).to_ascii_uppercase().as_str(), "INDEX" | "KEY")
+            })
+        {
+            let mut j = i + 2;
+            if toks.get(j).is_some_and(|t| t.is_word(sql, "FOR")) {
+                j += 1;
+                if toks.get(j).is_some_and(|t| t.is_word(sql, "JOIN")) {
+                    j += 1;
+                } else if toks
+                    .get(j)
+                    .is_some_and(|t| t.is_word(sql, "ORDER") || t.is_word(sql, "GROUP"))
+                    && toks.get(j + 1).is_some_and(|t| t.is_word(sql, "BY"))
+                {
+                    j += 2;
+                }
+            }
+            if let Some(open) = toks.get(j)
+                && open.text(sql) == "("
+            {
+                let d = open.depth;
+                j += 1;
+                while j < toks.len() {
+                    if toks[j].depth == d && toks[j].text(sql) == ")" {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Collapse unary `+` / `-` directly preceding a numeric literal into `?`.
+        if tok.kind == TokenKind::Punct
+            && matches!(tok.text(sql), "+" | "-")
+            && toks.get(i + 1).is_some_and(|n| n.kind == TokenKind::Number)
+            && items.last().is_none_or(|prev| {
+                matches!(
+                    prev.as_str(),
+                    "(" | ","
+                        | "="
+                        | "<"
+                        | ">"
+                        | "!"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "WHERE"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "IN"
+                        | "LIMIT"
+                        | "OFFSET"
+                        | "BETWEEN"
+                        | "BY"
+                        | "SELECT"
+                        | "VALUES"
+                        | "WHEN"
+                        | "THEN"
+                        | "ELSE"
+                        | "HAVING"
+                        | "ON"
+                )
+            })
+        {
+            items.push("?".into());
+            i += 2;
+            continue;
+        }
+        match tok.kind {
+            TokenKind::Number | TokenKind::Str => items.push("?".into()),
+            TokenKind::Quoted => items.push(tok.ident(sql).to_ascii_uppercase()),
+            TokenKind::Word => {
+                for (idx, part) in tok.text(sql).split('.').enumerate() {
+                    if idx > 0 {
+                        items.push(".".into());
+                    }
+                    items.push(part.to_ascii_uppercase());
+                }
+            }
+            TokenKind::Punct => items.push(tok.text(sql).to_string()),
+        }
+        i += 1;
+    }
+    // Collapse `IN ( ? , ? , ... )` to `IN ( ? )`, matching Go's `parser.Normalize`.
+    let mut collapsed: Vec<String> = Vec::with_capacity(items.len());
+    let mut k = 0;
+    while k < items.len() {
+        if items[k] == "IN"
+            && items.get(k + 1).map(String::as_str) == Some("(")
+            && items.get(k + 2).map(String::as_str) == Some("?")
+        {
+            let mut m = k + 3;
+            let mut all_placeholders = true;
+            while m < items.len() && items[m] != ")" {
+                if items[m] == "," && items.get(m + 1).map(String::as_str) == Some("?") {
+                    m += 2;
+                } else {
+                    all_placeholders = false;
+                    break;
+                }
+            }
+            if all_placeholders && items.get(m).map(String::as_str) == Some(")") {
+                collapsed.push("IN".into());
+                collapsed.push("(".into());
+                collapsed.push("?".into());
+                collapsed.push(")".into());
+                k = m + 1;
+                continue;
+            }
+        }
+        collapsed.push(std::mem::take(&mut items[k]));
+        k += 1;
+    }
+    collapsed.join(" ")
+}
+
 /// Whether a statement lists session bindings (`SHOW [SESSION|LOCAL] BINDINGS ..`; without a
 /// scope `SHOW BINDINGS` reads session bindings, whereas `SHOW GLOBAL BINDINGS` reads global
 /// bindings from `mysql.bind_info`).
@@ -2779,5 +3045,76 @@ mod tests {
             set_role_effect("DROP ROLE IF EXISTS r29473, 'r2'@'%';"),
             Some(SetRoleEffect::DropRoles(vec!["r29473".into(), "r2".into()]))
         );
+    }
+
+    #[test]
+    fn session_binding_hint_matching() {
+        let db = "planner__core__integration";
+        let create_sql = "create session binding for select * from t where a > 1 and a < 10 order by b \
+            using select /*+ use_index(t, idx_a) */ * from t where a > 1 and a < 10 order by b";
+        let Some(SessionBindingEffect::Create(key)) = session_binding_effect(create_sql, db) else {
+            panic!("expected SessionBindingEffect::Create");
+        };
+        // Unhinted query does not get skipped (its result rows and 0 warnings agree).
+        assert_eq!(
+            hinted_session_binding_key("select * from t where a > 1 and a < 10 order by b", db),
+            None
+        );
+        // Same normalized query carrying an optimizer hint matches (Go emits Warning 1105).
+        assert_eq!(
+            hinted_session_binding_key(
+                "select /*+ use_index(t, idx_b) */ * from t where a > 5 and a < 20 order by b",
+                db
+            ),
+            Some(key.clone())
+        );
+        // Unrelated hinted query on the same connection does NOT match.
+        let other_hinted = hinted_session_binding_key(
+            "select /*+ hash_join(t1) merge_join(t2) */ * from t t1 join t t2 join t t3 where t1.a = t2.a and t2.a=t3.a",
+            db,
+        )
+        .unwrap();
+        assert_ne!(other_hinted, key);
+        // DROP SESSION BINDING produces the matching Drop key; GLOBAL bindings are ignored.
+        assert_eq!(
+            session_binding_effect(
+                "drop session binding for select * from t where a > 0 and a < 99 order by b",
+                db
+            ),
+            Some(SessionBindingEffect::Drop(key))
+        );
+        assert_eq!(
+            session_binding_effect(
+                "create global binding for select * from t using select /*+ use_index(t, idx_a) */ * from t",
+                db
+            ),
+            None
+        );
+        // IN-list normalization and JOIN ... USING (col) before binding USING clause.
+        let Some(SessionBindingEffect::Create(in_key)) = session_binding_effect(
+            "create binding for select * from t1 join t2 using (id) where t1.a in (1) \
+             using select /*+ hash_join(t1) */ * from t1 join t2 using (id) where t1.a in (1)",
+            db,
+        ) else {
+            panic!("expected Create for JOIN USING + IN-list");
+        };
+        assert_eq!(
+            session_binding_effect(
+                "drop binding for select * from t1 use index (idx_a) join t2 using (id) where t1.a in (1, 2, 3)",
+                db
+            ),
+            Some(SessionBindingEffect::Drop(in_key.clone()))
+        );
+        assert_eq!(
+            hinted_session_binding_key(
+                "select /*+ merge_join(t1) */ * from `t1` join `t2` using (`id`) where `t1`.`a` in (4, 5)",
+                db
+            ),
+            Some(in_key)
+        );
+        // Quoted `/*+ ... */` inside a string literal is not an optimizer hint.
+        assert!(!has_optimizer_hint(
+            "select '/*+ use_index(t, idx_b) */' from t"
+        ));
     }
 }

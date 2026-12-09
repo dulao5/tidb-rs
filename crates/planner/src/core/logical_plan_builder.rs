@@ -10122,9 +10122,12 @@ pub fn has_priv(
 
 /// The privilege checks of the memory-table retrievers (`pkg/executor/memtable_reader.go`
 /// `fetchClusterConfig`, `clusterServerInfoRetriever.retrieve`, `clusterLogRetriever.initialize`;
-/// `pkg/executor/infoschema_reader.go` `memtableRetriever.retrieve` for `CLUSTER_INFO`), made
+/// `pkg/executor/infoschema_reader.go` `memtableRetriever.retrieve` for `CLUSTER_INFO`,
+/// `deadlocksTableRetriever.retrieve` for `DEADLOCKS`), made
 /// where tidb-rs stops at the memory-table boundary stub (D10.11 / D12.13): the table then
-/// gives Go's `1227` instead of the stub. Go makes them while executing, so where Go reads
+/// gives Go's `1227` instead of the stub. (`CLUSTER_DEADLOCKS` is a `ClusterTable` whose
+/// TiDB coprocessor RPC wraps the retriever error into `1105`, so it stays on the `D10.11`
+/// stub.) Go makes them while executing, so where Go reads
 /// nothing a query still gets `1227` here (a known difference until the reads are ported):
 /// `cluster_config` / `cluster_log` with predicates the extractor finds contradictory
 /// (`SkipRequest`), a plan that never opens the reader (`LIMIT 0`), and `EXPLAIN`.
@@ -10137,7 +10140,7 @@ fn mem_table_retriever_privilege(
     use tidb_base::mysql::{ConfigPriv, ProcessPriv};
     use tidb_infoschema::memtables::{
         TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad,
-        TableClusterLog, TableClusterSystemInfo,
+        TableClusterLog, TableClusterSystemInfo, TableDeadlocks,
     };
     if db_name_l != tidb_infoschema::metadef::InformationSchemaName.l {
         return Ok(());
@@ -10150,6 +10153,7 @@ fn mem_table_retriever_privilege(
         || table_name_l.eq_ignore_ascii_case(TableClusterLoad)
         || table_name_l.eq_ignore_ascii_case(TableClusterSystemInfo)
         || table_name_l.eq_ignore_ascii_case(TableClusterLog)
+        || table_name_l.eq_ignore_ascii_case(TableDeadlocks)
     {
         Some((ProcessPriv, "PROCESS"))
     } else {
