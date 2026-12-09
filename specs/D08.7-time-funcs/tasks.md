@@ -55,7 +55,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
     - 共享自由辅助 `isDuration`（放入 `crates/expression/src/builtin_time.rs` `pub(crate)`）。
   - 在 `eval/mod.rs` 新增 `SigExtra::TimeLiteral(Time)` 与 `SigExtra::DurationLiteral(Duration)`；在 `builtin_registry.rs` 注册 `ast::DateLiteral`、`ast::TimeLiteral`、`ast::TimestampLiteral`；确认 `bf.args` 置空及 `UnCacheableFunctions` 行为与 Go 一致。
 - [ ] **T1.2 `govec` `timefuncs` 建域与 CI 非 UTC 检查**
-  - 在 `tidb-rs-tracker` 新增 `govec/domains/timefuncs.go`（`Blocks: ["D08.7"]`, `Gzip: true`）与 `govec/domains/timefuncs_pending.go`：已移植 77 个函数用 `"covered by the cast domain (tidb-rs#714)"` 豁免，其余用待后续切片说明；更新 `govec/domains/cast_pending_d087.go` 把 `"a later part of D08.7"` 改为 `"covered by the timefuncs domain (specs/D08.7-time-funcs/spec.md §11)"`。
+  - 在 `tidb-rs-tracker` 新增 `govec/domains/timefuncs.go`（`Blocks: ["D08.7"]`, `Gzip: true`）与 `govec/domains/timefuncs_pending.go`：已移植 77 个函数用 `"covered by the cast domain (tidb-rs#714)"` 豁免，其余用待后续切片说明；更新 `govec/domains/cast_pending_d087.go` 把 `"a later part of D08.7"` 改为 `"covered by the timefuncs domain (D08.7 spec §11)"`（确保 `"D08.7"` 后紧跟 `" spec"` 以通过 `coverage_test.go` `citationRe` 校验）。
   - 生成 `litbuild` + `timeclone`（涵盖合法/非法字面量、微秒 fsp 0–6、零日期/部分零日期、`n == 0` chunk、非 Constant `args[0]` panic），取 tracker CI `amd64`/`arm64` `timefuncs.jsonl.gz` 写入 `tidb-rs`。
   - 新增 `crates/expression/tests/govec_timefuncs.rs`，并在 `.github/workflows/ci.yml` 增加 Linux `TZ: America/Sao_Paulo` 步骤同时跑 `govec_timefuncs` 与 `builtin_time*` 单元测试。
 - [ ] **T1.3 验收**
@@ -83,9 +83,10 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ### TIME3：星期/月份名与日期时间分量提取（阻塞 #3 `dayname` 33 + Top 15 多项）
 
-- [ ] **T3.1 `DAYNAME` 多求值类型基础设施（`eval/mod.rs` + `builtin_cast.rs`）**
+- [ ] **T3.1 `DAYNAME` 多求值类型基础设施（`eval/mod.rs` + `builtin_cast.rs` + tracker 豁免同步）**
   - 按 spec §12.1 为 `SigDesc` 增加可选的 `ImplicitNumericDrivers` 并在 `BuiltinFunc::{eval_int, eval_real, vec_eval}` 支持 `builtinDayNameSig` 的隐式 Int/Real 路径。
-  - 在 `BuiltinFunc::{eval_int, eval_real}` 与 `RpnProgram::compile_into`（`eval/mod.rs:1354`）打通 `builtinCastStringAsIntSig`（`can_implicit_eval_int`）与 `builtinCastStringAsRealSig`（`can_implicit_eval_real`）透传，更新 `specs/D08.8-cast/spec.md §4.5` 与 `crates/expression/src/builtin_cast.rs:813` 注释。
+  - 在 `RpnNode::Call` 增加 `as_type: Option<EvalType>`（默认 `None`），并在 `BuiltinFunc::{eval_int, eval_real}` 与 `RpnProgram::compile_into`（`eval/mod.rs:1287-1367`）打通 `builtinCastStringAsIntSig`（`can_implicit_eval_int`）与 `builtinCastStringAsRealSig`（`can_implicit_eval_real`）透传（根节点与嵌套子表达式均产出目标 `ETInt`/`ETReal` 列）；更新 `specs/D08.8-cast/spec.md §4.5` 与 `crates/expression/src/builtin_cast.rs:813-817, 854` 注释。
+  - 更新 `tidb-rs-tracker` 中 `govec/domains/cast_pending.go:33-34`（`CanImplicitEvalInt` / `CanImplicitEvalReal`）与 `govec/domains/expr_pending.go:77`（`implicitEvalReal`）的 3 条裸 `D08.7` 豁免说明为 `"ported (...): replayed by the timefuncs domain through DAYNAME (D08.7 spec §12.1)"`（不碰 `cast.jsonl.gz` / `expr.jsonl.gz`）。
 - [ ] **T3.2 Rust 实现（`crates/expression/src/builtin_time_parts.rs`）**
   - 函数类与签名（86 个 Go 函数：`builtin_time.go` 51、`builtin_time_vec.go` 35）：
     - `dayNameFunctionClass` / `builtinDayNameSig`（10 方法：`evalIndex`/`evalInt`/`evalReal`/`evalString` 与 `vecEval*`/`Clone`/`vectorized`）；
@@ -111,8 +112,9 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
     - 自由辅助 `getTimeZone`、`convertTimeToMysqlTime`（放入 `builtin_time.rs` `pub(crate)`）、`goTimeToMysqlUnixTimestamp`、`evalFromUnixTime`、`fieldString`；
     - **`P1-1`**：在 `crates/expression/src/util.rs` 移植 `pub fn time_zone2int(tz: &str) -> i32`（`// go: timeZone2int L1`）。
   - 注册 `ast::UnixTimestamp`、`ast::FromUnixTime`、`ast::ConvertTz`。
-- [ ] **T4.2 必改下游测试与跟踪更新**
+- [ ] **T4.2 必改下游测试、路由系统变量同步与跟踪更新**
   - 修改 `crates/planner/tests/partition_table.rs:543` 与 `crates/planner/tests/partition_pruning.rs:715`：把占位函数从 `"unix_timestamp(\`ts\`)"` 改为另一个仍未移植块的函数，确保测试继续真实测到 `blocked-by` 延迟错误路径。
+  - 将 `"timestamp"` 加入 `IGNORED_SYSVARS`（`crates/poc/session/src/lib.rs:862`）与 `SYNCED_SYSVARS`（`crates/poc/session/src/router/sync.rs:17`），并在 `router/sync.rs:159, 231` 处理 `!sv.has_global_scope()` 的 `SetValue::Default` 回退至 `sv.value.to_owned()`（`"0"`）而非调 `get_global_system_var`。
   - 重跑 `gen_pb_sigs.py` 消除 **5 个 PB 桩**：`UnixTimestampCurrent`、`UnixTimestampInt`、`UnixTimestampDec`、`FromUnixTime1Arg`、`FromUnixTime2Arg`（`distsql_builtin.rs` `-5`，`215 -> 210`）。
   - 更新 `govec_rewrite.rs:57`：`("D08.7", 12)` → `("D08.7", 10)`（`unix_timestamp(g)`）。
   - 更新 `govec/domains/cast_pending_d0812.go:54` 中的 `timeZone2int` 条目为已移植，并勾选本文件 `P1-1`。
@@ -165,8 +167,9 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
     - `weekFunctionClass` / `builtinWeekWithModeSig`、`builtinWeekWithoutModeSig`（含 `DefaultWeekFormatMode` 与 `OwnArgs`）；
     - `yearWeekFunctionClass` / `builtinYearWeekWithModeSig`、`builtinYearWeekWithoutModeSig`。
   - 注册 8 个 `ast::*` 函数名。
-- [ ] **T7.2 下游解锁、PB 下推与测试**
+- [ ] **T7.2 下游解锁、系统变量同步、PB 下推与测试**
   - **移除 `crates/planner/src/util/null_misc.rs:701-704` 中 4 个 `week_*` / `yearweek_*` `BLOCKED` 条目**并跑通单元测试。
+  - 将 `"default_week_format"` 加入 `IGNORED_SYSVARS`、`SYNCED_SYSVARS` 与 `tools/ab/src/mysqltest.rs:512`（`affects_results`）。
   - 重跑 `gen_pb_sigs.py` 消除 **10 个 PB 桩**：`MakeDate`、`MakeTime`、`PeriodAdd`、`PeriodDiff`、`SecToTime`、`TimeToSec`、`WeekWithMode`、`WeekWithoutMode`、`YearWeekWithMode`、`YearWeekWithoutMode`（`distsql_builtin.rs` `-10`，`173 -> 163`）。
   - `timefuncs` 追加 `weekbuild`（覆盖不同 `default_week_format`、NULL mode、无效/零日期、`IsZero` vs `InvalidZero`、正负越界小时）+ `timeclone`，在 `UTC` 与 `TZ=America/Sao_Paulo` 通过。
 
@@ -177,8 +180,9 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 - [ ] **T8.1 跨 crate 胶水与前置 issue**
   - 开立 `upstream-pitfall` issue 记录 `builtinTiDBBoundedStalenessSig.Clone` 返回 `&builtinTidbParseTsoSig{}` 的 Go typo（`builtin_time.go:6787-6791`）；Rust 保留正确的 `clone_from_base` 克隆类型。
   - `crates/kv/src/txn.rs` 添加 `pub fn extract_logical(ts: u64) -> i64`（`// go-dep: client-go oracle.ExtractLogical L1`）。
-  - `crates/sessionctx/src/variable/expr_vars.rs`、`crates/sessionctx/src/expropt/sessionvars.rs` 与 `crates/session/src/sessionexpr.rs`（`SessionView` / `ExprSessionVars` / `StaticExprSessionVars`）补齐 `get_system_var("tidb_current_ts")`（`vars.state.txn_ctx.start_ts`）与 N2 线程安全的 `StmtSafeTSCacheKey`（`get_or_store_stmt_safe_ts`）。
+  - `crates/sessionctx/src/variable/expr_vars.rs`、`crates/sessionctx/src/expropt/sessionvars.rs` 与 `crates/session/src/sessionexpr.rs`（`SessionView` / `ExprSessionVars` / `StaticExprSessionVars`）补齐 `get_system_var("tidb_current_ts")`（`vars.state.txn_ctx.start_ts`）与共享 `StmtCtx` `Arc<Mutex<StmtCache>>` 句柄的 `StmtSafeTSCacheKey`（确保同语句规划期与执行期的不同 `SessionView` 共享同一 `SafeTS` 缓存）。
   - `crates/expression/src/builtin.rs:425` `required_optional_eval_props()` 补充 `builtinTiDBBoundedStalenessSig`（`SessionVarsPropReader | KVStorePropReader`）与 `builtinTiDBCurrentTsoSig`（`SessionVarsPropReader`）。
+  - 路由与系统变量对接：`crates/poc/session/src/router/precheck.rs:48-54, 432-438` 在 `Walker::expr` 对 `Expr::FuncCall` `name == "tidb_current_tso"` 置 `self.reads_tidb_current_ts = true`（补 `router/tests.rs` 单测）；将 `"tidb_sysdate_is_now"` 加入 `IGNORED_SYSVARS`、`SYNCED_SYSVARS` 与 `tools/ab/src/mysqltest.rs:512`（`affects_results`）。
 - [ ] **T8.2 Rust 实现（`crates/expression/src/builtin_time_clock.rs`）**
   - 函数类与辅助（80 个 Go 函数：`builtin_time.go` 52、`builtin_time_vec.go` 28）：
     - `nowFunctionClass`（注册 `ast::Now`、`CurrentTimestamp`、`LocalTime`、`LocalTimestamp`）→ `builtinNowWithArgSig`（`OwnArgs`，`NOW(NULL)` 返非 NULL）、`builtinNowWithoutArgSig`；
@@ -186,14 +190,14 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
     - `currentTimeFunctionClass`（`CurrentTime`、`Curtime`）→ `builtinCurrentTime0ArgSig`、`builtinCurrentTime1ArgSig`（`OwnArgs`）；
     - `utcDateFunctionClass` / `builtinUTCDateSig`、`utcTimeFunctionClass` / `builtinUTCTimeWithArgSig` / `builtinUTCTimeWithoutArgSig`、`utcTimestampFunctionClass` / `builtinUTCTimestampWithArgSig`（`OwnArgs`，保持行/向量 NULL 差异）/ `builtinUTCTimestampWithoutArgSig`；
     - `sysDateFunctionClass` / `builtinSysDateWithFspSig` / `builtinSysDateWithoutFspSig`（`tidb_sysdate_is_now = false` 时读 `gostd::time::now().in_loc`）；
-    - `tidbParseTsoFunctionClass` / `builtinTidbParseTsoSig`（注意 `local()`→`location(ctx)`）、`tidbParseTsoLogicalFunctionClass` / `builtinTidbParseTsoLogicalSig`（`#[eval_fn(Int, novec)]`）、`tidbBoundedStalenessFunctionClass` / `builtinTiDBBoundedStalenessSig`、`tidbCurrentTsoFunctionClass` / `builtinTiDBCurrentTsoSig`（`#[eval_fn(Int, novec)]`）；
+    - `tidbParseTsoFunctionClass` / `builtinTidbParseTsoSig`（注意 `local()`→`location(ctx)`）、`tidbParseTsoLogicalFunctionClass` / `builtinTidbParseTsoLogicalSig`（`#[eval_fn(Int, novec)]`）、`tidbBoundedStalenessFunctionClass` / `builtinTiDBBoundedStalenessSig`（`#[eval_fn(Time, lazy)]` + `ArgsFallback::OwnArgs`，逐行 `handle_invalid_time_error` + 延迟读 `GetStmtMinSafeTime` vs 向量原样错误 + 预读 `GetStmtMinSafeTime`）、`tidbCurrentTsoFunctionClass` / `builtinTiDBCurrentTsoSig`（`#[eval_fn(Int, novec)]`）；
     - 7 个自由辅助：`GetStmtTimestamp`、`evalNowWithFsp`、`evalUTCTimestampWithFsp`、`GetStmtMinSafeTime`、`CalAppropriateTime`、`calAppropriateTime`、`getFspByIntArg`。
 - [ ] **T8.3 向量、PB 收尾与规划器对接**
   - 重跑 `tools/expr-gen/gen_pb_sigs.py` 消除最后 **12 个 PB 桩**：`NowWithArg`、`NowWithoutArg`、`CurrentDate`、`CurrentTime0Arg`、`CurrentTime1Arg`、`UTCDate`、`UTCTimeWithArg`、`UTCTimeWithoutArg`、`UTCTimestampWithArg`、`UTCTimestampWithoutArg`、`SysDateWithFsp`、`SysDateWithoutFsp`（`distsql_builtin.rs` `-12`，`163 -> 151`，D08.7 桩归零）。
-  - 删除 `crates/expr-pushdown/src/distsql_builtin.rs:636` 与 `crates/expr-pushdown/tests/govec_pushdown.rs:720` 中的 `"(D08.7)"`。
-  - 在 `crates/planner/tests/govec_rewrite.rs:390` 为 `es::new_eval_context` 设定固定 `stmt_now_ts = 1700000000`（对齐 `govec/domains/rewrite.go:176`），并从 `EXPECTED_BLOCKED` 中移除 `("D08.7", ...)`（8 → 0）。
+  - 删除 `crates/expr-pushdown/src/distsql_builtin.rs:126` 桩注释中的 `, D08.7` 以及 `distsql_builtin.rs:636` 与 `crates/expr-pushdown/tests/govec_pushdown.rs:720` 中的 `"(D08.7)"`。
+  - 在 `crates/planner/tests/govec_rewrite.rs:390` 为 `es::new_eval_context` 设定 0 参 `es::with_current_time(Arc::new(|| Ok(unix(1700000000, 0))))`（对齐 `govec/domains/rewrite.go:176`），并从 `EXPECTED_BLOCKED` 中移除 `("D08.7", ...)`（8 → 0）。
   - `timefuncs` 追加 `clockbuild`（`<clock>` 仅掩码 `tidb_sysdate_is_now = false` 的 `SysDate*` 非 NULL 值；`NOW`/`CURRENT_*`/`UTC_*`/`UNIX_TIMESTAMP()` 通过多组 `stmtTimeUnixNano` 与 TZ 精确比对；覆盖 `TiDB*` 与 `tso` / `SafeTS` 上下文）+ `timeclone`。
 - [ ] **T8.4 D08.7 全块正式闭环**
   - 运行全量收敛：`python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/expression/src/builtin_time*.rs` 确认 `559/559`（0 missing, 0 extra, 0 duplicated）。
-  - 在 `tidb-rs-tracker` 清空 `timefuncs_pending.go`、`go test ./govec -run TestBlockCoverage` 全绿、`parts.py scan --write` 移除 `data/stubs.tsv:84` 的 `D08.7` 行、将 `D08.7` 写入 `data/blocks_done.tsv`。
-  - 在 `tidb-rs` 运行 `python3 scripts/check_stub_ratchet.py --write`（更新 `expr-pushdown`）、`check_one_translation.py`、`check_layers.py`、`check_model_mutability.py`、`check_rulings.py` 全绿，并在 `UTC` 与 `TZ=America/Sao_Paulo` 双时区跑通全量测试。
+  - 在 `tidb-rs-tracker` 清空 `timefuncs_pending.go`、`go test ./govec -run TestBlockCoverage` 全绿、`parts.py scan --write` 移除 `data/stubs.tsv:84` 的 `D08.7` 行（`-1`）、将 `D08.7` 写入 `data/blocks_done.tsv`。
+  - 在 `tidb-rs` 确认 `scripts/check_stub_ratchet.py`（`expr-pushdown: 1` 在第 126 行仍有其余块时保持 `0` 差值）、`check_one_translation.py`、`check_layers.py`、`check_model_mutability.py`、`check_rulings.py` 全绿，并在 `UTC` 与 `TZ=America/Sao_Paulo` 双时区跑通全量测试。
