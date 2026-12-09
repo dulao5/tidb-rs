@@ -124,7 +124,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ---
 
-### TIME5：时间戳与天数算术（`TIMESTAMPADD` / `TIMESTAMPDIFF` / `TIMESTAMP` / `DATEDIFF` / `FROM_DAYS` / `TO_DAYS` / `TO_SECONDS` / `LAST_DAY`）
+### TIME5：时间戳与天数算术（`TIMESTAMPADD` / `TIMESTAMPDIFF` / `TIMESTAMP` / `DATEDIFF` / `FROM_DAYS` / `TO_DAYS` / `TO_SECONDS` / `LAST_DAY`，#1010 / tracker#262 已合入）
 
 - [x] **T5.1 Rust 实现（`crates/expression/src/builtin_time_arith.rs` + `eval/mod.rs`）**
   - 函数类与辅助（48 个 Go 函数：`builtin_time.go` 30、`builtin_time_vec.go` 18）：
@@ -142,15 +142,15 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ### TIME6：`ADDTIME` / `SUBTIME` / `TIMEDIFF`（完整覆盖 `builtin_time_vec_generated.go`）
 
-- [ ] **T6.1 前置 `upstream-pitfall` 裁定确认**
+- [x] **T6.1 前置 `upstream-pitfall` 裁定确认**
   - 开立英文 `upstream-pitfall` issue 报告 `builtin_{add,sub}_string_and_{duration,string}.vecEvalString`（`builtin_time_vec_generated.go:353, 451, 994, 1092`）在 `isNull` 后追加 `tc.AppendWarning(nil)` 导致 Go `SHOW WARNINGS` panic 的问题；按维护者指示决定 `go-bug-fixed`（不追加 nil warning，并必要时登记 `docs/testing/rulings.toml`）或处理方案。
-- [ ] **T6.2 Rust 实现（`crates/expression/src/builtin_time_addsub.rs`）**
+- [x] **T6.2 Rust 实现（`crates/expression/src/builtin_time_addsub.rs`）**
   - 函数类与签名（133 个 Go 函数：`builtin_time.go` 73、**`builtin_time_vec_generated.go` 全部 60 个**）：
     - `addTimeFunctionClass`（11 签名）、`subTimeFunctionClass`（11 签名）、`timeDiffFunctionClass`（含 `getArgEvalTp`，8 签名）；
     - 9 个自由辅助：`getBf4TimeAddSub`、`getFsp4TimeAddSub`、`strDatetimeAddDuration`、`strDurationAddDuration`、`strDatetimeSubDuration`、`strDurationSubDuration`、`calculateTimeDiff`、`calculateDurationTimeDiff`、`convertStringToDuration`；
     - 轻量 `go-dep` `util/parser.{Number,Space0,Char}` 辅助函数（仅 `builtinAddStringAndStringSig` 逐行版用）。
   - 7 个全空签名与 `AddStringAndString` / `SubStringAndString` 用 `#[eval_fn(..., lazy)]` + `ArgsFallback::OwnArgs`（spec §12.2 A 类）；`AddDateAnd*` / `SubDateAnd*` 与 `AddStringAndString` 保持 B 类 `f.vector()` 差异；注册 `ast::AddTime`、`ast::SubTime`、`ast::TimeDiff`。
-- [ ] **T6.3 PB 下推、向量与验收**
+- [x] **T6.3 PB 下推、向量与验收**
   - 重跑 `gen_pb_sigs.py` 消除 **30 个 PB 桩**：`NullTimeDiff` + 7 个 `*TimeDiff` + 11 个 `Add*` + 11 个 `Sub*`（`distsql_builtin.rs` `-30`，`203 -> 173`）。
   - `timefuncs` 追加 `addsubbuild` + `timeclone`；检查 `converge.py` 中 `builtin_time_vec_generated.go` 达到 60/60 完全收拢，在 `UTC` 与 `TZ=America/Sao_Paulo` 通过。
 
