@@ -18,7 +18,10 @@ use std::sync::Arc;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::decode_rune;
 use tidb_base::{Error, errors, log_debug, mysql};
-use tidb_parser::types::{ETInt, ETString, EvalType, FieldType};
+use tidb_parser::types::{
+    ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp, EvalType,
+    FieldType, UnspecifiedLength,
+};
 use tidb_types::etc::{is_binary_str, is_non_binary_str};
 use tidb_types::field_type::set_bin_chs_cln_flag;
 
@@ -552,5 +555,481 @@ pub static builtinSubstring3ArgsUTF8Sig: SigDesc = SigDesc {
     pb_code: 7054,
     vectorized: true,
     drivers: SUBSTRING_3_ARGS_UTF8,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------------------
+// STR2: LENGTH / OCTET_LENGTH, BIT_LENGTH, CHAR_LENGTH / CHARACTER_LENGTH, HEX, UNHEX
+// ---------------------------------------------------------------------------
+
+/// Counts Go runes (`len([]rune(val))`): valid UTF-8 code points plus 1 per invalid byte
+/// via `decode_rune` (matching Go `unicode/utf8.DecodeRuneInString`).
+// glue: Go []rune(val) length helper for builtinCharLengthUTF8Sig
+#[inline]
+fn go_rune_count(bytes: &[u8]) -> i64 {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.chars().count() as i64;
+    }
+    let mut rest = bytes;
+    let mut n: i64 = 0;
+    while !rest.is_empty() {
+        let (_, size) = decode_rune(rest);
+        rest = &rest[size..];
+        n += 1;
+    }
+    n
+}
+
+/// `lengthFunctionClass`.
+#[derive(Debug)]
+pub struct LengthFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `length`.
+pub static LENGTH_CLASS: LengthFunctionClass = LengthFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Length,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+/// The function class of `octet_length`.
+pub static OCTET_LENGTH_CLASS: LengthFunctionClass = LengthFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::OctetLength,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for LengthFunctionClass {
+    // go: lengthFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &[ETString])?;
+        Arc::make_mut(&mut bf.tp).set_flen(10);
+        Ok(bf.with_sig(&builtinLengthSig))
+    }
+}
+
+/// `evalInt` evaluates `LENGTH(str)` / `OCTET_LENGTH(str)` in bytes.
+// go: builtinLengthSig.evalInt L1
+// go: builtinLengthSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLengthSig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinLengthSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn length_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+) -> Result<Option<i64>, Error> {
+    Ok(Some(val.len() as i64))
+}
+
+/// `builtinLengthSig` (go-tipb `ScalarFuncSig_Length` = 7029).
+pub static builtinLengthSig: SigDesc = SigDesc {
+    name: "builtinLengthSig",
+    pb_code: 7029,
+    vectorized: true,
+    drivers: LENGTH_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `bitLengthFunctionClass`.
+#[derive(Debug)]
+pub struct BitLengthFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `bit_length`.
+pub static BIT_LENGTH_CLASS: BitLengthFunctionClass = BitLengthFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::BitLength,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for BitLengthFunctionClass {
+    // go: bitLengthFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &[ETString])?;
+        Arc::make_mut(&mut bf.tp).set_flen(10);
+        Ok(bf.with_sig(&builtinBitLengthSig))
+    }
+}
+
+/// `evalInt` evaluates `BIT_LENGTH(str)` (`len(val) * 8`).
+// go: builtinBitLengthSig.evalInt L1
+// go: builtinBitLengthSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinBitLengthSig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinBitLengthSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn bit_length_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+) -> Result<Option<i64>, Error> {
+    Ok(Some((val.len() as i64).wrapping_mul(8)))
+}
+
+/// `builtinBitLengthSig` (go-tipb `ScalarFuncSig_BitLength` = 7001).
+pub static builtinBitLengthSig: SigDesc = SigDesc {
+    name: "builtinBitLengthSig",
+    pb_code: 7001,
+    vectorized: true,
+    drivers: BIT_LENGTH_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `charLengthFunctionClass`.
+#[derive(Debug)]
+pub struct CharLengthFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `char_length`.
+pub static CHAR_LENGTH_CLASS: CharLengthFunctionClass = CharLengthFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::CharLength,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+/// The function class of `character_length`.
+pub static CHARACTER_LENGTH_CLASS: CharLengthFunctionClass = CharLengthFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::CharacterLength,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for CharLengthFunctionClass {
+    // go: charLengthFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &[ETString])?;
+        if is_binary_str(&bf.args[0].get_type(&*ctx.get_eval_ctx())) {
+            Ok(bf.with_sig(&builtinCharLengthBinarySig))
+        } else {
+            Ok(bf.with_sig(&builtinCharLengthUTF8Sig))
+        }
+    }
+}
+
+/// `evalInt` evaluates `CHAR_LENGTH(str)` for binary string types (byte count).
+// go: builtinCharLengthBinarySig.evalInt L1
+// go: builtinCharLengthBinarySig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCharLengthBinarySig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinCharLengthBinarySig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn char_length_binary_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+) -> Result<Option<i64>, Error> {
+    Ok(Some(val.len() as i64))
+}
+
+/// `builtinCharLengthBinarySig` (go-tipb `ScalarFuncSig_CharLength` = 7065).
+pub static builtinCharLengthBinarySig: SigDesc = SigDesc {
+    name: "builtinCharLengthBinarySig",
+    pb_code: 7065,
+    vectorized: true,
+    drivers: CHAR_LENGTH_BINARY_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalInt` evaluates `CHAR_LENGTH(str)` for non-binary string types (Go rune count).
+// go: builtinCharLengthUTF8Sig.evalInt L1
+// go: builtinCharLengthUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCharLengthUTF8Sig.vecEvalInt L2 (the vector driver of this body, M-EVAL)
+// go: builtinCharLengthUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn char_length_utf8_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+) -> Result<Option<i64>, Error> {
+    Ok(Some(go_rune_count(val)))
+}
+
+/// `builtinCharLengthUTF8Sig` (go-tipb `ScalarFuncSig_CharLengthUTF8` = 7005).
+pub static builtinCharLengthUTF8Sig: SigDesc = SigDesc {
+    name: "builtinCharLengthUTF8Sig",
+    pb_code: 7005,
+    vectorized: true,
+    drivers: CHAR_LENGTH_UTF8_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `hexFunctionClass`.
+#[derive(Debug)]
+pub struct HexFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `hex`.
+pub static HEX_CLASS: HexFunctionClass = HexFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Hex,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for HexFunctionClass {
+    // go: hexFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let arg_tp = args[0].get_type(&*ctx.get_eval_ctx()).eval_type();
+        match arg_tp {
+            ETString | ETDatetime | ETTimestamp | ETDuration | ETJson => {
+                let mut bf = new_base_builtin_func_with_tp(
+                    ctx,
+                    self.base.func_name,
+                    args,
+                    ETString,
+                    &[ETString],
+                )?;
+                let arg_len = bf.args[0].get_type(&*ctx.get_eval_ctx()).get_flen();
+                let tp = Arc::make_mut(&mut bf.tp);
+                tp.set_flen(UnspecifiedLength);
+                // Use UTF8MB4 as default.
+                if arg_len != UnspecifiedLength {
+                    tp.set_flen(arg_len.wrapping_mul(4).wrapping_mul(2));
+                }
+                Ok(bf.with_sig(&builtinHexStrArgSig))
+            }
+            ETInt | ETReal | ETDecimal => {
+                let mut bf = new_base_builtin_func_with_tp(
+                    ctx,
+                    self.base.func_name,
+                    args,
+                    ETString,
+                    &[ETInt],
+                )?;
+                let arg_len = bf.args[0].get_type(&*ctx.get_eval_ctx()).get_flen();
+                let (chs, coll) = ctx.get_charset_info();
+                let tp = Arc::make_mut(&mut bf.tp);
+                tp.set_flen(UnspecifiedLength);
+                if arg_len != UnspecifiedLength {
+                    tp.set_flen(arg_len.wrapping_mul(2));
+                }
+                tp.set_charset(&chs);
+                tp.set_collate(&coll);
+                Ok(bf.with_sig(&builtinHexIntArgSig))
+            }
+            _ => Err(errors::errorf(
+                "Hex invalid args, need int or string but get %s",
+                &[Arg::from("*types.FieldType")],
+            )),
+        }
+    }
+}
+
+/// Uppercase hexadecimal digits.
+// glue: lookup table for HEX encoding
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// `evalString` evaluates `HEX(str)` as uppercase hexadecimal bytes.
+// go: builtinHexStrArgSig.evalString L1
+// go: builtinHexStrArgSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinHexStrArgSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinHexStrArgSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn hex_str_arg_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    out.reserve(val.len() * 2);
+    for &b in val {
+        out.push(HEX_UPPER[(b >> 4) as usize]);
+        out.push(HEX_UPPER[(b & 0x0f) as usize]);
+    }
+    Ok(Some(()))
+}
+
+/// `builtinHexStrArgSig` (go-tipb `ScalarFuncSig_HexStrArg` = 7021).
+pub static builtinHexStrArgSig: SigDesc = SigDesc {
+    name: "builtinHexStrArgSig",
+    pb_code: 7021,
+    vectorized: true,
+    drivers: HEX_STR_ARG_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `evalString` evaluates `HEX(N)` as uppercase unsigned 64-bit hex (`%X`).
+// go: builtinHexIntArgSig.evalString L1
+// go: builtinHexIntArgSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinHexIntArgSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinHexIntArgSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn hex_int_arg_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    x: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let mut u = x as u64;
+    if u == 0 {
+        out.push(b'0');
+        return Ok(Some(()));
+    }
+    let mut buf = [0u8; 16];
+    let mut i = 16;
+    while u != 0 {
+        i -= 1;
+        buf[i] = HEX_UPPER[(u & 0x0f) as usize];
+        u >>= 4;
+    }
+    out.extend_from_slice(&buf[i..]);
+    Ok(Some(()))
+}
+
+/// `builtinHexIntArgSig` (go-tipb `ScalarFuncSig_HexIntArg` = 7020).
+pub static builtinHexIntArgSig: SigDesc = SigDesc {
+    name: "builtinHexIntArgSig",
+    pb_code: 7020,
+    vectorized: true,
+    drivers: HEX_INT_ARG_EVAL,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+/// `unhexFunctionClass`.
+#[derive(Debug)]
+pub struct UnhexFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `unhex`.
+pub static UNHEX_CLASS: UnhexFunctionClass = UnhexFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Unhex,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for UnhexFunctionClass {
+    // go: unhexFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let arg_type = args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let arg_flen = arg_type.get_flen();
+        let mut ret_flen = match arg_type.eval_type() {
+            ETString | ETDatetime | ETTimestamp | ETDuration | ETJson => {
+                // Use UTF8MB4 as default charset, so there're (flen * 4 + 1) / 2 byte-pairs.
+                arg_flen.wrapping_mul(4).wrapping_add(1) / 2
+            }
+            ETInt | ETReal | ETDecimal => {
+                // For number value, there're (flen + 1) / 2 byte-pairs.
+                arg_flen.wrapping_add(1) / 2
+            }
+            _ => {
+                return Err(errors::errorf(
+                    "Unhex invalid args, need int or string but get %s",
+                    &[Arg::from(arg_type.to_string())],
+                ));
+            }
+        };
+        if arg_flen == UnspecifiedLength {
+            ret_flen = UnspecifiedLength;
+        }
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(ret_flen);
+        set_bin_chs_cln_flag(tp);
+        Ok(bf.with_sig(&builtinUnHexSig))
+    }
+}
+
+/// Decodes a single ASCII hex nibble, returning `None` for non-hex bytes.
+// glue: nibble decoder for builtinUnHexSig
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `evalString` evaluates `UNHEX(str)`, prepending `'0'` on odd length and returning NULL on invalid hex.
+// go: builtinUnHexSig.evalString L1
+// go: builtinUnHexSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinUnHexSig.vecEvalString L2 (the vector driver of this body, M-EVAL)
+// go: builtinUnHexSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String)]
+pub fn unhex_eval(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let start_len = out.len();
+    out.reserve(val.len().div_ceil(2));
+    let mut i = 0;
+    if !val.len().is_multiple_of(2) {
+        let Some(lo) = decode_hex_nibble(val[0]) else {
+            return Ok(None);
+        };
+        out.push(lo);
+        i = 1;
+    }
+    while i < val.len() {
+        let (Some(hi), Some(lo)) = (decode_hex_nibble(val[i]), decode_hex_nibble(val[i + 1]))
+        else {
+            out.truncate(start_len);
+            return Ok(None);
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(Some(()))
+}
+
+/// `builtinUnHexSig` (go-tipb `ScalarFuncSig_UnHex` = 7062).
+pub static builtinUnHexSig: SigDesc = SigDesc {
+    name: "builtinUnHexSig",
+    pb_code: 7062,
+    vectorized: true,
+    drivers: UNHEX_EVAL,
     args_fallback: crate::eval::ArgsFallback::None,
 };

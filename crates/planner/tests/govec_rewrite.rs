@@ -53,9 +53,9 @@ use tidb_types::datum::{self as dm, Datum};
 ///   compare against Go since their function classes are ported (a CONCAT record that also
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("D08.6", 101),
+    ("D08.6", 65),
     ("D08.7", 14),
-    ("D08.9", 130),
+    ("D08.9", 132),
     ("D09.15", 4),
     ("D09.4", 2),
     ("D09.6", 4),
@@ -159,6 +159,14 @@ const KNOWN_ALIASING_DIFFS: &[(&str, &[&str])] = &[
     (
         "((case when (cast(-3 as signed)) then (-h) else (q * 1) end) in (((cast(j as decimal(8,3))) in ((c between null and -3), 0)), i))",
         &["/e/f/4/0/f/4/0/f/3/2", "/e/f/4/0/f/4/0/f/3/3", "/s"],
+    ),
+    // Same D09.2 spec §5 item 3 ENUM coercibility aliasing as entry 1: `cast(j as signed)`
+    // derives implicit coercibility (2) on the shared `*Column` j in Go before `bitand` adds
+    // `EnumSetAsIntFlag`, whereas tidb-rs derives numeric (5) on the INT-flagged copy in both
+    // branches of `between`. Blocked at `length(n)` before D08.6 STR2 was ported.
+    (
+        "((j & (cast(j as signed))) between (i > (2.5 like '_')) and ((length(n)) is false))",
+        &["/e/f/4/0/f/4/0/f/4/0/col/5", "/e/f/4/1/f/4/0/f/4/0/col/5"],
     ),
 ];
 
