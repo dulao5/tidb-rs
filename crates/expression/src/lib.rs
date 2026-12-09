@@ -29,6 +29,7 @@ pub mod builtin_cast;
 pub mod builtin_compare;
 pub mod builtin_control;
 pub mod builtin_convert_charset;
+pub mod builtin_info;
 pub mod builtin_like;
 pub mod builtin_math;
 pub mod builtin_op;
