@@ -72,7 +72,95 @@ TiKV 对 LIKE 的实现与 Go 一致的部分由 `copr_eval_oracle` 比对（新
 - `distsql_builtin_gen.rs` 纳入 4 个 `Substring*` pb code（7053–7056），`distsql_builtin.rs` 边界桩从 243 降为 239。
 - 测试：govec `cast` 领域追加 `substringbuild`（来源 `substring`/`substringedge`）与 `mathclone`（来源 `substringclone`）；`builtin_unit` 单元测试覆盖多字节 UTF-8、非法 UTF-8、binary、负/零/溢出位置与长度、NULL、ENUM/SET/INT 标志与 `Clone`；`govec_rewrite` 的 `D08.6` 阻塞数从 138 降为 136（0 差异）；会话级测试覆盖 `SUBSTRING(c FROM 1 FOR 2)` / `SUBSTR` / `MID` 与列元数据。
 
-## 6. 后续
+## 6. Wave 1 高频字符串函数族设计（`STR1`–`STR4b`）
 
-- ILIKE（`builtin_ilike.go`）、REGEXP 系列与其余字符串函数；P1-1、P1-2、P1-3 仍然待办（tasks.md）。
-- `builtinFuncCache.getCache` / `getOrInitCache` 的 govec 覆盖随第一个真正用缓存的签名（ILIKE / REGEXP）加入（tasks.md P1-4）。
+基于 2026-12-08 每周 `integrationtest`（运行 `47950066293`、`b6e9f8a6`）对全部 6,994 条回退 `SELECT` + `EXPLAIN` 的按块普查，`D08.6` 阻塞 **621 条**语句（510 `SELECT` + 111 `EXPLAIN`，其中 **520 条**为纯 `D08.6` 阻塞；前 20 个高频函数覆盖 463/500 条 AST 阻塞语句）。按维护者 2026-12-09 确认的 Wave 1 排期，本块按 Go 文件与函数族拆为 6 个小 PR（单函数族一 PR，便于快速评审），由语句数从高到低依次推进（其中 `D08.9` 的 `MISC1a` `CHARSET`/`COLLATION`/`COERCIBILITY` 安排在 `STR1` 与 `STR2` 之间，以同步解堵 `expression/charset_and_collation` 中 ~85 条同时调用 `CONCAT` 与 `COLLATION`/`CHARSET` 的跨块语句）。
+
+### 6.1 切片总览与函数清单
+
+| 切片 | 函数族 | Go 源文件 | 跟踪函数数 | PB 码（`D08.3-1`） | integrationtest 语句数 | 继承项 |
+|---|---|---|--:|--:|--:|---|
+| `STR1` | `CONCAT`、`CONCAT_WS` + `addBinFlag` | `builtin_string.go`、`_vec.go` | 11 | 2（`Concat=7006`、`ConcatWS=7007`，均 `Ctor::MaxAllowedPacket`） | 158（含与 `MISC1a` 跨块 ~85） | `D08.3-1`（接通 `Ctor::MaxAllowedPacket`） |
+| `STR2` | `LENGTH`/`OCTET_LENGTH`、`CHAR_LENGTH`/`CHARACTER_LENGTH`、`BIT_LENGTH`、`HEX`、`UNHEX` | `builtin_string.go`、`_vec.go` | 33 | 7（`7001/7005/7020/7021/7029/7062/7065`，全 `Ctor::Base`） | 253+（含 60 条 `length+use_index_merge` `EXPLAIN`） | `P1-3`（`ColumnSubstituteImpl` `#53730` `LENGTH` govec 覆盖）、`D08.3-1` |
+| `STR3a` | `UPPER`/`UCASE`、`LOWER`/`LCASE` | `builtin_string.go`、`_vec.go` | 18（`SetBinFlagOrBinStr` 已移植） | 4（`7034/7063/7064/7066`，全 `Ctor::Base`） | 67+ | `D08.3-1` |
+| `STR3b` | `LOCATE`/`POSITION`、`INSTR` + `locateStringWithCollation` | `builtin_string.go`、`_vec.go`、`util.go` | 27（`D08.6` 26 + `D08.12` 1） | 6（`7024/7025/7030–7033`，全 `Ctor::Base`） | 54+ | `P1-2`（从 `cast_pending_d0812.go` 移除 `locateStringWithCollation`）、`D08.3-1` |
+| `STR4a` | `FROM_BASE64`、`TO_BASE64`、`QUOTE`、`REVERSE`、`LEFT`、`RIGHT`、`TRIM`/`LTRIM`/`RTRIM` | `builtin_string.go`、`_vec.go` | 73 | 14（`FromBase64=7019`、`ToBase64=7058` 为 `Ctor::MaxAllowedPacket`，其余 12 个 `Ctor::Base`） | 65+ | `D08.3-1` |
+| `STR4b` | `WEIGHT_STRING`、`ELT`、`FIELD`、`FIND_IN_SET`、`FORMAT` | `builtin_string.go`、`_vec.go`、`_vec_generated.go` | 42（含 `_vec_generated.go` 6 个 `builtinField*Sig`） | 7（`7009/7013–7018`，全 `Ctor::Base`；`WeightString` `pbCode=0`） | 55+ | `D08.3-1`、`builtin_cast.rs:2883` `ast::Elt` 混合类型下推 |
+
+注：`crates/poc/session/src/router/precheck.rs:432-438` 动态查询 `builtin_registry::function_class(&name)`；`crates/planner/src/core/expression_rewriter.rs` 已处理 `TrimDirection`（`:1738-1741`）与 `SetCollation`（`:1750, 1770-1825`），`POSITION`（`crates/parser/grammar/tidb_typed.y:2741`）与 `WEIGHT_STRING`（`tidb_typed.y:2755-2757`）直接产出 `AstExpr::FuncCall` 并经 `rewrite_func_call`/`func_call_to_expression`（`expression_rewriter.rs:2539-2644`）分发，以上 6 个切片均无需改动路由器预检与表达式改写器。
+
+### 6.2 共享基础设施（`STR1` 引入）
+
+1. **`SigExtra::MaxAllowedPacket { max_allowed_packet: u64 }`**：在 `crates/expression/src/eval/mod.rs` 新增 `SigExtra::MaxAllowedPacket` 变体（`BuiltinFunc::clone_from_base` 自动复制，对应 Go 各带 `maxAllowedPacket uint64` 字段签名的 `Clone`），由 `get_function` 通过 `ctx.get_eval_ctx().get_max_allowed_packet()`（`crates/sessionctx/src/exprctx/context.rs:97` 已移植）写入。
+2. **`distsql_builtin.rs` 接通 `Ctor::MaxAllowedPacket`**：`crates/expr-pushdown/src/distsql_builtin.rs:170` 已读取 `max_allowed_packet`；在 `:212-214` 替换原桩，构造 `BuiltinFunc` 时写入 `SigExtra::MaxAllowedPacket`，重跑 `tools/expr-gen/gen_pb_sigs.py` 自动消除 `D08.3-1` 对应 pb 桩（Wave 1 共计收敛 40 个 `D08.6` pb 桩，含 4 个 `Ctor::MaxAllowedPacket`）。
+3. **`add_bin_flag`**（`builtin_string.go:185`）：新增到 `crates/expression/src/builtin_string.rs`，供 `CONCAT`、`CONCAT_WS`、`REVERSE` 复用。`handle_allowed_packet_overflowed`（`crates/expression/src/errors.rs:152-168`）与 `set_bin_flag_or_bin_str`（`crates/expression/src/builtin_string.rs:35`）已就位。
+
+### 6.3 各切片关键设计要点（对照 Go v8.5.8）
+
+- **`STR1`（`CONCAT` / `CONCAT_WS`）**：
+  - `flen` 沿用 Go 精确算术（`builtin_string.go:285-297, 352-374`）：任一实参 `flen < 0` 置 `MaxBlobWidth` 后仍叠加该负值；`CONCAT_WS` 叠加 `(len(args) - 2) * args[0].flen`（当 `args[0].flen == -1` 且 `len >= 3` 时与 Go 一致递减），最终 `>= MaxBlobWidth` 钳位至 `MaxBlobWidth`。
+  - 逐行求值按 Go 顺序短路径返回第一个 NULL/错误；向量驱动（`#[eval_fn(String)]`）按 Go 语义先求全部参数列。`CONCAT_WS` 在求值期按参数下标 `arg_idx > 1` 累加 `len(sep)` 到 `targetLength`（严格对应 Go `evalString` `builtin_string.go:422-425`：即使 `args[1]` 为 `NULL`、实际未输出分隔符，`args[2]` 仍将 `len(sep)` 计入 `targetLength`，与 Go 向量路径本意 `j > 1` 一致），溢出调用 `handle_allowed_packet_overflowed(ctx, "concat_ws", max_allowed_packet)` 并返回 `NULL`；`CONCAT` 传入 `"concat"`。
+  - 既有单测更新：`crates/session/src/tests.rs:5429-5431`（`PIPES_AS_CONCAT` 下 `SELECT 'a' || 'b'` 原断言 `blocked-by:D08.6`）随 `STR1` 更新为校验精确结果与列元数据。
+- **`STR2`（`LENGTH` / `CHAR_LENGTH` / `BIT_LENGTH` / `HEX` / `UNHEX`）**：
+  - `length` / `octet_length` 与 `bit_length` 设 `flen = 10`；`char_length` / `character_length` 不改默认 `flen`，按 `is_binary_str(args[0])` 选 `CharLength`（字节长）或 `CharLengthUTF8`（按 Go `[]rune(val)` 计数，非法 UTF-8 字节逐字节计为 U+FFFD）。
+  - `hex` 按 `args[0]` 的 `EvalType` 分派：`ETString`/`ETDatetime`/`ETTimestamp`/`ETDuration`/`ETJson` 走 `HexStrArg`（参数强转 `ETString`，非 `UnspecifiedLength` 时 `flen = argLen * 8`）；`ETInt`/`ETReal`/`ETDecimal` 走 `HexIntArg`（参数强转 `ETInt`，`flen = argLen * 2`，显式设 `ctx.get_charset_info()`，按 `uint64` 大写十六进制格式化）。
+  - `unhex` 设 `SetBinChsClnFlag`，按类型设 `retFlen = (argLen*4+1)/2` 或 `(argLen+1)/2`；奇数长字符串前补 `'0'`，解码失败返回 `NULL` 无错误。
+  - `P1-3` 与规划器锁定测试：`crates/expression/src/util.rs:285-299` 已移植 `ColumnSubstituteImpl` 的 `#53730` `LENGTH` 分支，在 `STR2` 补齐 govec 覆盖并勾选 `tasks.md` `P1-3`；同步更新 `crates/planner/tests/govec_postprocess.rs:90-94`（原为 `LENGTH` 锁定 `("missing D08.6", 6)` / `("plan D08.6", 2)`）。
+- **`STR3a`（`UPPER` / `LOWER`）**：
+  - `SetBinFlagOrBinStr(arg_tp, bf.tp)`，保留 `arg_tp.flen`；`is_binary_str(arg_tp)` 选 `Upper`/`Lower`（原样返回），否则选 `UpperUTF8`/`LowerUTF8`，读取 **`args[0]` 的字符集**（`gocharset::encoding::find_encoding`，`utf8`/`utf8mb4`/`ascii`/`latin1` 走 Unicode 大小写映射、`gbk` 走 `GBKCase`，已在 `crates/parser/src/gocharset/` 完整移植）。
+- **`STR3b`（`LOCATE` / `POSITION` / `INSTR` + `locateStringWithCollation`）**：
+  - `locate`（含 `POSITION` 2 参别名）与 `instr` 按 **`bf.collation == CollationBin`**（非 `is_binary_str`）区分字节签名与 UTF-8 签名；`instr` 设 `flen = 11`。
+  - 移植 `D08.12` 的 `locateStringWithCollation`（`pkg/expression/util.go:711-732`，调用 `Collator::key_without_trim_right_space`，保留 `ZhPinyinTiDBASCSCollator` panic 语义）并从 tracker `cast_pending_d0812.go` 移除（关闭 `P1-2`）。
+  - `Locate3Args*`：`pos -= 1`（按 Go 沿用 `wrapping_sub(1)`）后校验 `pos < 0 || pos > str_len - sub_len` 返回 `0`；当 `sub_len == 0` 且 `pos == str_len`（即 1-based `str_len + 1`）返回 `pos + 1`。注意 Go `Locate3ArgsUTF8`（`builtin_string.go:1572-1595`）在 `IsCICollation(b.collation)` 时先对整串执行 `strings.ToLower` 再按 `[]rune(str)[pos:]` 切片并调用 `locateStringWithCollation`，而 `Locate2ArgsUTF8` 不做前置 `ToLower`。
+  - `InstrUTF8` 在逐行与向量两侧均按 Go 沿用 `is_ci_collation` + `to_lower` + `find`（不走 `locateStringWithCollation`）。
+- **`STR4a`（`FROM_BASE64` / `TO_BASE64` / `QUOTE` / `REVERSE` / `LEFT` / `RIGHT` / `TRIM` / `LTRIM` / `RTRIM`）**：
+  - `FromBase64` / `ToBase64` 使用 `SigExtra::MaxAllowedPacket`：`FromBase64` 设 `SetBinChsClnFlag`，剔除 `' '`/`'\t'`/`'\r'`/`'\n'`，解码失败或超限返回 `NULL`（溢出记 1301 warning）；`ToBase64` 设 `ctx.get_charset_info()`、每 76 字符插入 `\n`（`splitToSubN`）。`ToBase64` 严格遵守 `N13` §8 / `M-FT` 与 `M-EXPR`：`BuiltinFunc.tp` 保持不可变 `Arc<FieldType>`（与 Go 非折叠查询及 `NewFunction`/`NewFunctionBase` 一致），同时在 `crates/expression/src/constant_fold.rs:354` 折叠 `ast::ToBase64` 成功后将 `Constant.RetType.flen` 在 `flen == -1 || flen > MaxBlobWidth` 时置为 `MaxBlobWidth`（复刻 Go `foldConstant` 先求值修改 `b.tp` 再 `Clone` 到 `Constant.RetType` 的结果，实现折叠/非折叠 SQL `ColumnDefinition41` 与 govec `NewFunctionTryFold` 100% 一致，见 §6.4 差异 4）。
+  - `Quote` 设 `flen = if arg_flen == -1 { -1 } else { min(2 * arg_flen + 2, MaxBlobWidth) }` 并调 `set_bin_flag_or_bin_str`（`builtin_string.go:2905-2914`），对 `NULL` 返回字面 `"NULL"`（`is_null = false`），转义 `\`、`'`、`\0`、`\032`（`0x1a` 转义为 `\Z`，`builtin_string.go:2945-2967`）；`Reverse` 调 `add_bin_flag` 并对 `is_binary_str || is_type_bit` 走字节反转；`Left`/`Right` 调 `set_bin_flag_or_bin_str` 按 `is_binary_str` 分字节/rune 切片；`Trim1Arg`/`LTrim`/`RTrim` 仅裁 ASCII `' '`；`Trim2Args`/`Trim3Args` 循环剥离整串 `remstr`（保留 Go `Trim2Args` 不调用 `SetFlen` 的类型行为）。
+  - 既有单测更新：`crates/planner/src/util/null_misc.rs:687,690`（`Trim`/`Quote` 解堵 `null_preserving_wrapper_propagates_must_null` 与 `quote_with_null_input_can_make_not_predicate_true`）。
+- **`STR4b`（`WEIGHT_STRING` / `ELT` / `FIELD` / `FIND_IN_SET` / `FORMAT`）**：
+  - `WeightString`：使用 `SigExtra::WeightString { padding, length, max_allowed_packet }` 与 `#[eval_fn(String, novec)]`（`pbCode = 0`）。严格按 Go `weightStringFunctionClass.verifyArgs`（`builtin_string.go:3877-3908`）判定签名：**仅** 1 参 `WEIGHT_STRING(num)` 与 `WEIGHT_STRING(num AS CHAR(N))` 选 `builtinWeightStringNullSig`（不求值 `args[0]`，直接返回 `NULL`）；而 `AS BINARY(N)` 无条件将 `padding` 覆写为 `weightStringPaddingAsBinary`（`:3894-3895`），故 `WEIGHT_STRING(123 AS BINARY(4))` 选 `builtinWeightStringSig`、求值并转字符串后以 `'\x00'` 补齐至 `"123\x00"`。求值细节（`:3980-4020`）：`AS CHAR(N)` 截断/补 ASCII `' '`、调用 `handle_allowed_packet_overflowed(ctx, "weight_string", ...)` 并按 `args[0]` 的 collation 调 `Collator::key`；`AS BINARY(N)` 截断时记 `errTruncatedWrongValue`（格式化 `"BINARY(%d)"`）、补 `'\x00'`、调用 `handle_allowed_packet_overflowed(ctx, "cast_as_binary", ...)` 并按 `CollationBin` 求 key；1 参（`weightStringPaddingNone`）按 **`args[0].get_type(ctx).get_collate()`**（非 `bf.tp.collation`，后者已被 `SetBinChsClnFlag` 覆写为 `CollationBin`）调 `Collator::key`；3 参校验 `args[2]` 为非常量时保留 Go `:3904` 错误消息格式、`length == 0` 报 `ErrIncorrectType`，`length < 0` 见 §6.4 差异 4。
+  - `Elt`：任一 `args[1..]` 为 binary 时调 `SetBinChsClnFlag`；补齐 `crates/expression/src/builtin_cast.rs:2883` `TryPushCastIntoControlFunctionForHybridType` 的 `ast::Elt` 分支（`builtin_cast.go:2793-2810`）；向量路径按 Go 采用 `ArgsFallback::OwnArgs` 延迟按需向量求值被选中的 `args[j]`。
+  - `Field`：全 `ETString` 选 `FieldString`（`ctor.compare`）、全 `ETInt` 选 `FieldInt`、否则 `FieldReal`；**`FIELD(NULL, ...)` 返回 `0` 而非 `NULL`**（`builtin_string.go:2576, 2605, 2634` 返回 `(0, err != nil, err)` 且不求值 `args[1..]`，须用 `lazy` / 显式 NULL 处理避免 `#[eval_fn]` 自动传播 NULL；`FieldReal` 对 `NaN` 比较恒为 false 返回 `0`）；逐行短路径、向量按 Go 全参求值。
+  - `Format` / `FormatWithLocale`：`args[0]` 为 `ETDecimal`/`ETInt` 走 `ETDecimal`，否则 `ETReal`；精度 `d` 钳位至 `[0, 30]`，调用已移植的 `mysql::get_locale_format_function("en_US")`；`"en_US"` 匹配大小写不敏感（`eq_ignore_ascii_case`，如 `"EN_US"` 不发警告），其他非 `"en_US"`（含已登记为未实现的 `"zh_CN"`，`crates/base/src/mysql/const.rs:260-265`）或 `NULL` locale 记 `errUnknownLocale` warning 后按 `"en_US"` 格式化。
+  - 既有单测与 oracle 更新：`crates/planner/src/util/null_misc.rs:688-689`（`Format`/`Field` 解堵）、`docs/testing/rulings_pushdown.tsv:32`（`R3 FieldString` 从 `unported` 迁至 `tikv-oracle`，`Strcmp` 保持 `unported`，避免 `copr_eval_oracle.rs:2033` 失败）及 `copr_eval_oracle.rs:243-244`（`COLLATOR_WEIGHT_SIGS` / `FORK_DIVERGENCES` 对齐）。
+
+### 6.4 已知差异与 Go v8.5.8 实测缺陷（宪法第 9.3 条）
+
+以下 3 处 Go v8.5.8 `vecEval*` 错误结果缺陷已在本地 Go TiDB v8.5.8（`--store=unistore`）实测复现，均满足《宪章》第 9.3 条（Go 自身逐行路径与 MySQL 均给出正确结果，且不改变集群/存储线协议）。各切片实现前分别提 `upstream-pitfall` + `go-bug-fixed` issue 经维护者确认后登记裁定，Rust 采用统一 `#[eval_fn]` 驱动在逐行与向量模式均保持正确行为（与 Go 逐行路径及 MySQL 一致），并在对应 `govec_cast.rs` 回放中按精确条件豁免 Go 向量缺陷记录：
+
+1. **`CONCAT_WS` 向量化 `max_allowed_packet` 误用行号作参数下标**（`pkg/expression/builtin_string_vec.go:670`：`if i > 1 { targetLengths[i] += len(seps[i]) }`）：
+   - **实测复现**：`SET GLOBAL max_allowed_packet = 1024`，3 行完全相同数据（`sep=400B, a=400B, b=400B`，拼接 1200B > 1024）：Go `tidb_enable_vectorized_expression=OFF` 返回 `NULL, NULL, NULL`（3 条 `1301` 警告）；`ON` 返回 **`1200, 1200, NULL`**（仅 1 条 `1301` 警告，第 0、1 行绕过长度限制！）。
+   - **处理（`STR1`）**：Rust 逐行与向量均按实参下标 `arg_idx > 1` 检查分隔符长度并一致触发 1301 溢出返回 `NULL`；`STR1` 提 `upstream-pitfall`（`go-bug-fixed`）并登记裁定。
+2. **`LOCATE` 向量化忽略 collation 排序键**（`pkg/expression/builtin_string_vec.go:2246-2268, 441-462` 未调用 `locateStringWithCollation`，仅做 `strings.ToLower` + `strings.Index`）：
+   - **实测复现**：`utf8mb4_unicode_ci` 下 `LOCATE('e', 'café')` 与 `LOCATE('ss', 'straße')`：Go `OFF` 返回 **`4, 5`**（与 MySQL 一致）；`ON` 返回 **`0, 0`**。
+   - **处理（`STR3b`）**：Rust 逐行与向量均通过 `locateStringWithCollation` 求值（与 Go 逐行及 MySQL 一致）；`STR3b` 提 `upstream-pitfall`（`go-bug-fixed`）并登记裁定。
+3. **`FIND_IN_SET` 向量化匹配后缺少 `break`**（`pkg/expression/builtin_string_vec.go:1145-1149`）：
+   - **实测复现**：`FIND_IN_SET('a', 'a,b,a')` 与 `FIND_IN_SET('b', 'b,a,b')`：Go `OFF` 返回 **`1, 1`**（与 MySQL 一致）；`ON` 返回 **`3, 3`**（返回最后一次匹配）。
+   - **处理（`STR4b`）**：Rust 逐行与向量均在首次匹配处 `break` 返回 `1`；`STR4b` 提 `upstream-pitfall`（`go-bug-fixed`）并登记裁定。
+4. **`WeightString` 负数 `length` 直接 API 越界 panic（`STR4b`，宪法第 9.3 条）**：Go `verifyArgs`（`builtin_string.go:3907`）仅检查 `length == 0`，SQL 语法层 `FieldLen` 仅接受无符号 `LengthNum`（负数报 `1064`），但直接 API 传入 `length < 0` 在 Go 中会通过 `getFunction` 并在求值切片时 panic（`:3993, :4007`）。`STR4b` 在 `get_function` API 层对 `length < 0` 统一返回错误（不影响任何 SQL 路径），若通过 govec 直接 API 触发则按第 9.3 条提 `upstream-pitfall`（`go-bug-fixed`）并登记裁定。
+5. **`ToBase64` 求值期 `b.tp.SetFlen` 变异（`STR4a`，无外部差异）**：Go `evalString`/`vecEvalString`（`builtin_string.go:3578-3580`、`builtin_string_vec.go:2520-2522`）在求值期写回 `b.tp.SetFlen(MaxBlobWidth)`。Rust 遵守 `N13` §8 / `M-FT` + `M-EXPR` 不变异 `BuiltinFunc.tp`，同时在 `crates/expression/src/constant_fold.rs:354` 折叠 `ast::ToBase64` 时对 `Constant.RetType` 执行同等 `MaxBlobWidth` 归一，使非折叠查询、`NewFunction`/`NewFunctionBase` 与常量折叠/`NewFunctionTryFold` 的结果集与 `ColumnDefinition41` 列元数据均与 Go 100% 一致。
+6. **TiKV `copr_eval_oracle` 既有分叉**：TiKV `impl_string.rs` 对 `concat`/`concat_ws` 未检查 `max_allowed_packet`，对 `char_length_utf8`/`upper_utf8`/`lower_utf8`/`right_utf8`/`reverse_utf8` 遇非法 UTF-8 报错而非替换 `U+FFFD`，对 `elt` 急切求值全部参数；相关 oracle 比对与 `rulings_pushdown.tsv`（含 `STR4b` `FieldString`）按既有规则登记。
+
+### 6.5 测试与验收标准（每切片通用）
+
+- **收敛检查**：每切片在 tracker `data/block_parts.tsv` / `data/part_funcs.tsv` 登记独立 part（`STR1`–`STR4b`），`scripts/converge.py --block D08.6 --part ...` 100%，并从 `tidb-rs-tracker/govec/domains/cast_pending_d086.go`（及 `STR3b` 的 `cast_pending_d0812.go`）移除对应已覆盖函数。
+- **govec 向量**：每个函数族在 tracker `govec/domains/cast_z*.go` 追加独立 op 与 `mathclone` 记录，显式覆盖多字符集/collation（`utf8mb4_general_ci`、`utf8mb4_unicode_ci`、`utf8mb4_0900_ai_ci`、`utf8mb4_bin`、`utf8mb4_0900_bin`、`latin1_bin`、`gbk_chinese_ci`、`binary`）、`NULL`、非法 UTF-8、边界长度与溢出；`arm64` 与来自 tracker CI 产物的 `amd64` 向量在 `govec_cast` 回放均 0 差异（上述 3 处 Go `vecEval*` 缺陷经裁定后按精确谓词计数豁免）。
+- **下推、锁定计数与端到端**：重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 `distsql_builtin.rs` 对应桩，同步更新 `crates/expr-pushdown/src/distsql_builtin.rs:641` 剩余桩断言、`specs/D08.3-pushdown/spec.md` §6.1 及 `crates/planner/tests/govec_rewrite.rs:56`（`D08.6` 阻塞计数，当前 `136`）等锁定测试并验证 `govec_pushdown` 0 差异；在本地 patched TiKV 混合集群上对受影响的 `integrationtest` 文件实跑 `tools/ab integrationtest` 对照 Go v8.5.8，并在 PR 正文报告实测 `unsupported → match` 增量。
+
+### 6.6 决定（宪法第 9 条）
+
+- **维护者已定**（第九条第 2 款）：按 6 个单函数族切片（`STR1`–`STR4b`）分 PR 推进；引入 `SigExtra::MaxAllowedPacket` 并接通 `distsql_builtin.rs` `Ctor::MaxAllowedPacket`；`ToBase64` 遵守 `N13` §8 / `M-FT` + `M-EXPR` 不变异 `BuiltinFunc.tp` 并在 `constant_fold.rs` 补齐 `Constant.RetType` 归一；上述 3 处 Go v8.5.8 `vecEval*` 错误结果（及 `WeightString` 负数 `length` API panic）按第九条第 3 款在对应切片中走 `upstream-pitfall` + 维护者确认 + 裁定流程。
+- **需要负责人决定**（第九条第 1 款）：无。
+
+## 7. 后续
+
+- ILIKE（`builtin_ilike.go`）、REGEXP 系列（`builtin_regexp.go`）与 `D08.6` 剩余长尾字符串函数；`P1-1`、`P1-4` 仍留待 REGEXP / ILIKE 切片。
+- `builtinFuncCache.getCache` / `getOrInitCache` 的 govec 覆盖随第一个真正用缓存的签名（ILIKE / REGEXP）加入（`tasks.md` `P1-4`）。
+
+## 本文所用 ID
+
+- `D08.1`：表达式框架；`D08.2`：函数注册与类型/collation 推导；`D08.3`：下推判定与 protobuf 转换；`D08.6`：字符串函数（本块）；`D08.8`：CAST；`D08.9`：控制流/信息/杂项函数；`D08.12`：表达式工具（`util.go`）
+- `STR1`、`STR2`、`STR3a`、`STR3b`、`STR4a`、`STR4b`：Wave 1 字符串函数族切片；`MISC1a`、`MISC1b`：Wave 1 `D08.9` 配套切片
+- `VS-Join`：多表连接纵向切片；`VSJ-10` / `VSJ-10a`：其表达式工作项（`LIKE` 与 `IN`）
+- `P1-1`–`P1-4`、`D08.3-1`：`tasks.md` 继承项；`N13`：基础设计 spec（`FieldType` 与类型系统）；`M-EVAL` / `M-EXPR` / `M-FT`：双驱动宏求值 / 表达式不可变共享 / `FieldType` 不可变与写时复制映射规则；`L1` / `L2`：来源标注等级
+- `#48`、`#524`、`#712`、`#766`、`#926`、`#53730`：仓库或上游 TiDB issue / PR 编号

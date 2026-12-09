@@ -220,6 +220,41 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - **会话级测试**（`crates/session/src/tests/sbtest_results.rs`：`tpcc_row_in_statements_explain_matches_go`）：
   - 按 `go-tpc` 真实聚簇主键表结构建 `stock`（`PRIMARY KEY(s_w_id, s_i_id) CLUSTERED`）与 `order_line`（`PRIMARY KEY(ol_w_id, ol_d_id, ol_o_id, ol_number) CLUSTERED`），验证 TPC-C `stock` 边界批次（`WHERE (s_w_id, s_i_id) IN ((1,0),(1,-1),(1,100001),(2,1),(1,100002))`）与 `del_order_line_sum_batch`（`WHERE (ol_w_id, ol_d_id, ol_o_id) IN ((1,1,1),(1,2,1),(1,3,1)) GROUP BY ol_d_id`）在新栈规划并通过 `EXPLAIN` / `EXPLAIN FORMAT = 'brief'` 逐行比对 Go v8.5.8 输出（含结果列元数据）；同时验证行比较与行 `IN` 求值结果及列元数据（含 `('abc', 1) = (NULL, 0)` / `('abc', 1) = (NULL, 1)`），以及列数不匹配报 `[expression:1241]Operand should contain 2 column(s)`。
 
+## 9. Wave 1 配套信息与控制流函数族设计（`MISC1a`、`MISC1b`）
+
+配合 [D08.6 Wave 1](../D08.6-string-funcs/spec.md#6-wave-1-高频字符串函数族设计str1str4b)（2026-12-09 维护者批准），本块拆为两个按 Go 文件分组的独立小 PR：
+
+### 9.1 `MISC1a`：`CHARSET` / `COLLATION` / `COERCIBILITY`（`pkg/expression/builtin_info.go`）
+
+- **范围（9 个 Go 函数，187 条 `integrationtest` 语句 + 解堵 ~85 条 `CONCAT` 跨块语句）**：
+  - `charsetFunctionClass.getFunction`（`760`）、`builtinCharsetSig.{Clone(784),evalString(790)}`
+  - `coercibilityFunctionClass.getFunction`（`798`）、`builtinCoercibilitySig.{evalInt(815),Clone(819)}`
+  - `collationFunctionClass.getFunction`（`829`）、`builtinCollationSig.{Clone(853),evalString(859)}`
+  - Rust 模块：`crates/expression/src/builtin_info.rs`（新建并在 `builtin_registry.rs` 注册 `charset`、`collation`、`coercibility`）。
+- **关键设计**：
+  - **非向量化（`#[eval_fn(..., novec)]`）**：Go 在 `builtin_info_vec.go` 无对应向量方法，`vectorized()` 继承基类返回 `false`。
+  - **无 PB 码 / 不下推**：`coercibilityFunctionClass` 显式设 `pbCode = ScalarFuncSig_Unspecified`（`0`），`charset`/`collation` 保持默认 `0`，均不下推。
+  - **不求值实参**：三者均仅读取静态表达式元数据（`args[0].get_type(ctx).get_charset()` / `get_collate()` / `args[0].coercibility() as i64`），绝不求值 `args[0]`（如 `CHARSET(1/0)` 不报错；`CHARSET(NULL)`/`COLLATION(NULL)`/`COERCIBILITY(NULL)` 返回 `"binary"` / `"binary"` / `6`；非字符串数值实参如 `CHARSET(1)`/`COLLATION(1)`/`COERCIBILITY(1)` 返回 `"binary"` / `"binary"` / `5` 即 `CoercibilityNumeric`，`is_null = false`）。
+  - **参数类型与常量折叠**：`charset`/`collation` 向 `new_base_builtin_func_with_tp` 传入 `args[0]` 自身的 `EvalType`（避免包 `CAST AS CHAR` 改写字符集），结果类型设 `ctx.get_charset_info()`、`flen = 64`；`coercibility` 返回 `ETInt`（`CoercibilityNumeric`）。三者不在 `unFoldableFunctions` 中，常量实参在 `fold_constant` 期直接折叠并按 `constant_fold.rs:29-40` 还原外层 collation/repertoire；列实参保留 `SetCollation` 的 `CoercibilityExplicit` 运行期读取。
+
+### 9.2 `MISC1b`：`IF` / `IFNULL`（`pkg/expression/builtin_control.go`、`builtin_control_vec_generated.go`）
+
+- **范围（76 个 Go 函数，51 条 `integrationtest` 语句 + 解堵规划器 `rule_aggregation_elimination` 的 `COUNT`/`BIT_*` 改写）**：
+  - `ifFunctionClass.getFunction`（`689`）、`ifNullFunctionClass.getFunction`（`912`）
+  - 8 种 `EvalType`（`Int`/`Real`/`Decimal`/`String`/`Time`/`Duration`/`JSON`/`VectorFloat32`）各自的 `builtinIf*Sig` 与 `builtinIfNull*Sig` 的 `Clone`、`eval*`（32 个函数）；除 `VectorFloat32` 外 7 种类型的 `fallbackEval*`、`vecEval*`、`vectorized`（42 个函数，位于 `builtin_control_vec_generated.go:796-1740`）。`VectorFloat32` 的 2 个签名保持 `novec` 且 `pbCode = 0`（Go `builtin_control.go:733,959` 已注释 `setPbCode`）。
+  - 注册到 `crates/expression/src/builtin_control.rs` 与 `builtin_registry.rs`；同时补齐 `crates/expression/src/builtin_cast.rs:2833-2837` 的 `TryPushCastIntoControlFunctionForHybridType`（`ast::If` 分支，对应 `builtin_cast.go:2758-2768`）。
+- **关键设计**：
+  - **`P1-3` 第三种 `ArgsFallback`（`ArgsFallback::AfterFirstArg`）**：Go `builtin_control_vec_generated.go:826-834, 990-998, 1214-1236, 1445-1472` 先求 `args[0]`（若报错直接返回），**随后**记录 `before_warns := warning_count(ctx)`，再求 `args[1]`（`IFNULL`）或 `args[1]`、`args[2]`（`IF`）；仅当后续参数报错或新增 warning 时将 warning 截断回 `before_warns` 并调用逐行回退 `fallbackEval*`（重求 `args[0]` 使 `args[0]` 的 warning 出现两次）。既有 `ArgsFallback::SecondArg` 在求 `args[0]` 之前截断，因此本切片在 `crates/expression/src/eval/mod.rs` 新增 `ArgsFallback::AfterFirstArg`，在 `row_fallback_call` 上按既有 `CaseWhen*`（`:1487-1493`）格式补充 14 条 `// go: pkg/expression/builtin_control_vec_generated.go builtinIf{,Null}*Sig.fallbackEval* L1` 来源标注，将 14 个向量化 `IF`/`IFNULL` 签名登记为 `AfterFirstArg`，并在 `crates/expression` 新建 `P1-3` 守护测试（校验 Go 全部 30 个含 `fallbackEval*` 的签名中已注册者均 `args_fallback != None`），完成 `tasks.md` `P1-3` 全部要求。
+  - **类型推导与常量折叠**：复用已移植的 `infer_type_4_control_funcs`（`builtin_control.rs:147`）；`ifFunctionClass` 用 `wrap_with_is_true(ctx, true, args[0], false)` 包装条件并合并 `bf.tp.get_flag()`；`ifNullFunctionClass` 按 `(lhs.flag & NotNullFlag) | (rhs.flag & NotNullFlag)` 推导非空标志，双 `TypeNull` 时置 `TypeNull, flen=0, dec=0, SetBinChsClnFlag`。已移植的 `if_fold_handler` / `if_null_fold_handler`（`constant_fold.rs:112-157`）随注册进入 govec 覆盖（关闭 `tasks.md` `P1-4`）。
+  - **PB 码与下推（`D08.3-1`）**：重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 14 个 `Ctor::Base` pb 桩（`IfNull{Int,Real,Decimal,String,Time,Duration,Json}=4101–4106,4113`、`If{Int,Real,Decimal,String,Time,Duration,Json}=4107–4112,4114`），同步更新 `crates/expr-pushdown/src/distsql_builtin.rs:641` 与 `specs/D08.3-pushdown/spec.md` §6.1。注意 TiKV `third_party/tikv/tidb_query_expr/src/impl_control.rs:7-32,88-128` 使用 `#[rpn_fn(nullable)]` 急切求值所有实参，与 Go 短路语义在未选中分支报错/告警时存在已知 oracle 分叉，须在 `crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs:250-263` 移除 14 条 `NOT_COVERED` 并按既有机制登记分叉。
+  - **Go v8.5.8 `builtinIfNull{JSON,VectorFloat32}Sig.eval*` 缺陷**（`builtin_control.go:1092,1111`）：Go 逐行代码写为 `if !isNull { return arg0, err != nil, err }`（漏写 `|| err != nil`，而另 6 种类型及 `vecEvalJSON` `:1149-1151` 均在 `err != nil` 时立即返回）。实现前在 Go v8.5.8 实测是否可通过 SQL 触发 `(val, true, err)`；若为可复现错误结果则按《宪章》第 9.3 条保留正确的 `if !isNull || err != nil` 并登记 `upstream-pitfall`（`go-bug-fixed`）与裁定，否则在逐行/向量保持统一正确语义并在 govec 中核实 0 差异。
+  - **规划器与会话连锁解堵**：随 `MISC1b` 更新以下锁定/忽略测试：`crates/planner/tests/govec_aggrules.rs:50-51`（`rewrite_count` -> `ast::If`、`rewrite_bit_func` -> `ast::Ifnull`）、`crates/planner/tests/govec_logicalrules_join.rs:51-82`（`IFNULL_BOUNDARY` / `predicate_push_down:D08.9`）、`crates/planner/tests/subquery_rewriter.rs:476-481`（原断言 `if` `blocked-by:D08.9`）、`crates/planner/tests/govec_rewrite.rs:58`、`crates/planner/tests/govec_findbest.rs:77`、`crates/planner/tests/govec_optdriver.rs:91`、`crates/planner/src/util/null_misc.rs:691`、`crates/session/src/tests/sbtest_results.rs:1114,1286-1290` 及 `crates/spike/planner-pilot/tests/projection_elimination.rs:113`。
+
+### 9.3 决定（宪法第 9 条）
+
+- **维护者已定**（第九条第 2 款）：`MISC1a` 与 `MISC1b` 按 Go 文件拆为两个独立 PR；在 `crates/expression/src/eval/mod.rs` 新增 `ArgsFallback::AfterFirstArg` 完成 `P1-3`；`IF`/`IFNULL` 向量化的 `VectorFloat32` 签名与 Go 一致保持 `novec`、`pbCode = 0`。
+- **需要负责人决定**（第九条第 1 款）：无。
+
 ## 本文所用 ID
 
 - `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）
@@ -237,9 +272,11 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `D09.2`：表达式改写（`expression_rewriter`）
 - `D09.6`：子查询与去关联
 - `D09.14`：逻辑算子公共部分与基本逻辑改写规则
+- `MISC1a`、`MISC1b`：Wave 1 本块切片（字符集信息族、`IF`/`IFNULL` 控制流族）；`STR1`–`STR4b`：Wave 1 `D08.6` 字符串函数切片
+- `P1-1`–`P1-4`、`D08.3-1`：`tasks.md` 继承项
 - `N4`：基础设计 spec，表达式求值框架（RPN、`#[eval_fn]`、双驱动）
 - `VS-Join`：多表连接纵向切片；`VSJ-10`：其表达式函数工作项（`VSJ-10a` 为 `LIKE` 与 `IN`，`VSJ-10b` 为 `CASE WHEN`）
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
 - `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
 - `X`：不移植的 Go 代码（IN 对 JSON / VECTOR、写路径、DDL、测试工具等）
-- `#104`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`：tidb-rs 仓库的 issue / PR 编号
+- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`：tidb-rs 仓库的 issue / PR 编号
