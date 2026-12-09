@@ -369,6 +369,16 @@ pub enum SigExtra {
         /// `maxAllowedPacket`.
         max_allowed_packet: u64,
     },
+    /// The build-time configuration of `builtinWeightStringSig` (D08.6 STR4b): `padding`,
+    /// `length`, and `maxAllowedPacket`; its `Clone` copies all three.
+    WeightString {
+        /// `padding` (`weightStringPadding`).
+        padding: crate::builtin_string::WeightStringPadding,
+        /// `length` (`int`).
+        length: isize,
+        /// `maxAllowedPacket`.
+        max_allowed_packet: u64,
+    },
 }
 
 impl PartialEq for SigExtra {
@@ -432,6 +442,18 @@ impl PartialEq for SigExtra {
                     max_allowed_packet: b,
                 },
             ) => a == b,
+            (
+                SigExtra::WeightString {
+                    padding: p1,
+                    length: l1,
+                    max_allowed_packet: m1,
+                },
+                SigExtra::WeightString {
+                    padding: p2,
+                    length: l2,
+                    max_allowed_packet: m2,
+                },
+            ) => p1 == p2 && l1 == l2 && m1 == m2,
             _ => false,
         }
     }

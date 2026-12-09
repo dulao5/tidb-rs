@@ -197,6 +197,11 @@ const PLATFORM_DEPENDENT_ISSUES: &[&str] = &["#491"];
 const FORK_DIVERGENCES: &[(&str, &str, &str)] = &[
     ("#523", "ModIntSignedSigned", "BIGINT i64::MIN % -1"),
     ("#524", "EQString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
+    (
+        "#524",
+        "FieldString",
+        "U+2CEA1 in a utf8mb4_0900_ai_ci column",
+    ),
     ("#524", "GEString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     ("#524", "GTString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     ("#524", "LEString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
@@ -919,6 +924,30 @@ fn cases(types: &[ArgType]) -> Vec<Case> {
                 cast_to: None,
             });
         }
+    }
+    // FIELD (D08.6 STR4b): string collations (including utf8mb4_0900_ai_ci for R3)
+    // plus integer/real FIELD signatures.
+    for t in [
+        "varchar utf8mb4_bin",
+        "varchar utf8mb4_general_ci",
+        "varchar utf8mb4_unicode_ci",
+        "varchar utf8mb4_0900_ai_ci",
+        "varbinary",
+    ] {
+        v.push(Case {
+            label: format!("field({t}, {t}, {t})"),
+            func: ast::Field,
+            args: vec![Arg::Col(idx(t)), Arg::Col(idx(t)), Arg::Col(idx(t))],
+            cast_to: None,
+        });
+    }
+    for t in ["bigint", "double"] {
+        v.push(Case {
+            label: format!("field({t}, {t}, {t})"),
+            func: ast::Field,
+            args: vec![Arg::Col(idx(t)), Arg::Col(idx(t)), Arg::Col(idx(t))],
+            cast_to: None,
+        });
     }
     // IN with several arguments: three columns of one type, and a column with constants (the
     // constants go into the hash set of the local signature, TiKV builds its own) and a NULL.

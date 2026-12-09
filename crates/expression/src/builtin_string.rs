@@ -1,5 +1,6 @@
 //! go-file: pkg/expression/builtin_string.go
 //! go-file: pkg/expression/builtin_string_vec.go
+//! go-file: pkg/expression/builtin_string_vec_generated.go
 //!
 //! String functions (`pkg/expression/builtin_string.go`, block D08.6,
 //! `specs/D08.6-string-funcs/spec.md`):
@@ -13,26 +14,36 @@
 //! The remaining string functions are later parts of D08.6.
 #![allow(non_upper_case_globals)]
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::decode_rune;
+use tidb_base::gostd::strconv::format_float;
 use tidb_base::{Error, errors, log_debug, mysql};
+use tidb_chunk::{Chunk, Column, Row};
 use tidb_parser::ast::TrimDirectionType;
+use tidb_parser::gocharset;
 use tidb_parser::types::{
     ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp, EvalType,
     FieldType, UnspecifiedLength,
 };
-use tidb_types::etc::{is_binary_str, is_non_binary_str, is_type_bit};
+use tidb_types::collate;
+use tidb_types::etc::{is_binary_str, is_non_binary_str, is_type_bit, is_type_numeric};
 use tidb_types::field_type::set_bin_chs_cln_flag;
 
 use crate::ast_funcs as ast;
 use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
 use crate::builtin_registry::FunctionClass;
-use crate::context::{BuildContext, EvalContext};
-use crate::errors::handle_allowed_packet_overflowed;
-use crate::eval::{Args, BuiltinFunc, SigDesc, SigExtra, SigView};
-use crate::expression::ExprRef;
+use crate::context::{BuildContext, EvalContext, type_ctx};
+use crate::errors::{
+    ErrIncorrectParameterCount, ErrIncorrectType, errTruncatedWrongValue, errUnknownLocale,
+    handle_allowed_packet_overflowed,
+};
+use crate::eval::{
+    ArgColumnFn, Args, ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, SigExtra, SigView, rt,
+};
+use crate::expression::{EvalState, Expr, ExprRef};
 use tidb_expression_macros::eval_fn;
 
 /// `SetBinFlagOrBinStr` sets `res_tp` to binary string if `arg_tp` is a binary string;
@@ -2716,4 +2727,1013 @@ pub static builtinToBase64Sig: SigDesc = SigDesc {
     vectorized: true,
     drivers: TO_BASE64,
     args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- FIND_IN_SET (STR4b)
+
+/// `findInSetFunctionClass`.
+#[derive(Debug)]
+pub struct FindInSetFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `find_in_set`.
+pub static FIND_IN_SET_CLASS: FindInSetFunctionClass = FindInSetFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::FindInSet,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for FindInSetFunctionClass {
+    // go: findInSetFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETInt,
+            &[ETString, ETString],
+        )?;
+        Arc::make_mut(&mut bf.tp).set_flen(3);
+        Ok(bf.with_sig(&builtinFindInSetSig))
+    }
+}
+
+/// evalInt evals `FIND_IN_SET(str, strlist)`.
+///
+/// Both row and vector paths stop at the first match (`break`), matching Go's row path, TiKV,
+/// and MySQL (Go v8.5.8 `vecEvalInt` omits `break` and returns the last match, #971 / R70).
+// go: builtinFindInSetSig.evalInt L1
+// go: builtinFindInSetSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinFindInSetSig.vecEvalInt L2 (the vector driver of this body, M-EVAL; fixes #971 / R70)
+// go: builtinFindInSetSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int)]
+pub fn find_in_set(
+    _ctx: &dyn EvalContext,
+    f: &impl SigView,
+    str_val: &[u8],
+    strlist: &[u8],
+) -> Result<Option<i64>, Error> {
+    if strlist.is_empty() {
+        return Ok(Some(0));
+    }
+    let ctor = f.collator();
+    for (i, str_in_set) in strlist.split(|&b| b == b',').enumerate() {
+        if ctor.compare(str_val, str_in_set) == 0 {
+            return Ok(Some((i + 1) as i64));
+        }
+    }
+    Ok(Some(0))
+}
+
+/// `builtinFindInSetSig` (go-tipb `ScalarFuncSig_FindInSet` = 7016).
+pub static builtinFindInSetSig: SigDesc = SigDesc {
+    name: "builtinFindInSetSig",
+    pb_code: 7016,
+    vectorized: true,
+    drivers: FIND_IN_SET,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- FIELD (STR4b)
+
+/// `fieldFunctionClass`.
+#[derive(Debug)]
+pub struct FieldFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `field`.
+pub static FIELD_CLASS: FieldFunctionClass = FieldFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Field,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for FieldFunctionClass {
+    // go: fieldFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let mut is_all_string = true;
+        let mut is_all_number = true;
+        for arg in &args {
+            let arg_tp = arg.get_type(&*eval_ctx).eval_type();
+            is_all_string = is_all_string && arg_tp == ETString;
+            is_all_number = is_all_number && arg_tp == ETInt;
+        }
+        drop(eval_ctx);
+        let arg_tp = if is_all_string {
+            ETString
+        } else if is_all_number {
+            ETInt
+        } else {
+            ETReal
+        };
+        let arg_tps = vec![arg_tp; args.len()];
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &arg_tps)?;
+        let sig = match arg_tp {
+            ETReal => &builtinFieldRealSig,
+            ETInt => &builtinFieldIntSig,
+            ETString => &builtinFieldStringSig,
+            _ => unreachable!("FIELD arg_tp is always Real, Int, or String"),
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// evalInt evals `FIELD(n, n1, n2, ...)` on integers. When `args[0]` is NULL, returns `0`
+/// (non-NULL).
+// go: builtinFieldIntSig.evalInt L1
+// go: builtinFieldIntSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinFieldIntSig.vecEvalInt L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinFieldIntSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy, args(Int))]
+pub fn field_int(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(target) = args.int(ctx, 0)? else {
+        return Ok(Some(0));
+    };
+    for i in 1..args.len() {
+        if let Some(v) = args.int(ctx, i)?
+            && target == v
+        {
+            return Ok(Some(i as i64));
+        }
+    }
+    Ok(Some(0))
+}
+
+/// `builtinFieldIntSig` (go-tipb `ScalarFuncSig_FieldInt` = 7013).
+pub static builtinFieldIntSig: SigDesc = SigDesc {
+    name: "builtinFieldIntSig",
+    pb_code: 7013,
+    vectorized: true,
+    drivers: FIELD_INT,
+    args_fallback: ArgsFallback::None,
+};
+
+/// evalInt evals `FIELD(x, x1, x2, ...)` on floats. When `args[0]` is NULL, returns `0`
+/// (non-NULL).
+// go: builtinFieldRealSig.evalInt L1
+// go: builtinFieldRealSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinFieldRealSig.vecEvalInt L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinFieldRealSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy, args(Real))]
+pub fn field_real(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(target) = args.real(ctx, 0)? else {
+        return Ok(Some(0));
+    };
+    for i in 1..args.len() {
+        if let Some(v) = args.real(ctx, i)?
+            && target == v
+        {
+            return Ok(Some(i as i64));
+        }
+    }
+    Ok(Some(0))
+}
+
+/// `builtinFieldRealSig` (go-tipb `ScalarFuncSig_FieldReal` = 7014).
+pub static builtinFieldRealSig: SigDesc = SigDesc {
+    name: "builtinFieldRealSig",
+    pb_code: 7014,
+    vectorized: true,
+    drivers: FIELD_REAL,
+    args_fallback: ArgsFallback::None,
+};
+
+/// evalInt evals `FIELD(s, s1, s2, ...)` on strings using the signature's collator. When
+/// `args[0]` is NULL, returns `0` (non-NULL).
+// go: builtinFieldStringSig.evalInt L1
+// go: builtinFieldStringSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinFieldStringSig.vecEvalInt L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinFieldStringSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy, args(String))]
+pub fn field_string(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(target) = args.string(ctx, 0)? else {
+        return Ok(Some(0));
+    };
+    let target = target.into_owned();
+    let ctor = f.collator();
+    for i in 1..args.len() {
+        if let Some(v) = args.string(ctx, i)?
+            && ctor.compare(&target, &v) == 0
+        {
+            return Ok(Some(i as i64));
+        }
+    }
+    Ok(Some(0))
+}
+
+/// `builtinFieldStringSig` (go-tipb `ScalarFuncSig_FieldString` = 7015).
+pub static builtinFieldStringSig: SigDesc = SigDesc {
+    name: "builtinFieldStringSig",
+    pb_code: 7015,
+    vectorized: true,
+    drivers: FIELD_STRING,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- ELT (STR4b)
+
+/// Placeholder `SigDrivers::String.vec` slot for `ArgsFallback::OwnArgs` string signatures.
+// glue: SigDrivers::String requires a VecFn; OwnArgs signatures dispatch via ArgsFallback::OwnArgs
+fn own_args_string_vec_unreachable(
+    b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _n: usize,
+    _args: &[&Column],
+    _result: &mut Column,
+) -> Result<(), Error> {
+    unreachable!("OwnArgs signature {} dispatched via vec slot", b.sig.name)
+}
+
+/// `eltFunctionClass`.
+#[derive(Debug)]
+pub struct EltFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `elt`.
+pub static ELT_CLASS: EltFunctionClass = EltFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Elt,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for EltFunctionClass {
+    // go: eltFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut arg_tps = vec![ETString; args.len()];
+        arg_tps[0] = ETInt;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &arg_tps)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let tp = Arc::make_mut(&mut bf.tp);
+        for arg in &bf.args[1..] {
+            let arg_type = arg.get_type(&*eval_ctx);
+            if is_binary_str(&arg_type) {
+                set_bin_chs_cln_flag(tp);
+            }
+            let flen = arg_type.get_flen();
+            if flen == UnspecifiedLength || flen > tp.get_flen() {
+                tp.set_flen(flen);
+            }
+        }
+        Ok(bf.with_sig(&builtinEltSig))
+    }
+}
+
+/// evalString evals `ELT(N, str1, str2, ...)`.
+// go: builtinEltSig.evalString L1
+// go: builtinEltSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinEltSig.vectorized L2 (SigDesc.vectorized)
+fn elt_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(idx) = b.args[0].eval_int(ctx, st, row)? else {
+        return Ok(None);
+    };
+    if idx < 1 || idx >= b.args.len() as i64 {
+        return Ok(None);
+    }
+    b.args[idx as usize].eval_string(ctx, st, row)
+}
+
+/// Vectorized `ELT(N, str1, str2, ...)`: evaluates `args[0]` once and lazily evaluates each
+/// selected `args[j]` column on demand, matching Go `builtinEltSig.vecEvalString`.
+// go: builtinEltSig.vecEvalString L1
+fn elt_vec_eval_string(
+    b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let n = input.num_rows();
+    let mut buf0 = rt::empty_column();
+    eval_arg(0, &mut buf0)?;
+    result.reserve_string(n);
+    let arg_len = b.args.len();
+    let mut bufs: Vec<Option<Column>> = (0..arg_len).map(|_| None).collect();
+    for i in 0..n {
+        if buf0.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let j = buf0.get_int64(i);
+        if j < 1 || j >= arg_len as i64 {
+            result.append_null();
+            continue;
+        }
+        let ju = j as usize;
+        if bufs[ju].is_none() {
+            let mut col = rt::empty_column();
+            eval_arg(ju, &mut col)?;
+            bufs[ju] = Some(col);
+        }
+        let col = bufs[ju].as_ref().unwrap();
+        if col.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        result.append_bytes(col.get_bytes(i));
+    }
+    Ok(())
+}
+
+/// `builtinEltSig` (go-tipb `ScalarFuncSig_Elt` = 7009).
+pub static builtinEltSig: SigDesc = SigDesc {
+    name: "builtinEltSig",
+    pb_code: 7009,
+    vectorized: true,
+    drivers: SigDrivers::String {
+        row: elt_eval_string,
+        vec: own_args_string_vec_unreachable,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(elt_vec_eval_string),
+};
+
+// ---------------------------------------------------------------- FORMAT (STR4b)
+
+/// `formatMaxDecimals` (`FORMAT_MAX_DECIMALS` in MySQL).
+const FORMAT_MAX_DECIMALS: i64 = 30;
+
+/// `formatFunctionClass`.
+#[derive(Debug)]
+pub struct FormatFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `format`.
+pub static FORMAT_CLASS: FormatFunctionClass = FormatFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Format,
+        min_args: 2,
+        max_args: 3,
+    },
+};
+
+impl FunctionClass for FormatFunctionClass {
+    // go: formatFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let arg0_et = args[0].get_type(&*eval_ctx).eval_type();
+        drop(eval_ctx);
+        let mut arg_tps = Vec::with_capacity(args.len());
+        if arg0_et == ETDecimal || arg0_et == ETInt {
+            arg_tps.push(ETDecimal);
+        } else {
+            arg_tps.push(ETReal);
+        }
+        arg_tps.push(ETInt);
+        if args.len() == 3 {
+            arg_tps.push(ETString);
+        }
+        let is_with_locale = args.len() == 3;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &arg_tps)?;
+        let (chs, cln) = ctx.get_charset_info();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_charset(&chs);
+        tp.set_collate(&cln);
+        tp.set_flen(mysql::MaxBlobWidth);
+        let sig = if is_with_locale {
+            &builtinFormatWithLocaleSig
+        } else {
+            &builtinFormatSig
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// `roundFormatArgs` rounds a decimal/float string to `max_num_decimals` fractional digits
+/// (half-up) while preserving Go's `integerPart + "." + decimalPart` format.
+// go: roundFormatArgs L1
+fn round_format_args(x_str: &str, max_num_decimals: usize) -> String {
+    if !x_str.contains('.') {
+        return x_str.to_owned();
+    }
+    let (sign, rest) = if x_str.starts_with('-') {
+        (true, x_str.trim_matches('-'))
+    } else {
+        (false, x_str)
+    };
+    let mut parts = rest.split('.');
+    let mut integer_part = parts.next().unwrap_or("").to_owned();
+    let mut decimal_part = parts.next().unwrap_or("").to_owned();
+    if decimal_part.len() > max_num_decimals {
+        let mut t = decimal_part.into_bytes();
+        let mut carry = t[max_num_decimals] >= b'5';
+        let mut i = max_num_decimals;
+        while i > 0 && carry {
+            i -= 1;
+            if t[i] == b'9' {
+                t[i] = b'0';
+            } else {
+                t[i] += 1;
+                carry = false;
+            }
+        }
+        decimal_part = String::from_utf8(t).unwrap();
+        let mut int_bytes = integer_part.into_bytes();
+        let mut j = int_bytes.len();
+        while j > 0 && carry {
+            j -= 1;
+            if int_bytes[j] == b'9' {
+                int_bytes[j] = b'0';
+            } else {
+                int_bytes[j] += 1;
+                carry = false;
+            }
+        }
+        let int_str = String::from_utf8(int_bytes).unwrap();
+        integer_part = if carry {
+            format!("1{int_str}")
+        } else {
+            int_str
+        };
+    }
+    if sign {
+        format!("-{integer_part}.{decimal_part}")
+    } else {
+        format!("{integer_part}.{decimal_part}")
+    }
+}
+
+/// `evalNumDecArgsForFormat` evaluates `args[0]` (Decimal or Real) and `args[1]` (Int) for
+/// `FORMAT`.
+// go: evalNumDecArgsForFormat L1
+fn eval_num_dec_args_for_format(
+    ctx: &dyn EvalContext,
+    b: &BuiltinFunc,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<(String, String)>, Error> {
+    let x_raw = if b.args[0].get_type(ctx).eval_type() == ETDecimal {
+        let Some(x) = b.args[0].eval_decimal(ctx, st, row)? else {
+            return Ok(None);
+        };
+        String::from_utf8(x.to_string()).unwrap()
+    } else {
+        let Some(x) = b.args[0].eval_real(ctx, st, row)? else {
+            return Ok(None);
+        };
+        format_float(x, b'f', -1, 64)
+    };
+    let Some(d) = b.args[1].eval_int(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let d = d.clamp(0, FORMAT_MAX_DECIMALS);
+    let x_str = round_format_args(&x_raw, d as usize);
+    let d_str = d.to_string();
+    Ok(Some((x_str, d_str)))
+}
+
+/// evalString evals `FORMAT(X, D, locale)`.
+// go: builtinFormatWithLocaleSig.evalString L1
+// go: builtinFormatWithLocaleSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinFormatWithLocaleSig.vectorized L2 (SigDesc.vectorized)
+fn format_with_locale_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some((x, d)) = eval_num_dec_args_for_format(ctx, b, st, row)? else {
+        return Ok(None);
+    };
+    let locale = b.args[2].eval_string(ctx, st, row)?;
+    let tc = type_ctx(ctx);
+    match locale {
+        None => {
+            tc.append_warning(errUnknownLocale.fast_gen_by_args(vec![Arg::from("NULL")]));
+        }
+        Some(loc) if !loc.eq_ignore_ascii_case(b"en_US") => {
+            tc.append_warning(errUnknownLocale.fast_gen_by_args(vec![Arg::Str(Cow::Owned(loc))]));
+        }
+        _ => {}
+    }
+    let formatted = mysql::get_locale_format_function("en_US")(x.as_bytes(), d.as_bytes())?;
+    Ok(Some(formatted))
+}
+
+/// evalString evals `FORMAT(X, D)`.
+// go: builtinFormatSig.evalString L1
+// go: builtinFormatSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinFormatSig.vectorized L2 (SigDesc.vectorized)
+fn format_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some((x, d)) = eval_num_dec_args_for_format(ctx, b, st, row)? else {
+        return Ok(None);
+    };
+    let formatted = mysql::get_locale_format_function("en_US")(x.as_bytes(), d.as_bytes())?;
+    Ok(Some(formatted))
+}
+
+/// `formatDecimal` formats a decimal column for `builtinFormat{,WithLocale}Sig.vecEvalString`.
+// go: formatDecimal L1
+fn format_decimal(
+    ctx: &dyn EvalContext,
+    x_buf: &Column,
+    d_buf: &Column,
+    result: &mut Column,
+    locale_buf: Option<&Column>,
+) -> Result<(), Error> {
+    let n = x_buf.rows();
+    let format_fn = mysql::get_locale_format_function("en_US");
+    for i in 0..n {
+        if x_buf.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let x = x_buf.get_decimal(i);
+        let d = d_buf.get_int64(i).clamp(0, FORMAT_MAX_DECIMALS);
+        if let Some(lbuf) = locale_buf {
+            if lbuf.is_null(i) {
+                type_ctx(ctx)
+                    .append_warning(errUnknownLocale.fast_gen_by_args(vec![Arg::from("NULL")]));
+            } else {
+                let loc = lbuf.get_bytes(i);
+                if !loc.eq_ignore_ascii_case(b"en_US") {
+                    type_ctx(ctx).append_warning(
+                        errUnknownLocale.fast_gen_by_args(vec![Arg::Str(Cow::Owned(loc.to_vec()))]),
+                    );
+                }
+            }
+        }
+        let x_raw = String::from_utf8(x.to_string()).unwrap();
+        let x_str = round_format_args(&x_raw, d as usize);
+        let d_str = d.to_string();
+        let formatted = format_fn(x_str.as_bytes(), d_str.as_bytes())?;
+        result.append_bytes(&formatted);
+    }
+    Ok(())
+}
+
+/// `formatReal` formats a float64 column for `builtinFormat{,WithLocale}Sig.vecEvalString`.
+// go: formatReal L1
+fn format_real(
+    ctx: &dyn EvalContext,
+    x_buf: &Column,
+    d_buf: &Column,
+    result: &mut Column,
+    locale_buf: Option<&Column>,
+) -> Result<(), Error> {
+    let n = x_buf.rows();
+    let format_fn = mysql::get_locale_format_function("en_US");
+    for i in 0..n {
+        if x_buf.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let x = x_buf.get_float64(i);
+        let d = d_buf.get_int64(i).clamp(0, FORMAT_MAX_DECIMALS);
+        if let Some(lbuf) = locale_buf {
+            if lbuf.is_null(i) {
+                type_ctx(ctx)
+                    .append_warning(errUnknownLocale.fast_gen_by_args(vec![Arg::from("NULL")]));
+            } else {
+                let loc = lbuf.get_bytes(i);
+                if !loc.eq_ignore_ascii_case(b"en_US") {
+                    type_ctx(ctx).append_warning(
+                        errUnknownLocale.fast_gen_by_args(vec![Arg::Str(Cow::Owned(loc.to_vec()))]),
+                    );
+                }
+            }
+        }
+        let x_str = round_format_args(&format_float(x, b'f', -1, 64), d as usize);
+        let d_str = d.to_string();
+        let formatted = format_fn(x_str.as_bytes(), d_str.as_bytes())?;
+        result.append_bytes(&formatted);
+    }
+    Ok(())
+}
+
+/// Vectorized `FORMAT(X, D)` matching Go's `d` -> `x` evaluation order.
+// go: builtinFormatSig.vecEvalString L1
+fn format_vec_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    _st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let n = input.num_rows();
+    let mut d_buf = rt::empty_column();
+    eval_arg(1, &mut d_buf)?;
+    let mut x_buf = rt::empty_column();
+    eval_arg(0, &mut x_buf)?;
+    result.reserve_string(n);
+    x_buf.merge_nulls(&[&d_buf]);
+    if b.args[0].get_type(ctx).eval_type() == ETDecimal {
+        format_decimal(ctx, &x_buf, &d_buf, result, None)
+    } else {
+        format_real(ctx, &x_buf, &d_buf, result, None)
+    }
+}
+
+/// Vectorized `FORMAT(X, D, locale)` matching Go's `d` -> `locale` -> `x` evaluation order.
+// go: builtinFormatWithLocaleSig.vecEvalString L1
+fn format_with_locale_vec_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    _st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let n = input.num_rows();
+    let mut d_buf = rt::empty_column();
+    eval_arg(1, &mut d_buf)?;
+    let mut locale_buf = rt::empty_column();
+    eval_arg(2, &mut locale_buf)?;
+    let mut x_buf = rt::empty_column();
+    eval_arg(0, &mut x_buf)?;
+    result.reserve_string(n);
+    x_buf.merge_nulls(&[&d_buf]);
+    if b.args[0].get_type(ctx).eval_type() == ETDecimal {
+        format_decimal(ctx, &x_buf, &d_buf, result, Some(&locale_buf))
+    } else {
+        format_real(ctx, &x_buf, &d_buf, result, Some(&locale_buf))
+    }
+}
+
+/// `builtinFormatSig` (go-tipb `ScalarFuncSig_Format` = 7017).
+pub static builtinFormatSig: SigDesc = SigDesc {
+    name: "builtinFormatSig",
+    pb_code: 7017,
+    vectorized: true,
+    drivers: SigDrivers::String {
+        row: format_eval_string,
+        vec: own_args_string_vec_unreachable,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(format_vec_eval_string),
+};
+
+/// `builtinFormatWithLocaleSig` (go-tipb `ScalarFuncSig_FormatWithLocale` = 7018).
+pub static builtinFormatWithLocaleSig: SigDesc = SigDesc {
+    name: "builtinFormatWithLocaleSig",
+    pb_code: 7018,
+    vectorized: true,
+    drivers: SigDrivers::String {
+        row: format_with_locale_eval_string,
+        vec: own_args_string_vec_unreachable,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(format_with_locale_vec_eval_string),
+};
+
+// ---------------------------------------------------------------- WEIGHT_STRING (STR4b)
+
+/// `weightStringPadding` mode for `WEIGHT_STRING(expr [AS (CHAR|BINARY)(N)])`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightStringPadding {
+    /// 1-argument `WEIGHT_STRING(expr)` on non-numeric type.
+    None = 0,
+    /// `WEIGHT_STRING(expr AS CHAR(N))` on non-numeric type.
+    AsChar = 1,
+    /// `WEIGHT_STRING(expr AS BINARY(N))` (including numeric inputs).
+    AsBinary = 2,
+    /// Numeric input with 1-arg or `AS CHAR(N)` (always returns NULL without evaluating `args[0]`).
+    Null = 3,
+}
+
+/// `weightStringFunctionClass`.
+#[derive(Debug)]
+pub struct WeightStringFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `weight_string`.
+pub static WEIGHT_STRING_CLASS: WeightStringFunctionClass = WeightStringFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::WeightString,
+        min_args: 1,
+        max_args: 3,
+    },
+};
+
+impl WeightStringFunctionClass {
+    // go: weightStringFunctionClass.verifyArgs L1
+    fn verify_args(
+        &self,
+        ctx: &dyn EvalContext,
+        args: &[ExprRef],
+    ) -> Result<(WeightStringPadding, isize), Error> {
+        let mut padding = WeightStringPadding::None;
+        let l = args.len();
+        if l != 1 && l != 3 {
+            return Err(ErrIncorrectParameterCount
+                .gen_with_stack_by_args(vec![Arg::from(self.base.func_name)]));
+        }
+        if is_type_numeric(args[0].get_type(ctx).get_type()) {
+            padding = WeightStringPadding::Null;
+        }
+        let mut length: isize = 0;
+        if l == 3 {
+            if args[1].get_type(ctx).eval_type() != ETString {
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::Str(Cow::Owned(
+                        args[1].string_with_ctx(ctx, errors::RedactLogDisable),
+                    )),
+                    Arg::from(self.base.func_name),
+                ]));
+            }
+            let Expr::Constant(c1) = args[1].as_ref() else {
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::Str(Cow::Owned(
+                        args[1].string_with_ctx(ctx, errors::RedactLogDisable),
+                    )),
+                    Arg::from(self.base.func_name),
+                ]));
+            };
+            let x = c1.value.get_string();
+            match x {
+                b"CHAR" => {
+                    if padding == WeightStringPadding::None {
+                        padding = WeightStringPadding::AsChar;
+                    }
+                }
+                b"BINARY" => {
+                    padding = WeightStringPadding::AsBinary;
+                }
+                _ => {
+                    return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                        Arg::Str(Cow::Owned(x.to_vec())),
+                        Arg::from(self.base.func_name),
+                    ]));
+                }
+            }
+            if args[2].get_type(ctx).eval_type() != ETInt {
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::Str(Cow::Owned(
+                        args[2].string_with_ctx(ctx, errors::RedactLogDisable),
+                    )),
+                    Arg::from(self.base.func_name),
+                ]));
+            }
+            let Expr::Constant(c2) = args[2].as_ref() else {
+                // Match Go builtin_string.go:3904 which formats args[1] here.
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::Str(Cow::Owned(
+                        args[1].string_with_ctx(ctx, errors::RedactLogDisable),
+                    )),
+                    Arg::from(self.base.func_name),
+                ]));
+            };
+            length = c2.value.get_int64() as isize;
+            if length == 0 {
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::Str(Cow::Owned(
+                        args[2].string_with_ctx(ctx, errors::RedactLogDisable),
+                    )),
+                    Arg::from(self.base.func_name),
+                ]));
+            }
+        }
+        Ok((padding, length))
+    }
+}
+
+impl FunctionClass for WeightStringFunctionClass {
+    // go: weightStringFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        let eval_ctx = ctx.get_eval_ctx();
+        let (padding, length) = self.verify_args(&*eval_ctx, &args)?;
+        let arg_tps: &[EvalType] = if args.len() == 3 {
+            &[ETString, ETString, ETInt]
+        } else {
+            &[ETString]
+        };
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, arg_tps)?;
+        set_bin_chs_cln_flag(Arc::make_mut(&mut bf.tp));
+        if padding == WeightStringPadding::Null {
+            Ok(bf.with_sig(&builtinWeightStringNullSig))
+        } else {
+            bf.extra = SigExtra::WeightString {
+                padding,
+                length,
+                max_allowed_packet: eval_ctx.get_max_allowed_packet(),
+            };
+            Ok(bf.with_sig(&builtinWeightStringSig))
+        }
+    }
+}
+
+/// evalString evals `WEIGHT_STRING(expr [AS CHAR(N)])` for numeric inputs: always returns NULL
+/// without evaluating `args[0]`.
+// go: builtinWeightStringNullSig.evalString L1
+// go: builtinWeightStringNullSig.Clone L2 (BuiltinFunc::clone_from_base)
+#[eval_fn(String, novec, lazy)]
+pub fn weight_string_null(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    _args: &mut impl Args,
+    _out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    Ok(None)
+}
+
+/// `builtinWeightStringNullSig` (`pb_code = 0`, non-vectorized).
+pub static builtinWeightStringNullSig: SigDesc = SigDesc {
+    name: "builtinWeightStringNullSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: WEIGHT_STRING_NULL,
+    args_fallback: ArgsFallback::None,
+};
+
+/// Reads `(padding, length, max_allowed_packet)` from `SigExtra::WeightString`.
+// glue: field read of SigExtra::WeightString (D08.1 spec §3.5 (a))
+#[inline]
+fn weight_string_extra_of(f: &BuiltinFunc) -> (WeightStringPadding, isize, u64) {
+    match f.extra {
+        SigExtra::WeightString {
+            padding,
+            length,
+            max_allowed_packet,
+        } => (padding, length, max_allowed_packet),
+        _ => unreachable!("expected SigExtra::WeightString on {}", f.sig.name),
+    }
+}
+
+/// evalString evals `WEIGHT_STRING(expr [AS (CHAR|BINARY)(N)])` for non-numeric (or `AS BINARY`)
+/// inputs.
+// go: builtinWeightStringSig.evalString L1
+// go: builtinWeightStringSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::WeightString)
+#[eval_fn(String, novec)]
+pub fn weight_string(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    str_val: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let (padding, length, max_allowed_packet) = weight_string_extra_of(f);
+    let (padded_buf, ctor): (Cow<'_, [u8]>, &'static dyn collate::Collator) = match padding {
+        WeightStringPadding::AsChar => {
+            if length < 0 {
+                // R71 (#996): Go v8.5.8 panics with `slice bounds out of range` here when
+                // FieldLen wraps a u64 > i64::MAX (e.g. AS CHAR(18446744073709551615) -> -1).
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::from(length.to_string()),
+                    Arg::from(ast::WeightString),
+                ]));
+            }
+            let len_u = length as usize;
+            let mut buf = Vec::new();
+            let mut rune_count = 0usize;
+            if let Ok(s) = std::str::from_utf8(str_val) {
+                rune_count = s.chars().count();
+                if len_u < rune_count {
+                    let byte_end = s
+                        .char_indices()
+                        .nth(len_u)
+                        .map_or(str_val.len(), |(idx, _)| idx);
+                    buf.extend_from_slice(&str_val[..byte_end]);
+                } else {
+                    buf.extend_from_slice(str_val);
+                }
+            } else {
+                let mut rem = str_val;
+                let mut enc = [0u8; 4];
+                while !rem.is_empty() {
+                    let (ch, width) = decode_rune(rem);
+                    if rune_count < len_u {
+                        buf.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                    }
+                    rem = &rem[width..];
+                    rune_count += 1;
+                }
+                if len_u >= rune_count {
+                    // Match Go: when `b.length >= lenRunes`, `str` is NOT re-encoded via
+                    // `string(runes)` — original raw bytes are kept and spaces appended.
+                    buf.clear();
+                    buf.extend_from_slice(str_val);
+                }
+            }
+            if len_u > rune_count {
+                let pad = len_u - rune_count;
+                if (pad as u64) > max_allowed_packet {
+                    handle_allowed_packet_overflowed(ctx, "weight_string", max_allowed_packet)?;
+                    return Ok(None);
+                }
+                buf.resize(buf.len() + pad, b' ');
+            }
+            let cln = f.args[0].get_type(ctx).get_collate().to_owned();
+            (Cow::Owned(buf), collate::get_collator(&cln))
+        }
+        WeightStringPadding::AsBinary => {
+            if length < 0 {
+                // R71 (#996): Go v8.5.8 panics with `slice bounds out of range` here when
+                // FieldLen wraps a u64 > i64::MAX (e.g. AS BINARY(18446744073709551615) -> -1).
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::from(length.to_string()),
+                    Arg::from(ast::WeightString),
+                ]));
+            }
+            let len_u = length as usize;
+            let len_str = str_val.len();
+            let padded = if len_u < len_str {
+                let tp_info = format!("BINARY({length})");
+                type_ctx(ctx).append_warning(errTruncatedWrongValue.fast_gen_by_args(vec![
+                    Arg::from(tp_info),
+                    Arg::Str(Cow::Owned(str_val.to_vec())),
+                ]));
+                Cow::Borrowed(&str_val[..len_u])
+            } else if len_u > len_str {
+                let pad = len_u - len_str;
+                if (pad as u64) > max_allowed_packet {
+                    handle_allowed_packet_overflowed(ctx, "cast_as_binary", max_allowed_packet)?;
+                    return Ok(None);
+                }
+                let mut buf = Vec::with_capacity(len_u);
+                buf.extend_from_slice(str_val);
+                buf.resize(len_u, 0u8);
+                Cow::Owned(buf)
+            } else {
+                Cow::Borrowed(str_val)
+            };
+            (padded, collate::get_collator(gocharset::CollationBin))
+        }
+        WeightStringPadding::None => {
+            let cln = f.args[0].get_type(ctx).get_collate().to_owned();
+            (Cow::Borrowed(str_val), collate::get_collator(&cln))
+        }
+        WeightStringPadding::Null => {
+            return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                Arg::from(ast::WeightString),
+                Arg::from(format!("{}", padding as u8)),
+            ]));
+        }
+    };
+    out.extend_from_slice(&ctor.key(&padded_buf));
+    Ok(Some(()))
+}
+
+/// `builtinWeightStringSig` (`pb_code = 0`, non-vectorized).
+pub static builtinWeightStringSig: SigDesc = SigDesc {
+    name: "builtinWeightStringSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: WEIGHT_STRING,
+    args_fallback: ArgsFallback::None,
 };

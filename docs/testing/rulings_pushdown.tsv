@@ -28,8 +28,8 @@
 ruling	sigs	justification	note
 R1	-	none	session variable scope (SET tidb_redact_log)
 R2	-	none	system variable parsing (tidb_opt_fix_control)
-R3	EQString,NEString,LTString,LEString,GTString,GEString,NullEQString,InString,LikeSig	tikv-oracle	utf8mb4_0900_ai_ci string comparisons (IN and LIKE included), U+2CEA1 included, against the vendored TiKV fork; TiKV v8.5.8 panics on U+2CEA1 (#524) and the fork's fix, upstream TiKV's own (third_party/tikv/PROVENANCE.md; listed in the oracle's FORK_DIVERGENCES), also fixes the PoC's own collator comparisons, but a cluster's TiKV still panics when such a comparison is pushed down, as under Go TiDB
-R3	Strcmp,FieldString	unported	the same collator in STRCMP, FIELD (families not ported yet)
+R3	EQString,NEString,LTString,LEString,GTString,GEString,NullEQString,InString,LikeSig,FieldString	tikv-oracle	utf8mb4_0900_ai_ci string comparisons (IN, LIKE, and FIELD included), U+2CEA1 included, against the vendored TiKV fork; TiKV v8.5.8 panics on U+2CEA1 (#524) and the fork's fix, upstream TiKV's own (third_party/tikv/PROVENANCE.md; listed in the oracle's FORK_DIVERGENCES), also fixes the PoC's own collator comparisons, but a cluster's TiKV still panics when such a comparison is pushed down, as under Go TiDB
+R3	Strcmp	unported	the same collator in STRCMP (family not ported yet)
 R4	-	none	KILL signal handling
 R5	-	none	URL redaction in variable output
 R6	-	none	log tool
@@ -94,3 +94,5 @@ R66	-	none	Read-only node DML PREPARE and SET SESSION_STATES restore defer table
 R67	Locate2ArgsUTF8,Locate3ArgsUTF8	not-pushable	LOCATE vectorized path uses locateStringWithCollation matching Go's row path (#970); neither Locate2ArgsUTF8 nor Locate3ArgsUTF8 is pushed to TiKV
 R68	IfNullJson	tikv-oracle	IFNULL over JSON propagates arg0 errors immediately instead of Go v8.5.8's row-path bug (#984); TiKV impl_control.rs propagates arg0 errors immediately too (and matches Go vecEvalJSON); IfNullVectorFloat32 has pbCode=0 and is never pushed to TiKV; the oracle covers IfNullJson and finds no mismatch on it
 R69	ReverseUTF8	evidence:R69 (#985) fixes only Go TiDB's vectorized TiDB-side in-place SetRaw byte-truncation bug (builtin_string_vec.go:339) so tidb-rs matches Go's own row-eval path; TiKV's third_party/tikv/tidb_query_expr/src/impl_string.rs::reverse_utf8 validates UTF-8 and never truncates via SetRaw (same as under Go TiDB), so pushed ReverseUTF8 evaluation is unchanged	TiDB-side invalid-UTF-8 reverse parity with Go row-eval
+R70	FindInSet	not-pushable	R70 (#971) fixes Go TiDB's vectorized missing-break bug (builtin_string_vec.go:1145-1149); FindInSet is not in Go's scalarExprSupportedByTiKV pushdown list and stays off TiKV
+R71	-	none	R71 (#996) returns error 3064 at eval time instead of Go v8.5.8's slice-bounds panic on negative wrapped WEIGHT_STRING FieldLen; WeightString has pbCode=0 and is never pushed to TiKV

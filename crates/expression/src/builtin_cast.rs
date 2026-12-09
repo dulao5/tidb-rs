@@ -2899,9 +2899,24 @@ pub fn try_push_cast_into_control_function_for_hybrid_type(
             return expr;
         }
         ast::Elt if args[1..].iter().any(is_hybrid) => {
-            unimplemented!(
-                "TryPushCastIntoControlFunctionForHybridType: elt is not ported yet (D08.6)"
-            );
+            for arg in &mut args[1..] {
+                let Ok(a) = wrap_cast_func(ctx, Arc::clone(arg)) else {
+                    return expr;
+                };
+                *arg = a;
+            }
+            let Some(class) = crate::builtin_registry::function_class(ast::Elt) else {
+                return expr;
+            };
+            let Ok(mut f) = class.get_function(ctx, args) else {
+                return expr;
+            };
+            f.get_ret_tp();
+            let mut expr = expr;
+            if let Expr::ScalarFunction(sf) = Arc::make_mut(&mut expr) {
+                sf.function = f;
+            }
+            return expr;
         }
         _ => {}
     }

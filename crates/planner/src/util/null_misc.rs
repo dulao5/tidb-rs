@@ -680,12 +680,9 @@ mod tests {
     }
 
     /// Cases whose builtin is not in the Rust expression layer yet (they must be `blocked`):
-    /// `format`, `field`, `unhex` (string builtins, D08.6), `week` /
-    /// `yearweek` (time builtins, D08.7), `aes_encrypt` (D08.9), and the JSON
+    /// `week` / `yearweek` (time builtins, D08.7), `aes_encrypt` (D08.9), and the JSON
     /// builtins (D08.10).
     const BLOCKED: &[&str] = &[
-        "format_with_null_locale_is_not_null_rejected",
-        "field_with_null_input_can_make_not_predicate_true",
         "aes_encrypt_ignores_nullable_iv_in_ecb_mode",
         "aes_decrypt_ignores_nullable_iv_in_ecb_mode",
         "json_set_nullable_value_becomes_json_null",

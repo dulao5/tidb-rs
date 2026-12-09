@@ -1034,3 +1034,33 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinReverseUTF8Sig.vecEvalString (
 rationale = "Reproducible silent data-truncation / mid-rune UTF-8 corruption bug in Go v8.5.8 vectorized evaluation where Go's own row-eval path returns the full reversed result (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream fixes builtin_string_vec.go:329-342 to append to a fresh buffer instead of SetRaw in place and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- FIND_IN_SET vecEvalInt missing break on match bug (D08.6 STR4b, #971) ----
+
+[[ruling]]
+id = "R70"
+name = "find-in-set-vec-missing-break"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::find_in_set_returns_first_match_in_both_row_and_vec_modes"
+source = "#971 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.4; Constitution Art. 9.3 (Maya approved spec §6.4/§6.6 2026-12-09)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinFindInSetSig.vecEvalInt (pkg/expression/builtin_string_vec.go:1145-1149) iterates over strings.Split(strlistI, \",\") and assigns res[i] = int64(j + 1) on match without breaking, so when strlist contains duplicate matching elements it overwrites res[i] with the last matching position instead of the first. Live repro on Go v8.5.8 (--store=unistore): SELECT FIND_IN_SET('a', 'a,b,a'), FIND_IN_SET('b', 'b,a,b') returns (1, 1) with tidb_enable_vectorized_expression=OFF (matching MySQL and TiKV) but (3, 3) with tidb_enable_vectorized_expression=ON. tidb-rs returns the first match (1, 1) in both row and vector modes, matching Go row eval, TiKV, and MySQL."
+rationale = "Reproducible silent wrong-result bug in Go v8.5.8 vectorized evaluation where Go's own row-eval path, TiKV, and MySQL return the first match (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream adds `break` in builtin_string_vec.go:1148 and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- WEIGHT_STRING negative wrapped FieldLen slice panic (D08.6 STR4b, #996) ----
+
+[[ruling]]
+id = "R71"
+name = "weight-string-negative-field-len-panic"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/planner/tests/govec_rewrite.rs::weight_string_negative_field_len_eval_time_r71"
+source = "#996 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.4; Constitution Art. 9.3 (Maya confirmed 2026-12-09)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), the SQL parser builds FieldLen via int(uint64), so WEIGHT_STRING('a' AS CHAR(18446744073709551615)), AS BINARY(18446744073709551615), or AS CHAR(9223372036854775808) passes negative length (-1 / -9223372036854775808) into weightStringFunctionClass.verifyArgs (pkg/expression/builtin_string.go:3907), which only checks length == 0. On any non-NULL row, builtinWeightStringSig.evalString (:3993, :4007) slices with the negative length and panics with ERROR 1105 (HY000): runtime error: slice bounds out of range [:-1] (or [:-9223372036854775808]), whereas empty tables or all-NULL inputs never reach the slice and return rows without error. tidb-rs keeps Go's length == 0 build-time check (so empty tables, all-NULL inputs, and numeric AS CHAR inputs behave identically to Go) and returns ERROR 3064 (HY000): Incorrect type for argument <length> in function weight_string at evaluation time at the exact point Go panics."
+rationale = "Reproducible runtime panic in Go v8.5.8 when evaluating WEIGHT_STRING with a FieldLen > i64::MAX (Constitution Art. 1.2 & Art. 9.3); raising 3064 at eval time keeps the divergence strictly confined to the panic point without changing empty-table or NULL behavior."
+approver = "pending-owner"
+reopen = "Upstream rejects negative FieldLen in WEIGHT_STRING without panicking and the baseline upgrades to include the fix (divergence disappears or error code aligns, update/delete this ruling), or the owner overrides Art. 9.3."
