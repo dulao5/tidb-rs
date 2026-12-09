@@ -951,6 +951,54 @@ mod tests {
         tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(prev_qlen, SeqCst);
     }
 
+    /// Regression test for `#964`: `SysVarSync::rebuild` runs `max_prepared_stmt_count`'s
+    /// `SetGlobal` hook so `MaxPreparedStmtCountValue` tracks `SET GLOBAL max_prepared_stmt_count`
+    /// executed on another node in the cluster.
+    #[test]
+    fn rebuild_syncs_max_prepared_stmt_count_atomic() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prev = tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst);
+        let value = Arc::new(Mutex::new(HashMap::from([(
+            "max_prepared_stmt_count".to_owned(),
+            "2".to_owned(),
+        )])));
+        let v = Arc::clone(&value);
+        let fetch = sync_fetch(move || Ok(v.lock().clone()));
+        let (sync, events) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        eventually_on(&rt, || {
+            !sync.cache().needs_rebuild()
+                && tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst) == 2
+        });
+        assert_eq!(
+            sync.cache().global_var("max_prepared_stmt_count").unwrap(),
+            "2"
+        );
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst),
+            2
+        );
+
+        // Watch reload with an updated limit updates the atomic; missing row restores default (-1).
+        *value.lock() = HashMap::from([("max_prepared_stmt_count".to_owned(), "7".to_owned())]);
+        events.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || {
+            tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst) == 7
+        });
+
+        *value.lock() = HashMap::new();
+        events.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || {
+            tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst) == -1
+        });
+
+        stop_and_join(&rt, sync);
+        tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.store(prev, SeqCst);
+    }
+
     #[test]
     fn sysvar_fetch_and_loop_run_directly_on_explicit_control_runtime() {
         let _guard = SYSVAR_TEST_LOCK.lock();

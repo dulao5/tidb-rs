@@ -1367,6 +1367,42 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
     assert!(s.vars().state.prepared_stmts.is_empty());
 }
 
+/// Regression test for `#964`: `sync_readonly_memory_globals` (invoked by `SysVarSync::rebuild`)
+/// updates `MaxPreparedStmtCountValue` so prepared-statement creation enforces error `1461`.
+#[test]
+fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
+    use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
+    use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
+    use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
+
+    let _serial = PREPARED_COUNT.lock();
+    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
+    let cap = PreparedStmtCount.load(SeqCst) + 2;
+    let cap_str = cap.to_string();
+    sync_readonly_memory_globals(|name| {
+        (name == "max_prepared_stmt_count").then(|| cap_str.clone())
+    });
+    assert_eq!(MaxPreparedStmtCountValue.load(SeqCst), cap);
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.vars_mut()
+        .add_prepared_stmt(1, plan_cache_stmt("select 1"))
+        .unwrap();
+    s.vars_mut()
+        .add_prepared_stmt(2, plan_cache_stmt("select 2"))
+        .unwrap();
+    let err = s
+        .vars_mut()
+        .add_prepared_stmt(3, plan_cache_stmt("select 3"))
+        .unwrap_err();
+    assert_eq!(err.code(), 1461, "{err}");
+
+    s.drop_prepared_stmt(1).unwrap();
+    s.drop_prepared_stmt(2).unwrap();
+    MaxPreparedStmtCountValue.store(old_max, SeqCst);
+}
+
 /// The real `PrepareStmt` runs the prepare executor: a SELECT without a table is built by
 /// `PlanBuilder.Build` in the planning context the session hands the planner (the prepared
 /// statement is added with its column definitions), one with a table that the (empty)
@@ -6833,7 +6869,12 @@ fn binary_plan_column_is_read_back_from_statements_summary() {
     use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
     // As the server starts (`crates/poc/server/src/main.rs`) and the sysvar loader rebuilds:
     // the global default (ON) reaches the flag through its SetGlobal hook, no explicit store.
-    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
+    // Serialize with prepared-stmt-count tests since `sync_readonly_memory_globals` also resets
+    // `MaxPreparedStmtCountValue` (#964).
+    {
+        let _serial = PREPARED_COUNT.lock();
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
+    }
     assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
     // The projection over the summary reader runs its workers on the runtime.
     let rt = tokio::runtime::Builder::new_multi_thread()
