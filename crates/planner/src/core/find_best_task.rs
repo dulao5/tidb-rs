@@ -1968,6 +1968,7 @@ fn convert_candidates(
             if can_convert_point_get && path.ranges.len() > 1 {
                 let hash_part_col_name =
                     crate::core::point_get_plan::get_hash_or_key_partition_column_name(
+                        ctx,
                         &ds.table_info,
                     )?;
                 if hash_part_col_name.is_none() {
@@ -1994,9 +1995,11 @@ fn convert_candidates(
                 }
             }
             if all_range_is_point {
-                if ds.table_info.get_partition_info().is_some() {
-                    // glue: blocked-by:D09.12 (partitioned tables stop in the plan builder; the point get of a partition comes with them)
-                    return Err(blocked("D09.12", "the point get of a partitioned table"));
+                if ds.table_info.get_partition_info().is_some()
+                    && path.index.as_ref().is_some_and(|i| i.global)
+                {
+                    // glue: blocked-by:D09.12 (global index on partitioned table; convert_candidates continues before add_selection_condition_for_global_index)
+                    return Err(blocked("D09.12", "global index on partitioned table"));
                 }
                 let point_get_task = if path.ranges.len() == 1 {
                     convert_to_point_get(ds, ctx, prop, &candidate)?
@@ -2901,8 +2904,13 @@ fn convert_to_table_scan(
     ts.plan_part_info = Some(part_info);
     if candidate.match_prop_result.matched() {
         cop_task.keep_order = true;
-        // ds.TableInfo.GetPartitionInfo() != nil: partitioned tables stop in the plan builder (D09.12).
-        if candidate.match_prop_result == PropMatchedNeedMergeSort {
+        if ds.table_info.get_partition_info().is_some() && ts.store_type == tidb_base::kv::TiFlash {
+            // TableScan on partition table on TiFlash can't keep order.
+            return Ok(Task::invalid_task());
+        }
+        if ds.table_info.get_partition_info().is_some()
+            || candidate.match_prop_result == PropMatchedNeedMergeSort
+        {
             // Add sort items for table scan for merge-sort operation between partitions.
             ts.by_items = prop
                 .sort_items
@@ -2912,6 +2920,8 @@ fn convert_to_table_scan(
                     desc: si.desc,
                 })
                 .collect();
+        }
+        if candidate.match_prop_result == PropMatchedNeedMergeSort {
             ts.grouped_ranges = candidate.path.grouped_ranges.clone();
             ts.group_by_col_idxs = candidate.path.group_by_col_idxs.clone();
         }

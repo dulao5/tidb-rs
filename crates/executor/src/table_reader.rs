@@ -37,7 +37,8 @@ use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::ranger::context::RangerContext;
 use tidb_store::distsql::{
-    RequestBuilder, SelectResult, select_with_runtime_stats, split_ranges_across_int64_boundary,
+    RequestBuilder, SelectResult, new_sorted_select_results, select_with_runtime_stats,
+    split_ranges_across_int64_boundary,
 };
 
 use crate::analyze_utils::normalize_ctx_err_with_cause;
@@ -477,9 +478,8 @@ impl TableReaderExecutor {
     /// buildRespForGroupedRanges builds the input `Range` groups into a [`SelectResult`].
     ///
     /// TiFlash partitioned paths (`NewSerialSelectResults` / `buildKVReqForPartitionTableScan`)
-    /// stop at `blocked("DEF.MPP", ...)`; multi-result merge (`NewSortedSelectResults`) stops
-    /// at `blocked("D07.3", ...)` until D07.3 Part 2 lands (spec §8.3, §11.1).
-    // go: TableReaderExecutor.buildRespForGroupedRanges L2 (TiFlash BatchCop/Serial is DEF.MPP; multi-result NewSortedSelectResults is blocked-by:D07.3 until Part 2; closes partial SelectResults on error)
+    /// stop at `blocked("DEF.MPP", ...)`; multi-result merge calls `new_sorted_select_results`.
+    // go: TableReaderExecutor.buildRespForGroupedRanges L2 (TiFlash BatchCop/Serial is DEF.MPP; closes partial SelectResults on error)
     pub(crate) async fn build_resp_for_grouped_ranges(
         &mut self,
         ctx: &tidb_kv::Context,
@@ -539,14 +539,16 @@ impl TableReaderExecutor {
             !self.by_items.is_empty(),
             "In current logic, if there are more than one result, len(e.byItems) must be > 0"
         );
-        for sr in &mut results {
-            let _ = sr.close();
-        }
-        // glue: stub, blocked-by:D07.3 (distsql.NewSortedSelectResults for multi-group TableReader)
-        Err(blocked(
-            "D07.3",
-            "distsql.NewSortedSelectResults for multi-group TableReader",
-        ))
+        let schema = self.base.meta.schema();
+        new_sorted_select_results(
+            &*self.ctx.ectx.get_eval_ctx(),
+            results,
+            Some(&schema),
+            self.by_items.clone(),
+            self.mem_tracker.as_ref().map(Arc::clone),
+            self.ctx.dctx.sql_killer.clone(),
+            self.ctx.dctx.kill_cancel.clone(),
+        )
     }
 
     // go: TableReaderExecutor.buildKVReqSeparatelyForGroupedRanges L1
@@ -1445,26 +1447,61 @@ mod tests {
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
-        // 4. Dynamic partition -> D09.12
+        // 4. Dynamic partition -> builds TableReaderExecutor with KvRangeBuilderFromRangeAndPartition
         {
+            tidb_planner::core::expression_rewriter::register_expression_hooks();
             let mut s = MockSession::new(10);
             s.vars.stmt_ctx_mut().use_dynamic_prune_mode = true;
             let mut ptbl = (*tbl).clone();
             ptbl.partition = Some(Box::new(PartitionInfo {
+                type_: tidb_parser::model::PartitionTypeRange,
+                expr: "`id`".to_owned(),
                 enable: true,
+                definitions: Some(vec![
+                    tidb_model::PartitionDefinition {
+                        id: 1001,
+                        name: CIStr::new("p0"),
+                        less_than: Some(vec!["10".to_owned()]),
+                        ..Default::default()
+                    },
+                    tidb_model::PartitionDefinition {
+                        id: 1002,
+                        name: CIStr::new("p1"),
+                        less_than: Some(vec!["20".to_owned()]),
+                        ..Default::default()
+                    },
+                ]),
                 ..Default::default()
             }));
             let ptbl = Arc::new(ptbl);
-            let plan = make_table_reader_plan(ptbl, vec![], false, false);
-            let plan_ref: Plan = Arc::new(plan);
-            let mut b = new_executor_builder(
-                &s,
-                Some(Arc::clone(&is)),
-                Arc::new(TelemetryInfo::default()),
-            );
-            assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
-            assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D09.12"));
-            assert!(s.vars.stmt_ctx().table_ids().is_empty());
+            let pis = info_schema_with_table(Arc::clone(&ptbl)).await;
+            let mut plan = make_table_reader_plan(ptbl, vec![], false, false);
+            plan.plan_part_info = Some(Arc::new(
+                tidb_planner::core::physical_plans::PhysPlanPartInfo {
+                    pruning_conds: Vec::new(),
+                    partition_names: Vec::new(),
+                    columns: vec![int_col(1, 0, false), int_col(2, 1, false)],
+                    column_names: vec![
+                        Arc::new(tidb_types::field_name::FieldName {
+                            col_name: CIStr::new("id"),
+                            ..Default::default()
+                        }),
+                        Arc::new(tidb_types::field_name::FieldName {
+                            col_name: CIStr::new("v"),
+                            ..Default::default()
+                        }),
+                    ],
+                },
+            ));
+            let mut b = new_executor_builder(&s, Some(pis), Arc::new(TelemetryInfo::default()));
+            let built = b.build_table_reader_inner(&mut s, &plan).await;
+            assert!(b.err.is_none(), "unexpected error: {:?}", b.err);
+            match built {
+                Some(crate::builder::TableReaderBuild::Reader(tr)) => {
+                    assert!(tr.kv_range_builder.is_some());
+                }
+                _ => panic!("expected TableReaderExecutor with kv_range_builder"),
+            }
         }
 
         // 5. Correlated column in access condition builds successfully with cor_col_in_access = true.
@@ -1493,7 +1530,7 @@ mod tests {
             assert!(b.err.is_none());
         }
 
-        // 6. Multi-group grouped_ranges -> D07.3
+        // 6. Multi-group grouped_ranges builds successfully (wired to new_sorted_select_results).
         {
             let mut s = MockSession::new(10);
             let mut plan = make_table_reader_plan(Arc::clone(&tbl), vec![], true, false);
@@ -1508,8 +1545,9 @@ mod tests {
                 Some(Arc::clone(&is)),
                 Arc::new(TelemetryInfo::default()),
             );
-            assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
-            assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D07.3"));
+            let exec = b.build(&mut s, Some(&plan_ref)).await;
+            assert!(exec.is_some(), "unexpected error: {:?}", b.err);
+            assert!(b.err.is_none());
         }
 
         // 7. Cached table -> D06.4

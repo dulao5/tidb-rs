@@ -10,6 +10,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
+use tidb_base::mysql::SQLMode;
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::Column;
 use tidb_expression::schema::new_schema;
@@ -359,15 +360,19 @@ async fn boundaries_stop_at_their_blocks() {
     let err = build(&mut s, p).await.err().unwrap();
     assert_eq!(blocked_by(&err), Some("X"));
 
-    // Partitioned table: pruning by value needs the partitioned table (D06.4 part 2).
+    // Partitioned table with global index -> blocked-by:D09.12 pre-open.
     let pt = tweak(|t| {
         t.partition = Some(Box::new(tidb_model::PartitionInfo {
             enable: true,
             ..Default::default()
         }))
     });
-    let err = build(&mut s, plan(&pt, &[1])).await.err().unwrap();
-    assert_eq!(blocked_by(&err), Some("D06.4"));
+    let mut gp = plan(&pt, &[1]);
+    let mut gidx = (*pt.indices.as_ref().unwrap()[0]).clone();
+    gidx.global = true;
+    gp.index_info = Some(Arc::new(gidx));
+    let err = build(&mut s, gp).await.err().unwrap();
+    assert_eq!(blocked_by(&err), Some("D09.12"));
 
     // Cached table: D06.4 part 2.
     let ct = tweak(|t| t.table_cache_status_type = tidb_model::TableCacheStatusEnable);

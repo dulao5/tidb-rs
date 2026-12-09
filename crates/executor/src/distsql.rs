@@ -3866,7 +3866,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
 
-        // 2. Dynamic partition pruning -> blocked-by:D09.12
+        // 2. Global index on partitioned table -> blocked-by:D09.12 (pre-mutation)
         {
             let (tbl_orig, mut plan) =
                 make_index_table_and_plan(vec![int_range(1, 10)], vec![], vec![], &[0]);
@@ -3881,6 +3881,9 @@ mod tests {
                 .downcast_ref::<PhysicalIndexScan>()
                 .unwrap()
                 .clone();
+            let mut idx = (*scan.index).clone();
+            idx.global = true;
+            scan.index = Arc::new(idx);
             scan.table = Arc::clone(&tbl);
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));
@@ -4827,7 +4830,7 @@ mod tests {
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
-        // 2. Dynamic partition pruning -> blocked-by:D09.12
+        // 2. Global index on partitioned table -> blocked-by:D09.12 (pre-mutation)
         {
             let (tbl_orig, mut plan) = make_lookup_table_and_plan(true, false, false);
             let mut tbl = (*tbl_orig).clone();
@@ -4841,6 +4844,9 @@ mod tests {
                 .downcast_ref::<PhysicalIndexScan>()
                 .unwrap()
                 .clone();
+            let mut idx = (*scan.index).clone();
+            idx.global = true;
+            scan.index = Arc::new(idx);
             scan.table = Arc::clone(&tbl);
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));

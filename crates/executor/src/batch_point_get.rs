@@ -31,7 +31,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
-use tidb_base::mysql::{self, SQLMode};
+use tidb_base::mysql;
 use tidb_chunk::chunk::Chunk;
 use tidb_infoschema::table::column::fill_virtual_column_value;
 use tidb_kv::error::ErrNotExist;
@@ -123,6 +123,12 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
+        if let Err(err) =
+            crate::builder::check_no_global_index(&plan.tbl_info, plan.index_info.as_deref())
+        {
+            self.err = Some(err);
+            return None;
+        }
 
         let mut b = InSelectLockStmtReset {
             builder: self,
@@ -132,13 +138,26 @@ impl ExecutorBuilder {
             b.in_select_lock_stmt = true;
             b.reset = true;
         }
+        let tbl_ref = if plan.tbl_info.get_partition_info().is_some() {
+            match &b.is {
+                Some(is) => {
+                    is.table_by_id(
+                        tidb_infoschema::infoschema_v2::Ctx::background(),
+                        plan.tbl_info.id,
+                    )
+                    .await
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let pt_override = tbl_ref.as_deref().and_then(|t| t.get_partitioned_table());
         let pruned = {
-            let vars = sctx.get_session_vars();
-            plan.prune_partitions_and_values(
-                vars.stmt_ctx(),
-                SQLMode(vars.sql_mode),
-                vars.connection_id,
-            )
+            let parts = sctx.get_plan_ctx();
+            let vars = sctx.get_session_vars_mut();
+            let plan_ctx = parts.plan_ctx(vars);
+            plan.prune_partitions_and_values(&plan_ctx, pt_override)
         };
         let (values, is_table_dual) = match pruned {
             Ok(r) => r,

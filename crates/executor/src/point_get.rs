@@ -89,6 +89,12 @@ impl ExecutorBuilder {
             self.err = Some(err);
             return None;
         }
+        if let Err(err) =
+            crate::builder::check_no_global_index(&p.tbl_info, p.index_info.as_deref())
+        {
+            self.err = Some(err);
+            return None;
+        }
 
         // Go prunes on the plan itself (`PrunePartitions` sets `PartitionIdx` on the cached
         // plan); the plan is shared here (N1 §3.4), so a partitioned table's plan is pruned on
@@ -98,12 +104,24 @@ impl ExecutorBuilder {
             p
         } else {
             let mut q = p.clone();
-            let use_cache = sctx
-                .get_session_vars()
-                .stmt_ctx()
-                .plan_cache_tracker
-                .use_cache();
-            match q.prune_partitions(use_cache) {
+            let tbl_ref = match &self.is {
+                Some(is) => {
+                    is.table_by_id(
+                        tidb_infoschema::infoschema_v2::Ctx::background(),
+                        p.tbl_info.id,
+                    )
+                    .await
+                }
+                None => None,
+            };
+            let pt_override = tbl_ref.as_deref().and_then(|t| t.get_partitioned_table());
+            let pruned_res = {
+                let parts = sctx.get_plan_ctx();
+                let vars = sctx.get_session_vars_mut();
+                let plan_ctx = parts.plan_ctx(vars);
+                q.prune_partitions(&plan_ctx, pt_override)
+            };
+            match pruned_res {
                 Ok(true) => {
                     // Every partition is pruned away: a table dual with no rows.
                     return Some(Box::new(TableDualExec {
