@@ -3536,7 +3536,7 @@ impl WeightStringFunctionClass {
                 ]));
             };
             length = c2.value.get_int64() as isize;
-            if length <= 0 {
+            if length == 0 {
                 return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
                     Arg::Str(Cow::Owned(
                         args[2].string_with_ctx(ctx, errors::RedactLogDisable),
@@ -3628,9 +3628,17 @@ pub fn weight_string(
     out: &mut Vec<u8>,
 ) -> Result<Option<()>, Error> {
     let (padding, length, max_allowed_packet) = weight_string_extra_of(f);
-    let len_u = length as usize;
     let (padded_buf, ctor): (Cow<'_, [u8]>, &'static dyn collate::Collator) = match padding {
         WeightStringPadding::AsChar => {
+            if length < 0 {
+                // R71 (#996): Go v8.5.8 panics with `slice bounds out of range` here when
+                // FieldLen wraps a u64 > i64::MAX (e.g. AS CHAR(18446744073709551615) -> -1).
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::from(length.to_string()),
+                    Arg::from(ast::WeightString),
+                ]));
+            }
+            let len_u = length as usize;
             let mut buf = Vec::new();
             let mut rune_count = 0usize;
             if let Ok(s) = std::str::from_utf8(str_val) {
@@ -3674,6 +3682,15 @@ pub fn weight_string(
             (Cow::Owned(buf), collate::get_collator(&cln))
         }
         WeightStringPadding::AsBinary => {
+            if length < 0 {
+                // R71 (#996): Go v8.5.8 panics with `slice bounds out of range` here when
+                // FieldLen wraps a u64 > i64::MAX (e.g. AS BINARY(18446744073709551615) -> -1).
+                return Err(ErrIncorrectType.gen_with_stack_by_args(vec![
+                    Arg::from(length.to_string()),
+                    Arg::from(ast::WeightString),
+                ]));
+            }
+            let len_u = length as usize;
             let len_str = str_val.len();
             let padded = if len_u < len_str {
                 let tp_info = format!("BINARY({length})");
