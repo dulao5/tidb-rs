@@ -385,7 +385,7 @@ pub struct TelemetryInfo {
     pub use_multi_schema_change: bool,
     pub use_exchange_partition: bool,
     pub use_flashback_to_cluster: bool,
-    pub use_index_merge: bool,
+    pub use_index_merge: std::sync::atomic::AtomicBool,
     pub use_table_look_up: std::sync::atomic::AtomicBool,
 }
 

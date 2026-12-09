@@ -54,6 +54,8 @@ pub mod glue;
 mod govec_aggexec_test;
 #[cfg(test)]
 mod govec_basicexec_test;
+pub mod index_merge;
+pub mod index_merge_core;
 pub mod internal;
 pub mod join;
 pub mod metrics;

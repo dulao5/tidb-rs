@@ -595,7 +595,11 @@ pub static LookupTableTaskChannelSize: AtomicI32 = AtomicI32::new(50);
 
 /// `go f()` on the statement's `ExecPool` when present, else on the current tokio runtime.
 // glue: go f() on the N3 ExecPool
-fn spawn_lookup_worker<F>(ctx: &ExecCtx, name: &'static str, fut: F) -> JoinHandle<F::Output>
+pub(crate) fn spawn_lookup_worker<F>(
+    ctx: &ExecCtx,
+    name: &'static str,
+    fut: F,
+) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -910,10 +914,10 @@ impl RuntimeStats for IndexLookUpRunTimeStats {
 /// `Send + Sync` snapshot of [`BaseExecutorV2`] fields needed by background workers to
 /// construct per-task `TableReaderExecutor` bases via `BaseExecutorV2::build_new_base_executor_v2`.
 #[derive(Clone)]
-struct IndexLookUpBaseSnapshot {
-    id: isize,
-    schema: Schema,
-    ret_field_types: Arc<[Arc<FieldType>]>,
+pub(crate) struct IndexLookUpBaseSnapshot {
+    pub(crate) id: isize,
+    pub(crate) schema: Schema,
+    pub(crate) ret_field_types: Arc<[Arc<FieldType>]>,
     killer: ExecutorKillerHandler,
     stats: ExecutorStats,
     alloc: ExecutorChunkAllocator,
@@ -921,7 +925,7 @@ struct IndexLookUpBaseSnapshot {
 
 impl IndexLookUpBaseSnapshot {
     // glue: Send + Sync snapshot of BaseExecutorV2 fields for Arc<IndexLookUpShared>
-    fn from_base(base: &BaseExecutorV2) -> Self {
+    pub(crate) fn from_base(base: &BaseExecutorV2) -> Self {
         Self {
             id: base.meta.id(),
             schema: base.meta.schema(),
@@ -933,7 +937,7 @@ impl IndexLookUpBaseSnapshot {
     }
 
     // glue: delegates to BaseExecutorV2::build_new_base_executor_v2 from Sync snapshot
-    fn build_new_base_executor_v2(
+    pub(crate) fn build_new_base_executor_v2(
         &self,
         stmt_runtime_stats_coll: Option<&Arc<RuntimeStatsColl>>,
         schema: Option<Schema>,
