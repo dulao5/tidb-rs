@@ -1487,6 +1487,29 @@ class SlowLogMatchTest(unittest.TestCase):
         )
         self.assertIn("_pairing: partial -> full", g_imp2["improved"][0])
 
+        # 6. Newly unlocked digest (`_pairing: missing -> full/partial`) emitting `# Blocked_fields:`
+        #    (e.g. `Request_unit_read`, `Time_queued_by_rc`) is IMPROVED (`missing -> blocked`), not
+        #    a `match -> blocked` regression; a value `mismatch` on a newly unlocked digest is still WORSE.
+        g_unlocked_clean = sm.gate_fields(
+            {"d_subq": {"text": "SELECT c FROM sbtest1 WHERE id = (SELECT 1);",
+                        "fields": {"Request_unit_read": "blocked", "Time_queued_by_rc": "blocked"}}},
+            {"d_subq": {"text": "SELECT c FROM sbtest1 WHERE id = (SELECT 1);",
+                        "fields": {"_pairing": "missing"}}},
+        )
+        self.assertEqual(g_unlocked_clean["worse"], [])
+        self.assertIn("_pairing: missing -> full", "\n".join(g_unlocked_clean["improved"]))
+        self.assertIn("Request_unit_read: missing -> blocked", "\n".join(g_unlocked_clean["improved"]))
+        self.assertIn("Time_queued_by_rc: missing -> blocked", "\n".join(g_unlocked_clean["improved"]))
+
+        g_unlocked_mismatch = sm.gate_fields(
+            {"d_subq": {"text": "SELECT c FROM sbtest1 WHERE id = (SELECT 1);",
+                        "fields": {"DB": "mismatch", "Request_unit_read": "blocked"}}},
+            {"d_subq": {"text": "SELECT c FROM sbtest1 WHERE id = (SELECT 1);",
+                        "fields": {"_pairing": "missing"}}},
+        )
+        self.assertEqual(len(g_unlocked_mismatch["worse"]), 1)
+        self.assertIn("DB: new mismatch", g_unlocked_mismatch["worse"][0])
+
     def test_report_slowlog_section_json_red_and_incomplete(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
