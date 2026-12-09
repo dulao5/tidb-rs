@@ -860,10 +860,11 @@ impl SessionVars {
 /// Whitelisted read-only global system variables synced into process-wide atomics during
 /// `SysVarSync::rebuild` and startup initialization without running write/DDL/PD hooks:
 /// the memory/OOM/log atomics, `tidb_generate_binary_plan`, whose hook only stores
-/// `GenerateBinaryPlan` (read by the statements summary's `BINARY_PLAN` and the slow log), and
+/// `GenerateBinaryPlan` (read by the statements summary's `BINARY_PLAN` and the slow log),
 /// the slow log rules and rate limit, whose hooks only store `GlobalSlowLogRules` and
-/// `GlobalSlowLogRateLimiter` (read by the slow log).
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 8] = [
+/// `GlobalSlowLogRateLimiter` (read by the slow log), and `max_prepared_stmt_count`, whose
+/// hook only stores `MaxPreparedStmtCountValue` (instance-wide prepared-statement cap, #964).
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 9] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -872,6 +873,7 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 8] = [
     "tidb_generate_binary_plan",
     "tidb_slow_log_rules",
     "tidb_slow_log_max_per_sec",
+    "max_prepared_stmt_count",
 ];
 
 struct DefaultOnlyGlobalAccessor;
