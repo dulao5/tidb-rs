@@ -1378,4 +1378,43 @@ fn concat_ws_max_allowed_packet_enforced_on_every_row_in_vec_mode() {
             );
         }
     }
+
+    // Direction 2 of #969 / R65: 4 identical rows of sep=300B, a=800B, b=NULL (800B <= 1024B).
+    // Go v8.5.8 vecEvalString over-counts sep on rows >= 2 for j == 1 (1100B > 1024B -> false NULL
+    // + 2 spurious warnings 1301). tidb-rs returns 800B on all 4 rows with 0 warnings in both modes.
+    let mut chk2 = new_chunk_with_capacity(&[ft.clone(), ft.clone(), ft.clone()], 4);
+    let sep2 = vec![b's'; 300];
+    let a2 = vec![b'a'; 800];
+    for _ in 0..4 {
+        chk2.append_bytes(0, &sep2);
+        chk2.append_bytes(1, &a2);
+        chk2.append_null(2);
+    }
+
+    for vec_mode in [false, true] {
+        wh.truncate_warnings(0);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &chk2, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.rows(), 4, "vec_mode={vec_mode}");
+        for row in 0..4 {
+            assert!(
+                !out.is_null(row),
+                "vec_mode={vec_mode}: row {row} must NOT falsely overflow (#969 / R65 direction 2)"
+            );
+            assert_eq!(
+                out.get_bytes(row),
+                a2.as_slice(),
+                "vec_mode={vec_mode} row {row}"
+            );
+        }
+        let warns = wh.truncate_warnings(0);
+        assert!(
+            warns.is_empty(),
+            "vec_mode={vec_mode}: expected 0 warnings for direction 2, got {warns:?}"
+        );
+    }
 }
