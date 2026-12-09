@@ -1418,3 +1418,249 @@ fn concat_ws_max_allowed_packet_enforced_on_every_row_in_vec_mode() {
         );
     }
 }
+
+#[test]
+fn charset_collation_coercibility_metadata_and_no_arg_eval() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{BinaryFlag, TypeLonglong, TypeNull, TypeUnspecified, TypeVarchar};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::BuildContext;
+    use tidb_expression::Column;
+    use tidb_expression::builtin_registry::get_builtin_list;
+    use tidb_expression::collation::{
+        CoercibilityIgnorable, CoercibilityImplicit, CoercibilityNumeric,
+    };
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::{new_function, new_function_base};
+    use tidb_parser::types::{ETInt, ETString};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::field_type_builder::new_field_type_builder;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    let builtins = get_builtin_list();
+    for name in ["charset", "collation", "coercibility"] {
+        assert!(builtins.contains(&name), "{name} missing from builtin list");
+    }
+
+    let utf8_ft = new_field_type_builder()
+        .set_type(TypeVarchar)
+        .set_flen(16)
+        .set_charset("utf8mb4")
+        .set_collate("utf8mb4_unicode_ci")
+        .build_p();
+    let gbk_ft = new_field_type_builder()
+        .set_type(TypeVarchar)
+        .set_flen(16)
+        .set_charset("gbk")
+        .set_collate("gbk_chinese_ci")
+        .build_p();
+    let bin_ft = new_field_type_builder()
+        .set_type(TypeVarchar)
+        .set_flen(16)
+        .set_flag(BinaryFlag)
+        .set_charset("binary")
+        .set_collate("binary")
+        .build_p();
+    let int_ft = new_field_type_builder()
+        .set_type(TypeLonglong)
+        .set_flen(20)
+        .set_charset("binary")
+        .set_collate("binary")
+        .build_p();
+    let null_ft = new_field_type_builder()
+        .set_type(TypeNull)
+        .set_charset("binary")
+        .set_collate("binary")
+        .build_p();
+
+    // 1. Metadata: flen=64, pbCode=0, vectorized=false, Clone.
+    let col_utf8 = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(utf8_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let col_gbk = Expr::Column(Column {
+        index: 1,
+        unique_id: 2,
+        ret_type: Arc::new(gbk_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+
+    let f_chs = new_function_base(
+        &*ctx,
+        "charset",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_utf8)],
+    )
+    .unwrap();
+    assert_eq!(f_chs.get_type(&*ev).get_flen(), 64);
+    assert_eq!(f_chs.as_scalar_function().unwrap().function.pb_code(), 0);
+    assert!(!f_chs.as_scalar_function().unwrap().function.vectorized());
+
+    let f_coll = new_function_base(
+        &*ctx,
+        "collation",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_gbk)],
+    )
+    .unwrap();
+    assert_eq!(f_coll.get_type(&*ev).get_flen(), 64);
+    assert_eq!(f_coll.as_scalar_function().unwrap().function.pb_code(), 0);
+    assert!(!f_coll.as_scalar_function().unwrap().function.vectorized());
+
+    let f_coer = new_function_base(
+        &*ctx,
+        "coercibility",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_utf8)],
+    )
+    .unwrap();
+    assert_eq!(f_coer.as_scalar_function().unwrap().function.pb_code(), 0);
+    assert!(!f_coer.as_scalar_function().unwrap().function.vectorized());
+
+    // 2. Chunk eval (both row & vec flags fall back cleanly because novec) + Clone parity.
+    let mut chk = new_chunk_with_capacity(&[utf8_ft.clone(), gbk_ft.clone()], 2);
+    chk.append_bytes(0, b"abc");
+    chk.append_bytes(1, b"xyz");
+    chk.append_null(0);
+    chk.append_null(1);
+
+    for (expr, want_str) in [
+        (&f_chs, b"utf8mb4".as_slice()),
+        (&Arc::new((*f_chs).clone()), b"utf8mb4".as_slice()),
+        (&f_coll, b"gbk_chinese_ci".as_slice()),
+        (&Arc::new((*f_coll).clone()), b"gbk_chinese_ci".as_slice()),
+    ] {
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, expr, ETString, &chk, &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.rows(), 2);
+            for i in 0..2 {
+                assert!(!out.is_null(i));
+                assert_eq!(out.get_bytes(i), want_str);
+            }
+        }
+    }
+    for expr in [&f_coer, &Arc::new((*f_coer).clone())] {
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_mode, expr, ETInt, &chk, &mut out).unwrap();
+            assert_eq!(out.rows(), 2);
+            for i in 0..2 {
+                assert!(!out.is_null(i));
+                assert_eq!(out.get_int64(i), i64::from(CoercibilityImplicit.0));
+            }
+        }
+    }
+
+    // 3. NULL, numeric, binary, explicit COLLATE, and non-evaluated arg (1/0).
+    let null_c = Expr::Constant(Constant::new(Datum::default(), null_ft)).into_ref();
+    let int_c = Expr::Constant(Constant::new(new_int_datum(1), int_ft.clone())).into_ref();
+    let bin_c = Expr::Constant(Constant::new(new_string_datum(b"x".to_vec()), bin_ft)).into_ref();
+
+    assert_eq!(
+        new_function(
+            &*ctx,
+            "charset",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&null_c)]
+        )
+        .unwrap()
+        .eval_string(&*ev, &st, tidb_chunk::Row::default())
+        .unwrap()
+        .as_deref(),
+        Some(b"binary".as_slice())
+    );
+    assert_eq!(
+        new_function(
+            &*ctx,
+            "collation",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&null_c)]
+        )
+        .unwrap()
+        .eval_string(&*ev, &st, tidb_chunk::Row::default())
+        .unwrap()
+        .as_deref(),
+        Some(b"binary".as_slice())
+    );
+    assert_eq!(
+        new_function(
+            &*ctx,
+            "coercibility",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&null_c)]
+        )
+        .unwrap()
+        .eval_int(&*ev, &st, tidb_chunk::Row::default())
+        .unwrap(),
+        Some(i64::from(CoercibilityIgnorable.0))
+    );
+    assert_eq!(
+        new_function(
+            &*ctx,
+            "charset",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&int_c)]
+        )
+        .unwrap()
+        .eval_string(&*ev, &st, tidb_chunk::Row::default())
+        .unwrap()
+        .as_deref(),
+        Some(b"binary".as_slice())
+    );
+    assert_eq!(
+        new_function(
+            &*ctx,
+            "coercibility",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&int_c)]
+        )
+        .unwrap()
+        .eval_int(&*ev, &st, tidb_chunk::Row::default())
+        .unwrap(),
+        Some(i64::from(CoercibilityNumeric.0))
+    );
+    assert_eq!(
+        new_function(
+            &*ctx,
+            "collation",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&bin_c)]
+        )
+        .unwrap()
+        .eval_string(&*ev, &st, tidb_chunk::Row::default())
+        .unwrap()
+        .as_deref(),
+        Some(b"binary".as_slice())
+    );
+
+    // Wrong arg counts (0 and 2) return error.
+    for name in ["charset", "collation", "coercibility"] {
+        assert!(new_function(&*ctx, name, new_field_type(TypeUnspecified), vec![]).is_err());
+        assert!(
+            new_function(
+                &*ctx,
+                name,
+                new_field_type(TypeUnspecified),
+                vec![Arc::clone(&int_c), Arc::clone(&bin_c)]
+            )
+            .is_err()
+        );
+    }
+}

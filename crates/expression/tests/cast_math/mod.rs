@@ -41,6 +41,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zconcat.go`: batch 1's "arbuild" under its own op name;
         // their clones are "mathclone" records.
         "concatbuild" => super::cast_arith::exec("arbuild", p),
+        // CHARSET / COLLATION / COERCIBILITY (the info functions, D08.9 MISC1a),
+        // `govec/domains/cast_zcharsetinfo.go`: batch 1's "arbuild" under its own op name;
+        // their clones are "mathclone" records.
+        "charsetinfobuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
