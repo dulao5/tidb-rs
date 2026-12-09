@@ -88,3 +88,4 @@ R60	-	none	EXPLAIN ANALYZE point-get rows without the snapshot statistics (clien
 R61	-	none	EXPLAIN ANALYZE loops of a parallel HashAgg (N6 seeded partition decides how many final workers hand a chunk); executor runtime statistic only, no expression evaluation or TiKV pushdown
 R62	-	none	TiFlash / MPP boundary re-planned with TiKV-only access paths (#861); planning only, the same expressions are pushed to TiKV as for a table without TiFlash replicas, no expression evaluation changes
 R63	-	none	ParallelNestedLoopApplyExec / NestedLoopApplyExec chunk-full OnMissMatch early return (#930); TiDB-side Apply executor chunk boundary only, no expression evaluation or TiKV pushdown
+R64	-	none	CTE storage over the memory quota without spill returns 8175 (#950, extends R51 / R55); executor memory behaviour only, no expression evaluation or TiKV pushdown

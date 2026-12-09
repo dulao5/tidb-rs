@@ -625,6 +625,14 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM t JOIN (SELECT c FROM t UNION ALL SELECT c FROM u) x ON t.c = x.c",
         "SELECT c FROM t WHERE id IN (SELECT id FROM u UNION SELECT id FROM v)",
         "EXPLAIN SELECT 1 UNION ALL SELECT 2",
+        // D09.5 CTEs (non-recursive & recursive, top-level / set-op / derived / subquery).
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "WITH x AS (SELECT 1) SELECT DISTINCT * FROM x",
+        "WITH c AS (SELECT 1 AS a) SELECT a FROM c UNION SELECT 2",
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t",
+        "SELECT c FROM (WITH w AS (SELECT c FROM t) SELECT c FROM w) x",
+        "SELECT c FROM t WHERE id IN (WITH w AS (SELECT id FROM u) SELECT id FROM w)",
+        "SELECT c FROM t WHERE EXISTS (WITH w AS (SELECT 1) SELECT * FROM w)",
         // `@@tidb_current_ts` without a subquery stays on the new stack.
         "SELECT @@tidb_current_ts",
         "USE test",
@@ -634,8 +642,8 @@ fn kind_and_ast_precheck() {
     for (sql, want) in [
         ("SET NAMES utf8mb4", Reason::Kind),
         (
-            "WITH c AS (SELECT 1 AS a) SELECT a FROM c UNION SELECT 2",
-            Reason::Ast("CTE"),
+            "WITH c AS (SELECT no_such_function(c) FROM t) SELECT * FROM c",
+            Reason::Ast("function not ported"),
         ),
         (
             "SELECT c FROM t UNION SELECT no_such_function(c) FROM u",
@@ -666,10 +674,6 @@ fn kind_and_ast_precheck() {
         // A derived table's SELECT goes through the same checks as the statement (VSJ-12): what
         // the new stack cannot run inside it stays with the PoC, at any depth.
         (
-            "SELECT c FROM (WITH w AS (SELECT c FROM t) SELECT c FROM w) x",
-            Reason::Ast("CTE"),
-        ),
-        (
             "SELECT c FROM (SELECT c FROM t FOR UPDATE) x",
             Reason::Ast("locking clause"),
         ),
@@ -692,11 +696,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
             Reason::Ast("parameter marker"),
-        ),
-        // A subquery's inner SELECT goes through the same checks as the statement (D09.6).
-        (
-            "SELECT c FROM t WHERE id IN (WITH w AS (SELECT id FROM u) SELECT id FROM w)",
-            Reason::Ast("CTE"),
         ),
         // `@@tidb_current_ts` combined with any subquery stays on the PoC so lazy read-TS
         // retry cannot expose an activated transaction TS to expressions planned before the
@@ -726,10 +725,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT EXISTS (SELECT nextval(seq)), EXISTS (SELECT 1 FROM t)",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t WHERE EXISTS (WITH w AS (SELECT 1) SELECT * FROM w)",
-            Reason::Ast("CTE"),
         ),
         (
             "SELECT c FROM t WHERE id = (SELECT no_such_function(id) FROM u)",
@@ -767,11 +762,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
             Reason::Ast("AS OF"),
-        ),
-        ("WITH x AS (SELECT 1) SELECT * FROM x", Reason::Ast("CTE")),
-        (
-            "WITH x AS (SELECT 1) SELECT DISTINCT * FROM x",
-            Reason::Ast("CTE"),
         ),
         ("SELECT row_number() OVER () FROM t", Reason::Ast("window")),
         (
@@ -1769,8 +1759,8 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
     // never starts the statement.
     for sql in [
-        "SELECT x.c FROM (WITH w AS (SELECT c FROM sbtest1) SELECT c FROM w) x",
-        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (WITH w AS (SELECT MAX(id) AS id FROM sbtest1) SELECT id FROM w)",
+        "SELECT x.c FROM (SELECT c, ROW_NUMBER() OVER () AS rn FROM sbtest1) x",
+        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT id FROM sbtest1 FOR UPDATE)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let mut p = poc();
@@ -4925,14 +4915,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (derived CTE) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (derived CTE) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived window) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived window) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
             .block_on(r.query(
                 &mut p,
-                "SELECT a.id FROM (WITH w AS (SELECT id FROM sbtest1) SELECT id FROM w) a",
+                "SELECT a.id FROM (SELECT id, ROW_NUMBER() OVER () AS rn FROM sbtest1) a",
             ))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
@@ -4949,7 +4939,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(
                 &mut p,
                 16,
-                "SELECT a.id FROM (WITH w AS (SELECT id FROM sbtest1) SELECT id FROM w) a",
+                "SELECT a.id FROM (SELECT id, ROW_NUMBER() OVER () AS rn FROM sbtest1) a",
             ))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
@@ -6080,4 +6070,364 @@ fn set_operations_route_and_execute_end_to_end_on_new_stack() {
         vec![vec![Some("10".to_owned())], vec![Some("20".to_owned())]]
     );
     assert_eq!(r.last_stmt().engine, Engine::New);
+}
+
+#[test]
+fn cte_end_to_end_execution_recursion_limit_no_fallback_and_sysvars() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(sbtest_info_schema());
+        new.session_mut().vars_mut().current_db = "test".to_owned();
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+        r.use_db(&p);
+
+        // 1. Non-recursive single-ref (inlined) & multi-ref (materialized CTEExec) CTEs.
+        let (_, rows) = decode_encoded_rows(
+            rt.block_on(r.query(
+                &mut p,
+                "WITH c(a) AS (SELECT 1 UNION ALL SELECT 2) \
+                 SELECT c1.a, c2.a FROM c c1 JOIN c c2 ON c1.a = c2.a ORDER BY c1.a",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("1".to_owned()), Some("1".to_owned())],
+                vec![Some("2".to_owned()), Some("2".to_owned())],
+            ],
+            "mode={mode:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .take_cte_storage_map()
+                .is_none(),
+            "CTEStorageMap must be cleared after statement finish (mode={mode:?})"
+        );
+
+        // 2. Recursive CTE: UNION ALL, UNION DISTINCT, and LIMIT.
+        let (_, rec_rows) = decode_encoded_rows(
+            rt.block_on(r.query(
+                &mut p,
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) \
+                 SELECT n FROM t",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            rec_rows,
+            vec![
+                vec![Some("1".to_owned())],
+                vec![Some("2".to_owned())],
+                vec![Some("3".to_owned())],
+                vec![Some("4".to_owned())],
+                vec![Some("5".to_owned())],
+            ],
+            "mode={mode:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+
+        let (_, dist_rows) = decode_encoded_rows(
+            rt.block_on(r.query(
+                &mut p,
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT (n % 3) + 1 FROM t) \
+                 SELECT n FROM t ORDER BY n",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            dist_rows,
+            vec![
+                vec![Some("1".to_owned())],
+                vec![Some("2".to_owned())],
+                vec![Some("3".to_owned())],
+            ],
+            "mode={mode:?}"
+        );
+
+        // Inner CTE LIMIT terminates an otherwise infinite recursive CTE at 4 rows.
+        let (_, lim_rows) = decode_encoded_rows(
+            rt.block_on(r.query(
+                &mut p,
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t LIMIT 4) \
+                 SELECT n FROM t",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            lim_rows,
+            vec![
+                vec![Some("1".to_owned())],
+                vec![Some("2".to_owned())],
+                vec![Some("3".to_owned())],
+                vec![Some("4".to_owned())],
+            ],
+            "mode={mode:?}"
+        );
+
+        // Outer LIMIT on a CTE exercises `LogicalCTE::push_down_top_n`.
+        let (_, outer_lim_rows) = decode_encoded_rows(
+            rt.block_on(r.query(
+                &mut p,
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) \
+                 SELECT n FROM t LIMIT 3",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            outer_lim_rows,
+            vec![
+                vec![Some("1".to_owned())],
+                vec![Some("2".to_owned())],
+                vec![Some("3".to_owned())],
+            ],
+            "mode={mode:?}"
+        );
+
+        // 3. NO FALLBACK AFTER `open()` on recursion-depth error (3636) in BOTH Fallback & Strict!
+        //    First set `cte_max_recursion_depth = 3` via synced session var.
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("cte_max_recursion_depth", "3")
+            .unwrap();
+        p.log.clear();
+        let err_3636 = rt
+            .block_on(r.query(
+                &mut p,
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t",
+            ))
+            .unwrap_err();
+        assert_eq!(err_3636.code, 3636, "mode={mode:?}: {err_3636:?}");
+        assert!(
+            err_3636.message.contains("after 4 iterations"),
+            "mode={mode:?}: {err_3636:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: 3636 after open() must NEVER fall back to PoC: {:?}",
+            p.log
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .take_cte_storage_map()
+                .is_none(),
+            "CTEStorageMap must be cleared after 3636 error (mode={mode:?})"
+        );
+
+        // 4. Exact Go v8.5.8 error order: depth=0 with inner LIMIT 1 still errors 3636 (after 1 iterations), no fallback.
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("cte_max_recursion_depth", "0")
+            .unwrap();
+        p.log.clear();
+        let err_depth0 = rt
+            .block_on(r.query(
+                &mut p,
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t LIMIT 1) SELECT n FROM t",
+            ))
+            .unwrap_err();
+        assert_eq!(err_depth0.code, 3636, "mode={mode:?}: {err_depth0:?}");
+        assert!(
+            err_depth0.message.contains("after 1 iterations"),
+            "mode={mode:?}: {err_depth0:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: depth=0 3636 must NEVER fall back to PoC"
+        );
+
+        // Restore default depth and verify memory-quota error (8175) after open() does NOT fall back.
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("cte_max_recursion_depth", "1000")
+            .unwrap();
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("tidb_mem_quota_query", "1024")
+            .unwrap();
+        p.log.clear();
+        let pad = "a".repeat(256);
+        let oom_sql = format!(
+            "WITH RECURSIVE t(n, s) AS (SELECT 1, '{pad}' UNION ALL SELECT n + 1, s FROM t WHERE n < 200) SELECT COUNT(*) FROM t"
+        );
+        let err_oom = rt.block_on(r.query(&mut p, &oom_sql)).unwrap_err();
+        assert_eq!(err_oom.code, 8175, "mode={mode:?}: {err_oom:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: OOM 8175 after open() must NEVER fall back to PoC: {:?}",
+            p.log
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .take_cte_storage_map()
+                .is_none(),
+            "CTEStorageMap must be cleared after 8175 OOM error (mode={mode:?})"
+        );
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("tidb_mem_quota_query", "1073741824")
+            .unwrap();
+
+        let (_, exp_rows) = decode_encoded_rows(
+            rt.block_on(r.query(
+                &mut p,
+                "EXPLAIN WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t",
+            ))
+            .unwrap(),
+        );
+        assert!(
+            exp_rows
+                .iter()
+                .any(|row| row[0].as_deref().is_some_and(|s| s.contains("CTEFullScan"))),
+            "expected CTEFullScan in EXPLAIN (mode={mode:?}): {exp_rows:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+
+        let prep = rt
+            .block_on(r.prepare(
+                &mut p,
+                88,
+                "WITH c(a) AS (SELECT ? UNION ALL SELECT ?) SELECT a FROM c ORDER BY a",
+            ))
+            .unwrap();
+        assert_eq!(prep.columns.len(), 1);
+        let raw = {
+            let mut param_types = Vec::new();
+            let mut param_values = Vec::new();
+            for v in [30i64, 10i64] {
+                param_types.push(ColumnType::LongLong as u8);
+                param_types.push(0);
+                param_values.extend_from_slice(&v.to_le_bytes());
+            }
+            RawParams {
+                null_bitmap: vec![0],
+                param_types,
+                param_values,
+                bound: vec![None, None],
+            }
+        };
+        r.set_execute_raw_params(raw);
+        let exec_resp = rt
+            .block_on(r.execute(
+                &mut p,
+                88,
+                vec![
+                    Param {
+                        ty: ColumnType::LongLong,
+                        unsigned: false,
+                        value: Value::Int(30),
+                    },
+                    Param {
+                        ty: ColumnType::LongLong,
+                        unsigned: false,
+                        value: Value::Int(10),
+                    },
+                ],
+            ))
+            .unwrap();
+        let (_, exec_rows) = decode_binary_rows(exec_resp);
+        assert_eq!(
+            exec_rows,
+            vec![vec![Some("10".to_owned())], vec![Some("30".to_owned())]],
+            "mode={mode:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+    }
+}
+
+/// Ruling R64: CTE storage over `tidb_mem_quota_query` without spill returns 8175 directly
+/// after `open()`, with no PoC fallback in either `Fallback` or `Strict` mode, and clears
+/// `StmtCtx.cte_storage_map`.
+#[test]
+fn cte_storage_over_quota_without_spill_returns_8175() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pad = "a".repeat(1024);
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(sbtest_info_schema());
+        new.session_mut().vars_mut().current_db = "test".to_owned();
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+        r.use_db(&p);
+
+        // 1 MiB quota: plenty for open() and small CTEs, exceeded by CTE StorageRC mid-recursion.
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("tidb_mem_quota_query", "1048576")
+            .unwrap();
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_system_var("cte_max_recursion_depth", "10000")
+            .unwrap();
+
+        // 1. Small recursive CTE succeeds under the same 1 MiB quota (proving open() does not OOM).
+        let small_sql = format!(
+            "WITH RECURSIVE r(n, s) AS (SELECT 1, '{pad}' UNION ALL SELECT n + 1, s FROM r WHERE n < 5) SELECT COUNT(*) FROM r"
+        );
+        let (_, small_rows) =
+            decode_encoded_rows(rt.block_on(r.query(&mut p, &small_sql)).unwrap());
+        assert_eq!(
+            small_rows,
+            vec![vec![Some("5".to_owned())]],
+            "mode={mode:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+
+        // 2. Large recursive CTE exceeds 1 MiB in CTE StorageRC -> 8175, no fallback, clean map.
+        p.log.clear();
+        let large_sql = format!(
+            "WITH RECURSIVE r(n, s) AS (SELECT 1, '{pad}' UNION ALL SELECT n + 1, s FROM r WHERE n < 4000) SELECT COUNT(*) FROM r"
+        );
+        let err = rt.block_on(r.query(&mut p, &large_sql)).unwrap_err();
+        assert_eq!(err.code, 8175, "mode={mode:?}: {err:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: 8175 after open() must NEVER fall back to PoC: {:?}",
+            p.log
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .take_cte_storage_map()
+                .is_none(),
+            "CTEStorageMap must be cleared after 8175 OOM error (mode={mode:?})"
+        );
+    }
 }

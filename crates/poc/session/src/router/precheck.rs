@@ -5,7 +5,7 @@
 
 use tidb_parser::ast::{
     Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, SetOprNode, SetOprSelectList,
-    SetOprStmt, Stmt, TableName,
+    SetOprStmt, Stmt, TableName, WithClause,
 };
 
 /// A query statement candidate for the new stack: `SELECT` or a set operation (`UNION` /
@@ -54,9 +54,19 @@ pub(super) fn ast_precheck(q: QueryStmt<'_>, allow_params: bool) -> Result<(), &
     Ok(())
 }
 
+fn with_precheck(w: &WithClause, v: &mut Walker) -> Result<(), &'static str> {
+    if w.unported.is_some() {
+        return Err("unported syntax");
+    }
+    for cte in &w.ctes {
+        v.expr(&cte.query)?;
+    }
+    Ok(())
+}
+
 fn set_opr_precheck_stmt(set: &SetOprStmt, v: &mut Walker) -> Result<(), &'static str> {
-    if set.with.is_some() {
-        return Err("CTE");
+    if let Some(w) = &set.with {
+        with_precheck(w, v)?;
     }
     set_opr_precheck_list(&set.select_list, v)?;
     if let Some(o) = &set.order_by {
@@ -74,8 +84,8 @@ fn set_opr_precheck_stmt(set: &SetOprStmt, v: &mut Walker) -> Result<(), &'stati
 }
 
 fn set_opr_precheck_list(list: &SetOprSelectList, v: &mut Walker) -> Result<(), &'static str> {
-    if list.with.is_some() {
-        return Err("CTE");
+    if let Some(w) = &list.with {
+        with_precheck(w, v)?;
     }
     for node in &list.selects {
         match node {
@@ -106,8 +116,8 @@ fn ast_precheck_inner(
     if sel.kind != SelectStmtKind::Select {
         return Err("TABLE / VALUES statement");
     }
-    if sel.with.is_some() {
-        return Err("CTE");
+    if let Some(w) = &sel.with {
+        with_precheck(w, v)?;
     }
     if !in_set_opr && sel.after_set_operator.is_some() {
         return Err("set operation");
