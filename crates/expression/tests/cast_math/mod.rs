@@ -64,6 +64,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // (the string functions, D08.6 STR4a), `govec/domains/cast_zstr4a.go`: batch 1's
         // "arbuild" under its own op name; their clones are "mathclone" records.
         "strutilbuild" => super::cast_arith::exec("arbuild", p),
+        // WEIGHT_STRING / ELT / FIELD / FIND_IN_SET / FORMAT (the string functions, D08.6 STR4b),
+        // `govec/domains/cast_zstr4b.go`: batch 1's "arbuild" under its own op name;
+        // their clones are "mathclone" records.
+        "strlookupbuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),

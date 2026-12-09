@@ -2864,3 +2864,264 @@ fn reverse_utf8_does_not_truncate_invalid_utf8_in_vec_mode() {
         );
     }
 }
+
+/// Pins ruling R70 (#971, Constitution Art. 9.3): Go TiDB v8.5.8 `builtinFindInSetSig.vecEvalInt`
+/// is missing `break` on match and returns the last matching index instead of the first.
+/// tidb-rs returns the first match in both row and vector modes.
+#[test]
+fn find_in_set_returns_first_match_in_both_row_and_vec_modes() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_expression::{BuildContext, Column};
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    let bctx = es::new_expr_context(vec![]);
+    let ev = BuildContext::get_eval_ctx(&*bctx);
+    let st = EvalState::new();
+
+    let mut ft = new_field_type(TypeVarString);
+    ft.set_flen(64);
+    ft.set_charset("utf8mb4");
+    ft.set_collate("utf8mb4_general_ci");
+
+    let c0 = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let c1 = Expr::Column(Column {
+        index: 1,
+        unique_id: 2,
+        ret_type: Arc::new(ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let fis = new_function(
+        &*bctx,
+        ast::FindInSet,
+        new_field_type(TypeUnspecified),
+        vec![c0, c1],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[ft.clone(), ft], 4);
+    chk.append_string(0, b"a");
+    chk.append_string(1, b"a,b,a");
+    chk.append_string(0, b"B");
+    chk.append_string(1, b"b,a,b");
+    chk.append_string(0, b"x");
+    chk.append_string(1, b"");
+    chk.append_string(0, b"a");
+    chk.append_null(1);
+
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, vec_mode, &fis, ETInt, &chk, &mut out).unwrap();
+        assert_eq!(out.get_int64(0), 1, "vec_mode={vec_mode}");
+        assert_eq!(out.get_int64(1), 1, "vec_mode={vec_mode}");
+        assert_eq!(out.get_int64(2), 0, "vec_mode={vec_mode}");
+        assert!(out.is_null(3), "vec_mode={vec_mode}");
+    }
+}
+
+#[test]
+fn str4b_field_elt_format_weight_string_edge_cases() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
+    use tidb_base::mysql::{self, TypeEnum, TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::Row;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::builtin_cast::build_cast_function;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::{new_function, new_function_base};
+    use tidb_expression::{BuildContext, Column, Constant};
+    use tidb_parser::types::{ETInt, ETString};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::context::FlagTruncateAsWarning;
+    use tidb_types::datum as dm;
+    use tidb_types::field_type::new_field_type;
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let ev = es::new_eval_context(vec![
+        es::with_type_flags(FlagTruncateAsWarning),
+        es::with_warn_handler(Some(Arc::clone(&wh) as Arc<dyn WarnHandler + Send + Sync>)),
+        es::with_max_allowed_packet(64),
+    ]);
+    let bctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+    let ev = BuildContext::get_eval_ctx(&*bctx);
+    let st = EvalState::new();
+
+    let mut ft_str = new_field_type(TypeVarString);
+    ft_str.set_flen(32);
+    ft_str.set_charset("utf8mb4");
+    ft_str.set_collate("utf8mb4_general_ci");
+    let ft_int = new_field_type(TypeLonglong);
+
+    // 1. FIELD(NULL, ...) returns 0 (non-NULL) in both row and vector modes.
+    let col_int = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(ft_int.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let field_int = new_function(
+        &*bctx,
+        ast::Field,
+        new_field_type(TypeUnspecified),
+        vec![
+            Arc::clone(&col_int),
+            Expr::Constant(Constant::new(dm::new_int_datum(10), ft_int.clone())).into_ref(),
+            Expr::Constant(Constant::new(dm::new_int_datum(20), ft_int.clone())).into_ref(),
+        ],
+    )
+    .unwrap();
+    let mut ichk = new_chunk_with_capacity(std::slice::from_ref(&ft_int), 3);
+    ichk.append_null(0);
+    ichk.append_int64(0, 20);
+    ichk.append_int64(0, 99);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &field_int, ETInt, &ichk, &mut out,
+        )
+        .unwrap();
+        assert!(!out.is_null(0));
+        assert_eq!(out.get_int64(0), 0);
+        assert_eq!(out.get_int64(1), 2);
+        assert_eq!(out.get_int64(2), 0);
+    }
+
+    // 2. ELT hybrid cast pushdown (ENUM branch receives EnumSetAsIntFlag when cast to INT).
+    let mut ft_enum = new_field_type(TypeEnum);
+    ft_enum.set_charset("utf8mb4");
+    ft_enum.set_collate("utf8mb4_bin");
+    ft_enum.set_elems(Some(vec!["one".into(), "two".into()]));
+    let col_enum = Expr::Column(Column {
+        index: 1,
+        unique_id: 2,
+        ret_type: Arc::new(ft_enum),
+        ..Default::default()
+    })
+    .into_ref();
+    let elt = new_function_base(
+        &*bctx,
+        ast::Elt,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col_int), Arc::clone(&col_enum)],
+    )
+    .unwrap();
+    let cast_elt = build_cast_function(&*bctx, elt, ft_int.clone()).unwrap();
+    let Expr::ScalarFunction(outer_cast) = cast_elt.as_ref() else {
+        panic!("expected outer cast");
+    };
+    let Expr::ScalarFunction(pushed_elt) = outer_cast.get_args()[0].as_ref() else {
+        panic!("expected inner elt");
+    };
+    let branch_cast = pushed_elt.get_args()[1].as_ref();
+    // WrapWithCastAsString(WrapWithCastAsInt(col_enum)): find the inner Column and check EnumSetAsIntFlag.
+    fn has_enum_as_int(e: &Expr) -> bool {
+        match e {
+            Expr::Column(c) => mysql::has_enum_set_as_int_flag(c.ret_type.get_flag()),
+            Expr::ScalarFunction(sf) => sf.get_args().iter().any(|a| has_enum_as_int(a)),
+            _ => false,
+        }
+    }
+    assert!(
+        has_enum_as_int(branch_cast),
+        "CAST(ELT(idx, enum_col) AS SIGNED) must push EnumSetAsIntFlag into ENUM branch"
+    );
+
+    // 3. FORMAT with case-insensitive en_US (no warning) vs unknown / NULL locale (warning 1649).
+    let col_loc = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(ft_str.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let fmt_loc = new_function_base(
+        &*bctx,
+        ast::Format,
+        new_field_type(TypeUnspecified),
+        vec![
+            Expr::Constant(Constant::new(dm::new_int_datum(12345), ft_int.clone())).into_ref(),
+            Expr::Constant(Constant::new(dm::new_int_datum(2), ft_int.clone())).into_ref(),
+            Arc::clone(&col_loc),
+        ],
+    )
+    .unwrap();
+    let mut lchk = new_chunk_with_capacity(&[ft_str.clone()], 3);
+    lchk.append_string(0, b"EN_US");
+    lchk.append_string(0, b"zh_CN");
+    lchk.append_null(0);
+    for vec_mode in [false, true] {
+        wh.truncate_warnings(0);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &fmt_loc, ETString, &lchk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"12,345.00");
+        assert_eq!(out.get_bytes(1), b"12,345.00");
+        assert_eq!(out.get_bytes(2), b"12,345.00");
+        let warns = wh.truncate_warnings(0);
+        assert_eq!(
+            warns.len(),
+            2,
+            "vec_mode={vec_mode}: expected 2 warnings (zh_CN + NULL)"
+        );
+        assert!(warns[0].err.to_string().contains("1649"));
+        assert!(warns[1].err.to_string().contains("1649"));
+    }
+
+    // 4. WEIGHT_STRING: numeric -> NULL, numeric AS BINARY(4) -> "123\0", string AS CHAR(4) / BINARY(2).
+    let c_num = Expr::Constant(Constant::new(dm::new_int_datum(123), ft_int.clone())).into_ref();
+    let ws_null = new_function_base(
+        &*bctx,
+        ast::WeightString,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&c_num)],
+    )
+    .unwrap();
+    assert!(
+        ws_null
+            .eval_string(&*ev, &st, Row::default())
+            .unwrap()
+            .is_none()
+    );
+    let c_bin_kw = Expr::Constant(Constant::new(
+        dm::new_string_datum("BINARY".to_owned()),
+        ft_str.clone(),
+    ))
+    .into_ref();
+    let c_4 = Expr::Constant(Constant::new(dm::new_int_datum(4), ft_int.clone())).into_ref();
+    let ws_num_bin = new_function_base(
+        &*bctx,
+        ast::WeightString,
+        new_field_type(TypeUnspecified),
+        vec![c_num, c_bin_kw, c_4],
+    )
+    .unwrap();
+    assert_eq!(
+        ws_num_bin
+            .eval_string(&*ev, &st, Row::default())
+            .unwrap()
+            .as_deref(),
+        Some(b"123\x00".as_slice())
+    );
+}
