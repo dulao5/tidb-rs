@@ -9,6 +9,7 @@ COM_CHANGE_USER
 COM_FIELD_LIST
 COM_STMT_FETCH
 COUNT\(\*\) on a table without a NOT NULL column
+DEALLOCATE statements \(read\-only prototype\)
 DISTINCT in aggregate functions
 DISTINCT together with GROUP BY
 EXECUTE statements \(read\-only prototype\)
@@ -28,6 +29,7 @@ OR
 ORDER BY a column that is neither selected nor grouped by
 ORDER BY items other than columns or positions
 PARTITION selection
+PREPARE statements \(read\-only prototype\)
 ROLLBACK TO SAVEPOINT
 SELECT \.\.\. INTO
 SELECT without FROM in the planner
