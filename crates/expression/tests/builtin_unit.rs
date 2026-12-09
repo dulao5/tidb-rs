@@ -2792,3 +2792,75 @@ fn cast_of_if_with_enum_branch_is_pushed_into_the_branches() {
     let inner = pushed(&str_if);
     assert!(Arc::ptr_eq(&inner, &str_if));
 }
+
+/// Pins ruling R69 (#985, Constitution Art. 9.3): Go TiDB v8.5.8 `builtinReverseUTF8Sig.vecEvalString`
+/// overwrites `result` in place with `SetRaw`, truncating invalid UTF-8 strings expanded to `U+FFFD`
+/// back to their original byte length (dropping trailing characters or slicing `U+FFFD` mid-rune).
+/// tidb-rs returns the full row-consistent reversed string in both row and vector modes.
+#[test]
+fn reverse_utf8_does_not_truncate_invalid_utf8_in_vec_mode() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_expression::{BuildContext, Column};
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    let bctx = es::new_expr_context(vec![]);
+    let ev = BuildContext::get_eval_ctx(&*bctx);
+    let st = EvalState::new();
+
+    let mut ft = new_field_type(TypeVarString);
+    ft.set_flen(64);
+    ft.set_charset("utf8mb4");
+    ft.set_collate("utf8mb4_bin");
+
+    let col = Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let rev = new_function(
+        &*bctx,
+        ast::Reverse,
+        new_field_type(TypeUnspecified),
+        vec![col],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[ft], 3);
+    chk.append_bytes(0, b"abc\xc3(xyz");
+    chk.append_bytes(0, b"a\xffb");
+    chk.append_bytes(0, b"\xff\xfe\x80abc");
+
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &rev, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out.get_bytes(0),
+            "zyx(\u{FFFD}cba".as_bytes(),
+            "vec_mode={vec_mode}: must not drop 'ba' (#985)"
+        );
+        assert_eq!(
+            out.get_bytes(1),
+            "b\u{FFFD}a".as_bytes(),
+            "vec_mode={vec_mode}: must not slice U+FFFD mid-rune or drop 'a' (#985)"
+        );
+        assert_eq!(
+            out.get_bytes(2),
+            "cba\u{FFFD}\u{FFFD}\u{FFFD}".as_bytes(),
+            "vec_mode={vec_mode}: must keep all three U+FFFD runes (#985)"
+        );
+    }
+}
