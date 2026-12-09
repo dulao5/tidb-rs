@@ -973,3 +973,19 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinConcatWSSig.vecEvalString (pkg
 rationale = "Reproducible silent wrong-result bug in Go v8.5.8 vectorized evaluation where Go's own row-eval path and MySQL return the right answer (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream fixes builtin_string_vec.go:670 (`if j > 1`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- Read-only DML PREPARE defers table/column/privilege checks to EXECUTE (D12.12, #978 / #979) ----
+
+[[ruling]]
+id = "R66"
+name = "dml-prepare-defers-table-column-privilege-checks-to-execute"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/poc/session/src/router/tests.rs::prepare_locking_reads_and_dml_succeed_with_metadata_and_reject_at_execute"
+source = "#978; #979; specs/D12.12-prepare/spec.md §5 items 4-5; owner decision 2026-12-09 (Raft card 29d9f2f6, \"Yes, record as a ruling\")"
+evidence = "In Go TiDB v8.5.8, COM_STMT_PREPARE, SQL-text PREPARE, and SET SESSION_STATES restoring a prepared INSERT/REPLACE/UPDATE/DELETE run Preprocess and buildInsert/buildUpdate/buildDelete at prepare/restore time and return 1146 (unknown table), 1054 (unknown column), or 1142 (privilege denied) immediately when validation fails. On tidb-rs (a read-only node where DML AST / Preprocess / buildInsert / buildUpdate / buildDelete are out of scope as X), COM_STMT_PREPARE, SQL-text PREPARE, and SET SESSION_STATES accept syntactically valid DML statements as live prepared statements (0 columns, parser param_count, 1064 on syntax error, 1390 on >65535 params) without table/column/privilege checks, and reject at EXECUTE (1235 outside a transaction, 1792 inside a read-only transaction). Thus 1146/1054/1142 errors that Go reports at PREPARE/restore become 1235/1792 at EXECUTE."
+rationale = "Unblocks benchmarks and client drivers (such as tiup bench tpcc --weight 0,0,50,0,50) that pre-prepare all OLTP statements including DML on connection startup before running read-only transactions, without porting out-of-scope DML write planning into the read-only node."
+approver = "zhigang-du"
+approved = "2026-12-09"
+reopen = "DML execution and its PREPARE-time table/column/privilege checks are ported to tidb-rs."

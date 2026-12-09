@@ -7656,6 +7656,24 @@ fn prepare_locking_reads_and_dml_succeed_with_metadata_and_reject_at_execute() {
             .unwrap_err();
         assert_eq!(e_syn.code, 1064, "{mode:?}: {e_syn:?}");
 
+        // R66 (#979): syntactically valid DML referencing a nonexistent table/column defers
+        // table/column/privilege checks from PREPARE (Go 1146/1054/1142) to EXECUTE (1235).
+        let deferred = rt
+            .block_on(r.prepare(
+                &mut p,
+                125,
+                "UPDATE no_such_tbl SET no_such_col = ? WHERE id = ?",
+            ))
+            .unwrap();
+        assert_eq!(deferred.param_count, 2, "{mode:?}");
+        assert!(deferred.columns.is_empty(), "{mode:?}");
+        r.set_execute_raw_params(raw_i64s(&[1, 2]));
+        let deferred_err = rt
+            .block_on(r.execute(&mut p, 125, vec![int_param(1), int_param(2)]))
+            .unwrap_err();
+        assert_eq!(deferred_err.code, 1235, "{mode:?}: {deferred_err:?}");
+        r.close(&mut p, 125);
+
         // 3. Connection stays completely usable after rejected executes (plain SELECT + prepared).
         r.set_execute_raw_params(raw_i64s(&[1]));
         let ok_exec = rt

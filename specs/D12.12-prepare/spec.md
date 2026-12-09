@@ -279,11 +279,12 @@ Go 中 `expropt.SessionVarsPropReader.GetSessionVars(ctx)` 返回 `*variable.Ses
    - 因系统变量 `SET` 仍由路由器送往原型并同步，而原型不支持读取新栈用户变量，这 10 处语句在 `B2` 阶段继续由原型返回 `1235`（符合宪章第五条），待后续系统变量 `SetExecutor.setSysVariable` 迁入新栈后自然解决。
 3. **`SET @v = (SELECT ...)`（全套件 3 处）与 `#929` 衔接**：
    - `#929`（`EvalSubqueryFirstRow` + 懒加载 read-TS 重试）合入后，`SET @v = (SELECT ...)` 在 `PREPARE1` 中**直接可用**（而非保持 `blocked-by:D09.6`）：通过将 `Stmt::Set` 纳入 `stmt_has_subquery` 并走同一编译重试循环，保证子查询正确读取语句/事务快照；仅当子查询体内自身含 `@a := ...` 时由路由器拦截（§1.6）。
-4. **只读节点 DML `PREPARE`（`INSERT` / `REPLACE` / `UPDATE` / `DELETE`）将表/列与写权限校验延迟至 `EXECUTE`（`dulao5/tidb-rs#978`、`dulao5/tidb-rs#979`）**：
-   - 为使启动阶段预先 `COM_STMT_PREPARE` 全量语句的基准/驱动（例如 `tiup bench tpcc --weight 0,0,50,0,50`）能对只读节点正常建连并运行只读事务，只读节点在 `COM_STMT_PREPARE` 与文本协议 `PREPARE` 中接受已通过完整 Go 语法解析的 `INSERT` / `REPLACE` / `UPDATE` / `DELETE` 语句，返回与 Go v8.5.8 一致的线协议元数据（`column_count = 0`，`param_count` 取自语法解析器 `param_markers` 且按 `u16::MAX` 校验 `ErrPsManyParam`），并在 `EXECUTE` 阶段拒绝执行（只读事务内返回 Go 的 `1792`，事务外返回 `1235`）。
-   - **与 Go v8.5.8 的已知差异**：由于只读节点尚未移植 DML AST 及 `Preprocess` / `buildInsert` / `buildUpdate` / `buildDelete`（范围 `X`），若语法合法的 DML `PREPARE` 引用了不存在的表/列或缺少写权限，不会在 `PREPARE` 阶段报 `1146` / `1054` / `1142`，而是在 `EXECUTE` 阶段被拒。跟踪项见 `dulao5/tidb-rs#979`；同处代码注释见 `crates/planner/src/core/plan_cache_utils.rs::generate_plan_cache_stmt_with_ast_bytes`。
+4. **只读节点 DML `PREPARE`（`INSERT` / `REPLACE` / `UPDATE` / `DELETE`）将表/列与写权限校验延迟至 `EXECUTE`（`dulao5/tidb-rs#978`、`dulao5/tidb-rs#979`、`R66`）**：
+   - 为使启动阶段预先 `COM_STMT_PREPARE` 全量语句的基准/驱动（例如 `tiup bench tpcc --weight 0,0,50,0,50`）能对只读节点正常建连并运行只读事务，只读节点在 `COM_STMT_PREPARE`、文本协议 `PREPARE` 与 `SET SESSION_STATES` 会话状态恢复中接受已通过完整 Go 语法解析的 `INSERT` / `REPLACE` / `UPDATE` / `DELETE` 语句作为活动预处理语句，返回与 Go v8.5.8 一致的线协议元数据（`column_count = 0`，`param_count` 取自语法解析器 `param_markers` 且按 `u16::MAX` 校验 `ErrPsManyParam`），并在 `EXECUTE` 阶段拒绝执行（只读事务内返回 Go 的 `1792`，事务外返回 `1235`）。
+   - **与 Go v8.5.8 的已知错误行为差异（`R66`）**：由于只读节点尚未移植 DML AST 及 `Preprocess` / `buildInsert` / `buildUpdate` / `buildDelete`（范围 `X`），若语法合法的 DML 在 `PREPARE` 或 `SET SESSION_STATES` 恢复时引用了不存在的表/列或缺少写权限，不会像 Go 那样在准备/恢复阶段报 `1146` / `1054` / `1142`，而是延迟到 `EXECUTE` 阶段返回 `1235`（或只读事务内 `1792`）。已登记为偏离裁定 `R66`（`docs/testing/rulings.toml`，`plane = "error"`），跟踪项见 `dulao5/tidb-rs#979`；同处代码注释见 `crates/planner/src/core/plan_cache_utils.rs::generate_plan_cache_stmt_with_ast_bytes`。
    - **对照（`SELECT ... FOR UPDATE` / `FOR SHARE`）**：加锁读的 `PREPARE` 通过已移植的 `LogicalLock` / `buildSelectLock`（`D09.14`）走完整 Go 预处理与逻辑计划构建，表/列/权限与列元数据与 Go v8.5.8 完全一致，仅在 `EXECUTE` 时返回 `1235`（或只读事务内 `1792`）。
-5. **宪章第九条核对**：无需要负责人决定的事项（不涉及新增/修改架构例外、无上游 bug 偏离、无范围外删减）。
+5. **宪章第九条核对**：
+   - 上述第 4 项（`dulao5/tidb-rs#979`，`docs/testing/rulings.toml` `R66`）属于错误行为偏离（Go 在 `PREPARE` / `SET SESSION_STATES` 报 `1146`/`1054`/`1142`，`tidb-rs` 延迟至 `EXECUTE` 报 `1235`/`1792`），已获负责人批准（2026-12-09，Raft card `29d9f2f6`，`"Yes, record as a ruling"`），并登记为偏离裁定 `R66`。除此之外无其他需要负责人决定的事项。
 
 ---
 
