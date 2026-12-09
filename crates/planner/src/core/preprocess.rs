@@ -567,6 +567,15 @@ impl Preprocessor<'_> {
         {
             table.schema = ast::CIStr::new(&node.db_name);
         }
+        if let Some(user) = &mut node.user
+            && user.current_user
+            && let Some(current_user) = &self.vars.user
+        {
+            user.username = current_user.username.clone();
+            user.hostname = current_user.hostname.clone();
+            user.auth_username = current_user.auth_username.clone();
+            user.auth_hostname = current_user.auth_hostname.clone();
+        }
     }
 
     // go: preprocessor.checkSetOprSelectList L1

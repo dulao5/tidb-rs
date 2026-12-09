@@ -890,6 +890,7 @@ impl ExecutorBuilder {
                 | T::BinlogStatus
                 | T::Collation
                 | T::Privileges
+                | T::Grants
                 | T::Builtins
                 | T::Bindings
                 | T::StatsLocked

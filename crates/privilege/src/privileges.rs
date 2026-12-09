@@ -40,6 +40,10 @@ pub static ErrAccountHasBeenLocked: LazyLock<Error> =
 pub static ErrMustChangePasswordLogin: LazyLock<Error> =
     LazyLock::new(|| ClassPrivilege.new_std(errno::ErrMustChangePasswordLogin));
 
+/// Non-existing grant error (`1141`, Go `privileges.ErrNonexistingGrant`).
+pub static ErrNonexistingGrant: LazyLock<Error> =
+    LazyLock::new(|| ClassPrivilege.new_std(errno::ErrNonexistingGrant));
+
 /// Result returned by [`UserPrivileges::connection_verification`] (Go `privilege.VerificationInfo`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerificationInfo {
@@ -798,6 +802,50 @@ impl UserPrivileges {
         self.host = record.base.host.clone();
         true
     }
+
+    /// ShowGrants implements `privilege.Manager.ShowGrants`.
+    // go: UserPrivileges.ShowGrants L2 (takes explicit SQLMode instead of sessionctx.Context)
+    pub fn show_grants(
+        &self,
+        user: &UserIdentity,
+        roles: &[RoleIdentity],
+        sql_mode: mysql::SQLMode,
+    ) -> Result<Vec<String>, Error> {
+        if self.skip_with_grant {
+            return Err(ErrNonexistingGrant.gen_with_stack_by_args(go_args!["root", "%"]));
+        }
+        let (u, h) = if !user.auth_username.is_empty() && !user.auth_hostname.is_empty() {
+            (user.auth_username.as_str(), user.auth_hostname.as_str())
+        } else {
+            (user.username.as_str(), user.hostname.as_str())
+        };
+        let mysql_privilege = self.handle.get();
+        let grants = mysql_privilege.show_grants(u, h, roles, sql_mode);
+        if grants.is_empty() {
+            return Err(
+                ErrNonexistingGrant.gen_with_stack_by_args(go_args![u.to_owned(), h.to_owned()])
+            );
+        }
+        Ok(grants)
+    }
+
+    /// FindEdge implements `privilege.Manager.FindEdge`.
+    // go: UserPrivileges.FindEdge L1
+    pub fn find_edge(&self, role: &RoleIdentity, user: &UserIdentity) -> bool {
+        if self.skip_with_grant {
+            return false;
+        }
+        let ok = self
+            .handle
+            .get()
+            .find_role(&user.username, &user.hostname, role);
+        if !ok {
+            let role_str = role.to_string();
+            tidb_base::log_error!("find role failed", "role" => role_str.as_str());
+            return false;
+        }
+        true
+    }
 }
 
 impl PrivilegeManager for UserPrivileges {
@@ -968,6 +1016,21 @@ impl PrivilegeManager for UserPrivileges {
     // glue: delegates PrivilegeManager::get_user_resources to UserPrivileges::get_user_resources
     fn get_user_resources(&self, user: &str, host: &str) -> Result<i64, Error> {
         UserPrivileges::get_user_resources(self, user, host)
+    }
+
+    // glue: delegates PrivilegeManager::show_grants to UserPrivileges::show_grants
+    fn show_grants(
+        &self,
+        user: &UserIdentity,
+        roles: &[RoleIdentity],
+        sql_mode: mysql::SQLMode,
+    ) -> Result<Vec<String>, Error> {
+        UserPrivileges::show_grants(self, user, roles, sql_mode)
+    }
+
+    // glue: delegates PrivilegeManager::find_edge to UserPrivileges::find_edge
+    fn find_edge(&self, role: &RoleIdentity, user: &UserIdentity) -> bool {
+        UserPrivileges::find_edge(self, role, user)
     }
 }
 
@@ -1637,5 +1700,194 @@ mod tests {
         let der_t61 = build_cn_der(0x14, &t61_mueller);
         let (_, name_t61) = X509Name::from_der(&der_t61).unwrap();
         assert_eq!(x509_name_online(&name_t61), "/CN=Müller");
+    }
+
+    #[test]
+    fn show_grants_and_find_edge_matches_go_semantics() {
+        use crate::DynamicPrivRecord;
+        use tidb_base::mysql::{
+            AllColumnPrivs, AllDBPrivs, AllGlobalPrivs, AllTablePrivs, CreatePriv,
+            CreateRoutinePriv, DeletePriv, GrantPriv, InsertPriv, ModeANSIQuotes, ProcessPriv,
+            SQLMode, SelectPriv, UpdatePriv,
+        };
+
+        let mut mp = MySQLPrivilege::default();
+        // 1) User with partial global privileges + db/table/column/role/dynamic grants.
+        mp.add_user(UserRecord::new("localhost", "u1", SelectPriv | GrantPriv));
+        mp.add_db(DbRecord::new(
+            "u1",
+            "localhost",
+            "db`1",
+            CreatePriv | CreateRoutinePriv,
+        ));
+        mp.add_table_priv(TablesPrivRecord::new(
+            "u1",
+            "localhost",
+            "db`1",
+            "t\"1",
+            UpdatePriv | GrantPriv,
+        ));
+        mp.add_column_priv(ColumnsPrivRecord::new(
+            "u1",
+            "localhost",
+            "db`1",
+            "t\"1",
+            "c2",
+            SelectPriv | UpdatePriv,
+        ));
+        mp.add_column_priv(ColumnsPrivRecord::new(
+            "u1",
+            "localhost",
+            "db`1",
+            "t\"1",
+            "c1",
+            SelectPriv,
+        ));
+        mp.add_column_priv(ColumnsPrivRecord::new(
+            "u1",
+            "localhost",
+            "db`1",
+            "t\"1",
+            "c3",
+            InsertPriv,
+        ));
+        // Role graph: r1 -> u1, r_sub -> r1 (transitive), r2 -> u1.
+        mp.add_user(UserRecord::new("%", "r1", ProcessPriv));
+        mp.add_user(UserRecord::new("%", "r_sub", PrivilegeType(0)));
+        mp.add_user(UserRecord::new("localhost", "r2", PrivilegeType(0)));
+        mp.add_role_edge("r1", "%", "u1", "localhost");
+        mp.add_role_edge("r_sub", "%", "r1", "%");
+        mp.add_role_edge("r2", "localhost", "u1", "localhost");
+        // Wildcard-host db grant on role `r_sub` ('r_sub'@'192.%' does not match '%', while '%' matches 'localhost').
+        mp.add_db(DbRecord::new("r_sub", "%", "role_db", DeletePriv));
+        // Dynamic grants: u1 has CONNECTION_ADMIN WITH GRANT OPTION and ROLE_ADMIN;
+        // r1 has CONNECTION_ADMIN (without grant option — must NOT clobber u1's grantable=true!)
+        // and ROLE_ADMIN WITH GRANT OPTION + SYSTEM_VARIABLES_ADMIN.
+        mp.add_dynamic_priv(DynamicPrivRecord::new(
+            "u1",
+            "localhost",
+            "CONNECTION_ADMIN",
+            true,
+        ));
+        mp.add_dynamic_priv(DynamicPrivRecord::new(
+            "u1",
+            "localhost",
+            "ROLE_ADMIN",
+            false,
+        ));
+        mp.add_dynamic_priv(DynamicPrivRecord::new("r1", "%", "CONNECTION_ADMIN", false));
+        mp.add_dynamic_priv(DynamicPrivRecord::new("r1", "%", "ROLE_ADMIN", true));
+        mp.add_dynamic_priv(DynamicPrivRecord::new(
+            "r1",
+            "%",
+            "SYSTEM_VARIABLES_ADMIN",
+            false,
+        ));
+
+        // 2) User with ALL PRIVILEGES globally + ALL PRIVILEGES on db/table/column + USAGE db grant option.
+        let all_global = AllGlobalPrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+        let all_db = AllDBPrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+        let all_tbl = AllTablePrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+        let all_col = AllColumnPrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+        mp.add_user(UserRecord::new("%", "u_all", all_global | GrantPriv));
+        mp.add_db(DbRecord::new("u_all", "%", "d_all", all_db));
+        mp.add_db(DbRecord::new("u_all", "%", "d_usage_go", GrantPriv));
+        mp.add_table_priv(TablesPrivRecord::new(
+            "u_all", "%", "d_all", "t_all", all_tbl,
+        ));
+        mp.add_column_priv(ColumnsPrivRecord::new(
+            "u_all", "%", "d_all", "t_all", "col_all", all_col,
+        ));
+
+        // 3) User absent from `mysql.user` but present in `mysql.db` -> must NOT return 1141!
+        mp.add_db(DbRecord::new("u_db_only", "%", "only_db", SelectPriv));
+
+        let handle = Arc::new(Handle::new(mp));
+        let up = UserPrivileges::new("root", "%", handle);
+
+        let uid = |u: &str, h: &str| UserIdentity {
+            username: u.to_owned(),
+            hostname: h.to_owned(),
+            ..Default::default()
+        };
+        let rid = |u: &str, h: &str| RoleIdentity {
+            username: u.to_owned(),
+            hostname: h.to_owned(),
+        };
+
+        // find_edge checks direct edges only (matching Go RoleGraphEdgesTable.Find).
+        assert!(up.find_edge(&rid("r1", "%"), &uid("u1", "localhost")));
+        assert!(!up.find_edge(&rid("r_sub", "%"), &uid("u1", "localhost")));
+        assert!(!up.find_edge(&rid("nosuch", "%"), &uid("u1", "localhost")));
+
+        // Completely non-existent user -> 1141 ErrNonexistingGrant.
+        let err = up
+            .show_grants(&uid("nobody", "%"), &[], SQLMode(0))
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrNonexistingGrant.code());
+
+        // Username exists in `mysql.user` (`u1`@`localhost`) but queried with wrong host (`u1`@`%`) -> 1141 early return!
+        let err = up
+            .show_grants(&uid("u1", "%"), &[], SQLMode(0))
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrNonexistingGrant.code());
+
+        // User absent from `mysql.user` (`u_db_only`) -> succeeds with db grant only.
+        assert_eq!(
+            up.show_grants(&uid("u_db_only", "%"), &[], SQLMode(0))
+                .unwrap(),
+            vec!["GRANT SELECT ON `only_db`.* TO 'u_db_only'@'%'"]
+        );
+
+        // u1 without active roles (default backtick mode).
+        assert_eq!(
+            up.show_grants(&uid("u1", "localhost"), &[], SQLMode(0))
+                .unwrap(),
+            vec![
+                "GRANT SELECT ON *.* TO 'u1'@'localhost' WITH GRANT OPTION",
+                "GRANT CREATE,CREATE ROUTINE ON `db``1`.* TO 'u1'@'localhost'",
+                "GRANT UPDATE ON `db``1`.`t\"1` TO 'u1'@'localhost' WITH GRANT OPTION",
+                "GRANT SELECT(`c1`, `c2`), INSERT(`c3`), UPDATE(`c2`) ON `db``1`.`t\"1` TO 'u1'@'localhost'",
+                "GRANT 'r1'@'%', 'r2'@'localhost' TO 'u1'@'localhost'",
+                "GRANT ROLE_ADMIN ON *.* TO 'u1'@'localhost'",
+                "GRANT CONNECTION_ADMIN ON *.* TO 'u1'@'localhost' WITH GRANT OPTION",
+            ]
+        );
+
+        // u1 WITH role r1 (transitive r_sub, dynamic grantable upgrade & non-clobbering, ANSI_QUOTES mode).
+        assert_eq!(
+            up.show_grants(&uid("u1", "localhost"), &[rid("r1", "%")], ModeANSIQuotes)
+                .unwrap(),
+            vec![
+                "GRANT SELECT,PROCESS ON *.* TO 'u1'@'localhost' WITH GRANT OPTION",
+                "GRANT CREATE,CREATE ROUTINE ON \"db`1\".* TO 'u1'@'localhost'",
+                "GRANT DELETE ON \"role_db\".* TO 'u1'@'localhost'",
+                "GRANT UPDATE ON \"db`1\".\"t\"\"1\" TO 'u1'@'localhost' WITH GRANT OPTION",
+                "GRANT SELECT(\"c1\", \"c2\"), INSERT(\"c3\"), UPDATE(\"c2\") ON \"db`1\".\"t\"\"1\" TO 'u1'@'localhost'",
+                "GRANT 'r1'@'%', 'r2'@'localhost' TO 'u1'@'localhost'",
+                "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'u1'@'localhost'",
+                "GRANT CONNECTION_ADMIN,ROLE_ADMIN ON *.* TO 'u1'@'localhost' WITH GRANT OPTION",
+            ]
+        );
+
+        // u_all: ALL PRIVILEGES compression + GRANT USAGE ON `d_usage_go`.* ... WITH GRANT OPTION.
+        let all_grants = up.show_grants(&uid("u_all", "%"), &[], SQLMode(0)).unwrap();
+        assert_eq!(
+            all_grants[0],
+            "GRANT ALL PRIVILEGES ON *.* TO 'u_all'@'%' WITH GRANT OPTION"
+        );
+        assert!(
+            all_grants.contains(&"GRANT ALL PRIVILEGES ON `d_all`.* TO 'u_all'@'%'".to_owned())
+        );
+        assert!(all_grants.contains(
+            &"GRANT USAGE ON `d_usage_go`.* TO 'u_all'@'%' WITH GRANT OPTION".to_owned()
+        ));
+        assert!(
+            all_grants
+                .contains(&"GRANT ALL PRIVILEGES ON `d_all`.`t_all` TO 'u_all'@'%'".to_owned())
+        );
+        assert!(all_grants.contains(
+            &"GRANT SELECT(`col_all`), INSERT(`col_all`), UPDATE(`col_all`), REFERENCES(`col_all`) ON `d_all`.`t_all` TO 'u_all'@'%'".to_owned()
+        ));
     }
 }

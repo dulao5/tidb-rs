@@ -16,6 +16,21 @@ pub use crate::hint_ast::{
     flatten_leading_list,
 };
 
+pub type AuthUserIdentity = crate::auth::UserIdentity;
+pub type AuthRoleIdentity = crate::auth::RoleIdentity;
+
+impl FromNode for AuthUserIdentity {
+    fn from_node(_: Node) -> Self {
+        AuthUserIdentity::default()
+    }
+}
+
+impl FromNode for AuthRoleIdentity {
+    fn from_node(_: Node) -> Self {
+        AuthRoleIdentity::default()
+    }
+}
+
 /// glue: poc — hand-written stand-in for `model.CIStr` used by the PoC AST; the faithful
 /// port is [`crate::model::CIStr`] (D02.3). Replaced when the AST nodes are ported.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1123,6 +1138,8 @@ pub struct ShowStmt {
     pub import_job_id: Option<i64>,
     pub import_job_raw: bool,
     pub distribution_job_id: Option<i64>,
+    pub user: Option<Box<AuthUserIdentity>>,
+    pub roles: Vec<AuthRoleIdentity>,
     /// Built by a placeholder action (kind of the production).
     pub unported: Option<&'static str>,
 }

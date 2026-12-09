@@ -3354,6 +3354,330 @@ fn replay_exec_stats(args: &[Value]) -> Value {
     })
 }
 
+fn show_build_grants_priv_handle() -> Arc<tidb_privilege::Handle> {
+    use tidb_base::mysql::{
+        AllColumnPrivs, AllDBPrivs, AllGlobalPrivs, AllTablePrivs, CreatePriv, CreateRoutinePriv,
+        CreateTMPTablePriv, DeletePriv, GrantPriv, IndexPriv, InsertPriv, LockTablesPriv,
+        PrivilegeType, ProcessPriv, ReferencesPriv, SelectPriv, UpdatePriv,
+    };
+    use tidb_privilege::{
+        ColumnsPrivRecord, DbRecord, DynamicPrivRecord, Handle, MySQLPrivilege, TablesPrivRecord,
+        UserRecord,
+    };
+
+    let all_global = AllGlobalPrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+    let all_db = AllDBPrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+    let all_tbl = AllTablePrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+    let all_col = AllColumnPrivs.iter().fold(PrivilegeType(0), |a, p| a | *p);
+
+    let mut mp = MySQLPrivilege::new();
+
+    // 1) mysql.user
+    mp.add_user(UserRecord::new("%", "root", all_global | GrantPriv));
+    mp.add_user(UserRecord::new("localhost", "u1", SelectPriv | GrantPriv));
+    mp.add_user(UserRecord::new("%", "u_usage", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "u_usage_go", GrantPriv));
+    mp.add_user(UserRecord::new("%", "aa@bb", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "u_all", all_global | GrantPriv));
+    mp.add_user(UserRecord::new("%", "r1", ProcessPriv));
+    mp.add_user(UserRecord::new("%", "r_sub", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("localhost", "r2", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r_mysql_sel", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r_aa", PrivilegeType(0)));
+
+    // 2) mysql.db
+    mp.add_db(DbRecord::new(
+        "u1",
+        "localhost",
+        "db`1",
+        CreatePriv | CreateRoutinePriv | CreateTMPTablePriv,
+    ));
+    mp.add_db(DbRecord::new(
+        "r_sub",
+        "%",
+        "role_db",
+        DeletePriv | LockTablesPriv,
+    ));
+    mp.add_db(DbRecord::new(
+        "r2",
+        "localhost",
+        "r2_db",
+        InsertPriv | GrantPriv,
+    ));
+    mp.add_db(DbRecord::new("r_mysql_sel", "%", "mysql", SelectPriv));
+    mp.add_db(DbRecord::new("u_all", "%", "d_all", all_db));
+    mp.add_db(DbRecord::new("u_all", "%", "d_usage_go", GrantPriv));
+    mp.add_db(DbRecord::new("u_db_only", "%", "only_db", SelectPriv));
+
+    // 3) mysql.tables_priv
+    mp.add_table_priv(
+        TablesPrivRecord::new("u1", "localhost", "db`1", "t\"1", UpdatePriv | GrantPriv)
+            .with_column_priv(SelectPriv | InsertPriv | UpdatePriv),
+    );
+    mp.add_table_priv(TablesPrivRecord::new(
+        "r_sub",
+        "%",
+        "role_db",
+        "rt1",
+        SelectPriv | IndexPriv,
+    ));
+    mp.add_table_priv(
+        TablesPrivRecord::new("u_all", "%", "d_all", "t_all", all_tbl).with_column_priv(all_col),
+    );
+    mp.add_table_priv(TablesPrivRecord::new(
+        "u_all",
+        "%",
+        "d_all",
+        "t_usage_go",
+        GrantPriv,
+    ));
+
+    // 4) mysql.columns_priv
+    mp.add_column_priv(ColumnsPrivRecord::new(
+        "u1",
+        "localhost",
+        "db`1",
+        "t\"1",
+        "c2",
+        SelectPriv | UpdatePriv,
+    ));
+    mp.add_column_priv(ColumnsPrivRecord::new(
+        "u1",
+        "localhost",
+        "db`1",
+        "t\"1",
+        "c1",
+        SelectPriv,
+    ));
+    mp.add_column_priv(ColumnsPrivRecord::new(
+        "u1",
+        "localhost",
+        "db`1",
+        "t\"1",
+        "c`3",
+        InsertPriv,
+    ));
+    mp.add_column_priv(ColumnsPrivRecord::new(
+        "r_sub",
+        "%",
+        "role_db",
+        "rt1",
+        "rc1",
+        ReferencesPriv,
+    ));
+    mp.add_column_priv(ColumnsPrivRecord::new(
+        "u_all", "%", "d_all", "t_all", "col_all", all_col,
+    ));
+
+    // 5) mysql.global_grants
+    mp.add_dynamic_priv(DynamicPrivRecord::new(
+        "u1",
+        "localhost",
+        "CONNECTION_ADMIN",
+        true,
+    ));
+    mp.add_dynamic_priv(DynamicPrivRecord::new(
+        "u1",
+        "localhost",
+        "ROLE_ADMIN",
+        false,
+    ));
+    mp.add_dynamic_priv(DynamicPrivRecord::new("r1", "%", "CONNECTION_ADMIN", false));
+    mp.add_dynamic_priv(DynamicPrivRecord::new("r1", "%", "ROLE_ADMIN", true));
+    mp.add_dynamic_priv(DynamicPrivRecord::new(
+        "r1",
+        "%",
+        "SYSTEM_VARIABLES_ADMIN",
+        false,
+    ));
+
+    // 6) mysql.role_edges
+    mp.add_role_edge("r1", "%", "u1", "localhost");
+    mp.add_role_edge("r_sub", "%", "r1", "%");
+    mp.add_role_edge("r2", "localhost", "u1", "localhost");
+    mp.add_role_edge("r_mysql_sel", "%", "u_usage", "%");
+    mp.add_role_edge("r_aa", "%", "aa@bb", "%");
+
+    Arc::new(Handle::new(mp))
+}
+
+fn replay_exec_grants(args: &[Value]) -> Value {
+    let sql = args[0].as_str().unwrap();
+    let login_user = args[1].as_str().unwrap();
+    let login_host = args[2].as_str().unwrap();
+    let auth_user = args[3].as_str().unwrap();
+    let auth_host = args[4].as_str().unwrap();
+    let active_roles_csv = args[5].as_str().unwrap();
+    let ansi_quotes = args[6].as_bool().unwrap();
+
+    let mode = if ansi_quotes {
+        mysql::ModeANSIQuotes
+    } else {
+        SQLMode(0)
+    };
+    let mut sess = new_session("test", mode, u64::MAX);
+    sess.vars.user = Some(UserIdentity {
+        username: login_user.to_owned(),
+        hostname: login_host.to_owned(),
+        auth_username: auth_user.to_owned(),
+        auth_hostname: auth_host.to_owned(),
+        current_user: false,
+        auth_plugin: String::new(),
+    });
+    if !active_roles_csv.is_empty() {
+        for item in active_roles_csv.split(',') {
+            let (u, h) = item.split_once('@').unwrap_or((item, "%"));
+            sess.vars
+                .active_roles
+                .push(tidb_parser::auth::RoleIdentity {
+                    username: u.to_owned(),
+                    hostname: h.to_owned(),
+                });
+        }
+    }
+    let handle = show_build_grants_priv_handle();
+    let up = tidb_privilege::UserPrivileges::new(auth_user, auth_host, handle);
+    sess.privilege_manager = Some(Arc::new(up));
+
+    let mut parse_opts = ParseOptions::default();
+    if ansi_quotes {
+        parse_opts.sql_mode = mysql::ModeANSIQuotes;
+    }
+    let mut stmt = match parse(sql, &parse_opts) {
+        Ok(mut out) if !out.stmts.is_empty() => out.stmts.remove(0),
+        Err(e) => {
+            const ERR_PARSE_PREFIX: &str = "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use ";
+            let full = tidb_parser::format_parse_error(sql, &e);
+            let err_bytes = full.error();
+            let msg = String::from_utf8_lossy(&err_bytes);
+            let raw = msg.strip_prefix("[parser:1064]").unwrap_or(&msg);
+            let raw = raw.strip_prefix(ERR_PARSE_PREFIX).unwrap_or(raw);
+            return err_out(&tidb_base::errors::new(raw.to_owned()));
+        }
+        _ => panic!("empty parse for {sql}"),
+    };
+    try_add_extra_limit(&sess.vars, &mut stmt);
+
+    let is = show_mock_is();
+    let is_handle = InfoSchemaHandle(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let mut pp_opts = vec![with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(is_handle.clone()),
+            ..Default::default()
+        })];
+        if let Some(pm) = sess.privilege_manager.as_ref() {
+            pp_opts.push(tidb_planner::core::preprocess::with_privilege_manager(
+                Arc::clone(pm),
+            ));
+        }
+        let (_, res) = preprocess(&mut sess.vars, &mut node, pp_opts);
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+
+    let mut hp = new_qb_hint_handler();
+    if let Err(e) = hp.accept(&stmt, Some(sess.vars.stmt_ctx())) {
+        return err_out(&e);
+    }
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut sess.vars, Some(is_handle), Some(Arc::new(hp)));
+    builder.resolve_ctx = Some(resolve_ctx);
+
+    let expr_ctx = Arc::clone(&sess.expr_ctx);
+    let (names, phys) = {
+        let mut pctx = PlanCtx::new(&mut sess.vars, expr_ctx);
+        let lp = match builder.build(&mut pctx, &stmt) {
+            Ok(lp) => lp,
+            Err(e) => return err_out(&e),
+        };
+        if let Some(pm) = sess.privilege_manager.as_deref()
+            && let Err(p_err) = tidb_planner::core::optimizer::check_privilege(
+                &pctx.vars.active_roles,
+                pm,
+                &builder.visit_info,
+            )
+        {
+            return err_out(&p_err);
+        }
+        let names = pctx.arena.get(lp).output_names(&pctx.arena).clone();
+        let flag = builder.get_opt_flag()
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let phys = match do_optimize_plan(&mut pctx, flag, lp) {
+            Ok((phys, _)) => phys,
+            Err(e) => return err_out(&e),
+        };
+        (names, phys)
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut eb = new_executor_builder(
+            &sess,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
+        );
+        let e = eb.build(&mut sess, Some(&phys)).await;
+        if let Some(err) = eb.err {
+            return err_out(&err);
+        }
+        let mut e = e.expect("ShowExec built");
+        let ectx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        if let Err(err) = exec::open(&ectx, e.as_mut()).await {
+            return err_out(&err);
+        }
+        let fts: Vec<_> = e.ret_field_types().iter().map(|f| (**f).clone()).collect();
+        let mut chk = new_chunk_with_capacity(&fts, 64);
+        let mut rows: Vec<Value> = Vec::new();
+        loop {
+            if let Err(err) = exec::next(&ectx, e.as_mut(), &mut chk).await {
+                let _ = exec::close(e.as_mut()).await;
+                return err_out(&err);
+            }
+            if chk.num_rows() == 0 {
+                break;
+            }
+            let rt_schema = e.runtime_schema();
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                let mut vals = Vec::with_capacity(rt_schema.len());
+                for c in 0..rt_schema.len() {
+                    if r.is_null(c) {
+                        vals.push(Value::Null);
+                    } else {
+                        vals.push(gs(r.get_bytes(c)));
+                    }
+                }
+                rows.push(Value::Array(vals));
+            }
+        }
+        if let Err(err) = exec::close(e.as_mut()).await {
+            return err_out(&err);
+        }
+        let rt_schema = e.runtime_schema();
+        let cols: Vec<Value> = rt_schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                json!([
+                    names[i].col_name.o,
+                    col.ret_type.get_type() as i64,
+                    col.ret_type.get_flen(),
+                ])
+            })
+            .collect();
+        json!({
+            "cols": cols,
+            "rows": rows,
+        })
+    })
+}
+
 #[test]
 fn govec_show() {
     let files: Vec<String> = match std::env::var("GOVEC_SHOW_FILES") {
@@ -3382,6 +3706,7 @@ fn govec_show() {
                 "next_row_id" => replay_next_row_id(args),
                 "exec_bindings" => replay_exec_bindings(args),
                 "exec_stats" => replay_exec_stats(args),
+                "exec_grants" => replay_exec_grants(args),
                 other => panic!("unknown show govec op {other}"),
             };
             if &got != want {

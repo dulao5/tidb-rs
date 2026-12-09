@@ -29,6 +29,8 @@ TYPES = {
     "FieldAsName": "FieldAsName",
     "FieldAsNameOpt": "FieldAsName",
     "SetOprClause": "Vec<SetOprNode>",
+    "RolenameComposed": "Box<AuthRoleIdentity>",
+    "RolenameWithoutIdent": "Box<AuthRoleIdentity>",
 }
 
 A = {}
@@ -1076,6 +1078,7 @@ show_stmt("show create database IfNotExists DBName", show("CreateDatabase", "if_
 show_stmt("show create sequence TableName", show("CreateSequence", "table: Some($4), "))
 show_stmt("show create placement policy PolicyName", show("CreatePlacementPolicy", "db_name: $5, "))
 show_stmt("show create resource group ResourceGroupName", show("CreateResourceGroup", "resource_group_name: $5, "))
+show_stmt("show create user Username", show("CreateUser", "user: Some($4), "))
 show_stmt("show masking policies forKwd TableName WhereClauseOptional",
           show("MaskingPolicies", "table: Some($5), where_: $6, "))
 act("ShowStmt", "show tableKwd TableName PartitionNameListOpt regions WhereClauseOptional", """{
@@ -1090,6 +1093,28 @@ act("ShowStmt", "show tableKwd TableName PartitionNameListOpt index Identifier r
         Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Regions, table: Some(table), index_name: CIStr::new($6), where_: $8, ..Default::default() }))
     }""")
 show_stmt("show grants", show("Grants"))
+show_stmt("show grants forKwd Username UsingRoles", show("Grants", "user: Some($4), roles: $5, "))
+
+act("ViewDefiner", "", "Box::new(AuthUserIdentity { current_user: true, ..Default::default() })")
+act("Username", "StringName", 'Box::new(AuthUserIdentity { username: $1, hostname: "%".to_owned(), ..Default::default() })')
+act("Username", "StringName '@' StringName",
+    "Box::new(AuthUserIdentity { username: $1, hostname: $3.to_lowercase(), ..Default::default() })")
+act("Username", "StringName singleAtIdentifier",
+    "Box::new(AuthUserIdentity { username: $1, hostname: at_ident_bytes($lexer.src_bytes(tok_span(&$2)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase(), ..Default::default() })")
+act("Username", "currentUser OptionalBraces", "Box::new(AuthUserIdentity { current_user: true, ..Default::default() })")
+act("UsernameList", "Username", "vec![*$1]")
+act("UsernameList", "UsernameList ',' Username", "{ let mut v = $1; v.push(*$3); v }")
+act("RolenameComposed", "StringName '@' StringName",
+    "Box::new(AuthRoleIdentity { username: $1, hostname: $3.to_lowercase() })")
+act("RolenameComposed", "StringName singleAtIdentifier",
+    "Box::new(AuthRoleIdentity { username: $1, hostname: at_ident_bytes($lexer.src_bytes(tok_span(&$2)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase() })")
+act("RolenameWithoutIdent", "stringLit",
+    'Box::new(AuthRoleIdentity { username: tok_text($lexer, &$1), hostname: "%".to_owned() })')
+act("Rolename", "RoleNameString", 'Box::new(AuthRoleIdentity { username: $1, hostname: "%".to_owned() })')
+act("Rolename", "RolenameComposed", "$1")
+act("RolenameList", "Rolename", "vec![*$1]")
+act("RolenameList", "RolenameList ',' Rolename", "{ let mut v = $1; v.push(*$3); v }")
+act("UsingRoles", "using RolenameList", "$2")
 show_stmt("show master status", show("MasterStatus"))
 show_stmt("show binaryType log status", show("BinlogStatus"))
 show_stmt("show Replica status", show("ReplicaStatus"))

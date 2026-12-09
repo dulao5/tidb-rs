@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tidb_base::dbterror::exeerrors::{
-    ErrBadDB, ErrDBaccessDenied, ErrTableaccessDenied, ErrWrongObject,
+    ErrBadDB, ErrDBaccessDenied, ErrRoleNotGranted, ErrTableaccessDenied, ErrWrongObject,
 };
 use tidb_base::gofmt;
 use tidb_base::mysql::SQLMode;
@@ -411,6 +411,7 @@ impl ShowExec {
             }
             ShowStmtType::OpenTables => self.fetch_show_open_tables(),
             ShowStmtType::Privileges => self.fetch_show_privileges(),
+            ShowStmtType::Grants => self.fetch_show_grants(),
             ShowStmtType::Tables => self.fetch_show_tables().await,
             ShowStmtType::Builtins => self.fetch_show_builtins(),
             ShowStmtType::Bindings => self.fetch_show_bind().await,
@@ -2013,6 +2014,63 @@ pub fn construct_result_of_show_create_database(
         );
     }
     Ok(())
+}
+
+impl ShowExec {
+    // go: ShowExec.fetchShowGrants L1 [M-CTX]
+    fn fetch_show_grants(&mut self) -> Result<(), Error> {
+        let Some(checker) = self.privilege_manager.as_ref().map(Arc::clone) else {
+            return Err(errors::new("miss privilege checker"));
+        };
+        let (sess_auth_user, sess_auth_host) = self
+            .session_user
+            .as_ref()
+            .map_or((String::new(), String::new()), |u| {
+                (u.auth_username.clone(), u.auth_hostname.clone())
+            });
+        if self.user.as_ref().is_none_or(|u| u.current_user) {
+            // Input is `SHOW GRANTS` with no user or `SHOW GRANTS FOR CURRENT_USER()`:
+            // include active roles when no explicit USING clause was given.
+            self.user = Some(UserIdentity {
+                username: sess_auth_user,
+                hostname: sess_auth_host,
+                ..Default::default()
+            });
+            if self.roles.is_empty() {
+                self.roles = self.active_roles.clone();
+            }
+        } else if let Some(target) = &self.user
+            && (sess_auth_user != target.username || sess_auth_host != target.hostname)
+            && !checker.request_verification(
+                &self.active_roles,
+                mysql::SystemDB,
+                "",
+                "",
+                mysql::SelectPriv,
+            )
+        {
+            return Err(ErrDBaccessDenied.gen_with_stack_by_args(go_args![
+                sess_auth_user,
+                sess_auth_host,
+                mysql::SystemDB
+            ]));
+        }
+        let target_user = self.user.as_ref().expect("set above").clone();
+        for r in &mut self.roles {
+            if r.hostname.is_empty() {
+                r.hostname = "%".to_owned();
+            }
+            if !checker.find_edge(r, &target_user) {
+                return Err(ErrRoleNotGranted
+                    .gen_with_stack_by_args(go_args![r.to_string(), target_user.to_string()]));
+            }
+        }
+        let gs = checker.show_grants(&target_user, &self.roles, self.sql_mode)?;
+        for g in gs {
+            self.append_row(&[ShowCell::Str(g)]);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

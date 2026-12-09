@@ -114,6 +114,8 @@ struct Conn {
     /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
     /// `(db, table) -> (index -> (line, sql))`.
     hypo_indexes: BTreeMap<(String, String), BTreeMap<String, (usize, String)>>,
+    /// Session-local active roles modified by A-only `SET ROLE ...` (`role -> (line, sql)`).
+    set_roles: BTreeMap<String, (usize, String)>,
     /// Session statements B rejected (still possibly in effect on A).
     rejected: Vec<String>,
     /// Result-affecting session variables (`mysqltest::affects_results`) that A has set and B
@@ -444,7 +446,10 @@ const PRIVILEGE_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 const PRIVILEGE_SYNC_RETRY_STEP: Duration = Duration::from_millis(40);
 
 fn is_privilege_denied_error(code: Option<u16>) -> bool {
-    matches!(code, Some(1044 | 1045 | 1142 | 1143 | 1227 | 1370 | 3530))
+    matches!(
+        code,
+        Some(1044 | 1045 | 1141 | 1142 | 1143 | 1227 | 1370 | 3530)
+    )
 }
 
 /// Whether `oa` and `ob` disagree in a way caused by `B`'s background privilege reload not having
@@ -455,6 +460,10 @@ fn privilege_outcome_lagged(oa: &Outcome, ob: &Outcome) -> bool {
     let b_err = error_code(ob);
     (a_err.is_none() && is_privilege_denied_error(b_err))
         || (is_privilege_denied_error(a_err) && b_err.is_none())
+}
+
+fn show_grants_outcome_lagged(is_show_grants: bool, oa: &Outcome, ob: &Outcome) -> bool {
+    is_show_grants && oa != ob && error_code(ob) != Some(1235)
 }
 
 fn single_cell_result(o: &Outcome) -> Result<String, ()> {
@@ -817,6 +826,7 @@ impl Runner<'_> {
             prepared_text: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
             hypo_indexes: BTreeMap::new(),
+            set_roles: BTreeMap::new(),
             rejected: Vec::new(),
             diverged: BTreeMap::new(),
             plan_diverged: BTreeMap::new(),
@@ -933,7 +943,18 @@ impl Runner<'_> {
                         .run_stmt(test, line, &cur, conn, &sql, &p, result_log, &mut counts)
                         .await;
                     let ms = t0.elapsed().as_millis();
+                    let write_succeeded = rec.verdict == StmtOutcome::Write;
                     self.write_stmt(&rec.as_rec(test, line, &cur, &sql, ms), &mut counts);
+                    if write_succeeded
+                        && let Some(mysqltest::SetRoleEffect::DropRoles(roles)) =
+                            mysqltest::set_role_effect(&sql)
+                    {
+                        for c in conns.values_mut() {
+                            for r in &roles {
+                                c.set_roles.remove(r);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1093,6 +1114,22 @@ impl Runner<'_> {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
                     }
+                    if let Some(eff) = mysqltest::set_role_effect(sql) {
+                        match eff {
+                            mysqltest::SetRoleEffect::Default => conn.set_roles.clear(),
+                            mysqltest::SetRoleEffect::Set(roles) => {
+                                conn.set_roles.clear();
+                                for r in roles {
+                                    conn.set_roles.insert(r, (line, sql.to_string()));
+                                }
+                            }
+                            mysqltest::SetRoleEffect::DropRoles(roles) => {
+                                for r in roles {
+                                    conn.set_roles.remove(&r);
+                                }
+                            }
+                        }
+                    }
                     if let Some(eff) = mysqltest::hypo_index_effect(sql, &conn.db) {
                         match eff {
                             mysqltest::HypoIndexEffect::Create { db, table, index } => {
@@ -1246,6 +1283,14 @@ impl Runner<'_> {
                     out.kind = "instance-local stats cache".into();
                     return out;
                 }
+                if mysqltest::shows_session_active_roles(class_sql_for_stats)
+                    && let Some((_, (at, stmt))) = conn.set_roles.iter().next()
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = "session-local active roles".into();
+                    out.detail = format!("A-only SET ROLE: `{}` (line {at})", truncate(stmt, 120));
+                    return out;
+                }
                 if let Some(filter) = mysqltest::shows_stats_topn_or_buckets(class_sql_for_stats)
                     && let Some(((d, t), (at, stmt))) = self
                         .stats_syncload_diverged
@@ -1358,7 +1403,11 @@ impl Runner<'_> {
                 let mark = self.probe.mark(&conn.b).await;
                 let mut ob = conn.b.query(sql).await;
                 let mut route = self.probe.route(&conn.b, mark).await;
-                while self.privilege_reload_recent() && privilege_outcome_lagged(&oa, &ob) {
+                let is_grants = mysqltest::is_show_grants(class_sql_for_stats);
+                while self.privilege_reload_recent()
+                    && (privilege_outcome_lagged(&oa, &ob)
+                        || show_grants_outcome_lagged(is_grants, &oa, &ob))
+                {
                     tokio::time::sleep(PRIVILEGE_SYNC_RETRY_STEP).await;
                     let mark = self.probe.mark(&conn.b).await;
                     ob = conn.b.query(sql).await;
@@ -2196,8 +2245,27 @@ mod tests {
         // GRANT lag: A succeeded, B still denied -> retryable privilege lag.
         assert!(privilege_outcome_lagged(&ok_rows, &denied_1142));
         assert!(privilege_outcome_lagged(&ok_rows, &denied_1044));
-        // REVOKE lag: A denied, B still succeeded on stale grant -> retryable privilege lag.
+        assert!(privilege_outcome_lagged(&ok_rows, &err(1141)));
+        // REVOKE / DROP USER lag: A denied, B still succeeded on stale grant -> retryable privilege lag.
         assert!(privilege_outcome_lagged(&denied_1142, &ok_rows));
+        assert!(privilege_outcome_lagged(&err(1141), &ok_rows));
+        // SHOW GRANTS row-set lag right after GRANT/REVOKE, excluding 1235 unsupported.
+        assert!(show_grants_outcome_lagged(
+            true,
+            &rows(&["g1", "g2"]),
+            &rows(&["g1"])
+        ));
+        assert!(!show_grants_outcome_lagged(true, &ok_rows, &ok_rows));
+        assert!(!show_grants_outcome_lagged(
+            true,
+            &ok_rows,
+            &unsupported_1235
+        ));
+        assert!(!show_grants_outcome_lagged(
+            false,
+            &rows(&["g1", "g2"]),
+            &rows(&["g1"])
+        ));
         // Non-privilege errors (1235 unsupported, 1146 missing virtual table) and matching denials -> not lag.
         assert!(!privilege_outcome_lagged(&ok_rows, &unsupported_1235));
         assert!(!privilege_outcome_lagged(&ok_rows, &missing_1146));

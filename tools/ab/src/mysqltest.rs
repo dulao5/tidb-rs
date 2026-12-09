@@ -794,6 +794,104 @@ pub fn shows_stats_histograms(sql: &str) -> bool {
     t(0) == "SHOW" && t(1) == "STATS_HISTOGRAMS"
 }
 
+/// Whether `sql` is `SHOW GRANTS ...`.
+pub fn is_show_grants(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    t(0) == "SHOW" && t(1) == "GRANTS"
+}
+
+/// Whether `sql` is a `SHOW GRANTS` variant that defaults to the connection's session-local
+/// `ActiveRoles` (`SHOW GRANTS` with no `FOR`, or `SHOW GRANTS FOR CURRENT_USER [()]` with no
+/// `USING`; `pkg/executor/show.go:1922-1929`).
+pub fn shows_session_active_roles(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    if !(t(0) == "SHOW" && t(1) == "GRANTS") {
+        return false;
+    }
+    if t(2) != "FOR" {
+        return true;
+    }
+    t(3) == "CURRENT_USER" && !w.iter().skip(4).any(|x| x.depth == 0 && x.text == "USING")
+}
+
+/// Session-local active-role state changes executed on A only (`SET ROLE ...`, `DROP ROLE ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetRoleEffect {
+    /// `SET ROLE DEFAULT`: restores the account's default roles (which B also loaded at login).
+    Default,
+    /// `SET ROLE <roles...>` / `SET ROLE NONE` / `SET ROLE ALL [EXCEPT ...]`: replaces the
+    /// session's active roles on A (`"*"` for `NONE` / `ALL`).
+    Set(Vec<String>),
+    /// `DROP ROLE [IF EXISTS] <roles...>`: Go removes dropped roles from open sessions'
+    /// `ActiveRoles` (`pkg/executor/simple.go:755-770`).
+    DropRoles(Vec<String>),
+}
+
+fn parse_role_usernames(sql: &str, items_slice: &[sql::Token]) -> Vec<String> {
+    let mut roles = Vec::new();
+    for item in
+        items_slice.split(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == ",")
+    {
+        if let Some(first) = item.first() {
+            let name = match first.kind {
+                TokenKind::Word | TokenKind::Quoted => first.ident(sql),
+                TokenKind::Str => unquote(first.text(sql)),
+                _ => continue,
+            };
+            let lower = name.to_lowercase();
+            if !lower.is_empty() && !roles.contains(&lower) {
+                roles.push(lower);
+            }
+        }
+    }
+    roles
+}
+
+pub fn set_role_effect(sql: &str) -> Option<SetRoleEffect> {
+    let toks = sql::tokens(sql);
+    let len = toks
+        .iter()
+        .rposition(|t| !(t.depth == 0 && t.text(sql) == ";"))
+        .map_or(0, |i| i + 1);
+    let toks = &toks[..len];
+    if toks.first().is_some_and(|t| t.is_word(sql, "SET"))
+        && toks.get(1).is_some_and(|t| t.is_word(sql, "ROLE"))
+    {
+        let rest = toks.get(2..)?;
+        let third = rest.first()?;
+        if rest.len() == 1 && third.kind == TokenKind::Word && third.is_word(sql, "DEFAULT") {
+            return Some(SetRoleEffect::Default);
+        }
+        if third.kind == TokenKind::Word
+            && (third.is_word(sql, "NONE") || third.is_word(sql, "ALL"))
+        {
+            return Some(SetRoleEffect::Set(vec!["*".to_owned()]));
+        }
+        let roles = parse_role_usernames(sql, rest);
+        if !roles.is_empty() {
+            return Some(SetRoleEffect::Set(roles));
+        }
+        return None;
+    }
+    if toks.first().is_some_and(|t| t.is_word(sql, "DROP"))
+        && toks.get(1).is_some_and(|t| t.is_word(sql, "ROLE"))
+    {
+        let mut i = 2;
+        if toks.get(i).is_some_and(|t| t.is_word(sql, "IF"))
+            && toks.get(i + 1).is_some_and(|t| t.is_word(sql, "EXISTS"))
+        {
+            i += 2;
+        }
+        let roles = parse_role_usernames(sql, toks.get(i..)?);
+        if !roles.is_empty() {
+            return Some(SetRoleEffect::DropRoles(roles));
+        }
+    }
+    None
+}
+
 /// Transaction effect of a statement that succeeded on A.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnEffect {
@@ -2641,6 +2739,45 @@ mod tests {
                 "planner__cardinality__selectivity".into(),
                 "ct1".into()
             )]))
+        );
+    }
+
+    #[test]
+    fn show_grants_and_set_role_tracking() {
+        assert!(is_show_grants("SHOW GRANTS"));
+        assert!(is_show_grants("show grants for 'u1'@'%'"));
+        assert!(!is_show_grants("SHOW PRIVILEGES"));
+
+        assert!(shows_session_active_roles("SHOW GRANTS"));
+        assert!(shows_session_active_roles("SHOW GRANTS FOR CURRENT_USER"));
+        assert!(shows_session_active_roles("SHOW GRANTS FOR current_user()"));
+        assert!(!shows_session_active_roles(
+            "SHOW GRANTS FOR CURRENT_USER() USING otherrole"
+        ));
+        assert!(!shows_session_active_roles("SHOW GRANTS FOR 'tsg_u2'"));
+        assert!(!shows_session_active_roles(
+            "SHOW GRANTS FOR joe USING otherrole"
+        ));
+
+        assert_eq!(
+            set_role_effect("SET ROLE DEFAULT;"),
+            Some(SetRoleEffect::Default)
+        );
+        assert_eq!(
+            set_role_effect("SET ROLE NONE"),
+            Some(SetRoleEffect::Set(vec!["*".into()]))
+        );
+        assert_eq!(
+            set_role_effect("SET ROLE ALL EXCEPT `r1`"),
+            Some(SetRoleEffect::Set(vec!["*".into()]))
+        );
+        assert_eq!(
+            set_role_effect("SET ROLE tsg_r1, 'r2'@'localhost';"),
+            Some(SetRoleEffect::Set(vec!["tsg_r1".into(), "r2".into()]))
+        );
+        assert_eq!(
+            set_role_effect("DROP ROLE IF EXISTS r29473, 'r2'@'%';"),
+            Some(SetRoleEffect::DropRoles(vec!["r29473".into(), "r2".into()]))
         );
     }
 }

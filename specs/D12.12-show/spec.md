@@ -1,6 +1,6 @@
 # D12.12 SHOW 语句（新栈）：spec
 
-状态：维护者已确认切片方案（2026-12-08，`SHOW1A`、`SHOW1B`、`SHOW2` 已合并，`SHOW3`、`SHOW4` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
+状态：维护者已确认切片方案（2026-12-08，`SHOW1A`、`SHOW1B`、`SHOW2`、`SHOW3` 已合并，`SHOW4`、`SHOW5` 已完成）。基线：Go TiDB v8.5.8（`8b857efa2`）。
 依据：[CONSTITUTION.md](../../CONSTITUTION.md)（第一条 Go v8.5.8 是规格、第四条 3 边界桩、第五条 不支持就报错、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 3 边界桩、8 defer 顺序、9 共享计划不可变、11 生产调用方、13 原型冻结、15 WIP 上限）、[N1 spec](../exceptions/N1-plan-expr-repr/spec.md)（计划树表示）、[N2 spec](../exceptions/N2-session-split/spec.md)（执行器不持有会话）、[N13 spec](../exceptions/N13-shared-metadata/spec.md)（共享元数据只读）、[VS1 计划](../VS1-vertical-slice/plan.md) §4.3–§4.6（路由器与上一条语句状态）。任务表：[tasks.md](tasks.md)。
 
 ---
@@ -35,7 +35,7 @@
    - 进入 `*ast.ShowStmt` 时设置 `p.stmtTp = TypeShow`、`p.showTp = node.Tp`，并调用 `resolveShowStmt(node)`：
      - 若 `node.DBName == ""`：当 `node.Table != nil && node.Table.Schema.L != ""` 时设 `node.DBName = node.Table.Schema.O`，否则设 `node.DBName = CurrentDB`；
      - 否则（`node.DBName != ""`）若 `node.Table != nil && node.Table.Schema.L == ""`，则设 `node.Table.Schema = NewCIStr(node.DBName)`。
-     - `node.User != nil && node.User.CurrentUser` 分支：当前 Rust AST 尚未承载 `ShowStmt.User`（`SHOW CREATE USER` / `SHOW GRANTS FOR` 停在 `ShowStmt#7/#13`，在 `SHOW5` 补齐 `User` 字段时一并接入）。
+      - `node.User != nil && node.User.CurrentUser` 分支：`SHOW5` 已在 `ast::ShowStmt` 补齐 `user: Option<UserIdentity>` 与 `roles: Vec<RoleIdentity>`，并在 `Preprocessor::resolve_show_stmt` 将会话 `vars.user` 的 `username`、`hostname`、`auth_username`、`auth_hostname` 填入 `node.user`（对齐 `preprocess.go:1899-1908`）。
 2. **`ShowStmt.Accept` 子节点遍历顺序**（`pkg/parser/ast/dml.go:3528-3571`）：
    - 依次访问 `Table`、`Column`、`Pattern`、`Where`、`Limit`（同时在 `plan_cacheable_checker::Walker::stmt` 与 `statement_table_names` 中按相同顺序收集 `show.table` 与 `WHERE` 子查询中的表名，供会话在同步规划前预热 `InfoSchema` SIEVE 表缓存）。
    - 访问 `Table` 时触发 `Leave` 中的 `handleTableName`（`preprocess.go:536-553, 1615`）：对不存在的表结合 `PrivilegeManager` 按 `TypeShow`（`AllPrivMask`）做缺失表防探测权限检查（`1142` vs `1146`，裁定 `R31`），成功后将 `TableNameW` 写入 `ResolveContext`。
@@ -169,6 +169,27 @@
 
 ---
 
+## 1.9 `SHOW5` 逐层核对（`D02.2`、`D04.1`、`D09.0`、`D09.16`、`D12.12`）
+
+1. **语法动作、`ShowStmt` 字段与 `Restore`**（`D02.1`、`D02.2`，`pkg/parser/parser.y:5140-5208, 9325, 9344`、`pkg/parser/ast/dml.go:3490-3526`）：
+   - `tools/parser-port/handport.py` 与 `crates/parser/grammar/tidb_typed.y` 同步移植 `ViewDefiner#0`、`Username#0..#3`（主机名经 `to_lowercase()` 归一化，缺省主机补 `"%"`，`CURRENT_USER` / `CURRENT_USER()` 构造 `current_user: true`）、`UsernameList`、`RolenameComposed`、`RolenameWithoutIdent`、`Rolename`、`RolenameList`、`UsingRoles` 以及 `ShowStmt#7`（`SHOW CREATE USER Username`）与 `ShowStmt#13`（`SHOW GRANTS FOR Username UsingRoles`）。
+   - `ShowStmt` 补齐 `pub user: Option<UserIdentity>` 与 `pub roles: Vec<RoleIdentity>`，并在 `ShowStmt::restore` 还原 `SHOW CREATE USER <user>` 与 `SHOW GRANTS [FOR <user> [USING <roles...>]]`（满足 `check_handport.py` 0 diff）。
+2. **预处理与计划构建**（`D09.0`、`D09.16`，`pkg/planner/core/{preprocess.go:1899-1908, planbuilder.go:5394, 6053, 6088}`）：
+   - `Preprocessor::resolve_show_stmt` 在 `user.current_user` 为真且会话存在 `vars.user` 时填入 `username`、`hostname`、`auth_username`、`auth_hostname`。
+   - `build_show_schema` 对 `ShowStmtType::Grants` 在 `s.user.is_some()` 时输出列名 `format!("Grants for {}", u.to_string())`（优先使用匹配权限记录的 `auth_username@auth_hostname`），无 `FOR` 子句时输出 `"Grants for User"`；对 `ShowStmtType::CreateUser` 输出 `format!("CREATE USER for {}", u.to_string())`（执行期在 `ExecutorBuilder::build_show` `open` 前停止于 `D12.12`，保证 `--new-stack=fallback` 无副作用回退）。
+   - `PlanBuilder::build_show` 将 `user` 与 `roles` 传入 `ShowContents`，并在 `ShowContents::memory_usage` 计入 `user.to_string().len()`。
+3. **权限格式化与角色检查**（`D04.1`，`pkg/privilege/privileges/{privileges.go:933-951, 1026-1036, cache.go:81, 1723-1968, 2119-2205}`）：
+   - `UserPrivileges::find_edge` 校验直接角色授予边（`role_graph[to_user].find`），缺失时输出与 Go 一致的 `log_error!("find role failed", "role" => ...)`。
+   - `UserPrivileges::show_grants` 与 `MySQLPrivilege::show_grants` 传入显式 `SQLMode`（`N2`）：
+     - 若用户名存在于 `mysql.user` 但无精确匹配主机（`!fully_match(user, host)`），立即返回空切片并由 `UserPrivileges::show_grants` 转成错误 `1141`（`ErrNonexistingGrant`）；若用户名不在 `mysql.user` 中，继续检查库/表/列/角色/动态权限表，全部为空时才报 `1141`；`root` 空权限兜底报 `'root'@'%'` 的 `1141`。
+     - 全局、库级（使用 `Priv2SetStr`）、表级（使用 `Priv2Str`）、列级（按 `AllColumnPrivs` 顺序聚合且列名排序转义，以 `", "` 连接）、角色授予（直接授予角色按 `'u'@'h'` 排序并以 `", "` 连接）、动态权限（按非 `WITH GRANT OPTION` 在前、`WITH GRANT OPTION` 在后分两行以 `","` 排序连接，且非 `grantable` 角色绝不覆盖已有的 `grantable == true`）逐段按 Go 排序规则输出，严格遵循 `ModeANSIQuotes` / 反引号标识符转义。
+4. **`ShowExec::fetch_show_grants`**（`D12.12`，`pkg/executor/show.go:1916-1957`）：
+   - 当 `user` 为 `None` 或 `user.current_user` 为真时，将目标用户归一化为 `(sess_auth_user, sess_auth_host)`，且在未显式指定 `USING` 时继承会话 `active_roles`。
+   - 查看其他用户权限（`sess_auth_user != target.username || sess_auth_host != target.hostname`）时校验当前会话在 `active_roles` 下对 `mysql` 库是否具备 `SelectPriv`，否则返回 `1044`（`ErrDBaccessDenied`）。
+   - 对 `roles` 中空主机补 `"%"` 并逐一调用 `checker.find_edge(r, &target_user)`，未直接授予时返回 `3530`（`ErrRoleNotGranted`）。
+
+---
+
 ## 2. 已知差异
 
 | 位置 | Go v8.5.8 行为 | tidb-rs 行为 | 原因与影响 |
@@ -190,6 +211,7 @@
 | `pkg/executor/show.go:301-382` | `fetchShowBind` 读取会话绑定（`!GlobalScope`）或全局绑定缓存（`GlobalScope`），按 `(UpdateTime, CreateTime)` 降序排序并通过 `visibleChecker` 过滤当前用户对已存在引用表缺少 `SelectPriv` 的绑定 | 只读节点不执行 `CREATE [SESSION] BINDING`，会话绑定恒为空集（混合集群测试由 `tools/ab` 在 `SESSION_BINDING` 生效连接上跳过 `SHOW [SESSION\|LOCAL] BINDINGS`，保留 `SHOW GLOBAL BINDINGS` 完整比对）；`SHOW GLOBAL BINDINGS` 在 `ExecutorBuilder::build_show` 即时扫描 `mysql.bind_info` 最新快照（消除 `bind_info_lease` 延迟，保留非 `deleted` 的 `enabled`/`disabled` 行与原始 `sql_digest`，并按 `Domain` 首次加载 `bind_info` 时锁定的时区解码 `TIMESTAMP(3)` 以严格复现 Go `sysSessionPool` 内部会话 `CommonGlobalLoaded` 行为），对未移植 DML AST 的 `BindSQL` 在 `open` 前安全停止于 `blocked("D12.12", ...)`（绝不跳过 `SelectPriv` 过滤） | 已移植查询与集合运算绑定在 11 列输出、排序、时间戳时区（含运行时 `SET GLOBAL time_zone` 变更后保持启动时区）与毫秒精度、表存在性及 `SelectPriv` 过滤、语法错误码与文案上与 Go 逐字节一致 |
 | `pkg/bindinfo/global_handle.go:240-279` | `LoadFromStorageToCache` 全量重载（`ADMIN RELOAD BINDINGS` 或重启）时对非通配绑定运行 `newBinding -> prepareHints`（`EXPLAIN FORMAT='hint' <bind_sql>`）；若被引用表已被 `DROP TABLE`，全量重载静默将该绑定丢出内存缓存（但重载前 Go 增量缓存及 `SHOW GLOBAL BINDINGS` 仍列出该行，`mysql.bind_info` 中仍为 `enabled`） | `tidb-rs` 始终一致列出 `mysql.bind_info` 中未删除且通过 `visibleChecker`（`!is.TableExists` 放行，`pkg/executor/show.go:317`）的绑定行，不在重载期因被删表静默丢弃 | Go 全量重载前后自身不一致；已登记上游陷阱 `#938` 待维护者/负责人裁定是否保留一致行为或模拟 `prepareHints` 丢弃 |
 | `pkg/executor/show_stats.go:265-527` | `SHOW STATS_{HISTOGRAMS, BUCKETS, TOPN}` 直接展示当前实例内存 `StatsCache`（`lite-init-stats = true` 下 `SHOW STATS_HISTOGRAMS` 包含写节点 DML/`ANALYZE` 触发 `PseudoTable` 留下的 `allEvicted` 行及 `Bounds.CopyConstruct` 非确定性 `nullBitmap`/`data` 容量字节数，`SHOW STATS_{BUCKETS, TOPN}` 仅输出该实例已触发 `SyncLoad` 的列/索引） | 单节点及双端同步 `SyncLoad` 场景与 Go 逐项一致；混合集群 `tools/ab` 将 `SHOW STATS_HISTOGRAMS` 归为 `instance-local stats cache` 跳过，对 `SHOW STATS_{TOPN, BUCKETS}` 仅在目标表发生过 `A` 侧独占 `SyncLoad`（`B` 未执行或返回 `1235`）且尚未被 `ANALYZE` / `TRUNCATE` / `DROP` 重置时跳过，其余场景保留双端完整比对 | 实例私有内存缓存边界，待相关查询边界（如 `D09.1` 虚拟生成列）移植后自动纳入 `SHOW STATS_{TOPN, BUCKETS}` 比对 |
+| `pkg/executor/show.go:1922-1929` | `SHOW GRANTS` 与无 `USING` 的 `SHOW GRANTS FOR CURRENT_USER [()]` 默认合并当前会话内存 `SessionVars.ActiveRoles`（含会话内 `SET ROLE` 动态切换） | 登录默认角色（`mysql.default_roles`）与显式 `USING <role>` 双端完全一致；因只读节点尚未移植 `SET ROLE`（`D12.15`，`tools/ab` 按 `Class::Write` 仅发往 `A`），混合集群 `tools/ab` 在连接发生过未重置的 `A` 侧 `SET ROLE`（且相关角色未被 `DROP ROLE` 移除）期间对隐式读取会话活跃角色的 `SHOW GRANTS` 归为 `session-local active roles` 跳过，显式 `SHOW GRANTS FOR <user>` 与 `USING` 保留双端完整比对 | 写节点会话专属 `SET ROLE` 状态，待 `D12.15` 移植并迁入 `Class::Session` 后自动纳入比对 |
 
 ---
 
@@ -246,6 +268,7 @@
 - `D11.2`：统计信息存储读取与按需加载
 - `D12.0`：执行器基础接口与语句标签
 - `D12.12`：`SHOW`、`EXPLAIN`、`SIMPLE` 等只读语句执行器
+- `D12.15`：`SET ROLE` 等权限与会话管理 `SimpleExec` 执行器
 - `D13.2`：SQL 执行计划绑定（`mysql.bind_info`）
 - `N1`：计划树与表达式树 Arena 表示（`specs/exceptions/N1-plan-expr-repr/spec.md`）
 - `N2`：会话状态拆分，执行器不持有会话（`specs/exceptions/N2-session-split/spec.md`）

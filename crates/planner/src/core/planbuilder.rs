@@ -2017,7 +2017,7 @@ pub fn convert2_output_schemas_and_names(
 }
 
 /// buildShowSchema builds column info for ShowStmt including column name and type.
-// go: buildShowSchema L2 (ShowCreateUser/ShowGrants User waits for ShowStmt.User in D02.2; ShowRegions/ShowDistributions stop in buildShow)
+// go: buildShowSchema L2 (ShowRegions/ShowDistributions stop in buildShow)
 pub fn build_show_schema(
     s: &tidb_parser::ast::ShowStmt,
     is_view: bool,
@@ -2198,7 +2198,11 @@ pub fn build_show_schema(
         T::CreateResourceGroup => {
             names = strs(&["Resource_Group", "Create Resource Group"]);
         }
-        T::CreateUser => {}
+        T::CreateUser => {
+            if let Some(u) = &s.user {
+                names = vec![format!("CREATE USER for {}", u.to_string())];
+            }
+        }
         T::CreateView => {
             names = strs(&[
                 "View",
@@ -2211,7 +2215,12 @@ pub fn build_show_schema(
             names = strs(&["Database", "Create Database"]);
         }
         T::Grants => {
-            names = strs(&["Grants for User"]);
+            if let Some(u) = &s.user {
+                names = vec![format!("Grants for {}", u.to_string())];
+            } else {
+                // Don't know the name yet, so just say "user"
+                names = strs(&["Grants for User"]);
+            }
         }
         T::Index => {
             names = strs(&[
@@ -2751,8 +2760,8 @@ impl<'ast> PlanBuilder<'ast> {
             index_name: CIStr::new(&show.index_name.o),
             resource_group_name: show.resource_group_name.clone(),
             flag: 0,
-            user: None,
-            roles: Vec::new(),
+            user: show.user.as_deref().cloned(),
+            roles: show.roles.clone(),
             full: show.full,
             if_not_exists: show.if_not_exists,
             global_scope: show.global_scope,
