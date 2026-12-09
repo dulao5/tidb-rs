@@ -122,14 +122,14 @@
 
 ## 5. 已知差异与宪章第九条核对
 
-### 5.1 Go v8.5.8 `NewHandleHeap` 在 `ORDER BY ... LIMIT > 1024` 静默丢行（宪章 Art. 9.3，`upstream-pitfall` + `go-bug-fixed`）
+### 5.1 Go v8.5.8 `NewHandleHeap` 在 `ORDER BY ... LIMIT > 1024` 静默丢行（`dulao5/tidb-rs#988`，宪章 Art. 9.3，`upstream-pitfall` + `go-bug-fixed`）
 
 - **Go 源码根因**：`pkg/executor/index_merge_reader.go:1077` 在 `NewHandleHeap` 中写 `requiredCnt = min(1024, pushedLimit.Count + pushedLimit.Offset)`（注释意图仅为预分配上限 `// Pre-allocate up to 1024 to avoid oom`），却将该截断后的 `requiredCnt` 存入 `handleHeap.requiredCnt`，随后 `fetchLoopUnionWithOrderBy`（`index_merge_reader.go:1149`）依据 `taskHeap.Len() > int(taskHeap.requiredCnt)` 弹出堆顶元素，导致任何 `Offset + Count > 1024` 的保序 IndexMerge 查询都会静默截断为最多 1024 行（当 `Offset >= 1024` 时直接返回 0 行）。
-- **Go TiDB `v8.5.8` 实机复现**（`/home/admin/.tiup/components/tidb/v8.5.8/tidb-server --store=unistore`，2000 行表 `t(id PK, a, b, c, KEY idx_a(a), KEY idx_b(b))`，全部行满足 `a = 1 OR b = 1`，已 `ANALYZE TABLE t`）：
+- **Go TiDB `v8.5.8` 实机复现**（`/home/admin/.tiup/components/tidb/v8.5.8/tidb-server --store=unistore`，2000 行表 `t(id PK, a, b, c, KEY idx_a(a), KEY idx_b(b))`，全部行满足 `a = 1 OR b = 1`，已 `ANALYZE TABLE t`；完整复现步骤见 `dulao5/tidb-rs#988`）：
   - `SELECT /*+ USE_INDEX_MERGE(t, idx_a, idx_b) */ id FROM t WHERE a = 1 OR b = 1 ORDER BY id LIMIT 1200`：**Go IndexMerge 返回 `1024` 行**；同查询加 `NO_INDEX_MERGE()` 返回 **`1200` 行**（静默丢失 176 行）。
   - `... ORDER BY id LIMIT 100 OFFSET 1000`：**Go IndexMerge 返回 `24` 行**；`NO_INDEX_MERGE()` 返回 **`100` 行**（静默丢失 76 行）。
   - `... ORDER BY id LIMIT 10 OFFSET 1024`：**Go IndexMerge 返回 `0` 行**；`IGNORE_INDEX(t, idx_a, idx_b)` 返回 **`10` 行**（结果全丢）。
-- **Rust 处理（宪章 Art. 1.2 & Art. 9.3）**：将预分配容量 `pre_alloc = required_cnt.min(1024)` 与堆逻辑上限 `required_cnt = offset.saturating_add(count)` 分离，返回与 Go `NO_INDEX_MERGE()` 及 MySQL 一致的正确结果。实施 `IM2` 前提交 `upstream-pitfall` + `go-bug-fixed` issue 请维护者确认，并在 `docs/testing/rulings.toml` 登记 `approver = "pending-owner"`（随每日汇总交负责人确认/否决，不阻塞实现；`plane = "rows"`，`rulings_pushdown.tsv` `-` / `none`，纯 TiDB 侧归并堆逻辑，不改变 TiKV 下推）。
+- **Rust 处理与裁定依赖（宪章 Art. 1.2 & Art. 9.3）**：`IM2` 中保序 `IndexMerge` 在 `OFFSET + COUNT > 1024` 时不截断于 1024 行的行为**依赖于 `dulao5/tidb-rs#988` 的 Art. 9.3 维护者确认与对应 `docs/testing/rulings.toml` 偏离裁定**。获确认后，`OrderByUnionCore` 将预分配容量 `pre_alloc = required_cnt.min(1024)` 与堆逻辑上限 `required_cnt = offset.saturating_add(count)` 分离，返回与 Go `NO_INDEX_MERGE()` 及 MySQL 一致的正确结果，并在 `IM2` PR 中随裁定（`plane = "rows"`、`approver = "pending-owner"`，`rulings_pushdown.tsv` `-` / `none`，纯 TiDB 侧归并堆逻辑，不改变 TiKV 下推）一同合入；若裁定未获批准则回退为保持 Go v8.5.8 1024 截断行为。
 
 ### 5.2 Go v8.5.8 `IndexMergeRuntimeStat.Merge` `WaitTime` 自加翻倍笔误（`index_merge_reader.go:2100`）
 
