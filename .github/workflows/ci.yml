@@ -151,6 +151,13 @@ jobs:
         env:
           TZ: America/Sao_Paulo
         run: cargo test --locked -p tidb-executor --test govec_fastplan_uidx
+      - name: test (govec_timefuncs + tz_local, non-UTC TZ)
+        if: runner.os == 'Linux'
+        env:
+          TZ: America/Sao_Paulo
+        run: |
+          cargo test --locked -p tidb-expression --test govec_timefuncs
+          cargo test --locked -p tidb-expression builtin_time
       - name: test (release-checked, Go-ported crates)
         env:
           TIDB_TYPES_FUZZ_ITERS: "500000000"

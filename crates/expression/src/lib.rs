@@ -38,6 +38,7 @@ pub mod builtin_registry_blocks;
 mod builtin_registry_gen;
 pub mod builtin_string;
 pub mod builtin_time;
+pub mod builtin_time_literals;
 pub mod builtin_vec;
 pub mod byitem;
 pub mod chunk_executor;
