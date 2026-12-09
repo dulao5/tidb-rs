@@ -90,11 +90,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Virtual generated columns (table tg).
     ("missing D09.1", 18),
     ("plan D09.1", 6),
-    // The index join queries with an OR of constants on the next index column (7 queries, the
-    // seek-cost records added for the index join executors): they stop at the D10.7 boundary,
-    // as in govec_findbest.
-    ("missing D10.7", 28),
-    ("plan D10.7", 14),
     // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
     ("missing EXC.B", 18),
     ("plan EXC.B", 6),
@@ -582,6 +577,36 @@ fn dump(
                 cols(&new_schema(x.common_handle_cols.clone())),
             );
         }
+        PhysicalKind::IndexMergeReader => {
+            let x = any
+                .downcast_ref::<tidb_planner::core::physical_plans::PhysicalIndexMergeReader>()
+                .unwrap();
+            o.insert("virt".into(), virt(x.schema()));
+            let mut parts = Vec::with_capacity(x.partial_plans_flat.len());
+            let mut part_pbs = Vec::with_capacity(x.partial_plans_flat.len());
+            for pp in &x.partial_plans_flat {
+                if let Some(last) = pp.last() {
+                    parts.push(dump(ctx, bctx, &**last, false)?);
+                }
+                let pbs = pp
+                    .iter()
+                    .map(|p| pb(p.to_pb(bctx, TiKV)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                part_pbs.push(Value::Array(pbs));
+            }
+            o.insert("parts".into(), Value::Array(parts));
+            o.insert("partPbs".into(), Value::Array(part_pbs));
+            if let Some(tp) = x.table_plans.last() {
+                o.insert("tbl".into(), dump(ctx, bctx, &**tp, false)?);
+            }
+            let tbl_pbs = x
+                .table_plans
+                .iter()
+                .map(|tp| pb(tp.to_pb(bctx, TiKV)))
+                .collect::<Result<Vec<_>, _>>()?;
+            o.insert("tblPb".into(), Value::Array(tbl_pbs));
+            o.insert("acc".into(), acc(&*x.access_object(ctx)?));
+        }
         PhysicalKind::LocalIndexLookUp => {
             let x = any.downcast_ref::<PhysicalLocalIndexLookUp>().unwrap();
             o.insert(
@@ -799,6 +824,8 @@ enum Step {
     Index,
     LookupIndex,
     LookupTable,
+    MergePart(usize),
+    MergeTable,
     Child(usize),
 }
 
@@ -824,6 +851,21 @@ fn preorder(p: &dyn PhysicalPlan, path: &mut Vec<Step>, out: &mut Vec<Vec<Step>>
         }
         if let Some(tp) = r.table_plan.as_ref() {
             path.push(Step::LookupTable);
+            preorder(&**tp, path, out);
+            path.pop();
+        }
+    }
+    if let Some(r) = p
+        .as_any()
+        .downcast_ref::<tidb_planner::core::physical_plans::PhysicalIndexMergeReader>()
+    {
+        for (i, pp) in r.partial_plans.iter().enumerate() {
+            path.push(Step::MergePart(i));
+            preorder(&**pp, path, out);
+            path.pop();
+        }
+        if let Some(tp) = r.table_plan.as_ref() {
+            path.push(Step::MergeTable);
             preorder(&**tp, path, out);
             path.pop();
         }
@@ -870,6 +912,22 @@ fn node_at<'a>(p: &'a mut PhysicalPlanRef, path: &[Step]) -> &'a mut dyn Physica
             let r = node
                 .as_any_mut()
                 .downcast_mut::<PhysicalIndexLookUpReader>()
+                .unwrap();
+            r.table_plans.clear();
+            node_at(r.table_plan.as_mut().unwrap(), &path[1..])
+        }
+        Some(Step::MergePart(i)) => {
+            let r = node
+                .as_any_mut()
+                .downcast_mut::<tidb_planner::core::physical_plans::PhysicalIndexMergeReader>()
+                .unwrap();
+            r.partial_plans_flat.clear();
+            node_at(&mut r.partial_plans[*i], &path[1..])
+        }
+        Some(Step::MergeTable) => {
+            let r = node
+                .as_any_mut()
+                .downcast_mut::<tidb_planner::core::physical_plans::PhysicalIndexMergeReader>()
                 .unwrap();
             r.table_plans.clear();
             node_at(r.table_plan.as_mut().unwrap(), &path[1..])

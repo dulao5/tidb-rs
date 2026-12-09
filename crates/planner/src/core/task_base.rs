@@ -531,12 +531,44 @@ impl CopTask {
             }
         }
         let mut new_task = RootTask::default();
-        if self.idx_merge_part_plans.is_some() {
-            // glue: blocked-by:D10.1 (PhysicalIndexMergeReader is outside the first slice)
-            return Err(blocked(
-                "D10.1",
-                "convertToRootTask of an index merge (PhysicalIndexMergeReader)",
-            ));
+        if let Some(part_plans) = &self.idx_merge_part_plans {
+            // Run set_table_scan_to_table_row_id_scan BEFORE PhysicalIndexMergeReader::init so
+            // table_plan and flattened table_plans share the mutated PhysicalTableScan Arc (N1 §3.4).
+            let mut table_plan = self.table_plan.as_ref().map(Arc::clone);
+            if let Some(tp) = table_plan.as_mut() {
+                crate::core::task::set_table_scan_to_table_row_id_scan(tp);
+            }
+            let qb_offset = part_plans[0].query_block_offset();
+            let mut p = crate::core::physical_plans::PhysicalIndexMergeReader {
+                partial_plans: part_plans.clone(),
+                table_plan,
+                is_intersection_type: self.idx_merge_is_intersection,
+                access_mv_index: self.idx_merge_access_mv_index,
+                keep_order: self.keep_order,
+                ..Default::default()
+            }
+            .init(ctx, qb_offset);
+            p.plan_part_info = self.phys_plan_part_info.as_ref().map(Arc::clone);
+            let p_stats = p.stats_info().map(Arc::clone);
+            let p_ref: PhysicalPlanRef = Arc::new(p);
+            new_task.set_plan(Arc::clone(&p_ref));
+            if self.need_extra_proj {
+                let schema = self
+                    .origin_schema
+                    .as_ref()
+                    .expect("runtime error: invalid memory address or nil pointer dereference")
+                    .clone_schema();
+                let mut proj = PhysicalProjection {
+                    exprs: tidb_expression::column::column2_exprs(&schema.columns),
+                    ..Default::default()
+                }
+                .init(ctx, p_stats, qb_offset, Vec::new());
+                proj.set_schema(schema);
+                proj.set_children(vec![p_ref]);
+                new_task.set_plan(Arc::new(proj));
+            }
+            self.handle_root_task_conds(ctx, &mut new_task)?;
+            return Ok(new_task);
         }
         if self.index_plan.is_some() && self.table_plan.is_some() {
             new_task = crate::core::task::build_index_look_up_task(ctx, self);

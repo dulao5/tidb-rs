@@ -29,7 +29,7 @@ use tidb_base::kv;
 use tidb_base::mysql::has_unsigned_flag;
 use tidb_expression::util::{eliminate_no_precision_loss_cast, push_down_not};
 use tidb_expression::{Column, Expr, ExprRef};
-use tidb_model::{ExtraHandleID, TableInfo, TempTableLocal};
+use tidb_model::{ExtraHandleID, TableInfo};
 use tidb_parser::types::UnspecifiedLength;
 use tidb_sessionctx::ranger::types::{full_int_range, full_not_null_range, full_range};
 use tidb_statistics::table::PseudoVersion;
@@ -99,6 +99,11 @@ impl PathAliases {
         let mut pos = Vec::with_capacity(ds.possible_access_paths.len());
         let mut used = vec![false; ds.all_possible_access_paths.len()];
         for p in &ds.possible_access_paths {
+            if !p.partial_index_paths.is_empty() || !p.partial_alternative_index_paths.is_empty() {
+                // IndexMerge paths are generated fresh after `aliases.rebuild(ds)` in
+                // `generate_index_merge_path` and never appear in `all_possible_access_paths`.
+                continue;
+            }
             let found = ds
                 .all_possible_access_paths
                 .iter()
@@ -112,15 +117,10 @@ impl PathAliases {
                         && a.partial_index_paths.is_empty()
                         && p.partial_index_paths.is_empty()
                 });
-            let Some(i) = found else {
-                // glue: blocked-by:D10.7 (an access path outside the list of all paths: index merge alternatives)
-                return Err(blocked(
-                    "D10.7",
-                    "an access path outside AllPossibleAccessPaths (index merge)",
-                ));
-            };
-            used[i] = true;
-            pos.push(i);
+            if let Some(i) = found {
+                used[i] = true;
+                pos.push(i);
+            }
         }
         Ok(PathAliases(pos))
     }
@@ -189,7 +189,7 @@ pub fn derive_stats4_data_source(
 
     // index merge path is generated from all conditions from ds based on ds.PossibleAccessPath.
     // we should renew ds.PossibleAccessPath to AllPossibleAccessPath once a new DS is generated.
-    generate_index_merge_path(ds, ctx)?;
+    crate::core::indexmerge_path::generate_index_merge_path(ds, ctx)?;
 
     // ds.SCtx().GetSessionVars().StmtCtx.EnableOptimizerDebugTrace: returned above.
     let total = ds.tbl_col_hists.as_ref().map_or(0, |h| h.realtime_count) as f64;
@@ -223,57 +223,6 @@ fn check_partial_indexes(ds: &DataSource) -> Result<(), Error> {
         ));
     }
     // 1. No partial index: we don't need to do anything.
-    Ok(())
-}
-
-/// `generateIndexMergePath` (`indexmerge_path.go`, block D10.7): the index merge paths. Go
-/// adds no path, and changes nothing visible, when index merge is not allowed, on a local
-/// temporary table, or when the conditions have no `OR`, no path is a multi-valued index and
-/// the statement has no index merge hint (the AND paths need hinted indexes, the OR paths
-/// an `OR` condition, the MV index paths an MV index). Every other case is a boundary.
-// glue: blocked-by:D10.7 (generateIndexMergePath: the index merge paths, outside the first slice)
-fn generate_index_merge_path(ds: &mut DataSource, ctx: &PlanCtx<'_>) -> Result<(), Error> {
-    let stmt_ctx = ctx.vars.stmt_ctx();
-    let has_index_merge_hint = !ds.index_merge_hints.is_empty();
-    let session_and_stmt_permission = (ctx.vars.get_enable_index_merge() || has_index_merge_hint)
-        && !stmt_ctx.stmt_hints.no_index_merge_hint;
-    if !session_and_stmt_permission {
-        if has_index_merge_hint {
-            ds.index_merge_hints.clear();
-            stmt_ctx.append_warning(Error::plain(
-                "IndexMerge is inapplicable or disabled. Got no_index_merge hint or tidb_enable_index_merge is off.",
-            ));
-        }
-        return Ok(());
-    }
-    if ds.table_info.temp_table_type == TempTableLocal {
-        if has_index_merge_hint {
-            ds.index_merge_hints.clear();
-            stmt_ctx.append_warning(Error::plain(
-                "IndexMerge is inapplicable or disabled. Cannot use IndexMerge on temporary table.",
-            ));
-        }
-        return Ok(());
-    }
-    if has_index_merge_hint {
-        return Err(blocked(
-            "D10.7",
-            "index merge paths (generateIndexMergePath)",
-        ));
-    }
-    let has_or = ds.all_conds.iter().any(|c| {
-        matches!(&**c, Expr::ScalarFunction(sf) if sf.func_name.l == tidb_expression::scalar_function::ast_func::LogicOr)
-    });
-    let has_mv_index = ds
-        .possible_access_paths
-        .iter()
-        .any(|p| p.index.as_ref().is_some_and(|i| i.mv_index));
-    if (has_or && ds.possible_access_paths.len() > 1) || has_mv_index {
-        return Err(blocked(
-            "D10.7",
-            "index merge paths (generateIndexMergePath)",
-        ));
-    }
     Ok(())
 }
 

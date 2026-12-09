@@ -272,6 +272,44 @@ pub type PrepareCols4MVIndexFn = fn(
 /// related functions together in the planner/core package. So we use this trick here to avoid the import cycle.
 pub static PrepareCols4MVIndex: OnceLock<PrepareCols4MVIndexFn> = OnceLock::new(); // N13-allow: Go package function variable, set once
 
+/// PrepareIdxColsAndUnwrapArrayType collects columns for an index and returns them as `Vec<Arc<Column>>`.
+/// If any column of them is an array type, we use its underlying `FieldType` in the returned `Column.ret_type`.
+/// If `check_only1_array_type_col` is true, we check if this index contains only one array type column.
+// go: pkg/planner/core/indexmerge_path.go PrepareIdxColsAndUnwrapArrayType L1
+pub fn prepare_idx_cols_and_unwrap_array_type(
+    table_info: &TableInfo,
+    idx_info: &IndexInfo,
+    tbl_cols_by_id: &HashMap<i64, Arc<tidb_expression::Column>>,
+    check_only1_array_type_col: bool,
+) -> (Vec<Arc<tidb_expression::Column>>, bool) {
+    let col_infos = table_info.columns.as_deref().unwrap_or(&[]);
+    let idx_cols_meta = idx_info.columns.as_deref().unwrap_or(&[]);
+    let mut idx_cols = Vec::with_capacity(idx_cols_meta.len());
+    let mut vir_col_num = 0usize;
+    for idx_col in idx_cols_meta {
+        let col_offset = idx_col.offset as usize;
+        let col_meta = &col_infos[col_offset];
+        let Some(col) = tbl_cols_by_id.get(&col_meta.id) else {
+            return (Vec::new(), false);
+        };
+        if col.ret_type.is_array() {
+            vir_col_num += 1;
+            let mut cloned = (**col).clone();
+            let mut array_ft = cloned.ret_type.array_type();
+            array_ft.set_charset(tidb_parser::gocharset::CharsetBin);
+            array_ft.set_collate(tidb_parser::gocharset::CollationBin);
+            cloned.ret_type = Arc::new(array_ft);
+            idx_cols.push(Arc::new(cloned));
+        } else {
+            idx_cols.push(Arc::clone(col));
+        }
+    }
+    if check_only1_array_type_col && vir_col_num != 1 {
+        return (Vec::new(), false);
+    }
+    (idx_cols, true)
+}
+
 /// HistColl is a collection of histograms. It collects enough information for plan to calculate the selectivity.
 #[derive(Clone, Debug, Default)]
 pub struct HistColl {
@@ -635,9 +673,10 @@ impl HistColl {
             new_idx_hist_map.insert(idx_hist.histogram.id, Arc::clone(idx_hist));
             idx2_columns.insert(idx_hist.histogram.id, ids);
             if idx_info.mv_index {
-                let Some(prepare) = PrepareCols4MVIndex.get() else {
-                    return Err(tidb_base::blocked::blocked("D10.7", "PrepareCols4MVIndex"));
-                };
+                let prepare = PrepareCols4MVIndex
+                    .get()
+                    .copied()
+                    .unwrap_or(prepare_idx_cols_and_unwrap_array_type);
                 let (cols, ok) = prepare(tbl_info, idx_info, &col_info_id2_col, true);
                 if ok {
                     mv_idx2_columns.insert(*id, cols);
@@ -1295,4 +1334,138 @@ pub fn check_analyze_ver_on_table(tbl: &Table, version: &mut isize) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod prepare_idx_cols_tests {
+    use super::*;
+    use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+
+    #[test]
+    fn prepare_idx_cols_unwraps_array_type_and_checks_count() {
+        let mut int_ft = FieldType::default();
+        int_ft.set_type(tidb_base::mysql::TypeLong);
+        let mut arr_ft = FieldType::default();
+        arr_ft.set_type(tidb_base::mysql::TypeLong);
+        arr_ft.set_array(true);
+        arr_ft.set_charset("utf8mb4");
+        arr_ft.set_collate("utf8mb4_bin");
+
+        let tbl = TableInfo {
+            id: 1,
+            columns: Some(vec![
+                Arc::new(ColumnInfo {
+                    id: 1,
+                    name: CIStr::new("a"),
+                    offset: 0,
+                    field_type: int_ft.clone(),
+                    state: StatePublic,
+                    ..Default::default()
+                }),
+                Arc::new(ColumnInfo {
+                    id: 2,
+                    name: CIStr::new("arr1"),
+                    offset: 1,
+                    field_type: arr_ft.clone(),
+                    state: StatePublic,
+                    ..Default::default()
+                }),
+                Arc::new(ColumnInfo {
+                    id: 3,
+                    name: CIStr::new("arr2"),
+                    offset: 2,
+                    field_type: arr_ft.clone(),
+                    state: StatePublic,
+                    ..Default::default()
+                }),
+            ]),
+            ..Default::default()
+        };
+        let mut cols_by_id: HashMap<i64, Arc<tidb_expression::Column>> = HashMap::new();
+        cols_by_id.insert(
+            1,
+            Arc::new(tidb_expression::Column {
+                id: 1,
+                unique_id: 1,
+                ret_type: Arc::new(int_ft),
+                ..Default::default()
+            }),
+        );
+        cols_by_id.insert(
+            2,
+            Arc::new(tidb_expression::Column {
+                id: 2,
+                unique_id: 2,
+                ret_type: Arc::new(arr_ft.clone()),
+                ..Default::default()
+            }),
+        );
+        cols_by_id.insert(
+            3,
+            Arc::new(tidb_expression::Column {
+                id: 3,
+                unique_id: 3,
+                ret_type: Arc::new(arr_ft),
+                ..Default::default()
+            }),
+        );
+
+        let idx_one_arr = IndexInfo {
+            id: 1,
+            mv_index: true,
+            columns: Some(vec![
+                IndexColumn {
+                    name: CIStr::new("a"),
+                    offset: 0,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("arr1"),
+                    offset: 1,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let (cols, ok) =
+            prepare_idx_cols_and_unwrap_array_type(&tbl, &idx_one_arr, &cols_by_id, true);
+        assert!(ok);
+        assert_eq!(cols.len(), 2);
+        assert!(!cols[1].ret_type.is_array());
+        assert_eq!(
+            cols[1].ret_type.get_charset(),
+            tidb_parser::gocharset::CharsetBin
+        );
+        assert_eq!(
+            cols[1].ret_type.get_collate(),
+            tidb_parser::gocharset::CollationBin
+        );
+
+        // Two array columns fail check_only1_array_type_col=true, pass when false.
+        let idx_two_arr = IndexInfo {
+            id: 2,
+            mv_index: true,
+            columns: Some(vec![
+                IndexColumn {
+                    name: CIStr::new("arr1"),
+                    offset: 1,
+                    ..Default::default()
+                },
+                IndexColumn {
+                    name: CIStr::new("arr2"),
+                    offset: 2,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert!(!prepare_idx_cols_and_unwrap_array_type(&tbl, &idx_two_arr, &cols_by_id, true).1);
+        assert!(prepare_idx_cols_and_unwrap_array_type(&tbl, &idx_two_arr, &cols_by_id, false).1);
+
+        // Missing column returns false.
+        cols_by_id.remove(&2);
+        assert!(!prepare_idx_cols_and_unwrap_array_type(&tbl, &idx_one_arr, &cols_by_id, false).1);
+    }
 }

@@ -20,6 +20,8 @@ pub mod hint_utils;
 pub mod index_join_path;
 #[cfg(test)]
 mod index_join_tests;
+pub mod indexmerge_path;
+pub mod indexmerge_unfinished_path;
 pub mod initialize;
 pub mod joinorder;
 pub mod logical_plan_builder;

@@ -562,12 +562,66 @@ fn attach2_task_limit(
             }
             t = cop.convert_to_root_task(ctx)?;
             sunk = sink_into_index_look_up(ctx, limit, &mut t);
+        } else if !cop.idx_merge_is_intersection {
+            // We only support push part of the order prop down to index merge build case.
+            if cop.root_task_conds.is_empty() {
+                // For double read which requires order being kept, the limit cannot be pushed down to the table side,
+                // because handles would be reordered before being sent to table scan.
+                if cop.index_plan_finished && !cop.keep_order {
+                    // when the index plan is finished and index plan is not ordered, sink the limit to the index merge table side.
+                    t = suspend_limit_above_table_plan(ctx, limit, &mut cop, &new_partition_by)?;
+                } else if !cop.index_plan_finished {
+                    // cop.indexPlanFinished = false indicates the table side is a pure table-scan, sink the limit to the index merge index side.
+                    let new_count = limit.offset.wrapping_add(limit.count);
+                    let part_plans = cop.idx_merge_part_plans.take().unwrap_or_default();
+                    let mut limit_children = Vec::with_capacity(part_plans.len());
+                    for partial_scan in part_plans {
+                        let child_profile = stats_of(partial_scan.as_ref());
+                        let stats = derive_limit_stats(child_profile, new_count as f64);
+                        let mut pushed_down_limit = PhysicalLimit {
+                            partition_by: new_partition_by.clone(),
+                            count: new_count,
+                            ..Default::default()
+                        }
+                        .init(
+                            ctx,
+                            Some(Arc::new(stats)),
+                            limit.query_block_offset(),
+                            Vec::new(),
+                        );
+                        pushed_down_limit.set_schema(partial_scan.schema().clone_schema());
+                        pushed_down_limit.set_children(vec![partial_scan]);
+                        limit_children.push(Arc::new(pushed_down_limit) as PhysicalPlanRef);
+                    }
+                    cop.idx_merge_part_plans = Some(limit_children);
+                    t = cop.convert_to_root_task(ctx)?;
+                    sunk = sink_into_index_merge(ctx, limit, &mut t);
+                } else {
+                    // when there are some limitations, just sink the limit upon the index merge reader.
+                    t = cop.convert_to_root_task(ctx)?;
+                    sunk = sink_into_index_merge(ctx, limit, &mut t);
+                }
+            } else {
+                // when there are some root conditions, just sink the limit upon the index merge reader.
+                t = cop.convert_to_root_task(ctx)?;
+                sunk = sink_into_index_merge(ctx, limit, &mut t);
+            }
         } else {
-            // glue: blocked-by:D10.1 (the limit push down into an index merge reader; index merge is outside the first slice)
-            return Err(blocked(
-                "D10.1",
-                "PhysicalLimit.Attach2Task on an index merge (sinkIntoIndexMerge)",
-            ));
+            // cop.idx_merge_is_intersection == true:
+            // In the index merge with intersection case, only the limit can be pushed down to the index merge table side.
+            if cop.root_task_conds.is_empty() {
+                if cop.index_plan_finished {
+                    // indicates the table side is not a pure table-scan, so we could only append the limit upon the table plan.
+                    t = suspend_limit_above_table_plan(ctx, limit, &mut cop, &new_partition_by)?;
+                } else {
+                    t = cop.convert_to_root_task(ctx)?;
+                    sunk = sink_into_index_merge(ctx, limit, &mut t);
+                }
+            } else {
+                // Otherwise, suspend the limit out of index merge reader.
+                t = cop.convert_to_root_task(ctx)?;
+                sunk = sink_into_index_merge(ctx, limit, &mut t);
+            }
         }
     } else if let Task::Mpp(mpp) = &t {
         let new_count = limit.offset.wrapping_add(limit.count);
@@ -777,6 +831,198 @@ fn sink_into_index_look_up(ctx: &PlanCtx<'_>, limit: &PhysicalLimit, t: &mut Tas
     }
 
     true
+}
+
+/// Helper matching the `suspendLimitAboveTablePlan` closure in `PhysicalLimit.Attach2Task`.
+// go-part: PhysicalLimit.Attach2Task (suspendLimitAboveTablePlan)
+fn suspend_limit_above_table_plan(
+    ctx: &PlanCtx<'_>,
+    limit: &PhysicalLimit,
+    cop: &mut CopTask,
+    new_partition_by: &[SortItem],
+) -> Result<Task, Error> {
+    let new_count = limit.offset.wrapping_add(limit.count);
+    let child = cop
+        .table_plan
+        .take()
+        .expect("runtime error: invalid memory address or nil pointer dereference");
+    let child_profile = stats_of(child.as_ref());
+    // but "regionNum" is unknown since the copTask can be a double read, so we ignore it now.
+    let stats = derive_limit_stats(child_profile, new_count as f64);
+    let mut pushed_down_limit = PhysicalLimit {
+        partition_by: new_partition_by.to_vec(),
+        count: new_count,
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        Some(Arc::new(stats)),
+        limit.query_block_offset(),
+        Vec::new(),
+    );
+    pushed_down_limit.set_schema(child.schema().clone_schema());
+    pushed_down_limit.set_children(vec![child]);
+    cop.table_plan = Some(Arc::new(pushed_down_limit));
+    cop.convert_to_root_task(ctx)
+}
+
+/// `sinkIntoIndexMerge`.
+///
+/// Matches Go `task.go:801-852`: embeds `PushedDownLimit` on `PhysicalIndexMergeReader` when
+/// `tablePlan` is a pure `*PhysicalTableScan` (leaving `ts.StatsInfo()` unchanged, as Go's
+/// lines 825-832 compare `ts.StatsInfo()` against itself), and wraps in an extra
+/// `PhysicalProjection` whenever any output column differs by `EqualColumn`.
+// go: PhysicalLimit.sinkIntoIndexMerge L1 [M-CTX, M-PLAN]
+fn sink_into_index_merge(ctx: &PlanCtx<'_>, limit: &PhysicalLimit, t: &mut Task) -> bool {
+    let Task::Root(root) = t else {
+        panic!("interface conversion: base.Task is not *core.RootTask");
+    };
+    let is_proj;
+    let need_proj;
+    {
+        let plan = deref(root.get_plan());
+        let reader_ref: &crate::core::physical_plans::PhysicalIndexMergeReader = if let Some(r) =
+            plan.as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+        {
+            is_proj = false;
+            r
+        } else if plan.kind() == PhysicalKind::Projection {
+            is_proj = true;
+            let Some(r) = plan.children().first().and_then(|c| {
+                c.as_any()
+                    .downcast_ref::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+            }) else {
+                return false;
+            };
+            r
+        } else {
+            return false;
+        };
+        let Some(tp) = reader_ref.table_plan.as_ref() else {
+            return false;
+        };
+        if tp.kind() != PhysicalKind::TableScan {
+            return false;
+        }
+        let root_schema = plan.schema();
+        let mut np = limit.schema().len() != root_schema.len();
+        if !np {
+            for i in 0..limit.schema().len() {
+                if !limit.schema().columns[i]
+                    .equal_column(&Expr::Column(Column::clone(&root_schema.columns[i])))
+                {
+                    np = true;
+                    break;
+                }
+            }
+        }
+        need_proj = np;
+    }
+
+    let pushed_limit = crate::core::physical_plans::PushedDownLimit {
+        count: limit.count,
+        offset: limit.offset,
+    };
+    let apply_to_reader = |reader_plan: &mut PhysicalPlanRef| {
+        let reader = make_mut_plan(reader_plan)
+            .as_any_mut()
+            .downcast_mut::<crate::core::physical_plans::PhysicalIndexMergeReader>()
+            .expect("PhysicalIndexMergeReader");
+        reader.pushed_limit = Some(pushed_limit);
+    };
+    let root_plan = root.p.as_mut().expect("root plan");
+    if is_proj {
+        let mut child = Arc::clone(&root_plan.children()[0]);
+        apply_to_reader(&mut child);
+        make_mut_plan(root_plan).set_children(vec![child]);
+    } else {
+        apply_to_reader(root_plan);
+    }
+
+    if need_proj {
+        let limit_schema = limit.schema().clone_schema();
+        let mut extra_proj = PhysicalProjection {
+            exprs: tidb_expression::column2_exprs(&limit_schema.columns),
+            ..Default::default()
+        }
+        .init(
+            ctx,
+            limit.stats_info().map(Arc::clone),
+            limit.query_block_offset(),
+            Vec::new(),
+        );
+        extra_proj.set_schema(limit_schema);
+        // If the root.p is already a Projection. We left the optimization for the later Projection Elimination.
+        let prev = root.p.take().expect("root plan");
+        extra_proj.set_children(vec![prev]);
+        root.set_plan(Arc::new(extra_proj));
+    }
+    true
+}
+
+/// handleAdvisorySortItemsForIndexMerge handles TopN pushdown when IndexMerge
+/// has advisory sort items satisfaction info. It pushes Limit to partial paths that
+/// satisfy the sort order and TopN to those that do not, then keeps a root TopN
+/// for the final merge.
+// go: handleAdvisorySortItemsForIndexMerge L1 [M-CTX, M-PLAN]
+fn handle_advisory_sort_items_for_index_merge(
+    ctx: &PlanCtx<'_>,
+    p: PhysicalPlanRef,
+    top_n: &PhysicalTopN,
+    cop_task: &mut CopTask,
+) -> Result<Task, Error> {
+    let new_count = top_n.offset.wrapping_add(top_n.count);
+    let mut cols: Vec<Arc<Column>> = Vec::with_capacity(top_n.by_items.len());
+    for item in &top_n.by_items {
+        cols.extend(tidb_expression::util::extract_columns(&item.expr));
+    }
+    let mut new_partition_by: Vec<SortItem> = Vec::with_capacity(top_n.get_partition_by().len());
+    for expr in top_n.get_partition_by() {
+        new_partition_by.push(expr.clone_item());
+    }
+
+    let match_results = cop_task.idx_merge_part_plans_match_results.clone();
+    if let Some(part_plans) = cop_task.idx_merge_part_plans.as_mut() {
+        for (i, partial_plan) in part_plans.iter_mut().enumerate() {
+            if match_results.get(i).is_some_and(|r| r.matched()) {
+                // This partial path satisfies the sort order, push Limit.
+                let child_profile = stats_of(partial_plan.as_ref());
+                let stats = derive_limit_stats(child_profile, new_count as f64);
+                let mut pushed_down_limit = PhysicalLimit {
+                    count: new_count,
+                    partition_by: new_partition_by.clone(),
+                    ..Default::default()
+                }
+                .init(
+                    ctx,
+                    Some(Arc::new(stats)),
+                    top_n.query_block_offset(),
+                    Vec::new(),
+                );
+                pushed_down_limit.set_schema(partial_plan.schema().clone_schema());
+                pushed_down_limit.set_children(vec![Arc::clone(partial_plan)]);
+                *partial_plan = Arc::new(pushed_down_limit);
+            } else if PhysicalTopN::can_push_to_index_plan(Some(partial_plan), &cols) {
+                // This partial path does not satisfy the sort order, push TopN.
+                let pushed_top_n = top_n.get_pushed_down_top_n(ctx, Arc::clone(partial_plan));
+                *partial_plan = Arc::new(pushed_top_n);
+            }
+        }
+    }
+
+    // Push TopN to the table plan side if it exists.
+    if let Some(table_plan) = cop_task.table_plan.take() {
+        let pushed_top_n = top_n.get_pushed_down_top_n(ctx, table_plan);
+        cop_task.table_plan = Some(Arc::new(pushed_top_n));
+    }
+
+    // Keep the root TopN as the final merge layer.
+    let root_task = cop_task.convert_to_root_task(ctx)?;
+    if !top_n.get_partition_by().is_empty() {
+        return Ok(root_task);
+    }
+    Ok(attach_plan2_task(p, root_task))
 }
 
 /// Attach2Task implements PhysicalPlan interface.
@@ -1216,11 +1462,12 @@ fn attach2_task_top_n(
                 .iter()
                 .all(|r| r.matched());
             if !all_satisfy {
-                // glue: blocked-by:D10.1 (handleAdvisorySortItemsForIndexMerge; index merge is outside the first slice)
-                return Err(blocked(
-                    "D10.1",
-                    "PhysicalTopN.Attach2Task on an index merge with advisory sort items",
-                ));
+                return handle_advisory_sort_items_for_index_merge(
+                    ctx,
+                    Arc::clone(&p),
+                    top_n,
+                    cop_task,
+                );
             }
         }
         // If all columns in topN are from index plan, we push it to index plan, otherwise we finish the index plan and

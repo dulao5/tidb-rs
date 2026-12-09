@@ -30,8 +30,8 @@ use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
-    PhysicalTableScan,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalTableReader, PhysicalTableScan,
 };
 use tidb_planner::core::plan_cache::set_parameter_values_into_sctx;
 use tidb_planner::core::plan_cache_heap_size::{plan_cache_value_heap_size, plan_structure_hash};
@@ -257,6 +257,16 @@ fn pc_tree(p: &dyn PhysicalPlan) -> Value {
         if let Some(tp) = ilu.table_plans.last() {
             o.insert("tbl".into(), pc_tree(&**tp));
         }
+    } else if let Some(imr) = any.downcast_ref::<PhysicalIndexMergeReader>() {
+        let parts: Vec<Value> = imr
+            .partial_plans_flat
+            .iter()
+            .filter_map(|pp| pp.last().map(|p| pc_tree(&**p)))
+            .collect();
+        o.insert("parts".into(), Value::Array(parts));
+        if let Some(tp) = imr.table_plans.last() {
+            o.insert("tbl".into(), pc_tree(&**tp));
+        }
     }
     let kids = p.children().iter().map(|c| pc_tree(&**c)).collect();
     o.insert("children".into(), Value::Array(kids));
@@ -299,6 +309,12 @@ fn pc_dump_ranges(p: &dyn PhysicalPlan) -> Value {
             && let Some(ip) = ilu.index_plans.last()
         {
             walk(&**ip, out);
+        } else if let Some(imr) = any.downcast_ref::<PhysicalIndexMergeReader>() {
+            for pp in &imr.partial_plans_flat {
+                if let Some(p) = pp.last() {
+                    walk(&**p, out);
+                }
+            }
         }
         for c in n.children() {
             walk(&**c, out);
