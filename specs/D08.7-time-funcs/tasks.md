@@ -102,7 +102,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ---
 
-### TIME4：Unix 时间戳、时区转换与 `P1-1` `timeZone2int`（阻塞 #4 `unix_timestamp` 30）
+### TIME4：Unix 时间戳、时区转换与 `P1-1` `timeZone2int`（阻塞 #4 `unix_timestamp` 30，#1004 / tracker#260 已合入）
 
 - [x] **T4.1 Rust 实现（`crates/expression/src/builtin_time_tz.rs` + `builtin_time.rs` + `util.rs`）**
   - 函数类与辅助（34 个 D08.7 函数：`builtin_time.go` 22、`builtin_time_vec.go` 12 + `P1-1` 1 个 D08.12 函数）：
@@ -126,14 +126,14 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ### TIME5：时间戳与天数算术（`TIMESTAMPADD` / `TIMESTAMPDIFF` / `TIMESTAMP` / `DATEDIFF` / `FROM_DAYS` / `TO_DAYS` / `TO_SECONDS` / `LAST_DAY`）
 
-- [ ] **T5.1 Rust 实现（`crates/expression/src/builtin_time_arith.rs` + `eval/mod.rs`）**
+- [x] **T5.1 Rust 实现（`crates/expression/src/builtin_time_arith.rs` + `eval/mod.rs`）**
   - 函数类与辅助（48 个 Go 函数：`builtin_time.go` 30、`builtin_time_vec.go` 18）：
     - `timestampAddFunctionClass` / `builtinTimestampAddSig`（含 `resolveType`）、自由辅助 `addUnitToTime`、`validAddTime`、`validAddMonth`（注意 `time.Local` 与 `MONTH` 调 `core_time::add_date`）；
     - `timestampDiffFunctionClass` / `builtinTimestampDiffSig`；
     - `timestampFunctionClass` / `builtinTimestamp1ArgSig`、`builtinTimestamp2ArgsSig`（`eval/mod.rs` 新增 `SigExtra::Timestamp { is_float: bool }`，复用 `TIME2` `get_expression_fsp`）；
     - `dateDiffFunctionClass` / `builtinDateDiffSig`、`fromDaysFunctionClass` / `builtinFromDaysSig`、`toDaysFunctionClass` / `builtinToDaysSig`、`toSecondsFunctionClass` / `builtinToSecondsSig`（保留 `row` `InvalidZero` vs `vec` 省略差异）、`lastDayFunctionClass` / `builtinLastDaySig`。
   - 注册 8 个 `ast::*` 函数名。
-- [ ] **T5.2 PB 下推、向量与多时区测试**
+- [x] **T5.2 PB 下推、向量与多时区测试**
   - 重跑 `gen_pb_sigs.py` 消除 **7 个 PB 桩**：`TimestampAdd`、`TimestampDiff`、`DateDiff`、`FromDays`、`ToDays`、`ToSeconds`、`LastDay`（`distsql_builtin.rs` `-7`，`210 -> 203`）。
   - 更新 `govec_rewrite.rs:57`：`("D08.7", 10)` → `("D08.7", 8)`（`timestampdiff(day, g, i)`）。
   - `timefuncs` 追加 `arithbuild`（`TimestampAdd` 避开受宿主 `time.Local` 影响的历史 LMT/DST gap 日与 0001/9999 边界）+ `timeclone`；Rust 单测独立验证 `TimestampAdd` 在当前 `local()` 下对边界及 `TZ=America/Sao_Paulo` DST gap 的 warning/NULL 处理。
