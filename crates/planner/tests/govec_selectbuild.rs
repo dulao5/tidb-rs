@@ -71,8 +71,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// stands for. Set `GOVEC_SELECTBUILD_BLOCKED=1` to list the statements (except the built-in
 /// function families of D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Built-in function families not ported yet (ANY_VALUE, user variables, ...).
-    ("D08.9", 6),
+    // Built-in function families not ported yet (ANY_VALUE, ...).
+    ("D08.9", 4),
     // Virtual generated columns.
     ("D09.1", 2),
     // The lock operator (SELECT ... FOR UPDATE).
@@ -524,6 +524,35 @@ fn warns(vars: &SessionVars, h: &StaticWarnHandler) -> Vec<Value> {
     w
 }
 
+fn new_expr_ctx(
+    mode: i64,
+    wh: &Arc<StaticWarnHandler>,
+    user_vars: Arc<tidb_sessionctx::variable::uservars::UserVars>,
+) -> tidb_sessionctx::exprctx::ExprContextRef {
+    let static_sv = Arc::new(tidb_sessionctx::expropt::StaticExprSessionVars::new(
+        Arc::clone(&user_vars),
+        "utf8mb4".to_owned(),
+        "utf8mb4_bin".to_owned(),
+    ));
+    let ev = es::new_eval_context(vec![
+        // StmtCtx's type context (stmtctx.NewStmtCtxWithTimeZone: types.DefaultStmtFlags).
+        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
+        es::with_sql_mode(SQLMode(mode)),
+        es::with_location(Some(utc())),
+        es::with_current_db("test".to_owned()),
+        es::with_warn_handler(Some(Arc::clone(wh) as _)),
+        es::with_user_vars_reader(user_vars),
+        es::with_optional_property(vec![Arc::new(
+            tidb_sessionctx::expropt::new_session_vars_provider(static_sv),
+        )]),
+    ]);
+    es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+    ])
+}
+
 fn run(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     collate::set_new_collation_enabled_for_test(true);
     let sql = args[1].as_str().unwrap();
@@ -569,19 +598,7 @@ fn run(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let ev = es::new_eval_context(vec![
-        // StmtCtx's type context (stmtctx.NewStmtCtxWithTimeZone: types.DefaultStmtFlags).
-        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
-        es::with_sql_mode(SQLMode(mode)),
-        es::with_location(Some(utc())),
-        es::with_current_db("test".to_owned()),
-        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
-    ]);
-    let expr_ctx = es::new_expr_context(vec![
-        es::with_eval_ctx(ev),
-        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
-        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
-    ]);
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -712,18 +729,7 @@ fn run_aggop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let ev = es::new_eval_context(vec![
-        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
-        es::with_sql_mode(SQLMode(mode)),
-        es::with_location(Some(utc())),
-        es::with_current_db("test".to_owned()),
-        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
-    ]);
-    let expr_ctx = es::new_expr_context(vec![
-        es::with_eval_ctx(ev),
-        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
-        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
-    ]);
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
@@ -1071,18 +1077,7 @@ fn run_winop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let ev = es::new_eval_context(vec![
-        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
-        es::with_sql_mode(SQLMode(mode)),
-        es::with_location(Some(utc())),
-        es::with_current_db("test".to_owned()),
-        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
-    ]);
-    let expr_ctx = es::new_expr_context(vec![
-        es::with_eval_ctx(ev),
-        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
-        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
-    ]);
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
@@ -1444,18 +1439,7 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let ev = es::new_eval_context(vec![
-        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
-        es::with_sql_mode(SQLMode(mode)),
-        es::with_location(Some(utc())),
-        es::with_current_db("test".to_owned()),
-        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
-    ]);
-    let expr_ctx = es::new_expr_context(vec![
-        es::with_eval_ctx(ev),
-        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
-        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
-    ]);
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
@@ -1646,8 +1630,10 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// function class (D08.9) is ported, and the 2 window statements with a RANGE INTERVAL bound
 /// that build since DATE_ADD / DATE_SUB (the time functions, D08.7) are ported, and the 2
 /// and the 2 comment-style optimizer hint statements that build since planner hint wiring
-/// (D13.3), and the 2 IN-subquery statements that build since subquery rewriting (D09.6 PR 2a).
-const EXPECTED_R29_NORMALIZED: usize = 2559;
+/// (D13.3), and the 2 IN-subquery statements that build since subquery rewriting (D09.6 PR 2a),
+/// and the 2 `SELECT @x := 1 FROM t2` statements that build since user variables (`SetVar`) are
+/// ported.
+const EXPECTED_R29_NORMALIZED: usize = 2561;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {

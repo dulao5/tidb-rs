@@ -10,14 +10,16 @@
 //! context, user variables are an `Arc<UserVars>` with their own lock.
 //!
 //! `SessionVars` implements it for the session thread. The executor-side implementation
-//! (`Send + Sync`, built when a statement starts) comes with the session main flow (D05.3).
+//! (`Send + Sync`, built when a statement starts) lives in `tidb-session` (`SessionView`).
 //! Not yet in the view, because their types are not ported: the user identity
 //! (`auth.UserIdentity`, D04.1) and `CurrInsertValues` (`chunk.Row` of the INSERT being
 //! executed; the write path is X, kept for `VALUES()` in `ON DUPLICATE KEY UPDATE`).
-//! `tidb-expression` will take `&dyn ExprSessionVars` (defined here so the expression crate,
+//! `tidb-expression` takes `&dyn ExprSessionVars` (defined here so the expression crate,
 //! one rank above, does not depend on `SessionVars`).
 
 use std::sync::Arc;
+
+use tidb_types::datum::new_collation_string_datum;
 
 use super::session::SessionVars;
 use super::uservars::UserVars;
@@ -34,12 +36,28 @@ pub trait ExprSessionVars {
     /// `vars.SetLastInsertID` (`LAST_INSERT_ID(expr)`).
     // glue: N2 narrow interface method
     fn set_last_insert_id(&self, insert_id: u64);
-    /// `vars.GetUserVarVal` / `SetUserVarVal` / `GetUserVarType` go through the shared table.
+    /// `vars.GetUserVarVal` / `SetUserVarVal` / `GetUserVarType` / `SetUserVarType` go through
+    /// the shared table.
     // glue: N2 narrow interface method
     fn user_vars(&self) -> Arc<UserVars>;
     /// `vars.GetSystemVar` (`@@name` of session-only variables read at evaluation time).
     // glue: N2 narrow interface method
     fn get_system_var(&self, name: &str) -> (String, bool);
+    /// `vars.GetCharsetInfo` (`character_set_connection`, `collation_connection`).
+    // glue: N2 narrow interface method
+    fn get_charset_info(&self) -> (String, String);
+    /// `vars.SetStringUserVar` (`builtinSetStringVarSig.evalString`).
+    // glue: N2 narrow interface method
+    fn set_string_user_var(&self, name: &str, str_val: &[u8], collation: &str) {
+        let name = tidb_base::gostd::to_lower(name);
+        let coll = if !collation.is_empty() {
+            collation.to_owned()
+        } else {
+            self.get_charset_info().1
+        };
+        self.user_vars()
+            .set_user_var_val(&name, new_collation_string_datum(str_val.to_vec(), coll));
+    }
 }
 
 impl ExprSessionVars for SessionVars {
@@ -66,5 +84,15 @@ impl ExprSessionVars for SessionVars {
     // glue: N2 narrow interface
     fn get_system_var(&self, name: &str) -> (String, bool) {
         SessionVars::get_system_var(self, name)
+    }
+
+    // glue: N2 narrow interface
+    fn get_charset_info(&self) -> (String, String) {
+        SessionVars::get_charset_info(self)
+    }
+
+    // glue: N2 narrow interface
+    fn set_string_user_var(&self, name: &str, str_val: &[u8], collation: &str) {
+        SessionVars::set_string_user_var(self, name, str_val, collation);
     }
 }

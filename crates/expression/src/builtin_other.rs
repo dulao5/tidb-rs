@@ -841,3 +841,838 @@ pub static builtinRowSig: SigDesc = SigDesc {
     },
     args_fallback: crate::eval::ArgsFallback::OwnArgs(row_vec_eval_string),
 };
+
+// ---------------------------------------------------------------- setVarFunctionClass (user variables, D08.9)
+
+/// `setVarFunctionClass` (`ast.SetVar`, minArgs = 2, maxArgs = 2).
+pub struct SetVarFunctionClass {
+    base: BaseFunctionClass,
+}
+
+/// `funcs[ast.SetVar]`.
+pub static SET_VAR_CLASS: SetVarFunctionClass = SetVarFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::SetVar,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for SetVarFunctionClass {
+    // go: setVarFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let ectx = ctx.get_eval_ctx();
+        let arg1_tp = args[1].get_type(&*ectx);
+        let mut arg_tp = arg1_tp.eval_type();
+        let arg1_flen = arg1_tp.get_flen();
+        drop(ectx);
+        if matches!(arg_tp, ETTimestamp | ETDuration | ETJson) {
+            arg_tp = ETString;
+        }
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            arg_tp,
+            &[ETString, arg_tp],
+        )?;
+        Arc::make_mut(&mut bf.tp).set_flen_under_limit(arg1_flen);
+        let sig: &'static SigDesc = match arg_tp {
+            ETString => &builtinSetStringVarSig,
+            ETReal => &builtinSetRealVarSig,
+            ETDecimal => &builtinSetDecimalVarSig,
+            ETInt => &builtinSetIntVarSig,
+            ETDatetime => &builtinSetTimeVarSig,
+            _ => {
+                return Err(tidb_base::errors::new(format!(
+                    "unexpected types.EvalType {arg_tp:?}"
+                )));
+            }
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+// glue: helper converting raw variable name bytes to Go strings.ToLower
+#[inline]
+fn lower_var_name(raw: &[u8]) -> String {
+    tidb_base::gostd::to_lower(&String::from_utf8_lossy(raw))
+}
+
+// go: builtinSetStringVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinSetStringVarSig.evalString L1
+fn set_string_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let datum = b.args[1].eval(ctx, st, row)?;
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let res = datum.to_string()?;
+    let var_name = String::from_utf8_lossy(&var_name_bytes);
+    session_vars.set_string_user_var(&var_name, &res, datum.collation());
+    Ok(Some(res))
+}
+
+// go: builtinSetStringVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinSetStringVarSig.vecEvalString L1
+fn set_string_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let (buf0, buf1) = (args[0], args[1]);
+    result.reserve_string(n);
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let (_, collation) = session_vars.get_charset_info();
+    let user_vars = session_vars.user_vars();
+    for i in 0..n {
+        if buf0.is_null(i) || buf1.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        let res = buf1.get_string(i);
+        user_vars.set_user_var_val(
+            &var_name,
+            tidb_types::datum::new_collation_string_datum(res.to_vec(), collation.clone()),
+        );
+        result.append_string(res);
+    }
+    Ok(())
+}
+
+/// `builtinSetStringVarSig`.
+pub static builtinSetStringVarSig: SigDesc = SigDesc {
+    name: "builtinSetStringVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::String {
+        row: set_string_var_eval,
+        vec: set_string_var_vec,
+        args: &[ETString, ETString],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinSetRealVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinSetRealVarSig.evalReal L1
+fn set_real_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<f64>, Error> {
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let datum = b.args[1].eval(ctx, st, row)?;
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let res = datum.get_float64();
+    let var_name = lower_var_name(&var_name_bytes);
+    session_vars.user_vars().set_user_var_val(&var_name, datum);
+    Ok(Some(res))
+}
+
+// go: builtinSetRealVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinSetRealVarSig.vecEvalReal L1
+fn set_real_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let (buf0, buf1) = (args[0], args[1]);
+    result.resize_float64(n, false);
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let user_vars = session_vars.user_vars();
+    let mut out = rt::RealOut::new(result, n, &[]);
+    for i in 0..n {
+        if buf0.is_null(i) || buf1.is_null(i) {
+            out.set_null(i);
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        let res = buf1.get_float64(i);
+        user_vars.set_user_var_val(&var_name, tidb_types::datum::new_float64_datum(res));
+        out.set(i, res);
+    }
+    Ok(())
+}
+
+/// `builtinSetRealVarSig`.
+pub static builtinSetRealVarSig: SigDesc = SigDesc {
+    name: "builtinSetRealVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::Real {
+        row: set_real_var_eval,
+        vec: set_real_var_vec,
+        args: &[ETString, ETReal],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinSetDecimalVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinSetDecimalVarSig.evalDecimal L1
+fn set_decimal_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<tidb_types::mydecimal::MyDecimal>, Error> {
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let datum = b.args[1].eval(ctx, st, row)?;
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let res = *datum.get_mysql_decimal();
+    let var_name = lower_var_name(&var_name_bytes);
+    session_vars.user_vars().set_user_var_val(&var_name, datum);
+    Ok(Some(res))
+}
+
+// go: builtinSetDecimalVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinSetDecimalVarSig.vecEvalDecimal L1
+fn set_decimal_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let (buf0, buf1) = (args[0], args[1]);
+    result.resize_decimal(n, false);
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let user_vars = session_vars.user_vars();
+    let mut out = rt::DecimalOut::new(result, n, &[]);
+    for i in 0..n {
+        if buf0.is_null(i) || buf1.is_null(i) {
+            out.set_null(i);
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        let res = buf1.get_decimal(i);
+        user_vars.set_user_var_val(&var_name, tidb_types::datum::new_decimal_datum(res));
+        out.set(i, res);
+    }
+    Ok(())
+}
+
+/// `builtinSetDecimalVarSig`.
+pub static builtinSetDecimalVarSig: SigDesc = SigDesc {
+    name: "builtinSetDecimalVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::Decimal {
+        row: set_decimal_var_eval,
+        vec: set_decimal_var_vec,
+        args: &[ETString, ETDecimal],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinSetIntVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinSetIntVarSig.evalInt L1
+fn set_int_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<i64>, Error> {
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let datum = b.args[1].eval(ctx, st, row)?;
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let res = datum.get_int64();
+    let var_name = lower_var_name(&var_name_bytes);
+    session_vars.user_vars().set_user_var_val(&var_name, datum);
+    Ok(Some(res))
+}
+
+// go: builtinSetIntVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinSetIntVarSig.vecEvalInt L1
+fn set_int_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let (buf0, buf1) = (args[0], args[1]);
+    result.resize_int64(n, false);
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let user_vars = session_vars.user_vars();
+    let mut out = rt::IntOut::new(result, n, &[]);
+    for i in 0..n {
+        if buf0.is_null(i) || buf1.is_null(i) {
+            out.set_null(i);
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        let res = buf1.get_int64(i);
+        user_vars.set_user_var_val(&var_name, tidb_types::datum::new_int_datum(res));
+        out.set(i, res);
+    }
+    Ok(())
+}
+
+/// `builtinSetIntVarSig`.
+pub static builtinSetIntVarSig: SigDesc = SigDesc {
+    name: "builtinSetIntVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::Int {
+        row: set_int_var_eval,
+        vec: set_int_var_vec,
+        args: &[ETString, ETInt],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinSetTimeVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinSetTimeVarSig.evalTime L1
+fn set_time_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<tidb_types::time::Time>, Error> {
+    let session_vars = tidb_sessionctx::expropt::SessionVarsPropReader.get_session_vars(ctx)?;
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let datum = match b.args[1].eval(ctx, st, row) {
+        Ok(d) => d,
+        Err(err) => {
+            crate::errors::handle_invalid_time_error(ctx, err)?;
+            return Ok(None);
+        }
+    };
+    if datum.is_null() {
+        return Ok(None);
+    }
+    let res = datum.get_mysql_time();
+    let var_name = lower_var_name(&var_name_bytes);
+    session_vars.user_vars().set_user_var_val(&var_name, datum);
+    Ok(Some(res))
+}
+
+// glue: unused vec slot for non-vectorized Time user-var signatures (Go vectorized() == false)
+fn time_var_vec_unimplemented(
+    _b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _n: usize,
+    _args: &[&Column],
+    _result: &mut Column,
+) -> Result<(), Error> {
+    Err(crate::eval::base_vec_eval_error(ETDatetime))
+}
+
+/// `builtinSetTimeVarSig` (not vectorized in Go).
+pub static builtinSetTimeVarSig: SigDesc = SigDesc {
+    name: "builtinSetTimeVarSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: crate::eval::SigDrivers::Time {
+        row: set_time_var_eval,
+        vec: time_var_vec_unimplemented,
+        args: &[ETString, ETDatetime],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- GetVar family (user variables, D08.9)
+
+struct GetVarFunctionClass {
+    base: BaseFunctionClass,
+    tp: tidb_types::etc::FieldType,
+}
+
+impl GetVarFunctionClass {
+    // glue: constructor of embedded getVarFunctionClass
+    fn new(tp: tidb_types::etc::FieldType) -> Self {
+        Self {
+            base: BaseFunctionClass {
+                func_name: ast::GetVar,
+                min_args: 1,
+                max_args: 1,
+            },
+            tp,
+        }
+    }
+}
+
+/// `getStringVarFunctionClass`.
+struct GetStringVarFunctionClass(GetVarFunctionClass);
+
+impl GetStringVarFunctionClass {
+    // go: getStringVarFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.0.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.0.base.func_name, args, ETString, &[ETString])?;
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(self.0.tp.get_flen());
+        if !self.0.tp.get_charset().is_empty() {
+            tp.set_charset(self.0.tp.get_charset());
+            tp.set_collate(self.0.tp.get_collate());
+        }
+        Ok(bf.with_sig(&builtinGetStringVarSig))
+    }
+}
+
+/// `getIntVarFunctionClass`.
+struct GetIntVarFunctionClass(GetVarFunctionClass);
+
+impl GetIntVarFunctionClass {
+    // go: getIntVarFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.0.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.0.base.func_name, args, ETInt, &[ETString])?;
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(self.0.tp.get_flen());
+        tp.set_flag(self.0.tp.get_flag());
+        Ok(bf.with_sig(&builtinGetIntVarSig))
+    }
+}
+
+/// `getRealVarFunctionClass`.
+struct GetRealVarFunctionClass(GetVarFunctionClass);
+
+impl GetRealVarFunctionClass {
+    // go: getRealVarFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.0.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.0.base.func_name, args, ETReal, &[ETString])?;
+        Arc::make_mut(&mut bf.tp).set_flen(self.0.tp.get_flen());
+        Ok(bf.with_sig(&builtinGetRealVarSig))
+    }
+}
+
+/// `getDecimalVarFunctionClass`.
+struct GetDecimalVarFunctionClass(GetVarFunctionClass);
+
+impl GetDecimalVarFunctionClass {
+    // go: getDecimalVarFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.0.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.0.base.func_name,
+            args,
+            ETDecimal,
+            &[ETString],
+        )?;
+        Arc::make_mut(&mut bf.tp).set_flen_under_limit(self.0.tp.get_flen());
+        Ok(bf.with_sig(&builtinGetDecimalVarSig))
+    }
+}
+
+/// `getTimeVarFunctionClass`.
+struct GetTimeVarFunctionClass(GetVarFunctionClass);
+
+impl GetTimeVarFunctionClass {
+    // go: getTimeVarFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.0.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.0.base.func_name,
+            args,
+            ETDatetime,
+            &[ETString],
+        )?;
+        if self.0.tp.get_type() == mysql::TypeDatetime {
+            let mut fsp = self.0.tp.get_flen() - mysql::MaxDatetimeWidthNoFsp;
+            if fsp > 0 {
+                fsp -= 1;
+            }
+            bf.set_decimal_and_flen_for_datetime(fsp as i32);
+        } else {
+            bf.set_decimal_and_flen_for_date();
+        }
+        Ok(bf.with_sig(&builtinGetTimeVarSig))
+    }
+}
+
+/// BuildGetVarFunction builds a GetVar ScalarFunction from the Expression.
+// go: BuildGetVarFunction L1
+pub fn build_get_var_function(
+    ctx: &dyn BuildContext,
+    expr: ExprRef,
+    mut ret_type: tidb_types::etc::FieldType,
+) -> Result<ExprRef, Error> {
+    let args = vec![expr];
+    let mut f = match ret_type.eval_type() {
+        ETInt => GetIntVarFunctionClass(GetVarFunctionClass::new(ret_type.clone()))
+            .get_function(ctx, args)?,
+        ETDecimal => GetDecimalVarFunctionClass(GetVarFunctionClass::new(ret_type.clone()))
+            .get_function(ctx, args)?,
+        ETReal => GetRealVarFunctionClass(GetVarFunctionClass::new(ret_type.clone()))
+            .get_function(ctx, args)?,
+        ETDatetime => GetTimeVarFunctionClass(GetVarFunctionClass::new(ret_type.clone()))
+            .get_function(ctx, args)?,
+        _ => GetStringVarFunctionClass(GetVarFunctionClass::new(ret_type.clone()))
+            .get_function(ctx, args)?,
+    };
+    let builtin_ret_tp = f.get_ret_tp();
+    if builtin_ret_tp.get_type() != mysql::TypeUnspecified
+        || ret_type.get_type() == mysql::TypeUnspecified
+    {
+        ret_type = builtin_ret_tp.clone();
+    }
+    let sf = crate::scalar_function::ScalarFunction::new(ast::GetVar, ret_type, f);
+    Ok(convert_readonly_var_to_const(ctx, sf))
+}
+
+/// convertReadonlyVarToConst tries to convert the readonly user variables to constants.
+// go: convertReadonlyVarToConst L1
+fn convert_readonly_var_to_const(
+    ctx: &dyn BuildContext,
+    get_var: crate::scalar_function::ScalarFunction,
+) -> ExprRef {
+    let Some(Expr::Constant(arg0)) = get_var.get_args().first().map(|e| e.as_ref()) else {
+        return Arc::new(Expr::ScalarFunction(get_var));
+    };
+    if arg0.deferred_expr.is_some() {
+        return Arc::new(Expr::ScalarFunction(get_var));
+    }
+    let var_name = String::from_utf8_lossy(arg0.value.get_bytes()).into_owned();
+    if !ctx.is_readonly_user_var(&var_name) {
+        return Arc::new(Expr::ScalarFunction(get_var));
+    }
+    let ret_type = get_var.ret_type().clone();
+    let sf_expr: ExprRef = Arc::new(Expr::ScalarFunction(get_var));
+    let ectx = ctx.get_eval_ctx();
+    let mut v = match sf_expr.eval(&*ectx, &EvalState::default(), Row::default()) {
+        Ok(v) => v,
+        Err(_) => return sf_expr,
+    };
+    if let Some(d) = ectx.get_user_vars_reader().get_user_var_val(&var_name)
+        && d.kind() == tidb_types::datum::KindBinaryLiteral
+    {
+        let bytes = v.get_bytes().to_vec();
+        v.set_binary_literal(tidb_types::binary_literal::BinaryLiteral(bytes));
+    }
+    Arc::new(Expr::Constant(crate::constant::Constant::new(v, ret_type)))
+}
+
+// go: builtinGetStringVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinGetStringVarSig.evalString L1
+fn get_string_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let var_name = lower_var_name(&var_name_bytes);
+    if let Some(v) = ctx.get_user_vars_reader().get_user_var_val(&var_name) {
+        let res = v.to_string()?;
+        return Ok(Some(res));
+    }
+    Ok(None)
+}
+
+// go: builtinGetStringVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinGetStringVarSig.vecEvalString L1
+fn get_string_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let buf0 = args[0];
+    result.reserve_string(n);
+    let user_vars = ctx.get_user_vars_reader();
+    for i in 0..n {
+        if buf0.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        if let Some(v) = user_vars.get_user_var_val(&var_name) {
+            let res = v.to_string()?;
+            result.append_string(&res);
+            continue;
+        }
+        result.append_null();
+    }
+    Ok(())
+}
+
+/// `builtinGetStringVarSig`.
+pub static builtinGetStringVarSig: SigDesc = SigDesc {
+    name: "builtinGetStringVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::String {
+        row: get_string_var_eval,
+        vec: get_string_var_vec,
+        args: &[ETString],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinGetIntVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinGetIntVarSig.evalInt L1
+fn get_int_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<i64>, Error> {
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let var_name = lower_var_name(&var_name_bytes);
+    if let Some(v) = ctx.get_user_vars_reader().get_user_var_val(&var_name) {
+        return Ok(Some(v.get_int64()));
+    }
+    Ok(None)
+}
+
+// go: builtinGetIntVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinGetIntVarSig.vecEvalInt L1
+fn get_int_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let buf0 = args[0];
+    let user_vars = ctx.get_user_vars_reader();
+    let mut out = rt::IntOut::new(result, n, &[buf0]);
+    for i in 0..n {
+        if out.is_null(i) {
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        if let Some(v) = user_vars.get_user_var_val(&var_name) {
+            out.set(i, v.get_int64());
+            continue;
+        }
+        out.set_null(i);
+    }
+    Ok(())
+}
+
+/// `builtinGetIntVarSig`.
+pub static builtinGetIntVarSig: SigDesc = SigDesc {
+    name: "builtinGetIntVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::Int {
+        row: get_int_var_eval,
+        vec: get_int_var_vec,
+        args: &[ETString],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinGetRealVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinGetRealVarSig.evalReal L1
+fn get_real_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<f64>, Error> {
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let var_name = lower_var_name(&var_name_bytes);
+    if let Some(v) = ctx.get_user_vars_reader().get_user_var_val(&var_name) {
+        let (d, err) = v.to_float64(&ctx.type_ctx());
+        err?;
+        return Ok(Some(d));
+    }
+    Ok(None)
+}
+
+// go: builtinGetRealVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinGetRealVarSig.vecEvalReal L1
+fn get_real_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let buf0 = args[0];
+    let user_vars = ctx.get_user_vars_reader();
+    let tc = ctx.type_ctx();
+    let mut out = rt::RealOut::new(result, n, &[buf0]);
+    for i in 0..n {
+        if out.is_null(i) {
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        if let Some(v) = user_vars.get_user_var_val(&var_name) {
+            let (d, err) = v.to_float64(&tc);
+            err?;
+            out.set(i, d);
+            continue;
+        }
+        out.set_null(i);
+    }
+    Ok(())
+}
+
+/// `builtinGetRealVarSig`.
+pub static builtinGetRealVarSig: SigDesc = SigDesc {
+    name: "builtinGetRealVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::Real {
+        row: get_real_var_eval,
+        vec: get_real_var_vec,
+        args: &[ETString],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinGetDecimalVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinGetDecimalVarSig.evalDecimal L1
+fn get_decimal_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<tidb_types::mydecimal::MyDecimal>, Error> {
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let var_name = lower_var_name(&var_name_bytes);
+    if let Some(v) = ctx.get_user_vars_reader().get_user_var_val(&var_name) {
+        let (d, err) = v.to_decimal(&ctx.type_ctx());
+        err?;
+        return Ok(Some(d));
+    }
+    Ok(None)
+}
+
+// go: builtinGetDecimalVarSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinGetDecimalVarSig.vecEvalDecimal L1
+fn get_decimal_var_vec(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    result: &mut Column,
+) -> Result<(), Error> {
+    let buf0 = args[0];
+    let user_vars = ctx.get_user_vars_reader();
+    let tc = ctx.type_ctx();
+    let mut out = rt::DecimalOut::new(result, n, &[buf0]);
+    for i in 0..n {
+        if out.is_null(i) {
+            continue;
+        }
+        let var_name = lower_var_name(buf0.get_string(i));
+        if let Some(v) = user_vars.get_user_var_val(&var_name) {
+            let (d, err) = v.to_decimal(&tc);
+            err?;
+            out.set(i, d);
+            continue;
+        }
+        out.set_null(i);
+    }
+    Ok(())
+}
+
+/// `builtinGetDecimalVarSig`.
+pub static builtinGetDecimalVarSig: SigDesc = SigDesc {
+    name: "builtinGetDecimalVarSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: crate::eval::SigDrivers::Decimal {
+        row: get_decimal_var_eval,
+        vec: get_decimal_var_vec,
+        args: &[ETString],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// go: builtinGetTimeVarSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinGetTimeVarSig.evalTime L1
+fn get_time_var_eval(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<tidb_types::time::Time>, Error> {
+    let Some(var_name_bytes) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let var_name = lower_var_name(&var_name_bytes);
+    if let Some(v) = ctx.get_user_vars_reader().get_user_var_val(&var_name) {
+        return Ok(Some(v.get_mysql_time()));
+    }
+    Ok(None)
+}
+
+/// `builtinGetTimeVarSig` (not vectorized in Go).
+pub static builtinGetTimeVarSig: SigDesc = SigDesc {
+    name: "builtinGetTimeVarSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: crate::eval::SigDrivers::Time {
+        row: get_time_var_eval,
+        vec: time_var_vec_unimplemented,
+        args: &[ETString],
+    },
+    args_fallback: crate::eval::ArgsFallback::None,
+};

@@ -301,6 +301,15 @@ impl<V: Visit> Walker<'_, V> {
             Stmt::Execute(exec) => {
                 self.node(CNode::Other, |w| exec.using_vars.iter().all(|v| w.expr(v)))
             }
+            // SetStmt.Accept: the VariableAssignment values.
+            Stmt::Set(set) => self.node(CNode::Other, |w| {
+                set.variables.iter().all(|v| {
+                    if v.unported.is_some() {
+                        return w.unported();
+                    }
+                    w.node(CNode::Other, |w| w.expr(&v.value))
+                })
+            }),
             // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables;
             // QBHintHandler skips CNode::Explain so EXPLAIN does not double-walk the inner query.
             Stmt::Explain(explain) => self.node(CNode::Explain, |w| w.stmt(&explain.stmt)),
@@ -794,6 +803,7 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::IndexHashJoin
         | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Simple
+        | PhysicalKind::Set
         | PhysicalKind::ShowNextRowID
         | PhysicalKind::Explain
         | PhysicalKind::Show

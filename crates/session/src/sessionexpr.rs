@@ -37,7 +37,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use tidb_base::Error;
@@ -49,19 +49,20 @@ use tidb_kv::kv::Storage;
 use tidb_sessionctx::errctx;
 use tidb_sessionctx::exprctx::{
     BuildContext, EvalContext as EvalContextTrait, EvalContextRef, ExprContext as ExprContextTrait,
-    MysqlRngRef, OptPropAdvisoryLock, OptPropCurrentUser, OptPropSessionVars, OptionalEvalPropKey,
+    MysqlRngRef, OptPropAdvisoryLock, OptPropCurrentUser, OptionalEvalPropKey,
     OptionalEvalPropKeySet, OptionalEvalPropProviderRef, ParamValues, StaticConvertibleEvalContext,
     StaticConvertibleEvalContextRef, StaticConvertibleExprContext, WarnHandlerRef,
     err_param_index_exceed_param_counts,
 };
 use tidb_sessionctx::expropt::{
-    BlockedPropProvider, DDLOwnerInfoProvider, InfoSchemaPropProvider, KVStorePropProvider,
-    MetaOnlyInfoSchema, MetaOnlyInfoSchemaRef, OptionalEvalPropProviders, PrivilegeChecker,
-    PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef, SequenceOperatorProvider,
-    SequenceOperatorRef,
+    BlockedPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef, InfoSchemaPropProvider,
+    KVStorePropProvider, MetaOnlyInfoSchema, MetaOnlyInfoSchemaRef, OptionalEvalPropProviders,
+    PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef,
+    SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{StaleTSOSource, StmtWarnSink};
+use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
 use tidb_sessionctx::variable::names::Timestamp;
 use tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList;
 use tidb_sessionctx::variable::session::SessionVars;
@@ -110,6 +111,9 @@ pub struct SessionView {
     type_ctx: TypeContext,
     err_ctx: errctx::Context,
     in_show_warning: bool,
+    prev_last_insert_id: u64,
+    prev_affected_rows: i64,
+    last_insert_id: Arc<AtomicU64>,
     warn_sink: Arc<StmtWarnSink>,
     plan_cache_tracker: Arc<PlanCacheTracker>,
     stale_tso: StaleTSOSource,
@@ -161,6 +165,9 @@ impl SessionView {
             type_ctx: sc.type_ctx(),
             err_ctx: sc.err_ctx(),
             in_show_warning: sc.in_show_warning,
+            prev_last_insert_id: sc.prev_last_insert_id,
+            prev_affected_rows: sc.prev_affected_rows,
+            last_insert_id: sc.last_insert_id_handle(),
             warn_sink: sc.warn_appender(),
             plan_cache_tracker: Arc::clone(&sc.plan_cache_tracker),
             stale_tso: sc.stale_tso_source(),
@@ -172,6 +179,50 @@ impl SessionView {
             info_schema,
             domain_info_schema,
         }
+    }
+}
+
+impl ExprSessionVars for SessionView {
+    // glue: N2 narrow interface over SessionView
+    fn prev_last_insert_id(&self) -> u64 {
+        self.prev_last_insert_id
+    }
+
+    // glue: N2 narrow interface over SessionView
+    fn prev_affected_rows(&self) -> i64 {
+        self.prev_affected_rows
+    }
+
+    // glue: N2 narrow interface over SessionView
+    fn set_last_insert_id(&self, insert_id: u64) {
+        self.last_insert_id.store(insert_id, Ordering::SeqCst);
+    }
+
+    // glue: N2 narrow interface over SessionView
+    fn user_vars(&self) -> Arc<UserVars> {
+        Arc::clone(&self.user_vars)
+    }
+
+    // glue: N2 narrow interface over SessionView
+    fn get_system_var(&self, name: &str) -> (String, bool) {
+        if name.eq_ignore_ascii_case(DefaultWeekFormat) {
+            return self.default_week_format.clone();
+        }
+        if name.eq_ignore_ascii_case(BlockEncryptionMode) {
+            return (self.block_encryption_mode.clone(), true);
+        }
+        if name.eq_ignore_ascii_case(Timestamp) {
+            return match &self.timestamp {
+                Some(ts) => (ts.clone(), true),
+                None => (DefTimestamp.to_owned(), true),
+            };
+        }
+        (String::new(), false)
+    }
+
+    // glue: N2 narrow interface over SessionView
+    fn get_charset_info(&self) -> (String, String) {
+        self.charset_info.clone()
     }
 }
 
@@ -359,7 +410,9 @@ pub fn new_eval_context(sctx: Arc<SessionView>) -> Arc<EvalContext> {
         };
         // set all optional properties
         ctx.set_optional_prop(Arc::clone(&fixed.current_user));
-        ctx.set_optional_prop(Arc::clone(&fixed.session_vars));
+        ctx.set_optional_prop(Arc::new(new_session_vars_provider(
+            Arc::clone(&sctx) as ExprSessionVarsRef
+        )));
         ctx.set_optional_prop(Arc::new(info_schema_prop(Arc::clone(&sctx))));
         let store = Arc::clone(&sctx.store);
         ctx.set_optional_prop(Arc::new(KVStorePropProvider(Arc::new(move || {
@@ -381,15 +434,14 @@ pub fn new_eval_context(sctx: Arc<SessionView>) -> Arc<EvalContext> {
 /// shared by every context (Go builds them once per session, with its `ExprContext`; the
 /// session's context is built per use here, N2, so they would be allocated for every use).
 ///
-/// Five of them are boundary stubs (they answer a `blocked-by` error) and stateless only
-/// because of that: when one is ported (the current user, D04.1; the session variables and
-/// the advisory locks, D05.3; the restricted SQL executor, D00.3; sequences, D06.4), it
-/// reads the session and must move out of this shared set (built per context, per session
-/// as in Go). Only the DDL owner answer (always false on tidb-rs) stays shared.
+/// Four of them are boundary stubs (they answer a `blocked-by` error) and stateless only
+/// because of that: when one is ported (the current user, D04.1; advisory locks, D05.3;
+/// the restricted SQL executor, D00.3; sequences, D06.4), it reads the session and must
+/// move out of this shared set (built per context, per session as in Go). Only the DDL
+/// owner answer (always false on tidb-rs) stays shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
 struct FixedProps {
     current_user: OptionalEvalPropProviderRef,
-    session_vars: OptionalEvalPropProviderRef,
     sql_executor: OptionalEvalPropProviderRef,
     sequence_operator: OptionalEvalPropProviderRef,
     advisory_lock: OptionalEvalPropProviderRef,
@@ -398,14 +450,6 @@ struct FixedProps {
 
 static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| FixedProps {
     current_user: Arc::new(current_user_prop()),
-    // expropt.NewSessionVarsProvider(sctx): how a builtin reaches SessionVars is not
-    // decided (tasks P1-2); the property exists, taking it is a boundary.
-    // glue: blocked-by:D05.3 (P1-2: the session variables provider of the builtins)
-    session_vars: Arc::new(BlockedPropProvider::new(
-        OptPropSessionVars,
-        "D05.3",
-        "the session variables of a builtin (expropt.NewSessionVarsProvider)",
-    )),
     sql_executor: Arc::new(sql_executor_prop()),
     sequence_operator: Arc::new(sequence_operator_prop()),
     // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not

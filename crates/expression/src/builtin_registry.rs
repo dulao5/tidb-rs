@@ -233,4 +233,5 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::LeftShift, &crate::builtin_op::LEFT_SHIFT_CLASS),
     (ast::RightShift, &crate::builtin_op::RIGHT_SHIFT_CLASS),
     (ast::BitNeg, &crate::builtin_op::BIT_NEG_CLASS),
+    (ast::SetVar, &crate::builtin_other::SET_VAR_CLASS),
 ];

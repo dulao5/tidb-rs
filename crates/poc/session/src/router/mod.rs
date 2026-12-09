@@ -1023,6 +1023,7 @@ impl Router {
                 }
             }
             ast::Stmt::Use(_) => Ok(()),
+            ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
             ast::Stmt::Explain(explain) => match &explain.stmt {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
@@ -1760,6 +1761,11 @@ impl Router {
         // every statement is pure overhead; `abort_unopened_attempt` cleans up if blocked outside
         // a transaction, while `in_new_txn` keeps the active transaction intact.
         let cp = (fallback && !in_new_txn).then(|| self.new.session().checkpoint());
+        // Always snapshot `UserVars` when no full `StmtCheckpoint` is taken (`in_new_txn` or
+        // `!fallback` strict mode) so a `Blocked` exit never leaks partial `@var` types/values.
+        let user_vars_cp = cp
+            .is_none()
+            .then(|| self.new.session().vars().state.user_vars.deep_copy());
         if self.poc_dirty {
             self.last
                 .apply_reset_inputs(self.new.session_mut().vars_mut());
@@ -1849,6 +1855,9 @@ impl Router {
                     // would destroy the active transaction). Detach statement trackers, preserve
                     // 1235 in SHOW WARNINGS (#691), and return 1235 directly with the txn intact.
                     let vars = self.new.session_mut().vars_mut();
+                    if let Some(uv) = user_vars_cp {
+                        vars.state.user_vars.copy_from(&uv);
+                    }
                     vars.duration_parse = 0;
                     vars.stmt_ctx().detach_mem_disk_tracker();
                     vars.stmt_ctx().append_error(e.clone());
@@ -1868,7 +1877,11 @@ impl Router {
                         "block" => block,
                     );
                     self.note(Engine::New.label(), "bug_blocked_after_open");
-                    drop(cp);
+                    if let Some(cp) = cp {
+                        cp.restore_user_vars(self.new.session().vars());
+                    } else if let Some(uv) = user_vars_cp {
+                        self.new.session().vars().state.user_vars.copy_from(&uv);
+                    }
                     if needs_fallback_after_open_append {
                         self.new.session().vars().stmt_ctx().append_error(e.clone());
                     }
@@ -1888,6 +1901,9 @@ impl Router {
                             return Err(NotRun::Unrestorable(e));
                         }
                     } else {
+                        if let Some(uv) = user_vars_cp {
+                            self.new.session().vars().state.user_vars.copy_from(&uv);
+                        }
                         self.new.session_mut().abort_unopened_attempt();
                     }
                     self.new.sync_ts_guards();

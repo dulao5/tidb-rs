@@ -1403,6 +1403,7 @@ impl Walker<'_, '_> {
             Stmt::Execute(exec) => self.execute(exec),
             Stmt::Explain(explain) => self.explain(explain),
             Stmt::Show(show) => self.show(show),
+            Stmt::Set(set) => self.set_stmt(set),
             _ => {
                 if self.0.enter(PNode::Other) {
                     return self.0.leave(PNode::Other);
@@ -1410,6 +1411,20 @@ impl Walker<'_, '_> {
                 self.0.leave(PNode::Other)
             }
         }
+    }
+
+    /// `SetStmt.Accept`: visits each `VariableAssignment.value`.
+    // glue: AST walk (Go Accept)
+    fn set_stmt(&mut self, n: &mut ast::SetStmt) -> bool {
+        if self.0.enter(PNode::Other) {
+            return self.0.leave(PNode::Other);
+        }
+        for v in &mut n.variables {
+            if !self.expr(&mut v.value) {
+                return false;
+            }
+        }
+        self.0.leave(PNode::Other)
     }
 
     /// `ExecuteStmt.Accept`: the `USING` variables.

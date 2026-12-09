@@ -1484,3 +1484,15 @@ pub fn stringify_expressions_with_ctx(ctx: &dyn EvalContext, exprs: &[ExprRef]) 
     sb.push(b']');
     sb
 }
+
+/// `VarAssignment` represents a variable assignment in `SetStmt` (`@a = expr` or `@@sys = expr`).
+// go: pkg/expression/expression.go VarAssignment L1
+#[derive(Clone, Debug)]
+pub struct VarAssignment {
+    pub name: String,
+    pub expr: Option<ExprRef>,
+    pub is_default: bool,
+    pub is_global: bool,
+    pub is_system: bool,
+    pub extend_value: Option<crate::constant::Constant>,
+}

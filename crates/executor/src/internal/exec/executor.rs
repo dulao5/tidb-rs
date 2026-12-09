@@ -182,6 +182,13 @@ pub trait Executor: Send {
     fn as_simple_mut(&mut self) -> Option<&mut crate::simple::SimpleExec> {
         None
     }
+    /// Go's type assertion `e.(*SetExecutor)` (`M-IFACE`, D12.12): `SetExecutor` returns itself
+    /// so `ExecStmt::handle_no_delay` runs pure user-variable `SET` statements with
+    /// `&mut dyn SessionContext` even inside pessimistic transactions.
+    // glue: M-IFACE (type assertion to *SetExecutor)
+    fn as_set_mut(&mut self) -> Option<&mut crate::set::SetExecutor> {
+        None
+    }
     /// Go's type assertions `e.(*aggregate.HashAggExec)` / `e.(*aggregate.StreamAggExec)` in
     /// `aggExecutorTreeInputEmpty` (`M-IFACE`, D12.6): an aggregation executor returns its
     /// `IsChildReturnEmpty`.

@@ -736,6 +736,17 @@ fn build_and_optimize_with_builder<'ast>(
         let names = simple.output_names();
         return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0));
     }
+    if let Stmt::Set(ref raw) = *node.node {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let set_plan = builder.build_set(ctx, raw)?;
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = set_plan.output_names();
+        return Ok((Arc::new(set_plan) as PhysicalPlanRef, names, 0.0));
+    }
     if let Stmt::SetSessionStates(ref raw) = *node.node {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
