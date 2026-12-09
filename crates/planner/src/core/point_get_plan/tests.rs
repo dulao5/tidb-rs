@@ -636,3 +636,75 @@ fn comment_style_index_hints_filter_indexes() {
     let h = parse_hints("HASH_JOIN(t)");
     assert!(index_is_available_by_hints("test", "test", "t", None, &h, &[]).unwrap());
 }
+
+/// `TryFastPlan` returns `PhysicalTableDual` with the point-get schema and output names when
+/// the PK/UK equality overflows the column's integer type, and drops it with a warning when
+/// `sql_select_limit` is set.
+#[test]
+fn try_fast_plan_returns_table_dual_on_pk_overflow_and_suppresses_with_select_limit() {
+    use tidb_model::DBInfo;
+
+    let t = Arc::new(table());
+    let run = |sql: &str, select_limit: u64| {
+        let mut vars = SessionVars::new(Box::new(Acc));
+        vars.current_db = "test".to_owned();
+        vars.select_limit = select_limit;
+        let mut stmt = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .into_iter()
+            .next()
+            .unwrap();
+        let tn_key = match &stmt {
+            Stmt::Select(sel) => {
+                let (Some(tn), _) = get_single_table_name_and_alias(sel.from.as_deref()) else {
+                    panic!("expected single table");
+                };
+                crate::core::resolve::table_name_key(tn)
+            }
+            _ => panic!("expected select"),
+        };
+        let node = new_node_w(&mut stmt);
+        node.get_resolve_context()
+            .lock()
+            .add_table_name(TableNameW {
+                table_name: tn_key,
+                db_info: Some(Arc::new(DBInfo {
+                    id: 1,
+                    name: CIStr::new("test"),
+                    ..DBInfo::default()
+                })),
+                table_info: Arc::clone(&t),
+            });
+        let expr_ctx: tidb_sessionctx::exprctx::ExprContextRef = es::new_expr_context(Vec::new());
+        let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+        let plan = try_fast_plan(&mut ctx, &node).unwrap();
+        let warn_cnt = ctx.vars.stmt_ctx().warning_count();
+        (plan, warn_cnt)
+    };
+
+    // PK BIGINT `a` and UK INT `b` overflow -> PhysicalTableDual with 0 rows.
+    for sql in [
+        "select a, b from test.t where a = 99999999999999999999",
+        "select a, b from test.t where b = 99999999999",
+    ] {
+        let (plan, warn_cnt) = run(sql, u64::MAX);
+        assert_eq!(warn_cnt, 0, "{sql}");
+        let plan = plan.expect("expected PhysicalTableDual");
+        let dual = plan
+            .as_any()
+            .downcast_ref::<PhysicalTableDual>()
+            .expect("expected PhysicalTableDual");
+        assert_eq!(dual.row_count, 0, "{sql}");
+        assert_eq!(dual.schema().len(), 2, "{sql}");
+        assert_eq!(dual.output_names().len(), 2, "{sql}");
+        assert_eq!(dual.output_names()[0].col_name.l, "a", "{sql}");
+        assert_eq!(dual.output_names()[1].col_name.l, "b", "{sql}");
+        assert_eq!(dual.sp.base.plan.stats_info().unwrap().row_count, 0.0);
+    }
+
+    // With sql_select_limit set, TryFastPlan drops the fast plan and emits a warning.
+    let (plan, warn_cnt) = run("select a, b from test.t where a = 99999999999999999999", 10);
+    assert!(plan.is_none());
+    assert_eq!(warn_cnt, 1);
+}
