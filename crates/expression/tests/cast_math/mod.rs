@@ -30,6 +30,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // CASE WHEN (the control functions, D08.9), `govec/domains/cast_zcasewhen.go`: batch
         // 1's "arbuild" under its own op name; its clones are "mathclone" records.
         "casebuild" => super::cast_arith::exec("arbuild", p),
+        // IF / IFNULL (the control functions, D08.9), `govec/domains/cast_zif.go`: batch 1's
+        // "arbuild" under its own op name; their clones are "mathclone" records.
+        "ifbuild" => super::cast_arith::exec("arbuild", p),
         // ROW (the miscellaneous functions, D08.9), `govec/domains/cast_zrow.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "rowbuild" => super::cast_arith::exec("arbuild", p),

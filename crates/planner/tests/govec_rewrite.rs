@@ -55,7 +55,7 @@ use tidb_types::datum::{self as dm, Datum};
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.6", 16),
     ("D08.7", 12),
-    ("D08.9", 138),
+    ("D08.9", 6),
     ("D09.15", 4),
     ("D09.4", 2),
     ("D09.6", 4),
@@ -167,6 +167,39 @@ const KNOWN_ALIASING_DIFFS: &[(&str, &[&str])] = &[
     (
         "((j & (cast(j as signed))) between (i > (2.5 like '_')) and ((length(n)) is false))",
         &["/e/f/4/0/f/4/0/f/4/0/col/5", "/e/f/4/1/f/4/0/f/4/0/col/5"],
+    ),
+    // `PropagateType` of `CAST(.. AS DOUBLE)` in the second OR branch of IN changes the flen /
+    // decimal of the shared DECIMAL `plus` node in the first branch. Blocked at IF (D08.9).
+    (
+        "((h + (if(g, 2.5, true))) in (b, (case when (i | b) then (d = ?) else ? end)))",
+        &["/e/f/4/0/f/4/0/f/3/2", "/e/f/4/0/f/4/0/f/3/3"],
+    ),
+    // `NULLIF(2.5, cast(abs(b) as double))` rewrites to `IF(2.5 = ..., NULL, 2.5)` sharing `2.5`:
+    // `PropagateType` of `2.5` to DOUBLE in the EQ mutates the shared `2.5` flen/decimal in place.
+    // Blocked at IF (D08.9).
+    (
+        "(nullif(2.5, (cast((abs(b)) as double))))",
+        &[
+            "/e/f/3/2",
+            "/e/f/3/3",
+            "/e/f/4/1/const/1/2",
+            "/e/f/4/1/const/1/3",
+            "/e/f/4/2/const/1/2",
+            "/e/f/4/2/const/1/3",
+        ],
+    ),
+    // `NULLIF(?, -3)` rewrites to `IF(? = -3, NULL, ?)` sharing `?`: `RemoveMutableConst` in the
+    // EQ clears the parameter marker index on the shared `?` in place. Blocked at IF (D08.9).
+    (
+        "(2.5 << (cast((nullif(?, -3)) as date)))",
+        &["/e/f/4/1/f/4/0/f/4/0/const/2"],
+    ),
+    // Shared schema `*Column` `j` (D09.2 spec §5 item 3): `j <=> x'41'` inside `ifnull(null, ...)`
+    // caches implicit coercibility on `j` in place, which the sibling `j` in `IN` also sees in Go.
+    // Blocked at IFNULL (D08.9).
+    (
+        "(((true and -3) is not null) in (j, (ifnull(null, (j <=> x'41')))))",
+        &["/e/f/4/1/col/5"],
     ),
 ];
 

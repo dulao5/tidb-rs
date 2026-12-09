@@ -37,19 +37,14 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "unsupported"
 };
 
-/// Pinned boundary counts per `rule:block` for Part 1 (D09.9 spec §5, §7.2):
-/// - `aggregation_eliminate:D08.9` / `aggregation_push_down:D08.9`: `rewriteCount` (`if`) and
-///   `rewriteBitFunc` (`ifnull`) wait for D08.9 control-flow builtins.
-/// - `max_min_eliminate:D08.9`: `WHERE a IN (...)` hits `points2EqOrInCond` (`in`, D08.9).
+/// Pinned boundary counts per `rule:block` (all aggregation elimination / push-down cases
+/// are now unblocked after D08.9 IF / IFNULL).
 ///
 /// The multi max/min composition by inner joins (D09.9 Part 2, ported with the join reorder
 /// D09.10) gives a plan with joins, which this domain's Go dump does not cover (Go records
 /// "unsupported"): the Rust plan must contain the join and the trace must equal Go's; the
 /// plans themselves are compared by the joinreorder domain (`govec_joinreorder.rs`).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("aggregation_eliminate:D08.9", 24),
-    ("aggregation_push_down:D08.9", 1),
-];
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[];
 
 fn vectors() -> String {
     format!(

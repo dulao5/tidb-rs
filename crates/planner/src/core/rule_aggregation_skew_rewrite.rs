@@ -459,10 +459,10 @@ fn clear_schema_not_null(schema: &mut Schema, uids: &[i64]) {
     }
 }
 
-/// Emulates Go's shared `*FieldType` mutation when `BuildCastFunction` in
-/// `rewriteSkewDistinctAgg` clears `NotNullFlag` on an aggregation output column.
-// glue: Go aliasing (M-FT) helper for SkewDistinctAggRewriter
-fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids: &[i64]) {
+/// Emulates Go's shared `*FieldType` mutation when `BuildCastFunction` clears `NotNullFlag`
+/// on an aggregation output column (used by `SkewDistinctAggRewriter` and `AggregationEliminator`).
+// glue: Go aliasing (M-FT) helper for SkewDistinctAggRewriter / AggregationEliminator
+pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids: &[i64]) {
     with_detached(ctx, p, |node, ctx| {
         if node.schema_producer().is_some() {
             clear_schema_not_null(node.schema_mut(&mut ctx.arena), uids);

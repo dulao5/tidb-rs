@@ -3,10 +3,11 @@
 //!
 //! The control functions (`pkg/expression/builtin_control.go`, block D08.9): the type
 //! inference `InferType4ControlFuncs` and its helpers (ported ahead of the control functions
-//! because COALESCE, D08.4 batch 2, uses it), and CASE WHEN (`caseWhenFunctionClass` and the
+//! because COALESCE, D08.4 batch 2, uses it), CASE WHEN (`caseWhenFunctionClass` and the
 //! eight `builtinCaseWhen*Sig` signatures with their vector versions; work item "CASE WHEN
-//! expression function", specs/D08.9-misc-funcs/spec.md §7). IF, IFNULL, NULLIF, LEAD and LAG
-//! are later parts of D08.9.
+//! expression function", specs/D08.9-misc-funcs/spec.md §7), and IF / IFNULL (`ifFunctionClass`,
+//! `ifNullFunctionClass`, and their sixteen `builtinIf*Sig` / `builtinIfNull*Sig` signatures;
+//! specs/D08.9-misc-funcs/spec.md §9.2). NULLIF, LEAD and LAG are later parts of D08.9.
 
 #![allow(non_upper_case_globals)]
 
@@ -633,5 +634,476 @@ case_when_sig!(
     0,
     false,
     CASE_WHEN_VECTOR_FLOAT32,
+    None
+);
+
+// ---------------------------------------------------------------- IF
+
+/// `ifFunctionClass`.
+#[derive(Debug)]
+pub struct IfFunctionClass {
+    /// The embedded baseFunctionClass.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `if`.
+pub static IF_CLASS: IfFunctionClass = IfFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::If,
+        min_args: 3,
+        max_args: 3,
+    },
+};
+
+impl FunctionClass for IfFunctionClass {
+    /// `IF(expr1, expr2, expr3)`: result type is inferred from `expr2` and `expr3`; `expr1` is
+    /// wrapped in `istrue_with_null`, and `expr2`/`expr3` are cast to the result type.
+    // go: ifFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        mut args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut ret_tp = infer_type4_control_funcs(ctx, self.base.func_name, &args[1..3])?;
+        let eval_tps = ret_tp.eval_type();
+        args[0] = wrap_with_is_true(ctx, true, Arc::clone(&args[0]), false)?;
+
+        let arg0_tp = args[0].get_type(&*ctx.get_eval_ctx()).into_owned();
+        let mut bf = new_base_builtin_func_with_field_types(
+            ctx,
+            self.base.func_name,
+            args,
+            eval_tps,
+            &[&arg0_tp, &ret_tp, &ret_tp],
+        )?;
+        ret_tp.add_flag(bf.tp.get_flag());
+        bf.tp = Arc::new(ret_tp);
+
+        let sig: &'static SigDesc = match eval_tps {
+            ETInt => &builtinIfIntSig,
+            ETReal => &builtinIfRealSig,
+            ETDecimal => &builtinIfDecimalSig,
+            ETString => &builtinIfStringSig,
+            ETDatetime | ETTimestamp => &builtinIfTimeSig,
+            ETDuration => &builtinIfDurationSig,
+            ETJson => &builtinIfJSONSig,
+            ETVectorFloat32 => &builtinIfVectorFloat32Sig,
+            other => {
+                return Err(Error::plain(format!(
+                    "{} is not supported for IF()",
+                    other.to_string()
+                )));
+            }
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// Evaluates `args[0]` and returns branch index `1` when it is non-NULL and non-zero, else `2`.
+// go-part: builtinIfIntSig.evalInt
+// go-part: builtinIfRealSig.evalReal
+// go-part: builtinIfDecimalSig.evalDecimal
+// go-part: builtinIfStringSig.evalString
+// go-part: builtinIfTimeSig.evalTime
+// go-part: builtinIfDurationSig.evalDuration
+// go-part: builtinIfJSONSig.evalJSON
+// go-part: builtinIfVectorFloat32Sig.evalVectorFloat32
+fn if_pick(ctx: &dyn EvalContext, args: &mut impl Args) -> Result<usize, Error> {
+    let arg0 = args.int(ctx, 0)?;
+    Ok(if arg0.is_some_and(|v| v != 0) { 1 } else { 2 })
+}
+
+/// `IF` with an integer result.
+// go: builtinIfIntSig.evalInt L1
+// go: builtinIfIntSig.vecEvalInt L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfIntSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfIntSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy)]
+pub fn if_int(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let i = if_pick(ctx, args)?;
+    args.int(ctx, i)
+}
+
+/// `IF` with a real result.
+// go: builtinIfRealSig.evalReal L1
+// go: builtinIfRealSig.vecEvalReal L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfRealSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfRealSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Real, lazy)]
+pub fn if_real(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<f64>, Error> {
+    let i = if_pick(ctx, args)?;
+    args.real(ctx, i)
+}
+
+/// `IF` with a decimal result.
+// go: builtinIfDecimalSig.evalDecimal L1
+// go: builtinIfDecimalSig.vecEvalDecimal L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfDecimalSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfDecimalSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Decimal, lazy)]
+pub fn if_decimal(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<MyDecimal>, Error> {
+    let i = if_pick(ctx, args)?;
+    args.decimal(ctx, i)
+}
+
+/// `IF` with a string result.
+// go: builtinIfStringSig.evalString L1
+// go: builtinIfStringSig.vecEvalString L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfStringSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfStringSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy)]
+pub fn if_string(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let i = if_pick(ctx, args)?;
+    Ok(args.string(ctx, i)?.map(|v| out.extend_from_slice(&v)))
+}
+
+/// `IF` with a DATETIME / DATE / TIMESTAMP result.
+// go: builtinIfTimeSig.evalTime L1
+// go: builtinIfTimeSig.vecEvalTime L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfTimeSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfTimeSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Time, lazy)]
+pub fn if_time(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<Time>, Error> {
+    let i = if_pick(ctx, args)?;
+    args.time(ctx, i)
+}
+
+/// `IF` with a TIME (Duration) result.
+// go: builtinIfDurationSig.evalDuration L1
+// go: builtinIfDurationSig.vecEvalDuration L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfDurationSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfDurationSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Duration, lazy)]
+pub fn if_duration(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<Duration>, Error> {
+    let i = if_pick(ctx, args)?;
+    args.duration(ctx, i)
+}
+
+/// `IF` with a JSON result.
+// go: builtinIfJSONSig.evalJSON L1
+// go: builtinIfJSONSig.vecEvalJSON L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfJSONSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfJSONSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Json, lazy)]
+pub fn if_json(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let i = if_pick(ctx, args)?;
+    Ok(args.json(ctx, i)?.map(|v| v.into_owned()))
+}
+
+/// `IF` with a VECTOR(FLOAT32) result (no vector version in Go).
+// go: builtinIfVectorFloat32Sig.evalVectorFloat32 L1
+// go: builtinIfVectorFloat32Sig.Clone L2 (BuiltinFunc::clone_from_base)
+#[eval_fn(VectorFloat32, lazy, novec)]
+pub fn if_vector_float32(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<VectorFloat32<'static>>, Error> {
+    let i = if_pick(ctx, args)?;
+    Ok(args.vector_float32(ctx, i)?.map(|v| v.clone()))
+}
+
+// go-tipb ScalarFuncSig_If*; the VECTOR signature has no code (Go comments its setPbCode
+// out) and no vector version.
+case_when_sig!(builtinIfIntSig, 4107, true, IF_INT, AfterFirstArg);
+case_when_sig!(builtinIfRealSig, 4108, true, IF_REAL, AfterFirstArg);
+case_when_sig!(builtinIfDecimalSig, 4109, true, IF_DECIMAL, AfterFirstArg);
+case_when_sig!(builtinIfStringSig, 4110, true, IF_STRING, AfterFirstArg);
+case_when_sig!(builtinIfTimeSig, 4111, true, IF_TIME, AfterFirstArg);
+case_when_sig!(builtinIfDurationSig, 4112, true, IF_DURATION, AfterFirstArg);
+case_when_sig!(builtinIfJSONSig, 4114, true, IF_JSON, AfterFirstArg);
+case_when_sig!(builtinIfVectorFloat32Sig, 0, false, IF_VECTOR_FLOAT32, None);
+
+// ---------------------------------------------------------------- IFNULL
+
+/// `ifNullFunctionClass`.
+#[derive(Debug)]
+pub struct IfNullFunctionClass {
+    /// The embedded baseFunctionClass.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `ifnull`.
+pub static IF_NULL_CLASS: IfNullFunctionClass = IfNullFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Ifnull,
+        min_args: 2,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for IfNullFunctionClass {
+    /// `IFNULL(expr1, expr2)`: result type is inferred from both arguments with `NotNullFlag`
+    /// preserved if either argument is non-nullable; two `TypeNull` arguments yield `TypeNull`.
+    // go: ifNullFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let ectx = ctx.get_eval_ctx();
+        let lhs = args[0].get_type(&*ectx).into_owned();
+        let rhs = args[1].get_type(&*ectx).into_owned();
+        drop(ectx);
+        let mut ret_tp = infer_type4_control_funcs(ctx, self.base.func_name, &args)?;
+
+        ret_tp.add_flag((lhs.get_flag() & NotNullFlag) | (rhs.get_flag() & NotNullFlag));
+        if lhs.get_type() == mysql::TypeNull && rhs.get_type() == mysql::TypeNull {
+            ret_tp.set_type(mysql::TypeNull);
+            ret_tp.set_flen(0);
+            ret_tp.set_decimal(0);
+            set_bin_chs_cln_flag(&mut ret_tp);
+        }
+        let eval_tps = ret_tp.eval_type();
+        let mut bf = new_base_builtin_func_with_field_types(
+            ctx,
+            self.base.func_name,
+            args,
+            eval_tps,
+            &[&ret_tp, &ret_tp],
+        )?;
+        bf.tp = Arc::new(ret_tp);
+
+        let sig: &'static SigDesc = match eval_tps {
+            ETInt => &builtinIfNullIntSig,
+            ETReal => &builtinIfNullRealSig,
+            ETDecimal => &builtinIfNullDecimalSig,
+            ETString => &builtinIfNullStringSig,
+            ETDatetime | ETTimestamp => &builtinIfNullTimeSig,
+            ETDuration => &builtinIfNullDurationSig,
+            ETJson => &builtinIfNullJSONSig,
+            ETVectorFloat32 => &builtinIfNullVectorFloat32Sig,
+            other => {
+                return Err(Error::plain(format!(
+                    "{} is not supported for IFNULL()",
+                    other.to_string()
+                )));
+            }
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+/// `IFNULL` with an integer result.
+// go: builtinIfNullIntSig.evalInt L1
+// go: builtinIfNullIntSig.vecEvalInt L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullIntSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullIntSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy)]
+pub fn if_null_int(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    if let Some(v) = args.int(ctx, 0)? {
+        return Ok(Some(v));
+    }
+    args.int(ctx, 1)
+}
+
+/// `IFNULL` with a real result.
+// go: builtinIfNullRealSig.evalReal L1
+// go: builtinIfNullRealSig.vecEvalReal L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullRealSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullRealSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Real, lazy)]
+pub fn if_null_real(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<f64>, Error> {
+    if let Some(v) = args.real(ctx, 0)? {
+        return Ok(Some(v));
+    }
+    args.real(ctx, 1)
+}
+
+/// `IFNULL` with a decimal result.
+// go: builtinIfNullDecimalSig.evalDecimal L1
+// go: builtinIfNullDecimalSig.vecEvalDecimal L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullDecimalSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullDecimalSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Decimal, lazy)]
+pub fn if_null_decimal(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<MyDecimal>, Error> {
+    if let Some(v) = args.decimal(ctx, 0)? {
+        return Ok(Some(v));
+    }
+    args.decimal(ctx, 1)
+}
+
+/// `IFNULL` with a string result.
+// go: builtinIfNullStringSig.evalString L1
+// go: builtinIfNullStringSig.vecEvalString L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullStringSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullStringSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy)]
+pub fn if_null_string(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    if let Some(v) = args.string(ctx, 0)? {
+        out.extend_from_slice(&v);
+        return Ok(Some(()));
+    }
+    Ok(args.string(ctx, 1)?.map(|v| out.extend_from_slice(&v)))
+}
+
+/// `IFNULL` with a DATETIME / DATE / TIMESTAMP result.
+// go: builtinIfNullTimeSig.evalTime L1
+// go: builtinIfNullTimeSig.vecEvalTime L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullTimeSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullTimeSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Time, lazy)]
+pub fn if_null_time(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<Time>, Error> {
+    if let Some(v) = args.time(ctx, 0)? {
+        return Ok(Some(v));
+    }
+    args.time(ctx, 1)
+}
+
+/// `IFNULL` with a TIME (Duration) result.
+// go: builtinIfNullDurationSig.evalDuration L1
+// go: builtinIfNullDurationSig.vecEvalDuration L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullDurationSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullDurationSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Duration, lazy)]
+pub fn if_null_duration(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<Duration>, Error> {
+    if let Some(v) = args.duration(ctx, 0)? {
+        return Ok(Some(v));
+    }
+    args.duration(ctx, 1)
+}
+
+/// `IFNULL` with a JSON result. Propagates `args[0]` errors immediately (Go v8.5.8's row
+/// path omits `|| err != nil` and swallows `(zero, true, err)`; fixed per issue #984 / Art. 9.3,
+/// matching Go's own `vecEvalJSON` and the other six `IFNULL` types).
+// go: builtinIfNullJSONSig.evalJSON L2 (propagates arg0 errors when isNull=true instead of swallowing them; #984, Art. 9.3)
+// go: builtinIfNullJSONSig.vecEvalJSON L2 (RpnNode::RowFallback with ArgsFallback::AfterFirstArg; the merge is this lazy body's vector driver)
+// go: builtinIfNullJSONSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinIfNullJSONSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Json, lazy)]
+pub fn if_null_json(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    if let Some(v) = args.json(ctx, 0)? {
+        return Ok(Some(v.into_owned()));
+    }
+    Ok(args.json(ctx, 1)?.map(|v| v.into_owned()))
+}
+
+/// `IFNULL` with a VECTOR(FLOAT32) result (no vector version in Go). Propagates `args[0]`
+/// errors immediately (Go v8.5.8 omits `|| err != nil` and swallows `(zero, true, err)`; fixed
+/// per issue #984 / Art. 9.3).
+// go: builtinIfNullVectorFloat32Sig.evalVectorFloat32 L2 (propagates arg0 errors when isNull=true instead of swallowing them; #984, Art. 9.3)
+// go: builtinIfNullVectorFloat32Sig.Clone L2 (BuiltinFunc::clone_from_base)
+#[eval_fn(VectorFloat32, lazy, novec)]
+pub fn if_null_vector_float32(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<VectorFloat32<'static>>, Error> {
+    if let Some(v) = args.vector_float32(ctx, 0)? {
+        return Ok(Some(v.clone()));
+    }
+    Ok(args.vector_float32(ctx, 1)?.map(|v| v.clone()))
+}
+
+// go-tipb ScalarFuncSig_IfNull*; the VECTOR signature has no code (Go comments its setPbCode
+// out) and no vector version.
+case_when_sig!(builtinIfNullIntSig, 4101, true, IF_NULL_INT, AfterFirstArg);
+case_when_sig!(
+    builtinIfNullRealSig,
+    4102,
+    true,
+    IF_NULL_REAL,
+    AfterFirstArg
+);
+case_when_sig!(
+    builtinIfNullDecimalSig,
+    4103,
+    true,
+    IF_NULL_DECIMAL,
+    AfterFirstArg
+);
+case_when_sig!(
+    builtinIfNullStringSig,
+    4104,
+    true,
+    IF_NULL_STRING,
+    AfterFirstArg
+);
+case_when_sig!(
+    builtinIfNullTimeSig,
+    4105,
+    true,
+    IF_NULL_TIME,
+    AfterFirstArg
+);
+case_when_sig!(
+    builtinIfNullDurationSig,
+    4106,
+    true,
+    IF_NULL_DURATION,
+    AfterFirstArg
+);
+case_when_sig!(
+    builtinIfNullJSONSig,
+    4113,
+    true,
+    IF_NULL_JSON,
+    AfterFirstArg
+);
+case_when_sig!(
+    builtinIfNullVectorFloat32Sig,
+    0,
+    false,
+    IF_NULL_VECTOR_FLOAT32,
     None
 );

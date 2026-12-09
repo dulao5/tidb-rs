@@ -2395,3 +2395,400 @@ fn str3b_locate_and_instr_collation_and_vec_parity() {
     assert_eq!(r, vec![Some(4), Some(0)]);
     assert_eq!(r, v);
 }
+
+/// P1-3 guard test (specs/D08.9-misc-funcs/spec.md §9.2): every one of the 30 Go v8.5.8
+/// signatures with a `fallbackEval*` method in `pkg/expression/*_vec*.go` is ported and
+/// declares its matching `ArgsFallback` variant (never `ArgsFallback::None`).
+#[test]
+fn fallback_eval_signatures_all_declare_args_fallback() {
+    use tidb_expression::builtin_compare::{
+        builtinCoalesceDecimalSig, builtinCoalesceDurationSig, builtinCoalesceIntSig,
+        builtinCoalesceJSONSig, builtinCoalesceRealSig, builtinCoalesceStringSig,
+        builtinCoalesceTimeSig,
+    };
+    use tidb_expression::builtin_control::{
+        builtinCaseWhenDecimalSig, builtinCaseWhenDurationSig, builtinCaseWhenIntSig,
+        builtinCaseWhenJSONSig, builtinCaseWhenRealSig, builtinCaseWhenStringSig,
+        builtinCaseWhenTimeSig, builtinIfDecimalSig, builtinIfDurationSig, builtinIfIntSig,
+        builtinIfJSONSig, builtinIfNullDecimalSig, builtinIfNullDurationSig, builtinIfNullIntSig,
+        builtinIfNullJSONSig, builtinIfNullRealSig, builtinIfNullStringSig, builtinIfNullTimeSig,
+        builtinIfRealSig, builtinIfStringSig, builtinIfTimeSig,
+    };
+    use tidb_expression::builtin_op::{builtinLogicAndSig, builtinLogicOrSig};
+    use tidb_expression::eval::{ArgsFallback, SigDesc};
+
+    let expected: &[(&SigDesc, ArgsFallback)] = &[
+        // builtin_op_vec.go (2)
+        (&builtinLogicAndSig, ArgsFallback::SecondArg),
+        (&builtinLogicOrSig, ArgsFallback::SecondArg),
+        // builtin_compare_vec_generated.go (7)
+        (&builtinCoalesceIntSig, ArgsFallback::EveryArg),
+        (&builtinCoalesceRealSig, ArgsFallback::EveryArg),
+        (&builtinCoalesceDecimalSig, ArgsFallback::EveryArg),
+        (&builtinCoalesceStringSig, ArgsFallback::EveryArg),
+        (&builtinCoalesceTimeSig, ArgsFallback::EveryArg),
+        (&builtinCoalesceDurationSig, ArgsFallback::EveryArg),
+        (&builtinCoalesceJSONSig, ArgsFallback::EveryArg),
+        // builtin_control_vec_generated.go: CASE WHEN (7)
+        (&builtinCaseWhenIntSig, ArgsFallback::EveryArg),
+        (&builtinCaseWhenRealSig, ArgsFallback::EveryArg),
+        (&builtinCaseWhenDecimalSig, ArgsFallback::EveryArg),
+        (&builtinCaseWhenStringSig, ArgsFallback::EveryArg),
+        (&builtinCaseWhenTimeSig, ArgsFallback::EveryArg),
+        (&builtinCaseWhenDurationSig, ArgsFallback::EveryArg),
+        (&builtinCaseWhenJSONSig, ArgsFallback::EveryArg),
+        // builtin_control_vec_generated.go: IFNULL (7)
+        (&builtinIfNullIntSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfNullRealSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfNullDecimalSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfNullStringSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfNullTimeSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfNullDurationSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfNullJSONSig, ArgsFallback::AfterFirstArg),
+        // builtin_control_vec_generated.go: IF (7)
+        (&builtinIfIntSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfRealSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfDecimalSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfStringSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfTimeSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfDurationSig, ArgsFallback::AfterFirstArg),
+        (&builtinIfJSONSig, ArgsFallback::AfterFirstArg),
+    ];
+    assert_eq!(expected.len(), 30);
+    for (sig, want) in expected {
+        assert!(sig.vectorized, "{} must be vectorized", sig.name);
+        assert_ne!(
+            sig.args_fallback,
+            ArgsFallback::None,
+            "{} must not use ArgsFallback::None",
+            sig.name
+        );
+        assert_eq!(
+            sig.args_fallback, *want,
+            "{} has wrong ArgsFallback",
+            sig.name
+        );
+    }
+}
+
+/// `ArgsFallback::AfterFirstArg` semantics for `IF` and `IFNULL` (D08.9 spec §9.2):
+/// - Unchosen branch error triggers row fallback and succeeds on rows that don't take it.
+/// - `args[0]` error returns immediately without falling back.
+/// - Warnings produced by `args[0]` are kept before `beforeWarns`, so when `args[1]`/`args[2]`
+///   triggers fallback, `args[0]` is re-evaluated row-by-row and its warnings appear twice in
+///   vectorized mode (matching Go `builtin_control_vec_generated.go`).
+#[test]
+fn if_and_ifnull_after_first_arg_fallback_and_warning_parity() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarchar};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::eval_expr;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant, EvalState, Expr, ExprRef};
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let ift = new_field_type(TypeLonglong);
+    let mut sft = new_field_type(TypeVarchar);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    sft.set_flen(16);
+
+    let col_i = Expr::Column(Column {
+        unique_id: 1,
+        index: 0,
+        ret_type: Arc::new(ift.clone()),
+        orig_name: "c".into(),
+        ..Column::default()
+    })
+    .into_ref();
+    let col_s = Expr::Column(Column {
+        unique_id: 2,
+        index: 1,
+        ret_type: Arc::new(sft.clone()),
+        orig_name: "s".into(),
+        ..Column::default()
+    })
+    .into_ref();
+    let int_const = |v: i64| -> ExprRef {
+        Expr::Constant(Constant::new(new_int_datum(v), ift.clone())).into_ref()
+    };
+
+    let make_ctx = || {
+        use tidb_base::contextutil::new_static_warn_handler;
+        use tidb_sessionctx::errctx::{ErrGroupDividedByZero, LevelWarn};
+        use tidb_types::context::Flags;
+        let mut levels = [tidb_sessionctx::errctx::LevelError; 7];
+        levels[ErrGroupDividedByZero.0 as usize] = LevelWarn;
+        let flags = Flags(0).with_truncate_as_warning(true);
+        es::new_expr_context(vec![es::with_eval_ctx(es::new_eval_context(vec![
+            es::with_warn_handler(Some(Arc::new(new_static_warn_handler(0)))),
+            es::with_type_flags(flags),
+            es::with_err_level_map(levels),
+        ]))])
+    };
+    let build_ctx = make_ctx();
+    let build = |name: &str, args: Vec<ExprRef>| {
+        new_function_base(&*build_ctx, name, new_field_type(TypeUnspecified), args).unwrap()
+    };
+
+    // 1. IF(c, 7, c + i64::MAX): when c = 1, branch 2 overflows in vec mode, falls back to row
+    //    mode, and returns 7 without error. When c = 0, branch 2 is taken and returns 1690.
+    let overflow = build("plus", vec![Arc::clone(&col_i), int_const(i64::MAX)]);
+    let if_expr = build("if", vec![Arc::clone(&col_i), int_const(7), overflow]);
+
+    // 2. IF(s, 7, c / 0): `s = "1a"` warns on cast-to-int in args[0], and `c / 0` warns in
+    //    args[2] (triggering AfterFirstArg fallback after recording beforeWarns).
+    //    In row mode: 1 warning (from `s` on row 0; `c / 0` is never evaluated).
+    //    In vec mode: 2 warnings (1 from vec args[0], kept across truncate_warnings(before),
+    //    plus 1 from row fallback re-evaluating args[0]).
+    let div_zero = build("div", vec![Arc::clone(&col_i), int_const(0)]);
+    let if_warn = build("if", vec![Arc::clone(&col_s), int_const(7), div_zero]);
+
+    // 3. IFNULL(c, c + i64::MAX): when c is non-NULL (1), args[1] overflows in vec mode,
+    //    falls back to row mode, and returns 1 without error.
+    let overflow2 = build("plus", vec![Arc::clone(&col_i), int_const(i64::MAX)]);
+    let ifnull_expr = build("ifnull", vec![Arc::clone(&col_i), overflow2]);
+
+    let st = EvalState::new();
+    let run_eval = |expr: &ExprRef, vectorized: bool, rows: &[(Option<i64>, &str)]| {
+        let ctx = make_ctx();
+        let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+        let mut chk = new_chunk_with_capacity(&[ift.clone(), sft.clone()], rows.len());
+        for &(ci, cs) in rows {
+            match ci {
+                Some(v) => chk.append_datum(0, &new_int_datum(v)),
+                None => chk.append_null(0),
+            }
+            chk.append_datum(1, &new_string_datum(cs.as_bytes().to_vec()));
+        }
+        let et = expr.get_type(&*ev).eval_type();
+        let mut out = rt::empty_column();
+        let mut rpn = RpnState::default();
+        let res = eval_expr(&*ev, &st, &mut rpn, vectorized, expr, et, &chk, &mut out);
+        let warns = ev.warning_count();
+        (res, warns, out)
+    };
+
+    for vectorized in [false, true] {
+        let (res, _, out) = run_eval(&if_expr, vectorized, &[(Some(1), "1"), (Some(2), "1")]);
+        assert!(res.is_ok(), "vec={vectorized}: {res:?}");
+        assert_eq!(out.get_int64(0), 7);
+        assert_eq!(out.get_int64(1), 7);
+
+        let (res, _, _) = run_eval(&if_expr, vectorized, &[(Some(0), "1"), (Some(1), "1")]);
+        // Row 0 takes branch 2: `0 + i64::MAX` succeeds; row with `c = 1` takes branch 1!
+        assert!(res.is_ok(), "vec={vectorized}: {res:?}");
+
+        let (res, _, out) = run_eval(&ifnull_expr, vectorized, &[(Some(1), "1"), (Some(2), "1")]);
+        assert!(res.is_ok(), "vec={vectorized}: {res:?}");
+        assert_eq!(out.get_int64(0), 1);
+        assert_eq!(out.get_int64(1), 2);
+    }
+
+    // Verify AfterFirstArg warning count difference: 1 warning in row mode, 2 in vec mode.
+    let (res_row, warns_row, _) = run_eval(&if_warn, false, &[(Some(1), "1a")]);
+    assert!(res_row.is_ok(), "row: {res_row:?}");
+    let (res_vec, warns_vec, _) = run_eval(&if_warn, true, &[(Some(1), "1a")]);
+    assert!(res_vec.is_ok(), "vec: {res_vec:?}");
+    assert_eq!(warns_row, 1, "row mode should keep 1 warning from args[0]");
+    assert_eq!(
+        warns_vec, 2,
+        "vec mode AfterFirstArg should keep args[0] warning across fallback (1 + 1)"
+    );
+}
+
+/// Pinning test for #984 (Art. 9.3): `IFNULL` over JSON and VECTOR(FLOAT32)
+/// propagates an error from `args[0]` in both row and vectorized drivers instead of copying
+/// Go v8.5.8's missing `|| err != nil` check (which swallows the error when `isNull == true`
+/// and returns `args[1]`).
+#[test]
+fn ifnull_json_and_vector_propagate_arg0_error_in_both_drivers() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeJSON, TypeLonglong, TypeTiDBVectorFloat32, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::builtin_cast::build_cast_function;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::eval_expr;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant, EvalState, Expr};
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let ift = new_field_type(TypeLonglong);
+    let col = Expr::Column(Column {
+        unique_id: 1,
+        index: 0,
+        ret_type: Arc::new(ift.clone()),
+        orig_name: "a".into(),
+        ..Column::default()
+    })
+    .into_ref();
+    let one = Expr::Constant(Constant::new(new_int_datum(1), ift.clone())).into_ref();
+    let overflow = new_function_base(
+        &*ctx,
+        "plus",
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col), one],
+    )
+    .unwrap();
+
+    let cast_str = |s: &str, tp: u8| {
+        let mut sft = new_field_type(tidb_base::mysql::TypeVarchar);
+        sft.set_charset("utf8mb4");
+        sft.set_collate("utf8mb4_bin");
+        let c =
+            Expr::Constant(Constant::new(new_string_datum(s.as_bytes().to_vec()), sft)).into_ref();
+        build_cast_function(&*ctx, c, new_field_type(tp)).unwrap()
+    };
+
+    let if_json = new_function_base(
+        &*ctx,
+        "if",
+        new_field_type(TypeUnspecified),
+        vec![
+            Arc::clone(&overflow),
+            cast_str("1", TypeJSON),
+            cast_str("2", TypeJSON),
+        ],
+    )
+    .unwrap();
+    let ifnull_json = new_function_base(
+        &*ctx,
+        "ifnull",
+        new_field_type(TypeUnspecified),
+        vec![if_json, cast_str("3", TypeJSON)],
+    )
+    .unwrap();
+
+    let if_vec = new_function_base(
+        &*ctx,
+        "if",
+        new_field_type(TypeUnspecified),
+        vec![
+            overflow,
+            cast_str("[1]", TypeTiDBVectorFloat32),
+            cast_str("[2]", TypeTiDBVectorFloat32),
+        ],
+    )
+    .unwrap();
+    let ifnull_vec = new_function_base(
+        &*ctx,
+        "ifnull",
+        new_field_type(TypeUnspecified),
+        vec![if_vec, cast_str("[3]", TypeTiDBVectorFloat32)],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(std::slice::from_ref(&ift), 1);
+    chk.append_datum(0, &new_int_datum(i64::MAX));
+    let st = EvalState::new();
+
+    for (label, expr) in [("JSON", &ifnull_json), ("VECTOR", &ifnull_vec)] {
+        let et = expr.get_type(&*ev).eval_type();
+        for vectorized in [false, true] {
+            let mut out = rt::empty_column();
+            let mut rpn = RpnState::default();
+            let err = eval_expr(&*ev, &st, &mut rpn, vectorized, expr, et, &chk, &mut out)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("BIGINT value is out of range"),
+                "{label} vec={vectorized}: expected BIGINT overflow error, got {err}"
+            );
+        }
+    }
+}
+
+/// `TryPushCastIntoControlFunctionForHybridType` over `IF` (D08.9 spec §9.2): a CAST to INT
+/// of `IF(cond, enum_col, enum_col)` wraps both branches with `WrapWithCastAsInt` and rebuilds
+/// `IF` as `builtinIfIntSig` on a copy of the shared node.
+#[test]
+fn cast_of_if_with_enum_branch_is_pushed_into_the_branches() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{
+        EnumSetAsIntFlag, TypeEnum, TypeLonglong, TypeUnspecified, TypeVarchar,
+    };
+    use tidb_expression::builtin_cast::build_cast_function;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant, Expr, ExprRef};
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let col = |id: i64, ft: tidb_types::etc::FieldType| -> ExprRef {
+        Expr::Column(Column {
+            unique_id: id,
+            index: id as isize,
+            ret_type: Arc::new(ft),
+            orig_name: format!("c{id}"),
+            ..Column::default()
+        })
+        .into_ref()
+    };
+    let mut eft = new_field_type(TypeEnum);
+    eft.set_charset("utf8mb4");
+    eft.set_collate("utf8mb4_bin");
+    eft.set_flen(1);
+    eft.set_elems(Some(vec![b"x".to_vec(), b"y".to_vec()]));
+    let mut sft = new_field_type(TypeVarchar);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    sft.set_flen(10);
+    let cond = col(0, new_field_type(TypeLonglong));
+    let three = Expr::Constant(Constant::new(
+        new_int_datum(3),
+        new_field_type(TypeLonglong),
+    ))
+    .into_ref();
+    let mk_if = |a1: ExprRef, a2: ExprRef| {
+        new_function_base(
+            &*ctx,
+            "if",
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&cond), a1, a2],
+        )
+        .unwrap()
+    };
+    let sig = |e: &ExprRef| e.as_scalar_function().unwrap().function.sig.name;
+    let int_tp = new_field_type(TypeLonglong);
+    let pushed = |e: &ExprRef| {
+        let cast = build_cast_function(&*ctx, Arc::clone(e), int_tp.clone()).unwrap();
+        Arc::clone(&cast.as_scalar_function().unwrap().get_args()[0])
+    };
+
+    // IF(c, enum, enum) cast to INT: `wrap_with_cast_as_int` sets `EnumSetAsIntFlag` on both
+    // ENUM columns; `AggFieldType` of two ENUMs is still VARCHAR, so the rebuilt IF stays
+    // `builtinIfStringSig` whose own `WrapWithCastAsString` wraps each ENUM (now carrying
+    // `EnumSetAsIntFlag`), so the outer CAST reads the ENUM integer index instead of its label.
+    let enum_if = mk_if(col(1, eft.clone()), col(2, eft));
+    assert_eq!(sig(&enum_if), "builtinIfStringSig");
+    let orig_arg1 = &enum_if.as_scalar_function().unwrap().get_args()[1];
+    assert_eq!(orig_arg1.get_type(&*ev).get_flag() & EnumSetAsIntFlag, 0);
+
+    let inner = pushed(&enum_if);
+    assert!(!Arc::ptr_eq(&inner, &enum_if));
+    assert_eq!(sig(&inner), "builtinIfStringSig");
+    for idx in [1, 2] {
+        let arg = &inner.as_scalar_function().unwrap().get_args()[idx];
+        let wrapped = &arg.as_scalar_function().unwrap().get_args()[0];
+        assert_ne!(wrapped.get_type(&*ev).get_flag() & EnumSetAsIntFlag, 0);
+    }
+    // Original shared node is unchanged (copy-on-write).
+    assert_eq!(
+        enum_if.as_scalar_function().unwrap().get_args()[1]
+            .get_type(&*ev)
+            .get_flag()
+            & EnumSetAsIntFlag,
+        0
+    );
+
+    // Non-hybrid IF is unchanged.
+    let str_if = mk_if(col(3, sft), three);
+    let inner = pushed(&str_if);
+    assert!(Arc::ptr_eq(&inner, &str_if));
+}

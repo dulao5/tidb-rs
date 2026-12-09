@@ -9,13 +9,11 @@
 //!   upstream data race tracked as issue #346).
 //! - `CheckCanConvertAggToProj` guards `old_agg_elimination_check` against eliminating an
 //!   aggregation over an outer join when aggregate arguments reference the nullable side.
-//! - `rewriteCount` (`ast.If`) and `rewriteBitFunc` (`ast.Ifnull`) return `blocked-by:D08.9`
-//!   via [`new_function_internal_or_blocked`] until the control-flow builtins are ported.
 
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::mysql::{self, has_not_null_flag};
+use tidb_base::mysql::{self, NotNullFlag, has_not_null_flag};
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode};
 use tidb_expression::builtin_cast::{build_cast_function, wrap_with_cast_as_int};
 use tidb_expression::constant::{new_one, new_zero};
@@ -72,6 +70,18 @@ impl AggregationEliminateChecker {
         agg_id: PlanId,
         opt: &LogicalOptimizeOp,
     ) -> Result<Option<PlanId>, Error> {
+        let mut ignored = Vec::new();
+        self.try_to_eliminate_aggregation_tracked(ctx, agg_id, opt, &mut ignored)
+    }
+
+    // go-part: aggregationEliminateChecker.tryToEliminateAggregation
+    fn try_to_eliminate_aggregation_tracked(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        agg_id: PlanId,
+        opt: &LogicalOptimizeOp,
+        cleared_not_null_uids: &mut Vec<i64>,
+    ) -> Result<Option<PlanId>, Error> {
         let (child_id, group_by_cols, agg_schema, agg_trace) = {
             let agg = ctx
                 .arena
@@ -126,7 +136,7 @@ impl AggregationEliminateChecker {
                     .as_any()
                     .downcast_ref::<LogicalAggregation>()
                     .expect("a LogicalAggregation");
-                convert_agg_to_proj(ctx, agg, &agg_schema)?
+                convert_agg_to_proj_tracked(ctx, agg, &agg_schema, cleared_not_null_uids)?
             };
             if let Some(mut proj) = proj_opt {
                 proj.set_children(vec![child_id]);
@@ -279,31 +289,55 @@ pub fn check_can_convert_agg_to_proj(arena: &PlanArena, agg: &LogicalAggregation
 }
 
 /// ConvertAggToProj converts aggregation to projection.
-// go: ConvertAggToProj L2 (Result for blocked propagation)
+// go: ConvertAggToProj L2 (Result for blocked propagation; simulates Go's in-place NotNullFlag clear on shared aggFunc.RetTp via wrapCastFunction, M-FT)
 pub fn convert_agg_to_proj(
     ctx: &PlanCtx<'_>,
     agg: &LogicalAggregation,
     schema: &Schema,
+) -> Result<Option<LogicalProjection>, Error> {
+    let mut ignored = Vec::new();
+    convert_agg_to_proj_tracked(ctx, agg, schema, &mut ignored)
+}
+
+// go-part: ConvertAggToProj
+fn convert_agg_to_proj_tracked(
+    ctx: &PlanCtx<'_>,
+    agg: &LogicalAggregation,
+    schema: &Schema,
+    cleared_not_null_uids: &mut Vec<i64>,
 ) -> Result<Option<LogicalProjection>, Error> {
     let mut proj = LogicalProjection::init(
         Vec::with_capacity(agg.agg_funcs.len()),
         ctx,
         agg.query_block_offset(),
     );
-    for fun in &agg.agg_funcs {
-        let Some(expr) = rewrite_expr(&*ctx.expr_ctx, fun)? else {
+    let mut proj_schema = schema.clone();
+    for (i, fun) in agg.agg_funcs.iter().enumerate() {
+        let Some((expr, cleared_not_null)) = rewrite_expr(&*ctx.expr_ctx, fun)? else {
             return Ok(None);
         };
+        if cleared_not_null && let Some(col) = proj_schema.columns.get_mut(i) {
+            // Go aliasing (M-FT): `wrapCastFunction` passes `aggFunc.RetTp` (shared with
+            // `agg.Schema().Columns[i].RetType` and ancestor column references) to
+            // `BuildCastFunctionWithCheck`, which clears `NotNullFlag` in place when the
+            // cast argument is nullable.
+            cleared_not_null_uids.push(col.unique_id);
+            Arc::make_mut(&mut Arc::make_mut(col).ret_type).del_flag(NotNullFlag);
+        }
         proj.exprs.push(expr);
     }
-    proj.sp.set_schema(Some(schema.clone()));
+    proj.sp.set_schema(Some(proj_schema));
     Ok(Some(proj))
 }
 
 /// rewriteExpr will rewrite the aggregate function to an expression that doesn't contain an
-/// aggregate function.
+/// aggregate function. Returns `(expr, cleared_not_null)` where `cleared_not_null` tracks
+/// Go's in-place `tp.DelFlag(NotNullFlag)` on `aggFunc.RetTp` inside `BuildCastFunction`.
 // go: rewriteExpr L2 (Result for blocked propagation)
-fn rewrite_expr(ctx: &dyn BuildContext, agg_func: &AggFuncDesc) -> Result<Option<ExprRef>, Error> {
+fn rewrite_expr(
+    ctx: &dyn BuildContext,
+    agg_func: &AggFuncDesc,
+) -> Result<Option<(ExprRef, bool)>, Error> {
     match agg_func.base.name.as_str() {
         ast::AggFuncCount => {
             if agg_func.mode == AggFunctionMode::FinalMode
@@ -314,28 +348,31 @@ fn rewrite_expr(ctx: &dyn BuildContext, agg_func: &AggFuncDesc) -> Result<Option
                         .get_flag(),
                 )
             {
-                return Ok(Some(wrap_cast_function(
+                let (expr, cleared) = wrap_cast_function_tracked(
                     ctx,
                     Arc::clone(&agg_func.base.args[0]),
                     &agg_func.base.ret_tp,
-                )?));
+                )?;
+                return Ok(Some((expr, cleared)));
             }
-            Ok(Some(rewrite_count(
-                ctx,
-                &agg_func.base.args,
-                &agg_func.base.ret_tp,
-            )?))
+            Ok(Some((
+                rewrite_count(ctx, &agg_func.base.args, &agg_func.base.ret_tp)?,
+                false,
+            )))
         }
         ast::AggFuncSum
         | ast::AggFuncAvg
         | ast::AggFuncFirstRow
         | ast::AggFuncMax
         | ast::AggFuncMin
-        | ast::AggFuncGroupConcat => Ok(Some(wrap_cast_function(
-            ctx,
-            Arc::clone(&agg_func.base.args[0]),
-            &agg_func.base.ret_tp,
-        )?)),
+        | ast::AggFuncGroupConcat => {
+            let (expr, cleared) = wrap_cast_function_tracked(
+                ctx,
+                Arc::clone(&agg_func.base.args[0]),
+                &agg_func.base.ret_tp,
+            )?;
+            Ok(Some((expr, cleared)))
+        }
         ast::AggFuncBitAnd | ast::AggFuncBitOr | ast::AggFuncBitXor => Ok(Some(rewrite_bit_func(
             ctx,
             &agg_func.base.name,
@@ -346,7 +383,7 @@ fn rewrite_expr(ctx: &dyn BuildContext, agg_func: &AggFuncDesc) -> Result<Option
     }
 }
 
-// go: rewriteCount L2 (Result for D08.9 IF boundary and internal build error)
+// go: rewriteCount L2 (Result for internal build error)
 fn rewrite_count(
     ctx: &dyn BuildContext,
     exprs: &[ExprRef],
@@ -375,7 +412,6 @@ fn rewrite_count(
 
     let inner_expr = compose_dnf_condition(ctx, &is_null_exprs)
         .ok_or_else(|| Error::plain("internal error: compose_dnf_condition returned None"))?;
-    // glue: blocked-by:D08.9 (rewriteCount: expression.NewFunctionInternal(ast.If) waits for the IF function class)
     let new_expr = new_function_internal_or_blocked(
         ctx,
         ast::If,
@@ -390,49 +426,92 @@ fn rewrite_count(
     Ok(new_expr)
 }
 
-// go: rewriteBitFunc L2 (Result for D08.9 IFNULL boundary and internal build error)
+// go: rewriteBitFunc L2 (Result for internal build error; tracks Go's in-place NotNullFlag clear on targetTp, M-FT)
 fn rewrite_bit_func(
     ctx: &dyn BuildContext,
     func_type: &str,
     arg: ExprRef,
     target_tp: &Arc<FieldType>,
-) -> Result<ExprRef, Error> {
+) -> Result<(ExprRef, bool), Error> {
     // For not integer type. We need to cast(cast(arg as signed) as unsigned) to make the bit function work.
     let inner_cast = wrap_with_cast_as_int(ctx, arg)?;
-    let outer_cast = wrap_cast_function(ctx, inner_cast, target_tp)?;
+    let (outer_cast, cleared_not_null) = wrap_cast_function_tracked(ctx, inner_cast, target_tp)?;
+    // Go aliasing (M-FT): `wrapCastFunction` mutated `targetTp` in place when clearing NotNullFlag.
+    let mut eff_target_tp = (**target_tp).clone();
+    if cleared_not_null {
+        eff_target_tp.del_flag(NotNullFlag);
+    }
     let final_expr = if func_type != ast::AggFuncBitAnd {
-        // glue: blocked-by:D08.9 (rewriteBitFunc: expression.NewFunctionInternal(ast.Ifnull) waits for the IFNULL function class)
         new_function_internal_or_blocked(
             ctx,
             ast::Ifnull,
-            (**target_tp).clone(),
+            eff_target_tp,
             vec![outer_cast, Expr::Constant(new_zero()).into_ref()],
         )?
     } else {
         let outer_tp = outer_cast.get_type(&*ctx.get_eval_ctx()).into_owned();
-        let max_u64 = Expr::Constant(Constant::new(
-            new_uint_datum(u64::MAX),
-            (**target_tp).clone(),
-        ))
-        .into_ref();
-        // glue: blocked-by:D08.9 (rewriteBitFunc: expression.NewFunctionInternal(ast.Ifnull) waits for the IFNULL function class)
+        let max_u64 =
+            Expr::Constant(Constant::new(new_uint_datum(u64::MAX), eff_target_tp)).into_ref();
         new_function_internal_or_blocked(ctx, ast::Ifnull, outer_tp, vec![outer_cast, max_u64])?
     }
     .ok_or_else(|| Error::plain("internal error: new_function_internal(ifnull) returned None"))?;
-    Ok(final_expr)
+    Ok((final_expr, cleared_not_null))
 }
 
 /// wrapCastFunction will wrap a cast if the targetTp is not equal to the arg's.
-// go: wrapCastFunction L2 (Result from BuildCastFunction)
-fn wrap_cast_function(
+// go: wrapCastFunction L2 (Result from BuildCastFunction; reports whether NotNullFlag was cleared on target_tp, M-FT)
+fn wrap_cast_function_tracked(
     ctx: &dyn BuildContext,
     arg: ExprRef,
     target_tp: &FieldType,
-) -> Result<ExprRef, Error> {
-    if arg.get_type(&*ctx.get_eval_ctx()).equal(target_tp) {
-        return Ok(arg);
+) -> Result<(ExprRef, bool), Error> {
+    let arg_tp = arg.get_type(&*ctx.get_eval_ctx());
+    if arg_tp.equal(target_tp) {
+        return Ok((arg, false));
     }
-    build_cast_function(ctx, arg, target_tp.clone())
+    let cleared = !has_not_null_flag(arg_tp.get_flag()) && has_not_null_flag(target_tp.get_flag());
+    drop(arg_tp);
+    Ok((build_cast_function(ctx, arg, target_tp.clone())?, cleared))
+}
+
+impl AggregationEliminator {
+    // go-part: AggregationEliminator.Optimize
+    fn optimize_inner(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        opt: &LogicalOptimizeOp,
+        cleared_not_null_uids: &mut Vec<i64>,
+    ) -> Result<(PlanId, bool), Error> {
+        let plan_changed = false;
+        let children = ctx.arena.get(p).children().to_vec();
+        let mut new_children = Vec::with_capacity(children.len());
+        let before_cleared = cleared_not_null_uids.len();
+        for child in children {
+            let (new_child, _child_changed) =
+                self.optimize_inner(ctx, child, opt, cleared_not_null_uids)?;
+            new_children.push(new_child);
+        }
+        ctx.arena.get_mut(p).set_children(new_children);
+        if cleared_not_null_uids.len() > before_cleared {
+            crate::core::rule_aggregation_skew_rewrite::propagate_cleared_not_null(
+                ctx,
+                p,
+                &cleared_not_null_uids[before_cleared..],
+            );
+        }
+        if ctx.arena.get(p).kind() != LogicalKind::Aggregation {
+            return Ok((p, plan_changed));
+        }
+        let checker = AggregationEliminateChecker::new();
+        checker.try_to_eliminate_distinct(ctx, p, opt);
+        if let Some(proj) =
+            checker.try_to_eliminate_aggregation_tracked(ctx, p, opt, cleared_not_null_uids)?
+        {
+            return Ok((proj, plan_changed));
+        }
+        Ok((p, plan_changed))
+    }
 }
 
 impl LogicalOptRule for AggregationEliminator {
@@ -444,23 +523,8 @@ impl LogicalOptRule for AggregationEliminator {
         p: PlanId,
         opt: &LogicalOptimizeOp,
     ) -> Result<(PlanId, bool), Error> {
-        let plan_changed = false;
-        let children = ctx.arena.get(p).children().to_vec();
-        let mut new_children = Vec::with_capacity(children.len());
-        for child in children {
-            let (new_child, _child_changed) = self.optimize(ctx, child, opt)?;
-            new_children.push(new_child);
-        }
-        ctx.arena.get_mut(p).set_children(new_children);
-        if ctx.arena.get(p).kind() != LogicalKind::Aggregation {
-            return Ok((p, plan_changed));
-        }
-        let checker = AggregationEliminateChecker::new();
-        checker.try_to_eliminate_distinct(ctx, p, opt);
-        if let Some(proj) = checker.try_to_eliminate_aggregation(ctx, p, opt)? {
-            return Ok((proj, plan_changed));
-        }
-        Ok((p, plan_changed))
+        let mut cleared_not_null_uids = Vec::new();
+        self.optimize_inner(ctx, p, opt, &mut cleared_not_null_uids)
     }
 
     /// Name implements the base.LogicalOptRule.<1st> interface.
@@ -473,7 +537,6 @@ impl LogicalOptRule for AggregationEliminator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_base::blocked::blocked_by;
     use tidb_base::mysql::{NotNullFlag, PriKeyFlag};
     use tidb_expression::Column;
     use tidb_expression::aggregation::BaseFuncDesc;
@@ -502,8 +565,12 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_count_and_bit_func_propagate_d08_9_blocked() {
-        for func_name in [ast::AggFuncCount, ast::AggFuncBitAnd, ast::AggFuncBitOr] {
+    fn rewrite_count_and_bit_func_eliminate_to_projection() {
+        for (func_name, expected_fn) in [
+            (ast::AggFuncCount, ast::If),
+            (ast::AggFuncBitAnd, ast::Ifnull),
+            (ast::AggFuncBitOr, ast::Ifnull),
+        ] {
             let mut vars = SessionVars::new(Box::new(DummyAcc));
             let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
             let mut pk_ft = new_field_type(mysql::TypeLong);
@@ -580,12 +647,21 @@ mod tests {
             agg.set_children(vec![ds_id]);
             let agg_id = ctx.arena.alloc(Box::new(agg));
 
-            let err = AggregationEliminator
+            let (out, _) = AggregationEliminator
                 .optimize(&mut ctx, agg_id, &default_logical_optimize_option())
-                .expect_err(&format!(
-                    "{func_name} elimination must return blocked-by:D08.9"
-                ));
-            assert_eq!(blocked_by(&err), Some("D08.9"));
+                .unwrap_or_else(|e| panic!("{func_name} elimination must succeed, got: {e}"));
+            let proj = ctx
+                .arena
+                .get(out)
+                .as_any()
+                .downcast_ref::<LogicalProjection>()
+                .unwrap_or_else(|| panic!("{func_name} must eliminate to LogicalProjection"));
+            assert_eq!(proj.exprs.len(), 1);
+            assert_eq!(
+                proj.exprs[0].as_scalar_function().unwrap().func_name.l,
+                expected_fn,
+                "{func_name} must rewrite to {expected_fn}"
+            );
         }
     }
 

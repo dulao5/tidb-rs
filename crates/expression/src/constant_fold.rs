@@ -23,7 +23,8 @@ use crate::scalar_function::new_function_base;
 /// ones.
 // go: FoldConstant L1
 pub fn fold_constant(ctx: &dyn BuildContext, expr: ExprRef) -> ExprRef {
-    let (mut e, _) = fold_constant_inner(ctx, &expr);
+    let mut chs_override = None;
+    let (mut e, _) = fold_constant_inner(ctx, &expr, &mut chs_override);
     // keep the original coercibility, charset, collation and repertoire values after folding
     let ectx = ctx.get_eval_ctx();
     let coer = expr.coercibility();
@@ -31,9 +32,13 @@ pub fn fold_constant(ctx: &dyn BuildContext, expr: ExprRef) -> ExprRef {
     let repe = expr.repertoire();
     set_coercibility(&e, coer);
     if !Arc::ptr_eq(&e, &expr) {
+        let (chs, cln) = match chs_override {
+            Some((c, l)) => (c, l),
+            None => (tp.get_charset().to_owned(), tp.get_collate().to_owned()),
+        };
         crate::builtin_cast::with_type_mut(&mut e, |t| {
-            t.set_charset(tp.get_charset());
-            t.set_collate(tp.get_collate());
+            t.set_charset(&chs);
+            t.set_collate(&cln);
         });
     }
     set_repertoire(&mut e, repe);
@@ -75,7 +80,11 @@ fn new_const(value: Datum, tp: tidb_types::etc::FieldType, deferred: Option<Expr
 }
 
 // go: isNullHandler L1
-fn is_null_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
+fn is_null_handler(
+    ctx: &dyn BuildContext,
+    expr: &ExprRef,
+    _chs_override: &mut Option<(String, String)>,
+) -> (ExprRef, bool) {
     let sf = expr.as_scalar_function().expect("scalar function");
     let arg0 = &sf.get_args()[0];
     let ectx = ctx.get_eval_ctx();
@@ -109,10 +118,14 @@ fn is_null_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
 }
 
 // go: ifFoldHandler L1
-fn if_fold_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
+fn if_fold_handler(
+    ctx: &dyn BuildContext,
+    expr: &ExprRef,
+    _chs_override: &mut Option<(String, String)>,
+) -> (ExprRef, bool) {
     let sf = expr.as_scalar_function().expect("scalar function");
     let args = sf.get_args();
-    let (folded_arg0, _) = fold_constant_inner(ctx, &args[0]);
+    let (folded_arg0, _) = fold_constant_inner(ctx, &args[0], &mut None);
     if let Some(const_arg) = folded_arg0.as_constant() {
         let ectx = ctx.get_eval_ctx();
         let arg0 = match const_arg.eval_int(&*ectx, &EvalState::new(), Row::default()) {
@@ -128,27 +141,38 @@ fn if_fold_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
             }
         };
         if matches!(arg0, Some(v) if v != 0) {
-            return fold_constant_inner(ctx, &args[1]);
+            return fold_constant_inner(ctx, &args[1], &mut None);
         }
-        return fold_constant_inner(ctx, &args[2]);
+        return fold_constant_inner(ctx, &args[2], &mut None);
     }
     // if the condition is not const, which branch is unknown to run, so directly return.
     (Arc::clone(expr), false)
 }
 
-/// Go also sets IFNULL's own result charset/collation to the second argument's (issue
-/// 51765) on the node it then drops; the change is visible to other holders of that node,
-/// which tidb-rs does not reproduce (the folded result is what callers use).
-// go: ifNullFoldHandler L2 (the charset/collation change of the dropped IFNULL node is not made)
-fn if_null_fold_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
+/// See https://github.com/pingcap/tidb/issues/51765: when `args[0]` folds to NULL, Go copies
+/// `args[1]`'s charset/collation onto `expr.GetType()` so the outer `FoldConstant` preserves
+/// `args[1]`'s charset/collation on the returned folded expression rather than overwriting it
+/// with `IFNULL`'s own. Passed up via `chs_override` without mutating the shared `expr`.
+// go: ifNullFoldHandler L2 (charset/collation override for issue 51765 returned via chs_override instead of mutating shared expr)
+fn if_null_fold_handler(
+    ctx: &dyn BuildContext,
+    expr: &ExprRef,
+    chs_override: &mut Option<(String, String)>,
+) -> (ExprRef, bool) {
     let sf = expr.as_scalar_function().expect("scalar function");
     let args = sf.get_args();
-    let (folded_arg0, is_deferred) = fold_constant_inner(ctx, &args[0]);
+    let (folded_arg0, is_deferred) = fold_constant_inner(ctx, &args[0], &mut None);
     if let Some(const_arg) = folded_arg0.as_constant() {
         // Only check constArg.Value here. Because deferred expression is evaluated to
         // constArg.Value after foldConstant(args[0]), it's not needed to be checked.
         if const_arg.value.is_null() {
-            return fold_constant_inner(ctx, &args[1]);
+            let mut inner_chs = None;
+            let (folded_expr, is_constant) = fold_constant_inner(ctx, &args[1], &mut inner_chs);
+            *chs_override = Some(inner_chs.unwrap_or_else(|| {
+                let tp = args[1].get_type(&*ctx.get_eval_ctx());
+                (tp.get_charset().to_owned(), tp.get_collate().to_owned())
+            }));
+            return (folded_expr, is_constant);
         }
         return (folded_arg0, is_deferred);
     }
@@ -159,7 +183,11 @@ fn if_null_fold_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, boo
 /// Go writes the folded conditions back into the CASE node's arguments in place; this
 /// builds a new node with them.
 // go: caseWhenHandler L2 (the folded conditions go into a copy of the node)
-fn case_when_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
+fn case_when_handler(
+    ctx: &dyn BuildContext,
+    expr: &ExprRef,
+    _chs_override: &mut Option<(String, String)>,
+) -> (ExprRef, bool) {
     let mut expr = Arc::clone(expr);
     let l = expr
         .as_scalar_function()
@@ -171,7 +199,7 @@ fn case_when_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) 
     let mut i = 0;
     while i + 1 < l {
         let arg = Arc::clone(&expr.as_scalar_function().unwrap().get_args()[i]);
-        let (folded, is_deferred) = fold_constant_inner(ctx, &arg);
+        let (folded, is_deferred) = fold_constant_inner(ctx, &arg, &mut None);
         if let Expr::ScalarFunction(sf) = Arc::make_mut(&mut expr) {
             sf.function.args[i] = Arc::clone(&folded);
         }
@@ -190,7 +218,7 @@ fn case_when_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) 
         };
         if matches!(val, Some(v) if v != 0) {
             let body = Arc::clone(&expr.as_scalar_function().unwrap().get_args()[i + 1]);
-            let (mut folded_expr, is_deferred) = fold_constant_inner(ctx, &body);
+            let (mut folded_expr, is_deferred) = fold_constant_inner(ctx, &body, &mut None);
             is_deferred_const = is_deferred_const || is_deferred;
             if folded_expr.as_constant().is_some() {
                 let dec = expr.get_type(&*ectx).get_decimal();
@@ -205,7 +233,7 @@ fn case_when_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) 
     // else are folded and replaced.
     if l % 2 == 1 {
         let body = Arc::clone(&expr.as_scalar_function().unwrap().get_args()[l - 1]);
-        let (mut folded_expr, is_deferred) = fold_constant_inner(ctx, &body);
+        let (mut folded_expr, is_deferred) = fold_constant_inner(ctx, &body, &mut None);
         is_deferred_const = is_deferred_const || is_deferred;
         if folded_expr.as_constant().is_some() {
             let dec = expr.get_type(&*ectx).get_decimal();
@@ -217,7 +245,8 @@ fn case_when_handler(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) 
 }
 
 /// A special folding function of [`special_fold_handler`].
-type FoldHandler = fn(&dyn BuildContext, &ExprRef) -> (ExprRef, bool);
+type FoldHandler =
+    fn(&dyn BuildContext, &ExprRef, &mut Option<(String, String)>) -> (ExprRef, bool);
 
 /// `specialFoldHandler[name]`: the map `init` fills, as a `match` on the name.
 // go: init L2 (the package map specialFoldHandler is a match)
@@ -268,7 +297,11 @@ fn contain_mutable_const(ctx: &dyn EvalContext, exprs: &[ExprRef]) -> bool {
 /// v8.5.8 changes it afterwards, D08.2 spec §4 item 8).
 // go: foldConstant L2 (no extension functions in tidb-rs; see the doc comment)
 #[allow(clippy::collapsible_if)]
-fn fold_constant_inner(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool) {
+fn fold_constant_inner(
+    ctx: &dyn BuildContext,
+    expr: &ExprRef,
+    chs_override: &mut Option<(String, String)>,
+) -> (ExprRef, bool) {
     match &**expr {
         Expr::ScalarFunction(x) => {
             if unFoldableFunctions.contains(&x.func_name.l.as_str()) {
@@ -276,7 +309,7 @@ fn fold_constant_inner(ctx: &dyn BuildContext, expr: &ExprRef) -> (ExprRef, bool
             }
             if let Some(function) = special_fold_handler(&x.func_name.l) {
                 if !maybe_over_optimized4_plan_cache(ctx, std::slice::from_ref(expr)) {
-                    return function(ctx, expr);
+                    return function(ctx, expr, chs_override);
                 }
             }
 
