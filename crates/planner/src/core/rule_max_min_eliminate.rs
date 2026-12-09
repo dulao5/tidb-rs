@@ -442,6 +442,7 @@ fn clone_data_source(ds: &DataSource, ctx: &PlanCtx<'_>) -> DataSource {
         // `Schema.Clone` keeps the keys but not the unique keys.
         sp: LogicalSchemaProducer::new(Some(ds.schema(&ctx.arena).clone_schema())),
         is_cluster_table: ds.is_cluster_table,
+        table: ds.table.as_ref().map(Arc::clone),
         table_info: Arc::clone(&ds.table_info),
         columns: ds.columns.clone(),
         db_name: ds.db_name.clone(),

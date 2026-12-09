@@ -48,6 +48,8 @@ pub struct DataSource {
     pub sp: LogicalSchemaProducer,
     /// `Table.Type().IsClusterTable()` (see the module doc).
     pub is_cluster_table: bool,
+    /// Table (`table.Table`, populated when resolved via InfoSchemaLookup).
+    pub table: Option<tidb_infoschema::table::TableRef>,
     /// TableInfo.
     pub table_info: Arc<TableInfo>,
     /// Columns.
@@ -147,6 +149,7 @@ impl DataSource {
             base: new_base_logical_plan(ctx, "DataSource", offset),
             sp: LogicalSchemaProducer::new(Some(schema)),
             is_cluster_table: false,
+            table: None,
             physical_table_id: table_info.id,
             table_info,
             columns,

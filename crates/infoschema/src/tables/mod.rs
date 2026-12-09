@@ -12,6 +12,7 @@
 //! enforced only by writes: `TableFromMeta` does not load them (D06.4 spec §4).
 
 pub mod index;
+pub mod partition;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -275,13 +276,14 @@ pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
         return Some(Arc::new(t));
     }
 
-    new_partitioned_table(t, &tbl_info).ok()
+    partition::new_partitioned_table(t, &tbl_info).ok()
 }
 
 /// TableFromMeta creates a Table instance from model.TableInfo.
 ///
-/// Check constraints are not loaded (module docs). Cached and partitioned tables are the
-/// part-2 stubs [`new_cached_table`] / [`new_partitioned_table`].
+/// Check constraints are not loaded (module docs). Partitioned tables are built by
+/// [`partition::new_partitioned_table`]; cached tables return the part-2 stub
+/// [`new_cached_table`].
 // go: TableFromMeta L2 (check constraints are not loaded: write path)
 pub fn table_from_meta(allocs: Allocators, tbl_info: Arc<TableInfo>) -> Result<TableRef, Error> {
     if tbl_info.state == StateNone {
@@ -348,7 +350,7 @@ pub fn table_from_meta(allocs: Allocators, tbl_info: Arc<TableInfo>) -> Result<T
         }
         return Ok(Arc::new(t));
     }
-    new_partitioned_table(t, &tbl_info)
+    partition::new_partitioned_table(t, &tbl_info)
 }
 
 // go: buildGeneratedExpr L1
@@ -395,9 +397,21 @@ fn init_table_common(
 
 /// initTableIndices initializes the indices of the TableCommon.
 // go: initTableIndices L1 [M-SHARE]
-fn init_table_indices(t: &mut TableCommon) -> Result<(), Error> {
+pub(crate) fn init_table_indices(t: &mut TableCommon) -> Result<(), Error> {
     let tbl_info = Arc::clone(&t.meta);
-    for idx_info in tbl_info.indices.iter().flatten() {
+    let indices = tbl_info.indices.as_deref().unwrap_or(&[]);
+    init_table_indices_with_slice(t, indices)
+}
+
+/// Initializes indices on `t` from an explicit `indices` slice without mutating `t.meta`
+/// (N13 `M-SHARE`: Go temporarily swaps `tblInfo.Indices` in `newPartitionedTable`).
+// glue: N13 non-mutating variant of initTableIndices for per-partition index slices
+pub(crate) fn init_table_indices_with_slice(
+    t: &mut TableCommon,
+    indices: &[Arc<IndexInfo>],
+) -> Result<(), Error> {
+    let tbl_info = Arc::clone(&t.meta);
+    for idx_info in indices {
         if idx_info.state == StateNone {
             return Err(ErrIndexStateCantNone
                 .gen_with_stack_by_args(vec![crate::infoschema_v2::cistr_arg(&idx_info.name)]));
@@ -422,20 +436,19 @@ pub fn init_table_common_with_indices(
     Ok(t)
 }
 
-/// The table of a partitioned table (`partition.go` `newPartitionedTable`, part 2): its
-/// checks of the partition info and the indices as Go; the partition expressions and the
-/// partitions are not built (so an expression error is not reported), and the table answers
-/// `GetPartitionedTable` with a [`PartitionedTable`] marker that has no methods yet, so a
-/// caller cannot read it as a plain table.
-// glue: stub, blocked-by:D06.4 (part 2: newPartitionedTable, partition.go)
-fn new_partitioned_table(tbl: TableCommon, tbl_info: &TableInfo) -> Result<TableRef, Error> {
-    match tbl_info.get_partition_info() {
-        Some(pi) if !pi.definitions.as_ref().is_none_or(Vec::is_empty) => {}
-        _ => return Err(table::ErrUnknownPartition.clone()),
-    }
-    let mut ret = tbl.copy();
-    init_table_indices(&mut ret)?;
-    Ok(Arc::new(PartitionedTableStub(ret)))
+/// Non-mutating variant of [`init_table_common_with_indices`] taking explicit `indices`
+/// for partitioned tables (N13 `M-SHARE`).
+// glue: N13 non-mutating initTableCommonWithIndices for per-partition index slices
+pub(crate) fn init_table_common_with_indices_slice(
+    tbl_info: &Arc<TableInfo>,
+    physical_table_id: i64,
+    cols: Vec<ColumnRef>,
+    allocs: Allocators,
+    indices: &[Arc<IndexInfo>],
+) -> Result<TableCommon, Error> {
+    let mut t = init_table_common(tbl_info, physical_table_id, cols, allocs);
+    init_table_indices_with_slice(&mut t, indices)?;
+    Ok(t)
 }
 
 /// The table of a cached table (`cache.go` `newCachedTable`, part 2): a [`CachedTable`]
@@ -444,10 +457,6 @@ fn new_partitioned_table(tbl: TableCommon, tbl_info: &TableInfo) -> Result<Table
 fn new_cached_table(tbl: TableCommon) -> Result<TableRef, Error> {
     Ok(Arc::new(CachedTableStub(tbl)))
 }
-
-/// See [`new_partitioned_table`].
-// glue: stub, blocked-by:D06.4 (part 2: partitionedTable)
-pub struct PartitionedTableStub(TableCommon);
 
 /// See [`new_cached_table`].
 // glue: stub, blocked-by:D06.4 (part 2: cachedTable)
@@ -511,7 +520,7 @@ macro_rules! embed_table_common {
             fn type_(&self) -> Type {
                 self.0.type_()
             }
-            // glue: stub, blocked-by:D06.4 (part 2: partitionedTable.GetPartitionedTable)
+            // glue: embedded TableCommon.GetPartitionedTable
             fn get_partitioned_table(&self) -> Option<&dyn PartitionedTable> {
                 self.partitioned()
             }
@@ -542,31 +551,7 @@ macro_rules! embed_table_common {
     };
 }
 
-embed_table_common!(PartitionedTableStub);
 embed_table_common!(CachedTableStub);
-
-impl PartitionedTableStub {
-    /// A partitioned table's rows are in its partitions: reading the logical table's record
-    /// prefix would read nothing. Until partitions come (D06.4 part 2) the planner refuses
-    /// partitioned tables (`blocked-by:D09.12`, VS1-21), so nothing may get here.
-    // glue: debug check of the part-1 stub (VS1-21 acceptance)
-    fn check_record_prefix(&self) {
-        debug_assert!(
-            false,
-            "record prefix of partitioned table {} (the planner returns blocked-by:D09.12 for partitioned tables)",
-            self.0.meta().name.o
-        );
-    }
-
-    // glue: stub, blocked-by:D06.4 (part 2: partitionedTable.GetPartitionedTable)
-    fn partitioned(&self) -> Option<&dyn PartitionedTable> {
-        Some(self)
-    }
-    // glue: a partitioned table is not a CachedTable
-    fn cached(&self) -> Option<&dyn CachedTable> {
-        None
-    }
-}
 
 impl CachedTableStub {
     // glue: a cached table reads its own record prefix (no check)
@@ -582,7 +567,6 @@ impl CachedTableStub {
     }
 }
 
-impl PartitionedTable for PartitionedTableStub {}
 impl CachedTable for CachedTableStub {}
 
 /// FindPrimaryIndex uses to find primary index in tableInfo.

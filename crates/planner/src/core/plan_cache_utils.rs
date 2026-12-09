@@ -53,9 +53,30 @@ pub trait InfoSchemaLookup: Send + Sync {
     /// `TableByName(ctx, schema, table)`: the table's meta (Go's `table.Table.Meta()`).
     // glue: interface method infoschema.InfoSchema.TableByName
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error>;
+    /// `TableByName(ctx, schema, table)` returning the full [`tidb_infoschema::table::TableRef`]
+    /// (shares the cached `Arc<dyn Table>` in `InfoSchemaV2` per N13; mock lookups fall back
+    /// to `mock_table_from_meta`).
+    // glue: interface method infoschema.InfoSchema.TableByName (full TableRef for PartitionedTable)
+    fn full_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+    ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        let meta = self.table_by_name(schema, table)?;
+        Ok(tidb_infoschema::table::mock_table_from_meta(meta))
+    }
     /// `TableByID(ctx, id)`.
     // glue: interface method infoschema.InfoSchema.TableByID
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error>;
+    /// `TableByID(ctx, id)` returning the full [`tidb_infoschema::table::TableRef`] (shares
+    /// the cached `Arc<dyn Table>` in `InfoSchemaV2` per N13; mock lookups fall back to
+    /// `mock_table_from_meta`).
+    // glue: interface method infoschema.InfoSchema.TableByID (full TableRef for PartitionedTable)
+    fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        Ok(self
+            .table_by_id(id)?
+            .and_then(tidb_infoschema::table::mock_table_from_meta))
+    }
     /// `FindTableByTblOrPartID(is, id)`: look up a table by logical table ID or physical
     /// partition ID. Defaults to [`Self::table_by_id`] for minimal/mock lookups.
     // glue: interface method infoschema.FindTableByTblOrPartID
@@ -124,6 +145,17 @@ impl InfoSchemaLookup for InfoSchemaV2 {
             None => Err(not_resident()),
         }
     }
+    // glue: interface method infoschema.InfoSchema.TableByName (resident TableRef, N13 M-SHARE)
+    fn full_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+    ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        match self.table_by_name_resident(schema, table)? {
+            Some(t) => Ok(Some(t)),
+            None => Err(not_resident()),
+        }
+    }
     // glue: interface method infoschema.InfoSchema.TableByID (infoschemaV2.TableByID without the TiKV load)
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
         if let Some(err) = self.data().incompatible_error_by_id(id) {
@@ -131,6 +163,16 @@ impl InfoSchemaLookup for InfoSchemaV2 {
         }
         match self.table_by_id_resident(id) {
             Ok(t) => Ok(t.map(|t| Arc::clone(t.meta()))),
+            Err(()) => Err(not_resident()),
+        }
+    }
+    // glue: interface method infoschema.InfoSchema.TableByID (resident TableRef, N13 M-SHARE)
+    fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        if let Some(err) = self.data().incompatible_error_by_id(id) {
+            return Err(err);
+        }
+        match self.table_by_id_resident(id) {
+            Ok(t) => Ok(t),
             Err(()) => Err(not_resident()),
         }
     }

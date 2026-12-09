@@ -2700,6 +2700,7 @@ impl Session {
         oracle: Arc<dyn Oracle>,
         store_wired: bool,
     ) -> Session {
+        tidb_planner::register_expression_hooks();
         let mut vars = SessionVars::new(global);
         let killer = SqlKiller::new();
         killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
