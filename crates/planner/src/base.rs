@@ -68,6 +68,8 @@ pub enum LogicalKind {
     Apply,
     /// `*logicalop.LogicalMaxOneRow`.
     MaxOneRow,
+    /// `*logicalop.LogicalLock`.
+    Lock,
     /// `*logicalop.LogicalMemTable`.
     MemTable,
     /// `*logicalop.LogicalShow`.

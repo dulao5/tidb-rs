@@ -131,7 +131,8 @@ fn ast_precheck_inner(
     if !sel.window_specs.is_empty() {
         return Err("window");
     }
-    if let Some(lock) = &sel.lock_info
+    if !v.allow_params
+        && let Some(lock) = &sel.lock_info
         && (lock.lock_type != SelectLockType::None || lock.unported.is_some())
     {
         return Err("locking clause");

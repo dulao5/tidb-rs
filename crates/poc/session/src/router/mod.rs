@@ -1032,6 +1032,11 @@ impl Router {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
                 _ => Err(Reason::Kind),
             },
+            stmt if allow_params
+                && tidb_planner::core::plan_cache_utils::is_prepare_only_dml(stmt) =>
+            {
+                Ok(())
+            }
             _ => Err(Reason::Kind),
         }
     }
@@ -2183,12 +2188,11 @@ impl Router {
         let opts = self.parse_options();
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let stmt = crate::parse_prepare_bytes(sql, &opts)?;
-        // A write in the PoC's or new stack's read-only transaction (D05.4 spec §6.2): 1792 at
-        // PREPARE, since neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
-        if let Some(e) = poc
-            .txn_write_error(&stmt)
-            .or_else(|| self.new_stack_txn_write_error(poc, &stmt))
-        {
+        // A write in the PoC's read-only transaction (D05.4 spec §6.2): the PoC cannot prepare
+        // writes, so 1792 comes at PREPARE when the PoC owns the transaction. Inside a new-stack
+        // transaction, PREPARE of locking reads and DML succeeds (matching Go) and EXECUTE
+        // returns 1792 via `validate_statement_in_txn`.
+        if let Some(e) = poc.txn_write_error(&stmt) {
             self.clear_warnings_on_prepare_reject(poc);
             return Err(e);
         }
@@ -2224,6 +2228,9 @@ impl Router {
         // directly while keeping the active transaction intact.
         if in_new_txn && let Err(reason) = &new {
             self.clear_warnings_on_prepare_reject(poc);
+            if let Some(e) = self.new_stack_txn_write_error(poc, &stmt) {
+                return Err(e);
+            }
             let err = match reason {
                 Reason::Blocked(block) => {
                     tidb_base::blocked::blocked(block, "preparing this statement on the new stack")

@@ -100,6 +100,7 @@ pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
             }
             Ok(true)
         }
+        s if crate::core::plan_cache_utils::is_prepare_only_dml(s) => Ok(false),
         Stmt::Unported(_) => Err(blocked(
             "D02.2",
             "IsReadOnly of a statement the Rust AST does not have",
@@ -446,7 +447,9 @@ fn optimize_stmt_plan(
     has_table_hints: bool,
     allow_sql_binding: bool,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
-    if ctx.vars.state.isolation_read_engines.contains(&kv::TiKV) {
+    if ctx.vars.state.isolation_read_engines.contains(&kv::TiKV)
+        && !crate::core::plan_cache_utils::stmt_has_select_lock(node.node)
+    {
         // if fpv, ok := sctx.Value(core.PointPlanKey).(core.PointPlanVal): the session keeps
         // no point plan of a multi-statement query (see optimize_stmt).
         let fp = try_fast_plan(ctx, node)?;
@@ -884,6 +887,15 @@ pub fn optimize_exec_stmt(
     let parts = SessionPlanCtx::of(ctx);
     let prep_stmt = Arc::clone(&exec.prep_stmt);
     let mut prep_stmt = prep_stmt.lock();
+    if crate::core::plan_cache_utils::is_prepare_only_dml(&prep_stmt.prepared_ast.stmt) {
+        ctx.vars
+            .stmt_ctx()
+            .set_stmt_type(prep_stmt.prepared_ast.stmt_type.clone());
+        if prep_stmt.params.len() != exec.params.len() {
+            return Err(tidb_base::dbterror::plannererrors::ErrWrongParamCount.clone());
+        }
+        return Err(blocked("X", "executing DML statement on read-only node"));
+    }
     let (plan, names) = get_plan_from_plan_cache_with_privs(
         &parts,
         ctx.vars,

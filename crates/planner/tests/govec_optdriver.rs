@@ -91,8 +91,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.9", 6),
     // Virtual generated columns.
     ("D09.1", 2),
-    // The lock operator (SELECT ... FOR UPDATE).
-    ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // Static partition pruning mode (B1 / EXC.B).

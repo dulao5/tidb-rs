@@ -38,8 +38,8 @@ pub fn has_max_one_row<P: LogicalPlan + ?Sized>(p: &P, child_max_one_row: &[bool
         return false;
     }
     match p.kind() {
-        // *LogicalLock: not ported yet.
-        LogicalKind::Limit
+        LogicalKind::Lock
+        | LogicalKind::Limit
         | LogicalKind::Sort
         | LogicalKind::Selection
         | LogicalKind::Apply
