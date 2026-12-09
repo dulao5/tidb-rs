@@ -1664,3 +1664,319 @@ fn charset_collation_coercibility_metadata_and_no_arg_eval() {
         );
     }
 }
+
+#[test]
+fn str2_length_bit_length_char_length_hex_unhex() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{
+        BinaryFlag, TypeDouble, TypeLonglong, TypeNewDecimal, TypeTiDBVectorFloat32,
+        TypeUnspecified, TypeVarchar,
+    };
+    use tidb_chunk::Chunk;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::eval_expr;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, EvalState, Expr, ExprRef};
+    use tidb_parser::types::{ETInt, ETString, UnspecifiedLength};
+    use tidb_types::datum::{new_bytes_datum, new_int_datum, new_string_datum};
+    use tidb_types::field_type::{new_field_type, set_bin_chs_cln_flag};
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let st = EvalState::new();
+
+    let mut utf8_ft = new_field_type(TypeVarchar);
+    utf8_ft.set_charset("utf8mb4");
+    utf8_ft.set_collate("utf8mb4_bin");
+    utf8_ft.set_flen(16);
+
+    let mut bin_ft = new_field_type(TypeVarchar);
+    set_bin_chs_cln_flag(&mut bin_ft);
+    bin_ft.set_flen(16);
+
+    let mut unspec_ft = utf8_ft.clone();
+    unspec_ft.set_flen(UnspecifiedLength);
+
+    let mut int_ft = new_field_type(TypeLonglong);
+    int_ft.set_flen(20);
+
+    let col = |id: i64, idx: isize, ft: tidb_types::etc::FieldType| -> ExprRef {
+        Expr::Column(Column {
+            unique_id: id,
+            index: idx,
+            ret_type: Arc::new(ft),
+            orig_name: format!("c{id}"),
+            ..Column::default()
+        })
+        .into_ref()
+    };
+
+    let eval_i64 = |e: &ExprRef, chk: &Chunk| -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let mut res = Vec::new();
+        for vec_on in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_on, e, ETInt, chk, &mut out).unwrap();
+            let mut vals = Vec::with_capacity(chk.num_rows());
+            for i in 0..chk.num_rows() {
+                if out.is_null(i) {
+                    vals.push(None);
+                } else {
+                    vals.push(Some(out.get_int64(i)));
+                }
+            }
+            res.push(vals);
+        }
+        (res.remove(0), res.remove(0))
+    };
+
+    type BytesRows = Vec<Option<Vec<u8>>>;
+    let eval_bytes = |e: &ExprRef, chk: &Chunk| -> (BytesRows, BytesRows) {
+        let mut res = Vec::new();
+        for vec_on in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_on, e, ETString, chk, &mut out).unwrap();
+            let mut vals = Vec::with_capacity(chk.num_rows());
+            for i in 0..chk.num_rows() {
+                if out.is_null(i) {
+                    vals.push(None);
+                } else {
+                    vals.push(Some(out.get_bytes(i).to_vec()));
+                }
+            }
+            res.push(vals);
+        }
+        (res.remove(0), res.remove(0))
+    };
+
+    let mut chk = new_chunk_with_capacity(&[utf8_ft.clone(), bin_ft.clone(), int_ft.clone()], 5);
+    let rows: [(&[u8], &[u8], Option<i64>); 5] = [
+        (b"", b"", Some(0)),
+        ("中文".as_bytes(), "中文".as_bytes(), Some(255)),
+        (b"a\xff\xfeb", b"a\xff\xfeb", Some(-1)),
+        (b"4d7953514c", b"abc", Some(i64::MIN)),
+        (b"zz", b"1", None),
+    ];
+    for (u, b, n) in rows {
+        chk.append_datum(0, &new_string_datum(u.to_vec()));
+        chk.append_datum(1, &new_bytes_datum(b.to_vec()));
+        match n {
+            Some(v) => chk.append_datum(2, &new_int_datum(v)),
+            None => chk.append_null(2),
+        }
+    }
+
+    // LENGTH / OCTET_LENGTH
+    for name in ["length", "octet_length"] {
+        let f = new_function_base(
+            &*ctx,
+            name,
+            new_field_type(TypeUnspecified),
+            vec![col(1, 0, utf8_ft.clone())],
+        )
+        .unwrap();
+        assert_eq!(f.get_type(&*ev).get_flen(), 10);
+        let (r, v) = eval_i64(&f, &chk);
+        assert_eq!(r, vec![Some(0), Some(6), Some(4), Some(10), Some(2)]);
+        assert_eq!(r, v);
+    }
+
+    // BIT_LENGTH
+    let bl = new_function_base(
+        &*ctx,
+        "bit_length",
+        new_field_type(TypeUnspecified),
+        vec![col(1, 0, utf8_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(bl.get_type(&*ev).get_flen(), 10);
+    let (r, v) = eval_i64(&bl, &chk);
+    assert_eq!(r, vec![Some(0), Some(48), Some(32), Some(80), Some(16)]);
+    assert_eq!(r, v);
+
+    // CHAR_LENGTH / CHARACTER_LENGTH (UTF8 vs Binary)
+    for name in ["char_length", "character_length"] {
+        let f_utf8 = new_function_base(
+            &*ctx,
+            name,
+            new_field_type(TypeUnspecified),
+            vec![col(1, 0, utf8_ft.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            f_utf8.as_scalar_function().unwrap().function.sig.name,
+            "builtinCharLengthUTF8Sig"
+        );
+        let (r, v) = eval_i64(&f_utf8, &chk);
+        // "中文" -> 2 runes; b"a\xff\xfeb" -> 4 runes (each invalid byte is 1 U+FFFD rune)
+        assert_eq!(r, vec![Some(0), Some(2), Some(4), Some(10), Some(2)]);
+        assert_eq!(r, v);
+
+        let f_bin = new_function_base(
+            &*ctx,
+            name,
+            new_field_type(TypeUnspecified),
+            vec![col(2, 1, bin_ft.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            f_bin.as_scalar_function().unwrap().function.sig.name,
+            "builtinCharLengthBinarySig"
+        );
+        let (r, v) = eval_i64(&f_bin, &chk);
+        assert_eq!(r, vec![Some(0), Some(6), Some(4), Some(3), Some(1)]);
+        assert_eq!(r, v);
+    }
+
+    // HEX(str) and HEX(int)
+    let h_str = new_function_base(
+        &*ctx,
+        "hex",
+        new_field_type(TypeUnspecified),
+        vec![col(2, 1, bin_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(h_str.get_type(&*ev).get_flen(), 16 * 8);
+    let (r, v) = eval_bytes(&h_str, &chk);
+    assert_eq!(
+        r,
+        vec![
+            Some(b"".to_vec()),
+            Some(b"E4B8ADE69687".to_vec()),
+            Some(b"61FFFE62".to_vec()),
+            Some(b"616263".to_vec()),
+            Some(b"31".to_vec()),
+        ]
+    );
+    assert_eq!(r, v);
+
+    let h_int = new_function_base(
+        &*ctx,
+        "hex",
+        new_field_type(TypeUnspecified),
+        vec![col(3, 2, int_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(h_int.get_type(&*ev).get_flen(), 40);
+    let (r, v) = eval_bytes(&h_int, &chk);
+    assert_eq!(
+        r,
+        vec![
+            Some(b"0".to_vec()),
+            Some(b"FF".to_vec()),
+            Some(b"FFFFFFFFFFFFFFFF".to_vec()),
+            Some(b"8000000000000000".to_vec()),
+            None,
+        ]
+    );
+    assert_eq!(r, v);
+
+    // HEX(UnspecifiedLength) -> UnspecifiedLength
+    let h_unspec = new_function_base(
+        &*ctx,
+        "hex",
+        new_field_type(TypeUnspecified),
+        vec![col(4, 0, unspec_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(h_unspec.get_type(&*ev).get_flen(), UnspecifiedLength);
+
+    // UNHEX
+    let uh = new_function_base(
+        &*ctx,
+        "unhex",
+        new_field_type(TypeUnspecified),
+        vec![col(1, 0, utf8_ft.clone())],
+    )
+    .unwrap();
+    assert_eq!(uh.get_type(&*ev).get_flen(), (16 * 4 + 1) / 2);
+    assert_eq!(uh.get_type(&*ev).get_charset(), "binary");
+    assert_ne!(uh.get_type(&*ev).get_flag() & BinaryFlag, 0);
+    let (r, v) = eval_bytes(&uh, &chk);
+    assert_eq!(
+        r,
+        vec![
+            Some(b"".to_vec()),
+            None,
+            None,
+            Some(b"MySQL".to_vec()),
+            None
+        ]
+    );
+    assert_eq!(r, v);
+
+    let uh_odd = new_function_base(
+        &*ctx,
+        "unhex",
+        new_field_type(TypeUnspecified),
+        vec![col(2, 1, bin_ft.clone())],
+    )
+    .unwrap();
+    let (r, v) = eval_bytes(&uh_odd, &chk);
+    assert_eq!(
+        r,
+        vec![
+            Some(b"".to_vec()),
+            None,
+            None,
+            Some(vec![0x0a, 0xbc]),
+            Some(vec![0x01]),
+        ]
+    );
+    assert_eq!(r, v);
+
+    // Numeric / VectorFloat32 type dispatch checks for HEX & UNHEX
+    let dec_ft = new_field_type(TypeNewDecimal);
+    let dbl_ft = new_field_type(TypeDouble);
+    assert_eq!(
+        new_function_base(
+            &*ctx,
+            "hex",
+            new_field_type(TypeUnspecified),
+            vec![col(5, 0, dec_ft)]
+        )
+        .unwrap()
+        .as_scalar_function()
+        .unwrap()
+        .function
+        .sig
+        .name,
+        "builtinHexIntArgSig"
+    );
+    assert_eq!(
+        new_function_base(
+            &*ctx,
+            "hex",
+            new_field_type(TypeUnspecified),
+            vec![col(6, 0, dbl_ft)]
+        )
+        .unwrap()
+        .as_scalar_function()
+        .unwrap()
+        .function
+        .sig
+        .name,
+        "builtinHexIntArgSig"
+    );
+    let vec_ft = new_field_type(TypeTiDBVectorFloat32);
+    assert!(
+        new_function_base(
+            &*ctx,
+            "hex",
+            new_field_type(TypeUnspecified),
+            vec![col(7, 0, vec_ft.clone())]
+        )
+        .is_err()
+    );
+    assert!(
+        new_function_base(
+            &*ctx,
+            "unhex",
+            new_field_type(TypeUnspecified),
+            vec![col(8, 0, vec_ft)]
+        )
+        .is_err()
+    );
+}
