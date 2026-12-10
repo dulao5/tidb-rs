@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tidb-rs 架构与工程文档</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* VOICE work: a contents page for four related documents
+   IDEA the cover sheet of a design binder: two diagrams, two texts
+   PICTURE a small schematic per card showing what the diagram covers
+   COLOUR white / black, mint field for the diagrams
+   TYPE system UI fonts
+   LAYOUT title band, then a 2×2 grid of cards (diagrams first); stacks on phones */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e100f);--ink:light-dark(#0b0b0b,#edf2ee);--mute:light-dark(#5c625f,#a3aca7);--line:light-dark(#d6dbd8,#2d3330);--soft:light-dark(#f1f4f2,#171b19);--mint:light-dark(#b8f5d0,#1c4d34)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+h1{font-size:clamp(32px,5vw,48px)}
+h2{font-size:22px}
+code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.in{max-width:1240px;margin:0 auto}
+.top{border-bottom:1px solid var(--line)}
+.top p{max-width:70ch;font-size:17px;margin:12px 0 0}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.card{display:grid;grid-template-rows:auto 1fr;border:1.5px solid var(--ink);text-decoration:none;color:inherit;min-height:44px}
+.card:hover{outline:3px solid var(--ink)}
+.card:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+.pic{background:var(--soft);border-bottom:1.5px solid var(--ink);padding:16px}
+.card.d .pic{background:var(--mint)}
+.pic svg{display:block;width:100%;height:auto}
+.pic text{font:12px system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;fill:var(--ink)}
+.bx{fill:var(--bg);stroke:var(--ink);stroke-width:1.4}
+.ln{stroke:var(--ink);stroke-width:1.4;fill:none}
+.body{padding:16px 18px 20px}
+.body p{margin:8px 0 0}
+.body small{display:block;color:var(--mute);font-size:14px;margin-top:10px}
+.note{font-size:14px;color:var(--mute);margin-top:22px;max-width:80ch}
+@media(max-width:700px){.grid{grid-template-columns:1fr}}
+</style>
+
+<header class="band top"><div class="in">
+<h1>tidb-rs 架构与工程文档</h1>
+<p>两份文档和两张配套的架构图。图按 C4 的思路逐级放大，每个问题域（协议、SQL 流程、运行时、内存、工程流程）用适合它的画法。基线：tidb-rs main 88f5c060、tracker 8c03b80（2026-12-10）。</p>
+</div></header>
+
+<main class="band"><div class="in">
+<div class="grid">
+<a class="card d" href="architecture-diagram.html">
+<div class="pic"><svg viewBox="0 0 400 120" aria-hidden="true">
+<rect class="bx" x="4" y="44" width="70" height="32"/><text x="39" y="64" text-anchor="middle">客户端</text>
+<rect class="bx" x="110" y="10" width="90" height="32"/><text x="155" y="30" text-anchor="middle">tidb-rs</text>
+<rect class="bx" x="110" y="78" width="90" height="32"/><text x="155" y="98" text-anchor="middle">Go TiDB</text>
+<rect class="bx" x="250" y="44" width="70" height="32"/><text x="285" y="64" text-anchor="middle">TiKV</text>
+<rect class="bx" x="340" y="10" width="56" height="100"/><text x="368" y="64" text-anchor="middle">PD</text>
+<path class="ln" d="M74 56L110 30M74 64L110 92M200 30L250 54M200 94L250 66M200 22H340"/>
+</svg></div>
+<div class="body"><h2>架构图</h2><p>系统上下文、进程内结构、协议流入流出、一条 SELECT 的处理流程、运行时与取消、内存模型、crate 分层，共 7 张。</p><small>architecture-diagram.html</small></div>
+</a>
+<a class="card d" href="engineering-diagram.html">
+<div class="pic"><svg viewBox="0 0 400 120" aria-hidden="true">
+
+<rect class="bx" x="40" y="6" width="56" height="22"/><rect class="bx" x="110" y="36" width="56" height="22"/><rect class="bx" x="180" y="66" width="56" height="22"/><rect class="bx" x="250" y="96" width="56" height="20"/><rect class="bx" x="320" y="6" width="56" height="22"/>
+<path class="ln" d="M96 17L110 47M166 47L180 77M236 77L250 104M306 104L330 28"/>
+<text x="4" y="20">选题</text><text x="4" y="50">spec</text><text x="4" y="80">PR</text><text x="4" y="110">CI</text>
+</svg></div>
+<div class="body"><h2>工程工作流图</h2><p>两个仓库的分工、Go 分析流程、govec、广度与深度矩阵、任务生命周期泳道、如何找到上次做到哪里、负债与性能。</p><small>engineering-diagram.html</small></div>
+</a>
+<a class="card" href="architecture.md">
+<div class="pic"><svg viewBox="0 0 400 120" aria-hidden="true"><rect class="bx" x="4" y="8" width="392" height="104"/><path class="ln" d="M20 30H260M20 50H380M20 66H360M20 82H300M20 98H340"/></svg></div>
+<div class="body"><h2>架构文档（文字）</h2><p>按真实 crate、类型和函数写：两套栈与路由、服务器框架、协议、运行时、解析、优化器、执行器、各类缓存、chunk、分层和与 Go 的有意差异。</p><small>architecture.md</small></div>
+</a>
+<a class="card" href="engineering.md">
+<div class="pic"><svg viewBox="0 0 400 120" aria-hidden="true"><rect class="bx" x="4" y="8" width="392" height="104"/><path class="ln" d="M20 30H220M20 50H370M20 66H340M20 82H380M20 98H260"/></svg></div>
+<div class="body"><h2>工程方法与规划（文字）</h2><p>如何分析 v8.5.8、govec、领域/广度/深度、spec → PR → QA、找到上次做到哪里的命令、技术负债、为高级功能留的预设计、性能现状与规划。</p><small>engineering.md</small></div>
+</a>
+</div>
+<p class="note">图是自包含的 HTML（只用系统字体，不发任何外部请求），在浏览器里直接打开即可。文档与代码不一致时以代码和 <code>// go:</code> 标记为准，并请顺手修正本目录。</p>
+</div></main>
+</html>

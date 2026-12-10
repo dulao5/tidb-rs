@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tidb-rs 架构图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* VOICE work: technical reference for the owner and engineers
+   IDEA C4 drill-down (context → container → component) but each problem domain drawn in its own notation
+   PICTURE seven hand-drawn SVG plates: context, process, protocol lanes, SQL pipeline, runtime, memory, layers
+   COLOUR white / black, mint field for the new stack, red only for boundaries and failure edges
+   TYPE system UI fonts, system CJK fallback
+   LAYOUT mint title band with key figures; then one band per view: point sentence, figure full width, caption */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e100f);--ink:light-dark(#0b0b0b,#edf2ee);--mute:light-dark(#5c625f,#a3aca7);--line:light-dark(#d6dbd8,#2d3330);--soft:light-dark(#f1f4f2,#171b19);--mint:light-dark(#b8f5d0,#1c4d34);--red:light-dark(#d4231a,#ff6a5c)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+h1{font-size:clamp(32px,5vw,48px)}
+h2{font-size:clamp(22px,3vw,28px);margin-bottom:10px}
+a{color:inherit}
+code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.in{max-width:1240px;margin:0 auto}
+.top{background:var(--mint);margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(env(safe-area-inset-top,0px) + 2.5rem)}
+.top p{max-width:68ch;font-size:17px;margin:12px 0 0}
+.nav{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.nav a{border:1px solid var(--ink);border-radius:999px;padding:8px 14px;text-decoration:none;font-size:14px;min-height:40px;display:inline-flex;align-items:center}
+.nav a:hover{background:var(--ink);color:var(--bg)}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:18px;margin-top:26px}
+.kpi b{display:block;font:700 clamp(26px,3.4vw,36px)/1 system-ui,sans-serif;white-space:nowrap}
+.kpi span{font-size:14px}
+.sec{border-top:1px solid var(--line)}
+.lede{max-width:72ch;margin:0 0 18px}
+figure{margin:0}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.scroll svg{display:block;width:100%;min-width:720px;height:auto}
+figcaption{font-size:14px;color:var(--mute);margin-top:10px;max-width:90ch}
+svg text{font:13px system-ui,-apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+svg .s{font-size:11.5px;fill:var(--mute)}
+svg .h{font-weight:600;font-size:14px}
+svg .nt{stroke:none}
+.bx{fill:var(--bg);stroke:var(--ink);stroke-width:1.4}
+.mt{fill:var(--mint);stroke:var(--ink);stroke-width:1.4}
+.sf{fill:var(--soft);stroke:none}
+.dz{fill:none;stroke:var(--ink);stroke-width:1.2;stroke-dasharray:5 4}
+.ar{fill:none;stroke:var(--ink);stroke-width:1.4;marker-end:url(#ah)}
+.ad{fill:none;stroke:var(--ink);stroke-width:1.3;stroke-dasharray:5 4;marker-end:url(#ah)}
+.rd{fill:none;stroke:var(--red);stroke-width:1.6;stroke-dasharray:6 4}
+.ah{fill:var(--ink)}
+.rt{fill:var(--red)}
+.ink{fill:var(--ink)}
+.layers{display:grid;gap:4px}
+.layers div{display:grid;grid-template-columns:5.5em minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 12px;background:var(--soft);border-left:4px solid var(--ink)}
+.layers div.m{background:var(--mint)}
+.layers b{font-family:system-ui,sans-serif;white-space:nowrap}
+.layers small{color:var(--mute);font-size:13px;text-align:right}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
+@media(max-width:700px){.two{grid-template-columns:1fr}.layers small{display:none}.layers div{grid-template-columns:4.5em minmax(0,1fr)}}
+</style>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah"/></marker></defs></svg>
+
+<header class="band top"><div class="in">
+<h1>tidb-rs 架构图</h1>
+<p>一个 <code>tidb-server</code> 进程里有两套栈：逐块移植 Go TiDB v8.5.8 的新栈，以及冻结的 PoC。路由器按语句选栈，新栈只负责只读查询，写入和 DDL 仍由同集群的 Go TiDB 承担。下面按 C4 的思路逐级放大（系统上下文 → 进程内容器 → 组件），但每个问题域用适合它的画法。</p>
+<div class="kpi">
+<div><b>17 级</b><span>crate 分层（rank 0–16），只许向下依赖</span></div>
+<div><b>15.5 万行</b><span>优化器（planner）</span></div>
+<div><b>10.4 万行</b><span>执行器（executor）</span></div>
+<div><b>22/22</b><span>TPC-H SF1 计划与 Go 完全相同</span></div>
+<div><b>0.96×</b><span>TPC-H 总耗时，相对 Go</span></div>
+</div>
+<nav class="nav" aria-label="目录"><a href="#ctx">1 系统上下文</a><a href="#proc">2 进程内结构</a><a href="#proto">3 协议流入流出</a><a href="#sql">4 SQL 处理流程</a><a href="#rt">5 运行时</a><a href="#mem">6 内存模型</a><a href="#layer">7 分层</a><a href="index.html">返回首页</a></nav>
+</div></header>
+
+<section class="band sec" id="ctx"><div class="in">
+<h2>1. tidb-rs 只接读流量，写入、DDL 和不支持的语句交给 Go TiDB</h2>
+<p class="lede">系统上下文（C4 第 1 层）。流量有四种进入方式（ADR 0009）：① Go 执行、tidb-rs 用同一 TSO 重算并比对的影子读；② 客户端直连只读 autocommit；③ 直连只读显式事务；④ TiProxy 按语句分流。tidb-rs 用 <code>dulao5/client-rust</code> 替代 client-go 访问 PD 和 TiKV。</p>
+<figure><div class="scroll">
+<svg viewBox="0 0 960 360" role="img" aria-label="系统上下文：客户端经 TiProxy 或直连进入 tidb-rs 与 Go TiDB，二者共享 PD 和 TiKV">
+<rect class="bx" x="20" y="150" width="140" height="60" rx="4"/><text x="90" y="177" text-anchor="middle" class="h">MySQL 客户端</text><text x="90" y="196" text-anchor="middle" class="s">应用 / tiup bench</text>
+<rect class="bx" x="220" y="150" width="130" height="60" rx="4"/><text x="285" y="177" text-anchor="middle" class="h">TiProxy</text><text x="285" y="196" text-anchor="middle" class="s">dulao5/tiproxy</text>
+<rect class="mt" x="430" y="60" width="200" height="80" rx="4"/><text x="530" y="92" text-anchor="middle" class="h nt">tidb-rs</text><text x="530" y="112" text-anchor="middle" class="nt">只读 SQL · strict/fallback</text>
+<rect class="bx" x="430" y="220" width="200" height="80" rx="4"/><text x="530" y="252" text-anchor="middle" class="h">Go TiDB v8.5.8</text><text x="530" y="272" text-anchor="middle">写入 · DDL · ANALYZE</text>
+<rect class="bx" x="770" y="30" width="170" height="60" rx="4"/><text x="855" y="56" text-anchor="middle" class="h">PD / etcd</text><text x="855" y="75" text-anchor="middle" class="s">TSO · region · schema 版本</text>
+<rect class="bx" x="770" y="150" width="170" height="70" rx="4"/><text x="855" y="180" text-anchor="middle" class="h">TiKV</text><text x="855" y="200" text-anchor="middle" class="s">打补丁版本 · coprocessor</text>
+<rect class="dz" x="770" y="270" width="170" height="56" rx="4"/><text x="855" y="295" text-anchor="middle" class="h">TiFlash</text><text x="855" y="313" text-anchor="middle" class="s">MPP（tidb-rs 规划中）</text>
+<path class="ar" d="M160 180H218"/><text x="189" y="170" text-anchor="middle" class="s">MySQL</text>
+<path class="ad" d="M90 150V36H540V58"/><text x="300" y="30" text-anchor="middle">② ③ 直连只读</text>
+<path class="ar" d="M350 168L428 112"/><text x="372" y="128" text-anchor="middle">④ 读</text>
+<path class="ar" d="M350 192L428 248"/><text x="372" y="236" text-anchor="middle">写 / DDL</text>
+<path class="ad" d="M580 220V142"/><text x="590" y="186" class="s">① 影子读 0xf8</text>
+<path class="ar" d="M630 78L768 62"/><text x="700" y="62" text-anchor="middle" class="s">取 TSO / 版本</text>
+<path class="ar" d="M630 118L768 175"/><text x="694" y="135" text-anchor="middle" class="s">cop · Get</text>
+<path class="ar" d="M630 250L768 205"/><text x="700" y="243" text-anchor="middle" class="s">读写 · 2PC</text>
+<path class="ar" d="M630 280L768 298"/><text x="700" y="305" text-anchor="middle" class="s">MPP</text>
+</svg></div>
+<figcaption>实线是已在运行的路径，虚线是可选入口或规划中的部分。影子读时 Go TiDB 把语句和读时间戳发给 tidb-rs，tidb-rs 用同一快照重算并比对结果摘要，不一致记入 <code>/shadow/mismatches</code>。</figcaption>
+</figure>
+</div></section>
+
+<section class="band sec" id="proc"><div class="in">
+<h2>2. 一个进程两个运行时：数据面跑 SQL，控制面保证 lease 不被饿死</h2>
+<p class="lede">进程内容器（C4 第 2 层）。协议适配层是唯一接触线协议的地方；路由器按 <code>--new-stack</code> 模式决定交给哪套栈。SQL 全部在 tokio 数据面池里跑，PD TSO、schema/权限/sysvar 同步放在独立的 2 线程控制面里，重查询再多也不会拖住 schema lease 续约。</p>
+<figure><div class="scroll">
+<svg viewBox="0 0 960 430" role="img" aria-label="tidb-server 进程内部：协议层、路由器、新栈与 PoC 栈、共享缓存、数据面与控制面两个运行时">
+<rect class="sf" x="10" y="10" width="940" height="410" rx="6"/><text x="26" y="34" class="h nt">tidb-server 进程（入口 crates/poc/server/src/main.rs）</text>
+<rect class="bx" x="30" y="56" width="280" height="80" rx="4"/><text x="170" y="84" text-anchor="middle" class="h">协议适配层（rank 16）</text><text x="170" y="104" text-anchor="middle" class="s">packetio · 握手/TLS · 命令分派</text><text x="170" y="122" text-anchor="middle" class="s">结果编码 DumpTextRow/BinaryRow</text>
+<rect class="bx" x="350" y="56" width="190" height="80" rx="4"/><text x="445" y="84" text-anchor="middle" class="h">路由器 Router</text><text x="445" y="104" text-anchor="middle" class="s">off / fallback / strict</text><text x="445" y="122" text-anchor="middle" class="s">/debug/route</text>
+<rect class="mt" x="590" y="46" width="340" height="104" rx="4"/><text x="760" y="72" text-anchor="middle" class="h nt">新栈（rank 0–15）</text><text x="760" y="94" text-anchor="middle" class="nt">session → planner → executor</text><text x="760" y="114" text-anchor="middle" class="nt">→ store（client-rust）</text><text x="760" y="136" text-anchor="middle" class="s nt">每个函数带 // go: 标记</text>
+<rect class="bx" x="590" y="172" width="340" height="56" rx="4" style="stroke-dasharray:5 4"/><text x="760" y="196" text-anchor="middle" class="h">PoC 栈（冻结，Rule 13）</text><text x="760" y="215" text-anchor="middle" class="s">只修崩溃和正确性 · 新栈不支持时兜底</text>
+<path class="ar" d="M310 96H348"/><text x="329" y="88" text-anchor="middle" class="s">AST</text>
+<path class="ar" d="M540 90H588"/><text x="564" y="82" text-anchor="middle" class="s">新栈</text>
+<path class="ad" d="M520 136V200H588"/><text x="512" y="160" text-anchor="end" class="s">off / blocked 回滚</text>
+<rect class="bx" x="30" y="170" width="520" height="74" rx="4"/><text x="40" y="190" class="h">实例级共享（全进程一份）</text>
+<rect class="mt" x="40" y="200" width="118" height="34" rx="3"/><text x="99" y="222" text-anchor="middle" class="nt">InfoSchema v2</text>
+<rect class="mt" x="166" y="200" width="118" height="34" rx="3"/><text x="225" y="222" text-anchor="middle" class="nt">Stats cache</text>
+<rect class="mt" x="292" y="200" width="118" height="34" rx="3"/><text x="351" y="222" text-anchor="middle" class="nt">Plan cache</text>
+<rect class="mt" x="418" y="200" width="122" height="34" rx="3"/><text x="479" y="222" text-anchor="middle" class="nt">Copr cache</text>
+<rect class="bx" x="30" y="280" width="440" height="124" rx="4"/><text x="250" y="304" text-anchor="middle" class="h">数据面运行时 ExecPool（tokio）</text>
+<text x="46" y="330">连接任务 = 语句任务：解析、计划、根执行器</text><text x="46" y="352">在同一任务里跑，没有线程间转手</text>
+<text x="46" y="374" class="s">只有并行算子 worker 另起任务 · Steal / NoSteal 拓扑</text><text x="46" y="394" class="s">Q1 准入 · Q2 按 store 在途窗口 · Q3 有界阻塞池</text>
+<rect class="bx" x="500" y="280" width="430" height="124" rx="4"/><text x="715" y="304" text-anchor="middle" class="h">控制面运行时（独立 2 线程）</text>
+<text x="516" y="330">status 端口 · PD TSO 流 · etcd</text><text x="516" y="352">schema / 权限 / sysvar 同步循环</text><text x="516" y="374" class="s">stats sync load worker（singleflight）</text><text x="516" y="394" class="s">PD 失联时按 Go 规则继续用缓存 schema（约 99 s）</text>
+<path class="ar" d="M250 280V246"/><text x="258" y="266" class="s">查</text>
+<path class="ar" d="M560 280L520 246"/><text x="560" y="262" class="s">后台 reload / 加载</text>
+</svg></div>
+<figcaption>新栈遇到未移植的边界时，fallback 模式在打开执行器之前回滚会话、交给 PoC；strict 模式直接返回 1235 并写明卡在哪个块。压测和与 Go 的对比都用 strict。</figcaption>
+</figure>
+</div></section>
+
+<section class="band sec" id="proto"><div class="in">
+<h2>3. 协议边界之后，会话只看到 AST 和类型化的 chunk</h2>
+<p class="lede">网络协议的流入与流出。上排是请求从 socket 进入，下排是结果写回。红色虚线是 ADR 0010 的协议边界：rank ≤ 15 的 crate 看不到任何线协议类型，将来接 PostgreSQL 协议时只换左边。</p>
+<figure><div class="scroll">
+<svg viewBox="0 0 960 300" role="img" aria-label="协议流入流出：socket 经分包、握手、分派进入协议无关会话；结果经编码、分包写回 socket">
+<text x="20" y="26" class="h">流入</text><text x="20" y="290" class="h">流出</text>
+<rect class="bx" x="20" y="40" width="160" height="74" rx="4"/><text x="100" y="66" text-anchor="middle" class="h">packetio 读包</text><text x="100" y="86" text-anchor="middle" class="s">16 KiB 缓冲 · 0xffffff 分包</text><text x="100" y="103" text-anchor="middle" class="s">zlib/zstd 压缩 · 读超时</text>
+<rect class="bx" x="210" y="40" width="160" height="74" rx="4"/><text x="290" y="66" text-anchor="middle" class="h">握手与认证</text><text x="290" y="86" text-anchor="middle" class="s">rustls · auth switch</text><text x="290" y="103" text-anchor="middle" class="s">sha2/sm3 须走 TLS（R39）</text>
+<rect class="bx" x="400" y="40" width="160" height="74" rx="4"/><text x="480" y="66" text-anchor="middle" class="h">命令分派 dispatch</text><text x="480" y="86" text-anchor="middle" class="s">COM_QUERY · STMT_*</text><text x="480" y="103" text-anchor="middle" class="s">SET_OPTION · FIELD_LIST</text>
+<rect class="bx" x="590" y="40" width="160" height="74" rx="4"/><text x="670" y="66" text-anchor="middle" class="h">解析与路由</text><text x="670" y="86" text-anchor="middle" class="s">tidb_parser::parse</text><text x="670" y="103" text-anchor="middle" class="s">Router::query 选栈</text>
+<rect class="mt" x="800" y="40" width="140" height="210" rx="4"/><text x="870" y="120" text-anchor="middle" class="h nt">会话 Session</text><text x="870" y="142" text-anchor="middle" class="nt">协议无关</text><text x="870" y="166" text-anchor="middle" class="s nt">入：AST + Datum 参数</text><text x="870" y="186" text-anchor="middle" class="s nt">出：chunk 流 + 错误</text>
+<path class="ar" d="M180 77H208"/><path class="ar" d="M370 77H398"/><path class="ar" d="M560 77H588"/><path class="ar" d="M750 77H798"/>
+<rect class="bx" x="590" y="176" width="160" height="74" rx="4"/><text x="670" y="202" text-anchor="middle" class="h">列信息</text><text x="670" y="222" text-anchor="middle" class="s">write_column_info</text><text x="670" y="239" text-anchor="middle" class="s">列元数据与 Go 一致</text>
+<rect class="bx" x="400" y="176" width="160" height="74" rx="4"/><text x="480" y="202" text-anchor="middle" class="h">行编码</text><text x="480" y="222" text-anchor="middle" class="s">文本 / 二进制协议</text><text x="480" y="239" text-anchor="middle" class="s">逐 chunk 写出</text>
+<rect class="bx" x="210" y="176" width="160" height="74" rx="4"/><text x="290" y="202" text-anchor="middle" class="h">KILL 检查点</text><text x="290" y="222" text-anchor="middle" class="s">只在 chunk 边界</text><text x="290" y="239" text-anchor="middle" class="s">不会写出半个包</text>
+<rect class="bx" x="20" y="176" width="160" height="74" rx="4"/><text x="100" y="202" text-anchor="middle" class="h">packetio 写包</text><text x="100" y="222" text-anchor="middle" class="s">分包 · 压缩 · flush</text><text x="100" y="239" text-anchor="middle" class="s">动态 max_allowed_packet</text>
+<path class="ar" d="M800 213H752"/><path class="ar" d="M590 213H562"/><path class="ar" d="M400 213H372"/><path class="ar" d="M210 213H182"/>
+<path class="rd" d="M775 18V282"/><text x="770" y="16" text-anchor="end" style="fill:var(--red)">协议边界 ADR 0010</text>
+</svg></div>
+<figcaption>结果编码（<code>column.rs</code>、<code>dump.rs</code>、<code>result_encoder.rs</code>）是 Go DumpTextRow / DumpBinaryRow 的完整移植。认证插件有 native_password、caching_sha2、tidb_sm3、tidb_auth_token（JWKS）和 session_token。</figcaption>
+</figure>
+</div></section>
+
+<section class="band sec" id="sql">
+<div class="in">
+<h2>4. 一条 SELECT：编译分两条路，执行从根往下拉 chunk</h2>
+<p class="lede">SQL 处理流程（C4 第 3 层，新栈组件）。第一排是编译前的准备；第二排是优化器，点查走快速路径，其余走逻辑优化 → 物理优化 → 后处理；第三排是执行，从右往左一直到 TiKV。虚线框是各阶段查询的共享缓存。</p>
+<figure><div class="scroll">
+<svg viewBox="0 0 960 440" role="img" aria-label="SQL 处理流程：解析、路由、事务准备、编译；优化器快速路径与完整路径；执行器经 TableReader、coprocessor 到 TiKV">
+<rect class="bx" x="20" y="30" width="140" height="56" rx="4"/><text x="90" y="54" text-anchor="middle" class="h">解析</text><text x="90" y="73" text-anchor="middle" class="s">LR(1) · 5,683 状态</text>
+<rect class="bx" x="190" y="30" width="130" height="56" rx="4"/><text x="255" y="54" text-anchor="middle" class="h">路由</text><text x="255" y="73" text-anchor="middle" class="s">schema 检查 · 选栈</text>
+<rect class="bx" x="350" y="30" width="160" height="56" rx="4"/><text x="430" y="54" text-anchor="middle" class="h">事务上下文</text><text x="430" y="73" text-anchor="middle" class="s">TSO future · 重置语句</text>
+<rect class="mt" x="540" y="30" width="170" height="56" rx="4"/><text x="625" y="54" text-anchor="middle" class="h nt">Compiler::compile</text><text x="625" y="73" text-anchor="middle" class="s nt">同步 · 应用全局绑定</text>
+<rect class="dz" x="750" y="30" width="190" height="56" rx="4"/><text x="845" y="54" text-anchor="middle" class="h">Plan cache</text><text x="845" y="73" text-anchor="middle" class="s">命中：按路径复制重建</text>
+<path class="ar" d="M160 58H188"/><text x="174" y="50" text-anchor="middle" class="s">AST</text>
+<path class="ar" d="M320 58H348"/><path class="ar" d="M510 58H538"/>
+<path class="ad" d="M710 52H748"/><path class="ad" d="M750 66H712"/><text x="730" y="100" text-anchor="middle" class="s">查 / 存</text>
+<rect class="bx" x="170" y="140" width="170" height="56" rx="4"/><text x="255" y="164" text-anchor="middle" class="h">try_fast_plan</text><text x="255" y="183" text-anchor="middle" class="s">PointGet / BatchPointGet</text>
+<rect class="bx" x="380" y="140" width="160" height="56" rx="4"/><text x="460" y="164" text-anchor="middle" class="h">逻辑优化</text><text x="460" y="183" text-anchor="middle" class="s">规则按 Go flag 顺序</text>
+<rect class="bx" x="570" y="140" width="170" height="56" rx="4"/><text x="655" y="164" text-anchor="middle" class="h">物理优化</text><text x="655" y="183" text-anchor="middle" class="s">FindBestTask · 代价 v2</text>
+<rect class="bx" x="770" y="140" width="170" height="56" rx="4"/><text x="855" y="164" text-anchor="middle" class="h">post_optimize</text><text x="855" y="183" text-anchor="middle" class="s">计划 ID 与 Go 同序</text>
+<path class="ar" d="M600 86L280 138"/><text x="380" y="112" class="s">点查</text>
+<path class="ar" d="M625 86L480 138"/><text x="560" y="122" class="s">其余</text>
+<path class="ar" d="M540 168H568"/><path class="ar" d="M740 168H768"/>
+<rect class="dz" x="170" y="212" width="570" height="30" rx="4"/><text x="455" y="232" text-anchor="middle">InfoSchema v2 · Stats cache：表与列信息、基数估计、Ranger</text>
+<rect class="mt" x="770" y="280" width="170" height="56" rx="4"/><text x="855" y="304" text-anchor="middle" class="h nt">build + open</text><text x="855" y="323" text-anchor="middle" class="s nt">按 PhysicalKind 建树</text>
+<rect class="bx" x="570" y="280" width="170" height="56" rx="4"/><text x="655" y="304" text-anchor="middle" class="h">根执行器 next()</text><text x="655" y="323" text-anchor="middle" class="s">Volcano + chunk · RPN</text>
+<rect class="bx" x="380" y="280" width="160" height="56" rx="4"/><text x="460" y="304" text-anchor="middle" class="h">TableReader</text><text x="460" y="323" text-anchor="middle" class="s">IndexLookUp · 下推</text>
+<rect class="bx" x="170" y="280" width="180" height="56" rx="4"/><text x="260" y="304" text-anchor="middle" class="h">copr worker</text><text x="260" y="323" text-anchor="middle" class="s">region/bucket 切分 · paging</text>
+<rect class="ink" x="20" y="280" width="120" height="56" rx="4"/><text x="80" y="313" text-anchor="middle" class="h nt" style="fill:var(--bg)">TiKV</text>
+<path class="ar" d="M855 196V278"/><text x="865" y="244" class="s">物理计划</text>
+<path class="ar" d="M770 308H742"/><path class="ar" d="M570 308H542"/><path class="ar" d="M380 308H352"/><path class="ar" d="M170 308H142"/>
+<text x="155" y="356" text-anchor="middle" class="s">gRPC</text><text x="365" y="356" text-anchor="middle" class="s">cop task</text>
+<rect class="dz" x="170" y="370" width="180" height="30" rx="4"/><text x="260" y="390" text-anchor="middle">Copr cache · 采样 LRU</text>
+<path class="ad" d="M260 370V338"/>
+<rect class="bx" x="570" y="376" width="370" height="40" rx="4"/><text x="755" y="401" text-anchor="middle">write_chunks → 客户端 · slow log · summary</text>
+<path class="ar" d="M655 336V374"/>
+</svg></div>
+<figcaption>TiKV 返回的是 Go chunk 格式，执行器零拷贝借用响应缓冲区。表达式在规划侧是 Go 形状的 <code>enum Expr</code>，执行侧编译为不可变的 <code>RpnProgram</code>，每个函数只有一份函数体，由宏同时生成行驱动和向量驱动。</figcaption>
+</figure>
+</div></section>
+
+<section class="band sec" id="rt"><div class="in">
+<h2>5. 运行时：任务在 1 ms 检查点让出，取消沿令牌树向下传</h2>
+<p class="lede">左边是调度：语句先过准入（Q1），在数据面 worker 上执行，每个检查点都查 KILL 和内存，本次 poll 超过 1 ms 才让出；读 RPC 受按 store 的在途窗口（Q2）限制。右上是取消的传播，右下是重算子的结构约定（Rule 14）。</p>
+<figure><div class="scroll">
+<svg viewBox="0 0 960 380" role="img" aria-label="运行时：准入队列、ExecPool worker 时间片与检查点、store 窗口；取消令牌树；Core 加外壳">
+<rect class="bx" x="20" y="50" width="120" height="70" rx="4"/><text x="80" y="78" text-anchor="middle" class="h">Q1 准入</text><text x="80" y="98" text-anchor="middle" class="s">Go TokenLimiter</text>
+<path class="ar" d="M140 85H168"/>
+<rect class="sf" x="170" y="20" width="420" height="210" rx="4"/><text x="186" y="42" class="h nt">ExecPool worker（Steal：工作窃取 / NoSteal）</text>
+<g id="lanes"></g>
+<text x="186" y="218" class="s nt">竖线 = checkpoint：查 KILL 与内存，超过 1 ms 才让出</text>
+<rect class="bx" x="170" y="250" width="200" height="56" rx="4"/><text x="270" y="274" text-anchor="middle" class="h">Q2 store 在途窗口</text><text x="270" y="293" text-anchor="middle" class="s">tidb_store_limit</text>
+<rect class="bx" x="390" y="250" width="200" height="56" rx="4"/><text x="490" y="274" text-anchor="middle" class="h">Q3 有界阻塞池</text><text x="490" y="293" text-anchor="middle" class="s">同步阻塞操作</text>
+<path class="ar" d="M270 230V248"/><path class="ar" d="M490 230V248"/>
+<path class="ar" d="M170 278H110V322"/><rect class="ink" x="50" y="324" width="120" height="40" rx="4"/><text x="110" y="349" text-anchor="middle" class="h nt" style="fill:var(--bg)">TiKV</text>
+<text x="190" y="340" class="s">读 RPC：drop future 即取消</text><text x="190" y="358" style="fill:var(--red)" class="s">写 RPC：禁止靠 drop 取消（为写路径预留）</text>
+<rect class="bx" x="690" y="20" width="200" height="44" rx="4"/><text x="790" y="47" text-anchor="middle" class="h">SqlKiller（KILL 信号）</text>
+<rect class="bx" x="690" y="94" width="200" height="44" rx="4"/><text x="790" y="121" text-anchor="middle" class="h">KillCancel（会话级）</text>
+<rect class="bx" x="630" y="168" width="96" height="40" rx="4"/><text x="678" y="193" text-anchor="middle">ChildToken</text>
+<rect class="bx" x="742" y="168" width="96" height="40" rx="4"/><text x="790" y="193" text-anchor="middle">ChildToken</text>
+<rect class="bx" x="854" y="168" width="96" height="40" rx="4"/><text x="902" y="193" text-anchor="middle">ChildToken</text>
+<path class="ar" d="M790 64V92"/><path class="ar" d="M760 138L690 166"/><path class="ar" d="M790 138V166"/><path class="ar" d="M820 138L890 166"/>
+<text x="790" y="226" text-anchor="middle" class="s">每个算子 worker 一个子令牌</text>
+<rect class="bx" x="630" y="250" width="320" height="114" rx="4"/><text x="790" y="272" text-anchor="middle" class="h">外壳：保留 Go 的 worker / channel 结构</text>
+<rect class="mt" x="660" y="284" width="260" height="66" rx="4"/><text x="790" y="310" text-anchor="middle" class="h nt">*Core：同步、单线程状态机</text><text x="790" y="332" text-anchor="middle" class="s nt">L1 移植 · 无 channel · 可单测</text>
+</svg></div>
+<figcaption>已有的 Core：HashJoinCore、HashAgg Partial/Final/Unparallel、MergeJoinCore、IndexLookUpJoin / IndexHashJoin 内层、NestedLoopApplyCore。Core 与调度无关，所以将来换成 Morsel 式调度（Phase 6 S1）时 Core 不用重写。N3 基准：引入运行时无回退（中位数 −1.7%～+1.5%）。</figcaption>
+</figure>
+</div></section>
+
+<section class="band sec" id="mem"><div class="in">
+<h2>6. 内存模型：所有权单向向下，计费按真实分配，数据尽量借用</h2>
+<p class="lede">三件事分开看。左：会话状态的所有权，worker 只拿到语句开始时冻结的上下文，永远碰不到 SessionVars。中：内存计费树，按 jemalloc 实际分配字节计（64 KiB 一批），超限时沿动作链处理。右：数据如何在各层之间共享而不复制。</p>
+<figure><div class="scroll">
+<svg viewBox="0 0 960 380" role="img" aria-label="内存模型：会话三层所有权、内存 Tracker 树与超限动作链、零拷贝的数据共享">
+<text x="20" y="22" class="h">所有权（N2）</text><text x="340" y="22" class="h">内存计费（A1）</text><text x="660" y="22" class="h">数据共享（N1 · N5a · N13）</text>
+<rect class="bx" x="20" y="40" width="280" height="54" rx="4"/><text x="160" y="63" text-anchor="middle" class="h">Session（独占，&amp;mut）</text><text x="160" y="82" text-anchor="middle" class="s">SessionVars · 事务槽</text>
+<rect class="bx" x="20" y="124" width="280" height="54" rx="4"/><text x="160" y="147" text-anchor="middle" class="h">Arc&lt;SessionShared&gt;</text><text x="160" y="166" text-anchor="middle" class="s">killer · tracker · process info</text>
+<rect class="bx" x="20" y="208" width="280" height="54" rx="4"/><text x="160" y="231" text-anchor="middle" class="h">Arc&lt;StmtCtx&gt;</text><text x="160" y="250" text-anchor="middle" class="s">语句开始时冻结，只读</text>
+<rect class="mt" x="20" y="292" width="280" height="54" rx="4"/><text x="160" y="315" text-anchor="middle" class="h nt">ExecCtx</text><text x="160" y="334" text-anchor="middle" class="s nt">并行 worker 只见这一层</text>
+<path class="ar" d="M160 94V122"/><path class="ar" d="M160 178V206"/><path class="ar" d="M160 262V290"/>
+<text x="170" y="112" class="s">持有</text><text x="170" y="196" class="s">每条语句新建</text><text x="170" y="280" class="s">派生</text>
+<rect class="bx" x="380" y="40" width="200" height="44" rx="4"/><text x="480" y="67" text-anchor="middle" class="h">全局 Tracker</text>
+<rect class="bx" x="340" y="120" width="130" height="40" rx="4"/><text x="405" y="145" text-anchor="middle">会话</text>
+<rect class="bx" x="490" y="120" width="130" height="40" rx="4"/><text x="555" y="145" text-anchor="middle">会话</text>
+<rect class="bx" x="340" y="196" width="130" height="40" rx="4"/><text x="405" y="221" text-anchor="middle">语句</text>
+<rect class="bx" x="340" y="272" width="62" height="40" rx="4"/><text x="371" y="297" text-anchor="middle" class="s">HashJoin</text>
+<rect class="bx" x="408" y="272" width="62" height="40" rx="4"/><text x="439" y="297" text-anchor="middle" class="s">HashAgg</text>
+<path class="ar" d="M450 84L410 118"/><path class="ar" d="M510 84L550 118"/><path class="ar" d="M405 160V194"/><path class="ar" d="M390 236L372 270"/><path class="ar" d="M420 236L438 270"/>
+<rect class="bx" x="490" y="196" width="130" height="116" rx="4"/><text x="555" y="218" text-anchor="middle" class="h">超限动作链</text><text x="555" y="244" text-anchor="middle">① 记日志</text><text x="555" y="268" text-anchor="middle">② 落盘（底层是桩）</text><text x="555" y="292" text-anchor="middle" style="fill:var(--red)">③ 取消 8175</text>
+<path class="ad" d="M470 292H488"/>
+<text x="340" y="340" class="s">TrackedAlloc 按实际分配计费，64 KiB 一批</text><text x="340" y="358" class="s">不用 Go 的估算式 Consume 和 chunk 复用池</text>
+<rect class="ink" x="660" y="40" width="280" height="44" rx="4"/><text x="800" y="67" text-anchor="middle" class="h nt" style="fill:var(--bg)">TiKV 响应 Bytes</text>
+<rect class="mt" x="660" y="114" width="280" height="54" rx="4"/><text x="800" y="137" text-anchor="middle" class="h nt">Chunk 列（Go 格式，非 Arrow）</text><text x="800" y="156" text-anchor="middle" class="s nt">null bitmap · offsets · triomphe::Arc 共享</text>
+<rect class="bx" x="660" y="198" width="280" height="44" rx="4"/><text x="800" y="225" text-anchor="middle">RpnProgram 直接借用列求值</text>
+<rect class="bx" x="660" y="272" width="130" height="74" rx="4"/><text x="725" y="296" text-anchor="middle" class="h">PlanArena</text><text x="725" y="316" text-anchor="middle" class="s">每语句一个</text><text x="725" y="334" text-anchor="middle" class="s">PlanId 引用</text>
+<rect class="bx" x="810" y="272" width="130" height="74" rx="4"/><text x="875" y="296" text-anchor="middle" class="h">物理计划</text><text x="875" y="316" text-anchor="middle" class="s">Arc 写时复制</text><text x="875" y="334" text-anchor="middle" class="s">与 plan cache 共享</text>
+<path class="ar" d="M800 84V112"/><text x="810" y="102" class="s">借用，不拷贝</text>
+<path class="ar" d="M800 168V196"/>
+<path class="ar" d="M790 309H808"/>
+</svg></div>
+<figcaption>长生命周期的共享元数据（InfoSchema、表统计、sysvar 覆盖层）一律 <code>Arc</code> + 写时复制，没有内部可变性（N13）。Plan cache 命中时只沿变化的路径复制节点，Go 每次命中都要深拷贝整棵计划。</figcaption>
+</figure>
+</div></section>
+
+<section class="band sec" id="layer"><div class="in">
+<h2>7. 分层：Go 的包依赖有环，这里强制成单向</h2>
+<p class="lede">每个 crate 有一个 rank，只能依赖 rank 更低的 crate，CI 用 <code>scripts/check_layers.py</code> 检查（<code>layers.toml</code>，N0）。上面的图里每个组件都能在这张表里找到所在层。</p>
+<div class="layers" role="list">
+<div class="m" role="listitem"><b>16</b><span>server</span><small>唯一接触线协议</small></div>
+<div class="m" role="listitem"><b>15</b><span>session</span><small>协议无关会话</small></div>
+<div class="m" role="listitem"><b>14</b><span>executor</span><small>Volcano + chunk</small></div>
+<div class="m" role="listitem"><b>13</b><span>planner</span><small>逻辑 / 物理优化</small></div>
+<div role="listitem"><b>11–12</b><span>store · sessiontxn；expr-pushdown · domain</span><small>KV 访问、事务、schema 同步</small></div>
+<div role="listitem"><b>9–10</b><span>infoschema；observe · statistics</span><small>元数据、统计、可观测</small></div>
+<div role="listitem"><b>7–8</b><span>sessionctx；systable · expression · privilege</span><small>上下文与表达式</small></div>
+<div role="listitem"><b>4–6</b><span>execdetails · codec；kv；tablecodec</span><small>编码</small></div>
+<div role="listitem"><b>2–3</b><span>types；model · chunk</span><small>数据类型与列式格式</small></div>
+<div role="listitem"><b>0–1</b><span>base · metrics · expression-macros；parser · memory · runtime · log</span><small>基础设施</small></div>
+</div>
+<p style="margin-top:18px"><a href="engineering-diagram.html">下一张：工程工作流图 →</a></p>
+</div></section>
+
+<script>
+{
+const g=document.getElementById('lanes');
+const NS='http://www.w3.org/2000/svg';
+const lanes=[[[0,120],[130,60],[200,150]],[[0,80],[90,180],[280,40]],[[0,200],[210,70],[290,60]],[[0,60],[70,100],[180,120]]];
+let s=7;const rnd=()=>(s=s*16807%2147483647)/2147483647;
+lanes.forEach((tasks,i)=>{const y=58+i*38;
+ const ln=document.createElementNS(NS,'line');ln.setAttribute('x1',186);ln.setAttribute('x2',576);ln.setAttribute('y1',y+12);ln.setAttribute('y2',y+12);ln.setAttribute('stroke','var(--line)');g.appendChild(ln);
+ tasks.forEach(([x,w],j)=>{const r=document.createElementNS(NS,'rect');r.setAttribute('x',186+x);r.setAttribute('y',y);r.setAttribute('width',w-6);r.setAttribute('height',24);r.setAttribute('rx',3);r.setAttribute('class',(i+j)%3===0?'mt':'bx');g.appendChild(r);
+  for(let c=186+x+18;c<186+x+w-12;c+=22+rnd()*16){const t=document.createElementNS(NS,'line');t.setAttribute('x1',c);t.setAttribute('x2',c);t.setAttribute('y1',y+4);t.setAttribute('y2',y+20);t.setAttribute('stroke','var(--ink)');t.setAttribute('stroke-width',1.2);g.appendChild(t)}
+ });
+ });
+}
+</script>
+</html>
