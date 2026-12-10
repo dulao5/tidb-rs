@@ -4,20 +4,18 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>tidb-rs 架构图</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
 <style>
 /* VOICE work: technical reference for the owner and engineers
    IDEA C4 drill-down (context → container → component) but each problem domain drawn in its own notation
    PICTURE seven hand-drawn SVG plates: context, process, protocol lanes, SQL pipeline, runtime, memory, layers
    COLOUR white / black, mint field for the new stack, red only for boundaries and failure edges
-   TYPE Space Grotesk 700 + Inter, system CJK fallback
+   TYPE system UI fonts, system CJK fallback
    LAYOUT mint title band with key figures; then one band per view: point sentence, figure full width, caption */
 :root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e100f);--ink:light-dark(#0b0b0b,#edf2ee);--mute:light-dark(#5c625f,#a3aca7);--line:light-dark(#d6dbd8,#2d3330);--soft:light-dark(#f1f4f2,#171b19);--mint:light-dark(#b8f5d0,#1c4d34);--red:light-dark(#d4231a,#ff6a5c)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
-body{background:var(--bg);color:var(--ink);font:16px/1.6 Inter,"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif;overflow-x:clip;margin:0}
-h1,h2{font-family:"Space Grotesk",Inter,"PingFang SC",sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
 h1{font-size:clamp(32px,5vw,48px)}
 h2{font-size:clamp(22px,3vw,28px);margin-bottom:10px}
 a{color:inherit}
@@ -30,7 +28,7 @@ code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 .nav a{border:1px solid var(--ink);border-radius:999px;padding:8px 14px;text-decoration:none;font-size:14px;min-height:40px;display:inline-flex;align-items:center}
 .nav a:hover{background:var(--ink);color:var(--bg)}
 .kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:18px;margin-top:26px}
-.kpi b{display:block;font:700 clamp(26px,3.4vw,36px)/1 "Space Grotesk",Inter,sans-serif;white-space:nowrap}
+.kpi b{display:block;font:700 clamp(26px,3.4vw,36px)/1 system-ui,sans-serif;white-space:nowrap}
 .kpi span{font-size:14px}
 .sec{border-top:1px solid var(--line)}
 .lede{max-width:72ch;margin:0 0 18px}
@@ -38,7 +36,7 @@ figure{margin:0}
 .scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .scroll svg{display:block;width:100%;min-width:720px;height:auto}
 figcaption{font-size:14px;color:var(--mute);margin-top:10px;max-width:90ch}
-svg text{font:13px Inter,"PingFang SC","Noto Sans CJK SC",sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+svg text{font:13px system-ui,-apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
 svg .s{font-size:11.5px;fill:var(--mute)}
 svg .h{font-weight:600;font-size:14px}
 svg .nt{stroke:none}
@@ -55,7 +53,7 @@ svg .nt{stroke:none}
 .layers{display:grid;gap:4px}
 .layers div{display:grid;grid-template-columns:5.5em minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 12px;background:var(--soft);border-left:4px solid var(--ink)}
 .layers div.m{background:var(--mint)}
-.layers b{font-family:"Space Grotesk",Inter,sans-serif;white-space:nowrap}
+.layers b{font-family:system-ui,sans-serif;white-space:nowrap}
 .layers small{color:var(--mute);font-size:13px;text-align:right}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
 @media(max-width:700px){.two{grid-template-columns:1fr}.layers small{display:none}.layers div{grid-template-columns:4.5em minmax(0,1fr)}}

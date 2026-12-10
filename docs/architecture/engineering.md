@@ -16,7 +16,7 @@
 | 锁定参考树 | `tidb-reference.lock`、`scripts/tidb-reference.sh` | 记录 tag、commit、tarball sha256；解出只读树到 `~/.cache/tidb-rs/tidb-v8.5.8`；CI 用 `--check` 校验。client-go/PD 版本由 `client-go-reference.sh` 从 go.mod 推出 |
 | 函数清单 | tracker `cmd/inventory` → `data/go_funcs.tsv` | `pkg/` 下 28,214 个函数/方法，含行号、行数、是否生成代码 |
 | 覆盖映射 | `cmd/covmap` → `tests.tsv / features.tsv / cov_status.tsv` | 每个 Go 测试覆盖哪些函数 |
-| 引用图 | `cmd/refgraph` → `go_refs.tsv`（18 万条边）、`data/go_file_refs.tsv` | 静态引用；接口分派记为 `iface` 边 |
+| 引用图 | `cmd/refgraph` → `work/go_refs.tsv`（18 万条边，生成物不入库）、`data/go_file_refs.tsv`（入库） | 静态引用；接口分派记为 `iface` 边 |
 | 分块 | `scripts/blocks/rules.py` + `assign.py` → `data/blocks.tsv`（109 块）、`func_blocks.tsv` | 每个函数恰好属于一个块（2k–10k 行 Go）；大文件按函数拆；逻辑规则的方法归规则所在块 |
 | 块依赖与分层 | `deps.py` → `block_edges.tsv`；`layers.py` | P1–P5 的 84 个块构成一个强连通分量，所以没有无环的移植顺序：按阶段推进，先接口、其余用边界桩 |
 | 平台差异 | `scripts/go_fma_sites.py` → `go_fma_sites.tsv` | gc 在 arm64 上融合 FMA、amd64 不融合；映射规则 M-FMA / M-F2I |
@@ -66,7 +66,7 @@
 - **Rule 14**：重算子拆成同步 `*Core` + 并发外壳。
 - **Rule 15**：同时开放的块 ≤ 15；每个切片以收尾结束——涉及的块要么完成，要么剩余函数指派给一个具名的后续切片。
 
-**边界桩**：`tidb_base::blocked("Dxx.y", …)` 返回 1235 + `blocked-by:<块>`。桩分临时（所等的块完成时必须消失）、永久（有例外或“不移植”决定）、委托（同集群的 Go TiDB 处理，如 DDL）。`scripts/check_stub_ratchet.py` 计数（当前 365），只许下降。
+**边界桩**：`tidb_base::blocked("Dxx.y", …)` 返回 1235 + `blocked-by:<块>`。桩分临时（所等的块完成时必须消失）、永久（有例外或“不移植”决定）、委托（同集群的 Go TiDB 处理，如 DDL）。`scripts/check_stub_ratchet.py` 计数代码中的 `blocked-by` 调用点（当前 365；tracker `stubs.tsv` 另有登记数 266，口径不同），只许下降。
 
 ## 5. 新任务如何规划：spec → PR → QA
 
@@ -111,7 +111,7 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 | tracker `data/blocks_done.tsv` | 已关闭的块（当前 38 个），含收敛数和证据 PR |
 | tracker `data/block_parts.tsv` | 每块各部分 planned / in-progress / done |
 | tracker `data/stubs.tsv` | 每个桩在等哪个块 |
-| `metrics/daily_snapshots.tsv` | 12-09：wip_open_blocks=6（上限 15），done 38，stub 266 |
+| `metrics/daily_snapshots.tsv` | 12-09：wip_open_blocks=6（上限 15），done 38，tracker 登记桩（`stubs.tsv`，wip_stub_count）266 |
 | Pages `/progress/` | 每日树图：每块按 `// go:` 标记比例着色 |
 | Pages `/activity/` | 7 天 PR、评审、CI、每晚构建、WIP 对上限 |
 | tidb-rs `specs/<块>/tasks.md` | 切片勾选 |
@@ -135,9 +135,9 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 ### 7.2 结构性负债
 
 - **服务进程仍在 PoC 里**：`tidb-server` 的入口、连接适配器（`PocSessionCtx`）、路由器都在 `crates/poc`；`--new-stack` 默认是 `off`。PoC 约 6.1 万行（poc-session 3.5 万、poc-domain 1.4 万）；`tidb-distsql` 和 `tidb-meta` 还依赖 `poc-kv`。退役路线：D06.5 Phase 3（删 poc-domain，剩 34 个函数归 `VS-PocDomain-Retire`；门槛是 70 万张表时 RSS ≤ 1.2× Go、reload 与 p99 不差于 Go，#560），然后把入口和路由移到新栈、默认 strict。
-- **边界桩 365 个**：按块前几名为 D02.2 解析器运行时 43、D01.10 落盘 28、X 27、D06.4 缓存表/临时表 26、D05.4 stale read 23、D13.1 plan cache 22、D09.14 逻辑算子 17、D08.9 杂项函数 14。
+- **代码中的边界桩 365 处**（`check_stub_ratchet.py` 统计的 `blocked-by` 调用点；与 tracker `stubs.tsv` 的登记数 266 口径不同）：按块前几名为 D02.2 解析器运行时 43、D01.10 落盘 28、X 27、D06.4 缓存表/临时表 26、D05.4 stale read 23、D13.1 plan cache 22、D09.14 逻辑算子 17、D08.9 杂项函数 14。
 - **README 和部分模块头注释过时**（描述的是 PoC 时代），需要更新。
-- **`go-bug-kept` 49 个**：照抄的 Go bug（TiDB/TiKV 求值差异、窗口类型推导、两个基数估计 bug、运行时统计合并错误等），基线升级或单独决策时处理。
+- **`go-bug-kept` 标签 issue 55 个未关闭（共 57 个，2026-12-10）**：照抄的 Go bug（TiDB/TiKV 求值差异、窗口类型推导、两个基数估计 bug、运行时统计合并错误等），基线升级或单独决策时处理。
 - **TODO/FIXME**：约 86 万行中 203 处，多数是随 Go 移植过来的。
 
 ### 7.3 尚未实现的功能

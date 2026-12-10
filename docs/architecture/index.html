@@ -4,20 +4,18 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>tidb-rs 架构与工程文档</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
 <style>
 /* VOICE work: a contents page for four related documents
    IDEA the cover sheet of a design binder: two diagrams, two texts
    PICTURE a small schematic per card showing what the diagram covers
    COLOUR white / black, mint field for the diagrams
-   TYPE Space Grotesk 700 + Inter
+   TYPE system UI fonts
    LAYOUT title band, then a 2×2 grid of cards (diagrams first); stacks on phones */
 :root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e100f);--ink:light-dark(#0b0b0b,#edf2ee);--mute:light-dark(#5c625f,#a3aca7);--line:light-dark(#d6dbd8,#2d3330);--soft:light-dark(#f1f4f2,#171b19);--mint:light-dark(#b8f5d0,#1c4d34)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
-body{background:var(--bg);color:var(--ink);font:16px/1.6 Inter,"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif;overflow-x:clip;margin:0}
-h1,h2{font-family:"Space Grotesk",Inter,"PingFang SC",sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;letter-spacing:-.02em;line-height:1.1;margin:0}
 h1{font-size:clamp(32px,5vw,48px)}
 h2{font-size:22px}
 code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
@@ -32,7 +30,7 @@ code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 .pic{background:var(--soft);border-bottom:1.5px solid var(--ink);padding:16px}
 .card.d .pic{background:var(--mint)}
 .pic svg{display:block;width:100%;height:auto}
-.pic text{font:12px Inter,"PingFang SC",sans-serif;fill:var(--ink)}
+.pic text{font:12px system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;fill:var(--ink)}
 .bx{fill:var(--bg);stroke:var(--ink);stroke-width:1.4}
 .ln{stroke:var(--ink);stroke-width:1.4;fill:none}
 .body{padding:16px 18px 20px}
@@ -78,6 +76,6 @@ code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 <div class="body"><h2>工程方法与规划（文字）</h2><p>如何分析 v8.5.8、govec、领域/广度/深度、spec → PR → QA、找到上次做到哪里的命令、技术负债、为高级功能留的预设计、性能现状与规划。</p><small>engineering.md</small></div>
 </a>
 </div>
-<p class="note">图是自包含的 HTML（无脚本依赖，只从 Google Fonts 取字体），在浏览器里直接打开即可。文档与代码不一致时以代码和 <code>// go:</code> 标记为准，并请顺手修正本目录。</p>
+<p class="note">图是自包含的 HTML（只用系统字体，不发任何外部请求），在浏览器里直接打开即可。文档与代码不一致时以代码和 <code>// go:</code> 标记为准，并请顺手修正本目录。</p>
 </div></main>
 </html>

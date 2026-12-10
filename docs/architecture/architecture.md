@@ -73,8 +73,8 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 ## 4. SQL 解析（`crates/parser`，rank 1）
 
 - 语法从 Go `parser.y` 机械转换（`tools/parser-port`），`build.rs` 用 cfgrammar/lrtable 生成 LR(1) 自动机（5,683 状态），并校验与 goyacc 的自动机同构；词法器手写。
-- 3,235 条产生式，571 个已手工移植的语义动作，其余产生式生成占位 `Node`。
-- AST 目前只对 SELECT、集合运算、BEGIN/COMMIT/ROLLBACK、USE、SET、SHOW、PREPARE/EXECUTE/DEALLOCATE、KILL、EXPLAIN 有真实变体；其他语句是 `Unported`，因此 DML/DDL 被拒绝或交给 PoC。
+- 3,235 条产生式，625 个已手工移植的语义动作（`tools/parser-port/check_handport.py`），其余产生式生成占位 `Node`。
+- AST 目前只对 SELECT、集合运算、BEGIN/COMMIT/ROLLBACK、USE、SET、SHOW、SET SESSION_STATES、PREPARE/EXECUTE/DEALLOCATE、KILL、EXPLAIN 有真实变体；其他语句是 `Unported`，因此 DML/DDL 被拒绝或交给 PoC。
 - `digester.rs` 是 Go `NormalizeDigest` 的 L1 移植，SQL digest 与 Go 一致。
 - 元数据模型 `crates/model`（D06.1）由 tracker 的 `govec/cmd/rsgen` 从 Go 反射生成结构体，方法手工移植；`crates/types` 提供 Datum、MyDecimal、Time/Duration、JSON（A4）、vector、collation。
 
