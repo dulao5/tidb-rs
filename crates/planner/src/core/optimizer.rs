@@ -10,7 +10,9 @@
 //!
 //! - logical rules in `optRuleList` that are not ported yet (`GcSubstituter`,
 //!   `PushDownSequence`, `ResolveExpand`): when their flag is set they return
-//!   `blocked-by:<block>` ([`UnportedRule`]); every other rule is ported;
+//!   `blocked-by:<block>` ([`UnportedRule`]); the partition processor's static pruning mode
+//!   (exception B1, not ported) is the `EXC.B` boundary [`PartitionProcessorBoundary`]; every
+//!   other rule is ported;
 //! - the two statistics loading points (`CollectPredicateColumnsPoint`,
 //!   `SyncWaitStatsLoadPoint`) are wired to the statistics handle when attached (D11.2 / D09.13),
 //!   and act as no-ops when no statistics handle is attached in unit/govec tests;

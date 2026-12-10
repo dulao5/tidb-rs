@@ -17,7 +17,7 @@ One `tidb-server` binary carries two stacks:
   v8.5.8, every function marked `// go: <Func> L1|L2`. Covers the read path: MySQL protocol,
   session and system variables, parser, the logical and physical optimizer (cost model v2,
   cardinality, ranger, join reorder), executors (point get, table/index readers, IndexLookUp,
-  hash/merge/index joins, Apply, aggregation, sort/TopN, CTE, set operations, EXPLAIN ANALYZE),
+  hash, merge, index lookup and index hash joins, Apply, aggregation, sort/TopN, CTE, set operations, EXPLAIN ANALYZE),
   instance plan cache, coprocessor cache, statistics and InfoSchema v2 caches. Anything not
   ported yet is an explicit boundary that returns error 1235 naming the block it waits for.
 - **PoC stack** (`crates/poc/*`, frozen since 2026-12-01): the original prototype; only crash and
@@ -29,7 +29,7 @@ only; benchmarks and comparisons use this mode). Progress counts only statements
 runs in strict mode with results equal to Go.
 
 Not ported (done by Go TiDB in the same cluster): writes and transactions beyond reads, DDL,
-ANALYZE. Not yet ported: TiFlash/MPP execution, spilling to disk, window executors, JSON
+ANALYZE. Not yet ported: TiFlash/MPP execution, hash join v2, the IndexMergeJoin executor, spilling to disk, window executors, JSON
 functions, generated columns, IndexMerge execution, cached/temporary tables, stale read,
 non-prepared plan cache. Live progress: <https://dulao5.github.io/tidb-rs-tracker/progress/>.
 
