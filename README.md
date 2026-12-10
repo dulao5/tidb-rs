@@ -1,122 +1,56 @@
 # tidb-rs
 
-Experimental Rust implementation of the TiDB SQL layer, starting as a read-only node that runs
-alongside Go TiDB in the same cluster. See `docs/adr/0001-scope-and-baseline.md`.
+A Rust port of the TiDB SQL layer, following Go TiDB v8.5.8 exactly (bugs included, unless a
+recorded ruling says otherwise). It runs as a read-only node next to Go TiDB in the same
+cluster; writes, DDL and ANALYZE stay with Go TiDB. Results are compared with Go statement by
+statement (`tools/ab`, nightly and weekly runs) and must match.
 
-The prototype covers what sysbench `oltp_read_only` needs: autocommit, single-table SELECTs on
-tables with an integer primary key. The paths underneath (TSO, schema, KV access) behave like Go
-TiDB's; the optimizer, execution engine, caches and system features are mostly still to come.
-Results are compared with Go TiDB on the same cluster (`tools/ab`) and must match exactly.
+**Start here**: [docs/architecture/](docs/architecture/README.md) (architecture, engineering
+process, tech debt and performance plan, with HTML diagrams), then
+[CONSTITUTION.md](CONSTITUTION.md) and [CLAUDE.md](CLAUDE.md).
 
 ## Status
 
-### Implemented
+One `tidb-server` binary carries two stacks:
 
-**Timestamps (TSO)**
-- Batched TSO: the PD client sends concurrent requests in batches (up to 64) over one gRPC
-  stream, like pd client's TSO dispatcher.
-- Async TSO: requested before planning and awaited afterwards (Go `GetTSAsync` / `txnFuture`).
-- MaxTS point gets: autocommit primary-key point gets read at MaxTS without a TSO; lock handling
-  follows client-go (`resolved_locks`, `MinCommitTsPushed`). See ADR 0005.
+- **New stack** (`crates/*` ranked in `layers.toml`, ranks 0–16): ported block by block from Go
+  v8.5.8, every function marked `// go: <Func> L1|L2`. Covers the read path: MySQL protocol,
+  session and system variables, parser, the logical and physical optimizer (cost model v2,
+  cardinality, ranger, join reorder), executors (point get, table/index readers, IndexLookUp,
+  hash/merge/index joins, Apply, aggregation, sort/TopN, CTE, set operations, EXPLAIN ANALYZE),
+  instance plan cache, coprocessor cache, statistics and InfoSchema v2 caches. Anything not
+  ported yet is an explicit boundary that returns error 1235 naming the block it waits for.
+- **PoC stack** (`crates/poc/*`, frozen since 2026-12-01): the original prototype; only crash and
+  correctness fixes. It still hosts the server entry point and the router.
 
-**Schema**
-- Schema cache: `InfoSchema` cached per schema version (8 versions); the effective version is
-  chosen like Go's `GetSchemaVersionWithNonEmptyDiff`.
-- Optimistic schema check: plan with the cached schema while reading the schema version and the
-  data concurrently; re-plan only on a mismatch (ADR 0003).
-- Schema sync: registers in etcd as a TiDB server, reloads the schema in the background and
-  reports metadata locks (MDL), so the DDL owner waits for this node. When it cannot stay in
-  sync it deregisters itself and falls back to the per-statement check (ADR 0005).
-- Only `Public` databases, tables and columns are visible.
+The router picks a stack per statement: `--new-stack=off` (default, PoC only), `fallback` (new
+stack, falling back to the PoC before execution when a boundary is hit) or `strict` (new stack
+only; benchmarks and comparisons use this mode). Progress counts only statements the new stack
+runs in strict mode with results equal to Go.
 
-**KV and coprocessor** (on our client-rust fork)
-- Region and store caches, retries and backoff with TiDB's budgets.
-- Coprocessor DAGs (TableScan -> partial HashAgg / Limit) built like Go TiDB builds them;
-  keep-order and descending scans; requests to regions run concurrently and carry the schema
-  version.
-- Row decoding and pushed-down evaluation use TiKV's own `tidb_query_*` crates (vendored), so
-  values are identical to Go TiDB's.
-
-**SQL**
-- Parser: a port of TiDB's `parser.y`; the generated automaton is identical to goyacc's. The
-  grammar is complete, the semantics cover a subset.
-- Planner: fixed rules; integer primary-key conditions become ranges with ranger's semantics,
-  planned as PointGet, TableDual or TableReader (ADR 0004).
-- Executor: root HashAgg (final/complete; count, sum, min, max, firstrow), Sort, Limit,
-  Projection; comparisons and grouping use the column's collation (new collation framework).
-
-**Protocol and session**
-- MySQL protocol: handshake, `mysql_native_password` and `caching_sha2_password`, TLS
-  (including auto-TLS), text and binary result sets, prepared statements
-  (prepare/execute/send long data/close/reset), ping, statistics, reset connection.
-- Prepared statements cache the parsed IR and are re-planned on every execute (no plan cache).
-- A few session variables (autocommit=1, character sets, sql_mode, ...); error codes match Go.
-
-**Operations**
-- Status port with `/metrics` and `/status`. Metric names, labels and buckets match Go TiDB
-  v8.5.8, so the stock TiDB Grafana dashboard shows tidb-rs (ADR 0006, `docs/ops/metrics.md`).
-- `scripts/playground-join.sh` adds a local build to a running tiup playground, including its
-  Prometheus target.
-
-### Not implemented (roughly)
-
-- **Caches**: plan cache (prepared and non-prepared), coprocessor cache, statistics (not loaded
-  at all). The schema is reloaded in full; no incremental `SchemaDiff` loading. No batch
-  commands.
-- **Optimizer**: statistics, cost model, secondary indexes (IndexScan / IndexLookUp /
-  IndexMerge), joins and join order, subquery rewrites, hints and bindings. Only conditions on
-  the integer primary key are used.
-- **Execution**: no chunk/vectorized execution (root operators work on materialized rows); no
-  coprocessor paging, so one large region scan can exceed gRPC's 4 MB limit; no memory tracking
-  or spilling; no Join, Window, Apply, TopN push-down; no TiFlash/MPP. Most scalar functions,
-  AVG, DISTINCT aggregates and HAVING are missing.
-- **Transactions and writes**: autocommit reads only. BEGIN, DML, DDL, pessimistic locking,
-  async commit / 1PC are rejected.
-- **Schema objects**: partitioned tables, views, sequences, temporary and cached tables,
-  clustered non-integer primary keys, and TIMESTAMP/ENUM/SET/BIT/JSON columns are rejected.
-- **System features**: no privilege system (one account from the command line, `mysql.user` is
-  not read); no `INFORMATION_SCHEMA`, `SHOW`, system variable framework or global variable
-  sync; no slow log file, statement summary, Top SQL, processlist or KILL; no minstartts for GC
-  (statements are short); no keyspaces (next-gen), resource control or token limiter. The
-  status port does not implement TiDB's coprocessor endpoint, so Go TiDB's `CLUSTER_*` tables
-  retry on this node for about 40 s.
+Not ported (done by Go TiDB in the same cluster): writes and transactions beyond reads, DDL,
+ANALYZE. Not yet ported: TiFlash/MPP execution, spilling to disk, window executors, JSON
+functions, generated columns, IndexMerge execution, cached/temporary tables, stale read,
+non-prepared plan cache. Live progress: <https://dulao5.github.io/tidb-rs-tracker/progress/>.
 
 ## Performance
 
-sysbench `oltp_read_only`, tidb-rs compared with Go TiDB on the same cluster, Mac mini (Apple
-M4 Pro):
+Measured in strict mode against Go TiDB v8.5.8 on the same cluster (details:
+[docs/architecture/engineering.md](docs/architecture/engineering.md) §9):
 
-| concurrency | CPU usage | QPS | P999 latency |
-|--:|--:|--:|--:|
-| 1 | -30% | +20% | 900 µs -> 500 µs |
-| 8 | -25% | +14% | 1.25 ms -> 980 µs |
-
-QPS and p95 of sysbench `oltp_read_only` on a tiup playground (v8.5.8, 1 PD / 1 TiKV, 1 table ×
-100k rows, 30 s per run, `--skip_trx=on --db-ps-mode=auto`; ADR 0005):
-
-| threads | Go TiDB QPS | tidb-rs QPS | ratio | p95 Go / tidb-rs |
-|--:|--:|--:|--:|--:|
-| 1 | 5,683 | 6,694 | 1.18 | 2.75 / 2.34 ms |
-| 8 | 21,841 | 23,263 | 1.07 | 5.88 / 5.22 ms |
-| 16 | 28,294 | 27,758 | 0.98 | 9.32 / 8.96 ms |
+| workload | result |
+|---|---|
+| TPC-H SF1, 22 queries | rows, plan digests and EXPLAIN identical to Go; total time 0.96× Go |
+| prepared point get | throughput 1.08× (1 thread) / 1.06× (8 threads); CPU per statement 61 µs vs 75 µs; allocations per statement 302 vs 224 (not yet passing) |
+| hash aggregation | process CPU 0.30–0.60× Go, peak memory 0.9 GB vs 2.8 GB |
 
 ## Roadmap
 
-1. **Broaden SQL coverage** so the prototype becomes practical: more of the parser's semantics,
-   operators and functions.
-2. **Explore problems that are hard to solve in Go TiDB**
-   - JSON performance and `JSON_TABLE`.
-   - Cached tables.
-   - Memory areas that put heavy pressure on Go's GC: coprocessor cache, plan cache, schema
-     cache (infoschema v2), stats cache, chunks.
-   - SIMD instructions, which Go makes hard to use.
-   - Modern SQL syntax and features from PostgreSQL and DuckDB.
-3. **Grow the read-only node**: together with a modified TiProxy, route between Go TiDB and
-   tidb-rs read-only nodes in mixed deployments.
-4. **Evaluate the development method and engineering practice**
-   - Visualize TiDB's modules, features, unit tests and end-to-end tests.
-   - Build a cherry-pick pipeline from Go TiDB to tidb-rs.
-   - Explore how AI agents can port code, test and verify autonomously.
+[specs/ROADMAP.md](specs/ROADMAP.md) has the phases (P1–P5) and blocks; the performance plan and
+the evidence-triggered redesigns are in [docs/architecture/engineering.md](docs/architecture/engineering.md) §9.4.
+Longer-term goals: problems that are hard in Go TiDB (cached tables, very large InfoSchema,
+GC-heavy caches, SIMD, JSON), TiProxy routing between Go TiDB and tidb-rs, and modern SQL
+syntax.
 
 ## Porting rules
 
@@ -154,38 +88,21 @@ IDs used in docs, issues, PRs and code comments, and where each is defined:
 ## Layout
 
 ```
-crates/poc/server   tidb-server binary: MySQL protocol on 127.0.0.1:4001 over the SQL sessions
-                    of crates/poc/session, reading the cluster behind `--pd` (`tidb-server --help`)
-crates/mysql-protocol  MySQL wire-protocol server layer (see crates/mysql-protocol/README.md)
+crates/<crate>      new-stack crates; ranks and allowed dependencies in layers.toml
+                    (server 16, session 15, executor 14, planner 13, ...; see docs/architecture)
+crates/poc/*        frozen PoC stack; crates/poc/server holds the tidb-server entry point
+                    (`tidb-server --help`) and crates/poc/session the router
 crates/parser       SQL parser ported from TiDB's parser.y (see crates/parser/README.md)
-crates/query-smoke  smoke tests for the vendored TiKV query crates
-crates/poc/kv       snapshot reads over tikv-client (our fork with coprocessor support): TSO,
-                    get/batch_get/scan, coprocessor requests, TiDB-like retry budgets
-crates/meta         TiDB schema meta (DBInfo/TableInfo JSON) read at a snapshot; InfoSchema and
-                    the per-statement schema cache (docs/adr/0003-schema-loading.md)
-crates/distsql      record key ranges, tipb DAG building (scan/partial agg/limit), response and
-                    row decoding; cluster tests vs Go TiDB (TIDB_RS_PD, TIDB_RS_TIDB_PORT)
-crates/sql          statement IR, name resolution, handle ranges, physical plans and result
-                    column metadata (docs/adr/0004-prototype-sql-layer.md)
-crates/poc/executor  root executors: point get / table reader sources, final and complete hash
-                    aggregation, collation-aware sort, limit, datum -> protocol value conversion
-crates/poc/session  SessionFactory/SessionHandler: autocommit reads at a fresh TSO, prepared
-                    statements, SET/USE/constant SELECTs
-crates/poc/domain   schema sync: etcd server registration, background schema reload, MDL
-                    (docs/adr/0005-schema-sync.md)
-crates/metrics      Prometheus metrics with Go TiDB's names (docs/adr/0006-metrics.md)
-third_party/tikv    TiKV's tidb_query_* crates, vendored unmodified (see PROVENANCE.md)
-third_party/tikv-shims  stand-ins for the TiKV-internal crates they depend on
-tools/parser-port   converters that regenerate the parser's grammar/keyword/test inputs from a
-                    TiDB checkout (regen.sh)
-tools/sync-tikv-query.sh  re-vendors third_party/tikv from a TiKV commit
-tools/ab            A/B harness: same queries on Go TiDB and tidb-rs, compares rows, column metadata
-                    and errors (text + prepared); with scripts/ for playground, sysbench load/runs
-                    (see tools/ab/README.md)
-scripts            tiup playground start/stop, joining a local build to a running playground,
-                    sysbench prepare/run
-tools/protocol-smoke  protocol smoke/perf clients: libmysqlclient (ps_smoke.c) and a sysbench lua
-                    script (prepared `SELECT ?` and text `SELECT 1`)
+crates/mysql-protocol, crates/meta, crates/distsql, crates/sql
+                    PoC-era crates still used by the PoC stack
+third_party/tikv    TiKV's tidb_query_* crates, vendored unmodified; used as test oracles
+tools/ab            A/B harness: same queries on Go TiDB and tidb-rs, compares rows, column
+                    metadata and errors (see tools/ab/README.md)
+tools/weekly        nightly / weekly runs and their report (ab, sysbench, tpch, tpcc, ...)
+tools/parser-port   converters that regenerate the parser's inputs from the Go tree
+scripts             reference tree, layer / stub / ruling checks, playground helpers
+specs/              one directory per block: spec.md (Chinese) + tasks.md
+docs/               architecture, ADRs, porting method, testing, process
 ```
 
 Building needs a C++ compiler, CMake, protoc (>= 3.1) and OpenSSL (grpcio-sys and openssl-sys are

@@ -8,17 +8,16 @@
 //! What the driver reaches that is not ported (each is an explicit boundary, never a
 //! silent skip; the spec `specs/D09.13-optimizer/spec.md` lists them):
 //!
-//! - logical rules of other blocks in `optRuleList` (join reorder, decorrelation,
-//!   aggregation rules, ...): a rule whose flag is set and whose block is not ported returns
-//!   `blocked-by:<block>` ([`UnportedRule`]);
+//! - logical rules in `optRuleList` that are not ported yet (`GcSubstituter`,
+//!   `PushDownSequence`, `ResolveExpand`): when their flag is set they return
+//!   `blocked-by:<block>` ([`UnportedRule`]); every other rule is ported;
 //! - the two statistics loading points (`CollectPredicateColumnsPoint`,
 //!   `SyncWaitStatsLoadPoint`) are wired to the statistics handle when attached (D11.2 / D09.13),
 //!   and act as no-ops when no statistics handle is attached in unit/govec tests;
 //! - `physicalOptimize`: the statistics derivation (D10.6), `preparePossibleProperties` and
 //!   `FindBestTask` (D10.2) and `ResolveIndices` (D10.9); the plan cost (D10.5) is called;
-//! - the post passes over operators that are not ported (Apply, joins, aggregations,
-//!   UnionAll, Lock, UnionScan, the index readers, ExchangeSender): their arms are not
-//!   reachable, because no plan can contain those operators yet.
+//! - the post passes' arms for operators the planner cannot produce yet (Lock, UnionScan,
+//!   ExchangeSender): not reachable, because planning stops at an earlier boundary.
 //!
 //! The tracers (`EnableOptimizeTrace`, `EnableOptimizerCETrace`, the debug trace) are only
 //! switched on by `TRACE` / `PLAN REPLAYER` statements, which the Rust AST does not have
