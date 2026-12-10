@@ -6,9 +6,10 @@
 //! access paths and the table paths (`convertToTableScan`, `convertToPointGet`,
 //! `convertToBatchPointGet` of VS-Join work item VSJ-06).
 //!
-//! Boundaries (spec §5): an index path left after the skyline pruning (`convertToIndexScan`:
-//! IndexReader / IndexLookUp, D10.2 part 2); index merge is D10.7; TiFlash and MPP tasks are D10.1; the other
-//! logical operators' tasks (memory tables, CTEs, SHOW) come with those operators.
+//! Index paths (`convertToIndexScan`: IndexReader / IndexLookUp) and index merge paths
+//! (`convertToIndexMergeScan`, index merge planning D10.7) are ported. Remaining boundaries:
+//! TiFlash and MPP tasks (TiFlash/MPP planning, D10.1) and the other logical operators' tasks
+//! that come with their own blocks.
 //!
 //! Mapping (spec §4):
 //! - the memo (`taskMap`) is [`TaskMap`], a side table that only lives inside

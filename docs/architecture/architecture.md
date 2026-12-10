@@ -93,8 +93,8 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 ## 6. 执行器（`crates/executor`，rank 14，约 10.4 万行）
 
 - **框架**：Volcano 模型 + chunk，`trait Executor: Send`，异步 `open / next / close`。`Compiler::compile` 是同步的（stats 同步加载、表缓存未命中时可重试）。`builder.rs` 按 `PhysicalKind` 构建执行器。
-- **已有执行器**：PointGet、BatchPointGet、TableReader、IndexReader、IndexLookUp、Sort、TopN、Limit、Selection、Projection、UnionAll、CTE（含递归）、HashAgg、StreamAgg、HashJoin v1、MergeJoin、IndexJoin、IndexHashJoin、IndexMergeJoin、Apply（含并行）、MaxOneRow、TableDual、Show、Explain/EXPLAIN ANALYZE、MemTable、Set/Simple/Prepare/Deallocate。
-- **未有**：IndexMergeReader（D12.11，IM2 进行中）、Window、Shuffle、HashJoin v2、TiFlash/MPP、锁读（`blocked("X")`）。
+- **已有执行器**：PointGet、BatchPointGet、TableReader、IndexReader、IndexLookUp、Sort、TopN、Limit、Selection、Projection、UnionAll、CTE（含递归）、HashAgg、StreamAgg、HashJoin v1、MergeJoin、IndexJoin、IndexHashJoin、Apply（含并行）、MaxOneRow、TableDual、Show、Explain/EXPLAIN ANALYZE、MemTable、Set/Simple/Prepare/Deallocate。
+- **未有**：IndexMergeJoin 执行器（D12.7 桩）、IndexMergeReader（D12.11，IM2 进行中）、Window、Shuffle、HashJoin v2、TiFlash/MPP、锁读（`blocked("X")`）。
 - **表达式求值（N4）**：规划侧是 Go 形状的 `enum Expr`；每个函数只移植一份函数体（来自 Go 的行版本 `evalXxx`），由 `#[eval_fn]` 宏同时生成行驱动和向量驱动；执行侧编译为不可变的 `RpnProgram`，直接借用 chunk 列。是否向量化逐签名按 Go 的选择复现。不移植 Go 的 `vecEvalXxx`——这也是我们在 Go 向量化路径上发现一批 Go bug（R65、R67–R71 等）的原因。
 - **下推与 TiKV 访问**：`crates/expr-pushdown`（D08.3）把表达式转 protobuf；`crates/store` 实现 distsql 请求构造、cop task 切分（region/bucket、paging、store-batch）、snapshot Get/BatchGet、backoff。底层用 `dulao5/client-rust` 分支替代 client-go（ADR 0008，L3 替换，契约是 client-go 可观察的读路径行为）。下推表达式的求值另用 TiKV 求值器做测试预言机（`expr-pushdown-oracle`）。
 
