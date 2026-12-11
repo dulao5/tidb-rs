@@ -692,10 +692,6 @@ mod tests {
         "json_array_insert_nullable_value_becomes_json_null",
         "json_merge_patch_nullable_argument_can_still_return_document",
         "json_search_nullable_escape_falls_back_to_default_escape",
-        "week_nullable_mode_uses_default_mode_zero",
-        "yearweek_nullable_mode_uses_default_mode_zero",
-        "week_nullable_date_rejects_null_even_with_outer_mode",
-        "yearweek_nullable_date_rejects_null_even_with_outer_mode",
     ];
 
     #[test]

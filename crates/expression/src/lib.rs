@@ -44,6 +44,7 @@ pub mod builtin_time_format;
 pub mod builtin_time_literals;
 pub mod builtin_time_parts;
 pub mod builtin_time_tz;
+pub mod builtin_time_week;
 pub mod builtin_vec;
 pub mod byitem;
 pub mod chunk_executor;

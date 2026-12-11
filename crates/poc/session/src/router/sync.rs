@@ -44,6 +44,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "tidb_batch_pending_tiflash_count",
     "tidb_enable_noop_functions",
     "timestamp",
+    "default_week_format",
     "tidb_enable_parallel_apply",
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
