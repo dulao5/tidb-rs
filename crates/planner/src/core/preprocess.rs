@@ -33,6 +33,7 @@ use std::sync::{Arc, LazyLock};
 
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::ErrDerivedMustHaveAlias;
+use tidb_infoschema::memtables::is_unported_information_schema_table;
 use tidb_base::dbterror::plannererrors::{
     ErrInternal, ErrNoDB, ErrNonUniqTable, ErrTableaccessDenied, ErrWrongArguments, ErrWrongUsage,
 };
@@ -876,6 +877,10 @@ impl Preprocessor<'_> {
                     || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
                 {
                     return Err(err);
+                }
+                // #939: unported INFORMATION_SCHEMA tables return 1235 (blocked), not 1146
+                if s_name.l == "information_schema" && is_unported_information_schema_table(&tn.name.o) {
+                    return Err(blocked("D06.6", "information_schema table"));
                 }
                 if let Some(pm) = self.privilege_manager.as_deref() {
                     let (req_priv, col) = self.missing_table_check_priv();
