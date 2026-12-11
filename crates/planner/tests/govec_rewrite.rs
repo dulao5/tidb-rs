@@ -54,7 +54,7 @@ use tidb_types::datum::{self as dm, Datum};
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.6", 10),
-    ("D08.7", 12),
+    ("D08.7", 8),
     ("D08.9", 6),
     ("D09.15", 4),
     ("D09.4", 2),
@@ -434,6 +434,11 @@ fn run(rec: &Value) -> Outcome {
         es::with_warn_handler(Some(Arc::clone(&wh) as _)),
         es::with_sql_mode(SQLMode(o["mode"].as_i64().unwrap())),
         es::with_location(Some(utc())),
+        // Fixed statement time matching tracker `govec/domains/rewrite.go:176` so `UNIX_TIMESTAMP()`
+        // and `NOW()`-family constant folding are deterministic.
+        es::with_current_time(Arc::new(|| {
+            Ok(tidb_base::gostd::time::unix(1_700_000_000, 0).in_loc(&utc()))
+        })),
         es::with_param_list(&params),
         es::with_current_db("test".to_owned()),
         es::with_user_vars_reader(Arc::clone(&uv) as _),

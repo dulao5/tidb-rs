@@ -530,17 +530,17 @@ fn list_and_list_columns_partition_expr_locate_and_ranges() {
 fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
     tidb_planner::register_expression_hooks();
 
-    // 1. Unported builtin in PARTITION BY (`UNIX_TIMESTAMP(ts)` -> blocked-by:D08.7):
+    // 1. Unported builtin in PARTITION BY (`INET_ATON(ts)` -> blocked-by:D08.9):
     //    `table_from_meta` must succeed so InfoSchema/MDL reload never deadlocks Go TiDB's DDL
     //    syncer, while `partition_expr()` and `get_partition_idx_by_row()` surface the deferred
-    //    `blocked-by:D08.7` error pre-`open()`.
+    //    `blocked-by:D08.9` error pre-`open()`.
     let t_unported = make_table(
         70,
         "t_unix_ts",
         vec![make_col(1, "ts", 0, tidb_base::mysql::TypeTimestamp, false)],
         PartitionInfo {
             type_: PartitionTypeRange,
-            expr: "unix_timestamp(`ts`)".to_owned(),
+            expr: "inet_aton(`ts`)".to_owned(),
             enable: true,
             num: 2,
             definitions: Some(vec![
@@ -566,7 +566,7 @@ fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
     let pe_err = pt.partition_expr().err().expect("expected deferred error");
     assert_eq!(
         tidb_base::blocked::blocked_by(&pe_err),
-        Some("D08.7"),
+        Some("D08.9"),
         "unexpected error: {pe_err}"
     );
     let ctx = new_partition_expr_build_ctx();
@@ -576,7 +576,7 @@ fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
         .unwrap_err();
     assert_eq!(
         tidb_base::blocked::blocked_by(&row_err),
-        Some("D08.7"),
+        Some("D08.9"),
         "unexpected row error: {row_err}"
     );
 
