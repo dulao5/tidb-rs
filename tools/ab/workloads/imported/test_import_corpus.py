@@ -120,7 +120,8 @@ class ClassifyTest(unittest.TestCase):
         for sql in ("select now()", "select current_timestamp", "select sysdate()", "select rand()",
                     "select uuid()", "select connection_id()", "select last_insert_id()",
                     "select @@last_insert_id", "select @@session.warning_count", "select @@timestamp",
-                    "select unix_timestamp()", "select nextval(s)", "select sleep(1)"):
+                    "select unix_timestamp()", "select nextval(s)", "select sleep(1)", "select @@version",
+                    "select version()"):
             self.assertEqual(classify(sql, True, ctx), (None, ic.R_NONDET), sql)
         for sql in ("select rand(1)", "select last_insert_id(5)", "select unix_timestamp('2020-01-01')",
                     "select t.now from t", "select tidb_parse_tso_logical(1)"):

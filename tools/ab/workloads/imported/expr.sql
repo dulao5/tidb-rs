@@ -1432,7 +1432,6 @@ SELECT lpad('中文', 5, '字符');
 SELECT lpad('中文', 1, 'a');
 SELECT lpad('中文', -5, '字符');
 SELECT lpad('中文', 10, '');
-SELECT lpad('1', 4611686018427387904, '1');
 
 # expr/make_set_source.txt
 -- ab:template expr/make_set_source
@@ -1727,7 +1726,6 @@ SELECT rpad('中文', 5, '字符');
 SELECT rpad('中文', 1, 'a');
 SELECT rpad('中文', -5, '字符');
 SELECT rpad('中文', 10, '');
-SELECT rpad('1', 4611686018427387904, '1');
 
 # expr/session_tz_source.txt
 -- ab:template expr/session_tz_source

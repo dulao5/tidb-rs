@@ -6,8 +6,15 @@
 #
 # category: outside-v8.5.8 (a feature Go TiDB v8.5.8 does not have), environment (fails on A
 # for a reason of the test environment, not of the statement), nondeterministic (the Go-vs-Go
-# self-check does not always match); source: the corpus file relative to
+# self-check does not always match), go-panic (Go TiDB v8.5.8 panics and closes the connection,
+# so every later statement on it fails); source: the corpus file relative to
 # tools/ab/corpus/ngaut-difftests (e.g. expr/abs_source.txt), or * for every file; statement:
 # the corpus line as written (for expr/*.txt the expression, without the SELECT the importer adds),
 # without a trailing `;`. Each category's count is printed by the importer. Run the importer
 # again after a change here.
+
+# Go v8.5.8 panics on a pad length of 2^62 (the `* 4` length guards wrap to 0, then makeslice:
+# len out of range) and closes the connection (#1021, upstream-pitfall; found by the first live
+# run of #1020, where the next statement failed with `connection closed` on both sides).
+go-panic	expr/lpad_source.txt	lpad('1', 4611686018427387904, '1')
+go-panic	expr/rpad_source.txt	rpad('1', 4611686018427387904, '1')

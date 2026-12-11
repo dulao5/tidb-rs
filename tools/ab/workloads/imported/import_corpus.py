@@ -27,7 +27,8 @@ and the reason counts are printed at the end:
 - parser-only inputs that cannot run on an empty database (a table or a column reference);
 - several statements on one line, unterminated quotes, `?` markers, duplicates within a workload;
 - the statements listed in excluded.tsv (found by a live run: features outside Go TiDB v8.5.8,
-  errors on A for reasons of the environment, nondeterminism the rules above miss).
+  errors on A for reasons of the environment, nondeterminism the rules above miss, statements
+  on which Go TiDB v8.5.8 panics and closes the connection).
 
 The output is a function of the corpus, excluded.tsv and this script: re-running it rewrites the
 same files. --check compares instead of writing (exit 1 when a file would change). Stdlib only.
@@ -89,7 +90,7 @@ NONDET_FUNCS = {
     "ROW_COUNT", "FOUND_ROWS", "SLEEP", "BENCHMARK", "TIDB_VERSION", "TIDB_CURRENT_TSO", "GET_LOCK",
     "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "IS_FREE_LOCK", "IS_USED_LOCK", "NEXTVAL", "LASTVAL",
     "SETVAL", "NEXT", "TIDB_IS_DDL_OWNER", "MASTER_POS_WAIT", "RANDOM_BYTES",
-    "CURRENT_RESOURCE_GROUP",
+    "CURRENT_RESOURCE_GROUP", "VERSION",
 }
 # The clock: deterministic once the script set `timestamp` on both sessions.
 CLOCK_WORDS = {
@@ -103,7 +104,7 @@ NONDET_VARS = {
     "LAST_PLAN_FROM_CACHE", "LAST_PLAN_FROM_BINDING", "TIDB_LAST_QUERY_INFO", "TIDB_LAST_TXN_INFO",
     "TIDB_LAST_DDL_INFO", "TIDB_LAST_PLAN_REPLAYER_TOKEN", "TIDB_CONFIG", "VERSION_COMMENT",
     "TIDB_SERVER_MEMORY_LIMIT", "DATADIR", "BASEDIR", "TMPDIR", "LOG_BIN", "TIDB_GENERAL_LOG",
-    "TIDB_CURRENT_TS", "LAST_SQL_USE_ALLOC", "TIDB_LAST_TXN_START_TS",
+    "TIDB_CURRENT_TS", "LAST_SQL_USE_ALLOC", "TIDB_LAST_TXN_START_TS", "VERSION",
 }
 # SHOW statements whose answer depends on the server, the previous statement or timing.
 NONDET_SHOW = {
