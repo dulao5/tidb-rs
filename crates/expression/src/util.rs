@@ -149,6 +149,7 @@ pub fn set_expr_column_in_operand(expr: &ExprRef) -> ExprRef {
     match &**expr {
         Expr::Column(v) => {
             let mut col = v.clone();
+            col.detach_ptr_identity();
             col.in_operand = true;
             Expr::Column(col).into_ref()
         }
