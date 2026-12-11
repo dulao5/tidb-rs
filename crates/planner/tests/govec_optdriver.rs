@@ -98,18 +98,11 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
 ];
 
 /// `optimize` records whose plan differs from Go's only by a documented deviation, by SQL.
-///
-/// - Predicate simplification compares the columns of `a != c` and `a IN (...)` by unique id
-///   where Go compares the `*Column` pointers (D09.14 spec §4 item 2). In this statement the
-///   two references to `b` reach the rule as different pointers in Go (an earlier rewrite
-///   copied one of them), so Go keeps `b != 8`; tidb-rs sees one column and drops it as
-///   redundant (8 is not in the list). The rows are the same. The statement was blocked at
-///   `IN` before the IN function class (D08.9) was ported.
-///
 /// A listed statement whose plan matches Go's fails the test (remove the row).
-const KNOWN_PLAN_DIFFS: &[&str] = &[
-    "SELECT * FROM (SELECT a, b, c FROM ti) s WHERE a BETWEEN 2 AND 13 AND b IN (4, 2, 2) AND b != 8 LIMIT 9",
-];
+///
+/// The previous entry for `mergeInAndNotEQLists` `*Column` pointer equality (#989(a)
+/// go-bug-kept) was removed once `Column.ptr_identity` matched Go's `iCol == jCol`.
+const KNOWN_PLAN_DIFFS: &[&str] = &[];
 
 fn vectors() -> String {
     format!(

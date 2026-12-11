@@ -70,6 +70,7 @@ fn resolve_column_and_replace_impl(origin: &Column, replace: &ReplaceMap) -> Opt
     // To avoid origin column is shared by multiple operators,
     // need to clone it before modification.
     let mut new_col = (**dst).clone();
+    new_col.detach_ptr_identity();
     new_col.ret_type = Arc::clone(&origin.ret_type);
     new_col.in_operand = origin.in_operand;
     Some(new_col)
