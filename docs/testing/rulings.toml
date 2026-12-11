@@ -1087,7 +1087,7 @@ approver = "zhigang-du"
 approved = "2026-12-10"
 reopen = "Upstream fixes NewHandleHeap in pkg/executor/index_merge_reader.go:1077 to separate pre-allocation from logical requiredCnt and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
 
-# ---- ADDTIME / SUBTIME string vecEvalString nil warning panic bug (D08.7 TIME6, #998) ----
+# ---- ADDTIME / SUBTIME string vecEvalString extra blank 1105 warning bug (D08.7 TIME6, #998) ----
 
 [[ruling]]
 id = "R73"
@@ -1096,11 +1096,11 @@ class = "divergence"
 plane = "warnings"
 layer = "none"
 test = "crates/expression/tests/builtin_unit.rs::addtime_subtime_string_vec_does_not_append_nil_warning"
-source = "#998 (upstream-pitfall, go-bug-fixed); specs/D08.7-time-funcs/spec.md §12.5; Constitution Art. 9.3 (Maya confirmed 2026-12-09)"
-evidence = "In Go TiDB v8.5.8 (8b857efa2), the four generated vecEvalString methods builtinAddStringAndDurationSig, builtinAddStringAndStringSig, builtinSubStringAndDurationSig, and builtinSubStringAndStringSig (pkg/expression/builtin_time_vec_generated.go:353, 451, 994, 1092) call tc.AppendWarning(err) inside `if isNull` immediately after `if err != nil { return err }`, when strDatetimeAddDuration / strDatetimeSubDuration (builtin_time.go:4633, 4670) has already appended the real ParseTime warning and returned (\"\", true, nil). That appends a SQLWarn with a nil Err pointer, causing SHOW WARNINGS to panic with a nil-pointer dereference in Go TiDB v8.5.8. The only non-panicking user-visible difference from omitting the nil warning in tidb-rs is warning counting: Go's vector path still increments its warning slice length by 1 for the nil entry, so OK/EOF warning_count and @@warning_count count +1 extra warning per invalid row in Go (2 vs 1 in tidb-rs for a single invalid row; 1 extra nil warning in Go vs 0 in tidb-rs). tidb-rs matches Go's own row-by-row evalString path, which appends only the single real ParseTime warning."
-rationale = "Reproducible nil-pointer panic in Go v8.5.8 SHOW WARNINGS caused by tc.AppendWarning(nil) in generated vecEvalString, whereas Go's own row evalString appends no nil warning (Constitution Art. 1.2 & Art. 9.3)."
+source = "#998 (upstream-pitfall, pending owner decision on warnings divergence); specs/D08.7-time-funcs/spec.md §12.5"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), the four generated vecEvalString methods builtinAddStringAndDurationSig, builtinAddStringAndStringSig, builtinSubStringAndDurationSig, and builtinSubStringAndStringSig (pkg/expression/builtin_time_vec_generated.go:353, 451, 994, 1092) call tc.AppendWarning(err) inside `if isNull` immediately after `if err != nil { return err }`, when strDatetimeAddDuration / strDatetimeSubDuration (builtin_time.go:4633, 4670) has already appended the real 1292 ParseTime warning and returned (\"\", true, nil). That appends a SQLWarn with a nil Err pointer. Live repro on Go TiDB v8.5.8 (`CREATE TABLE t(s VARCHAR(30), d TIME); INSERT INTO t VALUES ('abc','01:00:00'),('2020-01-01 00:00:00','01:00:00'),('2020-13-45 99','01:00:00'),('x1','01:00:00'); SELECT s, ADDTIME(s, d) FROM t; SHOW WARNINGS; SELECT @@warning_count`): `SHOW WARNINGS` does not panic; instead each nil SQLWarn surfaces as an extra blank `Warning 1105` row (`Warning 1292 Incorrect datetime value: ...` followed by blank `Warning 1105`), doubling `warning_count` / `@@warning_count` from 3 to 6. With `SET tidb_enable_vectorized_expression = 0`, Go's row-by-row evalString emits only the 3 real 1292 warnings. (Only the govec harness's warning serializer panics if it calls `Err.Error()` on the nil warning.) tidb-rs emits only the real 1292 ParseTime warning in both row and vectorized modes, matching Go's row-eval path."
+rationale = "Go v8.5.8's generated vecEvalString erroneously appends a nil SQLWarn after strDatetime{Add,Sub}Duration already recorded the 1292 warning, producing a spurious blank Warning 1105 row and doubling @@warning_count on every invalid datetime string row; Go's own row-eval path emits only the real 1292 warning."
 approver = "pending-owner"
-reopen = "Upstream removes the erroneous tc.AppendWarning(err) lines in builtin_time_vec_generated.go:353,451,994,1092 and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+reopen = "Upstream removes the erroneous tc.AppendWarning(err) lines in builtin_time_vec_generated.go:353,451,994,1092 and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner decides to match Go's blank Warning 1105 row."
 
 # ---- TIDB_BOUNDED_STALENESS Clone() copy-paste typo bug (D08.7 TIME8, #999) ----
 

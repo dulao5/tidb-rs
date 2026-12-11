@@ -143,7 +143,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 ### TIME6：`ADDTIME` / `SUBTIME` / `TIMEDIFF`（完整覆盖 `builtin_time_vec_generated.go`）
 
 - [x] **T6.1 前置 `upstream-pitfall` 裁定确认**
-  - 开立英文 `upstream-pitfall` issue 报告 `builtin_{add,sub}_string_and_{duration,string}.vecEvalString`（`builtin_time_vec_generated.go:353, 451, 994, 1092`）在 `isNull` 后追加 `tc.AppendWarning(nil)` 导致 Go `SHOW WARNINGS` panic 的问题；按维护者指示决定 `go-bug-fixed`（不追加 nil warning，并必要时登记 `docs/testing/rulings.toml`）或处理方案。
+  - 开立英文 `upstream-pitfall` issue（`#998`）报告 `builtin_{add,sub}_string_and_{duration,string}.vecEvalString`（`builtin_time_vec_generated.go:353, 451, 994, 1092`）在 `isNull` 后追加 `tc.AppendWarning(nil)` 导致 Go 向量路径每行多出一条空 `Warning 1105` 且 `@@warning_count` 翻倍的问题（`SHOW WARNINGS` 不 panic；仅 `govec` warning 序列化会 panic）；登记 `docs/testing/rulings.toml` `R73`（`pending-owner`）交负责人裁定。
 - [x] **T6.2 Rust 实现（`crates/expression/src/builtin_time_addsub.rs`）**
   - 函数类与签名（133 个 Go 函数：`builtin_time.go` 73、**`builtin_time_vec_generated.go` 全部 60 个**）：
     - `addTimeFunctionClass`（11 签名）、`subTimeFunctionClass`（11 签名）、`timeDiffFunctionClass`（含 `getArgEvalTp`，8 签名）；

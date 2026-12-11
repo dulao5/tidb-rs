@@ -619,7 +619,7 @@ pub static builtinAddDurationAndStringSig: SigDesc = SigDesc {
 };
 
 // go: builtinAddStringAndDurationSig.evalString L1
-// go: pkg/expression/builtin_time_vec_generated.go builtinAddStringAndDurationSig.vecEvalString L2 (does not append Go's erroneous nil warning on strDatetimeAddDuration NULL per #998 / Art. 9.3)
+// go: pkg/expression/builtin_time_vec_generated.go builtinAddStringAndDurationSig.vecEvalString L2 (does not append Go's erroneous nil warning on strDatetimeAddDuration NULL per #998 / R73)
 #[eval_fn(String)]
 pub fn add_string_and_duration_eval(
     ctx: &dyn EvalContext,
@@ -714,7 +714,7 @@ fn add_string_and_string_row(
     str_datetime_add_duration(&tc, &arg0, arg1)
 }
 
-// go: pkg/expression/builtin_time_vec_generated.go builtinAddStringAndStringSig.vecEvalString L2 (OwnArgs checks binary flag before evaluating args[1]; omits row's parser.Number/- check; does not append Go's nil warning per #998 / Art. 9.3)
+// go: pkg/expression/builtin_time_vec_generated.go builtinAddStringAndStringSig.vecEvalString L2 (OwnArgs checks binary flag before evaluating args[1]; omits row's parser.Number/- check; does not append Go's nil warning per #998 / R73)
 fn add_string_and_string_vec(
     b: &BuiltinFunc,
     ctx: &dyn EvalContext,
@@ -1174,7 +1174,7 @@ pub static builtinSubDurationAndStringSig: SigDesc = SigDesc {
 };
 
 // go: builtinSubStringAndDurationSig.evalString L1
-// go: pkg/expression/builtin_time_vec_generated.go builtinSubStringAndDurationSig.vecEvalString L2 (does not append Go's erroneous nil warning on strDatetimeSubDuration NULL per #998 / Art. 9.3)
+// go: pkg/expression/builtin_time_vec_generated.go builtinSubStringAndDurationSig.vecEvalString L2 (does not append Go's erroneous nil warning on strDatetimeSubDuration NULL per #998 / R73)
 #[eval_fn(String)]
 pub fn sub_string_and_duration_eval(
     ctx: &dyn EvalContext,
@@ -1263,7 +1263,7 @@ fn sub_string_and_string_row(
     str_datetime_sub_duration(&tc, &arg0, arg1)
 }
 
-// go: pkg/expression/builtin_time_vec_generated.go builtinSubStringAndStringSig.vecEvalString L2 (OwnArgs checks binary flag before evaluating args[1]; does not append Go's nil warning per #998 / Art. 9.3)
+// go: pkg/expression/builtin_time_vec_generated.go builtinSubStringAndStringSig.vecEvalString L2 (OwnArgs checks binary flag before evaluating args[1]; does not append Go's nil warning per #998 / R73)
 fn sub_string_and_string_vec(
     b: &BuiltinFunc,
     ctx: &dyn EvalContext,
