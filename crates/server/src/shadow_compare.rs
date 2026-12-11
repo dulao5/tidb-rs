@@ -20,9 +20,9 @@ use tidb_parser::ast;
 use tidb_planner::base::{PhysicalKind, PhysicalPlan};
 use tidb_planner::core::common_plans::Explain;
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexMergeReader,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_session::ExternalReadClassification;
 use tidb_sessiontxn::sctx::ExternalReadTs;
@@ -433,6 +433,16 @@ fn collect_plan_unique_keys(plan: &dyn PhysicalPlan) -> Vec<HashSet<i64>> {
                 }
             }
         }
+        PhysicalKind::IndexMergeReader => {
+            if let Some(im) = plan.as_any().downcast_ref::<PhysicalIndexMergeReader>()
+                && let Some(ts) = im
+                    .table_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+            {
+                keys.extend(table_unique_keys_in_schema(&ts.table, plan.schema()));
+            }
+        }
         PhysicalKind::TableScan => {
             if let Some(ts) = plan.as_any().downcast_ref::<PhysicalTableScan>() {
                 keys.extend(table_unique_keys_in_schema(&ts.table, plan.schema()));
@@ -608,6 +618,23 @@ fn reader_order_mode(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanOrderMode {
             }
             PlanOrderMode::Unordered
         }
+        PhysicalKind::IndexMergeReader => {
+            if let Some(im) = plan.as_any().downcast_ref::<PhysicalIndexMergeReader>()
+                && im.keep_order
+                && !im.by_items.is_empty()
+            {
+                let ts_unique = im
+                    .table_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+                    .is_some_and(|ts| sql_order_by_covers_table_unique_key(raw_sql, &ts.table));
+                if by_items_cover_unique_key(&im.by_items, plan) || ts_unique {
+                    return PlanOrderMode::StrictOrdered;
+                }
+                return PlanOrderMode::TiedOrderBy;
+            }
+            PlanOrderMode::Unordered
+        }
         PhysicalKind::TableScan => {
             if plan
                 .as_any()
@@ -659,6 +686,7 @@ fn child_is_strictly_ordered(plan: &dyn PhysicalPlan, raw_sql: &str) -> bool {
         PhysicalKind::TableReader
         | PhysicalKind::IndexReader
         | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::IndexMergeReader
         | PhysicalKind::TableScan
         | PhysicalKind::IndexScan => {
             reader_order_mode(plan, raw_sql) == PlanOrderMode::StrictOrdered
@@ -721,6 +749,19 @@ fn plan_has_nondeterministic_limit(plan: &dyn PhysicalPlan, raw_sql: &str) -> bo
                     || pushed_plans_have_nondeterministic_limit(plan, &il.index_plans, raw_sql)
                     || pushed_plans_have_nondeterministic_limit(plan, &il.table_plans, raw_sql)
             }),
+        PhysicalKind::IndexMergeReader => plan
+            .as_any()
+            .downcast_ref::<PhysicalIndexMergeReader>()
+            .is_some_and(|im| {
+                let reader_strict =
+                    reader_order_mode(plan, raw_sql) == PlanOrderMode::StrictOrdered;
+                (im.pushed_limit.is_some() && !reader_strict)
+                    || pushed_plans_have_nondeterministic_limit(plan, &im.table_plans, raw_sql)
+                    || im
+                        .partial_plans_flat
+                        .iter()
+                        .any(|pp| pushed_plans_have_nondeterministic_limit(plan, pp, raw_sql))
+            }),
         _ => false,
     };
     here || plan
@@ -743,6 +784,7 @@ pub fn format_explain_brief(plan: &dyn PhysicalPlan) -> String {
             PhysicalKind::TableScan => "TableScan",
             PhysicalKind::IndexReader => "IndexReader",
             PhysicalKind::IndexLookUpReader => "IndexLookUpReader",
+            PhysicalKind::IndexMergeReader => "IndexMergeReader",
             PhysicalKind::IndexScan => "IndexScan",
             PhysicalKind::LocalIndexLookUp => "LocalIndexLookUp",
             PhysicalKind::Selection => "Selection",
@@ -879,6 +921,7 @@ pub fn analyze_physical_plan(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanAnal
         PhysicalKind::TableReader
         | PhysicalKind::IndexReader
         | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::IndexMergeReader
         | PhysicalKind::TableScan
         | PhysicalKind::IndexScan => reader_order_mode(effective_top, raw_sql),
         _ => PlanOrderMode::Unordered,
@@ -1056,6 +1099,21 @@ pub fn extract_streaming_sort_keys(plan: &dyn PhysicalPlan) -> Option<Vec<SortKe
                 return None;
             }
             map_scan_cols_to_output(&is.idx_cols, &plan.schema().columns, is.desc)
+        }
+        PhysicalKind::IndexMergeReader => {
+            let im = plan.as_any().downcast_ref::<PhysicalIndexMergeReader>()?;
+            if !im.keep_order || im.by_items.is_empty() {
+                return None;
+            }
+            Some(
+                im.by_items
+                    .iter()
+                    .map(|it| SortKeyItem {
+                        expr: Arc::clone(&it.expr),
+                        desc: it.desc,
+                    })
+                    .collect(),
+            )
         }
         PhysicalKind::Selection | PhysicalKind::Limit => {
             let child = plan.children().first()?;
