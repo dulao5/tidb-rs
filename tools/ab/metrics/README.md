@@ -65,7 +65,9 @@ sides, and listed as `dropped_steps`.
 On each side: a scrape, an idle window (`--idle`, 10 s), a scrape, the workload, `--settle` (2 s),
 a scrape. A series that moved in either side's idle window is **background** (Go's internal
 sessions, its scrape counter, process and runtime gauges, TSO and region-cache upkeep) and is left
-out of the round on both sides.
+out of the round on both sides. After B's run A is scraped once more: a family B has counts as
+one A has when A has it by then (Go registers some families lazily, e.g. a client-go gauge that
+appeared between Go's two windows of the first self-check).
 
 ## What is compared
 

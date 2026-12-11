@@ -114,6 +114,18 @@ class CompareTest(unittest.TestCase):
         self.assertIn(("missing_on_b", "go_goroutines", ""), diffs)
         self.assertIn(("only_on_b", "tidbrs_route_total", ""), diffs)
 
+    def test_family_go_registers_after_its_window_is_not_only_on_b(self):
+        # The first self-check run: a lazily registered client-go gauge appeared on Go between
+        # A's window and B's (the same server), and was reported as only on B.
+        late = "# TYPE tidb_tikvclient_prefer_leader_flows_gauge gauge\n" \
+               'tidb_tikvclient_prefer_leader_flows_gauge{type="leader",store="1"} 0\n'
+        a_end = page(A_AFTER + late)
+        diffs, _ = mp.compare(page(A_BEFORE), page(A_AFTER), page(A_BEFORE + late), page(A_AFTER + late))
+        self.assertEqual(diffs, [("only_on_b", "tidb_tikvclient_prefer_leader_flows_gauge", "")])
+        diffs, _ = mp.compare(page(A_BEFORE), page(A_AFTER), page(A_BEFORE + late), page(A_AFTER + late),
+                              a_end=a_end)
+        self.assertEqual(diffs, [])
+
     def test_unmoved_family_only_on_a_is_information(self):
         b = drop(A_BEFORE, "tidb_ddl_worker")
         b_after = drop(A_AFTER, "tidb_ddl_worker")
@@ -280,8 +292,9 @@ class RoundTest(unittest.TestCase):
             "a": (page(A_BEFORE), page(A_BEFORE), page(A_AFTER), {"show": [["show tables", "ok"]]}),
             "b": (page(b_before), page(b_before), page(b_after), {"show": [["show tables", "ok"]]}),
         }
-        orig = mp.one_side
+        orig, orig_scrape = mp.one_side, mp.scrape
         mp.one_side = lambda ep, status, steps, idle, settle, dump, tag: sides[tag[-1]]
+        mp.scrape = lambda status: A_AFTER
         try:
             args = types.SimpleNamespace(idle=0, settle=0, dump_dir=None)
             entries = [{"family": "go_*", "kinds": ["missing_on_b"], "reason": "runtime"},
@@ -289,7 +302,7 @@ class RoundTest(unittest.TestCase):
             used = set()
             rec = mp.run_round("tidb-rs", ("a:1", "a:2"), ("b:1", "b:2"), [("show", None)], args, entries, used)
         finally:
-            mp.one_side = orig
+            mp.one_side, mp.scrape = orig, orig_scrape
         self.assertEqual(used, {0})
         self.assertEqual(rec["allowed"], 1)
         # One Select fewer on B: the statement counter and the handled-query histogram's _count.
@@ -299,13 +312,14 @@ class RoundTest(unittest.TestCase):
 
     def test_round_that_moved_nothing_is_incomplete(self):
         same = (page(A_BEFORE), page(A_BEFORE), page(A_BEFORE), {})
-        orig = mp.one_side
+        orig, orig_scrape = mp.one_side, mp.scrape
         mp.one_side = lambda *a: same
+        mp.scrape = lambda status: A_BEFORE
         try:
             args = types.SimpleNamespace(idle=0, settle=0, dump_dir=None)
             rec = mp.run_round("self-check", ("a", "s"), ("a", "s"), [], args, [], set())
         finally:
-            mp.one_side = orig
+            mp.one_side, mp.scrape = orig, orig_scrape
         self.assertIn("moved no metric family", rec["incomplete"])
 
 

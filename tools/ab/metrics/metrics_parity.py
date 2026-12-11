@@ -235,10 +235,15 @@ def num(x):
     return str(int(x)) if float(x).is_integer() else repr(x)
 
 
-def compare(a_before, a_after, b_before, b_after, background=frozenset()):
+def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=None):
     """(differences, info) between A's window (a_before -> a_after) and B's. A difference is
     (kind, family, detail). info: the families compared, those only A has and the workload did
-    not move, and the number of background series left out."""
+    not move, and the number of background series left out.
+
+    `a_end`: A's page scraped again after B's window. A family B has counts as one A has too
+    when A has it by then: Go registers some families lazily (a client-go gauge appeared on Go
+    between its two windows of the first self-check run), and B's last page is later than
+    A's."""
     diffs = []
     a_moved = without(moved(a_before, a_after), background)
     b_moved = without(moved(b_before, b_after), background)
@@ -262,7 +267,7 @@ def compare(a_before, a_after, b_before, b_after, background=frozenset()):
                 da, db = change(a_before, a_after, fam, k), change(b_before, b_after, fam, k)
                 if not same(da, db):
                     diffs.append(("count" if hist else "delta", fam, f"{render(k)} A: {num(da)} / B: {num(db)}"))
-    for fam in sorted(set(b_after) - set(a_after)):
+    for fam in sorted(set(b_after) - set(a_after) - set(a_end or ())):
         diffs.append(("only_on_b", fam, ""))
     info = {
         "compared": sorted(families),
@@ -615,11 +620,16 @@ def run_round(name, a, b, steps, args, entries, used):
     try:
         a_idle, a_before, a_after, a_out = one_side(*a, steps, args.idle, args.settle, args.dump_dir, f"{name}-a")
         b_idle, b_before, b_after, b_out = one_side(*b, steps, args.idle, args.settle, args.dump_dir, f"{name}-b")
+        end_text = scrape(a[1])
+        if args.dump_dir:
+            with gzip.open(os.path.join(args.dump_dir, f"{name}-a-end.prom.gz"), "wt") as f:
+                f.write(end_text)
+        a_end = parse_text(end_text)
     except Exception as e:  # noqa: BLE001
         rec["incomplete"] = f"{name}: scrape failed: {e}"
         return rec
     bg = background_of((a_idle, a_before), (b_idle, b_before))
-    diffs, info = compare(a_before, a_after, b_before, b_after, bg)
+    diffs, info = compare(a_before, a_after, b_before, b_after, bg, a_end)
     diffs += compare_outcomes(a_out, b_out)
     rec.update(info)
     rec["outcomes"] = {"A": a_out, "B": b_out}
