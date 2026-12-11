@@ -13,6 +13,7 @@
 //!   `resolveIndicesByVirtualExpr` need `ScalarFunction.Equal` and come with part 2.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tidb_base::errors::RedactLogDisable;
@@ -349,6 +350,13 @@ pub struct Column {
 
     /// CorrelatedColUniqueID.
     pub correlated_col_unique_id: i64,
+
+    /// Emulates Go's `*expression.Column` pointer identity for rules that compare columns by
+    /// pointer equality (e.g. `mergeInAndNotEQLists`'s `iCol == jCol`, #989 go-bug-kept).
+    /// `0` denotes the canonical schema `*Column` pointer for `unique_id`; any non-zero value
+    /// marks a detached clone produced where Go calls `Column.Clone()` (e.g.
+    /// `resolveColumnAndReplace`, `setExprColumnInOperand`).
+    pub ptr_identity: u64,
 }
 
 impl Default for Column {
@@ -367,6 +375,7 @@ impl Default for Column {
             in_operand: false,
             collation_info: CollationInfo::default(),
             correlated_col_unique_id: 0,
+            ptr_identity: 0,
         }
     }
 }
@@ -400,11 +409,28 @@ impl Clone for Column {
             in_operand: self.in_operand,
             collation_info: self.collation_info.clone(),
             correlated_col_unique_id: self.correlated_col_unique_id,
+            ptr_identity: self.ptr_identity,
         }
     }
 }
 
 impl Column {
+    /// Assign a fresh non-zero pointer identity to mirror Go's `col.Clone().(*Column)`
+    /// allocation when a rule explicitly detaches a `*Column` pointer (#989 go-bug-kept).
+    // glue: emulates Go *Column pointer allocation on explicit Column.Clone() (#989)
+    pub fn detach_ptr_identity(&mut self) {
+        static NEXT_PTR_IDENTITY: AtomicU64 = AtomicU64::new(1);
+        self.ptr_identity = NEXT_PTR_IDENTITY.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// True when two columns represent the same `*Column` pointer in Go (`a == b`):
+    /// both canonical (`ptr_identity == 0`) with the same `unique_id`, or both carrying
+    /// the same non-zero `ptr_identity` and `unique_id` (#989 go-bug-kept).
+    // glue: emulates Go *Column pointer equality `a == b` (#989)
+    pub fn same_ptr_identity(&self, other: &Column) -> bool {
+        self.unique_id == other.unique_id && self.ptr_identity == other.ptr_identity
+    }
+
     /// Equal implements Expression interface.
     // go: Column.Equal L1
     pub fn equal(&self, expr: &Expr) -> bool {

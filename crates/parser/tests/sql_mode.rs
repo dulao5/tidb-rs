@@ -11,7 +11,7 @@ use tidb_base::mysql::{
     ModePipesAsConcat, ModeRealAsFloat, SQLMode, format_sql_mode_str, get_sql_mode,
 };
 use tidb_parser::ast::{CastFunctionType, Datum, Expr, Op, Stmt, mysql_type};
-use tidb_parser::{ParseError, ParseOptions, parse};
+use tidb_parser::{ParseError, ParseOptions, parse, parse_bytes};
 
 fn opts(sql_mode: SQLMode) -> ParseOptions {
     ParseOptions {
@@ -395,6 +395,70 @@ fn ignore_space() {
         first_select_expr("SELECT t . count (1) FROM t", ModeIgnoreSpace),
         Expr::FuncCall(f) if f.schema.l() == "t" && f.fn_name.l() == "count"
     ));
+}
+
+/// Go's lexer tests whitespace one byte at a time with `unicode.IsSpace(rune(b))`, so the single
+/// bytes 0x85 (NEL) and 0xA0 (NBSP) are whitespace, while the UTF-8 encodings of U+0085 and
+/// U+00A0 (`C2 85`, `C2 A0`) are not: their lead byte 0xC2 is an identifier character.
+/// Expected results were taken from the Go v8.5.8 parser on the same bytes.
+#[test]
+fn nel_and_nbsp_bytes_are_whitespace_like_go_is_space() {
+    fn first_expr(sql: &[u8], sql_mode: SQLMode) -> Expr {
+        let shown = String::from_utf8_lossy(sql);
+        let mut out = parse_bytes(sql, &opts(sql_mode))
+            .unwrap_or_else(|e| panic!("{shown} ({sql_mode:?}): {e}"));
+        assert_eq!(out.stmts.len(), 1, "expected single SELECT: {shown}");
+        let Stmt::Select(mut sel) = out.stmts.remove(0) else {
+            panic!("expected single SELECT: {shown}");
+        };
+        sel.fields.fields.remove(0).expr.expect("expr field")
+    }
+    let is_aggregate_count =
+        |e: &Expr| matches!(e, Expr::Aggregate(a) if a.f.eq_ignore_ascii_case("count"));
+    let is_generic_count = |e: &Expr| matches!(e, Expr::FuncCall(f) if f.fn_name.l() == "count");
+
+    for sql in [
+        &b"SELECT COUNT \x85(a) FROM t"[..],
+        b"SELECT COUNT \xa0(a) FROM t",
+        b"SELECT COUNT \x85\xa0 (a) FROM t",
+    ] {
+        let shown = String::from_utf8_lossy(sql);
+        // With IGNORE_SPACE the bytes between COUNT and '(' are skipped: the aggregate COUNT.
+        assert!(
+            is_aggregate_count(&first_expr(sql, ModeIgnoreSpace)),
+            "{shown} under IGNORE_SPACE"
+        );
+        // Without it COUNT is still a generic call, as for `COUNT (a)`.
+        assert!(
+            is_generic_count(&first_expr(sql, SQLMode(0))),
+            "{shown} without IGNORE_SPACE"
+        );
+    }
+    assert_eq!(
+        restore_all(
+            &parse_bytes(b"SELECT CAST \x85(1 AS CHAR)", &opts(ModeIgnoreSpace))
+                .expect("CAST NEL ( under IGNORE_SPACE")
+                .stmts
+        )
+        .expect("restore"),
+        "SELECT CAST(1 AS CHAR)"
+    );
+    assert!(parse_bytes(b"SELECT CAST \x85(1 AS CHAR)", &opts(SQLMode(0))).is_err());
+
+    for mode in [SQLMode(0), ModeIgnoreSpace] {
+        // A leading NBSP byte is skipped, and `--` followed by an NBSP byte starts a comment.
+        for sql in [&b"\xa0SELECT 1"[..], b"SELECT 1 --\xa0comment"] {
+            let out = parse_bytes(sql, &opts(mode)).expect("parse");
+            assert_eq!(restore_all(&out.stmts).expect("restore"), "SELECT 1");
+        }
+        // UTF-8 encoded NEL / NBSP are not whitespace: Go reports a syntax error near "(a) ...".
+        for sql in [
+            "SELECT COUNT \u{85}(a) FROM t",
+            "SELECT COUNT \u{a0}(a) FROM t",
+        ] {
+            assert!(parse(sql, &opts(mode)).is_err(), "{sql:?} ({mode:?})");
+        }
+    }
 }
 
 #[test]

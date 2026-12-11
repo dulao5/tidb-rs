@@ -518,6 +518,7 @@ pub fn affects_results(var: &str) -> bool {
                 | "sql_mode"
                 | "time_zone"
                 | "timestamp"
+                | "default_week_format"
                 | "default_collation_for_utf8mb4"
                 | "div_precision_increment"
                 | "sql_select_limit"

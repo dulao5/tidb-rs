@@ -55,9 +55,9 @@ use tidb_model::{
 use tidb_planner::PhysicalKind;
 use tidb_planner::base::PhysicalPlan;
 use tidb_planner::core::physical_plans::{
-    BatchCop, Cop, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalTableDual, PhysicalTableReader,
-    PhysicalTableScan,
+    BatchCop, Cop, PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalTableDual,
+    PhysicalTableReader, PhysicalTableScan,
 };
 use tidb_planner::util::handle_cols::{HandleCols, new_common_handle_cols, new_int_handle_cols};
 use tidb_sessionctx::distsql_ctx::DistSQLContext;
@@ -82,6 +82,7 @@ use crate::distsql::{
 use crate::exec::ExecCtx;
 use crate::explain::ExplainExec;
 use crate::glue::{InfoSchemaRef, Plan, SessionContext};
+use crate::index_merge::{IndexMergeReaderExecutor, new_index_merge_executor_context};
 use crate::internal::builder::builder_utils::{
     construct_dag_req, construct_dag_req_for_un_nature_order_plans,
 };
@@ -290,6 +291,20 @@ impl ExecutorBuilder {
             };
             return self
                 .build_index_look_up_reader(sctx, ilu)
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
+        }
+        if v.kind() == PhysicalKind::IndexMergeReader {
+            // b.buildIndexMergeReader(v): `case *plannercore.PhysicalIndexMergeReader`.
+            let Some(im) = v.as_any().downcast_ref::<PhysicalIndexMergeReader>() else {
+                self.err = Some(Error::plain(
+                    "an IndexMergeReader plan that is not a *core.PhysicalIndexMergeReader"
+                        .to_owned(),
+                ));
+                return None;
+            };
+            return self
+                .build_index_merge_reader(sctx, im)
                 .await
                 .map(|e| Box::new(e) as Box<dyn Executor>);
         }
@@ -590,6 +605,7 @@ impl ExecutorBuilder {
             | PhysicalKind::TableReader
             | PhysicalKind::IndexReader
             | PhysicalKind::IndexLookUpReader
+            | PhysicalKind::IndexMergeReader
             | PhysicalKind::HashJoin
             | PhysicalKind::MergeJoin
             | PhysicalKind::IndexJoin
@@ -3183,6 +3199,322 @@ impl ExecutorBuilder {
 
         Some(ret)
     }
+
+    /// buildIndexMergeReader builds an [`IndexMergeReaderExecutor`].
+    ///
+    /// Unsupported branches (static partitioned tables, global indexes, cached tables) stop here
+    /// before mutating `StatementContext` or `TelemetryInfo` (and roll back on later error) so
+    /// the router can fall back cleanly.
+    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guards for static partition and cached table blocked-by:D06.4 and global index blocked-by:D09.12 before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
+    pub async fn build_index_merge_reader(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalIndexMergeReader,
+    ) -> Option<IndexMergeReaderExecutor> {
+        let Some(ts) = v
+            .table_plans
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+        else {
+            self.err = Some(Error::plain(
+                "buildIndexMergeReader: TablePlans[0] is not *core.PhysicalTableScan",
+            ));
+            return None;
+        };
+        assert_by_items_are_columns(&ts.by_items);
+        if let Err(err) = self.valid_can_read_temporary_or_cache_table(sctx, &ts.table) {
+            self.err = Some(err);
+            return None;
+        }
+
+        // Pre-Open boundary guards before mutating StatementContext / TelemetryInfo.
+        if ts.is_partition().0 {
+            self.err = Some(blocked(
+                "D06.4",
+                "static partitioned table read in IndexMergeReader (PartitionedTable.GetPartition)",
+            ));
+            return None;
+        }
+        if ts.table.table_cache_status_type != TableCacheStatusDisable {
+            self.err = Some(blocked(
+                "D06.4",
+                "reading a cached table in IndexMergeReader",
+            ));
+            return None;
+        }
+        for partial_plan in &v.partial_plans_flat {
+            if let Some(is) = partial_plan
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+            {
+                assert_by_items_are_columns(&is.by_items);
+                if is.is_partition().0 {
+                    self.err = Some(blocked(
+                        "D06.4",
+                        "static partitioned table read in IndexMergeReader (PartitionedTable.GetPartition)",
+                    ));
+                    return None;
+                }
+                if let Err(err) = check_no_global_index(&is.table, Some(&is.index)) {
+                    self.err = Some(err);
+                    return None;
+                }
+            } else if let Some(partial_ts) = partial_plan
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+            {
+                assert_by_items_are_columns(&partial_ts.by_items);
+                if partial_ts.is_partition().0 {
+                    self.err = Some(blocked(
+                        "D06.4",
+                        "static partitioned table read in IndexMergeReader (PartitionedTable.GetPartition)",
+                    ));
+                    return None;
+                }
+            } else {
+                self.err = Some(Error::plain(
+                    "buildIndexMergeReader: partial plan[0] is neither PhysicalIndexScan nor PhysicalTableScan",
+                ));
+                return None;
+            }
+        }
+
+        let prev_use_index_merge = self.ti.use_index_merge.swap(true, Ordering::SeqCst);
+        let prev_use_table_look_up = self.ti.use_table_look_up.swap(true, Ordering::SeqCst);
+        let prev_is_tikv = sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .is_tikv
+            .load(Ordering::SeqCst);
+        let prev_index_names_len = sctx.get_session_vars().stmt_ctx().index_names_len();
+        let prev_table_ids_len = sctx.get_session_vars().stmt_ctx().table_ids_len();
+
+        let rollback =
+            |builder: &mut ExecutorBuilder, sctx: &mut dyn SessionContext, err: Error| {
+                builder
+                    .ti
+                    .use_index_merge
+                    .store(prev_use_index_merge, Ordering::SeqCst);
+                builder
+                    .ti
+                    .use_table_look_up
+                    .store(prev_use_table_look_up, Ordering::SeqCst);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .is_tikv
+                    .store(prev_is_tikv, Ordering::SeqCst);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .truncate_index_names(prev_index_names_len);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .truncate_table_ids(prev_table_ids_len);
+                builder.err = Some(err);
+            };
+
+        let mut ret = match build_no_range_index_merge_reader(self, sctx, v).await {
+            Ok(e) => e,
+            Err(err) => {
+                rollback(self, sctx, err);
+                return None;
+            }
+        };
+
+        ret.ranges = Vec::with_capacity(v.partial_plans_flat.len());
+        let tbl_meta = ret.table.meta();
+        let pk_name = if tbl_meta.is_common_handle {
+            find_primary_index(tbl_meta).map(|idx| format!("{}:{}", tbl_meta.name.o, idx.name.o))
+        } else {
+            None
+        };
+        for partial_plan in &v.partial_plans_flat {
+            if let Some(is) = partial_plan
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+            {
+                ret.ranges.push(is.ranges.clone());
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .append_index_name(format!("{}:{}", is.table.name.o, is.index.name.o));
+            } else if let Some(partial_ts) = partial_plan
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+            {
+                ret.ranges.push(partial_ts.ranges.clone());
+                if let Some(name) = &pk_name {
+                    sctx.get_session_vars()
+                        .stmt_ctx()
+                        .append_index_name(name.clone());
+                }
+            }
+        }
+        sctx.get_session_vars()
+            .stmt_ctx()
+            .append_table_id(ts.table.id);
+        // executor_metrics.ExecutorCounterIndexMergeReaderExecutor.Inc(): D14.1 metrics not ported.
+
+        if !sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .use_dynamic_partition_prune()
+        {
+            return Some(ret);
+        }
+        if ts.table.get_partition_info().is_none() {
+            return Some(ret);
+        }
+
+        let tbl_ref = Arc::clone(&ret.table);
+        let pt_res: Result<Vec<Arc<dyn PhysicalTable>>, Error> =
+            match tbl_ref.get_partitioned_table() {
+                Some(pt) => partition_pruning_exec(sctx, pt, v.plan_part_info.as_deref()),
+                None => Err(Error::plain(format!(
+                    "table {} is not partitioned",
+                    ts.table.id
+                ))),
+            };
+        match pt_res {
+            Ok(partitions) => {
+                ret.partition_table_mode = true;
+                ret.pruned_partitions = partitions;
+            }
+            Err(err) => {
+                rollback(self, sctx, err);
+                return None;
+            }
+        }
+        Some(ret)
+    }
+}
+
+/// buildNoRangeIndexMergeReader builds an [`IndexMergeReaderExecutor`] without attaching ranges
+/// or running dynamic partition pruning.
+// go: buildNoRangeIndexMergeReader L1
+pub async fn build_no_range_index_merge_reader(
+    b: &mut ExecutorBuilder,
+    sctx: &mut dyn SessionContext,
+    v: &PhysicalIndexMergeReader,
+) -> Result<IndexMergeReaderExecutor, Error> {
+    let partial_plan_count = v.partial_plans_flat.len();
+    let Some(ts) = v
+        .table_plans
+        .first()
+        .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+    else {
+        return Err(Error::plain(
+            "buildNoRangeIndexMergeReader: TablePlans[0] is not *core.PhysicalTableScan",
+        ));
+    };
+    let handle_cols = v
+        .handle_cols
+        .clone()
+        .or_else(|| ts.handle_cols.clone())
+        .ok_or_else(|| {
+            Error::plain("buildNoRangeIndexMergeReader: missing HandleCols on IndexMergeReader")
+        })?;
+    let handle_num_cols =
+        ts.handle_cols
+            .as_ref()
+            .map_or_else(|| handle_cols.num_cols(), |hc| hc.num_cols()) as usize;
+
+    let mut partial_reqs = Vec::with_capacity(partial_plan_count);
+    let mut partial_data_sizes = Vec::with_capacity(partial_plan_count);
+    let mut indexes = Vec::with_capacity(partial_plan_count);
+    let mut descs = Vec::with_capacity(partial_plan_count);
+    let mut is_cor_col_in_partial_filters = Vec::with_capacity(partial_plan_count);
+    let mut is_cor_col_in_partial_access = Vec::with_capacity(partial_plan_count);
+    let mut has_global_index = false;
+
+    for partial_plan in &v.partial_plans_flat {
+        let mut temp_req = if let Some(is) = partial_plan
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+        {
+            let idx_cols_slice = is.index.columns.as_deref().unwrap_or(&[]);
+            descs.push(is.desc);
+            indexes.push(Some(Arc::clone(&is.index)));
+            if is.index.global {
+                has_global_index = true;
+            }
+            build_index_req(sctx, idx_cols_slice, handle_num_cols, partial_plan)?
+        } else if let Some(partial_ts) = partial_plan
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+        {
+            descs.push(partial_ts.desc);
+            indexes.push(None);
+            let (req, _) = build_table_req(b, sctx, partial_ts.columns.len(), partial_plan).await?;
+            req
+        } else {
+            return Err(Error::plain(
+                "buildNoRangeIndexMergeReader: partial plan[0] is neither PhysicalIndexScan nor PhysicalTableScan",
+            ));
+        };
+        temp_req.set_collect_range_counts(false);
+        partial_reqs.push(temp_req);
+        is_cor_col_in_partial_filters.push(b.cor_col_in_dist_plan(partial_plan));
+        is_cor_col_in_partial_access.push(
+            partial_plan
+                .first()
+                .is_some_and(|p| b.cor_col_in_access(p.as_ref())),
+        );
+        partial_data_sizes.push(partial_plan.first().map_or(0.0, |p| {
+            v.get_partial_reader_net_data_size(sctx.get_session_vars(), p.as_ref())
+        }));
+    }
+
+    let (mut table_req, tbl) =
+        build_table_req(b, sctx, v.schema().columns.len(), &v.table_plans).await?;
+    table_req.set_collect_range_counts(false);
+    let is_cor_col_in_table_filter = b.cor_col_in_dist_plan(&v.table_plans);
+    let start_ts = b.get_snapshot_ts(sctx).await?;
+    let reader_builder = b.new_data_reader_builder(sctx, None).await?;
+
+    sctx.get_session_vars()
+        .stmt_ctx()
+        .is_tikv
+        .store(true, Ordering::SeqCst);
+
+    let im_ctx = new_index_merge_executor_context(sctx)?;
+    let base = new_base_executor_v2(
+        sctx.get_session_vars(),
+        &sctx.sql_killer(),
+        Some(v.schema().clone()),
+        v.id() as isize,
+        Vec::new(),
+    );
+    let index_usage_reporter = b.build_index_usage_reporter(sctx, v);
+    let data_avg_row_size = v.get_avg_table_row_size_with_vars(sctx.get_session_vars());
+
+    Ok(IndexMergeReaderExecutor::new(
+        im_ctx,
+        base,
+        index_usage_reporter,
+        tbl,
+        indexes,
+        descs,
+        partial_reqs,
+        start_ts,
+        b.txn_scope.clone(),
+        b.read_replica_scope.clone(),
+        b.is_staleness,
+        table_req,
+        ts.columns.clone(),
+        v.partial_plans_flat.clone(),
+        v.table_plans.clone(),
+        partial_data_sizes,
+        data_avg_row_size,
+        reader_builder,
+        handle_cols,
+        is_cor_col_in_partial_filters,
+        is_cor_col_in_table_filter,
+        is_cor_col_in_partial_access,
+        v.is_intersection_type,
+        v.by_items.clone(),
+        v.pushed_limit,
+        v.keep_order,
+        has_global_index,
+    ))
 }
 
 /// dataReaderBuilder builds table/index readers for `IndexLookUpExecutor` and index joins

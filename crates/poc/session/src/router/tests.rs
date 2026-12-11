@@ -3908,6 +3908,32 @@ fn set_default_before_globals_loaded_resolves_without_divergence() {
     assert_eq!(get(&mut r, "transaction_isolation"), "READ-COMMITTED");
 }
 
+/// Session-only `timestamp` (`!sv.has_global_scope()`) syncs through `SET @@timestamp` and
+/// resolves `SET @@timestamp = DEFAULT` to `"0"` even before global variables are loaded,
+/// without leaving `timestamp` in `diverged` or `pending_defaults`.
+#[test]
+fn set_timestamp_default_before_globals_loaded_uses_session_default() {
+    let mut p = poc();
+    let unbuilt = Arc::new(tidb_systable::sysvar_cache::SysVarCache::new());
+    let (mut r, _script) = scripted_over(NewStackMode::Fallback, &p, Arc::clone(&unbuilt));
+    assert_eq!(r.session_condition(&p), Some("global variables not loaded"));
+    block_on(r.query(&mut p, "SET timestamp = 1700000000")).unwrap();
+    assert!(r.diverged.is_empty(), "{:?}", r.diverged);
+    assert_eq!(get(&mut r, "timestamp"), "1700000000");
+
+    block_on(r.query(&mut p, "SET timestamp = DEFAULT")).unwrap();
+    assert!(r.diverged.is_empty(), "{:?}", r.diverged);
+    assert!(
+        !r.pending_defaults.contains_key("timestamp"),
+        "{:?}",
+        r.pending_defaults
+    );
+    // `SET timestamp = DEFAULT` resets `timestamp` to `"0"` (live wall clock), so reading
+    // `@@timestamp` returns the current Unix time rather than the pinned `1700000000`.
+    let live: f64 = get(&mut r, "timestamp").parse().expect("numeric timestamp");
+    assert!(live > 1_700_000_000.0, "expected live clock, got {live}");
+}
+
 /// A parse error (`1064`, `1115`, `1273`) appends to the previous statement context without
 /// resetting `ROW_COUNT()`, active `Engine` (for `SHOW WARNINGS`), or accumulated warnings.
 #[test]

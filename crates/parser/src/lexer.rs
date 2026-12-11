@@ -295,10 +295,16 @@ fn is_user_var_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c >= 0x80
 }
 
-/// ASCII whitespace as matched by Go's `unicode.IsSpace(rune(b))` for single bytes (`\t`, `\n`,
-/// `\v` = 0x0b, `\f` = 0x0c, `\r`, `' '`).
+/// Go's `unicode.IsSpace(rune(b))` on one byte, as the lexer calls it in `Scanner.skipWhitespace`
+/// (whitespace between tokens and, under `IGNORE_SPACE`, between a builtin function name and
+/// `(` in `Scanner.isTokenIdentifier`) and after `--` in `startWithDash`. A byte converted to a rune
+/// is at most U+00FF, so only `IsSpace`'s Latin-1 branch applies: `\t`, `\n`, `\v`, `\f`, `\r`,
+/// `' '`, 0x85 (NEL) and 0xA0 (NBSP). The UTF-8 encodings of U+0085 / U+00A0 (`C2 85`, `C2 A0`)
+/// are therefore not whitespace here, exactly as in Go. (The name predates 0x85 / 0xA0 and is kept
+/// so the call sites stay unchanged.)
+// go: pkg/parser/lexer.go Scanner.skipWhitespace L1
 fn is_go_ascii_space(c: u8) -> bool {
-    c.is_ascii_whitespace() || c == 0x0b
+    matches!(c, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' | 0x85 | 0xa0)
 }
 
 /// Unquote a quoted MySQL string literal (`'...'` / `"..."`) directly on raw bytes, using
@@ -1055,6 +1061,7 @@ impl<'a> Lexer<'a> {
         self.upper.make_ascii_uppercase();
         let up = self.upper.as_str();
         let mut check_bt_func = self.peek() == b'(';
+        // go-part: pkg/parser/misc.go Scanner.isTokenIdentifier L1 (IGNORE_SPACE: skipWhitespace, then '(')
         if !check_bt_func && self.sql_mode.has_ignore_space_mode() {
             let mut q = self.p;
             while q < self.s.len() && is_go_ascii_space(self.s[q]) {

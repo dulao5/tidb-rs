@@ -395,6 +395,12 @@ pub enum SigExtra {
     /// Parsed `types.Duration` literal of `builtinTimeLiteralSig` (D08.7 TIME1); its `Clone`
     /// copies it.
     DurationLiteral(tidb_types::time::Duration),
+    /// The `isFloat bool` field of `builtinTimestamp1ArgSig` and `builtinTimestamp2ArgsSig`
+    /// (D08.7 TIME5); their `Clone` copies it.
+    Timestamp {
+        /// `isFloat`.
+        is_float: bool,
+    },
     /// The `maxAllowedPacket uint64` field of string signatures that enforce
     /// `max_allowed_packet` (D08.6: `CONCAT`, `CONCAT_WS`, `FROM_BASE64`, `TO_BASE64`, etc.);
     /// their `Clone` copies it.
@@ -467,6 +473,7 @@ impl PartialEq for SigExtra {
             (SigExtra::DateArith(a), SigExtra::DateArith(b)) => a == b,
             (SigExtra::TimeLiteral(a), SigExtra::TimeLiteral(b)) => a == b,
             (SigExtra::DurationLiteral(a), SigExtra::DurationLiteral(b)) => a == b,
+            (SigExtra::Timestamp { is_float: a }, SigExtra::Timestamp { is_float: b }) => a == b,
             (
                 SigExtra::MaxAllowedPacket {
                     max_allowed_packet: a,

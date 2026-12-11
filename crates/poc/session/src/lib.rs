@@ -870,6 +870,8 @@ const IGNORED_SYSVARS: &[&str] = &[
     "transaction_read_only",
     "tx_read_only",
     "time_zone",
+    "timestamp",
+    "default_week_format",
     "max_execution_time",
     // Connect-time SETs of drivers and pools (#505). Only DML/DDL or unported functions read these.
     "sql_safe_updates",

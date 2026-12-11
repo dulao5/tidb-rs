@@ -655,7 +655,9 @@ fn exec_part_imp(p: &[Value]) -> Value {
 
 fn exec(op: &str, p: &[Value]) -> Value {
     match op {
-        "litbuild" | "fmtbuild" | "partbuild" => exec_build(p),
+        "litbuild" | "fmtbuild" | "partbuild" | "tzbuild" | "arithbuild" | "weekbuild" => {
+            exec_build(p)
+        }
         "partimp" => exec_part_imp(p),
         "timeclone" => exec_clone(p),
         _ => panic!("timefuncs: unknown op {op}"),

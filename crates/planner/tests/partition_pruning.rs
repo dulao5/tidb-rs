@@ -712,7 +712,7 @@ fn range_columns_ci_collation_and_deferred_blocked_explain() {
         false,
         Some(PartitionInfo {
             type_: PartitionTypeRange,
-            expr: "unix_timestamp(`ts`)".to_owned(),
+            expr: "inet_aton(`ts`)".to_owned(),
             enable: true,
             num: 2,
             definitions: Some(vec![
@@ -738,10 +738,10 @@ fn range_columns_ci_collation_and_deferred_blocked_explain() {
     .unwrap();
     assert!(ex_aaa_bin.contains("partition:pAAAA"), "got:\n{ex_aaa_bin}");
 
-    // Deferred blocked-by:D08.7 in PARTITION BY must propagate out of get_dynamic_access_partition.
+    // Deferred blocked-by:D08.9 in PARTITION BY must propagate out of get_dynamic_access_partition.
     let err =
         plan_and_explain(&is, "SELECT * FROM t_ts WHERE ts = 50", "dynamic", true).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D08.7"), "got: {err}");
+    assert_eq!(blocked_by(&err), Some("D08.9"), "got: {err}");
     // Also propagates out of new_batch_point_get_plan when WHERE ... IN (...) hits try_fast_plan.
     let err = plan_and_explain(
         &is,
@@ -750,7 +750,7 @@ fn range_columns_ci_collation_and_deferred_blocked_explain() {
         true,
     )
     .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D08.7"), "got: {err}");
+    assert_eq!(blocked_by(&err), Some("D08.9"), "got: {err}");
 }
 
 #[test]

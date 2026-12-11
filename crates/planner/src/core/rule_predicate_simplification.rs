@@ -6,12 +6,11 @@
 //!  2. Drop OR predicates if they are empty for this pattern: P AND (P1 OR P2 ... OR Pn)
 //!     Pi is removed if P & Pi is false/empty.
 //!
-//! Two Go comparisons of columns are by identity (`iCol == jCol` on `*Column` pointers) or by
-//! the cascades `Column.Equals`; expression nodes are not shared by identity in Rust (an
-//! `Expr::Column` holds its column by value), so both compare the columns with
-//! `Column.Equal` (same `UniqueID`). Go's rewriter puts the schema's own `*Column` into every
-//! reference of a column, so the pointers are equal exactly when the unique ids are, except
-//! for columns cloned by an earlier rewrite (spec §4 item 3).
+//! Go's `mergeInAndNotEQLists` compares columns by `*Column` pointer identity (`iCol == jCol`,
+//! #989 go-bug-kept), while `unsatisfiable` uses `Column.Equals` (same `UniqueID`). `Column`
+//! carries `ptr_identity` (`0` for canonical schema columns, detached to a unique non-zero id
+//! where Go calls `Column.Clone()` in `resolveColumnAndReplace` / `setExprColumnInOperand`),
+//! so `same_column_ptr` matches Go's `iCol == jCol` while `same_column` matches `Column.Equals`.
 
 use std::sync::Arc;
 
@@ -95,12 +94,22 @@ fn find_predicate_type(expr: &Expr) -> (Option<&Column>, PredicateType) {
     }
 }
 
-/// Go's `iCol == jCol` on the `*Column` pointers (see the module doc).
-// glue: identity comparison of two *Column (module doc)
+/// Go's `col1.Equals(col2)` (`UniqueID` comparison).
+// glue: logical equality comparison of two *Column (module doc)
 fn same_column(a: Option<&Column>, b: Option<&Column>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a.unique_id == b.unique_id,
+        _ => false,
+    }
+}
+
+/// Go's `iCol == jCol` on `*Column` pointers (#989 go-bug-kept).
+// glue: pointer-identity comparison of two *Column (#989)
+fn same_column_ptr(a: Option<&Column>, b: Option<&Column>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_ptr_identity(b),
         _ => false,
     }
 }
@@ -233,7 +242,7 @@ fn merge_in_and_not_eq_lists(
                     &*sctx.expr_ctx,
                     &[Arc::clone(&ith_predicate), Arc::clone(&jth_predicate)],
                 );
-            if same_column(i_col, j_col) {
+            if same_column_ptr(i_col, j_col) {
                 if i_type == NOT_EQUAL_PREDICATE && j_type == IN_LIST_PREDICATE {
                     (predicates[j], special_case) =
                         update_in_predicate(sctx, &jth_predicate, &ith_predicate)?;
@@ -470,4 +479,55 @@ fn prune_empty_or_branches(sctx: &PlanCtx<'_>, predicates: &mut [ExprRef]) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::ReplaceMap;
+    use crate::core::rule_util::resolve_expr_and_replace;
+    use std::collections::HashMap;
+    use tidb_types::field_type::new_field_type;
+
+    #[test]
+    fn column_ptr_identity_matches_go_resolve_replace_989() {
+        let base_col = Arc::new(Column {
+            ret_type: Arc::new(new_field_type(tidb_base::mysql::TypeLong)),
+            unique_id: 7,
+            ..Column::default()
+        });
+        let canon_a = (*base_col).clone();
+        let canon_b = (*base_col).clone();
+        assert!(same_column_ptr(Some(&canon_a), Some(&canon_b)));
+        assert!(same_column(Some(&canon_a), Some(&canon_b)));
+
+        // Emulate ProjectionEliminator replacing two occurrences of the same column:
+        // Go calls dst.Clone() per site, producing distinct *Column pointers so
+        // mergeInAndNotEQLists (iCol == jCol) returns false while unsatisfiable
+        // (col1.Equals(col2)) still returns true (#989(a) go-bug-kept).
+        let outer_col = Column {
+            ret_type: Arc::new(new_field_type(tidb_base::mysql::TypeLong)),
+            unique_id: 99,
+            ..Column::default()
+        };
+        let mut replace: ReplaceMap = HashMap::new();
+        replace.insert(outer_col.hash_code().to_vec(), Arc::clone(&base_col));
+
+        let mut e1 = Expr::Column(outer_col.clone()).into_ref();
+        let mut e2 = Expr::Column(outer_col).into_ref();
+        resolve_expr_and_replace(&mut e1, &replace);
+        resolve_expr_and_replace(&mut e2, &replace);
+
+        let (Expr::Column(c1), Expr::Column(c2)) = (&*e1, &*e2) else {
+            panic!("expected replaced columns");
+        };
+        assert_eq!(c1.unique_id, 7);
+        assert_eq!(c2.unique_id, 7);
+        assert_ne!(c1.ptr_identity, 0);
+        assert_ne!(c2.ptr_identity, 0);
+        assert_ne!(c1.ptr_identity, c2.ptr_identity);
+        assert!(!same_column_ptr(Some(c1), Some(c2)));
+        assert!(!same_column_ptr(Some(c1), Some(&canon_a)));
+        assert!(same_column(Some(c1), Some(c2)));
+    }
 }
