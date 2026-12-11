@@ -186,10 +186,10 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(mp.compare_outcomes(a, {"show": [["show tables", "ok"]]}),
                          [("outcome", "syntax error", "syntax error: A: error 1064 / B: not run")])
 
-    def test_strict_supported(self):
+    def test_supported(self):
         probe = {"text point get": [["text point get 1", "ok"]],
                  "set": [["set names", "error 1235"]], "syntax error": [["syntax error", "error 1064"]]}
-        self.assertEqual(mp.strict_supported(probe), ["text point get", "syntax error"])
+        self.assertEqual(mp.supported(probe), ["text point get", "syntax error"])
 
 
 class ExpectedTest(unittest.TestCase):

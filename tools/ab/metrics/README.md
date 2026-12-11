@@ -55,12 +55,15 @@ statistics). Then each round runs the workload on A, then on B, never at the sam
 | round | A | B |
 |---|---|---|
 | `self-check` | Go TiDB | **the same Go TiDB**: the harness itself; it must report nothing |
-| `tidb-rs` | Go TiDB | tidb-rs (`--new-stack=off`, the default) |
+| `tidb-rs` | Go TiDB | tidb-rs (`--new-stack=off`, the default), running only the steps it supports |
 | `strict` | Go TiDB | tidb-rs with `--new-stack=strict` (with `--b-strict`), running only the steps it supports |
 
-For the `strict` round, the warm-up on the strict tidb-rs is also a probe: a step any of whose
-statements it answers with 1235 (not supported under strict) is left out of the round on both
-sides, and listed as `dropped_steps`.
+The warm-up on each tidb-rs is also a probe: a step any of whose statements it answers with 1235
+(not supported: by the prototype, or under strict) is left out of that round on both sides, and
+listed as `dropped_steps`. A feature tidb-rs has not ported is not a metrics difference, and the
+counters it would move (errors, statement types) would otherwise hide the real ones. In the first
+weekly run the prototype answered 1235 to `SHOW DATABASES`, `SHOW TABLES`, `SET @v = 1` and
+`SLEEP()`; the strict tidb-rs to `SLEEP()`.
 
 On each side: a scrape, an idle window (`--idle`, 10 s), a scrape, the workload, `--settle` (2 s),
 a scrape. A series that moved in either side's idle window is **background** (Go's internal

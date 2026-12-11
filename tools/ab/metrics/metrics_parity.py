@@ -13,8 +13,9 @@ family. See README.md next to this file.
         [--expected expected.json] [--json out.json] [--dump-dir DIR] [--idle 10]
 
 Rounds: `self-check` (A against A: the harness itself; it must report nothing), `tidb-rs` (A
-against B) and, with --b-strict, `strict` (A against a tidb-rs started with --new-stack=strict,
-running only the workload steps that tidb-rs does not answer with 1235 there).
+against B) and, with --b-strict, `strict` (A against a tidb-rs started with --new-stack=strict).
+The tidb-rs rounds run only the workload steps that tidb-rs does not answer with 1235 (not
+supported) in the warm-up; the others are listed as dropped.
 
 Compared per family that a round's workload moved on A (or moved on B, when A has the family):
 - presence on B with the same type, help text and label names;
@@ -581,8 +582,9 @@ def run_workload(ep, steps):
     return out
 
 
-def strict_supported(outcomes):
-    """The steps none of whose statements answered 1235 (not supported under --new-stack=strict)."""
+def supported(outcomes):
+    """The steps none of whose statements answered 1235 (not supported, e.g. by the prototype or
+    under --new-stack=strict)."""
     bad = f"error {ER_NOT_SUPPORTED_YET}"
     return [name for name, rec in outcomes.items() if all(o != bad for _, o in rec)]
 
@@ -675,26 +677,26 @@ def main():
     a, b = (args.a, args.a_status), (args.b, args.b_status)
 
     # Warm-up: the whole workload once on every server, so that caches (regions, schema,
-    # statistics) are warm before any window. On the strict tidb-rs it also finds the steps it
-    # supports.
+    # statistics) are warm before any window. On each tidb-rs it also finds the steps it
+    # supports: a step any of whose statements it answers with 1235 is left out of its round on
+    # both sides (a feature not ported yet, not a metrics difference), and listed.
     run_workload(args.a, WORKLOAD)
-    run_workload(args.b, WORKLOAD)
     plan = []
     if not args.no_self_check:
-        plan.append(("self-check", a, a, WORKLOAD))
-    plan.append(("tidb-rs", a, b, WORKLOAD))
-    dropped = {}
+        plan.append(("self-check", a, a, WORKLOAD, {}))
+    tidb_rs = [("tidb-rs", b)]
     if args.b_strict:
-        probe = run_workload(args.b_strict, WORKLOAD)
-        keep = strict_supported(probe)
-        dropped = {s: probe[s] for s in probe if s not in keep}
-        plan.append(("strict", a, (args.b_strict, args.b_strict_status), [w for w in WORKLOAD if w[0] in keep]))
+        tidb_rs.append(("strict", (args.b_strict, args.b_strict_status)))
+    for name, side in tidb_rs:
+        probe = run_workload(side[0], WORKLOAD)
+        keep = supported(probe)
+        plan.append((name, a, side, [w for w in WORKLOAD if w[0] in keep],
+                     {s: probe[s] for s in probe if s not in keep}))
 
     used, rounds, incomplete = set(), [], []
-    for name, sa, sb, steps in plan:
+    for name, sa, sb, steps, dropped in plan:
         rec = run_round(name, sa, sb, steps, args, entries, used)
-        if name == "strict":
-            rec["dropped_steps"] = dropped
+        rec["dropped_steps"] = dropped
         rounds.append(rec)
         if rec.get("incomplete"):
             incomplete.append(rec["incomplete"])
@@ -703,12 +705,13 @@ def main():
             print(f"{tag}: {line_of(name, d['kind'], d['family'], d['detail'])}")
         print(f"{name}: {len(rec.get('compared', []))} families compared, {rec.get('new', 0)} new, "
               f"{rec.get('allowed', 0)} allowed, {len(rec.get('only_on_a', []))} only on A (not moved)"
-              + (f"; steps not supported under strict: {', '.join(dropped)}" if name == "strict" and dropped else ""))
+              + (f"; steps answered with 1235, left out: {', '.join(dropped)}" if dropped else ""))
     for why in incomplete:
         print(f"INCOMPLETE: {why}")
     new = [line_of(r["name"], d["kind"], d["family"], d["detail"])
            for r in rounds for d in r.get("differences", []) if d["allowed"] is None]
-    unused = [f"{e['family']} {e.get('kinds', '')}: {e['reason']}" for i, e in enumerate(entries) if i not in used]
+    unused = [" ".join([e["family"], *e.get("kinds", []), *(f"round {r}" for r in e.get("rounds", []))])
+              + f": {e['reason']}" for i, e in enumerate(entries) if i not in used]
     for u in unused:
         print(f"unused allow-list entry: {u}")
     if args.json:

@@ -1733,7 +1733,7 @@ def section_metrics(raw, lines, top=30):
     lines.append("")
     for r in raw.get("rounds", []):
         if r.get("dropped_steps"):
-            lines.append(f"Steps the strict tidb-rs answers with 1235, left out of the `{r['name']}` round: "
+            lines.append(f"Steps tidb-rs answers with 1235 (not supported), left out of the `{r['name']}` round: "
                          + ", ".join(f"`{s}`" for s in r["dropped_steps"]) + ".\n")
     new = raw.get("new_differences", [])
     if new:
