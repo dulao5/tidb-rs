@@ -3,12 +3,12 @@
  "workloads": {
   "expr": {},
   "query": {
-   "parser/decimal_magnitude: select 111111111111111111111111111111111111111111111111111111111111111111111111111111111": {
-    "reason": "an 81-digit integer literal is not clamped to 65 nines as Go does",
+   "parser/decimal_magnitude: select 1111111111111111111111111111111111111111111111111111111111111111111111111111111111": {
+    "reason": "a 82-digit integer literal is not clamped to 65 nines as Go does",
     "issue": "#192"
    },
-   "parser/decimal_magnitude: select 111111111111111111111111111111111111111111111111111111111111111111111111111111111.5": {
-    "reason": "an 81-digit decimal literal is not clamped to 65 nines as Go does",
+   "parser/decimal_magnitude: select 8888888888888888888888888888888888888888888888888888888888888888888888888888888888888888": {
+    "reason": "a 88-digit integer literal is not clamped to 65 nines as Go does",
     "issue": "#192"
    },
    "parser/bare_keyword_identifier: select json_sum_crc32(1 as signed array)": {
@@ -22,6 +22,18 @@
    "real_statements: select /*+ set_var(tidb_index_merge_intersection_concurrency=2) */ @@tidb_index_merge_intersection_concurrency": {
     "reason": "SET_VAR hint gives fewer warnings than Go",
     "issue": "#1027"
+   },
+   "parser/go_test_differential: SELECT CAST('[1,2,3]' AS VECTOR(3))": {
+    "reason": "prepared metadata: VECTOR cast column type BLOB where Go says LONG_BLOB (ps only)",
+    "issue": "#1028"
+   },
+   "parser/go_test_differential: SELECT CAST('[1,2,3]' AS VECTOR)": {
+    "reason": "prepared metadata: VECTOR cast column type BLOB where Go says LONG_BLOB (ps only)",
+    "issue": "#1028"
+   },
+   "parser/go_test_differential: SELECT CAST('[1,2,3]' AS VECTOR<FLOAT>(3))": {
+    "reason": "prepared metadata: VECTOR cast column type BLOB where Go says LONG_BLOB (ps only)",
+    "issue": "#1028"
    }
   },
   "table": {
