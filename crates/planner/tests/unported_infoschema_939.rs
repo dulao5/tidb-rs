@@ -261,7 +261,9 @@ fn test_select_from_information_schema_tables_returns_1235() {
     // Assert that the error message indicates the table is not supported
     let msg = format!("{res:?}");
     assert!(
-        msg.contains("information_schema") || msg.contains("tables") || msg.contains("not supported"),
+        msg.contains("information_schema")
+            || msg.contains("tables")
+            || msg.contains("not supported"),
         "error message should mention information_schema or 'not supported', got: {msg}"
     );
 }
@@ -293,7 +295,9 @@ fn test_explain_select_from_information_schema_tables_returns_1235() {
     // Assert that the error message indicates the table is not supported
     let msg = format!("{res:?}");
     assert!(
-        msg.contains("information_schema") || msg.contains("tables") || msg.contains("not supported"),
+        msg.contains("information_schema")
+            || msg.contains("tables")
+            || msg.contains("not supported"),
         "error message should mention information_schema or 'not supported', got: {msg}"
     );
 }
