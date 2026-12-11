@@ -304,6 +304,8 @@ impl TiKVDriver {
             store.kv_store.client().shutdown_liveness();
             return Ok(cached);
         }
+        // go: client-go tikv.NewKVStore L3 (starts background safeTSUpdater after store construction; ADR 0008)
+        store.kv_store.set_safe_ts_refresh_enabled(true);
         cache.insert(uuid, Arc::clone(&store));
         Ok(store)
     }
