@@ -368,8 +368,49 @@ ab)
         strict=incomplete
         worst 2
     fi
+    # The imported differential corpus (tools/ab/workloads/imported, #1006): first Go against Go
+    # (the harness self-check: report.py makes any mismatch there RED), then against a tidb-rs
+    # with --new-stack=fallback on 27003, where report.py makes RED only the mismatches that
+    # imported-expected.json does not list. So ab's exit 1 (mismatches) is left to report.py
+    # here; 2 and 3 (an error, the census or its negative control) count as in every other run.
+    imported=ok imported_empty=()
+    # imported_run <out-dir name> <ab args...>
+    imported_run() {
+        local n=$1 code=0
+        shift
+        "$ab" "$@" --out-dir "$out/$n" >"$out/$n.log" 2>&1 || code=$?
+        if [ "$code" != 0 ] && [ "$code" != 1 ]; then
+            imported=incomplete
+            worst "$code"
+        fi
+        [ -s "$out/$n/results.jsonl" ] || imported_empty+=("$n")
+    }
+    imported_files=("$root"/tools/ab/workloads/imported/*.sql)
+    for w in "${imported_files[@]}"; do
+        n=ab-imported-selfcheck-$(basename "$w" .sql)
+        imported_run "$n" -a "$a" -b "$a" -D sbtest --tls off file "$w"
+        # Go against Go has no tidb-rs route to count: its census stays out of the coverage census.
+        [ -f "$out/$n/census-summary.tsv" ] && mv "$out/$n/census-summary.tsv" "$out/$n/census-summary-selfcheck.tsv"
+    done
+    if ROUTE_TRACE=1 start_fallback; then
+        for w in "${imported_files[@]}"; do
+            imported_run "ab-imported-$(basename "$w" .sql)" -a "$a" -b "$bf" \
+                --b-status "127.0.0.1:$fallback_status_port" --census-layer imported-fallback \
+                -D sbtest --tls off file "$w"
+        done
+        stop_fallback
+    else
+        imported=incomplete
+        worst 2
+    fi
+    if [ ${#imported_empty[@]} -gt 0 ]; then
+        echo "no statements compared: ${imported_empty[*]}" >&2
+        imported=incomplete
+        worst 2
+    fi
     write_status "$(status_of $rc)" "{\"classified\": \"ab-classified.json\", \"empty_workloads\": \"${empty[*]}\",
-        \"strict\": \"$strict\", \"strict_classified\": \"ab-strict-classified.json\", \"exit\": $rc}"
+        \"strict\": \"$strict\", \"strict_classified\": \"ab-strict-classified.json\",
+        \"imported\": \"$imported\", \"imported_empty\": \"${imported_empty[*]}\", \"exit\": $rc}"
     exit "$rc"
     ;;
 sysbench)

@@ -35,7 +35,7 @@ def write(d, name, obj):
 CENSUS_HEADER = ("layer\texpected\ttotal\tnew_stack\tfallback\terror\tskipped\tnew_stack_equal\t"
                  "negative_control\tstatus\n")
 PART_LAYERS = {
-    "ab": ("workload", "workload-strict"),
+    "ab": ("workload", "workload-strict", "imported-fallback"),
     "tpch": ("tpch", "tpch-fallback"),
     "tpcc": ("tpcc", "tpcc-fallback", "tpcc-strict"),
     "integrationtest": ("integrationtest",),
@@ -710,6 +710,7 @@ class CensusTest(unittest.TestCase):
     def green_ab(self, d):
         write(d, "ab.json", {"part": "ab", "status": "ok"})
         write(d, "ab-classified.json", classified())
+        census_file(f"{d}/ab-imported-expr", "imported-fallback")
 
     def test_complete_census_is_green_and_published(self):
         with tempfile.TemporaryDirectory() as d:
@@ -724,7 +725,7 @@ class CensusTest(unittest.TestCase):
             self.assertIn("| workload-strict | 1 | 8 | 5 | 4 | 2 | 0 | 1 |", text)
             with open(f"{d}/census.tsv") as f:
                 rows = f.read().splitlines()
-            self.assertEqual(len(rows), 3)
+            self.assertEqual(len(rows), 4)
             self.assertTrue(rows[0].startswith("commit\tlayer\texpected"), rows[0])
 
     def test_incomplete_census_is_red(self):
@@ -790,6 +791,108 @@ class CensusTest(unittest.TestCase):
             census_file(f"{prev}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
             census_file(f"{cur}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=3)
             self.assertEqual(report(cur, prev)[0], 2)
+
+
+def imported_run(d, name, verdicts, mismatches=()):
+    """A tidb-ab out-dir of the imported corpus: results.jsonl from (template, query, verdict)
+    in both protocols, mismatches.jsonl from the mismatching ones (with a diff)."""
+    os.makedirs(f"{d}/{name}", exist_ok=True)
+    with open(f"{d}/{name}/results.jsonl", "w") as f, open(f"{d}/{name}/mismatches.jsonl", "w") as m:
+        for template, query, verdict in verdicts:
+            for protocol in ("text", "ps"):
+                r = {"template": template, "protocol": protocol, "verdict": verdict, "query": query}
+                f.write(json.dumps(r) + "\n")
+                if verdict == "mismatch":
+                    m.write(json.dumps({**r, "source": f"{name}.sql:7", "diff": ["rows differ"]}) + "\n")
+
+
+class ImportedTest(unittest.TestCase):
+    """The imported differential corpus in the ab part (#1006): a Go-vs-Go self-check that must
+    agree, and a run against --new-stack=fallback judged against imported-expected.json."""
+
+    ROWS = [("expr/abs", "SELECT abs(1)", "match"), ("expr/abs", "SELECT abs('x')", "both_error"),
+            ("expr/hex", "SELECT hex(1)", "unsupported")]
+
+    def run_report(self, d, expected=None, selfcheck=None, fallback=None):
+        write(d, "ab.json", {"part": "ab", "status": "ok"})
+        write(d, "ab-classified.json", classified())
+        imported_run(d, "ab-imported-selfcheck-expr", selfcheck if selfcheck is not None
+                     else [(t, q, "match" if v == "unsupported" else v) for t, q, v in self.ROWS])
+        imported_run(d, "ab-imported-expr", fallback if fallback is not None else self.ROWS)
+        exp = os.path.join(d, "imported-expected.json")
+        with open(exp, "w") as f:
+            json.dump({"workloads": {"expr": expected or {}}}, f)
+        rc, first = report(d, extra=["--imported-expected", exp])
+        with open(os.path.join(d, "report.md")) as f:
+            return rc, first, f.read()
+
+    def test_all_agree_is_green(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, first, text = self.run_report(d)
+            self.assertEqual(rc, 0, first)
+            self.assertIn("## Imported corpus (tools/ab/workloads/imported)", text)
+            self.assertIn("| expr | 6 / 6 | 6 | 2 | 2 | 0 | 0 | 0 | 2 |", text)
+
+    def test_new_mismatch_is_red_and_listed(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = self.ROWS + [("expr/abs", "SELECT abs(-1)", "mismatch")]
+            rc, first, text = self.run_report(d, fallback=rows)
+            self.assertEqual(rc, 1, first)
+            self.assertIn("- `expr/abs` [text] `SELECT abs(-1)`: rows differ", text)
+            self.assertIn("| expr | 6 / 6 | 8 | 2 | 2 | 0 | 2 | 0 | 2 |", text)
+
+    def test_known_mismatch_is_green_and_fixed_ones_are_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = self.ROWS + [("expr/abs", "SELECT abs(-1)", "mismatch")]
+            expected = {"expr/abs: SELECT abs(-1)": {"reason": "r", "issue": "#1"},
+                        "expr/abs: SELECT abs(1)": {"reason": "r", "issue": "#2"},
+                        "expr/gone: SELECT 9": {"reason": "r", "issue": "#3"}}
+            rc, first, text = self.run_report(d, expected=expected, fallback=rows)
+            self.assertEqual(rc, 0, first)
+            self.assertIn("| expr | 6 / 6 | 8 | 2 | 2 | 2 | 0 | 0 | 2 |", text)
+            self.assertIn("Fixed, remove from imported-expected.json: `expr` `expr/abs: SELECT abs(1)`", text)
+            self.assertIn("Not run any more, remove from imported-expected.json: `expr` `expr/gone: SELECT 9`",
+                          text)
+
+    def test_selfcheck_mismatch_is_red_even_when_listed(self):
+        with tempfile.TemporaryDirectory() as d:
+            selfcheck = [("expr/abs", "SELECT abs(1)", "mismatch")]
+            expected = {"expr/abs: SELECT abs(1)": {"reason": "r", "issue": "#1"}}
+            rc, first, text = self.run_report(d, expected=expected, selfcheck=selfcheck)
+            self.assertEqual(rc, 1, first)
+            self.assertIn("**Self-check mismatches**", text)
+            self.assertIn("| expr | 0 / 2 |", text)
+
+    def test_imported_mismatches_are_not_counted_as_plain_ab_mismatches(self):
+        sys.path.insert(0, HERE)
+        import report as report_mod
+        with tempfile.TemporaryDirectory() as d:
+            imported_run(d, "ab-imported-expr", [("expr/abs", "SELECT 1", "mismatch")])
+            imported_run(d, "ab-imported-selfcheck-expr", [("expr/abs", "SELECT 1", "match")])
+            self.assertEqual(report_mod.wrong_results(d), {})
+            imported_run(d, "ab-sample", [("select", "SELECT 1", "mismatch")])
+            self.assertEqual(report_mod.wrong_results(d), {"ab": "2 mismatches"})
+
+    def test_missing_imported_census_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "ab.json", {"part": "ab", "status": "ok"})
+            write(d, "ab-classified.json", classified())
+            census_file(f"{d}/ab-sysbench", "workload")
+            census_file(f"{d}/ab-strict-sysbench", "workload-strict")
+            rc, first = report(d)
+            self.assertEqual(rc, 1, first)
+            with open(os.path.join(d, "report.md")) as f:
+                self.assertIn("imported-fallback", f.read())
+
+    def test_shipped_imported_expected_is_well_formed(self):
+        with open(os.path.join(HERE, "imported-expected.json")) as f:
+            doc = json.load(f)
+        self.assertEqual(sorted(doc["workloads"]), ["expr", "query", "table"])
+        for w, entries in doc["workloads"].items():
+            for key, e in entries.items():
+                self.assertRegex(key, r"^[\w/.-]+: \S", (w, key))
+                self.assertTrue(e.get("reason"), (w, key))
+                self.assertRegex(e.get("issue", ""), r"^#\d+$", (w, key))
 
 
 class TiflashTest(unittest.TestCase):

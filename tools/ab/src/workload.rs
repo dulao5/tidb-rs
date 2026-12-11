@@ -702,6 +702,76 @@ mod tests {
         );
     }
 
+    /// The imported corpus (workloads/imported, written by its import_corpus.py): every
+    /// statement of a test section is one `ab` compares (none is skipped as not read-only),
+    /// each under its corpus file's template, and each table script starts in its own database.
+    #[test]
+    fn shipped_imported_workloads() {
+        for (name, src, prefixes) in [
+            (
+                "expr.sql",
+                include_str!("../workloads/imported/expr.sql"),
+                &["expr/"][..],
+            ),
+            (
+                "query.sql",
+                include_str!("../workloads/imported/query.sql"),
+                &[
+                    "query/",
+                    "query_statements",
+                    "parser/",
+                    "statements",
+                    "real_statements",
+                ],
+            ),
+            (
+                "table.sql",
+                include_str!("../workloads/imported/table.sql"),
+                &["table/"],
+            ),
+        ] {
+            let cases = file_cases(name, src, None, true).unwrap();
+            let tests: Vec<&Case> = cases.iter().filter(|c| !c.setup).collect();
+            assert!(tests.len() > 500, "{name}: {} statements", tests.len());
+            for c in &tests {
+                assert_eq!(c.kind, Kind::Read, "{name}: {:?} {}", c.source, c.sql);
+                assert!(c.execute == 0 && c.params.is_empty(), "{:?}", c.source);
+            }
+            for c in &cases {
+                assert!(
+                    prefixes.iter().any(|p| c.template.starts_with(p)),
+                    "{name}: template {} of {:?}",
+                    c.template,
+                    c.source
+                );
+            }
+            if name == "table.sql" {
+                let mut seen = std::collections::BTreeSet::new();
+                for (i, c) in cases.iter().enumerate() {
+                    if seen.insert(c.template.as_str()) {
+                        let db = format!("ab_imported_{}", &c.template["table/".len()..]);
+                        let head: Vec<&str> =
+                            cases[i..i + 3].iter().map(|c| c.sql.as_str()).collect();
+                        assert_eq!(
+                            head,
+                            [
+                                format!("DROP DATABASE IF EXISTS {db}"),
+                                format!("CREATE DATABASE {db}"),
+                                format!("USE {db}"),
+                            ],
+                            "{:?}",
+                            c.source
+                        );
+                        assert!(cases[i..i + 3].iter().all(|c| c.setup));
+                    }
+                }
+                assert!(seen.len() > 100, "{} table scripts", seen.len());
+            } else {
+                assert!(cases.iter().all(|c| !c.setup), "{name} has no setup");
+            }
+        }
+    }
+
     #[test]
     fn parses_parameter_lists() {
         assert_eq!(Param::parse_list("").unwrap(), vec![]);

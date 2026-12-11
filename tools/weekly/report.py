@@ -47,6 +47,12 @@ Against the previous run, fewer statements (the denominator) or less new-stack c
 stack and equal to Go) in a layer is REGRESSED. The merged census goes to census.tsv next to
 --out, for the tracker.
 
+Imported corpus (#1006, tools/ab/workloads/imported): the ab part runs it Go against Go
+(ab-imported-selfcheck-<workload>/) and against tidb-rs with --new-stack=fallback
+(ab-imported-<workload>/, census layer imported-fallback). Any self-check mismatch, and any
+mismatch against tidb-rs that imported-expected.json does not list, is RED; listed ones that
+matched or did not run are reported for removal.
+
 Plan digests (#854, specs/D14.2-stmtsummary/spec.md §2, tools/weekly/plan_match.py): the
 tpch, tpcc and ab parts write plan-match-<workload>.json, Go TiDB's and the strict tidb-rs's
 statements summaries joined on the SQL digest. The match rate per workload is shown (and written
@@ -100,6 +106,7 @@ CENSUS_LAYERS = {
     "integrationtest": "integrationtest",
     "tiflash-fallback": "tiflash",
     "tiflash-strict": "tiflash",
+    "imported-fallback": "ab",
 }
 CENSUS_COLUMNS = ["layer", "expected", "total", "new_stack", "fallback", "error", "skipped",
                   "new_stack_equal", "negative_control", "status"]
@@ -119,6 +126,13 @@ RESULT_DIRS = {
 # Accepted integration-test mismatches (tidb-rs bugs with an issue, nondeterministic results),
 # keyed by "test:line": not RED, reported as known. --it-expected overrides the path.
 IT_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "integrationtest-expected.json")
+# The imported differential corpus (tools/ab/workloads/imported, #1006) in the ab part: tidb-ab
+# out-dirs ab-imported-selfcheck-<workload> (Go against Go) and ab-imported-<workload> (against
+# tidb-rs with --new-stack=fallback). Accepted mismatches of the second, per workload and keyed by
+# "<template>: <query>": not RED, reported as known. --imported-expected overrides the path.
+IMPORTED_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imported-expected.json")
+IMPORTED_DIR = "ab-imported-"
+IMPORTED_SELFCHECK_DIR = "ab-imported-selfcheck-"
 # The parts that run --new-stack=off and --new-stack=fallback side by side (#612), and where each
 # mode's own results are: each mode gets its own status, so that a red fallback round does not
 # hide a green off round, or the reverse (#706).
@@ -159,6 +173,81 @@ def it_expected(path=None):
 
 def it_key(r):
     return f"{r.get('template')}:{r.get('line')}"
+
+
+def imported_expected(path=None):
+    """{workload: {"<template>: <query>": {"reason", "issue"?, ...}}} from imported-expected.json."""
+    path = path or IMPORTED_EXPECTED
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return {w: dict(v) for w, v in (json.load(f).get("workloads") or {}).items()}
+
+
+def imported_key(r):
+    return f"{r.get('template')}: {r.get('query')}"
+
+
+def imported_run(path):
+    """("selfcheck" | "fallback", workload) of a file in a tidb-ab out-dir of the imported corpus,
+    or None for any other file."""
+    d = os.path.basename(os.path.dirname(path))
+    if d.startswith(IMPORTED_SELFCHECK_DIR):
+        return "selfcheck", d[len(IMPORTED_SELFCHECK_DIR):]
+    if d.startswith(IMPORTED_DIR):
+        return "fallback", d[len(IMPORTED_DIR):]
+    return None
+
+
+def imported(base, expected=None):
+    """Summary of the imported corpus's runs, or None without any: {"fallback": {workload: {"counts":
+    Counter of verdicts, "known": [record], "new": [record] (mismatches not in `expected`), "fixed":
+    [key] (in `expected`, ran, no longer a mismatch), "not_run": [key] (in `expected`, not run)}},
+    "selfcheck": {workload: {"counts", "mismatches": [record]}}}. Mismatch records are
+    mismatches.jsonl's (with the diff), or results.jsonl's when that file is missing."""
+    expected = expected or {}
+    if not base:
+        return None
+    out = {"fallback": {}, "selfcheck": {}}
+    for path in sorted(glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True)):
+        run = imported_run(path)
+        if not run:
+            continue
+        kind, w = run
+        rows = read_jsonl(path)
+        counts = Counter(r.get("verdict") for r in rows)
+        mpath = os.path.join(os.path.dirname(path), "mismatches.jsonl")
+        mism = [r for r in (read_jsonl(mpath) if os.path.exists(mpath) else rows) if r.get("verdict") == "mismatch"]
+        if kind == "selfcheck":
+            out["selfcheck"][w] = {"counts": counts, "mismatches": mism}
+            continue
+        exp = expected.get(w, {})
+        ran = defaultdict(set)
+        for r in rows:
+            ran[imported_key(r)].add(r.get("verdict"))
+        out["fallback"][w] = {
+            "counts": counts,
+            "known": [r for r in mism if imported_key(r) in exp],
+            "new": [r for r in mism if imported_key(r) not in exp],
+            "fixed": sorted(k for k in exp if k in ran and "mismatch" not in ran[k]),
+            "not_run": sorted(k for k in exp if k not in ran),
+        }
+    return out if out["fallback"] or out["selfcheck"] else None
+
+
+def imported_wrong(cur):
+    """Why the imported corpus makes the ab part RED: new mismatches against tidb-rs, any
+    mismatch of the Go-vs-Go self-check. [] when none."""
+    if not cur:
+        return []
+    out = []
+    new = sum(len(v["new"]) for v in cur["fallback"].values())
+    if new:
+        out.append(f"{new} new mismatches in the imported corpus")
+    selfcheck = sum(len(v["mismatches"]) for v in cur["selfcheck"].values())
+    if selfcheck:
+        out.append(f"{selfcheck} mismatches in the imported corpus's Go-vs-Go self-check")
+    return out
 
 
 def load(base, name):
@@ -264,8 +353,11 @@ def wrong_results(base, expected=None):
     out = {}
     # Counted from tidb-ab's results.jsonl themselves, not from the classified summary (which
     # a failed classify.py would leave out). ab-tpch/ belongs to the tpch part,
-    # ab-integrationtest/ to the integrationtest part.
+    # ab-integrationtest/ to the integrationtest part. The imported corpus's runs are judged by
+    # imported_wrong() against imported-expected.json instead.
     for path in glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True):
+        if imported_run(path):
+            continue
         part = RESULT_DIRS.get(os.path.basename(os.path.dirname(path)), "ab")
         rows = read_jsonl(path)
         n = sum(1 for r in rows if r.get("verdict") == "mismatch"
@@ -722,6 +814,58 @@ def section_ab(cur, prev, lines):
             change = "new"
         lines.append(f"| `{op}` | {total} | {pct(agree, ran)} | {c['mismatch']} | {c['unsupported']} | {change} |")
     lines.append("")
+
+
+def section_imported(cur, lines):
+    """The imported differential corpus (tools/ab/workloads/imported, #1006) in the ab part."""
+    lines.append("## Imported corpus (tools/ab/workloads/imported)\n")
+    if not cur:
+        lines.append("_Not run._\n")
+        return
+    lines.append("Go TiDB against itself first (the harness self-check: every statement must agree), then "
+                 "against tidb-rs with `--new-stack=fallback`; mismatches listed in "
+                 "tools/weekly/imported-expected.json are known, any other is RED.\n")
+    lines.append("| workload | self-check agree / compared | compared | match | both error | mismatch known | "
+                 "mismatch **new** | ruled | unsupported |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    for w in sorted(set(cur["fallback"]) | set(cur["selfcheck"])):
+        sc = cur["selfcheck"].get(w)
+        sc_cell = "not run"
+        if sc:
+            c = sc["counts"]
+            sc_cell = f"{c['match'] + c['both_error']} / {sum(c.values())}"
+        fb = cur["fallback"].get(w)
+        if fb:
+            c = fb["counts"]
+            lines.append(f"| {w} | {sc_cell} | {sum(c.values())} | {c['match']} | {c['both_error']} | "
+                         f"{len(fb['known'])} | {len(fb['new'])} | {c['ruled']} | {c['unsupported']} |")
+        else:
+            lines.append(f"| {w} | {sc_cell} | not run | | | | | | |")
+    lines.append("")
+
+    def show(title, records, limit=20):
+        if not records:
+            return
+        lines.append(f"{title}:\n")
+        for r in records[:limit]:
+            q = " ".join(str(r.get("query", "")).split())[:100].replace("|", "/")
+            diff = " ".join(str((r.get("diff") or [""])[0]).split())[:100].replace("|", "/")
+            lines.append(f"- `{r.get('template')}` [{r.get('protocol')}] `{q}`" + (f": {diff}" if diff else ""))
+        if len(records) > limit:
+            lines.append(f"- … {len(records) - limit} more (mismatches.jsonl)")
+        lines.append("")
+
+    show("**Self-check mismatches** (Go against Go; drop the statement in the importer's excluded.tsv)",
+         [r for w in sorted(cur["selfcheck"]) for r in cur["selfcheck"][w]["mismatches"]])
+    show("**New mismatches**", [r for w in sorted(cur["fallback"]) for r in cur["fallback"][w]["new"]])
+    fixed = [f"`{w}` `{k}`" for w in sorted(cur["fallback"]) for k in cur["fallback"][w]["fixed"]]
+    if fixed:
+        lines.append("Fixed, remove from imported-expected.json: " + ", ".join(fixed[:20])
+                     + (f", … {len(fixed) - 20} more" if len(fixed) > 20 else "") + ".\n")
+    not_run = [f"`{w}` `{k}`" for w in sorted(cur["fallback"]) for k in cur["fallback"][w]["not_run"]]
+    if not_run:
+        lines.append("Not run any more, remove from imported-expected.json: " + ", ".join(not_run[:20])
+                     + (f", … {len(not_run) - 20} more" if len(not_run) > 20 else "") + ".\n")
 
 
 def section_new_stack(cur, routes, prev_routes, blocks, ab_status, lines, cur_new=None, prev_new=None):
@@ -1755,6 +1899,8 @@ def main():
     ap.add_argument("--parts", default=",".join(PARTS), help="parts expected in this run")
     ap.add_argument("--out", required=True)
     ap.add_argument("--it-expected", help=f"accepted integration-test mismatches (default {IT_EXPECTED})")
+    ap.add_argument("--imported-expected",
+                    help=f"accepted mismatches of the imported corpus (default {IMPORTED_EXPECTED})")
     ap.add_argument("--rulings", default=check_rulings.LEDGER, help="the divergence ledger")
     ap.add_argument("--rulings-history", help="earlier full runs' rulings-run.tsv, one sub-directory "
                     "per run, newest first by name")
@@ -1774,6 +1920,12 @@ def main():
     if status.get("integrationtest") == "fail" and integration(args.inp) is not None:
         status["integrationtest"] = "ok"
     wrong = wrong_results(args.inp, accepted)
+    # The imported corpus (ab part): new mismatches against imported-expected.json, or any in its
+    # Go-vs-Go self-check, are RED whatever the part's exit status.
+    cur_imp = imported(args.inp, imported_expected(args.imported_expected))
+    imp_wrong = "; ".join(imported_wrong(cur_imp))
+    if imp_wrong and "ab" in status:
+        wrong["ab"] = f"{wrong['ab']}; {imp_wrong}" if "ab" in wrong else imp_wrong
     # The tiflash part's ratchet (tiflash-expected.json): a statement worse than expected, more
     # statements off the new stack, an EXPLAIN state worse than expected, fewer EXPLAIN equal to
     # Go's, or a Go-vs-Go EXPLAIN self-check that is not all equal, is RED whatever the part's
@@ -1970,6 +2122,7 @@ def main():
         section_ab(cur_ab, prev_ab, lines)
         section_new_stack(load(args.inp, "ab-strict-classified.json"), cur_routes, prev_routes,
                           strict_blocks(args.inp), load(args.inp, "ab.json"), lines, cur_new, prev_new)
+        section_imported(cur_imp, lines)
     if "sysbench" in expected:
         section_sysbench(cur_sb, prev_sb, lines)
     if "faults" in expected:
