@@ -107,6 +107,7 @@ jobs:
           python3 scripts/test_prototype_not_supported.py
           python3 scripts/prototype_not_supported.py --check
           python3 tools/weekly/test_report.py
+          python3 tools/ab/workloads/imported/test_import_corpus.py
           python3 tools/ab/faults/test_faults.py
 
       # The divergence ledger (#262, docs/testing/rulings.md): schema, and the checks that must
