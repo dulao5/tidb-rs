@@ -297,7 +297,7 @@ fn is_user_var_char(c: u8) -> bool {
 
 /// Go's `unicode.IsSpace(rune(b))` on one byte, as the lexer calls it in `Scanner.skipWhitespace`
 /// (whitespace between tokens and, under `IGNORE_SPACE`, between a builtin function name and
-/// `(` in `scanIdentifierOrString`) and after `--` in `Scanner.scan`. A byte converted to a rune
+/// `(` in `Scanner.isTokenIdentifier`) and after `--` in `startWithDash`. A byte converted to a rune
 /// is at most U+00FF, so only `IsSpace`'s Latin-1 branch applies: `\t`, `\n`, `\v`, `\f`, `\r`,
 /// `' '`, 0x85 (NEL) and 0xA0 (NBSP). The UTF-8 encodings of U+0085 / U+00A0 (`C2 85`, `C2 A0`)
 /// are therefore not whitespace here, exactly as in Go. (The name predates 0x85 / 0xA0 and is kept
