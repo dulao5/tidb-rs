@@ -47,6 +47,12 @@ Against the previous run, fewer statements (the denominator) or less new-stack c
 stack and equal to Go) in a layer is REGRESSED. The merged census goes to census.tsv next to
 --out, for the tracker.
 
+Imported corpus (#1006, tools/ab/workloads/imported): the ab part runs it Go against Go
+(ab-imported-selfcheck-<workload>/) and against tidb-rs with --new-stack=fallback
+(ab-imported-<workload>/, census layer imported-fallback). Any self-check mismatch, and any
+mismatch against tidb-rs that imported-expected.json does not list, is RED; listed ones that
+matched or did not run are reported for removal.
+
 Plan digests (#854, specs/D14.2-stmtsummary/spec.md §2, tools/weekly/plan_match.py): the
 tpch, tpcc and ab parts write plan-match-<workload>.json, Go TiDB's and the strict tidb-rs's
 statements summaries joined on the SQL digest. The match rate per workload is shown (and written
@@ -59,12 +65,6 @@ comparing slow log records and statements_summary_history deltas field by field 
 Per-workload match rates are shown (and written to slowlog-match.json next to --out); any field
 worse than slowlog-expected.json is RED, a part that ran without its slowlog comparison is
 INCOMPLETE.
-
-Imported corpus (#1006, tools/ab/workloads/imported): the ab part runs it Go against Go
-(ab-imported-selfcheck-<workload>/) and against tidb-rs with --new-stack=fallback
-(ab-imported-<workload>/, census layer imported-fallback). Any self-check mismatch, and any
-mismatch against tidb-rs that imported-expected.json does not list, is RED; listed ones that
-matched or did not run are reported for removal.
 
 Divergence ledger (#262, docs/testing/rulings.md): a mismatch an approved ruling covers has the
 verdict `ruled` (not equal, not RED, counted and listed). A full run (one with the
