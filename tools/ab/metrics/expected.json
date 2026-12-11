@@ -1,0 +1,15 @@
+{
+  "_comment": "Tolerated differences between Go TiDB's and tidb-rs's /metrics (metrics_parity.py). Each entry covers the differences whose family matches the glob `family`, optionally only of the listed `kinds`, whose detail the regex `match` finds, in the listed `rounds`; `reason` is one line. A difference no entry covers fails the run (exit 1). Remove an entry when the difference is fixed; unused entries are listed in the output.",
+  "allow": [
+    {
+      "family": "go_*",
+      "kinds": ["missing_on_b"],
+      "reason": "Go runtime metrics of client_golang's Go collector (Go: pkg/metrics/metrics.go:127); tidb-rs has no Go runtime and fakes no go_* metric (docs/adr/0006-metrics.md)."
+    },
+    {
+      "family": "tidbrs_*",
+      "kinds": ["only_on_b"],
+      "reason": "tidb-rs's own metrics (routing, sysvar cache, unknown metadata, shadow comparison; crates/metrics/src/lib.rs), which have no Go counterpart by design."
+    }
+  ]
+}

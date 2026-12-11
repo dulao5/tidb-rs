@@ -16,6 +16,12 @@
 #             3 TiKV, its own cluster; needs passwordless sudo)
 #   locks     tools/ab/locks/mixed_locks.py (--new-stack=off and --new-stack=fallback side by side,
 #             #612; needs LOCKGEN=path to the lockgen binary); 1 TiKV
+#   metrics   tools/ab/metrics/metrics_parity.py (#1007): one deterministic workload against Go TiDB
+#             and tidb-rs, /metrics of both compared per family (presence, type, help, label
+#             names, label values, deterministic counter deltas, histogram counts): Go against
+#             itself (the harness self-check), then tidb-rs, then a tidb-rs with
+#             --new-stack=strict on 27002 (the steps it supports); tools/ab/metrics/expected.json
+#             lists the tolerated differences; 1 TiKV
 #   tpch      TPC-H queries 1-22 (tools/weekly/tpch/queries.sql) on `tiup bench tpch prepare`
 #             data (SF 1: tiup bench takes an integer scale factor): tidb-ab result comparison
 #             and relative time (tpch_time.py) for --new-stack=off and --new-stack=fallback; then
@@ -752,6 +758,38 @@ locks)
         \"cases\": $n_off, \"fallback_cases\": $n_fb, $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
+metrics)
+    start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
+    # The strict tidb-rs without start_strict's config: that one sets tidb_slow_log_threshold = 0,
+    # which would make every statement a slow query; this part compares the slow-query metrics
+    # at the 300 ms default on both sides.
+    strict=()
+    TIDB_RS_NEW_STACK=strict "$bin" -P 27002 --status-port "$strict_status_port" --pd "$pd" --auto-tls=false \
+        >"$out/$part-tidb-rs-strict.log" 2>&1 &
+    strict_pid=$!
+    for _ in $(seq 120); do
+        # Not `select 1`: strict mode answers that VS1 candidate with 1235 until the new stack runs it.
+        if mysql -h 127.0.0.1 -P 27002 -u root -N -e 'set names utf8mb4' >/dev/null 2>&1; then
+            strict=(--b-strict "$bs" --b-strict-status "127.0.0.1:$strict_status_port")
+            break
+        fi
+        sleep 0.5
+    done
+    rc=0
+    python3 "$root/tools/ab/metrics/metrics_parity.py" --a "$a" --a-status "$go_status" \
+        --b "$b" --b-status "127.0.0.1:$status_port" "${strict[@]}" \
+        --expected "$root/tools/ab/metrics/expected.json" --json "$out/metrics-raw.json" \
+        --dump-dir "$out/metrics-pages" >"$out/metrics.log" 2>&1 || rc=$?
+    # 1: a difference expected.json does not list; 2 (or anything else): incomplete.
+    [ "$rc" = 0 ] || [ "$rc" = 1 ] || rc=2
+    [ -f "$out/metrics-raw.json" ] || rc=2
+    if [ "${#strict[@]}" = 0 ]; then
+        echo "tidb-rs --new-stack=strict did not come up: no strict round" >>"$out/metrics.log"
+        [ "$rc" = 1 ] || rc=2
+    fi
+    write_status "$(status_of $rc)" "{\"raw\": \"metrics-raw.json\", \"strict_round\": $([ "${#strict[@]}" = 0 ] && echo false || echo true), \"exit\": $rc}"
+    exit "$rc"
+    ;;
 tiflash)
     # TiFlash v8.5.8 next to the patched TiKV; the TPC-H data of the tpch part, with a TiFlash
     # replica on every table. Go TiDB keeps its default session settings (tidb_allow_mpp,
@@ -819,7 +857,7 @@ tiflash)
     exit "$rc"
     ;;
 *)
-    sed -n '2,39p' "$0" >&2
+    sed -n '2,46p' "$0" >&2
     exit 2
     ;;
 esac

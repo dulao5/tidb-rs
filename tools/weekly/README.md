@@ -6,7 +6,7 @@ and writes one page of report.
 
 | mode | when | parts | report |
 |---|---|---|---|
-| weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, tpch, tpcc, integrationtest, tiflash | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
+| weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, metrics, tpch, tpcc, integrationtest, tiflash | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
 | nightly | 18:00 UTC (03:00 JST), or by hand | ab, locks | artifact, job summary |
 
 The parts run in parallel jobs, each against its own cluster (`run.sh <part> <out-dir>`):
@@ -17,6 +17,7 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 | `sysbench` | `oltp_point_select` and `oltp_read_only`, 1 and 8 threads, Go TiDB then tidb-rs (`--new-stack=off` and `--new-stack=fallback` side by side, #612); B/A QPS | 1 TiKV |
 | `faults` | `tools/ab/faults/run.sh` (`--new-stack=off` and `--new-stack=fallback` side by side, #612; needs passwordless sudo, which GitHub's hosted runners have) | 3 TiKV |
 | `locks` | `tools/ab/locks/mixed_locks.py` with `lockgen` (`--new-stack=off` and `--new-stack=fallback` side by side, #612) | 1 TiKV |
+| `metrics` | `tools/ab/metrics/metrics_parity.py` (#1007): one deterministic workload (connections, text and prepared point gets and range scans, a syntax error, `SHOW`, `SET`, a slow query, a `KILL QUERY`) against Go TiDB and tidb-rs, one after the other; both status ports' `/metrics` compared per family the workload moved: type, help, label names, label values, the deltas of deterministic counters and histogram `_count`s. Rounds: Go against itself (the harness self-check), tidb-rs, and a tidb-rs with `--new-stack=strict` on 27002 (the steps it does not answer with 1235). A difference `tools/ab/metrics/expected.json` does not list is RED; the scraped pages are kept, gzipped, in `metrics-pages/` | 1 TiKV |
 | `tpch` | TPC-H queries 1-22 (`tpch/queries.sql`, from go-tpc) on `tiup bench tpch prepare --sf 1` data: `tidb-ab` result comparison and per-query time on both sides (`tpch_time.py`, median of 3), for `--new-stack=off` and `--new-stack=fallback` side by side (#612). SF 1 because `tiup bench` takes an integer scale factor; loading takes about 6 minutes | 1 TiKV |
 | `tpcc` | TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (`W=1`, 4 splits): `tidb-ab` result comparison + `classify.py` across `--new-stack=off` (`tpcc`), `--new-stack=fallback` (`tpcc-fallback`), and `--new-stack=strict` (`tpcc-strict`, with `tidbrs_route_total` and boundary-stub tracking); each round's `latency.json` has every statement's round trip on both sides per transaction type (#722) | 1 TiKV |
 | `integrationtest` | TiDB v8.5.8's `tests/integrationtest` (shallow, sparse clone of pingcap/tidb) through `ab integrationtest` in hybrid mode: every statement on Go TiDB, the reads also on tidb-rs and compared; the playground gets `tools/ab/integrationtest.toml`, `TZ=Asia/Shanghai`. All 246 test files, see below | 1 TiKV |
@@ -33,6 +34,7 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 - TPC-C: verdicts per mode and template, and statement latency per transaction type and mode (p50 / p95 / p99 of Go TiDB and tidb-rs, over the statements both answered; #722);
 - the fault scenarios;
 - the lock cases;
+- the metrics parity rounds: families compared, new and allowed differences, and the new ones;
 - the integration tests: reads sent to tidb-rs and their verdicts, agreement on what tidb-rs
   executed, the mismatches, the session statements tidb-rs rejected and the reads skipped
   because of them, the top `unsupported` reasons and tidb-rs errors, and the tests

@@ -5,8 +5,8 @@
 
 DIR holds what tools/weekly/run.sh wrote for each part (ab.json, ab-classified.json, the
 strict new-stack round's ab-strict-classified.json / ab-strict-routes.txt / ab-strict-*/,
-sysbench.json, faults.json, faults-raw.json, locks.json, locks-raw.json, integrationtest.json and
-ab-integrationtest/results.jsonl), possibly in
+sysbench.json, faults.json, faults-raw.json, locks.json, locks-raw.json, metrics.json,
+metrics-raw.json, integrationtest.json and ab-integrationtest/results.jsonl), possibly in
 sub-directories (one per CI job). --previous is the same for the previous run of the same mode,
 whatever its verdict: the report then shows what changed since it (newly executable operators,
 agreement, QPS ratios, "Against the last run"). --baseline is the last GREEN (or accepted) run:
@@ -60,6 +60,11 @@ Per-workload match rates are shown (and written to slowlog-match.json next to --
 worse than slowlog-expected.json is RED, a part that ran without its slowlog comparison is
 INCOMPLETE.
 
+Metrics parity (#1007, tools/ab/metrics): the metrics part compares Go TiDB's and tidb-rs's
+/metrics after one workload, per family, in three rounds (Go against itself, tidb-rs, tidb-rs with
+--new-stack=strict). A difference tools/ab/metrics/expected.json does not list (metrics-raw.json's
+new_differences) is RED.
+
 Divergence ledger (#262, docs/testing/rulings.md): a mismatch an approved ruling covers has the
 verdict `ruled` (not equal, not RED, counted and listed). A full run (one with the
 integrationtest part) writes its hit counts to rulings-run.tsv next to --out; with
@@ -87,7 +92,7 @@ import tiflash_tpch  # noqa: E402
 import plan_match  # noqa: E402
 import slowlog_match  # noqa: E402
 
-PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest", "tiflash")
+PARTS = ("ab", "sysbench", "faults", "locks", "metrics", "tpch", "tpcc", "integrationtest", "tiflash")
 # Census layers (tools/ab/src/census.rs LAYERS) and the part that runs each.
 CENSUS_LAYERS = {
     "workload": "ab",
@@ -298,6 +303,9 @@ def wrong_results(base, expected=None):
         if locks and any(not r.get("same", True) for r in locks):
             out["locks"] = "lock cases that differ"
             break
+    metrics = load(base, "metrics-raw.json")
+    if metrics and metrics.get("new_differences"):
+        out["metrics"] = f"{len(metrics['new_differences'])} new metric differences"
     return out
 
 
@@ -1709,6 +1717,40 @@ def section_locks(raw, lines, fallback_raw=None):
     lines.append("")
 
 
+def section_metrics(raw, lines, top=30):
+    lines.append("## Metrics parity (tools/ab/metrics)\n")
+    if raw is None:
+        lines.append("_Not run._\n")
+        return
+    lines.append("| round | families compared | new differences | allowed | only on Go, not moved |")
+    lines.append("|---|--:|--:|--:|--:|")
+    for r in raw.get("rounds", []):
+        if "compared" not in r:
+            lines.append(f"| {r['name']} | **not compared** | | | |")
+            continue
+        lines.append(f"| {r['name']} | {len(r['compared'])} | {r.get('new', 0)} | {r.get('allowed', 0)} | "
+                     f"{len(r.get('only_on_a', []))} |")
+    lines.append("")
+    for r in raw.get("rounds", []):
+        if r.get("dropped_steps"):
+            lines.append(f"Steps the strict tidb-rs answers with 1235, left out of the `{r['name']}` round: "
+                         + ", ".join(f"`{s}`" for s in r["dropped_steps"]) + ".\n")
+    new = raw.get("new_differences", [])
+    if new:
+        lines.append(f"New differences ({len(new)}; a tolerated one goes in `tools/ab/metrics/expected.json` "
+                     "with its reason):")
+        lines += [f"- `{d}`" for d in new[:top]]
+        if len(new) > top:
+            lines.append(f"- … and {len(new) - top} more (`metrics-raw.json`)")
+        lines.append("")
+    for why in raw.get("incomplete", []):
+        lines.append(f"- **incomplete**: {why}")
+    for u in raw.get("unused_allow", []):
+        lines.append(f"- unused allow-list entry: {u}")
+    if raw.get("incomplete") or raw.get("unused_allow"):
+        lines.append("")
+
+
 def format_tikv_entry(info):
     version = str(info.get("version", "")).lstrip("v") or "?"
     commit = str(info.get("commit", ""))
@@ -1976,6 +2018,8 @@ def main():
         section_faults(load(args.inp, "faults-raw.json"), lines, load(args.inp, "faults-fallback-raw.json"))
     if "locks" in expected:
         section_locks(load(args.inp, "locks-raw.json"), lines, load(args.inp, "locks-fallback-raw.json"))
+    if "metrics" in expected:
+        section_metrics(load(args.inp, "metrics-raw.json"), lines)
     if "tpch" in expected:
         section_tpch(load(args.inp, "tpch-classified.json"), cur_tpch_t, prev_tpch_t, lines,
                      load(args.inp, "tpch-fallback-classified.json"), cur_tpch_fb_t, prev_tpch_fb_t)
