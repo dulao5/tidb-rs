@@ -45,6 +45,9 @@ pub const LAYERS: &[&str] = &[
     // deferred TiFlash / MPP block (DEF.MPP), in fallback and in strict mode.
     "tiflash-fallback",
     "tiflash-strict",
+    // The imported differential corpus (tools/ab/workloads/imported, weekly `ab` part) against
+    // tidb-rs with --new-stack=fallback.
+    "imported-fallback",
 ];
 
 /// Fault injections that prove the gate goes red (`--gate-fault`, hidden).

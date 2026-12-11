@@ -1,0 +1,8 @@
+{
+ "_comment": "Accepted mismatches of the imported differential corpus (tools/ab/workloads/imported, #1006) against tidb-rs with --new-stack=fallback, run by the weekly ab part. Per workload (expr, query, table), keyed by '<template>: <query>' (the template is the corpus file, e.g. 'expr/abs_source'; the query as tidb-ab sent it, without the ';'); one entry covers the statement in both protocols and every occurrence in its file. Each entry has a one-line 'reason' and the 'issue' tracking the tidb-rs bug. report.py counts listed mismatches as known, makes any other mismatch RED, and asks to remove an entry whose statement matched or did not run. The Go-vs-Go self-check accepts nothing: a statement that does not agree with itself is dropped in the importer (tools/ab/workloads/imported/excluded.tsv).",
+ "workloads": {
+  "expr": {},
+  "query": {},
+  "table": {}
+ }
+}

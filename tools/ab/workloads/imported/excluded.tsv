@@ -1,0 +1,13 @@
+# Statements of the imported corpus that import_corpus.py drops although its rules keep them,
+# found by a live run (tools/weekly/run.sh ab, or `ab file` by hand). One per line, three
+# tab-separated columns:
+#
+#   category<TAB>source<TAB>statement
+#
+# category: outside-v8.5.8 (a feature Go TiDB v8.5.8 does not have), environment (fails on A
+# for a reason of the test environment, not of the statement), nondeterministic (the Go-vs-Go
+# self-check does not always match); source: the corpus file relative to
+# tools/ab/corpus/ngaut-difftests (e.g. expr/abs_source.txt), or * for every file; statement:
+# the corpus line as written (for expr/*.txt the expression, without the SELECT the importer adds),
+# without a trailing `;`. Each category's count is printed by the importer. Run the importer
+# again after a change here.

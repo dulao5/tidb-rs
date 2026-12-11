@@ -82,7 +82,8 @@ struct Cli {
     #[arg(long, global = true)]
     b_status: Option<String>,
     /// Census layer name (integrationtest, workload, workload-strict, tpch, tpch-fallback,
-    /// tpcc, tpcc-fallback, tpcc-strict; default by subcommand). Unknown names are refused.
+    /// tpcc, tpcc-fallback, tpcc-strict, tiflash-fallback, tiflash-strict, imported-fallback;
+    /// default by subcommand). Unknown names are refused.
     #[arg(long, global = true)]
     census_layer: Option<String>,
     /// Fault injection proving the gate goes red: drop-census-record, skip-negative-control,
