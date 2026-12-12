@@ -281,6 +281,36 @@ impl TableReaderExecutor {
         res
     }
 
+    /// Rebuilds `self.dag_pb`'s executors using the current correlated-column bindings in `st`
+    /// when `self.cor_col_in_filter` is set (N4 §3.4).
+    ///
+    /// Called by both `TableReaderExecutor::open_impl` and
+    /// `DataReaderBuilder::build_table_reader_for_index_join` (which copies the pre-built
+    /// no-range `TableReaderExecutor` template per task instead of calling `open_impl`).
+    // glue: shared cor_col_in_filter DAG rewrite for TableReaderExecutor::open_impl and DataReaderBuilder::build_table_reader_for_index_join (N2, N4 §3.4)
+    pub(crate) fn rewrite_dag_pb_for_cor_col(
+        &mut self,
+        st: &tidb_expression::EvalState,
+    ) -> Result<(), Error> {
+        if !self.cor_col_in_filter {
+            return Ok(());
+        }
+        // If there's correlated column in filter, need to rewrite dagPB
+        let pb_ctx = self.ctx.build_pb_ctx.with_corr_values(st.corr_values());
+        if self.store_type == TiFlash {
+            let table_plan = self
+                .table_plan
+                .as_ref()
+                .expect("TableReaderExecutor.table_plan");
+            let mut execs = construct_tree_based_dist_exec(&pb_ctx, table_plan)?;
+            self.dag_pb.set_root_executor(execs.remove(0));
+        } else {
+            let execs = construct_list_based_dist_exec(&pb_ctx, &self.plans)?;
+            self.dag_pb.set_executors(execs.into());
+        }
+        Ok(())
+    }
+
     /// Open initializes necessary variables for using this executor.
     // go: TableReaderExecutor.Open L2 (Drop closes partial SelectResults on error; correlated column values come from ExecCtx.eval_state, N4 §3.4)
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
@@ -293,24 +323,7 @@ impl TableReaderExecutor {
             t.attach_to(stmt_t)?;
         }
 
-        if self.cor_col_in_filter {
-            // If there's correlated column in filter, need to rewrite dagPB
-            let pb_ctx = self
-                .ctx
-                .build_pb_ctx
-                .with_corr_values(ctx.eval_state.corr_values());
-            if self.store_type == TiFlash {
-                let table_plan = self
-                    .table_plan
-                    .as_ref()
-                    .expect("TableReaderExecutor.table_plan");
-                let mut execs = construct_tree_based_dist_exec(&pb_ctx, table_plan)?;
-                self.dag_pb.set_root_executor(execs.remove(0));
-            } else {
-                let execs = construct_list_based_dist_exec(&pb_ctx, &self.plans)?;
-                self.dag_pb.set_executors(execs.into());
-            }
-        }
+        self.rewrite_dag_pb_for_cor_col(&ctx.eval_state)?;
         if self.ctx.dctx.runtime_stats_coll.is_some() {
             self.dag_pb.set_collect_execution_summaries(true);
         }

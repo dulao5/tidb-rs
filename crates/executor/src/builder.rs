@@ -5718,7 +5718,7 @@ impl DataReaderBuilder {
     /// The table reader of a task: the prepared reader's copy (Go's `buildNoRangeTableReader`)
     /// reading the task's handles or common handle ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader and condition-pruned partitions are prepared pre-open in prepare_index_join_inner; a time-sliced yield between building the ranges or handles and building the reader, N2, N3 §3.1 item 5 [M-GOCTX])
+    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader and condition-pruned partitions are prepared pre-open in prepare_index_join_inner, so cor_col_in_filter rewrites dag_pb per task from st; a time-sliced yield between building the ranges or handles and building the reader, N2, N3 §3.1 item 5, N4 §3.4 [M-GOCTX])
     async fn build_table_reader_for_index_join(
         &self,
         v: &PhysicalTableReader,
@@ -5740,6 +5740,11 @@ impl DataReaderBuilder {
             // for now. Thus, we disable paging here.
             e.paging = false;
         }
+        // Go's buildTableReaderForIndexJoin calls buildNoRangeTableReader fresh per task,
+        // serializing live CorrelatedColumn.Data into dagPB. Here the template is prepared
+        // once pre-open (N2), so rewrite dag_pb from the task's EvalState when
+        // cor_col_in_filter is set (mirrors IndexReaderExecutor::open_with_kv_ranges).
+        e.rewrite_dag_pb_for_cor_col(st)?;
         let tbl = e
             .table
             .clone()
@@ -6959,5 +6964,717 @@ mod tests {
         let res3 = prune_partition_for_inner_executor(ectx.as_ref(), &part_state, &[]).unwrap();
         assert!(!res3.can_prune);
         assert!(res3.used_partitions.is_empty());
+    }
+
+    // ------------------------------------------------------------------ #1030 correlated TableReader under IndexJoin
+
+    struct T3RowSelectResult {
+        rows: Vec<(i64, String)>,
+        pos: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl tidb_store::distsql::SelectResult for T3RowSelectResult {
+        async fn next_raw(&mut self, _ctx: &tidb_kv::Context) -> Result<Option<Vec<u8>>, Error> {
+            Ok(None)
+        }
+
+        async fn next(
+            &mut self,
+            _ctx: &tidb_kv::Context,
+            chk: &mut tidb_chunk::Chunk,
+        ) -> Result<(), Error> {
+            chk.reset();
+            let take = chk
+                .required_rows()
+                .min(self.rows.len().saturating_sub(self.pos));
+            for (c_int, c_str) in &self.rows[self.pos..self.pos + take] {
+                chk.append_int64(0, *c_int);
+                chk.append_string(1, c_str.as_bytes());
+            }
+            self.pos += take;
+            Ok(())
+        }
+
+        fn into_iter(
+            &mut self,
+            _intermediate_field_types: Vec<Vec<Arc<tidb_parser::types::FieldType>>>,
+        ) -> Result<Box<dyn tidb_store::distsql::SelectResultIter>, Error> {
+            Err(Error::plain("not implemented"))
+        }
+
+        fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct StaticStringRowsExec {
+        base: crate::internal::exec::executor::BaseExecutorV2,
+        rows: Vec<String>,
+        pos: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for StaticStringRowsExec {
+        fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut crate::internal::exec::executor::BaseExecutorV2 {
+            &mut self.base
+        }
+        async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+            self.pos = 0;
+            Ok(())
+        }
+        async fn next(&mut self, _ctx: &ExecCtx, req: &mut tidb_chunk::Chunk) -> Result<(), Error> {
+            req.reset();
+            let take = req
+                .required_rows()
+                .min(self.rows.len().saturating_sub(self.pos));
+            for s in &self.rows[self.pos..self.pos + take] {
+                req.append_string(0, s.as_bytes());
+            }
+            self.pos += take;
+            Ok(())
+        }
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct StaticIntRowsExec {
+        base: crate::internal::exec::executor::BaseExecutorV2,
+        rows: Vec<i64>,
+        pos: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for StaticIntRowsExec {
+        fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut crate::internal::exec::executor::BaseExecutorV2 {
+            &mut self.base
+        }
+        async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+            self.pos = 0;
+            Ok(())
+        }
+        async fn next(&mut self, _ctx: &ExecCtx, req: &mut tidb_chunk::Chunk) -> Result<(), Error> {
+            req.reset();
+            let take = req
+                .required_rows()
+                .min(self.rows.len().saturating_sub(self.pos));
+            for &v in &self.rows[self.pos..self.pos + take] {
+                req.append_int64(0, v);
+            }
+            self.pos += take;
+            Ok(())
+        }
+        async fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// Builds a `PhysicalTableReader` for `t3 (c_int int primary key, c_str varchar(40))`
+    /// with pushed-down `Selection(gt(cor_col, t3.c_str))`, matching `executor/jointest/join:385-387`.
+    async fn make_correlated_t3_table_reader_fixture(
+        s: &mut MockSession,
+        cor_col: &tidb_expression::CorrelatedColumn,
+        is_common_handle: bool,
+    ) -> (ExecutorBuilder, Plan) {
+        use tidb_base::mysql::{TypeLong, TypeTiny, TypeVarchar};
+        use tidb_expression::scalar_function::{ast_func as ast, new_function};
+        use tidb_model::{DBInfo, StatePublic};
+        use tidb_parser::model::CIStr;
+
+        let mut int_ft = new_field_type(TypeLong);
+        int_ft.set_flen(11);
+        let mut str_ft = new_field_type(TypeVarchar);
+        str_ft.set_flen(40);
+
+        let c_int_info = Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("c_int"),
+            offset: 0,
+            field_type: int_ft.clone(),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let c_str_info = Arc::new(ColumnInfo {
+            id: 2,
+            name: CIStr::new("c_str"),
+            offset: 1,
+            field_type: str_ft.clone(),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let indices = if is_common_handle {
+            Some(vec![Arc::new(tidb_model::IndexInfo {
+                id: 1,
+                name: CIStr::new("PRIMARY"),
+                table: CIStr::new("t3"),
+                columns: Some(vec![tidb_model::IndexColumn {
+                    name: CIStr::new("c_int"),
+                    offset: 0,
+                    length: tidb_parser::types::UnspecifiedLength,
+                    ..Default::default()
+                }]),
+                state: StatePublic,
+                primary: true,
+                unique: true,
+                ..Default::default()
+            })])
+        } else {
+            None
+        };
+        let tbl_info = Arc::new(TableInfo {
+            id: 303,
+            dbid: 1,
+            name: CIStr::new("t3"),
+            pk_is_handle: !is_common_handle,
+            is_common_handle,
+            columns: Some(vec![Arc::clone(&c_int_info), Arc::clone(&c_str_info)]),
+            indices,
+            state: StatePublic,
+            ..Default::default()
+        });
+
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("repro1030"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&tbl_info)]);
+        let mut isb = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        isb.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is: crate::glue::InfoSchemaRef = Arc::new(isb.build(1).await);
+
+        let t3_c_int = Arc::new(Column {
+            id: 1,
+            unique_id: 11,
+            index: 0,
+            ret_type: Arc::new(int_ft),
+            ..Column::default()
+        });
+        let t3_c_str = Arc::new(Column {
+            id: 2,
+            unique_id: 12,
+            index: 1,
+            ret_type: Arc::new(str_ft),
+            ..Column::default()
+        });
+        let t3_schema =
+            tidb_expression::new_schema(vec![Arc::clone(&t3_c_int), Arc::clone(&t3_c_str)]);
+
+        let ectx = s.get_expr_ctx();
+        let gt_cond = new_function(
+            ectx.as_ref(),
+            ast::GT,
+            new_field_type(TypeTiny),
+            vec![
+                Expr::CorrelatedColumn(cor_col.clone()).into_ref(),
+                Expr::Column((*t3_c_str).clone()).into_ref(),
+            ],
+        )
+        .unwrap();
+
+        let stats = Some(Arc::new(tidb_planner::property::StatsInfo {
+            row_count: 100.0,
+            ..Default::default()
+        }));
+        let mut scan = PhysicalTableScan {
+            table: Arc::clone(&tbl_info),
+            columns: vec![c_int_info, c_str_info],
+            store_type: TiKV,
+            ..Default::default()
+        };
+        scan.set_id(71);
+        scan.set_schema(t3_schema.clone());
+        scan.set_stats(stats.clone());
+        let scan_ref: Plan = Arc::new(scan);
+
+        let mut sel = PhysicalSelection {
+            conditions: vec![gt_cond],
+            ..Default::default()
+        };
+        sel.set_id(72);
+        sel.set_children(vec![Arc::clone(&scan_ref)]);
+        sel.set_stats(stats.clone());
+        let sel_ref: Plan = Arc::new(sel);
+
+        let mut reader = PhysicalTableReader {
+            table_plan: Some(Arc::clone(&sel_ref)),
+            table_plans: vec![scan_ref, sel_ref],
+            store_type: TiKV,
+            read_req_type: Cop,
+            is_common_handle,
+            ..Default::default()
+        };
+        reader.set_id(73);
+        reader.set_schema(t3_schema);
+        reader.set_stats(stats);
+        let reader_plan: Plan = Arc::new(reader);
+
+        let b = new_executor_builder(s, Some(is), Arc::new(TelemetryInfo::default()));
+        (b, reader_plan)
+    }
+
+    /// Regression test for #1030: `DataReaderBuilder::build_table_reader_for_index_join` must
+    /// rewrite `dag_pb` with the current `EvalState` correlated values when `cor_col_in_filter`
+    /// is true (both int-handle and common-handle paths).
+    #[tokio::test]
+    async fn index_join_inner_table_reader_rewrites_correlated_dag_pb() {
+        use tidb_base::mysql::TypeVarchar;
+
+        let mut str_ft = new_field_type(TypeVarchar);
+        str_ft.set_flen(40);
+        let cor_col = tidb_expression::CorrelatedColumn {
+            column: Column {
+                id: 1,
+                unique_id: 21,
+                index: 0,
+                ret_type: Arc::new(str_ft),
+                ..Column::default()
+            },
+            slot: tidb_expression::CorrSlot(21),
+        };
+
+        for is_common_handle in [false, true] {
+            let mut s = MockSession::new(42);
+            let (mut b, reader_plan) =
+                make_correlated_t3_table_reader_fixture(&mut s, &cor_col, is_common_handle).await;
+
+            let mut rb = b
+                .new_data_reader_builder(&mut s, Some(Arc::clone(&reader_plan)))
+                .await
+                .unwrap();
+            let inner = prepare_index_join_inner(&mut rb.builder, &mut s, &reader_plan)
+                .await
+                .unwrap();
+            rb.index_join_inner = Some(Arc::new(parking_lot::Mutex::new(inner)));
+
+            let captured_dags: Arc<parking_lot::Mutex<Vec<tipb::DagRequest>>> =
+                Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let cap = Arc::clone(&captured_dags);
+            rb.select_result_hook = SelectResultHook {
+                select_result_func: Some(Arc::new(move |_ctx, _dctx, kv_req, _fts, _ids| {
+                    let mut dag = tipb::DagRequest::new();
+                    protobuf::Message::merge_from_bytes(&mut dag, &kv_req.data)
+                        .expect("valid DagRequest bytes");
+                    cap.lock().push(dag);
+                    Box::pin(async move {
+                        Ok(Box::new(T3RowSelectResult {
+                            rows: Vec::new(),
+                            pos: 0,
+                        })
+                            as Box<dyn tidb_store::distsql::SelectResult>)
+                    })
+                })),
+            };
+
+            let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let contents = vec![lookup_content(&[1])];
+            let mut ranges = vec![generate_index_range(&[0])];
+
+            let cases: Vec<(Datum, tipb::ExprType, &[u8])> = vec![
+                (
+                    tidb_types::datum::new_string_datum("happy archimedes".to_owned()),
+                    tipb::ExprType::String,
+                    b"happy archimedes",
+                ),
+                (
+                    tidb_types::datum::new_string_datum("zen sammet".to_owned()),
+                    tipb::ExprType::String,
+                    b"zen sammet",
+                ),
+                (Datum::default(), tipb::ExprType::Null, b""),
+            ];
+
+            for (datum, _, _) in &cases {
+                let mut st = EvalState::new();
+                st.set_correlated(&cor_col, datum.clone());
+                let mut ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+                ctx.eval_state = st.clone();
+
+                let mut exec = rb
+                    .build_executor_for_index_join(
+                        &ctx,
+                        &contents,
+                        &mut ranges,
+                        &[0],
+                        None,
+                        &st,
+                        true,
+                        None,
+                        &interrupt,
+                    )
+                    .await
+                    .unwrap();
+                exec::close(exec.as_mut()).await.unwrap();
+            }
+
+            let dags = captured_dags.lock();
+            assert_eq!(
+                dags.len(),
+                cases.len(),
+                "is_common_handle={is_common_handle}"
+            );
+            for (i, ((_, expected_tp, expected_val), dag)) in
+                cases.iter().zip(dags.iter()).enumerate()
+            {
+                let sel_exec = dag
+                    .get_executors()
+                    .iter()
+                    .find(|e| e.get_tp() == tipb::ExecType::TypeSelection)
+                    .expect("DagRequest must contain a Selection executor");
+                let lhs = &sel_exec.get_selection().get_conditions()[0].get_children()[0];
+                assert_eq!(
+                    lhs.get_tp(),
+                    *expected_tp,
+                    "case {i} (is_common_handle={is_common_handle}): correlated LHS ExprType mismatch"
+                );
+                assert_eq!(
+                    lhs.get_val(),
+                    *expected_val,
+                    "case {i} (is_common_handle={is_common_handle}): correlated LHS bytes mismatch"
+                );
+            }
+        }
+    }
+
+    /// End-to-end regression test for #1030 (`executor/jointest/join:385-387`):
+    /// `NestedLoopApplyExec` over `t2` driving `IndexLookUpJoin` and `IndexNestedLoopHashJoin`
+    /// (`t1` outer, `t3` inner `TableReader` with correlated pushed-down `Selection: t2.c_str > t3.c_str`).
+    #[tokio::test]
+    async fn apply_index_join_and_index_hash_join_correlated_table_reader_selection() {
+        use tidb_base::mysql::{TypeLong, TypeVarchar};
+
+        let mut int_ft = new_field_type(TypeLong);
+        int_ft.set_flen(11);
+        let mut str_ft = new_field_type(TypeVarchar);
+        str_ft.set_flen(40);
+
+        let cor_col = Arc::new(tidb_expression::CorrelatedColumn {
+            column: Column {
+                id: 1,
+                unique_id: 21,
+                index: 0,
+                ret_type: Arc::new(str_ft.clone()),
+                ..Column::default()
+            },
+            slot: tidb_expression::CorrSlot(21),
+        });
+
+        let t3_data: Arc<Vec<(i64, String)>> = Arc::new(vec![
+            (1, "sweet hoover".to_owned()),
+            (2, "awesome elion".to_owned()),
+            (3, "hungry khayyam".to_owned()),
+            (4, "objective kapitsa".to_owned()),
+        ]);
+
+        for use_hash_join in [false, true] {
+            let mut s = MockSession::new(42);
+            let (mut b, reader_plan) =
+                make_correlated_t3_table_reader_fixture(&mut s, &cor_col, false).await;
+
+            let mut rb = b
+                .new_data_reader_builder(&mut s, Some(Arc::clone(&reader_plan)))
+                .await
+                .unwrap();
+            let inner = prepare_index_join_inner(&mut rb.builder, &mut s, &reader_plan)
+                .await
+                .unwrap();
+            rb.index_join_inner = Some(Arc::new(parking_lot::Mutex::new(inner)));
+
+            // Mock TiKV coprocessor: decode the sent DagRequest, inspect Selection's gt(lhs, t3.c_str),
+            // and filter t3 rows by both requested int handles and `lhs > t3.c_str`.
+            let rows_ref = Arc::clone(&t3_data);
+            rb.select_result_hook = SelectResultHook {
+                select_result_func: Some(Arc::new(move |_ctx, _dctx, kv_req, _fts, _ids| {
+                    let mut dag = tipb::DagRequest::new();
+                    protobuf::Message::merge_from_bytes(&mut dag, &kv_req.data)
+                        .expect("valid DagRequest bytes");
+                    let sel_exec = dag
+                        .get_executors()
+                        .iter()
+                        .find(|e| e.get_tp() == tipb::ExecType::TypeSelection)
+                        .expect("Selection executor");
+                    let lhs = &sel_exec.get_selection().get_conditions()[0].get_children()[0];
+                    let lhs_str = if lhs.get_tp() == tipb::ExprType::String {
+                        Some(std::str::from_utf8(lhs.get_val()).unwrap().to_owned())
+                    } else {
+                        None
+                    };
+
+                    let mut key_ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    if let Some(krs) = &kv_req.key_ranges {
+                        for batch in krs.ranges() {
+                            for kr in batch.iter() {
+                                key_ranges.push((kr.start_key.0.clone(), kr.end_key.0.clone()));
+                            }
+                        }
+                    }
+
+                    let matched: Vec<(i64, String)> = match lhs_str {
+                        None => Vec::new(),
+                        Some(bound) => rows_ref
+                            .iter()
+                            .filter(|(id, s)| {
+                                let rk = tidb_tablecodec::tablecodec::encode_row_key_with_handle(
+                                    303,
+                                    &Handle::Int(tidb_kv::key::IntHandle(*id)),
+                                );
+                                let in_range = key_ranges.iter().any(|(lo, hi)| {
+                                    lo.as_slice() <= rk.0.as_slice()
+                                        && rk.0.as_slice() < hi.as_slice()
+                                });
+                                in_range && bound.as_str() > s.as_str()
+                            })
+                            .cloned()
+                            .collect(),
+                    };
+
+                    Box::pin(async move {
+                        Ok(Box::new(T3RowSelectResult {
+                            rows: matched,
+                            pos: 0,
+                        })
+                            as Box<dyn tidb_store::distsql::SelectResult>)
+                    })
+                })),
+            };
+
+            let vars = s.get_session_vars();
+            let t1_schema = tidb_expression::new_schema(vec![Arc::new(Column {
+                id: 1,
+                unique_id: 1,
+                index: 0,
+                ret_type: Arc::new(int_ft.clone()),
+                ..Column::default()
+            })]);
+            let t1_exec: Box<dyn Executor> = Box::new(StaticIntRowsExec {
+                base: new_base_executor_v2(vars, &s.sql_killer(), Some(t1_schema), 83, Vec::new()),
+                rows: vec![4, 3, 2, 1],
+                pos: 0,
+            });
+
+            let ij_schema = tidb_expression::new_schema(vec![
+                Arc::new(Column {
+                    id: 1,
+                    unique_id: 1,
+                    index: 0,
+                    ret_type: Arc::new(int_ft.clone()),
+                    ..Column::default()
+                }),
+                Arc::new(Column {
+                    id: 1,
+                    unique_id: 11,
+                    index: 1,
+                    ret_type: Arc::new(int_ft.clone()),
+                    ..Column::default()
+                }),
+                Arc::new(Column {
+                    id: 2,
+                    unique_id: 12,
+                    index: 2,
+                    ret_type: Arc::new(str_ft.clone()),
+                    ..Column::default()
+                }),
+            ]);
+            let joiner_ctx = JoinerCtx {
+                eval_ctx: s.get_expr_ctx().get_eval_ctx(),
+                enable_vectorized_expression: vars.enable_vectorized_expression,
+                init_chunk_size: vars.init_chunk_size as usize,
+                max_chunk_size: vars.max_chunk_size as usize,
+            };
+            let ij_joiner = new_joiner(
+                &joiner_ctx,
+                JoinType::InnerJoin,
+                false,
+                &[Datum::default(), Datum::default()],
+                Vec::new(),
+                std::slice::from_ref(&int_ft),
+                &[int_ft.clone(), str_ft.clone()],
+                None,
+                false,
+            )
+            .unwrap();
+            let lookup = new_index_look_up_join(IndexLookUpJoinParts {
+                base: new_base_executor(
+                    vars,
+                    &s.sql_killer(),
+                    Some(ij_schema.clone()),
+                    77,
+                    vec![t1_exec],
+                ),
+                outer_ctx: OuterCtx {
+                    row_types: vec![Arc::new(int_ft.clone())],
+                    key_cols: vec![0],
+                    hash_types: vec![int_ft.clone()],
+                    hash_cols: vec![0],
+                    filter: Vec::new(),
+                },
+                inner_ctx: InnerCtx {
+                    row_types: vec![int_ft.clone(), str_ft.clone()],
+                    key_cols: Arc::from([0usize]),
+                    key_col_ids: Arc::from([1i64]),
+                    key_collators: vec![tidb_types::collate::get_binary_collator()],
+                    hash_types: vec![int_ft.clone()],
+                    hash_cols: vec![0],
+                    hash_collators: vec![tidb_types::collate::get_binary_collator()],
+                    col_lens: vec![tidb_parser::types::UnspecifiedLength],
+                    has_prefix_col: false,
+                },
+                reader_builder: Arc::new(rb),
+                joiner: ij_joiner,
+                is_outer_join: false,
+                index_ranges: vec![generate_index_range(&[0])],
+                key_off2_idx_off: vec![0],
+                last_col_helper: None,
+                concurrency: 2,
+                max_batch_size: 256,
+                init_chunk_size: 32,
+                max_chunk_size: 1024,
+                outer_filter_ctx: OuterFilterCtx {
+                    eval_ctx: s.get_expr_ctx().get_eval_ctx(),
+                    enable_vectorized_expression: vars.enable_vectorized_expression,
+                },
+            });
+
+            let inner_exec: Box<dyn Executor> = if use_hash_join {
+                let j0 = new_joiner(
+                    &joiner_ctx,
+                    JoinType::InnerJoin,
+                    false,
+                    &[Datum::default(), Datum::default()],
+                    Vec::new(),
+                    std::slice::from_ref(&int_ft),
+                    &[int_ft.clone(), str_ft.clone()],
+                    None,
+                    false,
+                )
+                .unwrap();
+                let j1 = j0.clone_joiner();
+                Box::new(new_index_nested_loop_hash_join(lookup, vec![j0, j1], true))
+            } else {
+                Box::new(lookup)
+            };
+
+            let t2_schema = tidb_expression::new_schema(vec![Arc::new(cor_col.column.clone())]);
+            let t2_exec: Box<dyn Executor> = Box::new(StaticStringRowsExec {
+                base: new_base_executor_v2(vars, &s.sql_killer(), Some(t2_schema), 26, Vec::new()),
+                rows: vec![
+                    "zen sammet".to_owned(),
+                    "happy fermat".to_owned(),
+                    "happy archimedes".to_owned(),
+                    "happy hypatia".to_owned(),
+                ],
+                pos: 0,
+            });
+
+            let apply_schema = tidb_expression::new_schema(vec![
+                Arc::new(cor_col.column.clone()),
+                Arc::new(Column {
+                    id: 1,
+                    unique_id: 1,
+                    index: 1,
+                    ret_type: Arc::new(int_ft.clone()),
+                    ..Column::default()
+                }),
+                Arc::new(Column {
+                    id: 1,
+                    unique_id: 11,
+                    index: 2,
+                    ret_type: Arc::new(int_ft.clone()),
+                    ..Column::default()
+                }),
+                Arc::new(Column {
+                    id: 2,
+                    unique_id: 12,
+                    index: 3,
+                    ret_type: Arc::new(str_ft.clone()),
+                    ..Column::default()
+                }),
+            ]);
+            let apply_joiner = new_joiner(
+                &joiner_ctx,
+                JoinType::LeftOuterJoin,
+                false,
+                &[Datum::default(), Datum::default(), Datum::default()],
+                Vec::new(),
+                std::slice::from_ref(&str_ft),
+                &[int_ft.clone(), int_ft.clone(), str_ft.clone()],
+                None,
+                false,
+            )
+            .unwrap();
+            let apply_ctx = crate::join::apply_join_core::ApplyExecCtx {
+                eval_ctx: s.get_expr_ctx().get_eval_ctx(),
+                enable_vectorized_expression: vars.enable_vectorized_expression,
+                mem_quota_apply_cache: 0,
+                stmt_mem_tracker: vars.stmt_ctx().mem_tracker.clone(),
+                stmt_runtime_stats_coll: vars.stmt_ctx().runtime_stats_coll.clone(),
+            };
+            let mut apply = crate::join::apply_join::new_nested_loop_apply_exec(
+                crate::join::apply_join::NestedLoopApplyParts {
+                    base: new_base_executor_v2(
+                        vars,
+                        &s.sql_killer(),
+                        Some(apply_schema),
+                        24,
+                        vec![t2_exec, inner_exec],
+                    ),
+                    ctx: apply_ctx,
+                    inner_filter: Vec::new(),
+                    outer_filter: Vec::new(),
+                    joiner: apply_joiner,
+                    can_use_cache: false,
+                    outer_schema: vec![Arc::clone(&cor_col)],
+                    outer: true,
+                },
+            );
+
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            exec::open(&ctx, &mut apply).await.unwrap();
+            let mut max_by_c_str: BTreeMap<String, Option<i64>> = BTreeMap::new();
+            let mut chk = exec::new_first_chunk(&apply);
+            loop {
+                exec::next(&ctx, &mut apply, &mut chk).await.unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for r in 0..chk.num_rows() {
+                    let row = chk.get_row(r);
+                    let key = String::from_utf8(row.get_string(0).to_vec()).unwrap();
+                    let val = if row.is_null(1) {
+                        None
+                    } else {
+                        Some(row.get_int64(1))
+                    };
+                    let entry = max_by_c_str.entry(key).or_insert(None);
+                    if let Some(v) = val {
+                        *entry = Some(entry.map_or(v, |cur| cur.max(v)));
+                    }
+                }
+            }
+            exec::close(&mut apply).await.unwrap();
+
+            let expected: BTreeMap<String, Option<i64>> = [
+                ("happy archimedes".to_owned(), Some(2)),
+                ("happy fermat".to_owned(), Some(2)),
+                ("happy hypatia".to_owned(), Some(2)),
+                ("zen sammet".to_owned(), Some(4)),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(
+                max_by_c_str, expected,
+                "use_hash_join={use_hash_join}: correlated IndexJoin/IndexHashJoin returned wrong max"
+            );
+        }
     }
 }
