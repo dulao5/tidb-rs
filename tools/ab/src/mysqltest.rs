@@ -545,9 +545,25 @@ pub fn affects_results(var: &str) -> bool {
         )
 }
 
-/// User-defined variable names (`@x`, lower-cased, without leading `@`) assigned by a session
-/// statement (`SET @x = ..., @y := ...` or `SELECT ... INTO @x, @y`).
+/// User-defined variable names (`@x`, lower-cased, without leading `@`) assigned by a statement:
+/// `SET @x = ..., @y := ...`, `SELECT ... INTO @x, @y`, or inline `@x := expr` (e.g., `DO 1, @a:=1`).
 pub fn assigned_user_vars(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (var, _) in user_var_assignments(sql) {
+        if !out.contains(&var) {
+            out.push(var);
+        }
+    }
+    out
+}
+
+/// Ordered user-variable assignments `(target, rhs_reads)` in `sql` (lower-cased without `@`).
+///
+/// For `SET @a = 1, @b = @a`, yields `[("a", []), ("b", ["a"])]` in evaluation order so a caller
+/// tracking diverged user variables clears `@a` before checking whether `@b`'s RHS reads a diverged
+/// variable. Also extracts `SELECT ... INTO @x, @y` and inline `@x := expr` assignments (such as
+/// `DO 1, @a:=1` or DML expressions).
+pub fn user_var_assignments(sql: &str) -> Vec<(String, Vec<String>)> {
     let toks = sql::tokens(sql);
     let Some(first) = toks.first() else {
         return Vec::new();
@@ -555,58 +571,77 @@ pub fn assigned_user_vars(sql: &str) -> Vec<String> {
     if first.kind != TokenKind::Word {
         return Vec::new();
     }
-    let head = first.text(sql);
     let mut out = Vec::new();
-    if head.eq_ignore_ascii_case("set") {
-        let t = sql.trim_start();
-        if !t.get(..3).is_some_and(|k| k.eq_ignore_ascii_case("set")) {
-            return out;
-        }
-        let body = t[3..].trim_end().trim_end_matches(';');
-        let b = body.as_bytes();
-        let mut items = Vec::new();
-        let (mut depth, mut start, mut i) = (0u32, 0, 0);
-        while i < b.len() {
-            match b[i] {
-                b'\'' | b'"' | b'`' => {
-                    i = skip_quoted(b, i);
-                    continue;
-                }
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    items.push(&body[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        items.push(&body[start..]);
-        for item in items {
-            let Some(eq) = item.find('=') else { continue };
-            let target = item[..eq].trim_end_matches(':').trim();
-            if let Some(rest) = target.strip_prefix('@')
-                && !rest.starts_with('@')
+    if first.text(sql).eq_ignore_ascii_case("set") {
+        let len = toks
+            .iter()
+            .rposition(|t| !(t.depth == 0 && t.text(sql) == ";"))
+            .map_or(0, |i| i + 1);
+        let body = &toks[1..len];
+        for item in body.split(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == ",")
+        {
+            let Some(eq) = item
+                .iter()
+                .position(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == "=")
+            else {
+                continue;
+            };
+            let lhs_end = if eq > 0
+                && item[eq - 1].depth == 0
+                && item[eq - 1].kind == TokenKind::Punct
+                && item[eq - 1].text(sql) == ":"
             {
-                let name = normalize_user_var_name(rest);
-                if !name.is_empty() && !out.contains(&name) {
-                    out.push(name);
-                }
+                eq - 1
+            } else {
+                eq
+            };
+            let lhs = &item[..lhs_end];
+            let rhs = &item[eq + 1..];
+            let (rhs_reads, rhs_writes) = scan_inline_user_vars(rhs, sql);
+            for w in rhs_writes {
+                out.push((w, rhs_reads.clone()));
+            }
+            if let Some((name, consumed)) = parse_user_var_token(lhs, 0, sql, false)
+                && consumed == lhs.len()
+            {
+                out.push((name, rhs_reads));
             }
         }
         return out;
     }
 
-    // `SELECT ... INTO @a, @b` (also `WITH ... SELECT ... INTO @a`).
+    let (reads, writes) = scan_inline_user_vars(&toks, sql);
+    for w in writes {
+        out.push((w, reads.clone()));
+    }
+    out
+}
+
+fn is_walrus_assign(toks: &[sql::Token], idx: usize, sql: &str) -> bool {
+    let (Some(colon), Some(eq)) = (toks.get(idx), toks.get(idx + 1)) else {
+        return false;
+    };
+    colon.kind == TokenKind::Punct
+        && eq.kind == TokenKind::Punct
+        && colon.text(sql) == ":"
+        && eq.text(sql) == "="
+        && colon.end == eq.start
+}
+
+/// Scans `toks` for non-LHS user-variable reads and inline (`@x := ...` / `INTO @x, @y`) writes.
+fn scan_inline_user_vars(toks: &[sql::Token], sql: &str) -> (Vec<String>, Vec<String>) {
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         if toks[i].kind == TokenKind::Word && toks[i].text(sql).eq_ignore_ascii_case("into") {
             let mut j = i + 1;
+            let mut found_into_var = false;
             while j < toks.len() {
-                if let Some((name, consumed)) = parse_user_var_token(&toks, j, sql, false) {
-                    if !out.contains(&name) {
-                        out.push(name);
+                if let Some((name, consumed)) = parse_user_var_token(toks, j, sql, false) {
+                    found_into_var = true;
+                    if !writes.contains(&name) {
+                        writes.push(name);
                     }
                     j += consumed;
                     if j < toks.len()
@@ -619,12 +654,31 @@ pub fn assigned_user_vars(sql: &str) -> Vec<String> {
                 }
                 break;
             }
-            i = j;
+            if found_into_var {
+                i = j;
+                continue;
+            }
+        }
+        let prev_is_user_host = i > 0
+            && toks[i - 1].end == toks[i].start
+            && matches!(toks[i - 1].kind, TokenKind::Str | TokenKind::Quoted);
+        if let Some((name, consumed)) = parse_user_var_token(toks, i, sql, prev_is_user_host) {
+            if is_walrus_assign(toks, i + consumed, sql) {
+                if !writes.contains(&name) {
+                    writes.push(name);
+                }
+                i += consumed + 2;
+            } else {
+                if !reads.contains(&name) {
+                    reads.push(name);
+                }
+                i += consumed;
+            }
             continue;
         }
         i += 1;
     }
-    out
+    (reads, writes)
 }
 
 /// User-defined variable names (`@x`, lower-cased, without leading `@`) referenced in `sql`
@@ -634,8 +688,9 @@ pub fn referenced_user_vars(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
-        let prev_is_user_host =
-            i > 0 && matches!(toks[i - 1].kind, TokenKind::Str | TokenKind::Quoted);
+        let prev_is_user_host = i > 0
+            && toks[i - 1].end == toks[i].start
+            && matches!(toks[i - 1].kind, TokenKind::Str | TokenKind::Quoted);
         if let Some((name, consumed)) = parse_user_var_token(&toks, i, sql, prev_is_user_host) {
             if !out.contains(&name) {
                 out.push(name);
@@ -671,13 +726,13 @@ fn parse_user_var_token(
     if tok.kind != TokenKind::Word {
         return None;
     }
+    if prev_is_ident_or_str {
+        return None;
+    }
     let t = tok.text(sql);
     if t == "@" {
-        if prev_is_ident_or_str {
-            return None;
-        }
         let next = toks.get(i + 1)?;
-        if matches!(next.kind, TokenKind::Quoted | TokenKind::Str) {
+        if next.start == tok.end && matches!(next.kind, TokenKind::Quoted | TokenKind::Str) {
             let name = normalize_user_var_name(next.text(sql));
             if !name.is_empty() {
                 return Some((name, 2));
@@ -977,6 +1032,18 @@ pub fn creates_session_binding(sql: &str) -> bool {
     let w = words(sql);
     let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
     t(0) == "CREATE" && (t(1) == "BINDING" || (t(1) == "SESSION" && t(2) == "BINDING"))
+}
+
+/// Whether a statement mutates or reloads global SQL bindings in `mysql.bind_info` on A
+/// (`CREATE GLOBAL BINDING`, `DROP GLOBAL BINDING`, `SET BINDING`, `ADMIN RELOAD BINDINGS`).
+/// B's background `bind_info_lease` defaults to 3s, while `SHOW GLOBAL BINDINGS` reloads
+/// `mysql.bind_info` immediately (`domain.reload_and_list_global_bindings`).
+pub fn mutates_global_binding(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    (matches!(t(0), "CREATE" | "DROP") && t(1) == "GLOBAL" && t(2) == "BINDING")
+        || (t(0) == "SET" && t(1) == "BINDING")
+        || (t(0) == "ADMIN" && t(1) == "RELOAD" && t(2) == "BINDINGS")
 }
 
 /// Session-local SQL binding state change executed on A only (`CREATE [SESSION] BINDING FOR
@@ -3383,5 +3450,47 @@ mod tests {
             vec!["myvar", "other"]
         );
         assert!(referenced_user_vars("SHOW GRANTS FOR 'u'@'localhost'").is_empty());
+        assert!(referenced_user_vars("SHOW GRANTS FOR 'u'@localhost").is_empty());
+
+        // Inline `:=` assignments in A-only statements (`DO`, DML, `SELECT`) and chained `SET`.
+        assert_eq!(assigned_user_vars("do 1, @a:=1"), vec!["a"]);
+        assert_eq!(
+            assigned_user_vars("do @a := (select * from t where i = 1)"),
+            vec!["a"]
+        );
+        assert_eq!(
+            assigned_user_vars("INSERT INTO t VALUES (@x := 1, @`Y` := @x + 1)"),
+            vec!["x", "y"]
+        );
+        assert_eq!(
+            user_var_assignments("SET @a = 1, @b = @a + @c"),
+            vec![
+                ("a".to_string(), Vec::new()),
+                ("b".to_string(), vec!["a".to_string(), "c".to_string()]),
+            ]
+        );
+        assert_eq!(
+            user_var_assignments("SET @@session.sql_mode = (@z := '')"),
+            vec![("z".to_string(), Vec::new())]
+        );
+
+        // Global binding mutations (trigger immediate B reload via `SHOW GLOBAL BINDINGS`).
+        assert!(mutates_global_binding(
+            "create global binding for select * from t using select /*+ use_index(t) */ * from t"
+        ));
+        assert!(mutates_global_binding(
+            "drop global binding for select * from t"
+        ));
+        assert!(mutates_global_binding(
+            "set binding disabled for sql digest 'abc'"
+        ));
+        assert!(mutates_global_binding("admin reload bindings"));
+        assert!(!mutates_global_binding(
+            "create binding for select * from t using select * from t"
+        ));
+        assert!(!mutates_global_binding(
+            "drop session binding for select * from t"
+        ));
+        assert!(!mutates_global_binding("show global bindings"));
     }
 }
