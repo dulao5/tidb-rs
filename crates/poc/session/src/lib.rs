@@ -8831,10 +8831,22 @@ mod kill_and_guard_tests {
             }
         }
 
-        /// The text cells of the one row of a text-protocol result.
-        fn cells(resp: Response) -> Vec<String> {
+        use tidb_mysql_protocol::ColumnType;
+
+        /// The text cells of the one row of a text-protocol result, after checking the result
+        /// columns' names and types against `want_cols`. The types are Go's: `RAND()` is a
+        /// `DOUBLE`, and `@@name` of an enum or integer variable is a `VAR_STRING`
+        /// (`SysVar.GetNativeValType`, `variable.go:545-561`, gives `LONGLONG` only to unsigned
+        /// and boolean variables).
+        fn cells(resp: Response, want_cols: &[(&str, ColumnType)]) -> Vec<String> {
             match resp {
                 Response::Encoded(enc) => {
+                    let cols: Vec<(&str, ColumnType)> = enc
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.as_str(), c.column_type))
+                        .collect();
+                    assert_eq!(cols, want_cols);
                     assert_eq!(enc.rows.len(), 1);
                     let mut row: &[u8] = &enc.rows[0];
                     let mut out = Vec::new();
@@ -8898,7 +8910,14 @@ mod kill_and_guard_tests {
                     .query(&mut poc, "select @@tidb_multi_statement_mode")
                     .await
                     .unwrap();
-                assert_eq!(cells(got), [want], "{mode:?} {set}");
+                assert_eq!(
+                    cells(
+                        got,
+                        &[("@@tidb_multi_statement_mode", ColumnType::VarString)]
+                    ),
+                    [want],
+                    "{mode:?} {set}"
+                );
             }
             for set in [
                 "set tidb_multi_statement_mode = 'TRUE'",
@@ -8925,6 +8944,13 @@ mod kill_and_guard_tests {
                     )
                     .await
                     .unwrap(),
+                &[
+                    ("rand()", ColumnType::Double),
+                    ("rand()", ColumnType::Double),
+                    ("rand()", ColumnType::Double),
+                    ("@@rand_seed1", ColumnType::VarString),
+                    ("@@rand_seed2", ColumnType::VarString),
+                ],
             );
             assert_eq!(
                 floats(&row[..3]),
@@ -8958,6 +8984,11 @@ mod kill_and_guard_tests {
                         .query(&mut poc, "select rand(), @@rand_seed1, @@rand_seed2")
                         .await
                         .unwrap(),
+                    &[
+                        ("rand()", ColumnType::Double),
+                        ("@@rand_seed1", ColumnType::VarString),
+                        ("@@rand_seed2", ColumnType::VarString),
+                    ],
                 );
                 assert_eq!(floats(&row[..1]), draws(&[want]), "{mode:?} {sets:?}");
                 assert_eq!(row[1..], ["0", "0"], "{mode:?} {sets:?}");
