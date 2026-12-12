@@ -761,6 +761,7 @@ impl<'ast> PlanBuilder<'ast> {
         explain_rows: Vec<Vec<String>>,
         analyze: bool,
         runtime_stats: Option<Arc<RuntimeStatsColl>>,
+        exec_stmt_hints: Vec<tidb_parser::ast::TableOptimizerHint>,
     ) -> Result<Explain, Error> {
         let format = format.to_lowercase();
         if format == ExplainFormatTrueCardCost && !analyze {
@@ -778,6 +779,7 @@ impl<'ast> PlanBuilder<'ast> {
             analyze,
             explain_rows,
             runtime_stats_coll: runtime_stats,
+            exec_stmt_hints,
             ..Default::default()
         };
         p.prepare_schema()?;
@@ -813,18 +815,18 @@ impl<'ast> PlanBuilder<'ast> {
             crate::optimize::OptimizedPlan::Physical(p) => Some(p),
             crate::optimize::OptimizedPlan::Execute(e) => e.plan,
         };
-        let mut p = self.build_explain_plan(
+        let exec_stmt_hints = crate::hint::extract_table_hints_from_stmt_node(&explain.stmt)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.build_explain_plan(
             target_plan,
             &explain.format,
             Vec::new(),
             explain.analyze,
             None,
-        )?;
-        p.exec_stmt_hints = crate::hint::extract_table_hints_from_stmt_node(&explain.stmt)
-            .into_iter()
-            .cloned()
-            .collect();
-        Ok(p)
+            exec_stmt_hints,
+        )
     }
 
     /// buildPrepare builds a [`Prepare`] plan (`pkg/planner/core/planbuilder.go:1607`).
