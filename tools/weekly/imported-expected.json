@@ -37,18 +37,6 @@
    }
   },
   "table": {
-   "table/multi_statement_mode: select @@tidb_multi_statement_mode": {
-    "reason": "SET tidb_multi_statement_mode is refused with 1235, so the read-back differs",
-    "issue": "#1023"
-   },
-   "table/rand_session: select rand(), rand(), rand(), @@rand_seed1, @@rand_seed2": {
-    "reason": "SET rand_seed1 / rand_seed2 is refused with 1235, so RAND() and the seeds differ",
-    "issue": "#1024"
-   },
-   "table/rand_session: select rand(), @@rand_seed1, @@rand_seed2": {
-    "reason": "SET rand_seed1 / rand_seed2 is refused with 1235, so RAND() and the seeds differ",
-    "issue": "#1024"
-   },
    "table/recursive_cte: with recursive reach as (select 1 as n union all select e.dst from edges e join reach r on e.src = r.n) select n from reach order by n": {
     "reason": "result column table name is the CTE name, Go reports the recursive part's alias",
     "issue": "#1025"
