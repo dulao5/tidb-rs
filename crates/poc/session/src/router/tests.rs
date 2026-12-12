@@ -139,11 +139,10 @@ impl PocEngine for FakePoc {
                     self.set_applied = 0;
                     for a in assignments {
                         // Like the PoC: an assignment it rejects ends the statement, and the
-                        // ones before it stay applied (it accepts only the default
-                        // sql_select_limit).
-                        if let SetAssignment::SysVar { name, value, .. } = a
-                            && name == "sql_select_limit"
-                            && *value != SetValue::Default
+                        // ones before it stay applied (it rejects `tidb_txn_mode`, a variable
+                        // whose `SET` stays fenced).
+                        if let SetAssignment::SysVar { name, .. } = a
+                            && name == "tidb_txn_mode"
                         {
                             return Err(SqlError::not_supported("setting system variable"));
                         }
@@ -1609,7 +1608,7 @@ fn failing_set_keeps_the_earlier_assignments_in_the_new_session() {
     assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
     let res = block_on(r.query(
         &mut p,
-        "SET NAMES latin1, sql_select_limit = 5, NAMES ascii",
+        "SET NAMES latin1, tidb_txn_mode = 'optimistic', NAMES ascii",
     ));
     assert_eq!(res.unwrap_err().code, 1235);
     assert_eq!(p.set_applied, 1);
@@ -1623,11 +1622,14 @@ fn failing_set_keeps_the_earlier_assignments_in_the_new_session() {
     }
     assert_eq!(get(&mut r, "collation_connection"), "latin1_bin");
     // A SET that fails at its first assignment changes nothing.
-    let res = block_on(r.query(&mut p, "SET sql_select_limit = 5, NAMES ascii"));
+    let res = block_on(r.query(&mut p, "SET tidb_txn_mode = 'optimistic', NAMES ascii"));
     assert_eq!(res.unwrap_err().code, 1235);
     assert_eq!(get(&mut r, "character_set_client"), "latin1");
     // A variable only the new session models keeps its value too.
-    let res = block_on(r.query(&mut p, "SET time_zone = '+01:00', sql_select_limit = 5"));
+    let res = block_on(r.query(
+        &mut p,
+        "SET time_zone = '+01:00', tidb_txn_mode = 'optimistic'",
+    ));
     assert_eq!(res.unwrap_err().code, 1235);
     assert_eq!(get(&mut r, "time_zone"), "+01:00");
 }
@@ -1963,6 +1965,128 @@ fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
     // A PoC statement next: SHOW WARNINGS is the PoC's again.
     block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
+}
+
+/// `sql_select_limit` (Go's `TryAddExtraLimit`, `planner/core/preprocess.go:84-123`): a SET to
+/// any value is accepted and reaches the new session, which applies it. A SELECT without LIMIT
+/// and a UNION keep the first rows, a LIMIT of the statement wins, and `SHOW WARNINGS` after a
+/// new-stack statement keeps its first rows (the `Limit` Go plans over the show,
+/// `planbuilder.go:3814-3818`). With the limit 0, `select @@sql_select_limit` has no row, as in
+/// Go. SET back to the maximum (or DEFAULT) lifts it.
+#[test]
+fn sql_select_limit_reaches_the_new_session_and_limits_its_results() {
+    // The union executor spawns on the runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    let encoded = |res: Result<Response, SqlError>| {
+        let Ok(Response::Encoded(enc)) = res else {
+            panic!("expected encoded response, got {res:?}");
+        };
+        let names: Vec<_> = enc.columns.iter().map(|c| c.name.clone()).collect();
+        let types: Vec<_> = enc.columns.iter().map(|c| c.column_type).collect();
+        let cells: Vec<Vec<String>> = enc
+            .rows
+            .iter()
+            .map(|row| {
+                decode_text_row(row, enc.columns.len())
+                    .into_iter()
+                    .map(|c| c.map_or("NULL".to_owned(), |b| String::from_utf8(b).unwrap()))
+                    .collect()
+            })
+            .collect();
+        (names, types, cells)
+    };
+
+    rt.block_on(r.query(&mut p, "SET sql_select_limit = 1"))
+        .unwrap();
+    assert_eq!(get(&mut r, "sql_select_limit"), "1");
+    assert_eq!(r.new.session().vars().select_limit, 1);
+    assert_eq!(
+        encoded(rt.block_on(r.query(
+            &mut p,
+            "select 1 union all select 2 union all select 3 order by 1"
+        ))),
+        (
+            vec!["1".to_owned()],
+            vec![ColumnType::LongLong],
+            vec![vec!["1".to_owned()]]
+        )
+    );
+    assert_eq!(
+        encoded(rt.block_on(r.query(
+            &mut p,
+            "select 1 union all select 2 union all select 3 order by 1 limit 2"
+        )))
+        .2,
+        [["1"], ["2"]]
+    );
+    assert_eq!(
+        encoded(rt.block_on(r.query(&mut p, "select @@sql_select_limit limit 1"))),
+        (
+            vec!["@@sql_select_limit".to_owned()],
+            vec![ColumnType::LongLong],
+            vec![vec!["1".to_owned()]]
+        )
+    );
+
+    // Two warnings on the new stack; SHOW WARNINGS keeps the first one.
+    let (_, _, cells) = encoded(rt.block_on(r.query(&mut p, "SELECT 1/0, 2/0")));
+    assert_eq!(cells, [["NULL", "NULL"]]);
+    assert_eq!(r.new.session().vars().stmt_ctx().get_warnings().len(), 2);
+    let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+        panic!("SHOW WARNINGS");
+    };
+    let names: Vec<_> = rs.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Level", "Code", "Message"]);
+    assert_eq!(
+        rs.rows,
+        vec![vec![
+            Value::Bytes(b"Warning".to_vec()),
+            Value::Int(1365),
+            Value::Bytes(b"Division by 0".to_vec()),
+        ]]
+    );
+
+    // A limit of 0: no row, as in Go.
+    rt.block_on(r.query(&mut p, "SET @@sql_select_limit = 0"))
+        .unwrap();
+    let (names, types, cells) = encoded(rt.block_on(r.query(&mut p, "select @@sql_select_limit")));
+    assert_eq!(names, ["@@sql_select_limit"]);
+    assert_eq!(types, [ColumnType::LongLong]);
+    assert!(cells.is_empty(), "{cells:?}");
+    assert_eq!(
+        encoded(rt.block_on(r.query(&mut p, "select @@sql_select_limit limit 1"))).2,
+        [["0"]]
+    );
+
+    // Back to the maximum, then DEFAULT: no limit.
+    rt.block_on(r.query(&mut p, "SET sql_select_limit = 18446744073709551615"))
+        .unwrap();
+    assert_eq!(r.new.session().vars().select_limit, u64::MAX);
+    assert_eq!(
+        encoded(rt.block_on(r.query(
+            &mut p,
+            "select 1 union all select 2 union all select 3 order by 1"
+        )))
+        .2,
+        [["1"], ["2"], ["3"]]
+    );
+    rt.block_on(r.query(&mut p, "SET sql_select_limit = 2"))
+        .unwrap();
+    rt.block_on(r.query(&mut p, "SET sql_select_limit = DEFAULT"))
+        .unwrap();
+    assert_eq!(get(&mut r, "sql_select_limit"), "18446744073709551615");
+    let (_, _, cells) = encoded(rt.block_on(r.query(&mut p, "SELECT 1/0, 2/0")));
+    assert_eq!(cells, [["NULL", "NULL"]]);
+    let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+        panic!("SHOW WARNINGS");
+    };
+    assert_eq!(rs.rows.len(), 2);
 }
 
 /// The router loads the new session's global variables when the session opens (Go loads them

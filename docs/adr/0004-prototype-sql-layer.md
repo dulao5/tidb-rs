@@ -89,7 +89,9 @@ rejected with `ER_NOT_SUPPORTED_YET` (1235) before any data is read. Unsupported
   `@@name` of the variables clients read (`constant::READ_FROM_SESSION`: `@@init_connect`,
   `@@sql_select_limit`, `@@system_time_zone`, ...) is read from it as Go's
   `rewriteSystemVariable` reads it, typed by `GetNativeValType`. Also accepted:
-  `sql_select_limit = DEFAULT` (any other limit is 1235: the prototype applies none),
+  `sql_select_limit` (any value Go accepts; the new stack applies it, the prototype keeps
+  the first rows of its `SHOW WARNINGS` / `SHOW VARIABLES` and refuses its `SELECT`s with 1235
+  while it is not the maximum),
   `group_concat_max_len`, `sql_safe_updates`, `foreign_key_checks`, `unique_checks`,
   `innodb_lock_wait_timeout`. As Go's `setSysVariable`: an unknown variable is 1193, a removed
   one is ignored (both checked before the `SET GLOBAL` fence, as Go checks the name first),

@@ -1106,3 +1106,67 @@ async fn cluster_slow_log_max_per_sec_matches_go_v858() {
     );
     assert_eq!(r, vec![vec![Value::from("5"), Value::from("5")]]);
 }
+
+/// `sql_select_limit` on the prototype alone (`--new-stack=off`): any value Go accepts is set;
+/// while it is not the maximum, the prototype refuses its `SELECT`s with 1235 (Go adds the
+/// limit and drops point get, the prototype does neither) and keeps the first rows of its
+/// `SHOW WARNINGS` and `SHOW VARIABLES` (the `Limit` Go's `TryAddExtraLimit` plans over them);
+/// DEFAULT lifts it. Needs only PD (the session reads no table).
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_sql_select_limit_on_the_prototype() {
+    let Ok(pd) = std::env::var("TIDB_RS_PD") else {
+        eprintln!("TIDB_RS_PD not set; skipping");
+        return;
+    };
+    let kv = KvClient::connect(vec![pd]).await.unwrap();
+    let mut s = open_cluster_session(&kv, &[]);
+    Box::pin(async {
+        let resp = s
+            .query(
+                "SET sql_select_limit = 1, auto_increment_offset = -1, \
+                 auto_increment_increment = -2",
+            )
+            .await
+            .unwrap();
+        assert_eq!(warning_count(&resp), 2);
+        let (names, w) = rows(s.query("SHOW WARNINGS").await.unwrap());
+        assert_eq!(names, ["Level", "Code", "Message"]);
+        assert_eq!(
+            show_warning_rows(w),
+            [(
+                "Warning".to_owned(),
+                1292,
+                "Truncated incorrect auto_increment_offset value: '-1'".to_owned()
+            )]
+        );
+        let (names, v) = rows(
+            s.query("SHOW VARIABLES LIKE 'auto_increment%'")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(names, ["Variable_name", "Value"]);
+        assert_eq!(v.len(), 1, "{v:?}");
+
+        let e = s.query("SELECT 1").await.unwrap_err();
+        assert_eq!(
+            (e.code, e.state, e.message.as_str()),
+            (
+                1235,
+                "42000",
+                "This version of TiDB doesn't yet support 'sql_select_limit on a statement the \
+                 prototype runs'"
+            )
+        );
+
+        s.query("SET sql_select_limit = DEFAULT").await.unwrap();
+        let (_, r) = rows(s.query("SELECT 1").await.unwrap());
+        assert_eq!(r, vec![vec![Value::Int(1)]]);
+        let (_, v) = rows(
+            s.query("SHOW VARIABLES LIKE 'auto_increment%'")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(v.len(), 2, "{v:?}");
+    })
+    .await;
+}
