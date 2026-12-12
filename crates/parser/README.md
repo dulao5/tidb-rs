@@ -56,10 +56,10 @@ runtime: src/lexer.rs (hand-written, TiDB token classification, keyword tables f
 
 | Action kind | Productions |
 |---|---:|
-| Hand-ported from Go (`tools/parser-port/handport.py`) | 612 |
+| Hand-ported from Go (`tools/parser-port/handport.py`) | 613 |
 | Passthrough `$$ = $k` | 995 |
 | Constants (`true`/`false`, `nil` → `None`/default, empty list, unit) | 188 |
-| **Placeholder** `ph(...)`: builds a generic `Node` holding its children | 1,163 |
+| **Placeholder** `ph(...)`: builds a generic `Node` holding its children | 1,162 |
 
 Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 
@@ -83,6 +83,8 @@ Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 - Checks only (the statement stays a placeholder): the vector-index checks of `CreateIndexStmt`
   and `ConstraintVectorIndex` (HNSW only with a VECTOR index, a vector index has one expression
   key part; error 1149). They read their placeholder inputs through `src/actions_rt.rs`.
+- Warning only (the option stays a placeholder): `IndexOption: WITH PARSER` adds Go's warning
+  "The WITH PARASER clause is parsed but ignored by all storage engines." (`lastErrorAsWarn`).
 
 Placeholder (grammar accepted, AST is a `Node`/stub type from `src/gen_types.rs`): everything
 else, notably DDL, INSERT/UPDATE/DELETE, EXPLAIN, ADMIN, GRANT, SET PASSWORD/ROLE/CONFIG, SHOW

@@ -1428,6 +1428,16 @@ act("ConstraintVectorIndex",
         ph("ConstraintVectorIndex#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($8) as Item])
     }""")
 
+# --- WITH PARSER index option (index options are still placeholders) ------------------------------
+# Go adds a warning (an Errorf error turned into a warning); the option itself stays a placeholder.
+act("IndexOption", "with parser Identifier", """{
+        // goyacc: yylex.AppendError(yylex.Errorf("The WITH PARASER clause is parsed but ignored by all storage engines."))
+        p.append_errorf("The WITH PARASER clause is parsed but ignored by all storage engines.");
+        // goyacc: parser.lastErrorAsWarn()
+        p.last_error_as_warn();
+        ph("IndexOption#2", $span, vec![Box::new($3) as Item])
+    }""")
+
 # --- TABLE t / VALUES ROW(...) ---------------------------------------------------------------------
 def wildcard_fields():
     return "Box::new(FieldList { fields: vec![SelectField { wild_card: Some(Box::default()), ..Default::default() }] })"

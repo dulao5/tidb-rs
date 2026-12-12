@@ -307,8 +307,8 @@ pub fn make_prepare_stmt(name: String, sql: crate::ast::Expr) -> crate::ast::Stm
 // `IndexPartSpecificationList`, `IndexPartSpecification`) are still placeholders. These helpers
 // read from those placeholders the values the Go actions would have built. They match placeholder
 // labels (`"<Rule>#<alternative>"`), so a regeneration that renumbers an alternative or ports
-// one of these rules breaks them; the vector-index tests in `tests/driver.rs` and the corpus
-// acceptance test then fail.
+// one of these rules breaks them; the vector-index tests in `tests/vector_index_checks.rs` and
+// the corpus acceptance test then fail.
 
 /// The `model.IndexType` a placeholder stands for, as far as the vector-index checks compare it:
 /// `IndexTypeInvalid` (no type given), `IndexTypeHNSW`, or any other type.
