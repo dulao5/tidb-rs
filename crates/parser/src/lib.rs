@@ -485,7 +485,12 @@ impl Parser {
                 }
                 debug_assert_eq!(stmts.len(), stmt_spans.len());
                 let mut warnings = stream.warnings;
-                warnings.extend(ctx.warnings.take());
+                warnings.extend(
+                    ctx.warnings
+                        .take()
+                        .into_iter()
+                        .map(|d| errorf_warning_text(sql, d)),
+                );
                 warnings.sort_by_key(|d| d.pos);
                 Ok(ParseOutput {
                     stmts,
@@ -569,7 +574,6 @@ pub fn parse_bytes(sql: &[u8], opts: &ParseOptions) -> Result<ParseOutput, Parse
 ///   UTF-8 replacement), and truncates at 2048 raw bytes with `(total length N)`.
 // go-part: pkg/parser/lexer.go Scanner.Errorf L1
 pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec<u8>) {
-    const MAX_NEAR_BYTES: usize = 2048;
     const MAX_COMMENT_NEAR_BYTES: usize = 80;
     if let ParseError::Lex {
         start,
@@ -627,6 +631,18 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
         _ => "",
     };
 
+    let prefix: &[u8] = b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use ";
+    let mut msg = prefix.to_vec();
+    msg.extend_from_slice(&scanner_errorf_bytes(sql, near_pos, col_pos, errorf_msg));
+    (tidb_base::errno::ErrParse, msg)
+}
+
+/// The text of Go's `Scanner.Errorf` (`pkg/parser/lexer.go:131-141`) over raw SQL bytes:
+/// `line L column C near "<from near_pos, at most 2048 bytes>"<msg> <(total length N)>`, with
+/// `line` and `col` counted up to `col_pos` as `reader.inc()` (`lexer.go:1103-1110`) does.
+// go-part: pkg/parser/lexer.go Scanner.Errorf L1
+fn scanner_errorf_bytes(sql: &[u8], near_pos: usize, col_pos: usize, msg: &str) -> Vec<u8> {
+    const MAX_NEAR_BYTES: usize = 2048;
     // Exact port of Go `reader.inc()` (`pkg/parser/lexer.go:1103-1110`).
     let mut line = 1usize;
     let mut col = 0usize;
@@ -647,18 +663,38 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
     } else {
         (rest, String::new())
     };
-    let prefix = format!(
-        "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \""
-    );
-    let mut msg =
-        Vec::with_capacity(prefix.len() + near.len() + errorf_msg.len() + 2 + len_str.len());
-    msg.extend_from_slice(prefix.as_bytes());
-    msg.extend_from_slice(near);
-    msg.push(b'"');
-    msg.extend_from_slice(errorf_msg.as_bytes());
-    msg.push(b' ');
-    msg.extend_from_slice(len_str.as_bytes());
-    (tidb_base::errno::ErrParse, msg)
+    let head = format!("line {line} column {col} near \"");
+    let mut text = Vec::with_capacity(head.len() + near.len() + msg.len() + 2 + len_str.len());
+    text.extend_from_slice(head.as_bytes());
+    text.extend_from_slice(near);
+    text.push(b'"');
+    text.extend_from_slice(msg.as_bytes());
+    text.push(b' ');
+    text.extend_from_slice(len_str.as_bytes());
+    text
+}
+
+/// A warning that a grammar action made with `yylex.Errorf` and `lastErrorAsWarn` is the
+/// `Scanner.Errorf` error itself in Go (a plain error, which `util.SyntaxWarn` later wraps as
+/// `ErrParse`), so its text is the whole `Errorf` message, position included. The action only
+/// recorded the scanner position ([`Diagnostic::scan`]); the text is built here, where the SQL
+/// is at hand.
+///
+/// Known difference from Go: invalid UTF-8 in the `near` text (a non-UTF-8 client charset such
+/// as gbk) is replaced by U+FFFD, because the message is a `String`; Go's `Scanner.Errorf`
+/// (`pkg/parser/lexer.go:131-141`) keeps the raw bytes in the warning text.
+// glue: completes the Scanner.Errorf text of a warning when Parser.ParseSQL collects warnings
+fn errorf_warning_text(sql: &[u8], mut d: Diagnostic) -> Diagnostic {
+    if let Some(scan) = d.scan.take() {
+        let text = scanner_errorf_bytes(
+            sql,
+            scan.last_scan_offset.min(sql.len()),
+            scan.offset.min(sql.len()),
+            &d.msg,
+        );
+        d.msg = String::from_utf8_lossy(&text).into_owned();
+    }
+    d
 }
 
 /// Formats a [`ParseError`] into `(mysql_error_code, message)` for UTF-8 `&str` callers.

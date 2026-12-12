@@ -1508,7 +1508,13 @@ IndexOptionList -> Option<Box<IndexOption>>:
 IndexOption -> Box<IndexOption>:
     keyBlockSize EqOpt LengthNum { ph("IndexOption#0", $span, vec![Box::new($2) as Item, Box::new($3) as Item]) }
   | IndexType { ph("IndexOption#1", $span, vec![Box::new($1) as Item]) }
-  | with parser Identifier { ph("IndexOption#2", $span, vec![Box::new($3) as Item]) }
+  | with parser Identifier { {
+        // goyacc: yylex.AppendError(yylex.Errorf("The WITH PARASER clause is parsed but ignored by all storage engines."))
+        p.append_errorf("The WITH PARASER clause is parsed but ignored by all storage engines.");
+        // goyacc: parser.lastErrorAsWarn()
+        p.last_error_as_warn();
+        ph("IndexOption#2", $span, vec![Box::new($3) as Item])
+    } }
   | comment stringLit { ph("IndexOption#3", $span, vec![]) }
   | IndexInvisible { ph("IndexOption#4", $span, vec![Box::new($1) as Item]) }
   | WithClustered { ph("IndexOption#5", $span, vec![Box::new($1) as Item]) }

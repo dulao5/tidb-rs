@@ -17,7 +17,9 @@ pub struct Diagnostic {
     pub code: u16,
     /// For an error made by `Scanner.Errorf` (a grammar action's `yylex.Errorf`), the scanner
     /// position when the action ran, which Go's message carries as `line L column C near
-    /// "..."`. `None` for any other diagnostic.
+    /// "..."`. `None` for any other diagnostic, and for a warning in [`crate::ParseOutput`]: an
+    /// `Errorf` error turned into a warning (`lastErrorAsWarn`) gets its whole `Errorf` text
+    /// in `msg` when the parse ends.
     pub scan: Option<ScanPos>,
 }
 
@@ -107,6 +109,17 @@ impl Ctx {
             code: 0,
             scan: Some(scan),
         });
+    }
+    /// goyacc `parser.lastErrorAsWarn()` (`pkg/parser/lexer.go:1041-1050`): the last appended
+    /// error becomes a warning, so the parse does not fail on it. Go skips a
+    /// `parserDepthLimitError`, which only its scanner appends (`lexer.go:346`); `errors` holds
+    /// grammar-action errors only, so that branch never applies here.
+    // go: pkg/parser/lexer.go Scanner.lastErrorAsWarn L1 (called as Parser.lastErrorAsWarn, yy_parser.go:195-197)
+    pub fn last_error_as_warn(&self) {
+        let last = self.errors.borrow_mut().pop();
+        if let Some(e) = last {
+            self.warnings.borrow_mut().push(e);
+        }
     }
     #[allow(dead_code)]
     pub fn warn(&self, msg: impl Into<String>, pos: usize) {
