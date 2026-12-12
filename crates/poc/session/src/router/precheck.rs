@@ -435,6 +435,9 @@ impl Walker {
                 if tidb_expression::builtin_registry::function_class(&name).is_none() {
                     return Err("function not ported");
                 }
+                if name == "tidb_current_tso" {
+                    self.reads_tidb_current_ts = true;
+                }
                 self.exprs(&f.args)
             }
             Expr::PatternIn(p) => {

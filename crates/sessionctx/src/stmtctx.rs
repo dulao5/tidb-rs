@@ -250,7 +250,7 @@ pub type StmtCacheValue = Arc<dyn Any + Send + Sync>;
 
 /// `stmtCache`: values computed once per statement (`now()`, safe TS, external TS).
 #[derive(Default)]
-struct StmtCache {
+pub struct StmtCache {
     /// `nil` until the first store, as in Go.
     data: Option<HashMap<StmtCacheKey, StmtCacheValue>>,
 }
@@ -259,6 +259,13 @@ impl StmtCache {
     // go: stmtCache.reset L1
     fn reset(&mut self) {
         self.data = None;
+    }
+
+    /// Gets the cached value of `key` if present, otherwise stores and returns `value`.
+    // glue: shared helper backing StatementContext::get_or_store_stmt_cache and SessionView
+    pub fn get_or_store(&mut self, key: StmtCacheKey, value: StmtCacheValue) -> StmtCacheValue {
+        let data = self.data.get_or_insert_with(HashMap::new);
+        Arc::clone(data.entry(key).or_insert(value))
     }
 }
 
@@ -475,7 +482,7 @@ pub struct StatementContext {
     /// counter for
     pub task_map_bak_ts: u64,
 
-    stmt_cache: Mutex<StmtCache>,
+    stmt_cache: Arc<Mutex<StmtCache>>,
 
     /// SetVarHintRestore record the variables that need to be restored after the statement.
     pub set_var_hint_restore: Option<HashMap<String, String>>,
@@ -691,7 +698,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         lock_table_ids: HashSet::new(),
         task_id: 0,
         task_map_bak_ts: 0,
-        stmt_cache: Mutex::new(StmtCache::default()),
+        stmt_cache: Arc::new(Mutex::new(StmtCache::default())),
         set_var_hint_restore: None,
         read_from_table_cache: false,
         in_verbose_explain: false,
@@ -1051,10 +1058,8 @@ impl StatementContext {
 
         *task_id = 0;
         *task_map_bak_ts = 0;
-        stmt_cache
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
+        lock(stmt_cache).reset();
+        *stmt_cache = Arc::new(Mutex::new(StmtCache::default()));
         *set_var_hint_restore = None;
         *read_from_table_cache = false;
         *in_verbose_explain = false;
@@ -1254,6 +1259,13 @@ impl StatementContext {
             .handle_error_with_alias(internal_err, err, warn_err)
     }
 
+    /// Shared handle to this statement's cache (`StmtSafeTSCacheKey`, etc.) so planning and
+    /// execution `SessionView`s share the same per-statement cache (N2).
+    // glue: shared handle for SessionView (N2)
+    pub fn stmt_cache_handle(&self) -> Arc<Mutex<StmtCache>> {
+        Arc::clone(&self.stmt_cache)
+    }
+
     /// GetOrStoreStmtCache gets the cached value of the given key if it exists, otherwise
     /// stores the value.
     // go: StatementContext.GetOrStoreStmtCache L1
@@ -1262,9 +1274,7 @@ impl StatementContext {
         key: StmtCacheKey,
         value: StmtCacheValue,
     ) -> StmtCacheValue {
-        let mut c = lock(&self.stmt_cache);
-        let data = c.data.get_or_insert_with(HashMap::new);
-        Arc::clone(data.entry(key).or_insert(value))
+        lock(&self.stmt_cache).get_or_store(key, value)
     }
 
     /// GetOrEvaluateStmtCache gets the cached value of the given key if it exists,

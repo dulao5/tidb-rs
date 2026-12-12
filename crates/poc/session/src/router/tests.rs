@@ -651,8 +651,9 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM (WITH w AS (SELECT c FROM t) SELECT c FROM w) x",
         "SELECT c FROM t WHERE id IN (WITH w AS (SELECT id FROM u) SELECT id FROM w)",
         "SELECT c FROM t WHERE EXISTS (WITH w AS (SELECT 1) SELECT * FROM w)",
-        // `@@tidb_current_ts` without a subquery stays on the new stack.
+        // `@@tidb_current_ts` and `TIDB_CURRENT_TSO()` without a subquery stay on the new stack.
         "SELECT @@tidb_current_ts",
+        "SELECT TIDB_CURRENT_TSO()",
         "USE test",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
@@ -723,6 +724,14 @@ fn kind_and_ast_precheck() {
         ),
         (
             "SELECT @@session.tidb_current_ts, (SELECT 1)",
+            Reason::Ast("tidb_current_ts with subquery"),
+        ),
+        (
+            "SELECT TIDB_CURRENT_TSO() > 0, EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("tidb_current_ts with subquery"),
+        ),
+        (
+            "SELECT TIDB_CURRENT_TSO(), (SELECT 1)",
             Reason::Ast("tidb_current_ts with subquery"),
         ),
         // Side-effecting expressions inside subqueries must remain rejected by the router

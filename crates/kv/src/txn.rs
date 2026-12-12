@@ -95,6 +95,13 @@ pub fn get_time_from_ts(ts: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms as u64)
 }
 
+/// `oracle.ExtractLogical`: the logical part of a TSO (low 18 bits).
+// go-dep: client-go oracle.ExtractLogical L1
+pub fn extract_logical(ts: u64) -> i64 {
+    const PHYSICAL_SHIFT_BITS: u64 = 18;
+    (ts & ((1u64 << PHYSICAL_SHIFT_BITS) - 1)) as i64
+}
+
 /// PrintLongTimeInternalTxn print the internal transaction information.
 /// runByFunction    true means the transaction is run by `RunInNewTxn`,
 ///

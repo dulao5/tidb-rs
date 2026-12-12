@@ -177,13 +177,13 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ### TIME8：语句时钟、`SYSDATE`、TiDB TSO / Staleness 与全块收尾
 
-- [ ] **T8.1 跨 crate 胶水与前置 issue**
+- [x] **T8.1 跨 crate 胶水与前置 issue**
   - 开立 `upstream-pitfall` issue 记录 `builtinTiDBBoundedStalenessSig.Clone` 返回 `&builtinTidbParseTsoSig{}` 的 Go typo（`builtin_time.go:6787-6791`）；Rust 保留正确的 `clone_from_base` 克隆类型。
   - `crates/kv/src/txn.rs` 添加 `pub fn extract_logical(ts: u64) -> i64`（`// go-dep: client-go oracle.ExtractLogical L1`）。
   - `crates/sessionctx/src/variable/expr_vars.rs`、`crates/sessionctx/src/expropt/sessionvars.rs` 与 `crates/session/src/sessionexpr.rs`（`SessionView` / `ExprSessionVars` / `StaticExprSessionVars`）补齐 `get_system_var("tidb_current_ts")`（`vars.state.txn_ctx.start_ts`）与共享 `StmtCtx` `Arc<Mutex<StmtCache>>` 句柄的 `StmtSafeTSCacheKey`（确保同语句规划期与执行期的不同 `SessionView` 共享同一 `SafeTS` 缓存）。
   - `crates/expression/src/builtin.rs:425` `required_optional_eval_props()` 补充 `builtinTiDBBoundedStalenessSig`（`SessionVarsPropReader | KVStorePropReader`）与 `builtinTiDBCurrentTsoSig`（`SessionVarsPropReader`）。
   - 路由与系统变量对接：`crates/poc/session/src/router/precheck.rs:48-54, 432-438` 在 `Walker::expr` 对 `Expr::FuncCall` `name == "tidb_current_tso"` 置 `self.reads_tidb_current_ts = true`（补 `router/tests.rs` 单测）；将 `"tidb_sysdate_is_now"` 加入 `IGNORED_SYSVARS`、`SYNCED_SYSVARS` 与 `tools/ab/src/mysqltest.rs:512`（`affects_results`）。
-- [ ] **T8.2 Rust 实现（`crates/expression/src/builtin_time_clock.rs`）**
+- [x] **T8.2 Rust 实现（`crates/expression/src/builtin_time_clock.rs`）**
   - 函数类与辅助（80 个 Go 函数：`builtin_time.go` 52、`builtin_time_vec.go` 28）：
     - `nowFunctionClass`（注册 `ast::Now`、`CurrentTimestamp`、`LocalTime`、`LocalTimestamp`）→ `builtinNowWithArgSig`（`OwnArgs`，`NOW(NULL)` 返非 NULL）、`builtinNowWithoutArgSig`；
     - `currentDateFunctionClass`（`Curdate`、`CurrentDate`）→ `builtinCurrentDateSig`；
@@ -192,7 +192,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
     - `sysDateFunctionClass` / `builtinSysDateWithFspSig` / `builtinSysDateWithoutFspSig`（`tidb_sysdate_is_now = false` 时读 `gostd::time::now().in_loc`）；
     - `tidbParseTsoFunctionClass` / `builtinTidbParseTsoSig`（注意 `local()`→`location(ctx)`）、`tidbParseTsoLogicalFunctionClass` / `builtinTidbParseTsoLogicalSig`（`#[eval_fn(Int, novec)]`）、`tidbBoundedStalenessFunctionClass` / `builtinTiDBBoundedStalenessSig`（`#[eval_fn(Time, lazy)]` + `ArgsFallback::OwnArgs`，逐行 `handle_invalid_time_error` + 延迟读 `GetStmtMinSafeTime` vs 向量原样错误 + 预读 `GetStmtMinSafeTime`）、`tidbCurrentTsoFunctionClass` / `builtinTiDBCurrentTsoSig`（`#[eval_fn(Int, novec)]`）；
     - 7 个自由辅助：`GetStmtTimestamp`、`evalNowWithFsp`、`evalUTCTimestampWithFsp`、`GetStmtMinSafeTime`、`CalAppropriateTime`、`calAppropriateTime`、`getFspByIntArg`。
-- [ ] **T8.3 向量、PB 收尾与规划器对接**
+- [x] **T8.3 向量、PB 收尾与规划器对接**
   - 重跑 `tools/expr-gen/gen_pb_sigs.py` 消除最后 **12 个 PB 桩**：`NowWithArg`、`NowWithoutArg`、`CurrentDate`、`CurrentTime0Arg`、`CurrentTime1Arg`、`UTCDate`、`UTCTimeWithArg`、`UTCTimeWithoutArg`、`UTCTimestampWithArg`、`UTCTimestampWithoutArg`、`SysDateWithFsp`、`SysDateWithoutFsp`（`distsql_builtin.rs` `-12`，`163 -> 151`，D08.7 桩归零）。
   - 删除 `crates/expr-pushdown/src/distsql_builtin.rs:126` 桩注释中的 `, D08.7` 以及 `distsql_builtin.rs:636` 与 `crates/expr-pushdown/tests/govec_pushdown.rs:720` 中的 `"(D08.7)"`。
   - 在 `crates/planner/tests/govec_rewrite.rs:390` 为 `es::new_eval_context` 设定 0 参 `es::with_current_time(Arc::new(|| Ok(unix(1700000000, 0))))`（对齐 `govec/domains/rewrite.go:176`），并从 `EXPECTED_BLOCKED` 中移除 `("D08.7", ...)`（8 → 0）。

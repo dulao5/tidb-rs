@@ -286,6 +286,49 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::TimeToSec, &crate::builtin_time_week::TIME_TO_SEC_CLASS),
     (ast::Week, &crate::builtin_time_week::WEEK_CLASS),
     (ast::YearWeek, &crate::builtin_time_week::YEAR_WEEK_CLASS),
+    (ast::Now, &crate::builtin_time_clock::NOW_CLASS),
+    (
+        ast::CurrentTimestamp,
+        &crate::builtin_time_clock::CURRENT_TIMESTAMP_CLASS,
+    ),
+    (ast::LocalTime, &crate::builtin_time_clock::LOCALTIME_CLASS),
+    (
+        ast::LocalTimestamp,
+        &crate::builtin_time_clock::LOCALTIMESTAMP_CLASS,
+    ),
+    (ast::Curdate, &crate::builtin_time_clock::CURDATE_CLASS),
+    (
+        ast::CurrentDate,
+        &crate::builtin_time_clock::CURRENT_DATE_CLASS,
+    ),
+    (ast::Curtime, &crate::builtin_time_clock::CURTIME_CLASS),
+    (
+        ast::CurrentTime,
+        &crate::builtin_time_clock::CURRENT_TIME_CLASS,
+    ),
+    (ast::UTCDate, &crate::builtin_time_clock::UTC_DATE_CLASS),
+    (ast::UTCTime, &crate::builtin_time_clock::UTC_TIME_CLASS),
+    (
+        ast::UTCTimestamp,
+        &crate::builtin_time_clock::UTC_TIMESTAMP_CLASS,
+    ),
+    (ast::Sysdate, &crate::builtin_time_clock::SYS_DATE_CLASS),
+    (
+        ast::TiDBParseTso,
+        &crate::builtin_time_clock::TIDB_PARSE_TSO_CLASS,
+    ),
+    (
+        ast::TiDBParseTsoLogical,
+        &crate::builtin_time_clock::TIDB_PARSE_TSO_LOGICAL_CLASS,
+    ),
+    (
+        ast::TiDBBoundedStaleness,
+        &crate::builtin_time_clock::TIDB_BOUNDED_STALENESS_CLASS,
+    ),
+    (
+        ast::TiDBCurrentTso,
+        &crate::builtin_time_clock::TIDB_CURRENT_TSO_CLASS,
+    ),
     (ast::LE, &crate::builtin_compare::LE_CLASS),
     (ast::GT, &crate::builtin_compare::GT_CLASS),
     (ast::GE, &crate::builtin_compare::GE_CLASS),
