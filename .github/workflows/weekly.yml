@@ -134,11 +134,26 @@ jobs:
           # downloaded them itself.
           for i in 1 2 3 4 5; do
             tiup mirror set https://tiup-mirrors.pingcap.com \
-              && tiup install playground bench pd:${TIUP_VERSION_PLAYGROUND} tikv:${TIUP_VERSION_PLAYGROUND} tidb:${TIUP_VERSION_PLAYGROUND} \
+              && tiup install playground bench tikv:${TIUP_VERSION_PLAYGROUND} tidb:${TIUP_VERSION_PLAYGROUND} \
                  $([ "${{ matrix.part }}" = tiflash ] && echo "tiflash:${TIUP_VERSION_PLAYGROUND}") \
               && break
             echo "::warning::tiup install failed (attempt $i)"; sleep 10
           done
+          # PD separately: on 2026-12-11 the mirror served a snapshot naming pd.json version 8003
+          # while 8003.pd.json returned 404, so `tiup install pd` failed for every version. The
+          # release tarball itself was still served; fall back to it and hand the binary to
+          # scripts/playground.sh (PLAYGROUND_PD_BIN -> --pd.binpath). Unverified by the tiup
+          # manifest signature, hence the warning.
+          if ! { tiup install pd:${TIUP_VERSION_PLAYGROUND} || { sleep 10; tiup install pd:${TIUP_VERSION_PLAYGROUND}; }; }; then
+            arch=$(uname -m); case "$arch" in x86_64) arch=amd64;; aarch64) arch=arm64;; esac
+            mkdir -p "$HOME/pd-fallback"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
+              "https://tiup-mirrors.pingcap.com/pd-${TIUP_VERSION_PLAYGROUND}-linux-${arch}.tar.gz" \
+              | tar -xz -C "$HOME/pd-fallback"
+            test -x "$HOME/pd-fallback/pd-server"
+            echo "PLAYGROUND_PD_BIN=$HOME/pd-fallback/pd-server" >> "$GITHUB_ENV"
+            echo "::warning::tiup install pd failed; using the mirror tarball pd-${TIUP_VERSION_PLAYGROUND}-linux-${arch} via --pd.binpath"
+          fi
           tiup list --installed
           sudo apt-get -o Acquire::Retries=5 update || true
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends sysbench mysql-client \

@@ -13,7 +13,7 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 
 | part | what | cluster |
 |---|---|---|
-| `ab` | `tidb-ab` on the sysbench statements and `tools/ab/workloads/*.sql`; `classify.py` explains every text statement on Go TiDB and counts the verdicts per operator. Then the **strict round** (VS1): the same workloads against a second tidb-rs on 27002 started with `--new-stack=strict` (status port `RS_STATUS_PORT + 1`), with its `tidbrs_route_total` metric (`ab-strict-routes.txt`) | 1 TiKV |
+| `ab` | `tidb-ab` on the sysbench statements and `tools/ab/workloads/*.sql`; `classify.py` explains every text statement on Go TiDB and counts the verdicts per operator. Then the **strict round** (VS1): the same workloads against a second tidb-rs on 27002 started with `--new-stack=strict` (status port `RS_STATUS_PORT + 1`), with its `tidbrs_route_total` metric (`ab-strict-routes.txt`). Then the **imported corpus** (`tools/ab/workloads/imported/*.sql`, #1006): Go TiDB against itself (`ab-imported-selfcheck-<workload>/`, the harness self-check; any mismatch is RED), then against a third tidb-rs on 27003 with `--new-stack=fallback` (`ab-imported-<workload>/`, census layer `imported-fallback`), judged against `imported-expected.json` (see below) | 1 TiKV |
 | `sysbench` | `oltp_point_select` and `oltp_read_only`, 1 and 8 threads, Go TiDB then tidb-rs (`--new-stack=off` and `--new-stack=fallback` side by side, #612); B/A QPS | 1 TiKV |
 | `faults` | `tools/ab/faults/run.sh` (`--new-stack=off` and `--new-stack=fallback` side by side, #612; needs passwordless sudo, which GitHub's hosted runners have) | 3 TiKV |
 | `locks` | `tools/ab/locks/mixed_locks.py` with `lockgen` (`--new-stack=off` and `--new-stack=fallback` side by side, #612) | 1 TiKV |
@@ -51,7 +51,7 @@ A wrong result in the raw data (a mismatch, a wrong fault-scenario read, a lock 
 
 **Verdict** (first line of the report, exit status of `report.py`):
 
-- **RED:** a wrong result, a mismatch (also of an integration test, unless accepted in `integrationtest-expected.json`), a new inconsistency, or a failed coverage census (incomplete, a negative control that passed or did not run, a missing census, unknown layer names; `docs/testing/coverage-census.md`). The run fails and no tag is pushed.
+- **RED:** a wrong result, a mismatch (also of an integration test, unless accepted in `integrationtest-expected.json`; of the imported corpus, unless accepted in `imported-expected.json`; any mismatch of the imported corpus's Go-vs-Go self-check), a new inconsistency, or a failed coverage census (incomplete, a negative control that passed or did not run, a missing census, unknown layer names; `docs/testing/coverage-census.md`). The run fails and no tag is pushed.
 - **INCOMPLETE:** a part did not run fully: skipped, failed to set up, missing, or with too few results (an empty `ab` workload, a sysbench workload × thread count without both sides, fewer than 18 lock cases). This is not a pass.
 - **REGRESSED:** compared with the last run or the baseline, an operator is no longer executable on tidb-rs, `unsupported` statements increased (for the integration tests: over the tests both runs ran; there also the reads skipped as `session diverged`), the new stack executed fewer statements of a workload both runs ran (strict round, `ab-strict-new.tsv`), or a sysbench B/A ratio dropped by more than 15%.
 - **GREEN:** otherwise.
@@ -112,6 +112,16 @@ tools/weekly/slowlog-expected.json`. The report adds a "Slow log & statements su
 writes `slowlog-match.json`.
 
 **TPC-H and ordering.** Q3, Q10 and Q18 end with `ORDER BY … LIMIT` on keys that can tie. Once tidb-rs runs them, ties may come back in a different order, or a different row may fall at the limit, and that would show as mismatches. When that happens, append the primary key to their `ORDER BY` in `tpch/queries.sql`, on both sides, so the order is total.
+
+**Imported corpus.** `tools/ab/workloads/imported/{expr,query,table}.sql` are written by
+`import_corpus.py` there from the vendored differential corpus (`tools/ab/corpus/ngaut-difftests`,
+#1006). The `ab` part runs each twice: Go against Go, where every statement must agree (a
+statement that does not is dropped in the importer's `excluded.tsv`, never accepted here), and
+against tidb-rs with `--new-stack=fallback`. There a `mismatch` is RED unless
+`imported-expected.json` lists it: per workload, keyed by `<template>: <query>` (the template is
+the corpus file, so the key survives a re-import that moves lines), with a one-line `reason` and
+the `issue` of the tidb-rs bug. A listed statement that matched, or did not run, is reported for
+removal (not a failure). `unsupported` (1235) is counted, not a failure.
 
 **Integration tests.** Only autocommit reads run on tidb-rs; a statement tidb-rs answers with
 1235 (`ER_NOT_SUPPORTED_YET`) is `unsupported`, counted and shown but not a failure, and

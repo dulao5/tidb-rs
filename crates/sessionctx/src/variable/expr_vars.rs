@@ -21,8 +21,10 @@ use std::sync::Arc;
 
 use tidb_types::datum::new_collation_string_datum;
 
+use super::names::TiDBCurrentTS;
 use super::session::SessionVars;
 use super::uservars::UserVars;
+use crate::stmtctx::{StmtCacheKey, StmtCacheValue};
 
 /// The `SessionVars` reads and writes of expression evaluation.
 // glue: N2 narrow interface over SessionVars (no Go counterpart)
@@ -46,6 +48,9 @@ pub trait ExprSessionVars {
     /// `vars.GetCharsetInfo` (`character_set_connection`, `collation_connection`).
     // glue: N2 narrow interface method
     fn get_charset_info(&self) -> (String, String);
+    /// `vars.StmtCtx.GetOrStoreStmtCache` (`StmtSafeTSCacheKey`, etc.).
+    // glue: N2 narrow interface method
+    fn get_or_store_stmt_cache(&self, key: StmtCacheKey, value: StmtCacheValue) -> StmtCacheValue;
     /// `vars.SetStringUserVar` (`builtinSetStringVarSig.evalString`).
     // glue: N2 narrow interface method
     fn set_string_user_var(&self, name: &str, str_val: &[u8], collation: &str) {
@@ -83,12 +88,20 @@ impl ExprSessionVars for SessionVars {
 
     // glue: N2 narrow interface
     fn get_system_var(&self, name: &str) -> (String, bool) {
+        if name.eq_ignore_ascii_case(TiDBCurrentTS) {
+            return (self.state.txn_ctx.start_ts.to_string(), true);
+        }
         SessionVars::get_system_var(self, name)
     }
 
     // glue: N2 narrow interface
     fn get_charset_info(&self) -> (String, String) {
         SessionVars::get_charset_info(self)
+    }
+
+    // glue: N2 narrow interface
+    fn get_or_store_stmt_cache(&self, key: StmtCacheKey, value: StmtCacheValue) -> StmtCacheValue {
+        self.stmt_ctx().get_or_store_stmt_cache(key, value)
     }
 
     // glue: N2 narrow interface

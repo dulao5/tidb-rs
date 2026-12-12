@@ -148,6 +148,11 @@ EOF
     if [ -n "$kv_config" ]; then
         kv_args=(--kv.config "$(cd "$(dirname "$kv_config")" && pwd)/$(basename "$kv_config")")
     fi
+    # PLAYGROUND_PD_BIN: a PD binary to use instead of the tiup component (weekly.yml sets it
+    # when the tiup mirror cannot serve the PD manifest).
+    if [ -n "${PLAYGROUND_PD_BIN:-}" ]; then
+        kv_args+=(--pd.binpath "$PLAYGROUND_PD_BIN")
+    fi
     echo "starting tiup playground $version tag=$tag offset=$offset tiflash=$tiflash kv_bin=$kv_bin (log: $log)"
     nohup tiup playground "$version" --tag "$tag" --db 1 --pd 1 --kv "$kv" --tiflash "$tiflash" \
         --kv.binpath "$kv_bin" ${kv_args[@]+"${kv_args[@]}"} --port-offset "$offset" --without-monitor \

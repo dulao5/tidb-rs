@@ -3125,3 +3125,142 @@ fn str4b_field_elt_format_weight_string_edge_cases() {
         Some(b"123\x00".as_slice())
     );
 }
+
+/// Regression / ruling pin for dulao5/tidb-rs#999 (D08.7 TIME8):
+/// `builtinTiDBBoundedStalenessSig.Clone` in Go TiDB v8.5.8 returns `&builtinTidbParseTsoSig{}`
+/// (causing `SELECT TIDB_BOUNDED_STALENESS(a, b) FROM t` to return bogus year-2245 timestamps).
+/// `tidb-rs` preserves `builtinTiDBBoundedStalenessSig` and its optional eval props on clone.
+#[test]
+fn tidb_bounded_staleness_clone_preserves_signature() {
+    use std::sync::Arc;
+    use tidb_base::Error;
+    use tidb_base::mysql::{TypeDatetime, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_kv::kv::{
+        Client, KvFuture, Oracle, Snapshot, Storage, Transaction, TsFuture, TxnOption,
+    };
+    use tidb_kv::version::{Version, new_version};
+    use tidb_parser::types::ETDatetime;
+    use tidb_sessionctx::exprctx::{OptPropKVStore, OptPropSessionVars};
+    use tidb_sessionctx::expropt::{
+        KVStorePropProvider, StaticExprSessionVars, new_session_vars_provider,
+    };
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::time::{from_date, new_time};
+
+    struct FixedSafeTsStore(u64);
+    impl Oracle for FixedSafeTsStore {
+        fn get_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Ok(1) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Ok(1) })
+        }
+    }
+    impl Storage for FixedSafeTsStore {
+        fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+            unreachable!()
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            unreachable!()
+        }
+        fn close(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "mock".to_owned()
+        }
+        fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+            Box::pin(async { Ok(new_version(1)) })
+        }
+        fn name(&self) -> String {
+            "mock".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mock".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            self.0
+        }
+    }
+
+    // 2023-11-14 22:13:20.000 UTC -> 1_700_000_000_000 ms << 18
+    let safe_ts: u64 = 1_700_000_000_000u64 << 18;
+    let store: Arc<dyn Storage> = Arc::new(FixedSafeTsStore(safe_ts));
+    let kv_prov = Arc::new(KVStorePropProvider(Arc::new(move || Arc::clone(&store))));
+    let vars_prov = Arc::new(new_session_vars_provider(Arc::new(
+        StaticExprSessionVars::with_defaults(),
+    )));
+    let ev = es::new_eval_context(vec![
+        es::with_location(Some(tidb_base::gostd::time::utc())),
+        es::with_optional_property(vec![kv_prov, vars_prov]),
+    ]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+
+    let dt_ft = new_field_type(TypeDatetime);
+    let col = |idx: isize| {
+        Expr::Column(tidb_expression::column::Column {
+            index: idx,
+            unique_id: idx as i64 + 1,
+            ret_type: Arc::new(dt_ft.clone()),
+            ..Default::default()
+        })
+        .into_ref()
+    };
+
+    let orig = new_function_base(
+        &*ctx,
+        ast::TiDBBoundedStaleness,
+        new_field_type(TypeUnspecified),
+        vec![col(0), col(1)],
+    )
+    .unwrap();
+    let cloned = Arc::new((*orig).clone());
+
+    let orig_sf = orig.as_scalar_function().unwrap();
+    let cloned_sf = cloned.as_scalar_function().unwrap();
+    assert_eq!(orig_sf.function.sig.name, "builtinTiDBBoundedStalenessSig");
+    assert_eq!(
+        cloned_sf.function.sig.name, "builtinTiDBBoundedStalenessSig",
+        "cloned expression must keep builtinTiDBBoundedStalenessSig (#999)"
+    );
+    let props = cloned_sf.function.required_optional_eval_props();
+    assert!(props.contains(OptPropSessionVars));
+    assert!(props.contains(OptPropKVStore));
+
+    let mut chk = new_chunk_with_capacity(&[dt_ft.clone(), dt_ft], 1);
+    chk.append_time(
+        0,
+        new_time(from_date(2023, 11, 14, 22, 13, 10, 0), TypeDatetime, 0),
+    );
+    chk.append_time(
+        1,
+        new_time(from_date(2023, 11, 14, 22, 13, 30, 0), TypeDatetime, 0),
+    );
+
+    let st = EvalState::new();
+    for vec_mode in [false, true] {
+        for (label, expr) in [("orig", &orig), ("cloned", &cloned)] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, expr, ETDatetime, &chk, &mut out,
+            )
+            .unwrap();
+            assert!(!out.is_null(0));
+            assert_eq!(
+                String::from_utf8(out.get_time(0).string()).unwrap(),
+                "2023-11-14 22:13:20.000",
+                "{label} vec={vec_mode}: cloned TIDB_BOUNDED_STALENESS must return bounded safeTS, not year 2245"
+            );
+        }
+    }
+}

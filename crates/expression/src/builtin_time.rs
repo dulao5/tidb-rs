@@ -2446,3 +2446,32 @@ pub fn get_expression_fsp(ctx: &dyn BuildContext, expr: &ExprRef) -> Result<isiz
     let eval_ctx = ctx.get_eval_ctx();
     Ok(warp_expr.get_type(&*eval_ctx).get_decimal().min(MaxFsp))
 }
+
+/// convertTimeToMysqlTime converts a `gostd::time::Time` into `tidb_types::time::Time` with
+/// `fsp` rounding or truncation.
+// go: convertTimeToMysqlTime L1
+pub(crate) fn convert_time_to_mysql_time(
+    t: &tidb_base::gostd::time::Time,
+    fsp: isize,
+    round_mode: tidb_types::mydecimal::RoundMode,
+) -> Result<tidb_types::time::Time, Error> {
+    let (tr, err) = if round_mode == tidb_types::mydecimal::MODE_TRUNCATE {
+        tidb_types::time::truncate_frac(t, fsp)
+    } else {
+        tidb_types::time::round_frac(t, fsp)
+    };
+    err?;
+    Ok(tidb_types::time::new_time(
+        tidb_types::time::from_go_time(&tr),
+        mysql::TypeDatetime,
+        fsp,
+    ))
+}
+
+/// getTimeZone returns the session time zone from `ctx` (falling back to `local()` if unset).
+// go: getTimeZone L1
+pub(crate) fn get_time_zone(
+    ctx: &dyn EvalContext,
+) -> std::sync::Arc<tidb_base::gostd::time::Location> {
+    crate::context::location(ctx)
+}

@@ -1070,3 +1070,35 @@ rationale = "Reproducible runtime panic in Go v8.5.8 when evaluating WEIGHT_STRI
 approver = "zhigang-du"
 approved = "2026-12-10"
 reopen = "Upstream rejects negative FieldLen in WEIGHT_STRING without panicking and the baseline upgrades to include the fix (divergence disappears or error code aligns, update/delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- IndexMergeReaderExecutor ORDER BY + LIMIT > 1024 silent truncation (D12.11, #988) ----
+
+[[ruling]]
+id = "R72"
+name = "index-merge-order-by-limit-over-1024-heap-cap"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/index_merge_core.rs::order_by_union_core_preserves_over_1024_rows_regression_988"
+source = "#988 (upstream-pitfall, go-bug-fixed); specs/D12.11-index-merge-exec/spec.md §11; Constitution Art. 9.3 (Maya confirmed wrong rows 2026-12-09); owner approved 2026-12-10 (Raft decisions page pt_4647133f, all as recommended)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), indexMergeProcessWorker.NewHandleHeap (pkg/executor/index_merge_reader.go:1077) sets `requiredCnt = min(1024, pushedLimit.Count + pushedLimit.Offset)` with the comment 'Pre-allocate up to 1024 to avoid oom', conflating initial slice pre-allocation with the logical top-K heap size cap. Any IndexMerge Union query with ORDER BY and pushed LIMIT/OFFSET where OFFSET + COUNT > 1024 silently truncates results (e.g. LIMIT 1200 returns 1024 rows; LIMIT 100 OFFSET 1000 returns 24 rows; LIMIT 10 OFFSET 1024 returns 0 rows). tidb-rs caps only initial Vec pre-allocation at min(1024, offset+count) while keeping the full logical top-K limit `offset.saturating_add(count)` and charging every heap entry, handle, and index chunk to MemoryTracker (returning 8175 on memory quota exceed instead of silent row loss). Resource-behaviour note: heap memory upper bound changes from <= 1024 entries in Go v8.5.8 to up to `offset + count` entries bounded dynamically by `MemoryTracker` / `tidb_mem_quota_query`."
+rationale = "Reproducible silent wrong-result truncation bug in Go TiDB v8.5.8 whenever IndexMerge Union with ORDER BY has OFFSET + COUNT > 1024 (Constitution Art. 1.2 & Art. 9.3); MemoryTracker accounting preserves OOM safety without dropping rows."
+approver = "zhigang-du"
+approved = "2026-12-10"
+reopen = "Upstream fixes NewHandleHeap in pkg/executor/index_merge_reader.go:1077 to separate pre-allocation from logical requiredCnt and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- TIDB_BOUNDED_STALENESS Clone() copy-paste typo bug (D08.7 TIME8, #999) ----
+
+[[ruling]]
+id = "R74"
+name = "tidb-bounded-staleness-clone-preserves-sig"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::tidb_bounded_staleness_clone_preserves_signature"
+source = "#999 (upstream-pitfall, go-bug-fixed); specs/D08.7-time-funcs/spec.md §20; Constitution Art. 9.3 (Maya confirmed 2026-12-09 & 2026-12-11; reviewer reproduced independently on 3-TiKV cluster); owner approved 2026-12-10 (Raft decisions page pt_4647133f, item A incl. #999, all as recommended)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinTiDBBoundedStalenessSig.Clone (pkg/expression/builtin_time.go:6787-6791) constructs `&builtinTidbParseTsoSig{}` instead of `&builtinTiDBBoundedStalenessSig{}`. Reproduced live on Go TiDB v8.5.8 (8.0.11-TiDB-v8.5.8): `SELECT id, TIDB_BOUNDED_STALENESS(a, b) FROM t ORDER BY id` returns bogus year-2245 timestamps (`2245-11-06 05:29:19.552000`, 0 warnings) under both vectorized (`tidb_enable_vectorized_expression = 1`) and row (`= 0`) modes, under both `tidb_projection_concurrency = 4` and `= 1`, and on `PREPARE`/`EXECUTE` plan-cache hits (`@@last_plan_from_cache = 1`), because cloning mutates the function into `TIDB_PARSE_TSO` and interprets the DATETIME column as a 64-bit TSO. `AS OF TIMESTAMP` evaluates the AST directly via `CalculateAsOfTsExpr` (`pkg/sessiontxn/staleread/util.go:36-67`) before cloning (and prepared `AS OF TIMESTAMP TIDB_BOUNDED_STALENESS(?, ?)` fails at prepare time with ERROR 8135), so no wrong read timestamp reaches TiKV. tidb-rs keeps `clone_from_base` preserving `builtinTiDBBoundedStalenessSig` and its optional eval props."
+rationale = "Reproducible wrong-rows bug on every SQL projection and plan-cache path in Go TiDB v8.5.8 with no TiKV interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-10"
+reopen = "Upstream fixes builtinTiDBBoundedStalenessSig.Clone in builtin_time.go:6788 to construct &builtinTiDBBoundedStalenessSig{} and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

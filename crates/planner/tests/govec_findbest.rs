@@ -981,33 +981,6 @@ fn first_diff(a: &Value, b: &Value, path: String) -> Option<String> {
     }
 }
 
-/// Exact SQL for the single `findbest` record affected by upstream-pitfall #989:
-/// Go's `mergeInAndNotEQLists` (`pkg/planner/core/rule_predicate_simplification.go:175`) checks
-/// `*Column` pointer equality (`iCol == jCol`), which breaks after `ProjectionEliminator`'s
-/// `resolveColumnAndReplace` clones `*Column` per expression (`pkg/planner/core/rule/util/misc.go:55`),
-/// leaving a redundant `Selection(ne(test.t2.a, 5))` on `IndexRangeScan`. `tidb-rs` compares
-/// `UniqueID` (`specs/D09.14-logical-operators/spec.md:86`) and simplifies the redundant `NE`.
-const KNOWN_DIFF_989_SQL: &str = "SELECT s.d, 's2', d * 2 FROM (SELECT a, b, c, d, e FROM t2 WHERE (d = 2 OR d = 1) AND a < 4 ORDER BY c DESC) s WHERE a != 5 AND a IN (1, 3, 2) LIMIT 1";
-
-fn is_known_diff_989(sql: &str, go: &Value, rust: &Value) -> bool {
-    if sql != KNOWN_DIFF_989_SQL {
-        return false;
-    }
-    let go_lu = &go["plan"]["children"][0]["children"][0];
-    let rust_lu = &rust["plan"]["children"][0]["children"][0];
-    go_lu["tp"] == "IndexLookUp"
-        && rust_lu["tp"] == "IndexLookUp"
-        && go_lu["idx"]["tp"] == "Selection"
-        && go_lu["idx"]["conds"] == json!(["ne(test.t2.a, 5)"])
-        && go_lu["idx"]["children"][0]["tp"] == "IndexRangeScan"
-        && rust_lu["idx"]["tp"] == "IndexRangeScan"
-        && go_lu["idx"]["children"][0]["access"] == rust_lu["idx"]["access"]
-        && go_lu["idx"]["children"][0]["ranges"] == rust_lu["idx"]["ranges"]
-        && go_lu["tbl"]["children"][0]["conds"] == rust_lu["tbl"]["children"][0]["conds"]
-        && rust["plan_id"].as_i64().map(|n| n + 2) == go["plan_id"].as_i64()
-        && go["w"] == rust["w"]
-}
-
 #[test]
 fn govec_findbest() {
     let mut s = String::new();
@@ -1020,7 +993,6 @@ fn govec_findbest() {
     let mut tables: Option<Arc<Tables>> = None;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
-    let mut known_diff_989_hits = 0usize;
     let (mut diffs, mut unparsed, mut vs1_index) = (Vec::new(), Vec::new(), Vec::new());
     let (mut vs1_records, mut vs1_equal) = (0usize, 0usize);
     let mut go_index = 0usize;
@@ -1107,8 +1079,6 @@ fn govec_findbest() {
             if src == "sys/vs1" {
                 vs1_equal += 1;
             }
-        } else if is_known_diff_989(sql, out, &got) {
-            known_diff_989_hits += 1;
         } else {
             diffs.push(format!(
                 "{op} {sql}: {}",
@@ -1119,7 +1089,7 @@ fn govec_findbest() {
     collate::set_new_collation_enabled_for_test(true);
     assert_eq!(records as u64, header["records"].as_u64().unwrap());
     eprintln!(
-        "findbest: {records} records, equal to Go {counts:?}, known_diff_989={known_diff_989_hits}, blocked {blocked:?} (Go plans an index reader in {go_index}), {} not parsed, {} differences",
+        "findbest: {records} records, equal to Go {counts:?}, blocked {blocked:?} (Go plans an index reader in {go_index}), {} not parsed, {} differences",
         unparsed.len(),
         diffs.len()
     );
@@ -1129,10 +1099,6 @@ fn govec_findbest() {
     assert!(
         vs1_index.is_empty(),
         "statements of the first slice on sbtest1 stop at an index reader in Go: {vs1_index:?}"
-    );
-    assert_eq!(
-        known_diff_989_hits, 1,
-        "expected exact #989 hit count; remove pin once D09.14 #989 is resolved"
     );
     assert!(diffs.is_empty(), "{} differences", diffs.len());
     assert_eq!(

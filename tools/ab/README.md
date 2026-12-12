@@ -137,6 +137,16 @@ and USE also run on B so both sessions stay in sync. SELECT-like statements also
 prepared statements without parameters unless `--no-prepared`. Examples:
 `workloads/constants.sql` (no data needed), `workloads/sample.sql` (setup section).
 
+`workloads/imported/{expr,query,table}.sql` (#1006): statements of a public differential corpus
+(`corpus/ngaut-difftests`, Apache-2.0, see its `NOTICE.md`), written by
+`workloads/imported/import_corpus.py` (stdlib Python; re-run it after changing it or
+`excluded.tsv`, `--check` tells whether the files are current; it prints how many statements it
+dropped and why). `expr.sql`: scalar expressions as `SELECT <expr>`; `query.sql`: table-less
+SELECTs, including those of the parser-only inputs that run on an empty database; `table.sql`:
+the table scripts in order, each in its own database `ab_imported_<script>`, writes in setup
+sections and reads in test sections. Each statement's template is its corpus file. The weekly
+`ab` part runs them Go against Go and against `--new-stack=fallback` (`tools/weekly/README.md`).
+
 Prepared statements with parameters: each `-- ab:execute PARAMS` comment line right before a
 SELECT-like statement (test section) adds one EXECUTE of it with that parameter list, one value
 per `?`, comma-separated, each bound with its own binary type: `42` / `-7` signed 64-bit
@@ -333,7 +343,8 @@ reason / `blocked-by` block), `error` (sent to B, no route attributable) or `ski
 to B). The route comes from tidb-rs's route trace: start tidb-rs with `--route-trace` and pass
 its status address as `--b-status host:port` (without it every statement B ran is `error`).
 `--census-layer` names the layer (`integrationtest`, `workload`, `workload-strict`, `tpch`,
-`tpch-fallback`, `tpcc`, `tpcc-fallback`, `tpcc-strict`; default by subcommand); unknown names are refused. A negative control (`SELECT 'negative
+`tpch-fallback`, `tpcc`, `tpcc-fallback`, `tpcc-strict`, `tiflash-fallback`, `tiflash-strict`,
+`imported-fallback`; default by subcommand); unknown names are refused. A negative control (`SELECT 'negative
 control'`, B's answer falsified) runs last and must be judged a mismatch. Output:
 `census.tsv`, `census-summary.tsv`, `census-reasons.tsv`. If the four paths do not add up to the
 statements given (INCOMPLETE CENSUS) or the negative control passed / did not run, `ab` exits 3.

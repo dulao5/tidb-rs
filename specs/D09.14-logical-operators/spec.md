@@ -83,7 +83,7 @@ VS1 的清单是按函数名挑的（plan §3.3，精度约 ±20%）。逐个确
 ## 4. 与 Go 的已知差异
 
 1. **IN 内置函数（D08.9）**：IN 的函数类没有移植，tidb-rs 不能新建或折叠 `in(...)`。影响三处：谓词简化重建 `a != c AND a IN (...)` 中的 IN 列表（tidb-rs 返回错误）、常量传播把 `a = c AND a IN (...)` 折叠成常量（tidb-rs 保留原条件）、投影的列替换在 IN 上重建函数（tidb-rs 保留条件不下推）。govec 中这 16 步按 D08.9 边界计数并钉住。路由上，含 IN 的查询要在 IN 移植前回退到 PoC（VS1-21 / VS1-24 处理）。
-2. **谓词简化中列的比较**：Go 用 `*Column` 指针相等（`iCol == jCol`）和 cascades 的 `Column.Equals`。Rust 的 `Expr::Column` 按值持有列，没有指针身份，改为比较 `UniqueID`（L2）。Go 的表达式改写把 schema 中同一个 `*Column` 放进每一处引用，所以两者在改写后的计划上一致；只有某个前面的改写复制过列时才可能不同。govec 未见差异。
+2. **谓词简化中列的比较**（`#989` 选 (a) `go-bug-kept`）：Go 在 `mergeInAndNotEQLists`（`rule_predicate_simplification.go:175`）用 `*Column` 指针相等（`iCol == jCol`），在 `unsatisfiable`（`:220`）用 `Column.Equals`。Rust 为 `Column` 增加 `ptr_identity: u64`（`0` 表示来自 schema 的规范 `*Column` 指针；在 Go 显式调 `Column.Clone()` 生成新指针的 `resolveColumnAndReplace` / `setExprColumnInOperand` 处调 `detach_ptr_identity()` 分配唯一非零 id），`merge_in_and_not_eq_lists` 用 `same_column_ptr` 保持与 Go `iCol == jCol` 一致的计划与 EXPLAIN / plan digest，`unsatisfiable` 保持 `UniqueID` 比较。
 3. **`LogicalSelection.DeriveTopN`**：只在子节点是窗口算子时才有动作。VS1-23 时窗口算子（D09.4）还不能出现在树中，这一分支是边界桩（L2）；#725 移植了 `windowIsTopN` / `checkPartitionBy`，改为 L1，见 [D09.11 spec](../D09.11-topn-derive/spec.md)。
 4. **`Conds2TableDual` 的 schema**：Go 让 dual 和原来的子节点共享同一个 `*Schema`，Rust 复制一份。共享的 schema 在两者同时在树中时不会被写（M-FT 审计第 5 条）。
 
