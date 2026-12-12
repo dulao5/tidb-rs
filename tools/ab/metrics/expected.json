@@ -1,5 +1,5 @@
 {
-  "_comment": "Tolerated differences between Go TiDB's and tidb-rs's /metrics (metrics_parity.py). Each entry covers the differences whose family matches the glob `family`, optionally only of the listed `kinds`, whose detail the regex `match` finds, in the listed `rounds`; `reason` is one line. A difference no entry covers fails the run (exit 1). An entry that cites an issue goes when the issue is fixed; unused entries are listed in the output. The first entries were sorted from weekly run 48791796133 (PR #1009).",
+  "_comment": "Tolerated differences between Go TiDB's and tidb-rs's /metrics (metrics_parity.py). Each entry covers the differences whose family matches the glob `family`, of the listed `kinds` (required), whose detail the regex `match` finds, in the listed `rounds`; `reason` is one line. A difference no entry covers fails the run (exit 1). An entry that cites an issue goes when the issue is fixed; unused entries are listed in the output. The first entries were sorted from weekly run 48791796133, then checked against run 48913481681 (PR #1009).",
   "allow": [
     {
       "family": "go_*",
@@ -38,6 +38,11 @@
     },
     {
       "family": "tidb_server_plan_cache_*",
+      "kinds": [
+        "delta",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "tidb-rs"
       ],
@@ -72,20 +77,6 @@
       "reason": "Not exposed by tidb-rs yet: #1011."
     },
     {
-      "family": "tidb_server_slow_query_cop_duration_seconds",
-      "kinds": [
-        "missing_on_b"
-      ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
-    },
-    {
-      "family": "tidb_server_slow_query_wait_duration_seconds",
-      "kinds": [
-        "missing_on_b"
-      ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
-    },
-    {
       "family": "tidb_sli_tikv_read_throughput",
       "kinds": [
         "missing_on_b"
@@ -93,11 +84,11 @@
       "reason": "Not exposed by tidb-rs yet: #1011."
     },
     {
-      "family": "resource_manager_client_token_request_*",
+      "family": "tidb_domain_infoschema_v2_cache*",
       "kinds": [
         "missing_on_b"
       ],
-      "reason": "Go's resource-control client (RU tokens from PD); tidb-rs has none (#129): #1011."
+      "reason": "Go's infoschema v2 table-cache hook (sieveStatusHookImpl, pkg/infoschema/metrics.go); tidb-rs installs the empty hook (crates/infoschema/src/sieve.rs), so it exposes none of the three families: #1011."
     },
     {
       "family": "tidb_tikvclient_replica_selector_failure_counter",
@@ -108,6 +99,11 @@
     },
     {
       "family": "tidb_server_handle_query_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "tidb-rs"
       ],
@@ -115,6 +111,11 @@
     },
     {
       "family": "tidb_server_query_statement_rpc_count",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "tidb-rs"
       ],
@@ -122,6 +123,11 @@
     },
     {
       "family": "tidb_executor_statement_total",
+      "kinds": [
+        "delta",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "tidb-rs"
       ],
@@ -129,6 +135,11 @@
     },
     {
       "family": "tidb_session_compile_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "tidb-rs"
       ],
@@ -136,6 +147,11 @@
     },
     {
       "family": "tidb_session_transaction_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "tidb-rs"
       ],
@@ -154,6 +170,11 @@
     },
     {
       "family": "tidb_server_handle_query_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
       "match": "sql_type=\"(Set|Use)\"",
       "rounds": [
         "strict"
@@ -162,6 +183,11 @@
     },
     {
       "family": "tidb_server_query_statement_rpc_count",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
       "match": "sql_type=\"(Set|Use)\"",
       "rounds": [
         "strict"
@@ -170,6 +196,11 @@
     },
     {
       "family": "tidb_server_plan_cache_*",
+      "kinds": [
+        "delta",
+        "series_only_a",
+        "series_only_b"
+      ],
       "rounds": [
         "strict"
       ],

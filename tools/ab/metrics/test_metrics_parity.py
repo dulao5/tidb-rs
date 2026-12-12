@@ -126,6 +126,34 @@ class CompareTest(unittest.TestCase):
                               a_end=a_end)
         self.assertEqual(diffs, [])
 
+    def test_state_gauge_that_kept_its_value_is_no_difference(self):
+        # Weekly run 48913481681: go_memstats_mspan_sys_bytes changed in only one of Go's two
+        # self-check windows, process_open_fds on Go but not on tidb-rs. When a state gauge
+        # changes is not set by the workload; only a series the other side lacks counts.
+        diffs, _ = mp.compare(page(A_BEFORE), page(A_AFTER), page(A_BEFORE), page(A_BEFORE.replace(
+            "go_goroutines 610", "go_goroutines 640")))
+        self.assertNotIn("go_goroutines", {f for _, f, _ in diffs})
+        diffs, _ = mp.compare(page(A_BEFORE), page(A_BEFORE), page(A_BEFORE), page(A_AFTER))
+        self.assertNotIn("go_goroutines", {f for _, f, _ in diffs})
+        # A label-value tuple the other side does not have is still reported.
+        labelled = "# TYPE g gauge\ng{k=\"x\"} 1\n"
+        diffs, _ = mp.compare(page(A_BEFORE + labelled), page(A_AFTER + labelled.replace("1", "2")),
+                              page(A_BEFORE + "# TYPE g gauge\n"),
+                              page(A_AFTER + "# TYPE g gauge\ng{k=\"y\"} 2\n"))
+        self.assertIn(("series_only_a", "g", '{k="x"}'), diffs)
+        self.assertIn(("series_only_b", "g", '{k="y"}'), diffs)
+
+    def test_delta_gauge_is_compared_by_its_moves(self):
+        # tidb_server_connections is a delta family: that it moved on one side only counts.
+        a_after = A_AFTER.replace('tidb_server_connections{resource_group="default"} 1',
+                                  'tidb_server_connections{resource_group="default"} 2')
+        diffs, _ = mp.compare(page(A_BEFORE), page(a_after), page(A_BEFORE), page(A_AFTER))
+        self.assertIn(("series_only_a", "tidb_server_connections", '{resource_group="default"}'), diffs)
+
+    def test_idle_window_outlasts_the_background_timers(self):
+        # A periodic timer fires in any window longer than its period.
+        self.assertGreaterEqual(mp.BACKGROUND_PERIOD, 30.0)  # Go's sysvar cache rebuild
+
     def test_unmoved_family_only_on_a_is_information(self):
         b = drop(A_BEFORE, "tidb_ddl_worker")
         b_after = drop(A_AFTER, "tidb_ddl_worker")
@@ -216,12 +244,13 @@ class ExpectedTest(unittest.TestCase):
         self.check_rejected({"family": "go_*", "reason": "r", "typo": 1}, "unknown keys")
         self.check_rejected({"reason": "r"}, "no family")
         self.check_rejected({"family": "x", "reason": "r", "match": "("}, "bad match regex")
+        self.check_rejected({"family": "x", "reason": "r"}, "needs kinds")
 
     def test_matching(self):
         entries = [
             {"family": "go_*", "kinds": ["missing_on_b"], "reason": "runtime"},
-            {"family": "tidb_server_plan_cache_*", "match": r'type="prepared"', "rounds": ["tidb-rs"],
-             "reason": "no plan cache"},
+            {"family": "tidb_server_plan_cache_*", "kinds": ["delta"], "match": r'type="prepared"',
+             "rounds": ["tidb-rs"], "reason": "no plan cache"},
         ]
         self.assertEqual(mp.allowed_by(entries, "tidb-rs", "missing_on_b", "go_gc_cycles_total", ""), 0)
         self.assertIsNone(mp.allowed_by(entries, "tidb-rs", "help", "go_gc_cycles_total", ""))

@@ -65,12 +65,24 @@ counters it would move (errors, statement types) would otherwise hide the real o
 weekly run the prototype answered 1235 to `SHOW DATABASES`, `SHOW TABLES`, `SET @v = 1` and
 `SLEEP()`; the strict tidb-rs to `SLEEP()`.
 
-On each side: a scrape, an idle window (`--idle`, 10 s), a scrape, the workload, `--settle` (2 s),
+On each side: a scrape, an idle window (`--idle`, 35 s), a scrape, the workload, `--settle` (2 s),
 a scrape. A series that moved in either side's idle window is **background** (Go's internal
-sessions, its scrape counter, process and runtime gauges, TSO and region-cache upkeep) and is left
-out of the round on both sides. After B's run A is scraped once more: a family B has counts as
-one A has when A has it by then (Go registers some families lazily, e.g. a client-go gauge that
-appeared between Go's two windows of the first self-check).
+sessions, its scrape counter, TSO and region-cache upkeep, its timers) and is left out of the
+round on both sides. The idle window is longer than the longest Go timer that moves a compared
+family (`BACKGROUND_PERIOD`, 30 s: the sysvar cache rebuild, `pkg/domain/domain.go:2041`; the
+log-backup advancer ticks every 12 s), so each such timer fires in it at least once. With the
+earlier 10 s window weekly run 48913481681 saw `tidb_domain_load_sysvarcache_total`
+move in only one of Go's two self-check windows, and the advancer tick in Go's strict window only.
+
+A gauge outside the delta families samples a state (memory, open files, goroutines, cache sizes);
+when it changes is not set by the workload. For such a gauge a series counts as only on one side
+when the other side does not have the series at all, not when it merely kept its value (the same
+run saw `go_memstats_mspan_sys_bytes` change in one self-check window, and `process_open_fds`
+change on Go but not on tidb-rs).
+
+After B's run A is scraped once more: a family B has counts as one A has when A has it by then
+(Go registers some families lazily, e.g. a client-go gauge that appeared between Go's two windows
+of the first self-check).
 
 ## What is compared
 
@@ -80,7 +92,7 @@ For every family the workload moved on A, or moved on B when A has the family:
 |---|---|
 | `missing_on_b` | the workload moved the family on A; B does not have it |
 | `type`, `help`, `label_names` | the family's type, help text or label names (without `le` / `quantile`) differ |
-| `series_only_a`, `series_only_b` | a label-value tuple the workload moved on one side only |
+| `series_only_a`, `series_only_b` | a label-value tuple the workload moved on one side only (for a gauge outside `DELTA_FAMILIES`: one the other side does not have) |
 | `delta` | for the deterministic families of `DELTA_FAMILIES` (statements, commands, errors, disconnections, connections, plan cache, expensive executors): a series moved by another amount |
 | `count` | for every histogram and summary: its `_count` moved by another amount (sums and buckets are not compared) |
 | `outcome` | a workload statement ended differently |
@@ -102,8 +114,9 @@ counted as differences.
 {"family": "go_*", "kinds": ["missing_on_b"], "reason": "..."}
 ```
 
-`family` is a glob; `kinds`, `match` (a regex searched in the detail, e.g.
-`type=\"StmtExecute\"`) and `rounds` narrow an entry. Every difference no entry covers is
+`family` is a glob and `kinds` the kinds of difference it covers (required, so that an entry
+for one kind does not hide another, such as the family going missing); `match` (a regex searched
+in the detail, e.g. `type=\"StmtExecute\"`) and `rounds` narrow it further. Every difference no entry covers is
 printed as `NEW:` and saved under `new_differences`; entries that covered nothing are printed as
 unused, so they can be removed. A real difference in tidb-rs is fixed, or filed as an issue and
 listed here citing it.

@@ -10,7 +10,7 @@ family. See README.md next to this file.
     tools/ab/metrics/metrics_parity.py --a 127.0.0.1:27000 --a-status 127.0.0.1:33080 \
         --b 127.0.0.1:27001 --b-status 127.0.0.1:10081 \
         [--b-strict 127.0.0.1:27002 --b-strict-status 127.0.0.1:10082] \
-        [--expected expected.json] [--json out.json] [--dump-dir DIR] [--idle 10]
+        [--expected expected.json] [--json out.json] [--dump-dir DIR] [--idle 35]
 
 Rounds: `self-check` (A against A: the harness itself; it must report nothing), `tidb-rs` (A
 against B) and, with --b-strict, `strict` (A against a tidb-rs started with --new-stack=strict).
@@ -25,7 +25,13 @@ Compared per family that a round's workload moved on A (or moved on B, when A ha
 - families B has and A does not are reported; families only A has, that the workload did not
   move, are listed for information.
 Series that moved while nothing ran (an idle window of --idle seconds on each side, before its
-run: Go's background sessions, its scrape counter, the process and runtime gauges) are left out.
+run: Go's background sessions and timers, its scrape counter) are left out. The idle window is
+longer than Go's longest background timer the workload's families can see (BACKGROUND_PERIOD), so
+each of those timers fires in it at least once.
+
+A gauge outside DELTA_FAMILIES samples a state (memory, open files, goroutines, cache sizes): when
+it changes is not set by the workload. For such a gauge, a series counts as only on one side when
+the other side does not have it at all, not when it merely did not change there.
 
 Every difference is a line `<round> <kind> <family> <detail>`; expected.json allow-lists the
 tolerated ones, each with a one-line reason.
@@ -66,6 +72,14 @@ SLOW_SLEEP = 0.5
 # KILL QUERY: the victim sleeps this long; the killer waits KILL_AFTER seconds first.
 KILL_SLEEP, KILL_AFTER = 5, 1.0
 ER_NOT_SUPPORTED_YET = 1235
+# Seconds: the longest period of a Go background timer that moves a family a round may compare.
+# Go v8.5.8 rebuilds its sysvar cache every 30 s (pkg/domain/domain.go:2041, counted in
+# tidb_domain_load_sysvarcache_total); the log-backup advancer ticks every 12 s
+# (br/pkg/streamhelper/config/command_conf.go:37, tidb_log_backup_advancer_tick_duration_sec). A
+# periodic timer fires at least once in any window longer than its period, so an idle window of
+# BACKGROUND_PERIOD plus a margin sees every one of them, and their series are masked as background.
+BACKGROUND_PERIOD = 30.0
+IDLE_MARGIN = 5.0
 
 # Families whose value changes are compared series by series: those a deterministic workload
 # moves by the same amount on any server that behaves like Go (statements, commands, errors,
@@ -258,10 +272,14 @@ def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=
             if fa[attr] != fb[attr]:
                 diffs.append((kind, fam, f"A: {fa[attr]!r} / B: {fb[attr]!r}"))
         ka, kb = a_moved.get(fam, set()), b_moved.get(fam, set())
+        # A state gauge (see the module doc): a series is one side's only when the other lacks it.
+        state = fa["type"] == "gauge" and fam not in DELTA_FAMILIES
         for k in sorted(ka - kb):
-            diffs.append(("series_only_a", fam, render(k)))
+            if not (state and k in fb["series"]):
+                diffs.append(("series_only_a", fam, render(k)))
         for k in sorted(kb - ka):
-            diffs.append(("series_only_b", fam, render(k)))
+            if not (state and k in fa["series"]):
+                diffs.append(("series_only_b", fam, render(k)))
         hist = fa["type"] in ("histogram", "summary")
         if hist or fam in DELTA_FAMILIES:
             for k in sorted(ka & kb):
@@ -307,8 +325,10 @@ ENTRY_KEYS = {"family", "kinds", "match", "rounds", "reason"}
 
 
 def load_expected(path):
-    """The allow-list entries of expected.json. Each has a family glob, a one-line reason and
-    optionally the kinds, a regex searched in the detail, and the rounds it covers."""
+    """The allow-list entries of expected.json. Each has a family glob, the kinds it covers, a
+    one-line reason and optionally a regex searched in the detail and the rounds it covers. The
+    kinds are required: an entry for one kind of difference must not hide another kind (a
+    family that goes missing, a changed help text) in the same family."""
     with open(path) as f:
         doc = json.load(f)
     entries = doc.get("allow", [])
@@ -323,6 +343,8 @@ def load_expected(path):
         reason = e.get("reason", "")
         if not reason.strip() or "\n" in reason:
             problems.append(f"{where}: needs a one-line reason")
+        if not e.get("kinds"):
+            problems.append(f"{where}: needs kinds")
         for k in e.get("kinds", []):
             if k not in KINDS:
                 problems.append(f"{where}: unknown kind {k!r}")
@@ -663,7 +685,8 @@ def main():
     ap.add_argument("--expected", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "expected.json"))
     ap.add_argument("--json", help="write the results here")
     ap.add_argument("--dump-dir", help="keep every scraped page here (gzipped)")
-    ap.add_argument("--idle", type=float, default=10.0, help="seconds of the idle window before each run")
+    ap.add_argument("--idle", type=float, default=BACKGROUND_PERIOD + IDLE_MARGIN,
+                    help="seconds of the idle window before each run (longer than BACKGROUND_PERIOD)")
     ap.add_argument("--settle", type=float, default=2.0, help="seconds between a run's end and its scrape")
     ap.add_argument("--no-self-check", action="store_true", help="skip the A-against-A round")
     args = ap.parse_args()
