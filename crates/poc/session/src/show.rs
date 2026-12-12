@@ -183,11 +183,13 @@ pub(crate) fn show_variables(
         rows.push(vec![Value::from(name), Value::from(val)]);
     }
 
-    Ok(ResultSet {
+    let mut rs = ResultSet {
         columns: vec![name_col, val_col],
         rows,
         warnings: 0,
-    })
+    };
+    crate::apply_select_limit_to_show(&mut rs, vars.select_limit);
+    Ok(rs)
 }
 
 pub(crate) fn validate_where_columns(e: &ShowExpr) -> Result<(), SqlError> {

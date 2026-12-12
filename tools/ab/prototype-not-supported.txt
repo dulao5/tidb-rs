@@ -83,7 +83,7 @@ reading column '.*' of type .* \(TIMESTAMP/ENUM/SET/BIT/JSON/\.\.\. are not supp
 reading the virtual generated column '.*'
 returning value .*
 setting system variable '.*'
-sql_select_limit other than 18446744073709551615 \(the prototype applies no select limit\)
+sql_select_limit on a statement the prototype runs
 subqueries
 table `.*` has a clustered non\-integer primary key \(common handle\)
 table `.*` is a temporary table

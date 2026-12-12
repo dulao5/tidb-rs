@@ -44,18 +44,6 @@
    "table/recursive_cte: with recursive reach as (select 1 as n union select e.dst from edges e join reach r on e.src = r.n) select n from reach order by n": {
     "reason": "result column table name is the CTE name, Go reports the recursive part's alias",
     "issue": "#1025"
-   },
-   "table/sql_select_limit_uint: select @@sql_select_limit limit 1": {
-    "reason": "SET sql_select_limit other than the maximum is refused with 1235, so later reads differ",
-    "issue": "#1022"
-   },
-   "table/sql_select_limit_uint: select a from sql_select_limit_uint order by a": {
-    "reason": "SET sql_select_limit other than the maximum is refused with 1235, so later reads differ",
-    "issue": "#1022"
-   },
-   "table/sql_select_limit_uint: select 1 union all select 2 union all select 3 order by 1": {
-    "reason": "SET sql_select_limit other than the maximum is refused with 1235, so later reads differ",
-    "issue": "#1022"
    }
   }
  }

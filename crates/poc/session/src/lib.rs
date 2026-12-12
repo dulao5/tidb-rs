@@ -918,9 +918,52 @@ const IGNORED_SYSVARS: &[&str] = &[
     "rand_seed2",
 ];
 
-/// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
-/// accepts (Go's `buildSelect` adds a Limit for any other value; the prototype has none).
-const NO_SELECT_LIMIT: &str = "18446744073709551615";
+/// Go's `TryAddExtraLimit` (`planner/core/preprocess.go:84-123`) for the `SHOW` statements the
+/// prototype and the router answer themselves that are in `ShowStmt.NeedLimitRSRow`
+/// (`parser/ast/dml.go:3573-3603`: `SHOW WARNINGS`, `SHOW VARIABLES`; not `SHOW ERRORS`, see
+/// [`apply_select_limit_to_show_warnings`]): with `sql_select_limit` set, Go plans a
+/// `Limit` of that many rows over the show executor (`buildShow`, `planbuilder.go:3814-3818`),
+/// which keeps the first `select_limit` rows. The column lengths stay the ones the show
+/// executor widened over all its rows (`ShowExec.Next`).
+// glue: the Limit TryAddExtraLimit puts over the prototype's and the router's SHOW
+pub(crate) fn apply_select_limit_to_show(rs: &mut ResultSet, select_limit: u64) {
+    if select_limit != u64::MAX {
+        rs.rows
+            .truncate(usize::try_from(select_limit).unwrap_or(usize::MAX));
+    }
+}
+
+/// [`apply_select_limit_to_show`] for `SHOW WARNINGS` (`errors` false) and `SHOW ERRORS`
+/// (`errors` true): `NeedLimitRSRow` lists `ShowWarnings` but not `ShowErrors`
+/// (`parser/ast/dml.go:3577`, `:3600`), so `TryAddExtraLimit` (`preprocess.go:101`) adds no
+/// `Limit` to `SHOW ERRORS`, which keeps all its rows.
+// glue: the Limit TryAddExtraLimit puts over SHOW WARNINGS (none over SHOW ERRORS)
+pub(crate) fn apply_select_limit_to_show_warnings(
+    rs: &mut ResultSet,
+    errors: bool,
+    select_limit: u64,
+) {
+    if !errors {
+        apply_select_limit_to_show(rs, select_limit);
+    }
+}
+
+/// The prototype answers no `SELECT` while `sql_select_limit` is set: Go adds `LIMIT
+/// <sql_select_limit>` to a `SELECT` without one (`TryAddExtraLimit`) and drops a point-get plan
+/// with the warning `sql_select_limit is set, so point get plan is not activated`
+/// (`TryFastPlan`, `point_get_plan.go:956-960`); the prototype does neither, so it says so
+/// instead of returning more rows than Go or missing the warning. The new stack ports both.
+// glue: boundary of the prototype's SELECT (TryAddExtraLimit / TryFastPlan are ported on the new
+// stack only); goes away with the prototype's SELECT path
+pub(crate) fn prototype_select_limit_fence(select_limit: u64) -> Result<(), SqlError> {
+    if select_limit == u64::MAX {
+        Ok(())
+    } else {
+        Err(SqlError::not_supported(
+            "sql_select_limit on a statement the prototype runs",
+        ))
+    }
+}
 
 /// Wire OK/EOF warning count for a finished statement (`StmtCtx.WarningCount()`,
 /// `stmtctx.go:1110-1115`): returns `0` inside `SHOW WARNINGS` / `SHOW ERRORS`
@@ -1217,6 +1260,11 @@ impl PocState {
             }
             Statement::ShowWarnings { errors } => {
                 let mut rs = warnings_result_set(&self.warnings, *errors);
+                apply_select_limit_to_show_warnings(
+                    &mut rs,
+                    *errors,
+                    self.default_vars()?.select_limit,
+                );
                 for c in &mut rs.columns {
                     apply_result_charset(c, self.results_charset.as_deref());
                 }
@@ -1273,6 +1321,7 @@ impl PocState {
         ts: Option<TsFuture>,
     ) -> Result<ResultSet, SqlError> {
         self.check_killed()?;
+        prototype_select_limit_fence(self.default_vars()?.select_limit)?;
         self.mark_process_info_in_select();
         if sel.from.is_none() {
             let mut rs = self.const_select(sel, params)?;
@@ -2436,12 +2485,10 @@ fn check_set(
                     ));
                 }
                 "sql_mode" => {}
-                "sql_select_limit" if normalized != NO_SELECT_LIMIT => {
-                    return Err(SqlError::not_supported(
-                        "sql_select_limit other than 18446744073709551615 (the prototype \
-                         applies no select limit)",
-                    ));
-                }
+                // Any value Go accepts: its `SetSession` hook writes `SelectLimit`. The new stack
+                // applies it (`TryAddExtraLimit`); the prototype keeps the first rows of its
+                // `SHOW`s ([`apply_select_limit_to_show`]) and refuses its `SELECT`s while it is
+                // set ([`prototype_select_limit_fence`]).
                 "sql_select_limit" => {}
                 // Constitution Art. 5 / D07.1-D2 (ruling R44): `SysVar::validate` rejects
                 // `'learner'` (`6`) with 1235 before reaching here; all 6 supported replica-read
@@ -4596,9 +4643,9 @@ mod fence_tests {
         );
     }
 
-    /// What the prototype does not support yet stays 1235: a `sql_select_limit` it would not
-    /// apply; a SET value that is not a literal (needs the expression rewriter's
-    /// `rewriteSystemVariable`); a user variable (needs `getvar`/`setvar`).
+    /// What the prototype does not support yet stays 1235: a SET value that is not a literal
+    /// (needs the expression rewriter's `rewriteSystemVariable`); a user variable (needs
+    /// `getvar`/`setvar`).
     #[test]
     fn unported_connect_sets_are_not_supported() {
         let not_supported = |what: &str| {
@@ -4609,17 +4656,145 @@ mod fence_tests {
             )
         };
         assert_eq!(
-            err("SET sql_select_limit = 10"),
-            not_supported(
-                "sql_select_limit other than 18446744073709551615 (the prototype applies no \
-                 select limit)"
-            )
-        );
-        assert_eq!(
             err("SET sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')"),
             not_supported("this SET value")
         );
         assert_eq!(err("SET @x = 1"), not_supported("user variables"));
+    }
+
+    /// `SET sql_select_limit` takes every value Go's `checkUInt64SystemVar` accepts
+    /// (`sessionctx/variable/variable.go:434-462`) and its `SetSession` hook writes
+    /// `SelectLimit`: a negative value is 0 with warning 1292, a value that is no `uint64` is
+    /// 1232, DEFAULT and the maximum lift the limit.
+    #[test]
+    fn sql_select_limit_is_accepted_with_go_validation() {
+        let mut session = validation_session(&[]);
+        let limit = |s: &tidb_session::Session| s.vars().select_limit;
+        for (sql, want, want_warnings) in [
+            ("SET sql_select_limit = 10", 10, vec![]),
+            ("SET @@session.sql_select_limit = 0", 0, vec![]),
+            ("SET sql_select_limit = '7'", 7, vec![]),
+            (
+                "SET @@sql_select_limit = -10",
+                0,
+                vec![(
+                    1292,
+                    "Truncated incorrect sql_select_limit value: '-10'".to_owned(),
+                )],
+            ),
+            (
+                "SET sql_select_limit = 100000000000",
+                100_000_000_000,
+                vec![],
+            ),
+            ("SET sql_select_limit = 2", 2, vec![]),
+            ("SET sql_select_limit = DEFAULT", u64::MAX, vec![]),
+            ("SET sql_select_limit = 3", 3, vec![]),
+            (
+                "SET sql_select_limit = 18446744073709551615",
+                u64::MAX,
+                vec![],
+            ),
+        ] {
+            let (changes, res) = run_over(&mut session, sql);
+            res.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(warnings(&changes), want_warnings, "{sql}");
+            assert_eq!(limit(&session), want, "{sql}");
+            assert_eq!(
+                session.vars().get_system_var("sql_select_limit").0,
+                want.to_string(),
+                "{sql}"
+            );
+        }
+        run_over(&mut session, "SET sql_select_limit = 5")
+            .1
+            .unwrap();
+        for sql in [
+            "SET sql_select_limit = 18446744073709551616",
+            "SET sql_select_limit = 1.5",
+            "SET sql_select_limit = 'abc'",
+            "SET sql_select_limit = ''",
+        ] {
+            let e = run_over(&mut session, sql).1.unwrap_err();
+            assert_eq!(
+                (e.code, e.message.as_str()),
+                (
+                    1232,
+                    "Incorrect argument type to variable 'sql_select_limit'"
+                ),
+                "{sql}"
+            );
+            assert_eq!(limit(&session), 5, "{sql}: the value is kept");
+        }
+    }
+
+    /// The prototype's `SHOW`s keep the first `sql_select_limit` rows (the `Limit` Go's
+    /// `TryAddExtraLimit` plans over a `SHOW WARNINGS` / `SHOW VARIABLES`; none over `SHOW
+    /// ERRORS`), with the column
+    /// lengths widened over all rows as Go's show executor widens them before the limit; its
+    /// `SELECT`s are refused while the limit is set (Go adds the limit and drops point get, the
+    /// prototype does neither).
+    #[test]
+    fn select_limit_keeps_the_first_rows_of_a_show_and_fences_a_select() {
+        let warn = |msg: &str| SQLWarn {
+            level: tidb_base::contextutil::WarnLevelWarning.into(),
+            err: tidb_base::errors::new(msg.to_owned()),
+        };
+        let warns = [
+            warn("first"),
+            warn("a longer second warning"),
+            warn("third"),
+        ];
+        let all = warnings_result_set(&warns, false);
+        for (limit, want) in [(u64::MAX, 3), (5, 3), (3, 3), (2, 2), (1, 1), (0, 0)] {
+            let mut rs = warnings_result_set(&warns, false);
+            apply_select_limit_to_show(&mut rs, limit);
+            assert_eq!(rs.rows, all.rows[..want].to_vec(), "{limit}");
+            let lens: Vec<_> = rs.columns.iter().map(|c| c.column_length).collect();
+            let all_lens: Vec<_> = all.columns.iter().map(|c| c.column_length).collect();
+            assert_eq!(lens, all_lens, "{limit}");
+        }
+
+        // SHOW WARNINGS through the same helper as the prototype's `run_stmt`; SHOW ERRORS
+        // (not in Go's `NeedLimitRSRow`) keeps all its rows, even with the limit 0.
+        let errs = [
+            SQLWarn {
+                level: tidb_base::contextutil::WarnLevelError.into(),
+                err: tidb_base::errors::new("first error".to_owned()),
+            },
+            warn("a warning"),
+            SQLWarn {
+                level: tidb_base::contextutil::WarnLevelError.into(),
+                err: tidb_base::errors::new("second error".to_owned()),
+            },
+        ];
+        let all_errors = warnings_result_set(&errs, true);
+        assert_eq!(all_errors.rows.len(), 2);
+        for limit in [0, 1, u64::MAX] {
+            let mut rs = warnings_result_set(&errs, true);
+            apply_select_limit_to_show_warnings(&mut rs, true, limit);
+            assert_eq!(rs.rows, all_errors.rows, "SHOW ERRORS, limit {limit}");
+            let mut rs = warnings_result_set(&errs, false);
+            apply_select_limit_to_show_warnings(&mut rs, false, limit);
+            let want = usize::try_from(limit).unwrap_or(usize::MAX).min(3);
+            assert_eq!(rs.rows.len(), want, "SHOW WARNINGS, limit {limit}");
+        }
+
+        assert_eq!(prototype_select_limit_fence(u64::MAX), Ok(()));
+        for limit in [0, 1, 100_000_000_000, u64::MAX - 1] {
+            let e = prototype_select_limit_fence(limit).unwrap_err();
+            assert_eq!(
+                (e.code, e.state.to_string(), e.message),
+                (
+                    1235,
+                    "42000".to_owned(),
+                    "This version of TiDB doesn't yet support 'sql_select_limit on a \
+                     statement the prototype runs'"
+                        .to_owned()
+                ),
+                "{limit}"
+            );
+        }
     }
 
     /// The statements of the per-driver connect workloads of `tools/ab` (#505) run on the
