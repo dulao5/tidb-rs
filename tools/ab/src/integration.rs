@@ -115,11 +115,13 @@ struct Conn {
     /// prepared statement. Cleared when a subsequent `PREPARE <name>` succeeds on both sides
     /// or `DEALLOCATE PREPARE` / `DROP PREPARE <name>` succeeds on A.
     prepared_diverged: BTreeMap<String, (usize, String)>,
-    /// User-defined variable names (`@x`, lower-cased without `@`) whose latest assignment
-    /// (`SET @x =/ := ...` or `SELECT ... INTO @x`) succeeded on A but was rejected by B:
-    /// `name -> (line, sql)`. While present, reads referencing `@x` are skipped
-    /// (`REJECTED_USER_VAR`). Cleared when a later assignment to `@x` succeeds on both sides.
-    user_vars_diverged: BTreeMap<String, (usize, String)>,
+    /// User-defined variable names (`@x`, lower-cased without `@`) whose value on A may differ
+    /// from B: either B rejected a session assignment (`SET @x =/ := ...` / `SELECT ... INTO @x`,
+    /// `a_only = false`, skipped as `REJECTED_USER_VAR`), or an A-only statement assigned `@x`
+    /// (`DO @x:=1`, DML, or a skipped/rejected read, `a_only = true`, skipped as
+    /// `A_ONLY_USER_VAR`). Cleared when a later session assignment to `@x` succeeds on both sides
+    /// without reading any diverged user variable.
+    user_vars_diverged: BTreeMap<String, UserVarDivergence>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
     /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
@@ -653,6 +655,15 @@ impl Runner<'_> {
         }
     }
 
+    /// After an A-only `CREATE/DROP GLOBAL BINDING`, `SET BINDING`, or `ADMIN RELOAD BINDINGS`
+    /// succeeds on Go, `mysql.bind_info` is already committed in TiKV while `tidb-rs`'s
+    /// background `bind_info_lease` waits up to 3s. `SHOW GLOBAL BINDINGS` on `b_admin` calls
+    /// `domain.reload_and_list_global_bindings()` immediately without touching the test
+    /// connection's session state or warnings.
+    async fn sync_global_bindings(&mut self) {
+        let _ = self.b_admin.query("SHOW GLOBAL BINDINGS").await;
+    }
+
     async fn show_variables_max_bytes(
         &mut self,
         sv: &mysqltest::ShowVariablesQuery,
@@ -1127,6 +1138,14 @@ impl Runner<'_> {
             {
                 self.record_a_only_syncload(class_sql_for_stats, &conn.db, line, sql);
             }
+            if matches!(class, Class::Read(_))
+                && matches!(
+                    res.verdict,
+                    StmtOutcome::Skipped | StmtOutcome::Unsupported | StmtOutcome::BError
+                )
+            {
+                track_a_only_user_vars(&mut conn.user_vars_diverged, line, class_sql_for_stats);
+            }
         }
         res
     }
@@ -1216,6 +1235,10 @@ impl Runner<'_> {
                                 conn.hypo_indexes.retain(|(db, _), _| db != &d);
                             }
                         }
+                    }
+                    track_a_only_user_vars(&mut conn.user_vars_diverged, line, sql);
+                    if mysqltest::mutates_global_binding(sql) {
+                        self.sync_global_bindings().await;
                     }
                     if conn.b_login.is_none() {
                         self.sync_global_vars(sql).await;
@@ -1455,24 +1478,40 @@ impl Runner<'_> {
                     ));
                     return out;
                 }
-                if let Some((var, (at, stmt))) = mysqltest::referenced_user_vars(sql)
+                let diverged_user_var = mysqltest::referenced_user_vars(sql)
                     .into_iter()
-                    .find_map(|v| conn.user_vars_diverged.get(&v).map(|entry| (v, entry)))
-                {
+                    .chain(
+                        (class_sql_for_stats != sql)
+                            .then(|| mysqltest::referenced_user_vars(class_sql_for_stats))
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .find_map(|v| conn.user_vars_diverged.get(&v).map(|entry| (v, entry)));
+                if let Some((var, div)) = diverged_user_var {
                     out.verdict = StmtOutcome::Skipped;
-                    out.kind = REJECTED_USER_VAR.into();
-                    out.detail = format!(
-                        "B rejected assignment to `@{var}`: `{}` (line {at})",
-                        truncate(stmt, 120)
-                    );
-                    out.result = Some((
-                        "skipped",
-                        json!({
-                            "kind": REJECTED_USER_VAR,
-                            "detail": out.detail,
-                            "cause": {"line": at, "sql": stmt, "var": format!("@{var}")},
-                        }),
-                    ));
+                    if div.a_only {
+                        out.kind = A_ONLY_USER_VAR.into();
+                        out.detail = format!(
+                            "A only assignment to `@{var}`: `{}` (line {})",
+                            truncate(&div.sql, 120),
+                            div.line
+                        );
+                    } else {
+                        out.kind = REJECTED_USER_VAR.into();
+                        out.detail = format!(
+                            "B rejected assignment to `@{var}`: `{}` (line {})",
+                            truncate(&div.sql, 120),
+                            div.line
+                        );
+                        out.result = Some((
+                            "skipped",
+                            json!({
+                                "kind": REJECTED_USER_VAR,
+                                "detail": out.detail,
+                                "cause": {"line": div.line, "sql": &div.sql, "var": format!("@{var}")},
+                            }),
+                        ));
+                    }
                     return out;
                 }
                 if let Some(target) = mysqltest::show_reads_hypo_indexes(sql, &conn.db)
@@ -1927,6 +1966,17 @@ const REJECTED_PREPARE: &str = "rejected prepare";
 /// or `SELECT ... INTO @x` succeeded on A but was rejected by B.
 const REJECTED_USER_VAR: &str = "rejected user variable";
 
+/// Skip kind of a read that references a user variable (`@x`) assigned by an A-only statement
+/// (`DO @a:=1`, DML, or a skipped/rejected read), so B never executed the assignment.
+const A_ONLY_USER_VAR: &str = "user variable set on A";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserVarDivergence {
+    line: usize,
+    sql: String,
+    a_only: bool,
+}
+
 /// Skip kind of a read B's session would answer differently (a result-affecting setting B
 /// rejected, or a plan-source read after plan-only state B lacks).
 const SESSION_DIVERGED: &str = "session diverged";
@@ -1994,20 +2044,57 @@ fn track_prepared_divergence(
 }
 
 /// After a session statement A succeeded on: records user-defined variables (`@x`) whose
-/// assignment (`SET @x =/ := ...` or `SELECT ... INTO @x`) B rejected, and clears them once a
-/// later assignment succeeds on both sides.
+/// assignment (`SET @x =/ := ...` or `SELECT ... INTO @x`) B rejected or whose RHS read an
+/// already-diverged user variable, and clears them once a later assignment succeeds on both sides
+/// without reading any diverged user variable.
 fn track_user_var_divergence(
-    user_vars_diverged: &mut BTreeMap<String, (usize, String)>,
+    user_vars_diverged: &mut BTreeMap<String, UserVarDivergence>,
     line: usize,
     sql: &str,
     b_failed: bool,
 ) {
-    for var in mysqltest::assigned_user_vars(sql) {
+    for (var, rhs_reads) in mysqltest::user_var_assignments(sql) {
         if b_failed {
-            user_vars_diverged.insert(var, (line, sql.to_string()));
+            user_vars_diverged.insert(
+                var,
+                UserVarDivergence {
+                    line,
+                    sql: sql.to_string(),
+                    a_only: false,
+                },
+            );
+        } else if let Some(src) = rhs_reads.iter().find_map(|r| user_vars_diverged.get(r)) {
+            let a_only = src.a_only;
+            user_vars_diverged.insert(
+                var,
+                UserVarDivergence {
+                    line,
+                    sql: sql.to_string(),
+                    a_only,
+                },
+            );
         } else {
             user_vars_diverged.remove(&var);
         }
+    }
+}
+
+/// After an A-only statement (`DO 1, @a:=1`, DML, or a skipped/rejected read) succeeded on A:
+/// records every user variable it assigned as diverged (`a_only = true`).
+fn track_a_only_user_vars(
+    user_vars_diverged: &mut BTreeMap<String, UserVarDivergence>,
+    line: usize,
+    sql: &str,
+) {
+    for var in mysqltest::assigned_user_vars(sql) {
+        user_vars_diverged.insert(
+            var,
+            UserVarDivergence {
+                line,
+                sql: sql.to_string(),
+                a_only: true,
+            },
+        );
     }
 }
 
@@ -2574,9 +2661,16 @@ mod tests {
         track_user_var_divergence(&mut div, 10, "SET @x = 1", false);
         assert!(div.is_empty());
 
-        // 2. SET @x := NOW() fails on B -> marked diverged (case-insensitive).
+        // 2. SET @x := NOW() fails on B -> marked diverged (case-insensitive, a_only = false).
         track_user_var_divergence(&mut div, 20, "SET @X := NOW()", true);
-        assert_eq!(div.get("x"), Some(&(20, "SET @X := NOW()".to_string())));
+        assert_eq!(
+            div.get("x"),
+            Some(&UserVarDivergence {
+                line: 20,
+                sql: "SET @X := NOW()".to_string(),
+                a_only: false,
+            })
+        );
 
         // 3. SELECT ... INTO @y failing on B marks @y too without clearing @x.
         track_user_var_divergence(&mut div, 25, "SELECT NOW() INTO @y", true);
@@ -2587,5 +2681,29 @@ mod tests {
         track_user_var_divergence(&mut div, 30, "SET @x = 2", false);
         assert!(!div.contains_key("x"));
         assert!(div.contains_key("y"));
+
+        // 5. A-only `DO 1, @a:=1` marks @a as diverged (`a_only = true`), propagating to
+        //    `SET @b = @a` and clearing on `SET @a = 3, @b = @a`.
+        track_a_only_user_vars(&mut div, 289, "do 1, @a:=1");
+        assert_eq!(
+            div.get("a"),
+            Some(&UserVarDivergence {
+                line: 289,
+                sql: "do 1, @a:=1".to_string(),
+                a_only: true,
+            })
+        );
+        track_user_var_divergence(&mut div, 291, "SET @b = @a + 1", false);
+        assert_eq!(
+            div.get("b"),
+            Some(&UserVarDivergence {
+                line: 291,
+                sql: "SET @b = @a + 1".to_string(),
+                a_only: true,
+            })
+        );
+        track_user_var_divergence(&mut div, 292, "SET @a = 3, @b = @a", false);
+        assert!(!div.contains_key("a"));
+        assert!(!div.contains_key("b"));
     }
 }
