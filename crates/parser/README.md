@@ -56,10 +56,10 @@ runtime: src/lexer.rs (hand-written, TiDB token classification, keyword tables f
 
 | Action kind | Productions |
 |---|---:|
-| Hand-ported from Go (`tools/parser-port/handport.py`) | 610 |
+| Hand-ported from Go (`tools/parser-port/handport.py`) | 612 |
 | Passthrough `$$ = $k` | 995 |
 | Constants (`true`/`false`, `nil` → `None`/default, empty list, unit) | 188 |
-| **Placeholder** `ph(...)`: builds a generic `Node` holding its children | 1,165 |
+| **Placeholder** `ph(...)`: builds a generic `Node` holding its children | 1,163 |
 
 Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 
@@ -80,6 +80,9 @@ Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 - Session statements: BEGIN / START TRANSACTION, COMMIT, ROLLBACK, USE, SET (variables, NAMES,
   CHARSET, TRANSACTION), SHOW (every `ShowTargetFilterable` form with LIKE/WHERE, SHOW CREATE
   TABLE/VIEW/DATABASE/..., PROCESSLIST, REGIONS, ...).
+- Checks only (the statement stays a placeholder): the vector-index checks of `CreateIndexStmt`
+  and `ConstraintVectorIndex` (HNSW only with a VECTOR index, a vector index has one expression
+  key part; error 1149). They read their placeholder inputs through `src/actions_rt.rs`.
 
 Placeholder (grammar accepted, AST is a `Node`/stub type from `src/gen_types.rs`): everything
 else, notably DDL, INSERT/UPDATE/DELETE, EXPLAIN, ADMIN, GRANT, SET PASSWORD/ROLE/CONFIG, SHOW
@@ -90,13 +93,13 @@ flagged. `ParseOptions` supports `window_functions` and `sql_mode` (`ANSI_QUOTES
 `REAL_AS_FLOAT`; no MariaDB / client-charset decoding yet).
 
 Semantic actions that reject input in Go but are placeholders here make us accept some invalid
-statements: 552 of 643 invalid corpus statements are rejected today.
+statements: 567 of 643 invalid corpus statements are rejected today.
 
 ### Tests (`cargo test -p tidb-parser`, < 1 s after build)
 
 - `tests/acceptance.rs`: all 3,821 default-mode cases of TiDB's `parser_test.go`
-  (`tests/data/all_cases.jsonl`): 3,178/3,178 valid accepted; invalid rejected 552/643
-  (asserted ≥ 552).
+  (`tests/data/all_cases.jsonl`): 3,178/3,178 valid accepted; invalid rejected 567/643
+  (asserted ≥ 567).
 - `tests/restore_golden.rs`: of the 3,178 cases with an expected `Restore()` text, the 1,176
   that are fully inside the ported subset restore byte-identically (and round-trip through a
   second parse), except one allowlisted case (raw latin1 bytes in the Go source that a `&str`
