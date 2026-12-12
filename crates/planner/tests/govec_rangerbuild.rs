@@ -452,8 +452,9 @@ fn err_out(e: &Env, err: Error) -> Got {
     Got::Value(json!({ "err": gs(&err.error()), "w": warns(e) }))
 }
 
-/// M-ERR: `errors.Wrap` is not ported, so `Datum.ConvertTo`'s "convert to MySQL set / enum
-/// failed: ...: " prefix is not in tidb-rs's message (D01.1; the cause is the same).
+/// Accept the unannotated cause for `Datum.ConvertTo`'s `convert to MySQL set / enum failed:`
+/// wrapper until every caller attaches the `errors.Wrap` annotation (enum added in #1038; set
+/// still uses the unannotated cause).
 fn wrap_equal(g: &Value, w: &Value) -> bool {
     let (Some(ge), Some(we)) = (g.get("err"), w.get("err")) else {
         return false;

@@ -760,8 +760,8 @@ fn pb_back(loc: Option<i64>, pbs: &[tipb::Expr], want: Option<&Value>) -> Value 
                 STUBBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return w.clone();
             }
-            // M-ERR: errors.Wrap is not ported, so ParseEnumValue's "convert to MySQL enum
-            // failed: ...: " prefix is not in the message (D01.1).
+            // Accept the unannotated cause until every `convert to MySQL enum failed:`
+            // caller attaches the `errors.Wrap` annotation (see #1038).
             if let Some(w) = want
                 && let Some(g) = w.get("err").and_then(Value::as_str)
                 && g.starts_with("convert to MySQL enum failed: ")

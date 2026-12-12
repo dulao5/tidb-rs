@@ -98,3 +98,4 @@ R70	FindInSet	not-pushable	R70 (#971) fixes Go TiDB's vectorized missing-break b
 R71	-	none	R71 (#996) returns error 3064 at eval time instead of Go v8.5.8's slice-bounds panic on negative wrapped WEIGHT_STRING FieldLen; WeightString has pbCode=0 and is never pushed to TiKV
 R72	-	none	IndexMergeReaderExecutor ORDER BY + LIMIT/OFFSET > 1024 fixes Go NewHandleHeap 1024-row truncation with MemoryTracker accounting (#988); TiDB-side executor handle heap only, no expression evaluation or TiKV pushdown
 R74	-	none	TIDB_BOUNDED_STALENESS Clone() preserves builtinTiDBBoundedStalenessSig instead of Go v8.5.8's typo builtinTidbParseTsoSig (#999); pbCode=0 and never pushed to TiKV, and AS OF TIMESTAMP evaluates before cloning so TiKV read timestamps are unaffected
+R75	-	none	plan cache warning on IndexMerge unsafe range rebuild (prepare:506, A3 instance plan cache vs session plan cache); plan-cache warning only, no expression evaluation or TiKV pushdown

@@ -1107,3 +1107,23 @@ rationale = "Reproducible wrong-rows bug on every SQL projection and plan-cache 
 approver = "zhigang-du"
 approved = "2026-12-10"
 reopen = "Upstream fixes builtinTiDBBoundedStalenessSig.Clone in builtin_time.go:6788 to construct &builtinTiDBBoundedStalenessSig{} and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- 例外 A3 实例级 plan cache 下 prepare:506 不产生会话级 plan cache rebuild 告警（沿用 R14 批准，#1030）----
+
+[[ruling]]
+id = "R75"
+name = "instance-plan-cache-indexmerge-prepare-506"
+class = "divergence"
+plane = "warnings"
+layer = "integrationtest"
+unit = '^planner/core/tests/prepare/prepare$'
+stmt = '(?i)^execute s4 using @a4,@b4$'
+lines = [506]
+detail = '^warnings: count A=1 B=0; warnings: first differing row #0: A="Warning", "1105", "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range" B=\(none\)$'
+example = "planner/core/tests/prepare/prepare:506"
+source = "specs/exceptions/A3-plan-cache/spec.md §6 决定 1；R14（同一负责人决定的另一表现）；#1030"
+evidence = "Go v8.5.8 实测（prepare:494-507）：对 t4(c1 int primary key, c2 int, c3 int, key(c2)) 上的 s4（`select /*+ use_index_merge(t4) */ * from t4 where (c1 >= ? and c1 <= ?) or c2 > 1`，`@a4=1,@b4=3`），先执行 504 行 `execute s4 using @b4,@a4` 再执行 506 行 `execute s4 using @a4,@b4`：在默认 `tidb_enable_instance_plan_cache = OFF`（会话级 plan cache）下，Go 在 506 行发出 Warning 1105 `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range`；在 `tidb_enable_instance_plan_cache = ON` 下，Go 在 506 行发出 0 条 warning 且返回完全相同的结果行（评审复现确认）。tidb-rs 只实现实例级 plan cache（A3，R14），506 行同样为 0 条 warning、结果行与 Go 一致。"
+rationale = "沿用 R14 的批准，不是新的分歧：tidb-rs 只移植实例级 plan cache（A3 §6 决定 1，负责人 2026-11-23 批准），506 行与 Go 在 `tidb_enable_instance_plan_cache = ON` 下的行为完全一致。"
+approver = "zhigang-du"
+approved = "2026-11-23"
+reopen = "tools/ab 以 tidb_enable_instance_plan_cache = ON 运行 Go 或 Go 消除该会话级缓存 rebuild 告警（差异消失），或 tidb-rs 实现会话级 plan cache，或负责人改变 A3 决定"
