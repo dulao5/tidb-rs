@@ -902,6 +902,9 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tidb_adaptive_closest_read_threshold",
     "tidb_partition_prune_mode",
     "tidb_skip_missing_partition_stats",
+    "tidb_opt_fix_control",
+    "tidb_enable_plan_cache_for_subquery",
+    "tidb_enable_inl_join_inner_multi_pattern",
 ];
 
 /// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
@@ -6293,6 +6296,145 @@ mod fence_tests {
         assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
         assert_eq!(new_sess.vars().state.partition_prune_mode, "static");
         assert!(new_sess.vars().skip_missing_partition_stats);
+    }
+
+    #[test]
+    fn planner_sysvars_fix_control_subquery_cache_inl_multi_allowed_and_synced() {
+        for var in [
+            "tidb_opt_fix_control",
+            "tidb_enable_plan_cache_for_subquery",
+            "tidb_enable_inl_join_inner_multi_pattern",
+        ] {
+            assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+            assert!(
+                router::sync::SYNCED_SYSVARS.contains(&var),
+                "SYNCED_SYSVARS: {var}"
+            );
+        }
+
+        let mut session = validation_session(&[
+            ("tidb_opt_fix_control", ""),
+            ("tidb_enable_plan_cache_for_subquery", "ON"),
+            ("tidb_enable_inl_join_inner_multi_pattern", "ON"),
+        ]);
+
+        // Session SET succeeds for all three planner switches.
+        run_over(
+            &mut session,
+            "SET SESSION tidb_opt_fix_control = '44830:ON', \
+             tidb_enable_plan_cache_for_subquery = OFF, \
+             tidb_enable_inl_join_inner_multi_pattern = 'OFF'",
+        )
+        .1
+        .unwrap();
+        assert_eq!(
+            session.vars().get_system_var("tidb_opt_fix_control").0,
+            "44830:ON"
+        );
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_enable_plan_cache_for_subquery")
+                .0,
+            "OFF"
+        );
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_enable_inl_join_inner_multi_pattern")
+                .0,
+            "OFF"
+        );
+
+        // SET DEFAULT restores defaults cleanly.
+        run_over(
+            &mut session,
+            "SET tidb_opt_fix_control = DEFAULT, \
+             tidb_enable_plan_cache_for_subquery = DEFAULT, \
+             tidb_enable_inl_join_inner_multi_pattern = DEFAULT",
+        )
+        .1
+        .unwrap();
+        assert_eq!(session.vars().get_system_var("tidb_opt_fix_control").0, "");
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_enable_plan_cache_for_subquery")
+                .0,
+            "ON"
+        );
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_enable_inl_join_inner_multi_pattern")
+                .0,
+            "ON"
+        );
+
+        // Router sync applies all three into NewSession without diverging.
+        let mut new_sess = validation_session(&[]);
+        let mut diverged = std::collections::BTreeSet::new();
+        let mut pending_defaults = std::collections::BTreeMap::new();
+        let Statement::Set(sync_assigns) = tidb_sql::parse_and_lower(
+            "SET SESSION tidb_opt_fix_control = '44830:ON', \
+             tidb_enable_plan_cache_for_subquery = OFF, \
+             tidb_enable_inl_join_inner_multi_pattern = 'OFF'",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let poc_vals = PocValues {
+            current_db: None,
+            collation_database: None,
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            results_charset: Some("utf8mb4".to_owned()),
+        };
+        router::sync::sync_set(
+            new_sess.vars_mut(),
+            &mut diverged,
+            &mut pending_defaults,
+            true,
+            &sync_assigns,
+            &poc_vals,
+        );
+        assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
+        assert_eq!(
+            new_sess
+                .vars()
+                .get_optimizer_fix_control_map()
+                .get(&44830)
+                .map(String::as_str),
+            Some("ON")
+        );
+        assert!(!new_sess.vars().enable_plan_cache_for_subquery);
+        assert!(!new_sess.vars().enable_inl_join_inner_multi_pattern);
+
+        // Resetting back to DEFAULT via router sync restores all three fields.
+        let Statement::Set(default_assigns) = tidb_sql::parse_and_lower(
+            "SET tidb_opt_fix_control = DEFAULT, \
+             tidb_enable_plan_cache_for_subquery = DEFAULT, \
+             tidb_enable_inl_join_inner_multi_pattern = DEFAULT",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        router::sync::sync_set(
+            new_sess.vars_mut(),
+            &mut diverged,
+            &mut pending_defaults,
+            true,
+            &default_assigns,
+            &poc_vals,
+        );
+        assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
+        assert!(new_sess.vars().get_optimizer_fix_control_map().is_empty());
+        assert!(new_sess.vars().enable_plan_cache_for_subquery);
+        assert!(new_sess.vars().enable_inl_join_inner_multi_pattern);
     }
 }
 
