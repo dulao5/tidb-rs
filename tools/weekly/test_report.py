@@ -2528,12 +2528,31 @@ class MetricsParityTest(unittest.TestCase):
             rc, first = report(d, parts="metrics")
             self.assertEqual(rc, 0, first)
             text = read(f"{d}/report.md")
-            self.assertIn("| tidb-rs | 3 | 0 | 2 | 0 | 1 |", text)
-            self.assertIn("| self-check | 2 | 0 | 0 | 1 | 0 |", text)
-            self.assertIn('Unstable series (Go\'s two self-check windows', text)
+            self.assertIn("| tidb-rs | 3 | 0 | 2 | 0 | 0 | 1 |", text)
+            self.assertIn("| self-check | 2 | 0 | 0 | 1 | 0 | 0 |", text)
+            self.assertIn("| unstable (timing) | unstable deterministic (harness) |", text)
+            self.assertIn('Unstable series, timing (Go\'s two self-check windows', text)
+            self.assertNotIn("Unstable deterministic series", text)
             self.assertIn('`tidb_tikvclient_gc_worker_actions_total{type="check_leader"}`', text)
             self.assertIn("left out of the `strict` round: `set`.", text)
             self.assertIn("- unused allow-list entry: go_* ['missing_on_b']: runtime", text)
+
+    def test_unstable_deterministic_series_is_red_and_shown_apart(self):
+        stmt = 'tidb_executor_statement_total{db="",resource_group="default",type="Select"}'
+        rounds = metrics_raw()["rounds"]
+        rounds[0].update(new=1, unstable_deterministic=[stmt])
+        new = [f"self-check unstable_deterministic tidb_executor_statement_total {stmt[29:]} A: 5 / B: 6: "
+               "a deterministic series differs between Go's two windows; the harness is the likely cause"]
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "metrics.json", {"part": "metrics", "status": "ok"})
+            write(d, "metrics-raw.json", metrics_raw(new=new, rounds=rounds))
+            rc, first = report(d, parts="metrics")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("| self-check | 2 | 1 | 0 | 1 | **1** | 0 |", text)
+            self.assertIn("**Unstable deterministic series in the `self-check` round** (", text)
+            self.assertIn(f"`{stmt}`", text)
 
     def test_incomplete_round(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2544,7 +2563,7 @@ class MetricsParityTest(unittest.TestCase):
             rc, _ = report(d, parts="metrics")
             self.assertEqual(rc, 2)
             text = read(f"{d}/report.md")
-            self.assertIn("| tidb-rs | **not compared** | | | | |", text)
+            self.assertIn("| tidb-rs | **not compared** | | | | | |", text)
             self.assertIn("- **incomplete**: tidb-rs: scrape failed: refused", text)
 
     def test_not_run(self):

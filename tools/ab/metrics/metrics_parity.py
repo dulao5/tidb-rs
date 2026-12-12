@@ -23,6 +23,11 @@ exists, and list it. So is a series Go moves in a later round that the self-chec
 both windows move: it cannot be the workload's. The self-check still reports a family-level
 difference (a family missing or only on one side, its type, help or label names) and a statement
 outcome, and more than --max-unstable unstable series (the harness or the cluster is not steady).
+A series of DELTA_FAMILIES is moved by client statements and connections alone, so it is never
+timing noise: if Go's two windows disagree on one, the self-check reports it
+(`unstable_deterministic`), because the harness is the likely cause. Neither that nor the cap can
+be allow-listed.
+
 The tidb-rs rounds run only the workload steps that tidb-rs does not answer with 1235 (not
 supported) in the warm-up; the others are listed as dropped.
 
@@ -43,7 +48,7 @@ tolerated ones, each with a one-line reason.
 
 Exit status:
 - 1: a difference expected.json does not list (in any round; in the self-check only the
-  family-level and outcome kinds, and the unstable cap);
+  family-level and outcome kinds, an unstable deterministic series, and the unstable cap);
 - 2: nothing new, but the run is incomplete: a scrape or the workload failed to run on a side,
   or the workload moved no family at all on A;
 - 0: every round ran and nothing new was found.
@@ -98,8 +103,13 @@ DELTA_FAMILIES = {
     "tidb_server_connections": "open connections (a gauge: back where it started)",
     "tidb_server_plan_cache_total": "plan cache hits",
     "tidb_server_plan_cache_miss_total": "plan cache misses",
-    "tidb_executor_expensive_total": "expensive executors by type",
 }
+# Not in DELTA_FAMILIES although a counter: tidb_executor_expensive_total. Go counts an expensive
+# executor whenever one is built (pkg/executor/builder.go:1645, :2097, :2578, ...), for its own
+# internal SQL too (stats, TTL, GC), so its moves follow Go's background jobs, not the workload.
+# The families above count client statements only: CountStmtNode returns for internal SQL
+# (pkg/executor/compiler.go:193), the non-prepared plan cache skips it (pkg/planner/optimize.go:78),
+# and the server families count client connections and commands.
 
 # The kinds that compare series; in the self-check they mark a series unstable instead.
 SERIES_KINDS = ("series_only_a", "series_only_b", "delta", "count")
@@ -120,7 +130,10 @@ KINDS = {
     "count": "a histogram's or summary's _count moved by another amount",
     "outcome": "a workload statement ended differently (ok or the error code)",
     "unstable": "self-check: more series differ between Go's two windows than --max-unstable",
+    "unstable_deterministic": "self-check: a series of DELTA_FAMILIES differs between Go's two windows",
 }
+# Differences that say the harness itself is broken; expected.json cannot list them.
+HARNESS_KINDS = ("unstable", "unstable_deterministic")
 
 # ---------------------------------------------------------------------------------------------
 # The Prometheus text format (version 0.0.4, what both servers write).
@@ -386,8 +399,9 @@ def load_expected(path):
             problems.append(f"{where}: needs a one-line reason")
         if not e.get("kinds"):
             problems.append(f"{where}: needs kinds")
-        if "unstable" in e.get("kinds", []):
-            problems.append(f"{where}: the unstable cap cannot be allow-listed")
+        for k in HARNESS_KINDS:
+            if k in e.get("kinds", []):
+                problems.append(f"{where}: {k} points to the harness and cannot be allow-listed")
         for k in e.get("kinds", []):
             if k not in KINDS:
                 problems.append(f"{where}: unknown kind {k!r}")
@@ -704,7 +718,17 @@ def run_round(name, a, b, steps, args, entries, used, calib=None, calibrating=Fa
     if calibrating:
         out_calib = calibrate(a_before, a_after, b_before, b_after, bg)
         diffs = [d for d in diffs if d[0] not in SERIES_KINDS]
-        info["unstable"] = sorted(f + render(k) for f, k in out_calib[1])
+        # A series of DELTA_FAMILIES is moved by the workload alone (by client statements and
+        # connections), so the two windows must agree on it: if not, the harness is broken (the
+        # workload ran differently, or a page was scraped at the wrong moment), not Go's timers.
+        harness = sorted((f, k) for f, k in out_calib[1] if f in DELTA_FAMILIES)
+        info["unstable"] = sorted(f + render(k) for f, k in out_calib[1] if f not in DELTA_FAMILIES)
+        info["unstable_deterministic"] = [f + render(k) for f, k in harness]
+        for f, k in harness:
+            diffs.append(("unstable_deterministic", f,
+                          f"{render(k)} A: {num(change(a_before, a_after, f, k))} / "
+                          f"B: {num(change(b_before, b_after, f, k))}: a deterministic series differs between "
+                          "Go's two windows; the harness is the likely cause, not Go's timers"))
         cap = getattr(args, "max_unstable", MAX_UNSTABLE)
         if len(out_calib[1]) > cap:
             diffs.append(("unstable", "*", f"{len(out_calib[1])} series differ between Go's two windows "
@@ -789,6 +813,8 @@ def main():
         print(f"{name}: {len(rec.get('compared', []))} families compared, {rec.get('new', 0)} new, "
               f"{rec.get('allowed', 0)} allowed, {len(rec.get('only_on_a', []))} only on A (not moved), "
               f"{len(rec.get('unstable', []))} unstable series"
+              + (f" and {len(rec['unstable_deterministic'])} unstable deterministic (harness)"
+                 if rec.get("unstable_deterministic") else "")
               + (f"; steps answered with 1235, left out: {', '.join(dropped)}" if dropped else ""))
     for why in incomplete:
         print(f"INCOMPLETE: {why}")

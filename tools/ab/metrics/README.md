@@ -95,6 +95,14 @@ the GC worker and the TTL timer). So the self-check is not a gate for series; it
   `only_on_b`, `type`, `help`, `label_names`), a statement `outcome`, and more unstable series than
   `--max-unstable` (40; the most seen was 25 in weekly run 48935021155), which means the harness or
   the cluster is not steady. That cap cannot be allow-listed.
+- A series of `DELTA_FAMILIES` is never timing noise: those families count client statements and
+  connections only (`CountStmtNode` returns for Go's internal SQL, `pkg/executor/compiler.go:193`;
+  the non-prepared plan cache skips it, `pkg/planner/optimize.go:78`), so the workload alone moves
+  them. If Go's two windows disagree on one, the self-check reports `unstable_deterministic`: the
+  harness is the likely cause (the workload ran differently, a page was scraped at the wrong
+  moment). It cannot be allow-listed either, and the report lists these series apart from the
+  timing ones. `tidb_executor_expensive_total` is not a delta family for that reason: Go counts an
+  expensive executor whenever one is built, for its internal SQL too (`pkg/executor/builder.go`).
 
 With `--no-self-check` there is no calibration and every series is compared.
 
@@ -112,10 +120,11 @@ rounds, the series kinds only for stable series, see above):
 | `missing_on_b` | the workload moved the family on A; B does not have it |
 | `type`, `help`, `label_names` | the family's type, help text or label names (without `le` / `quantile`) differ |
 | `series_only_a`, `series_only_b` | a label-value tuple the workload moved on one side only |
-| `delta` | for the deterministic families of `DELTA_FAMILIES` (statements, commands, errors, disconnections, connections, plan cache, expensive executors): a series moved by another amount |
+| `delta` | for the deterministic families of `DELTA_FAMILIES` (statements, commands, errors, disconnections, connections, plan cache): a series moved by another amount |
 | `count` | for every histogram and summary: its `_count` moved by another amount (sums and buckets are not compared) |
 | `outcome` | a workload statement ended differently |
 | `unstable` | self-check only: more unstable series than `--max-unstable` |
+| `unstable_deterministic` | self-check only: a `DELTA_FAMILIES` series Go's two windows moved differently |
 
 and, whatever the workload did:
 
@@ -144,7 +153,8 @@ listed here citing it.
 ## Exit status
 
 - **1**: a difference `expected.json` does not list, in any round (in the self-check: a
-  family-level difference, an outcome, or more unstable series than the cap);
+  family-level difference, an outcome, an unstable deterministic series, or more unstable series
+  than the cap);
 - **2**: nothing new, but the run is incomplete: a scrape failed, the workload could not run on A,
   or it moved no family on A;
 - **0**: every round ran and nothing new was found.
