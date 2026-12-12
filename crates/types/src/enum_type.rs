@@ -159,4 +159,37 @@ mod tests {
             "unexpected error: {msg}"
         );
     }
+
+    #[test]
+    fn handle_truncate_strips_enum_wrap_in_warnings_and_errors() {
+        use std::sync::Arc;
+        use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
+
+        let mut ft = tidb_parser::types::FieldType::new(tidb_base::mysql::TypeEnum);
+        ft.set_elems(Some(vec![b"a".to_vec(), b"b".to_vec()]));
+        ft.set_collate("utf8mb4_bin");
+        let bare = "[types:1265]Data truncated for column '%s' at row %d";
+
+        // Non-strict mode (FlagTruncateAsWarning): HandleTruncate records the unwrapped cause
+        // as a warning (matching Go pkg/types/truncate.go:30 `err = errors.Cause(err)`).
+        let warns = Arc::new(new_static_warn_handler(4));
+        let warn_ctx = crate::context::new_context(
+            crate::context::FlagTruncateAsWarning,
+            crate::context::DefaultStmtNoWarningContext.location(),
+            warns.clone(),
+        );
+        let (_, conv_err) =
+            crate::datum::new_string_datum(b"z".to_vec()).convert_to(&warn_ctx, &ft);
+        assert!(warn_ctx.handle_truncate(conv_err).is_ok());
+        let recorded = warns.truncate_warnings(0);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(String::from_utf8_lossy(&recorded[0].err.error()), bare);
+
+        // Strict mode: HandleTruncate returns the unwrapped cause as the error.
+        let strict_ctx = &*crate::context::DefaultStmtNoWarningContext;
+        let (_, conv_err) =
+            crate::datum::new_string_datum(b"z".to_vec()).convert_to(strict_ctx, &ft);
+        let err = strict_ctx.handle_truncate(conv_err).unwrap_err();
+        assert_eq!(String::from_utf8_lossy(&err.error()), bare);
+    }
 }

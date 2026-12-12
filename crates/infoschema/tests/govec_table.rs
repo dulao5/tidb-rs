@@ -272,17 +272,20 @@ fn tbl_in(v: &Value) -> Arc<TableInfo> {
     Arc::new(t)
 }
 
+// Mirrors govec/domains/table.go:266 (`errors.Cause(err).Error()`).
 fn datum_or_err(r: Result<Datum, Error>) -> Value {
     match r {
         Ok(d) => json!({ "d": datum_out(&d) }),
-        Err(e) => json!({ "err": gs(&e.error()), "d": datum_out(&Datum::default()) }),
+        Err(e) => {
+            json!({ "err": gs(&tidb_base::errors::cause(&e).error()), "d": datum_out(&Datum::default()) })
+        }
     }
 }
 
 fn datum_or_err2(d: Datum, r: Result<(), Error>) -> Value {
     match r {
         Ok(()) => json!({ "d": datum_out(&d) }),
-        Err(e) => json!({ "err": gs(&e.error()), "d": datum_out(&d) }),
+        Err(e) => json!({ "err": gs(&tidb_base::errors::cause(&e).error()), "d": datum_out(&d) }),
     }
 }
 
@@ -551,7 +554,7 @@ fn exec(op: &str, a: &[Value]) -> (Value, Option<Error>) {
                 try_(
                     || match tables::decode_raw_row_data(&*ctx, &tbl, &h, &cols, &value) {
                         Ok((v, m)) => json!({ "v": datum_outs(&v), "m": map_out(&m) }),
-                        Err(e) => json!({ "err": gs(&e.error()) }),
+                        Err(e) => json!({ "err": gs(&tidb_base::errors::cause(&e).error()) }),
                     },
                 )
             };
@@ -631,7 +634,7 @@ fn exec(op: &str, a: &[Value]) -> (Value, Option<Error>) {
             res.insert("scan".into(), json!(hex(&ts.write_to_bytes().unwrap())));
             let mut pb_cols = ts.take_columns().into_vec();
             if let Err(e) = tables::set_pb_columns_default_value(&*ctx, &mut pb_cols, &cis) {
-                res.insert("err".into(), gs(&e.error()));
+                res.insert("err".into(), gs(&tidb_base::errors::cause(&e).error()));
             }
             let dv: Vec<Value> = pb_cols
                 .iter()

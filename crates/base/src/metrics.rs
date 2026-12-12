@@ -12,7 +12,7 @@ use crate::errors::{self, Error};
 pub fn execute_error_to_label(err: &Error) -> Cow<'_, str> {
     let err = errors::cause(err);
     if err.is_normalized() {
-        return err.rfc_code();
+        return Cow::Owned(err.rfc_code().into_owned());
     }
     Cow::Borrowed("unknown")
 }

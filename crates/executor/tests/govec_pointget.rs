@@ -506,7 +506,8 @@ fn decode_row_val(a: &[Value]) -> Decoded {
         let mut res = serde_json::Map::new();
         res.insert("lens".into(), json!(lens));
         if let Err(e) = &e {
-            res.insert("err".into(), gs(&e.error()));
+            // Mirrors govec/domains/pointget.go:184 (`errors.Cause(e).Error()`).
+            res.insert("err".into(), gs(&tidb_base::errors::cause(e).error()));
         }
         if lens.iter().all(|&l| l == 1) {
             let r = chk.get_row(0);
@@ -626,7 +627,8 @@ fn row_checksum(a: &[Value]) -> Value {
         );
         let mut res = serde_json::Map::new();
         if let Err(e) = &e {
-            res.insert("err".into(), gs(&e.error()));
+            // Mirrors govec/domains/pointget.go:231 (`errors.Cause(e).Error()`).
+            res.insert("err".into(), gs(&tidb_base::errors::cause(e).error()));
         }
         let cols: Vec<Value> = (0..chk.num_cols())
             .map(|i| {
