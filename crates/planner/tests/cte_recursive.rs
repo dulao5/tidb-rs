@@ -174,6 +174,54 @@ struct PlanResult {
 }
 
 fn plan_sql_with(sql: &str, configure: impl FnOnce(&mut SessionVars)) -> Result<PlanResult, Error> {
+    with_logical_plan(sql, configure, |ctx, builder, lp| {
+        recheck_cte(&ctx.arena, lp);
+        let opt_flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag())
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let (plan, _) = do_optimize_plan(ctx, opt_flag, lp)?;
+
+        let flat = flatten_physical_plan(Some(&plan), true).expect("flat");
+        let encoded = encode_flat_plan(ctx, Some(&flat));
+        let explain = Explain {
+            target_plan: Some(Arc::clone(&plan)),
+            format: "brief".to_owned(),
+            ..Default::default()
+        };
+        let rows = explain.render_result(ctx)?;
+        let explain_text = rows
+            .iter()
+            .map(|r| r.join(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let warnings = ctx
+            .vars
+            .stmt_ctx()
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        let enable_parallel_apply_after = ctx.vars.enable_parallel_apply;
+        Ok(PlanResult {
+            plan,
+            explain_text,
+            encoded,
+            warnings,
+            enable_parallel_apply_after,
+        })
+    })
+}
+
+/// Parses, preprocesses and builds `sql`'s logical plan, then hands the planning context, the
+/// builder and the plan's root to `f`.
+fn with_logical_plan<R>(
+    sql: &str,
+    configure: impl FnOnce(&mut SessionVars),
+    f: impl FnOnce(
+        &mut PlanCtx<'_>,
+        &tidb_planner::core::planbuilder::PlanBuilder<'_>,
+        tidb_planner::PlanId,
+    ) -> Result<R, Error>,
+) -> Result<R, Error> {
     collate::set_new_collation_enabled_for_test(true);
     let is: Arc<dyn InfoSchemaLookup> = mock_tables();
     let mut vars = SessionVars::new(Box::new(Acc));
@@ -230,39 +278,7 @@ fn plan_sql_with(sql: &str, configure: impl FnOnce(&mut SessionVars)) -> Result<
     builder.resolve_ctx = Some(node_w.get_resolve_context());
 
     let lp = builder.build(&mut ctx, node_w.node)?;
-    recheck_cte(&ctx.arena, lp);
-    let opt_flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag())
-        & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
-    let (plan, _) = do_optimize_plan(&mut ctx, opt_flag, lp)?;
-
-    let flat = flatten_physical_plan(Some(&plan), true).expect("flat");
-    let encoded = encode_flat_plan(&ctx, Some(&flat));
-    let explain = Explain {
-        target_plan: Some(Arc::clone(&plan)),
-        format: "brief".to_owned(),
-        ..Default::default()
-    };
-    let rows = explain.render_result(&ctx)?;
-    let explain_text = rows
-        .iter()
-        .map(|r| r.join(" | "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let warnings = ctx
-        .vars
-        .stmt_ctx()
-        .get_warnings()
-        .into_iter()
-        .map(|w| w.err.to_string())
-        .collect();
-    let enable_parallel_apply_after = ctx.vars.enable_parallel_apply;
-    Ok(PlanResult {
-        plan,
-        explain_text,
-        encoded,
-        warnings,
-        enable_parallel_apply_after,
-    })
+    f(&mut ctx, &builder, lp)
 }
 
 fn plan_sql(sql: &str) -> Result<PlanResult, Error> {
@@ -505,4 +521,85 @@ fn recursive_cte_validation_errors() {
     )
     .unwrap_err();
     assert_eq!(err.code(), 1222, "{err}");
+}
+
+/// The result columns' (table, column) names of `sql`, as the client's column definitions
+/// carry them (the output names of the built plan).
+fn result_names(sql: &str) -> Result<Vec<(String, String)>, Error> {
+    with_logical_plan(
+        sql,
+        |_| {},
+        |ctx, _, lp| {
+            Ok(ctx
+                .arena
+                .get(lp)
+                .output_names(&ctx.arena)
+                .iter()
+                .filter(|n| !n.hidden)
+                .map(|n| (n.tbl_name.o.clone(), n.col_name.o.clone()))
+                .collect())
+        },
+    )
+}
+
+/// Go v8.5.8 renames a table source's names in place (`logical_plan_builder.go:526-533`), and a
+/// recursive CTE's self-reference holds the seed part's own names (`tryBuildCTE`,
+/// `:4905-4907`). So an alias on the self-reference renames the CTE's seed names: every later
+/// reference of the CTE reports that alias as the column's table, and the CTE's own name no
+/// longer qualifies its columns (#1025; checked on a live Go TiDB v8.5.8, the pitfall is
+/// recorded in the D09.1 spec).
+#[test]
+fn recursive_self_reference_alias_renames_the_seed_names() {
+    for op in ["UNION ALL", "UNION"] {
+        let with = format!(
+            "WITH RECURSIVE reach AS (SELECT 1 AS n {op} SELECT t1.b FROM t1 JOIN reach r ON t1.a = r.n)"
+        );
+        let r_n = vec![("r".to_owned(), "n".to_owned())];
+
+        // The column's table is the recursive part's alias, not the CTE's name.
+        assert_eq!(
+            result_names(&format!("{with} SELECT n FROM reach ORDER BY n")).unwrap(),
+            r_n,
+            "{op}"
+        );
+        assert_eq!(
+            result_names(&format!("{with} SELECT * FROM reach")).unwrap(),
+            r_n,
+            "{op}"
+        );
+        // The alias qualifies the column; the CTE's name does not (Go: 1054).
+        assert_eq!(
+            result_names(&format!("{with} SELECT r.n FROM reach")).unwrap(),
+            r_n,
+            "{op}"
+        );
+        let err = result_names(&format!("{with} SELECT reach.n FROM reach")).unwrap_err();
+        assert_eq!(err.code(), 1054, "{op}: {err}");
+        assert!(
+            err.to_string()
+                .contains("Unknown column 'reach.n' in 'field list'"),
+            "{op}: {err}"
+        );
+        // The outer query's own alias on the CTE copies the names and renames the copies.
+        assert_eq!(
+            result_names(&format!("{with} SELECT n FROM reach x")).unwrap(),
+            vec![("x".to_owned(), "n".to_owned())],
+            "{op}"
+        );
+        assert_eq!(
+            result_names(&format!("{with} SELECT x.n FROM reach x")).unwrap(),
+            vec![("x".to_owned(), "n".to_owned())],
+            "{op}"
+        );
+
+        // Without an alias on the self-reference the names keep the CTE's name.
+        let plain = format!(
+            "WITH RECURSIVE reach AS (SELECT 1 AS n {op} SELECT t1.b FROM t1 JOIN reach ON t1.a = reach.n)"
+        );
+        assert_eq!(
+            result_names(&format!("{plain} SELECT reach.n FROM reach")).unwrap(),
+            vec![("reach".to_owned(), "n".to_owned())],
+            "{op}"
+        );
+    }
 }
