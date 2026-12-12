@@ -5,7 +5,7 @@ use tidb_parser::{ParseOptions, parse};
 
 /// Invalid statements we must keep rejecting. The rest are grammar-valid in parser.y and
 /// rejected by Go actions that are not ported yet (they become placeholders here).
-const MIN_INVALID_REJECTED: usize = 616;
+const MIN_INVALID_REJECTED: usize = 552;
 
 #[test]
 fn corpus_acceptance() {
@@ -14,7 +14,7 @@ fn corpus_acceptance() {
     // Guard against silent corpus changes; update together with a regen.
     assert_eq!(
         (valid.len(), invalid.len()),
-        (3434, 706),
+        (3178, 643),
         "corpus size changed"
     );
 

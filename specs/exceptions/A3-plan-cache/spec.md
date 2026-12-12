@@ -417,7 +417,7 @@ Go 中每次命中都得到私有克隆，克隆带着放入时的代价值；�
 - `sealed` 位与代价缓存（§3.6）：`BasePhysicalPlan.sealed`，`clone_node` 的副本不带；封存节点算出的代价直接返回、不写 memo。
 - domain（`crates/domain/src/plan_cache.rs`）：持有缓存、30 秒淘汰与 15 秒 metrics 两个后台任务（tokio，淘汰放在 blocking 池）；限额在 `SET GLOBAL` 钩子中立即生效（决定 5，经 `tidb_sessionctx::context` 的登记表）。
 - 默认 ON（决定 1）：`TIDB_RS_DEFAULT_OVERRIDES`（生成的 sysvar 表保留 Go 的值，govec 回放按 Go 值比较）。
-- `ADMIN FLUSH INSTANCE PLAN_CACHE`（决定 8）：`executor/simple.rs` 的 `executeAdminFlushPlanCache`；解析器还没有 ADMIN 的 AST（D02.2），路由器按语法分支 `AdminStmt#30` 识别，在任何路由模式下都交给新会话执行。
+- `ADMIN FLUSH INSTANCE PLAN_CACHE`（决定 8）：`executor/simple.rs` 的 `executeAdminFlushPlanCache`；解析器还没有 ADMIN 的 AST（D02.2），路由器按语法分支 `AdminStmt#28` 识别（解析器测试 `placeholder_labels.rs` 固定该标签），在任何路由模式下都交给新会话执行。
 - 执行器 lint（§3.1 第 3 条）：`crates/executor/clippy.toml` 禁止 `make_mut_plan` 与 `map_children`（违规样例已确认报错）。`Arc::get_mut` 不能按类型禁止，没有加（对缓存中的计划它总是返回 `None`）。
 - §2.3 第 9a 行：点查执行器已经持有自己的 `idx_vals`（从计划复制）；回归测试 `unique_index_point_get_does_not_write_the_cached_index_values`（会话级，整数与字符串参数各执行两次，缓存计划结构哈希不变）。第 9b 行：`buildTableReader` 尚未移植（D12.1，VS1-34），先移植它的这一段为 `table_reader_schema`（读、不写），测试 `empty_reader_schema_is_read_from_the_table_plan_not_written`；VS1-34 用它构建执行器。
 - PoC 回答 `@@last_plan_from_cache` / `@@last_plan_from_binding`：读路由器的"上一条语句"状态（VS1 plan §4.5），ab 用它比较。

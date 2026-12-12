@@ -4,7 +4,7 @@
 Usage: python3 -I tools/parser-port/extract_tests.py <parser_test.go> <all.jsonl> [<sample.jsonl> [N]]
 The first line is a provenance record {"_generated": "..."}; consumers skip lines without "src".
 Each other line: {"func", "line", "src", "ok", "window", "mode", "restore"}.
-  window = the enclosing test calls RunTest(..., enableWindowFunc=true, ...)
+  window = the enclosing test calls RunTest(t, table, enableWindowFunc=true[, ...])
   mode   = "default" | "mariadb" | "real_as_float" | "other" (custom parser setup; excluded from sample)
 The sample is N valid ("ok": true) default-mode cases picked at an even stride.
 """
@@ -67,7 +67,8 @@ def main():
         fpos = bodies.get(func, (0, 0, ""))[0]
         decls = list(re.finditer(r"(\w+)\s*:?=\s*\[\]testCase\{", src[fpos:pos]))
         var = re.escape(decls[-1].group(1)) if decls else r"\w+"
-        window = bool(re.search(r"RunTest\(t, %s, true," % var, body))
+        # v8.5.8: RunTest(t, table, enableWindowFunc); later TiDB added a MariaDB-mode flag.
+        window = bool(re.search(r"RunTest\(t, %s, true[,)]" % var, body))
         if re.search(r"RunTest\(t, %s, \w+, true\)" % var, body):
             mode = "mariadb"
         elif re.search(r"RunTestInRealAsFloatMode\(t, %s," % var, body):

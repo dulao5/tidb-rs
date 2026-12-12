@@ -140,7 +140,8 @@ def main():
         print("  ", d)
     # States the walk from the start state cannot pair are unreachable in that automaton (any
     # reachable state gets paired or produces a difference). At 4cee7f2084 both sides have one
-    # such state (the same `placement . policy` item set), which is harmless.
+    # such state (the same `placement . policy` item set), which is harmless; at v8.5.8 too (one
+    # unpaired state on each side).
     if diffs or len(g_states) != len(r_states):
         sys.exit(1)
     print("OK: automata are isomorphic on all reachable states")

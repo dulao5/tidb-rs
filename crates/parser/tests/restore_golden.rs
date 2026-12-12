@@ -7,7 +7,7 @@ use tidb_parser::{ParseOptions, ast::Stmt, parse};
 
 /// Known mismatches, by source text. Each needs a reason.
 const ALLOWLIST: &[(&str, &str)] = &[(
-    // parser_test.go:2692 `{"select 111 as \xd6\xf7", true, "SELECT 111 AS `??`"}`
+    // parser_test.go:2468 `{"select 111 as \xd6\xf7", true, "SELECT 111 AS `??`"}`
     "select 111 as \u{d6}\u{f7}",
     "the Go case feeds the raw latin1 bytes D6 F7 (invalid UTF-8), which TiDB restores as `??`; \
      a &str cannot hold them, so the corpus carries the code points U+00D6 U+00F7 instead, \
@@ -16,7 +16,7 @@ const ALLOWLIST: &[(&str, &str)] = &[(
 
 /// Number of cases fully inside the ported subset at the time of the port; it may only grow as
 /// more actions are ported.
-const MIN_COVERED: usize = 1192;
+const MIN_COVERED: usize = 1176;
 
 fn restore_all(stmts: &[Stmt]) -> Result<String, String> {
     let mut out = String::new();

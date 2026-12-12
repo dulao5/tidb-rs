@@ -129,7 +129,7 @@ pub const CONCAT: &str = "concat";
 pub const INTERVAL: &str = "interval";
 pub const CHAR_FUNC: &str = "char_func";
 pub const INSERT_FUNC: &str = "insert_func";
-pub const PASSWORD_FUNC: &str = "password";
+pub const PASSWORD_FUNC: &str = "password_func";
 pub const NEXT_VAL: &str = "nextval";
 pub const LAST_VAL: &str = "lastval";
 pub const SET_VAL: &str = "setval";
@@ -463,6 +463,7 @@ pub enum Expr {
     Unary(Box<UnaryOperationExpr>),
     FuncCall(Box<FuncCallExpr>),
     FuncCast(Box<FuncCastExpr>),
+    /// Not built since the grammar follows v8.5.8 (no `JSON_SUM_CRC32`); to be removed (#1062).
     JSONSumCrc32(Box<JSONSumCrc32Expr>),
     Aggregate(Box<AggregateFuncExpr>),
     Window(Box<WindowFuncExpr>),
@@ -600,6 +601,7 @@ pub struct FuncCastExpr {
     pub function_type: CastFunctionType,
     pub explicit_char_set: bool,
 }
+/// Not built since the grammar follows v8.5.8 (no `JSON_SUM_CRC32`); to be removed (#1062).
 #[derive(Debug)]
 pub struct JSONSumCrc32Expr {
     pub expr: Expr,
@@ -1126,6 +1128,8 @@ pub enum ShowStmtType {
     SessionStates,
     CreateResourceGroup,
     ImportJobs,
+    /// Not built since the grammar follows v8.5.8 (no `SHOW IMPORT GROUP[S]`);
+    /// to be removed (#1062).
     ImportGroups,
     CreateProcedure,
     BinlogStatus,
@@ -1133,7 +1137,11 @@ pub enum ShowStmtType {
     Distributions,
     DistributionJobs,
     Affinity,
+    /// Not built since the grammar follows v8.5.8 (no `SHOW STORAGE_CLASS TRANSITIONS`);
+    /// to be removed (#1062).
     StorageClassTransitions,
+    /// Not built since the grammar follows v8.5.8 (no `SHOW MASKING POLICIES`);
+    /// to be removed (#1062).
     MaskingPolicies,
 }
 
@@ -1156,8 +1164,11 @@ pub struct ShowStmt {
     pub pattern: Option<Expr>,
     pub where_: Option<Expr>,
     pub limit: Option<Box<Limit>>,
+    /// Never set since the grammar follows v8.5.8 (no `SHOW IMPORT GROUP`); to be removed (#1062).
     pub show_group_key: String,
     pub import_job_id: Option<i64>,
+    /// Never set since the grammar follows v8.5.8 (no `SHOW RAW IMPORT JOB[S]`);
+    /// to be removed (#1062).
     pub import_job_raw: bool,
     pub distribution_job_id: Option<i64>,
     pub user: Option<Box<AuthUserIdentity>>,
@@ -1442,6 +1453,7 @@ pub enum JoinType {
     CrossJoin,
     LeftJoin,
     RightJoin,
+    /// Not built since the grammar follows v8.5.8 (no FULL join type); to be removed (#1062).
     FullJoin,
 }
 impl FromNode for JoinType {

@@ -8,6 +8,9 @@
 
 1. **Baseline** *(superseded)*: TiDB master `4cee7f2084` (2026-10-16). Upstream changes after this commit
    are tracked as a diff set and fed back into the task DB.
+   The SQL parser's generated inputs (grammar, keyword and charset tables, test corpus) were
+   still generated from `4cee7f2084` until #1056; since then they are generated from v8.5.8 as
+   well (`crates/parser/README.md`, "Regenerating").
 2. **Positioning**: the first deliverable is a *read-only, autocommit* SQL node that joins an
    existing TiDB cluster. DDL, writes, ANALYZE and GC stay with Go TiDB. Results can therefore be
    compared against Go TiDB on the same data from day one.

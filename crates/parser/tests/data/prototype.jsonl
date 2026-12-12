@@ -1,4 +1,4 @@
-{"_generated": "by tools/parser-port/go-baseline/restore.sh from prototype.sql with pkg/parser of TiDB 4cee7f2084"}
+{"_generated": "by tools/parser-port/go-baseline/restore.sh from prototype.sql with pkg/parser of TiDB v8.5.8 (8b857efa20)"}
 {"restore":"SELECT `c` FROM `sbtest1` WHERE `id`=?","src":"SELECT c FROM sbtest1 WHERE id=?"}
 {"restore":"SELECT `c` FROM `sbtest1` WHERE `id` BETWEEN ? AND ?","src":"SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?"}
 {"restore":"SELECT SUM(`k`) FROM `sbtest1` WHERE `id` BETWEEN ? AND ?","src":"SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?"}

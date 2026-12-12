@@ -460,15 +460,17 @@ pub trait PocEngine: Send {
     fn set_show_warnings(&mut self) {}
 }
 
-/// The scope of `ADMIN FLUSH <scope> PLAN_CACHE` (`AdminStmt#30` of the grammar; the Rust AST
-/// has no ADMIN statement yet, D02.2), `None` for any other statement.
+/// The scope of `ADMIN FLUSH <scope> PLAN_CACHE` (`AdminStmt#28` of the grammar; the Rust AST
+/// has no ADMIN statement yet, D02.2), `None` for any other statement. The label is positional
+/// (a grammar regeneration can renumber it); `crates/parser/tests/placeholder_labels.rs` pins it
+/// and the `StatementScope` child read here.
 // glue: the ADMIN AST is D02.2 (the grammar alternative and its StatementScope child)
 fn admin_flush_plan_cache_scope(stmt: &ast::Stmt) -> Option<tidb_executor::simple::StatementScope> {
     use tidb_executor::simple::StatementScope;
     let ast::Stmt::Unported(node) = stmt else {
         return None;
     };
-    if node.kind != "AdminStmt#30" {
+    if node.kind != "AdminStmt#28" {
         return None;
     }
     let scope = node
