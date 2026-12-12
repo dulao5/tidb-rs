@@ -3264,3 +3264,106 @@ fn tidb_bounded_staleness_clone_preserves_signature() {
         }
     }
 }
+
+/// Pins ruling R73 (#998, owner approved 2026-12-12): Go TiDB v8.5.8 `builtin_time_vec_generated.go:353,451,994,1092`
+/// appends a second `nil` warning (`tc.AppendWarning(err)` when `err == nil && isNull`) after
+/// `strDatetime{Add,Sub}Duration` has already appended the `ParseTime` warning, producing a spurious
+/// blank `Warning 1105` row and doubling `warning_count` / `@@warning_count` (`2` in Go vs `1`
+/// in tidb-rs per invalid row). Both row and vector paths in tidb-rs return NULL with exactly 1
+/// real warning per invalid row, matching Go's row-eval path.
+#[test]
+fn addtime_subtime_string_vec_does_not_append_nil_warning() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
+    use tidb_base::mysql::{TypeDuration, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::time::Duration;
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let ev = es::new_eval_context(vec![es::with_warn_handler(Some(Arc::clone(&wh) as _))]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+
+    let sft = new_field_type(TypeVarString);
+    let dft = new_field_type(TypeDuration);
+    let col_str = |idx: isize| {
+        Expr::Column(tidb_expression::column::Column {
+            index: idx,
+            unique_id: (idx + 1) as i64,
+            ret_type: Arc::new(sft.clone()),
+            ..Default::default()
+        })
+        .into_ref()
+    };
+    let col_dur = Expr::Column(tidb_expression::column::Column {
+        index: 2,
+        unique_id: 3,
+        ret_type: Arc::new(dft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+
+    let mut chk = new_chunk_with_capacity(&[sft.clone(), sft.clone(), dft], 1);
+    chk.append_string(0, b"not-a-datetime");
+    chk.append_string(1, b"01:02:03");
+    chk.append_duration(
+        2,
+        Duration {
+            duration: 3600 * 1_000_000_000,
+            fsp: 0,
+        },
+    );
+
+    let cases = [
+        (
+            ast::AddTime,
+            vec![col_str(0), Arc::clone(&col_dur)],
+            "AddStringAndDuration",
+        ),
+        (
+            ast::AddTime,
+            vec![col_str(0), col_str(1)],
+            "AddStringAndString",
+        ),
+        (
+            ast::SubTime,
+            vec![col_str(0), col_dur],
+            "SubStringAndDuration",
+        ),
+        (
+            ast::SubTime,
+            vec![col_str(0), col_str(1)],
+            "SubStringAndString",
+        ),
+    ];
+    let st = EvalState::new();
+    for (func, args, label) in cases {
+        let expr = new_function_base(&*ctx, func, new_field_type(TypeUnspecified), args).unwrap();
+        for vec_mode in [false, true] {
+            let _ = wh.truncate_warnings(0);
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &chk, &mut out,
+            )
+            .unwrap();
+            assert!(out.is_null(0), "{label} vec={vec_mode}: expected NULL");
+            let ws = wh.truncate_warnings(0);
+            assert_eq!(
+                ws.len(),
+                1,
+                "{label} vec={vec_mode}: must emit only the 1 real ParseTime warning (no nil warning, #998)"
+            );
+            assert!(
+                !ws[0].err.error().is_empty(),
+                "{label} vec={vec_mode}: warning text must be non-empty"
+            );
+        }
+    }
+}
