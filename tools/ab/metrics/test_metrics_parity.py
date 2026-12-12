@@ -229,6 +229,8 @@ class ExpectedTest(unittest.TestCase):
         self.check_rejected({"family": "x", "reason": "r", "match": "("}, "bad match regex")
         self.check_rejected({"family": "x", "reason": "r"}, "needs kinds")
         self.check_rejected({"family": "*", "kinds": ["unstable"], "reason": "r"}, "cannot be allow-listed")
+        self.check_rejected({"family": "tidb_executor_statement_total", "kinds": ["unstable_deterministic"],
+                             "reason": "r"}, "cannot be allow-listed")
 
     def test_matching(self):
         entries = [
@@ -396,6 +398,35 @@ class CalibrationTest(unittest.TestCase):
         rec, _ = run_rounds({"a": (a_b, a_b, a_a, {}), "b": (b, b, b_a, {})}, calibrating=True)
         self.assertEqual([(d["kind"], d["family"]) for d in rec["differences"] if d["allowed"] is None],
                          [("missing_on_b", "tidb_server_packet_io_bytes")])
+
+    def test_unstable_deterministic_series_fails_the_run(self):
+        # One Select more in Go's second window: a series of DELTA_FAMILIES moved by 5, then by 6.
+        # The workload alone moves it, so this is the harness, not Go's timers.
+        a_b, a_a, b_b, _ = self.windows()
+        b_a = page(A_AFTER.replace('type="Select"} 15', 'type="Select"} 16') + GC_TICK)
+        rec, calib = run_rounds({"a": (a_b, a_b, a_a, {}), "b": (b_b, b_b, b_a, {})}, calibrating=True,
+                                entries=[{"family": "*", "kinds": ["delta", "series_only_a", "series_only_b"],
+                                          "reason": "r"}])
+        new = [d for d in rec["differences"] if d["allowed"] is None]
+        self.assertEqual([(d["kind"], d["family"]) for d in new], [("unstable_deterministic", STMT)])
+        self.assertIn("A: 5 / B: 6", new[0]["detail"])
+        self.assertIn("harness", new[0]["detail"])
+        self.assertEqual(rec["unstable_deterministic"], [STMT + '{db="",resource_group="default",type="Select"}'])
+        # The other unstable series (the GC tick; the histogram's _count, not a delta family) stay
+        # apart, and are no difference.
+        self.assertIn(GC + '{type="check_leader"}', rec["unstable"])
+        self.assertFalse([u for u in rec["unstable"] if u.startswith(STMT)])
+        self.assertIn((STMT, SEL), calib[1])
+
+    def test_timing_unstable_series_alone_keeps_the_run_green(self):
+        a_b, a_a, b_b, b_a = self.windows()
+        rec, _ = run_rounds({"a": (a_b, a_b, a_a, {}), "b": (b_b, b_b, b_a, {})}, calibrating=True)
+        self.assertEqual(rec["new"], 0)
+        self.assertEqual(rec["unstable_deterministic"], [])
+
+    def test_delta_families_count_client_work_only(self):
+        # Go counts expensive executors for its internal SQL too (pkg/executor/builder.go).
+        self.assertNotIn("tidb_executor_expensive_total", mp.DELTA_FAMILIES)
 
     def test_more_unstable_series_than_the_cap_is_red(self):
         a_b, a_a, b_b, b_a = self.windows()

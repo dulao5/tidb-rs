@@ -1866,21 +1866,31 @@ def section_metrics(raw, lines, top=30):
     if raw is None:
         lines.append("_Not run._\n")
         return
-    lines.append("| round | families compared | new differences | allowed | unstable series | only on Go, not moved |")
-    lines.append("|---|--:|--:|--:|--:|--:|")
+    lines.append("| round | families compared | new differences | allowed | unstable (timing) "
+                 "| unstable deterministic (harness) | only on Go, not moved |")
+    lines.append("|---|--:|--:|--:|--:|--:|--:|")
     for r in raw.get("rounds", []):
         if "compared" not in r:
-            lines.append(f"| {r['name']} | **not compared** | | | | |")
+            lines.append(f"| {r['name']} | **not compared** | | | | | |")
             continue
+        harness = len(r.get("unstable_deterministic", []))
         lines.append(f"| {r['name']} | {len(r['compared'])} | {r.get('new', 0)} | {r.get('allowed', 0)} | "
-                     f"{len(r.get('unstable', []))} | {len(r.get('only_on_a', []))} |")
+                     f"{len(r.get('unstable', []))} | {f'**{harness}**' if harness else 0} | "
+                     f"{len(r.get('only_on_a', []))} |")
     lines.append("")
+    for r in raw.get("rounds", []):
+        harness = r.get("unstable_deterministic", [])
+        if harness:
+            lines.append(f"**Unstable deterministic series in the `{r['name']}` round** (a `DELTA_FAMILIES` series "
+                         "Go's two windows moved differently: the workload alone moves it, so the harness is the "
+                         "likely cause; RED, not allow-listable): " + ", ".join(f"`{u}`" for u in harness[:top])
+                         + (f" … and {len(harness) - top} more" if len(harness) > top else "") + ".\n")
     for r in raw.get("rounds", []):
         unstable = r.get("unstable", [])
         if not unstable:
             continue
         if r["name"] == "self-check":
-            head = ("Unstable series (Go's two self-check windows did not move them the same way: Go's "
+            head = ("Unstable series, timing (Go's two self-check windows did not move them the same way: Go's "
                     "background jobs; the other rounds compare them only by whether the family exists)")
         else:
             head = f"Unstable series in the `{r['name']}` round, compared only by whether the family exists"
