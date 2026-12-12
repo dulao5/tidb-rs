@@ -506,6 +506,22 @@ class VerdictTest(unittest.TestCase):
             self.assertIn("Fixed, remove from integrationtest-expected.json: `a/t:0` (now match)", text)
             self.assertNotIn("b/t:5", text)
 
+    def test_integrationtest_matching_nondeterministic_entry_is_not_fixed(self):
+        # A nondeterministic answer that matched this run is counted apart, not "fixed"; a
+        # matching bug entry still is.
+        with tempfile.TemporaryDirectory() as d:
+            it_results(d, [("a/t", "match"), ("a/t", "match")])
+            rc, first = report(d, parts="integrationtest", expected={
+                "a/t:0": {"class": "bug", "reason": "r", "issue": "TODO"},
+                "a/t:1": {"class": "nondeterministic", "reason": "r"}})
+            self.assertEqual(rc, 0)
+            with open(f"{d}/report.md") as f:
+                text = f.read()
+            self.assertIn("Fixed, remove from integrationtest-expected.json: `a/t:0` (now match).", text)
+            self.assertNotIn("a/t:1", text)
+            self.assertIn("Nondeterministic entries that matched this run (keep them, they vary "
+                          "between runs): 1.", text)
+
     def test_integrationtest_more_diverged_skips_than_baseline_is_regressed(self):
         # tidb-rs starts rejecting a USE: its reads are skipped, nothing mismatches.
         with tempfile.TemporaryDirectory() as d:
