@@ -36,15 +36,6 @@
     "issue": "#1028"
    }
   },
-  "table": {
-   "table/recursive_cte: with recursive reach as (select 1 as n union all select e.dst from edges e join reach r on e.src = r.n) select n from reach order by n": {
-    "reason": "result column table name is the CTE name, Go reports the recursive part's alias",
-    "issue": "#1025"
-   },
-   "table/recursive_cte: with recursive reach as (select 1 as n union select e.dst from edges e join reach r on e.src = r.n) select n from reach order by n": {
-    "reason": "result column table name is the CTE name, Go reports the recursive part's alias",
-    "issue": "#1025"
-   }
-  }
+  "table": {}
  }
 }

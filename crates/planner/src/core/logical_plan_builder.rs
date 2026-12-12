@@ -632,8 +632,14 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
 /// walks down through Selection / Sort / Limit and reads them). The names are shared `Arc`s
 /// here; this replaces each renamed name by its new value in every plan of the subtree that
 /// holds the same `Arc` (D09.1 spec §3 item 4, M-FT).
+///
+/// `shared_roots` are other plans that may hold the same names without being below `p`: the
+/// seed part of a recursive CTE being built, whose names Go's `tryBuildCTE` hands to the
+/// `LogicalCTETable` of the recursive self-reference without copying them
+/// (`logical_plan_builder.go:4905-4907`). Go's write therefore reaches the seed too, and every
+/// later reference of the CTE copies the renamed names (#1025).
 // glue: Go's in-place write through shared *types.FieldName pointers
-fn set_tbl_name_shared(arena: &mut PlanArena, p: PlanId, as_name: &CIStr) {
+fn set_tbl_name_shared(arena: &mut PlanArena, p: PlanId, shared_roots: &[PlanId], as_name: &CIStr) {
     let renamed: Vec<(Arc<FieldName>, Arc<FieldName>)> = names_of(arena, p)
         .iter()
         .filter(|name| !name.hidden)
@@ -644,6 +650,7 @@ fn set_tbl_name_shared(arena: &mut PlanArena, p: PlanId, as_name: &CIStr) {
         })
         .collect();
     let mut stack = vec![p];
+    stack.extend_from_slice(shared_roots);
     while let Some(id) = stack.pop() {
         let node = arena.get(id);
         stack.extend(node.children().iter().copied());
@@ -785,8 +792,17 @@ impl<'ast> PlanBuilder<'ast> {
                     }
                 };
                 if !x.as_name.l().is_empty() {
-                    // Non-LATERAL: preserve original behavior — update TblName in place.
-                    set_tbl_name_shared(&mut ctx.arena, p, &ci(&x.as_name));
+                    // Non-LATERAL: preserve original behavior — update TblName in place
+                    // (`logical_plan_builder.go:526-533`). The names of a recursive CTE's
+                    // self-reference are the seed part's own (`tryBuildCTE`, `:4905-4907`),
+                    // so the write reaches the seed of every CTE being built as well.
+                    let seeds: Vec<PlanId> = self
+                        .outer_ctes
+                        .iter()
+                        .filter(|cte| cte.is_building)
+                        .filter_map(|cte| cte.seed_lp)
+                        .collect();
+                    set_tbl_name_shared(&mut ctx.arena, p, &seeds, &ci(&x.as_name));
                 }
                 // `TableName` is not a select block, so we do not need to handle it.
                 if !is_table_name
