@@ -68,6 +68,16 @@
       "reason": "Open file descriptors follow when closed connections release their sockets, not the workload; it changed on Go and not on tidb-rs in run 48913481681 (tidb-rs exposes the family)."
     },
     {
+      "family": "tidb_tikvclient_source_request_seconds",
+      "kinds": [
+        "series_only_a",
+        "series_only_b",
+        "count"
+      ],
+      "match": "source=\"[^\"]*_internal_[^\"]*\"",
+      "reason": "Go's own internal requests (source *_internal_*), e.g. DistTask's recoverMetaLoop upserting mysql.dist_framework_meta every 90 s (pkg/disttask/framework/taskexecutor/manager.go:54,149; pkg/domain/domain.go:1754), not the workload; seen in run 48927547175's self-check."
+    },
+    {
       "family": "tidb_server_plan_cache_*",
       "kinds": [
         "delta",
