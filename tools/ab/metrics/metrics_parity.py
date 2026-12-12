@@ -29,10 +29,6 @@ run: Go's background sessions and timers, its scrape counter) are left out. The 
 longer than Go's longest background timer the workload's families can see (BACKGROUND_PERIOD), so
 each of those timers fires in it at least once.
 
-A gauge outside DELTA_FAMILIES samples a state (memory, open files, goroutines, cache sizes): when
-it changes is not set by the workload. For such a gauge, a series counts as only on one side when
-the other side does not have it at all, not when it merely did not change there.
-
 Every difference is a line `<round> <kind> <family> <detail>`; expected.json allow-lists the
 tolerated ones, each with a one-line reason.
 
@@ -272,14 +268,10 @@ def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=
             if fa[attr] != fb[attr]:
                 diffs.append((kind, fam, f"A: {fa[attr]!r} / B: {fb[attr]!r}"))
         ka, kb = a_moved.get(fam, set()), b_moved.get(fam, set())
-        # A state gauge (see the module doc): a series is one side's only when the other lacks it.
-        state = fa["type"] == "gauge" and fam not in DELTA_FAMILIES
         for k in sorted(ka - kb):
-            if not (state and k in fb["series"]):
-                diffs.append(("series_only_a", fam, render(k)))
+            diffs.append(("series_only_a", fam, render(k)))
         for k in sorted(kb - ka):
-            if not (state and k in fa["series"]):
-                diffs.append(("series_only_b", fam, render(k)))
+            diffs.append(("series_only_b", fam, render(k)))
         hist = fa["type"] in ("histogram", "summary")
         if hist or fam in DELTA_FAMILIES:
             for k in sorted(ka & kb):

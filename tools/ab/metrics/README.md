@@ -74,11 +74,11 @@ log-backup advancer ticks every 12 s), so each such timer fires in it at least o
 earlier 10 s window weekly run 48913481681 saw `tidb_domain_load_sysvarcache_total`
 move in only one of Go's two self-check windows, and the advancer tick in Go's strict window only.
 
-A gauge outside the delta families samples a state (memory, open files, goroutines, cache sizes);
-when it changes is not set by the workload. For such a gauge a series counts as only on one side
-when the other side does not have the series at all, not when it merely kept its value (the same
-run saw `go_memstats_mspan_sys_bytes` change in one self-check window, and `process_open_fds`
-change on Go but not on tidb-rs).
+Gauges that sample the process (`go_memstats_mspan_sys_bytes`, which follows Go's GC, and
+`process_open_fds`, which follows when closed connections release their sockets) can change in
+one window and not in the other without any difference in behaviour. The same run saw both; they
+are allow-listed for `series_only_*` in `expected.json`, as are the two timer families above and
+the other differences of that run (du-maya's request on PR #1009).
 
 After B's run A is scraped once more: a family B has counts as one A has when A has it by then
 (Go registers some families lazily, e.g. a client-go gauge that appeared between Go's two windows
@@ -92,7 +92,7 @@ For every family the workload moved on A, or moved on B when A has the family:
 |---|---|
 | `missing_on_b` | the workload moved the family on A; B does not have it |
 | `type`, `help`, `label_names` | the family's type, help text or label names (without `le` / `quantile`) differ |
-| `series_only_a`, `series_only_b` | a label-value tuple the workload moved on one side only (for a gauge outside `DELTA_FAMILIES`: one the other side does not have) |
+| `series_only_a`, `series_only_b` | a label-value tuple the workload moved on one side only |
 | `delta` | for the deterministic families of `DELTA_FAMILIES` (statements, commands, errors, disconnections, connections, plan cache, expensive executors): a series moved by another amount |
 | `count` | for every histogram and summary: its `_count` moved by another amount (sums and buckets are not compared) |
 | `outcome` | a workload statement ended differently |

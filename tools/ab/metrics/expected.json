@@ -37,6 +37,37 @@
       "reason": "client-rust's own PD request metrics (its stats.rs), kept next to the pd/client families by design (docs/adr/0006-metrics.md, decision 4)."
     },
     {
+      "family": "go_memstats_mspan_sys_bytes",
+      "kinds": [
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "self-check"
+      ],
+      "reason": "A Go runtime gauge that changes with GC and heap growth, not with the workload: it changed in only one of Go's two self-check windows of run 48913481681."
+    },
+    {
+      "family": "tidb_domain_load_sysvarcache_total",
+      "kinds": [
+        "series_only_a",
+        "series_only_b"
+      ],
+      "match": "type=\"ok\"",
+      "rounds": [
+        "self-check"
+      ],
+      "reason": "Go rebuilds its sysvar cache on a 30 s timer (pkg/domain/domain.go:2041), not per statement; the 35 s idle window usually masks it, run 48913481681's 10 s window did not."
+    },
+    {
+      "family": "process_open_fds",
+      "kinds": [
+        "series_only_a",
+        "series_only_b"
+      ],
+      "reason": "Open file descriptors follow when closed connections release their sockets, not the workload; it changed on Go and not on tidb-rs in run 48913481681 (tidb-rs exposes the family)."
+    },
+    {
       "family": "tidb_server_plan_cache_*",
       "kinds": [
         "delta",
@@ -89,6 +120,13 @@
         "missing_on_b"
       ],
       "reason": "Go's infoschema v2 table-cache hook (sieveStatusHookImpl, pkg/infoschema/metrics.go); tidb-rs installs the empty hook (crates/infoschema/src/sieve.rs), so it exposes none of the three families: #1011."
+    },
+    {
+      "family": "tidb_log_backup_advancer_tick_duration_sec",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); tidb-rs runs no advancer: #1011."
     },
     {
       "family": "tidb_tikvclient_replica_selector_failure_counter",
