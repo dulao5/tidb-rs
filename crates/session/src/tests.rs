@@ -705,8 +705,22 @@ fn an_old_result_does_not_touch_a_newer_statement() {
 /// that a slow runner pushed over the 300 ms slow log threshold panicked in `stats_count`.
 /// The `WRITE_SLOW_LOG` hint takes the same path as a statement over the threshold, without
 /// depending on the clock or on the process-wide `enable_slow_log` switch.
+///
+/// With `tidb_generate_binary_plan` ON (the default) the slow log also builds the binary plan
+/// (`getBinaryPlan`), whose operator info and access object come from Go's type switch on
+/// the plan's concrete type: the mock, which reports a `TableReader` kind without being a
+/// `PhysicalTableReader`, takes the default arm (`ExplainInfo`, no access object).
 #[test]
 fn a_statement_written_to_the_slow_log_encodes_its_plan() {
+    use std::sync::atomic::Ordering;
+    use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
+    // The process-wide flag as the server sets it (the global default, ON), whatever the
+    // tests that ran before left; serialized as `binary_plan_column_is_read_back_from_statements_summary`.
+    {
+        let _serial = PREPARED_COUNT.lock();
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
+    }
+    assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
     let store = MockStore::new(10);
     let mut s = session(&store);
     let stmt = compile(&mut s, "SELECT a FROM t", 2);
@@ -721,6 +735,12 @@ fn a_statement_written_to_the_slow_log_encodes_its_plan() {
     assert_eq!(
         tidb_executor::adapter::get_plan_tree(&mut s.core),
         format!("tidb_decode_plan('{encoded}')")
+    );
+    let binary = s.vars().stmt_ctx().get_binary_plan().to_owned();
+    assert!(!binary.is_empty(), "the slow log built the binary plan");
+    assert_eq!(
+        tidb_executor::adapter::get_binary_plan(&mut s.core).unwrap(),
+        binary
     );
 }
 

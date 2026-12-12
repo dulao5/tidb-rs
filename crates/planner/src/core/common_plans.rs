@@ -1437,92 +1437,77 @@ impl Explain {
             est_rows = format_float(si.row_count, b'f', 2, 64);
         }
 
-        let (access_object, operator_info) = match p.kind() {
-            // dataAccesser implementations
-            PhysicalKind::PointGet => {
-                let pg = p
-                    .as_any()
-                    .downcast_ref::<PointGetPlan>()
-                    .expect("PhysicalKind::PointGet must be PointGetPlan");
+        // `p.(dataAccesser)`, then `p.(partitionAccesser)`: Go asserts the interfaces on the
+        // concrete type. The kind tag names the type a plan of that kind has; a node of another
+        // type (a test double reporting a reader kind) implements neither, so it takes Go's
+        // default arm (`ExplainInfo`, no access object) instead of failing the downcast.
+        let data_accesser: Option<(String, String)> = match p.kind() {
+            PhysicalKind::PointGet => p.as_any().downcast_ref::<PointGetPlan>().map(|pg| {
                 (
                     pg.access_object().to_string(),
                     pg.operator_info(false, &ctx.vars.enable_redact_log),
                 )
-            }
-            PhysicalKind::BatchPointGet => {
-                let bpg = p
-                    .as_any()
-                    .downcast_ref::<BatchPointGetPlan>()
-                    .expect("PhysicalKind::BatchPointGet must be BatchPointGetPlan");
-                (bpg.access_object().to_string(), bpg.operator_info(false))
-            }
-            PhysicalKind::TableScan => {
-                let ts = p
-                    .as_any()
-                    .downcast_ref::<PhysicalTableScan>()
-                    .expect("PhysicalKind::TableScan must be PhysicalTableScan");
+            }),
+            PhysicalKind::BatchPointGet => p
+                .as_any()
+                .downcast_ref::<BatchPointGetPlan>()
+                .map(|bpg| (bpg.access_object().to_string(), bpg.operator_info(false))),
+            PhysicalKind::TableScan => p.as_any().downcast_ref::<PhysicalTableScan>().map(|ts| {
                 (
                     ts.access_object().to_string(),
                     table_scan_operator_info(ts, ctx, false),
                 )
-            }
-            PhysicalKind::IndexScan => {
-                let is = p
-                    .as_any()
-                    .downcast_ref::<PhysicalIndexScan>()
-                    .expect("PhysicalKind::IndexScan must be PhysicalIndexScan");
+            }),
+            PhysicalKind::IndexScan => p.as_any().downcast_ref::<PhysicalIndexScan>().map(|is| {
                 (
                     is.access_object().to_string(),
                     index_scan_operator_info(is, ctx, false),
                 )
+            }),
+            PhysicalKind::MemTable => p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
+                .map(|mt| {
+                    (
+                        mt.access_object().to_string(),
+                        crate::core::explain::mem_table_operator_info(mt, false),
+                    )
+                }),
+            PhysicalKind::CTE => p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
+                .map(|cte| (cte.access_object().to_string(), cte.operator_info(false))),
+            _ => None,
+        };
+        let (access_object, operator_info) = match data_accesser {
+            Some(info) => info,
+            None => {
+                let any = p.as_any();
+                let access_object = match p.kind() {
+                    PhysicalKind::TableReader => any
+                        .downcast_ref::<PhysicalTableReader>()
+                        .map(|tr| tr.access_object(ctx))
+                        .transpose()?
+                        .map(|ao| ao.to_string()),
+                    PhysicalKind::IndexReader => any
+                        .downcast_ref::<PhysicalIndexReader>()
+                        .map(|ir| ir.access_object(ctx))
+                        .transpose()?
+                        .map(|ao| ao.to_string()),
+                    PhysicalKind::IndexLookUpReader => any
+                        .downcast_ref::<PhysicalIndexLookUpReader>()
+                        .map(|ilu| ilu.access_object(ctx))
+                        .transpose()?
+                        .map(|ao| ao.to_string()),
+                    PhysicalKind::IndexMergeReader => any
+                        .downcast_ref::<PhysicalIndexMergeReader>()
+                        .map(|im| im.access_object(ctx))
+                        .transpose()?
+                        .map(|ao| ao.to_string()),
+                    _ => None,
+                };
+                (access_object.unwrap_or_default(), p.explain_info(ctx))
             }
-            PhysicalKind::MemTable => {
-                let mt = p
-                    .as_any()
-                    .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
-                    .expect("PhysicalKind::MemTable must be PhysicalMemTable");
-                (
-                    mt.access_object().to_string(),
-                    crate::core::explain::mem_table_operator_info(mt, false),
-                )
-            }
-            PhysicalKind::CTE => {
-                let cte = p
-                    .as_any()
-                    .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
-                    .expect("PhysicalKind::CTE must be PhysicalCTE");
-                (cte.access_object().to_string(), cte.operator_info(false))
-            }
-            // partitionAccesser implementations
-            PhysicalKind::TableReader => {
-                let tr = p
-                    .as_any()
-                    .downcast_ref::<PhysicalTableReader>()
-                    .expect("PhysicalKind::TableReader must be PhysicalTableReader");
-                (tr.access_object(ctx)?.to_string(), tr.explain_info(ctx))
-            }
-            PhysicalKind::IndexReader => {
-                let ir = p
-                    .as_any()
-                    .downcast_ref::<PhysicalIndexReader>()
-                    .expect("PhysicalKind::IndexReader must be PhysicalIndexReader");
-                (ir.access_object(ctx)?.to_string(), ir.explain_info(ctx))
-            }
-            PhysicalKind::IndexLookUpReader => {
-                let ilu = p
-                    .as_any()
-                    .downcast_ref::<PhysicalIndexLookUpReader>()
-                    .expect("PhysicalKind::IndexLookUpReader must be PhysicalIndexLookUpReader");
-                (ilu.access_object(ctx)?.to_string(), ilu.explain_info(ctx))
-            }
-            PhysicalKind::IndexMergeReader => {
-                let im = p
-                    .as_any()
-                    .downcast_ref::<PhysicalIndexMergeReader>()
-                    .expect("PhysicalKind::IndexMergeReader must be PhysicalIndexMergeReader");
-                (im.access_object(ctx)?.to_string(), im.explain_info(ctx))
-            }
-            _ => (String::new(), p.explain_info(ctx)),
         };
         Ok((
             est_rows,
@@ -1844,91 +1829,73 @@ fn binary_op_from_flat_op(
     }
 
     // Operator info and access object: dataAccesser (OperatorInfo(false), AccessObject) and
-    // partitionAccesser (ExplainInfo, accessObject); the other operators' ExplainInfo.
-    let access_object: Option<Box<dyn AccessObject>> = match p.kind() {
-        PhysicalKind::PointGet => {
-            let pg = p
-                .as_any()
-                .downcast_ref::<PointGetPlan>()
-                .expect("PhysicalKind::PointGet must be PointGetPlan");
-            out.set_operator_info(pg.operator_info(false, &explain_ctx.vars.enable_redact_log));
-            Some(pg.access_object())
+    // partitionAccesser (ExplainInfo, accessObject); the other operators' ExplainInfo. Go
+    // asserts the interfaces on the concrete type (`fop.Origin.(dataAccesser)`, the type switch
+    // on `fop.Origin`). The kind tag names the type a plan of that kind has; a node of another
+    // type (a test double reporting a reader kind) implements neither, so it takes Go's
+    // default arm instead of failing the downcast.
+    let any = p.as_any();
+    let data_accesser: Option<(String, Box<dyn AccessObject>)> = match p.kind() {
+        PhysicalKind::PointGet => any.downcast_ref::<PointGetPlan>().map(|pg| {
+            (
+                pg.operator_info(false, &explain_ctx.vars.enable_redact_log),
+                pg.access_object(),
+            )
+        }),
+        PhysicalKind::BatchPointGet => any
+            .downcast_ref::<BatchPointGetPlan>()
+            .map(|bpg| (bpg.operator_info(false), bpg.access_object())),
+        PhysicalKind::TableScan => any.downcast_ref::<PhysicalTableScan>().map(|ts| {
+            (
+                table_scan_operator_info(ts, explain_ctx, false),
+                ts.access_object(),
+            )
+        }),
+        PhysicalKind::IndexScan => any.downcast_ref::<PhysicalIndexScan>().map(|is| {
+            (
+                index_scan_operator_info(is, explain_ctx, false),
+                is.access_object(),
+            )
+        }),
+        PhysicalKind::MemTable => any
+            .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
+            .map(|mt| {
+                (
+                    crate::core::explain::mem_table_operator_info(mt, false),
+                    mt.access_object(),
+                )
+            }),
+        PhysicalKind::CTE => any
+            .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
+            .map(|cte| (cte.operator_info(false), cte.access_object())),
+        _ => None,
+    };
+    let access_object: Option<Box<dyn AccessObject>> = match data_accesser {
+        Some((operator_info, ao)) => {
+            out.set_operator_info(operator_info);
+            Some(ao)
         }
-        PhysicalKind::BatchPointGet => {
-            let bpg = p
-                .as_any()
-                .downcast_ref::<BatchPointGetPlan>()
-                .expect("PhysicalKind::BatchPointGet must be BatchPointGetPlan");
-            out.set_operator_info(bpg.operator_info(false));
-            Some(bpg.access_object())
-        }
-        PhysicalKind::TableScan => {
-            let ts = p
-                .as_any()
-                .downcast_ref::<PhysicalTableScan>()
-                .expect("PhysicalKind::TableScan must be PhysicalTableScan");
-            out.set_operator_info(table_scan_operator_info(ts, explain_ctx, false));
-            Some(ts.access_object())
-        }
-        PhysicalKind::IndexScan => {
-            let is = p
-                .as_any()
-                .downcast_ref::<PhysicalIndexScan>()
-                .expect("PhysicalKind::IndexScan must be PhysicalIndexScan");
-            out.set_operator_info(index_scan_operator_info(is, explain_ctx, false));
-            Some(is.access_object())
-        }
-        PhysicalKind::MemTable => {
-            let mt = p
-                .as_any()
-                .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
-                .expect("PhysicalKind::MemTable must be PhysicalMemTable");
-            out.set_operator_info(crate::core::explain::mem_table_operator_info(mt, false));
-            Some(mt.access_object())
-        }
-        PhysicalKind::CTE => {
-            let cte = p
-                .as_any()
-                .downcast_ref::<crate::core::physical_plans::PhysicalCTE>()
-                .expect("PhysicalKind::CTE must be PhysicalCTE");
-            out.set_operator_info(cte.operator_info(false));
-            Some(cte.access_object())
-        }
-        PhysicalKind::TableReader => {
+        None => {
             out.set_operator_info(p.explain_info(explain_ctx));
-            let tr = p
-                .as_any()
-                .downcast_ref::<PhysicalTableReader>()
-                .expect("PhysicalKind::TableReader must be PhysicalTableReader");
-            Some(tr.access_object(explain_ctx)?)
-        }
-        PhysicalKind::IndexReader => {
-            out.set_operator_info(p.explain_info(explain_ctx));
-            let ir = p
-                .as_any()
-                .downcast_ref::<PhysicalIndexReader>()
-                .expect("PhysicalKind::IndexReader must be PhysicalIndexReader");
-            Some(ir.access_object(explain_ctx)?)
-        }
-        PhysicalKind::IndexLookUpReader => {
-            out.set_operator_info(p.explain_info(explain_ctx));
-            let ilu = p
-                .as_any()
-                .downcast_ref::<PhysicalIndexLookUpReader>()
-                .expect("PhysicalKind::IndexLookUpReader must be PhysicalIndexLookUpReader");
-            Some(ilu.access_object(explain_ctx)?)
-        }
-        PhysicalKind::IndexMergeReader => {
-            out.set_operator_info(p.explain_info(explain_ctx));
-            let im = p
-                .as_any()
-                .downcast_ref::<PhysicalIndexMergeReader>()
-                .expect("PhysicalKind::IndexMergeReader must be PhysicalIndexMergeReader");
-            Some(im.access_object(explain_ctx)?)
-        }
-        _ => {
-            out.set_operator_info(p.explain_info(explain_ctx));
-            None
+            match p.kind() {
+                PhysicalKind::TableReader => any
+                    .downcast_ref::<PhysicalTableReader>()
+                    .map(|tr| tr.access_object(explain_ctx))
+                    .transpose()?,
+                PhysicalKind::IndexReader => any
+                    .downcast_ref::<PhysicalIndexReader>()
+                    .map(|ir| ir.access_object(explain_ctx))
+                    .transpose()?,
+                PhysicalKind::IndexLookUpReader => any
+                    .downcast_ref::<PhysicalIndexLookUpReader>()
+                    .map(|ilu| ilu.access_object(explain_ctx))
+                    .transpose()?,
+                PhysicalKind::IndexMergeReader => any
+                    .downcast_ref::<PhysicalIndexMergeReader>()
+                    .map(|im| im.access_object(explain_ctx))
+                    .transpose()?,
+                _ => None,
+            }
         }
     };
     if let Some(ao) = access_object {
