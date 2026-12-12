@@ -751,4 +751,63 @@ approver = "pending-owner"
             None
         );
     }
+
+    #[test]
+    fn shipped_r14_covers_only_prepare_last_plan_from_cache_hit_vs_miss() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let d = "1 row(s) only in A, e.g. (\"0\"); 1 row(s) only in B, e.g. (\"1\")";
+        let hit = l.rule(
+            "integrationtest",
+            "planner/core/tests/prepare/prepare",
+            "select @@last_plan_from_cache",
+            "rows",
+            d,
+        );
+        assert_eq!(
+            hit.as_ref().map(|h| h.kind("rows")).as_deref(),
+            Some("ruled:R14")
+        );
+        // Reverse direction (cache miss on B when Go hit), other planes, other statements, and
+        // other files must not be hidden by R14.
+        assert_eq!(
+            l.rule(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                "select @@last_plan_from_cache",
+                "rows",
+                "1 row(s) only in A, e.g. (\"1\"); 1 row(s) only in B, e.g. (\"0\")",
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                "select @@last_plan_from_cache",
+                "metadata",
+                d,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                "select @@last_plan_from_binding",
+                "rows",
+                d,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule(
+                "integrationtest",
+                "planner/core/plan_cache",
+                "select @@last_plan_from_cache",
+                "rows",
+                d,
+            ),
+            None
+        );
+    }
 }
