@@ -134,7 +134,12 @@ directives are ignored. Only read-only statements are sent to B: SELECT/TABLE/VA
 USE. Everything else is counted as skipped and never sent anywhere. Writes go to A only in a
 setup section: lines after `-- ab:setup` (until `-- ab:test`) or the `--setup` file; there SET
 and USE also run on B so both sessions stay in sync. SELECT-like statements also run as
-prepared statements without parameters unless `--no-prepared`. Examples:
+prepared statements without parameters unless `--no-prepared`. A statement that runs with both
+protocols and is followed by statements that read the diagnostics area (`SHOW WARNINGS`,
+`SHOW ERRORS`, `@@warning_count`, `@@error_count`) runs with them in two passes: its text run and
+their text runs, then its prepared run and their prepared runs. Each of them then reads what the
+same protocol's run of that statement left (a PREPARE resets the diagnostics, so after the
+prepared run of a failing statement they are empty on both sides, #1055). Examples:
 `workloads/constants.sql` (no data needed), `workloads/sample.sql` (setup section).
 
 `workloads/imported/{expr,query,table}.sql` (#1006): statements of a public differential corpus

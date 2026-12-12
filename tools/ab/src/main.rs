@@ -557,8 +557,60 @@ async fn run_control(a: &mut Side, b: &mut Side, census: &mut Census) {
     census.control = Control::Judged(v.name().to_string());
 }
 
+/// Which of its protocols a case runs in one call of [`run_case`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The text run, then the prepared run (each when the case has it).
+    Both,
+    /// Only the text run.
+    Text,
+    /// Only the prepared run.
+    Ps,
+}
+
+/// The order the cases run in, as (case index, phase).
+///
+/// Each case runs whole, in file order, except one that runs with both protocols and is
+/// followed by statements that read the diagnostics area (`SHOW WARNINGS`, `SHOW ERRORS`,
+/// `@@warning_count`, `@@error_count`; [`sql::reads_diagnostics`]). Its prepared run would
+/// replace the diagnostics of its text run (Go's `COM_STMT_PREPARE` resets the statement
+/// context, `PrepareExec.Next` → `ResetContextOfStmt`), so the readers would only see what the
+/// prepared run left. The group then runs as two passes: the case's text run and the readers'
+/// text runs, then the case's prepared run and the readers' prepared runs. Each reader reads
+/// the diagnostics of the same protocol's run of the statement before it.
+///
+/// `protocols` is [`case_protocols`]; setup and skipped cases neither join nor start a group.
+fn schedule(cases: &[Case], protocols: impl Fn(&Case) -> Vec<&'static str>) -> Vec<(usize, Phase)> {
+    let statement = |c: &Case| !c.setup && !matches!(c.kind, Kind::Other(_));
+    let mut out = Vec::with_capacity(cases.len());
+    let mut i = 0;
+    while i < cases.len() {
+        let both = statement(&cases[i]) && protocols(&cases[i]).len() == 2;
+        let readers = if both {
+            cases[i + 1..]
+                .iter()
+                .take_while(|c| statement(c) && sql::reads_diagnostics(&c.sql))
+                .count()
+        } else {
+            0
+        };
+        if readers == 0 {
+            out.push((i, Phase::Both));
+            i += 1;
+            continue;
+        }
+        let group = i..=i + readers;
+        out.extend(group.clone().map(|j| (j, Phase::Text)));
+        out.extend(group.map(|j| (j, Phase::Ps)));
+        i += readers + 1;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_case(
     case: &Case,
+    phase: Phase,
     cli: &Cli,
     a: &mut Side,
     b: &mut Side,
@@ -567,7 +619,7 @@ async fn run_case(
     census: &mut Census,
 ) {
     let text_sql = case.text_sql();
-    if case.text && (cli.protocol != Protocols::Ps || !case.prepared) {
+    if phase != Phase::Ps && case.text && (cli.protocol != Protocols::Ps || !case.prepared) {
         let t = Instant::now();
         let oa = a.query(&text_sql).await;
         let ta = t.elapsed();
@@ -610,7 +662,7 @@ async fn run_case(
         }
         report.time(case, (&oa, ta), (&ob, tb), false);
     }
-    if cli.protocol != Protocols::Text && case.prepared {
+    if phase != Phase::Text && cli.protocol != Protocols::Text && case.prepared {
         let params: Vec<_> = case.params.iter().map(Param::to_value).collect();
         let fresh = case.execute == 1;
         let t = Instant::now();
@@ -958,7 +1010,8 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
             cli.protocol
         );
     }
-    for case in &cases {
+    for (i, phase) in schedule(&cases, |c| case_protocols(c, &cli)) {
+        let case = &cases[i];
         if case.setup {
             run_setup(case, &mut a, &mut b).await;
             census.add(census_record(
@@ -986,7 +1039,17 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
             }
             continue;
         }
-        run_case(case, &cli, &mut a, &mut b, &mut report, &probe, &mut census).await;
+        run_case(
+            case,
+            phase,
+            &cli,
+            &mut a,
+            &mut b,
+            &mut report,
+            &probe,
+            &mut census,
+        )
+        .await;
     }
     run_control(&mut a, &mut b, &mut census).await;
     a.disconnect().await;
@@ -1075,6 +1138,87 @@ mod tests {
             setup: false,
             execute: 0,
         }
+    }
+
+    /// The protocols of [`case_protocols`] with `--protocol both`.
+    fn both_protocols(c: &Case) -> Vec<&'static str> {
+        if c.setup || matches!(c.kind, Kind::Other(_)) {
+            return vec!["text"];
+        }
+        let mut v = Vec::new();
+        if c.text {
+            v.push("text");
+        }
+        if c.prepared {
+            v.push("ps");
+        }
+        v
+    }
+
+    fn stmt(sql: &str, prepared: bool) -> Case {
+        Case {
+            sql: sql.into(),
+            prepared,
+            ..case("t")
+        }
+    }
+
+    /// #1055: a failing statement's prepared rerun used to run before the next `SHOW ERRORS`,
+    /// whose result was then the diagnostics of the rerun's `COM_STMT_PREPARE` (empty on both
+    /// sides). The readers now run right after the same protocol's run of the statement.
+    #[test]
+    fn diagnostics_readers_follow_the_same_protocols_run() {
+        let cases = vec![
+            stmt("set @@sql_select_limit = 0", false),
+            stmt("select no_such_col", true),
+            stmt("show errors", false),
+            stmt("select @@warning_count, @@error_count", true),
+            stmt("show warnings", false),
+            stmt("select 1", true),
+        ];
+        assert_eq!(
+            schedule(&cases, both_protocols),
+            vec![
+                (0, Phase::Both),
+                (1, Phase::Text),
+                (2, Phase::Text),
+                (3, Phase::Text),
+                (4, Phase::Text),
+                (1, Phase::Ps),
+                (2, Phase::Ps),
+                (3, Phase::Ps),
+                (4, Phase::Ps),
+                (5, Phase::Both),
+            ]
+        );
+    }
+
+    /// Without a statement run with both protocols before them, or after a statement that is
+    /// not sent to B, the readers run in file order.
+    #[test]
+    fn diagnostics_readers_without_a_two_protocol_statement_keep_file_order() {
+        let mut skipped = stmt("select @@warning_count", true);
+        skipped.kind = Kind::Other("not read-only".into());
+        let mut setup = stmt("select 2", true);
+        setup.setup = true;
+        let cases = vec![
+            stmt("select no_such_col", false),
+            stmt("show errors", false),
+            skipped,
+            stmt("show warnings", false),
+            setup,
+            stmt("show warnings", false),
+            stmt("select 3", true),
+            stmt("select 4", true),
+        ];
+        let order: Vec<_> = (0..cases.len()).map(|i| (i, Phase::Both)).collect();
+        assert_eq!(schedule(&cases, both_protocols), order);
+        // `--protocol text` / `ps`: one protocol each, nothing to reorder.
+        let cases = vec![stmt("select no_such_col", true), stmt("show errors", false)];
+        assert_eq!(
+            schedule(&cases, |_| vec!["text"]),
+            vec![(0, Phase::Both), (1, Phase::Both)]
+        );
     }
 
     fn rows(v: &str) -> Outcome {
