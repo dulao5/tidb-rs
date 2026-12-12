@@ -12,8 +12,17 @@ family. See README.md next to this file.
         [--b-strict 127.0.0.1:27002 --b-strict-status 127.0.0.1:10082] \
         [--expected expected.json] [--json out.json] [--dump-dir DIR] [--idle 35]
 
-Rounds: `self-check` (A against A: the harness itself; it must report nothing), `tidb-rs` (A
-against B) and, with --b-strict, `strict` (A against a tidb-rs started with --new-stack=strict).
+Rounds: `self-check` (A against A), `tidb-rs` (A against B) and, with --b-strict, `strict` (A
+against a tidb-rs started with --new-stack=strict).
+
+The self-check calibrates; it is not a gate for series. Go runs periodic jobs on timers of a
+minute and more (the GC worker's leader check, TTL timers, stats health, DistTask), and whether
+one lands in a window is timing. A series that Go's two self-check windows did not both move by
+the same amount is *unstable* in this run: the later rounds compare it only by whether its family
+exists, and list it. So is a series Go moves in a later round that the self-check did not see
+both windows move: it cannot be the workload's. The self-check still reports a family-level
+difference (a family missing or only on one side, its type, help or label names) and a statement
+outcome, and more than --max-unstable unstable series (the harness or the cluster is not steady).
 The tidb-rs rounds run only the workload steps that tidb-rs does not answer with 1235 (not
 supported) in the warm-up; the others are listed as dropped.
 
@@ -33,7 +42,8 @@ Every difference is a line `<round> <kind> <family> <detail>`; expected.json all
 tolerated ones, each with a one-line reason.
 
 Exit status:
-- 1: a difference expected.json does not list (in any round, the self-check included);
+- 1: a difference expected.json does not list (in any round; in the self-check only the
+  family-level and outcome kinds, and the unstable cap);
 - 2: nothing new, but the run is incomplete: a scrape or the workload failed to run on a side,
   or the workload moved no family at all on A;
 - 0: every round ran and nothing new was found.
@@ -91,6 +101,13 @@ DELTA_FAMILIES = {
     "tidb_executor_expensive_total": "expensive executors by type",
 }
 
+# The kinds that compare series; in the self-check they mark a series unstable instead.
+SERIES_KINDS = ("series_only_a", "series_only_b", "delta", "count")
+# More unstable series than this in the self-check is itself a difference. The most seen so far
+# was 25 (weekly run 48935021155: the GC worker's leader check and the TTL timer refresh landed
+# in one of Go's two windows); a harness or cluster that is not steady moves far more.
+MAX_UNSTABLE = 40
+
 KINDS = {
     "missing_on_b": "the workload moved the family on A; B does not have it",
     "only_on_b": "B has the family; A does not",
@@ -102,6 +119,7 @@ KINDS = {
     "delta": "a deterministic series moved by another amount",
     "count": "a histogram's or summary's _count moved by another amount",
     "outcome": "a workload statement ended differently (ok or the error code)",
+    "unstable": "self-check: more series differ between Go's two windows than --max-unstable",
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -246,16 +264,20 @@ def num(x):
     return str(int(x)) if float(x).is_integer() else repr(x)
 
 
-def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=None):
+def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=None, calib=None):
     """(differences, info) between A's window (a_before -> a_after) and B's. A difference is
     (kind, family, detail). info: the families compared, those only A has and the workload did
-    not move, and the number of background series left out.
+    not move, the number of background series left out, and the unstable series skipped.
+
+    `calib`: the self-check's (stable, unstable) sets of (family, key), see calibrate(). With
+    it, a series in `unstable`, or one A moved that is not in `stable`, is compared only by
+    whether its family exists (no series_only_*, delta or count).
 
     `a_end`: A's page scraped again after B's window. A family B has counts as one A has too
     when A has it by then: Go registers some families lazily (a client-go gauge appeared on Go
     between its two windows of the first self-check run), and B's last page is later than
     A's."""
-    diffs = []
+    diffs, skipped = [], set()
     a_moved = without(moved(a_before, a_after), background)
     b_moved = without(moved(b_before, b_after), background)
     families = set(a_moved) | {f for f in b_moved if f in a_after}
@@ -268,6 +290,11 @@ def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=
             if fa[attr] != fb[attr]:
                 diffs.append((kind, fam, f"A: {fa[attr]!r} / B: {fb[attr]!r}"))
         ka, kb = a_moved.get(fam, set()), b_moved.get(fam, set())
+        if calib is not None:
+            stable, unstable = calib
+            shaky = {k for k in ka | kb if (fam, k) in unstable or (k in ka and (fam, k) not in stable)}
+            skipped.update((fam, k) for k in shaky)
+            ka, kb = ka - shaky, kb - shaky
         for k in sorted(ka - kb):
             diffs.append(("series_only_a", fam, render(k)))
         for k in sorted(kb - ka):
@@ -284,8 +311,30 @@ def compare(a_before, a_after, b_before, b_after, background=frozenset(), a_end=
         "compared": sorted(families),
         "only_on_a": sorted(f for f in a_after if f not in b_after and f not in a_moved),
         "background": len(background),
+        "unstable": sorted(f + render(k) for f, k in skipped),
     }
     return diffs, info
+
+
+def calibrate(a_before, a_after, b_before, b_after, background=frozenset()):
+    """The self-check's (stable, unstable) sets of (family, key): two windows of the same server
+    under the same workload. Stable: moved in both windows, by the same amount where the amount
+    is compared (DELTA_FAMILIES, histograms, summaries). Unstable: moved in one window only, or
+    by different amounts."""
+    a_moved = without(moved(a_before, a_after), background)
+    b_moved = without(moved(b_before, b_after), background)
+    stable, unstable = set(), set()
+    for fam in set(a_moved) | set(b_moved):
+        ka, kb = a_moved.get(fam, set()), b_moved.get(fam, set())
+        unstable.update((fam, k) for k in ka ^ kb)
+        f = a_after.get(fam) or b_after[fam]
+        valued = f["type"] in ("histogram", "summary") or fam in DELTA_FAMILIES
+        for k in ka & kb:
+            if valued and not same(change(a_before, a_after, fam, k), change(b_before, b_after, fam, k)):
+                unstable.add((fam, k))
+            else:
+                stable.add((fam, k))
+    return frozenset(stable), frozenset(unstable)
 
 
 def background_of(*windows):
@@ -337,6 +386,8 @@ def load_expected(path):
             problems.append(f"{where}: needs a one-line reason")
         if not e.get("kinds"):
             problems.append(f"{where}: needs kinds")
+        if "unstable" in e.get("kinds", []):
+            problems.append(f"{where}: the unstable cap cannot be allow-listed")
         for k in e.get("kinds", []):
             if k not in KINDS:
                 problems.append(f"{where}: unknown kind {k!r}")
@@ -630,8 +681,10 @@ def one_side(ep, status, steps, idle, settle, dump, tag):
     return idle_page, before, page("after"), outcomes
 
 
-def run_round(name, a, b, steps, args, entries, used):
-    """One round: A's window, then B's, compared. Returns its JSON record."""
+def run_round(name, a, b, steps, args, entries, used, calib=None, calibrating=False):
+    """One round: A's window, then B's, compared. Returns (its JSON record, the calibration):
+    with `calibrating` (the self-check) the series kinds become the unstable series and the
+    calibration is returned; otherwise `calib` is applied and None returned."""
     rec = {"name": name, "a": a[0], "b": b[0], "steps": [s for s, _ in steps]}
     try:
         a_idle, a_before, a_after, a_out = one_side(*a, steps, args.idle, args.settle, args.dump_dir, f"{name}-a")
@@ -643,10 +696,19 @@ def run_round(name, a, b, steps, args, entries, used):
         a_end = parse_text(end_text)
     except Exception as e:  # noqa: BLE001
         rec["incomplete"] = f"{name}: scrape failed: {e}"
-        return rec
+        return rec, None
     bg = background_of((a_idle, a_before), (b_idle, b_before))
-    diffs, info = compare(a_before, a_after, b_before, b_after, bg, a_end)
+    diffs, info = compare(a_before, a_after, b_before, b_after, bg, a_end, None if calibrating else calib)
     diffs += compare_outcomes(a_out, b_out)
+    out_calib = None
+    if calibrating:
+        out_calib = calibrate(a_before, a_after, b_before, b_after, bg)
+        diffs = [d for d in diffs if d[0] not in SERIES_KINDS]
+        info["unstable"] = sorted(f + render(k) for f, k in out_calib[1])
+        cap = getattr(args, "max_unstable", MAX_UNSTABLE)
+        if len(out_calib[1]) > cap:
+            diffs.append(("unstable", "*", f"{len(out_calib[1])} series differ between Go's two windows "
+                                           f"(more than --max-unstable {cap})"))
     rec.update(info)
     rec["outcomes"] = {"A": a_out, "B": b_out}
     rec["differences"] = []
@@ -663,7 +725,7 @@ def run_round(name, a, b, steps, args, entries, used):
     broken = [s for s, r in a_out.items() if any(lbl in ("main connection", "step failed") for lbl, _ in r)]
     if broken:
         rec["incomplete"] = f"{name}: the workload did not run on A ({', '.join(broken)})"
-    return rec
+    return rec, out_calib
 
 
 def main():
@@ -680,7 +742,10 @@ def main():
     ap.add_argument("--idle", type=float, default=BACKGROUND_PERIOD + IDLE_MARGIN,
                     help="seconds of the idle window before each run (longer than BACKGROUND_PERIOD)")
     ap.add_argument("--settle", type=float, default=2.0, help="seconds between a run's end and its scrape")
-    ap.add_argument("--no-self-check", action="store_true", help="skip the A-against-A round")
+    ap.add_argument("--no-self-check", action="store_true",
+                    help="skip the A-against-A round (and with it the calibration: every series is compared)")
+    ap.add_argument("--max-unstable", type=int, default=MAX_UNSTABLE,
+                    help="more unstable series than this in the self-check is a difference")
     args = ap.parse_args()
     if pymysql is None:
         sys.exit("metrics_parity.py needs PyMySQL (python3 -m pip install pymysql)")
@@ -708,9 +773,12 @@ def main():
         plan.append((name, a, side, [w for w in WORKLOAD if w[0] in keep],
                      {s: probe[s] for s in probe if s not in keep}))
 
-    used, rounds, incomplete = set(), [], []
+    used, rounds, incomplete, calib = set(), [], [], None
     for name, sa, sb, steps, dropped in plan:
-        rec = run_round(name, sa, sb, steps, args, entries, used)
+        calibrating = name == "self-check"
+        rec, got = run_round(name, sa, sb, steps, args, entries, used, calib, calibrating)
+        if calibrating:
+            calib = got
         rec["dropped_steps"] = dropped
         rounds.append(rec)
         if rec.get("incomplete"):
@@ -719,7 +787,8 @@ def main():
             tag = "NEW" if d["allowed"] is None else "allowed"
             print(f"{tag}: {line_of(name, d['kind'], d['family'], d['detail'])}")
         print(f"{name}: {len(rec.get('compared', []))} families compared, {rec.get('new', 0)} new, "
-              f"{rec.get('allowed', 0)} allowed, {len(rec.get('only_on_a', []))} only on A (not moved)"
+              f"{rec.get('allowed', 0)} allowed, {len(rec.get('only_on_a', []))} only on A (not moved), "
+              f"{len(rec.get('unstable', []))} unstable series"
               + (f"; steps answered with 1235, left out: {', '.join(dropped)}" if dropped else ""))
     for why in incomplete:
         print(f"INCOMPLETE: {why}")

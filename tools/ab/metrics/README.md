@@ -54,7 +54,7 @@ statistics). Then each round runs the workload on A, then on B, never at the sam
 
 | round | A | B |
 |---|---|---|
-| `self-check` | Go TiDB | **the same Go TiDB**: the harness itself; it must report nothing |
+| `self-check` | Go TiDB | **the same Go TiDB**: the calibration (see below) |
 | `tidb-rs` | Go TiDB | tidb-rs (`--new-stack=off`, the default), running only the steps it supports |
 | `strict` | Go TiDB | tidb-rs with `--new-stack=strict` (with `--b-strict`), running only the steps it supports |
 
@@ -74,11 +74,29 @@ log-backup advancer ticks every 12 s), so each such timer fires in it at least o
 earlier 10 s window weekly run 48913481681 saw `tidb_domain_load_sysvarcache_total`
 move in only one of Go's two self-check windows, and the advancer tick in Go's strict window only.
 
-Gauges that sample the process (`go_memstats_mspan_sys_bytes`, which follows Go's GC, and
-`process_open_fds`, which follows when closed connections release their sockets) can change in
-one window and not in the other without any difference in behaviour. The same run saw both; they
-are allow-listed for `series_only_*` in `expected.json`, as are the two timer families above and
-the other differences of that run (du-maya's request on PR #1009).
+## The self-check calibrates
+
+Go runs periodic jobs on timers of a minute and more, which no idle window can wait out: the GC
+worker checks its leadership every minute and commits the lease through `internal_gc`
+(`pkg/store/gcworker/gc_worker.go:128`, `:1384`), the TTL timer runtime refreshes every minute
+(`pkg/timer/runtime/runtime.go:37`), stats health is refreshed every 20 stats leases (60 s,
+`pkg/domain/domain.go:2806`), DistTask writes its node meta every 90 s, GC itself runs every
+10 minutes. Whether one lands in a window is timing: the first weekly runs on PR #1009 found a
+different one each time (a runtime gauge and the sysvar cache, then DistTask, then 25 series of
+the GC worker and the TTL timer). So the self-check is not a gate for series; it calibrates:
+
+- A series that Go's two self-check windows did not both move, or moved by different amounts
+  where the amount is compared, is **unstable** in this run and listed (`unstable`).
+- In the `tidb-rs` and `strict` rounds, an unstable series, or a series Go moves that the
+  self-check did not see both windows move (it cannot be the workload's), is compared only by
+  whether its family exists on B (`missing_on_b` still counts). It is listed as unstable for that
+  round. Every other series is compared as below.
+- The self-check still reports what is not timing noise: a family-level difference (`missing_on_b`,
+  `only_on_b`, `type`, `help`, `label_names`), a statement `outcome`, and more unstable series than
+  `--max-unstable` (40; the most seen was 25 in weekly run 48935021155), which means the harness or
+  the cluster is not steady. That cap cannot be allow-listed.
+
+With `--no-self-check` there is no calibration and every series is compared.
 
 After B's run A is scraped once more: a family B has counts as one A has when A has it by then
 (Go registers some families lazily, e.g. a client-go gauge that appeared between Go's two windows
@@ -86,7 +104,8 @@ of the first self-check).
 
 ## What is compared
 
-For every family the workload moved on A, or moved on B when A has the family:
+For every family the workload moved on A, or moved on B when A has the family (in the tidb-rs
+rounds, the series kinds only for stable series, see above):
 
 | kind | difference |
 |---|---|
@@ -96,6 +115,7 @@ For every family the workload moved on A, or moved on B when A has the family:
 | `delta` | for the deterministic families of `DELTA_FAMILIES` (statements, commands, errors, disconnections, connections, plan cache, expensive executors): a series moved by another amount |
 | `count` | for every histogram and summary: its `_count` moved by another amount (sums and buckets are not compared) |
 | `outcome` | a workload statement ended differently |
+| `unstable` | self-check only: more unstable series than `--max-unstable` |
 
 and, whatever the workload did:
 
@@ -123,8 +143,8 @@ listed here citing it.
 
 ## Exit status
 
-- **1**: a difference `expected.json` does not list, in any round (the self-check included: then
-  the harness itself is not deterministic);
+- **1**: a difference `expected.json` does not list, in any round (in the self-check: a
+  family-level difference, an outcome, or more unstable series than the cap);
 - **2**: nothing new, but the run is incomplete: a scrape failed, the workload could not run on A,
   or it moved no family on A;
 - **0**: every round ran and nothing new was found.

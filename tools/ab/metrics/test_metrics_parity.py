@@ -228,6 +228,7 @@ class ExpectedTest(unittest.TestCase):
         self.check_rejected({"reason": "r"}, "no family")
         self.check_rejected({"family": "x", "reason": "r", "match": "("}, "bad match regex")
         self.check_rejected({"family": "x", "reason": "r"}, "needs kinds")
+        self.check_rejected({"family": "*", "kinds": ["unstable"], "reason": "r"}, "cannot be allow-listed")
 
     def test_matching(self):
         entries = [
@@ -295,6 +296,124 @@ class BinaryProtocolTest(unittest.TestCase):
         self.assertEqual(conn.sent, [(0x19, struct.pack("<I", 42))])
 
 
+# Go's background work landing in one of the self-check's two windows (weekly run 48935021155:
+# the GC worker's leader check commits through internal_gc), and a series both windows move.
+GC_TICK = ('# TYPE tidb_tikvclient_gc_worker_actions_total counter\n'
+           'tidb_tikvclient_gc_worker_actions_total{type="check_leader"} 7\n')
+SEL = (("db", ""), ("resource_group", "default"), ("type", "Select"))
+STMT = "tidb_executor_statement_total"
+GC = "tidb_tikvclient_gc_worker_actions_total"
+
+
+def run_rounds(sides, calibrating, calib=None, max_unstable=mp.MAX_UNSTABLE, entries=()):
+    """run_round with the scrapes faked: `sides` maps "a" / "b" to one_side's result."""
+    orig, orig_scrape = mp.one_side, mp.scrape
+    mp.one_side = lambda ep, status, steps, idle, settle, dump, tag: sides[tag[-1]]
+    mp.scrape = lambda status: A_AFTER + GC_TICK
+    try:
+        args = types.SimpleNamespace(idle=0, settle=0, dump_dir=None, max_unstable=max_unstable)
+        name = "self-check" if calibrating else "tidb-rs"
+        return mp.run_round(name, ("a:1", "a:2"), ("b:1", "b:2"), [("show", None)], args, list(entries), set(),
+                            calib, calibrating)
+    finally:
+        mp.one_side, mp.scrape = orig, orig_scrape
+
+
+class CalibrationTest(unittest.TestCase):
+    """The self-check calibrates: a series Go's two windows did not both move the same way is
+    unstable; later rounds compare it only by whether its family exists."""
+
+    def windows(self, gc_in_first=True):
+        a_before, a_after = A_BEFORE + GC_TICK, A_AFTER + GC_TICK.replace("} 7", "} 8")
+        b_before = b_after = A_BEFORE + GC_TICK
+        b_after = A_AFTER + GC_TICK
+        if not gc_in_first:
+            a_after, b_after = A_AFTER + GC_TICK, A_AFTER + GC_TICK.replace("} 7", "} 8")
+        return page(a_before), page(a_after), page(b_before), page(b_after)
+
+    def test_series_in_one_window_or_with_another_amount_is_unstable(self):
+        stable, unstable = mp.calibrate(*self.windows())
+        self.assertIn((GC, (("type", "check_leader"),)), unstable)
+        self.assertIn((STMT, SEL), stable)
+        # The same counter moved by 5 in one window and 6 in the other: unstable.
+        a_b, a_a, b_b, _ = self.windows()
+        b_a = page(A_AFTER.replace('type="Select"} 15', 'type="Select"} 16') + GC_TICK)
+        stable, unstable = mp.calibrate(a_b, a_a, b_b, b_a)
+        self.assertIn((STMT, SEL), unstable)
+        self.assertNotIn((STMT, SEL), stable)
+
+    def test_self_check_series_differences_are_not_differences(self):
+        a_b, a_a, b_b, b_a = self.windows()
+        rec, calib = run_rounds({"a": (a_b, a_b, a_a, {}), "b": (b_b, b_b, b_a, {})}, calibrating=True)
+        self.assertEqual(rec["new"], 0, rec["differences"])
+        self.assertEqual(rec["unstable"], [GC + '{type="check_leader"}'])
+        self.assertIn((GC, (("type", "check_leader"),)), calib[1])
+
+    def test_unstable_series_is_compared_only_by_its_family(self):
+        stable, unstable = mp.calibrate(*self.windows())
+        # The GC tick lands in A's window of the tidb-rs round; B has the family but did not move it.
+        a_b, a_a = page(A_BEFORE + GC_TICK), page(A_AFTER + GC_TICK.replace("} 7", "} 9"))
+        diffs, info = mp.compare(a_b, a_a, page(A_BEFORE + GC_TICK), page(A_AFTER + GC_TICK),
+                                 calib=(stable, unstable))
+        self.assertEqual(diffs, [])
+        self.assertEqual(info["unstable"], [GC + '{type="check_leader"}'])
+        # Without the calibration it is a difference.
+        diffs, _ = mp.compare(a_b, a_a, page(A_BEFORE + GC_TICK), page(A_AFTER + GC_TICK))
+        self.assertEqual(diffs, [("series_only_a", GC, '{type="check_leader"}')])
+        # A stable series is still compared: one Select fewer on B is a delta.
+        b_a = page(A_AFTER.replace('type="Select"} 15', 'type="Select"} 14') + GC_TICK)
+        diffs, _ = mp.compare(page(A_BEFORE + GC_TICK), page(A_AFTER + GC_TICK), page(A_BEFORE + GC_TICK), b_a,
+                              calib=(stable, unstable))
+        self.assertIn(("delta", STMT, '{db="",resource_group="default",type="Select"} A: 5 / B: 4'), diffs)
+
+    def test_series_the_self_check_never_saw_move_is_unstable(self):
+        stable, unstable = mp.calibrate(page(A_BEFORE), page(A_AFTER), page(A_BEFORE), page(A_AFTER))
+        a_a = page(A_AFTER + GC_TICK.replace("} 7", "} 8"))
+        diffs, info = mp.compare(page(A_BEFORE + GC_TICK), a_a, page(A_BEFORE + GC_TICK), page(A_AFTER + GC_TICK),
+                                 calib=(stable, unstable))
+        self.assertEqual(diffs, [])
+        self.assertEqual(info["unstable"], [GC + '{type="check_leader"}'])
+
+    def test_unstable_family_missing_on_b_still_counts(self):
+        stable, unstable = mp.calibrate(*self.windows())
+        a_a = page(A_AFTER + GC_TICK.replace("} 7", "} 9"))
+        diffs, _ = mp.compare(page(A_BEFORE + GC_TICK), a_a, page(A_BEFORE), page(A_AFTER), calib=(stable, unstable))
+        self.assertEqual(diffs, [("missing_on_b", GC, "")])
+
+    def test_series_only_on_b_that_go_never_moves_still_counts(self):
+        stable, unstable = mp.calibrate(*self.windows())
+        general = 'tidb_executor_statement_total{db="",resource_group="default",type="general"} 3\n'
+        b_a = page(A_AFTER + GC_TICK + general)
+        diffs, _ = mp.compare(page(A_BEFORE + GC_TICK), page(A_AFTER + GC_TICK), page(A_BEFORE + GC_TICK), b_a,
+                              calib=(stable, unstable))
+        self.assertEqual(diffs, [("series_only_b", STMT, '{db="",resource_group="default",type="general"}')])
+
+    def test_self_check_family_missing_on_one_side_stays_red(self):
+        # Not timing noise: the family is gone from Go's second window.
+        a_b, a_a, _, _ = self.windows()
+        b = page(drop(A_BEFORE + GC_TICK, "tidb_server_packet_io"))
+        b_a = page(drop(A_AFTER + GC_TICK, "tidb_server_packet_io"))
+        rec, _ = run_rounds({"a": (a_b, a_b, a_a, {}), "b": (b, b, b_a, {})}, calibrating=True)
+        self.assertEqual([(d["kind"], d["family"]) for d in rec["differences"] if d["allowed"] is None],
+                         [("missing_on_b", "tidb_server_packet_io_bytes")])
+
+    def test_more_unstable_series_than_the_cap_is_red(self):
+        a_b, a_a, b_b, b_a = self.windows()
+        sides = {"a": (a_b, a_b, a_a, {}), "b": (b_b, b_b, b_a, {})}
+        rec, _ = run_rounds(sides, calibrating=True, max_unstable=1)
+        self.assertEqual(rec["new"], 0)
+        rec, _ = run_rounds(sides, calibrating=True, max_unstable=0)
+        self.assertEqual([d["kind"] for d in rec["differences"]], ["unstable"])
+        self.assertEqual(rec["new"], 1)
+        # The cap cannot be allow-listed: an entry for every family does not cover it.
+        rec, _ = run_rounds(sides, calibrating=True, max_unstable=0,
+                            entries=[{"family": "*", "kinds": ["series_only_a"], "reason": "r"}])
+        self.assertEqual(rec["new"], 1)
+
+    def test_default_cap_is_above_the_most_seen(self):
+        self.assertGreater(mp.MAX_UNSTABLE, 25)  # weekly run 48935021155
+
+
 class RoundTest(unittest.TestCase):
     def test_round_marks_allowed_and_new(self):
         b_before = drop(A_BEFORE, "go_goroutines")
@@ -312,7 +431,8 @@ class RoundTest(unittest.TestCase):
             entries = [{"family": "go_*", "kinds": ["missing_on_b"], "reason": "runtime"},
                        {"family": "nothing_*", "reason": "unused"}]
             used = set()
-            rec = mp.run_round("tidb-rs", ("a:1", "a:2"), ("b:1", "b:2"), [("show", None)], args, entries, used)
+            rec, calib = mp.run_round("tidb-rs", ("a:1", "a:2"), ("b:1", "b:2"), [("show", None)], args, entries,
+                                      used)
         finally:
             mp.one_side, mp.scrape = orig, orig_scrape
         self.assertEqual(used, {0})
@@ -321,6 +441,7 @@ class RoundTest(unittest.TestCase):
         self.assertEqual(rec["new"], 2)
         self.assertEqual([d["kind"] for d in rec["differences"] if d["allowed"] is None], ["delta", "count"])
         self.assertNotIn("incomplete", rec)
+        self.assertIsNone(calib)
 
     def test_round_that_moved_nothing_is_incomplete(self):
         same = (page(A_BEFORE), page(A_BEFORE), page(A_BEFORE), {})
@@ -329,7 +450,7 @@ class RoundTest(unittest.TestCase):
         mp.scrape = lambda status: A_BEFORE
         try:
             args = types.SimpleNamespace(idle=0, settle=0, dump_dir=None)
-            rec = mp.run_round("self-check", ("a", "s"), ("a", "s"), [], args, [], set())
+            rec, _ = mp.run_round("self-check", ("a", "s"), ("a", "s"), [], args, [], set(), calibrating=True)
         finally:
             mp.one_side, mp.scrape = orig, orig_scrape
         self.assertIn("moved no metric family", rec["incomplete"])

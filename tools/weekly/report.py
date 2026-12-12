@@ -1866,15 +1866,26 @@ def section_metrics(raw, lines, top=30):
     if raw is None:
         lines.append("_Not run._\n")
         return
-    lines.append("| round | families compared | new differences | allowed | only on Go, not moved |")
-    lines.append("|---|--:|--:|--:|--:|")
+    lines.append("| round | families compared | new differences | allowed | unstable series | only on Go, not moved |")
+    lines.append("|---|--:|--:|--:|--:|--:|")
     for r in raw.get("rounds", []):
         if "compared" not in r:
-            lines.append(f"| {r['name']} | **not compared** | | | |")
+            lines.append(f"| {r['name']} | **not compared** | | | | |")
             continue
         lines.append(f"| {r['name']} | {len(r['compared'])} | {r.get('new', 0)} | {r.get('allowed', 0)} | "
-                     f"{len(r.get('only_on_a', []))} |")
+                     f"{len(r.get('unstable', []))} | {len(r.get('only_on_a', []))} |")
     lines.append("")
+    for r in raw.get("rounds", []):
+        unstable = r.get("unstable", [])
+        if not unstable:
+            continue
+        if r["name"] == "self-check":
+            head = ("Unstable series (Go's two self-check windows did not move them the same way: Go's "
+                    "background jobs; the other rounds compare them only by whether the family exists)")
+        else:
+            head = f"Unstable series in the `{r['name']}` round, compared only by whether the family exists"
+        lines.append(f"{head}: " + ", ".join(f"`{u}`" for u in unstable[:top])
+                     + (f" … and {len(unstable) - top} more" if len(unstable) > top else "") + ".\n")
     for r in raw.get("rounds", []):
         if r.get("dropped_steps"):
             lines.append(f"Steps tidb-rs answers with 1235 (not supported), left out of the `{r['name']}` round: "
