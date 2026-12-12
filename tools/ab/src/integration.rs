@@ -524,6 +524,61 @@ fn should_downgrade_hinted_session_binding_warning(
         && wa_rest.into_iter().zip(wb.iter()).all(|(a, b)| a == b)
 }
 
+/// Returns `true` when an `EXECUTE` mismatch is solely caused by Go honouring an A-only
+/// `CREATE [SESSION] BINDING ... USING ... /*+ ignore_plan_cache() */ ...` session binding
+/// (`tidb-rs` does not support session bindings yet).
+///
+/// Go exits the prepared plan cache early with `Warning 1105: skip prepared plan-cache: ignore
+/// plan cache by binding`, whereas B still enters the prepared plan cache path and therefore
+/// either emits no warning (cache hit/fill) or emits a downstream `skip prepared plan-cache: ...`
+/// warning (e.g. `'1' may be converted to INT`) that Go never reached. Any row/shape/error diff
+/// or any non-plan-cache warning diff remains a `Mismatch`.
+fn should_downgrade_ignore_plan_cache_session_binding_warning(
+    verdict: StmtOutcome,
+    kind: &str,
+    has_ignore_plan_cache_binding: bool,
+    wa: Option<&[Vec<String>]>,
+    wb: Option<&[Vec<String>]>,
+) -> bool {
+    if verdict != StmtOutcome::Mismatch || kind != "warnings" || !has_ignore_plan_cache_binding {
+        return false;
+    }
+    let (Some(wa), Some(wb)) = (wa, wb) else {
+        return false;
+    };
+    let is_ignore_pc_bind_warn = |row: &Vec<String>| {
+        row.get(1).is_some_and(|c| c.trim_matches('"') == "1105")
+            && row.get(2).is_some_and(|m| {
+                m.trim_matches('"') == "skip prepared plan-cache: ignore plan cache by binding"
+            })
+    };
+    let is_skip_pc_warn = |row: &Vec<String>| {
+        row.get(1).is_some_and(|c| c.trim_matches('"') == "1105")
+            && row.get(2).is_some_and(|m| {
+                let msg = m.trim_matches('"');
+                msg.starts_with("skip prepared plan-cache: ")
+                    || msg.starts_with("skip plan-cache: ")
+            })
+    };
+    let mut stripped_a = false;
+    let wa_rest: Vec<&Vec<String>> = wa
+        .iter()
+        .filter(|r| {
+            if is_ignore_pc_bind_warn(r) {
+                stripped_a = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !stripped_a {
+        return false;
+    }
+    let wb_rest: Vec<&Vec<String>> = wb.iter().filter(|r| !is_skip_pc_warn(r)).collect();
+    wa_rest.len() == wb_rest.len() && wa_rest.into_iter().zip(wb_rest).all(|(a, b)| a == b)
+}
+
 fn single_cell_result(o: &Outcome) -> Result<String, ()> {
     match o {
         Outcome::Rows { rows, .. } if rows.len() == 1 && rows[0].len() == 1 => {
@@ -586,6 +641,12 @@ struct Runner<'a> {
     /// Timestamp of the last A-only statement that triggered an etcd `/tidb/privilege` reload
     /// (`mysqltest::reloads_privileges`).
     last_privilege_reload: Option<tokio::time::Instant>,
+    /// Timestamp of the last A-only `SET DEFAULT ROLE` statement. Because `tidb-rs` snapshots
+    /// `default_roles` into a connection's `active_roles` once at handshake time, a subsequent
+    /// `connect` must wait until B's privilege cache has finished reloading `mysql.default_roles`
+    /// before opening the test connection (retrying `SHOW GRANTS` on an already-open connection
+    /// cannot observe newly reloaded default roles).
+    last_default_role_reload: Option<tokio::time::Instant>,
     /// Tables `(db, table)` whose optimizer `SyncLoad` ran on A only (either via an A-only query
     /// write or a read that B skipped / rejected): `SHOW STATS_TOPN` and `SHOW STATS_BUCKETS`
     /// inspect `StatsCache` items populated by `SyncLoad`, so reads covering such a table cannot
@@ -608,6 +669,78 @@ impl Runner<'_> {
     fn privilege_reload_recent(&self) -> bool {
         self.last_privilege_reload
             .is_some_and(|t| t.elapsed() < PRIVILEGE_SYNC_TIMEOUT)
+    }
+
+    /// After an A-only `SET DEFAULT ROLE` succeeds on Go, waits (bounded by
+    /// `GLOBAL_SYNC_TIMEOUT`) until a fresh login as `(user, password, db)` on B observes the
+    /// same `SHOW GRANTS` set as A, using throwaway probe connections so the real test
+    /// connections start with untouched session state (`FOUND_ROWS()`, warnings).
+    async fn await_default_role_sync(&self, user: &str, password: &str, db: Option<&str>) {
+        if !self
+            .last_default_role_reload
+            .is_some_and(|t| t.elapsed() < GLOBAL_SYNC_TIMEOUT)
+        {
+            return;
+        }
+        let Ok(mut probe_a) = Side::new(
+            "A",
+            &self.ep.a,
+            user,
+            password,
+            db,
+            self.ep.tls,
+            self.ep.timeout,
+        ) else {
+            return;
+        };
+        if probe_a.ensure_connected().await.is_err() {
+            return;
+        }
+        let oa = probe_a.query("SHOW GRANTS").await;
+        probe_a.disconnect().await;
+        let Outcome::Rows {
+            rows: mut a_rows, ..
+        } = oa
+        else {
+            return;
+        };
+        a_rows.sort();
+
+        let mut dummy = ();
+        wait_until_global_synced(
+            &mut dummy,
+            GLOBAL_SYNC_TIMEOUT,
+            GLOBAL_SYNC_POLL_INTERVAL,
+            async |_| {
+                let Ok(mut probe_b) = Side::new(
+                    "B",
+                    &self.ep.b,
+                    user,
+                    password,
+                    db,
+                    self.ep.tls,
+                    self.ep.timeout,
+                ) else {
+                    return None;
+                };
+                if probe_b.ensure_connected().await.is_err() {
+                    return Some(false);
+                }
+                let ob = probe_b.query("SHOW GRANTS").await;
+                probe_b.disconnect().await;
+                match ob {
+                    Outcome::Rows {
+                        rows: mut b_rows, ..
+                    } => {
+                        b_rows.sort();
+                        Some(b_rows == a_rows)
+                    }
+                    Outcome::Error { code: 1235, .. } => None,
+                    _ => Some(false),
+                }
+            },
+        )
+        .await;
     }
 
     /// After an A-only `SET GLOBAL` succeeds on A, waits until B observes A's new global value
@@ -657,9 +790,11 @@ impl Runner<'_> {
 
     /// After an A-only `CREATE/DROP GLOBAL BINDING`, `SET BINDING`, or `ADMIN RELOAD BINDINGS`
     /// succeeds on Go, `mysql.bind_info` is already committed in TiKV while `tidb-rs`'s
-    /// background `bind_info_lease` waits up to 3s. `SHOW GLOBAL BINDINGS` on `b_admin` calls
-    /// `domain.reload_and_list_global_bindings()` immediately without touching the test
-    /// connection's session state or warnings.
+    /// background `bind_info_lease` waits up to 3s. `SHOW GLOBAL BINDINGS` on `b_admin` relies
+    /// on `tidb-rs`'s glue-layer reload (`domain.reload_and_list_global_bindings()`) to pull the
+    /// committed rows immediately without touching the test connection's session state or
+    /// warnings (Go's own `SHOW GLOBAL BINDINGS` does not reload, and `ADMIN RELOAD BINDINGS` is
+    /// not yet ported on `tidb-rs`).
     async fn sync_global_bindings(&mut self) {
         let _ = self.b_admin.query("SHOW GLOBAL BINDINGS").await;
     }
@@ -910,6 +1045,7 @@ impl Runner<'_> {
         let items = mysqltest::parse(&src);
         let db = db_name(test);
         self.stats_syncload_diverged.clear();
+        self.last_default_role_reload = None;
         let mut counts = FileCounts::default();
         for sql in [
             format!("DROP DATABASE IF EXISTS `{db}`"),
@@ -966,6 +1102,8 @@ impl Runner<'_> {
                 } => {
                     self.await_privilege_settle().await;
                     let cdb = (!cdb.is_empty()).then_some(cdb);
+                    self.await_default_role_sync(&user, &password, cdb.as_deref())
+                        .await;
                     match self.new_conn(&user, &password, cdb.as_deref()).await {
                         Ok(c) => {
                             conns.insert(name.clone(), c);
@@ -1176,7 +1314,11 @@ impl Runner<'_> {
                         self.privilege_dml.extend(names);
                     } else if mysqltest::reloads_privileges(sql) {
                         self.privilege_dml.clear();
-                        self.last_privilege_reload = Some(tokio::time::Instant::now());
+                        let now = tokio::time::Instant::now();
+                        self.last_privilege_reload = Some(now);
+                        if mysqltest::is_set_default_role(sql) {
+                            self.last_default_role_reload = Some(now);
+                        }
                     }
                     if mysqltest::creates_session_binding(sql) {
                         conn.plan_diverged
@@ -1643,15 +1785,33 @@ impl Runner<'_> {
                 }
                 let hinted_binding = mysqltest::hinted_session_binding_key(class_sql, &conn.db)
                     .and_then(|k| conn.session_bindings.get(&k));
-                if let Some((at, stmt)) = hinted_binding
-                    && should_downgrade_hinted_session_binding_warning(
-                        v,
-                        &kind,
-                        true,
-                        wa.as_deref(),
-                        wb.as_deref(),
-                    )
-                {
+                let ignore_pc_binding = exec_text.and_then(|_| {
+                    mysqltest::session_binding_key(class_sql, &conn.db)
+                        .and_then(|k| conn.session_bindings.get(&k))
+                        .filter(|(_, stmt)| mysqltest::binding_ignores_plan_cache(stmt))
+                });
+                let binding_skip = hinted_binding
+                    .filter(|_| {
+                        should_downgrade_hinted_session_binding_warning(
+                            v,
+                            &kind,
+                            true,
+                            wa.as_deref(),
+                            wb.as_deref(),
+                        )
+                    })
+                    .or_else(|| {
+                        ignore_pc_binding.filter(|_| {
+                            should_downgrade_ignore_plan_cache_session_binding_warning(
+                                v,
+                                &kind,
+                                true,
+                                wa.as_deref(),
+                                wb.as_deref(),
+                            )
+                        })
+                    });
+                if let Some((at, stmt)) = binding_skip {
                     conn.last_on_both = false;
                     out.verdict = StmtOutcome::Skipped;
                     out.kind = REJECTED_SETTING.into();
@@ -1829,6 +1989,7 @@ pub async fn run(
         privilege_dml: BTreeSet::new(),
         instance_set: BTreeSet::new(),
         last_privilege_reload: None,
+        last_default_role_reload: None,
         stats_syncload_diverged: BTreeMap::new(),
         totals: FileCounts::default(),
         probe,
@@ -2613,6 +2774,89 @@ mod tests {
             false,
             Some(&wa_bind),
             Some(&wb_empty),
+        ));
+    }
+
+    #[test]
+    fn ignore_plan_cache_session_binding_warning_downgrade_only_hides_plan_cache_warn_diffs() {
+        let ignore_pc_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1105\"".to_string(),
+            "\"skip prepared plan-cache: ignore plan cache by binding\"".to_string(),
+        ];
+        let b_skip_pc_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1105\"".to_string(),
+            "\"skip prepared plan-cache: '1' may be converted to INT\"".to_string(),
+        ];
+        let real_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1292\"".to_string(),
+            "\"Truncated incorrect INTEGER value: 'x'\"".to_string(),
+        ];
+
+        // 1. A emits ignore_plan_cache binding warning, B emits 0 warnings (explainfor:404).
+        assert!(should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            true,
+            Some(std::slice::from_ref(&ignore_pc_warn)),
+            Some(&[]),
+        ));
+
+        // 2. A exits early with ignore_plan_cache binding warning; B enters plan cache and
+        //    emits a downstream skip prepared plan-cache warning (plan_cache:832).
+        assert!(should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            true,
+            Some(std::slice::from_ref(&ignore_pc_warn)),
+            Some(std::slice::from_ref(&b_skip_pc_warn)),
+        ));
+
+        // 3. Same extra non-plan-cache warning on both A and B -> still downgraded.
+        assert!(should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            true,
+            Some(&[ignore_pc_warn.clone(), real_warn.clone()]),
+            Some(std::slice::from_ref(&real_warn)),
+        ));
+
+        // 4. B has an extra non-plan-cache warning -> MUST stay Mismatch.
+        assert!(!should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            true,
+            Some(std::slice::from_ref(&ignore_pc_warn)),
+            Some(std::slice::from_ref(&real_warn)),
+        ));
+
+        // 5. Row diff (kind != "warnings") -> MUST stay Mismatch.
+        assert!(!should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "rows",
+            true,
+            Some(std::slice::from_ref(&ignore_pc_warn)),
+            Some(&[]),
+        ));
+
+        // 6. A did not emit the ignore_plan_cache binding warning -> MUST stay Mismatch.
+        assert!(!should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            true,
+            Some(std::slice::from_ref(&b_skip_pc_warn)),
+            Some(&[]),
+        ));
+
+        // 7. No active ignore_plan_cache binding -> MUST stay Mismatch.
+        assert!(!should_downgrade_ignore_plan_cache_session_binding_warning(
+            StmtOutcome::Mismatch,
+            "warnings",
+            false,
+            Some(std::slice::from_ref(&ignore_pc_warn)),
+            Some(&[]),
         ));
     }
 

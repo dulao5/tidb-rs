@@ -1107,3 +1107,23 @@ rationale = "Reproducible wrong-rows bug on every SQL projection and plan-cache 
 approver = "zhigang-du"
 approved = "2026-12-10"
 reopen = "Upstream fixes builtinTiDBBoundedStalenessSig.Clone in builtin_time.go:6788 to construct &builtinTiDBBoundedStalenessSig{} and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- 例外 A3 实例级 plan cache 跳过无法克隆的 PhysicalIndexMergeReader（沿用 R14 批准，#1030）----
+
+[[ruling]]
+id = "R75"
+name = "instance-plan-cache-indexmerge-prepare-506"
+class = "divergence"
+plane = "warnings"
+layer = "integrationtest"
+unit = '^planner/core/tests/prepare/prepare$'
+stmt = '(?i)^execute s4 using @a4,@b4$'
+lines = [506]
+detail = '^warnings: count A=1 B=0; warnings: first differing row #0: A="Warning", "1105", "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range" B=\(none\)$'
+example = "planner/core/tests/prepare/prepare:506"
+source = "specs/exceptions/A3-plan-cache/spec.md §6 决定 1；R14（同一负责人决定的另一表现）；#1030"
+evidence = "Go v8.5.8 实测（prepare:500-507）：在默认 tidb_enable_instance_plan_cache = OFF（会话级 plan cache）下，s4（SELECT /*+ use_index_merge(t) */ * FROM t WHERE a < ? OR b < ?）第 1 次 EXECUTE（504 行，a=1, b=1）将 PhysicalIndexMergeReader 写入会话级缓存，第 2 次 EXECUTE（506 行，a=1, b=10）调用 RebuildPlan4CachedPlan 重建 range 时失败并发出 Warning 1105 'skip plan-cache: plan rebuild failed, rebuild to get an unsafe range'；在 tidb_enable_instance_plan_cache = ON 下，Go 写入实例级缓存前调用 CloneForPlanCache（pkg/planner/core/plan_cache.go:321），而 PhysicalIndexMergeReader 未实现 CloneForPlanCache（返回 nil），第 1 次即不入缓存、第 2 次重新编译，发出 0 条 warning 且返回完全相同的行。tidb-rs 只实现实例级 plan cache（A3，R14），PhysicalIndexMergeReader 继承 instance_cacheable() -> false（crates/planner/src/base.rs:734），与 Go 实例级 plan cache ON 行为一致（506 行 0 warning，结果行一致）。"
+rationale = "沿用 R14 的批准，不是新的分歧：tidb-rs 只移植实例级 plan cache（A3 §6 决定 1，负责人 2026-11-23 批准），未实现 CloneForPlanCache 的 PhysicalIndexMergeReader 在实例级缓存下不入缓存，因此不触发 Go 会话级缓存的 rebuild-failed 告警。"
+approver = "zhigang-du"
+approved = "2026-11-23"
+reopen = "Go 为 PhysicalIndexMergeReader 实现 CloneForPlanCache 或 tools/ab 以 tidb_enable_instance_plan_cache = ON 运行 Go（差异消失），或 tidb-rs 实现会话级 plan cache，或负责人改变 A3 决定"

@@ -919,4 +919,85 @@ approver = "pending-owner"
             None
         );
     }
+
+    #[test]
+    fn shipped_r75_matches_prepare_506_only() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let d = "warnings: count A=1 B=0; warnings: first differing row #0: \
+            A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\" B=(none)";
+
+        let hit = l.rule_at(
+            "integrationtest",
+            "planner/core/tests/prepare/prepare",
+            Some(506),
+            "execute s4 using @a4,@b4",
+            "warnings",
+            d,
+        );
+        assert_eq!(
+            hit.as_ref().map(|h| h.kind("warnings")).as_deref(),
+            Some("ruled:R75")
+        );
+
+        // Missing line or any other line in the same file must NOT match.
+        for line in [None, Some(500), Some(504), Some(507)] {
+            assert_eq!(
+                l.rule_at(
+                    "integrationtest",
+                    "planner/core/tests/prepare/prepare",
+                    line,
+                    "execute s4 using @a4,@b4",
+                    "warnings",
+                    d,
+                ),
+                None,
+                "line {line:?}"
+            );
+        }
+        // Other statement, plane, detail, or unit must NOT match.
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(506),
+                "execute s3 using @a4,@b4",
+                "warnings",
+                d,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(506),
+                "execute s4 using @a4,@b4",
+                "rows",
+                d,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(506),
+                "execute s4 using @a4,@b4",
+                "warnings",
+                "warnings: count A=0 B=1; warnings: first differing row #0: A=(none) B=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\"",
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/plan_cache",
+                Some(506),
+                "execute s4 using @a4,@b4",
+                "warnings",
+                d,
+            ),
+            None
+        );
+    }
 }

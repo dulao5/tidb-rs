@@ -542,6 +542,13 @@ pub fn affects_results(var: &str) -> bool {
                 | "tidb_enable_non_prepared_plan_cache"
                 // Changes 2-stage skewed COUNT(DISTINCT) wire column NotNullFlag (0x0080 vs 0x0081).
                 | "tidb_opt_skew_distinct_agg"
+                // A rejected `tidb_replica_read='learner'` (R44) changes inapplicable-hint warnings
+                // (`INDEX_LOOKUP_PUSHDOWN`, executor/index_lookup_pushdown:201); the 6 supported
+                // modes succeed on B and never diverge here.
+                | "tidb_replica_read"
+                // Removing `'tikv'` (`'tiflash,tidb'`) turns reads into ERROR 1815
+                // (planner/core/integration:2117).
+                | "tidb_isolation_read_engines"
         )
 }
 
@@ -1004,9 +1011,18 @@ pub fn use_target(sql: &str) -> Option<String> {
     })
 }
 
+/// Whether an A-only statement updates default roles (`SET DEFAULT ROLE ...`), which Go
+/// propagates asynchronously via `NotifyUpdatePrivilege` and `tidb-rs` snapshots into a
+/// connection's `active_roles` at handshake time.
+pub fn is_set_default_role(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    t(0) == "SET" && t(1) == "DEFAULT" && t(2) == "ROLE"
+}
+
 /// Whether a statement makes Go reload its whole privilege cache from the tables:
 /// `FLUSH PRIVILEGES` and account management (GRANT, REVOKE, CREATE / DROP / ALTER / RENAME
-/// USER or ROLE, SET PASSWORD; `domain.NotifyUpdatePrivilege`).
+/// USER or ROLE, SET PASSWORD, SET DEFAULT ROLE; `domain.NotifyUpdatePrivilege`).
 pub fn reloads_privileges(sql: &str) -> bool {
     let w = words(sql);
     let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
@@ -1014,7 +1030,7 @@ pub fn reloads_privileges(sql: &str) -> bool {
         "FLUSH" => w.iter().skip(1).any(|x| x.text == "PRIVILEGES"),
         "GRANT" | "REVOKE" => true,
         "CREATE" | "DROP" | "ALTER" | "RENAME" => matches!(t(1), "USER" | "ROLE"),
-        "SET" => t(1) == "PASSWORD",
+        "SET" => t(1) == "PASSWORD" || is_set_default_role(sql),
         _ => false,
     }
 }
@@ -1139,6 +1155,18 @@ pub fn session_binding_effect(sql: &str, db: &str) -> Option<SessionBindingEffec
 /// Whether `sql` contains an optimizer hint comment `/*+ ... */` outside quotes and line
 /// comments.
 pub fn has_optimizer_hint(sql: &str) -> bool {
+    has_optimizer_hint_matching(sql, |_| true)
+}
+
+/// Whether a `CREATE [SESSION] BINDING ... USING ...` statement carries an `ignore_plan_cache`
+/// optimizer hint inside a `/*+ ... */` comment.
+pub fn binding_ignores_plan_cache(sql: &str) -> bool {
+    has_optimizer_hint_matching(sql, |body| {
+        body.to_ascii_lowercase().contains("ignore_plan_cache")
+    })
+}
+
+fn has_optimizer_hint_matching(sql: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
     let b = sql.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -1147,10 +1175,14 @@ pub fn has_optimizer_hint(sql: &str) -> bool {
             b'#' => i = sql::skip_line(b, i),
             b'-' if sql::is_dash_comment(b, i) => i = sql::skip_line(b, i),
             b'/' if b.get(i + 1) == Some(&b'*') => {
+                let end = sql::skip_block(b, i);
                 if b.get(i + 2) == Some(&b'+') {
-                    return true;
+                    let body_end = end.saturating_sub(2).max(i + 3);
+                    if pred(&sql[i + 3..body_end]) {
+                        return true;
+                    }
                 }
-                i = sql::skip_block(b, i);
+                i = end;
             }
             _ => i += 1,
         }
@@ -1158,12 +1190,10 @@ pub fn has_optimizer_hint(sql: &str) -> bool {
     false
 }
 
-/// When `sql` is a read query carrying an optimizer hint (`/*+ ... */`), returns its
-/// `(default_db, normalized_sql)` key so the runner can check if an active A-only session
-/// binding overrides those hints on A (emitting Go's `Warning 1105: The system ignores the
-/// hints in the current query and uses the hints specified in the bindSQL: ...`).
-pub fn hinted_session_binding_key(sql: &str, db: &str) -> Option<(String, String)> {
-    if !has_optimizer_hint(sql) || reads_plan(sql) {
+/// Returns the `(default_db, normalized_sql)` session-binding lookup key for a read query
+/// (`SELECT` / `WITH` / `TABLE` / `VALUES` / parenthesized query, excluding `EXPLAIN`).
+pub fn session_binding_key(sql: &str, db: &str) -> Option<(String, String)> {
+    if reads_plan(sql) {
         return None;
     }
     let toks = sql::tokens(sql);
@@ -1179,7 +1209,23 @@ pub fn hinted_session_binding_key(sql: &str, db: &str) -> Option<(String, String
     (!norm.is_empty()).then(|| (db.to_ascii_lowercase(), norm))
 }
 
+/// When `sql` is a read query carrying an optimizer hint (`/*+ ... */`), returns its
+/// `(default_db, normalized_sql)` key so the runner can check if an active A-only session
+/// binding overrides those hints on A (emitting Go's `Warning 1105: The system ignores the
+/// hints in the current query and uses the hints specified in the bindSQL: ...`).
+pub fn hinted_session_binding_key(sql: &str, db: &str) -> Option<(String, String)> {
+    if !has_optimizer_hint(sql) {
+        return None;
+    }
+    session_binding_key(sql, db)
+}
+
 fn normalize_binding_tokens(toks: &[sql::Token], sql: &str, default_db: &str) -> String {
+    let mut end = toks.len();
+    while end > 0 && toks[end - 1].depth == 0 && toks[end - 1].text(sql) == ";" {
+        end -= 1;
+    }
+    let toks = &toks[..end];
     let mut items: Vec<String> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -3492,5 +3538,48 @@ mod tests {
             "drop session binding for select * from t"
         ));
         assert!(!mutates_global_binding("show global bindings"));
+    }
+
+    #[test]
+    fn replica_read_isolation_default_role_and_ignore_plan_cache_binding() {
+        assert!(affects_results("tidb_replica_read"));
+        assert!(affects_results("tidb_isolation_read_engines"));
+
+        assert!(reloads_privileges(
+            "SET DEFAULT ROLE tsg_r1 TO tsg_u1@localhost"
+        ));
+        assert!(is_set_default_role(
+            "SET DEFAULT ROLE tsg_r1 TO tsg_u1@localhost"
+        ));
+        assert!(reloads_privileges("set default role all to u1"));
+        assert!(reloads_privileges("set default role none to u1"));
+        assert!(!is_set_default_role("set role tsg_r1"));
+
+        let db = "executor__explainfor";
+        let create_ignore =
+            "create binding for select * from t using select /*+ ignore_plan_cache() */ * from t";
+        let Some(SessionBindingEffect::Create(key)) = session_binding_effect(create_ignore, db)
+        else {
+            panic!("expected SessionBindingEffect::Create");
+        };
+        assert!(binding_ignores_plan_cache(create_ignore));
+        assert!(!binding_ignores_plan_cache(
+            "create binding for select * from t using select /*+ use_index(t, idx_a) */ * from t"
+        ));
+        assert!(!binding_ignores_plan_cache(
+            "create binding for select * from t using select '/*+ ignore_plan_cache() */' from t"
+        ));
+        // Prepared statement text with trailing semicolon matches the binding key.
+        assert_eq!(session_binding_key("select * from t;", db), Some(key));
+
+        let create_lt = "create binding for select * from t where a<1 using select /*+ ignore_plan_cache() */ * from t where a<1";
+        let Some(SessionBindingEffect::Create(lt_key)) = session_binding_effect(create_lt, db)
+        else {
+            panic!("expected Create for a<1");
+        };
+        assert_eq!(
+            session_binding_key("select * from t where a<?", db),
+            Some(lt_key)
+        );
     }
 }
