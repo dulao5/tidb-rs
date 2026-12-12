@@ -813,13 +813,18 @@ impl<'ast> PlanBuilder<'ast> {
             crate::optimize::OptimizedPlan::Physical(p) => Some(p),
             crate::optimize::OptimizedPlan::Execute(e) => e.plan,
         };
-        self.build_explain_plan(
+        let mut p = self.build_explain_plan(
             target_plan,
             &explain.format,
             Vec::new(),
             explain.analyze,
             None,
-        )
+        )?;
+        p.exec_stmt_hints = crate::hint::extract_table_hints_from_stmt_node(&explain.stmt)
+            .into_iter()
+            .cloned()
+            .collect();
+        Ok(p)
     }
 
     /// buildPrepare builds a [`Prepare`] plan (`pkg/planner/core/planbuilder.go:1607`).
