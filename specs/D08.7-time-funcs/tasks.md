@@ -39,7 +39,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 从 D08.3 继承
 
-- [ ] `D08.3-1`（D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 145 个 pb code（`Extract*` 3 个与 `AddDate*` / `SubDate*` 56 个已随 #714 移植，剩余 **86** 个全部为 `Ctor::Base`、`blocked-by:D08.7`）→ **分片消除**：`TIME2`(-6)、`TIME3`(-16)、`TIME4`(-5)、`TIME5`(-7)、`TIME6`(-30)、`TIME7`(-10)、`TIME8`(-12)，合计 `-86`；`distsql_builtin.rs:641` 的 `stubs` 基线从 `237` 递减至 `151`，`TIME8` 完成后在 `distsql_builtin.rs:636` 与 `govec_pushdown.rs:720` 移除 `"(D08.7)"`。
+- [x] `D08.3-1`（D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 145 个 pb code（`Extract*` 3 个与 `AddDate*` / `SubDate*` 56 个已随 #714 移植，剩余 **86** 个全部为 `Ctor::Base`、`blocked-by:D08.7`）→ **分片消除**：`TIME2`(-6)、`TIME3`(-16)、`TIME4`(-5)、`TIME5`(-7)、`TIME6`(-30)、`TIME7`(-10)、`TIME8`(-12)，合计 `-86`；`distsql_builtin.rs:641` 的 `stubs` 基线从 `237` 递减至 `151`（含其他块合入后实际降至 `97`，`D08.7` 桩归零），并在 `distsql_builtin.rs` 与 `govec_pushdown.rs` 移除 `"(D08.7)"`。
 
 ---
 
@@ -197,7 +197,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
   - 删除 `crates/expr-pushdown/src/distsql_builtin.rs:126` 桩注释中的 `, D08.7` 以及 `distsql_builtin.rs:636` 与 `crates/expr-pushdown/tests/govec_pushdown.rs:720` 中的 `"(D08.7)"`。
   - 在 `crates/planner/tests/govec_rewrite.rs:390` 为 `es::new_eval_context` 设定 0 参 `es::with_current_time(Arc::new(|| Ok(unix(1700000000, 0))))`（对齐 `govec/domains/rewrite.go:176`），并从 `EXPECTED_BLOCKED` 中移除 `("D08.7", ...)`（8 → 0）。
   - `timefuncs` 追加 `clockbuild`（`<clock>` 仅掩码 `tidb_sysdate_is_now = false` 的 `SysDate*` 非 NULL 值；`NOW`/`CURRENT_*`/`UTC_*`/`UNIX_TIMESTAMP()` 通过多组 `stmtTimeUnixNano` 与 TZ 精确比对；覆盖 `TiDB*` 与 `tso` / `SafeTS` 上下文）+ `timeclone`。
-- [ ] **T8.4 D08.7 全块正式闭环**
+- [x] **T8.4 D08.7 全块正式闭环**
   - 运行全量收敛：`python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/expression/src/builtin_time*.rs` 确认 `559/559`（0 missing, 0 extra, 0 duplicated）。
   - 在 `tidb-rs-tracker` 清空 `timefuncs_pending.go`、`go test ./govec -run TestBlockCoverage` 全绿、`parts.py scan --write` 移除 `data/stubs.tsv:84` 的 `D08.7` 行（`-1`）、将 `D08.7` 写入 `data/blocks_done.tsv`。
   - 在 `tidb-rs` 确认 `scripts/check_stub_ratchet.py`（`expr-pushdown: 1` 在第 126 行仍有其余块时保持 `0` 差值）、`check_one_translation.py`、`check_layers.py`、`check_model_mutability.py`、`check_rulings.py` 全绿，并在 `UTC` 与 `TZ=America/Sao_Paulo` 双时区跑通全量测试。
