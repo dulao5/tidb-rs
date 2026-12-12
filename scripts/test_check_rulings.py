@@ -151,6 +151,29 @@ reopen = "o"
             reset_tmpl = good_tmpl.replace('^custom_range$', '^select$').replace('^SELECT c FROM t WHERE id = \\?$', '^SELECT 1$').replace(f"{rel}:2", f"{rel}:4")
             self.assertEqual(problems(BASE + reset_tmpl), [])
 
+    def test_lines_field_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "executor")
+            os.makedirs(p)
+            with open(os.path.join(p, "foo.test"), "w") as f:
+                f.write("# header\nselect @@x;\nselect @@x;\nselect @@y;\n")
+            good = MATCHED.replace('example = "executor/foo:2"', 'lines = [2, 3]\nexample = "executor/foo:2"')
+            self.assertEqual(problems(BASE + good, tests_dir=d), [])
+
+            # Non-existent or non-matching line fails against tests_dir.
+            bad_missing = MATCHED.replace('example = "executor/foo:2"', 'lines = [2, 9]\nexample = "executor/foo:2"')
+            self.assertTrue(any("no statement starts at line 9" in x for x in problems(BASE + bad_missing, tests_dir=d)))
+            bad_stmt = MATCHED.replace('example = "executor/foo:2"', 'lines = [2, 4]\nexample = "executor/foo:2"')
+            self.assertTrue(any("does not match listed line executor/foo:4" in x for x in problems(BASE + bad_stmt, tests_dir=d)))
+
+            # Example line not in lines, duplicate lines, or non-integrationtest layer all fail.
+            bad_ex = MATCHED.replace('example = "executor/foo:2"', 'lines = [3]\nexample = "executor/foo:2"')
+            self.assertTrue(any("not in lines" in x for x in problems(BASE + bad_ex, tests_dir=d)))
+            bad_dup = MATCHED.replace('example = "executor/foo:2"', 'lines = [2, 2]\nexample = "executor/foo:2"')
+            self.assertTrue(any("duplicate" in x for x in problems(BASE + bad_dup, tests_dir=d)))
+            bad_layer = MATCHED.replace('layer = "integrationtest"', 'layer = "workload"').replace('example = "executor/foo:2"', 'lines = [2]\nexample = "executor/foo:2"')
+            self.assertTrue(any("only allowed for layer = 'integrationtest'" in x for x in problems(BASE + bad_layer)))
+
 
 class AuditTest(unittest.TestCase):
     def doc(self, body=MATCHED):

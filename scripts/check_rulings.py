@@ -45,12 +45,13 @@ APPROVERS = ("zhigang-du", "maintainer", "pending-owner")
 PENDING = "pending-owner"
 REQUIRED = ("id", "name", "class", "plane", "layer", "source", "evidence", "rationale", "approver",
             "reopen")
-MATCH_FIELDS = ("unit", "stmt", "detail", "example")
+MATCH_FIELDS = ("unit", "stmt", "lines", "detail", "example")
 OPTIONAL = MATCH_FIELDS + ("test", "approved", "expires")
 
-# The subset tools/ab/src/rulings.rs parses: tables, single-line strings, integers, comments.
+# The subset tools/ab/src/rulings.rs parses: tables, single-line strings, integers,
+# single-line positive integer arrays (e.g. `lines = [31, 63, 65, 67]`), comments.
 SUBSET_LINE = re.compile(
-    r"""^(\[audit\]|\[\[ruling\]\]|[A-Za-z0-9_]+ = ("(?:[^"\\]|\\["\\nt])*"|'[^']*'|[0-9]+))\s*(#.*)?$""")
+    r"""^(\[audit\]|\[\[ruling\]\]|[A-Za-z0-9_]+ = ("(?:[^"\\]|\\["\\nt])*"|'[^']*'|[0-9]+|\[[0-9]+(?:\s*,\s*[0-9]+)*\]))\s*(#.*)?$""")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -125,6 +126,15 @@ def check_example(r, tests_dir):
         problems.append(f"{rid}: unit {r['unit']!r} does not match its example's unit {name!r}")
     if not re.search(r["stmt"], sql):
         problems.append(f"{rid}: stmt {r['stmt']!r} does not match its example {ex}: {sql[:80]!r}")
+    if "lines" in r and isinstance(r["lines"], list):
+        for ln in r["lines"]:
+            if not isinstance(ln, int) or isinstance(ln, bool):
+                continue
+            lentry = by_line.get(ln)
+            if lentry is None:
+                problems.append(f"{rid}: lines entry {unit}:{ln}: no statement starts at line {ln}")
+            elif not re.search(r["stmt"], lentry[0]):
+                problems.append(f"{rid}: stmt {r['stmt']!r} does not match listed line {unit}:{ln}: {lentry[0][:80]!r}")
     return problems
 
 
@@ -215,6 +225,20 @@ def check(doc, tests_dir=None):
                     except re.error as e:
                         problems.append(f"{rid}: {k}: {e}")
                         ok = False
+            if "lines" in r:
+                if layer != "integrationtest":
+                    problems.append(f"{rid}: lines is only allowed for layer = 'integrationtest'")
+                else:
+                    lines = r["lines"]
+                    if (not isinstance(lines, list) or not lines or
+                            any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in lines)):
+                        problems.append(f"{rid}: lines must be a non-empty list of positive integers")
+                    elif len(set(lines)) != len(lines):
+                        problems.append(f"{rid}: lines contains duplicate line numbers")
+                    else:
+                        ex_m = re.fullmatch(r"(.+):(\d+)", r.get("example", ""))
+                        if ex_m and int(ex_m.group(2)) not in lines:
+                            problems.append(f"{rid}: example line {ex_m.group(2)} is not in lines {lines}")
             if ok and all(k in r for k in ("unit", "stmt", "example")):
                 problems += check_example(r, tests_dir)
         if "test" in r:
