@@ -21,6 +21,10 @@ file and over any task description.
 - **What to port**: the functions of a task are listed in the tracker repo
   (`dulao5/tidb-rs-tracker`, `data/part_funcs.tsv`, rows whose `part` is your task, e.g. `VS1-35`).
   Task rows and dependencies: [specs/VS1-vertical-slice/tasks.md](specs/VS1-vertical-slice/tasks.md) and `plan.md`.
+- **Context hygiene**: start a new session (or compact) every one or two tasks; a long session
+  re-reads stale context and drifts. Hand wide searches and log reading to a sub-agent that returns
+  a short summary, not raw output. Before acting on something you remember from earlier in the
+  session (a head SHA, a CI result, a review state), read it again.
 - **Copy conventions from merged work** of the same kind: look at a recent merged PR touching the
   same crate (`gh pr list --state merged --search <crate>`) and its tracker PR.
 
@@ -124,8 +128,29 @@ file and over any task description.
     names (`Lucky`, `Lydia`) or backticked bot logins (`` `du-lucky-agent[bot]` ``,
     `` `du-linda[bot]` ``, `` `du-nora[bot]` ``, `` `du-diana[bot]` ``, `` `du-maya[bot]` ``).
     Raft `@`-mentions stay normal.
+17. **Bug fixes come with a regression test that fails before the fix and passes after it**
+    (owner decision 2026-12-11). Paste the raw test output of both runs in the PR (the command and
+    its output, not a summary). Never report a test as passing, or a task as done, without having
+    run it: `cargo check` does not compile tests. If such a test is not feasible (for example it
+    needs a multi-host cluster), say why in the PR and give the manual reproduction instead.
+18. **A proposed fix is a hypothesis**: before implementing a fix prescribed by a reviewer, the
+    maintainer or an issue, check it against Go v8.5.8 and the contract it must keep. Follow the
+    skill [`change-instruction-critic`](.claude/skills/change-instruction-critic/SKILL.md).
+19. **PR size**: keep one PR at about 2k changed lines or fewer, not counting generated govec
+    vectors and testdata; split larger work by task (TIME4 … TIME8 style). Before opening a PR over
+    that size, or one that crosses module boundaries, run [`audit-block`](.claude/skills/audit-block/SKILL.md)
+    on it yourself (with your strongest model if you can choose) and fix what it finds.
+20. **Who writes a spec (owner decision 2026-12-11)**: specs that decide architecture, span
+    modules, target performance or touch an external contract are written by Maya (Lucky or Lydia
+    as backup). Specs for a clearly bounded slice of a Go list (for example a group of built-in
+    functions) may be drafted by the implementer, who then reviews the draft with a stronger model
+    and asks Maya to approve it **before** writing code.
 
 ## 3. Verify before opening a PR
+
+Go through [docs/process/review-lessons.md](docs/process/review-lessons.md) (mistakes reviews keep
+finding) first. When CI or the weekly build is red for a reason your change does not explain, use
+[`weekly-red-triage`](.claude/skills/weekly-red-triage/SKILL.md) before changing any expected file.
 
 These are the CI checks (`.github/workflows/ci.yml`); run all of them — for a task without a
 local cluster they are the whole acceptance:
@@ -183,8 +208,8 @@ report in the issue. Delete your worktree's `target/` after the PR is merged.
   what changes and how it was compared with Go, or "not touched". Update your task's row in
   `specs/VS1-vertical-slice/tasks.md`. Commits end with a `Co-Authored-By:` line for the model
   that wrote them; PR bodies end with the attribution line your tool adds.
-- Wait for CI and fix failures. **Never merge** — the maintainer (Maya) merges after review
-  (Lucky). Answer review comments on the PR; push fixes to the same branch.
+- Wait for CI and fix failures. **Never merge** — the maintainer (Maya) merges after the one
+  assigned reviewer (Lucky or Lydia, see docs/process/agent-workflow.md) approves the current head. Answer review comments on the PR; push fixes to the same branch.
 - Decision rights: CONSTITUTION article 9. Only four kinds of decision go to the owner (a
   user-visible difference from Go, exceptions or changing a confirmed decision, scope and gates,
   resources). Everything else — task split, boundary stubs for unported dependencies, internal

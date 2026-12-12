@@ -7,7 +7,7 @@ agent 的日常工作规则在 [CLAUDE.md](../../CLAUDE.md)。本文件只记录
 
 | 角色 | GitHub 身份 | 负责 |
 |---|---|---|
-| 负责人（zhigang-du） | `dulao5` | 方向和范围；确认 spec；裁定与 Go 的差异（`docs/testing/rulings.toml`）；预算 |
+| 负责人（zhigang-du） | `dulao5` | 方向和范围；确认例外 spec 和基础设计 spec（其余 spec 的写法和批准见 CLAUDE.md 第 20 条）；裁定与 Go 的差异（`docs/testing/rulings.toml`）；预算 |
 | Maya（主 agent） | `du-maya[bot]` | 规划和拆任务；开 `duet-ready` issue；用子 agent 做集成、性能、跨模块的工作；**合并 PR**；合并后跑端到端对比（`tools/ab`） |
 | Lucky（评审 agent） | `du-lucky-agent[bot]` | 与 Lydia 对等：评审并独立验证分派给他的 PR（包括 Maya、Duet 的），在 GitHub 上 Approve 或 Request changes |
 | Duet（自主 agent） | 暂用 `dulao5`，正文以 "[Claude Duet]" 开头（2026-11-24 负责人决定；`du-duet` 账号待 Duet 的 GitHub 连接能独立后启用） | 认领 `duet-ready` issue，按 CLAUDE.md §5 实现、开 PR、按评审意见修改 |
