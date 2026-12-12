@@ -2496,5 +2496,63 @@ class ReviewFollowUpsTest(unittest.TestCase):
             r.JSONL_PROBLEMS.clear()
 
 
+def metrics_raw(new=(), rounds=None, incomplete=(), unused=()):
+    """A metrics-raw.json as tools/ab/metrics/metrics_parity.py writes it."""
+    rounds = rounds if rounds is not None else [
+        {"name": "self-check", "compared": ["a", "b"], "only_on_a": [], "new": 0, "allowed": 0,
+         "unstable": ['tidb_tikvclient_gc_worker_actions_total{type="check_leader"}']},
+        {"name": "tidb-rs", "compared": ["a", "b", "c"], "only_on_a": ["x"], "new": len(new), "allowed": 2},
+        {"name": "strict", "compared": ["a"], "only_on_a": ["x"], "new": 0, "allowed": 1,
+         "dropped_steps": {"set": [["set names", "error 1235"]]}},
+    ]
+    return {"rounds": rounds, "new_differences": list(new), "incomplete": list(incomplete),
+            "unused_allow": list(unused)}
+
+
+class MetricsParityTest(unittest.TestCase):
+    def test_new_difference_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "metrics.json", {"part": "metrics", "status": "ok"})
+            write(d, "metrics-raw.json", metrics_raw(new=["tidb-rs missing_on_b tidb_server_foo"]))
+            rc, first = report(d, parts="metrics")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("## Metrics parity (tools/ab/metrics)", text)
+            self.assertIn("- `tidb-rs missing_on_b tidb_server_foo`", text)
+
+    def test_allowed_differences_only_are_green(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "metrics.json", {"part": "metrics", "status": "ok"})
+            write(d, "metrics-raw.json", metrics_raw(unused=["go_* ['missing_on_b']: runtime"]))
+            rc, first = report(d, parts="metrics")
+            self.assertEqual(rc, 0, first)
+            text = read(f"{d}/report.md")
+            self.assertIn("| tidb-rs | 3 | 0 | 2 | 0 | 1 |", text)
+            self.assertIn("| self-check | 2 | 0 | 0 | 1 | 0 |", text)
+            self.assertIn('Unstable series (Go\'s two self-check windows', text)
+            self.assertIn('`tidb_tikvclient_gc_worker_actions_total{type="check_leader"}`', text)
+            self.assertIn("left out of the `strict` round: `set`.", text)
+            self.assertIn("- unused allow-list entry: go_* ['missing_on_b']: runtime", text)
+
+    def test_incomplete_round(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "metrics.json", {"part": "metrics", "status": "incomplete"})
+            write(d, "metrics-raw.json", metrics_raw(
+                rounds=[{"name": "tidb-rs", "incomplete": "tidb-rs: scrape failed: refused"}],
+                incomplete=["tidb-rs: scrape failed: refused"]))
+            rc, _ = report(d, parts="metrics")
+            self.assertEqual(rc, 2)
+            text = read(f"{d}/report.md")
+            self.assertIn("| tidb-rs | **not compared** | | | | |", text)
+            self.assertIn("- **incomplete**: tidb-rs: scrape failed: refused", text)
+
+    def test_not_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "metrics.json", {"part": "metrics", "status": "incomplete"})
+            self.assertEqual(report(d, parts="metrics")[0], 2)
+            self.assertIn("## Metrics parity (tools/ab/metrics)\n\n_Not run._", read(f"{d}/report.md"))
+
+
 if __name__ == "__main__":
     unittest.main()

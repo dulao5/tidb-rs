@@ -4,7 +4,8 @@ name: Weekly build
 # playgrounds, one page of report (tools/weekly/report.py).
 #
 # - weekly (Fridays 09:00 UTC = 18:00 JST): result comparison per operator, sysbench, fault
-#   scenarios, lock resolution, TPC-H, TiDB's integration tests, TPC-H with TiFlash replicas
+#   scenarios, lock resolution, metrics parity (/metrics after one workload, tools/ab/metrics),
+#   TPC-H, TiDB's integration tests, TPC-H with TiFlash replicas
 #   (the `tiflash` part: one TiFlash node on the 4-CPU / 16 GB runner next to PD, TiKV and Go
 #   TiDB; SF 1 is about 1 GB in TiKV plus its TiFlash copy); the report is uploaded, posted
 #   on #54 and the commit is tagged weekly-YYYY-Www.
@@ -64,7 +65,7 @@ jobs:
             mode="${{ inputs.mode || 'weekly' }}"; publish="${{ inputs.publish || false }}"
           fi
           [ "$mode" = nightly ] && publish=false
-          if [ "$mode" = weekly ]; then parts='["ab","sysbench","faults","locks","tpch","tpcc","integrationtest","tiflash"]'; else parts='["ab","locks"]'; fi
+          if [ "$mode" = weekly ]; then parts='["ab","sysbench","faults","locks","metrics","tpch","tpcc","integrationtest","tiflash"]'; else parts='["ab","locks"]'; fi
           { echo "mode=$mode"; echo "parts=$parts"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
   build:

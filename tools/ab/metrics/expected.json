@@ -1,0 +1,227 @@
+{
+  "_comment": "Tolerated differences between Go TiDB's and tidb-rs's /metrics (metrics_parity.py). Each entry covers the differences whose family matches the glob `family`, of the listed `kinds` (required), whose detail the regex `match` finds, in the listed `rounds`; `reason` is one line. A difference no entry covers fails the run (exit 1). An entry that cites an issue goes when the issue is fixed; unused entries are listed in the output. The first entries were sorted from weekly run 48791796133, then checked against runs 48913481681 to 48935021155 (PR #1009). Timing noise has no entries: the self-check calibrates it (metrics_parity.py, unstable series).",
+  "allow": [
+    {
+      "family": "go_*",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Go runtime metrics of client_golang's Go collector (Go: pkg/metrics/metrics.go:127); tidb-rs has no Go runtime and fakes no go_* metric (docs/adr/0006-metrics.md)."
+    },
+    {
+      "family": "tidbrs_*",
+      "kinds": [
+        "only_on_b"
+      ],
+      "reason": "tidb-rs's own metrics (routing, sysvar cache, unknown metadata, shadow comparison; crates/metrics/src/lib.rs), which have no Go counterpart by design."
+    },
+    {
+      "family": "tidb_rs_runtime_*",
+      "kinds": [
+        "only_on_b"
+      ],
+      "reason": "tidb-rs's async runtime metrics (crates/runtime/src/metrics.rs), deliberately under their own prefix with no Go counterpart."
+    },
+    {
+      "family": "tikv_request_*",
+      "kinds": [
+        "only_on_b"
+      ],
+      "reason": "client-rust's own request metrics (its stats.rs), kept next to the client-go families by design (docs/adr/0006-metrics.md, decision 4)."
+    },
+    {
+      "family": "pd_request_*",
+      "kinds": [
+        "only_on_b"
+      ],
+      "reason": "client-rust's own PD request metrics (its stats.rs), kept next to the pd/client families by design (docs/adr/0006-metrics.md, decision 4)."
+    },
+    {
+      "family": "tidb_server_plan_cache_*",
+      "kinds": [
+        "delta",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype (--new-stack=off) has no plan cache: no hits, a miss per COM_STMT_EXECUTE (docs/adr/0006-metrics.md, metric table)."
+    },
+    {
+      "family": "tidb_tikvclient_txn_cmd_duration_seconds",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Not exposed by tidb-rs yet: #1011."
+    },
+    {
+      "family": "tidb_tikvclient_source_request_seconds",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Not exposed by tidb-rs yet: #1011."
+    },
+    {
+      "family": "tidb_session_transaction_statement_num",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Not exposed by tidb-rs yet: #1011."
+    },
+    {
+      "family": "tidb_server_query_statement_processed_keys",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Not exposed by tidb-rs yet: #1011."
+    },
+    {
+      "family": "tidb_sli_tikv_read_throughput",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Not exposed by tidb-rs yet: #1011."
+    },
+    {
+      "family": "tidb_domain_infoschema_v2_cache*",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Go's infoschema v2 table-cache hook (sieveStatusHookImpl, pkg/infoschema/metrics.go); tidb-rs installs the empty hook (crates/infoschema/src/sieve.rs), so it exposes none of the three families: #1011."
+    },
+    {
+      "family": "tidb_log_backup_advancer_tick_duration_sec",
+      "kinds": [
+        "missing_on_b"
+      ],
+      "reason": "Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); tidb-rs runs no advancer: #1011."
+    },
+    {
+      "family": "tidb_tikvclient_replica_selector_failure_counter",
+      "kinds": [
+        "only_on_b"
+      ],
+      "reason": "tidb-rs creates its children at 0, Go only on a failure: #1012."
+    },
+    {
+      "family": "tidb_server_handle_query_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+    },
+    {
+      "family": "tidb_server_query_statement_rpc_count",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+    },
+    {
+      "family": "tidb_executor_statement_total",
+      "kinds": [
+        "delta",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+    },
+    {
+      "family": "tidb_session_compile_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+    },
+    {
+      "family": "tidb_session_transaction_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+    },
+    {
+      "family": "tidb_executor_statement_total",
+      "kinds": [
+        "delta"
+      ],
+      "match": "type=\"Set\"",
+      "rounds": [
+        "strict"
+      ],
+      "reason": "The SET NAMES a driver sends right after connecting is not counted as a Set statement: #1014."
+    },
+    {
+      "family": "tidb_server_handle_query_duration_seconds",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "match": "sql_type=\"(Set|Use)\"",
+      "rounds": [
+        "strict"
+      ],
+      "reason": "The SET at connection setup keeps the handshake's Use label and is not observed as Set: #1014."
+    },
+    {
+      "family": "tidb_server_query_statement_rpc_count",
+      "kinds": [
+        "count",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "match": "sql_type=\"(Set|Use)\"",
+      "rounds": [
+        "strict"
+      ],
+      "reason": "The SET at connection setup keeps the handshake's Use label and is not observed as Set: #1014."
+    },
+    {
+      "family": "tidb_server_plan_cache_*",
+      "kinds": [
+        "delta",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "strict"
+      ],
+      "reason": "The first EXECUTE of a prepared statement counts as a plan cache hit under strict: #1015."
+    },
+    {
+      "family": "tidb_session_compile_duration_seconds",
+      "kinds": [
+        "count"
+      ],
+      "rounds": [
+        "strict"
+      ],
+      "reason": "Fewer compiles than Go under strict, with the plan cache hits of #1015."
+    }
+  ]
+}
