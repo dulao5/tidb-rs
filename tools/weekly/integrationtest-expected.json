@@ -112,6 +112,12 @@
     "reason": "column definition charset 28 instead of 46 (utf8mb4_bin) after SET NAMES gbk / utf8mb4",
     "issue": "#279"
   },
+  "planner/core/grouped_ranges_order_by:373": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "EXPLAIN stats:partial[id:allEvicted] vs full stats: line 344 enqueues t_im_in.id into AsyncLoadHistogramNeededItems on both sides, which tidb-rs's 100 ms stats-lease loads to allLoaded before line 373 (~250 ms later) while Go's 3 s stats-lease has not ticked yet (not folded by T8)",
+    "issue": "#918"
+  },
   "planner/core/indexmerge_intersection:12": {
     "class": "bug",
     "category": "explain-only",
