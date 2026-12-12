@@ -42,7 +42,12 @@ INTERFACES = {"ast.ExprNode": "Expr", "ast.StmtNode": "Stmt", "ast.ResultSetNode
 
 def hand_written_types():
     src = open(os.path.join(CRATE, "src", "ast.rs")).read()
-    return set(re.findall(r"pub (?:struct|enum|type) (\w+)", src))
+    names = set(re.findall(r"pub (?:struct|enum|type) (\w+)", src))
+    # Types hand-written in another module and re-exported by ast.rs (`pub use crate::m::{..}`,
+    # e.g. the optimizer-hint AST of hint_ast.rs) are hand-written too.
+    for group in re.findall(r"pub use crate::\w+::\{(.*?)\};", src, re.S):
+        names.update(re.findall(r"\b([A-Z]\w*)\b", group))
+    return names
 
 
 class TypeMapper:
@@ -52,7 +57,9 @@ class TypeMapper:
 
     def stub(self, go):
         pkg, _, name = go.rpartition(".")
-        rust = name if pkg in ("ast", "") else pkg.capitalize() + name
+        # v8.5.8 keeps CIStr and the DDL enums (IndexType, ViewAlgorithm, ...) in
+        # pkg/parser/model; later TiDB moved them to ast. Both map to the same Rust name.
+        rust = name if pkg in ("ast", "model", "") else pkg.capitalize() + name
         rust = handport.TYPE_NAMES.get(go, rust)
         rust = re.sub(r"\W", "", rust)
         rust = rust[0].upper() + rust[1:]

@@ -3,12 +3,20 @@
 # blank lines are skipped), as JSON lines {"src", "restore"} (or {"src", "error"}) on stdout.
 # The first output line is a provenance record {"_generated": ...} naming the TiDB commit.
 # Usage: tools/parser-port/go-baseline/restore.sh <tidb-checkout> <sql-file>
+#   <tidb-checkout> is a git checkout or the reference tree of scripts/tidb-reference.sh.
 # Builds main.go in a temporary module like bench.sh (nothing is written into the checkout).
 set -eu
 TIDB=$(cd "$1" && pwd)
-COMMIT=$(git -C "$TIDB" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
-if ! git -C "$TIDB" diff --quiet HEAD -- pkg/parser 2>/dev/null; then
-  COMMIT="$COMMIT+dirty"
+if [ -e "$TIDB/.git" ]; then
+  COMMIT=$(git -C "$TIDB" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
+  if ! git -C "$TIDB" diff --quiet HEAD -- pkg/parser 2>/dev/null; then
+    COMMIT="$COMMIT+dirty"
+  fi
+elif [ -f "$TIDB/.tidb-reference-stamp" ]; then
+  # The pinned reference tree of scripts/tidb-reference.sh (see ../regen.sh).
+  COMMIT=$(awk '{ print $2 " (" substr($3, 1, 10) ")" }' "$TIDB/.tidb-reference-stamp")
+else
+  COMMIT=unknown
 fi
 SQL=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 HERE=$(cd "$(dirname "$0")" && pwd)

@@ -1,7 +1,7 @@
 # tidb-parser
 
-TiDB's SQL grammar (`pkg/parser/parser.y` at TiDB `4cee7f2084`), compiled at build time into
-LR tables and driven by a small hand-written LR driver. Promoted from `spike-parser-ast`
+TiDB's SQL grammar (`pkg/parser/parser.y` of Go TiDB v8.5.8, `8b857efa2`), compiled at build
+time into LR tables and driven by a small hand-written LR driver. Promoted from `spike-parser-ast`
 (custom backend only; see that spike's `REPORT.md` for the measurements behind the design).
 
 ```rust
@@ -21,7 +21,7 @@ API: `parse(sql, &ParseOptions) -> Result<ParseOutput { stmts, warnings }, Parse
 ```
 TiDB parser.y ──tools/parser-port/convert_typed.py + handport.py──► grammar/tidb_typed.y (committed)
 
-build.rs ─► cfgrammar (grammar) ─► lrtable (Pager LR(1), 5,683 states)
+build.rs ─► cfgrammar (grammar) ─► lrtable (Pager LR(1), 5,103 states)
          ─► build/codegen.rs:
               OUT_DIR/tables.bin   comb-packed action/goto tables + default reductions (4.4 MB)
               OUT_DIR/actions.rs   value enum V, fn a_<p> (action) + fn r_<p> (reducer) per
@@ -46,19 +46,20 @@ runtime: src/lexer.rs (hand-written, TiDB token classification, keyword tables f
   1064 with `Scanner.Errorf`'s `line L column C near "..."` text before it: the driver records
   the lookahead token before every reduction (`Ctx::scan`), as goyacc has always read it then.
 - The generated automaton is checked against goyacc's: `tools/parser-port/regen.sh <tidb>
-  --check-tables` (isomorphic, 0 differences at `4cee7f2084`).
+  --check-tables` (isomorphic, 0 differences at v8.5.8; the one unpaired goyacc state is
+  unreachable).
 
 ## Porting status
 
-`grammar/tidb_typed.y`: 760 nonterminals, 3,235 productions (incl. the start production),
-259 value types. Every production has a typed action:
+`grammar/tidb_typed.y`: 694 nonterminals, 2,959 productions (incl. the start production),
+238 value types. Every production has a typed action:
 
 | Action kind | Productions |
 |---|---:|
-| Hand-ported from Go (`tools/parser-port/handport.py`) | 571 |
-| Passthrough `$$ = $k` | 1,075 |
-| Constants (`true`/`false`, `nil` → `None`/default, empty list, unit) | 202 |
-| **Placeholder** `ph(...)`: builds a generic `Node` holding its children | 1,386 |
+| Hand-ported from Go (`tools/parser-port/handport.py`) | 610 |
+| Passthrough `$$ = $k` | 995 |
+| Constants (`true`/`false`, `nil` → `None`/default, empty list, unit) | 188 |
+| **Placeholder** `ph(...)`: builds a generic `Node` holding its children | 1,165 |
 
 Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 
@@ -89,14 +90,14 @@ flagged. `ParseOptions` supports `window_functions` and `sql_mode` (`ANSI_QUOTES
 `REAL_AS_FLOAT`; no MariaDB / client-charset decoding yet).
 
 Semantic actions that reject input in Go but are placeholders here make us accept some invalid
-statements: 616 of 706 invalid corpus statements are rejected today.
+statements: 552 of 643 invalid corpus statements are rejected today.
 
 ### Tests (`cargo test -p tidb-parser`, < 1 s after build)
 
-- `tests/acceptance.rs`: all 4,140 default-mode cases of TiDB's `parser_test.go`
-  (`tests/data/all_cases.jsonl`): 3,434/3,434 valid accepted; invalid rejected 616/706
-  (asserted ≥ 616).
-- `tests/restore_golden.rs`: of the 3,434 cases with an expected `Restore()` text, the 1,192
+- `tests/acceptance.rs`: all 3,821 default-mode cases of TiDB's `parser_test.go`
+  (`tests/data/all_cases.jsonl`): 3,178/3,178 valid accepted; invalid rejected 552/643
+  (asserted ≥ 552).
+- `tests/restore_golden.rs`: of the 3,178 cases with an expected `Restore()` text, the 1,176
   that are fully inside the ported subset restore byte-identically (and round-trip through a
   second parse), except one allowlisted case (raw latin1 bytes in the Go source that a `&str`
   cannot carry).
@@ -113,7 +114,8 @@ statements: 616 of 706 invalid corpus statements are rejected today.
 ## Performance
 
 `cargo run --release -p tidb-parser --example bench` (3,434 accepted statements, 183 KB;
-Apple M4 Pro, rustc 1.89, 2026-10-23; three runs):
+Apple M4 Pro, rustc 1.89, 2026-10-23; three runs). Measured on the earlier `4cee7f2084` grammar
+and corpus, before the regeneration from v8.5.8; the table sizes and build times below too:
 
 | | stmts/s |
 |---|---:|
@@ -136,15 +138,18 @@ example 7.2 MB. Build dependencies are compiled with `opt-level = 3` (workspace
 ## Regenerating
 
 ```
-tools/parser-port/regen.sh <tidb-checkout> [--check-tables]
+tools/parser-port/regen.sh "$(scripts/tidb-reference.sh)" [--check-tables]
 ```
 
-rewrites `grammar/tidb_typed.y`, `grammar/typed_report.json`, `src/gen_types.rs`,
-`src/keywords_gen.rs` and `tests/data/all_cases.jsonl` (each records the TiDB commit in its
-header). Porting an action = add it to `tools/parser-port/handport.py` (plus the AST in
-`src/ast.rs` and its Restore in `src/restore.rs`), regenerate, and check the restore-golden
-coverage. `cargo run -p tidb-parser --example restore -- "<sql>"` (or `-- --corpus [FILTER]`)
-prints our restore text, for comparison with Go's.
+run on the pinned v8.5.8 reference tree (`TIDB_REFERENCE_MIRROR=release` where GitHub archives
+are unreachable; `--check-tables` needs `go`) rewrites `grammar/tidb_typed.y`,
+`grammar/typed_report.json`, `src/gen_types.rs`, `src/keywords_gen.rs`, `src/charset_gen.rs`
+and `tests/data/all_cases.jsonl` (each records the TiDB version and commit in its header).
+`tools/parser-port/go-baseline/restore.sh` records `tests/data/prototype.jsonl` the same way.
+Porting an action = add it to `tools/parser-port/handport.py` (plus the AST in `src/ast.rs` and
+its Restore in `src/restore.rs`), regenerate, and check the restore-golden coverage.
+`cargo run -p tidb-parser --example restore -- "<sql>"` (or `-- --corpus [FILTER]`) prints our
+restore text, for comparison with Go's.
 
 ## Open design points
 

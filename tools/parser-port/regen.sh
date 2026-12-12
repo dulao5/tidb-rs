@@ -10,7 +10,8 @@
 #
 # Usage: tools/parser-port/regen.sh <tidb-checkout> [--check-tables]
 #
-#   <tidb-checkout>   root of a pingcap/tidb checkout (read-only; nothing is written there)
+#   <tidb-checkout>   root of a TiDB checkout, or the pinned reference tree printed by
+#                     scripts/tidb-reference.sh (read-only; nothing is written there)
 #   --check-tables    also build goyacc from the checkout (into a temp dir), and check that
 #                     goyacc's LALR automaton and ours are isomorphic (compare_tables.py).
 #                     Needs `go`; rebuilds crates/parser with TIDB_PARSER_DUMP_TABLE set.
@@ -20,7 +21,7 @@
 set -eu
 
 if [ $# -lt 1 ]; then
-  sed -n '2,18p' "$0"
+  sed -n '2,20p' "$0"
   exit 2
 fi
 TIDB=$(cd "$1" && pwd)
@@ -32,9 +33,17 @@ CRATE=$REPO/crates/parser
 PY="python3 -I -B"
 
 [ -f "$P/parser.y" ] || { echo "no $P/parser.y" >&2; exit 1; }
-COMMIT=$(git -C "$TIDB" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
-if ! git -C "$TIDB" diff --quiet HEAD -- pkg/parser 2>/dev/null; then
-  COMMIT="$COMMIT+dirty"
+if [ -e "$TIDB/.git" ]; then
+  COMMIT=$(git -C "$TIDB" rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
+  if ! git -C "$TIDB" diff --quiet HEAD -- pkg/parser 2>/dev/null; then
+    COMMIT="$COMMIT+dirty"
+  fi
+elif [ -f "$TIDB/.tidb-reference-stamp" ]; then
+  # The pinned reference tree of scripts/tidb-reference.sh (a source archive, not a git
+  # checkout): its stamp is "<repo> <tag> <commit> <sha256>"; the script verified the tree.
+  COMMIT=$(awk '{ print $2 " (" substr($3, 1, 10) ")" }' "$TIDB/.tidb-reference-stamp")
+else
+  COMMIT=unknown
 fi
 export PARSER_PORT_SOURCE="TiDB $COMMIT"
 echo "source: $PARSER_PORT_SOURCE ($P)"

@@ -11,10 +11,6 @@
     "reason": "a 88-digit integer literal is not clamped to 65 nines as Go does",
     "issue": "#192"
    },
-   "parser/bare_keyword_identifier: select json_sum_crc32(1 as signed array)": {
-    "reason": "error 1105 where Go answers 1064",
-    "issue": "#1026"
-   },
    "parser/go_test_differential: SELECT CAST('[1,2,3]' AS VECTOR(3))": {
     "reason": "prepared metadata: VECTOR cast column type BLOB where Go says LONG_BLOB (ps only)",
     "issue": "#1028"

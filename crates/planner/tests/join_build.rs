@@ -650,12 +650,17 @@ fn ambiguous_common_columns() {
     }
 }
 
-/// `FULL OUTER JOIN` (which v8.5.8's grammar rejects) stops at the parser's boundary stub
-/// instead of being built as an inner join.
+/// `FULL OUTER JOIN` is a syntax error, as in v8.5.8's grammar: it has no FULL join type, so
+/// `FULL` is read as the alias of `t1` and `OUTER` does not fit there. It never reaches the
+/// join builder (as an inner join or otherwise).
 #[test]
-fn full_join_is_blocked_not_inner() {
-    let (err, _) = build_err("SELECT * FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a");
-    assert_eq!(blocked_by(&err), Some("D02.2"), "{err}");
+fn full_outer_join_is_a_syntax_error() {
+    let sql = "SELECT * FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.a";
+    let err = parse(sql, &ParseOptions::default()).expect_err("FULL OUTER JOIN must not parse");
+    assert!(
+        matches!(&err, tidb_parser::ParseError::Syntax { near, .. } if near == "OUTER"),
+        "{err}"
+    );
 }
 
 /// Every interface method Go's `LogicalJoin` overrides is explicit: the ones of later

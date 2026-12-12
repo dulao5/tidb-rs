@@ -7,7 +7,7 @@
 //!   * `btFuncTokenMap` keywords only when followed by '(' (allowing whitespace under `IGNORE_SPACE`)
 //!   * `windowFuncTokenMap` keywords only when window functions are enabled
 //!   * multi-token fusion: AS OF, MEMBER OF, TO TIMESTAMP <str>, TO TSO <int>,
-//!     OPTIONALLY ENCLOSED BY, FULL OUTER JOIN
+//!     OPTIONALLY ENCLOSED BY
 //!   * `||` -> pipes (under `PIPES_AS_CONCAT`) or pipesAsOr, `NOT` -> not2 (under
 //!     `HIGH_NOT_PRECEDENCE`), `"..."` -> identifier (under `ANSI_QUOTES`), `\` in strings
 //!     kept literal (under `NO_BACKSLASH_ESCAPES`), `_charset'str'` / N'str' -> underscoreCS
@@ -166,15 +166,11 @@ pub(crate) struct Ids {
     optionally: u32,
     enclosed: u32,
     by: u32,
-    full: u32,
-    outer: u32,
-    join: u32,
     asof: u32,
     memberof: u32,
     to_timestamp: u32,
     to_tso: u32,
     optionally_enclosed_by: u32,
-    full_join_type: u32,
     // optimizer hint position
     for_kwd: u32,
     binding: u32,
@@ -235,15 +231,11 @@ impl TokenTable {
             optionally: id("optionally"),
             enclosed: id("enclosed"),
             by: id("by"),
-            full: id("full"),
-            outer: id("outer"),
-            join: id("join"),
             asof: id("asof"),
             memberof: id("memberof"),
             to_timestamp: id("toTimestamp"),
             to_tso: id("toTSO"),
             optionally_enclosed_by: id("optionallyEnclosedBy"),
-            full_join_type: id("fullJoinType"),
             for_kwd: id("forKwd"),
             binding: id("binding"),
         };
@@ -1153,9 +1145,6 @@ impl<'a> Lexer<'a> {
                 Some((t.to_tso, 2))
             } else if a.id == t.optionally && b == Some(t.enclosed) && c == Some(t.by) {
                 Some((t.optionally_enclosed_by, 3))
-            } else if a.id == t.full && b == Some(t.outer) && c == Some(t.join) {
-                // TiDB only rewrites FULL itself; OUTER JOIN stay as separate tokens.
-                Some((t.full_join_type, 1))
             } else {
                 None
             };

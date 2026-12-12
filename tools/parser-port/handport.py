@@ -31,6 +31,9 @@ TYPES = {
     "SetOprClause": "Vec<SetOprNode>",
     "RolenameComposed": "Box<AuthRoleIdentity>",
     "RolenameWithoutIdent": "Box<AuthRoleIdentity>",
+    # Go v8.5.8: a string (the ESCAPE literal, or "\\" when absent). Kept as raw bytes (the
+    # literal may be a non-UTF-8 byte) plus whether ESCAPE was written (`escape_explicit`).
+    "LikeOrIlikeEscapeOpt": "Box<LikeEscapeSpec>",
 }
 
 A = {}
@@ -252,7 +255,6 @@ act("JoinTable", "TableRef straightJoin TableRef using '(' ColumnNameList ')'",
     "Box::new(Join { left: Some($1), right: Some($3), straight_join: true, using: $6, ..Default::default() })")
 act("JoinType", "left", "JoinType::LeftJoin")
 act("JoinType", "right", "JoinType::RightJoin")
-act("JoinType", "fullJoinType", "JoinType::FullJoin")
 
 # --- expressions -----------------------------------------------------------------------------
 def binop(rule, syms, op, l=1, r=3):
@@ -428,8 +430,8 @@ for kind, is_like in [("LikeOrNotOp", "true"), ("IlikeOrNotOp", "false")]:
             // goyacc: yylex.AppendError(ErrWrongArguments.GenWithStackByArgs("ESCAPE")); return 1
             p.fail_code(1210, crate::ctx::tidb_message(1210, tidb_base::go_args!["ESCAPE"]), $span.start());
         }
-        // ESCAPE '' is explicit with no escape character (Escape = 0).
-        let escape = spec.escape.first().copied().unwrap_or(0);
+        // goyacc: else if len(escape) == 0 { escape = "\\\\" }
+        let escape = spec.escape.first().copied().unwrap_or(b'\\\\');
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
             expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: %s,
         }))
@@ -492,21 +494,6 @@ act("SimpleExpr", "builtinCast '(' Expression as CastType ArrayKwdOpt ')'", """{
         }
         p.explicit_charset.set(false);
         Expr::FuncCast(Box::new(FuncCastExpr { expr: $3, tp, function_type: CastFunctionType::Cast, explicit_char_set: explicit_charset }))
-    }""")
-act("SimpleExpr", "jsonSumCrc32 '(' Expression as CastType array ')'", """{
-        // Copied from CAST, except that ARRAY is enforced to be true.
-        let mut tp = $5;
-        let (default_flen, default_decimal) = default_length_and_decimal_for_cast(tp.tp);
-        if tp.flen == UNSPECIFIED_LENGTH { tp.flen = default_flen; }
-        if tp.decimal == UNSPECIFIED_LENGTH { tp.decimal = default_decimal; }
-        tp.array = true;
-        let explicit_charset = p.explicit_charset.get();
-        if !explicit_charset && tp.charset != crate::charset::CHARSET_BIN {
-            tp.charset = crate::charset::CHARSET_UTF8MB4.into();
-            tp.collate = crate::charset::COLLATION_UTF8MB4.into();
-        }
-        p.explicit_charset.set(false);
-        Expr::JSONSumCrc32(Box::new(JSONSumCrc32Expr { expr: $3, tp, explicit_char_set: explicit_charset }))
     }""")
 act("SimpleExpr", "caseKwd ExpressionOpt WhenClauseList ElseOpt end",
     "Expr::Case(Box::new(CaseExpr { value: $2, when_clauses: $3, else_clause: $4 }))")
@@ -584,9 +571,6 @@ act("FunctionCallGeneric", "Identifier '.' Identifier '(' ExpressionListOpt ')'"
         Expr::FuncCall(Box::new(FuncCallExpr { tp, schema: CIStr::new($1), fn_name: CIStr::new($3), args: $5 }))
     }""")
 act("FunctionCallKeyword", "FunctionNameConflict '(' ExpressionListOpt ')'", "call($1, $3)")
-act("FunctionCallKeyword", "interval '(' Expression ',' Expression ')'", "call(INTERVAL, vec![$3, $5])")
-act("FunctionCallKeyword", "interval '(' Expression ',' Expression ',' ExpressionList ')'",
-    "{ let mut args = vec![$3, $5]; args.extend($7); call(INTERVAL, args) }")
 act("FunctionCallKeyword", "builtinUser '(' ExpressionListOpt ')'", "call(tok_text($lexer, &$1), $3)")
 act("FunctionCallKeyword", "FunctionNameOptionalBraces OptionalBraces", "call($1, Vec::new())")
 act("FunctionCallKeyword", "builtinCurDate '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
@@ -599,7 +583,7 @@ act("FunctionCallKeyword", "charType '(' ExpressionList using CharsetName ')'",
 for tok, name in [("dateType", "DATE_LITERAL"), ("timeType", "TIME_LITERAL"), ("timestampType", "TIMESTAMP_LITERAL")]:
     act("FunctionCallKeyword", f"{tok} stringLit", f"call({name}, vec![val_nocs(tok_string_datum($lexer, &$2))])")
 act("FunctionCallKeyword", "insert '(' ExpressionListOpt ')'", "call(INSERT_FUNC, $3)")
-act("FunctionCallKeyword", "mod '(' Expression ',' Expression ')'",
+act("FunctionCallKeyword", "mod '(' BitExpr ',' BitExpr ')'",
     "Expr::Binary(Box::new(BinaryOperationExpr { op: Op::Mod, l: $3, r: $5 }))")
 act("FunctionCallKeyword", "password '(' ExpressionListOpt ')'", "call(PASSWORD_FUNC, $3)")
 act("FuncDatetimePrec", "'(' intLit ')'", "Some(val(int_lit_datum(tok_ascii($lexer, &$2)), p))")
@@ -643,7 +627,6 @@ act("FunctionCallNonKeyword", "weightString '(' Expression as binaryType FieldLe
     "call(tok_text($lexer, &$1), vec![$3, val(Datum::Str(\"BINARY\".into()), p), val(Datum::Int($6), p)])")
 act("FunctionCallNonKeyword", "builtinTranslate '(' Expression ',' Expression ',' Expression ')'",
     "call(tok_text($lexer, &$1), vec![$3, $5, $7])")
-act("FunctionCallNonKeyword", "compress '(' ExpressionListOpt ')'", "call(tok_text($lexer, &$1), $3)")
 act("FunctionNameSequence", "lastval '(' TableName ')'", "call(LAST_VAL, vec![Expr::TableName($3)])")
 act("FunctionNameSequence", "setval '(' TableName ',' SignedNum ')'",
     "call(SET_VAL, vec![Expr::TableName($3), val(Datum::Int($5), p)])")
@@ -663,7 +646,7 @@ T1 = "tok_text($lexer, &$1)"
 agg("avg '(' BuggyDefaultFalseDistinctOpt Expression ')' OptWindowingClause", T1, "vec![$4]", "$3", 6)
 agg("builtinApproxCountDistinct '(' ExpressionList ')'", T1, "$3")
 agg("builtinApproxPercentile '(' ExpressionList ')'", T1, "$3")
-for tok in ["builtinBitAnd", "builtinBitOr", "builtinBitXor", "builtinMaxCount", "builtinMinCount", "jsonArrayagg"]:
+for tok in ["builtinBitAnd", "builtinBitOr", "builtinBitXor", "jsonArrayagg"]:
     agg(f"{tok} '(' Expression ')' OptWindowingClause", T1, "vec![$3]", win=5)
     agg(f"{tok} '(' all Expression ')' OptWindowingClause", T1, "vec![$4]", win=6)
 agg("builtinCount '(' DistinctKwd ExpressionList ')'", T1, "$4", "true")
@@ -678,7 +661,7 @@ act("SumExpr", "builtinGroupConcat '(' BuggyDefaultFalseDistinctOpt ExpressionLi
             None => Expr::Aggregate(Box::new(AggregateFuncExpr { f: tok_text($lexer, &$1), args, distinct: $3, order: $5 })),
         }
     }""")
-for tok in ["builtinMax", "builtinMin", "builtinSum", "builtinSumInt", "builtinStddevSamp", "builtinVarSamp"]:
+for tok in ["builtinMax", "builtinMin", "builtinSum", "builtinStddevSamp", "builtinVarSamp"]:
     agg(f"{tok} '(' BuggyDefaultFalseDistinctOpt Expression ')' OptWindowingClause", T1, "vec![$4]", "$3", 6)
 agg("builtinStddevPop '(' BuggyDefaultFalseDistinctOpt Expression ')' OptWindowingClause",
     "AGG_FUNC_STDDEV_POP.to_string()", "vec![$4]", "$3", 6)
@@ -1018,7 +1001,6 @@ act("ExprOrDefault", "defaultKwd", "Expr::Default(Box::default())")
 act("VariableName", "Identifier '.' Identifier", 'format!("{}.{}", $1, $3)')
 for syms, fields in [("VariableName EqOrAssignmentEq SetExpr", "name: $1, value: $3"),
                      ("global VariableName EqOrAssignmentEq SetExpr", "name: $2, value: $4, is_global: true"),
-                     ("instance VariableName EqOrAssignmentEq SetExpr", "name: $2, value: $4, is_instance: true"),
                      ("session VariableName EqOrAssignmentEq SetExpr", "name: $2, value: $4"),
                      ("local VariableName EqOrAssignmentEq SetExpr", "name: $2, value: $4")]:
     act("VariableAssignment", syms,
@@ -1083,8 +1065,6 @@ show_stmt("show create sequence TableName", show("CreateSequence", "table: Some(
 show_stmt("show create placement policy PolicyName", show("CreatePlacementPolicy", "db_name: $5, "))
 show_stmt("show create resource group ResourceGroupName", show("CreateResourceGroup", "resource_group_name: $5, "))
 show_stmt("show create user Username", show("CreateUser", "user: Some($4), "))
-show_stmt("show masking policies forKwd TableName WhereClauseOptional",
-          show("MaskingPolicies", "table: Some($5), where_: $6, "))
 act("ShowStmt", "show tableKwd TableName PartitionNameListOpt regions WhereClauseOptional", """{
         let mut table = $3;
         table.partition_names = $4;
@@ -1126,7 +1106,7 @@ show_stmt("show OptFull processlist", show("ProcessList", "full: $2, "))
 show_stmt("show profiles", show("Profiles"))
 show_stmt("show privileges", show("Privileges"))
 show_stmt("show builtins", show("Builtins"))
-show_stmt("show ShowImportJobTarget Int64Num", show("ImportJobs", "import_job_id: Some($3), import_job_raw: $2, "))
+show_stmt("show importKwd job Int64Num", show("ImportJobs", "import_job_id: Some($4), "))
 show_stmt("show distribution job Int64Num", show("DistributionJobs", "distribution_job_id: Some($4), "))
 show_stmt("show create procedure TableName", show("CreateProcedure", "procedure: Some($4), "))
 act("ShowStmt", "show tableKwd TableName PartitionNameListOpt distributions WhereClauseOptional", """{
@@ -1143,7 +1123,6 @@ def stats_table(name):
 
 for syms, code in [
         ("engines", show("Engines")),
-        ("storageClass transitions", show("StorageClassTransitions")),
         ("databases", show("Databases")),
         ("config", show("Config")),
         ("CharsetKw", show("Charset")),
@@ -1187,9 +1166,7 @@ for syms, code in [
         ("restores", show("Restores")),
         ("placement", show("Placement")),
         ("placement labels", show("PlacementLabels")),
-        ("importKwd groups", show("ImportGroups")),
-        ("importKwd group stringLit", show("ImportGroups", "show_group_key: tok_text($lexer, &$3), ")),
-        ("ShowImportJobsTarget", show("ImportJobs", "import_job_raw: $1, ")),
+        ("importKwd jobs", show("ImportJobs")),
         ("distribution jobs", show("DistributionJobs"))]:
     act("ShowTargetFilterable", syms, code)
 act("ShowLikeOrWhereOpt", "", "None")
@@ -1393,6 +1370,9 @@ act("IdentList", "Identifier", "vec![CIStr::new($1)]")
 act("IdentList", "IdentList ',' Identifier", "{ let mut v = $1; v.push(CIStr::new($3)); v }")
 
 # --- silent-fallback fixes ---------------------------------------------------------------------------
+# Go: parser.parseHint($1), its warnings appended as errors and turned into warnings
+# (lastErrorAsWarn); ported in src/hint_parser.rs.
+act("TableOptimizerHints", "hintComment", "crate::hint_parser::parse_hint_in_action(p, $lexer, &$1)")
 act("SelectStmtOpt", "TableOptimizerHints",
     "{ let mut opt = Box::new(SelectStmtOpts { sql_cache: true, ..Default::default() }); opt.table_hints = $1; opt }")
 act("TableName", "'*' '.' Identifier",
@@ -1427,7 +1407,6 @@ act("Values", "ExprOrDefault", "vec![$1]")
 act("BuiltinFunction", "'(' BuiltinFunction ')'", "$2")
 act("BuiltinFunction", "identifier '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
 act("BuiltinFunction", "identifier '(' ExpressionList ')'", "call(tok_text($lexer, &$1), $3)")
-act("BuiltinFunction", "uuid '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
 act("BuiltinFunction", "replace '(' ExpressionList ')'", "call(tok_text($lexer, &$1), $3)")
 act("KillStmt", "KillOrKillTiDB NUM",
     "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), p), tidb_extension: $1, ..Default::default() }))")
