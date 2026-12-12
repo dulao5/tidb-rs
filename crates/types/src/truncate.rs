@@ -19,7 +19,7 @@ impl Context {
             return Ok(());
         };
 
-        let err = tidb_base::errors::cause(&err).clone();
+        let err = tidb_base::errors::cause(&err);
         let code = err.code();
         let is = |c: u16| code == c as tidb_base::errors::ErrCode;
         if !err.is_normalized()

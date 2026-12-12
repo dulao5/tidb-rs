@@ -11,10 +11,9 @@
 //! (which add a stack and are transparent to `Error()`, `Cause` and `Equal`).
 //!
 //! `M-ERR` (block D00.2 spec): the Rust carrier is this one concrete type, [`Error`]:
-//! the error code, RFC code, message template and arguments, an optional cause, and the
-//! creation site (file/line of `#[track_caller]`, plus a `Backtrace` that is only captured
-//! when `RUST_BACKTRACE` is set). `errors.Trace`, `Annotate`, `AddStack`, `WithStack` are
-//! not ported: the error is returned as is, and `Cause(err)` is `err`. A plain Go error
+//! the error code, RFC code, message template and arguments, an optional cause, annotations
+//! added by [`annotate`], and the creation site (file/line of `#[track_caller]`, plus a
+//! `Backtrace`). [`cause`] returns the error without outer annotations. A plain Go error
 //! (`errors.New`, `errors.Errorf`, `fmt.Errorf`, errors of the standard library) is an
 //! `Error` without code ([`Error::plain`]); its `Error()` is the message alone.
 //!
@@ -294,11 +293,10 @@ pub fn errorf(format: impl AsRef<[u8]>, args: &[Arg]) -> Error {
     Error::plain(gofmt::sprintf(format, args))
 }
 
-/// `errors.Cause`: the error without its `Trace`/`Annotate` wrappers. Wrappers are not
-/// ported (`M-ERR`), so this is the error itself.
-// go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.Cause L1 [M-ERR]
-pub fn cause(err: &Error) -> &Error {
-    err
+/// `errors.Cause`: returns the underlying error without outer `annotate` wrappers.
+// go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.Cause L1
+pub fn cause(err: &Error) -> Error {
+    err.clone().without_annotations()
 }
 
 /// `errors.HasStack`: returns whether `err` carries a non-empty stack trace (`FastGen*` returns
@@ -361,11 +359,11 @@ pub fn error_equal(err1: Option<&Error>, err2: Option<&Error>) -> bool {
         (Some(a), Some(b)) => (a, b),
         _ => return false,
     };
-    if e1.same_instance(e2) {
+    if e1.same_instance(&e2) {
         return true;
     }
     if e1.kind == Kind::Normalized && e2.kind == Kind::Normalized {
-        return e1.equal(e2);
+        return e1.equal(&e2);
     }
     e1.base_error_bytes() == e2.base_error_bytes()
 }
@@ -513,6 +511,16 @@ impl Error {
         }
         self.annotations
             .push((msg.into_go_string().into_owned(), had_stack));
+        self
+    }
+
+    /// Returns this error without outer `annotate` wrappers (Go's `errors.Cause(err)` when
+    /// `err` was built with `errors.Wrap` / `errors.Annotate`).
+    // glue: errors.Cause unwrapping of errors.Wrap / errors.Annotate prefixes
+    pub fn without_annotations(mut self) -> Error {
+        if !self.annotations.is_empty() {
+            self.annotations.clear();
+        }
         self
     }
 
@@ -678,7 +686,7 @@ impl Error {
             return true;
         }
         let origin_err = cause(err);
-        if self.same_instance(origin_err) {
+        if self.same_instance(&origin_err) {
             return true;
         }
         if origin_err.kind != Kind::Normalized || self.kind != Kind::Normalized {
@@ -1262,5 +1270,30 @@ mod frame_format_tests {
         let mut out = Vec::new();
         format_backtrace_frames(&Backtrace::disabled(), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn cause_strips_annotations_without_mutating_original() {
+        let base = normalize(
+            "Data truncated for column '%s' at row %d",
+            [rfc_code_text("types:1265"), mysql_error_code(1265)],
+        );
+        let wrapped = annotate(base.clone(), "convert to MySQL enum failed: item z");
+        assert_eq!(
+            String::from_utf8_lossy(&wrapped.error()),
+            "convert to MySQL enum failed: item z: [types:1265]Data truncated for column '%s' at row %d"
+        );
+        let unwrapped = cause(&wrapped);
+        assert_eq!(
+            String::from_utf8_lossy(&unwrapped.error()),
+            "[types:1265]Data truncated for column '%s' at row %d"
+        );
+        assert!(base.equal(&wrapped));
+        assert!(base.equal(&unwrapped));
+        // Original annotated error stays intact.
+        assert!(
+            String::from_utf8_lossy(&wrapped.error())
+                .starts_with("convert to MySQL enum failed: item z: ")
+        );
     }
 }

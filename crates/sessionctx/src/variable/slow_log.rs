@@ -54,7 +54,7 @@ fn extract_msg_from_sql_warn(sql_warn: &SQLWarn) -> Vec<u8> {
     // CollectWarningsForSlowLog guarantees sqlWarn is not nil.
     let warn = errors::cause(&sql_warn.err);
     if warn.is_normalized() {
-        let sql_err = terror::to_sql_error(warn);
+        let sql_err = terror::to_sql_error(&warn);
         return sql_err.message;
     }
     warn.error()
