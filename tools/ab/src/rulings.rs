@@ -47,7 +47,16 @@ pub const MATCHED_PLANES: &[&str] = &[
 ];
 
 /// Test layers whose statements the runners match against the ledger.
-pub const LAYERS: &[&str] = &["integrationtest", "workload"];
+pub const LAYERS: &[&str] = &["integrationtest", "workload", "tiflash"];
+
+/// Maps a `--census-layer` name to the ruling ledger layer used by `Report::rule`.
+pub fn ruling_layer_for_census(census_layer: &str) -> &'static str {
+    if matches!(census_layer, "tiflash-fallback" | "tiflash-strict") {
+        "tiflash"
+    } else {
+        "workload"
+    }
+}
 
 /// One ruling the comparator can match.
 #[derive(Debug)]
@@ -997,6 +1006,201 @@ approver = "pending-owner"
                 "warnings",
                 d,
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn shipped_r76_covers_only_tiflash_tpch_q22_triple_decimal_warning() {
+        use crate::compare::{Observed, StmtClass, Verdict, compare, mismatch_kind};
+        use crate::exec::{ColumnMeta, Outcome};
+
+        assert_eq!(ruling_layer_for_census("tiflash-fallback"), "tiflash");
+        assert_eq!(ruling_layer_for_census("tiflash-strict"), "tiflash");
+        assert_eq!(ruling_layer_for_census("tpch-fallback"), "workload");
+        assert_eq!(ruling_layer_for_census("tpch"), "workload");
+        assert_eq!(ruling_layer_for_census("workload"), "workload");
+
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let q22 = "\
+select cntrycode, count(*) as numcust, sum(c_acctbal) as totacctbal
+from (
+    select substring(c_phone from 1 for 2) as cntrycode, c_acctbal
+    from customer
+    where substring(c_phone from 1 for 2) in ('20', '40', '22', '30', '39', '42', '21')
+      and c_acctbal > (
+          select avg(c_acctbal) from customer
+          where c_acctbal > 0.00
+            and substring(c_phone from 1 for 2) in ('20', '40', '22', '30', '39', '42', '21')
+      )
+      and not exists (select * from orders where o_custkey = c_custkey)
+) as custsale
+group by cntrycode order by cntrycode";
+
+        let col = ColumnMeta {
+            name: "cntrycode".into(),
+            org_name: String::new(),
+            schema: "tpch".into(),
+            table: "custsale".into(),
+            org_table: String::new(),
+            column_type: 253,
+            length: 60,
+            decimals: 31,
+            flags: 0,
+            charset: 46,
+        };
+        let rows_outcome = |rows: Vec<Vec<String>>, warnings: u16| Outcome::Rows {
+            columns: vec![col.clone()],
+            rows,
+            warnings,
+        };
+        let dec_w = vec![
+            "\"Warning\"".to_string(),
+            "\"1292\"".to_string(),
+            "\"Truncated incorrect DECIMAL value: '5001.433377'\"".to_string(),
+        ];
+        let same_rows = vec![vec!["\"20\"".to_string()]];
+
+        // Positive: identical columns & rows, A has 3 copies of 1292 DECIMAL truncation, B has 1,
+        // on both tiflash-strict and tiflash-fallback layers.
+        let a_ok = rows_outcome(same_rows.clone(), 3);
+        let b_ok = rows_outcome(same_rows.clone(), 1);
+        let wa3 = vec![dec_w.clone(), dec_w.clone(), dec_w.clone()];
+        let wb1 = vec![dec_w.clone()];
+        let Verdict::Mismatch(diff_ok) = compare(
+            &StmtClass::Ordered(vec![0]),
+            Observed::new(&a_ok, Some(&wa3)),
+            Observed::new(&b_ok, Some(&wb1)),
+            None,
+        ) else {
+            panic!("expected warning mismatch");
+        };
+        let kind_ok = mismatch_kind(&a_ok, &b_ok, &diff_ok);
+        assert_eq!(kind_ok, "warnings");
+        let detail_ok = diff_ok.join("; ");
+        for census_layer in ["tiflash-fallback", "tiflash-strict"] {
+            let hit = l.rule(
+                ruling_layer_for_census(census_layer),
+                "select",
+                q22,
+                kind_ok,
+                &detail_ok,
+            );
+            assert_eq!(
+                hit.as_ref().map(|h| h.kind(kind_ok)).as_deref(),
+                Some("ruled:R76"),
+                "{census_layer}: {detail_ok}"
+            );
+        }
+
+        // Negative 1: non-tiflash layers (e.g. tpch without TiFlash, workload, integrationtest).
+        for layer in ["workload", "integrationtest"] {
+            assert_eq!(
+                l.rule(layer, "select", q22, kind_ok, &detail_ok),
+                None,
+                "{layer}"
+            );
+        }
+
+        // Negative 2: other queries (different TPC-H query or unrelated customer select).
+        for other_sql in [
+            "select l_returnflag, count(*) from lineitem group by l_returnflag",
+            "select c_acctbal from customer where c_acctbal > 5001.433377",
+        ] {
+            assert_eq!(
+                l.rule("tiflash", "select", other_sql, kind_ok, &detail_ok),
+                None,
+                "{other_sql}"
+            );
+        }
+
+        // Negative 3: wrong unit.
+        assert_eq!(l.rule("tiflash", "insert", q22, kind_ok, &detail_ok), None);
+
+        // Negative 4: wrong repeat counts (2 vs 1, 4 vs 1, 3 vs 0, 3 vs 2, 1 vs 3).
+        for (na, nb) in [(2u16, 1u16), (4, 1), (3, 0), (3, 2), (1, 3)] {
+            let a = rows_outcome(same_rows.clone(), na);
+            let b = rows_outcome(same_rows.clone(), nb);
+            let wa = vec![dec_w.clone(); na as usize];
+            let wb = vec![dec_w.clone(); nb as usize];
+            let Verdict::Mismatch(d) = compare(
+                &StmtClass::Ordered(vec![0]),
+                Observed::new(&a, Some(&wa)),
+                Observed::new(&b, Some(&wb)),
+                None,
+            ) else {
+                panic!();
+            };
+            let k = mismatch_kind(&a, &b, &d);
+            assert_eq!(
+                l.rule("tiflash", "select", q22, k, &d.join("; ")),
+                None,
+                "count A={na} B={nb}"
+            );
+        }
+
+        // Negative 5: different warning code/text (even repeated 3x vs 1x).
+        for bad_w in [
+            vec![
+                "\"Warning\"".to_string(),
+                "\"1292\"".to_string(),
+                "\"Truncated incorrect DOUBLE value: 'abc'\"".to_string(),
+            ],
+            vec![
+                "\"Warning\"".to_string(),
+                "\"1105\"".to_string(),
+                "\"other warning\"".to_string(),
+            ],
+        ] {
+            let wa = vec![bad_w.clone(); 3];
+            let wb = vec![bad_w];
+            let Verdict::Mismatch(d) = compare(
+                &StmtClass::Ordered(vec![0]),
+                Observed::new(&a_ok, Some(&wa)),
+                Observed::new(&b_ok, Some(&wb)),
+                None,
+            ) else {
+                panic!();
+            };
+            let k = mismatch_kind(&a_ok, &b_ok, &d);
+            assert_eq!(l.rule("tiflash", "select", q22, k, &d.join("; ")), None);
+        }
+
+        // Negative 6: A's 3rd warning differs from the first two (not uniform repetition).
+        let other_w = vec![
+            "\"Warning\"".to_string(),
+            "\"1265\"".to_string(),
+            "\"Data truncated\"".to_string(),
+        ];
+        let wa_mixed = vec![dec_w.clone(), dec_w.clone(), other_w];
+        let Verdict::Mismatch(d_mixed) = compare(
+            &StmtClass::Ordered(vec![0]),
+            Observed::new(&a_ok, Some(&wa_mixed)),
+            Observed::new(&b_ok, Some(&wb1)),
+            None,
+        ) else {
+            panic!();
+        };
+        let k_mixed = mismatch_kind(&a_ok, &b_ok, &d_mixed);
+        assert_eq!(
+            l.rule("tiflash", "select", q22, k_mixed, &d_mixed.join("; ")),
+            None
+        );
+
+        // Negative 7: rows also differ alongside the 3x vs 1x warning -> plane is "rows", not "warnings".
+        let b_bad_rows = rows_outcome(vec![vec!["\"21\"".to_string()]], 1);
+        let Verdict::Mismatch(d_rows) = compare(
+            &StmtClass::Ordered(vec![0]),
+            Observed::new(&a_ok, Some(&wa3)),
+            Observed::new(&b_bad_rows, Some(&wb1)),
+            None,
+        ) else {
+            panic!();
+        };
+        let k_rows = mismatch_kind(&a_ok, &b_bad_rows, &d_rows);
+        assert_eq!(k_rows, "rows");
+        assert_eq!(
+            l.rule("tiflash", "select", q22, k_rows, &d_rows.join("; ")),
             None
         );
     }

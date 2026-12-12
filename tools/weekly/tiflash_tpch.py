@@ -319,10 +319,10 @@ def outcome(r):
 
 
 def equal_of(r):
-    """True / False: the rows equal Go's or not; None: not compared (1235, skipped)."""
+    """True / False: the rows equal Go's or not; None: not compared (1235, skipped) or ruled."""
     if r["verdict"] in EQUAL:
         return True
-    if r["verdict"] in ("mismatch", "ruled"):
+    if r["verdict"] == "mismatch":
         return False
     return None
 
@@ -348,15 +348,18 @@ def summarize(rs):
     eqs = [v["equal"] for v in protos.values() if v["equal"] is not None]
     return {"outcome": " / ".join(outs), "protocols": protos,
             "unsupported": sum(1 for v in protos.values() if v["verdict"] == "unsupported"),
+            "ruled": sum(1 for v in protos.values() if v["verdict"] == "ruled"),
             "equal": all(eqs) if eqs else None}
 
 
 def equal_cell(cell):
-    """The `rows equal` cell: yes / NO / not compared (tidb-rs answered 1235) / —."""
+    """The `rows equal` cell: yes / NO / ruled / no answer (1235) / —."""
     if cell.get("equal") is True:
         return "yes"
     if cell.get("equal") is False:
         return "**NO**"
+    if cell.get("ruled"):
+        return "ruled"
     return "no answer (1235)" if cell.get("unsupported") else "—"
 
 
@@ -395,7 +398,11 @@ def gate(table, not_new, expected):
                 improved.append(f"{key}: {was} -> new stack")
             else:
                 improved.append(f"{key}: {was} -> {now} (another blocker)")
-        if cur["equal"] is False or (exp.get("equal") is True and cur["equal"] is not True):
+        if cur["equal"] is False or (
+            exp.get("equal") is True
+            and cur["equal"] is not True
+            and cur.get("verdict") != "ruled"
+        ):
             worse.append(f"{key}: rows {'differ from' if cur['equal'] is False else 'no longer compared with'} Go's")
     total = expected.get("not_new_stack")
     if total is not None and not_new > total:

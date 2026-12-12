@@ -684,6 +684,21 @@ fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
             }
             d.push(format!("warnings: {s}"));
         }
+        // When A repeats B's single warning row verbatim `na` times (e.g. Go's TiFlash
+        // late-materialization re-running Selectivity on the same filter, R76), record
+        // that all A rows equal B row #0 so a ruling can distinguish exact repetition
+        // from an unrelated warning at row #2+.
+        if na > 1
+            && nb == 1
+            && wa.len() == na as usize
+            && wb.len() == 1
+            && wa.iter().all(|w| w == &wb[0])
+        {
+            d.push(format!(
+                "warnings: all {na} A rows equal B row #0: {}",
+                wb[0].join(", ")
+            ));
+        }
     }
     d
 }
@@ -2251,6 +2266,61 @@ mod tests {
                 "warnings: count A=1 B=0".to_string(),
                 "warnings: contents not fetched (a runner bug)".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn warning_diffs_marks_exact_repetition_of_single_b_row_only() {
+        let ok = |warnings| Outcome::Ok {
+            affected_rows: 0,
+            warnings,
+        };
+        let dec_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1292\"".to_string(),
+            "\"Truncated incorrect DECIMAL value: '5001.433377'\"".to_string(),
+        ];
+        let other_warn = vec![
+            "\"Warning\"".to_string(),
+            "\"1265\"".to_string(),
+            "\"Data truncated for column 'x' at row 1\"".to_string(),
+        ];
+
+        // Exact 3x repetition of B's single row records the "all 3 A rows equal B row #0" line.
+        let wa_exact = vec![dec_warn.clone(), dec_warn.clone(), dec_warn.clone()];
+        let wb_single = vec![dec_warn.clone()];
+        let Verdict::Mismatch(d_exact) = compare(
+            &StmtClass::Unordered,
+            Observed::new(&ok(3), Some(&wa_exact)),
+            Observed::new(&ok(1), Some(&wb_single)),
+            None,
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            d_exact,
+            vec![
+                "warnings: count A=3 B=1".to_string(),
+                "warnings: first differing row #1: A=\"Warning\", \"1292\", \"Truncated incorrect DECIMAL value: '5001.433377'\" B=(none)".to_string(),
+                "warnings: all 3 A rows equal B row #0: \"Warning\", \"1292\", \"Truncated incorrect DECIMAL value: '5001.433377'\"".to_string(),
+            ]
+        );
+        assert_eq!(mismatch_kind(&ok(3), &ok(1), &d_exact), "warnings");
+
+        // Row #2 differs from row #0/#1: must NOT claim all 3 A rows equal B row #0.
+        let wa_mixed = vec![dec_warn.clone(), dec_warn.clone(), other_warn];
+        let Verdict::Mismatch(d_mixed) = compare(
+            &StmtClass::Unordered,
+            Observed::new(&ok(3), Some(&wa_mixed)),
+            Observed::new(&ok(1), Some(&wb_single)),
+            None,
+        ) else {
+            panic!()
+        };
+        assert_eq!(d_mixed.len(), 2, "{d_mixed:?}");
+        assert!(
+            !d_mixed.iter().any(|s| s.contains("A rows equal B row #0")),
+            "{d_mixed:?}"
         );
     }
 }
