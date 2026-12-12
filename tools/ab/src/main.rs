@@ -566,6 +566,24 @@ enum Phase {
     Text,
     /// Only the prepared run.
     Ps,
+    /// A text-only diagnostics reader run again in the prepared pass of its group, after the
+    /// statement's prepared run: its census and report protocol is [`TEXT_AFTER_PS`].
+    TextAfterPs,
+}
+
+/// The protocol of a text-only diagnostics reader's second run, after the prepared run of the
+/// statement before it (see [`schedule`]).
+const TEXT_AFTER_PS: &str = "text-after-ps";
+
+/// The protocols one [`schedule`] entry runs, as the census and the report name them; `all`
+/// is the case's [`case_protocols`].
+fn phase_protocols(phase: Phase, all: Vec<&'static str>) -> Vec<&'static str> {
+    match phase {
+        Phase::Both => all,
+        Phase::Text => all.into_iter().filter(|p| *p == "text").collect(),
+        Phase::Ps => all.into_iter().filter(|p| *p == "ps").collect(),
+        Phase::TextAfterPs => vec![TEXT_AFTER_PS],
+    }
 }
 
 /// The order the cases run in, as (case index, phase).
@@ -577,7 +595,9 @@ enum Phase {
 /// context, `PrepareExec.Next` → `ResetContextOfStmt`), so the readers would only see what the
 /// prepared run left. The group then runs as two passes: the case's text run and the readers'
 /// text runs, then the case's prepared run and the readers' prepared runs. Each reader reads
-/// the diagnostics of the same protocol's run of the statement before it.
+/// the diagnostics of the same protocol's run of the statement before it. A reader that has no
+/// prepared run (`SHOW WARNINGS`, `SHOW ERRORS`) runs its text form again in the second pass
+/// ([`Phase::TextAfterPs`]), so the warnings of the statement's EXECUTE are compared too.
 ///
 /// `protocols` is [`case_protocols`]; setup and skipped cases neither join nor start a group.
 fn schedule(cases: &[Case], protocols: impl Fn(&Case) -> Vec<&'static str>) -> Vec<(usize, Phase)> {
@@ -601,7 +621,13 @@ fn schedule(cases: &[Case], protocols: impl Fn(&Case) -> Vec<&'static str>) -> V
         }
         let group = i..=i + readers;
         out.extend(group.clone().map(|j| (j, Phase::Text)));
-        out.extend(group.map(|j| (j, Phase::Ps)));
+        out.extend(group.map(|j| {
+            if j == i || protocols(&cases[j]).contains(&"ps") {
+                (j, Phase::Ps)
+            } else {
+                (j, Phase::TextAfterPs)
+            }
+        }));
         i += readers + 1;
     }
     out
@@ -619,7 +645,9 @@ async fn run_case(
     census: &mut Census,
 ) {
     let text_sql = case.text_sql();
-    if phase != Phase::Ps && case.text && (cli.protocol != Protocols::Ps || !case.prepared) {
+    let runs = phase_protocols(phase, case_protocols(case, cli));
+    let text_protocol = runs.iter().copied().find(|p| *p != "ps");
+    if let Some(text_protocol) = text_protocol {
         let t = Instant::now();
         let oa = a.query(&text_sql).await;
         let ta = t.elapsed();
@@ -648,7 +676,12 @@ async fn run_case(
         )
         .await;
         let v = report.rule(case, &text_sql, &oa, &ob, v);
-        census.add(census_record(case, "text", route.path(&ob), v.name()));
+        census.add(census_record(
+            case,
+            text_protocol,
+            route.path(&ob),
+            v.name(),
+        ));
         let ra = SideResult {
             prepare: None,
             outcome: &oa,
@@ -657,12 +690,12 @@ async fn run_case(
             prepare: None,
             outcome: &ob,
         };
-        if let Err(e) = report.record(case, "text", &text_sql, ra, rb, &v) {
+        if let Err(e) = report.record(case, text_protocol, &text_sql, ra, rb, &v) {
             eprintln!("cannot write report: {e}");
         }
         report.time(case, (&oa, ta), (&ob, tb), false);
     }
-    if phase != Phase::Text && cli.protocol != Protocols::Text && case.prepared {
+    if runs.contains(&"ps") {
         let params: Vec<_> = case.params.iter().map(Param::to_value).collect();
         let fresh = case.execute == 1;
         let t = Instant::now();
@@ -993,9 +1026,10 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
     };
 
     let started = Instant::now();
-    census.expected = cases
+    let order = schedule(&cases, |c| case_protocols(c, &cli));
+    census.expected = order
         .iter()
-        .map(|c| case_protocols(c, &cli).len() as u64)
+        .map(|&(i, phase)| phase_protocols(phase, case_protocols(&cases[i], &cli)).len() as u64)
         .sum();
     let no_protocol = cases
         .iter()
@@ -1010,7 +1044,7 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
             cli.protocol
         );
     }
-    for (i, phase) in schedule(&cases, |c| case_protocols(c, &cli)) {
+    for (i, phase) in order {
         let case = &cases[i];
         if case.setup {
             run_setup(case, &mut a, &mut b).await;
@@ -1163,9 +1197,22 @@ mod tests {
         }
     }
 
+    /// The census / report protocols of each case over a whole schedule, in run order.
+    fn runs(cases: &[Case]) -> Vec<(usize, &'static str)> {
+        schedule(cases, both_protocols)
+            .into_iter()
+            .flat_map(|(i, phase)| {
+                phase_protocols(phase, both_protocols(&cases[i]))
+                    .into_iter()
+                    .map(move |p| (i, p))
+            })
+            .collect()
+    }
+
     /// #1055: a failing statement's prepared rerun used to run before the next `SHOW ERRORS`,
     /// whose result was then the diagnostics of the rerun's `COM_STMT_PREPARE` (empty on both
-    /// sides). The readers now run right after the same protocol's run of the statement.
+    /// sides). The readers now run right after the same protocol's run of the statement; the
+    /// text-only ones run again after its prepared run.
     #[test]
     fn diagnostics_readers_follow_the_same_protocols_run() {
         let cases = vec![
@@ -1185,12 +1232,41 @@ mod tests {
                 (3, Phase::Text),
                 (4, Phase::Text),
                 (1, Phase::Ps),
-                (2, Phase::Ps),
+                (2, Phase::TextAfterPs),
                 (3, Phase::Ps),
-                (4, Phase::Ps),
+                (4, Phase::TextAfterPs),
                 (5, Phase::Both),
             ]
         );
+    }
+
+    /// A statement that warns and succeeds (Lucky's live check), then `SHOW WARNINGS`: the
+    /// text pass and the prepared pass each have their own `SHOW WARNINGS` row, the second
+    /// reading the warnings of the statement's EXECUTE. Every run is one census record.
+    #[test]
+    fn show_warnings_runs_in_both_passes_of_a_warning_statement() {
+        let cases = vec![
+            stmt("select cast('1x' as signed)", true),
+            stmt("show warnings", false),
+            stmt("select 1", true),
+        ];
+        assert_eq!(
+            runs(&cases),
+            vec![
+                (0, "text"),
+                (1, "text"),
+                (0, "ps"),
+                (1, TEXT_AFTER_PS),
+                (2, "text"),
+                (2, "ps"),
+            ]
+        );
+        // Without a statement run with both protocols, the reader runs once, as before.
+        let cases = vec![
+            stmt("select cast('1x' as signed)", false),
+            stmt("show warnings", false),
+        ];
+        assert_eq!(runs(&cases), vec![(0, "text"), (1, "text")]);
     }
 
     /// Without a statement run with both protocols before them, or after a statement that is

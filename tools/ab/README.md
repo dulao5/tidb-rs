@@ -139,7 +139,11 @@ protocols and is followed by statements that read the diagnostics area (`SHOW WA
 `SHOW ERRORS`, `@@warning_count`, `@@error_count`) runs with them in two passes: its text run and
 their text runs, then its prepared run and their prepared runs. Each of them then reads what the
 same protocol's run of that statement left (a PREPARE resets the diagnostics, so after the
-prepared run of a failing statement they are empty on both sides, #1055). Examples:
+prepared run of a failing statement they are empty on both sides, #1055). A reader without a
+prepared run (`SHOW WARNINGS`, `SHOW ERRORS`) runs its text form again in the second pass, after
+the statement's EXECUTE, so the EXECUTE's warnings are compared too; that second run is its own
+record in `results.jsonl` and `census.tsv`, with protocol `text-after-ps` (the census counts it,
+so `expected` grows by one per such run). Examples:
 `workloads/constants.sql` (no data needed), `workloads/sample.sql` (setup section).
 
 `workloads/imported/{expr,query,table}.sql` (#1006): statements of a public differential corpus
