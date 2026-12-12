@@ -219,6 +219,7 @@ struct Report {
     results: BufWriter<File>,
     report_rows: usize,
     verbose: bool,
+    ruling_layer: &'static str,
     ledger: Ledger,
     /// `tpcc`: each statement's round trip on A and B per transaction type (#722). A side
     /// record: `record` and the counts never read it.
@@ -281,10 +282,13 @@ impl Report {
             return v;
         };
         let kind = mismatch_kind(a, b, &diff);
-        match self
-            .ledger
-            .rule("workload", &case.template, query, kind, &diff.join("; "))
-        {
+        match self.ledger.rule(
+            self.ruling_layer,
+            &case.template,
+            query,
+            kind,
+            &diff.join("; "),
+        ) {
             Some(hit) if hit.approved => Verdict::Ruled { id: hit.id, diff },
             Some(hit) => {
                 diff.push(hit.kind(kind));
@@ -929,6 +933,7 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
         results: open("results.jsonl")?,
         report_rows: cli.report_rows,
         verbose: cli.verbose,
+        ruling_layer: rulings::ruling_layer_for_census(&layer),
         ledger,
         // Only the tpcc scenario is timed; faults and locks are correctness scenarios (#722).
         latency: matches!(cli.workload, Workload::Tpcc { .. })
@@ -1109,6 +1114,7 @@ mod tests {
             results: open("results.jsonl"),
             report_rows: 20,
             verbose: false,
+            ruling_layer: "workload",
             ledger: Ledger::parse("").unwrap(),
             latency: timed.then(|| latency::Latency::new(tpcc::transaction_type)),
         };
@@ -1231,6 +1237,7 @@ mod tests {
             results: open("results.jsonl"),
             report_rows: 20,
             verbose: false,
+            ruling_layer: "workload",
             ledger: Ledger::parse("").unwrap(),
             latency: Some(latency::Latency::new(tpcc::transaction_type)),
         };

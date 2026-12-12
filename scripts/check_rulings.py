@@ -39,7 +39,7 @@ RUN_FILE = "rulings-run.tsv"
 MATCHED_PLANES = ("rows", "order", "columns", "metadata", "error", "warnings", "affected_rows",
                   "shape", "b_error", "explain")
 OTHER_PLANES = ("session", "protocol", "tool", "observability", "behaviour")
-LAYERS = ("integrationtest", "workload", "none")
+LAYERS = ("integrationtest", "workload", "tiflash", "none")
 CLASSES = ("divergence", "cosmetic", "go-gap")
 APPROVERS = ("zhigang-du", "maintainer", "pending-owner")
 PENDING = "pending-owner"

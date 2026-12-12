@@ -34,7 +34,7 @@
 - `plane`：比较器能报告的 rows / order / columns / metadata / error / warnings / affected_rows /
   shape / b_error / explain（EXPLAIN、DESC 语句的 rows 等），以及比较器看不到的 session /
   protocol / tool / observability / behaviour。
-- `layer`：`integrationtest` / `workload` 时比较器按 `unit`（测试文件或 workload 模板名的正则）、
+- `layer`：`integrationtest` / `workload` / `tiflash` 时比较器按 `unit`（测试文件或 workload 模板名的正则）、
   `stmt`（SQL 文本的正则）、`detail`（差异描述的正则，可选）和 `plane` 匹配，第一条匹配的生效。
   `none`：没有测试层运行到这一差异，不匹配、不做命中审计；有钉住它的测试时写在 `test`。
 - `example`：可匹配的条目必须给出一条它覆盖的语句（integrationtest：固定版本测试集的 `test:line`）。
@@ -44,7 +44,7 @@
 
 ## 3. 比较器怎么用
 
-`ab`（integrationtest 与 workload 两层）在比较器判为不一致之后查台账，比较器本身（`compare.rs`）不变：
+`ab`（integrationtest、workload 与 tiflash 三层）在比较器判为不一致之后查台账，比较器本身（`compare.rs`）不变：
 
 - integrationtest：kind 为 rows / order / columns / metadata / error / warnings / affected_rows / shape
   的 mismatch 和 `b_error`（plane `b_error`，detail 是 B 的错误消息）；

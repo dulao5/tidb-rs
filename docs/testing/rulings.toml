@@ -926,7 +926,7 @@ plane = "explain"
 layer = "none"
 test = "crates/session/src/tests/sbtest_results.rs::tiflash_boundary_is_planned_again_with_tikv_paths"
 source = "#861; specs/D05.3-session/spec.md §12; specs/ROADMAP.md §7.1; owner decision 2026-12-07 (Raft card 0c939155, option B, temporary)"
-evidence = "In Go TiDB v8.5.8 a table with an available TiFlash replica gets a TiFlash access path (getPossibleAccessPaths, pkg/planner/core/planbuilder.go) and with TiFlash replicas on the TPC-H SF1 tables Go plans all 22 queries with MPP. tidb-rs stops at the TiFlash / MPP boundary (blocked-by DEF.MPP, the TiFlash table scan of D10.1, or the index merge paths of D10.7 that the extra TiFlash path opens) and, without this ruling, answers error 1235 in both fallback and strict modes for Q1, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14 and 19. With it the session plans such a statement again with TiKV-only access paths (as Go does with tidb_isolation_read_engines = 'tikv,tidb', the system variable is not changed) and runs it on the new stack: rows equal Go's, the plan / EXPLAIN (cop[tikv] instead of mpp[tiflash]) and performance differ. The prepared plan cache keeps Go's answer for such a plan (not cached, warning 'skip prepared plan-cache: TiFlash plan is un-cacheable'), so warnings and columns also equal Go's. Not re-planned when the effective engines lack TiKV or when tidb_enforce_mpp is on."
+evidence = "In Go TiDB v8.5.8 a table with an available TiFlash replica gets a TiFlash access path (getPossibleAccessPaths, pkg/planner/core/planbuilder.go) and with TiFlash replicas on the TPC-H SF1 tables Go plans all 22 queries with MPP. tidb-rs stops at the TiFlash / MPP boundary (blocked-by DEF.MPP, the TiFlash table scan of D10.1, or the index merge paths of D10.7 that the extra TiFlash path opens) and, without this ruling, answers error 1235 in both fallback and strict modes for Q1, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14 and 19. With it the session plans such a statement again with TiKV-only access paths (as Go does with tidb_isolation_read_engines = 'tikv,tidb', the system variable is not changed) and runs it on the new stack: rows equal Go's, the plan / EXPLAIN (cop[tikv] instead of mpp[tiflash]) and performance differ. The prepared plan cache keeps Go's answer for such a plan (not cached, warning 'skip prepared plan-cache: TiFlash plan is un-cacheable'), so columns equal Go's and warnings equal Go's except when Go's TiFlash-only late materialization re-runs Selectivity and duplicates a planning warning (TPC-H Q22; see R76). Not re-planned when the effective engines lack TiKV or when tidb_enforce_mpp is on."
 rationale = "Returning the rows Go returns is better than error 1235 until MPP execution (#853) is ported; the plan difference is visible only in EXPLAIN, the plan digest and timing."
 approver = "zhigang-du"
 approved = "2026-12-07"
@@ -1127,3 +1127,23 @@ rationale = "沿用 R14 的批准，不是新的分歧：tidb-rs 只移植实例
 approver = "zhigang-du"
 approved = "2026-11-23"
 reopen = "tools/ab 以 tidb_enable_instance_plan_cache = ON 运行 Go 或 Go 消除该会话级缓存 rebuild 告警（差异消失），或 tidb-rs 实现会话级 plan cache，或负责人改变 A3 决定"
+
+# ---- TiFlash Q22 late-materialization planning warning repetition under R62 (#1030 O3) ----
+
+[[ruling]]
+id = "R76"
+name = "tiflash-q22-late-materialization-warning-count"
+class = "divergence"
+plane = "warnings"
+layer = "tiflash"
+unit = '^select$'
+stmt = '(?is)from\s*\(\s*select\s+substring\(c_phone\s+from\s+1\s+for\s+2\)\s+as\s+cntrycode.*avg\(c_acctbal\)'
+detail = '^warnings: count A=3 B=1; warnings: first differing row #1: A="Warning", "1292", "Truncated incorrect DECIMAL value: [^"]*" B=\(none\); warnings: all 3 A rows equal B row #0: "Warning", "1292", "Truncated incorrect DECIMAL value: [^"]*"$'
+example = "tools/weekly/tpch/queries.sql:644"
+test = "tools/ab/src/rulings.rs::shipped_r76_covers_only_tiflash_tpch_q22_triple_decimal_warning"
+source = "#1030; extends R62 (owner decision 2026-12-07, Raft card 0c939155, option B, temporary); Maya 2026-12-12"
+evidence = "In Go TiDB v8.5.8 (8b857efa2) with TiFlash replicas on TPC-H SF1, Q22 compares customer.c_acctbal (DECIMAL(15,2)) against the folded scalar subquery avg(c_acctbal) (DECIMAL(19,6)), emitting Warning 1292 (Truncated incorrect DECIMAL value: '5001.433377') during planning-time cardinality.Selectivity range building 3 times: (1) logical DataSource.DeriveStats -> cardinality.Selectivity (both TiKV and TiFlash), (2) TiFlash-only tryEnableLateMaterialization (pkg/planner/core/optimizer.go:426) -> predicatePushDownToTableScan -> groupByColumnsSortBySelectivity (pkg/planner/core/tiflash_selection_late_materialization.go:139, StoreType == kv.TiFlash and RealtimeCount > 8192), and (3) predicatePushDownToTableScanImpl (tiflash_selection_late_materialization.go:253). Live repro on Go TiDB v8.5.8 without TiFlash replicas (cop[tikv]) emits the same warning exactly 1 time. Under R62 (tiflash-mpp-replanned-on-tikv), tidb-rs hits blocked-by:DEF.MPP in predicate_push_down_to_table_scan (crates/planner/src/core/optimizer.rs:741), truncates the aborted TiFlash attempt's warnings (begin_replan_without_tiflash), and re-plans Q22 on cop[tikv], returning identical columns and rows with 1 copy of the 1292 warning (matching Go on TiKV)."
+rationale = "Direct temporary consequence of R62 (re-planning TiFlash/MPP statements onto TiKV paths until MPP execution is ported); tidb-rs matches Go's own TiKV warning count (1) and returns identical rows and columns, so duplicating Go's TiFlash late-materialization planning warnings on a TiKV plan would be artificial."
+approver = "zhigang-du"
+approved = "2026-12-07"
+reopen = "MPP execution (#853) is ported: remove the R62 re-plan, its statement-context marker, and this ruling in that PR."

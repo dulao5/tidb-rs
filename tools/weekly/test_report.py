@@ -1005,6 +1005,13 @@ class TiflashTest(unittest.TestCase):
             res, _, rc = self.queries_json(d, self.EXPECTED, ("fallback", "DEF.MPP", "mismatch"))
             self.assertEqual(rc, 1)
             self.assertIn("Q2 text: rows differ from Go's", res["gate"]["worse"])
+            # An approved ruling (`ruled`) is not equal and not RED.
+            res, md, rc = self.queries_json(d, self.EXPECTED, ("new_stack", "ok", "ruled"))
+            self.assertEqual(rc, 0)
+            self.assertEqual(res["gate"]["worse"], [])
+            self.assertEqual(res["queries"]["Q2"]["fallback"]["equal"], None)
+            self.assertEqual(res["queries"]["Q2"]["fallback"]["ruled"], 1)
+            self.assertIn("| ruled |", md)
 
     def gate_case(self, **kw):
         """(gate, exit status of tiflash_tpch.py, report.py's exit status) against EXPECTED."""
