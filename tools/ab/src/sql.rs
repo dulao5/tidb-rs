@@ -288,6 +288,31 @@ pub fn classify(sql: &str) -> Kind {
     }
 }
 
+/// Whether a statement reads the diagnostics area that the previous statement left:
+/// `SHOW WARNINGS`, `SHOW ERRORS` (also their `COUNT(*)` forms) or `@@warning_count` /
+/// `@@error_count`. Its result depends on which run of the previous statement came last, so
+/// the runner reads it right after the same protocol's run of that statement.
+pub fn reads_diagnostics(sql: &str) -> bool {
+    let w = words(sql);
+    if w.first().is_some_and(|x| x.text == "SHOW")
+        && w.iter()
+            .skip(1)
+            .any(|x| x.depth == 0 && matches!(x.text.as_str(), "WARNINGS" | "ERRORS"))
+    {
+        return true;
+    }
+    w.iter().any(|x| {
+        let Some(name) = x.text.strip_prefix("@@") else {
+            return false;
+        };
+        let name = name
+            .strip_prefix("SESSION.")
+            .or_else(|| name.strip_prefix("LOCAL."))
+            .unwrap_or(name);
+        matches!(name, "WARNING_COUNT" | "ERROR_COUNT")
+    })
+}
+
 /// Which section of a workload file a statement is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -518,6 +543,33 @@ mod tests {
             "",
         ] {
             assert!(matches!(classify(w), Kind::Other(_)), "{w}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_readers() {
+        for sql in [
+            "show warnings",
+            "SHOW ERRORS",
+            "show count(*) warnings",
+            "show count(*) errors",
+            "select @@warning_count",
+            "select @@error_count, 1",
+            "SELECT @@session.warning_count",
+            "select @@local.error_count",
+        ] {
+            assert!(reads_diagnostics(sql), "{sql}");
+        }
+        for sql in [
+            "show variables like 'warning_count'",
+            "show tables",
+            "select 'show warnings'",
+            "select @@global.warning_count",
+            "select @@max_error_count",
+            "select warnings from t",
+            "set @@sql_select_limit = 0",
+        ] {
+            assert!(!reads_diagnostics(sql), "{sql}");
         }
     }
 
