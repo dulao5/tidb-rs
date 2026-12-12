@@ -1900,7 +1900,7 @@ impl Datum {
         (ret, err)
     }
 
-    // go: Datum.convertToMysqlEnum L1 [M-ERR]
+    // go: Datum.convertToMysqlEnum L1
     fn convert_to_mysql_enum(
         &self,
         ctx: &Context,
@@ -1932,12 +1932,13 @@ impl Datum {
             )),
             _ => {
                 let (uint_datum, err) = self.convert_to_uint(ctx, target);
-                if err.is_ok() {
-                    split(parse_enum_value(elems, uint_datum.get_uint64()))
-                } else {
-                    // errors.Wrap(ErrTruncated, "convert to MySQL enum failed: "+err.Error()):
-                    // the cause (M-ERR).
-                    (Enum::default(), Err(ErrTruncated.clone()))
+                match err {
+                    Ok(()) => split(parse_enum_value(elems, uint_datum.get_uint64())),
+                    Err(e) => {
+                        let mut msg = b"convert to MySQL enum failed: ".to_vec();
+                        msg.extend_from_slice(&e.error());
+                        (Enum::default(), Err(ErrTruncated.clone().annotate(msg)))
+                    }
                 }
             }
         };

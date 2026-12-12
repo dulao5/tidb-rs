@@ -516,6 +516,14 @@ impl Error {
         self
     }
 
+    /// Returns this error without outer `annotate` wrappers (Go's `errors.Cause(err)` when
+    /// `err` was built with `errors.Wrap` / `errors.Annotate`).
+    // glue: errors.Cause unwrapping of errors.Wrap / errors.Annotate prefixes
+    pub fn without_annotations(mut self) -> Error {
+        self.annotations.clear();
+        self
+    }
+
     /// Core error bytes without outer `annotate` prefixes.
     fn base_error_bytes(&self) -> Vec<u8> {
         if self.kind == Kind::Plain {

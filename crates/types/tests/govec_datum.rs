@@ -444,7 +444,8 @@ fn exec(op: &str, a: &[Value]) -> Got {
             };
             let (e, err) = match res {
                 Ok(e) => (e, None),
-                Err(err) => (enum_type::Enum::default(), Some(err)),
+                // Mirrors govec/domains/datum.go:492 (`err = errors.Cause(err)`).
+                Err(err) => (enum_type::Enum::default(), Some(err.without_annotations())),
             };
             let c = e.copy();
             (
@@ -918,7 +919,8 @@ mod part2 {
                 } else {
                     datum_out(&ret)
                 };
-                ww(out, opt_err(err), w)
+                // Mirrors govec/domains/datum2.go:384-386 (`errors.Cause(err)`).
+                ww(out, opt_err(err).map(Error::without_annotations), w)
             }
             "d_convert_recv" => {
                 let (c, w) = ctx(a, 0);
@@ -931,7 +933,12 @@ mod part2 {
                 } else {
                     datum_out(&ret)
                 };
-                ww(json!({"ret": ret, "recv": datum_out(&d)}), opt_err(err), w)
+                // Mirrors govec/domains/datum2.go:397 (`errors.Cause(err)`).
+                ww(
+                    json!({"ret": ret, "recv": datum_out(&d)}),
+                    opt_err(err).map(Error::without_annotations),
+                    w,
+                )
             }
             "d_compare" => {
                 let (c, w) = ctx(a, 0);
