@@ -682,7 +682,7 @@ impl Runner<'_> {
         {
             return;
         }
-        let Ok(mut probe_a) = Side::new(
+        let mut probe_a = match Side::new(
             "A",
             &self.ep.a,
             user,
@@ -690,10 +690,19 @@ impl Runner<'_> {
             db,
             self.ep.tls,
             self.ep.timeout,
-        ) else {
-            return;
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "ab: default-role sync probe skipped for {user}: probe A setup failed: {e}"
+                );
+                return;
+            }
         };
-        if probe_a.ensure_connected().await.is_err() {
+        if let Err(e) = probe_a.ensure_connected().await {
+            eprintln!(
+                "ab: default-role sync probe skipped for {user}: probe A connect failed: {e}"
+            );
             return;
         }
         let oa = probe_a.query("SHOW GRANTS").await;
@@ -702,17 +711,20 @@ impl Runner<'_> {
             rows: mut a_rows, ..
         } = oa
         else {
+            eprintln!(
+                "ab: default-role sync probe skipped for {user}: probe A SHOW GRANTS did not return rows"
+            );
             return;
         };
         a_rows.sort();
 
-        let mut dummy = ();
-        wait_until_global_synced(
-            &mut dummy,
+        let mut last_reason: Option<String> = None;
+        let synced = wait_until_global_synced(
+            &mut last_reason,
             GLOBAL_SYNC_TIMEOUT,
             GLOBAL_SYNC_POLL_INTERVAL,
-            async |_| {
-                let Ok(mut probe_b) = Side::new(
+            async |reason| {
+                let mut probe_b = match Side::new(
                     "B",
                     &self.ep.b,
                     user,
@@ -720,10 +732,15 @@ impl Runner<'_> {
                     db,
                     self.ep.tls,
                     self.ep.timeout,
-                ) else {
-                    return None;
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        *reason = Some(format!("probe B setup failed: {e}"));
+                        return None;
+                    }
                 };
-                if probe_b.ensure_connected().await.is_err() {
+                if let Err(e) = probe_b.ensure_connected().await {
+                    *reason = Some(format!("probe B connect failed: {e}"));
                     return Some(false);
                 }
                 let ob = probe_b.query("SHOW GRANTS").await;
@@ -733,14 +750,32 @@ impl Runner<'_> {
                         rows: mut b_rows, ..
                     } => {
                         b_rows.sort();
-                        Some(b_rows == a_rows)
+                        if b_rows == a_rows {
+                            Some(true)
+                        } else {
+                            *reason = Some("probe B SHOW GRANTS still differs from A".into());
+                            Some(false)
+                        }
                     }
-                    Outcome::Error { code: 1235, .. } => None,
-                    _ => Some(false),
+                    Outcome::Error { code: 1235, .. } => {
+                        *reason = Some("probe B SHOW GRANTS unsupported (1235)".into());
+                        None
+                    }
+                    other => {
+                        *reason = Some(format!("probe B SHOW GRANTS returned {other:?}"));
+                        Some(false)
+                    }
                 }
             },
         )
         .await;
+        if !synced {
+            eprintln!(
+                "ab: default-role sync probe did not converge for {user} within {:?} ({}); continuing",
+                GLOBAL_SYNC_TIMEOUT,
+                last_reason.as_deref().unwrap_or("unknown reason")
+            );
+        }
     }
 
     /// After an A-only `SET GLOBAL` succeeds on A, waits until B observes A's new global value
