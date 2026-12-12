@@ -1428,6 +1428,17 @@ act("ConstraintVectorIndex",
         ph("ConstraintVectorIndex#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($8) as Item])
     }""")
 
+# --- VECTOR column type (column types in DDL are still placeholders) --------------------------------
+# Only the element-type check is ported (the same check as CastType's VECTOR); the type itself
+# stays a placeholder.
+act("StringType", "vectorType OptVectorElementType OptFieldLen", """{
+        if $2.tp != mysql_type::FLOAT {
+            // goyacc: yylex.AppendError(yylex.Errorf("Only VECTOR is supported for now")) (no return 1)
+            p.append_errorf("Only VECTOR is supported for now");
+        }
+        ph("StringType#15", $span, vec![Box::new($2) as Item, Box::new($3) as Item])
+    }""")
+
 # --- TABLE t / VALUES ROW(...) ---------------------------------------------------------------------
 def wildcard_fields():
     return "Box::new(FieldList { fields: vec![SelectField { wild_card: Some(Box::default()), ..Default::default() }] })"
