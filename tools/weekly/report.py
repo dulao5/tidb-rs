@@ -474,7 +474,9 @@ def integration(base, expected=None):
     """Summary of the integrationtest part from tidb-ab's ab-integrationtest/results.jsonl:
     {"totals": {verdict: n}, "tests": {test: {verdict: n}}, "reasons": Counter (unsupported),
     "errors": Counter (b_error), "mismatches": [record] (not in `expected`), "known": [record]
-    (in `expected`), "fixed": [(key, verdict)] (in `expected`, ran on tidb-rs, no longer a mismatch),
+    (in `expected`), "fixed": [(key, verdict)] (in `expected`, not class "nondeterministic", ran on
+    tidb-rs, no longer a mismatch), "matched_nondeterministic": [key] (the same for the entries of
+    class "nondeterministic": a matching run says nothing, the entry stays; #1046),
     "rejected": Counter (normalized session statements tidb-rs rejected: `b_set_rejected` records
     and `USE` counted as b_error), "causes": Counter (normalized causing statement -> reads
     skipped as "session diverged"), "a_only": Counter (the same for statements that ran on A only:
@@ -514,10 +516,15 @@ def integration(base, expected=None):
         elif v == "mismatch":
             (known if it_key(r) in expected else mismatches).append(r)
     # Fixed: the statement ran on tidb-rs this time and did not mismatch (not merely skipped).
+    # A nondeterministic entry that matched this time is no news (it varies between runs): it is
+    # counted apart, so that nobody removes it (#1046).
     seen = {it_key(r) for r in known}
-    fixed = sorted((k, ran[k]) for k in expected if k in ran and k not in seen)
+    matched = sorted((k, ran[k]) for k in expected if k in ran and k not in seen)
+    fixed = [(k, v) for k, v in matched if expected[k].get("class") != "nondeterministic"]
+    matched_nondeterministic = [k for k, _ in matched if expected[k].get("class") == "nondeterministic"]
     return {"totals": totals, "tests": tests, "reasons": reasons, "errors": errors,
-            "mismatches": mismatches, "known": known, "fixed": fixed, "rejected": rejected,
+            "mismatches": mismatches, "known": known, "fixed": fixed,
+            "matched_nondeterministic": matched_nondeterministic, "rejected": rejected,
             "causes": causes, "a_only": a_only, "settings": settings,
             # Results written before ab recorded rejected session statements have none; every
             # real run has some (the tests set plan variables tidb-rs does not know).
@@ -1617,6 +1624,9 @@ def section_integration(status, cur, prev, lines, expected=None):
     if cur["fixed"]:
         lines.append("Fixed, remove from integrationtest-expected.json: "
                      + ", ".join(f"`{k}` (now {v})" for k, v in cur["fixed"]) + ".\n")
+    if cur.get("matched_nondeterministic"):
+        lines.append("Nondeterministic entries that matched this run (keep them, they vary between "
+                     f"runs): {len(cur['matched_nondeterministic'])}.\n")
     g = it_unsupported_growth(cur, prev)
     if g:
         lines.append(f"Unsupported over the tests both runs ran: {g[0]} last run, {g[1]} now.\n")

@@ -143,7 +143,9 @@ that varies between runs, such as a row order the test does not fix or Go's per-
 `reason` and, for entries added since #749, a `category` (`explain-only`, `warning/error`,
 `existing issue`, `harness`). Listed mismatches are counted as
 known; a listed statement that ran on tidb-rs and no longer mismatches is reported as "fixed,
-remove from integrationtest-expected.json" (not a failure): delete the entry. Mismatches the
+remove from integrationtest-expected.json" (not a failure): delete the entry. A `nondeterministic`
+entry that matched is not listed there, since it may mismatch again next run: the report only
+counts such entries ("Nondeterministic entries that matched this run"; #1046). Mismatches the
 harness causes are fixed in `ab`, not listed: for example `ab` skips the reads of a connection
 whose session diverged (tidb-rs rejected a result-affecting `SET` / `USE`; `tools/ab/README.md`),
 and the plans and variable reads that a rejected plan setting or a direct privilege-table write
