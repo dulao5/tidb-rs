@@ -754,7 +754,29 @@ DropStatisticsStmt -> Stmt:
     drop statistics Identifier { ph("DropStatisticsStmt#0", $span, vec![Box::new($3) as Item]) }
   ;
 CreateIndexStmt -> Stmt:
-    create IndexKeyTypeOpt index IfNotExists Identifier IndexTypeOpt on TableName '(' IndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt { ph("CreateIndexStmt#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item, Box::new($5) as Item, Box::new($6) as Item, Box::new($8) as Item, Box::new($10) as Item, Box::new($12) as Item, Box::new($13) as Item]) }
+    create IndexKeyTypeOpt index IfNotExists Identifier IndexTypeOpt on TableName '(' IndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt { {
+        // goyacc: indexOption := $12 (its Tp, else $6), or &ast.IndexOption{Tp: $6}
+        let mut index_tp = ph_index_option_list_type($12.as_deref());
+        if index_tp == PhIndexType::Invalid {
+            if let Some(t) = &$6 { index_tp = ph_index_type(t); }
+        }
+        // goyacc: isVectorIndex := keyType == ast.IndexKeyTypeVector
+        let is_vector_index = ph_index_key_type_is_vector(&$2);
+        if is_vector_index && index_tp == PhIndexType::Invalid {
+            index_tp = PhIndexType::Hnsw;
+        }
+        if (is_vector_index && index_tp != PhIndexType::Hnsw) || (!is_vector_index && index_tp == PhIndexType::Hnsw) {
+            // goyacc: yylex.AppendError(ErrSyntax); return 1
+            p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+        } else if is_vector_index {
+            // goyacc: if len(partSpecs) != 1 || partSpecs[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
+            let part_has_expr = ph_index_part_has_expr(&$10);
+            if part_has_expr.len() != 1 || !part_has_expr[0] {
+                p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+            }
+        }
+        ph("CreateIndexStmt#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item, Box::new($5) as Item, Box::new($6) as Item, Box::new($8) as Item, Box::new($10) as Item, Box::new($12) as Item, Box::new($13) as Item])
+    } }
   ;
 IndexPartSpecificationListOpt -> Vec<IndexPartSpecification>:
      { ph("IndexPartSpecificationListOpt#0", $span, vec![]) }
@@ -4116,7 +4138,26 @@ Constraint -> Box<Constraint>:
     ConstraintKeywordOpt ConstraintElem { ph("Constraint#0", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
   ;
 ConstraintVectorIndex -> Box<Constraint>:
-    vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList { ph("ConstraintVectorIndex#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($8) as Item]) }
+    vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList { {
+        // goyacc: c.Option = $8; the type of $4 ([]interface{}{name, type}) replaces its Tp
+        let mut index_tp = ph_index_option_list_type($8.as_deref());
+        if let Some(t) = ph_index_name_and_type_opt_type(&$4) { index_tp = t; }
+        // goyacc: no option or Tp == model.IndexTypeInvalid -> model.IndexTypeHNSW
+        if index_tp == PhIndexType::Invalid {
+            index_tp = PhIndexType::Hnsw;
+        }
+        if index_tp != PhIndexType::Hnsw {
+            // goyacc: yylex.AppendError(ErrSyntax); return 1
+            p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+        } else {
+            // goyacc: if len(c.Keys) != 1 || c.Keys[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
+            let part_has_expr = ph_index_part_has_expr(&$6);
+            if part_has_expr.len() != 1 || !part_has_expr[0] {
+                p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+            }
+        }
+        ph("ConstraintVectorIndex#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($8) as Item])
+    } }
   ;
 ConstraintWithVectorIndex -> Item:
     ConstraintKeywordOpt ConstraintElem { ph("ConstraintWithVectorIndex#0", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
