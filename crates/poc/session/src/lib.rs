@@ -910,8 +910,9 @@ const IGNORED_SYSVARS: &[&str] = &[
 ];
 
 /// Go's `TryAddExtraLimit` (`planner/core/preprocess.go:84-123`) for the `SHOW` statements the
-/// prototype and the router answer themselves (`SHOW WARNINGS` / `SHOW ERRORS`, `SHOW
-/// VARIABLES`; both in `ShowStmt.NeedLimitRSRow`): with `sql_select_limit` set, Go plans a
+/// prototype and the router answer themselves that are in `ShowStmt.NeedLimitRSRow`
+/// (`parser/ast/dml.go:3573-3603`: `SHOW WARNINGS`, `SHOW VARIABLES`; not `SHOW ERRORS`, see
+/// [`apply_select_limit_to_show_warnings`]): with `sql_select_limit` set, Go plans a
 /// `Limit` of that many rows over the show executor (`buildShow`, `planbuilder.go:3814-3818`),
 /// which keeps the first `select_limit` rows. The column lengths stay the ones the show
 /// executor widened over all its rows (`ShowExec.Next`).
@@ -920,6 +921,21 @@ pub(crate) fn apply_select_limit_to_show(rs: &mut ResultSet, select_limit: u64) 
     if select_limit != u64::MAX {
         rs.rows
             .truncate(usize::try_from(select_limit).unwrap_or(usize::MAX));
+    }
+}
+
+/// [`apply_select_limit_to_show`] for `SHOW WARNINGS` (`errors` false) and `SHOW ERRORS`
+/// (`errors` true): `NeedLimitRSRow` lists `ShowWarnings` but not `ShowErrors`
+/// (`parser/ast/dml.go:3577`, `:3600`), so `TryAddExtraLimit` (`preprocess.go:101`) adds no
+/// `Limit` to `SHOW ERRORS`, which keeps all its rows.
+// glue: the Limit TryAddExtraLimit puts over SHOW WARNINGS (none over SHOW ERRORS)
+pub(crate) fn apply_select_limit_to_show_warnings(
+    rs: &mut ResultSet,
+    errors: bool,
+    select_limit: u64,
+) {
+    if !errors {
+        apply_select_limit_to_show(rs, select_limit);
     }
 }
 
@@ -1235,7 +1251,11 @@ impl PocState {
             }
             Statement::ShowWarnings { errors } => {
                 let mut rs = warnings_result_set(&self.warnings, *errors);
-                apply_select_limit_to_show(&mut rs, self.default_vars()?.select_limit);
+                apply_select_limit_to_show_warnings(
+                    &mut rs,
+                    *errors,
+                    self.default_vars()?.select_limit,
+                );
                 for c in &mut rs.columns {
                     apply_result_charset(c, self.results_charset.as_deref());
                 }
@@ -4700,7 +4720,8 @@ mod fence_tests {
     }
 
     /// The prototype's `SHOW`s keep the first `sql_select_limit` rows (the `Limit` Go's
-    /// `TryAddExtraLimit` plans over a `SHOW WARNINGS` / `SHOW VARIABLES`), with the column
+    /// `TryAddExtraLimit` plans over a `SHOW WARNINGS` / `SHOW VARIABLES`; none over `SHOW
+    /// ERRORS`), with the column
     /// lengths widened over all rows as Go's show executor widens them before the limit; its
     /// `SELECT`s are refused while the limit is set (Go adds the limit and drops point get, the
     /// prototype does neither).
@@ -4723,6 +4744,31 @@ mod fence_tests {
             let lens: Vec<_> = rs.columns.iter().map(|c| c.column_length).collect();
             let all_lens: Vec<_> = all.columns.iter().map(|c| c.column_length).collect();
             assert_eq!(lens, all_lens, "{limit}");
+        }
+
+        // SHOW WARNINGS through the same helper as the prototype's `run_stmt`; SHOW ERRORS
+        // (not in Go's `NeedLimitRSRow`) keeps all its rows, even with the limit 0.
+        let errs = [
+            SQLWarn {
+                level: tidb_base::contextutil::WarnLevelError.into(),
+                err: tidb_base::errors::new("first error".to_owned()),
+            },
+            warn("a warning"),
+            SQLWarn {
+                level: tidb_base::contextutil::WarnLevelError.into(),
+                err: tidb_base::errors::new("second error".to_owned()),
+            },
+        ];
+        let all_errors = warnings_result_set(&errs, true);
+        assert_eq!(all_errors.rows.len(), 2);
+        for limit in [0, 1, u64::MAX] {
+            let mut rs = warnings_result_set(&errs, true);
+            apply_select_limit_to_show_warnings(&mut rs, true, limit);
+            assert_eq!(rs.rows, all_errors.rows, "SHOW ERRORS, limit {limit}");
+            let mut rs = warnings_result_set(&errs, false);
+            apply_select_limit_to_show_warnings(&mut rs, false, limit);
+            let want = usize::try_from(limit).unwrap_or(usize::MAX).min(3);
+            assert_eq!(rs.rows.len(), want, "SHOW WARNINGS, limit {limit}");
         }
 
         assert_eq!(prototype_select_limit_fence(u64::MAX), Ok(()));

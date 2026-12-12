@@ -2089,6 +2089,38 @@ fn sql_select_limit_reaches_the_new_session_and_limits_its_results() {
     assert_eq!(rs.rows.len(), 2);
 }
 
+/// `SHOW ERRORS` after a new-stack statement keeps all its rows with `sql_select_limit` set,
+/// even 0: Go's `NeedLimitRSRow` (`parser/ast/dml.go:3573-3603`) lists `ShowWarnings` but not
+/// `ShowErrors`, so `TryAddExtraLimit` adds no `Limit` to it; `SHOW WARNINGS` keeps none.
+#[test]
+fn show_errors_after_a_new_stack_statement_ignores_sql_select_limit() {
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET sql_select_limit = 0")).unwrap();
+    assert_eq!(r.new.session().vars().select_limit, 0);
+    script.lock().unwrap().answer = Some(Answer::Rows);
+    block_on(r.query(&mut p, POINT)).unwrap();
+    let text = |s: &str| Value::Bytes(s.as_bytes().to_vec());
+    let error = vec![text("Error"), Value::Int(1105), text("new-stack error")];
+    for _ in 0..2 {
+        let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW ERRORS")) else {
+            panic!("SHOW ERRORS");
+        };
+        let names: Vec<_> = rs.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Level", "Code", "Message"]);
+        assert_eq!(rs.rows, vec![error.clone()]);
+        let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("SHOW WARNINGS");
+        };
+        assert!(rs.rows.is_empty(), "{:?}", rs.rows);
+    }
+    assert_eq!(
+        script.lock().unwrap().log,
+        ["execute"],
+        "the new stack ran only the SELECT"
+    );
+}
+
 /// The router loads the new session's global variables when the session opens (Go loads them
 /// at its first statement): e.g. the prepared plan cache is on, as in Go. Step 0 compares with
 /// the loaded values: `tidb_txn_mode` keeps its default, and `tx_read_ts`, whose hook keeps a

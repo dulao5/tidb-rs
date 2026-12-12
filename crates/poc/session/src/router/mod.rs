@@ -2153,14 +2153,15 @@ impl Router {
     /// new stack ran, from its statement context, as Go's `ShowExec.fetchShowWarnings` makes
     /// them: a TiDB error is shown with its MySQL code and message (`terror.ToSQLError`),
     /// any other error with `ErrUnknown` and its text. The columns are the PoC's (the same
-    /// definitions as Go's SHOW WARNINGS). With `sql_select_limit` set, only its first rows
-    /// (the `Limit` Go's `TryAddExtraLimit` plans over the show).
+    /// definitions as Go's SHOW WARNINGS). With `sql_select_limit` set, `SHOW WARNINGS` keeps
+    /// only its first rows (the `Limit` Go's `TryAddExtraLimit` plans over the show); `SHOW
+    /// ERRORS` keeps all (not in Go's `NeedLimitRSRow`).
     // glue: VS1 plan §4.5 (SHOW WARNINGS answered by the engine that ran the previous statement)
     fn new_stack_warnings(&self, errors: bool) -> tidb_mysql_protocol::ResultSet {
         let vars = self.new.session().vars();
         let mut rs = crate::warnings_result_set(vars.stmt_ctx().get_warnings().as_slice(), errors);
         // Go's `TryAddExtraLimit`: the `Limit` of `sql_select_limit` over `SHOW WARNINGS`.
-        crate::apply_select_limit_to_show(&mut rs, vars.select_limit);
+        crate::apply_select_limit_to_show_warnings(&mut rs, errors, vars.select_limit);
         rs
     }
 
