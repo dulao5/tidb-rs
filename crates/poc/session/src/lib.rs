@@ -907,6 +907,15 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tidb_opt_fix_control",
     "tidb_enable_plan_cache_for_subquery",
     "tidb_enable_inl_join_inner_multi_pattern",
+    // Read by the connection, not by a statement: the multi-statement check of `COM_QUERY`
+    // (`conn.go` `handleQuery`) reads the session's `MultiStatementMode`, which the server
+    // driver takes from the new session, or from the prototype's `SessionVars` without one.
+    "tidb_multi_statement_mode",
+    // The seeds of `RAND()`'s session generator (`SessionVars.Rng`): the `SetSession` hooks
+    // reseed it in the new session, whose `RAND()` reads it. The prototype has no `RAND()`
+    // (1235), so its own generator is never read.
+    "rand_seed1",
+    "rand_seed2",
 ];
 
 /// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
@@ -6438,6 +6447,192 @@ mod fence_tests {
         assert!(new_sess.vars().enable_plan_cache_for_subquery);
         assert!(new_sess.vars().enable_inl_join_inner_multi_pattern);
     }
+
+    /// `SET tidb_multi_statement_mode` is accepted with Go's enum validation
+    /// (`checkEnumSystemVar`, `variable.go:483-494`: a name of `OFF`/`ON`/`WARN` in any case,
+    /// or its position `0`/`1`/`2`) and its `SetSession` hook (`sysvar.go:2629-2632`,
+    /// `TiDBOptOnOffWarn`); anything else is Go's 1231 and changes nothing.
+    #[test]
+    fn multi_statement_mode_is_accepted_with_go_validation() {
+        let var = "tidb_multi_statement_mode";
+        assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+        assert!(
+            router::sync::SYNCED_SYSVARS.contains(&var),
+            "SYNCED_SYSVARS: {var}"
+        );
+        let mut session = validation_session(&[]);
+        // The SETs of the ab template `table/multi_statement_mode`, in its order.
+        for (sql, want, want_int) in [
+            ("SET tidb_multi_statement_mode = on", "ON", 1),
+            ("SET tidb_multi_statement_mode = 0", "OFF", 0),
+            ("SET tidb_multi_statement_mode = '2'", "WARN", 2),
+            ("SET tidb_multi_statement_mode = true", "ON", 1),
+            ("SET tidb_multi_statement_mode = default", "OFF", 0),
+            ("SET tidb_multi_statement_mode = warn", "WARN", 2),
+            ("SET SESSION tidb_multi_statement_mode = 'On'", "ON", 1),
+        ] {
+            let (changes, res) = run_over(&mut session, sql);
+            res.unwrap();
+            assert!(warnings(&changes).is_empty(), "{sql}");
+            assert_eq!(session.vars().get_system_var(var).0, want, "{sql}");
+            assert_eq!(session.vars().multi_statement_mode, want_int, "{sql}");
+        }
+        for (sql, value) in [
+            ("SET tidb_multi_statement_mode = 'TRUE'", "TRUE"),
+            ("SET tidb_multi_statement_mode = 3", "3"),
+            ("SET tidb_multi_statement_mode = ''", ""),
+        ] {
+            let e = run_over(&mut session, sql).1.unwrap_err();
+            assert_eq!(
+                (e.code, e.message.as_str()),
+                (
+                    1231,
+                    format!(
+                        "Variable 'tidb_multi_statement_mode' can't be set to the value of \
+                         '{value}'"
+                    )
+                    .as_str()
+                ),
+                "{sql}"
+            );
+            // The value before the failing SET stays.
+            assert_eq!(session.vars().multi_statement_mode, 1, "{sql}");
+        }
+        // SET GLOBAL stays unsupported on the prototype.
+        assert_eq!(
+            run_over(&mut session, "SET GLOBAL tidb_multi_statement_mode = ON")
+                .1
+                .unwrap_err()
+                .code,
+            1235
+        );
+    }
+
+    /// The `RAND()` sequence Go's `MysqlRng.Gen` (`util/mathutil/rand.go`) draws from
+    /// `(seed1, seed2)`, worked out here from that function: `seed1 = (seed1*3 + seed2) %
+    /// 0x3FFFFFFF`, `seed2 = (seed1 + seed2 + 33) % 0x3FFFFFFF` in `uint32` arithmetic, each
+    /// draw `seed1 / 0x3FFFFFFF`. Written as the `seed1` of each draw.
+    fn rand_draws(seed1s: &[u32]) -> Vec<f64> {
+        seed1s
+            .iter()
+            .map(|&s| f64::from(s) / f64::from(0x3FFF_FFFFu32))
+            .collect()
+    }
+
+    /// `SET rand_seed1` / `SET rand_seed2` are accepted with Go's validation of an integer
+    /// variable (`checkInt64SystemVar`, `variable.go:464-481`: min 0, max `MaxInt32`, out of
+    /// range clamps with 1292, a non-integer is 1232) and reseed the session's `RAND()`
+    /// generator through their `SetSession` hooks (`sysvar.go:393-408`,
+    /// `tidbOptPositiveInt32`); the read-back is Go's `GetSession`, always `0`.
+    #[test]
+    fn rand_seeds_are_accepted_and_reseed_the_session_generator() {
+        for var in ["rand_seed1", "rand_seed2"] {
+            assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+            assert!(
+                router::sync::SYNCED_SYSVARS.contains(&var),
+                "SYNCED_SYSVARS: {var}"
+            );
+        }
+        let draw = |session: &tidb_session::Session, n: usize| -> Vec<f64> {
+            let mut rng = session.vars().state.rng.lock();
+            (0..n).map(|_| rng.r#gen()).collect()
+        };
+        let read = |session: &mut tidb_session::Session, var: &str| -> String {
+            session
+                .vars_mut()
+                .get_session_or_global_system_var(var)
+                .unwrap()
+        };
+        let mut session = validation_session(&[]);
+
+        // The SETs of the ab template `table/rand_session`, in its order.
+        let (changes, res) = run_over(
+            &mut session,
+            "SET rand_seed1 = 10000000, rand_seed2 = 1000000",
+        );
+        res.unwrap();
+        assert!(warnings(&changes).is_empty());
+        assert_eq!(read(&mut session, "rand_seed1"), "0");
+        assert_eq!(read(&mut session, "rand_seed2"), "0");
+        assert_eq!(
+            draw(&session, 3),
+            rand_draws(&[31_000_000, 125_000_033, 532_000_198])
+        );
+
+        // Out of range: clamped to 0 and to MaxInt32, each with Go's 1292.
+        let (changes, res) = run_over(&mut session, "SET rand_seed1 = -1, rand_seed2 = 2147483648");
+        res.unwrap();
+        assert_eq!(
+            warnings(&changes),
+            vec![
+                (
+                    1292,
+                    "Truncated incorrect rand_seed1 value: '-1'".to_owned()
+                ),
+                (
+                    1292,
+                    "Truncated incorrect rand_seed2 value: '2147483648'".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(read(&mut session, "rand_seed1"), "0");
+        // (0, 2147483647): the first draw's `seed1` is 2147483647 % 0x3FFFFFFF = 1.
+        assert_eq!(draw(&session, 1), rand_draws(&[1]));
+
+        // Each SET replaces one seed and keeps the other.
+        run_over(
+            &mut session,
+            "SET rand_seed1 = 7, rand_seed2 = 11, rand_seed1 = 19",
+        )
+        .1
+        .unwrap();
+        assert_eq!(draw(&session, 1), rand_draws(&[68]));
+
+        // DEFAULT is the variable's own default (a session-only variable), `0`.
+        run_over(
+            &mut session,
+            "SET rand_seed1 = default, rand_seed2 = default",
+        )
+        .1
+        .unwrap();
+        assert_eq!(draw(&session, 1), rand_draws(&[0]));
+
+        // `seed1 * 3 + seed2` wraps in `uint32` as Go's does.
+        run_over(
+            &mut session,
+            "SET rand_seed1 = 2147483647, rand_seed2 = 2147483647",
+        )
+        .1
+        .unwrap();
+        assert_eq!(draw(&session, 2), rand_draws(&[0, 34]));
+
+        // Not an integer: Go's 1232, and the seed stays.
+        run_over(&mut session, "SET rand_seed1 = 5, rand_seed2 = 0")
+            .1
+            .unwrap();
+        for sql in [
+            "SET rand_seed1 = 'abc'",
+            "SET rand_seed1 = 1.5",
+            "SET rand_seed1 = ''",
+        ] {
+            let e = run_over(&mut session, sql).1.unwrap_err();
+            assert_eq!(
+                (e.code, e.message.as_str()),
+                (1232, "Incorrect argument type to variable 'rand_seed1'"),
+                "{sql}"
+            );
+        }
+        // (5, 0): the first draw's `seed1` is 15.
+        assert_eq!(draw(&session, 1), rand_draws(&[15]));
+        // rand_seed1 / rand_seed2 are session-only: GLOBAL is Go's 1228.
+        assert_eq!(
+            run_over(&mut session, "SET GLOBAL rand_seed1 = 1")
+                .1
+                .unwrap_err()
+                .code,
+            1228
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8564,6 +8759,249 @@ mod kill_and_guard_tests {
                 1231
             );
             assert_eq!(router.session_condition(&poc), None);
+        }
+    }
+
+    /// Through the router (strict and fallback), as the ab templates `table/multi_statement_mode`
+    /// and `table/rand_session` send them: the prototype validates and accepts `SET
+    /// tidb_multi_statement_mode` / `SET rand_seed1` / `SET rand_seed2`, the sync writes them into
+    /// the new session, and the new stack's `RAND()` draws from the reseeded generator
+    /// (`builtinRandSig.evalReal` reads `SessionVars.Rng`). The read-back of the seeds is Go's
+    /// `GetSession`, `0`.
+    #[tokio::test]
+    async fn router_syncs_multi_statement_mode_and_rand_seeds() {
+        use router::newstack::{ClusterGlobals, NewSession, compiled_defaults_cache};
+        use router::{BoxFut, NewStackMode, PocEngine, PocValues, Router};
+
+        struct RealSetPoc {
+            vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+            set_applied: usize,
+            new_in_txn: bool,
+        }
+        impl PocEngine for RealSetPoc {
+            fn admissible_schema_version(&self) -> Option<i64> {
+                None
+            }
+            fn in_txn(&self) -> bool {
+                false
+            }
+            fn values(&self) -> PocValues {
+                PocValues {
+                    current_db: None,
+                    collation_database: None,
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    results_charset: Some("utf8mb4".to_owned()),
+                }
+            }
+            fn set_applied(&self) -> usize {
+                self.set_applied
+            }
+            fn begin_command(&mut self) {}
+            fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn run<'a>(
+                &'a mut self,
+                lowered: &'a Lowered,
+            ) -> BoxFut<'a, Result<Response, SqlError>> {
+                let res = match &lowered.stmt {
+                    Statement::Set(assignments) => {
+                        let (applied, r) =
+                            run_set_in_txn(&mut self.vars, self.new_in_txn, assignments, |_| {});
+                        self.set_applied = applied;
+                        r.map(|()| ok())
+                    }
+                    _ => Err(SqlError::new(1105, "unexpected PoC statement in test")),
+                };
+                Box::pin(async move { res })
+            }
+            fn prepare(
+                &mut self,
+                _: u32,
+                _: Lowered,
+            ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "prepare")) })
+            }
+            fn execute(&mut self, _: u32, _: Vec<Param>) -> BoxFut<'_, Result<Response, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "execute")) })
+            }
+            fn close(&mut self, _: u32) {}
+            fn set_prev_stmt(&mut self, _: &router::LastStmtInfo) {}
+            fn set_new_in_txn(&mut self, in_txn: bool) {
+                self.new_in_txn = in_txn;
+            }
+        }
+
+        use tidb_mysql_protocol::ColumnType;
+
+        /// The text cells of the one row of a text-protocol result, after checking the result
+        /// columns' names and types against `want_cols`. The types are Go's: `RAND()` is a
+        /// `DOUBLE`, and `@@name` of an enum or integer variable is a `VAR_STRING`
+        /// (`SysVar.GetNativeValType`, `variable.go:545-561`, gives `LONGLONG` only to unsigned
+        /// and boolean variables).
+        fn cells(resp: Response, want_cols: &[(&str, ColumnType)]) -> Vec<String> {
+            match resp {
+                Response::Encoded(enc) => {
+                    let cols: Vec<(&str, ColumnType)> = enc
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.as_str(), c.column_type))
+                        .collect();
+                    assert_eq!(cols, want_cols);
+                    assert_eq!(enc.rows.len(), 1);
+                    let mut row: &[u8] = &enc.rows[0];
+                    let mut out = Vec::new();
+                    while let Some((&len, rest)) = row.split_first() {
+                        // Short values only: a one-byte length-encoded length.
+                        assert!(len < 0xfb, "unexpected length byte {len}");
+                        let (cell, rest) = rest.split_at(usize::from(len));
+                        out.push(String::from_utf8_lossy(cell).into_owned());
+                        row = rest;
+                    }
+                    out
+                }
+                other => panic!("expected an encoded row, got {other:?}"),
+            }
+        }
+        /// `seed1 / 0x3FFFFFFF` of each draw of Go's `MysqlRng.Gen` (see `rand_draws` of the
+        /// fence tests for how the seeds were worked out).
+        fn draws(seed1s: &[u32]) -> Vec<f64> {
+            seed1s
+                .iter()
+                .map(|&s| f64::from(s) / f64::from(0x3FFF_FFFFu32))
+                .collect()
+        }
+        fn floats(cells: &[String]) -> Vec<f64> {
+            cells.iter().map(|c| c.parse::<f64>().unwrap()).collect()
+        }
+
+        for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+            let mut ns = NewSession::new(None, None, None, compiled_defaults_cache());
+            // An (empty) InfoSchema, as the domain gives every new session one.
+            let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+            b.init_with_db_infos(vec![], vec![], vec![], 1)
+                .await
+                .unwrap();
+            ns.session_mut()
+                .set_domain_info_schema(Arc::new(b.build(1).await));
+            let mut poc = RealSetPoc {
+                vars: build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap(),
+                set_applied: 0,
+                new_in_txn: false,
+            };
+            let mut router = Router::new(mode, Box::new(ns), &poc.values());
+
+            // tidb_multi_statement_mode: SET, then the read-back of the new stack.
+            for (set, want, want_int) in [
+                ("set tidb_multi_statement_mode = on", "ON", 1),
+                ("set tidb_multi_statement_mode = 0", "OFF", 0),
+                ("set tidb_multi_statement_mode = '2'", "WARN", 2),
+                ("set tidb_multi_statement_mode = true", "ON", 1),
+                ("set tidb_multi_statement_mode = default", "OFF", 0),
+                ("set tidb_multi_statement_mode = warn", "WARN", 2),
+            ] {
+                router.query(&mut poc, set).await.unwrap();
+                assert_eq!(
+                    router.new_stack().session().vars().multi_statement_mode,
+                    want_int,
+                    "{mode:?} {set}"
+                );
+                assert_eq!(poc.vars.multi_statement_mode, want_int, "{mode:?} {set}");
+                let got = router
+                    .query(&mut poc, "select @@tidb_multi_statement_mode")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    cells(
+                        got,
+                        &[("@@tidb_multi_statement_mode", ColumnType::VarString)]
+                    ),
+                    [want],
+                    "{mode:?} {set}"
+                );
+            }
+            for set in [
+                "set tidb_multi_statement_mode = 'TRUE'",
+                "set tidb_multi_statement_mode = 3",
+            ] {
+                let e = router.query(&mut poc, set).await.unwrap_err();
+                assert_eq!(e.code, 1231, "{mode:?} {set}");
+                assert_eq!(
+                    router.new_stack().session().vars().multi_statement_mode,
+                    2,
+                    "{mode:?} {set}"
+                );
+            }
+
+            // rand_seed1 / rand_seed2, then RAND() on the new stack.
+            for set in ["set rand_seed1 = 10000000", "set rand_seed2 = 1000000"] {
+                router.query(&mut poc, set).await.unwrap();
+            }
+            let row = cells(
+                router
+                    .query(
+                        &mut poc,
+                        "select rand(), rand(), rand(), @@rand_seed1, @@rand_seed2",
+                    )
+                    .await
+                    .unwrap(),
+                &[
+                    ("rand()", ColumnType::Double),
+                    ("rand()", ColumnType::Double),
+                    ("rand()", ColumnType::Double),
+                    ("@@rand_seed1", ColumnType::VarString),
+                    ("@@rand_seed2", ColumnType::VarString),
+                ],
+            );
+            assert_eq!(
+                floats(&row[..3]),
+                draws(&[31_000_000, 125_000_033, 532_000_198]),
+                "{mode:?}"
+            );
+            assert_eq!(row[3..], ["0", "0"], "{mode:?}");
+            for (sets, want) in [
+                (
+                    &["set rand_seed1 = -1", "set rand_seed2 = 2147483648"][..],
+                    1,
+                ),
+                (
+                    &[
+                        "set rand_seed1 = 7",
+                        "set rand_seed2 = 11",
+                        "set rand_seed1 = 19",
+                    ][..],
+                    68,
+                ),
+                (
+                    &["set rand_seed1 = default", "set rand_seed2 = default"][..],
+                    0,
+                ),
+            ] {
+                for set in sets {
+                    router.query(&mut poc, set).await.unwrap();
+                }
+                let row = cells(
+                    router
+                        .query(&mut poc, "select rand(), @@rand_seed1, @@rand_seed2")
+                        .await
+                        .unwrap(),
+                    &[
+                        ("rand()", ColumnType::Double),
+                        ("@@rand_seed1", ColumnType::VarString),
+                        ("@@rand_seed2", ColumnType::VarString),
+                    ],
+                );
+                assert_eq!(floats(&row[..1]), draws(&[want]), "{mode:?} {sets:?}");
+                assert_eq!(row[1..], ["0", "0"], "{mode:?} {sets:?}");
+            }
+            assert_eq!(
+                router
+                    .query(&mut poc, "set rand_seed1 = 'abc'")
+                    .await
+                    .unwrap_err()
+                    .code,
+                1232
+            );
+            assert_eq!(router.session_condition(&poc), None, "{mode:?}");
         }
     }
 }

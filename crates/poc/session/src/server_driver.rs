@@ -2311,9 +2311,16 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn multi_statement_mode(&self) -> i64 {
-        self.as_tidb_session()
-            .map(|se| se.vars().multi_statement_mode)
-            .unwrap_or(0)
+        if let Some(se) = self.as_tidb_session() {
+            return se.vars().multi_statement_mode;
+        }
+        // Without the new stack, the prototype's session variables hold what `SET
+        // tidb_multi_statement_mode` wrote (and the cluster's global value before that).
+        self.session
+            .state
+            .default_vars
+            .as_ref()
+            .map_or(0, |v| v.multi_statement_mode)
     }
 
     fn set_in_multi_stmts(&mut self, in_multi: bool) {
