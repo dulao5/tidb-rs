@@ -8142,3 +8142,73 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
         }
     }
 }
+
+/// The two `SET_VAR` statements of the imported differential corpus (#1027): the statement
+/// itself carries the warnings of Go's two `SetSystemVarWithOldValAsRet` calls (the body of
+/// `Optimize` and its deferred "SetVars hints for cached plans" loop,
+/// `pkg/planner/optimize.go:195-201, 220-227`), and `SHOW WARNINGS` adds those of the restore
+/// that `ResetContextOfStmt` runs first (`pkg/executor/select.go:934-940, 1171-1174`):
+/// Go v8.5.8 shows 4 and 3 warnings.
+#[test]
+fn set_var_hint_warning_counts_of_imported_corpus() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    // (statement, warnings of the statement, rows of the SHOW WARNINGS after it)
+    let cases: &[(&str, u16, &[&str])] = &[
+        (
+            "select /*+ set_var(tidb_partition_prune_mode=static) */ 1",
+            2,
+            &[
+                "static prune mode is deprecated and will be removed in the future release.",
+                "static prune mode is deprecated and will be removed in the future release.",
+                "Please analyze all partition tables again for consistency between partition and global stats",
+                "Please avoid setting partition prune mode to dynamic at session level and set partition prune mode to dynamic at global level",
+            ],
+        ),
+        (
+            "select /*+ set_var(tidb_index_merge_intersection_concurrency=2) */ @@tidb_index_merge_intersection_concurrency",
+            2,
+            &[
+                "'tidb_index_merge_intersection_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead",
+                "'tidb_index_merge_intersection_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead",
+                "'tidb_index_merge_intersection_concurrency' is deprecated and will be removed in a future release. Please use tidb_executor_concurrency instead",
+            ],
+        ),
+    ];
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        for (sql, stmt_warnings, shown) in cases {
+            let mut p = poc();
+            p.show_warnings_enabled = true;
+            p.values.current_db = Some("test".into());
+            let new = NewSession::new_with_empty_store(compiled_defaults_cache());
+            let mut r = Router::new(mode, Box::new(new), &p.values());
+
+            let Ok(Response::Encoded(enc)) = rt.block_on(r.query(&mut p, sql)) else {
+                panic!("{mode:?}: expected an encoded result from {sql}");
+            };
+            assert_eq!(enc.warnings, *stmt_warnings, "{mode:?}: {sql}");
+            assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}: {sql}");
+
+            let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+                panic!("{mode:?}: expected a result set from SHOW WARNINGS after {sql}");
+            };
+            let msgs: Vec<String> = rs
+                .rows
+                .iter()
+                .map(|row| match &row[2] {
+                    Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                    v => panic!("{mode:?}: message column {v:?}"),
+                })
+                .collect();
+            assert_eq!(msgs, *shown, "{mode:?}: SHOW WARNINGS after {sql}");
+            assert_eq!(
+                r.last_stmt().warning_count,
+                i64::try_from(shown.len()).unwrap(),
+                "{mode:?}: {sql}"
+            );
+        }
+    }
+}
