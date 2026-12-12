@@ -1324,6 +1324,13 @@ impl Router {
         streaming: bool,
     ) -> QueryCoreOutcome {
         self.cursor = false;
+        // Mirror Go's `ResetContextOfStmt` (`pkg/executor/select.go:934-940`): every statement
+        // that gets past parsing restores any `SET_VAR(...)` hint overrides recorded by the
+        // previous new-stack statement before routing, early-error returns, `SHOW WARNINGS`,
+        // or PoC execution. New-stack statements then enter `reset_context_of_stmt` with
+        // `set_var_hint_restore` already drained (so the restore never runs twice and
+        // `old.num_error_warnings()` still includes the restore warnings).
+        self.flush_set_var_hint_restore().await;
         if let Some(scope) = admin_flush_plan_cache_scope(&stmt) {
             // The plan cache lives in the new stack (the plan-cache exception A3, decision 8):
             // the new session runs the statement in every mode (the prototype has no plan
@@ -1621,13 +1628,6 @@ impl Router {
         if lowered.param_count > 0 {
             return self.fail(poc, crate::param_in_query());
         }
-        // Mirror Go's `ResetContextOfStmt` (`pkg/executor/select.go:934-940`): restore any
-        // `SET_VAR(...)` hint overrides recorded by the previous new-stack statement before
-        // `SHOW WARNINGS` reads its warnings or the PoC executes the next statement (e.g. `SET`).
-        // Restore warnings append to the previous `StmtCtx` (so `SHOW WARNINGS` includes them
-        // and `@@warning_count` / `@@error_count` reflect them) and clearing the map prevents a
-        // second `SHOW WARNINGS` or later statement from re-applying the restore.
-        self.flush_set_var_hint_restore();
         // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
         // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
         // `ResetContextOfStmt` copies them), while resetting `ROW_COUNT()` to `0`,
@@ -2112,16 +2112,23 @@ impl Router {
         }
     }
 
-    /// The rows of `SHOW WARNINGS` (`errors`: `SHOW ERRORS`) for a previous statement the
-    /// new stack ran, from its statement context, as Go's `ShowExec.fetchShowWarnings` makes
-    /// them: a TiDB error is shown with its MySQL code and message (`terror.ToSQLError`),
-    /// any other error with `ErrUnknown` and its text. The columns are the PoC's (the same
-    /// definitions as Go's SHOW WARNINGS).
     /// Restores any `SET_VAR(...)` hint overrides recorded on the new stack's statement context
-    /// (`ResetContextOfStmt`, `pkg/executor/select.go:934-940`) before a PoC-routed statement or
-    /// `SHOW WARNINGS` runs, updating `self.last`'s error/warning counts to include any warnings
-    /// emitted by the restore.
-    fn flush_set_var_hint_restore(&mut self) {
+    /// (`ResetContextOfStmt`, `pkg/executor/select.go:934-940`) before the next parsed statement
+    /// runs (whether routed to the new stack, routed to PoC, or failing early). Updates
+    /// `self.last`'s error/warning counts only while `self.last` still describes the new-stack
+    /// statement that recorded the restore.
+    async fn flush_set_var_hint_restore(&mut self) {
+        if self
+            .new
+            .session()
+            .vars()
+            .stmt_ctx()
+            .set_var_hint_restore
+            .is_none()
+        {
+            return;
+        }
+        self.new.session_mut().finish_unfinished_stmt().await;
         let vars = self.new.session_mut().vars_mut();
         let Some(restore) = vars.stmt_ctx_mut().set_var_hint_restore.take() else {
             return;
@@ -2135,11 +2142,18 @@ impl Router {
                 );
             }
         }
-        let (err_cnt, warn_cnt) = vars.stmt_ctx().num_error_warnings();
-        self.last.error_count = err_cnt;
-        self.last.warning_count = warn_cnt;
+        if self.last.engine == Engine::New {
+            let (err_cnt, warn_cnt) = vars.stmt_ctx().num_error_warnings();
+            self.last.error_count = err_cnt;
+            self.last.warning_count = warn_cnt;
+        }
     }
 
+    /// The rows of `SHOW WARNINGS` (`errors`: `SHOW ERRORS`) for a previous statement the
+    /// new stack ran, from its statement context, as Go's `ShowExec.fetchShowWarnings` makes
+    /// them: a TiDB error is shown with its MySQL code and message (`terror.ToSQLError`),
+    /// any other error with `ErrUnknown` and its text. The columns are the PoC's (the same
+    /// definitions as Go's SHOW WARNINGS).
     // glue: VS1 plan §4.5 (SHOW WARNINGS answered by the engine that ran the previous statement)
     fn new_stack_warnings(&self, errors: bool) -> tidb_mysql_protocol::ResultSet {
         crate::warnings_result_set(
@@ -2218,6 +2232,7 @@ impl Router {
         let opts = self.parse_options();
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let stmt = crate::parse_prepare_bytes(sql, &opts)?;
+        self.flush_set_var_hint_restore().await;
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): the PoC cannot prepare
         // writes, so 1792 comes at PREPARE when the PoC owns the transaction. Inside a new-stack
         // transaction, PREPARE of locking reads and DML succeeds (matching Go) and EXECUTE
@@ -2483,6 +2498,7 @@ impl Router {
                 QueryCoreOutcome::Buffered(Err(sqle))
             };
         }
+        self.flush_set_var_hint_restore().await;
         let external_shadow = self.new.session().external_read_config().is_some();
         let owner = self.owners.get(&stmt_id).cloned();
         let stmt_type = self

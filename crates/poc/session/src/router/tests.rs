@@ -7809,6 +7809,7 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
         .unwrap();
     for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
         let mut p = poc();
+        p.show_warnings_enabled = true;
         p.values.current_db = Some("test".into());
         let new = NewSession::new_with_empty_store(compiled_defaults_cache());
         let mut r = Router::new(mode, Box::new(new), &p.values());
@@ -7901,5 +7902,87 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
             "static",
             "{mode:?}: explicit SET after set_var must not be overwritten by stale restore"
         );
+
+        // Reset back to dynamic before testing failing PoC-path statements.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @@tidb_partition_prune_mode = 'dynamic'"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+
+        // 5. `set_var(...)` SELECT followed by a failing PoC-path statement (early return in
+        //    `run_poc_stmt` such as `param_in_query` or `lower_statement_bytes` error, or
+        //    strict-mode `Route::Poc(Reason::Blocked)`): must flush the restore immediately so
+        //    the variable does not stay overridden, and a subsequent `SHOW WARNINGS` /
+        //    `@@warning_count` must not overwrite `self.last` with stale new-stack counts (4).
+        let failing_stmts: &[&str] = match mode {
+            NewStackMode::Strict => &[
+                "SELECT ?",
+                "INSERT INTO t VALUES (1)",
+                "SHOW COLUMNS FROM information_schema.columns",
+            ],
+            NewStackMode::Fallback | NewStackMode::Off => &["SELECT ?", "INSERT INTO t VALUES (1)"],
+        };
+        for bad_sql in failing_stmts {
+            assert!(matches!(
+                rt.block_on(r.query(
+                    &mut p,
+                    "select /*+ set_var(tidb_partition_prune_mode=\"static\") */ @@tidb_partition_prune_mode",
+                ))
+                .unwrap(),
+                Response::Encoded(_)
+            ));
+            assert!(
+                rt.block_on(r.query(&mut p, bad_sql)).is_err(),
+                "{mode:?}: expected error for {bad_sql}"
+            );
+            assert_eq!(
+                r.new
+                    .session()
+                    .vars()
+                    .get_system_var("tidb_partition_prune_mode")
+                    .0,
+                "dynamic",
+                "{mode:?}: {bad_sql} must flush set_var restore even when failing early"
+            );
+            assert!(
+                r.new
+                    .session()
+                    .vars()
+                    .stmt_ctx()
+                    .set_var_hint_restore
+                    .is_none(),
+                "{mode:?}: {bad_sql} must clear set_var_hint_restore"
+            );
+            assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {bad_sql}");
+            let failed_warn_cnt = r.last_stmt().warning_count;
+            let failed_err_cnt = r.last_stmt().error_count;
+            // `SHOW WARNINGS` runs on the PoC engine and must preserve the failed statement's
+            // counts rather than clobbering `self.last` with the previous new-stack's 4 warnings.
+            assert!(
+                rt.block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok(),
+                "{mode:?} {bad_sql}"
+            );
+            assert_eq!(
+                (r.last_stmt().warning_count, r.last_stmt().error_count),
+                (failed_warn_cnt, failed_err_cnt),
+                "{mode:?} {bad_sql}: SHOW WARNINGS must not overwrite self.last with stale new-stack counts"
+            );
+            assert_ne!(
+                r.last_stmt().warning_count,
+                4,
+                "{mode:?} {bad_sql}: stale new-stack warning count leaked"
+            );
+            assert!(matches!(
+                rt.block_on(r.query(&mut p, "SELECT @@warning_count"))
+                    .unwrap(),
+                Response::Encoded(_)
+            ));
+            assert_eq!(
+                r.new.session().vars().sys_warning_count,
+                failed_warn_cnt,
+                "{mode:?} {bad_sql}: @@warning_count must reflect the failed statement, not stale new-stack restore"
+            );
+        }
     }
 }
