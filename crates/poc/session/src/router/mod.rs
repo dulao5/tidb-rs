@@ -1621,6 +1621,13 @@ impl Router {
         if lowered.param_count > 0 {
             return self.fail(poc, crate::param_in_query());
         }
+        // Mirror Go's `ResetContextOfStmt` (`pkg/executor/select.go:934-940`): restore any
+        // `SET_VAR(...)` hint overrides recorded by the previous new-stack statement before
+        // `SHOW WARNINGS` reads its warnings or the PoC executes the next statement (e.g. `SET`).
+        // Restore warnings append to the previous `StmtCtx` (so `SHOW WARNINGS` includes them
+        // and `@@warning_count` / `@@error_count` reflect them) and clearing the map prevents a
+        // second `SHOW WARNINGS` or later statement from re-applying the restore.
+        self.flush_set_var_hint_restore();
         // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
         // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
         // `ResetContextOfStmt` copies them), while resetting `ROW_COUNT()` to `0`,
@@ -2110,6 +2117,29 @@ impl Router {
     /// them: a TiDB error is shown with its MySQL code and message (`terror.ToSQLError`),
     /// any other error with `ErrUnknown` and its text. The columns are the PoC's (the same
     /// definitions as Go's SHOW WARNINGS).
+    /// Restores any `SET_VAR(...)` hint overrides recorded on the new stack's statement context
+    /// (`ResetContextOfStmt`, `pkg/executor/select.go:934-940`) before a PoC-routed statement or
+    /// `SHOW WARNINGS` runs, updating `self.last`'s error/warning counts to include any warnings
+    /// emitted by the restore.
+    fn flush_set_var_hint_restore(&mut self) {
+        let vars = self.new.session_mut().vars_mut();
+        let Some(restore) = vars.stmt_ctx_mut().set_var_hint_restore.take() else {
+            return;
+        };
+        for (name, val) in restore {
+            if vars.set_system_var(&name, &val).is_err() {
+                tidb_base::log_warn!(
+                    "Failed to restore the variable after SET_VAR hint",
+                    "variable name" => name.as_str(),
+                    "expected value" => val.as_str(),
+                );
+            }
+        }
+        let (err_cnt, warn_cnt) = vars.stmt_ctx().num_error_warnings();
+        self.last.error_count = err_cnt;
+        self.last.warning_count = warn_cnt;
+    }
+
     // glue: VS1 plan §4.5 (SHOW WARNINGS answered by the engine that ran the previous statement)
     fn new_stack_warnings(&self, errors: bool) -> tidb_mysql_protocol::ResultSet {
         crate::warnings_result_set(

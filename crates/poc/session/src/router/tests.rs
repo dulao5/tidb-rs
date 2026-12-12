@@ -7795,3 +7795,111 @@ fn prepare_locking_reads_and_dml_succeed_with_metadata_and_reject_at_execute() {
         ));
     }
 }
+
+/// Regression test for `#1030` W4 (`sessionctx/setvar:26`): `SHOW WARNINGS` (and any other
+/// PoC-routed statement such as `SET`) after a new-stack `SELECT /*+ set_var(...) */` must
+/// first flush `stmt_ctx.set_var_hint_restore` just like Go's `ResetContextOfStmt`
+/// (`pkg/executor/select.go:934-940`).
+#[test]
+fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+
+        // 1. `set_var(tidb_partition_prune_mode="static")` transitions dynamic -> static
+        //    (emitting 2 warnings) and records the restore entry `-> dynamic`.
+        let Ok(Response::Encoded(enc)) = rt.block_on(r.query(
+            &mut p,
+            "select /*+ set_var(tidb_partition_prune_mode=\"static\") */ @@tidb_partition_prune_mode",
+        )) else {
+            panic!("{mode:?}: expected Encoded result from set_var SELECT");
+        };
+        assert_eq!(
+            enc.warnings, 2,
+            "{mode:?}: EOF warning count before restore"
+        );
+
+        // 2. `SHOW WARNINGS` must restore `tidb_partition_prune_mode` -> `dynamic` first
+        //    (emitting 2 more warnings) and return all 4 warnings, updating `@@warning_count`.
+        let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("{mode:?}: expected ResultSet from SHOW WARNINGS");
+        };
+        assert_eq!(
+            rs.rows.len(),
+            4,
+            "{mode:?}: SHOW WARNINGS should include restore warnings: {:?}",
+            rs.rows
+        );
+        assert_eq!(r.last_stmt().warning_count, 4, "{mode:?}");
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .get_system_var("tidb_partition_prune_mode")
+                .0,
+            "dynamic",
+            "{mode:?}: variable must be restored after SHOW WARNINGS"
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .set_var_hint_restore
+                .is_none(),
+            "{mode:?}: restore map must be cleared"
+        );
+
+        // 3. A second `SHOW WARNINGS` must return the exact same 4 warnings (no duplicate restore).
+        let Ok(Response::ResultSet(rs2)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("{mode:?}: expected ResultSet from second SHOW WARNINGS");
+        };
+        assert_eq!(rs2.rows, rs.rows, "{mode:?}");
+
+        // 4. `set_var(...)` followed immediately by PoC `SET` must flush the restore BEFORE
+        //    applying `SET`, so a subsequent new-stack statement does not clobber the `SET`.
+        assert!(matches!(
+            rt.block_on(r.query(
+                &mut p,
+                "select /*+ set_var(tidb_partition_prune_mode=\"static\") */ @@tidb_partition_prune_mode",
+            ))
+            .unwrap(),
+            Response::Encoded(_)
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @@tidb_partition_prune_mode = 'static'"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .set_var_hint_restore
+                .is_none(),
+            "{mode:?}: PoC SET must have cleared set_var_hint_restore"
+        );
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SELECT @@tidb_partition_prune_mode"))
+                .unwrap(),
+            Response::Encoded(_)
+        ));
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .get_system_var("tidb_partition_prune_mode")
+                .0,
+            "static",
+            "{mode:?}: explicit SET after set_var must not be overwritten by stale restore"
+        );
+    }
+}
