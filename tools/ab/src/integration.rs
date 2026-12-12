@@ -427,6 +427,7 @@ fn judge(
 fn apply_ledger(
     ledger: &mut Ledger,
     test: &str,
+    line: usize,
     sql: &str,
     v: StmtOutcome,
     kind: String,
@@ -440,7 +441,7 @@ fn apply_ledger(
     } else {
         kind.as_str()
     };
-    match ledger.rule("integrationtest", test, sql, plane, detail) {
+    match ledger.rule_at("integrationtest", test, Some(line), sql, plane, detail) {
         Some(hit) if hit.approved => (StmtOutcome::Ruled, hit.kind(&kind)),
         Some(hit) => (v, hit.kind(&kind)),
         None => (v, kind),
@@ -1630,7 +1631,7 @@ impl Runner<'_> {
                     ));
                     return out;
                 }
-                let (v, kind) = apply_ledger(self.ledger, test, sql, v, kind, &detail);
+                let (v, kind) = apply_ledger(self.ledger, test, line, sql, v, kind, &detail);
                 let kind = if out.kind.is_empty() {
                     kind
                 } else {
@@ -2265,7 +2266,7 @@ mod tests {
         )
         .unwrap();
         let mut a = |sql: &str, v: StmtOutcome, kind: &str, detail: &str| {
-            apply_ledger(&mut l, "t", sql, v, kind.to_string(), detail)
+            apply_ledger(&mut l, "t", 1, sql, v, kind.to_string(), detail)
         };
         // Approved: ruled, still not a match.
         assert_eq!(

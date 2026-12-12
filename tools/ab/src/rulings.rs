@@ -57,21 +57,35 @@ pub struct Ruling {
     pub layer: String,
     unit: Regex,
     stmt: Regex,
+    lines: Option<Vec<usize>>,
     detail: Option<Regex>,
     pub approved: bool,
 }
 
 impl Ruling {
-    fn covers(&self, layer: &str, unit: &str, sql: &str, kind: &str, detail: &str) -> bool {
+    fn covers(
+        &self,
+        layer: &str,
+        unit: &str,
+        line: Option<usize>,
+        sql: &str,
+        kind: &str,
+        detail: &str,
+    ) -> bool {
         let plane_ok = match self.plane.as_str() {
             "explain" => {
                 matches!(kind, "rows" | "order" | "columns" | "metadata") && is_explain(sql)
             }
             p => p == kind,
         };
+        let line_ok = self
+            .lines
+            .as_ref()
+            .is_none_or(|ls| line.is_some_and(|l| ls.contains(&l)));
         plane_ok
             && self.layer == layer
             && self.unit.is_match(unit)
+            && line_ok
             && self.stmt.is_match(sql)
             && self.detail.as_ref().is_none_or(|d| d.is_match(detail))
     }
@@ -148,6 +162,17 @@ impl Ledger {
                     .map(|p| Regex::new(p).map_err(|e| format!("{id}: {k}: {e}")))
                     .transpose()
             };
+            let lines = match get("lines") {
+                Some(raw) => {
+                    if layer != "integrationtest" {
+                        return Err(format!(
+                            "{id}: lines is only allowed for layer = 'integrationtest'"
+                        ));
+                    }
+                    Some(parse_lines(raw).map_err(|e| format!("{id}: lines: {e}"))?)
+                }
+                None => None,
+            };
             let approver = get("approver").ok_or(format!("{id}: no approver"))?;
             ledger.rulings.push(Ruling {
                 id: id.to_string(),
@@ -155,6 +180,7 @@ impl Ledger {
                 layer: layer.to_string(),
                 unit: re("unit")?.ok_or(format!("{id}: no unit"))?,
                 stmt: re("stmt")?.ok_or(format!("{id}: no stmt"))?,
+                lines,
                 detail: re("detail")?,
                 approved: approver != PENDING,
             });
@@ -173,10 +199,24 @@ impl Ledger {
         kind: &str,
         detail: &str,
     ) -> Option<Hit> {
+        self.rule_at(layer, unit, None, sql, kind, detail)
+    }
+
+    /// Like [`Self::rule`], passing the statement's 1-based line number in `unit` so rulings
+    /// with a `lines = [...]` restriction match only those exact lines.
+    pub fn rule_at(
+        &mut self,
+        layer: &str,
+        unit: &str,
+        line: Option<usize>,
+        sql: &str,
+        kind: &str,
+        detail: &str,
+    ) -> Option<Hit> {
         let r = self
             .rulings
             .iter()
-            .find(|r| r.covers(layer, unit, sql, kind, detail))?;
+            .find(|r| r.covers(layer, unit, line, sql, kind, detail))?;
         *self.hits.entry(r.id.clone()).or_default() += 1;
         Some(Hit {
             id: r.id.clone(),
@@ -278,6 +318,13 @@ fn parse_value(v: &str) -> Result<String, String> {
         }
         return Err("unterminated string".into());
     }
+    if let Some(body) = v.strip_prefix('[') {
+        let end = body.find(']').ok_or("unterminated array")?;
+        trailing(&body[end + 1..])?;
+        let inner = &body[..end];
+        let _ = parse_lines(&format!("[{inner}]"))?;
+        return Ok(format!("[{inner}]"));
+    }
     let (num, rest) = v.split_once('#').unwrap_or((v, ""));
     let _ = rest;
     let num = num.trim();
@@ -285,8 +332,36 @@ fn parse_value(v: &str) -> Result<String, String> {
         return Ok(num.to_string());
     }
     Err(format!(
-        "unsupported value {v:?} (strings and integers only)"
+        "unsupported value {v:?} (strings, integers and positive integer arrays only)"
     ))
+}
+
+fn parse_lines(raw: &str) -> Result<Vec<usize>, String> {
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected integer array, got {raw:?}"))?;
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let s = part.trim();
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("expected positive integer, got {s:?}"));
+        }
+        let n: usize = s
+            .parse()
+            .map_err(|e| format!("bad line number {s:?}: {e}"))?;
+        if n == 0 {
+            return Err("line numbers must be >= 1".into());
+        }
+        if out.contains(&n) {
+            return Err(format!("duplicate line number {n}"));
+        }
+        out.push(n);
+    }
+    if out.is_empty() {
+        return Err("array must not be empty".into());
+    }
+    Ok(out)
 }
 
 fn trailing(rest: &str) -> Result<(), String> {
@@ -747,6 +822,99 @@ approver = "pending-owner"
                 "update privilege__privileges.t set v = 2 where id = 1;",
                 "error",
                 d
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shipped_r14_covers_only_prepare_last_plan_from_cache_hit_vs_miss() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let d = "1 row(s) only in A, e.g. (\"0\"); 1 row(s) only in B, e.g. (\"1\")";
+        // Only the exact DEALLOCATE (31) and ADMIN FLUSH SESSION PLAN_CACHE (63, 65, 67) lines
+        // match R14.
+        for line in [31usize, 63, 65, 67] {
+            let hit = l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(line),
+                "select @@last_plan_from_cache",
+                "rows",
+                d,
+            );
+            assert_eq!(
+                hit.as_ref().map(|h| h.kind("rows")).as_deref(),
+                Some("ruled:R14"),
+                "line {line}"
+            );
+        }
+        // Unlisted lines in the same file (plan-cache-disabled lines 92-120 such as 104,
+        // charset/schema/uncacheable sections 144+/316+/461+, or missing line) must NOT be hidden.
+        for line in [
+            None,
+            Some(27),
+            Some(92),
+            Some(104),
+            Some(144),
+            Some(316),
+            Some(461),
+        ] {
+            assert_eq!(
+                l.rule_at(
+                    "integrationtest",
+                    "planner/core/tests/prepare/prepare",
+                    line,
+                    "select @@last_plan_from_cache",
+                    "rows",
+                    d,
+                ),
+                None,
+                "line {line:?}"
+            );
+        }
+        // Reverse direction (cache miss on B when Go hit), other planes, other statements, and
+        // other files must not be hidden by R14 even on a listed line.
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(31),
+                "select @@last_plan_from_cache",
+                "rows",
+                "1 row(s) only in A, e.g. (\"1\"); 1 row(s) only in B, e.g. (\"0\")",
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(31),
+                "select @@last_plan_from_cache",
+                "metadata",
+                d,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/tests/prepare/prepare",
+                Some(31),
+                "select @@last_plan_from_binding",
+                "rows",
+                d,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule_at(
+                "integrationtest",
+                "planner/core/plan_cache",
+                Some(31),
+                "select @@last_plan_from_cache",
+                "rows",
+                d,
             ),
             None
         );

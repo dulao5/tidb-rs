@@ -224,8 +224,13 @@ reopen = "N11 D3 定稿（lease 移到准入），或内核团队给出结论，
 id = "R14"
 name = "instance-plan-cache-default-on"
 class = "divergence"
-plane = "session"
-layer = "none"
+plane = "rows"
+layer = "integrationtest"
+unit = '^planner/core/tests/prepare/prepare$'
+stmt = '(?i)^select @@last_plan_from_cache$'
+lines = [31, 63, 65, 67]
+detail = '^1 row\(s\) only in A, e\.g\. \("0"\); 1 row\(s\) only in B, e\.g\. \("1"\)$'
+example = "planner/core/tests/prepare/prepare:31"
 source = "specs/exceptions/A3-plan-cache/spec.md §6 决定 1–3、§4；docs/compatibility.md Plan cache 第 1 行；#305"
 evidence = "v8.5.8 中 tidb_enable_instance_plan_cache 默认 OFF，预处理语句用会话级缓存；tidb-rs 没有会话级缓存，该变量默认 ON（各会话共享，新会话第一次 EXECUTE 就可能 last_plan_from_cache = 1）；设为 OFF 时完全不缓存（last_plan_from_cache 恒为 0）；会话级缓存的变量照常接受、不起作用"
 rationale = "特性例外：负责人决定只做实例级缓存（#128），默认 ON 才能保留 Go 默认的预处理语句命中缓存"
