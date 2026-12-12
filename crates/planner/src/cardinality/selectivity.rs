@@ -956,7 +956,13 @@ fn get_mask_and_ranges(
         RangeType::IntRangeType => panic!("should never be here"),
     }
     let mut mask: i64 = 0;
-    if is_dnf && !access_conds.is_empty() {
+    // When every DNF branch in `detach_dnf_cond_and_build_range_for_index` produces empty ranges,
+    // Go returns `([]Range{}, []Expression{nil})` (`pkg/util/ranger/detacher.go:952-957`), so
+    // `len(accessConds) > 0` is true and `mask |= 1` marks the DNF condition covered with 0 rows.
+    // Rust omits the `nil` slot (leaving `access_conds` empty), while every early-return fallback
+    // in `detach_dnf_cond_and_build_range_for_index` returns `full_range()` (non-empty). Thus
+    // `is_dnf && ranges.is_empty()` matches Go's empty-DNF `len(accessConds) == 1` branch.
+    if is_dnf && (!access_conds.is_empty() || ranges.is_empty()) {
         mask |= 1;
         return Ok((
             mask,
