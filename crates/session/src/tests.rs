@@ -698,6 +698,52 @@ fn an_old_result_does_not_touch_a_newer_statement() {
     assert!(s.is_idle());
 }
 
+/// #1050: a statement that writes a slow log record encodes its plan (`getPlanTree`, with
+/// `tidb_record_plan_in_slow_log` on by default), which reads each operator's estimated rows
+/// (`GetEstRowCountForDisplay` → `StatsCount`). Every physical plan the optimizer returns
+/// carries its `StatsInfo`, so the test plan carries one too; without it, any test statement
+/// that a slow runner pushed over the 300 ms slow log threshold panicked in `stats_count`.
+/// The `WRITE_SLOW_LOG` hint takes the same path as a statement over the threshold, without
+/// depending on the clock or on the process-wide `enable_slow_log` switch.
+///
+/// With `tidb_generate_binary_plan` ON (the default) the slow log also builds the binary plan
+/// (`getBinaryPlan`), whose operator info and access object come from Go's type switch on
+/// the plan's concrete type: the mock, which reports a `TableReader` kind without being a
+/// `PhysicalTableReader`, takes the default arm (`ExplainInfo`, no access object).
+#[test]
+fn a_statement_written_to_the_slow_log_encodes_its_plan() {
+    use std::sync::atomic::Ordering;
+    use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
+    // The process-wide flag as the server sets it (the global default, ON), whatever the
+    // tests that ran before left; serialized as `binary_plan_column_is_read_back_from_statements_summary`.
+    {
+        let _serial = PREPARED_COUNT.lock();
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|_| None);
+    }
+    assert!(GenerateBinaryPlan.load(Ordering::SeqCst));
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let stmt = compile(&mut s, "SELECT a FROM t", 2);
+    s.vars_mut().stmt_ctx_mut().stmt_hints.write_slow_log = true;
+    block_on(s.core.get_stmt_read_ts()).unwrap();
+    let mut rs = block_on(run_stmt(&mut s, stmt)).unwrap().expect("rows");
+    assert_eq!(drain(&mut s, &mut rs), vec![0, 1]);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(s.is_idle(), "{}", s.state_snapshot());
+    let encoded = s.vars().stmt_ctx().get_encoded_plan().to_owned();
+    assert!(!encoded.is_empty(), "the slow log encoded the plan");
+    assert_eq!(
+        tidb_executor::adapter::get_plan_tree(&mut s.core),
+        format!("tidb_decode_plan('{encoded}')")
+    );
+    let binary = s.vars().stmt_ctx().get_binary_plan().to_owned();
+    assert!(!binary.is_empty(), "the slow log built the binary plan");
+    assert_eq!(
+        tidb_executor::adapter::get_binary_plan(&mut s.core).unwrap(),
+        binary
+    );
+}
+
 /// KILL reaches the coprocessor client: its variables share the session's kill signal
 /// (Go `tikv.Variables.Killed = &SQLKiller.Signal`), and the next statement resets it.
 #[test]

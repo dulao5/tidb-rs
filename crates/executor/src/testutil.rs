@@ -23,6 +23,7 @@ use tidb_expression::Column;
 use tidb_expression::schema::new_schema;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_planner::physicalop::BasePhysicalPlan;
+use tidb_planner::property::StatsInfo;
 use tidb_planner::{PhysicalKind, PhysicalPlan, PhysicalPlanRef, Schema};
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_types::field_type::new_field_type;
@@ -111,6 +112,12 @@ pub fn mock_plan(rows: i64) -> (Plan, Arc<MockCounters>) {
 }
 
 /// [`mock_plan`] reporting `kind`.
+///
+/// The plan carries its `StatsInfo` (an estimate of `rows` rows), as every physical plan the
+/// optimizer returns does (Go's `Init(ctx, stats, offset)`). The slow log encodes the plan of
+/// a statement over the slow log threshold (`getPlanTree`), which reads each operator's
+/// estimated rows (`GetEstRowCountForDisplay` → `StatsCount`); without stats that panics, as
+/// Go's nil `StatsInfo()` would (#1050).
 // glue: test double
 pub fn mock_plan_of_kind(rows: i64, kind: PhysicalKind) -> (Plan, Arc<MockCounters>) {
     let counters = Arc::new(MockCounters::default());
@@ -119,8 +126,13 @@ pub fn mock_plan_of_kind(rows: i64, kind: PhysicalKind) -> (Plan, Arc<MockCounte
         ret_type: Arc::new(new_field_type(TypeLonglong)),
         ..Column::default()
     });
+    let mut base = BasePhysicalPlan::default();
+    base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: rows as f64,
+        ..StatsInfo::default()
+    })));
     let plan: Plan = Arc::new(MockPhysicalPlan {
-        base: BasePhysicalPlan::default(),
+        base,
         schema: new_schema(vec![col]),
         children: Vec::new(),
         rows,
