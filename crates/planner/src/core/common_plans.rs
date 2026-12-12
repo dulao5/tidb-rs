@@ -861,6 +861,9 @@ pub struct Explain {
     pub rows: Option<Vec<Vec<String>>>,
     /// Pre-captured rows for `EXPLAIN FOR CONNECTION`.
     pub explain_rows: Vec<Vec<String>>,
+    /// Original SQL table optimizer hints extracted from the explained statement
+    /// (Go `hint.ExtractTableHintsFromStmtNode(e.ExecStmt, nil)` in `Explain.RenderResult`).
+    pub exec_stmt_hints: Vec<tidb_parser::ast::TableOptimizerHint>,
 }
 
 impl PhysicalPlan for Explain {
@@ -1112,15 +1115,13 @@ impl Explain {
                 self.prepare_dot_info(ctx, target_plan.as_ref(), &mut out.rows);
             }
             ExplainFormatHint => {
-                let hints = match flatten_physical_plan(Some(target_plan), false) {
+                let mut hints = match flatten_physical_plan(Some(target_plan), false) {
                     Some(flat) => {
                         crate::core::hint_utils::gen_hints_from_flat_plan(ctx.vars, &flat)
                     }
                     None => Vec::new(),
                 };
-                // Original SQL comment hints (ExtractTableHintsFromStmtNode) are always empty
-                // while non-empty comment hints stop at the D13.3 planner hint-consumption
-                // boundary (parse_stmt_hints / QBHintHandler; D14.2 spec §6.4).
+                hints.extend(self.exec_stmt_hints.iter().cloned());
                 out.rows
                     .push(vec![crate::hint::restore_optimizer_hints(&hints)]);
             }
