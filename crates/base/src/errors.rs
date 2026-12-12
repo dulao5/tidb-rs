@@ -354,16 +354,18 @@ pub fn redact_error_arg(args: &mut [Arg], position: &[usize]) {
 /// `ErrorEqual` returns a boolean indicating whether err1 is equal to err2.
 // go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.ErrorEqual L1
 pub fn error_equal(err1: Option<&Error>, err2: Option<&Error>) -> bool {
-    let (e1, e2) = match (err1.map(cause), err2.map(cause)) {
+    let (e1, e2) = match (err1, err2) {
         (None, None) => return true,
         (Some(a), Some(b)) => (a, b),
         _ => return false,
     };
-    if e1.same_instance(&e2) {
+    // Compare directly against the borrowed errors without cloning via `cause()`:
+    // `same_instance`, `kind`, `id()`, and `base_error_bytes()` all ignore `annotations`.
+    if e1.same_instance(e2) {
         return true;
     }
     if e1.kind == Kind::Normalized && e2.kind == Kind::Normalized {
-        return e1.equal(&e2);
+        return e1.equal(e2);
     }
     e1.base_error_bytes() == e2.base_error_bytes()
 }
@@ -685,14 +687,15 @@ impl Error {
         if std::ptr::eq::<Inner>(&**self, &**err) {
             return true;
         }
-        let origin_err = cause(err);
-        if self.same_instance(&origin_err) {
+        // Annotations do not affect `same_instance`, `kind`, or `id()`, so compare directly
+        // without allocating a clone via `cause()`.
+        if self.same_instance(err) {
             return true;
         }
-        if origin_err.kind != Kind::Normalized || self.kind != Kind::Normalized {
+        if err.kind != Kind::Normalized || self.kind != Kind::Normalized {
             return false;
         }
-        self.id() == origin_err.id()
+        self.id() == err.id()
     }
 
     /// `NotEqual` checks if err is not equal to e.
