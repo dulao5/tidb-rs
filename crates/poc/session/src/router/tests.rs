@@ -7795,3 +7795,194 @@ fn prepare_locking_reads_and_dml_succeed_with_metadata_and_reject_at_execute() {
         ));
     }
 }
+
+/// Regression test for `#1030` W4 (`sessionctx/setvar:26`): `SHOW WARNINGS` (and any other
+/// PoC-routed statement such as `SET`) after a new-stack `SELECT /*+ set_var(...) */` must
+/// first flush `stmt_ctx.set_var_hint_restore` just like Go's `ResetContextOfStmt`
+/// (`pkg/executor/select.go:934-940`).
+#[test]
+fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.show_warnings_enabled = true;
+        p.values.current_db = Some("test".into());
+        let new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+
+        // 1. `set_var(tidb_partition_prune_mode="static")` transitions dynamic -> static
+        //    (emitting 2 warnings) and records the restore entry `-> dynamic`.
+        let Ok(Response::Encoded(enc)) = rt.block_on(r.query(
+            &mut p,
+            "select /*+ set_var(tidb_partition_prune_mode=\"static\") */ @@tidb_partition_prune_mode",
+        )) else {
+            panic!("{mode:?}: expected Encoded result from set_var SELECT");
+        };
+        assert_eq!(
+            enc.warnings, 2,
+            "{mode:?}: EOF warning count before restore"
+        );
+
+        // 2. `SHOW WARNINGS` must restore `tidb_partition_prune_mode` -> `dynamic` first
+        //    (emitting 2 more warnings) and return all 4 warnings, updating `@@warning_count`.
+        let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("{mode:?}: expected ResultSet from SHOW WARNINGS");
+        };
+        assert_eq!(
+            rs.rows.len(),
+            4,
+            "{mode:?}: SHOW WARNINGS should include restore warnings: {:?}",
+            rs.rows
+        );
+        assert_eq!(r.last_stmt().warning_count, 4, "{mode:?}");
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .get_system_var("tidb_partition_prune_mode")
+                .0,
+            "dynamic",
+            "{mode:?}: variable must be restored after SHOW WARNINGS"
+        );
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .set_var_hint_restore
+                .is_none(),
+            "{mode:?}: restore map must be cleared"
+        );
+
+        // 3. A second `SHOW WARNINGS` must return the exact same 4 warnings (no duplicate restore).
+        let Ok(Response::ResultSet(rs2)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("{mode:?}: expected ResultSet from second SHOW WARNINGS");
+        };
+        assert_eq!(rs2.rows, rs.rows, "{mode:?}");
+
+        // 4. `set_var(...)` followed immediately by PoC `SET` must flush the restore BEFORE
+        //    applying `SET`, so a subsequent new-stack statement does not clobber the `SET`.
+        assert!(matches!(
+            rt.block_on(r.query(
+                &mut p,
+                "select /*+ set_var(tidb_partition_prune_mode=\"static\") */ @@tidb_partition_prune_mode",
+            ))
+            .unwrap(),
+            Response::Encoded(_)
+        ));
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @@tidb_partition_prune_mode = 'static'"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+        assert!(
+            r.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .set_var_hint_restore
+                .is_none(),
+            "{mode:?}: PoC SET must have cleared set_var_hint_restore"
+        );
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SELECT @@tidb_partition_prune_mode"))
+                .unwrap(),
+            Response::Encoded(_)
+        ));
+        assert_eq!(
+            r.new
+                .session()
+                .vars()
+                .get_system_var("tidb_partition_prune_mode")
+                .0,
+            "static",
+            "{mode:?}: explicit SET after set_var must not be overwritten by stale restore"
+        );
+
+        // Reset back to dynamic before testing failing PoC-path statements.
+        assert!(matches!(
+            rt.block_on(r.query(&mut p, "SET @@tidb_partition_prune_mode = 'dynamic'"))
+                .unwrap(),
+            Response::Ok { .. }
+        ));
+
+        // 5. `set_var(...)` SELECT followed by a failing PoC-path statement (early return in
+        //    `run_poc_stmt` such as `param_in_query` or `lower_statement_bytes` error, or
+        //    strict-mode `Route::Poc(Reason::Blocked)`): must flush the restore immediately so
+        //    the variable does not stay overridden, and a subsequent `SHOW WARNINGS` /
+        //    `@@warning_count` must not overwrite `self.last` with stale new-stack counts (4).
+        let failing_stmts: &[&str] = match mode {
+            NewStackMode::Strict => &[
+                "SELECT ?",
+                "INSERT INTO t VALUES (1)",
+                "SHOW COLUMNS FROM information_schema.columns",
+            ],
+            NewStackMode::Fallback | NewStackMode::Off => &["SELECT ?", "INSERT INTO t VALUES (1)"],
+        };
+        for bad_sql in failing_stmts {
+            assert!(matches!(
+                rt.block_on(r.query(
+                    &mut p,
+                    "select /*+ set_var(tidb_partition_prune_mode=\"static\") */ @@tidb_partition_prune_mode",
+                ))
+                .unwrap(),
+                Response::Encoded(_)
+            ));
+            assert!(
+                rt.block_on(r.query(&mut p, bad_sql)).is_err(),
+                "{mode:?}: expected error for {bad_sql}"
+            );
+            assert_eq!(
+                r.new
+                    .session()
+                    .vars()
+                    .get_system_var("tidb_partition_prune_mode")
+                    .0,
+                "dynamic",
+                "{mode:?}: {bad_sql} must flush set_var restore even when failing early"
+            );
+            assert!(
+                r.new
+                    .session()
+                    .vars()
+                    .stmt_ctx()
+                    .set_var_hint_restore
+                    .is_none(),
+                "{mode:?}: {bad_sql} must clear set_var_hint_restore"
+            );
+            assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {bad_sql}");
+            let failed_warn_cnt = r.last_stmt().warning_count;
+            let failed_err_cnt = r.last_stmt().error_count;
+            // `SHOW WARNINGS` runs on the PoC engine and must preserve the failed statement's
+            // counts rather than clobbering `self.last` with the previous new-stack's 4 warnings.
+            assert!(
+                rt.block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok(),
+                "{mode:?} {bad_sql}"
+            );
+            assert_eq!(
+                (r.last_stmt().warning_count, r.last_stmt().error_count),
+                (failed_warn_cnt, failed_err_cnt),
+                "{mode:?} {bad_sql}: SHOW WARNINGS must not overwrite self.last with stale new-stack counts"
+            );
+            assert_ne!(
+                r.last_stmt().warning_count,
+                4,
+                "{mode:?} {bad_sql}: stale new-stack warning count leaked"
+            );
+            assert!(matches!(
+                rt.block_on(r.query(&mut p, "SELECT @@warning_count"))
+                    .unwrap(),
+                Response::Encoded(_)
+            ));
+            assert_eq!(
+                r.new.session().vars().sys_warning_count,
+                failed_warn_cnt,
+                "{mode:?} {bad_sql}: @@warning_count must reflect the failed statement, not stale new-stack restore"
+            );
+        }
+    }
+}
