@@ -179,7 +179,7 @@ impl<K: Clone> List<K> {
 }
 
 /// The status callbacks of a [`Sieve`] (Go `sieveStatusHook`); the metrics implementation
-/// (`sieveStatusHookImpl`, pkg/infoschema/metrics.go) is block D06.6.
+/// is [`crate::metrics::SieveStatusHookImpl`].
 pub trait SieveStatusHook: Send + Sync {
     // glue: Go interface method sieveStatusHook.onHit
     fn on_hit(&self);

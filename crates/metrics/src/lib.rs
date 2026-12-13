@@ -696,6 +696,94 @@ static LOAD_SCHEMA_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 // ---------------------------------------------------------------------------------------------
+// tidb_domain_infoschema_v2_cache* (Go pkg/metrics/infoschema.go `InitInfoSchemaV2Metrics`).
+
+static INFOSCHEMA_V2_CACHE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "domain", "infoschema_v2_cache"),
+        "infoschema cache v2 hit, evict and miss number",
+        &["type"],
+    )
+});
+static INFOSCHEMA_V2_CACHE_SIZE: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("infoschema_v2_cache_size", "infoschema cache v2 size")
+                .namespace("tidb")
+                .subsystem("domain"),
+        )
+        .expect("valid metric"),
+    )
+});
+static INFOSCHEMA_V2_CACHE_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("infoschema_v2_cache_limit", "infoschema cache v2 limit")
+                .namespace("tidb")
+                .subsystem("domain"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// The series of infoschema v2's table cache (Go `sieveStatusHookImpl`'s fields,
+/// `pkg/infoschema/metrics.go:22-40`): the `evict`, `hit` and `miss` children of
+/// `tidb_domain_infoschema_v2_cache`, created by [`InfoSchemaV2CacheMetrics::new`] as
+/// `newSieveStatusHookImpl` creates them, and the two gauges.
+#[derive(Clone)]
+pub struct InfoSchemaV2CacheMetrics {
+    evict: IntCounter,
+    hit: IntCounter,
+    miss: IntCounter,
+    mem_usage: Gauge,
+    mem_limit: Gauge,
+}
+
+impl InfoSchemaV2CacheMetrics {
+    /// Go `newSieveStatusHookImpl`'s `WithLabelValues("evict" | "hit" | "miss")` and gauges.
+    pub fn new() -> Self {
+        InfoSchemaV2CacheMetrics {
+            evict: INFOSCHEMA_V2_CACHE.with_label_values(&["evict"]),
+            hit: INFOSCHEMA_V2_CACHE.with_label_values(&["hit"]),
+            miss: INFOSCHEMA_V2_CACHE.with_label_values(&["miss"]),
+            mem_usage: INFOSCHEMA_V2_CACHE_SIZE.clone(),
+            mem_limit: INFOSCHEMA_V2_CACHE_LIMIT.clone(),
+        }
+    }
+
+    /// An entry was evicted (`evict.Inc()`).
+    pub fn evict(&self) {
+        self.evict.inc();
+    }
+
+    /// A lookup hit (`hit.Inc()`).
+    pub fn hit(&self) {
+        self.hit.inc();
+    }
+
+    /// A lookup missed (`miss.Inc()`).
+    pub fn miss(&self) {
+        self.miss.inc();
+    }
+
+    /// The cache's size in bytes (`memUsage.Set(float64(size))`).
+    pub fn set_size(&self, size: u64) {
+        self.mem_usage.set(size as f64);
+    }
+
+    /// The cache's capacity in bytes (`memLimit.Set(float64(limit))`).
+    pub fn set_limit(&self, limit: u64) {
+        self.mem_limit.set(limit as f64);
+    }
+}
+
+impl Default for InfoSchemaV2CacheMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // tidb_ddl_* (Go pkg/metrics/ddl.go).
 
 /// Go `metrics.Syncer*` `type` label values for `tidb_ddl_deploy_syncer_duration_seconds`.
@@ -978,6 +1066,11 @@ fn register_all() {
     LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
     LazyLock::force(&LEASE_EXPIRE_TIME);
     LazyLock::force(&LOAD_SCHEMA_COUNTER);
+    // Go registers these at start (`pkg/metrics/metrics.go:303-305`); the vector's children
+    // come with the table cache's hook (`InfoSchemaV2CacheMetrics::new`).
+    LazyLock::force(&INFOSCHEMA_V2_CACHE);
+    LazyLock::force(&INFOSCHEMA_V2_CACHE_SIZE);
+    LazyLock::force(&INFOSCHEMA_V2_CACHE_LIMIT);
     LazyLock::force(&DEPLOY_SYNCER_HISTOGRAM);
     LazyLock::force(&UPDATE_SELF_VERSION_HISTOGRAM);
     LazyLock::force(&EXPENSIVE_CHILDREN);

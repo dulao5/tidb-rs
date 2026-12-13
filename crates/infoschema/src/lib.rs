@@ -12,7 +12,8 @@
 //! - [`infoschema_v2`]: `Data` (the multi-version index shared by all versions) and
 //!   `InfoSchemaV2` (one version's view);
 //! - [`builder`], [`builder_misc`], [`bundle_builder`]: full load and schema diffs;
-//! - [`infoschema`]: `infoSchemaMisc` and helpers; [`sieve`]: the table cache;
+//! - [`infoschema`]: `infoSchemaMisc` and helpers; [`sieve`]: the table cache, [`metrics`]: its
+//!   metrics hook;
 //! - [`context`]: `pkg/infoschema/context`; [`error`]: the package's errors.
 //!
 //! Block D06.3 part 2: [`cache`] (`InfoCache`, the domain's recent versions).
@@ -45,6 +46,7 @@ pub mod memtables;
 pub mod meta;
 pub mod metadef;
 pub mod metric_table_def;
+pub mod metrics;
 pub mod metrics_schema;
 pub mod perfschema;
 pub mod placement;

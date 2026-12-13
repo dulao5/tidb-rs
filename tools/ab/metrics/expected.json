@@ -119,9 +119,14 @@
     {
       "family": "tidb_domain_infoschema_v2_cache*",
       "kinds": [
-        "missing_on_b"
+        "missing_on_b",
+        "series_only_a",
+        "series_only_b"
       ],
-      "reason": "Go's infoschema v2 table-cache hook (sieveStatusHookImpl, pkg/infoschema/metrics.go); tidb-rs installs the empty hook (crates/infoschema/src/sieve.rs), so it exposes none of the three families: #1011."
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "Kept for the prototype round (--new-stack=off, frozen by CLAUDE.md rule 13), as decided on #1011; the new stack reports the three families through the table cache's hook (sieveStatusHookImpl, docs/adr/0006-metrics.md, metric table)."
     },
     {
       "family": "tidb_log_backup_advancer_tick_duration_sec",

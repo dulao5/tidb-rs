@@ -315,18 +315,19 @@ impl Data {
 
 const BTREE_DEGREE: usize = 16;
 
-/// NewData creates an infoschema V2 data struct. Go installs the metrics hook
-/// (`newSieveStatusHookImpl`, block D06.6); until then the cache keeps the empty hook.
-// go: NewData L2 (A3: maps instead of B-trees of degree 16; the metrics hook is D06.6)
+/// NewData creates an infoschema V2 data struct, its table cache with the metrics hook.
+// go: NewData L2 (A3: maps instead of B-trees of degree 16)
 pub fn new_data() -> Arc<Data> {
     let _ = BTREE_DEGREE;
+    let table_cache = new_sieve(1024 * 1024 * (1 << 20));
+    table_cache.set_status_hook(Box::new(crate::metrics::new_sieve_status_hook_impl()));
     Arc::new(Data {
         by_name: RwLock::new(BTreeMap::new()),
         by_id: RwLock::new(BTreeMap::new()),
         schema_map: RwLock::new(BTreeMap::new()),
         schema_id2_name: RwLock::new(BTreeMap::new()),
         referred_foreign_keys: RwLock::new(BTreeMap::new()),
-        table_cache: new_sieve(1024 * 1024 * (1 << 20)),
+        table_cache,
         version_timestamps: RwLock::new(Vec::new()),
         specials: RwLock::new(BTreeMap::new()),
         pid2tid: RwLock::new(BTreeMap::new()),
@@ -2716,6 +2717,30 @@ mod tests {
             version: FKVersion1,
             ..Default::default()
         }
+    }
+
+    /// Go's `NewData` installs `sieveStatusHookImpl` on the table cache
+    /// (infoschema_v2.go:229): a lookup of an absent table counts in
+    /// `tidb_domain_infoschema_v2_cache{type="miss"}`.
+    #[test]
+    fn table_cache_reports_to_the_infoschema_v2_cache_metrics() {
+        let misses = || {
+            let series = r#"tidb_domain_infoschema_v2_cache{type="miss"} "#;
+            tidb_metrics::gather_text()
+                .lines()
+                .find_map(|l| l.strip_prefix(series))
+                .map(|v| v.parse::<u64>().unwrap())
+                .expect("the table cache's metrics hook created the series")
+        };
+        let data = new_data();
+        let before = misses();
+        let absent = TableCacheKey {
+            table_id: -1,
+            schema_version: -1,
+        };
+        assert!(data.table_cache.get(&absent).is_none());
+        // Other tests use their own caches concurrently: the series can only grow.
+        assert!(misses() > before);
     }
 
     #[test]
