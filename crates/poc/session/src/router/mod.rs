@@ -1191,18 +1191,15 @@ impl Router {
     /// Records a SQL parse error matching Go `session.Parse` (`session.go:1583-1592`):
     /// logs `WARN "parse SQL failed"`, appends the error warning to whichever engine owns
     /// the previous statement context, and updates `LastStmtInfo` without calling
-    /// `ResetContextOfStmt`. Non-parser rejections (empty query 1065, multi-stmt 1235) go
-    /// through [`Self::fail`].
+    /// `ResetContextOfStmt`. Every error the parser returns comes here, whatever its code
+    /// (1064, 1115, 1273, 1300, 1367, ...); the callers send non-parser rejections (empty
+    /// query 1065, several statements 1235) through [`Self::fail`] instead.
     pub(crate) fn handle_parse_error(
         &mut self,
         poc: &mut dyn PocEngine,
         sql: &str,
         e: SqlError,
     ) -> SqlError {
-        if !matches!(e.code, 1064 | 1115 | 1273 | 1300) {
-            let _ = self.fail(poc, e.clone());
-            return e;
-        }
         let restricted = self.new.session().vars().in_restricted_sql;
         let wrapped = if !restricted {
             let vars = self.new.session().vars();
@@ -2085,9 +2082,18 @@ impl Router {
         let opts = self.parse_options();
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let start = Instant::now();
-        let stmt = match tidb_sql::ir::parse_one_with_bytes(sql.as_bytes(), &opts) {
-            Ok(s) => s,
-            Err(e) => return Err(self.handle_parse_error(poc, sql, e)),
+        let stmt = match tidb_parser::parse_bytes(sql.as_bytes(), &opts) {
+            Ok(out) => match tidb_sql::ir::single_statement(out.stmts) {
+                Ok(s) => s,
+                // An empty query and several statements are not parse errors.
+                Err(e) => return self.fail(poc, e),
+            },
+            Err(e) => {
+                let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql.as_bytes(), &e);
+                let sqle = SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
+                    .with_source_err(tidb_parser::format_parse_error_bytes(sql.as_bytes(), &e));
+                return Err(self.handle_parse_error(poc, sql, sqle));
+            }
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);

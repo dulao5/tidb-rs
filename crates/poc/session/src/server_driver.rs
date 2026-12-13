@@ -6481,6 +6481,83 @@ mod tests {
         }
     }
 
+    /// Go `session.Parse` (`pkg/session/session.go:1583-1592`) appends every parse error, of any
+    /// code, to the current statement context without resetting it, and the next statement that
+    /// runs resets it. The statement sequence and every expected `SHOW WARNINGS` row are from a
+    /// Go v8.5.8 server (each statement followed only by `SHOW WARNINGS`, which does not reset
+    /// the statement context). The lexer's 1367 (`types.ErrIllegalValueForType`) was never
+    /// appended, and the parse errors after it went to the PoC's warnings, which came back
+    /// after a later 1367.
+    #[tokio::test]
+    async fn every_parse_error_is_appended_once_and_reset_by_the_next_statement() {
+        let err = |code: &str, msg: &str| ("Error".to_owned(), code.to_owned(), msg.to_owned());
+        let e1367 = err("1367", "Illegal double '1e500' value found during parsing");
+        let e1273 = err("1273", "Unknown collation: 'no_such_collation'");
+        let e1115 = err("1115", "Unknown character set: 'nosuch'");
+        let w1365 = (
+            "Warning".to_owned(),
+            "1365".to_owned(),
+            "Division by 0".to_owned(),
+        );
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+            type Step<'a> = (&'a str, Option<u16>, Vec<(String, String, String)>);
+            let steps: Vec<Step<'_>> = vec![
+                ("select 1e500", Some(1367), vec![e1367.clone()]),
+                (
+                    "select -1e500",
+                    Some(1367),
+                    vec![e1367.clone(), e1367.clone()],
+                ),
+                (
+                    "select 'a' collate no_such_collation",
+                    Some(1273),
+                    vec![e1367.clone(), e1367.clone(), e1273.clone()],
+                ),
+                (
+                    "set names nosuch",
+                    Some(1115),
+                    vec![e1367.clone(), e1367.clone(), e1273.clone(), e1115.clone()],
+                ),
+                (
+                    "select _nosuch'a'",
+                    Some(1054),
+                    vec![err("1054", "Unknown column '_nosuch' in 'field list'")],
+                ),
+                ("select 1/0", None, vec![w1365.clone()]),
+                (
+                    "select 1.7976931348623157e309",
+                    Some(1367),
+                    vec![
+                        w1365.clone(),
+                        err(
+                            "1367",
+                            "Illegal double '1.7976931348623157e309' value found during parsing",
+                        ),
+                    ],
+                ),
+                ("select 1", None, vec![]),
+                ("select 1e500", Some(1367), vec![e1367.clone()]),
+            ];
+            for (sql, want_err, want_warns) in steps {
+                let res = parity_query(&mut cc, &mut client, sql).await;
+                match want_err {
+                    Some(code) => assert_eq!(
+                        res.as_ref().map_err(|e| e.0).err(),
+                        Some(code),
+                        "mode={mode:?} {sql}"
+                    ),
+                    None => assert!(res.is_ok(), "mode={mode:?} {sql}: {res:?}"),
+                }
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    want_warns,
+                    "mode={mode:?} SHOW WARNINGS after {sql}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn item3_failed_use_init_db_admin_strict_off_parse_and_warning_before_error() {
         for mode in [

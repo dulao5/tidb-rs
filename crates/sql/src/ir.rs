@@ -388,7 +388,12 @@ pub fn parse_one_with_bytes(
     opts: &tidb_parser::ParseOptions,
 ) -> Result<ast::Stmt, SqlError> {
     let out = tidb_parser::parse_bytes(sql, opts).map_err(|e| parse_error_bytes(sql, &e))?;
-    let mut stmts = out.stmts;
+    single_statement(out.stmts)
+}
+
+/// The one statement of a parsed query: 1065 for an empty query, and the unsupported error of
+/// [`parse_one_with_bytes`] for more than one statement. These are not parse errors.
+pub fn single_statement(mut stmts: Vec<ast::Stmt>) -> Result<ast::Stmt, SqlError> {
     match stmts.len() {
         0 => Err(SqlError::new(1065, "Query was empty")),
         1 => Ok(stmts.remove(0)),
