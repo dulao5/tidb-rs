@@ -579,7 +579,6 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         Expr::Unary(u) => vec![&u.v],
         Expr::FuncCall(f) => f.args.iter().collect(),
         Expr::FuncCast(c) => vec![&c.expr],
-        Expr::JSONSumCrc32(c) => vec![&c.expr],
         Expr::Aggregate(a) => a.args.iter().collect(),
         Expr::Window(w) => w.args.iter().collect(),
         Expr::Paren(p) => vec![&**p],
@@ -867,13 +866,10 @@ impl<'ast> PlanBuilder<'ast> {
     /// - `newPlan != joinPlan` after the ON rewrite (1105 "ON condition doesn't support
     ///   subqueries yet"): the Rust rewriter never returns a new plan; a subquery in ON stops
     ///   in the rewriter at `blocked-by:D09.6`.
-    /// - `FULL OUTER JOIN`: v8.5.8's grammar has no FULL join type, the Rust parser builds
-    ///   one (`ast::JoinType::FullJoin`), so it stops at `blocked-by:D02.2` instead of falling
-    ///   into the inner join branch.
     /// - The join is put into the arena before the ON rewrite, because the rewriter resolves
     ///   names against it (its full schema included); the plan ids are allocated in Go's
     ///   order (left, right, join, then the selection of an inner join's ON).
-    // go: PlanBuilder.buildJoin L2 (see above: LATERAL, CTE and apply branches are unreachable; FULL JOIN is blocked-by:D02.2)
+    // go: PlanBuilder.buildJoin L2 (see above: LATERAL, CTE and apply branches are unreachable)
     pub fn build_join(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -960,13 +956,6 @@ impl<'ast> PlanBuilder<'ast> {
                 self.opt_flag |= FlagEliminateOuterJoin;
                 join_plan.join_type = JoinType::RightOuterJoin;
                 reset_not_null_flag(&mut join_schema, 0, left_len);
-            }
-            ast::JoinType::FullJoin => {
-                // glue: blocked-by:D02.2 (the parser builds FULL OUTER JOIN, which v8.5.8's grammar rejects)
-                return Err(blocked(
-                    "D02.2",
-                    "FULL OUTER JOIN (v8.5.8's parser rejects it; the Rust parser builds it)",
-                ));
             }
             ast::JoinType::CrossJoin => {
                 join_plan.join_type = JoinType::InnerJoin;
@@ -1451,8 +1440,6 @@ impl<'ast> PlanBuilder<'ast> {
                 ast::JoinType::RightJoin => {
                     col_depend_map.insert(l_col, r_col);
                 }
-                // Go's switch has no other case (a FULL join stops in buildJoin first).
-                ast::JoinType::FullJoin => {}
             }
         }
         Ok(col_depend_map)

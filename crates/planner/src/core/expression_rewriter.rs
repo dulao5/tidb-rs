@@ -891,7 +891,6 @@ fn node_type_name(e: &AstExpr) -> &'static str {
         AstExpr::Unary(_) => "*ast.UnaryOperationExpr",
         AstExpr::FuncCall(_) => "*ast.FuncCallExpr",
         AstExpr::FuncCast(_) => "*ast.FuncCastExpr",
-        AstExpr::JSONSumCrc32(_) => "*ast.JSONSumCrc32Expr",
         AstExpr::Aggregate(_) => "*ast.AggregateFuncExpr",
         AstExpr::Window(_) => "*ast.WindowFuncExpr",
         AstExpr::Paren(_) => "*ast.ParenthesesExpr",
@@ -1229,7 +1228,6 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 .iter()
                 .try_for_each(|a| self.visit_expr(VisitExpr::Ast(a))),
             AstExpr::FuncCast(c) => self.visit_expr(VisitExpr::Ast(&c.expr)),
-            AstExpr::JSONSumCrc32(c) => self.visit_expr(VisitExpr::Ast(&c.expr)),
             AstExpr::Aggregate(a) => a
                 .args
                 .iter()
@@ -1318,7 +1316,6 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             AstExpr::Unary(u) => self.visit(&u.v),
             AstExpr::FuncCall(f) => f.args.iter().try_for_each(|a| self.visit(a)),
             AstExpr::FuncCast(c) => self.visit(&c.expr),
-            AstExpr::JSONSumCrc32(c) => self.visit(&c.expr),
             AstExpr::Aggregate(a) => a.args.iter().try_for_each(|x| self.visit(x)),
             AstExpr::Window(w) => w.args.iter().try_for_each(|x| self.visit(x)),
             AstExpr::Paren(p) => self.visit(p),
@@ -1755,7 +1752,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     "an expression node the parser does not model yet",
                 ));
             }
-            AstExpr::JSONSumCrc32(_) | AstExpr::MatchAgainst(_) => {
+            AstExpr::MatchAgainst(_) => {
                 return Err(go_errorf(
                     "UnknownType: %s",
                     go_args![node_type_name(in_node)],

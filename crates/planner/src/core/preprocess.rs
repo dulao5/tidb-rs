@@ -1393,7 +1393,7 @@ pub fn check_table_change(
 /// inside subtrees whose root (a `default` node) has already cleared the flag, so the result
 /// is the same: the internals of `TableOptimizerHint` and `FrameClause` (not ported in the
 /// Rust AST). Fixed in the audit: the children of `PatternLike` / `PatternRegexp` /
-/// `SetCollation` / `JSONSumCrc32` / `WindowFuncExpr` / `MatchAgainst` / `DefaultExpr`,
+/// `SetCollation` / `WindowFuncExpr` / `MatchAgainst` / `DefaultExpr`,
 /// the `ORDER BY` of an aggregate, `WindowSpec`, `AsOfClause`, the `ColumnName` under a
 /// column expression, and the `TableName` of a sequence function (`TableNameExpr`), which
 /// Go resolves with `handleTableName`.
@@ -2059,7 +2059,6 @@ impl Walker<'_, '_> {
             Expr::PatternLike(x) => children!(&mut x.expr, &mut x.pattern),
             Expr::PatternRegexp(x) => children!(&mut x.expr, &mut x.pattern),
             Expr::SetCollation(x) => children!(&mut x.expr),
-            Expr::JSONSumCrc32(x) => children!(&mut x.expr),
             Expr::Window(x) => {
                 let (args, spec) = (&mut x.args, &mut x.spec);
                 self.other(|w| args.iter_mut().all(|a| w.expr(a)) && w.window_spec(spec))

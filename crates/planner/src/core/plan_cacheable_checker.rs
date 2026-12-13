@@ -636,7 +636,6 @@ impl<V: Visit> Walker<'_, V> {
                 self.node(CNode::Other, |w| w.expr(&x.expr) && w.expr(&x.pattern))
             }
             Expr::SetCollation(x) => self.node(CNode::Other, |w| w.expr(&x.expr)),
-            Expr::JSONSumCrc32(x) => self.node(CNode::Other, |w| w.expr(&x.expr)),
             Expr::Window(x) => self.node(CNode::Other, |w| {
                 x.args.iter().all(|a| w.expr(a)) && w.window_spec(&x.spec)
             }),

@@ -453,7 +453,6 @@ impl Walker {
             }
             Expr::Unary(u) => self.expr(&u.v),
             Expr::FuncCast(c) => self.expr(&c.expr),
-            Expr::JSONSumCrc32(c) => self.expr(&c.expr),
             Expr::Paren(e) => self.expr(e),
             Expr::PatternLike(p) => {
                 self.expr(&p.expr)?;

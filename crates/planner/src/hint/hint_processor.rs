@@ -452,7 +452,6 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
                     self.expr(&x.pattern);
                 }
                 Expr::SetCollation(x) => self.expr(&x.expr),
-                Expr::JSONSumCrc32(x) => self.expr(&x.expr),
                 Expr::Window(x) => {
                     for a in &x.args {
                         self.expr(a);
@@ -844,7 +843,6 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
                     self.expr(&mut x.pattern);
                 }
                 Expr::SetCollation(x) => self.expr(&mut x.expr),
-                Expr::JSONSumCrc32(x) => self.expr(&mut x.expr),
                 Expr::Window(x) => {
                     for a in &mut x.args {
                         self.expr(a);
