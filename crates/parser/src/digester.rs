@@ -149,7 +149,9 @@ fn normalize_bytes_inner(
             Err(_) => std::borrow::Cow::Owned(crate::go_utf8_replace_per_byte(raw_bytes)),
         };
         let mut kind = classify(tok.id, ids);
-        let lit = if kind == TokKind::Identifier
+        let lit = if tok.id == ids.single_at || tok.id == ids.double_at {
+            at_ident_lit(&raw_slice).to_lowercase()
+        } else if kind == TokKind::Identifier
             && raw_slice.starts_with('`')
             && raw_slice.ends_with('`')
             && raw_slice.len() >= 2
@@ -214,9 +216,7 @@ fn normalize_bytes_inner(
         }
         match t.kind {
             TokKind::SingleAt => {
-                if !t.lit.starts_with('@') {
-                    out.push('@');
-                }
+                out.push('@');
                 out.push_str(&t.lit);
             }
             TokKind::UnderscoreCs => out.push_str("(_charset)"),
@@ -261,6 +261,39 @@ fn classify(id: u32, ids: Ids) -> TokKind {
 /// Strip outer SQL quotes `'...'` / `"..."` for MARKER mode (Go's scanner produces the unquoted
 /// string literal text in `lit`).
 // go-part: Normalize (Go the scanner's unquoted string literal, part of the lexer-based L2 Normalize)
+/// The `lit` that Go's `startWithAt` (`pkg/parser/lexer.go:641-679`) gives a variable token,
+/// which the digester writes: a quoted name is unquoted. For `@x` it is the name after the
+/// `@` (the digester writes the `@` back); for `@@[global.|session.|local.]x` it is the raw
+/// text, or `"@@" + prefix + name` when the name is quoted (`select @@global.'a'` normalizes to
+/// `select @@global.a`).
+fn at_ident_lit(raw: &str) -> String {
+    let unquote = |name: &str| -> Option<String> {
+        let b = name.as_bytes();
+        if b.len() >= 2 && b[0] == b'`' && b[b.len() - 1] == b'`' {
+            Some(name[1..name.len() - 1].replace("``", "`"))
+        } else if matches!(b.first(), Some(b'\'' | b'"')) {
+            Some(unquote_sql_string(name))
+        } else {
+            None
+        }
+    };
+    if let Some(rest) = raw.strip_prefix("@@") {
+        let prefix = ["global.", "session.", "local."]
+            .into_iter()
+            .find(|p| {
+                rest.len() >= p.len()
+                    && rest.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+            })
+            .unwrap_or("");
+        return match unquote(&rest[prefix.len()..]) {
+            Some(name) => format!("@@{prefix}{name}"),
+            None => raw.to_owned(),
+        };
+    }
+    let name = raw.strip_prefix('@').unwrap_or(raw);
+    unquote(name).unwrap_or_else(|| name.to_owned())
+}
+
 fn unquote_sql_string(raw: &str) -> String {
     let bytes = raw.as_bytes();
     if bytes.len() < 2 {
