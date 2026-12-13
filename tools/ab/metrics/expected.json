@@ -105,13 +105,6 @@
       "reason": "Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); tidb-rs runs no advancer: #1011."
     },
     {
-      "family": "tidb_tikvclient_replica_selector_failure_counter",
-      "kinds": [
-        "only_on_b"
-      ],
-      "reason": "tidb-rs creates its children at 0, Go only on a failure: #1012."
-    },
-    {
       "family": "tidb_server_handle_query_duration_seconds",
       "kinds": [
         "count",
