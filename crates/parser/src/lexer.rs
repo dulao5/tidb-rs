@@ -565,6 +565,7 @@ impl<'a> Lexer<'a> {
                 pos: start,
                 code: sql_err.code,
                 scan: None,
+                raw_msg: None,
             };
             if self.sql_mode.has_strict_mode() && self.client_enc.tp() == self.conn_enc.tp() {
                 // Lazy strict 1300: emit `t.invalid` with attached diagnostic; the LR driver
@@ -612,6 +613,7 @@ impl<'a> Lexer<'a> {
                 pos: start,
                 code: sql_err.code,
                 scan: None,
+                raw_msg: None,
             });
         }
         self.push_val(
@@ -734,6 +736,7 @@ impl<'a> Lexer<'a> {
                     pos: start,
                     code: 0,
                     scan: None,
+                    raw_msg: None,
                 });
                 return false;
             }
@@ -745,6 +748,7 @@ impl<'a> Lexer<'a> {
             pos: start,
             code: tidb_base::mysql::ErrWarnOptimizerHintWrongPos,
             scan: None,
+            raw_msg: None,
         });
         false
     }

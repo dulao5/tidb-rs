@@ -8,7 +8,7 @@
 //!
 //! Every expected text below is the `warns[i].Error()` of the Go v8.5.8 parser
 //! (`parser.New().Parse`) for the same statement.
-use tidb_parser::{Diagnostic, ParseError, ParseOptions, parse};
+use tidb_parser::{Diagnostic, ParseError, ParseOptions, parse, parse_bytes};
 
 const MSG: &str = "The WITH PARASER clause is parsed but ignored by all storage engines.";
 
@@ -137,4 +137,62 @@ fn the_warning_is_not_an_error() {
     }
     // No warning without WITH PARSER.
     assert!(warnings_of("CREATE INDEX idx ON t (a) COMMENT 'x'").is_empty());
+}
+
+/// The `near` text is the raw SQL (`s.r.s[s.lastScanOffset:]`, `pkg/parser/lexer.go:133`): under
+/// a gbk client charset its bytes are gbk, not UTF-8, and Go keeps them in the warning text
+/// (Go v8.5.8 `ParseSQL` with `CharsetClient("gbk")`). `msg_bytes()` is that exact text; `msg`
+/// has the invalid UTF-8 replaced.
+#[test]
+fn keeps_the_raw_sql_bytes_of_the_near_text() {
+    let gbk = ParseOptions {
+        charset_client: "gbk",
+        ..ParseOptions::default()
+    };
+    let raw_warnings = |sql: &[u8]| -> Vec<(u16, Vec<u8>)> {
+        let out = parse_bytes(sql, &gbk).expect("parses");
+        out.warnings
+            .iter()
+            .map(|d| (d.code, d.msg_bytes().to_vec()))
+            .collect()
+    };
+    let go_warning_bytes = |line: usize, col: usize, near: &[u8]| -> Vec<u8> {
+        let mut v = format!("line {line} column {col} near \"").into_bytes();
+        v.extend_from_slice(near);
+        v.push(b'"');
+        v.extend_from_slice(MSG.as_bytes());
+        v.push(b' ');
+        v
+    };
+    // `你好` in gbk.
+    let sql = b"CREATE INDEX idx ON t (a) WITH PARSER ngram COMMENT '\xc4\xe3\xba\xc3'";
+    assert_eq!(
+        raw_warnings(sql),
+        vec![(0, go_warning_bytes(1, 51, b"COMMENT '\xc4\xe3\xba\xc3'"))]
+    );
+    let d = &parse_bytes(sql, &gbk).unwrap().warnings[0];
+    assert_eq!(
+        d.msg,
+        go_warning(1, 51, "COMMENT '\u{fffd}\u{fffd}\u{fffd}'"),
+        "msg is the lossy view"
+    );
+    assert_eq!(
+        raw_warnings(
+            b"create table t (a int, index idx (a) with parser ngram, b varchar(10) comment '\xc4\xe3')"
+        ),
+        vec![(
+            0,
+            go_warning_bytes(1, 55, b", b varchar(10) comment '\xc4\xe3')")
+        )]
+    );
+    // An invalid gbk string after the clause: the raw bytes in the WITH PARSER warning, then the
+    // lexer's 1300 warning for the string literal (Go's order: the literal is scanned after
+    // the reduction).
+    assert_eq!(
+        raw_warnings(b"CREATE INDEX idx ON t (a) WITH PARSER ngram COMMENT '\xff\x80'"),
+        vec![
+            (0, go_warning_bytes(1, 51, b"COMMENT '\xff\x80'")),
+            (1300, b"Invalid gbk character string: 'FF80'".to_vec()),
+        ]
+    );
 }
