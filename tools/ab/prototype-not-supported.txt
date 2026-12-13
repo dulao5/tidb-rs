@@ -35,7 +35,6 @@ SELECT \.\.\. INTO
 SELECT without FROM in the planner
 SET CHARACTER SET .*
 SET GLOBAL
-SET INSTANCE
 SET NAMES .*
 SET SESSION_STATES \(handled by new stack\)
 SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS
