@@ -744,6 +744,41 @@ fn a_statement_written_to_the_slow_log_encodes_its_plan() {
     );
 }
 
+/// A statement written to the slow log observes its coprocessor process and wait times in
+/// `tidb_server_slow_query_{cop,wait}_duration_seconds{sql_type="general"}` (Go
+/// `ExecStmt.LogSlowQuery`, `adapter.go:1833-1835`).
+#[test]
+fn a_statement_written_to_the_slow_log_observes_its_cop_times() {
+    const COP: &str = r#"tidb_server_slow_query_cop_duration_seconds_count{sql_type="general"}"#;
+    const WAIT: &str = r#"tidb_server_slow_query_wait_duration_seconds_count{sql_type="general"}"#;
+    // The value of one series in the process's `/metrics` text, if it is exposed.
+    let metric_value = |series: &str| -> Option<f64> {
+        tidb_metrics::gather_text().lines().find_map(|l| {
+            l.strip_prefix(series)
+                .and_then(|v| v.strip_prefix(' '))
+                .and_then(|v| v.parse().ok())
+        })
+    };
+    let (cop, wait) = (metric_value(COP), metric_value(WAIT));
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let stmt = compile(&mut s, "SELECT a FROM t", 2);
+    // The WRITE_SLOW_QUERY hint: written whatever the threshold.
+    s.vars_mut().stmt_ctx_mut().stmt_hints.write_slow_log = true;
+    block_on(s.core.get_stmt_read_ts()).unwrap();
+    let mut rs = block_on(run_stmt(&mut s, stmt)).unwrap().expect("rows");
+    assert_eq!(drain(&mut s, &mut rs), vec![0, 1]);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(s.is_idle(), "{}", s.state_snapshot());
+    // Other tests of this binary write slow logs too: at least this statement.
+    let after = (metric_value(COP), metric_value(WAIT));
+    let (Some(c1), Some(w1)) = after else {
+        panic!("not exposed: {after:?}");
+    };
+    assert!(c1 - cop.unwrap_or(0.0) >= 1.0, "cop {cop:?} -> {c1}");
+    assert!(w1 - wait.unwrap_or(0.0) >= 1.0, "wait {wait:?} -> {w1}");
+}
+
 /// KILL reaches the coprocessor client: its variables share the session's kill signal
 /// (Go `tikv.Variables.Killed = &SQLKiller.Signal`), and the next statement resets it.
 #[test]

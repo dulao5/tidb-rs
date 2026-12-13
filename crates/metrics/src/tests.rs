@@ -29,6 +29,7 @@ fn exposition_matches_go_definitions() {
     slow_query(Duration::from_millis(400));
     plan_cache_miss_prepared();
     expensive(ExpensiveExec::Sort);
+    slow_query_cop_wait(0.005, 0.002, false);
     distsql_query(Duration::from_millis(2), true);
     distsql_query_with_labels("dag", "internal", false, Duration::from_millis(3));
     distsql_partial_num(4.0);
@@ -80,6 +81,9 @@ fn exposition_matches_go_definitions() {
         "tidb_server_maxprocs 12",
         r#"tidb_server_connections{resource_group="default"} 0"#,
         r#"tidb_server_plan_cache_miss_total{type="prepared"} 1"#,
+        r#"tidb_server_slow_query_cop_duration_seconds_bucket{sql_type="general",le="0.008"} 1"#,
+        r#"tidb_server_slow_query_wait_duration_seconds_bucket{sql_type="general",le="0.002"} 1"#,
+        r#"tidb_server_slow_query_wait_duration_seconds_count{sql_type="internal"} 0"#,
         r#"tidb_executor_expensive_total{type="SortExec"} 1"#,
         r#"tidb_server_query_statement_rpc_count_count{db="",sql_type="general"} 1"#,
         r#"tidb_server_query_statement_processed_keys_count{db="",sql_type="general"} 1"#,

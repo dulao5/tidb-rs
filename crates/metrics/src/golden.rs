@@ -237,6 +237,20 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/server.go:250",
     ),
     m(
+        "tidb_server_slow_query_cop_duration_seconds",
+        Histogram,
+        &["sql_type"],
+        Some((0.001, 2.0, 28)),
+        "R:pkg/metrics/server.go:259",
+    ),
+    m(
+        "tidb_server_slow_query_wait_duration_seconds",
+        Histogram,
+        &["sql_type"],
+        Some((0.001, 2.0, 28)),
+        "R:pkg/metrics/server.go:268",
+    ),
+    m(
         "tidb_session_parse_duration_seconds",
         Histogram,
         &["sql_type"],

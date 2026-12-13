@@ -498,6 +498,29 @@ static SLOW_QUERY_PROCESS: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 static SLOW_QUERY_PROCESS_GENERAL: LazyLock<Histogram> =
     LazyLock::new(|| SLOW_QUERY_PROCESS.with_label_values(&[GENERAL]));
+static SLOW_QUERY_COP: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "slow_query_cop_duration_seconds"),
+        "Bucketed histogram of all cop processing time (s) of of slow queries.",
+        exp_buckets(0.001, 2.0, 28),
+        &["sql_type"],
+    )
+});
+static SLOW_QUERY_WAIT: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "slow_query_wait_duration_seconds"),
+        "Bucketed histogram of all cop waiting time (s) of of slow queries.",
+        exp_buckets(0.001, 2.0, 28),
+        &["sql_type"],
+    )
+});
+/// `[cop, wait][internal: 0|1]`: the children Go's `executor/metrics.InitMetricsVars`
+/// creates at start (`TotalCop{Proc,Wait}Histogram{General,Internal}`,
+/// `pkg/executor/metrics/metrics.go:150-155`).
+static SLOW_QUERY_COP_WAIT_CHILDREN: LazyLock<[[Histogram; 2]; 2]> = LazyLock::new(|| {
+    [&*SLOW_QUERY_COP, &*SLOW_QUERY_WAIT]
+        .map(|vec| [GENERAL, "internal"].map(|scope| vec.with_label_values(&[scope])))
+});
 
 static MAXPROCS: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
@@ -912,6 +935,7 @@ fn register_all() {
     LazyLock::force(&GET_TOKEN_DURATION);
     LazyLock::force(&MULTI_QUERY_NUM);
     LazyLock::force(&SLOW_QUERY_PROCESS_GENERAL);
+    LazyLock::force(&SLOW_QUERY_COP_WAIT_CHILDREN);
     LazyLock::force(&MAXPROCS);
     LazyLock::force(&CONN_IDLE_NOT_IN_TXN);
     CONN_IDLE.with_label_values(&["1"]);
@@ -1444,6 +1468,17 @@ pub fn transaction_ended_scoped(d: Duration, pessimistic: bool, end: TxnEnd, int
 /// A statement took at least [`SLOW_THRESHOLD`] (total cost, Go `LogSlowQuery`).
 pub fn slow_query(total: Duration) {
     SLOW_QUERY_PROCESS_GENERAL.observe(total.as_secs_f64());
+}
+
+/// A statement was written to the slow log: observes the coprocessor process and wait times
+/// of its execution details (Go `ExecStmt.LogSlowQuery`, `pkg/executor/adapter.go:1826-1835`:
+/// `TotalCopProcHistogram` / `TotalCopWaitHistogram`, `sql_type` = `internal` for restricted
+/// SQL, else `general`).
+/// The times are in seconds (Go `time.Duration.Seconds()`).
+pub fn slow_query_cop_wait(process_secs: f64, wait_secs: f64, internal: bool) {
+    let [cop, wait] = &*SLOW_QUERY_COP_WAIT_CHILDREN;
+    cop[usize::from(internal)].observe(process_secs);
+    wait[usize::from(internal)].observe(wait_secs);
 }
 
 /// A prepared statement was executed without a cached plan (Go `plan_cache.go`:
