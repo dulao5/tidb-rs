@@ -51,7 +51,9 @@
     {
       "family": "tidb_tikvclient_min_safets_gap_seconds",
       "kinds": [
-        "only_on_b"
+        "only_on_b",
+        "series_only_a",
+        "series_only_b"
       ],
       "rounds": [
         "tidb-rs",
@@ -62,7 +64,9 @@
     {
       "family": "tidb_tikvclient_safets_update_counter",
       "kinds": [
-        "only_on_b"
+        "only_on_b",
+        "series_only_a",
+        "series_only_b"
       ],
       "rounds": [
         "tidb-rs",
