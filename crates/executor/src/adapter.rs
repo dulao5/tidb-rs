@@ -1276,7 +1276,7 @@ impl ExecStmt {
     }
 
     /// LogSlowQuery is used to print the slow query in the log files.
-    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; the metrics are the prototype's; Domain.LogSlowQuery is a stub)
+    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; the process-time histogram is the prototype's; Domain.LogSlowQuery is a stub)
     pub fn log_slow_query(
         &self,
         sctx: &mut dyn SessionContext,
@@ -1354,16 +1354,29 @@ impl ExecStmt {
             logger.warn(&slow_log);
         }
 
-        // `if !matchRules { return }`, then the metrics and the domain's list, of which
-        // nothing is done here:
+        if !match_rules {
+            return;
+        }
+        // The metrics (`adapter.go:1826-1839`):
         // - TotalQueryProcHistogram{General,Internal}: the prototype's statement metrics
         //   observe tidb_server_slow_query_process_duration_seconds for both stacks, so it is
-        //   not observed again here. TotalCopProcHistogram / TotalCopWaitHistogram /
-        //   CopMVCCRatioHistogramGeneral are not registered in tidb-metrics yet.
-        // - dom.LogSlowQuery(&domain.SlowQueryInfo{...}): the domain's top-N slow queries of
-        //   ADMIN SHOW SLOW.
+        //   not observed again here. CopMVCCRatioHistogramGeneral is not registered in
+        //   tidb-metrics yet.
+        // - TotalCopProcHistogram / TotalCopWaitHistogram: the execution details' process and
+        //   wait times (`SetSlowLogItems` always sets them).
+        let time_detail = slow_items
+            .exec_detail
+            .as_ref()
+            .map(|d| d.details_need_p90.time_detail)
+            .unwrap_or_default();
+        tidb_metrics::slow_query_cop_wait(
+            tidb_base::gostd::time::duration_seconds(time_detail.process_time),
+            tidb_base::gostd::time::duration_seconds(time_detail.wait_time),
+            sctx.get_session_vars().in_restricted_sql,
+        );
+        // dom.LogSlowQuery(&domain.SlowQueryInfo{...}): the domain's top-N slow queries of
+        // ADMIN SHOW SLOW.
         // glue: stub of pkg/domain/domain.go Domain.LogSlowQuery, blocked-by:D12.12 (ADMIN SHOW SLOW's in-memory slow query list is not on the executor's session)
-        let _ = match_rules;
     }
 
     /// SummaryStmt collects statements for information_schema.statements_summary
