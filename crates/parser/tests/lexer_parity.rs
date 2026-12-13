@@ -13,10 +13,22 @@
 //! - `startWithDot` (`lexer.go:901-916`): `.5e` (a number that starts with '.' and that
 //!   `scanFloat` turns into an identifier) is the token `invalid`.
 //!
+//! - `startWithSlash` (`lexer.go:561-571`) with `scanFeatureIDs` (`lexer.go:995-1037`) and
+//!   `tidbfeature.CanParseFeature` (`pkg/parser/tidb/features.go`): the body of
+//!   `/*T![f1,f2] ... */` is SQL only if every feature is in v8.5.8's list (which has no
+//!   `resource_group`); otherwise it is a comment. A malformed list is no list, so the comment
+//!   is SQL that starts at the `[`.
+//! - `scanFloat` (`lexer.go:938-970`): a number followed by `e` that is not an exponent is the
+//!   identifier read from the start of the literal (`1.e` is `` `1`.`e` ``), and `startWithNumber`
+//!   (`lexer.go:842-899`) sends a bit literal followed by `e`/`E` to `scanFloat`, which reads the
+//!   decimal `0` (`0b1e5` is `0 AS b1e5`).
+//!
 //! Every expected code and text below is what the Go v8.5.8 parser (`parser.New().Parse`) gives
 //! for the same statement: the code of the error (0, a plain `Scanner.Errorf` or syntax error,
-//! which the server sends as 1064 with the syntax-error prefix) and its text.
-use tidb_parser::{ParseOptions, format_parse_error_parts, parse};
+//! which the server sends as 1064 with the syntax-error prefix) and its text. Restore texts are
+//! Go's `Restore` with `format.DefaultRestoreFlags`, and normalized texts Go's
+//! `parser.NormalizeDigest`.
+use tidb_parser::{ParseOptions, format_parse_error_parts, normalize_digest, parse};
 
 const SYNTAX_PREFIX: &str = "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use ";
 
@@ -34,6 +46,26 @@ fn parse_error(sql: &str) -> (u16, String) {
 fn assert_errors(cases: &[(&str, u16, &str)]) {
     for &(sql, code, text) in cases {
         assert_eq!(parse_error(sql), (code, text.to_owned()), "{sql}");
+    }
+}
+
+/// `(sql, restore text of its single statement)`.
+fn assert_restores(cases: &[(&str, &str)]) {
+    for &(sql, want) in cases {
+        let out = parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(out.stmts.len(), 1, "{sql}");
+        let mut got = String::new();
+        out.stmts[0]
+            .restore(&mut got)
+            .unwrap_or_else(|e| panic!("{sql}: restore: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+}
+
+/// `(sql, Go's NormalizeDigest text)`.
+fn assert_normalizes(cases: &[(&str, &str)]) {
+    for &(sql, want) in cases {
+        assert_eq!(normalize_digest(sql).0, want, "{sql}");
     }
 }
 
@@ -201,5 +233,98 @@ fn hex_or_bit_literal_followed_by_a_dot_is_the_decimal_zero() {
             "line 1 column 11 near \".1 from t\" ",
         ),
         ("select 0X1.5", 1064, "line 1 column 11 near \".5\" "),
+    ]);
+}
+
+#[test]
+fn tidb_comment_body_is_sql_only_for_features_the_parser_knows() {
+    assert_restores(&[
+        ("select 1 /*T![ttl] , 2 */", "SELECT 1,2"),
+        (
+            "select 1 /*T![auto_rand,auto_id_cache,auto_rand_base,clustered_index,force_inc,placement,ttl,global_index,affinity] , 2 */",
+            "SELECT 1,2",
+        ),
+        // No list: always SQL.
+        ("select 1 /*T! , 2 */", "SELECT 1,2"),
+        // v8.5.8 does not list `resource_group`; feature IDs are case-sensitive.
+        ("select 1 /*T![resource_group] , 2 */", "SELECT 1"),
+        ("select 1 /*T![ttl,resource_group] , 2 */", "SELECT 1"),
+        ("select 1 /*T![unknown] , 2 */", "SELECT 1"),
+        ("select 1 /*T![TTL] , 2 */", "SELECT 1"),
+        // A comment after an unknown feature list is never an optimizer hint.
+        ("select 1 /*T![resource_group]+ , 2 */", "SELECT 1"),
+        ("select /*T![resource_group]+ , 2 */ 1", "SELECT 1"),
+        ("select 1 /*Tx , 2 */", "SELECT 1"),
+        // An unterminated `/*T!` body ends at the end of the input.
+        ("select 1 /*T![ttl]", "SELECT 1"),
+    ]);
+    // A malformed list is SQL from the `[`.
+    assert_errors(&[
+        (
+            "select 1 /*T![] , 2 */",
+            1064,
+            "line 1 column 14 near \"[] , 2 */\" ",
+        ),
+        (
+            "select 1 /*T![ttl,] , 2 */",
+            1064,
+            "line 1 column 14 near \"[ttl,] , 2 */\" ",
+        ),
+        (
+            "select 1 /*T![,ttl] , 2 */",
+            1064,
+            "line 1 column 14 near \"[,ttl] , 2 */\" ",
+        ),
+        (
+            "select 1 /*T![ttl x] , 2 */",
+            1064,
+            "line 1 column 14 near \"[ttl x] , 2 */\" ",
+        ),
+        (
+            "select 1 /*T![ttl */",
+            1064,
+            "line 1 column 14 near \"[ttl */\" ",
+        ),
+        // An unknown feature makes it a comment, here an unterminated one.
+        (
+            "select 1 /*T![resource_group]",
+            1064,
+            "near '/*T![resource_group]' at line 1",
+        ),
+    ]);
+    assert_normalizes(&[
+        ("select 1 /*T![ttl] , 2 */", "select ..."),
+        ("select 1 /*T![resource_group] , 2 */", "select ?"),
+        ("select 1 /*T![] , 2 */", "select ? [ ] , ?"),
+        ("select 1 /*T![ttl */", "select ? [ ttl"),
+    ]);
+}
+
+#[test]
+fn number_followed_by_a_dot_or_e_that_is_not_a_float() {
+    assert_restores(&[
+        ("select 1.e", "SELECT `1`.`e`"),
+        ("select 1.5e", "SELECT `1`.`5e`"),
+        ("select 1.5ex", "SELECT `1`.`5ex`"),
+        ("select 1.5e from t", "SELECT `1`.`5e` FROM `t`"),
+        ("select a.5e from t", "SELECT `a`.`5e` FROM `t`"),
+        ("select t.1.e from t", "SELECT `t`.`1`.`e` FROM `t`"),
+        ("select 0b1e5", "SELECT 0 AS `b1e5`"),
+        ("select 0b1E5", "SELECT 0 AS `b1E5`"),
+        ("select 0b101e", "SELECT 0 AS `b101e`"),
+        // Unchanged: an exponent, an identifier without a '.', hex digits.
+        ("select 1e", "SELECT `1e`"),
+        ("select 1.e1", "SELECT 1e+01"),
+        ("select 12.e5", "SELECT 1.2e+06"),
+        ("select 0x1e5", "SELECT x'01e5'"),
+        ("select 0b12", "SELECT `0b12`"),
+    ]);
+    assert_errors(&[("select 1.e+", 1064, "line 1 column 11 near \"\" ")]);
+    assert_normalizes(&[
+        ("select 1.e", "select `1` . `e`"),
+        ("select 1.e+", "select `1` . `e` +"),
+        ("select 0b1e5", "select ? `b1e5`"),
+        ("select 0b1E5", "select ? `b1e5`"),
+        ("select 1e", "select `1e`"),
     ]);
 }

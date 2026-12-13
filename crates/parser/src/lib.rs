@@ -64,6 +64,7 @@ mod keywords_gen;
 mod lexer;
 mod restore;
 mod span;
+mod tidb_feature;
 
 /// Generated value enum, reducers and production metadata (`build/codegen.rs`).
 // The action code is machine-generated from grammar/tidb_typed.y (hand-ported actions are
