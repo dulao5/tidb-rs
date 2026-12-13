@@ -880,3 +880,54 @@ async fn failed_queries_and_prepared_exec_populate_warnings_and_counts() {
         ("2".to_owned(), "1".to_owned())
     );
 }
+
+/// Parser diagnostics of another `terror` class than `ClassParser` reach the client with their
+/// own code (Go v8.5.8 server, unistore): the decimal literal overflow warning is
+/// `types.ErrTruncatedWrongValue` (1292), the out-of-range float literal error
+/// `types.ErrIllegalValueForType` (1367) and an unknown collation `charset.ErrUnknownCollation`
+/// (1273), not `ErrUnknown` (1105).
+#[tokio::test]
+async fn parser_diagnostics_of_other_classes_keep_their_code() {
+    let (mut cc, mut client) = new_tidb_conn().await;
+
+    let sevens = "7".repeat(81);
+    let rows = dispatch_query(&mut cc, &mut client, &format!("SELECT 9999999998{sevens}"))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec![Some("9".repeat(65))]]);
+    let warning = format!("Truncated incorrect DECIMAL value: '{sevens}'");
+    assert_eq!(
+        decode_warnings(&cc.get_ctx().unwrap().warnings()),
+        vec![(WarnLevelWarning.to_owned(), 1292, warning)]
+    );
+    // `SHOW WARNINGS` itself is not ported on this path (D12.12, the SHOW executor); it reads
+    // these statement-context warnings.
+
+    for (sql, code, state, msg) in [
+        (
+            "SELECT 1e500",
+            1367,
+            "22007",
+            "Illegal double '1e500' value found during parsing",
+        ),
+        (
+            "SELECT 'a' COLLATE no_such_collation",
+            1273,
+            "HY000",
+            "Unknown collation: 'no_such_collation'",
+        ),
+    ] {
+        assert_eq!(
+            dispatch_query(&mut cc, &mut client, sql).await,
+            Err((code, state.to_owned(), msg.to_owned())),
+            "{sql}"
+        );
+        // A parse error comes before the statement context is reset, so it is appended to
+        // the warnings of the previous statement, as in Go.
+        assert_eq!(
+            decode_warnings(&cc.get_ctx().unwrap().warnings()).last(),
+            Some(&(WarnLevelError.to_owned(), code, msg.to_owned())),
+            "{sql}"
+        );
+    }
+}

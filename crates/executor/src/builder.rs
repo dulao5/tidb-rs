@@ -1126,8 +1126,7 @@ impl ExecutorBuilder {
                 let parsed = match tidb_parser::parse(&hint.bind_sql, &opts) {
                     Ok(p) => p,
                     Err(tidb_parser::ParseError::Semantic(ref d)) if d.code != 0 => {
-                        self.err =
-                            Some(tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone()));
+                        self.err = Some(d.class.synthesize(d.code, d.msg.clone()));
                         return None;
                     }
                     Err(pe) => {

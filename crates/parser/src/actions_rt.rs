@@ -173,6 +173,18 @@ pub fn tok_ascii<'a, L: SrcText + ?Sized>(l: &'a L, t: &Tok) -> &'a str {
     std::str::from_utf8(l.src_bytes(tok_span(t))).unwrap_or("")
 }
 
+/// The text of a `decLit` token's value: the value `toDecimal` replaced the literal with
+/// (`mysql.DefaultDecimal` when the literal overflows `MyDecimal`, see the lexer's
+/// `push_dec_lit`), otherwise the literal as written.
+// glue: lval.item of a decLit token (the Rust AST keeps the decimal as text)
+#[inline]
+pub fn tok_decimal<'a, L: SrcText + ?Sized>(l: &'a L, t: &Tok) -> &'a str {
+    match l.token_value(t) {
+        Some(TokenValue::Str(s)) => s,
+        _ => tok_ascii(l, t),
+    }
+}
+
 /// Extract the trailing contiguous run of ASCII digits from `bytes` (ignoring trailing ASCII
 /// whitespace and any earlier comments that may contain non-UTF-8 bytes).
 pub fn trailing_ascii_digits(bytes: &[u8]) -> &str {

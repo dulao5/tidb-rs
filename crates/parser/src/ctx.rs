@@ -26,6 +26,13 @@ pub struct Diagnostic {
     /// example under a gbk client charset). `msg` then holds the same text with invalid UTF-8
     /// replaced. `None` for any other diagnostic, whose message is `msg`.
     pub raw_msg: Option<Vec<u8>>,
+    /// The `terror` class of the TiDB error (Go `terror.ErrClass`), which decides the MySQL
+    /// code the client sees ([`Diagnostic::code`] must be registered for the class, otherwise
+    /// it is `ErrUnknown`, 1105). `ClassParser` for the parser's own errors and warnings;
+    /// `ClassTypes` for `types.ErrTruncatedWrongValue` and `types.ErrIllegalValueForType` of
+    /// the literal conversions, `ClassDDL` for `charset.ErrUnknownCollation` and
+    /// `ast.ErrUnknownCharacterSet`.
+    pub class: tidb_base::terror::ErrClass,
 }
 
 impl Diagnostic {
@@ -88,12 +95,24 @@ impl Ctx {
     /// goyacc `yylex.AppendError(terr.GenWithStackByArgs(..)); return 1` for a TiDB error of
     /// MySQL code `code` (see [`Diagnostic::code`]).
     pub fn fail_code(&self, code: u16, msg: impl Into<String>, pos: usize) {
+        self.fail_code_of_class(tidb_base::terror::ClassParser, code, msg, pos);
+    }
+    /// [`Ctx::fail_code`] for a TiDB error of another `terror` class than `ClassParser` (see
+    /// [`Diagnostic::class`]).
+    pub fn fail_code_of_class(
+        &self,
+        class: tidb_base::terror::ErrClass,
+        code: u16,
+        msg: impl Into<String>,
+        pos: usize,
+    ) {
         self.errors.borrow_mut().push(Diagnostic {
             msg: msg.into(),
             pos,
             code,
             scan: None,
             raw_msg: None,
+            class,
         });
         self.abort.set(true);
     }
@@ -106,6 +125,7 @@ impl Ctx {
             code,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
     }
     /// goyacc `yylex.AppendError(yylex.Errorf(format, a...)); return 1`.
@@ -124,6 +144,7 @@ impl Ctx {
             code: 0,
             scan: Some(scan),
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
     }
     /// goyacc `parser.lastErrorAsWarn()` (`pkg/parser/lexer.go:1041-1050`): the last appended
@@ -145,6 +166,7 @@ impl Ctx {
             code: 0,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
     }
 }

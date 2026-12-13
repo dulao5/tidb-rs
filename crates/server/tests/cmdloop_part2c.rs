@@ -736,7 +736,7 @@ impl QueryCtx for CmdTestCtx {
             .map(|d| SQLWarn {
                 level: tidb_base::contextutil::WarnLevelWarning.into(),
                 err: if d.code != 0 {
-                    terror::ClassParser.synthesize(d.code, d.msg.clone())
+                    d.class.synthesize(d.code, d.msg.clone())
                 } else {
                     errors::new(d.msg.clone())
                 },

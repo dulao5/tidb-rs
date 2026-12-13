@@ -736,7 +736,7 @@ SignedLiteral -> Expr:
 NumLiteral -> Datum:
     intLit { int_lit_datum(tok_ascii($lexer, &$1)) }
   | floatLit { Datum::Float(tok_ascii($lexer, &$1).parse().unwrap_or(0.0)) }
-  | decLit { Datum::Decimal(normalize_decimal(tok_ascii($lexer, &$1))) }
+  | decLit { Datum::Decimal(normalize_decimal(tok_decimal($lexer, &$1))) }
   ;
 StatsType -> u8:
     cardinality { ph("StatsType#0", $span, vec![]) }
@@ -2177,7 +2177,7 @@ Literal -> Expr:
   | null { val(Datum::Null, p) }
   | trueKwd { val(Datum::Bool(true), p) }
   | floatLit { val(Datum::Float(tok_ascii($lexer, &$1).parse().unwrap_or(0.0)), p) }
-  | decLit { val(Datum::Decimal(normalize_decimal(tok_ascii($lexer, &$1))), p) }
+  | decLit { val(Datum::Decimal(normalize_decimal(tok_decimal($lexer, &$1))), p) }
   | intLit { val(int_lit_datum(tok_ascii($lexer, &$1)), p) }
   | StringLiteral %prec lowerThanStringLitToken { $1 }
   | underscoreCS stringLit { {
@@ -2185,7 +2185,8 @@ Literal -> Expr:
         let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
+                // `ast.ErrUnknownCharacterSet` (`ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -2205,7 +2206,8 @@ Literal -> Expr:
         let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
+                // `ast.ErrUnknownCharacterSet` (`ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -2223,7 +2225,8 @@ Literal -> Expr:
         let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
+                // `ast.ErrUnknownCharacterSet` (`ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -3634,8 +3637,8 @@ CollationName -> String:
         match crate::charset::get_collation_by_name(&$1) {
             Some(name) => name.to_string(),
             None => {
-                // `charset.GetCollationByName`'s `ErrUnknownCollation` (1273).
-                p.fail_code(1273, crate::ctx::tidb_message(1273, tidb_base::go_args![$1.clone()]), $span.start());
+                // `charset.GetCollationByName`'s `ErrUnknownCollation` (1273, `ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1273, crate::ctx::tidb_message(1273, tidb_base::go_args![$1.clone()]), $span.start());
                 String::new()
             }
         }
@@ -5483,9 +5486,16 @@ fn kill_num(src: &[u8], p: &Ctx) -> u64 {
     })
 }
 
-/// MyDecimal.FromString + String(): no leading zeros in the integer part, no trailing '.'.
+/// MyDecimal.FromString + String() of a decimal literal (digits, '.', digits): the fraction
+/// keeps only the 9-digit words that fit next to the integer part in the 9 words of a
+/// MyDecimal (`fixWordCntError` truncates it, which `ast.NewDecimal` ignores); no leading
+/// zeros in the integer part, no trailing '.'. (A literal whose integer part does not fit is
+/// replaced by the lexer, see `tok_decimal`.)
 fn normalize_decimal(s: &str) -> String {
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    // digitsToWords, wordBufLen.
+    let (words_int, words_frac) = (int.len().div_ceil(9), frac.len().div_ceil(9));
+    let frac = if words_int + words_frac > 9 { &frac[..9usize.saturating_sub(words_int) * 9] } else { frac };
     let int = int.trim_start_matches('0');
     let int = if int.is_empty() { "0" } else { int };
     if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
