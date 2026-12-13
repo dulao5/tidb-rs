@@ -166,6 +166,16 @@ the series: **faithful** = Go's semantics; **approx** = close, with the differen
 | `pd_client_cmd_handle_failed_cmds_duration_seconds{type}` | histogram, exp(0.0005,2,13) | `:107` | faithful: failed calls. Children are created at start, as in Go. |
 | `pd_client_request_handle_requests_duration_seconds{type}` | histogram, exp(0.0005,2,13) | `:117`; `clients/tso/stream.go:421-434` | faithful: `tso` = one TSO batch's stream round trip. `tso-failed` exists. |
 
+### Not ported
+
+Families Go TiDB v8.5.8 exposes that tidb-rs does not, and why. The metrics parity check
+(`tools/ab/metrics/metrics_parity.py`) sees them as `missing_on_b`.
+
+| Metric | Type, labels | Go source | Why not |
+|---|---|---|---|
+| `resource_manager_client_token_request_duration{type}` | histogram, exp(0.001,2,13) | PD: `resource_group/controller/metrics.go:87` | Go's resource-control client asks PD for RU tokens and times each request (`success` / `fail`). tidb-rs has no resource-control client: resource control is undecided (#129). |
+| `resource_manager_client_token_request_resource_group{name,resource_group}` | counter | PD: `resource_group/controller/metrics.go:95` | The same client counts token requests per resource group (`controller.go:803`). Not ported, as above (#129). |
+
 Metrics in the owner's list that do not exist in v8.5.8: `tidb_server_slow_query_total`.
 Its panel uses `tidb_server_slow_query_process_duration_seconds`, see above.
 
