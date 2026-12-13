@@ -678,7 +678,11 @@ fn scanner_errorf_bytes(sql: &[u8], near_pos: usize, col_pos: usize, msg: &str) 
 /// `Scanner.Errorf` error itself in Go (a plain error, which `util.SyntaxWarn` later wraps as
 /// `ErrParse`), so its text is the whole `Errorf` message, position included. The action only
 /// recorded the scanner position ([`Diagnostic::scan`]); the text is built here, where the SQL
-/// is at hand. Invalid UTF-8 in the `near` text is replaced (the message is a `String`).
+/// is at hand.
+///
+/// Known difference from Go: invalid UTF-8 in the `near` text (a non-UTF-8 client charset such
+/// as gbk) is replaced by U+FFFD, because the message is a `String`; Go's `Scanner.Errorf`
+/// (`pkg/parser/lexer.go:131-141`) keeps the raw bytes in the warning text.
 // glue: completes the Scanner.Errorf text of a warning when Parser.ParseSQL collects warnings
 fn errorf_warning_text(sql: &[u8], mut d: Diagnostic) -> Diagnostic {
     if let Some(scan) = d.scan.take() {

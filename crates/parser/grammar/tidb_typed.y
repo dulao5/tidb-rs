@@ -4333,7 +4333,13 @@ StringType -> Item:
   | jsonType { ph("StringType#12", $span, vec![]) }
   | long Varchar OptCharsetWithOptBinary { ph("StringType#13", $span, vec![Box::new($2) as Item, Box::new($3) as Item]) }
   | long OptCharsetWithOptBinary { ph("StringType#14", $span, vec![Box::new($2) as Item]) }
-  | vectorType OptVectorElementType OptFieldLen { ph("StringType#15", $span, vec![Box::new($2) as Item, Box::new($3) as Item]) }
+  | vectorType OptVectorElementType OptFieldLen { {
+        if $2.tp != mysql_type::FLOAT {
+            // goyacc: yylex.AppendError(yylex.Errorf("Only VECTOR is supported for now")) (no return 1)
+            p.append_errorf("Only VECTOR is supported for now");
+        }
+        ph("StringType#15", $span, vec![Box::new($2) as Item, Box::new($3) as Item])
+    } }
   ;
 Char -> String:
     character { tok_text($lexer, &$1) }
