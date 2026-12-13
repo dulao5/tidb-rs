@@ -942,20 +942,26 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// TiDB's `identifierDot`: the previous token is '.' directly after an identifier.
+    /// TiDB's `identifierDot`: the previous token is '.' directly after an identifier. Only
+    /// `Scanner.Lex` sets the flag (`pkg/parser/lexer.go:333`); the digester calls `scan`, so
+    /// for it the flag is never set (`select t.1e1` normalizes to ``select `t` ?``).
     fn after_ident_dot(&self) -> bool {
         let n = self.out.len();
-        n >= 2
+        self.convert_tokens
+            && n >= 2
             && self.tt.name(self.out[n - 1].id) == "."
             && self.out[n - 2].id == self.tt.t.identifier
             && self.out[n - 2].end == self.out[n - 1].start
     }
 
-    /// The '.' at the cursor directly follows an identifier (so it is a qualifier dot).
+    /// The '.' at the cursor directly follows an identifier (so it is a qualifier dot): Go's
+    /// `identifierDot`, which only `Scanner.Lex` sets (see [`Lexer::after_ident_dot`]).
     fn ident_before_dot(&self) -> bool {
-        self.out
-            .last()
-            .is_some_and(|t| t.id == self.tt.t.identifier && t.end == self.p)
+        self.convert_tokens
+            && self
+                .out
+                .last()
+                .is_some_and(|t| t.id == self.tt.t.identifier && t.end == self.p)
     }
 
     /// Go `startWithNumber` (`pkg/parser/lexer.go:842-899`), `startWithDot` (`:901-916`) and

@@ -2,24 +2,24 @@
  "_generated": "by tools/parser-port/convert_typed.py from pkg/parser/parser.y of TiDB v8.5.8 (8b857efa20). Regenerate with: tools/parser-port/regen.sh <tidb-checkout>",
  "nonterminals": 693,
  "productions": 2958,
- "distinct_rust_types": 238,
+ "distinct_rust_types": 239,
  "type_buckets": {
   "AST enum (Expr/Stmt/ResultSetNode)": 180,
   "Box<concrete AST struct>": 146,
   "Vec<_>": 127,
   "String": 74,
   "primitive": 69,
-  "value struct / enum (CIStr, Op, JoinType, ...)": 67,
+  "value struct / enum (CIStr, Op, JoinType, ...)": 68,
   "catch-all Item (Box<dyn Any + Send + Sync>)": 21,
-  "unit (untyped in goyacc)": 9
+  "unit (untyped in goyacc)": 8
  },
  "type_source": {
   "assert": 389,
   "tag": 239,
   "catch_all": 21,
-  "handport": 15,
+  "handport": 16,
   "own_action": 12,
-  "untyped": 9,
+  "untyped": 8,
   "assert_majority": 5,
   "passthrough": 3
  },
@@ -31,12 +31,12 @@
  "action_kinds": {
   "placeholder": 1154,
   "implicit_passthrough": 960,
-  "ported": 614,
+  "ported": 615,
   "bool_const": 93,
   "nil": 51,
   "explicit_passthrough": 35,
   "empty_list": 25,
-  "unit": 19,
+  "unit": 18,
   "implicit_passthrough_type_mismatch->placeholder": 4,
   "explicit_passthrough_type_mismatch->placeholder": 3
  },
@@ -1766,9 +1766,9 @@
    "assert"
   ],
   "FromDual": [
-   "()",
+   "usize",
    null,
-   "untyped"
+   "handport"
   ],
   "WindowClauseOptional": [
    "Vec<WindowSpec>",

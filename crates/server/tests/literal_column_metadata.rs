@@ -555,3 +555,58 @@ async fn literal_column_name_matches_go() {
     ])
     .await;
 }
+
+/// The name of the last expression field before `FROM DUAL` (`parser.y`
+/// `SelectStmtFromDualTable`, `lastEnd := yyS[yypt-1].offset - 1`): the source up to one byte
+/// before `FROM`, untrimmed, with `/*!` version markers and `*/` removed by the planner
+/// (`parser.SpecFieldPattern`). Other fields and statements without `FROM DUAL` keep the
+/// trimmed text. The expected names were read from a Go v8.5.8 server.
+#[tokio::test]
+async fn last_field_name_before_from_dual_matches_go() {
+    let (mut cc, mut client) = new_tidb_conn().await;
+    for (sql, want) in [
+        ("select 1    from dual where 1", vec!["1"]),
+        ("select 1+1   from dual", vec!["1+1  "]),
+        ("select 1+1   from dual where 1", vec!["1+1  "]),
+        ("select 1+1  , 2+2   from dual", vec!["1+1", "2+2  "]),
+        ("select 1+1\t\n  from dual", vec!["1+1\t\n "]),
+        ("select 1+1 /* c */  from dual", vec!["1+1 /* c  "]),
+        ("select 1+1 -- c\n  from dual", vec!["1+1 -- c\n "]),
+        (
+            "select concat('a', 'b')   from dual",
+            vec!["concat('a', 'b')  "],
+        ),
+        ("select 1+1 /*!40101  from dual */", vec!["1+1  "]),
+        ("select 1+1/* c */from dual", vec!["1+1/* c *"]),
+        ("select (1+1)from dual", vec!["(1+1"]),
+        (
+            "select 1+1   from dual where 1 group by 1 order by 1 limit 1",
+            vec!["1+1  "],
+        ),
+        (
+            "select 1+1   from dual union select 2+2   from dual",
+            vec!["1+1  "],
+        ),
+        (
+            "select (select 1+1   from dual)   from dual",
+            vec!["(select 1+1   from dual)  "],
+        ),
+        // Unchanged: no FROM DUAL, an alias, a literal.
+        ("select 1+1   ", vec!["1+1"]),
+        ("select 1+1   ;", vec!["1+1"]),
+        ("select 1+1   limit 1", vec!["1+1"]),
+        ("select 1+1   order by 1", vec!["1+1"]),
+        ("select 1+1   group by 1", vec!["1+1"]),
+        ("select 1+1   union select 2+2   ", vec!["1+1"]),
+        ("select (select 1+1   ) from dual", vec!["(select 1+1   )"]),
+        ("select 1+1  as x   from dual", vec!["x"]),
+        ("select 'abc'   from dual", vec!["abc"]),
+    ] {
+        let got: Vec<String> = query_columns(&mut cc, &mut client, sql)
+            .await
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(got, want, "{sql:?}");
+    }
+}
