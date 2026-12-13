@@ -3,8 +3,7 @@
 //! digester a number after `t.` is a number, not an identifier, and `.5` after `a` is the decimal
 //! `.5` (`startWithDot`). The parser still reads `t.1e1` as the column `1e1` of `t`. Every
 //! expected text is Go's `parser.NormalizeDigest` (and `Restore` with
-//! `format.DefaultRestoreFlags`) for the same statement. `1.e` (`` select `1` . `e` ``) depends on
-//! the lexer's `scanFloat` fix and is tested with it, in `lexer_parity.rs`.
+//! `format.DefaultRestoreFlags`) for the same statement.
 use tidb_parser::{ParseOptions, normalize_digest, parse};
 
 #[test]
@@ -12,6 +11,7 @@ fn digest_reads_a_number_after_identifier_dot_as_a_number() {
     for (sql, want) in [
         ("select t.1e1 from t", "select `t` ? from `t`"),
         ("select a.5 from t", "select `a` ? from `t`"),
+        ("select 1.e", "select `1` . `e`"),
         ("select t.1 from t", "select `t` ? from `t`"),
         ("select t.123 from t", "select `t` ? from `t`"),
         ("select t.1a from t", "select `t` ? `a` from `t`"),
