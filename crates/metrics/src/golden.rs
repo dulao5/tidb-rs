@@ -402,13 +402,9 @@ pub const CLIENT: &[GoMetric] = &[
         None,
         "CG:metrics/metrics.go:215",
     ),
-    m(
-        "tidb_tikvclient_replica_selector_failure_counter",
-        Counter,
-        &["type"],
-        None,
-        "CG:metrics/metrics.go:664",
-    ),
+    // `tidb_tikvclient_replica_selector_failure_counter` (CG:metrics/metrics.go:664) is left
+    // out: as in client-go, it has no series, and so no exposition, until a replica selector
+    // fails, which a healthy cluster may never do.
     m(
         "pd_client_cmd_handle_cmds_duration_seconds",
         Histogram,

@@ -157,7 +157,7 @@ the series: **faithful** = Go's semantics; **approx** = close, with the differen
 | `region_cache_operations_total{type,result}` | counter | `:312`; `metrics/shortcuts.go:280-292` | faithful: `get_region_when_miss`, `get_region_by_id`, `get_store` (`ok`/`err`) on PD loads, and `invalidate_region_from_cache` `ok`. |
 | `load_region_cache_seconds{type}` | histogram, exp(0.0001,2,20) | `:329` | faithful: duration of successful PD loads, same types. |
 | `lock_resolver_actions_total{type}` | counter | `:215`; `txnkv/txnlock/lock_resolver.go` | approx: `resolve`, `expired`, `not_expired`, `wait_expired`, `query_txn_status`(`_committed`/`_rolled_back`), `query_check_secondary_locks`, `query_resolve_locks`, `resolve_async_commit`, `batch_resolve`, at the fork's equivalent steps. |
-| `replica_selector_failure_counter{type}` | counter | `:664` | zero: the fork has no replica selector. `exhausted`/`invalid`/`stale_store` exist at 0. |
+| `replica_selector_failure_counter{type}` | counter | `:664` | faithful: a child is created and counted only when the fork's replica selector fails (`exhausted`, `invalid` or `stale_store`), so, as in client-go, the family is not exposed before the first failure (client-rust#129). |
 
 ### PD client (PD:)
 
