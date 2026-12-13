@@ -288,6 +288,39 @@ fn is_ident_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
 
+/// Go `Scanner.scanFeatureIDs` (`pkg/parser/lexer.go:995-1037`) on the bytes after `/*T!`: the
+/// feature IDs of a well-formed list `[id1,id2,...]` and the number of bytes the list takes,
+/// or `None` for anything else (Go returns nil and puts the reader back after `/*T!`).
+// go: pkg/parser/lexer.go Scanner.scanFeatureIDs L2 (a function of the remaining bytes, shared by the SQL and the hint scanner)
+pub(crate) fn scan_feature_ids(s: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+    const INIT: u8 = 0;
+    const EXPECT_CHAR: u8 = 1;
+    const OBTAIN_CHAR: u8 = 2;
+    let mut state = INIT;
+    let mut b = Vec::new();
+    let mut feature_ids = Vec::new();
+    for (i, &ch) in s.iter().enumerate() {
+        match state {
+            INIT if ch == b'[' => state = EXPECT_CHAR,
+            EXPECT_CHAR if is_ident_char(ch) => {
+                b.push(ch);
+                state = OBTAIN_CHAR;
+            }
+            OBTAIN_CHAR if is_ident_char(ch) => b.push(ch),
+            OBTAIN_CHAR if ch == b',' => {
+                feature_ids.push(std::mem::take(&mut b));
+                state = EXPECT_CHAR;
+            }
+            OBTAIN_CHAR if ch == b']' => {
+                feature_ids.push(b);
+                return Some((feature_ids, i + 1));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn is_user_var_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c >= 0x80
 }
@@ -796,20 +829,35 @@ impl<'a> Lexer<'a> {
                 self.in_bang = true;
                 return Ok(());
             }
+            // go-part: pkg/parser/lexer.go startWithSlash (the '/*T!' case) L1
             b'T' if self.peek_at(1) == b'!' => {
                 self.p += 2;
-                if self.peek() == b'[' {
-                    while self.p < self.s.len() && self.s[self.p] != b']' {
-                        self.p += 1;
+                // '/*T![feature1,feature2,...]': the body is SQL only if the parser can parse
+                // every feature; a malformed list is no list (the reader stays after '/*T!').
+                let features = match scan_feature_ids(&self.s[self.p..]) {
+                    Some((features, n)) => {
+                        self.p += n;
+                        features
                     }
-                    self.p += 1;
+                    None => Vec::new(),
+                };
+                if crate::tidb_feature::can_parse_feature(&features) {
+                    self.in_bang = true;
+                    return Ok(());
                 }
-                self.in_bang = true;
-                return Ok(());
+                // Otherwise a normal comment from after the list (Go breaks out of the
+                // switch, so it is never an optimizer hint).
+                return self.skip_comment(start, false);
             }
             _ => {}
         }
         let is_hint = self.peek() == b'+' && self.optimizer_hint_at(start);
+        self.skip_comment(start, is_hint)
+    }
+
+    /// The rest of a C-like comment of `startWithSlash`: read until `*/`, which ends the
+    /// comment (an optimizer hint when `is_hint`); without one, the comment is unterminated.
+    fn skip_comment(&mut self, start: usize, is_hint: bool) -> Result<(), LexError> {
         match self.s[self.p..].windows(2).position(|w| w == b"*/") {
             Some(k) => self.p += k + 2,
             None => {
@@ -998,6 +1046,14 @@ impl<'a> Lexer<'a> {
             } {
                 self.p += 1
             }
+            // `0b1e5`: Go goes on to `scanDigits` and, at an 'e' or 'E', to `scanFloat` from
+            // the start of the literal, as for the '.' below (a hex literal has read every
+            // 'e' and 'E').
+            if !hex && self.p != d0 && matches!(self.peek(), b'e' | b'E') {
+                self.p = start + 1;
+                self.push(t.dec_lit, start);
+                return Ok(());
+            }
             // 0x, 0x7fz3, 0b, 0b123, 0b1ab are identifiers.
             if self.p == d0 || is_ident_char(self.peek()) {
                 while is_ident_char(self.peek()) {
@@ -1039,7 +1095,6 @@ impl<'a> Lexer<'a> {
             tok = t.dec_lit;
         }
         if matches!(self.peek(), b'e' | b'E') {
-            let save = self.p;
             self.p += 1;
             if matches!(self.peek(), b'+' | b'-') {
                 self.p += 1
@@ -1057,7 +1112,9 @@ impl<'a> Lexer<'a> {
                     self.p = start;
                     return Err(self.err_at(start, "invalid number literal"));
                 }
-                self.p = save;
+                // `scanFloat`: "D1 . D2 e XX when XX is not D3" is the identifier read from
+                // the start of the literal, so `1.e` is `1` `.` `e` and `9est` is `9est`.
+                self.p = start;
                 while is_ident_char(self.peek()) {
                     self.p += 1
                 }

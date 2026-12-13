@@ -327,25 +327,6 @@ fn is_space(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' | 0x85 | 0xa0)
 }
 
-/// Matches Go `tidbfeature.CanParseFeature` (`pkg/parser/tidb/features.go`).
-fn can_parse_feature(features: &[String]) -> bool {
-    features.iter().all(|f| {
-        matches!(
-            f.as_str(),
-            "auto_rand"
-                | "auto_id_cache"
-                | "auto_rand_base"
-                | "clustered_index"
-                | "force_inc"
-                | "placement"
-                | "ttl"
-                | "resource_group"
-                | "global_index"
-                | "affinity"
-        )
-    })
-}
-
 /// Matches Go `ParseErrorWith` (`pkg/parser/yy_parser.go:252-257`).
 fn parse_error_with(errstr: &str, lineno: usize) -> String {
     let snippet = if errstr.len() > ERR_TEXT_LENGTH {
@@ -390,10 +371,6 @@ impl<'a> HintScanner<'a> {
         self.line = p.line;
         self.col = p.col;
         self.offset = p.offset;
-    }
-
-    fn eof(&self) -> bool {
-        self.offset >= self.bytes.len()
     }
 
     fn peek(&self) -> Option<u8> {
@@ -649,53 +626,17 @@ impl<'a> HintScanner<'a> {
         }
     }
 
-    fn scan_feature_ids(&mut self) -> Vec<String> {
-        let pos = self.pos();
-        const INIT: u8 = 0;
-        const EXPECT_CHAR: u8 = 1;
-        const OBTAIN_CHAR: u8 = 2;
-        let mut state = INIT;
-        let mut cur = String::new();
-        let mut features = Vec::new();
-        while !self.eof() {
-            let ch = self.read_byte();
-            match state {
-                INIT => {
-                    if ch == b'[' {
-                        state = EXPECT_CHAR;
-                    } else {
-                        self.update_pos(pos);
-                        return Vec::new();
-                    }
-                }
-                EXPECT_CHAR => {
-                    if is_ident_char(ch) {
-                        cur.push(ch as char);
-                        state = OBTAIN_CHAR;
-                    } else {
-                        self.update_pos(pos);
-                        return Vec::new();
-                    }
-                }
-                OBTAIN_CHAR => {
-                    if is_ident_char(ch) {
-                        cur.push(ch as char);
-                    } else if ch == b',' {
-                        features.push(std::mem::take(&mut cur));
-                        state = EXPECT_CHAR;
-                    } else if ch == b']' {
-                        features.push(cur);
-                        return features;
-                    } else {
-                        self.update_pos(pos);
-                        return Vec::new();
-                    }
-                }
-                _ => unreachable!(),
+    /// `Scanner.scanFeatureIDs` ([`crate::lexer::scan_feature_ids`]): the reader moves past
+    /// a well-formed list, and stays for anything else (no features).
+    // glue: the hint scanner's call of Scanner.scanFeatureIDs
+    fn scan_feature_ids(&mut self) -> Vec<Vec<u8>> {
+        match crate::lexer::scan_feature_ids(&self.bytes[self.offset..]) {
+            Some((features, n)) => {
+                self.inc_n(n);
+                features
             }
+            None => Vec::new(),
         }
-        self.update_pos(pos);
-        Vec::new()
     }
 
     fn start_with_xx(&mut self) -> (RawTok, Pos, String) {
@@ -937,7 +878,7 @@ impl<'a> HintScanner<'a> {
                             if self.peek() == Some(b'!') {
                                 self.inc();
                                 let features = self.scan_feature_ids();
-                                if can_parse_feature(&features) {
+                                if crate::tidb_feature::can_parse_feature(&features) {
                                     self.in_bang_comment = true;
                                     continue;
                                 }
