@@ -565,6 +565,42 @@ fn auto_commit_after_stmt_commits() {
     );
 }
 
+/// The value of one series in the process's `/metrics` text, if it is exposed.
+fn metric_value(series: &str) -> Option<f64> {
+    tidb_metrics::gather_text().lines().find_map(|l| {
+        l.strip_prefix(series)
+            .and_then(|v| v.strip_prefix(' '))
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+/// A committed transaction observes its statement count in
+/// `tidb_session_transaction_statement_num` (Go `recordOnTransactionExecution`, called by
+/// `doCommitWithRetry`, `session.go:839-841`): an autocommit `SELECT` is one statement in an
+/// optimistic, successful, general transaction.
+#[test]
+fn commit_observes_statements_per_transaction() {
+    const COUNT: &str = r#"tidb_session_transaction_statement_num_count{scope="general",txn_mode="optimistic",type="ok"}"#;
+    const SUM: &str = r#"tidb_session_transaction_statement_num_sum{scope="general",txn_mode="optimistic",type="ok"}"#;
+    let (count, sum) = (metric_value(COUNT), metric_value(SUM));
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let stmt = compile(&mut s, "SELECT a FROM t", 2);
+    // The executors read at the statement's ts: the transaction begins.
+    block_on(s.core.get_stmt_read_ts()).unwrap();
+    let mut rs = block_on(run_stmt(&mut s, stmt)).unwrap().expect("rows");
+    assert_eq!(drain(&mut s, &mut rs), vec![0, 1]);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(s.is_idle(), "{}", s.state_snapshot());
+    // Other tests of this binary commit too: at least this transaction, of one statement.
+    let after = (metric_value(COUNT), metric_value(SUM));
+    let (Some(c1), Some(s1)) = after else {
+        panic!("not exposed: {after:?}");
+    };
+    assert!(c1 - count.unwrap_or(0.0) >= 1.0, "count {count:?} -> {c1}");
+    assert!(s1 - sum.unwrap_or(0.0) >= 1.0, "sum {sum:?} -> {s1}");
+}
+
 /// `autoCommitAfterStmt`: a failed commit of a `COMMIT` names the session's previous
 /// statement (`errors.Annotatef(err, "previous statement: %s", PrevStmt)`, `tidb.go:342`).
 /// The only commit that fails on this node is one with writes (a boundary).

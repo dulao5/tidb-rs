@@ -598,6 +598,34 @@ static TXN_OPTIMISTIC_COMMIT: LazyLock<Histogram> =
 static TXN_OPTIMISTIC_ABORT: LazyLock<Histogram> =
     LazyLock::new(|| TRANSACTION_DURATION.with_label_values(&["optimistic", "abort", GENERAL]));
 
+static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "session", "transaction_statement_num"),
+        "Bucketed histogram of statements count in each transaction.",
+        exp_buckets(1.0, 2.0, 16),
+        &["txn_mode", "type", "scope"],
+    )
+});
+/// `[pessimistic: 0|1][ok: 0|1][internal: 0|1]`: the eight children Go's
+/// `session/metrics.InitMetricsVars` creates at start (`pkg/session/metrics/metrics.go:93-100`).
+static STATEMENT_PER_TRANSACTION_CHILDREN: LazyLock<[[[Histogram; 2]; 2]; 2]> =
+    LazyLock::new(|| {
+        std::array::from_fn(|pessimistic| {
+            std::array::from_fn(|ok| {
+                std::array::from_fn(|internal| {
+                    let mode = if pessimistic == 1 {
+                        "pessimistic"
+                    } else {
+                        "optimistic"
+                    };
+                    let tp = if ok == 1 { "ok" } else { "error" };
+                    let scope = if internal == 1 { "internal" } else { GENERAL };
+                    STATEMENT_PER_TRANSACTION.with_label_values(&[mode, tp, scope])
+                })
+            })
+        })
+    });
+
 /// Go `metrics.SchemaLeaseErrorCounter`: `"changed"` / `"outdated"`.
 pub const SCHEMA_LEASE_ERROR_CHANGED: &str = "changed";
 pub const SCHEMA_LEASE_ERROR_OUTDATED: &str = "outdated";
@@ -922,6 +950,7 @@ fn register_all() {
     LazyLock::force(&EXECUTE_GENERAL);
     LazyLock::force(&TXN_OPTIMISTIC_COMMIT);
     LazyLock::force(&TXN_OPTIMISTIC_ABORT);
+    LazyLock::force(&STATEMENT_PER_TRANSACTION_CHILDREN);
     LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
     LazyLock::force(&LEASE_EXPIRE_TIME);
     LazyLock::force(&LOAD_SCHEMA_COUNTER);
@@ -1439,6 +1468,16 @@ pub fn transaction_ended_scoped(d: Duration, pessimistic: bool, end: TxnEnd, int
             TRANSACTION_DURATION.with_label_values(&[mode, tp, scope])
         })
         .observe(d.as_secs_f64());
+}
+
+/// A transaction committed (`ok`) or failed to commit (`error`): observes its statement
+/// count in `tidb_session_transaction_statement_num{txn_mode, type, scope}` (Go's
+/// `recordOnTransactionExecution`, `pkg/session/session.go:4369-4403`, called by
+/// `doCommitWithRetry` at `:839-841` with `TxnCtx.StatementCount`).
+pub fn transaction_statement_num(count: i32, pessimistic: bool, ok: bool, internal: bool) {
+    STATEMENT_PER_TRANSACTION_CHILDREN[usize::from(pessimistic)][usize::from(ok)]
+        [usize::from(internal)]
+    .observe(f64::from(count));
 }
 
 /// A statement took at least [`SLOW_THRESHOLD`] (total cost, Go `LogSlowQuery`).

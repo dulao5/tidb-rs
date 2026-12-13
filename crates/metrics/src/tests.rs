@@ -26,6 +26,7 @@ fn exposition_matches_go_definitions() {
     transaction_ended(Duration::from_millis(1), true, TxnEnd::Rollback);
     transaction_ended(Duration::from_millis(1), true, TxnEnd::Commit);
     transaction_ended(Duration::from_millis(1), false, TxnEnd::Abort);
+    transaction_statement_num(3, false, true, false);
     slow_query(Duration::from_millis(400));
     plan_cache_miss_prepared();
     expensive(ExpensiveExec::Sort);
@@ -73,6 +74,8 @@ fn exposition_matches_go_definitions() {
         r#"tidb_session_transaction_duration_seconds_count{scope="general",txn_mode="pessimistic",type="rollback"} 1"#,
         r#"tidb_session_transaction_duration_seconds_count{scope="general",txn_mode="pessimistic",type="commit"} 1"#,
         r#"tidb_session_transaction_duration_seconds_count{scope="general",txn_mode="optimistic",type="abort"} 1"#,
+        r#"tidb_session_transaction_statement_num_bucket{scope="general",txn_mode="optimistic",type="ok",le="4"} 1"#,
+        r#"tidb_session_transaction_statement_num_count{scope="internal",txn_mode="pessimistic",type="error"} 0"#,
         r#"tidb_server_conn_idle_duration_seconds_count{in_txn="0"} 1"#,
         r#"tidb_server_conn_idle_duration_seconds_count{in_txn="1"} 1"#,
         r#"tidb_server_get_token_duration_seconds_bucket{le="1"} 1"#,
