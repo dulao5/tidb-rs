@@ -463,8 +463,6 @@ pub enum Expr {
     Unary(Box<UnaryOperationExpr>),
     FuncCall(Box<FuncCallExpr>),
     FuncCast(Box<FuncCastExpr>),
-    /// Not built since the grammar follows v8.5.8 (no `JSON_SUM_CRC32`); to be removed (#1062).
-    JSONSumCrc32(Box<JSONSumCrc32Expr>),
     Aggregate(Box<AggregateFuncExpr>),
     Window(Box<WindowFuncExpr>),
     /// `ParenthesesExpr`.
@@ -599,13 +597,6 @@ pub struct FuncCastExpr {
     pub expr: Expr,
     pub tp: Box<FieldType>,
     pub function_type: CastFunctionType,
-    pub explicit_char_set: bool,
-}
-/// Not built since the grammar follows v8.5.8 (no `JSON_SUM_CRC32`); to be removed (#1062).
-#[derive(Debug)]
-pub struct JSONSumCrc32Expr {
-    pub expr: Expr,
-    pub tp: Box<FieldType>,
     pub explicit_char_set: bool,
 }
 #[derive(Debug, Default)]
@@ -1128,21 +1119,12 @@ pub enum ShowStmtType {
     SessionStates,
     CreateResourceGroup,
     ImportJobs,
-    /// Not built since the grammar follows v8.5.8 (no `SHOW IMPORT GROUP[S]`);
-    /// to be removed (#1062).
-    ImportGroups,
     CreateProcedure,
     BinlogStatus,
     ReplicaStatus,
     Distributions,
     DistributionJobs,
     Affinity,
-    /// Not built since the grammar follows v8.5.8 (no `SHOW STORAGE_CLASS TRANSITIONS`);
-    /// to be removed (#1062).
-    StorageClassTransitions,
-    /// Not built since the grammar follows v8.5.8 (no `SHOW MASKING POLICIES`);
-    /// to be removed (#1062).
-    MaskingPolicies,
 }
 
 /// `ast.ShowStmt` (the fields the ported alternatives set).
@@ -1164,12 +1146,7 @@ pub struct ShowStmt {
     pub pattern: Option<Expr>,
     pub where_: Option<Expr>,
     pub limit: Option<Box<Limit>>,
-    /// Never set since the grammar follows v8.5.8 (no `SHOW IMPORT GROUP`); to be removed (#1062).
-    pub show_group_key: String,
     pub import_job_id: Option<i64>,
-    /// Never set since the grammar follows v8.5.8 (no `SHOW RAW IMPORT JOB[S]`);
-    /// to be removed (#1062).
-    pub import_job_raw: bool,
     pub distribution_job_id: Option<i64>,
     pub user: Option<Box<AuthUserIdentity>>,
     pub roles: Vec<AuthRoleIdentity>,
@@ -1453,8 +1430,6 @@ pub enum JoinType {
     CrossJoin,
     LeftJoin,
     RightJoin,
-    /// Not built since the grammar follows v8.5.8 (no FULL join type); to be removed (#1062).
-    FullJoin,
 }
 impl FromNode for JoinType {
     fn from_node(_: Node) -> Self {
@@ -1696,11 +1671,6 @@ where
         (Expr::FuncCast(x), Expr::FuncCast(y)) => {
             x.function_type == y.function_type
                 && x.explicit_char_set == y.explicit_char_set
-                && x.tp == y.tp
-                && expression_deep_equal_with(&x.expr, &y.expr, resolve_a)
-        }
-        (Expr::JSONSumCrc32(x), Expr::JSONSumCrc32(y)) => {
-            x.explicit_char_set == y.explicit_char_set
                 && x.tp == y.tp
                 && expression_deep_equal_with(&x.expr, &y.expr, resolve_a)
         }

@@ -333,7 +333,6 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, String)>, checked: bool) -> boo
         Expr::Unary(u) => walk_expr(&u.v, out, checked),
         Expr::FuncCall(f) => f.args.iter().all(|a| walk_expr(a, out, checked)),
         Expr::FuncCast(c) => walk_expr(&c.expr, out, checked),
-        Expr::JSONSumCrc32(j) => walk_expr(&j.expr, out, checked),
         Expr::Aggregate(a) => {
             a.args.iter().all(|arg| walk_expr(arg, out, checked))
                 && a.order

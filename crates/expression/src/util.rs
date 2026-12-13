@@ -2255,7 +2255,6 @@ impl ParamMarkerInPrepareChecker {
                     }
                 }
                 AstExpr::FuncCast(c) => self.accept(&c.expr),
-                AstExpr::JSONSumCrc32(c) => self.accept(&c.expr),
                 AstExpr::Aggregate(a) => {
                     for arg in &a.args {
                         self.accept(arg);

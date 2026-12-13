@@ -442,14 +442,6 @@ impl Expr {
                 }
                 Ok(())
             }
-            Expr::JSONSumCrc32(j) => {
-                out.push_str("JSON_SUM_CRC32(");
-                j.expr.restore_ctx(out, raw)?;
-                out.push_str(" AS ");
-                j.tp.restore_as_cast_type_ctx(out, j.explicit_char_set, raw)?;
-                out.push(')');
-                Ok(())
-            }
             Expr::Aggregate(a) => a.restore_ctx(out, raw),
             Expr::Window(w) => {
                 keyword_ctx(out, &w.name, raw);
@@ -1192,14 +1184,6 @@ impl ShowStmt {
                     .ok_or("SHOW CREATE USER without user")?
                     .restore(out);
             }
-            T::MaskingPolicies => {
-                out.push_str("MASKING POLICIES FOR ");
-                table(out)?;
-                if let Some(w) = &self.where_ {
-                    out.push_str(" WHERE ");
-                    w.restore(out)?;
-                }
-            }
             T::Grants => {
                 out.push_str("GRANTS");
                 if let Some(u) = &self.user {
@@ -1247,23 +1231,11 @@ impl ShowStmt {
             T::Privileges => out.push_str("PRIVILEGES"),
             T::Builtins => out.push_str("BUILTINS"),
             T::ImportJobs => {
-                if self.import_job_raw {
-                    out.push_str("RAW ");
-                }
                 if let Some(id) = self.import_job_id {
                     out.push_str("IMPORT JOB ");
                     out.push_str(&id.to_string());
                 } else {
                     out.push_str("IMPORT JOBS");
-                    like_or_where(out)?;
-                }
-            }
-            T::ImportGroups => {
-                if !self.show_group_key.is_empty() {
-                    out.push_str("IMPORT GROUP ");
-                    string(out, &self.show_group_key);
-                } else {
-                    out.push_str("IMPORT GROUPS");
                     like_or_where(out)?;
                 }
             }
@@ -1368,7 +1340,6 @@ impl ShowStmt {
                     T::PlacementLabels => out.push_str("PLACEMENT LABELS"),
                     T::SessionStates => out.push_str("SESSION_STATES"),
                     T::ReplicaStatus => out.push_str("REPLICA STATUS"),
-                    T::StorageClassTransitions => out.push_str("STORAGE_CLASS TRANSITIONS"),
                     _ => return Err("Unknown ShowStmt type".into()),
                 }
                 like_or_where(out)?;
@@ -2092,7 +2063,6 @@ impl Join {
         match self.tp {
             JoinType::LeftJoin => out.push_str(" LEFT"),
             JoinType::RightJoin => out.push_str(" RIGHT"),
-            JoinType::FullJoin => out.push_str(" FULL OUTER"),
             JoinType::CrossJoin => {}
         }
         if self.straight_join {

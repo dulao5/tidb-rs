@@ -244,7 +244,6 @@ fn expr_has_subquery(e: &ast::Expr) -> bool {
         ast::Expr::Binary(b) => expr_has_subquery(&b.l) || expr_has_subquery(&b.r),
         ast::Expr::Unary(u) => expr_has_subquery(&u.v),
         ast::Expr::FuncCast(c) => expr_has_subquery(&c.expr),
-        ast::Expr::JSONSumCrc32(c) => expr_has_subquery(&c.expr),
         ast::Expr::Paren(inner) => expr_has_subquery(inner),
         ast::Expr::PatternLike(p) => expr_has_subquery(&p.expr) || expr_has_subquery(&p.pattern),
         ast::Expr::PatternRegexp(p) => expr_has_subquery(&p.expr) || expr_has_subquery(&p.pattern),

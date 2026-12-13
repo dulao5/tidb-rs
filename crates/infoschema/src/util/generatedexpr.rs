@@ -87,7 +87,6 @@ impl NameResolver<'_> {
             Expr::Unary(x) => self.accept(&x.v),
             Expr::FuncCall(x) => all(self, &x.args),
             Expr::FuncCast(x) => self.accept(&x.expr),
-            Expr::JSONSumCrc32(x) => self.accept(&x.expr),
             Expr::Paren(x) => self.accept(x),
             Expr::PatternIn(x) => {
                 self.accept(&x.expr)

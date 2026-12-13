@@ -99,7 +99,6 @@ pub(crate) fn ast_expr_any(expr: &ast::Expr, pred: &mut impl FnMut(&ast::Expr) -
         ast::Expr::Unary(u) => ast_expr_any(&u.v, pred),
         ast::Expr::FuncCall(f) => f.args.iter().any(|a| ast_expr_any(a, pred)),
         ast::Expr::FuncCast(c) => ast_expr_any(&c.expr, pred),
-        ast::Expr::JSONSumCrc32(j) => ast_expr_any(&j.expr, pred),
         ast::Expr::Aggregate(a) => {
             a.args.iter().any(|e| ast_expr_any(e, pred))
                 || a.order
