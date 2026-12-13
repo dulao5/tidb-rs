@@ -83,6 +83,9 @@ trait PocAdapterParts {
     fn last_was_new_stack_mut(&mut self) -> &mut bool;
     fn router_mut(&mut self) -> Option<&mut crate::router::Router>;
     fn router_last_engine_is_new(&self) -> bool;
+    /// The current `COM_STMT_PREPARE` failed in the parse of its text or the one-statement
+    /// check ([`crate::parse_prepare_bytes`]), on whichever engine parsed it.
+    fn prepare_text_failed(&self) -> bool;
 }
 
 /// Result of converting a [`StreamingOutcome`] through the shared production adapter.
@@ -207,20 +210,17 @@ fn record_off_mode_parse_error_adapter(
 }
 
 /// Shared production post-`prepare_bytes` state sync: updates `last_was_new_stack` before `?`
-/// error propagation and resets `last_ok` whenever `PREPARE` progressed past Go's
-/// pre-`ResetContextOfStmt` parse/multi-statement error checks (`8115 | 1064 | 1115 | 1273 | 1300`).
+/// error propagation and resets `last_ok` whenever `PREPARE` got past the parse of its text and
+/// the one-statement check (Go `PrepareExec.Next`, `pkg/executor/prepared.go:118-126`, returns
+/// from both before `ResetContextOfStmt`).
 fn finish_prepare_bytes_adapter<T>(
     ctx: &mut impl PocAdapterParts,
     res: Result<T, SqlError>,
 ) -> Result<T, Error> {
     *ctx.last_was_new_stack_mut() = ctx.router_last_engine_is_new();
-    // Errors in `8115 | 1064 | 1115 | 1273 | 1300` fail in Go before `ResetContextOfStmt`,
-    // so prior warnings and `last_ok` stay intact; all other outcomes ran after reset.
-    let reset_last_ok = match &res {
-        Ok(_) => true,
-        Err(e) => !matches!(e.code, 8115 | 1064 | 1115 | 1273 | 1300),
-    };
-    if reset_last_ok {
+    // Decided by where the error came from, not by its code: any parse error (the lexer's
+    // 1367 as much as the grammar's 1064) and 8115 keep the earlier statement's OK info.
+    if res.is_ok() || !ctx.prepare_text_failed() {
         *ctx.last_ok_mut() = OkInfo::default();
     }
     res.map_err(sql_error_to_base)
@@ -1330,6 +1330,12 @@ impl PocAdapterParts for PocSessionCtx {
             .router
             .as_ref()
             .is_some_and(|r| r.last_stmt().engine == Engine::New)
+    }
+    fn prepare_text_failed(&self) -> bool {
+        self.session.router.as_deref().map_or(
+            self.session.state.prepare_text_failed,
+            crate::router::Router::prepare_text_failed,
+        )
     }
 }
 
@@ -5595,6 +5601,8 @@ mod tests {
         stmts: HashMap<u32, Box<dyn PreparedStatement>>,
         next_stmt_id: u32,
         last_parsed_sql_bytes: Option<Arc<[u8]>>,
+        /// `PocState::prepare_text_failed` of the harness's `--new-stack=off` prepare.
+        poc_prepare_text_failed: bool,
     }
 
     impl PocAdapterParts for ParityCtx {
@@ -5622,6 +5630,11 @@ mod tests {
             self.router
                 .as_ref()
                 .is_some_and(|r| r.last_stmt().engine == Engine::New)
+        }
+        fn prepare_text_failed(&self) -> bool {
+            self.router
+                .as_ref()
+                .map_or(self.poc_prepare_text_failed, Router::prepare_text_failed)
         }
     }
 
@@ -5679,6 +5692,7 @@ mod tests {
                 stmts: HashMap::new(),
                 next_stmt_id: 1,
                 last_parsed_sql_bytes: None,
+                poc_prepare_text_failed: false,
             }
         }
 
@@ -5993,6 +6007,7 @@ mod tests {
                 stmt_id = stmt_id.checked_add(1).unwrap_or(1);
             }
             self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+            self.poc_prepare_text_failed = false;
             let res = if let Some(router) = self.router.as_mut() {
                 router.prepare_bytes(&mut self.poc, stmt_id, sql).await
             } else {
@@ -6018,7 +6033,10 @@ mod tests {
                             }
                         }
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        self.poc_prepare_text_failed = true;
+                        Err(e)
+                    }
                 }
             };
             let (info, _raw) = finish_prepare_bytes_adapter(self, res)?;
@@ -6553,6 +6571,129 @@ mod tests {
                     parity_show_warnings(&mut cc, &mut client).await,
                     want_warns,
                     "mode={mode:?} SHOW WARNINGS after {sql}"
+                );
+            }
+        }
+    }
+
+    /// The four sequences Go v8.5.8 was probed with for SQL `PREPARE` and `COM_STMT_PREPARE`
+    /// (#1087, a follow-up of the router's parse errors, #1080). `COM_STMT_PREPARE` fails in the
+    /// parse of its text, or in the one-statement check (8115), before `ResetContextOfStmt`
+    /// (`pkg/executor/prepared.go:118-126`): the earlier warnings stay, the error is not
+    /// appended, and the earlier statement's OK info stays. Which error the parse returns (the
+    /// lexer's 1367 or the grammar's 1064) does not matter. SQL `PREPARE` runs as a statement:
+    /// the context was reset first, and its error is then the only warning.
+    #[tokio::test]
+    async fn prepare_text_errors_keep_the_statement_context_only_for_com_stmt_prepare() {
+        let e1367 = (
+            1367,
+            "22007".to_owned(),
+            "Illegal double '1e500' value found during parsing".to_owned(),
+        );
+        let e1064 = (
+            1064,
+            "42000".to_owned(),
+            "You have an error in your SQL syntax; check the manual that corresponds to your \
+             TiDB version for the right syntax to use line 1 column 13 near \"\" "
+                .to_owned(),
+        );
+        let w1365 = vec![(
+            "Warning".to_owned(),
+            "1365".to_owned(),
+            "Division by 0".to_owned(),
+        )];
+        // No statement leaves OK info on the PoC side in strict mode (the router's own answers
+        // are errors, which clear it), so the test sets one after a PoC-owned statement.
+        let seeded = OkInfo {
+            affected_rows: 7,
+            last_insert_id: 9,
+            warnings: 1,
+            info: "seeded".to_owned(),
+        };
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+            for (text, want) in [("select 1e500", &e1367), ("select 1 from", &e1064)] {
+                // SQL `PREPARE`: the error replaces the warnings.
+                let _ = parity_query(&mut cc, &mut client, "select 1/0")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    parity_query(&mut cc, &mut client, &format!("prepare s from '{text}'"))
+                        .await
+                        .as_ref()
+                        .err(),
+                    Some(want),
+                    "mode={mode:?} SQL PREPARE {text}"
+                );
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    vec![("Error".to_owned(), want.0.to_string(), want.2.clone())],
+                    "mode={mode:?} SHOW WARNINGS after SQL PREPARE {text}"
+                );
+
+                // `COM_STMT_PREPARE`: the warnings stay and the error is not appended.
+                let _ = parity_query(&mut cc, &mut client, "select 1/0")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    parity_prepare(&mut cc, &mut client, text.as_bytes())
+                        .await
+                        .as_ref()
+                        .err(),
+                    Some(want),
+                    "mode={mode:?} COM_STMT_PREPARE {text}"
+                );
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    w1365,
+                    "mode={mode:?} SHOW WARNINGS after COM_STMT_PREPARE {text}"
+                );
+
+                // The OK info after a PoC-owned statement stays too. The PoC answers this
+                // `SET` (with 8048) in both modes.
+                assert_eq!(
+                    parity_query(
+                        &mut cc,
+                        &mut client,
+                        "SET @@session.tx_isolation = 'SERIALIZABLE'",
+                    )
+                    .await
+                    .map_err(|e| e.0),
+                    Err(8048),
+                    "mode={mode:?} PoC-owned statement"
+                );
+                let before = parity_show_warnings(&mut cc, &mut client).await;
+                let pctx = cc
+                    .get_ctx_mut()
+                    .unwrap()
+                    .as_any_mut()
+                    .downcast_mut::<ParityCtx>()
+                    .unwrap();
+                assert!(!pctx.last_was_new_stack, "mode={mode:?} SHOW WARNINGS");
+                pctx.last_ok = seeded.clone();
+                assert_eq!(
+                    parity_prepare(&mut cc, &mut client, text.as_bytes())
+                        .await
+                        .as_ref()
+                        .err(),
+                    Some(want),
+                    "mode={mode:?} COM_STMT_PREPARE {text} after a PoC-owned statement"
+                );
+                let pctx = cc
+                    .get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<ParityCtx>()
+                    .unwrap();
+                assert!(!pctx.last_was_new_stack, "mode={mode:?} {text}");
+                assert_eq!(
+                    pctx.last_ok, seeded,
+                    "mode={mode:?} OK info after COM_STMT_PREPARE {text}"
+                );
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    before,
+                    "mode={mode:?} SHOW WARNINGS after the second COM_STMT_PREPARE {text}"
                 );
             }
         }
