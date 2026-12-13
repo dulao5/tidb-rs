@@ -87,7 +87,23 @@
         "series_only_a",
         "series_only_b"
       ],
-      "reason": "Point gets reach TiKV without a request source, so their series carry another source than Go's leader_external_<stmt> (docs/adr/0006-metrics.md, client-go table): #1106."
+      "match": "source=\"(leader_external_\\w+)?\",.*type=\"Get\"",
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "Prototype point-get client sends no request source (#1106): its Get series carry source=\"\" where Go's carry leader_external_<stmt>."
+    },
+    {
+      "family": "tidb_tikvclient_source_request_seconds",
+      "kinds": [
+        "series_only_a",
+        "series_only_b"
+      ],
+      "match": "source=\"leader_(unknown|external_\\w+)\",.*type=\"Cop\"",
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "Prototype cop path labels its source unknown (#1106): user reads get an empty RequestSource (crates/poc/session/src/lib.rs:2651), which get_request_source turns into unknown (crates/store/src/copr/tikv.rs:341-345), so its Cop series carry leader_unknown where Go's carry leader_external_<stmt>."
     },
     {
       "family": "tidb_session_transaction_statement_num",

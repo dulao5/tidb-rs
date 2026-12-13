@@ -816,7 +816,15 @@ async fn context_forwarding_and_max_ts_no_client_cache() {
     assert!(rec.len() >= 3);
     for (idx, r) in rec.iter().enumerate() {
         assert_eq!(r.priority, kvrpcpb::CommandPri::High as i32, "idx {idx}");
-        assert_eq!(r.request_source, "internal_others_meta_sync", "idx {idx}");
+        // client-go `region_request.go:990-991` calls `patchRequestSource` (`:2147-2169`) on
+        // every request sent through the replica selector: a first attempt, not stale, sends
+        // `<replicaType>_<source>`, and `replicaType` is "leader" for the leader peer
+        // (`replica_selector.go:641-649`). The mock cluster serves every request from the leader
+        // on the first attempt.
+        assert_eq!(
+            r.request_source, "leader_internal_others_meta_sync",
+            "idx {idx}"
+        );
         assert!(r.not_fill_cache, "idx {idx}");
         assert_eq!(r.task_id, 4242, "idx {idx}");
         assert_eq!(r.resource_group_tag, b"tag1", "idx {idx}");
