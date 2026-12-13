@@ -176,6 +176,7 @@ Families Go TiDB v8.5.8 exposes that tidb-rs does not, and why. The metrics pari
 
 | Metric | Type, labels | Go source | Why not |
 |---|---|---|---|
+| `tidb_log_backup_advancer_tick_duration_sec{step}` | histogram, exp(0.01,3,8) | R: `pkg/metrics/log_backup.go:56`; observed in `br/pkg/streamhelper/advancer.go:220` | Not applicable. Each Go TiDB starts the log-backup advancer daemon (`pkg/domain/domain.go:1566`, `:1594-1616`), and the owner of it ticks every 12 s (`br/pkg/streamhelper/daemon/owner_daemon.go:95-96`, `br/pkg/streamhelper/config/command_conf.go:37`), timing each step. A read-only node runs no log-backup advancer (#1011). |
 | `resource_manager_client_token_request_duration{type}` | histogram, exp(0.001,2,13) | PD: `resource_group/controller/metrics.go:87` | Go's resource-control client asks PD for RU tokens and times each request (`success` / `fail`). tidb-rs has no resource-control client: resource control is undecided (#129). |
 | `resource_manager_client_token_request_resource_group{name,resource_group}` | counter | PD: `resource_group/controller/metrics.go:95` | The same client counts token requests per resource group (`controller.go:596`, on the child created at `:803`). Not ported, as above (#129). |
 

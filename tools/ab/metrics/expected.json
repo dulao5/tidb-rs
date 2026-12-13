@@ -86,7 +86,7 @@
       "kinds": [
         "missing_on_b"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
+      "reason": "Not exposed by tidb-rs yet: #1100."
     },
     {
       "family": "tidb_session_transaction_statement_num",
@@ -114,7 +114,7 @@
       "kinds": [
         "missing_on_b"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
+      "reason": "Not exposed by tidb-rs yet: #1100."
     },
     {
       "family": "tidb_domain_infoschema_v2_cache*",
@@ -128,7 +128,7 @@
       "kinds": [
         "missing_on_b"
       ],
-      "reason": "Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); tidb-rs runs no advancer: #1011."
+      "reason": "Not applicable: Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); a read-only node runs no advancer (docs/adr/0006-metrics.md, Not ported)."
     },
     {
       "family": "tidb_server_handle_query_duration_seconds",
