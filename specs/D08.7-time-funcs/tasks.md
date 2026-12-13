@@ -39,7 +39,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 从 D08.3 继承
 
-- [ ] `D08.3-1`（D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 145 个 pb code（`Extract*` 3 个与 `AddDate*` / `SubDate*` 56 个已随 #714 移植，剩余 **86** 个全部为 `Ctor::Base`、`blocked-by:D08.7`）→ **分片消除**：`TIME2`(-6)、`TIME3`(-16)、`TIME4`(-5)、`TIME5`(-7)、`TIME6`(-30)、`TIME7`(-10)、`TIME8`(-12)，合计 `-86`；`distsql_builtin.rs:641` 的 `stubs` 基线从 `237` 递减至 `151`，`TIME8` 完成后在 `distsql_builtin.rs:636` 与 `govec_pushdown.rs:720` 移除 `"(D08.7)"`。
+- [x] `D08.3-1`（D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 145 个 pb code（`Extract*` 3 个与 `AddDate*` / `SubDate*` 56 个已随 #714 移植，剩余 **86** 个全部为 `Ctor::Base`、`blocked-by:D08.7`）→ **分片消除**：`TIME2`(-6)、`TIME3`(-16)、`TIME4`(-5)、`TIME5`(-7)、`TIME6`(-30)、`TIME7`(-10)、`TIME8`(-12)，合计 `-86`；`distsql_builtin.rs:641` 的 `stubs` 基线从 `237` 递减至 `151`（含其他块合入后实际降至 `97`，`D08.7` 桩归零），并在 `distsql_builtin.rs` 与 `govec_pushdown.rs` 移除 `"(D08.7)"`。
 
 ---
 
@@ -124,7 +124,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ---
 
-### TIME5：时间戳与天数算术（`TIMESTAMPADD` / `TIMESTAMPDIFF` / `TIMESTAMP` / `DATEDIFF` / `FROM_DAYS` / `TO_DAYS` / `TO_SECONDS` / `LAST_DAY`）
+### TIME5：时间戳与天数算术（`TIMESTAMPADD` / `TIMESTAMPDIFF` / `TIMESTAMP` / `DATEDIFF` / `FROM_DAYS` / `TO_DAYS` / `TO_SECONDS` / `LAST_DAY`，#1010 / tracker#262 已合入）
 
 - [x] **T5.1 Rust 实现（`crates/expression/src/builtin_time_arith.rs` + `eval/mod.rs`）**
   - 函数类与辅助（48 个 Go 函数：`builtin_time.go` 30、`builtin_time_vec.go` 18）：
@@ -142,15 +142,15 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ### TIME6：`ADDTIME` / `SUBTIME` / `TIMEDIFF`（完整覆盖 `builtin_time_vec_generated.go`）
 
-- [ ] **T6.1 前置 `upstream-pitfall` 裁定确认**
-  - 开立英文 `upstream-pitfall` issue 报告 `builtin_{add,sub}_string_and_{duration,string}.vecEvalString`（`builtin_time_vec_generated.go:353, 451, 994, 1092`）在 `isNull` 后追加 `tc.AppendWarning(nil)` 导致 Go `SHOW WARNINGS` panic 的问题；按维护者指示决定 `go-bug-fixed`（不追加 nil warning，并必要时登记 `docs/testing/rulings.toml`）或处理方案。
-- [ ] **T6.2 Rust 实现（`crates/expression/src/builtin_time_addsub.rs`）**
+- [x] **T6.1 前置 `upstream-pitfall` 裁定确认**
+  - 开立英文 `upstream-pitfall` issue（`#998`）报告 `builtin_{add,sub}_string_and_{duration,string}.vecEvalString`（`builtin_time_vec_generated.go:353, 451, 994, 1092`）在 `isNull` 后追加 `tc.AppendWarning(nil)` 导致 Go 向量路径每行多出一条空 `Warning 1105` 且 `@@warning_count` 翻倍的问题（`SHOW WARNINGS` 不 panic；仅 `govec` warning 序列化会 panic）；登记 `docs/testing/rulings.toml` `R73`（`pending-owner`）交负责人裁定。
+- [x] **T6.2 Rust 实现（`crates/expression/src/builtin_time_addsub.rs`）**
   - 函数类与签名（133 个 Go 函数：`builtin_time.go` 73、**`builtin_time_vec_generated.go` 全部 60 个**）：
     - `addTimeFunctionClass`（11 签名）、`subTimeFunctionClass`（11 签名）、`timeDiffFunctionClass`（含 `getArgEvalTp`，8 签名）；
     - 9 个自由辅助：`getBf4TimeAddSub`、`getFsp4TimeAddSub`、`strDatetimeAddDuration`、`strDurationAddDuration`、`strDatetimeSubDuration`、`strDurationSubDuration`、`calculateTimeDiff`、`calculateDurationTimeDiff`、`convertStringToDuration`；
     - 轻量 `go-dep` `util/parser.{Number,Space0,Char}` 辅助函数（仅 `builtinAddStringAndStringSig` 逐行版用）。
   - 7 个全空签名与 `AddStringAndString` / `SubStringAndString` 用 `#[eval_fn(..., lazy)]` + `ArgsFallback::OwnArgs`（spec §12.2 A 类）；`AddDateAnd*` / `SubDateAnd*` 与 `AddStringAndString` 保持 B 类 `f.vector()` 差异；注册 `ast::AddTime`、`ast::SubTime`、`ast::TimeDiff`。
-- [ ] **T6.3 PB 下推、向量与验收**
+- [x] **T6.3 PB 下推、向量与验收**
   - 重跑 `gen_pb_sigs.py` 消除 **30 个 PB 桩**：`NullTimeDiff` + 7 个 `*TimeDiff` + 11 个 `Add*` + 11 个 `Sub*`（`distsql_builtin.rs` `-30`，`203 -> 173`）。
   - `timefuncs` 追加 `addsubbuild` + `timeclone`；检查 `converge.py` 中 `builtin_time_vec_generated.go` 达到 60/60 完全收拢，在 `UTC` 与 `TZ=America/Sao_Paulo` 通过。
 
@@ -197,7 +197,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
   - 删除 `crates/expr-pushdown/src/distsql_builtin.rs:126` 桩注释中的 `, D08.7` 以及 `distsql_builtin.rs:636` 与 `crates/expr-pushdown/tests/govec_pushdown.rs:720` 中的 `"(D08.7)"`。
   - 在 `crates/planner/tests/govec_rewrite.rs:390` 为 `es::new_eval_context` 设定 0 参 `es::with_current_time(Arc::new(|| Ok(unix(1700000000, 0))))`（对齐 `govec/domains/rewrite.go:176`），并从 `EXPECTED_BLOCKED` 中移除 `("D08.7", ...)`（8 → 0）。
   - `timefuncs` 追加 `clockbuild`（`<clock>` 仅掩码 `tidb_sysdate_is_now = false` 的 `SysDate*` 非 NULL 值；`NOW`/`CURRENT_*`/`UTC_*`/`UNIX_TIMESTAMP()` 通过多组 `stmtTimeUnixNano` 与 TZ 精确比对；覆盖 `TiDB*` 与 `tso` / `SafeTS` 上下文）+ `timeclone`。
-- [ ] **T8.4 D08.7 全块正式闭环**
+- [x] **T8.4 D08.7 全块正式闭环**
   - 运行全量收敛：`python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/expression/src/builtin_time*.rs` 确认 `559/559`（0 missing, 0 extra, 0 duplicated）。
   - 在 `tidb-rs-tracker` 清空 `timefuncs_pending.go`、`go test ./govec -run TestBlockCoverage` 全绿、`parts.py scan --write` 移除 `data/stubs.tsv:84` 的 `D08.7` 行（`-1`）、将 `D08.7` 写入 `data/blocks_done.tsv`。
   - 在 `tidb-rs` 确认 `scripts/check_stub_ratchet.py`（`expr-pushdown: 1` 在第 126 行仍有其余块时保持 `0` 差值）、`check_one_translation.py`、`check_layers.py`、`check_model_mutability.py`、`check_rulings.py` 全绿，并在 `UTC` 与 `TZ=America/Sao_Paulo` 双时区跑通全量测试。

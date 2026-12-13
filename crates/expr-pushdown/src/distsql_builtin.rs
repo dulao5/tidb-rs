@@ -10,7 +10,7 @@
 //!   literal fills the signature's fields beyond `baseBuiltinFunc` ([`Ctor`]). The signature
 //!   is the matching `SigDesc` of tidb-expression (`PORTED`, generated too).
 //! - **Boundary stubs** (`blocked-by`, constitution §4.3): the codes whose signature type
-//!   belongs to a function family that is not ported yet (D08.6 string, D08.7 time, D08.9
+//!   belongs to a function family that is not ported yet (D08.6 string, D08.9
 //!   misc, D08.10 JSON; the generated table names the block of each) return an "is not
 //!   ported yet (<block>)" error. A stub disappears when its family adds its `SigDesc` and
 //!   the table is regenerated.
@@ -123,7 +123,7 @@ fn ported_sig(go: &str, code: i32) -> Option<&'static SigDesc> {
 }
 
 /// The boundary stub of a signature whose family is not ported yet.
-// glue: boundary stub (blocked-by:D08.6, D08.7, D08.9, D08.10; constitution §4.3)
+// glue: boundary stub (blocked-by:D08.6, D08.9, D08.10; constitution §4.3)
 fn not_ported(go: &str, code: i32, block: &str) -> Error {
     Error::plain(format!(
         "signature {go} (pb code {}) is not ported yet ({block})",
@@ -631,13 +631,10 @@ mod gen_tests {
                 scalar_func_sig_string(code)
             );
             assert!(
-                ["D08.6", "D08.7", "D08.9", "D08.10"].contains(&block),
+                ["D08.6", "D08.9", "D08.10"].contains(&block),
                 "{go}: a stub of block {block}"
             );
         }
-        assert_eq!(
-            stubs, 127,
-            "stubs left (update spec §6.1 when this changes)"
-        );
+        assert_eq!(stubs, 97, "stubs left (update spec §6.1 when this changes)");
     }
 }
