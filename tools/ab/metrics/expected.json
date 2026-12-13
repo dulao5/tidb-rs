@@ -77,9 +77,14 @@
     {
       "family": "tidb_tikvclient_txn_cmd_duration_seconds",
       "kinds": [
-        "missing_on_b"
+        "series_only_a",
+        "series_only_b",
+        "count"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) reads TiKV with its own client, not through tidb-store's KVSnapshot / KVTxn, which observe the commands on the new stack (docs/adr/0006-metrics.md, client-go table)."
     },
     {
       "family": "tidb_tikvclient_source_request_seconds",

@@ -791,6 +791,53 @@ static DISTSQL_PARTIAL_NUM: LazyLock<Histogram> = LazyLock::new(|| {
 });
 
 // ---------------------------------------------------------------------------------------------
+// tidb_tikvclient_txn_cmd_duration_seconds (client-go metrics/metrics.go). The other client-go
+// families are recorded by the tikv-client fork; this one is recorded by `tidb-store`, which
+// ports the `KVSnapshot` and `KVTxn` boundary where client-go observes it
+// (docs/adr/0006-metrics.md, decision 4).
+
+static TXN_CMD: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "tikvclient", "txn_cmd_duration_seconds"),
+        "Bucketed histogram of processing time of txn cmds.",
+        exp_buckets(0.0005, 2.0, 29),
+        &["type", "scope"],
+    )
+});
+
+/// The `type` of `tidb_tikvclient_txn_cmd_duration_seconds` (client-go `metrics.Lbl*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnCmd {
+    /// `LblCommit`: `KVTxn.Commit`.
+    Commit,
+    /// `LblRollback`: `KVTxn.Rollback`.
+    Rollback,
+    /// `LblBatchGet`: `KVSnapshot.batchGetKeysByRegions`.
+    BatchGet,
+    /// `LblGet`: `KVSnapshot.Get`.
+    Get,
+    /// `LblLockKeys`: `KVTxn.LockKeys`.
+    LockKeys,
+    /// `LblSharedLockKeys`: `KVTxn.LockKeys` of shared locks.
+    SharedLockKeys,
+}
+
+/// `[type][internal: 0|1]`: the children client-go's `metrics.initShortcuts` creates at start
+/// (`TxnCmdHistogramWith{Commit,Rollback,BatchGet,Get,LockKeys,SharedLockKeys}{General,Internal}`,
+/// `metrics/shortcuts.go:206-217`), indexed by [`TxnCmd`].
+static TXN_CMD_CHILDREN: LazyLock<[[Histogram; 2]; 6]> = LazyLock::new(|| {
+    [
+        "commit",
+        "rollback",
+        "batch_get",
+        "get",
+        "lock_keys",
+        "shared_lock_keys",
+    ]
+    .map(|tp| [GENERAL, "internal"].map(|scope| TXN_CMD.with_label_values(&[tp, scope])))
+});
+
+// ---------------------------------------------------------------------------------------------
 // Statistics (Go pkg/metrics/stats.go & pkg/statistics/handle/cache/internal/metrics/metrics.go).
 
 static STATS_CACHE_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -984,6 +1031,7 @@ fn register_all() {
     LazyLock::force(&STATEMENT_TOTAL);
     LazyLock::force(&DISTSQL_QUERY);
     LazyLock::force(&DISTSQL_PARTIAL_NUM);
+    LazyLock::force(&TXN_CMD_CHILDREN);
     for kind in UNKNOWN_META_KINDS {
         UNKNOWN_METADATA.with_label_values(&[kind]);
     }
@@ -1518,6 +1566,14 @@ pub fn slow_query_cop_wait(process_secs: f64, wait_secs: f64, internal: bool) {
     let [cop, wait] = &*SLOW_QUERY_COP_WAIT_CHILDREN;
     cop[usize::from(internal)].observe(process_secs);
     wait[usize::from(internal)].observe(wait_secs);
+}
+
+/// A transaction command ended: observes its duration in
+/// `tidb_tikvclient_txn_cmd_duration_seconds{type, scope}` (client-go `TxnCmdHistogramWith*`;
+/// `scope` = `internal` when the request source is internal, client-go `IsInternal`). The time
+/// is in seconds (Go `time.Since(start).Seconds()`).
+pub fn txn_cmd_duration(cmd: TxnCmd, internal: bool, secs: f64) {
+    TXN_CMD_CHILDREN[cmd as usize][usize::from(internal)].observe(secs);
 }
 
 /// A prepared statement was executed without a cached plan (Go `plan_cache.go`:

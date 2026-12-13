@@ -359,6 +359,19 @@ pub fn get_request_source(r: &tidb_kv::context::RequestSource) -> String {
     label_list.join("_")
 }
 
+/// client-go `util.IsInternalRequest`.
+// go-l3: ADR-0008 client-go util IsInternalRequest
+pub fn is_internal_request(source: &str) -> bool {
+    source.starts_with("internal")
+}
+
+/// client-go `util.IsRequestSourceInternal`: a source with neither type set is `unknown`, so
+/// not internal, whatever its `request_source_internal` says.
+// go-l3: ADR-0008 client-go util IsRequestSourceInternal
+pub fn is_request_source_internal(r: &tidb_kv::context::RequestSource) -> bool {
+    is_internal_request(&get_request_source(r))
+}
+
 /// client-go `TimeDetail.MergeFromTimeDetail`.
 // go-l3: ADR-0008 client-go util TimeDetail.MergeFromTimeDetail
 pub fn merge_from_time_detail(
