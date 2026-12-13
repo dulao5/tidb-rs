@@ -84,9 +84,10 @@
     {
       "family": "tidb_tikvclient_source_request_seconds",
       "kinds": [
-        "missing_on_b"
+        "series_only_a",
+        "series_only_b"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1100."
+      "reason": "client-go prefixes the request source with the replica-read kind (leader_, retry_leader_..., internal/locate/region_request.go:2147) before the RPC; the fork labels the unprefixed source (docs/adr/0006-metrics.md, client-go table): #1101."
     },
     {
       "family": "tidb_session_transaction_statement_num",
@@ -108,13 +109,6 @@
         "tidb-rs"
       ],
       "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) does not observe it; the new stack does, per command (docs/adr/0006-metrics.md, metric table)."
-    },
-    {
-      "family": "tidb_sli_tikv_read_throughput",
-      "kinds": [
-        "missing_on_b"
-      ],
-      "reason": "Not exposed by tidb-rs yet: #1100."
     },
     {
       "family": "tidb_domain_infoschema_v2_cache*",

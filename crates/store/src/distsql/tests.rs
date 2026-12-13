@@ -889,6 +889,79 @@ async fn test_update_cop_runtime_stats() {
     sr.close().unwrap();
 }
 
+/// Go `selectResult.updateCopRuntimeStats` (select_result.go:629-634) observes the read SLI
+/// of each cop response with processed keys or KV read time: a small read (at most 20 keys,
+/// under 1 MiB) in `tidb_sli_tikv_small_read_duration`, a larger one in
+/// `tidb_sli_tikv_read_throughput`; a response with neither observes nothing.
+#[tokio::test]
+async fn update_cop_runtime_stats_observes_the_read_sli() {
+    fn sli_count(family: &str) -> u64 {
+        let series = format!("tidb_sli_{family}_count ");
+        tidb_metrics::gather_text()
+            .lines()
+            .find_map(|l| l.strip_prefix(series.as_str()))
+            .map_or(0, |v| v.parse().unwrap())
+    }
+    let small = || sli_count("tikv_small_read_duration");
+    let large = || sli_count("tikv_read_throughput");
+    let stats = |keys: i64, size: i64, kv_read_ns: i64| CopRuntimeStats {
+        cop_exec_details: CopExecDetails {
+            callee_address: "callee".to_owned(),
+            scan_detail: ScanDetail {
+                processed_keys: keys,
+                processed_keys_size: size,
+                ..Default::default()
+            },
+            time_detail: TimeDetail {
+                kv_read_wall_time: kv_read_ns,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        copr_cache_hit: false,
+    };
+    let (small0, large0) = (small(), large());
+
+    let subsets = [
+        stats(5, 500, 2_000_000),
+        stats(100, 4 << 20, 1_000_000_000),
+        stats(0, 0, 0),
+    ]
+    .into_iter()
+    .map(|st| {
+        let mut sub = build_mock_subsets(1, 1, true).pop().unwrap().unwrap();
+        sub.stats = Some(st);
+        Ok(sub)
+    })
+    .collect();
+    let (resp, _, _) = ScriptedResponse::new(subsets);
+    let mut dctx = default_test_dctx();
+    dctx.runtime_stats_coll = Some(Arc::new(RuntimeStatsColl::default()));
+    dctx.client = Some(SingleRespClient::new(Box::new(resp)));
+    let ft = vec![int64_field_type(); 4];
+    let mut sr = select_with_runtime_stats(
+        &Context::background(),
+        Arc::new(dctx),
+        &Request::default(),
+        ft.clone(),
+        vec![],
+        1234,
+    )
+    .await
+    .unwrap();
+    let mut chk = new_chunk_with_capacity(&ft, 4);
+    loop {
+        sr.next(&Context::background(), &mut chk).await.unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+    }
+    sr.close().unwrap();
+
+    assert_eq!(small(), small0 + 1);
+    assert_eq!(large(), large0 + 1);
+}
+
 // Dedicated Rust test: Drop without Close closes underlying response, zeros mem_tracker,
 // and does NOT register runtime stats (N3 §3.5).
 #[tokio::test]
