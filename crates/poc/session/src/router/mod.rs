@@ -623,6 +623,9 @@ pub struct Router {
     /// the PoC's warning list (#512) is cleared at the end of the command, so a SHOW
     /// WARNINGS that goes to the PoC does not show an older statement's warnings.
     poc_warnings_stale: bool,
+    /// The current `COM_STMT_PREPARE` failed in the parse of its text or the one-statement
+    /// check ([`crate::parse_prepare_bytes`]), before Go's `ResetContextOfStmt`.
+    prepare_text_failed: bool,
     /// The connection's id, for the route trace ([`trace`]).
     conn_id: u64,
     /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
@@ -813,6 +816,7 @@ impl Router {
             closed: Vec::new(),
             stmt_ended: false,
             poc_warnings_stale: false,
+            prepare_text_failed: false,
             conn_id: 0,
             upgrade_guard: None,
         };
@@ -909,6 +913,12 @@ impl Router {
     /// The previous statement's state as last recorded (§4.5).
     pub fn last_stmt(&self) -> &LastStmtInfo {
         &self.last
+    }
+
+    /// The last `COM_STMT_PREPARE` failed in the parse of its text or the one-statement check,
+    /// before Go's `ResetContextOfStmt` (`pkg/executor/prepared.go:118-126`).
+    pub fn prepare_text_failed(&self) -> bool {
+        self.prepare_text_failed
     }
 
     /// The new stack.
@@ -2205,6 +2215,7 @@ impl Router {
     ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
         self.new.refresh_info_schema();
         self.ensure_globals();
+        self.prepare_text_failed = false;
         let r = self.prepare_inner_bytes(poc, stmt_id, sql).await;
         self.stmt_ended = true;
         self.end_of_command(poc);
@@ -2237,7 +2248,8 @@ impl Router {
         }
         let opts = self.parse_options();
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let stmt = crate::parse_prepare_bytes(sql, &opts)?;
+        let stmt = crate::parse_prepare_bytes(sql, &opts)
+            .inspect_err(|_| self.prepare_text_failed = true)?;
         self.flush_set_var_hint_restore().await;
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): the PoC cannot prepare
         // writes, so 1792 comes at PREPARE when the PoC owns the transaction. Inside a new-stack

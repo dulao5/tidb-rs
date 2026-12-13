@@ -384,6 +384,7 @@ impl Factory {
             set_applied: 0,
             txn: None,
             new_in_txn: false,
+            prepare_text_failed: false,
             reopen: Reopen {
                 factory: self.clone(),
                 info: info.clone(),
@@ -594,6 +595,9 @@ struct PocState {
     /// statement (`SET`, `SHOW WARNINGS`) so `PocState::set` enforces MySQL `1568` and avoids
     /// advancing `tx_isolation_one_shot` while a new-stack transaction remains open.
     new_in_txn: bool,
+    /// The current `COM_STMT_PREPARE` (`--new-stack=off`) failed in the parse of its text or
+    /// the one-statement check ([`parse_prepare_bytes`]), before Go's `ResetContextOfStmt`.
+    prepare_text_failed: bool,
 }
 
 /// What `COM_RESET_CONNECTION` opens a new session with (Go's `handleResetConnection` calls
@@ -2712,6 +2716,7 @@ impl Session {
     ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
         self.state.stmt.stmt_type = None;
         self.state.stmt.show_warnings = false;
+        self.state.prepare_text_failed = false;
         match RouterGuard::take(&mut self.router) {
             None => self
                 .state
@@ -3161,7 +3166,8 @@ impl PocState {
         // warnings stay.
         let opts = self.parse_options()?;
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let stmt = parse_prepare_bytes(sql, &opts)?;
+        let stmt =
+            parse_prepare_bytes(sql, &opts).inspect_err(|_| self.prepare_text_failed = true)?;
         // A write in a read-only transaction (D05.4 spec §6.2): the prototype cannot prepare
         // a write, so its 1792 comes at PREPARE (Go's at EXECUTE; spec §6.5).
         let lowered = match self.txn_write_error(&stmt).map_or_else(
@@ -3979,9 +3985,11 @@ async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<
     .await
 }
 
-/// Parses a `COM_STMT_PREPARE` raw-byte payload matching Go `pkg/executor/prepared.go:121-123`:
+/// Parses a `COM_STMT_PREPARE` raw-byte payload matching Go `pkg/executor/prepared.go:118-123`:
 /// empty (`0`) and multi-statement (`> 1`) payloads return `8115 (HY000): Can not prepare
-/// multiple statements` (`ErrPrepareMulti`), preserving raw-byte `1064`/`1300` parse errors.
+/// multiple statements` (`ErrPrepareMulti`), preserving raw-byte parse errors. Both checks come
+/// before Go's `ResetContextOfStmt` (`prepared.go:126`): a caller records that its error came
+/// from here, and [`server_driver`]'s prepare adapter keeps the earlier statement's state.
 pub(crate) fn parse_prepare_bytes(
     sql: &[u8],
     opts: &tidb_parser::ParseOptions,
