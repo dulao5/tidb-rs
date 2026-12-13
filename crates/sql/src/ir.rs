@@ -790,7 +790,7 @@ impl Lowerer<'_> {
                 if !v.is_system {
                     return Err(unsupported("user variables"));
                 }
-                if v.value.is_some() || v.is_instance {
+                if v.value.is_some() {
                     return Err(unsupported("this variable expression"));
                 }
                 Expr::SysVar {
@@ -853,9 +853,6 @@ impl Lowerer<'_> {
                 });
                 continue;
             }
-            if v.is_instance {
-                return Err(unsupported("SET INSTANCE"));
-            }
             let value = match &v.value {
                 ast::Expr::Value(val) => literal(&val.datum)
                     .map(SetValue::Literal)
@@ -904,7 +901,7 @@ impl Lowerer<'_> {
                 if !v.is_system {
                     return Err(unsupported("user variables"));
                 }
-                if v.value.is_some() || v.is_instance {
+                if v.value.is_some() {
                     return Err(unsupported("this variable expression"));
                 }
                 ShowExpr::SysVar {

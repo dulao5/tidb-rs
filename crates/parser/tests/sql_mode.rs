@@ -310,19 +310,13 @@ fn no_backslash_escapes() {
     else {
         panic!("expected PatternLike");
     };
-    assert_eq!(
-        (like_explicit.escape, like_explicit.escape_explicit),
-        (b'\\', true)
-    );
+    assert_eq!(like_explicit.escape, b'\\');
     let Expr::PatternLike(like_default) =
         first_select_expr(r"SELECT 'a_b' LIKE 'a\_b'", ModeNoBackslashEscapes)
     else {
         panic!("expected PatternLike");
     };
-    assert_eq!(
-        (like_default.escape, like_default.escape_explicit),
-        (b'\\', false)
-    );
+    assert_eq!(like_default.escape, b'\\');
 
     // `@'...'` and `@@'...'` preserve backslashes under NO_BACKSLASH_ESCAPES.
     let Expr::Variable(var) = first_select_expr(r"SELECT @'a\nb'", ModeNoBackslashEscapes) else {

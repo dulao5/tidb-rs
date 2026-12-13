@@ -490,14 +490,11 @@ impl Expr {
                     (false, true) => " NOT ILIKE ",
                 });
                 p.pattern.restore_ctx(out, raw)?;
-                if p.escape_explicit && p.escape != b'\\' {
+                // Go: `escape := string(n.Escape); if escape != "\\" { ... }` -- a byte
+                // converted as a rune, so the byte 0 is written too.
+                if p.escape != b'\\' {
                     out.push_str(" ESCAPE ");
-                    if p.escape == 0 {
-                        string_ctx(out, "", raw);
-                    } else {
-                        // Go: ctx.WriteString(string(n.Escape)) -- a byte converted as a rune
-                        string_ctx(out, &char::from(p.escape).to_string(), raw);
-                    }
+                    string_ctx(out, &char::from(p.escape).to_string(), raw);
                 }
                 Ok(())
             }
@@ -938,13 +935,7 @@ impl VariableExpr {
         if self.is_system {
             out.push_str("@@");
             if self.explicit_scope {
-                out.push_str(if self.is_global {
-                    "GLOBAL"
-                } else if self.is_instance {
-                    "INSTANCE"
-                } else {
-                    "SESSION"
-                });
+                out.push_str(if self.is_global { "GLOBAL" } else { "SESSION" });
                 out.push('.');
             }
         } else {
@@ -1063,13 +1054,7 @@ impl VariableAssignment {
         }
         if self.is_system {
             out.push_str("@@");
-            out.push_str(if self.is_global {
-                "GLOBAL"
-            } else if self.is_instance {
-                "INSTANCE"
-            } else {
-                "SESSION"
-            });
+            out.push_str(if self.is_global { "GLOBAL" } else { "SESSION" });
             out.push('.');
         } else if self.name != SET_NAMES && self.name != SET_CHARSET {
             out.push('@');

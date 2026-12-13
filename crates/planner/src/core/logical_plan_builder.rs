@@ -1524,7 +1524,6 @@ impl<'ast> PlanBuilder<'ast> {
                 })),
                 not: false,
                 escape: b'\\',
-                escape_explicit: false,
                 is_like: true,
             }));
             let mut repl = ColReplacements::new();

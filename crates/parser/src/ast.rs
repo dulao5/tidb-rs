@@ -442,13 +442,11 @@ impl FromNode for VectorElementType {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LikeEscapeSpec {
     pub escape: Vec<u8>,
-    pub explicit: bool,
 }
 impl FromNode for LikeEscapeSpec {
     fn from_node(_: Node) -> Self {
         LikeEscapeSpec {
             escape: b"\\".to_vec(),
-            explicit: false,
         }
     }
 }
@@ -629,7 +627,6 @@ pub struct PatternLikeOrIlikeExpr {
     pub pattern: Expr,
     pub not: bool,
     pub escape: u8,
-    pub escape_explicit: bool,
     pub is_like: bool,
 }
 impl FromNode for PatternLikeOrIlikeExpr {
@@ -639,7 +636,6 @@ impl FromNode for PatternLikeOrIlikeExpr {
             pattern: Expr::default(),
             not: false,
             escape: b'\\',
-            escape_explicit: false,
             is_like: true,
         }
     }
@@ -711,7 +707,6 @@ pub struct CompareSubqueryExpr {
 pub struct VariableExpr {
     pub name: String,
     pub is_global: bool,
-    pub is_instance: bool,
     pub is_system: bool,
     pub explicit_scope: bool,
     pub value: Option<Expr>,
@@ -1041,7 +1036,6 @@ pub struct SetStmt {
 pub struct VariableAssignment {
     pub name: String,
     pub value: Expr,
-    pub is_instance: bool,
     pub is_global: bool,
     pub is_system: bool,
     /// `ExtendValue`: the collation of `SET NAMES cs COLLATE co`.
@@ -1698,7 +1692,6 @@ where
         (Expr::PatternLike(x), Expr::PatternLike(y)) => {
             x.not == y.not
                 && x.escape == y.escape
-                && x.escape_explicit == y.escape_explicit
                 && x.is_like == y.is_like
                 && expression_deep_equal_with(&x.expr, &y.expr, resolve_a)
                 && expression_deep_equal_with(&x.pattern, &y.pattern, resolve_a)
@@ -1734,7 +1727,6 @@ where
         (Expr::Variable(x), Expr::Variable(y)) => {
             x.name == y.name
                 && x.is_global == y.is_global
-                && x.is_instance == y.is_instance
                 && x.is_system == y.is_system
                 && x.explicit_scope == y.explicit_scope
                 && opt_expr_deep_equal(x.value.as_ref(), y.value.as_ref(), resolve_a)
