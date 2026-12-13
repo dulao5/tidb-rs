@@ -34,6 +34,9 @@ TYPES = {
     # Go v8.5.8: a string (the ESCAPE literal, or "\\" when absent). Kept as raw bytes (the
     # literal may be a non-UTF-8 byte).
     "LikeOrIlikeEscapeOpt": "Box<LikeEscapeSpec>",
+    # Go: no value; the action of `SelectStmtFromDualTable` reads its offset (`yyS[yypt-1].offset`),
+    # the start of FROM, which the value carries here.
+    "FromDual": "usize",
 }
 
 A = {}
@@ -69,11 +72,17 @@ act("SelectStmtBasic", "selectKwd SelectStmtOpts SelectStmtFieldList HavingClaus
     }""")
 act("SelectStmtFromDualTable", "SelectStmtBasic FromDual WhereClauseOptional", """{
         let mut st = $1;
-        // goyacc: lastEnd := yyS[yypt-1].offset - 1  ($2 is FromDual: a nonterminal, so its offset
-        // is only known through $span arithmetic -> keep the Field's own span instead)
+        // goyacc: lastEnd := yyS[yypt-1].offset - 1, one byte before FROM ($2, the start of FROM).
+        // The text keeps the space and comments before FROM except that byte, untrimmed.
+        if let Some(last) = st.fields.fields.last_mut() {
+            if last.expr.is_some() && last.as_name.o.is_empty() {
+                last.text = Some(Span::new(last.offset, $2 - 1));
+            }
+        }
         if let Some(w) = $3 { st.where_ = Some(w); }
         st
     }""")
+act("FromDual", "from dual", "tok_span(&$1).start()")
 act("SelectStmtFromTable",
     "SelectStmtBasic from TableRefsClause WhereClauseOptional SelectStmtGroup HavingClause WindowClauseOptional", """{
         let mut st = $1;

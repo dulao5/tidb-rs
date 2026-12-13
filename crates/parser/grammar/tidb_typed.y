@@ -2864,8 +2864,13 @@ SelectStmtBasic -> Box<SelectStmt>:
 SelectStmtFromDualTable -> Box<SelectStmt>:
     SelectStmtBasic FromDual WhereClauseOptional { {
         let mut st = $1;
-        // goyacc: lastEnd := yyS[yypt-1].offset - 1  ($2 is FromDual: a nonterminal, so its offset
-        // is only known through $span arithmetic -> keep the Field's own span instead)
+        // goyacc: lastEnd := yyS[yypt-1].offset - 1, one byte before FROM ($2, the start of FROM).
+        // The text keeps the space and comments before FROM except that byte, untrimmed.
+        if let Some(last) = st.fields.fields.last_mut() {
+            if last.expr.is_some() && last.as_name.o.is_empty() {
+                last.text = Some(Span::new(last.offset, $2 - 1));
+            }
+        }
         if let Some(w) = $3 { st.where_ = Some(w); }
         st
     } }
@@ -3001,8 +3006,8 @@ WithList -> Box<WithClause>:
 CommonTableExpr -> Box<CommonTableExpression>:
     Identifier IdentListWithParenOpt as SubSelect { Box::new(CommonTableExpression { name: CIStr::new($1), col_name_list: $2, query: $4, is_recursive: false }) }
   ;
-FromDual -> ():
-    from dual { () }
+FromDual -> usize:
+    from dual { tok_span(&$1).start() }
   ;
 WindowClauseOptional -> Vec<WindowSpec>:
      { Vec::new() }
