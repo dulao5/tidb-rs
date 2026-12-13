@@ -107,6 +107,35 @@ fn command_labels_follow_go() {
     assert_eq!(command_label(0x1f), "31");
 }
 
+/// Go `sieveStatusHookImpl` (`pkg/infoschema/metrics.go`) over the families of
+/// `pkg/metrics/infoschema.go:38-58`.
+#[test]
+fn infoschema_v2_cache_metrics_match_go() {
+    let m = InfoSchemaV2CacheMetrics::new();
+    m.hit();
+    m.hit();
+    m.miss();
+    m.set_size(2048);
+    m.set_limit(1 << 40);
+
+    let text = gather_text();
+    for want in [
+        "# HELP tidb_domain_infoschema_v2_cache infoschema cache v2 hit, evict and miss number",
+        "# TYPE tidb_domain_infoschema_v2_cache counter",
+        r#"tidb_domain_infoschema_v2_cache{type="evict"} 0"#,
+        r#"tidb_domain_infoschema_v2_cache{type="hit"} 2"#,
+        r#"tidb_domain_infoschema_v2_cache{type="miss"} 1"#,
+        "# HELP tidb_domain_infoschema_v2_cache_size infoschema cache v2 size",
+        "# TYPE tidb_domain_infoschema_v2_cache_size gauge",
+        "tidb_domain_infoschema_v2_cache_size 2048",
+        "# HELP tidb_domain_infoschema_v2_cache_limit infoschema cache v2 limit",
+        "# TYPE tidb_domain_infoschema_v2_cache_limit gauge",
+        "tidb_domain_infoschema_v2_cache_limit 1.099511627776e+12",
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}
+
 #[test]
 fn domain_and_schema_lease_metrics_match_go() {
     lease_expire_time_set(1_700_000_045.0);
