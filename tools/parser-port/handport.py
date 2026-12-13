@@ -32,7 +32,7 @@ TYPES = {
     "RolenameComposed": "Box<AuthRoleIdentity>",
     "RolenameWithoutIdent": "Box<AuthRoleIdentity>",
     # Go v8.5.8: a string (the ESCAPE literal, or "\\" when absent). Kept as raw bytes (the
-    # literal may be a non-UTF-8 byte) plus whether ESCAPE was written (`escape_explicit`).
+    # literal may be a non-UTF-8 byte).
     "LikeOrIlikeEscapeOpt": "Box<LikeEscapeSpec>",
 }
 
@@ -364,12 +364,9 @@ act("SimpleExpr", "paramMarker", "param_marker(&$1, p)")
 act("LimitOption", "paramMarker", "param_marker(&$1, p)")
 act("SystemVariable", "doubleAtIdentifier", """{
         let mut v = at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase();
-        let (mut is_global, mut is_instance, mut explicit_scope) = (false, false, true);
+        let (mut is_global, mut explicit_scope) = (false, true);
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
-            v = r.to_string();
-        } else if let Some(r) = v.strip_prefix("@@instance.") {
-            is_instance = true;
             v = r.to_string();
         } else if let Some(r) = v.strip_prefix("@@session.") {
             v = r.to_string();
@@ -379,7 +376,7 @@ act("SystemVariable", "doubleAtIdentifier", """{
             v = r.to_string();
             explicit_scope = false;
         }
-        Expr::Variable(Box::new(VariableExpr { name: v, is_global, is_instance, is_system: true, explicit_scope, value: None }))
+        Expr::Variable(Box::new(VariableExpr { name: v, is_global, is_system: true, explicit_scope, value: None }))
     }""")
 act("UserVariable", "singleAtIdentifier",
     "Expr::Variable(Box::new(VariableExpr { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), ..Default::default() }))")
@@ -433,12 +430,12 @@ for kind, is_like in [("LikeOrNotOp", "true"), ("IlikeOrNotOp", "false")]:
         // goyacc: else if len(escape) == 0 { escape = "\\\\" }
         let escape = spec.escape.first().copied().unwrap_or(b'\\\\');
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
-            expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: %s,
+            expr: $1, pattern: $3, not: !$2, escape, is_like: %s,
         }))
     }""" % is_like)
-act("LikeOrIlikeEscapeOpt", "", "Box::new(LikeEscapeSpec { escape: b\"\\\\\".to_vec(), explicit: false })")
+act("LikeOrIlikeEscapeOpt", "", "Box::new(LikeEscapeSpec { escape: b\"\\\\\".to_vec() })")
 act("LikeOrIlikeEscapeOpt", "escape stringLit",
-    "Box::new(LikeEscapeSpec { escape: tok_string_datum($lexer, &$2).into_str_bytes().unwrap_or_default(), explicit: true })")
+    "Box::new(LikeEscapeSpec { escape: tok_string_datum($lexer, &$2).into_str_bytes().unwrap_or_default() })")
 act("PredicateExpr", "BitExpr RegexpOrNotOp SimpleExpr",
     "Expr::PatternRegexp(Box::new(PatternRegexpExpr { expr: $1, pattern: $3, not: !$2 }))")
 act("PredicateExpr", "BitExpr memberof '(' SimpleExpr ')'", "call(JSON_MEMBER_OF, vec![$1, $4])")
@@ -1007,12 +1004,9 @@ for syms, fields in [("VariableName EqOrAssignmentEq SetExpr", "name: $1, value:
         "Box::new(VariableAssignment { %s, is_system: true, ..Default::default() })" % fields)
 act("VariableAssignment", "doubleAtIdentifier EqOrAssignmentEq SetExpr", """{
         let mut v = at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase();
-        let (mut is_global, mut is_instance) = (false, false);
+        let mut is_global = false;
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
-            v = r.to_string();
-        } else if let Some(r) = v.strip_prefix("@@instance.") {
-            is_instance = true;
             v = r.to_string();
         } else if let Some(r) = v.strip_prefix("@@session.") {
             v = r.to_string();
@@ -1021,7 +1015,7 @@ act("VariableAssignment", "doubleAtIdentifier EqOrAssignmentEq SetExpr", """{
         } else if let Some(r) = v.strip_prefix("@@") {
             v = r.to_string();
         }
-        Box::new(VariableAssignment { name: v, value: $3, is_global, is_instance, is_system: true, ..Default::default() })
+        Box::new(VariableAssignment { name: v, value: $3, is_global, is_system: true, ..Default::default() })
     }""")
 act("VariableAssignment", "singleAtIdentifier EqOrAssignmentEq Expression",
     "Box::new(VariableAssignment { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), value: $3, ..Default::default() })")

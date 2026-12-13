@@ -1407,7 +1407,7 @@ PredicateExpr -> Expr:
         // goyacc: else if len(escape) == 0 { escape = "\\" }
         let escape = spec.escape.first().copied().unwrap_or(b'\\');
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
-            expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: true,
+            expr: $1, pattern: $3, not: !$2, escape, is_like: true,
         }))
     } }
   | BitExpr IlikeOrNotOp SimpleExpr LikeOrIlikeEscapeOpt { {
@@ -1419,7 +1419,7 @@ PredicateExpr -> Expr:
         // goyacc: else if len(escape) == 0 { escape = "\\" }
         let escape = spec.escape.first().copied().unwrap_or(b'\\');
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
-            expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: false,
+            expr: $1, pattern: $3, not: !$2, escape, is_like: false,
         }))
     } }
   | BitExpr RegexpOrNotOp SimpleExpr { Expr::PatternRegexp(Box::new(PatternRegexpExpr { expr: $1, pattern: $3, not: !$2 })) }
@@ -1431,8 +1431,8 @@ RegexpSym -> String:
   | rlike { tok_text($lexer, &$1) }
   ;
 LikeOrIlikeEscapeOpt -> Box<LikeEscapeSpec>:
-     %prec empty { Box::new(LikeEscapeSpec { escape: b"\\".to_vec(), explicit: false }) }
-  | escape stringLit { Box::new(LikeEscapeSpec { escape: tok_string_datum($lexer, &$2).into_str_bytes().unwrap_or_default(), explicit: true }) }
+     %prec empty { Box::new(LikeEscapeSpec { escape: b"\\".to_vec() }) }
+  | escape stringLit { Box::new(LikeEscapeSpec { escape: tok_string_datum($lexer, &$2).into_str_bytes().unwrap_or_default() }) }
   ;
 Field -> Box<SelectField>:
     '*' %prec '*' { Box::new(SelectField { wild_card: Some(Box::new(WildCardField::default())), ..Default::default() }) }
@@ -3591,12 +3591,9 @@ VariableAssignment -> Box<VariableAssignment>:
   | local VariableName EqOrAssignmentEq SetExpr { Box::new(VariableAssignment { name: $2, value: $4, is_system: true, ..Default::default() }) }
   | doubleAtIdentifier EqOrAssignmentEq SetExpr { {
         let mut v = at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase();
-        let (mut is_global, mut is_instance) = (false, false);
+        let mut is_global = false;
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
-            v = r.to_string();
-        } else if let Some(r) = v.strip_prefix("@@instance.") {
-            is_instance = true;
             v = r.to_string();
         } else if let Some(r) = v.strip_prefix("@@session.") {
             v = r.to_string();
@@ -3605,7 +3602,7 @@ VariableAssignment -> Box<VariableAssignment>:
         } else if let Some(r) = v.strip_prefix("@@") {
             v = r.to_string();
         }
-        Box::new(VariableAssignment { name: v, value: $3, is_global, is_instance, is_system: true, ..Default::default() })
+        Box::new(VariableAssignment { name: v, value: $3, is_global, is_system: true, ..Default::default() })
     } }
   | singleAtIdentifier EqOrAssignmentEq Expression { Box::new(VariableAssignment { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), value: $3, ..Default::default() }) }
   | names CharsetName { Box::new(VariableAssignment { name: SET_NAMES.into(), value: val_nocs(Datum::Str($2)), ..Default::default() }) }
@@ -3656,12 +3653,9 @@ Variable -> Expr:
 SystemVariable -> Expr:
     doubleAtIdentifier { {
         let mut v = at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase();
-        let (mut is_global, mut is_instance, mut explicit_scope) = (false, false, true);
+        let (mut is_global, mut explicit_scope) = (false, true);
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
-            v = r.to_string();
-        } else if let Some(r) = v.strip_prefix("@@instance.") {
-            is_instance = true;
             v = r.to_string();
         } else if let Some(r) = v.strip_prefix("@@session.") {
             v = r.to_string();
@@ -3671,7 +3665,7 @@ SystemVariable -> Expr:
             v = r.to_string();
             explicit_scope = false;
         }
-        Expr::Variable(Box::new(VariableExpr { name: v, is_global, is_instance, is_system: true, explicit_scope, value: None }))
+        Expr::Variable(Box::new(VariableExpr { name: v, is_global, is_system: true, explicit_scope, value: None }))
     } }
   ;
 UserVariable -> Expr:

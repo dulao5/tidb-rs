@@ -465,7 +465,6 @@ fn like_escape_preserves_single_non_utf8_byte() {
     .expect("1-byte non-UTF-8 ESCAPE under utf8mb4 must succeed");
     if let Expr::PatternLike(pl) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
         assert_eq!(pl.escape, 0xff);
-        assert!(pl.escape_explicit);
     } else {
         panic!("expected PatternLike");
     }
@@ -475,7 +474,6 @@ fn like_escape_preserves_single_non_utf8_byte() {
         .expect("1-byte non-UTF-8 ESCAPE under latin1 must succeed");
     if let Expr::PatternLike(pl) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
         assert_eq!(pl.escape, 0xe9);
-        assert!(pl.escape_explicit);
     } else {
         panic!("expected PatternLike");
     }
