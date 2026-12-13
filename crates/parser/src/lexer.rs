@@ -572,6 +572,7 @@ impl<'a> Lexer<'a> {
                 code: sql_err.code,
                 scan: None,
                 raw_msg: None,
+                class: tidb_base::terror::ClassParser,
             };
             if self.sql_mode.has_strict_mode() && self.client_enc.tp() == self.conn_enc.tp() {
                 // Lazy strict 1300: emit `t.invalid` with attached diagnostic; the LR driver
@@ -620,6 +621,7 @@ impl<'a> Lexer<'a> {
                 code: sql_err.code,
                 scan: None,
                 raw_msg: None,
+                class: tidb_base::terror::ClassParser,
             });
         }
         self.push_val(
@@ -749,6 +751,7 @@ impl<'a> Lexer<'a> {
                     code: 0,
                     scan: None,
                     raw_msg: None,
+                    class: tidb_base::terror::ClassParser,
                 });
                 return false;
             }
@@ -761,6 +764,7 @@ impl<'a> Lexer<'a> {
             code: tidb_base::mysql::ErrWarnOptimizerHintWrongPos,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
         false
     }
@@ -1082,6 +1086,7 @@ impl<'a> Lexer<'a> {
                     code: tidb_base::mysql::ErrIllegalValueForType,
                     scan: None,
                     raw_msg: None,
+                    class: tidb_base::terror::ClassTypes,
                 };
                 self.push_val(t.invalid, start, TokenValue::InvalidError(diag));
                 return Ok(());
@@ -1096,8 +1101,55 @@ impl<'a> Lexer<'a> {
         {
             tok = t.dec_lit;
         }
-        self.push(tok, start);
+        if tok == t.dec_lit {
+            self.push_dec_lit(start);
+        } else {
+            self.push(tok, start);
+        }
         Ok(())
+    }
+
+    /// toDecimal (`pkg/parser/yy_parser.go:319-331`) with the parser driver's `ast.NewDecimal`
+    /// (`pkg/types/parser_driver/value_expr.go:47-54`, `MyDecimal.FromString`): a literal whose
+    /// integer part has more digits than `MyDecimal` holds (9 words of 9 digits) is
+    /// `ErrOverflow`, so `toDecimal` appends the warning `ErrTruncatedWrongValue` ("DECIMAL",
+    /// the overflowed decimal) and the token's value is `mysql.DefaultDecimal`. The overflowed
+    /// decimal keeps the last 81 integer digits and no fraction (`FromString` with the word
+    /// counts of `fixWordCntError`), and `String()` drops its leading zeros. Any other
+    /// literal `FromString` takes (it can only truncate the fraction, which `NewDecimal`
+    /// ignores) keeps its text; the planner makes the `MyDecimal` from it.
+    // go: pkg/parser/yy_parser.go toDecimal L2 (the parser crate has no MyDecimal: FromString's overflow test and the overflowed value are restated on the digits)
+    fn push_dec_lit(&mut self, start: usize) {
+        let t = self.tt.t;
+        // types.wordBufLen * types.digitsPerWord.
+        const MAX_INT_DIGITS: usize = 9 * 9;
+        let lit = &self.s[start..self.p];
+        let digits_int = lit.iter().take_while(|b| b.is_ascii_digit()).count();
+        if !self.convert_tokens || digits_int <= MAX_INT_DIGITS {
+            self.push(t.dec_lit, start);
+            return;
+        }
+        let kept = &lit[digits_int - MAX_INT_DIGITS..digits_int];
+        let kept = match kept.iter().position(|&b| b != b'0') {
+            Some(i) => std::str::from_utf8(&kept[i..]).unwrap_or("0"),
+            None => "0",
+        };
+        self.warnings.push(Diagnostic {
+            msg: crate::ctx::tidb_message(
+                tidb_base::mysql::ErrTruncatedWrongValue,
+                tidb_base::go_args!["DECIMAL", kept.to_owned()],
+            ),
+            pos: start,
+            code: tidb_base::mysql::ErrTruncatedWrongValue,
+            scan: None,
+            raw_msg: None,
+            class: tidb_base::terror::ClassTypes,
+        });
+        self.push_val(
+            t.dec_lit,
+            start,
+            TokenValue::Str(tidb_base::mysql::DefaultDecimal.to_owned()),
+        );
     }
 
     /// A `Scanner.Errorf` error that `Scanner.Lex` appends while it converts a literal, with
@@ -1115,6 +1167,7 @@ impl<'a> Lexer<'a> {
                 offset: self.p,
             }),
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         };
         self.push_val(self.tt.t.invalid, start, TokenValue::InvalidError(diag));
     }
@@ -1145,6 +1198,7 @@ impl<'a> Lexer<'a> {
                         code: tidb_base::errno::ErrParse,
                         scan: None,
                         raw_msg: None,
+                        class: tidb_base::terror::ClassParser,
                     };
                     toks[i].id = self.tt.t.invalid;
                     toks[i].val_idx = self.arena.push(TokenValue::InvalidError(diag));

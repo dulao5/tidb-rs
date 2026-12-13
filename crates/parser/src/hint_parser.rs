@@ -446,6 +446,7 @@ impl<'a> HintScanner<'a> {
             code,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
     }
 
@@ -456,6 +457,7 @@ impl<'a> HintScanner<'a> {
             code,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
     }
 
@@ -484,6 +486,7 @@ impl<'a> HintScanner<'a> {
             code: ErrParse,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         }
     }
 

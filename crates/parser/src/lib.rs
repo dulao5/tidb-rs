@@ -788,19 +788,31 @@ pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
     (tidb_base::errno::ErrParse, msg)
 }
 
-/// Formats a [`ParseError`] into a normalized `ClassParser` [`tidb_base::Error`].
+/// The `terror` class of the error a [`ParseError`] is: the class of a coded diagnostic (see
+/// [`Diagnostic::class`]), otherwise `ClassParser` (`ErrParse`, `ErrSyntax`).
+// glue: the terror class of the error Go's parser returns
+pub fn parse_error_class(err: &ParseError) -> tidb_base::terror::ErrClass {
+    match err {
+        ParseError::Semantic(d) if d.code != 0 => d.class,
+        _ => tidb_base::terror::ClassParser,
+    }
+}
+
+/// Formats a [`ParseError`] into a normalized [`tidb_base::Error`] of its class
+/// ([`parse_error_class`]).
 // glue: shared ParseError -> tidb_base::Error converter for tidb-server and poc-session
 pub fn format_parse_error(sql: &str, err: &ParseError) -> tidb_base::Error {
     let (code, msg) = format_parse_error_parts(sql, err);
-    tidb_base::terror::ClassParser.synthesize(code, msg)
+    parse_error_class(err).synthesize(code, msg)
 }
 
-/// Formats a [`ParseError`] over raw SQL bytes into a normalized `ClassParser` [`tidb_base::Error`]
-/// preserving arbitrary non-UTF-8 `near` bytes (matching Go `SQLError`).
+/// Formats a [`ParseError`] over raw SQL bytes into a normalized [`tidb_base::Error`] of its
+/// class ([`parse_error_class`]), preserving arbitrary non-UTF-8 `near` bytes (matching Go
+/// `SQLError`).
 // glue: shared raw-bytes ParseError -> tidb_base::Error converter for tidb-server and tidb-executor
 pub fn format_parse_error_bytes(sql: &[u8], err: &ParseError) -> tidb_base::Error {
     let (code, msg) = format_parse_error_parts_bytes(sql, err);
-    tidb_base::terror::ClassParser.synthesize(code, msg)
+    parse_error_class(err).synthesize(code, msg)
 }
 
 #[cfg(test)]

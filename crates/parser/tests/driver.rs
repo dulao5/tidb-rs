@@ -49,6 +49,7 @@ fn action_error_aborts_with_position() {
             code: 1221,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         })
     );
     // TableName with an invalid schema name.
@@ -60,6 +61,7 @@ fn action_error_aborts_with_position() {
             code: 1102,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         })
     );
 }
@@ -76,6 +78,7 @@ fn charset_and_collation_actions_carry_their_code() {
             code: 1115,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         })
     );
     assert!(matches!(
@@ -92,6 +95,7 @@ fn charset_and_collation_actions_carry_their_code() {
             code: 1115,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         })
     );
     // A known introducer without a legacy collation (Go's TestUnderscoreCharset) and
@@ -213,6 +217,7 @@ fn misplaced_optimizer_hint_warns() {
         code: 8066,
         scan: None,
         raw_msg: None,
+        class: tidb_base::terror::ClassParser,
     };
     assert_eq!(warns("select 1 from /*+ test1() */ t"), vec![wrong_pos]);
     assert_eq!(
@@ -248,6 +253,7 @@ fn misplaced_optimizer_hint_warns() {
             code: 0,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         }]
     );
 }

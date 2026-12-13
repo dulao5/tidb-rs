@@ -884,7 +884,7 @@ pub fn parse_hints_set(
 ) -> Result<(HintsSet, Stmt, Vec<Error>), Error> {
     let opts = ParseOptions::default().with_charsets("utf8mb4", charset, collation);
     let parsed = parse(sql, &opts).map_err(|e| match e {
-        tidb_parser::ParseError::Semantic(d) => ClassParser.synthesize(d.code, d.msg),
+        tidb_parser::ParseError::Semantic(d) => d.class.synthesize(d.code, d.msg),
         other => ClassParser.synthesize(1064, other.to_string()),
     })?;
     if parsed.stmts.len() != 1 {
@@ -896,7 +896,7 @@ pub fn parse_hints_set(
     let warns: Vec<Error> = parsed
         .warnings
         .into_iter()
-        .map(|w| ClassParser.synthesize(w.code, w.msg))
+        .map(|w| w.class.synthesize(w.code, w.msg))
         .collect();
 
     let mut hs = collect_hint(&stmt);
