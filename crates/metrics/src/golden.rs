@@ -306,6 +306,14 @@ pub const TIDB: &[GoMetric] = &[
         Some((0.0005, 2.0, 29)),
         "R:pkg/metrics/distsql.go:38",
     ),
+    // A client-go family that `tidb-store` records, not the fork (CLIENT below).
+    m(
+        "tidb_tikvclient_txn_cmd_duration_seconds",
+        Histogram,
+        &["type", "scope"],
+        Some((0.0005, 2.0, 29)),
+        "CG:metrics/metrics.go:163",
+    ),
     // client_golang's process collector (prometheus/client_golang v1.23.2).
     m(
         "process_start_time_seconds",

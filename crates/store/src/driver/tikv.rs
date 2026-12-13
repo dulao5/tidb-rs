@@ -45,6 +45,7 @@ use tidb_kv::context::RequestSource;
 use tidb_kv::copr::ResourceGroupTagBuilder;
 use tidb_kv::kv::{BatchGetOption, GetOption, KvFuture, Oracle, TsFuture, ValueEntry};
 use tidb_kv::{Context, Key};
+use tidb_metrics::TxnCmd;
 use tidb_runtime::KillCancel;
 use tikv_client::proto::{kvrpcpb, metapb};
 use tikv_client::{
@@ -555,17 +556,20 @@ impl KVTxn {
     /// `Commit`: an invalid transaction is `ErrInvalidTxn`; otherwise the transaction is
     /// closed and, its MemDB being empty, the committer has no mutation and returns at once
     /// (`committer.mutations.Len() == 0`). There are no pessimistic locks to roll back: the
-    /// read-only node takes none.
+    /// read-only node takes none. A valid transaction's commit is observed in
+    /// `TxnCmdHistogramWithCommit*` (txn.go:753-760, deferred after the valid check).
     // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.Commit
     pub async fn commit(&mut self, _ctx: &Context) -> Result<(), TiKVError> {
-        end_txn(&mut self.valid)
+        end_txn_observed(&mut self.valid, &self.snapshot.opts, TxnCmd::Commit)
     }
 
     /// `Rollback`: an invalid transaction is `ErrInvalidTxn`; otherwise it is closed. There
-    /// is no committer (no pessimistic locks, no pipelined flush) to clean up.
+    /// is no committer (no pessimistic locks, no pipelined flush) to clean up. A valid
+    /// transaction's rollback is observed in `TxnCmdHistogramWithRollback*` (txn.go:896,
+    /// 945-949).
     // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.Rollback
     pub fn rollback(&mut self) -> Result<(), TiKVError> {
-        end_txn(&mut self.valid)
+        end_txn_observed(&mut self.valid, &self.snapshot.opts, TxnCmd::Rollback)
     }
 }
 
@@ -582,6 +586,56 @@ fn end_txn(valid: &mut bool) -> Result<(), TiKVError> {
     }
     *valid = false;
     Ok(())
+}
+
+/// `Commit` / `Rollback` of a transaction without mutations, with their observation: an
+/// invalid transaction fails before the clock starts (txn.go:732-734, 870-872); a valid one is
+/// closed ([`end_txn`]) and observed in `TxnCmdHistogramWith<cmd>{Internal,General}`, the
+/// scope by `KVTxn.isInternal` (txn.go:982-984: the request source it shares with its
+/// snapshot, txn.go:230). `opts` are the snapshot's.
+// go-l3: ADR-0008 client-go txnkv/transaction KVTxn.isInternal (with the observation of Commit / Rollback)
+fn end_txn_observed(
+    valid: &mut bool,
+    opts: &parking_lot::Mutex<SnapshotOptions>,
+    cmd: TxnCmd,
+) -> Result<(), TiKVError> {
+    if !*valid {
+        return end_txn(valid);
+    }
+    let _observe = TxnCmdObserver::start(opts, cmd);
+    end_txn(valid)
+}
+
+/// The deferred `TxnCmdHistogramWith<cmd>{Internal,General}.Observe(time.Since(start).Seconds())`
+/// of client-go's `KVSnapshot.Get`, `batchGetKeysByRegions`, `KVTxn.Commit` and
+/// `KVTxn.Rollback`: a drop guard, so the observation runs on every return, errors included,
+/// as Go's `defer` does. The scope is read when it runs (`KVSnapshot.IsInternal` /
+/// `KVTxn.isInternal` inside the deferred function), from the snapshot's request source.
+// glue: drop guard of client-go's deferred txn command observation
+struct TxnCmdObserver<'a> {
+    opts: &'a parking_lot::Mutex<SnapshotOptions>,
+    cmd: TxnCmd,
+    start: std::time::Instant,
+}
+
+impl<'a> TxnCmdObserver<'a> {
+    // glue: drop guard constructor (Go `defer func(start time.Time) {...}(time.Now())`)
+    fn start(opts: &'a parking_lot::Mutex<SnapshotOptions>, cmd: TxnCmd) -> Self {
+        TxnCmdObserver {
+            opts,
+            cmd,
+            start: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for TxnCmdObserver<'_> {
+    // glue: drop guard body (the deferred observation)
+    fn drop(&mut self) {
+        let internal =
+            crate::copr::tikv::is_request_source_internal(&self.opts.lock().request_source);
+        tidb_metrics::txn_cmd_duration(self.cmd, internal, self.start.elapsed().as_secs_f64());
+    }
 }
 
 /// `txnsnapshot.NewTiKVSnapshot` / `SetSnapshotTS`'s sanity check.
@@ -926,6 +980,8 @@ impl KVSnapshot {
         options: &[GetOption],
     ) -> Result<ValueEntry, TiKVError> {
         let return_commit_ts = options.contains(&GetOption::ReturnCommitTS);
+        // snapshot.go:707-713: the deferred `TxnCmdHistogramWithGet*` observation.
+        let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::Get);
         self.check_supported()?;
         let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
@@ -980,6 +1036,11 @@ impl KVSnapshot {
         if keys.is_empty() {
             return Ok(m);
         }
+        // snapshot.go:463-469: `batchGetKeysByRegions`' deferred `TxnCmdHistogramWithBatchGet*`
+        // observation, reached once there are keys to read (snapshot.go:277-279). Its
+        // region-error retries call it again (`:662`, `snapshot_async.go:211`); the fork
+        // retries inside `batch_get`, so this observes once per call.
+        let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::BatchGet);
         self.check_supported()?;
         let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
@@ -1516,6 +1577,72 @@ mod tests {
         let o = TxnOptions::default();
         assert!(o.txn_scope.is_empty() && o.start_ts.is_none());
         assert_eq!(GlobalTxnScope, "global");
+    }
+
+    /// The `_count` of `tidb_tikvclient_txn_cmd_duration_seconds{type, scope}`.
+    fn txn_cmd_count(tp: &str, scope: &str) -> u64 {
+        let series = format!(
+            r#"tidb_tikvclient_txn_cmd_duration_seconds_count{{scope="{scope}",type="{tp}"}} "#
+        );
+        let text = tidb_metrics::gather_text();
+        text.lines()
+            .find_map(|l| l.strip_prefix(series.as_str()))
+            .map_or(0, |v| v.parse().unwrap())
+    }
+
+    fn snapshot_options(internal: bool, tp: &str) -> parking_lot::Mutex<SnapshotOptions> {
+        let mut o = SnapshotOptions::default();
+        o.request_source.request_source_internal = internal;
+        o.request_source.request_source_type = tp.to_owned();
+        parking_lot::Mutex::new(o)
+    }
+
+    /// client-go `KVTxn.Commit` / `Rollback` observe a valid transaction's command once, in
+    /// the scope of its request source (txn.go:753-760, 896, 945-949); an invalid
+    /// transaction's `ErrInvalidTxn` is returned before the clock starts and is not observed.
+    #[test]
+    fn commit_and_rollback_observe_a_valid_transaction_once() {
+        let commit_general = || txn_cmd_count("commit", "general");
+        let rollback_internal = || txn_cmd_count("rollback", "internal");
+        let (commits, rollbacks) = (commit_general(), rollback_internal());
+
+        let user = snapshot_options(false, "Select");
+        let mut valid = true;
+        end_txn_observed(&mut valid, &user, TxnCmd::Commit).unwrap();
+        assert!(!valid);
+        assert_eq!(commit_general(), commits + 1);
+        end_txn_observed(&mut valid, &user, TxnCmd::Commit).unwrap_err();
+        assert_eq!(commit_general(), commits + 1);
+
+        let internal = snapshot_options(true, "stats");
+        let mut valid = true;
+        end_txn_observed(&mut valid, &internal, TxnCmd::Rollback).unwrap();
+        assert_eq!(rollback_internal(), rollbacks + 1);
+        end_txn_observed(&mut valid, &internal, TxnCmd::Rollback).unwrap_err();
+        assert_eq!(rollback_internal(), rollbacks + 1);
+    }
+
+    /// The deferred observation of `KVSnapshot.Get` / `batchGetKeysByRegions` runs on an
+    /// early error return too, and reads the scope when it runs: a request source with no
+    /// type is `unknown`, so not internal (client-go `IsRequestSourceInternal`).
+    #[test]
+    fn txn_cmd_observer_observes_on_error_return_with_the_scope_at_return() {
+        let get_general = || txn_cmd_count("get", "general");
+        let batch_get_internal = || txn_cmd_count("batch_get", "internal");
+        let (gets, batch_gets) = (get_general(), batch_get_internal());
+
+        let opts = snapshot_options(true, "");
+        let read = |opts: &parking_lot::Mutex<SnapshotOptions>, cmd| -> Result<(), TiKVError> {
+            let _observe = TxnCmdObserver::start(opts, cmd);
+            Err(TiKVError::NotExist)?;
+            Ok(())
+        };
+        read(&opts, TxnCmd::Get).unwrap_err();
+        assert_eq!(get_general(), gets + 1);
+
+        opts.lock().request_source.request_source_type = "stats".to_owned();
+        read(&opts, TxnCmd::BatchGet).unwrap_err();
+        assert_eq!(batch_get_internal(), batch_gets + 1);
     }
 
     #[test]

@@ -44,6 +44,9 @@ was advertised (`--advertise-status-port`, default 0), but nothing listened.
    - The protocol, session and distsql crates record into it.
    - Our tikv-client fork records the client families (branch `tidb-rs/metrics`, feature
      `client-go-metrics`, off by default; the fork's own `stats.rs` metrics are unchanged).
+   - One exception: `tidb_tikvclient_txn_cmd_duration_seconds` is defined in `tidb-metrics`
+     and recorded by `tidb-store`. client-go observes it at the `KVSnapshot` / `KVTxn`
+     boundary, and that boundary is ported in this repo (ADR-0008), not in the fork (#1011).
    - `tidb_kv::TsFuture` records PD's TSO wait split.
 5. **Hot path.**
    - Every series a statement touches is a pre-resolved child: an `Arc` to a histogram or
@@ -160,6 +163,7 @@ the series: **faithful** = Go's semantics; **approx** = close, with the differen
 | `region_cache_operations_total{type,result}` | counter | `:312`; `metrics/shortcuts.go:280-292` | faithful: `get_region_when_miss`, `get_region_by_id`, `get_store` (`ok`/`err`) on PD loads, and `invalidate_region_from_cache` `ok`. |
 | `load_region_cache_seconds{type}` | histogram, exp(0.0001,2,20) | `:329` | faithful: duration of successful PD loads, same types. |
 | `lock_resolver_actions_total{type}` | counter | `:215`; `txnkv/txnlock/lock_resolver.go` | approx: `resolve`, `expired`, `not_expired`, `wait_expired`, `query_txn_status`(`_committed`/`_rolled_back`), `query_check_secondary_locks`, `query_resolve_locks`, `resolve_async_commit`, `batch_resolve`, at the fork's equivalent steps. |
+| `txn_cmd_duration_seconds{type,scope}` | histogram, exp(0.0005,2,29) | `:163`; children created at start in `metrics/shortcuts.go:206-217`; observed in `txnkv/txnsnapshot/snapshot.go:707-713` (`get`), `:463-469` (`batch_get`), `txnkv/transaction/txn.go:753-760` (`commit`), `:896,945-949` (`rollback`) | approx: recorded by `tidb-store` (decision 4) at the same points, `scope` by client-go's `IsRequestSourceInternal`. `batch_get`: client-go observes again for each region-error retry of the remaining keys (`snapshot.go:662`, `snapshot_async.go:211`); the fork retries inside one `batch_get` call, so tidb-rs observes once per call. `lock_keys` / `shared_lock_keys` are created but never observed: the read-only node has no `KVTxn.LockKeys` (`txn.go:1338-1346`). |
 | `replica_selector_failure_counter{type}` | counter | `:664` | faithful: a child is created and counted only when the fork's replica selector fails (`exhausted`, `invalid` or `stale_store`), so, as in client-go, the family is not exposed before the first failure (client-rust#129). |
 
 ### PD client (PD:)
