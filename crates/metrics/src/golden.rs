@@ -265,6 +265,13 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/session.go:130",
     ),
     m(
+        "tidb_session_transaction_statement_num",
+        Histogram,
+        &["txn_mode", "type", "scope"],
+        Some((1.0, 2.0, 16)),
+        "R:pkg/metrics/session.go:117",
+    ),
+    m(
         "tidb_executor_statement_total",
         Counter,
         &["type", "db", "resource_group"],

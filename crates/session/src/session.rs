@@ -1109,6 +1109,9 @@ impl SessCtx {
                     "tidb_disable_txn_auto_retry" => disable_txn_auto_retry,
                 );
             }
+            // recordOnTransactionExecution (`session.go:839-841`, `:4369-4403`): the
+            // transaction's duration and its statement count.
+            let counter = self.vars.state.txn_ctx.statement_count;
             let dur = create_time
                 .and_then(|ct| SystemTime::now().duration_since(ct).ok())
                 .unwrap_or_default();
@@ -1120,6 +1123,12 @@ impl SessCtx {
                 } else {
                     tidb_metrics::TxnEnd::Abort
                 },
+                is_internal,
+            );
+            tidb_metrics::transaction_statement_num(
+                counter,
+                is_pessimistic,
+                err.is_ok(),
                 is_internal,
             );
             if let Err(e) = &err

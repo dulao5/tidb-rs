@@ -65,16 +65,23 @@
     {
       "family": "tidb_session_transaction_statement_num",
       "kinds": [
-        "missing_on_b"
+        "missing_on_b",
+        "series_only_a"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) does not observe it; the new stack does, at commit (docs/adr/0006-metrics.md, metric table)."
     },
     {
       "family": "tidb_server_query_statement_processed_keys",
       "kinds": [
         "missing_on_b"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) does not observe it; the new stack does, per command (docs/adr/0006-metrics.md, metric table)."
     },
     {
       "family": "tidb_sli_tikv_read_throughput",
