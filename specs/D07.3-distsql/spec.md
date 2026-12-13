@@ -147,7 +147,7 @@ tracker `data/func_blocks.tsv` 中 D07.3 共 **118 个函数**，分布在 3 个
 | **`RunawayChecker`** | N10（未定） | `runaway/checker.go:179-222` 的 `BeforeCopRequest` 会改写 `OverridePriority`、`MaxExecutionDurationMs`、切换 `ResourceGroupName`、返回错误 8253，COOLDOWN 还会把并发度压到 1（`coprocessor.go:229`），配置了 runaway 规则时用户可见且改请求字节；Go 中 `SetFromSessionVars` 直接读 `dctx.RunawayChecker`（由 `ExecStmt.Exec` 经 `Domain.RunawayManager` 汇总资源组配置与 `QUERY WATCH`） | N10 尚未定稿：在 `DistSQLContext` 增设 `has_runaway_rule: bool`（由 `SessionCore::get_dist_sql_ctx` 按当前资源组是否存在 runaway 配置填充），`SetFromSessionVars` 见到 `has_runaway_rule == true` 返回 `blocked("N10", ...)`（宪章第五条）；`QUERY WATCH` 规则在 `Domain`/`DDL`/`D06.5` 层已围栏，不通过 `SetFromSessionVars` 检测（§5、§7 第 8 条） |
 | `stmtstats.KvExecCounter` | D14.2（Top SQL） | Top SQL 不记录（ROADMAP §3） | `WithSQLKvExecCounterInterceptor` 为 L2 空操作（§7 第 6 条） |
 | `telemetry.CurrentCoprCacheHitRatio*` / `telemetryStoreBatched*` | X（`pkg/telemetry`） | 遥测包全属 X，不移植 | 省略遥测计数（§7 第 9 条） |
-| `tikvmetrics.ObserveReadSLI` | client-go metrics（N9） | client-rust 无对应 SLI 指标 | 省略（§7 第 10 条） |
+| `tikvmetrics.ObserveReadSLI` | client-go metrics（N9） | client-rust 分叉已移植（`client-rust#132`，`tikv_client::metrics::observe_read_sli`） | 已接入：`update_cop_runtime_stats` 按 Go 的输入调用（§7 第 10 条，#1100） |
 | `execdetails.MergeTiFlashRUConsumption` | DEF.MPP（`crates/execdetails/src/clientgo.rs:20` 已明确不移植） | TiFlash RU 汇总 | TiFlash 分支归 DEF.MPP，不走此路径 |
 | `metrics.DistSQLPartialCountHistogram` | D14.1 | `crates/metrics/src/lib.rs` 尚缺 `tidb_distsql_partial_num` | 随第 1 部分在 `tidb-metrics` 中补注册 |
 
@@ -583,7 +583,7 @@ pub trait SelectResult: Send {
    **进展（#864，D14.2 spec §4）**：`StatementContext.GetResourceGroupTagger` 已照 Go 带上 SQL digest 与 plan digest（#416 第 1、2 条）；govec `request_builder` 的全字节比对（第 3 条）尚未做，#416 仍开着。
 8. **`RunawayChecker`（N10 未定，遇到资源组规则时返回 `blocked("N10", ...)`）**（`request_builder.go:373`）：Go 中 `runaway/checker.go:179-222` 的 `BeforeCopRequest` 会改写 `OverridePriority`、`MaxExecutionDurationMs`、切换 `ResourceGroupName` 并可能返回错误 8253，COOLDOWN 还会把并发度压到 1（`coprocessor.go:229`），配置了 runaway 规则时对用户与发往 TiKV 的请求字节均可见。N10 决定前由 `SessionCore::get_dist_sql_ctx` 在每条语句构造/缓存 `DistSQLContext` 时计算一次 `has_runaway_rule: bool`（直接读会话已绑定的资源组配置标志，无 runaway 配置的常规语句零额外查找开销；`QUERY WATCH` 已在 `D06.5`/`N10` DDL/Domain 层围栏），`SetFromSessionVars` 见到 `true` 返回 `blocked("N10", ...)`（不静默忽略，宪章第五条）。
 9. **遥测计数器省略**（`select_result.go:59-63, 375-403, 754-756`）：`pkg/telemetry` 属 X，不移植。
-10. **`tikvmetrics.ObserveReadSLI` 与 `EventCb` 省略**（`select_result.go:629-634`、`distsql.go:69-77, 83`）：client-rust 无 ReadSLI 指标；`trxevents` 回调未移植（D07.2 §6.3 第 10 条已在 `handleLockErr` 中直接打 debug 日志）。
+10. **`EventCb` 省略**（`distsql.go:69-77, 83`）：`trxevents` 回调未移植（D07.2 §6.3 第 10 条已在 `handleLockErr` 中直接打 debug 日志）。`tikvmetrics.ObserveReadSLI`（`select_result.go:629-634`）原先因 client-rust 无 ReadSLI 指标而省略，现已接入：`update_cop_runtime_stats` 在 `ProcessedKeys > 0` 或 `KvReadWallTime > 0` 时以 `ProcessedKeys`、`KvReadWallTime` 秒数、`ProcessedKeysSize` 调用分叉的 `observe_read_sli`（`client-rust#132`，#1100）。
 11. **failpoint 与测试 hook 不移植**（`distsql.go:63-65, 89-100`、`request_builder.go:77-82, 105-110`、`select_result.go:525-529`）：测试钩子，不移植；`tracing.StartRegionEx`（`distsql.go:59-60`）属 Go runtime trace，不移植。
 12. **`VerifyTxnScope` 返回 `Result<bool, Error>` 并在命中 placement bundle 时返回边界桩错误**（`request_builder.go:766-780`）：见 §4.9、§5（L2）。
 13. **`backoffSleep` 与 `visitPhysicalTableID` 遍历顺序确定**（`select_result.go:1129`、`request_builder.go:445`）：Go 遍历 map 顺序随机；Rust 用 `BTreeMap` / `BTreeSet` 按键序/表 ID 升序输出（`M-MAPORDER`）。

@@ -3,7 +3,8 @@
 //! - Stalled first scan page RPC exceeding `TiKVClientReadTimeout` fails locally within the
 //!   policy timeout (`1s` Probe) rather than waiting 30s/60s over `BatchCommands` or unary gRPC;
 //! - `MetaReadPolicy::retry_budgeted` retries within `schema_lease` and recovers on attempt 2;
-//! - Every scan request carries `PriorityHigh` and `"internal_others"` (`InternalTxnMeta`) plus
+//! - Every scan request carries `PriorityHigh` and `"internal_others"` (`InternalTxnMeta`, sent as
+//!   `"leader_internal_others"` after client-go's `patchRequestSource`) plus
 //!   `max_execution_duration_ms` matching `MetaReadTier`;
 //! - Shared `SafePointCache` (`9006`) fails fast as non-retryable under
 //!   `MetaReadPolicy::is_retryable_meta_error`.
@@ -496,13 +497,17 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
     // `ScanRequest` keeps the default 60s `ReadTimeoutMedium` on the wire while `KVStreamScanner`
     // enforces `MetaReadTier::Probe` / `FullLoad` locally per attempt (attempt 1 succeeded while
     // attempt 0's mock RPC was still blocked on `gate_rx`).
+    //
+    // On the wire the source carries client-go's `patchRequestSource` prefix
+    // (`internal/locate/region_request.go:990-991`, `:2147-2169`): each attempt is a new
+    // first-try request to the leader peer (`replica_selector.go:641-649`), so `leader_`.
     let recorded = state.recorded_scans.lock().clone();
     assert_eq!(recorded.len(), 2);
     assert_eq!(
         recorded[0],
         RecordedScan {
             priority: kvrpcpb::CommandPri::High as i32,
-            request_source: "internal_others".to_owned(),
+            request_source: "leader_internal_others".to_owned(),
             max_execution_duration_ms: 60_000,
         }
     );
@@ -510,7 +515,7 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
         recorded[1],
         RecordedScan {
             priority: kvrpcpb::CommandPri::High as i32,
-            request_source: "internal_others".to_owned(),
+            request_source: "leader_internal_others".to_owned(),
             max_execution_duration_ms: 60_000,
         }
     );

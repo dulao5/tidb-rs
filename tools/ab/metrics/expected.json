@@ -89,9 +89,26 @@
     {
       "family": "tidb_tikvclient_source_request_seconds",
       "kinds": [
-        "missing_on_b"
+        "series_only_a",
+        "series_only_b"
       ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
+      "match": "source=\"(leader_external_\\w+)?\",.*type=\"Get\"",
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "Prototype point-get client sends no request source (#1106): its Get series carry source=\"\" where Go's carry leader_external_<stmt>."
+    },
+    {
+      "family": "tidb_tikvclient_source_request_seconds",
+      "kinds": [
+        "series_only_a",
+        "series_only_b"
+      ],
+      "match": "source=\"leader_(unknown|external_\\w+)\",.*type=\"Cop\"",
+      "rounds": [
+        "tidb-rs"
+      ],
+      "reason": "Prototype cop path labels its source unknown (#1106): user reads get an empty RequestSource (crates/poc/session/src/lib.rs:2651), which get_request_source turns into unknown (crates/store/src/copr/tikv.rs:341-345), so its Cop series carry leader_unknown where Go's carry leader_external_<stmt>."
     },
     {
       "family": "tidb_session_transaction_statement_num",
@@ -115,13 +132,6 @@
       "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) does not observe it; the new stack does, per command (docs/adr/0006-metrics.md, metric table)."
     },
     {
-      "family": "tidb_sli_tikv_read_throughput",
-      "kinds": [
-        "missing_on_b"
-      ],
-      "reason": "Not exposed by tidb-rs yet: #1011."
-    },
-    {
       "family": "tidb_domain_infoschema_v2_cache*",
       "kinds": [
         "missing_on_b",
@@ -138,7 +148,7 @@
       "kinds": [
         "missing_on_b"
       ],
-      "reason": "Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); tidb-rs runs no advancer: #1011."
+      "reason": "Not applicable: Go's log-backup advancer ticks every 12 s in the background (br/pkg/streamhelper/config/command_conf.go:37); a read-only node runs no advancer (docs/adr/0006-metrics.md, Not ported)."
     },
     {
       "family": "tidb_server_handle_query_duration_seconds",

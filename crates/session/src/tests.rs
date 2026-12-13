@@ -799,7 +799,7 @@ fn a_statement_written_to_the_slow_log_observes_its_cop_times() {
     let store = MockStore::new(10);
     let mut s = session(&store);
     let stmt = compile(&mut s, "SELECT a FROM t", 2);
-    // The WRITE_SLOW_QUERY hint: written whatever the threshold.
+    // The WRITE_SLOW_LOG hint: written whatever the threshold.
     s.vars_mut().stmt_ctx_mut().stmt_hints.write_slow_log = true;
     block_on(s.core.get_stmt_read_ts()).unwrap();
     let mut rs = block_on(run_stmt(&mut s, stmt)).unwrap().expect("rows");

@@ -840,7 +840,18 @@ impl SelectResultInner {
             return Ok(());
         }
 
-        // N9: tikvmetrics.ObserveReadSLI has no client-rust counterpart (spec §7 item 10).
+        // select_result.go:629-634: the read SLI of the cop response (the fork's port of
+        // client-go `metrics.ObserveReadSLI`, client-rust#132).
+        let (scan, time) = (
+            &cop_stats.cop_exec_details.scan_detail,
+            &cop_stats.cop_exec_details.time_detail,
+        );
+        if scan.processed_keys > 0 || time.kv_read_wall_time > 0 {
+            let read_keys = scan.processed_keys;
+            let read_time = tidb_base::gostd::time::duration_seconds(time.kv_read_wall_time);
+            let read_size = scan.processed_keys_size as f64;
+            tikv_client::metrics::observe_read_sli(read_keys as u64, read_time, read_size);
+        }
 
         if self.stats.is_none() {
             let mut st = SelectResultRuntimeStats {
