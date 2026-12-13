@@ -174,7 +174,7 @@
       "rounds": [
         "strict"
       ],
-      "reason": "The first EXECUTE of a prepared statement counts as a plan cache hit under strict: #1015."
+      "reason": "The plan cache is shared by sessions (instance-level, on by default) where Go v8.5.8 defaults to a per-session cache, so a new session's first EXECUTE of a statement the warm-up already ran is a hit, not a miss (specs/exceptions/A3-plan-cache/spec.md, section 4 item 9, decision 1; ruling R14)."
     }
   ]
 }
