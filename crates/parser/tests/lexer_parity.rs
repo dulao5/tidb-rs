@@ -328,3 +328,98 @@ fn number_followed_by_a_dot_or_e_that_is_not_a_float() {
         ("select 1e", "select `1e`"),
     ]);
 }
+
+/// The digester after a bare `@@` (and `@@global.`, `@@session.`, `@@local.`): Go's digester
+/// calls `scan`, where `startWithAt` (`lexer.go:641-679`) returns the next character as the
+/// token without reading it, with an empty `lit` (the token 0 at the end of the input), so the
+/// digester writes an empty word and then the character again. The parser still rejects these
+/// statements with 1064 (ruling R45). Each `(sql, normalized text, digest)` is Go's
+/// `NormalizeDigest`.
+#[test]
+fn digest_keeps_the_empty_token_of_a_bare_double_at() {
+    for (sql, text, digest) in [
+        (
+            "select @@",
+            "select ",
+            "32c079f2c22dad448b27c3ea7bd10e9a4aa9e7276e3e43c23bcf4c99c379695a",
+        ),
+        (
+            "select @@global.",
+            "select ",
+            "32c079f2c22dad448b27c3ea7bd10e9a4aa9e7276e3e43c23bcf4c99c379695a",
+        ),
+        (
+            "select @@session.",
+            "select ",
+            "32c079f2c22dad448b27c3ea7bd10e9a4aa9e7276e3e43c23bcf4c99c379695a",
+        ),
+        (
+            "select @@local.",
+            "select ",
+            "32c079f2c22dad448b27c3ea7bd10e9a4aa9e7276e3e43c23bcf4c99c379695a",
+        ),
+        (
+            "select @@;",
+            "select ",
+            "32c079f2c22dad448b27c3ea7bd10e9a4aa9e7276e3e43c23bcf4c99c379695a",
+        ),
+        (
+            "select @@\n",
+            "select ",
+            "32c079f2c22dad448b27c3ea7bd10e9a4aa9e7276e3e43c23bcf4c99c379695a",
+        ),
+        (
+            "select 1 @@",
+            "select ? ",
+            "1bbe0f578fe3aa0120e8f64660a10ea43e1c71391d9595f10930134c381593cd",
+        ),
+        (
+            "select 1 @@;",
+            "select ? ",
+            "1bbe0f578fe3aa0120e8f64660a10ea43e1c71391d9595f10930134c381593cd",
+        ),
+        (
+            "select @@+1",
+            "select  + ?",
+            "efc94955a6ef2191b0d9caff77b0bdd09ed4299594388ddf9c7317219808207b",
+        ),
+        (
+            "select @@global.+1",
+            "select  + ?",
+            "efc94955a6ef2191b0d9caff77b0bdd09ed4299594388ddf9c7317219808207b",
+        ),
+        (
+            "select @@(1)",
+            "select  ( ? )",
+            "636830d2c2363d57d1e40bd24004157cbde06e6df93362938067363143205166",
+        ),
+        (
+            "select @@ 1",
+            "select  ?",
+            "82fa15da950dfa90fb9dd3100e82be6336c8787b6dce7f95e5258cd59e561177",
+        ),
+        (
+            "select @@+@@-1",
+            "select  +  - ?",
+            "86761188a01d4f9da82e90758460a7f5f1327f433fe08430069266cc72e0ba43",
+        ),
+        (
+            "select @@@1",
+            "select  @1",
+            "041020f8ce0e5a3b20b618bb2897b39fab4ba69f5d77efe00034062a1f5c31d1",
+        ),
+        (
+            "select 2 from t where a=@@)",
+            "select ? from `t` where `a` =  )",
+            "24937770d0f18aec6cd3df40802e3a00017e13d2bf57fd15c9bb334a4e6b90a5",
+        ),
+    ] {
+        let (got_text, got_digest) = normalize_digest(sql);
+        assert_eq!(got_text, text, "{sql:?}");
+        assert_eq!(got_digest.string(), digest, "{sql:?}");
+    }
+    // The parser keeps rejecting them (R45).
+    for sql in ["select @@", "select @@global.", "select @@+1"] {
+        assert_eq!(parse_error(sql).0, 1064, "{sql:?}");
+    }
+}
