@@ -407,7 +407,11 @@ fn parse_error(sql: &str, e: &tidb_parser::ParseError) -> SqlError {
     SqlError::new(code, msg)
 }
 
-fn parse_error_bytes(sql: &[u8], e: &tidb_parser::ParseError) -> SqlError {
+/// Construct a `SqlError` from a parse error on raw SQL bytes, preserving the error code and message.
+///
+/// This is the byte-oriented counterpart to [`parse_error`], used when the SQL is available as a
+/// byte slice rather than a `&str`.
+pub fn parse_error_bytes(sql: &[u8], e: &tidb_parser::ParseError) -> SqlError {
     let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, e);
     SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
         .with_source_err(tidb_parser::format_parse_error_bytes(sql, e))
