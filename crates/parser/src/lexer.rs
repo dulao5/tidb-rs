@@ -974,6 +974,25 @@ impl<'a> Lexer<'a> {
                         self.p += 1
                     }
                 }
+                // Go's digester calls `scan`, where `startWithAt` returns a character that
+                // cannot start a name as the token (`tok = int(ch1)`, 0 at the end of the
+                // input) without reading it, positioned at the '@@' and with an empty `lit`.
+                // The digester writes that empty text (`select @@` normalizes to `select `,
+                // `select @@+1` to `select  + ?`). The parser keeps the 1064 of ruling R45.
+                c if !self.convert_tokens => {
+                    let id = if self.p >= self.s.len() {
+                        crate::actions::EOF
+                    } else {
+                        self.char_tok(c)
+                    };
+                    self.out.push(Tok {
+                        id,
+                        start,
+                        end: start,
+                        val_idx: u32::MAX,
+                    });
+                    return Ok(());
+                }
                 _ => return Err(self.err_at(start, "bad @@ variable")),
             }
             self.push(t.double_at, start);
