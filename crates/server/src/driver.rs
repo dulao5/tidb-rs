@@ -646,7 +646,9 @@ pub trait QueryCtx: Send {
     fn reset_packet_bytes(&self) {}
 
     /// Called at dispatch exit after a `COM_QUERY` / `COM_STMT_EXECUTE` response was written
-    /// (also after errors); `total` is the time since the command packet was read. The PoC
+    /// (also after errors); `total` is the time since the command packet was read. Also called
+    /// by `ClientConn::use_db_bytes` once its `USE` ran (the handshake's database,
+    /// `COM_INIT_DB`, `COM_RESET_CONNECTION`), with `total` the time since it started. The PoC
     /// fallback session releases the statement's metadata-lock entry here and records its
     /// statement metrics, as the retired `tidb-mysql-protocol` engine did through
     /// `SessionHandler::command_done` (#729).

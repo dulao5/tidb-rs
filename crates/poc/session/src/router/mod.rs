@@ -1634,6 +1634,19 @@ impl Router {
         if !started {
             poc.start_statement(crate::stmt_type(&lowered.stmt), parse);
         }
+        // Go labels every statement's context before it runs (`ExecStmt.Exec`,
+        // `pkg/executor/adapter.go:624-626`: `StmtCtx.StmtType = GetStmtLabel(stmt)`), and
+        // `clientConn.addMetrics` labels the command's `sql_type` with it. The new session's
+        // context still has the previous new-stack statement's label (the handshake's `USE`
+        // before a driver's `SET NAMES`), so the PoC's statement labels it. Every statement the
+        // PoC lowers has a label: an `Unported` one fails to lower above.
+        if let Some(label) = ast::get_stmt_label(stmt) {
+            self.new
+                .session()
+                .vars()
+                .stmt_ctx()
+                .set_stmt_type(label.to_owned());
+        }
         if lowered.param_count > 0 {
             return self.fail(poc, crate::param_in_query());
         }
