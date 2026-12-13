@@ -2133,10 +2133,7 @@ impl QueryCtx for PocSessionCtx {
         let out = match tidb_parser::parse_bytes(sql, &opts) {
             Ok(out) => out,
             Err(e) => {
-                let (code, msg_bytes) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
-                let base_err = tidb_parser::format_parse_error_bytes(sql, &e);
-                let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
-                let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                let sqle = tidb_sql::ir::parse_error_bytes(sql, &e);
                 let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
                 if self.session.router.is_some() {
                     let (wrapped, is_new) = {
@@ -3112,10 +3109,7 @@ mod tests {
             let out = match tidb_parser::parse_bytes(sql, &opts) {
                 Ok(out) => out,
                 Err(e) => {
-                    let (code, msg_bytes) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
-                    let base_err = tidb_parser::format_parse_error_bytes(sql, &e);
-                    let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
-                    let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                    let sqle = tidb_sql::ir::parse_error_bytes(sql, &e);
                     let sql_str = tidb_parser::go_utf8_replace_per_byte(sql);
                     let wrapped = self
                         .router
@@ -5924,10 +5918,7 @@ mod tests {
             let out = match tidb_parser::parse_bytes(sql, &opts) {
                 Ok(out) => out,
                 Err(e) => {
-                    let (code, msg_bytes) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
-                    let base_err = tidb_parser::format_parse_error_bytes(sql, &e);
-                    let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
-                    let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                    let sqle = tidb_sql::ir::parse_error_bytes(sql, &e);
                     let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
                     if let Some(router) = self.router.as_mut() {
                         let wrapped = router.handle_parse_error(&mut self.poc, &sql_for_log, sqle);

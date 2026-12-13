@@ -2099,9 +2099,7 @@ impl Router {
                 Err(e) => return self.fail(poc, e),
             },
             Err(e) => {
-                let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql.as_bytes(), &e);
-                let sqle = SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
-                    .with_source_err(tidb_parser::format_parse_error_bytes(sql.as_bytes(), &e));
+                let sqle = tidb_sql::ir::parse_error_bytes(sql.as_bytes(), &e);
                 return Err(self.handle_parse_error(poc, sql, sqle));
             }
         };

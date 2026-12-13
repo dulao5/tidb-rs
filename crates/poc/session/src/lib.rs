@@ -3995,9 +3995,7 @@ pub(crate) fn parse_prepare_bytes(
     opts: &tidb_parser::ParseOptions,
 ) -> Result<tidb_parser::ast::Stmt, SqlError> {
     let out = tidb_parser::parse_bytes(sql, opts).map_err(|e| {
-        let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
-        SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
-            .with_source_err(tidb_parser::format_parse_error_bytes(sql, &e))
+        tidb_sql::ir::parse_error_bytes(sql, &e)
     })?;
     let mut stmts = out.stmts;
     if stmts.len() != 1 {
