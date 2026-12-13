@@ -19,8 +19,21 @@ pub struct Diagnostic {
     /// position when the action ran, which Go's message carries as `line L column C near
     /// "..."`. `None` for any other diagnostic, and for a warning in [`crate::ParseOutput`]: an
     /// `Errorf` error turned into a warning (`lastErrorAsWarn`) gets its whole `Errorf` text
-    /// in `msg` when the parse ends.
+    /// in `msg` and `raw_msg` when the parse ends.
     pub scan: Option<ScanPos>,
+    /// The exact bytes of the message when they may not be UTF-8: the whole `Scanner.Errorf`
+    /// text of a warning, whose `near "..."` part is the raw SQL (Go keeps those bytes, for
+    /// example under a gbk client charset). `msg` then holds the same text with invalid UTF-8
+    /// replaced. `None` for any other diagnostic, whose message is `msg`.
+    pub raw_msg: Option<Vec<u8>>,
+}
+
+impl Diagnostic {
+    /// The message as Go has it: [`Diagnostic::raw_msg`] when set, else `msg`.
+    // glue: byte view of a Go error message carried as String plus raw bytes
+    pub fn msg_bytes(&self) -> &[u8] {
+        self.raw_msg.as_deref().unwrap_or(self.msg.as_bytes())
+    }
 }
 
 /// The scanner state `Scanner.Errorf` (`pkg/parser/lexer.go:131-141`) reads. goyacc reads the
@@ -80,6 +93,7 @@ impl Ctx {
             pos,
             code,
             scan: None,
+            raw_msg: None,
         });
         self.abort.set(true);
     }
@@ -91,6 +105,7 @@ impl Ctx {
             pos,
             code,
             scan: None,
+            raw_msg: None,
         });
     }
     /// goyacc `yylex.AppendError(yylex.Errorf(format, a...)); return 1`.
@@ -108,6 +123,7 @@ impl Ctx {
             pos: scan.last_scan_offset,
             code: 0,
             scan: Some(scan),
+            raw_msg: None,
         });
     }
     /// goyacc `parser.lastErrorAsWarn()` (`pkg/parser/lexer.go:1041-1050`): the last appended
@@ -128,6 +144,7 @@ impl Ctx {
             pos,
             code: 0,
             scan: None,
+            raw_msg: None,
         });
     }
 }

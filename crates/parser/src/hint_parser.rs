@@ -447,6 +447,7 @@ impl<'a> HintScanner<'a> {
             pos: self.base_pos,
             code,
             scan: None,
+            raw_msg: None,
         });
     }
 
@@ -456,6 +457,7 @@ impl<'a> HintScanner<'a> {
             pos: self.base_pos,
             code,
             scan: None,
+            raw_msg: None,
         });
     }
 
@@ -483,6 +485,7 @@ impl<'a> HintScanner<'a> {
             pos: self.base_pos,
             code: ErrParse,
             scan: None,
+            raw_msg: None,
         }
     }
 

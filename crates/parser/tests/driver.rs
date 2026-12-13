@@ -47,7 +47,8 @@ fn action_error_aborts_with_position() {
             msg: "Incorrect usage of ALL and DISTINCT".into(),
             pos: 7,
             code: 1221,
-            scan: None
+            scan: None,
+            raw_msg: None,
         })
     );
     // TableName with an invalid schema name.
@@ -57,7 +58,8 @@ fn action_error_aborts_with_position() {
             msg: "Incorrect database name 'a '".into(),
             pos: 14,
             code: 1102,
-            scan: None
+            scan: None,
+            raw_msg: None,
         })
     );
 }
@@ -72,7 +74,8 @@ fn charset_and_collation_actions_carry_their_code() {
             msg: "Unknown character set: 'nosuch'".into(),
             pos: 10,
             code: 1115,
-            scan: None
+            scan: None,
+            raw_msg: None,
         })
     );
     assert!(matches!(
@@ -87,7 +90,8 @@ fn charset_and_collation_actions_carry_their_code() {
             msg: format!("Unknown character set: '{}'", &long[..64]),
             pos: 10,
             code: 1115,
-            scan: None
+            scan: None,
+            raw_msg: None,
         })
     );
     // A known introducer without a legacy collation (Go's TestUnderscoreCharset) and
@@ -208,6 +212,7 @@ fn misplaced_optimizer_hint_warns() {
         pos: 14,
         code: 8066,
         scan: None,
+        raw_msg: None,
     };
     assert_eq!(warns("select 1 from /*+ test1() */ t"), vec![wrong_pos]);
     assert_eq!(
@@ -242,6 +247,7 @@ fn misplaced_optimizer_hint_warns() {
             pos: 27,
             code: 0,
             scan: None,
+            raw_msg: None,
         }]
     );
 }

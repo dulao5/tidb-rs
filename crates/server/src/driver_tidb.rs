@@ -577,13 +577,19 @@ impl TiDBStatement {
 /// warning that is not a TiDB error (a parser [`tidb_parser::Diagnostic`] with code `0`, such
 /// as the `near '/*+' at line 1` of a hint after `FOR UPDATE`) becomes `ErrParse` (1064) with
 /// the syntax error prefix; a TiDB error (code other than `0`) is passed through unchanged.
+/// `msg` is the warning's Go text as bytes ([`tidb_parser::Diagnostic::msg_bytes`]): Go's
+/// `err.Error()` keeps the raw SQL bytes of a `near "..."` text (for example under a gbk client
+/// charset), as the syntax-error path does (`tidb_parser::format_parse_error_bytes`).
 // go-part: pkg/util/misc.go SyntaxWarn (the non-terror branch) L1
-fn syntax_warn(msg: &str) -> Error {
+fn syntax_warn(msg: &[u8]) -> Error {
     tidb_base::terror::ClassParser
         .new_std(errno::ErrParse)
-        .fast_gen_by_args(go_args![
-            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use",
-            msg.to_owned(),
+        .fast_gen_by_args(vec![
+            tidb_base::gofmt::Arg::from(
+                "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use",
+            ),
+            // err.Error(): a Go string, bytes that need not be UTF-8.
+            tidb_base::gofmt::Arg::Str(std::borrow::Cow::Owned(msg.to_vec())),
         ])
 }
 
@@ -1745,9 +1751,9 @@ impl QueryCtx for TiDBContext {
             .map(|d| SQLWarn {
                 level: WarnLevelWarning.into(),
                 err: if d.code != 0 {
-                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone())
+                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg_bytes().to_vec())
                 } else {
-                    syntax_warn(&d.msg)
+                    syntax_warn(d.msg_bytes())
                 },
             })
             .collect();
@@ -2181,11 +2187,29 @@ mod syntax_warn_tests {
     /// A parser warning that is not a TiDB error becomes Go's `ErrParse` warning.
     #[test]
     fn plain_parser_warning_becomes_err_parse() {
-        let e = tidb_base::terror::to_sql_error(&syntax_warn("near '/*+' at line 1"));
+        let e = tidb_base::terror::to_sql_error(&syntax_warn(b"near '/*+' at line 1"));
         assert_eq!(e.code, 1064);
         assert_eq!(
             String::from_utf8(e.message).unwrap(),
             "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/*+' at line 1"
         );
+    }
+
+    /// The `Scanner.Errorf` warning of `WITH PARSER` under a gbk client charset: Go's
+    /// `SyntaxWarn` text keeps the raw gbk bytes of the `near` text (`pkg/parser/lexer.go:131-141`,
+    /// `pkg/util/misc.go:173-186`), as the syntax-error path does.
+    #[test]
+    fn errorf_warning_keeps_the_raw_sql_bytes() {
+        let opts = tidb_parser::ParseOptions {
+            charset_client: "gbk",
+            ..tidb_parser::ParseOptions::default()
+        };
+        let sql: &[u8] = b"CREATE INDEX idx ON t (a) WITH PARSER ngram COMMENT '\xc4\xe3\xba\xc3'";
+        let out = tidb_parser::parse_bytes(sql, &opts).expect("parses");
+        assert_eq!(out.warnings.len(), 1);
+        let e = tidb_base::terror::to_sql_error(&syntax_warn(out.warnings[0].msg_bytes()));
+        assert_eq!(e.code, 1064);
+        let want: &[u8] = b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 51 near \"COMMENT '\xc4\xe3\xba\xc3'\"The WITH PARASER clause is parsed but ignored by all storage engines. ";
+        assert_eq!(e.message, want);
     }
 }
