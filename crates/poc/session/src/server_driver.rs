@@ -1007,6 +1007,54 @@ impl ServerResultSet for StreamingNewStackResultSet {
     }
 }
 
+/// The command metrics of `clientConn.addMetrics` (`query_total`, the handling time, RPC count
+/// and processed keys by the statement's `sql_type`), read from the new session's statement
+/// context (`session`, `None` with `--new-stack=off`: every command is `general`).
+// glue: the body of PocSessionCtx::try_add_metrics (clientConn.addMetrics over the routed session)
+pub(crate) fn add_command_metrics(
+    session: Option<&tidb_session::Session>,
+    cmd: u8,
+    cost: Duration,
+    err: Option<&Error>,
+) {
+    if let Some(se) = session {
+        let vars = se.vars();
+        let rg = if vars.resource_group_name.is_empty() {
+            tidb_metrics::DEFAULT_RESOURCE_GROUP
+        } else {
+            vars.resource_group_name.as_str()
+        };
+        tidb_metrics::query_total_inc(cmd, err.is_none(), rg);
+        let sc = vars.stmt_ctx();
+        let stmt_type = sc.stmt_type();
+        let sql_type = if stmt_type.is_empty() {
+            tidb_metrics::GENERAL
+        } else {
+            stmt_type.as_str()
+        };
+        let stmt_rg = if sc.resource_group_name.is_empty() {
+            vars.resource_group_name.as_str()
+        } else {
+            sc.resource_group_name.as_str()
+        };
+        let ed = sc.get_exec_details();
+        let req_count = u64::try_from(ed.request_count).unwrap_or(0) as f64;
+        let processed_keys = ed
+            .scan_detail
+            .as_ref()
+            .map(|sd| u64::try_from(sd.processed_keys).unwrap_or(0) as f64);
+        tidb_metrics::observe_query_duration(sql_type, "", stmt_rg, cost);
+        tidb_metrics::observe_query_rpc_count(sql_type, "", req_count);
+        if let Some(keys) = processed_keys {
+            tidb_metrics::observe_query_processed_keys(sql_type, "", keys);
+        }
+        return;
+    }
+    tidb_metrics::query_total_inc(cmd, err.is_none(), tidb_metrics::DEFAULT_RESOURCE_GROUP);
+    tidb_metrics::observe_query_duration(tidb_metrics::GENERAL, "", "", cost);
+    tidb_metrics::observe_query_rpc_count(tidb_metrics::GENERAL, "", 0.0);
+}
+
 /// Converts evaluated `tidb_types::datum::Datum` binary parameters into PoC
 /// [`tidb_mysql_protocol::Param`] values when a prepared statement runs on `PocState`
 /// (`--new-stack=off`, `Owner::Poc`, or fallback from `Owner::Both`).
@@ -1759,42 +1807,7 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn try_add_metrics(&self, cmd: u8, cost: Duration, err: Option<&Error>) -> bool {
-        if let Some(se) = self.as_tidb_session() {
-            let vars = se.vars();
-            let rg = if vars.resource_group_name.is_empty() {
-                tidb_metrics::DEFAULT_RESOURCE_GROUP
-            } else {
-                vars.resource_group_name.as_str()
-            };
-            tidb_metrics::query_total_inc(cmd, err.is_none(), rg);
-            let sc = vars.stmt_ctx();
-            let stmt_type = sc.stmt_type();
-            let sql_type = if stmt_type.is_empty() {
-                tidb_metrics::GENERAL
-            } else {
-                stmt_type.as_str()
-            };
-            let stmt_rg = if sc.resource_group_name.is_empty() {
-                vars.resource_group_name.as_str()
-            } else {
-                sc.resource_group_name.as_str()
-            };
-            let ed = sc.get_exec_details();
-            let req_count = u64::try_from(ed.request_count).unwrap_or(0) as f64;
-            let processed_keys = ed
-                .scan_detail
-                .as_ref()
-                .map(|sd| u64::try_from(sd.processed_keys).unwrap_or(0) as f64);
-            tidb_metrics::observe_query_duration(sql_type, "", stmt_rg, cost);
-            tidb_metrics::observe_query_rpc_count(sql_type, "", req_count);
-            if let Some(keys) = processed_keys {
-                tidb_metrics::observe_query_processed_keys(sql_type, "", keys);
-            }
-            return true;
-        }
-        tidb_metrics::query_total_inc(cmd, err.is_none(), tidb_metrics::DEFAULT_RESOURCE_GROUP);
-        tidb_metrics::observe_query_duration(tidb_metrics::GENERAL, "", "", cost);
-        tidb_metrics::observe_query_rpc_count(tidb_metrics::GENERAL, "", 0.0);
+        add_command_metrics(self.as_tidb_session(), cmd, cost, err);
         true
     }
 
@@ -2637,6 +2650,11 @@ mod tests {
         last_parse_dur: Option<Duration>,
         last_poc_is_select: Option<bool>,
         last_poc_cols: Vec<String>,
+        /// The PoC's admissible schema version (`None`: no schema sync).
+        schema_version: Option<i64>,
+        /// The statement metrics of `PocState` (`None`: not recorded, so that the tests
+        /// that leave it off do not move the process-wide counters).
+        stmt: Option<crate::StmtMetrics>,
     }
 
     impl StubPoc {
@@ -2656,13 +2674,15 @@ mod tests {
                 last_parse_dur: None,
                 last_poc_is_select: None,
                 last_poc_cols: Vec::new(),
+                schema_version: None,
+                stmt: None,
             }
         }
     }
 
     impl PocEngine for StubPoc {
         fn admissible_schema_version(&self) -> Option<i64> {
-            None
+            self.schema_version
         }
         fn in_txn(&self) -> bool {
             self.in_txn
@@ -2682,9 +2702,18 @@ mod tests {
         fn begin_command(&mut self) {
             self.set_applied = 0;
             self.begin_command_calls += 1;
+            // `PocState::begin_command`.
+            if let Some(stmt) = &mut self.stmt {
+                stmt.stmt_type = None;
+                stmt.show_warnings = false;
+            }
         }
-        fn start_statement(&mut self, _: StmtType, parse: Duration) {
+        fn start_statement(&mut self, kind: StmtType, parse: Duration) {
             self.last_parse_dur = Some(parse);
+            // `PocState::start_statement`.
+            if let Some(stmt) = &mut self.stmt {
+                stmt.start(kind, parse);
+            }
         }
         fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
             self.poc_runs += 1;
@@ -2906,6 +2935,10 @@ mod tests {
         pub(super) last_parsed_sql_bytes: Option<Arc<[u8]>>,
         pub(super) stmts: HashMap<u32, Box<dyn PreparedStatement>>,
         pub(super) next_stmt_id: u32,
+        /// Records the command metrics as `PocSessionCtx` does (`add_command_metrics`); off
+        /// by default, so that the tests that leave it off do not move the process-wide
+        /// counters.
+        pub(super) command_metrics: bool,
     }
 
     impl TestDualStackCtx {
@@ -2917,6 +2950,7 @@ mod tests {
                 last_parsed_sql_bytes: None,
                 stmts: HashMap::new(),
                 next_stmt_id: 1,
+                command_metrics: false,
             }
         }
 
@@ -2959,6 +2993,19 @@ mod tests {
 
     #[async_trait]
     impl QueryCtx for TestDualStackCtx {
+        fn try_add_metrics(&self, cmd: u8, cost: Duration, err: Option<&Error>) -> bool {
+            if !self.command_metrics {
+                return false;
+            }
+            super::add_command_metrics(Some(self.router.new_stack().session()), cmd, cost, err);
+            true
+        }
+        fn command_done(&mut self, total: Duration) {
+            // `Session::command_done`: the statement's metrics are recorded.
+            if let Some(stmt) = &mut self.poc.stmt {
+                stmt.finish(total);
+            }
+        }
         fn status(&self) -> u16 {
             self.router.new_stack().session().vars().status()
         }
@@ -7324,5 +7371,113 @@ mod tests {
             lengths(&crate::warnings_result_set(&long, true)),
             vec![256, 19, 256]
         );
+    }
+
+    /// The value of the series `name{labels}` in `/metrics` (0 when absent).
+    fn metric_value(name_and_labels: &str) -> f64 {
+        let text = tidb_metrics::gather_text();
+        let prefix = format!("{name_and_labels} ");
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .map_or(0.0, |v| v.trim().parse().unwrap())
+    }
+
+    /// A driver's connection setup under `--new-stack=strict`, as PyMySQL connects: the
+    /// handshake's database runs `useDB` (a `USE` on the new stack), then the first COM_QUERY
+    /// is `SET NAMES utf8mb4`, which the PoC runs. Go v8.5.8 counts the `SET` as a `Set`
+    /// statement (`CountStmtNode`) and `clientConn.addMetrics` labels the command
+    /// `sql_type="Set"` (`StmtCtx.StmtType`, set by `ExecStmt.Exec`); the COM_QUIT after it
+    /// keeps that label. The `USE` of the handshake is a `Use` statement, but no command.
+    /// Only this test records statement and command metrics in this process (StubPoc's and
+    /// TestDualStackCtx's metrics are off elsewhere), so the deltas are exact.
+    #[tokio::test]
+    async fn connection_setup_set_names_counts_as_set_statement() {
+        use tidb_model::{DBInfo, StatePublic};
+        use tidb_parser::model::CIStr;
+        use tokio::io::AsyncWriteExt;
+
+        let stmts = |t: &str| {
+            metric_value(&format!(
+                r#"tidb_executor_statement_total{{db="",resource_group="default",type="{t}"}}"#
+            ))
+        };
+        let commands = |t: &str| {
+            metric_value(&format!(
+                r#"tidb_server_handle_query_duration_seconds_count{{db="",resource_group="default",sql_type="{t}"}}"#
+            ))
+        };
+        let before = [stmts("Use"), stmts("Set"), commands("Use"), commands("Set")];
+
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let db = DBInfo {
+            id: 2,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = StubPoc::new();
+        poc.schema_version = Some(1);
+        poc.stmt = Some(crate::StmtMetrics::default());
+        let router = Router::new(NewStackMode::Strict, Box::new(ns), &poc.values());
+        let mut ctx = TestDualStackCtx::new(router, poc);
+        ctx.command_metrics = true;
+
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let mut cc = ClientConn::new(1014);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+        // `openSessionAndDoAuth`: the handshake's database.
+        cc.use_db("test").await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            cc.run().await;
+            cc
+        });
+
+        async fn send(s: &mut tokio::io::DuplexStream, payload: &[u8]) {
+            let len = payload.len();
+            let hdr = [
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                0u8,
+            ];
+            s.write_all(&hdr).await.unwrap();
+            s.write_all(payload).await.unwrap();
+            s.flush().await.unwrap();
+        }
+        let mut set_names = vec![mysql::ComQuery];
+        set_names.extend_from_slice(b"SET NAMES utf8mb4");
+        send(&mut client_io, &set_names).await;
+        let (_, ok) = read_packet(&mut client_io).await;
+        assert_eq!(ok[0], 0x00, "OK packet expected, got {ok:?}");
+        send(&mut client_io, &[mysql::ComQuit]).await;
+        let cc = conn_task.await.unwrap();
+
+        let router = &cc
+            .get_ctx()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestDualStackCtx>()
+            .unwrap()
+            .router;
+        assert_eq!(
+            router.last_stmt().engine,
+            Engine::Poc,
+            "the PoC ran the SET"
+        );
+        let label = router.new_stack().session().vars().stmt_ctx().stmt_type();
+        let after = [stmts("Use"), stmts("Set"), commands("Use"), commands("Set")];
+        let delta: Vec<f64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+        // The statement context's label, then [Use statements, Set statements, Use commands,
+        // Set commands]: the handshake's USE, the SET, and the COM_QUERY and COM_QUIT
+        // labelled `Set` (Go v8.5.8 moves the same four series by 1, 1, 0 and 2).
+        assert_eq!((label.as_str(), delta), ("Set", vec![1.0, 1.0, 0.0, 2.0]));
     }
 }

@@ -2467,6 +2467,7 @@ impl ClientConn {
     /// database, `COM_CHANGE_USER`, and `COM_RESET_CONNECTION`; `#582`).
     // go: clientConn.useDB L1 (raw-byte entry point)
     pub async fn use_db_bytes(&mut self, db: &[u8]) -> Result<(), Error> {
+        let start = Instant::now();
         let mut sql = Vec::with_capacity(6 + db.len());
         sql.extend_from_slice(b"use `");
         sql.extend_from_slice(db);
@@ -2486,7 +2487,12 @@ impl ClientConn {
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            let _ = ctx.execute_stmt(stmt).await?;
+            let res = ctx.execute_stmt(stmt).await;
+            // glue: the USE runs outside a COM_QUERY / COM_STMT_EXECUTE (the handshake,
+            // COM_INIT_DB, COM_RESET_CONNECTION), whose dispatch exit would end it: end it
+            // here, so the next command's statement is counted and labelled on its own.
+            ctx.command_done(start.elapsed());
+            let _ = res?;
         }
         self.dbname = db.to_vec();
         Ok(())
