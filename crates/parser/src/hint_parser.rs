@@ -16,10 +16,8 @@ use crate::hint_ast::{
     HintData, HintSetVar, HintTable, HintTimeRange, LeadingItem, LeadingList, TableOptimizerHint,
     flatten_leading_list,
 };
+use crate::lexer::MAX_PARENTHESES_DEPTH;
 use crate::model::CIStr;
-
-/// Maximum parentheses nesting depth in optimizer hints (`pkg/parser/lexer.go:maxParenthesesDepth`).
-const MAX_PARENTHESES_DEPTH: usize = 10000;
 
 /// Maximum length of the snippet in `ParseErrorWith` (`pkg/parser/mysql/consts.go:ErrTextLength`).
 const ERR_TEXT_LENGTH: usize = 80;

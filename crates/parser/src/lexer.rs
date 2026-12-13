@@ -23,10 +23,15 @@ use std::collections::{HashMap, HashSet};
 use tidb_base::mysql::SQLMode;
 
 use crate::ParseOptions;
-use crate::ctx::Diagnostic;
+use crate::ctx::{Diagnostic, ScanPos};
 use crate::gocharset::encoding::{Encoding, EncodingTpUTF8, OpDecodeReplace, OpReplaceNoErr};
 use crate::keywords_gen::{BUILTIN_FUNCS, HINTED_TOKENS, KEYWORDS, WINDOW_FUNCS};
 use crate::token_map::TOKEN_IDS;
+
+/// Go `maxParenthesesDepth` (`pkg/parser/lexer.go`): the deepest nesting of parentheses the
+/// scanner accepts, in SQL ([`Lexer::update_parentheses_depth`]) and in optimizer hints.
+// go: pkg/parser/lexer.go maxParenthesesDepth L1
+pub(crate) const MAX_PARENTHESES_DEPTH: usize = 10000;
 
 #[derive(Debug, Clone)]
 pub struct LexError {
@@ -506,9 +511,10 @@ impl<'a> Lexer<'a> {
                 val_idx,
             });
         }
+        let mut toks = self.fuse();
+        self.update_parentheses_depth(&mut toks);
         let arena = std::mem::take(&mut self.arena);
         let warnings = std::mem::take(&mut self.warnings);
-        let toks = self.fuse();
         TokenStream {
             toks,
             arena,
@@ -670,20 +676,26 @@ impl<'a> Lexer<'a> {
                     self.quoted_ident(start)?;
                     self.push_identifier(start, QuotedKind::Backtick);
                 }
-                b'0'..=b'9' => self.number(),
+                b'0'..=b'9' => self.number()?,
                 b'.' if self.peek_at(1).is_ascii_digit() && !self.ident_before_dot() => {
-                    self.number()
+                    self.number()?
                 }
                 b'X' | b'x' if self.peek_at(1) == b'\'' => {
                     self.p += 2;
                     self.digits_then_quote(start, |c| c.is_ascii_hexdigit())?;
-                    // ParseHexStr: x'..' needs an even number of digits ("hex literal" error).
-                    if !(self.p - start - 3).is_multiple_of(2) {
-                        return Err(
-                            self.err_at(start, "invalid hexadecimal format, must even numbers")
+                    // `toHex`: `ParseHexStr` needs an even number of digits in x'..' (Go's
+                    // digester calls `scan`, not `Lex`, and keeps the token).
+                    let digits = self.p - start - 3;
+                    if !digits.is_multiple_of(2) && self.convert_tokens {
+                        self.push_lex_errorf(
+                            start,
+                            format!(
+                                "hex literal: invalid hexadecimal format, must even numbers, but {digits}"
+                            ),
                         );
+                    } else {
+                        self.push(t.hex_lit, start)
                     }
-                    self.push(t.hex_lit, start)
                 }
                 b'B' | b'b' if self.peek_at(1) == b'\'' => {
                     self.p += 2;
@@ -946,17 +958,27 @@ impl<'a> Lexer<'a> {
             .is_some_and(|t| t.id == self.tt.t.identifier && t.end == self.p)
     }
 
-    fn number(&mut self) {
+    /// Go `startWithNumber` (`pkg/parser/lexer.go:842-899`), `startWithDot` (`:901-916`) and
+    /// `scanFloat` (`:938-970`), with the literal checks `Scanner.Lex` makes when it converts
+    /// the token (`toHex`, `toFloat`, `toInt` in `pkg/parser/yy_parser.go`). Not line by line:
+    /// the scan is one pass here, and the conversions of `Lex` run only for the parser
+    /// (`convert_tokens`), because the digester calls `scan` and not `Lex`. Go's `identifierDot`
+    /// flag is the adjacency test [`Lexer::after_ident_dot`].
+    // go-part: pkg/parser/lexer.go startWithNumber L2 (one pass; see the doc comment)
+    fn number(&mut self) -> Result<(), LexError> {
         let t = self.tt.t;
         let start = self.p;
         if self.after_ident_dot() {
             while is_ident_char(self.peek()) {
                 self.p += 1
             }
-            return self.push_identifier(start, QuotedKind::Bare);
+            self.push_identifier(start, QuotedKind::Bare);
+            return Ok(());
         }
-        if self.peek() == b'0' && matches!(self.peek_at(1), b'x' | b'b') {
-            let hex = self.peek_at(1) == b'x';
+        // `0x` and `0X` start a hex literal, `0b` a bit literal (`0B...` is an identifier,
+        // which the digit loop below gives).
+        if self.peek() == b'0' && matches!(self.peek_at(1), b'x' | b'X' | b'b') {
+            let hex = self.peek_at(1) != b'b';
             self.p += 2;
             let d0 = self.p;
             while if hex {
@@ -966,13 +988,34 @@ impl<'a> Lexer<'a> {
             } {
                 self.p += 1
             }
+            // 0x, 0x7fz3, 0b, 0b123, 0b1ab are identifiers.
             if self.p == d0 || is_ident_char(self.peek()) {
                 while is_ident_char(self.peek()) {
                     self.p += 1
                 }
-                return self.push_identifier(start, QuotedKind::Bare);
+                self.push_identifier(start, QuotedKind::Bare);
+                return Ok(());
             }
-            return self.push(if hex { t.hex_lit } else { t.bit_lit }, start);
+            // Go goes on to `scanDigits` and, at a '.', to `scanFloat` from the start of the
+            // literal, which reads the digit `0` only: the token is the decimal `0`, and the
+            // `x...` / `b...` after it is scanned again (as an identifier).
+            if self.peek() == b'.' {
+                self.p = start + 1;
+                self.push(t.dec_lit, start);
+                return Ok(());
+            }
+            // `toHex`: `ParseHexStr` accepts only the prefix `0x`, so `0X...` is the error
+            // `hex literal: invalid hexadecimal format 0X...`.
+            if hex && self.s[start + 1] == b'X' && self.convert_tokens {
+                let lit = String::from_utf8_lossy(&self.s[start..self.p]).into_owned();
+                self.push_lex_errorf(
+                    start,
+                    format!("hex literal: invalid hexadecimal format {lit}"),
+                );
+                return Ok(());
+            }
+            self.push(if hex { t.hex_lit } else { t.bit_lit }, start);
+            return Ok(());
         }
         while self.peek().is_ascii_digit() {
             self.p += 1
@@ -997,18 +1040,46 @@ impl<'a> Lexer<'a> {
                 }
                 tok = t.float_lit;
             } else {
+                // `startWithDot`: a number that starts with '.' and that `scanFloat` turns into
+                // an identifier (`.5e`, `.5ex`) is the token `invalid`; `scanFloat` left the
+                // reader at the '.'.
+                if self.s[start] == b'.' {
+                    self.p = start;
+                    return Err(self.err_at(start, "invalid number literal"));
+                }
                 self.p = save;
                 while is_ident_char(self.peek()) {
                     self.p += 1
                 }
-                return self.push_identifier(start, QuotedKind::Bare);
+                self.push_identifier(start, QuotedKind::Bare);
+                return Ok(());
             }
         }
         if tok == t.int_lit && is_ident_char(self.peek()) {
             while is_ident_char(self.peek()) {
                 self.p += 1
             }
-            return self.push_identifier(start, QuotedKind::Bare);
+            self.push_identifier(start, QuotedKind::Bare);
+            return Ok(());
+        }
+        // `toFloat`: a float out of the range of a float64 (`strconv.ParseFloat` reports
+        // `ErrRange`) is `ErrIllegalValueForType` ("double", the literal).
+        if tok == t.float_lit && self.convert_tokens {
+            let lit = std::str::from_utf8(&self.s[start..self.p]).unwrap_or("");
+            if lit.parse::<f64>().is_ok_and(f64::is_infinite) {
+                let diag = Diagnostic {
+                    msg: crate::ctx::tidb_message(
+                        tidb_base::mysql::ErrIllegalValueForType,
+                        tidb_base::go_args!["double", lit.to_owned()],
+                    ),
+                    pos: start,
+                    code: tidb_base::mysql::ErrIllegalValueForType,
+                    scan: None,
+                    raw_msg: None,
+                };
+                self.push_val(t.invalid, start, TokenValue::InvalidError(diag));
+                return Ok(());
+            }
         }
         // Go's toInt: an integer beyond uint64 is a decimal literal.
         if tok == t.int_lit
@@ -1019,7 +1090,65 @@ impl<'a> Lexer<'a> {
         {
             tok = t.dec_lit;
         }
-        self.push(tok, start)
+        self.push(tok, start);
+        Ok(())
+    }
+
+    /// A `Scanner.Errorf` error that `Scanner.Lex` appends while it converts a literal, with
+    /// the token `invalid` (`toHex`, `pkg/parser/yy_parser.go:350-358`): the parser reports it
+    /// if it reads this token, as `line L column C near "<from the token>"<msg> `, with the
+    /// line and column of the end of the token.
+    // glue: the Errorf error of a literal conversion in Scanner.Lex, as an invalid token
+    fn push_lex_errorf(&mut self, start: usize, msg: String) {
+        let diag = Diagnostic {
+            msg,
+            pos: start,
+            code: 0,
+            scan: Some(ScanPos {
+                last_scan_offset: start,
+                offset: self.p,
+            }),
+            raw_msg: None,
+        };
+        self.push_val(self.tt.t.invalid, start, TokenValue::InvalidError(diag));
+    }
+
+    /// Go `Scanner.updateParenthesesDepth` (`pkg/parser/lexer.go:342-353`), which `Lex` calls
+    /// for every token it returns: past [`MAX_PARENTHESES_DEPTH`] open parentheses, the token
+    /// is `invalid` with the error `ErrParse` "parentheses nesting depth exceeds maximum 10000"
+    /// (`newParserDepthLimitError`). Here over the whole token stream, so the token becomes an
+    /// `invalid` token that carries the error; the parser reports it only if it reads that far.
+    // go: pkg/parser/lexer.go Scanner.updateParenthesesDepth L2 (over the token stream instead of per Lex call)
+    fn update_parentheses_depth(&mut self, toks: &mut Vec<Tok>) {
+        let (open, close) = (self.char_tok(b'('), self.char_tok(b')'));
+        let mut depth = 0usize;
+        for i in 0..toks.len() {
+            let id = toks[i].id;
+            if id == open {
+                depth += 1;
+                if depth > MAX_PARENTHESES_DEPTH {
+                    let diag = Diagnostic {
+                        msg: crate::ctx::go_sprintf(
+                            "%s %s",
+                            tidb_base::go_args![
+                                "parentheses nesting depth exceeds maximum",
+                                MAX_PARENTHESES_DEPTH.to_string()
+                            ],
+                        ),
+                        pos: toks[i].start,
+                        code: tidb_base::errno::ErrParse,
+                        scan: None,
+                        raw_msg: None,
+                    };
+                    toks[i].id = self.tt.t.invalid;
+                    toks[i].val_idx = self.arena.push(TokenValue::InvalidError(diag));
+                    toks.truncate(i + 1);
+                    return;
+                }
+            } else if id == close && depth > 0 {
+                depth -= 1;
+            }
+        }
     }
 
     fn ident(&mut self) {
@@ -1132,9 +1261,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// Multi-token fusion done by TiDB's `Lex()` with lookahead.
-    fn fuse(self) -> Vec<Tok> {
+    fn fuse(&mut self) -> Vec<Tok> {
         let t = self.tt.t;
-        let v = self.out;
+        let v = std::mem::take(&mut self.out);
         let mut o: Vec<Tok> = Vec::with_capacity(v.len());
         let mut i = 0;
         while i < v.len() {
