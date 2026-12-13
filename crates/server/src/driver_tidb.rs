@@ -1745,18 +1745,7 @@ impl QueryCtx for TiDBContext {
         };
         let dur_parse = i64::try_from(parse_start.elapsed().as_nanos()).unwrap_or(i64::MAX);
         self.session.vars_mut().duration_parse = dur_parse;
-        let warns = out
-            .warnings
-            .iter()
-            .map(|d| SQLWarn {
-                level: WarnLevelWarning.into(),
-                err: if d.code != 0 {
-                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg_bytes().to_vec())
-                } else {
-                    syntax_warn(d.msg_bytes())
-                },
-            })
-            .collect();
+        let warns = out.warnings.iter().map(parser_warning).collect();
         let is_exact_single = out.stmts.len() == 1
             && out
                 .stmt_spans
@@ -2180,9 +2169,71 @@ impl driver::ResultSet for crate::resultset::ResultSet {
     }
 }
 
+/// A parser warning as Go's `ParseSQL` appends it (`util.SyntaxWarn`): a TiDB error keeps its
+/// class and code (see [`tidb_parser::Diagnostic::class`]), anything else is `ErrParse`.
+// glue: util.SyntaxWarn of a parser warning (the Rust parser keeps the code and class apart)
+fn parser_warning(d: &tidb_parser::Diagnostic) -> SQLWarn {
+    SQLWarn {
+        level: WarnLevelWarning.into(),
+        err: if d.code != 0 {
+            d.class.synthesize(d.code, d.msg_bytes().to_vec())
+        } else {
+            syntax_warn(d.msg_bytes())
+        },
+    }
+}
+
 #[cfg(test)]
 mod syntax_warn_tests {
     use super::*;
+
+    /// The decimal literal overflow warning is `types.ErrTruncatedWrongValue` (`ClassTypes`),
+    /// so the client sees 1292, not `ErrUnknown` (1105).
+    #[test]
+    fn decimal_overflow_warning_is_truncated_wrong_value() {
+        let sql = format!("select 9999999998{}", "7".repeat(81));
+        let out = tidb_parser::parse(&sql, &tidb_parser::ParseOptions::default()).expect("parses");
+        assert_eq!(out.warnings.len(), 1);
+        let w = parser_warning(&out.warnings[0]);
+        assert_eq!(w.level, WarnLevelWarning);
+        let e = tidb_base::terror::to_sql_error(&w.err);
+        assert_eq!(e.code, 1292);
+        assert_eq!(
+            String::from_utf8(e.message).unwrap(),
+            format!("Truncated incorrect DECIMAL value: '{}'", "7".repeat(81))
+        );
+    }
+
+    /// The parse errors of other `terror` classes keep their code: `1e500` is
+    /// `types.ErrIllegalValueForType` (1367, `ClassTypes`), an unknown collation
+    /// `charset.ErrUnknownCollation` (1273, `ClassDDL`).
+    #[test]
+    fn parse_errors_of_other_classes_keep_their_code() {
+        for (sql, code, msg) in [
+            (
+                "select 1e500",
+                1367,
+                "Illegal double '1e500' value found during parsing",
+            ),
+            (
+                "select 'a' collate no_such_collation",
+                1273,
+                "Unknown collation: 'no_such_collation'",
+            ),
+        ] {
+            let err = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+                .expect_err("parse error");
+            let e = tidb_base::terror::to_sql_error(&tidb_parser::format_parse_error_bytes(
+                sql.as_bytes(),
+                &err,
+            ));
+            assert_eq!(
+                (e.code, String::from_utf8(e.message).unwrap()),
+                (code, msg.to_owned()),
+                "{sql}"
+            );
+        }
+    }
 
     /// A parser warning that is not a TiDB error becomes Go's `ErrParse` warning.
     #[test]

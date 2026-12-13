@@ -2185,7 +2185,8 @@ Literal -> Expr:
         let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
+                // `ast.ErrUnknownCharacterSet` (`ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -2205,7 +2206,8 @@ Literal -> Expr:
         let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
+                // `ast.ErrUnknownCharacterSet` (`ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -2223,7 +2225,8 @@ Literal -> Expr:
         let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
+                // `ast.ErrUnknownCharacterSet` (`ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1115, crate::ctx::go_sprintf("Unsupported character introducer: '%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -3634,8 +3637,8 @@ CollationName -> String:
         match crate::charset::get_collation_by_name(&$1) {
             Some(name) => name.to_string(),
             None => {
-                // `charset.GetCollationByName`'s `ErrUnknownCollation` (1273).
-                p.fail_code(1273, crate::ctx::tidb_message(1273, tidb_base::go_args![$1.clone()]), $span.start());
+                // `charset.GetCollationByName`'s `ErrUnknownCollation` (1273, `ClassDDL`).
+                p.fail_code_of_class(tidb_base::terror::ClassDDL, 1273, crate::ctx::tidb_message(1273, tidb_base::go_args![$1.clone()]), $span.start());
                 String::new()
             }
         }

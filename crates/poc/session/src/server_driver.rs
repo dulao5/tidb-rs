@@ -2168,7 +2168,7 @@ impl QueryCtx for PocSessionCtx {
             .map(|d| SQLWarn {
                 level: WarnLevelWarning.into(),
                 err: if d.code != 0 {
-                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone())
+                    d.class.synthesize(d.code, d.msg.clone())
                 } else {
                     tidb_base::errors::new(d.msg.clone())
                 },

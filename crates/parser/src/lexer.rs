@@ -572,6 +572,7 @@ impl<'a> Lexer<'a> {
                 code: sql_err.code,
                 scan: None,
                 raw_msg: None,
+                class: tidb_base::terror::ClassParser,
             };
             if self.sql_mode.has_strict_mode() && self.client_enc.tp() == self.conn_enc.tp() {
                 // Lazy strict 1300: emit `t.invalid` with attached diagnostic; the LR driver
@@ -620,6 +621,7 @@ impl<'a> Lexer<'a> {
                 code: sql_err.code,
                 scan: None,
                 raw_msg: None,
+                class: tidb_base::terror::ClassParser,
             });
         }
         self.push_val(
@@ -749,6 +751,7 @@ impl<'a> Lexer<'a> {
                     code: 0,
                     scan: None,
                     raw_msg: None,
+                    class: tidb_base::terror::ClassParser,
                 });
                 return false;
             }
@@ -761,6 +764,7 @@ impl<'a> Lexer<'a> {
             code: tidb_base::mysql::ErrWarnOptimizerHintWrongPos,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         });
         false
     }
@@ -1076,6 +1080,7 @@ impl<'a> Lexer<'a> {
                     code: tidb_base::mysql::ErrIllegalValueForType,
                     scan: None,
                     raw_msg: None,
+                    class: tidb_base::terror::ClassTypes,
                 };
                 self.push_val(t.invalid, start, TokenValue::InvalidError(diag));
                 return Ok(());
@@ -1132,6 +1137,7 @@ impl<'a> Lexer<'a> {
             code: tidb_base::mysql::ErrTruncatedWrongValue,
             scan: None,
             raw_msg: None,
+            class: tidb_base::terror::ClassTypes,
         });
         self.push_val(
             t.dec_lit,
@@ -1155,6 +1161,7 @@ impl<'a> Lexer<'a> {
                 offset: self.p,
             }),
             raw_msg: None,
+            class: tidb_base::terror::ClassParser,
         };
         self.push_val(self.tt.t.invalid, start, TokenValue::InvalidError(diag));
     }
@@ -1185,6 +1192,7 @@ impl<'a> Lexer<'a> {
                         code: tidb_base::errno::ErrParse,
                         scan: None,
                         raw_msg: None,
+                        class: tidb_base::terror::ClassParser,
                     };
                     toks[i].id = self.tt.t.invalid;
                     toks[i].val_idx = self.arena.push(TokenValue::InvalidError(diag));
