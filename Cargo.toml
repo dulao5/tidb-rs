@@ -218,8 +218,9 @@ tidb-server = { path = "crates/server" }
 # (`client-rust#124`, merged, tidb-rs#808), region buckets (`client-rust#125`, merged, tidb-rs#819),
 # replica selector failure children created only at a failure, as in client-go (`client-rust#129`,
 # merged, tidb-rs#1012), `source_request_seconds` and the read SLI (`client-rust#131`, `#132`),
-# `request_seconds` `stale_read`/`scope` from the request (`client-rust#133`; all merged, tidb-rs#1100).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "5f95bc1fee4b86c5b9248eb92e1e1e602c17058b", default-features = false, features = ["client-go-metrics"] }
+# `request_seconds` `stale_read`/`scope` from the request (`client-rust#133`), client-go's
+# `patchRequestSource` replica-read prefixes (`client-rust#134`; all merged, tidb-rs#1100).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "91f0aec2de3cfa8257dd313f75de67bbbe32fbf6", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

@@ -87,7 +87,7 @@
         "series_only_a",
         "series_only_b"
       ],
-      "reason": "client-go prefixes the request source with the replica-read kind (leader_, retry_leader_..., internal/locate/region_request.go:2147) before the RPC; the fork labels the unprefixed source (docs/adr/0006-metrics.md, client-go table): #1101."
+      "reason": "Point gets reach TiKV without a request source, so their series carry another source than Go's leader_external_<stmt> (docs/adr/0006-metrics.md, client-go table): #1106."
     },
     {
       "family": "tidb_session_transaction_statement_num",
