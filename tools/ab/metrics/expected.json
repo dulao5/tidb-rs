@@ -114,7 +114,7 @@
       "rounds": [
         "tidb-rs"
       ],
-      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013."
     },
     {
       "family": "tidb_server_query_statement_rpc_count",
@@ -126,7 +126,7 @@
       "rounds": [
         "tidb-rs"
       ],
-      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013."
     },
     {
       "family": "tidb_executor_statement_total",
@@ -138,7 +138,7 @@
       "rounds": [
         "tidb-rs"
       ],
-      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013."
     },
     {
       "family": "tidb_session_compile_duration_seconds",
@@ -150,7 +150,7 @@
       "rounds": [
         "tidb-rs"
       ],
-      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013."
     },
     {
       "family": "tidb_session_transaction_duration_seconds",
@@ -162,44 +162,7 @@
       "rounds": [
         "tidb-rs"
       ],
-      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013 (the SET at connection setup: #1014)."
-    },
-    {
-      "family": "tidb_executor_statement_total",
-      "kinds": [
-        "delta"
-      ],
-      "match": "type=\"Set\"",
-      "rounds": [
-        "strict"
-      ],
-      "reason": "The SET NAMES a driver sends right after connecting is not counted as a Set statement: #1014."
-    },
-    {
-      "family": "tidb_server_handle_query_duration_seconds",
-      "kinds": [
-        "count",
-        "series_only_a",
-        "series_only_b"
-      ],
-      "match": "sql_type=\"(Set|Use)\"",
-      "rounds": [
-        "strict"
-      ],
-      "reason": "The SET at connection setup keeps the handshake's Use label and is not observed as Set: #1014."
-    },
-    {
-      "family": "tidb_server_query_statement_rpc_count",
-      "kinds": [
-        "count",
-        "series_only_a",
-        "series_only_b"
-      ],
-      "match": "sql_type=\"(Set|Use)\"",
-      "rounds": [
-        "strict"
-      ],
-      "reason": "The SET at connection setup keeps the handshake's Use label and is not observed as Set: #1014."
+      "reason": "The prototype labels every command sql_type=\"general\" and counts statements, compiles and commits differently: #1013."
     },
     {
       "family": "tidb_server_plan_cache_*",
@@ -212,16 +175,6 @@
         "strict"
       ],
       "reason": "The first EXECUTE of a prepared statement counts as a plan cache hit under strict: #1015."
-    },
-    {
-      "family": "tidb_session_compile_duration_seconds",
-      "kinds": [
-        "count"
-      ],
-      "rounds": [
-        "strict"
-      ],
-      "reason": "Fewer compiles than Go under strict, with the plan cache hits of #1015."
     }
   ]
 }
