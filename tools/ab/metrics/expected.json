@@ -49,6 +49,32 @@
       "reason": "The prototype (--new-stack=off) has no plan cache: no hits, a miss per COM_STMT_EXECUTE (docs/adr/0006-metrics.md, metric table)."
     },
     {
+      "family": "tidb_tikvclient_min_safets_gap_seconds",
+      "kinds": [
+        "only_on_b",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs",
+        "strict"
+      ],
+      "reason": "Go takes PD's cluster-level min resolved TS first and only creates the per-store series on the fallback path (client-go tikv/kv.go:728,857); the fork always asks every store (docs/adr/0006-metrics.md, client-go table): #1098."
+    },
+    {
+      "family": "tidb_tikvclient_safets_update_counter",
+      "kinds": [
+        "only_on_b",
+        "series_only_a",
+        "series_only_b"
+      ],
+      "rounds": [
+        "tidb-rs",
+        "strict"
+      ],
+      "reason": "Go takes PD's cluster-level min resolved TS first and only creates the per-store series on the fallback path (client-go tikv/kv.go:728,857); the fork always asks every store (docs/adr/0006-metrics.md, client-go table): #1098."
+    },
+    {
       "family": "tidb_tikvclient_txn_cmd_duration_seconds",
       "kinds": [
         "missing_on_b"
