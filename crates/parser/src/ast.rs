@@ -895,6 +895,24 @@ pub enum Stmt {
     Unported(Box<Node>),
 }
 
+/// `ast.NullString` (`pkg/parser/ast/ddl.go:70`).
+// go: ast.NullString L1
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NullString {
+    pub string: String,
+    /// True if the identifier was an empty backtick (`""`).
+    pub empty: bool,
+}
+
+/// Typed value of `IndexNameAndTypeOpt` (`pkg/parser/parser.y:6723-6735`),
+/// which Go builds as `[]interface{}{name (*ast.NullString), indexType (model.IndexType | nil)}`.
+// go-part: IndexNameAndTypeOpt (pkg/parser/parser.y:6723-6735)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexNameAndType {
+    pub name: NullString,
+    pub tp: Option<IndexType>,
+}
+
 /// `ast.IndexKeyType` (`pkg/parser/ast/ddl.go:1822`).
 // go: ast.IndexKeyType L1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

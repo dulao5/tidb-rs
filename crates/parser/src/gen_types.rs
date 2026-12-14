@@ -158,9 +158,6 @@ impl FromNode for BRIEOptionType { fn from_node(n: Node) -> Self { BRIEOptionTyp
 /// Go: ast.BRIEOptionLevel
 #[derive(Debug, Default)] pub struct BRIEOptionLevel(pub Option<Box<Node>>);
 impl FromNode for BRIEOptionLevel { fn from_node(n: Node) -> Self { BRIEOptionLevel(Some(Box::new(n))) } }
-/// Go: ast.NullString
-#[derive(Debug, Default)] pub struct NullString(pub Option<Box<Node>>);
-impl FromNode for NullString { fn from_node(n: Node) -> Self { NullString(Some(Box::new(n))) } }
 /// Go: ast.InsertStmt
 #[derive(Debug, Default)] pub struct InsertStmt(pub Option<Box<Node>>);
 impl FromNode for InsertStmt { fn from_node(n: Node) -> Self { InsertStmt(Some(Box::new(n))) } }

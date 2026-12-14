@@ -1510,8 +1510,8 @@ IgnoreOptional -> bool:
   | ignore { true }
   ;
 IndexName -> Box<NullString>:
-     { ph("IndexName#0", $span, vec![]) }
-  | Identifier { ph("IndexName#1", $span, vec![Box::new($1) as Item]) }
+     { Box::new(NullString { string: String::new(), empty: false }) }
+  | Identifier { { let empty = $1.is_empty(); Box::new(NullString { string: $1, empty }) } }
   ;
 IndexOptionList -> Option<Box<IndexOption>>:
      { None }
@@ -1534,10 +1534,10 @@ IndexOption -> Box<IndexOption>:
   | local { Box::new(IndexOption { global: false, ..IndexOption::default() }) }
   | where Expression { Box::new(IndexOption { condition: Some($2), ..IndexOption::default() }) }
   ;
-IndexNameAndTypeOpt -> Item:
-    IndexName { ph("IndexNameAndTypeOpt#0", $span, vec![Box::new($1) as Item]) }
-  | IndexName using IndexTypeName { ph("IndexNameAndTypeOpt#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
-  | Identifier tp IndexTypeName { ph("IndexNameAndTypeOpt#2", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+IndexNameAndTypeOpt -> Box<IndexNameAndType>:
+    IndexName { Box::new(IndexNameAndType { name: *$1, tp: None }) }
+  | IndexName using IndexTypeName { Box::new(IndexNameAndType { name: *$1, tp: Some($3) }) }
+  | Identifier tp IndexTypeName { { let empty = $1.is_empty(); Box::new(IndexNameAndType { name: NullString { string: $1, empty }, tp: Some($3) }) } }
   ;
 IndexTypeOpt -> Option<IndexType>:
      { None }
@@ -4161,7 +4161,7 @@ ConstraintVectorIndex -> Box<Constraint>:
     vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList { {
         // goyacc: c.Option = $8; the type of $4 ([]interface{}{name, type}) replaces its Tp
         let mut index_tp = $8.as_deref().map_or(IndexTypeInvalid, |o| o.tp);
-        if let Some(t) = ph_index_name_and_type_opt_type(&$4) { index_tp = t; }
+        if let Some(t) = $4.tp { index_tp = t; }
         // goyacc: no option or Tp == model.IndexTypeInvalid -> model.IndexTypeHNSW
         if index_tp == IndexTypeInvalid {
             index_tp = IndexTypeHNSW;
