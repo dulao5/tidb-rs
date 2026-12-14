@@ -63,19 +63,8 @@ impl AggregationEliminateChecker {
     /// For count(expr), sum(expr), avg(expr), count(distinct expr, [expr...]) we may need to
     /// rewrite the expr.
     /// If we can eliminate agg successfully, we return `Ok(Some(proj_id))`. Else `Ok(None)`.
-    // go: aggregationEliminateChecker.tryToEliminateAggregation L2 (Result for blocked propagation)
+    // go: aggregationEliminateChecker.tryToEliminateAggregation L2 (Result for blocked propagation; tracks cleared NotNullFlag UIDs for M-FT)
     pub(crate) fn try_to_eliminate_aggregation(
-        &self,
-        ctx: &mut PlanCtx<'_>,
-        agg_id: PlanId,
-        opt: &LogicalOptimizeOp,
-    ) -> Result<Option<PlanId>, Error> {
-        let mut ignored = Vec::new();
-        self.try_to_eliminate_aggregation_tracked(ctx, agg_id, opt, &mut ignored)
-    }
-
-    // go-part: aggregationEliminateChecker.tryToEliminateAggregation
-    fn try_to_eliminate_aggregation_tracked(
         &self,
         ctx: &mut PlanCtx<'_>,
         agg_id: PlanId,
@@ -497,7 +486,8 @@ impl AggregationEliminator {
             crate::core::rule_aggregation_skew_rewrite::propagate_cleared_not_null(
                 ctx,
                 p,
-                &cleared_not_null_uids[before_cleared..],
+                cleared_not_null_uids,
+                before_cleared,
             );
         }
         if ctx.arena.get(p).kind() != LogicalKind::Aggregation {
@@ -506,7 +496,7 @@ impl AggregationEliminator {
         let checker = AggregationEliminateChecker::new();
         checker.try_to_eliminate_distinct(ctx, p, opt);
         if let Some(proj) =
-            checker.try_to_eliminate_aggregation_tracked(ctx, p, opt, cleared_not_null_uids)?
+            checker.try_to_eliminate_aggregation(ctx, p, opt, cleared_not_null_uids)?
         {
             return Ok((proj, plan_changed));
         }

@@ -289,6 +289,19 @@ pub(crate) fn column_def_to_info_owned(col: ColumnDef) -> Info {
     }
 }
 
+/// Converts `prepare_bytes` column metadata to `tidb-server`'s [`Info`] vector: uses the
+/// new stack's lossless `Vec<Info>` directly when available (`#582`, `#1028`), and falls back
+/// to converting PoC `ColumnDef`s only for PoC-prepared statements.
+fn prepare_columns_to_infos(
+    info: &tidb_mysql_protocol::PreparedInfo,
+    column_infos: Option<Vec<Info>>,
+) -> Vec<Info> {
+    match column_infos {
+        Some(cols) => cols,
+        None => info.columns.iter().map(column_def_to_info).collect(),
+    }
+}
+
 /// Converts a PoC [`ColumnDef`] to `tidb-server`'s [`Info`] metadata struct.
 fn column_def_to_info(col: &ColumnDef) -> Info {
     let tp = match col.column_type {
@@ -2487,7 +2500,7 @@ impl QueryCtx for PocSessionCtx {
         self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
 
         let res = self.session.prepare_bytes(stmt_id, sql).await;
-        let (info, raw_col_names) = finish_prepare_bytes_adapter(self, res)?;
+        let (info, column_infos) = finish_prepare_bytes_adapter(self, res)?;
         let new_id = self
             .session
             .router
@@ -2495,18 +2508,7 @@ impl QueryCtx for PocSessionCtx {
             .and_then(|r| r.new_stack_stmt_id(stmt_id));
 
         let param_count = usize::from(info.param_count);
-        let columns: Vec<Info> = info
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                let mut ci = column_def_to_info(col);
-                if let Some(Some(raw)) = raw_col_names.get(i) {
-                    ci.raw_name = Some(raw.clone());
-                }
-                ci
-            })
-            .collect();
+        let columns = prepare_columns_to_infos(&info, column_infos);
         let params: Vec<Info> = (0..param_count)
             .map(|_| Info {
                 tp: mysql::TypeBlob,
@@ -3226,25 +3228,14 @@ mod tests {
                 stmt_id = stmt_id.checked_add(1).unwrap_or(1);
             }
             self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
-            let (info, raw_col_names) = self
+            let (info, column_infos) = self
                 .router
                 .prepare_bytes(&mut self.poc, stmt_id, sql)
                 .await
                 .map_err(sql_error_to_base)?;
             let new_id = self.router.new_stack_stmt_id(stmt_id);
             let param_count = usize::from(info.param_count);
-            let columns: Vec<Info> = info
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    let mut ci = column_def_to_info(col);
-                    if let Some(Some(raw)) = raw_col_names.get(i) {
-                        ci.raw_name = Some(raw.clone());
-                    }
-                    ci
-                })
-                .collect();
+            let columns = prepare_columns_to_infos(&info, column_infos);
             let params: Vec<Info> = (0..param_count)
                 .map(|_| Info {
                     tp: mysql::TypeBlob,
@@ -6061,7 +6052,7 @@ mod tests {
                                 let prep = self.poc.prepare(stmt_id, lowered).await;
                                 self.poc.prev_stmt.warning_count = self.poc.warnings.len() as i64;
                                 self.poc.prev_stmt.error_count = 0;
-                                prep.map(|info| (info, Vec::new()))
+                                prep.map(|info| (info, None))
                             }
                             Err(e) => {
                                 self.poc.warnings.clear();
@@ -6077,13 +6068,13 @@ mod tests {
                     }
                 }
             };
-            let (info, _raw) = finish_prepare_bytes_adapter(self, res)?;
+            let (info, column_infos) = finish_prepare_bytes_adapter(self, res)?;
             let new_id = self
                 .router
                 .as_ref()
                 .and_then(|r| r.new_stack_stmt_id(stmt_id));
             let param_count = usize::from(info.param_count);
-            let columns: Vec<Info> = info.columns.iter().map(column_def_to_info).collect();
+            let columns = prepare_columns_to_infos(&info, column_infos);
             let params: Vec<Info> = (0..param_count)
                 .map(|_| Info {
                     tp: mysql::TypeBlob,
@@ -7470,5 +7461,134 @@ mod tests {
         // Set commands]: the handshake's USE, the SET, and the COM_QUERY and COM_QUIT
         // labelled `Set` (Go v8.5.8 moves the same four series by 1, 1, 0 and 2).
         assert_eq!((label.as_str(), delta), ("Set", vec![1.0, 1.0, 0.0, 2.0]));
+    }
+
+    /// Regression test for `#1028`: `COM_STMT_PREPARE` over `ClientConn` must preserve
+    /// `tidb_server::column::Info` without lossy downgrade through `ColumnDef`, so VECTOR
+    /// casts emit `TypeLongBlob (251)` (matching `COM_QUERY` and Go v8.5.8) instead of
+    /// `TypeBlob (252)`.
+    #[tokio::test]
+    async fn prepared_vector_cast_wire_column_type_is_long_blob() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = StubPoc::new();
+        poc.schema_version = Some(1);
+        let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+        let ctx = TestDualStackCtx::new(router, poc);
+
+        let (server_io, mut client_io) = tokio::io::duplex(32 * 1024);
+        let mut cc = ClientConn::new(1028);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+        let conn_task = tokio::spawn(async move {
+            cc.run().await;
+        });
+
+        async fn send(s: &mut tokio::io::DuplexStream, payload: &[u8]) {
+            let len = payload.len();
+            let hdr = [
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                0u8,
+            ];
+            s.write_all(&hdr).await.unwrap();
+            s.write_all(payload).await.unwrap();
+            s.flush().await.unwrap();
+        }
+
+        fn parse_col_def_fixed(pkt: &[u8]) -> (u16, u32, u8, u16, u8) {
+            let mut pos = 0usize;
+            for _ in 0..6 {
+                let first = pkt[pos];
+                pos += 1;
+                let len = match first {
+                    0..=0xfa => first as usize,
+                    0xfc => {
+                        let v = u16::from_le_bytes([pkt[pos], pkt[pos + 1]]) as usize;
+                        pos += 2;
+                        v
+                    }
+                    0xfd => {
+                        let v =
+                            u32::from_le_bytes([pkt[pos], pkt[pos + 1], pkt[pos + 2], 0]) as usize;
+                        pos += 3;
+                        v
+                    }
+                    other => panic!("unexpected lenenc prefix {other:#x}"),
+                };
+                pos += len;
+            }
+            assert_eq!(pkt[pos], 0x0c, "expected fixed-fields length 0x0c");
+            pos += 1;
+            let charset = u16::from_le_bytes([pkt[pos], pkt[pos + 1]]);
+            let col_len =
+                u32::from_le_bytes([pkt[pos + 2], pkt[pos + 3], pkt[pos + 4], pkt[pos + 5]]);
+            let col_type = pkt[pos + 6];
+            let flags = u16::from_le_bytes([pkt[pos + 7], pkt[pos + 8]]);
+            let decimals = pkt[pos + 9];
+            (charset, col_len, col_type, flags, decimals)
+        }
+
+        for sql in [
+            "SELECT CAST('[1,2,3]' AS VECTOR(3))",
+            "SELECT CAST('[1,2,3]' AS VECTOR<FLOAT>(3))",
+            "SELECT CAST('[1,2,3]' AS VECTOR)",
+        ] {
+            // COM_STMT_PREPARE wire column definition.
+            let mut prep = vec![mysql::ComStmtPrepare];
+            prep.extend_from_slice(sql.as_bytes());
+            send(&mut client_io, &prep).await;
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(ok[0], 0, "{sql}: prepare failed: {ok:?}");
+            let (_, prep_col_pkt) = read_packet(&mut client_io).await;
+
+            // COM_QUERY wire column definition for the same SQL.
+            let mut query = vec![mysql::ComQuery];
+            query.extend_from_slice(sql.as_bytes());
+            send(&mut client_io, &query).await;
+            let (_, col_cnt) = read_packet(&mut client_io).await;
+            assert_eq!(col_cnt, vec![1], "{sql}: query failed: {col_cnt:?}");
+            let (_, query_col_pkt) = read_packet(&mut client_io).await;
+            let _ = read_packet(&mut client_io).await; // row
+            let _ = read_packet(&mut client_io).await; // eof
+
+            let (charset, col_len, col_type, flags, _decimals) = parse_col_def_fixed(&prep_col_pkt);
+            assert_eq!(
+                col_type,
+                mysql::TypeLongBlob,
+                "{sql}: prepared column type must be LONG_BLOB (251), got {col_type}"
+            );
+            assert_eq!(
+                charset,
+                mysql::DefaultCollationID as u16,
+                "{sql}: prepared VECTOR charset must be DefaultCollationID"
+            );
+            assert_eq!(
+                col_len,
+                mysql::MaxLongBlobWidth as u32,
+                "{sql}: prepared VECTOR column_length must be MaxLongBlobWidth"
+            );
+            assert_eq!(
+                flags & (mysql::BinaryFlag as u16),
+                0,
+                "{sql}: prepared VECTOR must not carry BinaryFlag"
+            );
+            assert_eq!(
+                prep_col_pkt, query_col_pkt,
+                "{sql}: COM_STMT_PREPARE column packet must match COM_QUERY byte-for-byte"
+            );
+        }
+
+        send(&mut client_io, &[mysql::ComQuit]).await;
+        conn_task.await.unwrap();
     }
 }

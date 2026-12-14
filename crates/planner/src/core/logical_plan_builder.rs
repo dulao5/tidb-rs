@@ -2089,16 +2089,6 @@ impl<'ast> PlanBuilder<'ast> {
                 ..Column::default()
             }));
         }
-        let u_schema = new_schema(union_cols.clone());
-        {
-            let u = ctx
-                .arena
-                .downcast_mut::<crate::logicalop::LogicalUnionAll>(u_id)
-                .expect("a LogicalUnionAll");
-            u.sp.set_schema(Some(u_schema.clone_schema()));
-            u.sp.set_output_names(names);
-        }
-
         // Process each child and add a projection above original child.
         // So the schema of `UnionAll` can be the same with its children's.
         let mut new_children = Vec::with_capacity(children.len());
@@ -2111,17 +2101,25 @@ impl<'ast> PlanBuilder<'ast> {
                 let src_type = &src_col.ret_type;
                 let src_expr = tidb_expression::Expr::Column((**src_col).clone()).into_ref();
                 if !src_type.equal(dst_type) {
-                    exprs.push(tidb_expression::builtin_cast::build_cast_function4_union(
+                    let cast_expr = tidb_expression::builtin_cast::build_cast_function4_union(
                         ctx.expr_ctx.as_ref(),
                         src_expr,
                         (**dst_type).clone(),
-                    )?);
+                    )?;
+                    // Go aliasing (M-FT): `BuildCastFunction4Union` passes `unionCols[i].RetType`
+                    // by pointer into `BuildCastFunctionWithCheck`, which mutates it in place
+                    // (clearing `NotNullFlag` when a branch is nullable such as `TypeNull`, and
+                    // adjusting `flen` for `TypeBit` -> `ETString`). Reflect that mutation back
+                    // onto `union_cols[i]` so `u.schema()` and subsequent branches match Go.
+                    Arc::make_mut(&mut union_cols[i]).ret_type =
+                        Arc::new(cast_expr.get_type(&*eval_ctx).into_owned());
+                    exprs.push(cast_expr);
                 } else {
                     exprs.push(src_expr);
                 }
             }
             self.opt_flag |= FlagEliminateProjection;
-            let mut proj_schema = u_schema.clone_schema();
+            let mut proj_schema = new_schema(union_cols.clone());
             // reset the schema type to make the "not null" flag right.
             for (i, expr) in exprs.iter().enumerate() {
                 Arc::make_mut(&mut proj_schema.columns[i]).ret_type =
@@ -2131,6 +2129,14 @@ impl<'ast> PlanBuilder<'ast> {
             proj.sp.set_schema(Some(proj_schema));
             proj.set_children(vec![child]);
             new_children.push(ctx.arena.alloc(Box::new(proj)));
+        }
+        {
+            let u = ctx
+                .arena
+                .downcast_mut::<crate::logicalop::LogicalUnionAll>(u_id)
+                .expect("a LogicalUnionAll");
+            u.sp.set_schema(Some(new_schema(union_cols)));
+            u.sp.set_output_names(names);
         }
         ctx.arena.get_mut(u_id).set_children(new_children);
         Ok(())

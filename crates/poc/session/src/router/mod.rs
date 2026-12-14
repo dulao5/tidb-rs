@@ -174,9 +174,10 @@ pub struct NewPrepared {
     pub stmt_id: u32,
     /// Parameter count and column definitions.
     pub info: PreparedInfo,
-    /// Side-channel raw (possibly non-UTF-8) column header bytes (`#582`) carried alongside
-    /// frozen `tidb_mysql_protocol::ColumnDef` for `tidb_server::column::Info.raw_name`.
-    pub raw_col_names: Vec<Option<Vec<u8>>>,
+    /// Lossless `tidb-server` column metadata from `convert_column_info`, preserving
+    /// non-UTF-8 column header bytes (`raw_name`, `#582`) and MySQL wire types absent from
+    /// frozen `tidb_mysql_protocol::ColumnType` (e.g. `TypeTiDBVectorFloat32`, `#1028`).
+    pub column_infos: Vec<tidb_server::column::Info>,
 }
 
 /// The ported stack as the router sees it: the new session plus the glue that turns its
@@ -2216,14 +2217,16 @@ impl Router {
             .map(|(info, _)| info)
     }
 
-    /// Raw-bytes `COM_STMT_PREPARE` (`#582`): passes raw bytes directly to both `tidb-session`
-    /// and PoC fallback, returning `(PreparedInfo, raw_col_names)`.
+    /// Raw-bytes `COM_STMT_PREPARE` (`#582`, `#1028`): passes raw bytes directly to both
+    /// `tidb-session` and PoC fallback, returning `(PreparedInfo, Option<Vec<Info>>)` so the
+    /// server driver uses the new stack's lossless `tidb_server::column::Info` without
+    /// round-tripping through frozen `ColumnDef`.
     pub async fn prepare_bytes(
         &mut self,
         poc: &mut dyn PocEngine,
         stmt_id: u32,
         sql: &[u8],
-    ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
+    ) -> Result<(PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
         self.new.refresh_info_schema();
         self.ensure_globals();
         self.prepare_text_failed = false;
@@ -2252,7 +2255,7 @@ impl Router {
         poc: &mut dyn PocEngine,
         stmt_id: u32,
         sql: &[u8],
-    ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
+    ) -> Result<(PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
         if let Err(err) = self.check_admission() {
             self.clear_warnings_on_prepare_reject(poc);
             return Err(sql_error(&err));
@@ -2371,11 +2374,17 @@ impl Router {
                     new_id: n.stmt_id,
                     columns: n.info.columns.clone(),
                 }),
-                Ok((n.info, n.raw_col_names)),
+                Ok((
+                    n.info,
+                    (!n.column_infos.is_empty()).then_some(n.column_infos),
+                )),
             ),
             (Ok(Ok(n)), Err(_)) => (
                 Some(Owner::New { new_id: n.stmt_id }),
-                Ok((n.info, n.raw_col_names)),
+                Ok((
+                    n.info,
+                    (!n.column_infos.is_empty()).then_some(n.column_infos),
+                )),
             ),
             // A Go-ported error: returned as it is (§4.3 step 3).
             (Ok(Err(e)), old) => {
@@ -2384,7 +2393,7 @@ impl Router {
                 }
                 (None, Err(sql_error(&e)))
             }
-            (Err(reason), Ok(info)) => (Some(Owner::Poc(reason)), Ok((info, Vec::new()))),
+            (Err(reason), Ok(info)) => (Some(Owner::Poc(reason)), Ok((info, None))),
             (Err(_), Err(pe)) => (None, Err(pe)),
         };
         if let Some(owner) = owner {

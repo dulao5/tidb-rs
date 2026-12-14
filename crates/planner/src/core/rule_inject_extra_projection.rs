@@ -120,7 +120,7 @@ pub fn inject_proj_below_union(
     ctx: &PlanCtx<'_>,
     mut plan: PhysicalPlanRef,
 ) -> Result<PhysicalPlanRef, Error> {
-    let (is_mpp, union_schema, children) = {
+    let (is_mpp, mut union_schema, children) = {
         let un = plan
             .as_any()
             .downcast_ref::<crate::core::physical_plans::PhysicalUnionAll>()
@@ -133,11 +133,13 @@ pub fn inject_proj_below_union(
     let _ = is_mpp;
     let mut new_children = children;
     let mut changed = false;
+    let mut schema_changed = false;
+    let eval_ctx = ctx.eval_ctx();
     for ch in &mut new_children {
         let mut exprs = Vec::with_capacity(ch.schema().columns.len());
         let mut need_change = false;
-        for (i, dst_col) in union_schema.columns.iter().enumerate() {
-            let dst_type = &dst_col.ret_type;
+        for i in 0..union_schema.columns.len() {
+            let dst_type = &union_schema.columns[i].ret_type;
             let mut src_col = (*ch.schema().columns[i]).clone();
             src_col.index = i as isize;
             let src_type = &src_col.ret_type;
@@ -146,11 +148,18 @@ pub fn inject_proj_below_union(
                     != tidb_base::mysql::has_not_null_flag(src_type.get_flag()))
             {
                 let src_expr = tidb_expression::Expr::Column(src_col).into_ref();
-                exprs.push(tidb_expression::builtin_cast::build_cast_function4_union(
+                let cast_expr = tidb_expression::builtin_cast::build_cast_function4_union(
                     ctx.expr_ctx.as_ref(),
                     src_expr,
                     (**dst_type).clone(),
-                )?);
+                )?;
+                // Go aliasing (M-FT): reflect in-place `dstType` mutation back onto `un.schema`.
+                let new_tp = cast_expr.get_type(&*eval_ctx).into_owned();
+                if new_tp != *union_schema.columns[i].ret_type {
+                    Arc::make_mut(&mut union_schema.columns[i]).ret_type = Arc::new(new_tp);
+                    schema_changed = true;
+                }
+                exprs.push(cast_expr);
                 need_change = true;
             } else {
                 exprs.push(tidb_expression::Expr::Column(src_col).into_ref());
@@ -168,8 +177,14 @@ pub fn inject_proj_below_union(
             changed = true;
         }
     }
-    if changed {
-        make_mut_plan(&mut plan).set_children(new_children);
+    if changed || schema_changed {
+        let m = make_mut_plan(&mut plan);
+        if schema_changed {
+            m.set_schema(union_schema);
+        }
+        if changed {
+            m.set_children(new_children);
+        }
     }
     Ok(plan)
 }
