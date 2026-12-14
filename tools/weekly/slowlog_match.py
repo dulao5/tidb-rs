@@ -1036,17 +1036,11 @@ def runs_in(base):
 
 def _configure_slow_log(ep, explicit_file=None, fallback_dir=None):
     """Set `tidb_slow_log_threshold = 0`, read it back to confirm 0, and resolve the slow log
-    file path (spec §5.6.1). If `SET GLOBAL` returns 1235 (not yet supported on tidb-rs), still
-    read back `@@GLOBAL.tidb_slow_log_threshold` and fail unless it is already 0 (e.g. from
-    `[instance] tidb_slow_log_threshold = 0` in config)."""
+    file path (spec §5.6.1)."""
     conn = plan_match.connect(ep)
     try:
         with conn.cursor() as cur:
-            try:
-                cur.execute("SET GLOBAL tidb_slow_log_threshold = 0")
-            except Exception as e:  # noqa: BLE001
-                if "1235" not in str(e):
-                    raise
+            cur.execute("SET GLOBAL tidb_slow_log_threshold = 0")
             cur.execute("SELECT @@GLOBAL.tidb_slow_log_threshold")
             row = cur.fetchone()
             raw_val = row[0] if row else None

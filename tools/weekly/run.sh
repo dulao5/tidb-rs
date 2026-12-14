@@ -169,14 +169,12 @@ start_fallback() {
 
 # A second tidb-rs with --new-stack=strict on 27002 (VS1 plan §4.3: VS1-shaped SELECTs on the
 # new stack, a boundary stub answers 1235, everything else on the PoC).
-# Sets tidb_slow_log_threshold = 0 in config because tidb-rs does not yet support
-# `SET GLOBAL tidb_slow_log_threshold = 0` (slowlog_match.py still tries SET GLOBAL and reads
-# back @@GLOBAL.tidb_slow_log_threshold to confirm 0), and loads stats fully at startup so
-# Binary_plan estCost matches Go TiDB deterministically (#891). With --config, keep host and
-# status-host on 127.0.0.1 as without it.
+# Loads stats fully at startup so Binary_plan estCost matches Go TiDB deterministically (#891);
+# slowlog_match.py configures `SET GLOBAL tidb_slow_log_threshold = 0` at runtime (#890). With
+# --config, keep host and status-host on 127.0.0.1 as without it.
 start_strict() {
     local strict_cfg=$out/$part-tidb-rs-strict.toml
-    printf '[instance]\ntidb_slow_log_threshold = 0\n\n[performance]\nlite-init-stats = false\nforce-init-stats = true\n' >"$strict_cfg"
+    printf '[performance]\nlite-init-stats = false\nforce-init-stats = true\n' >"$strict_cfg"
     TIDB_RS_NEW_STACK=strict "$bin" -P 27002 --status-port "$strict_status_port" --pd "$pd" \
         --config "$strict_cfg" --host 127.0.0.1 --status-host 127.0.0.1 \
         --auto-tls=false --route-trace --log-slow-query "$out/$part-tidb-rs-strict-slow.log" \
@@ -801,9 +799,8 @@ locks)
     ;;
 metrics)
     start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
-    # The strict tidb-rs without start_strict's config: that one sets tidb_slow_log_threshold = 0,
-    # which would make every statement a slow query; this part compares the slow-query metrics
-    # at the 300 ms default on both sides.
+    # Start a default-config strict tidb-rs (no --route-trace / --log-slow-query / force-init-stats)
+    # so this part compares slow-query metrics at the 300 ms default on both sides.
     strict=()
     TIDB_RS_NEW_STACK=strict "$bin" -P 27002 --status-port "$strict_status_port" --pd "$pd" --auto-tls=false \
         >"$out/$part-tidb-rs-strict.log" 2>&1 &

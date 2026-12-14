@@ -1915,7 +1915,7 @@ impl PocState {
         self.default_vars_mut()?;
         // Privilege check for supported ScopeInstance `SET GLOBAL` assignments
         // (Go `pkg/planner/core/planbuilder.go:739-742`: only when `IsGlobal`, `withGrant = false`).
-        check_set_global_expensive_privilege(
+        check_set_global_instance_privilege(
             self.privilege_manager.as_deref(),
             &self.active_roles,
             assignments,
@@ -1961,7 +1961,42 @@ impl PocState {
     }
 }
 
-fn check_set_global_expensive_privilege(
+/// Whether a `ScopeInstance` system variable can be updated in-process via `SET GLOBAL`
+/// (or legacy non-`GLOBAL` when `tidb_enable_legacy_instance_scope` is ON) with live runtime
+/// effect and no cluster metadata write.
+///
+/// Matches Go v8.5.8 `pkg/sessionctx/variable/sysvar.go` & `pkg/executor/set.go`:
+/// - Included (11): every writable `ScopeInstance` variable whose `set_global` hook is ported
+///   AND whose updated process-global state is actively consumed by `tidb-rs`.
+/// - Excluded / stays `1235` (6):
+///   - `tidb_service_scope`: Go `pkg/executor/set.go:171-183` also writes disttask cluster
+///     metadata via `taskMgr.InitMetaSession` (cannot write cluster metadata on this node).
+///   - `tidb_rc_read_check_ts`: fenced in `FENCED_SYSVARS` (`N11 D11`, provisional `#146`;
+///     `client-rust` does not yet support RC check-TS reads).
+///   - `tidb_pprof_sql_cpu`, `ddl_slow_threshold`, `tidb_enable_ddl`, `tidb_enable_stats_owner`:
+///     underlying subsystems (SQL CPU pprof goroutine labels, DDL, stats owner) are not yet
+///     ported, so accepting `SET GLOBAL` would silently no-op (Constitution Art. 5).
+pub(crate) fn supports_global_instance_set(sv: &tidb_sessionctx::variable::SysVar) -> bool {
+    sv.has_instance_scope()
+        && !sv.read_only
+        && sv.set_global.is_some()
+        && matches!(
+            sv.name,
+            "tidb_log_file_max_days"
+                | "tidb_general_log"
+                | "tidb_slow_log_threshold"
+                | "tidb_record_plan_in_slow_log"
+                | "tidb_enable_slow_log"
+                | "tidb_check_mb4_value_in_utf8"
+                | "tidb_force_priority"
+                | "tidb_expensive_query_time_threshold"
+                | "tidb_expensive_txn_time_threshold"
+                | "tidb_enable_collect_execution_info"
+                | "max_connections"
+        )
+}
+
+fn check_set_global_instance_privilege(
     privilege_manager: Option<&dyn tidb_privilege::PrivilegeManager>,
     active_roles: &[tidb_parser::auth::RoleIdentity],
     assignments: &[SetAssignment],
@@ -1971,12 +2006,9 @@ fn check_set_global_expensive_privilege(
     };
     let needs_global_priv = assignments.iter().any(|a| match a {
         SetAssignment::SysVar { name, global, .. } if *global => {
-            tidb_sessionctx::variable::get_sys_var(name).is_some_and(|sv| {
-                matches!(
-                    sv.name,
-                    "tidb_expensive_query_time_threshold" | "tidb_expensive_txn_time_threshold"
-                )
-            })
+            tidb_sessionctx::variable::get_sys_var(name)
+                .as_deref()
+                .is_some_and(supports_global_instance_set)
         }
         _ => false,
     });
@@ -2446,10 +2478,7 @@ fn check_set(
                             .fast_gen_by_args(tidb_base::go_args![sys_var.name.to_owned()]),
                     );
                 }
-                if matches!(
-                    sys_var.name,
-                    "tidb_expensive_query_time_threshold" | "tidb_expensive_txn_time_threshold"
-                ) {
+                if supports_global_instance_set(&sys_var) {
                     return Ok(SetChange {
                         writes: vec![VarWrite::GlobalInstance(
                             sys_var.name.to_owned(),
@@ -5100,7 +5129,7 @@ mod fence_tests {
                 ),
             ),
             (
-                "SET tidb_general_log = 1",
+                "SET tidb_service_scope = 'background'",
                 (
                     1235,
                     "42000",
@@ -7280,8 +7309,13 @@ mod kill_and_guard_tests {
         assert_eq!(pi_sleep.max_execution_time, 0);
     }
 
+    static GLOBAL_INSTANCE_VAR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn set_mem_quota_query_and_expensive_threshold_work() {
+        let _guard = GLOBAL_INSTANCE_VAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(
             router::newstack::ClusterGlobals::compiled_defaults(),
         ));
@@ -7364,31 +7398,45 @@ mod kill_and_guard_tests {
 
         let global_q = lower_set("SET GLOBAL tidb_expensive_query_time_threshold = 30");
         let global_txn = lower_set("SET GLOBAL tidb_expensive_txn_time_threshold = 300");
+        let global_slow = lower_set("SET GLOBAL tidb_slow_log_threshold = 0");
+        let global_max_conn = lower_set("SET GLOBAL max_connections = 200");
         let non_global_q = lower_set("SET tidb_expensive_query_time_threshold = 30");
+        let non_global_slow = lower_set("SET tidb_slow_log_threshold = 0");
         let session_quota = lower_set("SET tidb_mem_quota_query = 1048576");
 
         // 1. User with SUPER (no grant option) succeeds.
-        assert!(check_set_global_expensive_privilege(Some(&super_pm), &[], &global_q).is_ok());
-        assert!(check_set_global_expensive_privilege(Some(&super_pm), &[], &global_txn).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&super_pm), &[], &global_q).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&super_pm), &[], &global_txn).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&super_pm), &[], &global_slow).is_ok());
+        assert!(
+            check_set_global_instance_privilege(Some(&super_pm), &[], &global_max_conn).is_ok()
+        );
 
         // 2. User with SYSTEM_VARIABLES_ADMIN (no grant option) succeeds.
-        assert!(check_set_global_expensive_privilege(Some(&admin_pm), &[], &global_q).is_ok());
-        assert!(check_set_global_expensive_privilege(Some(&admin_pm), &[], &global_txn).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&admin_pm), &[], &global_q).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&admin_pm), &[], &global_txn).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&admin_pm), &[], &global_slow).is_ok());
+        assert!(
+            check_set_global_instance_privilege(Some(&admin_pm), &[], &global_max_conn).is_ok()
+        );
 
         // 3. Unprivileged user gets exact 1227 with "SUPER or SYSTEM_VARIABLES_ADMIN" (no "(s)").
-        let err =
-            check_set_global_expensive_privilege(Some(&unpriv_pm), &[], &global_q).unwrap_err();
-        assert_eq!(err.code, 1227);
-        assert_eq!(
-            err.message,
-            "Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation"
-        );
+        for global_assign in [&global_q, &global_slow, &global_max_conn] {
+            let err = check_set_global_instance_privilege(Some(&unpriv_pm), &[], global_assign)
+                .unwrap_err();
+            assert_eq!(err.code, 1227);
+            assert_eq!(
+                err.message,
+                "Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation"
+            );
+        }
 
         // 4. Non-GLOBAL SET does NOT trigger the global privilege check even for unprivileged user.
-        assert!(check_set_global_expensive_privilege(Some(&unpriv_pm), &[], &non_global_q).is_ok());
+        assert!(check_set_global_instance_privilege(Some(&unpriv_pm), &[], &non_global_q).is_ok());
         assert!(
-            check_set_global_expensive_privilege(Some(&unpriv_pm), &[], &session_quota).is_ok()
+            check_set_global_instance_privilege(Some(&unpriv_pm), &[], &non_global_slow).is_ok()
         );
+        assert!(check_set_global_instance_privilege(Some(&unpriv_pm), &[], &session_quota).is_ok());
     }
 
     /// Must-Fix #1 (PoC production path): an open `PocTxn` records wall-clock `create_time` and
@@ -9183,5 +9231,310 @@ mod kill_and_guard_tests {
             );
             assert_eq!(router.session_condition(&poc), None, "{mode:?}");
         }
+    }
+
+    /// Regression test for #890: `SET GLOBAL` on writable `ScopeInstance` variables with ported
+    /// in-process setters (including `tidb_slow_log_threshold`) succeeds through `run_set_in_txn`
+    /// and reads back via `SELECT @@GLOBAL.<var>` on the new stack in both `Strict` and `Fallback`
+    /// modes, legacy non-`GLOBAL` `SET tidb_slow_log_threshold = 0` emits warning `1105` without
+    /// marking the router session diverged, while `tidb_service_scope`, `ScopeGlobal` variables,
+    /// and read-only `ScopeInstance` variables keep their exact refusal codes.
+    #[test]
+    fn scope_instance_set_global_and_legacy_instance_scope() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use router::newstack::{ClusterGlobals, NewSession, compiled_defaults_cache};
+        use router::{BoxFut, NewStackMode, PocEngine, PocValues, Router};
+        use tidb_metrics::StmtType;
+        use tidb_mysql_protocol::{Param, PreparedInfo, Response, SqlError, Value};
+        use tidb_sql::{Lowered, Statement};
+
+        struct RestoreGlobals {
+            cfg: tidb_base::config::Config,
+            log_max_days: i32,
+            general_log: bool,
+            force_priority: i32,
+            exp_query: u64,
+            exp_txn: u64,
+        }
+        impl Drop for RestoreGlobals {
+            fn drop(&mut self) {
+                tidb_base::config::store_global_config(Arc::new(self.cfg.clone()));
+                tidb_sessionctx::variable::tidb_vars::GlobalLogMaxDays
+                    .store(self.log_max_days, SeqCst);
+                tidb_sessionctx::variable::tidb_vars::ProcessGeneralLog
+                    .store(self.general_log, SeqCst);
+                tidb_sessionctx::variable::tidb_vars::ForcePriority
+                    .store(self.force_priority, SeqCst);
+                tidb_sessionctx::variable::tidb_vars::ExpensiveQueryTimeThreshold
+                    .store(self.exp_query, SeqCst);
+                tidb_sessionctx::variable::tidb_vars::ExpensiveTxnTimeThreshold
+                    .store(self.exp_txn, SeqCst);
+            }
+        }
+        let _lock = GLOBAL_INSTANCE_VAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreGlobals {
+            cfg: (**tidb_base::config::get_global_config()).clone(),
+            log_max_days: tidb_sessionctx::variable::tidb_vars::GlobalLogMaxDays.load(SeqCst),
+            general_log: tidb_sessionctx::variable::tidb_vars::ProcessGeneralLog.load(SeqCst),
+            force_priority: tidb_sessionctx::variable::tidb_vars::ForcePriority.load(SeqCst),
+            exp_query: tidb_sessionctx::variable::tidb_vars::ExpensiveQueryTimeThreshold
+                .load(SeqCst),
+            exp_txn: tidb_sessionctx::variable::tidb_vars::ExpensiveTxnTimeThreshold.load(SeqCst),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            struct RealSetPoc {
+                vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+                set_applied: usize,
+                new_in_txn: bool,
+                last_warnings: Vec<tidb_base::contextutil::SQLWarn>,
+            }
+            impl RealSetPoc {
+                fn new() -> Self {
+                    Self {
+                        vars: build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap(),
+                        set_applied: 0,
+                        new_in_txn: false,
+                        last_warnings: Vec::new(),
+                    }
+                }
+            }
+            impl PocEngine for RealSetPoc {
+                fn admissible_schema_version(&self) -> Option<i64> {
+                    None
+                }
+                fn in_txn(&self) -> bool {
+                    false
+                }
+                fn values(&self) -> PocValues {
+                    PocValues {
+                        current_db: Some("test".to_owned()),
+                        collation_database: None,
+                        charset: "utf8mb4".to_owned(),
+                        collation: "utf8mb4_bin".to_owned(),
+                        results_charset: Some("utf8mb4".to_owned()),
+                    }
+                }
+                fn set_applied(&self) -> usize {
+                    self.set_applied
+                }
+                fn begin_command(&mut self) {}
+                fn start_statement(&mut self, _: StmtType, _: Duration) {}
+                fn run<'a>(
+                    &'a mut self,
+                    lowered: &'a Lowered,
+                ) -> BoxFut<'a, Result<Response, SqlError>> {
+                    let res = match &lowered.stmt {
+                        Statement::Set(assignments) => {
+                            self.last_warnings.clear();
+                            let mut warns = Vec::new();
+                            let (applied, r) =
+                                run_set_in_txn(&mut self.vars, self.new_in_txn, assignments, |c| {
+                                    warns.extend(c.warnings);
+                                });
+                            self.set_applied = applied;
+                            self.last_warnings = warns;
+                            r.map(|()| ok())
+                        }
+                        _ => Err(SqlError::new(1105, "unexpected PoC statement in test")),
+                    };
+                    Box::pin(async move { res })
+                }
+                fn prepare(
+                    &mut self,
+                    _: u32,
+                    _: Lowered,
+                ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+                    Box::pin(async { Err(SqlError::new(1105, "prepare")) })
+                }
+                fn execute(
+                    &mut self,
+                    _: u32,
+                    _: Vec<Param>,
+                ) -> BoxFut<'_, Result<Response, SqlError>> {
+                    Box::pin(async { Err(SqlError::new(1105, "execute")) })
+                }
+                fn close(&mut self, _: u32) {}
+                fn set_prev_stmt(&mut self, _: &router::LastStmtInfo) {}
+                fn set_new_in_txn(&mut self, in_txn: bool) {
+                    self.new_in_txn = in_txn;
+                }
+            }
+
+            let cell = |resp: Response| -> String {
+                match resp {
+                    Response::Encoded(enc) => {
+                        assert_eq!(enc.rows.len(), 1);
+                        let len = enc.rows[0][0] as usize;
+                        String::from_utf8_lossy(&enc.rows[0][1..1 + len]).into_owned()
+                    }
+                    Response::ResultSet(rs) => {
+                        assert_eq!(rs.rows.len(), 1);
+                        match &rs.rows[0][0] {
+                            Value::Int(v) => v.to_string(),
+                            Value::UInt(v) => v.to_string(),
+                            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                            other => panic!("unexpected cell: {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Encoded or ResultSet, got {other:?}"),
+                }
+            };
+
+            // 1. Primary #890 reproduction across Strict and Fallback:
+            //    SET GLOBAL tidb_slow_log_threshold = 0 -> read back 0 -> DEFAULT restores 300;
+            //    legacy non-GLOBAL `SET tidb_slow_log_threshold = 0` emits warning 1105 and does not
+            //    poison the router's `diverged` set.
+            for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+                let ns = NewSession::new_with_empty_store(compiled_defaults_cache());
+                let mut poc = RealSetPoc::new();
+                let mut router = Router::new(mode, Box::new(ns), &poc.values());
+
+                router
+                    .query(&mut poc, "SET GLOBAL tidb_slow_log_threshold = 0")
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("{mode:?}: SET GLOBAL tidb_slow_log_threshold = 0 failed: {e:?}")
+                    });
+                assert_eq!(
+                    cell(
+                        router
+                            .query(&mut poc, "SELECT @@GLOBAL.tidb_slow_log_threshold")
+                            .await
+                            .unwrap()
+                    ),
+                    "0",
+                    "{mode:?}: read back 0"
+                );
+                assert_eq!(router.session_condition(&poc), None, "{mode:?}");
+
+                router
+                    .query(&mut poc, "SET GLOBAL tidb_slow_log_threshold = DEFAULT")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    cell(
+                        router
+                            .query(&mut poc, "SELECT @@GLOBAL.tidb_slow_log_threshold")
+                            .await
+                            .unwrap()
+                    ),
+                    "300",
+                    "{mode:?}: read back DEFAULT"
+                );
+
+                // Legacy instance scope (without GLOBAL): succeeds with ErrInstanceScope warning and
+                // must not mark the router session diverged.
+                router
+                    .query(&mut poc, "SET tidb_slow_log_threshold = 0")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    poc.last_warnings.len(),
+                    1,
+                    "{mode:?}: expected ErrInstanceScope warning"
+                );
+                assert_eq!(
+                    cell(
+                        router
+                            .query(&mut poc, "SELECT @@GLOBAL.tidb_slow_log_threshold")
+                            .await
+                            .unwrap()
+                    ),
+                    "0",
+                    "{mode:?}: legacy read back 0"
+                );
+                assert_eq!(
+                    router.session_condition(&poc),
+                    None,
+                    "{mode:?}: legacy ScopeInstance SET must not mark router session diverged"
+                );
+
+                router
+                    .query(&mut poc, "SET GLOBAL tidb_slow_log_threshold = DEFAULT")
+                    .await
+                    .unwrap();
+            }
+
+            // 2. All 11 writable ScopeInstance variables with ported in-process setters and live
+            //    runtime consumers round-trip under `--new-stack=strict`.
+            let ns = NewSession::new_with_empty_store(compiled_defaults_cache());
+            let mut poc = RealSetPoc::new();
+            let mut router = Router::new(NewStackMode::Strict, Box::new(ns), &poc.values());
+            let roundtrip_cases = [
+                ("tidb_log_file_max_days", "7", "7"),
+                ("tidb_general_log", "ON", "1"),
+                ("tidb_slow_log_threshold", "123", "123"),
+                ("tidb_record_plan_in_slow_log", "ON", "1"),
+                ("tidb_enable_slow_log", "OFF", "0"),
+                ("tidb_check_mb4_value_in_utf8", "OFF", "0"),
+                ("tidb_force_priority", "'HIGH_PRIORITY'", "HIGH_PRIORITY"),
+                ("tidb_expensive_query_time_threshold", "45", "45"),
+                ("tidb_expensive_txn_time_threshold", "450", "450"),
+                ("tidb_enable_collect_execution_info", "OFF", "0"),
+                ("max_connections", "250", "250"),
+            ];
+            for (var, set_expr, want_readback) in roundtrip_cases {
+                let set_sql = format!("SET GLOBAL {var} = {set_expr}");
+                router
+                    .query(&mut poc, &set_sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{set_sql} failed: {e:?}"));
+                let sel_sql = format!("SELECT @@GLOBAL.{var}");
+                let got = cell(router.query(&mut poc, &sel_sql).await.unwrap());
+                assert_eq!(got, want_readback, "{set_sql} -> {sel_sql}");
+                router
+                    .query(&mut poc, &format!("SET GLOBAL {var} = DEFAULT"))
+                    .await
+                    .unwrap_or_else(|e| panic!("SET GLOBAL {var} = DEFAULT failed: {e:?}"));
+            }
+
+            // 3. The 6 writable ScopeInstance variables without safe live in-process semantics stay
+            //    at 1235 (cluster write, fenced N11 D11, or unported subsystem).
+            for (var, set_expr) in [
+                ("tidb_service_scope", "'background'"),
+                ("tidb_rc_read_check_ts", "ON"),
+                ("tidb_pprof_sql_cpu", "1"),
+                ("ddl_slow_threshold", "500"),
+                ("tidb_enable_ddl", "OFF"),
+                ("tidb_enable_stats_owner", "OFF"),
+            ] {
+                let sql = format!("SET GLOBAL {var} = {set_expr}");
+                let err = router.query(&mut poc, &sql).await.unwrap_err();
+                assert_eq!(err.code, 1235, "{sql} must stay 1235: {err:?}");
+                assert_eq!(
+                    err.message, "This version of TiDB doesn't yet support 'SET GLOBAL'",
+                    "{sql}"
+                );
+            }
+
+            // 4. Read-only ScopeInstance variables still return Go's 1238 (not 1235).
+            for ro_var in [
+                "tidb_config",
+                "plugin_load",
+                "plugin_dir",
+                "tidb_stmt_summary_filename",
+            ] {
+                let err = router
+                    .query(&mut poc, &format!("SET GLOBAL {ro_var} = 'x'"))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, 1238, "{ro_var} must return 1238: {err:?}");
+            }
+
+            // 5. Regular ScopeGlobal / ScopeGlobal|ScopeSession variables still return 1235.
+            let err = router
+                .query(&mut poc, "SET GLOBAL max_execution_time = 100")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 1235, "ScopeGlobal var must stay 1235: {err:?}");
+        });
     }
 }
