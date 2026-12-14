@@ -2,6 +2,7 @@
 //! TiKV store: what Go's `copr_test` package checks with mockstore (keep order, region
 //! errors rebuilding the tasks, locks, paging, other errors, the lite worker).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +38,10 @@ struct MockStore {
     buckets: Mutex<Option<tikv_client::proto::metapb::Buckets>>,
     /// `UpdateBucketsIfNeeded` calls.
     bucket_updates: Mutex<Vec<(RegionVerID, u64)>>,
+    /// If set, `send_req_ctx` returns an error once `sends >= threshold`.
+    fail_send_after: Option<usize>,
+    /// If true, the first `send_req_ctx` records a `txnLockFast` backoff on `bo` before returning.
+    backoff_on_first_send: std::sync::atomic::AtomicBool,
 }
 
 impl MockStore {
@@ -65,6 +70,8 @@ impl MockStore {
             max_in_flight: AtomicUsize::new(0),
             buckets: Mutex::new(None),
             bucket_updates: Mutex::new(Vec::new()),
+            fail_send_after: None,
+            backoff_on_first_send: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -92,6 +99,26 @@ impl MockStore {
 
 struct Bo {
     misses: Arc<AtomicUsize>,
+    total_sleep_ms: i64,
+    backoff_times: HashMap<String, isize>,
+    backoff_sleep_ms: HashMap<String, isize>,
+}
+
+impl Bo {
+    fn new(misses: Arc<AtomicUsize>) -> Self {
+        Self {
+            misses,
+            total_sleep_ms: 0,
+            backoff_times: HashMap::new(),
+            backoff_sleep_ms: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, name: &str, sleep_ms: i64) {
+        self.total_sleep_ms += sleep_ms;
+        *self.backoff_times.entry(name.to_owned()).or_insert(0) += 1;
+        *self.backoff_sleep_ms.entry(name.to_owned()).or_insert(0) += sleep_ms as isize;
+    }
 }
 
 impl Backoffer for Bo {
@@ -99,17 +126,25 @@ impl Backoffer for Bo {
         if self.misses.fetch_add(1, Ordering::SeqCst) > 20 {
             return Err(err);
         }
+        self.record("regionMiss", 2);
         Ok(())
     }
     async fn backoff_with_max_sleep_txn_lock_fast(
         &mut self,
-        _ms: i64,
+        ms: i64,
         _err: Error,
     ) -> Result<(), Error> {
+        self.record("txnLockFast", ms.max(1));
         Ok(())
     }
     fn get_total_sleep(&self) -> i64 {
-        0
+        self.total_sleep_ms
+    }
+    fn get_backoff_times(&self) -> HashMap<String, isize> {
+        self.backoff_times.clone()
+    }
+    fn get_backoff_sleep_ms(&self) -> HashMap<String, isize> {
+        self.backoff_sleep_ms.clone()
     }
 }
 
@@ -187,7 +222,7 @@ impl ClientHelper for Helper {
 
     async fn send_req_ctx(
         &self,
-        _bo: &mut Bo,
+        bo: &mut Bo,
         req: coprocessor::Request,
         region: RegionVerID,
         _timeout: Duration,
@@ -205,8 +240,15 @@ impl ClientHelper for Helper {
         if let Some(delay) = self.0.send_delay {
             tokio::time::sleep(delay).await;
         }
-        self.0.sends.fetch_add(1, Ordering::SeqCst);
+        let send_idx = self.0.sends.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.replica_reads.lock().unwrap().push(replica_read);
+        if self.0.backoff_on_first_send.swap(false, Ordering::SeqCst) {
+            bo.backoff_with_max_sleep_txn_lock_fast(3, Error::plain("retry"))
+                .await?;
+        }
+        if self.0.fail_send_after.is_some_and(|n| send_idx >= n) {
+            return Err(Error::plain("injected send error"));
+        }
         if !self.0.current(region) {
             // SendReqCtx's genRegionErrorResp for a stale epoch.
             return Ok((
@@ -235,11 +277,13 @@ impl ClientHelper for Helper {
 
     async fn resolve_lock_and_wait(
         &self,
-        _bo: &mut Bo,
+        bo: &mut Bo,
         _lock: kvrpcpb::LockInfo,
     ) -> Result<(), Error> {
         // A lock wait sleeps (BackoffWithMaxSleepTxnLockFast).
         tokio::time::sleep(Duration::from_millis(1)).await;
+        bo.backoff_with_max_sleep_txn_lock_fast(3, Error::plain("locked"))
+            .await?;
         self.0.resolved.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -285,9 +329,7 @@ impl TiKVStore for Shared {
         Helper(self.0.clone())
     }
     fn new_backoffer(&self, _max_sleep_ms: i64, _vars: &Variables) -> Bo {
-        Bo {
-            misses: self.0.region_miss_backoffs.clone(),
-        }
+        Bo::new(self.0.region_miss_backoffs.clone())
     }
     fn check_visibility(&self, _start_ts: u64) -> Result<(), Error> {
         Ok(())
@@ -1416,4 +1458,186 @@ fn shared_response_data_counts_as_go_pb_resp_data() {
     };
     assert_eq!(shared.get_data(), in_pb.get_data());
     assert_eq!(shared.mem_size(), in_pb.mem_size());
+}
+
+#[tokio::test]
+async fn copr_backoff_stats_populate_cop_exec_details_and_slow_log() {
+    use tidb_execdetails::execdetails::SyncExecDetails;
+
+    // Task 1 hits both a RegionMiss (epoch_not_match) and a TxnLockFast (locked) before succeeding.
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = calls.clone();
+    let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
+        match c.fetch_add(1, Ordering::SeqCst) {
+            0 => coprocessor::Response {
+                region_error: Some(errorpb::Error {
+                    epoch_not_match: Some(Default::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            1 => coprocessor::Response {
+                locked: Some(kvrpcpb::LockInfo {
+                    lock_version: 90,
+                    key: b"b".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            _ => echo(m, req, region),
+        }
+    }));
+
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), None, None, 0));
+    let client = store.get_client();
+    let option = ClientSendOption {
+        enable_collect_execution_info: true,
+        ..Default::default()
+    };
+    let mut it = client
+        .build_cop_iterator(request(&[b"a", b"c"]), Variables::default(), &option)
+        .await
+        .unwrap();
+    it.open(None);
+    let ctx = tidb_kv::Context::background();
+    let resp = it.next(&ctx).await.unwrap().expect("cop response");
+    assert!(it.next(&ctx).await.unwrap().is_none());
+    it.close().await.unwrap();
+
+    let detail = resp.detail.expect("CopRuntimeStats populated");
+    let d = &detail.cop_exec_details;
+    const MS: i64 = 1_000_000;
+    assert_eq!(d.backoff_time, 5 * MS);
+    assert_eq!(d.backoff_times.get("regionMiss"), Some(&1));
+    assert_eq!(d.backoff_times.get("txnLockFast"), Some(&1));
+    assert_eq!(d.backoff_sleep.get("regionMiss"), Some(&(2 * MS)));
+    assert_eq!(d.backoff_sleep.get("txnLockFast"), Some(&(3 * MS)));
+
+    // Downstream SyncExecDetails -> slow log Backoff_time / Cop_backoff_* and summary AVG/MAX_BACKOFF_TIME.
+    let sync = SyncExecDetails::default();
+    sync.merge_cop_exec_details(Some(d), 10 * MS);
+    let exec_details = sync.get_exec_details();
+    assert_eq!(exec_details.backoff_time, 5 * MS);
+    assert!(
+        exec_details.string().contains("Backoff_time: 0.005"),
+        "ExecDetails::string() missing Backoff_time: {}",
+        exec_details.string()
+    );
+    let cop_tasks = sync.cop_tasks_details().expect("cop_tasks_details");
+    let tot_times = cop_tasks
+        .tot_backoff_times
+        .as_ref()
+        .expect("tot_backoff_times");
+    let tot_time = cop_tasks
+        .tot_backoff_time
+        .as_ref()
+        .expect("tot_backoff_time");
+    assert_eq!(tot_times.get("regionMiss"), Some(&1));
+    assert_eq!(tot_times.get("txnLockFast"), Some(&1));
+    assert_eq!(tot_time.get("regionMiss"), Some(&(2 * MS)));
+    assert_eq!(tot_time.get("txnLockFast"), Some(&(3 * MS)));
+}
+
+#[tokio::test]
+async fn copr_batch_response_consumes_backoff_stats_once() {
+    // Two regions on the same store batched together (`store_batch_size = 2`).
+    // `send_req_ctx` performs an internal backoff (recording 1 txnLockFast / 3ms on `bo`) before
+    // returning primary + batched sub-response; Go's one-shot guard ensures backoff stats are
+    // recorded on the primary response only and NOT double-counted on the batched sub-response.
+    let mock = MockStore::new(&[b"g"], move |m, req, region| {
+        assert_eq!(req.tasks.len(), 1, "expected 1 batched task on same store");
+        let mut resp = echo(m, req, region);
+        resp.batch_responses = req
+            .tasks
+            .iter()
+            .map(|t| coprocessor::StoreBatchTaskResponse {
+                task_id: t.task_id,
+                data: format!("batch:{}", t.task_id).into_bytes(),
+                ..Default::default()
+            })
+            .collect();
+        resp
+    });
+    mock.backoff_on_first_send.store(true, Ordering::SeqCst);
+    let mock = Arc::new(mock);
+
+    let mut req = Request {
+        tp: ReqTypeDAG,
+        start_ts: 100,
+        concurrency: 3,
+        store_batch_size: 2,
+        key_ranges: Some(tidb_kv::kv::new_non_paritioned_key_ranges_with_hint(
+            build_key_ranges(&[b"a", b"c", b"h", b"z"]),
+            Some(vec![1, 1]),
+        )),
+        ..Default::default()
+    };
+    req.keep_order = false;
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), None, None, 0));
+    let client = store.get_client();
+    let option = ClientSendOption {
+        enable_collect_execution_info: true,
+        ..Default::default()
+    };
+    let mut it = client
+        .build_cop_iterator(req, Variables::default(), &option)
+        .await
+        .unwrap();
+    it.open(None);
+    let ctx = tidb_kv::Context::background();
+    let mut details = Vec::new();
+    while let Some(resp) = it.next(&ctx).await.unwrap() {
+        details.push(resp.detail.expect("CopRuntimeStats"));
+    }
+    it.close().await.unwrap();
+
+    const MS: i64 = 1_000_000;
+    assert_eq!(details.len(), 2, "expected primary + 1 batched response");
+    assert_eq!(details[0].cop_exec_details.backoff_time, 3 * MS);
+    assert_eq!(
+        details[0].cop_exec_details.backoff_times.get("txnLockFast"),
+        Some(&1)
+    );
+    assert_eq!(details[1].cop_exec_details.callee_address, "store1");
+    assert_eq!(details[1].cop_exec_details.backoff_time, 0);
+    assert!(details[1].cop_exec_details.backoff_times.is_empty());
+}
+
+#[tokio::test]
+async fn copr_unconsumed_backoff_stats_collected_on_send_error() {
+    // First attempt returns a region error (recording 1 regionMiss backoff); second attempt
+    // fails in SendReqCtx -> collect_unconsumed_cop_runtime_stats must retain the backoff stats.
+    let mut mock = MockStore::new(&[], move |_, _, _| coprocessor::Response {
+        region_error: Some(errorpb::Error {
+            epoch_not_match: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    mock.fail_send_after = Some(2);
+    let mock = Arc::new(mock);
+
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), None, None, 0));
+    let client = store.get_client();
+    let option = ClientSendOption {
+        enable_collect_execution_info: true,
+        ..Default::default()
+    };
+    let mut it = client
+        .build_cop_iterator(request(&[b"a", b"c"]), Variables::default(), &option)
+        .await
+        .unwrap();
+    it.open(None);
+    let ctx = tidb_kv::Context::background();
+    let err = it.next(&ctx).await.unwrap_err();
+    assert!(err.to_string().contains("injected send error"), "{err}");
+    it.close().await.unwrap();
+
+    const MS: i64 = 1_000_000;
+    let unconsumed = it.collect_unconsumed_cop_runtime_stats();
+    assert_eq!(unconsumed.len(), 1, "unconsumed={unconsumed:?}");
+    let d = &unconsumed[0].cop_exec_details;
+    assert_eq!(d.backoff_time, 2 * MS);
+    assert_eq!(d.backoff_times.get("regionMiss"), Some(&1));
+    assert_eq!(d.backoff_sleep.get("regionMiss"), Some(&(2 * MS)));
 }

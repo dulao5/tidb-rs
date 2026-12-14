@@ -7,6 +7,7 @@
 //! layouts implement. The value types and their small methods follow client-go c3b5079
 //! (`internal/locate/region_cache.go`), because copr's task splitting reads them.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -285,6 +286,13 @@ pub trait Backoffer: Send + Sync + 'static {
     /// `bo.GetTotalSleep()` (ms).
     // go-l3: ADR-0008 client-go config/retry Backoffer.GetTotalSleep
     fn get_total_sleep(&self) -> i64;
+    /// `bo.GetBackoffTimes()`: backoff counts keyed by Go config name (e.g. `"regionMiss"`,
+    /// `"txnLockFast"`).
+    // go-l3: ADR-0008 client-go config/retry Backoffer.GetBackoffTimes
+    fn get_backoff_times(&self) -> HashMap<String, isize>;
+    /// `bo.GetBackoffSleepMS()`: backoff sleep milliseconds keyed by Go config name.
+    // go-l3: ADR-0008 client-go config/retry Backoffer.GetBackoffSleepMS
+    fn get_backoff_sleep_ms(&self) -> HashMap<String, isize>;
 }
 
 /// client-go `txnsnapshot.ClientHelper` bound to one iterator's lock sets

@@ -262,6 +262,12 @@ impl tidb_store::copr::tikv::Backoffer for NoBo {
     fn get_total_sleep(&self) -> i64 {
         0
     }
+    fn get_backoff_times(&self) -> std::collections::HashMap<String, isize> {
+        std::collections::HashMap::new()
+    }
+    fn get_backoff_sleep_ms(&self) -> std::collections::HashMap<String, isize> {
+        std::collections::HashMap::new()
+    }
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {

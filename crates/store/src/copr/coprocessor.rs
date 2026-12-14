@@ -1274,6 +1274,10 @@ pub(crate) struct CopIteratorWorker<S: TiKVStore> {
     shared: Arc<CopIteratorShared<S>>,
     task_ch: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<CopTask>>>>,
     resp_chan: Option<mpsc::Sender<RespMsg>>,
+    /// One-shot consumption guard mirroring Go's per-worker `worker.kvclient.Stats != nil`
+    /// lifecycle (`handleTaskOnce` sets it; `collectKVClientRuntimeStats` clears it so batched
+    /// sub-responses do not double-count `bo`'s backoffs).
+    has_pending_stats: AtomicBool,
 }
 
 /// copIteratorTaskSender sends tasks to taskCh then wait for the workers to exit.
@@ -1765,6 +1769,7 @@ fn new_cop_iterator_worker<S: TiKVStore>(
         shared: it.shared.clone(),
         task_ch,
         resp_chan: None,
+        has_pending_stats: AtomicBool::new(false),
     }
 }
 
@@ -2070,6 +2075,9 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         // batch cop is DEF.MPP; TiDB tasks are a D06.5 boundary stub).
         let _ = get_end_point_type(task.store_type);
         let start_time = Instant::now();
+        if self.shared.stats.is_some() {
+            self.has_pending_stats.store(true, Ordering::Relaxed);
+        }
         // Keep the request-rate token and send attempt in a small scope so the token is
         // released immediately after the send attempt returns (and on error, panic, or
         // future drop/cancellation).
@@ -2882,27 +2890,51 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         Ok(())
     }
 
-    /// `worker.kvclient.Stats` (client-go `RegionRequestRuntimeStats`) is never set: only
-    /// the callee address is recorded (spec §6).
     // go: copIteratorWorker.collectKVClientRuntimeStats L1
     fn collect_kv_client_runtime_stats(
         &self,
         cop_stats: &mut CopRuntimeStats,
-        _bo: &S::Backoffer,
+        bo: &S::Backoffer,
         rpc_ctx: Option<&RPCContext>,
     ) {
         if let Some(c) = rpc_ctx {
             cop_stats.cop_exec_details.callee_address = c.addr.clone();
         }
+        if !self.has_pending_stats.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let backoff_times = bo.get_backoff_times();
+        if !backoff_times.is_empty() {
+            let backoff_sleep_ms = bo.get_backoff_sleep_ms();
+            cop_stats.cop_exec_details.backoff_time =
+                bo.get_total_sleep().max(0).saturating_mul(1_000_000);
+            cop_stats.cop_exec_details.backoff_sleep = backoff_times
+                .keys()
+                .map(|backoff| {
+                    let sleep_ms = backoff_sleep_ms.get(backoff).copied().unwrap_or(0).max(0);
+                    (backoff.clone(), (sleep_ms as i64).saturating_mul(1_000_000))
+                })
+                .collect();
+            cop_stats.cop_exec_details.backoff_times = backoff_times
+                .into_iter()
+                .map(|(backoff, count)| (backoff, count as i64))
+                .collect();
+        }
     }
 
-    /// Without client-go's request stats there is nothing unconsumed to collect.
     // go: copIteratorWorker.collectUnconsumedCopRuntimeStats L1
     fn collect_unconsumed_cop_runtime_stats(
         &self,
-        _bo: &S::Backoffer,
-        _rpc_ctx: Option<&RPCContext>,
+        bo: &S::Backoffer,
+        rpc_ctx: Option<&RPCContext>,
     ) {
+        if self.has_pending_stats.load(Ordering::Relaxed)
+            && let Some(stats) = &self.shared.stats
+        {
+            let mut cop_stats = CopRuntimeStats::default();
+            self.collect_kv_client_runtime_stats(&mut cop_stats, bo, rpc_ctx);
+            stats.lock().unwrap().push(cop_stats);
+        }
     }
 
     // go: copIteratorWorker.handleTiDBSendReqErr L1 [M-ERR]

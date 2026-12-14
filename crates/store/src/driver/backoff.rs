@@ -157,13 +157,13 @@ impl Backoffer {
     }
 
     /// GetBackoffTimes returns a map contains backoff time count by type.
-    ///
-    /// client-rust's budget does not expose its per-kind counts (it keeps them for the
-    /// metrics only): the map is empty (L3, ADR 0008; these feed the slow log and
-    /// `EXPLAIN ANALYZE`, D14.2).
-    // go: Backoffer.GetBackoffTimes L3
+    // go: Backoffer.GetBackoffTimes L1
     pub fn get_backoff_times(&self) -> HashMap<String, isize> {
-        HashMap::new()
+        self.b
+            .backoff_times()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v as isize))
+            .collect()
     }
 
     /// GetCtx returns the binded context.
@@ -179,11 +179,13 @@ impl Backoffer {
     }
 
     /// GetBackoffSleepMS returns a map contains backoff sleep time by type.
-    ///
-    /// Empty, as [`Backoffer::get_backoff_times`] (L3).
-    // go: Backoffer.GetBackoffSleepMS L3
+    // go: Backoffer.GetBackoffSleepMS L1
     pub fn get_backoff_sleep_ms(&self) -> HashMap<String, isize> {
-        HashMap::new()
+        self.b
+            .backoff_sleep_ms()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v as isize))
+            .collect()
     }
 
     /// GetTotalSleep returns total sleep time.
@@ -353,5 +355,34 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), exp, "signal {sig}");
         }
+    }
+
+    #[tokio::test]
+    async fn backoffer_records_backoff_times_and_sleep_ms_by_go_config_name() {
+        let mut b = new_backoffer(&Context::background(), 10_000);
+        b.backoff(
+            BackoffType::RegionMiss,
+            tikv_client::Error::StringError("epoch".into()),
+        )
+        .await
+        .unwrap();
+        b.backoff_with_max_sleep_txn_lock_fast(5, tikv_client::Error::StringError("locked".into()))
+            .await
+            .unwrap();
+
+        let times = b.get_backoff_times();
+        assert_eq!(times.get("regionMiss"), Some(&1), "backoff_times={times:?}");
+        assert_eq!(
+            times.get("txnLockFast"),
+            Some(&1),
+            "backoff_times={times:?}"
+        );
+
+        let sleep_ms = b.get_backoff_sleep_ms();
+        let rm_ms = sleep_ms.get("regionMiss").copied().unwrap_or(0);
+        let lf_ms = sleep_ms.get("txnLockFast").copied().unwrap_or(0);
+        assert!(rm_ms > 0, "regionMiss sleep_ms={sleep_ms:?}");
+        assert!(lf_ms > 0, "txnLockFast sleep_ms={sleep_ms:?}");
+        assert_eq!(rm_ms + lf_ms, b.get_total_sleep());
     }
 }
