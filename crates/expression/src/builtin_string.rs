@@ -3916,7 +3916,7 @@ impl FunctionClass for LpadFunctionClass {
             return Ok(bf.with_sig(&builtinLpadSig));
         }
         let tp = Arc::make_mut(&mut bf.tp);
-        let scaled = tp.get_flen().saturating_mul(4);
+        let scaled = tp.get_flen().wrapping_mul(4);
         tp.set_flen(if scaled > mysql::MaxBlobWidth {
             mysql::MaxBlobWidth
         } else {
@@ -3973,8 +3973,10 @@ pub static builtinLpadSig: SigDesc = SigDesc {
 };
 
 /// evalString evals `LPAD(str, len, padstr)` on non-binary strings (UTF-8 rune-indexed).
-/// Uses saturating multiplication for `target_length * MaxBytesOfCharacter` and `target_length * 4`
-/// to avoid Go v8.5.8's uint64 wraparound panic on lengths such as 2^62 (tidb-rs#1021, R77).
+/// Keeps Go's `wrapping_mul` check for negative lengths (so negative wrapping lengths like `-2^62`
+/// or `i64::MIN` still return plain `NULL` without warning 1301), and diverts only non-negative
+/// wrapping lengths (`>= 2^62`) to `handle_allowed_packet_overflowed` instead of Go v8.5.8's
+/// `strings.Repeat` panic (tidb-rs#1021, R77).
 // go: builtinLpadUTF8Sig.evalString L1
 // go: builtinLpadUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
 // go: builtinLpadUTF8Sig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL; fixes #1021 / R77)
@@ -3994,8 +3996,11 @@ pub fn lpad_utf8(
         return Ok(None);
     };
     let max_allowed_packet = max_allowed_packet_of(f);
-    if (target_length as u64).saturating_mul(mysql::MaxBytesOfCharacter as u64) > max_allowed_packet
-    {
+    let t = target_length as u64;
+    let overflowed = t.wrapping_mul(mysql::MaxBytesOfCharacter as u64) > max_allowed_packet
+        // R77 (#1021): Go wraps a non-negative len >= 2^62 to a small value and panics in strings.Repeat.
+        || (target_length >= 0 && t.checked_mul(mysql::MaxBytesOfCharacter as u64).is_none());
+    if overflowed {
         handle_allowed_packet_overflowed(ctx, "lpad", max_allowed_packet)?;
         return Ok(None);
     }
@@ -4076,7 +4081,7 @@ impl FunctionClass for RpadFunctionClass {
             return Ok(bf.with_sig(&builtinRpadSig));
         }
         let tp = Arc::make_mut(&mut bf.tp);
-        let scaled = tp.get_flen().saturating_mul(4);
+        let scaled = tp.get_flen().wrapping_mul(4);
         tp.set_flen(if scaled > mysql::MaxBlobWidth {
             mysql::MaxBlobWidth
         } else {
@@ -4133,8 +4138,10 @@ pub static builtinRpadSig: SigDesc = SigDesc {
 };
 
 /// evalString evals `RPAD(str, len, padstr)` on non-binary strings (UTF-8 rune-indexed).
-/// Uses saturating multiplication for `target_length * MaxBytesOfCharacter` and `target_length * 4`
-/// to avoid Go v8.5.8's uint64 wraparound panic on lengths such as 2^62 (tidb-rs#1021, R77).
+/// Keeps Go's `wrapping_mul` check for negative lengths (so negative wrapping lengths like `-2^62`
+/// or `i64::MIN` still return plain `NULL` without warning 1301), and diverts only non-negative
+/// wrapping lengths (`>= 2^62`) to `handle_allowed_packet_overflowed` instead of Go v8.5.8's
+/// `strings.Repeat` panic (tidb-rs#1021, R77).
 // go: builtinRpadUTF8Sig.evalString L1
 // go: builtinRpadUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
 // go: builtinRpadUTF8Sig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL; fixes #1021 / R77)
@@ -4154,8 +4161,11 @@ pub fn rpad_utf8(
         return Ok(None);
     };
     let max_allowed_packet = max_allowed_packet_of(f);
-    if (target_length as u64).saturating_mul(mysql::MaxBytesOfCharacter as u64) > max_allowed_packet
-    {
+    let t = target_length as u64;
+    let overflowed = t.wrapping_mul(mysql::MaxBytesOfCharacter as u64) > max_allowed_packet
+        // R77 (#1021): Go wraps a non-negative len >= 2^62 to a small value and panics in strings.Repeat.
+        || (target_length >= 0 && t.checked_mul(mysql::MaxBytesOfCharacter as u64).is_none());
+    if overflowed {
         handle_allowed_packet_overflowed(ctx, "rpad", max_allowed_packet)?;
         return Ok(None);
     }

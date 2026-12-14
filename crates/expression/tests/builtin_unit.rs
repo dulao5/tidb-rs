@@ -3317,9 +3317,10 @@ fn lpad_rpad_2_pow_62_overflow_and_edge_cases() {
         .into_ref()
     };
 
-    // 1. UTF-8 scalar & vectorized: normal, truncate, zero, negative, empty pad, multibyte,
-    //    invalid UTF-8, NULL args, and #1021 2^62 / i64::MAX / -2^62 overflow (warning 1301, no panic).
-    let mut chk = new_chunk_with_capacity(&[sft.clone(), ift.clone(), sft.clone()], 16);
+    // 1. UTF-8 scalar & vectorized: normal, truncate, zero, negative (including Go-wrapping
+    //    negative lengths -2^62 / i64::MIN / -2^62+100 -> plain NULL, no 1301), empty pad,
+    //    multibyte, invalid UTF-8, NULL args, and #1021 non-negative 2^62 / i64::MAX overflow.
+    let mut chk = new_chunk_with_capacity(&[sft.clone(), ift.clone(), sft.clone()], 20);
     type PadCase<'a> = (
         Option<&'a [u8]>,
         Option<i64>,
@@ -3400,7 +3401,35 @@ fn lpad_rpad_2_pow_62_overflow_and_edge_cases() {
         (None, Some(5), Some(b"?"), None, None, false),
         (Some(b"hi"), None, Some(b"?"), None, None, false),
         (Some(b"hi"), Some(5), None, None, None, false),
-        // #1021 (R77): 2^62 = 4611686018427387904 wraps uint64(len)*4 to 0 in Go v8.5.8 and panics.
+        // Negative lengths where Go's uint64(len)*4 wraps to <= max_allowed_packet (1024):
+        // Go does not panic and falls through to `targetLength < 0` -> plain NULL, NO warning 1301.
+        (
+            Some(b"1"),
+            Some(-(1i64 << 62)),
+            Some(b"1"),
+            None,
+            None,
+            false,
+        ),
+        (Some(b"1"), Some(i64::MIN), Some(b"1"), None, None, false),
+        (
+            Some(b"1"),
+            Some(-(1i64 << 62) + 100),
+            Some(b"1"),
+            None,
+            None,
+            false,
+        ),
+        // Negative boundary where uint64(len)*4 wraps to 2^64 - 4 > max_allowed_packet -> NULL + 1301.
+        (
+            Some(b"1"),
+            Some(-(1i64 << 62) - 1),
+            Some(b"1"),
+            None,
+            None,
+            true,
+        ),
+        // #1021 (R77): non-negative 2^62 = 4611686018427387904 wraps uint64(len)*4 to 0 in Go v8.5.8 and panics.
         (Some(b"1"), Some(1i64 << 62), Some(b"1"), None, None, true),
         (Some(b"1"), Some(i64::MAX), Some(b"1"), None, None, true),
     ];
@@ -3549,6 +3578,52 @@ fn lpad_rpad_2_pow_62_overflow_and_edge_cases() {
         assert!(
             err.to_string().contains("1301"),
             "{func} strict 2^62 must return error 1301, got {err}"
+        );
+
+        // Negative wrapping lengths must return plain NULL (no warning, no strict error 1301),
+        // matching Go v8.5.8 and MySQL, while -2^62 - 1 wraps to 2^64 - 4 > max_allowed_packet -> 1301.
+        for neg_no_warn in [-(1i64 << 62), i64::MIN, -(1i64 << 62) + 100] {
+            let neg_expr = new_function_base(
+                &*ctx,
+                func,
+                new_field_type(TypeUnspecified),
+                vec![const_str(b"1"), const_int(neg_no_warn), const_str(b"1")],
+            )
+            .unwrap();
+            let _ = wh.truncate_warnings(0);
+            let res = neg_expr
+                .eval_string(&*ev, &st, tidb_chunk::Row::default())
+                .unwrap();
+            assert!(res.is_none(), "{func} len={neg_no_warn} must return NULL");
+            assert!(
+                wh.truncate_warnings(0).is_empty(),
+                "{func} len={neg_no_warn} must emit 0 warnings"
+            );
+            let strict_res = neg_expr
+                .eval_string(&*ev_strict, &st, tidb_chunk::Row::default())
+                .unwrap();
+            assert!(
+                strict_res.is_none(),
+                "{func} strict len={neg_no_warn} must return plain NULL without error 1301"
+            );
+        }
+        let neg_over_expr = new_function_base(
+            &*ctx,
+            func,
+            new_field_type(TypeUnspecified),
+            vec![
+                const_str(b"1"),
+                const_int(-(1i64 << 62) - 1),
+                const_str(b"1"),
+            ],
+        )
+        .unwrap();
+        let err = neg_over_expr
+            .eval_string(&*ev_strict, &st, tidb_chunk::Row::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("1301"),
+            "{func} strict -2^62 - 1 must return error 1301, got {err}"
         );
     }
 }
