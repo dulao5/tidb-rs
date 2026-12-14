@@ -418,6 +418,8 @@ pub enum SigExtra {
         /// `maxAllowedPacket`.
         max_allowed_packet: u64,
     },
+    /// Lazy per-signature cache for `ConstStrict` JSON path arguments (D08.10, A4 §5.6).
+    JsonPathCache(std::sync::Arc<crate::builtin_json::JsonPathCache>),
 }
 
 impl PartialEq for SigExtra {
@@ -494,6 +496,9 @@ impl PartialEq for SigExtra {
                     max_allowed_packet: m2,
                 },
             ) => p1 == p2 && l1 == l2 && m1 == m2,
+            (SigExtra::JsonPathCache(_), SigExtra::JsonPathCache(_))
+            | (SigExtra::JsonPathCache(_), SigExtra::None)
+            | (SigExtra::None, SigExtra::JsonPathCache(_)) => true,
             _ => false,
         }
     }
