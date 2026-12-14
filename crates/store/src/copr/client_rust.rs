@@ -6,6 +6,7 @@
 //! `pkg/store/driver/error.ToTiDBErr` does not exist yet, so they are plain errors carrying
 //! client-rust's message (spec §6).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +97,24 @@ impl Backoffer for ClientRustBackoffer {
     // glue: backoff.Backoffer.GetTotalSleep on client-rust's Backoff (D07.1)
     fn get_total_sleep(&self) -> i64 {
         self.bo.total_sleep_ms() as i64
+    }
+
+    // glue: backoff.Backoffer.GetBackoffTimes on client-rust's Backoff (D07.1)
+    fn get_backoff_times(&self) -> HashMap<String, isize> {
+        self.bo
+            .backoff_times()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v as isize))
+            .collect()
+    }
+
+    // glue: backoff.Backoffer.GetBackoffSleepMS on client-rust's Backoff (D07.1)
+    fn get_backoff_sleep_ms(&self) -> HashMap<String, isize> {
+        self.bo
+            .backoff_sleep_ms()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v as isize))
+            .collect()
     }
 }
 
@@ -384,5 +403,36 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.to_string(), exp, "signal {sig}");
         }
+    }
+
+    #[tokio::test]
+    async fn client_rust_backoffer_exposes_direct_and_shared_budget_backoffs() {
+        let mut bo = ClientRustBackoffer {
+            bo: Backoff::time_budget(10_000).start(),
+            kill_cancel: None,
+            exec_details: None,
+        };
+        bo.backoff_region_miss(Error::plain("epoch")).await.unwrap();
+        // Simulate an internal client-rust backoff on a cloned Backoff handle (as
+        // `CopSender::resolve_lock` and `send_with_options` do).
+        let mut cloned = bo.bo.clone();
+        cloned
+            .backoff_with_max_sleep_txn_lock_fast(
+                5,
+                tikv_client::Error::StringError("locked".into()),
+            )
+            .await
+            .unwrap();
+
+        let times = bo.get_backoff_times();
+        assert_eq!(times.get("regionMiss"), Some(&1), "times={times:?}");
+        assert_eq!(times.get("txnLockFast"), Some(&1), "times={times:?}");
+
+        let sleep_ms = bo.get_backoff_sleep_ms();
+        let rm_ms = sleep_ms.get("regionMiss").copied().unwrap_or(0);
+        let lf_ms = sleep_ms.get("txnLockFast").copied().unwrap_or(0);
+        assert!(rm_ms > 0, "sleep_ms={sleep_ms:?}");
+        assert!(lf_ms > 0, "sleep_ms={sleep_ms:?}");
+        assert_eq!((rm_ms + lf_ms) as i64, bo.get_total_sleep());
     }
 }
