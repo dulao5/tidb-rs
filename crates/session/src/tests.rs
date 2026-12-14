@@ -8881,3 +8881,230 @@ fn text_protocol_prepare_execute_deallocate_parity() {
         "{err_1105}"
     );
 }
+
+#[test]
+fn hypo_index_ddl_explain_and_show_create_table() {
+    use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(100);
+    let make_t = |id: i64| {
+        let col = |cid: i64, name: &str| {
+            Arc::new(ColumnInfo {
+                id: cid,
+                name: CIStr::new(name),
+                offset: (cid - 1) as isize,
+                field_type: FieldType::new(tidb_base::mysql::TypeLong),
+                state: StatePublic,
+                ..Default::default()
+            })
+        };
+        TableInfo {
+            id,
+            dbid: 2,
+            name: CIStr::new("t"),
+            columns: Some(vec![col(1, "a"), col(2, "b"), col(3, "c")]),
+            state: StatePublic,
+            version: 5,
+            max_column_id: 3,
+            ..Default::default()
+        }
+    };
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema_and(1, None, vec![make_t(120)]));
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+
+    let parse = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+    let exec_ok = |s: &mut Session, sql: &str| {
+        let rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        if let Some(mut rs) = rs {
+            let mut chk = rs.new_chunk().unwrap();
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            rt.block_on(rs.close(s)).unwrap();
+        }
+    };
+    let exec_err = |s: &mut Session, sql: &str| {
+        rt.block_on(s.execute_stmt(parse(sql), sql))
+            .err()
+            .unwrap_or_else(|| panic!("expected error for `{sql}`"))
+    };
+    let query_rows = |s: &mut Session, sql: &str| -> Vec<Vec<String>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("expected result set");
+        let ncols = rs.fields(s).unwrap().len();
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                let mut r = Vec::with_capacity(ncols);
+                for c in 0..ncols {
+                    r.push(if row.is_null(c) {
+                        "NULL".to_owned()
+                    } else {
+                        String::from_utf8_lossy(row.get_string(c)).into_owned()
+                    });
+                }
+                out.push(r);
+            }
+        }
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+
+    // 1. Baseline EXPLAIN before hypo index: TableFullScan.
+    let plan0 = query_rows(&mut s, "EXPLAIN SELECT a FROM t WHERE a = 1");
+    assert!(
+        plan0.iter().any(|r| r[0].contains("TableFullScan")),
+        "expected TableFullScan before hypo index: {plan0:?}"
+    );
+
+    // 2. CREATE INDEX ... TYPE HYPO + SHOW CREATE TABLE + EXPLAIN (plan:136-149).
+    exec_ok(&mut s, "CREATE INDEX hypo_a TYPE HYPO ON t (a)");
+    exec_ok(&mut s, "CREATE INDEX hypo_bc TYPE HYPO ON t (b, c)");
+    let show = query_rows(&mut s, "SHOW CREATE TABLE t");
+    let ddl = &show[0][1];
+    assert!(
+        ddl.contains("KEY `hypo_a` (`a`) /* HYPO INDEX */")
+            && ddl.contains("KEY `hypo_bc` (`b`,`c`) /* HYPO INDEX */"),
+        "expected hypo indexes in SHOW CREATE TABLE:\n{ddl}"
+    );
+    let plan1 = query_rows(&mut s, "EXPLAIN SELECT a FROM t WHERE a = 1");
+    assert!(
+        plan1
+            .iter()
+            .any(|r| r[0].contains("IndexRangeScan") && r[3].contains("index:hypo_a(a)")),
+        "expected IndexRangeScan on hypo_a: {plan1:?}"
+    );
+
+    // Duplicate hypo index name returns Go's conflict error.
+    let dup = exec_err(&mut s, "CREATE INDEX hypo_a TYPE HYPO ON t (a)");
+    assert!(
+        dup.to_string().contains("conflict hypo index name hypo_a"),
+        "unexpected duplicate error: {dup}"
+    );
+
+    // 3. DROP HYPO INDEX + missing error (1091) vs IF EXISTS (plan:139-141, 150).
+    exec_ok(&mut s, "DROP HYPO INDEX hypo_a ON t");
+    exec_ok(&mut s, "DROP HYPO INDEX hypo_bc ON t");
+    let show_after = query_rows(&mut s, "SHOW CREATE TABLE t");
+    assert!(
+        !show_after[0][1].contains("HYPO INDEX"),
+        "expected no hypo indexes after drop:\n{}",
+        show_after[0][1]
+    );
+    let missing = exec_err(&mut s, "DROP HYPO INDEX hypo_a ON t");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&missing).code,
+        1091,
+        "{missing}"
+    );
+    exec_ok(&mut s, "DROP HYPO INDEX IF EXISTS hypo_a ON t");
+
+    // 4. CREATE UNIQUE INDEX ... TYPE HYPO -> EXPLAIN picks Point_Get (plan:151-152).
+    exec_ok(&mut s, "CREATE UNIQUE INDEX hypo_a TYPE HYPO ON t (a)");
+    let plan2 = query_rows(&mut s, "EXPLAIN SELECT a FROM t WHERE a = 1");
+    assert!(
+        plan2
+            .iter()
+            .any(|r| r[0].contains("Point_Get") && r[3].contains("index:hypo_a(a)")),
+        "expected Point_Get on unique hypo_a: {plan2:?}"
+    );
+
+    // 5. Recreating table t (new table ID) preserves SessionVars.hypo_indexes (plan:155-162).
+    s.set_domain_info_schema(sbtest_info_schema_and(2, None, vec![make_t(121)]));
+    let plan3 = query_rows(&mut s, "EXPLAIN SELECT a FROM t");
+    assert!(
+        plan3
+            .iter()
+            .any(|r| r[0].contains("IndexFullScan") && r[3].contains("index:hypo_a(a)")),
+        "expected IndexFullScan on persisted hypo_a after table recreate: {plan3:?}"
+    );
+
+    // 6. Plain SELECT ignores hypothetical indexes (Go planbuilder.go:1343 InExplainStmt gate).
+    let rows = query_rows(&mut s, "SELECT a FROM t WHERE a = 1");
+    assert!(rows.is_empty(), "empty mock table returns 0 rows: {rows:?}");
+
+    // 7. Options (COMMENT, INVISIBLE) and Go-aligned validation errors.
+    exec_ok(
+        &mut s,
+        "CREATE INDEX hypo_opt ON t (b) COMMENT 'note' INVISIBLE TYPE HYPO",
+    );
+    let show_opt = query_rows(&mut s, "SHOW CREATE TABLE t");
+    assert!(
+        show_opt[0][1]
+            .contains("KEY `hypo_opt` (`b`) /*!80000 INVISIBLE */ COMMENT 'note' /* HYPO INDEX */"),
+        "expected COMMENT + INVISIBLE + HYPO INDEX in SHOW CREATE TABLE:\n{}",
+        show_opt[0][1]
+    );
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&exec_err(
+            &mut s,
+            "CREATE INDEX bad_col TYPE HYPO ON t (no_such_col)"
+        ))
+        .code,
+        1072
+    );
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&exec_err(
+            &mut s,
+            "CREATE INDEX dup_col TYPE HYPO ON t (a, a)"
+        ))
+        .code,
+        1060
+    );
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&exec_err(
+            &mut s,
+            "CREATE INDEX `PRIMARY` TYPE HYPO ON t (a)"
+        ))
+        .code,
+        1280
+    );
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&exec_err(
+            &mut s,
+            "CREATE FULLTEXT INDEX ft_idx TYPE HYPO ON t (a)"
+        ))
+        .code,
+        8200
+    );
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&exec_err(
+            &mut s,
+            "CREATE INDEX glob_idx TYPE HYPO ON t (a) GLOBAL"
+        ))
+        .code,
+        8200
+    );
+    // Non-hypo CREATE INDEX / DROP INDEX remain refused by the read-only planner.
+    assert!(
+        exec_err(&mut s, "CREATE INDEX real_idx ON t (a)")
+            .to_string()
+            .contains("blocked-by:D12.12")
+    );
+    assert!(
+        exec_err(&mut s, "DROP INDEX real_idx ON t")
+            .to_string()
+            .contains("blocked-by:D12.12")
+    );
+}

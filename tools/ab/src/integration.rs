@@ -124,9 +124,6 @@ struct Conn {
     user_vars_diverged: BTreeMap<String, UserVarDivergence>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
-    /// Active hypothetical indexes (`CREATE [UNIQUE] INDEX ... TYPE HYPO`, run on A only):
-    /// `(db, table) -> (index -> (line, sql))`.
-    hypo_indexes: BTreeMap<(String, String), BTreeMap<String, (usize, String)>>,
     /// Session-local active roles modified by A-only `SET ROLE ...` (`role -> (line, sql)`).
     set_roles: BTreeMap<String, (usize, String)>,
     /// Active A-only session SQL bindings (`(default_db, normalized_sql) -> (line, sql)`).
@@ -1064,7 +1061,6 @@ impl Runner<'_> {
             prepared_diverged: BTreeMap::new(),
             user_vars_diverged: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
-            hypo_indexes: BTreeMap::new(),
             set_roles: BTreeMap::new(),
             session_bindings: BTreeMap::new(),
             rejected: Vec::new(),
@@ -1385,34 +1381,6 @@ impl Runner<'_> {
                             }
                         }
                     }
-                    if let Some(eff) = mysqltest::hypo_index_effect(sql, &conn.db) {
-                        match eff {
-                            mysqltest::HypoIndexEffect::Create { db, table, index } => {
-                                conn.hypo_indexes
-                                    .entry((db, table))
-                                    .or_default()
-                                    .insert(index, (line, sql.to_string()));
-                            }
-                            mysqltest::HypoIndexEffect::Drop { db, table, index } => {
-                                let key = (db, table);
-                                let empty = conn.hypo_indexes.get_mut(&key).is_some_and(|m| {
-                                    m.remove(&index);
-                                    m.is_empty()
-                                });
-                                if empty {
-                                    conn.hypo_indexes.remove(&key);
-                                }
-                            }
-                            mysqltest::HypoIndexEffect::DropTables(tables) => {
-                                for key in tables {
-                                    conn.hypo_indexes.remove(&key);
-                                }
-                            }
-                            mysqltest::HypoIndexEffect::DropDatabase(d) => {
-                                conn.hypo_indexes.retain(|(db, _), _| db != &d);
-                            }
-                        }
-                    }
                     track_a_only_user_vars(&mut conn.user_vars_diverged, line, sql);
                     if mysqltest::mutates_global_binding(sql) {
                         self.sync_global_bindings().await;
@@ -1462,6 +1430,18 @@ impl Runner<'_> {
                     let mark = self.probe.mark(&conn.b).await;
                     ob = conn.b.query(sql).await;
                     route = self.probe.route(&conn.b, mark).await;
+                }
+                if matches!(error_code(&ob), Some(1146 | 1049 | 1054 | 1051 | 1046))
+                    && !names_system_object(&ob)
+                {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let mark = self.probe.mark(&conn.b).await;
+                    let again = conn.b.query(sql).await;
+                    route = self.probe.route(&conn.b, mark).await;
+                    if error_code(&again) != error_code(&ob) {
+                        counts.retried += 1;
+                    }
+                    ob = again;
                 }
                 out.census = Some(route.path(&ob));
                 let b_failed = matches!(ob, Outcome::Error { .. } | Outcome::Client(_));
@@ -1689,26 +1669,6 @@ impl Runner<'_> {
                             }),
                         ));
                     }
-                    return out;
-                }
-                if let Some(target) = mysqltest::show_reads_hypo_indexes(sql, &conn.db)
-                    && let Some((idx, (at, stmt))) =
-                        conn.hypo_indexes.get(&target).and_then(|m| m.iter().next())
-                {
-                    out.verdict = StmtOutcome::Skipped;
-                    out.kind = HYPO_INDEX.into();
-                    out.detail = format!(
-                        "A only: `{}` (hypo index `{idx}`, line {at})",
-                        truncate(stmt, 120)
-                    );
-                    out.result = Some((
-                        "skipped",
-                        json!({
-                            "kind": HYPO_INDEX,
-                            "detail": out.detail,
-                            "cause": {"line": at, "sql": stmt, "index": idx},
-                        }),
-                    ));
                     return out;
                 }
                 if let Some(e) = &conn.b_login {
@@ -2149,10 +2109,6 @@ pub async fn run(
 
 /// The `plan_diverged` key of a session binding A created (a write, never run on B).
 const SESSION_BINDING: &str = "session binding";
-
-/// Skip kind of a `SHOW` read (`SHOW CREATE TABLE` / `SHOW INDEX`) on a table that currently has
-/// an active session-local `HYPO INDEX` created on A only.
-const HYPO_INDEX: &str = "hypo index";
 
 /// Skip kind of an `EXECUTE <name>` whose latest `PREPARE <name>` succeeded on A but was rejected
 /// by B (so B either lacks `<name>` or still holds an older statement under that name).

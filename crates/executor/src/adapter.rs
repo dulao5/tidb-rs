@@ -852,7 +852,8 @@ impl ExecStmt {
             let is_non_dml = to_check.as_simple_mut().is_some()
                 || to_check.as_set_mut().is_some()
                 || to_check.as_prepare_mut().is_some()
-                || to_check.as_deallocate_mut().is_some();
+                || to_check.as_deallocate_mut().is_some()
+                || to_check.as_ddl_mut().is_some();
             if is_pessimistic && !is_non_dml {
                 // a.handlePessimisticDML(ctx, toCheck): the write path.
                 return (
@@ -930,6 +931,13 @@ impl ExecStmt {
         } else if let Some(dealloc_exec) = e.as_deallocate_mut() {
             let start = Instant::now();
             let r = dealloc_exec.next_with_sctx(sctx, &mut chk);
+            self.phase_next_durations[0] += start.elapsed();
+            r
+        } else if let Some(ddl_exec) = e.as_ddl_mut() {
+            let start = Instant::now();
+            let r = ddl_exec
+                .next_with_sctx(sctx, ctx.as_ref().expect("exec_ctx present"), &mut chk)
+                .await;
             self.phase_next_durations[0] += start.elapsed();
             r
         } else {

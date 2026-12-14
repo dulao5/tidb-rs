@@ -489,6 +489,14 @@ impl ExecutorBuilder {
                     return self.build_deallocate(sctx, v);
                 }
             }
+            PhysicalKind::DDL => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::common_plans::DDL>()
+                {
+                    return self.build_ddl(sctx, v);
+                }
+            }
             PhysicalKind::Explain => {
                 if let Some(v) = v.as_any().downcast_ref::<Explain>() {
                     return self.build_explain(sctx, v).await;
@@ -583,6 +591,7 @@ impl ExecutorBuilder {
             | PhysicalKind::Set
             | PhysicalKind::Prepare
             | PhysicalKind::Deallocate
+            | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable
@@ -952,6 +961,27 @@ impl ExecutorBuilder {
         )))
     }
 
+    // go: executorBuilder.buildDDL L2 (constructs DDLExec for session-only hypothetical index DDL)
+    fn build_ddl(
+        &mut self,
+        sctx: &dyn SessionContext,
+        v: &tidb_planner::core::common_plans::DDL,
+    ) -> Option<Box<dyn Executor>> {
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        Some(Box::new(crate::ddl::DDLExec::new(
+            base,
+            v.stmt.clone(),
+            self.is.clone(),
+        )))
+    }
+
     // go: executorBuilder.buildSimple L2 (constructs SimpleExec for KILL, BEGIN, COMMIT, ROLLBACK, USE; ACL/BRIE/Flush remain on their paths)
     fn build_simple(&mut self, sctx: &dyn SessionContext, v: &Simple) -> Option<Box<dyn Executor>> {
         let vars = sctx.get_session_vars();
@@ -1163,6 +1193,11 @@ impl ExecutorBuilder {
         let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
         let session_user = vars.user.clone();
         let active_roles = vars.active_roles.clone();
+        let hypo_indexes = if v.contents.tp == T::CreateTable {
+            vars.hypo_indexes.clone()
+        } else {
+            None
+        };
         let base = new_base_executor_v2(
             vars,
             &sctx.sql_killer(),
@@ -1213,7 +1248,8 @@ impl ExecutorBuilder {
             )
             .with_global_bindings(prechecked_bindings)
             .with_dynamic_partition_prune(dynamic_partition_prune)
-            .with_domain_info_schema(domain_is),
+            .with_domain_info_schema(domain_is)
+            .with_hypo_indexes(hypo_indexes),
         ))
     }
 

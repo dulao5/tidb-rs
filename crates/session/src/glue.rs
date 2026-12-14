@@ -119,6 +119,8 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
                 "ExplainSQL"
             }
         }
+        ast::Stmt::CreateIndex(_) => "CreateIndex",
+        ast::Stmt::DropIndex(_) => "DropIndex",
         ast::Stmt::Unported(_) => "other",
     }
 }

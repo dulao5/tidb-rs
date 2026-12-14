@@ -866,6 +866,66 @@ impl<'ast> PlanBuilder<'ast> {
         crate::core::common_plans::Deallocate::new(ctx, x.name.clone())
     }
 
+    /// `PlanBuilder.buildDDL` (`pkg/planner/core/planbuilder.go:5518`): builds a [`DDL`] plan for
+    /// session-only hypothetical index statements (`CREATE [UNIQUE] INDEX ... TYPE HYPO` and
+    /// `DROP HYPO INDEX`), recording `mysql::IndexPriv` in `visit_info` as Go does.
+    // go: PlanBuilder.buildDDL L2 (covers session-only hypothetical index DDL; cluster DDL stays out of scope)
+    pub fn build_ddl(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        node: &Stmt,
+    ) -> Result<crate::core::common_plans::DDL, Error> {
+        use crate::core::logical_plan_builder::append_visit_info;
+        match node {
+            Stmt::CreateIndex(v) if v.is_hypo() => {
+                let auth_err = ctx.vars.user.as_ref().map(|u| {
+                    tidb_base::dbterror::plannererrors::ErrTableaccessDenied.gen_with_stack_by_args(
+                        tidb_base::go_args![
+                            "INDEX",
+                            u.auth_username.clone(),
+                            u.auth_hostname.clone(),
+                            v.table.name.l()
+                        ],
+                    )
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    tidb_base::mysql::IndexPriv.0,
+                    &v.table.schema.l(),
+                    &v.table.name.l(),
+                    "",
+                    auth_err,
+                );
+                Ok(crate::core::common_plans::DDL::from_create_hypo_index(
+                    ctx, v,
+                ))
+            }
+            Stmt::DropIndex(v) if v.is_hypo => {
+                let auth_err = ctx.vars.user.as_ref().map(|u| {
+                    tidb_base::dbterror::plannererrors::ErrTableaccessDenied.gen_with_stack_by_args(
+                        tidb_base::go_args![
+                            "INDEX",
+                            u.auth_username.clone(),
+                            u.auth_hostname.clone(),
+                            v.table.name.l()
+                        ],
+                    )
+                });
+                append_visit_info(
+                    &mut self.visit_info,
+                    tidb_base::mysql::IndexPriv.0,
+                    &v.table.schema.l(),
+                    &v.table.name.l(),
+                    "",
+                    auth_err,
+                );
+                Ok(crate::core::common_plans::DDL::from_drop_hypo_index(ctx, v))
+            }
+            _ => Err(tidb_base::dbterror::ErrNotSupportedYet
+                .gen_with_stack_by_args(tidb_base::go_args!["non-hypothetical DDL statement"])),
+        }
+    }
+
     /// buildExecute: the `Execute` plan of an `EXECUTE` statement (`pkg/planner/core/planbuilder.go:657`).
     // go: PlanBuilder.buildExecute L1
     pub fn build_execute(
@@ -1226,9 +1286,9 @@ fn check_auto_force_index_look_up_push_down(
 /// `getPossibleAccessPaths` builds the table's access paths and applies both table-level
 /// (`USE / FORCE / IGNORE INDEX`) and comment-style (`/*+ USE_INDEX(...) */`,
 /// `NO_INDEX_LOOKUP_PUSHDOWN`, `INDEX_LOOKUP_PUSHDOWN`, `HYPO_INDEX`) hints.
-/// Boundary stubs (D09.1 spec §5): session-level hypothetical indexes and TiFlash replicas
+/// Boundary stub (D09.1 spec §5): session-level hypothetical TiFlash replicas
 /// (EXPLAIN only) remain `blocked-by:D10.2`.
-// go: getPossibleAccessPaths L2 (session-level hypothetical indexes/TiFlash replicas are D10.2 stubs; paths picked by hints are indexes into publicPaths)
+// go: getPossibleAccessPaths L2 (session-level hypothetical TiFlash replicas are a D10.2 stub; paths picked by hints are indexes into publicPaths)
 #[allow(clippy::too_many_arguments)]
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
@@ -1350,9 +1410,21 @@ pub fn get_possible_access_paths(
     }
 
     // consider hypo-indexes
-    if vars.stmt_ctx().in_explain_stmt && vars.hypo_indexes.is_some() {
-        // glue: blocked-by:D10.2 (hypothetical indexes of EXPLAIN)
-        return Err(blocked("D10.2", "hypothetical indexes (EXPLAIN)"));
+    if vars.stmt_ctx().in_explain_stmt
+        && let Some(tbl_map) = vars
+            .hypo_indexes
+            .as_ref()
+            .and_then(|dbs| dbs.get(&db_name.l))
+            .and_then(|tbls| tbls.get(&tbl_info.name.l))
+    {
+        let mut entries: Vec<(&String, &tidb_model::IndexInfo)> = tbl_map.iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
+        for (_, index) in entries {
+            public_paths.push(AccessPath {
+                index: Some(Arc::new(index.clone())),
+                ..AccessPath::default()
+            });
+        }
     }
     let has_hinted_hypo = vars
         .stmt_ctx()

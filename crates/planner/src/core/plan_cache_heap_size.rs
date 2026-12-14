@@ -475,6 +475,7 @@ impl HeapSizer {
             | PhysicalKind::Set
             | PhysicalKind::Prepare
             | PhysicalKind::Deallocate
+            | PhysicalKind::DDL
             | PhysicalKind::ShowNextRowID
             | PhysicalKind::Explain
             | PhysicalKind::MemTable

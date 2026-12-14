@@ -290,6 +290,7 @@ fn get_select_plan(p: &PhysicalPlanRef) -> Option<PhysicalPlanRef> {
         | PhysicalKind::Set
         | PhysicalKind::Prepare
         | PhysicalKind::Deallocate
+        | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID => None,
         _ => Some(PhysicalPlanRef::clone(p)),
     }

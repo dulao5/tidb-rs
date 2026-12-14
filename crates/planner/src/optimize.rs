@@ -783,6 +783,19 @@ fn build_and_optimize_with_builder<'ast>(
         let names = simple.output_names();
         return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0));
     }
+    if matches!(&*node.node, Stmt::CreateIndex(c) if c.is_hypo())
+        || matches!(&*node.node, Stmt::DropIndex(d) if d.is_hypo)
+    {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let ddl = builder.build_ddl(ctx, node.node)?;
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = ddl.output_names();
+        return Ok((Arc::new(ddl) as PhysicalPlanRef, names, 0.0));
+    }
     if let Stmt::Show(ref show) = *node.node
         && show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId
     {

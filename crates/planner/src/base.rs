@@ -144,6 +144,8 @@ pub enum PhysicalKind {
     Prepare,
     /// `*Deallocate`.
     Deallocate,
+    /// `*DDL` (session-only hypothetical index DDL).
+    DDL,
     /// `*Explain`.
     Explain,
     /// `*PhysicalMemTable`.

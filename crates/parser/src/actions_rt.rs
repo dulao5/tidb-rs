@@ -311,25 +311,11 @@ pub fn make_prepare_stmt(name: String, sql: crate::ast::Expr) -> crate::ast::Stm
     }))
 }
 
-// --- Placeholders read by the vector-index checks ------------------------------------------------
+// --- Placeholders read by the vector-index check on ConstraintVectorIndex ------------------------
 //
-// The `CreateIndexStmt` and `ConstraintVectorIndex` actions port only their vector-index checks
-// (`pkg/parser/parser.y:4256-4296`, `12509-12545`); the rules they read (`IndexKeyTypeOpt`,
-// `IndexType`, `IndexTypeName`, `IndexOptionList`, `IndexOption`, `IndexNameAndTypeOpt`,
-// `IndexPartSpecificationList`, `IndexPartSpecification`) are still placeholders. These helpers
-// read from those placeholders the values the Go actions would have built. They match placeholder
-// labels (`"<Rule>#<alternative>"`), so a regeneration that renumbers an alternative or ports
-// one of these rules breaks them; the vector-index tests in `tests/vector_index_checks.rs` and
-// the corpus acceptance test then fail.
-
-/// The `model.IndexType` a placeholder stands for, as far as the vector-index checks compare it:
-/// `IndexTypeInvalid` (no type given), `IndexTypeHNSW`, or any other type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhIndexType {
-    Invalid,
-    Hnsw,
-    Other,
-}
+// `IndexNameAndTypeOpt` (`pkg/parser/parser.y:6723-6735`) is still a placeholder, while
+// `IndexTypeName` now yields `model::IndexType`. This helper reads the optional `IndexType`
+// child of `IndexNameAndTypeOpt` for `ConstraintVectorIndex`.
 
 /// The placeholder [`Node`] of a rule typed `Item` (its value is the node itself).
 // glue: reads the placeholder of an unported grammar action
@@ -353,141 +339,16 @@ fn ph_child<T: 'static>(n: &Node, i: usize) -> &T {
         })
 }
 
-/// The placeholder node a generated stub type wraps (every unported action yields one).
-// glue: reads the placeholder of an unported grammar action
-fn ph_stub_node<'a>(node: &'a Option<Box<Node>>, rule: &str) -> &'a Node {
-    node.as_deref()
-        .unwrap_or_else(|| panic!("grammar shape changed: {rule} holds no placeholder"))
-}
-
-/// `IndexTypeName` (`parser.y:6753-6773`): `"HNSW"` (alternative 4) is `model.IndexTypeHNSW`;
-/// `BTREE`, `HASH`, `RTREE` and `HYPO` are other types, never `IndexTypeInvalid`.
-// glue: reads the placeholder of an unported grammar action
-fn ph_index_type_name(item: &Item) -> PhIndexType {
-    match ph_item_node(item).kind {
-        "IndexTypeName#4" => PhIndexType::Hnsw,
-        "IndexTypeName#0" | "IndexTypeName#1" | "IndexTypeName#2" | "IndexTypeName#3" => {
-            PhIndexType::Other
-        }
-        k => panic!("grammar shape changed: unexpected IndexTypeName placeholder {k}"),
-    }
-}
-
-/// `IndexType` (`parser.y:6743-6751`): `USING IndexTypeName` or `TYPE IndexTypeName`, `$$ = $2`.
-// glue: reads the placeholder of an unported grammar action
-pub fn ph_index_type(t: &crate::gen_types::IndexType) -> PhIndexType {
-    let n = ph_stub_node(&t.0, "IndexType");
-    match n.kind {
-        "IndexType#0" | "IndexType#1" => ph_index_type_name(ph_child::<Item>(n, 0)),
-        k => panic!("grammar shape changed: unexpected IndexType placeholder {k}"),
-    }
-}
-
-/// `IndexKeyTypeOpt` (`parser.y:4371-4390`): `"VECTOR"` (alternative 4) is
-/// `ast.IndexKeyTypeVector`.
-// glue: reads the placeholder of an unported grammar action
-pub fn ph_index_key_type_is_vector(k: &crate::gen_types::IndexKeyType) -> bool {
-    match ph_stub_node(&k.0, "IndexKeyTypeOpt").kind {
-        "IndexKeyTypeOpt#4" => true,
-        "IndexKeyTypeOpt#0" | "IndexKeyTypeOpt#1" | "IndexKeyTypeOpt#2" | "IndexKeyTypeOpt#3" => {
-            false
-        }
-        k => panic!("grammar shape changed: unexpected IndexKeyTypeOpt placeholder {k}"),
-    }
-}
-
-/// The `Tp` of the `*ast.IndexOption` that `IndexOptionList` (`parser.y:6613-6644`) builds:
-/// `nil` (no options) gives `IndexTypeInvalid`. Every `IndexOption` (`parser.y:6646-6702`) sets
-/// one field, and the merge copies `opt2.Tp` only from an `IndexType` option (its `Tp` is never
-/// 0), so the result is the type of the last `IndexType` option, or `IndexTypeInvalid`.
-// glue: reads the placeholder of an unported grammar action
-pub fn ph_index_option_list_type(list: Option<&crate::gen_types::IndexOption>) -> PhIndexType {
-    let Some(opt) = list else {
-        return PhIndexType::Invalid;
-    };
-    let n = ph_stub_node(&opt.0, "IndexOptionList");
-    match n.kind {
-        // IndexOptionList IndexOption: opt2.Tp != 0 replaces opt1.Tp.
-        "IndexOptionList#1" => {
-            let last = ph_index_option_type(ph_child::<Box<crate::gen_types::IndexOption>>(n, 1));
-            if last != PhIndexType::Invalid {
-                return last;
-            }
-            ph_index_option_list_type(
-                ph_child::<Option<Box<crate::gen_types::IndexOption>>>(n, 0).as_deref(),
-            )
-        }
-        k => panic!("grammar shape changed: unexpected IndexOptionList placeholder {k}"),
-    }
-}
-
-/// The `Tp` of one `IndexOption` (`parser.y:6646-6702`): only `IndexType` (alternative 1) sets it.
-// glue: reads the placeholder of an unported grammar action
-fn ph_index_option_type(opt: &crate::gen_types::IndexOption) -> PhIndexType {
-    let n = ph_stub_node(&opt.0, "IndexOption");
-    match n.kind {
-        "IndexOption#1" => ph_index_type(ph_child::<crate::gen_types::IndexType>(n, 0)),
-        "IndexOption#0" | "IndexOption#2" | "IndexOption#3" | "IndexOption#4" | "IndexOption#5"
-        | "IndexOption#6" | "IndexOption#7" | "IndexOption#8" => PhIndexType::Invalid,
-        k => panic!("grammar shape changed: unexpected IndexOption placeholder {k}"),
-    }
-}
-
 /// The index type of `IndexNameAndTypeOpt` (`parser.y:6723-6735`), the second element of its
-/// `[]interface{}{name, type}`: `nil` for a bare `IndexName`.
+/// `[]interface{}{name, type}`: `None` for a bare `IndexName`.
 // glue: reads the placeholder of an unported grammar action
-pub fn ph_index_name_and_type_opt_type(item: &Item) -> Option<PhIndexType> {
+pub fn ph_index_name_and_type_opt_type(item: &Item) -> Option<crate::model::IndexType> {
     let n = ph_item_node(item);
     match n.kind {
         "IndexNameAndTypeOpt#0" => None,
         "IndexNameAndTypeOpt#1" | "IndexNameAndTypeOpt#2" => {
-            Some(ph_index_type_name(ph_child::<Item>(n, 1)))
+            Some(*ph_child::<crate::model::IndexType>(n, 1))
         }
         k => panic!("grammar shape changed: unexpected IndexNameAndTypeOpt placeholder {k}"),
-    }
-}
-
-/// For each `*ast.IndexPartSpecification` of `IndexPartSpecificationList` (`parser.y:4318-4336`),
-/// in order, whether its `Expr` is set: `'(' Expression ')' OptOrder` (alternative 1) sets it,
-/// `ColumnName OptFieldLen OptOrder` does not.
-// glue: reads the placeholder of an unported grammar action
-pub fn ph_index_part_has_expr(list: &[crate::gen_types::IndexPartSpecification]) -> Vec<bool> {
-    let mut out = Vec::new();
-    for part in list {
-        ph_index_parts_into(
-            ph_stub_node(&part.0, "IndexPartSpecificationList"),
-            &mut out,
-        );
-    }
-    out
-}
-
-// glue: reads the placeholder of an unported grammar action
-fn ph_index_parts_into(n: &Node, out: &mut Vec<bool>) {
-    use crate::gen_types::IndexPartSpecification;
-    match n.kind {
-        "IndexPartSpecificationList#0" => {
-            out.push(ph_index_part_spec_has_expr(ph_child::<
-                Box<IndexPartSpecification>,
-            >(n, 0)));
-        }
-        "IndexPartSpecificationList#1" => {
-            for part in ph_child::<Vec<IndexPartSpecification>>(n, 0) {
-                ph_index_parts_into(ph_stub_node(&part.0, "IndexPartSpecificationList"), out);
-            }
-            out.push(ph_index_part_spec_has_expr(ph_child::<
-                Box<IndexPartSpecification>,
-            >(n, 1)));
-        }
-        k => panic!("grammar shape changed: unexpected IndexPartSpecificationList placeholder {k}"),
-    }
-}
-
-// glue: reads the placeholder of an unported grammar action
-fn ph_index_part_spec_has_expr(part: &crate::gen_types::IndexPartSpecification) -> bool {
-    match ph_stub_node(&part.0, "IndexPartSpecification").kind {
-        "IndexPartSpecification#1" => true,
-        "IndexPartSpecification#0" => false,
-        k => panic!("grammar shape changed: unexpected IndexPartSpecification placeholder {k}"),
     }
 }

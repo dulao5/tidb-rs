@@ -201,6 +201,13 @@ pub trait Executor: Send {
     fn as_deallocate_mut(&mut self) -> Option<&mut crate::prepared::DeallocateExec> {
         None
     }
+    /// Go's type assertion `e.(*DDLExec)` (`M-IFACE`): `DDLExec` returns itself so
+    /// `ExecStmt::handle_no_delay` runs session-only hypothetical index DDL with
+    /// `&mut dyn SessionContext`.
+    // glue: M-IFACE (type assertion to *DDLExec)
+    fn as_ddl_mut(&mut self) -> Option<&mut crate::ddl::DDLExec> {
+        None
+    }
     /// Go's type assertions `e.(*aggregate.HashAggExec)` / `e.(*aggregate.StreamAggExec)` in
     /// `aggExecutorTreeInputEmpty` (`M-IFACE`, D12.6): an aggregation executor returns its
     /// `IsChildReturnEmpty`.
