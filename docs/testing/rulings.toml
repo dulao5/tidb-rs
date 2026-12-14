@@ -1163,3 +1163,18 @@ rationale = "Direct temporary consequence of R62 (re-planning TiFlash/MPP statem
 approver = "zhigang-du"
 approved = "2026-12-07"
 reopen = "MPP execution (#853) is ported: remove the R62 re-plan, its statement-context marker, and this ruling in that PR."
+
+# ---- LPAD / RPAD UTF-8 targetLength * 4 wraparound panic (D08.6, #1021) ----
+
+[[ruling]]
+id = "R77"
+name = "lpad-rpad-utf8-length-mul-overflow-panic"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::lpad_rpad_2_pow_62_overflow_and_edge_cases"
+source = "#1021 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.4; Constitution Art. 9.3 (Maya confirmed 2026-12-14)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinLpadUTF8Sig.evalString (pkg/expression/builtin_string.go:2118,2127), builtinRpadUTF8Sig.evalString (:2242,2251), and their vectorized vecEvalString paths (pkg/expression/builtin_string_vec.go:1080,1097,2604,2621) check `uint64(targetLength)*uint64(mysql.MaxBytesOfCharacter) > b.maxAllowedPacket` and `targetLength*4 > b.tp.GetFlen()`. For targetLength = 2^62 (4611686018427387904), multiplying by 4 wraps to 0 in both uint64 and int, bypassing both guards and panicking in `strings.Repeat` (`runtime error: makeslice: len out of range`), which the connection loop recovers by closing the client connection (reproduced live on Go TiDB v8.5.8 in #1021 for both `SELECT lpad('1', 4611686018427387904, '1')` and `SELECT rpad('1', 4611686018427387904, '1')`). Non-wrapping overflowing lengths take `handleAllowedPacketOverflowed` (NULL + Warning 1301 when truncations are warnings, or Error 1301 otherwise), and TiKV's `validate_target_len_for_pad` uses `saturating_mul`. tidb-rs uses `saturating_mul` for both guards so wrapping lengths take the intended `handle_allowed_packet_overflowed` (1301) path without panicking or closing the connection. The two corpus statements remain excluded in `tools/ab/workloads/imported/excluded.tsv` (category `go-panic`) because Go closes the connection on them."
+rationale = "Reproducible runtime panic and client connection close in Go v8.5.8 on a plain read-only SELECT where Go's own non-wrapping overflow path, MySQL, and TiKV handle the overflow safely (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes uint64(targetLength)*4 overflow in builtinLpadUTF8Sig/builtinRpadUTF8Sig and the baseline upgrades to include the fix (divergence disappears, delete this ruling and un-exclude the two corpus lines), or the owner overrides Art. 9.3."

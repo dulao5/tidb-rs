@@ -27,7 +27,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 从 D08.3 继承
 
-- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 74 个 pb code 是边界桩（`LikeSig` 已随 #712 移植，`Substring{2,3}Args{,UTF8}` 4 个签名已随 #926 移植，剩 69 个）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；`maxAllowedPacket` 的 12 个签名（`Ctor::MaxAllowedPacket`，加上对应的 `SigExtra::MaxAllowedPacket`）在 **STR1** 接通基础路径，Wave 1 共计消除其中 **40 个** pb 桩（`STR1` 2 + `STR2` 7 + `STR3a` 4 + `STR3b` 6 + `STR4a` 14 + `STR4b` 7，剩 29 个留待后续字符串函数）。
+- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 74 个 pb code 是边界桩（`LikeSig` 已随 #712 移植，`Substring{2,3}Args{,UTF8}` 4 个签名已随 #926 移植，剩 69 个）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；`maxAllowedPacket` 的 12 个签名（`Ctor::MaxAllowedPacket`，加上对应的 `SigExtra::MaxAllowedPacket`）在 **STR1** 接通基础路径，Wave 1 共计消除其中 **40 个** pb 桩（`STR1` 2 + `STR2` 7 + `STR3a` 4 + `STR3b` 6 + `STR4a` 14 + `STR4b` 7），`LPAD`/`RPAD`（`#1021`）消除 4 个（`7035/7036/7049/7050`），剩 25 个留待后续字符串函数。
 
 ## 本文所用 ID
 
