@@ -9,6 +9,14 @@ use tidb_base::blocked::blocked_by;
 use tidb_base::mysql::{
     NotNullFlag, PriKeyFlag, SQLMode, TypeJSON, TypeLong, TypeLonglong, TypeVarchar,
 };
+use tidb_expression::ast_funcs as ast;
+use tidb_expression::builtin_compare::EQ_CLASS;
+use tidb_expression::builtin_registry::FunctionClass;
+use tidb_expression::column::Column;
+use tidb_expression::constant::Constant;
+use tidb_expression::expression::{Expr, ExprRef};
+use tidb_expression::scalar_function::ScalarFunction;
+use tidb_expression::schema::new_schema;
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
@@ -16,15 +24,20 @@ use tidb_parser::model::CIStr;
 use tidb_parser::types::{FieldType, UnspecifiedLength};
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
+    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalSelection,
+    PhysicalTableReader,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::resolve::new_node_w;
+use tidb_planner::core::rule_generate_column_substitute::substitute_expression_exported;
 use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
+use tidb_planner::util::optimizetrace::LogicalOptimizeOp;
 use tidb_planner::{PhysicalPlan, PlanCtx};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_types::collate;
+use tidb_types::datum::{new_int_datum, new_string_datum};
+use tidb_types::field_type::new_field_type;
 
 struct DummyGlobals;
 impl GlobalVarAccessor for DummyGlobals {
@@ -358,4 +371,146 @@ fn visible_virtual_column_without_base_col_fails_closed_at_d10_1() {
     let err = plan_sql("SELECT v_int FROM t_expr", |_| {})
         .expect_err("expected D10.1 expand_virtual_column boundary");
     assert_eq!(blocked_by(&err), Some("D10.1"), "unexpected err: {err}");
+}
+
+fn collect_selection_conds(p: &dyn PhysicalPlan, out: &mut Vec<String>) {
+    let ev = es::new_eval_context(vec![]);
+    if let Some(sel) = p.as_any().downcast_ref::<PhysicalSelection>() {
+        for c in &sel.conditions {
+            out.push(String::from_utf8_lossy(&c.string_with_ctx(&*ev, "OFF")).into_owned());
+        }
+    }
+    if let Some(tr) = p.as_any().downcast_ref::<PhysicalTableReader>()
+        && let Some(tp) = &tr.table_plan
+    {
+        collect_selection_conds(&**tp, out);
+    }
+    for c in p.children() {
+        collect_selection_conds(&**c, out);
+    }
+}
+
+#[test]
+fn derived_table_dropping_virtual_column_does_not_substitute() {
+    // Derived table `d` only projects `(id, a)`, dropping the virtual generated column `_V$_ie_0`
+    // (`a + 1`). `try_to_substitute_expr`'s `schema.column_index(col) != -1` check must prevent
+    // substituting `a + 1` in the outer Selection, so the plan stays a full scan with
+    // `eq(plus(test.t_expr.a, 1), 5)` rather than picking expression index `ie`.
+    let plan = plan_sql(
+        "SELECT id FROM (SELECT id, a FROM t_expr) d WHERE a + 1 = 5",
+        |_| {},
+    )
+    .unwrap();
+    let mut idxs = Vec::new();
+    collect_index_scans(&*plan, &mut idxs);
+    assert!(
+        idxs.is_empty(),
+        "derived table dropping virtual column must not substitute into index scan, got {idxs:?}"
+    );
+    let mut conds = Vec::new();
+    collect_selection_conds(&*plan, &mut conds);
+    assert!(
+        conds.iter().any(|c| c.contains("plus(")),
+        "expected unsubstituted `plus(...)` predicate on TableReader Selection, got {conds:?}"
+    );
+}
+
+#[test]
+fn substitute_expression_checks_eval_type_match() {
+    // Directly exercise `try_to_substitute_expr`'s `candidate_expr.get_type().eval_type() == tp`
+    // guard via `substitute_expression_exported`: construct an unwrapped `eq(a_col, '5')` where
+    // LHS is `ETInt` and RHS is `ETString`, with `v_col` present in `schema`. Removing the
+    // eval_type check would falsely substitute `a_col` -> `v_col`.
+    let mut vars = SessionVars::new(Box::new(DummyGlobals));
+    vars.current_db = "test".to_owned();
+    let ev = es::new_eval_context(vec![]);
+    let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+    let ctx = PlanCtx::new(&mut vars, expr_ctx);
+
+    let mut int_ft = new_field_type(TypeLonglong);
+    int_ft.set_flen(20);
+    let a_col = Arc::new(Column {
+        unique_id: 1,
+        id: 1,
+        ret_type: Arc::new(int_ft.clone()),
+        orig_name: "test.t.a".to_owned(),
+        ..Column::default()
+    });
+    let v_col = Arc::new(Column {
+        unique_id: 2,
+        id: 2,
+        ret_type: Arc::new(int_ft.clone()),
+        orig_name: "test.t.v".to_owned(),
+        ..Column::default()
+    });
+    let a_expr: ExprRef = Arc::new(Expr::Column((*a_col).clone()));
+    let schema = new_schema(vec![Arc::clone(&a_col), Arc::clone(&v_col)]);
+    let expr_to_column = vec![(Arc::clone(&a_expr), Arc::clone(&v_col))];
+    let opt = LogicalOptimizeOp::default();
+
+    // Mismatched eval type: LHS is ETInt, RHS is ETString -> must NOT substitute.
+    let str_ft = new_field_type(TypeVarchar);
+    let str_const: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum("5"),
+        str_ft.clone(),
+    )));
+    let bf_mismatch = EQ_CLASS
+        .get_function(&*ctx.expr_ctx, vec![Arc::clone(&a_expr), str_const])
+        .unwrap();
+    // Construct an uncasted ScalarFunction with raw ETInt + ETString args (mirrors Go's direct
+    // SubstituteExpression benchmark/unit input before cast wrapping).
+    let mut raw_mismatch = bf_mismatch.clone();
+    raw_mismatch.args = vec![
+        Arc::clone(&a_expr),
+        Arc::new(Expr::Constant(Constant::new(new_string_datum("5"), str_ft))),
+    ];
+    let mut cond_mismatch: ExprRef = Arc::new(Expr::ScalarFunction(ScalarFunction {
+        func_name: CIStr::new(ast::EQ),
+        function: raw_mismatch,
+        hashcode: Default::default(),
+        canonicalhashcode: Default::default(),
+    }));
+    assert!(
+        !substitute_expression_exported(
+            &ctx,
+            &mut cond_mismatch,
+            1,
+            "Selection",
+            &expr_to_column,
+            &schema,
+            &opt,
+        ),
+        "mismatched ETInt vs ETString eval_type must not substitute"
+    );
+
+    // Matching eval type: LHS is ETInt, RHS is ETInt -> MUST substitute `a_col` -> `v_col`.
+    let int_const: ExprRef = Arc::new(Expr::Constant(Constant::new(new_int_datum(5), int_ft)));
+    let bf_match = EQ_CLASS
+        .get_function(&*ctx.expr_ctx, vec![Arc::clone(&a_expr), int_const])
+        .unwrap();
+    let mut cond_match: ExprRef = Arc::new(Expr::ScalarFunction(ScalarFunction {
+        func_name: CIStr::new(ast::EQ),
+        function: bf_match,
+        hashcode: Default::default(),
+        canonicalhashcode: Default::default(),
+    }));
+    assert!(
+        substitute_expression_exported(
+            &ctx,
+            &mut cond_match,
+            1,
+            "Selection",
+            &expr_to_column,
+            &schema,
+            &opt,
+        ),
+        "matching ETInt eval_type must substitute"
+    );
+    let Expr::ScalarFunction(sf) = cond_match.as_ref() else {
+        panic!("expected ScalarFunction");
+    };
+    let Expr::Column(substituted) = sf.get_args()[0].as_ref() else {
+        panic!("expected substituted Column");
+    };
+    assert_eq!(substituted.unique_id, v_col.unique_id);
 }

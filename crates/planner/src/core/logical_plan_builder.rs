@@ -8529,6 +8529,10 @@ impl<'ast> PlanBuilder<'ast> {
                 let gen_ast = tidb_infoschema::util::generatedexpr::parse_expression(
                     &columns[i].generated_expr_string,
                 )?;
+                let gen_ast = tidb_infoschema::util::generatedexpr::simple_resolve_name(
+                    gen_ast,
+                    &table_info,
+                )?;
                 let origin_val = self.allow_build_cast_array;
                 self.allow_build_cast_array = true;
                 let rp = crate::core::expression_rewriter::RewritePlan {
