@@ -25,10 +25,12 @@ digest (DIGEST) and compares the sets of plan digests per SQL digest.
     plan_match.py expected --in DIR [--expected F] --out F
         Writes the expected file from every plan-match-*.json under DIR (the workloads not in
         DIR keep their entries of --expected).
-    plan_match.py baseline --in DIR [--baseline F] [--merge] --out F
-        Writes the plan-stability baseline (plan-stability-baseline.json, #856) from
-        plan-match-{tpch,tpcc,sysbench}.json under DIR (workloads not in DIR keep their entries
-        of --baseline; excluded entries are preserved; --merge unions plans with --baseline).
+    plan_match.py baseline --in DIR [--baseline F] [--merge | --replace] --out F
+        Updates the plan-stability baseline (plan-stability-baseline.json, #856) from
+        plan-match-{tpch,tpcc,sysbench}.json under DIR. When --baseline is given, defaults to
+        merging (unioning) observed plans into existing entries so known alternate plans are
+        never dropped by a single-run refresh; pass --replace to rebuild touched workloads from
+        scratch. Untouched workloads and excluded entries are always preserved.
     plan_match.py stability --in DIR [--baseline F] [--json OUT]
         Compares tidb-rs's plan digest sets in plan-match-{tpch,tpcc,sysbench}.json under DIR
         against the committed baseline. A non-empty subset of baseline plans is informational;
@@ -307,7 +309,8 @@ def compare_baseline(digests, baseline_wl, excluded_wl=None):
         "changed": changed,
         "added": added,
         "missing": missing,
-        "excluded": excluded_pass,
+        "excluded": len(excluded_set),
+        "excluded_passed": excluded_pass,
         "changed_count": len(changed) + len(added) + len(missing),
     }
 
@@ -331,13 +334,14 @@ def stability_of(runs, baseline):
     return out
 
 
-def baseline_of(runs, old, merge=False):
+def baseline_of(runs, old, merge=True):
     """Build `plan-stability-baseline.json` from `plan-match-{tpch,tpcc,sysbench}.json` in `runs`.
 
     Workloads in `BASELINE_WORKLOADS` not present in `runs` keep their entries from `old`.
     Excluded SQL digests from `old` are preserved and omitted from `"workloads"`.
-    When `merge=True`, observed `rs` plans are unioned into existing baseline entries instead of
-    replacing them (useful when seeding known multi-plan sets across several weekly artifacts).
+    By default (`merge=True`), observed `rs` plans are unioned into existing baseline entries
+    (preserving existing `text` and known alternate plans); pass `merge=False` (`--replace`) to
+    rebuild touched workloads from scratch (drops alternate plans not seen in `runs`).
     """
     wls = {w: {d: dict(entry) for d, entry in v.items()}
            for w, v in (old.get("workloads") or {}).items() if w in BASELINE_WORKLOADS}
@@ -359,7 +363,7 @@ def baseline_of(runs, old, merge=False):
                 if d in merged:
                     merged[d] = {
                         "plans": sorted(set(merged[d].get("plans") or []) | set(entry["plans"])),
-                        "text": entry["text"] or merged[d].get("text", ""),
+                        "text": merged[d].get("text") or entry["text"],
                     }
                 else:
                     merged[d] = entry
@@ -373,9 +377,10 @@ def baseline_of(runs, old, merge=False):
             "of known plan digests for that SQL digest: a non-empty subset is informational; "
             "a plan outside the baseline set, an empty new-stack plan set, or an added/missing "
             "SQL digest raises REGRESSED. Refresh from weekly CI artifacts via "
-            "`python3 tools/weekly/plan_match.py baseline --in <artifact-dir> "
+            "`python3 tools/weekly/plan_match.py baseline --in <artifact-dir> --merge "
             "--baseline tools/weekly/plan-stability-baseline.json "
-            "--out tools/weekly/plan-stability-baseline.json`."
+            "--out tools/weekly/plan-stability-baseline.json` (edit an entry manually to retire "
+            "an obsolete plan; `--replace` rebuilds a workload from scratch and drops unseen alternates)."
         ),
         "workloads": dict(sorted(wls.items())),
         "excluded": dict(sorted(excluded.items())),
@@ -509,7 +514,7 @@ def cmd_expected(args):
 
 
 def cmd_baseline(args):
-    doc = baseline_of(runs_in(args.inp), load_baseline(args.baseline), merge=args.merge)
+    doc = baseline_of(runs_in(args.inp), load_baseline(args.baseline), merge=not args.replace)
     with open(args.out, "w") as f:
         json.dump(doc, f, indent=1)
         f.write("\n")
@@ -529,10 +534,12 @@ def cmd_stability(args):
     drift = 0
     for wl, r in sorted(res.items()):
         drift += r["changed_count"]
+        excl_n = r["excluded"]
+        excl_s = f"{excl_n} ({r['excluded_passed']} passed)" if excl_n else "0"
         print(f"{wl}: {r['unchanged']}/{r['baseline_digests']} exact, "
               f"{r['subset_count']} subset "
               f"(changed {len(r['changed'])}, added {len(r['added'])}, "
-              f"missing {len(r['missing'])}, excluded {r['excluded']})")
+              f"missing {len(r['missing'])}, excluded {excl_s})")
         for item in r["changed"]:
             base_s = ", ".join(p[:12] for p in item["baseline"]) or "none"
             cur_s = ", ".join(p[:12] for p in item["current"]) or "none"
@@ -586,8 +593,11 @@ def main():
     p = sub.add_parser("baseline")
     p.add_argument("--in", dest="inp", required=True)
     p.add_argument("--baseline", help="existing plan-stability-baseline.json to preserve untouched workloads/excluded")
-    p.add_argument("--merge", action="store_true",
-                   help="union observed plans into existing baseline entries instead of replacing them")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--merge", action="store_true",
+                      help="union observed plans into existing baseline entries (default; preserves known alternates)")
+    mode.add_argument("--replace", action="store_true",
+                      help="replace touched workloads from scratch (drops alternate plans not seen in --in)")
     p.add_argument("--out", required=True)
     p = sub.add_parser("stability")
     p.add_argument("--in", dest="inp", required=True)

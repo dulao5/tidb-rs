@@ -1274,17 +1274,18 @@ class PlanStabilityTest(unittest.TestCase):
             "d_empty": {"text": "select empty", "go": ["p1"], "rs": [], "status": "missing"},
         }
         res = pm.compare_baseline(cur_digests, {}, excluded_wl)
-        self.assertEqual(res["excluded"], 1)
+        self.assertEqual(res["excluded"], 3)
+        self.assertEqual(res["excluded_passed"], 1)
         self.assertEqual(res["changed_count"], 2)
         self.assertEqual([x["sql_digest"] for x in res["changed"]], ["d_bad", "d_empty"])
         self.assertEqual(res["changed"][0]["added_plans"], ["p3"])
         self.assertEqual(res["changed"][1]["current"], [])
 
-    def test_baseline_of_keeps_only_benchmark_workloads_and_supports_merge(self):
+    def test_baseline_of_keeps_only_benchmark_workloads_and_defaults_to_merge(self):
         pm = self.pm()
         runs = [
             {"workload": "tpch", "digests": {
-                "d1": {"text": "q1", "go": ["p2"], "rs": ["p2"], "status": "match"},
+                "d1": {"text": "q1 new text", "go": ["p2"], "rs": ["p2"], "status": "match"},
                 "d_go_only": {"text": "q_go", "go": ["pg"], "rs": [], "status": "missing"},
                 "d_excl": {"text": "qx", "go": ["px"], "rs": ["px"], "status": "match"},
             }},
@@ -1295,7 +1296,7 @@ class PlanStabilityTest(unittest.TestCase):
         ]
         old = {
             "workloads": {
-                "tpch": {"d1": {"plans": ["p1"], "text": "q1"}},
+                "tpch": {"d1": {"plans": ["p1"], "text": "q1 original"}},
                 "tpcc": {"dt": {"plans": ["pt"], "text": "tpcc q"}},
                 "constants": {"dc": {"plans": ["pc"], "text": "old"}},
             },
@@ -1303,14 +1304,16 @@ class PlanStabilityTest(unittest.TestCase):
                 "tpch": {"d_excl": {"reason": "unstable", "text": "qx", "allowed_plans": ["px"]}},
             },
         }
-        replaced = pm.baseline_of(runs, old, merge=False)
-        self.assertEqual(sorted(replaced["workloads"]), ["tpcc", "tpch"])
-        self.assertEqual(replaced["workloads"]["tpch"], {"d1": {"plans": ["p2"], "text": "q1"}})
-        self.assertEqual(replaced["workloads"]["tpcc"], {"dt": {"plans": ["pt"], "text": "tpcc q"}})
-        self.assertEqual(replaced["excluded"], old["excluded"])
+        # Default (merge=True): unions plans and preserves existing text.
+        merged = pm.baseline_of(runs, old)
+        self.assertEqual(sorted(merged["workloads"]), ["tpcc", "tpch"])
+        self.assertEqual(merged["workloads"]["tpch"], {"d1": {"plans": ["p1", "p2"], "text": "q1 original"}})
+        self.assertEqual(merged["workloads"]["tpcc"], {"dt": {"plans": ["pt"], "text": "tpcc q"}})
+        self.assertEqual(merged["excluded"], old["excluded"])
 
-        merged = pm.baseline_of(runs, old, merge=True)
-        self.assertEqual(merged["workloads"]["tpch"], {"d1": {"plans": ["p1", "p2"], "text": "q1"}})
+        # Explicit replace (merge=False): rebuilds touched workloads from scratch.
+        replaced = pm.baseline_of(runs, old, merge=False)
+        self.assertEqual(replaced["workloads"]["tpch"], {"d1": {"plans": ["p2"], "text": "q1 new text"}})
 
     def test_report_subset_is_green_not_regressed_and_writes_plan_stability_json(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1393,6 +1396,20 @@ class PlanStabilityTest(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("subset  s1", r.stdout)
+            # Default baseline refresh on a subset run merges and keeps p2.
+            r = subprocess.run([sys.executable, pm_script, "baseline", "--in", d,
+                                "--baseline", base_path, "--out", base_path],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(base_path) as f:
+                self.assertEqual(json.load(f)["workloads"]["sysbench"]["s1"]["plans"], ["p1", "p2"])
+            # Explicit --replace drops unseen alternate p2.
+            r = subprocess.run([sys.executable, pm_script, "baseline", "--in", d, "--replace",
+                                "--baseline", base_path, "--out", base_path],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(base_path) as f:
+                self.assertEqual(json.load(f)["workloads"]["sysbench"]["s1"]["plans"], ["p1"])
             # New plan outside baseline -> fails (rc 1).
             plan_match_file(d, "sysbench", "ab", {
                 "s1": {"text": "select 1", "go": ["p3"], "rs": ["p3"], "status": "match"},

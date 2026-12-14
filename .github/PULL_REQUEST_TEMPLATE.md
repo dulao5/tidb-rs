@@ -11,10 +11,11 @@ PoC replaced: <!-- Describe what PoC behavior is replaced, or `N/A (...)` per CL
 2. Plan stability runs in the weekly CI job (PR authors normally do not have a local run dir).
    Once the weekly workflow flags the expected drift, download its `part-*` artifacts and
    refresh `tools/weekly/plan-stability-baseline.json` in a follow-up PR (or locally if you
-   ran the benchmark):
+   ran the benchmark). `--merge` is the default so single-run refreshes keep known alternate
+   plans; edit the specific entry manually to retire an obsolete plan:
    ```sh
    gh run download <weekly-run-id> -n part-tpch -n part-tpcc -n part-ab -D /tmp/weekly-artifacts
-   python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts \
+   python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts --merge \
      --baseline tools/weekly/plan-stability-baseline.json \
      --out tools/weekly/plan-stability-baseline.json
    ```

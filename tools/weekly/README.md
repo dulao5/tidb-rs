@@ -105,17 +105,21 @@ a third plan).
 Because the check runs in the weekly CI workflow (a PR author normally does not have a local
 `<run-dir>`), update the baseline after a weekly run flags drift by downloading the `part-*`
 artifacts from that workflow run and refreshing the committed file (after explaining the
-intentional plan change in the PR body):
+intentional plan change in the PR body). `plan_match.py baseline` **merges by default**
+(`--merge`), preserving known alternate plans across runs so a single-run refresh cannot drop
+alternates (such as TPC-C `39601b01e7dd` / `f920ab28ad8e`). To retire an obsolete plan, remove
+that digest manually from its entry; `--replace` rebuilds touched workloads from scratch and
+drops any alternate plan not seen in that single run:
 
 ```sh
 gh run download <weekly-run-id> -n part-tpch -n part-tpcc -n part-ab -D /tmp/weekly-artifacts
 python3 tools/weekly/plan_match.py stability --in /tmp/weekly-artifacts
-# Replace a workload's baseline after an intentional plan change:
-python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts \
+# Default (--merge): union observed plans into existing entries without dropping alternates:
+python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts --merge \
     --baseline tools/weekly/plan-stability-baseline.json \
     --out tools/weekly/plan-stability-baseline.json
-# Or union newly observed known variants without dropping existing plans:
-python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts --merge \
+# Only if intentionally rebuilding a workload from scratch (drops unseen alternates):
+python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts --replace \
     --baseline tools/weekly/plan-stability-baseline.json \
     --out tools/weekly/plan-stability-baseline.json
 ```

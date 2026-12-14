@@ -1409,6 +1409,7 @@ def plan_stability_summary(cur_ps):
             "subset_count": r.get("subset_count", 0),
             "changed_count": r.get("changed_count"),
             "excluded": r.get("excluded"),
+            "excluded_passed": r.get("excluded_passed", r.get("excluded")),
             "subset": r.get("subset") or [],
             "changed": r.get("changed"),
             "added": r.get("added"),
@@ -1459,9 +1460,10 @@ def section_plan_stability(cur_ps, lines, top=20):
         if len(drifts) > top:
             lines.append(f"\n{len(drifts) - top} more in `plan-stability.json`.")
         lines.append("\nRefresh from the weekly CI `part-*` artifacts after explaining the plan "
-                     "change in the PR body: "
+                     "change in the PR body (merges new plans without dropping known alternates; "
+                     "edit the entry manually to retire an obsolete plan): "
                      "`gh run download <run-id> -n part-tpch -n part-tpcc -n part-ab -D /tmp/weekly && "
-                     "python3 tools/weekly/plan_match.py baseline --in /tmp/weekly "
+                     "python3 tools/weekly/plan_match.py baseline --in /tmp/weekly --merge "
                      "--baseline tools/weekly/plan-stability-baseline.json "
                      "--out tools/weekly/plan-stability-baseline.json`.\n")
 
