@@ -112,12 +112,6 @@
     "reason": "column definition charset 28 instead of 46 (utf8mb4_bin) after SET NAMES gbk / utf8mb4",
     "issue": "#279"
   },
-  "planner/core/indexmerge_intersection:12": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
   "planner/core/physical_plan:51": {
     "class": "bug",
     "category": "existing issue",

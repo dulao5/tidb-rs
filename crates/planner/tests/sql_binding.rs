@@ -24,8 +24,8 @@ use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, collect_table_names, normalize_stmt_for_binding, parse};
 use tidb_planner::core::common_plans::Explain;
 use tidb_planner::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
-    PhysicalTableScan,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalTableReader, PhysicalTableScan,
 };
 use tidb_planner::core::plan_cache_utils::{
     InfoSchemaLookup, PlanCacheKeyEnv, generate_plan_cache_stmt_with_ast, new_plan_cache_key,
@@ -358,6 +358,16 @@ fn collect_ops(p: &dyn PhysicalPlan, out: &mut Vec<String>) {
     } else if let Some(r) = p.as_any().downcast_ref::<PhysicalIndexLookUpReader>() {
         if let Some(ip) = &r.index_plan {
             collect_ops(&**ip, out);
+        }
+        if let Some(tp) = &r.table_plan {
+            collect_ops(&**tp, out);
+        }
+    } else if let Some(r) = p.as_any().downcast_ref::<PhysicalIndexMergeReader>() {
+        if r.is_intersection_type {
+            out.push("IndexMergeType(intersection)".to_owned());
+        }
+        for pp in &r.partial_plans {
+            collect_ops(&**pp, out);
         }
         if let Some(tp) = &r.table_plan {
             collect_ops(&**tp, out);
@@ -868,5 +878,88 @@ fn invalid_binding_is_skipped_and_boundary_block_propagates_without_leaking_set_
     assert_eq!(
         vars.div_precision_increment, 4,
         "SET_VAR must be reverted when binding hits a boundary block"
+    );
+}
+
+#[test]
+fn use_index_merge_global_binding_applies_intersection_plan() {
+    // Regression for `planner/core/indexmerge_intersection:12`: a global binding carrying
+    // `USE_INDEX_MERGE` must force an intersection IndexMerge plan for both bare queries and
+    // `EXPLAIN`, matching the explicit inline hint while leaving the unbound query on a single
+    // access path.
+    let empty_domain = MockBindingsDomain::from_specs(&[]);
+    let (ops_unbound, vars_unbound, _) = plan_with_binding(
+        "EXPLAIN SELECT * FROM t1 WHERE a = 10 AND b = 20",
+        "test",
+        Arc::clone(&empty_domain) as Arc<dyn DomainAccessor>,
+        |_| {},
+    );
+    assert!(
+        !vars_unbound.found_in_binding,
+        "unbound query must not match a binding"
+    );
+    assert!(
+        !ops_unbound.iter().any(|o| o.contains("IndexMerge")),
+        "baseline query without binding should not pick IndexMerge, got {ops_unbound:?}"
+    );
+
+    let (ops_inline, _, _) = plan_with_binding(
+        "EXPLAIN SELECT /*+ USE_INDEX_MERGE(t1, idx_a, idx_b) */ * FROM t1 WHERE a = 10 AND b = 20",
+        "test",
+        empty_domain as Arc<dyn DomainAccessor>,
+        |_| {},
+    );
+
+    let bind_sql = "SELECT /*+ USE_INDEX_MERGE(t1, idx_a, idx_b) */ * FROM `test`.`t1` WHERE `a` = 10 AND `b` = 20";
+    let domain = MockBindingsDomain::from_specs(&[(
+        "SELECT * FROM `test`.`t1` WHERE `a` = 10 AND `b` = 20",
+        bind_sql,
+        "test",
+    )]);
+    let (ops_bound, vars_bound, stmt_after) = plan_with_binding(
+        "EXPLAIN SELECT * FROM t1 WHERE a = 99 AND b = 42",
+        "test",
+        domain as Arc<dyn DomainAccessor>,
+        |_| {},
+    );
+    assert!(vars_bound.found_in_binding);
+    assert_eq!(
+        ops_bound, ops_inline,
+        "global USE_INDEX_MERGE binding must produce the same plan as the inline hint"
+    );
+    assert!(
+        ops_bound.iter().any(|o| o == "IndexMerge"),
+        "expected IndexMerge root operator, got {ops_bound:?}"
+    );
+    assert!(
+        ops_bound
+            .iter()
+            .any(|o| o == "IndexMergeType(intersection)"),
+        "expected intersection IndexMerge, got {ops_bound:?}"
+    );
+    assert!(
+        ops_bound.iter().any(|o| o.contains("Scan(idx_a)")),
+        "expected partial scan on idx_a, got {ops_bound:?}"
+    );
+    assert!(
+        ops_bound.iter().any(|o| o.contains("Scan(idx_b)")),
+        "expected partial scan on idx_b, got {ops_bound:?}"
+    );
+    assert!(
+        ops_bound.iter().any(|o| o.contains("Scan(t1)")),
+        "expected table rowid scan on t1, got {ops_bound:?}"
+    );
+    assert!(
+        vars_bound
+            .stmt_ctx()
+            .get_extra_warnings()
+            .iter()
+            .any(|w| w.err.to_string().contains("Using the bindSQL:")),
+        "expected `Using the bindSQL:` extra warning, got {:?}",
+        vars_bound.stmt_ctx().get_extra_warnings()
+    );
+    assert!(
+        collect_hint(&stmt_after).restore().unwrap().is_empty(),
+        "original AST hints must be restored after optimization"
     );
 }
