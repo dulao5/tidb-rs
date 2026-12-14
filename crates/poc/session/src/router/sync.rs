@@ -234,6 +234,17 @@ pub(crate) fn sync_set(
                 global: false,
                 ..
             } if tidb_sessionctx::variable::removed::is_removed_sys_var(name) => {}
+            // Legacy non-GLOBAL `SET <ScopeInstance var> = ...` (when
+            // `tidb_enable_legacy_instance_scope` is ON) writes directly to shared process-global
+            // config via `VarWrite::GlobalInstance`, so there is no per-session state to sync or
+            // diverge.
+            SetAssignment::SysVar {
+                name,
+                global: false,
+                ..
+            } if tidb_sessionctx::variable::get_sys_var(name)
+                .as_deref()
+                .is_some_and(crate::supports_global_instance_set) => {}
             SetAssignment::SysVar {
                 name,
                 global: false,
@@ -269,7 +280,8 @@ pub(crate) fn sync_set(
                     }
                 }
             }
-            // The PoC rejects these, so they never get here.
+            // Supported ScopeInstance `SET GLOBAL` writes shared process-global state directly
+            // (no per-session sync needed); other `SET GLOBAL` and user variables are rejected.
             SetAssignment::SysVar { global: true, .. } | SetAssignment::UserVar { .. } => {}
         }
     }
