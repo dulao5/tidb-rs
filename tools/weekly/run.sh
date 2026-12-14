@@ -724,10 +724,13 @@ integrationtest)
     # ANALYZE runs on Go TiDB only, and tidb-rs loads the new statistics once per stats lease
     # (`[performance] stats-lease`, 3 s by default): a short lease in tidb-rs's config file, and
     # ab waits about two of them after each ANALYZE, so the reads that follow do not see pseudo
-    # statistics on tidb-rs (#811). With --config, tidb-rs takes host and status host from the
-    # file (default 0.0.0.0): keep them on 127.0.0.1 as without it.
+    # statistics on tidb-rs (#811). Both sides also set `lite-init-stats = false` (Go via
+    # tools/ab/integrationtest.toml) so PKIsHandle columns and indexes load eagerly on ANALYZE
+    # rather than racing PseudoTable / async histogram loading (#918). With --config, tidb-rs
+    # takes host and status host from the file (default 0.0.0.0): keep them on 127.0.0.1 as
+    # without it.
     rs_cfg=$out/integrationtest-tidb-rs.toml
-    printf '[performance]\nstats-lease = "%s"\n' "${IT_STATS_LEASE:-100ms}" >"$rs_cfg"
+    printf '[performance]\nstats-lease = "%s"\nlite-init-stats = false\n' "${IT_STATS_LEASE:-100ms}" >"$rs_cfg"
     it_analyze_wait_ms=${IT_ANALYZE_WAIT_MS:-200}
     ROUTE_TRACE=1 RS_EXTRA_ARGS="--new-stack=fallback --config $rs_cfg --host 127.0.0.1 --status-host 127.0.0.1" LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$cfg start_cluster \
         || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }

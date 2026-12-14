@@ -5,5 +5,12 @@
 # (removed option); new collations are on by default.
 enable-table-lock = true
 
+[performance]
+# Load PKIsHandle columns and indexes eagerly on ANALYZE (matching TiDB's stats-lease="0"
+# integrationtest behavior and tidb-rs's integrationtest config) so hybrid-mode PseudoTable
+# caching and asymmetric stats-lease do not cause nondeterministic stats:partial[id:allEvicted]
+# mismatches (#918).
+lite-init-stats = false
+
 [experimental]
 allow-expression-index = true

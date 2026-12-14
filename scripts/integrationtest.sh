@@ -99,14 +99,17 @@ mysql -h 127.0.0.1 -P "$a_port" -u root -e \
     "SET GLOBAL tidb_ddl_enable_fast_reorg = OFF; SET GLOBAL tidb_enable_dist_task = OFF"
 
 echo "== tidb-rs on $b_port (--new-stack=$new_stack)"
+rs_cfg=$out/integrationtest-tidb-rs.toml
+printf '[performance]\nstats-lease = "%s"\nlite-init-stats = false\n' "${IT_STATS_LEASE:-100ms}" >"$rs_cfg"
 "$repo/scripts/playground-join.sh" start -t "$tag" -P "$b_port" -s "$b_status" \
-    -- --new-stack="$new_stack" --route-trace
+    -- --new-stack="$new_stack" --route-trace --config "$rs_cfg" --status-host 127.0.0.1
 
 echo "== ab integrationtest ($tests_dir) -> $out"
 start=$(date +%s)
 set +e
 "$repo/target/release/ab" -a "127.0.0.1:$a_port" -b "127.0.0.1:$b_port" --timeout 60 \
-    --b-status "127.0.0.1:$b_status" --out-dir "$out" integrationtest --dir "$tests_dir" "$@" 2>&1 | tee "$out/ab.log"
+    --b-status "127.0.0.1:$b_status" --out-dir "$out" integrationtest --dir "$tests_dir" \
+    --analyze-wait-ms "${IT_ANALYZE_WAIT_MS:-200}" "$@" 2>&1 | tee "$out/ab.log"
 status=${PIPESTATUS[0]}
 set -e
 seconds=$(( $(date +%s) - start ))

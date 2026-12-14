@@ -112,12 +112,6 @@
     "reason": "column definition charset 28 instead of 46 (utf8mb4_bin) after SET NAMES gbk / utf8mb4",
     "issue": "#279"
   },
-  "planner/core/grouped_ranges_order_by:373": {
-    "class": "nondeterministic",
-    "category": "harness",
-    "reason": "EXPLAIN stats:partial[id:allEvicted] vs full stats: line 344 enqueues t_im_in.id into AsyncLoadHistogramNeededItems on both sides, which tidb-rs's 100 ms stats-lease loads to allLoaded before line 373 (~250 ms later) while Go's 3 s stats-lease has not ticked yet (not folded by T8)",
-    "issue": "#918"
-  },
   "planner/core/indexmerge_intersection:12": {
     "class": "bug",
     "category": "explain-only",
@@ -183,11 +177,5 @@
     "category": "existing issue",
     "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
     "issue": "#604"
-  },
-  "util/ranger:105": {
-    "class": "nondeterministic",
-    "category": "harness",
-    "reason": "EXPLAIN stats:partial vs full stats: Go-only INSERT and 3 s stats-lease cache PseudoTable(t2) so id is allEvicted after ANALYZE, while tidb-rs's 100 ms stats-lease can load t2 from stats_meta with col == nil before line 100 so post-ANALYZE Update skips id and EXPLAIN omits stats:partial (not folded by T8)",
-    "issue": "#918"
   }
 }
