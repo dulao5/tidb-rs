@@ -23,6 +23,7 @@ The branch replays the stable-Rust build commits, the two panic fixes, the patch
 | `8cc700315` | — | Add `.github/workflows/release-patched-tikv.yml` to build and publish patched `tikv-server` binaries for test clusters (#531). |
 | `5461083e5` | `63dc697eb` | Cherry-pick of upstream master `63dc697eb` (TiKV PR `19939`): derive both pointers from a single `as_mut_ptr()` in `MemComparableByteCodec::try_decode_first_in_place` / `_desc`, plus Miri soundness test (#553). |
 | `3b39795da` | `57f09a343` | Cherry-pick of upstream master `57f09a343` (TiKV PR `19945`): derive both pointers from a single `as_mut_ptr()` in `MemComparableByteCodec::encode_all_in_place`, plus Miri soundness test (#553). |
+| `2ffed34f2` | — | Fix the truncated publish step in `.github/workflows/release-patched-tikv.yml` (CI only; no crate change). |
 | `a1cc01796` | — | Cherry-pick of open upstream TiKV PR `20373` (closes upstream issue `20293`): `extract_json` selects nothing for an array range path on an empty array instead of underflowing `elem_count - 1` and reading out of bounds, matching TiDB, plus upstream's three `test_json_extract` cases. |
 | `db03f3513` | — | Regression case in `test_json_contains`: `JSON_CONTAINS('[]', '1', '$[0 to 1]')` returns NULL (it reaches the same code through `JsonRef::extract`). |
 
