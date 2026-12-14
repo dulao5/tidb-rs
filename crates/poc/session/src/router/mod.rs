@@ -1056,6 +1056,8 @@ impl Router {
             ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
             ast::Stmt::Execute(exec) => precheck::execute_precheck(exec),
             ast::Stmt::Deallocate(_) => Ok(()),
+            ast::Stmt::CreateIndex(c) if c.is_hypo() && !allow_params => Ok(()),
+            ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),
             ast::Stmt::Explain(explain) => match &explain.stmt {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params, current_db),

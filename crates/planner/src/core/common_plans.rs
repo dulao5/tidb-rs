@@ -440,6 +440,150 @@ impl PhysicalPlan for Deallocate {
     }
 }
 
+/// Lowered index key part for session-local hypothetical index creation (`CREATE INDEX ... TYPE HYPO`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HypoIndexPartSpec {
+    pub col_name: Option<String>,
+    pub length: i64,
+    pub has_expr: bool,
+}
+
+/// Lowered index options for session-local hypothetical index creation (`CREATE INDEX ... TYPE HYPO`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HypoIndexOptionSpec {
+    pub tp: tidb_parser::model::IndexType,
+    pub comment: String,
+    pub visibility: tidb_parser::ast::IndexVisibility,
+    pub global: bool,
+    pub has_condition: bool,
+}
+
+/// Lowered fields of `ast.CreateIndexStmt` (`TYPE HYPO`) carried by [`DDL`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateHypoIndexSpec {
+    pub schema: tidb_parser::model::CIStr,
+    pub table: tidb_parser::model::CIStr,
+    pub index_name: tidb_parser::model::CIStr,
+    pub key_type: tidb_parser::ast::IndexKeyType,
+    pub if_not_exists: bool,
+    pub parts: Vec<HypoIndexPartSpec>,
+    pub option: HypoIndexOptionSpec,
+}
+
+/// Lowered fields of `ast.DropIndexStmt` (`IsHypo = true`) carried by [`DDL`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropHypoIndexSpec {
+    pub schema: tidb_parser::model::CIStr,
+    pub table: tidb_parser::model::CIStr,
+    pub index_name: tidb_parser::model::CIStr,
+    pub if_exists: bool,
+}
+
+/// Session-only DDL statements handled by `DDLExec`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DDLStmt {
+    CreateHypoIndex(CreateHypoIndexSpec),
+    DropHypoIndex(DropHypoIndexSpec),
+}
+
+/// `plannercore.DDL`: DDL statement plan (`pkg/planner/core/common_plans.go:228`).
+// go: plannercore.DDL L2 (carries session-only hypothetical index DDL; cluster DDL stays out of scope)
+#[derive(Clone)]
+pub struct DDL {
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+    pub stmt: DDLStmt,
+}
+
+impl DDL {
+    /// Constructs a [`DDL`] plan for `CREATE [UNIQUE] INDEX ... TYPE HYPO`.
+    // glue: constructor of plannercore.DDL for CreateIndexStmt (TYPE HYPO)
+    pub fn from_create_hypo_index(
+        ctx: &PlanCtx<'_>,
+        raw: &tidb_parser::ast::CreateIndexStmt,
+    ) -> DDL {
+        let parts = raw
+            .index_part_specifications
+            .iter()
+            .map(|p| HypoIndexPartSpec {
+                col_name: p.column.as_ref().map(|c| c.name.o.clone()),
+                length: p.length,
+                has_expr: p.expr.is_some(),
+            })
+            .collect();
+        let option = raw
+            .index_option
+            .as_ref()
+            .map_or_else(HypoIndexOptionSpec::default, |opt| HypoIndexOptionSpec {
+                tp: opt.tp,
+                comment: opt.comment.clone(),
+                visibility: opt.visibility,
+                global: opt.global,
+                has_condition: opt.condition.is_some(),
+            });
+        DDL {
+            base: new_base_physical_plan(ctx, "DDL", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            stmt: DDLStmt::CreateHypoIndex(CreateHypoIndexSpec {
+                schema: tidb_parser::model::CIStr::new(&raw.table.schema.o),
+                table: tidb_parser::model::CIStr::new(&raw.table.name.o),
+                index_name: tidb_parser::model::CIStr::new(&raw.index_name),
+                key_type: raw.key_type,
+                if_not_exists: raw.if_not_exists,
+                parts,
+                option,
+            }),
+        }
+    }
+
+    /// Constructs a [`DDL`] plan for `DROP HYPO INDEX`.
+    // glue: constructor of plannercore.DDL for DropIndexStmt (IsHypo)
+    pub fn from_drop_hypo_index(ctx: &PlanCtx<'_>, raw: &tidb_parser::ast::DropIndexStmt) -> DDL {
+        DDL {
+            base: new_base_physical_plan(ctx, "DDL", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            stmt: DDLStmt::DropHypoIndex(DropHypoIndexSpec {
+                schema: tidb_parser::model::CIStr::new(&raw.table.schema.o),
+                table: tidb_parser::model::CIStr::new(&raw.table.name.o),
+                index_name: tidb_parser::model::CIStr::new(&raw.index_name),
+                if_exists: raw.if_exists,
+            }),
+        }
+    }
+}
+
+impl PhysicalPlan for DDL {
+    crate::physical_plan_boilerplate!(DDL);
+
+    // glue: baseimpl.Plan.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// ShowNextRowID is for showing the next global row ID (`pkg/planner/core/common_plans.go:81`).
 #[derive(Clone)]
 pub struct ShowNextRowID {
@@ -1412,6 +1556,7 @@ impl Explain {
                 | PhysicalKind::Set
                 | PhysicalKind::Prepare
                 | PhysicalKind::Deallocate
+                | PhysicalKind::DDL
                 | PhysicalKind::ShowNextRowID
                 | PhysicalKind::CTEDefinition
         );

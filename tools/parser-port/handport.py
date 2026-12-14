@@ -37,6 +37,8 @@ TYPES = {
     # Go: no value; the action of `SelectStmtFromDualTable` reads its offset (`yyS[yypt-1].offset`),
     # the start of FROM, which the value carries here.
     "FromDual": "usize",
+    # Go: model.IndexType (only passed through IndexType / IndexNameAndTypeOpt).
+    "IndexTypeName": "IndexType",
 }
 
 A = {}
@@ -1382,64 +1384,118 @@ act("SelectStmtOpt", "TableOptimizerHints",
 act("TableName", "'*' '.' Identifier",
     "Box::new(TableName { schema: CIStr::new(\"*\"), name: CIStr::new($3), ..Default::default() })")
 
-# --- vector-index checks (DDL statements are still placeholders) ------------------------------------
-# Only the checks of these two actions are ported: they reject the statement (ErrSyntax, 1149).
-# The DDL AST is not, so the action still builds its placeholder, and the checks read their
-# inputs (also placeholders) through the glue in src/actions_rt.rs.
-act("CreateIndexStmt",
-    "create IndexKeyTypeOpt index IfNotExists Identifier IndexTypeOpt on TableName '(' IndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt", """{
-        // goyacc: indexOption := $12 (its Tp, else $6), or &ast.IndexOption{Tp: $6}
-        let mut index_tp = ph_index_option_list_type($12.as_deref());
-        if index_tp == PhIndexType::Invalid {
-            if let Some(t) = &$6 { index_tp = ph_index_type(t); }
-        }
-        // goyacc: isVectorIndex := keyType == ast.IndexKeyTypeVector
-        let is_vector_index = ph_index_key_type_is_vector(&$2);
-        if is_vector_index && index_tp == PhIndexType::Invalid {
-            index_tp = PhIndexType::Hnsw;
-        }
-        if (is_vector_index && index_tp != PhIndexType::Hnsw) || (!is_vector_index && index_tp == PhIndexType::Hnsw) {
-            // goyacc: yylex.AppendError(ErrSyntax); return 1
-            p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
-        } else if is_vector_index {
-            // goyacc: if len(partSpecs) != 1 || partSpecs[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
-            let part_has_expr = ph_index_part_has_expr(&$10);
-            if part_has_expr.len() != 1 || !part_has_expr[0] {
-                p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
-            }
-        }
-        ph("CreateIndexStmt#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item, Box::new($5) as Item, Box::new($6) as Item, Box::new($8) as Item, Box::new($10) as Item, Box::new($12) as Item, Box::new($13) as Item])
-    }""")
-act("ConstraintVectorIndex",
-    "vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList", """{
-        // goyacc: c.Option = $8; the type of $4 ([]interface{}{name, type}) replaces its Tp
-        let mut index_tp = ph_index_option_list_type($8.as_deref());
-        if let Some(t) = ph_index_name_and_type_opt_type(&$4) { index_tp = t; }
-        // goyacc: no option or Tp == model.IndexTypeInvalid -> model.IndexTypeHNSW
-        if index_tp == PhIndexType::Invalid {
-            index_tp = PhIndexType::Hnsw;
-        }
-        if index_tp != PhIndexType::Hnsw {
-            // goyacc: yylex.AppendError(ErrSyntax); return 1
-            p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
-        } else {
-            // goyacc: if len(c.Keys) != 1 || c.Keys[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
-            let part_has_expr = ph_index_part_has_expr(&$6);
-            if part_has_expr.len() != 1 || !part_has_expr[0] {
-                p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
-            }
-        }
-        ph("ConstraintVectorIndex#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($8) as Item])
-    }""")
-
-# --- WITH PARSER index option (index options are still placeholders) ------------------------------
-# Go adds a warning (an Errorf error turned into a warning); the option itself stays a placeholder.
+# --- CREATE INDEX / DROP INDEX & index options (#809) -----------------------------------------------
+act("WithClustered", "clustered", "PrimaryKeyTypeClustered")
+act("WithClustered", "nonclustered", "PrimaryKeyTypeNonClustered")
+act("OptOrder", "", "false")
+act("IndexKeyTypeOpt", "", "IndexKeyType::None")
+act("IndexKeyTypeOpt", "unique", "IndexKeyType::Unique")
+act("IndexKeyTypeOpt", "spatial", "IndexKeyType::Spatial")
+act("IndexKeyTypeOpt", "fulltext", "IndexKeyType::FullText")
+act("IndexKeyTypeOpt", "vectorType", "IndexKeyType::Vector")
+act("IndexPartSpecificationListOpt", "", "Vec::new()")
+act("IndexPartSpecificationList", "IndexPartSpecification", "vec![*$1]")
+act("IndexPartSpecificationList", "IndexPartSpecificationList ',' IndexPartSpecification",
+    "{ let mut v = $1; v.push(*$3); v }")
+act("IndexPartSpecification", "ColumnName OptFieldLen OptOrder",
+    "Box::new(IndexPartSpecification { column: Some(*$1), length: $2, desc: $3, expr: None })")
+act("IndexPartSpecification", "'(' Expression ')' OptOrder",
+    "Box::new(IndexPartSpecification { column: None, length: UNSPECIFIED_LENGTH, desc: $4, expr: Some($2) })")
+act("IndexOptionList", "IndexOptionList IndexOption",
+    "match $1 { None => Some($2), Some(mut opt1) => { opt1.merge_from(*$2); Some(opt1) } }")
+act("IndexOption", "keyBlockSize EqOpt LengthNum",
+    "{ let _ = $2; Box::new(IndexOption { key_block_size: $3, ..IndexOption::default() }) }")
+act("IndexOption", "IndexType",
+    "Box::new(IndexOption { tp: $1, ..IndexOption::default() })")
 act("IndexOption", "with parser Identifier", """{
         // goyacc: yylex.AppendError(yylex.Errorf("The WITH PARASER clause is parsed but ignored by all storage engines."))
         p.append_errorf("The WITH PARASER clause is parsed but ignored by all storage engines.");
         // goyacc: parser.lastErrorAsWarn()
         p.last_error_as_warn();
-        ph("IndexOption#2", $span, vec![Box::new($3) as Item])
+        Box::new(IndexOption { parser_name: CIStr::new($3), ..IndexOption::default() })
+    }""")
+act("IndexOption", "comment stringLit",
+    "Box::new(IndexOption { comment: tok_text($lexer, &$2), ..IndexOption::default() })")
+act("IndexOption", "IndexInvisible",
+    "Box::new(IndexOption { visibility: $1, ..IndexOption::default() })")
+act("IndexOption", "WithClustered",
+    "Box::new(IndexOption { primary_key_tp: $1, ..IndexOption::default() })")
+act("IndexOption", "global",
+    "Box::new(IndexOption { global: true, ..IndexOption::default() })")
+act("IndexOption", "local",
+    "Box::new(IndexOption { global: false, ..IndexOption::default() })")
+act("IndexOption", "where Expression",
+    "Box::new(IndexOption { condition: Some($2), ..IndexOption::default() })")
+act("IndexType", "using IndexTypeName", "$2")
+act("IndexType", "tp IndexTypeName", "$2")
+act("IndexTypeName", "btree", "IndexTypeBtree")
+act("IndexTypeName", "hash", "IndexTypeHash")
+act("IndexTypeName", "rtree", "IndexTypeRtree")
+act("IndexTypeName", "hypo", "IndexTypeHypo")
+act("IndexTypeName", "hnsw", "IndexTypeHNSW")
+act("IndexInvisible", "visible", "IndexVisibility::Visible")
+act("IndexInvisible", "invisible", "IndexVisibility::Invisible")
+act("CreateIndexStmt",
+    "create IndexKeyTypeOpt index IfNotExists Identifier IndexTypeOpt on TableName '(' IndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt", """{
+        // goyacc: indexOption := $12 (its Tp, else $6), or &ast.IndexOption{Tp: $6}
+        let mut index_option = match $12 {
+            Some(mut opt) => {
+                if opt.tp == IndexTypeInvalid {
+                    if let Some(t) = $6 { opt.tp = t; }
+                }
+                *opt
+            }
+            None => IndexOption { tp: $6.unwrap_or(IndexTypeInvalid), ..IndexOption::default() },
+        };
+        let key_type = $2;
+        let is_vector_index = key_type == IndexKeyType::Vector;
+        if is_vector_index && index_option.tp == IndexTypeInvalid {
+            index_option.tp = IndexTypeHNSW;
+        }
+        if (is_vector_index && index_option.tp != IndexTypeHNSW) || (!is_vector_index && index_option.tp == IndexTypeHNSW) {
+            // goyacc: yylex.AppendError(ErrSyntax); return 1
+            p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+        } else if is_vector_index {
+            // goyacc: if len(partSpecs) != 1 || partSpecs[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
+            if $10.len() != 1 || $10[0].expr.is_none() {
+                p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+            }
+        }
+        Stmt::CreateIndex(Box::new(CreateIndexStmt {
+            if_not_exists: $4,
+            index_name: $5,
+            table: *$8,
+            index_part_specifications: $10,
+            index_option: Some(index_option),
+            key_type,
+            lock_alg: $13,
+        }))
+    }""")
+act("DropIndexStmt",
+    "drop index IfExists Identifier on TableName IndexLockAndAlgorithmOpt",
+    "Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $3, index_name: $4, table: *$6, lock_alg: $7, is_hypo: false }))")
+act("DropIndexStmt",
+    "drop hypo index IfExists Identifier on TableName",
+    "Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $4, index_name: $5, table: *$7, lock_alg: None, is_hypo: true }))")
+act("ConstraintVectorIndex",
+    "vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList", """{
+        // goyacc: c.Option = $8; the type of $4 ([]interface{}{name, type}) replaces its Tp
+        let mut index_tp = $8.as_deref().map_or(IndexTypeInvalid, |o| o.tp);
+        if let Some(t) = ph_index_name_and_type_opt_type(&$4) { index_tp = t; }
+        // goyacc: no option or Tp == model.IndexTypeInvalid -> model.IndexTypeHNSW
+        if index_tp == IndexTypeInvalid {
+            index_tp = IndexTypeHNSW;
+        }
+        if index_tp != IndexTypeHNSW {
+            // goyacc: yylex.AppendError(ErrSyntax); return 1
+            p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+        } else {
+            // goyacc: if len(c.Keys) != 1 || c.Keys[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
+            if $6.len() != 1 || $6[0].expr.is_none() {
+                p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
+            }
+        }
+        ph("ConstraintVectorIndex#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($8) as Item])
     }""")
 
 # --- VECTOR column type (column types in DDL are still placeholders) --------------------------------

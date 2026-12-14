@@ -32,9 +32,6 @@ impl FromNode for StatsOptionsSpec { fn from_node(n: Node) -> Self { StatsOption
 /// Go: ast.AlterTableSpec
 #[derive(Debug, Default)] pub struct AlterTableSpec(pub Option<Box<Node>>);
 impl FromNode for AlterTableSpec { fn from_node(n: Node) -> Self { AlterTableSpec(Some(Box::new(n))) } }
-/// Go: model.PrimaryKeyType
-#[derive(Debug, Default)] pub struct PrimaryKeyType(pub Option<Box<Node>>);
-impl FromNode for PrimaryKeyType { fn from_node(n: Node) -> Self { PrimaryKeyType(Some(Box::new(n))) } }
 /// Go: ast.AlgorithmType
 #[derive(Debug, Default)] pub struct AlgorithmType(pub Option<Box<Node>>);
 impl FromNode for AlgorithmType { fn from_node(n: Node) -> Self { AlgorithmType(Some(Box::new(n))) } }
@@ -98,15 +95,9 @@ impl FromNode for ReferOptionType { fn from_node(n: Node) -> Self { ReferOptionT
 /// Go: ast.BindingStatusType
 #[derive(Debug, Default)] pub struct BindingStatusType(pub Option<Box<Node>>);
 impl FromNode for BindingStatusType { fn from_node(n: Node) -> Self { BindingStatusType(Some(Box::new(n))) } }
-/// Go: ast.IndexPartSpecification
-#[derive(Debug, Default)] pub struct IndexPartSpecification(pub Option<Box<Node>>);
-impl FromNode for IndexPartSpecification { fn from_node(n: Node) -> Self { IndexPartSpecification(Some(Box::new(n))) } }
 /// Go: ast.IndexLockAndAlgorithm
 #[derive(Debug, Default)] pub struct IndexLockAndAlgorithm(pub Option<Box<Node>>);
 impl FromNode for IndexLockAndAlgorithm { fn from_node(n: Node) -> Self { IndexLockAndAlgorithm(Some(Box::new(n))) } }
-/// Go: ast.IndexKeyType
-#[derive(Debug, Default)] pub struct IndexKeyType(pub Option<Box<Node>>);
-impl FromNode for IndexKeyType { fn from_node(n: Node) -> Self { IndexKeyType(Some(Box::new(n))) } }
 /// Go: ast.DatabaseOption
 #[derive(Debug, Default)] pub struct DatabaseOption(pub Option<Box<Node>>);
 impl FromNode for DatabaseOption { fn from_node(n: Node) -> Self { DatabaseOption(Some(Box::new(n))) } }
@@ -170,15 +161,6 @@ impl FromNode for BRIEOptionLevel { fn from_node(n: Node) -> Self { BRIEOptionLe
 /// Go: ast.NullString
 #[derive(Debug, Default)] pub struct NullString(pub Option<Box<Node>>);
 impl FromNode for NullString { fn from_node(n: Node) -> Self { NullString(Some(Box::new(n))) } }
-/// Go: ast.IndexOption
-#[derive(Debug, Default)] pub struct IndexOption(pub Option<Box<Node>>);
-impl FromNode for IndexOption { fn from_node(n: Node) -> Self { IndexOption(Some(Box::new(n))) } }
-/// Go: model.IndexType
-#[derive(Debug, Default)] pub struct IndexType(pub Option<Box<Node>>);
-impl FromNode for IndexType { fn from_node(n: Node) -> Self { IndexType(Some(Box::new(n))) } }
-/// Go: ast.IndexVisibility
-#[derive(Debug, Default)] pub struct IndexVisibility(pub Option<Box<Node>>);
-impl FromNode for IndexVisibility { fn from_node(n: Node) -> Self { IndexVisibility(Some(Box::new(n))) } }
 /// Go: ast.InsertStmt
 #[derive(Debug, Default)] pub struct InsertStmt(pub Option<Box<Node>>);
 impl FromNode for InsertStmt { fn from_node(n: Node) -> Self { InsertStmt(Some(Box::new(n))) } }

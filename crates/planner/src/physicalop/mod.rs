@@ -101,6 +101,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::Set
         | PhysicalKind::Prepare
         | PhysicalKind::Deallocate
+        | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
         | PhysicalKind::MemTable => false,
         PhysicalKind::Show => plan

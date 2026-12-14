@@ -345,8 +345,8 @@ WithValidation -> bool:
   | without validation { false }
   ;
 WithClustered -> PrimaryKeyType:
-    clustered { ph("WithClustered#0", $span, vec![]) }
-  | nonclustered { ph("WithClustered#1", $span, vec![]) }
+    clustered { PrimaryKeyTypeClustered }
+  | nonclustered { PrimaryKeyTypeNonClustered }
   ;
 GlobalOrLocalOpt -> String:
      { ph("GlobalOrLocalOpt#0", $span, vec![]) }
@@ -756,39 +756,51 @@ DropStatisticsStmt -> Stmt:
 CreateIndexStmt -> Stmt:
     create IndexKeyTypeOpt index IfNotExists Identifier IndexTypeOpt on TableName '(' IndexPartSpecificationList ')' IndexOptionList IndexLockAndAlgorithmOpt { {
         // goyacc: indexOption := $12 (its Tp, else $6), or &ast.IndexOption{Tp: $6}
-        let mut index_tp = ph_index_option_list_type($12.as_deref());
-        if index_tp == PhIndexType::Invalid {
-            if let Some(t) = &$6 { index_tp = ph_index_type(t); }
+        let mut index_option = match $12 {
+            Some(mut opt) => {
+                if opt.tp == IndexTypeInvalid {
+                    if let Some(t) = $6 { opt.tp = t; }
+                }
+                *opt
+            }
+            None => IndexOption { tp: $6.unwrap_or(IndexTypeInvalid), ..IndexOption::default() },
+        };
+        let key_type = $2;
+        let is_vector_index = key_type == IndexKeyType::Vector;
+        if is_vector_index && index_option.tp == IndexTypeInvalid {
+            index_option.tp = IndexTypeHNSW;
         }
-        // goyacc: isVectorIndex := keyType == ast.IndexKeyTypeVector
-        let is_vector_index = ph_index_key_type_is_vector(&$2);
-        if is_vector_index && index_tp == PhIndexType::Invalid {
-            index_tp = PhIndexType::Hnsw;
-        }
-        if (is_vector_index && index_tp != PhIndexType::Hnsw) || (!is_vector_index && index_tp == PhIndexType::Hnsw) {
+        if (is_vector_index && index_option.tp != IndexTypeHNSW) || (!is_vector_index && index_option.tp == IndexTypeHNSW) {
             // goyacc: yylex.AppendError(ErrSyntax); return 1
             p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
         } else if is_vector_index {
             // goyacc: if len(partSpecs) != 1 || partSpecs[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
-            let part_has_expr = ph_index_part_has_expr(&$10);
-            if part_has_expr.len() != 1 || !part_has_expr[0] {
+            if $10.len() != 1 || $10[0].expr.is_none() {
                 p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
             }
         }
-        ph("CreateIndexStmt#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item, Box::new($5) as Item, Box::new($6) as Item, Box::new($8) as Item, Box::new($10) as Item, Box::new($12) as Item, Box::new($13) as Item])
+        Stmt::CreateIndex(Box::new(CreateIndexStmt {
+            if_not_exists: $4,
+            index_name: $5,
+            table: *$8,
+            index_part_specifications: $10,
+            index_option: Some(index_option),
+            key_type,
+            lock_alg: $13,
+        }))
     } }
   ;
 IndexPartSpecificationListOpt -> Vec<IndexPartSpecification>:
-     { ph("IndexPartSpecificationListOpt#0", $span, vec![]) }
+     { Vec::new() }
   | '(' IndexPartSpecificationList ')' { $2 }
   ;
 IndexPartSpecificationList -> Vec<IndexPartSpecification>:
-    IndexPartSpecification { ph("IndexPartSpecificationList#0", $span, vec![Box::new($1) as Item]) }
-  | IndexPartSpecificationList ',' IndexPartSpecification { ph("IndexPartSpecificationList#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    IndexPartSpecification { vec![*$1] }
+  | IndexPartSpecificationList ',' IndexPartSpecification { { let mut v = $1; v.push(*$3); v } }
   ;
 IndexPartSpecification -> Box<IndexPartSpecification>:
-    ColumnName OptFieldLen OptOrder { ph("IndexPartSpecification#0", $span, vec![Box::new($1) as Item, Box::new($2) as Item, Box::new($3) as Item]) }
-  | '(' Expression ')' OptOrder { ph("IndexPartSpecification#1", $span, vec![Box::new($2) as Item, Box::new($4) as Item]) }
+    ColumnName OptFieldLen OptOrder { Box::new(IndexPartSpecification { column: Some(*$1), length: $2, desc: $3, expr: None }) }
+  | '(' Expression ')' OptOrder { Box::new(IndexPartSpecification { column: None, length: UNSPECIFIED_LENGTH, desc: $4, expr: Some($2) }) }
   ;
 IndexLockAndAlgorithmOpt -> Option<Box<IndexLockAndAlgorithm>>:
      { None }
@@ -798,11 +810,11 @@ IndexLockAndAlgorithmOpt -> Option<Box<IndexLockAndAlgorithm>>:
   | AlgorithmClause LockClause { ph("IndexLockAndAlgorithmOpt#4", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
   ;
 IndexKeyTypeOpt -> IndexKeyType:
-     { ph("IndexKeyTypeOpt#0", $span, vec![]) }
-  | unique { ph("IndexKeyTypeOpt#1", $span, vec![]) }
-  | spatial { ph("IndexKeyTypeOpt#2", $span, vec![]) }
-  | fulltext { ph("IndexKeyTypeOpt#3", $span, vec![]) }
-  | vectorType { ph("IndexKeyTypeOpt#4", $span, vec![]) }
+     { IndexKeyType::None }
+  | unique { IndexKeyType::Unique }
+  | spatial { IndexKeyType::Spatial }
+  | fulltext { IndexKeyType::FullText }
+  | vectorType { IndexKeyType::Vector }
   ;
 AlterDatabaseStmt -> Stmt:
     alter DatabaseSym DBName DatabaseOptionList { ph("AlterDatabaseStmt#0", $span, vec![Box::new($2) as Item, Box::new($3) as Item, Box::new($4) as Item]) }
@@ -1058,8 +1070,8 @@ DropDatabaseStmt -> Stmt:
     drop DatabaseSym IfExists DBName { ph("DropDatabaseStmt#0", $span, vec![Box::new($2) as Item, Box::new($3) as Item, Box::new($4) as Item]) }
   ;
 DropIndexStmt -> Stmt:
-    drop index IfExists Identifier on TableName IndexLockAndAlgorithmOpt { ph("DropIndexStmt#0", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($6) as Item, Box::new($7) as Item]) }
-  | drop hypo index IfExists Identifier on TableName { ph("DropIndexStmt#1", $span, vec![Box::new($4) as Item, Box::new($5) as Item, Box::new($7) as Item]) }
+    drop index IfExists Identifier on TableName IndexLockAndAlgorithmOpt { Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $3, index_name: $4, table: *$6, lock_alg: $7, is_hypo: false })) }
+  | drop hypo index IfExists Identifier on TableName { Stmt::DropIndex(Box::new(DropIndexStmt { if_exists: $4, index_name: $5, table: *$7, lock_alg: None, is_hypo: true })) }
   ;
 DropTableStmt -> Stmt:
     drop OptTemporary TableOrTables IfExists TableNameList RestrictOrCascadeOpt { ph("DropTableStmt#0", $span, vec![Box::new($2) as Item, Box::new($4) as Item, Box::new($5) as Item]) }
@@ -1503,24 +1515,24 @@ IndexName -> Box<NullString>:
   ;
 IndexOptionList -> Option<Box<IndexOption>>:
      { None }
-  | IndexOptionList IndexOption { ph("IndexOptionList#1", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
+  | IndexOptionList IndexOption { match $1 { None => Some($2), Some(mut opt1) => { opt1.merge_from(*$2); Some(opt1) } } }
   ;
 IndexOption -> Box<IndexOption>:
-    keyBlockSize EqOpt LengthNum { ph("IndexOption#0", $span, vec![Box::new($2) as Item, Box::new($3) as Item]) }
-  | IndexType { ph("IndexOption#1", $span, vec![Box::new($1) as Item]) }
+    keyBlockSize EqOpt LengthNum { { let _ = $2; Box::new(IndexOption { key_block_size: $3, ..IndexOption::default() }) } }
+  | IndexType { Box::new(IndexOption { tp: $1, ..IndexOption::default() }) }
   | with parser Identifier { {
         // goyacc: yylex.AppendError(yylex.Errorf("The WITH PARASER clause is parsed but ignored by all storage engines."))
         p.append_errorf("The WITH PARASER clause is parsed but ignored by all storage engines.");
         // goyacc: parser.lastErrorAsWarn()
         p.last_error_as_warn();
-        ph("IndexOption#2", $span, vec![Box::new($3) as Item])
+        Box::new(IndexOption { parser_name: CIStr::new($3), ..IndexOption::default() })
     } }
-  | comment stringLit { ph("IndexOption#3", $span, vec![]) }
-  | IndexInvisible { ph("IndexOption#4", $span, vec![Box::new($1) as Item]) }
-  | WithClustered { ph("IndexOption#5", $span, vec![Box::new($1) as Item]) }
-  | global { ph("IndexOption#6", $span, vec![]) }
-  | local { ph("IndexOption#7", $span, vec![]) }
-  | where Expression { ph("IndexOption#8", $span, vec![Box::new($2) as Item]) }
+  | comment stringLit { Box::new(IndexOption { comment: tok_text($lexer, &$2), ..IndexOption::default() }) }
+  | IndexInvisible { Box::new(IndexOption { visibility: $1, ..IndexOption::default() }) }
+  | WithClustered { Box::new(IndexOption { primary_key_tp: $1, ..IndexOption::default() }) }
+  | global { Box::new(IndexOption { global: true, ..IndexOption::default() }) }
+  | local { Box::new(IndexOption { global: false, ..IndexOption::default() }) }
+  | where Expression { Box::new(IndexOption { condition: Some($2), ..IndexOption::default() }) }
   ;
 IndexNameAndTypeOpt -> Item:
     IndexName { ph("IndexNameAndTypeOpt#0", $span, vec![Box::new($1) as Item]) }
@@ -1532,19 +1544,19 @@ IndexTypeOpt -> Option<IndexType>:
   | IndexType { Some($1) }
   ;
 IndexType -> IndexType:
-    using IndexTypeName { ph("IndexType#0", $span, vec![Box::new($2) as Item]) }
-  | tp IndexTypeName { ph("IndexType#1", $span, vec![Box::new($2) as Item]) }
+    using IndexTypeName { $2 }
+  | tp IndexTypeName { $2 }
   ;
-IndexTypeName -> Item:
-    btree { ph("IndexTypeName#0", $span, vec![]) }
-  | hash { ph("IndexTypeName#1", $span, vec![]) }
-  | rtree { ph("IndexTypeName#2", $span, vec![]) }
-  | hypo { ph("IndexTypeName#3", $span, vec![]) }
-  | hnsw { ph("IndexTypeName#4", $span, vec![]) }
+IndexTypeName -> IndexType:
+    btree { IndexTypeBtree }
+  | hash { IndexTypeHash }
+  | rtree { IndexTypeRtree }
+  | hypo { IndexTypeHypo }
+  | hnsw { IndexTypeHNSW }
   ;
 IndexInvisible -> IndexVisibility:
-    visible { ph("IndexInvisible#0", $span, vec![]) }
-  | invisible { ph("IndexInvisible#1", $span, vec![]) }
+    visible { IndexVisibility::Visible }
+  | invisible { IndexVisibility::Invisible }
   ;
 Identifier -> String:
     identifier { tok_text($lexer, &$1) }
@@ -2278,7 +2290,7 @@ Order -> bool:
   | desc { true }
   ;
 OptOrder -> bool:
-     { ph("OptOrder#0", $span, vec![]) }
+     { false }
   | asc { false }
   | desc { true }
   ;
@@ -4148,19 +4160,18 @@ Constraint -> Box<Constraint>:
 ConstraintVectorIndex -> Box<Constraint>:
     vectorType index IfNotExists IndexNameAndTypeOpt '(' IndexPartSpecificationList ')' IndexOptionList { {
         // goyacc: c.Option = $8; the type of $4 ([]interface{}{name, type}) replaces its Tp
-        let mut index_tp = ph_index_option_list_type($8.as_deref());
+        let mut index_tp = $8.as_deref().map_or(IndexTypeInvalid, |o| o.tp);
         if let Some(t) = ph_index_name_and_type_opt_type(&$4) { index_tp = t; }
         // goyacc: no option or Tp == model.IndexTypeInvalid -> model.IndexTypeHNSW
-        if index_tp == PhIndexType::Invalid {
-            index_tp = PhIndexType::Hnsw;
+        if index_tp == IndexTypeInvalid {
+            index_tp = IndexTypeHNSW;
         }
-        if index_tp != PhIndexType::Hnsw {
+        if index_tp != IndexTypeHNSW {
             // goyacc: yylex.AppendError(ErrSyntax); return 1
             p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
         } else {
             // goyacc: if len(c.Keys) != 1 || c.Keys[0].Expr == nil { yylex.AppendError(ErrSyntax); return 1 }
-            let part_has_expr = ph_index_part_has_expr(&$6);
-            if part_has_expr.len() != 1 || !part_has_expr[0] {
+            if $6.len() != 1 || $6[0].expr.is_none() {
                 p.fail_code(1149, crate::ctx::tidb_message(1149, tidb_base::go_args![]), $span.start());
             }
         }

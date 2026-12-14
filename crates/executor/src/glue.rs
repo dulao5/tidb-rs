@@ -229,6 +229,13 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Err(tidb_base::errors::new("EnterNewTxn requires a Session")) })
     }
+    /// `sessiontxn.NewTxnInStmt(ctx, sctx)` invoked by `DDLExec::next_with_sctx`
+    /// (`pkg/executor/ddl.go:142`). Commits any active transaction before entering a new
+    /// optimistic transaction for the statement.
+    // glue: interface method sessiontxn.NewTxnInStmt for DDLExec.Next
+    fn new_txn_in_stmt(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Err(tidb_base::errors::new("NewTxnInStmt requires a Session")) })
+    }
     /// Reports `(txn.Valid(), is_internal)` for `SimpleExec::execute_rollback`.
     // glue: interface method sessionctx.Context.Txn(false) valid & RequestSourceInternal check
     fn txn_valid_and_internal(&self) -> (bool, bool) {

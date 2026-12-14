@@ -40,6 +40,7 @@ pub mod consistency;
 pub mod cte;
 pub mod cte_table_reader;
 pub mod cteutil;
+pub mod ddl;
 pub mod detach;
 pub mod distsql;
 pub mod exec;

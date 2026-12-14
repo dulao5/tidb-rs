@@ -355,6 +355,7 @@ enum PNode<'n> {
     Execute(&'n ast::ExecuteStmt),
     Explain(&'n ast::ExplainStmt),
     Show(&'n mut ast::ShowStmt),
+    CreateIndex(&'n ast::CreateIndexStmt),
     Other,
 }
 
@@ -362,6 +363,10 @@ impl Preprocessor<'_> {
     // go: preprocessor.Enter L1
     fn enter(&mut self, input: PNode<'_>) -> bool {
         match input {
+            PNode::CreateIndex(node) => {
+                self.stmt_tp = TYPE_CREATE;
+                self.check_create_index_grammar(node);
+            }
             PNode::Select(node) => {
                 self.stmt_tp = TYPE_SELECT;
                 if let Some(with) = &node.with {
@@ -714,6 +719,28 @@ impl Preprocessor<'_> {
     }
 
     // go: preprocessor.handleTableName L1
+    // go: preprocessor.checkCreateIndexGrammar L1
+    fn check_create_index_grammar(&mut self, stmt: &ast::CreateIndexStmt) {
+        let t_name = &stmt.table.name.o;
+        if t_name.is_empty() || t_name.ends_with(' ') {
+            self.err = Some(
+                tidb_base::dbterror::ErrWrongTableName
+                    .gen_with_stack_by_args(tidb_base::go_args![t_name.clone()]),
+            );
+            return;
+        }
+        if stmt.index_name.is_empty() {
+            self.err = Some(
+                tidb_base::dbterror::ErrWrongNameForIndex
+                    .gen_with_stack_by_args(tidb_base::go_args![stmt.index_name.clone()]),
+            );
+            return;
+        }
+        if let Err(err) = check_index_info(&stmt.index_name, &stmt.index_part_specifications) {
+            self.err = Some(err);
+        }
+    }
+
     fn handle_table_name(&mut self, tn: &mut TableName) {
         if tn.schema.l().is_empty() {
             for cte in &self.preprocess_with.cte_can_used {
@@ -1034,6 +1061,50 @@ fn is_table_alias_duplicate(
         table_aliases.insert(tab_name_l);
     }
     Ok(())
+}
+
+// go: checkDuplicateColumnName L1
+fn check_duplicate_column_name(
+    index_part_specifications: &[ast::IndexPartSpecification],
+) -> Result<(), Error> {
+    let mut col_names = std::collections::HashSet::with_capacity(index_part_specifications.len());
+    for spec in index_part_specifications {
+        if let Some(col) = &spec.column {
+            let lower = col.name.l();
+            if !col_names.insert(lower) {
+                return Err(tidb_infoschema::error::ErrColumnExists
+                    .gen_with_stack_by_args(tidb_base::go_args![col.name.o.clone()]));
+            }
+        }
+    }
+    Ok(())
+}
+
+// go: checkIndexInfo L1
+fn check_index_info(
+    index_name: &str,
+    index_part_specifications: &[ast::IndexPartSpecification],
+) -> Result<(), Error> {
+    if index_name.eq_ignore_ascii_case(tidb_base::mysql::PrimaryKeyName) {
+        return Err(tidb_base::dbterror::ErrWrongNameForIndex
+            .gen_with_stack_by_args(tidb_base::go_args![index_name.to_owned()]));
+    }
+    if index_part_specifications.len() > tidb_base::mysql::MaxKeyParts as usize {
+        return Err(tidb_infoschema::error::ErrTooManyKeyParts
+            .gen_with_stack_by_args(tidb_base::go_args![tidb_base::mysql::MaxKeyParts as i64]));
+    }
+    for idx_spec in index_part_specifications {
+        if idx_spec.expr.is_none() && idx_spec.length == 0 {
+            let col_name = idx_spec
+                .column
+                .as_ref()
+                .map(|c| c.name.o.clone())
+                .unwrap_or_default();
+            return Err(tidb_base::dbterror::plannererrors::ErrKeyPart0
+                .gen_with_stack_by_args(tidb_base::go_args![col_name]));
+        }
+    }
+    check_duplicate_column_name(index_part_specifications)
 }
 
 /// EraseLastSemicolon removes last semicolon of sql.
@@ -1418,6 +1489,8 @@ impl Walker<'_, '_> {
             Stmt::Explain(explain) => self.explain(explain),
             Stmt::Show(show) => self.show(show),
             Stmt::Set(set) => self.set_stmt(set),
+            Stmt::CreateIndex(create_idx) => self.create_index(create_idx),
+            Stmt::DropIndex(drop_idx) => self.drop_index(drop_idx),
             _ => {
                 if self.0.enter(PNode::Other) {
                     return self.0.leave(PNode::Other);
@@ -1490,6 +1563,43 @@ impl Walker<'_, '_> {
             return false;
         }
         self.0.leave(PNode::Explain(n))
+    }
+
+    /// `CreateIndexStmt.Accept`: visits `Table`, index part expressions, and index option condition.
+    // glue: AST walk (Go Accept)
+    fn create_index(&mut self, n: &mut ast::CreateIndexStmt) -> bool {
+        if self.0.enter(PNode::CreateIndex(n)) {
+            return self.0.leave(PNode::Other);
+        }
+        if !self.table_name(&mut n.table) {
+            return false;
+        }
+        for part in &mut n.index_part_specifications {
+            if let Some(expr) = &mut part.expr
+                && !self.expr(expr)
+            {
+                return false;
+            }
+        }
+        if let Some(opt) = &mut n.index_option
+            && let Some(cond) = &mut opt.condition
+            && !self.expr(cond)
+        {
+            return false;
+        }
+        self.0.leave(PNode::Other)
+    }
+
+    /// `DropIndexStmt.Accept`: visits `Table`.
+    // glue: AST walk (Go Accept)
+    fn drop_index(&mut self, n: &mut ast::DropIndexStmt) -> bool {
+        if self.0.enter(PNode::Other) {
+            return self.0.leave(PNode::Other);
+        }
+        if !self.table_name(&mut n.table) {
+            return false;
+        }
+        self.0.leave(PNode::Other)
     }
 
     /// `ShowStmt.Accept`: Table, Column, Pattern, Where, Limit.

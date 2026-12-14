@@ -130,34 +130,10 @@
     "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
     "issue": "#604"
   },
-  "planner/core/plan:149": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
-  "planner/core/plan:152": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "hypothetical index (CREATE UNIQUE INDEX ... TYPE HYPO) is session state that runs on Go only and is not ported (D10.2 EXPLAIN hypo indexes): Go plans Point_Get on hypo_a, tidb-rs a table scan",
-    "issue": "#809"
-  },
-  "planner/core/plan:158": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
   "planner/core/plan:160": {
     "class": "bug",
     "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
-  "planner/core/plan:162": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
+    "reason": "hypothetical TiFlash replica (ALTER TABLE ... SET HYPO TIFLASH REPLICA, needs D10.1 MPP) is out of scope",
     "issue": "#809"
   },
   "planner/core/rule_join_reorder:106": {

@@ -157,6 +157,9 @@ pub struct ShowExec {
 
     /// Whether `SessionVars::is_dynamic_partition_prune_enabled()` was active at build time (`N2`).
     pub dynamic_partition_prune: bool,
+
+    /// Session-local hypothetical indexes snapshot captured at build time for `SHOW CREATE TABLE` (`N2`).
+    pub hypo_indexes: Option<tidb_sessionctx::sessionstates::HypoIndexes>,
 }
 
 /// Checks whether every existing table referenced by a SQL binding's `BindSQL` grants
@@ -370,6 +373,7 @@ impl ShowExec {
             distribution_job_id,
             global_bindings: Vec::new(),
             dynamic_partition_prune: true,
+            hypo_indexes: None,
         }
     }
 
@@ -391,6 +395,16 @@ impl ShowExec {
     // glue: attach Domain.InfoSchema() onto ShowExec
     pub fn with_domain_info_schema(mut self, domain_is: Option<InfoSchemaRef>) -> Self {
         self.domain_is = domain_is;
+        self
+    }
+
+    /// Attaches the build-time `SessionVars.hypo_indexes` snapshot for `SHOW CREATE TABLE` (`N2`).
+    // glue: attach build-time HypoIndexes snapshot onto ShowExec
+    pub fn with_hypo_indexes(
+        mut self,
+        hypo_indexes: Option<tidb_sessionctx::sessionstates::HypoIndexes>,
+    ) -> Self {
+        self.hypo_indexes = hypo_indexes;
         self
     }
 
@@ -1100,12 +1114,13 @@ impl ShowExec {
         let table_info = tb.meta();
         let allocators = table_allocators_for_read(tb.as_ref());
         let mut buf = String::new();
-        construct_result_of_show_create_table_with_db(
+        construct_result_of_show_create_table_with_hypo(
             &*self.expr_ctx,
             self.sql_mode,
             Some(&self.db_name),
             table_info,
             &allocators,
+            self.hypo_indexes.as_ref(),
             &mut buf,
         )
         .await?;
@@ -1446,13 +1461,29 @@ pub async fn construct_result_of_show_create_table(
     .await
 }
 
-// go: constructResultOfShowCreateTable L2 (HypoIndexes live only on Go write sessions and are skipped by tools/ab)
+// go: constructResultOfShowCreateTable L1 [M-CTX]
 pub async fn construct_result_of_show_create_table_with_db(
     expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
     sql_mode: SQLMode,
     db_name: Option<&CIStr>,
     table_info: &TableInfo,
     allocators: &Allocators,
+    buf: &mut String,
+) -> Result<(), Error> {
+    construct_result_of_show_create_table_with_hypo(
+        expr_ctx, sql_mode, db_name, table_info, allocators, None, buf,
+    )
+    .await
+}
+
+// go-part: constructResultOfShowCreateTable (includes session HypoIndexes when db_name and hypo_indexes are supplied)
+pub async fn construct_result_of_show_create_table_with_hypo(
+    expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
+    sql_mode: SQLMode,
+    db_name: Option<&CIStr>,
+    table_info: &TableInfo,
+    allocators: &Allocators,
+    hypo_indexes: Option<&tidb_sessionctx::sessionstates::HypoIndexes>,
     buf: &mut String,
 ) -> Result<(), Error> {
     if table_info.is_view() {
@@ -1625,10 +1656,21 @@ pub async fn construct_result_of_show_create_table_with_db(
     }
 
     let indices_slice = table_info.indices.as_deref().unwrap_or(&[]);
-    let public_indices: Vec<_> = indices_slice
+    let mut public_indices: Vec<&tidb_model::IndexInfo> = indices_slice
         .iter()
         .filter(|idx| idx.state == StatePublic)
+        .map(Arc::as_ref)
         .collect();
+    // consider hypo-indexes (`pkg/executor/show.go:1233-1248`)
+    if let (Some(hypo_map), Some(db)) = (hypo_indexes, db_name)
+        && let Some(tbl_hypos) = hypo_map
+            .get(&db.l)
+            .and_then(|tbls| tbls.get(&table_info.name.l))
+    {
+        let mut hypo_list: Vec<&tidb_model::IndexInfo> = tbl_hypos.values().collect();
+        hypo_list.sort_by(|a, b| a.name.o.cmp(&b.name.o));
+        public_indices.extend(hypo_list);
+    }
     if !public_indices.is_empty() {
         buf.push_str(",\n");
     }
@@ -1656,9 +1698,11 @@ pub async fn construct_result_of_show_create_table_with_db(
         let idx_cols = idx_info.columns.as_deref().unwrap_or(&[]);
         let mut cols = Vec::with_capacity(idx_cols.len());
         for c in idx_cols {
-            let tbl_col = &all_cols[c.offset as usize];
-            let col_info = if tbl_col.hidden {
-                format!("({})", tbl_col.generated_expr_string)
+            let is_hidden = all_cols
+                .get(c.offset as usize)
+                .is_some_and(|tbl_col| tbl_col.hidden);
+            let col_info = if is_hidden {
+                format!("({})", all_cols[c.offset as usize].generated_expr_string)
             } else {
                 let mut s = escape_ident(&c.name.o, sql_mode);
                 if c.length != UnspecifiedLength {

@@ -350,6 +350,10 @@ impl<V: Visit> Walker<'_, V> {
                     show.limit.as_ref().is_none_or(|l| w.limit(l))
                 })
             }
+            // CreateIndexStmt.Accept / DropIndexStmt.Accept: visit Table so TableNameCollector
+            // preloads it into InfoSchemaV2 before Preprocess.
+            Stmt::CreateIndex(c) => self.node(CNode::Other, |w| w.table_name(&c.table)),
+            Stmt::DropIndex(d) => self.node(CNode::Other, |w| w.table_name(&d.table)),
             _ => self.node(CNode::Other, |_| true),
         }
     }
@@ -836,6 +840,7 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::Set
         | PhysicalKind::Prepare
         | PhysicalKind::Deallocate
+        | PhysicalKind::DDL
         | PhysicalKind::ShowNextRowID
         | PhysicalKind::Explain
         | PhysicalKind::Show

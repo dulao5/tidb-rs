@@ -870,6 +870,8 @@ impl Stmt {
             Stmt::Deallocate(d) => d.restore(out),
             Stmt::Kill(k) => k.restore(out),
             Stmt::Explain(e) => e.restore(out),
+            Stmt::CreateIndex(c) => c.restore(out),
+            Stmt::DropIndex(d) => d.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
         }
     }
@@ -926,6 +928,167 @@ impl SetSessionStatesStmt {
     fn restore(&self, out: &mut String) -> R {
         out.push_str("SET SESSION_STATES ");
         string(out, &self.session_states);
+        Ok(())
+    }
+}
+
+impl IndexPartSpecification {
+    // go: IndexPartSpecification.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        if let Some(expr) = &self.expr {
+            out.push('(');
+            expr.restore(out)?;
+            out.push(')');
+            if self.desc {
+                out.push_str(" DESC");
+            }
+            return Ok(());
+        }
+        if let Some(col) = &self.column {
+            col.restore(out)?;
+        }
+        if self.length > 0 {
+            use std::fmt::Write;
+            let _ = write!(out, "({})", self.length);
+        }
+        if self.desc {
+            out.push_str(" DESC");
+        }
+        Ok(())
+    }
+}
+
+impl IndexOption {
+    fn is_empty(&self) -> bool {
+        self.primary_key_tp == PrimaryKeyTypeDefault
+            && self.key_block_size == 0
+            && self.tp == IndexTypeInvalid
+            && self.parser_name.o.is_empty()
+            && self.comment.is_empty()
+            && !self.global
+            && self.visibility == IndexVisibility::Default
+            && self.condition.is_none()
+    }
+
+    // go: IndexOption.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        use std::fmt::Write;
+        let mut has_prev = false;
+        if self.primary_key_tp != PrimaryKeyTypeDefault {
+            out.push_str(self.primary_key_tp.to_string());
+            has_prev = true;
+        }
+        if self.key_block_size > 0 {
+            if has_prev {
+                out.push(' ');
+            }
+            let _ = write!(out, "KEY_BLOCK_SIZE={}", self.key_block_size);
+            has_prev = true;
+        }
+        if self.tp != IndexTypeInvalid {
+            if has_prev {
+                out.push(' ');
+            }
+            let _ = write!(out, "USING {}", self.tp.to_string());
+            has_prev = true;
+        }
+        if !self.parser_name.o.is_empty() {
+            if has_prev {
+                out.push(' ');
+            }
+            out.push_str("WITH PARSER ");
+            name(out, &self.parser_name.o);
+            has_prev = true;
+        }
+        if !self.comment.is_empty() {
+            if has_prev {
+                out.push(' ');
+            }
+            out.push_str("COMMENT ");
+            string(out, &self.comment);
+            has_prev = true;
+        }
+        if self.visibility != IndexVisibility::Default {
+            if has_prev {
+                out.push(' ');
+            }
+            out.push_str(match self.visibility {
+                IndexVisibility::Visible => "VISIBLE",
+                IndexVisibility::Invisible => "INVISIBLE",
+                IndexVisibility::Default => "",
+            });
+            has_prev = true;
+        }
+        if self.global {
+            if has_prev {
+                out.push(' ');
+            }
+            out.push_str("GLOBAL");
+            has_prev = true;
+        }
+        if let Some(cond) = &self.condition {
+            if has_prev {
+                out.push(' ');
+            }
+            out.push_str("WHERE ");
+            cond.restore(out)?;
+        }
+        Ok(())
+    }
+}
+
+impl CreateIndexStmt {
+    // go: CreateIndexStmt.Restore L2 (LockAlg omitted until ported)
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("CREATE ");
+        match self.key_type {
+            IndexKeyType::Unique => out.push_str("UNIQUE "),
+            IndexKeyType::Spatial => out.push_str("SPATIAL "),
+            IndexKeyType::FullText => out.push_str("FULLTEXT "),
+            IndexKeyType::Vector => out.push_str("VECTOR "),
+            IndexKeyType::None => {}
+        }
+        out.push_str("INDEX ");
+        if self.if_not_exists {
+            out.push_str("IF NOT EXISTS ");
+        }
+        name(out, &self.index_name);
+        out.push_str(" ON ");
+        self.table.restore(out)?;
+        out.push_str(" (");
+        for (i, part) in self.index_part_specifications.iter().enumerate() {
+            if i != 0 {
+                out.push_str(", ");
+            }
+            part.restore(out)?;
+        }
+        out.push(')');
+        if let Some(opt) = &self.index_option
+            && !opt.is_empty()
+        {
+            out.push(' ');
+            opt.restore(out)?;
+        }
+        if self.lock_alg.is_some() {
+            return Err("unported IndexLockAndAlgorithm".into());
+        }
+        Ok(())
+    }
+}
+
+impl DropIndexStmt {
+    // go: DropIndexStmt.Restore L2 (LockAlg omitted until ported)
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("DROP INDEX ");
+        if self.if_exists {
+            out.push_str("IF EXISTS ");
+        }
+        name(out, &self.index_name);
+        out.push_str(" ON ");
+        self.table.restore(out)?;
+        if self.lock_alg.is_some() {
+            return Err("unported IndexLockAndAlgorithm".into());
+        }
         Ok(())
     }
 }

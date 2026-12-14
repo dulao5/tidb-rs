@@ -15,6 +15,11 @@ pub use crate::hint_ast::{
     HintData, HintSetVar, HintTable, HintTimeRange, LeadingItem, LeadingList, TableOptimizerHint,
     flatten_leading_list,
 };
+pub use crate::model::{
+    IndexType, IndexTypeBtree, IndexTypeHNSW, IndexTypeHash, IndexTypeHypo, IndexTypeInvalid,
+    IndexTypeRtree, PrimaryKeyType, PrimaryKeyTypeClustered, PrimaryKeyTypeDefault,
+    PrimaryKeyTypeNonClustered,
+};
 
 pub type AuthUserIdentity = crate::auth::UserIdentity;
 pub type AuthRoleIdentity = crate::auth::RoleIdentity;
@@ -519,6 +524,8 @@ pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
         Stmt::Execute(_) => "Execute",
         Stmt::Deallocate(_) => "Deallocate",
         Stmt::Use(_) => "Use",
+        Stmt::CreateIndex(_) => "CreateIndex",
+        Stmt::DropIndex(_) => "DropIndex",
         Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) => "other",
         Stmt::Unported(_) => return None,
     })
@@ -881,7 +888,115 @@ pub enum Stmt {
     Kill(Box<KillStmt>),
     /// `ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
     Explain(Box<ExplainStmt>),
+    /// `CreateIndexStmt` (`CREATE [UNIQUE|...] INDEX ... ON ...`).
+    CreateIndex(Box<CreateIndexStmt>),
+    /// `DropIndexStmt` (`DROP [HYPO] INDEX [IF EXISTS] ... ON ...`).
+    DropIndex(Box<DropIndexStmt>),
     Unported(Box<Node>),
+}
+
+/// `ast.IndexKeyType` (`pkg/parser/ast/ddl.go:1822`).
+// go: ast.IndexKeyType L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexKeyType {
+    #[default]
+    None,
+    Unique,
+    Spatial,
+    FullText,
+    Vector,
+}
+
+/// `ast.IndexVisibility` (`pkg/parser/ast/ddl.go:715`).
+// go: ast.IndexVisibility L1
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexVisibility {
+    #[default]
+    Default,
+    Visible,
+    Invisible,
+}
+
+/// `ast.IndexPartSpecification` (`pkg/parser/ast/ddl.go:294`).
+// go: ast.IndexPartSpecification L1
+#[derive(Debug, Default)]
+pub struct IndexPartSpecification {
+    pub column: Option<ColumnName>,
+    pub length: i64,
+    pub desc: bool,
+    pub expr: Option<Expr>,
+}
+
+/// `ast.IndexOption` (`pkg/parser/ast/ddl.go:728`).
+// go: ast.IndexOption L1
+#[derive(Debug, Default)]
+pub struct IndexOption {
+    pub key_block_size: u64,
+    pub tp: IndexType,
+    pub comment: String,
+    pub parser_name: CIStr,
+    pub visibility: IndexVisibility,
+    pub primary_key_tp: PrimaryKeyType,
+    pub global: bool,
+    pub condition: Option<Expr>,
+}
+
+impl IndexOption {
+    /// Merges `opt2` into `self` matching Go `parser.y:6623-6642` (`IndexOptionList`).
+    // go-part: IndexOptionList (pkg/parser/parser.y:6623-6642)
+    pub fn merge_from(&mut self, opt2: IndexOption) {
+        if !opt2.comment.is_empty() {
+            self.comment = opt2.comment;
+        } else if opt2.tp != IndexTypeInvalid {
+            self.tp = opt2.tp;
+        } else if opt2.key_block_size > 0 {
+            self.key_block_size = opt2.key_block_size;
+        } else if !opt2.parser_name.o.is_empty() {
+            self.parser_name = opt2.parser_name;
+        } else if opt2.visibility != IndexVisibility::Default {
+            self.visibility = opt2.visibility;
+        } else if opt2.primary_key_tp != PrimaryKeyTypeDefault {
+            self.primary_key_tp = opt2.primary_key_tp;
+        } else if opt2.global {
+            self.global = true;
+        } else if opt2.condition.is_some() {
+            self.condition = opt2.condition;
+        }
+    }
+}
+
+/// `ast.CreateIndexStmt` (`pkg/parser/ast/ddl.go:1835`).
+// go: ast.CreateIndexStmt L1
+#[derive(Debug)]
+pub struct CreateIndexStmt {
+    pub if_not_exists: bool,
+    pub index_name: String,
+    pub table: TableName,
+    pub index_part_specifications: Vec<IndexPartSpecification>,
+    pub index_option: Option<IndexOption>,
+    pub key_type: IndexKeyType,
+    pub lock_alg: Option<Box<IndexLockAndAlgorithm>>,
+}
+
+impl CreateIndexStmt {
+    /// Whether this `CREATE INDEX` creates a session-local hypothetical index (`TYPE HYPO` / `USING HYPO`).
+    // glue: helper for session-only hypothetical index DDL dispatch
+    pub fn is_hypo(&self) -> bool {
+        self.index_option
+            .as_ref()
+            .is_some_and(|opt| opt.tp == IndexTypeHypo)
+    }
+}
+
+/// `ast.DropIndexStmt` (`pkg/parser/ast/ddl.go:1939`).
+// go: ast.DropIndexStmt L1
+#[derive(Debug)]
+pub struct DropIndexStmt {
+    pub if_exists: bool,
+    pub index_name: String,
+    pub table: TableName,
+    pub lock_alg: Option<Box<IndexLockAndAlgorithm>>,
+    pub is_hypo: bool,
 }
 
 /// `ast.ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
