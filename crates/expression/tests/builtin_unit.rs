@@ -3627,3 +3627,427 @@ fn lpad_rpad_2_pow_62_overflow_and_edge_cases() {
         );
     }
 }
+
+/// Unit tests for D08.6 STR5a string functions (`ASCII`, `ORD`, `BIN`, `OCT`, `CHAR`, `SPACE`,
+/// `REPEAT`, `REPLACE`, `SUBSTRING_INDEX`), covering scalar, vectorized, and cloned drivers.
+#[test]
+fn str5a_string_basics_edge_cases() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
+    use tidb_base::mysql::{
+        ModeStrictTransTables, TypeLonglong, TypeNull, TypeUnspecified, TypeVarString, UnsignedFlag,
+    };
+    use tidb_chunk::Row;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::{Constant, new_int64_const, new_str_const};
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::{ETInt, ETString};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::context::FlagTruncateAsWarning;
+    use tidb_types::field_type::new_field_type;
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let ev = es::new_eval_context(vec![
+        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
+        es::with_max_allowed_packet(32),
+        es::with_type_flags(FlagTruncateAsWarning),
+        es::with_sql_mode(tidb_parser::SQLMode(0)),
+    ]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let ev_strict = es::new_eval_context(vec![
+        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
+        es::with_max_allowed_packet(32),
+        es::with_sql_mode(ModeStrictTransTables),
+    ]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    sft.set_flen(64);
+    let mut gbk_ft = new_field_type(TypeVarString);
+    gbk_ft.set_charset("gbk");
+    gbk_ft.set_collate("gbk_bin");
+    gbk_ft.set_flen(64);
+    let ift = new_field_type(TypeLonglong);
+    let mut uft = new_field_type(TypeLonglong);
+    uft.add_flag(UnsignedFlag);
+
+    let col = |idx: isize, ft: &tidb_parser::types::FieldType| {
+        Expr::Column(tidb_expression::column::Column {
+            index: idx,
+            unique_id: (idx + 1) as i64,
+            ret_type: Arc::new(ft.clone()),
+            ..Default::default()
+        })
+        .into_ref()
+    };
+    let cstr = |b: &[u8]| Expr::Constant(new_str_const(b)).into_ref();
+    let cint = |v: i64| Expr::Constant(new_int64_const(v)).into_ref();
+    let cnull = || {
+        Expr::Constant(Constant::new(
+            tidb_types::datum::Datum::default(),
+            new_field_type(TypeNull),
+        ))
+        .into_ref()
+    };
+
+    // 1. ASCII & ORD (including UTF-8 multibyte, GBK encoding, and invalid UTF-8 fallback).
+    let ascii_expr = new_function_base(
+        &*ctx,
+        ast::ASCII,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft)],
+    )
+    .unwrap();
+    let ord_utf8 = new_function_base(
+        &*ctx,
+        ast::Ord,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft)],
+    )
+    .unwrap();
+    let ord_gbk = new_function_base(
+        &*ctx,
+        ast::Ord,
+        new_field_type(TypeUnspecified),
+        vec![col(1, &gbk_ft)],
+    )
+    .unwrap();
+    let mut chk = new_chunk_with_capacity(&[sft.clone(), gbk_ft.clone()], 4);
+    for s in [b"".as_slice(), b"A", "中".as_bytes(), b"\xff\x80"] {
+        chk.append_string(0, s);
+        chk.append_string(1, s);
+    }
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &ascii_expr,
+            ETInt,
+            &chk,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_int64(0), 0);
+        assert_eq!(out.get_int64(1), 65);
+        assert_eq!(out.get_int64(2), 0xE4);
+        assert_eq!(out.get_int64(3), 0xFF);
+
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &ord_utf8, ETInt, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_int64(0), 0);
+        assert_eq!(out.get_int64(1), 65);
+        assert_eq!(out.get_int64(2), 0xE4B8AD);
+        assert_eq!(out.get_int64(3), 0xFF);
+
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &ord_gbk, ETInt, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_int64(0), 0);
+        assert_eq!(out.get_int64(1), 65);
+        assert_eq!(out.get_int64(2), 0xD6D0); // GBK encoding of '中'
+        assert_eq!(out.get_int64(3), 0xFF);
+    }
+
+    // 2. OCT(string) exact Go strconv.ParseUint overflow boundary (-u64::MAX -> "1", -(u64::MAX+1) -> u64::MAX octal).
+    let oct_str = new_function_base(
+        &*ctx,
+        ast::Oct,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft)],
+    )
+    .unwrap();
+    let mut ochk = new_chunk_with_capacity(&[sft.clone()], 5);
+    ochk.append_string(0, b"-18446744073709551615");
+    ochk.append_string(0, b"-18446744073709551616");
+    ochk.append_string(0, b"99999999999999999999999");
+    ochk.append_string(0, b"  -1 ");
+    ochk.append_string(0, b"abc");
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &oct_str, ETString, &ochk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"1");
+        assert_eq!(out.get_bytes(1), b"1777777777777777777777");
+        assert_eq!(out.get_bytes(2), b"1777777777777777777777");
+        assert_eq!(out.get_bytes(3), b"1777777777777777777777");
+        assert_eq!(out.get_bytes(4), b"0");
+    }
+
+    // 3. CHAR: NULL skipping, negative arithmetic shift, strict vs non-strict decode error, non-const charset error.
+    let char_bad = new_function_base(
+        &*ctx,
+        ast::CharFunc,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &ift), col(1, &sft)],
+    );
+    assert!(
+        char_bad.is_err(),
+        "CHAR with non-constant charset must fail with errIncorrectArgs"
+    );
+    let char_utf8 = new_function_base(
+        &*ctx,
+        ast::CharFunc,
+        new_field_type(TypeUnspecified),
+        vec![cint(0xff), cnull(), cstr(b"utf8mb4")],
+    )
+    .unwrap();
+    let _ = wh.truncate_warnings(0);
+    let non_strict = char_utf8.eval_string(&*ev, &st, Row::default()).unwrap();
+    assert!(
+        non_strict.is_some(),
+        "non-strict CHAR invalid UTF-8 returns decoded bytes with warning"
+    );
+    assert_eq!(wh.truncate_warnings(0).len(), 1);
+    let strict_res = char_utf8
+        .eval_string(&*ev_strict, &st, Row::default())
+        .unwrap();
+    assert!(
+        strict_res.is_none(),
+        "strict CHAR invalid UTF-8 returns NULL with warning"
+    );
+    assert_eq!(wh.truncate_warnings(0).len(), 1);
+
+    // 4. SPACE & REPEAT max_allowed_packet (32) overflow in warning & strict mode.
+    let sp = new_function_base(
+        &*ctx,
+        ast::Space,
+        new_field_type(TypeUnspecified),
+        vec![cint(33)],
+    )
+    .unwrap();
+    let _ = wh.truncate_warnings(0);
+    assert!(sp.eval_string(&*ev, &st, Row::default()).unwrap().is_none());
+    assert_eq!(wh.truncate_warnings(0).len(), 1);
+    assert!(
+        sp.eval_string(&*ev_strict, &st, Row::default())
+            .unwrap_err()
+            .to_string()
+            .contains("1301")
+    );
+
+    let rep = new_function_base(
+        &*ctx,
+        ast::Repeat,
+        new_field_type(TypeUnspecified),
+        vec![cstr(b"ab"), cint(17)],
+    )
+    .unwrap();
+    let _ = wh.truncate_warnings(0);
+    assert!(
+        rep.eval_string(&*ev, &st, Row::default())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(wh.truncate_warnings(0).len(), 1);
+    assert!(
+        rep.eval_string(&*ev_strict, &st, Row::default())
+            .unwrap_err()
+            .to_string()
+            .contains("1301")
+    );
+
+    // 5. SUBSTRING_INDEX with unsigned > i64::MAX, signed i64::MIN, plus BIN/REPLACE/Clone parity.
+    let subidx_u = new_function_base(
+        &*ctx,
+        ast::SubstringIndex,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft), cstr(b"."), col(1, &uft)],
+    )
+    .unwrap();
+    let mut uchk = new_chunk_with_capacity(&[sft.clone(), uft.clone()], 2);
+    uchk.append_string(0, b"a.b.c");
+    uchk.append_uint64(1, (i64::MAX as u64) + 1);
+    uchk.append_string(0, b"a.b.c");
+    uchk.append_uint64(1, 2);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &subidx_u.clone(),
+            ETString,
+            &uchk,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"a.b.c");
+        assert_eq!(out.get_bytes(1), b"a.b");
+    }
+
+    let subidx_s = new_function_base(
+        &*ctx,
+        ast::SubstringIndex,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft), cstr(b"."), col(1, &ift)],
+    )
+    .unwrap();
+    let mut schk = new_chunk_with_capacity(&[sft.clone(), ift.clone()], 2);
+    schk.append_string(0, b"a.b.c");
+    schk.append_int64(1, i64::MIN);
+    schk.append_string(0, b"a.b.c");
+    schk.append_int64(1, -1);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &subidx_s, ETString, &schk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"a.b.c");
+        assert_eq!(out.get_bytes(1), b"c");
+    }
+
+    let bin_fn = new_function_base(
+        &*ctx,
+        ast::Bin,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &ift)],
+    )
+    .unwrap();
+    let mut ichk = new_chunk_with_capacity(std::slice::from_ref(&ift), 2);
+    ichk.append_int64(0, 12);
+    ichk.append_int64(0, -1);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &bin_fn.clone(),
+            ETString,
+            &ichk,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"1100");
+        assert_eq!(
+            out.get_bytes(1),
+            b"1111111111111111111111111111111111111111111111111111111111111111"
+        );
+    }
+
+    let rep_fn = new_function_base(
+        &*ctx,
+        ast::Replace,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft), cstr(b"a"), cstr(b"ZZ")],
+    )
+    .unwrap();
+    let mut rchk = new_chunk_with_capacity(std::slice::from_ref(&sft), 2);
+    rchk.append_string(0, b"abaca");
+    rchk.append_null(0);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &rep_fn.clone(),
+            ETString,
+            &rchk,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"ZZbZZcZZ");
+        assert!(out.is_null(1));
+    }
+
+    // Also verify CHAR / SPACE / REPEAT in vectorized mode.
+    let mut one_row = new_chunk_with_capacity(std::slice::from_ref(&ift), 1);
+    one_row.append_int64(0, 0);
+    for (expr_fn, expected) in [(&sp, None::<&[u8]>), (&rep, None::<&[u8]>)] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let _ = wh.truncate_warnings(0);
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            true,
+            &expr_fn.clone(),
+            ETString,
+            &one_row,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.is_null(0), expected.is_none());
+        assert_eq!(wh.truncate_warnings(0).len(), 1);
+    }
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    let _ = wh.truncate_warnings(0);
+    eval_expr(
+        &*ev_strict,
+        &st,
+        &mut rpn,
+        true,
+        &char_utf8.clone(),
+        ETString,
+        &one_row,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_null(0));
+    assert_eq!(wh.truncate_warnings(0).len(), 1);
+
+    // 6. Vectorized REPEAT flen guard: byte_len > flen / num returns NULL in vec mode even when
+    // byte_len * num <= max_allowed_packet (Go builtin_string_vec.go:117 vs builtin_string.go:645).
+    let wh_big = Arc::new(new_static_warn_handler(0));
+    let ev_big = es::new_eval_context(vec![
+        es::with_warn_handler(Some(Arc::clone(&wh_big) as _)),
+        es::with_max_allowed_packet(64 * 1024 * 1024),
+        es::with_type_flags(FlagTruncateAsWarning),
+        es::with_sql_mode(tidb_parser::SQLMode(0)),
+    ]);
+    let ctx_big = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev_big))]);
+    let rep_flen = new_function_base(
+        &*ctx_big,
+        ast::Repeat,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft), cint(10_000_000)],
+    )
+    .unwrap();
+    // 2 * 10_000_000 = 20_000_000 <= 64 MiB max_allowed_packet, but > MaxBlobWidth (16_777_216).
+    let mut flen_chk = new_chunk_with_capacity(std::slice::from_ref(&sft), 1);
+    flen_chk.append_string(0, b"ab");
+    let scalar_big = rep_flen
+        .eval_string(&*ev_big, &st, flen_chk.get_row(0))
+        .unwrap();
+    assert_eq!(scalar_big.as_deref().map(<[u8]>::len), Some(20_000_000));
+    assert!(wh_big.truncate_warnings(0).is_empty());
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(
+        &*ev_big, &st, &mut rpn, true, &rep_flen, ETString, &flen_chk, &mut out,
+    )
+    .unwrap();
+    assert!(
+        out.is_null(0),
+        "vectorized REPEAT must return NULL when byte_len > flen / num"
+    );
+    assert!(wh_big.truncate_warnings(0).is_empty());
+}

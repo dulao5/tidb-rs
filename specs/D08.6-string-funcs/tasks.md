@@ -15,6 +15,15 @@
 | STR4a | Base64 / Trim / Left / Right / Reverse / Quote 族：`FROM_BASE64`、`TO_BASE64`、`QUOTE`、`REVERSE`、`LEFT`、`RIGHT`、`TRIM`/`LTRIM`/`RTRIM` | D08.6、D08.3 | 65+ | 73 | STR1（`SigExtra::MaxAllowedPacket`） | none | 73 函数 `converge` 100%；消除 14 个 `D08.3-1` pb 桩（含 `FromBase64`/`ToBase64` `Ctor::MaxAllowedPacket`）；`constant_fold.rs:354` 补齐 `ToBase64` 常量折叠 `MaxBlobWidth` 归一；更新 `null_misc.rs:687,690`；govec `cast` `strutilbuild`+`mathclone` 0 差异；实跑 `ab integrationtest` 报告增量 | 已完成（#994） |
 | STR4b | Weight / Elt / Field / FindInSet / Format 族：`WEIGHT_STRING`、`ELT`、`FIELD`、`FIND_IN_SET`、`FORMAT` | D08.6、D08.3、D08.8 | 55+ | 42 | STR1（`SigExtra::MaxAllowedPacket`） | none | 42 函数（含 `_vec_generated.go` 6 个 `builtinField*Sig`）`converge` 100%；消除 7 个 `D08.3-1` pb 桩（`7009/7013–7018`）；补齐 `builtin_cast.rs:2883` `ast::Elt` 混合类型下推；更新 `null_misc.rs:688-689` 与 `rulings_pushdown.tsv:32`（`FieldString` 迁至 `tikv-oracle`）及 `copr_eval_oracle.rs:243-244`；提交 `FIND_IN_SET` `vecEvalInt` 缺 `break`（及若 govec 触发 `WeightString` 负数 `length` API panic）的 `upstream-pitfall`（`go-bug-fixed`）与裁定；govec `cast` `strlookupbuild`+`mathclone` 0 差异；实跑 `ab integrationtest` 报告增量 | 已完成（#995） |
 
+## Wave 2 任务表（D08.6 收尾）
+
+| # | 任务 | 块 | Go 函数数 | 依赖 | 替换 PoC | 完成条件 | 状态 |
+|---|---|---|---:|---|---|---|---|
+| LPAD-RPAD | `LPAD`、`RPAD`（UTF8 + binary，含 `#1021` `R77`） | D08.6、D08.3 | 19 | STR1 | none | 19 函数 `converge` 100%；消除 4 个 `D08.3-1` pb 桩（`7035/7036/7049/7050`）；`govec` `cast` `lpadbuild`+`lpadclone` 0 差异 | 已完成（#1119） |
+| STR5a | `ASCII`、`ORD`、`BIN`、`OCT`、`CHAR`、`SPACE`、`REPEAT`、`REPLACE`、`SUBSTRING_INDEX` | D08.6、D08.3 | 52 | STR1 | none | 52 函数 `converge` 100%；消除 10 个 `D08.3-1` pb 桩（`7002–7004/7038–7040/7043–7044/7051/7057`）；`govec` `cast` `str5abuild`+`str5aclone` arm64/amd64 0 差异；`copr_eval_oracle` 覆盖 `ASCII`/`Replace`/`Space` | 进行中 |
+| STR5b | `INSERT`、`EXPORT_SET`、`MAKE_SET`、`STRCMP`、`TRANSLATE`、`CONVERT`、`LOAD_FILE` | D08.6、D08.3 | ~51 | STR1 | none | `converge` 100%；消除 10 个 `D08.3-1` pb 桩；关闭 `R3` `Strcmp unported`；`LOAD_FILE` 严格对齐 `secure_file_priv`/权限语义 | 未开始 |
+| STR6 | `REGEXP*`、`ILIKE` + `P1-1`/`P1-4` + `D08.6` 整块收口 | D08.6、D08.3 | 65 | — | none | `D08.6` 全部剩余函数 `converge` 100%；清零 `D08.6` 全部 PB 桩；登记 `blocks_done.tsv` | 未开始 |
+
 ## 从 P1 继承
 
 P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的块。每个函数在 tracker 的豁免表中写的是"owned by <本块>"，本块完成前要移植并由 govec 覆盖（或改为正式豁免），然后从 tracker 豁免表中删除。
@@ -27,7 +36,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 从 D08.3 继承
 
-- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 74 个 pb code 是边界桩（`LikeSig` 已随 #712 移植，`Substring{2,3}Args{,UTF8}` 4 个签名已随 #926 移植，剩 69 个）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；`maxAllowedPacket` 的 12 个签名（`Ctor::MaxAllowedPacket`，加上对应的 `SigExtra::MaxAllowedPacket`）在 **STR1** 接通基础路径，Wave 1 共计消除其中 **40 个** pb 桩（`STR1` 2 + `STR2` 7 + `STR3a` 4 + `STR3b` 6 + `STR4a` 14 + `STR4b` 7），`LPAD`/`RPAD`（`#1021`）消除 4 个（`7035/7036/7049/7050`），剩 25 个留待后续字符串函数。
+- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 74 个 pb code 是边界桩（`LikeSig` 已随 #712 移植，`Substring{2,3}Args{,UTF8}` 4 个签名已随 #926 移植，剩 69 个）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；`maxAllowedPacket` 的 12 个签名（`Ctor::MaxAllowedPacket`，加上对应的 `SigExtra::MaxAllowedPacket`）在 **STR1** 接通基础路径，Wave 1 共计消除其中 **40 个** pb 桩（`STR1` 2 + `STR2` 7 + `STR3a` 4 + `STR3b` 6 + `STR4a` 14 + `STR4b` 7），`LPAD`/`RPAD`（`#1021`）消除 4 个（`7035/7036/7049/7050`），`STR5a` 消除 10 个（`7002–7004/7038–7040/7043–7044/7051/7057`），剩 15 个留待后续字符串函数。
 
 ## 本文所用 ID
 
