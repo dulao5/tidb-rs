@@ -5,7 +5,8 @@
 //! Boundaries (specs/D10.6-cardinality §1.2):
 //! - building ranges is [`crate::ranger`] (D10.4, VS1-25); its own boundary is the IN
 //!   builtin (D08.9) when it rebuilds an IN condition;
-//! - MV index paths (`CollectFilters4MVIndex`, `BuildPartialPaths4MVIndex`) are D10.7;
+//! - MV index paths (`collect_filters4_mv_index`, `build_partial_paths4_mv_index`) call
+//!   `crate::core::indexmerge_path` directly;
 //! - TopN-assisted estimation (`GetSelectivityByFilter`), the index row counts from real
 //!   statistics (`getEqualCondSelectivity`, `crossValidationSelectivity`) and the traces are
 //!   D10.6 part 2.
@@ -20,7 +21,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::gostd::conv::f64_to_i64;
 use tidb_base::gostd::math::min as fmin;
 use tidb_chunk::chunk::new_chunk_with_capacity;
@@ -985,9 +985,8 @@ fn get_mask_and_ranges(
 
 /// getMaskAndSelectivityForMVIndex.
 ///
-/// Go returns `(1.0, 0, false)` for "not usable"; here `None`. The `Result` carries the
-/// D10.7 boundary of the MV index path builders.
-// go: getMaskAndSelectivityForMVIndex L2 (Result for the D10.7 boundary)
+/// Go returns `(1.0, 0, false)` for "not usable"; here `None`.
+// go: getMaskAndSelectivityForMVIndex L1
 fn get_mask_and_selectivity_for_mv_index(
     ctx: &PlanCtx<'_>,
     coll: &HistColl,
@@ -999,15 +998,22 @@ fn get_mask_and_selectivity_for_mv_index(
     };
     // You can find more examples and explanations in comments for collectFilters4MVIndex() and
     // buildPartialPaths4MVIndex() in planner/core.
-    let access_conds = collect_filters4_mv_index(ctx, exprs, cols)?;
+    let (access_conds, _, _) =
+        crate::core::indexmerge_path::collect_filters4_mv_index(ctx, exprs, cols);
     let idx_info = coll
         .get_idx(id)
         .expect("index stats")
         .info
         .as_ref()
         .expect("Index.Info");
-    let Ok((paths, is_intersection, true)) =
-        build_partial_paths4_mv_index(ctx, &access_conds, cols, idx_info, coll)?
+    let Ok(Some((paths, is_intersection))) =
+        crate::core::indexmerge_path::build_partial_paths4_mv_index(
+            ctx,
+            &access_conds,
+            cols,
+            idx_info,
+            coll,
+        )
     else {
         return Ok(None);
     };
@@ -1023,31 +1029,6 @@ fn get_mask_and_selectivity_for_mv_index(
         }
     }
     Ok(Some((total_selectivity, mask)))
-}
-
-/// `CollectFilters4MVIndex` (planner/core, set as a function variable in Go): the access
-/// filters.
-// glue: boundary of collectFilters4MVIndex (another block), blocked-by:D10.7 (MV index paths)
-fn collect_filters4_mv_index(
-    _ctx: &PlanCtx<'_>,
-    _filters: &[ExprRef],
-    _idx_cols: &[Arc<Column>],
-) -> Result<Vec<ExprRef>, Error> {
-    Err(blocked("D10.7", "CollectFilters4MVIndex"))
-}
-
-/// `BuildPartialPaths4MVIndex` (planner/core): the outer `Result` is the boundary, the inner
-/// one Go's `err` (`(paths, isIntersection, ok)` on success).
-// glue: boundary of buildPartialPaths4MVIndex (another block), blocked-by:D10.7 (MV index paths)
-#[allow(clippy::type_complexity)]
-fn build_partial_paths4_mv_index(
-    _ctx: &PlanCtx<'_>,
-    _access_filters: &[ExprRef],
-    _idx_cols: &[Arc<Column>],
-    _mv_index: &IndexInfo,
-    _hist_coll: &HistColl,
-) -> Result<Result<(Vec<AccessPath>, bool, bool), Error>, Error> {
-    Err(blocked("D10.7", "BuildPartialPaths4MVIndex"))
 }
 
 /// GetSelectivityByFilter tries to estimate selectivity of expressions by evaluating the expressions

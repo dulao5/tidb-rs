@@ -1,5 +1,5 @@
 //! Directed unit tests for IndexMerge planner path generation and physical conversion
-//! (block `D10.7`, slice `IM1b`, `specs/D10.7-index-merge/spec.md`).
+//! (block `D10.7`, `specs/D10.7-index-merge/spec.md`, covering both normal and multi-valued indexes).
 
 mod govec_plan;
 
@@ -7,8 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
-use tidb_base::mysql::{NotNullFlag, PriKeyFlag, SQLMode, TypeJSON, TypeLong, TypeVarchar};
+use tidb_base::mysql::{
+    BinaryFlag, MultipleKeyFlag, NotNullFlag, PriKeyFlag, SQLMode, TypeJSON, TypeLong,
+    TypeLonglong, TypeVarchar,
+};
 use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::{FieldType, UnspecifiedLength};
@@ -120,6 +122,27 @@ fn json_col(id: i64, offset: isize, name: &str) -> Arc<ColumnInfo> {
     })
 }
 
+fn mv_signed_array_col(id: i64, offset: isize, name: &str, expr: &str) -> Arc<ColumnInfo> {
+    let mut ft = FieldType::default();
+    ft.set_type(TypeLonglong);
+    ft.set_flen(22);
+    ft.set_charset("binary");
+    ft.set_collate("binary");
+    ft.add_flag(BinaryFlag | MultipleKeyFlag);
+    ft.set_array(true);
+    Arc::new(ColumnInfo {
+        id,
+        name: CIStr::new(name),
+        offset,
+        field_type: ft,
+        state: StatePublic,
+        generated_expr_string: expr.to_owned(),
+        generated_stored: false,
+        hidden: true,
+        ..Default::default()
+    })
+}
+
 fn mk_idx(id: i64, name: &str, cols: &[(&str, isize)], mv: bool) -> Arc<IndexInfo> {
     Arc::new(IndexInfo {
         id,
@@ -141,7 +164,8 @@ fn mk_idx(id: i64, name: &str, cols: &[(&str, isize)], mv: bool) -> Arc<IndexInf
 }
 
 fn make_is() -> Arc<MockIS> {
-    // Table `t_mv`: has both normal indexes (ia, ib, ica, icb) AND a multi-valued index (idx_mv).
+    // Table `t_mv`: has both normal indexes (ia, ib, ica, icb) AND real TiDB multi-valued indexes
+    // backed by hidden virtual array generated columns (idx_mv, idx_mv_c).
     let t_mv = Arc::new(TableInfo {
         id: 10,
         name: CIStr::new("t_mv"),
@@ -154,13 +178,16 @@ fn make_is() -> Arc<MockIS> {
             int_col(4, 3, "c", false),
             str_col(5, 4, "s"),
             json_col(6, 5, "j"),
+            mv_signed_array_col(7, 6, "_V$_idx_mv_0", "cast(`j` as signed array)"),
+            mv_signed_array_col(8, 7, "_V$_idx_mv_c_1", "cast(`j` as signed array)"),
         ]),
         indices: Some(vec![
             mk_idx(1, "ia", &[("a", 1)], false),
             mk_idx(2, "ib", &[("b", 2)], false),
             mk_idx(3, "ica", &[("c", 3), ("a", 1)], false),
             mk_idx(4, "icb", &[("c", 3), ("b", 2)], false),
-            mk_idx(5, "idx_mv", &[("j", 5)], true),
+            mk_idx(5, "idx_mv", &[("_V$_idx_mv_0", 6)], true),
+            mk_idx(6, "idx_mv_c", &[("c", 3), ("_V$_idx_mv_c_1", 7)], true),
         ]),
         ..Default::default()
     });
@@ -230,16 +257,89 @@ fn mv_index_table_does_not_block_normal_or_queries() {
 }
 
 #[test]
-fn mv_index_json_predicates_hit_d08_10_boundary() {
-    // JSON MVIndex predicates on t_mv stop at predicate-level D08.10 (NOT D10.7).
+fn mv_index_single_predicates_plan_index_merge() {
+    // MEMBER OF: 1-partial union IndexMerge on idx_mv.
+    let (plan, warns) = plan_sql("SELECT * FROM t_mv WHERE 1 MEMBER OF (j)").unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected IndexMergeReader for MEMBER OF");
+    assert!(!imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 1);
+
+    // JSON_CONTAINS('[1, 2, 3]'): 3-partial intersection IndexMerge on idx_mv.
+    let (plan, warns) = plan_sql("SELECT * FROM t_mv WHERE JSON_CONTAINS(j, '[1, 2, 3]')").unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected Intersection IndexMergeReader for JSON_CONTAINS");
+    assert!(imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 3);
+
+    // JSON_OVERLAPS('[1, 2]'): 2-partial union IndexMerge on idx_mv.
+    let (plan, warns) = plan_sql("SELECT * FROM t_mv WHERE JSON_OVERLAPS(j, '[1, 2]')").unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected Union IndexMergeReader for JSON_OVERLAPS");
+    assert!(!imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 2);
+
+    // Empty array and unsafe string->int conversion must fall back cleanly to TableReader.
     for sql in [
-        "SELECT * FROM t_mv WHERE 1 MEMBER OF (j)",
-        "SELECT * FROM t_mv WHERE JSON_CONTAINS(j, '1')",
-        "SELECT * FROM t_mv WHERE JSON_OVERLAPS(j, '[1, 2]')",
+        "SELECT * FROM t_mv WHERE JSON_CONTAINS(j, '[]')",
+        "SELECT * FROM t_mv WHERE JSON_OVERLAPS(j, '[]')",
+        "SELECT * FROM t_mv WHERE '1' MEMBER OF (j)",
     ] {
-        let err = plan_sql(sql).expect_err("expected D08.10 boundary");
-        assert_eq!(blocked_by(&err), Some("D08.10"), "sql={sql}, err={err}");
+        let (plan, warns) = plan_sql(sql).unwrap();
+        assert!(warns.is_empty(), "sql={sql}, warns={warns:?}");
+        assert!(
+            find_imr(&*plan).is_none(),
+            "sql={sql} must fall back to TableReader rather than MVIndex IndexMerge"
+        );
     }
+}
+
+#[test]
+fn mv_index_composite_and_composed_cnf_dnf() {
+    // Composite MVIndex (c, CAST(j AS SIGNED ARRAY)) with USE INDEX hint
+    // (exercises both composite MVIndex prefix access and forced-MVIndex hint filtering).
+    let (plan, warns) =
+        plan_sql("SELECT * FROM t_mv USE INDEX (idx_mv_c) WHERE c = 1 AND 2 MEMBER OF (j)")
+            .unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected IndexMergeReader on composite idx_mv_c");
+    assert!(!imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 1);
+
+    // Composed MVIndex + normal index CNF intersection via hint
+    let (plan, warns) = plan_sql(
+        "SELECT /*+ USE_INDEX_MERGE(t_mv, ia, idx_mv) */ * FROM t_mv WHERE a = 1 AND 2 MEMBER OF (j)",
+    )
+    .unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected composed Intersection IndexMergeReader");
+    assert!(imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 2);
+
+    // DNF on composite MVIndex (generate_index_merge_on_dnf4_mv_index)
+    let (plan, warns) = plan_sql(
+        "SELECT * FROM t_mv USE INDEX (idx_mv_c) WHERE (1 MEMBER OF (j) AND c = 1) OR (2 MEMBER OF (j) AND c = 2)",
+    )
+    .unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected DNF IndexMergeReader on idx_mv_c");
+    assert!(!imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 2);
+
+    // Unhinted DNF on single MVIndex
+    let (plan, warns) =
+        plan_sql("SELECT * FROM t_mv WHERE 1 MEMBER OF (j) OR 2 MEMBER OF (j)").unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected unhinted DNF IndexMergeReader on idx_mv");
+    assert!(!imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 2);
+
+    // Composed MVIndex + normal index DNF union
+    let (plan, warns) = plan_sql("SELECT * FROM t_mv WHERE 1 MEMBER OF (j) OR a = 1").unwrap();
+    assert!(warns.is_empty(), "warns={warns:?}");
+    let imr = find_imr(&*plan).expect("expected composed Union IndexMergeReader");
+    assert!(!imr.is_intersection_type);
+    assert_eq!(imr.partial_plans.len(), 2);
 }
 
 #[test]

@@ -14,8 +14,8 @@ use tidb_model::IndexInfo;
 
 use crate::core::indexmerge_path::{
     EQ_OR_IN_ON_NON_MV_COL_TP, MULTI_VALUES_OR_ON_MV_COL_TP, SINGLE_VALUE_ON_MV_COL_TP,
-    build_partial_path_up4_mv_index, check_access_filter4_idx_col,
-    generate_normal_index_partial_paths4_dnf, is_mv_index_path,
+    build_partial_path_up4_mv_index, build_partial_paths4_mv_index, check_access_filter4_idx_col,
+    collect_filters4_mv_index, generate_normal_index_partial_paths4_dnf, is_mv_index_path,
     prepare_idx_cols_and_unwrap_array_type,
 };
 use crate::logicalop::DataSource;
@@ -111,7 +111,20 @@ pub(crate) fn init_unfinished_paths_from_expr(
         }
         let cnf_items = split_cnf_items(expr);
 
-        // case 2: mv index (JSON predicates hit D08.10 boundary inside check_access_filter4_idx_col)
+        // case 2: try to use the previous logic to handle mv index
+        if is_mv_index_path(path) {
+            let (access_filters, remaining_filters, tp) =
+                collect_filters4_mv_index(ctx, &cnf_items, &idx_cols);
+            if !access_filters.is_empty()
+                && (tp == MULTI_VALUES_OR_ON_MV_COL_TP || tp == SINGLE_VALUE_ON_MV_COL_TP)
+            {
+                slot.inited_as_finished = true;
+                slot.access_filters = access_filters;
+                slot.need_keep_filter = !remaining_filters.is_empty();
+                continue;
+            }
+        }
+
         // case 3: collect access filters per index column
         slot.idx_col_has_access_filter = vec![false; idx_cols.len()];
         let mut collected_cnf_items = vec![false; cnf_items.len()];
@@ -120,7 +133,7 @@ pub(crate) fn init_unfinished_paths_from_expr(
                 if collected_cnf_items[k] {
                     continue;
                 }
-                let (ok, tp) = check_access_filter4_idx_col(ctx, cnf_item, col)?;
+                let (ok, tp) = check_access_filter4_idx_col(ctx, cnf_item, col);
                 if ok
                     && (tp == EQ_OR_IN_ON_NON_MV_COL_TP
                         || tp == MULTI_VALUES_OR_ON_MV_COL_TP
@@ -245,28 +258,59 @@ fn build_into_access_path(
             let Some(unfinished_path) = unfinished_opt.as_ref() else {
                 continue;
             };
-            if unfinished_path
-                .index
-                .as_ref()
-                .is_some_and(|idx| idx.mv_index)
+            let (paths, mut need_selection) = if let Some(idx_info) =
+                unfinished_path.index.as_ref().filter(|idx| idx.mv_index)
             {
-                // MVIndex paths are gated by D08.10 before reaching build_into_access_path.
-                continue;
-            }
-            let Some(composed) =
-                compose_cnf_condition(&*ctx.expr_ctx, &unfinished_path.access_filters)
-            else {
-                continue;
+                // case 1: mv index
+                let (idx_cols, ok) = prepare_idx_cols_and_unwrap_array_type(
+                    &ds.table_info,
+                    idx_info,
+                    &ds.tbl_cols_by_id,
+                    true,
+                );
+                if !ok {
+                    continue;
+                }
+                let (access_filters, remaining_filters, _) =
+                    collect_filters4_mv_index(ctx, &unfinished_path.access_filters, &idx_cols);
+                if access_filters.is_empty() {
+                    continue;
+                }
+                let Some(hist_coll) = ds.table_stats.as_ref().and_then(|s| s.hist_coll.as_deref())
+                else {
+                    continue;
+                };
+                let Ok(Some((mv_paths, is_intersection))) = build_partial_paths4_mv_index(
+                    ctx,
+                    &access_filters,
+                    &idx_cols,
+                    idx_info,
+                    hist_coll,
+                ) else {
+                    continue;
+                };
+                if is_intersection && mv_paths.len() > 1 {
+                    continue;
+                }
+                (mv_paths, !remaining_filters.is_empty())
+            } else {
+                // case 2: non-mv index
+                let Some(composed) =
+                    compose_cnf_condition(&*ctx.expr_ctx, &unfinished_path.access_filters)
+                else {
+                    continue;
+                };
+                let (paths, need_selection, used_map) = generate_normal_index_partial_paths4_dnf(
+                    ds,
+                    ctx,
+                    &[composed],
+                    std::slice::from_ref(&original_paths[i]),
+                )?;
+                if paths.len() != 1 || used_map.iter().any(|&u| !u) {
+                    continue;
+                }
+                (paths, need_selection)
             };
-            let (paths, mut need_selection, used_map) = generate_normal_index_partial_paths4_dnf(
-                ds,
-                ctx,
-                &[composed],
-                std::slice::from_ref(&original_paths[i]),
-            )?;
-            if paths.len() != 1 || used_map.iter().any(|&u| !u) {
-                continue;
-            }
             need_selection = need_selection || unfinished_path.need_keep_filter;
             let mut max_count_after_access = -1.0_f64;
             for p in &paths {

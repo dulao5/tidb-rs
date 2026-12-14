@@ -1,41 +1,52 @@
 //! go-file: pkg/planner/core/indexmerge_path.go
 //!
-//! Normal-index IndexMerge path generation (OR Union, AND Intersection, OR-in-AND fallback),
-//! hint matching, and shared helpers (block `D10.7`, slice `IM1b`).
-//!
-//! Multi-valued index JSON predicates (`MEMBER OF`, `JSON_CONTAINS`, `JSON_OVERLAPS`) remain
-//! behind a predicate-level `blocked-by:D08.10` boundary so ordinary non-JSON queries on tables
-//! that happen to carry an MVIndex are never blocked (`specs/D10.7-index-merge/spec.md` §1.3).
+//! IndexMerge path generation (normal-index OR Union / AND Intersection / OR-in-AND fallback,
+//! multi-valued index DNF/CNF/composed paths), hint matching, and shared helpers (block `D10.7`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::kv;
-use tidb_base::mysql::has_unsigned_flag;
+use tidb_base::mysql::{TypeTiny, has_unsigned_flag};
+use tidb_chunk::Row;
 use tidb_expr_pushdown::infer_pushdown::{can_exprs_push_down, push_down_exprs};
 use tidb_expression::ast_funcs as ast;
+use tidb_expression::builtin_cast::convert_json2_tp;
+use tidb_expression::constant::Constant;
 use tidb_expression::constant_fold::maybe_over_optimized4_plan_cache;
 use tidb_expression::expression::{
     compose_cnf_condition, compose_dnf_condition, flatten_dnf_conditions, split_cnf_items,
     split_dnf_items,
 };
-use tidb_expression::util::push_down_not;
-use tidb_expression::{Column, Expr, ExprRef};
-use tidb_model::TempTableLocal;
-use tidb_sessionctx::ranger::types::has_full_range;
+use tidb_expression::scalar_function::new_function;
+use tidb_expression::util::{is_immutable_func, push_down_not};
+use tidb_expression::{Column, EvalState, Expr, ExprRef};
+use tidb_model::{IndexInfo, TempTableLocal};
+use tidb_parser::types::{ETJson, FieldType, UnspecifiedLength};
+use tidb_sessionctx::exprctx::BuildContext;
+use tidb_sessionctx::ranger::types::{full_range, has_full_range};
 use tidb_statistics::HistColl;
+use tidb_types::datum::{
+    new_duration_datum, new_float64_datum, new_int_datum, new_string_datum, new_time_datum,
+    new_uint_datum,
+};
+use tidb_types::field_type::new_field_type;
+use tidb_types::json::{BinaryJSON, JSONTypeCodeArray, JSONValue};
 
 pub use tidb_statistics::table::prepare_idx_cols_and_unwrap_array_type;
 
 use crate::cardinality::selectivity::{calc_total_selectivity_for_mv_idx_path, selectivity};
 use crate::core::cost::SelectionFactor;
+use crate::core::find_best_task::split_index_filter_conditions;
 use crate::core::indexmerge_unfinished_path::{
     generate_unfinished_index_merge_path_from_or_list,
     handle_top_level_and_list_and_gen_finished_path,
 };
-use crate::core::stats::{derive_index_path_stats, derive_table_path_stats, fill_index_path};
+use crate::core::stats::{
+    derive_index_path_stats, derive_table_path_stats, detach_cond_and_build_range_for_path,
+    fill_index_path,
+};
 use crate::logicalop::DataSource;
 use crate::planctx::PlanCtx;
 use crate::util::AccessPath;
@@ -50,24 +61,8 @@ pub(crate) fn is_mv_index_path(path: &AccessPath) -> bool {
 pub(crate) const UNSPECIFIED_FILTER_TP: i32 = 0;
 pub(crate) const EQ_OR_IN_ON_NON_MV_COL_TP: i32 = 1;
 pub(crate) const MULTI_VALUES_OR_ON_MV_COL_TP: i32 = 2;
-#[allow(dead_code)]
 pub(crate) const MULTI_VALUES_AND_ON_MV_COL_TP: i32 = 3;
 pub(crate) const SINGLE_VALUE_ON_MV_COL_TP: i32 = 4;
-
-fn expr_contains_mv_json_predicate(expr: &ExprRef) -> bool {
-    match expr.as_ref() {
-        Expr::ScalarFunction(sf) => {
-            if matches!(
-                sf.func_name.l.as_str(),
-                ast::JSONMemberOf | ast::JSONContains | ast::JSONOverlaps
-            ) {
-                return true;
-            }
-            sf.get_args().iter().any(expr_contains_mv_json_predicate)
-        }
-        _ => false,
-    }
-}
 
 /// generateIndexMergePath generates IndexMerge AccessPaths on this DataSource.
 // go: generateIndexMergePath L1 [M-PLAN, M-CTX]
@@ -123,7 +118,9 @@ pub(crate) fn generate_index_merge_path(
             return Err(err);
         }
     }
-    if let Err(err) = generate_index_merge4_mv_index(ds, regular_path_count, &index_merge_conds) {
+    if let Err(err) =
+        generate_index_merge4_mv_index(ds, ctx, regular_path_count, &index_merge_conds)
+    {
         emit_hint_warning(ds, ctx, &warning_msg);
         return Err(err);
     }
@@ -621,7 +618,6 @@ fn build_index_merge_or_path(
     }
 }
 
-#[allow(dead_code)]
 // go: generateNormalIndexPartialPath4And L1 [M-PLAN, M-CTX]
 fn generate_normal_index_partial_path4_and(
     ds: &DataSource,
@@ -830,34 +826,199 @@ fn generate_index_merge4_normal_index(
     Ok(String::new())
 }
 
-/// Predicate-level boundary for MVIndex paths (`D08.10` JSON functions not ported):
-/// returns `Ok(())` when no MVIndex exists or when no JSON MVIndex predicate is present,
-/// so normal queries on tables with MVIndex are never blocked.
-// go: generateIndexMerge4MVIndex L2 (predicate-level D08.10 boundary for JSON MVIndex predicates)
-fn generate_index_merge4_mv_index(
+type AccessCondMap = HashMap<Vec<u8>, ExprRef>;
+
+/// generateMVIndexMergePartialPaths4And tries to find mv index merge partial paths from a
+/// collection of CNF conditions.
+// go: generateMVIndexMergePartialPaths4And L1 [M-PLAN, M-CTX]
+fn generate_mv_index_merge_partial_paths4_and(
     ds: &DataSource,
-    regular_path_count: usize,
+    ctx: &PlanCtx<'_>,
+    normal_path_cnt: usize,
     index_merge_conds: &[ExprRef],
-) -> Result<(), Error> {
-    let has_mv_index = ds.possible_access_paths[..regular_path_count]
-        .iter()
-        .any(|p| {
-            is_mv_index_path(p) && is_in_index_merge_hints(ds, &p.index.as_ref().unwrap().name.l)
-        });
-    if !has_mv_index {
-        return Ok(());
+    hist_coll: &HistColl,
+) -> Result<(Vec<AccessPath>, AccessCondMap), Error> {
+    // step1: collect all mv index paths
+    let mut possible_mv_index_paths: Vec<&AccessPath> =
+        Vec::with_capacity(ds.possible_access_paths.len());
+    for idx in 0..normal_path_cnt {
+        let p = &ds.possible_access_paths[idx];
+        if !is_mv_index_path(p) {
+            continue;
+        }
+        let Some(index) = p.index.as_ref() else {
+            continue;
+        };
+        if !is_in_index_merge_hints(ds, &index.name.l) {
+            continue;
+        }
+        possible_mv_index_paths.push(p);
     }
-    if index_merge_conds
-        .iter()
-        .any(expr_contains_mv_json_predicate)
-    {
-        return Err(blocked("D08.10", "MVIndex JSON predicate"));
+
+    // step2: mapping index merge conditions into possible mv index path
+    let mut mv_and_partial_path: Vec<AccessPath> =
+        Vec::with_capacity(possible_mv_index_paths.len());
+    let mut used_access_conds_map: HashMap<Vec<u8>, ExprRef> =
+        HashMap::with_capacity(index_merge_conds.len());
+
+    struct Record {
+        origin_offset: usize,
+        paths: Vec<AccessPath>,
+        count_after_access: f64,
     }
-    Ok(())
+    // mm de-duplicates partial paths derived from the **same** accessFilters.
+    let mut mm: HashMap<Vec<u8>, Record> = HashMap::new();
+
+    for (idx, mv_path) in possible_mv_index_paths.iter().enumerate() {
+        let Some(mv_index) = mv_path.index.as_ref() else {
+            continue;
+        };
+        let (idx_cols, ok) = prepare_idx_cols_and_unwrap_array_type(
+            &ds.table_info,
+            mv_index,
+            &ds.tbl_cols_by_id,
+            true,
+        );
+        if !ok {
+            continue;
+        }
+        let (mut access_filters, _, mv_col_offset, mv_filter_mutations) =
+            collect_filters4_mv_index_mutations(ctx, index_merge_conds, &idx_cols);
+        if access_filters.is_empty() {
+            continue;
+        }
+
+        // Record all hashcodes before access_filters is mutated.
+        let mut all_hash_codes: Vec<Vec<u8>> = Vec::with_capacity(
+            (access_filters.len() + mv_filter_mutations.len()).saturating_sub(1),
+        );
+        for access_f in &access_filters {
+            all_hash_codes.push(access_f.hash_code().to_vec());
+        }
+        for mv_f in mv_filter_mutations.iter().skip(1) {
+            all_hash_codes.push(mv_f.hash_code().to_vec());
+        }
+
+        // Build index merge partial paths for every mutation combination of access filters.
+        let mut partial_paths4_this_mv_index: Vec<AccessPath> = Vec::new();
+        for mv_filter_mu in &mv_filter_mutations {
+            access_filters[mv_col_offset as usize] = Arc::clone(mv_filter_mu);
+            let res =
+                build_partial_paths4_mv_index(ctx, &access_filters, &idx_cols, mv_index, hist_coll);
+            let Some((partial_paths, is_intersection)) = (match res {
+                Ok(v) => v,
+                Err(err) => {
+                    tidb_base::log_debug!(
+                        "build index merge partial mv index paths failed",
+                        "error" => &err
+                    );
+                    return Err(err);
+                }
+            }) else {
+                continue;
+            };
+            if partial_paths.len() == 1 || is_intersection {
+                for access_f in &access_filters {
+                    used_access_conds_map
+                        .insert(access_f.hash_code().to_vec(), Arc::clone(access_f));
+                }
+                partial_paths4_this_mv_index.extend(partial_paths);
+            }
+        }
+
+        all_hash_codes.sort();
+        let all_hash_codes_key: Vec<u8> = all_hash_codes.concat();
+        let count_after_access = (hist_coll.realtime_count as f64)
+            * calc_total_selectivity_for_mv_idx_path(
+                hist_coll,
+                &partial_paths4_this_mv_index,
+                true,
+            );
+        match mm.get(&all_hash_codes_key) {
+            None => {
+                mm.insert(
+                    all_hash_codes_key,
+                    Record {
+                        origin_offset: idx,
+                        paths: partial_paths4_this_mv_index,
+                        count_after_access,
+                    },
+                );
+            }
+            Some(rec) if rec.count_after_access > count_after_access => {
+                mm.insert(
+                    all_hash_codes_key,
+                    Record {
+                        origin_offset: idx,
+                        paths: partial_paths4_this_mv_index,
+                        count_after_access,
+                    },
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    let mut records_collection: Vec<Record> = mm.into_values().collect();
+    records_collection.sort_by_key(|r| r.origin_offset);
+    for one in records_collection {
+        mv_and_partial_path.extend(one.paths);
+    }
+    Ok((mv_and_partial_path, used_access_conds_map))
 }
 
-/// Composed MV + normal index merge path generator (`D08.10` predicate-level boundary).
-// go: generateIndexMerge4ComposedIndex L2 (predicate-level D08.10 boundary for JSON MVIndex predicates)
+/// generateIndexMergeOnDNF4MVIndex generates IndexMerge paths for MVIndex upon DNF filters.
+// go: generateIndexMergeOnDNF4MVIndex L1 [M-PLAN, M-CTX]
+fn generate_index_merge_on_dnf4_mv_index(
+    ds: &mut DataSource,
+    ctx: &mut PlanCtx<'_>,
+    normal_path_cnt: usize,
+    filters: &[ExprRef],
+) -> Result<Vec<AccessPath>, Error> {
+    let mut mv_index_paths: Vec<AccessPath> = Vec::new();
+    for idx in 0..normal_path_cnt {
+        if !is_mv_index_path(&ds.possible_access_paths[idx]) {
+            continue;
+        }
+        let idx_name_l = ds.possible_access_paths[idx]
+            .index
+            .as_ref()
+            .unwrap()
+            .name
+            .l
+            .clone();
+        if !is_in_index_merge_hints(ds, &idx_name_l) {
+            continue;
+        }
+        let candidate = vec![ds.possible_access_paths[idx].clone_path()];
+        for (current, filter) in filters.iter().enumerate() {
+            let Expr::ScalarFunction(sf) = filter.as_ref() else {
+                continue;
+            };
+            if sf.func_name.l != ast::LogicOr {
+                continue;
+            }
+            let dnf_filters = split_dnf_items(filter);
+            let unfinished = generate_unfinished_index_merge_path_from_or_list(
+                ds,
+                ctx,
+                &dnf_filters,
+                &candidate,
+            )?;
+            if let Some(finished) = handle_top_level_and_list_and_gen_finished_path(
+                ds, ctx, filters, current, &candidate, unfinished,
+            )? {
+                mv_index_paths.push(finished);
+            }
+        }
+    }
+    Ok(mv_index_paths)
+}
+
+/// generateIndexMerge4ComposedIndex generates index path composed of multi indexes including
+/// multivalued index from (`json_member_of` / `json_overlaps` / `json_contains`) and
+/// single-valued index from normal indexes.
+// go: generateIndexMerge4ComposedIndex L1 [M-PLAN, M-CTX]
 fn generate_index_merge4_composed_index(
     ds: &mut DataSource,
     ctx: &mut PlanCtx<'_>,
@@ -890,16 +1051,193 @@ fn generate_index_merge4_composed_index(
     if mv_index_path_cnt == 0 {
         return Ok(());
     }
-    if index_merge_conds
-        .iter()
-        .any(expr_contains_mv_json_predicate)
-    {
-        return Err(blocked("D08.10", "MVIndex JSON predicate"));
+
+    for (current, filter) in index_merge_conds.iter().enumerate() {
+        // DNF path.
+        let Expr::ScalarFunction(sf) = filter.as_ref() else {
+            continue;
+        };
+        if sf.func_name.l != ast::LogicOr {
+            continue;
+        }
+        let dnf_filters = split_dnf_items(filter);
+        let unfinished = generate_unfinished_index_merge_path_from_or_list(
+            ds,
+            ctx,
+            &dnf_filters,
+            &candidate_access_paths,
+        )?;
+        let Some(finished) = handle_top_level_and_list_and_gen_finished_path(
+            ds,
+            ctx,
+            index_merge_conds,
+            current,
+            &candidate_access_paths,
+            unfinished,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let mut mv_index_partial_path_cnt = 0usize;
+        let mut normal_index_partial_path_cnt = 0usize;
+        for path in &finished.partial_index_paths {
+            if is_mv_index_path(path) {
+                mv_index_partial_path_cnt += 1;
+            } else {
+                normal_index_partial_path_cnt += 1;
+            }
+        }
+        if mv_index_partial_path_cnt == 0
+            || (mv_index_partial_path_cnt == 1 && normal_index_partial_path_cnt == 0)
+        {
+            return Ok(());
+        }
+        ds.possible_access_paths.push(finished);
+        return Ok(());
     }
-    // Non-JSON predicates on tables with MVIndex cannot produce MV partial paths
-    // (checkAccessFilter4IdxCol returns (false, unspecified) on virtual array cols),
-    // so composed path generation is a no-op here.
-    let _ = (ctx, candidate_access_paths);
+
+    // CNF path.
+    let Some(hist_coll) = ds
+        .table_stats
+        .as_ref()
+        .and_then(|s| s.hist_coll.as_ref())
+        .map(Arc::clone)
+    else {
+        return Ok(());
+    };
+    let (mv_index_partial_paths, mut used_access_map) = generate_mv_index_merge_partial_paths4_and(
+        ds,
+        ctx,
+        normal_path_cnt,
+        index_merge_conds,
+        &hist_coll,
+    )?;
+    if mv_index_partial_paths.is_empty() {
+        return Ok(());
+    }
+    let normal_index_partial_paths = generate_normal_index_partial_path4_and(
+        ds,
+        ctx,
+        normal_path_cnt,
+        Some(&mut used_access_map),
+    )?
+    .unwrap_or_default();
+    let composed = mv_index_partial_paths.len() > 1
+        || (mv_index_partial_paths.len() == 1 && !normal_index_partial_paths.is_empty());
+    if !composed {
+        return Ok(());
+    }
+
+    let mut combined_partial_paths = normal_index_partial_paths;
+    combined_partial_paths.extend(mv_index_partial_paths);
+    if combined_partial_paths.is_empty() {
+        return Ok(());
+    }
+
+    let mut remained_cnfs: Vec<ExprRef> = Vec::new();
+    for cnf_item in index_merge_conds {
+        if !used_access_map.contains_key(cnf_item.hash_code()) {
+            remained_cnfs.push(Arc::clone(cnf_item));
+        }
+    }
+
+    let mut cond_in_idx_filter: HashSet<Vec<u8>> = HashSet::with_capacity(remained_cnfs.len());
+    for path in &mut combined_partial_paths {
+        let (idx_filters, _) = split_index_filter_conditions(
+            ds,
+            ctx,
+            &remained_cnfs,
+            &path.full_idx_cols,
+            &path.full_idx_col_lens,
+        );
+        for idx_filter in &idx_filters {
+            cond_in_idx_filter.insert(idx_filter.hash_code().to_vec());
+        }
+        path.index_filters.extend(idx_filters);
+    }
+
+    let mut table_filters: Vec<ExprRef> = Vec::new();
+    for cnf_item in &remained_cnfs {
+        if !cond_in_idx_filter.contains(cnf_item.hash_code()) {
+            table_filters.push(Arc::clone(cnf_item));
+        }
+    }
+
+    let mvp =
+        build_partial_path_up4_mv_index(combined_partial_paths, true, table_filters, &hist_coll);
+    ds.possible_access_paths.push(mvp);
+    Ok(())
+}
+
+/// generateIndexMerge4MVIndex generates paths for (`json_member_of` / `json_overlaps` /
+/// `json_contains`) on multi-valued index.
+// go: generateIndexMerge4MVIndex L1 [M-PLAN, M-CTX]
+fn generate_index_merge4_mv_index(
+    ds: &mut DataSource,
+    ctx: &mut PlanCtx<'_>,
+    normal_path_cnt: usize,
+    filters: &[ExprRef],
+) -> Result<(), Error> {
+    let dnf_mv_index_paths =
+        generate_index_merge_on_dnf4_mv_index(ds, ctx, normal_path_cnt, filters)?;
+    ds.possible_access_paths.extend(dnf_mv_index_paths);
+
+    let Some(hist_coll) = ds
+        .table_stats
+        .as_ref()
+        .and_then(|s| s.hist_coll.as_ref())
+        .map(Arc::clone)
+    else {
+        return Ok(());
+    };
+
+    for idx in 0..normal_path_cnt {
+        if !is_mv_index_path(&ds.possible_access_paths[idx]) {
+            continue;
+        }
+        let mv_index = Arc::clone(ds.possible_access_paths[idx].index.as_ref().unwrap());
+        if !is_in_index_merge_hints(ds, &mv_index.name.l) {
+            continue;
+        }
+        let (idx_cols, ok) = prepare_idx_cols_and_unwrap_array_type(
+            &ds.table_info,
+            &mv_index,
+            &ds.tbl_cols_by_id,
+            true,
+        );
+        if !ok {
+            continue;
+        }
+        let (access_filters, remaining_filters, _) =
+            collect_filters4_mv_index(ctx, filters, &idx_cols);
+        if access_filters.is_empty() {
+            continue;
+        }
+        let Some((mut partial_paths, is_intersection)) =
+            build_partial_paths4_mv_index(ctx, &access_filters, &idx_cols, &mv_index, &hist_coll)?
+        else {
+            continue;
+        };
+
+        let (idx_filters, table_filters) = split_index_filter_conditions(
+            ds,
+            ctx,
+            &remaining_filters,
+            &partial_paths[0].full_idx_cols,
+            &partial_paths[0].full_idx_col_lens,
+        );
+        for path in &mut partial_paths {
+            path.index_filters.extend(idx_filters.iter().cloned());
+        }
+        ds.possible_access_paths
+            .push(build_partial_path_up4_mv_index(
+                partial_paths,
+                is_intersection,
+                table_filters,
+                &hist_coll,
+            ));
+    }
     Ok(())
 }
 
@@ -920,6 +1258,258 @@ pub(crate) fn build_partial_path_up4_mv_index(
         count_after_access: (hist_coll.realtime_count as f64) * sel,
         ..Default::default()
     }
+}
+
+/// buildPartialPaths4MVIndex builds partial paths by using these accessFilters upon this MVIndex.
+/// Returns `Ok(None)` when Go returns `(nil, false, false, nil)`.
+// go: buildPartialPaths4MVIndex L1 [M-CTX]
+pub(crate) fn build_partial_paths4_mv_index(
+    ctx: &PlanCtx<'_>,
+    access_filters: &[ExprRef],
+    idx_cols: &[Arc<Column>],
+    mv_index: &Arc<IndexInfo>,
+    hist_coll: &HistColl,
+) -> Result<Option<(Vec<AccessPath>, bool)>, Error> {
+    let eval_ctx = ctx.eval_ctx();
+
+    let vir_col_id = idx_cols.iter().position(|c| {
+        c.virtual_expr
+            .as_ref()
+            .is_some_and(|ve| ve.get_type(&*eval_ctx).is_array())
+    });
+    let Some(vir_col_id) = vir_col_id else {
+        return Ok(None);
+    };
+    if access_filters.len() <= vir_col_id {
+        return Ok(None);
+    }
+
+    let vir_col = &idx_cols[vir_col_id];
+    let json_type = vir_col.get_type().array_type();
+    let Some(target_json_path) = vir_col.virtual_expr.as_ref().and_then(unwrap_json_cast) else {
+        return Ok(None);
+    };
+
+    let Expr::ScalarFunction(sf) = access_filters[vir_col_id].as_ref() else {
+        return Ok(None);
+    };
+    let mut is_intersection = false;
+    let vir_col_vals: Vec<ExprRef> = match sf.func_name.l.as_str() {
+        ast::JSONMemberOf => {
+            let Some(v) = unwrap_json_cast(&sf.get_args()[0]) else {
+                return Ok(None);
+            };
+            vec![v]
+        }
+        ast::JSONContains => {
+            is_intersection = true;
+            let Some(vals) = json_array_expr2_exprs(
+                &*ctx.expr_ctx,
+                ast::JSONContains,
+                &sf.get_args()[1],
+                &json_type,
+                true,
+            ) else {
+                return Ok(None);
+            };
+            if vals.is_empty() {
+                return Ok(None);
+            }
+            vals
+        }
+        ast::JSONOverlaps => {
+            let json_path_idx = if sf.get_args()[0].equal(&*eval_ctx, &target_json_path) {
+                0
+            } else if sf.get_args()[1].equal(&*eval_ctx, &target_json_path) {
+                1
+            } else {
+                return Ok(None);
+            };
+            let Some(vals) = json_array_expr2_exprs(
+                &*ctx.expr_ctx,
+                ast::JSONOverlaps,
+                &sf.get_args()[1 - json_path_idx],
+                &json_type,
+                true,
+            ) else {
+                return Ok(None);
+            };
+            if vals.is_empty() {
+                return Ok(None);
+            }
+            vals
+        }
+        _ => return Ok(None),
+    };
+
+    let vir_col_tp = vir_col.get_type();
+    for v in &vir_col_vals {
+        if !is_safe_type_conversion4_mv_index_range(&v.get_type(&*eval_ctx), vir_col_tp) {
+            return Ok(None);
+        }
+    }
+
+    let mut partial_paths = Vec::with_capacity(vir_col_vals.len());
+    for v in &vir_col_vals {
+        let eq = new_function(
+            &*ctx.expr_ctx,
+            ast::EQ,
+            new_field_type(TypeTiny),
+            vec![Arc::new(Expr::Column((**vir_col).clone())), Arc::clone(v)],
+        )?;
+        let mut new_access_filters = access_filters.to_vec();
+        new_access_filters[vir_col_id] = eq;
+
+        let Some(partial_path) =
+            build_partial_path4_mv_index(ctx, &new_access_filters, idx_cols, mv_index, hist_coll)?
+        else {
+            return Ok(None);
+        };
+        partial_paths.push(partial_path);
+    }
+    Ok(Some((partial_paths, is_intersection)))
+}
+
+/// isSafeTypeConversion4MVIndexRange checks whether it is safe to convert valType to mvIndexType
+/// when building ranges for MVIndexes.
+// go: isSafeTypeConversion4MVIndexRange L1
+fn is_safe_type_conversion4_mv_index_range(
+    val_type: &FieldType,
+    mv_index_type: &FieldType,
+) -> bool {
+    val_type.eval_type() == mv_index_type.eval_type()
+}
+
+/// buildPartialPath4MVIndex builds a partial path on this MVIndex with these accessFilters.
+// go: buildPartialPath4MVIndex L1 [M-CTX]
+fn build_partial_path4_mv_index(
+    ctx: &PlanCtx<'_>,
+    access_filters: &[ExprRef],
+    idx_cols: &[Arc<Column>],
+    mv_index: &Arc<IndexInfo>,
+    hist_coll: &HistColl,
+) -> Result<Option<AccessPath>, Error> {
+    let mut partial_path = AccessPath {
+        index: Some(Arc::clone(mv_index)),
+        ranges: full_range(),
+        ..Default::default()
+    };
+    let idx_meta_cols = mv_index.columns.as_deref().unwrap_or(&[]);
+    for (i, col) in idx_cols.iter().enumerate() {
+        let mut length = idx_meta_cols[i].length;
+        if length == col.ret_type.get_flen() {
+            length = UnspecifiedLength;
+        }
+        partial_path.idx_cols.push(Arc::clone(col));
+        partial_path.idx_col_lens.push(length);
+        partial_path.full_idx_cols.push(Some(Arc::clone(col)));
+        partial_path.full_idx_col_lens.push(length);
+    }
+    detach_cond_and_build_range_for_path(ctx, &mut partial_path, access_filters, hist_coll)?;
+    if partial_path.access_conds.len() != access_filters.len()
+        || !partial_path.table_filters.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(partial_path))
+}
+
+/// collectFilters4MVIndex splits these filters into 2 parts where accessFilters can be used to
+/// access this index directly.
+// go: collectFilters4MVIndex L1 [M-CTX]
+pub(crate) fn collect_filters4_mv_index(
+    ctx: &PlanCtx<'_>,
+    filters: &[ExprRef],
+    idx_cols: &[Arc<Column>],
+) -> (Vec<ExprRef>, Vec<ExprRef>, i32) {
+    let mut access_filters: Vec<ExprRef> = Vec::new();
+    let mut remaining_filters: Vec<ExprRef> = Vec::new();
+    let mut access_tp = UNSPECIFIED_FILTER_TP;
+    let mut used_as_access = vec![false; filters.len()];
+    for col in idx_cols {
+        let mut found = false;
+        for (i, f) in filters.iter().enumerate() {
+            if used_as_access[i] {
+                continue;
+            }
+            let (ok, tp) = check_access_filter4_idx_col(ctx, f, col);
+            if ok {
+                access_filters.push(Arc::clone(f));
+                used_as_access[i] = true;
+                found = true;
+                if access_tp == UNSPECIFIED_FILTER_TP || access_tp == EQ_OR_IN_ON_NON_MV_COL_TP {
+                    access_tp = tp;
+                }
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+    for (i, &used) in used_as_access.iter().enumerate() {
+        if !used {
+            remaining_filters.push(Arc::clone(&filters[i]));
+        }
+    }
+    (access_filters, remaining_filters, access_tp)
+}
+
+/// CollectFilters4MVIndexMutations collects access filters and all MV-column filter mutations for
+/// an MVIndex.
+// go: CollectFilters4MVIndexMutations L1 [M-CTX]
+pub fn collect_filters4_mv_index_mutations(
+    ctx: &PlanCtx<'_>,
+    filters: &[ExprRef],
+    idx_cols: &[Arc<Column>],
+) -> (Vec<ExprRef>, Vec<ExprRef>, isize, Vec<ExprRef>) {
+    let eval_ctx = ctx.eval_ctx();
+    let mut used_as_access = vec![false; filters.len()];
+    let mut access_filters: Vec<ExprRef> = Vec::new();
+    let mut remaining_filters: Vec<ExprRef> = Vec::new();
+    let mut mv_filter_mutations: Vec<ExprRef> = Vec::with_capacity(1);
+    let mut mv_col_offset: isize = -1;
+    for (z, col) in idx_cols.iter().enumerate() {
+        let mut found = false;
+        for (i, f) in filters.iter().enumerate() {
+            if used_as_access[i] {
+                continue;
+            }
+            if check_access_filter4_idx_col(ctx, f, col).0 {
+                if col
+                    .virtual_expr
+                    .as_ref()
+                    .is_some_and(|ve| ve.get_type(&*eval_ctx).is_array())
+                {
+                    mv_filter_mutations.push(Arc::clone(f));
+                    if mv_col_offset == -1 {
+                        mv_col_offset = z as isize;
+                        access_filters.push(Arc::clone(f));
+                    }
+                    used_as_access[i] = true;
+                    found = true;
+                    continue;
+                }
+                access_filters.push(Arc::clone(f));
+                used_as_access[i] = true;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+    for (i, &used) in used_as_access.iter().enumerate() {
+        if !used {
+            remaining_filters.push(Arc::clone(&filters[i]));
+        }
+    }
+    (
+        access_filters,
+        remaining_filters,
+        mv_col_offset,
+        mv_filter_mutations,
+    )
 }
 
 /// cleanAccessPathForMVIndexHint removes all other access path if there is a multi-valued index hint,
@@ -969,52 +1559,114 @@ fn index_merge_contain_specific_index(path: &AccessPath, index_set: &HashSet<i64
 }
 
 /// checkAccessFilter4IdxCol checks whether `filter` can be used as an accessFilter to access `idx_col`.
-// go: checkAccessFilter4IdxCol L2 (JSON MVIndex virtual-column branch returns blocked-by:D08.10)
+// go: checkAccessFilter4IdxCol L1 [M-CTX]
 pub(crate) fn check_access_filter4_idx_col(
     ctx: &PlanCtx<'_>,
     filter: &ExprRef,
     idx_col: &Column,
-) -> Result<(bool, i32), Error> {
+) -> (bool, i32) {
     let Expr::ScalarFunction(sf) = filter.as_ref() else {
-        return Ok((false, UNSPECIFIED_FILTER_TP));
+        return (false, UNSPECIFIED_FILTER_TP);
     };
-    if idx_col.virtual_expr.is_some() {
-        if matches!(
-            sf.func_name.l.as_str(),
-            ast::JSONMemberOf | ast::JSONContains | ast::JSONOverlaps
-        ) {
-            // glue: blocked-by:D08.10 (MVIndex JSON predicates in checkAccessFilter4IdxCol)
-            return Err(blocked("D08.10", "MVIndex JSON predicate"));
+    let eval_ctx = ctx.eval_ctx();
+    if let Some(virtual_expr) = &idx_col.virtual_expr {
+        let Some(target_json_path) = unwrap_json_cast(virtual_expr) else {
+            return (false, UNSPECIFIED_FILTER_TP);
+        };
+        let json_type = idx_col.get_static_type().array_type();
+        let (vir_col_vals, mut tp) = match sf.func_name.l.as_str() {
+            ast::JSONMemberOf => {
+                if !target_json_path.equal(&*eval_ctx, &sf.get_args()[1]) {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                }
+                let Some(v) = unwrap_json_cast(&sf.get_args()[0]) else {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                };
+                (vec![v], SINGLE_VALUE_ON_MV_COL_TP)
+            }
+            ast::JSONContains => {
+                if !target_json_path.equal(&*eval_ctx, &sf.get_args()[0]) {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                }
+                let Some(vals) = json_array_expr2_exprs(
+                    &*ctx.expr_ctx,
+                    ast::JSONContains,
+                    &sf.get_args()[1],
+                    &json_type,
+                    false,
+                ) else {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                };
+                if vals.is_empty() {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                }
+                (vals, MULTI_VALUES_AND_ON_MV_COL_TP)
+            }
+            ast::JSONOverlaps => {
+                let json_path_idx = if sf.get_args()[0].equal(&*eval_ctx, &target_json_path) {
+                    0
+                } else if sf.get_args()[1].equal(&*eval_ctx, &target_json_path) {
+                    1
+                } else {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                };
+                let Some(vals) = json_array_expr2_exprs(
+                    &*ctx.expr_ctx,
+                    ast::JSONOverlaps,
+                    &sf.get_args()[1 - json_path_idx],
+                    &json_type,
+                    false,
+                ) else {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                };
+                if vals.is_empty() {
+                    return (false, UNSPECIFIED_FILTER_TP);
+                }
+                (vals, MULTI_VALUES_OR_ON_MV_COL_TP)
+            }
+            _ => return (false, UNSPECIFIED_FILTER_TP),
+        };
+        for v in &vir_col_vals {
+            if !is_safe_type_conversion4_mv_index_range(
+                &v.get_type(&*eval_ctx),
+                idx_col.get_static_type(),
+            ) {
+                return (false, UNSPECIFIED_FILTER_TP);
+            }
         }
-        return Ok((false, UNSPECIFIED_FILTER_TP));
+        if (tp == MULTI_VALUES_OR_ON_MV_COL_TP || tp == MULTI_VALUES_AND_ON_MV_COL_TP)
+            && vir_col_vals.len() == 1
+        {
+            tp = SINGLE_VALUE_ON_MV_COL_TP;
+        }
+        return (true, tp);
     }
 
-    let eval_ctx = ctx.eval_ctx();
     let idx_col_expr = Expr::Column(idx_col.clone());
     if sf.func_name.l == ast::In {
         let args = sf.get_args();
         if args.len() < 2 {
-            return Ok((false, UNSPECIFIED_FILTER_TP));
+            return (false, UNSPECIFIED_FILTER_TP);
         }
         let Expr::Column(_) = args[0].as_ref() else {
-            return Ok((false, UNSPECIFIED_FILTER_TP));
+            return (false, UNSPECIFIED_FILTER_TP);
         };
         if !args[0].equal(&*eval_ctx, &idx_col_expr) {
-            return Ok((false, UNSPECIFIED_FILTER_TP));
+            return (false, UNSPECIFIED_FILTER_TP);
         }
         for arg in &args[1..] {
             if !matches!(arg.as_ref(), Expr::Constant(_)) {
-                return Ok((false, UNSPECIFIED_FILTER_TP));
+                return (false, UNSPECIFIED_FILTER_TP);
             }
         }
-        return Ok((true, EQ_OR_IN_ON_NON_MV_COL_TP));
+        return (true, EQ_OR_IN_ON_NON_MV_COL_TP);
     }
     if sf.func_name.l != ast::EQ {
-        return Ok((false, UNSPECIFIED_FILTER_TP));
+        return (false, UNSPECIFIED_FILTER_TP);
     }
     let args = sf.get_args();
     if args.len() < 2 {
-        return Ok((false, UNSPECIFIED_FILTER_TP));
+        return (false, UNSPECIFIED_FILTER_TP);
     }
     let arg_col = if matches!(args[0].as_ref(), Expr::Column(_))
         && matches!(args[1].as_ref(), Expr::Constant(_))
@@ -1028,10 +1680,80 @@ pub(crate) fn check_access_filter4_idx_col(
         None
     };
     let Some(arg_col) = arg_col else {
-        return Ok((false, UNSPECIFIED_FILTER_TP));
+        return (false, UNSPECIFIED_FILTER_TP);
     };
     if arg_col.equal(&*eval_ctx, &idx_col_expr) {
-        return Ok((true, EQ_OR_IN_ON_NON_MV_COL_TP));
+        return (true, EQ_OR_IN_ON_NON_MV_COL_TP);
     }
-    Ok((false, UNSPECIFIED_FILTER_TP))
+    (false, UNSPECIFIED_FILTER_TP)
+}
+
+/// jsonArrayExpr2Exprs converts a JsonArray expression to expression list:
+/// `cast('[1, 2, 3]' as JSON)` --> `[1, 2, 3]`.
+// go: jsonArrayExpr2Exprs L1
+fn json_array_expr2_exprs(
+    ctx: &dyn BuildContext,
+    json_func_name: &str,
+    json_array_expr: &ExprRef,
+    target_type: &FieldType,
+    check_for_skip_plan_cache: bool,
+) -> Option<Vec<ExprRef>> {
+    if check_for_skip_plan_cache
+        && maybe_over_optimized4_plan_cache(ctx, std::slice::from_ref(json_array_expr))
+    {
+        ctx.set_skip_plan_cache(&format!(
+            "{json_func_name} function with immutable parameters can affect index selection"
+        ));
+    }
+    let eval_ctx = ctx.get_eval_ctx();
+    if !is_immutable_func(json_array_expr)
+        || json_array_expr.get_type(&*eval_ctx).eval_type() != ETJson
+    {
+        return None;
+    }
+
+    let Ok(Some(json_array)) =
+        json_array_expr.eval_json(&*eval_ctx, &EvalState::new(), Row::default())
+    else {
+        return None;
+    };
+    if json_array.type_code != JSONTypeCodeArray {
+        return json_value2_expr(&json_array, target_type).map(|single| vec![single]);
+    }
+    let count = json_array.get_elem_count();
+    let mut exprs = Vec::with_capacity(count);
+    for i in 0..count {
+        let expr = json_value2_expr(&json_array.array_get_elem(i), target_type)?;
+        exprs.push(expr);
+    }
+    Some(exprs)
+}
+
+// go: jsonValue2Expr L1
+fn json_value2_expr(v: &BinaryJSON<'_>, target_type: &FieldType) -> Option<ExprRef> {
+    let val = convert_json2_tp(v, target_type).ok()?;
+    let datum = match val {
+        JSONValue::String(s) => new_string_datum(s),
+        JSONValue::Int64(i) => new_int_datum(i),
+        JSONValue::Uint64(u) => new_uint_datum(u),
+        JSONValue::Float64(f) => new_float64_datum(f),
+        JSONValue::Time(t) => new_time_datum(t),
+        JSONValue::Duration(d) => new_duration_datum(d),
+        _ => return None,
+    };
+    Some(Arc::new(Expr::Constant(Constant::new(
+        datum,
+        target_type.clone(),
+    ))))
+}
+
+// go: unwrapJSONCast L1
+fn unwrap_json_cast(expr: &ExprRef) -> Option<ExprRef> {
+    let Expr::ScalarFunction(sf) = expr.as_ref() else {
+        return None;
+    };
+    if sf.func_name.l != ast::Cast || sf.get_static_type().eval_type() != ETJson {
+        return None;
+    }
+    Some(Arc::clone(&sf.get_args()[0]))
 }
