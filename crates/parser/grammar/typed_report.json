@@ -2,22 +2,22 @@
  "_generated": "by tools/parser-port/convert_typed.py from pkg/parser/parser.y of TiDB v8.5.8 (8b857efa20). Regenerate with: tools/parser-port/regen.sh <tidb-checkout>",
  "nonterminals": 693,
  "productions": 2958,
- "distinct_rust_types": 239,
+ "distinct_rust_types": 240,
  "type_buckets": {
   "AST enum (Expr/Stmt/ResultSetNode)": 180,
-  "Box<concrete AST struct>": 146,
+  "Box<concrete AST struct>": 147,
   "Vec<_>": 127,
   "String": 74,
   "primitive": 69,
   "value struct / enum (CIStr, Op, JoinType, ...)": 69,
-  "catch-all Item (Box<dyn Any + Send + Sync>)": 20,
+  "catch-all Item (Box<dyn Any + Send + Sync>)": 19,
   "unit (untyped in goyacc)": 8
  },
  "type_source": {
   "assert": 389,
   "tag": 239,
-  "catch_all": 20,
-  "handport": 17,
+  "catch_all": 19,
+  "handport": 18,
   "own_action": 12,
   "untyped": 8,
   "assert_majority": 5,
@@ -25,13 +25,13 @@
  },
  "catch_all_reasons": {
   "catch_all(unknown)": 10,
-  "catch_all(assert)": 10
+  "catch_all(assert)": 9
  },
  "option_wrapped": 41,
  "action_kinds": {
-  "placeholder": 1123,
+  "placeholder": 1118,
   "implicit_passthrough": 960,
-  "ported": 648,
+  "ported": 653,
   "bool_const": 93,
   "nil": 51,
   "explicit_passthrough": 35,
@@ -44,7 +44,7 @@
   "Item -> Box<FieldType>": 3,
   "TOKEN -> Item": 2
  },
- "stub_types_generated": 102,
+ "stub_types_generated": 101,
  "catch_all_nonterminals": [
   "CharsetOpt",
   "ConstraintWithVectorIndex",
@@ -52,7 +52,6 @@
   "EqOpt",
   "FormatOpt",
   "IgnoreLines",
-  "IndexNameAndTypeOpt",
   "LinesTerminated",
   "LocalOpt",
   "Match",
@@ -1289,9 +1288,9 @@
    "assert"
   ],
   "IndexNameAndTypeOpt": [
-   "Item",
+   "Box<IndexNameAndType>",
    "[]interface{}",
-   "catch_all(assert)"
+   "handport"
   ],
   "IndexTypeOpt": [
    "Option<IndexType>",

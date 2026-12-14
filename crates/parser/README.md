@@ -80,11 +80,12 @@ Hand-ported (AST in `src/ast.rs`, `Restore()` in `src/restore.rs`):
 - Session statements: BEGIN / START TRANSACTION, COMMIT, ROLLBACK, USE, SET (variables, NAMES,
   CHARSET, TRANSACTION), SHOW (every `ShowTargetFilterable` form with LIKE/WHERE, SHOW CREATE
   TABLE/VIEW/DATABASE/..., PROCESSLIST, REGIONS, ...).
-- Checks only (the statement stays a placeholder): the vector-index checks of `CreateIndexStmt`
-  and `ConstraintVectorIndex` (HNSW only with a VECTOR index, a vector index has one expression
-  key part; error 1149). They read their placeholder inputs through `src/actions_rt.rs`.
-- Warning only (the option stays a placeholder): `IndexOption: WITH PARSER` adds Go's warning
-  "The WITH PARASER clause is parsed but ignored by all storage engines." (`lastErrorAsWarn`).
+- Index DDL: `CreateIndexStmt` (including vector-index HNSW and single-expression checks),
+  `DropIndexStmt`, `IndexOption` (including `WITH PARSER` warning via `lastErrorAsWarn`),
+  `IndexPartSpecification`, `IndexName`, and `IndexNameAndTypeOpt` are typed.
+- Check only (the constraint stays a placeholder): `ConstraintVectorIndex` runs the vector-index
+  checks (HNSW only with a VECTOR index, one expression key part; error 1149) directly over the
+  typed `IndexNameAndTypeOpt`, `IndexPartSpecificationList`, and `IndexOptionList` inputs.
 - Check only (the column type stays a placeholder): the VECTOR column type rejects an element
   type other than FLOAT ("Only VECTOR is supported for now"), as CAST's VECTOR type does.
 
