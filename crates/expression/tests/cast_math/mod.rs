@@ -71,6 +71,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // LPAD / RPAD (the string functions, D08.6, #1021), `govec/domains/cast_zlpad.go`:
         // batch 1's "arbuild" under its own op name; their clones are "mathclone" records.
         "lpadbuild" => super::cast_arith::exec("arbuild", p),
+        // STR5a (ASCII, ORD, BIN, OCT, CHAR, SPACE, REPEAT, REPLACE, SUBSTRING_INDEX; D08.6),
+        // `govec/domains/cast_zstr5a.go`: batch 1's "arbuild" under its own op name; clones are "mathclone".
+        "str5abuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),

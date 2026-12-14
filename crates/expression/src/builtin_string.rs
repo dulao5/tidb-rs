@@ -2965,7 +2965,7 @@ pub static builtinFieldStringSig: SigDesc = SigDesc {
 
 /// Placeholder `SigDrivers::String.vec` slot for `ArgsFallback::OwnArgs` string signatures.
 // glue: SigDrivers::String requires a VecFn; OwnArgs signatures dispatch via ArgsFallback::OwnArgs
-fn own_args_string_vec_unreachable(
+pub(crate) fn own_args_string_vec_unreachable(
     b: &BuiltinFunc,
     _ctx: &dyn EvalContext,
     _n: usize,
