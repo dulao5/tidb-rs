@@ -13,7 +13,7 @@ agent 的日常工作规则在 [CLAUDE.md](../../CLAUDE.md)。本文件只记录
 | Duet（自主 agent） | 暂用 `dulao5`，正文以 "[Claude Duet]" 开头（2026-11-24 负责人决定；`du-duet` 账号待 Duet 的 GitHub 连接能独立后启用） | 认领 `duet-ready` issue，按 CLAUDE.md §5 实现、开 PR、按评审意见修改 |
 | Nora（试用的自主 agent，2026-11-25 起） | `du-nora[bot]` | 与 Duet 相同：认领 Maya 指派的 issue（标签 `nora-claimed`），按 CLAUDE.md §5 实现、开 PR、按评审意见修改；在 Raft 上通过私信和 Maya 沟通 |
 | Diana（实现 agent，2026-12-01 起） | `du-diana[bot]` | 与 Nora 相同：认领 Maya 指派的 issue（标签 `diana-claimed`），按已批准的 spec 独立实现；写或大改 spec 时切换到更强的模型（负责人 2026-12-01） |
-| Lydia（评审 agent，2026-12-01 起；2026-12-03 起为正式独立评审人） | `du-linda[bot]`（GitHub App 的实际名字） | 与 Lucky 对等：独立评审并验证分派给她的一半 PR；每周构建变红时逐条归因；扩充对比用例。2026-12-03 负责人将其模型升级到 Gemini 4 Carbon 并结束观察期 |
+| Lydia（评审 agent，2026-12-01 起；2026-12-03 起为正式独立评审人） | `du-linda[bot]`（GitHub App 的实际名字） | 与 Lucky 对等：独立评审并验证分派给她的一半 PR；每周构建变红时逐条归因；扩充对比用例。2026-12-03 负责人将其模型升级到 Gemini 4 Carbon 并结束观察期；2026-12-14 起按负责人 12-11 计划改用 Claude Opus 5.5 |
 
 **Duet 与负责人共用 `dulao5` 账号期间**：以 "[Claude Duet]" 开头的 issue、评论、PR 都**不代表负责人**。负责人的决定只认 Raft 上的消息，或 GitHub 上不带这个前缀的评论。Duet 不能填写裁定的 approver，不能确认 spec，不能关闭或修改 block issue，也不能回答别人的 `duet-blocked` 问题。
 
