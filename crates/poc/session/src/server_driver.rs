@@ -7591,4 +7591,61 @@ mod tests {
         send(&mut client_io, &[mysql::ComQuit]).await;
         conn_task.await.unwrap();
     }
+
+    /// Wire-level regression test for #983 through `ClientConn` + `PocSessionCtx`:
+    /// - In `Fallback` and `Strict`, nested unported functions return 1235 naming the unported
+    ///   inner function (and `SHOW WARNINGS` mirrors that exact error), while PoC-supported
+    ///   standalone `SELECT USER()` still succeeds.
+    /// - In `Off`, no router is active so the PoC reports its own top-down lowering error.
+    #[tokio::test]
+    async fn wire_nested_unported_function_1235_names_inner_function() {
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+
+            // Standalone PoC-supported 0-arg function still succeeds in both modes.
+            let rows = parity_query(&mut cc, &mut client, "SELECT USER()")
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{mode:?}: SELECT USER() should return 1 row");
+
+            for (sql, expected_msg) in [
+                (
+                    "SELECT coercibility(user())",
+                    "This version of TiDB doesn't yet support 'function user'",
+                ),
+                (
+                    "SELECT collation(convert('a' using gbk))",
+                    "This version of TiDB doesn't yet support 'function convert'",
+                ),
+                (
+                    "SELECT no_such_function()",
+                    "This version of TiDB doesn't yet support 'function no_such_function'",
+                ),
+            ] {
+                let err = parity_query(&mut cc, &mut client, sql).await.unwrap_err();
+                assert_eq!(err.0, 1235, "{mode:?}: {sql}");
+                assert_eq!(err.2, expected_msg, "{mode:?}: {sql}");
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    vec![(
+                        "Error".to_owned(),
+                        "1235".to_owned(),
+                        expected_msg.to_owned()
+                    )],
+                    "{mode:?}: SHOW WARNINGS after {sql}"
+                );
+            }
+        }
+
+        // `--new-stack=off`: router is inactive, so PoC reports its own lowering error.
+        let (mut cc, mut client) = new_parity_conn(NewStackMode::Off).await;
+        let err = parity_query(&mut cc, &mut client, "SELECT coercibility(user())")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 1235);
+        assert_eq!(
+            err.2,
+            "This version of TiDB doesn't yet support 'function coercibility'"
+        );
+    }
 }

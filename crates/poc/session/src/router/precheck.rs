@@ -32,25 +32,47 @@ pub(super) fn query_of(stmt: &Stmt, allow_params: bool) -> Option<QueryStmt<'_>>
     }
 }
 
+/// Result of a failed step 1–2 precheck: the routing [`super::Reason`] plus, when the AST
+/// precheck rejected an unported function call, that function's normalized lowercase name
+/// so PoC 1235 refusals can attribute the error to the actual unported function (#983).
+pub(super) struct Reject {
+    pub reason: super::Reason,
+    pub unported_fn: Option<String>,
+}
+
+impl Reject {
+    pub(super) fn reason(reason: super::Reason) -> Self {
+        Self {
+            reason,
+            unported_fn: None,
+        }
+    }
+
+    fn ast(msg: &'static str, unported_fn: Option<String>) -> Self {
+        Self {
+            reason: super::Reason::Ast(msg),
+            unported_fn,
+        }
+    }
+}
+
 /// Step 2: why `q` is not a VS1/D09.5 shape, or `Ok`. `allow_params`: `?` is allowed
 /// (prepared statements); in `COM_QUERY` it is left to the PoC, which reports Go's 1064.
-pub(super) fn ast_precheck(q: QueryStmt<'_>, allow_params: bool) -> Result<(), &'static str> {
-    let mut v = Walker {
-        allow_params,
-        in_subquery: 0,
-        has_subquery: false,
-        reads_tidb_current_ts: false,
+pub(super) fn ast_precheck(q: QueryStmt<'_>, allow_params: bool) -> Result<(), Reject> {
+    let mut v = Walker::new(allow_params);
+    let res = match q {
+        QueryStmt::Select(sel) => ast_precheck_inner(sel, false, &mut v),
+        QueryStmt::SetOpr(set) => set_opr_precheck_stmt(set, &mut v),
     };
-    match q {
-        QueryStmt::Select(sel) => ast_precheck_inner(sel, false, &mut v)?,
-        QueryStmt::SetOpr(set) => set_opr_precheck_stmt(set, &mut v)?,
-    }
+    v.check(res)?;
     // Lazy statement read-TS resolution in `Session` retries planning after activating the
     // transaction when an uncorrelated subquery reads TiKV; any `@@tidb_current_ts` evaluated
     // before that subquery would see a non-zero TS instead of Go's 0. Keep the combination on
     // the PoC so results stay identical to Go.
     if v.has_subquery && v.reads_tidb_current_ts {
-        return Err("tidb_current_ts with subquery");
+        return Err(Reject::reason(super::Reason::Ast(
+            "tidb_current_ts with subquery",
+        )));
     }
     Ok(())
 }
@@ -185,27 +207,22 @@ pub(super) fn show_precheck(
     show: &tidb_parser::ast::ShowStmt,
     allow_params: bool,
     current_db: &str,
-) -> Result<(), super::Reason> {
+) -> Result<(), Reject> {
     use tidb_parser::ast::ShowStmtType as T;
     if allow_params {
-        return Err(super::Reason::Kind);
+        return Err(Reject::reason(super::Reason::Kind));
     }
     if show.unported.is_some() {
-        return Err(super::Reason::Ast("unported syntax"));
+        return Err(Reject::reason(super::Reason::Ast("unported syntax")));
     }
     if show.tp == T::Variables
         || (matches!(show.tp, T::Warnings | T::Errors) && !show.count_warnings_or_errors)
     {
-        return Err(super::Reason::Kind);
+        return Err(Reject::reason(super::Reason::Kind));
     }
-    let mut v = Walker {
-        allow_params: false,
-        in_subquery: 0,
-        has_subquery: false,
-        reads_tidb_current_ts: false,
-    };
+    let mut v = Walker::new(false);
     if let Some(t) = &show.table {
-        table_name(t).map_err(super::Reason::Ast)?;
+        table_name(t).map_err(|msg| Reject::reason(super::Reason::Ast(msg)))?;
         if matches!(
             show.tp,
             T::Columns
@@ -225,24 +242,30 @@ pub(super) fn show_precheck(
             if schema.eq_ignore_ascii_case("information_schema")
                 && tidb_infoschema::memtables::is_unported_information_schema_table(&t.name.o)
             {
-                return Err(super::Reason::Blocked("D06.6".to_owned()));
+                return Err(Reject::reason(super::Reason::Blocked("D06.6".to_owned())));
             }
         }
     }
     if let Some(pat) = &show.pattern {
-        v.expr(pat).map_err(super::Reason::Ast)?;
+        let res = v.expr(pat);
+        v.check(res)?;
     }
     if let Some(w) = &show.where_ {
-        v.expr(w).map_err(super::Reason::Ast)?;
+        let res = v.expr(w);
+        v.check(res)?;
     }
     if let Some(l) = &show.limit {
-        v.expr(&l.count).map_err(super::Reason::Ast)?;
+        let res = v.expr(&l.count);
+        v.check(res)?;
         if let Some(o) = &l.offset {
-            v.expr(o).map_err(super::Reason::Ast)?;
+            let res = v.expr(o);
+            v.check(res)?;
         }
     }
     if v.has_subquery && v.reads_tidb_current_ts {
-        return Err(super::Reason::Ast("tidb_current_ts with subquery"));
+        return Err(Reject::reason(super::Reason::Ast(
+            "tidb_current_ts with subquery",
+        )));
     }
     Ok(())
 }
@@ -255,7 +278,7 @@ pub(super) fn show_precheck(
 pub(super) fn set_precheck(
     set: &tidb_parser::ast::SetStmt,
     _allow_params: bool,
-) -> Result<(), super::Reason> {
+) -> Result<(), Reject> {
     if set.variables.is_empty()
         || set.variables.iter().any(|v| {
             v.is_system
@@ -264,23 +287,21 @@ pub(super) fn set_precheck(
                 || v.name == tidb_parser::ast::SET_CHARSET
         })
     {
-        return Err(super::Reason::Kind);
+        return Err(Reject::reason(super::Reason::Kind));
     }
     // Admit `?` on the new stack for pure user-variable `SET`: the PoC rejects user variables
     // with 1235 before checking parameter markers, whereas the new stack's ported preprocessor
     // returns Go's exact 1149 (`syntax error, unexpected '?'`) in COM_QUERY and binds `?` in
     // COM_STMT_PREPARE.
-    let mut v = Walker {
-        allow_params: true,
-        in_subquery: 0,
-        has_subquery: false,
-        reads_tidb_current_ts: false,
-    };
+    let mut v = Walker::new(true);
     for assign in &set.variables {
-        v.expr(&assign.value).map_err(super::Reason::Ast)?;
+        let res = v.expr(&assign.value);
+        v.check(res)?;
     }
     if v.has_subquery && v.reads_tidb_current_ts {
-        return Err(super::Reason::Ast("tidb_current_ts with subquery"));
+        return Err(Reject::reason(super::Reason::Ast(
+            "tidb_current_ts with subquery",
+        )));
     }
     Ok(())
 }
@@ -290,25 +311,21 @@ pub(super) fn set_precheck(
 /// Unported inner statements (DML/DDL) stop at `PrepareExec::next` before registering a
 /// prepared statement (`id == 0`), resetting `executor_opened = false` for clean pre-open
 /// `Blocked` handling.
-pub(super) fn prepare_precheck(prep: &tidb_parser::ast::PrepareStmt) -> Result<(), super::Reason> {
+pub(super) fn prepare_precheck(prep: &tidb_parser::ast::PrepareStmt) -> Result<(), Reject> {
     if let Some(var) = &prep.sql_var
         && (var.is_system || var.value.is_some())
     {
-        return Err(super::Reason::Ast("variable"));
+        return Err(Reject::reason(super::Reason::Ast("variable")));
     }
     Ok(())
 }
 
 /// Step 1–2 for text-protocol `EXECUTE <name> [USING @v1, ...]`.
-pub(super) fn execute_precheck(exec: &tidb_parser::ast::ExecuteStmt) -> Result<(), super::Reason> {
-    let mut v = Walker {
-        allow_params: false,
-        in_subquery: 0,
-        has_subquery: false,
-        reads_tidb_current_ts: false,
-    };
+pub(super) fn execute_precheck(exec: &tidb_parser::ast::ExecuteStmt) -> Result<(), Reject> {
+    let mut v = Walker::new(false);
     for expr in &exec.using_vars {
-        v.expr(expr).map_err(super::Reason::Ast)?;
+        let res = v.expr(expr);
+        v.check(res)?;
     }
     Ok(())
 }
@@ -316,13 +333,10 @@ pub(super) fn execute_precheck(exec: &tidb_parser::ast::ExecuteStmt) -> Result<(
 /// Guards prepared inner statements against retry-unsafe subquery shapes (`@var := ...` inside a
 /// subquery body, or `@@tidb_current_ts` paired with a subquery) and unported `SHOW` / `SET` /
 /// set-operation shapes when executed via text-protocol `EXECUTE`.
-pub(super) fn check_prepared_inner_stmt(
-    stmt: &Stmt,
-    current_db: &str,
-) -> Result<(), super::Reason> {
+pub(super) fn check_prepared_inner_stmt(stmt: &Stmt, current_db: &str) -> Result<(), Reject> {
     match stmt {
-        Stmt::Select(sel) => ast_precheck(QueryStmt::Select(sel), true).map_err(super::Reason::Ast),
-        Stmt::SetOpr(set) => ast_precheck(QueryStmt::SetOpr(set), true).map_err(super::Reason::Ast),
+        Stmt::Select(sel) => ast_precheck(QueryStmt::Select(sel), true),
+        Stmt::SetOpr(set) => ast_precheck(QueryStmt::SetOpr(set), true),
         Stmt::Set(set) => set_precheck(set, true),
         Stmt::Show(show) => show_precheck(show, true, current_db),
         Stmt::Explain(ex) => check_prepared_inner_stmt(&ex.stmt, current_db),
@@ -382,9 +396,24 @@ struct Walker {
     in_subquery: usize,
     has_subquery: bool,
     reads_tidb_current_ts: bool,
+    unported_fn: Option<String>,
 }
 
 impl Walker {
+    fn new(allow_params: bool) -> Self {
+        Self {
+            allow_params,
+            in_subquery: 0,
+            has_subquery: false,
+            reads_tidb_current_ts: false,
+            unported_fn: None,
+        }
+    }
+
+    fn check(&mut self, res: Result<(), &'static str>) -> Result<(), Reject> {
+        res.map_err(|msg| Reject::ast(msg, self.unported_fn.take()))
+    }
+
     fn exprs<'a>(&mut self, es: impl IntoIterator<Item = &'a Expr>) -> Result<(), &'static str> {
         es.into_iter().try_for_each(|e| self.expr(e))
     }
@@ -433,6 +462,7 @@ impl Walker {
             Expr::FuncCall(f) => {
                 let name = f.fn_name.l();
                 if tidb_expression::builtin_registry::function_class(&name).is_none() {
+                    self.unported_fn = Some(name);
                     return Err("function not ported");
                 }
                 if name == "tidb_current_tso" {

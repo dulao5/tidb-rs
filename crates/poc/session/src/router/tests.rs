@@ -61,6 +61,8 @@ struct FakePoc {
     show_warnings_enabled: bool,
     /// PoC statement warnings (used by `SHOW WARNINGS` and `append_error_warning`).
     warnings: Vec<tidb_base::contextutil::SQLWarn>,
+    /// Optional error returned by `FakePoc::run` / `FakePoc::execute` for `SELECT` statements.
+    select_err: Option<SqlError>,
 }
 
 fn col(name: &str) -> ColumnDef {
@@ -132,15 +134,20 @@ impl PocEngine for FakePoc {
                 Statement::Select(_) => {
                     self.log.push("run select".into());
                     self.last_run = Some(lowered.clone());
+                    if let Some(err) = &self.select_err {
+                        return Err(err.clone());
+                    }
                     Ok(self.result_set())
                 }
                 Statement::Set(assignments) => {
                     self.log.push("run set".into());
                     self.set_applied = 0;
                     for a in assignments {
-                        // Like the PoC: an assignment it rejects ends the statement, and the
-                        // ones before it stay applied (it rejects `tidb_txn_mode`, a variable
-                        // whose `SET` stays fenced).
+                        // Like the PoC: user variables and fenced system variables (`tidb_txn_mode`)
+                        // are rejected with 1235, and assignments before the failing one stay applied.
+                        if matches!(a, SetAssignment::UserVar { .. }) {
+                            return Err(SqlError::not_supported("user variables"));
+                        }
                         if let SetAssignment::SysVar { name, .. } = a
                             && name == "tidb_txn_mode"
                         {
@@ -204,6 +211,9 @@ impl PocEngine for FakePoc {
             }
             if !self.prepared.contains_key(&stmt_id) {
                 return Err(SqlError::unknown_stmt(stmt_id, "stmt_execute"));
+            }
+            if let Some(err) = &self.select_err {
+                return Err(err.clone());
             }
             Ok(self.result_set())
         })
@@ -8208,6 +8218,283 @@ fn set_var_hint_warning_counts_of_imported_corpus() {
                 r.last_stmt().warning_count,
                 i64::try_from(shown.len()).unwrap(),
                 "{mode:?}: {sql}"
+            );
+        }
+    }
+}
+
+/// Nested unported functions rejected by `ast_precheck` (issue #983): the 1235 error must name
+/// the actual unported inner function rather than an already-ported outer function or a PoC
+/// lowering gap, while preserving routing (still `Route::Poc(Reason::Ast("function not ported"))`,
+/// no new-stack execution, PoC-supported 0-arg functions still succeed, non-1235 and Go-ported
+/// 1235 errors stay untouched).
+#[test]
+fn nested_unported_function_1235_names_inner_function() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        // 1. Nested unported functions in COM_QUERY (buffered) across SELECT / EXPLAIN / SET / SHOW.
+        let cases = [
+            ("SELECT coercibility(user())", "function user"),
+            ("SELECT coercibility(USER())", "function user"),
+            (
+                "SELECT collation(convert('a' using gbk))",
+                "function convert",
+            ),
+            (
+                "SELECT coercibility(lower(json_object('a', 1)))",
+                "function json_object",
+            ),
+            ("SELECT coercibility(1 + user())", "function user"),
+            ("EXPLAIN SELECT coercibility(user())", "function user"),
+            ("SET @v = coercibility(user())", "function user"),
+            (
+                "SHOW TABLES WHERE coercibility(user()) = 1",
+                "function user",
+            ),
+        ];
+        for (sql, expected_what) in cases {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+
+            // Routing result is unchanged: precheck still returns Reason::Ast("function not ported").
+            let stmt = parse(sql);
+            assert_eq!(
+                r.route(&stmt, &p, false),
+                Route::Poc(Reason::Ast("function not ported")),
+                "{mode:?}: {sql}"
+            );
+
+            let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: {sql}: {err:?}");
+            assert_eq!(
+                err.message,
+                format!("This version of TiDB doesn't yet support '{expected_what}'"),
+                "{mode:?}: {sql}"
+            );
+            assert_eq!(
+                r.new_stack().executed_stmts(),
+                0,
+                "{mode:?}: must not execute on new stack: {sql}"
+            );
+        }
+
+        // 2. Streaming COM_QUERY path produces the exact same 1235 attribution.
+        {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+            let sql = "SELECT coercibility(user())";
+            let stmt = parse(sql);
+            let qstmt = tidb_server::driver::QueryStmt {
+                node: Box::new(stmt),
+                raw_sql: sql.to_owned(),
+                orig_bytes: sql.as_bytes().to_vec(),
+                client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
+            };
+            let outcome = rt.block_on(r.try_query_streaming(
+                &mut p,
+                qstmt,
+                None,
+                Duration::ZERO,
+                Duration::ZERO,
+            ));
+            let StreamingOutcome::Poc(Err(err)) = outcome else {
+                panic!("{mode:?}: expected StreamingOutcome::Poc(Err(..))");
+            };
+            assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
+            assert_eq!(
+                err.message, "This version of TiDB doesn't yet support 'function user'",
+                "{mode:?}: streaming path"
+            );
+            assert_eq!(r.new_stack().executed_stmts(), 0);
+        }
+
+        // 3. PoC-supported 0-arg functions (e.g. SELECT USER()) still route to PoC and succeed;
+        //    PoC-rejected 0-arg unported functions (e.g. SELECT no_such_function()) attribute their
+        //    PoC 1235 to the function name; non-1235 and Go-ported 1235 errors stay untouched.
+        {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+            assert!(
+                rt.block_on(r.query(&mut p, "SELECT USER()")).is_ok(),
+                "{mode:?}: PoC-supported SELECT USER() must still succeed"
+            );
+
+            // PoC-originated 1235 (`source_err: None`) from `poc.run` is attributed to the function.
+            p.select_err = Some(SqlError::not_supported(
+                "this expression in a SELECT without FROM",
+            ));
+            let err = rt
+                .block_on(r.query(&mut p, "SELECT no_such_function()"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235);
+            assert_eq!(
+                err.message, "This version of TiDB doesn't yet support 'function no_such_function'",
+                "{mode:?}: PoC 1235 from poc.run"
+            );
+
+            // Non-1235 error from PoC is preserved untouched.
+            p.select_err = Some(SqlError::new(1146, "Table 'test.t' doesn't exist"));
+            let err = rt
+                .block_on(r.query(&mut p, "SELECT no_such_function() FROM t"))
+                .unwrap_err();
+            assert_eq!(err.code, 1146);
+            assert_eq!(err.message, "Table 'test.t' doesn't exist");
+
+            // Go-ported 1235 (`source_err: Some(..)`) is preserved untouched.
+            let go_1235 = tidb_base::dbterror::plannererrors::ErrNotSupportedYet
+                .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from("go-ported feature")]);
+            p.select_err = Some(sql_error(&go_1235));
+            let err = rt
+                .block_on(r.query(&mut p, "SELECT no_such_function()"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235);
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'go-ported feature'"
+            );
+            assert!(err.source_err.is_some());
+        }
+
+        // 4. Non-function AST precheck rejections keep PoC's original 1235 message.
+        {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+            let err = rt
+                .block_on(r.query(&mut p, "SELECT row_number() OVER () FROM t"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235);
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'this expression'"
+            );
+            let err = rt
+                .block_on(r.query(&mut p, "SELECT c FROM t FOR UPDATE"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235);
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'locking reads (FOR UPDATE/SHARE)'"
+            );
+        }
+
+        // 5. Binary COM_STMT_PREPARE and COM_STMT_EXECUTE paths.
+        {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+
+            let err = rt
+                .block_on(r.prepare(&mut p, 1, "SELECT coercibility(user())"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE");
+            assert_eq!(
+                err.message, "This version of TiDB doesn't yet support 'function user'",
+                "{mode:?}: COM_STMT_PREPARE"
+            );
+
+            // 0-arg unported function prepared on PoC succeeds at PREPARE; PoC 1235 at EXECUTE
+            // attributes the refusal to the unported function.
+            rt.block_on(r.prepare(&mut p, 2, "SELECT no_such_function()"))
+                .unwrap();
+            assert_eq!(
+                r.owner(2),
+                Some(&Owner::Poc(Reason::Ast("function not ported")))
+            );
+            p.select_err = Some(SqlError::not_supported(
+                "this expression in a SELECT without FROM",
+            ));
+            let err = rt.block_on(r.execute(&mut p, 2, vec![])).unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_EXECUTE");
+            assert_eq!(
+                err.message, "This version of TiDB doesn't yet support 'function no_such_function'",
+                "{mode:?}: COM_STMT_EXECUTE"
+            );
+        }
+
+        // 6. Binary COM_STMT_PREPARE for CONVERT(... USING ...) and PoC-supported SELECT DATABASE().
+        {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+
+            let err = rt
+                .block_on(r.prepare(&mut p, 1, "SELECT collation(convert('a' using gbk))"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE convert");
+            assert_eq!(
+                err.message, "This version of TiDB doesn't yet support 'function convert'",
+                "{mode:?}: COM_STMT_PREPARE convert"
+            );
+
+            // PoC-supported 0-arg function still prepares and executes on PoC cleanly.
+            rt.block_on(r.prepare(&mut p, 2, "SELECT DATABASE()"))
+                .unwrap();
+            assert_eq!(
+                r.owner(2),
+                Some(&Owner::Poc(Reason::Ast("function not ported")))
+            );
+            assert!(rt.block_on(r.execute(&mut p, 2, vec![])).is_ok());
+        }
+
+        // 7. Inside an active new-stack transaction, 1235 on COM_QUERY, COM_STMT_PREPARE, and
+        //    COM_STMT_EXECUTE (Owner::Poc) names the inner unported function and keeps the txn
+        //    intact without falling back to PoC.
+        {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let new = NewSession::new_with_empty_store(compiled_defaults_cache());
+            let mut r = Router::new(mode, Box::new(new), &p.values());
+
+            // Prepare a PoC-owned 0-arg unported function before BEGIN.
+            rt.block_on(r.prepare(&mut p, 1, "SELECT no_such_function()"))
+                .unwrap();
+            assert_eq!(
+                r.owner(1),
+                Some(&Owner::Poc(Reason::Ast("function not ported")))
+            );
+
+            rt.block_on(r.query(&mut p, "BEGIN")).unwrap();
+            assert!(r.new_stack().session().vars().in_txn());
+
+            let err = rt
+                .block_on(r.query(&mut p, "SELECT coercibility(user())"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: in_new_txn query");
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'function user inside an active read-only transaction on the new stack'",
+                "{mode:?}: in_new_txn query"
+            );
+
+            let err = rt
+                .block_on(r.prepare(&mut p, 2, "SELECT coercibility(user())"))
+                .unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: in_new_txn prepare");
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'function user inside an active read-only transaction on the new stack'",
+                "{mode:?}: in_new_txn prepare"
+            );
+
+            let err = rt.block_on(r.execute(&mut p, 1, vec![])).unwrap_err();
+            assert_eq!(err.code, 1235, "{mode:?}: in_new_txn execute");
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'function no_such_function inside an active read-only transaction on the new stack'",
+                "{mode:?}: in_new_txn execute"
+            );
+            assert!(
+                r.new_stack().session().vars().in_txn(),
+                "{mode:?}: active txn must remain intact"
             );
         }
     }
