@@ -1401,8 +1401,10 @@ impl ExecStmt {
             sctx.get_session_vars_mut().set_prev_stmt_digest("");
             return;
         }
-        // Ignore `PREPARE` statements, but record `EXECUTE` statements: PREPARE is an
-        // unported statement in the Rust AST, which does not run on the new stack.
+        // Ignore `PREPARE` statements, but record `EXECUTE` statements.
+        if matches!(self.stmt_node.as_deref(), Some(ast::Stmt::Prepare(_))) {
+            return;
+        }
 
         // Make sure StmtType is filled even if succ is false.
         if sctx.get_session_vars().stmt_ctx().stmt_type().is_empty() {
@@ -1743,16 +1745,36 @@ fn encoded_plan_of(
         writes.encoded_plan = Some(encoded_plan.clone());
     }
     if gen_hint {
-        // Original SQL comment hints (stmtCtx.OriginalTableHints) are always empty while
-        // non-empty comment hints stop at the D13.3 planner hint-consumption boundary
-        // (parse_stmt_hints / QBHintHandler; D14.2 spec §6.4).
-        let hints = match flat.as_deref() {
+        let mut hints = match flat.as_deref() {
             Some(flat) => tidb_planner::core::hint_utils::gen_hints_from_flat_plan(
                 sctx.get_session_vars(),
                 flat,
             ),
             None => Vec::new(),
         };
+        for table_hint in &sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .stmt_hints
+            .original_table_hints
+        {
+            // some hints like 'memory_quota' cannot be extracted from the PhysicalPlan directly,
+            // so we have to iterate all hints from the customer and keep some other necessary hints.
+            match table_hint.hint_name.l.as_str() {
+                tidb_planner::hint::hint::HintMemoryQuota
+                | tidb_planner::hint::hint::HintUseToja
+                | tidb_planner::hint::hint::HintNoIndexMerge
+                | tidb_planner::hint::hint::HintMaxExecutionTime
+                | tidb_planner::hint::hint::HintIgnoreIndex
+                | tidb_planner::hint::hint::HintReadFromStorage
+                | tidb_planner::hint::hint::HintMerge
+                | tidb_planner::hint::hint::HintSemiJoinRewrite
+                | tidb_planner::hint::hint::HintNoDecorrelate => {
+                    hints.push(table_hint.clone());
+                }
+                _ => {}
+            }
+        }
         hint_str = tidb_planner::hint::restore_optimizer_hints(&hints);
         writes.plan_hint = Some(hint_str.clone());
     }

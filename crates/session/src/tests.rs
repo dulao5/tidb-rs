@@ -7239,6 +7239,134 @@ fn plan_hint_column_is_read_back_from_statements_summary() {
     }
 }
 
+/// Regression test (#878, Go `pkg/executor/adapter.go:getEncodedPlan`): `statements_summary.PLAN_HINT`
+/// appends Go's 9 preserved `OriginalTableHints` (`memory_quota`, `use_toja`, `no_index_merge`,
+/// `max_execution_time`, `ignore_index`, `read_from_storage`, `merge`, `semi_join_rewrite`,
+/// `no_decorrelate`) after `GenHintsFromFlatPlan`, and omits non-preserved hints such as
+/// `agg_to_cop` unless generated from the flat plan.
+#[test]
+fn plan_hint_preserves_original_table_hints_in_statements_summary() {
+    use tidb_parser::auth::UserIdentity;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "StmtSummaryOrigHints".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    // Include all 9 preserved hints plus a non-preserved hint (`AGG_TO_COP()`) that does not
+    // apply to this query's flat plan.
+    let sql = "SELECT /*+ MEMORY_QUOTA(1024 MB) USE_TOJA(TRUE) NO_INDEX_MERGE() \
+               MAX_EXECUTION_TIME(5000) IGNORE_INDEX(sbtest1, k_1) \
+               READ_FROM_STORAGE(TIKV[sbtest1]) MERGE() SEMI_JOIN_REWRITE() \
+               NO_DECORRELATE() AGG_TO_COP() */ c \
+               FROM test.sbtest1 WHERE id BETWEEN 1 AND 10";
+    let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .expect("record set");
+    drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+
+    let (plan_hint, hint_set) = {
+        let (h, set) = s.vars().stmt_ctx().get_plan_hint();
+        (h.to_owned(), set)
+    };
+    assert!(hint_set);
+    for expected in [
+        "memory_quota(1024 mb)",
+        "use_toja(true)",
+        "no_index_merge()",
+        "max_execution_time(5000)",
+        "ignore_index(`sbtest1` `k_1`)",
+        "read_from_storage(tikv[`sbtest1`])",
+        "merge()",
+        "semi_join_rewrite()",
+        "no_decorrelate()",
+    ] {
+        assert!(
+            plan_hint.contains(expected),
+            "PLAN_HINT missing preserved original hint `{expected}`: {plan_hint:?}"
+        );
+    }
+    assert!(
+        !plan_hint.contains("agg_to_cop"),
+        "non-preserved hint `agg_to_cop` must not be copied directly from OriginalTableHints: {plan_hint:?}"
+    );
+
+    let query = "SELECT PLAN_HINT FROM information_schema.statements_summary \
+                 WHERE SCHEMA_NAME = 'stmtsummaryorighints'";
+    let mut rs = block_on(s.execute_stmt(parse(query), query))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("record set");
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(rows, vec![vec![plan_hint.to_owned()]]);
+}
+
+/// Regression test (#878, Go `pkg/executor/adapter.go:SummaryStmt`): text-protocol `PREPARE`
+/// statements are ignored by `statements_summary`, while `EXECUTE` statements are recorded.
+#[test]
+fn summary_stmt_skips_prepare_and_records_execute() {
+    use tidb_parser::auth::UserIdentity;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.vars_mut().current_db = "StmtSummarySkipPrepare".to_owned();
+    s.core.sctx.vars.user = Some(UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    let prep_sql = "PREPARE s_skip FROM 'SELECT 1'";
+    assert!(
+        block_on(s.execute_stmt(parse(prep_sql), prep_sql))
+            .unwrap_or_else(|e| panic!("{prep_sql}: {e}"))
+            .is_none()
+    );
+
+    let exec_sql = "EXECUTE s_skip";
+    let mut rs = block_on(s.execute_stmt(parse(exec_sql), exec_sql))
+        .unwrap_or_else(|e| panic!("{exec_sql}: {e}"))
+        .expect("record set");
+    let exec_rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert_eq!(exec_rows, vec![vec!["1".to_owned()]]);
+
+    let query = "SELECT STMT_TYPE, DIGEST_TEXT FROM information_schema.statements_summary \
+                 WHERE SCHEMA_NAME = 'stmtsummaryskipprepare' \
+                 ORDER BY STMT_TYPE, DIGEST_TEXT";
+    let mut rs = block_on(s.execute_stmt(parse(query), query))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("record set");
+    let rows = drain_text(&mut s, &mut rs);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(
+        !rows.iter().any(|r| r[0].eq_ignore_ascii_case("Prepare")),
+        "PREPARE must not be recorded in statements_summary, got: {rows:?}"
+    );
+    assert_eq!(
+        rows,
+        vec![vec!["Select".to_owned(), "select ?".to_owned()]],
+        "EXECUTE should be recorded in statements_summary"
+    );
+}
+
 /// Runs prepared statement `stmt_id` with `params` to the end; returns `FoundInPlanCache`
 /// and the plan digest the statement context recorded.
 fn execute_params_to_end(
