@@ -4825,7 +4825,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/dulao5/client-rust.git?rev=f6e3901a2d97f70434d604de42b2edafdf306709#f6e3901a2d97f70434d604de42b2edafdf306709"
+source = "git+https://github.com/dulao5/client-rust.git?rev=5a09cccebdaffc0d55eef2cff0a2e557e10c2eb4#5a09cccebdaffc0d55eef2cff0a2e557e10c2eb4"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -4833,6 +4833,9 @@ dependencies = [
  "either",
  "fail 0.4.0",
  "futures",
+ "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "lazy_static",
  "log",
@@ -4841,6 +4844,9 @@ dependencies = [
  "prost",
  "rand 0.8.8",
  "regex",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "semver 1.0.28",
  "serde",
  "serde_derive",
@@ -4849,6 +4855,7 @@ dependencies = [
  "take_mut",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tonic",
 ]
 
