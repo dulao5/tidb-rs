@@ -131,6 +131,9 @@ RESULT_DIRS = {
 # Accepted integration-test mismatches (tidb-rs bugs with an issue, nondeterministic results),
 # keyed by "test:line": not RED, reported as known. --it-expected overrides the path.
 IT_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "integrationtest-expected.json")
+# Plan stability baseline for tidb-rs (--new-stack=strict) on TPC-H 22, TPC-C and sysbench
+# (#856, ROADMAP §7.2 layer 3). --plan-baseline overrides the path.
+PLAN_STABILITY_BASELINE = plan_match.DEFAULT_BASELINE
 # The imported differential corpus (tools/ab/workloads/imported, #1006) in the ab part: tidb-ab
 # out-dirs ab-imported-selfcheck-<workload> (Go against Go) and ab-imported-<workload> (against
 # tidb-rs with --new-stack=fallback). Accepted mismatches of the second, per workload and keyed by
@@ -1374,6 +1377,97 @@ def section_plan_match(cur, prev, lines, top=10):
     lines.append("")
 
 
+def plan_stability(cur_pm, baseline):
+    """Compare benchmark workloads in `cur_pm` against `plan-stability-baseline.json` (#856)."""
+    if not cur_pm or not (baseline or {}).get("workloads"):
+        return {}
+    return plan_match.stability_of(list(cur_pm.values()), baseline)
+
+
+def plan_stability_warnings(cur_ps):
+    """One concise REGRESSED line per benchmark workload whose plans drifted from baseline."""
+    out = []
+    for w, r in sorted(cur_ps.items()):
+        if not r.get("changed_count"):
+            continue
+        bits = []
+        for k in ("changed", "added", "missing"):
+            n = len(r.get(k) or [])
+            if n:
+                bits.append(f"{n} {k}")
+        out.append(f"plan stability ({w}): {', '.join(bits)} against tools/weekly/plan-stability-baseline.json")
+    return out
+
+
+def plan_stability_summary(cur_ps):
+    """plan-stability.json next to --out: drift summary and changed SQL digests per workload."""
+    return {
+        w: {
+            "part": r.get("part"),
+            "baseline_digests": r.get("baseline_digests"),
+            "unchanged": r.get("unchanged"),
+            "subset_count": r.get("subset_count", 0),
+            "changed_count": r.get("changed_count"),
+            "excluded": r.get("excluded"),
+            "excluded_passed": r.get("excluded_passed", r.get("excluded")),
+            "subset": r.get("subset") or [],
+            "changed": r.get("changed"),
+            "added": r.get("added"),
+            "missing": r.get("missing"),
+        }
+        for w, r in sorted(cur_ps.items())
+    }
+
+
+def section_plan_stability(cur_ps, lines, top=20):
+    """Plan stability against the repository baseline (ROADMAP §7.2 layer 3, #856)."""
+    lines.append("## Plan stability: new stack against repository baseline\n")
+    if not cur_ps:
+        lines.append("_No plan-stability comparison in this run._\n")
+        return
+    lines.append("Compares `tidb-rs` (`--new-stack=strict`) plan digest sets on TPC-H, TPC-C and "
+                 "sysbench against `tools/weekly/plan-stability-baseline.json` (#856). "
+                 "Each entry stores the known plan set for a SQL digest: a non-empty subset is "
+                 "informational (`subset`), while a plan outside the baseline set, an empty "
+                 "new-stack plan set, or an added/missing SQL digest raises `REGRESSED`.\n")
+    lines.append("| workload | part | baseline SQL digests | exact | subset | changed | added | missing | excluded |")
+    lines.append("|---|---|--:|--:|--:|--:|--:|--:|--:|")
+    for w, r in sorted(cur_ps.items()):
+        lines.append(f"| {w} | {r.get('part')} | {r.get('baseline_digests')} | {r.get('unchanged')} | "
+                     f"{r.get('subset_count', 0)} | {len(r.get('changed') or [])} | "
+                     f"{len(r.get('added') or [])} | {len(r.get('missing') or [])} | "
+                     f"{r.get('excluded', 0)} |")
+    lines.append("")
+    drifts = []
+    for w, r in sorted(cur_ps.items()):
+        for item in r.get("changed") or []:
+            drifts.append((w, "changed", item["sql_digest"], item.get("text", ""),
+                           item.get("baseline") or [], item.get("current") or []))
+        for item in r.get("added") or []:
+            drifts.append((w, "added", item["sql_digest"], item.get("text", ""),
+                           [], item.get("current") or []))
+        for item in r.get("missing") or []:
+            drifts.append((w, "missing", item["sql_digest"], item.get("text", ""),
+                           item.get("baseline") or [], []))
+    if drifts:
+        lines.append("| workload | change | SQL digest | statement | baseline plans | current plans |")
+        lines.append("|---|---|---|---|---|---|")
+        for w, kind, dg, text, base_ps, cur_ps_list in drifts[:top]:
+            t = text[:100].replace("|", "\\|")
+            b_str = ", ".join(f"`{p[:12]}`" for p in base_ps) or "—"
+            c_str = ", ".join(f"`{p[:12]}`" for p in cur_ps_list) or "—"
+            lines.append(f"| {w} | {kind} | `{dg[:12]}` | `` {t} `` | {b_str} | {c_str} |")
+        if len(drifts) > top:
+            lines.append(f"\n{len(drifts) - top} more in `plan-stability.json`.")
+        lines.append("\nRefresh from the weekly CI `part-*` artifacts after explaining the plan "
+                     "change in the PR body (merges new plans without dropping known alternates; "
+                     "edit the entry manually to retire an obsolete plan): "
+                     "`gh run download <run-id> -n part-tpch -n part-tpcc -n part-ab -D /tmp/weekly && "
+                     "python3 tools/weekly/plan_match.py baseline --in /tmp/weekly --merge "
+                     "--baseline tools/weekly/plan-stability-baseline.json "
+                     "--out tools/weekly/plan-stability-baseline.json`.\n")
+
+
 # The slow-log & statements-summary comparison every run of these parts must write
 # (slowlog-match-<workload>.json).
 SLOWLOG_MATCH_REQUIRED = PLAN_MATCH_REQUIRED
@@ -1974,6 +2068,8 @@ def main():
     ap.add_argument("--it-expected", help=f"accepted integration-test mismatches (default {IT_EXPECTED})")
     ap.add_argument("--imported-expected",
                     help=f"accepted mismatches of the imported corpus (default {IMPORTED_EXPECTED})")
+    ap.add_argument("--plan-baseline", default=PLAN_STABILITY_BASELINE,
+                    help=f"plan stability baseline (default {PLAN_STABILITY_BASELINE})")
     ap.add_argument("--rulings", default=check_rulings.LEDGER, help="the divergence ledger")
     ap.add_argument("--rulings-history", help="earlier full runs' rulings-run.tsv, one sub-directory "
                     "per run, newest first by name")
@@ -2132,6 +2228,10 @@ def main():
         base_regressed += census_regressions(census_totals(cen_rows), base_cen)
     # An expired cosmetic ruling (still firing or not) is a warning: yellow, not a pass.
     regressed += [f"divergence ledger: {w}" for w in rl_warnings]
+    # Plan stability against the repository baseline (#856, ROADMAP §7.2 layer 3): yellow warning
+    # (REGRESSED), not RED; a PR that intentionally changes a plan explains why and updates the baseline.
+    cur_ps = plan_stability(cur_pm, plan_match.load_baseline(args.plan_baseline))
+    regressed += plan_stability_warnings(cur_ps)
     if any(s == "fail" for s in status.values()) or "fail" in unowned.values():
         verdict, code = "RED", 1
     elif any(s in ("incomplete", "missing") for s in status.values()) or unowned:
@@ -2219,6 +2319,10 @@ def main():
         section_plan_match(cur_pm, plan_matches(args.previous), lines)
         with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "plan-match.json"), "w") as f:
             json.dump(plan_match_summary(cur_pm), f, indent=1)
+        if cur_ps:
+            section_plan_stability(cur_ps, lines)
+            with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "plan-stability.json"), "w") as f:
+                json.dump(plan_stability_summary(cur_ps), f, indent=1)
     if any(p in expected for p in SLOWLOG_MATCH_REQUIRED):
         section_slowlog_match(cur_sl, slowlog_matches(args.previous), lines)
         with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "slowlog-match.json"), "w") as f:

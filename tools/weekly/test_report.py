@@ -105,11 +105,13 @@ def slowlog_match_file(d, workload, part, slowlog=None, summary=None, gate=None,
     write(d, f"slowlog-match-{workload}.json", doc)
 
 
-def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), plans=True, slowlogs=True):
+def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), plans=True, slowlogs=True,
+           plan_baseline=None):
     """Runs report.py; `expected` is the accepted integration-test mismatches (default: none).
     `census`: give every part that needs one a passing census, unless the test wrote its own.
     `plans`: likewise a matching plan-digest comparison (plan-match-*.json).
-    `slowlogs`: likewise a matching slow-log comparison (slowlog-match-*.json)."""
+    `slowlogs`: likewise a matching slow-log comparison (slowlog-match-*.json).
+    `plan_baseline`: plan-stability baseline dict (default: empty so synthetic tests stay isolated)."""
     if census and not any("census-summary.tsv" in fs for _, _, fs in os.walk(inp)):
         for part in parts.split(","):
             for layer in PART_LAYERS.get(part, ()):
@@ -126,8 +128,11 @@ def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), pla
     exp = os.path.join(inp, "it-expected.json")
     with open(exp, "w") as f:
         json.dump(expected or {}, f)
+    pb = os.path.join(inp, "plan-baseline.json")
+    with open(pb, "w") as f:
+        json.dump(plan_baseline or {"workloads": {}, "excluded": {}}, f)
     cmd = [sys.executable, os.path.join(HERE, "report.py"), "--in", inp, "--parts", parts, "--out", out,
-           "--it-expected", exp]
+           "--it-expected", exp, "--plan-baseline", pb]
     if prev:
         cmd += ["--previous", prev]
     cmd += list(extra)
@@ -1214,6 +1219,238 @@ class PlanMatchTest(unittest.TestCase):
                 self.assertRegex(dg, r"^[0-9a-f]{64}$", w)
                 self.assertIn(v["status"], ("partial", "mismatch", "missing"), dg)
                 self.assertIsInstance(v["text"], str)
+
+
+class PlanStabilityTest(unittest.TestCase):
+    """Plan stability baseline (#856, ROADMAP §7.2 layer 3, plan-stability-baseline.json)."""
+
+    @staticmethod
+    def pm():
+        sys.path.insert(0, HERE)
+        import plan_match
+        return plan_match
+
+    def test_compare_baseline_classifies_exact_subset_changed_empty_added_missing(self):
+        pm = self.pm()
+        baseline_wl = {
+            "d_exact": {"plans": ["p1", "p2"], "text": "select exact"},
+            "d_sub": {"plans": ["p1", "p2"], "text": "select subset"},
+            "d_new": {"plans": ["p1"], "text": "select new plan"},
+            "d_empty": {"plans": ["p1"], "text": "select empty rs"},
+            "d_miss": {"plans": ["p3"], "text": "select miss"},
+        }
+        cur_digests = {
+            "d_exact": {"text": "select exact", "go": ["p1", "p2"], "rs": ["p2", "p1"], "status": "match"},
+            "d_sub": {"text": "select subset", "go": ["p1"], "rs": ["p1"], "status": "match"},
+            "d_new": {"text": "select new plan", "go": ["p1", "p4"], "rs": ["p1", "p4"], "status": "match"},
+            "d_empty": {"text": "select empty rs", "go": ["p1"], "rs": [], "status": "missing"},
+            "d_add": {"text": "select add", "go": ["p5"], "rs": ["p5"], "status": "match"},
+            "d_go_only": {"text": "select go_only", "go": ["pg"], "rs": [], "status": "missing"},
+        }
+        res = pm.compare_baseline(cur_digests, baseline_wl)
+        self.assertEqual(res["baseline_digests"], 5)
+        self.assertEqual(res["unchanged"], 1)
+        self.assertEqual(res["subset_count"], 1)
+        self.assertEqual([x["sql_digest"] for x in res["subset"]], ["d_sub"])
+        self.assertEqual(res["subset"][0]["missing_plans"], ["p2"])
+        # Drift counts only d_new, d_empty, d_add, d_miss — NOT d_sub or d_go_only.
+        self.assertEqual(res["changed_count"], 4)
+        self.assertEqual([x["sql_digest"] for x in res["changed"]], ["d_empty", "d_new"])
+        self.assertEqual(res["changed"][0]["current"], [])
+        self.assertEqual(res["changed"][1]["added_plans"], ["p4"])
+        self.assertEqual([x["sql_digest"] for x in res["added"]], ["d_add"])
+        self.assertEqual([x["sql_digest"] for x in res["missing"]], ["d_miss"])
+
+    def test_compare_baseline_excluded_allowed_plans_passes_inside_and_fails_outside(self):
+        pm = self.pm()
+        excluded_wl = {
+            "d_ok": {"reason": "two known plans", "text": "select ok", "allowed_plans": ["p1", "p2"]},
+            "d_bad": {"reason": "two known plans", "text": "select bad", "allowed_plans": ["p1", "p2"]},
+            "d_empty": {"reason": "two known plans", "text": "select empty", "allowed_plans": ["p1", "p2"]},
+        }
+        cur_digests = {
+            "d_ok": {"text": "select ok", "go": ["p1"], "rs": ["p1"], "status": "match"},
+            "d_bad": {"text": "select bad", "go": ["p3"], "rs": ["p3"], "status": "match"},
+            "d_empty": {"text": "select empty", "go": ["p1"], "rs": [], "status": "missing"},
+        }
+        res = pm.compare_baseline(cur_digests, {}, excluded_wl)
+        self.assertEqual(res["excluded"], 3)
+        self.assertEqual(res["excluded_passed"], 1)
+        self.assertEqual(res["changed_count"], 2)
+        self.assertEqual([x["sql_digest"] for x in res["changed"]], ["d_bad", "d_empty"])
+        self.assertEqual(res["changed"][0]["added_plans"], ["p3"])
+        self.assertEqual(res["changed"][1]["current"], [])
+
+    def test_baseline_of_keeps_only_benchmark_workloads_and_defaults_to_merge(self):
+        pm = self.pm()
+        runs = [
+            {"workload": "tpch", "digests": {
+                "d1": {"text": "q1 new text", "go": ["p2"], "rs": ["p2"], "status": "match"},
+                "d_go_only": {"text": "q_go", "go": ["pg"], "rs": [], "status": "missing"},
+                "d_excl": {"text": "qx", "go": ["px"], "rs": ["px"], "status": "match"},
+            }},
+            {"workload": "constants", "digests": {
+                "dc": {"text": "select 1", "go": ["pc"], "rs": ["pc"], "status": "match"},
+            }},
+            {"workload": "tpcc", "error": "cannot read"},
+        ]
+        old = {
+            "workloads": {
+                "tpch": {"d1": {"plans": ["p1"], "text": "q1 original"}},
+                "tpcc": {"dt": {"plans": ["pt"], "text": "tpcc q"}},
+                "constants": {"dc": {"plans": ["pc"], "text": "old"}},
+            },
+            "excluded": {
+                "tpch": {"d_excl": {"reason": "unstable", "text": "qx", "allowed_plans": ["px"]}},
+            },
+        }
+        # Default (merge=True): unions plans and preserves existing text.
+        merged = pm.baseline_of(runs, old)
+        self.assertEqual(sorted(merged["workloads"]), ["tpcc", "tpch"])
+        self.assertEqual(merged["workloads"]["tpch"], {"d1": {"plans": ["p1", "p2"], "text": "q1 original"}})
+        self.assertEqual(merged["workloads"]["tpcc"], {"dt": {"plans": ["pt"], "text": "tpcc q"}})
+        self.assertEqual(merged["excluded"], old["excluded"])
+
+        # Explicit replace (merge=False): rebuilds touched workloads from scratch.
+        replaced = pm.baseline_of(runs, old, merge=False)
+        self.assertEqual(replaced["workloads"]["tpch"], {"d1": {"plans": ["p2"], "text": "q1 new text"}})
+
+    def test_report_subset_is_green_not_regressed_and_writes_plan_stability_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            plan_match_file(d, "tpch", "tpch", {
+                "d1": {"text": "select a", "go": ["p1"], "rs": ["p1"], "status": "match"},
+                "d2": {"text": "select b", "go": ["p2"], "rs": ["p2"], "status": "match"},
+            }, gate={"worse": [], "improved": [], "known": 0})
+            base = {
+                "workloads": {
+                    "tpch": {
+                        "d1": {"plans": ["p1"], "text": "select a"},
+                        "d2": {"plans": ["p2", "p3"], "text": "select b"},
+                    }
+                },
+                "excluded": {},
+            }
+            rc, first = report(d, parts="tpch", plan_baseline=base)
+            self.assertEqual(rc, 0, first)
+            self.assertIn("GREEN", first)
+            text = read(f"{d}/report.md")
+            self.assertIn("## Plan stability: new stack against repository baseline", text)
+            self.assertIn("| tpch | tpch | 2 | 1 | 1 | 0 | 0 | 0 | 0 |", text)
+            with open(f"{d}/plan-stability.json") as f:
+                ps = json.load(f)
+            self.assertEqual(ps["tpch"]["changed_count"], 0)
+            self.assertEqual(ps["tpch"]["unchanged"], 1)
+            self.assertEqual(ps["tpch"]["subset_count"], 1)
+
+    def test_report_new_plan_and_empty_plan_are_regressed(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            plan_match_file(d, "tpch", "tpch", {
+                "d1": {"text": "select a", "go": ["p2"], "rs": ["p2"], "status": "match"},
+                "d2": {"text": "select b", "go": ["p3"], "rs": [], "status": "missing"},
+            }, gate={"worse": [], "improved": [], "known": 0})
+            base = {
+                "workloads": {
+                    "tpch": {
+                        "d1": {"plans": ["p1"], "text": "select a"},
+                        "d2": {"plans": ["p3"], "text": "select b"},
+                    }
+                },
+                "excluded": {},
+            }
+            rc, first = report(d, parts="tpch", plan_baseline=base)
+            # Plan drift is REGRESSED (yellow, rc=2), not RED (rc=1).
+            self.assertEqual(rc, 2, first)
+            self.assertIn("REGRESSED", first)
+            text = read(f"{d}/report.md")
+            self.assertIn("plan stability (tpch): 2 changed against tools/weekly/plan-stability-baseline.json", text)
+            self.assertIn("| tpch | changed | `d1` | `` select a `` | `p1` | `p2` |", text)
+            self.assertIn("| tpch | changed | `d2` | `` select b `` | `p3` | — |", text)
+            with open(f"{d}/plan-stability.json") as f:
+                ps = json.load(f)
+            self.assertEqual(ps["tpch"]["changed_count"], 2)
+
+    def test_stability_and_baseline_cli_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            plan_match_file(d, "sysbench", "ab", {
+                "s1": {"text": "select 1", "go": ["p1", "p2"], "rs": ["p1", "p2"], "status": "match"},
+            })
+            base_path = os.path.join(d, "base.json")
+            out_json = os.path.join(d, "stability.json")
+            pm_script = os.path.join(HERE, "plan_match.py")
+            # Generate baseline -> exact passes (rc 0).
+            r = subprocess.run([sys.executable, pm_script, "baseline", "--in", d, "--out", base_path],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = subprocess.run([sys.executable, pm_script, "stability", "--in", d,
+                                "--baseline", base_path, "--json", out_json],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # Subset of baseline plans -> passes (rc 0, informational subset).
+            plan_match_file(d, "sysbench", "ab", {
+                "s1": {"text": "select 1", "go": ["p1"], "rs": ["p1"], "status": "match"},
+            })
+            r = subprocess.run([sys.executable, pm_script, "stability", "--in", d,
+                                "--baseline", base_path, "--json", out_json],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("subset  s1", r.stdout)
+            # Default baseline refresh on a subset run merges and keeps p2.
+            r = subprocess.run([sys.executable, pm_script, "baseline", "--in", d,
+                                "--baseline", base_path, "--out", base_path],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(base_path) as f:
+                self.assertEqual(json.load(f)["workloads"]["sysbench"]["s1"]["plans"], ["p1", "p2"])
+            # Explicit --replace drops unseen alternate p2.
+            r = subprocess.run([sys.executable, pm_script, "baseline", "--in", d, "--replace",
+                                "--baseline", base_path, "--out", base_path],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(base_path) as f:
+                self.assertEqual(json.load(f)["workloads"]["sysbench"]["s1"]["plans"], ["p1"])
+            # New plan outside baseline -> fails (rc 1).
+            plan_match_file(d, "sysbench", "ab", {
+                "s1": {"text": "select 1", "go": ["p3"], "rs": ["p3"], "status": "match"},
+            })
+            r = subprocess.run([sys.executable, pm_script, "stability", "--in", d,
+                                "--baseline", base_path, "--json", out_json],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("changed s1", r.stdout)
+            # Empty rs plans -> fails (rc 1).
+            plan_match_file(d, "sysbench", "ab", {
+                "s1": {"text": "select 1", "go": ["p1"], "rs": [], "status": "missing"},
+            })
+            r = subprocess.run([sys.executable, pm_script, "stability", "--in", d,
+                                "--baseline", base_path, "--json", out_json],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("changed s1", r.stdout)
+
+    def test_shipped_plan_stability_baseline_is_well_formed(self):
+        pm = self.pm()
+        with open(os.path.join(HERE, "plan-stability-baseline.json")) as f:
+            doc = json.load(f)
+        workloads = doc.get("workloads")
+        excluded = doc.get("excluded")
+        self.assertIsInstance(workloads, dict)
+        self.assertIsInstance(excluded, dict)
+        self.assertEqual(sorted(workloads), sorted(pm.BASELINE_WORKLOADS))
+        self.assertEqual(excluded, {})
+        for wl, entries in workloads.items():
+            self.assertIsInstance(entries, dict, wl)
+            self.assertGreater(len(entries), 0, f"{wl} baseline must not be empty")
+            for d, v in entries.items():
+                self.assertRegex(d, r"^[0-9a-f]{64}$", (wl, d))
+                plans = v.get("plans")
+                self.assertIsInstance(plans, list, (wl, d))
+                self.assertGreater(len(plans), 0, (wl, d))
+                self.assertEqual(plans, sorted(set(plans)), (wl, d))
+                for p in plans:
+                    self.assertRegex(p, r"^[0-9a-f]{64}$", (wl, d, p))
+                self.assertIsInstance(v.get("text"), str, (wl, d))
 
 
 class SlowLogMatchTest(unittest.TestCase):
