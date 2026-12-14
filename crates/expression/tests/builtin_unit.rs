@@ -3273,3 +3273,357 @@ fn addtime_subtime_string_vec_does_not_append_nil_warning() {
         }
     }
 }
+
+/// Regression test for #1021 (R77) and D08.6 LPAD/RPAD parity (scalar + vectorized, UTF8 + binary).
+#[test]
+fn lpad_rpad_2_pow_62_overflow_and_edge_cases() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::{WarnHandler, new_static_warn_handler};
+    use tidb_base::mysql::{BinaryFlag, TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::{new_int64_const, new_str_const};
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::{new_field_type, set_bin_chs_cln_flag};
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let ev = es::new_eval_context(vec![
+        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
+        es::with_max_allowed_packet(1024),
+        es::with_type_flags(tidb_types::context::FlagTruncateAsWarning),
+    ]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let ev_strict = es::new_eval_context(vec![
+        es::with_warn_handler(Some(Arc::clone(&wh) as _)),
+        es::with_max_allowed_packet(1024),
+    ]);
+
+    let sft = new_field_type(TypeVarString);
+    let mut bft = new_field_type(TypeVarString);
+    set_bin_chs_cln_flag(&mut bft);
+    let ift = new_field_type(TypeLonglong);
+
+    let col = |idx: isize, ft: &tidb_parser::types::FieldType| {
+        Expr::Column(tidb_expression::column::Column {
+            index: idx,
+            unique_id: (idx + 1) as i64,
+            ret_type: Arc::new(ft.clone()),
+            ..Default::default()
+        })
+        .into_ref()
+    };
+
+    // 1. UTF-8 scalar & vectorized: normal, truncate, zero, negative (including Go-wrapping
+    //    negative lengths -2^62 / i64::MIN / -2^62+100 -> plain NULL, no 1301), empty pad,
+    //    multibyte, invalid UTF-8, NULL args, and #1021 non-negative 2^62 / i64::MAX overflow.
+    let mut chk = new_chunk_with_capacity(&[sft.clone(), ift.clone(), sft.clone()], 20);
+    type PadCase<'a> = (
+        Option<&'a [u8]>,
+        Option<i64>,
+        Option<&'a [u8]>,
+        Option<&'a [u8]>,
+        Option<&'a [u8]>,
+        bool,
+    );
+    let utf8_rows: &[PadCase<'_>] = &[
+        // (str, len, pad, expected_lpad, expected_rpad, expect_1301_warn)
+        (
+            Some(b"hi"),
+            Some(5),
+            Some(b"?"),
+            Some(b"???hi"),
+            Some(b"hi???"),
+            false,
+        ),
+        (
+            Some(b"hi"),
+            Some(1),
+            Some(b"?"),
+            Some(b"h"),
+            Some(b"h"),
+            false,
+        ),
+        (
+            Some(b"hi"),
+            Some(0),
+            Some(b"?"),
+            Some(b""),
+            Some(b""),
+            false,
+        ),
+        (Some(b"hi"), Some(0), Some(b""), Some(b""), Some(b""), false),
+        (
+            Some(b"hi"),
+            Some(1),
+            Some(b""),
+            Some(b"h"),
+            Some(b"h"),
+            false,
+        ),
+        (Some(b"hi"), Some(5), Some(b""), None, None, false),
+        (
+            Some(b"hi"),
+            Some(5),
+            Some(b"ab"),
+            Some(b"abahi"),
+            Some(b"hiaba"),
+            false,
+        ),
+        (Some(b"hi"), Some(-1), Some(b"?"), None, None, true),
+        (
+            Some("中文".as_bytes()),
+            Some(5),
+            Some("字符".as_bytes()),
+            Some("字符字中文".as_bytes()),
+            Some("中文字符字".as_bytes()),
+            false,
+        ),
+        (
+            Some("中文".as_bytes()),
+            Some(1),
+            Some(b"a"),
+            Some("中".as_bytes()),
+            Some("中".as_bytes()),
+            false,
+        ),
+        (
+            Some(b"\x80\x81"),
+            Some(4),
+            Some(b"x"),
+            Some("xx\u{FFFD}\u{FFFD}".as_bytes()),
+            Some("\u{FFFD}\u{FFFD}xx".as_bytes()),
+            false,
+        ),
+        (None, Some(5), Some(b"?"), None, None, false),
+        (Some(b"hi"), None, Some(b"?"), None, None, false),
+        (Some(b"hi"), Some(5), None, None, None, false),
+        // Negative lengths where Go's uint64(len)*4 wraps to <= max_allowed_packet (1024):
+        // Go does not panic and falls through to `targetLength < 0` -> plain NULL, NO warning 1301.
+        (
+            Some(b"1"),
+            Some(-(1i64 << 62)),
+            Some(b"1"),
+            None,
+            None,
+            false,
+        ),
+        (Some(b"1"), Some(i64::MIN), Some(b"1"), None, None, false),
+        (
+            Some(b"1"),
+            Some(-(1i64 << 62) + 100),
+            Some(b"1"),
+            None,
+            None,
+            false,
+        ),
+        // Negative boundary where uint64(len)*4 wraps to 2^64 - 4 > max_allowed_packet -> NULL + 1301.
+        (
+            Some(b"1"),
+            Some(-(1i64 << 62) - 1),
+            Some(b"1"),
+            None,
+            None,
+            true,
+        ),
+        // #1021 (R77): non-negative 2^62 = 4611686018427387904 wraps uint64(len)*4 to 0 in Go v8.5.8 and panics.
+        (Some(b"1"), Some(1i64 << 62), Some(b"1"), None, None, true),
+        (Some(b"1"), Some(i64::MAX), Some(b"1"), None, None, true),
+    ];
+    for &(s, l, p, _, _, _) in utf8_rows {
+        match s {
+            Some(v) => chk.append_string(0, v),
+            None => chk.append_null(0),
+        }
+        match l {
+            Some(v) => chk.append_int64(1, v),
+            None => chk.append_null(1),
+        }
+        match p {
+            Some(v) => chk.append_string(2, v),
+            None => chk.append_null(2),
+        }
+    }
+
+    let st = EvalState::new();
+    for (func, is_left, name) in [(ast::Lpad, true, "lpad"), (ast::Rpad, false, "rpad")] {
+        let expr = new_function_base(
+            &*ctx,
+            func,
+            new_field_type(TypeUnspecified),
+            vec![col(0, &sft), col(1, &ift), col(2, &sft)],
+        )
+        .unwrap();
+        let cloned = Arc::new(expr.as_ref().clone());
+        for (label, target) in [("orig", &expr), ("cloned", &cloned)] {
+            for vec_mode in [false, true] {
+                let _ = wh.truncate_warnings(0);
+                let mut rpn = RpnState::default();
+                let mut out = rt::empty_column();
+                eval_expr(
+                    &*ev, &st, &mut rpn, vec_mode, target, ETString, &chk, &mut out,
+                )
+                .unwrap();
+                let mut expected_warns = 0usize;
+                for (i, &(_, _, _, exp_l, exp_r, warn)) in utf8_rows.iter().enumerate() {
+                    if warn {
+                        expected_warns += 1;
+                    }
+                    let exp = if is_left { exp_l } else { exp_r };
+                    match exp {
+                        Some(bytes) => {
+                            assert!(
+                                !out.is_null(i),
+                                "{name}/{label} vec={vec_mode} row {i}: expected non-NULL"
+                            );
+                            assert_eq!(
+                                out.get_bytes(i),
+                                bytes,
+                                "{name}/{label} vec={vec_mode} row {i}"
+                            );
+                        }
+                        None => {
+                            assert!(
+                                out.is_null(i),
+                                "{name}/{label} vec={vec_mode} row {i}: expected NULL"
+                            );
+                        }
+                    }
+                }
+                let ws = wh.truncate_warnings(0);
+                assert_eq!(
+                    ws.len(),
+                    expected_warns,
+                    "{name}/{label} vec={vec_mode}: 1301 warning count"
+                );
+            }
+        }
+    }
+
+    // 2. Binary sig (builtinLpadSig / builtinRpadSig): byte-indexed, preserves raw bytes, #1021 2^62 -> NULL + 1301.
+    let mut bchk = new_chunk_with_capacity(&[bft.clone(), ift.clone(), bft.clone()], 4);
+    bchk.append_string(0, &[0x61, 0x62]);
+    bchk.append_int64(1, 3);
+    bchk.append_string(2, &[0xFF]);
+    bchk.append_string(0, &[0x61, 0x62, 0xFF]);
+    bchk.append_int64(1, 2);
+    bchk.append_string(2, &[0x00]);
+    bchk.append_string(0, b"1");
+    bchk.append_int64(1, 1i64 << 62);
+    bchk.append_string(2, b"1");
+    bchk.append_string(0, b"ab");
+    bchk.append_int64(1, 5);
+    bchk.append_string(2, b"");
+
+    for (func, exp0, name) in [
+        (ast::Lpad, &[0xFFu8, 0x61, 0x62][..], "lpad_bin"),
+        (ast::Rpad, &[0x61u8, 0x62, 0xFF][..], "rpad_bin"),
+    ] {
+        let expr = new_function_base(
+            &*ctx,
+            func,
+            new_field_type(TypeUnspecified),
+            vec![col(0, &bft), col(1, &ift), col(2, &bft)],
+        )
+        .unwrap();
+        assert!(expr.get_type(&*ev).get_flag() & BinaryFlag != 0);
+        for vec_mode in [false, true] {
+            let _ = wh.truncate_warnings(0);
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &bchk, &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.get_bytes(0), exp0, "{name} vec={vec_mode} row 0");
+            assert_eq!(
+                out.get_bytes(1),
+                &[0x61, 0x62],
+                "{name} vec={vec_mode} row 1"
+            );
+            assert!(out.is_null(2), "{name} vec={vec_mode} row 2 (2^62)");
+            assert!(out.is_null(3), "{name} vec={vec_mode} row 3 (empty pad)");
+            let ws = wh.truncate_warnings(0);
+            assert_eq!(ws.len(), 1, "{name} vec={vec_mode}: 1301 warning for 2^62");
+        }
+    }
+
+    // 3. Constant-argument evaluation (mirrors SELECT lpad('1', 4611686018427387904, '1') constant folding).
+    let const_str = |s: &[u8]| Expr::Constant(new_str_const(s)).into_ref();
+    let const_int = |v: i64| Expr::Constant(new_int64_const(v)).into_ref();
+    for func in [ast::Lpad, ast::Rpad] {
+        let expr = new_function_base(
+            &*ctx,
+            func,
+            new_field_type(TypeUnspecified),
+            vec![const_str(b"1"), const_int(1i64 << 62), const_str(b"1")],
+        )
+        .unwrap();
+        let _ = wh.truncate_warnings(0);
+        let res = expr
+            .eval_string(&*ev, &st, tidb_chunk::Row::default())
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "{func} constant 2^62 must return NULL, not panic"
+        );
+        let ws = wh.truncate_warnings(0);
+        assert_eq!(ws.len(), 1, "{func} constant 2^62 must emit warning 1301");
+        let err = expr
+            .eval_string(&*ev_strict, &st, tidb_chunk::Row::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("1301"),
+            "{func} strict 2^62 must return error 1301, got {err}"
+        );
+
+        // Negative wrapping lengths must return plain NULL (no warning, no strict error 1301),
+        // matching Go v8.5.8 and MySQL, while -2^62 - 1 wraps to 2^64 - 4 > max_allowed_packet -> 1301.
+        for neg_no_warn in [-(1i64 << 62), i64::MIN, -(1i64 << 62) + 100] {
+            let neg_expr = new_function_base(
+                &*ctx,
+                func,
+                new_field_type(TypeUnspecified),
+                vec![const_str(b"1"), const_int(neg_no_warn), const_str(b"1")],
+            )
+            .unwrap();
+            let _ = wh.truncate_warnings(0);
+            let res = neg_expr
+                .eval_string(&*ev, &st, tidb_chunk::Row::default())
+                .unwrap();
+            assert!(res.is_none(), "{func} len={neg_no_warn} must return NULL");
+            assert!(
+                wh.truncate_warnings(0).is_empty(),
+                "{func} len={neg_no_warn} must emit 0 warnings"
+            );
+            let strict_res = neg_expr
+                .eval_string(&*ev_strict, &st, tidb_chunk::Row::default())
+                .unwrap();
+            assert!(
+                strict_res.is_none(),
+                "{func} strict len={neg_no_warn} must return plain NULL without error 1301"
+            );
+        }
+        let neg_over_expr = new_function_base(
+            &*ctx,
+            func,
+            new_field_type(TypeUnspecified),
+            vec![
+                const_str(b"1"),
+                const_int(-(1i64 << 62) - 1),
+                const_str(b"1"),
+            ],
+        )
+        .unwrap();
+        let err = neg_over_expr
+            .eval_string(&*ev_strict, &st, tidb_chunk::Row::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("1301"),
+            "{func} strict -2^62 - 1 must return error 1301, got {err}"
+        );
+    }
+}

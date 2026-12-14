@@ -3737,3 +3737,466 @@ pub static builtinWeightStringSig: SigDesc = SigDesc {
     drivers: WEIGHT_STRING,
     args_fallback: ArgsFallback::None,
 };
+
+/// `getFlen4LpadAndRpad` computes the initial result `Flen` of `LPAD`/`RPAD` from `args[1]`.
+// go: getFlen4LpadAndRpad L1
+fn get_flen_for_lpad_and_rpad(ctx: &dyn BuildContext, arg: &Expr) -> isize {
+    if let Expr::Constant(con) = arg {
+        let eval_ctx = ctx.get_eval_ctx();
+        match con.eval_int(&*eval_ctx, &EvalState::new(), Row::default()) {
+            Ok(Some(length)) if length <= mysql::MaxBlobWidth as i64 => length as isize,
+            Ok(_) => mysql::MaxBlobWidth,
+            Err(err) => {
+                let msg = err.to_string();
+                log_debug!("eval `Flen` for LPAD/RPAD", "error" => msg.as_str());
+                mysql::MaxBlobWidth
+            }
+        }
+    } else {
+        mysql::MaxBlobWidth
+    }
+}
+
+/// Appends the byte-indexed `LPAD` (`left = true`) or `RPAD` (`left = false`) result of
+/// `str_val` padded with `pad_str` to `target_len` bytes. Caller has already checked that
+/// `target_len <= str_val.len() || !pad_str.is_empty()`.
+// glue: shared byte-padding helper for builtinLpadSig and builtinRpadSig
+fn pad_bytes_into(
+    str_val: &[u8],
+    target_len: usize,
+    pad_str: &[u8],
+    left: bool,
+    out: &mut Vec<u8>,
+) {
+    if target_len <= str_val.len() {
+        out.extend_from_slice(&str_val[..target_len]);
+        return;
+    }
+    let tail_len = target_len - str_val.len();
+    out.reserve(target_len);
+    let full = tail_len / pad_str.len();
+    let rem = tail_len % pad_str.len();
+    if left {
+        for _ in 0..full {
+            out.extend_from_slice(pad_str);
+        }
+        out.extend_from_slice(&pad_str[..rem]);
+        out.extend_from_slice(str_val);
+    } else {
+        out.extend_from_slice(str_val);
+        for _ in 0..full {
+            out.extend_from_slice(pad_str);
+        }
+        out.extend_from_slice(&pad_str[..rem]);
+    }
+}
+
+/// Appends the first `n` Go UTF-8 runes decoded from `bytes` (replacing each invalid byte
+/// with U+FFFD, matching Go `string([]rune(s)[:n])`) into `out`.
+// glue: Go []rune slice helper for invalid-UTF-8 fallback in builtinLpadUTF8Sig / builtinRpadUTF8Sig
+fn append_go_runes_prefix(bytes: &[u8], n: usize, out: &mut Vec<u8>) {
+    let mut rem = bytes;
+    let mut count = 0;
+    let mut buf = [0u8; 4];
+    while !rem.is_empty() && count < n {
+        let (ch, width) = decode_rune(rem);
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        rem = &rem[width..];
+        count += 1;
+    }
+}
+
+/// Appends the UTF-8 rune-indexed `LPAD` (`left = true`) or `RPAD` (`left = false`) result of
+/// `str_val` padded with `pad_str` to `target_len` runes. Caller has already checked that
+/// `target_len <= rune_len || pad_rune_len > 0`.
+// glue: shared UTF-8 rune-padding helper for builtinLpadUTF8Sig and builtinRpadUTF8Sig
+fn pad_utf8_into(
+    str_val: &[u8],
+    rune_len: usize,
+    target_len: usize,
+    pad_str: &[u8],
+    pad_rune_len: usize,
+    left: bool,
+    out: &mut Vec<u8>,
+) {
+    if target_len == 0 {
+        return;
+    }
+    if let (Ok(s), Ok(p)) = (std::str::from_utf8(str_val), std::str::from_utf8(pad_str)) {
+        if target_len <= rune_len {
+            let end = s
+                .char_indices()
+                .nth(target_len)
+                .map_or(s.len(), |(idx, _)| idx);
+            out.extend_from_slice(&str_val[..end]);
+            return;
+        }
+        let tail_len = target_len - rune_len;
+        let full = tail_len / pad_rune_len;
+        let rem = tail_len % pad_rune_len;
+        let rem_end = p.char_indices().nth(rem).map_or(p.len(), |(idx, _)| idx);
+        if left {
+            for _ in 0..full {
+                out.extend_from_slice(pad_str);
+            }
+            out.extend_from_slice(&pad_str[..rem_end]);
+            out.extend_from_slice(str_val);
+        } else {
+            out.extend_from_slice(str_val);
+            for _ in 0..full {
+                out.extend_from_slice(pad_str);
+            }
+            out.extend_from_slice(&pad_str[..rem_end]);
+        }
+        return;
+    }
+
+    // Invalid UTF-8 fallback: mirror Go's exact `strings.Repeat(padStr, repeatCount)` and
+    // `[]rune(...)` boundary decoding so cross-boundary invalid byte sequences match Go.
+    if target_len <= rune_len {
+        append_go_runes_prefix(str_val, target_len, out);
+        return;
+    }
+    let tail_len = target_len - rune_len;
+    let repeat_count = tail_len / pad_rune_len + 1;
+    let repeated = pad_str.repeat(repeat_count);
+    let mut combined = Vec::with_capacity(str_val.len() + repeated.len());
+    if left {
+        append_go_runes_prefix(&repeated, tail_len, &mut combined);
+        combined.extend_from_slice(str_val);
+    } else {
+        combined.extend_from_slice(str_val);
+        combined.extend_from_slice(&repeated);
+    }
+    append_go_runes_prefix(&combined, target_len, out);
+}
+
+/// `lpadFunctionClass`.
+#[derive(Debug)]
+pub struct LpadFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `lpad`.
+pub static LPAD_CLASS: LpadFunctionClass = LpadFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Lpad,
+        min_args: 3,
+        max_args: 3,
+    },
+};
+
+impl FunctionClass for LpadFunctionClass {
+    // go: lpadFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETString,
+            &[ETString, ETInt, ETString],
+        )?;
+        let flen = get_flen_for_lpad_and_rpad(ctx, &bf.args[1]);
+        let eval_ctx = ctx.get_eval_ctx();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(flen);
+        add_bin_flag(tp);
+
+        let max_allowed_packet = eval_ctx.get_max_allowed_packet();
+        let is_bin = is_binary_str(&bf.args[0].get_type(&*eval_ctx))
+            || is_binary_str(&bf.args[2].get_type(&*eval_ctx));
+        bf.extra = SigExtra::MaxAllowedPacket { max_allowed_packet };
+        if is_bin {
+            return Ok(bf.with_sig(&builtinLpadSig));
+        }
+        let tp = Arc::make_mut(&mut bf.tp);
+        let scaled = tp.get_flen().wrapping_mul(4);
+        tp.set_flen(if scaled > mysql::MaxBlobWidth {
+            mysql::MaxBlobWidth
+        } else {
+            scaled
+        });
+        Ok(bf.with_sig(&builtinLpadUTF8Sig))
+    }
+}
+
+/// evalString evals `LPAD(str, len, padstr)` on binary strings (byte-indexed).
+// go: builtinLpadSig.evalString L1
+// go: builtinLpadSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinLpadSig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinLpadSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String, Int, String))]
+pub fn lpad(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(str_val) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let str_val = str_val.into_owned();
+    let Some(target_length) = args.int(ctx, 1)? else {
+        return Ok(None);
+    };
+    let max_allowed_packet = max_allowed_packet_of(f);
+    if (target_length as u64) > max_allowed_packet {
+        handle_allowed_packet_overflowed(ctx, "lpad", max_allowed_packet)?;
+        return Ok(None);
+    }
+    let Some(pad_str) = args.string(ctx, 2)? else {
+        return Ok(None);
+    };
+    if target_length < 0
+        || target_length > f.tp.get_flen() as i64
+        || (str_val.len() < target_length as usize && pad_str.is_empty())
+    {
+        return Ok(None);
+    }
+    pad_bytes_into(&str_val, target_length as usize, &pad_str, true, out);
+    Ok(Some(()))
+}
+
+/// `builtinLpadSig` (go-tipb `ScalarFuncSig_Lpad` = 7036).
+pub static builtinLpadSig: SigDesc = SigDesc {
+    name: "builtinLpadSig",
+    pb_code: 7036,
+    vectorized: true,
+    drivers: LPAD,
+    args_fallback: ArgsFallback::None,
+};
+
+/// evalString evals `LPAD(str, len, padstr)` on non-binary strings (UTF-8 rune-indexed).
+/// Keeps Go's `wrapping_mul` check for negative lengths (so negative wrapping lengths like `-2^62`
+/// or `i64::MIN` still return plain `NULL` without warning 1301), and diverts only non-negative
+/// wrapping lengths (`>= 2^62`) to `handle_allowed_packet_overflowed` instead of Go v8.5.8's
+/// `strings.Repeat` panic (tidb-rs#1021, R77).
+// go: builtinLpadUTF8Sig.evalString L1
+// go: builtinLpadUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinLpadUTF8Sig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL; fixes #1021 / R77)
+// go: builtinLpadUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String, Int, String))]
+pub fn lpad_utf8(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(str_val) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let str_val = str_val.into_owned();
+    let Some(target_length) = args.int(ctx, 1)? else {
+        return Ok(None);
+    };
+    let max_allowed_packet = max_allowed_packet_of(f);
+    let t = target_length as u64;
+    let overflowed = t.wrapping_mul(mysql::MaxBytesOfCharacter as u64) > max_allowed_packet
+        // R77 (#1021): Go wraps a non-negative len >= 2^62 to a small value and panics in strings.Repeat.
+        || (target_length >= 0 && t.checked_mul(mysql::MaxBytesOfCharacter as u64).is_none());
+    if overflowed {
+        handle_allowed_packet_overflowed(ctx, "lpad", max_allowed_packet)?;
+        return Ok(None);
+    }
+    let Some(pad_str) = args.string(ctx, 2)? else {
+        return Ok(None);
+    };
+    let rune_len = go_rune_count(&str_val) as usize;
+    let pad_rune_len = go_rune_count(&pad_str) as usize;
+    if target_length < 0
+        || target_length.saturating_mul(4) > f.tp.get_flen() as i64
+        || (rune_len < target_length as usize && pad_rune_len == 0)
+    {
+        return Ok(None);
+    }
+    pad_utf8_into(
+        &str_val,
+        rune_len,
+        target_length as usize,
+        &pad_str,
+        pad_rune_len,
+        true,
+        out,
+    );
+    Ok(Some(()))
+}
+
+/// `builtinLpadUTF8Sig` (go-tipb `ScalarFuncSig_LpadUTF8` = 7035).
+pub static builtinLpadUTF8Sig: SigDesc = SigDesc {
+    name: "builtinLpadUTF8Sig",
+    pb_code: 7035,
+    vectorized: true,
+    drivers: LPAD_UTF8,
+    args_fallback: ArgsFallback::None,
+};
+
+/// `rpadFunctionClass`.
+#[derive(Debug)]
+pub struct RpadFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `rpad`.
+pub static RPAD_CLASS: RpadFunctionClass = RpadFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Rpad,
+        min_args: 3,
+        max_args: 3,
+    },
+};
+
+impl FunctionClass for RpadFunctionClass {
+    // go: rpadFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.base.func_name,
+            args,
+            ETString,
+            &[ETString, ETInt, ETString],
+        )?;
+        let flen = get_flen_for_lpad_and_rpad(ctx, &bf.args[1]);
+        let eval_ctx = ctx.get_eval_ctx();
+        let tp = Arc::make_mut(&mut bf.tp);
+        tp.set_flen(flen);
+        add_bin_flag(tp);
+
+        let max_allowed_packet = eval_ctx.get_max_allowed_packet();
+        let is_bin = is_binary_str(&bf.args[0].get_type(&*eval_ctx))
+            || is_binary_str(&bf.args[2].get_type(&*eval_ctx));
+        bf.extra = SigExtra::MaxAllowedPacket { max_allowed_packet };
+        if is_bin {
+            return Ok(bf.with_sig(&builtinRpadSig));
+        }
+        let tp = Arc::make_mut(&mut bf.tp);
+        let scaled = tp.get_flen().wrapping_mul(4);
+        tp.set_flen(if scaled > mysql::MaxBlobWidth {
+            mysql::MaxBlobWidth
+        } else {
+            scaled
+        });
+        Ok(bf.with_sig(&builtinRpadUTF8Sig))
+    }
+}
+
+/// evalString evals `RPAD(str, len, padstr)` on binary strings (byte-indexed).
+// go: builtinRpadSig.evalString L1
+// go: builtinRpadSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinRpadSig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL)
+// go: builtinRpadSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String, Int, String))]
+pub fn rpad(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(str_val) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let str_val = str_val.into_owned();
+    let Some(target_length) = args.int(ctx, 1)? else {
+        return Ok(None);
+    };
+    let max_allowed_packet = max_allowed_packet_of(f);
+    if (target_length as u64) > max_allowed_packet {
+        handle_allowed_packet_overflowed(ctx, "rpad", max_allowed_packet)?;
+        return Ok(None);
+    }
+    let Some(pad_str) = args.string(ctx, 2)? else {
+        return Ok(None);
+    };
+    if target_length < 0
+        || target_length > f.tp.get_flen() as i64
+        || (str_val.len() < target_length as usize && pad_str.is_empty())
+    {
+        return Ok(None);
+    }
+    pad_bytes_into(&str_val, target_length as usize, &pad_str, false, out);
+    Ok(Some(()))
+}
+
+/// `builtinRpadSig` (go-tipb `ScalarFuncSig_Rpad` = 7050).
+pub static builtinRpadSig: SigDesc = SigDesc {
+    name: "builtinRpadSig",
+    pb_code: 7050,
+    vectorized: true,
+    drivers: RPAD,
+    args_fallback: ArgsFallback::None,
+};
+
+/// evalString evals `RPAD(str, len, padstr)` on non-binary strings (UTF-8 rune-indexed).
+/// Keeps Go's `wrapping_mul` check for negative lengths (so negative wrapping lengths like `-2^62`
+/// or `i64::MIN` still return plain `NULL` without warning 1301), and diverts only non-negative
+/// wrapping lengths (`>= 2^62`) to `handle_allowed_packet_overflowed` instead of Go v8.5.8's
+/// `strings.Repeat` panic (tidb-rs#1021, R77).
+// go: builtinRpadUTF8Sig.evalString L1
+// go: builtinRpadUTF8Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::MaxAllowedPacket)
+// go: builtinRpadUTF8Sig.vecEvalString L2 (the vector driver of this lazy body, M-EVAL; fixes #1021 / R77)
+// go: builtinRpadUTF8Sig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy, args(String, Int, String))]
+pub fn rpad_utf8(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(str_val) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let str_val = str_val.into_owned();
+    let Some(target_length) = args.int(ctx, 1)? else {
+        return Ok(None);
+    };
+    let max_allowed_packet = max_allowed_packet_of(f);
+    let t = target_length as u64;
+    let overflowed = t.wrapping_mul(mysql::MaxBytesOfCharacter as u64) > max_allowed_packet
+        // R77 (#1021): Go wraps a non-negative len >= 2^62 to a small value and panics in strings.Repeat.
+        || (target_length >= 0 && t.checked_mul(mysql::MaxBytesOfCharacter as u64).is_none());
+    if overflowed {
+        handle_allowed_packet_overflowed(ctx, "rpad", max_allowed_packet)?;
+        return Ok(None);
+    }
+    let Some(pad_str) = args.string(ctx, 2)? else {
+        return Ok(None);
+    };
+    let rune_len = go_rune_count(&str_val) as usize;
+    let pad_rune_len = go_rune_count(&pad_str) as usize;
+    if target_length < 0
+        || target_length.saturating_mul(4) > f.tp.get_flen() as i64
+        || (rune_len < target_length as usize && pad_rune_len == 0)
+    {
+        return Ok(None);
+    }
+    pad_utf8_into(
+        &str_val,
+        rune_len,
+        target_length as usize,
+        &pad_str,
+        pad_rune_len,
+        false,
+        out,
+    );
+    Ok(Some(()))
+}
+
+/// `builtinRpadUTF8Sig` (go-tipb `ScalarFuncSig_RpadUTF8` = 7049).
+pub static builtinRpadUTF8Sig: SigDesc = SigDesc {
+    name: "builtinRpadUTF8Sig",
+    pb_code: 7049,
+    vectorized: true,
+    drivers: RPAD_UTF8,
+    args_fallback: ArgsFallback::None,
+};

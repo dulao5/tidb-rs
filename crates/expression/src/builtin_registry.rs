@@ -144,6 +144,8 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::ConcatWS, &crate::builtin_string::CONCAT_WS_CLASS),
     (ast::Left, &crate::builtin_string::LEFT_CLASS),
     (ast::Right, &crate::builtin_string::RIGHT_CLASS),
+    (ast::Lpad, &crate::builtin_string::LPAD_CLASS),
+    (ast::Rpad, &crate::builtin_string::RPAD_CLASS),
     (ast::Reverse, &crate::builtin_string::REVERSE_CLASS),
     (ast::Trim, &crate::builtin_string::TRIM_CLASS),
     (ast::LTrim, &crate::builtin_string::LTRIM_CLASS),
