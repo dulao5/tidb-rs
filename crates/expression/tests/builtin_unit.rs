@@ -4013,4 +4013,41 @@ fn str5a_string_basics_edge_cases() {
     .unwrap();
     assert!(out.is_null(0));
     assert_eq!(wh.truncate_warnings(0).len(), 1);
+
+    // 6. Vectorized REPEAT flen guard: byte_len > flen / num returns NULL in vec mode even when
+    // byte_len * num <= max_allowed_packet (Go builtin_string_vec.go:117 vs builtin_string.go:645).
+    let wh_big = Arc::new(new_static_warn_handler(0));
+    let ev_big = es::new_eval_context(vec![
+        es::with_warn_handler(Some(Arc::clone(&wh_big) as _)),
+        es::with_max_allowed_packet(64 * 1024 * 1024),
+        es::with_type_flags(FlagTruncateAsWarning),
+        es::with_sql_mode(tidb_parser::SQLMode(0)),
+    ]);
+    let ctx_big = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev_big))]);
+    let rep_flen = new_function_base(
+        &*ctx_big,
+        ast::Repeat,
+        new_field_type(TypeUnspecified),
+        vec![col(0, &sft), cint(10_000_000)],
+    )
+    .unwrap();
+    // 2 * 10_000_000 = 20_000_000 <= 64 MiB max_allowed_packet, but > MaxBlobWidth (16_777_216).
+    let mut flen_chk = new_chunk_with_capacity(std::slice::from_ref(&sft), 1);
+    flen_chk.append_string(0, b"ab");
+    let scalar_big = rep_flen
+        .eval_string(&*ev_big, &st, flen_chk.get_row(0))
+        .unwrap();
+    assert_eq!(scalar_big.as_deref().map(<[u8]>::len), Some(20_000_000));
+    assert!(wh_big.truncate_warnings(0).is_empty());
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(
+        &*ev_big, &st, &mut rpn, true, &rep_flen, ETString, &flen_chk, &mut out,
+    )
+    .unwrap();
+    assert!(
+        out.is_null(0),
+        "vectorized REPEAT must return NULL when byte_len > flen / num"
+    );
+    assert!(wh_big.truncate_warnings(0).is_empty());
 }

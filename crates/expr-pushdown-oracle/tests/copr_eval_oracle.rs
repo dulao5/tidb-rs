@@ -177,6 +177,9 @@ const KNOWN_MISMATCHES: &[(&str, &str, &str)] = &[
     // unlike Go's math.RoundToEven (#498; later changed on TiKV master in PRs 17935 and 18009).
     ("RoundReal", "value", "#498"),
     ("Sin", "value", "#491"),
+    // TiKV `impl_string::space` returns NULL without emitting warning 1301 when `len > MAX_BLOB_WIDTH`
+    // (Go TiDB v8.5.8 `builtinSpaceSig` calls `handleAllowedPacketOverflowed`, emitting 1301).
+    ("Space", "warning", "#493"),
 ];
 
 /// Issues whose mismatches depend on the platform's libm (TiKV's `f64` math calls it; Go's
@@ -946,6 +949,45 @@ fn cases(types: &[ArgType]) -> Vec<Case> {
             label: format!("field({t}, {t}, {t})"),
             func: ast::Field,
             args: vec![Arg::Col(idx(t)), Arg::Col(idx(t)), Arg::Col(idx(t))],
+            cast_to: None,
+        });
+    }
+    // ASCII, REPLACE, SPACE (D08.6 STR5a): TiKV-pushable signatures.
+    for t in [
+        "varchar utf8mb4_bin",
+        "varchar utf8mb4_general_ci",
+        "varchar utf8mb4_unicode_ci",
+        "varchar utf8mb4_0900_ai_ci",
+        "varbinary",
+        "bigint",
+        "double",
+    ] {
+        v.push(Case {
+            label: format!("ascii({t})"),
+            func: ast::ASCII,
+            args: vec![Arg::Col(idx(t))],
+            cast_to: None,
+        });
+    }
+    for t in [
+        "varchar utf8mb4_bin",
+        "varchar utf8mb4_general_ci",
+        "varchar utf8mb4_unicode_ci",
+        "varchar utf8mb4_0900_ai_ci",
+        "varbinary",
+    ] {
+        v.push(Case {
+            label: format!("replace({t}, {t}, {t})"),
+            func: ast::Replace,
+            args: vec![Arg::Col(idx(t)), Arg::Col(idx(t)), Arg::Col(idx(t))],
+            cast_to: None,
+        });
+    }
+    for t in ["bigint", "bigint unsigned", "int", "varchar utf8mb4_bin"] {
+        v.push(Case {
+            label: format!("space({t})"),
+            func: ast::Space,
+            args: vec![Arg::Col(idx(t))],
             cast_to: None,
         });
     }
