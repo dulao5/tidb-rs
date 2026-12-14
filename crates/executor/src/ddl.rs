@@ -71,6 +71,10 @@ impl DDLExec {
         }
         self.done = true;
 
+        // Go `pkg/executor/ddl.go:142`: commit any active txn and enter a new optimistic txn
+        // before running the DDL statement so both succeeding and failing DDL end the prior txn.
+        sctx.new_txn_in_stmt().await?;
+
         let stmt = self.stmt.clone();
         let is = self.is.clone();
         match stmt {

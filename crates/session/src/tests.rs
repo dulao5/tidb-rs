@@ -9108,3 +9108,151 @@ fn hypo_index_ddl_explain_and_show_create_table() {
             .contains("blocked-by:D12.12")
     );
 }
+
+#[test]
+fn hypo_index_ddl_ends_open_txn_on_error() {
+    use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+    use tidb_sessiontxn::sctx::LazyTxn as _;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(100);
+    let col = |cid: i64, name: &str| {
+        Arc::new(ColumnInfo {
+            id: cid,
+            name: CIStr::new(name),
+            offset: (cid - 1) as isize,
+            field_type: FieldType::new(tidb_base::mysql::TypeLong),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let tbl = TableInfo {
+        id: 120,
+        dbid: 2,
+        name: CIStr::new("t"),
+        columns: Some(vec![col(1, "a"), col(2, "b")]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 2,
+        ..Default::default()
+    };
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema_and(1, None, vec![tbl]));
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+
+    let parse = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+    let exec_ok = |s: &mut Session, sql: &str| {
+        let rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        if let Some(mut rs) = rs {
+            let mut chk = rs.new_chunk().unwrap();
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            rt.block_on(rs.close(s)).unwrap();
+        }
+    };
+    let exec_err = |s: &mut Session, sql: &str| {
+        rt.block_on(s.execute_stmt(parse(sql), sql))
+            .err()
+            .unwrap_or_else(|| panic!("expected error for `{sql}`"))
+    };
+
+    // 1. Succeeding hypo DDL inside BEGIN ends the explicit transaction.
+    exec_ok(&mut s, "BEGIN");
+    exec_ok(&mut s, "SELECT a FROM t");
+    assert!(s.vars().in_txn() && s.core.sctx.txn.valid());
+    exec_ok(&mut s, "CREATE INDEX hypo_a TYPE HYPO ON t (a)");
+    assert!(!s.vars().in_txn(), "succeeding hypo DDL must clear in_txn");
+    assert!(!s.core.sctx.txn.valid(), "succeeding hypo DDL must end txn");
+
+    // 2. Failing CREATE INDEX ... TYPE HYPO (duplicate name) inside BEGIN must still end
+    //    the transaction (Go DDLExec.Next calls sessiontxn.NewTxnInStmt before execution).
+    exec_ok(&mut s, "BEGIN");
+    exec_ok(&mut s, "SELECT a FROM t");
+    assert!(s.vars().in_txn() && s.core.sctx.txn.valid());
+    let ts_before_dup = s.core.sctx.txn.start_ts();
+    let dup = exec_err(&mut s, "CREATE INDEX hypo_a TYPE HYPO ON t (a)");
+    assert!(dup.to_string().contains("conflict hypo index name hypo_a"));
+    assert!(
+        !s.vars().in_txn(),
+        "failing CREATE HYPO INDEX must end explicit txn (in_txn=false)"
+    );
+    assert!(
+        !s.core.sctx.txn.valid(),
+        "failing CREATE HYPO INDEX must invalidate txn"
+    );
+    // Next SELECT runs in a fresh autocommit snapshot (not the old BEGIN start_ts).
+    let log_len_before_select = store.log.lock().len();
+    exec_ok(&mut s, "SELECT a FROM t");
+    let new_begins: Vec<String> = store.log.lock()[log_len_before_select..]
+        .iter()
+        .filter(|e| e.starts_with("begin "))
+        .cloned()
+        .collect();
+    assert!(
+        !new_begins.is_empty(),
+        "expected fresh snapshot begin after failing hypo DDL, log={:?}",
+        &store.log.lock()[log_len_before_select..]
+    );
+    let fresh_ts: u64 = new_begins[0]
+        .strip_prefix("begin ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        fresh_ts > ts_before_dup,
+        "expected fresh_ts ({fresh_ts}) > ts_before_dup ({ts_before_dup})"
+    );
+    assert!(!s.vars().in_txn() && !s.core.sctx.txn.valid());
+
+    // 3. Failing DROP HYPO INDEX (1091 missing) inside BEGIN must also end the transaction.
+    exec_ok(&mut s, "BEGIN");
+    exec_ok(&mut s, "SELECT a FROM t");
+    assert!(s.vars().in_txn() && s.core.sctx.txn.valid());
+    let missing = exec_err(&mut s, "DROP HYPO INDEX nosuch ON t");
+    assert_eq!(tidb_base::terror::to_sql_error(&missing).code, 1091);
+    assert!(
+        !s.vars().in_txn(),
+        "failing DROP HYPO INDEX must end explicit txn (in_txn=false)"
+    );
+    assert!(
+        !s.core.sctx.txn.valid(),
+        "failing DROP HYPO INDEX must invalidate txn"
+    );
+
+    // 4. Same under autocommit = 0: failing hypo DDL ends the implicit txn and the next
+    //    SELECT opens a fresh snapshot.
+    s.vars_mut()
+        .set_status_flag(tidb_base::mysql::ServerStatusAutocommit, false);
+    exec_ok(&mut s, "SELECT a FROM t");
+    assert!(s.vars().in_txn() && s.core.sctx.txn.valid());
+    let ts_ac0 = s.core.sctx.txn.start_ts();
+    let dup2 = exec_err(&mut s, "CREATE INDEX hypo_a TYPE HYPO ON t (a)");
+    assert!(dup2.to_string().contains("conflict hypo index name hypo_a"));
+    assert!(
+        !s.vars().in_txn(),
+        "failing hypo DDL under autocommit=0 must clear in_txn"
+    );
+    assert!(
+        !s.core.sctx.txn.valid(),
+        "failing hypo DDL under autocommit=0 must end txn"
+    );
+    exec_ok(&mut s, "SELECT a FROM t");
+    assert!(s.vars().in_txn() && s.core.sctx.txn.valid());
+    let ts_ac0_after = s.core.sctx.txn.start_ts();
+    assert!(
+        ts_ac0_after > ts_ac0,
+        "expected fresh snapshot under autocommit=0: {ts_ac0_after} > {ts_ac0}"
+    );
+}

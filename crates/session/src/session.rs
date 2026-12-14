@@ -2318,6 +2318,10 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    // glue: interface method sessiontxn.NewTxnInStmt for DDLExec.Next
+    fn new_txn_in_stmt(&mut self) -> BoxFuture<'_, Result<(), Error>> {
+        async move { tidb_sessiontxn::new_txn_in_stmt(self).await }.boxed()
+    }
     // glue: interface method sessionctx.Context.Txn(false) valid & RequestSourceInternal check
     fn txn_valid_and_internal(&self) -> (bool, bool) {
         let valid = self.sctx.txn.valid();
