@@ -25,14 +25,15 @@ digest (DIGEST) and compares the sets of plan digests per SQL digest.
     plan_match.py expected --in DIR [--expected F] --out F
         Writes the expected file from every plan-match-*.json under DIR (the workloads not in
         DIR keep their entries of --expected).
-    plan_match.py baseline --in DIR [--baseline F] --out F
+    plan_match.py baseline --in DIR [--baseline F] [--merge] --out F
         Writes the plan-stability baseline (plan-stability-baseline.json, #856) from
         plan-match-{tpch,tpcc,sysbench}.json under DIR (workloads not in DIR keep their entries
-        of --baseline; excluded entries are preserved).
+        of --baseline; excluded entries are preserved; --merge unions plans with --baseline).
     plan_match.py stability --in DIR [--baseline F] [--json OUT]
         Compares tidb-rs's plan digest sets in plan-match-{tpch,tpcc,sysbench}.json under DIR
-        against the committed baseline. Exit 0 (unchanged), 1 (drift detected), 2 (no baseline
-        workloads found).
+        against the committed baseline. A non-empty subset of baseline plans is informational;
+        any plan outside the baseline set, an empty new-stack plan set, or an added/missing SQL
+        digest is drift. Exit 0 (no drift), 1 (drift detected), 2 (no baseline workloads found).
 
 Which statements: STMT_TYPE = 'Select' (the new stack runs reads only; SET / SHOW / EXPLAIN
 are not compared), DIGEST not NULL (the "other" row of evicted statements), a non-empty
@@ -213,8 +214,21 @@ def compare_baseline(digests, baseline_wl, excluded_wl=None):
     """Compare one workload's tidb-rs plan digest sets against its committed baseline (#856).
 
     `digests` is `plan-match-<workload>.json`'s `"digests"` map (`{sql_digest: {"rs": [...], "text": ...}}`).
-    `baseline_wl` is `{sql_digest: {"plans": [...], "text": ...}}`.
-    SQL digests listed in `excluded_wl` (known non-deterministic plans) are skipped and counted.
+    `baseline_wl` is `{sql_digest: {"plans": [...], "text": ...}}`, where `plans` is the set of
+    known acceptable plan digests for that statement.
+
+    Classification:
+    - `unchanged`: current non-empty plan set equals the baseline plan set.
+    - `subset` (informational, NOT drift): current plan set is a non-empty strict subset of the
+      baseline set (some known plans were not exercised in this run).
+    - `changed` (drift): current plan set contains a plan outside the baseline set, or is empty
+      (`rs: []` — no new-stack plan produced).
+    - `added` (drift): SQL digest with non-empty `rs` plans not present in baseline.
+    - `missing` (drift): baseline SQL digest absent from the run.
+    - `excluded`: optional entries in `excluded_wl`. If an excluded entry specifies
+      `allowed_plans`, any current plan outside `allowed_plans` (or empty/missing plans) still
+      flags as drift; only entries whose observed plans stay inside `allowed_plans` (or have no
+      `allowed_plans` constraint) pass as excluded.
     """
     excluded_wl = excluded_wl or {}
     excluded_set = set(excluded_wl)
@@ -222,7 +236,34 @@ def compare_baseline(digests, baseline_wl, excluded_wl=None):
     current_keys = set(digests) - excluded_set
 
     unchanged = 0
-    changed, added, missing = [], [], []
+    excluded_pass = 0
+    subset, changed, added, missing = [], [], [], []
+    for d in sorted(excluded_set):
+        meta = excluded_wl.get(d) or {}
+        allowed = sorted(set(meta.get("allowed_plans") or []))
+        if not allowed:
+            excluded_pass += 1
+            continue
+        cur = digests.get(d)
+        text = ((cur or meta) or {}).get("text", "")[:TEXT_LEN]
+        if cur is None:
+            missing.append({"sql_digest": d, "text": text, "baseline": allowed})
+            continue
+        cur_plans = sorted(set(cur.get("rs") or []))
+        added_plans = sorted(set(cur_plans) - set(allowed))
+        removed_plans = sorted(set(allowed) - set(cur_plans))
+        if not cur_plans or added_plans:
+            changed.append({
+                "sql_digest": d,
+                "text": text,
+                "baseline": allowed,
+                "current": cur_plans,
+                "added_plans": added_plans,
+                "removed_plans": removed_plans,
+            })
+        else:
+            excluded_pass += 1
+
     for d in sorted(baseline_keys | current_keys):
         cur = digests.get(d)
         base = baseline_wl.get(d)
@@ -237,24 +278,36 @@ def compare_baseline(digests, baseline_wl, excluded_wl=None):
                 added.append({"sql_digest": d, "text": text, "current": cur_plans})
             continue
         base_plans = sorted(set(base.get("plans") or []))
-        if cur_plans == base_plans:
-            unchanged += 1
-        else:
+        added_plans = sorted(set(cur_plans) - set(base_plans))
+        removed_plans = sorted(set(base_plans) - set(cur_plans))
+        if not cur_plans or added_plans:
             changed.append({
                 "sql_digest": d,
                 "text": text,
                 "baseline": base_plans,
                 "current": cur_plans,
-                "added_plans": sorted(set(cur_plans) - set(base_plans)),
-                "removed_plans": sorted(set(base_plans) - set(cur_plans)),
+                "added_plans": added_plans,
+                "removed_plans": removed_plans,
             })
+        elif removed_plans:
+            subset.append({
+                "sql_digest": d,
+                "text": text,
+                "baseline": base_plans,
+                "current": cur_plans,
+                "missing_plans": removed_plans,
+            })
+        else:
+            unchanged += 1
     return {
         "baseline_digests": len(baseline_keys),
         "unchanged": unchanged,
+        "subset": subset,
+        "subset_count": len(subset),
         "changed": changed,
         "added": added,
         "missing": missing,
-        "excluded": len(excluded_set),
+        "excluded": excluded_pass,
         "changed_count": len(changed) + len(added) + len(missing),
     }
 
@@ -278,13 +331,16 @@ def stability_of(runs, baseline):
     return out
 
 
-def baseline_of(runs, old):
+def baseline_of(runs, old, merge=False):
     """Build `plan-stability-baseline.json` from `plan-match-{tpch,tpcc,sysbench}.json` in `runs`.
 
     Workloads in `BASELINE_WORKLOADS` not present in `runs` keep their entries from `old`.
     Excluded SQL digests from `old` are preserved and omitted from `"workloads"`.
+    When `merge=True`, observed `rs` plans are unioned into existing baseline entries instead of
+    replacing them (useful when seeding known multi-plan sets across several weekly artifacts).
     """
-    wls = {w: dict(v) for w, v in (old.get("workloads") or {}).items() if w in BASELINE_WORKLOADS}
+    wls = {w: {d: dict(entry) for d, entry in v.items()}
+           for w, v in (old.get("workloads") or {}).items() if w in BASELINE_WORKLOADS}
     excluded = {w: dict(sorted(v.items())) for w, v in (old.get("excluded") or {}).items()
                 if w in BASELINE_WORKLOADS and v}
     for doc in runs:
@@ -292,18 +348,32 @@ def baseline_of(runs, old):
         if wl not in BASELINE_WORKLOADS or doc.get("error") or "digests" not in doc:
             continue
         excl = set(excluded.get(wl, ()))
-        wls[wl] = {
+        cur_entries = {
             d: {"plans": sorted(set(v.get("rs") or [])), "text": v.get("text", "")[:TEXT_LEN]}
             for d, v in sorted(doc["digests"].items())
             if d not in excl and (v.get("rs") or [])
         }
+        if merge and wl in wls:
+            merged = dict(wls[wl])
+            for d, entry in cur_entries.items():
+                if d in merged:
+                    merged[d] = {
+                        "plans": sorted(set(merged[d].get("plans") or []) | set(entry["plans"])),
+                        "text": entry["text"] or merged[d].get("text", ""),
+                    }
+                else:
+                    merged[d] = entry
+            wls[wl] = dict(sorted(merged.items()))
+        else:
+            wls[wl] = cur_entries
     return {
         "_comment": (
             "Plan stability baseline for tidb-rs (--new-stack=strict) on benchmark workloads "
-            "(TPC-H 22, TPC-C, sysbench; #856, ROADMAP §7.2 layer 3). Records tidb-rs's own "
-            "plan digest set per SQL digest so weekly runs report plan drift over time. A PR "
-            "that intentionally changes a plan must explain why in the PR body and update this "
-            "file via `python3 tools/weekly/plan_match.py baseline --in <run-dir> "
+            "(TPC-H 22, TPC-C, sysbench; #856, ROADMAP §7.2 layer 3). Each entry stores the set "
+            "of known plan digests for that SQL digest: a non-empty subset is informational; "
+            "a plan outside the baseline set, an empty new-stack plan set, or an added/missing "
+            "SQL digest raises REGRESSED. Refresh from weekly CI artifacts via "
+            "`python3 tools/weekly/plan_match.py baseline --in <artifact-dir> "
             "--baseline tools/weekly/plan-stability-baseline.json "
             "--out tools/weekly/plan-stability-baseline.json`."
         ),
@@ -439,7 +509,7 @@ def cmd_expected(args):
 
 
 def cmd_baseline(args):
-    doc = baseline_of(runs_in(args.inp), load_baseline(args.baseline))
+    doc = baseline_of(runs_in(args.inp), load_baseline(args.baseline), merge=args.merge)
     with open(args.out, "w") as f:
         json.dump(doc, f, indent=1)
         f.write("\n")
@@ -459,7 +529,8 @@ def cmd_stability(args):
     drift = 0
     for wl, r in sorted(res.items()):
         drift += r["changed_count"]
-        print(f"{wl}: {r['unchanged']}/{r['baseline_digests']} unchanged "
+        print(f"{wl}: {r['unchanged']}/{r['baseline_digests']} exact, "
+              f"{r['subset_count']} subset "
               f"(changed {len(r['changed'])}, added {len(r['added'])}, "
               f"missing {len(r['missing'])}, excluded {r['excluded']})")
         for item in r["changed"]:
@@ -473,6 +544,11 @@ def cmd_stability(args):
         for item in r["missing"]:
             base_s = ", ".join(p[:12] for p in item["baseline"]) or "none"
             print(f"  missing {item['sql_digest'][:12]} ({item['text'][:80]}): was [{base_s}]")
+        for item in r["subset"]:
+            base_s = ", ".join(p[:12] for p in item["baseline"]) or "none"
+            cur_s = ", ".join(p[:12] for p in item["current"]) or "none"
+            print(f"  subset  {item['sql_digest'][:12]} ({item['text'][:80]}): "
+                  f"[{cur_s}] of [{base_s}] (info only)")
     sys.exit(1 if drift else 0)
 
 
@@ -510,6 +586,8 @@ def main():
     p = sub.add_parser("baseline")
     p.add_argument("--in", dest="inp", required=True)
     p.add_argument("--baseline", help="existing plan-stability-baseline.json to preserve untouched workloads/excluded")
+    p.add_argument("--merge", action="store_true",
+                   help="union observed plans into existing baseline entries instead of replacing them")
     p.add_argument("--out", required=True)
     p = sub.add_parser("stability")
     p.add_argument("--in", dest="inp", required=True)

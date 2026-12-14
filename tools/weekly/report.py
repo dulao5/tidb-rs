@@ -1406,8 +1406,10 @@ def plan_stability_summary(cur_ps):
             "part": r.get("part"),
             "baseline_digests": r.get("baseline_digests"),
             "unchanged": r.get("unchanged"),
+            "subset_count": r.get("subset_count", 0),
             "changed_count": r.get("changed_count"),
             "excluded": r.get("excluded"),
+            "subset": r.get("subset") or [],
             "changed": r.get("changed"),
             "added": r.get("added"),
             "missing": r.get("missing"),
@@ -1424,14 +1426,16 @@ def section_plan_stability(cur_ps, lines, top=20):
         return
     lines.append("Compares `tidb-rs` (`--new-stack=strict`) plan digest sets on TPC-H, TPC-C and "
                  "sysbench against `tools/weekly/plan-stability-baseline.json` (#856). "
-                 "Any PR that intentionally changes a plan explains why in the PR body and updates "
-                 "the baseline.\n")
-    lines.append("| workload | part | baseline SQL digests | unchanged | changed | added | missing | excluded |")
-    lines.append("|---|---|--:|--:|--:|--:|--:|--:|")
+                 "Each entry stores the known plan set for a SQL digest: a non-empty subset is "
+                 "informational (`subset`), while a plan outside the baseline set, an empty "
+                 "new-stack plan set, or an added/missing SQL digest raises `REGRESSED`.\n")
+    lines.append("| workload | part | baseline SQL digests | exact | subset | changed | added | missing | excluded |")
+    lines.append("|---|---|--:|--:|--:|--:|--:|--:|--:|")
     for w, r in sorted(cur_ps.items()):
         lines.append(f"| {w} | {r.get('part')} | {r.get('baseline_digests')} | {r.get('unchanged')} | "
-                     f"{len(r.get('changed') or [])} | {len(r.get('added') or [])} | "
-                     f"{len(r.get('missing') or [])} | {r.get('excluded', 0)} |")
+                     f"{r.get('subset_count', 0)} | {len(r.get('changed') or [])} | "
+                     f"{len(r.get('added') or [])} | {len(r.get('missing') or [])} | "
+                     f"{r.get('excluded', 0)} |")
     lines.append("")
     drifts = []
     for w, r in sorted(cur_ps.items()):
@@ -1454,8 +1458,10 @@ def section_plan_stability(cur_ps, lines, top=20):
             lines.append(f"| {w} | {kind} | `{dg[:12]}` | `` {t} `` | {b_str} | {c_str} |")
         if len(drifts) > top:
             lines.append(f"\n{len(drifts) - top} more in `plan-stability.json`.")
-        lines.append("\nUpdate baseline after explaining the plan change in the PR body: "
-                     "`python3 tools/weekly/plan_match.py baseline --in <run-dir> "
+        lines.append("\nRefresh from the weekly CI `part-*` artifacts after explaining the plan "
+                     "change in the PR body: "
+                     "`gh run download <run-id> -n part-tpch -n part-tpcc -n part-ab -D /tmp/weekly && "
+                     "python3 tools/weekly/plan_match.py baseline --in /tmp/weekly "
                      "--baseline tools/weekly/plan-stability-baseline.json "
                      "--out tools/weekly/plan-stability-baseline.json`.\n")
 

@@ -90,18 +90,32 @@ without its comparison is INCOMPLETE.
 
 **Plan stability baseline** (#856; ROADMAP §7.2 layer 3).
 Separate from #854 (`tidb-rs` vs Go), `tools/weekly/plan-stability-baseline.json` stores
-`tidb-rs`'s (`--new-stack=strict`) own plan digest set per SQL digest on the three benchmark
+`tidb-rs`'s (`--new-stack=strict`) known plan digest set per SQL digest on the three benchmark
 workloads (`tpch` 22 queries, `tpcc`, `sysbench`). Reusing the `plan-match-*.json` files
 already collected by `plan_match.py collect` (zero extra workload runs), `report.py` compares
 each run's `rs` plan digest sets against `plan-stability-baseline.json`, writes a "Plan stability"
-section and `plan-stability.json`, and raises a yellow `REGRESSED` warning when any SQL digest's
-plans drift (`changed`, `added`, or `missing`). Known non-deterministic queries, if any, can be
-listed under `"excluded"` with a documented `reason`. A PR that intentionally changes a plan on
-TPC-H, TPC-C, or sysbench must explain why in the PR body and update the baseline:
+section and `plan-stability.json`, and raises a yellow `REGRESSED` warning only when a SQL digest
+produces a **new plan outside its baseline set**, produces **no new-stack plan at all** (`rs: []`),
+or is **added/missing** relative to the baseline. Seeing a non-empty strict **subset** of a
+statement's known baseline plans is reported as an informational `subset` count, not `REGRESSED`
+(this handles statements whose optimizer naturally alternates between two known plans across
+fresh clusters, such as TPC-C `39601b01e7dd` and `f920ab28ad8e`, without hiding a regression to
+a third plan).
+
+Because the check runs in the weekly CI workflow (a PR author normally does not have a local
+`<run-dir>`), update the baseline after a weekly run flags drift by downloading the `part-*`
+artifacts from that workflow run and refreshing the committed file (after explaining the
+intentional plan change in the PR body):
 
 ```sh
-python3 tools/weekly/plan_match.py stability --in <run-dir>
-python3 tools/weekly/plan_match.py baseline --in <run-dir> \
+gh run download <weekly-run-id> -n part-tpch -n part-tpcc -n part-ab -D /tmp/weekly-artifacts
+python3 tools/weekly/plan_match.py stability --in /tmp/weekly-artifacts
+# Replace a workload's baseline after an intentional plan change:
+python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts \
+    --baseline tools/weekly/plan-stability-baseline.json \
+    --out tools/weekly/plan-stability-baseline.json
+# Or union newly observed known variants without dropping existing plans:
+python3 tools/weekly/plan_match.py baseline --in /tmp/weekly-artifacts --merge \
     --baseline tools/weekly/plan-stability-baseline.json \
     --out tools/weekly/plan-stability-baseline.json
 ```

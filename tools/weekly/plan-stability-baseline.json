@@ -1,5 +1,5 @@
 {
- "_comment": "Plan stability baseline for tidb-rs (--new-stack=strict) on benchmark workloads (TPC-H 22, TPC-C, sysbench; #856, ROADMAP \u00a77.2 layer 3). Records tidb-rs's own plan digest set per SQL digest so weekly runs report plan drift over time. A PR that intentionally changes a plan must explain why in the PR body and update this file via `python3 tools/weekly/plan_match.py baseline --in <run-dir> --baseline tools/weekly/plan-stability-baseline.json --out tools/weekly/plan-stability-baseline.json`.",
+ "_comment": "Plan stability baseline for tidb-rs (--new-stack=strict) on benchmark workloads (TPC-H 22, TPC-C, sysbench; #856, ROADMAP \u00a77.2 layer 3). Each entry stores the set of known plan digests for that SQL digest: a non-empty subset is informational; a plan outside the baseline set, an empty new-stack plan set, or an added/missing SQL digest raises REGRESSED. Refresh from weekly CI artifacts via `python3 tools/weekly/plan_match.py baseline --in <artifact-dir> --baseline tools/weekly/plan-stability-baseline.json --out tools/weekly/plan-stability-baseline.json`.",
  "workloads": {
   "sysbench": {
    "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c": {
@@ -151,6 +151,13 @@
      "e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047"
     ],
     "text": "select `d_street_1` , `d_street_2` , `d_city` , `d_state` , `d_zip` , `d_name` from `district` where `d_w_id` = ? and `d_id` = ?"
+   },
+   "39601b01e7dd65eca522e2c269a675159880ec0925e552ede4658fa9c077838d": {
+    "plans": [
+     "17a2198651bb3a13bfa658c09ebf7c9591b8699317202285d3114903fee76360",
+     "216eb846c3538b955308b0a1b5c2dbfa64a21a65f370e6d6156039556e46d71c"
+    ],
+    "text": "select `c_discount` , `c_last` , `c_credit` , `w_tax` from `customer` , `warehouse` where `w_id` = ? and `c_w_id` = `w_id` and `c_d_id` = ? and `c_id` = ?"
    },
    "40b6a2ae925999c7135915bb8ecd607704c5b01dc9b900d02b32bbb3a152a521": {
     "plans": [
@@ -398,12 +405,5 @@
    }
   }
  },
- "excluded": {
-  "tpcc": {
-   "39601b01e7dd65eca522e2c269a675159880ec0925e552ede4658fa9c077838d": {
-    "reason": "Non-deterministic across fresh TPC-C clusters (both Go TiDB v8.5.8 and tidb-rs): warehouse has estRows=1.0 while customer PRIMARY(c_w_id, c_d_id, c_id) point-range estimates oscillate around 1.0 (e.g. 0.98 vs 1.03) depending on ANALYZE histogram bucket sampling for literal (c_d_id, c_id) values. Crossing 1.0 flips join-reorder tie-breaking and adds/removes a column-reordering Projection above the Cartesian HashJoin (216eb846c353... vs 17a2198651bb...), so some clusters observe only {216eb846...} and others observe {17a21986..., 216eb846...} at the same commit.",
-    "text": "select c_discount , c_last , c_credit , w_tax from customer , warehouse where w_id = ? and c_w_id = w_id and c_d_id = ? and c_id = ?"
-   }
-  }
- }
+ "excluded": {}
 }
