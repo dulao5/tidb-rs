@@ -108,10 +108,11 @@ pub enum StmtType {
     Begin,
     Commit,
     Rollback,
+    Other,
 }
 
 impl StmtType {
-    const COUNT: usize = 8;
+    const COUNT: usize = 9;
 
     /// The label value.
     pub fn as_str(self) -> &'static str {
@@ -124,6 +125,7 @@ impl StmtType {
             StmtType::Begin => "Begin",
             StmtType::Commit => "Commit",
             StmtType::Rollback => "Rollback",
+            StmtType::Other => "other",
         }
     }
 
@@ -138,6 +140,7 @@ impl StmtType {
             "Begin" => Some(StmtType::Begin),
             "Commit" => Some(StmtType::Commit),
             "Rollback" => Some(StmtType::Rollback),
+            "other" => Some(StmtType::Other),
             _ => None,
         }
     }
