@@ -516,7 +516,7 @@ fn derive_common_handle_table_path_stats(
 }
 
 // go: detachCondAndBuildRangeForPath L1 [M-CTX]
-fn detach_cond_and_build_range_for_path(
+pub(crate) fn detach_cond_and_build_range_for_path(
     sctx: &PlanCtx<'_>,
     path: &mut AccessPath,
     conds: &[ExprRef],
