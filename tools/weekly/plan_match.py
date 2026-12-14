@@ -25,6 +25,14 @@ digest (DIGEST) and compares the sets of plan digests per SQL digest.
     plan_match.py expected --in DIR [--expected F] --out F
         Writes the expected file from every plan-match-*.json under DIR (the workloads not in
         DIR keep their entries of --expected).
+    plan_match.py baseline --in DIR [--baseline F] --out F
+        Writes the plan-stability baseline (plan-stability-baseline.json, #856) from
+        plan-match-{tpch,tpcc,sysbench}.json under DIR (workloads not in DIR keep their entries
+        of --baseline; excluded entries are preserved).
+    plan_match.py stability --in DIR [--baseline F] [--json OUT]
+        Compares tidb-rs's plan digest sets in plan-match-{tpch,tpcc,sysbench}.json under DIR
+        against the committed baseline. Exit 0 (unchanged), 1 (drift detected), 2 (no baseline
+        workloads found).
 
 Which statements: STMT_TYPE = 'Select' (the new stack runs reads only; SET / SHOW / EXPLAIN
 are not compared), DIGEST not NULL (the "other" row of evicted statements), a non-empty
@@ -46,6 +54,10 @@ import re
 import sys
 
 STATUSES = ("match", "partial", "mismatch", "missing")
+# Benchmark workloads tracked in the repository plan-stability baseline (#856, ROADMAP §7.2 layer 3).
+BASELINE_WORKLOADS = ("tpch", "tpcc", "sysbench")
+DEFAULT_BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "plan-stability-baseline.json")
 # statements_summary_history has every window, the current one included (Go reader.go); columns
 # the new stack collects (D14.2 spec §3.4), never SELECT *.
 SUMMARY_SQL = ("SELECT DIGEST, DIGEST_TEXT, PLAN_DIGEST, EXEC_COUNT FROM "
@@ -188,6 +200,118 @@ def load_expected(path):
         return json.load(f)
 
 
+def load_baseline(path):
+    if not path or not os.path.exists(path):
+        return {"workloads": {}, "excluded": {}}
+    with open(path) as f:
+        doc = json.load(f)
+    return {"workloads": dict(doc.get("workloads") or {}),
+            "excluded": dict(doc.get("excluded") or {})}
+
+
+def compare_baseline(digests, baseline_wl, excluded_wl=None):
+    """Compare one workload's tidb-rs plan digest sets against its committed baseline (#856).
+
+    `digests` is `plan-match-<workload>.json`'s `"digests"` map (`{sql_digest: {"rs": [...], "text": ...}}`).
+    `baseline_wl` is `{sql_digest: {"plans": [...], "text": ...}}`.
+    SQL digests listed in `excluded_wl` (known non-deterministic plans) are skipped and counted.
+    """
+    excluded_wl = excluded_wl or {}
+    excluded_set = set(excluded_wl)
+    baseline_keys = set(baseline_wl) - excluded_set
+    current_keys = set(digests) - excluded_set
+
+    unchanged = 0
+    changed, added, missing = [], [], []
+    for d in sorted(baseline_keys | current_keys):
+        cur = digests.get(d)
+        base = baseline_wl.get(d)
+        text = ((cur or base) or {}).get("text", "")[:TEXT_LEN]
+        if base is not None and cur is None:
+            missing.append({"sql_digest": d, "text": text,
+                            "baseline": sorted(base.get("plans") or [])})
+            continue
+        cur_plans = sorted(set((cur or {}).get("rs") or []))
+        if base is None:
+            if cur_plans:
+                added.append({"sql_digest": d, "text": text, "current": cur_plans})
+            continue
+        base_plans = sorted(set(base.get("plans") or []))
+        if cur_plans == base_plans:
+            unchanged += 1
+        else:
+            changed.append({
+                "sql_digest": d,
+                "text": text,
+                "baseline": base_plans,
+                "current": cur_plans,
+                "added_plans": sorted(set(cur_plans) - set(base_plans)),
+                "removed_plans": sorted(set(base_plans) - set(cur_plans)),
+            })
+    return {
+        "baseline_digests": len(baseline_keys),
+        "unchanged": unchanged,
+        "changed": changed,
+        "added": added,
+        "missing": missing,
+        "excluded": len(excluded_set),
+        "changed_count": len(changed) + len(added) + len(missing),
+    }
+
+
+def stability_of(runs, baseline):
+    """Compare benchmark workloads present in `runs` (and non-empty in `baseline`) against
+    `baseline` (`plan-stability-baseline.json`, #856)."""
+    base_wls = baseline.get("workloads") or {}
+    excl_wls = baseline.get("excluded") or {}
+    by_wl = {doc["workload"]: doc for doc in runs
+             if doc.get("workload") in BASELINE_WORKLOADS
+             and not doc.get("error") and "digests" in doc}
+    out = {}
+    for wl in sorted(by_wl):
+        if wl not in base_wls:
+            continue
+        doc = by_wl[wl]
+        res = compare_baseline(doc["digests"], base_wls[wl], excl_wls.get(wl))
+        res["part"] = doc.get("part")
+        out[wl] = res
+    return out
+
+
+def baseline_of(runs, old):
+    """Build `plan-stability-baseline.json` from `plan-match-{tpch,tpcc,sysbench}.json` in `runs`.
+
+    Workloads in `BASELINE_WORKLOADS` not present in `runs` keep their entries from `old`.
+    Excluded SQL digests from `old` are preserved and omitted from `"workloads"`.
+    """
+    wls = {w: dict(v) for w, v in (old.get("workloads") or {}).items() if w in BASELINE_WORKLOADS}
+    excluded = {w: dict(sorted(v.items())) for w, v in (old.get("excluded") or {}).items()
+                if w in BASELINE_WORKLOADS and v}
+    for doc in runs:
+        wl = doc.get("workload")
+        if wl not in BASELINE_WORKLOADS or doc.get("error") or "digests" not in doc:
+            continue
+        excl = set(excluded.get(wl, ()))
+        wls[wl] = {
+            d: {"plans": sorted(set(v.get("rs") or [])), "text": v.get("text", "")[:TEXT_LEN]}
+            for d, v in sorted(doc["digests"].items())
+            if d not in excl and (v.get("rs") or [])
+        }
+    return {
+        "_comment": (
+            "Plan stability baseline for tidb-rs (--new-stack=strict) on benchmark workloads "
+            "(TPC-H 22, TPC-C, sysbench; #856, ROADMAP §7.2 layer 3). Records tidb-rs's own "
+            "plan digest set per SQL digest so weekly runs report plan drift over time. A PR "
+            "that intentionally changes a plan must explain why in the PR body and update this "
+            "file via `python3 tools/weekly/plan_match.py baseline --in <run-dir> "
+            "--baseline tools/weekly/plan-stability-baseline.json "
+            "--out tools/weekly/plan-stability-baseline.json`."
+        ),
+        "workloads": dict(sorted(wls.items())),
+        "excluded": dict(sorted(excluded.items())),
+    }
+
+
 def cmd_reset(args):
     conn = connect(args.a)
     with conn.cursor() as cur:
@@ -314,6 +438,44 @@ def cmd_expected(args):
         f.write("\n")
 
 
+def cmd_baseline(args):
+    doc = baseline_of(runs_in(args.inp), load_baseline(args.baseline))
+    with open(args.out, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+
+
+def cmd_stability(args):
+    baseline = load_baseline(args.baseline)
+    res = stability_of(runs_in(args.inp), baseline)
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(res, f, indent=1)
+            f.write("\n")
+    if not res:
+        print("no benchmark workloads (tpch, tpcc, sysbench) found to compare against baseline",
+              file=sys.stderr)
+        sys.exit(2)
+    drift = 0
+    for wl, r in sorted(res.items()):
+        drift += r["changed_count"]
+        print(f"{wl}: {r['unchanged']}/{r['baseline_digests']} unchanged "
+              f"(changed {len(r['changed'])}, added {len(r['added'])}, "
+              f"missing {len(r['missing'])}, excluded {r['excluded']})")
+        for item in r["changed"]:
+            base_s = ", ".join(p[:12] for p in item["baseline"]) or "none"
+            cur_s = ", ".join(p[:12] for p in item["current"]) or "none"
+            print(f"  changed {item['sql_digest'][:12]} ({item['text'][:80]}): "
+                  f"baseline [{base_s}] -> current [{cur_s}]")
+        for item in r["added"]:
+            cur_s = ", ".join(p[:12] for p in item["current"]) or "none"
+            print(f"  added   {item['sql_digest'][:12]} ({item['text'][:80]}): [{cur_s}]")
+        for item in r["missing"]:
+            base_s = ", ".join(p[:12] for p in item["baseline"]) or "none"
+            print(f"  missing {item['sql_digest'][:12]} ({item['text'][:80]}): was [{base_s}]")
+    sys.exit(1 if drift else 0)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -345,9 +507,17 @@ def main():
     p.add_argument("--in", dest="inp", required=True)
     p.add_argument("--expected")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("baseline")
+    p.add_argument("--in", dest="inp", required=True)
+    p.add_argument("--baseline", help="existing plan-stability-baseline.json to preserve untouched workloads/excluded")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("stability")
+    p.add_argument("--in", dest="inp", required=True)
+    p.add_argument("--baseline", default=DEFAULT_BASELINE, help=f"plan-stability-baseline.json (default {DEFAULT_BASELINE})")
+    p.add_argument("--json", help="optional JSON output path")
     args = ap.parse_args()
     {"reset": cmd_reset, "snapshot": cmd_snapshot, "tpch": cmd_tpch, "collect": cmd_collect,
-     "expected": cmd_expected}[args.cmd](args)
+     "expected": cmd_expected, "baseline": cmd_baseline, "stability": cmd_stability}[args.cmd](args)
 
 
 if __name__ == "__main__":

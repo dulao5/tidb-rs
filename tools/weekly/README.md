@@ -88,6 +88,24 @@ ran, is RED; regenerate it with `plan_match.py expected --in <run dir> --expecte
 tools/weekly/plan-digest-expected.json --out tools/weekly/plan-digest-expected.json`. A part
 without its comparison is INCOMPLETE.
 
+**Plan stability baseline** (#856; ROADMAP §7.2 layer 3).
+Separate from #854 (`tidb-rs` vs Go), `tools/weekly/plan-stability-baseline.json` stores
+`tidb-rs`'s (`--new-stack=strict`) own plan digest set per SQL digest on the three benchmark
+workloads (`tpch` 22 queries, `tpcc`, `sysbench`). Reusing the `plan-match-*.json` files
+already collected by `plan_match.py collect` (zero extra workload runs), `report.py` compares
+each run's `rs` plan digest sets against `plan-stability-baseline.json`, writes a "Plan stability"
+section and `plan-stability.json`, and raises a yellow `REGRESSED` warning when any SQL digest's
+plans drift (`changed`, `added`, or `missing`). Known non-deterministic queries, if any, can be
+listed under `"excluded"` with a documented `reason`. A PR that intentionally changes a plan on
+TPC-H, TPC-C, or sysbench must explain why in the PR body and update the baseline:
+
+```sh
+python3 tools/weekly/plan_match.py stability --in <run-dir>
+python3 tools/weekly/plan_match.py baseline --in <run-dir> \
+    --baseline tools/weekly/plan-stability-baseline.json \
+    --out tools/weekly/plan-stability-baseline.json
+```
+
 **Slow log & statements summary** (#887; `specs/D14.2-stmtsummary/spec.md` §5.6).
 The `tpch`, `tpcc` and `ab` parts also compare the slow log and `information_schema.statements_summary_history`
 of the strict tidb-rs against Go TiDB field by field (`tools/weekly/slowlog_match.py`). Each part

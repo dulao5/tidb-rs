@@ -1,0 +1,409 @@
+{
+ "_comment": "Plan stability baseline for tidb-rs (--new-stack=strict) on benchmark workloads (TPC-H 22, TPC-C, sysbench; #856, ROADMAP \u00a77.2 layer 3). Records tidb-rs's own plan digest set per SQL digest so weekly runs report plan drift over time. A PR that intentionally changes a plan must explain why in the PR body and update this file via `python3 tools/weekly/plan_match.py baseline --in <run-dir> --baseline tools/weekly/plan-stability-baseline.json --out tools/weekly/plan-stability-baseline.json`.",
+ "workloads": {
+  "sysbench": {
+   "086e3fbd2732f7671c17f299d4320689deeeb87ba031240e1e598a0ca14f808c": {
+    "plans": [
+     "31a22dc0aebee822c1864adc9e9d7ff5ecf4c93d0ee3b4b0c20d5c13f6e81f09",
+     "40f1e64a1742b750d9b80ff46c33c196fe897404ddf8a408b6f289e1c7e95ed0",
+     "cef0e0513dae408737b3b2ae3d72ab57872d510217ca893c930a90c180a379c0",
+     "f06b1c3c23af86cb8594f2bf0f4acdec8fc6c7a46eb30e0b3f2e454504219ef3"
+    ],
+    "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and ?"
+   },
+   "0a936ec19b67b8be6efe95bba8effcec49ffdd046013241d81258d62c34cde79": {
+    "plans": [
+     "8a50d0d35260fe873c5d193b1545670c3f1fd6df5ea8cc56089ad72bf45c735c"
+    ],
+    "text": "select distinct `c` from `sbtest1` where `id` between ? and - ? order by `c`"
+   },
+   "21bd532e8b10c927d3ac0c1590ebecc97c133d98a947fc6a5c75850335f2d9fb": {
+    "plans": [
+     "035a52d56f04f3c8c5df47793047b9e1c30c070394658f9af5205664f7aafe0b",
+     "768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between - ? and ?"
+   },
+   "2c742bbae092411718f02f64ed4d1d87bdc7db24e84e74dd6668a58d240c2ec9": {
+    "plans": [
+     "9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between ? and - ?"
+   },
+   "48c905ec24def6bc893e3844433990654c4666044adc01db1e00e7ae97bd9470": {
+    "plans": [
+     "04500b49f759e055d5625ad5c4f472f1a4b5c98d9d187400d2aae27d80b5bbd9",
+     "2994bf4e98441955bf2d82854cc554735a47457641ec66a67620139697911772",
+     "321fba13ea40ef7659255b321c28ad975feaf1fa4a5f64232878b049d869a8ed"
+    ],
+    "text": "select `c` from `sbtest1` where `id` = ?"
+   },
+   "4e643f3d2a4a1c4587c45a12e8300acee29f69edcb515dd0db574bada7602fc9": {
+    "plans": [
+     "9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between ? and - ? order by `c`"
+   },
+   "4fcb3f253be08fe9eb3c8e45c2ea4400ef315cf44093a5b2f0fbef2092953398": {
+    "plans": [
+     "2994bf4e98441955bf2d82854cc554735a47457641ec66a67620139697911772",
+     "768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423",
+     "9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between ? and ?"
+   },
+   "57d881fe42489092e62f9f9df91112af616e72fcbf1e8828a5de70598ce64196": {
+    "plans": [
+     "e50e57f018361c0345663840066b1164205a0a546091d24d569adfe09a3ae9d5"
+    ],
+    "text": "select distinct `c` from `sbtest1` where `id` between - ? and - ? order by `c`"
+   },
+   "6d669e9f56ec6e10db438f9f0a1434c5dd2f9a52abf9665d9d1f8b846e174b38": {
+    "plans": [
+     "cef0e0513dae408737b3b2ae3d72ab57872d510217ca893c930a90c180a379c0"
+    ],
+    "text": "select sum ( `k` ) from `sbtest1` where `id` between ? and - ?"
+   },
+   "6f3ef9ef896b7be1dc0dc813674cb1aa5c5329dabf4e27439ff4a473ccea2103": {
+    "plans": [
+     "768e1c3db21e48234303bd0cc4e4f710bfe8801915d0fed1bb13850b1f2cd423"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between - ? and - ?"
+   },
+   "8cbfd99f13cd0768521b7a3814bdfdfc0c6af90ae0757494e3de1632e0ebf47e": {
+    "plans": [
+     "40f1e64a1742b750d9b80ff46c33c196fe897404ddf8a408b6f289e1c7e95ed0"
+    ],
+    "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and - ?"
+   },
+   "91bb55b99d9ccebd9d3e91e7d886ebeb10da840894ad349e760d63b7d65d8a2f": {
+    "plans": [
+     "8aafc59ce9b934817dd413910cb06ad45dea10e4aa446d88f8e74d5e5255205f"
+    ],
+    "text": "select ? , `c` from `sbtest1` where `id` = ?"
+   },
+   "920c70182608ac2a364ddbe916ddb50054da298dff7498c164daa0e85007c838": {
+    "plans": [
+     "07afbfac15b3a914a009259ff31a31909280a99509aacad672f775a4f741c89f",
+     "7a3ac6f36d007abb61a300c3ab6bf9e1545f6296a7d0e50100174c7c8605e2d3"
+    ],
+    "text": "select distinct `c` from `sbtest1` where `id` between - ? and ? order by `c`"
+   },
+   "96d00c0b3f08795fe94e2d712fa1078ab7809faf4e81d198f276c0dede818cf9": {
+    "plans": [
+     "7a3ac6f36d007abb61a300c3ab6bf9e1545f6296a7d0e50100174c7c8605e2d3",
+     "8a50d0d35260fe873c5d193b1545670c3f1fd6df5ea8cc56089ad72bf45c735c",
+     "e50e57f018361c0345663840066b1164205a0a546091d24d569adfe09a3ae9d5",
+     "f3f64d1404965ba994bff43c0f524eb52c96d0e230eebd63609cdddc123dadfd"
+    ],
+    "text": "select distinct `c` from `sbtest1` where `id` between ? and ? order by `c`"
+   },
+   "a903bf17f0b3e5a80718086305b3491f6d9b2a5863466e5667934e0174e02040": {
+    "plans": [
+     "2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb",
+     "5a233a6093835135d1b2cd2ed427399cbcf19d068221301e01c5a907c22a5ba7"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between - ? and ? order by `c`"
+   },
+   "b5b38322b7be560edb04f33f15b15a885e7c6209a22b56b0804622e397199b54": {
+    "plans": [
+     "2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb",
+     "9985e4315fea7f251f4b248cef6ad6211972be1e40c009fe8a3dd8811386e1f4",
+     "c7972d6aac6f37d7f2dd3d3c95875ae7da6342a7350d8ab6abd1e42b0d43de61"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between ? and ? order by `c`"
+   },
+   "b9e7f647fb51fa13037976dc9fd02bd80ed41b794b0ade19a60b9b96facfa3b5": {
+    "plans": [
+     "2a94002dbeaeb9d9b547c331380f0bf2091422d739076a184294c64b6c7f98bb"
+    ],
+    "text": "select `c` from `sbtest1` where `id` between - ? and - ? order by `c`"
+   },
+   "fc7d494a96ff6ae5540c0ec068cac9b8235b37548092efc8e1943b7a53415e99": {
+    "plans": [
+     "bc26c2dd9c3d075d7670136f56c1fcdbcd76e29b554cef4f8ed217e96f5d6929",
+     "f06b1c3c23af86cb8594f2bf0f4acdec8fc6c7a46eb30e0b3f2e454504219ef3"
+    ],
+    "text": "select sum ( `k` ) from `sbtest1` where `id` between - ? and ?"
+   }
+  },
+  "tpcc": {
+   "03132fee5399ce87f59456e96aef3849347106f7e848646b3148d9cdc2abad84": {
+    "plans": [
+     "fcbca9819d504b12d9a0f2891606dde76b4f2fd6d8cabe1465d31255683ef80f"
+    ],
+    "text": "select `o_d_id` , `o_c_id` from `orders` where `o_w_id` = ? and `o_d_id` = ? and `o_id` = ?"
+   },
+   "09ea329b84770b164edfc8a98b45b469d6fd8a20b9851f7cc061bca6e2be2879": {
+    "plans": [
+     "b79ff9457828481195c65b039209b6aa5b1c8884e4be920a1469d6c528100729"
+    ],
+    "text": "select `s_i_id` , `s_quantity` , `s_data` , `s_dist_01` , `s_dist_02` , `s_dist_03` , `s_dist_04` , `s_dist_05` , `s_dist_06` , `s_dist_07` , `s_dist_08` , `s_dist_09` , `s_dist_10` from `stock` where"
+   },
+   "1494efb87704f9c65842f63d9d8cfcb2848076124c04989ee83c7472bd0b1fc1": {
+    "plans": [
+     "5a329684e0e6fd26f562f69663701740da5794fd399a25a053dcf8241b849ff1"
+    ],
+    "text": "select `no_o_id` from `new_order` where `no_w_id` = ? and `no_d_id` = ? order by `no_o_id` asc limit ?"
+   },
+   "26c178d9e9d77b17198d19b309054e15ba3480609fd27e83609e5170f32cc2e4": {
+    "plans": [
+     "e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047"
+    ],
+    "text": "select `d_street_1` , `d_street_2` , `d_city` , `d_state` , `d_zip` , `d_name` from `district` where `d_w_id` = ? and `d_id` = ?"
+   },
+   "40b6a2ae925999c7135915bb8ecd607704c5b01dc9b900d02b32bbb3a152a521": {
+    "plans": [
+     "e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047"
+    ],
+    "text": "select `d_next_o_id` , `d_tax` from `district` where `d_id` = ? and `d_w_id` = ?"
+   },
+   "44ab0ff9b4a746a154545c1a697ae7db1672e9d1698901648f7e4f40dbc55ef7": {
+    "plans": [
+     "ad89648c5960f49d6f5377fa22ee752064fb1e738a0c8458eccbd709dab50a26"
+    ],
+    "text": "select `o_id` , `o_carrier_id` , `o_entry_d` from `orders` where `o_w_id` = ? and `o_d_id` = ? and `o_c_id` = ? order by `o_id` desc limit ?"
+   },
+   "4bc5fb9ef33568c312c253d4716207596a0c7b41070672c66e64b5dc635bd5a8": {
+    "plans": [
+     "21817ae189babed84a2827db619a227175a79499a3b97f4acf38d109e4c9ec0d"
+    ],
+    "text": "select count ( `c_id` ) `namecnt` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_last` = ?"
+   },
+   "63ba0817a876516719096e99e09163a1d952c20d41ffd23bfc796a024514fc32": {
+    "plans": [
+     "3875baa734c236ef8c3976d3174287551ccca6bb9a674a4a92ef0a265f3f379b",
+     "39b4773f53d6c8106d913f26a6b0a1b471fcddd767d5d6c582eb378e9f68f462"
+    ],
+    "text": "select `c_balance` , `c_first` , `c_middle` , `c_last` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_id` = ?"
+   },
+   "715313516b9ce360150265635114b6bc21f0bcfe0bac234fc038d7aa7ab7535b": {
+    "plans": [
+     "4062e7d8a8313b063bd919f5887035848d48369269cbdc6d11b00e1655b52e02"
+    ],
+    "text": "select `ol_d_id` , sum ( `ol_amount` ) from `order_line` where ( `ol_w_id` , `ol_d_id` , `ol_o_id` ) in ( ( ... ) ) group by `ol_d_id`"
+   },
+   "773ef38c70fcdf77f8693f3029611ac8faf9bbf79601bfa170dc56f1f67d17f8": {
+    "plans": [
+     "77a832b2b8e16b3e2d7f9076671122d8d9202848eedf2d5db6e1a55826da6080"
+    ],
+    "text": "select `o_d_id` , `o_c_id` from `orders` where ( `o_w_id` , `o_d_id` , `o_id` ) in ( ( ... ) )"
+   },
+   "7fbef5e4f3da4195487775142027278d4ef868d5a267ecd9a98afae2a1f9d644": {
+    "plans": [
+     "1dba1ccde24ad2f8bafb9c423e14f6dcfe7b9f90d4f51c6d939fdf1cad3da615",
+     "6ac3507ffb0525ec2f07030f350adeec6c247f1738cc5a42815cde623b170a32"
+    ],
+    "text": "select `w_street_1` , `w_street_2` , `w_city` , `w_state` , `w_zip` , `w_name` from `warehouse` where `w_id` = ?"
+   },
+   "8fc2693c087b808a998479386825b759ecb7f4cf69e761677567736f40b0152c": {
+    "plans": [
+     "14eb119f7b76f56892caad9fe930023122462d901b08b8d4dc80f9b147030adf",
+     "82b77436212f097afc09a229c0ff108d26b23ec2c262f70f9c0a63647abde134"
+    ],
+    "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` in ( ... )"
+   },
+   "b2a5c1b27fbd64c54bd241129b9cb7c1815aba19c3e03d3ff21539725ac6958e": {
+    "plans": [
+     "45bc80c1a2282821a857971cbf18d647c8c959e69504ec9f1b23b478fac1f4e4",
+     "a85d21723bb6f2e85c0dd4f1cad02a7c5a06319c001e6ccdec212f71fa5c9b64"
+    ],
+    "text": "select `s_i_id` , `s_quantity` , `s_data` , `s_dist_01` , `s_dist_02` , `s_dist_03` , `s_dist_04` , `s_dist_05` , `s_dist_06` , `s_dist_07` , `s_dist_08` , `s_dist_09` , `s_dist_10` from `stock` where"
+   },
+   "b689de08333a9aee5d881e94334b06b58036c82806d7a60ac0c387b402d9f4df": {
+    "plans": [
+     "e826dd2bcce0aeaf3e03962b7487fb30deea39de2a5984fc2179d93d79776047"
+    ],
+    "text": "select `d_next_o_id` from `district` where `d_w_id` = ? and `d_id` = ?"
+   },
+   "b76847f38b7a508fa86dc8676acea21ff5aa073acc15dfec5407ec9d7bcc6e07": {
+    "plans": [
+     "f8917750c1c01cb65dea04aa0f58e601d1bd3810877a59a89c0878e5e9f3671b",
+     "f924301a1532ddc5d02f6e4061e6a1031d798f8adf56dcca3448b4b6f4f43028"
+    ],
+    "text": "select `i_price` , `i_name` , `i_data` , `i_id` from `item` where `i_id` = ?"
+   },
+   "c360a20a84bf1bf59dad0277e145673a469241273114901c3a752a9ff1543687": {
+    "plans": [
+     "41894c5605be0df36df0da5bf07dbdc3a60755736181d252fb7ac9cde569f4bc",
+     "62678033732dc83ef322bd90a8724a68b446c7e42ff08e4de3e7c99d0f32b711",
+     "7db6639f6cf4e41c0d7b77a49fab6211bab5d32fea88537e76b66604c2fd60bb"
+    ],
+    "text": "select count ( distinct ( `s_i_id` ) ) `stock_count` from `order_line` , `stock` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` < ? and `ol_o_id` >= ? - ? and `s_w_id` = ? and `s_i_id` = `ol_i_id"
+   },
+   "c874ca5737aa0a0152a5c89f517ca94d6802a6c1e0627b6941716054f608e971": {
+    "plans": [
+     "60b2ed3b8c63880766bf0a38d7eb139232f66d217ad37c7735a295f4eb08f141"
+    ],
+    "text": "select `ol_i_id` , `ol_supply_w_id` , `ol_quantity` , `ol_amount` , `ol_delivery_d` from `order_line` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` = ?"
+   },
+   "ce9535f097a880afc4ed58ae038c64380d3af2434a1058aa594cee811bb37fc4": {
+    "plans": [
+     "69189e3f17825b1cffadd4fc1339e65d4a623ed12ca3c8f9cc9f4f6468f98d85"
+    ],
+    "text": "select sum ( `ol_amount` ) from `order_line` where `ol_w_id` = ? and `ol_d_id` = ? and `ol_o_id` = ?"
+   },
+   "d83d0bb87de59a336cd4154a7d414b1f1a9c68cb2af784c986501f0ed23d2b01": {
+    "plans": [
+     "39b4773f53d6c8106d913f26a6b0a1b471fcddd767d5d6c582eb378e9f68f462"
+    ],
+    "text": "select `c_first` , `c_middle` , `c_last` , `c_street_1` , `c_street_2` , `c_city` , `c_state` , `c_zip` , `c_phone` , `c_credit` , `c_credit_lim` , `c_discount` , `c_balance` , `c_since` from `custome"
+   },
+   "e4a641cca2d34c416c1cb6b7f7304390cde2242cdb0efadbefc190bf3ef0af6b": {
+    "plans": [
+     "39b4773f53d6c8106d913f26a6b0a1b471fcddd767d5d6c582eb378e9f68f462"
+    ],
+    "text": "select `c_data` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_id` = ?"
+   },
+   "f920ab28ad8e48a6b5a19364e29e36d1cb3e7b3fd7008cb2416738e57ee77657": {
+    "plans": [
+     "c0eb8b8aceb6ec4bf5feeea7d7f762b2c2e74de9fade03920e5e5fefe8eb0c2f",
+     "d407edcce855de9297cd0de530da5597a0bc956233889c35f81cc8f98035f83a"
+    ],
+    "text": "select `c_balance` , `c_first` , `c_middle` , `c_id` from `customer` where `c_w_id` = ? and `c_d_id` = ? and `c_last` = ? order by `c_first` asc"
+   }
+  },
+  "tpch": {
+   "010674267496040bbf5d6540bdc85d385f19bd4763e37ffe616918601412ae51": {
+    "plans": [
+     "611f7b5651ae5035fb91408ae06e84ba7acf6885a995edda8e1fef9355d599a3"
+    ],
+    "text": "select `s_acctbal` , `s_name` , `n_name` , `p_partkey` , `p_mfgr` , `s_address` , `s_phone` , `s_comment` from `part` , `supplier` , `partsupp` , `nation` , region where `p_partkey` = `ps_partkey` and"
+   },
+   "041dfdaa9c12e45a1af5b3def7a136415db41159ba67ae929f07419464ad8798": {
+    "plans": [
+     "3b72971186e610970b72f4dd02ff9af7cf2bb3e5898bfac29ed540a93b3b5c5a"
+    ],
+    "text": "select `c_count` , count ( ? ) as `custdist` from ( select `c_custkey` , count ( `o_orderkey` ) as `c_count` from `customer` left outer join `orders` on `c_custkey` = `o_custkey` and `o_comment` not l"
+   },
+   "05175512a0928ce854b5ecf677ac4c5fe3b1d33bc4cfd33e712e1347a3d86dad": {
+    "plans": [
+     "672ea6f17062dcac6c9a5977160c39bfb1ff4d2600c49dff2e9fa0691bdcce0a"
+    ],
+    "text": "select `supp_nation` , `cust_nation` , `l_year` , sum ( `volume` ) as `revenue` from ( select `n1` . `n_name` as `supp_nation` , `n2` . `n_name` as `cust_nation` , extract ( year from `l_shipdate` ) a"
+   },
+   "444dec557d7d49e54673f70783f0ae188acbc4f19635caafabb465ac83a02407": {
+    "plans": [
+     "2362adb6eab2cf89fe4c59f2ab2a980264c3498da6e5e14600ce1b614cf1bf23"
+    ],
+    "text": "select sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` from `lineitem` , `part` where ( `p_partkey` = `l_partkey` and `p_brand` = ? and `p_container` in ( ... ) and `l_quantity` >= ? and"
+   },
+   "478d58e258bdb326109670ad4f324d6df6f6b4ed9c7519da9cf8f6ef65978db5": {
+    "plans": [
+     "ded9190982c5cd4ae2ad380544b1878cc6696ffdfe01db83b1bc53f4045db952"
+    ],
+    "text": "select ? * sum ( case when `p_type` like ? then `l_extendedprice` * ( ? - `l_discount` ) else ? end ) / sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `promo_revenue` from `lineitem` , `part` whe"
+   },
+   "4a863ed474f5b0991976b428a827464281a525d5504f9d1c56b4678da5fbd74b": {
+    "plans": [
+     "08647c533d8ed6cc19ba99e5d246fb99ad9d212ade8fb0b267ccdf22c039ea94"
+    ],
+    "text": "select sum ( `l_extendedprice` * `l_discount` ) as `revenue` from `lineitem` where `l_shipdate` >= ? and `l_shipdate` < date_add ( ? , interval ? year ) and `l_discount` between ? - ? and ? + ? and `l"
+   },
+   "4cc066fe2e289bc3edb029a4fe6ab5d8f95e5923eaccb1517b55d40ab0740d7f": {
+    "plans": [
+     "c4a3464b6f140eb68ded841a20af8f2b220cb9e37a901422dc2cbf3e42503fbc"
+    ],
+    "text": "select `s_suppkey` , `s_name` , `s_address` , `s_phone` , `total_revenue` from `supplier` , `revenue0` where `s_suppkey` = `supplier_no` and `total_revenue` = ( select max ( `total_revenue` ) from `re"
+   },
+   "4ec4e3a0ac8f758727622f7ff0f4421ef705f306bd0f2b454c56cc1bdafd37f3": {
+    "plans": [
+     "b3a51de80b34c57e798cf9a7db1d929a4616118153e67e2c258069fe8564b743"
+    ],
+    "text": "select `cntrycode` , count ( ? ) as `numcust` , sum ( `c_acctbal` ) as `totacctbal` from ( select substring ( `c_phone` from ? for ? ) as `cntrycode` , `c_acctbal` from `customer` where substring ( `c"
+   },
+   "5072e95333b8cb43ed8dab31a44ef486e7f184017e3e12dc35a112815584bc53": {
+    "plans": [
+     "7941e6ee1c288d870842f8afa4bca018c9d41eaadd496db37656cdd71963cce6"
+    ],
+    "text": "select `nation` , `o_year` , sum ( `amount` ) as `sum_profit` from ( select `n_name` as `nation` , extract ( year from `o_orderdate` ) as `o_year` , `l_extendedprice` * ( ? - `l_discount` ) - `ps_supp"
+   },
+   "56a6bc3256f08462c625161e0b9c154538f80c8e138e76d115f9d83a0f389949": {
+    "plans": [
+     "3e124b92e2e1c64defff0f69fc0f698103389b18860a6ccaa865886e8711fca8"
+    ],
+    "text": "select `n_name` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` from `customer` , `orders` , `lineitem` , `supplier` , `nation` , region where `c_custkey` = `o_custkey` and `l_orderkey"
+   },
+   "5c9532a67193887a316ac1ec94f5e4495af345352bf7b3389f52e0af1a899bf9": {
+    "plans": [
+     "68e2cc1cd70c65350d9e03e7d5be61d00a4b895cfb17a808ddb3cc50d6214148"
+    ],
+    "text": "select `s_name` , `s_address` from `supplier` , `nation` where `s_suppkey` in ( select `ps_suppkey` from `partsupp` where `ps_partkey` in ( select `p_partkey` from `part` where `p_name` like ? ) and `"
+   },
+   "6b2f7142f00c90af4838819b9f7b0fa25829112138dff068ac232809527f6d53": {
+    "plans": [
+     "bc4bbdfd8b5b32dd64d54b10f2421e08d9e879251662dbf5f740e3258643d948"
+    ],
+    "text": "select `p_brand` , `p_type` , `p_size` , count ( distinct `ps_suppkey` ) as `supplier_cnt` from `partsupp` , `part` where `p_partkey` = `ps_partkey` and `p_brand` <> ? and `p_type` not like ? and `p_s"
+   },
+   "7783493f7fde57523b6d1417e2a59b7226d94953ad249adf324199fea3fd648c": {
+    "plans": [
+     "1a892fc726ba455d630cfd075e4c94d6fb7f691dc24e60c07ae37d2fb22de02e"
+    ],
+    "text": "select sum ( `l_extendedprice` ) / ? as `avg_yearly` from `lineitem` , `part` where `p_partkey` = `l_partkey` and `p_brand` = ? and `p_container` = ? and `l_quantity` < ( select ? * avg ( `l_quantity`"
+   },
+   "ae01cfcb7171446cf8ecd3496ea62b49de3b90b8938c20d2e5b224d3985db4d7": {
+    "plans": [
+     "72e8e8b6f52e2c65e03b260a264c2430e53f07f8273f9eaea104003e4197209b"
+    ],
+    "text": "select `l_orderkey` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` , `o_orderdate` , `o_shippriority` from `customer` , `orders` , `lineitem` where `c_mktsegment` = ? and `c_custkey` "
+   },
+   "bef1bd6508d11037d6e900d2d75b470012de895ba80fc9a256091a38a69ae74c": {
+    "plans": [
+     "0db73f5db242108171647ec7b68c5670dad4272d6f6fd8bd7a2ef8b57bead996"
+    ],
+    "text": "select `c_custkey` , `c_name` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `revenue` , `c_acctbal` , `n_name` , `c_address` , `c_phone` , `c_comment` from `customer` , `orders` , `lineitem` ,"
+   },
+   "c51d0870a363adc8559c738d2f3e73a4fc5877ba080d9435eae0f077fd05da8a": {
+    "plans": [
+     "b90e5bf64a0c14561533d05af6df65b8b624425674d57e0e54f8d94097705a42"
+    ],
+    "text": "select `s_name` , count ( ? ) as `numwait` from `supplier` , `lineitem` `l1` , `orders` , `nation` where `s_suppkey` = `l1` . `l_suppkey` and `o_orderkey` = `l1` . `l_orderkey` and `o_orderstatus` = ?"
+   },
+   "caf48210932567cd1852cb09e3db4cd8b5de315644b680211e04ce1f1cfa496c": {
+    "plans": [
+     "45e6e3d4bb3dc1621170d4a8ef6be60e3244276acb4c979feff7752df8a00844"
+    ],
+    "text": "select `o_orderpriority` , count ( ? ) as `order_count` from `orders` where `o_orderdate` >= ? and `o_orderdate` < date_add ( ? , interval ? month ) and exists ( select * from `lineitem` where `l_orde"
+   },
+   "d8670b63c7ae643d0f5bb74896647aad2fc344710abb21082c9cfaa4fae44803": {
+    "plans": [
+     "91526567dfd43eee75b5733ce91318c211dd31986d5808b67f3368cbf5a282f6"
+    ],
+    "text": "select `l_shipmode` , sum ( case when `o_orderpriority` = ? or `o_orderpriority` = ? then ? else ? end ) as `high_line_count` , sum ( case when `o_orderpriority` <> ? and `o_orderpriority` <> ? then ?"
+   },
+   "db827de78bb3b30624804b7353b5f83778bdc47d715027e5f949e8f9362b6f21": {
+    "plans": [
+     "6cff17ca853c857bfeaf227e1f628b80e7a2665382e1fb8d5f76648b7ec684ea"
+    ],
+    "text": "select `o_year` , sum ( case when `nation` = ? then `volume` else ? end ) / sum ( `volume` ) as `mkt_share` from ( select extract ( year from `o_orderdate` ) as `o_year` , `l_extendedprice` * ( ? - `l"
+   },
+   "f8b12a4fac77d625aa2fdad9da1338f3001b497ca38e4e51d999095760e15982": {
+    "plans": [
+     "4a3a235e9abc29a3d743c17308ef44f7e7413cbdd6cfd3b67f28346b9af390b3"
+    ],
+    "text": "select `l_returnflag` , `l_linestatus` , sum ( `l_quantity` ) as `sum_qty` , sum ( `l_extendedprice` ) as `sum_base_price` , sum ( `l_extendedprice` * ( ? - `l_discount` ) ) as `sum_disc_price` , sum "
+   },
+   "fab2e0ce00d32d0cadf675b7d6f3294dba153a082cf50c852217de7d7b76224a": {
+    "plans": [
+     "22868b8cffc735cb40b1ec44d1336c21a5a944db3792788027768f63bc7462cd"
+    ],
+    "text": "select `c_name` , `c_custkey` , `o_orderkey` , `o_orderdate` , `o_totalprice` , sum ( `l_quantity` ) from `customer` , `orders` , `lineitem` where `o_orderkey` in ( select `l_orderkey` from `lineitem`"
+   },
+   "fd9626ea621f773db46fc26434c1085195b0b69a8d0f7f4d30fdc15b54b151bd": {
+    "plans": [
+     "0f67909e27f5964ecbb82240e854a26a5dbd519398edd2a4d4834d6037ec2cdd"
+    ],
+    "text": "select `ps_partkey` , sum ( `ps_supplycost` * `ps_availqty` ) as value from `partsupp` , `supplier` , `nation` where `ps_suppkey` = `s_suppkey` and `s_nationkey` = `n_nationkey` and `n_name` = ? group"
+   }
+  }
+ },
+ "excluded": {
+  "tpcc": {
+   "39601b01e7dd65eca522e2c269a675159880ec0925e552ede4658fa9c077838d": {
+    "reason": "Non-deterministic across fresh TPC-C clusters (both Go TiDB v8.5.8 and tidb-rs): warehouse has estRows=1.0 while customer PRIMARY(c_w_id, c_d_id, c_id) point-range estimates oscillate around 1.0 (e.g. 0.98 vs 1.03) depending on ANALYZE histogram bucket sampling for literal (c_d_id, c_id) values. Crossing 1.0 flips join-reorder tie-breaking and adds/removes a column-reordering Projection above the Cartesian HashJoin (216eb846c353... vs 17a2198651bb...), so some clusters observe only {216eb846...} and others observe {17a21986..., 216eb846...} at the same commit.",
+    "text": "select c_discount , c_last , c_credit , w_tax from customer , warehouse where w_id = ? and c_w_id = w_id and c_d_id = ? and c_id = ?"
+   }
+  }
+ }
+}
