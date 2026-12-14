@@ -47,6 +47,10 @@ use crate::shadow::{ShadowCompareHandler, ShadowExecConfig};
 use crate::tls::{AUTO_TLS_ROTATION_INTERVAL, TlsServerConfig, load_tls_certificates};
 use crate::user_connections::UserResourceLimits;
 
+/// Sentinel value for `Server::max_connections_override` indicating that `check_connection_count`
+/// and `report_config` read live `tidb_base::config::get_global_config().instance.max_connections`.
+const NO_MAX_CONNECTIONS_OVERRIDE: u32 = u32::MAX;
+
 /// Callback invoked when a local `SHUTDOWN` command is authorized or a critical error occurs.
 pub type LifecycleHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -281,7 +285,15 @@ pub struct Server {
     sysvar_ready: Arc<AtomicBool>,
     domain: ArcSwapOption<Arc<dyn DomainHooks>>,
     user_resource: RwLock<HashMap<String, UserResourceLimits>>,
-    max_connections: AtomicU32,
+    /// Optional per-`Server` override for `instance.max-connections` (`u32::MAX` = unset,
+    /// read live `tidb_base::config::get_global_config().instance.max_connections`).
+    ///
+    /// Production servers leave this unset so `SET GLOBAL max_connections` (`sg_max_connections`)
+    /// takes effect immediately even when startup config sets a non-zero limit, matching Go
+    /// `pkg/server/server.go:810-824` + `pkg/sessionctx/variable/sysvar.go:555-557`. Isolated
+    /// unit tests may still override a single `Server` via [`Self::set_max_connections`] or a
+    /// private [`Config`] passed to [`Self::new_server`].
+    max_connections_override: AtomicU32,
     /// Optional explicit active-connection count override (in addition to `session_mgr.client_count()`)
     /// for unit tests exercising `max_connections`.
     extra_connection_count: AtomicU32,
@@ -353,8 +365,17 @@ impl Server {
             .as_secs() as i64;
         let (ready_tx, ready_rx) = watch::channel(false);
 
+        let global_max_conns = tidb_base::config::get_global_config()
+            .instance
+            .max_connections;
+        let max_conns_override = if cfg.instance.max_connections == global_max_conns {
+            NO_MAX_CONNECTIONS_OVERRIDE
+        } else {
+            cfg.instance.max_connections
+        };
+
         let s = Arc::new(Self {
-            max_connections: AtomicU32::new(cfg.instance.max_connections),
+            max_connections_override: AtomicU32::new(max_conns_override),
             port: AtomicU16::new(u16::try_from(cfg.port).unwrap_or(4000)),
             cfg: cfg.clone(),
             driver,
@@ -542,7 +563,7 @@ impl Server {
             .as_secs() as i64;
         let (ready_tx, ready_rx) = watch::channel(false);
         Arc::new(Self {
-            max_connections: AtomicU32::new(cfg.instance.max_connections),
+            max_connections_override: AtomicU32::new(NO_MAX_CONNECTIONS_OVERRIDE),
             port: AtomicU16::new(u16::try_from(cfg.port).unwrap_or(4000)),
             cfg,
             driver,
@@ -940,7 +961,7 @@ impl Server {
         tidb_metrics::config_status_set("token-limit", self.cfg.token_limit as f64);
         tidb_metrics::config_status_set(
             "max_connections",
-            f64::from(self.max_connections.load(Ordering::SeqCst)),
+            f64::from(self.effective_max_connections()),
         );
     }
 
@@ -1367,21 +1388,28 @@ impl Server {
         tidb_base::log_debug!("connection closed", "conn" => conn_id);
     }
 
-    /// Enforces `instance.max-connections` (`1040` `ErrConCount`), matching Go
-    /// `Server.checkConnectionCount` (`pkg/server/server.go:810-824`).
-    ///
-    /// Honors both per-`Server` configured `max_connections` and live `SET GLOBAL max_connections`
-    /// updates in global config.
-    // go: Server.checkConnectionCount L1
-    pub fn check_connection_count(&self) -> Result<(), Error> {
-        let local_max = self.max_connections.load(Ordering::SeqCst);
-        let max_conns = if local_max > 0 {
-            local_max
+    /// Returns the active `instance.max-connections` limit: a per-server test override if set,
+    /// otherwise the live global config updated by startup config and `SET GLOBAL max_connections`.
+    fn effective_max_connections(&self) -> u32 {
+        let local = self.max_connections_override.load(Ordering::SeqCst);
+        if local != NO_MAX_CONNECTIONS_OVERRIDE {
+            local
         } else {
             tidb_base::config::get_global_config()
                 .instance
                 .max_connections
-        };
+        }
+    }
+
+    /// Enforces `instance.max-connections` (`1040` `ErrConCount`), matching Go
+    /// `Server.checkConnectionCount` (`pkg/server/server.go:810-824`).
+    ///
+    /// Reads live `tidb_base::config::get_global_config().instance.max_connections` (unless a
+    /// test explicitly installed a per-`Server` override), matching Go where `SET GLOBAL
+    /// max_connections` and `checkConnectionCount` share the same global config.
+    // go: Server.checkConnectionCount L1
+    pub fn check_connection_count(&self) -> Result<(), Error> {
+        let max_conns = self.effective_max_connections();
         if max_conns == 0 {
             return Ok(());
         }
@@ -1680,10 +1708,11 @@ impl Server {
         &self.session_mgr
     }
 
-    /// Configures `instance.max-connections` (`0` = unlimited).
+    /// Installs a per-`Server` override for `instance.max-connections` (`0` = unlimited).
     // glue: max_connections setter
     pub fn set_max_connections(&self, max_conns: u32) {
-        self.max_connections.store(max_conns, Ordering::SeqCst);
+        self.max_connections_override
+            .store(max_conns, Ordering::SeqCst);
     }
 
     /// Sets an additional active-connection count for connection-limit testing.

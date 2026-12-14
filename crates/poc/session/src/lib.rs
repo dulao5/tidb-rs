@@ -9537,4 +9537,249 @@ mod kill_and_guard_tests {
             assert_eq!(err.code, 1235, "ScopeGlobal var must stay 1235: {err:?}");
         });
     }
+
+    /// Regression test for #1110 review (#890): starting `tidb_server::server::Server` with a
+    /// non-zero `[instance] max_connections` (e.g. `100`) and then running `SET GLOBAL
+    /// max_connections = 2` (or `0` / `4`) through the SQL `SET GLOBAL` path must enforce the new
+    /// limit immediately in `Server::check_connection_count`.
+    #[test]
+    fn set_global_max_connections_overrides_nonzero_startup_config() {
+        use std::sync::atomic::AtomicBool;
+
+        use router::newstack::{ClusterGlobals, NewSession, compiled_defaults_cache};
+        use router::{BoxFut, NewStackMode, PocEngine, PocValues, Router};
+        use tidb_base::tls::TlsConnectionState;
+        use tidb_metrics::StmtType;
+        use tidb_mysql_protocol::{Param, PreparedInfo, Response, SqlError, Value};
+        use tidb_server::driver::{IDriver, QueryCtx};
+        use tidb_server::server::Server;
+        use tidb_server::session_mgr::ServerSessionManager;
+        use tidb_sql::{Lowered, Statement};
+
+        struct StubDriver;
+        #[async_trait::async_trait]
+        impl IDriver for StubDriver {
+            async fn open_ctx(
+                &self,
+                _: u64,
+                _: u32,
+                _: u8,
+                _: &str,
+                _: Option<Arc<TlsConnectionState>>,
+            ) -> Result<Box<dyn QueryCtx>, tidb_base::Error> {
+                unreachable!()
+            }
+        }
+
+        struct RestoreGlobalCfg(tidb_base::config::Config);
+        impl Drop for RestoreGlobalCfg {
+            fn drop(&mut self) {
+                tidb_base::config::store_global_config(Arc::new(self.0.clone()));
+            }
+        }
+
+        let _lock = GLOBAL_INSTANCE_VAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = RestoreGlobalCfg((**tidb_base::config::get_global_config()).clone());
+
+        // Simulate startup with `[instance] max_connections = 100` (exact poc/server/src/main.rs path).
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 100);
+        let startup_cfg = (**tidb_base::config::get_global_config()).clone();
+        let prod_srv = Server::new_with_config_and_sysvar_ready(
+            startup_cfg.clone(),
+            Arc::new(StubDriver),
+            ServerSessionManager::new_standalone(),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let new_srv = Server::new_server(
+            startup_cfg,
+            Arc::new(StubDriver),
+            ServerSessionManager::new_standalone(),
+            None,
+        )
+        .unwrap();
+
+        struct SetOnlyPoc {
+            vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+            set_applied: usize,
+        }
+        impl PocEngine for SetOnlyPoc {
+            fn admissible_schema_version(&self) -> Option<i64> {
+                None
+            }
+            fn in_txn(&self) -> bool {
+                false
+            }
+            fn values(&self) -> PocValues {
+                PocValues {
+                    current_db: Some("test".to_owned()),
+                    collation_database: None,
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    results_charset: Some("utf8mb4".to_owned()),
+                }
+            }
+            fn set_applied(&self) -> usize {
+                self.set_applied
+            }
+            fn begin_command(&mut self) {}
+            fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn run<'a>(&'a mut self, l: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
+                self.set_applied = 0;
+                let res = match &l.stmt {
+                    Statement::Set(assigns) => {
+                        let (applied, r) = run_set_in_txn(&mut self.vars, false, assigns, |_| {});
+                        self.set_applied = applied;
+                        r.map(|()| ok())
+                    }
+                    _ => Err(SqlError::new(1105, "unexpected PoC statement in test")),
+                };
+                Box::pin(async move { res })
+            }
+            fn prepare(
+                &mut self,
+                _: u32,
+                _: Lowered,
+            ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "prepare")) })
+            }
+            fn execute(&mut self, _: u32, _: Vec<Param>) -> BoxFut<'_, Result<Response, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "execute")) })
+            }
+            fn close(&mut self, _: u32) {}
+            fn set_prev_stmt(&mut self, _: &router::LastStmtInfo) {}
+            fn set_new_in_txn(&mut self, _: bool) {}
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ns = NewSession::new_with_empty_store(compiled_defaults_cache());
+            let mut poc = SetOnlyPoc {
+                vars: build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap(),
+                set_applied: 0,
+            };
+            let mut router = Router::new(NewStackMode::Strict, Box::new(ns), &poc.values());
+
+            let read_global = |resp: Response| -> String {
+                match resp {
+                    Response::Encoded(enc) => {
+                        assert_eq!(enc.rows.len(), 1);
+                        let len = enc.rows[0][0] as usize;
+                        String::from_utf8_lossy(&enc.rows[0][1..1 + len]).into_owned()
+                    }
+                    Response::ResultSet(rs) => {
+                        assert_eq!(rs.rows.len(), 1);
+                        match &rs.rows[0][0] {
+                            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                            Value::Int(i) => i.to_string(),
+                            Value::UInt(u) => u.to_string(),
+                            other => panic!("unexpected value: {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Encoded/ResultSet, got {other:?}"),
+                }
+            };
+
+            // Before SET GLOBAL: startup limit 100 is enforced.
+            for (label, srv) in [("prod", &prod_srv), ("new_server", &new_srv)] {
+                srv.set_extra_connection_count(99);
+                assert!(
+                    srv.check_connection_count().is_ok(),
+                    "{label}: 99 < 100 should be allowed"
+                );
+                srv.set_extra_connection_count(100);
+                let err = srv.check_connection_count().unwrap_err();
+                assert_eq!(
+                    err.code(),
+                    tidb_base::errno::ErrConCount as isize,
+                    "{label}: 100 >= 100 should return 1040"
+                );
+            }
+
+            // Lower limit via SQL `SET GLOBAL max_connections = 2`.
+            router
+                .query(&mut poc, "SET GLOBAL max_connections = 2")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_global(
+                    router
+                        .query(&mut poc, "SELECT @@GLOBAL.max_connections")
+                        .await
+                        .unwrap()
+                ),
+                "2"
+            );
+            for (label, srv) in [("prod", &prod_srv), ("new_server", &new_srv)] {
+                srv.set_extra_connection_count(1);
+                assert!(
+                    srv.check_connection_count().is_ok(),
+                    "{label}: 1 < 2 should be allowed"
+                );
+                srv.set_extra_connection_count(2);
+                let err = srv.check_connection_count().unwrap_err();
+                assert_eq!(
+                    err.code(),
+                    tidb_base::errno::ErrConCount as isize,
+                    "{label}: 2 >= 2 must be refused with 1040 after SET GLOBAL max_connections = 2"
+                );
+            }
+
+            // Clear limit to unlimited via SQL `SET GLOBAL max_connections = 0`.
+            router
+                .query(&mut poc, "SET GLOBAL max_connections = 0")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_global(
+                    router
+                        .query(&mut poc, "SELECT @@GLOBAL.max_connections")
+                        .await
+                        .unwrap()
+                ),
+                "0"
+            );
+            for (label, srv) in [("prod", &prod_srv), ("new_server", &new_srv)] {
+                srv.set_extra_connection_count(100);
+                assert!(
+                    srv.check_connection_count().is_ok(),
+                    "{label}: max_connections = 0 must allow unlimited connections"
+                );
+            }
+
+            // Raise limit via SQL `SET GLOBAL max_connections = 4`.
+            router
+                .query(&mut poc, "SET GLOBAL max_connections = 4")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_global(
+                    router
+                        .query(&mut poc, "SELECT @@GLOBAL.max_connections")
+                        .await
+                        .unwrap()
+                ),
+                "4"
+            );
+            for (label, srv) in [("prod", &prod_srv), ("new_server", &new_srv)] {
+                srv.set_extra_connection_count(3);
+                assert!(
+                    srv.check_connection_count().is_ok(),
+                    "{label}: 3 < 4 should be allowed"
+                );
+                srv.set_extra_connection_count(4);
+                let err = srv.check_connection_count().unwrap_err();
+                assert_eq!(
+                    err.code(),
+                    tidb_base::errno::ErrConCount as isize,
+                    "{label}: 4 >= 4 must be refused with 1040"
+                );
+            }
+        });
+    }
 }
