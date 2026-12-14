@@ -118,6 +118,7 @@ fn int_col(id: i64, offset: isize, name: &str, not_null: bool, pk: bool) -> Arc<
 
 fn test_schema() -> Arc<MockIs> {
     // CREATE TABLE t (a INT PRIMARY KEY, b INT);
+    // CREATE TABLE t2 (a INT PRIMARY KEY, b INT NOT NULL);
     let t = Arc::new(TableInfo {
         id: 1,
         dbid: 1,
@@ -130,7 +131,19 @@ fn test_schema() -> Arc<MockIs> {
         pk_is_handle: true,
         ..Default::default()
     });
-    Arc::new(MockIs(vec![t]))
+    let t2 = Arc::new(TableInfo {
+        id: 2,
+        dbid: 1,
+        name: CIStr::new("t2"),
+        columns: Some(vec![
+            int_col(1, 0, "a", true, true),
+            int_col(2, 1, "b", true, false),
+        ]),
+        state: StatePublic,
+        pk_is_handle: true,
+        ..Default::default()
+    });
+    Arc::new(MockIs(vec![t, t2]))
 }
 
 fn optimize_sql(sql: &str) -> Result<PhysicalPlanRef, Error> {
@@ -230,4 +243,63 @@ fn bit_agg_group_by_pk_having_clears_not_null_flag() {
         );
         assert_eq!(flag, NotNullFlag | UnsignedFlag | BinaryFlag);
     }
+}
+
+#[test]
+fn union_over_eliminated_bit_agg_preserves_not_null_flag() {
+    // In Go `buildProjection4Union`, each non-NULL-only union output column gets a fresh
+    // `*types.FieldType` from `types.AggFieldType` (`logical_plan_builder.go:2002`), separate
+    // from the child projection's `RetType` (`:2093-2095`). Eliminating `bit_and`/`bit_xor`
+    // in a union branch must therefore NOT clear `NOT_NULL` on `LogicalUnionAll.schema()` or
+    // any ancestor above the union.
+    let cases: &[(&str, usize)] = &[
+        (
+            "SELECT a, bit_and(b) x FROM t GROUP BY a UNION ALL SELECT a, bit_and(b) FROM t GROUP BY a",
+            1,
+        ),
+        (
+            "SELECT a, bit_and(b) x FROM t GROUP BY a UNION SELECT a, bit_and(b) FROM t GROUP BY a",
+            1,
+        ),
+        (
+            "SELECT bit_and(b) x FROM t GROUP BY a UNION ALL SELECT bit_and(b) FROM t2 GROUP BY a",
+            0,
+        ),
+        (
+            "SELECT bit_xor(b) x FROM t2 GROUP BY a UNION ALL SELECT bit_xor(b) FROM t GROUP BY a",
+            0,
+        ),
+        (
+            "SELECT * FROM (SELECT a, bit_and(b) x FROM t GROUP BY a UNION ALL SELECT a, bit_and(b) FROM t GROUP BY a) u",
+            1,
+        ),
+        (
+            "SELECT x FROM (SELECT bit_and(b) x FROM t GROUP BY a UNION ALL SELECT bit_and(b) FROM t GROUP BY a) u WHERE x IS NOT NULL",
+            0,
+        ),
+        (
+            "SELECT * FROM (SELECT bit_and(b) x FROM t GROUP BY a HAVING count(b) >= 0) s UNION ALL SELECT bit_and(b) FROM t GROUP BY a",
+            0,
+        ),
+    ];
+    for &(sql, col_idx) in cases {
+        let p = optimize_sql(sql).unwrap();
+        let flag = p.schema().columns[col_idx].ret_type.get_flag();
+        assert_eq!(
+            flag,
+            NotNullFlag | UnsignedFlag | BinaryFlag,
+            "{sql}: union over eliminated bit-agg must keep NOT_NULL|UNSIGNED|BINARY (0xa1), got {flag:#x}"
+        );
+    }
+
+    // Control: when the other union branch is literal NULL, buildProjection4Union itself
+    // clears NOT_NULL on the union schema (0xa0).
+    let p_null =
+        optimize_sql("SELECT bit_and(b) x FROM t GROUP BY a UNION ALL SELECT NULL").unwrap();
+    let flag_null = p_null.schema().columns[0].ret_type.get_flag();
+    assert_eq!(
+        flag_null,
+        UnsignedFlag | BinaryFlag,
+        "UNION ALL with literal NULL must still clear NOT_NULL (0xa0), got {flag_null:#x}"
+    );
 }

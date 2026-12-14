@@ -469,6 +469,17 @@ pub(crate) fn propagate_cleared_not_null(
     uids: &mut Vec<i64>,
     start: usize,
 ) {
+    // Go aliasing (M-FT): `buildProjection4Union` allocates fresh `*types.FieldType`s on
+    // `LogicalUnionAll.schema()` via `types.AggFieldType` (`logical_plan_builder.go:2002`),
+    // while its child `LogicalProjection`s reuse the union's `UniqueID`s with each child's
+    // own `RetType` (`:2091-2095`). Eliminating an aggregation inside a union branch therefore
+    // clears only the child projection's type, never `LogicalUnionAll.schema()` or any
+    // ancestor above it. (When the other branch is `TypeNull`, `buildProjection4Union` already
+    // cleared `NotNullFlag` on `LogicalUnionAll.schema()` during plan building.)
+    if ctx.arena.get(p).kind() == LogicalKind::UnionAll {
+        uids.truncate(start);
+        return;
+    }
     with_detached(ctx, p, |node, ctx| {
         if node.schema_producer().is_some() {
             clear_schema_not_null(node.schema_mut(&mut ctx.arena), &uids[start..]);

@@ -134,8 +134,9 @@ pub fn inject_proj_below_union(
     let mut new_children = children;
     let mut changed = false;
     let mut schema_changed = false;
+    let mut injected_indices = Vec::new();
     let eval_ctx = ctx.eval_ctx();
-    for ch in &mut new_children {
+    for (ch_idx, ch) in new_children.iter_mut().enumerate() {
         let mut exprs = Vec::with_capacity(ch.schema().columns.len());
         let mut need_change = false;
         for i in 0..union_schema.columns.len() {
@@ -174,7 +175,16 @@ pub fn inject_proj_below_union(
             proj.set_schema(union_schema.clone_schema());
             proj.set_children(vec![Arc::clone(ch)]);
             *ch = Arc::new(proj);
+            injected_indices.push(ch_idx);
             changed = true;
+        }
+    }
+    if schema_changed {
+        // Go aliasing (M-FT): `proj.SetSchema(un.schema.Clone())` shallow-copies `RetType`
+        // pointers, so a mutation triggered by a later child updates earlier injected
+        // projections too.
+        for ch_idx in injected_indices {
+            make_mut_plan(&mut new_children[ch_idx]).set_schema(union_schema.clone_schema());
         }
     }
     if changed || schema_changed {
