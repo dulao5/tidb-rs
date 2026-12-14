@@ -842,6 +842,86 @@ fn is_in_json_vector_boundary(rec: &Value, got: &Value) -> bool {
             .is_some_and(|e| e.contains("blocked-by:D08.9"))
 }
 
+/// Records on which ruling R78 (#1130, Constitution Art. 9.3, Maya confirmed 2026-12-14)
+/// changes the result: directed `EXPORT_SET` records with bit 63 set (`-1`, `i64::MIN`,
+/// `u64::MAX`, `1 << 63`) and 64 output bits. Go v8.5.8's `exportSet` tests `(bits & (1 << i)) > 0`
+/// on signed `int64` so bit 63 always outputs `off` (`N`), while tidb-rs tests `!= 0` and outputs
+/// `on` (`Y`), matching MySQL 8.0.
+const EXPECTED_EXPORT_SET_R78_RULED: usize = 2;
+
+/// Whether `got` differs from Go's `out` only as ruling R78 says: a `str5b_export_set_r78`
+/// record built as `builtinExportSet{3,4,5}ArgSig`, where `res`/`bwarns`/`args`/`err`/`warns`
+/// match and every differing row differs solely on the 64th bit (`N` in Go vs `Y` in tidb-rs).
+fn is_export_set_r78_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "str5bbuild"
+        || rec["src"] != "str5b_export_set_r78"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+    {
+        return false;
+    }
+    let sig = out["res"]["f"][2].as_str().unwrap_or("");
+    if !matches!(
+        sig,
+        "builtinExportSet3ArgSig" | "builtinExportSet4ArgSig" | "builtinExportSet5ArgSig"
+    ) {
+        return false;
+    }
+    ["row", "vec"].iter().all(|k| {
+        let (go, rs) = (&out[*k], &got[*k]);
+        if go["err"] != rs["err"] || go["warns"] != rs["warns"] {
+            return false;
+        }
+        let (Some(gv), Some(rv)) = (go["v"].as_array(), rs["v"].as_array()) else {
+            return false;
+        };
+        gv.len() == rv.len()
+            && gv.iter().zip(rv.iter()).all(|(g, r)| {
+                g == r
+                    || match (g.as_str(), r.as_str()) {
+                        (Some(gs), Some(rs)) => {
+                            gs.strip_suffix('N').is_some()
+                                && gs.strip_suffix('N') == rs.strip_suffix('Y')
+                        }
+                        _ => false,
+                    }
+            })
+    })
+}
+
+/// Records on which ruling R79 (#1132, Constitution Art. 9.3, Maya confirmed 2026-12-14)
+/// changes the result: `TRANSLATE` records with an empty chunk/selection (`n == 0`) and
+/// non-NULL constant `from`/`to` arguments. Go v8.5.8's `builtinTranslate{Binary,UTF8}Sig.vecEvalString`
+/// panics indexing `buf1.GetString(0)` on an empty buffer, while tidb-rs guards `n > 0` and
+/// returns an empty vectorized result matching Go's row-eval path.
+const EXPECTED_TRANSLATE_R79_RULED: usize = 3;
+
+/// Whether `got` differs from Go's `out` only as ruling R79 says: a `str5b_translate` record
+/// built as `builtinTranslate{Binary,UTF8}Sig` with an empty row result (`row.v == []`), where
+/// `res`/`bwarns`/`args`/`row` match, Go's `vec` panicked (`{"panic": true}`), and tidb-rs's
+/// `vec` returned an empty result (`{"err": null, "v": [], "warns": []}`).
+fn is_translate_r79_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "str5bbuild"
+        || rec["src"] != "str5b_translate"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+        || out["row"] != got["row"]
+    {
+        return false;
+    }
+    let sig = out["res"]["f"][2].as_str().unwrap_or("");
+    if !matches!(sig, "builtinTranslateBinarySig" | "builtinTranslateUTF8Sig") {
+        return false;
+    }
+    out["row"]["v"].as_array().is_some_and(|v| v.is_empty())
+        && out["vec"] == json!({ "panic": true })
+        && got["vec"] == json!({ "err": null, "v": [], "warns": [] })
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -862,12 +942,18 @@ fn replay(path: &str) {
     let mut in_boundary: std::collections::BTreeMap<String, usize> = Default::default();
     let mut like_clone_ruled = 0;
     let mut like_clone_records = 0;
+    let mut export_set_r78_ruled = 0;
+    let mut export_set_r78_records = 0;
+    let mut translate_r79_ruled = 0;
+    let mut translate_r79_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
         let mut rec: Value = serde_json::from_str(line).unwrap();
         let is_cprop = rec["op"] == "cprop" || rec["op"] == "util";
         like_clone_records += usize::from(rec["src"] == "likeinclone");
+        export_set_r78_records += usize::from(rec["src"] == "str5b_export_set_r78");
+        translate_r79_records += usize::from(rec["src"] == "str5b_translate");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -896,6 +982,14 @@ fn replay(path: &str) {
         }
         if is_like_clone_ruling_diff(&rec, &got) {
             like_clone_ruled += 1;
+            continue;
+        }
+        if is_export_set_r78_ruling_diff(&rec, &got) {
+            export_set_r78_ruled += 1;
+            continue;
+        }
+        if is_translate_r79_ruling_diff(&rec, &got) {
+            translate_r79_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -971,7 +1065,21 @@ fn replay(path: &str) {
             "{path}: records ruled by R54 (a LIKE clone keeps the collator)"
         );
     }
-    eprintln!("{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54)");
+    if path == vectors() && export_set_r78_records > 0 {
+        assert_eq!(
+            export_set_r78_ruled, EXPECTED_EXPORT_SET_R78_RULED,
+            "{path}: records ruled by R78 (EXPORT_SET tests bit 63 as nonzero)"
+        );
+    }
+    if path == vectors() && translate_r79_records > 0 {
+        assert_eq!(
+            translate_r79_ruled, EXPECTED_TRANSLATE_R79_RULED,
+            "{path}: records ruled by R79 (TRANSLATE vecEvalString does not panic on empty chunks)"
+        );
+    }
+    eprintln!(
+        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79)"
+    );
 }
 
 #[test]

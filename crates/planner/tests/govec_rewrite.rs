@@ -53,7 +53,7 @@ use tidb_types::datum::{self as dm, Datum};
 ///   compare against Go since their function classes are ported (a CONCAT record that also
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("D08.6", 10),
+    ("D08.6", 8),
     ("D08.9", 6),
     ("D09.15", 4),
     ("D09.4", 2),
