@@ -75,19 +75,15 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Built-in function families not ported yet (ANY_VALUE, ...).
     ("D08.9", 4),
-    // Virtual generated columns.
-    ("D09.1", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
     // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
     ("D10.3", 54),
-    // The TiFlash replica records (`sys/tiflash`, specs/DEF.MPP-mpp-planner/spec.md §6.2, part
-    // MP0) with the TiFlash paths left (the default engines, or 'tiflash' only): the scan and
-    // the aggregation stop at the TiFlash table scan (find_best_task.rs convert_to_table_scan,
-    // blocked-by:D10.1; MP2 removes it), the join at the MPP hash join
-    // (exhaust_physical_plans.rs, blocked-by:DEF.MPP; MP3). With 'tikv' only they equal Go.
-    ("D10.1", 4),
+    // 4 TiFlash replica records (`sys/tiflash`, blocked-by:D10.1 at convert_to_table_scan) +
+    // 3 `sys/gc_substitute` records whose fallback TableScan needs in-place `expand_virtual_column`
+    // (task_base.rs:527, blocked-by:D10.1).
+    ("D10.1", 7),
     ("DEF.MPP", 2),
     // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
     ("EXC.B", 4),
