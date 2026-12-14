@@ -7621,6 +7621,37 @@ mod tests {
                     "SELECT no_such_function()",
                     "This version of TiDB doesn't yet support 'function no_such_function'",
                 ),
+                // When a PoC-supported 0-arg function (`user()`, `database()`) appears earlier in
+                // the statement, the 1235 error must name the actual unported function that failed
+                // rather than blaming the earlier PoC-supported function (#983 review).
+                (
+                    "SELECT user(), json_object('a', 1)",
+                    "This version of TiDB doesn't yet support 'function json_object'",
+                ),
+                (
+                    "SELECT user(), convert('a' using gbk)",
+                    "This version of TiDB doesn't yet support 'function convert'",
+                ),
+                (
+                    "SELECT user() FROM t ORDER BY json_object('a', 1)",
+                    "This version of TiDB doesn't yet support 'function json_object'",
+                ),
+                (
+                    "SELECT coercibility(user()), json_object('a', 1)",
+                    "This version of TiDB doesn't yet support 'function json_object'",
+                ),
+                (
+                    "SELECT database(), coercibility(json_object('a', 1))",
+                    "This version of TiDB doesn't yet support 'function json_object'",
+                ),
+                (
+                    "SELECT database(), coercibility(user())",
+                    "This version of TiDB doesn't yet support 'function user'",
+                ),
+                (
+                    "SELECT user() FROM t FOR UPDATE",
+                    "This version of TiDB doesn't yet support 'locking reads (FOR UPDATE/SHARE)'",
+                ),
             ] {
                 let err = parity_query(&mut cc, &mut client, sql).await.unwrap_err();
                 assert_eq!(err.0, 1235, "{mode:?}: {sql}");

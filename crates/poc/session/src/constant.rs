@@ -92,6 +92,22 @@ pub(crate) fn eval_sysvar_datum(
     Ok(native)
 }
 
+/// Whether `name` (normalized lowercase) is one of the 0-argument session functions that the PoC
+/// constant evaluator implements directly (kept in sync with [`ConstEnv::func`]).
+pub(crate) fn is_poc_supported_func(name: &str) -> bool {
+    matches!(
+        name,
+        "version"
+            | "database"
+            | "schema"
+            | "user"
+            | "session_user"
+            | "system_user"
+            | "current_user"
+            | "connection_id"
+    )
+}
+
 impl ConstEnv<'_> {
     /// The value of `@@[global.]name` and its column, with Go's result types (Go
     /// `SysVar.GetNativeValType`: unsigned and boolean variables are LONGLONG, everything else
