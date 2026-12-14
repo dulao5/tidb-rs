@@ -617,18 +617,28 @@ struct PocStmt {
 
 /// What the Go session metrics need to know about the statement in flight: its type and how
 /// its time splits into parse / compile / execute (Go `SessionVars.DurationParse`,
-/// `DurationCompile`, `GetExecuteDuration`), and whether it ran in a transaction with a start
-/// timestamp (Go records `tidb_session_transaction_duration_seconds` when such an autocommit
-/// transaction commits; MaxTS point gets never activate one).
+/// `DurationCompile`, `GetExecuteDuration`), and whether it ran in a transaction that commits
+/// (Go records `tidb_session_transaction_duration_seconds` when an autocommit transaction
+/// commits; in Go v8.5.8, autocommit text MaxTS point gets activate `s.txn` with
+/// `ConstantFuture(MaxUint64)` via `baseTxnContextProvider.GetSnapshotWithStmtReadTS`
+/// (`pkg/sessiontxn/isolation/base.go:400-401, 183-184`) and commit in `autoCommitAfterStmt`
+/// (`pkg/session/session.go:2164`), whereas prepared MaxTS point gets take `stmt.PointGet` +
+/// `changeToInvalid()` (`session.go:2160-2162`) and do not commit).
 #[derive(Default)]
 struct StmtMetrics {
     /// A statement got past parsing; cleared once recorded.
     active: bool,
     stmt_type: Option<StmtType>,
+    /// Session's last statement label (Go `SessionVars.StmtCtx.StmtType`), preserved across
+    /// `COM_STMT_CLOSE`, `COM_QUIT`, `COM_PING`, parse errors, and unknown-stmt `EXECUTE`,
+    /// and cleared on `ResetContextOfStmt` (e.g. `COM_STMT_PREPARE` after parse).
+    last_sql_type: Option<StmtType>,
     show_warnings: bool,
     parse: Duration,
     /// Planning time (a `Cell`: `plan` takes `&self`).
     compile: Cell<Duration>,
+    /// True for `COM_STMT_EXECUTE` (Go `stmt.PsStmt != nil`).
+    prepared: bool,
     took_ts: bool,
     failed: bool,
 }
@@ -645,10 +655,31 @@ impl StmtMetrics {
         *self = StmtMetrics {
             active: true,
             stmt_type: Some(t),
+            last_sql_type: Some(t),
             parse,
             ..StmtMetrics::default()
         };
         tidb_metrics::statement(t);
+    }
+
+    /// Starts a prepared `COM_STMT_EXECUTE` statement of type `t`.
+    fn start_prepared(&mut self, t: StmtType, parse: Duration) {
+        self.start(t, parse);
+        self.prepared = true;
+    }
+
+    /// Records an autocommit MaxTS point get: Go activates & commits `s.txn` for text
+    /// `COM_QUERY` point gets (`session.go:2164`, `base.go:400-401`) but takes the fast
+    /// `PointGet` + `changeToInvalid()` path for prepared `COM_STMT_EXECUTE` (`session.go:2160-2162`).
+    fn record_max_ts_point_get(&mut self) {
+        if !self.prepared {
+            self.took_ts = true;
+        }
+    }
+
+    /// Session's last `StmtType` label for `clientConn.addMetrics` when `--new-stack=off`.
+    pub(crate) fn last_sql_type(&self) -> Option<StmtType> {
+        self.last_sql_type
     }
 
     /// The statement's response was written; `total` is the whole command (Go: total cost).
@@ -678,7 +709,7 @@ pub(crate) fn stmt_type(stmt: &Statement) -> StmtType {
         Statement::Commit => StmtType::Commit,
         Statement::Rollback => StmtType::Rollback,
         Statement::ShowWarnings { .. } | Statement::ShowVariables { .. } => StmtType::Show,
-        Statement::Kill(_) => StmtType::General,
+        Statement::Kill(_) => StmtType::Other,
     }
 }
 
@@ -1429,6 +1460,7 @@ impl PocState {
         if !max_ts_point_get(&plan) {
             return Ok(None);
         }
+        self.stmt.record_max_ts_point_get();
         guard.set_tables(vec![plan.table.id]);
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
@@ -1698,6 +1730,7 @@ impl PocState {
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
         let (mut snapshot, start_ts, _ts_guard) = if max_ts_point_get(&plan) {
+            self.stmt.record_max_ts_point_get();
             (
                 self.shared
                     .kv
@@ -2881,6 +2914,7 @@ impl SessionHandler for Session {
     async fn use_db(&mut self, db: &str) -> Result<(), SqlError> {
         // COM_INIT_DB and the handshake's database: Go runs them as a `USE` statement.
         tidb_metrics::statement(StmtType::Use);
+        self.state.stmt.last_sql_type = Some(StmtType::Use);
         let r = self.state.use_db_inner(db).await;
         if r.is_ok() {
             // `cc.dbname = db` (`conn.go:1502`), only after the `USE` succeeded.
@@ -3087,6 +3121,7 @@ impl PocState {
                 ));
             }
             Err(e) => {
+                self.stmt.last_sql_type = None;
                 self.warnings.clear();
                 return Err(e);
             }
@@ -3146,6 +3181,7 @@ impl PocState {
                     });
                     return Err(wrapped);
                 }
+                self.stmt.last_sql_type = None;
                 self.warnings.clear();
                 return Err(e);
             }
@@ -3198,6 +3234,9 @@ impl PocState {
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let stmt =
             parse_prepare_bytes(sql, &opts).inspect_err(|_| self.prepare_text_failed = true)?;
+        // Go `PrepareExec.Next` (`pkg/executor/prepared.go:126`) calls `ResetContextOfStmt`
+        // after parsing and never sets `StmtType`, leaving `sql_type="general"`.
+        self.stmt.last_sql_type = None;
         // A write in a read-only transaction (D05.4 spec §6.2): the prototype cannot prepare
         // a write, so its 1792 comes at PREPARE (Go's at EXECUTE; spec §6.5).
         let lowered = match self.txn_write_error(&stmt).map_or_else(
@@ -3605,7 +3644,8 @@ impl PocState {
             PocExecArgs::Params(p) => (Some(params_to_literals(p)?), None),
             PocExecArgs::Binary(b) => (None, Some(b)),
         };
-        self.stmt.start(stmt_type(&lowered.stmt), start.elapsed());
+        self.stmt
+            .start_prepared(stmt_type(&lowered.stmt), start.elapsed());
         self.reset_warnings(&lowered.stmt);
         let params = if let Some(params) = pre_params {
             params
@@ -9782,5 +9822,49 @@ mod kill_and_guard_tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn stmt_type_maps_kill_to_other_not_general() {
+        let lowered = tidb_sql::parse_and_lower("KILL QUERY 1").unwrap();
+        assert_eq!(
+            stmt_type(&lowered.stmt).as_str(),
+            "other",
+            "Go ast.GetStmtLabel maps KillStmt to \"other\", not \"general\""
+        );
+    }
+
+    #[test]
+    fn stmt_metrics_text_max_ts_point_get_commits_prepared_does_not() {
+        let txn_commits = || -> f64 {
+            let text = tidb_metrics::gather_text();
+            text.lines()
+                .find_map(|l| {
+                    l.strip_prefix(
+                        "tidb_session_transaction_duration_seconds_count{scope=\"general\",txn_mode=\"optimistic\",type=\"commit\"} ",
+                    )
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                })
+                .unwrap_or(0.0)
+        };
+
+        let mut sm = StmtMetrics::default();
+        assert_eq!(sm.last_sql_type(), None);
+
+        // Text COM_QUERY MaxTS point get activates & commits s.txn in Go v8.5.8 -> +1 commit.
+        let before = txn_commits();
+        sm.start(StmtType::Select, Duration::from_micros(10));
+        sm.record_max_ts_point_get();
+        sm.finish(Duration::from_micros(50));
+        assert_eq!(txn_commits() - before, 1.0);
+        assert_eq!(sm.last_sql_type(), Some(StmtType::Select));
+
+        // Prepared COM_STMT_EXECUTE MaxTS point get uses fast PointGet + changeToInvalid() -> +0 commits.
+        let before_prep = txn_commits();
+        sm.start_prepared(StmtType::Select, Duration::from_micros(5));
+        sm.record_max_ts_point_get();
+        sm.finish(Duration::from_micros(40));
+        assert_eq!(txn_commits() - before_prep, 0.0);
+        assert_eq!(sm.last_sql_type(), Some(StmtType::Select));
     }
 }

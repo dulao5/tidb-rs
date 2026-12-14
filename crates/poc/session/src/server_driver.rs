@@ -1022,10 +1022,12 @@ impl ServerResultSet for StreamingNewStackResultSet {
 
 /// The command metrics of `clientConn.addMetrics` (`query_total`, the handling time, RPC count
 /// and processed keys by the statement's `sql_type`), read from the new session's statement
-/// context (`session`, `None` with `--new-stack=off`: every command is `general`).
+/// context when routed, or from the PoC's last statement label (`fallback_sql_type`) when
+/// `--new-stack=off` (matching Go `pkg/server/conn.go:1293-1301`).
 // glue: the body of PocSessionCtx::try_add_metrics (clientConn.addMetrics over the routed session)
 pub(crate) fn add_command_metrics(
     session: Option<&tidb_session::Session>,
+    fallback_sql_type: Option<&str>,
     cmd: u8,
     cost: Duration,
     err: Option<&Error>,
@@ -1063,9 +1065,12 @@ pub(crate) fn add_command_metrics(
         }
         return;
     }
+    let sql_type = fallback_sql_type
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tidb_metrics::GENERAL);
     tidb_metrics::query_total_inc(cmd, err.is_none(), tidb_metrics::DEFAULT_RESOURCE_GROUP);
-    tidb_metrics::observe_query_duration(tidb_metrics::GENERAL, "", "", cost);
-    tidb_metrics::observe_query_rpc_count(tidb_metrics::GENERAL, "", 0.0);
+    tidb_metrics::observe_query_duration(sql_type, "", "", cost);
+    tidb_metrics::observe_query_rpc_count(sql_type, "", 0.0);
 }
 
 /// Converts evaluated `tidb_types::datum::Datum` binary parameters into PoC
@@ -1820,7 +1825,13 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn try_add_metrics(&self, cmd: u8, cost: Duration, err: Option<&Error>) -> bool {
-        add_command_metrics(self.as_tidb_session(), cmd, cost, err);
+        let fallback_sql_type = self
+            .session
+            .state
+            .stmt
+            .last_sql_type()
+            .map(tidb_metrics::StmtType::as_str);
+        add_command_metrics(self.as_tidb_session(), fallback_sql_type, cmd, cost, err);
         true
     }
 
@@ -2391,8 +2402,14 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn stmt_type(&self) -> String {
-        self.as_tidb_session()
-            .map(|se| se.vars().stmt_ctx().stmt_type())
+        if let Some(se) = self.as_tidb_session() {
+            return se.vars().stmt_ctx().stmt_type();
+        }
+        self.session
+            .state
+            .stmt
+            .last_sql_type()
+            .map(|t| t.as_str().to_owned())
             .unwrap_or_default()
     }
 
@@ -2996,7 +3013,13 @@ mod tests {
             if !self.command_metrics {
                 return false;
             }
-            super::add_command_metrics(Some(self.router.new_stack().session()), cmd, cost, err);
+            super::add_command_metrics(
+                Some(self.router.new_stack().session()),
+                None,
+                cmd,
+                cost,
+                err,
+            );
             true
         }
         fn command_done(&mut self, total: Duration) {
@@ -7682,5 +7705,100 @@ mod tests {
             err.2,
             "This version of TiDB doesn't yet support 'function coercibility'"
         );
+    }
+
+    #[test]
+    fn new_stack_off_add_command_metrics_uses_last_stmt_type() {
+        let metric = |prefix: &str| -> f64 {
+            tidb_metrics::gather_text()
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix).and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(0.0)
+        };
+        let dur = |t: &str| {
+            metric(&format!(
+                "tidb_server_handle_query_duration_seconds_count{{db=\"\",resource_group=\"default\",sql_type=\"{t}\"}} "
+            ))
+        };
+        let rpc = |t: &str| {
+            metric(&format!(
+                "tidb_server_query_statement_rpc_count_count{{db=\"\",sql_type=\"{t}\"}} "
+            ))
+        };
+
+        // Use labels (`Select`, `Show`, `other`) not emitted by other parallel tests in this
+        // binary (which only touch `Use`, `Set`, and `general`), so their deltas are exact;
+        // `general` is shared with parallel `ClientConn` tests, so assert `>= 2.0` for `None`
+        // and `Some("")`.
+        let before = (
+            dur("Select"),
+            rpc("Select"),
+            dur("Show"),
+            rpc("Show"),
+            dur("other"),
+            rpc("other"),
+            dur("general"),
+            rpc("general"),
+        );
+
+        super::add_command_metrics(
+            None,
+            Some("Select"),
+            mysql::ComQuery,
+            Duration::from_micros(10),
+            None,
+        );
+        super::add_command_metrics(
+            None,
+            Some("Show"),
+            mysql::ComQuit,
+            Duration::from_micros(5),
+            None,
+        );
+        super::add_command_metrics(
+            None,
+            Some("other"),
+            mysql::ComQuery,
+            Duration::from_micros(5),
+            None,
+        );
+        super::add_command_metrics(
+            None,
+            None,
+            mysql::ComStmtPrepare,
+            Duration::from_micros(5),
+            None,
+        );
+        super::add_command_metrics(
+            None,
+            Some(""),
+            mysql::ComStmtPrepare,
+            Duration::from_micros(5),
+            None,
+        );
+
+        let after = (
+            dur("Select"),
+            rpc("Select"),
+            dur("Show"),
+            rpc("Show"),
+            dur("other"),
+            rpc("other"),
+            dur("general"),
+            rpc("general"),
+        );
+        assert_eq!(
+            (
+                after.0 - before.0,
+                after.1 - before.1,
+                after.2 - before.2,
+                after.3 - before.3,
+                after.4 - before.4,
+                after.5 - before.5,
+            ),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        );
+        assert!(after.6 - before.6 >= 2.0);
+        assert!(after.7 - before.7 >= 2.0);
     }
 }
