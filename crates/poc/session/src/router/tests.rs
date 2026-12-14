@@ -378,7 +378,7 @@ impl NewStack for FakeNew {
                     columns: script.columns.clone(),
                     ..Default::default()
                 },
-                raw_col_names: Vec::new(),
+                column_infos: Vec::new(),
             }
         });
         Box::pin(async move { r })

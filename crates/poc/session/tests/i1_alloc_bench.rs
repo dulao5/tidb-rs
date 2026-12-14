@@ -452,7 +452,7 @@ impl NewStack for BenchNewStack {
                         .collect(),
                     ..Default::default()
                 },
-                raw_col_names: Vec::new(),
+                column_infos: Vec::new(),
             })
         })
     }

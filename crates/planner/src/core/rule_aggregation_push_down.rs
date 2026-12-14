@@ -768,6 +768,7 @@ impl AggregationPushDownSolver {
         left_gby_cols: Vec<Arc<Column>>,
         right_gby_cols: Vec<Arc<Column>>,
         opt: &LogicalOptimizeOp,
+        cleared_not_null_uids: &mut Vec<i64>,
     ) -> Result<PlanId, Error> {
         let agg_id = p;
         let (right_invalid, left_invalid, agg_offset) = {
@@ -841,7 +842,7 @@ impl AggregationPushDownSolver {
         // not-null flag in a.tryToEliminateAggregation(oldAgg, opt), which is not suitable here.
         let old_check = checker.old_agg_elimination_check;
         checker.old_agg_elimination_check = true;
-        let proj = checker.try_to_eliminate_aggregation(ctx, agg_id, opt);
+        let proj = checker.try_to_eliminate_aggregation(ctx, agg_id, opt, cleared_not_null_uids);
         checker.old_agg_elimination_check = old_check;
         if let Some(proj) = proj? {
             p = proj;
@@ -850,21 +851,38 @@ impl AggregationPushDownSolver {
         // Combine the aggregation elimination logic below since new agg's child key info has changed.
         // Notice that even if we eliminate new agg below if possible, the agg's schema is inherited by proj.
         // Therefore, we don't need to set the join's schema again, just build the keyInfo again.
+        let before_child_cleared = cleared_not_null_uids.len();
         let mut changed = false;
         if ctx.arena.get(l_child).kind() == LogicalKind::Aggregation
-            && let Some(proj) = checker.try_to_eliminate_aggregation(ctx, l_child, opt)?
+            && let Some(proj) =
+                checker.try_to_eliminate_aggregation(ctx, l_child, opt, cleared_not_null_uids)?
         {
             l_child = proj;
             changed = true;
         }
         if ctx.arena.get(r_child).kind() == LogicalKind::Aggregation
-            && let Some(proj) = checker.try_to_eliminate_aggregation(ctx, r_child, opt)?
+            && let Some(proj) =
+                checker.try_to_eliminate_aggregation(ctx, r_child, opt, cleared_not_null_uids)?
         {
             r_child = proj;
             changed = true;
         }
         if changed {
             ctx.arena.get_mut(join).set_children(vec![l_child, r_child]);
+            if cleared_not_null_uids.len() > before_child_cleared {
+                crate::core::rule_aggregation_skew_rewrite::propagate_cleared_not_null(
+                    ctx,
+                    join,
+                    cleared_not_null_uids,
+                    before_child_cleared,
+                );
+                crate::core::rule_aggregation_skew_rewrite::propagate_cleared_not_null(
+                    ctx,
+                    p,
+                    cleared_not_null_uids,
+                    before_child_cleared,
+                );
+            }
             build_key_info(ctx, join)?;
         }
         Ok(p)
@@ -876,11 +894,26 @@ impl AggregationPushDownSolver {
         &self,
         ctx: &mut PlanCtx<'_>,
         checker: &mut AggregationEliminateChecker,
-        mut p: PlanId,
+        p: PlanId,
         opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
+        let mut cleared_not_null_uids = Vec::new();
+        self.agg_push_down_tracked(ctx, checker, p, opt, &mut cleared_not_null_uids)
+    }
+
+    // go-part: AggregationPushDownSolver.aggPushDown
+    fn agg_push_down_tracked(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        checker: &mut AggregationEliminateChecker,
+        mut p: PlanId,
+        opt: &LogicalOptimizeOp,
+        cleared_not_null_uids: &mut Vec<i64>,
+    ) -> Result<PlanId, Error> {
         if ctx.arena.get(p).kind() == LogicalKind::Aggregation {
-            if let Some(proj) = checker.try_to_eliminate_aggregation(ctx, p, opt)? {
+            if let Some(proj) =
+                checker.try_to_eliminate_aggregation(ctx, p, opt, cleared_not_null_uids)?
+            {
                 p = proj;
             } else {
                 let child = ctx.arena.get(p).children()[0];
@@ -923,6 +956,7 @@ impl AggregationPushDownSolver {
                                 left_gby_cols,
                                 right_gby_cols,
                                 opt,
+                                cleared_not_null_uids,
                             )?;
                         }
                     }
@@ -1113,12 +1147,27 @@ impl AggregationPushDownSolver {
                 }
             }
         }
+        let before_cleared = cleared_not_null_uids.len();
         let children = ctx.arena.get(p).children().to_vec();
         let mut new_children = Vec::with_capacity(children.len());
         for child in children {
-            new_children.push(self.agg_push_down(ctx, checker, child, opt)?);
+            new_children.push(self.agg_push_down_tracked(
+                ctx,
+                checker,
+                child,
+                opt,
+                cleared_not_null_uids,
+            )?);
         }
         ctx.arena.get_mut(p).set_children(new_children);
+        if cleared_not_null_uids.len() > before_cleared {
+            crate::core::rule_aggregation_skew_rewrite::propagate_cleared_not_null(
+                ctx,
+                p,
+                cleared_not_null_uids,
+                before_cleared,
+            );
+        }
         Ok(p)
     }
 }

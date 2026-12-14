@@ -1033,8 +1033,6 @@ impl NewStack for NewSession {
             let res = async {
                 let info = self.ctx.session_mut().prepare_stmt_bytes(sql).await?;
                 let columns: Vec<Info> = info.fields.iter().map(convert_column_info).collect();
-                let raw_col_names: Vec<Option<Vec<u8>>> =
-                    columns.iter().map(|c| c.raw_name.clone()).collect();
                 // Go `writePrepare`: the definitions are dumped with the connection's current
                 // result encoder (the default one before the first result set).
                 let mut column_packets = Vec::with_capacity(columns.len());
@@ -1047,10 +1045,10 @@ impl NewStack for NewSession {
                     stmt_id: info.stmt_id,
                     info: PreparedInfo {
                         param_count: u16::try_from(info.param_count).unwrap_or(u16::MAX),
-                        columns: columns.into_iter().map(column_def).collect(),
+                        columns: columns.iter().cloned().map(column_def).collect(),
                         column_packets,
                     },
-                    raw_col_names,
+                    column_infos: columns,
                 })
             }
             .await;

@@ -2706,14 +2706,15 @@ impl Session {
         r
     }
 
-    /// Raw-bytes entry point for `COM_STMT_PREPARE`, returning `(PreparedInfo, raw_col_names)`
-    /// so non-UTF-8 column headers propagate into `tidb_server::column::Info.raw_name` without
-    /// modifying frozen `tidb_mysql_protocol::ColumnDef` (`#582`).
+    /// Raw-bytes entry point for `COM_STMT_PREPARE`, returning `(PreparedInfo, Option<Vec<Info>>)`
+    /// so new-stack `tidb_server::column::Info` metadata (including `raw_name` `#582` and
+    /// `TypeTiDBVectorFloat32` `#1028`) reaches `tidb-server` without lossy downgrade through
+    /// frozen `tidb_mysql_protocol::ColumnDef`.
     pub(crate) async fn prepare_bytes(
         &mut self,
         stmt_id: u32,
         sql: &[u8],
-    ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
+    ) -> Result<(PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
         self.state.stmt.stmt_type = None;
         self.state.stmt.show_warnings = false;
         self.state.prepare_text_failed = false;
@@ -2722,7 +2723,7 @@ impl Session {
                 .state
                 .prepare_inner_bytes(stmt_id, sql)
                 .await
-                .map(|info| (info, Vec::new())),
+                .map(|info| (info, None)),
             Some(mut router) => router.prepare_bytes(&mut self.state, stmt_id, sql).await,
         }
     }

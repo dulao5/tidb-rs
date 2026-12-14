@@ -11,7 +11,7 @@ use tidb_base::Error;
 use tidb_base::gostd::time::utc;
 use tidb_base::mysql::{
     NotNullFlag, PriKeyFlag, SQLMode, TypeLong, TypeNewDecimal, TypeVarchar, UnsignedFlag,
-    has_unsigned_flag,
+    has_not_null_flag, has_unsigned_flag,
 };
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
@@ -532,5 +532,31 @@ fn union_type_inference_and_avoid_column_evaluator() {
         tidb_base::blocked::blocked_by(&err),
         Some("DEF.MPP"),
         "expected DEF.MPP for SHUFFLE_JOIN on pure-TableDual UNION ALL join, got: {err}"
+    );
+}
+
+#[test]
+fn union_null_branch_clears_not_null_flag() {
+    // Go `buildProjection4Union` passes `unionCols[i].RetType` by pointer into
+    // `BuildCastFunction4Union`, which clears `NotNullFlag` in place when a branch is `TypeNull`.
+    for sql in [
+        "SELECT NULL AS a UNION ALL SELECT 'a' AS a",
+        "SELECT 'a' AS a UNION ALL SELECT NULL AS a",
+        "SELECT NULL AS a UNION SELECT 'a' AS a",
+        "SELECT 'a' AS a UNION ALL SELECT 'b' AS a UNION ALL SELECT NULL AS a",
+    ] {
+        let p = optimize_sql(sql).unwrap();
+        let flag = p.schema().columns[0].ret_type.get_flag();
+        assert!(
+            !has_not_null_flag(flag),
+            "{sql}: expected NOT_NULL cleared on output column, got flag={flag:#x}"
+        );
+    }
+
+    // Control: when every branch is NOT NULL, NOT_NULL stays set.
+    let p_nn = optimize_sql("SELECT 'a' AS a UNION ALL SELECT 'b' AS a").unwrap();
+    assert!(
+        has_not_null_flag(p_nn.schema().columns[0].ret_type.get_flag()),
+        "all-NOT-NULL UNION ALL must keep NOT_NULL flag"
     );
 }

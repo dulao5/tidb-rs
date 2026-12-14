@@ -378,7 +378,7 @@ impl SkewDistinctAggRewriter {
         }
         ctx.arena.get_mut(p).set_children(new_children);
         if cleared_not_null_uids.len() > before_cleared {
-            propagate_cleared_not_null(ctx, p, &cleared_not_null_uids[before_cleared..]);
+            propagate_cleared_not_null(ctx, p, cleared_not_null_uids, before_cleared);
         }
         if ctx.arena.get(p).kind() != LogicalKind::Aggregation {
             return Ok((p, plan_changed));
@@ -460,12 +460,29 @@ fn clear_schema_not_null(schema: &mut Schema, uids: &[i64]) {
 }
 
 /// Emulates Go's shared `*FieldType` mutation when `BuildCastFunction` clears `NotNullFlag`
-/// on an aggregation output column (used by `SkewDistinctAggRewriter` and `AggregationEliminator`).
+/// on an aggregation output column (used by `SkewDistinctAggRewriter`, `AggregationEliminator`,
+/// and `AggregationPushDownSolver`).
 // glue: Go aliasing (M-FT) helper for SkewDistinctAggRewriter / AggregationEliminator
-pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids: &[i64]) {
+pub(crate) fn propagate_cleared_not_null(
+    ctx: &mut PlanCtx<'_>,
+    p: PlanId,
+    uids: &mut Vec<i64>,
+    start: usize,
+) {
+    // Go aliasing (M-FT): `buildProjection4Union` allocates fresh `*types.FieldType`s on
+    // `LogicalUnionAll.schema()` via `types.AggFieldType` (`logical_plan_builder.go:2002`),
+    // while its child `LogicalProjection`s reuse the union's `UniqueID`s with each child's
+    // own `RetType` (`:2091-2095`). Eliminating an aggregation inside a union branch therefore
+    // clears only the child projection's type, never `LogicalUnionAll.schema()` or any
+    // ancestor above it. (When the other branch is `TypeNull`, `buildProjection4Union` already
+    // cleared `NotNullFlag` on `LogicalUnionAll.schema()` during plan building.)
+    if ctx.arena.get(p).kind() == LogicalKind::UnionAll {
+        uids.truncate(start);
+        return;
+    }
     with_detached(ctx, p, |node, ctx| {
         if node.schema_producer().is_some() {
-            clear_schema_not_null(node.schema_mut(&mut ctx.arena), uids);
+            clear_schema_not_null(node.schema_mut(&mut ctx.arena), &uids[start..]);
         }
         match node.kind() {
             LogicalKind::Projection => {
@@ -473,8 +490,43 @@ pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids:
                     .as_any_mut()
                     .downcast_mut::<LogicalProjection>()
                     .expect("a LogicalProjection");
-                for expr in &mut proj.exprs {
-                    clear_expr_not_null(expr, uids);
+                let mut passthrough_indices = Vec::new();
+                for (i, expr) in proj.exprs.iter_mut().enumerate() {
+                    clear_expr_not_null(expr, &uids[start..]);
+                    // Go aliasing (M-FT): a pass-through `LogicalProjection` (such as
+                    // `buildSelect`'s auxiliary-column trim projection for `HAVING` or a
+                    // derived-table projection) shallow-copies `*types.FieldType` while
+                    // assigning a new `UniqueID` to its output column. Propagate the cleared
+                    // `NotNullFlag` onto `proj.schema.columns[i]` and record its `UniqueID`
+                    // so ancestors above `proj` also observe the cleared flag.
+                    let src_uid = match &**expr {
+                        Expr::Column(c) => Some(c.unique_id),
+                        Expr::CorrelatedColumn(cc) => Some(cc.column.unique_id),
+                        _ => None,
+                    };
+                    if let Some(src_uid) = src_uid
+                        && uids[start..].contains(&src_uid)
+                    {
+                        passthrough_indices.push(i);
+                    }
+                }
+                if !passthrough_indices.is_empty() {
+                    let mut newly_cleared = Vec::new();
+                    {
+                        let schema = proj.schema(&ctx.arena);
+                        for i in passthrough_indices {
+                            if let Some(out_col) = schema.columns.get(i)
+                                && !uids[start..].contains(&out_col.unique_id)
+                                && !newly_cleared.contains(&out_col.unique_id)
+                            {
+                                newly_cleared.push(out_col.unique_id);
+                            }
+                        }
+                    }
+                    if !newly_cleared.is_empty() {
+                        clear_schema_not_null(proj.schema_mut(&mut ctx.arena), &newly_cleared);
+                        uids.extend(newly_cleared);
+                    }
                 }
             }
             LogicalKind::Selection => {
@@ -483,7 +535,7 @@ pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids:
                     .downcast_mut::<LogicalSelection>()
                     .expect("a LogicalSelection");
                 for cond in &mut sel.conditions {
-                    clear_expr_not_null(cond, uids);
+                    clear_expr_not_null(cond, &uids[start..]);
                 }
             }
             LogicalKind::Sort => {
@@ -492,7 +544,7 @@ pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids:
                     .downcast_mut::<LogicalSort>()
                     .expect("a LogicalSort");
                 for item in &mut sort.by_items {
-                    clear_expr_not_null(&mut item.expr, uids);
+                    clear_expr_not_null(&mut item.expr, &uids[start..]);
                 }
             }
             LogicalKind::TopN => {
@@ -501,7 +553,7 @@ pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids:
                     .downcast_mut::<LogicalTopN>()
                     .expect("a LogicalTopN");
                 for item in &mut topn.by_items {
-                    clear_expr_not_null(&mut item.expr, uids);
+                    clear_expr_not_null(&mut item.expr, &uids[start..]);
                 }
             }
             LogicalKind::Aggregation => {
@@ -510,14 +562,14 @@ pub(crate) fn propagate_cleared_not_null(ctx: &mut PlanCtx<'_>, p: PlanId, uids:
                     .downcast_mut::<LogicalAggregation>()
                     .expect("a LogicalAggregation");
                 for item in &mut agg.group_by_items {
-                    clear_expr_not_null(item, uids);
+                    clear_expr_not_null(item, &uids[start..]);
                 }
                 for af in &mut agg.agg_funcs {
                     for arg in &mut af.base.args {
-                        clear_expr_not_null(arg, uids);
+                        clear_expr_not_null(arg, &uids[start..]);
                     }
                     for item in &mut af.order_by_items {
-                        clear_expr_not_null(&mut item.expr, uids);
+                        clear_expr_not_null(&mut item.expr, &uids[start..]);
                     }
                 }
             }
