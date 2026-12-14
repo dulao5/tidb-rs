@@ -1999,7 +1999,28 @@ impl<'ast> PlanBuilder<'ast> {
             // Sometimes we need to add some fields to the projection so that we can use generate column substitute
             // optimization. For example: select a+1 from t order by a+1, with a virtual generate column c as (a+1) and
             // an index on c. We need to add c into the projection so that we can replace a+1 with c.
-            collect_generate_column(&ctx.arena, p)?;
+            let mut expr_to_column = Vec::new();
+            crate::core::rule_generate_column_substitute::collect_generate_column(
+                ctx,
+                p,
+                &mut expr_to_column,
+            );
+            let p_schema = ctx.arena.get(p).schema(&ctx.arena).clone_schema();
+            let p_names = ctx.arena.get(p).output_names(&ctx.arena).to_vec();
+            for (expr, col) in expr_to_column {
+                let idx = p_schema.column_index(&col);
+                if idx == -1 {
+                    continue;
+                }
+                if proj.sp.schema_opt().is_some_and(|s| s.contains(&col)) {
+                    continue;
+                }
+                proj.sp.schema_cell_mut().append([Arc::clone(&col)]);
+                proj.exprs.push(expr);
+                let mut out_names = proj.sp.output_names_opt().cloned().unwrap_or_default();
+                out_names.push(Arc::clone(&p_names[idx as usize]));
+                proj.sp.set_output_names(out_names);
+            }
         }
         proj.set_children(vec![p]);
         // delay the only-full-group-by-check in create view statement to later query.
@@ -2661,31 +2682,6 @@ pub enum ResultSetRef<'a> {
     Join(&'a ast::Join),
     /// Another node.
     Node(&'a ast::ResultSetNode),
-}
-
-/// `collectGenerateColumn` (the generated column substitution rule, D09.13) collects the
-/// virtual generated columns that an index covers. The data source stops at virtual
-/// generated columns (a boundary stub), so no data source here has one: the map stays empty.
-// glue: the generated column rule's collectGenerateColumn (blocked-by:D09.13 only for virtual generated columns, which the data source does not build yet)
-fn collect_generate_column(arena: &PlanArena, lp: PlanId) -> Result<(), Error> {
-    let node = arena.get(lp);
-    for &child in node.children() {
-        collect_generate_column(arena, child)?;
-    }
-    if let Some(ds) = arena.downcast_ref::<DataSource>(lp)
-        && ds
-            .table_info
-            .columns
-            .iter()
-            .flatten()
-            .any(|c| c.is_generated() && !c.generated_stored)
-    {
-        return Err(blocked(
-            "D09.13",
-            "collectGenerateColumn (virtual generated columns)",
-        ));
-    }
-    Ok(())
 }
 
 /// userVarTypeProcessor.
@@ -8513,7 +8509,7 @@ impl<'ast> PlanBuilder<'ast> {
         let mut handle_map: HashMap<i64, Vec<HandleCols>> = HashMap::new();
         handle_map.insert(table_info.id, vec![handle_cols]);
         self.handle_helper.push_map(Some(handle_map));
-        let schema_cols = schema.columns.clone();
+        let mut schema_cols = schema.columns.clone();
         ds.sp.set_schema(Some(schema));
         ds.sp.set_output_names(names);
         // setPreferredStoreType will mark user preferred path, which should be shared by all ds alternative. Here
@@ -8528,14 +8524,30 @@ impl<'ast> PlanBuilder<'ast> {
         self.is_sampling = false;
 
         let origin_col_priv = self.check_col_priv;
-        for (i, _) in schema_cols.iter().enumerate() {
+        for i in 0..schema_cols.len() {
             if i < columns.len() && columns[i].is_generated() && !columns[i].generated_stored {
-                // b.rewrite(ctx, columns[i].GeneratedExpr.Clone(), ds, nil, true) and colExpr.VirtualExpr
-                // glue: blocked-by:D09.1 (virtual generated columns: the column's generation expression, part 2 of this block)
-                return Err(blocked(
-                    "D09.1",
-                    "a virtual generated column (its generation expression)",
-                ));
+                let gen_ast = tidb_infoschema::util::generatedexpr::parse_expression(
+                    &columns[i].generated_expr_string,
+                )?;
+                let origin_val = self.allow_build_cast_array;
+                self.allow_build_cast_array = true;
+                let rp = crate::core::expression_rewriter::RewritePlan {
+                    id: None,
+                    arena: None,
+                    schema: ds.sp.schema_opt().expect("ds schema set above"),
+                    names: ds.sp.output_names_opt().expect("ds names set above"),
+                };
+                let expr_res =
+                    self.rewrite(&*ctx.expr_ctx, Some(ctx.vars), &gen_ast, rp, None, true);
+                self.allow_build_cast_array = origin_val;
+                let expr = expr_res?.expect("generated column expression must rewrite to Expr");
+                let mut updated = (*schema_cols[i]).clone();
+                updated.virtual_expr = Some(expr);
+                let updated = Arc::new(updated);
+                schema_cols[i] = Arc::clone(&updated);
+                ds.sp.schema_cell_mut().columns[i] = Arc::clone(&updated);
+                ds.tbl_cols[i] = Arc::clone(&updated);
+                ds.tbl_cols_by_id.insert(updated.id, updated);
             }
         }
         self.check_col_priv = origin_col_priv;

@@ -65,6 +65,7 @@ pub mod rule_correlate;
 pub mod rule_decorrelate;
 pub mod rule_derive_topn_from_window;
 pub mod rule_eliminate_projection;
+pub mod rule_generate_column_substitute;
 pub mod rule_inject_extra_projection;
 pub mod rule_join_elimination;
 pub mod rule_join_reorder;

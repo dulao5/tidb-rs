@@ -118,12 +118,8 @@ impl LogicalOptRule for UnportedRule {
     }
 }
 
-// glue: blocked-by:D09.13 (GcSubstituter.Optimize: the generated column substitution rule; only virtual generated columns set its flag, and the builder stops at them)
-// glue: blocked-by:D09.13 (GcSubstituter.Name: the generated column substitution rule)
-const GC_SUBSTITUTER: UnportedRule = UnportedRule {
-    name: "generate_column_substitute",
-    block: "D09.13",
-};
+const GC_SUBSTITUTER: crate::core::rule_generate_column_substitute::GcSubstituter =
+    crate::core::rule_generate_column_substitute::GcSubstituter;
 // glue: blocked-by:D09.14 (PushDownSequenceSolver.Optimize: the sequence operator)
 // glue: blocked-by:D09.14 (PushDownSequenceSolver.Name: the sequence operator)
 const PUSH_DOWN_SEQUENCE_SOLVER: UnportedRule = UnportedRule {

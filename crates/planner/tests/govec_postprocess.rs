@@ -87,9 +87,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// answering, or a new one, fails here: update the pin in the same PR. Set
 /// `GOVEC_POSTPROCESS_BLOCKED=1` to list the statements.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Virtual generated columns (table tg).
-    ("missing D09.1", 18),
-    ("plan D09.1", 6),
     // Static partition pruning mode (B1 / EXC.B: mock context has skip_missing_partition_stats = false & no global stats).
     ("missing EXC.B", 18),
     ("plan EXC.B", 6),

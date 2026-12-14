@@ -89,8 +89,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Built-in function families not ported yet (ANY_VALUE, ...).
     ("D08.9", 4),
-    // Virtual generated columns.
-    ("D09.1", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // Static partition pruning mode (B1 / EXC.B).
