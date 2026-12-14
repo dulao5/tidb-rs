@@ -7649,6 +7649,10 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function user'",
                 ),
                 (
+                    "SELECT user(), @a := 1",
+                    "This version of TiDB doesn't yet support 'user variables'",
+                ),
+                (
                     "SELECT user() FROM t FOR UPDATE",
                     "This version of TiDB doesn't yet support 'locking reads (FOR UPDATE/SHARE)'",
                 ),

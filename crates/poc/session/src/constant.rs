@@ -92,20 +92,23 @@ pub(crate) fn eval_sysvar_datum(
     Ok(native)
 }
 
+/// Normalized lowercase names of the 0-argument session functions that the PoC constant evaluator
+/// implements directly.
+pub(crate) const POC_SUPPORTED_FUNCS: &[&str] = &[
+    "version",
+    "database",
+    "schema",
+    "user",
+    "session_user",
+    "system_user",
+    "current_user",
+    "connection_id",
+];
+
 /// Whether `name` (normalized lowercase) is one of the 0-argument session functions that the PoC
-/// constant evaluator implements directly (kept in sync with [`ConstEnv::func`]).
+/// constant evaluator implements directly (enforced by [`ConstEnv::func`] and unit tests).
 pub(crate) fn is_poc_supported_func(name: &str) -> bool {
-    matches!(
-        name,
-        "version"
-            | "database"
-            | "schema"
-            | "user"
-            | "session_user"
-            | "system_user"
-            | "current_user"
-            | "connection_id"
-    )
+    POC_SUPPORTED_FUNCS.contains(&name)
 }
 
 impl ConstEnv<'_> {
@@ -148,6 +151,9 @@ impl ConstEnv<'_> {
     }
 
     fn func(&self, name: &str) -> Option<(ColumnDef, Value)> {
+        if !is_poc_supported_func(name) {
+            return None;
+        }
         // Go: VARCHAR(64) in utf8mb4 (length 256), decimals unspecified.
         let string = |v: Value| {
             let mut col = ColumnDef::new("", ColumnType::VarString)
@@ -747,5 +753,18 @@ mod tests {
                 .code,
             1238
         );
+    }
+
+    #[test]
+    fn poc_supported_funcs_match_const_env_func() {
+        let mut f = fixture();
+        let env = f.env();
+        for &name in POC_SUPPORTED_FUNCS {
+            assert!(
+                env.func(name).is_some(),
+                "POC_SUPPORTED_FUNCS entry `{name}` must evaluate in ConstEnv::func"
+            );
+        }
+        assert!(env.func("json_object").is_none());
     }
 }

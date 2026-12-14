@@ -1154,9 +1154,9 @@ impl Router {
         if e.code == tidb_base::mysql::ErrNotSupportedYet
             && e.source_err.is_none()
             && !Self::poc_err_already_names_unported_fn(&e.message)
-            && let Some(info) = unported_fn
+            && let Some(name) = unported_fn.and_then(|info| info.for_poc.as_deref())
         {
-            SqlError::not_supported(format!("function {}", info.for_poc))
+            SqlError::not_supported(format!("function {name}"))
         } else {
             e
         }

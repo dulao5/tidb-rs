@@ -36,13 +36,16 @@ pub(super) fn query_of(stmt: &Stmt, allow_params: bool) -> Option<QueryStmt<'_>>
 /// `Reason::Ast("function not ported")` (#983):
 /// - `first`: first unported function encountered in AST order (used when the new stack itself
 ///   refuses the statement inside an active new-stack transaction);
-/// - `for_poc`: best unported function to attribute when the PoC refuses the statement with a
-///   misleading 1235 (prefers a function the PoC does not support even as a standalone 0-arg call,
-///   then a PoC-supported 0-arg function nested inside a ported outer function, then `first`).
+/// - `for_poc`: unported function to attribute when the PoC refuses the statement with a
+///   misleading 1235 — `Some` for the first unported function the PoC does not support as a
+///   standalone 0-arg call, or the first PoC-supported 0-arg function nested inside a ported outer
+///   function; `None` when every unported function in the statement is a top-level PoC-supported
+///   0-arg function (in which case any PoC 1235 came from something else and must not be
+///   overwritten).
 #[derive(Clone, Debug)]
 pub(super) struct UnportedFnInfo {
     pub first: String,
-    pub for_poc: String,
+    pub for_poc: Option<String>,
 }
 
 /// Result of a failed step 1–2 precheck: the routing [`super::Reason`] plus, when the AST
@@ -459,8 +462,7 @@ impl Walker {
             let for_poc = self
                 .first_non_poc_0arg
                 .take()
-                .or_else(|| self.first_nested_poc_0arg.take())
-                .unwrap_or_else(|| first.clone());
+                .or_else(|| self.first_nested_poc_0arg.take());
             return Err(Reject::unported_fn(UnportedFnInfo { first, for_poc }));
         }
         Ok(())
