@@ -308,7 +308,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - `SigExtra::Aes(AesModeAttr)` 承载 `*aesModeAttr`（`Clone` 原样复制），覆盖全部 12 种 `block_encryption_mode`（`aes-{128,192,256}-{ecb,cbc,ofb,cfb}`，大小写不敏感）。ECB 模式带第 3 参数时在逐行与向量路径均**绝不求值 `args[2]`**，仅对非 NULL 行附加 `errWarnOptionIgnored("IV")`（1618）；IV 模式在任一参数 NULL 时先返回 NULL，非 NULL 时 `< 16` 字节报 `errIncorrectArgs`（1210）、`> 16` 字节截断至前 16 字节。
   - `ENCODE` / `DECODE` 按 `crypt.go` 逐行 L1 移植（跳过口令中的 `' '` 与 `'\t'`），保留 `args[0]` 的 `Flen` 及推导出的字符集/排序规则（不设 `BinaryFlag`）。
   - `ExprSessionVars::mem_tracker(&self) -> Option<Arc<Tracker>>` 为必选 trait 方法（无静默默认值回退），贯通 `SessionVars`、`SessionView`（捕获 `sc.mem_tracker.clone()`）与 `StaticExprSessionVars`。`builtinUncompressSig` 登记 `OptPropSessionVars`；`getMemTracker` 在上下文未提供 `OptPropSessionVars` 时返回 `Ok(None)`；`inflate` 在调用 `tracker.consume(limit)` 之前先校验 RFC 1950 2 字节头与非 FDICT 位（与 Go `compress/zlib.NewReader` 一致），使用 RAII `MemTrackerGuard` 确保退出必归还 `-limit`，并将内存配额超限错误直接透传为 `Err` 而非吞作 `errZlibZData` warning。
-  - **宪章第 9.1(a) 条裁定 `R87`（`pending-owner`，维护者 2026-12-15 报负责人拍板）**：`COMPRESS()` 使用 `flate2` C `zlib`（默认级别 6），与 MySQL 8.0 及 TiKV `impl_encryption.rs` 逐字节一致（如 `COMPRESS('hello world')` 输出 23 字节 `0B000000789CCB48CDC9C95728CF2FCA4901001A0B045D`，Go `compress/zlib` 输出 27 字节带空块 `040000FFFF`）；两者 4 字节 LE 长度头、Adler-32 尾空格 `.` 触发条件及 `UNCOMPRESS()` / `UNCOMPRESSED_LENGTH()` 100% 互通。govec `misc3bprop` 对 `COMPRESS` 校验构建元数据、NULL/空串精确匹配，以及非空输出的 `UNCOMPRESS` 往返 + 长度头 + 尾 `.` 规则。
+  - **宪章第 9.1(a) 条裁定 `R87`（负责人 2026-12-15 批准方案 A：Go 压缩生产未用，采 MySQL/TiKV zlib level6 字节）**：`COMPRESS()` 使用 `flate2` C `zlib`（默认级别 6），与 MySQL 8.0 及 TiKV `impl_encryption.rs` 逐字节一致（如 `COMPRESS('hello world')` 输出 23 字节 `0B000000789CCB48CDC9C95728CF2FCA4901001A0B045D`，Go `compress/zlib` 输出 27 字节带空块 `040000FFFF`）；两者 4 字节 LE 长度头、Adler-32 尾空格 `.` 触发条件及 `UNCOMPRESS()` / `UNCOMPRESSED_LENGTH()` 100% 互通。govec `misc3bprop` 对 `COMPRESS` 校验构建元数据、NULL/空串精确匹配，以及非空输出的 `UNCOMPRESS` 往返 + 长度头 + 尾 `.` 规则。
 - **下推、oracle 与规划器联动**：
   - 重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 `Compress`、`Uncompress`、`UncompressedLength` 3 个 `D08.3-1` PB 桩（`16 → 13`）；`govec_pushdown` 0 差异。
   - `crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs` 将 `"encryption"` 加入 `COVERED_FAMILIES`，覆盖全部 3 个可下推加密签名（`MD5`、`SHA1`、`UncompressedLength`），与 vendored TiKV 0 差异。
@@ -336,7 +336,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `R83`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1143`，修复 Go `INET6_ATON` `vecEvalString` `resv6` 缓冲污染）
 - `R85`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1150`，修复 Go `PASSWORD(NULL)` `vecEvalString` 返回非空空串 bug）
 - `R86`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1151`，修复 Go `VALIDATE_PASSWORD_STRENGTH` `vecEvalInt` 漏 `< 4` rune 检查 bug）
-- `R87`：宪法第 9.1(a) 条 `pending-owner` 裁定（`COMPRESS()` 使用 `flate2` C `zlib`，对齐 MySQL 8.0 与 TiKV `impl_encryption.rs`，与 Go `UNCOMPRESS()` 100% 互通）
+- `R87`：宪法第 9.1(a) 条已批裁定（负责人 2026-12-15 批准方案 A：`COMPRESS()` 使用 `flate2` C `zlib`，对齐 MySQL 8.0 与 TiKV `impl_encryption.rs`，与 Go `UNCOMPRESS()` 100% 互通）
 - `N4`：基础设计 spec，表达式求值框架（RPN、`#[eval_fn]`、双驱动）
 - `VS-Join`：多表连接纵向切片；`VSJ-10`：其表达式函数工作项（`VSJ-10a` 为 `LIKE` 与 `IN`，`VSJ-10b` 为 `CASE WHEN`）
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
