@@ -40,7 +40,7 @@ use tidb_base::Error;
 use tidb_base::errors;
 use tidb_base::kv::StoreType;
 use tidb_execdetails::tracing::opt_trace::{CandidatePlanTrace, PlanTrace};
-use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode};
+use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, WindowFuncDesc};
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::builtin_compare::CompareFunc;
 use tidb_expression::util::{extract_cor_columns, extract_dependent_columns};
@@ -4443,5 +4443,265 @@ impl PhysicalPlan for PhysicalCTETable {
     // go: PhysicalCTETable.MemoryUsage L1
     fn memory_usage(&self) -> i64 {
         self.sp.memory_usage() + SIZE_OF_INT
+    }
+}
+
+/// PhysicalWindow is the physical operator of window function.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalWindow {
+    /// Embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// Window function descriptors (`WindowFuncDescs`).
+    pub window_func_descs: Vec<WindowFuncDesc>,
+    /// Partition-by items (`PartitionBy`).
+    pub partition_by: Vec<SortItem>,
+    /// Order-by items (`OrderBy`).
+    pub order_by: Vec<SortItem>,
+    /// Optional window frame (`Frame`).
+    pub frame: Option<crate::logicalop::WindowFrame>,
+
+    /// On which store the window function executes (`storeTp`).
+    pub store_tp: StoreType,
+}
+
+impl PhysicalPlan for PhysicalWindow {
+    crate::physical_plan_boilerplate!(Window, sp);
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: PhysicalWindow.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = Vec::with_capacity(self.window_func_descs.len());
+        for window_func in &self.window_func_descs {
+            for arg in &window_func.base.args {
+                cor_cols.extend(extract_cor_columns(arg));
+            }
+        }
+        if let Some(frame) = &self.frame {
+            if let Some(start) = &frame.start {
+                for expr in &start.calc_funcs {
+                    cor_cols.extend(extract_cor_columns(expr));
+                }
+            }
+            if let Some(end) = &frame.end {
+                for expr in &end.calc_funcs {
+                    cor_cols.extend(extract_cor_columns(expr));
+                }
+            }
+        }
+        cor_cols
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalWindow.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::window_explain_info(self, ctx)
+    }
+
+    /// ResolveIndices implements Plan interface.
+    // glue: dispatch (Go PhysicalWindow.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalWindow::resolve_indices(self, ctx)
+    }
+
+    /// ToPB implements PhysicalPlan ToPB interface.
+    // glue: dispatch (Go PhysicalWindow.ToPB, ported in core/plan_to_pb.rs)
+    fn to_pb(&self, ctx: &BuildPBContext, store_type: StoreType) -> Result<tipb::Executor, Error> {
+        PhysicalWindow::to_pb(self, ctx, store_type)
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalWindow.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let sp = self.sp.clone_with_self()?;
+        let partition_by = self.partition_by.iter().map(SortItem::clone_item).collect();
+        let order_by = self.order_by.iter().map(SortItem::clone_item).collect();
+        let window_func_descs = self
+            .window_func_descs
+            .iter()
+            .map(WindowFuncDesc::clone_desc)
+            .collect();
+        let frame = self.frame.as_ref().map(|f| f.clone_frame());
+        Ok(Arc::new(PhysicalWindow {
+            sp,
+            window_func_descs,
+            partition_by,
+            order_by,
+            frame,
+            store_tp: self.store_tp,
+        }))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalWindow
+    // go: PhysicalWindow.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.sp.memory_usage()
+            + SIZE_OF_SLICE * 3
+            + self.window_func_descs.capacity() as i64 * SIZE_OF_POINTER
+            + SIZE_OF_UINT8;
+
+        for window_func in &self.window_func_descs {
+            sum += window_func.memory_usage();
+        }
+        for item in &self.partition_by {
+            sum += item.memory_usage();
+        }
+        for item in &self.order_by {
+            sum += item.memory_usage();
+        }
+        sum
+    }
+}
+
+/// PartitionSplitterType is the type of `Shuffle` executor splitter, which splits data source into partitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum PartitionSplitterType {
+    /// PartitionHashSplitterType is the splitter splits by hash.
+    #[default]
+    PartitionHashSplitterType = 0,
+    /// PartitionRangeSplitterType is the splitter that split sorted data into the same range.
+    PartitionRangeSplitterType = 1,
+}
+
+/// PhysicalShuffle represents a shuffle plan.
+/// `Tails` and `DataSources` are the last plan within and the first plan following the "shuffle", respectively,
+/// to build the child executors chain.
+///
+/// Take `Window` operator for example:
+///   Shuffle -> Window -> Sort -> DataSource, will be separated into:
+///     ==> Shuffle: for main thread
+///     ==> Window -> Sort(:Tail) -> shuffleWorker: for workers
+///     ==> DataSource: for `fetchDataAndSplit` thread
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalShuffle {
+    /// Embedded `physicalop.BasePhysicalPlan`.
+    pub base: BasePhysicalPlan,
+
+    /// Worker concurrency (`Concurrency`).
+    pub concurrency: usize,
+    /// Last plan inside each shuffled worker pipeline (`Tails`).
+    pub tails: Vec<PhysicalPlanRef>,
+    /// Data source plan feeding each splitter (`DataSources`).
+    pub data_sources: Vec<PhysicalPlanRef>,
+
+    /// Splitter algorithm (`SplitterType`).
+    pub splitter_type: PartitionSplitterType,
+    /// Split key expressions per data source (`ByItemArrays`).
+    pub by_item_arrays: Vec<Vec<ExprRef>>,
+}
+
+impl PhysicalShuffle {
+    /// Re-binds `tails` and `data_sources` to the latest `Arc` nodes in `base.children[0]`
+    /// matching their plan IDs after in-place / copy-on-write passes (`ResolveIndices`,
+    /// `postOptimize`). Any node whose ID is no longer in the tree (e.g. an eliminated
+    /// `PhysicalProjection` in `data_sources`) retains its previous `Arc`, matching Go's
+    /// pointer retention semantics.
+    // glue: N1 §3.4 (keep PhysicalShuffle's internal subplan pointers synced across CoW)
+    pub fn sync_subplan_refs(&mut self) {
+        let Some(root) = self.base.children.first() else {
+            return;
+        };
+        for tail in &mut self.tails {
+            if let Some(found) = find_plan_by_id(root, tail.id()) {
+                *tail = found;
+            }
+        }
+        for ds in &mut self.data_sources {
+            if let Some(found) = find_plan_by_id(root, ds.id()) {
+                *ds = found;
+            }
+        }
+    }
+}
+
+/// Depth-first search for a node with the given plan ID inside `root`.
+// glue: N1 §3.4 helper for PhysicalShuffle::sync_subplan_refs / ResolveIndices
+pub(crate) fn find_plan_by_id(root: &PhysicalPlanRef, target_id: i32) -> Option<PhysicalPlanRef> {
+    if root.id() == target_id {
+        return Some(Arc::clone(root));
+    }
+    for child in root.children() {
+        if let Some(found) = find_plan_by_id(child, target_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+impl PhysicalPlan for PhysicalShuffle {
+    crate::physical_plan_boilerplate!(Shuffle);
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalShuffle.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::shuffle_explain_info(self, ctx)
+    }
+
+    /// ResolveIndices implements Plan interface.
+    // glue: dispatch (Go PhysicalShuffle.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalShuffle::resolve_indices(self, ctx)
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalShuffle
+    // go: PhysicalShuffle.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.base.memory_usage()
+            + SIZE_OF_INT * 2
+            + SIZE_OF_SLICE * (3 + self.by_item_arrays.capacity() as i64)
+            + (self.tails.capacity() + self.data_sources.capacity()) as i64 * SIZE_OF_INTERFACE;
+
+        for plan in &self.tails {
+            sum += plan.memory_usage();
+        }
+        for plan in &self.data_sources {
+            sum += plan.memory_usage();
+        }
+        for exprs in &self.by_item_arrays {
+            sum += exprs.capacity() as i64 * SIZE_OF_INTERFACE;
+            for expr in exprs {
+                sum += expr.memory_usage();
+            }
+        }
+        sum
+    }
+}
+
+/// PhysicalShuffleReceiverStub represents a receiver stub of `PhysicalShuffle`,
+/// and actually, is executed by `executor.shuffleWorker`.
+#[derive(Clone, Default)]
+pub struct PhysicalShuffleReceiverStub {
+    /// Embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// Opaque handle to `executor.shuffleReceiver` (Go: `Receiver unsafe.Pointer`).
+    pub receiver: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// DataSource is the op.PhysicalPlan of the Receiver.
+    pub data_source: Option<PhysicalPlanRef>,
+}
+
+impl std::fmt::Debug for PhysicalShuffleReceiverStub {
+    // glue: Debug impl because `receiver` holds `dyn Any + Send + Sync`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhysicalShuffleReceiverStub")
+            .field("sp", &self.sp)
+            .field("receiver", &self.receiver.is_some())
+            .field("data_source", &self.data_source)
+            .finish()
+    }
+}
+
+impl PhysicalPlan for PhysicalShuffleReceiverStub {
+    crate::physical_plan_boilerplate!(ShuffleReceiverStub, sp);
+
+    /// MemoryUsage return the memory usage of PhysicalShuffleReceiverStub
+    // go: PhysicalShuffleReceiverStub.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.sp.memory_usage() + SIZE_OF_POINTER + SIZE_OF_INTERFACE;
+        if let Some(ds) = &self.data_source {
+            sum += ds.memory_usage();
+        }
+        sum
     }
 }

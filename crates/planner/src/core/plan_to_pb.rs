@@ -27,6 +27,7 @@ use tidb_base::errors;
 use tidb_base::gofmt::Arg;
 use tidb_base::kv::{StoreType, TiFlash, TiKV};
 use tidb_expr_pushdown::aggregation::agg_func_to_pb_expr;
+use tidb_expr_pushdown::aggregation::window_func::window_func_to_pb_expr;
 use tidb_expr_pushdown::expr_to_pb::{
     expressions_to_pb_list, projection_expressions_to_pb_list, sort_by_item_to_pb,
 };
@@ -47,7 +48,7 @@ use tipb::ExecType;
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
     PhysicalHashAgg, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
 };
 use crate::util::misc::get_push_down_ctx_from_build_pb_context;
 
@@ -510,6 +511,65 @@ impl PhysicalSort {
         e.set_sort(sort_exec);
         e.set_fine_grained_shuffle_stream_count(
             self.base.tiflash_fine_grained_shuffle_stream_count,
+        );
+        e.set_fine_grained_shuffle_batch_size(ctx.tiflash_fine_grained_shuffle_batch_size);
+        Ok(e)
+    }
+}
+
+impl PhysicalWindow {
+    /// ToPB implements PhysicalPlan ToPB interface.
+    // go: PhysicalWindow.ToPB L1 [M-CTX]
+    pub fn to_pb(
+        &self,
+        ctx: &BuildPBContext,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        let client = ctx.get_client();
+        let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+        let eval_state = eval_state_of(ctx);
+
+        let mut window_exec = tipb::Window::default();
+        for desc in &self.window_func_descs {
+            if let Some(pb) = window_func_to_pb_expr(&*eval_ctx, &eval_state, &*client, desc) {
+                window_exec.mut_func_desc().push(pb);
+            }
+        }
+        for item in &self.partition_by {
+            let expr = Expr::Column((*item.col).clone());
+            window_exec
+                .mut_partition_by()
+                .push(sort_by_item(ctx, &expr, item.desc));
+        }
+        for item in &self.order_by {
+            let expr = Expr::Column((*item.col).clone());
+            window_exec
+                .mut_order_by()
+                .push(sort_by_item(ctx, &expr, item.desc));
+        }
+
+        if let Some(frame) = &self.frame {
+            let mut pb_frame = tipb::WindowFrame::default();
+            pb_frame.set_type(match frame.tp {
+                tidb_parser::ast::FrameType::Rows => tipb::WindowFrameType::Rows,
+                tidb_parser::ast::FrameType::Ranges => tipb::WindowFrameType::Ranges,
+                tidb_parser::ast::FrameType::Groups => tipb::WindowFrameType::Groups,
+            });
+            if let Some(start) = &frame.start {
+                pb_frame.set_start(start.to_pb(ctx)?);
+            }
+            if let Some(end) = &frame.end {
+                pb_frame.set_end(end.to_pb(ctx)?);
+            }
+            window_exec.set_frame(pb_frame);
+        }
+
+        window_exec.set_child(self.children()[0].to_pb(ctx, store_type)?);
+        let executor_id = self.explain_id(None);
+        let mut e = new_executor(ExecType::TypeWindow, executor_id);
+        e.set_window(window_exec);
+        e.set_fine_grained_shuffle_stream_count(
+            self.sp.base.tiflash_fine_grained_shuffle_stream_count,
         );
         e.set_fine_grained_shuffle_batch_size(ctx.tiflash_fine_grained_shuffle_batch_size);
         Ok(e)

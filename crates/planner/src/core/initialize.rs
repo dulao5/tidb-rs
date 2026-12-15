@@ -29,8 +29,9 @@ use crate::core::physical_plans::{
     PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
     PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
     PhysicalLimit, PhysicalMaxOneRow, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
-    PhysicalShow, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN, PhysicalUnionAll, set_mpp_or_batch_cop_for_table_scan,
+    PhysicalShow, PhysicalShuffle, PhysicalShuffleReceiverStub, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalUnionAll,
+    PhysicalWindow, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -82,6 +83,12 @@ pub(crate) const TypeIndexHashJoin: &str = "IndexHashJoin";
 pub(crate) const TypeHashAgg: &str = "HashAgg";
 /// `plancodec.TypeStreamAgg`.
 pub(crate) const TypeStreamAgg: &str = "StreamAgg";
+/// `plancodec.TypeWindow`.
+pub(crate) const TypeWindow: &str = "Window";
+/// `plancodec.TypeShuffle`.
+pub(crate) const TypeShuffle: &str = "Shuffle";
+/// `plancodec.TypeShuffleReceiver`.
+pub(crate) const TypeShuffleReceiver: &str = "ShuffleReceiver";
 
 impl PhysicalSelection {
     /// Init initializes PhysicalSelection.
@@ -774,4 +781,55 @@ pub fn flatten_tree_push_down_plan(
     p: &PhysicalPlanRef,
 ) -> (Vec<PhysicalPlanRef>, Option<HashMap<isize, isize>>) {
     flatten_plan_with_postorder_traversal(p, Vec::with_capacity(5), None)
+}
+
+impl PhysicalWindow {
+    /// Init initializes PhysicalWindow.
+    // go: PhysicalWindow.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> Self {
+        self.sp.base = new_base_physical_plan(ctx, TypeWindow, offset);
+        self.sp.base.set_children_req_props(props);
+        self.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalShuffle {
+    /// Init initializes PhysicalShuffle.
+    // go: PhysicalShuffle.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> Self {
+        self.base = new_base_physical_plan(ctx, TypeShuffle, offset);
+        self.base.set_children_req_props(props);
+        self.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalShuffleReceiverStub {
+    /// Init initializes PhysicalShuffleReceiverStub.
+    // go: PhysicalShuffleReceiverStub.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> Self {
+        self.sp.base = new_base_physical_plan(ctx, TypeShuffleReceiver, offset);
+        self.sp.base.set_children_req_props(props);
+        self.sp.base.plan.set_stats(stats);
+        self
+    }
 }

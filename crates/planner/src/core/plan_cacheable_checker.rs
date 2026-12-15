@@ -820,6 +820,9 @@ pub fn is_physical_plan_cacheable(
         PhysicalKind::Apply => {
             return Ok((false, "PhysicalApply plan is un-cacheable".to_owned()));
         }
+        PhysicalKind::Shuffle | PhysicalKind::ShuffleReceiverStub => {
+            return Ok((false, "get a Shuffle plan".to_owned()));
+        }
         PhysicalKind::PointGet
         | PhysicalKind::BatchPointGet
         | PhysicalKind::Selection
@@ -847,7 +850,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::UnionAll
         | PhysicalKind::CTE
         | PhysicalKind::CTEDefinition
-        | PhysicalKind::CTETable => {}
+        | PhysicalKind::CTETable
+        | PhysicalKind::Window => {}
     }
 
     sub_plans.extend(p.children());

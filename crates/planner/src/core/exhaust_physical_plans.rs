@@ -36,7 +36,9 @@ use tidb_base::errors::RedactLogDisable;
 use tidb_base::gostd::math;
 use tidb_base::kv;
 use tidb_base::mysql::{TypeEnum, TypeSet, has_unsigned_flag};
-use tidb_expr_pushdown::infer_pushdown::can_exprs_push_down;
+use tidb_expr_pushdown::aggregation::window_func::can_push_down_to_tiflash;
+use tidb_expr_pushdown::expr_to_pb::expressions_to_pb_list;
+use tidb_expr_pushdown::infer_pushdown::{can_exprs_push_down, is_push_down_enabled};
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, new_agg_func_desc};
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::builtin_compare::get_cmp_function;
@@ -65,7 +67,7 @@ use crate::core::physical_plans::{
     PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexMergeJoin, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin,
     PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableScan, PhysicalTopN,
-    new_physical_hash_agg, new_physical_hash_join,
+    PhysicalWindow, new_physical_hash_agg, new_physical_hash_join,
 };
 use crate::core::task::{attach2_task, check_agg_can_push_cop};
 use crate::core::task_base::{CopTask, Task};
@@ -4090,4 +4092,209 @@ pub fn exhaust_physical_plans4_logical_union_all(
         return Ok((vec![Arc::new(ua), Arc::new(mpp_ua)], true));
     }
     Ok((vec![Arc::new(ua)], true))
+}
+
+// go: tryToGetMppWindows L1 [M-CTX]
+fn try_to_get_mpp_windows(
+    lw: &crate::logicalop::LogicalWindow,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<Vec<PhysicalPlanRef>, Error> {
+    if prop.task_tp != RootTaskType && prop.task_tp != MppTaskType {
+        return Ok(Vec::new());
+    }
+    if prop.mpp_partition_tp == BroadcastType {
+        return Ok(Vec::new());
+    }
+
+    {
+        let mut all_supported = true;
+        let pd_ctx = ctx.push_down_ctx()?;
+        for window_func in &lw.window_func_descs {
+            if !can_push_down_to_tiflash(window_func, &pd_ctx) {
+                ctx.vars.raise_warning_when_mpp_enforced(&format!(
+                    "MPP mode may be blocked because window function `{}` or its arguments are not supported now.",
+                    window_func.name
+                ));
+                all_supported = false;
+            } else if !is_push_down_enabled(&window_func.name, kv::TiFlash) {
+                ctx.vars.raise_warning_when_mpp_enforced(&format!(
+                    "MPP mode may be blocked because window function `{}` is blocked by blacklist, check `table mysql.expr_pushdown_blacklist;` for more information.",
+                    window_func.name
+                ));
+                return Ok(Vec::new());
+            }
+        }
+        if !all_supported {
+            return Ok(Vec::new());
+        }
+
+        if let Some(frame) = &lw.frame
+            && frame.tp == tidb_parser::ast::FrameType::Ranges
+        {
+            let eval_ctx = ctx.eval_ctx();
+            let eval_state = tidb_expression::EvalState::default();
+            let client = ctx.client.as_deref();
+            if let Some(start) = &frame.start {
+                if let Some(c) = client
+                    && let Err(err) =
+                        expressions_to_pb_list(&*eval_ctx, &eval_state, &start.calc_funcs, c)
+                {
+                    ctx.vars.raise_warning_when_mpp_enforced(&format!(
+                        "MPP mode may be blocked because window function frame can't be pushed down, because {}",
+                        String::from_utf8_lossy(&err.error())
+                    ));
+                    return Ok(Vec::new());
+                }
+                if !can_exprs_push_down(&pd_ctx, &start.calc_funcs, kv::TiFlash) {
+                    ctx.vars.raise_warning_when_mpp_enforced(
+                        "MPP mode may be blocked because window function frame can't be pushed down",
+                    );
+                    return Ok(Vec::new());
+                }
+            }
+            if let Some(end) = &frame.end {
+                if let Some(c) = client
+                    && let Err(err) =
+                        expressions_to_pb_list(&*eval_ctx, &eval_state, &end.calc_funcs, c)
+                {
+                    ctx.vars.raise_warning_when_mpp_enforced(&format!(
+                        "MPP mode may be blocked because window function frame can't be pushed down, because {}",
+                        String::from_utf8_lossy(&err.error())
+                    ));
+                    return Ok(Vec::new());
+                }
+                if !can_exprs_push_down(&pd_ctx, &end.calc_funcs, kv::TiFlash) {
+                    ctx.vars.raise_warning_when_mpp_enforced(
+                        "MPP mode may be blocked because window function frame can't be pushed down",
+                    );
+                    return Ok(Vec::new());
+                }
+            }
+
+            let start_ok = frame
+                .start
+                .as_ref()
+                .is_none_or(|s| lw.check_comparison_for_tiflash(ctx, s));
+            let end_ok = frame
+                .end
+                .as_ref()
+                .is_none_or(|e| lw.check_comparison_for_tiflash(ctx, e));
+            if !start_ok || !end_ok {
+                ctx.vars.raise_warning_when_mpp_enforced(
+                    "MPP mode may be blocked because window function frame can't be pushed down, because Duration vs Datetime is invalid comparison as TiFlash can't handle it so far.",
+                );
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    let mut by_items = Vec::with_capacity(lw.partition_by.len() + lw.order_by.len());
+    by_items.extend(lw.partition_by.iter().cloned());
+    by_items.extend(lw.order_by.iter().cloned());
+    let mut child_property = PhysicalProperty {
+        expected_cnt: f64::MAX,
+        can_add_enforcer: true,
+        sort_items: by_items.clone(),
+        task_tp: MppTaskType,
+        sort_items_for_partition: by_items,
+        cte_producer_status: prop.cte_producer_status,
+        ..Default::default()
+    };
+    if !prop.is_prefix(&child_property) {
+        return Ok(Vec::new());
+    }
+
+    if !lw.partition_by.is_empty() {
+        let mut partition_cols = lw.get_partition_keys();
+        // trying to match the required partitions.
+        if prop.mpp_partition_tp == HashType {
+            let Some(matches) = prop.is_subset_of(&partition_cols) else {
+                // do not satisfy the property of its parent, so return empty
+                return Ok(Vec::new());
+            };
+            if matches.is_empty() {
+                return Ok(Vec::new());
+            }
+            partition_cols = choose_partition_keys(&partition_cols, &matches);
+        }
+        child_property.mpp_partition_tp = HashType;
+        child_property.mpp_partition_cols = partition_cols;
+    } else {
+        child_property.mpp_partition_tp = crate::property::SinglePartitionType;
+    }
+
+    if prop.mpp_partition_tp == crate::property::SinglePartitionType
+        && child_property.mpp_partition_tp != crate::property::SinglePartitionType
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut window = PhysicalWindow {
+        window_func_descs: lw.window_func_descs.clone(),
+        partition_by: lw.partition_by.clone(),
+        order_by: lw.order_by.clone(),
+        frame: lw.frame.clone(),
+        store_tp: kv::TiFlash,
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        Some(stats_of(lw).scale_by_expect_cnt(prop.expected_cnt)),
+        lw.query_block_offset(),
+        vec![Some(Arc::new(child_property))],
+    );
+    window.set_schema(lw.schema(&ctx.arena).clone_schema());
+
+    Ok(vec![Arc::new(window)])
+}
+
+// go: exhaustPhysicalPlans4LogicalWindow L1 [M-CTX]
+pub fn exhaust_physical_plans4_logical_window(
+    lw: &crate::logicalop::LogicalWindow,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    let mut windows: Vec<PhysicalPlanRef> = Vec::with_capacity(2);
+
+    let can_push_to_tiflash = lw.can_push_to_cop(ctx, kv::TiFlash);
+    if ctx.vars.is_mpp_allowed() && can_push_to_tiflash {
+        let mpp_windows = try_to_get_mpp_windows(lw, ctx, prop)?;
+        windows.extend(mpp_windows);
+    }
+
+    // if there needs a mpp task, we don't generate tidb window function.
+    if prop.task_tp == MppTaskType {
+        return Ok((windows, true));
+    }
+    let mut by_items = Vec::with_capacity(lw.partition_by.len() + lw.order_by.len());
+    by_items.extend(lw.partition_by.iter().cloned());
+    by_items.extend(lw.order_by.iter().cloned());
+    let child_property = PhysicalProperty {
+        expected_cnt: f64::MAX,
+        sort_items: by_items,
+        can_add_enforcer: true,
+        cte_producer_status: prop.cte_producer_status,
+        ..Default::default()
+    };
+    if !prop.is_prefix(&child_property) {
+        return Ok((Vec::new(), true));
+    }
+    let mut window = PhysicalWindow {
+        window_func_descs: lw.window_func_descs.clone(),
+        partition_by: lw.partition_by.clone(),
+        order_by: lw.order_by.clone(),
+        frame: lw.frame.clone(),
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        Some(stats_of(lw).scale_by_expect_cnt(prop.expected_cnt)),
+        lw.query_block_offset(),
+        vec![Some(Arc::new(child_property))],
+    );
+    window.set_schema(lw.schema(&ctx.arena).clone_schema());
+
+    windows.push(Arc::new(window));
+    Ok((windows, true))
 }

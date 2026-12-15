@@ -513,6 +513,20 @@ impl FlatPhysicalPlan {
                     }
                 }
             }
+            PhysicalKind::ShuffleReceiverStub => {
+                if let Some(plan) =
+                    p.as_any()
+                        .downcast_ref::<crate::core::physical_plans::PhysicalShuffleReceiverStub>()
+                    && let Some(ds) = &plan.data_source
+                {
+                    child_ctx.is_root = true;
+                    child_ctx.label = OperatorLabel::Empty;
+                    child_ctx.is_last_child = true;
+                    if let Some(cidx) = self.flatten_recursively(ds, &child_ctx, target) {
+                        child_idxs.push(cidx);
+                    }
+                }
+            }
             PhysicalKind::Explain => {
                 self.in_explain = true;
                 if let Some(plan) = p.as_any().downcast_ref::<Explain>()
