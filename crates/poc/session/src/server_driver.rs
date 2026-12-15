@@ -7637,8 +7637,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function user'",
                 ),
                 (
-                    "SELECT collation(convert('a' using gbk))",
-                    "This version of TiDB doesn't yet support 'function convert'",
+                    "SELECT collation(md5('a'))",
+                    "This version of TiDB doesn't yet support 'function md5'",
                 ),
                 (
                     "SELECT no_such_function()",
@@ -7652,8 +7652,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT user(), convert('a' using gbk)",
-                    "This version of TiDB doesn't yet support 'function convert'",
+                    "SELECT user(), md5('a')",
+                    "This version of TiDB doesn't yet support 'function md5'",
                 ),
                 (
                     "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",

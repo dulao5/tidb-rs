@@ -1178,3 +1178,33 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinLpadUTF8Sig.evalString (pkg/ex
 rationale = "Reproducible runtime panic and client connection close in Go v8.5.8 on a plain read-only SELECT where Go's own non-wrapping overflow path, MySQL, and TiKV handle the overflow safely (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream fixes uint64(targetLength)*4 overflow in builtinLpadUTF8Sig/builtinRpadUTF8Sig and the baseline upgrades to include the fix (divergence disappears, delete this ruling and un-exclude the two corpus lines), or the owner overrides Art. 9.3."
+
+# ---- EXPORT_SET bit 63 signed mask > 0 bug (D08.6 STR5b, #1130) ----
+
+[[ruling]]
+id = "R78"
+name = "export-set-bit-63-unsigned-test"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r78_export_set_bit_63_tested_as_nonzero"
+source = "#1130 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/tasks.md; Constitution Art. 9.3 (Maya confirmed 2026-12-14)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), exportSet (pkg/expression/builtin_string.go:3118) tests bit i of signed bits int64 with `(bits & (1 << i)) > 0`. For i == 63, `1 << 63` in int64 is -9223372036854775808 (math.MinInt64), so whenever bit 63 is set (bits < 0 as signed BIGINT or >= 2^63 as BIGINT UNSIGNED), `bits & (1 << 63)` is -9223372036854775808 < 0, which fails `> 0` and always outputs `off` instead of `on` for the 64th bit. Reproduced live on Go TiDB v8.5.8 (--store=unistore): `SELECT RIGHT(EXPORT_SET(-1, 'Y', 'N', ',', 64), 5)`, `SELECT RIGHT(EXPORT_SET(18446744073709551615, 'Y', 'N', ',', 64), 5)`, and `SELECT RIGHT(EXPORT_SET(-9223372036854775808, 'Y', 'N', ',', 64), 5)` return `Y,Y,N`, `Y,Y,N`, and `N,N,N` respectively instead of MySQL 8.0's `Y,Y,Y`, `Y,Y,Y`, and `N,N,Y` (and Go's own MAKE_SET in the same file at builtin_string.go:2719 uses `!= 0`). tidb-rs tests `((bits as u64) & (1u64 << i)) != 0` in all three ExportSet signatures (3/4/5-arg, scalar and vectorized), matching MySQL 8.0."
+rationale = "Reproducible silent wrong-result bug in Go TiDB v8.5.8 where MySQL 8.0 gives the right answer and ExportSet{3,4,5}Arg are not pushed to TiKV or TiFlash (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes `(bits & (1 << i)) != 0` in pkg/expression/builtin_string.go:3118 and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- TRANSLATE vecEvalString empty-chunk panic with const from/to (D08.6 STR5b, #1132) ----
+
+[[ruling]]
+id = "R79"
+name = "translate-vec-empty-chunk-no-panic"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r79_translate_vec_empty_chunk_does_not_panic"
+source = "#1132 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/tasks.md; Constitution Art. 9.3 (Maya confirmed 2026-12-14)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinTranslateBinarySig.vecEvalString (pkg/expression/builtin_string_vec.go:3080-3090) and builtinTranslateUTF8Sig.vecEvalString (:3153-3163) unconditionally index `buf1.GetString(0)` and `buf2.GetString(0)` when both `from` (args[1]) and `to` (args[2]) are non-NULL constants, without checking `n := input.NumRows() == 0`. On an empty chunk (or a chunk whose selection slice is empty after an earlier WHERE filter), `offsets` has length 1 (`[0]`) and `GetString(0)` panics with `runtime error: index out of range [1] with length 1`. Reproduced live on Go TiDB v8.5.8 (--store=unistore): with `tidb_enable_vectorized_expression = 1`, both `SELECT * FROM t_tr WHERE RAND() < 0 AND TRANSLATE(s, 'a', '1') = '1bc'` and `SELECT * FROM t_tr WHERE RAND() < 0 AND TRANSLATE(b, BINARY 'a', BINARY '1') = BINARY '1bc'` fail with `ERROR 1105 (HY000): runtime error: index out of range [1] with length 1`, whereas `tidb_enable_vectorized_expression = 0` returns `Empty set`. tidb-rs evaluates TRANSLATE through the `#[eval_fn]` vectorized driver over `0..n` without an unguarded index-0 read on empty buffers, returning an empty result cleanly without panicking (matching Go's row-eval path)."
+rationale = "Reproducible runtime panic (`ERROR 1105`) in Go TiDB v8.5.8 vectorized evaluation on a plain read-only SELECT where Go's own row-eval path returns `Empty set`; TRANSLATE has `pbCode = 0` and is never pushed to TiKV or TiFlash (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream guards `n > 0` (or `if n == 0 { return nil }`) in builtinTranslate{Binary,UTF8}Sig.vecEvalString and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."

@@ -217,6 +217,7 @@ const FORK_DIVERGENCES: &[(&str, &str, &str)] = &[
         "NullEQString",
         "U+2CEA1 in a utf8mb4_0900_ai_ci column",
     ),
+    ("#524", "Strcmp", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
 ];
 
 /// The fixed line of each fork fix and the vendored source that must contain it.
@@ -988,6 +989,22 @@ fn cases(types: &[ArgType]) -> Vec<Case> {
             label: format!("space({t})"),
             func: ast::Space,
             args: vec![Arg::Col(idx(t))],
+            cast_to: None,
+        });
+    }
+    // STRCMP (D08.6 STR5b, R3): string collations (including utf8mb4_0900_ai_ci with U+2CEA1) + numeric.
+    for t in [
+        "varchar utf8mb4_bin",
+        "varchar utf8mb4_general_ci",
+        "varchar utf8mb4_unicode_ci",
+        "varchar utf8mb4_0900_ai_ci",
+        "varbinary",
+        "bigint",
+    ] {
+        v.push(Case {
+            label: format!("strcmp({t}, {t})"),
+            func: ast::Strcmp,
+            args: vec![Arg::Col(idx(t)), Arg::Col(idx(t))],
             cast_to: None,
         });
     }

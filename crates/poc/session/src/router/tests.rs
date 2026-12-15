@@ -8241,10 +8241,7 @@ fn nested_unported_function_1235_names_inner_function() {
         let cases = [
             ("SELECT coercibility(user())", "function user"),
             ("SELECT coercibility(USER())", "function user"),
-            (
-                "SELECT collation(convert('a' using gbk))",
-                "function convert",
-            ),
+            ("SELECT collation(md5('a'))", "function md5"),
             (
                 "SELECT coercibility(lower(json_schema_valid('{}', '{}')))",
                 "function json_schema_valid",
@@ -8420,19 +8417,19 @@ fn nested_unported_function_1235_names_inner_function() {
             );
         }
 
-        // 6. Binary COM_STMT_PREPARE for CONVERT(... USING ...) and PoC-supported SELECT DATABASE().
+        // 6. Binary COM_STMT_PREPARE for an unported inner function (`md5`) and PoC-supported SELECT DATABASE().
         {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT collation(convert('a' using gbk))"))
+                .block_on(r.prepare(&mut p, 1, "SELECT collation(md5('a'))"))
                 .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE convert");
+            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE md5");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function convert'",
-                "{mode:?}: COM_STMT_PREPARE convert"
+                err.message, "This version of TiDB doesn't yet support 'function md5'",
+                "{mode:?}: COM_STMT_PREPARE md5"
             );
 
             // PoC-supported 0-arg function still prepares and executes on PoC cleanly.
