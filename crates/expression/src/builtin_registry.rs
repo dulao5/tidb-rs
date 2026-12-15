@@ -392,6 +392,18 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::JSONSearch, &crate::builtin_json::JSON_SEARCH_CLASS),
     (ast::JSONKeys, &crate::builtin_json::JSON_KEYS_CLASS),
     (ast::JSONLength, &crate::builtin_json::JSON_LENGTH_CLASS),
+    (ast::JSONSet, &crate::builtin_json::JSON_SET_CLASS),
+    (ast::JSONInsert, &crate::builtin_json::JSON_INSERT_CLASS),
+    (ast::JSONReplace, &crate::builtin_json::JSON_REPLACE_CLASS),
+    (ast::JSONRemove, &crate::builtin_json::JSON_REMOVE_CLASS),
+    (
+        ast::JSONArrayAppend,
+        &crate::builtin_json::JSON_ARRAY_APPEND_CLASS,
+    ),
+    (
+        ast::JSONArrayInsert,
+        &crate::builtin_json::JSON_ARRAY_INSERT_CLASS,
+    ),
     (ast::LE, &crate::builtin_compare::LE_CLASS),
     (ast::GT, &crate::builtin_compare::GT_CLASS),
     (ast::GE, &crate::builtin_compare::GE_CLASS),
