@@ -206,8 +206,10 @@ report in the issue. Delete your worktree's `target/` after the PR is merged.
   routes; wire protocol (including result-column metadata), log or error format; resource thresholds (memory, time, concurrency);
   metrics names and labels; metadata read from a mixed cluster (versions, unknown fields). Write
   what changes and how it was compared with Go, or "not touched". Update your task's row in
-  `specs/VS1-vertical-slice/tasks.md`. Commits end with a `Co-Authored-By:` line for the model
-  that wrote them; PR bodies end with the attribution line your tool adds.
+  `specs/VS1-vertical-slice/tasks.md`. **No AI attribution** (owner decision 2026-12-15): commits,
+  PR bodies, issues and comments carry no `Co-Authored-By:` line for a model and no
+  "Generated with …" line; set `"attribution": {"commit": "", "pr": "", "sessionUrl": false}` in
+  your Claude Code settings. Past history is not rewritten.
 - Wait for CI and fix failures. **Never merge** — the maintainer (Maya) merges after the one
   assigned reviewer (Lucky or Lydia, see docs/process/agent-workflow.md) approves the current head. Answer review comments on the PR; push fixes to the same branch.
 - Decision rights: CONSTITUTION article 9. Only four kinds of decision go to the owner (a

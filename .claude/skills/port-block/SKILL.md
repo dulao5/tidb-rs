@@ -81,7 +81,7 @@ description: Port one block (or one part of a block) of Go TiDB v8.5.8 to tidb-r
    - `python3 scripts/check_one_translation.py`
 2. converge：`scripts/converge.py --block <块> [--part specs/<...>/functions.tsv --item <任务>] --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv <Rust 文件...>`。范围内的函数 100% 有 `// go:` 标注，或者登记为桩、不移植。
 3. 更新 tasks.md 中本任务行的状态。tracker 中更新 `data/block_parts.tsv` / `blocks_done.tsv`。
-4. **两个 PR**：先开 tracker PR（向量、桩登记），再开 tidb-rs PR。PR 正文写：做了什么、对应 spec 的章节、converge 数字、govec 条数、已知的 Go 差异、桩列表、本 PR 移植的 Go 文件（逐个列出，CI 会报告没有列出的）、合并顺序"tracker#N → #M"、文末所用 ID 的定义，末尾加 "🤖 Generated with [Claude Code](https://claude.com/claude-code)"。
+4. **两个 PR**：先开 tracker PR（向量、桩登记），再开 tidb-rs PR。PR 正文写：做了什么、对应 spec 的章节、converge 数字、govec 条数、已知的 Go 差异、桩列表、本 PR 移植的 Go 文件（逐个列出，CI 会报告没有列出的）、合并顺序"tracker#N → #M"、文末所用 ID 的定义。不加任何 AI 署名（不写 `Co-Authored-By:` 模型行，也不写 "Generated with …" 行；负责人决定 2026-12-15）。
 5. 等 CI 通过，失败就修。不要自己合并；评审由评审者做（目前是 Lucky）。
 6. 和本块无关的改动单独提交，并在 PR 正文中说明。
 
