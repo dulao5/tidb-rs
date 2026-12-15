@@ -82,6 +82,9 @@ pub trait ExprSessionVars {
     /// `vars.GlobalVarsAccessor.GetGlobalSysVar(name)` (`builtinValidatePasswordStrengthSig`).
     // glue: N2 narrow interface method (for GlobalVarsAccessor.GetGlobalSysVar)
     fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error>;
+    /// `vars.StmtCtx.MemTracker` (`builtinUncompressSig.getMemTracker`).
+    // glue: N2 narrow interface method (for StmtCtx.MemTracker)
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>>;
 }
 
 impl ExprSessionVars for SessionVars {
@@ -131,5 +134,10 @@ impl ExprSessionVars for SessionVars {
     // glue: N2 narrow interface
     fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
         self.global_vars_accessor.get_global_sys_var(name)
+    }
+
+    // glue: N2 narrow interface
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        self.stmt_ctx().mem_tracker.clone()
     }
 }

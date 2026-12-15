@@ -679,12 +679,9 @@ mod tests {
         Expr::Constant(c).into_ref()
     }
 
-    /// Cases whose builtin is not in the Rust expression layer yet (they must be `blocked`):
-    /// `aes_encrypt` / `aes_decrypt` (D08.9).
-    const BLOCKED: &[&str] = &[
-        "aes_encrypt_ignores_nullable_iv_in_ecb_mode",
-        "aes_decrypt_ignores_nullable_iv_in_ecb_mode",
-    ];
+    /// Cases whose builtin is not in the Rust expression layer yet (all cases now ported
+    /// after D08.9 MISC3b added `aes_encrypt` / `aes_decrypt`).
+    const BLOCKED: &[&str] = &[];
 
     #[test]
     fn is_null_rejected_proof_modes() {

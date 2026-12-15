@@ -1313,3 +1313,19 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinValidatePasswordStrengthSig.ve
 rationale = "Reproducible wrong-result bug in Go TiDB v8.5.8 vectorized evaluation where Go's own scalar path, constant folding, and MySQL 8.0 all return 0 and `VALIDATE_PASSWORD_STRENGTH` is never pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream adds the `len([]rune(str)) < 4` guard to builtinValidatePasswordStrengthSig.vecEvalInt (pkg/expression/builtin_encryption_vec.go:917-930) and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- COMPRESS() uses C zlib (flate2) matching MySQL/TiKV rather than Go compress/zlib (D08.9 MISC3b) ----
+
+[[ruling]]
+id = "R87"
+name = "compress-uses-mysql-tikv-zlib"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r87_compress_uses_mysql_tikv_zlib_and_interoperates_with_go"
+source = "specs/D08.9-misc-funcs/spec.md §13; Constitution Art. 9.1(a) (owner Option A approved 2026-12-15 via Maya)"
+evidence = "Go TiDB v8.5.8 `builtinCompressSig` (`pkg/expression/builtin_encryption.go:812`, `deflate`) calls Go stdlib `compress/zlib` (`compress/flate` default level), which emits a valid RFC 1950 DEFLATE stream with an extra empty stored block (`040000FFFF`) that differs from MySQL's C `zlib` output: on live Go TiDB v8.5.8 (`--store=unistore`), `SELECT HEX(COMPRESS('hello world')), LENGTH(COMPRESS('hello world'))` returns `0B000000789CCA48CDC9C95728CF2FCA4901040000FFFF1A0B045D` (27 bytes), whereas MySQL 8.0 and vendored TiKV (`third_party/tikv/tidb_query_expr/src/impl_encryption.rs:68-100`, using `flate2` C `zlib`) return `0B000000789CCB48CDC9C95728CF2FCA4901001A0B045D` (23 bytes). tidb-rs uses `flate2` (`features = [\"zlib\"]`, already in `Cargo.lock` via `crates/server`), matching MySQL 8.0 and TiKV byte-for-byte. Both outputs share the identical 4-byte LE uncompressed length prefix, identical trailing-space Adler-32 `.` suffix condition (`adler32(input) & 0xff == 0x20`), and interoperate 100% under `UNCOMPRESS()` and `UNCOMPRESSED_LENGTH()` across Go TiDB, MySQL, and tidb-rs."
+rationale = "Go compression is not used in production, so adopting MySQL/TiKV zlib level 6 bytes is more reasonable: RFC 1950 defines zlib equivalence by decompression rather than encoder bitstream; reusing `flate2` C `zlib` avoids porting Go's ~3k-line custom `compress/flate` encoder, matches MySQL 8.0 and TiKV `impl_encryption.rs` byte-for-byte (root/coprocessor consistency), and adds zero new lockfile crates (Constitution Art. 9.1(a), owner Option A 2026-12-15)."
+approver = "zhigang-du"
+approved = "2026-12-15"
+reopen = "Owner rejects using C zlib and requires bit-for-bit Go `compress/zlib` output in `COMPRESS()`, or Go TiDB switches to C-compatible zlib output."

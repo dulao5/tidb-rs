@@ -3958,6 +3958,78 @@ fn session_view_reads_live_global_sys_var_lazily() {
     );
 }
 
+/// `SessionView::mem_tracker` forwards `StmtCtx.MemTracker` through `OptPropSessionVars`
+/// so `UNCOMPRESS()` tracks and enforces the statement's memory quota on the live session path.
+#[test]
+fn session_view_forwards_mem_tracker_to_uncompress() {
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::Constant;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_memory::tracker::new_tracker;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::expropt::SessionVarsPropReader;
+    use tidb_types::datum::new_bytes_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let store = MockStore::new(10);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+    let tracker = new_tracker(100, 1024);
+    s.core.sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&tracker));
+
+    let ctx = s.core.sctx.expr_ctx();
+    let vars = SessionVarsPropReader
+        .get_session_vars(ctx.eval().as_ref())
+        .expect("OptPropSessionVars provider");
+    let got_tracker = vars
+        .mem_tracker()
+        .expect("SessionView must forward stmt_ctx.mem_tracker");
+    assert!(Arc::ptr_eq(&got_tracker, &tracker));
+
+    // Evaluate UNCOMPRESS('hello world') via SessionView and confirm tracker accounting.
+    let mysql_hello = [
+        0x0b, 0x00, 0x00, 0x00, 0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f,
+        0xca, 0x49, 0x01, 0x00, 0x1a, 0x0b, 0x04, 0x5d,
+    ];
+    let expr = new_function_base(
+        &*ctx,
+        ast::Uncompress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_bytes_datum(mysql_hello.to_vec()),
+            new_field_type(TypeVarString),
+        )))],
+    )
+    .unwrap();
+    let st = EvalState::new();
+    let mut chk = new_chunk_with_capacity(&[new_field_type(TypeLonglong)], 1);
+    chk.append_int64(0, 0);
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(
+        ctx.eval().as_ref(),
+        &st,
+        &mut rpn,
+        true,
+        &expr,
+        ETString,
+        &chk,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.get_bytes(0), b"hello world");
+    assert_eq!(tracker.bytes_consumed(), 0);
+    assert!(tracker.max_consumed() >= 11);
+}
+
 // ---------------------------------------------------------------- instance plan cache
 
 /// An InfoSchema (version 1) with `test.uk1 (id BIGINT PRIMARY KEY, k INT NOT NULL, c CHAR,

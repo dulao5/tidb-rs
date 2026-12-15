@@ -29,6 +29,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     // Result-neutral on the PoC path (timeouts, DML/DDL checks, and switches synced into NewSession):
     "auto_increment_increment",
     "auto_increment_offset",
+    "block_encryption_mode",
     "character_set_server",
     "collation_server",
     "cte_max_recursion_depth",

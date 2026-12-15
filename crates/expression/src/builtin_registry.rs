@@ -499,6 +499,16 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_miscellaneous::TIDB_ROW_CHECKSUM_CLASS,
     ),
     (
+        ast::AesDecrypt,
+        &crate::builtin_encryption::AES_DECRYPT_CLASS,
+    ),
+    (
+        ast::AesEncrypt,
+        &crate::builtin_encryption::AES_ENCRYPT_CLASS,
+    ),
+    (ast::Compress, &crate::builtin_encryption::COMPRESS_CLASS),
+    (ast::Decode, &crate::builtin_encryption::DECODE_CLASS),
+    (
         ast::DesDecrypt,
         &crate::builtin_encryption::DES_DECRYPT_CLASS,
     ),
@@ -506,6 +516,7 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         ast::DesEncrypt,
         &crate::builtin_encryption::DES_ENCRYPT_CLASS,
     ),
+    (ast::Encode, &crate::builtin_encryption::ENCODE_CLASS),
     (ast::Encrypt, &crate::builtin_encryption::ENCRYPT_CLASS),
     (
         ast::OldPassword,
@@ -524,6 +535,14 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
     (ast::SHA, &crate::builtin_encryption::SHA_CLASS),
     (ast::SHA2, &crate::builtin_encryption::SHA2_CLASS),
     (ast::SM3, &crate::builtin_encryption::SM3_CLASS),
+    (
+        ast::Uncompress,
+        &crate::builtin_encryption::UNCOMPRESS_CLASS,
+    ),
+    (
+        ast::UncompressedLength,
+        &crate::builtin_encryption::UNCOMPRESSED_LENGTH_CLASS,
+    ),
     (
         ast::ValidatePasswordStrength,
         &crate::builtin_encryption::VALIDATE_PASSWORD_STRENGTH_CLASS,

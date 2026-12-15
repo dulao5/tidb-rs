@@ -5262,6 +5262,9 @@ fn misc2b_sleep_kill_short_circuit_and_reset() {
                 "MockSleepVars does not implement get_global_sys_var({name})"
             )))
         }
+        fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+            None
+        }
     }
 
     // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
@@ -5836,5 +5839,899 @@ fn misc3a_hash_stubs_and_random_bytes() {
                 "bad_len={bad_len} vec={vec_mode}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------- D08.9 MISC3b (AES, ENCODE/DECODE, COMPRESS/UNCOMPRESS/UNCOMPRESSED_LENGTH)
+
+/// Ruling `R87` (Constitution Art. 9.1(a), `pending-owner`):
+/// `COMPRESS()` uses `flate2` C `zlib` (matching MySQL 8.0 and TiKV `impl_encryption.rs`
+/// byte-for-byte) rather than Go's `compress/zlib`, and interoperates 100% with Go `UNCOMPRESS()`.
+#[test]
+fn r87_compress_uses_mysql_tikv_zlib_and_interoperates_with_go() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::Constant;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::context::BuildContext;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{new_bytes_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = ctx.get_eval_ctx();
+    let st = EvalState::new();
+    let mut chk = new_chunk_with_capacity(&[new_field_type(TypeLonglong)], 1);
+    chk.append_int64(0, 0);
+
+    let decode_hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+
+    // 1. COMPRESS('hello world') matches MySQL 8.0 & TiKV impl_encryption.rs byte-for-byte (23 bytes).
+    let mysql_hello = decode_hex("0B000000789CCB48CDC9C95728CF2FCA4901001A0B045D");
+    let go_hello = decode_hex("0B000000789CCA48CDC9C95728CF2FCA4901040000FFFF1A0B045D");
+    let comp_expr = new_function_base(
+        &*ctx,
+        ast::Compress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_string_datum("hello world".to_owned()),
+            new_field_type(TypeVarString),
+        )))],
+    )
+    .unwrap();
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &comp_expr, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), mysql_hello.as_slice(), "vec={vec_mode}");
+    }
+
+    // 2. UNCOMPRESS decodes BOTH MySQL/TiKV C zlib output AND Go compress/zlib output identically.
+    for (label, payload) in [("mysql_zlib", mysql_hello), ("go_zlib", go_hello)] {
+        let uncomp_expr = new_function_base(
+            &*ctx,
+            ast::Uncompress,
+            new_field_type(TypeUnspecified),
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_bytes_datum(payload),
+                new_field_type(TypeVarString),
+            )))],
+        )
+        .unwrap();
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev,
+                &st,
+                &mut rpn,
+                vec_mode,
+                &uncomp_expr,
+                ETString,
+                &chk,
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.get_bytes(0), b"hello world", "{label} vec={vec_mode}");
+        }
+    }
+}
+
+#[test]
+fn misc3b_encrypt_aes_and_crypt_helpers() {
+    use tidb_expression::encrypt::aes::{
+        aes_decrypt_with_cbc, aes_decrypt_with_cfb, aes_decrypt_with_ctr, aes_decrypt_with_ecb,
+        aes_decrypt_with_ofb, aes_encrypt_with_cbc, aes_encrypt_with_cfb, aes_encrypt_with_ctr,
+        aes_encrypt_with_ecb, aes_encrypt_with_ofb, derive_key_mysql, pkcs7_pad, pkcs7_unpad,
+    };
+    use tidb_expression::encrypt::crypt::{sql_decode, sql_encode};
+
+    // DeriveKeyMySQL: empty, short, exact, and > key_size XOR folding.
+    assert_eq!(derive_key_mysql(b"", 16), vec![0u8; 16]);
+    let mut expected_fold = vec![0u8; 16];
+    expected_fold[0] = b'a' ^ b'q';
+    for (i, slot) in expected_fold.iter_mut().enumerate().skip(1) {
+        *slot = b'a' + (i as u8);
+    }
+    assert_eq!(derive_key_mysql(b"abcdefghijklmnopq", 16), expected_fold);
+
+    // PKCS7 pad / unpad edge cases.
+    let padded = pkcs7_pad(b"abc", 16).unwrap();
+    assert_eq!(padded.len(), 16);
+    assert_eq!(&padded[3..], &[13u8; 13]);
+    assert_eq!(pkcs7_unpad(&padded, 16).unwrap(), b"abc");
+    assert!(pkcs7_unpad(b"", 16).is_err());
+    assert!(pkcs7_unpad(b"short", 16).is_err());
+    assert!(pkcs7_unpad(&[0u8; 16], 16).is_err());
+    let mut bad_pad = padded.clone();
+    bad_pad[4] = 99;
+    assert!(pkcs7_unpad(&bad_pad, 16).is_err());
+
+    // All key sizes (16, 24, 32) across ECB, CBC, OFB, CFB-128, CTR.
+    let iv = b"0123456789abcdef";
+    for key_len in [16usize, 24, 32] {
+        let key = derive_key_mysql(b"secret-key-material", key_len);
+        for msg in [
+            b"".as_slice(),
+            b"a",
+            b"0123456789abcdef",
+            b"the quick brown fox jumps over the lazy dog 12345",
+        ] {
+            let ct = aes_encrypt_with_ecb(msg, &key).unwrap();
+            assert_eq!(aes_decrypt_with_ecb(&ct, &key).unwrap(), msg);
+
+            let ct = aes_encrypt_with_cbc(msg, &key, iv).unwrap();
+            assert_eq!(aes_decrypt_with_cbc(&ct, &key, iv).unwrap(), msg);
+
+            let ct = aes_encrypt_with_ofb(msg, &key, iv).unwrap();
+            assert_eq!(ct.len(), msg.len());
+            assert_eq!(aes_decrypt_with_ofb(&ct, &key, iv).unwrap(), msg);
+
+            let ct = aes_encrypt_with_cfb(msg, &key, iv).unwrap();
+            assert_eq!(ct.len(), msg.len());
+            assert_eq!(aes_decrypt_with_cfb(&ct, &key, iv).unwrap(), msg);
+
+            let ct = aes_encrypt_with_ctr(msg, &key, iv).unwrap();
+            assert_eq!(ct.len(), msg.len());
+            assert_eq!(aes_decrypt_with_ctr(&ct, &key, iv).unwrap(), msg);
+        }
+        // CTR counter wrap: iv = [0xff; 16] wraps to [0x00; 16] on the 2nd block.
+        let wrap_iv = [0xffu8; 16];
+        let wrap_msg = b"0123456789abcdef0123456789abcdefX";
+        let ct = aes_encrypt_with_ctr(wrap_msg, &key, &wrap_iv).unwrap();
+        assert_eq!(ct.len(), wrap_msg.len());
+        assert_eq!(aes_decrypt_with_ctr(&ct, &key, &wrap_iv).unwrap(), wrap_msg);
+    }
+    assert!(aes_encrypt_with_ecb(b"x", b"bad-key-len").is_err());
+    assert!(aes_decrypt_with_ecb(b"not-multiple-16", &[0u8; 16]).is_err());
+
+    // SQLEncode / SQLDecode: exact Go TiDB v8.5.8 golden hex + whitespace stripping in password.
+    let enc = sql_encode(b"hello", b"pass").unwrap();
+    assert_eq!(enc, [0x1e, 0x61, 0xde, 0x47, 0x9f]);
+    assert_eq!(sql_encode(b"hello", b"p a\ts s").unwrap(), enc);
+    assert_eq!(sql_decode(&enc, b"pass").unwrap(), b"hello");
+    assert_eq!(sql_encode(b"", b"pass").unwrap(), b"");
+    assert_eq!(sql_decode(b"", b"").unwrap(), b"");
+}
+
+#[test]
+fn misc3b_aes_ecb_iv_modes_and_warnings() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::WarnHandler;
+    use tidb_base::errno;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_base::terror::to_sql_error;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::context::BuildContext;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant};
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let st = EvalState::new();
+    let str_ft = new_field_type(TypeVarString);
+
+    // 1. All 12 supported block_encryption_mode values (including mixed case) round-trip in scalar & vec.
+    let all_modes = [
+        ("aes-128-ecb", false),
+        ("aes-192-ecb", false),
+        ("aes-256-ecb", false),
+        ("AES-128-CBC", true),
+        ("aes-192-cbc", true),
+        ("aes-256-cbc", true),
+        ("aes-128-ofb", true),
+        ("aes-192-ofb", true),
+        ("aes-256-ofb", true),
+        ("aes-128-cfb", true),
+        ("aes-192-cfb", true),
+        ("aes-256-cfb", true),
+    ];
+    let iv_const = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum("0123456789abcdefEXTRA_IGNORED".to_owned()),
+        str_ft.clone(),
+    )));
+    let key_const = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum("mykey".to_owned()),
+        str_ft.clone(),
+    )));
+    let plain_col = Arc::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(str_ft.clone()),
+        ..Column::default()
+    }));
+    let mut chk = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 4);
+    chk.append_bytes(0, b"");
+    chk.append_bytes(0, b"hello world");
+    chk.append_bytes(0, b"0123456789abcdef0123456789abcdef");
+    chk.append_null(0);
+
+    for (mode, needs_iv) in all_modes {
+        let ctx = es::new_expr_context(vec![es::with_block_encryption_mode(mode.to_owned())]);
+        let ev = ctx.get_eval_ctx();
+        let mut enc_args = vec![Arc::clone(&plain_col), Arc::clone(&key_const)];
+        if needs_iv {
+            enc_args.push(Arc::clone(&iv_const));
+        }
+        let enc_expr = new_function_base(
+            &*ctx,
+            ast::AesEncrypt,
+            new_field_type(TypeUnspecified),
+            enc_args,
+        )
+        .unwrap();
+        // Verify Clone preserves AesModeAttr.
+        let enc_cloned = Arc::new((*enc_expr).clone());
+        let mut dec_args = vec![enc_cloned, Arc::clone(&key_const)];
+        if needs_iv {
+            dec_args.push(Arc::clone(&iv_const));
+        }
+        let dec_expr = new_function_base(
+            &*ctx,
+            ast::AesDecrypt,
+            new_field_type(TypeUnspecified),
+            dec_args,
+        )
+        .unwrap();
+
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, &dec_expr, ETString, &chk, &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.get_bytes(0), b"", "{mode} row0 vec={vec_mode}");
+            assert_eq!(
+                out.get_bytes(1),
+                b"hello world",
+                "{mode} row1 vec={vec_mode}"
+            );
+            assert_eq!(
+                out.get_bytes(2),
+                b"0123456789abcdef0123456789abcdef",
+                "{mode} row2 vec={vec_mode}"
+            );
+            assert!(out.is_null(3), "{mode} row3 vec={vec_mode}");
+        }
+
+        // 0-row chunk with constant key must succeed (no Go vec panic).
+        let empty_chk = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 0);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, true, &enc_expr, ETString, &empty_chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.rows(), 0);
+    }
+
+    // 2. ECB mode with 3rd arg: emits warning 1618 (IV ignored) and NEVER evaluates args[2].
+    let ecb_ctx = es::new_expr_context(vec![es::with_block_encryption_mode(
+        "aes-128-ecb".to_owned(),
+    )]);
+    // Use an erroring 3rd arg (RANDOM_BYTES(0) overflows at eval time) to prove args[2] is never evaluated!
+    let bad_arg2 = new_function_base(
+        &*ecb_ctx,
+        ast::RandomBytes,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(0),
+            new_field_type(TypeLonglong),
+        )))],
+    )
+    .unwrap();
+    let ecb_3arg = new_function_base(
+        &*ecb_ctx,
+        ast::AesEncrypt,
+        new_field_type(TypeUnspecified),
+        vec![
+            Arc::clone(&plain_col),
+            Arc::clone(&key_const),
+            Arc::clone(&bad_arg2),
+        ],
+    )
+    .unwrap();
+    for vec_mode in [false, true] {
+        let ev = es::new_eval_context(vec![]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &ecb_3arg, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert!(!out.is_null(0) && !out.is_null(1) && !out.is_null(2) && out.is_null(3));
+        // 3 non-NULL rows => 3 WarnOptionIgnored (1618) warnings.
+        let warns = ev.copy_warnings(Vec::new());
+        assert_eq!(warns.len(), 3, "vec={vec_mode}");
+        for w in warns {
+            assert_eq!(to_sql_error(&w.err).code, errno::WarnOptionIgnored);
+        }
+    }
+
+    // 3. Error cases: unsupported mode, missing IV in CBC mode, short IV error (1210).
+    let bad_mode_ctx = es::new_expr_context(vec![es::with_block_encryption_mode(
+        "aes-999-ecb".to_owned(),
+    )]);
+    assert!(
+        new_function_base(
+            &*bad_mode_ctx,
+            ast::AesEncrypt,
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&plain_col), Arc::clone(&key_const)],
+        )
+        .is_err()
+    );
+
+    let cbc_ctx = es::new_expr_context(vec![es::with_block_encryption_mode(
+        "aes-128-cbc".to_owned(),
+    )]);
+    let err = new_function_base(
+        &*cbc_ctx,
+        ast::AesEncrypt,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&plain_col), Arc::clone(&key_const)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        to_sql_error(&err).code,
+        errno::ErrWrongParamcountToNativeFct
+    );
+
+    let short_iv = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum("short".to_owned()),
+        str_ft.clone(),
+    )));
+    let short_iv_expr = new_function_base(
+        &*cbc_ctx,
+        ast::AesEncrypt,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&plain_col), Arc::clone(&key_const), short_iv],
+    )
+    .unwrap();
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let err = eval_expr(
+            &*cbc_ctx.get_eval_ctx(),
+            &st,
+            &mut rpn,
+            vec_mode,
+            &short_iv_expr,
+            ETString,
+            &chk,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(to_sql_error(&err).code, errno::ErrWrongArguments);
+    }
+
+    // 4. Post-cast Flen on non-string args[0] (TINYINT 4 -> 20, DOUBLE 22 -> 370).
+    let tiny_col = Arc::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(new_field_type(tidb_base::mysql::TypeTiny)),
+        ..Column::default()
+    }));
+    let dbl_col = Arc::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(new_field_type(tidb_base::mysql::TypeDouble)),
+        ..Column::default()
+    }));
+    let enc_tiny = new_function_base(
+        &*ecb_ctx,
+        ast::AesEncrypt,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&tiny_col), Arc::clone(&key_const)],
+    )
+    .unwrap();
+    assert_eq!(enc_tiny.get_type(&*ecb_ctx.get_eval_ctx()).get_flen(), 32);
+    let enc_dbl = new_function_base(
+        &*ecb_ctx,
+        ast::AesEncrypt,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&dbl_col), Arc::clone(&key_const)],
+    )
+    .unwrap();
+    assert_eq!(enc_dbl.get_type(&*ecb_ctx.get_eval_ctx()).get_flen(), 384);
+    let dec_dbl = new_function_base(
+        &*ecb_ctx,
+        ast::AesDecrypt,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&dbl_col), Arc::clone(&key_const)],
+    )
+    .unwrap();
+    assert_eq!(dec_dbl.get_type(&*ecb_ctx.get_eval_ctx()).get_flen(), 370);
+    let comp_dbl = new_function_base(
+        &*ecb_ctx,
+        ast::Compress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&dbl_col)],
+    )
+    .unwrap();
+    assert_eq!(comp_dbl.get_type(&*ecb_ctx.get_eval_ctx()).get_flen(), 383);
+}
+
+#[test]
+fn misc3b_compress_uncompress_uncompressed_length_and_mem_tracker() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::WarnHandler;
+    use tidb_base::errno;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_base::terror::to_sql_error;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::context::BuildContext;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant};
+    use tidb_memory::action::PanicOnExceed;
+    use tidb_memory::sqlkiller::SqlKiller;
+    use tidb_memory::tracker::new_tracker;
+    use tidb_parser::types::{ETInt, ETString};
+    use tidb_sessionctx::exprctx::OptPropSessionVars;
+    use tidb_sessionctx::expropt::{StaticExprSessionVars, new_session_vars_provider};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::new_bytes_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let st = EvalState::new();
+    let str_ft = new_field_type(TypeVarString);
+
+    // 1. Trailing-space Adler-32 (b"aa]" has s1=0x0120 => last byte 0x20 == ' ') appends '.'.
+    let space_input = b"aa]";
+    let comp_expr = new_function_base(
+        &*ctx,
+        ast::Compress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_bytes_datum(space_input.to_vec()),
+            str_ft.clone(),
+        )))],
+    )
+    .unwrap();
+    let mut chk1 = new_chunk_with_capacity(&[new_field_type(TypeLonglong)], 1);
+    chk1.append_int64(0, 0);
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(
+        &*ctx.get_eval_ctx(),
+        &st,
+        &mut rpn,
+        false,
+        &comp_expr,
+        ETString,
+        &chk1,
+        &mut out,
+    )
+    .unwrap();
+    let compressed = out.get_bytes(0).to_vec();
+    assert_eq!(
+        compressed.last(),
+        Some(&b'.'),
+        "must append '.' when zlib ends in 0x20"
+    );
+    assert_eq!(compressed[compressed.len() - 2], b' ');
+
+    // Round-trip UNCOMPRESS and UNCOMPRESSED_LENGTH on the '.'-suffixed payload.
+    let uncomp_space = new_function_base(
+        &*ctx,
+        ast::Uncompress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_bytes_datum(compressed.clone()),
+            str_ft.clone(),
+        )))],
+    )
+    .unwrap();
+    assert!(
+        uncomp_space
+            .as_scalar_function()
+            .unwrap()
+            .function
+            .required_optional_eval_props()
+            .contains(OptPropSessionVars)
+    );
+    let ulen_space = new_function_base(
+        &*ctx,
+        ast::UncompressedLength,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_bytes_datum(compressed.clone()),
+            str_ft.clone(),
+        )))],
+    )
+    .unwrap();
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ctx.get_eval_ctx(),
+            &st,
+            &mut rpn,
+            vec_mode,
+            &uncomp_space,
+            ETString,
+            &chk1,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), space_input, "vec={vec_mode}");
+
+        let mut out_len = rt::empty_column();
+        eval_expr(
+            &*ctx.get_eval_ctx(),
+            &st,
+            &mut rpn,
+            vec_mode,
+            &ulen_space,
+            ETInt,
+            &chk1,
+            &mut out_len,
+        )
+        .unwrap();
+        assert_eq!(out_len.get_int64(0), 3, "vec={vec_mode}");
+    }
+
+    // 2. UNCOMPRESS MemTracker accounting, release on exit, quota error propagation, and
+    //    eager RFC 1950 header check before tracker.consume (invalid header with huge length
+    //    produces errZlibZData warning rather than OOM).
+    let tracker = new_tracker(100, 1024);
+    let sv = StaticExprSessionVars::with_defaults().with_mem_tracker(Arc::clone(&tracker));
+    let ev_with_tracker = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+        new_session_vars_provider(Arc::new(sv)),
+    )])]);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev_with_tracker,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &uncomp_space,
+            ETString,
+            &chk1,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), space_input);
+        assert_eq!(
+            tracker.bytes_consumed(),
+            0,
+            "tracker must release after inflate"
+        );
+        assert!(
+            tracker.max_consumed() >= 3,
+            "tracker must record declared_length"
+        );
+    }
+
+    // Valid zlib header with declaredLength exceeding hard quota (500B > 64B) MUST propagate
+    // ErrMemExceedThreshold rather than swallowing it as an errZlibZData warning, and MUST
+    // release the consumed bytes.
+    let mut big_decl = compressed.clone();
+    big_decl[0..4].copy_from_slice(&500u32.to_le_bytes());
+    let uncomp_big = new_function_base(
+        &*ctx,
+        ast::Uncompress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_bytes_datum(big_decl),
+            str_ft.clone(),
+        )))],
+    )
+    .unwrap();
+    for vec_mode in [false, true] {
+        let tight = new_tracker(102, 64);
+        tight.set_action_on_exceed(Some(PanicOnExceed::new(
+            Some(Arc::new(SqlKiller::default())),
+            0,
+        )));
+        let sv = StaticExprSessionVars::with_defaults().with_mem_tracker(Arc::clone(&tight));
+        let ev = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+            new_session_vars_provider(Arc::new(sv)),
+        )])]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let err = eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &uncomp_big,
+            ETString,
+            &chk1,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(
+            to_sql_error(&err).code,
+            errno::ErrMemoryExceedForQuery,
+            "vec={vec_mode}: {err}"
+        );
+        assert_eq!(tight.bytes_consumed(), 0, "must release on quota error");
+    }
+
+    // Invalid zlib header with declaredLength = 0x34333231 (~875 MB >> 1024B quota) must fail
+    // header validation BEFORE tracker.consume -> returns NULL + warning 1259, NOT Err!
+    let col0 = Arc::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(str_ft.clone()),
+        ..Column::default()
+    }));
+    let uncomp_col = new_function_base(
+        &*ctx,
+        ast::Uncompress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col0)],
+    )
+    .unwrap();
+    let ulen_col = new_function_base(
+        &*ctx,
+        ast::UncompressedLength,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col0)],
+    )
+    .unwrap();
+
+    // Build chunk with: empty, 1..4 bytes, invalid zlib with huge header, oversized bomb (ZBuf 1258), NULL.
+    let mut bomb = compressed.clone();
+    bomb[0..4].copy_from_slice(&1u32.to_le_bytes()); // declaredLength=1 < actual 3
+    let mut chk = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 5);
+    chk.append_bytes(0, b"");
+    chk.append_bytes(0, b"1234");
+    chk.append_bytes(0, b"12345");
+    chk.append_bytes(0, &bomb);
+    chk.append_null(0);
+
+    for vec_mode in [false, true] {
+        let t = new_tracker(101, 1024);
+        t.set_action_on_exceed(Some(PanicOnExceed::new(
+            Some(Arc::new(SqlKiller::default())),
+            0,
+        )));
+        let sv = StaticExprSessionVars::with_defaults().with_mem_tracker(Arc::clone(&t));
+        let ev = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+            new_session_vars_provider(Arc::new(sv)),
+        )])]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &uncomp_col,
+            ETString,
+            &chk,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_bytes(0), b"");
+        assert!(out.is_null(1));
+        assert!(out.is_null(2));
+        assert!(out.is_null(3));
+        assert!(out.is_null(4));
+        assert_eq!(t.bytes_consumed(), 0);
+        let codes: Vec<u16> = ev
+            .copy_warnings(Vec::new())
+            .into_iter()
+            .map(|w| to_sql_error(&w.err).code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![errno::ErrZlibZData, errno::ErrZlibZData, errno::ErrZlibZBuf],
+            "vec={vec_mode}"
+        );
+
+        let ev2 = es::new_eval_context(vec![]);
+        let mut out_len = rt::empty_column();
+        eval_expr(
+            &*ev2,
+            &st,
+            &mut rpn,
+            vec_mode,
+            &ulen_col,
+            ETInt,
+            &chk,
+            &mut out_len,
+        )
+        .unwrap();
+        assert_eq!(out_len.get_int64(0), 0);
+        assert!(!out_len.is_null(1) && out_len.get_int64(1) == 0);
+        assert_eq!(
+            out_len.get_int64(2),
+            i64::from(u32::from_le_bytes(*b"1234"))
+        );
+        assert_eq!(out_len.get_int64(3), 1);
+        assert!(out_len.is_null(4));
+        let w2: Vec<u16> = ev2
+            .copy_warnings(Vec::new())
+            .into_iter()
+            .map(|w| to_sql_error(&w.err).code)
+            .collect();
+        assert_eq!(w2, vec![errno::ErrZlibZData], "vec={vec_mode}");
+    }
+}
+
+#[test]
+fn misc3b_uncompress_rejects_truncated_zlib_streams() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::WarnHandler;
+    use tidb_base::errno;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_base::terror::to_sql_error;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::Column;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let str_ft = new_field_type(TypeVarString);
+    let col = Arc::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(str_ft.clone()),
+        ..Column::default()
+    }));
+    let uncomp = new_function_base(
+        &*ctx,
+        ast::Uncompress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col)],
+    )
+    .unwrap();
+
+    let comp = new_function_base(
+        &*ctx,
+        ast::Compress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col)],
+    )
+    .unwrap();
+    let plaintext = b"hello world hello world hello world";
+    let mut chk0 = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 1);
+    chk0.append_bytes(0, plaintext);
+    let mut full_col = rt::empty_column();
+    eval_expr(
+        &*es::new_eval_context(vec![]),
+        &EvalState::default(),
+        &mut RpnState::default(),
+        false,
+        &comp,
+        ETString,
+        &chk0,
+        &mut full_col,
+    )
+    .unwrap();
+    let full_payload = full_col.get_bytes(0).to_vec();
+    // Case 1: missing last 3 bytes of Adler-32 trailer.
+    let trunc_trailer = full_payload[..full_payload.len() - 3].to_vec();
+    // Case 2: first 10 bytes (truncated mid-DEFLATE stream).
+    let trunc_mid = full_payload[..10].to_vec();
+    // Case 3: only 4-byte header + 2-byte zlib header (0 deflate bytes).
+    let trunc_header_only = full_payload[..6].to_vec();
+    // Case 4: valid payload followed by trailing garbage bytes (matches Go zlib.NewReader).
+    let mut with_trailing = full_payload.clone();
+    with_trailing.extend_from_slice(b"junk");
+
+    let mut chk = new_chunk_with_capacity(&[str_ft], 5);
+    chk.append_bytes(0, &full_payload);
+    chk.append_bytes(0, &trunc_trailer);
+    chk.append_bytes(0, &trunc_mid);
+    chk.append_bytes(0, &trunc_header_only);
+    chk.append_bytes(0, &with_trailing);
+
+    let st = EvalState::default();
+    for vec_mode in [false, true] {
+        let ev = es::new_eval_context(vec![]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &uncomp, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert!(
+            !out.is_null(0),
+            "full payload should succeed (vec={vec_mode})"
+        );
+        assert_eq!(out.get_bytes(0), b"hello world hello world hello world");
+        assert!(
+            out.is_null(1),
+            "truncated Adler-32 trailer must return NULL (vec={vec_mode}), got {:?}",
+            String::from_utf8_lossy(out.get_bytes(1))
+        );
+        assert!(
+            out.is_null(2),
+            "truncated mid-DEFLATE stream must return NULL (vec={vec_mode}), got {:?}",
+            String::from_utf8_lossy(out.get_bytes(2))
+        );
+        assert!(
+            out.is_null(3),
+            "header-only zlib stream must return NULL (vec={vec_mode}), got {:?}",
+            String::from_utf8_lossy(out.get_bytes(3))
+        );
+        assert!(
+            !out.is_null(4),
+            "valid zlib stream with trailing bytes should succeed (vec={vec_mode})"
+        );
+        assert_eq!(out.get_bytes(4), b"hello world hello world hello world");
+        let codes: Vec<u16> = ev
+            .copy_warnings(Vec::new())
+            .into_iter()
+            .map(|w| to_sql_error(&w.err).code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                errno::ErrZlibZData,
+                errno::ErrZlibZData,
+                errno::ErrZlibZData
+            ],
+            "expected three 1259 warnings (vec={vec_mode})"
+        );
+    }
+
+    // Multi-chunk (>4096 byte) inflate round-trip and truncated trailer rejection.
+    let big_plain = vec![b'x'; 10_000];
+    let mut chk_big_in = new_chunk_with_capacity(&[new_field_type(TypeVarString)], 1);
+    chk_big_in.append_bytes(0, &big_plain);
+    let mut big_comp_col = rt::empty_column();
+    eval_expr(
+        &*es::new_eval_context(vec![]),
+        &st,
+        &mut RpnState::default(),
+        false,
+        &comp,
+        ETString,
+        &chk_big_in,
+        &mut big_comp_col,
+    )
+    .unwrap();
+    let big_comp = big_comp_col.get_bytes(0).to_vec();
+    let big_trunc = big_comp[..big_comp.len() - 1].to_vec();
+    let mut chk_big = new_chunk_with_capacity(&[new_field_type(TypeVarString)], 2);
+    chk_big.append_bytes(0, &big_comp);
+    chk_big.append_bytes(0, &big_trunc);
+    for vec_mode in [false, true] {
+        let ev = es::new_eval_context(vec![]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &uncomp, ETString, &chk_big, &mut out,
+        )
+        .unwrap();
+        assert!(!out.is_null(0));
+        assert_eq!(out.get_bytes(0), big_plain.as_slice());
+        assert!(out.is_null(1), "1-byte truncated Adler-32 must be NULL");
+        let codes: Vec<u16> = ev
+            .copy_warnings(Vec::new())
+            .into_iter()
+            .map(|w| to_sql_error(&w.err).code)
+            .collect();
+        assert_eq!(codes, vec![errno::ErrZlibZData], "vec={vec_mode}");
     }
 }

@@ -88,6 +88,7 @@ pub struct StaticExprSessionVars {
     stmt_cache: Mutex<StmtCache>,
     sql_killer: Option<Arc<SqlKiller>>,
     reset_sleep_kill: bool,
+    mem_tracker: Option<Arc<tidb_memory::Tracker>>,
 }
 
 impl StaticExprSessionVars {
@@ -108,6 +109,7 @@ impl StaticExprSessionVars {
             stmt_cache: Mutex::new(StmtCache::default()),
             sql_killer: None,
             reset_sleep_kill: true,
+            mem_tracker: None,
         }
     }
 
@@ -141,6 +143,13 @@ impl StaticExprSessionVars {
     pub fn with_sql_killer(mut self, killer: Arc<SqlKiller>, reset_on_kill: bool) -> Self {
         self.sql_killer = Some(killer);
         self.reset_sleep_kill = reset_on_kill;
+        self
+    }
+
+    /// Attaches a memory [`tidb_memory::Tracker`] for `UNCOMPRESS()` memory tracking.
+    // glue: builder helper for tests and govec
+    pub fn with_mem_tracker(mut self, tracker: Arc<tidb_memory::Tracker>) -> Self {
+        self.mem_tracker = Some(tracker);
         self
     }
 }
@@ -212,5 +221,10 @@ impl ExprSessionVars for StaticExprSessionVars {
                 crate::variable::error::ErrUnknownSystemVar
                     .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(name.to_owned())])
             })
+    }
+
+    // glue: N2 narrow interface (for StmtCtx.MemTracker)
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        self.mem_tracker.clone()
     }
 }

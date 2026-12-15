@@ -22,10 +22,14 @@ tidb-model = { workspace = true }
 tidb-parser = { workspace = true }
 # exprctx (EvalContext, BuildContext, ParamValues), errctx (D00.1).
 tidb-sessionctx = { workspace = true }
+# memory.Tracker for UNCOMPRESS memory tracking (D15.1, rank 1).
+tidb-memory = { workspace = true }
 # util/set Float64Key: the float64 hash set of IN (the miscellaneous functions, D08.9).
 tidb-kv = { workspace = true }
 parking_lot = "0.12"
-# D08.9 MISC3a encryption/hash builtins (RustCrypto 0.10 digest family + OS CSPRNG).
+# D08.9 MISC3a/3b encryption/hash/compression builtins (RustCrypto + OS CSPRNG + zlib).
+aes = "0.8"
+flate2 = { version = "1.0", features = ["zlib"] }
 md-5 = "0.10"
 rand = "0.8"
 sha1 = "0.10"
@@ -41,8 +45,6 @@ zerocopy = "0.8"
 criterion = "0.5"
 tikv-jemallocator = { workspace = true }
 zerocopy = "0.8"
-# The govec vectors are committed as .jsonl.gz.
-flate2 = "1.0"
 serde_json = { workspace = true }
 
 [[bench]]

@@ -290,7 +290,7 @@ const NO_VECTOR_ARG: &str =
 
 /// The families of `tikv_pushable_sigs.tsv` the oracle covers. The others are not ported in
 /// tidb-rs yet (string functions D08.6, time functions D08.7, JSON functions D08.10, vector,
-/// encryption and misc functions) and are reported, not asserted.
+/// and misc functions) and are reported, not asserted.
 const COVERED_FAMILIES: &[&str] = &[
     "comparison",
     "arithmetic",
@@ -298,6 +298,7 @@ const COVERED_FAMILIES: &[&str] = &[
     "math",
     "cast",
     "control",
+    "encryption",
 ];
 
 // ---- argument types and edge values -----------------------------------------------------------
@@ -807,6 +808,9 @@ fn unary_funcs() -> Vec<&'static str> {
         ast::CRC32,
         ast::Rand,
         ast::Coalesce,
+        ast::MD5,
+        ast::SHA1,
+        ast::UncompressedLength,
     ]
 }
 
