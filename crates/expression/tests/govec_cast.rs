@@ -1019,6 +1019,33 @@ fn is_regexp_replace_r82_ruling_diff(rec: &Value, got: &Value) -> bool {
         && got["vec"] == json!({ "err": vec_err, "warns": [] })
 }
 
+/// Number of directed records in `cast.jsonl.gz` where ruling R83 (#1143) changes the result:
+/// `INET6_ATON` in vectorized mode on a chunk where a non-mapped IPv6 row precedes an
+/// IPv4-mapped IPv6 row (`::ffff:...`). Go v8.5.8 `builtinInet6AtonSig.vecEvalString` reuses
+/// `resv6` without zeroing bytes `0..10`, leaking the earlier row's prefix; tidb-rs matches
+/// Go's own row-eval path (`out["row"]`), TiKV, and MySQL 8.0.
+const EXPECTED_INET6_ATON_R83_RULED: usize = 3;
+
+/// Whether `got` differs from Go's `out` only as ruling R83 says: a `misc2a_inet6_aton_r83`
+/// record built as `builtinInet6AtonSig` where `res`/`bwarns`/`args`/`row` match, Go's `vec`
+/// differs from `out["row"]` (stale `resv6[0..10]` prefix corruption), and tidb-rs's `vec`
+/// matches `out["row"]`.
+fn is_inet6_aton_r83_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "misc2abuild"
+        || rec["src"] != "misc2a_inet6_aton_r83"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+        || out["row"] != got["row"]
+    {
+        return false;
+    }
+    out["res"]["f"][2].as_str() == Some("builtinInet6AtonSig")
+        && out["vec"] != out["row"]
+        && got["vec"] == out["row"]
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -1049,6 +1076,8 @@ fn replay(path: &str) {
     let mut ilike_r81_records = 0;
     let mut regexp_replace_r82_ruled = 0;
     let mut regexp_replace_r82_records = 0;
+    let mut inet6_aton_r83_ruled = 0;
+    let mut inet6_aton_r83_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
@@ -1060,6 +1089,7 @@ fn replay(path: &str) {
         regexp_instr_r80_records += usize::from(rec["src"] == "str6a_regexp_instr_r80");
         ilike_r81_records += usize::from(rec["src"] == "str6a_ilike_r81");
         regexp_replace_r82_records += usize::from(rec["src"] == "str6b_r82");
+        inet6_aton_r83_records += usize::from(rec["src"] == "misc2a_inet6_aton_r83");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -1108,6 +1138,10 @@ fn replay(path: &str) {
         }
         if is_regexp_replace_r82_ruling_diff(&rec, &got) {
             regexp_replace_r82_ruled += 1;
+            continue;
+        }
+        if is_inet6_aton_r83_ruling_diff(&rec, &got) {
+            inet6_aton_r83_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -1213,8 +1247,14 @@ fn replay(path: &str) {
             "{path}: records ruled by R82 (REGEXP_REPLACE unmatched optional capture group returns 1139)"
         );
     }
+    if path == vectors() && inet6_aton_r83_records > 0 {
+        assert_eq!(
+            inet6_aton_r83_ruled, EXPECTED_INET6_ATON_R83_RULED,
+            "{path}: records ruled by R83 (INET6_ATON vecEvalString clean mapped IPv6 prefix)"
+        );
+    }
     eprintln!(
-        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82)"
+        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82), {inet6_aton_r83_ruled} (R83)"
     );
 }
 

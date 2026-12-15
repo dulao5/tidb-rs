@@ -255,6 +255,18 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - **维护者已定**（第九条第 2 款）：`MISC1a` 与 `MISC1b` 按 Go 文件拆为两个独立 PR；在 `crates/expression/src/eval/mod.rs` 新增 `ArgsFallback::AfterFirstArg` 完成 `P1-3`；`IF`/`IFNULL` 向量化的 `VectorFloat32` 签名与 Go 一致保持 `novec`、`pbCode = 0`。
 - **需要负责人决定**（第九条第 1 款）：无。
 
+## 10. Wave 2 `MISC2a`：`ANY_VALUE` + IPv4/IPv6 族（`builtin_miscellaneous.go` / `_vec.go`）
+
+- **范围（72 个 Go 函数，846 行 Go 函数体；16 个 PB 码 `41 → 25`）**：
+  - `ANY_VALUE`（`anyValueFunctionClass.getFunction` + 8 种 `EvalType` 签名 `builtin{Decimal,Duration,Int,JSON,VectorFloat32,Real,String,Time}AnyValueSig`，PB 码 `4554–4560`、`5144`）：其中 `builtinVectorFloat32AnyValueSig` 与 Go 一致为 `novec`（Go 在 `builtin_miscellaneous_vec.go` 未定义向量版）。返回类型复制 `bf.args[0]` 的 `FieldType` 并并入 `bf.tp.get_flag()`，再按 `argTp` 覆写 `ETInt`（`decimal = 0`）、`ETString`（`decimal = UnspecifiedLength`）、`ETDatetime`/`ETTimestamp`（`DefaultCharset`/`DefaultCollationName`、`flag = 0`）。
+  - IP 函数族 8 个：`INET_ATON`（`4561`）、`INET_NTOA`（`4562`）、`INET6_ATON`（`4563`）、`INET6_NTOA`（`4564`）、`IS_IPV4`（`4565`）、`IS_IPV4_COMPAT`（`4566`）、`IS_IPV4_MAPPED`（`4567`）、`IS_IPV6`（`4568`），均向量化。
+  - Rust 模块：新建 `crates/expression/src/builtin_miscellaneous.rs`，在 `builtin_registry.rs` 注册上述 9 个函数类；重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 16 个 `D08.3-1` PB 桩（`41 → 25`）。
+- **关键行为与边界**：
+  - **逐行 vs 向量语义（遵循 `D08.1` §3.4 (c)）**：Go v8.5.8 中 `INET_ATON` 与 `INET6_ATON` 对非法 IP 字符串在逐行版（`evalInt` / `evalString`）返回 `ErrWrongValueForType("string", val, "inet_aton")` / `("string", val, "inet_aton6")`（注意 Go 字面量为 `"inet_aton6"`），而在向量版（`vecEvalInt` / `vecEvalString`）返回 `NULL`；`tidb-rs` 通过 `f.vector()` 在双驱动上分别精确对齐 Go。
+  - **`IS_IPV4` / `IS_IPV4_COMPAT` / `IS_IPV4_MAPPED` / `IS_IPV6` 对 `NULL` 返回 `0`**：使用 `#[eval_fn(Int, lazy, args(String))]` 保证 `NULL` 参数返回整数 `0` 而非 `NULL`；`isIPv4` 按 Go 逐行移植（接受前导零如 `"01.02.03.04"`，64 位有符号累加回绕与 Go `int` 一致），`IS_IPV6` 按 `net.ParseIP(val) != nil && !isIPv4(val)`。
+  - **宪法第 9.3 条裁定 `R83`（`#1143`，`upstream-pitfall`、`go-bug-fixed`，维护者 2026-12-15 确认）**：Go v8.5.8 `builtinInet6AtonSig.vecEvalString`（`builtin_miscellaneous_vec.go:484-505`）跨行复用 `resv6` 缓冲，前一行非 mapped IPv6（如 `'2001:db8::1'`）写入 `resv6[0..10]` 后，后续行 mapped IPv6（如 `'::ffff:1.2.3.4'`）仅写 `res[10..16]`，静默污染高 10 字节为 `20010DB8000000000000FFFF01020304`。Go 逐行路径、TiKV 与 MySQL 8.0 均返回正确的 `00000000000000000000FFFF01020304`，且 `INET6_ATON` 不下推 TiKV。`tidb-rs` 始终输出干净的零前缀 16 字节，登记 `R83` + Rule 17 单测 + 定向 govec 过滤。
+  - **下推与规划器测试**：这 16 个签名在 `infer_pushdown.rs` 均不推 TiKV（与 Go 一致），无需改动 `copr_eval_oracle.rs`；`crates/planner/tests/{partition_table,partition_pruning}.rs` 原借 `inet_aton(\`ts\`)` 作为未移植 `D08.9` 哨兵，改为仍未移植的 `bit_count(\`ts\`)` 并补充 `inet_aton` 正向校验。
+
 ## 本文所用 ID
 
 - `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）
@@ -272,11 +284,12 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `D09.2`：表达式改写（`expression_rewriter`）
 - `D09.6`：子查询与去关联
 - `D09.14`：逻辑算子公共部分与基本逻辑改写规则
-- `MISC1a`、`MISC1b`：Wave 1 本块切片（字符集信息族、`IF`/`IFNULL` 控制流族）；`STR1`–`STR4b`：Wave 1 `D08.6` 字符串函数切片
+- `MISC1a`、`MISC1b`：Wave 1 本块切片（字符集信息族、`IF`/`IFNULL` 控制流族）；`MISC2a`–`MISC5a/5b`：Wave 2 本块收口切片；`STR1`–`STR6b`：`D08.6` 字符串函数切片
 - `P1-1`–`P1-4`、`D08.3-1`：`tasks.md` 继承项
+- `R83`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1143`，修复 Go `INET6_ATON` `vecEvalString` `resv6` 缓冲污染）
 - `N4`：基础设计 spec，表达式求值框架（RPN、`#[eval_fn]`、双驱动）
 - `VS-Join`：多表连接纵向切片；`VSJ-10`：其表达式函数工作项（`VSJ-10a` 为 `LIKE` 与 `IN`，`VSJ-10b` 为 `CASE WHEN`）
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
 - `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
 - `X`：不移植的 Go 代码（IN 对 JSON / VECTOR、写路径、DDL、测试工具等）
-- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`：tidb-rs 仓库的 issue / PR 编号
+- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`：tidb-rs 仓库的 issue / PR 编号

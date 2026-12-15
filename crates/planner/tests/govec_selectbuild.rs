@@ -71,8 +71,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// stands for. Set `GOVEC_SELECTBUILD_BLOCKED=1` to list the statements (except the built-in
 /// function families of D08.9).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Built-in function families not ported yet (ANY_VALUE, ...).
-    ("D08.9", 4),
+    // Built-in function families not ported yet (NAME_CONST, ...).
+    ("D08.9", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
 ];
@@ -1628,8 +1628,8 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// and the 2 comment-style optimizer hint statements that build since planner hint wiring
 /// (D13.3), and the 2 IN-subquery statements that build since subquery rewriting (D09.6 PR 2a),
 /// and the 2 `SELECT @x := 1 FROM t2` statements that build since user variables (`SetVar`) are
-/// ported.
-const EXPECTED_R29_NORMALIZED: usize = 2563;
+/// ported, and the 2 `ANY_VALUE` statements that build since D08.9 `MISC2a` is ported.
+const EXPECTED_R29_NORMALIZED: usize = 2565;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {

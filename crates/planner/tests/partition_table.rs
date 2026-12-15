@@ -530,7 +530,7 @@ fn list_and_list_columns_partition_expr_locate_and_ranges() {
 fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
     tidb_planner::register_expression_hooks();
 
-    // 1. Unported builtin in PARTITION BY (`INET_ATON(ts)` -> blocked-by:D08.9):
+    // 1. Unported builtin in PARTITION BY (`BIT_COUNT(ts)` -> blocked-by:D08.9):
     //    `table_from_meta` must succeed so InfoSchema/MDL reload never deadlocks Go TiDB's DDL
     //    syncer, while `partition_expr()` and `get_partition_idx_by_row()` surface the deferred
     //    `blocked-by:D08.9` error pre-`open()`.
@@ -540,7 +540,7 @@ fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
         vec![make_col(1, "ts", 0, tidb_base::mysql::TypeTimestamp, false)],
         PartitionInfo {
             type_: PartitionTypeRange,
-            expr: "inet_aton(`ts`)".to_owned(),
+            expr: "bit_count(`ts`)".to_owned(),
             enable: true,
             num: 2,
             definitions: Some(vec![
@@ -578,6 +578,44 @@ fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
         tidb_base::blocked::blocked_by(&row_err),
         Some("D08.9"),
         "unexpected row error: {row_err}"
+    );
+
+    // 1b. Ported D08.9 MISC2a builtin in PARTITION BY (`INET_ATON(s)`) now builds cleanly.
+    let t_inet = make_table(
+        72,
+        "t_inet",
+        vec![make_col(1, "s", 0, tidb_base::mysql::TypeVarchar, false)],
+        PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "inet_aton(`s`)".to_owned(),
+            enable: true,
+            num: 2,
+            definitions: Some(vec![
+                PartitionDefinition {
+                    id: 721,
+                    name: CIStr::new("p0"),
+                    less_than: Some(vec!["2130706433".to_owned()]),
+                    ..Default::default()
+                },
+                PartitionDefinition {
+                    id: 722,
+                    name: CIStr::new("pmax"),
+                    less_than: Some(vec!["MAXVALUE".to_owned()]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        },
+    );
+    let tbl_inet =
+        table_from_meta(Allocators::default(), t_inet).expect("inet_aton table_from_meta");
+    assert!(
+        tbl_inet
+            .get_partitioned_table()
+            .expect("partitioned table")
+            .partition_expr()
+            .is_ok(),
+        "inet_aton partition_expr should build cleanly after MISC2a"
     );
 
     // 2. Real Go error (unknown column in PARTITION BY) still fails eagerly in `table_from_meta`.

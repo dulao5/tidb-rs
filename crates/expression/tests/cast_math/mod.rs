@@ -107,6 +107,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
             tidb_types::collate::set_new_collation_enabled_for_test(prev);
             res
         }
+        // MISC2a (ANY_VALUE + INET*/IS_IPV*; D08.9), `govec/domains/cast_zmisc2a.go`: batch 1's
+        // "arbuild" under its own op name; their clones are "mathclone" records.
+        "misc2abuild" => super::cast_arith::exec("arbuild", p),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
