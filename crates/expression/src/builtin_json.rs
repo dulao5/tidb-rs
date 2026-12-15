@@ -21,6 +21,14 @@
 //! - `jsonStorageFreeFunctionClass` / `builtinJSONStorageFreeSig`
 //! - `jsonStorageSizeFunctionClass` / `builtinJSONStorageSizeSig`
 //! - `jsonDepthFunctionClass` / `builtinJSONDepthSig`
+//!
+//! Slice `JSON3` (keys, length, path search, and merge):
+//! - `jsonMergeFunctionClass` / `jsonMergePreserveFunctionClass` / `builtinJSONMergeSig`
+//! - `jsonMergePatchFunctionClass` / `builtinJSONMergePatchSig`
+//! - `jsonContainsPathFunctionClass` / `builtinJSONContainsPathSig`
+//! - `jsonSearchFunctionClass` / `builtinJSONSearchSig`
+//! - `jsonKeysFunctionClass` / `builtinJSONKeysSig` / `builtinJSONKeys2ArgsSig`
+//! - `jsonLengthFunctionClass` / `builtinJSONLengthSig`
 
 #![allow(non_upper_case_globals)]
 
@@ -36,18 +44,24 @@ use tidb_chunk::row::Row;
 use tidb_expression_macros::eval_fn;
 use tidb_parser::gocharset::CharsetBin;
 use tidb_parser::types::{ETInt, ETJson, ETString};
+use tidb_types::errors::ErrJSONBadOneOrAllArg;
 use tidb_types::json::{
-    BinaryJSON, ErrInvalidJSONCharset, ErrInvalidJSONPathMultipleSelection, ErrInvalidJSONText,
-    ErrJSONDocumentNULLKey, JSONPathExpression, JSONTypeCodeArray, JSONValue, compare_binary_json,
-    contains_binary_json, create_binary_json, create_binary_json_with_check, json_valid,
+    BinaryJSON, ErrInvalidJSONCharset, ErrInvalidJSONContainsPathType,
+    ErrInvalidJSONPathMultipleSelection, ErrInvalidJSONText, ErrJSONDocumentNULLKey,
+    JSONContainsPathAll, JSONContainsPathOne, JSONPathExpression, JSONTypeCodeArray,
+    JSONTypeCodeObject, JSONValue, compare_binary_json, contains_binary_json, create_binary_json,
+    create_binary_json_with_check, json_valid, merge_binary_json, merge_patch_binary_json,
     overlaps_binary_json, parse_json_path_expr, unquote_string,
 };
 
 use crate::ast_funcs as ast;
 use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
 use crate::builtin_registry::FunctionClass;
-use crate::context::{BuildContext, EvalContext};
-use crate::errors::{ErrIncorrectParameterCount, ErrIncorrectType, ErrInvalidTypeForJSON};
+use crate::context::{BuildContext, EvalContext, type_ctx};
+use crate::errors::{
+    ErrIncorrectParameterCount, ErrIncorrectType, ErrInvalidTypeForJSON,
+    errDeprecatedSyntaxNoReplacement, errIncorrectArgs,
+};
 use crate::eval::{
     ArgColumnFn, Args, ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, SigExtra, SigView, rt,
 };
@@ -1434,6 +1448,634 @@ pub static builtinJSONDepthSig: SigDesc = SigDesc {
     pb_code: 5022,
     vectorized: true,
     drivers: JSON_DEPTH,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_MERGE & JSON_MERGE_PRESERVE
+
+/// `tipb.ScalarFuncSig_JsonMergeSig`.
+const PB_CODE_JSON_MERGE: i32 = 5008;
+/// `tipb.ScalarFuncSig_JsonMergePreserveSig`.
+const PB_CODE_JSON_MERGE_PRESERVE: i32 = 5016;
+
+/// `jsonMergeFunctionClass`.
+#[derive(Debug)]
+pub struct JsonMergeFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_MERGE` function class singleton (`builtin.go:938`).
+pub static JSON_MERGE_CLASS: JsonMergeFunctionClass = JsonMergeFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONMerge,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl JsonMergeFunctionClass {
+    // go: jsonMergeFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[])
+    }
+}
+
+impl FunctionClass for JsonMergeFunctionClass {
+    // go: jsonMergeFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let arg_tps = vec![ETJson; args.len()];
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETJson, &arg_tps)?;
+        Ok(bf.with_sig(&builtinJSONMergeSig))
+    }
+}
+
+/// `jsonMergePreserveFunctionClass`.
+#[derive(Debug)]
+pub struct JsonMergePreserveFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_MERGE_PRESERVE` function class singleton (`builtin.go:949`).
+pub static JSON_MERGE_PRESERVE_CLASS: JsonMergePreserveFunctionClass =
+    JsonMergePreserveFunctionClass {
+        base: BaseFunctionClass {
+            func_name: ast::JSONMergePreserve,
+            min_args: 2,
+            max_args: -1,
+        },
+    };
+
+impl JsonMergePreserveFunctionClass {
+    // go: jsonMergePreserveFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[])
+    }
+}
+
+impl FunctionClass for JsonMergePreserveFunctionClass {
+    // go: jsonMergePreserveFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let arg_tps = vec![ETJson; args.len()];
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETJson, &arg_tps)?;
+        let mut sig = bf.with_sig(&builtinJSONMergeSig);
+        sig.pb_code = PB_CODE_JSON_MERGE_PRESERVE;
+        Ok(sig)
+    }
+}
+
+// go: builtinJSONMergeSig.evalJSON L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONMergeSig.vecEvalJSON L1
+#[eval_fn(Json, lazy, args(Json))]
+pub fn json_merge(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let mut values = Vec::with_capacity(args.len());
+    for i in 0..args.len() {
+        let Some(v) = args.json(ctx, i)? else {
+            return Ok(None);
+        };
+        values.push(v.into_owned());
+    }
+    let refs: Vec<BinaryJSON<'_>> = values.iter().map(|v| v.as_ref()).collect();
+    let res = merge_binary_json(&refs);
+    if f.pb_code == PB_CODE_JSON_MERGE {
+        type_ctx(ctx).append_warning(
+            errDeprecatedSyntaxNoReplacement
+                .fast_gen_by_args(vec![Arg::from("JSON_MERGE"), Arg::from("")]),
+        );
+    }
+    Ok(Some(res))
+}
+
+/// `builtinJSONMergeSig` (go-tipb `ScalarFuncSig_JsonMergeSig` = 5008, also used by
+/// `JSON_MERGE_PRESERVE` with `ScalarFuncSig_JsonMergePreserveSig` = 5016).
+// go: builtinJSONMergeSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONMergeSig.vectorized L1
+pub static builtinJSONMergeSig: SigDesc = SigDesc {
+    name: "builtinJSONMergeSig",
+    pb_code: PB_CODE_JSON_MERGE,
+    vectorized: true,
+    drivers: JSON_MERGE,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_MERGE_PATCH
+
+/// `jsonMergePatchFunctionClass`.
+#[derive(Debug)]
+pub struct JsonMergePatchFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_MERGE_PATCH` function class singleton (`builtin.go:948`).
+pub static JSON_MERGE_PATCH_CLASS: JsonMergePatchFunctionClass = JsonMergePatchFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONMergePatch,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl JsonMergePatchFunctionClass {
+    // go: jsonMergePatchFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[])
+    }
+}
+
+impl FunctionClass for JsonMergePatchFunctionClass {
+    // go: jsonMergePatchFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let arg_tps = vec![ETJson; args.len()];
+        let bf = new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETJson, &arg_tps)?;
+        Ok(bf.with_sig(&builtinJSONMergePatchSig))
+    }
+}
+
+// go: builtinJSONMergePatchSig.evalJSON L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONMergePatchSig.vecEvalJSON L1
+#[eval_fn(Json, lazy, args(Json))]
+pub fn json_merge_patch(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let mut owned: Vec<Option<BinaryJSON<'static>>> = Vec::with_capacity(args.len());
+    for i in 0..args.len() {
+        owned.push(args.json(ctx, i)?.map(|v| v.into_owned()));
+    }
+    let refs: Vec<Option<BinaryJSON<'_>>> = owned
+        .iter()
+        .map(|opt| opt.as_ref().map(|v| v.as_ref()))
+        .collect();
+    merge_patch_binary_json(&refs)
+}
+
+/// `builtinJSONMergePatchSig` (go-tipb `ScalarFuncSig_JsonMergePatchSig` = 5015).
+// go: builtinJSONMergePatchSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONMergePatchSig.vectorized L1
+pub static builtinJSONMergePatchSig: SigDesc = SigDesc {
+    name: "builtinJSONMergePatchSig",
+    pb_code: 5015,
+    vectorized: true,
+    drivers: JSON_MERGE_PATCH,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_CONTAINS_PATH
+
+/// Case-insensitively matches Go's `strings.ToLower(s) == "all" | "one"`.
+// glue: ASCII case-insensitive match for JSON_CONTAINS_PATH / JSON_SEARCH one_or_all arg
+#[inline]
+fn normalize_one_or_all(raw: &[u8]) -> Option<&'static str> {
+    if raw.eq_ignore_ascii_case(b"all") {
+        Some(JSONContainsPathAll)
+    } else if raw.eq_ignore_ascii_case(b"one") {
+        Some(JSONContainsPathOne)
+    } else {
+        None
+    }
+}
+
+/// `jsonContainsPathFunctionClass`.
+#[derive(Debug)]
+pub struct JsonContainsPathFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_CONTAINS_PATH` function class singleton (`builtin.go:944`).
+pub static JSON_CONTAINS_PATH_CLASS: JsonContainsPathFunctionClass =
+    JsonContainsPathFunctionClass {
+        base: BaseFunctionClass {
+            func_name: ast::JSONContainsPath,
+            min_args: 3,
+            max_args: -1,
+        },
+    };
+
+impl JsonContainsPathFunctionClass {
+    // go: jsonContainsPathFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[0])
+    }
+}
+
+impl FunctionClass for JsonContainsPathFunctionClass {
+    // go: jsonContainsPathFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let mut arg_tps = Vec::with_capacity(args.len());
+        arg_tps.push(ETJson);
+        arg_tps.resize(args.len(), ETString);
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &arg_tps)?;
+        if let Some(cache) = JsonPathCache::from_path_args(&bf.args[2..]) {
+            bf.extra = SigExtra::JsonPathCache(cache);
+        }
+        Ok(bf.with_sig(&builtinJSONContainsPathSig))
+    }
+}
+
+// go: builtinJSONContainsPathSig.evalInt L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONContainsPathSig.vecEvalInt L1
+#[eval_fn(Int, lazy, args(Json, String))]
+pub fn json_contains_path(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(obj) = args.json(ctx, 0)? else {
+        return Ok(None);
+    };
+    let obj = obj.into_owned();
+    let Some(contain_type_raw) = args.string(ctx, 1)? else {
+        return Ok(None);
+    };
+    let Some(contain_type) = normalize_one_or_all(&contain_type_raw) else {
+        return Err(
+            ErrJSONBadOneOrAllArg.gen_with_stack_by_args(vec![Arg::from("json_contains_path")])
+        );
+    };
+    let mut contains = 1_i64;
+    for i in 2..args.len() {
+        let Some(path) = args.string(ctx, i)? else {
+            return Ok(None);
+        };
+        let path_expr = parse_cached_json_path(f, i - 2, &path)?;
+        let (_, exists) = obj.extract(std::slice::from_ref(&path_expr));
+        if exists && contain_type == JSONContainsPathOne {
+            return Ok(Some(1));
+        } else if !exists && contain_type == JSONContainsPathOne {
+            contains = 0;
+        } else if !exists && contain_type == JSONContainsPathAll {
+            return Ok(Some(0));
+        }
+    }
+    Ok(Some(contains))
+}
+
+/// `builtinJSONContainsPathSig` (go-tipb `ScalarFuncSig_JsonContainsPathSig` = 5017).
+// go: builtinJSONContainsPathSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONContainsPathSig.vectorized L1
+pub static builtinJSONContainsPathSig: SigDesc = SigDesc {
+    name: "builtinJSONContainsPathSig",
+    pb_code: 5017,
+    vectorized: true,
+    drivers: JSON_CONTAINS_PATH,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_SEARCH
+
+/// `jsonSearchFunctionClass`.
+#[derive(Debug)]
+pub struct JsonSearchFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_SEARCH` function class singleton (`builtin.go:953`).
+pub static JSON_SEARCH_CLASS: JsonSearchFunctionClass = JsonSearchFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONSearch,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl JsonSearchFunctionClass {
+    // go: jsonSearchFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[0])
+    }
+}
+
+impl FunctionClass for JsonSearchFunctionClass {
+    // go: jsonSearchFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let mut arg_tps = Vec::with_capacity(args.len());
+        arg_tps.push(ETJson);
+        arg_tps.resize(args.len(), ETString);
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETJson, &arg_tps)?;
+        if bf.args.len() >= 5
+            && let Some(cache) = JsonPathCache::from_path_args(&bf.args[4..])
+        {
+            bf.extra = SigExtra::JsonPathCache(cache);
+        }
+        Ok(bf.with_sig(&builtinJSONSearchSig))
+    }
+}
+
+// go: builtinJSONSearchSig.evalJSON L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONSearchSig.vecEvalJSON L1
+#[eval_fn(Json, lazy, args(Json, String))]
+pub fn json_search(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(obj) = args.json(ctx, 0)? else {
+        return Ok(None);
+    };
+    let obj = obj.into_owned();
+    let Some(contain_type_raw) = args.string(ctx, 1)? else {
+        return Ok(None);
+    };
+    let contain_type = if f.vector() {
+        // Go vecEvalJSON checks json/search/type NULLs first, then lets obj.Search
+        // validate containType (returning ErrJSONBadOneOrAllArg after escape/paths).
+        normalize_one_or_all(&contain_type_raw).unwrap_or("")
+    } else {
+        let Some(ct) = normalize_one_or_all(&contain_type_raw) else {
+            return Err(ErrInvalidJSONContainsPathType.clone());
+        };
+        ct
+    };
+    let Some(search_str) = args.string(ctx, 2)? else {
+        return Ok(None);
+    };
+    let search_bytes = search_str.into_owned();
+
+    let mut escape = b'\\';
+    if args.len() >= 4
+        && let Some(escape_str) = args.string(ctx, 3)?
+    {
+        if escape_str.is_empty() {
+            escape = b'\\';
+        } else if escape_str.len() == 1 {
+            escape = escape_str[0];
+        } else {
+            return Err(errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("ESCAPE")]));
+        }
+    }
+
+    let mut path_exprs = Vec::new();
+    if args.len() >= 5 {
+        path_exprs.reserve(args.len() - 4);
+        for i in 4..args.len() {
+            let Some(s) = args.string(ctx, i)? else {
+                if f.vector() {
+                    // Go builtin_json_vec.go:572 breaks on NULL path rather than returning NULL.
+                    break;
+                }
+                return Ok(None);
+            };
+            path_exprs.push(parse_cached_json_path(f, i - 4, &s)?);
+        }
+    }
+
+    let (bj, is_null) = obj.search(contain_type, &search_bytes, escape, &path_exprs)?;
+    if is_null { Ok(None) } else { Ok(Some(bj)) }
+}
+
+/// `builtinJSONSearchSig` (go-tipb `ScalarFuncSig_JsonSearchSig` = 5020).
+// go: builtinJSONSearchSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONSearchSig.vectorized L1
+pub static builtinJSONSearchSig: SigDesc = SigDesc {
+    name: "builtinJSONSearchSig",
+    pb_code: 5020,
+    vectorized: true,
+    drivers: JSON_SEARCH,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_KEYS
+
+/// `jsonKeysFunctionClass`.
+#[derive(Debug)]
+pub struct JsonKeysFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_KEYS` function class singleton (`builtin.go:957`).
+pub static JSON_KEYS_CLASS: JsonKeysFunctionClass = JsonKeysFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONKeys,
+        min_args: 1,
+        max_args: 2,
+    },
+};
+
+impl JsonKeysFunctionClass {
+    // go: jsonKeysFunctionClass.verifyArgs L1
+    fn verify_args(&self, ctx: &dyn EvalContext, args: &[ExprRef]) -> Result<(), Error> {
+        self.base.verify_args(args)?;
+        verify_json_args_type(ctx, self.base.func_name, true, args, &[0])
+    }
+}
+
+impl FunctionClass for JsonKeysFunctionClass {
+    // go: jsonKeysFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&*ctx.get_eval_ctx(), &args)?;
+        let mut arg_tps = vec![ETJson];
+        if args.len() == 2 {
+            arg_tps.push(ETString);
+        }
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETJson, &arg_tps)?;
+        if bf.args.len() == 2 {
+            if let Some(cache) = JsonPathCache::from_path_args(&bf.args[1..2]) {
+                bf.extra = SigExtra::JsonPathCache(cache);
+            }
+            Ok(bf.with_sig(&builtinJSONKeys2ArgsSig))
+        } else {
+            Ok(bf.with_sig(&builtinJSONKeysSig))
+        }
+    }
+}
+
+// go: builtinJSONKeysSig.evalJSON L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONKeysSig.vecEvalJSON L1
+#[eval_fn(Json)]
+pub fn json_keys(
+    _ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    res: &BinaryJSON<'_>,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    if res.type_code != JSONTypeCodeObject {
+        return Ok(None);
+    }
+    Ok(Some(res.get_keys()))
+}
+
+/// `builtinJSONKeysSig` (go-tipb `ScalarFuncSig_JsonKeysSig` = 5023).
+// go: builtinJSONKeysSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONKeysSig.vectorized L1
+pub static builtinJSONKeysSig: SigDesc = SigDesc {
+    name: "builtinJSONKeysSig",
+    pb_code: 5023,
+    vectorized: true,
+    drivers: JSON_KEYS,
+    args_fallback: ArgsFallback::None,
+};
+
+// go: builtinJSONKeys2ArgsSig.evalJSON L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONKeys2ArgsSig.vecEvalJSON L1
+#[eval_fn(Json, lazy, args(Json, String))]
+pub fn json_keys_2args(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(res) = args.json(ctx, 0)? else {
+        return Ok(None);
+    };
+    let res = res.into_owned();
+    let Some(path) = args.string(ctx, 1)? else {
+        return Ok(None);
+    };
+    let path_expr = parse_cached_json_path(f, 0, &path)?;
+    if path_expr.could_match_multiple_values() {
+        return Err(ErrInvalidJSONPathMultipleSelection.clone());
+    }
+    if f.vector() && res.type_code != JSONTypeCodeObject {
+        // Go builtin_json_vec.go:799 returns NULL before Extract when top-level doc is not an object.
+        return Ok(None);
+    }
+    let (extracted, exists) = res.extract(std::slice::from_ref(&path_expr));
+    if !exists || extracted.type_code != JSONTypeCodeObject {
+        return Ok(None);
+    }
+    Ok(Some(extracted.get_keys()))
+}
+
+/// `builtinJSONKeys2ArgsSig` (go-tipb `ScalarFuncSig_JsonKeys2ArgsSig` = 5025).
+// go: builtinJSONKeys2ArgsSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONKeys2ArgsSig.vectorized L1
+pub static builtinJSONKeys2ArgsSig: SigDesc = SigDesc {
+    name: "builtinJSONKeys2ArgsSig",
+    pb_code: 5025,
+    vectorized: true,
+    drivers: JSON_KEYS_2ARGS,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_LENGTH
+
+/// `jsonLengthFunctionClass`.
+#[derive(Debug)]
+pub struct JsonLengthFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_LENGTH` function class singleton (`builtin.go:958`).
+pub static JSON_LENGTH_CLASS: JsonLengthFunctionClass = JsonLengthFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONLength,
+        min_args: 1,
+        max_args: 2,
+    },
+};
+
+impl FunctionClass for JsonLengthFunctionClass {
+    // go: jsonLengthFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut arg_tps = Vec::with_capacity(args.len());
+        arg_tps.push(ETJson);
+        if args.len() == 2 {
+            arg_tps.push(ETString);
+        }
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &arg_tps)?;
+        if bf.args.len() == 2
+            && let Some(cache) = JsonPathCache::from_path_args(&bf.args[1..2])
+        {
+            bf.extra = SigExtra::JsonPathCache(cache);
+        }
+        Ok(bf.with_sig(&builtinJSONLengthSig))
+    }
+}
+
+// go: builtinJSONLengthSig.evalInt L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONLengthSig.vecEvalInt L1
+#[eval_fn(Int, lazy, args(Json, String))]
+pub fn json_length(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(obj) = args.json(ctx, 0)? else {
+        return Ok(None);
+    };
+    let obj = obj.into_owned();
+    let target = if args.len() == 2 {
+        let Some(path) = args.string(ctx, 1)? else {
+            return Ok(None);
+        };
+        let path_expr = parse_cached_json_path(f, 0, &path)?;
+        if path_expr.could_match_multiple_values() {
+            return Err(ErrInvalidJSONPathMultipleSelection.clone());
+        }
+        let (extracted, exists) = obj.extract(std::slice::from_ref(&path_expr));
+        if !exists {
+            return Ok(None);
+        }
+        extracted
+    } else {
+        obj.as_ref()
+    };
+    if target.type_code != JSONTypeCodeObject && target.type_code != JSONTypeCodeArray {
+        return Ok(Some(1));
+    }
+    Ok(Some(target.get_elem_count() as i64))
+}
+
+/// `builtinJSONLengthSig` (go-tipb `ScalarFuncSig_JsonLengthSig` = 5024).
+// go: builtinJSONLengthSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONLengthSig.vectorized L1
+pub static builtinJSONLengthSig: SigDesc = SigDesc {
+    name: "builtinJSONLengthSig",
+    pb_code: 5024,
+    vectorized: true,
+    drivers: JSON_LENGTH,
     args_fallback: ArgsFallback::None,
 };
 

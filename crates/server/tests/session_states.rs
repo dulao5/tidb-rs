@@ -381,7 +381,7 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
             "sql_mode": "STRICT_TRANS_TABLES"
         },
         "prepared-stmts": {
-            "5": {"text": "SELECT JSON_KEYS(?)", "db": "test", "types": "CAA="},
+            "5": {"text": "SELECT JSON_SCHEMA_VALID('{}', ?)", "db": "test", "types": "CAA="},
             "6": {"name": "ins_named", "text": "CREATE TABLE t2 (a INT)", "db": "test"},
             "7": {"text": "SELECT ? + 10", "db": "test", "types": "CAA="},
             "8": {"text": "INSERT INTO t VALUES (?)", "db": "test", "types": "CAA="},
@@ -495,7 +495,7 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
 
     // B6.2: Tombstone prepared statement with empty `param_types` (prepared on Go but never
     // executed before `SHOW SESSION_STATES`) derives `num_params` from `tidb_parser::parse`.
-    let empty_types_tomb_sql = r#"SET SESSION_STATES '{"current-db":"test","prepared-stmt-id":11,"prepared-stmts":{"11":{"text":"SELECT JSON_KEYS(?, ?)","db":"test"}}}'"#;
+    let empty_types_tomb_sql = r#"SET SESSION_STATES '{"current-db":"test","prepared-stmt-id":11,"prepared-stmts":{"11":{"text":"SELECT JSON_SCHEMA_VALID(?, ?)","db":"test"}}}'"#;
     let (tomb_stmts, _) = ctx.parse(empty_types_tomb_sql).unwrap();
     ctx.execute_stmt(tomb_stmts.into_iter().next().unwrap())
         .await
