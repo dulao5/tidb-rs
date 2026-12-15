@@ -194,8 +194,8 @@ fn restore_undoes_all_groups_together() {
 
 /// `ExecuteStmt` of a plain statement is handed over to `Compile` (D05.3 spec §9.2);
 /// `SELECT COUNT(1)` now runs end-to-end on the new stack (VS2-03), while a window query
-/// (`SELECT ROW_NUMBER() OVER ()`) passes D09.4 + D10.3 planning and stops at the window
-/// executor builder (`blocked-by:D12.9`) before any executor opens.
+/// (`SELECT ROW_NUMBER() OVER ()`) passes D09.4 + D10.3 planning and stops at the executor
+/// builder (`blocked-by:D12.0` until WindowExec PR 2) before any executor opens.
 /// `PrepareStmt` runs the prepare executor, whose plan builder builds the statement in the
 /// session's planning context, and ends with the transaction rolled back / finished (Go's
 /// `rollbackOnError` on failure, the statement end on success).
@@ -209,7 +209,7 @@ fn statement_paths_are_blocked() {
         .remove(0);
     let block = |e: Error| tidb_base::blocked::blocked_by(&e).map(str::to_owned);
     let got = block_on(Box::pin(async { s.execute_stmt(stmt, sql).await.err() }));
-    assert_eq!(got.and_then(block), Some("D12.9".to_owned()));
+    assert_eq!(got.and_then(block), Some("D12.0".to_owned()));
     let got = block_on(Box::pin(async { s.prepare_stmt("SELECT 1").await }));
     assert_eq!(got.map(|info| info.fields.len()).ok(), Some(1));
     assert!(s.is_idle());

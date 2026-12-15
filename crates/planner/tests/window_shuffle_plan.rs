@@ -16,11 +16,12 @@ use tidb_expression::expression::Expr;
 use tidb_expression::schema::new_schema;
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
-use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+use tidb_model::{ColumnInfo, StatePublic, TableInfo, TiFlashReplicaInfo};
 use tidb_parser::ast::{BoundType, FrameType};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
+use tidb_planner::core::exhaust_physical_plans::exhaust_physical_plans4_logical_window;
 use tidb_planner::core::flat_plan::flatten_physical_plan;
 use tidb_planner::core::optimizer::post_optimize;
 use tidb_planner::core::physical_plans::{
@@ -31,11 +32,12 @@ use tidb_planner::core::plan::optimize_by_shuffle4_window;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::plan_cacheable_checker::is_plan_cacheable;
 use tidb_planner::core::resolve::new_node_w;
-use tidb_planner::logicalop::{FrameBound, WindowFrame};
+use tidb_planner::logicalop::{DataSource, FrameBound, LogicalWindow, WindowFrame};
 use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
 use tidb_planner::physicalop::{PhysicalPlanRef, physical_plan_reads_kv};
-use tidb_planner::property::{SortItem, StatsInfo};
-use tidb_planner::{PhysicalKind, PhysicalPlan, PlanCtx};
+use tidb_planner::property::{MppTaskType, PhysicalProperty, RootTaskType, SortItem, StatsInfo};
+use tidb_planner::util::AccessPath;
+use tidb_planner::{LogicalPlan, PhysicalKind, PhysicalPlan, PlanCtx};
 use tidb_sessionctx::exprctx::BuildContextRef;
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::planctx::BuildPBContext;
@@ -476,4 +478,152 @@ fn shuffle_cacheability_flat_plan_and_ndv_clamping() {
         PhysicalKind::ShuffleReceiverStub
     );
     assert_eq!(flat.main.0[1].origin.kind(), PhysicalKind::TableDual);
+}
+
+#[test]
+fn mpp_window_requires_sort_items_all_for_partition() {
+    let mut vars = make_vars();
+    vars.set_system_var("tidb_allow_mpp", "ON").unwrap();
+    vars.set_system_var("tidb_isolation_read_engines", "tikv,tiflash")
+        .unwrap();
+    let mut ctx = make_ctx(&mut vars);
+
+    let col_a = Arc::new(Column {
+        unique_id: 1,
+        orig_name: "test.t2.a".to_owned(),
+        ret_type: Arc::new(new_field_type(TypeLong)),
+        ..Default::default()
+    });
+    let col_b = Arc::new(Column {
+        unique_id: 2,
+        orig_name: "test.t2.b".to_owned(),
+        ret_type: Arc::new(new_field_type(TypeLong)),
+        ..Default::default()
+    });
+    let col_w = Arc::new(Column {
+        unique_id: 3,
+        orig_name: "Column#3".to_owned(),
+        ret_type: Arc::new(new_field_type(TypeLong)),
+        ..Default::default()
+    });
+
+    let mut tbl = (*make_t2()).clone();
+    tbl.tiflash_replica = Some(Box::new(TiFlashReplicaInfo {
+        count: 1,
+        available: true,
+        ..Default::default()
+    }));
+    let cols_info = tbl.columns.clone().unwrap_or_default();
+    let mut ds = DataSource::init(
+        &ctx,
+        Arc::new(tbl),
+        CIStr::new("test"),
+        cols_info,
+        new_schema(vec![Arc::clone(&col_a), Arc::clone(&col_b)]),
+        0,
+    );
+    ds.possible_access_paths = vec![AccessPath {
+        store_type: kv::TiFlash,
+        ..Default::default()
+    }];
+    ds.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..Default::default()
+    })));
+    let ds_id = ctx.arena.alloc(Box::new(ds));
+
+    let desc = WindowFuncDesc {
+        base: BaseFuncDesc::from_parts(
+            "row_number".to_owned(),
+            vec![],
+            Some(Arc::new(new_field_type(TypeLong))),
+        ),
+    };
+    let mut lw = LogicalWindow::init(
+        vec![desc],
+        vec![SortItem {
+            col: Arc::clone(&col_a),
+            desc: false,
+        }],
+        vec![SortItem {
+            col: Arc::clone(&col_b),
+            desc: false,
+        }],
+        None,
+        &mut ctx,
+        0,
+    );
+    lw.set_children(vec![ds_id]);
+    lw.sp.set_schema(Some(new_schema(vec![
+        Arc::clone(&col_a),
+        Arc::clone(&col_b),
+        Arc::clone(&col_w),
+    ])));
+    lw.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 10.0,
+        ..Default::default()
+    })));
+    assert!(
+        lw.can_push_to_cop(&ctx, kv::TiFlash),
+        "test fixture must be TiFlash-pushable"
+    );
+
+    // 1. Global sort requirement (`sort_items` non-empty, `sort_items_for_partition` empty):
+    //    `!prop.is_sort_item_all_for_partition()` MUST suppress TiFlash MPP candidates,
+    //    returning only the TiDB RootTask PhysicalWindow (Go exhaust_physical_plans.go:2592).
+    let prop_global_order = PhysicalProperty {
+        task_tp: RootTaskType,
+        expected_cnt: f64::MAX,
+        sort_items: vec![SortItem {
+            col: Arc::clone(&col_a),
+            desc: false,
+        }],
+        sort_items_for_partition: vec![],
+        ..Default::default()
+    };
+    assert!(!prop_global_order.is_sort_item_all_for_partition());
+    let (plans, _) =
+        exhaust_physical_plans4_logical_window(&lw, &ctx, &prop_global_order).expect("exhaust");
+    let tiflash_cnt = plans
+        .iter()
+        .filter(|p| {
+            p.as_any()
+                .downcast_ref::<PhysicalWindow>()
+                .is_some_and(|w| w.store_tp == kv::TiFlash)
+        })
+        .count();
+    assert_eq!(
+        tiflash_cnt, 0,
+        "MPP PhysicalWindow must not be generated when !prop.is_sort_item_all_for_partition()"
+    );
+    assert_eq!(
+        plans.len(),
+        1,
+        "TiDB RootTask PhysicalWindow still generated"
+    );
+
+    // 2. Partition-local sort requirement (`sort_items_for_partition` matches `sort_items`):
+    //    `prop.is_sort_item_all_for_partition()` is true, so the TiFlash MPP candidate IS emitted.
+    let prop_partition_order = PhysicalProperty {
+        task_tp: MppTaskType,
+        expected_cnt: f64::MAX,
+        sort_items: vec![SortItem {
+            col: Arc::clone(&col_a),
+            desc: false,
+        }],
+        sort_items_for_partition: vec![SortItem {
+            col: Arc::clone(&col_a),
+            desc: false,
+        }],
+        ..Default::default()
+    };
+    assert!(prop_partition_order.is_sort_item_all_for_partition());
+    let (mpp_plans, _) =
+        exhaust_physical_plans4_logical_window(&lw, &ctx, &prop_partition_order).expect("exhaust");
+    assert_eq!(mpp_plans.len(), 1);
+    let mpp_win = mpp_plans[0]
+        .as_any()
+        .downcast_ref::<PhysicalWindow>()
+        .expect("PhysicalWindow");
+    assert_eq!(mpp_win.store_tp, kv::TiFlash);
 }

@@ -604,22 +604,6 @@ impl ExecutorBuilder {
                 )));
                 return None;
             }
-            PhysicalKind::Window => {
-                // glue: blocked-by:D12.9 (WindowExec / PipelinedWindowExec, executor PR 2)
-                self.err = Some(blocked(
-                    "D12.9",
-                    "executorBuilder.buildWindow: WindowExec (D12.9) is not ported",
-                ));
-                return None;
-            }
-            PhysicalKind::Shuffle | PhysicalKind::ShuffleReceiverStub => {
-                // glue: blocked-by:D12.10 (ShuffleExec, executor PR 2)
-                self.err = Some(blocked(
-                    "D12.10",
-                    "executorBuilder.buildShuffle: ShuffleExec (D12.10) is not ported",
-                ));
-                return None;
-            }
             PhysicalKind::Sort
             | PhysicalKind::TopN
             | PhysicalKind::UnionAll

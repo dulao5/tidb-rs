@@ -1100,8 +1100,8 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
         let r = run_prepared(&mut s, info_named.stmt_id, vec![]);
         assert_eq!(
             assert_falls_back(&s, &format!("{sql_named} (EXECUTE #{run})"), before, r),
-            "D12.9",
-            "EXECUTE #{run} must pass D09.4 + D10.3 cleanly and stop at D12.9 for {sql_named}"
+            "D12.0",
+            "EXECUTE #{run} must pass D09.4 + D10.3 cleanly and stop at D12.0 executor boundary for {sql_named}"
         );
     }
     s.drop_prepared_stmt(info_named.stmt_id).unwrap();

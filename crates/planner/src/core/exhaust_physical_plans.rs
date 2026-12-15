@@ -4100,6 +4100,9 @@ fn try_to_get_mpp_windows(
     ctx: &PlanCtx<'_>,
     prop: &PhysicalProperty,
 ) -> Result<Vec<PhysicalPlanRef>, Error> {
+    if !prop.is_sort_item_all_for_partition() {
+        return Ok(Vec::new());
+    }
     if prop.task_tp != RootTaskType && prop.task_tp != MppTaskType {
         return Ok(Vec::new());
     }
