@@ -926,6 +926,7 @@ const IGNORED_SYSVARS: &[&str] = &[
     "collation_server",
     // Safe/validated switches explicitly allowed on PoC and synced into the new session (#541, #542).
     "cte_max_recursion_depth",
+    "block_encryption_mode",
     "div_precision_increment",
     "tidb_enable_noop_functions",
     "tidb_enable_parallel_apply",

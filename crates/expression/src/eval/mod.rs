@@ -431,6 +431,9 @@ pub enum SigExtra {
         /// Cached replacement instructions (`builtinRegexpReplaceFuncSig.instCache`).
         inst: crate::builtin::BuiltinFuncCache<Vec<crate::builtin_regexp::ReplaceInstruction>>,
     },
+    /// `*aesModeAttr` of `builtinAes{Encrypt,Decrypt}{,IV}Sig` (encryption builtins); their
+    /// `Clone` copies it.
+    Aes(crate::builtin_encryption::AesModeAttr),
 }
 
 impl PartialEq for SigExtra {
@@ -516,6 +519,7 @@ impl PartialEq for SigExtra {
             | (SigExtra::RegexpReplaceCache { .. }, SigExtra::RegexpReplaceCache { .. })
             | (SigExtra::RegexpReplaceCache { .. }, SigExtra::None)
             | (SigExtra::None, SigExtra::RegexpReplaceCache { .. }) => true,
+            (SigExtra::Aes(a), SigExtra::Aes(b)) => a == b,
             _ => false,
         }
     }
@@ -597,6 +601,25 @@ impl BuiltinFunc {
         self.sig = sig;
         self.pb_code = sig.pb_code;
         self
+    }
+
+    /// Sets `SigExtra::Aes` on this `BuiltinFunc` (`*aesModeAttr`).
+    // glue: struct literal &builtinAes*Sig{bf, mode}
+    pub(crate) fn with_aes_mode(
+        mut self,
+        mode: crate::builtin_encryption::AesModeAttr,
+    ) -> BuiltinFunc {
+        self.extra = SigExtra::Aes(mode);
+        self
+    }
+
+    /// Returns the `AesModeAttr` carried by `builtinAes{Encrypt,Decrypt}{,IV}Sig`.
+    // glue: field accessor for *aesModeAttr
+    pub(crate) fn aes_mode(&self) -> Option<crate::builtin_encryption::AesModeAttr> {
+        match self.extra {
+            SigExtra::Aes(mode) => Some(mode),
+            _ => None,
+        }
     }
 
     /// A signature over `args` with the given derived type and collation (tests and the

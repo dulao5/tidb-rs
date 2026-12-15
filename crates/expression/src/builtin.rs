@@ -434,7 +434,8 @@ impl BuiltinFunc {
             | "builtinSetIntVarSig"
             | "builtinSetTimeVarSig"
             | "builtinSleepSig"
-            | "builtinTiDBCurrentTsoSig" => SessionVarsPropReader.required_optional_eval_props(),
+            | "builtinTiDBCurrentTsoSig"
+            | "builtinUncompressSig" => SessionVarsPropReader.required_optional_eval_props(),
             "builtinLockSig"
             | "builtinReleaseLockSig"
             | "builtinFreeLockSig"

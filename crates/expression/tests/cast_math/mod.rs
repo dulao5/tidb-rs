@@ -25,7 +25,7 @@ use tidb_sessionctx::exprstatic as es;
 use tidb_types::field_type::new_field_type;
 
 use super::cast_eval::{column, err_or_null, expr_of, input_of};
-use super::{ctx_of, ctx_of_with, dump, ex_err, ex_try, warns};
+use super::{ctx_of, ctx_of_with, dump, ex_err, ex_try, gs, warns};
 
 pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
     match op {
@@ -126,6 +126,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zmisc3a.go`.
         "misc3abuild" => super::cast_arith::exec("arbuild", p),
         "misc3aprop" => Some(misc3a_prop(p)),
+        // MISC3b (AES_ENCRYPT/AES_DECRYPT, ENCODE/DECODE, COMPRESS/UNCOMPRESS/UNCOMPRESSED_LENGTH; D08.9),
+        // `govec/domains/cast_zmisc3b.go`.
+        "misc3bbuild" => super::cast_arith::exec("arbuild", p),
+        "misc3bprop" => Some(misc3b_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -631,6 +635,173 @@ fn misc3a_prop(p: &[Value]) -> Value {
                 o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
                 if r.is_ok() {
                     o.insert("v".into(), column(&col, &tp, col.rows()));
+                }
+                Value::Object(o)
+            }),
+        );
+    }
+    Value::Object(m)
+}
+
+fn misc3b_prop_ctx(
+    ctx_raw: &Value,
+    block_mode: &str,
+    with_props: bool,
+    mem_limit: i64,
+) -> (super::Ctxs, Option<Arc<tidb_memory::Tracker>>) {
+    let mut extra = Vec::new();
+    let mut tracker = None;
+    if with_props {
+        let mut sv = StaticExprSessionVars::with_defaults();
+        if mem_limit != 0 {
+            let t = tidb_memory::tracker::new_tracker(100, mem_limit);
+            sv = sv.with_mem_tracker(Arc::clone(&t));
+            tracker = Some(t);
+        }
+        extra.push(es::with_optional_property(vec![Arc::new(
+            new_session_vars_provider(Arc::new(sv)),
+        )]));
+    }
+    let (_, ev) = ctx_of_with(ctx_raw, extra, None);
+    let mut expr_opts = vec![
+        es::with_eval_ctx(Arc::clone(&ev)),
+        es::with_charset(
+            tidb_base::mysql::DefaultCharset.to_owned(),
+            tidb_base::mysql::DefaultCollationName.to_owned(),
+        ),
+        es::with_default_collation_for_utf8mb4(tidb_base::mysql::DefaultCollationName.to_owned()),
+    ];
+    if !block_mode.is_empty() {
+        expr_opts.push(es::with_block_encryption_mode(block_mode.to_owned()));
+    }
+    let expr_ctx = es::new_expr_context(expr_opts);
+    ((expr_ctx, ev), tracker)
+}
+
+fn misc3b_compress_invariant(b: &[u8]) -> Value {
+    use std::io::Read as _;
+    if b.is_empty() {
+        return json!("");
+    }
+    if b.len() <= 4 {
+        return json!({"short": b.len()});
+    }
+    let hdr_len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let ends_dot = b.last() == Some(&b'.');
+    let mut dec = flate2::read::ZlibDecoder::new(&b[4..]);
+    let mut raw = Vec::new();
+    match dec.read_to_end(&mut raw) {
+        Ok(_) => json!({
+            "hdr_len": hdr_len,
+            "ends_dot": ends_dot,
+            "roundtrip": gs(&raw),
+        }),
+        Err(e) => json!({
+            "hdr_len": hdr_len,
+            "ends_dot": ends_dot,
+            "inflate_err": e.to_string(),
+        }),
+    }
+}
+
+fn misc3b_prop(p: &[Value]) -> Value {
+    let st = EvalState::new();
+    let variant = p[0].as_i64().unwrap();
+    let func_name = p[1].as_str().unwrap();
+    let block_mode = p[6].as_str().unwrap();
+    let with_props = p[7].as_bool().unwrap();
+    let mem_limit = p[8].as_i64().unwrap();
+
+    let (ctx_row, tracker_row) = misc3b_prop_ctx(&p[3], block_mode, with_props, mem_limit);
+    let ev_row = &ctx_row.1;
+    let (fts, input) = input_of(&p[4], &p[5], &Value::Null);
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let res = match variant {
+                0 => new_function_base(&*ctx_row.0, func_name, tp, args.clone()),
+                1 => new_function(&*ctx_row.0, func_name, tp, args.clone()),
+                _ => new_function_try_fold(&*ctx_row.0, func_name, tp, args.clone()),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let cloned: ExprRef = Arc::new((*e).clone());
+    m.insert("clone".into(), dump(&cloned));
+
+    let tp = e.get_type(&**ev_row).into_owned();
+    let et = tp.eval_type();
+    let (ctx_vec, tracker_vec) = misc3b_prop_ctx(&p[3], block_mode, with_props, mem_limit);
+    let ev_vec = &ctx_vec.1;
+
+    for (key, on, ev, expr, tracker) in [
+        ("row", false, ev_row, &e, tracker_row),
+        ("vec", true, ev_vec, &cloned, tracker_vec),
+    ] {
+        m.insert(
+            key.into(),
+            ex_try(|| {
+                let mut rpn = RpnState::default();
+                let mut col = rt::empty_column();
+                let r = eval_expr(&**ev, &st, &mut rpn, on, expr, et, &input, &mut col);
+                let mut o = Map::new();
+                o.insert("err".into(), err_or_null(&r));
+                o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                if r.is_ok() {
+                    if func_name == tidb_expression::ast_funcs::Compress {
+                        let mut vals = Vec::with_capacity(col.rows());
+                        for i in 0..col.rows() {
+                            if col.is_null(i) {
+                                vals.push(Value::Null);
+                                continue;
+                            }
+                            vals.push(misc3b_compress_invariant(col.get_bytes(i)));
+                        }
+                        o.insert("v".into(), Value::Array(vals));
+                    } else {
+                        o.insert("v".into(), column(&col, &tp, col.rows()));
+                    }
+                }
+                if let Some(t) = tracker {
+                    o.insert("mem_after".into(), json!(t.bytes_consumed()));
                 }
                 Value::Object(o)
             }),

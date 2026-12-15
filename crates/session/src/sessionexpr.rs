@@ -124,6 +124,7 @@ pub struct SessionView {
     table_ids: Arc<std::sync::Mutex<Vec<i64>>>,
     in_dml: bool,
     killer: Arc<SqlKiller>,
+    mem_tracker: Option<Arc<tidb_memory::Tracker>>,
     tidb_current_ts: u64,
 
     // The cells shared with the session variables.
@@ -185,6 +186,7 @@ impl SessionView {
             table_ids: sc.table_ids_handle(),
             in_dml: sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt,
             killer,
+            mem_tracker: sc.mem_tracker.clone(),
             tidb_current_ts: vars.state.txn_ctx.start_ts,
             user_vars: Arc::clone(&vars.state.user_vars),
             plan_cache_params: vars.state.plan_cache_params.share(),
@@ -281,6 +283,11 @@ impl ExprSessionVars for SessionView {
     // glue: N2 narrow interface over SessionView (lazy read via SharedGlobalVarAccessor)
     fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
         self.global_vars_accessor.get_global_sys_var(name)
+    }
+
+    // glue: N2 narrow interface over SessionView (for StmtCtx.MemTracker)
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
+        self.mem_tracker.clone()
     }
 }
 

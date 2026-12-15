@@ -63,6 +63,7 @@ pub mod constant;
 pub mod constant_fold;
 pub mod constant_propagation;
 pub mod context;
+pub mod encrypt;
 pub mod errors;
 pub mod eval;
 pub mod evaluator;
