@@ -265,6 +265,16 @@ impl ExprSessionVars for SessionView {
         }
         false
     }
+
+    // glue: N2 narrow interface over SessionView (offload SLEEP off Tokio async worker threads)
+    fn run_sleep_blocking(&self, f: &mut dyn FnMut() -> bool) -> bool {
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(f);
+        }
+        f()
+    }
 }
 
 /// ExprContext implements `ExprContext`

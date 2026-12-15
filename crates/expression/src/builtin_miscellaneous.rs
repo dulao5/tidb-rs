@@ -895,23 +895,25 @@ fn do_sleep(secs: f64, vars: &dyn ExprSessionVars) -> bool {
         return false;
     }
     let total = StdDuration::from_secs_f64(secs.min(1e15));
-    let start = Instant::now();
-    let tick = StdDuration::from_millis(10);
-    loop {
-        let elapsed = start.elapsed();
-        if elapsed >= total {
-            return false;
+    vars.run_sleep_blocking(&mut || {
+        let start = Instant::now();
+        let tick = StdDuration::from_millis(10);
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= total {
+                return false;
+            }
+            let rem = total - elapsed;
+            if rem <= tick {
+                std::thread::sleep(rem);
+                return false;
+            }
+            std::thread::sleep(tick);
+            if vars.handle_sleep_kill() {
+                return true;
+            }
         }
-        let rem = total - elapsed;
-        if rem <= tick {
-            std::thread::sleep(rem);
-            return false;
-        }
-        std::thread::sleep(tick);
-        if vars.handle_sleep_kill() {
-            return true;
-        }
-    }
+    })
 }
 
 /// `builtinSleepSig` (`ScalarFuncSig_Sleep` = 4551 via `distsql_builtin`, `pb_code = 0` from `getFunction`).

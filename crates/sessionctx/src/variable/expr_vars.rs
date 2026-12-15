@@ -72,6 +72,13 @@ pub trait ExprSessionVars {
     fn handle_sleep_kill(&self) -> bool {
         false
     }
+    /// Runs `f` off the async worker pool when supported by the host runtime (`SessionView`
+    /// uses `tokio::task::block_in_place` on multi-thread Tokio runtimes so concurrent
+    /// statements and `KILL` are never starved by `SLEEP()`).
+    // glue: N2 narrow interface method (for doSleep non-starving wait)
+    fn run_sleep_blocking(&self, f: &mut dyn FnMut() -> bool) -> bool {
+        f()
+    }
 }
 
 impl ExprSessionVars for SessionVars {
