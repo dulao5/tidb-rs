@@ -4989,3 +4989,211 @@ fn regexp_replace_cache_clone_reset() {
         }
     }
 }
+
+/// Ruling R83 (#1143, Rule 17 regression test): Go v8.5.8 `builtinInet6AtonSig.vecEvalString`
+/// (`pkg/expression/builtin_miscellaneous_vec.go:484-505`) reuses `resv6` across rows without
+/// zeroing `res[0..10]` when formatting an IPv4-mapped IPv6 row (`::ffff:...`), silently leaking
+/// the previous IPv6 row's high 10 bytes. Verify both row and vectorized paths return the clean
+/// zero-prefixed 16-byte mapped IPv6 address `[0; 10, 0xff, 0xff, a, b, c, d]`.
+#[test]
+fn r83_inet6_aton_vec_does_not_leak_prev_ipv6_prefix_into_mapped_row() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_flen(64);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+
+    let col0 = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+
+    let f = new_function_base(
+        &*ctx,
+        ast::Inet6Aton,
+        new_field_type(TypeUnspecified),
+        vec![col0],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[sft], 4);
+    chk.append_bytes(0, b"2001:db8::1");
+    chk.append_bytes(0, b"::ffff:1.2.3.4");
+    chk.append_bytes(0, b"fdfe::5a55:caff:fefa:9089");
+    chk.append_bytes(0, b"::ffff:0102:0304");
+
+    let expected_mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4];
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, vec_mode, &f, ETString, &chk, &mut out).unwrap();
+        assert_eq!(
+            out.get_bytes(0),
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            "vec_mode={vec_mode}"
+        );
+        assert_eq!(
+            out.get_bytes(1),
+            &expected_mapped,
+            "vec_mode={vec_mode}: mapped IPv6 must have clean zero prefix [0..10]"
+        );
+        assert_eq!(
+            out.get_bytes(3),
+            &expected_mapped,
+            "vec_mode={vec_mode}: hex mapped IPv6 must have clean zero prefix [0..10]"
+        );
+    }
+}
+
+/// Verifies `MISC2a` key contracts:
+/// - `INET_ATON` / `INET6_ATON` row-mode 1411 error (`"inet_aton"` / `"inet_aton6"`) vs vec-mode NULL
+/// - `IS_IPV4` / `IS_IPV4_COMPAT` / `IS_IPV4_MAPPED` / `IS_IPV6` return `0` (not NULL) on NULL input
+///   and `IS_IPV4` accepts leading zeros like Go's `isIPv4`
+/// - `ANY_VALUE` on `VectorFloat32` is non-vectorized (`novec`) with `pb_code = 5144`.
+#[test]
+fn misc2a_any_value_and_inet_row_vec_parity() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::{ETInt, ETString, ETVectorFloat32};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::vector::parse_vector_float32;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_flen(64);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    let col0 = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+
+    // 1. INET_ATON & INET6_ATON: row errors with 1411, vec returns NULL.
+    let mut bad_chk = new_chunk_with_capacity(&[sft.clone()], 2);
+    bad_chk.append_bytes(0, b"127.0.0.1");
+    bad_chk.append_bytes(0, b"bad");
+
+    for (fn_name, et, err_fn) in [
+        (ast::InetAton, ETInt, "inet_aton"),
+        (ast::Inet6Aton, ETString, "inet_aton6"),
+    ] {
+        let f = new_function_base(
+            &*ctx,
+            fn_name,
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&col0)],
+        )
+        .unwrap();
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let row_err = eval_expr(&*ev, &st, &mut rpn, false, &f, et, &bad_chk, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            row_err.contains("1411") && row_err.contains(err_fn),
+            "{fn_name}: unexpected row err: {row_err}"
+        );
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, true, &f, et, &bad_chk, &mut out).unwrap();
+        assert!(!out.is_null(0));
+        assert!(out.is_null(1), "{fn_name}: vec mode must return NULL");
+    }
+
+    // 2. IS_IPV4 / IS_IPV6 / IS_IPV4_COMPAT / IS_IPV4_MAPPED: NULL -> 0 (not NULL); IS_IPV4 leading zeros -> 1.
+    let mut ip_chk = new_chunk_with_capacity(&[sft], 3);
+    ip_chk.append_null(0);
+    ip_chk.append_bytes(0, b"01.02.03.04");
+    ip_chk.append_bytes(0, b"::ffff:1.2.3.4");
+    for (fn_name, expected) in [
+        (ast::IsIPv4, [0i64, 1, 0]),
+        (ast::IsIPv6, [0i64, 0, 1]),
+        (ast::IsIPv4Compat, [0i64, 0, 0]),
+        (ast::IsIPv4Mapped, [0i64, 0, 0]),
+    ] {
+        let f = new_function_base(
+            &*ctx,
+            fn_name,
+            new_field_type(TypeUnspecified),
+            vec![Arc::clone(&col0)],
+        )
+        .unwrap();
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_mode, &f, ETInt, &ip_chk, &mut out).unwrap();
+            for (i, want) in expected.iter().enumerate() {
+                assert!(!out.is_null(i), "{fn_name} row {i} must not be NULL");
+                assert_eq!(out.get_int64(i), *want, "{fn_name} row {i} vec={vec_mode}");
+            }
+        }
+    }
+
+    // 3. ANY_VALUE(VECTOR) is non-vectorized (novec) with pb_code = 5144.
+    let vft = new_field_type(tidb_base::mysql::TypeTiDBVectorFloat32);
+    let vcol = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(vft.clone()),
+        index: 0,
+        unique_id: 2,
+        ..Default::default()
+    }));
+    let vf = new_function_base(
+        &*ctx,
+        ast::AnyValue,
+        new_field_type(TypeUnspecified),
+        vec![vcol],
+    )
+    .unwrap();
+    assert!(!vf.vectorized());
+    let Expr::ScalarFunction(ref sf) = *vf else {
+        panic!("expected ScalarFunction");
+    };
+    assert_eq!(sf.function.pb_code(), 5144);
+    let mut vchk = new_chunk_with_capacity(&[vft], 2);
+    vchk.append_vector_float32(0, &parse_vector_float32(b"[1,2.5]").unwrap());
+    vchk.append_null(0);
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(
+        &*ev,
+        &st,
+        &mut rpn,
+        true,
+        &vf,
+        ETVectorFloat32,
+        &vchk,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.get_vector_float32(0).string(), "[1,2.5]");
+    assert!(out.is_null(1));
+}

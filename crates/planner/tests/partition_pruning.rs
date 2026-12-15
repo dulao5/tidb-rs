@@ -712,7 +712,7 @@ fn range_columns_ci_collation_and_deferred_blocked_explain() {
         false,
         Some(PartitionInfo {
             type_: PartitionTypeRange,
-            expr: "inet_aton(`ts`)".to_owned(),
+            expr: "bit_count(`ts`)".to_owned(),
             enable: true,
             num: 2,
             definitions: Some(vec![

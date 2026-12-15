@@ -34,6 +34,7 @@ pub mod builtin_info;
 pub mod builtin_json;
 pub mod builtin_like;
 pub mod builtin_math;
+pub mod builtin_miscellaneous;
 pub mod builtin_op;
 pub mod builtin_other;
 pub mod builtin_regexp;

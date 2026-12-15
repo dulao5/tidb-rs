@@ -413,6 +413,36 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_json::JSON_ARRAY_APPEND_CLASS,
     ),
     (
+        ast::AnyValue,
+        &crate::builtin_miscellaneous::ANY_VALUE_CLASS,
+    ),
+    (
+        ast::InetAton,
+        &crate::builtin_miscellaneous::INET_ATON_CLASS,
+    ),
+    (
+        ast::InetNtoa,
+        &crate::builtin_miscellaneous::INET_NTOA_CLASS,
+    ),
+    (
+        ast::Inet6Aton,
+        &crate::builtin_miscellaneous::INET6_ATON_CLASS,
+    ),
+    (
+        ast::Inet6Ntoa,
+        &crate::builtin_miscellaneous::INET6_NTOA_CLASS,
+    ),
+    (ast::IsIPv4, &crate::builtin_miscellaneous::IS_IPV4_CLASS),
+    (
+        ast::IsIPv4Compat,
+        &crate::builtin_miscellaneous::IS_IPV4_COMPAT_CLASS,
+    ),
+    (
+        ast::IsIPv4Mapped,
+        &crate::builtin_miscellaneous::IS_IPV4_MAPPED_CLASS,
+    ),
+    (ast::IsIPv6, &crate::builtin_miscellaneous::IS_IPV6_CLASS),
+    (
         ast::JSONArrayInsert,
         &crate::builtin_json::JSON_ARRAY_INSERT_CLASS,
     ),
