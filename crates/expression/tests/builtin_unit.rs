@@ -5197,3 +5197,309 @@ fn misc2a_any_value_and_inet_row_vec_parity() {
     assert_eq!(out.get_vector_float32(0).string(), "[1,2.5]");
     assert!(out.is_null(1));
 }
+
+#[test]
+fn misc2b_sleep_kill_short_circuit_and_reset() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_base::contextutil::WarnHandler as _;
+    use tidb_base::mysql::{TypeDouble, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::expropt::new_session_vars_provider;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::stmtctx::{StmtCacheKey, StmtCacheValue};
+    use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
+    use tidb_sessionctx::variable::uservars::{UserVars, new_user_vars};
+    use tidb_types::field_type::new_field_type;
+
+    struct MockSleepVars {
+        uv: Arc<UserVars>,
+        killed: Arc<AtomicBool>,
+        reset_on_kill: bool,
+    }
+
+    impl ExprSessionVars for MockSleepVars {
+        fn prev_last_insert_id(&self) -> u64 {
+            0
+        }
+        fn prev_affected_rows(&self) -> i64 {
+            0
+        }
+        fn set_last_insert_id(&self, _insert_id: u64) {}
+        fn user_vars(&self) -> Arc<UserVars> {
+            Arc::clone(&self.uv)
+        }
+        fn get_system_var(&self, _name: &str) -> (String, bool) {
+            (String::new(), false)
+        }
+        fn get_charset_info(&self) -> (String, String) {
+            ("utf8mb4".to_owned(), "utf8mb4_bin".to_owned())
+        }
+        fn get_or_store_stmt_cache(
+            &self,
+            _key: StmtCacheKey,
+            value: StmtCacheValue,
+        ) -> StmtCacheValue {
+            value
+        }
+        fn handle_sleep_kill(&self) -> bool {
+            if self.killed.load(Ordering::SeqCst) {
+                if self.reset_on_kill {
+                    self.killed.store(false, Ordering::SeqCst);
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
+    //    and resets the kill signal when `reset_on_kill` is true.
+    let killed = Arc::new(AtomicBool::new(true));
+    let vars = Arc::new(MockSleepVars {
+        uv: new_user_vars(),
+        killed: Arc::clone(&killed),
+        reset_on_kill: true,
+    });
+    let ev = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+        new_session_vars_provider(vars),
+    )])]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let rft = new_field_type(TypeDouble);
+    let rcol = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(rft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+    let f = new_function_base(
+        &*ctx,
+        ast::Sleep,
+        new_field_type(TypeUnspecified),
+        vec![rcol],
+    )
+    .unwrap();
+    let mut chk = new_chunk_with_capacity(std::slice::from_ref(&rft), 3);
+    chk.append_float64(0, 0.0); // secs <= 0 returns 0 immediately without checking killer
+    chk.append_float64(0, 2.0); // killed at first 10ms tick -> fills rows 1..3 with 1
+    chk.append_float64(0, 2.0); // skipped by vectorized short-circuit!
+
+    let t0 = std::time::Instant::now();
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(&*ev, &st, &mut rpn, true, &f, ETInt, &chk, &mut out).unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "killed SLEEP must return promptly, elapsed={:?}",
+        t0.elapsed()
+    );
+    assert_eq!(out.get_int64(0), 0);
+    assert_eq!(out.get_int64(1), 1);
+    assert_eq!(out.get_int64(2), 1);
+    assert!(
+        !killed.load(Ordering::SeqCst),
+        "reset_on_kill=true must reset kill flag"
+    );
+
+    // 2. When `reset_on_kill` is false (e.g. DML / touches tables), kill flag stays set.
+    let killed2 = Arc::new(AtomicBool::new(true));
+    let vars2 = Arc::new(MockSleepVars {
+        uv: new_user_vars(),
+        killed: Arc::clone(&killed2),
+        reset_on_kill: false,
+    });
+    let ev2 = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+        new_session_vars_provider(vars2),
+    )])]);
+    let mut chk2 = new_chunk_with_capacity(&[rft], 1);
+    chk2.append_float64(0, 2.0);
+    let mut rpn2 = RpnState::default();
+    let mut out2 = rt::empty_column();
+    eval_expr(&*ev2, &st, &mut rpn2, false, &f, ETInt, &chk2, &mut out2).unwrap();
+    assert_eq!(out2.get_int64(0), 1);
+    assert!(
+        killed2.load(Ordering::SeqCst),
+        "reset_on_kill=false must keep kill flag set"
+    );
+
+    // 3. SLEEP(NaN) returns 0 with no error or warning in both row and vectorized modes,
+    //    matching Go `isNull || val < 0` (false for NaN) and `doSleep`.
+    let vars3 = Arc::new(MockSleepVars {
+        uv: new_user_vars(),
+        killed: Arc::new(AtomicBool::new(false)),
+        reset_on_kill: true,
+    });
+    let ev3 = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+        new_session_vars_provider(vars3),
+    )])]);
+    let mut chk_nan = new_chunk_with_capacity(std::slice::from_ref(&new_field_type(TypeDouble)), 1);
+    chk_nan.append_float64(0, f64::NAN);
+    for vec_mode in [false, true] {
+        let mut rpn_nan = RpnState::default();
+        let mut out_nan = rt::empty_column();
+        eval_expr(
+            &*ev3,
+            &st,
+            &mut rpn_nan,
+            vec_mode,
+            &f,
+            ETInt,
+            &chk_nan,
+            &mut out_nan,
+        )
+        .unwrap();
+        assert_eq!(out_nan.get_int64(0), 0, "vec_mode={vec_mode}");
+        assert_eq!(ev3.warning_count(), 0, "vec_mode={vec_mode}");
+    }
+
+    // 4. SLEEP(+Inf) rejects with errIncorrectArgs (1210) in both row and vectorized modes.
+    let mut chk_inf = new_chunk_with_capacity(std::slice::from_ref(&new_field_type(TypeDouble)), 1);
+    chk_inf.append_float64(0, f64::INFINITY);
+    for vec_mode in [false, true] {
+        let mut rpn_inf = RpnState::default();
+        let mut out_inf = rt::empty_column();
+        let err = eval_expr(
+            &*ev3,
+            &st,
+            &mut rpn_inf,
+            vec_mode,
+            &f,
+            ETInt,
+            &chk_inf,
+            &mut out_inf,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), 1210, "vec_mode={vec_mode}: {err}");
+    }
+}
+
+#[test]
+fn misc2b_uuid_vitess_shard_and_name_const_edge_cases() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::{ETInt, ETString};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    // 1. Known Go test vectors: VITESS_HASH(1) and TIDB_SHARD("abc") == 167.
+    let vh = new_function_base(
+        &*ctx,
+        ast::VitessHash,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(1),
+            new_field_type(TypeLonglong),
+        )))],
+    )
+    .unwrap();
+    let mut chk0 = new_chunk_with_capacity::<tidb_parser::types::FieldType>(&[], 1);
+    chk0.set_num_virtual_rows(1);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, vec_mode, &vh, ETInt, &chk0, &mut out).unwrap();
+        assert_eq!(out.get_uint64(0), 0x166b_40b4_4aba_4bd6);
+    }
+
+    let ts = new_function_base(
+        &*ctx,
+        ast::TiDBShard,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(0),
+            new_field_type(TypeLonglong),
+        )))],
+    )
+    .unwrap();
+    assert!(!ts.vectorized());
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(&*ev, &st, &mut rpn, false, &ts, ETInt, &chk0, &mut out).unwrap();
+    assert_eq!(out.get_int64(0), 167);
+
+    // 2. NAME_CONST ignores failing args[0] in BOTH row and vector modes.
+    let bad_arg0 = new_function_base(
+        &*ctx,
+        ast::UUIDToBin,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_string_datum("not-a-uuid".to_owned()),
+            new_field_type(TypeVarString),
+        )))],
+    )
+    .unwrap();
+    let nc = new_function_base(
+        &*ctx,
+        ast::NameConst,
+        new_field_type(TypeUnspecified),
+        vec![
+            bad_arg0,
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(42),
+                new_field_type(TypeLonglong),
+            ))),
+        ],
+    )
+    .unwrap();
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, vec_mode, &nc, ETInt, &chk0, &mut out).unwrap();
+        assert_eq!(out.get_int64(0), 42, "vec={vec_mode}");
+    }
+
+    // 3. UUID_TO_BIN row vs vec args[1] evaluation order matches Go:
+    //    When args[0] is NULL, row mode returns NULL without evaluating failing args[1],
+    //    while vector mode evaluates args[1] upfront and returns the error.
+    let sft = new_field_type(TypeVarString);
+    let scol = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+    let failing_flag = new_function_base(
+        &*ctx,
+        ast::InetAton,
+        new_field_type(TypeUnspecified),
+        vec![Arc::new(Expr::Constant(Constant::new(
+            new_string_datum("not-an-ip".to_owned()),
+            new_field_type(TypeVarString),
+        )))],
+    )
+    .unwrap();
+    let u2b = new_function_base(
+        &*ctx,
+        ast::UUIDToBin,
+        new_field_type(TypeUnspecified),
+        vec![scol, failing_flag],
+    )
+    .unwrap();
+    let mut nchk = new_chunk_with_capacity(&[sft], 1);
+    nchk.append_null(0);
+    // Row mode: short-circuits on NULL args[0] -> Ok(NULL)
+    let mut rpn = RpnState::default();
+    let mut out = rt::empty_column();
+    eval_expr(&*ev, &st, &mut rpn, false, &u2b, ETString, &nchk, &mut out).unwrap();
+    assert!(out.is_null(0));
+}

@@ -46,6 +46,7 @@ use tidb_base::contextutil::{PlanCacheTracker, SQLWarn, WarnAppender, WarnHandle
 use tidb_base::gostd::time::{Location, Time};
 use tidb_base::mysql::{PrivilegeType, SQLMode};
 use tidb_kv::kv::Storage;
+use tidb_memory::sqlkiller::SqlKiller;
 use tidb_sessionctx::errctx;
 use tidb_sessionctx::exprctx::{
     BuildContext, EvalContext as EvalContextTrait, EvalContextRef, ExprContext as ExprContextTrait,
@@ -120,6 +121,9 @@ pub struct SessionView {
     plan_cache_tracker: Arc<PlanCacheTracker>,
     stale_tso: StaleTSOSource,
     stmt_cache: Arc<std::sync::Mutex<StmtCache>>,
+    table_ids: Arc<std::sync::Mutex<Vec<i64>>>,
+    in_dml: bool,
+    killer: Arc<SqlKiller>,
     tidb_current_ts: u64,
 
     // The cells shared with the session variables.
@@ -145,6 +149,7 @@ impl SessionView {
         store: Arc<dyn Storage>,
         info_schema: InfoSchemaRef,
         domain_info_schema: InfoSchemaRef,
+        killer: Arc<SqlKiller>,
     ) -> SessionView {
         let sc = vars.stmt_ctx();
         let (timestamp, found) = vars.get_system_var(Timestamp);
@@ -176,6 +181,9 @@ impl SessionView {
             plan_cache_tracker: Arc::clone(&sc.plan_cache_tracker),
             stale_tso: sc.stale_tso_source(),
             stmt_cache: sc.stmt_cache_handle(),
+            table_ids: sc.table_ids_handle(),
+            in_dml: sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt,
+            killer,
             tidb_current_ts: vars.state.txn_ctx.start_ts,
             user_vars: Arc::clone(&vars.state.user_vars),
             plan_cache_params: vars.state.plan_cache_params.share(),
@@ -240,6 +248,22 @@ impl ExprSessionVars for SessionView {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_store(key, value)
+    }
+
+    // glue: N2 narrow interface over SessionView (for doSleep)
+    fn handle_sleep_kill(&self) -> bool {
+        if self.killer.handle_signal().is_err() {
+            let no_tables = self
+                .table_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if no_tables && !self.in_dml {
+                self.killer.reset();
+            }
+            return true;
+        }
+        false
     }
 }
 

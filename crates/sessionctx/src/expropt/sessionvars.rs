@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tidb_base::Error;
+use tidb_memory::sqlkiller::SqlKiller;
 
 use super::optional::{RequireOptionalEvalProps, get_prop_provider};
 use crate::exprctx::{
@@ -83,6 +84,8 @@ pub struct StaticExprSessionVars {
     last_insert_id: AtomicU64,
     tidb_current_ts: String,
     stmt_cache: Mutex<StmtCache>,
+    sql_killer: Option<Arc<SqlKiller>>,
+    reset_sleep_kill: bool,
 }
 
 impl StaticExprSessionVars {
@@ -100,6 +103,8 @@ impl StaticExprSessionVars {
             last_insert_id: AtomicU64::new(0),
             tidb_current_ts: "0".to_owned(),
             stmt_cache: Mutex::new(StmtCache::default()),
+            sql_killer: None,
+            reset_sleep_kill: true,
         }
     }
 
@@ -117,6 +122,14 @@ impl StaticExprSessionVars {
     // glue: builder helper for tests and govec
     pub fn with_tidb_current_ts(mut self, ts: impl Into<String>) -> Self {
         self.tidb_current_ts = ts.into();
+        self
+    }
+
+    /// Attaches a `SqlKiller` for `SLEEP()` kill-signal handling (and whether a kill resets it).
+    // glue: builder helper for tests
+    pub fn with_sql_killer(mut self, killer: Arc<SqlKiller>, reset_on_kill: bool) -> Self {
+        self.sql_killer = Some(killer);
+        self.reset_sleep_kill = reset_on_kill;
         self
     }
 }
@@ -161,5 +174,18 @@ impl ExprSessionVars for StaticExprSessionVars {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_store(key, value)
+    }
+
+    // glue: N2 narrow interface (for doSleep)
+    fn handle_sleep_kill(&self) -> bool {
+        if let Some(killer) = &self.sql_killer
+            && killer.handle_signal().is_err()
+        {
+            if self.reset_sleep_kill {
+                killer.reset();
+            }
+            return true;
+        }
+        false
     }
 }

@@ -945,6 +945,7 @@ impl SessCtx {
             Arc::clone(&self.store),
             self.get_info_schema(),
             self.get_domain_info_schema(),
+            Arc::clone(&self.killer),
         ))
     }
 
@@ -2187,6 +2188,7 @@ impl SessionContext for SessionCore {
         let store = Arc::clone(&self.sctx.store);
         let info_schema = self.sctx.get_info_schema();
         let dom_is = self.sctx.get_domain_info_schema();
+        let killer = Arc::clone(&self.sctx.killer);
         let refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn = Arc::new(
             move |vars: &tidb_sessionctx::variable::session::SessionVars| {
                 crate::sessionexpr::new_expr_context(crate::sessionexpr::SessionView::new(
@@ -2195,6 +2197,7 @@ impl SessionContext for SessionCore {
                     Arc::clone(&store),
                     Arc::clone(&info_schema),
                     Arc::clone(&dom_is),
+                    Arc::clone(&killer),
                 )) as tidb_sessionctx::exprctx::ExprContextRef
             },
         );
@@ -3605,7 +3608,8 @@ impl Session {
                         // Re-planning re-evaluates any dual subquery planned before the first KV
                         // subquery; this stays semantically identical to Go because the router
                         // precheck keeps side-effecting expressions (`@var := ...`, `sleep`,
-                        // `nextval`) and `@@tidb_current_ts`+subquery off the new stack.
+                        // `get_lock`/`release_lock`/`release_all_locks`, `nextval`) in subqueries
+                        // and `@@tidb_current_ts`+subquery off the new stack.
                         subquery_read_ts_resolved = true;
                         let ts = match self.core.get_stmt_read_ts().await {
                             Ok(ts) => ts,

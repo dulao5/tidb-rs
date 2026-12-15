@@ -4,19 +4,27 @@
 //! the original and the clone one after the other (RAND's MysqlRng is shared by the clone,
 //! D08.1 T6c (b)); "gomath" calls `tidb_base::gostd::math` on float64 bit patterns.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value, json};
 use tidb_base::contextutil::WarnHandler;
+use tidb_base::dbterror::ClassExecutor;
+use tidb_base::errno;
 use tidb_base::gostd::math as gm;
 use tidb_expression::eval::{RpnState, rt};
 use tidb_expression::expression::eval_expr;
-use tidb_expression::scalar_function::{new_function, new_function_base};
+use tidb_expression::scalar_function::{new_function, new_function_base, new_function_try_fold};
 use tidb_expression::*;
+use tidb_sessionctx::expropt::{
+    AdvisoryLockContext, StaticExprSessionVars, new_advisory_lock_prop_provider,
+    new_session_vars_provider,
+};
+use tidb_sessionctx::exprstatic as es;
 use tidb_types::field_type::new_field_type;
 
 use super::cast_eval::{column, err_or_null, expr_of, input_of};
-use super::{ctx_of, dump, ex_err, ex_try, warns};
+use super::{ctx_of, ctx_of_with, dump, ex_err, ex_try, warns};
 
 pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
     match op {
@@ -110,6 +118,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // MISC2a (ANY_VALUE + INET*/IS_IPV*; D08.9), `govec/domains/cast_zmisc2a.go`: batch 1's
         // "arbuild" under its own op name; their clones are "mathclone" records.
         "misc2abuild" => super::cast_arith::exec("arbuild", p),
+        // MISC2b (remaining builtin_miscellaneous; D08.9), `govec/domains/cast_zmisc2b.go`.
+        "misc2bbuild" => super::cast_arith::exec("arbuild", p),
+        "misc2bprop" => Some(misc2b_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -227,4 +238,243 @@ fn go_math(p: &[Value]) -> Value {
         "ldexp" => bits(gm::ldexp(x, yb as i64)),
         f => panic!("gomath {f}"),
     }
+}
+
+// ---------------------------------------------------------------- MISC2b optional-prop & UUID replay
+
+const MISC2B_SELF_CONN_ID: u64 = 42;
+
+static MISC2B_ERR_LOCK_WAIT_TIMEOUT: LazyLock<tidb_base::Error> = LazyLock::new(|| {
+    ClassExecutor
+        .0
+        .synthesize(errno::ErrLockWaitTimeout, "Lock wait timeout exceeded")
+});
+static MISC2B_ERR_LOCK_DEADLOCK: LazyLock<tidb_base::Error> = LazyLock::new(|| {
+    ClassExecutor
+        .0
+        .synthesize(errno::ErrLockDeadlock, "Deadlock found")
+});
+
+struct Misc2bMockLockCtx {
+    held: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Misc2bMockLockCtx {
+    fn from_seed(seed_raw: &Value) -> Self {
+        let mut held = BTreeMap::new();
+        if let Some(entries) = seed_raw.as_array() {
+            for e in entries {
+                let a = e.as_array().unwrap();
+                held.insert(a[0].as_str().unwrap().to_owned(), a[1].as_u64().unwrap());
+            }
+        }
+        Self {
+            held: Mutex::new(held),
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let guard = self.held.lock().unwrap();
+        Value::Array(guard.iter().map(|(k, v)| json!([k, v])).collect())
+    }
+}
+
+impl AdvisoryLockContext for Misc2bMockLockCtx {
+    fn get_advisory_lock(&self, name: &str, _timeout: i64) -> Result<(), tidb_base::Error> {
+        if name == "__timeout__" {
+            return Err(MISC2B_ERR_LOCK_WAIT_TIMEOUT.clone());
+        }
+        if name == "__deadlock__" {
+            return Err(MISC2B_ERR_LOCK_DEADLOCK.clone());
+        }
+        let mut guard = self.held.lock().unwrap();
+        if let Some(&owner) = guard.get(name)
+            && owner != MISC2B_SELF_CONN_ID
+        {
+            return Err(MISC2B_ERR_LOCK_WAIT_TIMEOUT.clone());
+        }
+        guard.insert(name.to_owned(), MISC2B_SELF_CONN_ID);
+        Ok(())
+    }
+
+    fn is_used_advisory_lock(&self, name: &str) -> u64 {
+        self.held.lock().unwrap().get(name).copied().unwrap_or(0)
+    }
+
+    fn release_advisory_lock(&self, name: &str) -> bool {
+        let mut guard = self.held.lock().unwrap();
+        if guard.get(name).copied() == Some(MISC2B_SELF_CONN_ID) {
+            guard.remove(name);
+            return true;
+        }
+        false
+    }
+
+    fn release_all_advisory_locks(&self) -> i64 {
+        let mut guard = self.held.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|_, owner| *owner != MISC2B_SELF_CONN_ID);
+        (before - guard.len()) as i64
+    }
+}
+
+fn misc2b_prop_ctx(
+    ctx_raw: &Value,
+    seed_raw: &Value,
+    with_props: bool,
+) -> (super::Ctxs, Option<Arc<Misc2bMockLockCtx>>) {
+    if !with_props {
+        return (ctx_of(ctx_raw), None);
+    }
+    let sv = Arc::new(StaticExprSessionVars::with_defaults());
+    let locks = Arc::new(Misc2bMockLockCtx::from_seed(seed_raw));
+    let extra = vec![es::with_optional_property(vec![
+        Arc::new(new_session_vars_provider(sv)),
+        Arc::new(new_advisory_lock_prop_provider(
+            Arc::clone(&locks) as Arc<dyn AdvisoryLockContext>
+        )),
+    ])];
+    (ctx_of_with(ctx_raw, extra, None), Some(locks))
+}
+
+fn misc2b_uuid_shape(bytes: &[u8]) -> Value {
+    let valid_chars = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+            }
+        });
+    let v1 = bytes.len() == 36 && bytes[14] == b'1';
+    let rfc_variant = bytes.len() == 36 && matches!(bytes[19], b'8' | b'9' | b'a' | b'b');
+    json!([bytes.len(), valid_chars, v1, rfc_variant])
+}
+
+fn misc2b_prop(p: &[Value]) -> Value {
+    let st = EvalState::new();
+    let variant = p[0].as_i64().unwrap();
+    let func_name = p[1].as_str().unwrap();
+    let with_props = p[7].as_bool().unwrap();
+
+    let (ctx_row, locks_row) = misc2b_prop_ctx(&p[3], &p[6], with_props);
+    let ev_row = &ctx_row.1;
+    let (fts, input) = input_of(&p[4], &p[5], &Value::Null);
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let res = match variant {
+                0 => new_function_base(&*ctx_row.0, func_name, tp, args.clone()),
+                1 => new_function(&*ctx_row.0, func_name, tp, args.clone()),
+                _ => new_function_try_fold(&*ctx_row.0, func_name, tp, args.clone()),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let cloned: ExprRef = Arc::new((*e).clone());
+    m.insert("clone".into(), dump(&cloned));
+
+    let tp = e.get_type(&**ev_row).into_owned();
+    let et = tp.eval_type();
+    let (ctx_vec, locks_vec) = misc2b_prop_ctx(&p[3], &p[6], with_props);
+    let ev_vec = &ctx_vec.1;
+
+    if func_name == tidb_expression::ast_funcs::UUID {
+        for (key, on, ev, expr) in [("row", false, ev_row, &e), ("vec", true, ev_vec, &cloned)] {
+            m.insert(
+                key.into(),
+                ex_try(|| {
+                    let mut rpn = RpnState::default();
+                    let mut col = rt::empty_column();
+                    let r = eval_expr(&**ev, &st, &mut rpn, on, expr, et, &input, &mut col);
+                    let mut o = Map::new();
+                    o.insert("err".into(), err_or_null(&r));
+                    o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                    if r.is_ok() {
+                        let mut shapes = Vec::with_capacity(col.rows());
+                        let mut seen = HashSet::new();
+                        let mut all_distinct = true;
+                        for i in 0..col.rows() {
+                            if col.is_null(i) {
+                                shapes.push(Value::Null);
+                                continue;
+                            }
+                            let b = col.get_bytes(i).to_vec();
+                            if !seen.insert(b.clone()) {
+                                all_distinct = false;
+                            }
+                            shapes.push(misc2b_uuid_shape(&b));
+                        }
+                        o.insert("shapes".into(), Value::Array(shapes));
+                        o.insert("distinct".into(), Value::Bool(all_distinct));
+                    }
+                    Value::Object(o)
+                }),
+            );
+        }
+        return Value::Object(m);
+    }
+
+    for (key, on, ev, expr, locks) in [
+        ("row", false, ev_row, &e, locks_row),
+        ("vec", true, ev_vec, &cloned, locks_vec),
+    ] {
+        m.insert(
+            key.into(),
+            ex_try(|| {
+                let mut rpn = RpnState::default();
+                let mut col = rt::empty_column();
+                let r = eval_expr(&**ev, &st, &mut rpn, on, expr, et, &input, &mut col);
+                let mut o = Map::new();
+                o.insert("err".into(), err_or_null(&r));
+                o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                if r.is_ok() {
+                    o.insert("v".into(), column(&col, &tp, col.rows()));
+                }
+                if let Some(lk) = locks {
+                    o.insert("locks".into(), lk.snapshot());
+                }
+                Value::Object(o)
+            }),
+        );
+    }
+    Value::Object(m)
 }

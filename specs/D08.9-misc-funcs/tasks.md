@@ -15,8 +15,8 @@
 
 | # | 任务 | 块 | Go 函数数 | PB 桩变化 | 替换 PoC | 完成条件 | 状态 |
 |---|---|---|---:|---|---|---|---|
-| MISC2a | `builtin_miscellaneous` 纯函数：`ANY_VALUE`（8 类型）+ IPv4/IPv6 族 8 函数（`INET_ATON`/`INET_NTOA`/`INET6_ATON`/`INET6_NTOA`/`IS_IPV4`/`IS_IPV4_COMPAT`/`IS_IPV4_MAPPED`/`IS_IPV6`） | D08.9、D08.3 | 72 | `-16`（`41 → 25`） | none | 72 函数 `converge` 100%；登记裁定 `R83`（`#1143`，修复 Go `INET6_ATON` `vecEvalString` `resv6` 脏缓冲污染，配 Rule 17 前/后测试与定向 govec 过滤）；更新 `distsql_builtin.rs`（`25`）及 `partition_{table,pruning}.rs` 哨兵；govec `cast` `misc2abuild`+`mathclone` 0 差异；独立 `pro` 审计 + 隔离 strict 模式 E2E | 进行中 |
-| MISC2b | `builtin_miscellaneous` 剩余：`UUID*`/`IS_UUID`、`TIDB_SHARD`（解堵 `govec_rangerbuild` 全部 21 条）、`VITESS_HASH`、`TIDB_ROW_CHECKSUM`、`NAME_CONST`、`DEFAULT`、`SLEEP`/Lock/`MASTER_POS_WAIT` | D08.9、D08.3 | 92 | `-4`（`25 → 21`） | none | 92 函数 `converge` 100%；解堵 `govec_rangerbuild` 全部 `shard.add:D08.9` | 计划中 |
+| MISC2a | `builtin_miscellaneous` 纯函数：`ANY_VALUE`（8 类型）+ IPv4/IPv6 族 8 函数（`INET_ATON`/`INET_NTOA`/`INET6_ATON`/`INET6_NTOA`/`IS_IPV4`/`IS_IPV4_COMPAT`/`IS_IPV4_MAPPED`/`IS_IPV6`） | D08.9、D08.3 | 72 | `-16`（`41 → 25`） | none | 72 函数 `converge` 100%；登记裁定 `R83`（`#1143`，修复 Go `INET6_ATON` `vecEvalString` `resv6` 脏缓冲污染，配 Rule 17 前/后测试与定向 govec 过滤）；更新 `distsql_builtin.rs`（`25`）及 `partition_{table,pruning}.rs` 哨兵；govec `cast` `misc2abuild`+`mathclone` 0 差异；独立 `pro` 审计 + 隔离 strict 模式 E2E | 已完成（#1144） |
+| MISC2b | `builtin_miscellaneous` 剩余：`UUID*`/`IS_UUID`、`TIDB_SHARD`（解堵 `govec_rangerbuild` 全部 21 条）、`VITESS_HASH`、`TIDB_ROW_CHECKSUM`、`NAME_CONST`、`DEFAULT`、`SLEEP`/Lock/`MASTER_POS_WAIT` | D08.9、D08.3 | 92 | `-4`（`25 → 21`） | none | 92 函数 `converge` 100%（整个 `builtin_miscellaneous` 164/164、0 豁免）；解堵 `govec_rangerbuild` 全部 21 条 `shard.add:D08.9`；`govec_{findbest,optdriver,selectbuild}` `D08.9` 归零；更新 `distsql_builtin.rs`（`21`）与 `slow_log.rs` 哨兵；govec `cast` `misc2bbuild`+`misc2bprop`+`mathclone` 0 差异；独立 `pro` 审计 + 隔离 strict 模式 E2E | 进行中 |
 | MISC3 | `builtin_encryption` 加密与压缩族（`MD5`/`SHA1`/`SHA2`/`SM3`/`PASSWORD`/`AES_*`/`COMPRESS`/`UNCOMPRESS`/`RANDOM_BYTES` 等） | D08.9、D08.3 | 91 | `-8`（`21 → 13`） | none | 91 函数 `converge` 100% | 计划中 |
 | MISC4 | `builtin_other` 剩余（`IN(JSON)`/`IN(VECTOR)`、`BIT_COUNT`、`GET_PARAM`、`VALUES*`）+ `builtin_grouping`（`GROUPING`） | D08.9、D08.3 | 72 | `-3`（`13 → 10`） | none | 72 函数 `converge` 100%；清理 `builtin_other.rs` 边界桩 | 计划中 |
 | MISC5a/5b | `builtin_info` 剩余 + `helper.go` + `P1-1`/`P1-2` + `D08.9` 整块收口 | D08.9、D08.3 | 136 | `-10`（`10 → 0`） | none | `D08.9` 679/679 收口，`D08.3-1` PB 桩清零，`blocks_done.tsv` 登记 `D08.9` | 计划中 |
@@ -32,7 +32,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 从 D08.3 继承
 
-- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 70 个 pb code 是边界桩（`In{Int,Real,Decimal,String,Time,Duration}` 6 个已随 #712 移植，`CaseWhen{Int,Real,Decimal,String,Time,Duration,Json}` 7 个已随 #713 移植，`GetVar`/`SetVar` 2 个已随 #942 移植，剩 55 个，含 `InJson`）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；**MISC1b** 消除其中 **14 个** pb 桩（`4101–4114`，剩 41 个）；**MISC2a** 消除 **16 个** pb 桩（`4554–4568`、`5144`，剩 **25 个**）。
+- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 70 个 pb code 是边界桩（`In{Int,Real,Decimal,String,Time,Duration}` 6 个已随 #712 移植，`CaseWhen{Int,Real,Decimal,String,Time,Duration,Json}` 7 个已随 #713 移植，`GetVar`/`SetVar` 2 个已随 #942 移植，剩 55 个，含 `InJson`）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；**MISC1b** 消除其中 **14 个** pb 桩（`4101–4114`，剩 41 个）；**MISC2a** 消除 **16 个** pb 桩（`4554–4568`、`5144`，剩 25 个）；**MISC2b** 消除 **4 个** pb 桩（`4551–4553`、`4569`，剩 **21 个**）。
 
 ## 本文所用 ID
 

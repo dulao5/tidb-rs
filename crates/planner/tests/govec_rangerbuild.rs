@@ -7,10 +7,9 @@
 //! ranger only reads function names, types and collations, and evaluates constants), runs the
 //! ported ranger and compares every result with Go's.
 //!
-//! Boundaries (spec D10.4 §5): evaluating `tidb_shard()` (`AddGcColumn4*`) needs D08.9; such
-//! a result is `blocked-by:D08.9` in tidb-rs and is counted (pinned in `EXPECTED_BLOCKED`).
-//! Rebuilding an `in(...)` condition (`points2EqOrInCond`) compares against Go since the IN
-//! function class (D08.9) is ported.
+//! Boundaries (spec D10.4 §5): both `tidb_shard()` (`AddGcColumn4*`, D08.9 MISC2b) and
+//! `in(...)` (`points2EqOrInCond`, D08.9) are ported, so all records compare against Go
+//! (`EXPECTED_BLOCKED` is empty).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -54,12 +53,10 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 };
 
 /// The results that stop at a boundary, per `op.result:block`, in the committed vectors (the
-/// same on both targets; constitution §7.3). All are D08.9: 21 shard indexes whose
-/// `AddGcColumn4*` evaluates `tidb_shard()`. (The 25 `index` records whose conditions merge
-/// into an `in(...)` that `points2EqOrInCond` rebuilds compare against Go since the IN
-/// function class is ported.) A boundary that starts answering, or a new one, fails here:
-/// update the pin in the same PR.
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[("shard.add:D08.9", 21)];
+/// same on both targets; constitution §7.3). Empty since `tidb_shard` (D08.9 `MISC2b`) is
+/// ported and all 21 shard index records now compare directly against Go. A boundary that
+/// appears fails here: update the pin in the same PR.
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[];
 
 fn vectors() -> String {
     format!(
@@ -233,19 +230,17 @@ fn ft_in(v: &Value) -> FieldType {
 
 // ---------------------------------------------------------------- expressions
 
-/// The error of evaluating a descriptor-only signature: the families are not ported here
-/// (`tidb_shard` is D08.9).
+/// The error of evaluating a descriptor-only signature for an unported family.
 fn sig_unsupported(f: &BuiltinFunc, _: &dyn EvalContext) -> Error {
-    let block = match f.sig.name {
-        "builtinTidbShardSig" => "D08.9",
-        _ => "D08.x",
-    };
-    blocked(block, f.sig.name)
+    blocked("D08.x", f.sig.name)
 }
 
-/// Descriptor-only signatures for the trees Go built (as the `expr` replay): Go's signature
-/// type name; evaluating one is a boundary error.
+/// Signatures for the trees Go built (as the `expr` replay): returns the real ported `SigDesc`
+/// when needed for evaluation (`builtinTidbShardSig`), or a descriptor-only stub otherwise.
 fn sig_of(name: &str) -> &'static eval::SigDesc {
+    if name == "builtinTidbShardSig" {
+        return &tidb_expression::builtin_miscellaneous::builtinTidbShardSig;
+    }
     static SIGS: OnceLock<Mutex<HashMap<String, &'static eval::SigDesc>>> = OnceLock::new();
     let mut m = SIGS.get_or_init(Default::default).lock().unwrap();
     m.entry(name.to_owned()).or_insert_with(|| {

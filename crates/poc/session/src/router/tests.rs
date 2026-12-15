@@ -757,7 +757,19 @@ fn kind_and_ast_precheck() {
         ),
         (
             "SELECT EXISTS (SELECT sleep(0)), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("function not ported"),
+            Reason::Ast("side-effecting function in subquery"),
+        ),
+        (
+            "SELECT EXISTS (SELECT get_lock('k', 0)), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("side-effecting function in subquery"),
+        ),
+        (
+            "SELECT EXISTS (SELECT release_lock('k')), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("side-effecting function in subquery"),
+        ),
+        (
+            "SELECT EXISTS (SELECT release_all_locks()), EXISTS (SELECT 1 FROM t)",
+            Reason::Ast("side-effecting function in subquery"),
         ),
         (
             "SELECT EXISTS (SELECT nextval(seq)), EXISTS (SELECT 1 FROM t)",
@@ -834,6 +846,8 @@ fn kind_and_ast_precheck() {
         "SET @a = 1, @b = @a + 5",
         "SET @v = (SELECT COUNT(*) FROM t)",
         "SELECT @tidb_current_ts, EXISTS (SELECT 1 FROM t)",
+        "SELECT SLEEP(0)",
+        "SELECT GET_LOCK('k', 0), RELEASE_LOCK('k'), RELEASE_ALL_LOCKS()",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
