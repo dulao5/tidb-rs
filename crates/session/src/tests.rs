@@ -3869,6 +3869,104 @@ fn restore_writes_back_into_the_shared_cells() {
     assert_eq!(a.get_int64(), 1);
 }
 
+/// `SessionView::get_global_sys_var` lazily reads live cluster global system variables via
+/// the session's `GlobalVarAccessor` instead of falling back to compiled-in defaults or
+/// eagerly locking/reading on `expr_ctx()` construction.
+#[test]
+fn session_view_reads_live_global_sys_var_lazily() {
+    use std::sync::atomic::AtomicUsize;
+    use tidb_sessionctx::expropt::SessionVarsPropReader;
+    use tidb_sessionctx::variable::error::ErrUnknownSystemVar;
+    use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
+
+    struct LiveGlobals {
+        values: Arc<Mutex<HashMap<String, String>>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl GlobalVarAccessor for LiveGlobals {
+        fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+            self.reads.fetch_add(1, SeqCst);
+            if let Some(v) = self.values.lock().get(&name.to_ascii_lowercase()) {
+                return Ok(v.clone());
+            }
+            tidb_sessionctx::variable::get_sys_var(name)
+                .map(|sv| sv.value.clone())
+                .ok_or_else(|| {
+                    ErrUnknownSystemVar.gen_with_stack_by_args(vec![name.to_owned().into()])
+                })
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let values = Arc::new(Mutex::new(HashMap::from([(
+        "validate_password.enable".to_owned(),
+        "ON".to_owned(),
+    )])));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let store = MockStore::new(10);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(LiveGlobals {
+            values: Arc::clone(&values),
+            reads: Arc::clone(&reads),
+        }),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+    s.core.sctx.set_connection_id(1);
+    reads.store(0, SeqCst);
+
+    // Building the statement's ExprContext must NOT eagerly read global sysvars.
+    let ctx = s.core.sctx.expr_ctx();
+    assert_eq!(
+        reads.load(SeqCst),
+        0,
+        "SessionView::new must not eagerly read global sysvars on the hot path"
+    );
+
+    // Reading through SessionView / OptPropSessionVars must return the live global override,
+    // NOT the compiled-in default ("OFF").
+    let vars = SessionVarsPropReader
+        .get_session_vars(ctx.eval().as_ref())
+        .expect("OptPropSessionVars provider");
+    assert_eq!(
+        vars.get_global_sys_var("validate_password.enable").unwrap(),
+        "ON"
+    );
+    assert_eq!(reads.load(SeqCst), 1);
+
+    // Subsequent live global changes are observed lazily without rebuilding the view.
+    values
+        .lock()
+        .insert("validate_password.policy".to_owned(), "STRONG".to_owned());
+    assert_eq!(
+        ctx.eval()
+            .sctx()
+            .get_global_sys_var("validate_password.policy")
+            .unwrap(),
+        "STRONG"
+    );
+    assert_eq!(reads.load(SeqCst), 2);
+
+    // Unknown system variable errors propagate directly from GlobalVarAccessor.
+    let err = vars
+        .get_global_sys_var("nonexistent_global_var_misc3a")
+        .unwrap_err();
+    assert!(
+        ErrUnknownSystemVar.equal(&err),
+        "expected ErrUnknownSystemVar, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------- instance plan cache
 
 /// An InfoSchema (version 1) with `test.uk1 (id BIGINT PRIMARY KEY, k INT NOT NULL, c CHAR,

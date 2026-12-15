@@ -290,7 +290,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - **依赖**：复用 `Cargo.lock` 既有 RustCrypto `sha1 = "0.10"`、`sha2 = "0.10"` 与 `rand = "0.8"`（`OsRng`），新增 `md-5 = "0.10"` 与 `sm3 = "0.4"`（均共用 `digest = "0.10"`）。
 - **语义与基础设施**：
   - `gostd::is_upper` / `gostd::is_lower`（`crates/base/src/gostd/mod.rs`）按 Go `unicode.IsUpper`/`IsLower` 查 `Lu`/`Ll` 表，保证 `ValidatePasswordMediumPolicy` 字符分类与 Go 一致。
-  - `ExprSessionVars::get_global_sys_var` 贯通 `SessionVars`（直调 `global_vars_accessor`）与 `StaticExprSessionVars`（供 `exprstatic` / `govec` 注入全局 sysvar 覆写）；实时会话中 `SessionView` 不在每条语句热路径上加锁或分配内存读 `global_vars_accessor`，且 `VALIDATE_PASSWORD_STRENGTH` 在实时会话中先经 `OptPropCurrentUser` 命中既有的 `D04.1` `BlockedPropProvider`。
+  - `ExprSessionVars::get_global_sys_var` 为必选 trait 方法（无静默默认值回退），贯通 `SessionVars`、`SessionView`（经 `SharedGlobalVarAccessor` 共享 `Arc` 句柄在 `SessionView::new` 仅做一次 `Arc::clone`，不加锁也不分配内存，仅在求值实际调用时懒读集群 `GlobalVarAccessor` 并原样透传错误）与 `StaticExprSessionVars`（供 `exprstatic` / `govec` 注入全局 sysvar 覆写）；实时会话中 `VALIDATE_PASSWORD_STRENGTH` 仍先经 `OptPropCurrentUser` 命中既有的 `D04.1` `BlockedPropProvider`，待 `D04.1` 解堵后即自动读取真实全局 sysvar。
   - `PASSWORD`：空串返回 `""` 不附 warning；非空附带 `errDeprecatedSyntaxNoReplacement("PASSWORD", "")`（1681）并返回 `"*" + UPPER_HEX(SHA1(SHA1(bytes)))`。
   - `SHA2(str, hash_length)`：仅接受 `0`/`256`、`224`、`384`、`512`，其余返回 `NULL` 且无 warning/error。
   - `RANDOM_BYTES(len)`：`len < 1 || len > 1024` 报 `ErrOverflow("length", "random_bytes")`（1690），其余从 `OsRng` 读取 `len` 字节。

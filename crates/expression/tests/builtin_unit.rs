@@ -5257,6 +5257,11 @@ fn misc2b_sleep_kill_short_circuit_and_reset() {
             }
             false
         }
+        fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+            Err(tidb_base::errors::new(format!(
+                "MockSleepVars does not implement get_global_sys_var({name})"
+            )))
+        }
     }
 
     // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
@@ -5652,7 +5657,7 @@ fn r86_validate_password_strength_vec_short_input_returns_zero() {
     )
     .unwrap();
 
-    let mut chk = new_chunk_with_capacity(&[sft], 9);
+    let mut chk = new_chunk_with_capacity(&[sft], 11);
     chk.append_null(0);
     chk.append_string(0, b"");
     chk.append_string(0, b"abc");
@@ -5662,6 +5667,8 @@ fn r86_validate_password_strength_vec_short_input_returns_zero() {
     chk.append_string(0, b"abcdefgh"); // no upper -> 50
     chk.append_string(0, b"Ab1!SeCrEt"); // dictionary match -> 75
     chk.append_string(0, b"StrongP@ss1"); // strong -> 100
+    chk.append_string(0, "Pa\u{0663}sword!".as_bytes()); // non-ASCII Unicode digit only -> 100
+    chk.append_string(0, "Ää\u{0662}!€ßðþ".as_bytes()); // non-ASCII Lu/Ll/Nd/special only -> 100
 
     let st = EvalState::new();
     for vec_mode in [false, true] {
@@ -5669,7 +5676,7 @@ fn r86_validate_password_strength_vec_short_input_returns_zero() {
         let mut out = rt::empty_column();
         eval_expr(&*ev, &st, &mut rpn, vec_mode, &expr, ETInt, &chk, &mut out).unwrap();
         assert!(out.is_null(0), "vec={vec_mode}: NULL");
-        let expected = [0i64, 0, 0, 0, 25, 50, 75, 100];
+        let expected = [0i64, 0, 0, 0, 25, 50, 75, 100, 100, 100];
         for (idx, &want) in expected.iter().enumerate() {
             assert_eq!(
                 out.get_int64(idx + 1),
