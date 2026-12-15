@@ -1,7 +1,8 @@
 # Pinned patched TiKV v8.5.8 release for test clusters (dulao5/tidb-rs#531).
-# Built from dulao5/tikv branch rust-tidb/v8.5.8-stable-rpn-fn (fixes for #523, #524, #553).
-# Commit 2ffed34f2 carries the codec Stacked Borrows fixes (#553) and the release workflow fix
-# on top of the v8.5.8 query-crate rebase (#530).
+# Built from dulao5/tikv branch rust-tidb/v8.5.8-stable-rpn-fn (fixes for #523, #524, #553, and the
+# JSON array range-path fix on empty arrays from upstream TiKV PR `20373`).
+# Commit db03f3513 adds that fix and a JSON_CONTAINS regression case on top of 2ffed34f2 (codec
+# Stacked Borrows fixes (#553), release workflow fix, v8.5.8 query-crate rebase (#530)).
 #
 # Per-platform tarballs (tikv-server-<tag>-<os>-<arch>.tar.gz) and SHA-256 checksums are
 # produced by .github/workflows/release-patched-tikv.yml in dulao5/tikv.
@@ -13,9 +14,9 @@
 # tools/tikv-patched.sh still verifies that the binary reports the pinned version and commit.
 repo=dulao5/tikv
 branch=rust-tidb/v8.5.8-stable-rpn-fn
-tag=tikv-v8.5.8-tidbrs.2
+tag=tikv-v8.5.8-tidbrs.3
 version=8.5.8
-commit=2ffed34f20aa992cdf0880f290412f44d65e6a19
-sha256_linux_amd64=b2597b49c310f41b9a8973a65f3806750759f280411765f6ab2afd9cf6273c9f
-sha256_linux_arm64=799e7ef9c84c66162a679164d8f3a376e1a1be99207f28e79bda3ebb67019a54
-sha256_darwin_arm64=7a9e9051c78238eb62ca3b440a7046a9e6714e4c39ed245095799027abc8c600
+commit=db03f351303ee5ec4a05de58596db43d225e0d53
+sha256_linux_amd64=c8320413c3737e3ef7f5aaf4223ac38ab547e3951a4691269ab01c6600a030a8
+sha256_linux_arm64=729b987791529f5f9ec36018e631de7d938c7d0d3511acbd42435f9ddef86dd0
+sha256_darwin_arm64=53b776812f0d992a991aae82d87af222d1e90a08f011b595dda707ea6ed5c1f3

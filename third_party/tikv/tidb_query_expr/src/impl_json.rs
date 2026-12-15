@@ -1055,6 +1055,16 @@ mod tests {
                 ],
                 Some(1),
             ),
+            // A range path on an empty array selects nothing (tikv/tikv#20293);
+            // it used to read out of bounds and panic.
+            (
+                vec![
+                    Some(Json::from_str(r#"[]"#).unwrap()).into(),
+                    Some(Json::from_str(r#"1"#).unwrap()).into(),
+                    Some(b"$[0 to 1]".to_vec()).into(),
+                ],
+                None,
+            ),
             // copy from tidb  Tests None arguments
             (vec![None::<Json>.into(), None::<Json>.into()], None),
             (
