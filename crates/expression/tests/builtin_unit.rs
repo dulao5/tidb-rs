@@ -5257,6 +5257,11 @@ fn misc2b_sleep_kill_short_circuit_and_reset() {
             }
             false
         }
+        fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+            Err(tidb_base::errors::new(format!(
+                "MockSleepVars does not implement get_global_sys_var({name})"
+            )))
+        }
     }
 
     // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
@@ -5502,4 +5507,334 @@ fn misc2b_uuid_vitess_shard_and_name_const_edge_cases() {
     let mut out = rt::empty_column();
     eval_expr(&*ev, &st, &mut rpn, false, &u2b, ETString, &nchk, &mut out).unwrap();
     assert!(out.is_null(0));
+}
+
+/// Ruling R85 (#1150, Rule 17 regression test): Go v8.5.8 `builtinPasswordSig.vecEvalString`
+/// mistakenly calls `result.AppendString("")` on NULL rows instead of `result.AppendNull()`.
+/// Both scalar and vectorized evaluation must return NULL for NULL input without emitting warnings,
+/// while returning `""` (no warning) for empty string and `*UPPER_HEX` (+1681 warning) otherwise.
+#[test]
+fn r85_password_vec_null_returns_null() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::WarnHandler as _;
+    use tidb_base::errno;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_base::terror::to_sql_error;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let sft = new_field_type(TypeVarString);
+    let col = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+    let expr = new_function_base(
+        &*ctx,
+        ast::PasswordFunc,
+        new_field_type(TypeUnspecified),
+        vec![col],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[sft], 4);
+    chk.append_null(0);
+    chk.append_string(0, b"");
+    chk.append_string(0, b"abc");
+    chk.append_null(0);
+
+    let st = EvalState::new();
+    for vec_mode in [false, true] {
+        ev.truncate_warnings(0);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert!(out.is_null(0), "vec={vec_mode}: row 0 NULL must stay NULL");
+        assert!(!out.is_null(1), "vec={vec_mode}: row 1 '' must be non-NULL");
+        assert_eq!(out.get_bytes(1), b"", "vec={vec_mode}");
+        assert!(
+            !out.is_null(2),
+            "vec={vec_mode}: row 2 'abc' must be non-NULL"
+        );
+        assert_eq!(
+            out.get_bytes(2),
+            b"*0D3CED9BEC10A777AEC23CCC353A8C08A633045E",
+            "vec={vec_mode}"
+        );
+        assert!(out.is_null(3), "vec={vec_mode}: row 3 NULL must stay NULL");
+        let warns = ev.truncate_warnings(0);
+        assert_eq!(
+            warns.len(),
+            1,
+            "vec={vec_mode}: only non-empty 'abc' emits 1681 warning"
+        );
+        assert_eq!(
+            to_sql_error(&warns[0].err).code,
+            errno::ErrWarnDeprecatedSyntaxNoReplacement
+        );
+    }
+}
+
+/// Ruling R86 (#1151, Rule 17 regression test): Go v8.5.8
+/// `builtinValidatePasswordStrengthSig.vecEvalInt` omits the `len([]rune(str)) < 4` guard
+/// present in scalar `evalInt`, returning `25` instead of `0` for `''` and `'abc'` when
+/// `validate_password.enable = ON`. Both scalar and vectorized evaluation must return `0`.
+#[test]
+fn r86_validate_password_strength_vec_short_input_returns_zero() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::auth::UserIdentity;
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::expropt::{
+        CurrentUserPropProvider, StaticExprSessionVars, new_session_vars_provider,
+    };
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::variable::names::{
+        ValidatePasswordCheckUserName, ValidatePasswordDictionary, ValidatePasswordEnable,
+        ValidatePasswordLength, ValidatePasswordMixedCaseCount, ValidatePasswordNumberCount,
+        ValidatePasswordSpecialCharCount,
+    };
+    use tidb_types::field_type::new_field_type;
+
+    let sv = Arc::new(
+        StaticExprSessionVars::with_defaults()
+            .with_global_sys_var(ValidatePasswordEnable, "ON")
+            .with_global_sys_var(ValidatePasswordCheckUserName, "ON")
+            .with_global_sys_var(ValidatePasswordLength, "8")
+            .with_global_sys_var(ValidatePasswordMixedCaseCount, "1")
+            .with_global_sys_var(ValidatePasswordNumberCount, "1")
+            .with_global_sys_var(ValidatePasswordSpecialCharCount, "1")
+            .with_global_sys_var(ValidatePasswordDictionary, "secret;forbidden"),
+    );
+    let user = UserIdentity {
+        username: "alice".to_owned(),
+        hostname: "localhost".to_owned(),
+        auth_username: "authbob".to_owned(),
+        auth_hostname: "%".to_owned(),
+        current_user: false,
+        ..Default::default()
+    };
+    let u_clone = user.clone();
+    let ev = es::new_eval_context(vec![es::with_optional_property(vec![
+        Arc::new(new_session_vars_provider(sv)),
+        Arc::new(CurrentUserPropProvider(Arc::new(move || {
+            (Some(u_clone.clone()), Vec::new())
+        }))),
+    ])]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+
+    let sft = new_field_type(TypeVarString);
+    let col = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+    let expr = new_function_base(
+        &*ctx,
+        ast::ValidatePasswordStrength,
+        new_field_type(TypeUnspecified),
+        vec![col],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[sft], 11);
+    chk.append_null(0);
+    chk.append_string(0, b"");
+    chk.append_string(0, b"abc");
+    chk.append_string(0, "你好啊".as_bytes()); // 3 runes (< 4) -> 0
+    chk.append_string(0, b"xxalicexx1A!"); // contains username -> 0
+    chk.append_string(0, b"Ab1!"); // 4 runes (< 8) -> 25
+    chk.append_string(0, b"abcdefgh"); // no upper -> 50
+    chk.append_string(0, b"Ab1!SeCrEt"); // dictionary match -> 75
+    chk.append_string(0, b"StrongP@ss1"); // strong -> 100
+    chk.append_string(0, "Pa\u{0663}sword!".as_bytes()); // non-ASCII Unicode digit only -> 100
+    chk.append_string(0, "Ää\u{0662}!€ßðþ".as_bytes()); // non-ASCII Lu/Ll/Nd/special only -> 100
+
+    let st = EvalState::new();
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, vec_mode, &expr, ETInt, &chk, &mut out).unwrap();
+        assert!(out.is_null(0), "vec={vec_mode}: NULL");
+        let expected = [0i64, 0, 0, 0, 25, 50, 75, 100, 100, 100];
+        for (idx, &want) in expected.iter().enumerate() {
+            assert_eq!(
+                out.get_int64(idx + 1),
+                want,
+                "vec={vec_mode}: row {}",
+                idx + 1
+            );
+        }
+    }
+}
+
+/// D08.9 MISC3a unit tests: known hash vectors (MD5, SHA1/SHA, SHA2, SM3), 1305 error stubs
+/// (DES_DECRYPT, DES_ENCRYPT, ENCRYPT, OLD_PASSWORD), and RANDOM_BYTES length/overflow checks.
+#[test]
+fn misc3a_hash_stubs_and_random_bytes() {
+    use std::sync::Arc;
+    use tidb_base::errno;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_base::terror::to_sql_error;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+    let mut chk = new_chunk_with_capacity(&[new_field_type(TypeLonglong)], 1);
+    chk.append_int64(0, 0);
+
+    // 1. 1305 ErrFunctionNotExists stubs.
+    for (func, expected_name) in [
+        (ast::DesDecrypt, "DES_DECRYPT"),
+        (ast::DesEncrypt, "DES_ENCRYPT"),
+        (ast::Encrypt, "ENCRYPT"),
+        (ast::OldPassword, "OLD_PASSWORD"),
+    ] {
+        let err = new_function_base(
+            &*ctx,
+            func,
+            new_field_type(TypeUnspecified),
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_string_datum("abc".to_owned()),
+                new_field_type(TypeVarString),
+            )))],
+        )
+        .unwrap_err();
+        assert_eq!(to_sql_error(&err).code, errno::ErrSpDoesNotExist);
+        assert!(
+            err.to_string().contains(expected_name),
+            "expected {expected_name} in {err}"
+        );
+    }
+
+    // 2. Known GM/T 0004-2012 SM3 vector for "abc" & MD5/SHA1/SHA2-256.
+    for (func, args, want) in [
+        (
+            ast::MD5,
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_string_datum("abc".to_owned()),
+                new_field_type(TypeVarString),
+            )))],
+            "900150983cd24fb0d6963f7d28e17f72",
+        ),
+        (
+            ast::SHA1,
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_string_datum("abc".to_owned()),
+                new_field_type(TypeVarString),
+            )))],
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+        ),
+        (
+            ast::SHA,
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_string_datum("abc".to_owned()),
+                new_field_type(TypeVarString),
+            )))],
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+        ),
+        (
+            ast::SM3,
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_string_datum("abc".to_owned()),
+                new_field_type(TypeVarString),
+            )))],
+            "66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0",
+        ),
+        (
+            ast::SHA2,
+            vec![
+                Arc::new(Expr::Constant(Constant::new(
+                    new_string_datum("abc".to_owned()),
+                    new_field_type(TypeVarString),
+                ))),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(256),
+                    new_field_type(TypeLonglong),
+                ))),
+            ],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+    ] {
+        let e = new_function_base(&*ctx, func, new_field_type(TypeUnspecified), args).unwrap();
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_mode, &e, ETString, &chk, &mut out).unwrap();
+            assert_eq!(out.get_bytes(0), want.as_bytes(), "{func} vec={vec_mode}");
+        }
+    }
+
+    // 3. RANDOM_BYTES valid length + overflow bounds (0, -1, 1025).
+    for valid_len in [1i64, 16, 1024] {
+        let e = new_function_base(
+            &*ctx,
+            ast::RandomBytes,
+            new_field_type(TypeUnspecified),
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(valid_len),
+                new_field_type(TypeLonglong),
+            )))],
+        )
+        .unwrap();
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_mode, &e, ETString, &chk, &mut out).unwrap();
+            assert_eq!(out.get_bytes(0).len(), valid_len as usize);
+        }
+    }
+    for bad_len in [0i64, -1, 1025] {
+        let e = new_function_base(
+            &*ctx,
+            ast::RandomBytes,
+            new_field_type(TypeUnspecified),
+            vec![Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(bad_len),
+                new_field_type(TypeLonglong),
+            )))],
+        )
+        .unwrap();
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            let err =
+                eval_expr(&*ev, &st, &mut rpn, vec_mode, &e, ETString, &chk, &mut out).unwrap_err();
+            assert_eq!(
+                to_sql_error(&err).code,
+                errno::ErrDataOutOfRange,
+                "bad_len={bad_len} vec={vec_mode}"
+            );
+        }
+    }
 }

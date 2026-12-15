@@ -67,6 +67,111 @@ pub trait GlobalVarAccessor: Send {
     }
 }
 
+/// Shared handle to a session's [`GlobalVarAccessor`] so `Send + Sync` expression views
+/// (`SessionView`) can lazily read live cluster global system variables without snapshotting
+/// or locking on every statement build (N2).
+// glue: N2 shared handle over GlobalVarAccessor
+#[derive(Clone)]
+pub struct SharedGlobalVarAccessor(Arc<parking_lot::Mutex<Box<dyn GlobalVarAccessor>>>);
+
+impl SharedGlobalVarAccessor {
+    /// Wraps a `GlobalVarAccessor` in a cloneable shared handle.
+    // glue: N2 shared handle constructor
+    pub fn new(inner: Box<dyn GlobalVarAccessor>) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(inner)))
+    }
+
+    /// `GlobalVarAccessor::get_global_sys_var`.
+    // glue: N2 shared handle delegation
+    pub fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        self.0.lock().get_global_sys_var(name)
+    }
+
+    /// `GlobalVarAccessor::set_global_sys_var_only`.
+    // glue: N2 shared handle delegation
+    pub fn set_global_sys_var_only(
+        &mut self,
+        name: &str,
+        value: &str,
+        update_local: bool,
+    ) -> Result<(), Error> {
+        self.0
+            .lock()
+            .set_global_sys_var_only(name, value, update_local)
+    }
+
+    /// `GlobalVarAccessor::get_tidb_table_value`.
+    // glue: N2 shared handle delegation
+    pub fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
+        self.0.lock().get_tidb_table_value(name)
+    }
+
+    /// `GlobalVarAccessor::set_tidb_table_value`.
+    // glue: N2 shared handle delegation
+    pub fn set_tidb_table_value(
+        &mut self,
+        name: &str,
+        value: &str,
+        comment: &str,
+    ) -> Result<(), Error> {
+        self.0.lock().set_tidb_table_value(name, value, comment)
+    }
+
+    /// `GlobalVarAccessor::session_cache`.
+    // glue: N2 shared handle delegation
+    pub fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
+        self.0.lock().session_cache()
+    }
+
+    /// `GlobalVarAccessor::uses_cached_globals`.
+    // glue: N2 shared handle delegation
+    pub fn uses_cached_globals(&self) -> bool {
+        self.0.lock().uses_cached_globals()
+    }
+}
+
+impl GlobalVarAccessor for SharedGlobalVarAccessor {
+    // glue: N2 shared handle delegation
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        SharedGlobalVarAccessor::get_global_sys_var(self, name)
+    }
+
+    // glue: N2 shared handle delegation
+    fn set_global_sys_var_only(
+        &mut self,
+        name: &str,
+        value: &str,
+        update_local: bool,
+    ) -> Result<(), Error> {
+        SharedGlobalVarAccessor::set_global_sys_var_only(self, name, value, update_local)
+    }
+
+    // glue: N2 shared handle delegation
+    fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
+        SharedGlobalVarAccessor::get_tidb_table_value(self, name)
+    }
+
+    // glue: N2 shared handle delegation
+    fn set_tidb_table_value(
+        &mut self,
+        name: &str,
+        value: &str,
+        comment: &str,
+    ) -> Result<(), Error> {
+        SharedGlobalVarAccessor::set_tidb_table_value(self, name, value, comment)
+    }
+
+    // glue: N2 shared handle delegation
+    fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
+        SharedGlobalVarAccessor::session_cache(self)
+    }
+
+    // glue: N2 shared handle delegation
+    fn uses_cached_globals(&self) -> bool {
+        SharedGlobalVarAccessor::uses_cached_globals(self)
+    }
+}
+
 /// The fields of `SessionVars` the D05.1 validation hooks use.
 // glue: stand-in: D05.2, SessionVars
 pub struct SessionVars {
@@ -82,7 +187,7 @@ pub struct SessionVars {
     /// chunkPool Several chunks and columns are cached
     chunk_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
     /// GlobalVarsAccessor is used to set and get global variables.
-    pub global_vars_accessor: Box<dyn GlobalVarAccessor>,
+    pub global_vars_accessor: SharedGlobalVarAccessor,
     /// systems variables, don't modify it directly, use GetSystemVar/SetSystemVar method.
     pub(crate) systems: HashMap<String, String>,
     /// The scalar fields of Go's `SessionVars` (generated, D05.2 T2), reached through
@@ -484,7 +589,7 @@ impl SessionVars {
             stmt_ctx_slot: Arc::new(parking_lot::Mutex::new(stmt_ctx.use_chunk_alloc_cell())),
             stmt_ctx,
             chunk_pool: None,
-            global_vars_accessor,
+            global_vars_accessor: SharedGlobalVarAccessor::new(global_vars_accessor),
             systems: HashMap::from([
                 // charset.GetDefaultCharsetAndCollate()
                 (CharacterSetConnection.to_owned(), "utf8mb4".to_owned()),

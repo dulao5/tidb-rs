@@ -16,9 +16,10 @@ use tidb_expression::eval::{RpnState, rt};
 use tidb_expression::expression::eval_expr;
 use tidb_expression::scalar_function::{new_function, new_function_base, new_function_try_fold};
 use tidb_expression::*;
+use tidb_parser::auth::UserIdentity;
 use tidb_sessionctx::expropt::{
-    AdvisoryLockContext, StaticExprSessionVars, new_advisory_lock_prop_provider,
-    new_session_vars_provider,
+    AdvisoryLockContext, CurrentUserPropProvider, StaticExprSessionVars,
+    new_advisory_lock_prop_provider, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic as es;
 use tidb_types::field_type::new_field_type;
@@ -121,6 +122,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // MISC2b (remaining builtin_miscellaneous; D08.9), `govec/domains/cast_zmisc2b.go`.
         "misc2bbuild" => super::cast_arith::exec("arbuild", p),
         "misc2bprop" => Some(misc2b_prop(p)),
+        // MISC3a (encryption/hash/password/random_bytes/validate_password_strength; D08.9),
+        // `govec/domains/cast_zmisc3a.go`.
+        "misc3abuild" => super::cast_arith::exec("arbuild", p),
+        "misc3aprop" => Some(misc3a_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -471,6 +476,161 @@ fn misc2b_prop(p: &[Value]) -> Value {
                 }
                 if let Some(lk) = locks {
                     o.insert("locks".into(), lk.snapshot());
+                }
+                Value::Object(o)
+            }),
+        );
+    }
+    Value::Object(m)
+}
+
+fn misc3a_prop_ctx(
+    ctx_raw: &Value,
+    globals_raw: &Value,
+    user_raw: &Value,
+    with_props: bool,
+) -> super::Ctxs {
+    if !with_props {
+        return ctx_of(ctx_raw);
+    }
+    let mut sv = StaticExprSessionVars::with_defaults();
+    if let Some(entries) = globals_raw.as_array() {
+        for e in entries {
+            let a = e.as_array().unwrap();
+            sv = sv.with_global_sys_var(a[0].as_str().unwrap(), a[1].as_str().unwrap());
+        }
+    }
+    let user: Option<UserIdentity> = user_raw.as_array().map(|a| UserIdentity {
+        username: a[0].as_str().unwrap().to_owned(),
+        hostname: a[1].as_str().unwrap().to_owned(),
+        auth_username: a[2].as_str().unwrap().to_owned(),
+        auth_hostname: a[3].as_str().unwrap().to_owned(),
+        current_user: false,
+        ..Default::default()
+    });
+    let extra = vec![es::with_optional_property(vec![
+        Arc::new(new_session_vars_provider(Arc::new(sv))),
+        Arc::new(CurrentUserPropProvider(Arc::new(move || {
+            (user.clone(), Vec::new())
+        }))),
+    ])];
+    ctx_of_with(ctx_raw, extra, None)
+}
+
+fn misc3a_prop(p: &[Value]) -> Value {
+    let st = EvalState::new();
+    let variant = p[0].as_i64().unwrap();
+    let func_name = p[1].as_str().unwrap();
+    let with_props = p[8].as_bool().unwrap();
+
+    let ctx_row = misc3a_prop_ctx(&p[3], &p[6], &p[7], with_props);
+    let ev_row = &ctx_row.1;
+    let (fts, input) = input_of(&p[4], &p[5], &Value::Null);
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let res = match variant {
+                0 => new_function_base(&*ctx_row.0, func_name, tp, args.clone()),
+                1 => new_function(&*ctx_row.0, func_name, tp, args.clone()),
+                _ => new_function_try_fold(&*ctx_row.0, func_name, tp, args.clone()),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let cloned: ExprRef = Arc::new((*e).clone());
+    m.insert("clone".into(), dump(&cloned));
+
+    let tp = e.get_type(&**ev_row).into_owned();
+    let et = tp.eval_type();
+    let ctx_vec = misc3a_prop_ctx(&p[3], &p[6], &p[7], with_props);
+    let ev_vec = &ctx_vec.1;
+
+    if func_name == tidb_expression::ast_funcs::RandomBytes {
+        for (key, on, ev, expr) in [("row", false, ev_row, &e), ("vec", true, ev_vec, &cloned)] {
+            m.insert(
+                key.into(),
+                ex_try(|| {
+                    let mut rpn = RpnState::default();
+                    let mut col = rt::empty_column();
+                    let r = eval_expr(&**ev, &st, &mut rpn, on, expr, et, &input, &mut col);
+                    let mut o = Map::new();
+                    o.insert("err".into(), err_or_null(&r));
+                    o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                    if r.is_ok() {
+                        let mut lens = Vec::with_capacity(col.rows());
+                        let mut seen = HashSet::new();
+                        let mut all_distinct = true;
+                        for i in 0..col.rows() {
+                            if col.is_null(i) {
+                                lens.push(Value::Null);
+                                continue;
+                            }
+                            let b = col.get_bytes(i).to_vec();
+                            lens.push(json!(b.len()));
+                            if b.len() >= 16 && !seen.insert(b) {
+                                all_distinct = false;
+                            }
+                        }
+                        o.insert("lens".into(), Value::Array(lens));
+                        o.insert("distinct".into(), Value::Bool(all_distinct));
+                    }
+                    Value::Object(o)
+                }),
+            );
+        }
+        return Value::Object(m);
+    }
+
+    for (key, on, ev, expr) in [("row", false, ev_row, &e), ("vec", true, ev_vec, &cloned)] {
+        m.insert(
+            key.into(),
+            ex_try(|| {
+                let mut rpn = RpnState::default();
+                let mut col = rt::empty_column();
+                let r = eval_expr(&**ev, &st, &mut rpn, on, expr, et, &input, &mut col);
+                let mut o = Map::new();
+                o.insert("err".into(), err_or_null(&r));
+                o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                if r.is_ok() {
+                    o.insert("v".into(), column(&col, &tp, col.rows()));
                 }
                 Value::Object(o)
             }),

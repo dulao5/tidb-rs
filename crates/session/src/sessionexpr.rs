@@ -68,7 +68,7 @@ use tidb_sessionctx::stmtctx::{
 use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
 use tidb_sessionctx::variable::names::{TiDBCurrentTS, Timestamp};
 use tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList;
-use tidb_sessionctx::variable::session::SessionVars;
+use tidb_sessionctx::variable::session::{SessionVars, SharedGlobalVarAccessor};
 use tidb_sessionctx::variable::tidb_defs::{DefTimestamp, DefaultWeekFormat};
 use tidb_sessionctx::variable::uservars::{UserVars, UserVarsReaderRef};
 use tidb_types::context::Context as TypeContext;
@@ -131,6 +131,7 @@ pub struct SessionView {
     plan_cache_params: Arc<Mutex<PlanCacheParamList>>,
     plan_column_id: Arc<AtomicI64>,
     rng: MysqlRngRef,
+    global_vars_accessor: SharedGlobalVarAccessor,
 
     // The session's services.
     store: Arc<dyn Storage>,
@@ -189,6 +190,7 @@ impl SessionView {
             plan_cache_params: vars.state.plan_cache_params.share(),
             plan_column_id: vars.state.plan_column_id.share(),
             rng: vars.state.rng.share(),
+            global_vars_accessor: vars.global_vars_accessor.clone(),
             store,
             info_schema,
             domain_info_schema,
@@ -274,6 +276,11 @@ impl ExprSessionVars for SessionView {
             return tokio::task::block_in_place(f);
         }
         f()
+    }
+
+    // glue: N2 narrow interface over SessionView (lazy read via SharedGlobalVarAccessor)
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        self.global_vars_accessor.get_global_sys_var(name)
     }
 }
 

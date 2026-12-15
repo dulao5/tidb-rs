@@ -152,6 +152,14 @@ pub const CharacterSetFilesystem: &str = "character_set_filesystem";
 pub const SecureAuth: &str = "secure_auth";
 /// Go constant `TiDBAllowMPPExecution`.
 pub const TiDBAllowMPPExecution: &str = "tidb_allow_mpp";
+/// Go constant `ValidatePasswordEnable`.
+pub const ValidatePasswordEnable: &str = "validate_password.enable";
+/// Go constant `ValidatePasswordPolicy`.
+pub const ValidatePasswordPolicy: &str = "validate_password.policy";
+/// Go constant `ValidatePasswordCheckUserName`.
+pub const ValidatePasswordCheckUserName: &str = "validate_password.check_user_name";
+/// Go constant `ValidatePasswordDictionary`.
+pub const ValidatePasswordDictionary: &str = "validate_password.dictionary";
 /// Go constant `ValidatePasswordMixedCaseCount`.
 pub const ValidatePasswordMixedCaseCount: &str = "validate_password.mixed_case_count";
 /// Go constant `ValidatePasswordNumberCount`.

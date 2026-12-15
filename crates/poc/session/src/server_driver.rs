@@ -7054,8 +7054,8 @@ mod tests {
             //    write code 1235 (not 1105, #688) into `SHOW WARNINGS` / `SHOW ERRORS`,
             //    and report `(1, 1)` counts.
             if mode == NewStackMode::Strict {
-                // REGEXP (D08.6 STR6a) and SLEEP (D08.9 MISC2b) are ported and evaluate on the
-                // new stack.
+                // REGEXP (D08.6 STR6a), SLEEP (D08.9 MISC2b), and MD5 (D08.9 MISC3a) are ported
+                // and evaluate on the new stack.
                 assert_eq!(
                     parity_query(&mut cc, &mut client, "SELECT 'a' REGEXP 'a'")
                         .await
@@ -7068,8 +7068,14 @@ mod tests {
                         .unwrap(),
                     vec![vec![Some("0".to_owned())]]
                 );
+                assert_eq!(
+                    parity_query(&mut cc, &mut client, "SELECT MD5('a')")
+                        .await
+                        .unwrap(),
+                    vec![vec![Some("0cc175b9c0f1b6a831c399e269772661".to_owned())]]
+                );
                 for (sql, expect_blocked_by) in [
-                    ("SELECT MD5('a')", false),
+                    ("SELECT BIT_COUNT(1)", false),
                     // LIKE and REGEXP are ported (D08.6); multi-element IN over JSON passes the
                     // router's precheck and hits the new-stack `blocked-by:D08.9` stub.
                     (
@@ -7653,8 +7659,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function user'",
                 ),
                 (
-                    "SELECT collation(md5('a'))",
-                    "This version of TiDB doesn't yet support 'function md5'",
+                    "SELECT collation(bit_count(1))",
+                    "This version of TiDB doesn't yet support 'function bit_count'",
                 ),
                 (
                     "SELECT no_such_function()",
@@ -7668,8 +7674,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT user(), md5('a')",
-                    "This version of TiDB doesn't yet support 'function md5'",
+                    "SELECT user(), bit_count(1)",
+                    "This version of TiDB doesn't yet support 'function bit_count'",
                 ),
                 (
                     "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",

@@ -1283,3 +1283,33 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), WindowExec (pkg/executor/window.go) d
 rationale = "Reproducible silent wrong-rows bug and Shuffle deadlock in Go TiDB v8.5.8 when WindowExec is re-opened under Apply with pipelined window functions disabled, where Go's own PipelinedWindowExec path and MySQL 8.0 return the right rows (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream adds WindowExec.Open resetting per-execution state in pkg/executor/window.go and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- PASSWORD(NULL) vecEvalString returns empty string instead of NULL (D08.9 MISC3a, #1150) ----
+
+[[ruling]]
+id = "R85"
+name = "password-vec-null-returns-null"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r85_password_vec_null_returns_null"
+source = "#1150 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §12; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinPasswordSig.vecEvalString (pkg/expression/builtin_encryption_vec.go:726-729) calls `result.AppendString(\"\")` instead of `result.AppendNull()` when `buf.IsNull(i)` is true. Reproduced live on Go TiDB v8.5.8 (--store=unistore): `SELECT id, s, PASSWORD(s) IS NULL, LENGTH(PASSWORD(s)), PASSWORD(s) FROM t_pw ORDER BY id` with row `(1, NULL)` returns `pw_is_null=0, pw_len=0, pw=''` under `tidb_enable_vectorized_expression = 1`, whereas Go's own scalar path (`= 0`, `builtin_encryption.go:536-539`), constant folding (`SELECT PASSWORD(NULL)`), and MySQL 5.7 all return `NULL`. `PASSWORD` is not pushed down to TiKV (`infer_pushdown.go`). tidb-rs returns `NULL` for `PASSWORD(NULL)` in both scalar and vectorized evaluation."
+rationale = "Reproducible silent wrong-result bug in Go TiDB v8.5.8 vectorized evaluation where Go's own scalar path, constant folding, and MySQL all return NULL and `PASSWORD` is not pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream fixes builtinPasswordSig.vecEvalString (pkg/expression/builtin_encryption_vec.go:727) to call `result.AppendNull()` and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- VALIDATE_PASSWORD_STRENGTH vecEvalInt omits < 4 rune check (D08.9 MISC3a, #1151) ----
+
+[[ruling]]
+id = "R86"
+name = "validate-password-strength-vec-short-input-returns-zero"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r86_validate_password_strength_vec_short_input_returns_zero"
+source = "#1151 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §12; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinValidatePasswordStrengthSig.vecEvalInt (pkg/expression/builtin_encryption_vec.go:917-930) omits the `len([]rune(str)) < 4` guard present in scalar `evalInt` (pkg/expression/builtin_encryption.go:1118-1120). Reproduced live on Go TiDB v8.5.8 (--store=unistore): with `SET GLOBAL validate_password.enable = ON`, `SELECT id, s, VALIDATE_PASSWORD_STRENGTH(s) FROM t_pw ORDER BY id` on rows `(2, '')` and `(3, 'abc')` returns `25` under `tidb_enable_vectorized_expression = 1`, whereas Go's own scalar path (`= 0`), constant folding (`SELECT VALIDATE_PASSWORD_STRENGTH('abc')`), and MySQL 8.0 all return `0`. `VALIDATE_PASSWORD_STRENGTH` has `pbCode = 0` and is never pushed to TiKV. tidb-rs enforces `rune_count < 4 => 0` in both scalar and vectorized evaluation."
+rationale = "Reproducible wrong-result bug in Go TiDB v8.5.8 vectorized evaluation where Go's own scalar path, constant folding, and MySQL 8.0 all return 0 and `VALIDATE_PASSWORD_STRENGTH` is never pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream adds the `len([]rune(str)) < 4` guard to builtinValidatePasswordStrengthSig.vecEvalInt (pkg/expression/builtin_encryption_vec.go:917-930) and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."

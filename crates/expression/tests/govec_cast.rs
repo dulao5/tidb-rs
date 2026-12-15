@@ -1046,6 +1046,53 @@ fn is_inet6_aton_r83_ruling_diff(rec: &Value, got: &Value) -> bool {
         && got["vec"] == out["row"]
 }
 
+/// Number of directed records in `cast.jsonl.gz` where ruling R85 (#1150) changes the result:
+/// `PASSWORD(NULL)` in vectorized evaluation. Go v8.5.8 `builtinPasswordSig.vecEvalString`
+/// returns empty string `""` instead of `NULL`; tidb-rs matches Go's own scalar `evalString`
+/// (`out["row"]`), constant folding, and MySQL.
+const EXPECTED_PASSWORD_R85_RULED: usize = 2;
+
+fn is_password_r85_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "misc3abuild"
+        || rec["src"] != "misc3a_password_r85"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+        || out["row"] != got["row"]
+    {
+        return false;
+    }
+    out["res"]["f"][2].as_str() == Some("builtinPasswordSig")
+        && out["vec"] != out["row"]
+        && got["vec"] == out["row"]
+}
+
+/// Number of directed records in `cast.jsonl.gz` where ruling R86 (#1151) changes the result:
+/// `VALIDATE_PASSWORD_STRENGTH` on `< 4`-rune inputs with `validate_password.enable = ON` in
+/// vectorized evaluation. Go v8.5.8 `builtinValidatePasswordStrengthSig.vecEvalInt` omits the
+/// `< 4`-rune guard and returns `25`; tidb-rs matches Go's own scalar `evalInt` (`out["row"]`),
+/// constant folding, and MySQL 8.0 (`0`).
+const EXPECTED_VALIDATE_PWD_R86_RULED: usize = 2;
+
+fn is_validate_pwd_r86_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "misc3aprop"
+        || rec["src"] != "misc3a_validate_pwd_r86"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+        || out["props"] != got["props"]
+        || out["clone"] != got["clone"]
+        || out["row"] != got["row"]
+    {
+        return false;
+    }
+    out["res"]["f"][2].as_str() == Some("builtinValidatePasswordStrengthSig")
+        && out["vec"] != out["row"]
+        && got["vec"] == out["row"]
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -1078,6 +1125,10 @@ fn replay(path: &str) {
     let mut regexp_replace_r82_records = 0;
     let mut inet6_aton_r83_ruled = 0;
     let mut inet6_aton_r83_records = 0;
+    let mut password_r85_ruled = 0;
+    let mut password_r85_records = 0;
+    let mut validate_pwd_r86_ruled = 0;
+    let mut validate_pwd_r86_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
@@ -1090,6 +1141,8 @@ fn replay(path: &str) {
         ilike_r81_records += usize::from(rec["src"] == "str6a_ilike_r81");
         regexp_replace_r82_records += usize::from(rec["src"] == "str6b_r82");
         inet6_aton_r83_records += usize::from(rec["src"] == "misc2a_inet6_aton_r83");
+        password_r85_records += usize::from(rec["src"] == "misc3a_password_r85");
+        validate_pwd_r86_records += usize::from(rec["src"] == "misc3a_validate_pwd_r86");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -1142,6 +1195,14 @@ fn replay(path: &str) {
         }
         if is_inet6_aton_r83_ruling_diff(&rec, &got) {
             inet6_aton_r83_ruled += 1;
+            continue;
+        }
+        if is_password_r85_ruling_diff(&rec, &got) {
+            password_r85_ruled += 1;
+            continue;
+        }
+        if is_validate_pwd_r86_ruling_diff(&rec, &got) {
+            validate_pwd_r86_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -1253,8 +1314,20 @@ fn replay(path: &str) {
             "{path}: records ruled by R83 (INET6_ATON vecEvalString clean mapped IPv6 prefix)"
         );
     }
+    if path == vectors() && password_r85_records > 0 {
+        assert_eq!(
+            password_r85_ruled, EXPECTED_PASSWORD_R85_RULED,
+            "{path}: records ruled by R85 (PASSWORD(NULL) vecEvalString returns NULL)"
+        );
+    }
+    if path == vectors() && validate_pwd_r86_records > 0 {
+        assert_eq!(
+            validate_pwd_r86_ruled, EXPECTED_VALIDATE_PWD_R86_RULED,
+            "{path}: records ruled by R86 (VALIDATE_PASSWORD_STRENGTH vecEvalInt <4-rune guard)"
+        );
+    }
     eprintln!(
-        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82), {inet6_aton_r83_ruled} (R83)"
+        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82), {inet6_aton_r83_ruled} (R83), {password_r85_ruled} (R85), {validate_pwd_r86_ruled} (R86)"
     );
 }
 
