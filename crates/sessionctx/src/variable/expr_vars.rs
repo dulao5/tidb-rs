@@ -79,6 +79,16 @@ pub trait ExprSessionVars {
     fn run_sleep_blocking(&self, f: &mut dyn FnMut() -> bool) -> bool {
         f()
     }
+    /// `vars.GlobalVarsAccessor.GetGlobalSysVar(name)` (`builtinValidatePasswordStrengthSig`).
+    // glue: N2 narrow interface method (for GlobalVarsAccessor.GetGlobalSysVar)
+    fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+        crate::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .ok_or_else(|| {
+                crate::variable::error::ErrUnknownSystemVar
+                    .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(name.to_owned())])
+            })
+    }
 }
 
 impl ExprSessionVars for SessionVars {
@@ -123,5 +133,10 @@ impl ExprSessionVars for SessionVars {
     // glue: N2 narrow interface
     fn set_string_user_var(&self, name: &str, str_val: &[u8], collation: &str) {
         SessionVars::set_string_user_var(self, name, str_val, collation);
+    }
+
+    // glue: N2 narrow interface
+    fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+        self.global_vars_accessor.get_global_sys_var(name)
     }
 }

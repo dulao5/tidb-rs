@@ -424,8 +424,8 @@ impl BuiltinFunc {
     // go: builtinSetTimeVarSig.RequiredOptionalEvalProps L1
     pub fn required_optional_eval_props(&self) -> OptionalEvalPropKeySet {
         use tidb_sessionctx::expropt::{
-            AdvisoryLockPropReader, KVStorePropReader, RequireOptionalEvalProps,
-            SessionVarsPropReader,
+            AdvisoryLockPropReader, CurrentUserPropReader, KVStorePropReader,
+            RequireOptionalEvalProps, SessionVarsPropReader,
         };
         match self.sig.name {
             "builtinSetStringVarSig"
@@ -443,6 +443,10 @@ impl BuiltinFunc {
             "builtinTiDBBoundedStalenessSig" => OptionalEvalPropKeySet(
                 SessionVarsPropReader.required_optional_eval_props().0
                     | KVStorePropReader.required_optional_eval_props().0,
+            ),
+            "builtinValidatePasswordStrengthSig" => OptionalEvalPropKeySet(
+                SessionVarsPropReader.required_optional_eval_props().0
+                    | CurrentUserPropReader.required_optional_eval_props().0,
             ),
             _ => OptionalEvalPropKeySet::default(),
         }

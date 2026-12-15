@@ -9,6 +9,7 @@
 //! immutable snapshots) and `GetSessionVars` returns `Arc<dyn ExprSessionVars>`.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -83,6 +84,7 @@ pub struct StaticExprSessionVars {
     collation: String,
     last_insert_id: AtomicU64,
     tidb_current_ts: String,
+    global_sys_vars: HashMap<String, String>,
     stmt_cache: Mutex<StmtCache>,
     sql_killer: Option<Arc<SqlKiller>>,
     reset_sleep_kill: bool,
@@ -102,6 +104,7 @@ impl StaticExprSessionVars {
             collation: collation.into(),
             last_insert_id: AtomicU64::new(0),
             tidb_current_ts: "0".to_owned(),
+            global_sys_vars: HashMap::new(),
             stmt_cache: Mutex::new(StmtCache::default()),
             sql_killer: None,
             reset_sleep_kill: true,
@@ -122,6 +125,14 @@ impl StaticExprSessionVars {
     // glue: builder helper for tests and govec
     pub fn with_tidb_current_ts(mut self, ts: impl Into<String>) -> Self {
         self.tidb_current_ts = ts.into();
+        self
+    }
+
+    /// Overrides a global system variable value returned by `get_global_sys_var`.
+    // glue: builder helper for tests and govec
+    pub fn with_global_sys_var(mut self, name: impl Into<String>, val: impl Into<String>) -> Self {
+        self.global_sys_vars
+            .insert(name.into().to_ascii_lowercase(), val.into());
         self
     }
 
@@ -187,5 +198,19 @@ impl ExprSessionVars for StaticExprSessionVars {
             return true;
         }
         false
+    }
+
+    // glue: N2 narrow interface (for GlobalVarsAccessor.GetGlobalSysVar)
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        let key = name.to_ascii_lowercase();
+        if let Some(v) = self.global_sys_vars.get(&key) {
+            return Ok(v.clone());
+        }
+        crate::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .ok_or_else(|| {
+                crate::variable::error::ErrUnknownSystemVar
+                    .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(name.to_owned())])
+            })
     }
 }

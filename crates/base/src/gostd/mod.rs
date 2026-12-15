@@ -124,6 +124,24 @@ pub fn is_digit(r: char) -> bool {
     is(&unicode_tables::Nd, r)
 }
 
+/// `unicode.IsUpper` reports whether the rune is an upper case letter (Unicode category `Lu`).
+// go-std: unicode.IsUpper L1
+pub fn is_upper(r: char) -> bool {
+    if r.is_ascii() {
+        return r.is_ascii_uppercase();
+    }
+    is(&unicode_tables::Lu, r)
+}
+
+/// `unicode.IsLower` reports whether the rune is a lower case letter (Unicode category `Ll`).
+// go-std: unicode.IsLower L1
+pub fn is_lower(r: char) -> bool {
+    if r.is_ascii() {
+        return r.is_ascii_lowercase();
+    }
+    is(&unicode_tables::Ll, r)
+}
+
 /// `unicode.IsDigit(rune(b))` for a byte of a Go string (`rune(precision[0])`).
 // glue: Go rune(byte) conversion
 pub fn is_digit_byte(b: u8) -> bool {

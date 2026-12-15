@@ -499,6 +499,36 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_miscellaneous::TIDB_ROW_CHECKSUM_CLASS,
     ),
     (
+        ast::DesDecrypt,
+        &crate::builtin_encryption::DES_DECRYPT_CLASS,
+    ),
+    (
+        ast::DesEncrypt,
+        &crate::builtin_encryption::DES_ENCRYPT_CLASS,
+    ),
+    (ast::Encrypt, &crate::builtin_encryption::ENCRYPT_CLASS),
+    (
+        ast::OldPassword,
+        &crate::builtin_encryption::OLD_PASSWORD_CLASS,
+    ),
+    (
+        ast::PasswordFunc,
+        &crate::builtin_encryption::PASSWORD_CLASS,
+    ),
+    (
+        ast::RandomBytes,
+        &crate::builtin_encryption::RANDOM_BYTES_CLASS,
+    ),
+    (ast::MD5, &crate::builtin_encryption::MD5_CLASS),
+    (ast::SHA1, &crate::builtin_encryption::SHA1_CLASS),
+    (ast::SHA, &crate::builtin_encryption::SHA_CLASS),
+    (ast::SHA2, &crate::builtin_encryption::SHA2_CLASS),
+    (ast::SM3, &crate::builtin_encryption::SM3_CLASS),
+    (
+        ast::ValidatePasswordStrength,
+        &crate::builtin_encryption::VALIDATE_PASSWORD_STRENGTH_CLASS,
+    ),
+    (
         ast::JSONArrayInsert,
         &crate::builtin_json::JSON_ARRAY_INSERT_CLASS,
     ),

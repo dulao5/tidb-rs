@@ -284,6 +284,22 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - `crates/planner/tests/govec_{findbest,optdriver,selectbuild}.rs` 的 2 条 `SELECT NAME_CONST('n', 1) FROM t2` 脱离 `D08.9` 边界，进入 `logical_plan_builder.rs:1669` 的 `eval_ast_expr()`（`D09.2` 边界，3 处 `D08.9` 边界均归零）。
   - `crates/session/tests/slow_log.rs::blocked_statement_is_not_slow_logged` 原借 `SLEEP(0)` 作为未移植 `D08.9` 哨兵，改用未移植的 `MD5('a')`。
 
+## 12. Wave 2 `MISC3a`：哈希、口令、随机字节、口令强度与 4 个错误桩（`builtin_encryption.go` / `_vec.go` + `D00.3` `password_validation.go`）
+
+- **范围**：`pkg/expression/builtin_encryption.go` 与 `builtin_encryption_vec.go` 中 11 个函数类（12 个 SQL 名称，共 41 个 D08.9 函数）：`DES_DECRYPT`、`DES_ENCRYPT`、`ENCRYPT`、`OLD_PASSWORD`（构建期返回 `ErrFunctionNotExists` 1305）、`PASSWORD`（`4505`）、`RANDOM_BYTES`（`4506`）、`MD5`（`4504`）、`SHA1`/`SHA`（`4507`，共享 `sha1FunctionClass`，仅 `ast::SHA` 保持 `collation.rs:367` 的 `ASCII` repertoire）、`SHA2`（`4508`）、`SM3`（`pb_code = 0`，`flen = 40` 与 Go 一致）、`VALIDATE_PASSWORD_STRENGTH`（`pb_code = 0`，`OptPropSessionVars | OptPropCurrentUser`）；另整文件按需移植 `D00.3` `pkg/util/password-validation/password_validation.go`（5 个函数，落于 `crates/sessionctx/src/password_validation.rs`）。
+- **依赖**：复用 `Cargo.lock` 既有 RustCrypto `sha1 = "0.10"`、`sha2 = "0.10"` 与 `rand = "0.8"`（`OsRng`），新增 `md-5 = "0.10"` 与 `sm3 = "0.4"`（均共用 `digest = "0.10"`）。
+- **语义与基础设施**：
+  - `gostd::is_upper` / `gostd::is_lower`（`crates/base/src/gostd/mod.rs`）按 Go `unicode.IsUpper`/`IsLower` 查 `Lu`/`Ll` 表，保证 `ValidatePasswordMediumPolicy` 字符分类与 Go 一致。
+  - `ExprSessionVars::get_global_sys_var` 贯通 `SessionVars`（直调 `global_vars_accessor`）与 `StaticExprSessionVars`（供 `exprstatic` / `govec` 注入全局 sysvar 覆写）；实时会话中 `SessionView` 不在每条语句热路径上加锁或分配内存读 `global_vars_accessor`，且 `VALIDATE_PASSWORD_STRENGTH` 在实时会话中先经 `OptPropCurrentUser` 命中既有的 `D04.1` `BlockedPropProvider`。
+  - `PASSWORD`：空串返回 `""` 不附 warning；非空附带 `errDeprecatedSyntaxNoReplacement("PASSWORD", "")`（1681）并返回 `"*" + UPPER_HEX(SHA1(SHA1(bytes)))`。
+  - `SHA2(str, hash_length)`：仅接受 `0`/`256`、`224`、`384`、`512`，其余返回 `NULL` 且无 warning/error。
+  - `RANDOM_BYTES(len)`：`len < 1 || len > 1024` 报 `ErrOverflow("length", "random_bytes")`（1690），其余从 `OsRng` 读取 `len` 字节。
+  - **宪法第 9.3 条裁定 `R85`（`#1150`，`upstream-pitfall`、`go-bug-fixed`，维护者 2026-12-15 确认）**：Go v8.5.8 `builtinPasswordSig.vecEvalString`（`builtin_encryption_vec.go:726-729`）对 `NULL` 输入调用 `result.AppendString("")` 返回非空空串而非 `NULL`；Go 逐行路径、常量折叠与 MySQL 均返回 `NULL`，且 `PASSWORD` 不下推 TiKV。`tidb-rs` 在逐行与向量路径均返回 `NULL`，配回归单测与 `govec_cast` 定向过滤。
+  - **宪法第 9.3 条裁定 `R86`（`#1151`，`upstream-pitfall`、`go-bug-fixed`，维护者 2026-12-15 确认）**：Go v8.5.8 `builtinValidatePasswordStrengthSig.vecEvalInt`（`builtin_encryption_vec.go:917-930`）漏掉 `len([]rune(str)) < 4` 检查，在 `validate_password.enable = ON` 时对 `''`/`'abc'` 返回 `25` 而非 `0`；Go 逐行路径、常量折叠与 MySQL 8.0 均返回 `0`，且 `pbCode = 0` 不下推 TiKV。`tidb-rs` 在逐行与向量路径均返回 `0`，配回归单测与 `govec_cast` 定向过滤。
+- **下推与哨兵联动**：
+  - 重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 `MD5`、`Password`、`RandomBytes`、`SHA1`、`SHA2` 5 个 `D08.3-1` PB 桩（`21 → 16`）；`govec_pushdown` 0 差异。
+  - `slow_log.rs`、`router/tests.rs`、`server_driver.rs` 原借 `MD5('a')` 作为未移植 `D08.9` 哨兵，改用未移植的 `BIT_COUNT(1)`（`MISC4`）。
+
 ## 本文所用 ID
 
 - `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）
@@ -304,9 +320,11 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `MISC1a`、`MISC1b`：Wave 1 本块切片（字符集信息族、`IF`/`IFNULL` 控制流族）；`MISC2a`–`MISC5a/5b`：Wave 2 本块收口切片；`STR1`–`STR6b`：`D08.6` 字符串函数切片
 - `P1-1`–`P1-4`、`D08.3-1`：`tasks.md` 继承项
 - `R83`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1143`，修复 Go `INET6_ATON` `vecEvalString` `resv6` 缓冲污染）
+- `R85`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1150`，修复 Go `PASSWORD(NULL)` `vecEvalString` 返回非空空串 bug）
+- `R86`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1151`，修复 Go `VALIDATE_PASSWORD_STRENGTH` `vecEvalInt` 漏 `< 4` rune 检查 bug）
 - `N4`：基础设计 spec，表达式求值框架（RPN、`#[eval_fn]`、双驱动）
 - `VS-Join`：多表连接纵向切片；`VSJ-10`：其表达式函数工作项（`VSJ-10a` 为 `LIKE` 与 `IN`，`VSJ-10b` 为 `CASE WHEN`）
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
 - `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
 - `X`：不移植的 Go 代码（IN 对 JSON / VECTOR、写路径、DDL、测试工具等）
-- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`：tidb-rs 仓库的 issue / PR 编号
+- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`：tidb-rs 仓库的 issue / PR 编号

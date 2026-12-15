@@ -22,6 +22,7 @@ pub mod exprstatic;
 pub mod globalconn;
 pub mod hint;
 pub mod kvcache;
+pub mod password_validation;
 pub mod planbase;
 pub mod planctx;
 pub mod ranger;
