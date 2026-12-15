@@ -425,7 +425,7 @@ pub struct StatementContext {
     /// TableIDs (Go `[]int64`). Behind a lock: the executor builder appends to it while
     /// executors built earlier in the same statement already share the context (a join's
     /// second child); read with [`StatementContext::table_ids`].
-    table_ids: Mutex<Vec<i64>>,
+    table_ids: Arc<Mutex<Vec<i64>>>,
     /// IndexNames (Go `[]string`), behind a lock for the same reason as `table_ids`.
     index_names: Mutex<Vec<String>>,
     /// StmtType (Go `string`), behind a lock: `ExecStmt.Exec` labels the statement after its
@@ -671,7 +671,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         resource_group_name: String::new(),
         is_tikv: AtomicBool::new(false),
         is_tiflash: AtomicBool::new(false),
-        table_ids: Mutex::new(Vec::new()),
+        table_ids: Arc::new(Mutex::new(Vec::new())),
         index_names: Mutex::new(Vec::new()),
         stmt_type: Mutex::new(String::new()),
         original_sql: String::new(),
@@ -1021,7 +1021,8 @@ impl StatementContext {
         clear_reusable_string(resource_group_name);
         is_tikv.store(false, Ordering::SeqCst);
         is_tiflash.store(false, Ordering::SeqCst);
-        clear_reusable_vec(table_ids.get_mut().unwrap_or_else(|e| e.into_inner()));
+        clear_reusable_vec(&mut lock(table_ids));
+        *table_ids = Arc::new(Mutex::new(Vec::new()));
         clear_reusable_vec(index_names.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_string(stmt_type.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_string(original_sql);
@@ -1420,6 +1421,12 @@ impl StatementContext {
     // glue: accessor of the StmtType field (locked, see the field)
     pub fn set_stmt_type(&self, stmt_type: String) {
         *lock(&self.stmt_type) = stmt_type;
+    }
+
+    /// Shared handle to `TableIDs` for `SessionView` (used by `SLEEP()` kill-reset check).
+    // glue: N2 handle for SessionView
+    pub fn table_ids_handle(&self) -> Arc<Mutex<Vec<i64>>> {
+        Arc::clone(&self.table_ids)
     }
 
     /// TableIDs (Go reads the field; a copy, the field is behind a lock).

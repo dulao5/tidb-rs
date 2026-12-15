@@ -7054,15 +7054,22 @@ mod tests {
             //    write code 1235 (not 1105, #688) into `SHOW WARNINGS` / `SHOW ERRORS`,
             //    and report `(1, 1)` counts.
             if mode == NewStackMode::Strict {
-                // REGEXP is now ported (D08.6 STR6a) and evaluates on the new stack.
+                // REGEXP (D08.6 STR6a) and SLEEP (D08.9 MISC2b) are ported and evaluate on the
+                // new stack.
                 assert_eq!(
                     parity_query(&mut cc, &mut client, "SELECT 'a' REGEXP 'a'")
                         .await
                         .unwrap(),
                     vec![vec![Some("1".to_owned())]]
                 );
+                assert_eq!(
+                    parity_query(&mut cc, &mut client, "SELECT SLEEP(0)")
+                        .await
+                        .unwrap(),
+                    vec![vec![Some("0".to_owned())]]
+                );
                 for (sql, expect_blocked_by) in [
-                    ("SELECT SLEEP(0)", false),
+                    ("SELECT MD5('a')", false),
                     // LIKE and REGEXP are ported (D08.6); multi-element IN over JSON passes the
                     // router's precheck and hits the new-stack `blocked-by:D08.9` stub.
                     (

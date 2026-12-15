@@ -707,6 +707,7 @@ impl ServerSessionManager {
 /// Signals `SqlKiller`, cancels any statement/connection tokens, and invokes `FinishResultSet`.
 // go: killQuery L2 (also cancels FinishCancel/KillCancel/dispatch_cancel tokens for async wakeups)
 fn kill_query(conn: &ConnControl, max_execution_time: bool, runaway: bool) {
+    let epoch = conn.killer.reset_epoch();
     if runaway {
         conn.killer.send_kill_signal(RunawayQueryExceeded);
     } else if max_execution_time {
@@ -721,7 +722,7 @@ fn kill_query(conn: &ConnControl, max_execution_time: bool, runaway: bool) {
     if let Some(dc) = conn.dispatch_cancel.read().as_ref() {
         dc.cancel();
     }
-    conn.killer.finish_result_set();
+    conn.killer.finish_result_set_at(epoch);
 }
 
 impl SessionManager for ServerSessionManager {

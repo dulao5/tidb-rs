@@ -3881,21 +3881,23 @@ impl ClientConn {
 
     // glue: chunk-boundary kill / finish_cancel check
     fn check_kill_boundary(&self, finish_tok: Option<&ChildToken>) -> Result<(), Error> {
-        let cancelled = finish_tok.is_some_and(|tok| tok.is_cancelled())
-            || self
-                .finish_cancel
-                .as_ref()
-                .is_some_and(|tok| tok.is_cancelled());
         if let Some(ctx) = self.ctx.as_ref() {
             let killer = ctx.sql_killer();
             killer.handle_signal()?;
-            if cancelled {
+            if killer.is_finish_result_set_triggered() {
                 return Err(SqlKiller::signal_to_error(
                     QueryInterrupted,
                     ctx.connection_id(),
                 ));
             }
-        } else if cancelled {
+            return Ok(());
+        }
+        let cancelled = finish_tok.is_some_and(|tok| tok.is_cancelled())
+            || self
+                .finish_cancel
+                .as_ref()
+                .is_some_and(|tok| tok.is_cancelled());
+        if cancelled {
             return Err(SqlKiller::signal_to_error(
                 QueryInterrupted,
                 self.connection_id,

@@ -158,15 +158,15 @@ fn install_connection_alive<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 fn check_write_kill(
     ctrl: Option<&Arc<tidb_server::session_mgr::ConnControl>>,
-    finish_cancel: Option<&tidb_runtime::cancel::ChildToken>,
+    _finish_cancel: Option<&tidb_runtime::cancel::ChildToken>,
 ) -> Result<(), ConnError> {
     let Some(ctrl) = ctrl else {
         return Ok(());
     };
-    if finish_cancel.is_some_and(|fc| fc.is_cancelled()) || ctrl.killer.get_kill_signal() != 0 {
-        if let Err(err) = ctrl.killer.handle_signal() {
-            return Err(ConnError::Sql(SqlError::from_tidb_error(&err)));
-        }
+    if let Err(err) = ctrl.killer.handle_signal() {
+        return Err(ConnError::Sql(SqlError::from_tidb_error(&err)));
+    }
+    if ctrl.killer.is_finish_result_set_triggered() {
         return Err(ConnError::Sql(SqlError::new(
             code::ER_QUERY_INTERRUPTED,
             "Query execution was interrupted",

@@ -526,6 +526,18 @@ impl Walker {
                 if name == "tidb_current_tso" {
                     self.reads_tidb_current_ts = true;
                 }
+                // Side-effecting functions inside subqueries must remain off the new stack so
+                // compile-time retry (`EvalSubqueryFirstRow` after lazy `GetStmtReadTS`, SIEVE
+                // cache miss, or TiFlash replan) cannot replay side effects (wall-clock sleep or
+                // advisory lock mutations).
+                if self.in_subquery > 0
+                    && matches!(
+                        name.as_str(),
+                        "sleep" | "get_lock" | "release_lock" | "release_all_locks"
+                    )
+                {
+                    self.reject("side-effecting function in subquery")?;
+                }
                 self.ported_fn_depth += 1;
                 let res = self.exprs(&f.args);
                 self.ported_fn_depth -= 1;

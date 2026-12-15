@@ -267,6 +267,23 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - **宪法第 9.3 条裁定 `R83`（`#1143`，`upstream-pitfall`、`go-bug-fixed`，维护者 2026-12-15 确认）**：Go v8.5.8 `builtinInet6AtonSig.vecEvalString`（`builtin_miscellaneous_vec.go:484-505`）跨行复用 `resv6` 缓冲，前一行非 mapped IPv6（如 `'2001:db8::1'`）写入 `resv6[0..10]` 后，后续行 mapped IPv6（如 `'::ffff:1.2.3.4'`）仅写 `res[10..16]`，静默污染高 10 字节为 `20010DB8000000000000FFFF01020304`。Go 逐行路径、TiKV 与 MySQL 8.0 均返回正确的 `00000000000000000000FFFF01020304`，且 `INET6_ATON` 不下推 TiKV。`tidb-rs` 始终输出干净的零前缀 16 字节，登记 `R83` + Rule 17 单测 + 定向 govec 过滤。
   - **下推与规划器测试**：这 16 个签名在 `infer_pushdown.rs` 均不推 TiKV（与 Go 一致），无需改动 `copr_eval_oracle.rs`；`crates/planner/tests/{partition_table,partition_pruning}.rs` 原借 `inet_aton(\`ts\`)` 作为未移植 `D08.9` 哨兵，改为仍未移植的 `bit_count(\`ts\`)` 并补充 `inet_aton` 正向校验。
 
+## 11. Wave 2 `MISC2b`：`builtin_miscellaneous` 剩余 92 函数收口
+
+- **范围（92 个 Go 函数，17 个函数类；4 个 PB 码 `25 → 21`；整个 `builtin_miscellaneous.go` + `_vec.go` 164/164 收口、govec 0 豁免）**：
+  - `SLEEP`（`sleepFunctionClass` + `builtinSleepSig` + `doSleep`，PB 码 `4551` 仅经 `distsql_builtin.rs`，`getFunction` `pb_code = 0`，向量化）：
+    - 在 `ExprSessionVars` 新增 `handle_sleep_kill(&self) -> bool`（`SessionView` 持有 `Arc<SqlKiller>`、`StatementContext::table_ids_handle()` 与 `in_dml` 标志，命中断开信号且 `!TableIDs && !InInsert/Update/Delete` 时重置 `SQLKiller`，与 Go `doSleep` 一致）。
+    - 向量版采用 `ArgsFallback::OwnArgs(sleep_vec_eval_int)`，精确保留 Go 的中断短路语义（第 `i` 行被 kill 后，立即将 `i..n` 全部填 `1` 并返回，不再休眠或校验后续行）。
+  - Advisory Locks 5 类（`GET_LOCK` `4552`、`RELEASE_LOCK` `4553`、`IS_FREE_LOCK`、`IS_USED_LOCK`、`RELEASE_ALL_LOCKS`，均 `novec`、`getFunction` `pb_code = 0`）：接入 `AdvisoryLockPropReader` 与 `required_optional_eval_props()`，完整移植双阶段锁名校验（`RuneCount <= 64` -> `strings.ToLower` -> 再次 `RuneCount <= 64`）、`GET_LOCK` 超时裁剪至 `innodb_lock_wait_timeout.MaxValue`（3600）并附带 `errTruncatedWrongValue` warning、以及 `ErrLockWaitTimeout -> 0` / `ErrLockDeadlock -> errUserLockDeadlock` 映射（实时会话的持久化锁表仍由 `D05.3` `BlockedPropProvider` 承接）。
+  - UUID 族 5 类：`UUID`（`4569`，RFC 4122 Version 1 时间戳 + 时钟序列 + 随机组播节点，向量化，是本切片唯一可下推 TiKV 的签名）、`IS_UUID`（`4571`，向量化）、`UUID_TO_BIN` / `BIN_TO_UUID`（向量化，`ArgsFallback::OwnArgs` 精确保留 Go 逐行懒求 `args[1]` vs 向量预求 `args[1]` 差异，含 `swapBinaryUUID`/`swapStringUUID` 及 `google/uuid@v1.6.0` 解析规则）、`UUID_SHORT`（返回 `ErrFunctionNotExists`）。
+  - `NAME_CONST`（8 种 `EvalType` 签名，`VectorFloat32` 与 Go 一致为 `novec`，其余 7 种经 `ArgsFallback::OwnArgs` 直接转发 `args[1]`，运行时从不求值 `args[0]`）。
+  - `VITESS_HASH`（`4570`，向量化）与 `TIDB_SHARD`（`4572`，`novec`）：内置零依赖标准 FIPS 46-3 DES 空密钥（`[0u8; 8]`）单块加密 `vitess_hash_uint64`（与 Go `pkg/util/vitess.HashUint64` 逐位一致）。
+  - 其余 3 个错误桩类：`DEFAULT`、`MASTER_POS_WAIT`（`ErrFunctionNotExists`）、`TIDB_ROW_CHECKSUM`（`ErrNotSupportedYet`，快速点查仍走 `point_get` 既有路径）。
+- **下推与规划器/会话测试联动**：
+  - 重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 `Sleep`、`Lock`、`ReleaseLock`、`UUID` 4 个 `D08.3-1` PB 桩（`25 → 21`）；`govec_pushdown` 0 差异。
+  - `crates/planner/tests/govec_rangerbuild.rs` 接通真实 `builtinTidbShardSig`，解堵全部 21 条 `shard.add:D08.9` 记录（`EXPECTED_BLOCKED = &[]`）。
+  - `crates/planner/tests/govec_{findbest,optdriver,selectbuild}.rs` 的 2 条 `SELECT NAME_CONST('n', 1) FROM t2` 脱离 `D08.9` 边界，进入 `logical_plan_builder.rs:1669` 的 `eval_ast_expr()`（`D09.2` 边界，3 处 `D08.9` 边界均归零）。
+  - `crates/session/tests/slow_log.rs::blocked_statement_is_not_slow_logged` 原借 `SLEEP(0)` 作为未移植 `D08.9` 哨兵，改用未移植的 `MD5('a')`。
+
 ## 本文所用 ID
 
 - `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）

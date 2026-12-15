@@ -63,6 +63,22 @@ pub trait ExprSessionVars {
         self.user_vars()
             .set_user_var_val(&name, new_collation_string_datum(str_val.to_vec(), coll));
     }
+    /// Checks `vars.SQLKiller.HandleSignal()` during `SLEEP()`.
+    ///
+    /// Returns `true` if the statement has been killed; when the statement touches no tables
+    /// and is not an INSERT/UPDATE/DELETE (`len(StmtCtx.TableIDs) == 0 && !InInsertStmt
+    /// && !InUpdateStmt && !InDeleteStmt`), also resets `SQLKiller`, matching Go `doSleep`.
+    // glue: N2 narrow interface method (for doSleep)
+    fn handle_sleep_kill(&self) -> bool {
+        false
+    }
+    /// Runs `f` off the async worker pool when supported by the host runtime (`SessionView`
+    /// uses `tokio::task::block_in_place` on multi-thread Tokio runtimes so concurrent
+    /// statements and `KILL` are never starved by `SLEEP()`).
+    // glue: N2 narrow interface method (for doSleep non-starving wait)
+    fn run_sleep_blocking(&self, f: &mut dyn FnMut() -> bool) -> bool {
+        f()
+    }
 }
 
 impl ExprSessionVars for SessionVars {

@@ -77,6 +77,10 @@ pub struct SqlKiller {
     pub is_connection_alive: ArcSwapOption<AliveFn>,
     on_kill: ArcSwapOption<FinishFn>,
     on_reset: ArcSwapOption<FinishFn>,
+    /// Monotonic epoch incremented on every [`Self::reset`] call.
+    reset_epoch: AtomicU64,
+    /// `epoch + 1` of the most recent [`Self::finish_result_set`] call (`0` = never triggered).
+    finish_epoch: AtomicU64,
 }
 
 /// An `atomic.Pointer[time.Time]` that is nil or holds a monotonic time: nanoseconds since
@@ -260,12 +264,38 @@ impl SqlKiller {
         Self::error_for_signal(status, self.conn_id.load(SeqCst))
     }
 
-    // go: SQLKiller.FinishResultSet L1
-    pub fn finish_result_set(&self) {
+    /// Returns the current monotonic reset epoch (incremented by [`Self::reset`]).
+    // glue: epoch accessor for race-safe FinishResultSet across SLEEP::Reset
+    pub fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(SeqCst)
+    }
+
+    /// Returns whether [`Self::finish_result_set`] fired since the most recent [`Self::reset`].
+    // glue: epoch check so a KILL consumed by SLEEP::Reset does not keep aborting write_result_set
+    pub fn is_finish_result_set_triggered(&self) -> bool {
+        let epoch = self.reset_epoch.load(SeqCst);
+        self.finish_epoch.load(SeqCst) == epoch.wrapping_add(1)
+    }
+
+    /// Triggers the registered `FinishResultSet` callback only if `reset_epoch` still equals
+    /// `epoch`, preventing a concurrent `KILL` that was already consumed and reset by `SLEEP`
+    /// from cancelling result writing after `reset()`.
+    // glue: epoch-guarded FinishResultSet for kill_query
+    pub fn finish_result_set_at(&self, epoch: u64) {
+        if self.reset_epoch.load(SeqCst) != epoch {
+            return;
+        }
+        self.finish_epoch.store(epoch.wrapping_add(1), SeqCst);
         let g = self.finish.lock();
         if let Some(f) = g.as_ref() {
             f();
         }
+    }
+
+    // go: SQLKiller.FinishResultSet L1
+    pub fn finish_result_set(&self) {
+        let epoch = self.reset_epoch.load(SeqCst);
+        self.finish_result_set_at(epoch);
     }
 
     // go: SQLKiller.SetFinishFunc L1
@@ -339,6 +369,7 @@ impl SqlKiller {
         // go-fix pingcap/tidb#70776: one swap instead of load + store, so a signal sent in
         // between is not overwritten.
         let status = self.signal.swap(UnspecifiedKillSignal, SeqCst);
+        self.reset_epoch.fetch_add(1, SeqCst);
         inject_call(&AFTER_RESET_KILL_SIGNAL_SWAP);
         if status != UnspecifiedKillSignal {
             tidb_base::log_warn!("kill finished", "conn" => self.conn_id.load(SeqCst));

@@ -442,6 +442,62 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_miscellaneous::IS_IPV4_MAPPED_CLASS,
     ),
     (ast::IsIPv6, &crate::builtin_miscellaneous::IS_IPV6_CLASS),
+    (ast::Sleep, &crate::builtin_miscellaneous::SLEEP_CLASS),
+    (ast::GetLock, &crate::builtin_miscellaneous::LOCK_CLASS),
+    (
+        ast::ReleaseLock,
+        &crate::builtin_miscellaneous::RELEASE_LOCK_CLASS,
+    ),
+    (
+        ast::IsFreeLock,
+        &crate::builtin_miscellaneous::IS_FREE_LOCK_CLASS,
+    ),
+    (
+        ast::IsUsedLock,
+        &crate::builtin_miscellaneous::IS_USED_LOCK_CLASS,
+    ),
+    (
+        ast::ReleaseAllLocks,
+        &crate::builtin_miscellaneous::RELEASE_ALL_LOCKS_CLASS,
+    ),
+    (ast::UUID, &crate::builtin_miscellaneous::UUID_CLASS),
+    (ast::IsUUID, &crate::builtin_miscellaneous::IS_UUID_CLASS),
+    (
+        ast::UUIDToBin,
+        &crate::builtin_miscellaneous::UUID_TO_BIN_CLASS,
+    ),
+    (
+        ast::BinToUUID,
+        &crate::builtin_miscellaneous::BIN_TO_UUID_CLASS,
+    ),
+    (
+        ast::UUIDShort,
+        &crate::builtin_miscellaneous::UUID_SHORT_CLASS,
+    ),
+    (
+        ast::NameConst,
+        &crate::builtin_miscellaneous::NAME_CONST_CLASS,
+    ),
+    (
+        ast::VitessHash,
+        &crate::builtin_miscellaneous::VITESS_HASH_CLASS,
+    ),
+    (
+        ast::TiDBShard,
+        &crate::builtin_miscellaneous::TIDB_SHARD_CLASS,
+    ),
+    (
+        ast::DefaultFunc,
+        &crate::builtin_miscellaneous::DEFAULT_CLASS,
+    ),
+    (
+        ast::MasterPosWait,
+        &crate::builtin_miscellaneous::MASTER_POS_WAIT_CLASS,
+    ),
+    (
+        ast::TiDBRowChecksum,
+        &crate::builtin_miscellaneous::TIDB_ROW_CHECKSUM_CLASS,
+    ),
     (
         ast::JSONArrayInsert,
         &crate::builtin_json::JSON_ARRAY_INSERT_CLASS,

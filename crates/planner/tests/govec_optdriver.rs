@@ -87,8 +87,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// or a new one, fails here: update the pin in the same PR. Set `GOVEC_OPTDRIVER_BLOCKED=1`
 /// to list the statements.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Built-in function families not ported yet (NAME_CONST, ...).
-    ("D08.9", 2),
+    // `SELECT NAME_CONST('n', 1) FROM t2` result-column naming hits `eval_ast_expr` (D09.2).
+    ("D09.2", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // Static partition pruning mode (B1 / EXC.B).
