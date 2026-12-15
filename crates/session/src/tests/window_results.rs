@@ -209,3 +209,96 @@ fn window_explain_and_explain_analyze_shuffle_receiver() {
         "ShuffleReceiver actRows must match executed rows (matching stub ID in RuntimeStatsColl): {receiver_row:?}"
     );
 }
+
+/// R84 (#1149): Regression test for re-opening `WindowExec` on the inner side of an Apply
+/// (correlated subquery) with `tidb_enable_pipelined_window_function = 0` at both
+/// `tidb_window_concurrency = 1` (direct `WindowExec`) and `tidb_window_concurrency = 4`
+/// (`ShuffleExec -> WindowExec`).
+///
+/// Go TiDB v8.5.8's `WindowExec` omits `Open()`, so `executed` stays `true` after the first outer
+/// row and every subsequent outer row receives an empty inner result (`NULL` for `MAX(rn)`, `0`
+/// for `COUNT(*)`) — or hangs indefinitely under `ShuffleExec`. Rust's `WindowExec::open` resets
+/// per-execution state and returns the true per-outer-row values in both modes.
+#[test]
+fn r84_correlated_subquery_window_reopen_pipelined_off_conc_1_and_4() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = join_tables_store();
+
+    // `t2` rows: (a, b) = (1, 2), (1, 5), (2, 3), (3, NULL), (NULL, 7), (1, 20), (3, 9).
+    // Counts per `a`: a=1 -> 3, a=2 -> 1, a=3 -> 2, a=NULL -> 0 (NULL for MAX, 0 for COUNT).
+    // Ordered by `u.b` (NULL first):
+    //   (3, NULL) -> (2, 2)
+    //   (1, 2)    -> (3, 3)
+    //   (2, 3)    -> (1, 1)
+    //   (1, 5)    -> (3, 3)
+    //   (NULL, 7) -> (NULL, 0)
+    //   (3, 9)    -> (2, 2)
+    //   (1, 20)   -> (3, 3)
+    let expected: Vec<Vec<&str>> = vec![
+        vec!["3", "NULL", "2", "2"],
+        vec!["1", "2", "3", "3"],
+        vec!["2", "3", "1", "1"],
+        vec!["1", "5", "3", "3"],
+        vec!["NULL", "7", "NULL", "0"],
+        vec!["3", "9", "2", "2"],
+        vec!["1", "20", "3", "3"],
+    ];
+
+    // Variant 1: ORDER BY only (matches #1149 repro shape); Variant 2: PARTITION BY + ORDER BY
+    // (guaranteed to insert `Shuffle` under `Apply` at `tidb_window_concurrency = 4`).
+    let sql_order_only = "\
+        SELECT u.a, u.b, \
+               (SELECT MAX(rn) FROM (SELECT ROW_NUMBER() OVER (ORDER BY b) rn FROM t2 WHERE t2.a = u.a) x), \
+               (SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER (ORDER BY b) rn FROM t2 WHERE t2.a = u.a) x) \
+        FROM t2 u ORDER BY u.b";
+    let sql_partitioned = "\
+        SELECT u.a, u.b, \
+               (SELECT MAX(rn) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) rn FROM t2 WHERE t2.a = u.a) x), \
+               (SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) rn FROM t2 WHERE t2.a = u.a) x) \
+        FROM t2 u ORDER BY u.b";
+
+    for conc in ["1", "4"] {
+        let mut s = join_tables_session(&store);
+        s.vars_mut()
+            .set_system_var("tidb_enable_pipelined_window_function", "0")
+            .unwrap();
+        s.vars_mut()
+            .set_system_var("tidb_window_concurrency", conc)
+            .unwrap();
+
+        for (label, sql, expect_shuffle_at_4) in [
+            ("order_only", sql_order_only, false),
+            ("partitioned", sql_partitioned, true),
+        ] {
+            let explain = explain_rows(&mut s, &format!("EXPLAIN FORMAT='brief' {sql}"));
+            let ops: Vec<&str> = explain.iter().map(|r| r[0].as_str()).collect();
+            assert!(
+                ops.iter().any(|op| op.contains("Apply")),
+                "conc={conc} {label}: expected Apply in EXPLAIN: {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|op| op.contains("Window")),
+                "conc={conc} {label}: expected Window in EXPLAIN: {ops:?}"
+            );
+            if conc == "4" && expect_shuffle_at_4 {
+                assert!(
+                    ops.iter()
+                        .any(|op| op.contains("Shuffle") && !op.contains("ShuffleReceiver")),
+                    "conc={conc} {label}: expected Shuffle under Apply in EXPLAIN: {ops:?}"
+                );
+            }
+
+            let (_cols, rows) = run_text(&mut s, sql)
+                .unwrap_or_else(|e| panic!("conc={conc} {label} failed: {e:?}"));
+            let got: Vec<Vec<&str>> = rows
+                .iter()
+                .map(|r| r.iter().map(String::as_str).collect())
+                .collect();
+            assert_eq!(
+                got, expected,
+                "R84 mismatch at pipelined=0 conc={conc} ({label})"
+            );
+        }
+    }
+}

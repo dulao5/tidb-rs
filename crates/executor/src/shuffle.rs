@@ -78,6 +78,7 @@ pub struct ShuffleExec {
     executed: bool,
 
     /// Each `data_source` has a corresponding `splitter`.
+    expected_data_sources: usize,
     splitters: Vec<PartitionSplitter>,
     data_sources: Vec<Box<dyn Executor>>,
 
@@ -107,12 +108,14 @@ impl ShuffleExec {
         workers: Vec<ShuffleWorker>,
         stmt_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
     ) -> Self {
+        let expected_data_sources = data_sources.len();
         Self {
             base,
             concurrency,
             workers,
             prepared: false,
             executed: false,
+            expected_data_sources,
             splitters,
             data_sources,
             ds_worker_channels: Vec::new(),
@@ -181,14 +184,29 @@ impl ShuffleExec {
     }
 
     /// Joins all spawned tasks and restores `data_sources`, `splitters`, and `workers` in index
-    /// order so `Close` can close every child executor cleanly.
+    /// order so `Close` can close every child executor cleanly. Any `JoinError` (panic outside
+    /// `catch_unwind` or task cancellation) is logged and returned rather than swallowed.
     // glue: M-WG restore owned executors from spawned tasks before closing
-    async fn join_and_restore(&mut self) {
+    async fn join_and_restore(&mut self) -> Option<Error> {
+        let mut first_err: Option<Error> = None;
         if !self.data_source_handles.is_empty() {
             let mut recovered = Vec::with_capacity(self.data_source_handles.len());
             for handle in self.data_source_handles.drain(..) {
-                if let Ok(item) = handle.await {
-                    recovered.push(item);
+                match handle.await {
+                    Ok(item) => recovered.push(item),
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        tidb_base::log_warn!(
+                            "shuffle task ended without returning",
+                            "task" => "ShuffleFetchDataAndSplit",
+                            "error" => err_str.as_str(),
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(Error::plain(format!(
+                                "shuffle data source task failed: {err_str}"
+                            )));
+                        }
+                    }
                 }
             }
             recovered.sort_by_key(|(idx, _, _)| *idx);
@@ -202,13 +220,27 @@ impl ShuffleExec {
         if !self.worker_handles.is_empty() {
             let mut recovered = Vec::with_capacity(self.worker_handles.len());
             for handle in self.worker_handles.drain(..) {
-                if let Ok(item) = handle.await {
-                    recovered.push(item);
+                match handle.await {
+                    Ok(item) => recovered.push(item),
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        tidb_base::log_warn!(
+                            "shuffle task ended without returning",
+                            "task" => "ShuffleWorker",
+                            "error" => err_str.as_str(),
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(Error::plain(format!(
+                                "shuffle worker task failed: {err_str}"
+                            )));
+                        }
+                    }
                 }
             }
             recovered.sort_by_key(|(idx, _)| *idx);
             self.workers = recovered.into_iter().map(|(_, w)| w).collect();
         }
+        first_err
     }
 }
 
@@ -236,6 +268,20 @@ impl Executor for ShuffleExec {
     /// Open implements the Executor Open interface.
     // go: ShuffleExec.Open L1 [M-GO, M-CH]
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        if self.data_sources.len() != self.expected_data_sources
+            || self.splitters.len() != self.expected_data_sources
+            || self.workers.len() != self.concurrency
+        {
+            return Err(Error::plain(format!(
+                "internal error: ShuffleExec cannot reopen after failed task join (data_sources={}/{}, splitters={}/{}, workers={}/{})",
+                self.data_sources.len(),
+                self.expected_data_sources,
+                self.splitters.len(),
+                self.expected_data_sources,
+                self.workers.len(),
+                self.concurrency,
+            )));
+        }
         for s in &mut self.data_sources {
             exec::open(ctx, s.as_mut()).await?;
         }
@@ -306,7 +352,11 @@ impl Executor for ShuffleExec {
         // Drop output_rx so any worker trying to send on output_tx unblocks immediately.
         self.output_rx = None;
 
-        self.join_and_restore().await;
+        if let Some(err) = self.join_and_restore().await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
 
         for w in &mut self.workers {
             w.finish_rx = None;

@@ -221,7 +221,9 @@ impl Executor for WindowExec {
         &mut self.base.base
     }
 
-    // glue: promoted BaseExecutor.Open + N4 EvalState capture and reopen reset
+    // glue: promoted BaseExecutor.Open + N4 EvalState capture and reopen reset (R84 / #1149: Go
+    // WindowExec omits Open, leaving `executed = true` on Apply reopen and returning empty rows
+    // or hanging under Shuffle; Rust intentionally resets per-execution state here).
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         self.eval_state = ctx.eval_state.clone();
         self.child_result = None;

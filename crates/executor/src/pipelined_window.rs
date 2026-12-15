@@ -496,7 +496,7 @@ impl Executor for PipelinedWindowExec {
     }
 
     /// Open implements the Executor Open interface.
-    // go: PipelinedWindowExec.Open L2 (captures N4 EvalState and resets empty_frame/child_result/group_checker/partial_results for safe reopen)
+    // go: PipelinedWindowExec.Open L2 (captures N4 EvalState and resets empty_frame/child_result/group_checker/partial_results for safe reopen; see R84 / #1149)
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         self.eval_state = ctx.eval_state.clone();
         self.done = false;
