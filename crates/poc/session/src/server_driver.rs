@@ -7054,12 +7054,21 @@ mod tests {
             //    write code 1235 (not 1105, #688) into `SHOW WARNINGS` / `SHOW ERRORS`,
             //    and report `(1, 1)` counts.
             if mode == NewStackMode::Strict {
+                // REGEXP is now ported (D08.6 STR6a) and evaluates on the new stack.
+                assert_eq!(
+                    parity_query(&mut cc, &mut client, "SELECT 'a' REGEXP 'a'")
+                        .await
+                        .unwrap(),
+                    vec![vec![Some("1".to_owned())]]
+                );
                 for (sql, expect_blocked_by) in [
                     ("SELECT SLEEP(0)", false),
-                    // LIKE is ported (the string functions, D08.6); the operator REGEXP is a
-                    // string function whose class is not ported yet, and operators pass the
-                    // router's precheck.
-                    ("SELECT 'a' REGEXP 'a'", true),
+                    // LIKE and REGEXP are ported (D08.6); multi-element IN over JSON passes the
+                    // router's precheck and hits the new-stack `blocked-by:D08.9` stub.
+                    (
+                        "SELECT CAST('1' AS JSON) IN (CAST('1' AS JSON), CAST('2' AS JSON))",
+                        true,
+                    ),
                 ] {
                     let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
                         .await
