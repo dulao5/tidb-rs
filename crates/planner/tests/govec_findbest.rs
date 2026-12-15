@@ -37,8 +37,9 @@ use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan}
 use tidb_planner::core::physical_plans::{
     BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
     PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalSort,
-    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalShuffle,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
+    PhysicalTopN, PhysicalWindow,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -77,9 +78,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.9", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
-    // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
-    // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
-    ("D10.3", 54),
     // 4 TiFlash replica records (`sys/tiflash`, blocked-by:D10.1 at convert_to_table_scan) +
     // 3 `sys/gc_substitute` records whose fallback TableScan needs in-place `expand_virtual_column`
     // (task_base.rs:527, blocked-by:D10.1).
@@ -576,6 +574,45 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
             );
             o.insert("mem".into(), json!(x.memory_usage()));
         }
+        PhysicalKind::Window => {
+            let x = any.downcast_ref::<PhysicalWindow>().unwrap();
+            o.insert("explain".into(), gs(x.explain_info(ctx).as_bytes()));
+            o.insert("partBy".into(), sort_items_out(ctx, &x.partition_by));
+            o.insert("orderBy".into(), sort_items_out(ctx, &x.order_by));
+            o.insert(
+                "schemaIdx".into(),
+                Value::Array(x.schema().columns.iter().map(|c| json!(c.index)).collect()),
+            );
+        }
+        PhysicalKind::Shuffle => {
+            let x = any.downcast_ref::<PhysicalShuffle>().unwrap();
+            o.insert("explain".into(), gs(x.explain_info(ctx).as_bytes()));
+            o.insert("concurrency".into(), json!(x.concurrency));
+            o.insert("splitterType".into(), json!(x.splitter_type as i32));
+            o.insert(
+                "tails".into(),
+                Value::Array(x.tails.iter().map(|t| json!(t.id())).collect()),
+            );
+            o.insert(
+                "dataSources".into(),
+                Value::Array(x.data_sources.iter().map(|d| json!(d.id())).collect()),
+            );
+            let mut by_items = Vec::with_capacity(x.by_item_arrays.len());
+            let mut by_item_idx = Vec::with_capacity(x.by_item_arrays.len());
+            for arr in &x.by_item_arrays {
+                by_items.push(es_out(ctx, arr));
+                let idxs: Vec<Value> = arr
+                    .iter()
+                    .map(|e| match &**e {
+                        Expr::Column(c) => json!(c.index),
+                        _ => json!(-1),
+                    })
+                    .collect();
+                by_item_idx.push(Value::Array(idxs));
+            }
+            o.insert("byItems".into(), Value::Array(by_items));
+            o.insert("byItemIdx".into(), Value::Array(by_item_idx));
+        }
         _ => {
             o.insert("other".into(), json!(true));
         }
@@ -583,6 +620,23 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
     let children: Vec<Value> = p.children().iter().map(|c| dump(ctx, &**c)).collect();
     o.insert("children".into(), Value::Array(children));
     Value::Object(o)
+}
+
+/// Go's fbSortItems: columns, resolved indices and order of PartitionBy / OrderBy on PhysicalWindow.
+fn sort_items_out(ctx: &PlanCtx<'_>, items: &[tidb_planner::property::SortItem]) -> Value {
+    let ectx = ctx.eval_ctx();
+    Value::Array(
+        items
+            .iter()
+            .map(|it| {
+                json!({
+                    "col": gs(&it.col.string_with_ctx(&*ectx, RedactLogDisable)),
+                    "idx": it.col.index,
+                    "desc": it.desc,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Go's fbIndexJoinDump: the fields of an index join (the index join family, VSJ-05a), with
@@ -726,6 +780,21 @@ fn with_built(
     vars.enable_inl_join_inner_multi_pattern = opts["inl_multi"].as_bool() == Some(true);
     vars.enable_index_merge_join = opts["index_merge_join"].as_bool() == Some(true);
     vars.disable_hash_join = opts["no_hash_join"].as_bool() == Some(true);
+    if let Some(n) = opts["window_concurrency"].as_i64()
+        && n > 0
+    {
+        vars.set_window_concurrency(n);
+    }
+    if let Some(n) = opts["stream_agg_concurrency"].as_i64()
+        && n > 0
+    {
+        vars.set_stream_agg_concurrency(n);
+    }
+    if let Some(n) = opts["merge_join_concurrency"].as_i64()
+        && n > 0
+    {
+        vars.set_merge_join_concurrency(n);
+    }
     if let Some(policy) = opts["pushdown_policy"].as_str() {
         vars.index_look_up_push_down_policy = policy.to_owned();
         vars.set_system_var("transaction_isolation", "REPEATABLE-READ")

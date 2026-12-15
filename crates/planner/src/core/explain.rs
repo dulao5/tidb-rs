@@ -12,14 +12,14 @@ use std::sync::atomic::Ordering;
 use tidb_base::errors::{RedactLogDisable, RedactLogEnable, RedactLogMarker};
 use tidb_base::kv;
 use tidb_base::mysql::TypeLonglong;
-use tidb_expression::aggregation::explain_agg_func;
+use tidb_expression::aggregation::{WindowFuncDesc, explain_agg_func};
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::explain::{
     explain_column_list, explain_expression_list, sorted_explain_expression_list,
     sorted_explain_expression_list_ignore_inlist, sorted_explain_normalized_expression_list,
 };
 use tidb_expression::scalar_function::new_function_base;
-use tidb_expression::{EvalContext, Expr, ExprRef};
+use tidb_expression::{EvalContext, Expr, ExprRef, Schema};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::tidb_vars::IgnoreInlistPlanDigest;
 use tidb_statistics::table::PseudoVersion;
@@ -29,8 +29,9 @@ use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
     BasePhysicalAgg, MPP, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
     PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShuffle,
+    PhysicalSort, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalWindow,
 };
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
@@ -957,5 +958,160 @@ pub fn explain_normalized_by_items(buffer: &mut String, by_items: &[ByItems]) {
         if i + 1 < by_items.len() {
             buffer.push_str(", ");
         }
+    }
+}
+
+// go: PhysicalWindow.formatFrameBound L1 [M-CTX]
+fn window_format_frame_bound(
+    ctx: &PlanCtx<'_>,
+    buffer: &mut String,
+    bound: &crate::logicalop::FrameBound,
+) {
+    use std::fmt::Write as _;
+    use tidb_parser::ast::BoundType;
+
+    if bound.tp == BoundType::CurrentRow {
+        buffer.push_str("current row");
+        return;
+    }
+    if bound.unbounded {
+        buffer.push_str("unbounded");
+    } else if !bound.calc_funcs.is_empty() {
+        let eval_ctx = ctx.eval_ctx();
+        let sf = bound.calc_funcs[0].as_scalar_function().expect(
+            "interface conversion: expression.Expression is not *expression.ScalarFunction",
+        );
+        match sf.func_name.l.as_str() {
+            ast::DateAdd | ast::DateSub => {
+                // For `interval '2:30' minute_second`.
+                let arg1 = sf.get_args()[1].explain_info(&*eval_ctx);
+                let arg2 = sf.get_args()[2].explain_info(&*eval_ctx);
+                let _ = write!(
+                    buffer,
+                    "interval {} {}",
+                    String::from_utf8_lossy(&arg1),
+                    String::from_utf8_lossy(&arg2),
+                );
+            }
+            ast::Plus | ast::Minus => {
+                // For `1 preceding` of range frame.
+                let arg1 = sf.get_args()[1].explain_info(&*eval_ctx);
+                buffer.push_str(&String::from_utf8_lossy(&arg1));
+            }
+            _ => {}
+        }
+    } else {
+        match ctx.vars.enable_redact_log.as_str() {
+            RedactLogDisable => {
+                let _ = write!(buffer, "{}", bound.num);
+            }
+            RedactLogMarker => {
+                let _ = write!(buffer, "‹{}›", bound.num);
+            }
+            RedactLogEnable => {
+                buffer.push('?');
+            }
+            _ => {}
+        }
+    }
+    if bound.tp == BoundType::Preceding {
+        buffer.push_str(" preceding");
+    } else {
+        buffer.push_str(" following");
+    }
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalWindow.ExplainInfo L1 [M-CTX]
+pub fn window_explain_info(p: &PhysicalWindow, ctx: &PlanCtx<'_>) -> String {
+    use std::fmt::Write as _;
+    use tidb_parser::ast::FrameType;
+
+    let ectx = ctx.eval_ctx();
+    let mut buffer = String::new();
+    format_window_func_descs(&*ectx, &mut buffer, &p.window_func_descs, p.schema());
+    buffer.push_str(" over(");
+    let mut is_first = true;
+    explain_partition_by(&*ectx, &mut buffer, &p.partition_by, false);
+    if !p.partition_by.is_empty() {
+        is_first = false;
+    }
+    if !p.order_by.is_empty() {
+        if !is_first {
+            buffer.push(' ');
+        }
+        buffer.push_str("order by ");
+        for (i, item) in p.order_by.iter().enumerate() {
+            let col_info = item.col.column_explain_info(&*ectx, false);
+            let col_s = String::from_utf8_lossy(&col_info);
+            if item.desc {
+                let _ = write!(buffer, "{col_s} desc");
+            } else {
+                buffer.push_str(&col_s);
+            }
+            if i + 1 < p.order_by.len() {
+                buffer.push_str(", ");
+            }
+        }
+        is_first = false;
+    }
+    if let Some(frame) = &p.frame {
+        if !is_first {
+            buffer.push(' ');
+        }
+        if frame.tp == FrameType::Rows {
+            buffer.push_str("rows");
+        } else {
+            buffer.push_str("range");
+        }
+        buffer.push_str(" between ");
+        if let Some(start) = &frame.start {
+            window_format_frame_bound(ctx, &mut buffer, start);
+        }
+        buffer.push_str(" and ");
+        if let Some(end) = &frame.end {
+            window_format_frame_bound(ctx, &mut buffer, end);
+        }
+    }
+    buffer.push(')');
+    if p.sp.base.tiflash_fine_grained_shuffle_stream_count > 0 {
+        let _ = write!(
+            buffer,
+            ", stream_count: {}",
+            p.sp.base.tiflash_fine_grained_shuffle_stream_count
+        );
+    }
+    buffer
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalShuffle.ExplainInfo L1 [M-CTX]
+pub fn shuffle_explain_info(p: &PhysicalShuffle, ctx: &PlanCtx<'_>) -> String {
+    let sc = Some(ctx.vars.stmt_ctx());
+    let explain_ids: Vec<String> = p.data_sources.iter().map(|ds| ds.explain_id(sc)).collect();
+    format!(
+        "execution info: concurrency:{}, data sources:[{}]",
+        p.concurrency,
+        explain_ids.join(" ")
+    )
+}
+
+// go: formatWindowFuncDescs L1
+pub fn format_window_func_descs(
+    ctx: &dyn EvalContext,
+    buffer: &mut String,
+    descs: &[WindowFuncDesc],
+    schema: &Schema,
+) {
+    let win_func_start_idx = schema.columns.len() - descs.len();
+    for (i, desc) in descs.iter().enumerate() {
+        if i != 0 {
+            buffer.push_str(", ");
+        }
+        let desc_s = desc.string_with_ctx(ctx, RedactLogDisable);
+        let col_s = schema.columns[win_func_start_idx + i].to_string();
+        buffer.push_str(&String::from_utf8_lossy(&desc_s));
+        buffer.push_str("->");
+        buffer.push_str(&String::from_utf8_lossy(&col_s));
     }
 }

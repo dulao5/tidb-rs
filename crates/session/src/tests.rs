@@ -992,12 +992,13 @@ fn every_fallback_point_restores_the_session() {
             "D02.2"
         }),
         ("after Compile (window boundary stub)", |s| {
-            // A window function builds on the new stack (D09.4 part B) and stops at physical
-            // window enumeration (D10.3) before any executor opens.
+            // A window function builds and physically plans on the new stack (D09.4 + D10.3)
+            // and stops at the executor builder (D12.0 catch-all until WindowExec PR 2) before
+            // any executor opens.
             let sql = "SELECT ROW_NUMBER() OVER (ORDER BY id) FROM sbtest1";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-            assert_eq!(blocked(&e), Some("D10.3"), "{e:?}");
-            "D10.3"
+            assert_eq!(blocked(&e), Some("D12.0"), "{e:?}");
+            "D12.0"
         }),
         ("after Compile (hash join v2 executor boundary stub)", |s| {
             // A join is built on the new stack (the join builder, D09.3), passes the logical

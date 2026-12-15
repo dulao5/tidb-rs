@@ -162,6 +162,12 @@ pub enum PhysicalKind {
     CTEDefinition,
     /// `*PhysicalCTETable`.
     CTETable,
+    /// `*PhysicalWindow`.
+    Window,
+    /// `*PhysicalShuffle`.
+    Shuffle,
+    /// `*PhysicalShuffleReceiverStub`.
+    ShuffleReceiverStub,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →

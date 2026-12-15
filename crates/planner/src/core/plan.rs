@@ -12,17 +12,24 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::gostd::conv::f64_to_i64;
 use tidb_execdetails::execdetails::RuntimeStatsColl;
-use tidb_expression::Expr;
+use tidb_expression::{Column, Expr, ExprRef};
 
 use crate::base::{PhysicalKind, PhysicalPlan};
-use crate::core::physical_plans::{PhysicalMergeJoin, PhysicalSort};
+use crate::cardinality::ndv::estimate_cols_ndv_with_matched_len;
+use crate::core::physical_plans::{
+    PartitionSplitterType, PhysicalMergeJoin, PhysicalShuffle, PhysicalSort, PhysicalStreamAgg,
+    PhysicalWindow,
+};
 use crate::core::task::attach2_task;
 use crate::core::task_base::Task;
+use crate::physicalop::PhysicalPlanRef;
 use crate::physicalop::base_physical_plan::ProbeParent;
 use crate::planctx::PlanCtx;
 use crate::property::{MppTaskType, PhysicalProperty, RootTaskType};
 use crate::util::ByItems;
+use crate::util::misc::clone_exprs;
 
 /// AsSctx converts PlanContext to sessionctx.Context.
 ///
@@ -159,50 +166,211 @@ pub fn get_actual_probe_cnt_from_probe_parents(
 }
 
 /// `optimizeByShuffle` inserts a `PhysicalShuffle` to optimize performance by running in a
-/// parallel manner. Only `PhysicalWindow`, `PhysicalMergeJoin` and `PhysicalStreamAgg` get a
-/// shuffle. The merge join arm is ported (its shuffle branch is blocked, see
-/// [`optimize_by_shuffle4_merge_join`]); the window (D09.4) and stream aggregation arms are
-/// not, so those tasks are returned as is.
-// go: optimizeByShuffle L2 (the window / stream aggregation arms come with those operators)
+/// parallel manner.
+// go: optimizeByShuffle L1 [M-CTX]
 pub fn optimize_by_shuffle(tsk: Task, ctx: &PlanCtx<'_>) -> Result<Task, Error> {
     let Some(p) = tsk.plan() else {
         return Ok(tsk);
     };
 
-    if let Some(p) = p.as_any().downcast_ref::<PhysicalMergeJoin>() {
-        optimize_by_shuffle4_merge_join(p, ctx)?;
+    match p.kind() {
+        PhysicalKind::Window => {
+            if let Some(win) = p.as_any().downcast_ref::<PhysicalWindow>()
+                && let Some(shuffle) = optimize_by_shuffle4_window(win, ctx)
+            {
+                return attach2_task(ctx, Arc::new(shuffle), &[tsk]);
+            }
+        }
+        PhysicalKind::MergeJoin => {
+            if let Some(mj) = p.as_any().downcast_ref::<PhysicalMergeJoin>()
+                && let Some(shuffle) = optimize_by_shuffle4_merge_join(mj, ctx)
+            {
+                return attach2_task(ctx, Arc::new(shuffle), &[tsk]);
+            }
+        }
+        PhysicalKind::StreamAgg => {
+            if let Some(sa) = p.as_any().downcast_ref::<PhysicalStreamAgg>()
+                && let Some(shuffle) = optimize_by_shuffle4_stream_agg(sa, ctx)
+            {
+                return attach2_task(ctx, Arc::new(shuffle), &[tsk]);
+            }
+        }
+        _ => {}
     }
     Ok(tsk)
 }
 
+// go: optimizeByShuffle4Window L1 [M-CTX]
+pub fn optimize_by_shuffle4_window(
+    pp: &PhysicalWindow,
+    ctx: &PlanCtx<'_>,
+) -> Option<PhysicalShuffle> {
+    let mut concurrency = ctx.vars.window_concurrency();
+    if concurrency <= 1 {
+        return None;
+    }
+
+    let tail = Arc::clone(&pp.children()[0]);
+    if tail.kind() != PhysicalKind::Sort {
+        // Multi-thread executing on SORTED data source is not effective enough by current implementation.
+        // TODO: Implement a better one.
+        return None;
+    }
+    let data_source = Arc::clone(&tail.children()[0]);
+
+    let partition_by: Vec<Arc<Column>> = pp
+        .partition_by
+        .iter()
+        .map(|item| Arc::clone(&item.col))
+        .collect();
+    let ds_stats = data_source
+        .stats_info()
+        .expect("runtime error: invalid memory address or nil pointer dereference");
+    let (ndv, _) =
+        estimate_cols_ndv_with_matched_len(&partition_by, data_source.schema(), ds_stats);
+    if ndv <= 1.0 {
+        return None;
+    }
+    if ndv < concurrency as f64 {
+        concurrency = f64_to_i64(ndv);
+    }
+
+    let by_items: Vec<ExprRef> = pp
+        .partition_by
+        .iter()
+        .map(|item| Arc::new(Expr::Column((*item.col).clone())))
+        .collect();
+    let req_prop = PhysicalProperty {
+        expected_cnt: f64::MAX,
+        ..Default::default()
+    };
+    let shuffle = PhysicalShuffle {
+        concurrency: concurrency as usize,
+        tails: vec![tail],
+        data_sources: vec![data_source],
+        splitter_type: PartitionSplitterType::PartitionHashSplitterType,
+        by_item_arrays: vec![by_items],
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        pp.stats_info().cloned(),
+        pp.query_block_offset(),
+        vec![Some(Arc::new(req_prop))],
+    );
+    Some(shuffle)
+}
+
+// go: optimizeByShuffle4StreamAgg L1 [M-CTX]
+pub fn optimize_by_shuffle4_stream_agg(
+    pp: &PhysicalStreamAgg,
+    ctx: &PlanCtx<'_>,
+) -> Option<PhysicalShuffle> {
+    let mut concurrency = ctx.vars.stream_agg_concurrency();
+    if concurrency <= 1 {
+        return None;
+    }
+
+    let tail = Arc::clone(&pp.children()[0]);
+    if tail.kind() != PhysicalKind::Sort {
+        // Multi-thread executing on SORTED data source is not effective enough by current implementation.
+        // TODO: Implement a better one.
+        return None;
+    }
+    let data_source = Arc::clone(&tail.children()[0]);
+
+    let mut partition_by = Vec::with_capacity(pp.group_by_items.len());
+    for item in &pp.group_by_items {
+        if let Expr::Column(col) = &**item {
+            partition_by.push(Arc::new(col.clone()));
+        }
+    }
+    let ds_stats = data_source
+        .stats_info()
+        .expect("runtime error: invalid memory address or nil pointer dereference");
+    let (ndv, _) =
+        estimate_cols_ndv_with_matched_len(&partition_by, data_source.schema(), ds_stats);
+    if ndv <= 1.0 {
+        return None;
+    }
+    if ndv < concurrency as f64 {
+        concurrency = f64_to_i64(ndv);
+    }
+
+    let req_prop = PhysicalProperty {
+        expected_cnt: f64::MAX,
+        ..Default::default()
+    };
+    let shuffle = PhysicalShuffle {
+        concurrency: concurrency as usize,
+        tails: vec![tail],
+        data_sources: vec![data_source],
+        splitter_type: PartitionSplitterType::PartitionHashSplitterType,
+        by_item_arrays: vec![clone_exprs(&pp.group_by_items)],
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        pp.stats_info().cloned(),
+        pp.query_block_offset(),
+        vec![Some(Arc::new(req_prop))],
+    );
+    Some(shuffle)
+}
+
 /// `optimizeByShuffle4MergeJoin`: the `PhysicalShuffle` running a merge join over sorted
 /// children in parallel, or none.
-///
-/// `PhysicalShuffle` (D09.0) is not ported, so `Ok(())` stands for Go's nil and the branch
-/// that would build a shuffle is a blocked stub. It is reached only with
-/// `tidb_merge_join_concurrency` > 1 and both children a `PhysicalSort`.
 // go: optimizeByShuffle4MergeJoin L1 [M-CTX]
 pub fn optimize_by_shuffle4_merge_join(
     pp: &PhysicalMergeJoin,
     ctx: &PlanCtx<'_>,
-) -> Result<(), Error> {
+) -> Option<PhysicalShuffle> {
     let concurrency = ctx.vars.merge_join_concurrency();
     if concurrency <= 1 {
-        return Ok(());
+        return None;
     }
 
     let children = pp.children();
+    let mut data_sources: Vec<PhysicalPlanRef> = Vec::with_capacity(children.len());
+    let mut tails: Vec<PhysicalPlanRef> = Vec::with_capacity(children.len());
+
     for child in children {
         if child.kind() != PhysicalKind::Sort {
             // Multi-thread executing on SORTED data source is not effective enough by current implementation.
             // TODO: Implement a better one.
-            return Ok(());
+            return None;
         }
+        tails.push(Arc::clone(child));
+        data_sources.push(Arc::clone(&child.children()[0]));
     }
 
-    // glue: blocked-by:D09.0 (the PhysicalShuffle over the merge join: PhysicalShuffle and its Init are not ported)
-    Err(blocked(
-        "D09.0",
-        "optimizeByShuffle4MergeJoin: PhysicalShuffle (tidb_merge_join_concurrency > 1) is not ported",
-    ))
+    let left_by_item_array: Vec<ExprRef> = pp
+        .left_join_keys
+        .iter()
+        .map(|col| Arc::new(Expr::Column((**col).clone())))
+        .collect();
+    let right_by_item_array: Vec<ExprRef> = pp
+        .right_join_keys
+        .iter()
+        .map(|col| Arc::new(Expr::Column((**col).clone())))
+        .collect();
+    let req_prop = PhysicalProperty {
+        expected_cnt: f64::MAX,
+        ..Default::default()
+    };
+    let shuffle = PhysicalShuffle {
+        concurrency: concurrency as usize,
+        tails,
+        data_sources,
+        splitter_type: PartitionSplitterType::PartitionHashSplitterType,
+        by_item_arrays: vec![left_by_item_array, right_by_item_array],
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        pp.stats_info().cloned(),
+        pp.query_block_offset(),
+        vec![Some(Arc::new(req_prop))],
+    );
+    Some(shuffle)
 }
