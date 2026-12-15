@@ -1208,3 +1208,33 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinTranslateBinarySig.vecEvalStri
 rationale = "Reproducible runtime panic (`ERROR 1105`) in Go TiDB v8.5.8 vectorized evaluation on a plain read-only SELECT where Go's own row-eval path returns `Empty set`; TRANSLATE has `pbCode = 0` and is never pushed to TiKV or TiFlash (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream guards `n > 0` (or `if n == 0 { return nil }`) in builtinTranslate{Binary,UTF8}Sig.vecEvalString and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- REGEXP_INSTR empty-string pos bounds check inconsistency (D08.6 STR6a, #1136) ----
+
+[[ruling]]
+id = "R80"
+name = "regexp-instr-empty-string-pos-bounds"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r80_regexp_instr_empty_string_pos_bounds_check"
+source = "#1136 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.6; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinRegexpInStrFuncSig has two divergent bugs on empty strings: (1) evalInt (pkg/expression/builtin_regexp.go:744) writes `if pos < 1 || pos > int64(utf8.RuneCountInString(expr)) && exprLen != 0`, where `&&` binds tighter than `||`, so `REGEXP_INSTR('', '^$', 2)` or `REGEXP_INSTR('', 'x', 2)` skips the upper-bound check and returns `2`/`0` instead of `ERROR 1139`; (2) vecEvalInt (:892, :900) writes `if pos < 1 || pos > int64(utf8.RuneCountInString(expr))` without checking `exprLen != 0`, so any `''` row with `pos = 1` — including the plain 2-arg form `REGEXP_INSTR(col, 'x')` (default `pos = 1`) as well as `REGEXP_INSTR('', '^$', 1)` — fails with `ERROR 1139: Index out of bounds in regular expression search` instead of returning `0`/`1`. Reproduced live on Go TiDB v8.5.8 (--store=unistore): `SELECT REGEXP_INSTR('', '^$', 1)` returns `1` and `SELECT REGEXP_INSTR(col, 'x')` on `''` returns `0` with `tidb_enable_vectorized_expression = 0`, whereas both error with `ERROR 1139` under `= 1`; `SELECT REGEXP_INSTR('', '^$', 2)` returns `2` with `= 0` vs `ERROR 1139` with `= 1`. Go's own `REGEXP_SUBSTR` (:443, :575) and `REGEXP_REPLACE` (:1229, :1393), MySQL 8.0, and TiKV (`third_party/tikv/tidb_query_expr/src/impl_regexp.rs:224-233`) all accept `pos = 1` on `''` and reject `pos != 1` on `''`. tidb-rs uses `check_out_range_pos(expr.len(), pos)` in both `evalInt` and `vecEvalInt`, keeping Go's exact `1139` error text."
+rationale = "Reproducible wrong-result and row-vs-vec inconsistency in Go TiDB v8.5.8 where Go's sibling REGEXP functions, MySQL 8.0, and TiKV all agree on `checkOutRangePos` semantics (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream uses checkOutRangePos in both builtinRegexpInStrFuncSig.evalInt and vecEvalInt and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- ILIKE vecEvalInt nil-pointer panic when expr and pattern are both constant (D08.6 STR6a, #1139) ----
+
+[[ruling]]
+id = "R81"
+name = "ilike-vec-memorized-const-expr-no-panic"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r81_ilike_vec_const_expr_with_memorization_does_not_panic"
+source = "#1139 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.6; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinIlikeSig.ilikeWithMemorization (pkg/expression/builtin_ilike_vec.go:155-157) calls `result.MergeNulls(exprParam.getCol())` without checking whether `exprParam.getCol() != nil`. When both `args[0]` (`expr`) and `args[1]` (`pattern`) have `ConstLevel() >= ConstOnlyInContext` without being constant-folded away (e.g., prepared statement `?` parameters or `NewFunctionBase`), `tryToVecMemorize` succeeds and calls `ilikeWithMemorization` with `exprParam.getCol() == nil`, causing a nil-pointer dereference panic in `chunk.(*Column).MergeNulls`. Reproduced live on Go TiDB v8.5.8 (--store=unistore): `PREPARE s FROM 'SELECT id, ? ILIKE ? FROM t ORDER BY id'; SET @a='abc', @b='A%'; EXECUTE s USING @a, @b;` returns `(1, 1), (2, 1)` under `tidb_enable_vectorized_expression = 0`, and fails with `ERROR 1105 (HY000): runtime error: invalid memory address or nil pointer dereference` under `= 1`. Go's own `ilikeWithoutMemorization` (:170), `builtinRegexpLikeFuncSig.vecEvalInt` (:312), and `builtinIlikeSig.evalInt` handle `col == nil` cleanly. tidb-rs guards `if let Some(col) = expr_param.get_col() { result.merge_nulls(&[col]); }` in `ilike_with_memorization`, matching Go's row-eval path."
+rationale = "Reproducible runtime panic (`ERROR 1105`) in Go TiDB v8.5.8 vectorized evaluation on a plain prepared SELECT where Go's own row-eval path returns the right rows; `IlikeSig` is not pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream guards `exprParam.getCol() != nil` in builtinIlikeSig.ilikeWithMemorization (pkg/expression/builtin_ilike_vec.go:157) and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."

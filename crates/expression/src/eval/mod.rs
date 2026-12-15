@@ -420,6 +420,9 @@ pub enum SigExtra {
     },
     /// Lazy per-signature cache for `ConstStrict` JSON path arguments (D08.10, A4 §5.6).
     JsonPathCache(std::sync::Arc<crate::builtin_json::JsonPathCache>),
+    /// Per-signature `builtinFuncCache[regexpMemorizedSig]` for constant pattern & match_type
+    /// (D08.6 STR6a; `BuiltinFuncCache::clone` returns an empty cache, matching Go's `Clone`).
+    RegexpCache(crate::builtin::BuiltinFuncCache<crate::builtin_regexp::RegexpMemorizedSig>),
 }
 
 impl PartialEq for SigExtra {
@@ -498,7 +501,10 @@ impl PartialEq for SigExtra {
             ) => p1 == p2 && l1 == l2 && m1 == m2,
             (SigExtra::JsonPathCache(_), SigExtra::JsonPathCache(_))
             | (SigExtra::JsonPathCache(_), SigExtra::None)
-            | (SigExtra::None, SigExtra::JsonPathCache(_)) => true,
+            | (SigExtra::None, SigExtra::JsonPathCache(_))
+            | (SigExtra::RegexpCache(_), SigExtra::RegexpCache(_))
+            | (SigExtra::RegexpCache(_), SigExtra::None)
+            | (SigExtra::None, SigExtra::RegexpCache(_)) => true,
             _ => false,
         }
     }

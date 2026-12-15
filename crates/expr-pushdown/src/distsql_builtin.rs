@@ -636,6 +636,6 @@ mod gen_tests {
                 "{go}: a stub of block {block}"
             );
         }
-        assert_eq!(stubs, 48, "stubs left (update spec §6.1 when this changes)");
+        assert_eq!(stubs, 42, "stubs left (update spec §6.1 when this changes)");
     }
 }

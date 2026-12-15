@@ -52,13 +52,8 @@ use tidb_types::datum::{self as dm, Datum};
 ///   IN, CASE, ROW, EXTRACT, DATE_ADD / DATE_SUB, and user variables (`@a`, `@a := ...`)
 ///   compare against Go since their function classes are ported (a CONCAT record that also
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("D08.6", 8),
-    ("D08.9", 6),
-    ("D09.15", 4),
-    ("D09.4", 2),
-    ("D09.6", 4),
-];
+const EXPECTED_BLOCKED: &[(&str, usize)] =
+    &[("D08.9", 6), ("D09.15", 4), ("D09.4", 2), ("D09.6", 4)];
 
 struct Acc;
 
