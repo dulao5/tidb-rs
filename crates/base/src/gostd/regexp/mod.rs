@@ -27,6 +27,9 @@ pub struct Regexp {
     inner: MetaRegex,
     num_subexp: usize,
     subexp_names: Vec<String>,
+    /// Maps each Go capture index `0..=num_subexp` to its HIR capture index (`None` when
+    /// statically unreachable, e.g. inside `{0}`), skipping synthetic alternation shield groups.
+    cap_map: Vec<Option<usize>>,
 }
 
 impl Regexp {
@@ -36,7 +39,7 @@ impl Regexp {
         let ast = syntax::parse(expr, Flags::PERL)?;
         let num_subexp = ast.max_cap();
         let subexp_names = ast.cap_names();
-        let hir = lower_to_hir(&ast);
+        let (hir, cap_map) = lower_to_hir(&ast, num_subexp);
         // Go's parser already enforces Go's exact MAX_RUNES / MAX_SIZE / MAX_HEIGHT /
         // repeat_is_valid limits; disable regex-automata's default 10 MiB NFA cap so valid
         // Go Unicode-class repetitions such as `\pL{1000}` do not fail spuriously.
@@ -55,6 +58,7 @@ impl Regexp {
             inner,
             num_subexp,
             subexp_names,
+            cap_map,
         })
     }
 
@@ -126,14 +130,14 @@ impl Regexp {
                 if !caps.is_match() {
                     return None;
                 }
-                Some(extract_slots(&caps, self.num_subexp, None))
+                Some(extract_slots(&caps, &self.cap_map, None))
             }
             Haystack::Owned(norm, map) => {
                 self.inner.captures(norm.as_bytes(), &mut caps);
                 if !caps.is_match() {
                     return None;
                 }
-                Some(extract_slots(&caps, self.num_subexp, Some(&map)))
+                Some(extract_slots(&caps, &self.cap_map, Some(&map)))
             }
         }
     }
@@ -151,13 +155,13 @@ impl Regexp {
                 .inner
                 .captures_iter(s)
                 .take(limit)
-                .map(|caps| extract_slots(&caps, self.num_subexp, None))
+                .map(|caps| extract_slots(&caps, &self.cap_map, None))
                 .collect(),
             Haystack::Owned(norm, map) => self
                 .inner
                 .captures_iter(norm.as_bytes())
                 .take(limit)
-                .map(|caps| extract_slots(&caps, self.num_subexp, Some(&map)))
+                .map(|caps| extract_slots(&caps, &self.cap_map, Some(&map)))
                 .collect(),
         }
     }
@@ -165,12 +169,12 @@ impl Regexp {
 
 fn extract_slots(
     caps: &regex_automata::util::captures::Captures,
-    num_subexp: usize,
+    cap_map: &[Option<usize>],
     map: Option<&[usize]>,
 ) -> Vec<isize> {
-    let mut out = Vec::with_capacity((num_subexp + 1) * 2);
-    for g in 0..=num_subexp {
-        match caps.get_group(g) {
+    let mut out = Vec::with_capacity(cap_map.len() * 2);
+    for &hir_idx in cap_map {
+        match hir_idx.and_then(|idx| caps.get_group(idx)) {
             Some(span) => {
                 let (s, e) = match map {
                     Some(m) => (m[span.start], m[span.end]),
@@ -230,68 +234,127 @@ fn normalize_haystack(b: &[u8]) -> Haystack<'_> {
 /// L2 glue: expands Go `FoldCase` literals using Go's `gostd::simple_fold` and emits explicit
 /// Unicode range classes and ASCII word boundaries (`Look::WordAscii` / `Look::WordAsciiNegate`),
 /// never relying on `regex-syntax`'s built-in Unicode tables.
+///
+/// Each branch of a multi-way `Op::Alternate` is wrapped in a synthetic capture group allocated
+/// in pre-order so `regex_syntax::hir::Hir::alternation` cannot run `lift_common_prefix` across
+/// quantified prefixes (which would change leftmost-first match spans vs Go, e.g. `a.*?c|a.*?b`
+/// on `abc` gives `[0, 3]` in Go but `[0, 2]` if lifted to `a.*?(?:c|b)`). Go's parser already
+/// performed Go's safe literal/char-class factoring in `syntax::factor`.
 // go-std: regexp/syntax.Compile L2 (lower Go syntax.Regexp AST to explicit regex_syntax::hir::Hir)
-fn lower_to_hir(re: &SyntaxRegexp) -> Hir {
-    match re.op {
-        Op::NoMatch => Hir::fail(),
-        Op::EmptyMatch => Hir::empty(),
-        Op::Literal => lower_literal(&re.rune, re.flags.contains(Flags::FOLD_CASE)),
-        Op::CharClass => lower_char_class(&re.rune),
-        Op::AnyCharNotNL => {
-            lower_char_class(&[0, u32::from(b'\n') - 1, u32::from(b'\n') + 1, MAX_RUNE])
+fn lower_to_hir(re: &SyntaxRegexp, num_subexp: usize) -> (Hir, Vec<Option<usize>>) {
+    let mut lowerer = HirLowerer {
+        next_cap: 1,
+        cap_map: vec![None; num_subexp + 1],
+    };
+    lowerer.cap_map[0] = Some(0);
+    let hir = lowerer.lower(re);
+    (hir, lowerer.cap_map)
+}
+
+struct HirLowerer {
+    next_cap: u32,
+    cap_map: Vec<Option<usize>>,
+}
+
+impl HirLowerer {
+    fn alloc_cap(&mut self) -> u32 {
+        let idx = self.next_cap;
+        self.next_cap += 1;
+        idx
+    }
+
+    fn lower(&mut self, re: &SyntaxRegexp) -> Hir {
+        match re.op {
+            Op::NoMatch => Hir::fail(),
+            Op::EmptyMatch => Hir::empty(),
+            Op::Literal => lower_literal(&re.rune, re.flags.contains(Flags::FOLD_CASE)),
+            Op::CharClass => lower_char_class(&re.rune),
+            Op::AnyCharNotNL => {
+                lower_char_class(&[0, u32::from(b'\n') - 1, u32::from(b'\n') + 1, MAX_RUNE])
+            }
+            Op::AnyChar => lower_char_class(&[0, MAX_RUNE]),
+            Op::BeginLine => Hir::look(Look::StartLF),
+            Op::EndLine => Hir::look(Look::EndLF),
+            Op::BeginText => Hir::look(Look::Start),
+            Op::EndText => Hir::look(Look::End),
+            Op::WordBoundary => Hir::look(Look::WordAscii),
+            Op::NoWordBoundary => Hir::look(Look::WordAsciiNegate),
+            Op::Capture => {
+                let hir_idx = self.alloc_cap();
+                if re.cap < self.cap_map.len() {
+                    self.cap_map[re.cap] = Some(hir_idx as usize);
+                }
+                Hir::capture(Capture {
+                    index: hir_idx,
+                    // Deliberately omit `name` in HIR: Go allows duplicate named captures
+                    // (e.g. `(?P<a>x)(?P<a>y)`), which `regex_automata::GroupInfo` rejects.
+                    // Names are stored on `gostd::regexp::Regexp::subexp_names` directly.
+                    name: None,
+                    sub: Box::new(self.lower(&re.sub[0])),
+                })
+            }
+            Op::Star => Hir::repetition(Repetition {
+                min: 0,
+                max: None,
+                greedy: !re.flags.contains(Flags::NON_GREEDY),
+                sub: Box::new(self.lower(&re.sub[0])),
+            }),
+            Op::Plus => Hir::repetition(Repetition {
+                min: 1,
+                max: None,
+                greedy: !re.flags.contains(Flags::NON_GREEDY),
+                sub: Box::new(self.lower(&re.sub[0])),
+            }),
+            Op::Quest => Hir::repetition(Repetition {
+                min: 0,
+                max: Some(1),
+                greedy: !re.flags.contains(Flags::NON_GREEDY),
+                sub: Box::new(self.lower(&re.sub[0])),
+            }),
+            Op::Repeat => {
+                if re.min == 0 && re.max == 0 {
+                    // Dead subtree: leave any inner Go captures unmapped (`None` -> `[-1, -1]`).
+                    return Hir::empty();
+                }
+                Hir::repetition(Repetition {
+                    min: re.min.max(0) as u32,
+                    max: if re.max < 0 {
+                        None
+                    } else {
+                        Some(re.max as u32)
+                    },
+                    greedy: !re.flags.contains(Flags::NON_GREEDY),
+                    sub: Box::new(self.lower(&re.sub[0])),
+                })
+            }
+            Op::Concat => {
+                let subs: Vec<Hir> = re.sub.iter().map(|s| self.lower(s)).collect();
+                Hir::concat(subs)
+            }
+            Op::Alternate => {
+                if re.sub.len() <= 1 {
+                    let subs: Vec<Hir> = re.sub.iter().map(|s| self.lower(s)).collect();
+                    return Hir::alternation(subs);
+                }
+                // Wrap each branch in a distinct synthetic capture group so `Hir::alternation`
+                // never runs `lift_common_prefix` over non-literal/quantified prefixes.
+                let subs: Vec<Hir> = re
+                    .sub
+                    .iter()
+                    .map(|s| {
+                        let synth = self.alloc_cap();
+                        let sub = self.lower(s);
+                        Hir::capture(Capture {
+                            index: synth,
+                            name: None,
+                            sub: Box::new(sub),
+                        })
+                    })
+                    .collect();
+                Hir::alternation(subs)
+            }
+            Op::LeftParen | Op::VerticalBar => Hir::fail(),
         }
-        Op::AnyChar => lower_char_class(&[0, MAX_RUNE]),
-        Op::BeginLine => Hir::look(Look::StartLF),
-        Op::EndLine => Hir::look(Look::EndLF),
-        Op::BeginText => Hir::look(Look::Start),
-        Op::EndText => Hir::look(Look::End),
-        Op::WordBoundary => Hir::look(Look::WordAscii),
-        Op::NoWordBoundary => Hir::look(Look::WordAsciiNegate),
-        Op::Capture => Hir::capture(Capture {
-            index: re.cap as u32,
-            // Deliberately omit `name` in HIR: Go allows duplicate named captures
-            // (e.g. `(?P<a>x)(?P<a>y)`), which `regex_automata::GroupInfo` rejects.
-            // Names are stored on `gostd::regexp::Regexp::subexp_names` directly.
-            name: None,
-            sub: Box::new(lower_to_hir(&re.sub[0])),
-        }),
-        Op::Star => Hir::repetition(Repetition {
-            min: 0,
-            max: None,
-            greedy: !re.flags.contains(Flags::NON_GREEDY),
-            sub: Box::new(lower_to_hir(&re.sub[0])),
-        }),
-        Op::Plus => Hir::repetition(Repetition {
-            min: 1,
-            max: None,
-            greedy: !re.flags.contains(Flags::NON_GREEDY),
-            sub: Box::new(lower_to_hir(&re.sub[0])),
-        }),
-        Op::Quest => Hir::repetition(Repetition {
-            min: 0,
-            max: Some(1),
-            greedy: !re.flags.contains(Flags::NON_GREEDY),
-            sub: Box::new(lower_to_hir(&re.sub[0])),
-        }),
-        Op::Repeat => Hir::repetition(Repetition {
-            min: re.min.max(0) as u32,
-            max: if re.max < 0 {
-                None
-            } else {
-                Some(re.max as u32)
-            },
-            greedy: !re.flags.contains(Flags::NON_GREEDY),
-            sub: Box::new(lower_to_hir(&re.sub[0])),
-        }),
-        Op::Concat => {
-            let subs: Vec<Hir> = re.sub.iter().map(lower_to_hir).collect();
-            Hir::concat(subs)
-        }
-        Op::Alternate => {
-            let subs: Vec<Hir> = re.sub.iter().map(lower_to_hir).collect();
-            Hir::alternation(subs)
-        }
-        Op::LeftParen | Op::VerticalBar => Hir::fail(),
     }
 }
 
@@ -430,5 +493,32 @@ mod tests {
         let prefix = "a".repeat(2_000_000);
         let factored = format!("({prefix}b)(p)|({prefix}c)(q)");
         assert!(syntax::parse(factored.as_bytes(), Flags::PERL).is_ok());
+    }
+
+    #[test]
+    fn alternation_quantified_prefix_preserves_leftmost_first() {
+        let re1 = Regexp::compile(br"a.*?c|a.*?b").unwrap();
+        assert_eq!(re1.find_index(b"abc"), Some((0, 3)));
+
+        let re2 = Regexp::compile(br".*?c|.*?b").unwrap();
+        assert_eq!(re2.find_index(b"abc"), Some((0, 3)));
+        assert_eq!(re2.find_all_index(b"abc", -1), vec![(0, 3)]);
+
+        let re3 = Regexp::compile(br"a(?:.*c|.*b)").unwrap();
+        assert_eq!(re3.find_index(b"abcb"), Some((0, 3)));
+
+        let re4 = Regexp::compile(br"(a)(.*?c)|(a)(.*?b)").unwrap();
+        assert_eq!(re4.num_subexp(), 4);
+        assert_eq!(
+            re4.find_submatch_index(b"abc"),
+            Some(vec![0, 3, 0, 1, 1, 3, -1, -1, -1, -1])
+        );
+
+        let re5 = Regexp::compile(br"(a.*?c|a.*?b)(d)").unwrap();
+        assert_eq!(re5.num_subexp(), 2);
+        assert_eq!(
+            re5.find_submatch_index(b"abcd"),
+            Some(vec![0, 4, 0, 3, 3, 4])
+        );
     }
 }
