@@ -14,6 +14,9 @@ arc-swap = "1"
 log = "0.4"
 # Go sync.RWMutex (mapping rule M-LOCK).
 parking_lot = "0.12"
+# Go regexp/syntax -> HIR -> regex-automata::meta::Regex (D08.6 spec §6.6 Option B).
+regex-automata = "0.4"
+regex-syntax = "0.8"
 # os.Geteuid / user.Current().Uid in pkg/config (hasRootPrivilege, tempStorageDirName).
 rustix = { version = "1", features = ["process"] }
 

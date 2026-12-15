@@ -3954,6 +3954,8 @@ dependencies = [
  "flate2",
  "log",
  "parking_lot 0.12.5",
+ "regex-automata 0.4.18",
+ "regex-syntax",
  "rustix 1.1.6",
  "serde",
  "serde_json",

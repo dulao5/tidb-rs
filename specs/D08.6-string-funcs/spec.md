@@ -150,7 +150,13 @@ TiKV 对 LIKE 的实现与 Go 一致的部分由 `copr_eval_oracle` 比对（新
 
 ### 6.6 决定（宪法第 9 条）
 
-- **维护者已定**（第九条第 2 款）：按 6 个单函数族切片（`STR1`–`STR4b`）分 PR 推进；引入 `SigExtra::MaxAllowedPacket` 并接通 `distsql_builtin.rs` `Ctor::MaxAllowedPacket`；`ToBase64` 遵守 `N13` §8 / `M-FT` + `M-EXPR` 不变异 `BuiltinFunc.tp` 并在 `constant_fold.rs` 补齐 `Constant.RetType` 归一；上述 3 处 Go v8.5.8 `vecEval*` 错误结果（及 `WeightString` 负数 `length` API panic）按第九条第 3 款在对应切片中走 `upstream-pitfall` + 维护者确认 + 裁定流程。
+- **维护者已定**（第九条第 2 款）：
+  - Wave 1：按 6 个单函数族切片（`STR1`–`STR4b`）分 PR 推进；引入 `SigExtra::MaxAllowedPacket` 并接通 `distsql_builtin.rs` `Ctor::MaxAllowedPacket`；`ToBase64` 遵守 `N13` §8 / `M-FT` + `M-EXPR` 不变异 `BuiltinFunc.tp` 并在 `constant_fold.rs` 补齐 `Constant.RetType` 归一；上述 3 处 Go v8.5.8 `vecEval*` 错误结果（及 `WeightString` 负数 `length` API panic）按第九条第 3 款在对应切片中走 `upstream-pitfall` + 维护者确认 + 裁定流程。
+  - Wave 2 `REGEXP` 引擎（2026-12-15 维护者裁定，方案 B）：不直接使用原生 Rust `regex` 解析器（原生 `regex` 在 TiDB 侧求值会引入 4 类用户可见差异：非法正则 `1139` 报错文案不同、`\w`/`\d`/`\s`/`\b`/`[[:...:]]` 按全 Unicode 而非 Go ASCII 匹配、拒绝 Go 接受的 `(?ii)` 而接受 Go 拒绝的 `(?x)`/`(?R)`/`(?u)`/`\b{start}`/`\<`/`\>`/嵌套字符类、Unicode 大小写折叠表版本不同）。改为：
+    1. 前置 PR 在 `crates/base/src/gostd/regexp/` 按 L1 移植 Go `go1.25.12` `regexp/syntax` 解析器（`parse.go`、`regexp.go`、`perl_groups.go` 及全部错误码与原文错误消息），并扩展 tracker `govec/cmd/rsgen` 从 Go `go1.25.12` 生成 `\p{Category}`/`\p{Script}`/`FoldCategory`/`FoldScript`/`CategoryAliases` 数据表（复用已有 `gostd::simple_fold` 与 `unicode_tables.rs`），确保大小写折叠与字符类表版本与 Go 逐字节一致。
+    2. 将 Go `syntax.Regexp` AST lower 为 `regex_syntax::hir::Hir`（L2 胶水：显式展开 Go 折叠类与 ASCII 词边界 `Look::WordAscii`/`Look::WordAsciiNegate`，不用 `regex-syntax` 自带 Unicode 表），交由 `regex_automata::meta::Regex` 以 leftmost-first 语义执行（零新增外部依赖，两 crate 已在 `Cargo.lock`）；非法 UTF-8 字节输入按 Go `utf8.DecodeRune` 语义映射为 `U+FFFD` 并保留原字节偏移。
+    3. TiKV 下推路径（`third_party/tikv/tidb_query_expr/src/impl_regexp.rs`）本身仍使用 TiKV 的原生 `regex`，与 Go TiDB v8.5.8 下推 TiKV 时的既有分叉保持完全一致；TiDB 侧求值路径与 Go v8.5.8 逐字节对齐。
+  - Wave 2 切片拆分与 `R80`：`STR6` 拆为 `STR6a`（`ILIKE` + `P1-1` + `P1-4` + `REGEXP_LIKE`/`REGEXP_SUBSTR`/`REGEXP_INSTR`）与 `STR6b`（`REGEXP_REPLACE` + `D08.6` 收口）；`#1136`（`REGEXP_INSTR` 空串 `pos` 越界检查，Go `evalInt` 优先级缺陷与 `vecEvalInt` 漏 `exprLen != 0`）按宪法第 9.3 条确认登记为 `R80`（在 `STR6a` 统一采用 `checkOutRangePos` 语义并保留 Go `1139` 错误文本）。
 - **需要负责人决定**（第九条第 1 款）：无。
 
 ## 7. 后续
