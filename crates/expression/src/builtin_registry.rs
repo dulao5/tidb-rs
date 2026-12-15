@@ -376,6 +376,22 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_json::JSON_STORAGE_SIZE_CLASS,
     ),
     (ast::JSONDepth, &crate::builtin_json::JSON_DEPTH_CLASS),
+    (ast::JSONMerge, &crate::builtin_json::JSON_MERGE_CLASS),
+    (
+        ast::JSONMergePreserve,
+        &crate::builtin_json::JSON_MERGE_PRESERVE_CLASS,
+    ),
+    (
+        ast::JSONMergePatch,
+        &crate::builtin_json::JSON_MERGE_PATCH_CLASS,
+    ),
+    (
+        ast::JSONContainsPath,
+        &crate::builtin_json::JSON_CONTAINS_PATH_CLASS,
+    ),
+    (ast::JSONSearch, &crate::builtin_json::JSON_SEARCH_CLASS),
+    (ast::JSONKeys, &crate::builtin_json::JSON_KEYS_CLASS),
+    (ast::JSONLength, &crate::builtin_json::JSON_LENGTH_CLASS),
     (ast::LE, &crate::builtin_compare::LE_CLASS),
     (ast::GT, &crate::builtin_compare::GT_CLASS),
     (ast::GE, &crate::builtin_compare::GE_CLASS),

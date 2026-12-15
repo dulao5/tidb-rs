@@ -690,8 +690,6 @@ mod tests {
         "json_replace_nullable_value_becomes_json_null",
         "json_array_append_nullable_value_becomes_json_null",
         "json_array_insert_nullable_value_becomes_json_null",
-        "json_merge_patch_nullable_argument_can_still_return_document",
-        "json_search_nullable_escape_falls_back_to_default_escape",
     ];
 
     #[test]
