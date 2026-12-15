@@ -705,10 +705,6 @@ fn kind_and_ast_precheck() {
             Reason::Ast("locking clause"),
         ),
         (
-            "SELECT c FROM (SELECT c, ROW_NUMBER() OVER () AS r FROM t) x",
-            Reason::Ast("window"),
-        ),
-        (
             "SELECT c FROM (SELECT no_such_function(c) AS c FROM t) x",
             Reason::Ast("function not ported"),
         ),
@@ -800,10 +796,13 @@ fn kind_and_ast_precheck() {
             "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
             Reason::Ast("AS OF"),
         ),
-        ("SELECT row_number() OVER () FROM t", Reason::Ast("window")),
         (
-            "SELECT DISTINCT row_number() OVER () FROM t",
-            Reason::Ast("window"),
+            "SELECT SUM(no_such_function(c)) OVER () FROM t",
+            Reason::Ast("function not ported"),
+        ),
+        (
+            "SELECT ROW_NUMBER() OVER (ORDER BY no_such_function(c)) FROM t",
+            Reason::Ast("function not ported"),
         ),
         (
             "SELECT no_such_function(c) FROM t",
@@ -1814,7 +1813,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
     // never starts the statement.
     for sql in [
-        "SELECT x.c FROM (SELECT c, ROW_NUMBER() OVER () AS rn FROM sbtest1) x",
+        "SELECT x.c FROM (SELECT c FROM sbtest1 GROUP BY c WITH ROLLUP) x",
         "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT id FROM sbtest1 FOR UPDATE)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
@@ -5150,14 +5149,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (derived window) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (derived window) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived WITH ROLLUP) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived WITH ROLLUP) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
             .block_on(r.query(
                 &mut p,
-                "SELECT a.id FROM (SELECT id, ROW_NUMBER() OVER () AS rn FROM sbtest1) a",
+                "SELECT a.id FROM (SELECT id FROM sbtest1 GROUP BY id WITH ROLLUP) a",
             ))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
@@ -5174,7 +5173,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(
                 &mut p,
                 16,
-                "SELECT a.id FROM (SELECT id, ROW_NUMBER() OVER () AS rn FROM sbtest1) a",
+                "SELECT a.id FROM (SELECT id FROM sbtest1 GROUP BY id WITH ROLLUP) a",
             ))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
@@ -8366,12 +8365,12 @@ fn nested_unported_function_1235_names_inner_function() {
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
             let err = rt
-                .block_on(r.query(&mut p, "SELECT row_number() OVER () FROM t"))
+                .block_on(r.query(&mut p, "SELECT c FROM t GROUP BY c WITH ROLLUP"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'this expression'"
+                "This version of TiDB doesn't yet support 'GROUP BY ... WITH ROLLUP'"
             );
             let err = rt
                 .block_on(r.query(&mut p, "SELECT c FROM t FOR UPDATE"))

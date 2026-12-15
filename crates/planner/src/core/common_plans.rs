@@ -5,7 +5,7 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use tidb_base::Error;
@@ -47,7 +47,8 @@ use crate::core::flat_plan::{
 };
 use crate::core::physical_plans::{
     BatchCop, Cop, MPP, PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalProjection, PhysicalTableReader, PhysicalTableScan,
+    PhysicalIndexScan, PhysicalProjection, PhysicalShuffle, PhysicalShuffleReceiverStub,
+    PhysicalTableReader, PhysicalTableScan,
 };
 use crate::core::plan_cache_utils::PlanCacheStmtRef;
 use crate::core::plan_cost_ver2::{get_plan_cost, get_plan_cost_impl};
@@ -947,13 +948,105 @@ pub fn get_runtime_info(
 }
 
 /// The plan writes of building the executor of `p` and its children, on a private copy of
+/// Replaces the children of each tail node (matched by plan ID) inside `plan` with its
+/// corresponding `PhysicalShuffleReceiverStub`, without mutating shared `Arc` plan nodes (`N13`).
+// glue: Go's `v.Tails[j].SetChildren(stub)` on a private copy of `head` (N13)
+pub fn replace_shuffle_tails_with_stubs(
+    plan: &mut PhysicalPlanRef,
+    tail_to_stub: &HashMap<i32, PhysicalPlanRef>,
+) {
+    if plan.kind() == PhysicalKind::ShuffleReceiverStub {
+        return;
+    }
+    if let Some(stub) = tail_to_stub.get(&plan.id()) {
+        crate::physicalop::make_mut_plan(plan).set_children(vec![Arc::clone(stub)]);
+        return;
+    }
+    crate::physicalop::map_children(plan, |mut child| {
+        replace_shuffle_tails_with_stubs(&mut child, tail_to_stub);
+        child
+    });
+}
+
+/// Applies the plan writes of `executorBuilder.build` (partition pruning for point gets, and
+/// `PhysicalShuffleReceiverStub` insertion under `PhysicalShuffle` tails) to a private copy of
 /// the nodes that change (see [`Explain::apply_target_build_writes`]).
 // glue: the plan writes of executorBuilder.build in executorBuilder.buildExplain (N1 §3.4)
-fn apply_build_writes(p: &mut PhysicalPlanRef, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+fn apply_build_writes(
+    p: &mut PhysicalPlanRef,
+    ctx: &PlanCtx<'_>,
+    shuffle_stubs: &HashMap<i32, Vec<PhysicalPlanRef>>,
+) -> Result<(), Error> {
+    if p.kind() == PhysicalKind::ShuffleReceiverStub {
+        return Ok(());
+    }
+    if let Some(sh) = p.as_any().downcast_ref::<PhysicalShuffle>() {
+        // Match Go `buildShuffle` order:
+        // 1. Recurse into `data_sources` first (nested shuffles / point gets).
+        let mut data_sources: Vec<PhysicalPlanRef> =
+            sh.data_sources.iter().map(Arc::clone).collect();
+        for ds in &mut data_sources {
+            apply_build_writes(ds, ctx, shuffle_stubs)?;
+        }
+        // 2. Reuse pre-allocated stubs from `build_shuffle` (EXPLAIN ANALYZE, preserving stub IDs
+        //    for RuntimeStatsColl) or allocate fresh ones (plain EXPLAIN, matching Go's ID order).
+        let stubs: Vec<PhysicalPlanRef> = if let Some(existing) = shuffle_stubs.get(&sh.id()) {
+            existing
+                .iter()
+                .zip(data_sources.iter())
+                .map(|(stub_ref, ds)| {
+                    let mut stub = stub_ref
+                        .as_any()
+                        .downcast_ref::<PhysicalShuffleReceiverStub>()
+                        .expect("shuffle_stubs entries are PhysicalShuffleReceiverStub")
+                        .clone();
+                    stub.receiver = None;
+                    stub.data_source = Some(Arc::clone(ds));
+                    Arc::new(stub) as PhysicalPlanRef
+                })
+                .collect()
+        } else {
+            data_sources
+                .iter()
+                .map(|ds| {
+                    let mut stub = PhysicalShuffleReceiverStub {
+                        data_source: Some(Arc::clone(ds)),
+                        ..PhysicalShuffleReceiverStub::default()
+                    }
+                    .init(
+                        ctx,
+                        ds.stats_info().map(Arc::clone),
+                        ds.query_block_offset(),
+                        Vec::new(),
+                    );
+                    stub.set_schema(ds.schema().clone());
+                    Arc::new(stub) as PhysicalPlanRef
+                })
+                .collect()
+        };
+        let mut tail_to_stub: HashMap<i32, PhysicalPlanRef> =
+            HashMap::with_capacity(sh.tails.len());
+        for (tail, stub) in sh.tails.iter().zip(stubs.iter()) {
+            tail_to_stub.insert(tail.id(), Arc::clone(stub));
+        }
+        let mut head = Arc::clone(&sh.children()[0]);
+        replace_shuffle_tails_with_stubs(&mut head, &tail_to_stub);
+        // 3. Apply build writes to `head` (stops at ShuffleReceiverStub, so `data_sources` are
+        //    not visited twice).
+        apply_build_writes(&mut head, ctx, shuffle_stubs)?;
+
+        let sh_mut = crate::physicalop::make_mut_plan(p)
+            .as_any_mut()
+            .downcast_mut::<PhysicalShuffle>()
+            .expect("a copy of a physical shuffle");
+        sh_mut.data_sources = data_sources;
+        sh_mut.set_children(vec![head]);
+        return Ok(());
+    }
     let mut err = None;
     crate::physicalop::map_children(p, |mut child| {
         if err.is_none()
-            && let Err(e) = apply_build_writes(&mut child, ctx)
+            && let Err(e) = apply_build_writes(&mut child, ctx, shuffle_stubs)
         {
             err = Some(e);
         }
@@ -1195,10 +1288,22 @@ impl Explain {
     /// executor first.
     // glue: the plan writes of executorBuilder.build(v.TargetPlan) in executorBuilder.buildExplain (N1 §3.4: a private copy is written)
     pub fn apply_target_build_writes(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.apply_target_build_writes_with_shuffle_stubs(ctx, &HashMap::new())
+    }
+
+    /// Like [`Explain::apply_target_build_writes`], reusing `PhysicalShuffleReceiverStub`s
+    /// allocated during `executorBuilder.buildShuffle` (for `EXPLAIN ANALYZE` so stub plan IDs
+    /// match the `RuntimeStatsColl` entries recorded by `ShuffleReceiverExec`).
+    // glue: the plan writes of executorBuilder.build(v.TargetPlan) preserving buildShuffle stub IDs (N1 §3.4)
+    pub fn apply_target_build_writes_with_shuffle_stubs(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        shuffle_stubs: &HashMap<i32, Vec<PhysicalPlanRef>>,
+    ) -> Result<(), Error> {
         let Some(target_plan) = &mut self.target_plan else {
             return Ok(());
         };
-        apply_build_writes(target_plan, ctx)
+        apply_build_writes(target_plan, ctx, shuffle_stubs)
     }
 
     /// RenderResult renders the explain result as specified format, filling the runtime

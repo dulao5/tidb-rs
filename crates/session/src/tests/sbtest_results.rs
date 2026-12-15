@@ -1075,7 +1075,13 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
     s.clean_closed_prepared_stmts();
 
     // 3. Named WINDOW spec: pin PREPARE metadata and drive two real session EXECUTEs (plan cache
-    // OFF) to confirm repeated EXECUTE passes D09.4 cleanly and falls back at D10.3.
+    // OFF) to confirm repeated EXECUTE runs end-to-end through WindowExec + ShuffleExec.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let sql_named = "SELECT SUM(k) OVER (w ORDER BY id) FROM sbtest1 WINDOW w AS (PARTITION BY k)";
     let info_named = block_on(s.prepare_stmt(sql_named)).expect("PREPARE named window query");
     let cols_named: Vec<Col> = info_named.fields.iter().map(col_of).collect();
@@ -1095,13 +1101,16 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
         }],
         "PREPARE column metadata for {sql_named}"
     );
+    let expected_sums: Vec<i64> = (1..=100).map(|id| id * 10).collect();
     for run in 1..=2 {
-        let before = s.executed_stmts();
-        let r = run_prepared(&mut s, info_named.stmt_id, vec![]);
+        let (cols, rows) = run_prepared(&mut s, info_named.stmt_id, vec![])
+            .unwrap_or_else(|e| panic!("{sql_named} (EXECUTE #{run}): {e}"));
+        assert_eq!(cols, cols_named, "EXECUTE #{run} cols for {sql_named}");
+        let mut got: Vec<i64> = rows.iter().map(|r| r[0].parse::<i64>().unwrap()).collect();
+        got.sort_unstable();
         assert_eq!(
-            assert_falls_back(&s, &format!("{sql_named} (EXECUTE #{run})"), before, r),
-            "D12.0",
-            "EXECUTE #{run} must pass D09.4 + D10.3 cleanly and stop at D12.0 executor boundary for {sql_named}"
+            got, expected_sums,
+            "EXECUTE #{run} must return all 100 window partition sums for {sql_named}"
         );
     }
     s.drop_prepared_stmt(info_named.stmt_id).unwrap();

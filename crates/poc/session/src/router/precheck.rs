@@ -146,6 +146,31 @@ fn set_opr_precheck_list(list: &SetOprSelectList, v: &mut Walker) -> Result<(), 
     Ok(())
 }
 
+fn window_spec(spec: &tidb_parser::ast::WindowSpec, v: &mut Walker) -> Result<(), &'static str> {
+    if spec.unported.is_some() {
+        return v.reject("unported syntax");
+    }
+    if let Some(p) = &spec.partition_by {
+        for item in &p.items {
+            v.expr(&item.expr)?;
+        }
+    }
+    if let Some(o) = &spec.order_by {
+        for item in &o.items {
+            v.expr(&item.expr)?;
+        }
+    }
+    if let Some(f) = &spec.frame {
+        if let Some(e) = &f.extent.start.expr {
+            v.expr(e)?;
+        }
+        if let Some(e) = &f.extent.end.expr {
+            v.expr(e)?;
+        }
+    }
+    Ok(())
+}
+
 fn ast_precheck_inner(
     sel: &SelectStmt,
     in_set_opr: bool,
@@ -165,8 +190,8 @@ fn ast_precheck_inner(
     {
         return v.reject("WITH ROLLUP");
     }
-    if !sel.window_specs.is_empty() {
-        return v.reject("window");
+    for spec in &sel.window_specs {
+        window_spec(spec, v)?;
     }
     if !v.allow_params
         && let Some(lock) = &sel.lock_info
@@ -510,7 +535,10 @@ impl Walker {
                 }
                 Ok(())
             }
-            Expr::Window(_) => self.reject("window"),
+            Expr::Window(w) => {
+                self.exprs(&w.args)?;
+                window_spec(&w.spec, self)
+            }
             Expr::Unported(_) => self.reject("unported syntax"),
             Expr::ParamMarker(_) if !self.allow_params => self.reject("parameter marker"),
             Expr::FuncCall(f) => {
