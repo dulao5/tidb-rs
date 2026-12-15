@@ -427,6 +427,36 @@ fn exec(op: &str, a: &[Value]) -> Result<Value, Value> {
             Value::Array(out)
         }
         "store_type" => json!(kv::StoreType(u(0) as u8).name()),
+        "regexp" => {
+            let pat = gs_bytes(&a[0]);
+            let hay = gs_bytes(&a[1]);
+            match tidb_base::gostd::regexp::Regexp::compile(&pat) {
+                Err(e) => json!({ "err": gs(&e.to_bytes()) }),
+                Ok(re) => {
+                    let find = re.find_index(&hay).map(|(s, e)| json!([s, e]));
+                    let find_all: Vec<Value> = re
+                        .find_all_index(&hay, -1)
+                        .into_iter()
+                        .map(|(s, e)| json!([s, e]))
+                        .collect();
+                    let sub = re.find_submatch_index(&hay).map(|v| json!(v));
+                    let sub_all: Vec<Value> = re
+                        .find_all_submatch_index(&hay, -1)
+                        .into_iter()
+                        .map(|v| json!(v))
+                        .collect();
+                    json!({
+                        "match": re.is_match(&hay),
+                        "num_subexp": re.num_subexp(),
+                        "names": re.subexp_names(),
+                        "find": find,
+                        "find_all": find_all,
+                        "sub": sub,
+                        "sub_all": sub_all,
+                    })
+                }
+            }
+        }
         _ => panic!("unknown op {op}"),
     })
 }
