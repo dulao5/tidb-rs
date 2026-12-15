@@ -530,7 +530,7 @@ fn list_and_list_columns_partition_expr_locate_and_ranges() {
 fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
     tidb_planner::register_expression_hooks();
 
-    // 1. Unported builtin in PARTITION BY (`BIT_COUNT(ts)` -> blocked-by:D08.9):
+    // 1. Unported builtin in PARTITION BY (`FORMAT_BYTES(ts)` -> blocked-by:D08.9):
     //    `table_from_meta` must succeed so InfoSchema/MDL reload never deadlocks Go TiDB's DDL
     //    syncer, while `partition_expr()` and `get_partition_idx_by_row()` surface the deferred
     //    `blocked-by:D08.9` error pre-`open()`.
@@ -540,7 +540,7 @@ fn deferred_blocked_partition_expr_and_virtual_array_cast_column() {
         vec![make_col(1, "ts", 0, tidb_base::mysql::TypeTimestamp, false)],
         PartitionInfo {
             type_: PartitionTypeRange,
-            expr: "bit_count(`ts`)".to_owned(),
+            expr: "format_bytes(`ts`)".to_owned(),
             enable: true,
             num: 2,
             definitions: Some(vec![

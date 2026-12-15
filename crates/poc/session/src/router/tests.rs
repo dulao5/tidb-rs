@@ -8254,7 +8254,7 @@ fn nested_unported_function_1235_names_inner_function() {
         let cases = [
             ("SELECT coercibility(user())", "function user"),
             ("SELECT coercibility(USER())", "function user"),
-            ("SELECT collation(bit_count(1))", "function bit_count"),
+            ("SELECT collation(format_bytes(1))", "function format_bytes"),
             (
                 "SELECT coercibility(lower(json_schema_valid('{}', '{}')))",
                 "function json_schema_valid",
@@ -8430,19 +8430,19 @@ fn nested_unported_function_1235_names_inner_function() {
             );
         }
 
-        // 6. Binary COM_STMT_PREPARE for an unported inner function (`bit_count`) and PoC-supported SELECT DATABASE().
+        // 6. Binary COM_STMT_PREPARE for an unported inner function (`format_bytes`) and PoC-supported SELECT DATABASE().
         {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT collation(bit_count(1))"))
+                .block_on(r.prepare(&mut p, 1, "SELECT collation(format_bytes(1))"))
                 .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE bit_count");
+            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE format_bytes");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function bit_count'",
-                "{mode:?}: COM_STMT_PREPARE bit_count"
+                err.message, "This version of TiDB doesn't yet support 'function format_bytes'",
+                "{mode:?}: COM_STMT_PREPARE format_bytes"
             );
 
             // PoC-supported 0-arg function still prepares and executes on PoC cleanly.

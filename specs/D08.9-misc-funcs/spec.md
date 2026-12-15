@@ -314,6 +314,20 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - `crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs` 将 `"encryption"` 加入 `COVERED_FAMILIES`，覆盖全部 3 个可下推加密签名（`MD5`、`SHA1`、`UncompressedLength`），与 vendored TiKV 0 差异。
   - `crates/planner/src/util/null_misc.rs` 解堵最后 2 条 `BLOCKED` 用例（`aes_encrypt_ignores_nullable_iv_in_ecb_mode`、`aes_decrypt_ignores_nullable_iv_in_ecb_mode`，`BLOCKED = &[]`）。
 
+## 14. Wave 2 `MISC4`：`builtin_other` 剩余与 `builtin_grouping` 收口（`IN(JSON)`/`IN(VECTOR)`、`BIT_COUNT`、`GET_PARAM`、`VALUES*`、`GROUPING`）
+
+- **范围（72 个 D08.9 Go 函数，整个 `builtin_other.go`/`_vec.go`/`_vec_generated.go` 与 `builtin_grouping.go` 100% 收口；3 个 PB 桩 `13 → 10`）**：
+  - `IN(JSON)`（`builtinInJSONSig`，PB 码 `4007`，向量化，复用 `in_vec_eval_int` `ArgsFallback::OwnArgs` + `compare_binary_json`，无常量哈希表）与 `IN(VECTOR)`（`builtinInVectorFloat32Sig`，`pb_code = 0`，`novec`，线性扫描 `VectorFloat32::compare`）：彻底移除 `builtin_other.rs` 两处边界桩（`stub_ratchet.tsv` `expression` `3 → 1`，tracker `data/stubs.tsv` 同步删除）与 `govec_cast.rs` `EXPECTED_IN_BOUNDARY`（既有 281 条 `inbuild` + 50 条 `mathclone` 记录全部 0 差异通过）。
+  - `BIT_COUNT`（`bitCountFunctionClass` / `builtinBitCountSig` / `bitCount`，`getFunction` `pb_code = 0`，`distsql_builtin` 映射 `BitCount = 3128`）：`flen = 2`，逐行版与向量版（`ArgsFallback::OwnArgs(bit_count_vec_eval_int)`）均捕获 `args[0]` 的 `types.ErrOverflow` 返回 `64`（向量版遇到 `ErrOverflow` 按 Go 退回逐行 `evalInt`）。
+  - `GET_PARAM`（`getParamFunctionClass` / `builtinGetParamStringSig`，`getFunction` `pb_code = 0`，`distsql_builtin` 映射 `GetParamString = 3131`）：`flen = MaxFieldVarCharLength`，读取 `ctx.get_param_value(idx)` 并调 `Datum::to_string()`（转换失败返回 `NULL` 且无错，向量化）。
+  - `VALUES(col)`（`valuesFunctionClass` + 8 个 `builtinValues{Int,Real,Decimal,String,Time,Duration,JSON,VectorFloat32}Sig`，`pb_code = 0`，全部 `novec`，`RequiredOptionalEvalProps = OptPropSessionVars`）：在 `ExprSessionVars` 新增必选方法 `curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>>`（只读计算节点 `SessionVars` / `SessionView` 返回 `None`，`StaticExprSessionVars` 通过 `with_curr_insert_values(RowHandle)` 注入供单测与 govec 覆盖）；完整保留 `Int` 的 `< 8` 字节 `BinaryLiteral` 与 `> 8` 字节报错、`Real` 的 `TypeFloat`/`TypeDouble` 区分、`String` 的 `ENUM`/`SET`/`BIT` hybrid 转换、`Duration` 的 `fsp` 填充，以及 `offset >= row.len()` 报错与空/NULL 返回 `NULL`。
+  - `GROUPING`（新建 `crates/expression/src/builtin_grouping.rs`，`groupingImplFunctionClass` + `BuiltinGroupingImplSig` 全部 16 函数，`pb_code = GroupingSig (4573)`，`novec`，`SigExtra::Grouping(GroupingMeta)`）：实现全部 3 种 `GroupingMode`（`ModeBitAnd`、`ModeNumericCmp`、`ModeNumericSet`）与多列 `groupingMarks`、`SetMetadata` / `checkMetadata` 校验与日志、`GetGroupingMode` / `GetMetaGroupingMarks`、`Clone`、`groupingVec` / `grouping_vec_eval_int`；补齐 `scalar_function.rs` 中 `ReHashCode`（排序编码 `mode` 与 `marks`）与 `defaultScalarFunctionCheck`（未初始化报错）；将 `BuiltinFunc::metadata()` 扩展为 `BuiltinMetadata::{InUnion, Grouping}`，并在 `expr_to_pb.rs` 与 `infer_pushdown.rs` 接通 `tipb::GroupingFunctionMetadata` 编码与未初始化拒绝。
+- **下推、oracle 与哨兵联动**：
+  - 重跑 `tools/expr-gen/gen_pb_sigs.py` 消除 `BitCount`、`GetParamString`、`InJson` 3 个 `D08.3-1` PB 桩（`13 → 10`）；`govec_pushdown` 0 差异。
+  - `crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs` 从 `NOT_COVERED` 移除 `"InJson"`，并在 `KNOWN_MISMATCHES` 登记 `("InJson", "value", "#496")`（与 `EQJson`/`NEJson`/`LTJson`/`LEJson`/`GTJson`/`GEJson`/`NullEQJson` 同源的 TiKV JSON 浮点 `1e-9` 容差差异）。
+  - 原借 `BIT_COUNT` / `IN(JSON)` 作为未移植 `D08.9` 哨兵的 5 处测试（`slow_log.rs`、`partition_table.rs`、`partition_pruning.rs`、`router/tests.rs`、`server_driver.rs`）改用仍未移植的 `FORMAT_BYTES`（`MISC5`）及 `VALUES(a)`（`D09.15`），并在 `server_driver.rs` 补充 `BIT_COUNT(1)` 与 `IN(JSON)` 正向断言。
+  - 无新增裁定（全部行为与 Go v8.5.8 逐项一致；7 个 `builtinValues*Sig.vecEval*` 与 2 个 `BuiltinGroupingImplSig.{vecEvalInt,groupingVec}` 在 Go v8.5.8 中因 `vectorized() == false` 不可达，按 `cast_pending_d085.go` 既定先例在 tracker 登记永久不可达豁免）。
+
 ## 本文所用 ID
 
 - `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）

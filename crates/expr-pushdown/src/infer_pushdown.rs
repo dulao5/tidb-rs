@@ -81,8 +81,8 @@ pub fn can_func_be_pushed(
     ret
 }
 
-/// The failpoint `PanicIfPbCodeUnspecified` (tests only) is not ported. Go marshals the
-/// metadata only to log a failure, which cannot happen for `InUnionMetadata`.
+/// The failpoint `PanicIfPbCodeUnspecified` (tests only) is not ported. Metadata marshaling
+/// checks `InUnionMetadata` and `GroupingFunctionMetadata` (the latter fails when uninitialized).
 // go: canScalarFuncPushDown L2 (test-only failpoint not ported)
 fn can_scalar_func_push_down(
     ctx: &PushDownContext<'_>,
@@ -116,7 +116,18 @@ fn can_scalar_func_push_down(
         }
     }
 
-    // log-skip: pkg/expression/infer_pushdown.go:115 InUnionMetadata proto marshal cannot fail here (real marshal error is logged in expr_to_pb.rs)
+    if let Some(metadata) = scalar_func.function.metadata()
+        && let Err(err) = crate::expr_to_pb::encode_builtin_metadata(&metadata)
+    {
+        let meta_str = format!("{metadata:?}");
+        let err_str = err.to_string();
+        tidb_base::log_error!(
+            "encode metadata",
+            "metadata" => &meta_str,
+            "error" => &err_str,
+        );
+        return false;
+    }
     true
 }
 

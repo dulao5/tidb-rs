@@ -355,16 +355,16 @@ fn slow_log_entry_is_written_with_threshold_zero() {
     assert_eq!(got, want);
 }
 
-/// A statement that stops at a boundary stub (here the built-in function `BIT_COUNT`, D08.9, the
+/// A statement that stops at a boundary stub (here the built-in function `FORMAT_BYTES`, D08.9, the
 /// built-in functions block) is not slow-logged: in fallback mode the prototype runs it again.
 #[test]
 fn blocked_statement_is_not_slow_logged() {
     let _serial = serial();
     let mut s = session();
-    let sql = "SELECT BIT_COUNT(1), 'blocked statement marker'";
+    let sql = "SELECT FORMAT_BYTES(1), 'blocked statement marker'";
     let text = with_slow_log_threshold_zero(|| {
         let err = match futures::executor::block_on(s.execute_stmt(parse(sql), sql)) {
-            Ok(_) => panic!("{sql}: BIT_COUNT is a boundary"),
+            Ok(_) => panic!("{sql}: FORMAT_BYTES is a boundary"),
             Err(err) => err,
         };
         assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D08.9"), "{err}");

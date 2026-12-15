@@ -826,22 +826,6 @@ fn is_like_clone_ruling_diff(rec: &Value, got: &Value) -> bool {
     differs
 }
 
-/// The boundary of IN over JSON and VECTOR(FLOAT32) (spec D08.9 §4 item 4): Go builds
-/// `builtinInJSONSig` / `builtinInVectorFloat32Sig`, tidb-rs returns `blocked-by:D08.9` at
-/// build time. Pinned per op for the committed file ("inbuild" records and their
-/// "likeinclone" clones, op "mathclone"); a boundary that starts answering, or a new one,
-/// fails here: update the pin in the same PR.
-const EXPECTED_IN_BOUNDARY: &[(&str, usize)] = &[("inbuild", 281), ("mathclone", 50)];
-
-/// Whether `got` is the IN over JSON / VECTOR boundary where Go built the signature.
-fn is_in_json_vector_boundary(rec: &Value, got: &Value) -> bool {
-    let sig = &rec["out"]["res"]["f"][2];
-    (sig == "builtinInJSONSig" || sig == "builtinInVectorFloat32Sig")
-        && got["res"]["err"]
-            .as_str()
-            .is_some_and(|e| e.contains("blocked-by:D08.9"))
-}
-
 /// Records on which ruling R78 (#1130, Constitution Art. 9.3, Maya confirmed 2026-12-14)
 /// changes the result: directed `EXPORT_SET` records with bit 63 set (`-1`, `i64::MIN`,
 /// `u64::MAX`, `1 << 63`) and 64 output bits. Go v8.5.8's `exportSet` tests `(bits & (1 << i)) > 0`
@@ -1110,7 +1094,6 @@ fn replay(path: &str) {
     let mut in_place = 0;
     let mut in_place_type = 0;
     let mut minus_int_ruled = 0;
-    let mut in_boundary: std::collections::BTreeMap<String, usize> = Default::default();
     let mut like_clone_ruled = 0;
     let mut like_clone_records = 0;
     let mut export_set_r78_ruled = 0;
@@ -1162,11 +1145,6 @@ fn replay(path: &str) {
         }
         if is_minus_int_ruling_diff(&rec, &got) {
             minus_int_ruled += 1;
-            continue;
-        }
-        if is_in_json_vector_boundary(&rec, &got) {
-            let op = rec["op"].as_str().unwrap().to_owned();
-            *in_boundary.entry(op).or_insert(0usize) += 1;
             continue;
         }
         if is_like_clone_ruling_diff(&rec, &got) {
@@ -1264,14 +1242,6 @@ fn replay(path: &str) {
             "{path}: records ruled by R37 (signed 0 - MinInt64 is an overflow error)"
         );
     }
-    if path == vectors() {
-        let got: Vec<(&str, usize)> = in_boundary.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        assert_eq!(
-            got, EXPECTED_IN_BOUNDARY,
-            "{path}: IN over JSON / VECTOR boundary records per op (pin EXPECTED_IN_BOUNDARY)"
-        );
-    }
-    eprintln!("{path}: IN over JSON / VECTOR boundary {in_boundary:?}");
     if path == vectors() && like_clone_records > 0 {
         assert_eq!(
             like_clone_ruled, EXPECTED_LIKE_CLONE_RULED,

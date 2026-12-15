@@ -7074,14 +7074,27 @@ mod tests {
                         .unwrap(),
                     vec![vec![Some("0cc175b9c0f1b6a831c399e269772661".to_owned())]]
                 );
-                for (sql, expect_blocked_by) in [
-                    ("SELECT BIT_COUNT(1)", false),
-                    // LIKE and REGEXP are ported (D08.6); multi-element IN over JSON passes the
-                    // router's precheck and hits the new-stack `blocked-by:D08.9` stub.
-                    (
+                assert_eq!(
+                    parity_query(&mut cc, &mut client, "SELECT BIT_COUNT(1)")
+                        .await
+                        .unwrap(),
+                    vec![vec![Some("1".to_owned())]]
+                );
+                assert_eq!(
+                    parity_query(
+                        &mut cc,
+                        &mut client,
                         "SELECT CAST('1' AS JSON) IN (CAST('1' AS JSON), CAST('2' AS JSON))",
-                        true,
-                    ),
+                    )
+                    .await
+                    .unwrap(),
+                    vec![vec![Some("1".to_owned())]]
+                );
+                for (sql, expect_blocked_by) in [
+                    ("SELECT FORMAT_BYTES(1)", false),
+                    // `VALUES(col)` passes the router's precheck and hits the new-stack
+                    // `blocked-by:D09.15` stub in `expression_rewriter`.
+                    ("SELECT VALUES(a)", true),
                 ] {
                     let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
                         .await
@@ -7659,8 +7672,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function user'",
                 ),
                 (
-                    "SELECT collation(bit_count(1))",
-                    "This version of TiDB doesn't yet support 'function bit_count'",
+                    "SELECT collation(format_bytes(1))",
+                    "This version of TiDB doesn't yet support 'function format_bytes'",
                 ),
                 (
                     "SELECT no_such_function()",
@@ -7674,8 +7687,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT user(), bit_count(1)",
-                    "This version of TiDB doesn't yet support 'function bit_count'",
+                    "SELECT user(), format_bytes(1)",
+                    "This version of TiDB doesn't yet support 'function format_bytes'",
                 ),
                 (
                     "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",

@@ -2,22 +2,21 @@
 //! go-file: pkg/expression/builtin_other_vec.go
 //! go-file: pkg/expression/builtin_other_vec_generated.go
 //!
-//! The `in` and `row` function classes (block D08.9, specs/D08.9-misc-funcs/spec.md):
-//! - `inFunctionClass` and the six signatures `builtinIn{Int,String,Real,Decimal,Time,Duration}Sig`,
-//!   with the hash set of their constant arguments (`buildHashMapForConstArgs`) and their vector
-//!   versions (#712; IN over JSON and over VECTOR are boundary stubs);
-//! - `rowFunctionClass` and `builtinRowSig` (#882, spec §8): temporary row tuple constructor
-//!   flattened by `expression_rewriter` before evaluation.
-//!
-//! The rest of `builtin_other.go` and `builtin_other_vec.go` (user variables, VALUES, BIT_COUNT,
-//! GET_LOCK, GETPARAM, ...) is a later part of D08.9.
+//! All function classes of `builtin_other.go` / `builtin_other_vec.go` /
+//! `builtin_other_vec_generated.go` (block D08.9, specs/D08.9-misc-funcs/spec.md):
+//! - `inFunctionClass` and all eight `builtinIn*Sig` signatures (`Int`/`String`/`Real`/
+//!   `Decimal`/`Time`/`Duration` with constant hash set; `JSON` vectorized; `VectorFloat32` novec);
+//! - `rowFunctionClass` and `builtinRowSig` (#882, spec §8);
+//! - user variables `setVarFunctionClass` / `get*VarFunctionClass` / `BuildGetVarFunction` (PREPARE1);
+//! - `valuesFunctionClass` and all eight `builtinValues*Sig` signatures (`MISC4`);
+//! - `bitCountFunctionClass` / `builtinBitCountSig` and `getParamFunctionClass` /
+//!   `builtinGetParamStringSig` (`MISC4`).
 #![allow(non_upper_case_globals)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::gostd::cmp::compare;
 use tidb_base::mysql::{self, has_unsigned_flag};
 use tidb_chunk::{Chunk, Column, Row};
@@ -26,17 +25,23 @@ use tidb_parser::types::{
     ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp,
     ETVectorFloat32, EvalType,
 };
+use tidb_sessionctx::expropt::SessionVarsPropReader;
+use tidb_types::binary_literal::BinaryLiteral;
 use tidb_types::collate;
 use tidb_types::compare::compare_string;
 use tidb_types::datum::KindInt64;
+use tidb_types::errors::ErrOverflow;
+use tidb_types::etc::FieldType;
+use tidb_types::json::compare_binary_json;
 
 use crate::ast_funcs as ast;
-use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
+use crate::builtin::{BaseFunctionClass, new_base_builtin_func, new_base_builtin_func_with_tp};
 use crate::builtin_registry::FunctionClass;
 use crate::constant_fold::maybe_over_optimized4_plan_cache;
 use crate::context::{BuildContext, EvalContext};
 use crate::eval::{ArgColumnFn, Args, BuiltinFunc, SigDesc, SigExtra, SigView, rt};
 use crate::expression::{ConstStrict, EvalState, Expr, ExprRef};
+use crate::scalar_function::ScalarFunction;
 use crate::util::disable_parse_json_flag4_expr;
 use tidb_expression_macros::eval_fn;
 
@@ -198,15 +203,15 @@ impl FunctionClass for InFunctionClass {
         }
         Arc::make_mut(&mut bf.tp).set_flen(1);
         let et0 = bf.args[0].get_type(&*ctx.get_eval_ctx()).eval_type();
-        let sig: &'static SigDesc = match et0 {
-            ETInt => &builtinInIntSig,
-            ETString => &builtinInStringSig,
-            ETReal => &builtinInRealSig,
-            ETDecimal => &builtinInDecimalSig,
-            ETDatetime | ETTimestamp => &builtinInTimeSig,
-            ETDuration => &builtinInDurationSig,
-            ETJson => return Err(builtin_in_json_sig()),
-            ETVectorFloat32 => return Err(builtin_in_vector_float32_sig()),
+        let (sig, use_hash_set): (&'static SigDesc, bool) = match et0 {
+            ETInt => (&builtinInIntSig, true),
+            ETString => (&builtinInStringSig, true),
+            ETReal => (&builtinInRealSig, true),
+            ETDecimal => (&builtinInDecimalSig, true),
+            ETDatetime | ETTimestamp => (&builtinInTimeSig, true),
+            ETDuration => (&builtinInDurationSig, true),
+            ETJson => (&builtinInJSONSig, false),
+            ETVectorFloat32 => (&builtinInVectorFloat32Sig, false),
             other => {
                 return Err(Error::plain(format!(
                     "{} is not supported for IN()",
@@ -215,22 +220,11 @@ impl FunctionClass for InFunctionClass {
             }
         };
         let mut bf = bf.with_sig(sig);
-        build_hash_map_for_const_args(&mut bf, ctx, et0)?;
+        if use_hash_set {
+            build_hash_map_for_const_args(&mut bf, ctx, et0)?;
+        }
         Ok(bf)
     }
-}
-
-/// `builtinInJSONSig`: IN over JSON is not ported (the work item covers the six other
-/// signatures; the JSON functions are block D08.10).
-// glue: stub of builtinInJSONSig.evalInt, blocked-by:D08.9 (IN over JSON: the signature and its vector version are not ported)
-fn builtin_in_json_sig() -> Error {
-    blocked("D08.9", "IN over JSON values")
-}
-
-/// `builtinInVectorFloat32Sig`: IN over VECTOR is not ported.
-// glue: stub of builtinInVectorFloat32Sig.evalInt, blocked-by:D08.9 (IN over VECTOR(FLOAT32): the signature is not ported)
-fn builtin_in_vector_float32_sig() -> Error {
-    blocked("D08.9", "IN over VECTOR values")
 }
 
 /// `buildHashMapForConstArgs` of the six signatures: the strict constants among `args[1:]`
@@ -580,11 +574,62 @@ pub fn in_duration(
     Ok(if has_null { None } else { Some(0) })
 }
 
+/// `IN` over JSON: linear scan via `CompareBinaryJSON` (no constant hash set in Go).
+// go: builtinInJSONSig.evalInt L1
+// go: builtinInJSONSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinInJSONSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy, args(Json))]
+pub fn in_json(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(arg0) = args.json(ctx, 0)?.map(|j| j.into_owned()) else {
+        return Ok(None);
+    };
+    let mut has_null = false;
+    for i in 1..f.args.len() {
+        let Some(evaled_arg) = args.json(ctx, i)? else {
+            has_null = true;
+            continue;
+        };
+        if compare_binary_json(evaled_arg.as_ref(), arg0.as_ref()) == 0 {
+            return Ok(Some(1));
+        }
+    }
+    Ok(if has_null { None } else { Some(0) })
+}
+
+/// `IN` over `VECTOR(FLOAT32)`: linear scan via `VectorFloat32::compare` (`novec`, `pbCode = 0`).
+// go: builtinInVectorFloat32Sig.evalInt L1
+// go: builtinInVectorFloat32Sig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+#[eval_fn(Int, lazy, novec)]
+pub fn in_vector_float32(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(arg0) = args.vector_float32(ctx, 0)?.map(|v| v.clone()) else {
+        return Ok(None);
+    };
+    let mut has_null = false;
+    for i in 1..f.args.len() {
+        let Some(evaled_arg) = args.vector_float32(ctx, i)? else {
+            has_null = true;
+            continue;
+        };
+        if arg0.compare(&evaled_arg) == 0 {
+            return Ok(Some(1));
+        }
+    }
+    Ok(if has_null { None } else { Some(0) })
+}
+
 // ---------------------------------------------------------------- vector versions
 
 /// The evaluation type of the arguments of an IN signature (each `builtinIn*Sig` type has its
 /// own `vecEvalInt`; here they share one function).
-// glue: dispatch of the six generated builtinIn*Sig.vecEvalInt methods
+// glue: dispatch of the seven vectorized builtinIn*Sig.vecEvalInt methods
 fn in_sig_arg_type(sig: &SigDesc) -> EvalType {
     if std::ptr::eq(sig, &builtinInIntSig) {
         ETInt
@@ -598,14 +643,16 @@ fn in_sig_arg_type(sig: &SigDesc) -> EvalType {
         ETDatetime
     } else if std::ptr::eq(sig, &builtinInDurationSig) {
         ETDuration
+    } else if std::ptr::eq(sig, &builtinInJSONSig) {
+        ETJson
     } else {
-        // Only the six IN descriptors name `in_vec_eval_int` (built from the class or from pb).
-        unreachable!("{} is not an IN signature", sig.name)
+        // Only the seven vectorized IN descriptors name `in_vec_eval_int`.
+        unreachable!("{} is not a vectorized IN signature", sig.name)
     }
 }
 
-/// The vector versions of the six signatures (`ArgsFallback::OwnArgs`), as Go's generated
-/// `vecEvalInt`: `args[0]` is evaluated as a column; when the hash set is not empty each
+/// The vector versions of the seven vectorized IN signatures (`ArgsFallback::OwnArgs`), as Go's
+/// generated `vecEvalInt`: `args[0]` is evaluated as a column; when the hash set is not empty each
 /// non-NULL row is looked up in it first, and only the non-constant arguments are evaluated
 /// afterwards, else every argument of `args[1:]`; each of them is evaluated as a whole column
 /// (an error of any row is returned, also for rows already decided), and compared on the rows
@@ -622,6 +669,7 @@ fn in_sig_arg_type(sig: &SigDesc) -> EvalType {
 // go: builtinInDecimalSig.vecEvalInt L2 (OwnArgs: the arguments are RPN sub-programs evaluated as Go's vector version evaluates them)
 // go: builtinInTimeSig.vecEvalInt L2 (OwnArgs: the arguments are RPN sub-programs evaluated as Go's vector version evaluates them)
 // go: builtinInDurationSig.vecEvalInt L2 (OwnArgs: the arguments are RPN sub-programs evaluated as Go's vector version evaluates them)
+// go: builtinInJSONSig.vecEvalInt L2 (OwnArgs: the arguments are RPN sub-programs evaluated as Go's vector version evaluates them)
 fn in_vec_eval_int(
     b: &BuiltinFunc,
     ctx: &dyn EvalContext,
@@ -708,6 +756,7 @@ fn in_vec_eval_int(
                 ETReal => compare(buf0.get_float64(i), buf1.get_float64(i)) == 0,
                 ETDecimal => buf0.get_decimal(i).compare(&buf1.get_decimal(i)) == 0,
                 ETDatetime => buf0.get_time(i).compare(&buf1.get_time(i)) == 0,
+                ETJson => compare_binary_json(buf0.get_json(i), buf1.get_json(i)) == 0,
                 _ => {
                     let (a, c) = (buf0.get_duration(i, 0), buf1.get_duration(i, 0));
                     a.duration.cmp(&c.duration) == std::cmp::Ordering::Equal
@@ -753,6 +802,16 @@ in_sig!(builtinInDecimalSig, 4003, IN_DECIMAL);
 in_sig!(builtinInStringSig, 4004, IN_STRING);
 in_sig!(builtinInTimeSig, 4005, IN_TIME);
 in_sig!(builtinInDurationSig, 4006, IN_DURATION);
+in_sig!(builtinInJSONSig, 4007, IN_JSON);
+
+/// `builtinInVectorFloat32Sig` (`pbCode = 0`, `novec`).
+pub static builtinInVectorFloat32Sig: SigDesc = SigDesc {
+    name: "builtinInVectorFloat32Sig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: IN_VECTOR_FLOAT32,
+    args_fallback: crate::eval::ArgsFallback::None,
+};
 
 // ---------------------------------------------------------------- rowFunctionClass (#882)
 
@@ -1674,5 +1733,473 @@ pub static builtinGetTimeVarSig: SigDesc = SigDesc {
         vec: time_var_vec_unimplemented,
         args: &[ETString],
     },
+    args_fallback: crate::eval::ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- valuesFunctionClass (MISC4)
+
+/// `valuesFunctionClass` (`ast.Values`, minArgs = 0, maxArgs = 0; instantiated per column offset
+/// via [`new_values_func`], not registered in `funcs`).
+#[derive(Debug)]
+pub struct ValuesFunctionClass {
+    /// Embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+    /// Column offset into `SessionVars.CurrInsertValues`.
+    pub offset: usize,
+    /// Target column field type.
+    pub tp: FieldType,
+}
+
+impl FunctionClass for ValuesFunctionClass {
+    // go: valuesFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let bf = new_base_builtin_func(ctx, self.base.func_name, args, self.tp.clone())?;
+        let sig: &'static SigDesc = match self.tp.eval_type() {
+            ETInt => &builtinValuesIntSig,
+            ETReal => &builtinValuesRealSig,
+            ETDecimal => &builtinValuesDecimalSig,
+            ETString => &builtinValuesStringSig,
+            ETDatetime | ETTimestamp => &builtinValuesTimeSig,
+            ETDuration => &builtinValuesDurationSig,
+            ETJson => &builtinValuesJSONSig,
+            ETVectorFloat32 => &builtinValuesVectorFloat32Sig,
+            other => {
+                return Err(Error::plain(format!(
+                    "{} is not supported for VALUES()",
+                    other.to_string()
+                )));
+            }
+        };
+        let mut bf = bf.with_sig(sig);
+        bf.extra = SigExtra::Values {
+            offset: self.offset,
+        };
+        Ok(bf)
+    }
+}
+
+/// Builds a `VALUES(col)` `ScalarFunction` at column `offset` with return type `ret_tp`
+/// (Go's `NewValuesFunc`, `expression.go:1128`).
+// glue: builder for valuesFunctionClass matching NewValuesFunc (D08.1)
+pub fn new_values_func(
+    ctx: &dyn BuildContext,
+    offset: usize,
+    ret_tp: FieldType,
+) -> Result<ScalarFunction, Error> {
+    let fc = ValuesFunctionClass {
+        base: BaseFunctionClass {
+            func_name: ast::Values,
+            min_args: 0,
+            max_args: 0,
+        },
+        offset,
+        tp: ret_tp.clone(),
+    };
+    let bt = fc.get_function(ctx, Vec::new())?;
+    Ok(ScalarFunction::new(ast::Values, ret_tp, bt))
+}
+
+// glue: extract column offset from SigExtra::Values
+fn values_offset(f: &BuiltinFunc) -> usize {
+    match f.extra {
+        SigExtra::Values { offset } => offset,
+        _ => 0,
+    }
+}
+
+// glue: shared CurrInsertValues lookup and bounds check for the eight builtinValues*Sig evals
+fn check_curr_insert_row<'a>(
+    row: Option<Row<'a>>,
+    offset: usize,
+) -> Result<Option<Row<'a>>, Error> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.is_empty() {
+        return Ok(None);
+    }
+    if offset >= row.len() {
+        return Err(Error::plain(format!(
+            "Session current insert values len {} and column's offset {} don't match",
+            row.len(),
+            offset
+        )));
+    }
+    if row.is_null(offset) {
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+// go: builtinValuesIntSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesIntSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesIntSig.evalInt L1
+// go: builtinValuesIntSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesIntSig.vecEvalInt L2 (novec: EvalExpr never calls vecEvalInt when vectorized() is false)
+#[eval_fn(Int, lazy, novec)]
+pub fn values_int(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    // For BinaryLiteral, see issue #15310
+    let val = row.get_raw(offset);
+    if val.len() > 8 {
+        return Err(Error::plain("Session current insert values is too long"));
+    }
+    if val.len() < 8 {
+        let binary = BinaryLiteral(val.to_vec());
+        let (v, err) = binary.to_int(&ctx.type_ctx());
+        err?;
+        return Ok(Some(v as i64));
+    }
+    Ok(Some(row.get_int64(offset)))
+}
+
+// go: builtinValuesRealSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesRealSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesRealSig.evalReal L1
+// go: builtinValuesRealSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesRealSig.vecEvalReal L2 (novec: EvalExpr never calls vecEvalReal when vectorized() is false)
+#[eval_fn(Real, lazy, novec)]
+pub fn values_real(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<f64>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    if f.tp.get_type() == mysql::TypeFloat {
+        return Ok(Some(f64::from(row.get_float32(offset))));
+    }
+    Ok(Some(row.get_float64(offset)))
+}
+
+// go: builtinValuesDecimalSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesDecimalSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesDecimalSig.evalDecimal L1
+// go: builtinValuesDecimalSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesDecimalSig.vecEvalDecimal L2 (novec: EvalExpr never calls vecEvalDecimal when vectorized() is false)
+#[eval_fn(Decimal, lazy, novec)]
+pub fn values_decimal(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<tidb_types::MyDecimal>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(row.get_my_decimal(offset)))
+}
+
+// go: builtinValuesStringSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesStringSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesStringSig.evalString L1
+// go: builtinValuesStringSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesStringSig.vecEvalString L2 (novec: EvalExpr never calls vecEvalString when vectorized() is false)
+#[eval_fn(String, lazy, novec)]
+pub fn values_string(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    // Specially handle the ENUM/SET/BIT input value.
+    let ret_tp = &*f.tp;
+    if ret_tp.hybrid() {
+        let val = row.get_datum(offset, ret_tp);
+        out.extend_from_slice(&val.to_string()?);
+        return Ok(Some(()));
+    }
+    out.extend_from_slice(row.get_string(offset));
+    Ok(Some(()))
+}
+
+// go: builtinValuesTimeSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesTimeSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesTimeSig.evalTime L1
+// go: builtinValuesTimeSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesTimeSig.vecEvalTime L2 (novec: EvalExpr never calls vecEvalTime when vectorized() is false)
+#[eval_fn(Time, lazy, novec)]
+pub fn values_time(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<tidb_types::time::Time>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(row.get_time(offset)))
+}
+
+// go: builtinValuesDurationSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesDurationSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesDurationSig.evalDuration L1
+// go: builtinValuesDurationSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesDurationSig.vecEvalDuration L2 (novec: EvalExpr never calls vecEvalDuration when vectorized() is false)
+#[eval_fn(Duration, lazy, novec)]
+pub fn values_duration(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<tidb_types::time::Duration>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(row.get_duration(offset, f.tp.get_decimal())))
+}
+
+// go: builtinValuesJSONSig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesJSONSig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesJSONSig.evalJSON L1
+// go: builtinValuesJSONSig.vectorized L2 (SigDesc.vectorized = false)
+// go: builtinValuesJSONSig.vecEvalJSON L2 (novec: EvalExpr never calls vecEvalJSON when vectorized() is false)
+#[eval_fn(Json, lazy, novec)]
+pub fn values_json(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<tidb_types::json::BinaryJSON<'static>>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(row.get_json(offset).into_owned()))
+}
+
+// go: builtinValuesVectorFloat32Sig.Clone L2 (BuiltinFunc::clone_from_base copies SigExtra::Values { offset })
+// go: builtinValuesVectorFloat32Sig.RequiredOptionalEvalProps L2 (BuiltinFunc::required_optional_eval_props)
+// go: builtinValuesVectorFloat32Sig.evalVectorFloat32 L1
+#[eval_fn(VectorFloat32, lazy, novec)]
+pub fn values_vector_float32(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    _args: &mut impl Args,
+) -> Result<Option<tidb_types::vector::VectorFloat32<'static>>, Error> {
+    let session_vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let offset = values_offset(f);
+    let Some(row) = check_curr_insert_row(session_vars.curr_insert_values(), offset)? else {
+        return Ok(None);
+    };
+    Ok(Some(row.get_vector_float32(offset).clone()))
+}
+
+macro_rules! values_sig {
+    ($name:ident, $drivers:ident) => {
+        #[doc = concat!("`", stringify!($name), "` (`pbCode = 0`, `novec`, `OptPropSessionVars`).")]
+        pub static $name: SigDesc = SigDesc {
+            name: stringify!($name),
+            pb_code: 0,
+            vectorized: false,
+            drivers: $drivers,
+            args_fallback: crate::eval::ArgsFallback::None,
+        };
+    };
+}
+
+values_sig!(builtinValuesIntSig, VALUES_INT);
+values_sig!(builtinValuesRealSig, VALUES_REAL);
+values_sig!(builtinValuesDecimalSig, VALUES_DECIMAL);
+values_sig!(builtinValuesStringSig, VALUES_STRING);
+values_sig!(builtinValuesTimeSig, VALUES_TIME);
+values_sig!(builtinValuesDurationSig, VALUES_DURATION);
+values_sig!(builtinValuesJSONSig, VALUES_JSON);
+values_sig!(builtinValuesVectorFloat32Sig, VALUES_VECTOR_FLOAT32);
+
+// ---------------------------------------------------------------- bitCountFunctionClass (MISC4)
+
+/// `bitCountFunctionClass` (`ast.BitCount`, minArgs = 1, maxArgs = 1).
+#[derive(Debug)]
+pub struct BitCountFunctionClass {
+    /// Embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `funcs[ast.BitCount]`.
+pub static BIT_COUNT_CLASS: BitCountFunctionClass = BitCountFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::BitCount,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for BitCountFunctionClass {
+    // go: bitCountFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &[ETInt])?;
+        Arc::make_mut(&mut bf.tp).set_flen(2);
+        Ok(bf.with_sig(&builtinBitCountSig))
+    }
+}
+
+/// Returns the number of bits that are set in `value`.
+// go: bitCount L1
+#[inline]
+pub fn bit_count(value: i64) -> i64 {
+    (value as u64).count_ones() as i64
+}
+
+/// `BIT_COUNT(N)`: catches `types.ErrOverflow` from argument evaluation and returns `64`.
+// go: builtinBitCountSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinBitCountSig.evalInt L1
+// go: builtinBitCountSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy)]
+pub fn bit_count_eval(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    match args.int(ctx, 0) {
+        Ok(Some(n)) => Ok(Some(bit_count(n))),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            if ErrOverflow.equal(&err) {
+                Ok(Some(64))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Vectorized `BIT_COUNT(N)`: evaluates `args[0]` as an integer column, falling back to
+/// row-by-row `evalInt` when `args[0]` returns `types.ErrOverflow` (matching Go).
+// go: builtinBitCountSig.vecEvalInt L2 (OwnArgs: catches ErrOverflow from args[0] and falls back row-by-row)
+fn bit_count_vec_eval_int(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let n = input.num_rows();
+    let mut buf = rt::empty_column();
+    if let Err(err) = eval_arg(0, &mut buf) {
+        if ErrOverflow.equal(&err) {
+            let mut out = rt::IntOut::new(result, n, &[]);
+            for i in 0..n {
+                match b.eval_int(ctx, st, input.get_row(i))? {
+                    Some(res) => out.set(i, res),
+                    None => out.set_null(i),
+                }
+            }
+            return Ok(());
+        }
+        return Err(err);
+    }
+    let mut out = rt::IntOut::new(result, n, &[&buf]);
+    for i in 0..n {
+        if out.is_null(i) {
+            continue;
+        }
+        out.set(i, bit_count(buf.get_int64(i)));
+    }
+    Ok(())
+}
+
+/// `builtinBitCountSig` (`getFunction` leaves `pbCode = 0`; `distsql_builtin` maps `BitCount`).
+pub static builtinBitCountSig: SigDesc = SigDesc {
+    name: "builtinBitCountSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: BIT_COUNT_EVAL,
+    args_fallback: crate::eval::ArgsFallback::OwnArgs(bit_count_vec_eval_int),
+};
+
+// ---------------------------------------------------------------- getParamFunctionClass (MISC4)
+
+/// `getParamFunctionClass` (`ast.GetParam`, minArgs = 1, maxArgs = 1).
+#[derive(Debug)]
+pub struct GetParamFunctionClass {
+    /// Embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `funcs[ast.GetParam]`.
+pub static GET_PARAM_CLASS: GetParamFunctionClass = GetParamFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::GetParam,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for GetParamFunctionClass {
+    // go: getParamFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETInt])?;
+        Arc::make_mut(&mut bf.tp).set_flen(mysql::MaxFieldVarCharLength);
+        Ok(bf.with_sig(&builtinGetParamStringSig))
+    }
+}
+
+/// `GETPARAM(idx)`: fetches prepared-statement parameter `idx` and converts it to string
+/// (`ToString` errors yield `NULL` without error, matching Go).
+// go: builtinGetParamStringSig.Clone L2 (BuiltinFunc::clone_from_base: no extra signature state)
+// go: builtinGetParamStringSig.evalString L1
+// go: builtinGetParamStringSig.vectorized L2 (SigDesc.vectorized)
+// go: builtinGetParamStringSig.vecEvalString L2 (generated vector driver over ETInt arg column)
+#[eval_fn(String)]
+pub fn get_param_string(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    idx: i64,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let v = ctx.get_param_value(idx)?;
+    match v.to_string() {
+        Ok(s) => {
+            out.extend_from_slice(&s);
+            Ok(Some(()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// `builtinGetParamStringSig` (`getFunction` leaves `pbCode = 0`; `distsql_builtin` maps `GetParamString`).
+pub static builtinGetParamStringSig: SigDesc = SigDesc {
+    name: "builtinGetParamStringSig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: GET_PARAM_STRING,
     args_fallback: crate::eval::ArgsFallback::None,
 };

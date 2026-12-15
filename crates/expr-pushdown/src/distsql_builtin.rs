@@ -633,6 +633,6 @@ mod gen_tests {
             );
             assert!(["D08.9"].contains(&block), "{go}: a stub of block {block}");
         }
-        assert_eq!(stubs, 13, "stubs left (update spec §6.1 when this changes)");
+        assert_eq!(stubs, 10, "stubs left (update spec §6.1 when this changes)");
     }
 }

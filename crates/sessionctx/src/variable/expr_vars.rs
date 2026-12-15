@@ -85,6 +85,10 @@ pub trait ExprSessionVars {
     /// `vars.StmtCtx.MemTracker` (`builtinUncompressSig.getMemTracker`).
     // glue: N2 narrow interface method (for StmtCtx.MemTracker)
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>>;
+    /// `vars.CurrInsertValues` (`builtinValues*Sig`; always `None` on read-only compute sessions,
+    /// injectable via `StaticExprSessionVars::with_curr_insert_values` for tests and govec).
+    // glue: N2 narrow interface method (for CurrInsertValues)
+    fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>>;
 }
 
 impl ExprSessionVars for SessionVars {
@@ -139,5 +143,10 @@ impl ExprSessionVars for SessionVars {
     // glue: N2 narrow interface
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
         self.stmt_ctx().mem_tracker.clone()
+    }
+
+    // glue: N2 narrow interface (read-only compute node has no INSERT CurrInsertValues row)
+    fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
+        None
     }
 }
