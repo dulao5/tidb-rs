@@ -135,6 +135,10 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
                         .is_some_and(physical_plan_reads_kv)
             }),
         PhysicalKind::CTEDefinition | PhysicalKind::CTETable => false,
+        PhysicalKind::ShuffleReceiverStub => plan
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalShuffleReceiverStub>()
+            .is_some_and(|s| s.data_source.as_deref().is_some_and(physical_plan_reads_kv)),
         PhysicalKind::Selection
         | PhysicalKind::Projection
         | PhysicalKind::Limit
@@ -150,7 +154,9 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Apply
         | PhysicalKind::MaxOneRow
-        | PhysicalKind::UnionAll => plan
+        | PhysicalKind::UnionAll
+        | PhysicalKind::Window
+        | PhysicalKind::Shuffle => plan
             .children()
             .iter()
             .any(|c| physical_plan_reads_kv(c.as_dyn())),

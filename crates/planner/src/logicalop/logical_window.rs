@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_expr_pushdown::expr_to_pb::expressions_to_pb_list;
 use tidb_expression::aggregation::WindowFuncDesc;
 use tidb_expression::builtin_compare::{CompareFunc, get_accurate_cmp_type};
@@ -521,17 +520,14 @@ impl LogicalPlan for LogicalWindow {
     }
 
     /// ExhaustPhysicalPlans implements base.LogicalPlan.<14th> interface.
-    // glue: stub of LogicalWindow.ExhaustPhysicalPlans, blocked-by:D10.3 (physical window enumeration)
+    // go: LogicalWindow.ExhaustPhysicalPlans L1 [M-CTX]
     fn exhaust_physical_plans(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
+        ctx: &mut PlanCtx<'_>,
         _this: PlanId,
-        _prop: &PhysicalProperty,
+        prop: &PhysicalProperty,
     ) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
-        Err(blocked(
-            "D10.3",
-            "LogicalWindow.ExhaustPhysicalPlans (physical window enumeration)",
-        ))
+        crate::core::exhaust_physical_plans::exhaust_physical_plans4_logical_window(self, ctx, prop)
     }
 
     /// ExtractCorrelatedCols implements base.LogicalPlan.<15th> interface.

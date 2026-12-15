@@ -466,7 +466,7 @@ fn merge_join_attach2_task_and_shuffle() {
     assert_eq!(p.kind(), PhysicalKind::MergeJoin);
     let mj = p.as_any().downcast_ref::<PhysicalMergeJoin>().unwrap();
     // The default merge join concurrency (1): no shuffle.
-    assert!(optimize_by_shuffle4_merge_join(mj, &ctx).is_ok());
+    assert!(optimize_by_shuffle4_merge_join(mj, &ctx).is_none());
     drop(ctx);
 
     vars.set_merge_join_concurrency(4);
@@ -474,16 +474,27 @@ fn merge_join_attach2_task_and_shuffle() {
     let mut mj = PhysicalMergeJoin::default().init(&ctx, stats(1.0), 0);
     // Children that are not sorts: no shuffle (Go returns nil).
     mj.set_children(vec![dual(&ctx, &[1]), dual(&ctx, &[11])]);
-    assert!(optimize_by_shuffle4_merge_join(&mj, &ctx).is_ok());
-    // Two sorts: PhysicalShuffle (D09.0) is the boundary.
+    assert!(optimize_by_shuffle4_merge_join(&mj, &ctx).is_none());
+    // Two sorts: builds a PhysicalShuffle with concurrency 4 and both tails/data sources.
     let sort = |c: PhysicalPlanRef| -> PhysicalPlanRef {
         let mut s = PhysicalSort::default().init(&ctx, stats(1.0), 0, Vec::new());
         s.set_children(vec![c]);
         Arc::new(s)
     };
-    mj.set_children(vec![sort(dual(&ctx, &[1])), sort(dual(&ctx, &[11]))]);
-    let err = optimize_by_shuffle4_merge_join(&mj, &ctx).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D09.0"));
+    let l_ds = dual(&ctx, &[1]);
+    let r_ds = dual(&ctx, &[11]);
+    let l_sort = sort(Arc::clone(&l_ds));
+    let r_sort = sort(Arc::clone(&r_ds));
+    mj.set_children(vec![Arc::clone(&l_sort), Arc::clone(&r_sort)]);
+    let shuffle = optimize_by_shuffle4_merge_join(&mj, &ctx).expect("must build PhysicalShuffle");
+    assert_eq!(shuffle.concurrency, 4);
+    assert_eq!(shuffle.tails.len(), 2);
+    assert_eq!(shuffle.data_sources.len(), 2);
+    assert_eq!(shuffle.tails[0].id(), l_sort.id());
+    assert_eq!(shuffle.tails[1].id(), r_sort.id());
+    assert_eq!(shuffle.data_sources[0].id(), l_ds.id());
+    assert_eq!(shuffle.data_sources[1].id(), r_ds.id());
+    assert_eq!(shuffle.by_item_arrays.len(), 2);
 }
 
 fn index_of(e: &ExprRef) -> isize {

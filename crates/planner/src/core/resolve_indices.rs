@@ -33,8 +33,9 @@ use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::initialize::flatten_list_push_down_plan;
 use crate::core::physical_plans::{
     BasePhysicalAgg, NominalSort, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexReader,
-    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShuffle,
+    PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
+    find_plan_by_id,
 };
 use crate::core::util::{BaseSchemaProducer, PhysicalSchemaProducer};
 use crate::logicalop::JoinType;
@@ -854,6 +855,90 @@ impl crate::core::physical_plans::PhysicalApply {
 impl BaseSchemaProducer {
     // go: baseSchemaProducer.ResolveIndices L1
     pub fn resolve_indices(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl PhysicalWindow {
+    /// ResolveIndices implements Plan interface.
+    // go: PhysicalWindow.ResolveIndices L1 [M-CTX, M-EXPR]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.sp.resolve_indices(ctx)?;
+        let child_schema = self.sp.base.children[0].schema().clone();
+        let n_input_cols = self.sp.schema().columns.len() - self.window_func_descs.len();
+        for i in 0..n_input_cols {
+            let col = Arc::clone(&self.sp.schema().columns[i]);
+            let new_col = col.resolve_indices(&child_schema)?;
+            self.sp.schema_mut().columns[i] = Arc::new(new_col);
+        }
+        for item in &mut self.partition_by {
+            let new_col = item.col.resolve_indices(&child_schema)?;
+            item.col = Arc::new(new_col);
+        }
+        for item in &mut self.order_by {
+            let new_col = item.col.resolve_indices(&child_schema)?;
+            item.col = Arc::new(new_col);
+        }
+        for desc in &mut self.window_func_descs {
+            for arg in &mut desc.base.args {
+                *arg = arg.resolve_indices(&child_schema)?;
+            }
+        }
+        if let Some(frame) = &mut self.frame {
+            if let Some(start) = &mut frame.start {
+                for expr in &mut start.calc_funcs {
+                    *expr = expr.resolve_indices(&child_schema)?;
+                }
+            }
+            if let Some(end) = &mut frame.end {
+                for expr in &mut end.calc_funcs {
+                    *expr = expr.resolve_indices(&child_schema)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PhysicalShuffle {
+    /// ResolveIndices implements Plan interface.
+    // go: PhysicalShuffle.ResolveIndices L1 [M-CTX, M-EXPR, M-PLAN]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        // Release our extra Arc clones of tails/data_sources before resolving children[0] so
+        // `make_mut_plan` edits the subtree in place (N1 §3.4), then re-bind them by plan ID.
+        let tail_ids: Vec<i32> = self.tails.iter().map(|p| p.id()).collect();
+        let ds_ids: Vec<i32> = self.data_sources.iter().map(|p| p.id()).collect();
+        let orig_tails = std::mem::take(&mut self.tails);
+        let orig_ds = std::mem::take(&mut self.data_sources);
+
+        let res = self.base.resolve_indices(ctx);
+
+        if let Some(root) = self.base.children.first() {
+            self.tails = tail_ids
+                .into_iter()
+                .zip(orig_tails)
+                .map(|(id, orig)| find_plan_by_id(root, id).unwrap_or(orig))
+                .collect();
+            self.data_sources = ds_ids
+                .into_iter()
+                .zip(orig_ds)
+                .map(|(id, orig)| find_plan_by_id(root, id).unwrap_or(orig))
+                .collect();
+        } else {
+            self.tails = orig_tails;
+            self.data_sources = orig_ds;
+        }
+        res?;
+
+        // There may be one or more DataSource
+        for i in 0..self.by_item_arrays.len() {
+            let ds_schema = self.data_sources[i].schema();
+            // Each DataSource has an array of HashByItems
+            for j in 0..self.by_item_arrays[i].len() {
+                // "Shuffle" get value of items from `DataSource`, other than children[0].
+                self.by_item_arrays[i][j] = self.by_item_arrays[i][j].resolve_indices(ds_schema)?;
+            }
+        }
         Ok(())
     }
 }

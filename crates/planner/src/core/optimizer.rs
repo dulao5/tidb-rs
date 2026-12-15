@@ -676,7 +676,26 @@ pub fn post_optimize(
     disable_reuse_chunk_if_needed(ctx, &plan);
     try_enable_late_materialization(ctx, &mut plan)?;
     generate_runtime_filter(ctx, &plan)?;
+    sync_shuffle_subplans(&mut plan);
     Ok(plan)
+}
+
+/// Re-synchronizes `PhysicalShuffle.tails` and `PhysicalShuffle.data_sources` against the
+/// post-optimized `children[0]` tree by plan ID so copy-on-write edits during `postOptimize`
+/// never leave stale `Arc` references in a `PhysicalShuffle`.
+// glue: N1 §3.4 (keep PhysicalShuffle internal subplan references in sync after postOptimize)
+fn sync_shuffle_subplans(plan: &mut PhysicalPlanRef) {
+    map_children(plan, |mut child| {
+        sync_shuffle_subplans(&mut child);
+        child
+    });
+    if plan.kind() == PhysicalKind::Shuffle {
+        make_mut_plan(plan)
+            .as_any_mut()
+            .downcast_mut::<crate::core::physical_plans::PhysicalShuffle>()
+            .expect("PhysicalShuffle")
+            .sync_subplan_refs();
+    }
 }
 
 /// `generateRuntimeFilter`. The generator (`RuntimeFilterGenerator`, DEF.MPP) creates
