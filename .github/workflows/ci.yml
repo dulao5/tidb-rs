@@ -28,6 +28,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        # The full-workspace debug test binaries can exhaust the ~14 GB free on
+        # the hosted ubuntu-24.04 image, intermittently failing the heavy test
+        # steps (notably the govec_timefuncs tz_local step) with "No space left
+        # on device". Remove preinstalled toolchains we do not use to free
+        # ~20-30 GB before building.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/local/lib/android "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force || true
+          df -h /
+
       # Native build dependencies of the vendored TiKV crates:
       # - tipb -> grpcio-sys builds gRPC C++ with CMake (needs a C++ compiler,
       #   cmake; CMAKE_POLICY_VERSION_MINIMUM is set in .cargo/config.toml).
