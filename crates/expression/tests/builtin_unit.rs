@@ -6572,3 +6572,166 @@ fn misc3b_compress_uncompress_uncompressed_length_and_mem_tracker() {
         assert_eq!(w2, vec![errno::ErrZlibZData], "vec={vec_mode}");
     }
 }
+
+#[test]
+fn misc3b_uncompress_rejects_truncated_zlib_streams() {
+    use std::sync::Arc;
+    use tidb_base::contextutil::WarnHandler;
+    use tidb_base::errno;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_base::terror::to_sql_error;
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::Column;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let str_ft = new_field_type(TypeVarString);
+    let col = Arc::new(Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(str_ft.clone()),
+        ..Column::default()
+    }));
+    let uncomp = new_function_base(
+        &*ctx,
+        ast::Uncompress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col)],
+    )
+    .unwrap();
+
+    let comp = new_function_base(
+        &*ctx,
+        ast::Compress,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&col)],
+    )
+    .unwrap();
+    let plaintext = b"hello world hello world hello world";
+    let mut chk0 = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 1);
+    chk0.append_bytes(0, plaintext);
+    let mut full_col = rt::empty_column();
+    eval_expr(
+        &*es::new_eval_context(vec![]),
+        &EvalState::default(),
+        &mut RpnState::default(),
+        false,
+        &comp,
+        ETString,
+        &chk0,
+        &mut full_col,
+    )
+    .unwrap();
+    let full_payload = full_col.get_bytes(0).to_vec();
+    // Case 1: missing last 3 bytes of Adler-32 trailer.
+    let trunc_trailer = full_payload[..full_payload.len() - 3].to_vec();
+    // Case 2: first 10 bytes (truncated mid-DEFLATE stream).
+    let trunc_mid = full_payload[..10].to_vec();
+    // Case 3: only 4-byte header + 2-byte zlib header (0 deflate bytes).
+    let trunc_header_only = full_payload[..6].to_vec();
+    // Case 4: valid payload followed by trailing garbage bytes (matches Go zlib.NewReader).
+    let mut with_trailing = full_payload.clone();
+    with_trailing.extend_from_slice(b"junk");
+
+    let mut chk = new_chunk_with_capacity(&[str_ft], 5);
+    chk.append_bytes(0, &full_payload);
+    chk.append_bytes(0, &trunc_trailer);
+    chk.append_bytes(0, &trunc_mid);
+    chk.append_bytes(0, &trunc_header_only);
+    chk.append_bytes(0, &with_trailing);
+
+    let st = EvalState::default();
+    for vec_mode in [false, true] {
+        let ev = es::new_eval_context(vec![]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &uncomp, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert!(
+            !out.is_null(0),
+            "full payload should succeed (vec={vec_mode})"
+        );
+        assert_eq!(out.get_bytes(0), b"hello world hello world hello world");
+        assert!(
+            out.is_null(1),
+            "truncated Adler-32 trailer must return NULL (vec={vec_mode}), got {:?}",
+            String::from_utf8_lossy(out.get_bytes(1))
+        );
+        assert!(
+            out.is_null(2),
+            "truncated mid-DEFLATE stream must return NULL (vec={vec_mode}), got {:?}",
+            String::from_utf8_lossy(out.get_bytes(2))
+        );
+        assert!(
+            out.is_null(3),
+            "header-only zlib stream must return NULL (vec={vec_mode}), got {:?}",
+            String::from_utf8_lossy(out.get_bytes(3))
+        );
+        assert!(
+            !out.is_null(4),
+            "valid zlib stream with trailing bytes should succeed (vec={vec_mode})"
+        );
+        assert_eq!(out.get_bytes(4), b"hello world hello world hello world");
+        let codes: Vec<u16> = ev
+            .copy_warnings(Vec::new())
+            .into_iter()
+            .map(|w| to_sql_error(&w.err).code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                errno::ErrZlibZData,
+                errno::ErrZlibZData,
+                errno::ErrZlibZData
+            ],
+            "expected three 1259 warnings (vec={vec_mode})"
+        );
+    }
+
+    // Multi-chunk (>4096 byte) inflate round-trip and truncated trailer rejection.
+    let big_plain = vec![b'x'; 10_000];
+    let mut chk_big_in = new_chunk_with_capacity(&[new_field_type(TypeVarString)], 1);
+    chk_big_in.append_bytes(0, &big_plain);
+    let mut big_comp_col = rt::empty_column();
+    eval_expr(
+        &*es::new_eval_context(vec![]),
+        &st,
+        &mut RpnState::default(),
+        false,
+        &comp,
+        ETString,
+        &chk_big_in,
+        &mut big_comp_col,
+    )
+    .unwrap();
+    let big_comp = big_comp_col.get_bytes(0).to_vec();
+    let big_trunc = big_comp[..big_comp.len() - 1].to_vec();
+    let mut chk_big = new_chunk_with_capacity(&[new_field_type(TypeVarString)], 2);
+    chk_big.append_bytes(0, &big_comp);
+    chk_big.append_bytes(0, &big_trunc);
+    for vec_mode in [false, true] {
+        let ev = es::new_eval_context(vec![]);
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &uncomp, ETString, &chk_big, &mut out,
+        )
+        .unwrap();
+        assert!(!out.is_null(0));
+        assert_eq!(out.get_bytes(0), big_plain.as_slice());
+        assert!(out.is_null(1), "1-byte truncated Adler-32 must be NULL");
+        let codes: Vec<u16> = ev
+            .copy_warnings(Vec::new())
+            .into_iter()
+            .map(|w| to_sql_error(&w.err).code)
+            .collect();
+        assert_eq!(codes, vec![errno::ErrZlibZData], "vec={vec_mode}");
+    }
+}

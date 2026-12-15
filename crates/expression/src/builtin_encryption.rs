@@ -21,9 +21,8 @@
 use std::io::{self, Write as _};
 use std::sync::Arc;
 
-use flate2::Compression;
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use md5::Md5;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -1637,18 +1636,42 @@ fn inflate(
         None
     };
 
-    let mut decoder = ZlibDecoder::new(compress_str);
+    // Drive flate2::Decompress directly and insist on Status::StreamEnd so truncated
+    // DEFLATE payloads and truncated Adler-32 trailers are rejected as ZData (matching
+    // Go compress/zlib returning io.ErrUnexpectedEOF -> NULL + warning 1259).
+    let mut decomp = Decompress::new(true);
     let mut limited_out = LimitedBuffer { buf: out, limit };
-    if let Err(err) = io::copy(&mut decoder, &mut limited_out) {
-        if err
-            .get_ref()
-            .is_some_and(|inner| inner.is::<ZBufExceeded>())
+    let mut in_pos = 0usize;
+    let mut scratch = [0u8; 4096];
+    loop {
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let status = decomp
+            .decompress(&compress_str[in_pos..], &mut scratch, FlushDecompress::None)
+            .map_err(|_| InflateError::ZData)?;
+        let consumed = (decomp.total_in() - before_in) as usize;
+        let produced = (decomp.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > 0
+            && let Err(err) = limited_out.write_all(&scratch[..produced])
         {
-            return Err(InflateError::ZBuf);
+            if err
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ZBufExceeded>())
+            {
+                return Err(InflateError::ZBuf);
+            }
+            return Err(InflateError::ZData);
         }
-        return Err(InflateError::ZData);
+        match status {
+            Status::StreamEnd => return Ok(()),
+            Status::Ok | Status::BufError => {
+                if consumed == 0 && produced == 0 {
+                    return Err(InflateError::ZData);
+                }
+            }
+        }
     }
-    Ok(())
 }
 
 /// `compressFunctionClass`.
