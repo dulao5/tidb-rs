@@ -148,6 +148,10 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_regexp::REGEXP_SUBSTR_CLASS,
     ),
     (ast::RegexpInStr, &crate::builtin_regexp::REGEXP_INSTR_CLASS),
+    (
+        ast::RegexpReplace,
+        &crate::builtin_regexp::REGEXP_REPLACE_CLASS,
+    ),
     (ast::Concat, &crate::builtin_string::CONCAT_CLASS),
     (ast::ConcatWS, &crate::builtin_string::CONCAT_WS_CLASS),
     (ast::Left, &crate::builtin_string::LEFT_CLASS),

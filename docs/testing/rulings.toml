@@ -1238,3 +1238,18 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinIlikeSig.ilikeWithMemorization
 rationale = "Reproducible runtime panic (`ERROR 1105`) in Go TiDB v8.5.8 vectorized evaluation on a plain prepared SELECT where Go's own row-eval path returns the right rows; `IlikeSig` is not pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream guards `exprParam.getCol() != nil` in builtinIlikeSig.ilikeWithMemorization (pkg/expression/builtin_ilike_vec.go:157) and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- REGEXP_REPLACE panic on unmatched optional capture group (D08.6 STR6b, #1141) ----
+
+[[ruling]]
+id = "R82"
+name = "regexp-replace-unmatched-capture-group-no-panic"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r82_regexp_replace_unmatched_optional_capture_group_returns_1139"
+source = "#1141 (upstream-pitfall, go-bug-fixed); specs/D08.6-string-funcs/spec.md §6.6; Constitution Art. 9.3 (Maya confirmed Option A 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), Instruction.getCaptureGroupStr (pkg/expression/builtin_regexp.go:1012-1017) checks only `ins.SubstitutionNum*2 >= len(matchedRes)-1` and immediately slices `str[matchedRes[ins.SubstitutionNum*2]:matchedRes[ins.SubstitutionNum*2+1]]` without checking whether the capture group participated in the match (`-1`). When a pattern contains an optional or alternation capture group (e.g. `(a)?(b)` or `(a)|(b)`) and the replacement references an unmatched group (`\\1`), `(*regexp.Regexp).FindAllSubmatchIndex` records `(-1, -1)` and Go panics with `ERROR 1105 (HY000): runtime error: slice bounds out of range [:-1]` across constant folding, row `evalString`, and vectorized `vecEvalString`. Reproduced live on Go TiDB v8.5.8 (--store=unistore): `SELECT REGEXP_REPLACE('b', '(a)?(b)', '\\\\1')` (const, col vec=0, col vec=1) all fail with `ERROR 1105: runtime error: slice bounds out of range [:-1]`. TiKV coprocessor (`third_party/tikv/tidb_query_expr/src/impl_regexp.rs:402-409`) errors too, surfaced as 1105 `Substitution number is out of range: N`; root eval returns 1139 (Go's invalid-substitution code), so both sides error. Per Maya's Option A decision, tidb-rs checks `start < 0 || end < 0` in `ReplaceInstruction::get_capture_group_str` and returns `ErrRegexp(1139)` (`Substitution number is out of range`), avoiding Go's panic and avoiding Option B's root-succeeds vs cop-errors class divergence. This is an intentional divergence from MySQL 8.0 (which substitutes empty string `\"\"`)."
+rationale = "Reproducible runtime panic (`ERROR 1105`) in Go TiDB v8.5.8 across all evaluation paths; TiKV errors too, surfaced as 1105 `Substitution number is out of range: N`, while root eval returns 1139 (Go's invalid-substitution code), so both sides error instead of creating Option B's root-succeeds vs cop-errors class divergence (Constitution Art. 1.2 & Art. 9.3; intentional divergence from MySQL 8.0's `\"\"`)."
+approver = "pending-owner"
+reopen = "Upstream handles unmatched optional capture groups (`matchedRes[i] < 0`) in Instruction.getCaptureGroupStr and TiKV impl_regexp.rs aligns on the same behavior (updating the baseline), or the owner overrides Art. 9.3."

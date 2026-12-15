@@ -98,6 +98,15 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
             tidb_types::collate::set_new_collation_enabled_for_test(prev);
             res
         }
+        // STR6b (REGEXP_REPLACE; D08.6 close-out), `govec/domains/cast_zstr6b.go`: pin
+        // new-collations on to match Go `castExecStr6b`.
+        "str6bbuild" => {
+            let prev = tidb_types::collate::new_collation_enabled();
+            tidb_types::collate::set_new_collation_enabled_for_test(true);
+            let res = super::cast_arith::exec("arbuild", p);
+            tidb_types::collate::set_new_collation_enabled_for_test(prev);
+            res
+        }
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),

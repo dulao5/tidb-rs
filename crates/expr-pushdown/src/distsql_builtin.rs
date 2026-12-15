@@ -123,7 +123,7 @@ fn ported_sig(go: &str, code: i32) -> Option<&'static SigDesc> {
 }
 
 /// The boundary stub of a signature whose family is not ported yet.
-// glue: boundary stub (blocked-by:D08.6, D08.9; constitution §4.3)
+// glue: boundary stub (blocked-by:D08.9; constitution §4.3)
 fn not_ported(go: &str, code: i32, block: &str) -> Error {
     Error::plain(format!(
         "signature {go} (pb code {}) is not ported yet ({block})",
@@ -631,11 +631,8 @@ mod gen_tests {
                  ({ctor:?}) set them in get_signature_by_pb",
                 scalar_func_sig_string(code)
             );
-            assert!(
-                ["D08.6", "D08.9"].contains(&block),
-                "{go}: a stub of block {block}"
-            );
+            assert!(["D08.9"].contains(&block), "{go}: a stub of block {block}");
         }
-        assert_eq!(stubs, 42, "stubs left (update spec §6.1 when this changes)");
+        assert_eq!(stubs, 41, "stubs left (update spec §6.1 when this changes)");
     }
 }

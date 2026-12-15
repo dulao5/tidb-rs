@@ -4825,3 +4825,167 @@ fn regexp_memorized_sig_and_cache_clone_reset() {
     assert!(sig.memorized_regexp.is_none());
     assert!(sig.memorized_err.is_some());
 }
+
+#[test]
+fn r82_regexp_replace_unmatched_optional_capture_group_returns_1139() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::new_string_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_flen(64);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+
+    let cstr = |s: &[u8]| {
+        Arc::new(Expr::Constant(Constant::new(
+            new_string_datum(s.to_vec()),
+            sft.clone(),
+        )))
+    };
+    let col0 = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+
+    // Ruling R82 (#1141, Option A): unmatched optional/alternation capture group (`(a)?(b)` on
+    // `"b"`, `(a)|(b)` on `"b"`) returns ErrRegexp(1139) matching TiKV `impl_regexp.rs:402-409`
+    // instead of Go v8.5.8's `str[-1:-1]` slice-bounds panic.
+    let f_opt = new_function_base(
+        &*ctx,
+        ast::RegexpReplace,
+        new_field_type(TypeUnspecified),
+        vec![col0.clone(), cstr(b"(a)?(b)"), cstr(br"\1")],
+    )
+    .unwrap();
+    let f_alt = new_function_base(
+        &*ctx,
+        ast::RegexpReplace,
+        new_field_type(TypeUnspecified),
+        vec![col0, cstr(b"(a)|(b)"), cstr(br"\1-\2")],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[sft.clone()], 1);
+    chk.append_bytes(0, b"b");
+
+    for f in [&f_opt, &f_alt] {
+        // Row eval -> single ErrRegexp(1139)
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let err = eval_expr(&*ev, &st, &mut rpn, false, f, ETString, &chk, &mut out)
+            .expect_err("R82 must return 1139 instead of panicking on unmatched capture group");
+        assert!(
+            err.to_string().contains(
+                "[expression:1139]Got error 'Substitution number is out of range' from regexp"
+            ),
+            "unexpected row err: {err}"
+        );
+
+        // Vec eval -> double-wrapped ErrRegexp(1139) matching Go `vecEvalString:1434`
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let err = eval_expr(&*ev, &st, &mut rpn, true, f, ETString, &chk, &mut out)
+            .expect_err("R82 vec must return 1139 instead of panicking on unmatched capture group");
+        assert!(
+            err.to_string()
+                .contains("Substitution number is out of range"),
+            "unexpected vec err: {err}"
+        );
+    }
+
+    // Matched optional capture group succeeds cleanly in both row and vec modes.
+    let mut chk_ok = new_chunk_with_capacity(&[sft], 1);
+    chk_ok.append_bytes(0, b"ab");
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &f_opt, ETString, &chk_ok, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.rows(), 1);
+        assert_eq!(out.get_bytes(0), b"a");
+    }
+}
+
+#[test]
+fn regexp_replace_cache_clone_reset() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column as ExprCol;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::new_string_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_flen(64);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+
+    let cstr = |s: &[u8]| {
+        Arc::new(Expr::Constant(Constant::new(
+            new_string_datum(s.to_vec()),
+            sft.clone(),
+        )))
+    };
+    let col0 = Arc::new(Expr::Column(ExprCol {
+        ret_type: Arc::new(sft.clone()),
+        index: 0,
+        unique_id: 1,
+        ..Default::default()
+    }));
+
+    let f = new_function_base(
+        &*ctx,
+        ast::RegexpReplace,
+        new_field_type(TypeUnspecified),
+        vec![col0, cstr(b"([a-z]+)([0-9]+)"), cstr(br"\2-\1")],
+    )
+    .unwrap();
+    let cloned = Arc::new((*f).clone());
+
+    let mut chk = new_chunk_with_capacity(&[sft], 2);
+    chk.append_bytes(0, b"abc123");
+    chk.append_bytes(0, b"xy9");
+
+    for expr in [&f, &cloned] {
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, expr, ETString, &chk, &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.get_bytes(0), b"123-abc");
+            assert_eq!(out.get_bytes(1), b"9-xy");
+        }
+    }
+}

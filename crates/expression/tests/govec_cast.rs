@@ -986,6 +986,39 @@ fn is_ilike_r81_ruling_diff(rec: &Value, got: &Value) -> bool {
         && got["vec"] == out["row"]
 }
 
+/// Number of directed records in `cast.jsonl.gz` where ruling R82 (#1141, Option A) changes the
+/// result: `REGEXP_REPLACE` referencing an unmatched optional/alternation capture group (`\1` on
+/// `(a)?(b)` / `(a)|(b)` / `(x)?(y)`). Go v8.5.8 panics (`slice bounds out of range [:-1]`) in
+/// both row and vectorized paths; tidb-rs returns `ErrRegexp(1139)` matching TiKV
+/// `impl_regexp.rs:402-409` (single-wrapped in row, double-wrapped in vec per Go `:1434`).
+const EXPECTED_REGEXP_REPLACE_R82_RULED: usize = 3;
+
+/// Whether `got` differs from Go's `out` only as ruling R82 says: a `str6b_r82` record built as
+/// `builtinRegexpReplaceFuncSig` where `res`/`bwarns`/`args` match, Go's `row` and `vec` both
+/// panicked (`{"panic": true}`), and tidb-rs returns `ErrRegexp(1139)` (`Substitution number is
+/// out of range`) in both paths.
+fn is_regexp_replace_r82_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "str6bbuild"
+        || rec["src"] != "str6b_r82"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+    {
+        return false;
+    }
+    let row_err =
+        json!("[expression:1139]Got error 'Substitution number is out of range' from regexp");
+    let vec_err = json!(
+        "[expression:1139]Got error '[expression:1139]Got error 'Substitution number is out of range' from regexp' from regexp"
+    );
+    out["res"]["f"][2].as_str() == Some("builtinRegexpReplaceFuncSig")
+        && out["row"] == json!({ "panic": true })
+        && out["vec"] == json!({ "panic": true })
+        && got["row"] == json!({ "err": row_err, "warns": [] })
+        && got["vec"] == json!({ "err": vec_err, "warns": [] })
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -1014,6 +1047,8 @@ fn replay(path: &str) {
     let mut regexp_instr_r80_records = 0;
     let mut ilike_r81_ruled = 0;
     let mut ilike_r81_records = 0;
+    let mut regexp_replace_r82_ruled = 0;
+    let mut regexp_replace_r82_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
@@ -1024,6 +1059,7 @@ fn replay(path: &str) {
         translate_r79_records += usize::from(rec["src"] == "str5b_translate");
         regexp_instr_r80_records += usize::from(rec["src"] == "str6a_regexp_instr_r80");
         ilike_r81_records += usize::from(rec["src"] == "str6a_ilike_r81");
+        regexp_replace_r82_records += usize::from(rec["src"] == "str6b_r82");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -1068,6 +1104,10 @@ fn replay(path: &str) {
         }
         if is_ilike_r81_ruling_diff(&rec, &got) {
             ilike_r81_ruled += 1;
+            continue;
+        }
+        if is_regexp_replace_r82_ruling_diff(&rec, &got) {
+            regexp_replace_r82_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -1167,8 +1207,14 @@ fn replay(path: &str) {
             "{path}: records ruled by R81 (ILIKE ilikeWithMemorization guards nil expr column)"
         );
     }
+    if path == vectors() && regexp_replace_r82_records > 0 {
+        assert_eq!(
+            regexp_replace_r82_ruled, EXPECTED_REGEXP_REPLACE_R82_RULED,
+            "{path}: records ruled by R82 (REGEXP_REPLACE unmatched optional capture group returns 1139)"
+        );
+    }
     eprintln!(
-        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81)"
+        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82)"
     );
 }
 
