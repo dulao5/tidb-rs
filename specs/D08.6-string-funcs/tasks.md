@@ -21,22 +21,24 @@
 |---|---|---|---:|---|---|---|---|
 | LPAD-RPAD | `LPAD`、`RPAD`（UTF8 + binary，含 `#1021` `R77`） | D08.6、D08.3 | 19 | STR1 | none | 19 函数 `converge` 100%；消除 4 个 `D08.3-1` pb 桩（`7035/7036/7049/7050`）；`govec` `cast` `lpadbuild`+`lpadclone` 0 差异 | 已完成（#1119） |
 | STR5a | `ASCII`、`ORD`、`BIN`、`OCT`、`CHAR`、`SPACE`、`REPEAT`、`REPLACE`、`SUBSTRING_INDEX` | D08.6、D08.3 | 52 | STR1 | none | 52 函数 `converge` 100%；消除 10 个 `D08.3-1` pb 桩（`7002–7004/7038–7040/7043–7044/7051/7057`）；`govec` `cast` `str5abuild`+`str5aclone` arm64/amd64 0 差异；`copr_eval_oracle` 覆盖 `ASCII`/`Replace`/`Space` | 已完成（#1126） |
-| STR5b | `INSERT`、`EXPORT_SET`、`MAKE_SET`、`STRCMP`、`TRANSLATE`、`CONVERT`、`LOAD_FILE` | D08.6、D08.3 | 54 | STR1 | none | 54 函数 `converge` 100%；消除 8 个 `D08.3-1` pb 桩（`7008/7010–7012/7022–7023/7037/7052`）；关闭 `R3` `Strcmp unported` 并补齐 `copr_eval_oracle`；登记 `R78`（#1130 `EXPORT_SET` bit 63）与 `R79`（#1132 `TRANSLATE` 空 chunk 向量 panic）；`LOAD_FILE` 严格对齐 Go v8.5.8 无条件返回 NULL 语义；收口 `builtinStringIsNullSig` 向量豁免 | 已完成 |
-| STR6 | `REGEXP*`、`ILIKE` + `P1-1`/`P1-4` + `D08.6` 整块收口 | D08.6、D08.3 | 65 | — | none | `D08.6` 全部剩余函数 `converge` 100%；清零 `D08.6` 全部 PB 桩；登记 `blocks_done.tsv` | 未开始 |
+| STR5b | `INSERT`、`EXPORT_SET`、`MAKE_SET`、`STRCMP`、`TRANSLATE`、`CONVERT`、`LOAD_FILE` | D08.6、D08.3 | 54 | STR1 | none | 54 函数 `converge` 100%；消除 8 个 `D08.3-1` pb 桩（`7008/7010–7012/7022–7023/7037/7052`）；关闭 `R3` `Strcmp unported` 并补齐 `copr_eval_oracle`；登记 `R78`（#1130 `EXPORT_SET` bit 63）与 `R79`（#1132 `TRANSLATE` 空 chunk 向量 panic）；`LOAD_FILE` 严格对齐 Go v8.5.8 无条件返回 NULL 语义；收口 `builtinStringIsNullSig` 向量豁免 | 已完成（#1133） |
+| STR6a | `ILIKE` + `P1-1` (`builtin_func_param.go`) + `P1-4` (`builtinFuncCache`) + `REGEXP`/`REGEXP_LIKE`/`REGEXP_SUBSTR`/`REGEXP_INSTR` | D08.6、D08.2、D08.3 | 49+8 | `gostd::regexp`（#1137） | none | 49 个 `D08.6` + 8 个 `D08.2` 函数 `converge` 100%；消除 6 个 `D08.3-1` pb 桩（`IlikeSig`/`RegexpSig`/`RegexpUTF8Sig`/`RegexpLikeSig`/`RegexpSubstrSig`/`RegexpInStrSig`）及 `govec_rewrite` 最后 8 条 `D08.6` 阻塞；登记 `R80`（#1136 `REGEXP_INSTR` 空串 `pos` 越界检查）与 `R81`（#1139 `ILIKE` `ilikeWithMemorization` `MergeNulls(nil)` panic）；`govec` `cast` `str6abuild`+`str6aclone` arm64/amd64 0 差异 | 已完成 |
+| STR6b | `REGEXP_REPLACE` + `D08.6` 整块收口 | D08.6、D08.3 | 16 | STR6a | none | 剩余 16 函数 `converge` 100%；补录 #926 `SUBSTRING`/`SetBinFlagOrBinStr` 18 行到 `part_funcs.tsv`；清零最后一个 `D08.6` PB 桩（`RegexpReplaceSig`）与 `stubs.tsv` `D08.6` 行；登记 `blocks_done.tsv` | 未开始 |
 
 ## 从 P1 继承
 
 P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的块。每个函数在 tracker 的豁免表中写的是"owned by <本块>"，本块完成前要移植并由 govec 覆盖（或改为正式豁免），然后从 tracker 豁免表中删除。
 
-- [ ] P1-1 （D08.2 T9）`builtin_func_param.go`（REGEXP_* / ILIKE 的参数辅助）：`funcParam.setStrVal`、`funcParam.setIntVal`、`funcParam.setCol`、`funcParam.getCol`、`funcParam.getStringVal`、`funcParam.getIntVal`、`buildStringParam`、`buildIntParam`（留待 REGEXP / ILIKE 切片）
+- [x] P1-1 （D08.2 T9）`builtin_func_param.go`（REGEXP_* / ILIKE 的参数辅助）：`funcParam.setStrVal`、`funcParam.setIntVal`、`funcParam.setCol`、`funcParam.getCol`、`funcParam.getStringVal`、`funcParam.getIntVal`、`buildStringParam`、`buildIntParam`（纳入 **STR6a**，`crates/expression/src/builtin_regexp.rs`，govec `cast` `str6abuild` 覆盖）
 - [x] P1-2 （D08.12）`locateStringWithCollation`：LOCATE / INSTR 的按 collation 查找（纳入 **STR3b**，`crates/expression/src/util.rs::locate_string_with_collation`，已从 tracker `cast_pending_d0812.go` 移除）
 - [x] P1-3 （D08.2 T8d）govec 配方覆盖 `ColumnSubstituteImpl` 的 #53730 `LENGTH` 分支（替换进 `LENGTH(col)` 的参数时检查 collation/类型），纳入 **STR2**（govec `cast` `cprop` 源 `len53730`）
-- [ ] P1-4 （D08.1 T6c (b)）第一个带状态的签名（LIKE / REGEXP 的 `builtinFuncCache`）按 D08.1 spec §3.5 对照 Go 的 `Clone`；`builtinFuncCache.getCache` / `getOrInitCache` 随这些函数族进入 govec 覆盖清单
-  - LIKE 已对照（#712）：Go 的 `Clone` 不复制 `patternCache`；tidb-rs 的 LIKE 不缓存 pattern（spec §2.1），govec `mathclone`（来源 `likeinclone`）克隆后交替求值。`builtinFuncCache` 的 govec 覆盖留给 ILIKE / REGEXP。
+- [x] P1-4 （D08.1 T6c (b)）第一个带状态的签名（LIKE / REGEXP 的 `builtinFuncCache`）按 D08.1 spec §3.5 对照 Go 的 `Clone`；`builtinFuncCache.getCache` / `getOrInitCache` 随这些函数族进入 govec 覆盖清单
+  - LIKE 已对照（#712）：Go 的 `Clone` 不复制 `patternCache`；tidb-rs 的 LIKE 不缓存 pattern（spec §2.1），govec `mathclone`（来源 `likeinclone`）克隆后交替求值。
+  - ILIKE / REGEXP 已在 **STR6a** 对照：`SigExtra::RegexpCache(BuiltinFuncCache<RegexpMemorizedSig>)` 的 `Clone` 重置为空缓存（匹配 Go `Clone` 构造新 `builtinFuncCache`），govec `cast` `str6aclone`（30 条记录）克隆后交替求值覆盖 `builtinFuncCache.getCache` / `getOrInitCache`。
 
 ## 从 D08.3 继承
 
-- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 74 个 pb code 是边界桩（`LikeSig` 已随 #712 移植，`Substring{2,3}Args{,UTF8}` 4 个签名已随 #926 移植，剩 69 个）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；`maxAllowedPacket` 的 12 个签名（`Ctor::MaxAllowedPacket`，加上对应的 `SigExtra::MaxAllowedPacket`）在 **STR1** 接通基础路径，Wave 1 共计消除其中 **40 个** pb 桩（`STR1` 2 + `STR2` 7 + `STR3a` 4 + `STR3b` 6 + `STR4a` 14 + `STR4b` 7），`LPAD`/`RPAD`（`#1021`）消除 4 个（`7035/7036/7049/7050`），`STR5a` 消除 10 个（`7002–7004/7038–7040/7043–7044/7051/7057`），`STR5b` 消除 8 个（`7008/7010–7012/7022–7023/7037/7052`），剩 7 个留待 `STR6`（`ILIKE` + 6 个 `REGEXP*`）。
+- [ ] D08.3-1 （D08.3 第 2 部分）`getSignatureByPB` 中本块签名的 74 个 pb code 是边界桩（`LikeSig` 已随 #712 移植，`Substring{2,3}Args{,UTF8}` 4 个签名已随 #926 移植，剩 69 个）（`blocked-by`）：移植签名后重跑 `tools/expr-gen/gen_pb_sigs.py`，桩自动消失，govec `pushdown` 的 `pbexpr`/`pbraw` 记录随之逐条比对（D08.3 spec §6）；`maxAllowedPacket` 的 12 个签名（`Ctor::MaxAllowedPacket`，加上对应的 `SigExtra::MaxAllowedPacket`）在 **STR1** 接通基础路径，Wave 1 共计消除其中 **40 个** pb 桩（`STR1` 2 + `STR2` 7 + `STR3a` 4 + `STR3b` 6 + `STR4a` 14 + `STR4b` 7），`LPAD`/`RPAD`（`#1021`）消除 4 个（`7035/7036/7049/7050`），`STR5a` 消除 10 个（`7002–7004/7038–7040/7043–7044/7051/7057`），`STR5b` 消除 8 个（`7008/7010–7012/7022–7023/7037/7052`），`STR6a` 消除 6 个（`IlikeSig`/`RegexpSig`/`RegexpUTF8Sig`/`RegexpLikeSig`/`RegexpSubstrSig`/`RegexpInStrSig`），剩 1 个留待 `STR6b`（`RegexpReplaceSig`）。
 
 ## 本文所用 ID
 

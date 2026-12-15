@@ -4641,3 +4641,187 @@ fn r79_translate_vec_empty_chunk_does_not_panic() {
         }
     }
 }
+
+#[test]
+fn r80_regexp_instr_empty_string_pos_bounds_check() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::new_string_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_flen(64);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    let ift = new_field_type(TypeLonglong);
+
+    let expr_col = Arc::new(Expr::Column(Column {
+        index: 0,
+        unique_id: 1,
+        ret_type: Arc::new(sft.clone()),
+        ..Default::default()
+    }));
+    let pos_col = Arc::new(Expr::Column(Column {
+        index: 1,
+        unique_id: 2,
+        ret_type: Arc::new(ift.clone()),
+        ..Default::default()
+    }));
+    let pat_const = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(b"^$".to_vec()),
+        sft.clone(),
+    )));
+
+    let fn_3arg = new_function_base(
+        &*ctx,
+        ast::RegexpInStr,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&expr_col), Arc::clone(&pat_const), pos_col],
+    )
+    .unwrap();
+    let fn_2arg = new_function_base(
+        &*ctx,
+        ast::RegexpInStr,
+        new_field_type(TypeUnspecified),
+        vec![expr_col, pat_const],
+    )
+    .unwrap();
+
+    // Case 1: empty string with pos = 1 (explicit and omitted) must return 1 in both row and vec modes.
+    let mut chk_pos1 = new_chunk_with_capacity(&[sft.clone(), ift.clone()], 1);
+    chk_pos1.append_bytes(0, b"");
+    chk_pos1.append_int64(1, 1);
+    for func in [&fn_3arg, &fn_2arg] {
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, func, ETInt, &chk_pos1, &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.rows(), 1);
+            assert!(!out.is_null(0));
+            assert_eq!(out.get_int64(0), 1, "vec_mode={vec_mode}");
+        }
+    }
+
+    // Case 2: empty string with pos = 2 must return ErrRegexp 1139 in both row and vec modes.
+    let mut chk_pos2 = new_chunk_with_capacity(&[sft, ift], 1);
+    chk_pos2.append_bytes(0, b"");
+    chk_pos2.append_int64(1, 2);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        let err = eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &fn_3arg, ETInt, &chk_pos2, &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[expression:1139]Got error 'Index out of bounds in regular expression search' from regexp",
+            "vec_mode={vec_mode}"
+        );
+    }
+}
+
+#[test]
+fn r81_ilike_vec_const_expr_with_memorization_does_not_panic() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+
+    let mut sft = new_field_type(TypeVarString);
+    sft.set_flen(64);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    let ift = new_field_type(TypeLonglong);
+
+    let cstr = |s: &[u8]| {
+        Arc::new(Expr::Constant(Constant::new(
+            new_string_datum(s.to_vec()),
+            sft.clone(),
+        )))
+    };
+    let cint = |v: i64| Arc::new(Expr::Constant(Constant::new(new_int_datum(v), ift.clone())));
+
+    // Unfolded constant expr + constant pattern (as in `PREPARE s FROM 'SELECT id, ? ILIKE ? FROM t'`).
+    let ilike_match = new_function_base(
+        &*ctx,
+        ast::Ilike,
+        new_field_type(TypeUnspecified),
+        vec![cstr(b"AbC"), cstr(b"a%c"), cint(i64::from(b'\\'))],
+    )
+    .unwrap();
+    let ilike_esc = new_function_base(
+        &*ctx,
+        ast::Ilike,
+        new_field_type(TypeUnspecified),
+        vec![cstr(b"aaaa"), cstr(b"AAAA"), cint(i64::from(b'A'))],
+    )
+    .unwrap();
+
+    let mut chk = new_chunk_with_capacity(&[ift], 3);
+    chk.append_int64(0, 1);
+    chk.append_int64(0, 2);
+    chk.append_int64(0, 3);
+
+    for (expr, want) in [(&ilike_match, 1i64), (&ilike_esc, 0i64)] {
+        for vec_mode in [false, true] {
+            let mut rpn = RpnState::default();
+            let mut out = rt::empty_column();
+            eval_expr(&*ev, &st, &mut rpn, vec_mode, expr, ETInt, &chk, &mut out).unwrap();
+            assert_eq!(out.rows(), 3);
+            for i in 0..3 {
+                assert!(!out.is_null(i));
+                assert_eq!(out.get_int64(i), want, "vec_mode={vec_mode} row={i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn regexp_memorized_sig_and_cache_clone_reset() {
+    use std::sync::Arc;
+    use tidb_base::Error;
+    use tidb_base::gostd::regexp::Regexp as GoRegexp;
+    use tidb_expression::builtin_regexp::RegexpMemorizedSig;
+
+    let mut sig = RegexpMemorizedSig::default();
+    assert!(!sig.is_memorized_regexp_initialized());
+
+    sig.memorize(|p| Ok(Arc::new(GoRegexp::compile(p).unwrap())), b"a+");
+    assert!(sig.is_memorized_regexp_initialized());
+    assert!(sig.memorized_regexp.as_ref().unwrap().is_match(b"aaa"));
+    assert!(sig.memorized_err.is_none());
+
+    sig.memorize(|_| Err(Error::plain("bad")), b"[");
+    assert!(sig.is_memorized_regexp_initialized());
+    assert!(sig.memorized_regexp.is_none());
+    assert!(sig.memorized_err.is_some());
+}

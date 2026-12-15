@@ -922,6 +922,70 @@ fn is_translate_r79_ruling_diff(rec: &Value, got: &Value) -> bool {
         && got["vec"] == json!({ "err": null, "v": [], "warns": [] })
 }
 
+/// Number of directed records in `cast.jsonl.gz` where ruling R80 (#1136) changes the result:
+/// `REGEXP_INSTR` on an empty string `""`:
+/// - `pos = 1` (2 records: explicit and omitted): Go's row path returns `1`, Go's vec path
+///   erroneously returns `1139 Index out of bounds`; tidb-rs returns `1` in both paths.
+/// - `pos = 2` (1 record): Go's row path has an operator-precedence bug and returns `2`, Go's
+///   vec path returns `1139`; tidb-rs returns `1139 Index out of bounds` in both paths.
+const EXPECTED_REGEXP_INSTR_R80_RULED: usize = 3;
+
+/// Whether `got` differs from Go's `out` only as ruling R80 says: a `str6a_regexp_instr_r80`
+/// record built as `builtinRegexpInStrFuncSig` where `res`/`bwarns`/`args` match and either:
+/// - `pos = 1`: `row` matches (`1`), Go `vec` returned error `1139`, tidb-rs `vec` matches `row` (`1`), OR
+/// - `pos = 2`: `vec` matches (error `1139`), Go `row` returned `2`, tidb-rs `row` returns error `1139`.
+fn is_regexp_instr_r80_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "str6abuild"
+        || rec["src"] != "str6a_regexp_instr_r80"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+    {
+        return false;
+    }
+    if out["res"]["f"][2].as_str() != Some("builtinRegexpInStrFuncSig") {
+        return false;
+    }
+    let idx_err = json!(
+        "[expression:1139]Got error 'Index out of bounds in regular expression search' from regexp"
+    );
+    let pos1_case = out["row"] == got["row"]
+        && out["vec"]["err"] == idx_err
+        && got["vec"] == json!({ "err": null, "v": ["1"], "warns": [] });
+    let pos2_case = out["vec"] == got["vec"]
+        && out["vec"]["err"] == idx_err
+        && out["row"] == json!({ "err": null, "v": ["2"], "warns": [] })
+        && got["row"] == json!({ "err": idx_err, "warns": [] });
+    pos1_case || pos2_case
+}
+
+/// Number of directed records in `cast.jsonl.gz` where ruling R81 (#1139) changes the result:
+/// `ILIKE` built with unfolded constant `expr` and constant `pattern` (`NewFunctionBase`). Go
+/// v8.5.8's `builtinIlikeSig.ilikeWithMemorization` (`builtin_ilike_vec.go:157`) unconditionally
+/// calls `result.MergeNulls(exprParam.getCol())` with a `nil` column and panics, while tidb-rs
+/// guards `expr_param.get_col().is_some()` and matches Go's own row-eval path (`evalInt`).
+const EXPECTED_ILIKE_R81_RULED: usize = 2;
+
+/// Whether `got` differs from Go's `out` only as ruling R81 says: a `str6a_ilike_r81` record
+/// built as `builtinIlikeSig` where `res`/`bwarns`/`args`/`row` match, Go's `vec` panicked
+/// (`{"panic": true}`), and tidb-rs's `vec` equals `out["row"]`.
+fn is_ilike_r81_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["op"] != "str6abuild"
+        || rec["src"] != "str6a_ilike_r81"
+        || out["res"] != got["res"]
+        || out["bwarns"] != got["bwarns"]
+        || out["args"] != got["args"]
+        || out["row"] != got["row"]
+    {
+        return false;
+    }
+    out["res"]["f"][2].as_str() == Some("builtinIlikeSig")
+        && out["vec"] == json!({ "panic": true })
+        && got["vec"] == out["row"]
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -946,6 +1010,10 @@ fn replay(path: &str) {
     let mut export_set_r78_records = 0;
     let mut translate_r79_ruled = 0;
     let mut translate_r79_records = 0;
+    let mut regexp_instr_r80_ruled = 0;
+    let mut regexp_instr_r80_records = 0;
+    let mut ilike_r81_ruled = 0;
+    let mut ilike_r81_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
@@ -954,6 +1022,8 @@ fn replay(path: &str) {
         like_clone_records += usize::from(rec["src"] == "likeinclone");
         export_set_r78_records += usize::from(rec["src"] == "str5b_export_set_r78");
         translate_r79_records += usize::from(rec["src"] == "str5b_translate");
+        regexp_instr_r80_records += usize::from(rec["src"] == "str6a_regexp_instr_r80");
+        ilike_r81_records += usize::from(rec["src"] == "str6a_ilike_r81");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -990,6 +1060,14 @@ fn replay(path: &str) {
         }
         if is_translate_r79_ruling_diff(&rec, &got) {
             translate_r79_ruled += 1;
+            continue;
+        }
+        if is_regexp_instr_r80_ruling_diff(&rec, &got) {
+            regexp_instr_r80_ruled += 1;
+            continue;
+        }
+        if is_ilike_r81_ruling_diff(&rec, &got) {
+            ilike_r81_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -1077,8 +1155,20 @@ fn replay(path: &str) {
             "{path}: records ruled by R79 (TRANSLATE vecEvalString does not panic on empty chunks)"
         );
     }
+    if path == vectors() && regexp_instr_r80_records > 0 {
+        assert_eq!(
+            regexp_instr_r80_ruled, EXPECTED_REGEXP_INSTR_R80_RULED,
+            "{path}: records ruled by R80 (REGEXP_INSTR empty-string pos bounds check)"
+        );
+    }
+    if path == vectors() && ilike_r81_records > 0 {
+        assert_eq!(
+            ilike_r81_ruled, EXPECTED_ILIKE_R81_RULED,
+            "{path}: records ruled by R81 (ILIKE ilikeWithMemorization guards nil expr column)"
+        );
+    }
     eprintln!(
-        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79)"
+        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81)"
     );
 }
 
