@@ -2334,6 +2334,7 @@ pub(crate) static PORTED: &[&SigDesc] = &[
     &tidb_expression::builtin_regexp::builtinRegexpLikeFuncSig,
     &tidb_expression::builtin_regexp::builtinRegexpSubstrFuncSig,
     &tidb_expression::builtin_regexp::builtinRegexpInStrFuncSig,
+    &tidb_expression::builtin_regexp::builtinRegexpReplaceFuncSig,
     &tidb_expression::builtin_string::builtinConcatSig,
     &tidb_expression::builtin_string::builtinConcatWSSig,
     &tidb_expression::builtin_string::builtinSubstring2ArgsSig,

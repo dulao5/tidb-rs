@@ -1,6 +1,6 @@
 # D08.6 字符串函数：spec
 
-状态：已移植 LIKE（工作项"LIKE 与 IN 表达式函数"，#712，与 D08.9 的 IN 一起）以及 SUBSTRING / SUBSTR / MID（`substringFunctionClass` 与四个签名，见 §5）。其余字符串函数（ILIKE、REGEXP 系列、CONCAT、TRIM 等，block 的其余未移植函数）是后续部分，函数类在 tidb-rs 中仍是边界错误 `blocked-by:D08.6`。
+状态：**整块已完成（418/418 函数、74/74 `D08.3-1` PB 桩清零、0 条 `blocked-by:D08.6` 边界桩，已登记 `blocks_done.tsv`）**。涵盖 LIKE（#712）、SUBSTRING/SUBSTR/MID（#926）、Wave 1（`STR1`–`STR4b`）及 Wave 2（`LPAD-RPAD`、`STR5a`–`STR6b`）。
 
 收敛检查（LIKE 部分）：`scripts/converge.py --block D08.6 --part <VS-Join functions.tsv 中 builtin_like*.go 的 VSJ-10 行> --item VSJ-10a`，matched 5/5，0 missing，0 extra，0 duplicated（文件：`crates/expression/src/builtin_like.rs`）。govec `cast` 领域新增 `likebuild`（2,000 条）与 `likeinclone`（600 条，其中约一半是 LIKE），追加在原有记录之后。
 
@@ -156,12 +156,12 @@ TiKV 对 LIKE 的实现与 Go 一致的部分由 `copr_eval_oracle` 比对（新
     1. 前置 PR 在 `crates/base/src/gostd/regexp/` 按 L1 移植 Go `go1.25.12` `regexp/syntax` 解析器（`parse.go`、`regexp.go`、`perl_groups.go` 及全部错误码与原文错误消息），并扩展 tracker `govec/cmd/rsgen` 从 Go `go1.25.12` 生成 `\p{Category}`/`\p{Script}`/`FoldCategory`/`FoldScript`/`CategoryAliases` 数据表（复用已有 `gostd::simple_fold` 与 `unicode_tables.rs`），确保大小写折叠与字符类表版本与 Go 逐字节一致。
     2. 将 Go `syntax.Regexp` AST lower 为 `regex_syntax::hir::Hir`（L2 胶水：显式展开 Go 折叠类与 ASCII 词边界 `Look::WordAscii`/`Look::WordAsciiNegate`，不用 `regex-syntax` 自带 Unicode 表），交由 `regex_automata::meta::Regex` 以 leftmost-first 语义执行（零新增外部依赖，两 crate 已在 `Cargo.lock`）；非法 UTF-8 字节输入按 Go `utf8.DecodeRune` 语义映射为 `U+FFFD` 并保留原字节偏移。
     3. TiKV 下推路径（`third_party/tikv/tidb_query_expr/src/impl_regexp.rs`）本身仍使用 TiKV 的原生 `regex`，与 Go TiDB v8.5.8 下推 TiKV 时的既有分叉保持完全一致；TiDB 侧求值路径与 Go v8.5.8 逐字节对齐。
-  - Wave 2 切片拆分与 `R80` / `R81`：`STR6` 拆为 `STR6a`（`ILIKE` + `P1-1` + `P1-4` + `REGEXP_LIKE`/`REGEXP_SUBSTR`/`REGEXP_INSTR`）与 `STR6b`（`REGEXP_REPLACE` + `D08.6` 收口）；`#1136`（`REGEXP_INSTR` 空串 `pos` 越界检查，Go `evalInt` 优先级缺陷与 `vecEvalInt` 漏 `exprLen != 0`）按宪法第 9.3 条确认登记为 `R80`（在 `STR6a` 统一采用 `checkOutRangePos` 语义并保留 Go `1139` 错误文本）；`#1139`（`ILIKE` `ilikeWithMemorization` 在常量/参数 `expr` 上对 `nil` 列调用 `result.MergeNulls(exprParam.getCol())` 导致 Go v8.5.8 `vecEvalInt` panic）按宪法第 9.3 条确认登记为 `R81`（仅在 `expr_param.get_col()` 非空时合并 NULL 位图，与 Go 逐行路径一致）。
+  - Wave 2 切片拆分与 `R80` / `R81` / `R82`：`STR6` 拆为 `STR6a`（`ILIKE` + `P1-1` + `P1-4` + `REGEXP_LIKE`/`REGEXP_SUBSTR`/`REGEXP_INSTR`）与 `STR6b`（`REGEXP_REPLACE` + `D08.6` 收口）；`#1136`（`REGEXP_INSTR` 空串 `pos` 越界检查，Go `evalInt` 优先级缺陷与 `vecEvalInt` 漏 `exprLen != 0`）按宪法第 9.3 条确认登记为 `R80`（在 `STR6a` 统一采用 `checkOutRangePos` 语义并保留 Go `1139` 错误文本）；`#1139`（`ILIKE` `ilikeWithMemorization` 在常量/参数 `expr` 上对 `nil` 列调用 `result.MergeNulls(exprParam.getCol())` 导致 Go v8.5.8 `vecEvalInt` panic）按宪法第 9.3 条确认登记为 `R81`（仅在 `expr_param.get_col()` 非空时合并 NULL 位图，与 Go 逐行路径一致）；`#1141`（`REGEXP_REPLACE` `Instruction.getCaptureGroupStr` 在未命中可选/分支捕获组时对 `(-1, -1)` 切片导致 Go v8.5.8 全路径 `slice bounds out of range [:-1]` panic）按宪法第 9.3 条确认采用方案 A 登记为 `R82`（`start < 0 || end < 0` 时返回 `ErrRegexp(1139)`，与 TiKV `impl_regexp.rs:402-409` 下推保持零分叉，系对 MySQL 8.0 返回空串 `""` 的有意偏离）。
 - **需要负责人决定**（第九条第 1 款）：无。
 
 ## 7. 后续
 
-- `STR6b`：`REGEXP_REPLACE`（16 个函数 + `RegexpReplaceSig` 最后一个 `D08.6` PB 桩）与 `D08.6` 整块收口（`blocks_done.tsv`、`stubs.tsv`、`part_funcs.tsv` 补录 `#926` 18 行）。
+- 本块（`D08.6`，418/418 函数、74/74 PB 桩、`P1-1`–`P1-4`、`D08.3-1`）已随 `STR6b` 全部完成并登记至 `blocks_done.tsv`。
 
 ## 本文所用 ID
 

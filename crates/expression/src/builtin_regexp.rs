@@ -2,18 +2,23 @@
 //! go-file: pkg/expression/builtin_regexp_util.go
 //! go-file: pkg/expression/builtin_regexp.go
 //!
-//! `REGEXP` / `REGEXP_LIKE`, `REGEXP_SUBSTR`, `REGEXP_INSTR` (D08.6 `STR6a`,
-//! `specs/D08.6-string-funcs/spec.md` §6.6 Option B), plus the inherited D08.2 helpers
-//! `builtin_func_param.go` (`P1-1`) and `builtin_regexp_util.go`.
+//! `REGEXP` / `REGEXP_LIKE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_REPLACE` (D08.6
+//! `STR6a` & `STR6b`, `specs/D08.6-string-funcs/spec.md` §6.6 Option B), plus the inherited
+//! D08.2 helpers `builtin_func_param.go` (`P1-1`) and `builtin_regexp_util.go`.
 //!
 //! Backed by `tidb_base::gostd::regexp::Regexp` (L1 Go 1.25.12 `regexp/syntax` parser +
 //! explicit HIR lowering to `regex_automata::meta::Regex`) so pattern syntax, ASCII
 //! `\w\d\s\b`/POSIX classes, Unicode fold tables, leftmost-first match positions, and
 //! `ErrRegexp` (`1139`) messages match Go TiDB v8.5.8 byte-for-byte.
 //!
-//! Ruling `R80` (#1136): both `evalInt` and `vecEvalInt` of `builtinRegexpInStrFuncSig` use
-//! `check_out_range_pos(expr.len(), pos)` on out-of-range `pos`, unifying with `REGEXP_SUBSTR`,
-//! MySQL 8.0, and TiKV (`impl_regexp.rs:224-233`) while keeping Go's exact `1139` error text.
+//! - Ruling `R80` (#1136): both `evalInt` and `vecEvalInt` of `builtinRegexpInStrFuncSig` use
+//!   `check_out_range_pos(expr.len(), pos)` on out-of-range `pos`, unifying with `REGEXP_SUBSTR`,
+//!   MySQL 8.0, and TiKV (`impl_regexp.rs:224-233`) while keeping Go's exact `1139` error text.
+//! - Ruling `R82` (#1141): `ReplaceInstruction::get_capture_group_str` returns `ErrRegexp(1139)`
+//!   (`Substitution number is out of range`) when an optional/alternation capture group did not
+//!   participate in the match (`start < 0 || end < 0`), preventing Go v8.5.8's `str[-1:-1]`
+//!   slice-bounds panic and matching TiKV `impl_regexp.rs:402-409` (intentional divergence from
+//!   MySQL 8.0's `""` to keep TiDB root evaluation and TiKV pushdown identical).
 #![allow(non_upper_case_globals)]
 
 use std::sync::Arc;
@@ -37,14 +42,17 @@ use crate::eval::{ArgColumnFn, ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, S
 use crate::expression::{ConstOnlyInContext, EvalState, ExprRef};
 
 const PATTERN_IDX: usize = 1;
+const REPLACEMENT_IDX: usize = 2;
 const REGEXP_LIKE_MATCH_TYPE_IDX: usize = 2;
 const REGEXP_SUBSTR_MATCH_TYPE_IDX: usize = 4;
 const REGEXP_INSTR_MATCH_TYPE_IDX: usize = 5;
+const REGEXP_REPLACE_MATCH_TYPE_IDX: usize = 5;
 
 const INVALID_MATCH_TYPE: &str = "Invalid match type";
 const INVALID_INDEX: &str = "Index out of bounds in regular expression search";
 const INVALID_RETURN_OPTION: &str =
     "Incorrect arguments to regexp_instr: return_option must be 1 or 0";
+const INVALID_SUBSTITUTION: &str = "Substitution number is out of range";
 const BINARY_COLLATE_ERR: &str = "Not support binary collation so far";
 const EMPTY_PATTERN_ERR: &str = "Empty pattern is invalid";
 
@@ -347,8 +355,9 @@ fn get_regexp(
     if !can_memorize_regexp(b, match_type_idx) {
         return build_regexp(b, pattern, match_type);
     }
-    let SigExtra::RegexpCache(cache) = &b.extra else {
-        return build_regexp(b, pattern, match_type);
+    let cache = match &b.extra {
+        SigExtra::RegexpCache(cache) | SigExtra::RegexpReplaceCache { regexp: cache, .. } => cache,
+        _ => return build_regexp(b, pattern, match_type),
     };
     let sig = cache.get_or_init_cache(ctx, || {
         let mut ret = RegexpMemorizedSig::default();
@@ -1078,4 +1087,537 @@ pub static builtinRegexpInStrFuncSig: SigDesc = SigDesc {
         args: &[],
     },
     args_fallback: ArgsFallback::OwnArgs(regexp_instr_vec_eval_int),
+};
+
+// ---------------------------------------------------------------- REGEXP_REPLACE
+
+/// `regexpReplaceFunctionClass` (`REGEXP_REPLACE`, 3..=6 args).
+#[derive(Debug)]
+pub struct RegexpReplaceFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `regexp_replace` (3..=6 args).
+pub static REGEXP_REPLACE_CLASS: RegexpReplaceFunctionClass = RegexpReplaceFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::RegexpReplace,
+        min_args: 3,
+        max_args: 6,
+    },
+};
+
+impl FunctionClass for RegexpReplaceFunctionClass {
+    // go: pkg/expression/builtin_regexp.go regexpReplaceFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base
+            .verify_args(&args)
+            .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+        let arg_tp: &[tidb_parser::types::EvalType] = match args.len() {
+            3 => &[ETString, ETString, ETString],
+            4 => &[ETString, ETString, ETString, ETInt],
+            5 => &[ETString, ETString, ETString, ETInt, ETInt],
+            6 => &[ETString, ETString, ETString, ETInt, ETInt, ETString],
+            _ => &[ETString, ETString],
+        };
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, arg_tp)
+                .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+        let flen = bf.args[0].get_type(&*ctx.get_eval_ctx()).get_flen();
+        Arc::make_mut(&mut bf.tp).set_flen(flen);
+        bf.extra = SigExtra::RegexpReplaceCache {
+            regexp: BuiltinFuncCache::new(),
+            inst: BuiltinFuncCache::new(),
+        };
+        let sig = bf.with_sig(&builtinRegexpReplaceFuncSig);
+        if is_binary_collation(&sig) {
+            return Err(ErrRegexp.gen_with_stack_by_args(go_args![BINARY_COLLATE_ERR]));
+        }
+        Ok(sig)
+    }
+}
+
+/// A single parsed replacement instruction (`Instruction` in `builtin_regexp.go`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceInstruction {
+    /// If non-negative, substitute the n-th capture group; otherwise paste `literal` verbatim.
+    pub substitution_num: isize,
+    /// Literal bytes when `substitution_num == -1`.
+    pub literal: Vec<u8>,
+}
+
+impl ReplaceInstruction {
+    // go: pkg/expression/builtin_regexp.go Instruction.getCaptureGroupStr L2 (ruling R82 #1141: guard unmatched optional capture group indices start < 0 || end < 0 -> ErrRegexp(1139) matching TiKV impl_regexp.rs:402-409 instead of Go's str[-1:-1] slice-bounds panic)
+    fn get_capture_group_str<'a>(
+        &self,
+        s: &'a [u8],
+        matched_res: &[isize],
+    ) -> Result<&'a [u8], Error> {
+        let sub = self.substitution_num;
+        if sub < 0 || (sub as usize) * 2 >= matched_res.len().saturating_sub(1) {
+            return Err(ErrRegexp.gen_with_stack_by_args(go_args![INVALID_SUBSTITUTION]));
+        }
+        let start = matched_res[(sub as usize) * 2];
+        let end = matched_res[(sub as usize) * 2 + 1];
+        // Ruling R82 (#1141): unmatched optional capture group returns (-1, -1) in Go's
+        // FindAllSubmatchIndex; return ErrRegexp(1139) matching TiKV impl_regexp.rs:402-409
+        // instead of panicking on `str[-1:-1]`.
+        if start < 0 || end < 0 {
+            return Err(ErrRegexp.gen_with_stack_by_args(go_args![INVALID_SUBSTITUTION]));
+        }
+        Ok(&s[start as usize..end as usize])
+    }
+}
+
+// glue: uppercase hex helper for fmt.Sprintf("0x%s", strings.ToUpper(hex.EncodeToString(...)))
+fn format_0x_upper_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.copyReplacement L1
+fn copy_replacement(
+    replaced_bstr: &mut Vec<u8>,
+    matched_bexpr: &[u8],
+    res: &[isize],
+    instructions: &[ReplaceInstruction],
+) -> Result<(), Error> {
+    for instruction in instructions {
+        if instruction.substitution_num != -1 {
+            let captured = instruction.get_capture_group_str(matched_bexpr, res)?;
+            replaced_bstr.extend_from_slice(captured);
+        } else {
+            replaced_bstr.extend_from_slice(&instruction.literal);
+        }
+    }
+    Ok(())
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.replaceAllMatchedBinStr L1
+fn replace_all_matched_bin_str(
+    reg: &GoRegexp,
+    bexpr: &[u8],
+    trimmed_bexpr: &[u8],
+    instructions: &[ReplaceInstruction],
+    pos: i64,
+) -> Result<Vec<u8>, Error> {
+    let mut replaced_bstr = Vec::new();
+    let all_results = reg.find_all_submatch_index(trimmed_bexpr, -1);
+    let mut first_not_copied_pos = 0usize;
+    for res in &all_results {
+        let start = res[0] as usize;
+        let end = res[1] as usize;
+        if first_not_copied_pos < start {
+            replaced_bstr.extend_from_slice(&trimmed_bexpr[first_not_copied_pos..start]);
+        }
+        copy_replacement(&mut replaced_bstr, trimmed_bexpr, res, instructions)?;
+        first_not_copied_pos = end;
+    }
+    replaced_bstr.extend_from_slice(&trimmed_bexpr[first_not_copied_pos..]);
+    let prefix_len = (pos - 1) as usize;
+    let mut out = Vec::with_capacity(prefix_len + replaced_bstr.len());
+    out.extend_from_slice(&bexpr[..prefix_len]);
+    out.extend_from_slice(&replaced_bstr);
+    Ok(out)
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.replaceOneMatchedBinStr L1
+fn replace_one_matched_bin_str(
+    reg: &GoRegexp,
+    bexpr: &[u8],
+    trimmed_bexpr: &[u8],
+    instructions: &[ReplaceInstruction],
+    pos: i64,
+    occurrence: i64,
+) -> Result<Vec<u8>, Error> {
+    let occ_isize = isize::try_from(occurrence).unwrap_or(isize::MAX);
+    let all_results = reg.find_all_submatch_index(trimmed_bexpr, occ_isize);
+    let replaced_bstr = if occurrence as usize > all_results.len() {
+        trimmed_bexpr.to_vec()
+    } else {
+        let res = &all_results[(occurrence - 1) as usize];
+        let start = res[0] as usize;
+        let end = res[1] as usize;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&trimmed_bexpr[..start]);
+        copy_replacement(&mut buf, trimmed_bexpr, res, instructions)?;
+        buf.extend_from_slice(&trimmed_bexpr[end..]);
+        buf
+    };
+    let prefix_len = (pos - 1) as usize;
+    let mut out = Vec::with_capacity(prefix_len + replaced_bstr.len());
+    out.extend_from_slice(&bexpr[..prefix_len]);
+    out.extend_from_slice(&replaced_bstr);
+    Ok(out)
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.replaceAllMatchedStr L1
+fn replace_all_matched_str(
+    reg: &GoRegexp,
+    expr: &[u8],
+    trimmed_expr: &[u8],
+    instructions: &[ReplaceInstruction],
+    pos: i64,
+) -> Result<Vec<u8>, Error> {
+    replace_all_matched_bin_str(reg, expr, trimmed_expr, instructions, pos)
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.replaceOneMatchedStr L1
+fn replace_one_matched_str(
+    reg: &GoRegexp,
+    expr: &[u8],
+    trimmed_expr: &[u8],
+    instructions: &[ReplaceInstruction],
+    pos: i64,
+    occurrence: i64,
+) -> Result<Vec<u8>, Error> {
+    replace_one_matched_bin_str(reg, expr, trimmed_expr, instructions, pos, occurrence)
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.getReplacedBinStr L1
+fn get_replaced_bin_str(
+    reg: &GoRegexp,
+    bexpr: &[u8],
+    trimmed_bexpr: &[u8],
+    instructions: &[ReplaceInstruction],
+    pos: i64,
+    occurrence: i64,
+) -> Result<Vec<u8>, Error> {
+    let replaced = if occurrence == 0 {
+        replace_all_matched_bin_str(reg, bexpr, trimmed_bexpr, instructions, pos)?
+    } else {
+        replace_one_matched_bin_str(reg, bexpr, trimmed_bexpr, instructions, pos, occurrence)?
+    };
+    Ok(format_0x_upper_hex(&replaced).into_bytes())
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.getReplacedStr L1
+fn get_replaced_str(
+    reg: &GoRegexp,
+    expr: &[u8],
+    trimmed_expr: &[u8],
+    instructions: &[ReplaceInstruction],
+    pos: i64,
+    occurrence: i64,
+) -> Result<Vec<u8>, Error> {
+    if occurrence == 0 {
+        replace_all_matched_str(reg, expr, trimmed_expr, instructions, pos)
+    } else {
+        replace_one_matched_str(reg, expr, trimmed_expr, instructions, pos, occurrence)
+    }
+}
+
+// go: pkg/expression/builtin_regexp.go getInstructions L1
+fn parse_instructions(repl: &[u8]) -> Vec<ReplaceInstruction> {
+    let mut instructions = Vec::new();
+    let mut literals = Vec::new();
+    let repl_len = repl.len();
+    let mut i = 0usize;
+    while i < repl_len {
+        if repl[i] == b'\\' {
+            if i + 1 >= repl_len {
+                // Trailing backslash is ignored.
+                break;
+            }
+            if stringutil::is_numeric_ascii(repl[i + 1]) {
+                if !literals.is_empty() {
+                    instructions.push(ReplaceInstruction {
+                        substitution_num: -1,
+                        literal: std::mem::take(&mut literals),
+                    });
+                }
+                instructions.push(ReplaceInstruction {
+                    substitution_num: isize::from(repl[i + 1] - b'0'),
+                    literal: Vec::new(),
+                });
+            } else {
+                literals.push(repl[i + 1]);
+            }
+            i += 2;
+        } else {
+            literals.push(repl[i]);
+            i += 1;
+        }
+    }
+    if !literals.is_empty() {
+        instructions.push(ReplaceInstruction {
+            substitution_num: -1,
+            literal: literals,
+        });
+    }
+    instructions
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.canInstructionsMemorized L1
+fn can_instructions_memorized(b: &BuiltinFunc) -> bool {
+    b.args[REPLACEMENT_IDX].const_level() >= ConstOnlyInContext
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.getInstructions L1
+fn get_instructions_cached(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    repl: &[u8],
+) -> Result<Vec<ReplaceInstruction>, Error> {
+    if !can_instructions_memorized(b) {
+        return Ok(parse_instructions(repl));
+    }
+    let SigExtra::RegexpReplaceCache { inst, .. } = &b.extra else {
+        return Ok(parse_instructions(repl));
+    };
+    inst.get_or_init_cache(ctx, || Ok(parse_instructions(repl)))
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.evalString L1
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.Clone L2 (BuiltinFunc::clone_from_base resets both regexp and inst caches)
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.vectorized L2 (SigDesc.vectorized)
+fn regexp_replace_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(expr) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let Some(pat) = b.args[1].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    if pat.is_empty() {
+        return Err(ErrRegexp.gen_with_stack_by_args(go_args![EMPTY_PATTERN_ERR]));
+    }
+    let Some(repl) = b.args[2].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+
+    let mut pos = 1i64;
+    let mut occurrence = 0i64;
+    let mut match_type = Vec::new();
+    let arg_num = b.args.len();
+    let is_bin = is_binary_collation(b);
+    let mut trimmed_expr: &[u8] = &expr;
+    let mut trimmed_len = 0i64;
+
+    if arg_num >= 4 {
+        let Some(p) = b.args[3].eval_int(ctx, st, row)? else {
+            return Ok(None);
+        };
+        pos = p;
+        if is_bin {
+            if (pos < 1 || pos > trimmed_expr.len() as i64)
+                && check_out_range_pos(trimmed_expr.len(), pos)
+            {
+                return Err(ErrRegexp.gen_with_stack_by_args(go_args![INVALID_INDEX]));
+            }
+            if !trimmed_expr.is_empty() {
+                trimmed_expr = &expr[(pos - 1) as usize..];
+            }
+        } else {
+            if (pos < 1 || pos > go_rune_count(trimmed_expr) as i64)
+                && check_out_range_pos(trimmed_expr.len(), pos)
+            {
+                return Err(ErrRegexp.gen_with_stack_by_args(go_args![INVALID_INDEX]));
+            }
+            trimmed_len = stringutil::trim_utf8_string(&mut trimmed_expr, pos - 1);
+        }
+    }
+
+    if arg_num >= 5 {
+        let Some(occ) = b.args[4].eval_int(ctx, st, row)? else {
+            return Ok(None);
+        };
+        occurrence = if occ < 0 { 1 } else { occ };
+    }
+
+    if arg_num == 6 {
+        let Some(mt) = b.args[5].eval_string(ctx, st, row)? else {
+            return Ok(None);
+        };
+        match_type = mt;
+    }
+
+    let reg = get_regexp(b, ctx, &pat, &match_type, REGEXP_REPLACE_MATCH_TYPE_IDX)?;
+    let instructions = get_instructions_cached(b, ctx, &repl)?;
+    let out = if is_bin {
+        get_replaced_bin_str(&reg, &expr, trimmed_expr, &instructions, pos, occurrence)?
+    } else {
+        get_replaced_str(
+            &reg,
+            &expr,
+            trimmed_expr,
+            &instructions,
+            trimmed_len + 1,
+            occurrence,
+        )?
+    };
+    Ok(Some(out))
+}
+
+// go: pkg/expression/builtin_regexp.go builtinRegexpReplaceFuncSig.vecEvalString L1
+fn regexp_replace_vec_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let n = input.num_rows();
+    let mut params = Vec::with_capacity(6);
+
+    for i in 0..2 {
+        let (param, is_const_null) = build_string_param(ctx, st, b, eval_arg, i, false)
+            .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+        if is_const_null {
+            fill_null_string_into_result(result, n);
+            release_buffers(params);
+            return Ok(());
+        }
+        params.push(param);
+    }
+
+    let param_len = b.args.len();
+
+    let (param, is_const_null) = build_string_param(ctx, st, b, eval_arg, 2, param_len < 3)
+        .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+    params.push(param);
+    if is_const_null {
+        fill_null_string_into_result(result, n);
+        release_buffers(params);
+        return Ok(());
+    }
+
+    let (param, is_const_null) = build_int_param(ctx, st, b, eval_arg, 3, param_len < 4, 1)
+        .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+    params.push(param);
+    if is_const_null {
+        fill_null_string_into_result(result, n);
+        release_buffers(params);
+        return Ok(());
+    }
+
+    let (param, is_const_null) = build_int_param(ctx, st, b, eval_arg, 4, param_len < 5, 0)
+        .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+    params.push(param);
+    if is_const_null {
+        fill_null_string_into_result(result, n);
+        release_buffers(params);
+        return Ok(());
+    }
+
+    let (param, is_const_null) = build_string_param(ctx, st, b, eval_arg, 5, param_len != 6)
+        .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+    params.push(param);
+    if is_const_null {
+        fill_null_string_into_result(result, n);
+        release_buffers(params);
+        return Ok(());
+    }
+
+    let memorized = try_vec_memorized_regexp(b, ctx, &params, REGEXP_REPLACE_MATCH_TYPE_IDX, n)?;
+
+    result.reserve_string(n);
+    let can_memorize_repl = can_instructions_memorized(b) && n > 0;
+    let memorized_inst = if can_memorize_repl {
+        Some(get_instructions_cached(
+            b,
+            ctx,
+            params[REPLACEMENT_IDX].get_string_val(0),
+        )?)
+    } else {
+        None
+    };
+
+    let bufs = get_buffers(&params);
+    let is_bin = is_binary_collation(b);
+    for i in 0..n {
+        if is_result_null(&bufs, i) {
+            result.append_null();
+            continue;
+        }
+        let expr = params[0].get_string_val(i);
+        let mut trimmed_expr = expr;
+        let repl = params[2].get_string_val(i);
+        let pos = params[3].get_int_val(i);
+        let mut trimmed_len = 0i64;
+
+        if is_bin {
+            if (pos < 1 || pos > trimmed_expr.len() as i64)
+                && check_out_range_pos(trimmed_expr.len(), pos)
+            {
+                release_buffers(params);
+                return Err(ErrRegexp.gen_with_stack_by_args(go_args![INVALID_INDEX]));
+            }
+            if !trimmed_expr.is_empty() {
+                trimmed_expr = &expr[(pos - 1) as usize..];
+            }
+        } else {
+            if (pos < 1 || pos > go_rune_count(trimmed_expr) as i64)
+                && check_out_range_pos(trimmed_expr.len(), pos)
+            {
+                release_buffers(params);
+                return Err(ErrRegexp.gen_with_stack_by_args(go_args![INVALID_INDEX]));
+            }
+            trimmed_len = stringutil::trim_utf8_string(&mut trimmed_expr, pos - 1);
+        }
+
+        let occ_raw = params[4].get_int_val(i);
+        let occurrence = if occ_raw < 0 { 1 } else { occ_raw };
+
+        let reg = match &memorized {
+            Some(r) => Arc::clone(r),
+            None => build_regexp(b, params[1].get_string_val(i), params[5].get_string_val(i))?,
+        };
+        let owned_inst;
+        let instructions: &[ReplaceInstruction] = match &memorized_inst {
+            Some(inst) => inst.as_slice(),
+            None => {
+                owned_inst = parse_instructions(repl);
+                owned_inst.as_slice()
+            }
+        };
+
+        if is_bin {
+            let replaced_bstr =
+                get_replaced_bin_str(&reg, expr, trimmed_expr, instructions, pos, occurrence)
+                    .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+            result.append_bytes(format_0x_upper_hex(&replaced_bstr).as_bytes());
+        } else {
+            let replaced_str = get_replaced_str(
+                &reg,
+                expr,
+                trimmed_expr,
+                instructions,
+                trimmed_len + 1,
+                occurrence,
+            )
+            .map_err(|err| ErrRegexp.gen_with_stack_by_args(go_args![err]))?;
+            result.append_bytes(&replaced_str);
+        }
+    }
+    release_buffers(params);
+    Ok(())
+}
+
+/// `builtinRegexpReplaceFuncSig` (go-tipb `ScalarFuncSig_RegexpReplaceSig` = 4317).
+pub static builtinRegexpReplaceFuncSig: SigDesc = SigDesc {
+    name: "builtinRegexpReplaceFuncSig",
+    pb_code: 4317,
+    vectorized: true,
+    drivers: SigDrivers::String {
+        row: regexp_replace_eval_string,
+        vec: own_args_string_vec_unreachable,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(regexp_replace_vec_eval_string),
 };

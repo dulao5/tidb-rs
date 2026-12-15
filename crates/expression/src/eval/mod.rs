@@ -423,6 +423,14 @@ pub enum SigExtra {
     /// Per-signature `builtinFuncCache[regexpMemorizedSig]` for constant pattern & match_type
     /// (D08.6 STR6a; `BuiltinFuncCache::clone` returns an empty cache, matching Go's `Clone`).
     RegexpCache(crate::builtin::BuiltinFuncCache<crate::builtin_regexp::RegexpMemorizedSig>),
+    /// Per-signature caches for `REGEXP_REPLACE`: compiled regexp (`regexpBaseFuncSig`) +
+    /// parsed replacement instructions (`instCache`, D08.6 STR6b). `Clone` resets both caches.
+    RegexpReplaceCache {
+        /// Cached compiled regexp (`regexpBaseFuncSig.memorizedRegexp`).
+        regexp: crate::builtin::BuiltinFuncCache<crate::builtin_regexp::RegexpMemorizedSig>,
+        /// Cached replacement instructions (`builtinRegexpReplaceFuncSig.instCache`).
+        inst: crate::builtin::BuiltinFuncCache<Vec<crate::builtin_regexp::ReplaceInstruction>>,
+    },
 }
 
 impl PartialEq for SigExtra {
@@ -504,7 +512,10 @@ impl PartialEq for SigExtra {
             | (SigExtra::None, SigExtra::JsonPathCache(_))
             | (SigExtra::RegexpCache(_), SigExtra::RegexpCache(_))
             | (SigExtra::RegexpCache(_), SigExtra::None)
-            | (SigExtra::None, SigExtra::RegexpCache(_)) => true,
+            | (SigExtra::None, SigExtra::RegexpCache(_))
+            | (SigExtra::RegexpReplaceCache { .. }, SigExtra::RegexpReplaceCache { .. })
+            | (SigExtra::RegexpReplaceCache { .. }, SigExtra::None)
+            | (SigExtra::None, SigExtra::RegexpReplaceCache { .. }) => true,
             _ => false,
         }
     }
