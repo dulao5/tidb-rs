@@ -680,16 +680,10 @@ mod tests {
     }
 
     /// Cases whose builtin is not in the Rust expression layer yet (they must be `blocked`):
-    /// `week` / `yearweek` (time builtins, D08.7), `aes_encrypt` (D08.9), and the JSON
-    /// builtins (D08.10).
+    /// `aes_encrypt` / `aes_decrypt` (D08.9).
     const BLOCKED: &[&str] = &[
         "aes_encrypt_ignores_nullable_iv_in_ecb_mode",
         "aes_decrypt_ignores_nullable_iv_in_ecb_mode",
-        "json_set_nullable_value_becomes_json_null",
-        "json_insert_nullable_value_becomes_json_null",
-        "json_replace_nullable_value_becomes_json_null",
-        "json_array_append_nullable_value_becomes_json_null",
-        "json_array_insert_nullable_value_becomes_json_null",
     ];
 
     #[test]

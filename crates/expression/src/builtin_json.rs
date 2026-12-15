@@ -29,6 +29,17 @@
 //! - `jsonSearchFunctionClass` / `builtinJSONSearchSig`
 //! - `jsonKeysFunctionClass` / `builtinJSONKeysSig` / `builtinJSONKeys2ArgsSig`
 //! - `jsonLengthFunctionClass` / `builtinJSONLengthSig`
+//!
+//! Slice `JSON4` (mutations + `JSON_SCHEMA_VALID` narrow stub):
+//! - `jsonSetFunctionClass` / `builtinJSONSetSig`
+//! - `jsonInsertFunctionClass` / `builtinJSONInsertSig`
+//! - `jsonReplaceFunctionClass` / `builtinJSONReplaceSig`
+//! - `jsonRemoveFunctionClass` / `builtinJSONRemoveSig`
+//! - `jsonArrayAppendFunctionClass` / `builtinJSONArrayAppendSig`
+//! - `jsonArrayInsertFunctionClass` / `builtinJSONArrayInsertSig`
+//! - `jsonModify` / `vecJSONModify`
+//! - `JSON_SCHEMA_VALID` remains a narrow `blocked-by:D08.10` stub in the registry
+//!   (`specs/exceptions/A4-json/spec.md` §8: Go v8.5.8 uses `qri-io/jsonschema v0.2.1`).
 
 #![allow(non_upper_case_globals)]
 
@@ -48,10 +59,11 @@ use tidb_types::errors::ErrJSONBadOneOrAllArg;
 use tidb_types::json::{
     BinaryJSON, ErrInvalidJSONCharset, ErrInvalidJSONContainsPathType,
     ErrInvalidJSONPathMultipleSelection, ErrInvalidJSONText, ErrJSONDocumentNULLKey,
-    JSONContainsPathAll, JSONContainsPathOne, JSONPathExpression, JSONTypeCodeArray,
-    JSONTypeCodeObject, JSONValue, compare_binary_json, contains_binary_json, create_binary_json,
-    create_binary_json_with_check, json_valid, merge_binary_json, merge_patch_binary_json,
-    overlaps_binary_json, parse_json_path_expr, unquote_string,
+    JSONContainsPathAll, JSONContainsPathOne, JSONModifyInsert, JSONModifyReplace, JSONModifySet,
+    JSONModifyType, JSONPathExpression, JSONTypeCodeArray, JSONTypeCodeObject, JSONValue,
+    compare_binary_json, contains_binary_json, create_binary_json, create_binary_json_with_check,
+    json_valid, merge_binary_json, merge_patch_binary_json, overlaps_binary_json,
+    parse_json_path_expr, unquote_string,
 };
 
 use crate::ast_funcs as ast;
@@ -111,6 +123,20 @@ impl JsonPathCache {
     }
 }
 
+/// Parses a JSON path argument `idx` (0-based among path arguments), consulting `b`'s
+/// [`SigExtra::JsonPathCache`] when present.
+// glue: helper reading SigExtra::JsonPathCache from BuiltinFunc for OwnArgs JSON path functions (A4 §5.6)
+fn parse_cached_json_path_bf(
+    b: &BuiltinFunc,
+    idx: usize,
+    raw: &[u8],
+) -> Result<JSONPathExpression, Error> {
+    if let SigExtra::JsonPathCache(cache) = &b.extra {
+        return cache.parse(idx, raw);
+    }
+    parse_json_path_expr(raw)
+}
+
 /// Parses a JSON path argument `idx` (0-based among path arguments), consulting `f`'s
 /// [`SigExtra::JsonPathCache`] when present.
 // glue: helper reading SigExtra::JsonPathCache for JSON path functions (A4 §5.6)
@@ -119,10 +145,7 @@ pub(crate) fn parse_cached_json_path(
     idx: usize,
     raw: &[u8],
 ) -> Result<JSONPathExpression, Error> {
-    if let SigExtra::JsonPathCache(cache) = &f.extra {
-        return cache.parse(idx, raw);
-    }
-    parse_json_path_expr(raw)
+    parse_cached_json_path_bf(f, idx, raw)
 }
 
 /// `verifyJSONArgsType` (`pkg/expression/builtin_json.go:135`): verifies that all args
@@ -2079,6 +2102,714 @@ pub static builtinJSONLengthSig: SigDesc = SigDesc {
     args_fallback: ArgsFallback::None,
 };
 
+// ---------------------------------------------------------------- JSON_SET / JSON_INSERT / JSON_REPLACE
+
+/// Shared argument preparation for `(json_doc, path, val[, path, val]...)` mutation functions.
+// glue: shared builder helper for jsonSet/jsonInsert/jsonReplace/jsonArrayAppend/jsonArrayInsert
+fn build_json_path_value_func(
+    ctx: &dyn BuildContext,
+    func_name: &'static str,
+    args: Vec<ExprRef>,
+    sig: &'static SigDesc,
+) -> Result<BuiltinFunc, Error> {
+    let mut arg_tps = Vec::with_capacity(args.len());
+    arg_tps.push(ETJson);
+    let mut i = 1;
+    while i + 1 < args.len() {
+        arg_tps.push(ETString);
+        arg_tps.push(ETJson);
+        i += 2;
+    }
+    let mut bf = new_base_builtin_func_with_tp(ctx, func_name, args, ETJson, &arg_tps)?;
+    let eval_ctx = ctx.get_eval_ctx();
+    for i in (2..bf.args.len()).step_by(2) {
+        disable_parse_json_flag4_expr(&*eval_ctx, &mut bf.args[i]);
+    }
+    let path_args: Vec<ExprRef> = bf.args.iter().skip(1).step_by(2).cloned().collect();
+    if let Some(cache) = JsonPathCache::from_path_args(&path_args) {
+        bf.extra = SigExtra::JsonPathCache(cache);
+    }
+    Ok(bf.with_sig(sig))
+}
+
+// go: jsonModify L1
+fn json_modify_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+    mt: JSONModifyType,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(res) = b.args[0].eval_json(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let res = res.into_owned();
+    let pairs = (b.args.len() - 1) / 2;
+    let mut path_exprs = Vec::with_capacity(pairs);
+    for (slot, i) in (1..b.args.len()).step_by(2).enumerate() {
+        let Some(s) = b.args[i].eval_string(ctx, st, row)? else {
+            return Ok(None);
+        };
+        path_exprs.push(parse_cached_json_path_bf(b, slot, &s)?);
+    }
+    let mut values = Vec::with_capacity(pairs);
+    for i in (2..b.args.len()).step_by(2) {
+        let value = match b.args[i].eval_json(ctx, st, row)? {
+            Some(v) => v.into_owned(),
+            None => create_binary_json(JSONValue::Nil),
+        };
+        values.push(value);
+    }
+    let value_refs: Vec<BinaryJSON<'_>> = values.iter().map(|v| v.as_ref()).collect();
+    let out = res.modify(&path_exprs, &value_refs, mt)?;
+    Ok(Some(out))
+}
+
+// go: pkg/expression/builtin_json_vec.go vecJSONModify L1
+fn json_modify_vec(
+    b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+    mt: JSONModifyType,
+) -> Result<(), Error> {
+    let nr = input.num_rows();
+    let mut json_buf = rt::empty_column();
+    eval_arg(0, &mut json_buf)?;
+
+    let pairs = (b.args.len() - 1) / 2;
+    let mut str_bufs = Vec::with_capacity(pairs);
+    for i in (1..b.args.len()).step_by(2) {
+        let mut buf = rt::empty_column();
+        eval_arg(i, &mut buf)?;
+        str_bufs.push(buf);
+    }
+    let mut val_bufs = Vec::with_capacity(pairs);
+    for i in (2..b.args.len()).step_by(2) {
+        let mut buf = rt::empty_column();
+        eval_arg(i, &mut buf)?;
+        val_bufs.push(buf);
+    }
+
+    result.reserve_json(nr);
+    let mut path_exprs = Vec::with_capacity(pairs);
+    let mut values = Vec::with_capacity(pairs);
+    for i in 0..nr {
+        if json_buf.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        path_exprs.clear();
+        values.clear();
+        let mut is_null = false;
+        for (slot, sbuf) in str_bufs.iter().enumerate() {
+            if sbuf.is_null(i) {
+                is_null = true;
+                break;
+            }
+            path_exprs.push(parse_cached_json_path_bf(b, slot, sbuf.get_string(i))?);
+        }
+        if is_null {
+            result.append_null();
+            continue;
+        }
+        for vbuf in &val_bufs {
+            if vbuf.is_null(i) {
+                values.push(create_binary_json(JSONValue::Nil));
+            } else {
+                values.push(vbuf.get_json(i).into_owned());
+            }
+        }
+        let value_refs: Vec<BinaryJSON<'_>> = values.iter().map(|v| v.as_ref()).collect();
+        let res = json_buf.get_json(i).modify(&path_exprs, &value_refs, mt)?;
+        result.append_json(&res);
+    }
+    Ok(())
+}
+
+/// `jsonSetFunctionClass`.
+#[derive(Debug)]
+pub struct JsonSetFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_SET` function class singleton (`builtin.go:934`).
+pub static JSON_SET_CLASS: JsonSetFunctionClass = JsonSetFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONSet,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for JsonSetFunctionClass {
+    // go: jsonSetFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        if args.len() & 1 != 1 {
+            return Err(ErrIncorrectParameterCount
+                .gen_with_stack_by_args(vec![Arg::from(self.base.func_name)]));
+        }
+        build_json_path_value_func(ctx, self.base.func_name, args, &builtinJSONSetSig)
+    }
+}
+
+// go: builtinJSONSetSig.evalJSON L1
+fn json_set_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    json_modify_row(b, ctx, st, row, JSONModifySet)
+}
+
+// go: pkg/expression/builtin_json_vec.go builtinJSONSetSig.vecEvalJSON L1
+fn json_set_vec(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    json_modify_vec(b, ctx, st, eval_arg, input, result, JSONModifySet)
+}
+
+/// `builtinJSONSetSig` (go-tipb `ScalarFuncSig_JsonSetSig` = 5004).
+// go: builtinJSONSetSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONSetSig.vectorized L1
+pub static builtinJSONSetSig: SigDesc = SigDesc {
+    name: "builtinJSONSetSig",
+    pb_code: 5004,
+    vectorized: true,
+    drivers: SigDrivers::Json {
+        row: json_set_row,
+        vec: json_own_args_vec_placeholder,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(json_set_vec),
+};
+
+/// `jsonInsertFunctionClass`.
+#[derive(Debug)]
+pub struct JsonInsertFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_INSERT` function class singleton (`builtin.go:935`).
+pub static JSON_INSERT_CLASS: JsonInsertFunctionClass = JsonInsertFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONInsert,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for JsonInsertFunctionClass {
+    // go: jsonInsertFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        if args.len() & 1 != 1 {
+            return Err(ErrIncorrectParameterCount
+                .gen_with_stack_by_args(vec![Arg::from(self.base.func_name)]));
+        }
+        build_json_path_value_func(ctx, self.base.func_name, args, &builtinJSONInsertSig)
+    }
+}
+
+// go: builtinJSONInsertSig.evalJSON L1
+fn json_insert_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    json_modify_row(b, ctx, st, row, JSONModifyInsert)
+}
+
+// go: pkg/expression/builtin_json_vec.go builtinJSONInsertSig.vecEvalJSON L1
+fn json_insert_vec(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    json_modify_vec(b, ctx, st, eval_arg, input, result, JSONModifyInsert)
+}
+
+/// `builtinJSONInsertSig` (go-tipb `ScalarFuncSig_JsonInsertSig` = 5005).
+// go: builtinJSONInsertSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONInsertSig.vectorized L1
+pub static builtinJSONInsertSig: SigDesc = SigDesc {
+    name: "builtinJSONInsertSig",
+    pb_code: 5005,
+    vectorized: true,
+    drivers: SigDrivers::Json {
+        row: json_insert_row,
+        vec: json_own_args_vec_placeholder,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(json_insert_vec),
+};
+
+/// `jsonReplaceFunctionClass`.
+#[derive(Debug)]
+pub struct JsonReplaceFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_REPLACE` function class singleton (`builtin.go:936`).
+pub static JSON_REPLACE_CLASS: JsonReplaceFunctionClass = JsonReplaceFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONReplace,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for JsonReplaceFunctionClass {
+    // go: jsonReplaceFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        if args.len() & 1 != 1 {
+            return Err(ErrIncorrectParameterCount
+                .gen_with_stack_by_args(vec![Arg::from(self.base.func_name)]));
+        }
+        build_json_path_value_func(ctx, self.base.func_name, args, &builtinJSONReplaceSig)
+    }
+}
+
+// go: builtinJSONReplaceSig.evalJSON L1
+fn json_replace_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    json_modify_row(b, ctx, st, row, JSONModifyReplace)
+}
+
+// go: pkg/expression/builtin_json_vec.go builtinJSONReplaceSig.vecEvalJSON L1
+fn json_replace_vec(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    json_modify_vec(b, ctx, st, eval_arg, input, result, JSONModifyReplace)
+}
+
+/// `builtinJSONReplaceSig` (go-tipb `ScalarFuncSig_JsonReplaceSig` = 5006).
+// go: builtinJSONReplaceSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONReplaceSig.vectorized L1
+pub static builtinJSONReplaceSig: SigDesc = SigDesc {
+    name: "builtinJSONReplaceSig",
+    pb_code: 5006,
+    vectorized: true,
+    drivers: SigDrivers::Json {
+        row: json_replace_row,
+        vec: json_own_args_vec_placeholder,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(json_replace_vec),
+};
+
+// ---------------------------------------------------------------- JSON_REMOVE
+
+/// `jsonRemoveFunctionClass`.
+#[derive(Debug)]
+pub struct JsonRemoveFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_REMOVE` function class singleton (`builtin.go:937`).
+pub static JSON_REMOVE_CLASS: JsonRemoveFunctionClass = JsonRemoveFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONRemove,
+        min_args: 2,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for JsonRemoveFunctionClass {
+    // go: jsonRemoveFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut arg_tps = Vec::with_capacity(args.len());
+        arg_tps.push(ETJson);
+        arg_tps.resize(args.len(), ETString);
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETJson, &arg_tps)?;
+        if let Some(cache) = JsonPathCache::from_path_args(&bf.args[1..]) {
+            bf.extra = SigExtra::JsonPathCache(cache);
+        }
+        Ok(bf.with_sig(&builtinJSONRemoveSig))
+    }
+}
+
+// go: builtinJSONRemoveSig.evalJSON L1
+// go: pkg/expression/builtin_json_vec.go builtinJSONRemoveSig.vecEvalJSON L1
+#[eval_fn(Json, lazy, args(Json, String))]
+pub fn json_remove(
+    ctx: &dyn EvalContext,
+    f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(res) = args.json(ctx, 0)? else {
+        return Ok(None);
+    };
+    let res = res.into_owned();
+    let mut path_exprs = Vec::with_capacity(args.len().saturating_sub(1));
+    for k in 1..args.len() {
+        let Some(s) = args.string(ctx, k)? else {
+            return Ok(None);
+        };
+        path_exprs.push(parse_cached_json_path(f, k - 1, &s)?);
+    }
+    let out = res.remove(&path_exprs)?;
+    Ok(Some(out))
+}
+
+/// `builtinJSONRemoveSig` (go-tipb `ScalarFuncSig_JsonRemoveSig` = 5007).
+// go: builtinJSONRemoveSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONRemoveSig.vectorized L1
+pub static builtinJSONRemoveSig: SigDesc = SigDesc {
+    name: "builtinJSONRemoveSig",
+    pb_code: 5007,
+    vectorized: true,
+    drivers: JSON_REMOVE,
+    args_fallback: ArgsFallback::None,
+};
+
+// ---------------------------------------------------------------- JSON_ARRAY_APPEND
+
+/// `jsonArrayAppendFunctionClass`.
+#[derive(Debug)]
+pub struct JsonArrayAppendFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_ARRAY_APPEND` function class singleton (`builtin.go:946`).
+pub static JSON_ARRAY_APPEND_CLASS: JsonArrayAppendFunctionClass = JsonArrayAppendFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONArrayAppend,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl JsonArrayAppendFunctionClass {
+    // go: jsonArrayAppendFunctionClass.verifyArgs L1
+    fn verify_args(&self, args: &[ExprRef]) -> Result<(), Error> {
+        if args.len() < 3 || (args.len() & 1 != 1) {
+            return Err(ErrIncorrectParameterCount
+                .gen_with_stack_by_args(vec![Arg::from(self.base.func_name)]));
+        }
+        Ok(())
+    }
+}
+
+impl FunctionClass for JsonArrayAppendFunctionClass {
+    // go: jsonArrayAppendFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.verify_args(&args)?;
+        build_json_path_value_func(ctx, self.base.func_name, args, &builtinJSONArrayAppendSig)
+    }
+}
+
+// go: builtinJSONArrayAppendSig.appendJSONArray L1
+fn append_json_array(
+    b: &BuiltinFunc,
+    slot: usize,
+    res: BinaryJSON<'static>,
+    p: &[u8],
+    v: BinaryJSON<'_>,
+) -> Result<BinaryJSON<'static>, Error> {
+    let path_expr = parse_cached_json_path_bf(b, slot, p)?;
+    if path_expr.could_match_multiple_values() {
+        return Err(ErrInvalidJSONPathMultipleSelection.clone());
+    }
+    let (obj, exists) = res.extract(std::slice::from_ref(&path_expr));
+    if !exists {
+        return Ok(res);
+    }
+    let obj_owned = if obj.type_code != JSONTypeCodeArray {
+        create_binary_json_with_check(&JSONValue::Array(vec![JSONValue::BinaryJSON(
+            obj.into_owned(),
+        )]))?
+    } else {
+        obj.into_owned()
+    };
+    let merged = merge_binary_json(&[obj_owned.as_ref(), v]);
+    res.modify(
+        std::slice::from_ref(&path_expr),
+        &[merged.as_ref()],
+        JSONModifySet,
+    )
+}
+
+// go: builtinJSONArrayAppendSig.evalJSON L1
+fn json_array_append_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(res) = b.args[0].eval_json(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let mut res = res.into_owned();
+    for (slot, i) in (1..b.args.len() - 1).step_by(2).enumerate() {
+        let Some(s) = b.args[i].eval_string(ctx, st, row)? else {
+            return Ok(None);
+        };
+        let value = match b.args[i + 1].eval_json(ctx, st, row)? {
+            Some(v) => v.into_owned(),
+            None => create_binary_json(JSONValue::Nil),
+        };
+        res = append_json_array(b, slot, res, &s, value.as_ref())?;
+    }
+    Ok(Some(res))
+}
+
+// go: pkg/expression/builtin_json_vec.go builtinJSONArrayAppendSig.vecEvalJSON L1
+fn json_array_append_vec(
+    b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let nr = input.num_rows();
+    let m = (b.args.len() - 1) / 2;
+    let mut json_buf = rt::empty_column();
+    eval_arg(0, &mut json_buf)?;
+
+    let mut path_bufs = Vec::with_capacity(m);
+    let mut val_bufs = Vec::with_capacity(m);
+    for i in (1..b.args.len() - 1).step_by(2) {
+        let mut pbuf = rt::empty_column();
+        eval_arg(i, &mut pbuf)?;
+        path_bufs.push(pbuf);
+        let mut vbuf = rt::empty_column();
+        eval_arg(i + 1, &mut vbuf)?;
+        val_bufs.push(vbuf);
+    }
+
+    result.reserve_json(nr);
+    for i in 0..nr {
+        if json_buf.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let mut res = json_buf.get_json(i).into_owned();
+        let mut is_null = false;
+        for j in 0..m {
+            if path_bufs[j].is_null(i) {
+                is_null = true;
+                break;
+            }
+            let s = path_bufs[j].get_string(i);
+            let v = if val_bufs[j].is_null(i) {
+                create_binary_json(JSONValue::Nil)
+            } else {
+                val_bufs[j].get_json(i).into_owned()
+            };
+            res = append_json_array(b, j, res, s, v.as_ref())?;
+        }
+        if is_null {
+            result.append_null();
+        } else {
+            result.append_json(&res);
+        }
+    }
+    Ok(())
+}
+
+/// `builtinJSONArrayAppendSig` (go-tipb `ScalarFuncSig_JsonArrayAppendSig` = 5013).
+// go: builtinJSONArrayAppendSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONArrayAppendSig.vectorized L1
+pub static builtinJSONArrayAppendSig: SigDesc = SigDesc {
+    name: "builtinJSONArrayAppendSig",
+    pb_code: 5013,
+    vectorized: true,
+    drivers: SigDrivers::Json {
+        row: json_array_append_row,
+        vec: json_own_args_vec_placeholder,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(json_array_append_vec),
+};
+
+// ---------------------------------------------------------------- JSON_ARRAY_INSERT
+
+/// `jsonArrayInsertFunctionClass`.
+#[derive(Debug)]
+pub struct JsonArrayInsertFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// `JSON_ARRAY_INSERT` function class singleton (`builtin.go:947`).
+pub static JSON_ARRAY_INSERT_CLASS: JsonArrayInsertFunctionClass = JsonArrayInsertFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::JSONArrayInsert,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for JsonArrayInsertFunctionClass {
+    // go: jsonArrayInsertFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        if args.len() & 1 != 1 {
+            return Err(ErrIncorrectParameterCount
+                .gen_with_stack_by_args(vec![Arg::from(self.base.func_name)]));
+        }
+        build_json_path_value_func(ctx, self.base.func_name, args, &builtinJSONArrayInsertSig)
+    }
+}
+
+// go: builtinJSONArrayInsertSig.evalJSON L1
+fn json_array_insert_row(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(res) = b.args[0].eval_json(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let mut res = res.into_owned();
+    for (slot, i) in (1..b.args.len() - 1).step_by(2).enumerate() {
+        let Some(s) = b.args[i].eval_string(ctx, st, row)? else {
+            return Ok(None);
+        };
+        let path_expr = parse_cached_json_path_bf(b, slot, &s)?;
+        if path_expr.could_match_multiple_values() {
+            return Err(ErrInvalidJSONPathMultipleSelection.clone());
+        }
+        let value = match b.args[i + 1].eval_json(ctx, st, row)? {
+            Some(v) => v.into_owned(),
+            None => create_binary_json(JSONValue::Nil),
+        };
+        res = res.array_insert(&path_expr, &value.as_ref())?;
+    }
+    Ok(Some(res))
+}
+
+// go: pkg/expression/builtin_json_vec.go builtinJSONArrayInsertSig.vecEvalJSON L1
+fn json_array_insert_vec(
+    b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _st: &EvalState,
+    eval_arg: &mut ArgColumnFn<'_>,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), Error> {
+    let nr = input.num_rows();
+    let m = (b.args.len() - 1) / 2;
+    let mut json_buf = rt::empty_column();
+    eval_arg(0, &mut json_buf)?;
+
+    let mut path_bufs = Vec::with_capacity(m);
+    let mut val_bufs = Vec::with_capacity(m);
+    for i in 1..b.args.len() {
+        let mut buf = rt::empty_column();
+        eval_arg(i, &mut buf)?;
+        if i & 1 == 0 {
+            val_bufs.push(buf);
+        } else {
+            path_bufs.push(buf);
+        }
+    }
+
+    result.reserve_json(nr);
+    for i in 0..nr {
+        if json_buf.is_null(i) {
+            result.append_null();
+            continue;
+        }
+        let mut res = json_buf.get_json(i).into_owned();
+        let mut is_null = false;
+        for j in 0..m {
+            if path_bufs[j].is_null(i) {
+                is_null = true;
+                break;
+            }
+            let path_expr = parse_cached_json_path_bf(b, j, path_bufs[j].get_string(i))?;
+            if path_expr.could_match_multiple_values() {
+                return Err(ErrInvalidJSONPathMultipleSelection.clone());
+            }
+            let value = if val_bufs[j].is_null(i) {
+                create_binary_json(JSONValue::Nil)
+            } else {
+                val_bufs[j].get_json(i).into_owned()
+            };
+            res = res.array_insert(&path_expr, &value.as_ref())?;
+        }
+        if is_null {
+            result.append_null();
+        } else {
+            result.append_json(&res);
+        }
+    }
+    Ok(())
+}
+
+/// `builtinJSONArrayInsertSig` (go-tipb `ScalarFuncSig_JsonArrayInsertSig` = 5014).
+// go: builtinJSONArrayInsertSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: pkg/expression/builtin_json_vec.go builtinJSONArrayInsertSig.vectorized L1
+pub static builtinJSONArrayInsertSig: SigDesc = SigDesc {
+    name: "builtinJSONArrayInsertSig",
+    pb_code: 5014,
+    vectorized: true,
+    drivers: SigDrivers::Json {
+        row: json_array_insert_row,
+        vec: json_own_args_vec_placeholder,
+        args: &[],
+    },
+    args_fallback: ArgsFallback::OwnArgs(json_array_insert_vec),
+};
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2214,5 +2945,25 @@ mod tests {
         assert!(cache_mixed.slots[0].is_some());
         assert!(cache_mixed.slots[1].is_none());
         let _ft_check: &FieldType = sf_mixed.ret_type();
+    }
+
+    #[test]
+    fn json_schema_valid_remains_narrow_blocked_by_stub() {
+        let ev = es::new_eval_context(vec![]);
+        let ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        let str_ft = new_field_type(mysql::TypeVarchar);
+        let mut d = Datum::default();
+        d.set_string(b"{}".to_vec(), "utf8mb4_bin".to_owned());
+        let schema = Expr::Constant(Constant::new(d.clone(), str_ft.clone())).into_ref();
+        let doc = Expr::Constant(Constant::new(d, str_ft)).into_ref();
+        let err = new_function_base(
+            &*ctx,
+            ast::JSONSchemaValid,
+            new_field_type(mysql::TypeUnspecified),
+            vec![schema, doc],
+        )
+        .unwrap_err();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D08.10"));
+        assert!(err.to_string().contains("json_schema_valid"), "{err}");
     }
 }

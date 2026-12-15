@@ -11,7 +11,7 @@
 //!   is the matching `SigDesc` of tidb-expression (`PORTED`, generated too).
 //! - **Boundary stubs** (`blocked-by`, constitution §4.3): the codes whose signature type
 //!   belongs to a function family that is not ported yet (D08.6 string, D08.9
-//!   misc, D08.10 JSON; the generated table names the block of each) return an "is not
+//!   misc; the generated table names the block of each) return an "is not
 //!   ported yet (<block>)" error. A stub disappears when its family adds its `SigDesc` and
 //!   the table is regenerated.
 //! - Go returns `nil` expressions only together with an error; Rust returns `Result`.
@@ -123,7 +123,7 @@ fn ported_sig(go: &str, code: i32) -> Option<&'static SigDesc> {
 }
 
 /// The boundary stub of a signature whose family is not ported yet.
-// glue: boundary stub (blocked-by:D08.6, D08.9, D08.10; constitution §4.3)
+// glue: boundary stub (blocked-by:D08.6, D08.9; constitution §4.3)
 fn not_ported(go: &str, code: i32, block: &str) -> Error {
     Error::plain(format!(
         "signature {go} (pb code {}) is not ported yet ({block})",
@@ -225,9 +225,10 @@ fn new_dist_sql_function_by_sig(
     tp: &tipb::FieldType,
     args: Vec<ExprRef>,
 ) -> Result<ExprRef, Error> {
-    let f = get_signature_by_pb(ctx, sig_code, tp, args)?;
+    let mut f = get_signature_by_pb(ctx, sig_code, tp, args)?;
     // fmt.Sprintf("sig_%T", f): the Go type of the signature.
     let name = format!("sig_*expression.{}", f.sig.name);
+    f.get_ret_tp();
     let ret_type = Arc::clone(&f.tp);
     Ok(Expr::ScalarFunction(ScalarFunction::new(&name, ret_type, f)).into_ref())
 }
@@ -631,10 +632,10 @@ mod gen_tests {
                 scalar_func_sig_string(code)
             );
             assert!(
-                ["D08.6", "D08.9", "D08.10"].contains(&block),
+                ["D08.6", "D08.9"].contains(&block),
                 "{go}: a stub of block {block}"
             );
         }
-        assert_eq!(stubs, 54, "stubs left (update spec §6.1 when this changes)");
+        assert_eq!(stubs, 48, "stubs left (update spec §6.1 when this changes)");
     }
 }
