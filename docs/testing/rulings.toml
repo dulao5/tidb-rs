@@ -1253,3 +1253,18 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), Instruction.getCaptureGroupStr (pkg/e
 rationale = "Reproducible runtime panic (`ERROR 1105`) in Go TiDB v8.5.8 across all evaluation paths; TiKV errors too, surfaced as 1105 `Substitution number is out of range: N`, while root eval returns 1139 (Go's invalid-substitution code), so both sides error instead of creating Option B's root-succeeds vs cop-errors class divergence (Constitution Art. 1.2 & Art. 9.3; intentional divergence from MySQL 8.0's `\"\"`)."
 approver = "pending-owner"
 reopen = "Upstream handles unmatched optional capture groups (`matchedRes[i] < 0`) in Instruction.getCaptureGroupStr and TiKV impl_regexp.rs aligns on the same behavior (updating the baseline), or the owner overrides Art. 9.3."
+
+# ---- INET6_ATON vecEvalString stale resv6[0..10] reuse corrupts IPv4-mapped IPv6 rows (D08.9 MISC2a, #1143) ----
+
+[[ruling]]
+id = "R83"
+name = "inet6-aton-vec-clean-mapped-ipv6-prefix"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::r83_inet6_aton_vec_does_not_leak_prev_ipv6_prefix_into_mapped_row"
+source = "#1143 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §10; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinInet6AtonSig.vecEvalString (pkg/expression/builtin_miscellaneous_vec.go:484-505) allocates a single 16-byte `resv6` scratch buffer outside the row loop and reuses it across rows. When an earlier row is a non-mapped IPv6 address (e.g. `2001:db8::1`), `copy(res, ip.To16())` writes non-zero bytes into `resv6[0..10]`; a subsequent IPv4-mapped IPv6 row (e.g. `::ffff:1.2.3.4`) only overwrites `res[10..16]` (`res[10]=0xff, res[11]=0xff, copy(res[12:], ipTo4)`), silently leaking the previous row's 10-byte prefix (`20010DB8000000000000FFFF01020304`, i.e. `2001:db8::ffff:102:304`, instead of `00000000000000000000FFFF01020304`, i.e. `::ffff:1.2.3.4`). Reproduced live on Go TiDB v8.5.8 (--store=unistore): `SELECT id, s, HEX(INET6_ATON(s)) FROM t ORDER BY id` with rows `(1,'2001:db8::1'), (2,'::ffff:1.2.3.4')` returns `20010DB8000000000000FFFF01020304` under `tidb_enable_vectorized_expression = 1`, whereas Go's own row-eval path (`= 0`, `builtin_miscellaneous.go:704-721`), TiKV (`third_party/tikv/tidb_query_expr/src/impl_miscellaneous.rs:110-122`), and MySQL 8.0 all return `00000000000000000000FFFF01020304`. `INET6_ATON` is not pushed to TiKV (`infer_pushdown.rs:249`). tidb-rs emits the clean zero-prefixed 16-byte mapped IPv6 address `[0; 10, 0xff, 0xff, a, b, c, d]` in both scalar and vectorized evaluation."
+rationale = "Reproducible silent wrong-result data corruption bug in Go TiDB v8.5.8 vectorized evaluation where Go's own row-eval path, TiKV, and MySQL 8.0 all return the right 16-byte mapped IPv6 value and `INET6_ATON` is not pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream zeros resv6[0..10] (or uses a fresh buffer) in builtinInet6AtonSig.vecEvalString (pkg/expression/builtin_miscellaneous_vec.go:496-500) and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."

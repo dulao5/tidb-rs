@@ -74,8 +74,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// or a new one, fails here: update the pin in the same PR. Set `GOVEC_FINDBEST_BLOCKED=1`
 /// to list the statements. Every `D10.2` record is one where Go plans an index reader.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Built-in function families not ported yet (ANY_VALUE, ...).
-    ("D08.9", 4),
+    // Built-in function families not ported yet (NAME_CONST, ...).
+    ("D08.9", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // 4 TiFlash replica records (`sys/tiflash`, blocked-by:D10.1 at convert_to_table_scan) +
