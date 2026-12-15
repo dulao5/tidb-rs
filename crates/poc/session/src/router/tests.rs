@@ -8246,8 +8246,8 @@ fn nested_unported_function_1235_names_inner_function() {
                 "function convert",
             ),
             (
-                "SELECT coercibility(lower(json_object('a', 1)))",
-                "function json_object",
+                "SELECT coercibility(lower(json_schema_valid('{}', '{}')))",
+                "function json_schema_valid",
             ),
             ("SELECT coercibility(1 + user())", "function user"),
             ("EXPLAIN SELECT coercibility(user())", "function user"),

@@ -7648,24 +7648,24 @@ mod tests {
                 // the statement, the 1235 error must name the actual unported function that failed
                 // rather than blaming the earlier PoC-supported function (#983 review).
                 (
-                    "SELECT user(), json_object('a', 1)",
-                    "This version of TiDB doesn't yet support 'function json_object'",
+                    "SELECT user(), json_schema_valid('{}', '{}')",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
                     "SELECT user(), convert('a' using gbk)",
                     "This version of TiDB doesn't yet support 'function convert'",
                 ),
                 (
-                    "SELECT user() FROM t ORDER BY json_object('a', 1)",
-                    "This version of TiDB doesn't yet support 'function json_object'",
+                    "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT coercibility(user()), json_object('a', 1)",
-                    "This version of TiDB doesn't yet support 'function json_object'",
+                    "SELECT coercibility(user()), json_schema_valid('{}', '{}')",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT database(), coercibility(json_object('a', 1))",
-                    "This version of TiDB doesn't yet support 'function json_object'",
+                    "SELECT database(), coercibility(json_schema_valid('{}', '{}'))",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
                     "SELECT database(), coercibility(user())",
