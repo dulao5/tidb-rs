@@ -1268,3 +1268,18 @@ evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinInet6AtonSig.vecEvalString (pk
 rationale = "Reproducible silent wrong-result data corruption bug in Go TiDB v8.5.8 vectorized evaluation where Go's own row-eval path, TiKV, and MySQL 8.0 all return the right 16-byte mapped IPv6 value and `INET6_ATON` is not pushed to TiKV (Constitution Art. 1.2 & Art. 9.3)."
 approver = "pending-owner"
 reopen = "Upstream zeros resv6[0..10] (or uses a fresh buffer) in builtinInet6AtonSig.vecEvalString (pkg/expression/builtin_miscellaneous_vec.go:496-500) and the baseline upgrades to include the fix (divergence disappears, delete this ruling and its govec_cast filter), or the owner overrides Art. 9.3."
+
+# ---- WindowExec lacks Open() reset on Apply/correlated-subquery reopen (D12.9, #1149) ----
+
+[[ruling]]
+id = "R84"
+name = "window-exec-open-resets-state-on-reopen"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/session/src/tests/window_results.rs::r84_correlated_subquery_window_reopen_pipelined_off_conc_1_and_4"
+source = "#1149 (upstream-pitfall, go-bug-fixed); #1148; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), WindowExec (pkg/executor/window.go) defines Close and Next but omits Open, inheriting BaseExecutor.Open without resetting executed, resultChunks, remainingRowsInChunk, groupChecker, or processor partial results. When WindowExec runs on the inner side of an Apply / correlated subquery (re-opened once per outer row) with tidb_enable_pipelined_window_function = 0, executed stays true after the first outer row, so every subsequent outer row hits `for !e.executed && !e.preparedChunkAvailable()` (pkg/executor/window.go:57) and returns EOF immediately (producing NULL for scalar aggregates or 0 for COUNT(*)). Under tidb_window_concurrency = 4 (ShuffleExec -> WindowExec), the same stale-executed bug also caused Go TiDB v8.5.8 to hang indefinitely even across KILL (goroutine dump: fetchDataAndSplit blocked on inputHolderCh at pkg/executor/shuffle.go:310, waitWorkerAndCloseOutput at :222, ShuffleExec.Next at :244). Go's own PipelinedWindowExec.Open (pkg/executor/pipelined_window.go:86-92) resets its per-execution state on Open and returns the right per-outer-row values, matching MySQL 8.0. tidb-rs resets per-execution state in WindowExec::open (and full reopen state including empty_frame/child_result/group_checker/partial_results in PipelinedWindowExec::open), returning the right per-outer-row values without hanging at both concurrency 1 and 4."
+rationale = "Reproducible silent wrong-rows bug and Shuffle deadlock in Go TiDB v8.5.8 when WindowExec is re-opened under Apply with pipelined window functions disabled, where Go's own PipelinedWindowExec path and MySQL 8.0 return the right rows (Constitution Art. 1.2 & Art. 9.3)."
+approver = "pending-owner"
+reopen = "Upstream adds WindowExec.Open resetting per-execution state in pkg/executor/window.go and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

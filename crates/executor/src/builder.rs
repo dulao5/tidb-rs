@@ -114,10 +114,11 @@ use crate::table_reader::{
 };
 use tidb_base::terror;
 use tidb_memory::tracker::Tracker;
-use tidb_planner::core::common_plans::{Explain, Simple};
+use tidb_planner::core::common_plans::{Explain, Simple, replace_shuffle_tails_with_stubs};
 use tidb_planner::core::index_join_path::ColWithCmpFuncManager;
 use tidb_planner::core::physical_plans::{
-    PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
+    PartitionSplitterType, PhysicalHashAgg, PhysicalShuffle, PhysicalShuffleReceiverStub,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTopN, PhysicalWindow,
 };
 use tidb_planner::core::physical_plans::{
     PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalMergeJoin,
@@ -174,6 +175,9 @@ pub struct ExecutorBuilder {
     pub encounter_union_scan: bool,
     /// Shared CTE storages indexed by `CTEClass.id_for_storage` during one build pass.
     cte_storage_map: HashMap<isize, CteStorages>,
+    /// `PhysicalShuffleReceiverStub`s created by `build_shuffle` (keyed by `PhysicalShuffle.id()`),
+    /// reused by `build_explain` (`EXPLAIN ANALYZE`) so rendered stub IDs match `RuntimeStatsColl`.
+    shuffle_receiver_stubs: HashMap<i32, Vec<tidb_planner::PhysicalPlanRef>>,
 }
 
 // go: newExecutorBuilder L1 [M-GOCTX]
@@ -198,6 +202,7 @@ pub fn new_executor_builder(
         data_reader_ts: 0,
         encounter_union_scan: false,
         cte_storage_map: HashMap::new(),
+        shuffle_receiver_stubs: HashMap::new(),
     }
 }
 
@@ -553,6 +558,25 @@ impl ExecutorBuilder {
                     return self.build_max_one_row(sctx, v).await;
                 }
             }
+            PhysicalKind::Window => {
+                if let Some(v) = v.as_any().downcast_ref::<PhysicalWindow>() {
+                    return self.build_window(sctx, v).await;
+                }
+            }
+            PhysicalKind::Shuffle => {
+                if let Some(v) = v.as_any().downcast_ref::<PhysicalShuffle>() {
+                    return Box::pin(self.build_shuffle(sctx, v))
+                        .await
+                        .map(|e| Box::new(e) as Box<dyn Executor>);
+                }
+            }
+            PhysicalKind::ShuffleReceiverStub => {
+                if let Some(v) = v.as_any().downcast_ref::<PhysicalShuffleReceiverStub>() {
+                    return self
+                        .build_shuffle_receiver_stub(v)
+                        .map(|e| Box::new(e) as Box<dyn Executor>);
+                }
+            }
             _ => {}
         }
         // glue: stub, blocked-by:D12.1, D12.0, D12.12, D06.6 (the buildXxx of each executor)
@@ -702,6 +726,394 @@ impl ExecutorBuilder {
         base.alloc.set_init_cap(2);
         base.alloc.set_max_chunk_size(2);
         Some(Box::new(crate::select::new_max_one_row_exec(base)))
+    }
+
+    // go: executorBuilder.buildWindow L1 [M-CTX]
+    async fn build_window(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalWindow,
+    ) -> Option<Box<dyn Executor>> {
+        let child_exec = self.build_child(sctx, v).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let child_exec = child_exec?;
+        let killer = sctx.sql_killer();
+        let vars = sctx.get_session_vars();
+        let enable_vec = vars.enable_vectorized_expression;
+        let enable_pipelined = vars.enable_pipelined_window_exec;
+        let base = new_base_executor(
+            vars,
+            &killer,
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![child_exec],
+        );
+
+        let group_by_items: Vec<ExprRef> = v
+            .partition_by
+            .iter()
+            .map(|item| Expr::Column(tidb_expression::Column::clone(&item.col)).into_ref())
+            .collect();
+        let order_by_cols: Vec<Arc<tidb_expression::Column>> = v
+            .order_by
+            .iter()
+            .map(|item| Arc::clone(&item.col))
+            .collect();
+        let order_by_col_vals: Vec<tidb_expression::Column> =
+            order_by_cols.iter().map(|c| (**c).clone()).collect();
+
+        let expr_ctx = sctx.get_expr_ctx();
+        let eval_ctx = expr_ctx.get_eval_ctx();
+        let mut window_funcs = Vec::with_capacity(v.window_func_descs.len());
+        let mut partial_results = Vec::with_capacity(v.window_func_descs.len());
+        let base_result_col_idx = v.schema().len() - v.window_func_descs.len();
+        for (i, desc) in v.window_func_descs.iter().enumerate() {
+            let result_col_idx = base_result_col_idx + i;
+            let agg_desc = match tidb_expression::aggregation::new_agg_func_desc_for_window_func(
+                &*expr_ctx, desc, false,
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            let agg = match aggfuncs::build_window_functions(
+                &*expr_ctx,
+                &agg_desc,
+                result_col_idx as isize,
+                &order_by_col_vals,
+            ) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    self.err = Some(Error::plain(format!(
+                        "unsupported window function: {}",
+                        desc.base.name
+                    )));
+                    return None;
+                }
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            };
+            let pr = agg.alloc_partial_result();
+            window_funcs.push(agg);
+            partial_results.push(pr);
+        }
+
+        let group_checker =
+            new_vec_group_checker(Arc::clone(&eval_ctx), enable_vec, group_by_items);
+
+        if enable_pipelined {
+            let (mut start, mut end, is_range_frame, expected_cmp_result, ob_cols) = match &v.frame
+            {
+                None => (
+                    tidb_planner::logicalop::FrameBound {
+                        tp: tidb_parser::ast::BoundType::Preceding,
+                        unbounded: true,
+                        ..tidb_planner::logicalop::FrameBound::default()
+                    },
+                    tidb_planner::logicalop::FrameBound {
+                        tp: tidb_parser::ast::BoundType::Following,
+                        unbounded: true,
+                        ..tidb_planner::logicalop::FrameBound::default()
+                    },
+                    false,
+                    0,
+                    Vec::new(),
+                ),
+                Some(frame) => {
+                    let start = frame
+                        .start
+                        .as_ref()
+                        .map(tidb_planner::logicalop::FrameBound::clone_bound)
+                        .unwrap_or_default();
+                    let end = frame
+                        .end
+                        .as_ref()
+                        .map(tidb_planner::logicalop::FrameBound::clone_bound)
+                        .unwrap_or_default();
+                    if frame.tp == tidb_parser::ast::FrameType::Ranges {
+                        let cmp_result = if !v.order_by.is_empty() && v.order_by[0].desc {
+                            1
+                        } else {
+                            -1
+                        };
+                        (start, end, true, cmp_result, order_by_cols)
+                    } else {
+                        (start, end, false, 0, Vec::new())
+                    }
+                }
+            };
+            if is_range_frame {
+                if let Err(err) = start.update_compare_cols(&*expr_ctx, &ob_cols) {
+                    self.err = Some(err);
+                    return None;
+                }
+                if let Err(err) = end.update_compare_cols(&*expr_ctx, &ob_cols) {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+            return Some(Box::new(crate::pipelined_window::PipelinedWindowExec::new(
+                base,
+                group_checker,
+                v.window_func_descs.len(),
+                window_funcs,
+                partial_results,
+                start,
+                end,
+                ob_cols,
+                expected_cmp_result,
+                is_range_frame,
+                eval_ctx,
+            )));
+        }
+
+        let processor = match &v.frame {
+            None => crate::window::WindowProcessor::Agg(crate::window::AggWindowProcessor {
+                window_funcs,
+                partial_results,
+            }),
+            Some(frame) if frame.tp == tidb_parser::ast::FrameType::Rows => {
+                crate::window::WindowProcessor::RowFrame(crate::window::RowFrameWindowProcessor {
+                    window_funcs,
+                    partial_results,
+                    start: frame
+                        .start
+                        .as_ref()
+                        .map(tidb_planner::logicalop::FrameBound::clone_bound)
+                        .unwrap_or_default(),
+                    end: frame
+                        .end
+                        .as_ref()
+                        .map(tidb_planner::logicalop::FrameBound::clone_bound)
+                        .unwrap_or_default(),
+                    cur_row_idx: 0,
+                })
+            }
+            Some(frame) => {
+                let cmp_result = if !v.order_by.is_empty() && v.order_by[0].desc {
+                    1
+                } else {
+                    -1
+                };
+                let mut start = frame
+                    .start
+                    .as_ref()
+                    .map(tidb_planner::logicalop::FrameBound::clone_bound)
+                    .unwrap_or_default();
+                let mut end = frame
+                    .end
+                    .as_ref()
+                    .map(tidb_planner::logicalop::FrameBound::clone_bound)
+                    .unwrap_or_default();
+                if let Err(err) = start.update_compare_cols(&*expr_ctx, &order_by_cols) {
+                    self.err = Some(err);
+                    return None;
+                }
+                if let Err(err) = end.update_compare_cols(&*expr_ctx, &order_by_cols) {
+                    self.err = Some(err);
+                    return None;
+                }
+                crate::window::WindowProcessor::RangeFrame(
+                    crate::window::RangeFrameWindowProcessor {
+                        window_funcs,
+                        partial_results,
+                        start,
+                        end,
+                        cur_row_idx: 0,
+                        last_start_offset: 0,
+                        last_end_offset: 0,
+                        order_by_cols,
+                        expected_cmp_result: cmp_result,
+                    },
+                )
+            }
+        };
+
+        Some(Box::new(crate::window::WindowExec::new(
+            base,
+            group_checker,
+            v.window_func_descs.len(),
+            processor,
+            eval_ctx,
+        )))
+    }
+
+    // go: executorBuilder.buildShuffle L1 [M-CTX, M-PLAN]
+    async fn build_shuffle(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalShuffle,
+    ) -> Option<crate::shuffle::ShuffleExec> {
+        let killer = sctx.sql_killer();
+        let vars = sctx.get_session_vars();
+        let stmt_runtime_stats_coll = vars.stmt_ctx().runtime_stats_coll.as_ref().map(Arc::clone);
+        let enable_vec = vars.enable_vectorized_expression;
+        let err_ctx = vars.stmt_ctx().err_ctx();
+        let loc = vars.stmt_ctx().time_zone();
+        let base = new_base_executor(
+            vars,
+            &killer,
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        let concurrency = v.concurrency.max(1);
+        let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+
+        // 1. Initialize the splitters.
+        let mut splitters = Vec::with_capacity(v.by_item_arrays.len());
+        match v.splitter_type {
+            PartitionSplitterType::PartitionHashSplitterType => {
+                for by_items in &v.by_item_arrays {
+                    splitters.push(crate::shuffle::PartitionSplitter::Hash(
+                        crate::shuffle::build_partition_hash_splitter(
+                            concurrency,
+                            by_items.clone(),
+                            Arc::clone(&eval_ctx),
+                            err_ctx.clone(),
+                            Arc::clone(&loc),
+                            enable_vec,
+                        ),
+                    ));
+                }
+            }
+            PartitionSplitterType::PartitionRangeSplitterType => {
+                for by_items in &v.by_item_arrays {
+                    splitters.push(crate::shuffle::PartitionSplitter::Range(
+                        crate::shuffle::build_partition_range_splitter(
+                            Arc::clone(&eval_ctx),
+                            enable_vec,
+                            concurrency,
+                            by_items.clone(),
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 2. Initialize the data sources (build the data sources from physical plan to executors).
+        let mut data_sources = Vec::with_capacity(v.data_sources.len());
+        for ds in &v.data_sources {
+            let exec = Box::pin(self.build(sctx, Some(ds))).await;
+            if self.err.is_some() {
+                return None;
+            }
+            data_sources.push(exec?);
+        }
+
+        // 3. Initialize the workers.
+        let head = Arc::clone(&v.children()[0]);
+        let stubs: Vec<PhysicalShuffleReceiverStub> = {
+            let parts = sctx.get_plan_ctx();
+            let plan_ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+            v.data_sources
+                .iter()
+                .map(|ds| {
+                    let mut stub = PhysicalShuffleReceiverStub {
+                        data_source: Some(Arc::clone(ds)),
+                        ..PhysicalShuffleReceiverStub::default()
+                    }
+                    .init(
+                        &plan_ctx,
+                        ds.stats_info().map(Arc::clone),
+                        ds.query_block_offset(),
+                        Vec::new(),
+                    );
+                    stub.set_schema(ds.schema().clone());
+                    stub
+                })
+                .collect()
+        };
+        // Save stubs (without receiver handles) for `build_explain` (`EXPLAIN ANALYZE`) so the
+        // rendered `ShuffleReceiver_<id>` row uses the exact stub IDs recorded in RuntimeStatsColl.
+        self.shuffle_receiver_stubs.insert(
+            v.id(),
+            stubs
+                .iter()
+                .map(|s| Arc::new(s.clone()) as tidb_planner::PhysicalPlanRef)
+                .collect(),
+        );
+
+        let mut workers = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            let mut receiver_slots = Vec::with_capacity(v.data_sources.len());
+            let mut tail_to_stub: HashMap<i32, tidb_planner::PhysicalPlanRef> =
+                HashMap::with_capacity(v.data_sources.len());
+            let vars = sctx.get_session_vars();
+            for (j, ds) in v.data_sources.iter().enumerate() {
+                let slot: crate::shuffle::ReceiverChannelSlot =
+                    Arc::new(parking_lot::Mutex::new(None));
+                let recv_base = new_base_executor(
+                    vars,
+                    &killer,
+                    Some(ds.schema().clone()),
+                    stubs[j].id() as isize,
+                    Vec::new(),
+                );
+                let recv_exec =
+                    crate::shuffle::ShuffleReceiverExec::new(recv_base, Arc::clone(&slot));
+                let mut worker_stub = stubs[j].clone();
+                worker_stub.receiver = Some(Arc::new(parking_lot::Mutex::new(Some(recv_exec))));
+                tail_to_stub.insert(
+                    v.tails[j].id(),
+                    Arc::new(worker_stub) as tidb_planner::PhysicalPlanRef,
+                );
+                receiver_slots.push(slot);
+            }
+            let mut worker_head = Arc::clone(&head);
+            replace_shuffle_tails_with_stubs(&mut worker_head, &tail_to_stub);
+            let child_exec = Box::pin(self.build(sctx, Some(&worker_head))).await;
+            if self.err.is_some() {
+                return None;
+            }
+            workers.push(crate::shuffle::ShuffleWorker::new(
+                child_exec?,
+                receiver_slots,
+            ));
+        }
+
+        Some(crate::shuffle::ShuffleExec::new(
+            base,
+            concurrency,
+            splitters,
+            data_sources,
+            workers,
+            stmt_runtime_stats_coll,
+        ))
+    }
+
+    // go: executorBuilder.buildShuffleReceiverStub L1 [M-PLAN]
+    fn build_shuffle_receiver_stub(
+        &mut self,
+        v: &PhysicalShuffleReceiverStub,
+    ) -> Option<crate::shuffle::ShuffleReceiverExec> {
+        let Some(handle) = v.receiver.as_ref() else {
+            self.err = Some(Error::plain(
+                "PhysicalShuffleReceiverStub missing receiver handle".to_owned(),
+            ));
+            return None;
+        };
+        let Some(slot) = handle
+            .downcast_ref::<parking_lot::Mutex<Option<crate::shuffle::ShuffleReceiverExec>>>()
+        else {
+            self.err = Some(Error::plain(
+                "PhysicalShuffleReceiverStub receiver has unexpected type".to_owned(),
+            ));
+            return None;
+        };
+        let Some(exec) = slot.lock().take() else {
+            self.err = Some(Error::plain(
+                "PhysicalShuffleReceiverStub receiver already consumed".to_owned(),
+            ));
+            return None;
+        };
+        Some(exec)
     }
 
     /// `buildApply` (`pkg/executor/builder.go:2607-2699`).
@@ -1301,7 +1713,9 @@ impl ExecutorBuilder {
         let vars = sctx.get_session_vars_mut();
         let plan_ctx = parts.plan_ctx(vars);
         let mut v = v.clone();
-        if let Err(err) = v.apply_target_build_writes(&plan_ctx) {
+        if let Err(err) =
+            v.apply_target_build_writes_with_shuffle_stubs(&plan_ctx, &self.shuffle_receiver_stubs)
+        {
             self.err = Some(err);
             return None;
         }
@@ -3065,6 +3479,7 @@ impl ExecutorBuilder {
             data_reader_ts: ts,
             encounter_union_scan: self.encounter_union_scan,
             cte_storage_map: HashMap::new(),
+            shuffle_receiver_stubs: HashMap::new(),
         }
     }
 
