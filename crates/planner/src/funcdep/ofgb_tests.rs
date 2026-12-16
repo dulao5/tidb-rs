@@ -307,6 +307,8 @@ fn new_only_full_group_by_pass_and_error_cases() {
         "SELECT x.a, x.b FROM (SELECT a, b FROM t1 WHERE a = b UNION ALL SELECT a, b FROM t2 WHERE a = b) x GROUP BY x.a",
         "SELECT x.a, t2.b FROM (SELECT a, COUNT(*) c FROM t1 GROUP BY a) x JOIN t2 ON x.a = t2.a",
         "SELECT a FROM t1 GROUP BY a HAVING COUNT(b) > 0",
+        // MaxOneRow on no-GROUP-BY scalar aggregate projection (logical_plan_builder.go:1933-1951).
+        "SELECT z.y FROM (SELECT COUNT(*) x, SUM(a) y FROM t1) z GROUP BY z.x",
     ] {
         build_sql(&tables, sql, true)
             .unwrap_or_else(|e| panic!("expected ON to pass for `{sql}`, got: {e}"));
@@ -358,6 +360,24 @@ fn new_only_full_group_by_pass_and_error_cases() {
             "SELECT a, b FROM t1 GROUP BY a HAVING b > 0",
             "1055",
             "test.t1.b",
+        ),
+        // Error column choice: must report the first column outside the closure, not baseCols[0]
+        // (logical_plan_builder.go:1909-1916).
+        (
+            "SELECT a + b, COUNT(*) FROM t1 GROUP BY a",
+            "1055",
+            "'test.t1.b'",
+        ),
+        (
+            "SELECT b + a, COUNT(*) FROM t1 GROUP BY a",
+            "1055",
+            "'test.t1.b'",
+        ),
+        // Alias lookup quirk: proj.OutputNames() overwrites column name (logical_plan_builder.go:1918-1924).
+        (
+            "SELECT b AS bb, COUNT(*) FROM t1 GROUP BY a",
+            "1055",
+            "'test.t1.bb'",
         ),
     ] {
         let err =
