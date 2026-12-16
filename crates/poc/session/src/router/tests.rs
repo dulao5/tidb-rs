@@ -6991,28 +6991,25 @@ fn partitioned_router_pre_open_guards_fallback_and_strict() {
             "EXC.B",
             false,
         ),
-        (
-            "dynamic",
-            "EXPLAIN SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g = 5",
-            true,
-            "D09.12",
-            true,
-        ),
-        (
-            "dynamic",
-            "SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g = 5",
-            true,
-            "D09.12",
-            false,
-        ),
-        (
-            "dynamic",
-            "SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g > 5",
-            true,
-            "D09.12",
-            false,
-        ),
     ];
+
+    // PART5: Global index on partitioned tables now executes on Engine::New in dynamic mode
+    // (no longer blocked-by:D09.12).
+    for sql in [
+        "EXPLAIN SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g = 5",
+        "SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g = 5",
+        "SELECT * FROM t_part_global USE INDEX (idx_g) WHERE g > 5",
+    ] {
+        let (mut p, mut r) = make_router(NewStackMode::Strict);
+        r.new.session_mut().vars_mut().state.partition_prune_mode = "dynamic".to_owned();
+        r.new.session_mut().vars_mut().skip_missing_partition_stats = true;
+        let res = rt.block_on(r.query(&mut p, sql));
+        assert!(
+            res.is_ok(),
+            "strict global index `{sql}` should succeed on Engine::New, got: {res:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "strict `{sql}`");
+    }
 
     for &(prune_mode, sql, skip_missing, want_block, poc_rejects_syntax) in blocked_cases {
         // Strict mode: returns blocked error containing the block tag.

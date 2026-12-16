@@ -7,7 +7,7 @@
 //! `reorder_and_verify_table_task_rows`, `pushed_limit_counting_down`) live in
 //! [`crate::index_merge_core`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -159,6 +159,8 @@ struct IndexMergeShared {
     handle_cols: HandleCols,
     partition_table_mode: bool,
     pruned_partitions: Vec<Arc<dyn PhysicalTable>>,
+    has_global_index: bool,
+    partition_id_map: HashMap<i64, usize>,
     is_intersection: bool,
     by_items: Vec<ByItems>,
     pushed_limit: Option<PushedDownLimit>,
@@ -532,7 +534,12 @@ impl IndexMergeReaderExecutor {
 
             let mut tables: Vec<(i64, bool, usize)> =
                 Vec::with_capacity(self.pruned_partitions.len().max(1));
-            if self.partition_table_mode {
+            if is_idx_scan
+                && self.partition_table_mode
+                && self.indexes[i].as_ref().is_some_and(|idx| idx.global)
+            {
+                tables.push((self.table.meta().id, self.table.meta().is_common_handle, 0));
+            } else if self.partition_table_mode {
                 for (par_idx, p) in self.pruned_partitions.iter().enumerate() {
                     tables.push((p.get_physical_id(), p.meta().is_common_handle, par_idx));
                 }
@@ -641,6 +648,16 @@ impl IndexMergeReaderExecutor {
             handle_cols: self.handle_cols.clone(),
             partition_table_mode: self.partition_table_mode,
             pruned_partitions: self.pruned_partitions.clone(),
+            has_global_index: self.has_global_index,
+            partition_id_map: if self.has_global_index {
+                self.pruned_partitions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.get_physical_id(), i))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
             is_intersection: self.is_intersection,
             by_items: self.by_items.clone(),
             pushed_limit: self.pushed_limit,
@@ -1934,7 +1951,8 @@ async fn fetch_loop_intersection(
 ) {
     let start = Instant::now();
     let max_worker_cnt = shared.ctx.index_merge_intersection_concurrency;
-    let part_cnt = if shared.partition_table_mode {
+    // To avoid multi-threaded access to the handle map, use only one worker when a global index is present.
+    let part_cnt = if shared.partition_table_mode && !shared.has_global_index {
         shared.pruned_partitions.len()
     } else {
         1
@@ -1962,6 +1980,8 @@ async fn fetch_loop_intersection(
                 shared.partial_plans.len(),
                 shared.ctx.index_lookup_size,
                 Some(Arc::clone(&tracker)),
+                shared.has_global_index,
+                shared.partition_id_map.clone(),
             )
         })
         .collect();
@@ -1983,7 +2003,7 @@ async fn fetch_loop_intersection(
                 None => break,
             }
         };
-        let (handles, par_tbl_idx) = match msg {
+        let (handles, par_tbl_idx, task_partition_id) = match msg {
             FetchMsg::Err(err) => {
                 let _ = tracker.detach();
                 sync_result_err(ctx, &finished_rx, &result_tx, err).await;
@@ -1992,10 +2012,17 @@ async fn fetch_loop_intersection(
             FetchMsg::Batch {
                 handles,
                 par_tbl_idx,
+                partition_table,
                 ..
-            } => (handles, par_tbl_idx),
+            } => (
+                handles,
+                par_tbl_idx,
+                partition_table.as_ref().map(|p| p.get_physical_id()),
+            ),
         };
-        if let Err(err) = shards[par_tbl_idx % worker_cnt].add_task(par_tbl_idx, &handles) {
+        if let Err(err) =
+            shards[par_tbl_idx % worker_cnt].add_task(par_tbl_idx, task_partition_id, &handles)
+        {
             let _ = tracker.detach();
             sync_result_err(ctx, &finished_rx, &result_tx, err).await;
             return;
@@ -2723,7 +2750,8 @@ mod tests {
 
     #[tokio::test]
     async fn build_index_merge_reader_guards_do_not_mutate_state() {
-        // Guard 1: global index stops with blocked-by:D09.12 before mutating TelemetryInfo/StmtCtx.
+        // Guard 1: global index is no longer blocked-by:D09.12; missing InfoSchema table in
+        // minimal mock returns an error and rolls back TelemetryInfo/StmtCtx cleanly.
         {
             let mut sctx = MockSession::new(100);
             let tbl_info = test_table_with_two_indexes(100, true, false);
@@ -2756,7 +2784,7 @@ mod tests {
             let mut b = new_executor_builder(&sctx, None, Arc::clone(&ti));
             let res = b.build_index_merge_reader(&mut sctx, &im).await;
             assert!(res.is_none());
-            assert!(b.err.unwrap().to_string().contains("blocked-by:D09.12"));
+            assert!(!b.err.unwrap().to_string().contains("blocked-by:D09.12"));
             assert!(!ti.use_index_merge.load(Ordering::SeqCst));
             assert_eq!(sctx.get_session_vars().stmt_ctx().table_ids_len(), 0);
         }

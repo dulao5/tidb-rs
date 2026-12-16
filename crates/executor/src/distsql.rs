@@ -3882,7 +3882,8 @@ mod tests {
             assert_eq!(tidb_base::blocked::blocked_by(&err), Some("EXC.B"));
         }
 
-        // 2. Global index on partitioned table -> blocked-by:D09.12 (pre-mutation)
+        // 2. Global index on partitioned table is no longer blocked-by:D09.12; missing
+        //    physPlanPartInfo / PartitionedTable in minimal mock errors and rolls back cleanly.
         {
             let (tbl_orig, mut plan) =
                 make_index_table_and_plan(vec![int_range(1, 10)], vec![], vec![], &[0]);
@@ -3909,10 +3910,8 @@ mod tests {
             s.vars.stmt_ctx_mut().use_dynamic_prune_mode = true;
             let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
             assert!(b.build_index_reader(&mut s, &plan).await.is_none());
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D09.12")
-            );
+            let err = b.err.unwrap();
+            assert_ne!(tidb_base::blocked::blocked_by(&err), Some("D09.12"));
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
             assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
@@ -4867,7 +4866,8 @@ mod tests {
             assert_eq!(tidb_base::blocked::blocked_by(&err), Some("EXC.B"));
         }
 
-        // 2. Global index on partitioned table -> blocked-by:D09.12 (pre-mutation)
+        // 2. Global index on partitioned table is no longer blocked-by:D09.12; missing
+        //    physPlanPartInfo / PartitionedTable in minimal mock errors and rolls back cleanly.
         {
             let (tbl_orig, mut plan) = make_lookup_table_and_plan(true, false, false);
             let mut tbl = (*tbl_orig).clone();
@@ -4893,10 +4893,8 @@ mod tests {
             let ti = Arc::new(TelemetryInfo::default());
             let mut b = new_executor_builder(&s, None, Arc::clone(&ti));
             assert!(b.build_index_look_up_reader(&mut s, &plan).await.is_none());
-            assert_eq!(
-                tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D09.12")
-            );
+            let err = b.err.unwrap();
+            assert_ne!(tidb_base::blocked::blocked_by(&err), Some("D09.12"));
             assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
             assert!(s.vars.stmt_ctx().index_names().is_empty());
             assert!(s.vars.stmt_ctx().table_ids().is_empty());

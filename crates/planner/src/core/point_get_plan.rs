@@ -1266,23 +1266,15 @@ pub fn is_in_explicit_partitions(pi: Option<&PartitionInfo>, idx: isize, names: 
     false
 }
 
-/// Pre-`open()` guards for partitioned tables in `try_fast_plan` (A3 `PART3`):
-/// 1. Static pruning mode (`EXC.B`, B1);
-/// 2. Global index on partitioned table (`D09.12`).
-// glue: pre-open partitioned fast-plan guard (A3 PART3)
-fn check_partitioned_fast_plan(
-    ctx: &PlanCtx<'_>,
-    tbl_info: &TableInfo,
-    index_info: Option<&IndexInfo>,
-) -> Result<(), Error> {
+/// Pre-`open()` guard for partitioned tables in `try_fast_plan` (A3 `PART3` / `PART5`):
+/// Static pruning mode (`EXC.B`, B1).
+// glue: pre-open partitioned fast-plan guard (A3 PART3/PART5)
+fn check_partitioned_fast_plan(ctx: &PlanCtx<'_>, tbl_info: &TableInfo) -> Result<(), Error> {
     if tbl_info.get_partition_info().is_none() {
         return Ok(());
     }
     if !ctx.vars.is_dynamic_partition_prune_enabled() {
         return Err(blocked("EXC.B", "static partition pruning mode (B1)"));
-    }
-    if index_info.is_some_and(|i| i.global) {
-        return Err(blocked("D09.12", "global index on partitioned table"));
     }
     Ok(())
 }
@@ -1407,9 +1399,9 @@ pub fn try_fast_plan(
             }
             if let Some(ref plan) = p {
                 if let Some(pg) = plan.as_any().downcast_ref::<PointGetPlan>() {
-                    check_partitioned_fast_plan(ctx, &pg.tbl_info, pg.index_info.as_deref())?;
+                    check_partitioned_fast_plan(ctx, &pg.tbl_info)?;
                 } else if let Some(bpg) = plan.as_any().downcast_ref::<BatchPointGetPlan>() {
-                    check_partitioned_fast_plan(ctx, &bpg.tbl_info, bpg.index_info.as_deref())?;
+                    check_partitioned_fast_plan(ctx, &bpg.tbl_info)?;
                 }
             }
             Ok(p)
