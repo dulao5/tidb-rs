@@ -764,10 +764,9 @@ fn prepared_point_select_allocs_per_stmt_guardrail() {
     use tidb_privilege::cache::{Handle, MySQLPrivilege, UserRecord};
     use tidb_privilege::privileges::UserPrivileges;
 
-    // Standalone baseline on this PR (before #1161 lands) measures 663.0 allocs/stmt
-    // (~702 before this PR); 740.0 gives ~11.6% headroom and will be tightened to ~545
-    // once #1161 (VisitInfo Arc sharing + has_temporary_table fast path) merges.
-    const MAX_FALLBACK_POINT_SELECT_ALLOCS: f64 = 740.0;
+    // Combined post-#1161 + #1162 baseline measures 482.0 allocs/stmt (down from ~702 before
+    // #1161/#1162 and 663.0 on #1162 standalone); 540.0 gives ~12.0% headroom.
+    const MAX_FALLBACK_POINT_SELECT_ALLOCS: f64 = 540.0;
 
     let poc = BenchPoc::new();
     let mut r = make_router(NewStackMode::Fallback, &poc);
