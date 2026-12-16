@@ -134,6 +134,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zmisc4.go`.
         "misc4build" => super::cast_arith::exec("arbuild", p),
         "misc4prop" => Some(misc4_prop(p)),
+        // MISC5a (session/env info, FORMAT_BYTES/NANO_TIME, BENCHMARK, SQL digest & P1-1; D08.9),
+        // `govec/domains/cast_zmisc5a.go`.
+        "misc5abuild" => super::cast_arith::exec("arbuild", p),
+        "misc5aprop" => Some(misc5a_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -1135,4 +1139,376 @@ fn misc4_prop_grouping(p: &[Value]) -> Value {
     m.insert("row".into(), row);
     m.insert("vec".into(), vec);
     Value::Object(m)
+}
+
+// ---------------------------------------------------------------- MISC5a (D08.9 + P1-1)
+
+fn misc5a_prop(p: &[Value]) -> Value {
+    match p[0].as_str().unwrap() {
+        "info" => misc5a_prop_info(p),
+        "digest_decode" => misc5a_prop_digest_decode(p),
+        "digest_retriever" => misc5a_prop_digest_retriever(p),
+        other => panic!("misc5aprop: unknown kind {other}"),
+    }
+}
+
+fn misc5a_parse_str_map(v: &Value) -> std::collections::HashMap<String, String> {
+    v.as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, val)| (k.clone(), val.as_str().unwrap().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct Misc5aPrivChecker(Arc<std::sync::atomic::AtomicBool>);
+
+impl tidb_sessionctx::expropt::PrivilegeChecker for Misc5aPrivChecker {
+    fn request_verification(
+        &self,
+        _db: &str,
+        _table: &str,
+        _column: &str,
+        priv_: tidb_base::mysql::PrivilegeType,
+    ) -> bool {
+        if priv_ == tidb_base::mysql::ProcessPriv {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        } else {
+            true
+        }
+    }
+
+    fn request_dynamic_verification(&self, _priv_name: &str, _grantable: bool) -> bool {
+        true
+    }
+}
+
+struct Misc5aSqlExec {
+    local: std::collections::HashMap<String, String>,
+    global: std::collections::HashMap<String, String>,
+    err_msg: String,
+}
+
+impl tidb_sessionctx::expropt::SQLExecutor for Misc5aSqlExec {
+    fn exec_restricted_sql(
+        &self,
+        sql: &str,
+        args: &[String],
+    ) -> Result<Vec<Vec<String>>, tidb_base::Error> {
+        if !self.err_msg.is_empty() {
+            return Err(match self.err_msg.as_str() {
+                "deadline" => tidb_base::Error::plain("context deadline exceeded"),
+                "canceled" => tidb_base::Error::plain("context canceled"),
+                other => tidb_base::Error::plain(other.to_owned()),
+            });
+        }
+        let src = if sql.contains("cluster_statements_summary") {
+            &self.global
+        } else {
+            &self.local
+        };
+        let mut rows = Vec::new();
+        if !args.is_empty() {
+            for k in args {
+                if let Some(v) = src.get(k) {
+                    rows.push(vec![k.clone(), v.clone()]);
+                }
+            }
+        } else {
+            let mut keys: Vec<&String> = src.keys().collect();
+            keys.sort();
+            for k in keys {
+                rows.push(vec![k.clone(), src[k].clone()]);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+// "info": ["info", variant, fn, argsIn, ctxIn, colsIn, rowsIn, envSpec, withProps, doClone]
+fn misc5a_prop_info(p: &[Value]) -> Value {
+    let variant = p[1].as_i64().unwrap();
+    let fn_name = p[2].as_str().unwrap();
+    let env = p[7].as_array().unwrap();
+    let with_props = p[8].as_bool().unwrap();
+    let do_clone = p[9].as_bool().unwrap();
+
+    let current_db = env[0].as_str().unwrap().to_owned();
+    let last_found_rows = env[1].as_u64().unwrap();
+    let connection_id = env[2].as_u64().unwrap();
+    let prev_last_insert_id = env[3].as_u64().unwrap();
+    let prev_affected_rows = env[4].as_i64().unwrap();
+    let res_group_name = env[5].as_str().unwrap();
+    let has_hint_rg = env[6].as_bool().unwrap();
+    let hint_rg = env[7].as_str().unwrap();
+    let effective_rg = if has_hint_rg {
+        hint_rg.to_owned()
+    } else {
+        res_group_name.to_owned()
+    };
+    let is_ddl_owner = env[8].as_bool().unwrap();
+
+    let user = env[9].as_array().map(|ua| UserIdentity {
+        username: ua[0].as_str().unwrap().to_owned(),
+        hostname: ua[1].as_str().unwrap().to_owned(),
+        auth_username: ua[2].as_str().unwrap().to_owned(),
+        auth_hostname: ua[3].as_str().unwrap().to_owned(),
+        ..Default::default()
+    });
+    let roles: Vec<tidb_parser::auth::RoleIdentity> = env[10]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|r| {
+                    let ra = r.as_array().unwrap();
+                    tidb_parser::auth::RoleIdentity {
+                        username: ra[0].as_str().unwrap().to_owned(),
+                        hostname: ra[1].as_str().unwrap().to_owned(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let make_ctx = || {
+        let sv = Arc::new(
+            StaticExprSessionVars::with_defaults()
+                .with_last_found_rows(last_found_rows)
+                .with_connection_id(connection_id)
+                .with_prev_last_insert_id(prev_last_insert_id)
+                .with_prev_affected_rows(prev_affected_rows)
+                .with_hint_resource_group_name(effective_rg.clone()),
+        );
+        let mut opts = vec![es::with_current_db(current_db.clone())];
+        if with_props {
+            let u = user.clone();
+            let r = roles.clone();
+            opts.push(es::with_optional_property(vec![
+                Arc::new(new_session_vars_provider(Arc::clone(&sv) as _)),
+                Arc::new(CurrentUserPropProvider(Arc::new(move || {
+                    (u.clone(), r.clone())
+                }))),
+                Arc::new(tidb_sessionctx::expropt::DDLOwnerInfoProvider(Arc::new(
+                    move || is_ddl_owner,
+                ))),
+            ]));
+        }
+        let ctx = ctx_of_with(&p[4], opts, None);
+        (ctx, sv)
+    };
+
+    let (ctx_row, sv_row) = make_ctx();
+    let (ctx_vec, sv_vec) = make_ctx();
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[5], &p[6], &Value::Null);
+
+    let mut m = Map::new();
+    let mut built_args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[3]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            built_args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = built_args else {
+        return Value::Object(m);
+    };
+
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let res = match variant {
+                0 => new_function_base(&*ctx_row.0, fn_name, tp, args.clone()),
+                1 => new_function(&*ctx_row.0, fn_name, tp, args.clone()),
+                _ => new_function_try_fold(&*ctx_row.0, fn_name, tp, args.clone()),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    m.insert("lid_row".into(), json!(sv_row.last_insert_id()));
+    m.insert("lid_vec".into(), json!(sv_vec.last_insert_id()));
+    Value::Object(m)
+}
+
+// "digest_decode": ["digest_decode", variant, argsIn, ctxIn, colsIn, rowsIn, allowBuild, allowEval,
+//                   maxExecMs, localMap, globalMap, execErrMode, withProps, doClone]
+fn misc5a_prop_digest_decode(p: &[Value]) -> Value {
+    let variant = p[1].as_i64().unwrap();
+    let allow_build = p[6].as_bool().unwrap();
+    let allow_eval = p[7].as_bool().unwrap();
+    let max_exec_ms = p[8].as_u64().unwrap();
+    let local_map = misc5a_parse_str_map(&p[9]);
+    let global_map = misc5a_parse_str_map(&p[10]);
+    let exec_err_mode = p[11].as_str().unwrap().to_owned();
+    let with_props = p[12].as_bool().unwrap();
+    let do_clone = p[13].as_bool().unwrap();
+
+    let make_ctx = |allow: bool| {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(allow));
+        let mut opts = Vec::new();
+        if with_props {
+            let sv = Arc::new(
+                StaticExprSessionVars::with_defaults().with_max_execution_time(max_exec_ms),
+            );
+            let pc: Arc<dyn tidb_sessionctx::expropt::PrivilegeChecker> =
+                Arc::new(Misc5aPrivChecker(Arc::clone(&flag)));
+            let ex: Arc<dyn tidb_sessionctx::expropt::SQLExecutor> = Arc::new(Misc5aSqlExec {
+                local: local_map.clone(),
+                global: global_map.clone(),
+                err_msg: exec_err_mode.clone(),
+            });
+            opts.push(es::with_optional_property(vec![
+                Arc::new(new_session_vars_provider(sv)),
+                Arc::new(tidb_sessionctx::expropt::PrivilegeCheckerProvider(
+                    Arc::new(move || Arc::clone(&pc)),
+                )),
+                Arc::new(tidb_sessionctx::expropt::SQLExecutorPropProvider(Arc::new(
+                    move || Ok(Arc::clone(&ex)),
+                ))),
+            ]));
+        }
+        (ctx_of_with(&p[3], opts, None), flag)
+    };
+
+    let (ctx_row, flag_row) = make_ctx(allow_build);
+    let (ctx_vec, flag_vec) = make_ctx(allow_eval);
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[4], &p[5], &Value::Null);
+
+    let mut m = Map::new();
+    let mut built_args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            built_args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = built_args else {
+        return Value::Object(m);
+    };
+
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let name = tidb_expression::ast_funcs::TiDBDecodeSQLDigests;
+            let res = match variant {
+                0 => new_function_base(&*ctx_row.0, name, tp, args.clone()),
+                1 => new_function(&*ctx_row.0, name, tp, args.clone()),
+                _ => new_function_try_fold(&*ctx_row.0, name, tp, args.clone()),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+    flag_row.store(allow_eval, std::sync::atomic::Ordering::SeqCst);
+    flag_vec.store(allow_eval, std::sync::atomic::Ordering::SeqCst);
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    Value::Object(m)
+}
+
+// "digest_retriever": ["digest_retriever", mode, digests, localMap, globalMap, execErrMode]
+fn misc5a_prop_digest_retriever(p: &[Value]) -> Value {
+    let mode = p[1].as_str().unwrap();
+    let digests: Vec<String> = p[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let exec = Misc5aSqlExec {
+        local: misc5a_parse_str_map(&p[3]),
+        global: misc5a_parse_str_map(&p[4]),
+        err_msg: p[5].as_str().unwrap().to_owned(),
+    };
+    let mut r = tidb_expression::util::SQLDigestTextRetriever::new();
+    for d in digests {
+        r.sql_digests_map.insert(d, String::new());
+    }
+    let res = if mode == "local" {
+        r.retrieve_local(Some(&exec))
+    } else {
+        r.retrieve_global(Some(&exec))
+    };
+    let sorted_map: BTreeMap<String, String> = r.sql_digests_map.into_iter().collect();
+    json!({
+        "err": err_or_null(&res),
+        "map": sorted_map,
+    })
 }

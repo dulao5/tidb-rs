@@ -19,7 +19,14 @@ use crate::exprctx::{
 /// SQLExecutor is the interface for SQL executing in expression.
 /// We do not `sqlexec.SQLExecutor` to limit expression to use specified methods only.
 // glue: stand-in: D00.3, expropt.SQLExecutor (ExecRestrictedSQL comes with util/sqlexec)
-pub trait SQLExecutor: Send + Sync {}
+pub trait SQLExecutor: Send + Sync {
+    /// Restricted SQL execution bridge for `SQLDigestTextRetriever` (returns string rows until
+    /// `util/sqlexec` ports full `([]chunk.Row, []*resolve.ResultField)` in D00.3).
+    // glue: stand-in method for SQLExecutor.ExecRestrictedSQL
+    fn exec_restricted_sql(&self, _sql: &str, _args: &[String]) -> Result<Vec<Vec<String>>, Error> {
+        Err(Error::plain("ExecRestrictedSQL not implemented"))
+    }
+}
 
 /// A shared `expropt.SQLExecutor` interface value.
 pub type SQLExecutorRef = Arc<dyn SQLExecutor>;

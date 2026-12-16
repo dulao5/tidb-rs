@@ -27,13 +27,13 @@
 //!
 //! Optional properties (`NewEvalContext`): all nine Go registers are registered (Go code
 //! branches on whether a property exists). Backed: the InfoSchema, the store, the DDL owner
-//! (`false`: tidb-rs never takes part in the DDL owner election) and the privilege checker
-//! (this context; there is no privilege manager, so every check passes as in Go's
-//! nil-manager branch). Taking the other five returns a boundary error, so the statement
-//! falls back (spec §8.3): the current user (the Rust `SessionVars` has no `User` /
-//! `ActiveRoles`, D04.1), the session variables provider (D05.3 tasks P1-2), the advisory
-//! locks (the session's lock table, D05.3), the SQL executor (D00.3) and the sequence
-//! operator (D06.4).
+//! (`FIXED_PROPS.ddl_owner`, returning `false`: tidb-rs never takes part in the DDL owner
+//! election), the current user and active roles (`SessionVars::user` / `active_roles`), the
+//! privilege checker (delegated to the session's `PrivilegeManager`, allowing all checks when
+//! `None` as in Go's nil-manager branch), and the session variables provider (`SessionVars` via
+//! `ExprSessionVars`). Taking the other three returns a boundary error so the statement falls
+//! back (spec §8.3): advisory locks (the session's lock table, D05.3), the restricted SQL
+//! executor (D00.3), and the sequence operator (D06.4).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -48,19 +48,21 @@ use tidb_base::gostd::time::{Location, Time};
 use tidb_base::mysql::{PrivilegeType, SQLMode};
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
+use tidb_parser::auth::{RoleIdentity, UserIdentity};
+use tidb_privilege::PrivilegeManagerRef;
 use tidb_sessionctx::errctx;
 use tidb_sessionctx::exprctx::{
     BuildContext, EvalContext as EvalContextTrait, EvalContextRef, ExprContext as ExprContextTrait,
-    MysqlRngRef, OptPropAdvisoryLock, OptPropCurrentUser, OptionalEvalPropKey,
-    OptionalEvalPropKeySet, OptionalEvalPropProviderRef, ParamValues, StaticConvertibleEvalContext,
+    MysqlRngRef, OptPropAdvisoryLock, OptionalEvalPropKey, OptionalEvalPropKeySet,
+    OptionalEvalPropProviderRef, ParamValues, StaticConvertibleEvalContext,
     StaticConvertibleEvalContextRef, StaticConvertibleExprContext, WarnHandlerRef,
     err_param_index_exceed_param_counts,
 };
 use tidb_sessionctx::expropt::{
-    BlockedPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef, InfoSchemaPropProvider,
-    KVStorePropProvider, MetaOnlyInfoSchema, MetaOnlyInfoSchemaRef, OptionalEvalPropProviders,
-    PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef,
-    SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
+    BlockedPropProvider, CurrentUserPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef,
+    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchema, MetaOnlyInfoSchemaRef,
+    OptionalEvalPropProviders, PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider,
+    SQLExecutorRef, SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{
@@ -134,6 +136,12 @@ pub struct SessionView {
     windowing_use_high_precision: bool,
     group_concat_max_len: u64,
     connection_id: u64,
+    last_found_rows: u64,
+    max_execution_time: u64,
+    hint_resource_group_name: String,
+    user: Option<UserIdentity>,
+    active_roles: Vec<RoleIdentity>,
+    privilege_manager: Option<PrivilegeManagerRef>,
     /// The session's `timestamp` variable when it is set (`SET timestamp = ...`); `None` is
     /// the default, whose value is the current time.
     timestamp: Option<String>,
@@ -196,11 +204,13 @@ impl SessionView {
             info_schema,
             domain_info_schema,
             killer,
+            None,
         )
     }
 
     /// Hot-path constructor sharing pre-interned `current_db` and optional `readonly_user_vars`.
     // glue: zero-clone SessionView constructor for SessCtx hot path
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_shared(
         vars: &SessionVars,
         current_db: Arc<str>,
@@ -209,6 +219,7 @@ impl SessionView {
         info_schema: InfoSchemaRef,
         domain_info_schema: InfoSchemaRef,
         killer: Arc<SqlKiller>,
+        privilege_manager: Option<PrivilegeManagerRef>,
     ) -> SessionView {
         let sc = vars.stmt_ctx();
         let timestamp = vars
@@ -224,6 +235,11 @@ impl SessionView {
             None => Cow::Borrowed(""),
         };
         let (cs, coll) = vars.get_charset_info_ref();
+        let hint_resource_group_name = if sc.stmt_hints.has_resource_group {
+            sc.stmt_hints.resource_group.clone()
+        } else {
+            sc.resource_group_name.clone()
+        };
         SessionView {
             sql_mode: SQLMode(vars.sql_mode),
             current_db,
@@ -245,6 +261,12 @@ impl SessionView {
             windowing_use_high_precision: vars.windowing_use_high_precision,
             group_concat_max_len: vars.group_concat_max_len,
             connection_id: vars.connection_id,
+            last_found_rows: vars.last_found_rows,
+            max_execution_time: vars.get_max_execution_time(),
+            hint_resource_group_name,
+            user: vars.user.clone(),
+            active_roles: vars.active_roles.clone(),
+            privilege_manager,
             timestamp,
             readonly_user_vars,
             ctx_id: sc.ctx_id(),
@@ -282,6 +304,7 @@ impl SessionView {
         vars: &SessionVars,
         info_schema: &InfoSchemaRef,
         domain_info_schema: &InfoSchemaRef,
+        privilege_manager: Option<&PrivilegeManagerRef>,
     ) -> bool {
         // Exhaustive destructure (intentionally no `..`) so any newly added `SessionView`
         // field fails to compile here until it is either checked below or explicitly classified
@@ -301,6 +324,12 @@ impl SessionView {
             windowing_use_high_precision,
             group_concat_max_len,
             connection_id,
+            last_found_rows,
+            max_execution_time,
+            hint_resource_group_name,
+            user,
+            active_roles,
+            privilege_manager: view_privilege_manager,
             timestamp,
             readonly_user_vars,
             ctx_id,
@@ -332,10 +361,21 @@ impl SessionView {
         } = self;
 
         let sc = vars.stmt_ctx();
+        let live_rg = if sc.stmt_hints.has_resource_group {
+            sc.stmt_hints.resource_group.as_str()
+        } else {
+            sc.resource_group_name.as_str()
+        };
+        let pm_matches = match (view_privilege_manager, privilege_manager) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
         if *ctx_id != sc.ctx_id()
             || *tidb_current_ts != vars.state.txn_ctx.start_ts
             || !Arc::ptr_eq(view_info_schema, info_schema)
             || !Arc::ptr_eq(view_domain_info_schema, domain_info_schema)
+            || !pm_matches
             || readonly_user_vars.is_some()
             || *sql_mode != SQLMode(vars.sql_mode)
             || current_db.as_ref() != vars.current_db
@@ -348,6 +388,11 @@ impl SessionView {
             || *windowing_use_high_precision != vars.windowing_use_high_precision
             || *group_concat_max_len != vars.group_concat_max_len
             || *connection_id != vars.connection_id
+            || *last_found_rows != vars.last_found_rows
+            || *max_execution_time != vars.get_max_execution_time()
+            || hint_resource_group_name.as_str() != live_rg
+            || user != &vars.user
+            || active_roles != &vars.active_roles
             || *in_show_warning != sc.in_show_warning
             || *prev_last_insert_id != sc.prev_last_insert_id
             || *prev_affected_rows != sc.prev_affected_rows
@@ -489,9 +534,30 @@ impl ExprSessionVars for SessionView {
         self.mem_tracker.clone()
     }
 
-    // glue: N2 narrow interface over SessionView (read-only compute node has no CurrInsertValues)
+    // glue: N2 narrow interface over SessionView (read-only compute node has no CurrInsertValues;
+    // the DML write path / block X `INSERT ... ON DUPLICATE KEY UPDATE` executor would wire this)
     fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
         None
+    }
+
+    // glue: N2 narrow interface over SessionView (for ConnectionID)
+    fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
+    // glue: N2 narrow interface over SessionView (for LastFoundRows)
+    fn last_found_rows(&self) -> u64 {
+        self.last_found_rows
+    }
+
+    // glue: N2 narrow interface over SessionView (for CURRENT_RESOURCE_GROUP)
+    fn hint_resource_group_name(&self) -> String {
+        self.hint_resource_group_name.clone()
+    }
+
+    // glue: N2 narrow interface over SessionView (for GetMaxExecutionTime)
+    fn max_execution_time(&self) -> u64 {
+        self.max_execution_time
     }
 }
 
@@ -715,38 +781,54 @@ fn new_eval_context_with_kv_store_prop(
         props: OptionalEvalPropProviders::default(),
     };
     // set all optional properties
-    ctx.set_optional_prop(Arc::clone(&fixed.current_user));
+    ctx.set_optional_prop(Arc::new(current_user_prop(Arc::clone(&sctx))));
     ctx.set_optional_prop(Arc::new(new_session_vars_provider(
         Arc::clone(&sctx) as ExprSessionVarsRef
     )));
-    ctx.set_optional_prop(Arc::new(info_schema_prop(sctx)));
+    ctx.set_optional_prop(Arc::new(info_schema_prop(Arc::clone(&sctx))));
     ctx.set_optional_prop(kv_store_prop);
     ctx.set_optional_prop(Arc::clone(&fixed.sql_executor));
     ctx.set_optional_prop(Arc::clone(&fixed.sequence_operator));
     ctx.set_optional_prop(Arc::clone(&fixed.advisory_lock));
     ctx.set_optional_prop(Arc::clone(&fixed.ddl_owner));
-    ctx.set_optional_prop(Arc::clone(&fixed.privilege_checker));
+    let priv_checker: Arc<dyn PrivilegeChecker> = Arc::new(SessionPrivilegeChecker(sctx));
+    ctx.set_optional_prop(Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+        Arc::clone(&priv_checker)
+    }))));
     Arc::new(ctx)
 }
 
-/// Stateless nil-manager privilege checker shared in `FIXED_PROPS` (matches `EvalContext`'s
-/// `PrivilegeChecker` impl until D04.1 binds a per-session privilege manager here).
-// glue: stateless PrivilegeChecker for FIXED_PROPS (leaves FIXED_PROPS when D04.1 wires EvalContext privs)
-struct AllowAllPrivilegeChecker;
+/// Per-session `PrivilegeChecker` backed by [`SessionView`]'s `privilege_manager` and
+/// `active_roles` (matches Go `EvalContext.RequestVerification` / `RequestDynamicVerification`
+/// without creating an `Arc` cycle between `EvalContext` and its optional prop providers).
+// glue: per-session PrivilegeChecker backed by SessionView (no Arc cycle)
+struct SessionPrivilegeChecker(Arc<SessionView>);
 
-impl PrivilegeChecker for AllowAllPrivilegeChecker {
+impl PrivilegeChecker for SessionPrivilegeChecker {
+    // glue: delegates to SessionView privilege_manager / active_roles (matches EvalContext.RequestVerification)
     fn request_verification(
         &self,
-        _db: &str,
-        _table: &str,
-        _column: &str,
-        _priv: PrivilegeType,
+        db: &str,
+        table: &str,
+        column: &str,
+        priv_: PrivilegeType,
     ) -> bool {
-        true
+        match &self.0.privilege_manager {
+            Some(checker) => {
+                checker.request_verification(&self.0.active_roles, db, table, column, priv_)
+            }
+            None => true,
+        }
     }
 
-    fn request_dynamic_verification(&self, _priv_name: &str, _grantable: bool) -> bool {
-        true
+    // glue: delegates to SessionView privilege_manager / active_roles (matches EvalContext.RequestDynamicVerification)
+    fn request_dynamic_verification(&self, priv_name: &str, grantable: bool) -> bool {
+        match &self.0.privilege_manager {
+            Some(checker) => {
+                checker.request_dynamic_verification(&self.0.active_roles, priv_name, grantable)
+            }
+            None => true,
+        }
     }
 }
 
@@ -754,40 +836,30 @@ impl PrivilegeChecker for AllowAllPrivilegeChecker {
 /// shared by every context (Go builds them once per session, with its `ExprContext`; the
 /// session's context is built per use here, N2, so they would be allocated for every use).
 ///
-/// Five of them are boundary/nil-manager stubs and stateless only because of that: when one
-/// is ported (the current user / privilege checker, D04.1; advisory locks, D05.3; the
-/// restricted SQL executor, D00.3; sequences, D06.4), it reads the session and must move out
-/// of this shared set (built per context, per session as in Go). Only the DDL owner answer
-/// (always false on tidb-rs) stays shared.
+/// Three of them are boundary stubs and stateless only because of that: when one is ported
+/// (advisory locks, D05.3; the restricted SQL executor, D00.3; sequences, D06.4), it reads
+/// the session and must move out of this shared set (built per context, per session as in
+/// Go). Only the DDL owner answer (always false on tidb-rs) stays shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
 struct FixedProps {
-    current_user: OptionalEvalPropProviderRef,
     sql_executor: OptionalEvalPropProviderRef,
     sequence_operator: OptionalEvalPropProviderRef,
     advisory_lock: OptionalEvalPropProviderRef,
     ddl_owner: OptionalEvalPropProviderRef,
-    privilege_checker: OptionalEvalPropProviderRef,
 }
 
-static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| {
-    let allow_all: Arc<dyn PrivilegeChecker> = Arc::new(AllowAllPrivilegeChecker);
-    FixedProps {
-        current_user: Arc::new(current_user_prop()),
-        sql_executor: Arc::new(sql_executor_prop()),
-        sequence_operator: Arc::new(sequence_operator_prop()),
-        // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not
-        // ported; the property exists, taking it is a boundary.
-        // glue: blocked-by:D05.3 (the session's advisory locks, GET_LOCK / RELEASE_LOCK)
-        advisory_lock: Arc::new(BlockedPropProvider::new(
-            OptPropAdvisoryLock,
-            "D05.3",
-            "advisory locks (the session's lock table, GET_LOCK / RELEASE_LOCK)",
-        )),
-        ddl_owner: Arc::new(DDLOwnerInfoProvider(Arc::new(is_ddl_owner))),
-        privilege_checker: Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
-            Arc::clone(&allow_all)
-        }))),
-    }
+static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| FixedProps {
+    sql_executor: Arc::new(sql_executor_prop()),
+    sequence_operator: Arc::new(sequence_operator_prop()),
+    // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not
+    // ported; the property exists, taking it is a boundary.
+    // glue: blocked-by:D05.3 (the session's advisory locks, GET_LOCK / RELEASE_LOCK)
+    advisory_lock: Arc::new(BlockedPropProvider::new(
+        OptPropAdvisoryLock,
+        "D05.3",
+        "advisory locks (the session's lock table, GET_LOCK / RELEASE_LOCK)",
+    )),
+    ddl_owner: Arc::new(DDLOwnerInfoProvider(Arc::new(is_ddl_owner))),
 });
 
 /// `sctx.IsDDLOwner`: tidb-rs never takes part in the DDL owner election (DDL runs on Go
@@ -972,28 +1044,31 @@ impl EvalContextTrait for EvalContext {
 
 impl PrivilegeChecker for EvalContext {
     /// RequestVerification verifies user privilege
-    ///
-    /// `privilege.GetPrivilegeManager(ctx.sctx)` is nil: tidb-rs has no privilege manager
-    /// (D04.1, VS1 plan §3.2), so Go's nil branch is taken.
     // go: EvalContext.RequestVerification L1
     fn request_verification(
         &self,
-        _db: &str,
-        _table: &str,
-        _column: &str,
-        _priv: PrivilegeType,
+        db: &str,
+        table: &str,
+        column: &str,
+        priv_: PrivilegeType,
     ) -> bool {
-        // checker == nil
-        true
+        match &self.sctx.privilege_manager {
+            Some(checker) => {
+                checker.request_verification(&self.sctx.active_roles, db, table, column, priv_)
+            }
+            None => true,
+        }
     }
 
     /// RequestDynamicVerification verifies user privilege for a DYNAMIC privilege.
-    ///
-    /// No privilege manager, as [`PrivilegeChecker::request_verification`].
     // go: EvalContext.RequestDynamicVerification L1
-    fn request_dynamic_verification(&self, _priv_name: &str, _grantable: bool) -> bool {
-        // checker == nil
-        true
+    fn request_dynamic_verification(&self, priv_name: &str, grantable: bool) -> bool {
+        match &self.sctx.privilege_manager {
+            Some(checker) => {
+                checker.request_dynamic_verification(&self.sctx.active_roles, priv_name, grantable)
+            }
+            None => true,
+        }
     }
 }
 
@@ -1061,16 +1136,13 @@ fn get_stmt_timestamp(ctx: Option<&SessionView>) -> Result<Time, Error> {
     ))
 }
 
-/// `currentUserProp`: the session's `User` and `ActiveRoles`, which the Rust `SessionVars`
-/// does not have (the privilege block D04.1; VS1 plan §3.2: the PoC's single user). The
-/// property exists; taking it is a boundary (spec §8.3).
-// glue: stub of currentUserProp, blocked-by:D04.1 (SessionVars.User / ActiveRoles)
-fn current_user_prop() -> BlockedPropProvider {
-    BlockedPropProvider::new(
-        OptPropCurrentUser,
-        "D04.1",
-        "the current user of the session (SessionVars.User / ActiveRoles)",
-    )
+/// `currentUserProp`: provides `SessionVars.User` and `SessionVars.ActiveRoles` from
+/// [`SessionView`].
+// go: currentUserProp L1
+fn current_user_prop(sctx: Arc<SessionView>) -> CurrentUserPropProvider {
+    CurrentUserPropProvider(Arc::new(move || {
+        (sctx.user.clone(), sctx.active_roles.clone())
+    }))
 }
 
 /// The InfoSchema as `infoschema/context.MetaOnlyInfoSchema` (the stand-in interface has

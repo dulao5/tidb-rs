@@ -719,8 +719,8 @@ fn pb_dump(e: &Expr) -> Value {
     }
 }
 
-/// The blocks whose signatures are boundary stubs of getSignatureByPB.
-const STUB_BLOCKS: [&str; 1] = ["(D08.9)"];
+/// The blocks whose signatures are boundary stubs of getSignatureByPB (all 559 PB codes ported as of D08.9 MISC5a).
+const STUB_BLOCKS: [&str; 0] = [];
 
 /// The field types of the recipe columns (the `pbtps` record).
 static TPS: Mutex<Vec<Value>> = Mutex::new(Vec::new());

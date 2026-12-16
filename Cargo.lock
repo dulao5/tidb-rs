@@ -4207,6 +4207,7 @@ dependencies = [
  "tidb-codec",
  "tidb-expression-macros",
  "tidb-kv",
+ "tidb-log",
  "tidb-memory",
  "tidb-model",
  "tidb-parser",

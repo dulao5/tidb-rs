@@ -426,17 +426,15 @@ impl Factory {
                     Arc::clone(&ctrl.process_info),
                 );
                 ns.set_ddl_owner_fn(self.shared.sync.as_ref().map(|s| s.ddl_owner_fn()));
-                if let Some(pm) = privilege_manager {
-                    ns.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
-                        username: info.user.clone(),
-                        hostname: host.to_owned(),
-                        auth_username: auth_user,
-                        auth_hostname: auth_host,
-                        ..Default::default()
-                    });
-                    ns.vars_mut().active_roles = active_roles;
-                    ns.set_privilege_manager(Some(pm));
-                }
+                bind_new_session_identity(
+                    ns,
+                    &info.user,
+                    host,
+                    auth_user,
+                    auth_host,
+                    active_roles,
+                    privilege_manager,
+                );
             }
             let mut r = Router::new(self.new_stack, new, &state.poc_values());
             r.set_connection_id(state.connection_id);
@@ -449,6 +447,32 @@ impl Factory {
             None
         };
         Ok(Session { state, router })
+    }
+}
+
+/// Copies authenticated user identity and active roles onto the new-stack session unconditionally
+/// (even when no cluster `PrivilegeManager` is loaded), then attaches `privilege_manager` if
+/// present. Without setting `user` unconditionally, `USER()` / `CURRENT_USER()` fail with
+/// `"Missing session variable when eval builtin"` when privileges are disabled.
+pub(crate) fn bind_new_session_identity(
+    ns: &mut tidb_session::Session,
+    username: &str,
+    hostname: &str,
+    auth_username: String,
+    auth_hostname: String,
+    active_roles: Vec<tidb_parser::auth::RoleIdentity>,
+    privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
+) {
+    ns.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: username.to_owned(),
+        hostname: hostname.to_owned(),
+        auth_username,
+        auth_hostname,
+        ..Default::default()
+    });
+    ns.vars_mut().active_roles = active_roles;
+    if let Some(pm) = privilege_manager {
+        ns.set_privilege_manager(Some(pm));
     }
 }
 

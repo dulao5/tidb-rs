@@ -5268,6 +5268,18 @@ fn misc2b_sleep_kill_short_circuit_and_reset() {
         fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
             None
         }
+        fn connection_id(&self) -> u64 {
+            0
+        }
+        fn last_found_rows(&self) -> u64 {
+            0
+        }
+        fn hint_resource_group_name(&self) -> String {
+            String::new()
+        }
+        fn max_execution_time(&self) -> u64 {
+            0
+        }
     }
 
     // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
@@ -7178,4 +7190,339 @@ fn misc4_values_and_grouping_direct_vec() {
         (0..4).map(|i| gcol.get_int64(i)).collect::<Vec<_>>(),
         vec![3, 1, 2, 0]
     );
+}
+
+#[test]
+fn misc5a_sql_digest_text_retriever_mock_and_batch_paths() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tidb_expression::util::SQLDigestTextRetriever;
+    use tidb_sessionctx::expropt::SQLExecutor;
+
+    // 1. Mock local + global retrieval (`run_mock_query`, `retrieve_local`, `retrieve_global`).
+    let mut r = SQLDigestTextRetriever::new();
+    r.mock_local_data = Some(HashMap::from([
+        ("d1".to_owned(), "select ?".to_owned()),
+        ("d2".to_owned(), "select ? + ?".to_owned()),
+    ]));
+    r.mock_global_data = Some(HashMap::from([(
+        "d3".to_owned(),
+        "select * from t".to_owned(),
+    )]));
+    r.sql_digests_map.insert("d1".to_owned(), String::new());
+    r.sql_digests_map.insert("d3".to_owned(), String::new());
+    r.sql_digests_map.insert("d4".to_owned(), String::new());
+    r.retrieve_global(None).unwrap();
+    assert_eq!(r.sql_digests_map["d1"], "select ?");
+    assert_eq!(r.sql_digests_map["d3"], "select * from t");
+    assert_eq!(r.sql_digests_map["d4"], "");
+
+    // 2. Exceeding fetch_all_limit runs full query without WHERE IN (...).
+    struct RecordingExec(Mutex<Vec<(String, Vec<String>)>>);
+    impl SQLExecutor for RecordingExec {
+        fn exec_restricted_sql(
+            &self,
+            sql: &str,
+            args: &[String],
+        ) -> Result<Vec<Vec<String>>, tidb_base::Error> {
+            self.0.lock().unwrap().push((sql.to_owned(), args.to_vec()));
+            if sql.contains("cluster_statements_summary") {
+                Ok(vec![vec!["k2".to_owned(), "global sql".to_owned()]])
+            } else {
+                Ok(vec![vec!["k1".to_owned(), "local sql".to_owned()]])
+            }
+        }
+    }
+    let exec = RecordingExec(Mutex::new(Vec::new()));
+    let mut r2 = SQLDigestTextRetriever::new();
+    r2.fetch_all_limit = 1;
+    r2.sql_digests_map.insert("k1".to_owned(), String::new());
+    r2.sql_digests_map.insert("k2".to_owned(), String::new());
+    r2.retrieve_global(Some(&exec)).unwrap();
+    assert_eq!(r2.sql_digests_map["k1"], "local sql");
+    assert_eq!(r2.sql_digests_map["k2"], "global sql");
+    let calls = exec.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[0].0.contains("where digest in"));
+    assert!(calls[0].1.is_empty());
+    assert!(calls[1].0.contains("cluster_statements_summary"));
+    assert!(calls[1].1.is_empty());
+}
+
+#[test]
+fn misc5a_benchmark_last_insert_id_and_decode_sql_digests() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_base::mysql::{
+        PrivilegeType, ProcessPriv, TypeLonglong, TypeTiDBVectorFloat32, TypeUnspecified,
+        TypeVarchar,
+    };
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs;
+    use tidb_expression::column::Column as ExprColumn;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::eval::rt;
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_sessionctx::expropt::{
+        PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutor, SQLExecutorPropProvider,
+        StaticExprSessionVars, new_session_vars_provider,
+    };
+    use tidb_sessionctx::exprstatic::{
+        new_eval_context, new_expr_context, with_eval_ctx, with_optional_property,
+    };
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    // 1. BENCHMARK dynamic vectorized() (`const > 0` => true; `const == 0` / non-const => false).
+    let ev = new_eval_context(vec![]);
+    let ctx = new_expr_context(vec![with_eval_ctx(Arc::clone(&ev))]);
+    let int_ft = new_field_type(TypeLonglong);
+    let c3 = Expr::Constant(Constant::new(new_int_datum(3), int_ft.clone())).into_ref();
+    let c0 = Expr::Constant(Constant::new(new_int_datum(0), int_ft.clone())).into_ref();
+    let col0 = Expr::Column(ExprColumn {
+        index: 0,
+        ret_type: Arc::new(int_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let bm_pos = new_function(
+        &*ctx,
+        ast_funcs::Benchmark,
+        new_field_type(TypeUnspecified),
+        vec![c3, col0.clone()],
+    )
+    .unwrap();
+    assert!(bm_pos.vectorized());
+    let bm_zero = new_function(
+        &*ctx,
+        ast_funcs::Benchmark,
+        new_field_type(TypeUnspecified),
+        vec![c0.clone(), col0.clone()],
+    )
+    .unwrap();
+    assert!(!bm_zero.vectorized());
+    let bm_col = new_function(
+        &*ctx,
+        ast_funcs::Benchmark,
+        new_field_type(TypeUnspecified),
+        vec![col0.clone(), col0.clone()],
+    )
+    .unwrap();
+    assert!(!bm_col.vectorized());
+    // Unsupported EvalType (ETVectorFloat32) still errors even when loop_count == 0 (Go parity).
+    let vec_col = Expr::Column(ExprColumn {
+        index: 0,
+        ret_type: Arc::new(new_field_type(TypeTiDBVectorFloat32)),
+        ..Default::default()
+    })
+    .into_ref();
+    let bm_vec_err = new_function(
+        &*ctx,
+        ast_funcs::Benchmark,
+        new_field_type(TypeUnspecified),
+        vec![c0, vec_col],
+    )
+    .unwrap();
+    let st = EvalState::new();
+    let mut rpn = tidb_expression::eval::RpnState::default();
+    let mut vchk = new_chunk_with_capacity(&[new_field_type(TypeTiDBVectorFloat32)], 1);
+    vchk.append_null(0);
+    let mut out = rt::empty_column();
+    let err = eval_expr(
+        &*ev,
+        &st,
+        &mut rpn,
+        false,
+        &bm_vec_err,
+        tidb_parser::types::ETInt,
+        &vchk,
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(String::from_utf8_lossy(&err.error()).contains("is not supported for BENCHMARK()"));
+
+    // 2. LAST_INSERT_ID(expr) vec reverse-scan writes the last non-NULL row value.
+    let sv = Arc::new(StaticExprSessionVars::with_defaults());
+    let ev_sv = new_eval_context(vec![with_optional_property(vec![Arc::new(
+        new_session_vars_provider(Arc::clone(&sv) as _),
+    )])]);
+    let ctx_sv = new_expr_context(vec![with_eval_ctx(Arc::clone(&ev_sv))]);
+    let lid = new_function(
+        &*ctx_sv,
+        ast_funcs::LastInsertId,
+        new_field_type(TypeUnspecified),
+        vec![col0],
+    )
+    .unwrap();
+    let mut ichk = new_chunk_with_capacity(&[int_ft], 4);
+    ichk.append_int64(0, 11);
+    ichk.append_null(0);
+    ichk.append_int64(0, 42);
+    ichk.append_null(0);
+    let mut iout = rt::empty_column();
+    eval_expr(
+        &*ev_sv,
+        &st,
+        &mut rpn,
+        true,
+        &lid,
+        tidb_parser::types::ETInt,
+        &ichk,
+        &mut iout,
+    )
+    .unwrap();
+    assert_eq!(sv.last_insert_id(), 42);
+
+    // 3. TIDB_DECODE_SQL_DIGESTS: ProcessPriv denied at build & eval, raw byte UTF-8 truncation,
+    //    and HTML escaping via gostd::json.
+    struct TogglePriv(Arc<AtomicBool>);
+    impl PrivilegeChecker for TogglePriv {
+        fn request_verification(&self, _: &str, _: &str, _: &str, p: PrivilegeType) -> bool {
+            if p == ProcessPriv {
+                self.0.load(Ordering::SeqCst)
+            } else {
+                true
+            }
+        }
+        fn request_dynamic_verification(&self, _: &str, _: bool) -> bool {
+            true
+        }
+    }
+    struct MockExec;
+    impl SQLExecutor for MockExec {
+        fn exec_restricted_sql(
+            &self,
+            _sql: &str,
+            _args: &[String],
+        ) -> Result<Vec<Vec<String>>, tidb_base::Error> {
+            Ok(vec![vec![
+                "d1".to_owned(),
+                "select '你好' where a < b & c > d".to_owned(),
+            ]])
+        }
+    }
+    let allow = Arc::new(AtomicBool::new(false));
+    let priv_c: Arc<dyn PrivilegeChecker> = Arc::new(TogglePriv(Arc::clone(&allow)));
+    let exec: Arc<dyn SQLExecutor> = Arc::new(MockExec);
+    let ev_p = new_eval_context(vec![with_optional_property(vec![
+        Arc::new(new_session_vars_provider(Arc::new(
+            StaticExprSessionVars::with_defaults(),
+        ))),
+        Arc::new(PrivilegeCheckerProvider(Arc::new({
+            let pc = Arc::clone(&priv_c);
+            move || Arc::clone(&pc)
+        }))),
+        Arc::new(SQLExecutorPropProvider(Arc::new({
+            let ex = Arc::clone(&exec);
+            move || Ok(Arc::clone(&ex))
+        }))),
+    ])]);
+    let ctx_p = new_expr_context(vec![with_eval_ctx(Arc::clone(&ev_p))]);
+    let str_ft = new_field_type(TypeVarchar);
+    let str_col = Expr::Column(ExprColumn {
+        index: 0,
+        ret_type: Arc::new(str_ft.clone()),
+        ..Default::default()
+    })
+    .into_ref();
+    let trunc_c = Expr::Constant(Constant::new(
+        new_int_datum(10),
+        new_field_type(TypeLonglong),
+    ))
+    .into_ref();
+    // Denied at getFunction -> errno 1227.
+    let err = new_function(
+        &*ctx_p,
+        ast_funcs::TiDBDecodeSQLDigests,
+        new_field_type(TypeUnspecified),
+        vec![str_col.clone()],
+    )
+    .unwrap_err();
+    assert!(String::from_utf8_lossy(&err.error()).contains("1227"));
+    // Allowed at build, then revoked before eval -> errno 1227 at eval.
+    allow.store(true, Ordering::SeqCst);
+    let dec = new_function(
+        &*ctx_p,
+        ast_funcs::TiDBDecodeSQLDigests,
+        new_field_type(TypeUnspecified),
+        vec![str_col.clone(), trunc_c],
+    )
+    .unwrap();
+    let mut schk = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 1);
+    schk.append_string(0, br#"["d1", null]"#);
+    allow.store(false, Ordering::SeqCst);
+    let err = eval_expr(
+        &*ev_p,
+        &st,
+        &mut rpn,
+        false,
+        &dec,
+        tidb_parser::types::ETString,
+        &schk,
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(String::from_utf8_lossy(&err.error()).contains("1227"));
+    // Allowed at eval: byte-offset 10 cuts mid-UTF-8 of '你' -> no panic, lossy \uFFFD + "..." + JSON array.
+    allow.store(true, Ordering::SeqCst);
+    eval_expr(
+        &*ev_p,
+        &st,
+        &mut rpn,
+        false,
+        &dec,
+        tidb_parser::types::ETString,
+        &schk,
+        &mut out,
+    )
+    .unwrap();
+    let got = std::str::from_utf8(out.get_string(0)).unwrap();
+    assert_eq!(got, r#"["select '\ufffd\ufffd...",null]"#);
+    // Full text (no truncation) escapes <, >, & per Go encoding/json.
+    let dec_full = new_function(
+        &*ctx_p,
+        ast_funcs::TiDBDecodeSQLDigests,
+        new_field_type(TypeUnspecified),
+        vec![str_col],
+    )
+    .unwrap();
+    eval_expr(
+        &*ev_p,
+        &st,
+        &mut rpn,
+        false,
+        &dec_full,
+        tidb_parser::types::ETString,
+        &schk,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        std::str::from_utf8(out.get_string(0)).unwrap(),
+        r#"["select '你好' where a \u003c b \u0026 c \u003e d",null]"#
+    );
+    // Invalid JSON > 32 bytes cutting mid-UTF-8 emits raw bytes in the warning (Go `digestsStr[:32] + "..."`).
+    use tidb_base::contextutil::WarnHandler;
+    let mut bad_chk = new_chunk_with_capacity(std::slice::from_ref(&str_ft), 1);
+    bad_chk.append_string(0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa你好".as_bytes());
+    let before_warns = ev_p.warning_count();
+    eval_expr(
+        &*ev_p,
+        &st,
+        &mut rpn,
+        false,
+        &dec_full,
+        tidb_parser::types::ETString,
+        &bad_chk,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_null(0));
+    let warns = ev_p.truncate_warnings(before_warns);
+    assert_eq!(warns.len(), 1);
+    let mut expected_msg = b"[expression:1210]The argument can't be unmarshalled as JSON array: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec();
+    expected_msg.push(0xe4);
+    expected_msg.extend_from_slice(b"...'");
+    assert_eq!(warns[0].err.error(), expected_msg);
 }

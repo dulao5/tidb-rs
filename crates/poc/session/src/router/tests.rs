@@ -486,6 +486,13 @@ fn real(mode: NewStackMode, poc: &FakePoc) -> Router {
     let mut new = NewSession::new(None, None, None, compiled_defaults_cache());
     new.session_mut()
         .set_domain_info_schema(sbtest_info_schema());
+    new.session_mut().vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        auth_username: "root".to_owned(),
+        auth_hostname: "%".to_owned(),
+        ..Default::default()
+    });
     Router::new(mode, Box::new(new), &poc.values())
 }
 
@@ -1737,7 +1744,7 @@ fn phase0_session_falls_back_or_reports_1235() {
     // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
     assert!(block_on(r.query(&mut p, "SET NAMES utf8mb4")).is_ok());
-    assert!(block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner() FROM t")).is_ok());
+    assert!(block_on(r.query(&mut p, "SELECT json_schema_valid() FROM t")).is_ok());
 
     let mut p = poc();
     let mut r = real(NewStackMode::Fallback, &p);
@@ -2625,7 +2632,7 @@ fn prepared_poc_only() {
     assert_eq!(script.lock().unwrap().log, ["prepare"]);
     // Not a candidate: the new stack is not asked (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
-    block_on(r.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 2, "SELECT json_schema_valid() FROM t")).unwrap();
     assert_eq!(
         r.owner(2),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -2637,7 +2644,7 @@ fn prepared_poc_only() {
     let e = block_on(s.execute(&mut p, 3, vec![])).unwrap_err();
     assert!(e.code == 1235 && e.message.contains("blocked-by:D13.1"));
     // ... but not one that was never a candidate.
-    block_on(s.prepare(&mut p, 4, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 4, "SELECT json_schema_valid() FROM t")).unwrap();
     assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
 }
 
@@ -3364,7 +3371,10 @@ fn poc_prepare_takes_the_plan_cache_decision() {
     let mut p = poc();
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
     r.last.engine = Engine::New;
-    block_on(r.prepare(&mut p, 1, "SELECT DATABASE()")).unwrap();
+    // `SELECT DATABASE()` is now ported on the new stack (D08.9 MISC5a); combine with a
+    // permanently unported Go built-in (`json_schema_valid`, D08.10) to exercise PoC-prepared
+    // plan-cache warnings.
+    block_on(r.prepare(&mut p, 1, "SELECT DATABASE(), json_schema_valid()")).unwrap();
     assert_eq!(
         r.owner(1),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -3379,7 +3389,7 @@ fn poc_prepare_takes_the_plan_cache_decision() {
     assert_eq!(r.last.engine, Engine::Poc);
     // Cacheable (no InfoSchema here: the table checks are left out). A 0-arg unported function
     // stays gated by ast_precheck and is lowered by the PoC as cacheable.
-    block_on(r.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 2, "SELECT json_schema_valid() FROM t")).unwrap();
     assert_eq!(
         p.cacheability[&2],
         crate::plan_cache::PrepareCacheability::default()
@@ -3398,7 +3408,7 @@ fn poc_prepare_uses_the_new_session_variables() {
         .set_system_var("tidb_enable_prepared_plan_cache", "OFF")
         .unwrap();
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(r.prepare(&mut p, 1, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT json_schema_valid() FROM t")).unwrap();
     assert_eq!(p.cacheability[&1].reason, "plan cache is disabled");
 }
 
@@ -3441,7 +3451,7 @@ fn poc_prepare_checks_tables_in_the_new_session_info_schema() {
         .set_domain_info_schema(sbtest_info_schema());
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC while
     // still exercising the InfoSchema table check on test.sbtest1.
-    block_on(r.prepare(&mut p, 1, "SELECT tidb_is_ddl_owner() FROM test.sbtest1")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT json_schema_valid() FROM test.sbtest1")).unwrap();
     assert_eq!(
         r.owner(1),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -3466,7 +3476,7 @@ fn router_error_clears_the_poc_warnings() {
     assert_eq!(s.last.engine, Engine::Poc);
     // A statement the PoC answered: the PoC cleared its own list, the router does not.
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(s.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 2, "SELECT json_schema_valid() FROM t")).unwrap();
     block_on(s.execute(&mut p, 2, vec![])).unwrap();
     assert_eq!(p.warnings_cleared, 1);
 }
@@ -4221,8 +4231,8 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     assert_eq!(r.new.session().vars().stmt_ctx().prev_affected_rows, 0);
 
     // 4. After a PoC SELECT statement (affected_rows == -1, e.g. unported function), parse error
-    // preserves -1 across to NewSession.
-    let _ = block_on(r.query(&mut p, "SELECT ROW_COUNT()")).unwrap();
+    // preserves -1 across to NewSession. (`ROW_COUNT()` is now ported in D08.9 MISC5a.)
+    let _ = block_on(r.query(&mut p, "SELECT json_schema_valid()")).unwrap();
     assert_eq!(r.last.engine, Engine::Poc);
     assert_eq!(r.last.affected_rows, -1);
     let _ = block_on(r.query(&mut p, "SELEKT 4")).unwrap_err();
@@ -5088,7 +5098,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(&mut p, 13, "SELECT c FROM sbtest1 WHERE id = ?"))
             .unwrap();
         let poc_only_info = rt
-            .block_on(r.prepare(&mut p, 14, "SELECT tidb_is_ddl_owner() FROM sbtest1"))
+            .block_on(r.prepare(&mut p, 14, "SELECT json_schema_valid() FROM sbtest1"))
             .unwrap();
         assert!(begin_info.columns.is_empty());
         assert!(commit_info.columns.is_empty());
@@ -8258,19 +8268,37 @@ fn nested_unported_function_1235_names_inner_function() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         // 1. Nested unported functions in COM_QUERY (buffered) across SELECT / EXPLAIN / SET / SHOW.
         let cases = [
-            ("SELECT coercibility(user())", "function user"),
-            ("SELECT coercibility(USER())", "function user"),
-            ("SELECT collation(format_bytes(1))", "function format_bytes"),
+            (
+                "SELECT coercibility(tidb_decode_key('00'))",
+                "function tidb_decode_key",
+            ),
+            (
+                "SELECT coercibility(TIDB_DECODE_KEY('00'))",
+                "function tidb_decode_key",
+            ),
+            (
+                "SELECT collation(json_schema_valid('{}', '{}'))",
+                "function json_schema_valid",
+            ),
             (
                 "SELECT coercibility(lower(json_schema_valid('{}', '{}')))",
                 "function json_schema_valid",
             ),
-            ("SELECT coercibility(1 + user())", "function user"),
-            ("EXPLAIN SELECT coercibility(user())", "function user"),
-            ("SET @v = coercibility(user())", "function user"),
             (
-                "SHOW TABLES WHERE coercibility(user()) = 1",
-                "function user",
+                "SELECT coercibility(1 + json_schema_valid('{}', '{}'))",
+                "function json_schema_valid",
+            ),
+            (
+                "EXPLAIN SELECT coercibility(tidb_decode_key('00'))",
+                "function tidb_decode_key",
+            ),
+            (
+                "SET @v = coercibility(tidb_decode_key('00'))",
+                "function tidb_decode_key",
+            ),
+            (
+                "SHOW TABLES WHERE coercibility(tidb_decode_key('00')) = 1",
+                "function tidb_decode_key",
             ),
         ];
         for (sql, expected_what) in cases {
@@ -8305,7 +8333,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
-            let sql = "SELECT coercibility(user())";
+            let sql = "SELECT coercibility(tidb_decode_key('00'))";
             let stmt = parse(sql);
             let qstmt = tidb_server::driver::QueryStmt {
                 node: Box::new(stmt),
@@ -8325,22 +8353,28 @@ fn nested_unported_function_1235_names_inner_function() {
             };
             assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function user'",
+                err.message, "This version of TiDB doesn't yet support 'function tidb_decode_key'",
                 "{mode:?}: streaming path"
             );
             assert_eq!(r.new_stack().executed_stmts(), 0);
         }
 
-        // 3. PoC-supported 0-arg functions (e.g. SELECT USER()) still route to PoC and succeed;
-        //    PoC-rejected 0-arg unported functions (e.g. SELECT tidb_is_ddl_owner()) attribute their
-        //    PoC 1235 to the function name; non-1235 and Go-ported 1235 errors stay untouched.
+        // 3. Ported 0-arg info functions (e.g. SELECT USER(), DATABASE(), FORMAT_BYTES(1024))
+        //    now execute on the new stack; PoC-rejected unported known functions attribute their
+        //    PoC 1235 to the function name; unknown functions return 1305; non-1235 and Go-ported
+        //    1235 errors stay untouched.
         {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
             assert!(
-                rt.block_on(r.query(&mut p, "SELECT USER()")).is_ok(),
-                "{mode:?}: PoC-supported SELECT USER() must still succeed"
+                rt.block_on(r.query(&mut p, "SELECT USER(), CURRENT_USER(), DATABASE(), FORMAT_BYTES(1024), LAST_INSERT_ID()")).is_ok(),
+                "{mode:?}: ported MISC5a info functions must succeed on the new stack"
+            );
+            assert_eq!(
+                r.new_stack().executed_stmts(),
+                1,
+                "{mode:?}: MISC5a info functions must execute on the new stack"
             );
 
             // PoC-originated 1235 (`source_err: None`) from `poc.run` is attributed to the function.
@@ -8348,19 +8382,19 @@ fn nested_unported_function_1235_names_inner_function() {
                 "this expression in a SELECT without FROM",
             ));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner()"))
+                .block_on(r.query(&mut p, "SELECT json_schema_valid()"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner'",
+                "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 "{mode:?}: PoC 1235 from poc.run"
             );
 
             // Non-1235 error from PoC is preserved untouched.
             p.select_err = Some(SqlError::new(1146, "Table 'test.t' doesn't exist"));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner() FROM t"))
+                .block_on(r.query(&mut p, "SELECT json_schema_valid() FROM t"))
                 .unwrap_err();
             assert_eq!(err.code, 1146);
             assert_eq!(err.message, "Table 'test.t' doesn't exist");
@@ -8370,7 +8404,7 @@ fn nested_unported_function_1235_names_inner_function() {
                 .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from("go-ported feature")]);
             p.select_err = Some(sql_error(&go_1235));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner()"))
+                .block_on(r.query(&mut p, "SELECT json_schema_valid()"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
@@ -8410,17 +8444,17 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT coercibility(user())"))
+                .block_on(r.prepare(&mut p, 1, "SELECT coercibility(tidb_decode_key('00'))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function user'",
+                err.message, "This version of TiDB doesn't yet support 'function tidb_decode_key'",
                 "{mode:?}: COM_STMT_PREPARE"
             );
 
             // 0-arg unported function prepared on PoC succeeds at PREPARE; PoC 1235 at EXECUTE
             // attributes the refusal to the unported function.
-            rt.block_on(r.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner()"))
+            rt.block_on(r.prepare(&mut p, 2, "SELECT json_schema_valid()"))
                 .unwrap();
             assert_eq!(
                 r.owner(2),
@@ -8433,33 +8467,38 @@ fn nested_unported_function_1235_names_inner_function() {
             assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_EXECUTE");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner'",
+                "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 "{mode:?}: COM_STMT_EXECUTE"
             );
         }
 
-        // 6. Binary COM_STMT_PREPARE for an unported inner function (`format_bytes`) and PoC-supported SELECT DATABASE().
+        // 6. Binary COM_STMT_PREPARE for an unported inner function (`json_schema_valid`) and ported SELECT DATABASE().
         {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT collation(format_bytes(1))"))
+                .block_on(r.prepare(&mut p, 1, "SELECT collation(json_schema_valid('{}', '{}'))"))
                 .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE format_bytes");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function format_bytes'",
-                "{mode:?}: COM_STMT_PREPARE format_bytes"
+                err.code, 1235,
+                "{mode:?}: COM_STMT_PREPARE json_schema_valid"
+            );
+            assert_eq!(
+                err.message,
+                "This version of TiDB doesn't yet support 'function json_schema_valid'",
+                "{mode:?}: COM_STMT_PREPARE json_schema_valid"
             );
 
-            // PoC-supported 0-arg function still prepares and executes on PoC cleanly.
+            // Ported `SELECT DATABASE()` prepares and executes on the new stack cleanly
+            // (`Owner::Both` because both the new stack and PoC can prepare it).
             rt.block_on(r.prepare(&mut p, 2, "SELECT DATABASE()"))
                 .unwrap();
-            assert_eq!(
+            assert!(matches!(
                 r.owner(2),
-                Some(&Owner::Poc(Reason::Ast("function not ported")))
-            );
+                Some(Owner::New { .. } | Owner::Both { .. })
+            ));
             assert!(rt.block_on(r.execute(&mut p, 2, vec![])).is_ok());
         }
 
@@ -8473,7 +8512,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut r = Router::new(mode, Box::new(new), &p.values());
 
             // Prepare a PoC-owned 0-arg unported function before BEGIN.
-            rt.block_on(r.prepare(&mut p, 1, "SELECT tidb_is_ddl_owner()"))
+            rt.block_on(r.prepare(&mut p, 1, "SELECT json_schema_valid()"))
                 .unwrap();
             assert_eq!(
                 r.owner(1),
@@ -8484,22 +8523,22 @@ fn nested_unported_function_1235_names_inner_function() {
             assert!(r.new_stack().session().vars().in_txn());
 
             let err = rt
-                .block_on(r.query(&mut p, "SELECT coercibility(user())"))
+                .block_on(r.query(&mut p, "SELECT coercibility(tidb_decode_key('00'))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn query");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function user inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function tidb_decode_key inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn query"
             );
 
             let err = rt
-                .block_on(r.prepare(&mut p, 2, "SELECT coercibility(user())"))
+                .block_on(r.prepare(&mut p, 2, "SELECT coercibility(tidb_decode_key('00'))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn prepare");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function user inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function tidb_decode_key inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn prepare"
             );
 
@@ -8507,7 +8546,7 @@ fn nested_unported_function_1235_names_inner_function() {
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn execute");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function json_schema_valid inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn execute"
             );
             assert!(
@@ -8615,7 +8654,7 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
         //    including when nested inside NULLIF(...).
         for sql in [
             "SELECT json_schema_valid('{}', '{}')",
-            "SELECT nullif(database(), 'test')",
+            "SELECT nullif(json_schema_valid('{}', '{}'), 1)",
         ] {
             assert_eq!(
                 r.route(&parse(sql), &p, false),
@@ -8623,16 +8662,98 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
                 "{mode:?}: {sql}"
             );
         }
-        // When PoC rejects `SELECT nullif(database(), 'test')` with `'function nullif'`,
-        // `attribute_unported_fn_err` must overwrite it with `'function database'` since
+        // When PoC rejects `SELECT nullif(json_schema_valid('{}', '{}'), 1)` with `'function nullif'`,
+        // `attribute_unported_fn_err` must overwrite it with `'function json_schema_valid'` since
         // `nullif` is not an unported Go built-in.
         let err_nested = rt
-            .block_on(r.query(&mut p, "SELECT nullif(database(), 'test')"))
+            .block_on(r.query(&mut p, "SELECT nullif(json_schema_valid('{}', '{}'), 1)"))
             .unwrap_err();
         assert_eq!(err_nested.code, 1235, "{mode:?}: {}", err_nested.message);
         assert_eq!(
-            err_nested.message, "This version of TiDB doesn't yet support 'function database'",
+            err_nested.message,
+            "This version of TiDB doesn't yet support 'function json_schema_valid'",
             "{mode:?}: nested unported inside NULLIF"
         );
     }
+}
+
+/// Regression test for `bind_new_session_identity` (`poc/session/src/lib.rs`): even when no
+/// `PrivilegeManager` is loaded (`privilege_manager = None`), the new-stack session receives
+/// `user` and `active_roles` so `CURRENT_USER()`, `USER()`, and `CURRENT_ROLE()` succeed on
+/// the strict new stack instead of failing with "Missing session variable".
+#[test]
+fn router_evaluates_user_and_role_without_privilege_manager() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Case 1: no privilege manager, no active roles -> CURRENT_ROLE() is "NONE".
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut new = NewSession::new(None, None, None, compiled_defaults_cache());
+    new.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    crate::bind_new_session_identity(
+        new.session_mut(),
+        "alice",
+        "127.0.0.1",
+        "alice_auth".to_owned(),
+        "%".to_owned(),
+        Vec::new(),
+        None,
+    );
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+    let resp = rt
+        .block_on(r.query(&mut p, "SELECT CURRENT_USER(), USER(), CURRENT_ROLE()"))
+        .unwrap();
+    assert_eq!(r.new_stack().executed_stmts(), 1);
+    let (_, rows) = decode_encoded_rows(resp);
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("alice_auth@%".to_owned()),
+            Some("alice@127.0.0.1".to_owned()),
+            Some("NONE".to_owned()),
+        ]]
+    );
+
+    // Case 2: no privilege manager, active roles populated -> CURRENT_ROLE() returns sorted roles.
+    let mut p2 = poc();
+    p2.values.current_db = Some("test".into());
+    let mut new2 = NewSession::new(None, None, None, compiled_defaults_cache());
+    new2.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    crate::bind_new_session_identity(
+        new2.session_mut(),
+        "bob",
+        "localhost",
+        "bob".to_owned(),
+        "%".to_owned(),
+        vec![
+            tidb_parser::auth::RoleIdentity {
+                username: "r_b".to_owned(),
+                hostname: "%".to_owned(),
+            },
+            tidb_parser::auth::RoleIdentity {
+                username: "r_a".to_owned(),
+                hostname: "localhost".to_owned(),
+            },
+        ],
+        None,
+    );
+    let mut r2 = Router::new(NewStackMode::Strict, Box::new(new2), &p2.values());
+    let resp2 = rt
+        .block_on(r2.query(&mut p2, "SELECT CURRENT_USER(), USER(), CURRENT_ROLE()"))
+        .unwrap();
+    assert_eq!(r2.new_stack().executed_stmts(), 1);
+    let (_, rows2) = decode_encoded_rows(resp2);
+    assert_eq!(
+        rows2,
+        vec![vec![
+            Some("bob@%".to_owned()),
+            Some("bob@localhost".to_owned()),
+            Some("`r_a`@`localhost`,`r_b`@`%`".to_owned()),
+        ]]
+    );
 }

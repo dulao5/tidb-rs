@@ -89,6 +89,20 @@ pub trait ExprSessionVars {
     /// injectable via `StaticExprSessionVars::with_curr_insert_values` for tests and govec).
     // glue: N2 narrow interface method (for CurrInsertValues)
     fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>>;
+    /// `vars.ConnectionID` (`CONNECTION_ID()`).
+    // glue: N2 narrow interface method (for ConnectionID)
+    fn connection_id(&self) -> u64;
+    /// `vars.LastFoundRows` (`FOUND_ROWS()`).
+    // glue: N2 narrow interface method (for LastFoundRows)
+    fn last_found_rows(&self) -> u64;
+    /// `getHintResourceGroupName(vars)` (`CURRENT_RESOURCE_GROUP()`): returns
+    /// `StmtCtx.StmtHints.ResourceGroup` when `StmtCtx.HasResourceGroup` is set, else
+    /// `StmtCtx.ResourceGroupName`.
+    // glue: N2 narrow interface method (for CURRENT_RESOURCE_GROUP)
+    fn hint_resource_group_name(&self) -> String;
+    /// `vars.GetMaxExecutionTime()` (`TIDB_DECODE_SQL_DIGESTS` query timeout, milliseconds).
+    // glue: N2 narrow interface method (for GetMaxExecutionTime)
+    fn max_execution_time(&self) -> u64;
 }
 
 impl ExprSessionVars for SessionVars {
@@ -145,8 +159,34 @@ impl ExprSessionVars for SessionVars {
         self.stmt_ctx().mem_tracker.clone()
     }
 
-    // glue: N2 narrow interface (read-only compute node has no INSERT CurrInsertValues row)
+    // glue: N2 narrow interface (read-only compute node has no INSERT CurrInsertValues row;
+    // the DML write path / block X `INSERT ... ON DUPLICATE KEY UPDATE` executor would wire this)
     fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
         None
+    }
+
+    // glue: N2 narrow interface
+    fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
+    // glue: N2 narrow interface
+    fn last_found_rows(&self) -> u64 {
+        self.last_found_rows
+    }
+
+    // glue: N2 narrow interface
+    fn hint_resource_group_name(&self) -> String {
+        let sc = self.stmt_ctx();
+        if sc.stmt_hints.has_resource_group {
+            sc.stmt_hints.resource_group.clone()
+        } else {
+            sc.resource_group_name.clone()
+        }
+    }
+
+    // glue: N2 narrow interface
+    fn max_execution_time(&self) -> u64 {
+        self.get_max_execution_time()
     }
 }

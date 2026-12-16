@@ -82,7 +82,13 @@ pub struct StaticExprSessionVars {
     user_vars: Arc<UserVars>,
     charset: String,
     collation: String,
+    prev_last_insert_id: u64,
+    prev_affected_rows: i64,
     last_insert_id: AtomicU64,
+    connection_id: u64,
+    last_found_rows: u64,
+    hint_resource_group_name: String,
+    max_execution_time: u64,
     tidb_current_ts: String,
     global_sys_vars: HashMap<String, String>,
     stmt_cache: Mutex<StmtCache>,
@@ -104,7 +110,13 @@ impl StaticExprSessionVars {
             user_vars,
             charset: charset.into(),
             collation: collation.into(),
+            prev_last_insert_id: 0,
+            prev_affected_rows: 0,
             last_insert_id: AtomicU64::new(0),
+            connection_id: 0,
+            last_found_rows: 0,
+            hint_resource_group_name: String::new(),
+            max_execution_time: 0,
             tidb_current_ts: "0".to_owned(),
             global_sys_vars: HashMap::new(),
             stmt_cache: Mutex::new(StmtCache::default()),
@@ -123,6 +135,54 @@ impl StaticExprSessionVars {
             tidb_base::mysql::DefaultCharset,
             tidb_base::mysql::DefaultCollationName,
         )
+    }
+
+    /// Sets `PrevLastInsertID` for `LAST_INSERT_ID()` tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_prev_last_insert_id(mut self, id: u64) -> Self {
+        self.prev_last_insert_id = id;
+        self
+    }
+
+    /// Sets `PrevAffectedRows` for `ROW_COUNT()` tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_prev_affected_rows(mut self, rows: i64) -> Self {
+        self.prev_affected_rows = rows;
+        self
+    }
+
+    /// Sets `ConnectionID` for `CONNECTION_ID()` tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_connection_id(mut self, id: u64) -> Self {
+        self.connection_id = id;
+        self
+    }
+
+    /// Sets `LastFoundRows` for `FOUND_ROWS()` tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_last_found_rows(mut self, rows: u64) -> Self {
+        self.last_found_rows = rows;
+        self
+    }
+
+    /// Sets `CURRENT_RESOURCE_GROUP()` value for tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_hint_resource_group_name(mut self, name: impl Into<String>) -> Self {
+        self.hint_resource_group_name = name.into();
+        self
+    }
+
+    /// Sets `GetMaxExecutionTime()` (ms) for tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_max_execution_time(mut self, ms: u64) -> Self {
+        self.max_execution_time = ms;
+        self
+    }
+
+    /// Reads the `LastInsertID` written by `LAST_INSERT_ID(expr)`.
+    // glue: getter helper for tests and govec
+    pub fn last_insert_id(&self) -> u64 {
+        self.last_insert_id.load(Ordering::SeqCst)
     }
 
     /// Sets the `tidb_current_ts` system variable value returned by `get_system_var`.
@@ -166,12 +226,12 @@ impl StaticExprSessionVars {
 impl ExprSessionVars for StaticExprSessionVars {
     // glue: N2 narrow interface
     fn prev_last_insert_id(&self) -> u64 {
-        0
+        self.prev_last_insert_id
     }
 
     // glue: N2 narrow interface
     fn prev_affected_rows(&self) -> i64 {
-        0
+        self.prev_affected_rows
     }
 
     // glue: N2 narrow interface
@@ -240,5 +300,25 @@ impl ExprSessionVars for StaticExprSessionVars {
     // glue: N2 narrow interface (for CurrInsertValues)
     fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
         self.curr_insert_values.as_ref().map(|h| h.row())
+    }
+
+    // glue: N2 narrow interface (for ConnectionID)
+    fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
+    // glue: N2 narrow interface (for LastFoundRows)
+    fn last_found_rows(&self) -> u64 {
+        self.last_found_rows
+    }
+
+    // glue: N2 narrow interface (for CURRENT_RESOURCE_GROUP)
+    fn hint_resource_group_name(&self) -> String {
+        self.hint_resource_group_name.clone()
+    }
+
+    // glue: N2 narrow interface (for GetMaxExecutionTime)
+    fn max_execution_time(&self) -> u64 {
+        self.max_execution_time
     }
 }
