@@ -72,11 +72,12 @@ impl Backoffer for ClientRustBackoffer {
     async fn backoff_region_miss(&mut self, err: Error) -> Result<(), Error> {
         let kill_cancel = self.kill_cancel.clone();
         let exec_details = self.exec_details.clone();
-        let fut = self.bo.backoff(
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.bo.backoff(
             tikv_client::metrics::BackoffType::RegionMiss,
             tikv_client::Error::StringError(err.to_string()),
-        );
-        run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await
+        ));
+        run_with_cancel(kill_cancel.as_ref(), &scope, fut).await
     }
 
     // glue: backoff.Backoffer.BackoffWithMaxSleepTxnLockFast on client-rust's Backoff (D07.1)
@@ -87,11 +88,12 @@ impl Backoffer for ClientRustBackoffer {
     ) -> Result<(), Error> {
         let kill_cancel = self.kill_cancel.clone();
         let exec_details = self.exec_details.clone();
-        let fut = self.bo.backoff_with_max_sleep_txn_lock_fast(
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.bo.backoff_with_max_sleep_txn_lock_fast(
             max_sleep_ms.max(0) as u64,
             tikv_client::Error::StringError(err.to_string()),
-        );
-        run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await
+        ));
+        run_with_cancel(kill_cancel.as_ref(), &scope, fut).await
     }
 
     // glue: backoff.Backoffer.GetTotalSleep on client-rust's Backoff (D07.1)
@@ -120,26 +122,28 @@ impl Backoffer for ClientRustBackoffer {
 
 /// Awaits `fut`, dropping the underlying `client-rust` RPC or backoff future immediately
 /// when `kill_cancel` triggers (`Entry::is_canceled()` + tonic stream drop), and flushing
-/// `ExecDetails` timings into `exec_details` on completion or drop.
+/// `ExecDetails` timings via `scope` on completion or drop.
+///
+/// Callers pin `fut` in-place *after* constructing `scope` (`ExecDetailsScope::new`) and pass
+/// `Pin<&mut F>` here so the wrapper future stays O(1)-sized instead of duplicating `F`.
 // glue: N3 §3.3 cancellation wrapper around client-rust async calls
 async fn run_with_cancel<T, F>(
     kill_cancel: Option<&KillCancel>,
-    exec_details: Option<&Arc<AtomicExecDetails>>,
-    fut: F,
+    scope: &crate::driver::ExecDetailsScope<'_>,
+    fut: std::pin::Pin<&mut F>,
 ) -> Result<T, Error>
 where
     F: Future<Output = Result<T, tikv_client::Error>>,
 {
-    let fut = crate::driver::run_with_exec_details(exec_details, fut);
     match kill_cancel {
         Some(kc) => {
             tokio::select! {
                 biased;
                 _ = kc.cancelled() => Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal())),
-                res = fut => res.map_err(to_tidb_err),
+                res = scope.run(fut) => res.map_err(to_tidb_err),
             }
         }
-        None => fut.await.map_err(to_tidb_err),
+        None => scope.run(fut).await.map_err(to_tidb_err),
     }
 }
 
@@ -199,10 +203,13 @@ impl TiKVRegionCache for ClientRustStore {
             .collect();
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
-        let fut =
-            self.cache_sender
-                .locate_key_ranges_with_options(&mut bo.bo, &ranges, need_buckets);
-        let locs = run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await?;
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.cache_sender.locate_key_ranges_with_options(
+            &mut bo.bo,
+            &ranges,
+            need_buckets
+        ));
+        let locs = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await?;
         Ok(locs
             .into_iter()
             .map(|l| KeyLocation {
@@ -225,8 +232,9 @@ impl TiKVRegionCache for ClientRustStore {
         let ver = to_rust_ver(id);
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
-        let fut = self.cache_sender.rpc_context(&ver);
-        let ctx = run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await?;
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.cache_sender.rpc_context(&ver));
+        let ctx = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await?;
         Ok(ctx.map(from_rust_ctx))
     }
 
@@ -257,14 +265,15 @@ impl ClientHelper for ClientRustHelper {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
-        let fut = self.0.send_with_options(
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.0.send_with_options(
             &mut bo.bo,
             &ver,
             req,
             timeout,
             tikv_client::CopSendOptions::new().replica_read(replica_read),
-        );
-        let r = run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await?;
+        ));
+        let r = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await?;
         let ctx = r.rpc_ctx.map(from_rust_ctx);
         let addr = ctx.as_ref().map(|c| c.addr.clone()).unwrap_or_default();
         Ok((r.resp, ctx, addr))
@@ -278,8 +287,9 @@ impl ClientHelper for ClientRustHelper {
     ) -> Result<(), Error> {
         let kill_cancel = bo.kill_cancel.clone();
         let exec_details = bo.exec_details.clone();
-        let fut = self.0.resolve_lock(&mut bo.bo, lock_info);
-        run_with_cancel(kill_cancel.as_ref(), exec_details.as_ref(), fut).await
+        let scope = crate::driver::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.0.resolve_lock(&mut bo.bo, lock_info));
+        run_with_cancel(kill_cancel.as_ref(), &scope, fut).await
     }
 }
 
@@ -394,13 +404,11 @@ mod tests {
             let killer = SqlKiller::new();
             let kc = KillCancel::new(killer.signal_handle());
             killer.send_kill_signal(sig);
-            let err: Error = run_with_cancel(
-                Some(&kc),
-                None,
-                std::future::pending::<tikv_client::Result<()>>(),
-            )
-            .await
-            .unwrap_err();
+            let scope = crate::driver::ExecDetailsScope::new(None);
+            let pending = std::pin::pin!(std::future::pending::<tikv_client::Result<()>>());
+            let err: Error = run_with_cancel(Some(&kc), &scope, pending)
+                .await
+                .unwrap_err();
             assert_eq!(err.to_string(), exp, "signal {sig}");
         }
     }
@@ -434,5 +442,60 @@ mod tests {
         assert!(rm_ms > 0, "sleep_ms={sleep_ms:?}");
         assert!(lf_ms > 0, "sleep_ms={sleep_ms:?}");
         assert_eq!((rm_ms + lf_ms) as i64, bo.get_total_sleep());
+    }
+
+    #[test]
+    fn cop_run_with_cancel_future_stays_within_jemalloc_tcache_budget() {
+        // jemalloc's default tcache_max is 32 KiB. Keep coprocessor async futures well under
+        // 16 KiB and ensure `run_with_cancel` does not duplicate its inner future across
+        // match/select branches.
+        const MAX_FUTURE_BYTES: usize = 16 * 1024;
+        const MAX_WRAPPER_OVERHEAD_BYTES: usize = 2048;
+
+        #[allow(dead_code)]
+        struct PaddedFuture([u8; 4096]);
+        impl Future for PaddedFuture {
+            type Output = tikv_client::Result<()>;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let scope = crate::driver::ExecDetailsScope::new(None);
+        let inner = std::pin::pin!(PaddedFuture([0; 4096]));
+        let wrapped = run_with_cancel(None, &scope, inner);
+        let wrapped_bytes = std::mem::size_of_val(&wrapped);
+        assert!(
+            wrapped_bytes <= MAX_WRAPPER_OVERHEAD_BYTES,
+            "cop run_with_cancel future is {wrapped_bytes} bytes (> {MAX_WRAPPER_OVERHEAD_BYTES} B; \
+             must stay O(1)-sized independent of inner future size)"
+        );
+
+        fn future_size_send_req<'a, F, Fut>(_: F) -> usize
+        where
+            F: FnOnce(
+                &'a ClientRustHelper,
+                &'a mut ClientRustBackoffer,
+                coprocessor::Request,
+                RegionVerID,
+                Duration,
+                tikv_client::ReplicaRead,
+            ) -> Fut,
+            Fut: Future,
+        {
+            std::mem::size_of::<Fut>()
+        }
+
+        let send_req_bytes = future_size_send_req(|helper, bo, req, region, timeout, rr| {
+            helper.send_req_ctx(bo, req, region, timeout, rr)
+        });
+        assert!(
+            send_req_bytes <= MAX_FUTURE_BYTES,
+            "ClientRustHelper::send_req_ctx future is {send_req_bytes} bytes, exceeding \
+             {MAX_FUTURE_BYTES} B guardrail (jemalloc tcache_max is 32 KiB)"
+        );
     }
 }

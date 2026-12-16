@@ -89,25 +89,30 @@ pub fn new_backoffer(ctx: &Context, max_sleep: isize) -> Backoffer {
 }
 
 /// Awaits `fut`, returning immediately on [`KillCancel`] trigger by dropping `fut`.
+///
+/// Callers pin `fut` in-place *after* constructing `scope` (`ExecDetailsScope::new`) and pass
+/// `Pin<&mut F>` here so the wrapper future stays O(1)-sized instead of duplicating `F`.
 // glue: N3 §3.3 cooperative cancellation of backoff sleeps
 async fn run_with_cancel<F>(
     kill_cancel: Option<&KillCancel>,
-    exec_details: Option<&Arc<AtomicExecDetails>>,
-    fut: F,
+    scope: &super::ExecDetailsScope<'_>,
+    fut: std::pin::Pin<&mut F>,
 ) -> Result<(), Error>
 where
     F: Future<Output = Result<(), tikv_client::Error>>,
 {
-    let fut = super::run_with_exec_details(exec_details, fut);
     match kill_cancel {
         Some(kc) => {
             tokio::select! {
                 biased;
                 _ = kc.cancelled() => Err(store_signal_to_error_for_cancel(Some(kc), kc.signal())),
-                res = fut => res.map_err(|e| to_tidb_err(TiKVError::from(e))),
+                res = scope.run(fut) => res.map_err(|e| to_tidb_err(TiKVError::from(e))),
             }
         }
-        None => fut.await.map_err(|e| to_tidb_err(TiKVError::from(e))),
+        None => scope
+            .run(fut)
+            .await
+            .map_err(|e| to_tidb_err(TiKVError::from(e))),
     }
 }
 
@@ -136,8 +141,9 @@ impl Backoffer {
     ) -> Result<(), Error> {
         let kc = self.kill_cancel.clone();
         let exec_details = self.exec_details();
-        let fut = self.b.backoff(cfg, err);
-        run_with_cancel(kc.as_ref(), exec_details.as_ref(), fut).await
+        let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(self.b.backoff(cfg, err));
+        run_with_cancel(kc.as_ref(), &scope, fut).await
     }
 
     /// BackoffWithMaxSleepTxnLockFast sleeps a while for the operation TxnLockFast and records
@@ -150,10 +156,12 @@ impl Backoffer {
     ) -> Result<(), Error> {
         let kc = self.kill_cancel.clone();
         let exec_details = self.exec_details();
-        let fut = self
-            .b
-            .backoff_with_max_sleep_txn_lock_fast(max_sleep_ms.max(0) as u64, err);
-        run_with_cancel(kc.as_ref(), exec_details.as_ref(), fut).await
+        let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(
+            self.b
+                .backoff_with_max_sleep_txn_lock_fast(max_sleep_ms.max(0) as u64, err)
+        );
+        run_with_cancel(kc.as_ref(), &scope, fut).await
     }
 
     /// GetBackoffTimes returns a map contains backoff time count by type.
@@ -350,7 +358,9 @@ mod tests {
             let killer = Arc::new(SqlKiller::new());
             let kc = KillCancel::new(killer.signal_handle());
             killer.send_kill_signal(sig);
-            let err = run_with_cancel(Some(&kc), None, std::future::pending())
+            let scope = crate::driver::ExecDetailsScope::new(None);
+            let pending = std::pin::pin!(std::future::pending());
+            let err = run_with_cancel(Some(&kc), &scope, pending)
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), exp, "signal {sig}");
