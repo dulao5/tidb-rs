@@ -856,6 +856,39 @@ mod tests {
             let res = self.mvcc.lock().clone();
             Box::pin(async move { res })
         }
+
+        fn get_mvcc_by_encoded_key<'a>(
+            &'a self,
+            encoded_key: &'a [u8],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::MvccGetByKeyResponse> {
+            Box::pin(async move {
+                let info = self.get_mvcc_by_encoded_key_with_ts(encoded_key, 0).await?;
+                Ok(tidb_kv::kv::MvccGetByKeyResponse {
+                    error: String::new(),
+                    info: Some(tidb_kv::kv::MvccInfoDetail {
+                        lock: None,
+                        writes: info
+                            .writes
+                            .into_iter()
+                            .map(|w| tidb_kv::kv::MvccWriteDetail {
+                                op: match w.write_type {
+                                    tidb_kv::kv::MvccWriteType::Put => 0,
+                                    tidb_kv::kv::MvccWriteType::Delete => 1,
+                                    tidb_kv::kv::MvccWriteType::Lock => 2,
+                                    tidb_kv::kv::MvccWriteType::Rollback => 3,
+                                    tidb_kv::kv::MvccWriteType::Unknown(v) => v,
+                                },
+                                start_ts: w.start_ts,
+                                commit_ts: w.commit_ts,
+                                short_value: w.short_value,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        values: Vec::new(),
+                    }),
+                })
+            })
+        }
     }
 
     impl tidb_kv::kv::Storage for MockMvccStore {
