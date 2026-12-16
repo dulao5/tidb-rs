@@ -3843,7 +3843,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_open_boundary_guards_leave_stmt_ctx_untouched() {
-        // 1. Static partition -> blocked-by:D06.4
+        // 1. Static partition -> blocked-by:EXC.B (B1)
         {
             let (tbl, mut plan) =
                 make_index_table_and_plan(vec![int_range(1, 10)], vec![], vec![], &[0]);
@@ -3860,14 +3860,26 @@ mod tests {
 
             let is = make_info_schema(tbl).await;
             let mut s = MockSession::new(100);
-            let mut b = new_executor_builder(&s, Some(is), Arc::new(TelemetryInfo::default()));
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
             assert!(b.build_index_reader(&mut s, &plan).await.is_none());
             assert_eq!(
                 tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D06.4")
+                Some("EXC.B")
             );
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
             assert!(s.vars.stmt_ctx().index_names().is_empty());
+
+            // Also verify direct build_no_range_index_reader stops at EXC.B.
+            let mut b2 = new_executor_builder(&s, Some(is), Arc::new(TelemetryInfo::default()));
+            let err = crate::builder::build_no_range_index_reader(&mut b2, &mut s, &plan)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(tidb_base::blocked::blocked_by(&err), Some("EXC.B"));
         }
 
         // 2. Global index on partitioned table -> blocked-by:D09.12 (pre-mutation)
@@ -4806,7 +4818,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_index_look_up_pre_open_fallback_guards_keep_stmt_ctx_clean() {
-        // 1. Static partition -> blocked-by:D06.4
+        // 1. Static partition -> blocked-by:EXC.B (B1)
         {
             let (tbl, mut plan) = make_lookup_table_and_plan(true, false, false);
             let mut scan = plan.index_plans[0]
@@ -4822,16 +4834,37 @@ mod tests {
             let is = make_info_schema(tbl).await;
             let mut s = MockSession::new(100);
             let ti = Arc::new(TelemetryInfo::default());
-            let mut b = new_executor_builder(&s, Some(is), Arc::clone(&ti));
+            let mut b = new_executor_builder(&s, Some(Arc::clone(&is)), Arc::clone(&ti));
             assert!(b.build_index_look_up_reader(&mut s, &plan).await.is_none());
             assert_eq!(
                 tidb_base::blocked::blocked_by(&b.err.unwrap()),
-                Some("D06.4")
+                Some("EXC.B")
             );
             assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
             assert!(s.vars.stmt_ctx().index_names().is_empty());
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
+
+            // Also verify direct build_table_req stops at EXC.B on a static partition scan.
+            let mut ts = plan.table_plans[0]
+                .as_any()
+                .downcast_ref::<tidb_planner::core::physical_plans::PhysicalTableScan>()
+                .unwrap()
+                .clone();
+            ts.is_partition = true;
+            ts.physical_table_id = 999;
+            let ts_plan: crate::glue::Plan = Arc::new(ts);
+            let b2 = new_executor_builder(&s, Some(is), Arc::new(TelemetryInfo::default()));
+            let err = crate::builder::build_table_req(
+                &b2,
+                &mut s,
+                plan.schema().columns.len(),
+                &[ts_plan],
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(tidb_base::blocked::blocked_by(&err), Some("EXC.B"));
         }
 
         // 2. Global index on partitioned table -> blocked-by:D09.12 (pre-mutation)

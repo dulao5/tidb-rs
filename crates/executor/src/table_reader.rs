@@ -1439,7 +1439,7 @@ mod tests {
             assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("DEF.MPP"));
         }
 
-        // 3. Static partition -> D06.4
+        // 3. Static partition -> EXC.B (B1)
         {
             let mut s = MockSession::new(10);
             let mut plan = make_table_reader_plan(Arc::clone(&tbl), vec![], false, false);
@@ -1449,15 +1449,27 @@ mod tests {
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.table_plan = Some(Arc::clone(&scan_ref));
             plan.table_plans = vec![scan_ref];
-            let plan_ref: Plan = Arc::new(plan);
+            let plan_ref: Plan = Arc::new(plan.clone());
             let mut b = new_executor_builder(
                 &s,
                 Some(Arc::clone(&is)),
                 Arc::new(TelemetryInfo::default()),
             );
             assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
-            assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D06.4"));
+            assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("EXC.B"));
             assert!(s.vars.stmt_ctx().table_ids().is_empty());
+
+            // Also verify direct build_no_range_table_reader stops at EXC.B.
+            let mut b2 = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let err = crate::builder::build_no_range_table_reader(&mut b2, &mut s, &plan)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(blocked_by(&err), Some("EXC.B"));
         }
 
         // 4. Dynamic partition -> builds TableReaderExecutor with KvRangeBuilderFromRangeAndPartition

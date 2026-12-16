@@ -2822,9 +2822,10 @@ impl ExecutorBuilder {
 /// buildNoRangeTableReader constructs a [`TableReaderExecutor`] without setting its ranges.
 ///
 /// Uses [`table_reader_schema`] instead of mutating `v`'s schema (exception A3: shared plans
-/// are immutable). Static partitioned tables and cached tables stop at `blocked("D06.4", ...)`.
+/// are immutable). Static partitioned tables stop at `blocked("EXC.B", ...)` (B1) and cached
+/// tables stop at `blocked("D06.4", ...)`.
 /// TiDB cluster memory table `User` identity propagation is omitted (`User` is D04.1).
-// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition and cached table stop at blocked-by:D06.4; cluster table User is D04.1)
+// go: buildNoRangeTableReader L2 (read-only table_reader_schema per A3; static partition blocked-by:EXC.B (B1); cached table blocked-by:D06.4; cluster table User is D04.1)
 pub async fn build_no_range_table_reader(
     b: &mut ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -2850,13 +2851,7 @@ pub async fn build_no_range_table_reader(
         )));
     };
     let (is_partition, _physical_table_id) = ts.is_partition();
-    if is_partition {
-        // glue: stub, blocked-by:D06.4 (PartitionedTable.GetPartition for static partition read)
-        return Err(blocked(
-            "D06.4",
-            "static partitioned table read (PartitionedTable.GetPartition)",
-        ));
-    }
+    check_no_static_partition(is_partition)?;
     if ts.table.table_cache_status_type != TableCacheStatusDisable
         || tbl.as_cached_table().is_some()
     {
@@ -2957,6 +2952,18 @@ pub(crate) fn check_no_global_index(
 ) -> Result<(), Error> {
     if tbl.get_partition_info().is_some() && index.is_some_and(|i| i.global) {
         return Err(blocked("D09.12", "global index on partitioned table"));
+    }
+    Ok(())
+}
+
+/// Pre-`open()` guard for static partition pruning mode (architecture exception B1, `EXC.B`)
+/// in `build_no_range_table_reader`, `build_table_reader_inner`, `build_no_range_index_reader`,
+/// `build_index_reader`, `build_index_look_up_reader`, `build_index_merge_reader`, and
+/// `build_table_req`.
+// glue: pre-open B1 static-partition guard for reader builders (EXC.B)
+pub(crate) fn check_no_static_partition(is_partition: bool) -> Result<(), Error> {
+    if is_partition {
+        return Err(blocked("EXC.B", "static partition pruning mode (B1)"));
     }
     Ok(())
 }
@@ -3090,7 +3097,7 @@ pub(crate) fn get_partition_ids_after_pruning(
 impl ExecutorBuilder {
     /// buildTableReader builds a table reader executor (or a zero-row [`TableDualExec`] when
     /// dynamic partition pruning eliminates every partition).
-    // go: executorBuilder.buildTableReader L2 (A3 read-only table_reader_schema; TiFlash/MPP blocked-by:DEF.MPP; static partition blocked-by:D06.4; pre-Open fallback guards)
+    // go: executorBuilder.buildTableReader L2 (A3 read-only table_reader_schema; TiFlash/MPP blocked-by:DEF.MPP; static partition blocked-by:EXC.B (B1); pre-Open fallback guards)
     pub async fn build_table_reader(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -3128,11 +3135,8 @@ impl ExecutorBuilder {
 
         // Pre-Open fallback guards (spec §11.1, §11.2): detect unsupported branches before
         // sharing StatementContext or opening any executor.
-        if ts.is_partition().0 {
-            self.err = Some(blocked(
-                "D06.4",
-                "static partitioned table read (PartitionedTable.GetPartition)",
-            ));
+        if let Err(err) = check_no_static_partition(ts.is_partition().0) {
+            self.err = Some(err);
             return None;
         }
 
@@ -3226,9 +3230,9 @@ impl ExecutorBuilder {
 
 /// buildNoRangeIndexReader constructs an [`IndexReaderExecutor`] without setting its ranges.
 ///
-/// Static partitioned tables and cached tables stop at `blocked("D06.4", ...)` before any
-/// `StatementContext` mutation (spec §11.1–§11.2).
-// go: buildNoRangeIndexReader L2 (static partition and cached table stop at blocked-by:D06.4 before mutating StatementContext)
+/// Static partitioned tables stop at `blocked("EXC.B", ...)` (B1) and cached tables stop at
+/// `blocked("D06.4", ...)` before any `StatementContext` mutation (spec §11.1–§11.2).
+// go: buildNoRangeIndexReader L2 (static partition blocked-by:EXC.B (B1) and cached table blocked-by:D06.4 before mutating StatementContext)
 pub async fn build_no_range_index_reader(
     b: &mut ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -3258,16 +3262,9 @@ pub async fn build_no_range_index_reader(
             is.table.id
         )));
     };
-    let (is_partition, physical_table_id) = is.is_partition();
-    let physical_table_id = if is_partition {
-        return Err(blocked(
-            "D06.4",
-            "static partitioned table read in IndexReader (PartitionedTable.GetPartition)",
-        ));
-    } else {
-        let _ = physical_table_id;
-        is.table.id
-    };
+    let (is_partition, _physical_table_id) = is.is_partition();
+    check_no_static_partition(is_partition)?;
+    let physical_table_id = is.table.id;
     if is.table.table_cache_status_type != TableCacheStatusDisable
         || tbl.as_cached_table().is_some()
     {
@@ -3379,11 +3376,8 @@ impl ExecutorBuilder {
 
         // Pre-Open fallback guards (spec §11.1, §11.2): detect unsupported branches before
         // mutating StatementContext or opening any executor.
-        if is.is_partition().0 {
-            self.err = Some(blocked(
-                "D06.4",
-                "static partitioned table read in IndexReader (PartitionedTable.GetPartition)",
-            ));
+        if let Err(err) = check_no_static_partition(is.is_partition().0) {
+            self.err = Some(err);
             return None;
         }
         if let Err(err) = check_no_global_index(&is.table, Some(&is.index)) {
@@ -3542,12 +3536,8 @@ impl ExecutorBuilder {
 
         // Pre-Open fallback guards (spec §11.1, §11.2): detect unsupported branches before
         // mutating StatementContext, TelemetryInfo, or opening any executor.
-        if is.is_partition().0 || ts.is_partition().0 {
-            // glue: blocked-by:D06.4 (static partitioned table read in buildIndexLookUpReader)
-            self.err = Some(blocked(
-                "D06.4",
-                "static partitioned table read in IndexLookUpReader (PartitionedTable.GetPartition)",
-            ));
+        if let Err(err) = check_no_static_partition(is.is_partition().0 || ts.is_partition().0) {
+            self.err = Some(err);
             return None;
         }
         if let Err(err) = check_no_global_index(&is.table, Some(&is.index)) {
@@ -3655,7 +3645,7 @@ impl ExecutorBuilder {
     /// Unsupported branches (static partitioned tables, global indexes, cached tables) stop here
     /// before mutating `StatementContext` or `TelemetryInfo` (and roll back on later error) so
     /// the router can fall back cleanly.
-    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guards for static partition and cached table blocked-by:D06.4 and global index blocked-by:D09.12 before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
+    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guards for static partition blocked-by:EXC.B (B1), cached table blocked-by:D06.4, and global index blocked-by:D09.12 before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
     pub async fn build_index_merge_reader(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -3678,11 +3668,8 @@ impl ExecutorBuilder {
         }
 
         // Pre-Open boundary guards before mutating StatementContext / TelemetryInfo.
-        if ts.is_partition().0 {
-            self.err = Some(blocked(
-                "D06.4",
-                "static partitioned table read in IndexMergeReader (PartitionedTable.GetPartition)",
-            ));
+        if let Err(err) = check_no_static_partition(ts.is_partition().0) {
+            self.err = Some(err);
             return None;
         }
         if ts.table.table_cache_status_type != TableCacheStatusDisable {
@@ -3698,11 +3685,8 @@ impl ExecutorBuilder {
                 .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
             {
                 assert_by_items_are_columns(&is.by_items);
-                if is.is_partition().0 {
-                    self.err = Some(blocked(
-                        "D06.4",
-                        "static partitioned table read in IndexMergeReader (PartitionedTable.GetPartition)",
-                    ));
+                if let Err(err) = check_no_static_partition(is.is_partition().0) {
+                    self.err = Some(err);
                     return None;
                 }
                 if let Err(err) = check_no_global_index(&is.table, Some(&is.index)) {
@@ -3714,11 +3698,8 @@ impl ExecutorBuilder {
                 .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
             {
                 assert_by_items_are_columns(&partial_ts.by_items);
-                if partial_ts.is_partition().0 {
-                    self.err = Some(blocked(
-                        "D06.4",
-                        "static partitioned table read in IndexMergeReader (PartitionedTable.GetPartition)",
-                    ));
+                if let Err(err) = check_no_static_partition(partial_ts.is_partition().0) {
+                    self.err = Some(err);
                     return None;
                 }
             } else {
@@ -4081,7 +4062,7 @@ impl DataReaderBuilder {
 }
 
 /// buildTableReq builds the table-side DAG request and looks up the target table.
-// go: buildTableReq L2 (static partition and cached table stop at blocked-by:D06.4)
+// go: buildTableReq L2 (static partition blocked-by:EXC.B (B1); cached table blocked-by:D06.4)
 pub async fn build_table_req(
     b: &ExecutorBuilder,
     sctx: &mut dyn SessionContext,
@@ -4115,13 +4096,7 @@ pub async fn build_table_req(
         )));
     };
     let (is_partition, _physical_table_id) = ts.is_partition();
-    if is_partition {
-        // glue: blocked-by:D06.4 (static partitioned table read in buildTableReq)
-        return Err(blocked(
-            "D06.4",
-            "static partitioned table read in buildTableReq (PartitionedTable.GetPartition)",
-        ));
-    }
+    check_no_static_partition(is_partition)?;
     if ts.table.table_cache_status_type != TableCacheStatusDisable
         || tbl.as_cached_table().is_some()
     {
