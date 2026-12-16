@@ -1,5 +1,9 @@
-//! Unit tests for FD2 (`ExtractFD`, `FDToString`, `SessionState::map_hash_code_to_unique_id_4_extended_col`,
-//! and `DataSource::extract_fd` online-DDL / `N0` cache-miss paths that mock govec cannot reach).
+//! Targeted unit tests for FD2 (`ExtractFD`, `FDToString`,
+//! `SessionState::map_hash_code_to_unique_id_4_extended_col`, and `DataSource::extract_fd`
+//! online-DDL / `N0` cache-miss paths that mock govec cannot reach).
+//!
+//! Primary differential and branch/mutation coverage of `ExtractFD` / `FDToString` against
+//! Go TiDB v8.5.8 lives in `crates/planner/tests/govec_funcdep.rs`.
 
 use std::sync::Arc;
 
