@@ -230,6 +230,57 @@ pub fn check_privilege(
     pm: &dyn tidb_privilege::PrivilegeManager,
     vs: &[VisitInfo],
 ) -> Result<(), Error> {
+    check_privilege_filtered(active_roles, pm, vs, None)
+}
+
+/// Checks `vs` against `pm` while skipping local temporary tables (identical semantics to
+/// `visit_info4_priv_check` + `check_privilege`) without cloning `VisitInfo`s.
+///
+/// When `is.has_temporary_table()` is `false` (the common case on `InfoSchemaV2`), this skips
+/// per-entry `table_by_name` lookups completely; otherwise it deduplicates consecutive
+/// `(db, table)` lookups while preserving the 3-pass R30/R32 check order.
+// go-part: VisitInfo4PrivCheck + CheckPrivilege (zero-clone hot path)
+pub fn check_privilege_with_tmp_filter(
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+    pm: &dyn tidb_privilege::PrivilegeManager,
+    is: &dyn InfoSchemaLookup,
+    node: Option<&Stmt>,
+    vs: &[VisitInfo],
+) -> Result<(), Error> {
+    if node.is_none() || !is.has_temporary_table() {
+        return check_privilege_filtered(active_roles, pm, vs, None);
+    }
+    let mut keep = Vec::with_capacity(vs.len());
+    let mut last: Option<(&str, &str, bool)> = None;
+    let mut all_kept = true;
+    for v in vs {
+        let needed = match last {
+            Some((db, tbl, res)) if db == v.db && tbl == v.table => res,
+            _ => {
+                let res = need_check_tmp_table_priv(is, v);
+                last = Some((&v.db, &v.table, res));
+                res
+            }
+        };
+        keep.push(needed);
+        if !needed {
+            all_kept = false;
+        }
+    }
+    if all_kept {
+        check_privilege_filtered(active_roles, pm, vs, None)
+    } else {
+        check_privilege_filtered(active_roles, pm, vs, Some(&keep))
+    }
+}
+
+// go-part: CheckPrivilege (shared 3-pass R30/R32 implementation with optional keep mask)
+fn check_privilege_filtered(
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+    pm: &dyn tidb_privilege::PrivilegeManager,
+    vs: &[VisitInfo],
+    keep: Option<&[bool]>,
+) -> Result<(), Error> {
     use tidb_base::dbterror::plannererrors::ErrPrivilegeCheckFail;
     use tidb_base::mysql::{ErrColumnaccessDenied, ExtendedPriv, PrivilegeType, SelectPriv};
 
@@ -276,24 +327,25 @@ pub fn check_privilege(
     };
 
     let is_table_read = |v: &VisitInfo| -> bool { v.column == "*" };
+    let included = |idx: usize| -> bool { keep.is_none_or(|mask| mask[idx]) };
 
     // Pass 1 (R30): the table-read entries of every table of the statement, in slice order,
     // so that a table without read access answers 1142 before any column answers 1143.
-    for v in vs {
-        if is_table_read(v) {
+    for (idx, v) in vs.iter().enumerate() {
+        if included(idx) && is_table_read(v) {
             check_one(v)?;
         }
     }
     // Pass 2: the other entries (dynamic privileges, ordinary columns) in Go's slice order.
-    for v in vs {
-        if !is_table_read(v) && !is_deferred_rowid(v) {
+    for (idx, v) in vs.iter().enumerate() {
+        if included(idx) && !is_table_read(v) && !is_deferred_rowid(v) {
             check_one(v)?;
         }
     }
     // Pass 3: check R32 `_tidb_rowid` entries only after all ordinary column checks succeed,
     // so queries like `SELECT a FROM t WHERE _tidb_rowid = 1` still report Go's denied column `a`.
-    for v in vs {
-        if is_deferred_rowid(v) {
+    for (idx, v) in vs.iter().enumerate() {
+        if included(idx) && is_deferred_rowid(v) {
             check_one(v)?;
         }
     }
@@ -312,12 +364,21 @@ pub fn visit_info4_priv_check(
     node: Option<&Stmt>,
     vs: &[VisitInfo],
 ) -> Vec<VisitInfo> {
-    if node.is_none() {
+    if node.is_none() || !is.has_temporary_table() {
         return vs.to_vec();
     }
     let mut priv_visit_info = Vec::with_capacity(vs.len());
+    let mut last: Option<(&str, &str, bool)> = None;
     for v in vs {
-        if need_check_tmp_table_priv(is, v) {
+        let needed = match last {
+            Some((db, tbl, res)) if db == v.db && tbl == v.table => res,
+            _ => {
+                let res = need_check_tmp_table_priv(is, v);
+                last = Some((&v.db, &v.table, res));
+                res
+            }
+        };
+        if needed {
             priv_visit_info.push(v.clone());
         }
     }

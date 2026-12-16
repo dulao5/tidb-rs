@@ -239,7 +239,7 @@ pub fn plan_cache_preprocess(
         stmt.schema_version = is.schema_meta_version();
         // Clear stale definer view visit_infos captured under the old schema version;
         // rebuilt plans refresh both `stmt` and `PlanCacheValue`.
-        stmt.definer_visit_infos.clear();
+        stmt.definer_visit_infos = Arc::from([]);
     }
 
     // step 5: handle expiration: no cached plan to delete (A3).
@@ -466,11 +466,15 @@ fn adjust_cached_plan(
         stmt,
         Some(cached_val),
     )?;
-    if let Some(vis) = &cached_val.visit_infos {
-        stmt.visit_infos = vis.clone();
+    if let Some(vis) = &cached_val.visit_infos
+        && !Arc::ptr_eq(&stmt.visit_infos, vis)
+    {
+        stmt.visit_infos = Arc::clone(vis);
     }
-    if let Some(dvis) = &cached_val.definer_visit_infos {
-        stmt.definer_visit_infos = dvis.clone();
+    if let Some(dvis) = &cached_val.definer_visit_infos
+        && !Arc::ptr_eq(&stmt.definer_visit_infos, dvis)
+    {
+        stmt.definer_visit_infos = Arc::clone(dvis);
     }
     let plan = {
         let mut ctx = parts.plan_ctx(vars);
@@ -561,10 +565,13 @@ fn generate_new_plan_with_privs(
     let res = optimize_ast_node(vars, &mut node_w, is);
     vars.stmt_ctx_mut().in_prepared_plan_building = false;
     let (p, names, built_privs) = res?;
-    if let Some((ref vis, ref dvis)) = built_privs {
-        stmt.visit_infos = vis.clone();
-        stmt.definer_visit_infos = dvis.clone();
-    }
+    let shared_privs = built_privs.map(|(vis, dvis)| {
+        let vis: Arc<[crate::core::planbuilder::VisitInfo]> = Arc::from(vis);
+        let dvis: Arc<[crate::core::planbuilder::DefinerViewVisitInfo]> = Arc::from(dvis);
+        stmt.visit_infos = Arc::clone(&vis);
+        stmt.definer_visit_infos = Arc::clone(&dvis);
+        (vis, dvis)
+    });
 
     // check whether this plan is cacheable.
     if vars.stmt_ctx().plan_cache_tracker.use_cache() {
@@ -594,7 +601,7 @@ fn generate_new_plan_with_privs(
             new_plan_cache_value(&p, &names, param_types, &vars.stmt_ctx().stmt_hints)
     {
         cached.set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
-        if let Some((vis, dvis)) = built_privs {
+        if let Some((vis, dvis)) = shared_privs {
             cached.set_visit_infos(vis, dvis);
         }
         cache.put(&stmt.cache_key, Arc::new(cached), param_types, flush_gen);
@@ -651,12 +658,13 @@ fn check_prepared_priv_with_cached(
         let raw_visit_infos = cached_val
             .and_then(|c| c.visit_infos.as_deref())
             .unwrap_or(&stmt.visit_infos);
-        let visit_info = crate::core::optimizer::visit_info4_priv_check(
+        crate::core::optimizer::check_privilege_with_tmp_filter(
+            &vars.active_roles,
+            pm,
             is,
             Some(&stmt.prepared_ast.stmt),
             raw_visit_infos,
-        );
-        crate::core::optimizer::check_privilege(&vars.active_roles, pm, &visit_info)?;
+        )?;
         let definer_visit_infos = cached_val
             .and_then(|c| c.definer_visit_infos.as_deref())
             .unwrap_or(&stmt.definer_visit_infos);

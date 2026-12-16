@@ -132,16 +132,20 @@ pub fn plan_cache_value_heap_size(v: &PlanCacheValue) -> i64 {
         + v.plan_digest
             .as_ref()
             .map_or(0, |d| (d.bytes().len() + d.string().len()) as i64);
-    if let Some(vis) = &v.visit_infos {
-        h.bytes += (vis.capacity() * size_of::<crate::core::planbuilder::VisitInfo>()) as i64;
-        for vi in vis {
+    if let Some(vis) = &v.visit_infos
+        && h.first(vis)
+    {
+        h.bytes += (vis.len() * size_of::<crate::core::planbuilder::VisitInfo>()) as i64;
+        for vi in vis.iter() {
             h.bytes += (vi.db.capacity() + vi.table.capacity() + vi.column.capacity()) as i64;
         }
     }
-    if let Some(dvis) = &v.definer_visit_infos {
+    if let Some(dvis) = &v.definer_visit_infos
+        && h.first(dvis)
+    {
         h.bytes +=
-            (dvis.capacity() * size_of::<crate::core::planbuilder::DefinerViewVisitInfo>()) as i64;
-        for dv in dvis {
+            (dvis.len() * size_of::<crate::core::planbuilder::DefinerViewVisitInfo>()) as i64;
+        for dv in dvis.iter() {
             h.bytes += (dv.db.capacity() + dv.view.capacity()) as i64
                 + (dv.visit_infos.capacity() * size_of::<crate::core::planbuilder::VisitInfo>())
                     as i64;
