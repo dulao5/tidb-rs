@@ -3792,10 +3792,13 @@ fn session_eval_context_tracks_user_roles_privilege_manager_and_cache_invalidati
         }
         fn request_dynamic_verification(
             &self,
-            _active_roles: &[RoleIdentity],
+            active_roles: &[RoleIdentity],
             priv_name: &str,
             _grantable: bool,
         ) -> bool {
+            if priv_name == "ROLE_DYN" {
+                return active_roles.iter().any(|r| r.username == "proc_role");
+            }
             priv_name != "DENIED_DYN"
         }
         fn request_dynamic_verification_with_user(
@@ -3857,9 +3860,11 @@ fn session_eval_context_tracks_user_roles_privilege_manager_and_cache_invalidati
     assert!(!pc3.request_verification("", "", "", ProcessPriv));
     assert!(pc3.request_verification("", "", "", SuperPriv));
     assert!(!pc3.request_dynamic_verification("DENIED_DYN", false));
+    assert!(!pc3.request_dynamic_verification("ROLE_DYN", false));
     assert!(!c3.eval().request_verification("", "", "", ProcessPriv));
+    assert!(!c3.eval().request_dynamic_verification("ROLE_DYN", false));
 
-    // Activating the role invalidates cache and allows ProcessPriv.
+    // Activating the role invalidates cache and allows ProcessPriv and ROLE_DYN.
     s.vars_mut().active_roles = vec![RoleIdentity {
         username: "proc_role".to_owned(),
         hostname: "%".to_owned(),
@@ -3871,6 +3876,8 @@ fn session_eval_context_tracks_user_roles_privilege_manager_and_cache_invalidati
         .get_privilege_checker(d4)
         .unwrap();
     assert!(pc4.request_verification("", "", "", ProcessPriv));
+    assert!(pc4.request_dynamic_verification("ROLE_DYN", false));
+    assert!(c4.eval().request_dynamic_verification("ROLE_DYN", false));
     assert_eq!(
         CurrentUserPropReader.active_roles(d4).unwrap()[0].to_string(),
         "`proc_role`@`%`"

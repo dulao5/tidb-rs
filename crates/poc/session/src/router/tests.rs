@@ -8676,3 +8676,84 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
         );
     }
 }
+
+/// Regression test for `bind_new_session_identity` (`poc/session/src/lib.rs`): even when no
+/// `PrivilegeManager` is loaded (`privilege_manager = None`), the new-stack session receives
+/// `user` and `active_roles` so `CURRENT_USER()`, `USER()`, and `CURRENT_ROLE()` succeed on
+/// the strict new stack instead of failing with "Missing session variable".
+#[test]
+fn router_evaluates_user_and_role_without_privilege_manager() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Case 1: no privilege manager, no active roles -> CURRENT_ROLE() is "NONE".
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut new = NewSession::new(None, None, None, compiled_defaults_cache());
+    new.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    crate::bind_new_session_identity(
+        new.session_mut(),
+        "alice",
+        "127.0.0.1",
+        "alice_auth".to_owned(),
+        "%".to_owned(),
+        Vec::new(),
+        None,
+    );
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+    let resp = rt
+        .block_on(r.query(&mut p, "SELECT CURRENT_USER(), USER(), CURRENT_ROLE()"))
+        .unwrap();
+    assert_eq!(r.new_stack().executed_stmts(), 1);
+    let (_, rows) = decode_encoded_rows(resp);
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("alice_auth@%".to_owned()),
+            Some("alice@127.0.0.1".to_owned()),
+            Some("NONE".to_owned()),
+        ]]
+    );
+
+    // Case 2: no privilege manager, active roles populated -> CURRENT_ROLE() returns sorted roles.
+    let mut p2 = poc();
+    p2.values.current_db = Some("test".into());
+    let mut new2 = NewSession::new(None, None, None, compiled_defaults_cache());
+    new2.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    crate::bind_new_session_identity(
+        new2.session_mut(),
+        "bob",
+        "localhost",
+        "bob".to_owned(),
+        "%".to_owned(),
+        vec![
+            tidb_parser::auth::RoleIdentity {
+                username: "r_b".to_owned(),
+                hostname: "%".to_owned(),
+            },
+            tidb_parser::auth::RoleIdentity {
+                username: "r_a".to_owned(),
+                hostname: "localhost".to_owned(),
+            },
+        ],
+        None,
+    );
+    let mut r2 = Router::new(NewStackMode::Strict, Box::new(new2), &p2.values());
+    let resp2 = rt
+        .block_on(r2.query(&mut p2, "SELECT CURRENT_USER(), USER(), CURRENT_ROLE()"))
+        .unwrap();
+    assert_eq!(r2.new_stack().executed_stmts(), 1);
+    let (_, rows2) = decode_encoded_rows(resp2);
+    assert_eq!(
+        rows2,
+        vec![vec![
+            Some("bob@%".to_owned()),
+            Some("bob@localhost".to_owned()),
+            Some("`r_a`@`localhost`,`r_b`@`%`".to_owned()),
+        ]]
+    );
+}

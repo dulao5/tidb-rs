@@ -27,13 +27,13 @@
 //!
 //! Optional properties (`NewEvalContext`): all nine Go registers are registered (Go code
 //! branches on whether a property exists). Backed: the InfoSchema, the store, the DDL owner
-//! (delegated to `Session::ddl_owner_fn`, defaulting to `false`), the current user and active
-//! roles (`SessionVars::user` / `active_roles`), the privilege checker (delegated to the
-//! session's `PrivilegeManager`, allowing all checks when `None` as in Go's nil-manager branch),
-//! and the session variables provider (`SessionVars` via `ExprSessionVars`). Taking the other
-//! three returns a boundary error so the statement falls back (spec §8.3): advisory locks
-//! (the session's lock table, D05.3), the restricted SQL executor (D00.3), and the sequence
-//! operator (D06.4).
+//! (`FIXED_PROPS.ddl_owner`, returning `false`: tidb-rs never takes part in the DDL owner
+//! election), the current user and active roles (`SessionVars::user` / `active_roles`), the
+//! privilege checker (delegated to the session's `PrivilegeManager`, allowing all checks when
+//! `None` as in Go's nil-manager branch), and the session variables provider (`SessionVars` via
+//! `ExprSessionVars`). Taking the other three returns a boundary error so the statement falls
+//! back (spec §8.3): advisory locks (the session's lock table, D05.3), the restricted SQL
+//! executor (D00.3), and the sequence operator (D06.4).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
