@@ -34,6 +34,7 @@ use tidb_codec::codec::encode_mysql_time;
 use tidb_codec::decimal::encode_decimal;
 use tidb_codec::float::encode_float;
 use tidb_codec::number::{encode_int, encode_uint};
+use tidb_expression::builtin::BuiltinMetadata;
 use tidb_expression::context::{err_ctx, type_ctx};
 use tidb_expression::{Column, EvalContext, EvalState, Expr, ExprRef, ScalarFunction};
 use tidb_kv::kv::{Client, ReqSubTypeBasic, ReqTypeDAG, ReqTypeSelect};
@@ -460,9 +461,7 @@ impl PbConverter<'_> {
 
         let mut encoded = None;
         if let Some(metadata) = expr.function.metadata() {
-            let mut m = tipb::InUnionMetadata::default();
-            m.set_in_union(metadata.in_union);
-            match m.write_to_bytes() {
+            match encode_builtin_metadata(&metadata) {
                 Ok(b) => encoded = Some(b),
                 Err(err) => {
                     let meta_str = format!("{metadata:?}");
@@ -492,6 +491,44 @@ impl PbConverter<'_> {
             children,
             Some(to_pb_field_type(&tp)),
         )
+    }
+}
+
+/// Marshals `BuiltinFunc::metadata()` to protobuf bytes (`proto.Marshal(metadata)` in Go).
+// glue: proto.Marshal for BuiltinMetadata (InUnionMetadata / GroupingFunctionMetadata)
+pub(crate) fn encode_builtin_metadata(
+    metadata: &BuiltinMetadata,
+) -> Result<Vec<u8>, protobuf::ProtobufError> {
+    match metadata {
+        BuiltinMetadata::InUnion(iu) => {
+            let mut m = tipb::InUnionMetadata::default();
+            m.set_in_union(iu.in_union);
+            m.write_to_bytes()
+        }
+        BuiltinMetadata::Grouping(g) => {
+            let mut m = tipb::GroupingFunctionMetadata::default();
+            if let Some(mode) = g.mode.and_then(tipb::GroupingMode::from_i32) {
+                m.set_mode(mode);
+            }
+            let marks: Vec<tipb::GroupingMark> = g
+                .grouping_marks
+                .iter()
+                .map(|nums| {
+                    let mut gm = tipb::GroupingMark::default();
+                    gm.set_grouping_nums(nums.clone());
+                    gm
+                })
+                .collect();
+            m.set_grouping_marks(RepeatedField::from_vec(marks));
+            // `tipb` is compiled with LITE_RUNTIME, where `write_to_bytes` -> `check_initialized`
+            // panics in `descriptor_static()` if required field `mode` is unset.
+            if !m.is_initialized() {
+                return Err(protobuf::ProtobufError::MessageNotInitialized {
+                    message: "GroupingFunctionMetadata",
+                });
+            }
+            m.write_to_bytes()
+        }
     }
 }
 

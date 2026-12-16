@@ -30,6 +30,7 @@ pub mod builtin_compare;
 pub mod builtin_control;
 pub mod builtin_convert_charset;
 pub mod builtin_encryption;
+pub mod builtin_grouping;
 pub mod builtin_ilike;
 pub mod builtin_info;
 pub mod builtin_json;

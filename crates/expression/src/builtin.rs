@@ -62,6 +62,25 @@ pub struct InUnionMetadata {
     pub in_union: bool,
 }
 
+/// `tipb.GroupingFunctionMetadata`: the metadata of `BuiltinGroupingImplSig`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupingFunctionMetadata {
+    /// Required `mode` (`tipb.GroupingMode`); `None` when `checkMetadata()` fails (mirrors
+    /// Go returning empty `&tipb.GroupingFunctionMetadata{}` so protobuf marshaling rejects it).
+    pub mode: Option<i32>,
+    /// `grouping_marks` (`repeated GroupingMark`).
+    pub grouping_marks: Vec<Vec<u64>>,
+}
+
+/// Pushdown metadata returned by [`BuiltinFunc::metadata`] (Go's `proto.Message`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinMetadata {
+    /// `tipb.InUnionMetadata` (`baseBuiltinCastFunc.metadata`).
+    InUnion(InUnionMetadata),
+    /// `tipb.GroupingFunctionMetadata` (`BuiltinGroupingImplSig.metadata`).
+    Grouping(GroupingFunctionMetadata),
+}
+
 /// `newBaseBuiltinCastFunc`: a `baseBuiltinCastFunc` over `builtin_func` (the base of the CAST
 /// signatures that read `inUnion`).
 // go: newBaseBuiltinCastFunc L1
@@ -433,6 +452,14 @@ impl BuiltinFunc {
             | "builtinSetDecimalVarSig"
             | "builtinSetIntVarSig"
             | "builtinSetTimeVarSig"
+            | "builtinValuesIntSig"
+            | "builtinValuesRealSig"
+            | "builtinValuesDecimalSig"
+            | "builtinValuesStringSig"
+            | "builtinValuesTimeSig"
+            | "builtinValuesDurationSig"
+            | "builtinValuesJSONSig"
+            | "builtinValuesVectorFloat32Sig"
             | "builtinSleepSig"
             | "builtinTiDBCurrentTsoSig"
             | "builtinUncompressSig" => SessionVarsPropReader.required_optional_eval_props(),
@@ -454,13 +481,65 @@ impl BuiltinFunc {
     }
 
     /// metadata returns the metadata of a function: the inner fields that are not in
-    /// `tipb.Expr.children` but must be pushed down. Only the CAST signatures that embed
-    /// `baseBuiltinCastFunc` have some (`in_union` is `Some`); `None` is Go's nil
-    /// `proto.Message`.
+    /// `tipb.Expr.children` but must be pushed down. CAST signatures that embed
+    /// `baseBuiltinCastFunc` return `InUnion`; `BuiltinGroupingImplSig` returns `Grouping`;
+    /// `None` is Go's nil `proto.Message`.
     // go: baseBuiltinFunc.metadata L1
     // go: baseBuiltinCastFunc.metadata L1
-    pub fn metadata(&self) -> Option<InUnionMetadata> {
-        self.in_union().map(|in_union| InUnionMetadata { in_union })
+    pub fn metadata(&self) -> Option<BuiltinMetadata> {
+        match &self.extra {
+            crate::eval::SigExtra::Cast { in_union } => {
+                Some(BuiltinMetadata::InUnion(InUnionMetadata {
+                    in_union: *in_union,
+                }))
+            }
+            crate::eval::SigExtra::Grouping(meta) => {
+                Some(BuiltinMetadata::Grouping(meta.metadata()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets `BuiltinGroupingImplSig` metadata (`SetMetadata`).
+    // glue: BuiltinFunc method forwarding to SigExtra::Grouping
+    pub fn set_grouping_metadata(
+        &mut self,
+        mode: i32,
+        grouping_marks: Vec<std::collections::BTreeSet<u64>>,
+    ) -> Result<(), Error> {
+        match &mut self.extra {
+            crate::eval::SigExtra::Grouping(meta) => meta.set_metadata(mode, grouping_marks),
+            _ => Err(Error::plain(
+                "set_grouping_metadata called on non-grouping signature",
+            )),
+        }
+    }
+
+    /// Returns `BuiltinGroupingImplSig.GetGroupingMode()`.
+    // glue: BuiltinFunc method forwarding to SigExtra::Grouping
+    pub fn get_grouping_mode(&self) -> i32 {
+        match &self.extra {
+            crate::eval::SigExtra::Grouping(meta) => meta.get_grouping_mode(),
+            _ => 0,
+        }
+    }
+
+    /// Returns `BuiltinGroupingImplSig.GetMetaGroupingMarks()`.
+    // glue: BuiltinFunc method forwarding to SigExtra::Grouping
+    pub fn get_meta_grouping_marks(&self) -> &[std::collections::BTreeSet<u64>] {
+        match &self.extra {
+            crate::eval::SigExtra::Grouping(meta) => meta.get_meta_grouping_marks(),
+            _ => &[],
+        }
+    }
+
+    /// Returns `BuiltinGroupingImplSig.isMetaInited`.
+    // glue: BuiltinFunc method forwarding to SigExtra::Grouping
+    pub fn is_grouping_meta_inited(&self) -> bool {
+        match &self.extra {
+            crate::eval::SigExtra::Grouping(meta) => meta.is_meta_inited,
+            _ => false,
+        }
     }
 
     // go: baseBuiltinFunc.setPbCode L1

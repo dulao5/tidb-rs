@@ -5265,6 +5265,9 @@ fn misc2b_sleep_kill_short_circuit_and_reset() {
         fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
             None
         }
+        fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
+            None
+        }
     }
 
     // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
@@ -6734,4 +6737,445 @@ fn misc3b_uncompress_rejects_truncated_zlib_streams() {
             .collect();
         assert_eq!(codes, vec![errno::ErrZlibZData], "vec={vec_mode}");
     }
+}
+
+#[test]
+fn misc4_in_json_and_vector_row_and_vec() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeJSON, TypeTiDBVectorFloat32, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{BuildContext, Column, Constant, EvalState, Expr, eval_expr};
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::Datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let st = EvalState::new();
+    let json_ft = new_field_type(TypeJSON);
+    let vec_ft = new_field_type(TypeTiDBVectorFloat32);
+
+    // IN(JSON): pb_code = 4007, vectorized = true; numeric equality 1 == 1.0, key order invariance, NULL handling.
+    let c0 = Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(json_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let c1 = Expr::Column(Column {
+        index: 1,
+        ret_type: Arc::new(json_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let mut j_datum = Datum::default();
+    j_datum.set_mysql_json(tidb_types::json::parse_binary_json_from_string(b"\"abc\"").unwrap());
+    let j_abc = Expr::Constant(Constant::new(j_datum, json_ft.clone())).into_ref();
+    let expr_j = new_function_base(
+        &*ctx,
+        ast_funcs::In,
+        new_field_type(TypeUnspecified),
+        vec![c0, c1, j_abc],
+    )
+    .unwrap();
+    assert!(expr_j.vectorized());
+    if let Expr::ScalarFunction(sf) = &*expr_j {
+        assert_eq!(sf.function.sig.name, "builtinInJSONSig");
+        assert_eq!(sf.function.pb_code(), 4007);
+    } else {
+        panic!("expected ScalarFunction");
+    }
+
+    let mut chk = new_chunk_with_capacity(&[json_ft.clone(), json_ft.clone()], 4);
+    chk.append_json(
+        0,
+        &tidb_types::json::parse_binary_json_from_string(b"1").unwrap(),
+    );
+    chk.append_json(
+        1,
+        &tidb_types::json::parse_binary_json_from_string(b"1.0").unwrap(),
+    );
+    chk.append_json(
+        0,
+        &tidb_types::json::parse_binary_json_from_string(b"{\"a\":1,\"b\":2}").unwrap(),
+    );
+    chk.append_json(
+        1,
+        &tidb_types::json::parse_binary_json_from_string(b"{\"b\":2,\"a\":1}").unwrap(),
+    );
+    chk.append_json(
+        0,
+        &tidb_types::json::parse_binary_json_from_string(b"\"xyz\"").unwrap(),
+    );
+    chk.append_null(1);
+    chk.append_null(0);
+    chk.append_json(
+        1,
+        &tidb_types::json::parse_binary_json_from_string(b"1").unwrap(),
+    );
+
+    let ev = ctx.get_eval_ctx();
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &expr_j, ETInt, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!((out.is_null(0), out.get_int64(0)), (false, 1));
+        assert_eq!((out.is_null(1), out.get_int64(1)), (false, 1));
+        assert!(out.is_null(2));
+        assert!(out.is_null(3));
+    }
+
+    // IN(VECTOR): pb_code = 0, novec.
+    let v0 = Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(vec_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let v1 = Expr::Column(Column {
+        index: 1,
+        ret_type: Arc::new(vec_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let expr_v = new_function_base(
+        &*ctx,
+        ast_funcs::In,
+        new_field_type(TypeUnspecified),
+        vec![v0, v1],
+    )
+    .unwrap();
+    assert!(!expr_v.vectorized());
+    if let Expr::ScalarFunction(sf) = &*expr_v {
+        assert_eq!(sf.function.sig.name, "builtinInVectorFloat32Sig");
+        assert_eq!(sf.function.pb_code(), 0);
+    }
+    let mut vchk = new_chunk_with_capacity(&[vec_ft.clone(), vec_ft.clone()], 3);
+    vchk.append_vector_float32(
+        0,
+        &tidb_types::vector::parse_vector_float32(b"[1,2]").unwrap(),
+    );
+    vchk.append_vector_float32(
+        1,
+        &tidb_types::vector::parse_vector_float32(b"[1,2]").unwrap(),
+    );
+    vchk.append_vector_float32(
+        0,
+        &tidb_types::vector::parse_vector_float32(b"[1,3]").unwrap(),
+    );
+    vchk.append_vector_float32(
+        1,
+        &tidb_types::vector::parse_vector_float32(b"[1,2]").unwrap(),
+    );
+    vchk.append_vector_float32(
+        0,
+        &tidb_types::vector::parse_vector_float32(b"[1,3]").unwrap(),
+    );
+    vchk.append_null(1);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &expr_v, ETInt, &vchk, &mut out,
+        )
+        .unwrap();
+        assert_eq!((out.is_null(0), out.get_int64(0)), (false, 1));
+        assert_eq!((out.is_null(1), out.get_int64(1)), (false, 0));
+        assert!(out.is_null(2));
+    }
+}
+
+#[test]
+fn misc4_bit_count_overflow_and_swar_parity() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{ModeStrictTransTables, TypeUnspecified, TypeVarchar};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, EvalState, Expr, eval_expr};
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::field_type::new_field_type;
+
+    // Verify bit_count matches Go's SWAR formula across signed/unsigned edge values.
+    fn go_swar(mut value: i64) -> i64 {
+        value = value.wrapping_sub((value >> 1) & 0x5555_5555_5555_5555);
+        value = (value & 0x3333_3333_3333_3333).wrapping_add((value >> 2) & 0x3333_3333_3333_3333);
+        value = (value & 0x0f0f_0f0f_0f0f_0f0f).wrapping_add((value >> 4) & 0x0f0f_0f0f_0f0f_0f0f);
+        value = value.wrapping_add(value >> 8);
+        value = value.wrapping_add(value >> 16);
+        value = value.wrapping_add(value >> 32);
+        value & 0x7f
+    }
+    for v in [
+        0i64,
+        1,
+        -1,
+        29,
+        i64::MIN,
+        i64::MAX,
+        0x5555_5555_5555_5555,
+        -0x5555_5555_5555_5556,
+    ] {
+        assert_eq!(
+            tidb_expression::builtin_other::bit_count(v),
+            go_swar(v),
+            "value={v:#x}"
+        );
+    }
+
+    // Strict mode: CAST('999999999999999999999999' AS SIGNED) returns ErrOverflow -> BIT_COUNT returns 64
+    // in both row and vectorized modes.
+    let ev = es::new_eval_context(vec![
+        es::with_sql_mode(ModeStrictTransTables),
+        es::with_err_level_map(Default::default()),
+    ]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+    let str_ft = new_field_type(TypeVarchar);
+    let col0 = Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(str_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let expr = new_function_base(
+        &*ctx,
+        ast_funcs::BitCount,
+        new_field_type(TypeUnspecified),
+        vec![col0],
+    )
+    .unwrap();
+    assert!(expr.vectorized());
+    assert_eq!(expr.get_type(&*ev).get_flen(), 2);
+
+    let mut chk = new_chunk_with_capacity(&[str_ft], 4);
+    chk.append_string(0, b"29");
+    chk.append_string(0, b"999999999999999999999999");
+    chk.append_null(0);
+    chk.append_string(0, b"-1");
+
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(&*ev, &st, &mut rpn, vec_mode, &expr, ETInt, &chk, &mut out).unwrap();
+        assert_eq!((out.is_null(0), out.get_int64(0)), (false, 4));
+        assert_eq!((out.is_null(1), out.get_int64(1)), (false, 64));
+        assert!(out.is_null(2));
+        assert_eq!((out.is_null(3), out.get_int64(3)), (false, 64));
+    }
+}
+
+#[test]
+fn misc4_get_param_values_and_errors() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{MaxFieldVarCharLength, TypeLonglong, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, EvalState, Expr, eval_expr};
+    use tidb_parser::types::ETString;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let params = vec![
+        new_int_datum(-7),
+        new_string_datum(b"abc".to_vec()),
+        Datum::default(), // KindNull -> ""
+    ];
+    let ev = es::new_eval_context(vec![es::with_param_list(&params)]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+    let int_ft = new_field_type(TypeLonglong);
+    let col0 = Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(int_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let expr = new_function_base(
+        &*ctx,
+        ast_funcs::GetParam,
+        new_field_type(TypeUnspecified),
+        vec![col0],
+    )
+    .unwrap();
+    assert!(expr.vectorized());
+    assert_eq!(expr.get_type(&*ev).get_flen(), MaxFieldVarCharLength);
+
+    let mut chk = new_chunk_with_capacity(std::slice::from_ref(&int_ft), 4);
+    chk.append_int64(0, 0);
+    chk.append_int64(0, 1);
+    chk.append_int64(0, 2);
+    chk.append_null(0);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &chk, &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.get_string(0), b"-7");
+        assert_eq!(out.get_string(1), b"abc");
+        assert_eq!(out.get_string(2), b"");
+        assert!(out.is_null(3));
+    }
+
+    let mut chk_oob = new_chunk_with_capacity(&[int_ft], 1);
+    chk_oob.append_int64(0, 9);
+    for vec_mode in [false, true] {
+        let mut rpn = RpnState::default();
+        let mut out = rt::empty_column();
+        assert!(
+            eval_expr(
+                &*ev, &st, &mut rpn, vec_mode, &expr, ETString, &chk_oob, &mut out
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn misc4_values_and_grouping_direct_vec() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified, UnsignedFlag};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs;
+    use tidb_expression::builtin_grouping::{
+        GROUPING_MODE_BIT_AND, GROUPING_MODE_NUMERIC_CMP, GROUPING_MODE_NUMERIC_SET,
+        grouping_vec_eval_int,
+    };
+    use tidb_expression::builtin_other::new_values_func;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::scalar_function::{new_function, new_function_with_init};
+    use tidb_expression::{Column, EvalState, Expr, eval_expr};
+    use tidb_parser::types::ETInt;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::etc::FieldType;
+    use tidb_types::field_type::new_field_type;
+
+    // 1. VALUES() requires OptPropSessionVars, novec, reads CurrInsertValues or returns NULL when empty.
+    let int_ft = new_field_type(TypeLonglong);
+    let mut curr_chk = new_chunk_with_capacity(std::slice::from_ref(&int_ft), 1);
+    curr_chk.append_int64(0, 42);
+    let sv = tidb_sessionctx::expropt::StaticExprSessionVars::with_defaults()
+        .with_curr_insert_values(tidb_chunk::RowHandle::new(Arc::new(curr_chk), 0));
+    let ev = es::new_eval_context(vec![es::with_optional_property(vec![Arc::new(
+        tidb_sessionctx::expropt::new_session_vars_provider(Arc::new(sv)),
+    )])]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+    let sf = new_values_func(&*ctx, 0, int_ft.clone()).unwrap();
+    assert_eq!(
+        sf.function.required_optional_eval_props(),
+        tidb_sessionctx::exprctx::OptPropSessionVars.as_prop_key_set()
+    );
+    let expr = Expr::ScalarFunction(sf).into_ref();
+    assert!(!expr.vectorized());
+    let mut in_chk = new_chunk_with_capacity::<FieldType>(&[], 2);
+    in_chk.set_num_virtual_rows(2);
+    let mut out = rt::empty_column();
+    eval_expr(
+        &*ev,
+        &st,
+        &mut RpnState::default(),
+        false,
+        &expr,
+        ETInt,
+        &in_chk,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.get_int64(0), 42);
+    assert_eq!(out.get_int64(1), 42);
+
+    // 2. GROUPING: default_scalar_function_check rejects uninitialized NewFunction;
+    //    ReHashCode distinguishes mode & marks; direct grouping_vec_eval_int covers all 3 modes.
+    let uint_ft = tidb_types::field_type_builder::new_field_type_builder()
+        .set_type(TypeLonglong)
+        .set_flag(UnsignedFlag)
+        .build_p();
+    let c0 = Expr::Column(Column {
+        index: 0,
+        ret_type: Arc::new(uint_ft.clone()),
+        ..Column::default()
+    })
+    .into_ref();
+    let err = new_function(
+        &*ctx,
+        ast_funcs::Grouping,
+        new_field_type(TypeUnspecified),
+        vec![Arc::clone(&c0)],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("grouping meta data hasn't been initialized"),
+        "unexpected error: {err}"
+    );
+
+    let base_expr = new_function_with_init(
+        &*ctx,
+        ast_funcs::Grouping,
+        new_field_type(TypeUnspecified),
+        None,
+        vec![c0],
+    )
+    .unwrap();
+    let Expr::ScalarFunction(mut sf1) = (*base_expr).clone() else {
+        panic!("expected ScalarFunction");
+    };
+    let mut sf2 = sf1.clone();
+    sf1.function
+        .set_grouping_metadata(
+            GROUPING_MODE_BIT_AND,
+            vec![BTreeSet::from([2u64]), BTreeSet::from([1u64])],
+        )
+        .unwrap();
+    sf2.function
+        .set_grouping_metadata(
+            GROUPING_MODE_NUMERIC_CMP,
+            vec![BTreeSet::from([2u64]), BTreeSet::from([1u64])],
+        )
+        .unwrap();
+    assert_ne!(sf1.hash_code(), sf2.hash_code());
+
+    let mut gchk = new_chunk_with_capacity(&[uint_ft], 4);
+    for gid in [0u64, 1, 2, 3] {
+        gchk.append_uint64(0, gid);
+    }
+    let mut gcol = rt::empty_column();
+    grouping_vec_eval_int(&sf1.function, &*ev, &st, &gchk, &mut gcol).unwrap();
+    assert_eq!(
+        (0..4).map(|i| gcol.get_int64(i)).collect::<Vec<_>>(),
+        vec![3, 2, 1, 0]
+    );
+    grouping_vec_eval_int(&sf2.function, &*ev, &st, &gchk, &mut gcol).unwrap();
+    assert_eq!(
+        (0..4).map(|i| gcol.get_int64(i)).collect::<Vec<_>>(),
+        vec![3, 3, 2, 0]
+    );
+
+    let mut sf3 = sf1.clone();
+    sf3.function
+        .set_grouping_metadata(
+            GROUPING_MODE_NUMERIC_SET,
+            vec![BTreeSet::from([1u64, 3]), BTreeSet::from([2, 3])],
+        )
+        .unwrap();
+    grouping_vec_eval_int(&sf3.function, &*ev, &st, &gchk, &mut gcol).unwrap();
+    assert_eq!(
+        (0..4).map(|i| gcol.get_int64(i)).collect::<Vec<_>>(),
+        vec![3, 1, 2, 0]
+    );
 }

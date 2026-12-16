@@ -289,6 +289,11 @@ impl ExprSessionVars for SessionView {
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
         self.mem_tracker.clone()
     }
+
+    // glue: N2 narrow interface over SessionView (read-only compute node has no CurrInsertValues)
+    fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
+        None
+    }
 }
 
 /// ExprContext implements `ExprContext`

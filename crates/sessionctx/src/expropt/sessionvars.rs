@@ -89,6 +89,7 @@ pub struct StaticExprSessionVars {
     sql_killer: Option<Arc<SqlKiller>>,
     reset_sleep_kill: bool,
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
+    curr_insert_values: Option<tidb_chunk::RowHandle>,
 }
 
 impl StaticExprSessionVars {
@@ -110,6 +111,7 @@ impl StaticExprSessionVars {
             sql_killer: None,
             reset_sleep_kill: true,
             mem_tracker: None,
+            curr_insert_values: None,
         }
     }
 
@@ -150,6 +152,13 @@ impl StaticExprSessionVars {
     // glue: builder helper for tests and govec
     pub fn with_mem_tracker(mut self, tracker: Arc<tidb_memory::Tracker>) -> Self {
         self.mem_tracker = Some(tracker);
+        self
+    }
+
+    /// Attaches a `CurrInsertValues` row for `VALUES()` evaluation in tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_curr_insert_values(mut self, row: tidb_chunk::RowHandle) -> Self {
+        self.curr_insert_values = Some(row);
         self
     }
 }
@@ -226,5 +235,10 @@ impl ExprSessionVars for StaticExprSessionVars {
     // glue: N2 narrow interface (for StmtCtx.MemTracker)
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
         self.mem_tracker.clone()
+    }
+
+    // glue: N2 narrow interface (for CurrInsertValues)
+    fn curr_insert_values(&self) -> Option<tidb_chunk::Row<'_>> {
+        self.curr_insert_values.as_ref().map(|h| h.row())
     }
 }

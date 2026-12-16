@@ -141,6 +141,7 @@ const KNOWN_MISMATCHES: &[(&str, &str, &str)] = &[
     ("InDecimal", "warning", "#493"),
     ("InDuration", "warning", "#493"),
     ("InInt", "warning", "#493"),
+    ("InJson", "value", "#496"),
     ("InReal", "warning", "#493"),
     ("InTime", "warning", "#493"),
     ("IntDivideDecimal", "warning", "#493"),
@@ -256,10 +257,6 @@ const COLLATOR_WEIGHT_SIGS: &[&str] = &[
 /// Pushable signatures (in the families the oracle covers) that it does not reach, and why.
 /// A listed signature that the oracle now reaches fails the test (remove the row).
 const NOT_COVERED: &[(&str, &str)] = &[
-    (
-        "InJson",
-        "tidb-rs builds IN over JSON as a boundary error (the IN function class, D08.9)",
-    ),
     ("DecimalIsFalseWithNull", IS_FALSE_WITH_NULL),
     ("IntIsFalseWithNull", IS_FALSE_WITH_NULL),
     ("RealIsFalseWithNull", IS_FALSE_WITH_NULL),

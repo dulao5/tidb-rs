@@ -12,8 +12,7 @@
 //! - `NewFunction*`/`newFunctionImpl`/`typeInferForNull` build CAST, `to_binary` and
 //!   `from_binary`; the classes of `funcs` follow their families (D08.3–D08.9, see
 //!   [`crate::builtin_registry::function_class`]). `Hash64`/`Equals` are cascades-only (EXC.B);
-//!   `ReHashCode`'s branch for `grouping` needs `BuiltinGroupingImplSig` (D08.9) and panics
-//!   until then; `wrapEvalAssert` is intest-only (spec §4).
+//!   `wrapEvalAssert` is intest-only (spec §4).
 
 #![allow(non_upper_case_globals)]
 
@@ -25,6 +24,7 @@ use tidb_base::errors::RedactLogDisable;
 use tidb_base::mysql;
 use tidb_chunk::{Column as ChunkColumn, Row};
 use tidb_codec::bytes::encode_compact_bytes;
+use tidb_codec::number::encode_int;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::{
     ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp,
@@ -786,7 +786,7 @@ fn simple_canonicalized_hash_code(sf: &ScalarFunction) -> Vec<u8> {
 /// ReHashCode is used after we change the argument in place. Returns the new hash code
 /// (Go stores it in `sf.hashcode` and clears `canonicalhashcode`; [`ScalarFunction::hash_code`]
 /// stores it, [`ScalarFunction::clean_hash_code`] clears both).
-// go: ReHashCode L2 (returns the code; grouping branch waits for BuiltinGroupingImplSig, D08.9)
+// go: ReHashCode L1
 pub fn re_hash_code(sf: &ScalarFunction) -> Vec<u8> {
     let mut code = vec![scalarFunctionFlag];
     encode_compact_bytes(&mut code, sf.func_name.l.as_bytes());
@@ -798,8 +798,16 @@ pub fn re_hash_code(sf: &ScalarFunction) -> Vec<u8> {
         code.push(eval_tp.0);
     }
     if sf.func_name.l == ast_func::Grouping {
-        // Registered exemption: BuiltinGroupingImplSig (grouping mode and marks) is D08.9.
-        panic!("ReHashCode of grouping needs BuiltinGroupingImplSig (D08.9)");
+        encode_int(&mut code, sf.function.get_grouping_mode() as i64);
+        let marks = sf.function.get_meta_grouping_marks();
+        encode_int(&mut code, marks.len() as i64);
+        for mark in marks {
+            encode_int(&mut code, mark.len() as i64);
+            // BTreeSet yields keys in ascending order, matching Go's slices.Sort(keys).
+            for &k in mark {
+                encode_int(&mut code, k as i64);
+            }
+        }
     }
     code
 }
@@ -999,11 +1007,15 @@ fn new_function_impl_inner(
 }
 
 /// The check `NewFunction`, `NewFunctionBase` and `NewFunctionTryFold` run on the built
-/// node. Go returns an error for a `grouping` function whose meta data is not initialized;
-/// `BuiltinGroupingImplSig` is D08.9 and cannot be built yet, so no node reaches that check.
-// go: defaultScalarFunctionCheck L2 (the grouping branch waits for D08.9)
+/// node. Returns an error for a `grouping` function whose metadata is not initialized.
+// go: defaultScalarFunctionCheck L1
 pub fn default_scalar_function_check(function: ScalarFunction) -> Result<ExprRef, Error> {
     // todo: more scalar function init actions can be added here, or setting up with customized init callback.
+    if function.func_name.l == ast_func::Grouping && !function.function.is_grouping_meta_inited() {
+        return Err(Error::plain(
+            "grouping meta data hasn't been initialized, try use function clone instead",
+        ));
+    }
     Ok(Expr::ScalarFunction(function).into_ref())
 }
 

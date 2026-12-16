@@ -130,6 +130,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zmisc3b.go`.
         "misc3bbuild" => super::cast_arith::exec("arbuild", p),
         "misc3bprop" => Some(misc3b_prop(p)),
+        // MISC4 (IN(JSON)/IN(VECTOR), BIT_COUNT, GETPARAM, VALUES, GROUPING; D08.9),
+        // `govec/domains/cast_zmisc4.go`.
+        "misc4build" => super::cast_arith::exec("arbuild", p),
+        "misc4prop" => Some(misc4_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -807,5 +811,328 @@ fn misc3b_prop(p: &[Value]) -> Value {
             }),
         );
     }
+    Value::Object(m)
+}
+
+fn misc4_eval_both(
+    ev_row: &Arc<es::EvalContext>,
+    ev_vec: &Arc<es::EvalContext>,
+    expr_row: &ExprRef,
+    expr_vec: &ExprRef,
+    input: &tidb_chunk::Chunk,
+) -> (Value, Value) {
+    let st = EvalState::new();
+    let tp = expr_row.get_type(&**ev_row).into_owned();
+    let et = tp.eval_type();
+    let run = |ev: &Arc<es::EvalContext>, expr: &ExprRef, on: bool| -> Value {
+        ex_try(|| {
+            let mut rpn = RpnState::default();
+            let mut col = rt::empty_column();
+            let r = eval_expr(&**ev, &st, &mut rpn, on, expr, et, input, &mut col);
+            let mut o = Map::new();
+            o.insert("err".into(), err_or_null(&r));
+            o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+            if r.is_ok() {
+                o.insert("v".into(), column(&col, &tp, col.rows()));
+            }
+            Value::Object(o)
+        })
+    };
+    (run(ev_row, expr_row, false), run(ev_vec, expr_vec, true))
+}
+
+fn misc4_prop(p: &[Value]) -> Value {
+    match p[0].as_str().unwrap() {
+        "getparam" => misc4_prop_getparam(p),
+        "values" => misc4_prop_values(p),
+        "grouping" => misc4_prop_grouping(p),
+        other => panic!("misc4prop: unknown kind {other}"),
+    }
+}
+
+fn misc4_prop_getparam(p: &[Value]) -> Value {
+    let variant = p[1].as_i64().unwrap();
+    let params: Vec<tidb_types::datum::Datum> = p[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(super::datum_in)
+        .collect();
+    let ctx_row = ctx_of_with(&p[5], vec![es::with_param_list(&params)], None);
+    let ctx_vec = ctx_of_with(&p[5], vec![es::with_param_list(&params)], None);
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[3], &p[6], &Value::Null);
+    let do_clone = p[7].as_bool().unwrap();
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[4]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let res = match variant {
+                0 => new_function_base(
+                    &*ctx_row.0,
+                    tidb_expression::ast_funcs::GetParam,
+                    tp,
+                    args.clone(),
+                ),
+                1 => new_function(
+                    &*ctx_row.0,
+                    tidb_expression::ast_funcs::GetParam,
+                    tp,
+                    args.clone(),
+                ),
+                _ => new_function_try_fold(
+                    &*ctx_row.0,
+                    tidb_expression::ast_funcs::GetParam,
+                    tp,
+                    args.clone(),
+                ),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    Value::Object(m)
+}
+
+fn misc4_prop_values(p: &[Value]) -> Value {
+    let offset = p[1].as_u64().unwrap() as usize;
+    let ret_ft = super::ft_in(&p[2]);
+    let with_props = p[3].as_bool().unwrap();
+    let do_clone = p[7].as_bool().unwrap();
+
+    let make_ctx = || -> super::Ctxs {
+        let mut extra = Vec::new();
+        if with_props {
+            let mut sv = StaticExprSessionVars::with_defaults();
+            if !p[4].is_null() {
+                let curr_fts: Vec<tidb_types::etc::FieldType> =
+                    p[4].as_array().unwrap().iter().map(super::ft_in).collect();
+                let curr_row = p[5].as_array().unwrap();
+                let mut chk = tidb_chunk::chunk::new_chunk_with_capacity(&curr_fts, 1);
+                for (ci, d_val) in curr_row.iter().enumerate() {
+                    let d = super::datum_in(d_val);
+                    chk.append_datum(ci, &d);
+                }
+                sv = sv.with_curr_insert_values(tidb_chunk::RowHandle::new(Arc::new(chk), 0));
+            }
+            extra.push(es::with_optional_property(vec![Arc::new(
+                new_session_vars_provider(Arc::new(sv)),
+            )]));
+        }
+        ctx_of_with(&p[6], extra, None)
+    };
+    let ctx_row = make_ctx();
+    let ctx_vec = make_ctx();
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+
+    let mut m = Map::new();
+    let sf = tidb_expression::builtin_other::new_values_func(&*ctx_row.0, offset, ret_ft).unwrap();
+    let props = sf.function.required_optional_eval_props().0;
+    let expr_row: ExprRef = Expr::ScalarFunction(sf).into_ref();
+    m.insert("res".into(), dump(&expr_row));
+    m.insert("props".into(), json!(props));
+    m.insert("vec_flag".into(), json!(expr_row.vectorized()));
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*expr_row).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&expr_row)
+    };
+    let mut input =
+        tidb_chunk::chunk::new_chunk_with_capacity::<tidb_types::etc::FieldType>(&[], 2);
+    input.set_num_virtual_rows(2);
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &expr_row, &expr_vec, &input);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    Value::Object(m)
+}
+
+fn misc4_prop_grouping(p: &[Value]) -> Value {
+    let variant = p[1].as_i64().unwrap();
+    let set_meta = p[2].as_bool().unwrap();
+    let grp_mode = p[3].as_i64().unwrap() as i32;
+    let marks_in: Vec<Vec<u64>> = if p[4].is_null() {
+        Vec::new()
+    } else {
+        p[4].as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                a.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_u64().unwrap())
+                    .collect()
+            })
+            .collect()
+    };
+    let ctx_row = ctx_of(&p[7]);
+    let ctx_vec = ctx_of(&p[7]);
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[5], &p[8], &Value::Null);
+    let do_clone = p[9].as_bool().unwrap();
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[6]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            let res = match variant {
+                0 => tidb_expression::scalar_function::new_function_with_init(
+                    &*ctx_row.0,
+                    tidb_expression::ast_funcs::Grouping,
+                    tp,
+                    None,
+                    args.clone(),
+                ),
+                1 => new_function(
+                    &*ctx_row.0,
+                    tidb_expression::ast_funcs::Grouping,
+                    tp,
+                    args.clone(),
+                ),
+                _ => new_function_base(
+                    &*ctx_row.0,
+                    tidb_expression::ast_funcs::Grouping,
+                    tp,
+                    args.clone(),
+                ),
+            };
+            match res {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    let Expr::ScalarFunction(mut sf) = (*e).clone() else {
+        return Value::Object(m);
+    };
+    if set_meta {
+        let marks: Vec<std::collections::BTreeSet<u64>> = marks_in
+            .iter()
+            .map(|nums| nums.iter().copied().collect())
+            .collect();
+        match sf.function.set_grouping_metadata(grp_mode, marks) {
+            Ok(()) => {
+                m.insert("set_meta_err".into(), Value::Null);
+            }
+            Err(err) => {
+                m.insert("set_meta_err".into(), ex_err(&err));
+            }
+        }
+    }
+    m.insert("get_mode".into(), json!(sf.function.get_grouping_mode()));
+    let got_marks: Vec<Vec<u64>> = sf
+        .function
+        .get_meta_grouping_marks()
+        .iter()
+        .map(|s| s.iter().copied().collect())
+        .collect();
+    m.insert("get_marks".into(), json!(got_marks));
+
+    let hash_hex: String = sf.hash_code().iter().map(|b| format!("{b:02x}")).collect();
+    m.insert("hash_hex".into(), json!(hash_hex));
+
+    let meta_pb = match sf.function.metadata() {
+        Some(tidb_expression::builtin::BuiltinMetadata::Grouping(gm)) => {
+            if let Some(mode) = gm.mode
+                && (1..=3).contains(&mode)
+            {
+                json!([mode, gm.grouping_marks])
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Null,
+    };
+    m.insert("meta_pb".into(), meta_pb);
+
+    let expr_row: ExprRef = Expr::ScalarFunction(sf).into_ref();
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*expr_row).clone());
+        let ch: String = c.hash_code().iter().map(|b| format!("{b:02x}")).collect();
+        m.insert("clone_hash_hex".into(), json!(ch));
+        c
+    } else {
+        Arc::clone(&expr_row)
+    };
+    m.insert("vec_flag".into(), json!(expr_row.vectorized()));
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &expr_row, &expr_vec, &input);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
     Value::Object(m)
 }

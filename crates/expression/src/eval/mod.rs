@@ -434,6 +434,15 @@ pub enum SigExtra {
     /// `*aesModeAttr` of `builtinAes{Encrypt,Decrypt}{,IV}Sig` (encryption builtins); their
     /// `Clone` copies it.
     Aes(crate::builtin_encryption::AesModeAttr),
+    /// Column `offset` of `builtinValues*Sig` (`VALUES(col)` in `ON DUPLICATE KEY UPDATE`);
+    /// their `Clone` copies it.
+    Values {
+        /// `offset` into `SessionVars.CurrInsertValues`.
+        offset: usize,
+    },
+    /// Metadata state of `BuiltinGroupingImplSig` (`mode`, `groupingMarks`, `isMetaInited`);
+    /// its `Clone` copies all three fields.
+    Grouping(crate::builtin_grouping::GroupingMeta),
 }
 
 impl PartialEq for SigExtra {
@@ -520,6 +529,8 @@ impl PartialEq for SigExtra {
             | (SigExtra::RegexpReplaceCache { .. }, SigExtra::None)
             | (SigExtra::None, SigExtra::RegexpReplaceCache { .. }) => true,
             (SigExtra::Aes(a), SigExtra::Aes(b)) => a == b,
+            (SigExtra::Values { offset: a }, SigExtra::Values { offset: b }) => a == b,
+            (SigExtra::Grouping(a), SigExtra::Grouping(b)) => a == b,
             _ => false,
         }
     }
