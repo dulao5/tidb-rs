@@ -397,6 +397,11 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   1. `extractTablePartition` 切片越界 panic（`pkg/planner/core/expression_codec_fn.go:111-118`）：表名中 `)` 出现在 `(` 之前（如 `tidb_encode_record_key('m6','tp)x(',3)`）时，Go 仅检查 `start != -1 && end != -1` 而未检查 `end > start`，直接触发 `ERROR 1105: runtime error: slice bounds out of range`。`tidb-rs` 补 `end < start` 守卫，按普通表名返回 `1146 Table doesn't exist`。
   2. CommonHandle 主键参数个数不匹配报错文案（`pkg/planner/core/expression_codec_fn.go:136`）：Go 将 `pkArgs` 切片直接传给 `%d` 输出指针地址（如 `got [275036530560]`）；`tidb-rs` 输出参数个数（`got 1`）。
   - 两者仅涉及错误路径、不改变存储/线协议交互，`tidb-rs` 保持干净的非 panic 与整数计数行为，已在 `#1175` 登记供维护者纳入负责人日报。
+- **`MISC5b-2` 三处 Go v8.5.8 panic 缺陷（`#1177`，`upstream-pitfall` + `go-bug-fixed`，宪法第 9.3 条）**：
+  1. `DecodeBinaryPlan` 空 `ExplainData` 空指针解引用 panic（`pkg/util/plancodec/binary_plan_decode.go:46`）：`tidb_decode_binary_plan('AA==')` 解码得到 `pb.Main == nil`，Go 直接解引用触发 `ERROR 1105: runtime error: invalid memory address or nil pointer dereference`；`tidb-rs` 以 `if let Some(main)` 守卫并返回 `""`（符合 Go 第 50 行 `len(rows) == 0` 意图）。
+  2. `IsTempIndexKey` 切片越界 panic（`pkg/tablecodec/tablecodec.go:1305`）：对 12–18 字节的索引键（如 `tidb_mvcc_info('7480000000000002e65f6980')`），`IsIndexKey` 仅检查 `len >= 11`，紧接着 `IsTempIndexKey` 切片 `[11:19]` 触发 `slice bounds out of range`；`tidb-rs` 补 `encoded_key.len() >= 19` 守卫并返回正常 MVCC JSON。
+  3. `tidbMVCCInfoFunctionClass.getFunction` 漏调 `verifyArgs` panic（`pkg/expression/builtin_info.go:910-917`、`builtin.go:174,972`）：Go 已将 `TiDBMVCCInfo` 注册为 `minArgs=1, maxArgs=1`，但漏写 `c.verifyArgs(args)`，参数个数错误（如 `tidb_mvcc_info('74','x')`）落入 `newBaseBuiltinFuncWithTp` 触发 `panic("unexpected length of args and argTps")`（被 Go 会话 recover 转为 `ERROR 1105`）。Rust 若移除 `verify_args` 将在 `builtin.rs:215` 直接触发 `panic!`；`tidb-rs` 保留 `self.base.verify_args(&args)?`，与其余 25 个 `builtin_info` 函数一致返回标准 `ERROR 1582 (42000): Incorrect parameter count`。
+  - 三者均为畸形/非法输入下的 Go 非预期 panic，不改变存储/线协议交互，`tidb-rs` 保持非 panic 行为，已在 `#1177` 登记。
 
 ## 本文所用 ID
 
@@ -431,4 +436,4 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
 - `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
 - `X`：不移植的 Go 代码（写路径如 `NEXTVAL`/`SETVAL`、DDL、测试工具等）
-- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`、`#1152`、`#1153`、`#1154`、`#1174`、`#1175`：tidb-rs 仓库的 issue / PR 编号
+- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`、`#1152`、`#1153`、`#1154`、`#1173`、`#1174`、`#1175`、`#1176`、`#1177`：tidb-rs 仓库的 issue / PR 编号

@@ -7719,6 +7719,21 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
     idx_key_no_temp.extend_from_slice(&[0x03]);
     let idx_hex_no_temp: String = idx_key_no_temp.iter().map(|b| format!("{b:02x}")).collect();
 
+    // 4. Third non-temp index key whose temp index key has ONLY a lock (no writes/values).
+    let mut idx_key_lock_only_temp = tidb_tablecodec::gen_table_index_prefix(100).to_vec();
+    tidb_codec::encode_int(&mut idx_key_lock_only_temp, 4);
+    idx_key_lock_only_temp.extend_from_slice(&[0x04]);
+    let idx_hex_lock_only: String = idx_key_lock_only_temp
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut temp_idx_key_lock_only = idx_key_lock_only_temp.clone();
+    tidb_tablecodec::index_key2_temp_index_key(&mut temp_idx_key_lock_only);
+    let temp_idx_hex_lock_only: String = temp_idx_key_lock_only
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
     let mut entries = HashMap::new();
     entries.insert(
         rec_key.as_ref().to_vec(),
@@ -7792,6 +7807,21 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
                     commit_ts: 22,
                     ..Default::default()
                 }],
+                ..Default::default()
+            }),
+        },
+    );
+    entries.insert(
+        temp_idx_key_lock_only.clone(),
+        MvccGetByKeyResponse {
+            error: String::new(),
+            info: Some(MvccInfoDetail {
+                lock: Some(MvccLockDetail {
+                    op: 2,
+                    start_ts: 55,
+                    primary: b"p".to_vec(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
         },
@@ -7876,4 +7906,73 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
         )
     );
     assert_eq!(store.calls.lock().unwrap().len(), 1);
+
+    // Case 5: Lock-only temp index entry (no writes/values) still appends 2nd object.
+    store.calls.lock().unwrap().clear();
+    let json_lock_only = eval_mvcc(&idx_hex_lock_only);
+    assert_eq!(
+        json_lock_only,
+        format!(
+            r#"[{{"key":"{idx_hex_lock_only}","mvcc":{{"info":{{}}}}}},{{"key":"{temp_idx_hex_lock_only}","mvcc":{{"info":{{"lock":{{"type":2,"start_ts":55,"primary":"cA=="}}}}}}}}]"#
+        )
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 2);
+
+    // Case 6: Privilege checker granting EVERY privilege except SUPER must fail with 1227.
+    let st_ref_deny: Arc<dyn Storage> = store.clone();
+    let pc_no_super: Arc<dyn PrivilegeChecker> = Arc::new(AllowSuper(false));
+    let ev_deny = es::new_eval_context(vec![es::with_optional_property(vec![
+        Arc::new(KVStorePropProvider(Arc::new(move || {
+            Arc::clone(&st_ref_deny)
+        }))),
+        Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+            Arc::clone(&pc_no_super)
+        }))),
+    ])]);
+    let ctx_deny = es::new_expr_context(vec![es::with_eval_ctx(ev_deny)]);
+    let arg_deny: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(rec_hex_upper.as_bytes().to_vec()),
+        new_field_type(TypeVarchar),
+    )));
+    let f_deny = new_function_base(
+        &*ctx_deny,
+        ast::TiDBMVCCInfo,
+        new_field_type(TypeUnspecified),
+        vec![arg_deny],
+    )
+    .unwrap();
+    let deny_err = f_deny
+        .eval_string(
+            &*ctx_deny.get_static_eval_ctx(),
+            &EvalState::default(),
+            tidb_chunk::Row::default(),
+        )
+        .unwrap_err();
+    let deny_msg = deny_err.to_string();
+    assert!(
+        deny_msg.contains("1227") || deny_msg.contains("SUPER"),
+        "expected SUPER 1227 error, got: {deny_msg}"
+    );
+
+    // Case 7: Wrong argument count returns 1582 (ErrIncorrectParameterCount) instead of panicking (#1177).
+    let a1: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(b"74".to_vec()),
+        new_field_type(TypeVarchar),
+    )));
+    let a2: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(b"x".to_vec()),
+        new_field_type(TypeVarchar),
+    )));
+    let argc_err = new_function_base(
+        &*ctx,
+        ast::TiDBMVCCInfo,
+        new_field_type(TypeUnspecified),
+        vec![a1, a2],
+    )
+    .unwrap_err();
+    let argc_msg = argc_err.to_string();
+    assert!(
+        argc_msg.contains("1582") || argc_msg.contains("Incorrect parameter count"),
+        "expected 1582 ErrIncorrectParameterCount, got: {argc_msg}"
+    );
 }

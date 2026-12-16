@@ -2481,7 +2481,7 @@ pub static TIDB_MVCC_INFO_CLASS: TidbMvccInfoFunctionClass = TidbMvccInfoFunctio
 };
 
 impl FunctionClass for TidbMvccInfoFunctionClass {
-    // go: tidbMVCCInfoFunctionClass.getFunction L1
+    // go: tidbMVCCInfoFunctionClass.getFunction L2 (keeps verify_args to return ErrIncorrectParameterCount instead of Go's unguarded panic in newBaseBuiltinFuncWithTp; see #1177)
     fn get_function(
         &self,
         ctx: &dyn BuildContext,
@@ -2764,6 +2764,7 @@ pub fn tidb_mvcc_info_eval(
     };
     let resp = run_mvcc_sync(mvcc_store.get_mvcc_by_encoded_key(&encoded_key))?;
     let mut entries: Vec<(Vec<u8>, MvccGetByKeyResponse)> = vec![(s_bytes.into_owned(), resp)];
+    // Guard encoded_key.len() >= 19: Go's IsTempIndexKey slices [11:19] and panics on 12..=18-byte index keys (#1177).
     if tidb_tablecodec::is_index_key(&encoded_key)
         && encoded_key.len() >= 19
         && !tidb_tablecodec::is_temp_index_key(&encoded_key)

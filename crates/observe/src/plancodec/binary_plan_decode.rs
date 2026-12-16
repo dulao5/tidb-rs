@@ -38,7 +38,7 @@ const FULL_TITLE_FIELDS: &[&str] = &[
 ];
 
 /// DecodeBinaryPlan decodes the binary plan and displays it similar to EXPLAIN ANALYZE statement.
-// go: DecodeBinaryPlan L1
+// go: DecodeBinaryPlan L2 (guards nil pb.Main instead of panicking; see #1177)
 pub fn decode_binary_plan(binary_plan: &str) -> Result<String, Error> {
     let proto_bytes = decompress(binary_plan)?;
     let mut pb = ExplainData::new();
@@ -50,6 +50,7 @@ pub fn decode_binary_plan(binary_plan: &str) -> Result<String, Error> {
     // 1. decode the protobuf into strings
     let has_runtime_stats = pb.get_with_runtime_stats();
     let mut rows = Vec::new();
+    // Guard empty ExplainData (nil pb.Main): Go panics on nil deref; return "" cleanly (#1177).
     if let Some(main) = pb.main.as_ref() {
         rows = decode_binary_operator(main, "", true, has_runtime_stats, rows);
     }
@@ -440,21 +441,16 @@ mod tests {
         let bytes = marshal_explain_data(&data).unwrap();
         let encoded = compress(&bytes);
         let decoded = decode_binary_plan(&encoded).unwrap();
-        assert!(decoded.starts_with("\n| id "));
-        let lines: Vec<&str> = decoded.lines().collect();
-        // Leading newline + header + 3 operator rows = 5 lines.
-        assert_eq!(lines.len(), 5, "decoded:\n{decoded}");
-        assert!(lines[2].contains("HashJoin_8"));
-        assert!(lines[3].contains("├─IndexRangeScan_11(Build)"));
-        assert!(lines[3].contains("cop[tikv]"));
-        assert!(lines[3].contains("table:t2, index:idx_a(a, b)"));
-        assert!(lines[3].contains("512 Bytes"));
-        assert!(lines[3].contains("N/A"));
-        assert!(lines[4].contains("└─TableReader_10(Probe)"));
-        assert!(lines[4].contains("partition:p0,p1"));
-        assert!(lines[4].contains("time:1ms, loops:2, cop_task: {num: 1}"));
-        assert!(lines[4].contains("2 KB"));
-        assert!(lines[4].ends_with("  |"));
+        // Assert exact column alignment (multi-byte tree prefixes ├─ / └─ must be padded by
+        // rune count, not byte length) and "N/A" formatting for both negative memory and disk.
+        let expected = concat!(
+            "\n",
+            "| id                         | estRows | estCost | actRows | task      | access object               | execution info                        | operator info | memory    | disk     |\n",
+            "| HashJoin_8                 | 5.00    | 20.00   | 4       | root      |                             |                                       |               | 4 KB      | 0 Bytes  |\n",
+            "| ├─IndexRangeScan_11(Build) | 5.00    | 3.25    | 5       | cop[tikv] | table:t2, index:idx_a(a, b) |                                       | range:[1,5]   | 512 Bytes | N/A      |\n",
+            "| └─TableReader_10(Probe)    | 10.00   | 12.50   | 8       | root      | partition:p0,p1             | time:1ms, loops:2, cop_task: {num: 1} |               | N/A       | 2 KB     |\n",
+        );
+        assert_eq!(decoded, expected);
     }
 
     #[test]
