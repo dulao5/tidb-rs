@@ -224,6 +224,40 @@ impl LogicalPlan for LogicalUnionAll {
             self, ctx, prop,
         )
     }
+
+    /// ExtractFD implements base.LogicalPlan.<22nd> interface.
+    // go: LogicalUnionAll.ExtractFD L1 [M-PLAN]
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        _this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        // basically extract the children's fdSet.
+        let children = self.base.children.clone();
+        let mut child_fds = Vec::with_capacity(children.len());
+        for child in children {
+            let child_fd = base::extract_fd(ctx, child)?;
+            child_fds.push(child_fd);
+        }
+        // check the output columns' not-null property.
+        let mut res = crate::funcdep::FDSet::default();
+        let mut not_null_cols = tidb_base::intset::new_fast_int_set(&[]);
+        for col in &self.schema(&ctx.arena).columns {
+            not_null_cols.insert(col.unique_id as isize);
+        }
+        for child_fd in &child_fds {
+            not_null_cols.intersection_with(&child_fd.not_null_cols);
+        }
+        res.make_not_null(not_null_cols);
+        // check the equivalency between children.
+        let child_fd_refs: Vec<&crate::funcdep::FDSet> = child_fds.iter().collect();
+        let equivs = crate::funcdep::find_common_equiv_classes(&child_fd_refs);
+        for equiv in &equivs {
+            res.add_equivalence_union(equiv);
+        }
+        self.base.set_fds(res.clone());
+        Ok(res)
+    }
 }
 
 // go: appendNewTopNTraceStep L1

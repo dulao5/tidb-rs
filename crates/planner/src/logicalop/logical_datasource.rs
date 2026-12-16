@@ -12,11 +12,16 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::intset::new_fast_int_set;
 use tidb_base::kv;
-use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeLonglong, has_pri_key_flag};
+use tidb_base::mysql::{
+    NotNullFlag, PriKeyFlag, TypeLonglong, has_not_null_flag, has_pri_key_flag,
+};
 use tidb_expr_pushdown::infer_pushdown::push_down_exprs;
 use tidb_expression::constant_propagation::propagate_constant;
-use tidb_expression::util::{extract_columns_from_expressions, extract_cor_columns};
+use tidb_expression::util::{
+    extract_columns, extract_columns_from_expressions, extract_cor_columns,
+};
 use tidb_expression::{
     Column, CorrelatedColumn, ExprRef, Schema, column2_exprs, gc_column_expr_is_tidb_shard,
     get_used_list, new_schema,
@@ -539,12 +544,177 @@ impl LogicalPlan for DataSource {
         }
         Ok(())
     }
+
+    /// ExtractFD implements the base.LogicalPlan.<22nd> interface.
+    ///
+    /// L2: propagates `N0` synchronous SIEVE cache miss (`ErrLatestTableNotResident`),
+    /// incompatible-metadata (`1105`), and `blocked-by:*` errors from `get_latest_index_info`
+    /// (matching `DataSource::build_key_info`), and propagates blocked errors from
+    /// `extract_not_null_from_conds`.
+    // go: DataSource.ExtractFD L2 (M-PLAN; propagates get_latest_index_info cache-miss/blocked errors and is_null_rejected errors)
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        _this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        // FD in datasource (leaf node) can be cached and reused.
+        // Once the all conditions are not empty, build it again.
+        if self.base.fds().is_none() || !self.all_conds.is_empty() {
+            let mut fds = crate::funcdep::FDSet::default();
+            let mut all_cols = new_fast_int_set(&[]);
+            // should use the column's unique ID avoiding fdSet conflict.
+            for col in &self.tbl_cols {
+                all_cols.insert(col.unique_id as isize);
+            }
+            // int pk doesn't store its index column in indexInfo.
+            if self.table_info.pk_is_handle {
+                let mut key_cols = new_fast_int_set(&[]);
+                for col in &self.tbl_cols {
+                    if has_pri_key_flag(col.ret_type.get_flag()) {
+                        key_cols.insert(col.unique_id as isize);
+                    }
+                }
+                fds.add_strict_functional_dependency(key_cols.clone(), all_cols.clone());
+                fds.make_not_null(key_cols);
+            }
+            // we should check index valid while forUpdateRead (see upstream PR `22152`).
+            let mut latest_indexes = None;
+            let mut changed = false;
+            let check = (ctx.vars.is_isolation("READ-COMMITTED") || self.is_for_update_read)
+                && ctx.vars.connection_id > 0;
+            if check {
+                match crate::util::domainmisc::get_latest_index_info(
+                    ctx.domain_accessor.as_deref(),
+                    self.table_info.id,
+                    0,
+                ) {
+                    Ok((indexes, ch)) => {
+                        latest_indexes = indexes;
+                        changed = ch;
+                    }
+                    Err(err)
+                        if crate::util::domainmisc::is_latest_table_not_resident(&err)
+                            .is_some()
+                            || tidb_base::blocked::blocked_by(&err).is_some()
+                            || tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        self.base.set_fds(fds.clone());
+                        return Ok(fds);
+                    }
+                }
+            }
+            let tbl_cols_info = self.table_info.columns.as_deref().unwrap_or(&[]);
+            // other indices including common handle.
+            for idx in self.table_info.indices.iter().flatten() {
+                let mut key_cols = new_fast_int_set(&[]);
+                let mut all_col_is_not_null = true;
+                if self.is_for_update_read && changed {
+                    let Some(latest_index) = latest_indexes.as_ref().and_then(|m| m.get(&idx.id))
+                    else {
+                        continue;
+                    };
+                    if latest_index.state != tidb_model::StatePublic {
+                        continue;
+                    }
+                }
+                if idx.state != tidb_model::StatePublic {
+                    continue;
+                }
+                for idx_col in idx.columns.iter().flatten() {
+                    // Note: even the prefix column can also be the FD. For example:
+                    // unique(char_column(10)), will also guarantee the prefix to be
+                    // the unique which means the whole column is unique too.
+                    let offset = idx_col.offset as usize;
+                    let ref_col = &tbl_cols_info[offset];
+                    if !has_not_null_flag(ref_col.get_flag()) {
+                        all_col_is_not_null = false;
+                    }
+                    if let Some(tbl_col) = self.tbl_cols_by_id.get(&ref_col.id) {
+                        key_cols.insert(tbl_col.unique_id as isize);
+                    } else if let Some(tbl_col) = self.tbl_cols.get(offset) {
+                        key_cols.insert(tbl_col.unique_id as isize);
+                    }
+                }
+                if idx.primary {
+                    fds.add_strict_functional_dependency(key_cols.clone(), all_cols.clone());
+                    fds.make_not_null(key_cols);
+                } else if idx.unique {
+                    if all_col_is_not_null {
+                        fds.add_strict_functional_dependency(key_cols.clone(), all_cols.clone());
+                        fds.make_not_null(key_cols);
+                    } else {
+                        // unique index:
+                        // 1: normal value should be unique
+                        // 2: null value can be multiple
+                        // for this kind of lax to be strict, we need to make the determinant not-null.
+                        fds.add_lax_functional_dependency(key_cols, all_cols.clone());
+                    }
+                }
+            }
+            // handle the datasource conditions (maybe pushed down from upper layer OP)
+            if !self.all_conds.is_empty() {
+                // extract the not null attributes from selection conditions.
+                let notnull_cols_unique_ids =
+                    crate::util::funcdep_misc::extract_not_null_from_conds(
+                        &self.all_conds,
+                        ctx,
+                        self.schema(&ctx.arena),
+                    )?;
+
+                // extract the constant cols from selection conditions.
+                let const_unique_ids = crate::util::funcdep_misc::extract_constant_cols(
+                    &self.all_conds,
+                    ctx,
+                    &mut fds,
+                );
+
+                // extract equivalence cols.
+                let equiv_unique_ids = crate::util::funcdep_misc::extract_equivalence_cols(
+                    &self.all_conds,
+                    ctx,
+                    &mut fds,
+                );
+
+                // apply conditions to FD.
+                fds.make_not_null(notnull_cols_unique_ids);
+                fds.add_constants(&const_unique_ids);
+                for equiv in &equiv_unique_ids {
+                    fds.add_equivalence(&equiv[0], &equiv[1]);
+                }
+            }
+            // build the dependency for generated columns.
+            // the generated column is sequentially dependent on the forward column.
+            // a int, b int as (a+1), c int as (b+1), here we can build the strict FD down:
+            // {a} -> {b}, {b} -> {c}, put the maintenance of the dependencies between generated columns to the FD graph.
+            let mut not_null_cols = new_fast_int_set(&[]);
+            for col in &self.tbl_cols {
+                if let Some(ref virtual_expr) = col.virtual_expr {
+                    let mut dependencies = new_fast_int_set(&[]);
+                    dependencies.insert(col.unique_id as isize);
+                    // dig out just for 1 level.
+                    let direct_base_col = extract_columns(virtual_expr);
+                    let mut determinant = new_fast_int_set(&[]);
+                    for base_col in direct_base_col {
+                        determinant.insert(base_col.unique_id as isize);
+                    }
+                    fds.add_strict_functional_dependency(determinant, dependencies);
+                }
+                if has_not_null_flag(col.ret_type.get_flag()) {
+                    not_null_cols.insert(col.unique_id as isize);
+                }
+            }
+            fds.make_not_null(not_null_cols);
+            self.base.set_fds(fds);
+        }
+        Ok(self.base.fds().cloned().unwrap_or_default())
+    }
 }
 
-// glue: stub of DataSource.ExtractFD, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
 // glue: stub of DataSource.CheckPartialIndexByFilters, blocked-by:D10.2 (partial indexes: partidx and ParseSimpleExpr)
-/// The boundary of the DataSource functions stubbed above (key info, FDs, partial indexes,
-/// single scan): the error they return.
+/// The boundary of the DataSource functions stubbed above (partial indexes): the error they return.
 pub fn data_source_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
 }

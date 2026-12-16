@@ -6,13 +6,12 @@
 //! - `AggFuncs` are stored by value (`Vec<AggFuncDesc>`, matching D08.11 and D09.9).
 //! - Cascades-only methods (`Hash64`, `Equals`, `CopyAggHints`, `IsCompleteModeAgg`) are not
 //!   ported (`EXC.B`).
-//! - `ExtractFD` (`blocked-by:D09.14`) is a temporary boundary stub.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::{blocked, blocked_by};
+use tidb_base::blocked::blocked_by;
 use tidb_base::kv::StoreType;
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, new_agg_func_desc};
 use tidb_expression::constant::new_one;
@@ -148,12 +147,135 @@ impl LogicalAggregation {
     }
 
     /// ExtractFD implements base.LogicalPlan.<22nd> interface.
-    // glue: stub of LogicalAggregation.ExtractFD, blocked-by:D09.14 (functional dependencies, pkg/planner/funcdep)
-    pub fn extract_fd(&self) -> Result<(), Error> {
-        Err(blocked(
-            "D09.14",
-            "LogicalAggregation.ExtractFD (functional dependencies)",
-        ))
+    // go: LogicalAggregation.ExtractFD L2 (M-PLAN; propagates is_null_rejected errors)
+    pub fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        // basically extract the children's fdSet.
+        let mut fds = crate::logicalop::base_logical_plan::extract_fd(self, ctx, this)?;
+        // collect the output columns' unique ID.
+        let mut output_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut notnull_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut group_by_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut group_by_cols_output_cols = tidb_base::intset::new_fast_int_set(&[]);
+        // Since the aggregation is built ahead of projection, the latter one will reuse the column with UniqueID allocated in aggregation
+        // via aggMapper, so we don't need unnecessarily maintain the <aggDes, UniqueID> mapping in the FDSet like expr did, just treating
+        // it as normal column.
+        for one in &self.schema(&ctx.arena).columns {
+            output_cols_unique_ids.insert(one.unique_id as isize);
+        }
+        // For one like sum(a), we don't need to build functional dependency from a --> sum(a), cause it's only determined by the
+        // group-by-item (group-by-item --> sum(a)).
+        for expr in &self.group_by_items {
+            match &**expr {
+                Expr::Column(x) => {
+                    group_by_cols_unique_ids.insert(x.unique_id as isize);
+                }
+                Expr::CorrelatedColumn(_) => {
+                    // shouldn't be here, intercepted by plan builder as unknown column.
+                    continue;
+                }
+                Expr::Constant(_) => {
+                    // shouldn't be here, interpreted as pos param by plan builder.
+                    continue;
+                }
+                Expr::ScalarFunction(x) => {
+                    let hash_code = x.hash_code();
+                    let (mut scalar_unique_id, ok) = fds.is_hash_code_registered(hash_code);
+                    if ok {
+                        group_by_cols_unique_ids.insert(scalar_unique_id);
+                    } else {
+                        // retrieve unique plan column id.  1: completely new one, allocating new unique id. 2: registered by projection earlier, using it.
+                        if let Some(&uid) = ctx
+                            .vars
+                            .state
+                            .map_hash_code_to_unique_id_4_extended_col
+                            .get(hash_code)
+                        {
+                            scalar_unique_id = uid;
+                        } else {
+                            scalar_unique_id = ctx.vars.alloc_plan_column_id() as isize;
+                        }
+                        fds.register_unique_id(hash_code, scalar_unique_id);
+                        group_by_cols_unique_ids.insert(scalar_unique_id);
+                    }
+                    let mut determinants = tidb_base::intset::new_fast_int_set(&[]);
+                    let extracted_columns = extract_columns(expr);
+                    let extracted_cor_columns = extract_cor_columns(expr);
+                    for one in extracted_columns {
+                        determinants.insert(one.unique_id as isize);
+                        group_by_cols_output_cols.insert(one.unique_id as isize);
+                    }
+                    for one in extracted_cor_columns {
+                        determinants.insert(one.column.unique_id as isize);
+                        group_by_cols_output_cols.insert(one.column.unique_id as isize);
+                    }
+                    let notnull = crate::util::null_misc::is_null_rejected(
+                        ctx,
+                        self.schema(&ctx.arena),
+                        expr,
+                        true,
+                    )?;
+                    if notnull || determinants.subset_of(&fds.not_null_cols) {
+                        notnull_cols_unique_ids.insert(scalar_unique_id);
+                    }
+                    fds.add_strict_functional_dependency(
+                        determinants,
+                        tidb_base::intset::new_fast_int_set(&[scalar_unique_id]),
+                    );
+                }
+            }
+        }
+
+        // Only store the non-firstRow FD down: {group by items} ~~> {real aggDes}.
+        let mut real_agg_func_unique_id = tidb_base::intset::new_fast_int_set(&[]);
+        for (i, agg_des) in self.agg_funcs.iter().enumerate() {
+            if agg_des.name != "firstrow" {
+                real_agg_func_unique_id
+                    .insert(self.schema(&ctx.arena).columns[i].unique_id as isize);
+            }
+        }
+
+        // apply operator's characteristic's FD setting.
+        if self.group_by_items.is_empty() {
+            // When there are no group by items, store a FD: {0} -> {real aggDes}.
+            // 0 unique id is only used here.
+            group_by_cols_unique_ids.insert(0);
+            let (mut i, mut ok) = real_agg_func_unique_id.next(0);
+            while ok {
+                fds.add_strict_functional_dependency(
+                    group_by_cols_unique_ids.clone(),
+                    tidb_base::intset::new_fast_int_set(&[i]),
+                );
+                (i, ok) = real_agg_func_unique_id.next(i + 1);
+            }
+        } else {
+            // eliminating input columns that are un-projected.
+            let keep = output_cols_unique_ids
+                .union(&group_by_cols_output_cols)
+                .union(&group_by_cols_unique_ids);
+            fds.project_cols(&keep);
+
+            // note: {a} --> {b,c} is not same with {a} --> {b} and {a} --> {c}
+            let (mut i, mut ok) = real_agg_func_unique_id.next(0);
+            while ok {
+                fds.add_strict_functional_dependency(
+                    group_by_cols_unique_ids.clone(),
+                    tidb_base::intset::new_fast_int_set(&[i]),
+                );
+                (i, ok) = real_agg_func_unique_id.next(i + 1);
+            }
+
+            // agg funcDes has been tagged not null flag when building aggregation.
+            fds.make_not_null(notnull_cols_unique_ids);
+        }
+        fds.group_by_cols = group_by_cols_unique_ids;
+        fds.has_agg_built = true;
+        // just trace it down in every operator for test checking.
+        self.base.set_fds(fds.clone());
+        Ok(fds)
     }
 
     /// HasDistinct shows whether LogicalAggregation has functions with distinct.
@@ -483,6 +605,15 @@ impl LogicalPlan for LogicalAggregation {
     fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         LogicalAggregation::build_key_info(self, &mut ctx.arena);
         Ok(())
+    }
+
+    // glue: dispatch to LogicalAggregation::extract_fd
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        LogicalAggregation::extract_fd(self, ctx, this)
     }
 
     /// ExplainInfo implements base.Plan.<4th> interface.

@@ -734,10 +734,10 @@ VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInStringSig.ve
 VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInStringSig.vectorized	3	
 VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInTimeSig.vecEvalInt	78	
 VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInTimeSig.vectorized	3	
-VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFD	12	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
-VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForInnerJoin	42	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
-VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForOuterJoin	93	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
-VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForSemiJoin	18	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFD	12	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForInnerJoin	42	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForOuterJoin	93	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForSemiJoin	18	
 VSJ-01	D10.2	pkg/planner/core/collect_column_stats_usage.go	columnStatsUsageCollector.collectPredicateColumnsForUnionAll	15	X:VS-SetOp-CTE (UNION ALL)
 VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	JoinReOrderSolver.optimizeRecursive	105	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
 VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	allJoinOrderToString	14	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
@@ -1182,7 +1182,7 @@ VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildLateralJo
 VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildSemiJoinForSetOperator	30	X:VS-SetOp-CTE (D09.3 part D)
 VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	unionJoinFieldType	33	X:VS-SetOp-CTE (D09.3 part D)
 VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.Equals	19	X:EXC.B cascades
-VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExtractFD	34	X:D09.14 funcdep; default OFF
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExtractFD	34	
 VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.Hash64	9	X:EXC.B cascades
 VSJ-08	D09.6	pkg/planner/core/logical_plan_builder.go	PlanBuilder.appendAuxiliaryFieldsForSubqueries	40	X:no caller in v8.5.8 (dead code)
 VSJ-08	D09.6	pkg/planner/core/logical_plan_builder.go	subqueryExprExtractor.Enter	20	X:no caller in v8.5.8 (dead code)

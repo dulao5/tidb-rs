@@ -5,6 +5,8 @@
 //! cases; comprehensive differential and mutation coverage against Go TiDB v8.5.8 lives in
 //! `crates/planner/tests/govec_funcdep.rs`.
 
+#[cfg(test)]
+mod extract_fd_tests;
 pub mod fd_graph;
 
 pub use fd_graph::{ArgOpts, FDSet, find_common_equiv_classes};

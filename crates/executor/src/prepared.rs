@@ -87,8 +87,7 @@ impl PrepareExec {
 
     /// Next implements the Executor Next interface.
     ///
-    /// Differences (spec): Top SQL registration is not ported (D14.3) and
-    /// `MapHashCode2UniqueID4ExtendedCol` is not on the Rust session.
+    /// Differences (spec): Top SQL registration is not ported (D14.3).
     // go: PrepareExec.Next L2 (Top SQL: D14.3)
     pub fn next(&mut self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
         if self.id != 0 {
@@ -155,6 +154,7 @@ impl PrepareExec {
             .plan_column_id
             .0
             .store(0, std::sync::atomic::Ordering::SeqCst);
+        vars.state.map_hash_code_to_unique_id_4_extended_col.clear();
         // In MySQL prepare protocol, the server need to tell the client how many column the prepared statement would return when executing it.
         // For a query with on result, e.g. an insert statement, there will be no result, so 'e.Fields' is not set.
         // Usually, p.Schema().Len() == 0 means no result. A special case is the 'do' statement, it looks like 'select' but discard the result.

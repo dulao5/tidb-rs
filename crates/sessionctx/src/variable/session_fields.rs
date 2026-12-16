@@ -2322,7 +2322,6 @@ pub const SCALAR_FIELDS: &[&str] = &[
 // - PlanID atomic.Int32
 // - PlanColumnID atomic.Int64
 // - MapScalarSubQ []interface {}
-// - MapHashCode2UniqueID4ExtendedCol map[string]int
 // - User *auth.UserIdentity
 // - TxnReadTS *variable.TxnReadTS
 // - SnapshotInfoschema interface {}

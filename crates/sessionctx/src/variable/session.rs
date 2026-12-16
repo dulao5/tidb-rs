@@ -327,6 +327,9 @@ pub struct SessionState {
     pub plan_column_id: super::session_state::AtomicI64Field,
     /// MapScalarSubQ maps the scalar sub queries from its ID to its struct.
     pub map_scalar_sub_q: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    /// MapHashCode2UniqueID4ExtendedCol maps the hash code of an extended column expression
+    /// to its allocated unique ID (Go `MapHashCode2UniqueID4ExtendedCol map[string]int`).
+    pub map_hash_code_to_unique_id_4_extended_col: HashMap<Vec<u8>, isize>,
     /// PlanReplayerFinishedTaskKey used to record the finished plan replayer task key in order not to record the
     /// duplicate task in plan replayer continues capture
     pub plan_replayer_finished_task_key:
@@ -391,6 +394,7 @@ impl Default for SessionState {
             plan_id: Default::default(),
             plan_column_id: Default::default(),
             map_scalar_sub_q: Vec::new(),
+            map_hash_code_to_unique_id_4_extended_col: HashMap::new(),
             plan_replayer_finished_task_key: None,
             retry_info: Default::default(),
         }

@@ -621,10 +621,11 @@ pub fn allow_in_read_only_mode(node: &Stmt) -> Result<bool, Error> {
 
 /// `saveLogicalPlanBuildCtx` / `restoreLogicalPlanBuildCtx` save the statement context's
 /// logical-plan state, `PlannerSelectBlockAsName` (D13.3), `MapScalarSubQ`,
-/// `MapHashCode2UniqueID4ExtendedCol` and `RewritePhaseInfo` between the alternative build
-/// rounds (`tidb_opt_enable_alternative_logical_plans`, off by default). The statement
-/// context's build state (`StmtCtx.SaveLogicalPlanBuildState`) is not ported, so turning
-/// the rounds on is a boundary.
+/// `MapHashCode2UniqueID4ExtendedCol` (must also be saved/restored when unstubbed) and
+/// `RewritePhaseInfo` between the alternative build rounds
+/// (`tidb_opt_enable_alternative_logical_plans`, off by default). The statement context's
+/// build state (`StmtCtx.SaveLogicalPlanBuildState`) is not ported, so turning the rounds
+/// on is a boundary.
 // glue: stub of saveLogicalPlanBuildCtx, blocked-by:D09.13 (StmtCtx.SaveLogicalPlanBuildState of the alternative logical plan rounds, tidb_opt_enable_alternative_logical_plans)
 // glue: stub of restoreLogicalPlanBuildCtx, blocked-by:D09.13 (StmtCtx.RestoreLogicalPlanBuildState of the alternative logical plan rounds)
 pub fn save_logical_plan_build_ctx() -> Result<(), Error> {
@@ -935,14 +936,13 @@ fn prep_stmt_visit_infos(
 }
 
 /// The resets of `buildLogicalPlan` before `Build`: the plan and column ids,
-/// `MapScalarSubQ`, `MapHashCode2UniqueID4ExtendedCol` (not on the Rust session: only
-/// subqueries and the extended columns of window functions use it) and the rewrite phase
-/// information.
+/// `MapScalarSubQ`, `MapHashCode2UniqueID4ExtendedCol` and the rewrite phase information.
 // go-part: buildLogicalPlan (the resets before Build) L1
 fn reset_for_build(vars: &mut SessionVars) {
     vars.state.plan_id.0.store(0, Ordering::SeqCst);
     vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
     vars.state.map_scalar_sub_q = Vec::new();
+    vars.state.map_hash_code_to_unique_id_4_extended_col.clear();
     // failpoint mockRandomPlanID: not ported (no failpoints).
 
     // reset fields about rewrite (RewritePhaseInfo.Reset: the fields are flattened into the

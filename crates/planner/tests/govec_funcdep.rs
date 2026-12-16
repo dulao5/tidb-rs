@@ -1,15 +1,43 @@
-//! Replays the govec `funcdep` vectors (tidb-rs-tracker `govec/domains/funcdep.go`):
-//! functional dependency graph (`pkg/planner/funcdep/fd_graph.go`, block D09.13 /
-//! `specs/D09.14-funcdep/spec.md` Part 1) against Go TiDB v8.5.8.
+//! Replays the govec `funcdep` vectors (tidb-rs-tracker `govec/domains/funcdep.go` and
+//! `funcdep_extract.go`): functional dependency graph (`pkg/planner/funcdep/fd_graph.go`,
+//! Part 1) and logical operator `ExtractFD` / `FDToString` (`specs/D09.14-funcdep/spec.md`
+//! Part 2) against Go TiDB v8.5.8.
 //!
 //! `GOVEC_FUNCDEP_FILES` (comma-separated paths) replays extra artifacts as well.
 
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::{Map, Value, json};
+use tidb_base::Error;
+use tidb_base::contextutil::{StaticWarnHandler, new_static_warn_handler};
+use tidb_base::gostd::time::utc;
 use tidb_base::intset::{FastIntSet, new_fast_int_set};
+use tidb_base::mysql::SQLMode;
+use tidb_kv::checker::RequestTypeSupportedChecker;
+use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
+use tidb_model::TableInfo;
+use tidb_parser::model::CIStr;
+use tidb_parser::{ParseOptions, parse};
+use tidb_planner::PlanCtx;
+use tidb_planner::base::{self as pbase, LogicalOptRule};
+use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
+use tidb_planner::core::planbuilder::new_plan_builder;
+use tidb_planner::core::preprocess::{
+    InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
+};
+use tidb_planner::core::resolve::new_node_w;
+use tidb_planner::core::rule_column_pruning::ColumnPruner;
+use tidb_planner::core::rule_decorrelate::DecorrelateSolver;
+use tidb_planner::core::rule_predicate_push_down::PPDSolver;
+use tidb_planner::core::stringer::fd_to_string;
 use tidb_planner::funcdep::{ArgOpts, FDSet, find_common_equiv_classes};
+use tidb_planner::util::optimizetrace::default_logical_optimize_option;
+use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+use tidb_types::collate;
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "amd64"
@@ -151,7 +179,177 @@ fn snapshot_fd(s: &FDSet, queries: Vec<String>) -> Value {
     Value::Object(obj)
 }
 
-fn exec_op(op: &str, args: &[Value]) -> Value {
+struct MockClient;
+
+impl Client for MockClient {
+    fn send(
+        &self,
+        _: &tidb_kv::Context,
+        _: &Request,
+        _: Option<tidb_kv::kv::OptionValue>,
+        _: &ClientSendOption,
+    ) -> Box<dyn Response> {
+        unreachable!("MockClient.send")
+    }
+
+    fn is_request_type_supported(&self, req_type: i64, sub_type: i64) -> bool {
+        RequestTypeSupportedChecker.is_request_type_supported(req_type, sub_type)
+    }
+}
+
+struct Acc;
+
+impl GlobalVarAccessor for Acc {
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        tidb_sessionctx::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .ok_or_else(|| tidb_base::errors::new(format!("unknown sysvar {name}")))
+    }
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+struct Tables(Vec<Arc<TableInfo>>);
+
+impl InfoSchemaLookup for Tables {
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        if schema.l == "test"
+            && let Some(t) = self.0.iter().find(|t| t.name.l == table.l)
+        {
+            return Ok(Arc::clone(t));
+        }
+        Err(
+            tidb_infoschema::error::ErrTableNotExists.fast_gen_by_args(vec![
+                tidb_base::gofmt::Arg::from(schema.o.clone()),
+                tidb_base::gofmt::Arg::from(table.o.clone()),
+            ]),
+        )
+    }
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        Ok(self.0.iter().find(|t| t.id == id).cloned())
+    }
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        (id == 1).then(|| CIStr::new("test"))
+    }
+    fn schema_meta_version(&self) -> i64 {
+        0
+    }
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(Tables(self.0.clone()))
+    }
+}
+
+fn new_expr_ctx(
+    wh: &Arc<StaticWarnHandler>,
+    user_vars: Arc<tidb_sessionctx::variable::uservars::UserVars>,
+) -> tidb_sessionctx::exprctx::ExprContextRef {
+    let static_sv = Arc::new(tidb_sessionctx::expropt::StaticExprSessionVars::new(
+        Arc::clone(&user_vars),
+        "utf8mb4".to_owned(),
+        "utf8mb4_bin".to_owned(),
+    ));
+    let ev = es::new_eval_context(vec![
+        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
+        es::with_sql_mode(SQLMode(0)),
+        es::with_location(Some(utc())),
+        es::with_current_db("test".to_owned()),
+        es::with_warn_handler(Some(Arc::clone(wh) as _)),
+        es::with_user_vars_reader(user_vars),
+        es::with_optional_property(vec![Arc::new(
+            tidb_sessionctx::expropt::new_session_vars_provider(static_sv),
+        )]),
+    ]);
+    es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+    ])
+}
+
+fn exec_extract_fd(tables: &Arc<Tables>, args: &[Value]) -> Value {
+    collate::set_new_collation_enabled_for_test(true);
+    let sql = args[1].as_str().expect("sql");
+    let opts = &args[2];
+    let out = parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+    let mut stmt = out.stmts.into_iter().next().expect("stmt");
+
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.current_db = "test".to_owned();
+    vars.sql_mode = 0;
+    vars.optimizer_enable_new_only_full_group_by_check = false;
+    let is = InfoSchemaHandle(Arc::clone(tables) as Arc<dyn InfoSchemaLookup>);
+
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let (_, res) = preprocess(
+            &mut vars,
+            &mut node,
+            vec![with_preprocessor_return(PreprocessorReturn {
+                info_schema: Some(is.clone()),
+                ..Default::default()
+            })],
+        );
+        res.unwrap_or_else(|e| panic!("preprocess {sql}: {e}"));
+        node.get_resolve_context()
+    };
+
+    vars.state.plan_id.0.store(0, Ordering::SeqCst);
+    vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    vars.state.map_hash_code_to_unique_id_4_extended_col.clear();
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut vars, Some(is), None);
+    builder.raw_sql = sql.as_bytes();
+    builder.resolve_ctx = Some(resolve_ctx);
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let expr_ctx = new_expr_ctx(&wh, Arc::clone(&vars.state.user_vars));
+    let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+    ctx.client = Some(Arc::new(MockClient));
+    ctx.has_dirty_content = Some(Arc::new(|_| false));
+
+    let mut lp = builder
+        .build(&mut ctx, &stmt)
+        .unwrap_or_else(|e| panic!("build {sql}: {e}"));
+    let opt = default_logical_optimize_option();
+    if let Some(rules) = opts.get("rules").and_then(Value::as_array) {
+        for r in rules {
+            let name = r.as_str().expect("rule name");
+            let rule: &dyn LogicalOptRule = match name {
+                "ppd" => &PPDSolver,
+                "column_prune" => &ColumnPruner,
+                "decorrelate" => &DecorrelateSolver,
+                other => panic!("unknown extract_fd rule {other}"),
+            };
+            lp = rule
+                .optimize(&mut ctx, lp, &opt)
+                .unwrap_or_else(|e| panic!("rule {name} on {sql}: {e}"))
+                .0;
+        }
+    }
+    let fds = pbase::extract_fd(&mut ctx, lp).unwrap_or_else(|e| panic!("extract_fd {sql}: {e}"));
+    let skip_tree = opts
+        .get("skip_tree")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tree = if skip_tree {
+        String::new()
+    } else {
+        fd_to_string(&ctx.arena, lp)
+    };
+    json!({
+        "fd": snapshot_fd(&fds, Vec::new()),
+        "tree": tree,
+    })
+}
+
+fn exec_op(op: &str, args: &[Value], tables: Option<&Arc<Tables>>) -> Value {
     match op {
         "fd_script" => {
             let steps = args[0].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -216,6 +414,7 @@ fn exec_op(op: &str, args: &[Value]) -> Value {
                 .collect();
             json!(common)
         }
+        "extract_fd" => exec_extract_fd(tables.expect("tables record precedes extract_fd"), args),
         other => panic!("unknown op {other}"),
     }
 }
@@ -227,8 +426,7 @@ fn replay(path: &str) {
     let mut lines = text.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(header["domain"], "funcdep");
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let mut tables: Option<Arc<Tables>> = None;
     let mut fails = Vec::new();
     let mut n = 0usize;
     for line in lines {
@@ -236,8 +434,30 @@ fn replay(path: &str) {
         let rec: Value = serde_json::from_str(line).unwrap();
         let args = rec["args"].as_array().cloned().unwrap_or_default();
         let op = rec["op"].as_str().unwrap().to_string();
-        let got = catch_unwind(AssertUnwindSafe(|| exec_op(&op, &args)));
+        if op == "tables" {
+            let ts = rec["out"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let mut ti = TableInfo::default();
+                    ti.unmarshal_json(t.as_str().unwrap().as_bytes()).unwrap();
+                    Arc::new(ti)
+                })
+                .collect();
+            tables = Some(Arc::new(Tables(ts)));
+            continue;
+        }
         let go_panicked = rec["err"]["name"] == "panic";
+        let got = if go_panicked {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let r = catch_unwind(AssertUnwindSafe(|| exec_op(&op, &args, tables.as_ref())));
+            std::panic::set_hook(prev);
+            r
+        } else {
+            catch_unwind(AssertUnwindSafe(|| exec_op(&op, &args, tables.as_ref())))
+        };
         match got {
             Err(_) if go_panicked => {}
             Err(e) => {
@@ -255,7 +475,6 @@ fn replay(path: &str) {
             }
         }
     }
-    std::panic::set_hook(prev);
     let shown: Vec<_> = fails
         .iter()
         .take(20)

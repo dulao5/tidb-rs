@@ -60,7 +60,6 @@ impl LogicalSelection {
 }
 
 // glue: stub of LogicalSelection.HashCode, blocked-by:D14.2 (plancodec.TypeStringToPhysicalID, util/plancodec)
-// glue: stub of LogicalSelection.ExtractFD, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
 /// The boundary of the stubbed `LogicalSelection` functions above.
 pub fn selection_boundary(block: &str, what: &str) -> Error {
     blocked(block, what)
@@ -68,6 +67,63 @@ pub fn selection_boundary(block: &str, what: &str) -> Error {
 
 impl LogicalPlan for LogicalSelection {
     crate::logical_plan_boilerplate!(Selection);
+
+    /// ExtractFD implements the base.LogicalPlan.<22nd> interface.
+    // go: LogicalSelection.ExtractFD L2 (M-PLAN; propagates is_null_rejected errors)
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        // basically extract the children's fdSet.
+        let mut fds = crate::logicalop::base_logical_plan::extract_fd(self, ctx, this)?;
+        // collect the output columns' unique ID.
+        let mut output_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut notnull_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        // eg: select t2.a, count(t2.b) from t1 join t2 using (a) where t1.a = 1
+        // join's schema will miss t2.a while join.full schema has. since selection
+        // itself doesn't contain schema, extracting schema should tell them apart.
+        let columns = if let Some(join) = ctx
+            .arena
+            .downcast_ref::<crate::logicalop::LogicalJoin>(self.children()[0])
+            && let Some(ref full_schema) = join.full_schema
+        {
+            &full_schema.columns
+        } else {
+            &self.schema(&ctx.arena).columns
+        };
+        for one in columns {
+            output_cols_unique_ids.insert(one.unique_id as isize);
+        }
+
+        // extract the not null attributes from selection conditions.
+        notnull_cols_unique_ids.union_with(
+            &crate::util::funcdep_misc::extract_not_null_from_conds(
+                &self.conditions,
+                ctx,
+                self.schema(&ctx.arena),
+            )?,
+        );
+
+        // extract the constant cols from selection conditions.
+        let const_unique_ids =
+            crate::util::funcdep_misc::extract_constant_cols(&self.conditions, ctx, &mut fds);
+
+        // extract equivalence cols.
+        let equiv_unique_ids =
+            crate::util::funcdep_misc::extract_equivalence_cols(&self.conditions, ctx, &mut fds);
+
+        // apply operator's characteristic's FD setting.
+        fds.make_not_null(notnull_cols_unique_ids);
+        fds.add_constants(&const_unique_ids);
+        for equiv in &equiv_unique_ids {
+            fds.add_equivalence(&equiv[0], &equiv[1]);
+        }
+        fds.project_cols(&output_cols_unique_ids);
+        // just trace it down in every operator for test checking.
+        self.base.set_fds(fds.clone());
+        Ok(fds)
+    }
 
     /// BuildKeyInfo implements base.LogicalPlan.<4th> interface.
     // go: LogicalSelection.BuildKeyInfo L1 [M-PLAN]

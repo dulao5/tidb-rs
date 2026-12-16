@@ -225,7 +225,6 @@ impl LogicalProjection {
 // go-exception: EXC.B LogicalProjection.Hash64 (cascades base.HashEquals; D08.1 spec §4 item 2)
 // go-exception: EXC.B LogicalProjection.Equals (cascades base.HashEquals; D08.1 spec §4 item 2)
 // glue: stub of LogicalProjection.HashCode, blocked-by:D14.2 (plancodec.TypeStringToPhysicalID, util/plancodec)
-// glue: stub of LogicalProjection.ExtractFD, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
 /// The boundary of the stubbed `LogicalProjection` functions above.
 pub fn projection_boundary(block: &str, what: &str) -> Error {
     blocked(block, what)
@@ -233,6 +232,121 @@ pub fn projection_boundary(block: &str, what: &str) -> Error {
 
 impl LogicalPlan for LogicalProjection {
     crate::logical_plan_boilerplate!(Projection, producer);
+
+    /// ExtractFD implements base.LogicalPlan.<22nd> interface.
+    // go: LogicalProjection.ExtractFD L2 (M-PLAN; propagates is_null_rejected errors)
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        // basically extract the children's fdSet.
+        let mut fds = crate::logicalop::base_logical_plan::extract_fd(self, ctx, this)?;
+        // collect the output columns' unique ID.
+        let mut output_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut notnull_cols_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut output_cols_unique_ids_array = Vec::with_capacity(self.schema(&ctx.arena).len());
+        // here schema extended columns may contain expr, const and column allocated with uniqueID.
+        for one in &self.schema(&ctx.arena).columns {
+            output_cols_unique_ids.insert(one.unique_id as isize);
+            output_cols_unique_ids_array.push(one.unique_id as isize);
+        }
+        // map the expr hashCode with its unique ID.
+        for (idx, expr) in self.exprs.iter().enumerate() {
+            match &**expr {
+                Expr::Column(x) => {
+                    // column projected as a new column again.
+                    if x.unique_id as isize != output_cols_unique_ids_array[idx] {
+                        fds.add_equivalence(
+                            &tidb_base::intset::new_fast_int_set(&[x.unique_id as isize]),
+                            &tidb_base::intset::new_fast_int_set(&[
+                                output_cols_unique_ids_array[idx]
+                            ]),
+                        );
+                    }
+                }
+                Expr::CorrelatedColumn(_) => {
+                    // t1(a,b,c), t2(m,n)
+                    // select a, (select c from t2 where m=b) from t1;
+                    // take c as constant column here.
+                }
+                Expr::Constant(x) => {
+                    let hash_code = x.hash_code();
+                    let (mut constant_unique_id, ok) = fds.is_hash_code_registered(hash_code);
+                    if !ok {
+                        constant_unique_id = output_cols_unique_ids_array[idx];
+                        fds.register_unique_id(hash_code, constant_unique_id);
+                    }
+                    fds.add_constants(&tidb_base::intset::new_fast_int_set(&[constant_unique_id]));
+                }
+                Expr::ScalarFunction(x) => {
+                    // t1(a,b,c), t2(m,n)
+                    // select a, (select c+n from t2 where m=b) from t1;
+                    // expr(c+n) contains correlated column, but we can treat it as constant here.
+                    let hash_code = x.hash_code();
+                    // If this function is not deterministic, we skip it since it is not a stable value.
+                    if tidb_expression::util::check_non_deterministic(expr) {
+                        let (scalar_unique_id, ok) = fds.is_hash_code_registered(hash_code);
+                        if !ok {
+                            fds.register_unique_id(hash_code, scalar_unique_id);
+                        }
+                        continue;
+                    }
+                    let (mut scalar_unique_id, ok) = fds.is_hash_code_registered(hash_code);
+                    if !ok {
+                        scalar_unique_id = output_cols_unique_ids_array[idx];
+                        fds.register_unique_id(hash_code, scalar_unique_id);
+                    } else {
+                        // since the scalar's hash code has been registered before, the equivalence exists between the unique ID
+                        // allocated by phase of building-projection-for-scalar and that of previous registered unique ID.
+                        fds.add_equivalence(
+                            &tidb_base::intset::new_fast_int_set(&[scalar_unique_id]),
+                            &tidb_base::intset::new_fast_int_set(&[
+                                output_cols_unique_ids_array[idx]
+                            ]),
+                        );
+                    }
+                    let mut determinants = tidb_base::intset::new_fast_int_set(&[]);
+                    let extracted_columns = extract_columns(expr);
+                    let extracted_cor_columns = extract_cor_columns(expr);
+                    for one in extracted_columns {
+                        determinants.insert(one.unique_id as isize);
+                        // the dependent columns in scalar function should be also considered as output columns as well.
+                        output_cols_unique_ids.insert(one.unique_id as isize);
+                    }
+                    for one in extracted_cor_columns {
+                        determinants.insert(one.column.unique_id as isize);
+                        // the dependent columns in scalar function should be also considered as output columns as well.
+                        output_cols_unique_ids.insert(one.column.unique_id as isize);
+                    }
+                    let notnull = crate::util::null_misc::is_null_rejected(
+                        ctx,
+                        self.schema(&ctx.arena),
+                        expr,
+                        true,
+                    )?;
+                    if notnull || determinants.subset_of(&fds.not_null_cols) {
+                        notnull_cols_unique_ids.insert(scalar_unique_id);
+                    }
+                    fds.add_strict_functional_dependency(
+                        determinants,
+                        tidb_base::intset::new_fast_int_set(&[scalar_unique_id]),
+                    );
+                }
+            }
+        }
+
+        // apply operator's characteristic's FD setting.
+        // since the distinct attribute is built as firstRow agg func, we don't need to think about it here.
+        // let the fds itself to trace the not null, because after the outer join, some not null column can be nullable.
+        fds.make_not_null(notnull_cols_unique_ids);
+        // select max(a) from t group by b, we should project both `a` & `b` to maintain the FD down here, even if select-fields only contain `a`.
+        let keep = output_cols_unique_ids.union(&fds.group_by_cols);
+        fds.project_cols(&keep);
+        // just trace it down in every operator for test checking.
+        self.base.set_fds(fds.clone());
+        Ok(fds)
+    }
 
     // glue: dispatch to LogicalProjection::build_key_info
     fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
