@@ -7676,8 +7676,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function format_bytes'",
                 ),
                 (
-                    "SELECT no_such_function()",
-                    "This version of TiDB doesn't yet support 'function no_such_function'",
+                    "SELECT tidb_is_ddl_owner()",
+                    "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner'",
                 ),
                 // When a PoC-supported 0-arg function (`user()`, `database()`) appears earlier in
                 // the statement, the 1235 error must name the actual unported function that failed

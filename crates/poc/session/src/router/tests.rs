@@ -673,11 +673,11 @@ fn kind_and_ast_precheck() {
         ("SET @@sql_mode = ''", Reason::Kind),
         ("SET @a = 1, @@sql_mode = ''", Reason::Kind),
         (
-            "WITH c AS (SELECT no_such_function(c) FROM t) SELECT * FROM c",
+            "WITH c AS (SELECT json_schema_valid('{}', c) FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT c FROM t UNION SELECT no_such_function(c) FROM u",
+            "SELECT c FROM t UNION SELECT json_schema_valid('{}', c) FROM u",
             Reason::Ast("function not ported"),
         ),
         (
@@ -687,7 +687,7 @@ fn kind_and_ast_precheck() {
         // Unported functions, AS OF, and parameter markers in a join's ON condition
         // or table stay with the PoC.
         (
-            "SELECT c FROM t JOIN u ON no_such_function(t.id) = u.id",
+            "SELECT c FROM t JOIN u ON json_schema_valid('{}', t.id) = u.id",
             Reason::Ast("function not ported"),
         ),
         (
@@ -705,7 +705,7 @@ fn kind_and_ast_precheck() {
             Reason::Ast("locking clause"),
         ),
         (
-            "SELECT c FROM (SELECT no_such_function(c) AS c FROM t) x",
+            "SELECT c FROM (SELECT json_schema_valid('{}', c) AS c FROM t) x",
             Reason::Ast("function not ported"),
         ),
         (
@@ -772,7 +772,7 @@ fn kind_and_ast_precheck() {
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT c FROM t WHERE id = (SELECT no_such_function(id) FROM u)",
+            "SELECT c FROM t WHERE id = (SELECT json_schema_valid('{}', id) FROM u)",
             Reason::Ast("function not ported"),
         ),
         (
@@ -784,7 +784,7 @@ fn kind_and_ast_precheck() {
             Reason::Ast("parameter marker"),
         ),
         (
-            "SELECT SUM(no_such_function(k)) FROM t",
+            "SELECT SUM(json_schema_valid('{}', k)) FROM t",
             Reason::Ast("function not ported"),
         ),
         (
@@ -809,15 +809,15 @@ fn kind_and_ast_precheck() {
             Reason::Ast("AS OF"),
         ),
         (
-            "SELECT SUM(no_such_function(c)) OVER () FROM t",
+            "SELECT SUM(json_schema_valid('{}', c)) OVER () FROM t",
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT ROW_NUMBER() OVER (ORDER BY no_such_function(c)) FROM t",
+            "SELECT ROW_NUMBER() OVER (ORDER BY json_schema_valid('{}', c)) FROM t",
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT no_such_function(c) FROM t",
+            "SELECT json_schema_valid('{}', c) FROM t",
             Reason::Ast("function not ported"),
         ),
         (
@@ -1089,12 +1089,13 @@ fn w48_sql_mode_cases_match_go() {
     }
 
     // Also verify scripted strict mode still rejects unported functions without touching the new
-    // stack under PIPES_AS_CONCAT (SOUNDEX is outside Wave 1).
+    // stack under PIPES_AS_CONCAT (json_schema_valid is an unported Go v8.5.8 built-in).
     {
         let mut p = poc();
         let (mut r, script) = scripted(NewStackMode::Strict, &p);
         block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
-        let e = block_on(r.query(&mut p, "SELECT SOUNDEX('hello' || 'world')")).unwrap_err();
+        let e = block_on(r.query(&mut p, "SELECT json_schema_valid('{}', 'hello' || 'world')"))
+            .unwrap_err();
         assert_eq!(e.code, 1235, "{}", e.message);
         assert!(script.lock().unwrap().log.is_empty());
     }
@@ -1207,27 +1208,32 @@ fn all_sql_mode_bits_execute_and_fallback_reparse_with_session_mode() {
     }
 
     // IGNORE_SPACE: `CAST (1 AS CHAR)` fails without the mode, succeeds with it;
-    // `COUNT (id)` switches from `function not ported` to `Route::New` (VS2-04a unlocked
-    // single-table aggregates).
+    // `COUNT (id)` parses as an unknown FuncCall("count") (returning Go's 1305 on the new stack)
+    // without IGNORE_SPACE, and as an Aggregate(Count) with IGNORE_SPACE.
     {
         let mut p = poc();
         let mut r = real(NewStackMode::Strict, &p);
         let e = block_on(r.query(&mut p, "SELECT CAST (1 AS CHAR)")).unwrap_err();
         assert_eq!(e.code, 1064, "{}", e.message);
-        assert_eq!(
-            r.route(&parse_with("SELECT COUNT (id) FROM sbtest1", &r), &p, false),
-            Route::Poc(Reason::Ast("function not ported"))
-        );
+        let count_stmt_no_ign = parse_with("SELECT COUNT (id) FROM sbtest1", &r);
+        assert_eq!(r.route(&count_stmt_no_ign, &p, false), Route::New);
+        let e = block_on(r.query(&mut p, "SELECT COUNT (id) FROM sbtest1")).unwrap_err();
+        assert_eq!(e.code, 1046, "{}", e.message);
 
         block_on(r.query(&mut p, "SET sql_mode = 'IGNORE_SPACE'")).unwrap();
         assert_eq!(
             encoded_cell(&block_on(r.query(&mut p, "SELECT CAST (1 AS CHAR)"))),
             b"1"
         );
-        assert_eq!(
-            r.route(&parse_with("SELECT COUNT (id) FROM sbtest1", &r), &p, false),
-            Route::New
-        );
+        let count_stmt_ign = parse_with("SELECT COUNT (id) FROM sbtest1", &r);
+        assert_eq!(r.route(&count_stmt_ign, &p, false), Route::New);
+        let ast::Stmt::Select(sel) = count_stmt_ign else {
+            panic!("expected SELECT");
+        };
+        assert!(matches!(
+            sel.fields.fields[0].expr.as_ref(),
+            Some(ast::Expr::Aggregate(_))
+        ));
     }
 
     // REAL_AS_FLOAT: `CAST(1.25 AS REAL)` reports Float instead of Double.
@@ -1731,7 +1737,7 @@ fn phase0_session_falls_back_or_reports_1235() {
     // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
     assert!(block_on(r.query(&mut p, "SET NAMES utf8mb4")).is_ok());
-    assert!(block_on(r.query(&mut p, "SELECT no_such_function() FROM t")).is_ok());
+    assert!(block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner() FROM t")).is_ok());
 
     let mut p = poc();
     let mut r = real(NewStackMode::Fallback, &p);
@@ -2619,7 +2625,7 @@ fn prepared_poc_only() {
     assert_eq!(script.lock().unwrap().log, ["prepare"]);
     // Not a candidate: the new stack is not asked (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
-    block_on(r.prepare(&mut p, 2, "SELECT no_such_function() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
     assert_eq!(
         r.owner(2),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -2631,7 +2637,7 @@ fn prepared_poc_only() {
     let e = block_on(s.execute(&mut p, 3, vec![])).unwrap_err();
     assert!(e.code == 1235 && e.message.contains("blocked-by:D13.1"));
     // ... but not one that was never a candidate.
-    block_on(s.prepare(&mut p, 4, "SELECT no_such_function() FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 4, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
     assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
 }
 
@@ -3373,7 +3379,7 @@ fn poc_prepare_takes_the_plan_cache_decision() {
     assert_eq!(r.last.engine, Engine::Poc);
     // Cacheable (no InfoSchema here: the table checks are left out). A 0-arg unported function
     // stays gated by ast_precheck and is lowered by the PoC as cacheable.
-    block_on(r.prepare(&mut p, 2, "SELECT no_such_function() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
     assert_eq!(
         p.cacheability[&2],
         crate::plan_cache::PrepareCacheability::default()
@@ -3392,7 +3398,7 @@ fn poc_prepare_uses_the_new_session_variables() {
         .set_system_var("tidb_enable_prepared_plan_cache", "OFF")
         .unwrap();
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(r.prepare(&mut p, 1, "SELECT no_such_function() FROM t")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
     assert_eq!(p.cacheability[&1].reason, "plan cache is disabled");
 }
 
@@ -3435,7 +3441,7 @@ fn poc_prepare_checks_tables_in_the_new_session_info_schema() {
         .set_domain_info_schema(sbtest_info_schema());
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC while
     // still exercising the InfoSchema table check on test.sbtest1.
-    block_on(r.prepare(&mut p, 1, "SELECT no_such_function() FROM test.sbtest1")).unwrap();
+    block_on(r.prepare(&mut p, 1, "SELECT tidb_is_ddl_owner() FROM test.sbtest1")).unwrap();
     assert_eq!(
         r.owner(1),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
@@ -3460,7 +3466,7 @@ fn router_error_clears_the_poc_warnings() {
     assert_eq!(s.last.engine, Engine::Poc);
     // A statement the PoC answered: the PoC cleared its own list, the router does not.
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(s.prepare(&mut p, 2, "SELECT no_such_function() FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner() FROM t")).unwrap();
     block_on(s.execute(&mut p, 2, vec![])).unwrap();
     assert_eq!(p.warnings_cleared, 1);
 }
@@ -5082,7 +5088,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(&mut p, 13, "SELECT c FROM sbtest1 WHERE id = ?"))
             .unwrap();
         let poc_only_info = rt
-            .block_on(r.prepare(&mut p, 14, "SELECT no_such_function() FROM sbtest1"))
+            .block_on(r.prepare(&mut p, 14, "SELECT tidb_is_ddl_owner() FROM sbtest1"))
             .unwrap();
         assert!(begin_info.columns.is_empty());
         assert!(commit_info.columns.is_empty());
@@ -8326,7 +8332,7 @@ fn nested_unported_function_1235_names_inner_function() {
         }
 
         // 3. PoC-supported 0-arg functions (e.g. SELECT USER()) still route to PoC and succeed;
-        //    PoC-rejected 0-arg unported functions (e.g. SELECT no_such_function()) attribute their
+        //    PoC-rejected 0-arg unported functions (e.g. SELECT tidb_is_ddl_owner()) attribute their
         //    PoC 1235 to the function name; non-1235 and Go-ported 1235 errors stay untouched.
         {
             let mut p = poc();
@@ -8342,18 +8348,19 @@ fn nested_unported_function_1235_names_inner_function() {
                 "this expression in a SELECT without FROM",
             ));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT no_such_function()"))
+                .block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner()"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function no_such_function'",
+                err.message,
+                "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner'",
                 "{mode:?}: PoC 1235 from poc.run"
             );
 
             // Non-1235 error from PoC is preserved untouched.
             p.select_err = Some(SqlError::new(1146, "Table 'test.t' doesn't exist"));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT no_such_function() FROM t"))
+                .block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner() FROM t"))
                 .unwrap_err();
             assert_eq!(err.code, 1146);
             assert_eq!(err.message, "Table 'test.t' doesn't exist");
@@ -8363,7 +8370,7 @@ fn nested_unported_function_1235_names_inner_function() {
                 .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from("go-ported feature")]);
             p.select_err = Some(sql_error(&go_1235));
             let err = rt
-                .block_on(r.query(&mut p, "SELECT no_such_function()"))
+                .block_on(r.query(&mut p, "SELECT tidb_is_ddl_owner()"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
             assert_eq!(
@@ -8413,7 +8420,7 @@ fn nested_unported_function_1235_names_inner_function() {
 
             // 0-arg unported function prepared on PoC succeeds at PREPARE; PoC 1235 at EXECUTE
             // attributes the refusal to the unported function.
-            rt.block_on(r.prepare(&mut p, 2, "SELECT no_such_function()"))
+            rt.block_on(r.prepare(&mut p, 2, "SELECT tidb_is_ddl_owner()"))
                 .unwrap();
             assert_eq!(
                 r.owner(2),
@@ -8425,7 +8432,8 @@ fn nested_unported_function_1235_names_inner_function() {
             let err = rt.block_on(r.execute(&mut p, 2, vec![])).unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_EXECUTE");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function no_such_function'",
+                err.message,
+                "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner'",
                 "{mode:?}: COM_STMT_EXECUTE"
             );
         }
@@ -8465,7 +8473,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut r = Router::new(mode, Box::new(new), &p.values());
 
             // Prepare a PoC-owned 0-arg unported function before BEGIN.
-            rt.block_on(r.prepare(&mut p, 1, "SELECT no_such_function()"))
+            rt.block_on(r.prepare(&mut p, 1, "SELECT tidb_is_ddl_owner()"))
                 .unwrap();
             assert_eq!(
                 r.owner(1),
@@ -8499,7 +8507,7 @@ fn nested_unported_function_1235_names_inner_function() {
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn execute");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function no_such_function inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn execute"
             );
             assert!(
@@ -8507,5 +8515,124 @@ fn nested_unported_function_1235_names_inner_function() {
                 "{mode:?}: active txn must remain intact"
             );
         }
+    }
+}
+
+/// Regression test: `ast_precheck` must only reject a function call as `"function not ported"`
+/// when it is an unported Go v8.5.8 built-in (`builtin_registry::lookup(&name).is_some()` and
+/// `function_class(&name).is_none()` and unqualified).
+/// - `NULLIF` (already ported in `expression_rewriter`) routes to the new stack and evaluates.
+/// - Non-existent Go v8.5.8 functions (e.g. `uuid_version`, `uuid_timestamp`, `no_such_function`)
+///   and schema-qualified calls (`test.database()`) route to the new stack and return Go's exact
+///   1305 (`FUNCTION <db>.<name> does not exist`) or 1046 (`No database selected`) error instead of
+///   1235.
+/// - Genuinely unported Go v8.5.8 built-ins (e.g. `json_schema_valid`, `format_bytes`) still route
+///   to PoC with `Reason::Ast("function not ported")`, including when nested inside `NULLIF(...)`.
+#[test]
+fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+
+        // 1. NULLIF routes to new stack and evaluates correctly (both COM_QUERY and PREPARE/EXECUTE).
+        for sql in [
+            "SELECT nullif(3.14, 3.14)",
+            "SELECT nullif(3.14, 3.15)",
+            "SELECT coalesce(nullif(2, 2), 9)",
+        ] {
+            assert_eq!(
+                r.route(&parse(sql), &p, false),
+                Route::New,
+                "{mode:?}: {sql}"
+            );
+        }
+        let res_eq = rt
+            .block_on(r.query(&mut p, "SELECT nullif(3.14, 3.14)"))
+            .unwrap();
+        let Response::Encoded(ref rs) = res_eq else {
+            panic!("expected Encoded response, got {res_eq:?}");
+        };
+        assert_eq!(decode_text_row(&rs.rows[0], rs.columns.len()), vec![None]);
+        let res_ne = rt
+            .block_on(r.query(&mut p, "SELECT coalesce(nullif(2, 2), 9)"))
+            .unwrap();
+        assert_eq!(encoded_cell(&Ok(res_ne)), b"9");
+
+        rt.block_on(r.prepare(&mut p, 10, "SELECT nullif(3, 4)"))
+            .unwrap();
+        assert!(matches!(r.owner(10), Some(Owner::New { .. })));
+        let ps_res = rt.block_on(r.execute(&mut p, 10, vec![])).unwrap();
+        assert!(matches!(ps_res, Response::Encoded(ref enc) if enc.rows.len() == 1));
+
+        // COM_STMT_PREPARE of a non-existent Go v8.5.8 function also returns Go's exact 1305.
+        let prep_err = rt
+            .block_on(r.prepare(&mut p, 11, "SELECT uuid_version('abc')"))
+            .unwrap_err();
+        assert_eq!(prep_err.code, 1305, "{mode:?}: {}", prep_err.message);
+        assert_eq!(
+            prep_err.message, "FUNCTION test.uuid_version does not exist",
+            "{mode:?}: COM_STMT_PREPARE 1305"
+        );
+
+        // 2. Non-existent Go v8.5.8 functions route to new stack and return Go's exact 1305.
+        for (sql, expected_fn) in [
+            ("SELECT uuid_version('abc')", "test.uuid_version"),
+            ("SELECT UUID_TIMESTAMP('abc')", "test.uuid_timestamp"),
+            ("SELECT no_such_function()", "test.no_such_function"),
+            ("SELECT test.database()", "test.database"),
+        ] {
+            assert_eq!(
+                r.route(&parse(sql), &p, false),
+                Route::New,
+                "{mode:?}: {sql}"
+            );
+            let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
+            assert_eq!(err.code, 1305, "{mode:?}: {sql} -> {}", err.message);
+            assert_eq!(
+                err.message,
+                format!("FUNCTION {expected_fn} does not exist"),
+                "{mode:?}: {sql}"
+            );
+        }
+
+        // 3. Without a selected database, unknown unqualified function returns 1046 (Go parity).
+        let mut p_nodb = poc();
+        p_nodb.values.current_db = None;
+        let new_nodb = NewSession::new_with_empty_store(compiled_defaults_cache());
+        let mut r_nodb = Router::new(mode, Box::new(new_nodb), &p_nodb.values());
+        let err_nodb = rt
+            .block_on(r_nodb.query(&mut p_nodb, "SELECT uuid_version('abc')"))
+            .unwrap_err();
+        assert_eq!(err_nodb.code, 1046, "{mode:?}: {}", err_nodb.message);
+
+        // 4. Genuinely unported Go v8.5.8 built-ins remain Route::Poc("function not ported"),
+        //    including when nested inside NULLIF(...).
+        for sql in [
+            "SELECT json_schema_valid('{}', '{}')",
+            "SELECT nullif(database(), 'test')",
+        ] {
+            assert_eq!(
+                r.route(&parse(sql), &p, false),
+                Route::Poc(Reason::Ast("function not ported")),
+                "{mode:?}: {sql}"
+            );
+        }
+        // When PoC rejects `SELECT nullif(database(), 'test')` with `'function nullif'`,
+        // `attribute_unported_fn_err` must overwrite it with `'function database'` since
+        // `nullif` is not an unported Go built-in.
+        let err_nested = rt
+            .block_on(r.query(&mut p, "SELECT nullif(database(), 'test')"))
+            .unwrap_err();
+        assert_eq!(err_nested.code, 1235, "{mode:?}: {}", err_nested.message);
+        assert_eq!(
+            err_nested.message, "This version of TiDB doesn't yet support 'function database'",
+            "{mode:?}: nested unported inside NULLIF"
+        );
     }
 }
