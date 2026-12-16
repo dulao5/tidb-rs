@@ -1329,3 +1329,18 @@ rationale = "Go compression is not used in production, so adopting MySQL/TiKV zl
 approver = "zhigang-du"
 approved = "2026-12-15"
 reopen = "Owner rejects using C zlib and requires bit-for-bit Go `compress/zlib` output in `COMPRESS()`, or Go TiDB switches to C-compatible zlib output."
+
+# ---- New ONLY_FULL_GROUP_BY check panics on 0-column non-deterministic scalar functions (D09.14 FD3, #1155) ----
+
+[[ruling]]
+id = "R88"
+name = "new-only-full-group-by-zero-col-nondet-no-panic"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/planner/src/funcdep/ofgb_tests.rs::r88_new_only_full_group_by_zero_col_nondet_no_panic"
+source = "#1155 (upstream-pitfall, go-bug-fixed); specs/D09.14-funcdep/spec.md §5.1; Constitution Art. 9.3 (Maya confirmed Option A 2026-12-16, Lydia no objection)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), LogicalProjection.ExtractFD (pkg/planner/core/operator/logicalop/logical_projection.go:479-484) registers non-deterministic scalar functions with sentinel unique ID -1 and skips FD edge creation. When `tidb_enable_new_only_full_group_by_check = ON`, PlanBuilder.buildProjection (pkg/planner/core/logical_plan_builder.go:1878-1910) fails all four ONLY_FULL_GROUP_BY checks on -1 and indexes `baseCols := expression.ExtractColumns(expr); errShowCol := baseCols[0]`, panicking with `ERROR 1105 (HY000): runtime error: index out of range [0] with length 0` whenever the expression references no columns. Reproduced live on Go TiDB v8.5.8 (`--store=unistore`) for `SELECT a, RAND() FROM t1 GROUP BY a`, `SELECT RAND(), COUNT(*) FROM t1`, `SELECT a, UUID() FROM t1 GROUP BY a`, `SELECT a, 1 + RAND() FROM t1 GROUP BY a`, `SELECT a, SLEEP(0) FROM t1 GROUP BY a`, and `HAVING` alias forms, whereas Go's own default check (`OFF`) and MySQL 8.0 return rows normally. Under Option A, `LogicalProjection::extract_fd` still registers `-1` (100% FDSet/govec parity), and `PlanBuilder::build_projection` skips the error (`continue`) when `base_cols.is_empty()` while keeping column-bearing non-deterministic expressions (`RAND(a)`, `RAND() + a`, `COUNT(*) + RAND()`, `SUM(a) + RAND()`) matching Go ON (`ERROR 1055` / `ERROR 8123`)."
+rationale = "Reproducible runtime panic in Go TiDB v8.5.8 when `tidb_enable_new_only_full_group_by_check = ON` on 0-column non-deterministic scalar functions, where Go's default `OFF` path and MySQL 8.0 return the right rows without changing cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3, Option A)."
+approver = "pending-owner"
+reopen = "Upstream fixes the empty `baseCols` panic in `PlanBuilder.buildProjection` (pkg/planner/core/logical_plan_builder.go:1909-1910) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

@@ -65,6 +65,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "tidb_opt_fix_control",
     "tidb_enable_plan_cache_for_subquery",
     "tidb_enable_inl_join_inner_multi_pattern",
+    "tidb_enable_new_only_full_group_by_check",
     "tidb_multi_statement_mode",
     "rand_seed1",
     "rand_seed2",

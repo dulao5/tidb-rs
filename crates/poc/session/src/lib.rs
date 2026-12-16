@@ -947,6 +947,7 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tidb_opt_fix_control",
     "tidb_enable_plan_cache_for_subquery",
     "tidb_enable_inl_join_inner_multi_pattern",
+    "tidb_enable_new_only_full_group_by_check",
     // Read by the connection, not by a statement: the multi-statement check of `COM_QUERY`
     // (`conn.go` `handleQuery`) reads the session's `MultiStatementMode`, which the server
     // driver takes from the new session, or from the prototype's `SessionVars` without one.
@@ -6570,6 +6571,7 @@ mod fence_tests {
             "tidb_opt_fix_control",
             "tidb_enable_plan_cache_for_subquery",
             "tidb_enable_inl_join_inner_multi_pattern",
+            "tidb_enable_new_only_full_group_by_check",
         ] {
             assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
             assert!(
