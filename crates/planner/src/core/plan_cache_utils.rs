@@ -96,6 +96,12 @@ pub trait InfoSchemaLookup: Send + Sync {
     /// `SchemaMetaVersion()`.
     // glue: interface method infoschema.InfoSchema.SchemaMetaVersion
     fn schema_meta_version(&self) -> i64;
+    /// `HasTemporaryTable()`: whether this InfoSchema may contain any temporary table.
+    /// Defaults to `true` so minimal/mock lookups preserve `table_by_name` checks.
+    // glue: interface method infoschema.InfoSchema.HasTemporaryTable
+    fn has_temporary_table(&self) -> bool {
+        true
+    }
     /// The InfoSchema as a shared value (Go copies the interface value into
     /// `PreprocessorReturn.InfoSchema`).
     // glue: Go interface value copy
@@ -198,6 +204,10 @@ impl InfoSchemaLookup for InfoSchemaV2 {
     fn schema_meta_version(&self) -> i64 {
         InfoSchemaV2::schema_meta_version(self)
     }
+    // glue: interface method infoschema.InfoSchema.HasTemporaryTable
+    fn has_temporary_table(&self) -> bool {
+        self.base().has_temporary_table()
+    }
     // glue: Go interface value copy (the version's Arcs are shared, N13)
     fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
         Arc::new(self.clone())
@@ -296,10 +306,11 @@ pub struct PlanCacheStmt {
     pub stmt_db: String,
     /// `VisitInfos` collected during `PREPARE`, re-checked against the session's live
     /// `PrivilegeManager` and `active_roles` on every `EXECUTE` cache hit (D04.1 / D13.1).
-    pub visit_infos: Vec<crate::core::planbuilder::VisitInfo>,
+    /// Stored behind `Arc<[_]>` so cache hits share the slice without deep-cloning `VisitInfo`.
+    pub visit_infos: Arc<[crate::core::planbuilder::VisitInfo]>,
     /// Underlying `VisitInfo`s of `SQL SECURITY DEFINER` views expanded during `PREPARE`,
     /// re-checked against each view's definer on every `EXECUTE` cache hit (R29/R30 §5.2 item 8).
-    pub definer_visit_infos: Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
+    pub definer_visit_infos: Arc<[crate::core::planbuilder::DefinerViewVisitInfo]>,
     /// The offsets of the parameter markers, in order (see the module doc).
     pub params: Vec<usize>,
 
@@ -385,8 +396,8 @@ impl Default for PlanCacheStmt {
             resolve_ctx: Arc::new(parking_lot::Mutex::new(crate::core::resolve::new_context())),
             binding_info: crate::bindinfo::BindingMatchInfo::default(),
             stmt_db: String::new(),
-            visit_infos: Vec::new(),
-            definer_visit_infos: Vec::new(),
+            visit_infos: Arc::from([]),
+            definer_visit_infos: Arc::from([]),
             params: Vec::new(),
             point_get: PointGetExecutorCache::default(),
             schema_version: 0,
@@ -665,8 +676,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             resolve_ctx: Arc::new(parking_lot::Mutex::new(crate::core::resolve::new_context())),
             binding_info: crate::bindinfo::BindingMatchInfo::default(),
             stmt_db: vars.current_db.clone(),
-            visit_infos: Vec::new(),
-            definer_visit_infos: Vec::new(),
+            visit_infos: Arc::from([]),
+            definer_visit_infos: Arc::from([]),
             stmt_text: param_sql_text.to_owned(),
             stmt_raw_bytes: Arc::from(param_sql_bytes),
             parse_sql_mode: vars.sql_mode,
@@ -846,8 +857,10 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     };
     let opt_flag = dest_builder.get_opt_flag();
     let for_update_read = dest_builder.get_is_for_update_read();
-    let visit_infos = dest_builder.get_visit_info().to_vec();
-    let definer_visit_infos = dest_builder.definer_visit_infos.clone();
+    let visit_infos: Arc<[crate::core::planbuilder::VisitInfo]> =
+        Arc::from(dest_builder.get_visit_info().to_vec());
+    let definer_visit_infos: Arc<[crate::core::planbuilder::DefinerViewVisitInfo]> =
+        Arc::from(dest_builder.definer_visit_infos.clone());
     drop(dest_builder);
     let vars = &mut *ctx.vars;
 
@@ -1655,8 +1668,8 @@ pub struct PlanCacheValue {
     /// was generated, so cross-session and post-DDL (`CREATE OR REPLACE VIEW`) cache hits
     /// verify privileges against the schema version that produced `self.plan` (R29/R30 §5.2 item 8).
     // glue: cached plan privilege snapshot for schema-change-safe R30 re-verification
-    pub visit_infos: Option<Vec<crate::core::planbuilder::VisitInfo>>,
-    pub definer_visit_infos: Option<Vec<crate::core::planbuilder::DefinerViewVisitInfo>>,
+    pub visit_infos: Option<Arc<[crate::core::planbuilder::VisitInfo]>>,
+    pub definer_visit_infos: Option<Arc<[crate::core::planbuilder::DefinerViewVisitInfo]>>,
     /// read-only: the bytes the entry holds.
     mem_bytes: i64,
 }
@@ -1698,8 +1711,8 @@ impl PlanCacheValue {
     // glue: R29/R30 schema-change-safe privilege snapshot on PlanCacheValue
     pub fn set_visit_infos(
         &mut self,
-        visit_infos: Vec<crate::core::planbuilder::VisitInfo>,
-        definer_visit_infos: Vec<crate::core::planbuilder::DefinerViewVisitInfo>,
+        visit_infos: Arc<[crate::core::planbuilder::VisitInfo]>,
+        definer_visit_infos: Arc<[crate::core::planbuilder::DefinerViewVisitInfo]>,
     ) {
         self.visit_infos = Some(visit_infos);
         self.definer_visit_infos = Some(definer_visit_infos);

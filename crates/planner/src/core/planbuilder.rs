@@ -116,19 +116,16 @@ pub fn append_visit_info_is_restricted_user() -> Result<(), Error> {
 // go: GetDBTableInfo L2 (skips table_read_check_only entries so StmtCtx.Tables matches Go while keeping table-read privilege checks (R29), #892)
 pub fn get_db_table_info(visit_info: &[VisitInfo]) -> Vec<TableEntry> {
     let mut tables: Vec<TableEntry> = Vec::new();
-    let exists_func = |tbls: &[TableEntry], tbl: &TableEntry| tbls.iter().any(|t| t == tbl);
     for v in visit_info {
         if v.table_read_check_only || (v.db.is_empty() && v.table.is_empty()) {
             // Skip table-read-check-only entries (not in Go's visitInfo) and dynamic privileges.
             continue;
         }
-
-        let tbl = TableEntry {
-            db: v.db.clone(),
-            table: v.table.clone(),
-        };
-        if !exists_func(&tables, &tbl) {
-            tables.push(tbl);
+        if !tables.iter().any(|t| t.db == v.db && t.table == v.table) {
+            tables.push(TableEntry {
+                db: v.db.clone(),
+                table: v.table.clone(),
+            });
         }
     }
     tables

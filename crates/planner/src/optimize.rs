@@ -42,7 +42,7 @@ use tidb_types::field_name::NameSlice;
 use crate::base::PhysicalPlan;
 use crate::core::common_plans::Execute;
 use crate::core::optimizer::{
-    check_table_lock, check_table_mode, do_optimize_plan, visit_info4_priv_check,
+    check_privilege_with_tmp_filter, check_table_lock, check_table_mode, do_optimize_plan,
 };
 use crate::core::plan_cache::get_plan_from_plan_cache_with_privs;
 use crate::core::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
@@ -688,9 +688,13 @@ fn check_build_privileges_and_mode(
         // Keep privilege and lock checks fail-fast. These depend on visitInfo
         // produced by the build, but not on the later cost winner.
         if let Some(pm) = ctx.privilege_manager.as_deref() {
-            let priv_visit_info =
-                visit_info4_priv_check(is, Some(node.node), builder.get_visit_info());
-            crate::core::optimizer::check_privilege(&ctx.vars.active_roles, pm, &priv_visit_info)?;
+            check_privilege_with_tmp_filter(
+                &ctx.vars.active_roles,
+                pm,
+                is,
+                Some(node.node),
+                builder.get_visit_info(),
+            )?;
         }
 
         check_table_lock(builder.get_visit_info())?;
@@ -892,14 +896,11 @@ pub fn optimize_exec_stmt(
 
     reset_for_build(ctx.vars);
     let mut exec = builder.build_execute(ctx, exec_ast)?;
-    {
-        let prep_stmt = exec.prep_stmt.lock();
-        let tables = get_db_table_info(&prep_stmt_visit_infos(&prep_stmt));
-        ctx.vars.stmt_ctx_mut().tables = tables;
-    }
     let parts = SessionPlanCtx::of(ctx);
     let prep_stmt = Arc::clone(&exec.prep_stmt);
     let mut prep_stmt = prep_stmt.lock();
+    let before_visit_infos = Arc::clone(&prep_stmt.visit_infos);
+    ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&prep_stmt.visit_infos);
     if crate::core::plan_cache_utils::is_prepare_only_dml(&prep_stmt.prepared_ast.stmt) {
         ctx.vars
             .stmt_ctx()
@@ -919,19 +920,12 @@ pub fn optimize_exec_stmt(
         &exec.params,
         &mut |vars, node, is| optimize_ast_node_with_visit_infos(&parts, vars, node, is),
     )?;
-    ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&prep_stmt_visit_infos(&prep_stmt));
+    if !Arc::ptr_eq(&before_visit_infos, &prep_stmt.visit_infos) {
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&prep_stmt.visit_infos);
+    }
     exec.plan = Some(plan);
     exec.output_names = names.clone();
     Ok((exec, names))
-}
-
-/// Returns `exec.PrepStmt.VisitInfos` so `StmtCtx.tables` is populated on `EXECUTE`
-/// (`specs/D04.1-privilege/spec.md` §5.2 item 8).
-// glue: PlanCacheStmt.VisitInfos
-fn prep_stmt_visit_infos(
-    prep_stmt: &crate::core::plan_cache_utils::PlanCacheStmt,
-) -> Vec<crate::core::planbuilder::VisitInfo> {
-    prep_stmt.visit_infos.clone()
 }
 
 /// The resets of `buildLogicalPlan` before `Build`: the plan and column ids,

@@ -209,7 +209,7 @@ fn priv_with_role_select(user: &str, role: &str) -> MySQLPrivilege {
 
 fn prepare_sql(
     vars: &mut SessionVars,
-    is: &MockIs,
+    is: &dyn InfoSchemaLookup,
     cache: &Arc<InstancePlanCacheImpl>,
     pm: &PrivilegeManagerRef,
     sql: &str,
@@ -227,7 +227,7 @@ fn prepare_sql(
 
 fn execute_prepared(
     vars: &mut SessionVars,
-    is: &MockIs,
+    is: &dyn InfoSchemaLookup,
     cache: &Arc<InstancePlanCacheImpl>,
     pm: &PrivilegeManagerRef,
     ps: &Arc<parking_lot::Mutex<PlanCacheStmt>>,
@@ -492,5 +492,160 @@ fn plan_cache_key_isolates_users_and_avoids_user_host_collisions() {
     assert_ne!(
         psa.cache_key, psb.cache_key,
         "length-prefixed cache key must distinguish ('a127.0.0.', '%') from ('a', '127.0.0.%') (R16)"
+    );
+}
+
+#[test]
+fn privilege_check_skips_tmp_table_lookups_and_shares_visit_infos_arc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tidb_planner::core::optimizer::check_privilege_with_tmp_filter;
+    use tidb_planner::core::planbuilder::VisitInfo;
+
+    struct CountingIS {
+        inner: MockIs,
+        has_tmp: bool,
+        lookups: Arc<AtomicUsize>,
+    }
+
+    impl InfoSchemaLookup for CountingIS {
+        fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            self.inner.table_by_name(schema, table)
+        }
+        fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            self.inner.table_by_id(id)
+        }
+        fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+            self.inner.schema_name_by_id(id)
+        }
+        fn schema_meta_version(&self) -> i64 {
+            self.inner.schema_meta_version()
+        }
+        fn has_temporary_table(&self) -> bool {
+            self.has_tmp
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(CountingIS {
+                inner: MockIs(self.inner.0.clone()),
+                has_tmp: self.has_tmp,
+                lookups: Arc::clone(&self.lookups),
+            })
+        }
+    }
+
+    let handle = Arc::new(Handle::new(priv_with_table_select("u_fast")));
+    let pm = user_pm(&handle, "u_fast", "%");
+    let parsed = parse(
+        "SELECT a, b FROM test.t WHERE a = 1",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .into_iter()
+    .next()
+    .unwrap();
+    let vis = vec![
+        VisitInfo {
+            privilege: SelectPriv.0,
+            db: "test".into(),
+            table: "t".into(),
+            column: "*".into(),
+            ..Default::default()
+        },
+        VisitInfo {
+            privilege: SelectPriv.0,
+            db: "test".into(),
+            table: "t".into(),
+            column: "a".into(),
+            ..Default::default()
+        },
+        VisitInfo {
+            privilege: SelectPriv.0,
+            db: "test".into(),
+            table: "t".into(),
+            column: "b".into(),
+            ..Default::default()
+        },
+    ];
+
+    // 1. When has_temporary_table() == false, zero table_by_name lookups happen.
+    let lookups_fast = Arc::new(AtomicUsize::new(0));
+    let is_fast = CountingIS {
+        inner: MockIs(vec![non_pk_table(10, "t")]),
+        has_tmp: false,
+        lookups: Arc::clone(&lookups_fast),
+    };
+    check_privilege_with_tmp_filter(&[], pm.as_ref(), &is_fast, Some(&parsed), &vis).unwrap();
+    assert_eq!(lookups_fast.load(Ordering::Relaxed), 0);
+
+    // 2. When has_temporary_table() == true, consecutive (db, table) entries deduplicate
+    //    to a single table_by_name lookup, and local temporary tables still bypass privileges.
+    let lookups_dedup = Arc::new(AtomicUsize::new(0));
+    let is_dedup = CountingIS {
+        inner: MockIs(vec![non_pk_table(10, "t")]),
+        has_tmp: true,
+        lookups: Arc::clone(&lookups_dedup),
+    };
+    check_privilege_with_tmp_filter(&[], pm.as_ref(), &is_dedup, Some(&parsed), &vis).unwrap();
+    assert_eq!(lookups_dedup.load(Ordering::Relaxed), 1);
+
+    let mut tmp_tbl = (*non_pk_table(10, "t")).clone();
+    tmp_tbl.temp_table_type = tidb_model::TempTableLocal;
+    let lookups_tmp = Arc::new(AtomicUsize::new(0));
+    let is_tmp = CountingIS {
+        inner: MockIs(vec![Arc::new(tmp_tbl)]),
+        has_tmp: true,
+        lookups: Arc::clone(&lookups_tmp),
+    };
+    let empty_handle = Arc::new(Handle::new(MySQLPrivilege::new()));
+    let pm_none = user_pm(&empty_handle, "u_none", "%");
+    check_privilege_with_tmp_filter(&[], pm_none.as_ref(), &is_tmp, Some(&parsed), &vis)
+        .expect("TempTableLocal must skip privilege checks");
+    assert_eq!(lookups_tmp.load(Ordering::Relaxed), 1);
+
+    // 3. Plan cache hits share PlanCacheStmt.visit_infos via Arc::ptr_eq without deep-cloning.
+    let cache = Arc::new(new_instance_plan_cache(1024 * 1024, 4 * 1024 * 1024));
+    let mut vars = make_vars("u_fast", "%", vec![]);
+    let ps = Arc::new(parking_lot::Mutex::new(
+        prepare_sql(
+            &mut vars,
+            &is_fast,
+            &cache,
+            &pm,
+            "SELECT b FROM test.t WHERE a = ?",
+        )
+        .unwrap(),
+    ));
+    execute_prepared(
+        &mut vars,
+        &is_fast,
+        &cache,
+        &pm,
+        &ps,
+        vec![new_int_datum(1)],
+    )
+    .unwrap();
+    assert!(!vars.found_in_plan_cache);
+    let vis_after_miss = Arc::clone(&ps.lock().visit_infos);
+    let lookups_before_hit = lookups_fast.load(Ordering::Relaxed);
+
+    execute_prepared(
+        &mut vars,
+        &is_fast,
+        &cache,
+        &pm,
+        &ps,
+        vec![new_int_datum(2)],
+    )
+    .unwrap();
+    assert!(vars.found_in_plan_cache);
+    assert!(
+        Arc::ptr_eq(&vis_after_miss, &ps.lock().visit_infos),
+        "steady-state plan cache hit must reuse VisitInfos Arc without cloning"
+    );
+    assert_eq!(
+        lookups_fast.load(Ordering::Relaxed),
+        lookups_before_hit,
+        "plan cache hit must perform zero table_by_name lookups when has_temporary_table == false"
     );
 }
