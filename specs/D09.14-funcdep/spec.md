@@ -224,10 +224,10 @@
    - **在线 DDL 列偏移安全**：`tidb-rs` 的 `build_data_source`（`logical_plan_builder.rs:8373`）仅把 `StatePublic` 列收入 `ds.tbl_cols`，而 `table_info.columns` 可能含非 public 列。因此 `DataSource::extract_fd` 解析索引列时通过 `ref_col.id` 查 `self.tbl_cols_by_id` 获取 `UniqueID`（与 `build_key_info_misc.rs:64-65` 一致），避免直接用 `self.tbl_cols[idx_col.offset]` 产生错位或越界。
    - **`LogicalSelection::extract_fd`**（`logical_selection.go:259-270`）：`outputColsUniqueIDs` 在 `children[0]` 为 `LogicalJoin` 且 `full_schema.is_some()` 时取 `join.full_schema.columns`，而 `extract_not_null_from_conds` 仍按 Go 传 `self.schema(&ctx.arena)`（`p.Schema()`，而非 `FullSchema`）。
    - **`LogicalAggregation::extract_fd`**（`logical_aggregation.go:468`）：Go `aggDes.Name != "firstrow"` 对应 `agg_des.name != "firstrow"`；无 GROUP BY 时写入哨兵 `0`。
-   - **`LogicalProjection::extract_fd`**（`logical_projection.go:479-484`）：遇到非确定标量函数时调用 `is_hash_code_registered` 得到未命中返回值 `-1`（而非 Go 零值 `0`），从而避免与 `LogicalAggregation` 的 `0` 哨兵冲突，随后按 Go 注册 `(hash_code, -1)`。
+   - **`LogicalProjection::extract_fd`**（`logical_projection.go:479-484`）：遇到非确定标量函数时先查询 `is_hash_code_registered`（未命中返回 `(-1, false)`），按 Go 跳过建边并在未命中时注册 `(hash_code, -1)`（不把未命中写成 `0`，从而避免与 `LogicalAggregation` 的 `0` 哨兵冲突）。
 6. **消除子算子 `FDSet` 指针别名（`LogicalJoin::extract_fd_for_*`）**：
    - Go 的 `LogicalJoin.ExtractFDFor{Semi,Inner,Outer}Join` 直接写 `fds := leftFD` / `outerFD` 并原地修改子算子缓存的 `*FDSet`（`logical_join.go:802,822,857,950`）。
-   - Rust 按值返回 `FDSet`，在 `LogicalJoin` 内部修改自己的 `fds` 并缓存在 join 节点上，不再副作用式篡改左/外子节点的 `fd_set`。已核实 Go 的 `FDToString`（`stringer.go:60-83`）在 `LogicalJoin` 处终止，不回读子节点 `FDs()`，且优化器无其他规则读子节点 `FDs()`，因此对外行为完全一致。
+   - Rust 按值返回 `FDSet`，在 `LogicalJoin` 内部修改自己的 `fds` 并缓存在 join 节点上，不再副作用式篡改左/外子节点的 `fd_set`。对外行为等价的核心原因是：任何 SQL 路径都不会对同一个 join 节点二次调用 `ExtractFD()`（从而不会重读被 Go 副作用修改后的左/外子节点 `fdSet`），同时 `FDToString`（`stringer.go:60-83`）在 `LogicalJoin` 处终止，且优化器无其他规则回读子节点 `FDs()`。
 7. **确定性顺序（`M-MAPORDER` 映射规则）**：
    - `LogicalApply::extract_fd` 对 `correlatedCols` 去重时使用保持首次出现顺序的 `Vec` + `HashSet<i64>`（或 `BTreeMap<i64, _>`）替代 Go 的 `map[int64]*CorrelatedColumn` 随机遍历。
    - `FDSet::hash_code_to_unique_id` 采用 `BTreeMap<Vec<u8>, isize>`，保证合并与冲突告警顺序完全确定。

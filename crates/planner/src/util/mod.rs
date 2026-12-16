@@ -8,6 +8,7 @@ pub mod costusage;
 pub mod domainmisc;
 pub mod explain_misc;
 pub mod fixcontrol;
+pub mod funcdep_misc;
 pub mod handle_cols;
 pub mod logicaltrace;
 pub mod misc;

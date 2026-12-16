@@ -235,6 +235,54 @@ impl LogicalPlan for LogicalApply {
         self.join.explain_info(ctx)
     }
 
+    /// ExtractFD implements the base.LogicalPlan.<22nd> interface.
+    // go: LogicalApply.ExtractFD L1 [M-PLAN, M-MAPORDER]
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        _this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        let inner_plan = self.join.base.children[1];
+        // build the join correlated equal condition for apply join, this equal condition is used for deriving the transitive FD between outer and inner side.
+        let correlated_cols =
+            crate::util::coreusage::extract_correlated_cols4_logical_plan(&ctx.arena, inner_plan);
+        let mut seen = std::collections::HashSet::with_capacity(correlated_cols.len());
+        let mut deduplicated_cor_cols = Vec::with_capacity(correlated_cols.len());
+        for cc in correlated_cols {
+            if seen.insert(cc.column.unique_id) {
+                deduplicated_cor_cols.push(cc);
+            }
+        }
+        let mut eq_cond = Vec::with_capacity(4);
+        // for case like select (select t1.a from t2) from t1. <t1.a> will be assigned with new UniqueID after sub query projection is built.
+        // we should distinguish them out, building the equivalence relationship from inner <t1.a> == outer <t1.a> in the apply-join for FD derivation.
+        let inner_cols = ctx.arena.get(inner_plan).schema(&ctx.arena).columns.clone();
+        for cc in &deduplicated_cor_cols {
+            // for every correlated column, find the connection with the inner newly built column.
+            for col in &inner_cols {
+                if cc.column.unique_id == col.correlated_col_unique_id {
+                    let ccc = Arc::new(Expr::Column(cc.column.clone()));
+                    if let Some(cond) = new_function_internal(
+                        &*ctx.expr_ctx,
+                        ast_funcs::EQ,
+                        new_field_type(TypeTiny),
+                        vec![ccc, Arc::new(Expr::Column((**col).clone()))],
+                    ) {
+                        eq_cond.push(cond);
+                    }
+                }
+            }
+        }
+        match self.join.join_type {
+            JoinType::InnerJoin => self.join.extract_fd_for_inner_join(ctx, &eq_cond),
+            JoinType::LeftOuterJoin | JoinType::RightOuterJoin => {
+                self.join.extract_fd_for_outer_join(ctx, &eq_cond)
+            }
+            JoinType::SemiJoin => self.join.extract_fd_for_semi_join(ctx, &eq_cond),
+            _ => Ok(crate::funcdep::FDSet::default()),
+        }
+    }
+
     /// ReplaceExprColumns implements base.LogicalPlan interface.
     // go: LogicalApply.ReplaceExprColumns L1
     fn replace_expr_columns(&mut self, replace: &ReplaceMap) {

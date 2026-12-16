@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::{blocked, blocked_by};
+use tidb_base::blocked::blocked_by;
 use tidb_base::errors::RedactLogDisable;
 use tidb_base::mysql::{TypeTiny, has_not_null_flag};
 use tidb_expression::aggregation::new_agg_func_desc;
@@ -339,12 +339,16 @@ impl LogicalJoin {
     }
 
     /// ExtractFD implements the base.LogicalPlan.<22th> interface.
-    // glue: stub of LogicalJoin.ExtractFD, blocked-by:D09.14 (functional dependencies, pkg/planner/funcdep; only read when tidb_enable_new_only_full_group_by_check is ON)
-    pub fn extract_fd(&self) -> Result<(), Error> {
-        Err(blocked(
-            "D09.14",
-            "LogicalJoin.ExtractFD (functional dependencies)",
-        ))
+    // go: LogicalJoin.ExtractFD L1 [M-PLAN]
+    pub fn extract_fd(&mut self, ctx: &mut PlanCtx<'_>) -> Result<crate::funcdep::FDSet, Error> {
+        match self.join_type {
+            JoinType::InnerJoin => self.extract_fd_for_inner_join(ctx, &[]),
+            JoinType::LeftOuterJoin | JoinType::RightOuterJoin => {
+                self.extract_fd_for_outer_join(ctx, &[])
+            }
+            JoinType::SemiJoin => self.extract_fd_for_semi_join(ctx, &[]),
+            _ => Ok(crate::funcdep::FDSet::default()),
+        }
     }
 
     /// IsNAAJ checks if the join is a non-adjacent-join.
@@ -354,33 +358,221 @@ impl LogicalJoin {
     }
 
     /// ExtractFDForSemiJoin extracts FD for semi join.
-    // glue: stub of LogicalJoin.ExtractFDForSemiJoin, blocked-by:D09.14 (functional dependencies, pkg/planner/funcdep)
-    pub fn extract_fd_for_semi_join(&self, filters_from_apply: &[ExprRef]) -> Result<(), Error> {
-        let _ = filters_from_apply;
-        Err(blocked(
-            "D09.14",
-            "LogicalJoin.ExtractFDForSemiJoin (functional dependencies)",
-        ))
+    // go: LogicalJoin.ExtractFDForSemiJoin L2 (M-PLAN; propagates is_null_rejected errors)
+    pub fn extract_fd_for_semi_join(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        filters_from_apply: &[ExprRef],
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        // 1: since semi join will keep part or all rows of the outer table, its outer FD can be saved.
+        // 2: the un-projected column will be left for the upper layer projection or already be pruned from bottom up.
+        let child0 = self.base.children[0];
+        let child1 = self.base.children[1];
+        let mut fds = base::extract_fd(ctx, child0)?;
+        let _ = base::extract_fd(ctx, child1)?;
+
+        let mut all_conds = Vec::with_capacity(
+            self.equal_conditions.len() + self.other_conditions.len() + filters_from_apply.len(),
+        );
+        all_conds.extend(self.equal_conditions.iter().cloned());
+        all_conds.extend(self.other_conditions.iter().cloned());
+        all_conds.extend(filters_from_apply.iter().cloned());
+        let not_null_cols_from_filters = crate::util::funcdep_misc::extract_not_null_from_conds(
+            &all_conds,
+            ctx,
+            self.schema(&ctx.arena),
+        )?;
+
+        let const_unique_ids =
+            crate::util::funcdep_misc::extract_constant_cols(&self.left_conditions, ctx, &mut fds);
+
+        fds.make_not_null(not_null_cols_from_filters);
+        fds.add_constants(&const_unique_ids);
+        self.base.set_fds(fds.clone());
+        Ok(fds)
     }
 
     /// ExtractFDForInnerJoin extracts FD for inner join.
-    // glue: stub of LogicalJoin.ExtractFDForInnerJoin, blocked-by:D09.14 (functional dependencies, pkg/planner/funcdep)
-    pub fn extract_fd_for_inner_join(&self, filters_from_apply: &[ExprRef]) -> Result<(), Error> {
-        let _ = filters_from_apply;
-        Err(blocked(
-            "D09.14",
-            "LogicalJoin.ExtractFDForInnerJoin (functional dependencies)",
-        ))
+    // go: LogicalJoin.ExtractFDForInnerJoin L2 (M-PLAN; propagates is_null_rejected errors)
+    pub fn extract_fd_for_inner_join(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        filters_from_apply: &[ExprRef],
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        let child0 = self.base.children[0];
+        let child1 = self.base.children[1];
+        let right_fd = base::extract_fd(ctx, child1)?;
+        let mut fds = base::extract_fd(ctx, child0)?;
+        fds.make_cartesian_product(&right_fd);
+
+        // some join eq conditions are stored in the OtherConditions.
+        let mut all_conds = Vec::with_capacity(
+            self.equal_conditions.len() + self.other_conditions.len() + filters_from_apply.len(),
+        );
+        all_conds.extend(self.equal_conditions.iter().cloned());
+        all_conds.extend(self.other_conditions.iter().cloned());
+        all_conds.extend(filters_from_apply.iter().cloned());
+        let not_null_cols_from_filters = crate::util::funcdep_misc::extract_not_null_from_conds(
+            &all_conds,
+            ctx,
+            self.schema(&ctx.arena),
+        )?;
+
+        let const_unique_ids =
+            crate::util::funcdep_misc::extract_constant_cols(&all_conds, ctx, &mut fds);
+
+        let equiv_unique_ids =
+            crate::util::funcdep_misc::extract_equivalence_cols(&all_conds, ctx, &mut fds);
+
+        fds.make_not_null(not_null_cols_from_filters);
+        fds.add_constants(&const_unique_ids);
+        for equiv in &equiv_unique_ids {
+            fds.add_equivalence(&equiv[0], &equiv[1]);
+        }
+        // merge the not-null-cols/registered-map from both side together.
+        fds.not_null_cols.union_with(&right_fd.not_null_cols);
+        for (k, v) in &right_fd.hash_code_to_unique_id {
+            // If there's same constant in the different subquery, we might go into this branch.
+            fds.hash_code_to_unique_id.entry(k.clone()).or_insert(*v);
+        }
+        let (mut i, mut ok) = right_fd.group_by_cols.next(0);
+        while ok {
+            fds.group_by_cols.insert(i);
+            (i, ok) = right_fd.group_by_cols.next(i + 1);
+        }
+        fds.has_agg_built = fds.has_agg_built || right_fd.has_agg_built;
+        self.base.set_fds(fds.clone());
+        Ok(fds)
     }
 
     /// ExtractFDForOuterJoin extracts FD for outer join.
-    // glue: stub of LogicalJoin.ExtractFDForOuterJoin, blocked-by:D09.14 (functional dependencies, pkg/planner/funcdep)
-    pub fn extract_fd_for_outer_join(&self, filters_from_apply: &[ExprRef]) -> Result<(), Error> {
-        let _ = filters_from_apply;
-        Err(blocked(
-            "D09.14",
-            "LogicalJoin.ExtractFDForOuterJoin (functional dependencies)",
-        ))
+    // go: LogicalJoin.ExtractFDForOuterJoin L2 (M-PLAN; propagates is_null_rejected errors)
+    pub fn extract_fd_for_outer_join(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        filters_from_apply: &[ExprRef],
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        let child0 = self.base.children[0];
+        let child1 = self.base.children[1];
+        let mut outer_fd = base::extract_fd(ctx, child0)?;
+        let mut inner_fd = base::extract_fd(ctx, child1)?;
+        let mut inner_condition: &[ExprRef] = &self.right_conditions;
+        let mut outer_condition: &[ExprRef] = &self.left_conditions;
+        let mut outer_cols = tidb_base::intset::new_fast_int_set(&[]);
+        let mut inner_cols = tidb_base::intset::new_fast_int_set(&[]);
+        for col in &ctx.arena.get(child0).schema(&ctx.arena).columns {
+            outer_cols.insert(col.unique_id as isize);
+        }
+        for col in &ctx.arena.get(child1).schema(&ctx.arena).columns {
+            inner_cols.insert(col.unique_id as isize);
+        }
+        if self.join_type == JoinType::RightOuterJoin {
+            std::mem::swap(&mut inner_fd, &mut outer_fd);
+            inner_condition = &self.left_conditions;
+            outer_condition = &self.right_conditions;
+            std::mem::swap(&mut inner_cols, &mut outer_cols);
+        }
+
+        let mut all_conds = Vec::with_capacity(
+            self.equal_conditions.len()
+                + self.other_conditions.len()
+                + inner_condition.len()
+                + outer_condition.len()
+                + filters_from_apply.len(),
+        );
+        all_conds.extend(self.equal_conditions.iter().cloned());
+        all_conds.extend(self.other_conditions.iter().cloned());
+        all_conds.extend(inner_condition.iter().cloned());
+        all_conds.extend(outer_condition.iter().cloned());
+        all_conds.extend(filters_from_apply.iter().cloned());
+        let not_null_cols_from_filters = crate::util::funcdep_misc::extract_not_null_from_conds(
+            &all_conds,
+            ctx,
+            self.schema(&ctx.arena),
+        )?;
+
+        let mut filter_fd = crate::funcdep::FDSet::default();
+
+        let const_unique_ids =
+            crate::util::funcdep_misc::extract_constant_cols(&all_conds, ctx, &mut filter_fd);
+
+        let equiv_unique_ids =
+            crate::util::funcdep_misc::extract_equivalence_cols(&all_conds, ctx, &mut filter_fd);
+
+        filter_fd.add_constants(&const_unique_ids);
+        let mut equiv_outer_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+        let mut equiv_across_num = 0usize;
+        for equiv in &equiv_unique_ids {
+            filter_fd.add_equivalence(&equiv[0], &equiv[1]);
+            if equiv[0].subset_of(&outer_cols) && equiv[1].subset_of(&inner_cols) {
+                equiv_outer_unique_ids.union_with(&equiv[0]);
+                equiv_across_num += 1;
+                continue;
+            }
+            if equiv[0].subset_of(&inner_cols) && equiv[1].subset_of(&outer_cols) {
+                equiv_outer_unique_ids.union_with(&equiv[1]);
+                equiv_across_num += 1;
+            }
+        }
+        filter_fd.make_not_null(not_null_cols_from_filters);
+
+        // pre-perceive the filters for the convenience judgement of 3.3.1.
+        let mut opt = crate::funcdep::ArgOpts::default();
+        if equiv_across_num > 0 {
+            // find the equivalence FD across left and right cols.
+            let mut out_condition_cols = Vec::new();
+            if !outer_condition.is_empty() {
+                out_condition_cols.extend(tidb_expression::util::extract_columns_from_expressions(
+                    Vec::new(),
+                    outer_condition,
+                    None,
+                ));
+            }
+            if !self.other_conditions.is_empty() {
+                // other condition may contain right side cols, it doesn't affect the judgement of intersection of non-left-equiv cols.
+                out_condition_cols.extend(tidb_expression::util::extract_columns_from_expressions(
+                    Vec::new(),
+                    &self.other_conditions,
+                    None,
+                ));
+            }
+            let mut outer_condition_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+            for col in out_condition_cols {
+                outer_condition_unique_ids.insert(col.unique_id as isize);
+            }
+            // judge whether left filters is on non-left-equiv cols.
+            if outer_condition_unique_ids
+                .intersects(&outer_cols.difference(&equiv_outer_unique_ids))
+            {
+                opt.skip_fd_rule_331 = true;
+            }
+        } else {
+            // if there is none across equivalence condition, skip rule 3.3.1.
+            opt.skip_fd_rule_331 = true;
+        }
+
+        opt.only_inner_filter = self.equal_conditions.is_empty()
+            && outer_condition.is_empty()
+            && self.other_conditions.is_empty();
+        if opt.only_inner_filter {
+            // if one of the inner condition is constant false, the inner side are all null, left make constant all of that.
+            for one in inner_condition {
+                if let Expr::Constant(c) = &**one
+                    && c.deferred_expr.is_none()
+                    && c.param_marker.is_none()
+                {
+                    let (is_true, err) = c.value.to_bool(&ctx.vars.stmt_ctx().type_ctx());
+                    if err.is_ok() && is_true == 0 {
+                        // c is false
+                        opt.inner_is_false = true;
+                    }
+                }
+            }
+        }
+
+        outer_fd.make_outer_join(&inner_fd, &filter_fd, &outer_cols, &inner_cols, &opt);
+        self.base.set_fds(outer_fd.clone());
+        Ok(outer_fd)
     }
 
     /// GetJoinKeys extracts join keys(columns) from EqualConditions. It returns left join keys, right
@@ -1507,6 +1699,15 @@ impl LogicalPlan for LogicalJoin {
     fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         LogicalJoin::build_key_info(self, &mut ctx.arena);
         Ok(())
+    }
+
+    // glue: dispatch to LogicalJoin::extract_fd
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        _this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        LogicalJoin::extract_fd(self, ctx)
     }
 
     /// ExplainInfo implements Plan interface.

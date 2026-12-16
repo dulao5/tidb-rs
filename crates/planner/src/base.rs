@@ -504,6 +504,28 @@ pub trait LogicalPlan: Any + Send {
         logicalop::logical_plans_misc::can_push_to_cop_impl(self, ctx, store_tp, false)
     }
 
+    /// `FDs`.
+    // glue: dispatch (Go BaseLogicalPlan.FDs)
+    fn fds(&self) -> Option<&crate::funcdep::FDSet> {
+        self.base().fds()
+    }
+
+    /// `SetFDs`.
+    // glue: dispatch (Go BaseLogicalPlan.SetFDs)
+    fn set_fds(&mut self, fd: crate::funcdep::FDSet) {
+        self.base_mut().set_fds(fd);
+    }
+
+    /// `ExtractFD`.
+    // glue: dispatch (Go BaseLogicalPlan.ExtractFD)
+    fn extract_fd(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+    ) -> Result<crate::funcdep::FDSet, Error> {
+        logicalop::base_logical_plan::extract_fd(self, ctx, this)
+    }
+
     /// `ConvertOuterToInnerJoin`. An `Err` is a boundary stub (Go returns no error).
     // glue: dispatch (Go BaseLogicalPlan.ConvertOuterToInnerJoin)
     fn convert_outer_to_inner_join(
@@ -587,6 +609,11 @@ crate::logical_dispatch!(
     /// `p.BuildKeyInfo(selfSchema, childSchema)` on a node in the arena.
     // glue: N1 (interface dispatch)
     pub fn build_key_info() -> Result<(), Error>
+);
+crate::logical_dispatch!(
+    /// `p.ExtractFD()` on a node in the arena.
+    // glue: N1 (interface dispatch)
+    pub fn extract_fd() -> Result<crate::funcdep::FDSet, Error>
 );
 
 /// `LogicalOptRule` (`base.LogicalOptRule`): a logical optimizing rule, which contains

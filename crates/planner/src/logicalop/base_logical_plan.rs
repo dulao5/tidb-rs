@@ -13,19 +13,18 @@
 //! - `taskMap` / `taskMapBak` / `taskMapBakTS` are the memo of `FindBestTask` (D10.2): one
 //!   side table keyed by `PlanId` ([`TaskMap`], N1 §3.2) that lives only inside
 //!   `physicalOptimize` (N1 §3 item 9.3).
-//! - `fdSet` is the functional dependency set of `pkg/planner/funcdep` (not ported): the FD
-//!   functions are boundary stubs.
+//! - `fdSet` is the functional dependency set of `pkg/planner/funcdep` (`crate::funcdep::FDSet`).
 
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_expression::{CorrelatedColumn, ExprRef, Schema};
 use tidb_types::field_name::NameSlice;
 
 use crate::arena::{PlanArena, PlanId};
 use crate::base::{self, LogicalPlan};
 use crate::baseimpl::{self, Plan};
+use crate::funcdep::FDSet;
 use crate::logicalop::logical_plans_misc::{
     add_selection, has_max_one_row, push_down_top_n_for_base_logical_plan,
 };
@@ -42,6 +41,8 @@ pub struct BaseLogicalPlan {
     pub max_one_row: bool,
     /// children.
     pub children: Vec<PlanId>,
+    /// Functional dependency set cached on this logical plan node (`fdSet`).
+    pub fd_set: Option<FDSet>,
 }
 
 // go-exception: EXC.B BaseLogicalPlan.Hash64 (cascades base.HashEquals; D08.1 spec §4 item 2)
@@ -274,12 +275,23 @@ pub fn can_push_to_cop<P: LogicalPlan + ?Sized>(
 }
 
 /// ExtractFD implements LogicalPlan.<22nd> interface.
-// glue: stub of BaseLogicalPlan.ExtractFD, blocked-by:D09.14 (the functional dependency set, pkg/planner/funcdep, is not ported; used by ONLY_FULL_GROUP_BY checks and the FD-based rules)
-pub fn extract_fd() -> Result<(), Error> {
-    Err(blocked(
-        "D09.14",
-        "functional dependencies of a logical plan (ExtractFD)",
-    ))
+/// It returns the children[0]'s fdSet if there are no adding/removing fd in this logic plan.
+// go: BaseLogicalPlan.ExtractFD L1 [M-PLAN]
+pub fn extract_fd<P: LogicalPlan + ?Sized>(
+    p: &mut P,
+    ctx: &mut PlanCtx<'_>,
+    _this: PlanId,
+) -> Result<FDSet, Error> {
+    if let Some(fds) = p.base().fds() {
+        return Ok(fds.clone());
+    }
+    let mut fds = FDSet::default();
+    let children = p.children().to_vec();
+    for ch in children {
+        let child_fd = base::extract_fd(ctx, ch)?;
+        fds.add_from(&child_fd);
+    }
+    Ok(fds)
 }
 
 // go: BaseLogicalPlan.GetBaseLogicalPlan L1 [M-SELF]
@@ -496,14 +508,18 @@ pub fn prepare_possible_properties() -> Vec<Vec<Arc<tidb_expression::Column>>> {
 // Self / SetSelf: the back-pointer is gone (M-SELF); the node's own arena id is the `this`
 // argument of every method that needs it.
 
-// glue: stub of BaseLogicalPlan.SetFDs, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
-// glue: stub of BaseLogicalPlan.FDs, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
-/// `SetFDs` / `FDs` store the functional dependency set (`pkg/planner/funcdep`).
-pub fn fds() -> Result<(), Error> {
-    Err(blocked(
-        "D09.14",
-        "functional dependencies of a logical plan (FDs)",
-    ))
+impl BaseLogicalPlan {
+    /// SetFDs sets the FDSet of BaseLogicalPlan.
+    // go: BaseLogicalPlan.SetFDs L1
+    pub fn set_fds(&mut self, fd: FDSet) {
+        self.fd_set = Some(fd);
+    }
+
+    /// FDs returns the FDSet of BaseLogicalPlan.
+    // go: BaseLogicalPlan.FDs L1
+    pub fn fds(&self) -> Option<&FDSet> {
+        self.fd_set.as_ref()
+    }
 }
 
 /// NewBaseLogicalPlan is the basic constructor of BaseLogicalPlan.
@@ -517,5 +533,6 @@ pub fn new_base_logical_plan(
         plan: baseimpl::new_base_plan(ctx, tp, qb_offset),
         max_one_row: false,
         children: Vec::new(),
+        fd_set: None,
     }
 }

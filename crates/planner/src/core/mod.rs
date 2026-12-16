@@ -80,6 +80,7 @@ pub mod rule_topn_push_down;
 pub mod rule_util;
 pub mod show_predicate_extractor;
 pub mod stats;
+pub mod stringer;
 pub mod task;
 pub mod task_base;
 pub mod util;
