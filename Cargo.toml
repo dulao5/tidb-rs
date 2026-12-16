@@ -265,6 +265,12 @@ opt-level = 3
 # name (`gen_with_stack_by_args`), and std's symbolizer prefers it over the symbol table's
 # qualified name. Measured cost: +20% file size, `.text` unchanged (no runtime cost).
 debug = "limited"
+# Cross-crate inlining and smaller instruction footprint for production/benchmark binaries.
+# Measured on fallback sysbench vs default (lto=false, codegen-units=16): +4.2%–6.7% QPS,
+# -7.5%–10.2% CPU on oltp_read_only and oltp_point_select (t1/t8), and -34% binary size
+# (377 MiB vs 571 MiB), with faster relink than thin+cgu=16 (82 s vs 103 s).
+lto = "thin"
+codegen-units = 1
 
 [profile.release.build-override]
 opt-level = 3
@@ -275,6 +281,9 @@ opt-level = 3
 [profile.release-checked]
 inherits = "release"
 overflow-checks = true
-# CI runs 500M-iteration fuzzing under release-checked; keep DWARF line tables disabled here
-# so overflow-fuzz CI binaries stay fast while `[profile.release]` keeps `limited` debug info.
+# CI runs 500M-iteration fuzzing and 14-crate test suites under release-checked; keep DWARF
+# line tables and LTO disabled here so CI test builds stay fast while `[profile.release]`
+# keeps `limited` debug info and Thin LTO.
 debug = false
+lto = false
+codegen-units = 16
