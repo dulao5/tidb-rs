@@ -35,6 +35,7 @@
 //! locks (the session's lock table, D05.3), the SQL executor (D00.3) and the sequence
 //! operator (D06.4).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -69,7 +70,9 @@ use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
 use tidb_sessionctx::variable::names::{TiDBCurrentTS, Timestamp};
 use tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList;
 use tidb_sessionctx::variable::session::{SessionVars, SharedGlobalVarAccessor};
-use tidb_sessionctx::variable::tidb_defs::{DefTimestamp, DefaultWeekFormat};
+use tidb_sessionctx::variable::tidb_defs::{
+    DefBlockEncryptionMode, DefDefaultWeekFormat, DefTimestamp, DefaultWeekFormat,
+};
 use tidb_sessionctx::variable::uservars::{UserVars, UserVarsReaderRef};
 use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::Datum;
@@ -80,6 +83,35 @@ use tidb_sessiontxn::sctx::InfoSchemaRef;
 #[allow(non_upper_case_globals)]
 const BlockEncryptionMode: &str = "block_encryption_mode";
 
+/// Interns common constant session-variable strings as `Cow::Borrowed` so hot-path
+/// `SessionView` construction avoids heap-allocating defaults on every statement.
+// glue: zero-alloc interning for common static session variable values
+fn cow_common_str(value: &str, common: &[&'static str]) -> Cow<'static, str> {
+    if value.is_empty() {
+        return Cow::Borrowed("");
+    }
+    for &c in common {
+        if value == c {
+            return Cow::Borrowed(c);
+        }
+    }
+    Cow::Owned(value.to_owned())
+}
+
+const COMMON_REDACT_LOG: &[&str] = &["0", "OFF", "MARKER", "ON"];
+const COMMON_CHARSETS: &[&str] = &["utf8mb4", "utf8", "latin1", "ascii", "binary"];
+const COMMON_COLLATIONS: &[&str] = &[
+    "utf8mb4_bin",
+    "utf8mb4_general_ci",
+    "utf8mb4_0900_ai_ci",
+    "utf8mb4_unicode_ci",
+    "utf8_bin",
+    "utf8_general_ci",
+    "latin1_bin",
+    "ascii_bin",
+    "binary",
+];
+
 /// What the expression context reads of the session (Go's `sctx sessionctx.Context`, read
 /// through `GetSessionVars()` and the session's methods): see the module doc for the three
 /// layers.
@@ -87,16 +119,16 @@ const BlockEncryptionMode: &str = "block_encryption_mode";
 pub struct SessionView {
     // The scalar session variables, as of the view's build.
     sql_mode: SQLMode,
-    current_db: String,
+    current_db: Arc<str>,
     max_allowed_packet: u64,
-    enable_redact_log: String,
+    enable_redact_log: Cow<'static, str>,
     /// `GetSystemVar(DefaultWeekFormat)` (value, found).
-    default_week_format: (String, bool),
+    default_week_format: (Cow<'static, str>, bool),
     div_precision_increment: i64,
-    charset_info: (String, String),
-    default_collation_for_utf8mb4: String,
+    charset_info: (Cow<'static, str>, Cow<'static, str>),
+    default_collation_for_utf8mb4: Cow<'static, str>,
     /// `GetSystemVar(BlockEncryptionMode)` (Go ignores whether it is found).
-    block_encryption_mode: String,
+    block_encryption_mode: Cow<'static, str>,
     sysdate_is_now: bool,
     noop_funcs_mode: i64,
     windowing_use_high_precision: bool,
@@ -106,8 +138,8 @@ pub struct SessionView {
     /// the default, whose value is the current time.
     timestamp: Option<String>,
     /// `GetPlanCtx().GetReadonlyUserVarMap()`: the user variables the preprocessor found
-    /// read-only in this statement.
-    readonly_user_vars: HashSet<String>,
+    /// read-only in this statement (`None` when empty, avoiding `HashSet` clones).
+    readonly_user_vars: Option<Arc<HashSet<String>>>,
 
     // The statement context (`SessionVars.StmtCtx`).
     ctx_id: u64,
@@ -153,25 +185,68 @@ impl SessionView {
         domain_info_schema: InfoSchemaRef,
         killer: Arc<SqlKiller>,
     ) -> SessionView {
+        let readonly =
+            (!readonly_user_vars.is_empty()).then(|| Arc::new(readonly_user_vars.clone()));
+        let current_db: Arc<str> = Arc::from(vars.current_db.as_str());
+        Self::new_shared(
+            vars,
+            current_db,
+            readonly,
+            store,
+            info_schema,
+            domain_info_schema,
+            killer,
+        )
+    }
+
+    /// Hot-path constructor sharing pre-interned `current_db` and optional `readonly_user_vars`.
+    // glue: zero-clone SessionView constructor for SessCtx hot path
+    pub(crate) fn new_shared(
+        vars: &SessionVars,
+        current_db: Arc<str>,
+        readonly_user_vars: Option<Arc<HashSet<String>>>,
+        store: Arc<dyn Storage>,
+        info_schema: InfoSchemaRef,
+        domain_info_schema: InfoSchemaRef,
+        killer: Arc<SqlKiller>,
+    ) -> SessionView {
         let sc = vars.stmt_ctx();
-        let (timestamp, found) = vars.get_system_var(Timestamp);
+        let timestamp = vars
+            .get_system_var_ref(Timestamp)
+            .filter(|v| *v != DefTimestamp)
+            .map(str::to_owned);
+        let default_week_format = match vars.get_system_var_ref(DefaultWeekFormat) {
+            Some(v) => (cow_common_str(v, &[DefDefaultWeekFormat]), true),
+            None => (Cow::Borrowed(""), false),
+        };
+        let block_encryption_mode = match vars.get_system_var_ref(BlockEncryptionMode) {
+            Some(v) => cow_common_str(v, &[DefBlockEncryptionMode]),
+            None => Cow::Borrowed(""),
+        };
+        let (cs, coll) = vars.get_charset_info_ref();
         SessionView {
             sql_mode: SQLMode(vars.sql_mode),
-            current_db: vars.current_db.clone(),
+            current_db,
             max_allowed_packet: vars.max_allowed_packet,
-            enable_redact_log: vars.enable_redact_log.clone(),
-            default_week_format: vars.get_system_var(DefaultWeekFormat),
+            enable_redact_log: cow_common_str(&vars.enable_redact_log, COMMON_REDACT_LOG),
+            default_week_format,
             div_precision_increment: vars.get_div_precision_increment(),
-            charset_info: vars.get_charset_info(),
-            default_collation_for_utf8mb4: vars.default_collation_for_utf8mb4.clone(),
-            block_encryption_mode: vars.get_system_var(BlockEncryptionMode).0,
+            charset_info: (
+                cow_common_str(cs, COMMON_CHARSETS),
+                cow_common_str(coll, COMMON_COLLATIONS),
+            ),
+            default_collation_for_utf8mb4: cow_common_str(
+                &vars.default_collation_for_utf8mb4,
+                COMMON_COLLATIONS,
+            ),
+            block_encryption_mode,
             sysdate_is_now: vars.sysdate_is_now,
             noop_funcs_mode: vars.noop_funcs_mode,
             windowing_use_high_precision: vars.windowing_use_high_precision,
             group_concat_max_len: vars.group_concat_max_len,
             connection_id: vars.connection_id,
-            timestamp: (found && timestamp != DefTimestamp).then_some(timestamp),
-            readonly_user_vars: readonly_user_vars.clone(),
+            timestamp,
+            readonly_user_vars,
             ctx_id: sc.ctx_id(),
             type_ctx: sc.type_ctx(),
             err_ctx: sc.err_ctx(),
@@ -197,6 +272,76 @@ impl SessionView {
             info_schema,
             domain_info_schema,
         }
+    }
+
+    /// Returns `true` iff every snapshot field in `self` still matches the live session state,
+    /// allowing `SessCtx::expr_ctx` to hand out a cached `Arc<ExprContext>` with zero allocations.
+    // glue: zero-alloc freshness check for per-statement ExprContext reuse
+    pub(crate) fn matches_session(
+        &self,
+        vars: &SessionVars,
+        info_schema: &InfoSchemaRef,
+        domain_info_schema: &InfoSchemaRef,
+    ) -> bool {
+        let sc = vars.stmt_ctx();
+        if self.ctx_id != sc.ctx_id()
+            || self.tidb_current_ts != vars.state.txn_ctx.start_ts
+            || !Arc::ptr_eq(&self.info_schema, info_schema)
+            || !Arc::ptr_eq(&self.domain_info_schema, domain_info_schema)
+            || self.readonly_user_vars.is_some()
+            || self.sql_mode != SQLMode(vars.sql_mode)
+            || self.current_db.as_ref() != vars.current_db
+            || self.max_allowed_packet != vars.max_allowed_packet
+            || self.enable_redact_log.as_ref() != vars.enable_redact_log
+            || self.div_precision_increment != vars.get_div_precision_increment()
+            || self.default_collation_for_utf8mb4.as_ref() != vars.default_collation_for_utf8mb4
+            || self.sysdate_is_now != vars.sysdate_is_now
+            || self.noop_funcs_mode != vars.noop_funcs_mode
+            || self.windowing_use_high_precision != vars.windowing_use_high_precision
+            || self.group_concat_max_len != vars.group_concat_max_len
+            || self.connection_id != vars.connection_id
+            || self.in_show_warning != sc.in_show_warning
+            || self.prev_last_insert_id != sc.prev_last_insert_id
+            || self.prev_affected_rows != sc.prev_affected_rows
+            || self.in_dml != (sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt)
+            || !Arc::ptr_eq(&self.plan_cache_tracker, &sc.plan_cache_tracker)
+        {
+            return false;
+        }
+        let tc = sc.type_ctx();
+        if self.type_ctx.flags() != tc.flags()
+            || !Arc::ptr_eq(&self.type_ctx.location(), &tc.location())
+            || self.err_ctx.level_map() != sc.err_ctx().level_map()
+        {
+            return false;
+        }
+        let mem_matches = match (&self.mem_tracker, &sc.mem_tracker) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !mem_matches {
+            return false;
+        }
+        let dwf_matches = match vars.get_system_var_ref(DefaultWeekFormat) {
+            Some(v) => self.default_week_format.1 && self.default_week_format.0.as_ref() == v,
+            None => !self.default_week_format.1,
+        };
+        if !dwf_matches {
+            return false;
+        }
+        let bem = vars.get_system_var_ref(BlockEncryptionMode).unwrap_or("");
+        if self.block_encryption_mode.as_ref() != bem {
+            return false;
+        }
+        let ts = vars
+            .get_system_var_ref(Timestamp)
+            .filter(|v| *v != DefTimestamp);
+        if self.timestamp.as_deref() != ts {
+            return false;
+        }
+        let (cs, coll) = vars.get_charset_info_ref();
+        self.charset_info.0.as_ref() == cs && self.charset_info.1.as_ref() == coll
     }
 }
 
@@ -224,10 +369,13 @@ impl ExprSessionVars for SessionView {
     // glue: N2 narrow interface over SessionView
     fn get_system_var(&self, name: &str) -> (String, bool) {
         if name.eq_ignore_ascii_case(DefaultWeekFormat) {
-            return self.default_week_format.clone();
+            return (
+                self.default_week_format.0.as_ref().to_owned(),
+                self.default_week_format.1,
+            );
         }
         if name.eq_ignore_ascii_case(BlockEncryptionMode) {
-            return (self.block_encryption_mode.clone(), true);
+            return (self.block_encryption_mode.as_ref().to_owned(), true);
         }
         if name.eq_ignore_ascii_case(Timestamp) {
             return match &self.timestamp {
@@ -243,7 +391,10 @@ impl ExprSessionVars for SessionView {
 
     // glue: N2 narrow interface over SessionView
     fn get_charset_info(&self) -> (String, String) {
-        self.charset_info.clone()
+        (
+            self.charset_info.0.as_ref().to_owned(),
+            self.charset_info.1.as_ref().to_owned(),
+        )
     }
 
     // glue: N2 narrow interface over SessionView
@@ -308,9 +459,26 @@ pub struct ExprContext {
 /// time it hands the context out (module doc).
 // go: NewExprContext L2 (built per statement over a view of the session, N2)
 pub fn new_expr_context(sctx: SessionView) -> Arc<ExprContext> {
+    let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.store));
+    new_expr_context_with_kv_store_prop(sctx, kv_store_prop)
+}
+
+/// Builds the session-scoped `KVStorePropProvider` once per `SessCtx` so per-statement
+/// `ExprContext` construction reuses it via `Arc::clone` instead of allocating two `Arc`s.
+// glue: session-scoped KVStorePropProvider (store is immutable for the session lifetime)
+pub(crate) fn new_kv_store_prop(store: Arc<dyn Storage>) -> OptionalEvalPropProviderRef {
+    Arc::new(KVStorePropProvider(Arc::new(move || Arc::clone(&store))))
+}
+
+/// Hot-path constructor reusing the session's pre-built `kv_store_prop`.
+// glue: NewExprContext reusing session-scoped KVStorePropProvider
+pub(crate) fn new_expr_context_with_kv_store_prop(
+    sctx: SessionView,
+    kv_store_prop: OptionalEvalPropProviderRef,
+) -> Arc<ExprContext> {
     let sctx = Arc::new(sctx);
     Arc::new(ExprContext {
-        eval_ctx: new_eval_context(Arc::clone(&sctx)),
+        eval_ctx: new_eval_context_with_kv_store_prop(Arc::clone(&sctx), kv_store_prop),
         sctx,
     })
 }
@@ -327,6 +495,12 @@ impl ExprContext {
     pub fn eval(&self) -> &Arc<EvalContext> {
         &self.eval_ctx
     }
+
+    /// Underlying `SessionView` snapshot held by this context.
+    // glue: inspect cached SessionView freshness in SessCtx::expr_ctx
+    pub(crate) fn sctx(&self) -> &SessionView {
+        &self.sctx
+    }
 }
 
 impl BuildContext for ExprContext {
@@ -339,19 +513,22 @@ impl BuildContext for ExprContext {
     /// GetCharsetInfo gets charset and collation for current context.
     // go: ExprContext.GetCharsetInfo L1
     fn get_charset_info(&self) -> (String, String) {
-        self.sctx.charset_info.clone()
+        (
+            self.sctx.charset_info.0.as_ref().to_owned(),
+            self.sctx.charset_info.1.as_ref().to_owned(),
+        )
     }
 
     /// GetDefaultCollationForUTF8MB4 returns the default collation of UTF8MB4.
     // go: ExprContext.GetDefaultCollationForUTF8MB4 L1
     fn get_default_collation_for_utf8mb4(&self) -> String {
-        self.sctx.default_collation_for_utf8mb4.clone()
+        self.sctx.default_collation_for_utf8mb4.as_ref().to_owned()
     }
 
     /// GetBlockEncryptionMode returns the variable block_encryption_mode
     // go: ExprContext.GetBlockEncryptionMode L1
     fn get_block_encryption_mode(&self) -> String {
-        self.sctx.block_encryption_mode.clone()
+        self.sctx.block_encryption_mode.as_ref().to_owned()
     }
 
     /// GetSysdateIsNow returns a bool to determine whether Sysdate is an alias of Now function.
@@ -418,7 +595,10 @@ impl BuildContext for ExprContext {
     /// IsReadonlyUserVar checks whether the user variable is readonly.
     // go: ExprContext.IsReadonlyUserVar L1
     fn is_readonly_user_var(&self, name: &str) -> bool {
-        self.sctx.readonly_user_vars.contains(name)
+        self.sctx
+            .readonly_user_vars
+            .as_ref()
+            .is_some_and(|set| set.contains(name))
     }
 }
 
@@ -472,43 +652,65 @@ pub struct EvalContext {
 /// (module doc, spec §8.3).
 // go: NewEvalContext L2 (five providers answer a boundary error: spec §8.3)
 pub fn new_eval_context(sctx: Arc<SessionView>) -> Arc<EvalContext> {
+    let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.store));
+    new_eval_context_with_kv_store_prop(sctx, kv_store_prop)
+}
+
+// glue: NewEvalContext reusing session-scoped KVStorePropProvider and shared FixedProps
+fn new_eval_context_with_kv_store_prop(
+    sctx: Arc<SessionView>,
+    kv_store_prop: OptionalEvalPropProviderRef,
+) -> Arc<EvalContext> {
     let fixed = &*FIXED_PROPS;
-    Arc::new_cyclic(|me: &std::sync::Weak<EvalContext>| {
-        let mut ctx = EvalContext {
-            sctx: Arc::clone(&sctx),
-            props: OptionalEvalPropProviders::default(),
-        };
-        // set all optional properties
-        ctx.set_optional_prop(Arc::clone(&fixed.current_user));
-        ctx.set_optional_prop(Arc::new(new_session_vars_provider(
-            Arc::clone(&sctx) as ExprSessionVarsRef
-        )));
-        ctx.set_optional_prop(Arc::new(info_schema_prop(Arc::clone(&sctx))));
-        let store = Arc::clone(&sctx.store);
-        ctx.set_optional_prop(Arc::new(KVStorePropProvider(Arc::new(move || {
-            Arc::clone(&store)
-        }))));
-        ctx.set_optional_prop(Arc::clone(&fixed.sql_executor));
-        ctx.set_optional_prop(Arc::clone(&fixed.sequence_operator));
-        ctx.set_optional_prop(Arc::clone(&fixed.advisory_lock));
-        ctx.set_optional_prop(Arc::clone(&fixed.ddl_owner));
-        let me = std::sync::Weak::clone(me);
-        ctx.set_optional_prop(Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
-            me.upgrade().expect("the context outlives its providers") as Arc<dyn PrivilegeChecker>
-        }))));
-        ctx
-    })
+    let mut ctx = EvalContext {
+        sctx: Arc::clone(&sctx),
+        props: OptionalEvalPropProviders::default(),
+    };
+    // set all optional properties
+    ctx.set_optional_prop(Arc::clone(&fixed.current_user));
+    ctx.set_optional_prop(Arc::new(new_session_vars_provider(
+        Arc::clone(&sctx) as ExprSessionVarsRef
+    )));
+    ctx.set_optional_prop(Arc::new(info_schema_prop(sctx)));
+    ctx.set_optional_prop(kv_store_prop);
+    ctx.set_optional_prop(Arc::clone(&fixed.sql_executor));
+    ctx.set_optional_prop(Arc::clone(&fixed.sequence_operator));
+    ctx.set_optional_prop(Arc::clone(&fixed.advisory_lock));
+    ctx.set_optional_prop(Arc::clone(&fixed.ddl_owner));
+    ctx.set_optional_prop(Arc::clone(&fixed.privilege_checker));
+    Arc::new(ctx)
+}
+
+/// Stateless nil-manager privilege checker shared in `FIXED_PROPS` (matches `EvalContext`'s
+/// `PrivilegeChecker` impl until D04.1 binds a per-session privilege manager here).
+// glue: stateless PrivilegeChecker for FIXED_PROPS (leaves FIXED_PROPS when D04.1 wires EvalContext privs)
+struct AllowAllPrivilegeChecker;
+
+impl PrivilegeChecker for AllowAllPrivilegeChecker {
+    fn request_verification(
+        &self,
+        _db: &str,
+        _table: &str,
+        _column: &str,
+        _priv: PrivilegeType,
+    ) -> bool {
+        true
+    }
+
+    fn request_dynamic_verification(&self, _priv_name: &str, _grantable: bool) -> bool {
+        true
+    }
 }
 
 /// The providers of `NewEvalContext` that do not depend on the session: built once and
 /// shared by every context (Go builds them once per session, with its `ExprContext`; the
 /// session's context is built per use here, N2, so they would be allocated for every use).
 ///
-/// Four of them are boundary stubs (they answer a `blocked-by` error) and stateless only
-/// because of that: when one is ported (the current user, D04.1; advisory locks, D05.3;
-/// the restricted SQL executor, D00.3; sequences, D06.4), it reads the session and must
-/// move out of this shared set (built per context, per session as in Go). Only the DDL
-/// owner answer (always false on tidb-rs) stays shared.
+/// Five of them are boundary/nil-manager stubs and stateless only because of that: when one
+/// is ported (the current user / privilege checker, D04.1; advisory locks, D05.3; the
+/// restricted SQL executor, D00.3; sequences, D06.4), it reads the session and must move out
+/// of this shared set (built per context, per session as in Go). Only the DDL owner answer
+/// (always false on tidb-rs) stays shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
 struct FixedProps {
     current_user: OptionalEvalPropProviderRef,
@@ -516,21 +718,28 @@ struct FixedProps {
     sequence_operator: OptionalEvalPropProviderRef,
     advisory_lock: OptionalEvalPropProviderRef,
     ddl_owner: OptionalEvalPropProviderRef,
+    privilege_checker: OptionalEvalPropProviderRef,
 }
 
-static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| FixedProps {
-    current_user: Arc::new(current_user_prop()),
-    sql_executor: Arc::new(sql_executor_prop()),
-    sequence_operator: Arc::new(sequence_operator_prop()),
-    // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not
-    // ported; the property exists, taking it is a boundary.
-    // glue: blocked-by:D05.3 (the session's advisory locks, GET_LOCK / RELEASE_LOCK)
-    advisory_lock: Arc::new(BlockedPropProvider::new(
-        OptPropAdvisoryLock,
-        "D05.3",
-        "advisory locks (the session's lock table, GET_LOCK / RELEASE_LOCK)",
-    )),
-    ddl_owner: Arc::new(DDLOwnerInfoProvider(Arc::new(is_ddl_owner))),
+static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| {
+    let allow_all: Arc<dyn PrivilegeChecker> = Arc::new(AllowAllPrivilegeChecker);
+    FixedProps {
+        current_user: Arc::new(current_user_prop()),
+        sql_executor: Arc::new(sql_executor_prop()),
+        sequence_operator: Arc::new(sequence_operator_prop()),
+        // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not
+        // ported; the property exists, taking it is a boundary.
+        // glue: blocked-by:D05.3 (the session's advisory locks, GET_LOCK / RELEASE_LOCK)
+        advisory_lock: Arc::new(BlockedPropProvider::new(
+            OptPropAdvisoryLock,
+            "D05.3",
+            "advisory locks (the session's lock table, GET_LOCK / RELEASE_LOCK)",
+        )),
+        ddl_owner: Arc::new(DDLOwnerInfoProvider(Arc::new(is_ddl_owner))),
+        privilege_checker: Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+            Arc::clone(&allow_all)
+        }))),
+    }
 });
 
 /// `sctx.IsDDLOwner`: tidb-rs never takes part in the DDL owner election (DDL runs on Go
@@ -654,7 +863,7 @@ impl EvalContextTrait for EvalContext {
     /// CurrentDB returns the current database name
     // go: EvalContext.CurrentDB L1
     fn current_db(&self) -> String {
-        self.sctx.current_db.clone()
+        self.sctx.current_db.as_ref().to_owned()
     }
 
     /// CurrentTime returns the current time
@@ -672,7 +881,7 @@ impl EvalContextTrait for EvalContext {
     /// GetTiDBRedactLog returns the value of the 'tidb_redact_log' system variable.
     // go: EvalContext.GetTiDBRedactLog L1
     fn get_tidb_redact_log(&self) -> String {
-        self.sctx.enable_redact_log.clone()
+        self.sctx.enable_redact_log.as_ref().to_owned()
     }
 
     /// GetDefaultWeekFormatMode returns the value of the 'default_week_format' system variable.
@@ -682,7 +891,7 @@ impl EvalContextTrait for EvalContext {
         if !ok || mode.is_empty() {
             return "0".to_owned();
         }
-        mode.clone()
+        mode.as_ref().to_owned()
     }
 
     /// GetDivPrecisionIncrement returns the specified value of DivPrecisionIncrement.

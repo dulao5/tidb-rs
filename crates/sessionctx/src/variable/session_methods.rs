@@ -497,6 +497,20 @@ impl SessionVars {
         (charset, collation)
     }
 
+    /// Zero-allocation borrow counterpart to [`Self::get_charset_info`] for hot-path callers.
+    // glue: zero-alloc borrow counterpart to SessionVars.GetCharsetInfo for SessionView hot path
+    pub fn get_charset_info_ref(&self) -> (&str, &str) {
+        let charset = self
+            .systems
+            .get(CharacterSetConnection)
+            .map_or("", String::as_str);
+        let collation = self
+            .systems
+            .get(CollationConnection)
+            .map_or("", String::as_str);
+        (charset, collation)
+    }
+
     /// SetUserVarVal set the value of a user variable (`s.SetUserVarVal`, promoted from the
     /// embedded `*UserVars`).
     // glue: Go promotes UserVars.SetUserVarVal onto SessionVars

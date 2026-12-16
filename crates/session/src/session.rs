@@ -131,6 +131,21 @@ pub struct SessCtx {
     /// Lock-free `ProcessInfo` slot shared with `ServerSessionManager`.
     pub(crate) process_info: Arc<ArcSwapOption<ProcessInfo>>,
     store: Arc<dyn Storage>,
+    /// Pre-built `KVStorePropProvider` for `self.store` (immutable for the session lifetime),
+    /// reused across every `ExprContext` built by this session.
+    kv_store_prop: tidb_sessionctx::exprctx::OptionalEvalPropProviderRef,
+    /// Cached `Arc<str>` for `vars.current_db` so `SessionView` construction avoids cloning
+    /// `current_db` on every statement.
+    cached_current_db: parking_lot::Mutex<Arc<str>>,
+    /// Most recently built `ExprContext` when `readonly_user_vars` is `None`; reused within a
+    /// statement across `get_plan_ctx` / `get_expr_ctx` / `get_ranger_ctx` / `get_build_pb_ctx`
+    /// whenever every snapshot field still matches live session state.
+    cached_expr_ctx: parking_lot::Mutex<Option<Arc<crate::sessionexpr::ExprContext>>>,
+    /// Cached `RefreshExprCtxFn` keyed by `(info_schema_ptr, domain_info_schema_ptr)` when
+    /// `readonly_user_vars` is `None`, avoiding per-statement closure `Arc` allocation in
+    /// `get_plan_ctx`.
+    cached_refresh_expr_ctx:
+        parking_lot::Mutex<Option<(usize, usize, tidb_planner::planctx::RefreshExprCtxFn)>>,
     oracle: Arc<dyn Oracle>,
     /// `domain.GetDomain(s)`: the domain bound to this session (`None` in standalone unit tests).
     pub(crate) domain: Option<Arc<tidb_domain::Domain>>,
@@ -934,19 +949,53 @@ impl SessCtx {
         self.external_read.record_runtime_error(err);
     }
 
+    /// Returns a shared `Arc<str>` matching `self.vars.current_db` without allocating when
+    /// unchanged since the previous statement.
+    // glue: zero-alloc current_db interning for SessionView
+    fn shared_current_db(&self) -> Arc<str> {
+        let mut guard = self.cached_current_db.lock();
+        if guard.as_ref() != self.vars.current_db {
+            *guard = Arc::from(self.vars.current_db.as_str());
+        }
+        Arc::clone(&guard)
+    }
+
     /// The session's expression context (`sessionexpr.NewExprContext(s)`) over a view of the
     /// session as it is now (spec §8).
-    // glue: N2 (sessionexpr over a view of the session, built when the context is handed out)
+    // glue: N2 (sessionexpr over a view of the session, cached across identical snapshots)
     pub fn expr_ctx(&self) -> Arc<crate::sessionexpr::ExprContext> {
-        let readonly = self.readonly_user_vars.clone().unwrap_or_default();
-        crate::sessionexpr::new_expr_context(crate::sessionexpr::SessionView::new(
-            &self.vars,
-            &readonly,
-            Arc::clone(&self.store),
-            self.get_info_schema(),
-            self.get_domain_info_schema(),
-            Arc::clone(&self.killer),
-        ))
+        let info_schema = self.get_info_schema();
+        let domain_info_schema = self.get_domain_info_schema();
+        if self.readonly_user_vars.is_none()
+            && let Some(cached) = self.cached_expr_ctx.lock().as_ref()
+            && cached
+                .sctx()
+                .matches_session(&self.vars, &info_schema, &domain_info_schema)
+        {
+            return Arc::clone(cached);
+        }
+        let readonly = self
+            .readonly_user_vars
+            .as_ref()
+            .filter(|set| !set.is_empty())
+            .map(|set| Arc::new(set.clone()));
+        let current_db = self.shared_current_db();
+        let ctx = crate::sessionexpr::new_expr_context_with_kv_store_prop(
+            crate::sessionexpr::SessionView::new_shared(
+                &self.vars,
+                current_db,
+                readonly,
+                Arc::clone(&self.store),
+                info_schema,
+                domain_info_schema,
+                Arc::clone(&self.killer),
+            ),
+            Arc::clone(&self.kv_store_prop),
+        );
+        if self.readonly_user_vars.is_none() {
+            *self.cached_expr_ctx.lock() = Some(Arc::clone(&ctx));
+        }
+        ctx
     }
 
     // go: session.isInternal L1
@@ -2152,8 +2201,10 @@ impl SessionContext for SessionCore {
         let txn = &self.sctx.txn;
         let no_dirty_content =
             !txn.valid() || tidb_sessiontxn::sctx::LazyTxn::is_pipelined(txn) || txn.is_read_only();
+        static NO_DIRTY_CONTENT: std::sync::LazyLock<tidb_planner::planctx::HasDirtyContentFn> =
+            std::sync::LazyLock::new(|| Arc::new(|_tid: i64| false));
         let has_dirty_content: Option<tidb_planner::planctx::HasDirtyContentFn> =
-            no_dirty_content.then(|| Arc::new(|_tid: i64| false) as _);
+            no_dirty_content.then(|| Arc::clone(&*NO_DIRTY_CONTENT));
         let (domain_info_schema, domain_accessor) =
             if self.sctx.external_read.used_cached_snapshot_schema
                 && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
@@ -2184,23 +2235,71 @@ impl SessionContext for SessionCore {
                     }),
                 )
             };
-        let readonly = self.sctx.readonly_user_vars.clone().unwrap_or_default();
-        let store = Arc::clone(&self.sctx.store);
         let info_schema = self.sctx.get_info_schema();
         let dom_is = self.sctx.get_domain_info_schema();
-        let killer = Arc::clone(&self.sctx.killer);
-        let refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn = Arc::new(
-            move |vars: &tidb_sessionctx::variable::session::SessionVars| {
-                crate::sessionexpr::new_expr_context(crate::sessionexpr::SessionView::new(
-                    vars,
-                    &readonly,
-                    Arc::clone(&store),
-                    Arc::clone(&info_schema),
-                    Arc::clone(&dom_is),
-                    Arc::clone(&killer),
-                )) as tidb_sessionctx::exprctx::ExprContextRef
-            },
-        );
+        let refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn =
+            if self.sctx.readonly_user_vars.is_none() {
+                let is_ptr = Arc::as_ptr(&info_schema) as usize;
+                let dom_ptr = Arc::as_ptr(&dom_is) as usize;
+                let mut cache = self.sctx.cached_refresh_expr_ctx.lock();
+                if let Some((c_is, c_dom, c_fn)) = cache.as_ref()
+                    && *c_is == is_ptr
+                    && *c_dom == dom_ptr
+                {
+                    Arc::clone(c_fn)
+                } else {
+                    let store = Arc::clone(&self.sctx.store);
+                    let kv_store_prop = Arc::clone(&self.sctx.kv_store_prop);
+                    let killer = Arc::clone(&self.sctx.killer);
+                    let info_schema = Arc::clone(&info_schema);
+                    let dom_is = Arc::clone(&dom_is);
+                    let f: tidb_planner::planctx::RefreshExprCtxFn = Arc::new(
+                        move |vars: &tidb_sessionctx::variable::session::SessionVars| {
+                            crate::sessionexpr::new_expr_context_with_kv_store_prop(
+                                crate::sessionexpr::SessionView::new_shared(
+                                    vars,
+                                    Arc::from(vars.current_db.as_str()),
+                                    None,
+                                    Arc::clone(&store),
+                                    Arc::clone(&info_schema),
+                                    Arc::clone(&dom_is),
+                                    Arc::clone(&killer),
+                                ),
+                                Arc::clone(&kv_store_prop),
+                            )
+                                as tidb_sessionctx::exprctx::ExprContextRef
+                        },
+                    );
+                    *cache = Some((is_ptr, dom_ptr, Arc::clone(&f)));
+                    f
+                }
+            } else {
+                let readonly = self
+                    .sctx
+                    .readonly_user_vars
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Arc::new(s.clone()));
+                let store = Arc::clone(&self.sctx.store);
+                let kv_store_prop = Arc::clone(&self.sctx.kv_store_prop);
+                let killer = Arc::clone(&self.sctx.killer);
+                Arc::new(
+                    move |vars: &tidb_sessionctx::variable::session::SessionVars| {
+                        crate::sessionexpr::new_expr_context_with_kv_store_prop(
+                            crate::sessionexpr::SessionView::new_shared(
+                                vars,
+                                Arc::from(vars.current_db.as_str()),
+                                readonly.clone(),
+                                Arc::clone(&store),
+                                Arc::clone(&info_schema),
+                                Arc::clone(&dom_is),
+                                Arc::clone(&killer),
+                            ),
+                            Arc::clone(&kv_store_prop),
+                        ) as tidb_sessionctx::exprctx::ExprContextRef
+                    },
+                )
+            };
         tidb_planner::planctx::SessionPlanCtx {
             expr_ctx: self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef,
             refresh_expr_ctx: Some(refresh_expr_ctx),
@@ -2760,6 +2859,7 @@ impl Session {
         }
         let txn = LazyTxn::with_kill(killer.signal_handle(), kill_cancel.clone());
         vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);
+        let initial_db: Arc<str> = Arc::from(vars.current_db.as_str());
         Session {
             core: SessionCore {
                 sctx: SessCtx {
@@ -2771,6 +2871,10 @@ impl Session {
                     session_manager: None,
                     mem_exceed_log_hook: build_mem_exceed_log_hook(None),
                     process_info: Arc::new(ArcSwapOption::empty()),
+                    kv_store_prop: crate::sessionexpr::new_kv_store_prop(Arc::clone(&store)),
+                    cached_current_db: parking_lot::Mutex::new(initial_db),
+                    cached_expr_ctx: parking_lot::Mutex::new(None),
+                    cached_refresh_expr_ctx: parking_lot::Mutex::new(None),
                     store,
                     oracle,
                     domain: None,
