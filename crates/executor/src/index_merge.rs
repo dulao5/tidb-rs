@@ -2797,5 +2797,49 @@ mod tests {
             assert!(!ti.use_index_merge.load(Ordering::SeqCst));
             assert_eq!(sctx.get_session_vars().stmt_ctx().table_ids_len(), 0);
         }
+
+        // Guard 3: static partition stops with blocked-by:EXC.B (B1) before mutating TelemetryInfo/StmtCtx.
+        {
+            let mut sctx = MockSession::new(100);
+            let tbl_info = test_table_with_two_indexes(100, false, false);
+            let indices = tbl_info.indices.clone().unwrap();
+            let is = PhysicalIndexScan {
+                table: Arc::clone(&tbl_info),
+                index: Arc::clone(&indices[0]),
+                is_partition: true,
+                physical_table_id: 999,
+                ..PhysicalIndexScan::default()
+            };
+            let ts = PhysicalTableScan {
+                table: Arc::clone(&tbl_info),
+                is_partition: true,
+                physical_table_id: 999,
+                ..PhysicalTableScan::default()
+            };
+            let im = PhysicalIndexMergeReader {
+                sp: PhysicalSchemaProducer::default(),
+                is_intersection_type: false,
+                access_mv_index: false,
+                pushed_limit: None,
+                by_items: vec![],
+                partial_plans: vec![Arc::new(is.clone()) as PhysicalPlanRef],
+                table_plan: Some(Arc::new(ts.clone()) as PhysicalPlanRef),
+                partial_plans_flat: vec![vec![Arc::new(is) as PhysicalPlanRef]],
+                table_plans: vec![Arc::new(ts) as PhysicalPlanRef],
+                plan_part_info: None,
+                keep_order: false,
+                handle_cols: None,
+            };
+            let ti = Arc::new(TelemetryInfo::default());
+            let mut b = new_executor_builder(&sctx, None, Arc::clone(&ti));
+            let res = b.build_index_merge_reader(&mut sctx, &im).await;
+            assert!(res.is_none());
+            assert_eq!(
+                tidb_base::blocked::blocked_by(&b.err.unwrap()),
+                Some("EXC.B")
+            );
+            assert!(!ti.use_index_merge.load(Ordering::SeqCst));
+            assert_eq!(sctx.get_session_vars().stmt_ctx().table_ids_len(), 0);
+        }
     }
 }
