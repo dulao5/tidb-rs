@@ -30,10 +30,11 @@
 //! (`FIXED_PROPS.ddl_owner`, returning `false`: tidb-rs never takes part in the DDL owner
 //! election), the current user and active roles (`SessionVars::user` / `active_roles`), the
 //! privilege checker (delegated to the session's `PrivilegeManager`, allowing all checks when
-//! `None` as in Go's nil-manager branch), and the session variables provider (`SessionVars` via
-//! `ExprSessionVars`). Taking the other three returns a boundary error so the statement falls
-//! back (spec §8.3): advisory locks (the session's lock table, D05.3), the restricted SQL
-//! executor (D00.3), and the sequence operator (D06.4).
+//! `None` as in Go's nil-manager branch), the session variables provider (`SessionVars` via
+//! `ExprSessionVars`), and the read-only sequence operator (`InfoSchemaV2` sequence lookup for
+//! `LASTVAL`; write methods `GetSequenceNextVal`/`SetSequenceVal` are blocked-by:X). Taking the
+//! other two returns a boundary error so the statement falls back (spec §8.3): advisory locks
+//! (the session's lock table, D05.3) and the restricted SQL executor (D00.3).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -44,11 +45,13 @@ use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::contextutil::{PlanCacheTracker, SQLWarn, WarnAppender, WarnHandler};
+use tidb_base::gofmt::Arg;
 use tidb_base::gostd::time::{Location, Time};
 use tidb_base::mysql::{PrivilegeType, SQLMode};
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
+use tidb_parser::model::CIStr;
 use tidb_privilege::PrivilegeManagerRef;
 use tidb_sessionctx::errctx;
 use tidb_sessionctx::exprctx::{
@@ -60,9 +63,9 @@ use tidb_sessionctx::exprctx::{
 };
 use tidb_sessionctx::expropt::{
     BlockedPropProvider, CurrentUserPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef,
-    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchema, MetaOnlyInfoSchemaRef,
-    OptionalEvalPropProviders, PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider,
-    SQLExecutorRef, SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
+    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, OptionalEvalPropProviders,
+    PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef,
+    SequenceOperator, SequenceOperatorProvider, SequenceOperatorRef, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{
@@ -71,6 +74,7 @@ use tidb_sessionctx::stmtctx::{
 use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
 use tidb_sessionctx::variable::names::{TiDBCurrentTS, Timestamp};
 use tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList;
+use tidb_sessionctx::variable::sequence_state::SequenceState;
 use tidb_sessionctx::variable::session::{SessionVars, SharedGlobalVarAccessor};
 use tidb_sessionctx::variable::tidb_defs::{
     DefBlockEncryptionMode, DefDefaultWeekFormat, DefTimestamp, DefaultWeekFormat,
@@ -169,6 +173,7 @@ pub struct SessionView {
 
     // The cells shared with the session variables.
     user_vars: Arc<UserVars>,
+    sequence_state: Arc<SequenceState>,
     plan_cache_params: Arc<Mutex<PlanCacheParamList>>,
     plan_column_id: Arc<AtomicI64>,
     rng: MysqlRngRef,
@@ -286,6 +291,7 @@ impl SessionView {
             mem_tracker: sc.mem_tracker.clone(),
             tidb_current_ts: vars.state.txn_ctx.start_ts,
             user_vars: Arc::clone(&vars.state.user_vars),
+            sequence_state: Arc::clone(&vars.sequence_state),
             plan_cache_params: vars.state.plan_cache_params.share(),
             plan_column_id: vars.state.plan_column_id.share(),
             rng: vars.state.rng.share(),
@@ -353,6 +359,7 @@ impl SessionView {
             // Session-lifetime shared handles: invariant for the life of a `Session`.
             killer: _,
             user_vars: _,
+            sequence_state: _,
             plan_cache_params: _,
             plan_column_id: _,
             rng: _,
@@ -559,6 +566,16 @@ impl ExprSessionVars for SessionView {
     fn max_execution_time(&self) -> u64 {
         self.max_execution_time
     }
+
+    // glue: N2 narrow interface over SessionView (for SessionVars.User)
+    fn user(&self) -> Option<UserIdentity> {
+        self.user.clone()
+    }
+
+    // glue: N2 narrow interface over SessionView (for SessionVars.SequenceState)
+    fn sequence_state(&self) -> Arc<SequenceState> {
+        Arc::clone(&self.sequence_state)
+    }
 }
 
 /// ExprContext implements `ExprContext`
@@ -762,9 +779,10 @@ pub struct EvalContext {
 
 /// NewEvalContext creates a new EvalContext.
 ///
-/// All nine providers are registered; five of them answer a boundary error when taken
-/// (module doc, spec §8.3).
-// go: NewEvalContext L2 (five providers answer a boundary error: spec §8.3)
+/// All nine providers are registered; two of them (advisory locks, restricted SQL executor)
+/// answer a boundary error when taken, and the sequence operator answers read-only ID lookups
+/// while returning a write-path boundary error for `NEXTVAL`/`SETVAL` (module doc, spec §8.3).
+// go: NewEvalContext L2 (advisory lock and restricted SQL executor answer a boundary error: spec §8.3)
 pub fn new_eval_context(sctx: Arc<SessionView>) -> Arc<EvalContext> {
     let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.store));
     new_eval_context_with_kv_store_prop(sctx, kv_store_prop)
@@ -788,7 +806,7 @@ fn new_eval_context_with_kv_store_prop(
     ctx.set_optional_prop(Arc::new(info_schema_prop(Arc::clone(&sctx))));
     ctx.set_optional_prop(kv_store_prop);
     ctx.set_optional_prop(Arc::clone(&fixed.sql_executor));
-    ctx.set_optional_prop(Arc::clone(&fixed.sequence_operator));
+    ctx.set_optional_prop(Arc::new(sequence_operator_prop(Arc::clone(&sctx))));
     ctx.set_optional_prop(Arc::clone(&fixed.advisory_lock));
     ctx.set_optional_prop(Arc::clone(&fixed.ddl_owner));
     let priv_checker: Arc<dyn PrivilegeChecker> = Arc::new(SessionPrivilegeChecker(sctx));
@@ -836,21 +854,19 @@ impl PrivilegeChecker for SessionPrivilegeChecker {
 /// shared by every context (Go builds them once per session, with its `ExprContext`; the
 /// session's context is built per use here, N2, so they would be allocated for every use).
 ///
-/// Three of them are boundary stubs and stateless only because of that: when one is ported
-/// (advisory locks, D05.3; the restricted SQL executor, D00.3; sequences, D06.4), it reads
+/// Two of them are boundary stubs and stateless only because of that: when one is ported
+/// (advisory locks, D05.3; the restricted SQL executor, D00.3), it reads
 /// the session and must move out of this shared set (built per context, per session as in
 /// Go). Only the DDL owner answer (always false on tidb-rs) stays shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
 struct FixedProps {
     sql_executor: OptionalEvalPropProviderRef,
-    sequence_operator: OptionalEvalPropProviderRef,
     advisory_lock: OptionalEvalPropProviderRef,
     ddl_owner: OptionalEvalPropProviderRef,
 }
 
 static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| FixedProps {
     sql_executor: Arc::new(sql_executor_prop()),
-    sequence_operator: Arc::new(sequence_operator_prop()),
     // expropt.NewAdvisoryLockPropProvider(sctx): the session's advisory lock table is not
     // ported; the property exists, taking it is a boundary.
     // glue: blocked-by:D05.3 (the session's advisory locks, GET_LOCK / RELEASE_LOCK)
@@ -1145,27 +1161,13 @@ fn current_user_prop(sctx: Arc<SessionView>) -> CurrentUserPropProvider {
     }))
 }
 
-/// The InfoSchema as `infoschema/context.MetaOnlyInfoSchema` (the stand-in interface has
-/// only the schema version).
-// glue: infoschema.InfoSchema as a MetaOnlyInfoSchema interface value
-struct MetaOnly(InfoSchemaRef);
-
-impl MetaOnlyInfoSchema for MetaOnly {
-    // glue: interface method MetaOnlyInfoSchema.SchemaMetaVersion
-    fn schema_meta_version(&self) -> i64 {
-        self.0.schema_meta_version()
-    }
-}
-
 // go: infoSchemaProp L1
 fn info_schema_prop(sctx: Arc<SessionView>) -> InfoSchemaPropProvider {
     InfoSchemaPropProvider(Arc::new(move |is_domain| {
         if is_domain {
-            return Some(
-                Arc::new(MetaOnly(Arc::clone(&sctx.domain_info_schema))) as MetaOnlyInfoSchemaRef
-            );
+            return Some(Arc::clone(&sctx.domain_info_schema) as MetaOnlyInfoSchemaRef);
         }
-        Some(Arc::new(MetaOnly(Arc::clone(&sctx.info_schema))) as MetaOnlyInfoSchemaRef)
+        Some(Arc::clone(&sctx.info_schema) as MetaOnlyInfoSchemaRef)
     }))
 }
 
@@ -1182,21 +1184,65 @@ fn sql_executor_prop() -> SQLExecutorPropProvider {
     }))
 }
 
-/// `sequenceOperatorProp`: `util.GetSequenceByName(sctx.GetInfoSchema(), db, name)`; the
-/// Rust InfoSchema has no sequences (`SequenceTable`, D06.4), so asking for one is a
-/// boundary. `sequenceOperator` and its three methods come with it.
-// go: sequenceOperatorProp L2 (sequences are blocked-by:D06.4)
-fn sequence_operator_prop() -> SequenceOperatorProvider {
+/// Read-only `expropt.SequenceOperator` backed by the resolved sequence table's ID.
+/// `GetSequenceID` is used by `LASTVAL()`; mutating methods (`GetSequenceNextVal`,
+/// `SetSequenceVal`) belong to the write path (`X`).
+// glue: read-only sequenceOperator backed by InfoSchemaV2 sequence metadata (write path X)
+struct SessionSequenceOperator {
+    seq_id: i64,
+}
+
+const SEQUENCE_WRITE_BLOCK: &str = "X";
+
+// glue: write-path boundary error for sequence mutating methods
+fn sequence_write_blocked(what: &str) -> Error {
+    blocked(SEQUENCE_WRITE_BLOCK, what)
+}
+
+impl SequenceOperator for SessionSequenceOperator {
+    // go: sequenceOperator.GetSequenceID L1
+    fn get_sequence_id(&self) -> i64 {
+        self.seq_id
+    }
+
+    // glue: stub of sequenceOperator.GetSequenceNextVal, blocked-by:X (sequence mutation NEXTVAL is write path)
+    fn get_sequence_next_val(&self) -> Result<i64, Error> {
+        Err(sequence_write_blocked(
+            "NEXTVAL mutates sequence state (write path)",
+        ))
+    }
+
+    // glue: stub of sequenceOperator.SetSequenceVal, blocked-by:X (sequence mutation SETVAL is write path)
+    fn set_sequence_val(&self, _new_val: i64) -> Result<(i64, bool), Error> {
+        Err(sequence_write_blocked(
+            "SETVAL mutates sequence state (write path)",
+        ))
+    }
+}
+
+/// `sequenceOperatorProp`: resolves `(db, name)` in the session's `InfoSchemaV2` (matching
+/// Go's `infoschema.GetSequenceByName` error contract: `ErrTableNotExists` when missing,
+/// `ErrWrongObject(..., "SEQUENCE")` when the target is not a sequence) and returns a
+/// read-only operator supporting `GetSequenceID` for `LASTVAL()`.
+// go: sequenceOperatorProp L2 (read-only InfoSchemaV2 lookup; NEXTVAL/SETVAL methods are blocked-by:X)
+fn sequence_operator_prop(sctx: Arc<SessionView>) -> SequenceOperatorProvider {
     SequenceOperatorProvider(Arc::new(
-        |_db: &str, _name: &str| -> Result<SequenceOperatorRef, Error> {
-            // The operator (Go's sequenceOperator over util.SequenceTable) is never built:
-            // glue: stub of sequenceOperator.GetSequenceID, blocked-by:D06.4 (the sequence table of util.GetSequenceByName)
-            // glue: stub of sequenceOperator.GetSequenceNextVal, blocked-by:D06.4 (the sequence table of util.GetSequenceByName)
-            // glue: stub of sequenceOperator.SetSequenceVal, blocked-by:D06.4 (the sequence table of util.GetSequenceByName)
-            Err(blocked(
-                "D06.4",
-                "sequences in expressions (util.GetSequenceByName)",
-            ))
+        move |db: &str, name: &str| -> Result<SequenceOperatorRef, Error> {
+            let db_ci = CIStr::new(db);
+            let name_ci = CIStr::new(name);
+            let tbl = sctx.info_schema.table_by_name_blocking(&db_ci, &name_ci)?;
+            if !tbl.meta().is_sequence() {
+                return Err(
+                    tidb_infoschema::error::ErrWrongObject.gen_with_stack_by_args(vec![
+                        Arg::from(db_ci.o),
+                        Arg::from(name_ci.o),
+                        Arg::from("SEQUENCE"),
+                    ]),
+                );
+            }
+            Ok(Arc::new(SessionSequenceOperator {
+                seq_id: tbl.meta().id,
+            }))
         },
     ))
 }

@@ -716,6 +716,7 @@ pub fn build_simple_expr(
 // glue: pkg/planner/core init() registration of expression.BuildSimpleExpr
 pub fn register_expression_hooks() {
     tidb_expression::simple_rewriter::register_simple_expr_builder(Box::new(build_simple_expr));
+    crate::core::expression_codec_fn::register_codec_hooks();
     tidb_expression::expression::register_build_simple_expr(Box::new(
         |ctx, col, tbl_info, schema, names| {
             if col.generated_expr_string.is_empty() {

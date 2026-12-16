@@ -391,6 +391,27 @@ pub fn cast_value_with_stmt_ctx(
     )
 }
 
+/// CastColumnValueWithStrictMode casts a value based on column type with strict flags.
+/// Currently, it is used for inplace modify column without row reorg.
+// go: CastColumnValueWithStrictMode L1 [M-ERRVAL]
+pub fn cast_column_value_with_strict_mode(
+    val: Datum,
+    tp: &FieldType,
+) -> (Datum, Result<(), Error>) {
+    // The sql mode passed in is not used.
+    cast_column_value_inner(
+        &tidb_types::context::StrictContext,
+        &errctx::StrictNoWarningContext,
+        mysql::SQLMode(mysql::ModeNone as i64),
+        val,
+        tp,
+        "",
+        0,
+        true,
+        false,
+    )
+}
+
 /// CastColumnValue casts a value based on column type with expression BuildContext
 // go: CastColumnValue L1 [M-ERRVAL]
 pub fn cast_column_value(

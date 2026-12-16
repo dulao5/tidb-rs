@@ -1,37 +1,44 @@
 //! go-file: pkg/expression/builtin_info.go
+//! go-file: pkg/expression/builtin_info_vec.go
 //!
 //! Information functions (`pkg/expression/builtin_info.go`, `pkg/expression/builtin_info_vec.go`,
-//! block D08.9, `specs/D08.9-misc-funcs/spec.md` §9.1 `MISC1a` & §15.1 `MISC5a`):
+//! block D08.9, `specs/D08.9-misc-funcs/spec.md` §9.1 `MISC1a` & §15.1 `MISC5a` / §15.2 `MISC5b`):
 //! - `MISC1a`: `CHARSET`, `COERCIBILITY`, `COLLATION`
 //! - `MISC5a`: `DATABASE`/`SCHEMA`, `FOUND_ROWS`, `CURRENT_USER`, `CURRENT_ROLE`,
 //!   `CURRENT_RESOURCE_GROUP`, `USER`/`SESSION_USER`/`SYSTEM_USER`, `CONNECTION_ID`,
 //!   `LAST_INSERT_ID` (0/1-arg), `VERSION`, `TIDB_VERSION`, `TIDB_IS_DDL_OWNER`, `ROW_COUNT`,
 //!   `FORMAT_BYTES`, `FORMAT_NANO_TIME`, `BENCHMARK`, `TIDB_ENCODE_SQL_DIGEST`,
 //!   `TIDB_DECODE_SQL_DIGESTS`
+//! - `MISC5b-1`: `TIDB_DECODE_KEY`, `TIDB_ENCODE_RECORD_KEY`, `TIDB_ENCODE_INDEX_KEY`, `LASTVAL`
 #![allow(non_upper_case_globals)]
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use tidb_base::Error;
+use tidb_base::dbterror::plannererrors;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::json as gojson;
-use tidb_base::mysql::{ProcessPriv, UnsignedFlag};
+use tidb_base::mysql::{ProcessPriv, SelectPriv, UnsignedFlag};
 use tidb_chunk::{Chunk, Column, Row};
 use tidb_parser::types::{
     ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp,
 };
 use tidb_sessionctx::expropt::{
-    CurrentUserPropReader, DDLOwnerPropReader, PrivilegeCheckerPropReader, SQLExecutorPropReader,
-    SessionVarsPropReader,
+    CurrentUserPropReader, DDLOwnerPropReader, InfoSchemaPropReader, MetaOnlyInfoSchemaRef,
+    PrivilegeChecker, PrivilegeCheckerPropReader, SQLExecutorPropReader,
+    SequenceOperatorPropReader, SessionVarsPropReader,
 };
 use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
+use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::KindInt64;
 
 use crate::ast_funcs as ast;
 use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
 use crate::builtin_registry::FunctionClass;
 use crate::context::{BuildContext, EvalContext, type_ctx};
-use crate::errors::{errIncorrectArgs, errSpecificAccessDenied, errUnknown};
+use crate::errors::{
+    errIncorrectArgs, errSequenceAccessDenied, errSpecificAccessDenied, errUnknown,
+};
 use crate::eval::{
     ArgColumnFn, Args, ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, SigExtra, SigView, rt,
 };
@@ -1742,5 +1749,526 @@ pub static builtinTiDBDecodeSQLDigestsSig: SigDesc = SigDesc {
     pb_code: 0,
     vectorized: false,
     drivers: TIDB_DECODE_SQL_DIGESTS_EVAL,
+    args_fallback: ArgsFallback::None,
+};
+
+// ============================================================================
+// MISC5b-1: Key Codec (`TIDB_DECODE_KEY`, `TIDB_ENCODE_RECORD_KEY`,
+// `TIDB_ENCODE_INDEX_KEY`) + `LASTVAL` / `getSchemaAndSequence`
+// ============================================================================
+
+/// Hook signature for Go's `expression.DecodeKeyFromString` (`pkg/planner/core/expression_codec_fn.go`).
+pub type DecodeKeyFromStringFn =
+    dyn Fn(&TypeContext, Option<&MetaOnlyInfoSchemaRef>, &[u8]) -> Vec<u8> + Send + Sync;
+
+/// Hook signature for Go's `expression.EncodeRecordKeyFromRow` (`pkg/planner/core/expression_codec_fn.go`).
+pub type EncodeRecordKeyFromRowFn = dyn Fn(
+        &dyn EvalContext,
+        &EvalState,
+        &dyn PrivilegeChecker,
+        Option<&MetaOnlyInfoSchemaRef>,
+        &[ExprRef],
+        Row<'_>,
+    ) -> Result<Option<Vec<u8>>, Error>
+    + Send
+    + Sync;
+
+/// Hook signature for Go's `expression.EncodeIndexKeyFromRow` (`pkg/planner/core/expression_codec_fn.go`).
+pub type EncodeIndexKeyFromRowFn = dyn Fn(
+        &dyn EvalContext,
+        &EvalState,
+        &dyn PrivilegeChecker,
+        Option<&MetaOnlyInfoSchemaRef>,
+        &[ExprRef],
+        Row<'_>,
+    ) -> Result<Option<Vec<u8>>, Error>
+    + Send
+    + Sync;
+
+static DECODE_KEY_FROM_STRING: RwLock<Option<Arc<DecodeKeyFromStringFn>>> = RwLock::new(None);
+static ENCODE_RECORD_KEY_FROM_ROW: RwLock<Option<Arc<EncodeRecordKeyFromRowFn>>> =
+    RwLock::new(None);
+static ENCODE_INDEX_KEY_FROM_ROW: RwLock<Option<Arc<EncodeIndexKeyFromRowFn>>> = RwLock::new(None);
+
+/// Registers the planner's `DecodeKeyFromString` hook (idempotent; Go `core_init.go:83`).
+// glue: Go package-level expression.DecodeKeyFromString hook registration
+pub fn register_decode_key_from_string(f: Arc<DecodeKeyFromStringFn>) {
+    let mut slot = DECODE_KEY_FROM_STRING
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(f);
+    }
+}
+
+/// Registers the planner's `EncodeRecordKeyFromRow` hook (idempotent; Go `core_init.go:84`).
+// glue: Go package-level expression.EncodeRecordKeyFromRow hook registration
+pub fn register_encode_record_key_from_row(f: Arc<EncodeRecordKeyFromRowFn>) {
+    let mut slot = ENCODE_RECORD_KEY_FROM_ROW
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(f);
+    }
+}
+
+/// Registers the planner's `EncodeIndexKeyFromRow` hook (idempotent; Go `core_init.go:85`).
+// glue: Go package-level expression.EncodeIndexKeyFromRow hook registration
+pub fn register_encode_index_key_from_row(f: Arc<EncodeIndexKeyFromRowFn>) {
+    let mut slot = ENCODE_INDEX_KEY_FROM_ROW
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(f);
+    }
+}
+
+/// Replaces `DecodeKeyFromString` and returns the previous hook (for unit/govec tests).
+// glue: test hook swapper for expression.DecodeKeyFromString
+pub fn swap_decode_key_from_string(
+    f: Option<Arc<DecodeKeyFromStringFn>>,
+) -> Option<Arc<DecodeKeyFromStringFn>> {
+    let mut slot = DECODE_KEY_FROM_STRING
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *slot, f)
+}
+
+/// Replaces `EncodeRecordKeyFromRow` and returns the previous hook (for unit/govec tests).
+// glue: test hook swapper for expression.EncodeRecordKeyFromRow
+pub fn swap_encode_record_key_from_row(
+    f: Option<Arc<EncodeRecordKeyFromRowFn>>,
+) -> Option<Arc<EncodeRecordKeyFromRowFn>> {
+    let mut slot = ENCODE_RECORD_KEY_FROM_ROW
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *slot, f)
+}
+
+/// Replaces `EncodeIndexKeyFromRow` and returns the previous hook (for unit/govec tests).
+// glue: test hook swapper for expression.EncodeIndexKeyFromRow
+pub fn swap_encode_index_key_from_row(
+    f: Option<Arc<EncodeIndexKeyFromRowFn>>,
+) -> Option<Arc<EncodeIndexKeyFromRowFn>> {
+    let mut slot = ENCODE_INDEX_KEY_FROM_ROW
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *slot, f)
+}
+
+// glue: lowercase hex encoding matching Go encoding/hex.EncodeToString
+fn hex_encode_lower(bytes: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    out
+}
+
+/// `tidbEncodeRecordKeyClass`.
+#[derive(Debug)]
+pub struct TiDBEncodeRecordKeyClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `tidb_encode_record_key`.
+pub static TIDB_ENCODE_RECORD_KEY_CLASS: TiDBEncodeRecordKeyClass = TiDBEncodeRecordKeyClass {
+    base: BaseFunctionClass {
+        func_name: ast::TiDBEncodeRecordKey,
+        min_args: 3,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for TiDBEncodeRecordKeyClass {
+    // go: tidbEncodeRecordKeyClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let mut eval_tps = Vec::with_capacity(args.len());
+        eval_tps.push(ETString);
+        eval_tps.push(ETString);
+        for arg in &args[2..] {
+            eval_tps.push(arg.get_type(&*eval_ctx).eval_type());
+        }
+        let bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &eval_tps)?;
+        Ok(bf.with_sig(&builtinTiDBEncodeRecordKeySig))
+    }
+}
+
+// go: builtinTiDBEncodeRecordKeySig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTiDBEncodeRecordKeySig.evalString L1
+fn tidb_encode_record_key_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let is = InfoSchemaPropReader.get_domain_info_schema(ctx)?;
+    let hook = ENCODE_RECORD_KEY_FROM_ROW
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(hook) = hook else {
+        return Err(Error::plain("EncodeRecordKeyFromRow is not initialized"));
+    };
+    let priv_checker = PrivilegeCheckerPropReader.get_privilege_checker(ctx)?;
+    match hook(ctx, st, priv_checker.as_ref(), is.as_ref(), &b.args, row) {
+        Ok(Some(record_key)) => Ok(Some(hex_encode_lower(&record_key))),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            if plannererrors::ErrSpecificAccessDenied.equal(&err) {
+                let Ok(sv) = SessionVarsPropReader.get_session_vars(ctx) else {
+                    return Err(err);
+                };
+                let tbl_name = match b.args[1].eval_string(ctx, st, row) {
+                    Ok(Some(name)) => name,
+                    Ok(None) | Err(_) => return Err(err),
+                };
+                let (auth_user, auth_host) = sv
+                    .user()
+                    .map(|u| (u.auth_username, u.auth_hostname))
+                    .unwrap_or_default();
+                return Err(plannererrors::ErrTableaccessDenied.fast_gen_by_args(vec![
+                    Arg::from("SELECT"),
+                    Arg::from(auth_user),
+                    Arg::from(auth_host),
+                    Arg::go_string(tbl_name),
+                ]));
+            }
+            Err(err)
+        }
+    }
+}
+
+// go: pkg/expression/builtin_info_vec.go builtinTiDBEncodeRecordKeySig.vecEvalString L1
+fn tidb_encode_record_key_vec_eval_string(
+    _b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _n: usize,
+    _args: &[&Column],
+    _out: &mut Column,
+) -> Result<(), Error> {
+    Err(Error::plain("not implemented"))
+}
+
+/// `builtinTiDBEncodeRecordKeySig` (`pbCode = 0`, non-vectorized).
+// go: pkg/expression/builtin_info_vec.go builtinTiDBEncodeRecordKeySig.vectorized L1
+pub static builtinTiDBEncodeRecordKeySig: SigDesc = SigDesc {
+    name: "builtinTiDBEncodeRecordKeySig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: SigDrivers::String {
+        args: &[],
+        row: tidb_encode_record_key_eval_string,
+        vec: tidb_encode_record_key_vec_eval_string,
+    },
+    args_fallback: ArgsFallback::None,
+};
+
+/// `tidbEncodeIndexKeyClass`.
+#[derive(Debug)]
+pub struct TiDBEncodeIndexKeyClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `tidb_encode_index_key`.
+pub static TIDB_ENCODE_INDEX_KEY_CLASS: TiDBEncodeIndexKeyClass = TiDBEncodeIndexKeyClass {
+    base: BaseFunctionClass {
+        func_name: ast::TiDBEncodeIndexKey,
+        min_args: 4,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for TiDBEncodeIndexKeyClass {
+    // go: tidbEncodeIndexKeyClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let eval_ctx = ctx.get_eval_ctx();
+        let mut eval_tps = Vec::with_capacity(args.len());
+        eval_tps.push(ETString);
+        eval_tps.push(ETString);
+        eval_tps.push(ETString);
+        for arg in &args[3..] {
+            eval_tps.push(arg.get_type(&*eval_ctx).eval_type());
+        }
+        let bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &eval_tps)?;
+        Ok(bf.with_sig(&builtinTiDBEncodeIndexKeySig))
+    }
+}
+
+// go: builtinTiDBEncodeIndexKeySig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTiDBEncodeIndexKeySig.evalString L1
+fn tidb_encode_index_key_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let is = InfoSchemaPropReader.get_domain_info_schema(ctx)?;
+    let hook = ENCODE_INDEX_KEY_FROM_ROW
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(hook) = hook else {
+        return Err(Error::plain("EncodeIndexKeyFromRow is not initialized"));
+    };
+    let priv_checker = PrivilegeCheckerPropReader.get_privilege_checker(ctx)?;
+    match hook(ctx, st, priv_checker.as_ref(), is.as_ref(), &b.args, row) {
+        Ok(Some(idx_key)) => Ok(Some(hex_encode_lower(&idx_key))),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            if plannererrors::ErrSpecificAccessDenied.equal(&err) {
+                let Ok(sv) = SessionVarsPropReader.get_session_vars(ctx) else {
+                    return Err(err);
+                };
+                let tbl_name = match b.args[1].eval_string(ctx, st, row) {
+                    Ok(Some(name)) => name,
+                    Ok(None) | Err(_) => return Err(err),
+                };
+                let (auth_user, auth_host) = sv
+                    .user()
+                    .map(|u| (u.auth_username, u.auth_hostname))
+                    .unwrap_or_default();
+                return Err(plannererrors::ErrTableaccessDenied.fast_gen_by_args(vec![
+                    Arg::from("SELECT"),
+                    Arg::from(auth_user),
+                    Arg::from(auth_host),
+                    Arg::go_string(tbl_name),
+                ]));
+            }
+            Err(err)
+        }
+    }
+}
+
+// go: pkg/expression/builtin_info_vec.go builtinTiDBEncodeIndexKeySig.vecEvalString L1
+fn tidb_encode_index_key_vec_eval_string(
+    _b: &BuiltinFunc,
+    _ctx: &dyn EvalContext,
+    _n: usize,
+    _args: &[&Column],
+    _out: &mut Column,
+) -> Result<(), Error> {
+    Err(Error::plain("not implemented"))
+}
+
+/// `builtinTiDBEncodeIndexKeySig` (`pbCode = 0`, non-vectorized).
+// go: pkg/expression/builtin_info_vec.go builtinTiDBEncodeIndexKeySig.vectorized L1
+pub static builtinTiDBEncodeIndexKeySig: SigDesc = SigDesc {
+    name: "builtinTiDBEncodeIndexKeySig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: SigDrivers::String {
+        args: &[],
+        row: tidb_encode_index_key_eval_string,
+        vec: tidb_encode_index_key_vec_eval_string,
+    },
+    args_fallback: ArgsFallback::None,
+};
+
+/// `tidbDecodeKeyFunctionClass`.
+#[derive(Debug)]
+pub struct TiDBDecodeKeyFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `tidb_decode_key`.
+pub static TIDB_DECODE_KEY_CLASS: TiDBDecodeKeyFunctionClass = TiDBDecodeKeyFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::TiDBDecodeKey,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for TiDBDecodeKeyFunctionClass {
+    // go: tidbDecodeKeyFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        Ok(bf.with_sig(&builtinTiDBDecodeKeySig))
+    }
+}
+
+// go: builtinTiDBDecodeKeySig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTiDBDecodeKeySig.evalString L1
+fn tidb_decode_key_eval_string(
+    b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    st: &EvalState,
+    row: Row<'_>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(mut s) = b.args[0].eval_string(ctx, st, row)? else {
+        return Ok(None);
+    };
+    let is = InfoSchemaPropReader.get_domain_info_schema(ctx)?;
+    let hook = DECODE_KEY_FROM_STRING
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(decode) = hook {
+        let tc = type_ctx(ctx);
+        s = decode(&tc, is.as_ref(), &s);
+    }
+    Ok(Some(s))
+}
+
+// go: pkg/expression/builtin_info_vec.go builtinTiDBDecodeKeySig.vecEvalString L1
+fn tidb_decode_key_vec_eval_string(
+    _b: &BuiltinFunc,
+    ctx: &dyn EvalContext,
+    n: usize,
+    args: &[&Column],
+    out: &mut Column,
+) -> Result<(), Error> {
+    let is = InfoSchemaPropReader.get_domain_info_schema(ctx)?;
+    let hook = DECODE_KEY_FROM_STRING
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let tc = type_ctx(ctx);
+    let arg0 = args[0];
+    out.reserve_string(n);
+    for i in 0..n {
+        if arg0.is_null(i) {
+            out.append_null();
+            continue;
+        }
+        let raw = arg0.get_bytes(i);
+        if let Some(decode) = &hook {
+            let decoded = decode(&tc, is.as_ref(), raw);
+            out.append_bytes(&decoded);
+        } else {
+            out.append_bytes(raw);
+        }
+    }
+    Ok(())
+}
+
+/// `builtinTiDBDecodeKeySig` (`pbCode = 0`, vectorized).
+// go: pkg/expression/builtin_info_vec.go builtinTiDBDecodeKeySig.vectorized L1
+pub static builtinTiDBDecodeKeySig: SigDesc = SigDesc {
+    name: "builtinTiDBDecodeKeySig",
+    pb_code: 0,
+    vectorized: true,
+    drivers: SigDrivers::String {
+        args: &[ETString],
+        row: tidb_decode_key_eval_string,
+        vec: tidb_decode_key_vec_eval_string,
+    },
+    args_fallback: ArgsFallback::None,
+};
+
+/// `getSchemaAndSequence` splits `sequenceName` on `.` taking the first two segments
+/// (`"a.b.c"` -> `("a", "b")`, matching Go `strings.Split(sequenceName, ".")`).
+// go: getSchemaAndSequence L1
+fn get_schema_and_sequence(sequence_name: &str) -> (&str, &str) {
+    let mut parts = sequence_name.split('.');
+    let first = parts.next().unwrap_or("");
+    match parts.next() {
+        None => ("", first),
+        Some(second) => (first, second),
+    }
+}
+
+/// `lastValFunctionClass`.
+#[derive(Debug)]
+pub struct LastValFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `lastval`.
+pub static LAST_VAL_CLASS: LastValFunctionClass = LastValFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::LastVal,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for LastValFunctionClass {
+    // go: lastValFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let mut bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETInt, &[ETString])?;
+        Arc::make_mut(&mut bf.tp).set_flen(10);
+        Ok(bf.with_sig(&builtinLastValSig))
+    }
+}
+
+// go: builtinLastValSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinLastValSig.evalInt L1
+#[eval_fn(Int, lazy, novec)]
+pub fn last_val_eval(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    let Some(seq_bytes) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let seq_str = String::from_utf8_lossy(&seq_bytes);
+    let (db_part, seq) = get_schema_and_sequence(&seq_str);
+    let db = if db_part.is_empty() {
+        ctx.current_db()
+    } else {
+        db_part.to_owned()
+    };
+    let sequence = SequenceOperatorPropReader.get_sequence_operator(ctx, &db, seq)?;
+    let vars = SessionVarsPropReader.get_session_vars(ctx)?;
+    let priv_checker = PrivilegeCheckerPropReader.get_privilege_checker(ctx)?;
+    if !priv_checker.request_verification(&db, seq, "", SelectPriv) {
+        let (auth_user, auth_host) = vars
+            .user()
+            .map(|u| (u.auth_username, u.auth_hostname))
+            .unwrap_or_default();
+        return Err(errSequenceAccessDenied.gen_with_stack_by_args(vec![
+            Arg::from("SELECT"),
+            Arg::from(auth_user),
+            Arg::from(auth_host),
+            Arg::from(seq.to_owned()),
+        ]));
+    }
+    let (val, is_null, err) = vars
+        .sequence_state()
+        .get_last_value(sequence.get_sequence_id());
+    err?;
+    if is_null { Ok(None) } else { Ok(Some(val)) }
+}
+
+/// `builtinLastValSig` (`pbCode = 0`, non-vectorized).
+pub static builtinLastValSig: SigDesc = SigDesc {
+    name: "builtinLastValSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: LAST_VAL_EVAL,
     args_fallback: ArgsFallback::None,
 };

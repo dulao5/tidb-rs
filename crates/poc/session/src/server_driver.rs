@@ -7686,8 +7686,8 @@ mod tests {
 
             for (sql, expected_msg) in [
                 (
-                    "SELECT coercibility(tidb_decode_key('00'))",
-                    "This version of TiDB doesn't yet support 'function tidb_decode_key'",
+                    "SELECT coercibility(json_schema_valid('{}', '{}'))",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
                     "SELECT collation(json_schema_valid('{}', '{}'))",
@@ -7704,10 +7704,6 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT user(), tidb_decode_key('00')",
-                    "This version of TiDB doesn't yet support 'function tidb_decode_key'",
-                ),
-                (
                     "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
@@ -7718,10 +7714,6 @@ mod tests {
                 (
                     "SELECT database(), coercibility(json_schema_valid('{}', '{}'))",
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
-                ),
-                (
-                    "SELECT database(), coercibility(tidb_decode_key('00'))",
-                    "This version of TiDB doesn't yet support 'function tidb_decode_key'",
                 ),
                 (
                     "SELECT user() FROM t FOR UPDATE",

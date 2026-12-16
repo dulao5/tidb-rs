@@ -5280,6 +5280,12 @@ fn misc2b_sleep_kill_short_circuit_and_reset() {
         fn max_execution_time(&self) -> u64 {
             0
         }
+        fn user(&self) -> Option<tidb_parser::auth::UserIdentity> {
+            None
+        }
+        fn sequence_state(&self) -> Arc<tidb_sessionctx::variable::sequence_state::SequenceState> {
+            Arc::new(tidb_sessionctx::variable::sequence_state::SequenceState::new())
+        }
     }
 
     // 1. Vectorized SLEEP short-circuits remaining rows to 1 upon kill (`[0.0, 2.0, 2.0] -> [0, 1, 1]`),
@@ -7525,4 +7531,67 @@ fn misc5a_benchmark_last_insert_id_and_decode_sql_digests() {
     expected_msg.push(0xe4);
     expected_msg.extend_from_slice(b"...'");
     assert_eq!(warns[0].err.error(), expected_msg);
+}
+
+#[test]
+fn misc5b1_pop_row_first_arg() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified};
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::expression::{Expr, ExprRef};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_expression::util::pop_row_first_arg;
+    use tidb_sessionctx::exprctx::BuildContext;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let c = |v: i64| -> ExprRef {
+        Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(v),
+            new_field_type(TypeLonglong),
+        )))
+    };
+
+    // Non-ROW expressions return None.
+    assert!(pop_row_first_arg(&*ctx, &c(1)).unwrap().is_none());
+    let add = new_function(
+        &*ctx,
+        ast::Plus,
+        new_field_type(TypeLonglong),
+        vec![c(1), c(2)],
+    )
+    .unwrap();
+    assert!(pop_row_first_arg(&*ctx, &add).unwrap().is_none());
+
+    // 2-arg ROW(1, 2) -> 2 (unwrapped).
+    let row2 = new_function(
+        &*ctx,
+        ast::RowFunc,
+        new_field_type(TypeUnspecified),
+        vec![c(1), c(2)],
+    )
+    .unwrap();
+    let popped2 = pop_row_first_arg(&*ctx, &row2).unwrap().unwrap();
+    assert_eq!(
+        popped2.string_with_ctx(&*ctx.get_eval_ctx(), tidb_base::errors::RedactLogDisable),
+        b"2"
+    );
+
+    // 3-arg ROW(1, 2, 3) -> ROW(2, 3).
+    let row3 = new_function(
+        &*ctx,
+        ast::RowFunc,
+        new_field_type(TypeUnspecified),
+        vec![c(1), c(2), c(3)],
+    )
+    .unwrap();
+    let popped3 = pop_row_first_arg(&*ctx, &row3).unwrap().unwrap();
+    let Expr::ScalarFunction(sf) = &*popped3 else {
+        panic!("expected ScalarFunction for 3-arg ROW pop");
+    };
+    assert_eq!(sf.func_name.l, ast::RowFunc);
+    assert_eq!(sf.get_args().len(), 2);
 }

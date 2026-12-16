@@ -21,6 +21,9 @@ pub trait MetaOnlyInfoSchema: Send + Sync {
     /// SchemaMetaVersion is the version of the schema meta.
     // glue: stand-in: D06.3, interface method MetaOnlyInfoSchema.SchemaMetaVersion
     fn schema_meta_version(&self) -> i64;
+    /// Downcast to the concrete `infoschema.InfoSchema` (Go type assertion `isVer.(infoschema.InfoSchema)`).
+    // glue: Go type assertion infoschema.InfoSchema
+    fn as_any(&self) -> &dyn Any;
 }
 
 /// A shared `infoschema.MetaOnlyInfoSchema` interface value.

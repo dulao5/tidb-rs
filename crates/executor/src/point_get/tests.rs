@@ -509,6 +509,9 @@ fn verify_txn_scope_uses_distsql_and_blocks_on_placement_bundle() {
         fn schema_meta_version(&self) -> i64 {
             1
         }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
     impl tidb_infoschema::context::MetaOnlyInfoSchema for MockMetaIS {
         fn placement_bundle_by_physical_table_id(
