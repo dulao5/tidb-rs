@@ -283,39 +283,87 @@ impl SessionView {
         info_schema: &InfoSchemaRef,
         domain_info_schema: &InfoSchemaRef,
     ) -> bool {
+        // Exhaustive destructure (intentionally no `..`) so any newly added `SessionView`
+        // field fails to compile here until it is either checked below or explicitly classified
+        // as an invariant handle.
+        let Self {
+            sql_mode,
+            current_db,
+            max_allowed_packet,
+            enable_redact_log,
+            default_week_format,
+            div_precision_increment,
+            charset_info,
+            default_collation_for_utf8mb4,
+            block_encryption_mode,
+            sysdate_is_now,
+            noop_funcs_mode,
+            windowing_use_high_precision,
+            group_concat_max_len,
+            connection_id,
+            timestamp,
+            readonly_user_vars,
+            ctx_id,
+            type_ctx,
+            err_ctx,
+            in_show_warning,
+            prev_last_insert_id,
+            prev_affected_rows,
+            plan_cache_tracker,
+            in_dml,
+            mem_tracker,
+            tidb_current_ts,
+            info_schema: view_info_schema,
+            domain_info_schema: view_domain_info_schema,
+            // Per-StmtCtx shared handles: `ctx_id` changes whenever `StmtCtx` is replaced.
+            last_insert_id: _,
+            warn_sink: _,
+            stale_tso: _,
+            stmt_cache: _,
+            table_ids: _,
+            // Session-lifetime shared handles: invariant for the life of a `Session`.
+            killer: _,
+            user_vars: _,
+            plan_cache_params: _,
+            plan_column_id: _,
+            rng: _,
+            global_vars_accessor: _,
+            store: _,
+        } = self;
+
         let sc = vars.stmt_ctx();
-        if self.ctx_id != sc.ctx_id()
-            || self.tidb_current_ts != vars.state.txn_ctx.start_ts
-            || !Arc::ptr_eq(&self.info_schema, info_schema)
-            || !Arc::ptr_eq(&self.domain_info_schema, domain_info_schema)
-            || self.readonly_user_vars.is_some()
-            || self.sql_mode != SQLMode(vars.sql_mode)
-            || self.current_db.as_ref() != vars.current_db
-            || self.max_allowed_packet != vars.max_allowed_packet
-            || self.enable_redact_log.as_ref() != vars.enable_redact_log
-            || self.div_precision_increment != vars.get_div_precision_increment()
-            || self.default_collation_for_utf8mb4.as_ref() != vars.default_collation_for_utf8mb4
-            || self.sysdate_is_now != vars.sysdate_is_now
-            || self.noop_funcs_mode != vars.noop_funcs_mode
-            || self.windowing_use_high_precision != vars.windowing_use_high_precision
-            || self.group_concat_max_len != vars.group_concat_max_len
-            || self.connection_id != vars.connection_id
-            || self.in_show_warning != sc.in_show_warning
-            || self.prev_last_insert_id != sc.prev_last_insert_id
-            || self.prev_affected_rows != sc.prev_affected_rows
-            || self.in_dml != (sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt)
-            || !Arc::ptr_eq(&self.plan_cache_tracker, &sc.plan_cache_tracker)
+        if *ctx_id != sc.ctx_id()
+            || *tidb_current_ts != vars.state.txn_ctx.start_ts
+            || !Arc::ptr_eq(view_info_schema, info_schema)
+            || !Arc::ptr_eq(view_domain_info_schema, domain_info_schema)
+            || readonly_user_vars.is_some()
+            || *sql_mode != SQLMode(vars.sql_mode)
+            || current_db.as_ref() != vars.current_db
+            || *max_allowed_packet != vars.max_allowed_packet
+            || enable_redact_log.as_ref() != vars.enable_redact_log
+            || *div_precision_increment != vars.get_div_precision_increment()
+            || default_collation_for_utf8mb4.as_ref() != vars.default_collation_for_utf8mb4
+            || *sysdate_is_now != vars.sysdate_is_now
+            || *noop_funcs_mode != vars.noop_funcs_mode
+            || *windowing_use_high_precision != vars.windowing_use_high_precision
+            || *group_concat_max_len != vars.group_concat_max_len
+            || *connection_id != vars.connection_id
+            || *in_show_warning != sc.in_show_warning
+            || *prev_last_insert_id != sc.prev_last_insert_id
+            || *prev_affected_rows != sc.prev_affected_rows
+            || *in_dml != (sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt)
+            || !Arc::ptr_eq(plan_cache_tracker, &sc.plan_cache_tracker)
         {
             return false;
         }
         let tc = sc.type_ctx();
-        if self.type_ctx.flags() != tc.flags()
-            || !Arc::ptr_eq(&self.type_ctx.location(), &tc.location())
-            || self.err_ctx.level_map() != sc.err_ctx().level_map()
+        if type_ctx.flags() != tc.flags()
+            || !Arc::ptr_eq(&type_ctx.location(), &tc.location())
+            || err_ctx.level_map() != sc.err_ctx().level_map()
         {
             return false;
         }
-        let mem_matches = match (&self.mem_tracker, &sc.mem_tracker) {
+        let mem_matches = match (mem_tracker, &sc.mem_tracker) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
@@ -324,24 +372,24 @@ impl SessionView {
             return false;
         }
         let dwf_matches = match vars.get_system_var_ref(DefaultWeekFormat) {
-            Some(v) => self.default_week_format.1 && self.default_week_format.0.as_ref() == v,
-            None => !self.default_week_format.1,
+            Some(v) => default_week_format.1 && default_week_format.0.as_ref() == v,
+            None => !default_week_format.1,
         };
         if !dwf_matches {
             return false;
         }
         let bem = vars.get_system_var_ref(BlockEncryptionMode).unwrap_or("");
-        if self.block_encryption_mode.as_ref() != bem {
+        if block_encryption_mode.as_ref() != bem {
             return false;
         }
         let ts = vars
             .get_system_var_ref(Timestamp)
             .filter(|v| *v != DefTimestamp);
-        if self.timestamp.as_deref() != ts {
+        if timestamp.as_deref() != ts {
             return false;
         }
         let (cs, coll) = vars.get_charset_info_ref();
-        self.charset_info.0.as_ref() == cs && self.charset_info.1.as_ref() == coll
+        charset_info.0.as_ref() == cs && charset_info.1.as_ref() == coll
     }
 }
 
