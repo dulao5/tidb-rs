@@ -426,15 +426,15 @@ impl Factory {
                     Arc::clone(&ctrl.process_info),
                 );
                 ns.set_ddl_owner_fn(self.shared.sync.as_ref().map(|s| s.ddl_owner_fn()));
+                ns.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+                    username: info.user.clone(),
+                    hostname: host.to_owned(),
+                    auth_username: auth_user,
+                    auth_hostname: auth_host,
+                    ..Default::default()
+                });
+                ns.vars_mut().active_roles = active_roles;
                 if let Some(pm) = privilege_manager {
-                    ns.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
-                        username: info.user.clone(),
-                        hostname: host.to_owned(),
-                        auth_username: auth_user,
-                        auth_hostname: auth_host,
-                        ..Default::default()
-                    });
-                    ns.vars_mut().active_roles = active_roles;
                     ns.set_privilege_manager(Some(pm));
                 }
             }

@@ -24,6 +24,8 @@ tidb-parser = { workspace = true }
 tidb-sessionctx = { workspace = true }
 # memory.Tracker for UNCOMPRESS memory tracking (D15.1, rank 1).
 tidb-memory = { workspace = true }
+# versioninfo / printer for VERSION() (R35 placeholder guard) and TIDB_VERSION() (rank 1).
+tidb-log = { workspace = true }
 # util/set Float64Key: the float64 hash set of IN (the miscellaneous functions, D08.9).
 tidb-kv = { workspace = true }
 parking_lot = "0.12"

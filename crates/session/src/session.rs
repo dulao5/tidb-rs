@@ -141,11 +141,11 @@ pub struct SessCtx {
     /// statement across `get_plan_ctx` / `get_expr_ctx` / `get_ranger_ctx` / `get_build_pb_ctx`
     /// whenever every snapshot field still matches live session state.
     cached_expr_ctx: parking_lot::Mutex<Option<Arc<crate::sessionexpr::ExprContext>>>,
-    /// Cached `RefreshExprCtxFn` keyed by `(info_schema_ptr, domain_info_schema_ptr)` when
-    /// `readonly_user_vars` is `None`, avoiding per-statement closure `Arc` allocation in
+    /// Cached `RefreshExprCtxFn` keyed by `(info_schema_ptr, domain_info_schema_ptr, priv_mgr_ptr)`
+    /// when `readonly_user_vars` is `None`, avoiding per-statement closure `Arc` allocation in
     /// `get_plan_ctx`.
     cached_refresh_expr_ctx:
-        parking_lot::Mutex<Option<(usize, usize, tidb_planner::planctx::RefreshExprCtxFn)>>,
+        parking_lot::Mutex<Option<(usize, usize, usize, tidb_planner::planctx::RefreshExprCtxFn)>>,
     oracle: Arc<dyn Oracle>,
     /// `domain.GetDomain(s)`: the domain bound to this session (`None` in standalone unit tests).
     pub(crate) domain: Option<Arc<tidb_domain::Domain>>,
@@ -968,9 +968,12 @@ impl SessCtx {
         let domain_info_schema = self.get_domain_info_schema();
         if self.readonly_user_vars.is_none()
             && let Some(cached) = self.cached_expr_ctx.lock().as_ref()
-            && cached
-                .sctx()
-                .matches_session(&self.vars, &info_schema, &domain_info_schema)
+            && cached.sctx().matches_session(
+                &self.vars,
+                &info_schema,
+                &domain_info_schema,
+                self.privilege_manager.as_ref(),
+            )
         {
             return Arc::clone(cached);
         }
@@ -989,6 +992,7 @@ impl SessCtx {
                 info_schema,
                 domain_info_schema,
                 Arc::clone(&self.killer),
+                self.privilege_manager.clone(),
             ),
             Arc::clone(&self.kv_store_prop),
         );
@@ -2241,16 +2245,23 @@ impl SessionContext for SessionCore {
             if self.sctx.readonly_user_vars.is_none() {
                 let is_ptr = Arc::as_ptr(&info_schema) as usize;
                 let dom_ptr = Arc::as_ptr(&dom_is) as usize;
+                let pm_ptr = self
+                    .sctx
+                    .privilege_manager
+                    .as_ref()
+                    .map_or(0, |pm| Arc::as_ptr(pm) as *const () as usize);
                 let mut cache = self.sctx.cached_refresh_expr_ctx.lock();
-                if let Some((c_is, c_dom, c_fn)) = cache.as_ref()
+                if let Some((c_is, c_dom, c_pm, c_fn)) = cache.as_ref()
                     && *c_is == is_ptr
                     && *c_dom == dom_ptr
+                    && *c_pm == pm_ptr
                 {
                     Arc::clone(c_fn)
                 } else {
                     let store = Arc::clone(&self.sctx.store);
                     let kv_store_prop = Arc::clone(&self.sctx.kv_store_prop);
                     let killer = Arc::clone(&self.sctx.killer);
+                    let privilege_manager = self.sctx.privilege_manager.clone();
                     let info_schema = Arc::clone(&info_schema);
                     let dom_is = Arc::clone(&dom_is);
                     let f: tidb_planner::planctx::RefreshExprCtxFn = Arc::new(
@@ -2264,13 +2275,14 @@ impl SessionContext for SessionCore {
                                     Arc::clone(&info_schema),
                                     Arc::clone(&dom_is),
                                     Arc::clone(&killer),
+                                    privilege_manager.clone(),
                                 ),
                                 Arc::clone(&kv_store_prop),
                             )
                                 as tidb_sessionctx::exprctx::ExprContextRef
                         },
                     );
-                    *cache = Some((is_ptr, dom_ptr, Arc::clone(&f)));
+                    *cache = Some((is_ptr, dom_ptr, pm_ptr, Arc::clone(&f)));
                     f
                 }
             } else {
@@ -2283,6 +2295,7 @@ impl SessionContext for SessionCore {
                 let store = Arc::clone(&self.sctx.store);
                 let kv_store_prop = Arc::clone(&self.sctx.kv_store_prop);
                 let killer = Arc::clone(&self.sctx.killer);
+                let privilege_manager = self.sctx.privilege_manager.clone();
                 Arc::new(
                     move |vars: &tidb_sessionctx::variable::session::SessionVars| {
                         crate::sessionexpr::new_expr_context_with_kv_store_prop(
@@ -2294,6 +2307,7 @@ impl SessionContext for SessionCore {
                                 Arc::clone(&info_schema),
                                 Arc::clone(&dom_is),
                                 Arc::clone(&killer),
+                                privilege_manager.clone(),
                             ),
                             Arc::clone(&kv_store_prop),
                         ) as tidb_sessionctx::exprctx::ExprContextRef
@@ -2947,6 +2961,8 @@ impl Session {
     // go-part: BindPrivilegeManager L1
     pub fn set_privilege_manager(&mut self, pm: Option<tidb_privilege::PrivilegeManagerRef>) {
         self.core.sctx.privilege_manager = pm;
+        *self.core.sctx.cached_expr_ctx.lock() = None;
+        *self.core.sctx.cached_refresh_expr_ctx.lock() = None;
     }
 
     /// Returns the bound privilege manager (`privilege.GetPrivilegeManager(s)`, D04.1).

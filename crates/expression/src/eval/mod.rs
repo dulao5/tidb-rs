@@ -443,6 +443,12 @@ pub enum SigExtra {
     /// Metadata state of `BuiltinGroupingImplSig` (`mode`, `groupingMarks`, `isMetaInited`);
     /// its `Clone` copies all three fields.
     Grouping(crate::builtin_grouping::GroupingMeta),
+    /// `builtinBenchmarkSig.constLoopCount` (`D08.9 MISC5a`): cached constant loop count used by
+    /// dynamic `vectorized()` (`const_loop_count > 0`) and `vecEvalInt`; `Clone` copies it.
+    Benchmark {
+        /// `constLoopCount`.
+        const_loop_count: i64,
+    },
 }
 
 impl PartialEq for SigExtra {
@@ -531,6 +537,14 @@ impl PartialEq for SigExtra {
             (SigExtra::Aes(a), SigExtra::Aes(b)) => a == b,
             (SigExtra::Values { offset: a }, SigExtra::Values { offset: b }) => a == b,
             (SigExtra::Grouping(a), SigExtra::Grouping(b)) => a == b,
+            (
+                SigExtra::Benchmark {
+                    const_loop_count: a,
+                },
+                SigExtra::Benchmark {
+                    const_loop_count: b,
+                },
+            ) => a == b,
             _ => false,
         }
     }
@@ -753,8 +767,12 @@ impl BuiltinFunc {
         &self.tp
     }
 
-    // go: baseBuiltinFunc.vectorized L2 (the signature's own vectorized() is SigDesc.vectorized)
+    // go: baseBuiltinFunc.vectorized L2 (the signature's own vectorized() is SigDesc.vectorized; builtinBenchmarkSig is dynamic on constLoopCount)
+    // go: pkg/expression/builtin_info_vec.go builtinBenchmarkSig.vectorized L1
     pub fn vectorized(&self) -> bool {
+        if let SigExtra::Benchmark { const_loop_count } = self.extra {
+            return const_loop_count > 0;
+        }
         self.sig.vectorized
     }
 

@@ -3703,9 +3703,15 @@ fn session_eval_context_privileges_and_optional_props() {
         );
     }
     let dyn_ctx: &dyn tidb_sessionctx::exprctx::EvalContext = &**imp;
-    // The ones the session cannot back answer a boundary error when taken.
-    let e = CurrentUserPropReader.current_user(dyn_ctx).err().unwrap();
-    assert_eq!(blocked(&e), Some("D04.1"));
+    // CurrentUserPropReader is backed by SessionVars.user / active_roles (D08.9 MISC5a).
+    assert_eq!(CurrentUserPropReader.current_user(dyn_ctx).unwrap(), None);
+    assert!(
+        CurrentUserPropReader
+            .active_roles(dyn_ctx)
+            .unwrap()
+            .is_empty()
+    );
+    // The remaining unported session properties answer a boundary error when taken.
     let e = AdvisoryLockPropReader
         .advisory_lock_ctx(dyn_ctx)
         .err()
@@ -3748,6 +3754,127 @@ fn session_eval_context_privileges_and_optional_props() {
         .err()
         .unwrap();
     assert_eq!(blocked(&e), Some("D06.4"));
+}
+
+#[test]
+fn session_eval_context_tracks_user_roles_privilege_manager_and_cache_invalidation() {
+    use tidb_base::mysql::{PrivilegeType, ProcessPriv, SuperPriv};
+    use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_privilege::PrivilegeManager;
+    use tidb_sessionctx::expropt::{
+        CurrentUserPropReader, PrivilegeChecker, PrivilegeCheckerPropReader, SessionVarsPropReader,
+    };
+
+    struct DenyProcessPriv;
+    impl PrivilegeManager for DenyProcessPriv {
+        fn request_verification(
+            &self,
+            active_roles: &[RoleIdentity],
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            priv_: PrivilegeType,
+        ) -> bool {
+            if priv_ == ProcessPriv {
+                return active_roles.iter().any(|r| r.username == "proc_role");
+            }
+            true
+        }
+        fn request_verification_with_user(
+            &self,
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            _priv: PrivilegeType,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            true
+        }
+        fn request_dynamic_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            priv_name: &str,
+            _grantable: bool,
+        ) -> bool {
+            priv_name != "DENIED_DYN"
+        }
+        fn request_dynamic_verification_with_user(
+            &self,
+            _priv_name: &str,
+            _grantable: bool,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            true
+        }
+        fn db_is_visible(&self, _active_roles: &[RoleIdentity], _db: &str) -> bool {
+            true
+        }
+    }
+
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    let c0 = s.core.sctx.expr_ctx();
+
+    // Updating user / roles / last_found_rows / resource_group / max_execution_time invalidates cached ExprContext.
+    s.vars_mut().user = Some(UserIdentity {
+        username: "alice".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        auth_username: "alice".to_owned(),
+        auth_hostname: "%".to_owned(),
+        ..Default::default()
+    });
+    let c1 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c0, &c1));
+    let d1: &dyn tidb_sessionctx::exprctx::EvalContext = &**c1.eval();
+    assert_eq!(
+        CurrentUserPropReader
+            .current_user(d1)
+            .unwrap()
+            .unwrap()
+            .login_string(),
+        "alice@127.0.0.1"
+    );
+
+    s.vars_mut().last_found_rows = 77;
+    s.vars_mut().max_execution_time = 1500;
+    s.vars_mut().stmt_ctx_mut().resource_group_name = "rg_a".to_owned();
+    let c2 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c1, &c2));
+    let d2: &dyn tidb_sessionctx::exprctx::EvalContext = &**c2.eval();
+    let sv2 = SessionVarsPropReader.get_session_vars(d2).unwrap();
+    assert_eq!(sv2.last_found_rows(), 77);
+    assert_eq!(sv2.max_execution_time(), 1500);
+    assert_eq!(sv2.hint_resource_group_name(), "rg_a");
+
+    // Binding a PrivilegeManager invalidates cache and enforces ProcessPriv / dynamic checks.
+    s.set_privilege_manager(Some(Arc::new(DenyProcessPriv)));
+    let c3 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c2, &c3));
+    let d3: &dyn tidb_sessionctx::exprctx::EvalContext = &**c3.eval();
+    let pc3 = PrivilegeCheckerPropReader
+        .get_privilege_checker(d3)
+        .unwrap();
+    assert!(!pc3.request_verification("", "", "", ProcessPriv));
+    assert!(pc3.request_verification("", "", "", SuperPriv));
+    assert!(!pc3.request_dynamic_verification("DENIED_DYN", false));
+    assert!(!c3.eval().request_verification("", "", "", ProcessPriv));
+
+    // Activating the role invalidates cache and allows ProcessPriv.
+    s.vars_mut().active_roles = vec![RoleIdentity {
+        username: "proc_role".to_owned(),
+        hostname: "%".to_owned(),
+    }];
+    let c4 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c3, &c4));
+    let d4: &dyn tidb_sessionctx::exprctx::EvalContext = &**c4.eval();
+    let pc4 = PrivilegeCheckerPropReader
+        .get_privilege_checker(d4)
+        .unwrap();
+    assert!(pc4.request_verification("", "", "", ProcessPriv));
+    assert_eq!(
+        CurrentUserPropReader.active_roles(d4).unwrap()[0].to_string(),
+        "`proc_role`@`%`"
+    );
 }
 
 /// Go `TestSessionBuildContext`: the build context's variables, and the parts it shares with

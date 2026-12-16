@@ -1077,6 +1077,102 @@ fn is_validate_pwd_r86_ruling_diff(rec: &Value, got: &Value) -> bool {
         && got["vec"] == out["row"]
 }
 
+/// Directed records in `cast.jsonl.gz` where owner-approved ruling R35 changes the returned
+/// version string of `VERSION()` (`8.0.11-TiDB-v8.5.8+tidb-rs.<hash>`) and `TIDB_VERSION()`
+/// (`Release Version:` / `Rust Version:` with Rust build info and matching `flen`).
+const EXPECTED_VERSION_R35_RULED: usize = 8;
+
+fn is_version_r35_ruling_diff(rec: &Value, got: &Value) -> bool {
+    if rec["op"] != "misc5aprop" {
+        return false;
+    }
+    let Some(args) = rec["args"].as_array() else {
+        return false;
+    };
+    if args.first().and_then(Value::as_str) != Some("info") {
+        return false;
+    }
+    let fn_name = args.get(2).and_then(Value::as_str);
+    if !matches!(fn_name, Some("version" | "tidb_version")) {
+        return false;
+    }
+    let out = &rec["out"];
+    if out["args"] != got["args"]
+        || out["bwarns"] != got["bwarns"]
+        || out["props"] != got["props"]
+        || out["vec_flag"] != got["vec_flag"]
+        || out["lid_row"] != got["lid_row"]
+        || out["lid_vec"] != got["lid_vec"]
+    {
+        return false;
+    }
+    let is_valid_version_str = |s: &str| -> bool {
+        match fn_name {
+            Some("version") => s.contains("v8.5.8+tidb-rs."),
+            Some("tidb_version") => s.contains("Release Version:") && s.contains("Rust Version:"),
+            _ => false,
+        }
+    };
+    let check_dump = |a: &Value, b: &Value| -> bool {
+        if a.is_null() && b.is_null() {
+            return true;
+        }
+        let mut ac = a.clone();
+        let mut bc = b.clone();
+        // When folded to a constant (`variant=1`/`2`), `sfDump` is `{"const": [datum, retFt]}`
+        // where `datum` is `[KindString, version_str, collation]` and `retFt[2]` is `flen`.
+        if let Some(gs) = bc.pointer("/const/0/1").and_then(Value::as_str) {
+            if !is_valid_version_str(gs) {
+                return false;
+            }
+            if let Some(s) = ac.pointer_mut("/const/0/1") {
+                *s = Value::Null;
+            }
+            if let Some(s) = bc.pointer_mut("/const/0/1") {
+                *s = Value::Null;
+            }
+            if fn_name == Some("tidb_version") {
+                if let Some(ft) = ac.pointer_mut("/const/1/2") {
+                    *ft = Value::Null;
+                }
+                if let Some(ft) = bc.pointer_mut("/const/1/2") {
+                    *ft = Value::Null;
+                }
+            }
+        }
+        // When unfolded (`variant=0`), `sfDump` is `{"f": [name, orig, sig, retFt, ...]}`; for
+        // `tidb_version`, `retFt[2]` (`flen`) equals `len(GetTiDBInfo())`.
+        if fn_name == Some("tidb_version") {
+            if let Some(ft) = ac.pointer_mut("/f/3/2") {
+                *ft = Value::Null;
+            }
+            if let Some(ft) = bc.pointer_mut("/f/3/2") {
+                *ft = Value::Null;
+            }
+        }
+        ac == bc
+    };
+    if !check_dump(&out["res"], &got["res"]) || !check_dump(&out["clone"], &got["clone"]) {
+        return false;
+    }
+    let check_eval = |side: &str| -> bool {
+        let o = &out[side];
+        let g = &got[side];
+        if o["err"] != g["err"] || o["warns"] != g["warns"] {
+            return false;
+        }
+        let (Some(ov), Some(gv)) = (o["v"].as_array(), g["v"].as_array()) else {
+            return o["v"] == g["v"];
+        };
+        if ov.len() != gv.len() {
+            return false;
+        }
+        gv.iter()
+            .all(|cell| cell.as_str().is_some_and(is_valid_version_str))
+    };
+    check_eval("row") && check_eval("vec")
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -1112,6 +1208,8 @@ fn replay(path: &str) {
     let mut password_r85_records = 0;
     let mut validate_pwd_r86_ruled = 0;
     let mut validate_pwd_r86_records = 0;
+    let mut version_r35_ruled = 0;
+    let mut version_r35_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
@@ -1126,6 +1224,11 @@ fn replay(path: &str) {
         inet6_aton_r83_records += usize::from(rec["src"] == "misc2a_inet6_aton_r83");
         password_r85_records += usize::from(rec["src"] == "misc3a_password_r85");
         validate_pwd_r86_records += usize::from(rec["src"] == "misc3a_validate_pwd_r86");
+        version_r35_records += usize::from(
+            rec["op"] == "misc5aprop"
+                && rec["args"][0] == "info"
+                && matches!(rec["args"][2].as_str(), Some("version" | "tidb_version")),
+        );
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -1181,6 +1284,10 @@ fn replay(path: &str) {
         }
         if is_validate_pwd_r86_ruling_diff(&rec, &got) {
             validate_pwd_r86_ruled += 1;
+            continue;
+        }
+        if is_version_r35_ruling_diff(&rec, &got) {
+            version_r35_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -1296,8 +1403,14 @@ fn replay(path: &str) {
             "{path}: records ruled by R86 (VALIDATE_PASSWORD_STRENGTH vecEvalInt <4-rune guard)"
         );
     }
+    if path == vectors() && version_r35_records > 0 {
+        assert_eq!(
+            version_r35_ruled, EXPECTED_VERSION_R35_RULED,
+            "{path}: records ruled by R35 (VERSION / TIDB_VERSION carry tidb-rs build info)"
+        );
+    }
     eprintln!(
-        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82), {inet6_aton_r83_ruled} (R83), {password_r85_ruled} (R85), {validate_pwd_r86_ruled} (R86)"
+        "{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54), {export_set_r78_ruled} (R78), {translate_r79_ruled} (R79), {regexp_instr_r80_ruled} (R80), {ilike_r81_ruled} (R81), {regexp_replace_r82_ruled} (R82), {inet6_aton_r83_ruled} (R83), {password_r85_ruled} (R85), {validate_pwd_r86_ruled} (R86), {version_r35_ruled} (R35)"
     );
 }
 

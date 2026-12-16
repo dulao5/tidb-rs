@@ -5737,6 +5737,14 @@ mod tests {
                     NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
                 ns.session_mut().set_domain_info_schema(is);
                 ns.session_mut().vars_mut().current_db = "test".to_owned();
+                ns.session_mut().vars_mut().user = Some(UserIdentity {
+                    username: "root".to_owned(),
+                    hostname: "localhost".to_owned(),
+                    current_user: false,
+                    auth_username: "root".to_owned(),
+                    auth_hostname: "%".to_owned(),
+                    auth_plugin: String::new(),
+                });
                 Some(Router::new(mode, Box::new(ns), &poc.values()))
             };
             Self {
@@ -7091,7 +7099,7 @@ mod tests {
                     vec![vec![Some("1".to_owned())]]
                 );
                 for (sql, expect_blocked_by) in [
-                    ("SELECT FORMAT_BYTES(1)", false),
+                    ("SELECT JSON_SCHEMA_VALID('{}', '{}')", false),
                     // `VALUES(col)` passes the router's precheck and hits the new-stack
                     // `blocked-by:D09.15` stub in `expression_rewriter`.
                     ("SELECT VALUES(a)", true),
@@ -7660,35 +7668,44 @@ mod tests {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let (mut cc, mut client) = new_parity_conn(mode).await;
 
-            // Standalone PoC-supported 0-arg function still succeeds in both modes.
-            let rows = parity_query(&mut cc, &mut client, "SELECT USER()")
-                .await
-                .unwrap();
-            assert_eq!(rows.len(), 1, "{mode:?}: SELECT USER() should return 1 row");
+            // Newly ported D08.9 MISC5a functions succeed directly on the new stack in both modes.
+            for sql in [
+                "SELECT USER()",
+                "SELECT CURRENT_USER()",
+                "SELECT DATABASE()",
+                "SELECT coercibility(user())",
+                "SELECT collation(format_bytes(1024))",
+                "SELECT database(), coercibility(user())",
+                "SELECT user(), format_bytes(1024)",
+                "SELECT user(), @a := 1",
+                "SELECT last_insert_id()",
+            ] {
+                let rows = parity_query(&mut cc, &mut client, sql).await.unwrap();
+                assert_eq!(rows.len(), 1, "{mode:?}: {sql} should return 1 row");
+            }
 
             for (sql, expected_msg) in [
                 (
-                    "SELECT coercibility(user())",
-                    "This version of TiDB doesn't yet support 'function user'",
+                    "SELECT coercibility(tidb_decode_key('00'))",
+                    "This version of TiDB doesn't yet support 'function tidb_decode_key'",
                 ),
                 (
-                    "SELECT collation(format_bytes(1))",
-                    "This version of TiDB doesn't yet support 'function format_bytes'",
+                    "SELECT collation(json_schema_valid('{}', '{}'))",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT tidb_is_ddl_owner()",
-                    "This version of TiDB doesn't yet support 'function tidb_is_ddl_owner'",
+                    "SELECT json_schema_valid()",
+                    "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
-                // When a PoC-supported 0-arg function (`user()`, `database()`) appears earlier in
-                // the statement, the 1235 error must name the actual unported function that failed
-                // rather than blaming the earlier PoC-supported function (#983 review).
+                // When a ported 0-arg function (`user()`, `database()`) appears earlier in
+                // the statement, the 1235 error must name the actual unported function that failed.
                 (
                     "SELECT user(), json_schema_valid('{}', '{}')",
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT user(), format_bytes(1)",
-                    "This version of TiDB doesn't yet support 'function format_bytes'",
+                    "SELECT user(), tidb_decode_key('00')",
+                    "This version of TiDB doesn't yet support 'function tidb_decode_key'",
                 ),
                 (
                     "SELECT user() FROM t ORDER BY json_schema_valid('{}', '{}')",
@@ -7703,12 +7720,8 @@ mod tests {
                     "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 ),
                 (
-                    "SELECT database(), coercibility(user())",
-                    "This version of TiDB doesn't yet support 'function user'",
-                ),
-                (
-                    "SELECT user(), @a := 1",
-                    "This version of TiDB doesn't yet support 'user variables'",
+                    "SELECT database(), coercibility(tidb_decode_key('00'))",
+                    "This version of TiDB doesn't yet support 'function tidb_decode_key'",
                 ),
                 (
                     "SELECT user() FROM t FOR UPDATE",

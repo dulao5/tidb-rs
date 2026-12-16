@@ -2658,3 +2658,171 @@ pub fn time_zone2int(tz: &str) -> i32 {
     };
     sign * ((h * 3600) + (m * 60))
 }
+
+/// `SQLDigestTextRetriever` retrieves normalized SQL texts for a set of SQL digests from
+/// `information_schema.{cluster_,}statements_summary{,_history}` (D08.12 `P1-1`).
+#[derive(Clone, Debug)]
+pub struct SQLDigestTextRetriever {
+    /// Map from SQL digest hex string to normalized SQL text (empty string until resolved).
+    pub sql_digests_map: HashMap<String, String>,
+    /// Optional mock table for local statements summary (unit tests / govec).
+    pub mock_local_data: Option<HashMap<String, String>>,
+    /// Optional mock table for cluster statements summary (unit tests / govec).
+    pub mock_global_data: Option<HashMap<String, String>>,
+    /// Threshold above which all rows are fetched without an `IN (...)` predicate (default 512).
+    pub fetch_all_limit: usize,
+}
+
+impl Default for SQLDigestTextRetriever {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SQLDigestTextRetriever {
+    /// `NewSQLDigestTextRetriever` creates a new `SQLDigestTextRetriever`.
+    // go: NewSQLDigestTextRetriever L1
+    pub fn new() -> Self {
+        Self {
+            sql_digests_map: HashMap::new(),
+            mock_local_data: None,
+            mock_global_data: None,
+            fetch_all_limit: 512,
+        }
+    }
+
+    // go: SQLDigestTextRetriever.runMockQuery L1
+    fn run_mock_query(
+        &self,
+        data: &HashMap<String, String>,
+        in_values: &[String],
+    ) -> Result<HashMap<String, String>, Error> {
+        if in_values.is_empty() {
+            return Ok(data.clone());
+        }
+        let mut res = HashMap::with_capacity(in_values.len());
+        for digest in in_values {
+            if let Some(text) = data.get(digest) {
+                res.insert(digest.clone(), text.clone());
+            }
+        }
+        Ok(res)
+    }
+
+    /// `runFetchDigestQuery` queries statements summary tables (or mock data when configured) for
+    /// the digest -> normalized SQL text mapping.
+    // go: SQLDigestTextRetriever.runFetchDigestQuery L2 (uses expropt::SQLExecutor::exec_restricted_sql stand-in until D00.3 ports util/sqlexec)
+    fn run_fetch_digest_query(
+        &self,
+        exec: Option<&dyn tidb_sessionctx::expropt::SQLExecutor>,
+        query_global: bool,
+        in_values: &[String],
+    ) -> Result<HashMap<String, String>, Error> {
+        if !query_global && let Some(mock) = &self.mock_local_data {
+            return self.run_mock_query(mock, in_values);
+        } else if query_global && let Some(mock) = &self.mock_global_data {
+            return self.run_mock_query(mock, in_values);
+        }
+
+        let mut stmt = if query_global {
+            String::from(
+                "select digest, digest_text from information_schema.cluster_statements_summary union distinct select digest, digest_text from information_schema.cluster_statements_summary_history",
+            )
+        } else {
+            String::from(
+                "select digest, digest_text from information_schema.statements_summary union distinct select digest, digest_text from information_schema.statements_summary_history",
+            )
+        };
+        if !in_values.is_empty() {
+            stmt.push_str(" where digest in (");
+            for i in 0..in_values.len() {
+                if i > 0 {
+                    stmt.push(',');
+                }
+                stmt.push_str("%?");
+            }
+            stmt.push(')');
+        }
+
+        let Some(exec) = exec else {
+            return Err(Error::plain("missing SQLExecutor"));
+        };
+        let rows = exec.exec_restricted_sql(&stmt, in_values)?;
+        let mut res = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if row.len() >= 2 {
+                res.insert(row[0].clone(), row[1].clone());
+            }
+        }
+        Ok(res)
+    }
+
+    // go: SQLDigestTextRetriever.updateDigestInfo L1
+    fn update_digest_info(&mut self, query_result: &HashMap<String, String>) {
+        for (digest, text) in &mut self.sql_digests_map {
+            if !text.is_empty() {
+                // The text of this digest is already known.
+                continue;
+            }
+            if let Some(sql_text) = query_result.get(digest) {
+                *text = sql_text.clone();
+            }
+        }
+    }
+
+    /// `RetrieveLocal` tries to retrieve the SQL text of the SQL digests from local information.
+    // go: SQLDigestTextRetriever.RetrieveLocal L1
+    pub fn retrieve_local(
+        &mut self,
+        exec: Option<&dyn tidb_sessionctx::expropt::SQLExecutor>,
+    ) -> Result<(), Error> {
+        if self.sql_digests_map.is_empty() {
+            return Ok(());
+        }
+
+        let query_result = if self.sql_digests_map.len() <= self.fetch_all_limit {
+            let mut in_values: Vec<String> = self.sql_digests_map.keys().cloned().collect();
+            in_values.sort();
+            let qr = self.run_fetch_digest_query(exec, false, &in_values)?;
+            if qr.len() == self.sql_digests_map.len() {
+                self.sql_digests_map = qr;
+                return Ok(());
+            }
+            qr
+        } else {
+            self.run_fetch_digest_query(exec, false, &[])?
+        };
+
+        self.update_digest_info(&query_result);
+        Ok(())
+    }
+
+    /// `RetrieveGlobal` tries to retrieve the SQL text of the SQL digests from the whole cluster.
+    // go: SQLDigestTextRetriever.RetrieveGlobal L1
+    pub fn retrieve_global(
+        &mut self,
+        exec: Option<&dyn tidb_sessionctx::expropt::SQLExecutor>,
+    ) -> Result<(), Error> {
+        self.retrieve_local(exec)?;
+
+        let mut unknown_digests: Vec<String> = self
+            .sql_digests_map
+            .iter()
+            .filter(|(_, v)| v.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if unknown_digests.is_empty() {
+            return Ok(());
+        }
+        unknown_digests.sort();
+
+        let query_result = if self.sql_digests_map.len() <= self.fetch_all_limit {
+            self.run_fetch_digest_query(exec, true, &unknown_digests)?
+        } else {
+            self.run_fetch_digest_query(exec, true, &[])?
+        };
+
+        self.update_digest_info(&query_result);
+        Ok(())
+    }
+}

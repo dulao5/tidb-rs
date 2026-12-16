@@ -436,15 +436,27 @@ pub fn new_base_builtin_func_with_field_type(
 
 impl BuiltinFunc {
     // go: baseBuiltinFunc.RequiredOptionalEvalProps L1
-    // go: builtinSetStringVarSig.RequiredOptionalEvalProps L1
-    // go: builtinSetRealVarSig.RequiredOptionalEvalProps L1
-    // go: builtinSetDecimalVarSig.RequiredOptionalEvalProps L1
-    // go: builtinSetIntVarSig.RequiredOptionalEvalProps L1
-    // go: builtinSetTimeVarSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_other.go builtinSetStringVarSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_other.go builtinSetRealVarSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_other.go builtinSetDecimalVarSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_other.go builtinSetIntVarSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_other.go builtinSetTimeVarSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinFoundRowsSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinCurrentUserSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinCurrentRoleSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinCurrentResourceGroupSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinUserSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinConnectionIDSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinLastInsertIDSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinLastInsertIDWithIDSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinTiDBIsDDLOwnerSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinRowCountSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinTiDBDecodeSQLDigestsSig.RequiredOptionalEvalProps L1
     pub fn required_optional_eval_props(&self) -> OptionalEvalPropKeySet {
         use tidb_sessionctx::expropt::{
-            AdvisoryLockPropReader, CurrentUserPropReader, KVStorePropReader,
-            RequireOptionalEvalProps, SessionVarsPropReader,
+            AdvisoryLockPropReader, CurrentUserPropReader, DDLOwnerPropReader, KVStorePropReader,
+            PrivilegeCheckerPropReader, RequireOptionalEvalProps, SQLExecutorPropReader,
+            SessionVarsPropReader,
         };
         match self.sig.name {
             "builtinSetStringVarSig"
@@ -462,7 +474,17 @@ impl BuiltinFunc {
             | "builtinValuesVectorFloat32Sig"
             | "builtinSleepSig"
             | "builtinTiDBCurrentTsoSig"
-            | "builtinUncompressSig" => SessionVarsPropReader.required_optional_eval_props(),
+            | "builtinUncompressSig"
+            | "builtinFoundRowsSig"
+            | "builtinCurrentResourceGroupSig"
+            | "builtinConnectionIDSig"
+            | "builtinLastInsertIDSig"
+            | "builtinLastInsertIDWithIDSig"
+            | "builtinRowCountSig" => SessionVarsPropReader.required_optional_eval_props(),
+            "builtinCurrentUserSig" | "builtinCurrentRoleSig" | "builtinUserSig" => {
+                CurrentUserPropReader.required_optional_eval_props()
+            }
+            "builtinTiDBIsDDLOwnerSig" => DDLOwnerPropReader.required_optional_eval_props(),
             "builtinLockSig"
             | "builtinReleaseLockSig"
             | "builtinFreeLockSig"
@@ -475,6 +497,11 @@ impl BuiltinFunc {
             "builtinValidatePasswordStrengthSig" => OptionalEvalPropKeySet(
                 SessionVarsPropReader.required_optional_eval_props().0
                     | CurrentUserPropReader.required_optional_eval_props().0,
+            ),
+            "builtinTiDBDecodeSQLDigestsSig" => OptionalEvalPropKeySet(
+                SessionVarsPropReader.required_optional_eval_props().0
+                    | SQLExecutorPropReader.required_optional_eval_props().0
+                    | PrivilegeCheckerPropReader.required_optional_eval_props().0,
             ),
             _ => OptionalEvalPropKeySet::default(),
         }

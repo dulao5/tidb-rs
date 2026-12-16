@@ -9,11 +9,9 @@
 //!   `tools/expr-gen/gen_pb_sigs.py`: the Go signature type of each struct literal and how the
 //!   literal fills the signature's fields beyond `baseBuiltinFunc` ([`Ctor`]). The signature
 //!   is the matching `SigDesc` of tidb-expression (`PORTED`, generated too).
-//! - **Boundary stubs** (`blocked-by`, constitution §4.3): the codes whose signature type
-//!   belongs to a function family that is not ported yet (D08.6 string, D08.9
-//!   misc; the generated table names the block of each) return an "is not
-//!   ported yet (<block>)" error. A stub disappears when its family adds its `SigDesc` and
-//!   the table is regenerated.
+//! - All 559 PB codes in `PB_SIGS` are now backed by ported `SigDesc` entries in `PORTED`
+//!   (0 boundary stubs remaining; `stubs_are_not_ported` enforces that every `PB_SIGS` entry
+//!   resolves to `PORTED`).
 //! - Go returns `nil` expressions only together with an error; Rust returns `Result`.
 
 // Go identifiers for constants and statics (mapping rule M-GONAME).
@@ -122,11 +120,12 @@ fn ported_sig(go: &str, code: i32) -> Option<&'static SigDesc> {
     }
 }
 
-/// The boundary stub of a signature whose family is not ported yet.
-// glue: boundary stub (blocked-by:D08.9; constitution §4.3)
+/// Fallback error when a `PB_SIGS` entry is missing from `PORTED` (guarded against by
+/// `stubs_are_not_ported`).
+// glue: invariant error if a PB_SIGS entry is ever absent from PORTED
 fn not_ported(go: &str, code: i32, block: &str) -> Error {
     Error::plain(format!(
-        "signature {go} (pb code {}) is not ported yet ({block})",
+        "signature {go} (pb code {}) is missing from PORTED ({block})",
         scalar_func_sig_string(code)
     ))
 }
@@ -155,9 +154,9 @@ pub fn pb_type_to_field_type(tp: &tipb::FieldType) -> FieldType {
     ft
 }
 
-/// The cases of Go's `switch sigCode` are the generated table (module docs); the signatures of
-/// families that are not ported yet are boundary stubs.
-// go: getSignatureByPB L2 (switch as a generated table; unported families are boundary stubs)
+/// The cases of Go's `switch sigCode` are the generated table (module docs); all 559 PB codes
+/// are ported in `PORTED`.
+// go: getSignatureByPB L2 (switch as a generated table)
 fn get_signature_by_pb(
     ctx: &dyn BuildContext,
     sig_code: i32,
@@ -166,7 +165,7 @@ fn get_signature_by_pb(
 ) -> Result<BuiltinFunc, Error> {
     let field_tp = pb_type_to_field_type(tp);
     let base = new_base_builtin_func_with_field_type(field_tp, args)?;
-    // maxAllowedPacket: read by the D08.6 literals (stubs until D08.6).
+    // maxAllowedPacket: read by the D08.6 literals (`Ctor::MaxAllowedPacket`).
     let max_allowed_packet = ctx.get_eval_ctx().get_max_allowed_packet();
     let Some(&(go, ctor, block)) = INDEX.cases.get(&sig_code) else {
         return Err(ErrFunctionNotExists.gen_with_stack_by_args(vec![
@@ -616,14 +615,12 @@ mod gen_tests {
         let mut names: BTreeSet<&str> = PORTED.iter().map(|s| s.name).collect();
         let scanned = scan_expression_sigs();
         names.extend(scanned.iter().map(|s| s.split("::").nth(1).unwrap()));
-        let mut stubs = 0;
         for &(code, go, ctor, block) in PB_SIGS {
             // addSubDateFunctionClass builds its signature itself (no SigDesc by pb code).
             let stub = ported_sig(go, code).is_none() && !matches!(ctor, Ctor::AddSubDate { .. });
             if !stub {
                 continue;
             }
-            stubs += 1;
             assert!(
                 !names.contains(go),
                 "pb code {} is a boundary stub ({block}) but tidb-expression has {go}: \
@@ -631,8 +628,7 @@ mod gen_tests {
                  ({ctor:?}) set them in get_signature_by_pb",
                 scalar_func_sig_string(code)
             );
-            assert!(["D08.9"].contains(&block), "{go}: a stub of block {block}");
+            panic!("unexpected unported PB signature {go} ({block}); all PB_SIGS must be ported");
         }
-        assert_eq!(stubs, 10, "stubs left (update spec §6.1 when this changes)");
     }
 }

@@ -1808,7 +1808,7 @@ pub fn new_values_func(
 fn values_offset(f: &BuiltinFunc) -> usize {
     match f.extra {
         SigExtra::Values { offset } => offset,
-        _ => 0,
+        _ => unreachable!("values_offset called on non-VALUES signature"),
     }
 }
 

@@ -38,6 +38,21 @@ impl Digest {
     }
 }
 
+/// DigestHash generates the digest of a SQL statement (logically consistent with
+/// [`normalize_digest`], returning only the digest).
+// go: DigestHash L2 (no digester pool: doDigest is inlined)
+pub fn digest_hash(sql: &str) -> Digest {
+    digest_hash_bytes(sql.as_bytes())
+}
+
+/// Raw-byte entry point for [`digest_hash`], matching Go `parser.DigestHash(sql)` on arbitrary
+/// wire bytes.
+// glue: raw-byte entry point of DigestHash
+pub fn digest_hash_bytes(sql: &[u8]) -> Digest {
+    let normalized = normalize_bytes(sql, "ON", crate::token_table());
+    new_digest(Sha256::digest(normalized.as_bytes()).to_vec())
+}
+
 /// DigestNormalized generates the digest of a normalized sql.
 /// it will generate a hash on a normalized sql.
 /// Normalize + DigestNormalized equals to NormalizeDigest.

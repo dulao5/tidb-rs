@@ -120,7 +120,8 @@ pub fn normalize_for_binding(sql: &str, keep_hint: bool) -> String {
 
 pub use bind_norm::{collect_table_names, collect_table_names_checked, normalize_stmt_for_binding};
 pub use digester::{
-    Digest, digest_normalized, new_digest, normalize_digest, normalize_digest_for_binding,
+    Digest, digest_hash, digest_hash_bytes, digest_normalized, new_digest, normalize_digest,
+    normalize_digest_for_binding,
 };
 
 /// Normalize a MySQL/TiDB charset name for parser encoding lookup: ASCII-lowercases and maps
