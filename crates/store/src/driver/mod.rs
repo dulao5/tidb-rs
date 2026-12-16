@@ -55,6 +55,60 @@ static MC: LazyLock<Mutex<HashMap<String, Arc<TikvStore>>>> =
 type MembersFuture = Pin<Box<dyn Future<Output = Result<Vec<pdpb::Member>, Error>> + Send>>;
 type PdMembersFetcher = Arc<dyn Fn(&[String], Option<&TlsConfig>) -> MembersFuture + Send + Sync>;
 
+/// RAII scope that binds a fresh `tikv_client::ExecDetails` and flushes accumulated
+/// KV/PD/backoff wait timings into `dst` when dropped (even on cancellation or error).
+///
+/// Callers must declare `ExecDetailsScope` **before** pinning the inner RPC future so that
+/// on cancellation/drop the inner future drops first (running client-rust's `KvWaitGuard` /
+/// `BackoffGuard` / `PdWaitGuard`) and this scope flushes the final snapshot second.
+// glue: bridge client-rust task-local ExecDetails into tidb-kv Context AtomicExecDetails
+pub(crate) struct ExecDetailsScope<'a> {
+    local: Option<Arc<tikv_client::ExecDetails>>,
+    dst: Option<&'a tidb_execdetails::clientgo::AtomicExecDetails>,
+}
+
+impl<'a> ExecDetailsScope<'a> {
+    // glue: construct opt-in ExecDetailsScope without allocating when target is None
+    pub(crate) fn new(
+        target: Option<&'a Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
+    ) -> Self {
+        match target {
+            Some(dst) => Self {
+                local: Some(Arc::new(tikv_client::ExecDetails::default())),
+                dst: Some(dst.as_ref()),
+            },
+            None => Self {
+                local: None,
+                dst: None,
+            },
+        }
+    }
+
+    /// Polls `fut` inside the task-local `ExecDetails` scope when active. Taking `Pin<&mut F>`
+    /// keeps the wrapper future O(1)-sized instead of duplicating `F` inside `with_exec_details`.
+    // glue: poll pinned RPC future under optional client-rust ExecDetails task-local
+    pub(crate) async fn run<F: Future>(&self, fut: Pin<&mut F>) -> F::Output {
+        match &self.local {
+            Some(local) => tikv_client::with_exec_details(Arc::clone(local), fut).await,
+            None => fut.await,
+        }
+    }
+}
+
+impl Drop for ExecDetailsScope<'_> {
+    fn drop(&mut self) {
+        if let (Some(local), Some(dst)) = (&self.local, self.dst) {
+            let snap = local.snapshot();
+            dst.add(tidb_execdetails::clientgo::ExecDetails {
+                backoff_count: snap.backoff_count,
+                backoff_duration: snap.backoff_duration,
+                wait_kv_resp_duration: snap.wait_kv_resp_duration,
+                wait_pd_resp_duration: snap.wait_pd_resp_duration,
+            });
+        }
+    }
+}
+
 /// Runs `fut` inside a `tikv_client::with_exec_details` scope when `target` is `Some`,
 /// flushing accumulated KV/PD/backoff wait timings into `target` on completion or drop
 /// (even when cancelled or errored).
@@ -63,30 +117,9 @@ pub(crate) async fn run_with_exec_details<F: Future>(
     target: Option<&Arc<tidb_execdetails::clientgo::AtomicExecDetails>>,
     fut: F,
 ) -> F::Output {
-    let Some(dst) = target else {
-        return fut.await;
-    };
-    struct FlushGuard<'a> {
-        local: Arc<tikv_client::ExecDetails>,
-        dst: &'a tidb_execdetails::clientgo::AtomicExecDetails,
-    }
-    impl Drop for FlushGuard<'_> {
-        fn drop(&mut self) {
-            let snap = self.local.snapshot();
-            self.dst.add(tidb_execdetails::clientgo::ExecDetails {
-                backoff_count: snap.backoff_count,
-                backoff_duration: snap.backoff_duration,
-                wait_kv_resp_duration: snap.wait_kv_resp_duration,
-                wait_pd_resp_duration: snap.wait_pd_resp_duration,
-            });
-        }
-    }
-    let local = Arc::new(tikv_client::ExecDetails::default());
-    let _guard = FlushGuard {
-        local: Arc::clone(&local),
-        dst: dst.as_ref(),
-    };
-    tikv_client::with_exec_details(local, fut).await
+    let scope = ExecDetailsScope::new(target);
+    let mut fut = std::pin::pin!(fut);
+    scope.run(fut.as_mut()).await
 }
 
 /// Option is a function that changes some config of [`TiKVDriver`].

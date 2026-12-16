@@ -749,13 +749,18 @@ fn attach_snapshot_runtime_stats(
 
 /// Shared cancellation and local per-attempt `TiKVClientReadTimeout` wrapper around client-rust
 /// RPCs, preventing stalled regions from falling back to client-rust's 30s/60s defaults.
+///
+/// Callers pin `fut` in-place *after* constructing `scope` (`ExecDetailsScope::new`) and pass
+/// `Pin<&mut F>` here. Taking `Pin<&mut F>` (8 bytes) instead of `F` by value avoids Rust's
+/// `async fn` upvar + `pin!` double-storage of large RPC futures, keeping `KVSnapshot::get`
+/// well below jemalloc's 32 KiB `tcache_max`.
 // glue: N3 cancellation + local per-attempt TiKVClientReadTimeout enforcement
 async fn run_with_cancel_and_timeout<T, F>(
     kill_cancel: Option<&KillCancel>,
     killed: Option<&Arc<AtomicU32>>,
     read_timeout: Option<Duration>,
-    exec_details: Option<&Arc<AtomicExecDetails>>,
-    fut: F,
+    scope: &super::ExecDetailsScope<'_>,
+    fut: std::pin::Pin<&mut F>,
 ) -> Result<T, TiKVError>
 where
     F: std::future::Future<Output = tikv_client::Result<T>>,
@@ -787,13 +792,12 @@ where
         }
     }
 
-    let fut = super::run_with_exec_details(exec_details, fut);
     match (kill_cancel, timeout) {
         (Some(kc), Some(d)) => {
             tokio::select! {
                 biased;
                 _ = kc.cancelled() => Err(killed_err(Some(kc), 0)),
-                timed = tokio::time::timeout(d, fut) => match timed {
+                timed = tokio::time::timeout(d, scope.run(fut)) => match timed {
                     Ok(res) => res.map_err(TiKVError::from),
                     Err(_) => Err(timed_out_err(d)),
                 },
@@ -803,14 +807,14 @@ where
             tokio::select! {
                 biased;
                 _ = kc.cancelled() => Err(killed_err(Some(kc), 0)),
-                res = fut => res.map_err(TiKVError::from),
+                res = scope.run(fut) => res.map_err(TiKVError::from),
             }
         }
-        (None, Some(d)) => match tokio::time::timeout(d, fut).await {
+        (None, Some(d)) => match tokio::time::timeout(d, scope.run(fut)).await {
             Ok(res) => res.map_err(TiKVError::from),
             Err(_) => Err(timed_out_err(d)),
         },
-        (None, None) => fut.await.map_err(TiKVError::from),
+        (None, None) => scope.run(fut).await.map_err(TiKVError::from),
     }
 }
 
@@ -1001,17 +1005,19 @@ impl KVSnapshot {
                 o.runtime_stats.clone(),
             )
         };
+        let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(async {
+            let mut inner = self.inner.lock().await;
+            let snap = self.client_snapshot(&mut inner, k);
+            let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
+            snap.get(k.to_vec()).await
+        });
         let value = run_with_cancel_and_timeout(
             kill_cancel.as_ref(),
             killed.as_ref(),
             read_timeout,
-            exec_details.as_ref(),
-            async {
-                let mut inner = self.inner.lock().await;
-                let snap = self.client_snapshot(&mut inner, k);
-                let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
-                snap.get(k.to_vec()).await
-            },
+            &scope,
+            fut,
         )
         .await?;
         self.store.check_visibility(version)?;
@@ -1060,18 +1066,20 @@ impl KVSnapshot {
                 o.runtime_stats.clone(),
             )
         };
+        let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+        let fut = std::pin::pin!(async {
+            let first_key = keys.first().map_or(&[][..], Vec::as_slice);
+            let mut inner = self.inner.lock().await;
+            let snap = self.client_snapshot(&mut inner, first_key);
+            let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
+            snap.batch_get(keys.to_vec()).await
+        });
         let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
             kill_cancel.as_ref(),
             killed.as_ref(),
             read_timeout,
-            exec_details.as_ref(),
-            async {
-                let first_key = keys.first().map_or(&[][..], Vec::as_slice);
-                let mut inner = self.inner.lock().await;
-                let snap = self.client_snapshot(&mut inner, first_key);
-                let _stats_guard = attach_snapshot_runtime_stats(snap, runtime_stats.as_ref());
-                snap.batch_get(keys.to_vec()).await
-            },
+            &scope,
+            fut,
         )
         .await?
         .collect();
@@ -1466,12 +1474,14 @@ impl KVStreamScanner {
             if scanner.current_page_remaining() > 0 {
                 let needs_rpc = scanner.next_pair_needs_lock_resolution();
                 let res = if needs_rpc {
+                    let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+                    let fut = std::pin::pin!(scanner.next_in_page());
                     run_with_cancel_and_timeout(
                         kill_cancel.as_ref(),
                         killed.as_ref(),
                         read_timeout,
-                        exec_details.as_ref(),
-                        scanner.next_in_page(),
+                        &scope,
+                        fut,
                     )
                     .await
                 } else {
@@ -1507,15 +1517,19 @@ impl KVStreamScanner {
                 return Ok(());
             }
 
-            let status = match run_with_cancel_and_timeout(
-                kill_cancel.as_ref(),
-                killed.as_ref(),
-                read_timeout,
-                exec_details.as_ref(),
-                scanner.next_page(),
-            )
-            .await
-            {
+            let page_res = {
+                let scope = super::ExecDetailsScope::new(exec_details.as_ref());
+                let fut = std::pin::pin!(scanner.next_page());
+                run_with_cancel_and_timeout(
+                    kill_cancel.as_ref(),
+                    killed.as_ref(),
+                    read_timeout,
+                    &scope,
+                    fut,
+                )
+                .await
+            };
+            let status = match page_res {
                 Ok(status) => status,
                 Err(err) => {
                     scanner.close();
@@ -1866,6 +1880,46 @@ mod tests {
         assert_eq!(
             KVSnapshot::resolve_resource_group_tag(&opts, &row_key),
             row_tag
+        );
+    }
+
+    #[test]
+    fn kv_snapshot_get_future_stays_within_jemalloc_tcache_budget() {
+        // jemalloc's default tcache_max is 32 KiB. Futures larger than 32 KiB bypass the
+        // thread-local cache on every `Box::pin` (`Snapshot::get` / `BatchGet`), hitting the
+        // central arena lock and regressing single-thread point-select latency. Cap at 16 KiB
+        // to leave ample headroom and catch accidental async-wrapper size multiplication early.
+        const MAX_FUTURE_BYTES: usize = 16 * 1024;
+
+        fn future_size_get<'a, F, Fut>(_: F) -> usize
+        where
+            F: FnOnce(&'a KVSnapshot, &'a Context, &'a [u8], &'a [GetOption]) -> Fut,
+            Fut: std::future::Future,
+        {
+            std::mem::size_of::<Fut>()
+        }
+
+        fn future_size_batch_get<'a, F, Fut>(_: F) -> usize
+        where
+            F: FnOnce(&'a KVSnapshot, &'a Context, &'a [Vec<u8>], &'a [BatchGetOption]) -> Fut,
+            Fut: std::future::Future,
+        {
+            std::mem::size_of::<Fut>()
+        }
+
+        let get_bytes = future_size_get(|snap, ctx, k, opts| snap.get(ctx, k, opts));
+        let batch_get_bytes =
+            future_size_batch_get(|snap, ctx, keys, opts| snap.batch_get(ctx, keys, opts));
+
+        assert!(
+            get_bytes <= MAX_FUTURE_BYTES,
+            "KVSnapshot::get future is {get_bytes} bytes, exceeding {MAX_FUTURE_BYTES} B guardrail \
+             (jemalloc tcache_max is 32 KiB)"
+        );
+        assert!(
+            batch_get_bytes <= MAX_FUTURE_BYTES,
+            "KVSnapshot::batch_get future is {batch_get_bytes} bytes, exceeding {MAX_FUTURE_BYTES} B \
+             guardrail (jemalloc tcache_max is 32 KiB)"
         );
     }
 }
