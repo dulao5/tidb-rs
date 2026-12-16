@@ -28,6 +28,7 @@ pub mod baseimpl;
 pub mod bindinfo;
 pub mod cardinality;
 pub mod core;
+pub mod funcdep;
 pub mod hint;
 pub mod logicalop;
 pub mod optimize;
