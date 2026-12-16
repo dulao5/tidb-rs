@@ -1,17 +1,21 @@
 //! go-file: pkg/store/helper/helper.go
 //!
-//! TiKV MVCC helper (`NewHelper` and `Helper.GetMvccByEncodedKeyWithTS`, D07.1 Part 2b).
+//! TiKV MVCC helper (`NewHelper`, `Helper.GetMvccByEncodedKey`, and
+//! `Helper.GetMvccByEncodedKeyWithTS`, D07.1 Part 2b + D08.9 MISC5b-2).
 //!
 //! Region routing, `RegionMiss` retries, single-lock resolution (`ForRead = false, Lite = true`),
 //! and low-resolution TSO caching are provided by `dulao5/client-rust` (`ADR 0008`, `CR-PR2`).
-//! The remaining PD-HTTP / HotRegion / `RegionFrameRange` / `GetMvccByEncodedKey` / TiFlash
-//! helpers in Go `helper.go` are deferred per `specs/D07.1-store/spec.md` §1.2 (Rule 11).
+//! The remaining PD-HTTP / HotRegion / `RegionFrameRange` / TiFlash helpers in Go `helper.go`
+//! are deferred per `specs/D07.1-store/spec.md` §1.2 (Rule 11).
 
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use tidb_base::{Error, errors, redact};
-use tidb_kv::kv::{MvccInfo, MvccWrite, MvccWriteType};
+use tidb_kv::kv::{
+    MvccGetByKeyResponse, MvccInfo, MvccInfoDetail, MvccLockDetail, MvccValueDetail, MvccWrite,
+    MvccWriteDetail, MvccWriteType,
+};
 use tikv_client::metrics::BackoffType;
 use tikv_client::proto::kvrpcpb;
 use tikv_client::{Backoff, TimestampExt};
@@ -244,6 +248,63 @@ impl Helper {
 
             return Ok(mvcc_resp);
         }
+    }
+
+    /// GetMvccByEncodedKey gets the MVCC value by the specific encoded key without lock resolution.
+    // go: Helper.GetMvccByEncodedKey L1
+    pub async fn get_mvcc_by_encoded_key(
+        &self,
+        encoded_key: &[u8],
+    ) -> Result<kvrpcpb::MvccGetByKeyResponse, Error> {
+        self.get_mvcc_by_encoded_key_with_ts(encoded_key, 0).await
+    }
+}
+
+/// Projects TiKV's protobuf [`kvrpcpb::MvccGetByKeyResponse`] into the pure-Rust
+/// [`MvccGetByKeyResponse`] DTO used by `TIDB_MVCC_INFO` via `tidb_kv::kv::MvccStorage`.
+// glue: projects kvrpcpb::MvccGetByKeyResponse to pure-Rust tidb_kv::kv::MvccGetByKeyResponse (N0 rank 5 boundary)
+pub(crate) fn project_mvcc_response(resp: kvrpcpb::MvccGetByKeyResponse) -> MvccGetByKeyResponse {
+    MvccGetByKeyResponse {
+        error: resp.error,
+        info: resp.info.map(|info| MvccInfoDetail {
+            lock: info.lock.map(|l| MvccLockDetail {
+                op: l.r#type,
+                start_ts: l.start_ts,
+                primary: l.primary,
+                short_value: l.short_value,
+                ttl: l.ttl,
+                for_update_ts: l.for_update_ts,
+                txn_size: l.txn_size,
+                use_async_commit: l.use_async_commit,
+                secondaries: l.secondaries,
+                rollback_ts: l.rollback_ts,
+                last_change_ts: l.last_change_ts,
+                versions_to_last_change: l.versions_to_last_change,
+            }),
+            writes: info
+                .writes
+                .into_iter()
+                .map(|w| MvccWriteDetail {
+                    op: w.r#type,
+                    start_ts: w.start_ts,
+                    commit_ts: w.commit_ts,
+                    short_value: w.short_value,
+                    has_overlapped_rollback: w.has_overlapped_rollback,
+                    has_gc_fence: w.has_gc_fence,
+                    gc_fence: w.gc_fence,
+                    last_change_ts: w.last_change_ts,
+                    versions_to_last_change: w.versions_to_last_change,
+                })
+                .collect(),
+            values: info
+                .values
+                .into_iter()
+                .map(|v| MvccValueDetail {
+                    start_ts: v.start_ts,
+                    value: v.value,
+                })
+                .collect(),
+        }),
     }
 }
 
@@ -703,5 +764,78 @@ mod tests {
         assert!(backend.seen_resolves.lock().is_empty());
         assert!(resp.info.as_ref().unwrap().lock.is_some());
         assert_eq!(resp.info.unwrap().writes[0].commit_ts, 60);
+    }
+
+    #[tokio::test]
+    async fn get_mvcc_by_encoded_key_skips_lock_resolution_and_projects_all_fields() {
+        let backend = MockBackend::new();
+        backend.push_mvcc(Ok(kvrpcpb::MvccGetByKeyResponse {
+            info: Some(kvrpcpb::MvccInfo {
+                lock: Some(kvrpcpb::MvccLock {
+                    r#type: kvrpcpb::Op::Lock as i32,
+                    start_ts: 101,
+                    primary: b"pk".to_vec(),
+                    short_value: b"sv".to_vec(),
+                    ttl: 3000,
+                    for_update_ts: 102,
+                    txn_size: 4,
+                    use_async_commit: true,
+                    secondaries: vec![b"s1".to_vec(), b"s2".to_vec()],
+                    rollback_ts: vec![99],
+                    last_change_ts: 88,
+                    versions_to_last_change: 2,
+                }),
+                writes: vec![kvrpcpb::MvccWrite {
+                    r#type: kvrpcpb::Op::Del as i32,
+                    start_ts: 50,
+                    commit_ts: 60,
+                    short_value: b"wv".to_vec(),
+                    has_overlapped_rollback: true,
+                    has_gc_fence: true,
+                    gc_fence: 70,
+                    last_change_ts: 40,
+                    versions_to_last_change: 3,
+                }],
+                values: vec![kvrpcpb::MvccValue {
+                    start_ts: 50,
+                    value: b"val".to_vec(),
+                }],
+            }),
+            ..Default::default()
+        }));
+
+        let helper = Helper::with_backend(backend.clone());
+        let resp = helper.get_mvcc_by_encoded_key(b"k_mvcc").await.unwrap();
+        assert!(
+            backend.seen_resolves.lock().is_empty(),
+            "GetMvccByEncodedKey must never resolve locks"
+        );
+        let projected = project_mvcc_response(resp);
+        let info = projected.info.unwrap();
+        let lock = info.lock.unwrap();
+        assert_eq!(lock.op, kvrpcpb::Op::Lock as i32);
+        assert_eq!(lock.start_ts, 101);
+        assert_eq!(lock.primary, b"pk");
+        assert_eq!(lock.short_value, b"sv");
+        assert_eq!(lock.ttl, 3000);
+        assert_eq!(lock.for_update_ts, 102);
+        assert_eq!(lock.txn_size, 4);
+        assert!(lock.use_async_commit);
+        assert_eq!(lock.secondaries, vec![b"s1".to_vec(), b"s2".to_vec()]);
+        assert_eq!(lock.rollback_ts, vec![99]);
+        assert_eq!(lock.last_change_ts, 88);
+        assert_eq!(lock.versions_to_last_change, 2);
+        let w = &info.writes[0];
+        assert_eq!(w.op, kvrpcpb::Op::Del as i32);
+        assert_eq!(w.start_ts, 50);
+        assert_eq!(w.commit_ts, 60);
+        assert_eq!(w.short_value, b"wv");
+        assert!(w.has_overlapped_rollback);
+        assert!(w.has_gc_fence);
+        assert_eq!(w.gc_fence, 70);
+        assert_eq!(w.last_change_ts, 40);
+        assert_eq!(w.versions_to_last_change, 3);
+        assert_eq!(info.values[0].start_ts, 50);
+        assert_eq!(info.values[0].value, b"val");
     }
 }

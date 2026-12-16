@@ -4194,6 +4194,7 @@ dependencies = [
  "aes",
  "criterion 0.5.1",
  "flate2",
+ "futures",
  "md-5",
  "parking_lot 0.12.5",
  "rand 0.8.8",
@@ -4212,8 +4213,10 @@ dependencies = [
  "tidb-model",
  "tidb-parser",
  "tidb-sessionctx",
+ "tidb-tablecodec",
  "tidb-types",
  "tikv-jemallocator",
+ "tokio",
  "zerocopy",
 ]
 
@@ -4385,6 +4388,7 @@ dependencies = [
  "protobuf",
  "tidb-base",
  "tidb-execdetails",
+ "tidb-memory",
  "tidb-sessionctx",
  "tidb-types",
  "tipb",

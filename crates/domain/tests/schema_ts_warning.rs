@@ -70,6 +70,39 @@ impl MvccStorage for StoreWithMvcc {
             .unwrap_or_default();
         Box::pin(async move { Ok(info) })
     }
+
+    fn get_mvcc_by_encoded_key<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+    ) -> KvFuture<'a, tidb_kv::kv::MvccGetByKeyResponse> {
+        Box::pin(async move {
+            let info = self.get_mvcc_by_encoded_key_with_ts(encoded_key, 0).await?;
+            Ok(tidb_kv::kv::MvccGetByKeyResponse {
+                error: String::new(),
+                info: Some(tidb_kv::kv::MvccInfoDetail {
+                    lock: None,
+                    writes: info
+                        .writes
+                        .into_iter()
+                        .map(|w| tidb_kv::kv::MvccWriteDetail {
+                            op: match w.write_type {
+                                MvccWriteType::Put => 0,
+                                MvccWriteType::Delete => 1,
+                                MvccWriteType::Lock => 2,
+                                MvccWriteType::Rollback => 3,
+                                MvccWriteType::Unknown(v) => v,
+                            },
+                            start_ts: w.start_ts,
+                            commit_ts: w.commit_ts,
+                            short_value: w.short_value,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    values: Vec::new(),
+                }),
+            })
+        })
+    }
 }
 
 impl Storage for StoreWithMvcc {

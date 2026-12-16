@@ -28,6 +28,11 @@ tidb-memory = { workspace = true }
 tidb-log = { workspace = true }
 # util/set Float64Key: the float64 hash set of IN (the miscellaneous functions, D08.9).
 tidb-kv = { workspace = true }
+# tablecodec.{IsIndexKey,IsTempIndexKey,IndexKey2TempIndexKey} for TIDB_MVCC_INFO (D08.9 MISC5b-2, rank 6).
+tidb-tablecodec = { workspace = true }
+# N3-safe sync bridge for TIDB_MVCC_INFO -> MvccStorage::get_mvcc_by_encoded_key (D08.9 MISC5b-2).
+futures = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 parking_lot = "0.12"
 # D08.9 MISC3a/3b encryption/hash/compression builtins (RustCrypto + OS CSPRNG + zlib).
 aes = "0.8"

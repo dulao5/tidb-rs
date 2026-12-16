@@ -274,6 +274,18 @@ pub static PORTED_FUNCTION_CLASSES: &[(&str, &(dyn FunctionClass + 'static))] = 
         &crate::builtin_info::TIDB_ENCODE_INDEX_KEY_CLASS,
     ),
     (ast::LastVal, &crate::builtin_info::LAST_VAL_CLASS),
+    (
+        ast::TiDBDecodePlan,
+        &crate::builtin_info::TIDB_DECODE_PLAN_CLASS,
+    ),
+    (
+        ast::TiDBDecodeBinaryPlan,
+        &crate::builtin_info::TIDB_DECODE_BINARY_PLAN_CLASS,
+    ),
+    (
+        ast::TiDBMVCCInfo,
+        &crate::builtin_info::TIDB_MVCC_INFO_CLASS,
+    ),
     (ast::Extract, &crate::builtin_time::EXTRACT_CLASS),
     (ast::AddDate, &crate::builtin_time::ADDDATE_CLASS),
     (ast::DateAdd, &crate::builtin_time::DATE_ADD_CLASS),

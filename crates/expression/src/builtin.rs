@@ -456,6 +456,7 @@ impl BuiltinFunc {
     // go: pkg/expression/builtin_info.go builtinTiDBEncodeRecordKeySig.RequiredOptionalEvalProps L1
     // go: pkg/expression/builtin_info.go builtinTiDBEncodeIndexKeySig.RequiredOptionalEvalProps L1
     // go: pkg/expression/builtin_info.go builtinLastValSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinTiDBMVCCInfoSig.RequiredOptionalEvalProps L1
     pub fn required_optional_eval_props(&self) -> OptionalEvalPropKeySet {
         use tidb_sessionctx::expropt::{
             AdvisoryLockPropReader, CurrentUserPropReader, DDLOwnerPropReader,
@@ -519,6 +520,10 @@ impl BuiltinFunc {
             "builtinLastValSig" => OptionalEvalPropKeySet(
                 SequenceOperatorPropReader.required_optional_eval_props().0
                     | SessionVarsPropReader.required_optional_eval_props().0
+                    | PrivilegeCheckerPropReader.required_optional_eval_props().0,
+            ),
+            "builtinTiDBMVCCInfoSig" => OptionalEvalPropKeySet(
+                KVStorePropReader.required_optional_eval_props().0
                     | PrivilegeCheckerPropReader.required_optional_eval_props().0,
             ),
             _ => OptionalEvalPropKeySet::default(),

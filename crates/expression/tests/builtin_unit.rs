@@ -7595,3 +7595,384 @@ fn misc5b1_pop_row_first_arg() {
     assert_eq!(sf.func_name.l, ast::RowFunc);
     assert_eq!(sf.get_args().len(), 2);
 }
+
+#[test]
+fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tidb_base::mysql::{SuperPriv, TypeUnspecified, TypeVarchar};
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::expression::{EvalState, Expr, ExprRef};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_kv::kv::{
+        Client, KvFuture, MvccGetByKeyResponse, MvccInfo, MvccInfoDetail, MvccLockDetail,
+        MvccStorage, MvccValueDetail, MvccWriteDetail, Snapshot, Storage, Transaction, TxnOption,
+    };
+    use tidb_kv::version::Version;
+    use tidb_sessionctx::exprctx::{OptPropKVStore, OptPropPrivilegeChecker};
+    use tidb_sessionctx::expropt::{
+        KVStorePropProvider, PrivilegeChecker, PrivilegeCheckerProvider,
+    };
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_types::datum::new_string_datum;
+    use tidb_types::field_type::new_field_type;
+
+    struct AllowSuper(bool);
+    impl PrivilegeChecker for AllowSuper {
+        fn request_verification(
+            &self,
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            priv_: tidb_base::mysql::PrivilegeType,
+        ) -> bool {
+            priv_ != SuperPriv || self.0
+        }
+        fn request_dynamic_verification(&self, _: &str, _: bool) -> bool {
+            true
+        }
+    }
+
+    struct MockMvccStore {
+        entries: HashMap<Vec<u8>, MvccGetByKeyResponse>,
+        calls: Mutex<Vec<Vec<u8>>>,
+    }
+    impl Storage for MockMvccStore {
+        fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            unimplemented!()
+        }
+        fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+            unimplemented!()
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            unimplemented!()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "mock-mvcc".to_owned()
+        }
+        fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+            unimplemented!()
+        }
+        fn name(&self) -> String {
+            "mock-mvcc".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mock-mvcc".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+        fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
+            Some(self)
+        }
+    }
+    impl MvccStorage for MockMvccStore {
+        fn get_mvcc_by_encoded_key_with_ts<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: u64,
+        ) -> KvFuture<'a, MvccInfo> {
+            unimplemented!()
+        }
+        fn get_mvcc_by_encoded_key<'a>(
+            &'a self,
+            encoded_key: &'a [u8],
+        ) -> KvFuture<'a, MvccGetByKeyResponse> {
+            self.calls.lock().unwrap().push(encoded_key.to_vec());
+            let resp = self
+                .entries
+                .get(encoded_key)
+                .cloned()
+                .unwrap_or(MvccGetByKeyResponse {
+                    error: String::new(),
+                    info: Some(MvccInfoDetail::default()),
+                });
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    // 1. Record key (uppercase hex preserved; Op::Put == 0 omitted, Op::Del == 1 emitted;
+    //    lock/write/value fields match Go kvrpcpb.pb.go JSON tags verbatim).
+    let rec_key = tidb_tablecodec::encode_record_key(
+        &tidb_tablecodec::gen_table_record_prefix(100),
+        &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(1)),
+    );
+    let rec_hex_upper: String = rec_key.iter().map(|b| format!("{b:02X}")).collect();
+
+    // 2. Non-temp index key + its temp index key counterpart.
+    let mut idx_key = tidb_tablecodec::gen_table_index_prefix(100).to_vec();
+    tidb_codec::encode_int(&mut idx_key, 2);
+    idx_key.extend_from_slice(&[0x01, 0x02]);
+    let idx_hex: String = idx_key.iter().map(|b| format!("{b:02x}")).collect();
+    let mut temp_idx_key = idx_key.clone();
+    tidb_tablecodec::index_key2_temp_index_key(&mut temp_idx_key);
+    let temp_idx_hex: String = temp_idx_key.iter().map(|b| format!("{b:02x}")).collect();
+
+    // 3. Second non-temp index key whose temp index key has empty MVCC info (must be omitted).
+    let mut idx_key_no_temp = tidb_tablecodec::gen_table_index_prefix(100).to_vec();
+    tidb_codec::encode_int(&mut idx_key_no_temp, 3);
+    idx_key_no_temp.extend_from_slice(&[0x03]);
+    let idx_hex_no_temp: String = idx_key_no_temp.iter().map(|b| format!("{b:02x}")).collect();
+
+    // 4. Third non-temp index key whose temp index key has ONLY a lock (no writes/values).
+    let mut idx_key_lock_only_temp = tidb_tablecodec::gen_table_index_prefix(100).to_vec();
+    tidb_codec::encode_int(&mut idx_key_lock_only_temp, 4);
+    idx_key_lock_only_temp.extend_from_slice(&[0x04]);
+    let idx_hex_lock_only: String = idx_key_lock_only_temp
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut temp_idx_key_lock_only = idx_key_lock_only_temp.clone();
+    tidb_tablecodec::index_key2_temp_index_key(&mut temp_idx_key_lock_only);
+    let temp_idx_hex_lock_only: String = temp_idx_key_lock_only
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let mut entries = HashMap::new();
+    entries.insert(
+        rec_key.as_ref().to_vec(),
+        MvccGetByKeyResponse {
+            error: String::new(),
+            info: Some(MvccInfoDetail {
+                lock: Some(MvccLockDetail {
+                    op: 2, // Op_Lock
+                    start_ts: 100,
+                    primary: b"pk".to_vec(),
+                    short_value: b"sv".to_vec(),
+                    ttl: 3000,
+                    for_update_ts: 101,
+                    txn_size: 2,
+                    use_async_commit: true,
+                    secondaries: vec![b"s1".to_vec()],
+                    rollback_ts: vec![88, 99],
+                    last_change_ts: 77,
+                    versions_to_last_change: 1,
+                }),
+                writes: vec![
+                    MvccWriteDetail {
+                        op: 0, // Op_Put -> MUST be omitted by omitempty!
+                        start_ts: 10,
+                        commit_ts: 20,
+                        short_value: b"abc".to_vec(),
+                        ..Default::default()
+                    },
+                    MvccWriteDetail {
+                        op: 1, // Op_Del -> MUST be emitted as 1
+                        start_ts: 30,
+                        commit_ts: 40,
+                        has_overlapped_rollback: true,
+                        has_gc_fence: true,
+                        gc_fence: 50,
+                        last_change_ts: 20,
+                        versions_to_last_change: 2,
+                        ..Default::default()
+                    },
+                ],
+                values: vec![MvccValueDetail {
+                    start_ts: 10,
+                    value: b"big".to_vec(),
+                }],
+            }),
+        },
+    );
+    entries.insert(
+        idx_key.clone(),
+        MvccGetByKeyResponse {
+            error: String::new(),
+            info: Some(MvccInfoDetail {
+                writes: vec![MvccWriteDetail {
+                    op: 0,
+                    start_ts: 11,
+                    commit_ts: 21,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        },
+    );
+    entries.insert(
+        temp_idx_key.clone(),
+        MvccGetByKeyResponse {
+            error: String::new(),
+            info: Some(MvccInfoDetail {
+                writes: vec![MvccWriteDetail {
+                    op: 0,
+                    start_ts: 12,
+                    commit_ts: 22,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        },
+    );
+    entries.insert(
+        temp_idx_key_lock_only.clone(),
+        MvccGetByKeyResponse {
+            error: String::new(),
+            info: Some(MvccInfoDetail {
+                lock: Some(MvccLockDetail {
+                    op: 2,
+                    start_ts: 55,
+                    primary: b"p".to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        },
+    );
+
+    let store = Arc::new(MockMvccStore {
+        entries,
+        calls: Mutex::new(Vec::new()),
+    });
+    let st_ref: Arc<dyn Storage> = store.clone();
+    let pc: Arc<dyn PrivilegeChecker> = Arc::new(AllowSuper(true));
+    let ev = es::new_eval_context(vec![es::with_optional_property(vec![
+        Arc::new(KVStorePropProvider(Arc::new(move || Arc::clone(&st_ref)))),
+        Arc::new(PrivilegeCheckerProvider(Arc::new(move || Arc::clone(&pc)))),
+    ])]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+
+    let eval_mvcc = |hex: &str| -> String {
+        let arg: ExprRef = Arc::new(Expr::Constant(Constant::new(
+            new_string_datum(hex.as_bytes().to_vec()),
+            new_field_type(TypeVarchar),
+        )));
+        let f = new_function_base(
+            &*ctx,
+            ast::TiDBMVCCInfo,
+            new_field_type(TypeUnspecified),
+            vec![arg],
+        )
+        .unwrap();
+        let Expr::ScalarFunction(sf) = &*f else {
+            panic!("expected ScalarFunction");
+        };
+        let props = sf.function.required_optional_eval_props();
+        assert!(props.contains(OptPropKVStore));
+        assert!(props.contains(OptPropPrivilegeChecker));
+        assert!(!f.vectorized());
+        let st = EvalState::default();
+        let out = f
+            .eval_string(&*ctx.get_static_eval_ctx(), &st, tidb_chunk::Row::default())
+            .unwrap()
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+
+    // Case 1: Record key exact JSON wire format matching Go kvrpcpb.pb.go.
+    let json_rec = eval_mvcc(&rec_hex_upper);
+    assert_eq!(
+        json_rec,
+        format!(
+            r#"[{{"key":"{rec_hex_upper}","mvcc":{{"info":{{"lock":{{"type":2,"start_ts":100,"primary":"cGs=","short_value":"c3Y=","ttl":3000,"for_update_ts":101,"txn_size":2,"use_async_commit":true,"secondaries":["czE="],"rollback_ts":[88,99],"last_change_ts":77,"versions_to_last_change":1}},"writes":[{{"start_ts":10,"commit_ts":20,"short_value":"YWJj"}},{{"type":1,"start_ts":30,"commit_ts":40,"has_overlapped_rollback":true,"has_gc_fence":true,"gc_fence":50,"last_change_ts":20,"versions_to_last_change":2}}],"values":[{{"start_ts":10,"value":"Ymln"}}]}}}}}}]"#
+        )
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 1);
+
+    // Case 2: Non-temp index key with non-empty temp index MVCC appends 2nd object.
+    store.calls.lock().unwrap().clear();
+    let json_idx = eval_mvcc(&idx_hex);
+    assert_eq!(
+        json_idx,
+        format!(
+            r#"[{{"key":"{idx_hex}","mvcc":{{"info":{{"writes":[{{"start_ts":11,"commit_ts":21}}]}}}}}},{{"key":"{temp_idx_hex}","mvcc":{{"info":{{"writes":[{{"start_ts":12,"commit_ts":22}}]}}}}}}]"#
+        )
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 2);
+
+    // Case 3: Non-temp index key with empty temp index MVCC omits 2nd object.
+    store.calls.lock().unwrap().clear();
+    let json_idx_no_temp = eval_mvcc(&idx_hex_no_temp);
+    assert_eq!(
+        json_idx_no_temp,
+        format!(r#"[{{"key":"{idx_hex_no_temp}","mvcc":{{"info":{{}}}}}}]"#)
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 2);
+
+    // Case 4: Already-temp index key does NOT perform a second lookup.
+    store.calls.lock().unwrap().clear();
+    let json_temp = eval_mvcc(&temp_idx_hex);
+    assert_eq!(
+        json_temp,
+        format!(
+            r#"[{{"key":"{temp_idx_hex}","mvcc":{{"info":{{"writes":[{{"start_ts":12,"commit_ts":22}}]}}}}}}]"#
+        )
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 1);
+
+    // Case 5: Lock-only temp index entry (no writes/values) still appends 2nd object.
+    store.calls.lock().unwrap().clear();
+    let json_lock_only = eval_mvcc(&idx_hex_lock_only);
+    assert_eq!(
+        json_lock_only,
+        format!(
+            r#"[{{"key":"{idx_hex_lock_only}","mvcc":{{"info":{{}}}}}},{{"key":"{temp_idx_hex_lock_only}","mvcc":{{"info":{{"lock":{{"type":2,"start_ts":55,"primary":"cA=="}}}}}}}}]"#
+        )
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 2);
+
+    // Case 6: Privilege checker granting EVERY privilege except SUPER must fail with 1227.
+    let st_ref_deny: Arc<dyn Storage> = store.clone();
+    let pc_no_super: Arc<dyn PrivilegeChecker> = Arc::new(AllowSuper(false));
+    let ev_deny = es::new_eval_context(vec![es::with_optional_property(vec![
+        Arc::new(KVStorePropProvider(Arc::new(move || {
+            Arc::clone(&st_ref_deny)
+        }))),
+        Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+            Arc::clone(&pc_no_super)
+        }))),
+    ])]);
+    let ctx_deny = es::new_expr_context(vec![es::with_eval_ctx(ev_deny)]);
+    let arg_deny: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(rec_hex_upper.as_bytes().to_vec()),
+        new_field_type(TypeVarchar),
+    )));
+    let f_deny = new_function_base(
+        &*ctx_deny,
+        ast::TiDBMVCCInfo,
+        new_field_type(TypeUnspecified),
+        vec![arg_deny],
+    )
+    .unwrap();
+    let deny_err = f_deny
+        .eval_string(
+            &*ctx_deny.get_static_eval_ctx(),
+            &EvalState::default(),
+            tidb_chunk::Row::default(),
+        )
+        .unwrap_err();
+    let deny_msg = deny_err.to_string();
+    assert!(
+        deny_msg.contains("1227") || deny_msg.contains("SUPER"),
+        "expected SUPER 1227 error, got: {deny_msg}"
+    );
+
+    // Case 7: Wrong argument count returns 1582 (ErrIncorrectParameterCount) instead of panicking (#1177).
+    let a1: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(b"74".to_vec()),
+        new_field_type(TypeVarchar),
+    )));
+    let a2: ExprRef = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(b"x".to_vec()),
+        new_field_type(TypeVarchar),
+    )));
+    let argc_err = new_function_base(
+        &*ctx,
+        ast::TiDBMVCCInfo,
+        new_field_type(TypeUnspecified),
+        vec![a1, a2],
+    )
+    .unwrap_err();
+    let argc_msg = argc_err.to_string();
+    assert!(
+        argc_msg.contains("1582") || argc_msg.contains("Incorrect parameter count"),
+        "expected 1582 ErrIncorrectParameterCount, got: {argc_msg}"
+    );
+}
