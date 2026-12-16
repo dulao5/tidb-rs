@@ -905,9 +905,62 @@ pub struct MvccInfo {
     pub writes: Vec<MvccWrite>,
 }
 
+/// Full pure-Rust projection of `kvrpcpb.MvccLock` for `TIDB_MVCC_INFO` (D08.9 MISC5b-2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccLockDetail {
+    pub op: i32,
+    pub start_ts: u64,
+    pub primary: Vec<u8>,
+    pub short_value: Vec<u8>,
+    pub ttl: u64,
+    pub for_update_ts: u64,
+    pub txn_size: u64,
+    pub use_async_commit: bool,
+    pub secondaries: Vec<Vec<u8>>,
+    pub rollback_ts: Vec<u64>,
+    pub last_change_ts: u64,
+    pub versions_to_last_change: u64,
+}
+
+/// Full pure-Rust projection of `kvrpcpb.MvccWrite` for `TIDB_MVCC_INFO` (D08.9 MISC5b-2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccWriteDetail {
+    pub op: i32,
+    pub start_ts: u64,
+    pub commit_ts: u64,
+    pub short_value: Vec<u8>,
+    pub has_overlapped_rollback: bool,
+    pub has_gc_fence: bool,
+    pub gc_fence: u64,
+    pub last_change_ts: u64,
+    pub versions_to_last_change: u64,
+}
+
+/// Full pure-Rust projection of `kvrpcpb.MvccValue` for `TIDB_MVCC_INFO` (D08.9 MISC5b-2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccValueDetail {
+    pub start_ts: u64,
+    pub value: Vec<u8>,
+}
+
+/// Full pure-Rust projection of `kvrpcpb.MvccInfo` for `TIDB_MVCC_INFO` (D08.9 MISC5b-2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccInfoDetail {
+    pub lock: Option<MvccLockDetail>,
+    pub writes: Vec<MvccWriteDetail>,
+    pub values: Vec<MvccValueDetail>,
+}
+
+/// Full pure-Rust projection of `kvrpcpb.MvccGetByKeyResponse` for `TIDB_MVCC_INFO` (D08.9 MISC5b-2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccGetByKeyResponse {
+    pub error: String,
+    pub info: Option<MvccInfoDetail>,
+}
+
 /// Narrow MVCC lookup interface exposed from [`Storage::mvcc_storage`] so lower-rank crates
-/// (`tidb-infoschema`, `tidb-domain`) can query TiKV MVCC metadata without depending on
-/// `tidb-store` or proto crates (`N0` `layers.toml`, `specs/D07.1-store/spec.md` §1.4).
+/// (`tidb-expression`, `tidb-infoschema`, `tidb-domain`) can query TiKV MVCC metadata without
+/// depending on `tidb-store` or proto crates (`N0` `layers.toml`, `specs/D07.1-store/spec.md` §1.4).
 pub trait MvccStorage: Send + Sync {
     // glue: N0 dependency inversion for store/helper Helper.GetMvccByEncodedKeyWithTS
     /// Returns the MVCC info for `encoded_key`, resolving any blocking lock at `start_ts`
@@ -917,6 +970,13 @@ pub trait MvccStorage: Send + Sync {
         encoded_key: &'a [u8],
         start_ts: u64,
     ) -> KvFuture<'a, MvccInfo>;
+
+    // glue: N0 dependency inversion for store/helper Helper.GetMvccByEncodedKey (D08.9 MISC5b-2)
+    /// Returns the full read-only MVCC response for `encoded_key` (`start_ts = 0`, no lock resolution).
+    fn get_mvcc_by_encoded_key<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+    ) -> KvFuture<'a, MvccGetByKeyResponse>;
 }
 
 /// A timestamp future (`oracle.Future`): waited once.

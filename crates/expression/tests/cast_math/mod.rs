@@ -141,6 +141,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // MISC5b-1 (Key Codec, LASTVAL & P1-2 PopRowFirstArg; D08.9 + D08.12),
         // `govec/domains/cast_zmisc5b1.go`.
         "misc5b1prop" => Some(misc5b1_prop(p)),
+        // MISC5b-2 (Plan Decode & TIDB_MVCC_INFO; D08.9 close-out),
+        // `govec/domains/cast_zmisc5b2.go`.
+        "misc5b2prop" => Some(misc5b2_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -2060,4 +2063,266 @@ fn misc5b1_prop_pop_row(p: &[Value]) -> Value {
         Ok(None) => json!({"is_nil": true}),
         Ok(Some(ret)) => json!({"is_nil": false, "dump": dump(&ret)}),
     }
+}
+
+// ============================================================================
+// MISC5b-2: Plan Decode (`TIDB_DECODE_PLAN`, `TIDB_DECODE_BINARY_PLAN`) & `TIDB_MVCC_INFO`
+// ============================================================================
+
+fn misc5b2_prop(p: &[Value]) -> Value {
+    match p[0].as_str().unwrap() {
+        "decode_plan" => misc5b2_prop_decode_plan(p),
+        "mvcc_info" => misc5b2_prop_mvcc_info(p),
+        other => panic!("misc5b2prop: unknown kind {other}"),
+    }
+}
+
+struct Misc5b2SuperPrivChecker {
+    allow_super: bool,
+}
+
+impl tidb_sessionctx::expropt::PrivilegeChecker for Misc5b2SuperPrivChecker {
+    fn request_verification(
+        &self,
+        _db: &str,
+        _table: &str,
+        _column: &str,
+        priv_: tidb_base::mysql::PrivilegeType,
+    ) -> bool {
+        if priv_ == tidb_base::mysql::SuperPriv {
+            self.allow_super
+        } else {
+            true
+        }
+    }
+
+    fn request_dynamic_verification(&self, _priv_name: &str, _grantable: bool) -> bool {
+        true
+    }
+}
+
+struct Misc5b2DummyKVStore;
+
+impl tidb_kv::kv::Storage for Misc5b2DummyKVStore {
+    fn begin<'a>(
+        &'a self,
+        _opts: &'a [tidb_kv::kv::TxnOption],
+    ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+        unimplemented!()
+    }
+    fn get_snapshot(&self, _ver: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+        unimplemented!()
+    }
+    fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+        unimplemented!()
+    }
+    fn close(&self) -> Result<(), tidb_base::Error> {
+        Ok(())
+    }
+    fn uuid(&self) -> String {
+        "dummy".to_owned()
+    }
+    fn current_version<'a>(
+        &'a self,
+        _txn_scope: &'a str,
+    ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+        unimplemented!()
+    }
+    fn name(&self) -> String {
+        "dummy".to_owned()
+    }
+    fn describe(&self) -> String {
+        "dummy".to_owned()
+    }
+    fn get_min_safe_ts(&self, _txn_scope: &str) -> u64 {
+        0
+    }
+}
+
+// p: ["decode_plan", funcName, argsIn, ctxIn, colsIn, rowsIn, doClone]
+fn misc5b2_prop_decode_plan(p: &[Value]) -> Value {
+    use tidb_base::errors;
+    use tidb_base::gostd::json::base64_std_decode;
+    use tidb_expression::builtin_info::swap_decode_binary_plan_hook;
+
+    let func_name = p[1].as_str().unwrap();
+    let do_clone = p[6].as_bool().unwrap();
+
+    let ctx_row = ctx_of_with(&p[3], Vec::new(), None);
+    let ctx_vec = ctx_of_with(&p[3], Vec::new(), None);
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[4], &p[5], &Value::Null);
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+
+    let mut e: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            match new_function(ctx_row.0.as_ref(), func_name, tp, args) {
+                Ok(ex) => {
+                    let d = dump(&ex);
+                    e = Some(ex);
+                    d
+                }
+                Err(err) => ex_err(&err),
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = e else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = e.as_ref() {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec = if do_clone {
+        let c = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+
+    // tidb-expression (rank 8) cannot depend on tidb-observe (rank 10); install a minimal
+    // test hook matching BinaryPlanDiscardedEncoded + Go base64/snappy error strings for the
+    // cast domain (full DecodePlan/DecodeBinaryPlan parity is verified in tidb-observe,
+    // tidb-planner, and live strict E2E).
+    let prev = swap_decode_binary_plan_hook(Some(Arc::new(|s: &str| {
+        let bytes = base64_std_decode(s.as_bytes())
+            .map_err(|pos| errors::new(format!("illegal base64 data at input byte {pos}")))?;
+        // Snappy-encoded `ExplainData { discarded_due_to_too_long: true }` (field 4 = varint 1: [0x20, 0x01],
+        // snappy literal of len 2: [0x02, 0x04, 0x20, 0x01]).
+        if bytes == [0x02, 0x04, 0x20, 0x01] {
+            return Ok("(plan discarded because too long)".to_owned());
+        }
+        Err(errors::new("snappy: corrupt input"))
+    })));
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row_v, vec_v) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    swap_decode_binary_plan_hook(prev);
+    m.insert("row".into(), row_v);
+    m.insert("vec".into(), vec_v);
+    Value::Object(m)
+}
+
+// p: ["mvcc_info", argsIn, ctxIn, colsIn, rowsIn, hasPriv, allowSuper, hasKVStore, doClone]
+fn misc5b2_prop_mvcc_info(p: &[Value]) -> Value {
+    use tidb_sessionctx::expropt::{
+        KVStorePropProvider, PrivilegeChecker, PrivilegeCheckerProvider,
+    };
+
+    let has_priv = p[5].as_bool().unwrap();
+    let allow_super = p[6].as_bool().unwrap();
+    let has_kv = p[7].as_bool().unwrap();
+    let do_clone = p[8].as_bool().unwrap();
+
+    let make_ctx = || {
+        let mut opts = Vec::new();
+        if has_priv {
+            let pc: Arc<dyn PrivilegeChecker> = Arc::new(Misc5b2SuperPrivChecker { allow_super });
+            opts.push(es::with_optional_property(vec![Arc::new(
+                PrivilegeCheckerProvider(Arc::new(move || Arc::clone(&pc))),
+            )]));
+        }
+        if has_kv {
+            let st: Arc<dyn tidb_kv::kv::Storage> = Arc::new(Misc5b2DummyKVStore);
+            opts.push(es::with_optional_property(vec![Arc::new(
+                KVStorePropProvider(Arc::new(move || Arc::clone(&st))),
+            )]));
+        }
+        ctx_of_with(&p[2], opts, None)
+    };
+
+    let ctx_row = make_ctx();
+    let ctx_vec = make_ctx();
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[3], &p[4], &Value::Null);
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+
+    let mut e: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = new_field_type(tidb_base::mysql::TypeUnspecified);
+            match new_function(
+                ctx_row.0.as_ref(),
+                tidb_expression::ast_funcs::TiDBMVCCInfo,
+                tp,
+                args,
+            ) {
+                Ok(ex) => {
+                    let d = dump(&ex);
+                    e = Some(ex);
+                    d
+                }
+                Err(err) => ex_err(&err),
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = e else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = e.as_ref() {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec = if do_clone {
+        let c = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row_v, vec_v) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    m.insert("row".into(), row_v);
+    m.insert("vec".into(), vec_v);
+    Value::Object(m)
 }

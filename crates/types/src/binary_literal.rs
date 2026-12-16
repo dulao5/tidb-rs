@@ -220,10 +220,11 @@ impl BitLiteral {
     }
 }
 
-/// `hex.DecodeString(s)` for an even-length `s`: the `hex.InvalidByteError` text
-/// (`encoding/hex: invalid byte: %#U`) for the first byte that is not a hex digit.
-// go-std: encoding/hex.DecodeString L2 (even length; ErrLength cannot occur)
-fn hex_decode_string(s: &[u8]) -> Result<Vec<u8>, Error> {
+/// `hex.DecodeString(s)`: the `hex.InvalidByteError` text (`encoding/hex: invalid byte: %#U`)
+/// for the first byte that is not a hex digit, or `encoding/hex: odd length hex string` if
+/// all bytes are valid hex digits and the length is odd.
+// go-std: encoding/hex.DecodeString L1
+pub fn hex_decode_string(s: &[u8]) -> Result<Vec<u8>, Error> {
     let val = |c: u8| -> Result<u8, Error> {
         match c {
             b'0'..=b'9' => Ok(c - b'0'),
@@ -236,11 +237,16 @@ fn hex_decode_string(s: &[u8]) -> Result<Vec<u8>, Error> {
         }
     };
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.chunks(2) {
+    let (pairs, rem) = s.as_chunks::<2>();
+    for &[p, q] in pairs {
         // Go checks the first byte of the pair before the second.
-        let hi = val(pair[0])?;
-        let lo = val(pair[1])?;
+        let hi = val(p)?;
+        let lo = val(q)?;
         out.push((hi << 4) | lo);
+    }
+    if let Some(&last) = rem.first() {
+        val(last)?;
+        return Err(Error::plain("encoding/hex: odd length hex string"));
     }
     Ok(out)
 }

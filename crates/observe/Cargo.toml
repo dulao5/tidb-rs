@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # kv.StoreType (plancodec.EncodeTaskTypeForNormalize).
 tidb-base = { workspace = true }
+# memory.FormatBytes (plancodec.DecodeBinaryPlan, D08.9 MISC5b-2).
+tidb-memory = { workspace = true }
 # The statements summary: the exec details it sums, the statement context and the options
 # (SessionVars hooks), the datums of its reader.
 parking_lot = "0.12"

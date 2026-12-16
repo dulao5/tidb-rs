@@ -10,22 +10,30 @@
 //!   `FORMAT_BYTES`, `FORMAT_NANO_TIME`, `BENCHMARK`, `TIDB_ENCODE_SQL_DIGEST`,
 //!   `TIDB_DECODE_SQL_DIGESTS`
 //! - `MISC5b-1`: `TIDB_DECODE_KEY`, `TIDB_ENCODE_RECORD_KEY`, `TIDB_ENCODE_INDEX_KEY`, `LASTVAL`
+//! - `MISC5b-2`: `TIDB_DECODE_PLAN`, `TIDB_DECODE_BINARY_PLAN`, `TIDB_MVCC_INFO`, plus
+//!   `go-exception: X` for write-path `NEXTVAL`/`SETVAL` (closes D08.9 679/679)
 #![allow(non_upper_case_globals)]
 
+use std::future::Future;
 use std::sync::{Arc, RwLock};
+use std::task::{Context as TaskContext, Poll};
 
 use tidb_base::Error;
 use tidb_base::dbterror::plannererrors;
+use tidb_base::errors;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::json as gojson;
-use tidb_base::mysql::{ProcessPriv, SelectPriv, UnsignedFlag};
+use tidb_base::mysql::{ProcessPriv, SelectPriv, SuperPriv, UnsignedFlag};
 use tidb_chunk::{Chunk, Column, Row};
+use tidb_kv::kv::{
+    MvccGetByKeyResponse, MvccInfoDetail, MvccLockDetail, MvccValueDetail, MvccWriteDetail,
+};
 use tidb_parser::types::{
     ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp,
 };
 use tidb_sessionctx::expropt::{
-    CurrentUserPropReader, DDLOwnerPropReader, InfoSchemaPropReader, MetaOnlyInfoSchemaRef,
-    PrivilegeChecker, PrivilegeCheckerPropReader, SQLExecutorPropReader,
+    CurrentUserPropReader, DDLOwnerPropReader, InfoSchemaPropReader, KVStorePropReader,
+    MetaOnlyInfoSchemaRef, PrivilegeChecker, PrivilegeCheckerPropReader, SQLExecutorPropReader,
     SequenceOperatorPropReader, SessionVarsPropReader,
 };
 use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
@@ -2272,3 +2280,523 @@ pub static builtinLastValSig: SigDesc = SigDesc {
     drivers: LAST_VAL_EVAL,
     args_fallback: ArgsFallback::None,
 };
+
+// ---------------------------------------------------------------------------
+// MISC5b-2: Plan Decode (`TIDB_DECODE_PLAN`, `TIDB_DECODE_BINARY_PLAN`),
+//           `TIDB_MVCC_INFO`, and `NEXTVAL`/`SETVAL` (`go-exception: X`)
+// ---------------------------------------------------------------------------
+
+/// Hook type for `plancodec.DecodePlan`, registered by `tidb-planner::core::expression_rewriter::register_expression_hooks`
+/// to respect N0 layering (`tidb-expression` rank 8 < `tidb-observe` rank 10).
+pub type DecodePlanFn = Arc<dyn Fn(&str) -> Result<Vec<u8>, Error> + Send + Sync>;
+
+/// Hook type for `plancodec.DecodeBinaryPlan`, registered by `tidb-planner::core::expression_rewriter::register_expression_hooks`.
+pub type DecodeBinaryPlanFn = Arc<dyn Fn(&str) -> Result<String, Error> + Send + Sync>;
+
+static DECODE_PLAN_HOOK: RwLock<Option<DecodePlanFn>> = RwLock::new(None);
+static DECODE_BINARY_PLAN_HOOK: RwLock<Option<DecodeBinaryPlanFn>> = RwLock::new(None);
+
+/// Registers the `TIDB_DECODE_PLAN` implementation (idempotent; first registration wins unless
+/// overridden via [`swap_decode_plan_hook`]).
+// glue: N0 dependency inversion for plancodec.DecodePlan (registered by tidb-planner)
+pub fn register_decode_plan_hook(f: DecodePlanFn) {
+    let mut slot = DECODE_PLAN_HOOK.write().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(f);
+    }
+}
+
+/// Replaces the `TIDB_DECODE_PLAN` hook and returns the previous one (for tests/govec).
+// glue: test/govec hook swapper for TIDB_DECODE_PLAN
+pub fn swap_decode_plan_hook(f: Option<DecodePlanFn>) -> Option<DecodePlanFn> {
+    std::mem::replace(
+        &mut *DECODE_PLAN_HOOK.write().unwrap_or_else(|e| e.into_inner()),
+        f,
+    )
+}
+
+/// Registers the `TIDB_DECODE_BINARY_PLAN` implementation (idempotent; first registration wins
+/// unless overridden via [`swap_decode_binary_plan_hook`]).
+// glue: N0 dependency inversion for plancodec.DecodeBinaryPlan (registered by tidb-planner)
+pub fn register_decode_binary_plan_hook(f: DecodeBinaryPlanFn) {
+    let mut slot = DECODE_BINARY_PLAN_HOOK
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(f);
+    }
+}
+
+/// Replaces the `TIDB_DECODE_BINARY_PLAN` hook and returns the previous one (for tests/govec).
+// glue: test/govec hook swapper for TIDB_DECODE_BINARY_PLAN
+pub fn swap_decode_binary_plan_hook(f: Option<DecodeBinaryPlanFn>) -> Option<DecodeBinaryPlanFn> {
+    std::mem::replace(
+        &mut *DECODE_BINARY_PLAN_HOOK
+            .write()
+            .unwrap_or_else(|e| e.into_inner()),
+        f,
+    )
+}
+
+/// `tidbDecodePlanFunctionClass`.
+#[derive(Debug)]
+pub struct TidbDecodePlanFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `tidb_decode_plan`.
+pub static TIDB_DECODE_PLAN_CLASS: TidbDecodePlanFunctionClass = TidbDecodePlanFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::TiDBDecodePlan,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+/// The function class of `tidb_decode_binary_plan`.
+pub static TIDB_DECODE_BINARY_PLAN_CLASS: TidbDecodePlanFunctionClass =
+    TidbDecodePlanFunctionClass {
+        base: BaseFunctionClass {
+            func_name: ast::TiDBDecodeBinaryPlan,
+            min_args: 1,
+            max_args: 1,
+        },
+    };
+
+impl FunctionClass for TidbDecodePlanFunctionClass {
+    // go: tidbDecodePlanFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        if self.base.func_name == ast::TiDBDecodePlan {
+            return Ok(bf.with_sig(&builtinTiDBDecodePlanSig));
+        } else if self.base.func_name == ast::TiDBDecodeBinaryPlan {
+            return Ok(bf.with_sig(&builtinTiDBDecodeBinaryPlanSig));
+        }
+        Err(errors::new("unknown decode plan function"))
+    }
+}
+
+// go: builtinTiDBDecodePlanSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTiDBDecodePlanSig.evalString L1
+#[eval_fn(String, lazy, novec)]
+pub fn tidb_decode_plan_eval(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(plan_bytes) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let Ok(plan_str) = std::str::from_utf8(&plan_bytes) else {
+        out.extend_from_slice(&plan_bytes);
+        return Ok(Some(()));
+    };
+    let hook = DECODE_PLAN_HOOK.read().unwrap().clone();
+    let decoded = match hook {
+        Some(f) => f(plan_str),
+        None if plan_str.is_empty() => Ok(Vec::new()),
+        None => Err(errors::new("decode_plan hook not registered")),
+    };
+    match decoded {
+        Ok(plan_tree) => out.extend_from_slice(&plan_tree),
+        Err(_) => out.extend_from_slice(&plan_bytes),
+    }
+    Ok(Some(()))
+}
+
+/// `builtinTiDBDecodePlanSig` (`pbCode = 0`, non-vectorized).
+pub static builtinTiDBDecodePlanSig: SigDesc = SigDesc {
+    name: "builtinTiDBDecodePlanSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: TIDB_DECODE_PLAN_EVAL,
+    args_fallback: ArgsFallback::None,
+};
+
+// go: builtinTiDBDecodeBinaryPlanSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTiDBDecodeBinaryPlanSig.evalString L1
+#[eval_fn(String, lazy, novec)]
+pub fn tidb_decode_binary_plan_eval(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(plan_bytes) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let hook = DECODE_BINARY_PLAN_HOOK.read().unwrap().clone();
+    let decoded = match std::str::from_utf8(&plan_bytes) {
+        Ok(plan_str) => match hook {
+            Some(f) => f(plan_str),
+            None => Err(errors::new("decode_binary_plan hook not registered")),
+        },
+        Err(_) => match gojson::base64_std_decode(&plan_bytes) {
+            Err(pos) => Err(errors::new(format!(
+                "illegal base64 data at input byte {pos}"
+            ))),
+            Ok(_) => Err(errors::new("snappy: corrupt input")),
+        },
+    };
+    match decoded {
+        Ok(plan_tree) => out.extend_from_slice(plan_tree.as_bytes()),
+        Err(err) => {
+            type_ctx(ctx).append_warning(err);
+        }
+    }
+    Ok(Some(()))
+}
+
+/// `builtinTiDBDecodeBinaryPlanSig` (`pbCode = 0`, non-vectorized).
+pub static builtinTiDBDecodeBinaryPlanSig: SigDesc = SigDesc {
+    name: "builtinTiDBDecodeBinaryPlanSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: TIDB_DECODE_BINARY_PLAN_EVAL,
+    args_fallback: ArgsFallback::None,
+};
+
+/// `tidbMVCCInfoFunctionClass`.
+#[derive(Debug)]
+pub struct TidbMvccInfoFunctionClass {
+    /// The embedded `baseFunctionClass`.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `tidb_mvcc_info`.
+pub static TIDB_MVCC_INFO_CLASS: TidbMvccInfoFunctionClass = TidbMvccInfoFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::TiDBMVCCInfo,
+        min_args: 1,
+        max_args: 1,
+    },
+};
+
+impl FunctionClass for TidbMvccInfoFunctionClass {
+    // go: tidbMVCCInfoFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let bf =
+            new_base_builtin_func_with_tp(ctx, self.base.func_name, args, ETString, &[ETString])?;
+        Ok(bf.with_sig(&builtinTiDBMVCCInfoSig))
+    }
+}
+
+/// N3-safe sync bridge for `MvccStorage::get_mvcc_by_encoded_key` called from sync `evalString`.
+// glue: N3 sync bridge for MvccStorage::get_mvcc_by_encoded_key
+fn run_mvcc_sync<F>(fut: F) -> Result<MvccGetByKeyResponse, Error>
+where
+    F: Future<Output = Result<MvccGetByKeyResponse, Error>>,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        Ok(_) => {
+            // CurrentThread (e.g. Topology::NoSteal or #[tokio::test]): poll once for ready
+            // test doubles without deadlocking the single runtime thread.
+            let waker = futures::task::noop_waker();
+            let mut cx = TaskContext::from_waker(&waker);
+            let mut fut = std::pin::pin!(fut);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => res,
+                Poll::Pending => Err(errors::new(
+                    "TIDB_MVCC_INFO cannot block on a current_thread tokio runtime",
+                )),
+            }
+        }
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| errors::new(format!("failed to create tokio runtime: {e}")))?;
+            rt.block_on(fut)
+        }
+    }
+}
+
+/// Serializes `[]*mvccInfoResult` matching Go `encoding/json.Marshal` of `kvrpcpb.MvccGetByKeyResponse`
+/// (`omitempty` on every protobuf field, integer `Op`, base64 `[]byte`, HTML escaping on strings).
+// glue: Go encoding/json.Marshal parity for []*mvccInfoResult (kvrpcpb.pb.go struct tags)
+fn marshal_mvcc_info_results(results: &[(&[u8], &MvccGetByKeyResponse)]) -> String {
+    // glue: Go omitempty u64 field writer
+    fn write_u64_field(out: &mut String, first: &mut bool, name: &str, v: u64) {
+        if v == 0 {
+            return;
+        }
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        out.push('"');
+        out.push_str(name);
+        out.push_str("\":");
+        out.push_str(&v.to_string());
+    }
+    // glue: Go omitempty i32 field writer
+    fn write_i32_field(out: &mut String, first: &mut bool, name: &str, v: i32) {
+        if v == 0 {
+            return;
+        }
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        out.push('"');
+        out.push_str(name);
+        out.push_str("\":");
+        out.push_str(&v.to_string());
+    }
+    // glue: Go omitempty bool field writer
+    fn write_bool_field(out: &mut String, first: &mut bool, name: &str, v: bool) {
+        if !v {
+            return;
+        }
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        out.push('"');
+        out.push_str(name);
+        out.push_str("\":true");
+    }
+    // glue: Go omitempty base64 []byte field writer
+    fn write_bytes_field(out: &mut String, first: &mut bool, name: &str, v: &[u8]) {
+        if v.is_empty() {
+            return;
+        }
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        out.push('"');
+        out.push_str(name);
+        out.push_str("\":\"");
+        out.push_str(&gojson::base64_std_encode(v));
+        out.push('"');
+    }
+    // glue: Go MvccLock JSON encoder
+    fn write_lock(out: &mut String, l: &MvccLockDetail) {
+        out.push('{');
+        let mut first = true;
+        write_i32_field(out, &mut first, "type", l.op);
+        write_u64_field(out, &mut first, "start_ts", l.start_ts);
+        write_bytes_field(out, &mut first, "primary", &l.primary);
+        write_bytes_field(out, &mut first, "short_value", &l.short_value);
+        write_u64_field(out, &mut first, "ttl", l.ttl);
+        write_u64_field(out, &mut first, "for_update_ts", l.for_update_ts);
+        write_u64_field(out, &mut first, "txn_size", l.txn_size);
+        write_bool_field(out, &mut first, "use_async_commit", l.use_async_commit);
+        if !l.secondaries.is_empty() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str("\"secondaries\":[");
+            for (i, sec) in l.secondaries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&gojson::base64_std_encode(sec));
+                out.push('"');
+            }
+            out.push(']');
+        }
+        if !l.rollback_ts.is_empty() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str("\"rollback_ts\":[");
+            for (i, ts) in l.rollback_ts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&ts.to_string());
+            }
+            out.push(']');
+        }
+        write_u64_field(out, &mut first, "last_change_ts", l.last_change_ts);
+        write_u64_field(
+            out,
+            &mut first,
+            "versions_to_last_change",
+            l.versions_to_last_change,
+        );
+        out.push('}');
+    }
+    // glue: Go MvccWrite JSON encoder
+    fn write_write(out: &mut String, w: &MvccWriteDetail) {
+        out.push('{');
+        let mut first = true;
+        write_i32_field(out, &mut first, "type", w.op);
+        write_u64_field(out, &mut first, "start_ts", w.start_ts);
+        write_u64_field(out, &mut first, "commit_ts", w.commit_ts);
+        write_bytes_field(out, &mut first, "short_value", &w.short_value);
+        write_bool_field(
+            out,
+            &mut first,
+            "has_overlapped_rollback",
+            w.has_overlapped_rollback,
+        );
+        write_bool_field(out, &mut first, "has_gc_fence", w.has_gc_fence);
+        write_u64_field(out, &mut first, "gc_fence", w.gc_fence);
+        write_u64_field(out, &mut first, "last_change_ts", w.last_change_ts);
+        write_u64_field(
+            out,
+            &mut first,
+            "versions_to_last_change",
+            w.versions_to_last_change,
+        );
+        out.push('}');
+    }
+    // glue: Go MvccValue JSON encoder
+    fn write_value(out: &mut String, v: &MvccValueDetail) {
+        out.push('{');
+        let mut first = true;
+        write_u64_field(out, &mut first, "start_ts", v.start_ts);
+        write_bytes_field(out, &mut first, "value", &v.value);
+        out.push('}');
+    }
+    // glue: Go MvccInfo JSON encoder
+    fn write_info(out: &mut String, info: &MvccInfoDetail) {
+        out.push('{');
+        let mut first = true;
+        if let Some(lock) = &info.lock {
+            first = false;
+            out.push_str("\"lock\":");
+            write_lock(out, lock);
+        }
+        if !info.writes.is_empty() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str("\"writes\":[");
+            for (i, w) in info.writes.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_write(out, w);
+            }
+            out.push(']');
+        }
+        if !info.values.is_empty() {
+            if !first {
+                out.push(',');
+            }
+            out.push_str("\"values\":[");
+            for (i, v) in info.values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(out, v);
+            }
+            out.push(']');
+        }
+        out.push('}');
+    }
+
+    let mut out = String::from("[");
+    for (idx, (key, resp)) in results.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"key\":");
+        gojson::append_go_string(&mut out, key);
+        out.push_str(",\"mvcc\":{");
+        let mut first = true;
+        if !resp.error.is_empty() {
+            first = false;
+            out.push_str("\"error\":");
+            gojson::append_go_string(&mut out, resp.error.as_bytes());
+        }
+        if let Some(info) = &resp.info {
+            if !first {
+                out.push(',');
+            }
+            out.push_str("\"info\":");
+            write_info(&mut out, info);
+        }
+        out.push_str("}}");
+    }
+    out.push(']');
+    out
+}
+
+// go: builtinTiDBMVCCInfoSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinTiDBMVCCInfoSig.evalString L1
+// go: pkg/expression/builtin_info_vec.go builtinTiDBMVCCInfoSig.vectorized L1
+// go: pkg/expression/builtin_info_vec.go builtinTiDBMVCCInfoSig.vecEvalString L2 (Go returns not implemented; non-vectorized)
+#[eval_fn(String, lazy, novec)]
+pub fn tidb_mvcc_info_eval(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let priv_checker = PrivilegeCheckerPropReader.get_privilege_checker(ctx)?;
+    if !priv_checker.request_verification("", "", "", SuperPriv) {
+        return Err(
+            plannererrors::ErrSpecificAccessDenied.gen_with_stack_by_args(vec![Arg::from("SUPER")])
+        );
+    }
+    let Some(s_bytes) = args.string(ctx, 0)? else {
+        return Ok(None);
+    };
+    let mut encoded_key = tidb_types::binary_literal::hex_decode_string(&s_bytes)?;
+    let store = KVStorePropReader.get_kv_store(ctx)?;
+    let Some(mvcc_store) = store.mvcc_storage() else {
+        return Err(errors::new("storage is not a helper.Storage"));
+    };
+    let resp = run_mvcc_sync(mvcc_store.get_mvcc_by_encoded_key(&encoded_key))?;
+    let mut entries: Vec<(Vec<u8>, MvccGetByKeyResponse)> = vec![(s_bytes.into_owned(), resp)];
+    if tidb_tablecodec::is_index_key(&encoded_key)
+        && encoded_key.len() >= 19
+        && !tidb_tablecodec::is_temp_index_key(&encoded_key)
+    {
+        tidb_tablecodec::index_key2_temp_index_key(&mut encoded_key);
+        let hex_bytes = hex_encode_lower(&encoded_key);
+        let res = run_mvcc_sync(mvcc_store.get_mvcc_by_encoded_key(&encoded_key))?;
+        if let Some(info) = &res.info
+            && (!info.writes.is_empty() || !info.values.is_empty() || info.lock.is_some())
+        {
+            entries.push((hex_bytes, res));
+        }
+    }
+    let refs: Vec<(&[u8], &MvccGetByKeyResponse)> =
+        entries.iter().map(|(k, r)| (k.as_slice(), r)).collect();
+    out.extend_from_slice(marshal_mvcc_info_results(&refs).as_bytes());
+    Ok(Some(()))
+}
+
+/// `builtinTiDBMVCCInfoSig` (`pbCode = 0`, non-vectorized).
+pub static builtinTiDBMVCCInfoSig: SigDesc = SigDesc {
+    name: "builtinTiDBMVCCInfoSig",
+    pb_code: 0,
+    vectorized: false,
+    drivers: TIDB_MVCC_INFO_EVAL,
+    args_fallback: ArgsFallback::None,
+};
+
+// go-exception: X nextValFunctionClass.getFunction (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X builtinNextValSig.RequiredOptionalEvalProps (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X builtinNextValSig.Clone (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X builtinNextValSig.evalInt (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X setValFunctionClass.getFunction (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X builtinSetValSig.RequiredOptionalEvalProps (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X builtinSetValSig.Clone (write path: mutates TiKV sequence allocator, excluded from read-only stage)
+// go-exception: X builtinSetValSig.evalInt (write path: mutates TiKV sequence allocator, excluded from read-only stage)

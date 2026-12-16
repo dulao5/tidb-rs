@@ -8,8 +8,8 @@
 //!
 //! `BinaryPlanDiscardedEncoded` marks a binary plan the statements summary discards.
 //!
-//! Not ported: `DecodeNormalizedPlan` and `DecodeBinaryPlan` (no caller on the new stack: the
-//! statements summary's `BINARY_PLAN` column is the encoded string).
+//! Not ported: `DecodeNormalizedPlan` (no caller on the new stack).
+//! `DecodeBinaryPlan` lives in [`super::binary_plan_decode`].
 //! The pooled `planDecoder` is not kept (M-POOL): each `DecodePlan` call owns its decoder.
 
 // Constants keep their Go names (mapping rule M-GONAME).
@@ -40,7 +40,7 @@ const separator: char = '\t';
 
 /// PlanDiscardedEncoded indicates the discard plan because it is too long
 pub const PlanDiscardedEncoded: &str = "[discard]";
-const planDiscardedDecoded: &str = "(plan discarded because too long)";
+pub(super) const planDiscardedDecoded: &str = "(plan discarded because too long)";
 
 /// BinaryPlanDiscardedEncoded is a special binary plan that represents it's discarded because of too long.
 pub static BinaryPlanDiscardedEncoded: LazyLock<String> = LazyLock::new(|| {
@@ -505,7 +505,7 @@ pub fn compress(input: &[u8]) -> String {
 
 /// The errors are the texts of Go's `base64.CorruptInputError` and the snappy errors.
 // go: decompress L1
-fn decompress(str: &str) -> Result<Vec<u8>, Error> {
+pub(super) fn decompress(str: &str) -> Result<Vec<u8>, Error> {
     let decode_bytes = base64_std_decode(str.as_bytes())
         .map_err(|pos| errors::new(format!("illegal base64 data at input byte {pos}")))?;
     snappy::decode(&decode_bytes).map_err(errors::new)

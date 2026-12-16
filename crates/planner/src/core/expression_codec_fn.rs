@@ -1202,4 +1202,47 @@ mod tests {
             (")(", "")
         );
     }
+
+    #[test]
+    fn register_expression_hooks_wires_real_plan_and_binary_plan_decoders() {
+        use tidb_base::mysql::{TypeUnspecified, TypeVarchar};
+        use tidb_expression::ast_funcs as ast;
+        use tidb_expression::constant::Constant;
+        use tidb_expression::expression::{EvalState, Expr, ExprRef};
+        use tidb_expression::scalar_function::new_function_base;
+        use tidb_observe::plancodec::codec::{BinaryPlanDiscardedEncoded, PlanDiscardedEncoded};
+        use tidb_sessionctx::exprstatic as es;
+        use tidb_types::datum::new_string_datum;
+        use tidb_types::field_type::new_field_type;
+
+        crate::core::expression_rewriter::register_expression_hooks();
+        let ctx = es::new_expr_context(vec![]);
+        let eval_s = |fn_name: &str, arg: &str| -> String {
+            let a: ExprRef = Arc::new(Expr::Constant(Constant::new(
+                new_string_datum(arg.as_bytes().to_vec()),
+                new_field_type(TypeVarchar),
+            )));
+            let f = new_function_base(&*ctx, fn_name, new_field_type(TypeUnspecified), vec![a])
+                .unwrap();
+            let st = EvalState::default();
+            let out = f
+                .eval_string(&*ctx.get_static_eval_ctx(), &st, tidb_chunk::Row::default())
+                .unwrap()
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(
+            eval_s(ast::TiDBDecodePlan, PlanDiscardedEncoded),
+            "(plan discarded because too long)"
+        );
+        assert_eq!(eval_s(ast::TiDBDecodePlan, "bad-plan"), "bad-plan");
+        assert_eq!(
+            eval_s(ast::TiDBDecodeBinaryPlan, &BinaryPlanDiscardedEncoded),
+            "(plan discarded because too long)"
+        );
+        let warn_before = ctx.get_static_eval_ctx().warning_count();
+        assert_eq!(eval_s(ast::TiDBDecodeBinaryPlan, "not-base64!"), "");
+        assert_eq!(ctx.get_static_eval_ctx().warning_count(), warn_before + 1);
+    }
 }

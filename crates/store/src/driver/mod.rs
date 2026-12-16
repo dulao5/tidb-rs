@@ -852,6 +852,19 @@ impl MvccStorage for TikvStore {
             Ok(helper::project_mvcc_info(resp.info.unwrap_or_default()))
         })
     }
+
+    // glue: delegates tidb_kv::kv::MvccStorage to store/helper Helper.GetMvccByEncodedKey (D08.9 MISC5b-2)
+    fn get_mvcc_by_encoded_key<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+    ) -> KvFuture<'a, tidb_kv::kv::MvccGetByKeyResponse> {
+        Box::pin(async move {
+            let resp = helper::new_helper(self)
+                .get_mvcc_by_encoded_key(encoded_key)
+                .await?;
+            Ok(helper::project_mvcc_response(resp))
+        })
+    }
 }
 
 #[cfg(test)]
