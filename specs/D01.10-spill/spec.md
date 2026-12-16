@@ -1,6 +1,6 @@
 # D01.10 会话内存追踪接线、落盘容器与算子落盘（spec）
 
-状态：待评审（`2026-12-16`）。审阅人：Lucky（`du-lucky-agent`）；协调人批准（`CLAUDE.md` Rule 20，涉及跨 `tidb-memory`、`tidb-chunk`、`tidb-executor`、`tidb-session`、`poc-server` 架构边界、并发模型 `N3`（异步并发运行时例外）/ 内存模型 `A1`（按实际分配记账与动作链例外）与临时偏差裁定 `R51`（HashJoin v1 内存超限暂不落盘返回 `8175`）/ `R55`（MergeJoin 内表超限暂不落盘返回 `8175`）/ `R64`（CTE 存储超限暂不落盘返回 `8175`）回收）：待 Maya 确认后开工。关联 issue：`#344`（会话内存追踪与落盘）、`#605`（`GROUP BY` 超内存配额返回 `8175`）、`#609`（B2 底层 `SpillFile` 流解耦架构决议）。
+状态：待 Lucky 审阅（`2026-12-16`，Maya 已确认 §6.3 全部 4 项设计决定并挂自动合并）。审阅人：Lucky（`du-lucky-agent`）；协调人批准（`CLAUDE.md` Rule 20，涉及跨 `tidb-memory`、`tidb-chunk`、`tidb-executor`、`tidb-session`、`poc-server` 架构边界、并发模型 `N3`（异步并发运行时例外）/ 内存模型 `A1`（按实际分配记账与动作链例外）与临时偏差裁定 `R51`（HashJoin v1 内存超限暂不落盘返回 `8175`）/ `R55`（MergeJoin 内表超限暂不落盘返回 `8175`）/ `R64`（CTE 存储超限暂不落盘返回 `8175`）回收）：Maya 已确认（详见 §6.3「维护者已定」与同目录 [tasks.md](./tasks.md)）。关联 issue：`#344`（会话内存追踪与落盘）、`#605`（`GROUP BY` 超内存配额返回 `8175`）、`#609`（B2 底层 `SpillFile` 流解耦架构决议）。
 
 所属 crate：`tidb-base`、`tidb-memory`、`tidb-chunk`、`tidb-sessionctx`、`tidb-executor`、`tidb-session`、`poc-server`（以及可选后续 Part 9 涉及的 `tidb-server`；并在 `crates/poc/session` 路由器白名单同步已有会话参数）。
 
@@ -171,10 +171,10 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 2. **磁盘容量探测（`tidb-memory::sys_storage`，对齐 Go `pkg/util/sys/storage/sys_posix.go`）**：
    - 调用 `nix::sys::statvfs::statvfs(path)` 计算 `stat.blocks_available() as u64 * stat.fragment_size() as u64`（等价 Go `Bavail * uint64(Bsize)`，Unix 下返回非特权用户可用字节容量；Windows 保留 `fs2`/标准 API 占位或 `cfg(unix)` / `cfg(not(unix))` 编译全覆盖）。
 3. **`poc-server`（`crates/poc/server/src/main.rs`）**：
-   - 新增 CLI 参数（`Args` 结构体，并遵循 `is_cli` 覆盖配置文件优先级）：
-     - `--temp-dir`（别名/兼容 Go `--temp-dir`，影响默认临时路径基底，参见 `crates/base/src/config/mod.rs:292` `update_temp_storage_path()`）
-     - `--tmp-storage-path`（覆写 `cfg.temp_storage_path` 后再经 `update_temp_storage_path()` 规范化）
-     - `--tmp-storage-quota`（覆写 `cfg.temp_storage_quota`）
+   - 新增 CLI 参数（`Args` 结构体，并遵循 `is_cli` 覆盖配置文件优先级；核实 Go `cmd/tidb-server/main.go:218,551-553` 与 `crates/base/src/config/types_gen.rs:27-29`：`temp_dir` 与 `temp_storage_path` 在 Go 中是两个独立配置项，互不为别名）：
+     - `--temp-dir`（精确对齐 Go `cmd/tidb-server/main.go:218,551-553`，仅覆写 `cfg.temp_dir`，默认 `"/tmp/tidb"`，与 OOM 落盘目录无关）
+     - `--tmp-storage-path`（与 Go TOML 配置项 `tmp-storage-path` 同名，仅覆写 `cfg.temp_storage_path` 后再经 `update_temp_storage_path()` 规范化）
+     - `--tmp-storage-quota`（与 Go TOML 配置项 `tmp-storage-quota` 同名，仅覆写 `cfg.temp_storage_quota`）
    - 若 `EnableTmpStorageOnOOM.load(SeqCst)` 为真：在配置确定后、`printInfo()` 之前调用 `cfg.update_temp_storage_path()`、`disk::initialize_temp_dir()`（失败则 `log_fatal!` + exit）和 `check_temp_storage_quota()`（若 `cfg.temp_storage_quota >= 0` 且 `capacity_byte < cfg.temp_storage_quota as u64`，使用 Go `cmd/tidb-server/main.go:362` 精确格式化文本 `log_fatal!` 并退出）。
    - 启动后端组件时调用 `GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(tidb_cfg.temp_storage_quota)`。
    - 在优雅停机/信号处理器清理路径调用 `tidb_memory::disk::cleanup()`。
@@ -516,22 +516,23 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 | `docs/testing/rulings_pushdown.tsv` | 删除第 78、82、90 行对 `R51`、`R55`、`R64` 的登记 | 随 **Part 8** 同步删除 |
 | `docs/architecture/engineering.md` | 删除 §7.1（`L129`）`R51/R55/R64` 行，更新 §7.3（`L149` 落盘状态改为已完成）与 §9.4 第 4 条（`L199`） | 随 **Part 8** 同步更新 |
 | `docs/compatibility.md` | 将第 90 行（`CursorRowContainer`）文本中的 `chunk.ListInDisk` 更正为 Go 实际使用的 `chunk.RowContainer` + `chunk.NewRowContainerReader`；若实施可选 Part 9，则在 Part 9 合并后删除第 90 行兼容差距条目 | 文档勘误可随 Part 4；条目删除随可选 Part 9 |
-| GitHub Issue `#344` 与 `#605` | `#605` 已在本 PR 前通过 `precheck.rs` 与 `issue_605_group_by_mem_quota_query_returns_8175` 核实关闭（仅留 `WITH ROLLUP` 见总表）；`#344` 在 Part 8 合入后关闭并清理 `agg_hash_executor.rs` / `sort.rs` / `topn.rs` 内旧注释 | Part 2/5a/5b/7/8 随各 Part 渐进清理；`#344` 于 Part 8 后关闭 |
+| GitHub Issue `#344` 与 `#605` | `#605` 已在本 PR 前通过 `precheck.rs` 与 `issue_605_group_by_mem_quota_query_returns_8175` 核实关闭（仅留 `WITH ROLLUP` 见总表）；`#344` 在主线 A（Part 8）与主线 B（Part 7）全部合入、21/21 桩归零后关闭并清理旧注释 | Part 2/5a/5b/7/8 随各 Part 渐进清理；`#344` 于主线 A/B 均收口后关闭 |
 | `tidb-rs-tracker` | 每个 Part 合并前按 `CLAUDE.md` Rule 3 运行 `parts.py scan --write` 与 `check_stub_ratchet.py --write`，并补全早期已移植但漏登记的符号（`topn.rs` 4 个 `*ForTest`、`sort_partition.rs` `numRowInMemoryForTest`、`hash_join_v1` 的 `GetNullBucketRows` + 3 个 NAAJ 方法、`cte.rs`/`cteutil.rs` 已移植部分），最终使 `D01.10`（100/100）、`D01.7`（330/330）、`D12.3`（100/100）、`D12.4`（663/663）、`D12.8`（12/12）等全数收敛并更新 `blocks_done.tsv` | 按 Part 伴随提交 |
 
-### 6.3 待决项与评审确认建议
+### 6.3 维护者已定（Maya `2026-12-16` 确认，见 `tasks.md`）
 
-1. **`D12.4` §8 第 2 条：无序列化实现的聚合函数在并行 HashAgg 落盘时的安全/正确性问题（需 Lucky / Maya / 负责人确认）**
-   - **事实**：`VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`（非 DISTINCT）、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE` 以及 `VECTOR` 类型的 `FIRST_ROW`/`MAX`/`MIN` 在 Go `pkg/executor/builder.go` 允许走并行 `HashAgg`，但它们在 `pkg/executor/aggfuncs/aggfuncs.go:230-235` 仅继承了 `baseAggFunc` 空序列化实现：落盘时列长度为 0（`agg_hash_partial_worker.go` 跳过写入），恢复时 `DeserializePartialResult` 返回 `nil` 导致 `agg_spill.go:301,315` 下标越界 panic（若在 `v8.5.8` 复现且属于正确性/panic 问题，符合宪章第九条第 3 款审查范围）。
-   - **推荐方案（Option A）**：在 **Part 7** 动手前先在本地 Go `v8.5.8` 上按高基数 + 低 `tidb_mem_quota_query` + `tidb_enable_parallel_hashagg_spill=ON` 实测复现并开英文 issue；按宪章第九条第 3 款由协调人/审阅人确认后，Rust 在 `init_for_parallel_exec` 检测若存在未实现序列化的 `PartialAggFunc`，**禁止挂接 `ParallelAggSpillDiskAction`（保留硬限额 `8175` 保护而不写盘损坏/越界）**，或在确认需要全支持时再为这几类补齐序列器。
-2. **`poc-server` CLI 参数命名对齐（需 Lucky 确认）**
-   - **事实**：Go `cmd/tidb-server/main.go:218` 仅暴露了 `--temp-dir`（改变默认路径基底），而未把 `tmp-storage-path` / `tmp-storage-quota` 暴露为 CLI 参数（仅通过 TOML 配置读取）；但 `tidb-rs` 的 E2E 测试往往直接通过 CLI 启动隔离端口进程。
-   - **推荐方案**：同时保留 Go 兼容的 `--temp-dir`，并在 `crates/poc/server/src/main.rs` 新增 `--tmp-storage-path` 与 `--tmp-storage-quota` CLI 参数，默认不传时完全继承 TOML / `Defaults` 逻辑，兼顾 Go 兼容与多实例测试便利。
-3. **`pkg/util/serialization`（`D00.3` 49 个函数）放入 `tidb-chunk`（需 Lucky 确认）**
-   - **事实**：`serialization` 依赖 `tidb-types` 与 `chunk::Column`（`deserialization_util.go:33`）。放入 `tidb-chunk`（rank 3）完全遵守 `N0` 最低层放置原则，比放在 `tidb-executor`（rank 14）更具复用性（后续 `HashJoinV2` 也可共用）。
-   - **推荐方案**：放在 `tidb-chunk::serialization`。
-4. **可选 Part 9（`CursorRowContainer`，`D03.1`）排期（需 Lucky / Maya 确认）**
-   - **推荐方案**：Part 1–8 主线全部以现有块清零全部 `21/21`（`28/28`）`D01.10` 桩并回收 `R51`/`R55`/`R64`；Part 9 作为独立增量 PR 在主线收口后推进。
+1. **`D12.4` §8 第 2 条：无序列化实现的聚合函数在并行 HashAgg 落盘时的处理（已定）**
+   - **事实**：`VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`（非 DISTINCT）、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE` 以及 `VECTOR` 类型的 `FIRST_ROW`/`MAX`/`MIN` 在 Go `pkg/executor/builder.go` 允许走并行 `HashAgg`，但它们在 `pkg/executor/aggfuncs/aggfuncs.go:230-235` 仅继承了 `baseAggFunc` 空序列化实现：落盘时列长度为 0（`agg_hash_partial_worker.go` 跳过写入），恢复时 `DeserializePartialResult` 返回 `nil` 导致 `agg_spill.go:301,315` 下标越界 panic。
+   - **结论**：在 **Part 7** 开工前先在本地 Go `v8.5.8` 上实测复现。若确实复现 panic 或结果错误，开英文 issue 并按宪章第九条第 3 款走 ruling，对包含未实现序列化器的聚合函数关闭并行落盘（退回非落盘路径或走硬限额 `8175`，以 Go 不 panic 时的行为为准）；若复现不了，则与 Go 完全对齐。
+2. **`poc-server` CLI 参数（已定）**
+   - **核实结果**：Go `cmd/tidb-server/main.go:218,551-553` 的 `--temp-dir` 写的是独立字段 `cfg.TempDir`（默认 `"/tmp/tidb"`），与 OOM 落盘字段 `cfg.TempStoragePath`（TOML `tmp-storage-path`）**不是同一含义**，不设别名。
+   - **结论**：保留 `--temp-dir` 绑定 `cfg.temp_dir`（精确对齐 Go）；新增 `--tmp-storage-path` 与 `--tmp-storage-quota` 分别绑定 `cfg.temp_storage_path` 与 `cfg.temp_storage_quota`（与 Go TOML 配置项同名），不传时继承 TOML / `Defaults`。
+3. **`pkg/util/serialization`（`D00.3` 49 个函数）放入 `tidb-chunk`（已定）**
+   - **结论**：放在 `tidb-chunk::serialization`（rank 3），满足 `N0` 最低层放置原则，可供后续 `HashJoinV2` 复用。
+4. **排期与分轨（已定，详见 [tasks.md](./tasks.md)）**
+   - **主线 A（不依赖 211 个序列化函数，优先合并）**：`Part 1 -> Part 2 / Part 3 -> Part 4 -> Part 5a -> Part 5b -> Part 8`，让单线程 `HashAgg`、`Sort`、`TopN`、`HashJoinV1`、`MergeJoin`、`CTE` 落盘及 `R51`/`R55`/`R64` 回收先行合入，无需等待并行 `HashAgg` 序列化前置。
+   - **主线 B（211 个序列化前置 + 并行 `HashAgg` 落盘）**：`Part 6a -> Part 6b -> Part 7`（`D00.3` `serialization` 49 + `D12.4` Part S 162 + `D12.3` Part C 15）。
+   - **可选后续主线 C（Part 9，`CursorRowContainer`，`D03.1`）**：放到主线 A/B 收口之后单独开 PR 实施。
 
 ---
 
