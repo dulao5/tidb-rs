@@ -28,6 +28,13 @@ triomphe = "0.1"
 # Go sync.Mutex of syncAllocator and the RWMutexes of RowContainer (mapping rule M-LOCK;
 # `arc_lock`: RowContainer's writer locks every reader's lock, held by Arc guards).
 parking_lot = { version = "0.12", features = ["arc_lock"] }
+# D01.10 / #609 B2 SpillFile: CRC-32 checksum layer, AES-128-CTR encryption layer, CSPRNG, and
+# RAII 0600 temp files (all already pinned in Cargo.lock; zero new external crates).
+crc32fast = "1.5"
+aes = "0.8"
+cipher = "0.4"
+getrandom = "0.3"
+tempfile = "3"
 
 [dev-dependencies]
 # The govec vectors are committed as .jsonl.gz.

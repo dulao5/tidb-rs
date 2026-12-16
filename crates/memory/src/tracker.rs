@@ -71,9 +71,9 @@ pub static MemoryLimitGCLast: ArcSwapOption<SystemTime> = ArcSwapOption::const_e
 /// Go `MemoryLimitGCTotal`.
 pub static MemoryLimitGCTotal: AtomicI64 = AtomicI64::new(0);
 /// Process-global disk usage tracker backing `INFORMATION_SCHEMA.MEMORY_USAGE.DISK_USAGE`
-/// (Go `pkg/executor/select.go:95` `GlobalDiskUsageTracker`).
+/// (Go `pkg/executor/select.go:95,137` `GlobalDiskUsageTracker`).
 pub static GlobalDiskUsageTracker: LazyLock<Arc<Tracker>> =
-    LazyLock::new(|| new_global_tracker(-1, -1));
+    LazyLock::new(|| new_global_tracker(LabelForGlobalStorage, -1));
 
 /// Go `EnableGCAwareMemoryTrack`: turns on / off the GC-aware memory track.
 pub static EnableGCAwareMemoryTrack: AtomicBool = AtomicBool::new(false);
@@ -885,7 +885,7 @@ impl Tracker {
     }
 
     // go: Tracker.getParent L1
-    fn get_parent(&self) -> Option<Arc<Tracker>> {
+    pub fn get_parent(&self) -> Option<Arc<Tracker>> {
         self.parent.lock().upgrade()
     }
 

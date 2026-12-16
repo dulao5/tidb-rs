@@ -48,6 +48,8 @@ tidb-mysql-protocol = { path = "../../mysql-protocol" }
 poc-session = { workspace = true }
 # N3 runtime: ExecPool, statement admission, stall detection.
 tidb-runtime = { workspace = true }
+# D01.10 temp storage directory initialization, _dir.lock cleanup, and capacity check.
+tidb-memory = { workspace = true }
 tikv-jemallocator = { workspace = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal"] }
 tokio-util = "0.7"

@@ -12,12 +12,14 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod alloc;
+pub mod checksum;
 pub mod chunk;
 pub mod chunk_in_disk;
 pub mod chunk_util;
 pub mod codec;
 pub mod column;
 pub mod compare;
+pub mod encrypt;
 mod goslice;
 pub mod iterator;
 pub mod list;

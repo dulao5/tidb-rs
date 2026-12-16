@@ -2818,6 +2818,7 @@ dependencies = [
  "tidb-infoschema",
  "tidb-kv",
  "tidb-log",
+ "tidb-memory",
  "tidb-meta",
  "tidb-metrics",
  "tidb-mysql-protocol",
@@ -4014,12 +4015,17 @@ dependencies = [
 name = "tidb-chunk"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "allocator-api2",
  "bytes",
+ "cipher",
+ "crc32fast",
  "criterion 0.5.1",
  "flate2",
+ "getrandom 0.3.4",
  "parking_lot 0.12.5",
  "serde_json",
+ "tempfile",
  "tidb-base",
  "tidb-memory",
  "tidb-parser",
