@@ -328,8 +328,75 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - 原借 `BIT_COUNT` / `IN(JSON)` 作为未移植 `D08.9` 哨兵的 5 处测试（`slow_log.rs`、`partition_table.rs`、`partition_pruning.rs`、`router/tests.rs`、`server_driver.rs`）改用仍未移植的 `FORMAT_BYTES`（`MISC5`）及 `VALUES(a)`（`D09.15`），并在 `server_driver.rs` 补充 `BIT_COUNT(1)` 与 `IN(JSON)` 正向断言。
   - 无新增裁定（全部行为与 Go v8.5.8 逐项一致；7 个 `builtinValues*Sig.vecEval*` 与 2 个 `BuiltinGroupingImplSig.{vecEvalInt,groupingVec}` 在 Go v8.5.8 中因 `vectorized() == false` 不可达，按 `cast_pending_d085.go` 既定先例在 tracker 登记永久不可达豁免）。
 
+## 15. Wave 2 `MISC5a` / `MISC5b`：`builtin_info*.go`、`helper.go`、`expression_codec_fn.go`、`P1-1`/`P1-2` 与 `D08.9` 整块收口
+
+本节覆盖 `D08.9` 最后 **136 个 Go 函数**（`pkg/expression/builtin_info.go` 99 + `pkg/expression/builtin_info_vec.go` 36 + `pkg/store/helper/helper.go` 1），同步清零 `D08.3-1` 最后 **10 个 PB 桩（`10 → 0`）**、消除 `crates/planner/src/core/expression_codec_fn.rs` 的 `D08.9` 桩（10 个 `D10.1` 方法）、收口 `P1-1`/`P1-2` 继承项，并将 `D08.9` 以 **679/679（100% converge，0 个 `D08.9` 桩）** 登记进 `tidb-rs-tracker/data/blocks_done.tsv`（Rule 15 `WIP -1`）。为遵守 Rule 19（单 PR ≤ ~2,000 非向量变更行），拆为两个顺序切片：`MISC5a`（93 个 `D08.9` 函数）与 `MISC5b`（43 个 `D08.9` 函数）。
+
+### 15.1 `MISC5a`：会话/环境信息、格式化、`BENCHMARK` 与 SQL Digest（93 个 `D08.9` 函数 + `P1-1` 6 函数；PB 桩 `10 → 0`）
+
+1. **范围（93 个 `D08.9` 函数 = `builtin_info.go` 65 + `builtin_info_vec.go` 28 = `75 + 11 + 7`；全部 10 个 `D08.3-1` PB 桩清零）**：
+   - **会话/环境信息 12 类 / 13 签名（49 个 `builtin_info.go` + 26 个 `builtin_info_vec.go` = 75 函数）**：
+     - `DATABASE()` / `SCHEMA()`（`builtin_info.go:105-133`、`builtin_info_vec.go:29-50`）：`ETString`、`Flen=64`、`pbCode=0`、`vectorized=true`，返回 `(ctx.current_db(), current_db.is_empty())`；沿用 `collation.rs:346`（仅 `Database` 为 `CoercibilitySysconst`）。
+     - `USER()` / `SESSION_USER()` / `SYSTEM_USER()`（`:347-387`、`_vec:193-214`）、`CURRENT_USER()`（`:185-225`、`_vec:111-132`）、`CURRENT_ROLE()`（`:231-285`、`_vec:155-191`）：均声明 `OptPropCurrentUser`、`Flen=64`、`vectorized=true`。`USER()` 输出 `user.login_string()`（`username@hostname`）；`CURRENT_USER()` 输出 `user.to_string()`（`auth_username@auth_hostname`，空时回退 `login_string`）；`CURRENT_ROLE()` 在 `active_roles` 为空时返回 `"NONE"`，非空时按字典序排序 `r.to_string()`（`` `user`@`host` ``）以 `","` 拼接；`user == None` 时按 Go 返回错误。
+     - `CURRENT_RESOURCE_GROUP()` + `getHintResourceGroupName`（`:291-341`、`_vec:134-153`）：`OptPropSessionVars`、`Flen=64`、`vectorized=true`；当 `stmt_hints.has_resource_group` 为真返回 `stmt_hints.resource_group`，否则返回 `stmt_ctx.resource_group_name`。
+     - `CONNECTION_ID()`（`:393-431`、`_vec:52-73`）：`ETInt` + `UnsignedFlag`、`OptPropSessionVars`、`vectorized=true`，返回 `connection_id as i64`。
+     - `FOUND_ROWS()`（`:139-179`、`_vec:240-261`）：`ETInt` + `UnsignedFlag`、`OptPropSessionVars`、`vectorized=true`，返回 `last_found_rows as i64`。
+     - `ROW_COUNT()`（`:867-908`、`_vec:89-109`）：有符号 `ETInt`、`OptPropSessionVars`、`vectorized=true`，返回 `prev_affected_rows`。
+     - `LAST_INSERT_ID()` / `LAST_INSERT_ID(expr)`（`:437-518`、`_vec:333-373`，含 2 个签名 `builtinLastInsertIDSig` + `builtinLastInsertIDWithIDSig`）：`0..1` 参、`ETInt` + `UnsignedFlag`、`OptPropSessionVars`、`vectorized=true`；0 参运行期 `pbCode = LastInsertID (4526)` 读 `prev_last_insert_id`；1 参运行期 `pbCode = LastInsertIDWithID (4527)` 求值 `args[0]` 并在非 NULL 时调用 `vars.set_last_insert_id(res as u64)`（仅更新会话/语句元数据，只读安全，`executor/src/select.rs:954` 与 `router/last_stmt.rs:171-174` 已贯通跨语句传递）。向量版按 `builtin_info_vec.go:357-372` 先 `vec_eval_int` 求值 `args[0]`，再**逆序扫描 `i = (0..n).rev()`**，仅对最后一个非 NULL 行调用一次 `set_last_insert_id` 并 `break`，与逐行语义完全等价。
+     - `VERSION()`（`:524-555`、`_vec:375-386`）与 `TIDB_VERSION()`（`:557-588`、`_vec:75-87`）：`ETString`、`pbCode=0`、`vectorized=true`。遵循负责人已批裁定 **`R35`**：`VERSION()` 读取 `tidb_base::mysql::ServerVersion` 并增加与 `crates/domain/src/infosync.rs:2772-2780` 一致的占位符守卫（若以 `"v8.4.0-this-is-a-placeholder"` 结尾则回退 `tidb_log::default_server_version()`，防止单测/未调用 `init_version` 的路径漏出占位串）；`TIDB_VERSION()` 调用 `tidb_log::printer::get_tidb_info(&tidb_base::config::get_global_config())`（`crates/expression/Cargo.toml` 增 `tidb-log = { workspace = true }`，N0 合法：`tidb-log` rank 1 < `tidb-expression` rank 8），`Flen = tidb_info.len()`。govec 回放中对 `VERSION()` / `TIDB_VERSION()` 的 `R35` 差异做定向校验（校验元数据、非空与 `v8.5.8+tidb-rs.` 构建标识）。
+     - `TIDB_IS_DDL_OWNER()`（`:590-629`、`_vec:216-238`）：有符号 `ETInt`、`OptPropDDLOwner`、`vectorized=true`，复用 `sessionexpr.rs:738` 已有 `DDLOwnerInfoProvider`（只读计算节点恒返回 `0`）。
+   - **格式化与 `BENCHMARK`（9 个 `builtin_info.go` + 2 个 `builtin_info_vec.go` = 11 函数）**：
+     - `FORMAT_BYTES(x)`（`:1683-1715`，3 函数）与 `FORMAT_NANO_TIME(x)`（`:1722-1755`，3 函数）：`novec`、`pbCode=0`，直接复用 `crates/expression/src/util.rs:1762,1786` 已移植的 `get_format_bytes` / `get_format_nano_time`（输出字符集/排序规则取 `ctx.get_charset_info()`）。
+     - `BENCHMARK(count, expr)`（`:635-754`、`_vec:263-331`，5 函数）：`pbCode=0`、`args[0]` `ETInt`、`args[1]` 保持自身 `EvalType`。新增 `SigExtra::Benchmark { const_loop_count: i64 }`（仅当 `args[0]` 为 `KindInt64` 常量且非 NULL 时缓存）并在 `BuiltinFunc::vectorized(&self)`（`eval/mod.rs:756`）对 `SigExtra::Benchmark` 动态返回 `const_loop_count > 0`（而非依赖静态 `SigDesc.vectorized`）。`loop_count < 0` 或 `args[0]` 为 NULL 时返回 NULL；`loop_count == 0` 时不求值 `args[1]` 直接返回 `0`；覆盖全部 8 种 Go 支持的 `EvalType`（`ETVectorFloat32` 等返回 `"%s is not supported for BENCHMARK()"`）；逐行版丢弃 `args[1]` 值与 `is_null` 仅传播 `err`，向量版循环 `loop_count` 次 `vec_eval_*` 后调用 `Column::resize_int64(n, false)` 写全 `0`。
+   - **SQL Digest 与 `P1-1`（7 个 `D08.9` 函数 + 6 个 `D08.12` 函数）**：
+     - `TIDB_ENCODE_SQL_DIGEST(sql)`（`:1359-1392`，3 函数，`novec`、`pbCode=0`）：在 `crates/parser/src/digester.rs` 补薄封装 `digest_hash(&str)`（复用既有 `normalize_digest(sql)` / `Sha256`，对应 Go `pkg/parser/digester.go:54-66`）并返回小写 hex。
+     - `TIDB_DECODE_SQL_DIGESTS(json [, truncate_len])`（`:1197-1353`，4 函数，`novec`、`pbCode=0`，`SessionVars | SQLExecutor | PrivilegeChecker`）：在 `getFunction`（`:1207`）与 `evalString`（`:1251`）双阶段检查 `mysql.ProcessPriv`；非法 JSON 数组与超长 SQL 截断（`:1279-1280` 32 字节、`:1337-1338` `stmtTruncateLength`）必须按**原始字节切片**（`as_bytes()`，不可用 `&str[..n]` 避免多字节 UTF-8 panic），输出 JSON 使用 `tidb_base::gostd::json`（保持 Go `encoding/json` 对 `<`/`>`/`&` 的 `\u003c` HTML 转义语义），保留数组长度与非字符串项的 `null`。
+     - **`P1-1`（`D08.12` `SQLDigestTextRetriever` 6 函数，`pkg/expression/util.go:1784-1928`）**：整组移植到 `crates/expression/src/util.rs`（含 `run_mock_query` 供单测与 govec 覆盖 `TestSQLDigestTextRetriever`），实网路径通过 `SQLExecutorPropReader.get_sql_executor(ctx)` 透传既有 `OptPropSQLExecutor`（`sessionexpr.rs:1058`，`blocked-by:D00.3`，不伪造内部 SQL 执行器）；在 `MISC5a` 配对 tracker PR 中直接清理 `cast_pending_d0812.go:44-49` 的 `owned by D08.9` 挂账并勾选 `tasks.md` `P1-1`。
+2. **基础设施、权限/缓存联动、PB 桩清零与历史修补**：
+   - **`OptPropCurrentUser` 与 `OptPropPrivilegeChecker` 真正按会话接通（消除 1 个 `D04.1` 桩）**：
+     - 将 `OptPropCurrentUser` 移出 `FIXED_PROPS`（`sessionexpr.rs:730,1020`），由 `SessionView` 按会话提供 `CurrentUserPropProvider`（读取 `vars.user` / `vars.active_roles`），直接消除 `sessionexpr.rs::current_user_prop` 的 `D04.1` 边界桩；同步更新 `crates/session/src/tests.rs:3707-3708`（原断言 `blocked-by:D04.1`）。
+     - 将 `OptPropPrivilegeChecker` 与 `EvalContext::request_verification`（`sessionexpr.rs:680,739,925-950`）从硬编码 `AllowAllPrivilegeChecker` 改为按会话透传 `sctx.privilege_manager`（`Some(pm)` 时调用 `pm.request_verification`，`None` 时沿用放行），避免 `TIDB_DECODE_SQL_DIGESTS`（`ProcessPriv`）、`TIDB_MVCC_INFO`（`SuperPriv`）、`TIDB_ENCODE_*_KEY`（`AllPrivMask`）与 `LASTVAL`（`SelectPriv`）在启用权限管理时静默绕过检查。
+   - **`ExprSessionVars` / `SessionView` 增补与缓存失效键**：
+     - `ExprSessionVars` 新增必选方法：`connection_id()`（`SessionView` 已于 `sessionexpr.rs:136,247,302` 捕获）、`last_found_rows()`、`hint_resource_group_name()`、`max_execution_time()`（无静默默认）；
+     - 同步更新 `SessionView::matches_session`（`sessionexpr.rs:280-345`），覆盖新增会话字段（`user`、`active_roles`、`privilege_manager`、`last_found_rows`、`stmt_hints.{has_resource_group,resource_group}`、`stmt_ctx.resource_group_name`、`max_execution_time`），防止缓存快照串值。
+   - **PB 桩 `10 → 0`**：重跑 `tools/expr-gen/gen_pb_sigs.py` 消除全部最后 10 个 `D08.3-1` PB 桩（`Database` `4521`、`FoundRows` `4522`、`CurrentUser` `4523`、`User` `4524`、`ConnectionID` `4525`、`LastInsertID` `4526`、`LastInsertIDWithID` `4527`、`Version` `4528`、`TiDBVersion` `4529`、`RowCount` `4530`）；此 10 签名均不在 TiKV/TiFlash 下推清单内，无需修改 `copr_eval_oracle.rs`。
+   - **修复既有 `converge.py` 标注缺陷与 `MISC4` 遗留小项**：
+     - 修正 `crates/expression/src/builtin.rs:439-443` 5 处 `builtinSet*VarSig.RequiredOptionalEvalProps` 补全 `pkg/expression/builtin_other.go` 文件前缀（恢复 `converge.py --block D08.9` 0 error）；
+     - 顺手清理 Lydia `MISC4` 评审 2 条非阻塞 nit：（1）`SessionVars::curr_insert_values()` 补充注释指明由写路径块接入 `CurrInsertValues`；（2）`values_offset()` 改为 `unreachable!()` 代替 `0`。
+   - **哨兵测试迁移**：原借 `format_bytes(1)` / `user()` 作为未移植 `D08.9` 哨兵的 `router/tests.rs` 与 `server_driver.rs` 测试改用 `json_schema_valid('{}', '{}')`（`D08.10`）或 `nextval(s)`（写路径排除），并补充 `DATABASE()` / `FORMAT_BYTES()` / `LAST_INSERT_ID()` / `USER()` / `CURRENT_USER()` 正向断言。
+
+### 15.2 `MISC5b`：Key Codec、Plan Decode、MVCC、`LASTVAL`、`P1-2` 与 `D08.9` 整块收口（43 个 `D08.9` 函数 + 10 个 `D10.1` + `P1-2` 1 函数）
+
+本切片合计 **43 个 `D08.9` 函数**（`builtin_info.go` 34 + `builtin_info_vec.go` 8 + `pkg/store/helper/helper.go` 1 = `18 + 5 + 7 + 13`）：
+
+1. **Key Codec（12 个 `builtin_info.go` + 6 个 `builtin_info_vec.go` = 18 个 `D08.9` 函数；+ 10 个 `D10.1` `expression_codec_fn.go` 方法，消除 `planner` 唯一 `D08.9` 桩）**：
+   - `TIDB_DECODE_KEY(hex)`（`builtin_info.go:1138-1190`、`_vec:412-446`，`vectorized=true`，`InfoSchemaPropReader`）、`TIDB_ENCODE_RECORD_KEY`（`:994-1060`、`_vec:396-402`，`vectorized=false`，`InfoSchema | SessionVars | PrivilegeChecker`）、`TIDB_ENCODE_INDEX_KEY`（`:1066-1132`、`_vec:404-410`，`vectorized=false`，`InfoSchema | SessionVars | PrivilegeChecker`）：编码路径将 `ErrSpecificAccessDenied` 改写为 `ErrTableaccessDenied("SELECT", user, tblName)` 并返回小写 hex；解码路径在 hook 为 `None` 时原样返回输入字符串，JSON 序列化采用 `tidb_base::gostd::json`。
+   - **完整移植 `crates/planner/src/core/expression_codec_fn.rs`（10 个 `D10.1` 方法）**：替换现有 `tidb_codec_func_helper` 边界桩（`planner` 与 tracker `stubs.tsv` 同步 `-1` `D08.9` 桩），并通过 `OnceLock` hook 在 `tidb-planner::core::expression_rewriter::register_expression_hooks`（对应 Go `core_init.go:83-85`）注册给 `tidb-expression`。
+   - **3 项小补齐**：（1）在 `tidb_sessionctx::expropt::MetaOnlyInfoSchema` 增加 `as_any(&self) -> &dyn Any`，`sessionexpr::info_schema_prop` 直接返回 `Arc<InfoSchemaV2>`；（2）在 `tidb-infoschema::tables::index` 移植 `build_rowcodec_col_info_for_index_columns` / `build_field_types_for_index_columns`（~25 行）与 `gen_index_key` 桥接；（3）对 `InfoSchemaV2::table_by_name` 缓存未命中路径，在 `crates/planner/Cargo.toml` 引入 N3 兼容的同步桥接（镜像 `sessionexpr.rs:425-432`：`Handle::try_current()` 且 `RuntimeFlavor::MultiThread` 时走 `block_in_place`，否则走 `futures::executor::block_on`，避免在 `current_thread` 单测 runtime 上 panic）。
+2. **Plan Decode（5 个 `builtin_info.go` 函数 + `binary_plan_decode.go`）**：
+   - `TIDB_DECODE_PLAN(s)`（`:1398-1434`，`novec`，错误时静默返回原串 `s`）与 `TIDB_DECODE_BINARY_PLAN(s)`（`:1436-1458`，`novec`，错误时记 `TypeCtx` warning 并返回 `""`）。
+   - **N0 分层约束处理**：`tidb-expression` 为 rank 8、`tidb-observe` 为 rank 10（`layers.toml`），`tidb-expression` 不可直接依赖 `tidb-observe`。沿用 `simple_rewriter.rs:87` 的既有模式，在 `tidb-expression` 声明 `OnceLock` 解码 hook，**由 `tidb-planner::core::expression_rewriter::register_expression_hooks` 统一注册**（`crates/planner/Cargo.toml:59` 已依赖 `tidb-observe`，无需修改 `crates/session/Cargo.toml`）；`TIDB_DECODE_PLAN` 接入既有 `crates/observe/src/plancodec/codec.rs:61` `decode_plan`，并在 `crates/observe/src/plancodec/` 移植 `pkg/util/plancodec/binary_plan_decode.go`（~300 行，复用既有 `tipb::ExplainData` 与 `texttree`）。
+3. **MVCC Info（4 个 `builtin_info.go` + 2 个 `builtin_info_vec.go` + 1 个 `pkg/store/helper/helper.go:216` = 7 个 `D08.9` 函数）**：
+   - `TIDB_MVCC_INFO(hex)`（`:910-988`、`_vec:388-394`，`vectorized=false`，`KVStore | PrivilegeChecker`）：先验 `mysql.SuperPriv`、hex 解码，调用只读 `CmdMvccGetByKey` RPC（`Helper::get_mvcc_by_encoded_key`，零写副作用、不触发锁解析）；若为非临时索引键，直接复用 `tidb_tablecodec::index_key2_temp_index_key`（`crates/tablecodec/src/tablecodec.rs:1412` 已有）追加查询并在非空时一并输出。
+   - **N0 分层、N3 同步桥接与 Go JSON wire 精确对齐**：在 rank-5 `tidb_kv::kv::MvccStorage` 增加只读方法返回完整 Go JSON 兼容 `MvccGetByKeyResponse` DTO（由 `crates/store/src/driver/helper.rs` 的 `Helper::get_mvcc_by_encoded_key` 实现，L1 对应 `helper.go:216`；同步调用采用与 `sessionexpr.rs:425-432` 一致的 `MultiThread` `block_in_place` / `futures::executor::block_on` 守卫）。序列化必须使用 `tidb_base::gostd::json` 并严格匹配 Go `kvrpcpb.pb.go` 的 struct tag 而非 proto3 JSON：`Op`（`MvccWrite.type`、`MvccLock.type`）为整数且带 `omitempty`（`Op::Put == 0` 必须省略），`[]byte` 字段（`primary`、`short_value`、`secondaries[]`、`value`）为 base64 且带 `omitempty`。
+4. **序列函数分流（13 个 `builtin_info.go` 函数：保留 `LASTVAL` 5 函数，排除 `NEXTVAL`/`SETVAL` 8 函数）**：
+   - **`LASTVAL(seq)` + `getSchemaAndSequence`（5 函数，`builtin_info.go:1537-1598,1671-1680`，`novec`、`pbCode=0`，`SequenceOperator | SessionVars | PrivilegeChecker`）**：`getSchemaAndSequence` 按 Go `strings.Split(s, ".")` 取前两段（`"a.b.c" → ("a", "b")`，不用 `split_once`）；`LASTVAL` 仅校验序列存在与 `SelectPriv` 并读取本会话只读状态 `SessionVars.sequence_state.get_last_value(id)`（`crates/sessionctx/src/variable/sequence_state.rs` 已移植），`vars.user == None` 时安全降级为空用户名而非 panic。在 `sessionexpr` 实现只读 `GetSequenceID`（经 `InfoSchemaV2` 解析 `TableInfo.sequence` 返回序列 ID），将 `GetSequenceNextVal`/`SetSequenceVal` 由 `blocked-by:D06.4` 重标为 `blocked-by:X`（同步更新 `stubs.tsv:219`、`stub_ratchet.tsv` 及 `crates/session/src/tests.rs:3747-3750`）。
+   - **`NEXTVAL` / `SETVAL`（8 函数，`:1464-1531,1604-1669`）**：修改 TiKV 序列分配器状态，属写路径，按维护者决定排除出只读阶段。**不注册**到 `PORTED_FUNCTION_CLASSES`（保持 `precheck.rs:546` 拦截，且 `router/tests.rs:771` `nextval` 哨兵测试不变）；在 `crates/expression/src/builtin_info.rs` 以 `// go-exception: X pkg/expression/builtin_info.go <sym> (write path: mutates TiKV sequence allocator, excluded from read-only stage)` 登记，配合 tracker `cast_pending_d089_info.go` 永久写路径豁免，使 `converge.py --block D08.9 --blocks-done` 以 **0 missing、0 `D08.9` stubs** 干净通过。
+5. **`P1-2` 与 `D08.9` 整块收口（含 tracker `TestBlockCoverage` 全量清理）**：
+   - 移植 **`P1-2` `PopRowFirstArg`**（`pkg/expression/util.go:1236-1246`，~15 行，补 `TestPopRowFirstArg` 单测）并从 `cast_pending_d0812.go:50` 移除、勾选 `tasks.md` `P1-2`。
+   - **整块收口**：运行 `converge.py --block D08.9 --blocks-done` 确认 **679/679**（671 移植 + 8 `go-exception: X`，0 missing，0 `D08.9` 桩）；配对 tracker PR 同步完成：
+     1. 将 `D08.9` 写入 `data/blocks_done.tsv`（WIP `-1`），并将 `data/block_parts.tsv:76-77` 中 `VSJ-10a` / `VSJ-10b` 状态由 `in-progress` 更新为 `done`；
+     2. 将 `"D08.9"` 加入 `govec/domains/cast.go:79`，登记 3 个不可达 `novec` `vecEvalString`（`builtinTiDB{MVCCInfo,EncodeRecordKey,EncodeIndexKey}Sig.vecEvalString`）永久豁免并核算 `builtin_control.go` 辅助函数与 `helper.go:216`；
+     3. 清理 `TestBlockCoverage` 会检出的全部 **6 处既有过期 `D08.9` 豁免文案**（`expr_pending.go:40,65-67`、`funcs_pending.go:18-19,25-26,48-50`、`rewrite.go:121`、`basicexec.go:125`），确认 `TestBlockCoverage` 与 `TestRehomedListedInTasks` 全绿。
+
+### 15.3 需确认项（无阻塞，按常规先例推进）
+- `TIDB_DECODE_SQL_DIGESTS` 在 `MISC5a` 按 Go 契约通过 `OptPropSQLExecutor`（当前 `blocked-by:D00.3`）执行；若后续需要只读节点在不依赖 `D00.3` 内部 SQL 执行器的情况下直接查本地 `statements_summary`，可另立轻量扩展，不阻塞 `D08.9` 收口。
+- `MISC5a`/`MISC5b` 经独立检查未发现新增 Go v8.5.8 错误结果或 panic 缺陷（仅复用既有已批裁定 `R35`）；若实现阶段 govec/E2E 触发未预期 Go bug，再按宪法第 9.3 条单独提 `upstream-pitfall` issue。
+
 ## 本文所用 ID
 
+- `D00.3`：通用工具（`pkg/util/*`，含内部 SQL 执行器 `OptPropSQLExecutor` 依赖）
+- `D04.1`：权限检查与认证（`OptPropCurrentUser`、`OptPropPrivilegeChecker`）
 - `D08.1`：表达式框架（`Expr`、`BuiltinFunc`、`SigDesc`、`#[eval_fn]`、`ArgsFallback`、`EvalExpr`）
 - `D08.2`：函数注册、类型推导、常量折叠与传播、collation 推导（`funcs`、`GetBuiltinList`、`newBaseBuiltinFunc*`、`deriveCollation`）
 - `D08.3`：下推判定与 protobuf 转换（`infer_pushdown`、`expr_to_pb`、`distsql_builtin`）
@@ -345,15 +412,18 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `D09.2`：表达式改写（`expression_rewriter`）
 - `D09.6`：子查询与去关联
 - `D09.14`：逻辑算子公共部分与基本逻辑改写规则
+- `D10.1`：物理算子与通用规划辅助（含 `pkg/planner/core/expression_codec_fn.go`）
 - `MISC1a`、`MISC1b`：Wave 1 本块切片（字符集信息族、`IF`/`IFNULL` 控制流族）；`MISC2a`–`MISC5a/5b`：Wave 2 本块收口切片；`STR1`–`STR6b`：`D08.6` 字符串函数切片
 - `P1-1`–`P1-4`、`D08.3-1`：`tasks.md` 继承项
+- `R35`：宪法第 9.1 条已批裁定（负责人 2026-11-27 批准：`ServerVersion = 8.0.11-TiDB-v8.5.8+tidb-rs.<hash>` 与 `TIDB_VERSION()` 输出 `Rust Version` 且 `GoVersion` 为空）
 - `R83`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1143`，修复 Go `INET6_ATON` `vecEvalString` `resv6` 缓冲污染）
 - `R85`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1150`，修复 Go `PASSWORD(NULL)` `vecEvalString` 返回非空空串 bug）
 - `R86`：宪法第 9.3 条 `go-bug-fixed` 裁定（`#1151`，修复 Go `VALIDATE_PASSWORD_STRENGTH` `vecEvalInt` 漏 `< 4` rune 检查 bug）
 - `R87`：宪法第 9.1(a) 条已批裁定（负责人 2026-12-15 批准方案 A：`COMPRESS()` 使用 `flate2` C `zlib`，对齐 MySQL 8.0 与 TiKV `impl_encryption.rs`，与 Go `UNCOMPRESS()` 100% 互通）
+- `N0`：基础设计 spec，crate 分层约束（`layers.toml`）
 - `N4`：基础设计 spec，表达式求值框架（RPN、`#[eval_fn]`、双驱动）
 - `VS-Join`：多表连接纵向切片；`VSJ-10`：其表达式函数工作项（`VSJ-10a` 为 `LIKE` 与 `IN`，`VSJ-10b` 为 `CASE WHEN`）
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
 - `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
-- `X`：不移植的 Go 代码（IN 对 JSON / VECTOR、写路径、DDL、测试工具等）
-- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`：tidb-rs 仓库的 issue / PR 编号
+- `X`：不移植的 Go 代码（写路径如 `NEXTVAL`/`SETVAL`、DDL、测试工具等）
+- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`、`#1152`、`#1153`、`#1154`：tidb-rs 仓库的 issue / PR 编号
