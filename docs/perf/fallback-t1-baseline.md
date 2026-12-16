@@ -131,43 +131,60 @@ Notes on `oltp_read_only`:
      on `point_select`), the largest positive delta in both workloads.
   2. **`MySQL Protocol & TLS`**: `+2.2 µs/q` (`24.0` vs `21.8 µs/q`; parity `0.0 µs/q` on
      `point_select`).
-  3. **`Executor / Expr / Chunk / Codec`**: `+1.7 µs/q` (`29.1` vs `27.4 µs/q`), driven largely
-     by `tidb_chunk::GoSlice<1>::append_slow` (see below).
+  3. **`Executor / Expr / Chunk / Codec`**: `+1.7 µs/q` (`29.1` vs `27.4 µs/q`), where
+     `tidb_chunk::` accounts for `8.77%` (`14.9 µs/q`) inclusive and `GoSlice::append_slow`
+     alone accounts for `2.98%` (`5.0 µs/q`) (see below).
 
 ## Findings & Attribution
 
 ### 1. Session / Txn / Runtime Glue (`+4.8 µs/q` `point_select`, `+4.2 µs/q` `read_only`)
 
 The largest positive CPU delta against Go in both workloads sits in `Session / Txn / Runtime
-Glue` (`tidb_session`, `tidb_sessionctx`, `tidb_sessiontxn`, `tidb_execdetails`, `tidb_metrics`,
-and `tidb_runtime`). Unlike Go's flat pointer-based session struct, `tidb-rs` still pays
-per-statement `Arc` / `RwLock` / `TaskLocalFuture<TaskState>` instrumentation and `Sip13Rounds`
-hashing overhead across session variables and statement lifecycle hooks.
+Glue` (`12.92%` / `12.0 µs/q` on `point_select`, `9.92%` / `16.8 µs/q` on `read_only`).
+Breakdown by innermost crate and top leaf frames within this layer:
 
-### 2. High-ROI Hotspot: `tidb_chunk::GoSlice::grow` (`8.77%` of `oltp_read_only` CPU)
+- Crate breakdown (`point_select` / `read_only` % of total CPU): `tidb_sessionctx`
+  `4.64%` / `3.19%`, `tidb_session` `2.64%` / `1.97%`, `tidb_base` `2.02%` / `1.65%`,
+  `tidb_memory` `1.59%` / `1.58%`, `tidb_metrics` `0.67%` / `0.32%`, `tidb_execdetails`
+  `0.57%` / `0.53%`, `tidb_kv` + `tidb_sessiontxn` + `tidb_domain` + `tidb_model`
+  `0.79%` / `0.69%`.
+- Top leaf frames inside this layer (`point_select` / `read_only`): ARM64 atomic operations
+  (`__aarch64_cas8_acq_rel` + `__aarch64_ldadd8_rel` + `__aarch64_ldadd8_relax`) `2.49%` /
+  `1.89%`, `[[vdso]]` clock reads `1.03%` / `0.82%`, `arc_swap` debt/protection `0.14%` /
+  `0.11%`, `Sip13Rounds::write` `0.14%` / `0.10%`.
+
+### 2. High-ROI Hotspot: `tidb_chunk::GoSlice::grow` (`2.98%` of `oltp_read_only` CPU)
 
 Observed directly in the `oltp_read_only` `t1` profile:
-- `tidb_chunk::GoSlice<1>::append_slow` accounts for **`8.77%` (`14.9 µs/q`)** inclusive CPU.
-- Within it, `<u8 as core::clone::Clone>::clone` (`1.35%` self CPU) and
+- `tidb_chunk::` accounts for `8.77%` (`14.9 µs/q`) inclusive CPU; within it,
+  `tidb_chunk::GoSlice<E>::append_slow` (`grow`) accounts for **`2.98%` (`5.0 µs/q`)**
+  inclusive (`327 / 10,981` samples; `GoSlice<1>` `3.00%`, `GoSlice<8>` `0.60%`).
+- Within `append_slow` / `grow`, `<u8 as core::clone::Clone>::clone` (`1.35%` self CPU) and
   `<allocator_api2::stable::vec::Vec<u8, tidb_chunk::goslice::GoSliceAlloc>>::set_len` (`1.18%`
-  self CPU) appear as top leaf frames.
+  self CPU) appear as top leaf frames (together `2.53%`, `~4.3 µs/q` of pure byte-loop copy).
 - In `crates/chunk/src/goslice.rs` (`grow` at line 521, `unshare` at line 478, and `make` at
   line 344), buffers are allocated with `AVec::with_capacity_in` and then populated via
   `v.extend_from_slice(...)` and `v.resize(newcap * E, 0)` (which lack `Copy` specialization in
   `allocator_api2` on stable Rust).
-- **Hypothesis (to be verified in a follow-up PR with before/after measurements)**: `#[cold]` on
-  `grow` / `unshare` may additionally inhibit loop vectorization / `memcpy` recognition, and
-  replacing `extend_from_slice` + `resize(..., 0)` with `allocate_zeroed` +
-  `copy_nonoverlapping` is expected to reclaim a substantial share of the `8.77%` (`14.9 µs/q`)
-  cost.
+- **Hypothesis (to be verified in a follow-up PR with before/after measurements)**: replacing
+  `extend_from_slice` + `resize(..., 0)` with `allocate_zeroed` + `copy_nonoverlapping` +
+  `write_bytes` (and removing `#[cold]` on `grow`) is expected to reclaim most of the `~2.5–3%`
+  (`~4–5 µs/q`) `oltp_read_only` CPU spent in byte-by-byte copies.
 
 ### 3. Why `0.77x` CPU Still Yields `0.99x` QPS on `oltp_read_only` `t1`
 
 Single-thread QPS is bounded by serial wall-clock latency, not CPU throughput. In `tidb-rs`,
-cross-thread Tokio task handoffs (`__wake_up_sync_key` `5.64%` + `try_to_wake_up` `5.56%` +
-`eventfd_write` `1.60%`, totaling `~12.8%` CPU; `TaskLocalFuture<TaskState>` `12.06%` inclusive)
-add wakeup hop latency whenever `ExecPool` spawns child tasks for coprocessor/table-reader/sort
-workers on a different worker thread from the session connection task.
+kernel wakeup leaves (`__wake_up_sync_key`, `try_to_wake_up`, `eventfd_write`) total `11.17%`
+(`point_select`) and `12.89%` (`read_only`), splitting into two distinct components:
+
+- **Loopback TCP peer wakeups (`7.31%` `point_select`, `5.65%` `read_only`)**: synchronous
+  kernel wakeups of `sysbench` and `tikv`/`pd` on the same VM when `tidb-server` writes to
+  loopback sockets (`TcpStream::poll_write_priv` + `Registration::poll_io`). Go pays the same
+  kernel cost inside `syscall.Syscall6`.
+- **Intra-process Tokio worker unparks (`4.54%` `point_select`, `8.33%` `read_only`)**:
+  `notify_parked_local` (`futex_wake`) and `io::driver::Handle::unpark` (`eventfd_write`)
+  across Tokio worker threads when `tonic`/`h2`/`run_tso` callbacks, `CopIterator` workers,
+  and `SortExec` / `HashAggExec` `ExecPool` tasks wake the awaiting session task.
 
 ### 4. Architecture Evaluation: PoC Router Bypass vs `grpcio`/`protobuf` Replacement
 
