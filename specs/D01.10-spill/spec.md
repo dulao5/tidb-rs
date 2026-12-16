@@ -1,6 +1,6 @@
 # D01.10 会话内存追踪接线、落盘容器与算子落盘（spec）
 
-状态：待 Lucky 审阅（`2026-12-16`，Maya 已确认 §6.3 全部 4 项设计决定并挂自动合并）。审阅人：Lucky（`du-lucky-agent`）；协调人批准（`CLAUDE.md` Rule 20，涉及跨 `tidb-memory`、`tidb-chunk`、`tidb-executor`、`tidb-session`、`poc-server` 架构边界、并发模型 `N3`（异步并发运行时例外）/ 内存模型 `A1`（按实际分配记账与动作链例外）与临时偏差裁定 `R51`（HashJoin v1 内存超限暂不落盘返回 `8175`）/ `R55`（MergeJoin 内表超限暂不落盘返回 `8175`）/ `R64`（CTE 存储超限暂不落盘返回 `8175`）回收）：Maya 已确认（详见 §6.3「维护者已定」与同目录 [tasks.md](./tasks.md)）。关联 issue：`#344`（会话内存追踪与落盘）、`#605`（`GROUP BY` 超内存配额返回 `8175`）、`#609`（B2 底层 `SpillFile` 流解耦架构决议）。
+状态：待 Lucky（`du-lucky-agent`）复审（`2026-12-16`，已按首轮审阅意见与维护者确认方向修订；Maya 已确认 §6.3 全部 4 项设计决定）。审阅人：Lucky（`du-lucky-agent`）；协调人批准（`CLAUDE.md` Rule 20，涉及跨 `tidb-memory`、`tidb-chunk`、`tidb-executor`、`tidb-session`、`poc-server` 架构边界、并发模型 `N3`（异步并发运行时例外）/ 内存模型 `A1`（按实际分配记账与动作链例外）与临时偏差裁定 `R51`（HashJoin v1 内存超限暂不落盘返回 `8175`）/ `R55`（MergeJoin 内表超限暂不落盘返回 `8175`）/ `R64`（CTE 存储超限暂不落盘返回 `8175`）回收）：Maya 已确认（详见 §6.3「维护者已定」与同目录 [tasks.md](./tasks.md)）。关联 issue：`#344`（会话内存追踪与落盘）、`#605`（`GROUP BY` 超内存配额返回 `8175`）、`#609`（B2 底层 `SpillFile` 流解耦架构决议）。
 
 所属 crate：`tidb-base`、`tidb-memory`、`tidb-chunk`、`tidb-sessionctx`、`tidb-executor`、`tidb-session`、`poc-server`（以及可选后续 Part 9 涉及的 `tidb-server`；并在 `crates/poc/session` 路由器白名单同步已有会话参数）。
 
@@ -41,7 +41,7 @@
 | `D01.10` 落盘容器与迭代器 | `DataInDiskByChunks`（`chunk_in_disk.go` 剩余 18 个函数，消除 `chunk_in_disk.rs` 2 处桩）、`DataInDiskByRows`（`row_in_disk.go` 21 个函数）、`RowContainer` 落盘 + `SortedRowContainer` + `SpillDiskAction`/`SortAndSpillDiskAction`（`row_container.go` 29 个函数，消除 `row_container.rs` 1 处桩）、`rowContainerReader`（`row_container_reader.go` 8 个函数）、`iterator4RowContainer`（`iterator.go` 9 个函数，隶属 `D01.7`） |
 | 序列化工具与并行聚合落盘函数 | `pkg/util/serialization/{common_util,serialization_util,deserialization_util}.go`（`D00.3` 49 个函数）与 `pkg/executor/aggfuncs/*` 剩余 `162` 个 `D12.4`（聚合函数实现）Part S 函数 |
 | 执行器落盘实现与动作接线 | `HashAggExec`（`D12.3` 剩余 15 个并行落盘/恢复函数、消除 3 处桩、`session_mem_tracker` 接线）、`SortExec`（`D12.5` 27 个生产 + 8 个排序测试辅助函数、消除 7 处 `stubs.tsv` / 9 处 `stub_ratchet` 桩、`external_sorting` 与 `reload_cursor`）、`TopNExec`（`D12.5` 29 个落盘函数、消除 6 处 `stubs.tsv` / 11 处 `stub_ratchet` 桩、改造 `RowWithError` 携带已落盘读回行）、`HashJoinV1Exec`（消除 `hash_join_v1_core.rs:133` 桩与恢复 `chk_buf`）、`MergeJoinExec`（消除 `merge_join_core.rs:355` 桩与支持 `GroupRows` 读磁盘）、`CTEExec`（`cte.rs:852` `setup_cte_storage_tracker` 接入 `ActionSpill` 与 `StorageRC` 落盘支持） |
-| 路由器系统变量同步 | `crates/poc/session/src/router/sync.rs`（`SYNCED_SYSVARS`）及 `crates/poc/session/src/lib.rs`（`IGNORED_SYSVARS`）已同步 `tidb_mem_quota_query`，但尚未同步 `tidb_enable_parallel_hashagg_spill`、`tidb_hashagg_partial_concurrency`、`tidb_hashagg_final_concurrency`、`tidb_executor_concurrency`，需补齐以便纯 SQL E2E 通过 `SET` 切换并/单线程并发落盘 |
+| 路由器系统变量同步 | `crates/poc/session/src/router/sync.rs`（`SYNCED_SYSVARS`）及 `crates/poc/session/src/lib.rs`（`IGNORED_SYSVARS`）已同步 `tidb_mem_quota_query`，但尚未同步 `tidb_enable_parallel_hashagg_spill`、`tidb_hashagg_partial_concurrency`、`tidb_hashagg_final_concurrency`、`tidb_executor_concurrency`，需在 **Part 2** 提前补齐以便单线程/并发落盘的纯 SQL E2E 通过 `SET` 直接切换 |
 
 ### 1.3 明确排除项（Out of Scope）
 
@@ -137,7 +137,7 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 | 算子 | 挂载路径与获取方式 | 注册位置 | 卸载 / 清理位置 | 备注 |
 |---|---|---|---|---|
 | `HashAggExec`（单线程） | `ctx.session_mem_tracker()` | `init_for_unparallel_exec` | `Close` 调 `spill_action.set_finished()` + `data_in_disk.close()` | `agg_hash_executor.rs` 已有全套单线程落盘/恢复主循环，仅缺 `DataInDiskByChunks` 与 `session_mem_tracker` 接线 |
-| `HashAggExec`（并行） | `ctx.session_mem_tracker()` | `init_for_parallel_exec` | `Close` 调 `parallel_agg_spill_action.set_finished()` + `spill_helper.close()` | 需 `D12.4` Part S 聚合状态序列化与 `D12.3` Part C 分区写/恢复；**Part 2 期间保持并行模式不绑 `session_mem_tracker`，避免并行测试命中未实现的 `spill()` 桩** |
+| `HashAggExec`（并行） | `ctx.session_mem_tracker()` | `init_for_parallel_exec` | `Close` 调 `parallel_agg_spill_action.set_finished()` + `spill_helper.close()` | 需 `D12.4` Part S 聚合状态序列化与 `D12.3` Part C 分区写/恢复；**Part 2 先随路由器同步补齐 4 个并发/落盘开关以便 E2E 显式切换单线程模式，同时保持并行 `HashAggExec` 的 `session_mem_tracker` 暂不挂载至 Part 7，避免并行路径命中未实现的 `spill()` 桩** |
 | `SortExec`（单线程） | `ctx.session_mem_tracker()` | `switch_to_new_sort_partition` | `Close` 关闭所有 `sortPartitions` 及 `curPartition`、使对应 `spill_action` `set_finished()` | 触发落盘后停止往当前分区加行，切新分区继续接收后续行；输出阶段多路归并（`externalSorting`） |
 | `SortExec`（并行） | `ctx.session_mem_tracker()` | `Open`（非单线程分支） | `Close` 调 `spill_action.set_finished()` + `spill_helper.close()` | fetcher 与 `parallelExec` / `generateResultFromMemory` 检查 `is_spill_needed()`，汇总各 worker 本地已排序切片转存 `DataInDiskByChunks`，再多路归并输出 |
 | `TopNExec` | `ctx.session_mem_tracker()` | `Open` | `Close` 调 `spill_action.set_finished()` + `spill_helper.close()` | 阶段 1 `loadChunksUntilTotalLimit` / 阶段 2 `executeTopNWhenNoSpillTriggered` 触发后，先把 `chkHeap` 落盘，再启动 `topNWorker` 边收边溢出成多个已排好序的 `DataInDiskByChunks`，最后单盘直读或磁盘多路归并 |
@@ -155,7 +155,7 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 
 | 模块与 Go 对应 | 放置 Crate（Rank） | 依赖检查（均已存在于 `Cargo.lock`，`0` 新外部 crate） | `unsafe` 策略 |
 |---|---|---|---|
-| `disk::{tempDir, tracker}`、`sys_storage`（`D00.3`） | `tidb-memory`（rank `1`） | 为 `tidb-memory` 已有的 `nix = "0.29"` 启用 `"fs"` 特性（提供 `nix::sys::statvfs::statvfs`）；文件锁直接用 Rust 1.93 标准库 `std::fs::File::try_lock()` 替代 `fslock`；目录路径直接引用已有 `tidb_base::config` | `#![deny(unsafe_code)]`，`0` `unsafe` |
+| `disk::{tempDir, tracker}`、`sys_storage`（`D00.3`） | `tidb-memory`（rank `1`） | 为 `tidb-memory` 已有的 `nix = "0.29"` 启用 `"fs"` 特性（提供 `nix::sys::statfs::statfs`，在 Linux 与 macOS 均可用）；文件锁直接用 Rust 1.93 标准库 `std::fs::File::try_lock()` 替代 `fslock`；目录路径直接引用已有 `tidb_base::config` | `#![deny(unsafe_code)]`，`0` `unsafe` |
 | `checksum`、`encrypt`、`SpillFile` / `diskFileReaderWriter`（`#609 B2`、`D00.3`、`D01.7`） | `tidb-chunk`（rank `3`） | `Cargo.lock` 已含 `crc32fast = "1.5.3"`、`aes = "0.8.4"`、`cipher = "0.4.4"`、`tempfile = "3.27.0"`、`getrandom`/`rand`；`encrypt` 使用 `aes::Aes128` + 15 行大端计数异或块函数实现 AES-128-CTR（与 Go `cipher.NewCTR` 逐字节一致，无需引入 `ctr` crate） | `#![deny(unsafe_code)]`，`0` `unsafe` |
 | `serialization`（`D00.3` 49 个函数） | `tidb-chunk`（rank `3`） | 因 `deserialization_util.go:33` 的 `PosAndBuf::reset` 必须接收 `&chunk::Column`，`tidb-chunk`（rank 3）是能同时见到 `tidb-types` 与 `Column` 的最底层 crate | `#![deny(unsafe_code)]`；Go 原版的 `unsafe.Pointer` 读写全部改为安全小端字节序（`to_le_bytes`/`from_le_bytes`） |
 | `GlobalDiskUsageTracker`、`GlobalPanicOnExceed`、`ExecCtx::session_mem_tracker` | `tidb-executor`（rank `14`）+ `tidb-memory`（`Tracker::get_parent` 公开） | 仅依赖既有下层 crate | `#![deny(unsafe_code)]` |
@@ -168,13 +168,13 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
    - `InitializeTempDir()`：若目录不存在则创建目录并设 Unix 权限 `0750`；打开/创建 `<temp_storage_path>/_dir.lock` 并调用非阻塞排他锁 `File::try_lock()`。若已被其他实例占用（`TryLockError::WouldBlock`），按 `N9`（可观测性与日志规范）/ `CLAUDE.md` Rule 12 使用 `tidb_base::log_error!` 输出与 Go `tempDir.go:76-79` 一致的错误信息后返回错误。将锁句柄长期保存在全局进程级 `LazyLock<Mutex<Option<File>>>`（保证进程退出前锁不被 Drop 释放）。读取目录项：若存在除 `_dir.lock` 与 `record` 之外的遗留子目录/文件，派发后台异步清理任务（`tokio::task::spawn_blocking` 或 `std::thread::spawn` 避免阻塞启动/请求路径）逐个 `remove_dir_all`/`remove_file`，失败记 WARN（`"Remove temporary file error"`）。
    - `CleanUp()`：释放并关闭全局 `_dir.lock` 文件句柄。
    - `CheckAndCreateDir(path)`：目录不存在时以 `0750` 递归创建。
-2. **磁盘容量探测（`tidb-memory::sys_storage`，对齐 Go `pkg/util/sys/storage/sys_posix.go`）**：
-   - 调用 `nix::sys::statvfs::statvfs(path)` 计算 `stat.blocks_available() as u64 * stat.fragment_size() as u64`（等价 Go `Bavail * uint64(Bsize)`，Unix 下返回非特权用户可用字节容量；Windows 保留 `fs2`/标准 API 占位或 `cfg(unix)` / `cfg(not(unix))` 编译全覆盖）。
+2. **磁盘容量探测（`tidb-memory::sys_storage`，对齐 Go `pkg/util/sys/storage/sys_posix.go:22-30`）**：
+   - 调用 `nix::sys::statfs::statfs(path)`（使用 `nix = "0.29"` `"fs"` 特性，覆盖 Linux 与 macOS），按 `(stat.blocks_available() as u64).saturating_mul(stat.block_size() as u64)` 计算非特权用户可用字节容量，与 Go `syscall.Statfs` 的 `stat.Bavail * uint64(stat.Bsize)` 精确对齐 `L1`（Windows 保留条件编译标准实现或兼容性占位，保证全平台编译）。
 3. **`poc-server`（`crates/poc/server/src/main.rs`）**：
    - 新增 CLI 参数（`Args` 结构体，并遵循 `is_cli` 覆盖配置文件优先级；核实 Go `cmd/tidb-server/main.go:218,551-553` 与 `crates/base/src/config/types_gen.rs:27-29`：`temp_dir` 与 `temp_storage_path` 在 Go 中是两个独立配置项，互不为别名）：
      - `--temp-dir`（精确对齐 Go `cmd/tidb-server/main.go:218,551-553`，仅覆写 `cfg.temp_dir`，默认 `"/tmp/tidb"`，与 OOM 落盘目录无关）
-     - `--tmp-storage-path`（与 Go TOML 配置项 `tmp-storage-path` 同名，仅覆写 `cfg.temp_storage_path` 后再经 `update_temp_storage_path()` 规范化）
-     - `--tmp-storage-quota`（与 Go TOML 配置项 `tmp-storage-quota` 同名，仅覆写 `cfg.temp_storage_quota`）
+     - `--tmp-storage-path`（与 Go TOML 配置项 `tmp-storage-path` 同名，仅覆写 `cfg.temp_storage_path` 后再经 `update_temp_storage_path()` 规范化；**在 `clap` `--help` 输出及使用文档中明确标注为 `tidb-rs` 独有的 CLI 扩展参数**，Go `tidb-server` 仅通过 TOML 配置该项）
+     - `--tmp-storage-quota`（与 Go TOML 配置项 `tmp-storage-quota` 同名，仅覆写 `cfg.temp_storage_quota`；**同样在 `--help` 与使用文档中明确标注为 `tidb-rs` 独有的 CLI 扩展参数**）
    - 若 `EnableTmpStorageOnOOM.load(SeqCst)` 为真：在配置确定后、`printInfo()` 之前调用 `cfg.update_temp_storage_path()`、`disk::initialize_temp_dir()`（失败则 `log_fatal!` + exit）和 `check_temp_storage_quota()`（若 `cfg.temp_storage_quota >= 0` 且 `capacity_byte < cfg.temp_storage_quota as u64`，使用 Go `cmd/tidb-server/main.go:362` 精确格式化文本 `log_fatal!` 并退出）。
    - 启动后端组件时调用 `GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(tidb_cfg.temp_storage_quota)`。
    - 在优雅停机/信号处理器清理路径调用 `tidb_memory::disk::cleanup()`。
@@ -209,19 +209,75 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 
 **为什么必须使用 `SpillFile` + `NamedTempFile`（`Drop` 守卫）**：
 - 在异步任务调度或 `KILL` / future `Drop` 取消场景下，Go 原生通过 `defer` / `Close()` 显式调用 `os.Remove` 容易在异常提前返回或 Future 被 Abort 时漏删临时文件；Rust 将 `NamedTempFile`（或在已主动 `close()` 时先删文件并置零 `DiskTracker`）封装在 `SpillFile` 及其 `Drop` 实现中，结合 `CLAUDE.md` Rule 8 保证无论正常 `Close`、错误返回、`KILL` 还是任务取消 drop，均实现 **0 泄漏临时文件 + DiskTracker 严格归零**。
-- **修复 Go `offWrite` 内部重复计算（见 §6.1）**：Go `diskFileReaderWriter.write`（`chunk_util.go:254`）已执行 `l.offWrite += int64(writeNum)`，而 `DataInDiskByChunks.Add`（`chunk_in_disk.go:123`）又额外执行一次 `d.dataFile.offWrite += serializedBytesNum`，导致 `chunk_in_disk` 中 `offWrite` 为真实长度的 2 倍（虽因 `off` 单调递增未立刻报错，但污染了 `SectionReader` 长度上界）。`SpillFile` 在单一写入入口 `write_all()` 内**仅精确累加一次真实写入的逻辑长度 `logical_len`**。
+- **统一写入入口修复 Go `offWrite` 统计分裂与重复累加（见 §6.1 第 3 条）**：Go 的 `diskFileReaderWriter.write`（`pkg/util/chunk/chunk_util.go:252-256`）已执行 `l.offWrite += int64(writeNum)`，而 `DataInDiskByChunks.Add`（`pkg/util/chunk/chunk_in_disk.go:112, 123`）调完 `d.dataFile.write(d.buf)` 后又手工重复累加一次 `d.dataFile.offWrite += serializedBytesNum`；与之不同，`DataInDiskByRows.Add`（`pkg/util/chunk/row_in_disk.go:94-95, 104-105`）绕过 `write()`，改为直接获取 `l.dataFile.getWriter()` / `l.offsetFile.getWriter()` 供 `chkInDisk.WriteTo(...)` 与 `offsetsOfRows.WriteTo(...)` 流式写入，再手工执行 `l.dataFile.offWrite += n` 与 `l.offsetFile.offWrite += n2`。Rust 中 **`SpillFile` 直接实现 `std::io::Write`（或通过 `writer(&mut self)` 返回封装该计数语义的写者 `SpillWriter<'_>`）**，在 `Write::write` 内部唯一一次精确累加真实逻辑字节长度 `logical_len`；因此无论是 `DataInDiskByChunks` 还是走 `WriteTo` 路径的 `DataInDiskByRows`，所有写入途径均通过 `Write::write` 自动维护唯一的 `logical_len`，调用侧绝不手工 `offWrite += ...`。
 
-### 3.4 `N3` / `NoSteal` 阻塞 I/O 与防死锁并发设计
+### 3.4 `N3` / `NoSteal` 阻塞 I/O、防死锁背压与只读阶段落盘设计
 
-这是本 spec 最关键的架构与并发安全边界。Go TiDB 依赖 G-M-P 调度器把 `sync.Cond.Wait()` 阻塞的 goroutine 让出给运行核上的其它 goroutine；而在 Rust 的 `NoSteal`（单线程 `current_thread`）和有界线程池环境下（规范 `N3 §3.1, §3.6`）：
-1. **禁止直接在 Tokio worker 线程执行同步磁盘读写**：所有成批文件创建、整批 Chunk 序列化写盘与随机/顺序磁盘读取回放，**必须**通过 `ExecCtx::pool` 内的 **`BlockingPool::spawn_blocking(BlockingKind::Spill, ...)`**（`crates/runtime/src/blocking.rs:28-30` 已专门预留 `BlockingKind::Spill`，独立 256 槽队列，不与其它阻塞工作互相饿死）卸载到专用阻塞线程池，避免触发 `N3` poll-stall（`>10ms`）告警或饿死调度器。
-2. **禁止在 `ActionOnExceed::action` 内阻塞等待（消除 `NoSteal` 死锁）**：
-   - `Tracker::checkpoint` 在调用 `ActionOnExceed::action` 时可能运行在异步任务或持锁前夕的同步函数中。如果像 Go 那样在 `Action` 内部执行 `cond.Wait()`（如 `ParallelAggSpillDiskAction`、`parallelSortSpillAction`、`topNSpillAction`、`SpillDiskAction`、`sortPartitionSpillDiskAction`）或同步跑文件 I/O，在 `NoSteal` 拓扑下单线程正卡在 `Action::action()` 同步等待条件变量，而负责实际写盘并释放空间的兄弟异步任务根本没有机会在同一线程被 poll，造成**必现死锁**。
-   - **Rust L2 统一替代方案（非阻塞标志 + 异步等待）**：
-     1. **`ParallelAgg` / `ParallelSort` / `TopN`**：`ActionOnExceed::action(t)` **仅取短互斥锁设置状态标志**（如 `NeedSpill`）并记录 `bytes_consumed`/`bytes_limit` 后**立刻返回**；当 `status == InSpilling` 且无法再设置新落盘请求时，**不阻塞 `Wait()`**，而是直接判断 `!hasEnoughDataToSpill`（或在需要升格时触发 fallback）并返回，把等待迁移到异步 worker 轮询点：`await_end_of_spill().await`（基于 `tokio::sync::Notify` 实现，0 CPU 自旋且完全让出调度器）。实际落盘方法 `spill()` 内部密集读写 I/O 通过 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 执行。
-     2. **`RowContainer`、`SortedRowContainer` 与 `SortPartition`（落实 `N3-A1 §3.2` L263 契约）**：Go 的 `SpillDiskAction.Action` 另起后台 goroutine 与读协程通过 `mutexForRowContainer` 竞争读写锁。Rust 中 **`SpillDiskAction::action` 只原子置位 `need_spill = true`**，不派生脱缰任务、也不加锁等待；由容器当前持有者（`BuildWorkerV1`、`MergeJoinExec`、`CTEProducer`、`SortExec::fetch_chunks_unparallel`）在安全点调用 **`spill_if_needed_async(pool).await`**（在没有任何并发浅拷贝或仅在独占可变阶段时通过 `spawn_blocking(BlockingKind::Spill, ...)` 写盘并切换为 `in_disk`，然后清理内存与 `action_spill`）。这样既彻底消除单容器多线程锁争用（保留 Go 在动作顺序上的精确等价语义），又避免 `NoSteal` 死锁与析构竞态。
-     3. **只读行句柄生命周期（`HashRowContainer` 与 `MergeJoin::GroupRows`）**：当 `RowContainer` 处于内存态时，`get_row` 借用 `Arc<Chunk>`（`Row<'_>` 或 `RowHandle`）；一旦落盘（`in_disk.is_some()`），单行随机回读需要新分配承载该行的小型/缓冲 `Chunk`。Rust 对 `HashJoinV1` 的 `get_matched_rows_and_ptrs`（同时恢复 `chk_buf` / `chk_buf_size_for_one_probe` 记账，对齐 `hash_table_v1.go:467-510`）以及 `MergeJoin` 的 `GroupRows` 改用受 `RowHandle` / 私有暂存 `Chunk`（如 `GroupRows` 在本地保留最近读回的 `Arc<Chunk>` 缓存行）承载解码后的行数据，保证编译期生命周期成立且零 `unsafe`；在多探查 worker（`ProbeWorkerV1`）并发读盘场景，通过 `spawn_blocking(BlockingKind::Spill, ...)`（或同步短缓存页 + 按块预读）并在读取侧用独立文件偏移随机读 `pread`（Unix `FileExt::read_at` 是无状态并发安全的 `&File` 方法！）。
-     4. **`TopNExec` 的 `RowWithError`（`topn.rs:545-546`）**：当前 `topn.rs` 只放 `RowPtr` 进 `result_channel`，默认行必定还在 `self.heap().chunks()` 里；在落盘触发后（`GenerateTopNResultsWhenSpillOnlyOnce` / `generateResultWithMultiWayMerge`），结果行直接来自从磁盘读回的独立 `Chunk`。因此将 `TopNExec` 内部结果类型与 `SortExec` 对齐，改为携带 `RowHandle`（即 `RowWithError<RowHandle>`），内存未落盘时由 `Arc::clone(&heap_chunk)` 构成，落盘时由磁盘回读 `Arc<Chunk>` + `row_idx` 构成，零额外行拷贝。
+这是本 spec 最关键的架构与并发安全边界。Go TiDB 依赖 G-M-P 调度器把 `sync.Cond.Wait()` 阻塞的 goroutine 让出给运行核上的其它 goroutine；而在 Rust 运行时拓扑下（规范 `N3`（异步并发运行时例外）`§3.1, §3.6`；`crates/runtime/src/pool.rs:7-10, 40-42, 184-213, 306-339`）：
+
+- **先正名 `Topology::NoSteal` 模型**：`Topology::NoSteal` 并非全进程单一线程，而是 **`N` 个相互独立、线程间不窃取任务的 Tokio `current_thread` 运行时**（按 `RuntimeConfig::worker_threads` 每核一个 OS 线程）；连接任务及同一语句经 `ExecPool::spawn` 派生的子任务统一固定在所属的同一个 `current_thread` 运行时（`ExecPool::local`）上。因此，死锁逻辑在**每个独立 `current_thread` 运行时内部**均成立：同步卡死某一工作线程，意味着同一条语句派生的其余兄弟异步任务永远没有机会在该线程被 `poll`。
+- **同步 `Action` 绝不可直接调 `BlockingPool::spawn_blocking`**：`BlockingPool::spawn_blocking(BlockingKind::Spill, ...)`（`crates/runtime/src/blocking.rs:28-30, 116-142`，为落盘 I/O 独立预留 256 槽许可；由 **Part 1** 在 `ExecPool` 内挂载并提供 `blocking()` / `spawn_blocking` 入口，当测试中 `ExecCtx::pool`（`crates/executor/src/exec.rs:33`）为 `None` 时退化到 `tokio::task::spawn_blocking`）本身是 **`async fn`**（内部需 `.await` `acquire_owned().await`），只能在持有者或工作任务的异步上下文 `.await` 点执行，**绝不可**在同步签名 `ActionOnExceed::action(&self, t: &Arc<Tracker>) -> Result<(), Error>` 中调用或同步等待，亦禁止在并行/写阶段把成批写盘阻塞在 Tokio 工作线程触发 `N3` `>10ms` poll-stall 告警。
+
+#### （1）`ParallelAgg` / `ParallelSort` / `TopN` 非阻塞背压机制
+
+1. **移除 `Condvar::wait`**：`ParallelAggSpillDiskAction`（需修正现有 `crates/executor/src/aggregate/agg_spill.rs:300` 的 `wait_for_the_end_of_spill` 阻塞等待）、`ParallelSortSpillAction` 与 `TopNSpillAction` 在 `ActionOnExceed::action(t)` 内**仅取短互斥锁**并做非阻塞状态转换（绝不阻塞等待条件变量、绝不同步派生/等待 I/O），随后立即返回。
+2. **`InSpilling` 禁止状态覆写与陈旧字节回退**：当状态为 `NeedSpill` 或 `InSpilling`（异步落盘正在排空或执行写盘、尚未释放内存）时，`action()` **不覆写 `InSpilling` 为 `NeedSpill`，也不允许拿着尚未泄压的陈旧字节数（stale pre-spill bytes）立即走 `fallback`**，而是直接返回 `Ok(())`；真背压由所有可能分配内存的异步任务在自身循环的明确 **await 点** 调用基于 `tokio::sync::Notify` 的 `wait_for_spill_done().await`（并经 `tokio::select!` 监听 `finish_ch`）让出调度器来实现，直到 `spill()` 释放内存并从 `InSpilling -> SpillTriggered` 调用 `notify_waiters()` 唤醒全体等待任务；恢复执行后的任务在下一次 `consume()`/`checkpoint()` 才依据**落盘后的实际剩余字节（post-spill bytes）**重新评估 `hasEnoughDataToSpill`（继续触发下一轮 `NeedSpill`，或因剩余可落盘数据低于 `10%`/`20%` 阈值而回退 `LogOnExceed`/`PanicOnExceed`）。
+3. **排空互斥（无死锁保证）**：各并行 worker（`HashAggPartialWorker`、`ParallelSortWorker`、`TopNWorker`）必须在**释放上一块持有的 `DoneGuard`（`inflight_chunk_sync` / `fetcher_and_worker_syncer`）之后、接收下一块并构造新的 `DoneGuard` 之前** await `wait_for_spill_done().await`，确保 fetcher 的 `wait().await` 永不因 worker 带守卫挂起而互相死锁；实际磁盘批量写与恢复读通过 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 执行。
+
+#### （2）`RowContainer` / `SortedRowContainer` / `SortPartition` 两阶段模型（落实 `P0-decisions.md` `D11` 与只读阶段落盘）
+
+依据 `specs/exceptions/P0-decisions.md:31` **`D11（RowContainer 由持有者完成落盘，2026-12-01 负责人确认）`**（并对应 `specs/exceptions/N3-A1-concurrency-memory/spec.md:263` 的 `N3-A1 §3.2` 契约），同时解决构建期结束后仍可安全落盘对齐 Go `v8.5.8`：
+
+1. **写阶段（`ContainerPhase::Write`，持有者驱动 `.await` 安全点）**：
+   - 容器（`HashJoinV1` 的 `BuildWorkerV1`、`MergeJoin` 的 `MergeJoinTable`、`CTE` 的 `CteProducer`、单线程 `SortExec` 的 `fetch_chunks_unparallel`）仅有一名独占写者；
+   - **`SpillDiskAction::action` / `SortAndSpillDiskAction::action` / `SortPartitionSpillDiskAction::action` 在写阶段行为**：
+     - `NoSpill` 且 `has_enough_data_to_spill(t)` 成立：仅原子置位 `NeedSpill` 并立即返回 `Ok(())`（不阻塞、不派生线程、不回退）；
+     - **`NeedSpill` 或 `InSpilling`**（持有者尚在前往安全点或异步写盘途中）：**不覆写状态，也不根据陈旧未落盘字节立即触发 `fallback`**，返回 `Ok(())`；
+     - **`SpillTriggered`**（已落盘后再增长且 `t.check_exceed()` 仍成立）或 **`NoSpill && !has_enough_data_to_spill(t)`**（例如 `SortedRowContainer` / `SortPartition` `<= 10%` 限额）且 `t.check_exceed()` 成立：沿 `BaseOOMAction::get_fallback()` 回退触发 `LogOnExceed`（`8001`）/ `PanicOnExceed`（`8175`）；
+   - 持有者在每个 `add`/`put_chunk` 安全点调用 **`spill_if_needed(pool).await?`**（及已落盘后的异步增量写 `add_async(chk, pool).await?`），全部经 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 写 `DataInDiskByRows`/`DataInDiskByChunks` 并切换 `in_disk`、清零内存占用；
+   - 退出写阶段切入只读阶段前（`HashJoinV1` 在 `build_hash_table_for_list` 完成、`build_side.set(...)` 公开前；`CTE` 在 `res_tbl.set_done()` 之前及每次 `iter_in_tbl` 交由 `CTETableReaderExec` 扫描前；`MergeJoin` 在 `end_inner_group` 完成后进入 `GroupRows` 迭代前，`start_inner_group` 调 `rc.reset()` 时回退 `Write` + `NoSpill`；单线程 `Sort` 在 `handle_current_partition_before_exit` 排序好最后一个未落盘分区后——注：`switch_to_new_sort_partition` 切出的已落盘且内存已归零旧分区直接调 `set_finished()`），先排空挂起的写阶段 `spill_if_needed(pool).await?`，再调用 **`mark_read_only()`**（**绝不提前调用 `set_finished()`**，仅在 `Close` / `Drop` / `StorageRC::reopen` / `deref_and_close`（`ref_cnt == 0`）调用 `set_finished()`）。
+2. **只读阶段（`ContainerPhase::ReadOnly`）落盘方案抉择（选定「由 `Action` 直接同步触发冻结快照落盘」）**：
+   - **二选一对比**：另一选项「下一次探查/读边界由持有者检查标志后异步落盘」在两种正常 SQL 场景下会失效——（a）`HashJoinV1` 探查侧或 `CTE` 多个并发读算子仅持只读共享引用，已无单一可变持有者；（b）构建侧/`res_tbl` 消费并排空后，由其**上游父算子**（例如 `HashJoin`/`CTE` 之上的 `SortExec`、`HashAggExec`）分配超额内存，此时下层探查/读边界不会再被轮询，将导致 Go 成功而 `tidb-rs` 错报 `8175`。因此选定 **方案 A：只读阶段无并发写入时，由 `ActionOnExceed::action(t)` 直接同步触发落盘**，确保同查询内任意下游读者及任意上游父算子超限时均能释放该只读容器内存并与 Go `v8.5.8` 一致成功执行。
+   - **可见性与锁约束（零读写锁嵌套、零 `RwLock` 跨 I/O、零 `NoSteal` 死锁）**：
+     - **不可变快照与短读锁边界**：`RowContainer` 底层存储由 `Arc<RwLock<RowContainerStorage>>` 保护（包含 `phase`、`in_memory: Option<Arc<List>>`、`in_disk: Option<Arc<DataInDiskByRows>>`、`spill_error: Option<Error>`；供 `ShallowCopyWithNewMutex` 共享）。进入只读阶段调用 `mark_read_only()` 后，`in_memory` 冻结为不可变 `Arc<List>`，**不再有任何写操作发生**。所有只读访问（`ProbeWorkerV1`、`CTEExec`、`CTETableReaderExec`、`GroupRows`、`RowContainerReader`）**仅持有纳秒级 `RwLock::read` 取出 `Arc<Chunk>`（`in_memory`）或 `Arc<DataInDiskByRows>`（`in_disk`）克隆句柄后立即释放读锁**——严禁在持有 `RwLock::read` 期间执行任何磁盘 `FileExt::read_at`、`.await` 或 `mem_tracker.consume()`。（`CTE` 的 `StorageRC` 同步改造：克隆 `Arc<RowContainer>` 后立即释放 `StorageRC::inner` 元数据互斥锁，再进入 `RowContainer` 读写与 `mem_tracker.consume`，且 `SpillDiskAction` 从不碰 `StorageRC::inner`，杜绝锁顺序反转。）
+     - **`Action` 只读同步写盘锁序**：`SpillDiskAction` / `SortAndSpillDiskAction` / `SortPartitionSpillDiskAction` 自带只读执行串行互斥锁 `spill_exec_lock: parking_lot::Mutex<()>`（绝不等待任何 Tokio 任务，因此 `NoSteal` 当前线程自身执行写盘、不会死锁兄弟任务；`Steal` 多核并发触发时其余线程仅等待同步 OS 写盘完成）。`phase == ReadOnly` 时触发 `action(t)` 按严格五步走：
+       1. 加 `spill_exec_lock`：若状态已为 `SpillTriggered`，释放锁并检查 `t.check_exceed()`；若为 `NoSpill`（或极端竞态遗留 `NeedSpill`）且 `has_enough_data_to_spill(t)` 成立，设状态 `InSpilling`；
+       2. 短暂取 `RwLock::read`，若已 `in_disk` / 已关闭 / 空表则跳过，否则克隆冻结的 `Arc<List>`（`SortPartition` 为冻结 `Arc` 切片）并**立即释放 `RwLock::read`**；
+       3. **零锁**同步序列化写入 `DataInDiskByRows`（`SortPartition` 写入 `DataInDiskByChunks`），并挂接 `disk_tracker`（若 `GLOBAL_DISK_USAGE_TRACKER` 返回 `"Out Of Quota For Local Temporary Space!"`，短锁写 `spill_error`、清理半成品文件、置 `SpillTriggered` 后直接向外返回该磁盘配额错误）；
+       4. 写盘完成后取纳秒级 `RwLock::write`，装入 `in_disk = Some(Arc::new(...))`、把 `in_memory` 移出为局部变量、置状态 `SpillTriggered`，**立即释放 `RwLock::write`**；然后在**全部锁外**对移出的 `in_memory` 执行 `mem_tracker.replace_bytes_used(0)` 并 `drop` 冻结内存块；
+       5. 释放 `spill_exec_lock`。最后复检 `if !t.check_exceed() { return Ok(()); }`，仅当释放只读容器内存后仍超配额（或 `!has_enough_data_to_spill(t)`），才走 `BaseOOMAction::trigger_fall_back_action(t)`（`8001` / `8175`）。
+     - **行句柄与 `N3` 边界**：`RowContainer::get_chunk` / `get_row_and_append_to_chunk_if_in_disk`、`HashRowContainer`（恢复 `chk_buf` / `chk_buf_size_for_one_probe` 记账，对齐 `hash_table_v1.go:467-510`）、`MergeJoin` 的 `GroupRows` 统一返回拥有型 `Arc<Chunk>` / `RowHandle` 或追加到调用侧缓存 `chk_buf`；即使读线程刚放下 `RwLock::read` 时触发只读落盘并释放 `in_memory`，读线程手里的单个 `Arc<Chunk>` 仍安全存活至该微秒级行迭代结束，后续行立即自动切换读 `in_disk`。与**写阶段始终走 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)`**不同，极少出现的只读 OOM 阶段 `action()` 同步写盘作为有界兜底运行于触发线程，在 §6.1 登记为对 `N3` poll-stall 检测器的明示例外。
+   - **补充 `TopNExec::RowWithError`（`topn.rs:545-546`）**：为支撑落盘回读行，与 `SortExec` 一致改为 `RowWithError<RowHandle>`，内存态由 `Arc::clone(&heap_chunk)` 构成，落盘态由磁盘回读 `Arc<Chunk>` + `row_idx` 构成，零额外行拷贝。
+
+#### （3）各落盘 Action 精确状态迁移表（统一映射 `{NoSpill, NeedSpill, InSpilling, SpillTriggered, Finished}`）
+
+表中每格约定格式：`触发前提 -> 新状态；是否 fallback（原因/动作）`。
+
+| Action 类型（挂载限额 / `hasEnoughData`） | `NoSpill`（Go `notSpilled` / `0`） | `NeedSpill`（Go `needSpill` / `inSpillMode=1`） | `InSpilling`（正在落盘中） | `SpillTriggered`（已落盘 / 轮次完成待重评） | `Finished`（`Close`/`Drop` 已终止） |
+|---|---|---|---|---|---|
+| **`AggSpillDiskAction`**（单线程 `HashAgg`；软限额 `0.8 * quota`；`agg >= limit/5 && spill_times < 10`） | 若 `hasEnoughData && spill_times < 10` -> 递增 `spill_times` 置 `NeedSpill`（`in_spill_mode=1`）；**fallback 否**。否则 -> 保持 `NoSpill`；**fallback 是**（软链下一步） | 持有者尚未在 `get_next_chunk` 调 `spill_unprocessed_data` + `reset_spill_mode` -> 保持 `NeedSpill`；按 Go `agg_spill.go:337` **fallback 是**（仅走软链；硬限 `8175` 仍由 `100%` 硬限额独立判定） | （单线程无异步 `InSpilling` 态，在 `spill_unprocessed_data` 原子同步执行） | `reset_spill_mode` 后恢复可重入（若仍 `spill_times < 10 && hasEnoughData` -> `NeedSpill`，**fallback 否**；超 `10` 次或 `< 20%` -> **fallback 是**） | `BaseOOMAction::get_fallback()` 惰性跳过；直接调用返回 `Ok(())` |
+| **`ParallelAggSpillDiskAction`**（并行 `HashAgg`；软限额 `0.8 * quota`；`agg >= limit/5`；**删 `Condvar::wait` 改异步 `Notify`**） | 若 `hasEnoughData` -> 置 `NeedSpill`；**fallback 否**。若 `!hasEnoughData` -> 保持 `NoSpill`；**fallback 是**（`trigger_fall_back_action`） | 已有等待排空请求 -> 保持 `NeedSpill`（不覆写）；**fallback 否**（不在陈旧字节回退，worker 将在 await 点让出） | **严禁覆写为 `NeedSpill`** -> 保持 `InSpilling`；**fallback 否**（不在陈旧 pre-spill 字节回退，分配任务在 `wait_for_spill_done().await` 挂起形成背压） | 落盘完毕 `InSpilling -> SpillTriggered` 并 `notify_waiters()`；恢复任务再触发时按 **post-spill 字节**重评：若 `hasEnoughData` -> `NeedSpill`，**fallback 否**；若 `< 20%` -> **fallback 是** | `BaseOOMAction::get_fallback()` 惰性跳过 |
+| **`SortPartitionSpillDiskAction`**（单线程 `Sort`；`100%` 硬限额；`partition > limit/10`） | **写阶段**：`check_exceed && hasEnoughData` -> `NeedSpill`（**fallback 否**）；`!hasEnoughData` -> `NoSpill`（**fallback 是**：`8001`/`8175`）。**只读阶段**：同步写 `DataInDiskByChunks`（`InSpilling -> SpillTriggered`），释放内存后仍 `check_exceed` 才 **fallback 是** | **写阶段**：等待 `store_chunk` 安全点切分区 -> 保持 `NeedSpill`（不覆写）；**fallback 否**（不在陈旧字节提前报错） | **写阶段**（`spawn_blocking` 写盘中）：保持 `InSpilling`；**fallback 否** | 已切分区旧动作已 `set_finished()`；若未切分区却仍处于 `SpillTriggered` 且 `check_exceed` -> 保持 `SpillTriggered`；**fallback 是**（`8001`/`8175`） | `BaseOOMAction::get_fallback()` 惰性跳过 |
+| **`ParallelSortSpillAction`**（并行 `Sort`；`100%` 硬限额；`sort >= limit/10`；**删 `Condvar::wait` 改异步 `Notify`**） | `check_exceed && hasEnoughData` -> `NeedSpill`（**fallback 否**）；`check_exceed && !hasEnoughData` -> `NoSpill`（**fallback 是**：`8001`/`8175`） | 保持 `NeedSpill`（不覆写）；**fallback 否**（任务进入 `wait_for_spill_done().await`） | **严禁覆写为 `NeedSpill`** -> 保持 `InSpilling`；**fallback 否**（不在陈旧 pre-spill 字节提前触发 `8175`，任务于 `wait_for_spill_done().await` 背压挂起） | `spill()` 结束释放内存（`InSpilling -> SpillTriggered`）并 `notify_waiters()`；恢复后基于 **post-spill 字节**重评：`check_exceed && hasEnoughData` -> `NeedSpill` 开启下一轮（**fallback 否**）；`check_exceed && !hasEnoughData` -> **fallback 是**（`8001`/`8175`） | `BaseOOMAction::get_fallback()` 惰性跳过 |
+| **`TopNSpillAction`**（`TopN`；`100%` 硬限额；`topn >= limit/10`；**删 `Condvar::wait` 改异步 `Notify`**） | `check_exceed && hasEnoughData` -> `NeedSpill`（**fallback 否**）；`check_exceed && !hasEnoughData` -> `NoSpill`（**fallback 是**：`8001`/`8175`） | 保持 `NeedSpill`（不覆写）；**fallback 否** | **严禁覆写为 `NeedSpill`** -> 保持 `InSpilling`；**fallback 否**（不在陈旧 pre-spill 字节提前报错，阶段 2/worker 于 await 点挂起背压） | `spill()` 完成并 `notify_waiters()`；恢复后基于 **post-spill 字节**重评：`check_exceed && hasEnoughData` -> `NeedSpill` 下一轮（**fallback 否**）；`check_exceed && !hasEnoughData` -> **fallback 是**（`8001`/`8175`） | `BaseOOMAction::get_fallback()` 惰性跳过 |
+| **`SpillDiskAction` / `SortAndSpillDiskAction`**（`RowContainer` 恒 `true` / `SortedRowContainer > limit/10`；`100%` 硬限额） | **写阶段**：`check_exceed && hasEnoughData` -> `NeedSpill`（**fallback 否**）；`!hasEnoughData` -> **fallback 是**。<br>**只读阶段**：`check_exceed && hasEnoughData` -> 获 `spill_exec_lock` 同步 `InSpilling -> SpillTriggered`，锁外删 `in_memory` 释内存；仅当 `t.check_exceed()` 仍真才 **fallback 是**（盘满则直接返盘配额错） | **写阶段**：等持有者安全点 -> 保持 `NeedSpill`（不覆写）；**fallback 否**。<br>**只读阶段**：同 `NoSpill` 竞态兜底执行冻结同步落盘并转 `SpillTriggered` | **写阶段**：保持 `InSpilling`；**fallback 否**。<br>**只读阶段**：`Steal` 多线程并发进入时在 `spill_exec_lock` 等同步 OS 写盘完成（零 Tokio 任务等待），随后按 `SpillTriggered` 复检 `t.check_exceed()` | 保持 `SpillTriggered`；当 `t.check_exceed()` 成立 -> **fallback 是**（`8001`/`8175`）；当 `!t.check_exceed()` -> 返回 `Ok(())` | `BaseOOMAction::get_fallback()` 惰性跳过 |
+
+#### （4）全部落盘算子 Await-Point 与安全点清单表
+
+| 算子 | Rust 异步任务 / 循环位置 | Await 点 / 安全点操作与防死锁规则 |
+|---|---|---|
+| 并行 `HashAgg` | `HashAggExec::fetch_child_data`（`crates/executor/src/aggregate/agg_hash_executor.rs:916`） | 循环顶部 `exec::next` 前 await `spill_helper.wait_for_spill_done().await` 并调 `Self::spill_if_need`；向 worker 发送后调 `Self::spill_if_need`（`inflight_chunk_sync.wait().await` -> `Self::spill` 经 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 写 256 分区、减内存并 `notify_waiters()`） |
+| 并行 `HashAgg` | `HashAggPartialWorker::run` / `fetch_chunk_and_process`（`agg_hash_partial_worker.rs:74, 171`） | 在**每轮顶部、`get_child_input().await` 与构建 `DoneGuard(inflight_chunk_sync)`（`L90`）之前**检查若 `NeedSpill`/`InSpilling` 则 await `spill_helper.wait_for_spill_done().await`（`tokio::select!` 监听 `finish_ch`），确保不持 `DoneGuard` 阻塞排空、落盘期间不向 `partial_results_map` 追加分配 |
+| 并行 `HashAgg` | `HashAggFinalWorker::run` / `restore_data_from_disk` / `merge_input_into_result_map`（`agg_hash_final_worker.rs:114, 145, 260`） | 入口 `partial_worker_waiter.wait().await` 等全部分区写盘结束后再恢复；`get_input_from_disk` / `restore_data_from_disk` 读盘经 `BlockingPool::spawn_blocking`；合并与输出循环内保底 `CheckpointStride::checkpoint(&exec_ctx).await?` |
+| 并行 `Sort` | `ChunkFetcher::fetch_loop`（`crates/executor/src/sortexec/sort.rs:1225`） | 循环顶部 `exec::next` 前 await `spill_helper.wait_for_spill_done().await` 并调 `check_spill_and_execute().await`；发块入有界 `chunk_channel` 后再次调 `check_spill_and_execute().await`（`fetcher_and_worker_syncer.wait().await` -> `spill()` 经 `spawn_blocking` 写盘、`release_memory` 并 `notify_waiters()`）；尾清理调异步 `spill_remaining_rows_when_needed().await` |
+| 并行 `Sort` | `ParallelSortWorker::fetch_chunks_and_sort_impl`（`parallel_sort_worker.rs:277`） | 在**每轮顶部、`recv_chunk` 与构建 `DoneGuard(fetcher_and_worker_syncer)`（`L306`）之前** await `spill_helper.wait_for_spill_done().await`（监听 `finish_ch`），阻止落盘期继续收块排序并避免持守卫死锁排空 |
+| 并行 `Sort` | `ResultGenerator::generate_result_from_memory`（`crates/executor/src/sortexec/sort.rs:1393`） | 进入合并前若 `InSpilling` 先 await `wait_for_spill_done().await`；循环中（`L1436`）检查 `spill_helper.is_spill_needed()` 即返 `Ok(true)` 转入 `spill_sorted_rows_in_memory().await` 与 `generate_result_from_disk().await`（均经 `BlockingPool::spawn_blocking`） |
+| `TopN` | `TopNExec::load_chunks_until_total_limit`、`execute_top_n_when_no_spill_triggered`、`generate_top_n_results_when_no_spill_triggered`（`crates/executor/src/sortexec/topn.rs:236, 270, 374, 397`） | 阶段 1 `add(src_chk)` 后、阶段 2 循环首尾与发送期每 10 行检查 `is_spill_needed()`，立即跳出并以 `BlockingPool::spawn_blocking` 异步执行 `spill_top_n_exec_heap().await` / `execute_top_n_when_spill_triggered().await`（后二者及 `generate_top_n_results*` 改为 `async fn`） |
+| `TopN` | `TopNExec::fetch_chunks_from_child`（`topn.rs:313` 补齐）与 `TopNWorker::fetch_chunks_and_process_impl`（新增 `topn_worker.rs`） | fetcher 循环顶部 await `wait_for_spill_done().await` + `check_spill_and_execute().await`，发块后调用 `check_spill_and_execute().await`（排空 `fetcher_and_worker_syncer` -> `spawn_blocking` 写盘并 `notify_waiters()`）；`TopNWorker` 在循环顶部、`recv_chunk` / `DoneGuard` 及插入 `chkHeap` 前 await `wait_for_spill_done().await` |
+| `HashJoinV1` | `build_hash_table_for_list`（`crates/executor/src/join/hash_join_v1.rs:717`）与 `fetch_and_build_hash_table`（`L543-571`） | 写循环每次 `build_hash_table_for_chunk` 后于安全点调用 `row_container.spill_if_needed(ctx.blocking_pool()).await?`（已落盘后新块走 `add_async(..., pool).await?`）；出循环后于 `build_side.set(...)`（`L567`）前排空并调 `mark_read_only()`，切入方案 A 只读可落盘 |
+| `MergeJoin` | `MergeJoinExec::fetch_next_inner_group`（`crates/executor/src/join/merge_join.rs:81`） | 每次 `hand_over_child_chunk` 后于 `.await` 安全点调用 `inner_table.spill_if_needed(ctx.blocking_pool()).await?`（及 `add_async`）；单键组 `GroupStep::Done` 进入 `GroupRows` 前调 `mark_read_only()`；下一键组 `start_inner_group` 调 `rc.reset()`（`merge_join_core.rs:465`）复归 `Write` + `NoSpill` |
+| `CTE` | `CteProducer::{compute_seed_part, compute_recursive_part, setup_tbls_for_new_iteration}`（`crates/executor/src/cte.rs:464, 510, 577`） | 将 `setup_tbls_for_new_iteration` 改为 `async fn`；三处向 `iter_in_tbl` / `res_tbl` / `iter_out_tbl` 写入后均调 `spill_if_needed(ctx.blocking_pool()).await?`（及 `add_async`）；`iter_in_tbl` 交由 `recursive_exec` 读前及 `res_tbl` 调 `set_done()`（`L459`）前排空并调 `mark_read_only()` |
+| 单线程 `Sort` | `SortExec::fetch_chunks_unparallel`（`crates/executor/src/sortexec/sort.rs:504`，`store_chunk` 改为 `async fn`） | 每次 `cur_partition.add(&chk)` 后检查 `cur_partition.need_spill()`，经 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 排序写盘并 `switch_to_new_sort_partition`（置已清零旧分区 action `set_finished()`）；退出循环排序末分区后若仍在内存则调 `mark_read_only()` |
 
 ### 3.5 容器二进制格式（L1 字节对齐）
 
@@ -249,15 +305,15 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 | Part | 名称与核心范围 | 归属既有块 | 新移植 Go 函数数 | 消除 `stubs.tsv` | 消除 `stub_ratchet`（`28` 基线） | 预估改动量（不含向量） |
 |---|---|---|---|--:|--:|--:|
 | **Part 1（`SP1`）** | `disk::tempDir`/`tracker` + `sys_storage` + `checksum` + `encrypt` + `SpillFile`（`#609 B2`）+ `GlobalDiskUsageTracker` + `poc-server` CLI/启停接线 + `ExecCtx::session_mem_tracker` | `D00.3`（31）、`D01.7`（5）、`D12.2`、`D05.3`、`D03.1` | **36**（`D00.3` 31 + `D01.7` 5） | 0 | 0（`28 -> 28`） | ~1,500 行 |
-| **Part 2（`SP2`）** | `DataInDiskByChunks` 全量读写 + `unparallel HashAggExec` 接入 `session_mem_tracker` 闭环 | `D01.10`（18）、`D12.3` | **18**（`D01.10`） | **2** | **2**（`28 -> 26`） | ~900 行 |
+| **Part 2（`SP2`）** | `DataInDiskByChunks` 全量读写 + `unparallel HashAggExec` 接入 `session_mem_tracker` 闭环 + 路由器 `SYNCED_SYSVARS` / `IGNORED_SYSVARS` 并发与落盘开关同步 | `D01.10`（18）、`D12.3` | **18**（`D01.10`） | **2** | **2**（`28 -> 26`） | ~950 行 |
 | **Part 3（`SP3`）** | `DataInDiskByRows`（双文件行式落盘、顺序 chunk 与随机 row 读回、`ReaderWithCache`） | `D01.10`（21） | **21**（`D01.10`） | 0 | 0（`26 -> 26`） | ~900 行 |
-| **Part 4（`SP4`）** | `RowContainer` 落盘 + `SortedRowContainer` + `SpillDiskAction` / `SortAndSpillDiskAction` + `rowContainerReader` + `iterator4RowContainer` | `D01.10`（37）、`D01.7`（9） | **46**（`D01.10` 37 + `D01.7` 9） | **1** | **1**（`26 -> 25`） | ~1,500 行 |
+| **Part 4（`SP4`）** | `RowContainer` 写/只读双阶段落盘 + `SortedRowContainer` + `SpillDiskAction` / `SortAndSpillDiskAction` + `rowContainerReader` + `iterator4RowContainer` | `D01.10`（37）、`D01.7`（9） | **46**（`D01.10` 37 + `D01.7` 9） | **1** | **1**（`26 -> 25`） | ~1,600 行 |
 | **Part 5a（`SP5a`）** | `SortExec` 单/并行落盘、`sortPartition` 落盘、`reloadCursor` 与 `externalSorting` 外部归并 | `D12.5`（27 生产 + 8 测试辅助） | **27**（+8 测试辅助） | **7** | **9**（`25 -> 16`） | ~1,600 行 |
 | **Part 5b（`SP5b`）** | `TopNExec` 落盘（`topn_spill` + `topn_worker` + `topn` 多阶段/多路归并 + `RowWithError<RowHandle>`） | `D12.5`（29） | **29** | **6** | **11**（`16 -> 5`） | ~1,600 行 |
 | **Part 6a（`SP6a`）** | `pkg/util/serialization`（49）+ `D12.4` 并行聚合落盘序列/反序列化辅助（66）及 7 类聚合函数（30） | `D00.3`（49）、`D12.4` Part S（96） | **145**（`D00.3` 49 + `D12.4` 96） | 0 | 0（`5 -> 5`） | ~1,700 行 |
 | **Part 6b（`SP6b`）** | `D12.4` 剩余两大变体文件 `func_first_row.go`（30）与 `func_max_min.go`（36）落盘序列化 | `D12.4` Part S（66） | **66**（`D12.4`） | 0 | 0（`5 -> 5`） | ~1,100 行 |
-| **Part 7（`SP7`）** | 并行 `HashAggExec` 落盘与分区恢复（`D12.3` Part C 15 个函数）+ 路由器 `SYNCED_SYSVARS` 并发/并行落盘开关 | `D12.3` Part C（15） | **15**（`D12.3`） | **3** | **3**（`5 -> 2`） | ~1,400 行 |
-| **Part 8（`SP8`）** | `HashJoinV1`、`MergeJoin`、`CTE` 落盘接线与 `R51`/`R55`/`R64` 偏差裁定回收 | `D12.6`、`D12.8`、`D12.10` | **2+**（`HashJoinV1` `ActionSpill`/`chk_buf` 等接线及未补录清理） | **2** | **2**（`2 -> 0`） | ~1,400 行 |
+| **Part 7（`SP7`）** | 并行 `HashAggExec` 非阻塞背压落盘与分区恢复（`D12.3` Part C 15 个函数） | `D12.3` Part C（15） | **15**（`D12.3`） | **3** | **3**（`5 -> 2`） | ~1,350 行 |
+| **Part 8（`SP8`）** | `HashJoinV1`、`MergeJoin`、`CTE` 写/只读双阶段落盘接线与 `R51`/`R55`/`R64` 偏差裁定回收 | `D12.6`、`D12.8`、`D12.10` | **2+**（`HashJoinV1` `ActionSpill`/`chk_buf` 等接线及未补录清理） | **2** | **2**（`2 -> 0`） | ~1,450 行 |
 | **Part 9（`SP9`，可选后续）** | `CursorRowContainer` 接入 `RowContainer` + `RowContainerReader` + `DefCursorFetchSpillPriority` | `D03.1` | 适配重构（复用 Part 4） | 0 | 0 | ~700 行 |
 | **必选合计（Part 1–8）** | — | **全归现有块（0 新块）** | **`D01.10`: 76（100/100）<br>`D01.7`: 14（330/330）<br>`D00.3`: 80<br>`D12.4`: 162（663/663）<br>`D12.3`: 15（100/100）<br>`D12.5`: 56（+8 测试）** | **21 / 21** | **28 / 28** | 每 PR 均 `<= ~1.7k` 行 |
 
@@ -266,14 +322,14 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 ```mermaid
 flowchart LR
   P1["Part 1 (SP1): disk / sys_storage / checksum / encrypt / SpillFile / poc-server / ExecCtx"]
-  P2["Part 2 (SP2): DataInDiskByChunks + Unparallel HashAgg Spill"]
+  P2["Part 2 (SP2): DataInDiskByChunks + Unparallel HashAgg Spill + Router Sync"]
   P3["Part 3 (SP3): DataInDiskByRows + ReaderWithCache"]
-  P4["Part 4 (SP4): RowContainer Spill / SortedRowContainer / rowContainerReader / iterator4RowContainer"]
+  P4["Part 4 (SP4): RowContainer Spill (Write+ReadOnly) / SortedRowContainer / rowContainerReader / iterator4RowContainer"]
   P5a["Part 5a (SP5a): SortExec Spill & External Merge"]
   P5b["Part 5b (SP5b): TopNExec Spill & Multi-Way Merge"]
   P6a["Part 6a (SP6a): util/serialization + aggfuncs spill helpers & 7 aggfuncs"]
   P6b["Part 6b (SP6b): aggfuncs first_row & max_min spill"]
-  P7["Part 7 (SP7): Parallel HashAgg Spill / Restore + Router Sync"]
+  P7["Part 7 (SP7): Parallel HashAgg Back-Pressure Spill / Restore"]
   P8["Part 8 (SP8): HashJoinV1 / MergeJoin / CTE Spill + Retire R51/R55/R64"]
   P9["Part 9 (SP9 Optional): CursorRowContainer Spill (D03.1)"]
 
@@ -299,13 +355,13 @@ flowchart LR
 #### Part 1（`SP1`）：`disk`、`sys_storage`、`checksum`、`encrypt`、`SpillFile`（`#609 B2`）与服务端全局接线
 
 - **目标文件**：
-  - `crates/memory/Cargo.toml`（`nix` 增 `"fs"` 特性）、`crates/memory/src/lib.rs`、`crates/memory/src/tracker.rs`（公开 `pub fn get_parent(&self) -> Option<Arc<Tracker>>`）
+  - `crates/memory/Cargo.toml`（`nix` 增 `"fs"` 特性，提供 `nix::sys::statfs::statfs`）、`crates/memory/src/lib.rs`、`crates/memory/src/tracker.rs`（公开 `pub fn get_parent(&self) -> Option<Arc<Tracker>>`）
   - `crates/memory/src/disk.rs`（`tempDir.go` 5 个函数 + `tracker.go` 类型别名 `DiskTracker` / 构造函数）
-  - `crates/memory/src/sys_storage.rs`（`GetTargetDirectoryCapacity`）
+  - `crates/memory/src/sys_storage.rs`（`GetTargetDirectoryCapacity`，调用 `nix::sys::statfs::statfs` 对齐 `Bavail * Bsize`）
   - `crates/chunk/Cargo.toml`（引入 workspace 既有的 `crc32fast`、`aes`、`cipher`、`tempfile`）、`crates/chunk/src/lib.rs`
-  - `crates/chunk/src/checksum.rs`、`crates/chunk/src/encrypt.rs`、`crates/chunk/src/chunk_util.rs`（实现 `#609 B2` `SpillFile` / `diskFileReaderWriter`）
-  - `crates/executor/src/exec.rs`（`ExecCtx::session_mem_tracker(&self) -> Option<Arc<Tracker>>`）、`crates/executor/src/select.rs`（`GLOBAL_DISK_USAGE_TRACKER`、`GlobalPanicOnExceed`、在 `reset_context_of_stmt` 将 `vars.disk_root` attach 到 `GLOBAL_DISK_USAGE_TRACKER`）
-  - `crates/poc/server/src/main.rs`（`--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` 参数、启动目录初始化、容量检查、`GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit` 与停机 `CleanUp`）
+  - `crates/chunk/src/checksum.rs`、`crates/chunk/src/encrypt.rs`、`crates/chunk/src/chunk_util.rs`（实现 `#609 B2` `SpillFile` / `diskFileReaderWriter`，实现 `std::io::Write` 统一累加唯一 `logical_len`）
+  - `crates/runtime/src/pool.rs`（在 `ExecPool` 内持有全局共享 `BlockingPool` 并提供 `pub fn blocking(&self) -> &BlockingPool`）、`crates/executor/src/exec.rs`（`ExecCtx::session_mem_tracker(&self) -> Option<Arc<Tracker>>` 与 `ExecCtx::blocking_pool(&self) -> Option<&BlockingPool>`）、`crates/executor/src/select.rs`（`GLOBAL_DISK_USAGE_TRACKER`、`GlobalPanicOnExceed`、在 `reset_context_of_stmt` 将 `vars.disk_root` attach 到 `GLOBAL_DISK_USAGE_TRACKER`）
+  - `crates/poc/server/src/main.rs`（`--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` 参数——后两项在 `--help` 与文档中显式标为 `tidb-rs` 独有 CLI 扩展、启动目录初始化、容量检查、`GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit` 与停机 `CleanUp`）
 - **移植 Go 函数（36 个）**：
   - `D00.3`（31 个）：`disk/tempDir.go`（`CheckAndInitTempDir`、`checkTempDirExist`、`InitializeTempDir`、`CleanUp`、`CheckAndCreateDir` = 5）；`sys/storage/sys_{posix,windows,other}.go`（`GetTargetDirectoryCapacity` 3）；`checksum/checksum.go`（`NewWriter`、`Writer.{AvailableSize,Write,Buffered,Flush,GetCache,GetCacheDataOffset,Close}`、`NewReader`、`Reader.ReadAt` = 10）；`encrypt/aes_layer.go`（`NewCtrCipher`、`NewCtrCipherWithBlockSize`、`CtrCipher.stream`、`NewWriter`、`Writer.{AvailableSize,Write,Buffered,Flush,GetCache,GetCacheDataOffset,Close}`、`NewReader`、`Reader.ReadAt` = 13）。
   - `D01.7`（5 个）：`chunk_util.go`（`diskFileReaderWriter.{initWithFileName,getReader,getSectionReader,getWriter,write}`）。
@@ -316,11 +372,12 @@ flowchart LR
   3. `SpillFile`：文件权限 `0600`、`Drop`（含错误路径与提早丢弃）后文件物理消失且 `DiskTracker` 字节归零、`GLOBAL_DISK_USAGE_TRACKER` 超限精准返回 `"Out Of Quota For Local Temporary Space!"`；
   4. `poc-server` 带过小 `--tmp-storage-quota` 与隔离 `--tmp-storage-path` 的启动测试/二进制校验。
 
-#### Part 2（`SP2`）：`DataInDiskByChunks`（`D01.10`）与单线程 `HashAggExec` 落盘闭环
+#### Part 2（`SP2`）：`DataInDiskByChunks`（`D01.10`）、单线程 `HashAggExec` 落盘与路由器 4 项开关同步
 
 - **目标文件**：
   - `crates/chunk/src/chunk_in_disk.rs`
   - `crates/executor/src/aggregate/agg_hash_executor.rs`（仅在 `is_unparallel_exec` 时通过 `ctx.session_mem_tracker()` 设置 `self.session_mem_tracker`；并将异步 I/O 调用处通过 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 封装；保持**并行 `HashAggExec` 的 `session_mem_tracker` 暂不注入**至 Part 7）
+  - `crates/poc/session/src/router/sync.rs`、`crates/poc/session/src/lib.rs`（将 `tidb_executor_concurrency`、`tidb_hashagg_partial_concurrency`、`tidb_hashagg_final_concurrency`、`tidb_enable_parallel_hashagg_spill` 提前加入 `SYNCED_SYSVARS` 与 `IGNORED_SYSVARS`）
 - **移植 Go 函数（18 个 `D01.10`）**：
   - `chunk_in_disk.go` 剩余全部 18 个条目（与既有的 5 个合计 `23/23`）：`Add`、`FillChunk`、`GetChunk`、`deserializeChunkData`、`deserializeColMeta`、`deserializeColumns`、`deserializeDataToChunk`、`deserializeOffsets`、`deserializeSel`、`getChunkSize`、`initDiskFile`、`readFromFisk`、`serializeChunkData`、`serializeColMeta`、`serializeColumns`、`serializeDataToBuf`、`serializeOffset`、以及 `injectChunkInDiskRandomError`（记为测试不移植边界/以可注入错替代）。
 - **消除 Stubs（2 条 `stubs.tsv` / 2 个 `stub_ratchet`）**：
@@ -328,8 +385,9 @@ flowchart LR
   - `crates/chunk/src/chunk_in_disk.rs:76` `get_chunk`
 - **验收要点**：
   1. `chunk_in_disk.rs` 覆盖固定长/变长/Decimal/Time/JSON/Enum/Vector 列、带 `sel` 选择数组（如 `is_full_chk == true` 与稀疏 `sel`）、明文与 `aes128-ctr` 加密往返一致性；
-  2. 单线程 `HashAggExec`（`tidb_hashagg_partial_concurrency = 1, tidb_hashagg_final_concurrency = 1` 或含 `DISTINCT` 强制走单线程）：在低 `tidb_mem_quota_query` 下真实落盘多轮恢复，结果与 Go v8.5.8 逐行一致、`EXPLAIN ANALYZE` 显式非零 `disk`、结束后临时文件清理且 `mem_tracker`/`disk_tracker` 归零；`tidb_enable_tmp_storage_on_oom=OFF` 时返回 `8175`；`tidb_mem_oom_action=LOG` 仅打日志且成功完成；
-  3. 同步校验 `issue_605_group_by_mem_quota_query_returns_8175` 及全部现有聚合测试全绿无回归。
+  2. 纯 SQL 通过 `--new-stack=strict` 执行 `SET @@tidb_hashagg_partial_concurrency = 1` / `SET @@tidb_hashagg_final_concurrency = 1` / `SET @@tidb_executor_concurrency = ...` / `SET @@tidb_enable_parallel_hashagg_spill = ...` 均正常同步进新栈，无 `1235` 回退或分歧；
+  3. 单线程 `HashAggExec`（`concurrency = 1` 或含 `DISTINCT` 强制走单线程）：在低 `tidb_mem_quota_query` 下真实落盘多轮恢复，结果与 Go v8.5.8 逐行一致、`EXPLAIN ANALYZE` 显式非零 `disk`、结束后临时文件清理且 `mem_tracker`/`disk_tracker` 归零；按 §5.1 全局参数切换机制设 `tidb_enable_tmp_storage_on_oom=OFF` 时返回 `8175`、`tidb_mem_oom_action=LOG` 仅打日志且成功完成；
+  4. 同步校验 `issue_605_group_by_mem_quota_query_returns_8175` 及全部现有聚合测试全绿无回归。
 
 #### Part 3（`SP3`）：`DataInDiskByRows`（`D01.10`）
 
@@ -353,13 +411,14 @@ flowchart LR
 - **移植 Go 函数（37 个 `D01.10` + 9 个 `D01.7` = 46 个）**：
   - `D01.10`（`row_container.go` 29 + `row_container_reader.go` 8）：`RowContainer.{SpillToDisk,spillToDisk,hasEnoughDataToSpill,ActionSpill,ActionSpillForTest,AlreadySpilledSafeForTest,GetRowAndAlwaysAppendToChunk}`、`SpillDiskAction.Action`、`baseSpillDiskAction.{action,GetPriority,Reset,WaitForTest,getStatus,setStatus}`、`NewSortedRowContainer`、`SortedRowContainer.{Add,Close,Sort,SpillToDisk,hasEnoughDataToSpill,ActionSpill,ActionSpillForTest,GetMemTracker,GetSortedRow,GetSortedRowAndAlwaysAppendToChunk,keyColumnsLess,lessRow}`、`SortAndSpillDiskAction.{Action,WaitForTest}`；`NewRowContainerReader`、`rowContainerReader.{Next,Current,End,Error,Close,initializeChannel,startWorker}`。
   - `D01.7`（`iterator.go` 9）：`NewIterator4RowContainer`、`iterator4RowContainer.{Len,setNextPtr,Begin,Next,Current,End,ReachEnd,Error}`。
-- **异步/并发映射细节（`N3-A1` 对齐）**：
-  - `SpillDiskAction::action` 与 `SortAndSpillDiskAction::action` 仅在满足 `hasEnoughDataToSpill` 时非阻塞设 `NeedSpill` 状态并立刻返回；容器提供 `pub fn need_spill(&self) -> bool` 与 `pub async fn spill_if_needed(&mut self, pool: Option<&BlockingPool>) -> Result<(), Error>`（通过 `spawn_blocking(BlockingKind::Spill, ...)` 写盘并切换 `in_disk`、置 `Action` 节点完毕状态），同时保留同步测试辅助入口 `spill_to_disk()` 供纯同步单元测试调用；
+- **异步/并发映射细节（`P0-decisions.md` `D11` + 只读阶段可落盘）**：
+  - 按 §3.4（2）实现两阶段模型：`SpillDiskAction::action` 与 `SortAndSpillDiskAction::action` 在 `ContainerPhase::Write` 仅非阻塞置 `NeedSpill`（`NeedSpill`/`InSpilling` 时直接返 `Ok(())`，不在陈旧未泄压字节上立即回退），容器暴露 `pub fn need_spill(&self) -> bool`、`pub async fn spill_if_needed(&mut self, pool: Option<&BlockingPool>) -> Result<(), Error>`、`pub async fn add_async(&mut self, chk: Chunk, pool: Option<&BlockingPool>) -> Result<(), Error>`（通过 `spawn_blocking(BlockingKind::Spill, ...)` 写盘与追加），以及 **`pub fn mark_read_only(&mut self)`**；同时保留同步测试入口 `spill_to_disk()`；
+  - 进入 `ContainerPhase::ReadOnly` 后不再调用 `set_finished()`；所有并发读操作在克隆 `Arc<Chunk>` / `Arc<DataInDiskByRows>` 后立即释放 `RwLock::read`（绝不持读锁做磁盘 I/O 或 `consume`），`SpillDiskAction::action` 在 `ReadOnly` 下持 `spill_exec_lock` 按 §3.4（2）方案 A 无锁同步写盘并释放 `in_memory`，仅当 `t.check_exceed()` 在释放后仍成立才走 fallback；`Close` / `Drop` / `Reset` 时才恢复 `Write` 或调用 `set_finished()`；
   - `SortedRowContainer::Sort` 中的每 `10240` 次比较检查（`SignalCheckpointForSort`）保持通过 `mem_tracker.handle_kill_signal()` 返回 `Result` 提前中止排序。
 - **消除 Stubs（1 条 `stubs.tsv` / 1 个 `stub_ratchet`）**：
   - `crates/chunk/src/row_container.rs:34` `DataInDiskByRows`
 - **验收要点**：
-  1. `RowContainer` 落盘前后 `Add`/`GetChunk`/`GetRow`/`NumRow`/`Reset`/`Close` 全生命周期测试、`SortedRowContainer` `<=10%` 限额不落盘回退 vs `>10%` 排序落盘、排序中途触发 `SqlKiller`、`rowContainerReader` 早关闭与磁盘错误传播、`iterator4RowContainer` 跨空 chunk 与错误传播测试；
+  1. `RowContainer` 写阶段异步落盘与只读阶段（`mark_read_only` + 并发多读任务 + 外部 tracker 触发 `action`）同步落盘前后 `Add`/`GetChunk`/`GetRow`/`NumRow`/`Reset`/`Close` 全生命周期测试（含读锁不跨 I/O 与无死锁压力测试）、`SortedRowContainer` `<=10%` 限额不落盘回退 vs `>10%` 排序落盘、排序中途触发 `SqlKiller`、`rowContainerReader` 早关闭与磁盘错误传播、`iterator4RowContainer` 跨空 chunk 与错误传播测试；
   2. 将 `D01.10`（100/100）与 `D01.7`（330/330）在容器层收口。
 
 #### Part 5a（`SP5a`）：`SortExec` 落盘与外部多路归并（`D12.5`）
@@ -376,16 +435,16 @@ flowchart LR
   - `sort_spill.go`（8：`hasEnoughDataToSpill`、`newParallelSortSpillDiskAction`、`parallelSortSpillAction.{Action,GetPriority,actionImpl}`、`sortPartitionSpillDiskAction.{Action,GetPriority,executeAction}`）；
   - `parallel_sort_spill_helper.go`（8：`initForSpill`、`isInSpillingNoLock`、`isNotSpilledNoLock`、`releaseMemory`、`setInSpilling`、`setNeedSpillNoLock`、`setNotSpilled`、`spillTmpSpillChunk`；并落实 `spill` 与 `spillImpl`）；
   - 8 个排序 `*ForTest`（含对既有已实现方法的 tracker 补录：`GetSortPartitionListLenForTest`、`InitUnparallelModeForTest`、`numRowInMemoryForTest`，与新增 `GetRowNumInOnePartitionDiskForTest`、`GetRowNumInOnePartitionMemoryForTest`、`IsSpillTriggeredInOnePartitionForTest`、`SetSmallSpillChunkSizeForTest`、`numRowInDiskForTest`）。
-- **异步/并发细节（`NoSteal` 安全）**：
-  - `SortPartitionSpillDiskAction` 不再在 `Action` 内直接派生不受 `ExecPool` 管理的 goroutine 竞争锁：在 `SortExec::fetch_chunks_unparallel` 循环写入前/后检查 `cur_partition.need_spill()` 并以 `spawn_blocking(BlockingKind::Spill, ...)` 完成排序写盘、切换 `cur_partition`；
-  - `ParallelSortSpillAction` 非阻塞设置 `NeedSpill`，`fetch_chunks_parallel`、`parallel_sort_worker` 与 `generate_result` 在异步循环点调用 `spill_helper.wait_for_spill_done().await` 并在 `spawn_blocking(BlockingKind::Spill, ...)` 内执行 worker 局部排序与多路写盘；
+- **异步/并发细节（`NoSteal` 安全与真背压）**：
+  - `SortPartitionSpillDiskAction` 不再在 `Action` 内直接派生不受 `ExecPool` 管理的 goroutine 竞争锁：在 `SortExec::fetch_chunks_unparallel`（`store_chunk` 改为 `async fn`）写入后检查 `cur_partition.need_spill()` 并以 `spawn_blocking(BlockingKind::Spill, ...)` 完成排序写盘、切换 `cur_partition`（并将已落盘清零的旧分区 action 调 `set_finished()`）；退出循环后若末分区未落盘且已排序则调 `mark_read_only()` 保留只读兜底落盘能力；
+  - `ParallelSortSpillAction` 移除同步 `Condvar::wait` 并严格按 §3.4（3）执行（`InSpilling` 绝不覆写为 `NeedSpill` 且不在陈旧字节提前回退 `8175`）；`ChunkFetcher::fetch_loop`、`ParallelSortWorker::fetch_chunks_and_sort_impl`（循环顶部且在 `DoneGuard` 之外）与 `ResultGenerator` 在 §3.4（4）所列 await 点调用 `spill_helper.wait_for_spill_done().await`（基于 `tokio::sync::Notify`），并通过 `spawn_blocking(BlockingKind::Spill, ...)` 执行局部排序与多路写盘，写盘结束后重评 **post-spill 字节**；
   - 并行与单线程两种路径在 `SortExec::close` 均显式 `set_finished()` 并释放磁盘临时文件。
 - **消除 Stubs（7 条 `stubs.tsv` / 9 个 `stub_ratchet`）**：
   - `parallel_sort_spill_helper.rs:76` `spill`、`parallel_sort_spill_helper.rs:84` `spill_impl`
   - `sort.rs:384/386` `external_sorting`、`sort.rs:446` `switch_to_new_sort_partition`、`sort.rs:844` `open`
   - `sort_spill.rs:26/28` `action`
   - `sort_util.rs:330` `reload_cursor`
-- **验收要点**：单线程多分区落盘外部归并、并行排序读取期与输出期两次切入落盘（`generateResultFromMemory` 转 `spillSortedRowsInMemory`）、`< 10%` 限额时回退触发 `8175`、盘满触发 `"Out Of Quota For Local Temporary Space!"`、`Close` / `Drop` 零泄漏。
+- **验收要点**：单线程多分区落盘外部归并、并行排序读取期与输出期两次切入落盘（`generateResultFromMemory` 转 `spillSortedRowsInMemory`）、**`--runtime-topology=steal` 与 `no-steal` 双拓扑下并发写入压力峰值内存背压验收测试（确认 `InSpilling` 时 `ParallelSortWorker`/`ChunkFetcher` 在 await 点挂起让出、峰值稳居硬限 `8175` 以下且查询成功，对齐 Go `v8.5.8`）**、`< 10%` 限额时回退触发 `8175`、盘满触发 `"Out Of Quota For Local Temporary Space!"`、`Close` / `Drop` 零泄漏。
 
 #### Part 5b（`SP5b`）：`TopNExec` 落盘与多路归并（`D12.5`）
 
@@ -401,7 +460,7 @@ flowchart LR
 - **消除 Stubs（6 条 `stubs.tsv` / 11 个 `stub_ratchet`）**：
   - `topn.rs:312/314` `fetch_chunks_from_child`、`topn.rs:318/320` `spill_top_n_exec_heap`、`topn.rs:323/325` `execute_top_n_when_spill_triggered`、`topn.rs:391/393` `generate_top_n_results_when_spill_triggered`、`topn.rs:513` `open`
   - `topn_chunk_heap.rs:258/260` `test_kill_signal_in_top_n`
-- **验收要点**：阶段 1 `loadChunksUntilTotalLimit` 触发落盘、阶段 2 堆替换期（`inMemoryThenSpillFlag = false` 保留 `offset` 前缀跳过逻辑）与结果发送阶段中途触发落盘（`inMemoryThenSpillFlag = true`）、单次落盘直读（`GenerateTopNResultsWhenSpillOnlyOnce`）与多次落盘 `DiskSource` 多路归并 + `Offset/Count` 边界测试、`TestKillSignalInTopN`、`<= 10%` 限额返回 `8175`。
+- **验收要点**：阶段 1 `loadChunksUntilTotalLimit` 触发落盘、阶段 2 堆替换期（`inMemoryThenSpillFlag = false` 保留 `offset` 前缀跳过逻辑）与结果发送阶段中途触发落盘（`inMemoryThenSpillFlag = true`，`generate_top_n_results*` 改为 `async fn`）、单次落盘直读（`GenerateTopNResultsWhenSpillOnlyOnce`）与多次落盘 `DiskSource` 多路归并 + `Offset/Count` 边界测试、**`--runtime-topology=steal` 与 `no-steal` 双拓扑下 `fetch_chunks_from_child` + `TopNWorker` 峰值内存背压验收测试（`InSpilling` 时不在陈旧字节提前触发 `8175`，于 `wait_for_spill_done().await` 挂起让出使峰值维持在硬限之下且结果对齐 Go `v8.5.8`）**、`TestKillSignalInTopN`、`<= 10%` 限额返回 `8175`。
 
 #### Part 6a（`SP6a`）：`pkg/util/serialization`（`D00.3`）+ `D12.4` 并行聚合落盘序列/反序列化辅助与 7 类聚合函数
 
@@ -428,14 +487,15 @@ flowchart LR
 - **消除 Stubs**：`0`。
 - **验收要点**：全类型变体 `FIRST_ROW` / `MAX` / `MIN` 落盘序列化/反序列化往返测试（含 `isNull` / `hasGotValue` 标志位、NULL 与非 NULL 混排、变长 String/Enum/Set/JSON/Decimal），确认 `D12.4` 收口 `663/663`。
 
-#### Part 7（`SP7`）：并行 `HashAggExec` 落盘与磁盘恢复（`D12.3` Part C）+ 路由器同步
+#### Part 7（`SP7`）：并行 `HashAggExec` 非阻塞背压落盘与磁盘恢复（`D12.3` Part C）
+
+> 注：路由器 `SYNCED_SYSVARS` / `IGNORED_SYSVARS` 所需的 4 个并发/并行开关已提前在 **Part 2** 完成同步。
 
 - **目标文件**：
-  - `crates/executor/src/aggregate/agg_spill.rs`（新增/补充并行恢复与异步/阻塞写盘控制）
-  - `crates/executor/src/aggregate/agg_hash_partial_worker.rs`（`prepare_for_spill`、`spill_data_to_disk`、`spill_data_to_disk_impl`、`spill_remaining_data_to_disk` 及 `spill_partial_result` 辅调）
-  - `crates/executor/src/aggregate/agg_hash_final_worker.rs`（`get_input_from_disk`、`restore_data_from_disk`，实现 `run` 与 `send_final_result` 磁盘分支）
-  - `crates/executor/src/aggregate/agg_hash_executor.rs`（实现 `spill`、在 `init_for_parallel_exec` 接通 `ctx.session_mem_tracker()`、调整 `wait_for_spill_and_spill_if_needed`、`fetch_child_data` 与 `parallel_exec`；并将缺序列化器的聚合函数按 §6.3 裁定安全门控）
-  - `crates/poc/session/src/router/sync.rs`、`crates/poc/session/src/lib.rs`（将 `tidb_enable_parallel_hashagg_spill`、`tidb_hashagg_partial_concurrency`、`tidb_hashagg_final_concurrency`、`tidb_executor_concurrency` 加入 `SYNCED_SYSVARS` 与 `IGNORED_SYSVARS`）
+  - `crates/executor/src/aggregate/agg_spill.rs`（移除 `agg_spill.rs:300` `ParallelAggSpillDiskAction::action_impl` 中的同步 `Condvar::wait` 阻塞等待，改为 §3.4（1）（3）非阻塞状态迁移与 `tokio::sync::Notify` 异步背压；补充并行恢复方法）
+  - `crates/executor/src/aggregate/agg_hash_partial_worker.rs`（`prepare_for_spill`、`spill_data_to_disk`、`spill_data_to_disk_impl`、`spill_remaining_data_to_disk`、`spill_partial_result` 辅调，并在 `fetch_chunk_and_process` 顶部于 `DoneGuard` 外插入 `wait_for_spill_done().await`）
+  - `crates/executor/src/aggregate/agg_hash_final_worker.rs`（`get_input_from_disk`、`restore_data_from_disk`，实现 `run` 与 `send_final_result` 磁盘分支，通过 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 读盘）
+  - `crates/executor/src/aggregate/agg_hash_executor.rs`（实现 `spill`、在 `init_for_parallel_exec` 接通 `ctx.session_mem_tracker()`、调整 `spill_if_need`、`fetch_child_data`（添加 `wait_for_spill_done().await`）与 `parallel_exec`；并将缺序列化器的聚合函数按 §6.3 裁定安全门控）
 - **移植 Go 函数（15 个 `D12.3`，将 `D12.3` 推进至 `100/100`）**：
   - `agg_hash_executor.go`（1：`HashAggExec.spill`）
   - `agg_hash_partial_worker.go`（4：`HashAggPartialWorker.{prepareForSpill,spillDataToDisk,spillDataToDiskImpl,spillRemainingDataToDisk}`）
@@ -447,20 +507,25 @@ flowchart LR
   - `agg_hash_final_worker.rs:283` `run`
 - **验收要点**：
   1. 并行 `HashAgg` 在软限额（`0.8 * hard_limit` 且 `>= 0.2 * hard_limit`）多轮连续落盘 256 分区到 `DataInDiskByChunks` 并由各 `FinalWorker` 从盘逐区恢复再聚合，输出与单线程/Go v8.5.8 逐行一致（含全 NULL、空输入 `default_val`、`COUNT/SUM/AVG/GROUP_CONCAT/MAX/MIN/FIRST_ROW/JSON_*AGG`）；
-  2. `tidb_enable_parallel_hashagg_spill = OFF` 时不触发并行落盘而于硬限额返回 `8175`；极端配额 `tidb_mem_quota_query = 1` 触发硬限额 `8175`（`issue_605_group_by_mem_quota_query_returns_8175` 仍通过）。
+  2. **`--runtime-topology=steal` 与 `no-steal` 双拓扑下并发 partial worker 峰值内存背压验收测试**：`InSpilling` 时 `ParallelAggSpillDiskAction` 不覆写状态、不阻塞线程、不在陈旧 pre-spill 字节回退，各 worker 与 `fetch_child_data` 于 `wait_for_spill_done().await` 挂起让出，峰值内存稳居 `100%` 硬限（`8175`）以下并顺利完成；落盘完成后基于 **post-spill 字节**触发后续轮次或在 `< 20%` 阈值时走软链回退；
+  3. `tidb_enable_parallel_hashagg_spill = OFF` 时不触发并行落盘而于硬限额返回 `8175`；极端配额 `tidb_mem_quota_query = 1` 触发硬限额 `8175`（`issue_605_group_by_mem_quota_query_returns_8175` 仍通过）。
 
 #### Part 8（`SP8`）：`HashJoinV1`、`MergeJoin`、`CTE` 落盘接线与裁定回收（`R51`/`R55`/`R64`）
 
 - **目标文件**：
-  - `crates/executor/src/join/hash_table_v1.rs`（新增 `ActionSpill`、`AlreadySpilledSafeForTest`、恢复 `chk_buf`/`chk_buf_size_for_one_probe` 与 `GetOneMatchedRow` / `GetMatchedRowsAndPtrs` 落盘后只读缓冲记账；补充 `D12.6` 已移植 `GetNullBucketRows` 与 3 个 NAAJ 方法在 tracker 的补录）
-  - `crates/executor/src/join/hash_join_v1_core.rs`、`crates/executor/src/join/hash_join_v1.rs`（`prepare_row_container` 注册 `action_spill`；`build_hash_table_for_list` 每次 `put_chunk` 后异步检查并 `spill_if_needed(&pool).await`；`close` 中调用 `action_spill.set_finished()` 并 `unbind`）
-  - `crates/executor/src/join/merge_join_core.rs`、`crates/executor/src/join/merge_join.rs`（`MergeJoinTable::init` 注册 `rc.action_spill()`；异步检查点推进 `rc.spill_if_needed(&pool).await`；`GroupRows` 在 `rc` 已落盘时从 `in_disk` 读出带缓存 `Arc<Chunk>` 的行并在 `error()` 正确暴露磁盘错误）
-  - `crates/executor/src/cteutil.rs`、`crates/executor/src/cte.rs`（实现 `StorageRC::{action_spill, spill_if_needed}` 与已落盘态下的 `add`/`get_chunk`/`get_row`；`setup_cte_storage_tracker` 注册 `action_spill` 至 `ctx.session_mem_tracker()`；`CteProducer` 写循环异步落盘及 Drop/Close 解绑）
+  - `crates/executor/src/join/hash_table_v1.rs`（新增 `ActionSpill`、`AlreadySpilledSafeForTest`、恢复 `chk_buf`/`chk_buf_size_for_one_probe` 与 `GetOneMatchedRow` / `GetMatchedRowsAndPtrs` 落盘后只读缓冲记账及短读锁释放约束；补充 `D12.6` 已移植 `GetNullBucketRows` 与 3 个 NAAJ 方法在 tracker 的补录）
+  - `crates/executor/src/join/hash_join_v1_core.rs`、`crates/executor/src/join/hash_join_v1.rs`（`prepare_row_container` 注册 `action_spill`；`build_hash_table_for_list` 每次 `put_chunk` 后异步检查并 `spill_if_needed(&pool).await` / `add_async`；`fetch_and_build_hash_table` 在 `build_side.set(...)` 前排空写期落盘并调 **`row_container.mark_read_only()`**（**不调 `set_finished()`**，以便探查与上游父算子超限时按 §3.4（2）方案 A 同步落盘）；`close` 中调用 `action_spill.set_finished()` 并 `unbind`）
+  - `crates/executor/src/join/merge_join_core.rs`、`crates/executor/src/join/merge_join.rs`（`MergeJoinTable::init` 注册 `rc.action_spill()`；`fetch_next_inner_group` 安全点推进 `rc.spill_if_needed(&pool).await` / `add_async` 并在 `GroupStep::Done` 转 **`mark_read_only()`**，`start_inner_group` 的 `rc.reset()` 复归 `Write` + `NoSpill`；`GroupRows` 在 `rc` 已落盘时从 `in_disk` 读出带缓存 `Arc<Chunk>` 的行并在 `error()` 正确暴露磁盘错误）
+  - `crates/executor/src/cteutil.rs`、`crates/executor/src/cte.rs`（`StorageRC` 克隆 `Arc<RowContainer>` 后立即释放内部元数据锁，防止 `StorageRC` 与 `SpillDiskAction` 锁嵌套；实现 `StorageRC::{action_spill, spill_if_needed, mark_read_only}` 与已落盘态下的 `add`/`add_async`/`get_chunk`/`get_row`；`setup_cte_storage_tracker` 注册 `action_spill` 至 `ctx.session_mem_tracker()`；`CteProducer` 写循环与 `setup_tbls_for_new_iteration` 异步落盘，向 `CTETableReaderExec` 公开 `iter_in_tbl` 及 `res_tbl.set_done()` 前排空并调 **`mark_read_only()`**，仅于 `reopen`/`deref_and_close`（`ref_cnt == 0`）/ Drop 才调 `set_finished()`）
   - `docs/testing/rulings.toml`、`docs/testing/rulings_pushdown.tsv`、`docs/architecture/engineering.md`（删去 `R51`、`R55`、`R64` 并将原测试改写为覆盖小配额落盘成功与 `tidb_enable_tmp_storage_on_oom=OFF` 返回 `8175`）
 - **消除 Stubs（2 条 `stubs.tsv` / 2 个 `stub_ratchet`，至此 `D01.10` `21/21` 与 `28/28` 全部清零）**：
   - `crates/executor/src/join/hash_join_v1_core.rs:133` `prepare_row_container`
   - `crates/executor/src/join/merge_join_core.rs:355` `init`
-- **验收要点**：`HashJoinV1`（Inner/Left/Right/Semi/Anti/NAAJ）构建侧落盘探查、`MergeJoin` 超大内表同键分组落盘与跨 `chunk` 分组拼接、`CTE` 普通与递归 CTE 多轮迭代存储落盘（对齐 `R64` 证据中的 20 万行递归 CTE 低配额场景），全量对照 Go v8.5.8 无偏差。
+- **验收要点**：
+  1. **写阶段落盘**：`HashJoinV1`（Inner/Left/Right/Semi/Anti/NAAJ）构建侧落盘探查、`MergeJoin` 超大内表同键分组落盘与跨 `chunk` 分组拼接、`CTE` 普通与递归 CTE 多轮迭代存储落盘（对齐 `R64` 证据中的 20 万行递归 CTE 低配额场景），全量对照 Go v8.5.8 无偏差；
+  2. **只读阶段落盘验收测试（对齐 Go `v8.5.8` 成功，无 `8175` 差异）**：
+     - **`HashJoinV1` 只读阶段测试**：构建侧行量低于 `tidb_mem_quota_query`（不触发写期落盘）而进入探查或叠加父算子（例如上层 `SortExec` / 大探查行缓冲 `chk_buf`）超出配额时，`SpillDiskAction` 在只读阶段同步将构建侧 `RowContainer` 落盘释放内存，查询在 `--runtime-topology=steal` 与 `no-steal` 下均成功且结果与 Go `v8.5.8` 一致；
+     - **`CTE` 只读阶段测试**：生产者构建 `res_tbl` 未超出 `tidb_mem_quota_query`，后续多消费者引用或上游父算子（如 `HashJoin`/`ORDER BY`）消费超出配额时，`SpillDiskAction` 在只读阶段同步将冻结 `res_tbl` 落盘释放内存，查询成功且结果与 Go `v8.5.8` 一致；另补 `MergeJoin` 单大分组进入只读迭代期时的外部压力落盘单测。
 
 #### Part 9（`SP9`，可选后续收尾）：`CursorRowContainer` 服务端游标落盘（`D03.1`）
 
@@ -473,27 +538,34 @@ flowchart LR
 
 Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part 2、5a、5b、7、8）均须通过完整端到端 SQL 验证**（以 `poc-server` 与本地 `TiDB v8.5.8` 实例并排对比，同时支持 `--runtime-topology=steal` 与 `no-steal`）。
 
-### 5.1 必须覆盖的 6 类 E2E 场景（跨全部 6 类算子）
+### 5.1 必须覆盖的 8 类 E2E 场景（跨全部 6 类算子，双拓扑）
 
 目标算子矩阵：单线程 `HashAgg`（`DISTINCT` 或 `concurrency=1`）、并行 `HashAgg`、单线程 `Sort`、并行 `Sort`、`TopN`、`HashJoinV1`、`MergeJoin`、普通与递归 `CTE`。
 
 | 序号 | 场景配置 | 预期结果与可观测判定 |
 |---|---|---|
 | **1. 正常落盘与结果/观测对齐** | 启动参数含独立 `--tmp-storage-path`，`SET @@tidb_mem_quota_query = <触发落盘但能容纳基础页的合理小值>`（例如 `64KB`–`2MB`），`tidb_enable_tmp_storage_on_oom = ON` | 查询成功返回全部数据，行结果与 `TiDB v8.5.8` 完全一致（排序类逐行比对、聚合类按排序键/集合比对）；`EXPLAIN ANALYZE` 对应算子显示有效非零 `disk`（`FormatBytes`）与 `memory`；查询结束（含 `StmtCtx` 重置与结果集关闭）后 `--tmp-storage-path` 目录下 **0 个残留文件** |
-| **2. 关闭落盘触发 `8175`** | 同第 1 项数据量与低配额，全局设置 `tidb_enable_tmp_storage_on_oom = OFF`（`tidb_mem_oom_action = 'CANCEL'`） | 语句不写盘、直接以 `ERROR 8175` 失败（含精确 `[conn=<id>]` 后缀，全文本与 Go 一致）；`vars.mem_root` / `vars.disk_root` 在错误返回后无遗留子 tracker 或残留 action；下一条正常配额查询立即成功 |
-| **3. `LOG` 模式降级放行** | `tidb_enable_tmp_storage_on_oom = OFF` 且 `tidb_mem_oom_action = 'LOG'` | 语句不返回 `8175`，完整返回正确数据；服务端日志恰好输出一次对应 `mem_exceed_error`（`8001` 格式化文本）告警 |
+| **2. 关闭落盘触发 `8175`** | 同第 1 项数据量与低配额，全局设置 `tidb_enable_tmp_storage_on_oom = OFF`（`tidb_mem_oom_action = 'CANCEL'`；按下方集群/单测机制切换） | 语句不写盘、直接以 `ERROR 8175` 失败（含精确 `[conn=<id>]` 后缀，全文本与 Go 一致）；`vars.mem_root` / `vars.disk_root` 在错误返回后无遗留子 tracker 或残留 action；恢复开关后下一条正常配额查询立即成功 |
+| **3. `LOG` 模式降级放行** | `tidb_enable_tmp_storage_on_oom = OFF` 且 `tidb_mem_oom_action = 'LOG'`（按下方集群/单测机制切换） | 语句不返回 `8175`，完整返回正确数据；服务端日志恰好输出一次对应 `mem_exceed_error`（`8001` 格式化文本）告警 |
 | **4. 临时空间配额上限触发** | 以小配额 `--tmp-storage-quota=<N>` 启动节点后执行第 1 项超额落盘查询 | 语句在写出超过上限后立刻失败并返回 Go 精确文本 `"Out Of Quota For Local Temporary Space!"`；失败后已写的半截临时文件立刻被 Drop 删除，释放配额后后续落盘查询恢复可用 |
 | **5. 磁盘加密与校验损坏检测** | 配置 `security.spilled-file-encryption-method = "aes128-ctr"` 后触发真实大查询落盘；另附单测/白盒校验对已写落盘文件篡改 1 字节 | `aes128-ctr` 模式下落盘查询结果与明文模式完全一致，且盘上文件不含明文记录字符串；磁盘任意 1024B 校验块字节翻转立即触发 `"error checksum"` 错误而非返回错误数据 |
 | **6. 中途 `KILL` 与异步 Future `Drop` 清理** | 在大落盘查询执行期触发 `KILL QUERY <conn_id>` 或客户端主动断开连接 | 查询立即终止；`steal` 与 `no-steal` 运行时均无死锁或 panic；临时目录 **0 个遗留文件**，`mem_root` / `disk_root` / `GLOBAL_DISK_USAGE_TRACKER` 全部归零 |
+| **7. 并行算子峰值内存背压（Part 5a / 5b / 7）** | 对并行 `Sort`、`TopN`、并行 `HashAgg` 配置高并发高输入速度 + 接近触发阈值的 `tidb_mem_quota_query`，分别在 `--runtime-topology=steal` 与 `no-steal` 下压测 | 激活落盘（`InSpilling`）期间，所有 worker 与 fetcher 在 `wait_for_spill_done().await` 挂起让出，**既不在陈旧未泄压字节上提前报 `8175`，也不继续失控增长突破 `100%` 硬限**；`steal` 与 `no-steal` 均无死锁并成功完成查询、输出逐行对齐 Go `v8.5.8` |
+| **8. 只读阶段容器落盘（Part 8）** | 配置 `tidb_mem_quota_query` 使（a）`HashJoinV1` 构建侧未超配额、探查期/`chk_buf`/上游父 `SortExec` 超配额；（b）`CTE` `res_tbl` 物化期未超配额、下游多消费/父算子超配额 | 两类查询均由 `SpillDiskAction::action` 在只读阶段同步落盘构建侧 / `res_tbl` 并释放内存，**不在 `tidb-rs` 错报 `8175`，在 `steal` 与 `no-steal` 下均成功返回与 Go `v8.5.8` 一致结果**，`EXPLAIN ANALYZE disk > 0` 且结束 **0 残留文件** |
+
+**场景 2 / 3 全局 OOM 系统变量在 E2E 中的准确切换机制**：
+- `tidb_enable_tmp_storage_on_oom`（`crates/sessionctx/src/variable/sysvar_data.rs:423`）与 `tidb_mem_oom_action`（`sysvar_data.rs:407`）均属 `ScopeGlobal` 全局只读内存变量；按 `specs/exceptions/P0-decisions.md` `D27`（P5 之前直接向 `poc-server` 发 `SET GLOBAL` 报“不支持”）。
+- 二者登记于 `READONLY_MEMORY_GLOBAL_SYSVARS`（`crates/sessionctx/src/variable/session.rs:983-993`）：进程启动时由 `crates/poc/server/src/main.rs:1788` 加载默认/配置初值，集群运行时由 `poc_domain::SysVarSync`（`crates/poc/server/src/main.rs:869`、`crates/poc/domain/src/sysvar_loader.rs:156, 361-378, 437-445, 734`）监听 etcd `SYS_VAR_CACHE_KEY`（`"/tidb/sysvars"`）变更（通常亚秒级生效）并以 `SYS_VAR_CACHE_PERIOD = 30s`（`crates/systable/src/session_io.rs:35, 308`）兜底轮询 `mysql.global_variables`，执行 `sync_readonly_memory_globals` 同步刷新过程内原子值 `EnableTmpStorageOnOOM` 与 `OOMAction`。
+- 因此：**（a）在并排集群 E2E（Go `v8.5.8` + `poc-server`）中**，测试框架通过向**配对 Go TiDB 节点**执行 `SET GLOBAL tidb_enable_tmp_storage_on_oom = ...` / `SET GLOBAL tidb_mem_oom_action = ...` 写入 `mysql.global_variables` 并触发 `/tidb/sysvars` etcd 通知，随后在 `poc-server` 轮询 `SHOW GLOBAL VARIABLES LIKE 'tidb_%oom%'` 看到更新（叠加短暂确认等待以确保 `SysVarSync::rebuild` 在 `L361` 之后于 `L376` 执行完原子同步）再发起被测查询，测试完成后恢复默认；**（b）在进程内集成单测/独立进程验证中**，可直接调用 `sync_readonly_memory_globals` 或以专用全局配置重载启动测试实例实现零网络毫秒级切换。
 
 ### 5.2 路由器系统变量白名单要求
 
-当前 `crates/poc/session/src/router/sync.rs:17-79`（`SYNCED_SYSVARS`）仅包含了 `tidb_mem_quota_query`。为了让纯 SQL E2E 通过 `--new-stack=strict|fallback` 直接使用：
+当前 `crates/poc/session/src/router/sync.rs:17-79`（`SYNCED_SYSVARS`）与 `crates/poc/session/src/lib.rs:897-959`（`IGNORED_SYSVARS`）仅包含了 `tidb_mem_quota_query`。为了让纯 SQL E2E 通过 `--new-stack=strict|fallback` 直接使用：
 - `SET @@tidb_executor_concurrency = ...`
 - `SET @@tidb_hashagg_partial_concurrency = ...` / `tidb_hashagg_final_concurrency = ...`
 - `SET @@tidb_enable_parallel_hashagg_spill = ...`
 
-需要在 Part 7 将上述 4 个（`sysvar_data.rs` 与新栈钩子早已完备的）会话变量补充到 `SYNCED_SYSVARS` 与 `IGNORED_SYSVARS`；而全局变量 `tidb_enable_tmp_storage_on_oom` 与 `tidb_mem_oom_action` 属于 `ScopeGlobal`（已在 `READONLY_MEMORY_GLOBAL_SYSVARS` 支持通过 cluster/全局配置同步；在单节点 E2E 亦可在测试框架通过原子全局状态或集群 `SET GLOBAL` 配置切换）。
+将在 **Part 2** 提前把上述 4 个（`sysvar_data.rs:537,653,655,779` 与新栈钩子早已完备的）会话变量补充到 `SYNCED_SYSVARS` 与 `IGNORED_SYSVARS`，使单线程 `HashAgg`（Part 2）、`Sort`/`TopN`（Part 5a/5b）及后续并行 `HashAgg`（Part 7）都能通过纯 SQL `SET` 控制并发与落盘开关；而全局变量 `tidb_enable_tmp_storage_on_oom` 与 `tidb_mem_oom_action` 按 §5.1 所述机制通过 Go 节点 `SET GLOBAL` 联动 `poc_domain::SysVarSync` 切换。
 
 ---
 
@@ -502,8 +574,10 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 ### 6.1 已知差异（vs Go `v8.5.8`）
 
 1. **内存计量口径（延续例外 `A1`）**：Go 算子调用手写估算公式 `Consume(delta)`（`pkg/executor/aggregate/agg_hash_executor.go:798` 等）；Rust 按 `A1 §3.5` 通过 `TrackedAlloc` 记录实际分配字节数，因此**同一 `tidb_mem_quota_query` 下触发落盘/触发 `8175` 的临界数据行数可能存在带宽内差异（`[0.3×, 1.5×]`）**，E2E 与单测允许按实际触发边界重新标定配额。
-2. **落盘同步原语改为非阻塞标志 + 异步等待（`NoSteal` 防死锁）**：Go 的 `SpillDiskAction.Action`（`row_container.go:437`）、`sortPartitionSpillDiskAction`（`sort_spill.go:48`）、`parallelSortSpillAction`（`sort_spill.go:98`）、`topNSpillAction`（`topn_spill.go:270`）、`ParallelAggSpillDiskAction`（`agg_spill.go:365`）在 `Action` 内调用 `sync.Cond.Wait()` 或同步阻塞派生写盘。Rust 按 `N3-A1 §3.2` L263 改为 `Action` 只置状态标志（并在 `NoSteal` 下绝不阻塞当前执行线程），由异步任务通过 `Notify::await` 与 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 完成文件 I/O。内部并发调度机制不同，外部 SQL 行为、动作优先级与报错语义一致。
-3. **修复 Go `DataInDiskByChunks.Add` 内部 `offWrite` 双重累加（仅内部状态差异）**：Go `pkg/util/chunk/chunk_util.go:254`（`diskFileReaderWriter.write`）与 `pkg/util/chunk/chunk_in_disk.go:123`（`DataInDiskByChunks.Add`）对同一批写入先后两次累加 `offWrite`。Rust 的 `SpillFile`（#609 B2）在底层统一计数一次逻辑字节长度，内部偏移更精准，外部字节流格式与读回行为一致。
+2. **落盘同步原语改为非阻塞标志 + 异步等待，以及只读阶段冻结同步落盘（`NoSteal` 防死锁，落实 `D11`）**：Go 的 `SpillDiskAction.Action`（`row_container.go:437`）、`sortPartitionSpillDiskAction`（`sort_spill.go:48`）、`parallelSortSpillAction`（`sort_spill.go:98`）、`topNSpillAction`（`topn_spill.go:270`）、`ParallelAggSpillDiskAction`（`agg_spill.go:365`）在 `Action` 内调用 `sync.Cond.Wait()` 或同步阻塞派生写盘。Rust 的 `Topology::NoSteal` 为每核一个独立 `current_thread` 运行时（同语句任务固定于同一线程，见 §3.4），且 `BlockingPool::spawn_blocking` 为 `async fn`，故不可在同步 `Action` 内等待或直接调用阻塞池：
+   - **并行算子与容器写阶段（落实 `specs/exceptions/P0-decisions.md:31` `D11（RowContainer 由持有者完成落盘，2026-12-01 负责人确认）` 与 `specs/exceptions/N3-A1-concurrency-memory/spec.md:263`）**：`Action` 仅非阻塞置 `NeedSpill`（`NeedSpill`/`InSpilling` 态绝不在陈旧未泄压字节上触发 `8175` 回退），由异步任务在 §3.4（4）所列 await 点通过 `Notify::await` 挂起背压并用 `BlockingPool::spawn_blocking(BlockingKind::Spill, ...)` 卸载 I/O。
+   - **只读阶段有界例外（对 `N3` `>10ms` poll-stall 检测器的已知权衡）**：容器退出写阶段进入 `ContainerPhase::ReadOnly`（`HashJoinV1` 建侧探查期、`CTE` `res_tbl` 消费期、`MergeJoin` 单键组迭代期、末分区 `SortPartition` 输出期）后不再并发写入，按 §3.4（2）方案 A 由 `Action` 在无读写锁持有状态下对冻结 `Arc<List>` / 切片同步写盘并即时归还内存（绝不等待任何 Tokio 任务，故 `NoSteal` 亦无死锁）。极少发生的只读 OOM 落盘会在触发线程短暂执行磁盘写入，换取探查期或上游父算子超限时与 Go `v8.5.8` **一致成功执行（无额外 `8175` 行为差异）**。
+3. **统一 `SpillFile` `Write::write` 单一计数修复 Go `offWrite` 统计分裂与重复累加（仅内部状态差异）**：Go `pkg/util/chunk/chunk_util.go:254`（`diskFileReaderWriter.write`）与 `pkg/util/chunk/chunk_in_disk.go:112, 123`（`DataInDiskByChunks.Add`）对同一批写入先后两次累加 `offWrite`；而 `pkg/util/chunk/row_in_disk.go:94-95, 104-105`（`DataInDiskByRows.Add`）绕过 `write()`，直接调 `getWriter()` + `WriteTo(...)` 再手工递增 `offWrite`。Rust 的 `SpillFile`（#609 B2）通过实现 `std::io::Write`（或 `writer()` 封装），在 `Write::write` 内部对 `DataInDiskByChunks` 与 `DataInDiskByRows`（`WriteTo`）两条路径统一且仅累加一次真实 `logical_len`，内部偏移精确且外部字节流格式与读回语义一致。
 4. **全局磁盘超限由 `panic` 改为结构化 `Err`（`N3 §3.4`，`L2`）**：Go `pkg/executor/select.go:180` 在 `globalPanicOnExceed.Action` 直接执行 `panic("Out Of Quota For Local Temporary Space!")` 并依赖外层 `recover()` + `GetRecoverError` 转为错误；Rust `Tracker::consume` 按 `N3 §3.4` 与 `L2` 改为返回 `Result<(), Error>`（错误文本逐字相同，避免触发 `panic_guard` 产生无谓栈捕获与状态损坏）。
 5. **消除 Go `unsafe.Pointer` 内存强转**：Go `pkg/util/chunk/chunk_in_disk.go:196-326` 与 `pkg/util/serialization/*.go` 用 `unsafe.Pointer` 直接读取 `int`/`int64`/`float64` 内存字节；Rust 在维持完全一致的 64 位小端二进制格式前提下改用安全切片与 `from_le_bytes`/`to_le_bytes`，满足全栈 `#![deny(unsafe_code)]`。
 6. **临时文件权限与 RAII 清理增强**：Go 通过 `os.CreateTemp` 默认建 `0600` 文件并依赖显式 `Close()` 内 `os.Remove` 清理；Rust `SpillFile` 使用 `tempfile::Builder`（`0600` + `O_EXCL`）并通过 `Drop` 守卫确保即便发生异步任务取消、`KILL` 或提前报错退出，也即时删文件并归零 `DiskTracker`。
@@ -525,8 +599,8 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
    - **事实**：`VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`（非 DISTINCT）、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE` 以及 `VECTOR` 类型的 `FIRST_ROW`/`MAX`/`MIN` 在 Go `pkg/executor/builder.go` 允许走并行 `HashAgg`，但它们在 `pkg/executor/aggfuncs/aggfuncs.go:230-235` 仅继承了 `baseAggFunc` 空序列化实现：落盘时列长度为 0（`agg_hash_partial_worker.go` 跳过写入），恢复时 `DeserializePartialResult` 返回 `nil` 导致 `agg_spill.go:301,315` 下标越界 panic。
    - **结论**：在 **Part 7** 开工前先在本地 Go `v8.5.8` 上实测复现。若确实复现 panic 或结果错误，开英文 issue 并按宪章第九条第 3 款走 ruling，对包含未实现序列化器的聚合函数关闭并行落盘（退回非落盘路径或走硬限额 `8175`，以 Go 不 panic 时的行为为准）；若复现不了，则与 Go 完全对齐。
 2. **`poc-server` CLI 参数（已定）**
-   - **核实结果**：Go `cmd/tidb-server/main.go:218,551-553` 的 `--temp-dir` 写的是独立字段 `cfg.TempDir`（默认 `"/tmp/tidb"`），与 OOM 落盘字段 `cfg.TempStoragePath`（TOML `tmp-storage-path`）**不是同一含义**，不设别名。
-   - **结论**：保留 `--temp-dir` 绑定 `cfg.temp_dir`（精确对齐 Go）；新增 `--tmp-storage-path` 与 `--tmp-storage-quota` 分别绑定 `cfg.temp_storage_path` 与 `cfg.temp_storage_quota`（与 Go TOML 配置项同名），不传时继承 TOML / `Defaults`。
+   - **核实结果**：Go `cmd/tidb-server/main.go:218,551-553` 的 `--temp-dir` 写的是独立字段 `cfg.TempDir`（默认 `"/tmp/tidb"`），与 OOM 落盘字段 `cfg.TempStoragePath`（TOML `tmp-storage-path`）与 `cfg.TempStorageQuota`（TOML `tmp-storage-quota`）**不是同一含义**，不设别名；且 Go 原版并未在 CLI 上暴露 `--tmp-storage-path` / `--tmp-storage-quota`。
+   - **结论**：保留 `--temp-dir` 绑定 `cfg.temp_dir`（精确对齐 Go）；新增 `--tmp-storage-path` 与 `--tmp-storage-quota` 分别绑定 `cfg.temp_storage_path` 与 `cfg.temp_storage_quota`（与 Go TOML 配置项同名），不传时继承 TOML / `Defaults`，并**在 `clap` `--help` 文本及使用文档中明确标为 `tidb-rs` 独有的 CLI 扩展参数**。
 3. **`pkg/util/serialization`（`D00.3` 49 个函数）放入 `tidb-chunk`（已定）**
    - **结论**：放在 `tidb-chunk::serialization`（rank 3），满足 `N0` 最低层放置原则，可供后续 `HashJoinV2` 复用。
 4. **排期与分轨（已定，详见 [tasks.md](./tasks.md)）**
@@ -544,6 +618,7 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 - `D00.3`：通用叶子工具包（`util/*`，按需整文件移植到用到它的最底层 crate）
 - `D01.7` / `D01.10`：Chunk 与内存列存 / 落盘容器与磁盘 Chunk
 - `D03.1` / `D05.2` / `D05.3`：连接协议与游标 / `SessionVars` 与 `StatementContext` / 会话执行主流程
+- `D11` / `D27`（`specs/exceptions/P0-decisions.md`）：基础设计决定——`D11`（`RowContainer` 由持有者完成落盘，2026-12-01 负责人确认）/ `D27`（P5 之前不在新节点直接执行 `SET GLOBAL`，由配对 Go 节点执行并经集群同步）
 - `D12.2` / `D12.3` / `D12.4` / `D12.5` / `D12.6` / `D12.8` / `D12.10`：基础执行算子 / 聚合执行器框架 / 聚合函数实现 / 排序与 TopN / HashJoin / MergeJoin / Apply、CTE、Shuffle 与 Expand
 - `D15.1`：内存统计、Tracker 树与配额动作链
 - `R51` / `R55` / `R64`：HashJoin v1、MergeJoin 与 CTE 在落盘移植前超过内存配额时按无落盘路径返回 `8175` 的临时偏差裁定（随 Part 8 回收）
