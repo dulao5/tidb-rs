@@ -543,10 +543,19 @@ impl Walker {
             Expr::ParamMarker(_) if !self.allow_params => self.reject("parameter marker"),
             Expr::FuncCall(f) => {
                 let name = f.fn_name.l();
-                if tidb_expression::builtin_registry::function_class(&name).is_none() {
-                    let poc_0arg = f.args.is_empty()
-                        && f.schema.o.is_empty()
-                        && crate::constant::is_poc_supported_func(&name);
+                // Only reject genuine Go v8.5.8 built-ins that are registered in Go's `funcs` map
+                // (`lookup().is_some()`) yet not ported (`function_class().is_none()`).
+                // - `NULLIF` is absent from `funcs` because Go and tidb-rs rewrite it in
+                //   `expression_rewriter`, so it routes to the new stack.
+                // - Schema-qualified calls (`db.fn()`) and functions absent from Go v8.5.8's
+                //   `funcs` (e.g. `uuid_version`, `uuid_timestamp`) route to the new stack and
+                //   return Go's exact 1305 (`FUNCTION <db>.<name> does not exist`) or 1046.
+                if f.schema.o.is_empty()
+                    && tidb_expression::builtin_registry::lookup(&name).is_some()
+                    && tidb_expression::builtin_registry::function_class(&name).is_none()
+                {
+                    let poc_0arg =
+                        f.args.is_empty() && crate::constant::is_poc_supported_func(&name);
                     let nested = self.ported_fn_depth > 0;
                     self.record_unported_fn(name, poc_0arg, nested);
                     return self.exprs(&f.args);

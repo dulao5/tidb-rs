@@ -1130,9 +1130,9 @@ impl Router {
             || matches!(stmt, ast::Stmt::Rollback(r) if r.savepoint_name.is_empty())
     }
 
-    /// Whether a PoC 1235 error already names an unported function (`function X` where `X` is
-    /// absent from the new stack's `builtin_registry`), in which case the PoC message is already
-    /// accurate and must not be overwritten.
+    /// Whether a PoC 1235 error already names an unported Go v8.5.8 built-in function
+    /// (`function X` where `X` is in Go's `funcs` map but absent from `PORTED_FUNCTION_CLASSES`),
+    /// in which case the PoC message is already accurate and must not be overwritten.
     fn poc_err_already_names_unported_fn(msg: &str) -> bool {
         let Some(name) = msg
             .strip_prefix("This version of TiDB doesn't yet support 'function ")
@@ -1140,9 +1140,10 @@ impl Router {
         else {
             return false;
         };
-        !name.is_empty()
-            && tidb_expression::builtin_registry::function_class(&name.to_ascii_lowercase())
-                .is_none()
+        let lower = name.to_ascii_lowercase();
+        !lower.is_empty()
+            && tidb_expression::builtin_registry::lookup(&lower).is_some()
+            && tidb_expression::builtin_registry::function_class(&lower).is_none()
     }
 
     /// When the AST precheck kept a statement off the new stack because of an unported function
