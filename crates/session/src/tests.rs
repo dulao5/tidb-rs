@@ -4030,6 +4030,87 @@ fn session_view_forwards_mem_tracker_to_uncompress() {
     assert!(tracker.max_consumed() >= 11);
 }
 
+#[test]
+fn session_expr_ctx_reuses_cached_context_and_invalidates_on_mutations() {
+    use tidb_sessionctx::exprctx::{BuildContext, EvalContext as EvalContextTrait};
+
+    let store = MockStore::new(10);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn Oracle>,
+    );
+
+    let c1 = s.core.sctx.expr_ctx();
+    let c2 = s.core.sctx.expr_ctx();
+    assert!(
+        Arc::ptr_eq(&c1, &c2),
+        "repeated expr_ctx() with unchanged session must reuse cached Arc"
+    );
+
+    // Changing current_db invalidates the cache.
+    s.core.sctx.vars.current_db = "sbtest".to_owned();
+    let c3 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c2, &c3));
+    assert_eq!(c3.eval().current_db(), "sbtest");
+    assert!(Arc::ptr_eq(&c3, &s.core.sctx.expr_ctx()));
+
+    // Changing sql_mode invalidates the cache.
+    s.core.sctx.vars.sql_mode ^= tidb_base::mysql::ModeStrictTransTables.0;
+    let c4 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c3, &c4));
+
+    // Changing default_week_format / block_encryption_mode / timestamp / charset invalidates.
+    s.core
+        .sctx
+        .vars
+        .set_system_var_for_test("default_week_format", "3");
+    let c5 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c4, &c5));
+    assert_eq!(c5.eval().get_default_week_format_mode(), "3");
+
+    s.core
+        .sctx
+        .vars
+        .set_system_var_for_test("block_encryption_mode", "aes-256-cbc");
+    let c6 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c5, &c6));
+    assert_eq!(c6.get_block_encryption_mode(), "aes-256-cbc");
+
+    s.core
+        .sctx
+        .vars
+        .set_system_var_for_test("timestamp", "1700000000");
+    let c7 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c6, &c7));
+
+    s.core
+        .sctx
+        .vars
+        .set_system_var_for_test("character_set_connection", "latin1");
+    let c8 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c7, &c8));
+    assert_eq!(c8.get_charset_info().0, "latin1");
+
+    // Changing start_ts invalidates.
+    s.core.sctx.vars.state.txn_ctx.start_ts = 42;
+    let c9 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c8, &c9));
+
+    // Setting readonly_user_vars bypasses the cache without polluting it.
+    let mut ro = std::collections::HashSet::new();
+    ro.insert("x".to_owned());
+    s.core.set_readonly_user_var_map(ro);
+    let c10 = s.core.sctx.expr_ctx();
+    assert!(!Arc::ptr_eq(&c9, &c10));
+    assert!(c10.is_readonly_user_var("x"));
+    s.core.reset_plan_ctx();
+    let c11 = s.core.sctx.expr_ctx();
+    assert!(Arc::ptr_eq(&c9, &c11));
+    assert!(!c11.is_readonly_user_var("x"));
+}
+
 // ---------------------------------------------------------------- instance plan cache
 
 /// An InfoSchema (version 1) with `test.uk1 (id BIGINT PRIMARY KEY, k INT NOT NULL, c CHAR,

@@ -7,10 +7,11 @@
 //! `cargo test --release --locked -p poc-session --test i1_alloc_bench -- --ignored --nocapture`
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hint::black_box;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
@@ -46,10 +47,23 @@ struct CountingAlloc;
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static COUNT_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn should_count() -> bool {
+    COUNTING.load(Ordering::Relaxed)
+        && COUNT_THIS_THREAD
+            .try_with(|flag| flag.get())
+            .unwrap_or(false)
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if should_count() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
@@ -61,7 +75,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if should_count() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
@@ -69,7 +83,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
+        if should_count() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
         }
@@ -80,10 +94,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-fn measure<F: FnMut()>(name: &str, warmup: usize, iters: usize, mut f: F) -> (f64, f64, f64) {
+fn count_allocs<F: FnMut()>(warmup: usize, iters: usize, mut f: F) -> (f64, f64) {
+    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..warmup {
         f();
     }
+    // Touch TLS before enabling COUNTING so TLS initialization never allocates while counting.
+    COUNT_THIS_THREAD.with(|flag| flag.set(true));
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
     COUNTING.store(true, Ordering::SeqCst);
@@ -91,8 +108,14 @@ fn measure<F: FnMut()>(name: &str, warmup: usize, iters: usize, mut f: F) -> (f6
         f();
     }
     COUNTING.store(false, Ordering::SeqCst);
+    COUNT_THIS_THREAD.with(|flag| flag.set(false));
     let allocs = ALLOC_COUNT.load(Ordering::SeqCst) as f64 / iters as f64;
     let bytes = ALLOC_BYTES.load(Ordering::SeqCst) as f64 / iters as f64;
+    (allocs, bytes)
+}
+
+fn measure<F: FnMut()>(name: &str, warmup: usize, iters: usize, mut f: F) -> (f64, f64, f64) {
+    let (allocs, bytes) = count_allocs(warmup, iters, &mut f);
 
     // Separate timing pass without allocation-counter atomic overhead.
     let mut best_ns = f64::MAX;
@@ -727,4 +750,79 @@ fn bench_i1_allocations() {
             black_box(resp);
         });
     }
+}
+
+/// CI regression guardrail for prepared `point_select` heap allocations per statement
+/// (`Router::execute` in `--new-stack=fallback` with live privilege verification enabled).
+///
+/// The budget is set to ~12% above the post-fix measured steady-state allocation count.
+/// If this test fails, investigate the new hot-path allocation first; if an intentional
+/// increase is unavoidable, explain why in the PR description and explicitly raise the cap.
+#[test]
+fn prepared_point_select_allocs_per_stmt_guardrail() {
+    use tidb_base::mysql::SelectPriv;
+    use tidb_privilege::cache::{Handle, MySQLPrivilege, UserRecord};
+    use tidb_privilege::privileges::UserPrivileges;
+
+    // Standalone baseline on this PR (before #1161 lands) measures 663.0 allocs/stmt
+    // (~702 before this PR); 740.0 gives ~11.6% headroom and will be tightened to ~545
+    // once #1161 (VisitInfo Arc sharing + has_temporary_table fast path) merges.
+    const MAX_FALLBACK_POINT_SELECT_ALLOCS: f64 = 740.0;
+
+    let poc = BenchPoc::new();
+    let mut r = make_router(NewStackMode::Fallback, &poc);
+    // Wire a live PrivilegeManager (matching production server sessions) so privilege
+    // re-verification on plan cache hits is covered by the allocation budget too.
+    let mut priv_data = MySQLPrivilege::new();
+    priv_data.add_user(UserRecord::new("%", "root", SelectPriv));
+    let handle = Arc::new(Handle::new(priv_data));
+    let pm = Arc::new(UserPrivileges::new("root", "%", handle));
+    let sess = r.new_stack_mut().session_mut();
+    sess.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".into(),
+        hostname: "%".into(),
+        ..Default::default()
+    });
+    sess.set_privilege_manager(Some(pm));
+    let mut poc = poc;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(r.prepare(&mut poc, 1, "SELECT c FROM sbtest1 WHERE id = ?"))
+        .unwrap();
+
+    // Warm up plan cache and confirm cache hits before counting.
+    for id in 1..=5_i64 {
+        r.set_execute_raw_params(raw_i64(id));
+        let resp = rt
+            .block_on(r.execute(&mut poc, 1, vec![int_param(id)]))
+            .unwrap();
+        black_box(resp);
+    }
+    assert!(
+        r.new_stack().session().vars().found_in_plan_cache,
+        "guardrail must measure steady-state prepared plan cache hits"
+    );
+
+    let mut id = 1_i64;
+    let (allocs_per_stmt, bytes_per_stmt) = count_allocs(20, 200, || {
+        id = (id % 100) + 1;
+        r.set_execute_raw_params(raw_i64(id));
+        let resp = rt
+            .block_on(r.execute(&mut poc, 1, vec![int_param(id)]))
+            .unwrap();
+        black_box(resp);
+    });
+    eprintln!(
+        "prepared_point_select_allocs_per_stmt_guardrail: allocs/stmt={allocs_per_stmt:.1} \
+         bytes/stmt={bytes_per_stmt:.1} (cap={MAX_FALLBACK_POINT_SELECT_ALLOCS:.1})"
+    );
+    assert!(
+        allocs_per_stmt <= MAX_FALLBACK_POINT_SELECT_ALLOCS,
+        "prepared point_select allocations regressed: {allocs_per_stmt:.1} allocs/stmt \
+         exceeds guardrail {MAX_FALLBACK_POINT_SELECT_ALLOCS:.1} ({bytes_per_stmt:.1} bytes/stmt). \
+         Inspect the added hot-path allocations or justify raising MAX_FALLBACK_POINT_SELECT_ALLOCS."
+    );
 }

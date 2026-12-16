@@ -864,6 +864,13 @@ impl SessionVars {
         }
     }
 
+    /// Zero-allocation borrow of a string system variable from `self.systems` (does not cover
+    /// dynamic `warning_count` / `error_count`).
+    // glue: zero-alloc borrow counterpart to SessionVars.GetSystemVar for SessionView hot path
+    pub fn get_system_var_ref(&self, name: &str) -> Option<&str> {
+        self.systems.get(name).map(String::as_str)
+    }
+
     /// The session values (`systems`), for inspection by tests and SHOW (Go reads the map
     /// directly inside the package).
     // glue: read access to SessionVars.systems
