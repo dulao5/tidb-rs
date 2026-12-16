@@ -241,12 +241,72 @@ unsafe impl Allocator for GoSliceAlloc {
     }
 }
 
-#[derive(Clone)]
+/// Allocates an owned `GoSlice` buffer of `total_bytes`, copying `prefix` into `[..prefix.len()]`
+/// with `memcpy` and zeroing `[prefix.len()..total_bytes]` (or using `Allocator::allocate_zeroed`
+/// when `prefix` is empty).
+///
+/// Replaces `allocator_api2::Vec::extend_from_slice` + `resize(..., 0)`, which lack `Copy`
+/// specialization on stable Rust and otherwise run a per-byte `<u8 as Clone>::clone` + `set_len`
+/// loop.
+// glue: fast zeroed/prefix-copied buffer allocation for GoSlice make/grow/unshare/clone
+#[inline]
+fn alloc_bytes_zeroed_tail(
+    total_bytes: usize,
+    prefix: &[u8],
+    alloc: GoSliceAlloc,
+) -> AVec<u8, GoSliceAlloc> {
+    debug_assert!(prefix.len() <= total_bytes);
+    if total_bytes == 0 {
+        return AVec::new_in(alloc);
+    }
+    if prefix.is_empty() {
+        let layout = Layout::array::<u8>(total_bytes).expect("capacity overflow");
+        let raw = match alloc.allocate_zeroed(layout) {
+            Ok(p) => p,
+            Err(_) => std::alloc::handle_alloc_error(layout),
+        };
+        // SAFETY: `raw` was allocated from `alloc` with `Layout::array::<u8>(total_bytes)` and is
+        // zero-initialised; `AVec::drop` passes the exact same layout back to `alloc.deallocate`.
+        #[allow(unsafe_code)]
+        return unsafe {
+            AVec::from_raw_parts_in(raw.as_ptr().cast::<u8>(), total_bytes, total_bytes, alloc)
+        };
+    }
+    let mut v = AVec::with_capacity_in(total_bytes, alloc);
+    let dst = v.as_mut_ptr();
+    // SAFETY: `v` has capacity `total_bytes >= prefix.len()`, `prefix` is a valid disjoint slice,
+    // and writing `[..prefix.len()]` + zeroing `[prefix.len()..total_bytes]` initialises all
+    // `total_bytes` bytes before `set_len(total_bytes)`.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+        let tail = total_bytes - prefix.len();
+        if tail > 0 {
+            std::ptr::write_bytes(dst.add(prefix.len()), 0, tail);
+        }
+        v.set_len(total_bytes);
+    }
+    v
+}
+
 enum Store {
     /// `v.len()` is `start + cap * E`: the whole capacity, initialised.
     Owned(AVec<u8, GoSliceAlloc>),
     /// `cap * E` bytes of a shared buffer, starting at element 0.
     Shared(Bytes),
+}
+
+impl Clone for Store {
+    // glue: bulk memcpy clone instead of allocator_api2::Vec's per-byte Clone loop
+    fn clone(&self) -> Self {
+        match self {
+            Store::Owned(v) => {
+                let alloc = v.allocator().clone();
+                Store::Owned(alloc_bytes_zeroed_tail(v.len(), v.as_slice(), alloc))
+            }
+            Store::Shared(b) => Store::Shared(b.clone()),
+        }
+    }
 }
 
 /// A Go slice of `E`-byte elements (`[]byte` for `E = 1`, `[]int64` stored little-endian
@@ -343,8 +403,7 @@ impl<const E: usize> GoSlice<E> {
     // glue: Go make
     pub(crate) fn make(len: usize, cap: usize, alloc: ColAlloc) -> Self {
         debug_assert!(len <= cap);
-        let mut v = AVec::with_capacity_in(cap * E, GoSliceAlloc(alloc));
-        v.resize(cap * E, 0);
+        let v = alloc_bytes_zeroed_tail(cap * E, &[], GoSliceAlloc(alloc));
         Self::from_store(Store::Owned(v), 0, len, cap)
     }
 
@@ -477,9 +536,11 @@ impl<const E: usize> GoSlice<E> {
     #[inline(never)]
     fn unshare(&mut self) {
         if let Store::Shared(b) = &self.store {
-            let mut v = AVec::with_capacity_in(self.cap * E, GoSliceAlloc(ColAlloc::Global));
-            v.extend_from_slice(&b[..self.len * E]);
-            v.resize(self.cap * E, 0);
+            let v = alloc_bytes_zeroed_tail(
+                self.cap * E,
+                &b[..self.len * E],
+                GoSliceAlloc(ColAlloc::Global),
+            );
             self.store = Store::Owned(v);
             self.start = 0;
             self.sync();
@@ -518,13 +579,11 @@ impl<const E: usize> GoSlice<E> {
     /// Reallocates for at least `new_len` elements with Go's growth rule, keeping the
     /// elements (`growslice`: the old bytes beyond the length are not copied).
     // glue: Go growslice (copy part)
-    #[cold]
+    #[inline(never)]
     fn grow(&mut self, new_len: usize) {
         let newcap = growslice_cap(new_len, self.cap, E);
         let alloc = self.alloc();
-        let mut v = AVec::with_capacity_in(newcap * E, GoSliceAlloc(alloc));
-        v.extend_from_slice(self.bytes());
-        v.resize(newcap * E, 0);
+        let v = alloc_bytes_zeroed_tail(newcap * E, self.bytes(), GoSliceAlloc(alloc));
         self.store = Store::Owned(v);
         self.start = 0;
         self.cap = newcap;
@@ -930,5 +989,150 @@ mod tests {
                 assert_eq!(tracker.bytes_consumed(), 0);
             }
         }
+    }
+
+    #[test]
+    fn grow_and_make_from_zero_capacity_edge_cases() {
+        use std::sync::Arc;
+        use tidb_memory::tracker::new_tracker;
+
+        let tracker = new_tracker(1, -1);
+        let tracked = TrackedAlloc::new(Arc::clone(&tracker));
+
+        // 1) make(0, 0) allocates nothing and grows cleanly from cap=0 to < 4 KiB then >= 4 KiB.
+        let mut s: GoSlice<1> = GoSlice::make(0, 0, ColAlloc::Tracked(tracked.clone()));
+        assert_eq!((s.len(), s.cap()), (0, 0));
+        assert_eq!(tracker.bytes_consumed() + tracked.pending(), 0);
+
+        // Appending an empty slice to a cap=0 slice stays at cap=0 without allocating.
+        s.append(&[]);
+        assert_eq!((s.len(), s.cap()), (0, 0));
+        assert_eq!(tracker.bytes_consumed() + tracked.pending(), 0);
+
+        // First non-empty append grows from cap=0 (empty prefix -> allocate_zeroed path).
+        s.append(b"hello");
+        assert_eq!(s.bytes(), b"hello");
+        assert!(s.cap() >= 5);
+        assert!(s.capb()[5..].iter().all(|&b| b == 0));
+        assert_eq!(tracker.bytes_consumed() + tracked.pending(), s.cap() as i64);
+
+        // Subsequent grow across the 4 KiB alignment threshold copies prefix, zeros tail, and aligns to 64 B.
+        let payload: Vec<u8> = (0..LARGE_ALIGN_THRESHOLD + 37)
+            .map(|i| ((i * 31) & 0xff) as u8)
+            .collect();
+        s.append(&payload);
+        assert!(s.cap() >= LARGE_ALIGN_THRESHOLD + 42);
+        assert_eq!(s.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert_eq!(&s.bytes()[..5], b"hello");
+        assert_eq!(&s.bytes()[5..], payload.as_slice());
+        assert!(s.capb()[s.len()..].iter().all(|&b| b == 0));
+        assert_eq!(tracker.bytes_consumed() + tracked.pending(), s.cap() as i64);
+
+        // Clone preserves bytes, alignment, and doubles tracked memory.
+        let cloned = s.clone();
+        assert_eq!(cloned.bytes(), s.bytes());
+        assert_eq!(cloned.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert_eq!(
+            tracker.bytes_consumed() + tracked.pending(),
+            (s.cap() + cloned.cap()) as i64
+        );
+        drop(cloned);
+        drop(s);
+        tracked.flush();
+        assert_eq!(tracker.bytes_consumed(), 0);
+
+        // 2) GoSlice::nil growing directly to >= 4 KiB (empty prefix, aligned immediately).
+        let mut nil_big: GoSlice<1> = GoSlice::nil(ColAlloc::Tracked(tracked.clone()));
+        nil_big.append(&payload);
+        assert!(nil_big.cap() >= payload.len());
+        assert_eq!(nil_big.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert_eq!(nil_big.bytes(), payload.as_slice());
+        assert!(nil_big.capb()[nil_big.len()..].iter().all(|&b| b == 0));
+        drop(nil_big);
+        tracked.flush();
+        assert_eq!(tracker.bytes_consumed(), 0);
+
+        // 3) Grow after advance() (non-zero start offset) copies only the live slice and resets start.
+        let mut adv: GoSlice<8> = GoSlice::make(0, 4, ColAlloc::Tracked(tracked.clone()));
+        for i in 1..=4i64 {
+            adv.push_i64(i * 10);
+        }
+        adv.advance(2); // live elements: [30, 40], cap: 2, start: 16 bytes
+        assert_eq!((adv.len(), adv.cap()), (2, 2));
+        adv.push_i64(50);
+        assert_eq!(adv.len(), 3);
+        assert!(adv.cap() >= 3);
+        assert_eq!([adv.i64_at(0), adv.i64_at(1), adv.i64_at(2)], [30, 40, 50]);
+        assert!(adv.capb()[24..].iter().all(|&b| b == 0));
+        assert_eq!(
+            tracker.bytes_consumed() + tracked.pending(),
+            (adv.cap() * 8) as i64
+        );
+        drop(adv);
+        tracked.flush();
+        assert_eq!(tracker.bytes_consumed(), 0);
+    }
+
+    #[test]
+    fn unshare_and_grow_shared_boundary_cases() {
+        // 1) Empty shared slice (cap == 0, len == 0): unshare and grow both work cleanly.
+        let mut empty_shared: GoSlice<1> = GoSlice::shared(Bytes::new());
+        assert!(empty_shared.is_shared());
+        assert_eq!((empty_shared.len(), empty_shared.cap()), (0, 0));
+        assert!(empty_shared.capb_mut().is_empty());
+        assert!(!empty_shared.is_shared());
+        assert_eq!((empty_shared.len(), empty_shared.cap()), (0, 0));
+
+        let mut empty_shared_grow: GoSlice<1> = GoSlice::shared(Bytes::new());
+        empty_shared_grow.append(b"abc");
+        assert!(!empty_shared_grow.is_shared());
+        assert_eq!(empty_shared_grow.bytes(), b"abc");
+        assert!(empty_shared_grow.capb()[3..].iter().all(|&b| b == 0));
+
+        // 2) Large shared slice (>= 4 KiB) resliced to len == 0 -> unshare takes allocate_zeroed path,
+        //    produces 64-byte aligned all-zero buffer of the same capacity.
+        let backing = Bytes::from(vec![0xCCu8; LARGE_ALIGN_THRESHOLD + 64]);
+        let mut zeroed_shared: GoSlice<1> = GoSlice::shared(backing.clone());
+        zeroed_shared.reslice(0);
+        assert!(zeroed_shared.is_shared());
+        let cap_before = zeroed_shared.cap();
+        let buf = zeroed_shared.capb_mut();
+        assert_eq!(buf.len(), cap_before);
+        assert_eq!(buf.as_ptr() as usize % LARGE_ALIGN, 0);
+        assert!(buf.iter().all(|&b| b == 0));
+        assert!(!zeroed_shared.is_shared());
+        assert!(backing.iter().all(|&b| b == 0xCC));
+
+        // 3) Large shared slice partially resliced -> unshare copies live prefix, zeros tail, aligns 64 B.
+        let mut partial_shared: GoSlice<1> = GoSlice::shared(backing.clone());
+        partial_shared.reslice(123);
+        *partial_shared.at_mut(0) = 0x11;
+        assert!(!partial_shared.is_shared());
+        assert_eq!(partial_shared.cap(), backing.len());
+        assert_eq!(partial_shared.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert_eq!(partial_shared.at(0), 0x11);
+        assert!(partial_shared.bytes()[1..123].iter().all(|&b| b == 0xCC));
+        assert!(partial_shared.capb()[123..].iter().all(|&b| b == 0));
+        assert_eq!(backing[0], 0xCC);
+
+        // 4) Growing a full shared slice (len == cap) copies all existing bytes and appends new data
+        //    into a 64-byte aligned buffer without modifying the original Bytes.
+        let mut full_shared: GoSlice<1> = GoSlice::shared(backing.clone());
+        full_shared.append(b"tail");
+        assert!(!full_shared.is_shared());
+        assert_eq!(full_shared.len(), backing.len() + 4);
+        assert_eq!(full_shared.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert!(
+            full_shared.bytes()[..backing.len()]
+                .iter()
+                .all(|&b| b == 0xCC)
+        );
+        assert_eq!(&full_shared.bytes()[backing.len()..], b"tail");
+        assert!(
+            full_shared.capb()[full_shared.len()..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(backing[0], 0xCC);
     }
 }
