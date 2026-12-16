@@ -391,9 +391,12 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
      2. 将 `"D08.9"` 加入 `govec/domains/cast.go:79`，登记 3 个不可达 `novec` `vecEvalString`（`builtinTiDB{MVCCInfo,EncodeRecordKey,EncodeIndexKey}Sig.vecEvalString`）永久豁免并核算 `builtin_control.go` 辅助函数与 `helper.go:216`；
      3. 清理 `TestBlockCoverage` 会检出的全部 **6 处既有过期 `D08.9` 豁免文案**（`expr_pending.go:40,65-67`、`funcs_pending.go:18-19,25-26,48-50`、`rewrite.go:121`、`basicexec.go:125`），确认 `TestBlockCoverage` 与 `TestRehomedListedInTasks` 全绿。
 
-### 15.3 需确认项（无阻塞，按常规先例推进）
+### 15.3 已知差异与需确认项（无阻塞，按常规先例推进）
 - `TIDB_DECODE_SQL_DIGESTS` 在 `MISC5a` 按 Go 契约通过 `OptPropSQLExecutor`（当前 `blocked-by:D00.3`）执行；若后续需要只读节点在不依赖 `D00.3` 内部 SQL 执行器的情况下直接查本地 `statements_summary`，可另立轻量扩展，不阻塞 `D08.9` 收口。
-- `MISC5a`/`MISC5b` 经独立检查未发现新增 Go v8.5.8 错误结果或 panic 缺陷（仅复用既有已批裁定 `R35`）；若实现阶段 govec/E2E 触发未预期 Go bug，再按宪法第 9.3 条单独提 `upstream-pitfall` issue。
+- **`MISC5b-1` 两处 Go v8.5.8 缺陷（`#1175`，`upstream-pitfall` + `go-bug-fixed`，宪法第 9.3 条）**：
+  1. `extractTablePartition` 切片越界 panic（`pkg/planner/core/expression_codec_fn.go:111-118`）：表名中 `)` 出现在 `(` 之前（如 `tidb_encode_record_key('m6','tp)x(',3)`）时，Go 仅检查 `start != -1 && end != -1` 而未检查 `end > start`，直接触发 `ERROR 1105: runtime error: slice bounds out of range`。`tidb-rs` 补 `end < start` 守卫，按普通表名返回 `1146 Table doesn't exist`。
+  2. CommonHandle 主键参数个数不匹配报错文案（`pkg/planner/core/expression_codec_fn.go:136`）：Go 将 `pkArgs` 切片直接传给 `%d` 输出指针地址（如 `got [275036530560]`）；`tidb-rs` 输出参数个数（`got 1`）。
+  - 两者仅涉及错误路径、不改变存储/线协议交互，`tidb-rs` 保持干净的非 panic 与整数计数行为，已在 `#1175` 登记供维护者纳入负责人日报。
 
 ## 本文所用 ID
 
@@ -428,4 +431,4 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - `L1` / `L2`：来源标注等级（L1 逐行对应；L2 结构或载体改写，语义不变）
 - `M-EXPR` / `M-FT`：映射规则（表达式节点不可变共享 / `FieldType` 共享与写时复制）
 - `X`：不移植的 Go 代码（写路径如 `NEXTVAL`/`SETVAL`、DDL、测试工具等）
-- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`、`#1152`、`#1153`、`#1154`：tidb-rs 仓库的 issue / PR 编号
+- `#48`、`#104`、`#108`、`#493`、`#524`、`#712`、`#713`、`#765`、`#766`、`#882`、`#942`、`#974`、`#992`、`#1143`、`#1144`、`#1146`、`#1150`、`#1151`、`#1152`、`#1153`、`#1154`、`#1174`、`#1175`：tidb-rs 仓库的 issue / PR 编号

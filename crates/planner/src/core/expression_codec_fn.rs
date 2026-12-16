@@ -202,6 +202,9 @@ impl TiDBCodecFuncHelper {
         let Some(end) = s.find(')') else {
             return (s, "");
         };
+        // Go v8.5.8 omits this guard and panics on `str[start+1:end]` when `)` precedes `(`
+        // (e.g. `tidb_encode_record_key('db','tp)x(',3)` -> 1105 slice bounds out of range);
+        // tidb-rs treats it as a plain table name -> 1146 (`#1175`, `go-bug-fixed`).
         if end < start {
             return (s, "");
         }
@@ -227,6 +230,8 @@ impl TiDBCodecFuncHelper {
             .ok_or_else(|| tidb_base::errors::new("primary key not found"))?;
         let pk_cols = pk_idx.columns.as_deref().unwrap_or(&[]);
         if pk_cols.len() != pk_args.len() {
+            // Go v8.5.8 `expression_codec_fn.go:136` passes the `pkArgs` slice to `%d` and prints
+            // pointer addresses (`got [275036530560]`); tidb-rs prints the integer count (`#1175`).
             return Err(tidb_base::errors::new(format!(
                 "pk column count mismatch, expected {}, got {}",
                 pk_cols.len(),
@@ -838,6 +843,63 @@ mod tests {
             ..Default::default()
         };
 
+        // 5. t_part_common (id=104, p0=1010, p1=1011): partitioned CommonHandle table
+        let mut a_col = (*str_col(1, 0, "a", false)).clone();
+        a_col.field_type.set_collate("utf8mb4_0900_bin");
+        let t_part_common = TableInfo {
+            id: 104,
+            name: CIStr::new("t_part_common"),
+            dbid: 1,
+            is_common_handle: true,
+            common_handle_version: 1,
+            columns: Some(vec![Arc::new(a_col), int_col(2, 1, "b", false)]),
+            indices: Some(vec![Arc::new(IndexInfo {
+                id: 1,
+                name: CIStr::new("PRIMARY"),
+                table: CIStr::new("t_part_common"),
+                primary: true,
+                unique: true,
+                columns: Some(vec![
+                    IndexColumn {
+                        name: CIStr::new("a"),
+                        offset: 0,
+                        length: tidb_parser::types::UnspecifiedLength,
+                        ..Default::default()
+                    },
+                    IndexColumn {
+                        name: CIStr::new("b"),
+                        offset: 1,
+                        length: tidb_parser::types::UnspecifiedLength,
+                        ..Default::default()
+                    },
+                ]),
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            partition: Some(Box::new(PartitionInfo {
+                type_: PartitionTypeRange,
+                expr: "b".to_owned(),
+                enable: true,
+                definitions: Some(vec![
+                    PartitionDefinition {
+                        id: 1010,
+                        name: CIStr::new("p0"),
+                        less_than: Some(vec!["10".to_owned()]),
+                        ..Default::default()
+                    },
+                    PartitionDefinition {
+                        id: 1011,
+                        name: CIStr::new("p1"),
+                        less_than: Some(vec!["MAXVALUE".to_owned()]),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            })),
+            state: StatePublic,
+            ..Default::default()
+        };
+
         let mut db = DBInfo {
             id: 1,
             name: CIStr::new("test"),
@@ -849,6 +911,7 @@ mod tests {
             Arc::new(t_clust_int),
             Arc::new(t_common),
             Arc::new(t_part),
+            Arc::new(t_part_common),
         ]);
 
         crate::core::expression_rewriter::register_expression_hooks();
@@ -1006,6 +1069,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(dec_pr, r#"{"id":250,"partition_id":1001,"table_id":"103"}"#);
+
+        // 5b. Partitioned CommonHandle record key: partition_id + integer logical table_id.
+        let hex_pch = eval_fn(
+            ast::TiDBEncodeRecordKey,
+            vec![
+                c_str("test"),
+                c_str("t_part_common(p1)"),
+                c_str("zz"),
+                c_int(5),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        let dec_pch = eval_fn(ast::TiDBDecodeKey, vec![c_str(&hex_pch)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dec_pch,
+            r#"{"handle":{"a":"zz","b":"5"},"partition_id":1011,"table_id":104}"#
+        );
 
         let hex_pi = eval_fn(
             ast::TiDBEncodeIndexKey,

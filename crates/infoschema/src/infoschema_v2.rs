@@ -1671,8 +1671,8 @@ impl InfoSchemaV2 {
 /// - Inside a current-thread Tokio runtime (e.g. `Topology::NoSteal`), refuses to block on a
 ///   TiKV-backed load because `futures::executor::block_on` cannot drive the Tokio reactor
 ///   and would deadlock (mirrors `crates/session/src/session.rs` `EvalSubqueryFirstRow`).
-/// - Outside any Tokio runtime, creates a temporary current-thread runtime with I/O and time
-///   drivers when `has_store` is true, or uses `futures::executor::block_on` when purely
+/// - Outside any Tokio runtime, creates a temporary current-thread runtime with the time
+///   driver when `has_store` is true, or uses `futures::executor::block_on` when purely
 ///   in-memory.
 // glue: sync bridge for InfoSchemaV2 cache-miss lookups inside expression evaluation
 fn run_sync_load<F: std::future::Future>(has_store: bool, fut: F) -> Result<F::Output, Error> {
