@@ -1237,6 +1237,9 @@ impl tidb_sessionctx::expropt::MetaOnlyInfoSchema for MockMetaIS {
     fn schema_meta_version(&self) -> i64 {
         self.ver
     }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 impl MetaOnlyInfoSchema for MockMetaIS {

@@ -3753,7 +3753,10 @@ fn session_eval_context_privileges_and_optional_props() {
         .get_sequence_operator(dyn_ctx, "test", "seq")
         .err()
         .unwrap();
-    assert_eq!(blocked(&e), Some("D06.4"));
+    assert!(
+        tidb_infoschema::error::ErrTableNotExists.equal(&e),
+        "expected ErrTableNotExists for missing sequence, got {e:?}"
+    );
 }
 
 #[test]
@@ -3882,6 +3885,106 @@ fn session_eval_context_tracks_user_roles_privilege_manager_and_cache_invalidati
         CurrentUserPropReader.active_roles(d4).unwrap()[0].to_string(),
         "`proc_role`@`%`"
     );
+}
+
+#[test]
+fn session_eval_context_sequence_operator_and_lastval() {
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::expression::{EvalState, Expr};
+    use tidb_expression::scalar_function::new_function;
+    use tidb_model::{DBInfo, SequenceInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_sessionctx::expropt::SequenceOperatorPropReader;
+    use tidb_types::datum::new_string_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let store = MockStore::new(10);
+    let regular_tbl = TableInfo {
+        id: 201,
+        name: CIStr::new("t1"),
+        dbid: 1,
+        state: StatePublic,
+        ..Default::default()
+    };
+    let seq_tbl = TableInfo {
+        id: 202,
+        name: CIStr::new("s1"),
+        dbid: 1,
+        sequence: Some(Box::new(SequenceInfo {
+            start: 1,
+            increment: 1,
+            max_value: i64::MAX,
+            min_value: 1,
+            cache: true,
+            cache_value: 1000,
+            ..Default::default()
+        })),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(regular_tbl), Arc::new(seq_tbl)]);
+    let data = tidb_infoschema::new_data();
+    let mut b = tidb_infoschema::builder::new_builder(None, None, data);
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(0)));
+
+    let mut s = session(&store);
+    s.set_domain_info_schema(is);
+    s.vars_mut().current_db = "test".to_owned();
+    let ctx = s.core.sctx.expr_ctx();
+    let ev: &dyn tidb_sessionctx::exprctx::EvalContext = &**ctx.eval();
+
+    // Missing sequence -> 1146 ErrTableNotExists.
+    let err_missing = SequenceOperatorPropReader
+        .get_sequence_operator(ev, "test", "missing_seq")
+        .err()
+        .unwrap();
+    assert!(tidb_infoschema::error::ErrTableNotExists.equal(&err_missing));
+
+    // Regular table -> 1347 ErrWrongObject.
+    let err_wrong = SequenceOperatorPropReader
+        .get_sequence_operator(ev, "test", "t1")
+        .err()
+        .unwrap();
+    assert!(tidb_infoschema::error::ErrWrongObject.equal(&err_wrong));
+
+    // Real sequence -> get_sequence_id succeeds; NEXTVAL/SETVAL return blocked("X").
+    let op = SequenceOperatorPropReader
+        .get_sequence_operator(ev, "test", "s1")
+        .unwrap();
+    assert_eq!(op.get_sequence_id(), 202);
+    assert_eq!(blocked(&op.get_sequence_next_val().unwrap_err()), Some("X"));
+    assert_eq!(blocked(&op.set_sequence_val(10).unwrap_err()), Some("X"));
+
+    // LASTVAL('s1') returns NULL before state is populated, and stored value once updated.
+    let arg = Arc::new(Expr::Constant(Constant::new(
+        new_string_datum(b"s1".to_vec()),
+        new_field_type(tidb_base::mysql::TypeVarchar),
+    )));
+    let lv = new_function(
+        &*ctx,
+        ast::LastVal,
+        new_field_type(tidb_base::mysql::TypeUnspecified),
+        vec![arg],
+    )
+    .unwrap();
+    let mut chk = tidb_chunk::chunk::new_chunk_with_capacity(
+        &[new_field_type(tidb_base::mysql::TypeLonglong)],
+        1,
+    );
+    chk.append_int64(0, 0);
+    let st = EvalState::default();
+    assert_eq!(lv.eval_int(ev, &st, chk.get_row(0)).unwrap(), None);
+
+    s.vars().sequence_state.update_state(202, 77);
+    assert_eq!(lv.eval_int(ev, &st, chk.get_row(0)).unwrap(), Some(77));
 }
 
 /// Go `TestSessionBuildContext`: the build context's variables, and the parts it shares with

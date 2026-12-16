@@ -6,13 +6,18 @@
 
 use std::sync::Arc;
 
+use tidb_base::Error;
+use tidb_base::gostd::time::Location;
+use tidb_kv::key::Handle;
 use tidb_model::{IndexInfo, TableInfo};
+use tidb_sessionctx::errctx;
+use tidb_types::datum::Datum;
 
 /// Index is the interface for index data on KV store.
 ///
 /// The read half of Go's interface. `Create`, `Delete`, `GenIndexKVIter`, `Exist`,
-/// `GenIndexValue`, `MeetPartialCondition*` are the write path; `GenIndexKey` and
-/// `FetchValues` come with the index read paths (part 2).
+/// `GenIndexValue`, `MeetPartialCondition*` are the write path; `FetchValues` comes
+/// with the remaining index read paths.
 pub trait Index: Send + Sync {
     /// Meta returns IndexInfo.
     // glue: interface method Index.Meta
@@ -20,6 +25,18 @@ pub trait Index: Send + Sync {
     /// TableMeta returns TableInfo
     // glue: interface method Index.TableMeta
     fn table_meta(&self) -> &Arc<TableInfo>;
+    /// GenIndexKey generates storage key for index values. Returned distinct indicates whether
+    /// the indexed values should be distinct in storage (i.e. whether handle is encoded in the
+    /// key).
+    // glue: interface method Index.GenIndexKey
+    fn gen_index_key(
+        &self,
+        ec: &errctx::Context,
+        loc: &Arc<Location>,
+        indexed_values: &mut [Datum],
+        h: Option<&Handle>,
+        buf: Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, bool), Error>;
 }
 
 /// A shared `table.Index` interface value.

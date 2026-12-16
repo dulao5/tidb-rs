@@ -19,9 +19,11 @@
 
 use std::sync::Arc;
 
+use tidb_parser::auth::UserIdentity;
 use tidb_types::datum::new_collation_string_datum;
 
 use super::names::TiDBCurrentTS;
+use super::sequence_state::SequenceState;
 use super::session::SessionVars;
 use super::uservars::UserVars;
 use crate::stmtctx::{StmtCacheKey, StmtCacheValue};
@@ -103,6 +105,12 @@ pub trait ExprSessionVars {
     /// `vars.GetMaxExecutionTime()` (`TIDB_DECODE_SQL_DIGESTS` query timeout, milliseconds).
     // glue: N2 narrow interface method (for GetMaxExecutionTime)
     fn max_execution_time(&self) -> u64;
+    /// `vars.User` (`TIDB_ENCODE_RECORD_KEY` / `TIDB_ENCODE_INDEX_KEY` / `LASTVAL` privilege error formatting).
+    // glue: N2 narrow interface method (for SessionVars.User)
+    fn user(&self) -> Option<UserIdentity>;
+    /// `vars.SequenceState` (`LASTVAL()` session-local last sequence value map).
+    // glue: N2 narrow interface method (for SessionVars.SequenceState)
+    fn sequence_state(&self) -> Arc<SequenceState>;
 }
 
 impl ExprSessionVars for SessionVars {
@@ -188,5 +196,15 @@ impl ExprSessionVars for SessionVars {
     // glue: N2 narrow interface
     fn max_execution_time(&self) -> u64 {
         self.get_max_execution_time()
+    }
+
+    // glue: N2 narrow interface
+    fn user(&self) -> Option<UserIdentity> {
+        self.user.clone()
+    }
+
+    // glue: N2 narrow interface
+    fn sequence_state(&self) -> Arc<SequenceState> {
+        Arc::clone(&self.sequence_state)
     }
 }

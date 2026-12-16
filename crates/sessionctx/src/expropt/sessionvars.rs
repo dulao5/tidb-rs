@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use tidb_base::Error;
 use tidb_memory::sqlkiller::SqlKiller;
+use tidb_parser::auth::UserIdentity;
 
 use super::optional::{RequireOptionalEvalProps, get_prop_provider};
 use crate::exprctx::{
@@ -24,6 +25,7 @@ use crate::exprctx::{
 use crate::stmtctx::{StmtCache, StmtCacheKey, StmtCacheValue};
 use crate::variable::expr_vars::ExprSessionVars;
 use crate::variable::names::TiDBCurrentTS;
+use crate::variable::sequence_state::SequenceState;
 use crate::variable::uservars::{UserVars, new_user_vars};
 
 /// Shared handle to the narrow N2 view of `SessionVars`.
@@ -96,6 +98,8 @@ pub struct StaticExprSessionVars {
     reset_sleep_kill: bool,
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
     curr_insert_values: Option<tidb_chunk::RowHandle>,
+    user: Option<UserIdentity>,
+    sequence_state: Arc<SequenceState>,
 }
 
 impl StaticExprSessionVars {
@@ -124,6 +128,8 @@ impl StaticExprSessionVars {
             reset_sleep_kill: true,
             mem_tracker: None,
             curr_insert_values: None,
+            user: None,
+            sequence_state: Arc::new(SequenceState::new()),
         }
     }
 
@@ -219,6 +225,20 @@ impl StaticExprSessionVars {
     // glue: builder helper for tests and govec
     pub fn with_curr_insert_values(mut self, row: tidb_chunk::RowHandle) -> Self {
         self.curr_insert_values = Some(row);
+        self
+    }
+
+    /// Sets `SessionVars.User` for privilege-denied error formatting in tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_user(mut self, user: Option<UserIdentity>) -> Self {
+        self.user = user;
+        self
+    }
+
+    /// Sets `SessionVars.SequenceState` for `LASTVAL()` tests and govec.
+    // glue: builder helper for tests and govec
+    pub fn with_sequence_state(mut self, sequence_state: Arc<SequenceState>) -> Self {
+        self.sequence_state = sequence_state;
         self
     }
 }
@@ -320,5 +340,15 @@ impl ExprSessionVars for StaticExprSessionVars {
     // glue: N2 narrow interface (for GetMaxExecutionTime)
     fn max_execution_time(&self) -> u64 {
         self.max_execution_time
+    }
+
+    // glue: N2 narrow interface (for SessionVars.User)
+    fn user(&self) -> Option<UserIdentity> {
+        self.user.clone()
+    }
+
+    // glue: N2 narrow interface (for SessionVars.SequenceState)
+    fn sequence_state(&self) -> Arc<SequenceState> {
+        Arc::clone(&self.sequence_state)
     }
 }

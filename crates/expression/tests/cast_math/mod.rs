@@ -138,6 +138,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_zmisc5a.go`.
         "misc5abuild" => super::cast_arith::exec("arbuild", p),
         "misc5aprop" => Some(misc5a_prop(p)),
+        // MISC5b-1 (Key Codec, LASTVAL & P1-2 PopRowFirstArg; D08.9 + D08.12),
+        // `govec/domains/cast_zmisc5b1.go`.
+        "misc5b1prop" => Some(misc5b1_prop(p)),
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
@@ -1511,4 +1514,550 @@ fn misc5a_prop_digest_retriever(p: &[Value]) -> Value {
         "err": err_or_null(&res),
         "map": sorted_map,
     })
+}
+
+// ============================================================================
+// MISC5b-1: Key Codec + LASTVAL + P1-2 PopRowFirstArg
+// ============================================================================
+
+fn misc5b1_prop(p: &[Value]) -> Value {
+    match p[0].as_str().unwrap() {
+        "decode_key" => misc5b1_prop_decode_key(p),
+        "encode_key" => misc5b1_prop_encode_key(p),
+        "lastval" => misc5b1_prop_lastval(p),
+        "pop_row" => misc5b1_prop_pop_row(p),
+        other => panic!("misc5b1prop: unknown kind {other}"),
+    }
+}
+
+struct Misc5b1MetaIS {
+    ver: i64,
+}
+
+impl tidb_sessionctx::expropt::MetaOnlyInfoSchema for Misc5b1MetaIS {
+    fn schema_meta_version(&self) -> i64 {
+        self.ver
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct Misc5b1PrivChecker {
+    allow_select: bool,
+}
+
+impl tidb_sessionctx::expropt::PrivilegeChecker for Misc5b1PrivChecker {
+    fn request_verification(
+        &self,
+        _db: &str,
+        _table: &str,
+        _column: &str,
+        priv_: tidb_base::mysql::PrivilegeType,
+    ) -> bool {
+        if priv_ == tidb_base::mysql::SelectPriv {
+            self.allow_select
+        } else {
+            true
+        }
+    }
+
+    fn request_dynamic_verification(&self, _priv_name: &str, _grantable: bool) -> bool {
+        true
+    }
+}
+
+struct Misc5b1SeqOp {
+    id: i64,
+}
+
+impl tidb_sessionctx::expropt::SequenceOperator for Misc5b1SeqOp {
+    fn get_sequence_id(&self) -> i64 {
+        self.id
+    }
+
+    fn get_sequence_next_val(&self) -> Result<i64, tidb_base::Error> {
+        Err(tidb_base::Error::plain("not supported"))
+    }
+
+    fn set_sequence_val(&self, _new_val: i64) -> Result<(i64, bool), tidb_base::Error> {
+        Err(tidb_base::Error::plain("not supported"))
+    }
+}
+
+// p: ["decode_key", argsIn, ctxIn, colsIn, rowsIn, hookMode, hasInfoSchema, schemaVer, doClone]
+fn misc5b1_prop_decode_key(p: &[Value]) -> Value {
+    use tidb_expression::builtin_info::swap_decode_key_from_string;
+    use tidb_sessionctx::expropt::{InfoSchemaPropProvider, MetaOnlyInfoSchemaRef};
+
+    let hook_mode = p[5].as_str().unwrap();
+    let has_is = p[6].as_bool().unwrap();
+    let schema_ver = p[7].as_i64().unwrap();
+    let do_clone = p[8].as_bool().unwrap();
+
+    let make_ctx = || {
+        let mut opts = Vec::new();
+        if has_is {
+            let meta_is: MetaOnlyInfoSchemaRef = Arc::new(Misc5b1MetaIS { ver: schema_ver });
+            opts.push(es::with_optional_property(vec![Arc::new(
+                InfoSchemaPropProvider(Arc::new(move |_| Some(Arc::clone(&meta_is)))),
+            )]));
+        }
+        ctx_of_with(&p[2], opts, None)
+    };
+
+    let ctx_row = make_ctx();
+    let ctx_vec = make_ctx();
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[3], &p[4], &Value::Null);
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = tidb_types::field_type::new_field_type(tidb_base::mysql::TypeUnspecified);
+            match new_function(
+                &*ctx_row.0,
+                tidb_expression::ast_funcs::TiDBDecodeKey,
+                tp,
+                args,
+            ) {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+
+    let hook: Option<Arc<tidb_expression::builtin_info::DecodeKeyFromStringFn>> = match hook_mode {
+        "nil" => None,
+        "prefix" => Some(Arc::new(|_tc, is, s| {
+            let mut out = if let Some(is) = is {
+                format!("v{}:", is.schema_meta_version()).into_bytes()
+            } else {
+                b"nil:".to_vec()
+            };
+            out.extend_from_slice(s);
+            out
+        })),
+        "warn" => Some(Arc::new(|tc, _is, s| {
+            let mut msg = b"bad key: ".to_vec();
+            msg.extend_from_slice(s);
+            tc.append_warning(tidb_base::Error::plain(msg));
+            s.to_vec()
+        })),
+        other => panic!("misc5b1 decode_key: unknown hookMode {other}"),
+    };
+    let prev = swap_decode_key_from_string(hook);
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    let _ = swap_decode_key_from_string(prev);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    Value::Object(m)
+}
+
+// p: ["encode_key", fnName, argsIn, ctxIn, colsIn, rowsIn, hookMode, hasProps, authUser, authHost, doClone]
+fn misc5b1_prop_encode_key(p: &[Value]) -> Value {
+    use tidb_expression::builtin_info::{
+        swap_encode_index_key_from_row, swap_encode_record_key_from_row,
+    };
+    use tidb_sessionctx::expropt::{
+        InfoSchemaPropProvider, MetaOnlyInfoSchemaRef, PrivilegeChecker, PrivilegeCheckerProvider,
+        StaticExprSessionVars, new_session_vars_provider,
+    };
+
+    let fn_name = p[1].as_str().unwrap();
+    let hook_mode = p[6].as_str().unwrap();
+    let has_props = p[7].as_str().unwrap();
+    let auth_user = p[8].as_str().unwrap().to_owned();
+    let auth_host = p[9].as_str().unwrap().to_owned();
+    let do_clone = p[10].as_bool().unwrap();
+
+    let make_ctx = || {
+        let vars = Arc::new(
+            StaticExprSessionVars::with_defaults().with_user(Some(UserIdentity {
+                username: auth_user.clone(),
+                hostname: auth_host.clone(),
+                auth_username: auth_user.clone(),
+                auth_hostname: auth_host.clone(),
+                ..Default::default()
+            })),
+        );
+        let meta_is: MetaOnlyInfoSchemaRef = Arc::new(Misc5b1MetaIS { ver: 7 });
+        let pc: Arc<dyn PrivilegeChecker> = Arc::new(Misc5b1PrivChecker { allow_select: true });
+        let mut props: Vec<tidb_sessionctx::exprctx::OptionalEvalPropProviderRef> = Vec::new();
+        if has_props != "no_is" && has_props != "none" {
+            props.push(Arc::new(InfoSchemaPropProvider(Arc::new(move |_| {
+                Some(Arc::clone(&meta_is))
+            }))));
+        }
+        if has_props != "no_priv" && has_props != "none" {
+            props.push(Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+                Arc::clone(&pc)
+            }))));
+        }
+        if has_props != "no_vars" && has_props != "none" {
+            props.push(Arc::new(new_session_vars_provider(vars)));
+        }
+        let mut opts = Vec::new();
+        if !props.is_empty() {
+            opts.push(es::with_optional_property(props));
+        }
+        ctx_of_with(&p[3], opts, None)
+    };
+
+    let ctx_row = make_ctx();
+    let ctx_vec = make_ctx();
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[4], &p[5], &Value::Null);
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = tidb_types::field_type::new_field_type(tidb_base::mysql::TypeUnspecified);
+            match new_function(&*ctx_row.0, fn_name, tp, args) {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+
+    let mock: Option<Arc<tidb_expression::builtin_info::EncodeRecordKeyFromRowFn>> = match hook_mode
+    {
+        "nil" => None,
+        "ok" => Some(Arc::new(|ctx, st, _pc, _is, args, row| {
+            let Some(s0) = args[0].eval_string(ctx, st, row)? else {
+                return Ok(None);
+            };
+            let Some(s1) = args[1].eval_string(ctx, st, row)? else {
+                return Ok(None);
+            };
+            let mut out = s0;
+            out.push(b'/');
+            out.extend_from_slice(&s1);
+            Ok(Some(out))
+        })),
+        "null" => Some(Arc::new(|_, _, _, _, _, _| Ok(None))),
+        "access_denied" => Some(Arc::new(|_, _, _, _, _, _| {
+            Err(tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied.clone())
+        })),
+        "other_err" => Some(Arc::new(|_, _, _, _, _, _| {
+            Err(tidb_base::Error::plain("mock encode fail"))
+        })),
+        other => panic!("misc5b1 encode_key: unknown hookMode {other}"),
+    };
+
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row, vec) = if fn_name == tidb_expression::ast_funcs::TiDBEncodeRecordKey {
+        let prev = swap_encode_record_key_from_row(mock);
+        let res = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+        let _ = swap_encode_record_key_from_row(prev);
+        res
+    } else {
+        let prev = swap_encode_index_key_from_row(mock);
+        let res = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+        let _ = swap_encode_index_key_from_row(prev);
+        res
+    };
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    Value::Object(m)
+}
+
+// p: ["lastval", argsIn, ctxIn, colsIn, rowsIn, currentDB, seqMap, lastVals, allowSelect, hasProps, authUser, authHost, doClone]
+fn misc5b1_prop_lastval(p: &[Value]) -> Value {
+    use tidb_sessionctx::expropt::{
+        PrivilegeChecker, PrivilegeCheckerProvider, SequenceOperatorProvider, SequenceOperatorRef,
+        StaticExprSessionVars, new_session_vars_provider,
+    };
+    use tidb_sessionctx::variable::sequence_state::SequenceState;
+
+    let current_db = p[5].as_str().unwrap().to_owned();
+    let seq_map: std::collections::HashMap<String, i64> = p[6]
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.clone(), v.as_i64().unwrap()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let last_vals: std::collections::HashMap<i64, i64> = p[7]
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.parse::<i64>().unwrap(), v.as_i64().unwrap()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let allow_select = p[8].as_bool().unwrap();
+    let has_props = p[9].as_str().unwrap();
+    let auth_user = p[10].as_str().unwrap().to_owned();
+    let auth_host = p[11].as_str().unwrap().to_owned();
+    let do_clone = p[12].as_bool().unwrap();
+
+    let make_ctx = || {
+        let seq_state = Arc::new(SequenceState::new());
+        for (&id, &val) in &last_vals {
+            seq_state.update_state(id, val);
+        }
+        let vars = Arc::new(
+            StaticExprSessionVars::with_defaults()
+                .with_user(Some(UserIdentity {
+                    username: auth_user.clone(),
+                    hostname: auth_host.clone(),
+                    auth_username: auth_user.clone(),
+                    auth_hostname: auth_host.clone(),
+                    ..Default::default()
+                }))
+                .with_sequence_state(seq_state),
+        );
+        let pc: Arc<dyn PrivilegeChecker> = Arc::new(Misc5b1PrivChecker { allow_select });
+        let sm = seq_map.clone();
+        let mut props: Vec<tidb_sessionctx::exprctx::OptionalEvalPropProviderRef> = Vec::new();
+        if has_props != "no_seq" && has_props != "none" {
+            props.push(Arc::new(SequenceOperatorProvider(Arc::new(
+                move |db: &str, name: &str| -> Result<SequenceOperatorRef, tidb_base::Error> {
+                    let key = format!("{}.{}", db.to_lowercase(), name.to_lowercase());
+                    if let Some(&id) = sm.get(&key) {
+                        Ok(Arc::new(Misc5b1SeqOp { id }))
+                    } else {
+                        Err(tidb_base::Error::plain(format!(
+                            "sequence {db}.{name} not found"
+                        )))
+                    }
+                },
+            ))));
+        }
+        if has_props != "no_vars" && has_props != "none" {
+            props.push(Arc::new(new_session_vars_provider(vars)));
+        }
+        if has_props != "no_priv" && has_props != "none" {
+            props.push(Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+                Arc::clone(&pc)
+            }))));
+        }
+        let mut opts = vec![es::with_current_db(current_db.clone())];
+        if !props.is_empty() {
+            opts.push(es::with_optional_property(props));
+        }
+        ctx_of_with(&p[2], opts, None)
+    };
+
+    let ctx_row = make_ctx();
+    let ctx_vec = make_ctx();
+    let ev_row = &ctx_row.1;
+    let ev_vec = &ctx_vec.1;
+    let (fts, input) = input_of(&p[3], &p[4], &Value::Null);
+
+    let mut m = Map::new();
+    let mut args: Option<Vec<ExprRef>> = None;
+    m.insert(
+        "args".into(),
+        ex_try(|| {
+            let a: Vec<ExprRef> = p[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| expr_of(&ctx_row, r, &fts))
+                .collect();
+            ev_row.truncate_warnings(0);
+            args = Some(a);
+            Value::Null
+        }),
+    );
+    let Some(args) = args else {
+        return Value::Object(m);
+    };
+
+    let mut built: Option<ExprRef> = None;
+    m.insert(
+        "res".into(),
+        ex_try(|| {
+            let tp = tidb_types::field_type::new_field_type(tidb_base::mysql::TypeUnspecified);
+            match new_function(&*ctx_row.0, tidb_expression::ast_funcs::LastVal, tp, args) {
+                Err(e) => ex_err(&e),
+                Ok(e) => {
+                    let d = dump(&e);
+                    built = Some(e);
+                    d
+                }
+            }
+        }),
+    );
+    m.insert("bwarns".into(), warns(&ev_row.truncate_warnings(0)));
+    let Some(e) = built else {
+        return Value::Object(m);
+    };
+    if let Expr::ScalarFunction(sf) = &*e {
+        m.insert(
+            "props".into(),
+            json!(sf.function.required_optional_eval_props().0),
+        );
+    }
+    let expr_vec: ExprRef = if do_clone {
+        let c: ExprRef = Arc::new((*e).clone());
+        m.insert("clone".into(), dump(&c));
+        c
+    } else {
+        Arc::clone(&e)
+    };
+
+    m.insert("vec_flag".into(), json!(e.vectorized()));
+    let (row, vec) = misc4_eval_both(ev_row, ev_vec, &e, &expr_vec, &input);
+    m.insert("row".into(), row);
+    m.insert("vec".into(), vec);
+    Value::Object(m)
+}
+
+// p: ["pop_row", kind]
+fn misc5b1_prop_pop_row(p: &[Value]) -> Value {
+    use tidb_base::mysql;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::util::pop_row_first_arg;
+    use tidb_parser::gocharset::{CharsetUTF8MB4, CollationUTF8MB4};
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    let kind = p[1].as_str().unwrap();
+    let bctx = es::new_expr_context(vec![]);
+    let c_int = |v: i64| -> ExprRef {
+        Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(v),
+            new_field_type(mysql::TypeLonglong),
+        )))
+    };
+    let c_str = |v: &str| -> ExprRef {
+        let mut ft = new_field_type(mysql::TypeVarchar);
+        ft.set_charset(CharsetUTF8MB4);
+        ft.set_collate(CollationUTF8MB4);
+        Arc::new(Expr::Constant(Constant::new(
+            new_string_datum(v.as_bytes().to_vec()),
+            ft,
+        )))
+    };
+
+    let in_expr = match kind {
+        "const" => Ok(c_int(42)),
+        "add" => new_function(
+            bctx.as_ref(),
+            ast::Plus,
+            new_field_type(mysql::TypeLonglong),
+            vec![c_int(1), c_int(2)],
+        ),
+        "row2" => new_function(
+            bctx.as_ref(),
+            ast::RowFunc,
+            new_field_type(mysql::TypeUnspecified),
+            vec![c_int(1), c_int(2)],
+        ),
+        "row3" => new_function(
+            bctx.as_ref(),
+            ast::RowFunc,
+            new_field_type(mysql::TypeUnspecified),
+            vec![c_int(1), c_int(2), c_int(3)],
+        ),
+        "row4" => new_function(
+            bctx.as_ref(),
+            ast::RowFunc,
+            new_field_type(mysql::TypeUnspecified),
+            vec![c_int(1), c_str("a"), c_int(3), c_int(4)],
+        ),
+        other => panic!("misc5b1 pop_row: unknown kind {other}"),
+    };
+    let in_expr = match in_expr {
+        Ok(e) => e,
+        Err(e) => return json!({"build_err": ex_err(&e)}),
+    };
+    match pop_row_first_arg(bctx.as_ref(), &in_expr) {
+        Err(e) => json!({"err": ex_err(&e)}),
+        Ok(None) => json!({"is_nil": true}),
+        Ok(Some(ret)) => json!({"is_nil": false, "dump": dump(&ret)}),
+    }
 }

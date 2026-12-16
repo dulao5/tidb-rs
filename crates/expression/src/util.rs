@@ -75,6 +75,23 @@ use crate::function_traits::mutableEffectsFunctions;
 use crate::scalar_function::{new_function, new_function_internal};
 use crate::schema::Schema;
 
+/// PopRowFirstArg pops the first element and returns the rest of row.
+/// e.g. After this function (1, 2, 3) becomes (2, 3).
+// go: PopRowFirstArg L1
+pub fn pop_row_first_arg(ctx: &dyn BuildContext, e: &ExprRef) -> Result<Option<ExprRef>, Error> {
+    if let Expr::ScalarFunction(f) = &**e
+        && f.func_name.l == ast::RowFunc
+    {
+        let args = f.get_args();
+        if args.len() == 2 {
+            return Ok(Some(Arc::clone(&args[1])));
+        }
+        let ret = new_function(ctx, ast::RowFunc, f.get_type().clone(), args[1..].to_vec())?;
+        return Ok(Some(ret));
+    }
+    Ok(None)
+}
+
 /// ExtractColumns extracts all columns from an expression.
 // go: ExtractColumns L1
 pub fn extract_columns(expr: &ExprRef) -> Vec<Arc<Column>> {

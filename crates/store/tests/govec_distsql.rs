@@ -315,6 +315,9 @@ impl tidb_sessionctx::expropt::MetaOnlyInfoSchema for NullMetaIS {
     fn schema_meta_version(&self) -> i64 {
         1
     }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 impl MetaOnlyInfoSchema for NullMetaIS {
     fn placement_bundle_by_physical_table_id(

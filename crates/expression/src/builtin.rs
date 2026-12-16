@@ -452,10 +452,15 @@ impl BuiltinFunc {
     // go: pkg/expression/builtin_info.go builtinTiDBIsDDLOwnerSig.RequiredOptionalEvalProps L1
     // go: pkg/expression/builtin_info.go builtinRowCountSig.RequiredOptionalEvalProps L1
     // go: pkg/expression/builtin_info.go builtinTiDBDecodeSQLDigestsSig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinTiDBDecodeKeySig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinTiDBEncodeRecordKeySig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinTiDBEncodeIndexKeySig.RequiredOptionalEvalProps L1
+    // go: pkg/expression/builtin_info.go builtinLastValSig.RequiredOptionalEvalProps L1
     pub fn required_optional_eval_props(&self) -> OptionalEvalPropKeySet {
         use tidb_sessionctx::expropt::{
-            AdvisoryLockPropReader, CurrentUserPropReader, DDLOwnerPropReader, KVStorePropReader,
-            PrivilegeCheckerPropReader, RequireOptionalEvalProps, SQLExecutorPropReader,
+            AdvisoryLockPropReader, CurrentUserPropReader, DDLOwnerPropReader,
+            InfoSchemaPropReader, KVStorePropReader, PrivilegeCheckerPropReader,
+            RequireOptionalEvalProps, SQLExecutorPropReader, SequenceOperatorPropReader,
             SessionVarsPropReader,
         };
         match self.sig.name {
@@ -501,6 +506,19 @@ impl BuiltinFunc {
             "builtinTiDBDecodeSQLDigestsSig" => OptionalEvalPropKeySet(
                 SessionVarsPropReader.required_optional_eval_props().0
                     | SQLExecutorPropReader.required_optional_eval_props().0
+                    | PrivilegeCheckerPropReader.required_optional_eval_props().0,
+            ),
+            "builtinTiDBDecodeKeySig" => InfoSchemaPropReader.required_optional_eval_props(),
+            "builtinTiDBEncodeRecordKeySig" | "builtinTiDBEncodeIndexKeySig" => {
+                OptionalEvalPropKeySet(
+                    InfoSchemaPropReader.required_optional_eval_props().0
+                        | SessionVarsPropReader.required_optional_eval_props().0
+                        | PrivilegeCheckerPropReader.required_optional_eval_props().0,
+                )
+            }
+            "builtinLastValSig" => OptionalEvalPropKeySet(
+                SequenceOperatorPropReader.required_optional_eval_props().0
+                    | SessionVarsPropReader.required_optional_eval_props().0
                     | PrivilegeCheckerPropReader.required_optional_eval_props().0,
             ),
             _ => OptionalEvalPropKeySet::default(),

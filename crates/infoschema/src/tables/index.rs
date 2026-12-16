@@ -8,8 +8,17 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_model::{IndexInfo, TableInfo};
+use tidb_base::gostd::time::Location;
+use tidb_base::mysql;
+use tidb_kv::key::{Handle, new_partition_handle};
+use tidb_model::{GlobalIndexVersionV1, IndexInfo, TableInfo, get_idx_changing_field_type};
+use tidb_parser::types::FieldType;
+use tidb_sessionctx::errctx;
+use tidb_tablecodec::rowcodec::{ColInfo, field_type_from_model_column};
+use tidb_tablecodec::tablecodec;
+use tidb_types::datum::Datum;
 
+use crate::table::column::cast_column_value_with_strict_mode;
 use crate::table::{Index, IndexRef};
 
 /// index is the data structure for index data in the KV store.
@@ -20,7 +29,6 @@ use crate::table::{Index, IndexRef};
 pub struct IndexImpl {
     idx_info: Arc<IndexInfo>,
     tbl_info: Arc<TableInfo>,
-    #[allow(dead_code)]
     phy_tbl_id: i64,
 }
 
@@ -43,6 +51,31 @@ pub fn new_index(
     Ok(Arc::new(index))
 }
 
+impl IndexImpl {
+    // go: index.castIndexValuesToChangingTypes L1
+    fn cast_index_values_to_changing_types(
+        &self,
+        indexed_values: &mut [Datum],
+    ) -> Result<(), Error> {
+        let idx_cols = self.idx_info.columns.as_deref().unwrap_or(&[]);
+        let tbl_cols = self.tbl_info.columns.as_deref().unwrap_or(&[]);
+        for (i, idx_col) in idx_cols.iter().enumerate() {
+            let tbl_col = &tbl_cols[idx_col.offset as usize];
+            if !idx_col.use_changing_type {
+                continue;
+            }
+            let Some(changing_ft) = &tbl_col.changing_field_type else {
+                continue;
+            };
+            let val = std::mem::take(&mut indexed_values[i]);
+            let (casted, res) = cast_column_value_with_strict_mode(val, changing_ft);
+            indexed_values[i] = casted;
+            res?;
+        }
+        Ok(())
+    }
+}
+
 impl Index for IndexImpl {
     /// Meta returns index info.
     // go: index.Meta L1
@@ -55,4 +88,101 @@ impl Index for IndexImpl {
     fn table_meta(&self) -> &Arc<TableInfo> {
         &self.tbl_info
     }
+
+    /// GenIndexKey generates storage key for index values. Returned distinct indicates whether
+    /// the indexed values should be distinct in storage (i.e. whether handle is encoded in the
+    /// key).
+    // go: index.GenIndexKey L1
+    fn gen_index_key(
+        &self,
+        ec: &errctx::Context,
+        loc: &Arc<Location>,
+        indexed_values: &mut [Datum],
+        h: Option<&Handle>,
+        buf: Option<Vec<u8>>,
+    ) -> Result<(Vec<u8>, bool), Error> {
+        let mut idx_tbl_id = self.phy_tbl_id;
+        let mut owned_handle: Option<Handle> = None;
+        if self.idx_info.global {
+            idx_tbl_id = self.tbl_info.id;
+            if let Some(pi) = self.tbl_info.get_partition_info()
+                && pi.new_table_id != 0
+                && pi
+                    .ddl_changed_index
+                    .as_ref()
+                    .and_then(|m| m.get(&self.idx_info.id))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                idx_tbl_id = pi.new_table_id;
+            }
+            if let Some(handle) = h
+                && !matches!(handle, Handle::Partition(_))
+                && self.idx_info.global_index_version >= GlobalIndexVersionV1
+            {
+                owned_handle = Some(Handle::Partition(new_partition_handle(
+                    self.phy_tbl_id,
+                    handle.clone(),
+                )));
+            }
+        }
+        let full_handle = owned_handle.as_ref().or(h);
+
+        self.cast_index_values_to_changing_types(indexed_values)?;
+
+        match tablecodec::gen_index_key(
+            loc,
+            &self.tbl_info,
+            &self.idx_info,
+            idx_tbl_id,
+            indexed_values,
+            full_handle,
+            buf,
+        ) {
+            Ok((key, distinct)) => Ok((key, distinct)),
+            Err(err) => match ec.handle_error(err) {
+                Ok(()) => Ok((Vec::new(), false)),
+                Err(e) => Err(e),
+            },
+        }
+    }
+}
+
+/// BuildRowcodecColInfoForIndexColumns builds `[]rowcodec.ColInfo` for the given index.
+/// The result can be used for decoding index key-values.
+// go: BuildRowcodecColInfoForIndexColumns L1
+pub fn build_rowcodec_col_info_for_index_columns(
+    idx_info: &IndexInfo,
+    tbl_info: &TableInfo,
+) -> Vec<ColInfo> {
+    let idx_cols = idx_info.columns.as_deref().unwrap_or(&[]);
+    let tbl_cols = tbl_info.columns.as_deref().unwrap_or(&[]);
+    let mut col_info = Vec::with_capacity(idx_cols.len());
+    for idx_col in idx_cols {
+        let col = &tbl_cols[idx_col.offset as usize];
+        let ft = get_idx_changing_field_type(idx_col, col).clone();
+        col_info.push(ColInfo {
+            id: col.id,
+            is_pk_handle: tbl_info.pk_is_handle && mysql::has_pri_key_flag(ft.get_flag()),
+            virtual_gen_col: false,
+            ft: Arc::new(ft),
+        });
+    }
+    col_info
+}
+
+/// BuildFieldTypesForIndexColumns builds the index columns field types.
+// go: BuildFieldTypesForIndexColumns L1
+pub fn build_field_types_for_index_columns(
+    idx_info: &IndexInfo,
+    tbl_info: &TableInfo,
+) -> Vec<FieldType> {
+    let idx_cols = idx_info.columns.as_deref().unwrap_or(&[]);
+    let tbl_cols = tbl_info.columns.as_deref().unwrap_or(&[]);
+    let mut tps = Vec::with_capacity(idx_cols.len());
+    for idx_col in idx_cols {
+        let col = &tbl_cols[idx_col.offset as usize];
+        tps.push(field_type_from_model_column(col));
+    }
+    tps
 }

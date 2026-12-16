@@ -8269,12 +8269,12 @@ fn nested_unported_function_1235_names_inner_function() {
         // 1. Nested unported functions in COM_QUERY (buffered) across SELECT / EXPLAIN / SET / SHOW.
         let cases = [
             (
-                "SELECT coercibility(tidb_decode_key('00'))",
-                "function tidb_decode_key",
+                "SELECT coercibility(json_schema_valid('{}', '{}'))",
+                "function json_schema_valid",
             ),
             (
-                "SELECT coercibility(TIDB_DECODE_KEY('00'))",
-                "function tidb_decode_key",
+                "SELECT coercibility(JSON_SCHEMA_VALID('{}', '{}'))",
+                "function json_schema_valid",
             ),
             (
                 "SELECT collation(json_schema_valid('{}', '{}'))",
@@ -8289,16 +8289,16 @@ fn nested_unported_function_1235_names_inner_function() {
                 "function json_schema_valid",
             ),
             (
-                "EXPLAIN SELECT coercibility(tidb_decode_key('00'))",
-                "function tidb_decode_key",
+                "EXPLAIN SELECT coercibility(json_schema_valid('{}', '{}'))",
+                "function json_schema_valid",
             ),
             (
-                "SET @v = coercibility(tidb_decode_key('00'))",
-                "function tidb_decode_key",
+                "SET @v = coercibility(json_schema_valid('{}', '{}'))",
+                "function json_schema_valid",
             ),
             (
-                "SHOW TABLES WHERE coercibility(tidb_decode_key('00')) = 1",
-                "function tidb_decode_key",
+                "SHOW TABLES WHERE coercibility(json_schema_valid('{}', '{}')) = 1",
+                "function json_schema_valid",
             ),
         ];
         for (sql, expected_what) in cases {
@@ -8333,7 +8333,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
-            let sql = "SELECT coercibility(tidb_decode_key('00'))";
+            let sql = "SELECT coercibility(json_schema_valid('{}', '{}'))";
             let stmt = parse(sql);
             let qstmt = tidb_server::driver::QueryStmt {
                 node: Box::new(stmt),
@@ -8353,7 +8353,8 @@ fn nested_unported_function_1235_names_inner_function() {
             };
             assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function tidb_decode_key'",
+                err.message,
+                "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 "{mode:?}: streaming path"
             );
             assert_eq!(r.new_stack().executed_stmts(), 0);
@@ -8444,11 +8445,16 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut r = real(mode, &p);
 
             let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT coercibility(tidb_decode_key('00'))"))
+                .block_on(r.prepare(
+                    &mut p,
+                    1,
+                    "SELECT coercibility(json_schema_valid('{}', '{}'))",
+                ))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE");
             assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function tidb_decode_key'",
+                err.message,
+                "This version of TiDB doesn't yet support 'function json_schema_valid'",
                 "{mode:?}: COM_STMT_PREPARE"
             );
 
@@ -8523,22 +8529,26 @@ fn nested_unported_function_1235_names_inner_function() {
             assert!(r.new_stack().session().vars().in_txn());
 
             let err = rt
-                .block_on(r.query(&mut p, "SELECT coercibility(tidb_decode_key('00'))"))
+                .block_on(r.query(&mut p, "SELECT coercibility(json_schema_valid('{}', '{}'))"))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn query");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function tidb_decode_key inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function json_schema_valid inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn query"
             );
 
             let err = rt
-                .block_on(r.prepare(&mut p, 2, "SELECT coercibility(tidb_decode_key('00'))"))
+                .block_on(r.prepare(
+                    &mut p,
+                    2,
+                    "SELECT coercibility(json_schema_valid('{}', '{}'))",
+                ))
                 .unwrap_err();
             assert_eq!(err.code, 1235, "{mode:?}: in_new_txn prepare");
             assert_eq!(
                 err.message,
-                "This version of TiDB doesn't yet support 'function tidb_decode_key inside an active read-only transaction on the new stack'",
+                "This version of TiDB doesn't yet support 'function json_schema_valid inside an active read-only transaction on the new stack'",
                 "{mode:?}: in_new_txn prepare"
             );
 

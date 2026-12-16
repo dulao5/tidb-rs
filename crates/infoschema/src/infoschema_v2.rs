@@ -1621,6 +1621,87 @@ impl InfoSchemaV2 {
         }))
     }
 
+    /// Synchronous bridge for [`Self::table_by_name`]: hits [`Self::table_by_name_resident`]
+    /// first and only falls back to blocking on the async TiKV load when the SIEVE cache
+    /// misses.
+    // glue: sync bridge over infoschemaV2.TableByName for expression/codec builtins
+    pub fn table_by_name_blocking(&self, schema: &CIStr, tbl: &CIStr) -> Result<TableRef, Error> {
+        if let Some(t) = self.table_by_name_resident(schema, tbl)? {
+            return Ok(t);
+        }
+        run_sync_load(
+            self.r.is_some(),
+            self.table_by_name(Ctx::background(), schema, tbl),
+        )?
+    }
+
+    /// Synchronous bridge for [`Self::table_by_id`]: hits [`Self::table_by_id_resident`] first
+    /// and falls back to blocking on the async TiKV load when the SIEVE cache misses.
+    // glue: sync bridge over infoschemaV2.TableByID for expression/codec builtins
+    pub fn table_by_id_blocking(&self, id: i64) -> Option<TableRef> {
+        match self.table_by_id_resident(id) {
+            Ok(t) => t,
+            Err(()) => run_sync_load(self.r.is_some(), self.table_by_id(Ctx::background(), id))
+                .ok()
+                .flatten(),
+        }
+    }
+
+    /// Synchronous bridge for `infoschema.FindTableByTblOrPartID(is, id)` returning the
+    /// logical table for either a table ID or a partition ID.
+    // glue: sync bridge over infoschema.FindTableByTblOrPartID for expression_codec_fn
+    pub fn find_table_by_tbl_or_part_id_blocking(&self, id: i64) -> Option<TableRef> {
+        if let Some(tbl) = self.table_by_id_blocking(id) {
+            return Some(tbl);
+        }
+        let tbl_id = self.table_id_by_partition_id(id)?;
+        let tbl = self.table_by_id_blocking(tbl_id)?;
+        // Match Go FindTableByPartitionID: requires schema_by_id(tbl.Meta().DBID) and
+        // partition metadata to exist.
+        self.schema_by_id(tbl.meta().dbid)?;
+        tbl.meta().get_partition_info()?;
+        Some(tbl)
+    }
+}
+
+/// Runs an async InfoSchema cache-miss load synchronously from an expression evaluation
+/// callback:
+/// - Inside a multi-thread Tokio runtime, uses `tokio::task::block_in_place` so worker
+///   threads and the I/O reactor are not starved.
+/// - Inside a current-thread Tokio runtime (e.g. `Topology::NoSteal`), refuses to block on a
+///   TiKV-backed load because `futures::executor::block_on` cannot drive the Tokio reactor
+///   and would deadlock (mirrors `crates/session/src/session.rs` `EvalSubqueryFirstRow`).
+/// - Outside any Tokio runtime, creates a temporary current-thread runtime with I/O and time
+///   drivers when `has_store` is true, or uses `futures::executor::block_on` when purely
+///   in-memory.
+// glue: sync bridge for InfoSchemaV2 cache-miss lookups inside expression evaluation
+fn run_sync_load<F: std::future::Future>(has_store: bool, fut: F) -> Result<F::Output, Error> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        Ok(_) => {
+            if has_store {
+                return Err(tidb_base::errors::new(
+                    "cannot load uncached infoschema table from TiKV on a current-thread tokio runtime",
+                ));
+            }
+            Ok(futures::executor::block_on(fut))
+        }
+        Err(_) => {
+            if !has_store {
+                return Ok(futures::executor::block_on(fut));
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .map_err(|e| tidb_base::errors::new(format!("tokio runtime build failed: {e}")))?;
+            Ok(rt.block_on(fut))
+        }
+    }
+}
+
+impl InfoSchemaV2 {
     /// The part of [`Self::table_by_id`] that reads no TiKV (see
     /// [`Self::table_by_name_resident`]): `Ok(None)` if there is no such table, `Err(())`
     /// where `TableByID` would load the table from TiKV.

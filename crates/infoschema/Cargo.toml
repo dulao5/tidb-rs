@@ -30,8 +30,9 @@ tidb-sessionctx = { workspace = true }
 parking_lot = "0.12"
 # BoxFuture / Shared: ApplyDiff's recursion, loadTableInfo's singleflight.
 futures = { workspace = true }
-# The 200 ms waits of the "in flashback progress" retries (time.Sleep).
-tokio = { workspace = true, features = ["time"] }
+# The 200 ms waits of the "in flashback progress" retries (time.Sleep) and sync bridge for
+# resident-miss blocking lookups (expression_codec_fn / sequence_operator_prop).
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 # logutil.BgLogger().Error of the bundle builder.
 # Table abstraction (D06.4): column casts and defaults (CastColumnValue, GetTimeValue),
 # expression.Column of virtual columns, BuildContext.

@@ -65,6 +65,11 @@ impl tidb_sessionctx::expropt::MetaOnlyInfoSchema for InfoSchemaV2 {
     fn schema_meta_version(&self) -> i64 {
         self.base().schema_meta_version()
     }
+
+    // glue: Go type assertion infoschema.InfoSchema
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 impl context::MetaOnlyInfoSchema for InfoSchemaV2 {
