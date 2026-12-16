@@ -278,12 +278,12 @@
 
 #### 规划器改动（移除 3 处 `D09.12` 桩）
 1. **`PhysicalIndexScan::add_selection_condition_for_global_index`**（`crates/planner/src/core/find_best_task.rs:3413`，对应 Go `find_best_task.go:2779-2850`，~70 行）：
-   - 传入 `ctx: &PlanCtx<'_>`；从 `self.schema()` 找到 `ExtraPhysTblID` 列（找不到返回错误，与 Go 一致）；若 `phys_plan_part_info` 为 `None` 或 `ds.table` / `get_partitioned_table()` 为 `None`，显式返回错误（避免静默跳过或 unwrap panic）；
+   - 传入 `ctx: &PlanCtx<'_>`；从 `self.schema()` 找到 `ExtraPhysTblID` 列（找不到返回错误，与 Go 一致）；若 `phys_plan_part_info` 为 `None` 或 `ds.table` / `get_partitioned_table()` 为 `None`，返回显式错误（正常 SQL 规划路径下不可达；相较 Go 未判空直接解引用为防御性非 panic 差异，在代码注释中标明 `L2`）；
    - 调用已移植的 `partition_pruning(ctx, pt, &part_info.pruning_conds, &part_info.partition_names, &part_info.columns, &part_info.column_names)`：
-     - `idx_arr == [FULL_RANGE]`：若 `p_info.ids_in_ddl_to_ignore()` 非空，生成 `UnaryNot(In(_tidb_tid, ignore_ids...))`；为空则不追加过滤条件；
-     - `idx_arr.is_empty()`：生成 `In(_tidb_tid, -1)`；
-     - 其余情形：按 `p_info.definitions[idx].id`（过滤掉 `ids_in_ddl_to_ignore()`）生成 `In(_tidb_tid, pids...)`；
-   - 将条件追加至 `index_conds`（由调用方 `convert_to_partial_index_scan` 与 `add_pushed_down_selection` 下推至 TiKV Coprocessor 的 `Selection`）。
+     - `idx_arr == [FULL_RANGE]`：向 `args` 追加 `p_info.ids_in_ddl_to_ignore()`（并置 `need_not = true`）；
+     - `idx_arr.is_empty()`：向 `args` 追加 `-1`；
+     - 其余情形：按 `p_info.definitions[idx].id`（过滤掉 `ids_in_ddl_to_ignore()`）向 `args` 追加分区 ID；
+   - **对齐 Go `if len(args) == 1 { return conditions, nil }` 规则**（同时覆盖 `FULL_RANGE` 且 `ids_in_ddl_to_ignore()` 为空，以及裁剪子集内所有分区均位于 `ids_in_ddl_to_ignore()` 的情形，确保绝不构造无参数的 `in(_tidb_tid)`）；否则构造 `In(_tidb_tid, args[1..]...)`（`need_not` 时包一层 `UnaryNot`）并追加至 `index_conds`（由调用方 `convert_to_partial_index_scan` 与 `add_pushed_down_selection` 下推至 TiKV Coprocessor 的 `Selection`）。
 2. **`convert_candidates`**（`crates/planner/src/core/find_best_task.rs:2459-2464`）：移除对 `ds.table_info.get_partition_info().is_some() && path.index.global` 的 `blocked("D09.12", ...)` 守卫，放行 CBO 唯一全局索引转 `PointGet` / `BatchPointGet`（对应 Go `find_best_task.go:1983-1989`）。
 3. **`check_partitioned_fast_plan`**（`crates/planner/src/core/point_get_plan.rs:1273-1288`）：移除 `if index_info.is_some_and(|i| i.global)` 分支（仅保留 `EXC.B` 静态模式守卫）；`PointGetPlan::prune_partitions`（`:474`）、`BatchPointGetPlan::prune_partitions_and_values`（`:1008`）与 `check_tbl_index_for_point_plan`（`:2280`，DDL 重组期拒绝全局索引快路径）均已按 Go L1 实现。解冻 `crates/planner/tests/govec_fastplan.rs:56` 的 5 条 `("D09.12", "Point_Get", 5)` 向量并要求 0 diff。
 
@@ -297,7 +297,7 @@
    - `build_partial_worker_kv_ranges`：当 `is_idx_scan && self.partition_table_mode && indexes[i].global` 时，该子计划扫描目标取基表 `vec![(table.id, table.is_common_handle, 0)]` 而非逐分区 ID；
    - `IndexMergeShared` 与 `IntersectionShardCore`（经 `IntersectionShardCore::new` 透传）均增加 `has_global_index: bool` 与 `partition_id_map: HashMap<i64, usize>`（映射 `physical_id -> pruned_partitions` 下标）；
    - `fetch_loop_intersection`：`if shared.partition_table_mode && !shared.has_global_index`（含全局索引时强制 `worker_cnt = 1`，避免跨分区 handle map 并发竞争），并从 `FetchMsg::Batch` 透传 `task_partition_id = partition_table.as_ref().map(|p| p.get_physical_id())` 至 `IntersectionShardCore::add_task`；
-   - `IntersectionShardCore::add_task`：当 `has_global_index` 时，若句柄为 `Handle::Partition(ph)` 则按 `partition_id_map.get(&ph.partition_id)` 路由至对应分区的 `handle_map`（若不在 `partition_id_map` 中则跳过 `continue`，不污染 bucket `0`）；若为本地索引子计划返回的普通句柄，则以 `Handle::Partition(PartitionHandle::new(task_partition_id, h))` 包装（缺失 `task_partition_id` 时安全跳过而非 panic），使全局索引与本地索引子计划能在同一分区 map 上精确求交。
+   - `IntersectionShardCore::add_task`：按 Go L1（`index_merge_reader.go:1443-1454`）：当 `has_global_index` 时，若句柄为 `Handle::Partition(ph)` 且 `partition_id_map.get(&ph.partition_id)` 命中 `v`，则路由至对应分区的 `handle_maps_per_worker[v]`（不存在则新建）；若未命中 `partition_id_map`，**不做 `continue`，保持回落到当前任务自身的 `par_tbl_idx` 桶**（L1 对齐 Go）；若为本地索引子计划返回的普通句柄，则以 `Handle::Partition(PartitionHandle::new(task_partition_id, h))` 包装（若 `task_partition_id` 缺失，Go 直接解引用 `task.partitionTable`，Rust 返回显式错误而不静默跳过，避免悄悄丢行），使全局索引与本地索引子计划能在同一分区 map 上精确求交。
 4. **`IndexJoin`**（`crates/executor/src/builder.rs:5493, 5522, 6393, 6500`，对应 Go `builder.go:4985-4998, 5055-5069`）：
    - `prepare_index_join_inner`：对 `idx.global && use_dynamic_partition_prune` 的内表 `IndexReader` / `IndexLookUpReader`，跳过 `prepare_index_join_part_state`（保持 `partitions` 空 / `partition_table_mode = false`）并填充 `partition_id_map = get_partition_ids_after_pruning(...)`；
    - `build_index_reader_for_index_join` 与 `build_index_look_up_reader_for_index_join`：当 `is.index.global && use_dynamic_partition_prune` 时，跳过 `prune_partition_for_inner_executor` / `build_index_range_for_each_partition`，直接用基表 ID 构建 `e.ranges` 并打开内表 reader。
@@ -320,7 +320,7 @@
 
 1. **`crates/planner/src/core/plan_to_pb.rs:309-318`**（`PhysicalTableScan::to_pb` 中 `store_type == TiFlash && self.table.get_partition_info().is_some() && self.is_mpp_or_batch_cop` 分支）：
    - 该分支对应 Go `partitionTableScanToPBForFlash`（`pkg/planner/core/plan_to_pb.go:313-347`，`func_blocks.tsv` 归属 **`D10.9`**，`postprocess_exempt.go:75` 已按 TiFlash 豁免），纯属 TiFlash 路径且前序已被 `D10.1`/`DEF.MPP` 拦截，与 TiKV 动态分区裁剪及 Global Index 无关。
-   - 将其 `blocked("D09.12", ...)` 及 `data/stubs.tsv` 对应行重标为 **`D10.9`**（桩总数不变，`D09.12` 剩余桩数 `5 → 0`）。
+   - 将其 `blocked("D09.12", ...)` 及 `data/stubs.tsv` 对应行重标为 **`D10.9`**（桩总数不变，`D09.12` 剩余桩数 `5 → 0`），并同步更新 `crates/planner/src/core/plan_to_pb.rs:301,303` 与 `crates/planner/src/core/access_object.rs:11,372` 中的过时 `D09.12` 文档注释。
 2. **Tracker 回填与关块（`tidb-rs-tracker` 同名分支 PR）**：
    - 在 `data/block_parts.tsv` 与 `data/part_funcs.tsv` 中补录 **`D09.12 / PART2`**（关联 `#958` + `tracker#241`，登记 57 个动态裁剪函数）与 **`D09.12 / PART5`**（登记 `partidx/check_constraint.go` 7 函数 + Global Index 4 桩消除 + `plan_to_pb` 重标）；
    - 更新 `data/stubs.tsv`（删除 4 条 `D09.12` 桩 + 2 条 `D10.2` 部分索引桩，重标 1 条 `plan_to_pb` 至 `D10.9`，净 **`-6`** 条：`executor -1`、`planner -5`，`230 → 224`）与 `tidb-rs/scripts/stub_ratchet.tsv`（因 `convert_candidates` 含 `:2462` 注释与 `:2463` 调用共 2 行，棘轮行净 **`-7`**：`executor -1` `93→92`、`planner -6` `171→165`，`317 → 310`）；
