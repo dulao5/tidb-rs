@@ -8,5 +8,7 @@
 #[cfg(test)]
 mod extract_fd_tests;
 pub mod fd_graph;
+#[cfg(test)]
+mod ofgb_tests;
 
 pub use fd_graph::{ArgOpts, FDSet, find_common_equiv_classes};

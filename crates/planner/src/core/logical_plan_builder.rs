@@ -1868,12 +1868,10 @@ impl<'ast> PlanBuilder<'ast> {
             ..Column::default()
         };
         if ctx.vars.optimizer_enable_new_only_full_group_by_check {
-            // b.ctx.GetSessionVars().MapHashCode2UniqueID4ExtendedCol[...] = newCol.UniqueID
-            // glue: blocked-by:D09.14 (the new ONLY_FULL_GROUP_BY check: functional dependencies, pkg/planner/funcdep)
-            return Err(blocked(
-                "D09.14",
-                "tidb_enable_new_only_full_group_by_check (functional dependencies)",
-            ));
+            ctx.vars
+                .state
+                .map_hash_code_to_unique_id_4_extended_col
+                .insert(expr.hash_code().to_vec(), new_col.unique_id as isize);
         }
         new_col.collation_info.set_coercibility(expr.coercibility());
         Ok((Some(Arc::new(new_col)), name))
@@ -2023,21 +2021,145 @@ impl<'ast> PlanBuilder<'ast> {
             }
         }
         proj.set_children(vec![p]);
+        let exprs = proj.exprs.clone();
+        let proj_id = ctx.arena.alloc(Box::new(proj));
         // delay the only-full-group-by-check in create view statement to later query.
         // (b.isCreateView is CREATE VIEW's, D09.15.)
         if ctx.vars.optimizer_enable_new_only_full_group_by_check
             && SQLMode(ctx.vars.sql_mode).has_only_full_group_by()
         {
-            // glue: blocked-by:D09.14 (proj.ExtractFD: functional dependencies, pkg/planner/funcdep)
-            // log-skip: PlanBuilder.buildProjection:1880 functional dependency maintenance is blocked-by:D09.14
-            // log-skip: PlanBuilder.buildProjection:1945 functional dependency maintenance is blocked-by:D09.14
-            return Err(blocked(
-                "D09.14",
-                "the new ONLY_FULL_GROUP_BY check (LogicalProjection.ExtractFD)",
-            ));
+            let mut fds = crate::base::extract_fd(ctx, proj_id)?;
+            // Projection -> Children -> ...
+            // Let the projection itself evaluate the whole FD, which builds the connection:
+            // 1: from select-expr to registered-expr
+            // 2: from base-column to select-expr
+            if fds.has_agg_built {
+                for (offset, expr) in exprs[..fields.len()].iter().enumerate() {
+                    // skip the auxiliary column in agg appended to select fields, which mainly comes from two kinds of cases:
+                    // 1: having agg(t.a), this appends t.a to the select fields if it isn't here.
+                    // 2: order by agg(t.a), this appends t.a to the select fields if it isn't here.
+                    if fields[offset].auxiliary_col_in_agg {
+                        continue;
+                    }
+                    let mut item = tidb_base::intset::new_fast_int_set(&[]);
+                    match &**expr {
+                        tidb_expression::Expr::Column(x) => {
+                            item.insert(x.unique_id as isize);
+                        }
+                        tidb_expression::Expr::ScalarFunction(x) => {
+                            if tidb_expression::util::check_func_in_expr(
+                                expr,
+                                tidb_parser::ast::funcs::AnyValue,
+                            ) {
+                                continue;
+                            }
+                            let (scalar_unique_id, ok) = fds.is_hash_code_registered(x.hash_code());
+                            if !ok {
+                                tidb_base::log_warn!(
+                                    "Error occurred while maintaining the functional dependency"
+                                );
+                                continue;
+                            }
+                            item.insert(scalar_unique_id);
+                        }
+                        _ => {}
+                    }
+                    // Rule #1, if there are no group cols, the col in the order by shouldn't be limited.
+                    if fds.group_by_cols.only1_zero() && fields[offset].auxiliary_col_in_order_by {
+                        continue;
+                    }
+
+                    // Rule #2, if select fields are constant, it's ok.
+                    if item.subset_of(&fds.constant_cols()) {
+                        continue;
+                    }
+
+                    // Rule #3, if select fields are subset of group by items, it's ok.
+                    if item.subset_of(&fds.group_by_cols) {
+                        continue;
+                    }
+
+                    // Rule #4, if select fields are dependencies of Strict FD with determinants in group-by items, it's ok.
+                    // lax FD couldn't be done here, eg: for unique key (b), index key NULL & NULL are different rows with
+                    // uncertain other column values.
+                    let strict_closure = fds.closure_of_strict(&fds.group_by_cols);
+                    if item.subset_of(&strict_closure) {
+                        continue;
+                    }
+                    // locate the base col that is not in (constant list / group by list / strict fd closure) for error show.
+                    let base_cols = extract_columns(expr);
+                    // R88 (#1155, Constitution Art. 9.3, Option A): Go v8.5.8 panics on `baseCols[0]`
+                    // for 0-column non-deterministic scalar functions (e.g. `RAND()`, `UUID()`,
+                    // `1 + RAND()`, `SLEEP(0)`). Skip the error when no base column exists, matching
+                    // Go OFF and MySQL 8.0 while keeping column-bearing expressions (e.g. `RAND(a)`,
+                    // `COUNT(*) + RAND()`, `SUM(a) + RAND()`) identical to Go ON.
+                    if base_cols.is_empty() {
+                        continue;
+                    }
+                    let mut err_show_col = &base_cols[0];
+                    for col in &base_cols {
+                        let col_set =
+                            tidb_base::intset::new_fast_int_set(&[col.unique_id as isize]);
+                        if !col_set.subset_of(&strict_closure) {
+                            err_show_col = col;
+                            break;
+                        }
+                    }
+                    // better use the schema alias name firstly if any.
+                    let mut name = String::new();
+                    let proj_node = ctx.arena.get(proj_id);
+                    let proj_schema = proj_node.schema(&ctx.arena);
+                    let proj_names = proj_node.output_names(&ctx.arena);
+                    for (idx, schema_col) in proj_schema.columns.iter().enumerate() {
+                        if schema_col.unique_id == err_show_col.unique_id {
+                            name = proj_names[idx].string();
+                            break;
+                        }
+                    }
+                    if name.is_empty() {
+                        name.clone_from(&err_show_col.orig_name);
+                    }
+                    // Only1Zero is to judge whether it's no-group-by-items case.
+                    if !fds.group_by_cols.only1_zero() {
+                        return Err(ErrFieldNotInGroupBy.gen_with_stack_by_args(go_args![
+                            offset + 1,
+                            ErrExprInSelect,
+                            name
+                        ]));
+                    }
+                    return Err(ErrMixOfGroupFuncAndFields
+                        .gen_with_stack_by_args(go_args![offset + 1, name]));
+                }
+                if fds.group_by_cols.only1_zero() {
+                    // maxOneRow is delayed from agg's ExtractFD logic since some details listed in it.
+                    let mut projection_unique_ids = tidb_base::intset::new_fast_int_set(&[]);
+                    for expr in &exprs {
+                        match &**expr {
+                            tidb_expression::Expr::Column(x) => {
+                                projection_unique_ids.insert(x.unique_id as isize);
+                            }
+                            tidb_expression::Expr::ScalarFunction(x) => {
+                                let (scalar_unique_id, ok) =
+                                    fds.is_hash_code_registered(x.hash_code());
+                                if !ok {
+                                    tidb_base::log_warn!(
+                                        "Error occurred while maintaining the functional dependency"
+                                    );
+                                    continue;
+                                }
+                                projection_unique_ids.insert(scalar_unique_id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    fds.max_one_row(projection_unique_ids);
+                }
+                // for select * from view (include agg), outer projection doesn't have to check select list with the inner group-by flag.
+                fds.has_agg_built = false;
+                ctx.arena.get_mut(proj_id).set_fds(fds);
+            }
         }
-        let exprs = proj.exprs.clone();
-        Ok((ctx.arena.alloc(Box::new(proj)), exprs, old_len))
+        Ok((proj_id, exprs, old_len))
     }
 
     /// Set the flen of the union column using the max flen in children.
