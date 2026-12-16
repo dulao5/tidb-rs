@@ -158,7 +158,9 @@ Breakdown by innermost crate and top leaf frames within this layer:
 Observed directly in the `oltp_read_only` `t1` profile:
 - `tidb_chunk::` accounts for `8.77%` (`14.9 µs/q`) inclusive CPU; within it,
   `tidb_chunk::GoSlice<E>::append_slow` (`grow`) accounts for **`2.98%` (`5.0 µs/q`)**
-  inclusive (`327 / 10,981` samples; `GoSlice<1>` `3.00%`, `GoSlice<8>` `0.60%`).
+  inclusive (`327 / 10,981` samples: `GoSlice<1>::append_slow` `2.76%` (`303`) +
+  `GoSlice<8>::append_slow` `0.22%` (`24`); all `GoSlice<1>` + `GoSlice<8>` methods together
+  including `make`/`capb`/`i64_at` are `3.60%`).
 - Within `append_slow` / `grow`, `<u8 as core::clone::Clone>::clone` (`1.35%` self CPU) and
   `<allocator_api2::stable::vec::Vec<u8, tidb_chunk::goslice::GoSliceAlloc>>::set_len` (`1.18%`
   self CPU) appear as top leaf frames (together `2.53%`, `~4.3 µs/q` of pure byte-loop copy).
@@ -174,17 +176,22 @@ Observed directly in the `oltp_read_only` `t1` profile:
 ### 3. Why `0.77x` CPU Still Yields `0.99x` QPS on `oltp_read_only` `t1`
 
 Single-thread QPS is bounded by serial wall-clock latency, not CPU throughput. In `tidb-rs`,
-kernel wakeup leaves (`__wake_up_sync_key`, `try_to_wake_up`, `eventfd_write`) total `11.17%`
-(`point_select`) and `12.89%` (`read_only`), splitting into two distinct components:
+kernel wakeup stacks containing `__wake_up_sync_key`, `try_to_wake_up`, `eventfd_write`, or
+`futex_wake` in the top 10 leaf frames total **`11.42%`** (`984 / 8,621`) on `point_select`
+and **`13.02%`** (`1,429 / 10,981`) on `read_only`, partitioning cleanly into two mutually
+exclusive components:
 
-- **Loopback TCP peer wakeups (`7.31%` `point_select`, `5.65%` `read_only`)**: synchronous
-  kernel wakeups of `sysbench` and `tikv`/`pd` on the same VM when `tidb-server` writes to
-  loopback sockets (`TcpStream::poll_write_priv` + `Registration::poll_io`). Go pays the same
-  kernel cost inside `syscall.Syscall6`.
-- **Intra-process Tokio worker unparks (`4.54%` `point_select`, `8.33%` `read_only`)**:
-  `notify_parked_local` (`futex_wake`) and `io::driver::Handle::unpark` (`eventfd_write`)
-  across Tokio worker threads when `tonic`/`h2`/`run_tso` callbacks, `CopIterator` workers,
-  and `SortExec` / `HashAggExec` `ExecPool` tasks wake the awaiting session task.
+- **Loopback TCP peer wakeups (`7.31%` / `630` on `point_select`, `5.65%` / `620` on
+  `read_only`)**: synchronous kernel wakeups of `sysbench` and `tikv`/`pd` on the same VM when
+  `tidb-server` writes to loopback sockets (`TcpStream::poll_write_priv` +
+  `Registration::poll_io`). Go pays the same kernel cost inside `syscall.Syscall6`.
+- **Intra-process Tokio worker unparks (`4.11%` / `354` on `point_select`, `7.37%` / `809` on
+  `read_only` = `5.76%` `futex_wake` + `1.61%` `eventfd_write`)**: `notify_parked_local` and
+  `io::driver::Handle::unpark` waking other Tokio worker threads when `tonic`/`h2`/`run_tso`
+  callbacks, `CopIterator` workers, and `SortExec` / `HashAggExec` `ExecPool` tasks wake the
+  awaiting session task. (Including userspace scheduler entry frames above the kernel wakeup,
+  total inclusive `notify_parked` / `Handle::unpark` is `4.54%` on `point_select` and `8.33%`
+  on `read_only`.)
 
 ### 4. Architecture Evaluation: PoC Router Bypass vs `grpcio`/`protobuf` Replacement
 
