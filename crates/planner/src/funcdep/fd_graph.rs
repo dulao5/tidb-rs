@@ -1429,4 +1429,32 @@ mod tests {
         };
         assert_eq!(edge.string(), "Wrong functional dependency");
     }
+
+    #[test]
+    fn test_make_not_null_lax_upgrade_restart() {
+        let mut fd = FDSet::default();
+        fd.add_strict_functional_dependency(new_fast_int_set(&[1, 2]), new_fast_int_set(&[3]));
+        fd.add_lax_functional_dependency(new_fast_int_set(&[1]), new_fast_int_set(&[3]));
+        fd.add_lax_functional_dependency(new_fast_int_set(&[5]), new_fast_int_set(&[6]));
+        fd.make_not_null(new_fast_int_set(&[1, 5]));
+        assert_eq!(fd.string(), "(1)-->(3), (5)-->(6)");
+    }
+
+    #[test]
+    fn test_project_cols_lax_not_null_drop() {
+        let mut fd = FDSet::default();
+        fd.add_lax_functional_dependency(new_fast_int_set(&[1]), new_fast_int_set(&[2, 3]));
+        fd.make_not_null(new_fast_int_set(&[3]));
+        fd.project_cols(&new_fast_int_set(&[1, 2]));
+        assert_eq!(fd.string(), "(1)~~>(2)");
+    }
+
+    #[test]
+    fn test_max_one_row_empty_cols() {
+        let mut fd = FDSet::default();
+        fd.add_strict_functional_dependency(new_fast_int_set(&[1]), new_fast_int_set(&[2]));
+        fd.add_equivalence(&new_fast_int_set(&[3]), &new_fast_int_set(&[4]));
+        fd.max_one_row(new_fast_int_set(&[]));
+        assert_eq!(fd.string(), "");
+    }
 }
