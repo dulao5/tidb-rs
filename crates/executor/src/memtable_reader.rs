@@ -148,6 +148,10 @@ pub async fn build_mem_table(
             .get_txn_info_schema()
             .or_else(|| sctx.get_info_schema())
             .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let view_is = sctx
+            .get_domain_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .unwrap_or_else(|| Arc::clone(&is));
         let plan_ctx = sctx.get_plan_ctx();
         let expr_ctx = sctx.get_expr_ctx();
         let (active_roles, time_zone, parse_opts) = {
@@ -165,6 +169,7 @@ pub async fn build_mem_table(
                 v.columns.clone(),
                 v.extractor.as_ref().map(|e| e.clone_box()),
                 is,
+                view_is,
                 plan_ctx.privilege_manager,
                 active_roles,
                 expr_ctx,

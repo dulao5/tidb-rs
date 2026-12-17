@@ -1655,6 +1655,7 @@ impl HugeMemTableRetriever {
         columns: Vec<Arc<ColumnInfo>>,
         extractor: Option<Box<dyn MemTablePredicateExtractor>>,
         is: InfoSchemaRef,
+        view_is: InfoSchemaRef,
         privilege_manager: Option<Arc<dyn PrivilegeManager>>,
         active_roles: Vec<RoleIdentity>,
         expr_ctx: ExprContextRef,
@@ -1713,7 +1714,9 @@ impl HugeMemTableRetriever {
                     }
                 }
 
-                // Preflight D09.2 TypeTimestamp expression defaults on selected columns before open().
+                // Preflight `blocked-by:D09.2` TypeTimestamp expression defaults on selected
+                // columns before open(). Only propagate blocked/incompatible-metadata errors;
+                // ignore other default-value errors like Go (`infoschema_reader.go:1221-1224`).
                 let (selected_cols, _) = ex.list_columns(&tbl);
                 for col in &selected_cols {
                     if col.field_type.get_type() == mysql::TypeTimestamp
@@ -1723,16 +1726,21 @@ impl HugeMemTableRetriever {
                         let desc = new_col_desc(&to_column(Arc::clone(col)));
                         if let Some(ref raw) = desc.default_value
                             && raw.as_slice() != ZeroDatetimeStr.as_bytes()
+                            && let Err(err) = get_col_default_value(&*expr_ctx, col.as_ref())
+                            && (blocked_by(&err).is_some() || is_incompatible_metadata(&err))
                         {
-                            let _ = get_col_default_value(&*expr_ctx, col.as_ref())?;
+                            return Err(err);
                         }
                     }
                 }
 
-                // Pre-expand visible views in (schema, table) order before open().
+                // Pre-expand visible views in (schema, table) order before open() using the
+                // latest domain InfoSchema (`view_is`), matching Go's `runWithSystemSession`
+                // (`infoschema_reader.go:1130-1134`).
                 if tbl.is_view() && !view_results.contains_key(&tbl.id) {
-                    let res = expand_view_for_columns(&is, &schema, &tbl, &time_zone, &parse_opts)
-                        .await?;
+                    let res =
+                        expand_view_for_columns(&view_is, &schema, &tbl, &time_zone, &parse_opts)
+                            .await?;
                     view_results.insert(tbl.id, res);
                 }
 
@@ -2322,5 +2330,283 @@ mod tests {
             err.contains("Inconsistent partition type, have type HASH, but with COLUMNS > 0 (1)"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn columns_view_expansion_uses_latest_domain_infoschema_not_txn_snapshot() {
+        use tidb_model::ViewInfo;
+        use tidb_parser::model::AlgorithmUndefined;
+
+        let mk_col = |id: i64, offset: isize, name: &str, tp: u8| {
+            Arc::new(ColumnInfo {
+                id,
+                offset,
+                name: CIStr::new(name),
+                state: StatePublic,
+                field_type: tidb_types::field_type::new_field_type(tp),
+                ..ColumnInfo::default()
+            })
+        };
+
+        let mk_view = || {
+            Arc::new(TableInfo {
+                id: 502,
+                dbid: 101,
+                name: CIStr::new("v_concurrent"),
+                state: StatePublic,
+                view: Some(Box::new(ViewInfo {
+                    algorithm: AlgorithmUndefined,
+                    select_stmt: "SELECT `id`, `val` FROM `db_v`.`t_base`".to_owned(),
+                    cols: Some(vec![CIStr::new("id"), CIStr::new("val")]),
+                    ..ViewInfo::default()
+                })),
+                columns: Some(vec![
+                    mk_col(1, 0, "id", mysql::TypeNull),
+                    mk_col(2, 1, "val", mysql::TypeNull),
+                ]),
+                ..TableInfo::default()
+            })
+        };
+
+        // Older txn snapshot: t_base.id is INT, t_base.val is INT.
+        let mut db_old = DBInfo {
+            id: 101,
+            name: CIStr::new("db_v"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db_old.deprecated.tables = Some(vec![
+            Arc::new(TableInfo {
+                id: 501,
+                dbid: 101,
+                name: CIStr::new("t_base"),
+                state: StatePublic,
+                columns: Some(vec![
+                    mk_col(1, 0, "id", mysql::TypeLong),
+                    mk_col(2, 1, "val", mysql::TypeLong),
+                ]),
+                ..TableInfo::default()
+            }),
+            mk_view(),
+        ]);
+        let mut b_old = new_builder(None, None, new_data());
+        b_old
+            .init_with_db_infos(vec![db_old], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let txn_is = Arc::new(b_old.build(1).await);
+
+        // Newer domain InfoSchema after concurrent DDL: t_base.id is BIGINT, t_base.val is VARCHAR(16).
+        let mut ft_vc = tidb_types::field_type::new_field_type(mysql::TypeVarchar);
+        ft_vc.set_flen(16);
+        ft_vc.set_charset("utf8mb4");
+        ft_vc.set_collate("utf8mb4_bin");
+        let mut db_new = DBInfo {
+            id: 101,
+            name: CIStr::new("db_v"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db_new.deprecated.tables = Some(vec![
+            Arc::new(TableInfo {
+                id: 501,
+                dbid: 101,
+                name: CIStr::new("t_base"),
+                state: StatePublic,
+                columns: Some(vec![
+                    mk_col(1, 0, "id", mysql::TypeLonglong),
+                    Arc::new(ColumnInfo {
+                        id: 2,
+                        offset: 1,
+                        name: CIStr::new("val"),
+                        state: StatePublic,
+                        field_type: ft_vc,
+                        ..ColumnInfo::default()
+                    }),
+                ]),
+                ..TableInfo::default()
+            }),
+            mk_view(),
+        ]);
+        let mut b_new = new_builder(None, None, new_data());
+        b_new
+            .init_with_db_infos(vec![db_new], vec![], vec![], 2)
+            .await
+            .unwrap();
+        let domain_is = Arc::new(b_new.build(2).await);
+
+        let cols_tbl = txn_is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(tidb_infoschema::memtables::TableColumns),
+            )
+            .await
+            .unwrap();
+        let meta = Arc::clone(cols_tbl.meta());
+        let cols = meta.columns.clone().unwrap();
+
+        let mut ex = InfoSchemaColumnsExtractor::new();
+        ex.base.col_predicates.insert(
+            "table_schema".to_owned(),
+            ["db_v".to_owned()].into_iter().collect(),
+        );
+        ex.base.col_predicates.insert(
+            "table_name".to_owned(),
+            ["v_concurrent".to_owned()].into_iter().collect(),
+        );
+
+        let expr_ctx = es::new_expr_context(Vec::new());
+        let mut retriever = HugeMemTableRetriever::build(
+            meta,
+            cols,
+            Some(Box::new(ex)),
+            txn_is,
+            domain_is,
+            None,
+            Vec::new(),
+            expr_ctx,
+            tidb_base::gostd::time::utc(),
+            ParseOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let exec_ctx = ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx()));
+        let rows = retriever.retrieve(&exec_ctx).unwrap();
+        assert_eq!(rows.len(), 2);
+        // Column 7 is DATA_TYPE: must reflect domain_is (bigint, varchar), not txn_is (int, int).
+        assert_eq!(rows[0][3].get_string(), b"id");
+        assert_eq!(rows[0][7].get_string(), b"bigint");
+        assert_eq!(rows[1][3].get_string(), b"val");
+        assert_eq!(rows[1][7].get_string(), b"varchar");
+    }
+
+    #[tokio::test]
+    async fn columns_preflight_ignores_non_blocked_default_error_and_propagates_d092() {
+        use tidb_base::gostd::json::Value;
+        use tidb_model::AnyValue;
+
+        // 1. Non-expression TIMESTAMP with invalid default value: get_col_default_value returns
+        // a non-blocked parse error, which Go ignores (falling back to raw default string).
+        let bad_lit_col = Arc::new(ColumnInfo {
+            id: 1,
+            offset: 0,
+            name: CIStr::new("c_bad_ts"),
+            state: StatePublic,
+            field_type: tidb_types::field_type::new_field_type(mysql::TypeTimestamp),
+            default_value: AnyValue::Value(Value::String("not-a-timestamp".to_owned())),
+            default_is_expr: false,
+            ..ColumnInfo::default()
+        });
+        // 2. Expression TIMESTAMP with non-CURRENT_TIMESTAMP default: preflight propagates blocked-by:D09.2.
+        let expr_ts_col = Arc::new(ColumnInfo {
+            id: 2,
+            offset: 1,
+            name: CIStr::new("c_expr_ts"),
+            state: StatePublic,
+            field_type: tidb_types::field_type::new_field_type(mysql::TypeTimestamp),
+            default_value: AnyValue::Value(Value::String("now()".to_owned())),
+            default_is_expr: true,
+            ..ColumnInfo::default()
+        });
+
+        let mut db = DBInfo {
+            id: 101,
+            name: CIStr::new("db_pf"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![
+            Arc::new(TableInfo {
+                id: 601,
+                dbid: 101,
+                name: CIStr::new("t_pf_lit"),
+                state: StatePublic,
+                columns: Some(vec![bad_lit_col]),
+                ..TableInfo::default()
+            }),
+            Arc::new(TableInfo {
+                id: 602,
+                dbid: 101,
+                name: CIStr::new("t_pf_expr"),
+                state: StatePublic,
+                columns: Some(vec![expr_ts_col]),
+                ..TableInfo::default()
+            }),
+        ]);
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(1).await);
+
+        let cols_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(tidb_infoschema::memtables::TableColumns),
+            )
+            .await
+            .unwrap();
+        let meta = Arc::clone(cols_tbl.meta());
+        let cols = meta.columns.clone().unwrap();
+
+        // Selecting t_pf_lit succeeds and preserves the raw default string.
+        let mut ex_lit = InfoSchemaColumnsExtractor::new();
+        ex_lit.base.col_predicates.insert(
+            "table_schema".to_owned(),
+            ["db_pf".to_owned()].into_iter().collect(),
+        );
+        ex_lit.base.col_predicates.insert(
+            "table_name".to_owned(),
+            ["t_pf_lit".to_owned()].into_iter().collect(),
+        );
+        let mut r = HugeMemTableRetriever::build(
+            Arc::clone(&meta),
+            cols.clone(),
+            Some(Box::new(ex_lit)),
+            Arc::clone(&is),
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            es::new_expr_context(Vec::new()),
+            tidb_base::gostd::time::utc(),
+            ParseOptions::default(),
+        )
+        .await
+        .unwrap();
+        let exec_ctx = ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx()));
+        let rows = r.retrieve(&exec_ctx).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][3].get_string(), b"c_bad_ts");
+        assert_eq!(rows[0][5].get_string(), b"not-a-timestamp");
+
+        // Selecting t_pf_expr propagates blocked-by:D09.2 before open().
+        let mut ex_expr = InfoSchemaColumnsExtractor::new();
+        ex_expr.base.col_predicates.insert(
+            "table_schema".to_owned(),
+            ["db_pf".to_owned()].into_iter().collect(),
+        );
+        ex_expr.base.col_predicates.insert(
+            "table_name".to_owned(),
+            ["t_pf_expr".to_owned()].into_iter().collect(),
+        );
+        let err = HugeMemTableRetriever::build(
+            meta,
+            cols,
+            Some(Box::new(ex_expr)),
+            Arc::clone(&is),
+            is,
+            None,
+            Vec::new(),
+            es::new_expr_context(Vec::new()),
+            tidb_base::gostd::time::utc(),
+            ParseOptions::default(),
+        )
+        .await
+        .err()
+        .expect("expected blocked-by:D09.2");
+        assert_eq!(blocked_by(&err), Some("D09.2"));
     }
 }
