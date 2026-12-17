@@ -1,6 +1,6 @@
 # D12.13 `INFORMATION_SCHEMA` 读路径（核心 8 表首期）：spec
 
-状态：首期核心 8 表设计（待评审，reviewer: Lydia）。覆盖 `D12.13`（`pkg/executor/infoschema_reader.go`、`memtable_reader.go`、`builder.go:buildMemTable`）及其紧密耦合的前置切片 `D06.6`（`pkg/infoschema/tables.go` 元数据定义）、`D10.11`（`pkg/planner/core/memtable_infoschema_extractor.go`、`memtable_predicate_extractor.go`、`logical_plan_builder.go:buildMemTable`）与 `D11.2`（`TableRowStatsCache` 只读快照加载）。
+状态：首期核心 8 表设计（待评审，reviewer: Lucky）。覆盖 `D12.13`（`pkg/executor/infoschema_reader.go`、`memtable_reader.go`、`builder.go:buildMemTable`）及其紧密耦合的前置切片 `D06.6`（`pkg/infoschema/tables.go` 元数据定义）、`D10.11`（`pkg/planner/core/memtable_infoschema_extractor.go`、`memtable_predicate_extractor.go`、`logical_plan_builder.go:buildMemTable`）与 `D11.2`（`TableRowStatsCache` 只读快照加载）。
 
 ---
 
@@ -47,7 +47,7 @@
 - **`crates/planner/`**：`crates/planner/src/logicalop/logical_mem_table.rs:109-125`（已含 `"TABLES"` 列裁剪白名单）、`PhysicalMemTable`、`EXPLAIN` / `AccessObject`（`table:<NAME>`） / Plan Digest / Plan Cache 不可缓存标记、以及 `ExtractHelper::extract_col`（`memtable_predicate_extractor.rs:342`）均已就位。
 - **`crates/statistics/src/handle/storage_read.rs` & `crates/domain/src/stats_kv.rs`**：`DomainStatsStorageReader` 已实现无 SQL 直读 TiKV 快照的 `read_stats_meta_all` / `read_stats_meta_by_table_id` / `read_stats_histograms` / `read_stats_histograms_by_table_id`。
 - **`crates/privilege/src/cache.rs` & `crates/base/src/mysql/privs_gen.rs`**：已有 `priv_to_string`、`AllColumnPrivs`、`Priv2Str`。
-- **`layers.toml` 依赖核实**：`tidb-executor`（rank 14）已依赖 `tidb-planner`（rank 13）、`tidb-infoschema`（rank 9）与 `tidb-statistics`（rank 10），`PlanBuilder::new_plan_builder(&[&PlanBuilderOptNoExecution])` 与 `build_data_source_from_view` 均为 `pub` 且可直接从 `tidb-executor` 调用；`crates/planner/Cargo.toml` 需引入 `regex = "1"`（已在 workspace `Cargo.lock` 中，与 `crates/infoschema/Cargo.toml:26` 一致）。
+- **`layers.toml` 依赖核实**：`tidb-executor`（rank 14）已依赖 `tidb-planner`（rank 13）、`tidb-infoschema`（rank 9）与 `tidb-statistics`（rank 10），`PlanBuilder::new_plan_builder(&[&PlanBuilderOptNoExecution])` 与 `build_data_source_from_view` 均为 `pub` 且可直接从 `tidb-executor` 调用；`tidb-planner` 已依赖 `tidb-base`，谓词模式提取直接使用已移植的 Go regexp 引擎 **`tidb_base::gostd::regexp`**（`#1137`，在 `IS1` 中补 `quote_meta`），**不引入 `regex` crate 依赖**。
 
 ### 2.2 关键架构约束（同步/异步与路由器 `open()` 前守卫）
 
@@ -62,13 +62,17 @@
 3. **`COLUMNS` 视图展开与 `D09.2` 表达式默认值严禁破坏路由器 `open()` 前守卫（零 `bug_blocked_after_open`）**：
    - **禁止 Tokio 线程 `block_on` 与 SIEVE 驱逐误报 `D06.3`**：`InfoSchemaV2::schema_table_infos`（`infoschema_v2.rs:1827`）直查 `m.list_tables` 而不填充 SIEVE 常驻缓存，若直接对 `InfoSchemaV2` 调用同步 `InfoSchemaLookup::table_by_name` 会因缓存未命中触发 `blocked("D06.3", ...)`。Rust 在展开视图前，先解析视图 AST 递归收集所有引用的 `(db, table)`，通过 `InfoSchemaV2::table_by_name(ctx, ...).await` 异步预加载进一个**本次展开专用的本地 `InfoSchemaLookup` 包装器**（命中本地 map，未命中回退 `InfoSchemaV2`），再同步调用 `PlanBuilder::build_data_source_from_view`。
    - **对齐 Go `runWithSystemSession`（`infoschema_reader.go:1130-1136`）**：视图展开必须使用**全新 `SessionVars`（`in_explain_stmt = false`，`current_db = ""`）且 `privilege_manager = None`**；不可传入调用者的 `privilege_manager` 或 `in_explain_stmt`，否则仅持 `INSERT`/`UPDATE`/`REFERENCES`/`SHOW VIEW` 权限的用户（如 `privilege/privileges.test:497-511`）或 `EXPLAIN` 语句会误报 `ErrViewNoExplain` / 权限拒绝而丢失视图列。
-   - **严禁在 `open()` 之后返回 `blocked-by:*`**：
-     - 对 `COLUMNS` 中目标表（已按谓词提取剪枝后的候选表）：在 **`ExecutorBuilder::build_mem_table`（`open()` 之前）** 预检两点：
-       1. 若候选表含 `TypeTimestamp` 且 `col.default_is_expr && col.get_default_value() != "CURRENT_TIMESTAMP" && column_default != ZeroDatetimeStr`（会命中 `crates/infoschema/src/table/column.rs:617` 的 `blocked("D09.2", ...)`），在 `open()` 前返回 `Err(blocked("D09.2", ...))`（属临时边界，与 `show.rs:265-308` / `builder.rs:1535` 预检模式一致；绝不拖到 `next()` 内触发 `bug_blocked_after_open`，亦不静默吞错产生与 Go 的结果分歧）。
-       2. 对候选视图，在 `open()` 前完成 AST 预热与 `build_data_source_from_view` 预展开：若是**普通视图错误**（如基表已删、列不存在），按 Go `dataForColumnsInTable` 记录 warning 并在执行期跳过该视图；若是 **`blocked-by:*` 未移植 SQL 错误**，则在 `open()` 前透传该 `blocked-by:*` 错误（让 `Fallback` 干净回退、`Strict` 返回 `1235`，绝不将未移植 SQL 误当成普通视图 warning 静默丢行）。
+   - **严禁在 `open()` 之后返回 `blocked-by:*`（单次枚举 + 先权限过滤再展开）**：
+     - **单次枚举复用**：在 `ExecutorBuilder::build_mem_table`（`open()` 之前）基于捕获的同一份 `InfoSchemaRef` 按谓词提取结果**一次性枚举**候选 `(schema, tables)` 列表（按 Go `ListSchemas` / `listTablesForEachSchema` 顺序），将其直接交给 `HugeMemTableRetriever` 在执行期复用，**执行期不再重新枚举**；避免 `build_mem_table` 与 `next()` 之间并发 DDL 新增未预检表导致 `blocked-by:D09.2` 逃逸到 `open()` 之后。
+     - **严格先查表级 `AllColumnPrivs` 权限再做 `D09.2` 预检与视图展开（按 Go 行序输出 warning）**：按 Go `setDataForColumnsWithOneTable`（`infoschema_reader.go:1098-1112`）→ `dataForColumnsInTable`（`L1123`）语义，对每张候选表先按 `(schema 顺序, table 顺序)` 校验 `AllColumnPrivs`；无权限的表直接跳过，**绝不**对其触发 `D09.2` 报错或视图展开（否则无权限用户会多出失效视图 warning 或对不可见表误报 `1235`）。
+     - 对通过权限校验的候选表在 `open()` 之前完成两项预检（按 `(schema 顺序, table 顺序)`）：
+       1. 若含 `TypeTimestamp` 且 `col.default_is_expr && col.get_default_value() != "CURRENT_TIMESTAMP" && column_default != ZeroDatetimeStr`（会命中 `crates/infoschema/src/table/column.rs:617` 的 `blocked("D09.2", ...)`），在 `open()` 前返回 `Err(blocked("D09.2", ...))`（属临时边界，与 `show.rs:265-308` / `builder.rs:1535` 预检模式一致；绝不拖到 `next()` 内触发 `bug_blocked_after_open`，亦不静默吞错产生与 Go 的结果分歧）。
+       2. 对通过权限校验的候选视图，按相同 `(schema 顺序, table 顺序)` 在 `open()` 前完成 AST 预热与 `build_data_source_from_view` 预展开：若是**普通视图错误**（如基表已删、列不存在），记录到预展开结果并按 Go 行序追加 warning、在执行期跳过该视图；若是 **`blocked-by:*` 未移植 SQL 错误**，则在 `open()` 前透传该 `blocked-by:*` 错误（让 `Fallback` 干净回退、`Strict` 返回 `1235`，绝不将未移植 SQL 误当成普通视图 warning 静默丢行）。
 4. **无内部 SQL 自举的 `TableRowStatsCache`（`D11.2`）**：
-   - 复用既有 `DomainStatsStorageReader`（`crates/domain/src/stats_kv.rs:1365-1456`）直读 TiKV 快照，在 `crates/statistics/src/handle/mod.rs` 暴露只读访问接口并在 `crates/statistics/src/handle/cache/stats_table_row_cache.rs` 实现 `TableRowStatsCache`。
-   - 处理 3 处现有接口细节：(1) `StatsMetaRow.count` 为 `i64`（`storage_read.rs:57`），转换为 `u64` 时按非负饱和处理对齐 Go `uint64`；(2) `StatsReadSnapshot` 批量按表 ID 集合读取 `stats_meta` 与 `stats_histograms`（过滤 `is_index == 0`）；(3) 单测/mock 会话下 `stats_handle` 为 `None` 时安全退化为 0 统计值。
+   - 复用既有 `DomainStatsStorageReader`（`crates/domain/src/stats_kv.rs:78-91, 1365-1456`）直读 TiKV，在 `crates/statistics/src/handle/mod.rs` 暴露只读访问接口并在 `crates/statistics/src/handle/cache/stats_table_row_cache.rs` 实现 `TableRowStatsCache`。
+   - **新鲜 TSO（`fresh_ts`）而非语句 `read_ts`**：Go `UpdateByID`（`stats_table_row_cache.go:69-82`）通过内部 SQL 在独立内部事务中读取 `mysql.stats_meta` / `mysql.stats_histograms`，因此使用**最新 TSO** 而非当前用户语句的 `read_ts`（对在 `ANALYZE` 之前开启的显式事务及 `tidb_snapshot` 查询有可观测语义差异）；Rust 侧调用 `open_snapshot(None)` 获取最新 TSO 快照，绝不复用语句 `read_ts`。
+   - **进程级合并缓存（merge-only）**：`TableRowStatsCache` 由统计 `Handle` 持有，全进程共享一份实例（不按查询重建）；`update_by_id` 按 Go `maps.Copy(c.tableRows, ...)` / `maps.Copy(c.colLength, ...)` 做只增不删的合并更新，因此 `stats_meta` 行消失的表保留上次缓存值（Go v8.5.8 中 `tableStatsCacheExpiry` 仅声明未使用，故无 TTL 逻辑）。
+   - 处理 3 处现有接口细节：(1) `StatsMetaRow.count` 为 `i64`（`storage_read.rs:57`），转换为 `u64` 时按非负饱和处理对齐 Go `uint64`；(2) 按表 ID 集合（或空集合全表）批量读取 `stats_meta` 与 `stats_histograms`（过滤 `is_index == 0`）；(3) 单测/mock 会话下 `stats_handle` 为 `None` 时安全退化为 0 统计值。
 5. **通用 `MemTableReaderExec` 改造与 `IS1` 过渡期边界**：
    - 将 `crates/executor/src/stmtsummary.rs` 中的 `MemTableReaderExec` 抽离至 `crates/executor/src/memtable_reader.rs`，`Retriever` 扩展为 `Dummy | StmtSummary(...) | MemTable(MemTableRetriever) | HugeMemTable(HugeMemTableRetriever)`，`STATEMENTS_SUMMARY*` 路径零回归。
    - 在 `IS1` 合入后、`IS2`–`IS4` 完成前的过渡期内：8 张核心表的 `EXPLAIN` 由 `build_explain`（`builder.rs:1704`，`!v.analyze` 不调子算子 `build()`）正常通过，而 `SELECT` / `EXPLAIN ANALYZE` 在 `ExecutorBuilder::build`（`builder.rs:510` -> `stmtsummary.rs:294`）于 `open()` 前返回 `blocked("D12.13", ...)`，确保 `Fallback`/`Strict` 零 `open()` 后回退。其余 **73** 张未移植表继续在 `preprocess.rs:909`（`D06.6`）或 `logical_plan_builder.rs:8168`（`D10.11`）拦截。
@@ -81,7 +85,7 @@
 
 - 在 `crates/infoschema/src/memtables.rs` 补全 8 张核心表的列定义与 `TABLE_ID_MAP`（逐列对齐 `pkg/infoschema/tables.go` 字段名、类型、长度、flag 与默认值）：
   - `SCHEMATA`（6 列，`tables.go:433-440`）
-  - `TABLES`（27 列，`tables.go:442-470`）
+  - `TABLES`（27 列，`tables.go:442-470`：`TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_TYPE`, `ENGINE`, `VERSION`, `ROW_FORMAT`, `TABLE_ROWS`, `AVG_ROW_LENGTH`, `DATA_LENGTH`, `MAX_DATA_LENGTH`, `INDEX_LENGTH`, `DATA_FREE`, `AUTO_INCREMENT`, `CREATE_TIME`, `UPDATE_TIME`, `CHECK_TIME`, `TABLE_COLLATION`, `CHECKSUM`, `CREATE_OPTIONS`, `TABLE_COMMENT`, `TIDB_TABLE_ID`, `TIDB_ROW_ID_SHARDING_INFO`, `TIDB_PK_TYPE`, `TIDB_PLACEMENT_POLICY_NAME`, **`TIDB_TABLE_MODE`**, **`TIDB_AFFINITY`**）
   - `COLUMNS`（21 列，`tables.go:473-495`）
   - `STATISTICS`（18 列，`tables.go:504-523`）
   - `KEY_COLUMN_USAGE`（12 列，`tables.go:563-576`）
@@ -97,7 +101,7 @@
 ### 3.2 规划器谓词提取层（`D10.11`，`crates/planner`）
 
 - **`crates/planner/src/core/memtable_predicate_extractor.rs`**：
-  - 补齐 `extract_like_pattern_col`、`extract_or_like_pattern`、`extract_like_pattern`（Go `memtable_predicate_extractor.go:360-474`）：提取 **`EQ`、`Like`、`Ilike`、`Regexp`、`RegexpLike`**（`OR` 中将 `EQ` 转为 `^<QuoteMeta>$`），复用既有 **`tidb_types::stringutil::compile_like2_regexp`**（`crates/types/src/stringutil.rs:279`）编译大小写不敏感正则 `(?i)`。
+  - 补齐 `extract_like_pattern_col`、`extract_or_like_pattern`、`extract_like_pattern`（Go `memtable_predicate_extractor.go:360-474`）：提取 **`EQ`、`Like`、`Ilike`、`Regexp`、`RegexpLike`**（`OR` 中将 `EQ` 转为 `^<gostd::regexp::quote_meta>$`），复用既有 **`tidb_types::stringutil::compile_like2_regexp`**（`crates/types/src/stringutil.rs:279`），并统一使用 **`tidb_base::gostd::regexp::Regexp::compile`** 编译大小写不敏感正则 `(?i)`（**严禁使用 Rust `regex` crate**）：Go `regexp.Compile("(?i)" + pattern)`（`memtable_infoschema_extractor.go:224-235`）一旦编译成功即将谓词从 `remained` 移除，直接决定结果行与 `EXPLAIN` 中的 `*_pattern:[...]`；Go `regexp` 的 `\w`/`\d`/`\s`/`\b` 仅匹配 ASCII 且接受语法（如 `\Q...\E`、`\z`、Unicode 类名）与 Rust `regex` 不同，使用 `gostd::regexp` 可确保编译成败（是否下推）与匹配结果行与 Go v8.5.8 完全一致。
 - **`crates/planner/src/core/memtable_infoschema_extractor.rs`**（新文件）：
   - 移植 `InfoSchemaBaseExtractor`（`Extract`、`ExplainInfo`、`HasTableNamePred`、`HasSchemaPred`、`HasTableIDPred` 等）：
     - 严格遵守 Go `patternMatchable` 白名单（`memtable_infoschema_extractor.go:77-86, 211-214`）：仅对 `table_schema`、`table_name`、`index_name`、`schema_name`、`constraint_schema`、`column_name` 启用 `LIKE`/`ILIKE`/`REGEXP` 提取；对 `partition_name`、`constraint_name`、`tidb_table_id`、`tidb_partition_id` **不**做模式提取。
@@ -119,7 +123,13 @@
 
 ### 3.3 统计行缓存（`D11.2`，`crates/statistics`）
 
-- 在 `crates/statistics/src/handle/cache/stats_table_row_cache.rs` 移植 Go `pkg/statistics/handle/cache/stats_table_row_cache.go`（219 行）的只读估算方法：`update_by_id`、`estimate_data_length`、`get_data_and_index_length`（与 Go 逐公式对齐 `TABLE_ROWS`、`AVG_ROW_LENGTH`、`DATA_LENGTH`、`INDEX_LENGTH`）。
+- 在 `crates/statistics/src/handle/cache/stats_table_row_cache.rs` 移植 Go `pkg/statistics/handle/cache/stats_table_row_cache.go`（219 行）的只读估算与进程级合并缓存：
+  - **进程级所有权与合并更新**：由统计 `Handle` 持有全进程共享的一份 `TableRowStatsCache`；`update_by_id` 使用 `open_snapshot(None)` 在**新鲜 TSO** 下读取 `mysql.stats_meta` 与 `mysql.stats_histograms`，并以只增不删的合并语义更新内部 map（对应 Go `maps.Copy`，`L79-80`；无 TTL）。
+  - **`estimate_data_length`（`L85-109`）**：逐公式对齐 `TABLE_ROWS`、`AVG_ROW_LENGTH`、`DATA_LENGTH`、`INDEX_LENGTH`：
+    1. 普通表取 `table.id` 对应的 `row_count`、`data_length`、`index_length`；
+    2. **分区表累加**（`L89-99`）：先保留基表 `table.id` 的 `index_length`（容纳全局索引长度），再将 `row_count` 与 `data_length` 归零并遍历 `PartitionInfo.Definitions` 累加各分区的 `row_count`、`data_length` 与 `index_length`；
+    3. `avg_row_length = if row_count != 0 { data_length / row_count } else { 0 }`；
+    4. **序列表特判**（`L105-108`）：`table.is_sequence()` 时无论统计值如何均固定 `row_count = 1`。
 - 仅当 `TABLES`（因 `PruneColumns` 启用）的输出列实际引用上述 4 个统计列时才调用 `update_stats_cache_if_need`；`PARTITIONS` 因不剪列按 Go 行为常规调用 `update_stats_cache_if_need`。
 
 ### 3.4 8 张表检索器语义与细节对齐（`D12.13`，`crates/executor`）
@@ -137,8 +147,9 @@
    - 权限校验为 **`mysql.SelectPriv`**（`L1290`）；`CREATE_TIME` 使用 `table.get_update_time()` 不做 `.In(loc)` 转换（`L1293`）。
    - `HasPartitionPred()`（存在 `PARTITION_NAME` 谓词）时过滤非分区表；支持全部 6 种分区类型（`RANGE`、`LIST`、`HASH`、`KEY`、含 `COLUMNS(...)` 及 `SYSTEM_TIME` -> `"SYSTEM_TIME"`，`L1382`）。
 8. **`COLUMNS`**（`hugeMemTableRetriever` + `setDataForColumns*` + `dataForColumnsInTable` + `calcCharOctLength`，229 Go 行）：
-   - 按 `(dbs_idx, tbl_idx)` 增量游标每批产出至多 1,024 行；权限按 `mysql.AllColumnPrivs` 逐位累加并转小写逗号串，`priv == 0` 时跳过整表。
-   - 视图展开按 §2.2(3) 异步预热 + `runWithSystemSession`（`privilege_manager = None`、`in_explain_stmt = false`）并在 `open()` 前区分普通视图 warning 与 `blocked-by:*` 边界。
+   - 按 `(dbs_idx, tbl_idx)` 增量游标推进，复用 `build_mem_table` 一次性枚举好的候选表列表；Go 在每张表整表写入完成后才检查 `len(e.rows) >= e.batch`（`infoschema_reader.go:1113`，默认 `batch = 1024`），因此每批（非尾批）产出**至少 1,024 行且绝不拆分单张表**（单表列数 >1,024 时整表在单批内返回）。
+   - 权限按 `mysql.AllColumnPrivs` 逐位累加并转小写逗号串，`priv == 0` 时跳过整表（且不触发视图展开或 `D09.2` 报错）。
+   - 视图展开按 §2.2(3) 在 `open()` 前先权限过滤再按 `(schema 顺序, table 顺序)` 异步预热与 `runWithSystemSession` 展开（`privilege_manager = None`、`in_explain_stmt = false`），区分普通视图 warning 与 `blocked-by:*` 边界。
 
 ---
 
@@ -148,10 +159,10 @@
 
 | Part | 分支名（`tidb-rs` 与 `tracker` 同名） | 涉及块 | 范围概要 | 解锁语句数 | 严格验证门禁（含 Strict E2E） |
 |---|---|---|---|---:|---|
-| **`IS1`** | `nora/d1213-is1-schema-extractors` | `D06.6`, `D10.11` | 8 张核心表元数据与 ID 注册、`GetShardingInfo`/`PrimaryConstraint`、`ExtractHelper` `EQ`/`LIKE`/`ILIKE`/`REGEXP` 提取、`InfoSchemaBaseExtractor`（含 `patternMatchable`）+ 8 提取器、`build_mem_table` 放行、过渡期 `builder.rs` `open()` 前 `D12.13` 守卫、更新 3 处既有未移植表测试 | 解锁 8 表 `EXPLAIN` / Plan Digest & `SHOW COLUMNS/INDEX/CREATE TABLE` | `govec_memtable_extractor` + `govec_infoschema`（arm64+amd64 0 diff）；**Strict E2E**：8 表 `EXPLAIN FORMAT='brief'`、Plan Digest 与 `SHOW COLUMNS/CREATE TABLE` 对照 Go v8.5.8 0 diff；`SELECT` 于 `open()` 前返 `1235`（零 `bug_blocked_after_open`） |
-| **`IS2`** | `nora/d1213-is2-reader-5tables` | `D12.13` | 抽离通用 `MemTableReaderExec`（保留 `STATEMENTS_SUMMARY*` 零回归）、`builder.rs:510` 分派与 `activate_txn`、异步 `list_schemas_and_tables`、`adjust_columns`、实现 **5 张纯 IS 表**（`SCHEMATA`、`STATISTICS`、`TIDB_INDEXES`、`KEY_COLUMN_USAGE`、`REFERENTIAL_CONSTRAINTS`） | **+100**（累计 122） | `govec_infoschema_reader`（主键/聚簇索引/表达式索引/隐藏列/局部与全局索引/外键/角色权限过滤）；**Strict E2E**：真集群对比 5 表 + `KEY_COLUMN_USAGE JOIN REFERENTIAL_CONSTRAINTS` + 普通用户权限隔离，EXPLAIN/Plan Digest/结果行 0 diff |
-| **`IS3`** | `nora/d1213-is3-tables-partitions` | `D12.13`, `D11.2` | `TableRowStatsCache`（复用 `DomainStatsStorageReader` 直读 KV）+ **`TABLES`**（含 `table_catalog`/`table_schema`/`table_name` 快路径、`SYSTEM VIEW`/`cached=on`、`CREATE_TIME` 时区）+ **`PARTITIONS`**（`SelectPriv`、6 种分区类型含 `SYSTEM_TIME`、`HasPartitionPred`） | **+122**（累计 244） | `govec_stats_table_row_cache` + `TABLES`/`PARTITIONS` 向量；**Strict E2E**：真集群 `INSERT` + `ANALYZE TABLE` + 分区表 + 快路径 + 时区切换（`AUTO_INCREMENT` 按 §3.4(6) 口径处理），EXPLAIN/Plan Digest/结果行 0 diff |
-| **`IS4`** | `nora/d1213-is4-columns-views` | `D12.13` | `hugeMemTableRetriever`（1,024 行游标流式分批）+ **`COLUMNS`**（`open()` 前 `D09.2`/视图预展开与 `runWithSystemSession`、本地 `InfoSchemaLookup` 防 SIEVE 驱逐、`calc_char_oct_length`、`AllColumnPrivs` 权限列及数据类型/默认值格式化） | **+72** *(+1 PREPARE)*（**累计 316 / 净增 294**） | `govec_infoschema_columns`（视图/嵌套视图/失效视图 warning/无 `SELECT` 仅持 `INSERT` 权限视图/各类数据类型）；**Strict E2E**：真集群覆盖普通表/视图/嵌套视图/大表 >1024 列/`PREPARE` 计划缓存/列级权限隔离，EXPLAIN/Plan Digest/结果行 0 diff |
+| **`IS1`** | `nora/d1213-is1-schema-extractors` | `D06.6`, `D10.11` | 8 张核心表元数据与 ID 注册（含 `TABLES` 的 `TIDB_TABLE_MODE`/`TIDB_AFFINITY`）、`GetShardingInfo`/`PrimaryConstraint`、`gostd::regexp::quote_meta`、`ExtractHelper` `EQ`/`LIKE`/`ILIKE`/`REGEXP` 提取（统一用 `tidb_base::gostd::regexp`）、`InfoSchemaBaseExtractor`（含 `patternMatchable`）+ 8 提取器、`build_mem_table` 放行、过渡期 `builder.rs` `open()` 前 `D12.13` 守卫、更新 3 处既有未移植表测试 | 解锁 8 表 `EXPLAIN` / Plan Digest 及 `SHOW COLUMNS/INDEX/CREATE TABLE FROM information_schema.<核心 8 表>` | `govec_memtable_extractor`（含**非 ASCII 表名 + `\w`** 及**仅 Go 或仅 Rust `regex` 接受的语法**用例）+ `govec_infoschema`（arm64+amd64 0 diff）；**Strict E2E**：8 表 `EXPLAIN FORMAT='brief'`、Plan Digest 与 `SHOW COLUMNS/CREATE TABLE FROM information_schema.<8表>` 对照 Go v8.5.8 0 diff；`SELECT` 于 `open()` 前返 `1235`（零 `bug_blocked_after_open`） |
+| **`IS2`** | `nora/d1213-is2-reader-5tables` | `D12.13` | 抽离通用 `MemTableReaderExec`（保留 `STATEMENTS_SUMMARY*` 零回归）、`builder.rs:510` 分派与 `activate_txn`、异步 `list_schemas_and_tables`（对齐 `ListSchemas`/`listTablesForEachSchema`/`findTablesByID` 排序）、`adjust_columns`、实现 **5 张纯 IS 表**（`SCHEMATA`、`STATISTICS`、`TIDB_INDEXES`、`KEY_COLUMN_USAGE`、`REFERENTIAL_CONSTRAINTS`） | **+100**（累计 122） | `govec_infoschema_reader`（主键/聚簇索引/表达式索引/隐藏列/局部与全局索引/外键/角色权限过滤/**无 `ORDER BY` 常规排序路径行序**）；**Strict E2E**：真集群对比 5 表（含无 `ORDER BY` 行序）+ `KEY_COLUMN_USAGE JOIN REFERENTIAL_CONSTRAINTS` + 普通用户权限隔离，EXPLAIN/Plan Digest/结果行 0 diff |
+| **`IS3`** | `nora/d1213-is3-tables-partitions` | `D12.13`, `D11.2` | `TableRowStatsCache`（进程级合并缓存 + `open_snapshot(None)` 新鲜 TSO + `IsSequence` 1 行 + 分区表累加）+ **`TABLES`**（含 `table_catalog`/`table_schema`/`table_name` 快路径、`SYSTEM VIEW`/`cached=on`、`CREATE_TIME` 时区）+ **`PARTITIONS`**（`SelectPriv`、6 种分区类型含 `SYSTEM_TIME`、`HasPartitionPred`） | **+122**（累计 244） | `govec_stats_table_row_cache`（含序列与分区表）+ `TABLES`/`PARTITIONS` 向量（含**无 `ORDER BY` 常规排序路径与 `TABLES` `IterateAllTableItems` 快路径行序**）；**Strict E2E**：真集群 `INSERT` + `ANALYZE TABLE`（含显式事务内 fresh TSO 语义）+ 分区表 + 快路径（无 `ORDER BY`）+ 常规路径（无 `ORDER BY`）+ 时区切换（`AUTO_INCREMENT` 按 §3.4(6) 口径处理），EXPLAIN/Plan Digest/结果行 0 diff |
+| **`IS4`** | `nora/d1213-is4-columns-views` | `D12.13` | `hugeMemTableRetriever`（单次枚举复用 + 每批至少 1,024 行不拆表游标）+ **`COLUMNS`**（`open()` 前先查 `AllColumnPrivs` 再按 `(schema, table)` 顺序做 `D09.2`/视图预展开、`runWithSystemSession`、本地 `InfoSchemaLookup` 防 SIEVE 驱逐、`calc_char_oct_length`、列级权限及数据类型/默认值格式化） | **+72** *(+1 PREPARE)*（**累计 316 / 净增 294**） | `govec_infoschema_columns`（视图/嵌套视图/失效视图 warning 顺序/无权限失效视图不产 warning/无 `SELECT` 仅持 `INSERT` 权限视图/各类数据类型）；**Strict E2E**：真集群覆盖普通表/视图/嵌套视图/大表 >1024 列（验证单表超批不拆表）/`PREPARE` 计划缓存/列级权限隔离，EXPLAIN/Plan Digest/结果行 0 diff |
 
 ---
 
@@ -161,7 +172,7 @@
 
 1. **首期核心 8 表与 4-Part 拆分（`IS1`–`IS4`）**：先交付解锁收益最高、零内部 SQL 自举风险的 8 张表（净解锁 294 条只读语句，累计 316/526），每 Part 规模 ≤ ~1,600 Rust 行且自带 Strict E2E 对照 Go v8.5.8。
 2. **剩余 73 张 `INFORMATION_SCHEMA` 表暂缓**：包括 `VARIABLES_INFO`、`CHECK_CONSTRAINTS`、`TABLE_CONSTRAINTS`、`SEQUENCES`、`VIEWS`、`COLLATIONS`、`DDL_JOBS`、`USER_ATTRIBUTES`、`CLUSTER_*`、`SLOW_QUERY`、`INSPECTION_*` 等，继续在 `open()` 前返回 `blocked-by:D06.6` / `blocked-by:D10.11`；`TIDB_INDEX_USAGE` 维持永久 `X`；`SHOW TABLE STATUS` / `SHOW ENGINES` 归属 `D12.12`，在 `IS3` 完成后复用本块能力。
-3. **无 SQL 自举的 `TableRowStatsCache` 与同步/异步切分**：`tidb-planner` 保持 100% 同步；`TableRowStatsCache` 复用 `DomainStatsStorageReader` 直读 TiKV 快照而非内部 SQL；`COLUMNS` 视图预热与 `D09.2` 预检全部在 `ExecutorBuilder::build_mem_table`（`open()` 前）完成，维持路由器零 `bug_blocked_after_open` 不变量。
+3. **无 SQL 自举的 `TableRowStatsCache` 与同步/异步切分**：`tidb-planner` 保持 100% 同步（模式匹配使用 `tidb_base::gostd::regexp`，不引入 `regex` crate）；`TableRowStatsCache` 由统计 `Handle` 进程级持有、只做合并更新，并以 `open_snapshot(None)` 在新鲜 TSO 下直读 TiKV 而非内部 SQL；`COLUMNS` 在 `ExecutorBuilder::build_mem_table`（`open()` 前）一次性枚举候选表并交给执行器复用，先按 `AllColumnPrivs` 过滤再按 `(schema, table)` 顺序做 `D09.2` 预检与视图预展开，维持路由器零 `bug_blocked_after_open` 不变量。
 4. **需要负责人决定的事项**：**无**（全部 8 表对齐 Go v8.5.8 行为，无新增永久分歧或 ruling；`COLUMNS` 表达式默认值 `TypeTimestamp` 若命中 `column.rs:617` 仅作为临时 `blocked-by:D09.2` `open()` 前边界，待 `D09.2` 补齐后自动消失）。
 
 ---
