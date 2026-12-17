@@ -1435,3 +1435,19 @@ rationale = "Reproducible missing `verifyArgs` panic in Go TiDB v8.5.8 where eve
 approver = "zhigang-du"
 approved = "2026-12-17"
 reopen = "Upstream adds `c.verifyArgs(args)` to `tidbMVCCInfoFunctionClass.getFunction` (`pkg/expression/builtin_info.go:910-917`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- findSchemasForTables mutates remains inside sort.Slice comparator (> 12 tables, D12.13 IS3, #1189) ----
+
+[[ruling]]
+id = "R94"
+name = "find-schemas-for-tables-no-comparator-swap"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/infoschema_reader.rs::r94_find_schemas_for_tables_preserves_schema_pairing_over_12_tables"
+source = "#1189 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation 2026-12-17 on #1189)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `findSchemasForTables` (`pkg/planner/core/memtable_infoschema_extractor.go:785-793`) attempts to sort parallel slices `schemaSlice` and `remains` by swapping `remains[i], remains[j]` inside the `less(i, j)` callback passed to `sort.Slice`. Above Go `pdqsort`'s 12-element `insertionSort` threshold, pivot selection and partitioning call `less(i, j)` without swapping `(i, j)`, desynchronizing `schemaSlice` and `remains`. Reproduced live on Go TiDB v8.5.8 vs `tidb-rs` (`--new-stack strict`, 5 schemas x 3 partitioned tables = 15 tables, #1189): `SELECT table_schema, table_name, tidb_table_id FROM information_schema.tables WHERE tidb_table_id IN (...)` returned 9/15 rows with wrong `TABLE_SCHEMA` on Go v8.5.8 (e.g. `db_a | t_db_d_3`) vs 0/15 on `tidb-rs`; `SELECT table_schema, table_name, partition_name, tidb_partition_id FROM information_schema.partitions WHERE tidb_partition_id IN (...)` returned 13/15 rows with wrong `TABLE_SCHEMA` on Go v8.5.8 vs 0/15 on `tidb-rs`, matching Go's own `WHERE table_schema IN (...)` path. `tidb-rs` pairs `(schema, table)` before sorting by `(schema.l, table.name.l)` in `crates/executor/src/infoschema_reader.rs::find_schemas_for_tables` (`L2`)."
+rationale = "Reproducible wrong-result bug in Go TiDB v8.5.8 returning wrong `TABLE_SCHEMA` values for `INFORMATION_SCHEMA.TABLES` / `PARTITIONS` when more than 12 tables match `tidb_table_id` / `tidb_partition_id`, where Go's own `table_schema` scan path returns exact pairs and sorting is purely read-only TiDB-side metadata handling without affecting storage or wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-17"
+reopen = "Upstream fixes `findSchemasForTables` (`pkg/planner/core/memtable_infoschema_extractor.go:785-793`) to sort paired `(schema, table)` entries instead of mutating `remains` in `less` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

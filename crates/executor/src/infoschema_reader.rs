@@ -4,9 +4,11 @@
 //! Execution-time `INFORMATION_SCHEMA` retriever (`MemTableRetriever`) and asynchronous
 //! schema/table enumeration (`D12.13`, `specs/D12.13-infoschema-reader/spec.md` §2.2 & §3.4).
 //!
-//! This module implements the first 5 pure `InfoSchemaV2` tables (`IS2`):
+//! This module implements 7 of the 8 core `INFORMATION_SCHEMA` tables (`IS2` + `IS3`):
 //! - `SCHEMATA`
+//! - `TABLES`
 //! - `STATISTICS`
+//! - `PARTITIONS`
 //! - `TIDB_INDEXES`
 //! - `KEY_COLUMN_USAGE`
 //! - `REFERENTIAL_CONSTRAINTS`
@@ -14,30 +16,43 @@
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use tidb_base::Error;
+use tidb_base::gostd::time::Location;
 use tidb_base::mysql;
+use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
-    CatalogVal, PrimaryConstraint, TableKeyColumn, TableReferConst, TableSchemata, TableStatistics,
-    TableTiDBIndexes,
+    CatalogVal, PrimaryConstraint, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata,
+    TableStatistics, TableTables, TableTiDBIndexes, get_sharding_info,
 };
-use tidb_model::{ColumnInfo, StatePublic, TableInfo, TempTableLocal};
+use tidb_infoschema::util::misc::is_system_view;
+use tidb_model::{ColumnInfo, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal};
 use tidb_parser::auth::RoleIdentity;
-use tidb_parser::model::{CIStr, ReferOptionType};
+use tidb_parser::model::{
+    CIStr, PartitionTypeKey, PartitionTypeList, PartitionTypeRange, ReferOptionType,
+};
 use tidb_planner::core::memtable_infoschema_extractor::{
     InfoSchemaBaseExtractor, InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor,
-    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaStatisticsExtractor,
-    parse_ids,
+    InfoSchemaPartitionsExtractor, InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor,
+    InfoSchemaStatisticsExtractor, InfoSchemaTablesExtractor, parse_ids,
 };
 use tidb_planner::core::memtable_predicate_extractor::MemTablePredicateExtractor;
 use tidb_privilege::PrivilegeManager;
-use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
+use tidb_statistics::handle::Handle as StatsHandle;
+use tidb_statistics::handle::cache::StatsTableRowCache;
+use tidb_types::datum::{Datum, new_int_datum, new_string_datum, new_time_datum, new_uint_datum};
 use tidb_types::field_type::UnspecifiedLength;
+use tidb_types::fsp::DefaultFsp;
+use tidb_types::time::{from_go_time, new_time};
 
 use crate::glue::InfoSchemaRef;
+
+/// Empty fallback row-stats cache used when no `StatsHandle` is bound (unit/mock sessions),
+/// preserving `IsSequence() => row_count = 1` parity.
+static EMPTY_ROW_STATS_CACHE: LazyLock<StatsTableRowCache> = LazyLock::new(StatsTableRowCache::new);
 
 /// Helper constructing a string [`Datum`] from any `&str` (deref-coercing `&String`).
 // glue: Go types.NewStringDatum wrapper
@@ -64,11 +79,14 @@ pub(crate) struct MemTableRetriever {
     is: InfoSchemaRef,
     privilege_manager: Option<Arc<dyn PrivilegeManager>>,
     active_roles: Vec<RoleIdentity>,
+    stats_handle: Option<Arc<StatsHandle>>,
+    time_zone: Arc<Location>,
 }
 
 impl MemTableRetriever {
     /// Constructs a new `MemTableRetriever` with session state captured at build time (N2).
     // glue: Go composite literal &memtableRetriever{...}
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         table: Arc<TableInfo>,
         columns: Vec<Arc<ColumnInfo>>,
@@ -76,6 +94,8 @@ impl MemTableRetriever {
         is: InfoSchemaRef,
         privilege_manager: Option<Arc<dyn PrivilegeManager>>,
         active_roles: Vec<RoleIdentity>,
+        stats_handle: Option<Arc<StatsHandle>>,
+        time_zone: Arc<Location>,
     ) -> Self {
         Self {
             table,
@@ -88,7 +108,19 @@ impl MemTableRetriever {
             is,
             privilege_manager,
             active_roles,
+            stats_handle,
+            time_zone,
         }
+    }
+
+    /// Returns the process-wide `StatsTableRowCache` from `stats_handle`, or an empty fallback
+    /// cache in unit/mock sessions without a `StatsHandle`.
+    // glue: accessor for process-wide cache.TableRowStatsCache
+    fn row_stats_cache(&self) -> &StatsTableRowCache {
+        self.stats_handle
+            .as_deref()
+            .map(|h| h.table_row_stats_cache().as_ref())
+            .unwrap_or(&EMPTY_ROW_STATS_CACHE)
     }
 
     /// Checks whether the caller holds `priv_` on `(db_l, tbl_l)`. When no privilege manager is
@@ -104,7 +136,7 @@ impl MemTableRetriever {
     }
 
     /// `memtableRetriever.retrieve` (`infoschema_reader.go:111-268`).
-    // go: memtableRetriever.retrieve L2 (InfoSchema and privilege context are captured in build_mem_table, N2; only IS2 tables dispatched here)
+    // go: memtableRetriever.retrieve L2 (InfoSchema, stats handle, time zone, and privilege context are captured in build_mem_table, N2; IS2+IS3 tables dispatched here)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         if self.retrieved {
             return Ok(Vec::new());
@@ -113,7 +145,9 @@ impl MemTableRetriever {
             match self.table.name.o.as_str() {
                 TableSchemata => self.set_data_from_schemata()?,
                 TableStatistics => self.set_data_for_statistics().await?,
+                TableTables => self.set_data_from_tables().await?,
                 TableReferConst => self.set_data_from_refer_const().await?,
+                TablePartitions => self.set_data_from_partitions().await?,
                 TableTiDBIndexes => self.set_data_from_indexes().await?,
                 TableKeyColumn => self.set_data_from_key_column_usage().await?,
                 other => {
@@ -594,6 +628,437 @@ impl MemTableRetriever {
         }
         rows
     }
+
+    /// `memtableRetriever.updateStatsCacheIfNeed` (`infoschema_reader.go:641-671`).
+    // go: memtableRetriever.updateStatsCacheIfNeed L1
+    async fn update_stats_cache_if_need(&self, tbls: &[Arc<TableInfo>]) {
+        let need_update = self.columns.iter().any(|col| {
+            matches!(
+                col.name.o.as_str(),
+                "AVG_ROW_LENGTH" | "DATA_LENGTH" | "INDEX_LENGTH" | "TABLE_ROWS"
+            )
+        });
+        if !need_update {
+            return;
+        }
+        let Some(handle) = self.stats_handle.as_deref() else {
+            return;
+        };
+        let mut table_ids = Vec::with_capacity(tbls.len());
+        for tbl in tbls {
+            if let Some(pi) = tbl.get_partition_info() {
+                for def in pi.definitions.iter().flatten() {
+                    table_ids.push(def.id);
+                }
+            }
+            table_ids.push(tbl.id);
+        }
+        if let Err(err) = handle.update_table_row_stats_cache(&table_ids).await {
+            let err_msg = err.to_string();
+            tidb_base::log_warn!(
+                "cannot update stats cache for tables",
+                "error" => err_msg.as_str(),
+            );
+        }
+    }
+
+    /// `memtableRetriever.setDataFromTables` (`infoschema_reader.go:823-924`).
+    // go: memtableRetriever.setDataFromTables L1
+    async fn set_data_from_tables(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InfoSchemaTablesExtractor>())
+            .ok_or_else(|| {
+                tidb_base::errors::new("wrong extractor type, expected InfoSchemaTablesExtractor")
+            })?
+            .clone();
+        if ex.base.skip_request {
+            return Ok(());
+        }
+
+        // Fast path for queries referencing only table_catalog / table_schema / table_name
+        // without tidb_table_id predicates (`infoschema_reader.go:839-901`).
+        if only_schema_or_table_columns(&self.columns)
+            && only_schema_or_table_col_predicates(&ex.base.col_predicates)
+        {
+            let mut rows = Vec::new();
+            self.is.iterate_all_table_items(|t| {
+                if !ex.has_table_name(&t.table_name.l) {
+                    return true;
+                }
+                if !ex.has_table_schema(&t.db_name.l) {
+                    return true;
+                }
+                if !self.has_priv(&t.db_name.l, &t.table_name.l, mysql::AllPrivMask) {
+                    return true;
+                }
+                rows.push(vec![
+                    str_datum(CatalogVal),      // TABLE_CATALOG
+                    str_datum(&t.db_name.o),    // TABLE_SCHEMA
+                    str_datum(&t.table_name.o), // TABLE_NAME
+                    Datum::default(),           // TABLE_TYPE
+                    Datum::default(),           // ENGINE
+                    Datum::default(),           // VERSION
+                    Datum::default(),           // ROW_FORMAT
+                    Datum::default(),           // TABLE_ROWS
+                    Datum::default(),           // AVG_ROW_LENGTH
+                    Datum::default(),           // DATA_LENGTH
+                    Datum::default(),           // MAX_DATA_LENGTH
+                    Datum::default(),           // INDEX_LENGTH
+                    Datum::default(),           // DATA_FREE
+                    Datum::default(),           // AUTO_INCREMENT
+                    Datum::default(),           // CREATE_TIME
+                    Datum::default(),           // UPDATE_TIME
+                    Datum::default(),           // CHECK_TIME
+                    Datum::default(),           // TABLE_COLLATION
+                    Datum::default(),           // CHECKSUM
+                    Datum::default(),           // CREATE_OPTIONS
+                    Datum::default(),           // TABLE_COMMENT
+                    Datum::default(),           // TIDB_TABLE_ID
+                    Datum::default(),           // TIDB_ROW_ID_SHARDING_INFO
+                    Datum::default(),           // TIDB_PK_TYPE
+                    Datum::default(),           // TIDB_PLACEMENT_POLICY_NAME
+                    Datum::default(),           // TIDB_TABLE_MODE
+                    Datum::default(),           // TIDB_AFFINITY
+                ]);
+                true
+            });
+            self.rows = rows;
+            return Ok(());
+        }
+
+        let (schemas, tables) = list_schemas_and_tables(&ex.base, &self.is).await?;
+        self.update_stats_cache_if_need(&tables).await;
+        let mut rows = Vec::with_capacity(tables.len());
+        for (schema, table) in schemas.into_iter().zip(tables) {
+            self.set_data_from_one_table(&schema, &table, &mut rows);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromOneTable` (`infoschema_reader.go:673-792`).
+    // go: memtableRetriever.setDataFromOneTable L2 (read-only node has no write auto_increment allocator; returns 0 matching Go getAutoIncrementID unallocated branch)
+    fn set_data_from_one_table(
+        &self,
+        schema: &CIStr,
+        table: &TableInfo,
+        rows: &mut Vec<Vec<Datum>>,
+    ) {
+        if !self.has_priv(&schema.l, &table.name.l, mysql::AllPrivMask) {
+            return;
+        }
+        let collation = if table.collate.is_empty() {
+            mysql::DefaultCollationName
+        } else {
+            table.collate.as_str()
+        };
+        let create_time = new_time_datum(new_time(
+            from_go_time(&table.get_update_time().in_loc(&self.time_zone)),
+            mysql::TypeDatetime,
+            DefaultFsp,
+        ));
+        let mut pk_type = "NONCLUSTERED";
+        if !table.is_view() {
+            let create_options = if table.get_partition_info().is_some() {
+                "partitioned"
+            } else if table.table_cache_status_type == TableCacheStatusEnable {
+                "cached=on"
+            } else {
+                ""
+            };
+            let auto_inc_id = if has_auto_increment_column(table).0 {
+                // Read-only node has no write allocator: matches Go getAutoIncrementID
+                // (`infoschema_reader.go:303-307`) returning 0 when allocator Base() == 0.
+                new_int_datum(0)
+            } else {
+                Datum::default()
+            };
+            let mut table_type = "BASE TABLE";
+            if is_system_view(&schema.l) {
+                table_type = "SYSTEM VIEW";
+            }
+            if table.is_sequence() {
+                table_type = "SEQUENCE";
+            }
+            if table.has_clustered_index() {
+                pk_type = "CLUSTERED";
+            }
+            let sharding_info = match get_sharding_info(schema, Some(table)) {
+                Some(s) => str_datum(&s),
+                None => Datum::default(),
+            };
+            let policy_name = match &table.placement_policy_ref {
+                Some(p) => str_datum(&p.name.o),
+                None => Datum::default(),
+            };
+            let affinity = match &table.affinity {
+                Some(a) => str_datum(&a.level),
+                None => Datum::default(),
+            };
+            let (row_count, avg_row_length, data_length, index_length) =
+                self.row_stats_cache().estimate_data_length(table);
+
+            rows.push(vec![
+                str_datum(CatalogVal),             // TABLE_CATALOG
+                str_datum(&schema.o),              // TABLE_SCHEMA
+                str_datum(&table.name.o),          // TABLE_NAME
+                str_datum(table_type),             // TABLE_TYPE
+                str_datum("InnoDB"),               // ENGINE
+                new_uint_datum(10),                // VERSION
+                str_datum("Compact"),              // ROW_FORMAT
+                new_uint_datum(row_count),         // TABLE_ROWS
+                new_uint_datum(avg_row_length),    // AVG_ROW_LENGTH
+                new_uint_datum(data_length),       // DATA_LENGTH
+                new_uint_datum(0),                 // MAX_DATA_LENGTH
+                new_uint_datum(index_length),      // INDEX_LENGTH
+                new_uint_datum(0),                 // DATA_FREE
+                auto_inc_id,                       // AUTO_INCREMENT
+                create_time,                       // CREATE_TIME
+                Datum::default(),                  // UPDATE_TIME
+                Datum::default(),                  // CHECK_TIME
+                str_datum(collation),              // TABLE_COLLATION
+                Datum::default(),                  // CHECKSUM
+                str_datum(create_options),         // CREATE_OPTIONS
+                str_datum(&table.comment),         // TABLE_COMMENT
+                new_int_datum(table.id),           // TIDB_TABLE_ID
+                sharding_info,                     // TIDB_ROW_ID_SHARDING_INFO
+                str_datum(pk_type),                // TIDB_PK_TYPE
+                policy_name,                       // TIDB_PLACEMENT_POLICY_NAME
+                str_datum(table.mode.to_string()), // TIDB_TABLE_MODE
+                affinity,                          // TIDB_AFFINITY
+            ]);
+        } else {
+            rows.push(vec![
+                str_datum(CatalogVal),    // TABLE_CATALOG
+                str_datum(&schema.o),     // TABLE_SCHEMA
+                str_datum(&table.name.o), // TABLE_NAME
+                str_datum("VIEW"),        // TABLE_TYPE
+                Datum::default(),         // ENGINE
+                Datum::default(),         // VERSION
+                Datum::default(),         // ROW_FORMAT
+                Datum::default(),         // TABLE_ROWS
+                Datum::default(),         // AVG_ROW_LENGTH
+                Datum::default(),         // DATA_LENGTH
+                Datum::default(),         // MAX_DATA_LENGTH
+                Datum::default(),         // INDEX_LENGTH
+                Datum::default(),         // DATA_FREE
+                Datum::default(),         // AUTO_INCREMENT
+                create_time,              // CREATE_TIME
+                Datum::default(),         // UPDATE_TIME
+                Datum::default(),         // CHECK_TIME
+                Datum::default(),         // TABLE_COLLATION
+                Datum::default(),         // CHECKSUM
+                Datum::default(),         // CREATE_OPTIONS
+                str_datum("VIEW"),        // TABLE_COMMENT
+                new_int_datum(table.id),  // TIDB_TABLE_ID
+                Datum::default(),         // TIDB_ROW_ID_SHARDING_INFO
+                str_datum(pk_type),       // TIDB_PK_TYPE
+                Datum::default(),         // TIDB_PLACEMENT_POLICY_NAME
+                Datum::default(),         // TIDB_TABLE_MODE
+                Datum::default(),         // TIDB_AFFINITY
+            ]);
+        }
+    }
+
+    /// `memtableRetriever.setDataFromPartitions` (`infoschema_reader.go:1271-1448`).
+    // go: memtableRetriever.setDataFromPartitions L1
+    async fn set_data_from_partitions(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InfoSchemaPartitionsExtractor>())
+            .ok_or_else(|| {
+                tidb_base::errors::new(
+                    "wrong extractor type, expected InfoSchemaPartitionsExtractor",
+                )
+            })?
+            .clone();
+        if ex.base.skip_request {
+            return Ok(());
+        }
+        let (schemas, tables) = list_schemas_and_tables(&ex.base, &self.is).await?;
+        self.update_stats_cache_if_need(&tables).await;
+        let mut rows = Vec::new();
+        for (schema, table) in schemas.into_iter().zip(tables) {
+            // Note: PARTITIONS checks SelectPriv (infoschema_reader.go:1290), not AllPrivMask.
+            if !self.has_priv(&schema.l, &table.name.l, mysql::SelectPriv) {
+                continue;
+            }
+            // Note: Go uses table.GetUpdateTime() directly without .In(loc) (L1293).
+            let create_time = new_time_datum(new_time(
+                from_go_time(&table.get_update_time()),
+                mysql::TypeDatetime,
+                DefaultFsp,
+            ));
+            let affinity = match &table.affinity {
+                Some(a) => str_datum(&a.level),
+                None => Datum::default(),
+            };
+            let cache = self.row_stats_cache();
+            let Some(pi) = table.get_partition_info() else {
+                if ex.has_partition_pred() {
+                    continue;
+                }
+                let row_count = cache.get_table_rows(table.id);
+                let (data_length, index_length) =
+                    cache.get_data_and_index_length(&table, table.id, row_count);
+                let avg_row_length = data_length.checked_div(row_count).unwrap_or(0);
+                rows.push(vec![
+                    str_datum(CatalogVal),          // TABLE_CATALOG
+                    str_datum(&schema.o),           // TABLE_SCHEMA
+                    str_datum(&table.name.o),       // TABLE_NAME
+                    Datum::default(),               // PARTITION_NAME
+                    Datum::default(),               // SUBPARTITION_NAME
+                    Datum::default(),               // PARTITION_ORDINAL_POSITION
+                    Datum::default(),               // SUBPARTITION_ORDINAL_POSITION
+                    Datum::default(),               // PARTITION_METHOD
+                    Datum::default(),               // SUBPARTITION_METHOD
+                    Datum::default(),               // PARTITION_EXPRESSION
+                    Datum::default(),               // SUBPARTITION_EXPRESSION
+                    Datum::default(),               // PARTITION_DESCRIPTION
+                    new_uint_datum(row_count),      // TABLE_ROWS
+                    new_uint_datum(avg_row_length), // AVG_ROW_LENGTH
+                    new_uint_datum(data_length),    // DATA_LENGTH
+                    Datum::default(),               // MAX_DATA_LENGTH
+                    new_uint_datum(index_length),   // INDEX_LENGTH
+                    Datum::default(),               // DATA_FREE
+                    create_time,                    // CREATE_TIME
+                    Datum::default(),               // UPDATE_TIME
+                    Datum::default(),               // CHECK_TIME
+                    Datum::default(),               // CHECKSUM
+                    Datum::default(),               // PARTITION_COMMENT
+                    Datum::default(),               // NODEGROUP
+                    Datum::default(),               // TABLESPACE_NAME
+                    Datum::default(),               // TIDB_PARTITION_ID
+                    Datum::default(),               // TIDB_PLACEMENT_POLICY_NAME
+                    affinity,                       // TIDB_AFFINITY
+                ]);
+                continue;
+            };
+
+            let part_cols = pi.columns.as_deref().unwrap_or(&[]);
+            let (partition_method, partition_expr) = if !part_cols.is_empty() {
+                let method = match pi.type_ {
+                    PartitionTypeRange => "RANGE COLUMNS",
+                    PartitionTypeList => "LIST COLUMNS",
+                    PartitionTypeKey => "KEY",
+                    other => {
+                        return Err(tidb_base::errors::new(format!(
+                            "Inconsistent partition type, have type {}, but with COLUMNS > 0 ({})",
+                            other.to_string(),
+                            part_cols.len()
+                        )));
+                    }
+                };
+                let mut expr_buf = String::new();
+                for (j, col) in part_cols.iter().enumerate() {
+                    if j > 0 {
+                        expr_buf.push(',');
+                    }
+                    expr_buf.push('`');
+                    expr_buf.push_str(col.to_string());
+                    expr_buf.push('`');
+                }
+                (method, expr_buf)
+            } else {
+                (pi.type_.to_string(), pi.expr.clone())
+            };
+
+            for (i, def) in pi.definitions.iter().flatten().enumerate() {
+                if !ex.has_partition(&def.name.l) {
+                    continue;
+                }
+                let row_count = cache.get_table_rows(def.id);
+                let (data_length, index_length) =
+                    cache.get_data_and_index_length(&table, def.id, row_count);
+                let avg_row_length = data_length.checked_div(row_count).unwrap_or(0);
+
+                let partition_desc = if pi.type_ == PartitionTypeRange {
+                    def.less_than.as_deref().unwrap_or(&[]).join(",")
+                } else if pi.type_ == PartitionTypeList {
+                    let in_vals = def.in_values.as_deref().unwrap_or(&[]);
+                    let mut buf = String::new();
+                    for (j, vs_opt) in in_vals.iter().enumerate() {
+                        if j > 0 {
+                            buf.push(',');
+                        }
+                        let vs = vs_opt.as_deref().unwrap_or(&[]);
+                        if vs.len() != 1 {
+                            buf.push('(');
+                        }
+                        buf.push_str(&vs.join(","));
+                        if vs.len() != 1 {
+                            buf.push(')');
+                        }
+                    }
+                    buf
+                } else {
+                    String::new()
+                };
+
+                let policy_name = match &def.placement_policy_ref {
+                    Some(p) => str_datum(&p.name.o),
+                    None => Datum::default(),
+                };
+                rows.push(vec![
+                    str_datum(CatalogVal),          // TABLE_CATALOG
+                    str_datum(&schema.o),           // TABLE_SCHEMA
+                    str_datum(&table.name.o),       // TABLE_NAME
+                    str_datum(&def.name.o),         // PARTITION_NAME
+                    Datum::default(),               // SUBPARTITION_NAME
+                    new_int_datum((i + 1) as i64),  // PARTITION_ORDINAL_POSITION
+                    Datum::default(),               // SUBPARTITION_ORDINAL_POSITION
+                    str_datum(partition_method),    // PARTITION_METHOD
+                    Datum::default(),               // SUBPARTITION_METHOD
+                    str_datum(&partition_expr),     // PARTITION_EXPRESSION
+                    Datum::default(),               // SUBPARTITION_EXPRESSION
+                    str_datum(&partition_desc),     // PARTITION_DESCRIPTION
+                    new_uint_datum(row_count),      // TABLE_ROWS
+                    new_uint_datum(avg_row_length), // AVG_ROW_LENGTH
+                    new_uint_datum(data_length),    // DATA_LENGTH
+                    new_uint_datum(0),              // MAX_DATA_LENGTH
+                    new_uint_datum(index_length),   // INDEX_LENGTH
+                    new_uint_datum(0),              // DATA_FREE
+                    create_time.clone(),            // CREATE_TIME
+                    Datum::default(),               // UPDATE_TIME
+                    Datum::default(),               // CHECK_TIME
+                    Datum::default(),               // CHECKSUM
+                    str_datum(&def.comment),        // PARTITION_COMMENT
+                    Datum::default(),               // NODEGROUP
+                    Datum::default(),               // TABLESPACE_NAME
+                    new_int_datum(def.id),          // TIDB_PARTITION_ID
+                    policy_name,                    // TIDB_PLACEMENT_POLICY_NAME
+                    affinity.clone(),               // TIDB_AFFINITY
+                ]);
+            }
+        }
+        self.rows = rows;
+        Ok(())
+    }
+}
+
+/// `onlySchemaOrTableColumns` (`infoschema_reader.go:794-808`).
+// go: onlySchemaOrTableColumns L1
+fn only_schema_or_table_columns(columns: &[Arc<ColumnInfo>]) -> bool {
+    if columns.len() <= 3 {
+        return columns.iter().all(|c| {
+            matches!(
+                c.name.l.as_str(),
+                "table_schema" | "table_name" | "table_catalog"
+            )
+        });
+    }
+    false
+}
+
+/// `onlySchemaOrTableColPredicates` (`infoschema_reader.go:810-821`).
+// go: onlySchemaOrTableColPredicates L1
+fn only_schema_or_table_col_predicates(predicates: &HashMap<String, BTreeSet<String>>) -> bool {
+    predicates
+        .keys()
+        .all(|k| matches!(k.as_str(), "table_name" | "table_schema" | "table_catalog"))
 }
 
 /// Projects full table rows onto `out_columns` by column offset (`infoschema_reader.go:3449-3462`).
@@ -793,7 +1258,12 @@ async fn list_tables_for_each_schema(
 }
 
 /// `findSchemasForTables` (`memtable_infoschema_extractor.go:746-795`).
-// go: findSchemasForTables L1
+///
+/// Ruling R94 (#1189, Constitution Art. 9.3 `go-bug-fixed`): Go v8.5.8 mutates
+/// `remains` inside `sort.Slice`'s `less` comparator, scrambling `TABLE_SCHEMA`
+/// whenever more than 12 tables match. Pairing `(schema, table)` before sorting
+/// preserves exact schema ownership for all cardinalities.
+// go: findSchemasForTables L2 (R94: sorts (schema, table) pairs without mutating table slice in comparator)
 fn find_schemas_for_tables(
     base: &InfoSchemaBaseExtractor,
     is: &InfoSchemaRef,
@@ -981,7 +1451,16 @@ mod tests {
             "schema_name".to_owned(),
             vec![tidb_base::gostd::regexp::Regexp::compile(b"(?i)^batch_db_").unwrap()],
         );
-        let mut r = MemTableRetriever::new(meta, cols, Some(Box::new(ex)), is, None, Vec::new());
+        let mut r = MemTableRetriever::new(
+            meta,
+            cols,
+            Some(Box::new(ex)),
+            is,
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+        );
 
         let b1 = r.retrieve().await.unwrap();
         assert_eq!(b1.len(), MAX_RETRIEVE_COUNT);
@@ -989,5 +1468,98 @@ mod tests {
         assert_eq!(b2.len(), 1100 - MAX_RETRIEVE_COUNT);
         let b3 = r.retrieve().await.unwrap();
         assert!(b3.is_empty());
+    }
+
+    #[tokio::test]
+    async fn r94_find_schemas_for_tables_preserves_schema_pairing_over_12_tables() {
+        // 5 schemas x 3 partitioned tables = 15 tables (> 12, exceeding Go pdqsort's
+        // insertionSort threshold where Go v8.5.8 findSchemasForTables scrambles TABLE_SCHEMA).
+        let schema_names = ["db_e", "db_b", "db_d", "db_a", "db_c"];
+        let mut dbs = Vec::with_capacity(schema_names.len());
+        let mut expected_by_tid = std::collections::HashMap::new();
+        let mut tid_preds = BTreeSet::new();
+        let mut pid_preds = BTreeSet::new();
+        for (si, sname) in schema_names.iter().enumerate() {
+            let db_id = 200 + si as i64;
+            let mut tables = Vec::with_capacity(3);
+            for ti in 1..=3i64 {
+                let tid = 1000 + (si as i64) * 10 + ti;
+                let pid = 5000 + (si as i64) * 10 + ti;
+                let tname = format!("t_{sname}_{ti}");
+                expected_by_tid.insert(tid, ((*sname).to_owned(), tname.clone()));
+                tid_preds.insert(tid.to_string());
+                pid_preds.insert(pid.to_string());
+                tables.push(Arc::new(TableInfo {
+                    id: tid,
+                    dbid: db_id,
+                    name: CIStr::new(&tname),
+                    state: StatePublic,
+                    partition: Some(Box::new(PartitionInfo {
+                        enable: true,
+                        definitions: Some(vec![PartitionDefinition {
+                            id: pid,
+                            name: CIStr::new("p0"),
+                            ..PartitionDefinition::default()
+                        }]),
+                        ..PartitionInfo::default()
+                    })),
+                    ..TableInfo::default()
+                }));
+            }
+            let mut db = DBInfo {
+                id: db_id,
+                name: CIStr::new(sname),
+                state: StatePublic,
+                ..DBInfo::default()
+            };
+            db.deprecated.tables = Some(tables);
+            dbs.push(db);
+        }
+
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(dbs, vec![], vec![], 1).await.unwrap();
+        let is = Arc::new(b.build(u64::MAX).await);
+
+        let verify_all_15 = |schemas: &[CIStr], tables: &[Arc<TableInfo>]| {
+            assert_eq!(schemas.len(), 15);
+            assert_eq!(tables.len(), 15);
+            let mut prev_key: Option<(&str, &str)> = None;
+            for (sch, tbl) in schemas.iter().zip(tables.iter()) {
+                let (exp_sch, exp_tbl) = &expected_by_tid[&tbl.id];
+                assert_eq!(
+                    sch.o.as_str(),
+                    exp_sch.as_str(),
+                    "schema mismatch for {}",
+                    tbl.name.o
+                );
+                assert_eq!(tbl.name.o.as_str(), exp_tbl.as_str());
+                let key = (sch.l.as_str(), tbl.name.l.as_str());
+                if let Some(p) = prev_key {
+                    assert!(
+                        p < key,
+                        "expected strictly sorted (schema, table): {p:?} < {key:?}"
+                    );
+                }
+                prev_key = Some(key);
+            }
+        };
+
+        // 1. INFORMATION_SCHEMA.TABLES via tidb_table_id IN (...15 IDs...)
+        let mut ex_tbl = InfoSchemaTablesExtractor::new();
+        ex_tbl
+            .base
+            .col_predicates
+            .insert(TidbTableID.to_owned(), tid_preds);
+        let (schemas, tables) = list_schemas_and_tables(&ex_tbl.base, &is).await.unwrap();
+        verify_all_15(&schemas, &tables);
+
+        // 2. INFORMATION_SCHEMA.PARTITIONS via tidb_partition_id IN (...15 IDs...)
+        let mut ex_part = InfoSchemaPartitionsExtractor::new();
+        ex_part
+            .base
+            .col_predicates
+            .insert(TidbPartitionID.to_owned(), pid_preds);
+        let (schemas, tables) = list_schemas_and_tables(&ex_part.base, &is).await.unwrap();
+        verify_all_15(&schemas, &tables);
     }
 }

@@ -26,7 +26,9 @@ use tokio::sync::watch;
 use crate::table::{Table, pseudo_table};
 
 use self::bootstrap::DEFAULT_INIT_STATS_MAX_CONCURRENCY;
-use self::cache::{CacheUpdate, StatsCacheDeps, StatsCacheImpl, new_stats_cache_impl};
+use self::cache::{
+    CacheUpdate, StatsCacheDeps, StatsCacheImpl, StatsTableRowCache, new_stats_cache_impl,
+};
 use self::storage_read::{StatsReader, StatsStorageReader};
 use self::syncload::{NeededItemTask, SkipColumnTypesProvider, StatsSyncLoad, new_stats_sync_load};
 use self::util::{LeaseGetter, TableInfoGetterImpl, new_lease_getter, new_table_info_getter};
@@ -45,6 +47,7 @@ pub struct Handle {
     table_info_getter: Arc<TableInfoGetterImpl>,
     storage_reader: Arc<dyn StatsStorageReader>,
     stats_cache: Arc<StatsCacheImpl>,
+    table_row_stats_cache: Arc<StatsTableRowCache>,
     stats_reader: StatsReader,
     stats_sync_load: Arc<StatsSyncLoad>,
     info_schema_provider: Option<InfoSchemaProvider>,
@@ -101,6 +104,7 @@ pub fn new_handle(
         table_info_getter,
         storage_reader,
         stats_cache,
+        table_row_stats_cache: Arc::new(StatsTableRowCache::new()),
         stats_reader,
         stats_sync_load,
         info_schema_provider,
@@ -124,6 +128,21 @@ impl Handle {
     // glue: accessor for StatsCacheImpl
     pub fn stats_cache(&self) -> &Arc<StatsCacheImpl> {
         &self.stats_cache
+    }
+
+    /// Returns the process-wide [`StatsTableRowCache`] (`cache.TableRowStatsCache`).
+    // glue: accessor for process-wide StatsTableRowCache
+    pub fn table_row_stats_cache(&self) -> &Arc<StatsTableRowCache> {
+        &self.table_row_stats_cache
+    }
+
+    /// Refreshes the process-wide [`StatsTableRowCache`] at a fresh TSO for `ids`
+    /// (empty `ids` loads all tables).
+    // glue: delegates to StatsTableRowCache::update_by_id using Handle.storage_reader
+    pub async fn update_table_row_stats_cache(&self, ids: &[i64]) -> Result<(), Error> {
+        self.table_row_stats_cache
+            .update_by_id(self.storage_reader.as_ref(), ids)
+            .await
     }
 
     /// Returns the read-only `StatsReader` facade.
