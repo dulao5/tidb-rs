@@ -30,12 +30,13 @@ use tidb_planner::core::preprocess::{
     with_privilege_manager,
 };
 use tidb_planner::core::resolve::new_node_w;
+use tidb_planner::core::rule::logical_rules::FlagJoinReOrder;
 use tidb_planner::core::rule::rule_constant_propagation::ConstantPropagationSolver;
 use tidb_planner::core::rule_column_pruning::ColumnPruner;
 use tidb_planner::core::rule_outer_to_inner_join::ConvertOuterToInnerJoin;
 use tidb_planner::core::rule_predicate_push_down::PPDSolver;
 use tidb_planner::core::rule_topn_push_down::PushDownTopNOptimizer;
-use tidb_planner::logicalop::{JoinType, LogicalJoin, LogicalSelection, LogicalTopN};
+use tidb_planner::logicalop::{JoinType, LogicalApply, LogicalJoin, LogicalSelection, LogicalTopN};
 use tidb_planner::optimize::optimize_ast_node;
 use tidb_planner::planctx::SessionPlanCtx;
 use tidb_planner::util::optimizetrace::default_logical_optimize_option;
@@ -1221,5 +1222,369 @@ fn using_registers_through_table_is_view() {
             .map(|v| (v.table.as_str(), v.column.as_str()))
             .collect();
         assert_eq!(cols, vec![want, ("t2", "b")], "{sql}: {vi:?}");
+    }
+}
+
+/// The Applies below `root`, in depth-first order (first child first).
+fn applies(ctx: &PlanCtx<'_>, root: PlanId) -> Vec<PlanId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        let node = ctx.arena.get(p);
+        if node.kind() == LogicalKind::Apply {
+            out.push(p);
+        }
+        stack.extend(node.children().iter().rev().copied());
+    }
+    out
+}
+
+/// LATERAL derived tables (Go `buildJoin:755-816`, `buildLateralJoin:954-1093`): a right
+/// side that is a LATERAL table source becomes a lateral inner `LogicalApply` (comma, CROSS
+/// JOIN, JOIN ... ON), with the correlated columns of the left side and no join reorder; a
+/// non-LATERAL derived table stays a join. Pins Go's `TestLateralJoinPlanBuilding` /
+/// `TestLateralJoinErrorPaths` / `TestLateralJoinSchemaResolution` cases on these tables.
+#[test]
+fn lateral_derived_table_builds_a_lateral_apply() {
+    for (sql, want_applies, correlated) in [
+        ("SELECT * FROM t1, LATERAL (SELECT t1.a) AS dt", 1, true),
+        (
+            "SELECT * FROM t1 CROSS JOIN LATERAL (SELECT t1.a + t1.b AS s) AS dt",
+            1,
+            true,
+        ),
+        (
+            "SELECT * FROM t1 JOIN LATERAL (SELECT t1.a) AS dt ON true",
+            1,
+            true,
+        ),
+        ("SELECT * FROM t1, LATERAL (SELECT 1 AS x) AS dt", 1, false),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT * FROM t2 WHERE t2.a = x.a) AS dt",
+            1,
+            true,
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT COUNT(*) FROM t2 WHERE t2.a = x.a) AS dt",
+            1,
+            true,
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a) AS dt1, LATERAL (SELECT dt1.a) AS dt2",
+            2,
+            true,
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT * FROM (SELECT t1.a) AS inner_dt) AS dt",
+            1,
+            true,
+        ),
+        (
+            "SELECT * FROM t1 JOIN t2 USING (a), LATERAL (SELECT t2.a) AS dt",
+            1,
+            true,
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a UNION SELECT t1.b) AS dt",
+            1,
+            true,
+        ),
+        ("SELECT * FROM t1, (SELECT a FROM t2) AS dt", 0, false),
+    ] {
+        with_plan(sql, |b, ctx, res| {
+            let root = res.unwrap_or_else(|e| panic!("build {sql}: {e}"));
+            let aps = applies(ctx, root);
+            assert_eq!(aps.len(), want_applies, "{sql}");
+            for ap in aps {
+                let ap = ctx.arena.downcast_ref::<LogicalApply>(ap).unwrap();
+                assert!(ap.is_lateral && !ap.no_decorrelate, "{sql}");
+                assert_eq!(ap.join.join_type, JoinType::InnerJoin, "{sql}");
+                assert_eq!(!ap.cor_cols.is_empty(), correlated, "{sql}");
+                assert!(ap.join.full_schema.is_some(), "{sql}");
+            }
+            // Join reorder stays off unless another (non-LATERAL) join of the statement
+            // turned it on.
+            let reorder = b.opt_flag & FlagJoinReOrder != 0;
+            assert_eq!(reorder, want_applies == 0 || sql.contains("USING"), "{sql}");
+            assert!(
+                b.outer_schemas.is_empty() && b.lateral_outer_count == 0,
+                "{sql}"
+            );
+            assert!(!b.building_lateral_subquery, "{sql}");
+        });
+    }
+}
+
+/// The output names of a LATERAL derived table are fresh clones under the alias, without the
+/// database name (Go `buildResultSetNode:499-525`), and the Apply keeps the left side's
+/// names; the column alias list `AS dt(c1, ...)` renames the visible columns (`:536-558`).
+#[test]
+fn lateral_output_names_and_column_alias_list() {
+    build_ok(
+        "SELECT * FROM t1, LATERAL (SELECT t1.a, t1.b + 1 AS s) AS dt",
+        |ctx, root| {
+            let ap = applies(ctx, root)[0];
+            let ap_names = ctx.arena.get(ap).output_names(&ctx.arena).clone();
+            let shown: Vec<String> = ap_names
+                .iter()
+                .filter(|n| !n.hidden)
+                .map(|n| format!("{}.{}.{}", n.db_name.l, n.tbl_name.l, n.col_name.l))
+                .collect();
+            assert_eq!(
+                shown,
+                vec![
+                    "test.t1.a",
+                    "test.t1.b",
+                    "test.t1._tidb_rowid",
+                    ".dt.a",
+                    ".dt.s"
+                ]
+            );
+        },
+    );
+    build_ok(
+        "SELECT dt.c1, dt.c2 FROM t1, LATERAL (SELECT t1.a, t1.b) AS dt(c1, c2)",
+        |ctx, root| {
+            let root_names = ctx.arena.get(root).output_names(&ctx.arena).clone();
+            assert_eq!(names(&root_names), vec!["dt.c1", "dt.c2"]);
+        },
+    );
+    let (err, _) = build_err("SELECT * FROM t1, LATERAL (SELECT t1.a, t1.b) AS dt(c1)");
+    assert_eq!(err.code(), 1353, "{err}");
+}
+
+/// The LATERAL error paths (Go `buildLateralJoin:958-984`): NATURAL JOIN, USING, LEFT and
+/// RIGHT JOIN are error 3809 with Go's texts; the outer schema pushed for the right side is
+/// popped also on error.
+#[test]
+fn lateral_join_error_paths() {
+    for (sql, want) in [
+        (
+            "SELECT * FROM t1 LEFT JOIN LATERAL (SELECT t1.b) AS dt ON true",
+            "[planner:3809]Invalid use of LATERAL: LEFT JOIN is not supported with LATERAL",
+        ),
+        (
+            "SELECT * FROM t1 RIGHT JOIN LATERAL (SELECT t1.a) AS dt ON true",
+            "[planner:3809]Invalid use of LATERAL: RIGHT JOIN is not supported with LATERAL",
+        ),
+        (
+            "SELECT * FROM t1 NATURAL JOIN LATERAL (SELECT t1.a) AS dt",
+            "[planner:3809]Invalid use of LATERAL: NATURAL JOIN is not supported with LATERAL",
+        ),
+        (
+            "SELECT * FROM t1 JOIN LATERAL (SELECT t1.a) AS dt USING (a)",
+            "[planner:3809]Invalid use of LATERAL: USING clause is not supported with LATERAL",
+        ),
+    ] {
+        with_plan(sql, |b, _, res| {
+            let err = res.expect_err(sql);
+            assert_eq!(err.code(), 3809, "{sql}: {err}");
+            assert_eq!(msg(&err), want, "{sql}");
+            assert!(
+                b.outer_schemas.is_empty() && b.lateral_outer_count == 0,
+                "{sql}"
+            );
+        });
+    }
+}
+
+/// The LATERAL scope (Go `buildResultSetNode:441-475`): a non-LATERAL derived table hides
+/// the outer schemas pushed for its LATERAL siblings, so it cannot read the left side; a
+/// derived table nested inside a LATERAL one can.
+#[test]
+fn lateral_scope_hides_the_left_side_from_non_lateral_siblings() {
+    let (err, _) = build_err("SELECT * FROM t1, (SELECT t1.a) AS dt");
+    assert_eq!(err.code(), 1054, "{err}");
+    with_plan(
+        "SELECT * FROM t1 JOIN ((SELECT t1.a) AS x JOIN LATERAL (SELECT 1 AS y) AS l)",
+        |b, _, res| {
+            let err = res.expect_err("non-LATERAL sibling of a LATERAL table");
+            assert_eq!(
+                msg(&err),
+                "[planner:1054]Unknown column 't1.a' in 'field list'"
+            );
+            assert!(b.outer_schemas.is_empty() && b.lateral_outer_count == 0);
+        },
+    );
+}
+
+/// ORDER BY / LIMIT are allowed in the recursive part of a CTE only inside a LATERAL derived
+/// table (Go `buildSelect:4360-4363`, `buildingLateralSubquery`).
+#[test]
+fn lateral_allows_order_by_limit_in_a_recursive_cte() {
+    build_ok(
+        "WITH RECURSIVE tr (l) AS (SELECT 1 UNION ALL SELECT l + 1 FROM tr, \
+         LATERAL (SELECT a FROM t2 WHERE a = l ORDER BY a LIMIT 1) AS lat WHERE l < 3) \
+         SELECT * FROM tr",
+        |_, _| {},
+    );
+    let (err, _) = build_err(
+        "WITH RECURSIVE tr (l) AS (SELECT 1 UNION ALL SELECT l + 1 FROM tr, \
+         (SELECT a FROM t2 ORDER BY a LIMIT 1) AS d WHERE l < 3) SELECT * FROM tr",
+    );
+    assert_eq!(
+        msg(&err),
+        "[planner:1235]This version of TiDB doesn't yet support 'ORDER BY / LIMIT / SELECT DISTINCT in recursive query block of Common Table Expression'"
+    );
+}
+
+/// Ruling R36 (spec D09.3 §4.8 item 6): the ON clause of a LATERAL join registers the column
+/// privileges of its columns as column errors (1143), like an ordinary `JOIN ... ON`, where Go
+/// v8.5.8's buildLateralJoin registers none. `checkColPriv` is back to its previous value after
+/// the ON rewrite, whether it succeeds or fails.
+#[test]
+fn lateral_on_clause_registers_column_privileges() {
+    let (vi, priv_opt) = with_plan(
+        "SELECT 1 FROM t1 JOIN LATERAL (SELECT t1.a AS x) d ON t1.b = d.x",
+        |b, _, res| {
+            res.unwrap();
+            (b.get_visit_info().to_vec(), b.check_col_priv)
+        },
+    );
+    let on_cols: Vec<(String, i32)> = vi
+        .iter()
+        .filter(|v| v.table == "t1" && v.column == "b")
+        .map(|v| {
+            (
+                v.column.clone(),
+                v.err.as_ref().map_or(0, |e| e.code() as i32),
+            )
+        })
+        .collect();
+    assert_eq!(on_cols, vec![("b".to_owned(), 1143)], "{vi:?}");
+    assert_eq!(priv_opt, CheckSelectColumnPrivOption::NoCheckOption);
+
+    let (err, priv_opt) =
+        build_err("SELECT 1 FROM t1 JOIN LATERAL (SELECT t1.a AS x) d ON t1.zz = d.x");
+    assert_eq!(
+        msg(&err),
+        "[planner:1054]Unknown column 't1.zz' in 'on clause'"
+    );
+    assert_eq!(priv_opt, CheckSelectColumnPrivOption::NoCheckOption);
+}
+
+/// The rest of Go's `lateral_join_test.go` (TestLateralJoinReordering, ...SchemaResolution,
+/// ...EdgeCases, ...WithAggregates, ...ComplexScenarios, ...DecorrelateWithUSINGAndON,
+/// ...MySQLCompatibility), adapted to the tables of this file: `Ok(n)` builds at least `n`
+/// LATERAL applies, `Err(code)` fails with that error. The same statements (on Go's table
+/// `t`) were compared with Go v8.5.8 end to end, rows and column metadata.
+#[test]
+fn lateral_cases_of_the_go_tests() {
+    for (sql, want) in [
+        // Reordering: LATERAL over two left tables.
+        (
+            "SELECT * FROM t1 x, t2 y, LATERAL (SELECT x.a + y.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a) AS dt1, LATERAL (SELECT t1.b) AS dt2",
+            Ok(2),
+        ),
+        // SchemaResolution: deep join trees, USING / NATURAL merged columns.
+        (
+            "SELECT * FROM t1 x JOIN t2 y ON x.a = y.a JOIN t3 z ON y.a = z.a, LATERAL (SELECT x.b, z.c) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x JOIN t2 y USING (a) JOIN t3 z ON y.b = z.a, LATERAL (SELECT x.a, z.c) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x NATURAL JOIN t2 y JOIN t3 z ON x.b = z.a, LATERAL (SELECT y.a, z.c) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x JOIN t2 y USING (a), LATERAL (SELECT y.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT * FROM t2 WHERE t2.a = x.a) AS dt WHERE dt.b > 10",
+            Ok(1),
+        ),
+        // EdgeCases.
+        ("SELECT * FROM t1, LATERAL (SELECT 1) AS dt", Ok(1)),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a WHERE false) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a UNION SELECT t1.b) AS dt",
+            Ok(1),
+        ),
+        // WithAggregates.
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT SUM(a) AS total FROM t2 WHERE t2.a = x.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT t2.b, COUNT(*) FROM t2 WHERE t2.a = x.a GROUP BY t2.b) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT MAX(a), MIN(b) FROM t2 WHERE t2.a = x.a) AS dt",
+            Ok(1),
+        ),
+        // ComplexScenarios.
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT AVG(cnt) FROM (SELECT COUNT(*) AS cnt FROM t2 WHERE t2.a = x.a GROUP BY t2.b) sub) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT * FROM t2 WHERE t2.a = x.a AND t2.b > x.b OR t2.b < x.a) AS dt",
+            Ok(1),
+        ),
+        // DecorrelateWithUSINGAndON: the LATERAL side correlates on a merged USING column.
+        (
+            "SELECT * FROM t1 x JOIN t2 y USING (a) JOIN t3 z ON y.b = z.a, LATERAL (SELECT COUNT(*) AS c FROM t2 w WHERE w.a = y.a) AS dt",
+            Ok(1),
+        ),
+        // MySQLCompatibility: derived table aliases are visible, inner aliases are not.
+        (
+            "SELECT * FROM (SELECT a FROM t1) AS j, LATERAL (SELECT j.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM (SELECT x.a FROM t1 x JOIN t2 y USING (a)) AS j, LATERAL (SELECT x.a) AS dt",
+            Err(1054),
+        ),
+        (
+            "SELECT * FROM (SELECT x.a FROM t1 x JOIN t2 y USING (a)) AS j, LATERAL (SELECT y.a) AS dt",
+            Err(1054),
+        ),
+        (
+            "SELECT * FROM t1 RIGHT JOIN LATERAL (SELECT 1 AS x) AS dt ON true",
+            Err(3809),
+        ),
+        // Go's condition (b): the right side is not itself LATERAL but a nested LATERAL inside it
+        // correlates with the outer left side, so the outer join must also become an apply.
+        (
+            "SELECT * FROM t1 CROSS JOIN (t2 CROSS JOIN LATERAL (SELECT t1.a + t2.a) AS f)",
+            Ok(2),
+        ),
+        // A LATERAL derived table's columns lose their DBName, as any derived table's:
+        // `db.alias.col` does not resolve.
+        // (The LATERAL body reads a base table: a correlated column has no DBName to clear.)
+        (
+            "SELECT test.d.a FROM t1, LATERAL (SELECT * FROM t2 WHERE t2.a = t1.a) AS d",
+            Err(1054),
+        ),
+    ] {
+        with_plan(sql, |_, ctx, res| match (want, res) {
+            (Ok(n), Ok(root)) => {
+                let got = applies(ctx, root);
+                assert!(got.len() >= n, "{sql}: {} applies", got.len());
+                for ap in got {
+                    let ap = ctx
+                        .arena
+                        .get(ap)
+                        .as_any()
+                        .downcast_ref::<LogicalApply>()
+                        .unwrap();
+                    assert!(ap.is_lateral, "{sql}");
+                }
+            }
+            (Err(code), Err(e)) => assert_eq!(e.code(), code, "{sql}: {e}"),
+            (want, got) => panic!("{sql}: want {want:?}, got {:?}", got.map(|_| ())),
+        });
     }
 }

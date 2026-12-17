@@ -348,7 +348,11 @@ pub struct PlanBuilder<'ast> {
     pub is_cte: bool,
     /// nameMapCTE: CTE table names in lower case for the active WITH clause.
     pub name_map_cte: HashSet<String>,
-    /// Number of outer schema/name entries pushed specifically for LATERAL sibling visibility.
+    /// buildingLateralSubquery indicates we're currently building a LATERAL derived table
+    /// subquery, which allows ORDER BY / LIMIT inside the recursive part of a CTE.
+    pub building_lateral_subquery: bool,
+    /// lateralOuterCount tracks how many of the last entries in outerSchemas were pushed by
+    /// buildJoin for LATERAL purposes. Non-LATERAL derived tables hide them.
     pub lateral_outer_count: usize,
     /// subQueryCtx: kind of subquery currently being built (for subquery hint validation).
     pub sub_query_ctx: SubQueryCtx,
