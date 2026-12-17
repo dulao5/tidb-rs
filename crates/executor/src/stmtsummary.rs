@@ -1,5 +1,4 @@
 //! go-file: pkg/executor/stmtsummary.go
-//! go-file: pkg/executor/memtable_reader.go
 //!
 //! The reader of `information_schema.STATEMENTS_SUMMARY` / `STATEMENTS_SUMMARY_HISTORY`
 //! (`MemTableReaderExec` with the statements summary retriever, D14.2 spec §3.3). Only the
@@ -14,12 +13,9 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::gostd::time::Location;
-use tidb_chunk::chunk::Chunk;
-use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::cluster::{
     ClusterTableStatementsSummary, ClusterTableStatementsSummaryEvicted,
     ClusterTableStatementsSummaryHistory,
@@ -29,16 +25,13 @@ use tidb_infoschema::memtables::{
 };
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_observe::stmtsummary::{new_stmt_summary_checker, new_stmt_summary_reader};
-use tidb_planner::PhysicalPlan;
 use tidb_planner::core::memtable_predicate_extractor::StatementsSummaryExtractor;
 use tidb_planner::core::physical_plans::PhysicalMemTable;
 use tidb_types::datum::Datum;
 
-use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
-use crate::internal::exec::executor::{
-    self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
-};
+pub use crate::memtable_reader::MemTableReaderExec;
+use crate::memtable_reader::Retriever;
 
 /// `defaultRetrieveCount`.
 const DEFAULT_RETRIEVE_COUNT: usize = 1024;
@@ -65,14 +58,6 @@ fn has_priv(sctx: &dyn SessionContext, priv_: tidb_base::mysql::PrivilegeType) -
         &sctx.get_session_vars().active_roles,
         priv_,
     )
-}
-
-/// The retriever of a memory table (`memTableRetriever`).
-enum Retriever {
-    /// `dummyRetriever`: the `WHERE` clause is always false.
-    Dummy,
-    /// `stmtSummaryRetriever`.
-    StmtSummary(StmtSummaryRetriever),
 }
 
 /// buildStmtSummaryRetriever. v2 (`StmtSummaryEnablePersistent`) is not ported: the
@@ -107,7 +92,7 @@ fn build_stmt_summary_retriever(
 }
 
 /// stmtSummaryRetriever is used to retrieve statements summary.
-struct StmtSummaryRetriever {
+pub(crate) struct StmtSummaryRetriever {
     table: Arc<TableInfo>,
     columns: Vec<Arc<ColumnInfo>>,
     digests: Option<BTreeSet<String>>,
@@ -119,7 +104,7 @@ struct StmtSummaryRetriever {
 
 impl StmtSummaryRetriever {
     // go: stmtSummaryRetriever.retrieve L1
-    fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+    pub(crate) fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         self.ensure_rows_reader()?;
         Ok(self
             .rows_reader
@@ -268,22 +253,10 @@ fn cluster_table_instance_addr(original_table_name: &str) -> Result<String, Erro
     Ok(String::new())
 }
 
-/// MemTableReaderExec executes memTable information retrieving from the MemTable components
-pub struct MemTableReaderExec {
-    base: BaseExecutorV2,
-    table: Arc<TableInfo>,
-    retriever: Retriever,
-    // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
-}
-
-/// The statements summary arm of `executorBuilder.buildMemTable`.
-// go-part: executorBuilder.buildMemTable
-pub fn build_stmt_summary_mem_table(
-    sctx: &dyn SessionContext,
-    v: &PhysicalMemTable,
-) -> Result<Box<dyn Executor>, Error> {
-    let name_l = v.table.name.l.as_str();
-    let is_stmt_summary = [
+/// Whether `name_l` (lowercased) is one of the statements summary tables.
+// glue: table-name check for statements summary dispatch in build_mem_table
+pub(crate) fn is_stmt_summary_table(name_l: &str) -> bool {
+    [
         TableStatementsSummary,
         TableStatementsSummaryHistory,
         TableStatementsSummaryEvicted,
@@ -292,11 +265,15 @@ pub fn build_stmt_summary_mem_table(
         ClusterTableStatementsSummaryEvicted,
     ]
     .iter()
-    .any(|t| t.to_lowercase() == name_l);
-    if !is_stmt_summary {
-        // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
-        return Err(blocked("D12.13", "a memory table (buildMemTable)"));
-    }
+    .any(|t| t.to_lowercase() == name_l)
+}
+
+/// Builds and boundary-checks the statements summary retriever for `build_mem_table`.
+// glue: statements summary arm of executorBuilder.buildMemTable
+pub(crate) fn build_stmt_summary_retriever_from_plan(
+    sctx: &dyn SessionContext,
+    v: &PhysicalMemTable,
+) -> Result<Retriever, Error> {
     let extractor = v
         .extractor
         .as_ref()
@@ -312,63 +289,7 @@ pub fn build_stmt_summary_mem_table(
     if let Retriever::StmtSummary(r) = &retriever {
         r.check_boundaries()?;
     }
-    Ok(Box::new(MemTableReaderExec {
-        base: new_base_executor_v2(
-            vars,
-            &sctx.sql_killer(),
-            Some(v.schema().clone()),
-            v.id() as isize,
-            Vec::new(),
-        ),
-        table: Arc::clone(&v.table),
-        retriever,
-    }))
-}
-
-#[async_trait]
-impl Executor for MemTableReaderExec {
-    // glue: M-SELF
-    fn base(&self) -> &BaseExecutorV2 {
-        &self.base
-    }
-    // glue: M-SELF
-    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
-        &mut self.base
-    }
-
-    /// Open implements the Executor Open interface. Go activates a transaction that is
-    /// already valid (`Txn(false)` valid → `Txn(true)`), which returns it unchanged.
-    // go: MemTableReaderExec.Open L2 (activating an already valid transaction changes nothing)
-    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
-        Ok(())
-    }
-
-    /// Next implements the Executor Next interface. The inspection cache is not consulted:
-    /// it only holds the cluster diagnostics tables (`isInspectionCacheableTable`).
-    // go: MemTableReaderExec.Next L2 (no inspection cache: not a cacheable table)
-    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
-        let _ = &self.table;
-        let rows = match &mut self.retriever {
-            Retriever::Dummy => Vec::new(),
-            Retriever::StmtSummary(r) => r.retrieve()?,
-        };
-        if rows.is_empty() {
-            req.reset();
-            return Ok(());
-        }
-
-        req.grow_and_reset(rows.len());
-        let types: Vec<_> = exec::ret_types(self)
-            .iter()
-            .map(|t| t.as_ref().clone())
-            .collect();
-        let mut mutable_row = mut_row_from_types(&types);
-        for row in &rows {
-            mutable_row.set_datums(row);
-            req.append_row(mutable_row.to_row());
-        }
-        Ok(())
-    }
+    Ok(retriever)
 }
 
 #[cfg(test)]

@@ -22,8 +22,6 @@ use tidb_expression::{Column, Expr, ExprRef, ScalarFunction, Schema};
 use tidb_types::datum::Datum;
 use tidb_types::field_name::FieldName;
 
-use crate::core::util::extract_string_from_string_set;
-
 use crate::base::PhysicalPlan;
 use crate::planctx::PlanCtx;
 
@@ -659,30 +657,10 @@ impl MemTablePredicateExtractor for StatementsSummaryExtractor {
     }
 
     /// ExplainInfo implements base.MemTablePredicateExtractor interface.
-    // go: StatementsSummaryExtractor.ExplainInfo L1
+    // go: StatementsSummaryExtractor.ExplainInfo L2 (returns UTF-8 String at the Explain boundary; raw byte formatting lives in explain_info_bytes)
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
-        if self.skip_request {
-            return "skip_request: true".to_owned();
-        }
-        let mut buf = String::new();
-        if let Some(digests) = &self.digests
-            && !digests.is_empty()
-        {
-            let as_strs: BTreeSet<String> = digests
-                .iter()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .collect();
-            buf.push_str(&format!(
-                "digests: [{}], ",
-                extract_string_from_string_set(&as_strs)
-            ));
-        }
-        // e.CoarseTimeRange != nil: never (module doc).
-        // remove the last ", " in the message info
-        if buf.len() > 2 {
-            buf.truncate(buf.len() - 2);
-        }
-        buf
+        let bytes = self.explain_info_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     // glue: M-IFACE
@@ -697,6 +675,45 @@ impl MemTablePredicateExtractor for StatementsSummaryExtractor {
 }
 
 impl StatementsSummaryExtractor {
+    /// Formats `ExplainInfo` into raw Go string bytes without collapsing distinct non-UTF-8
+    /// digest literals through lossy UTF-8 deduplication.
+    // glue: raw-byte core of StatementsSummaryExtractor.ExplainInfo
+    pub fn explain_info_bytes(&self) -> Vec<u8> {
+        if self.skip_request {
+            return b"skip_request: true".to_vec();
+        }
+        let mut buf = Vec::new();
+        if let Some(digests) = &self.digests
+            && !digests.is_empty()
+        {
+            let mut quoted: Vec<Vec<u8>> = digests
+                .iter()
+                .map(|b| {
+                    let mut q = Vec::with_capacity(b.len() + 2);
+                    q.push(b'"');
+                    q.extend_from_slice(b);
+                    q.push(b'"');
+                    q
+                })
+                .collect();
+            quoted.sort();
+            buf.extend_from_slice(b"digests: [");
+            for (i, q) in quoted.iter().enumerate() {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(q);
+            }
+            buf.extend_from_slice(b"], ");
+        }
+        // e.CoarseTimeRange != nil: never (module doc).
+        // remove the last ", " in the message info
+        if buf.len() > 2 {
+            buf.truncate(buf.len() - 2);
+        }
+        buf
+    }
+
     /// The coarse time range: Go returns nil without `summary_begin_time` /
     /// `summary_end_time` comparisons (`buildTimeRange(0, 0)`); with them it is a boundary.
     // go: StatementsSummaryExtractor.findCoarseTimeRange L2 (a time range is a boundary: extractTimeRange is not ported)
@@ -961,5 +978,18 @@ mod tests {
         );
         assert!(skip_raw, "x'ff' AND x'fe' must conflict -> skip_request");
         assert!(set_raw.is_empty());
+
+        // StatementsSummaryExtractor::explain_info_bytes preserves distinct non-UTF-8 digests
+        // in Go's exact raw-byte quoted sort order without collapsing via BTreeSet<String>.
+        let ex = StatementsSummaryExtractor {
+            digests: Some([b"\xff".to_vec(), b"\xfe".to_vec()].into_iter().collect()),
+            ..StatementsSummaryExtractor::default()
+        };
+        assert_eq!(ex.explain_info_bytes(), b"digests: [\"\xfe\",\"\xff\"]");
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+        assert_eq!(
+            ex.explain_info(&dummy_plan),
+            "digests: [\"\u{fffd}\",\"\u{fffd}\"]"
+        );
     }
 }
