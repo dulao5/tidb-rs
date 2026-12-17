@@ -83,6 +83,8 @@ class SchemaTest(unittest.TestCase):
             "only cosmetic rulings may expire": UNMATCHED.replace('reopen = "o"', 'reopen = "o"\nexpires = "2027-01-01"'),
             "only cosmetic rulings may be approved by a maintainer":
                 UNMATCHED.replace('approver = "pending-owner"', 'approver = "maintainer"\napproved = "2026-11-21"'),
+            "maintainer-9.3 is only for divergence rulings whose source cites Art. 9.3":
+                UNMATCHED.replace('approver = "pending-owner"', 'approver = "maintainer-9.3"\napproved = "2026-12-17"'),
             "a pending ruling has no approval date": UNMATCHED.replace('reopen = "o"', 'reopen = "o"\napproved = "2026-11-21"'),
             "approved must be the approval date": MATCHED.replace('approved = "2026-11-21"\n', ""),
             "missing reopen": UNMATCHED.replace('reopen = "o"\n', ""),

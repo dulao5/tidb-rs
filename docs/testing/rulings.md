@@ -27,7 +27,7 @@
 
 见 `rulings.toml` 文件头。要点：
 
-- `class`：`divergence` 须负责人（`zhigang-du`）批准；`cosmetic` 维护者（`maintainer`）可批，只有它能设 `expires`；
+- `class`：`divergence` 须负责人（`zhigang-du`）批准，或按 CONSTITUTION 第九条第 3 款由协调人确认（`maintainer-9.3`，`source` 须写本款，负责人在每日汇总里得知、可推翻）；`cosmetic` 维护者（`maintainer`）可批，只有它能设 `expires`；
   `go-gap` 记录"照 Go"的决定。
 - `approver = "pending-owner"`：等负责人批准。**待批准的条目不放行任何东西**：被它覆盖的语句
   照常是 mismatch（kind 后注明 `pending ruling <id>`），命中照常计数。

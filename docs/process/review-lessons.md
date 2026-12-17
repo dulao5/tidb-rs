@@ -24,7 +24,7 @@
 
 ## 裁定（rulings）
 
-- `class = "divergence"` 的裁定，approver 一律是负责人（CONSTITUTION 第九条第 1 款 (a)）：
-  - **第九条第 3 款（可复现的 Go 结果错误 / panic）**：协调人在 issue 上确认复现成立、评审人没有异议后，直接写 `approver = "zhigang-du"`、`approved = "<确认当天>"`，`source` 写明"第九条第 3 款"和确认出处，**不等负责人**，当天的每日汇总里逐条告诉负责人（负责人可以推翻）。
+- `class = "divergence"` 的裁定，approver 是负责人（CONSTITUTION 第九条第 1 款 (a)），第九条第 3 款的除外：
+  - **第九条第 3 款（可复现的 Go 结果错误 / panic）**：协调人在 issue 上确认复现成立、评审人没有异议后，直接写 `approver = "maintainer-9.3"`、`approved = "<确认当天>"`（负责人 2026-12-17 决定；此前的条目沿用 `zhigang-du`），`source` 写明"第九条第 3 款"和确认出处，**不等负责人**，当天的每日汇总里逐条告诉负责人（负责人可以推翻）。
   - **其他需要负责人决定的差异**（只涉及元数据、warning、报错文案，有争议，或协调人、评审人任一方有疑问）：负责人决定之前写 `approver = "pending-owner"`（不写 `approved`），合并门槛会挡住；负责人决定后改成 `approver = "zhigang-du"` 和决定日期，`source` 注明出处。（R73 属于这一类，R74 属于第 3 款。）
 - 裁定编号在合并前可能被别的 PR 占用，提交前 rebase 到最新 main，检查编号是否冲突。（TIME8 的 R74）
