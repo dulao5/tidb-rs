@@ -5945,22 +5945,22 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
                 "blocked-by:D06.6",
             ),
             (
-                "SHOW COLUMNS FROM information_schema.columns",
+                "SHOW COLUMNS FROM information_schema.views",
                 "blocked-by:D06.6",
             ),
             (
-                "SHOW FULL COLUMNS FROM columns IN INFORMATION_SCHEMA",
+                "SHOW FULL COLUMNS FROM views IN INFORMATION_SCHEMA",
                 "blocked-by:D06.6",
             ),
             (
-                "SHOW INDEX FROM information_schema.key_column_usage",
+                "SHOW INDEX FROM information_schema.sequences",
                 "blocked-by:D06.6",
             ),
             (
-                "SHOW CREATE TABLE information_schema.tables",
+                "SHOW CREATE TABLE information_schema.views",
                 "blocked-by:D06.6",
             ),
-            ("DESC information_schema.columns", "blocked-by:D06.6"),
+            ("DESC information_schema.views", "blocked-by:D06.6"),
         ] {
             let err = block_on(r.query(&mut p, sql)).unwrap_err();
             assert_eq!(err.code, 1235, "`{sql}`: {err:?}");
@@ -5998,10 +5998,10 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             ("SHOW COLUMNS FROM v1", POC_SHOW),
             ("DESC v1", POC_EXPLAIN),
             ("SHOW TABLES FROM information_schema", POC_SHOW),
-            ("SHOW COLUMNS FROM information_schema.columns", POC_SHOW),
-            ("SHOW INDEX FROM information_schema.tables", POC_SHOW),
-            ("SHOW CREATE TABLE information_schema.columns", POC_SHOW),
-            ("DESC information_schema.columns", POC_EXPLAIN),
+            ("SHOW COLUMNS FROM information_schema.views", POC_SHOW),
+            ("SHOW INDEX FROM information_schema.sequences", POC_SHOW),
+            ("SHOW CREATE TABLE information_schema.views", POC_SHOW),
+            ("DESC information_schema.views", POC_EXPLAIN),
         ] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
@@ -6076,7 +6076,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             block_on(r_strict.query(&mut p, "DESC information_schema.no_such_table")).unwrap_err();
         assert_eq!(err_missing.code, 1146, "{err_missing:?}");
 
-        let err_unqual_strict = block_on(r_strict.query(&mut p, "DESC columns")).unwrap_err();
+        let err_unqual_strict = block_on(r_strict.query(&mut p, "DESC views")).unwrap_err();
         assert_eq!(err_unqual_strict.code, 1235, "{err_unqual_strict:?}");
         assert!(
             err_unqual_strict.message.contains("blocked-by:D06.6"),
@@ -6084,7 +6084,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         );
 
         let mut r_fallback = make_router(NewStackMode::Fallback, &p);
-        let err_unqual_fb = block_on(r_fallback.query(&mut p, "DESC columns")).unwrap_err();
+        let err_unqual_fb = block_on(r_fallback.query(&mut p, "DESC views")).unwrap_err();
         assert_eq!(err_unqual_fb.code, 1235, "{err_unqual_fb:?}");
         assert!(
             !err_unqual_fb.message.contains("blocked-by:"),
@@ -8111,7 +8111,7 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
             NewStackMode::Strict => &[
                 "SELECT ?",
                 "INSERT INTO t VALUES (1)",
-                "SHOW COLUMNS FROM information_schema.columns",
+                "SHOW COLUMNS FROM information_schema.views",
             ],
             NewStackMode::Fallback | NewStackMode::Off => &["SELECT ?", "INSERT INTO t VALUES (1)"],
         };

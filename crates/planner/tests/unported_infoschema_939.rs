@@ -228,22 +228,20 @@ fn err_code(res: &Result<(), Error>) -> Option<isize> {
     res.as_ref().err().map(|e| e.code())
 }
 
-/// Test ①: SELECT * FROM information_schema.tables → 1235 (blocked)
+/// Test ①: SELECT * FROM an unported information_schema table (`views`) → 1235 (blocked)
 ///
-/// The `information_schema.tables` table exists in Go v8.5.8 but is not yet ported to the Rust
-/// implementation. Currently, query on such a table:
-/// - in Go TiDB: returns 1146 (Table 'information_schema.tables' doesn't exist)
-/// - in this Rust implementation: might also return 1146 if TblNameUnExist is returned
+/// The `information_schema.views` table exists in Go v8.5.8 but is not yet ported to the Rust
+/// implementation (core 8 tables are registered in D12.13 IS1).
 ///
 /// Issue #939 requests that we return 1235 (ER_NOT_SUPPORTED_YET) with a message showing
-/// "information_schema.tables is not supported" instead.
+/// "information_schema.views is not supported" instead of 1146.
 #[test]
 fn test_select_from_information_schema_tables_returns_1235() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    // data is prepared, skip prepare and check阶段, directly execute claim
-    let sql = "SELECT * FROM information_schema.tables";
+    // `information_schema.views` remains unported in D12.13 IS1 (core 8 tables are now registered).
+    let sql = "SELECT * FROM information_schema.views";
 
     // Act
     let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
@@ -262,7 +260,7 @@ fn test_select_from_information_schema_tables_returns_1235() {
     let msg = format!("{res:?}");
     assert!(
         msg.contains("information_schema")
-            || msg.contains("tables")
+            || msg.contains("views")
             || msg.contains("not supported"),
         "error message should mention information_schema or 'not supported', got: {msg}"
     );
@@ -276,8 +274,8 @@ fn test_explain_select_from_information_schema_tables_returns_1235() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    // data is prepared, skip prepare and check阶段, directly execute claim in SQL
-    let sql = "EXPLAIN SELECT * FROM information_schema.tables";
+    // `information_schema.views` remains unported in D12.13 IS1.
+    let sql = "EXPLAIN SELECT * FROM information_schema.views";
 
     // Act
     let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
@@ -296,7 +294,7 @@ fn test_explain_select_from_information_schema_tables_returns_1235() {
     let msg = format!("{res:?}");
     assert!(
         msg.contains("information_schema")
-            || msg.contains("tables")
+            || msg.contains("views")
             || msg.contains("not supported"),
         "error message should mention information_schema or 'not supported', got: {msg}"
     );

@@ -321,13 +321,15 @@ impl ExtractHelper {
     ) -> Option<BTreeSet<String>> {
         let mut tmp_node_types = BTreeSet::new();
         for datum in datums {
-            let Ok(s) = datum.to_string() else {
+            let Ok(raw) = datum.to_string() else {
                 return None;
             };
-            let mut s = String::from_utf8_lossy(&s).into_owned();
-            if to_lower {
-                s = s.to_lowercase();
-            }
+            let s = if to_lower {
+                String::from_utf8(tidb_base::gostd::to_lower_bytes(&raw))
+                    .expect("gostd::to_lower_bytes always yields valid UTF-8")
+            } else {
+                String::from_utf8_lossy(&raw).into_owned()
+            };
             tmp_node_types.insert(s);
         }
         if !lhs.is_empty() {
@@ -417,6 +419,158 @@ impl ExtractHelper {
             }
         }
         extract_cols
+    }
+
+    /// Extracts raw-byte pattern predicates (`LIKE`, `ILIKE`, `REGEXP`, `REGEXP_LIKE`, and `OR`
+    /// combinations when `!to_lower`), preserving non-UTF-8 bytes for `gostd::regexp::Regexp::compile`
+    /// and using Go's `strings.ToLower` (`tidb_base::gostd::to_lower_bytes`) when `to_lower` is true.
+    // go: extractHelper.extractLikePatternCol L1
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_like_pattern_col(
+        &self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: &[ExprRef],
+        extract_col_name: &str,
+        to_lower: bool,
+        need_like2_regexp: bool,
+    ) -> (Vec<ExprRef>, Vec<Vec<u8>>) {
+        let extract_cols = self.find_column(schema, names, extract_col_name);
+        if extract_cols.is_empty() {
+            return (predicates.to_vec(), Vec::new());
+        }
+        let mut remained = Vec::with_capacity(predicates.len());
+        let mut patterns = Vec::new();
+        for expr in predicates {
+            let Some(f) = as_scalar_function(expr) else {
+                remained.push(Arc::clone(expr));
+                continue;
+            };
+            let (can_build_pattern, mut pattern) = if f.func_name.l == ast::LogicOr && !to_lower {
+                self.extract_or_like_pattern(
+                    ctx,
+                    expr,
+                    extract_col_name,
+                    &extract_cols,
+                    need_like2_regexp,
+                )
+            } else {
+                self.extract_like_pattern(
+                    ctx,
+                    f,
+                    extract_col_name,
+                    &extract_cols,
+                    need_like2_regexp,
+                )
+            };
+            if can_build_pattern && to_lower {
+                pattern = tidb_base::gostd::to_lower_bytes(&pattern);
+            }
+            if can_build_pattern {
+                patterns.push(pattern);
+            } else {
+                remained.push(Arc::clone(expr));
+            }
+        }
+        (remained, patterns)
+    }
+
+    // go: extractHelper.extractOrLikePattern L1
+    fn extract_or_like_pattern(
+        &self,
+        ctx: &PlanCtx<'_>,
+        or_expr: &ExprRef,
+        extract_col_name: &str,
+        extract_cols: &HashMap<i64, Arc<FieldName>>,
+        need_like2_regexp: bool,
+    ) -> (bool, Vec<u8>) {
+        let predicates = tidb_expression::split_dnf_items(or_expr);
+        if predicates.is_empty() {
+            return (false, Vec::new());
+        }
+        let mut pattern_builder: Vec<Vec<u8>> = Vec::with_capacity(predicates.len());
+        for predicate in &predicates {
+            let Some(f) = as_scalar_function(predicate) else {
+                return (false, Vec::new());
+            };
+            let (ok, part_pattern) = self.extract_like_pattern(
+                ctx,
+                f,
+                extract_col_name,
+                extract_cols,
+                need_like2_regexp,
+            );
+            if !ok {
+                return (false, Vec::new());
+            }
+            pattern_builder.push(part_pattern);
+        }
+        (true, pattern_builder.join(&b'|'))
+    }
+
+    // go: extractHelper.extractLikePattern L1
+    fn extract_like_pattern(
+        &self,
+        ctx: &PlanCtx<'_>,
+        f: &ScalarFunction,
+        extract_col_name: &str,
+        extract_cols: &HashMap<i64, Arc<FieldName>>,
+        need_like2_regexp: bool,
+    ) -> (bool, Vec<u8>) {
+        let mut col_name = String::new();
+        let mut datums = Vec::new();
+        match f.func_name.l.as_str() {
+            ast::EQ | ast::Like | ast::Ilike | ast::Regexp | ast::RegexpLike => {
+                (col_name, datums) = self.extract_col_binary_op_cons_expr(ctx, extract_cols, f);
+            }
+            _ => {}
+        }
+        if col_name != extract_col_name {
+            return (false, Vec::new());
+        }
+        let raw = datums[0].get_string();
+        match f.func_name.l.as_str() {
+            ast::EQ => {
+                let quoted = tidb_base::gostd::regexp::quote_meta(raw);
+                let mut out = Vec::with_capacity(quoted.len() + 2);
+                out.push(b'^');
+                out.extend_from_slice(&quoted);
+                out.push(b'$');
+                (true, out)
+            }
+            ast::Like | ast::Ilike => {
+                if need_like2_regexp {
+                    (
+                        true,
+                        tidb_types::stringutil::compile_like2_regexp(raw).into_bytes(),
+                    )
+                } else {
+                    (true, raw.to_vec())
+                }
+            }
+            ast::Regexp | ast::RegexpLike => (true, raw.to_vec()),
+            _ => (false, Vec::new()),
+        }
+    }
+
+    /// Whether extracted values for `col_name` were lowercased (`extractLowerString[colName]`).
+    // glue: field accessor for InfoSchemaBaseExtractor::filter
+    pub fn extract_lower_string_for(&self, col_name: &str) -> bool {
+        self.extract_lower_string
+            .as_ref()
+            .and_then(|m| m.get(col_name))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The pushed-down scalar function name (`"lower"` / `"upper"`) for `col_name`, if any.
+    // glue: field accessor for InfoSchemaBaseExtractor::filter
+    pub fn pushed_down_func_for(&self, col_name: &str) -> Option<&'static str> {
+        self.pushed_down_funcs
+            .as_ref()
+            .and_then(|m| m.get(col_name))
+            .copied()
     }
 
     /// getStringFunctionName is used to get the (string) function name.
@@ -563,5 +717,218 @@ impl StatementsSummaryExtractor {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_base::gostd::regexp::Regexp;
+    use tidb_base::mysql;
+    use tidb_expression::scalar_function::new_function;
+    use tidb_expression::{Constant, Expr, new_schema};
+    use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+    use tidb_types::datum::{new_int_datum, new_string_datum};
+    use tidb_types::field_type::new_field_type;
+
+    struct DummyAcc;
+    impl GlobalVarAccessor for DummyAcc {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn make_table_name_schema() -> (Schema, Vec<Arc<FieldName>>) {
+        let col = Arc::new(Column {
+            unique_id: 1,
+            ret_type: Arc::new(new_field_type(mysql::TypeVarchar)),
+            ..Column::default()
+        });
+        let fname = Arc::new(FieldName {
+            col_name: tidb_parser::model::CIStr::new("table_name"),
+            ..FieldName::default()
+        });
+        (new_schema(vec![col]), vec![fname])
+    }
+
+    fn bytes_const(b: &[u8]) -> ExprRef {
+        Arc::new(Expr::Constant(Constant::new(
+            new_string_datum(b.to_vec()),
+            new_field_type(mysql::TypeVarchar),
+        )))
+    }
+
+    #[test]
+    fn pattern_extraction_preserves_non_utf8_bytes_for_go_regexp_rejection() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let (schema, names) = make_table_name_schema();
+        let col = Arc::new(Expr::Column((*schema.columns[0]).clone()));
+
+        // Non-UTF-8 EQ constant `x'ff'` with `to_lower = false`: keeps raw `^\xff$` bytes,
+        // which `gostd::regexp::Regexp::compile` rejects as invalid UTF-8 (never pushed down).
+        let eq_ff = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&col), bytes_const(b"\xff")],
+        )
+        .unwrap();
+        let helper = ExtractHelper::default();
+        let (rem, pats) = helper.extract_like_pattern_col(
+            &ctx,
+            &schema,
+            &names,
+            &[eq_ff],
+            "table_name",
+            false,
+            true,
+        );
+        assert!(rem.is_empty());
+        assert_eq!(pats, vec![b"^\xff$".to_vec()]);
+        let mut expr = b"(?i)".to_vec();
+        expr.extend_from_slice(&pats[0]);
+        assert!(
+            Regexp::compile(&expr).is_err(),
+            "non-UTF-8 EQ pattern must fail gostd::regexp compile so IS1b does not push it down"
+        );
+
+        // Non-UTF-8 LIKE constant `_binary 0xff25` (`\xff%`) without like2regexp keeps raw bytes.
+        let like_ff = new_function(
+            &*bctx,
+            ast::Like,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                col,
+                bytes_const(b"\xff%"),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(b'\\' as i64),
+                    new_field_type(mysql::TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap();
+        let (rem2, pats2) = helper.extract_like_pattern_col(
+            &ctx,
+            &schema,
+            &names,
+            &[like_ff],
+            "table_name",
+            false,
+            false,
+        );
+        assert!(rem2.is_empty());
+        assert_eq!(pats2, vec![b"\xff%".to_vec()]);
+        let mut expr2 = b"(?i)".to_vec();
+        expr2.extend_from_slice(&pats2[0]);
+        assert!(
+            Regexp::compile(&expr2).is_err(),
+            "non-UTF-8 LIKE raw pattern must fail gostd::regexp compile"
+        );
+    }
+
+    #[test]
+    fn go_strings_to_lower_used_for_patterns_and_merge() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let (schema, names) = make_table_name_schema();
+        let col = Arc::new(Expr::Column((*schema.columns[0]).clone()));
+
+        // Word-final Greek Σ (`ΟΔΟΣ`) -> Go `strings.ToLower` yields `οδοσ` (U+03C3), NOT Rust's `οδος` (U+03C2).
+        // Turkish dotted İ (`İ%`) -> Go `strings.ToLower` yields `i%` (single ASCII `i`), NOT Rust's `i\u{0307}%`.
+        let like_greek = new_function(
+            &*bctx,
+            ast::Like,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::clone(&col),
+                bytes_const("ΟΔΟΣ".as_bytes()),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(b'\\' as i64),
+                    new_field_type(mysql::TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap();
+        let like_turkish = new_function(
+            &*bctx,
+            ast::Like,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Arc::clone(&col),
+                bytes_const("İ%".as_bytes()),
+                Arc::new(Expr::Constant(Constant::new(
+                    new_int_datum(b'\\' as i64),
+                    new_field_type(mysql::TypeLonglong),
+                ))),
+            ],
+        )
+        .unwrap();
+
+        let mut helper = ExtractHelper::default();
+        let (rem, display_pats) = helper.extract_like_pattern_col(
+            &ctx,
+            &schema,
+            &names,
+            &[Arc::clone(&like_greek), Arc::clone(&like_turkish)],
+            "table_name",
+            true,
+            false,
+        );
+        assert!(rem.is_empty());
+        assert_eq!(
+            display_pats,
+            vec!["οδοσ".as_bytes().to_vec(), b"i%".to_vec()],
+            "display patterns must follow Go strings.ToLower (word-final sigma -> σ, İ -> i)"
+        );
+
+        let (_, re_pats) = helper.extract_like_pattern_col(
+            &ctx,
+            &schema,
+            &names,
+            &[like_greek, like_turkish],
+            "table_name",
+            true,
+            true,
+        );
+        assert_eq!(
+            re_pats,
+            vec!["^οδοσ$".as_bytes().to_vec(), b"^i.*$".to_vec()]
+        );
+
+        // `extract_col` / `merge` with `value_to_lower = true` must also use Go `strings.ToLower`.
+        let eq_greek = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&col), bytes_const("ΟΔΟΣ".as_bytes())],
+        )
+        .unwrap();
+        let (rem_eq, skip, set) =
+            helper.extract_col(&ctx, &schema, &names, vec![eq_greek], "table_name", true);
+        assert!(rem_eq.is_empty());
+        assert!(!skip);
+        assert!(set.contains("οδοσ"), "got {set:?}");
+        assert!(
+            !set.contains("οδος"),
+            "must not use Rust final-sigma lowercase"
+        );
     }
 }

@@ -29,13 +29,39 @@ use tidb_parser::gocharset;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::{FieldType, UnspecifiedLength};
 
-use crate::autoid::{Allocators, InformationSchemaDBID};
+use crate::autoid::{Allocators, AutoRandomRangeBitsDefault, InformationSchemaDBID};
 use crate::builder::Factory;
-use crate::metadef::InformationSchemaName;
+use crate::metadef::{InformationSchemaName, is_mem_or_sys_db};
 use crate::table::{
     CachedTable, ClusterTable, ColumnRef, IndexRef, PartitionedTable, PhysicalTable, Table,
     TableRef, Type, VirtualTable, column,
 };
+
+/// TableSchemata is the string constant of infoschema table.
+pub const TableSchemata: &str = "SCHEMATA";
+/// TableTables is the string constant of infoschema table.
+pub const TableTables: &str = "TABLES";
+/// TableColumns is the string constant of infoschema table.
+pub const TableColumns: &str = "COLUMNS";
+/// TableStatistics is the string constant of infoschema table.
+pub const TableStatistics: &str = "STATISTICS";
+/// TablePartitions is the string constant of infoschema table.
+pub const TablePartitions: &str = "PARTITIONS";
+/// TableKeyColumn is the string constant of KEY_COLUMN_USAGE.
+pub const TableKeyColumn: &str = "KEY_COLUMN_USAGE";
+/// TableReferConst is the string constant of REFERENTIAL_CONSTRAINTS.
+pub const TableReferConst: &str = "REFERENTIAL_CONSTRAINTS";
+/// TableTiDBIndexes is the string constant of infoschema table.
+pub const TableTiDBIndexes: &str = "TIDB_INDEXES";
+
+/// PrimaryKeyType is the string constant of PRIMARY KEY.
+pub const PrimaryKeyType: &str = "PRIMARY KEY";
+/// PrimaryConstraint is the string constant of PRIMARY.
+pub const PrimaryConstraint: &str = "PRIMARY";
+/// UniqueKeyType is the string constant of UNIQUE.
+pub const UniqueKeyType: &str = "UNIQUE";
+/// ForeignKeyType is the string constant of Foreign Key.
+pub const ForeignKeyType: &str = "FOREIGN KEY";
 
 /// TableClusterInfo is the string constant of cluster info memory table.
 pub const TableClusterInfo: &str = "CLUSTER_INFO";
@@ -76,6 +102,14 @@ pub const TableTiDBIndexUsage: &str = "TIDB_INDEX_USAGE";
 
 /// The IDs of the defined tables (Go `tableIDMap`, the entries of the tables defined here).
 const TABLE_ID_MAP: &[(&str, i64)] = &[
+    (TableSchemata, InformationSchemaDBID + 1),
+    (TableTables, InformationSchemaDBID + 2),
+    (TableColumns, InformationSchemaDBID + 3),
+    (TableStatistics, InformationSchemaDBID + 5),
+    (TablePartitions, InformationSchemaDBID + 11),
+    (TableKeyColumn, InformationSchemaDBID + 12),
+    (TableReferConst, InformationSchemaDBID + 13),
+    (TableTiDBIndexes, InformationSchemaDBID + 34),
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
     (TableClusterLoad, InformationSchemaDBID + 44),
@@ -795,12 +829,302 @@ fn table_deadlocks_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `schemataCols` (`pkg/infoschema/tables.go:433-440`).
+fn schemata_cols() -> Vec<columnInfo> {
+    vec![
+        col("CATALOG_NAME", mysql::TypeVarchar, 512),
+        col("SCHEMA_NAME", mysql::TypeVarchar, 64),
+        col("DEFAULT_CHARACTER_SET_NAME", mysql::TypeVarchar, 64),
+        col("DEFAULT_COLLATION_NAME", mysql::TypeVarchar, 32),
+        col("SQL_PATH", mysql::TypeVarchar, 512),
+        col("TIDB_PLACEMENT_POLICY_NAME", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tablesCols` (`pkg/infoschema/tables.go:442-470`, 27 columns incl. `TIDB_TABLE_MODE` and `TIDB_AFFINITY`).
+fn tables_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_CATALOG", mysql::TypeVarchar, 512),
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_TYPE", mysql::TypeVarchar, 64),
+        col("ENGINE", mysql::TypeVarchar, 64),
+        col("VERSION", mysql::TypeLonglong, 21),
+        col("ROW_FORMAT", mysql::TypeVarchar, 10),
+        col("TABLE_ROWS", mysql::TypeLonglong, 21),
+        col("AVG_ROW_LENGTH", mysql::TypeLonglong, 21),
+        col("DATA_LENGTH", mysql::TypeLonglong, 21),
+        col("MAX_DATA_LENGTH", mysql::TypeLonglong, 21),
+        col("INDEX_LENGTH", mysql::TypeLonglong, 21),
+        col("DATA_FREE", mysql::TypeLonglong, 21),
+        col("AUTO_INCREMENT", mysql::TypeLonglong, 21),
+        col("CREATE_TIME", mysql::TypeDatetime, 19),
+        col("UPDATE_TIME", mysql::TypeDatetime, 19),
+        col("CHECK_TIME", mysql::TypeDatetime, 19),
+        columnInfo {
+            deflt: AnyValue::Value(tidb_base::gostd::json::Value::String(
+                mysql::DefaultCollationName.to_owned(),
+            )),
+            ..col("TABLE_COLLATION", mysql::TypeVarchar, 32)
+        },
+        col("CHECKSUM", mysql::TypeLonglong, 21),
+        col("CREATE_OPTIONS", mysql::TypeVarchar, 255),
+        col("TABLE_COMMENT", mysql::TypeVarchar, 2048),
+        col("TIDB_TABLE_ID", mysql::TypeLonglong, 21),
+        col("TIDB_ROW_ID_SHARDING_INFO", mysql::TypeVarchar, 255),
+        col("TIDB_PK_TYPE", mysql::TypeVarchar, 64),
+        col("TIDB_PLACEMENT_POLICY_NAME", mysql::TypeVarchar, 64),
+        col("TIDB_TABLE_MODE", mysql::TypeVarchar, 16),
+        col("TIDB_AFFINITY", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// `columnsCols` (`pkg/infoschema/tables.go:473-495`, 21 columns).
+fn columns_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_CATALOG", mysql::TypeVarchar, 512),
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("COLUMN_NAME", mysql::TypeVarchar, 64),
+        col("ORDINAL_POSITION", mysql::TypeLonglong, 21),
+        col("COLUMN_DEFAULT", mysql::TypeBlob, 196606),
+        col("IS_NULLABLE", mysql::TypeVarchar, 3),
+        col("DATA_TYPE", mysql::TypeVarchar, 64),
+        col("CHARACTER_MAXIMUM_LENGTH", mysql::TypeLonglong, 21),
+        col("CHARACTER_OCTET_LENGTH", mysql::TypeLonglong, 21),
+        col("NUMERIC_PRECISION", mysql::TypeLonglong, 21),
+        col("NUMERIC_SCALE", mysql::TypeLonglong, 21),
+        col("DATETIME_PRECISION", mysql::TypeLonglong, 21),
+        col("CHARACTER_SET_NAME", mysql::TypeVarchar, 32),
+        col("COLLATION_NAME", mysql::TypeVarchar, 32),
+        col("COLUMN_TYPE", mysql::TypeBlob, 196606),
+        col("COLUMN_KEY", mysql::TypeVarchar, 3),
+        col("EXTRA", mysql::TypeVarchar, 45),
+        col("PRIVILEGES", mysql::TypeVarchar, 80),
+        col("COLUMN_COMMENT", mysql::TypeVarchar, 1024),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("GENERATION_EXPRESSION", mysql::TypeBlob, 589779)
+        },
+    ]
+}
+
+/// `statisticsCols` (`pkg/infoschema/tables.go:504-523`, 18 columns).
+fn statistics_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_CATALOG", mysql::TypeVarchar, 512),
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("NON_UNIQUE", mysql::TypeVarchar, 1),
+        col("INDEX_SCHEMA", mysql::TypeVarchar, 64),
+        col("INDEX_NAME", mysql::TypeVarchar, 64),
+        col("SEQ_IN_INDEX", mysql::TypeLonglong, 2),
+        col("COLUMN_NAME", mysql::TypeVarchar, 21),
+        col("COLLATION", mysql::TypeVarchar, 1),
+        col("CARDINALITY", mysql::TypeLonglong, 21),
+        col("SUB_PART", mysql::TypeLonglong, 3),
+        col("PACKED", mysql::TypeVarchar, 10),
+        col("NULLABLE", mysql::TypeVarchar, 3),
+        col("INDEX_TYPE", mysql::TypeVarchar, 16),
+        col("COMMENT", mysql::TypeVarchar, 16),
+        col("INDEX_COMMENT", mysql::TypeVarchar, 1024),
+        col("IS_VISIBLE", mysql::TypeVarchar, 3),
+        col("Expression", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `keyColumnUsageCols` (`pkg/infoschema/tables.go:563-576`, 12 columns).
+fn key_column_usage_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLUMN_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ORDINAL_POSITION", mysql::TypeLonglong, 10)
+        },
+        col("POSITION_IN_UNIQUE_CONSTRAINT", mysql::TypeLonglong, 10),
+        col("REFERENCED_TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("REFERENCED_TABLE_NAME", mysql::TypeVarchar, 64),
+        col("REFERENCED_COLUMN_NAME", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `referConstCols` (`pkg/infoschema/tables.go:579-591`, 11 columns).
+fn refer_const_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("UNIQUE_CONSTRAINT_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("UNIQUE_CONSTRAINT_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        col("UNIQUE_CONSTRAINT_NAME", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MATCH_OPTION", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("UPDATE_RULE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DELETE_RULE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("REFERENCED_TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+    ]
+}
+
+/// `partitionsCols` (`pkg/infoschema/tables.go:615-644`, 28 columns).
+fn partitions_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_CATALOG", mysql::TypeVarchar, 512),
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("PARTITION_NAME", mysql::TypeVarchar, 64),
+        col("SUBPARTITION_NAME", mysql::TypeVarchar, 64),
+        col("PARTITION_ORDINAL_POSITION", mysql::TypeLonglong, 21),
+        col("SUBPARTITION_ORDINAL_POSITION", mysql::TypeLonglong, 21),
+        col("PARTITION_METHOD", mysql::TypeVarchar, 18),
+        col("SUBPARTITION_METHOD", mysql::TypeVarchar, 12),
+        col(
+            "PARTITION_EXPRESSION",
+            mysql::TypeLongBlob,
+            UnspecifiedLength,
+        ),
+        col(
+            "SUBPARTITION_EXPRESSION",
+            mysql::TypeLongBlob,
+            UnspecifiedLength,
+        ),
+        col(
+            "PARTITION_DESCRIPTION",
+            mysql::TypeLongBlob,
+            UnspecifiedLength,
+        ),
+        col("TABLE_ROWS", mysql::TypeLonglong, 21),
+        col("AVG_ROW_LENGTH", mysql::TypeLonglong, 21),
+        col("DATA_LENGTH", mysql::TypeLonglong, 21),
+        col("MAX_DATA_LENGTH", mysql::TypeLonglong, 21),
+        col("INDEX_LENGTH", mysql::TypeLonglong, 21),
+        col("DATA_FREE", mysql::TypeLonglong, 21),
+        col("CREATE_TIME", mysql::TypeDatetime, 0),
+        col("UPDATE_TIME", mysql::TypeDatetime, 0),
+        col("CHECK_TIME", mysql::TypeDatetime, 0),
+        col("CHECKSUM", mysql::TypeLonglong, 21),
+        col("PARTITION_COMMENT", mysql::TypeVarchar, 80),
+        col("NODEGROUP", mysql::TypeVarchar, 12),
+        col("TABLESPACE_NAME", mysql::TypeVarchar, 64),
+        col("TIDB_PARTITION_ID", mysql::TypeLonglong, 21),
+        col("TIDB_PLACEMENT_POLICY_NAME", mysql::TypeVarchar, 64),
+        col("TIDB_AFFINITY", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// `tableTiDBIndexesCols` (`pkg/infoschema/tables.go:875-890`, 14 columns incl. `PREDICATE`).
+fn table_tidb_indexes_cols() -> Vec<columnInfo> {
+    vec![
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("NON_UNIQUE", mysql::TypeLonglong, 21),
+        col("KEY_NAME", mysql::TypeVarchar, 64),
+        col("SEQ_IN_INDEX", mysql::TypeLonglong, 21),
+        col("COLUMN_NAME", mysql::TypeVarchar, 64),
+        col("SUB_PART", mysql::TypeLonglong, 21),
+        col("INDEX_COMMENT", mysql::TypeVarchar, 1024),
+        col("Expression", mysql::TypeVarchar, 64),
+        col("INDEX_ID", mysql::TypeLonglong, 21),
+        col("IS_VISIBLE", mysql::TypeVarchar, 64),
+        col("CLUSTERED", mysql::TypeVarchar, 64),
+        col("IS_GLOBAL", mysql::TypeLonglong, 21),
+        col("PREDICATE", mysql::TypeVarchar, 1024),
+    ]
+}
+
+/// GetShardingInfo returns a nil or string value representing the sharding information of the table.
+/// `None` indicates sharding info is not suitable (e.g. view or system/memory DB).
+// go: GetShardingInfo L1
+pub fn get_sharding_info(db_info: &CIStr, table_info: Option<&TableInfo>) -> Option<String> {
+    let table_info = table_info?;
+    if table_info.is_view() || is_mem_or_sys_db(&db_info.l) {
+        return None;
+    }
+    let mut sharding_info = "NOT_SHARDED".to_owned();
+    if table_info.contains_auto_random_bits() {
+        sharding_info = format!("PK_AUTO_RANDOM_BITS={}", table_info.auto_random_bits);
+        let range_bits = table_info.auto_random_range_bits;
+        if range_bits != 0 && range_bits != AutoRandomRangeBitsDefault as u64 {
+            sharding_info = format!("{sharding_info}, RANGE BITS={range_bits}");
+        }
+    } else if table_info.shard_row_id_bits > 0 {
+        sharding_info = format!("SHARD_BITS={}", table_info.shard_row_id_bits);
+    } else if table_info.pk_is_handle {
+        sharding_info = "NOT_SHARDED(PK_IS_HANDLE)".to_owned();
+    }
+    Some(sharding_info)
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
 pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>> =
     LazyLock::new(|| {
         let mut m = vec![
+            (TableSchemata, schemata_cols()),
+            (TableTables, tables_cols()),
+            (TableColumns, columns_cols()),
+            (TableStatistics, statistics_cols()),
+            (TablePartitions, partitions_cols()),
+            (TableKeyColumn, key_column_usage_cols()),
+            (TableReferConst, refer_const_cols()),
+            (TableTiDBIndexes, table_tidb_indexes_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
             (TableClusterLog, table_cluster_log_cols()),
@@ -1256,10 +1580,83 @@ mod tests {
         let ids: Vec<i64> = t.meta().columns.iter().flatten().map(|c| c.id).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
         assert!(t.type_().is_virtual_table());
+        // Core 8 tables (D12.13 IS1) are registered; still-unported tables like `views` remain absent.
+        let tbls = is
+            .table_by_name_resident(&db, &CIStr::new("tables"))
+            .unwrap()
+            .expect("TABLES is defined");
+        assert_eq!(tbls.meta().id, InformationSchemaDBID + 2);
+        assert_eq!(tbls.cols().len(), 27);
         assert!(
-            is.table_by_name_resident(&db, &CIStr::new("tables"))
+            is.table_by_name_resident(&db, &CIStr::new("views"))
                 .map(|t| t.is_none())
                 .unwrap_or(true)
+        );
+    }
+
+    #[test]
+    fn core8_tables_meta_and_sharding_info_match_go() {
+        let expected = [
+            (TableSchemata, InformationSchemaDBID + 1, 6usize),
+            (TableTables, InformationSchemaDBID + 2, 27),
+            (TableColumns, InformationSchemaDBID + 3, 21),
+            (TableStatistics, InformationSchemaDBID + 5, 18),
+            (TablePartitions, InformationSchemaDBID + 11, 28),
+            (TableKeyColumn, InformationSchemaDBID + 12, 12),
+            (TableReferConst, InformationSchemaDBID + 13, 11),
+            (TableTiDBIndexes, InformationSchemaDBID + 34, 14),
+        ];
+        for (name, id, ncols) in expected {
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .1;
+            assert_eq!(cols.len(), ncols, "{name} col count");
+            assert_eq!(table_id(name), Some(id), "{name} table id");
+            let mut meta = build_table_meta(name, cols);
+            meta.id = id;
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert!(tbl.type_().is_virtual_table());
+            assert_eq!(tbl.cols().len(), ncols);
+        }
+        // Verify TABLES last 2 columns (TIDB_TABLE_MODE, TIDB_AFFINITY) & TIDB_INDEXES PREDICATE.
+        let tcols = tables_cols();
+        assert_eq!(tcols[25].name, "TIDB_TABLE_MODE");
+        assert_eq!(tcols[26].name, "TIDB_AFFINITY");
+        assert_eq!(table_tidb_indexes_cols()[13].name, "PREDICATE");
+
+        // Verify GetShardingInfo matches Go.
+        let db_user = CIStr::new("test");
+        let db_sys = CIStr::new("information_schema");
+        let mut ti = TableInfo::default();
+        assert_eq!(get_sharding_info(&db_user, None), None);
+        assert_eq!(get_sharding_info(&db_sys, Some(&ti)), None);
+        assert_eq!(
+            get_sharding_info(&db_user, Some(&ti)),
+            Some("NOT_SHARDED".to_owned())
+        );
+        ti.pk_is_handle = true;
+        assert_eq!(
+            get_sharding_info(&db_user, Some(&ti)),
+            Some("NOT_SHARDED(PK_IS_HANDLE)".to_owned())
+        );
+        ti.shard_row_id_bits = 4;
+        assert_eq!(
+            get_sharding_info(&db_user, Some(&ti)),
+            Some("SHARD_BITS=4".to_owned())
+        );
+        ti.auto_random_bits = 5;
+        ti.auto_random_range_bits = 64;
+        assert_eq!(
+            get_sharding_info(&db_user, Some(&ti)),
+            Some("PK_AUTO_RANDOM_BITS=5".to_owned())
+        );
+        ti.auto_random_range_bits = 48;
+        assert_eq!(
+            get_sharding_info(&db_user, Some(&ti)),
+            Some("PK_AUTO_RANDOM_BITS=5, RANGE BITS=48".to_owned())
         );
     }
 
@@ -1294,9 +1691,12 @@ mod tests {
             unported_count,
             ALL_GO_INFORMATION_SCHEMA_TABLES.len() - TABLE_NAME_TO_COLUMNS.len()
         );
-        assert!(is_unported_information_schema_table("COLUMNS"));
-        assert!(is_unported_information_schema_table("tables"));
-        assert!(is_unported_information_schema_table("key_column_usage"));
+        assert!(is_unported_information_schema_table("VIEWS"));
+        assert!(is_unported_information_schema_table("sequences"));
+        assert!(is_unported_information_schema_table("table_constraints"));
+        assert!(!is_unported_information_schema_table("COLUMNS"));
+        assert!(!is_unported_information_schema_table("tables"));
+        assert!(!is_unported_information_schema_table("key_column_usage"));
         assert!(!is_unported_information_schema_table("deadlocks"));
         assert!(!is_unported_information_schema_table("cluster_deadlocks"));
         assert!(!is_unported_information_schema_table("no_such_table"));

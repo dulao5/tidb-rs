@@ -4228,20 +4228,9 @@ fn is_am_or_pm(
 }
 
 /// `strings.ToLower` of a Go string (bytes).
-// go-std: strings.ToLower L1
+// glue: delegates to tidb_base::gostd::to_lower_bytes
 fn to_lower_go(s: &[u8]) -> Vec<u8> {
-    if s.is_ascii() {
-        return s.to_ascii_lowercase();
-    }
-    let mut out = Vec::with_capacity(s.len());
-    let mut rest = s;
-    while !rest.is_empty() {
-        let (r, n) = decode_rune(rest);
-        let r = r.unwrap_or(char::REPLACEMENT_CHARACTER);
-        write_rune(&mut out, tidb_base::gostd::to_lower_rune(r));
-        rest = &rest[n..];
-    }
-    out
+    tidb_base::gostd::to_lower_bytes(s)
 }
 
 // go: dayOfMonthNumeric L1
