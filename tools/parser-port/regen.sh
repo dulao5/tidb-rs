@@ -50,7 +50,7 @@ echo "source: $PARSER_PORT_SOURCE ($P)"
 
 $PY "$HERE/convert_typed.py" "$P/parser.y" "$CRATE/grammar/tidb_typed.y" \
   "$CRATE/src/gen_types.rs" "$CRATE/grammar/typed_report.json" >/dev/null
-$PY "$HERE/gen_keywords.py" "$P/misc.go" "$CRATE/src/keywords_gen.rs"
+$PY "$HERE/gen_keywords.py" "$P/misc.go" "$CRATE/src/keywords_gen.rs" "$P/keywords.go"
 $PY "$HERE/gen_charset.py" "$P/charset/charset.go" "$CRATE/src/charset_gen.rs"
 $PY "$HERE/extract_tests.py" "$P/parser_test.go" "$CRATE/tests/data/all_cases.jsonl"
 echo "regenerated grammar, gen_types.rs, keywords_gen.rs, charset_gen.rs and the test corpus"

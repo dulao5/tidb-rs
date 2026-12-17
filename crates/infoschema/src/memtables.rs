@@ -65,6 +65,8 @@ pub const TableEngines: &str = "ENGINES";
 pub const TableCollationCharacterSetApplicability: &str = "COLLATION_CHARACTER_SET_APPLICABILITY";
 /// TableVariablesInfo is the string constant of variables_info table.
 pub const TableVariablesInfo: &str = "VARIABLES_INFO";
+/// TableKeywords is the list of keywords.
+pub const TableKeywords: &str = "KEYWORDS";
 
 /// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
 pub const CatalogVal: &str = "def";
@@ -154,6 +156,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         InformationSchemaDBID + 73,
     ),
     (TableVariablesInfo, InformationSchemaDBID + 82),
+    (TableKeywords, InformationSchemaDBID + 92),
 ];
 
 /// The ID of the memory table `name` (Go `tableIDMap[name]`).
@@ -1245,6 +1248,15 @@ fn table_variables_info_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableKeywords` (`pkg/infoschema/tables.go:1733-1736`).
+// glue: Go slice literal tableKeywords
+fn table_keywords_cols() -> Vec<columnInfo> {
+    vec![
+        col("WORD", mysql::TypeVarchar, 128),
+        col("RESERVED", mysql::TypeLong, 11),
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1280,6 +1292,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             ),
             (TableDeadlocks, table_deadlocks_cols()),
             (TableVariablesInfo, table_variables_info_cols()),
+            (TableKeywords, table_keywords_cols()),
         ];
         crate::cluster::init(&mut m);
         m

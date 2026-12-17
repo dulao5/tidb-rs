@@ -21,8 +21,8 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
     TableCharacterSets, TableCollationCharacterSetApplicability, TableCollations, TableColumns,
-    TableEngines, TableKeyColumn, TablePartitions, TableProfiling, TableReferConst, TableSchemata,
-    TableStatistics, TableTables, TableTiDBIndexes, TableVariablesInfo,
+    TableEngines, TableKeyColumn, TableKeywords, TablePartitions, TableProfiling, TableReferConst,
+    TableSchemata, TableStatistics, TableTables, TableTiDBIndexes, TableVariablesInfo,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -80,6 +80,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableCollationCharacterSetApplicability
             | TableProfiling
             | TableVariablesInfo
+            | TableKeywords
     )
 }
 
