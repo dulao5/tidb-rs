@@ -7,6 +7,9 @@
 pub mod lfu;
 pub mod mapcache;
 pub mod metrics;
+pub mod stats_table_row_cache;
+
+pub use stats_table_row_cache::{StatsTableRowCache, TableHistID};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};

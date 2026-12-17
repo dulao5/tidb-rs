@@ -19,7 +19,8 @@ use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
-    TableKeyColumn, TableReferConst, TableSchemata, TableStatistics, TableTiDBIndexes,
+    TableKeyColumn, TablePartitions, TableReferConst, TableSchemata, TableStatistics, TableTables,
+    TableTiDBIndexes,
 };
 use tidb_model::TableInfo;
 use tidb_planner::PhysicalPlan;
@@ -53,12 +54,18 @@ pub struct MemTableReaderExec {
     // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
 }
 
-/// Whether `table_name_o` is served by `MemTableRetriever` in `IS2`.
+/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3`).
 // glue: dispatch table check in executorBuilder.buildMemTable
 fn is_ported_infoschema_table(table_name_o: &str) -> bool {
     matches!(
         table_name_o,
-        TableSchemata | TableStatistics | TableTiDBIndexes | TableKeyColumn | TableReferConst
+        TableSchemata
+            | TableTables
+            | TableStatistics
+            | TablePartitions
+            | TableTiDBIndexes
+            | TableKeyColumn
+            | TableReferConst
     )
 }
 
@@ -102,6 +109,11 @@ pub async fn build_mem_table(
             .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
         let plan_ctx = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars();
+        let time_zone = vars
+            .time_zone
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(tidb_base::gostd::time::local);
         let retriever = Retriever::MemTable(MemTableRetriever::new(
             Arc::clone(&v.table),
             v.columns.clone(),
@@ -109,6 +121,8 @@ pub async fn build_mem_table(
             is,
             plan_ctx.privilege_manager,
             vars.active_roles.clone(),
+            plan_ctx.stats_handle,
+            time_zone,
         ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
