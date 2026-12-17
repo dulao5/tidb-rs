@@ -25,6 +25,7 @@ pub mod indexmerge_unfinished_path;
 pub mod initialize;
 pub mod joinorder;
 pub mod logical_plan_builder;
+pub mod memtable_infoschema_extractor;
 pub mod memtable_predicate_extractor;
 pub mod optimizer;
 pub mod partidx;

@@ -104,7 +104,7 @@ impl LogicalPlan for LogicalMemTable {
         };
         use tidb_infoschema::memtables::{
             TableDeadlocks, TableSlowQuery, TableStatementsSummary, TableStatementsSummaryHistory,
-            TableTiDBTrx,
+            TableTables, TableTiDBTrx,
         };
         let prunable = [
             TableStatementsSummary,
@@ -118,7 +118,7 @@ impl LogicalPlan for LogicalMemTable {
             "DATA_LOCK_WAITS", // infoschema.TableDataLockWaits (not defined yet)
             TableDeadlocks,
             ClusterTableDeadlocks,
-            "TABLES", // infoschema.TableTables (not defined yet)
+            TableTables,
         ];
         if !prunable.contains(&self.table_info.name.o.as_str()) {
             return Ok(this);

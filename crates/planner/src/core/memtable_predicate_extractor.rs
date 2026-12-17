@@ -310,25 +310,24 @@ impl ExtractHelper {
         (String::new(), Vec::new())
     }
 
-    /// merges two string slices into one. If a value is in both slices, it will only be
-    /// stored once. `None` is Go's nil set (a datum that is not a string).
+    /// merges two byte-string sets into one (`set.StringSet` in Go holds arbitrary bytes).
+    /// `None` is Go's nil set (a datum that is not a string).
     // go: extractHelper.merge L1
     fn merge(
         &self,
-        lhs: &BTreeSet<String>,
+        lhs: &BTreeSet<Vec<u8>>,
         datums: &[Datum],
         to_lower: bool,
-    ) -> Option<BTreeSet<String>> {
+    ) -> Option<BTreeSet<Vec<u8>>> {
         let mut tmp_node_types = BTreeSet::new();
         for datum in datums {
             let Ok(raw) = datum.to_string() else {
                 return None;
             };
             let s = if to_lower {
-                String::from_utf8(tidb_base::gostd::to_lower_bytes(&raw))
-                    .expect("gostd::to_lower_bytes always yields valid UTF-8")
+                tidb_base::gostd::to_lower_bytes(&raw)
             } else {
-                String::from_utf8_lossy(&raw).into_owned()
+                raw
             };
             tmp_node_types.insert(s);
         }
@@ -349,7 +348,7 @@ impl ExtractHelper {
         predicates: Vec<ExprRef>,
         extract_col_name: &str,
         value_to_lower: bool,
-    ) -> (Vec<ExprRef>, bool, BTreeSet<String>) {
+    ) -> (Vec<ExprRef>, bool, BTreeSet<Vec<u8>>) {
         let mut remained = Vec::with_capacity(predicates.len());
         let mut result = BTreeSet::new();
         let mut skip_request = false;
@@ -628,7 +627,7 @@ pub struct StatementsSummaryExtractor {
     /// Digests represents digest applied to, and we should apply all digest if there is no
     /// digest specified (`None` is Go's nil set).
     /// e.g: SELECT * FROM STATEMENTS_SUMMARY WHERE digest='8019af26debae8aa7642c501dbc43212417b3fb14e6aec779f709976b7e521be'
-    pub digests: Option<BTreeSet<String>>,
+    pub digests: Option<BTreeSet<Vec<u8>>>,
     // CoarseTimeRange: only a boundary (module doc), so never set.
 }
 
@@ -669,9 +668,13 @@ impl MemTablePredicateExtractor for StatementsSummaryExtractor {
         if let Some(digests) = &self.digests
             && !digests.is_empty()
         {
+            let as_strs: BTreeSet<String> = digests
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
             buf.push_str(&format!(
                 "digests: [{}], ",
-                extract_string_from_string_set(digests)
+                extract_string_from_string_set(&as_strs)
             ));
         }
         // e.CoarseTimeRange != nil: never (module doc).
@@ -925,10 +928,38 @@ mod tests {
             helper.extract_col(&ctx, &schema, &names, vec![eq_greek], "table_name", true);
         assert!(rem_eq.is_empty());
         assert!(!skip);
-        assert!(set.contains("οδοσ"), "got {set:?}");
+        assert!(set.contains("οδοσ".as_bytes()), "got {set:?}");
         assert!(
-            !set.contains("οδος"),
+            !set.contains("οδος".as_bytes()),
             "must not use Rust final-sigma lowercase"
         );
+
+        // Non-UTF-8 `extract_col(..., false)` must keep distinct raw bytes so conflicting
+        // constants (`x'ff' AND x'fe'`) intersect to empty (`skip_request = true`) instead of
+        // colliding via U+FFFD lossy conversion.
+        let eq_ff = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&col), bytes_const(b"\xff")],
+        )
+        .unwrap();
+        let eq_fe = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![col, bytes_const(b"\xfe")],
+        )
+        .unwrap();
+        let (_, skip_raw, set_raw) = helper.extract_col(
+            &ctx,
+            &schema,
+            &names,
+            vec![eq_ff, eq_fe],
+            "table_name",
+            false,
+        );
+        assert!(skip_raw, "x'ff' AND x'fe' must conflict -> skip_request");
+        assert!(set_raw.is_empty());
     }
 }
