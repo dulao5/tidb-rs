@@ -77,7 +77,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go-part: executorBuilder.buildMemTable
+// go: executorBuilder.buildMemTable L2 (8 core INFORMATION_SCHEMA tables and statements_summary implemented; remaining memory tables blocked-by:D12.13)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
