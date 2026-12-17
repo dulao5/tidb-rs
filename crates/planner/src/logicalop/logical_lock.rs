@@ -2,8 +2,9 @@
 //!
 //! `LogicalLock`: represents a `SELECT ... FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE`
 //! locking read operator (block D09.14). Built during `PlanBuilder::build_select` (including
-//! `PREPARE` metadata generation); physicalization (`exhaustPhysicalPlans4LogicalLock`) stays
-//! blocked on the read-only node so `EXECUTE` returns `1235` outside a read-only transaction.
+//! `PREPARE` metadata generation); physicalization (`exhaustPhysicalPlans4LogicalLock`) is the
+//! write path (block X) on the read-only node, so `EXECUTE` returns `1235` outside a read-only
+//! transaction.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,7 +131,16 @@ impl LogicalPlan for LogicalLock {
     }
 
     /// ExhaustPhysicalPlans implements base.LogicalPlan.<14th> interface.
-    // glue: stub of LogicalLock.ExhaustPhysicalPlans, blocked-by:D09.14 (SELECT ... FOR UPDATE / FOR SHARE physical lock operator on read-only node)
+    ///
+    /// The write path: Go always builds the `PhysicalLock` (exhaust_physical_plans.go:3170-3184)
+    /// and its `SelectLockExec` collects the row keys and locks them in the transaction
+    /// (executor/select.go:243-290, `doLockKeys`), i.e. pessimistic locks / lock records written
+    /// to TiKV; `FOR SHARE` in noop mode goes the same way (preprocess.go:1195-1230). The
+    /// read-only node never runs a locking read: the router rejects the locking clause before
+    /// the new stack, and inside a read-only transaction it is 1792
+    /// (`validate_statement_in_txn`); only `EXECUTE` of a prepared locking read and a locking
+    /// derived table or view reach this boundary.
+    // glue: stub of LogicalLock.ExhaustPhysicalPlans, blocked-by:X (write path: the PhysicalLock / SelectLockExec of SELECT ... FOR UPDATE / FOR SHARE locks keys in the transaction)
     fn exhaust_physical_plans(
         &mut self,
         _ctx: &mut PlanCtx<'_>,
@@ -138,8 +148,8 @@ impl LogicalPlan for LogicalLock {
         _prop: &PhysicalProperty,
     ) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
         Err(blocked(
-            "D09.14",
-            "exhaustPhysicalPlans4LogicalLock (SELECT ... FOR UPDATE / FOR SHARE)",
+            "X",
+            "exhaustPhysicalPlans4LogicalLock (SELECT ... FOR UPDATE / FOR SHARE, write path)",
         ))
     }
 }

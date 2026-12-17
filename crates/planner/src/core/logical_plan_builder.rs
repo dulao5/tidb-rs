@@ -8281,7 +8281,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// [`Self::build_data_source_from_view`]. Boundary stubs (spec §5): CTE names (D09.5),
     /// memory tables (D10.11), partitioned tables (D09.12), virtual generated columns (part 2),
     /// table samples (D02.2) and the union scan of a table the transaction wrote, of a local
-    /// temporary table or of a cached table (`LogicalUnionScan`, D09.14). The statement's tables
+    /// temporary table or of a cached table (`LogicalUnionScan`, D06.4 part 2). The statement's tables
     /// are read through the InfoSchema lookup ([`PlanBuilder::is`]).
     // go: PlanBuilder.buildDataSource L2 (CTEs, memory tables, partitions, virtual generated columns, samples and union scans are boundary stubs)
     pub fn build_data_source(
@@ -8304,7 +8304,7 @@ impl<'ast> PlanBuilder<'ast> {
         // is := b.is
         // Note: when `!self.building_view_stack.is_empty()`, Go detaches local temporary tables
         // (`temptable.DetachLocalTemporaryTableInfoSchema(is)`, logical_plan_builder.go:5088-5093).
-        // Local temporary tables are not yet ported in tidb-rs (`blocked-by:D09.14`); wire
+        // Local temporary tables are not yet ported in tidb-rs (D06.4 part 2); wire
         // detachment here when they land.
         let Some(is) = self.is.clone() else {
             // glue: blocked-by:D05.4 (the statement's InfoSchema, PlanBuilder.Init)
@@ -8759,10 +8759,17 @@ impl<'ast> PlanBuilder<'ast> {
             || table_info.table_cache_status_type == TableCacheStatusEnable
         {
             // us := logicalop.LogicalUnionScan{HandleCols: handleCols}.Init(...)
-            // glue: blocked-by:D09.14 (LogicalUnionScan: the transaction's writes, local temporary tables and cached tables)
+            // (logical_plan_builder.go:5436-5438). Of the three cases only the cached table
+            // reaches here on the read-only node: `dirty` is always false (a transaction that
+            // wrote runs on the PoC, and `table_has_dirty_content` stops at D09.13 without the
+            // answer), and a local temporary table exists only in the session that created it
+            // (CREATE TEMPORARY TABLE, never in the shared InfoSchema; not supported here). The
+            // union scan of cached and local temporary tables (and its reader over the table
+            // cache) is D06.4 part 2 (spec D06.4 tasks "第 2 部分": tables/cache.go, temptable/*).
+            // glue: blocked-by:D06.4 (part 2: LogicalUnionScan over a cached table or a local temporary table; the dirty-transaction case is the write path)
             return Err(blocked(
-                "D09.14",
-                "a union scan (a table the transaction wrote, a local temporary table or a cached table)",
+                "D06.4",
+                "a union scan (a cached table or a local temporary table, part 2)",
             ));
         }
 

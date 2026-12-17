@@ -1021,12 +1021,12 @@ fn every_fallback_point_restores_the_session() {
             "after Compile (derived table: FOR UPDATE lock boundary stub)",
             |s| {
                 // A derived table is built on the new stack (buildResultSetNode); a locking
-                // read (`SELECT ... FOR UPDATE`) stops at buildSelect (D09.14) while the plan
-                // is built, before any executor opens.
+                // read (`SELECT ... FOR UPDATE`, the write path X) stops at the lock operator's
+                // physical plan while the plan is built, before any executor opens.
                 let sql = "SELECT x.c FROM (SELECT c FROM sbtest1 FOR UPDATE) x";
                 let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-                assert_eq!(blocked(&e), Some("D09.14"), "{e:?}");
-                "D09.14"
+                assert_eq!(blocked(&e), Some("X"), "{e:?}");
+                "X"
             },
         ),
         (

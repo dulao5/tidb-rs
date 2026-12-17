@@ -120,11 +120,16 @@ impl LogicalOptRule for UnportedRule {
 
 const GC_SUBSTITUTER: crate::core::rule_generate_column_substitute::GcSubstituter =
     crate::core::rule_generate_column_substitute::GcSubstituter;
-// glue: blocked-by:D09.14 (PushDownSequenceSolver.Optimize: the sequence operator)
-// glue: blocked-by:D09.14 (PushDownSequenceSolver.Name: the sequence operator)
+// The "sequence" of this rule is the MPP shared-CTE operator `LogicalSequence`, not a SQL
+// SEQUENCE object. Go runs the rule only with `FlagPushDownSequence`, whose only setter is
+// `tryToBuildSequence` (logical_plan_builder.go:4709), which returns early unless
+// `tidb_opt_enable_mpp_shared_cte_execution` is on (:4683) and is itself the DEF.MPP stub
+// `PlanBuilder::try_to_build_sequence`; so the flag is never set here.
+// glue: blocked-by:DEF.MPP (PushDownSequenceSolver.Optimize: the MPP shared-CTE LogicalSequence)
+// glue: blocked-by:DEF.MPP (PushDownSequenceSolver.Name: the MPP shared-CTE LogicalSequence)
 const PUSH_DOWN_SEQUENCE_SOLVER: UnportedRule = UnportedRule {
     name: "push_down_sequence",
-    block: "D09.14",
+    block: "DEF.MPP",
 };
 // glue: blocked-by:D09.4 (ResolveExpand.Optimize: GROUP BY ... WITH ROLLUP: the Expand operator)
 // glue: blocked-by:D09.4 (ResolveExpand.Name: the Expand operator)
@@ -1505,8 +1510,8 @@ fn rewrite_avoid_column_evaluator_for_proj_below_union(p: &mut PhysicalPlanRef) 
 
 /// eliminateUnionScanAndLock set lock property for PointGet and BatchPointGet and eliminates UnionScan and Lock.
 ///
-/// `PhysicalLock` and `PhysicalUnionScan` are not ported (the lock operator D09.14, the
-/// union scan of dirty transactions): with neither a lock nor a union scan in the plan, Go
+/// `PhysicalLock` and `PhysicalUnionScan` are not ported (the locking read, write path X; the
+/// union scan of cached / local temporary tables, D06.4 part 2): with neither a lock nor a union scan in the plan, Go
 /// returns the plan unchanged.
 // go: eliminateUnionScanAndLock L2 (the Lock / UnionScan arms come with those operators)
 fn eliminate_union_scan_and_lock(
