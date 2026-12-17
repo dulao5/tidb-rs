@@ -122,6 +122,31 @@ impl MockIS {
     }
 }
 
+impl tidb_sessionctx::context::DomainAccessor for MockIS {
+    fn latest_schema_version(&self) -> Option<i64> {
+        Some(1)
+    }
+    fn latest_table_by_id_resident(&self, id: i64) -> tidb_sessionctx::context::LatestTableLookup {
+        match self.by_id.get(&id) {
+            Some(t) => tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(t)),
+            None => tidb_sessionctx::context::LatestTableLookup::NotFound,
+        }
+    }
+    fn latest_table_by_name_resident(
+        &self,
+        db: &CIStr,
+        tbl: &CIStr,
+    ) -> tidb_sessionctx::context::LatestTableByNameLookup {
+        if db.l != "test" {
+            return tidb_sessionctx::context::LatestTableByNameLookup::NotFound;
+        }
+        match self.by_name.get(&tbl.l) {
+            Some(t) => tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(t)),
+            None => tidb_sessionctx::context::LatestTableByNameLookup::NotFound,
+        }
+    }
+}
+
 impl InfoSchemaLookup for MockIS {
     fn schema_by_id(&self, id: i64) -> Option<Arc<DBInfo>> {
         (id == 1).then(|| Arc::clone(&self.db))
@@ -166,6 +191,9 @@ fn new_prune_vars() -> SessionVars {
     let mut vars = SessionVars::new(Box::new(NoGlobalVars));
     vars.current_db = "test".to_owned();
     vars.cost_model_version = 2;
+    vars.state
+        .isolation_read_engines
+        .insert(tidb_base::kv::TiKV);
     vars.state.partition_prune_mode = "dynamic".to_owned();
     vars.skip_missing_partition_stats = true;
     vars.stmt_ctx_mut().use_dynamic_prune_mode = true;
@@ -650,6 +678,7 @@ fn exec(op: &str, args: &[Value]) -> Value {
             let expr_ctx = es::new_expr_context(vec![]);
             let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
             ctx.client = Some(Arc::new(MockClient));
+            ctx.domain_accessor = Some(Arc::clone(&is) as _);
             ctx.has_dirty_content = Some(Arc::new(|_| false));
             ctx.domain_info_schema = Some(Arc::clone(&is) as Arc<dyn InfoSchemaLookup>);
 
@@ -663,6 +692,24 @@ fn exec(op: &str, args: &[Value]) -> Value {
                 }
             };
             let mut node = new_node_w(&mut stmts[0]);
+            let (_, pp_res) = tidb_planner::core::preprocess::preprocess(
+                ctx.vars,
+                &mut node,
+                vec![tidb_planner::core::preprocess::with_preprocessor_return(
+                    tidb_planner::core::preprocess::PreprocessorReturn {
+                        info_schema: Some(tidb_planner::core::preprocess::InfoSchemaHandle(
+                            Arc::clone(&is) as Arc<dyn InfoSchemaLookup>,
+                        )),
+                        ..Default::default()
+                    },
+                )],
+            );
+            if let Err(err) = pp_res {
+                return json!({
+                    "err": gs(err.to_string().as_bytes()),
+                    "code": err.code(),
+                });
+            }
             let plan = match optimize_stmt(&mut ctx, &mut node, is.as_ref(), Some(is.as_ref())) {
                 Ok((OptimizedPlan::Physical(p), _)) => p,
                 Ok(_) => panic!("prune_explain: expected Physical plan for {sql}"),
@@ -683,6 +730,62 @@ fn exec(op: &str, args: &[Value]) -> Value {
                 "rows": rows_out,
                 "norm": gs(norm.as_bytes()),
                 "digest": digest.string(),
+            })
+        }
+
+        "partidx_check" => {
+            let meta = tbl_in(&args[0]);
+            let pre_expr_str = args[1].as_str().unwrap();
+            let filter_strs: Vec<&str> = args[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let mut vars = new_prune_vars();
+            let expr_ctx = es::new_expr_context(vec![]);
+            let ctx = PlanCtx::new(&mut vars, expr_ctx);
+            let col_infos: Vec<_> = meta.cols().into_iter().flatten().map(Arc::as_ref).collect();
+            let bctx: Arc<dyn tidb_sessionctx::exprctx::BuildContext> =
+                Arc::clone(&ctx.expr_ctx) as _;
+            let (cols, raw_names) = column_infos_to_columns_and_names(
+                &bctx,
+                &CIStr::new("test"),
+                &meta.name,
+                &col_infos,
+                &meta,
+            )
+            .expect("partidx_check: ColumnInfos2ColumnsAndNames");
+            let names: Vec<Arc<tidb_types::field_name::FieldName>> =
+                raw_names.into_iter().map(Arc::new).collect();
+            let schema = new_schema(cols);
+            let opts =
+                BuildOptions::with_input_schema_and_names(Some(&schema), Some(&names), Some(&meta));
+            let pre_preds = if pre_expr_str.is_empty() {
+                Vec::new()
+            } else {
+                let e = parse_simple_expr(&bctx, pre_expr_str, &opts)
+                    .expect("partidx_check: parse pre expr");
+                split_cnf_items(&e)
+            };
+            let mut filters = Vec::new();
+            for fs in filter_strs {
+                let e =
+                    parse_simple_expr(&bctx, fs, &opts).expect("partidx_check: parse filter expr");
+                for c in split_cnf_items(&e) {
+                    let pushed = tidb_expression::util::push_down_not(ctx.expr_ctx.as_ref(), &c)
+                        .unwrap_or(c);
+                    let norm = tidb_expression::util::eliminate_no_precision_loss_cast(
+                        ctx.expr_ctx.as_ref(),
+                        &pushed,
+                    )
+                    .unwrap_or(pushed);
+                    filters.push(norm);
+                }
+            }
+            json!({
+                "check": tidb_planner::core::partidx::check_constraints(&ctx, &pre_preds, &filters),
+                "always": tidb_planner::core::partidx::always_meet_constraints(&ctx, &pre_preds, &filters),
             })
         }
 

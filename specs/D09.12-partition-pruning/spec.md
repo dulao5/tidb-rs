@@ -314,7 +314,7 @@
 - **与 `D09.14` 及 tracker 登记的兼容性核对**：
   - 已核实 `D09.14` 尚未进入 `data/blocks_done.tsv`（`FD1`–`FD3` 收口的是 `pkg/planner/funcdep` 子集，而非 `D09.14` 整块）；
   - `DataSource.CheckPartialIndexes` 与 `DataSource.CheckPartialIndexByFilters` **已在 `data/part_funcs.tsv` 中归属 `D09.14 / VS1-23`**，因此 `PART5` **不得**在 `part_funcs.tsv` 中重复添加这两行（避免 `parts.py check` 报重复映射）；
-  - `TestBlockCoverage` 向量归属：`partidx` 7 函数（`D09.12`）向量放入 `govec/domains/partition.go`（移除 `partition.go:238,287` 豁免）；`DataSource.CheckPartialIndexes` / `CheckPartialIndexByFilters`（`D09.14`）向量放入已包含 `D09.14` 块的 `govec/domains/logicalrules.go`（同步移除 `govec/domains/logicalrules_exempt.go:39-40`），确保 `TestBlockCoverage` 与 `converge.py --block D09.12` / `--block D09.14` 均 0 报错。
+  - `TestBlockCoverage` 向量归属：`partidx` 7 函数（`D09.12`）、`DataSource.CheckPartialIndexes` / `CheckPartialIndexByFilters`（`D09.14`）以及 `NeedExtraOutputCol`（`D10.2`）/`addExtraPhysTblIDColumn4DS`（`D09.1`）均由 `govec/domains/partition.go` 统一覆盖（`partition.Blocks` 增列 `D09.1`/`D09.14`/`D10.2`，同步移除 `partition.go:238,287`、`logicalrules_exempt.go:39-40`、`findbest_exempt.go:15`、`selectbuild_exempt.go:54` 全部过时豁免；`logicalrules` 域仅运行逻辑规则不跑 `DeriveStats`），确保 `TestBlockCoverage` 与 `converge.py --block D09.12` 均 0 报错。
 
 ### 6.3 `plan_to_pb.rs:309` TiFlash 桩重标与 `D09.12` 81/81 关块
 
@@ -324,7 +324,7 @@
 2. **Tracker 回填与关块（`tidb-rs-tracker` 同名分支 PR）**：
    - 在 `data/block_parts.tsv` 与 `data/part_funcs.tsv` 中补录 **`D09.12 / PART2`**（关联 `#958` + `tracker#241`，登记 57 个动态裁剪函数）与 **`D09.12 / PART5`**（登记 `partidx/check_constraint.go` 7 函数 + Global Index 4 桩消除 + `plan_to_pb` 重标）；
    - 更新 `data/stubs.tsv`（删除 4 条 `D09.12` 桩 + 2 条 `D10.2` 部分索引桩，重标 1 条 `plan_to_pb` 至 `D10.9`，净 **`-6`** 条：`executor -1`、`planner -5`，`230 → 224`）与 `tidb-rs/scripts/stub_ratchet.tsv`（因 `convert_candidates` 含 `:2462` 注释与 `:2463` 调用共 2 行，棘轮行净 **`-7`**：`executor -1` `93→92`、`planner -6` `171→165`，`317 → 310`）；
-   - 清理全部过时 `D09.12` 豁免：移除 `govec/domains/partition.go:238,287`（`partidx`）与 `govec/domains/logicalrules_exempt.go:39-40`（`CheckPartialIndex*`，由 `logicalrules.go` 覆盖）；在 `govec/domains/findbest_exempt.go:15`（`NeedExtraOutputCol`，`D10.2`）与 `govec/domains/selectbuild_exempt.go:54`（`addExtraPhysTblIDColumn4DS`，`D09.1`）中，优先补动态裁剪覆盖向量，若因 mock 限制暂留豁免则改写原因去掉已关闭块名 `D09.12`，确保 `TestBlockCoverage` 0 报错；
+   - 清理全部过时 `D09.12` 豁免：移除 `govec/domains/partition.go:238,287`（`partidx`）、`govec/domains/logicalrules_exempt.go:39-40`（`CheckPartialIndex*`）、`govec/domains/findbest_exempt.go:15`（`NeedExtraOutputCol`，`D10.2`）与 `govec/domains/selectbuild_exempt.go:54`（`addExtraPhysTblIDColumn4DS`，`D09.1`），全部由 `partition.go` 的 `prune_explain` 与 `partidx_check` 向量覆盖，确保 `TestBlockCoverage` 0 报错；
    - 在 `data/blocks_done.tsv` 登记 **`D09.12	64/81`**（64 个函数移植 + 17 个静态模式 `EXC.B` = 81/81 `converge: OK`，0 missing，0 `D09.12` stubs，WIP `-1`），并重新生成 `reports/parts.md` 与 `arm64`/`amd64` 向量。
 
 ### 6.4 `PART5` 验证门禁
@@ -335,8 +335,7 @@
    - `cargo clippy --no-deps --all-targets`（触及 crates）0 警告。
 2. **`govec` 向量（`arm64` + `amd64` 均 0 diff）**：
    - `govec_fastplan`：原 5 条 `D09.12` 全局唯一索引 `Point_Get` 向量解冻 0 diff；
-   - `govec_partition`（`partition.go`）：新增覆盖 `partidx/check_constraint.go` 全部 7 函数（精确匹配、`IS NOT NULL` 蕴含、单列比较范围包含、`AlwaysMeetConstraints` 含 `AND`/`OR`/`<=>`）及全局索引 `addSelectionConditionForGlobalIndex`（全分区 `FULL_RANGE` / 空分区 `-1` / 裁剪子集 `IN(_tidb_tid, ...)` / `IDsInDDLToIgnore` `NOT IN`）的 Go 向量；
-   - `govec_logicalrules`（`logicalrules.go`）：新增覆盖 `DataSource::CheckPartialIndexes` / `CheckPartialIndexByFilters`（含 `USE INDEX` 强制部分索引路径裁剪与 plan cache `not_always_valid` 标记）的 Go 向量。
+   - `govec_partition`（`partition.go`）：新增覆盖 `partidx/check_constraint.go` 全部 7 函数（精确匹配、`IS NOT NULL` 蕴含、单列比较范围包含、`AlwaysMeetConstraints` 含 `AND`/`OR`/`<=>`）、全局索引 `addSelectionConditionForGlobalIndex`（全分区 `FULL_RANGE` / 空分区 `-1` / 裁剪子集 `IN(_tidb_tid, ...)` / `IDsInDDLToIgnore` `NOT IN`）以及 `DataSource::CheckPartialIndexes` / `CheckPartialIndexByFilters`（含 `USE INDEX` 强制部分索引路径裁剪，另配单元测试覆盖 `use_cache` 双 `Vec` `part_idx_cond_not_always_valid` 同步）的 Go 向量。
 3. **真集群严格模式 E2E（本地 patched TiKV + Go TiDB v8.5.8 混合集群）**：
    - 在 Go TiDB v8.5.8 上建带唯一与非唯一 Global Index 的分区表（`RANGE` / `HASH`），以及带 `WHERE a IS NOT NULL` / `WHERE a > 10` 部分索引的表，在 `tidb-rs` 严格模式与 Go v8.5.8 上逐条核对 **EXPLAIN 文本、Plan Digest 与结果行**，至少覆盖：
      1. **`PointGet`**（全局唯一索引等值查询 + `PARTITION (p0)` 命中 / `PARTITION (p1)` 过滤为空）；

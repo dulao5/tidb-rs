@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::intset::new_fast_int_set;
 use tidb_base::kv;
 use tidb_base::mysql::{
@@ -713,10 +712,133 @@ impl LogicalPlan for DataSource {
     }
 }
 
-// glue: stub of DataSource.CheckPartialIndexByFilters, blocked-by:D10.2 (partial indexes: partidx and ParseSimpleExpr)
-/// The boundary of the DataSource functions stubbed above (partial indexes): the error they return.
-pub fn data_source_boundary(what: &str, block: &str) -> Error {
-    blocked(block, what)
+impl DataSource {
+    /// CheckPartialIndexes checks partial index access paths against `pushed_down_conds` and
+    /// prunes invalid paths (or non-forced paths when a partial index hint is active).
+    ///
+    /// Updates both `possible_access_paths` and `all_possible_access_paths` before `PathAliases`
+    /// runs so `aliases.rebuild(ds)` preserves `part_idx_cond_not_always_valid` and pruned paths.
+    // go: DataSource.CheckPartialIndexes L1
+    pub fn check_partial_indexes(&mut self, ctx: &PlanCtx<'_>) {
+        let mut removed_paths: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut not_always_valid_ids: std::collections::HashMap<i64, bool> =
+            std::collections::HashMap::new();
+        let mut partial_index_used_hint = false;
+        let mut has_partial_index = false;
+        let use_cache = ctx.vars.stmt_ctx().plan_cache_tracker.use_cache();
+
+        for i in 0..self.possible_access_paths.len() {
+            let Some(index) = self.possible_access_paths[i].index.as_ref().map(Arc::clone) else {
+                continue;
+            };
+            if !index.has_condition() {
+                continue;
+            }
+            has_partial_index = true;
+            let (valid, not_always_valid) =
+                self.check_partial_index_by_filters(ctx, &index, &self.pushed_down_conds);
+            if !valid {
+                removed_paths.insert(index.id);
+                continue;
+            }
+            if self.possible_access_paths[i].forced {
+                partial_index_used_hint = true;
+            }
+            // A special handler for plan cache.
+            // We only do it for single IS NOT NULL constraint now.
+            if use_cache {
+                self.possible_access_paths[i].part_idx_cond_not_always_valid = not_always_valid;
+                not_always_valid_ids.insert(index.id, not_always_valid);
+            }
+        }
+        if use_cache && !not_always_valid_ids.is_empty() {
+            for path in &mut self.all_possible_access_paths {
+                if let Some(index) = &path.index
+                    && let Some(&nav) = not_always_valid_ids.get(&index.id)
+                {
+                    path.part_idx_cond_not_always_valid = nav;
+                }
+            }
+        }
+        // 1. No partial index,
+        // 2. Or no partial index is removed and no partial index is used by hint.
+        // In these cases, we don't need to do anything.
+        if !has_partial_index || (removed_paths.is_empty() && !partial_index_used_hint) {
+            return;
+        }
+        let check_index = |path: &AccessPath, check_forced: bool| -> bool {
+            let is_removed = path
+                .index
+                .as_ref()
+                .is_some_and(|idx| removed_paths.contains(&idx.id));
+            is_removed || (check_forced && !path.forced)
+        };
+        self.all_possible_access_paths
+            .retain(|path| !check_index(path, partial_index_used_hint));
+        self.possible_access_paths
+            .retain(|path| !check_index(path, partial_index_used_hint));
+    }
+
+    /// CheckPartialIndexByFilters checks if filters can prove the partial index condition.
+    /// The second return value indicates whether the condition cannot be guaranteed for all
+    /// parameter values.
+    // go: DataSource.CheckPartialIndexByFilters L1
+    pub fn check_partial_index_by_filters(
+        &self,
+        ctx: &PlanCtx<'_>,
+        index: &tidb_model::IndexInfo,
+        filters: &[ExprRef],
+    ) -> (bool, bool) {
+        if !index.has_condition() {
+            return (true, false);
+        }
+        let Some(schema) = self.sp.schema_opt() else {
+            return (false, false);
+        };
+        let mut column_names: Vec<Arc<tidb_types::field_name::FieldName>> =
+            Vec::with_capacity(schema.len());
+        for i in 0..schema.columns.len() {
+            column_names.push(Arc::new(tidb_types::field_name::FieldName {
+                tbl_name: self.table_info.name.clone(),
+                col_name: self.columns[i].name.clone(),
+                ..Default::default()
+            }));
+        }
+        let bctx: tidb_sessionctx::exprctx::BuildContextRef =
+            Arc::clone(&ctx.expr_ctx) as tidb_sessionctx::exprctx::BuildContextRef;
+        let opts = tidb_expression::simple_rewriter::BuildOptions::with_input_schema_and_names(
+            Some(schema),
+            Some(&column_names),
+            Some(&self.table_info),
+        );
+        let Ok(expr) = tidb_expression::simple_rewriter::parse_simple_expr(
+            &bctx,
+            &index.condition_expr_string,
+            &opts,
+        ) else {
+            return (false, false);
+        };
+        let cnf_exprs = tidb_expression::split_cnf_items(&expr);
+        let normalized_filters: Vec<ExprRef> = filters
+            .iter()
+            .map(|filter| {
+                let pushed = tidb_expression::util::push_down_not(ctx.expr_ctx.as_ref(), filter)
+                    .unwrap_or_else(|| Arc::clone(filter));
+                tidb_expression::util::eliminate_no_precision_loss_cast(
+                    ctx.expr_ctx.as_ref(),
+                    &pushed,
+                )
+                .unwrap_or(pushed)
+            })
+            .collect();
+        if !crate::core::partidx::check_constraints(ctx, &cnf_exprs, &normalized_filters) {
+            return (false, false);
+        }
+        (
+            true,
+            !crate::core::partidx::always_meet_constraints(ctx, &cnf_exprs, &normalized_filters),
+        )
+    }
 }
 
 // go: getPKIsHandleColFromSchema L1
