@@ -23,7 +23,7 @@ use tidb_infoschema::memtables::{
     TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
     TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
     TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges, TableColumns,
-    TableConstraints, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+    TableConstraints, TableDDLJobs, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
     TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies, TableProcesslist,
     TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
     TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
@@ -39,12 +39,13 @@ use tidb_sessionctx::variable::varsutil::tidb_opt_on;
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
-    HugeMemTableRetriever, MemTableRetriever, TiDBTrxTableRetriever, build_user_attributes_rows,
-    build_variables_info_rows,
+    DDLJobsReaderExec, HugeMemTableRetriever, MemTableRetriever, TiDBTrxTableRetriever,
+    build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
+use crate::show_ddl_jobs::DDLJobRetriever;
 use crate::stmtsummary::{
     DummyRetriever, StmtSummaryRetriever, build_stmt_summary_retriever_from_plan,
     is_stmt_summary_table,
@@ -301,6 +302,37 @@ pub async fn build_mem_table(
             table: Arc::clone(&v.table),
             retriever,
         }));
+    }
+
+    if v.table.name.o.as_str() == TableDDLJobs {
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let plan_ctx = sctx.get_plan_ctx();
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let time_zone = vars
+            .time_zone
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(tidb_base::gostd::time::local);
+        let ddl_job_retriever =
+            DDLJobRetriever::new(time_zone, v.extractor.as_ref().map(|e| e.clone_box()));
+        return Ok(Box::new(DDLJobsReaderExec::new(
+            new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            ddl_job_retriever,
+            is,
+            store,
+            plan_ctx.privilege_manager,
+            vars.active_roles.clone(),
+        )));
     }
 
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)

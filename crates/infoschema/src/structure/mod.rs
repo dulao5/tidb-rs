@@ -97,4 +97,10 @@ impl TxStructure {
         let ctx = Context::background();
         tidb_kv::kv::get_value(&ctx, &*self.reader, &Key(k)).await
     }
+
+    /// Underlying KV retriever (`Arc<dyn Retriever>`), for owned streaming iterators.
+    // glue: reader accessor for OwnedHLastJobIterator (D12.13 RL5)
+    pub(crate) fn reader(&self) -> &Arc<dyn Retriever> {
+        &self.reader
+    }
 }

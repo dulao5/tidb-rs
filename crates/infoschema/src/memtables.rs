@@ -71,6 +71,8 @@ pub const TableKeywords: &str = "KEYWORDS";
 pub const TableConstraints: &str = "TABLE_CONSTRAINTS";
 /// TableViews is the string constant of infoschema views table.
 pub const TableViews: &str = "VIEWS";
+/// TableDDLJobs is the string constant of DDL job table.
+pub const TableDDLJobs: &str = "DDL_JOBS";
 /// TableSequences is the string constant of all sequences created by user.
 pub const TableSequences: &str = "SEQUENCES";
 /// TablePlacementPolicies is the string constant of placement policies table.
@@ -179,6 +181,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
+    (TableDDLJobs, InformationSchemaDBID + 57),
     (TableSequences, InformationSchemaDBID + 58),
     (TableStatementsSummary, InformationSchemaDBID + 59),
     (TableStatementsSummaryHistory, InformationSchemaDBID + 60),
@@ -1937,6 +1940,35 @@ fn table_trx_summary_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableDDLJobsCols` (`pkg/infoschema/tables.go:1279-1293`, 13 columns).
+// glue: Go package-level var tableDDLJobsCols (pkg/infoschema/tables.go)
+fn table_ddl_jobs_cols() -> Vec<columnInfo> {
+    vec![
+        col("JOB_ID", mysql::TypeLonglong, 21),
+        col("DB_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("JOB_TYPE", mysql::TypeVarchar, 64),
+        col("SCHEMA_STATE", mysql::TypeVarchar, 64),
+        col("SCHEMA_ID", mysql::TypeLonglong, 21),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("ROW_COUNT", mysql::TypeLonglong, 21),
+        columnInfo {
+            decimal: 6,
+            ..col("CREATE_TIME", mysql::TypeDatetime, 26)
+        },
+        columnInfo {
+            decimal: 6,
+            ..col("START_TIME", mysql::TypeDatetime, 26)
+        },
+        columnInfo {
+            decimal: 6,
+            ..col("END_TIME", mysql::TypeDatetime, 26)
+        },
+        col("STATE", mysql::TypeVarchar, 64),
+        col("QUERY", mysql::TypeBlob, UnspecifiedLength),
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1972,6 +2004,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableClusterLoad, table_cluster_load_cols()),
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
+            (TableDDLJobs, table_ddl_jobs_cols()),
             (TableSequences, table_sequences_cols()),
             (TableStatementsSummary, table_statements_summary_cols()),
             (
@@ -2794,5 +2827,48 @@ mod tests {
             assert_eq!(tbl.type_().is_cluster_table(), is_cluster);
             assert_eq!(tbl.type_().is_virtual_table(), !is_cluster);
         }
+    }
+
+    #[test]
+    fn ddl_jobs_meta_matches_go() {
+        let cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableDDLJobs)
+            .unwrap()
+            .1;
+        let mut meta = build_table_meta(TableDDLJobs, cols);
+        meta.id = table_id(TableDDLJobs).unwrap();
+        assert_eq!(meta.id, InformationSchemaDBID + 57);
+        assert_eq!(meta.name.o, "DDL_JOBS");
+        let meta_cols = meta.columns.as_ref().unwrap();
+        let names: Vec<&str> = meta_cols.iter().map(|c| c.name.o.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "JOB_ID",
+                "DB_NAME",
+                "TABLE_NAME",
+                "JOB_TYPE",
+                "SCHEMA_STATE",
+                "SCHEMA_ID",
+                "TABLE_ID",
+                "ROW_COUNT",
+                "CREATE_TIME",
+                "START_TIME",
+                "END_TIME",
+                "STATE",
+                "QUERY",
+            ]
+        );
+        for idx in [8usize, 9, 10] {
+            assert_eq!(meta_cols[idx].field_type.get_type(), mysql::TypeDatetime);
+            assert_eq!(meta_cols[idx].field_type.get_flen(), 26);
+            assert_eq!(meta_cols[idx].field_type.get_decimal(), 6);
+        }
+        assert_eq!(meta_cols[12].field_type.get_type(), mysql::TypeBlob);
+        assert_eq!(meta_cols[12].field_type.get_flen(), UnspecifiedLength);
+        let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+        assert!(tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("ddl_jobs"));
     }
 }

@@ -1468,3 +1468,19 @@ rationale = "Reproducible nil-pointer dereference panic in Go TiDB v8.5.8 where 
 approver = "maintainer-9.3"
 approved = "2026-12-17"
 reopen = "Upstream adds a `*LogicalApply` case to `findColFromNaturalUsingJoin` (`pkg/planner/core/logical_plan_builder.go:1660-1671`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- DDLJobsReaderExec.Next terminates early when any privilege-filtered batch is empty (D12.13 RL5, #1215) ----
+
+[[ruling]]
+id = "R96"
+name = "ddl-jobs-next-continues-past-priv-filtered-batch"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/show_ddl_jobs.rs::r96_ddl_jobs_next_loops_past_priv_filtered_batch"
+source = "#1215 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (maintainer confirmation + reviewer concurrence 2026-12-17 on #1215)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `DDLJobsReaderExec.Next` (`pkg/executor/infoschema_reader.go:1725-1753`) fetches `req.Capacity()` jobs per invocation (32 on the first call, growing on subsequent calls) and skips jobs failing `hasPriv(AllPrivMask)`. Whenever any batch (first or intermediate) is completely filtered out by privileges, `Next` returns `nil` with an empty chunk (`req.NumRows() == 0`), which TiDB's executor protocol treats as EOF, dropping all remaining older visible DDL jobs. Reproduced live on Go TiDB v8.5.8 (`--store=unistore`, #1215): with `rl5u` holding `SELECT ON rl5_bug.seen` and 35 newer DDLs on `rl5_bug.hidden_0..34`, `SELECT job_id, db_name, table_name, job_type FROM information_schema.ddl_jobs` and `... WHERE db_name = 'rl5_bug'` both return `()` on Go v8.5.8, while `... WHERE table_name = 'seen'` returns `((115, 'rl5_bug', 'seen', 'create table'),)`. `tidb-rs` loops past any empty privilege-filtered batch in `crates/executor/src/infoschema_reader.rs::DDLJobsReaderExec::next` (`L2`) until a visible row is appended or both iterators are exhausted, returning all visible rows consistently across all queries."
+rationale = "Reproducible wrong-rows bug in Go TiDB v8.5.8 silently omitting DDL jobs the user is authorized to see whenever any batch (initial or intermediate) of unauthorized jobs fills the chunk capacity, whereas Go's own `WHERE table_name = ...` pushdown returns those rows; purely read-only TiDB-side privilege filtering without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-17"
+reopen = "Upstream fixes `DDLJobsReaderExec.Next` (`pkg/executor/infoschema_reader.go:1725-1753`) to loop past any empty privilege-filtered batch instead of returning an empty chunk early and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
