@@ -89,6 +89,12 @@ pub const TableTablePrivileges: &str = "TABLE_PRIVILEGES";
 pub const TableColumnPrivileges: &str = "COLUMN_PRIVILEGES";
 /// TableUserAttributes is the string constant of user_attributes view.
 pub const TableUserAttributes: &str = "USER_ATTRIBUTES";
+/// TableClientErrorsSummaryGlobal is the string constant of client errors summary global table.
+pub const TableClientErrorsSummaryGlobal: &str = "CLIENT_ERRORS_SUMMARY_GLOBAL";
+/// TableClientErrorsSummaryByUser is the string constant of client errors summary by user table.
+pub const TableClientErrorsSummaryByUser: &str = "CLIENT_ERRORS_SUMMARY_BY_USER";
+/// TableClientErrorsSummaryByHost is the string constant of client errors summary by host table.
+pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST";
 
 /// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
 pub const CatalogVal: &str = "def";
@@ -161,10 +167,15 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         TableCollationCharacterSetApplicability,
         InformationSchemaDBID + 32,
     ),
+    (TableProcesslist, InformationSchemaDBID + 33),
     (TableTiDBIndexes, InformationSchemaDBID + 34),
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
     (TableClusterLoad, InformationSchemaDBID + 44),
+    (
+        crate::cluster::ClusterTableProcesslist,
+        InformationSchemaDBID + 47,
+    ),
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
@@ -179,6 +190,9 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableStatementsSummaryHistory,
         InformationSchemaDBID + 62,
     ),
+    (TableClientErrorsSummaryGlobal, InformationSchemaDBID + 67),
+    (TableClientErrorsSummaryByUser, InformationSchemaDBID + 68),
+    (TableClientErrorsSummaryByHost, InformationSchemaDBID + 69),
     (TableDeadlocks, InformationSchemaDBID + 72),
     (
         crate::cluster::ClusterTableDeadlocks,
@@ -187,6 +201,16 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TablePlacementPolicies, InformationSchemaDBID + 79),
     (TableVariablesInfo, InformationSchemaDBID + 82),
     (TableUserAttributes, InformationSchemaDBID + 83),
+    (TableMemoryUsage, InformationSchemaDBID + 84),
+    (TableMemoryUsageOpsHistory, InformationSchemaDBID + 85),
+    (
+        crate::cluster::ClusterTableMemoryUsage,
+        InformationSchemaDBID + 86,
+    ),
+    (
+        crate::cluster::ClusterTableMemoryUsageOpsHistory,
+        InformationSchemaDBID + 87,
+    ),
     (TableCheckConstraints, InformationSchemaDBID + 90),
     (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
     (TableKeywords, InformationSchemaDBID + 92),
@@ -1577,6 +1601,213 @@ fn table_user_attributes_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableProcesslistCols` (`pkg/infoschema/tables.go:855-873`, 17 columns).
+// glue: Go package-level var tableProcesslistCols (pkg/infoschema/tables.go)
+fn table_processlist_cols() -> Vec<columnInfo> {
+    let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
+    let def_empty = || AnyValue::Value(tidb_base::gostd::json::Value::String(String::new()));
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag | mysql::UnsignedFlag,
+            deflt: def_zero(),
+            ..col("ID", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("USER", mysql::TypeVarchar, 16)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("HOST", mysql::TypeVarchar, 64)
+        },
+        col("DB", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("COMMAND", mysql::TypeVarchar, 16)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("TIME", mysql::TypeLong, 7)
+        },
+        col("STATE", mysql::TypeVarchar, 7),
+        col("INFO", mysql::TypeLongBlob, UnspecifiedLength),
+        columnInfo {
+            deflt: def_empty(),
+            ..col("DIGEST", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("MEM", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("DISK", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("TxnStart", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("RESOURCE_GROUP", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_empty(),
+            ..col("SESSION_ALIAS", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("ROWS_AFFECTED", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("TIDB_CPU", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("TIKV_CPU", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
+/// `tableClientErrorsSummaryGlobalCols` (`pkg/infoschema/tables.go:1548-1555`, 6 columns).
+// glue: Go package-level var tableClientErrorsSummaryGlobalCols (pkg/infoschema/tables.go)
+fn table_client_errors_summary_global_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ERROR_NUMBER", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ERROR_MESSAGE", mysql::TypeVarchar, 1024)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ERROR_COUNT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("WARNING_COUNT", mysql::TypeLonglong, 21)
+        },
+        col("FIRST_SEEN", mysql::TypeTimestamp, 26),
+        col("LAST_SEEN", mysql::TypeTimestamp, 26),
+    ]
+}
+
+/// `tableClientErrorsSummaryByUserCols` (`pkg/infoschema/tables.go:1557-1565`, 7 columns).
+// glue: Go package-level var tableClientErrorsSummaryByUserCols (pkg/infoschema/tables.go)
+fn table_client_errors_summary_by_user_cols() -> Vec<columnInfo> {
+    let mut cols = vec![columnInfo {
+        flag: mysql::NotNullFlag,
+        ..col("USER", mysql::TypeVarchar, 64)
+    }];
+    cols.extend(table_client_errors_summary_global_cols());
+    cols
+}
+
+/// `tableClientErrorsSummaryByHostCols` (`pkg/infoschema/tables.go:1567-1575`, 7 columns).
+// glue: Go package-level var tableClientErrorsSummaryByHostCols (pkg/infoschema/tables.go)
+fn table_client_errors_summary_by_host_cols() -> Vec<columnInfo> {
+    let mut cols = vec![columnInfo {
+        flag: mysql::NotNullFlag,
+        ..col("HOST", mysql::TypeVarchar, 255)
+    }];
+    cols.extend(table_client_errors_summary_global_cols());
+    cols
+}
+
+/// `tableMemoryUsageCols` (`pkg/infoschema/tables.go:1665-1677`, 11 columns).
+// glue: Go package-level var tableMemoryUsageCols (pkg/infoschema/tables.go)
+fn table_memory_usage_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MEMORY_TOTAL", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MEMORY_LIMIT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MEMORY_CURRENT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MEMORY_MAX_USED", mysql::TypeLonglong, 21)
+        },
+        col("CURRENT_OPS", mysql::TypeVarchar, 50),
+        col("SESSION_KILL_LAST", mysql::TypeDatetime, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SESSION_KILL_TOTAL", mysql::TypeLonglong, 21)
+        },
+        col("GC_LAST", mysql::TypeDatetime, 0),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("GC_TOTAL", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DISK_USAGE", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("QUERY_FORCE_DISK", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
+/// `tableMemoryUsageOpsHistoryCols` (`pkg/infoschema/tables.go:1679-1692`, 12 columns).
+// glue: Go package-level var tableMemoryUsageOpsHistoryCols (pkg/infoschema/tables.go)
+fn table_memory_usage_ops_history_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TIME", mysql::TypeDatetime, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("OPS", mysql::TypeVarchar, 20)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MEMORY_LIMIT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("MEMORY_CURRENT", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("PROCESSID", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("MEM", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("DISK", mysql::TypeLonglong, 21)
+        },
+        col("CLIENT", mysql::TypeVarchar, 64),
+        col("DB", mysql::TypeVarchar, 64),
+        col("USER", mysql::TypeVarchar, 16),
+        col("SQL_DIGEST", mysql::TypeVarchar, 64),
+        col("SQL_TEXT", mysql::TypeVarchar, 256),
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1604,6 +1835,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 TableCollationCharacterSetApplicability,
                 table_collation_character_set_applicability_cols(),
             ),
+            (TableProcesslist, table_processlist_cols()),
             (TableTiDBIndexes, table_tidb_indexes_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
@@ -1617,10 +1849,27 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 TableStatementsSummaryHistory,
                 table_statements_summary_cols(),
             ),
+            (
+                TableClientErrorsSummaryGlobal,
+                table_client_errors_summary_global_cols(),
+            ),
+            (
+                TableClientErrorsSummaryByUser,
+                table_client_errors_summary_by_user_cols(),
+            ),
+            (
+                TableClientErrorsSummaryByHost,
+                table_client_errors_summary_by_host_cols(),
+            ),
             (TableDeadlocks, table_deadlocks_cols()),
             (TablePlacementPolicies, table_placement_policies_cols()),
             (TableVariablesInfo, table_variables_info_cols()),
             (TableUserAttributes, table_user_attributes_cols()),
+            (TableMemoryUsage, table_memory_usage_cols()),
+            (
+                TableMemoryUsageOpsHistory,
+                table_memory_usage_ops_history_cols(),
+            ),
             (TableCheckConstraints, table_check_constraints_cols()),
             (
                 TableTiDBCheckConstraints,
@@ -2254,5 +2503,74 @@ mod tests {
         let cluster_tbl =
             create_info_schema_table(Allocators::default(), None, Arc::new(cluster_meta)).unwrap();
         assert!(cluster_tbl.type_().is_cluster_table());
+    }
+
+    #[test]
+    fn rl1_runtime_local_tables_meta_match_go() {
+        let expected = [
+            (TableProcesslist, InformationSchemaDBID + 33, 17, false),
+            (
+                crate::cluster::ClusterTableProcesslist,
+                InformationSchemaDBID + 47,
+                18,
+                true,
+            ),
+            (
+                TableClientErrorsSummaryGlobal,
+                InformationSchemaDBID + 67,
+                6,
+                false,
+            ),
+            (
+                TableClientErrorsSummaryByUser,
+                InformationSchemaDBID + 68,
+                7,
+                false,
+            ),
+            (
+                TableClientErrorsSummaryByHost,
+                InformationSchemaDBID + 69,
+                7,
+                false,
+            ),
+            (TableMemoryUsage, InformationSchemaDBID + 84, 11, false),
+            (
+                TableMemoryUsageOpsHistory,
+                InformationSchemaDBID + 85,
+                12,
+                false,
+            ),
+            (
+                crate::cluster::ClusterTableMemoryUsage,
+                InformationSchemaDBID + 86,
+                12,
+                true,
+            ),
+            (
+                crate::cluster::ClusterTableMemoryUsageOpsHistory,
+                InformationSchemaDBID + 87,
+                13,
+                true,
+            ),
+        ];
+        for (name, id, col_cnt, is_cluster) in expected {
+            assert_eq!(table_id(name), Some(id), "table_id mismatch for {name}");
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("missing {name} in TABLE_NAME_TO_COLUMNS"))
+                .1;
+            let mut meta = build_table_meta(name, cols);
+            meta.id = id;
+            let meta_cols = meta.columns.as_ref().unwrap();
+            assert_eq!(meta_cols.len(), col_cnt, "col count mismatch for {name}");
+            if is_cluster {
+                assert_eq!(meta_cols[0].name.o, "INSTANCE");
+            }
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert_eq!(tbl.type_().is_cluster_table(), is_cluster);
+            assert_eq!(tbl.type_().is_virtual_table(), !is_cluster);
+        }
     }
 }

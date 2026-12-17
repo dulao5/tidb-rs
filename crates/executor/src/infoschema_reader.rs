@@ -19,12 +19,17 @@
 #![allow(non_upper_case_globals)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::new_static_warn_handler;
-use tidb_base::gostd::time::Location;
+use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
+use tidb_base::errno::{self, MySQLErrName};
+use tidb_base::go_args;
+use tidb_base::gostd::time::{self as gotime, Location};
 use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql;
 use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
@@ -32,17 +37,24 @@ use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
     CatalogVal, ForeignKeyType, PrimaryConstraint, PrimaryKeyType, TableCharacterSets,
-    TableCheckConstraints, TableCollationCharacterSetApplicability, TableCollations,
+    TableCheckConstraints, TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
+    TableClientErrorsSummaryGlobal, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
-    TablePartitions, TablePlacementPolicies, TableProfiling, TableReferConst,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableUserAttributes,
-    TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
+    TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
+    TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata,
+    TableSequences, TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+    TableTiDBIndexes, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
 use tidb_infoschema::util::misc::is_system_view;
-use tidb_memory::tracker::Tracker;
+use tidb_memory::meminfo::get_mem_total_ignore_err;
+use tidb_memory::memstats::read_mem_stats;
+use tidb_memory::tracker::{
+    GlobalDiskUsageTracker, MemoryLimitGCLast, MemoryLimitGCTotal, QueryForceDisk,
+    ServerMemoryLimit, Tracker, TriggerMemoryLimitGC,
+};
 use tidb_model::{
     ColumnInfo, DefaultValueRef, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal,
 };
@@ -70,6 +82,7 @@ use tidb_privilege::cache::priv_to_string;
 use tidb_privilege::{PrivilegeManager, new_user_attr_filter};
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::{
     TypeEnum, TypeFloat, TypeInt, TypeUnsigned, get_sys_vars,
@@ -91,7 +104,7 @@ use tidb_types::mydecimal::MyDecimal;
 use tidb_types::time::{ZeroDatetimeStr, from_go_time, new_time};
 
 use crate::exec::ExecCtx;
-use crate::glue::InfoSchemaRef;
+use crate::glue::{InfoSchemaRef, MemoryUsageOpsHistoryEntry, MemoryUsageSnapshot};
 
 /// Empty fallback row-stats cache used when no `StatsHandle` is bound (unit/mock sessions),
 /// preserving `IsSequence() => row_count = 1` parity.
@@ -130,6 +143,10 @@ pub(crate) struct MemTableRetriever {
     profiling_enabled: bool,
     precomputed_rows: Option<Vec<Vec<Datum>>>,
     user: Option<UserIdentity>,
+    session_manager: Option<Arc<dyn SessionManager>>,
+    stmt_time_zone: Arc<Location>,
+    memory_usage_snapshot: Option<MemoryUsageSnapshot>,
+    memory_usage_ops_history: Option<Vec<MemoryUsageOpsHistoryEntry>>,
 }
 
 impl MemTableRetriever {
@@ -149,6 +166,7 @@ impl MemTableRetriever {
         profiling_enabled: bool,
         precomputed_rows: Option<Vec<Vec<Datum>>>,
     ) -> Self {
+        let stmt_time_zone = Arc::clone(&time_zone);
         Self {
             table,
             columns,
@@ -168,6 +186,10 @@ impl MemTableRetriever {
             profiling_enabled,
             precomputed_rows,
             user: None,
+            session_manager: None,
+            stmt_time_zone,
+            memory_usage_snapshot: None,
+            memory_usage_ops_history: None,
         }
     }
 
@@ -175,6 +197,22 @@ impl MemTableRetriever {
     // glue: builder setter for SessionVars.User
     pub(crate) fn with_user(mut self, user: Option<UserIdentity>) -> Self {
         self.user = user;
+        self
+    }
+
+    /// Attaches node-local runtime diagnostic handles captured in `build_mem_table` (`D12.13 RL1`, N2).
+    // glue: builder setter for SessionManager, StmtCtx.TimeZone, and servermemorylimit snapshots
+    pub(crate) fn with_runtime_local(
+        mut self,
+        session_manager: Option<Arc<dyn SessionManager>>,
+        stmt_time_zone: Arc<Location>,
+        memory_usage_snapshot: Option<MemoryUsageSnapshot>,
+        memory_usage_ops_history: Option<Vec<MemoryUsageOpsHistoryEntry>>,
+    ) -> Self {
+        self.session_manager = session_manager;
+        self.stmt_time_zone = stmt_time_zone;
+        self.memory_usage_snapshot = memory_usage_snapshot;
+        self.memory_usage_ops_history = memory_usage_ops_history;
         self
     }
 
@@ -252,6 +290,15 @@ impl MemTableRetriever {
                 TableTablePrivileges => self.set_data_from_table_privileges()?,
                 TableColumnPrivileges => self.set_data_from_column_privileges()?,
                 TableUserAttributes => self.set_data_for_user_attributes()?,
+                TableProcesslist => self.set_data_for_process_list()?,
+                TableMemoryUsage => self.set_data_for_memory_usage()?,
+                TableMemoryUsageOpsHistory => self.set_data_for_memory_usage_ops_history()?,
+                TableClientErrorsSummaryGlobal
+                | TableClientErrorsSummaryByUser
+                | TableClientErrorsSummaryByHost => {
+                    let tbl_name = self.table.name.o.clone();
+                    self.set_data_for_client_errors_summary(&tbl_name)?;
+                }
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -1667,6 +1714,268 @@ impl MemTableRetriever {
         };
         self.rows = pm.fetch_schema_privileges(&self.active_roles, self.user.as_ref())?;
         Ok(())
+    }
+
+    /// `memtableRetriever.setDataForProcessList` (`infoschema_reader.go:1898-1922`).
+    ///
+    /// Go iterates `sm.ShowProcessList()` (`map[uint64]*ProcessInfo`) in random order; Rust sorts
+    /// by ascending session `ID` for deterministic output (`[M-MAPORDER]`).
+    // go: memtableRetriever.setDataForProcessList L1 [M-MAPORDER]
+    fn set_data_for_process_list(&mut self) -> Result<(), Error> {
+        let Some(sm) = self.session_manager.clone() else {
+            return Ok(());
+        };
+        let has_process_priv = self.has_priv("", "", mysql::ProcessPriv);
+        let login_username = self.user.as_ref().map(|u| u.username.clone());
+        let mut pl: Vec<_> = sm.show_process_list().into_values().collect();
+        pl.sort_by_key(|pi| pi.id);
+
+        let mut records = Vec::with_capacity(pl.len());
+        for pi in pl {
+            if !has_process_priv
+                && let Some(ref login) = login_username
+                && pi.user != *login
+            {
+                continue;
+            }
+            let record = pi.to_row(&self.stmt_time_zone);
+            self.record_memory_consume(&record)?;
+            records.push(record);
+        }
+        self.rows = records;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForClientErrorsSummary` (`infoschema_reader.go:2836-2908`).
+    ///
+    /// Go iterates `errno.{GlobalStats,UserStats,HostStats}` maps in random order; Rust sorts by
+    /// ascending key for deterministic output (`[M-MAPORDER]`). Privilege denial (`1227`) is
+    /// enforced here at execution time (not plan time) so `EXPLAIN` and `LIMIT 0` match Go.
+    // go: memtableRetriever.setDataForClientErrorsSummary L1 [M-MAPORDER]
+    fn set_data_for_client_errors_summary(&mut self, table_name: &str) -> Result<(), Error> {
+        let has_process_priv = self.has_priv("", "", mysql::ProcessPriv);
+        let login_username = self.user.as_ref().map(|u| u.username.clone());
+        let mut rows = Vec::new();
+        match table_name {
+            TableClientErrorsSummaryGlobal => {
+                if !has_process_priv {
+                    return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"]));
+                }
+                let mut entries: Vec<_> = errno::global_stats().into_iter().collect();
+                entries.sort_by_key(|(code, _)| *code);
+                for (code, summary) in entries {
+                    let first_seen = new_time(
+                        from_go_time(&system_time_to_go_time_local(summary.first_seen)),
+                        mysql::TypeTimestamp,
+                        DefaultFsp,
+                    );
+                    let last_seen_go = summary
+                        .last_seen
+                        .map(system_time_to_go_time_local)
+                        .unwrap_or_else(gotime::Time::zero);
+                    let last_seen = new_time(
+                        from_go_time(&last_seen_go),
+                        mysql::TypeTimestamp,
+                        DefaultFsp,
+                    );
+                    let msg = MySQLErrName.get(&code).map_or("", |m| m.raw);
+                    let row = vec![
+                        new_int_datum(code as i64),
+                        str_datum(msg),
+                        new_int_datum(summary.error_count as i64),
+                        new_int_datum(summary.warning_count as i64),
+                        new_time_datum(first_seen),
+                        new_time_datum(last_seen),
+                    ];
+                    self.record_memory_consume(&row)?;
+                    rows.push(row);
+                }
+            }
+            TableClientErrorsSummaryByUser => {
+                let mut users: Vec<_> = errno::user_stats().into_iter().collect();
+                users.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for (user, agg) in users {
+                    if !has_process_priv
+                        && let Some(ref login) = login_username
+                        && *login != user
+                    {
+                        continue;
+                    }
+                    let mut entries: Vec<_> = agg.into_iter().collect();
+                    entries.sort_by_key(|(code, _)| *code);
+                    for (code, summary) in entries {
+                        let first_seen = new_time(
+                            from_go_time(&system_time_to_go_time_local(summary.first_seen)),
+                            mysql::TypeTimestamp,
+                            DefaultFsp,
+                        );
+                        let last_seen_go = summary
+                            .last_seen
+                            .map(system_time_to_go_time_local)
+                            .unwrap_or_else(gotime::Time::zero);
+                        let last_seen = new_time(
+                            from_go_time(&last_seen_go),
+                            mysql::TypeTimestamp,
+                            DefaultFsp,
+                        );
+                        let msg = MySQLErrName.get(&code).map_or("", |m| m.raw);
+                        let row = vec![
+                            str_datum(&user),
+                            new_int_datum(code as i64),
+                            str_datum(msg),
+                            new_int_datum(summary.error_count as i64),
+                            new_int_datum(summary.warning_count as i64),
+                            new_time_datum(first_seen),
+                            new_time_datum(last_seen),
+                        ];
+                        self.record_memory_consume(&row)?;
+                        rows.push(row);
+                    }
+                }
+            }
+            TableClientErrorsSummaryByHost => {
+                if !has_process_priv {
+                    return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"]));
+                }
+                let mut hosts: Vec<_> = errno::host_stats().into_iter().collect();
+                hosts.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for (host, agg) in hosts {
+                    let mut entries: Vec<_> = agg.into_iter().collect();
+                    entries.sort_by_key(|(code, _)| *code);
+                    for (code, summary) in entries {
+                        let first_seen = new_time(
+                            from_go_time(&system_time_to_go_time_local(summary.first_seen)),
+                            mysql::TypeTimestamp,
+                            DefaultFsp,
+                        );
+                        let last_seen_go = summary
+                            .last_seen
+                            .map(system_time_to_go_time_local)
+                            .unwrap_or_else(gotime::Time::zero);
+                        let last_seen = new_time(
+                            from_go_time(&last_seen_go),
+                            mysql::TypeTimestamp,
+                            DefaultFsp,
+                        );
+                        let msg = MySQLErrName.get(&code).map_or("", |m| m.raw);
+                        let row = vec![
+                            str_datum(&host),
+                            new_int_datum(code as i64),
+                            str_datum(msg),
+                            new_int_datum(summary.error_count as i64),
+                            new_int_datum(summary.warning_count as i64),
+                            new_time_datum(first_seen),
+                            new_time_datum(last_seen),
+                        ];
+                        self.record_memory_consume(&row)?;
+                        rows.push(row);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForMemoryUsage` (`infoschema_reader.go:2936-2964`).
+    ///
+    /// Matches Go v8.5.8 column semantics exactly: `SESSION_KILL_LAST` is `NULL` when zero, while
+    /// `GC_LAST` formats Go's zero `time.Time{}` as `0001-01-01 00:00:00` (non-`NULL`).
+    // go: memtableRetriever.setDataForMemoryUsage L1
+    fn set_data_for_memory_usage(&mut self) -> Result<(), Error> {
+        let snap = self.memory_usage_snapshot.clone().unwrap_or_default();
+        let r = read_mem_stats();
+        let current_ops = if TriggerMemoryLimitGC.load(Ordering::Relaxed) || snap.is_killing {
+            str_datum("shrink")
+        } else {
+            Datum::default()
+        };
+        let session_kill_last_datum = match snap.session_kill_last {
+            Some(t) => new_time_datum(new_time(
+                from_go_time(&system_time_to_go_time_local(t)),
+                mysql::TypeDatetime,
+                0,
+            )),
+            None => Datum::default(),
+        };
+        let gc_last_go = MemoryLimitGCLast
+            .load_full()
+            .map(|t| system_time_to_go_time_local(*t))
+            .unwrap_or_else(gotime::Time::zero);
+        let gc_last = new_time(from_go_time(&gc_last_go), mysql::TypeDatetime, 0);
+
+        let row = vec![
+            new_int_datum(get_mem_total_ignore_err() as i64),
+            new_int_datum(ServerMemoryLimit.load(Ordering::Relaxed) as i64),
+            new_int_datum(r.heap_inuse as i64),
+            new_int_datum(snap.memory_max_used as i64),
+            current_ops,
+            session_kill_last_datum,
+            new_int_datum(snap.session_kill_total),
+            new_time_datum(gc_last),
+            new_int_datum(MemoryLimitGCTotal.load(Ordering::Relaxed)),
+            new_int_datum(GlobalDiskUsageTracker.bytes_consumed()),
+            new_int_datum(QueryForceDisk.load(Ordering::Relaxed)),
+        ];
+        self.record_memory_consume(&row)?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForMemoryUsageOpsHistory` (`infoschema_reader.go:2979-2985`).
+    ///
+    /// Matches Go `servermemorylimit.go:217-247`: empty `DB` becomes SQL `NULL` while empty
+    /// `SQL_TEXT` remains `""`.
+    // go: memtableRetriever.setDataForMemoryUsageOpsHistory L1
+    fn set_data_for_memory_usage_ops_history(&mut self) -> Result<(), Error> {
+        let entries = self.memory_usage_ops_history.take().unwrap_or_default();
+        let mut rows = Vec::with_capacity(entries.len());
+        for info in entries {
+            let kill_time = new_time(
+                from_go_time(&system_time_to_go_time_local(info.time)),
+                mysql::TypeDatetime,
+                0,
+            );
+            let db_datum = if info.db.is_empty() {
+                Datum::default()
+            } else {
+                str_datum(&info.db)
+            };
+            let row = vec![
+                new_time_datum(kill_time),
+                str_datum(info.ops),
+                new_uint_datum(info.memory_limit),
+                new_uint_datum(info.memory_current),
+                new_uint_datum(info.process_id),
+                new_int_datum(info.mem),
+                new_int_datum(info.disk),
+                str_datum(&info.client),
+                db_datum,
+                str_datum(&info.user),
+                str_datum(&info.sql_digest),
+                str_datum(&info.sql_text),
+            ];
+            self.record_memory_consume(&row)?;
+            rows.push(row);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+}
+
+/// Converts a Rust `SystemTime` to a Go `time.Time` in the local timezone, matching
+/// Go `types.FromGoTime(t)` on `time.Now()` timestamps.
+// glue: SystemTime -> gostd::time::Time (local) helper for RL1 timestamps
+fn system_time_to_go_time_local(t: SystemTime) -> gotime::Time {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => gotime::unix(d.as_secs() as i64, d.subsec_nanos() as i64).in_loc(&gotime::local()),
+        Err(e) => {
+            let d = e.duration();
+            let sec = -(d.as_secs() as i64);
+            let nsec = -(d.subsec_nanos() as i64);
+            gotime::unix(sec, nsec).in_loc(&gotime::local())
+        }
     }
 }
 

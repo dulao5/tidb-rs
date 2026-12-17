@@ -8537,13 +8537,16 @@ impl<'ast> PlanBuilder<'ast> {
             MemTablePredicateExtractor, StatementsSummaryExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableCharacterSets, TableCheckConstraints, TableCollationCharacterSetApplicability,
-            TableCollations, TableColumnPrivileges, TableColumns, TableConstraints, TableEngines,
-            TableKeyColumn, TableKeywords, TablePartitions, TablePlacementPolicies, TableProfiling,
-            TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
-            TableStatementsSummary, TableStatementsSummaryHistory, TableStatistics,
-            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
-            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
+            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
+            TableColumns, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
+            TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
+            TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges,
+            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryHistory,
+            TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+            TableTiDBIndexes, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8579,7 +8582,7 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -8592,7 +8595,13 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableSchemaPrivileges
                     | TableTablePrivileges
                     | TableColumnPrivileges
-                    | TableUserAttributes => (true, None),
+                    | TableUserAttributes
+                    | TableProcesslist
+                    | TableMemoryUsage
+                    | TableMemoryUsageOpsHistory
+                    | TableClientErrorsSummaryGlobal
+                    | TableClientErrorsSummaryByUser
+                    | TableClientErrorsSummaryByHost => (true, None),
                     _ => (false, None),
                 }
             } else {

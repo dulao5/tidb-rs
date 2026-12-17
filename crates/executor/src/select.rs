@@ -717,6 +717,9 @@ pub fn reset_context_of_stmt(
     vars.mem_root.set_bytes_limit(vars.mem_quota_query);
     vars.mem_root.reset_max_consumed();
     let _ = vars.disk_root.detach();
+    let _ = vars
+        .disk_root
+        .attach_to(&tidb_memory::tracker::GlobalDiskUsageTracker);
     vars.disk_root.reset_max_consumed();
     vars.mem_root
         .session_id

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_base::Error;
+use tidb_base::gostd::time as gotime;
 use tidb_base::mysql::{
     Command2Str, ServerMoreResultsExists, ServerPSOutParams, ServerStatusAutocommit,
     ServerStatusCursorExists, ServerStatusDBDropped, ServerStatusInTrans, ServerStatusLastRowSend,
@@ -23,6 +24,7 @@ use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_memory::tracker::Tracker;
 use tidb_parser::auth::UserIdentity;
+use tidb_types::datum::{Datum, new_int_datum, new_string_datum, new_uint_datum};
 
 use crate::stmtctx::StatementContext;
 
@@ -32,21 +34,25 @@ use crate::stmtctx::StatementContext;
 pub struct AtomicUnixTime(AtomicU64);
 
 impl AtomicUnixTime {
+    // glue: constructor for empty AtomicUnixTime
     pub fn none() -> Self {
         Self(AtomicU64::new(0))
     }
 
+    // glue: construct AtomicUnixTime from Option<SystemTime>
     pub fn from_option(t: Option<SystemTime>) -> Self {
         let cell = Self::none();
         cell.store(t);
         cell
     }
 
+    // glue: load optional SystemTime from atomic nanos
     pub fn load(&self) -> Option<SystemTime> {
         let ns = self.0.load(Ordering::SeqCst);
         (ns != 0).then(|| UNIX_EPOCH + Duration::from_nanos(ns))
     }
 
+    // glue: store optional SystemTime into atomic nanos
     pub fn store(&self, t: Option<SystemTime>) {
         let ns = t
             .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
@@ -57,6 +63,7 @@ impl AtomicUnixTime {
 }
 
 impl Clone for AtomicUnixTime {
+    // glue: snapshot clone for AtomicUnixTime
     fn clone(&self) -> Self {
         Self(AtomicU64::new(self.0.load(Ordering::SeqCst)))
     }
@@ -95,6 +102,9 @@ pub struct ProcessInfo {
     pub expensive_log_time: AtomicUnixTime,
     pub expensive_txn_log_time: AtomicUnixTime,
     pub stmt_ctx: Option<Arc<StatementContext>>,
+    /// Whether this snapshot originated from a session with an active/recent `StatementContext`
+    /// even when `stmt_ctx` is omitted to keep `SessionVars.stmt_ctx` uniquely owned (`D12.13 RL1`).
+    pub has_stmt_ctx: bool,
     pub mem_tracker: Option<Arc<Tracker>>,
     pub disk_tracker: Option<Arc<Tracker>>,
     pub sql_cpu_usage: Option<Arc<SQLCPUUsages>>,
@@ -132,6 +142,7 @@ impl Default for ProcessInfo {
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::none(),
             stmt_ctx: None,
+            has_stmt_ctx: false,
             mem_tracker: None,
             disk_tracker: None,
             sql_cpu_usage: None,
@@ -191,7 +202,7 @@ pub fn server_status_to_str(state: u16) -> String {
 
 impl ProcessInfo {
     /// Formats host[:port] matching Go's `net.JoinHostPort(pi.Host, pi.Port)`.
-    // go-part: ProcessInfo.ToRowForShow L1 (host formatting)
+    // glue: host:port helper for ProcessInfo.ToRowForShow
     pub fn formatted_host(&self) -> String {
         if self.port.is_empty() {
             return self.host.clone();
@@ -201,6 +212,107 @@ impl ProcessInfo {
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+
+    /// Formats `pi.CurTxnStartTS` in `tz` matching Go's `ProcessInfo.txnStartTs`
+    /// (`"01-02 15:04:05.000(<ts>)"`, or `""` when `cur_txn_start_ts == 0`).
+    // go: ProcessInfo.txnStartTs L1
+    pub fn txn_start_ts(&self, tz: &Arc<gotime::Location>) -> String {
+        if self.cur_txn_start_ts == 0 {
+            return String::new();
+        }
+        // Go `oracle.GetTimeFromTS(ts)`: upper bits are physical milliseconds since Unix epoch.
+        let physical_ms = (self.cur_txn_start_ts >> 18) as i64;
+        let sec = physical_ms.div_euclid(1000);
+        let ms = physical_ms.rem_euclid(1000);
+        let t = gotime::unix(sec, ms * 1_000_000).in_loc(tz);
+        let (_, month, day) = t.date();
+        let (hour, min, s) = t.clock();
+        let frac_ms = t.nanosecond() / 1_000_000;
+        format!(
+            "{:02}-{:02} {:02}:{:02}:{:02}.{:03}({})",
+            month as u8, day, hour, min, s, frac_ms, self.cur_txn_start_ts
+        )
+    }
+
+    /// Returns the 8-column row for `SHOW [FULL] PROCESSLIST` (Go `ProcessInfo.ToRowForShow`).
+    // go: ProcessInfo.ToRowForShow L1
+    pub fn to_row_for_show(&self, full: bool) -> Vec<Datum> {
+        let info = if self.info.is_empty() {
+            Datum::default()
+        } else if full {
+            new_string_datum(self.info.clone())
+        } else {
+            let truncated: String = self.info.chars().take(100).collect();
+            new_string_datum(truncated)
+        };
+        let elapsed_secs = SystemTime::now()
+            .duration_since(self.time)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let db = if self.db.is_empty() {
+            Datum::default()
+        } else {
+            new_string_datum(self.db.clone())
+        };
+        let cmd = Command2Str.get(&self.command).copied().unwrap_or("");
+        vec![
+            new_uint_datum(self.id),
+            new_string_datum(self.user.clone()),
+            new_string_datum(self.formatted_host()),
+            db,
+            new_string_datum(cmd),
+            new_uint_datum(elapsed_secs),
+            new_string_datum(server_status_to_str(self.state)),
+            info,
+        ]
+    }
+
+    /// Returns the 17-column row for `SELECT * FROM INFORMATION_SCHEMA.PROCESSLIST`
+    /// (Go `ProcessInfo.ToRow`).
+    // go: ProcessInfo.ToRow L1
+    pub fn to_row(&self, tz: &Arc<gotime::Location>) -> Vec<Datum> {
+        let mut bytes_consumed: i64 = 0;
+        let mut disk_consumed: i64 = 0;
+        let mut affected_rows: Option<u64> = None;
+        if self.stmt_ctx.is_some() || self.has_stmt_ctx {
+            if let Some(mem) = &self.mem_tracker {
+                bytes_consumed = mem.bytes_consumed();
+            }
+            if let Some(disk) = &self.disk_tracker {
+                disk_consumed = disk.bytes_consumed();
+            }
+            affected_rows = Some(
+                self.stmt_ctx
+                    .as_ref()
+                    .map_or(self.affected_rows, |sc| sc.affected_rows()),
+            );
+        }
+        let (tidb_cpu_ns, tikv_cpu_ns) = match &self.sql_cpu_usage {
+            Some(cpu) => {
+                let u = cpu.get_cpu_usages();
+                (
+                    u.tidb_cpu_time.as_nanos() as i64,
+                    u.tikv_cpu_time.as_nanos() as i64,
+                )
+            }
+            None => (0, 0),
+        };
+        let mut row = self.to_row_for_show(true);
+        row.reserve(9);
+        row.push(new_string_datum(self.digest.clone()));
+        row.push(new_int_datum(bytes_consumed));
+        row.push(new_int_datum(disk_consumed));
+        row.push(new_string_datum(self.txn_start_ts(tz)));
+        row.push(new_string_datum(self.resource_group_name.clone()));
+        row.push(new_string_datum(self.session_alias.clone()));
+        row.push(match affected_rows {
+            Some(n) => new_uint_datum(n),
+            None => Datum::default(),
+        });
+        row.push(new_int_datum(tidb_cpu_ns));
+        row.push(new_int_datum(tikv_cpu_ns));
+        row
     }
 
     /// Formats this `ProcessInfo` identically to Go's `ProcessInfo.String()` for log parity.

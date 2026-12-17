@@ -20,12 +20,14 @@ use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
-    TableCharacterSets, TableCheckConstraints, TableCollationCharacterSetApplicability,
-    TableCollations, TableColumnPrivileges, TableColumns, TableConstraints, TableEngines,
-    TableKeyColumn, TableKeywords, TablePartitions, TablePlacementPolicies, TableProfiling,
-    TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics,
-    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
+    TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+    TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges, TableColumns,
+    TableConstraints, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
+    TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies, TableProcesslist,
+    TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
+    TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+    TableTiDBIndexes, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -52,7 +54,7 @@ pub(crate) enum Retriever {
     /// `stmtSummaryRetriever` (`D14.2`).
     StmtSummary(StmtSummaryRetriever),
     /// `memtableRetriever` (`D12.13`).
-    MemTable(MemTableRetriever),
+    MemTable(Box<MemTableRetriever>),
     /// `hugeMemTableRetriever` (`D12.13` `IS4`: `INFORMATION_SCHEMA.COLUMNS`).
     HugeMemTable(Box<HugeMemTableRetriever>),
 }
@@ -65,7 +67,7 @@ pub struct MemTableReaderExec {
     // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
 }
 
-/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`–`SM4`).
+/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`–`SM4` + `RL1`).
 // glue: dispatch table check in executorBuilder.buildMemTable
 fn is_ported_infoschema_table(table_name_o: &str) -> bool {
     matches!(
@@ -95,6 +97,12 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableTablePrivileges
             | TableColumnPrivileges
             | TableUserAttributes
+            | TableProcesslist
+            | TableMemoryUsage
+            | TableMemoryUsageOpsHistory
+            | TableClientErrorsSummaryGlobal
+            | TableClientErrorsSummaryByUser
+            | TableClientErrorsSummaryByHost
     )
 }
 
@@ -151,19 +159,31 @@ pub async fn build_mem_table(
         } else {
             None
         };
+        let session_manager = sctx.session_manager();
+        let memory_usage_snapshot = if v.table.name.o.as_str() == TableMemoryUsage {
+            Some(sctx.memory_usage_snapshot())
+        } else {
+            None
+        };
+        let memory_usage_ops_history = if v.table.name.o.as_str() == TableMemoryUsageOpsHistory {
+            Some(sctx.memory_usage_ops_history())
+        } else {
+            None
+        };
         let vars = sctx.get_session_vars();
         let time_zone = vars
             .time_zone
             .as_ref()
             .map(Arc::clone)
             .unwrap_or_else(tidb_base::gostd::time::local);
+        let stmt_time_zone = vars.stmt_ctx().time_zone();
         let (prof_val, prof_ok) = vars.get_system_var("profiling");
         let profiling_enabled = prof_ok && tidb_opt_on(&prof_val);
         let mem_tracker = new_tracker(v.id() as isize, -1);
         if let Some(parent) = &vars.stmt_ctx().mem_tracker {
             mem_tracker.attach_to(parent)?;
         }
-        let retriever = Retriever::MemTable(
+        let retriever = Retriever::MemTable(Box::new(
             MemTableRetriever::new(
                 Arc::clone(&v.table),
                 v.columns.clone(),
@@ -177,8 +197,14 @@ pub async fn build_mem_table(
                 profiling_enabled,
                 precomputed_rows,
             )
-            .with_user(vars.user.clone()),
-        );
+            .with_user(vars.user.clone())
+            .with_runtime_local(
+                session_manager,
+                stmt_time_zone,
+                memory_usage_snapshot,
+                memory_usage_ops_history,
+            ),
+        ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
                 vars,
