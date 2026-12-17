@@ -367,9 +367,11 @@ pub fn filter_and_dedup_watches(
     });
 
     // 3. Deduplicate on `(resource_group_name, watch_text)` matching Go `addWatchList`:
-    //    - Uses a structured tuple key rather than Go's `ResourceGroupName + "/" + WatchText`
-    //      concatenation (`R97` / #1216) so resource group names containing `/` cannot collide
-    //      with `watch_text`.
+    //    - Uses a structured tuple key rather than Go's `QuarantineRecord.getRecordKey()`
+    //      (`ResourceGroupName + "/" + WatchText`, `R97` / #1216) so resource group names
+    //      containing `/` cannot collide with `watch_text`. Note: `tidb-rs` is read-only and
+    //      never deletes rows; in a mixed cluster a Go node's background sync still deletes the
+    //      colliding row directly from `mysql.tidb_runaway_watch`, after which both sides match.
     //    - `source == "manual"` (`force == true`): always overrides existing key (last manual wins).
     //    - non-manual (`force == false`): if key absent, insert; if existing `id == 0`, replace;
     //      otherwise drop later row (earliest non-zero ID wins).
@@ -866,8 +868,8 @@ mod tests {
 
     #[test]
     fn r97_runaway_watches_tuple_key_avoids_slash_collision() {
-        // R97 (#1216): Go's WatchRecord.GetRecordKey() concatenates `ResourceGroupName + "/" +
-        // WatchText`, causing ('rg_a', 'b/c') and ('rg_a/b', 'c') to collide on "rg_a/b/c".
+        // R97 (#1216): Go's QuarantineRecord.getRecordKey() concatenates `ResourceGroupName +
+        // "/" + WatchText`, causing ('rg_a', 'b/c') and ('rg_a/b', 'c') to collide on "rg_a/b/c".
         // tidb-rs keys by the tuple (resource_group_name, watch_text) and preserves both.
         let now = gotime::unix(1_700_001_000, 0).in_loc(&utc());
         let rows = filter_and_dedup_watches(
