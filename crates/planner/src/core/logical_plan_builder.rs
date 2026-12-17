@@ -30,10 +30,10 @@ use tidb_base::dbterror::plannererrors::{
     ErrCTERecursiveForbiddenJoinOrder, ErrCTERecursiveForbidsAggregation,
     ErrCTERecursiveRequiresNonRecursiveFirst, ErrCTERecursiveRequiresUnion, ErrDupFieldName,
     ErrFieldInGroupingNotGroupBy, ErrFieldInOrderNotSelect, ErrFieldNotInGroupBy,
-    ErrIllegalReference, ErrInternal, ErrInvalidRequiresSingleReference, ErrInvalidWildCard,
-    ErrMixOfGroupFuncAndFields, ErrNoSuchTable, ErrNonUniqTable, ErrNotSupportedYet,
-    ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied, ErrUnknown, ErrUnknownColumn,
-    ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain, ErrViewRecursive,
+    ErrIllegalReference, ErrInternal, ErrInvalidLateralJoin, ErrInvalidRequiresSingleReference,
+    ErrInvalidWildCard, ErrMixOfGroupFuncAndFields, ErrNoSuchTable, ErrNonUniqTable,
+    ErrNotSupportedYet, ErrPartitionClauseOnNonpartitioned, ErrTableaccessDenied, ErrUnknown,
+    ErrUnknownColumn, ErrUnsupportedType, ErrViewInvalid, ErrViewNoExplain, ErrViewRecursive,
     ErrWindowCircularityInWindowGraph, ErrWindowDuplicateName, ErrWindowFrameEndIllegal,
     ErrWindowFrameIllegal, ErrWindowFrameStartIllegal, ErrWindowFunctionIgnoresFrame,
     ErrWindowInvalidWindowFuncAliasUse, ErrWindowInvalidWindowFuncUse,
@@ -737,9 +737,12 @@ impl<'ast> PlanBuilder<'ast> {
         res
     }
 
-    /// buildResultSetNode. The LATERAL derived tables and the column alias list of `AS dt(c1,
-    /// ...)` are not in the Rust AST (spec §5).
-    // go: PlanBuilder.buildResultSetNode L2 (LATERAL and the column alias list are not in the Rust AST)
+    /// buildResultSetNode.
+    ///
+    /// L2: the `*ast.TableSource` arm is [`Self::build_table_source`]; the LATERAL scope
+    /// that Go restores in `defer` is restored here after it returns (also on error), in Go's
+    /// order (after the CTE check reset that `build_table_source` does).
+    // go: PlanBuilder.buildResultSetNode L2 (the TableSource arm is build_table_source; the LATERAL scope's defers run after it returns)
     pub fn build_result_set_node(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -752,75 +755,39 @@ impl<'ast> PlanBuilder<'ast> {
             ResultSetRef::Join(x) => self.build_join(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::Join(x)) => self.build_join(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::TableSource(x)) => {
-                let mut is_table_name = false;
-                let p = match &x.source {
-                    ast::ResultSetNode::Select(v) => {
-                        let ci = self.prepare_cte_check_for_sub_query();
-                        self.opt_flag |= FlagConstantPropagation;
-                        let r = self.build_select(ctx, v);
-                        self.reset_cte_check_for_sub_query(&ci);
-                        r?
-                    }
-                    ast::ResultSetNode::SetOpr(v) => {
-                        let ci = self.prepare_cte_check_for_sub_query();
-                        self.opt_flag |= FlagConstantPropagation;
-                        let r = self.build_set_opr(ctx, v);
-                        self.reset_cte_check_for_sub_query(&ci);
-                        r?
-                    }
-                    ast::ResultSetNode::TableName(v) => {
-                        is_table_name = true;
-                        self.build_data_source(ctx, v, &x.as_name)?
-                    }
-                    other => {
-                        return Err(ErrUnsupportedType
-                            .gen_with_stack_by_args(go_args![format!("{other:?}")]));
-                    }
-                };
-                if !x.as_name.l().is_empty() {
-                    // Non-LATERAL: preserve original behavior — update TblName in place
-                    // (`logical_plan_builder.go:526-533`). The names of a recursive CTE's
-                    // self-reference are the seed part's own (`tryBuildCTE`, `:4905-4907`),
-                    // so the write reaches the seed of every CTE being built as well.
-                    let seeds: Vec<PlanId> = self
-                        .outer_ctes
-                        .iter()
-                        .filter(|cte| cte.is_building)
-                        .filter_map(|cte| cte.seed_lp)
-                        .collect();
-                    set_tbl_name_shared(&mut ctx.arena, p, &seeds, &ci(&x.as_name));
+                // Scope lateral outer schemas based on whether this table source is LATERAL.
+                if self.lateral_outer_count == 0 {
+                    return self.build_table_source(ctx, x);
                 }
-                // `TableName` is not a select block, so we do not need to handle it.
-                if !is_table_name
-                    && let Some(block_as_names) = ctx.vars.planner_select_block_as_name.as_mut()
-                    && !block_as_names.is_empty()
-                {
-                    let qb_off = ctx.arena.get(p).query_block_offset();
-                    if qb_off >= 0 && (qb_off as usize) < block_as_names.len() {
-                        let out_names = names_of(&ctx.arena, p);
-                        if let Some(first) = out_names.first() {
-                            block_as_names[qb_off as usize] = crate::hint::HintTable {
-                                db_name: first.db_name.clone(),
-                                table_name: first.tbl_name.clone(),
-                                ..Default::default()
-                            };
-                        }
-                    }
+                if !x.lateral {
+                    // Non-LATERAL derived table: temporarily hide outer schemas pushed
+                    // for LATERAL so the subquery cannot resolve outer columns that are
+                    // only available to LATERAL siblings.
+                    let n = self.lateral_outer_count;
+                    let saved_schemas = self.outer_schemas.split_off(self.outer_schemas.len() - n);
+                    let saved_names = self.outer_names.split_off(self.outer_names.len() - n);
+                    let saved_count = self.lateral_outer_count;
+                    self.lateral_outer_count = 0;
+                    let res = self.build_table_source(ctx, x);
+                    self.outer_schemas.extend(saved_schemas);
+                    self.outer_names.extend(saved_names);
+                    self.lateral_outer_count = saved_count;
+                    res
+                } else {
+                    // LATERAL derived table: "adopt" the lateral outer schemas into
+                    // regular correlated scope so that non-LATERAL subqueries nested
+                    // inside this LATERAL table can still resolve outer columns.
+                    let saved_count = self.lateral_outer_count;
+                    self.lateral_outer_count = 0;
+                    // Set flag to allow ORDER BY/LIMIT in this specific LATERAL subquery
+                    // within recursive CTEs. Scoped to this TableSource only.
+                    let save_building_lateral = self.building_lateral_subquery;
+                    self.building_lateral_subquery = true;
+                    let res = self.build_table_source(ctx, x);
+                    self.lateral_outer_count = saved_count;
+                    self.building_lateral_subquery = save_building_lateral;
+                    res
                 }
-                // Duplicate column name in one table is not allowed.
-                // "select * from (select 1, 1) as a;" is duplicate
-                let mut dup_names: Vec<&str> =
-                    Vec::with_capacity(schema_of(&ctx.arena, p).columns.len());
-                for name in names_of(&ctx.arena, p) {
-                    let col_name = name.col_name.o.as_str();
-                    if dup_names.contains(&col_name) {
-                        return Err(
-                            ErrDupFieldName.gen_with_stack_by_args(go_args![col_name.to_owned()])
-                        );
-                    }
-                    dup_names.push(col_name);
-                }
-                Ok(p)
             }
             ResultSetRef::Node(ast::ResultSetNode::Select(x)) => self.build_select(ctx, x),
             ResultSetRef::Node(ast::ResultSetNode::SetOpr(x)) => self.build_set_opr(ctx, x),
@@ -839,13 +806,159 @@ impl<'ast> PlanBuilder<'ast> {
         }
     }
 
+    /// The `*ast.TableSource` arm of buildResultSetNode (Go's lines 476-582 of
+    /// `logical_plan_builder.go`), called by [`Self::build_result_set_node`] inside the
+    /// LATERAL scope.
+    // glue: the *ast.TableSource arm of PlanBuilder.buildResultSetNode (split out so the LATERAL scope's defers run after it)
+    fn build_table_source(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        x: &'ast ast::TableSource,
+    ) -> Result<PlanId, Error> {
+        let mut is_table_name = false;
+        let p = match &x.source {
+            ast::ResultSetNode::Select(v) => {
+                let ci = self.prepare_cte_check_for_sub_query();
+                self.opt_flag |= FlagConstantPropagation;
+                let r = self.build_select(ctx, v);
+                self.reset_cte_check_for_sub_query(&ci);
+                r?
+            }
+            ast::ResultSetNode::SetOpr(v) => {
+                let ci = self.prepare_cte_check_for_sub_query();
+                self.opt_flag |= FlagConstantPropagation;
+                let r = self.build_set_opr(ctx, v);
+                self.reset_cte_check_for_sub_query(&ci);
+                r?
+            }
+            ast::ResultSetNode::TableName(v) => {
+                is_table_name = true;
+                self.build_data_source(ctx, v, &x.as_name)?
+            }
+            other => {
+                return Err(
+                    ErrUnsupportedType.gen_with_stack_by_args(go_args![format!("{other:?}")])
+                );
+            }
+        };
+        if !x.as_name.l().is_empty() {
+            if x.lateral {
+                // LATERAL derived tables: clone output names to avoid mutating shared
+                // structs across correlated re-executions, and clear DBName so that
+                // error messages show "alias.col" not "db.alias.col".
+                let as_name = ci(&x.as_name);
+                let cloned_names: NameSlice = names_of(&ctx.arena, p)
+                    .iter()
+                    .map(|name| {
+                        if name.hidden {
+                            return Arc::clone(name);
+                        }
+                        let db_name = if is_table_name {
+                            name.db_name.clone()
+                        } else {
+                            CIStr::default()
+                        };
+                        Arc::new(FieldName {
+                            db_name,
+                            orig_tbl_name: name.orig_tbl_name.clone(),
+                            orig_col_name: name.orig_col_name.clone(),
+                            tbl_name: as_name.clone(),
+                            col_name: name.col_name.clone(),
+                            raw_col_name: name.raw_col_name.clone(),
+                            not_explicit_usable: name.not_explicit_usable,
+                            redundant: name.redundant,
+                            hidden: name.hidden,
+                        })
+                    })
+                    .collect();
+                ctx.arena.set_output_names(p, cloned_names);
+            } else {
+                // Non-LATERAL: preserve original behavior — update TblName in place
+                // (`logical_plan_builder.go:526-533`). The names of a recursive CTE's
+                // self-reference are the seed part's own (`tryBuildCTE`, `:4905-4907`),
+                // so the write reaches the seed of every CTE being built as well.
+                let seeds: Vec<PlanId> = self
+                    .outer_ctes
+                    .iter()
+                    .filter(|cte| cte.is_building)
+                    .filter_map(|cte| cte.seed_lp)
+                    .collect();
+                set_tbl_name_shared(&mut ctx.arena, p, &seeds, &ci(&x.as_name));
+            }
+        }
+        // Apply column alias list from AS dt(c1, c2, ...) syntax.
+        // Only valid for derived tables (not table names); parser enforces this.
+        if !is_table_name && !x.column_names.is_empty() {
+            // Count visible output columns to validate against the alias list.
+            let names = names_of(&ctx.arena, p);
+            let visible_count = names.iter().filter(|name| !name.hidden).count();
+            if visible_count != x.column_names.len() {
+                return Err((*ErrViewWrongList).clone());
+            }
+            // Go writes the (LATERAL-cloned) FieldName structs in place; the names are
+            // replaced here (the column alias list exists only on LATERAL tables, whose
+            // names were just cloned).
+            let mut aliases = x.column_names.iter();
+            let aliased: NameSlice = names
+                .iter()
+                .map(|name| {
+                    if name.hidden {
+                        return Arc::clone(name);
+                    }
+                    let alias = ci(aliases.next().expect("one alias per visible column"));
+                    let mut n = FieldName::clone(name);
+                    n.col_name = alias.clone();
+                    n.orig_col_name = alias;
+                    n.raw_col_name = None;
+                    Arc::new(n)
+                })
+                .collect();
+            ctx.arena.set_output_names(p, aliased);
+        }
+        // `TableName` is not a select block, so we do not need to handle it.
+        let current_db = CIStr::new(&ctx.vars.current_db);
+        if !is_table_name
+            && let Some(block_as_names) = ctx.vars.planner_select_block_as_name.as_mut()
+            && !block_as_names.is_empty()
+        {
+            let qb_off = ctx.arena.get(p).query_block_offset();
+            if qb_off >= 0 && (qb_off as usize) < block_as_names.len() {
+                let out_names = names_of(&ctx.arena, p);
+                if let Some(first) = out_names.first() {
+                    let db_name = if x.lateral {
+                        // LATERAL derived tables clear DBName on output names, so use CurrentDB
+                        // for hint generation (e.g. leading()) which needs the qualified form.
+                        current_db
+                    } else {
+                        first.db_name.clone()
+                    };
+                    block_as_names[qb_off as usize] = crate::hint::HintTable {
+                        db_name,
+                        table_name: first.tbl_name.clone(),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        // Duplicate column name in one table is not allowed.
+        // "select * from (select 1, 1) as a;" is duplicate
+        let mut dup_names: Vec<&str> = Vec::with_capacity(schema_of(&ctx.arena, p).columns.len());
+        for name in names_of(&ctx.arena, p) {
+            let col_name = name.col_name.o.as_str();
+            if dup_names.contains(&col_name) {
+                return Err(ErrDupFieldName.gen_with_stack_by_args(go_args![col_name.to_owned()]));
+            }
+            dup_names.push(col_name);
+        }
+        Ok(p)
+    }
+
     /// buildJoin.
     ///
     /// L2 (each unreachable or not-yet-ported branch is named, none is skipped silently):
-    /// - LATERAL (`isLateral`, `buildLateralJoin`, the outer-schema stack): the parser never
-    ///   builds a LATERAL table source yet (`TableSource.lateral` is always false, D02.2);
-    ///   when it does, the branch stops at `blocked-by:D09.3` (the apply and LATERAL part)
-    ///   where Go pushes the outer schemas.
+    /// - LATERAL: Go's defer that pops the outer schema pushed for the right side runs after
+    ///   the Apply decision and `buildLateralJoin` (both inside the deferred scope); here the
+    ///   pop follows them, also on error.
     /// - The recursive CTE on the right side of a LEFT JOIN (`:818-820`): Rust has no
     ///   `LogicalCTETable` yet (CTEs, D09.5), so the right plan is never one.
     /// - The `LogicalApply` arms of the full-schema merge: there is no `LogicalApply` yet
@@ -856,7 +969,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// - The join is put into the arena before the ON rewrite, because the rewriter resolves
     ///   names against it (its full schema included); the plan ids are allocated in Go's
     ///   order (left, right, join, then the selection of an inner join's ON).
-    // go: PlanBuilder.buildJoin L2 (see above: LATERAL, CTE and apply branches are unreachable)
+    // go: PlanBuilder.buildJoin L2 (see above: the LATERAL scope's defer, the CTE and apply branches)
     pub fn build_join(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -891,15 +1004,73 @@ impl<'ast> PlanBuilder<'ast> {
         let left_plan = self.build_result_set_node(ctx, ResultSetRef::Node(left), false)?;
 
         // For LATERAL: Push left side schema onto outerSchemas stack
-        if is_lateral {
-            // glue: blocked-by:D09.3 (LATERAL derived tables: the outer schema stack and buildLateralJoin, the apply part)
-            return Err(blocked(
-                "D09.3",
-                "a LATERAL derived table (buildLateralJoin)",
-            ));
-        }
-
-        let right_plan = self.build_result_set_node(ctx, ResultSetRef::Node(right), false)?;
+        // This makes left-side columns visible when building right-side subquery
+        let right_plan = if is_lateral {
+            // For USING/NATURAL joins, use FullSchema/FullNames which include redundant columns
+            // that were merged (e.g., both t1.a and t2.a from JOIN ... USING(a))
+            // Walk through wrapper operators (e.g., LogicalSelection from ON clauses) to find
+            // the underlying LogicalJoin/LogicalApply that may carry FullSchema.
+            let (outer_schema, outer_names) = match find_join_full_schema(&ctx.arena, left_plan) {
+                Some((full_schema, full_names)) => (full_schema.clone(), full_names.clone()),
+                None => (
+                    schema_of(&ctx.arena, left_plan).clone(),
+                    names_of(&ctx.arena, left_plan).clone(),
+                ),
+            };
+            self.outer_schemas.push(outer_schema);
+            self.outer_names.push(outer_names);
+            self.lateral_outer_count += 1;
+            // Go's single defer: the cleanup runs in all paths (success and error).
+            // Note: buildingLateralSubquery is NOT set here — it is set per-TableSource in
+            // buildResultSetNode when x.Lateral is true, so non-LATERAL siblings don't
+            // bypass recursive-CTE ORDER BY/LIMIT checks.
+            let res = self.build_result_set_node(ctx, ResultSetRef::Node(right), false);
+            let res = res.and_then(|right_plan| {
+                // Decide whether this join should produce a LogicalApply.
+                // containsLateralTableSource (isLateral) was used above only to decide
+                // whether to push outerSchemas. The LogicalApply decision requires a
+                // tighter check so that a LATERAL nested *inside* the right subtree —
+                // one that correlates only with something inside that subtree, not with
+                // the current left side — does not cause the outer join to be mis-classified
+                // as a lateral apply.
+                //
+                // We call buildLateralJoin only when:
+                //   (a) the immediate right operand is itself a LATERAL TableSource, OR
+                //   (b) rightPlan carries correlated columns that reference the left schema.
+                //
+                // Condition (b) is the safety net: if a nested LATERAL inside the right
+                // subtree does reference the current left schema (unusual but possible),
+                // we still produce the correct LogicalApply.
+                let outer_schema = match find_join_full_schema(&ctx.arena, left_plan) {
+                    Some((full_schema, _)) => full_schema,
+                    None => schema_of(&ctx.arena, left_plan),
+                };
+                let immediate_is_lateral = is_immediate_lateral_table_source(right);
+                let cor_cols = crate::util::coreusage::extract_cor_columns_by_schema4_logical_plan(
+                    &ctx.arena,
+                    right_plan,
+                    outer_schema,
+                );
+                if immediate_is_lateral || !cor_cols.is_empty() {
+                    return self
+                        .build_lateral_join(ctx, left_plan, right_plan, join_node)
+                        .map(Err);
+                }
+                // No direct lateral correlation with the left side; fall through to a
+                // normal LogicalJoin.  The nested LATERAL was already handled by its
+                // own buildJoin call and is now encapsulated inside rightPlan.
+                Ok(Ok(right_plan))
+            });
+            self.outer_schemas.pop();
+            self.outer_names.pop();
+            self.lateral_outer_count -= 1;
+            match res? {
+                Ok(right_plan) => right_plan,
+                Err(apply) => return Ok(apply),
+            }
+        } else {
+            self.build_result_set_node(ctx, ResultSetRef::Node(right), false)?
+        };
 
         // The recursive part in CTE must not be on the right side of a LEFT JOIN.
         if join_node.tp == ast::JoinType::LeftJoin
@@ -1046,6 +1217,198 @@ impl<'ast> PlanBuilder<'ast> {
         }
 
         Ok(ctx.arena.alloc(Box::new(join_plan)))
+    }
+
+    /// buildLateralJoin builds a LogicalApply for LATERAL derived tables.
+    /// LATERAL makes left-side columns available to the right-side subquery,
+    /// which is semantically equivalent to a correlated subquery.
+    ///
+    /// The Apply is put into the arena before the ON rewrite, because the rewriter resolves
+    /// names against it (as in `build_join`); Go's plan ids come in the same order.
+    // go: PlanBuilder.buildLateralJoin L1 [M-PLAN, M-CTX]
+    fn build_lateral_join(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        left_plan: PlanId,
+        right_plan: PlanId,
+        join_node: &'ast ast::Join,
+    ) -> Result<PlanId, Error> {
+        // NATURAL JOIN and USING clauses are not supported with LATERAL derived tables.
+        // These clauses match columns by name between two tables, but LATERAL subqueries
+        // define their own output column names which typically don't match the left-side table.
+        if join_node.natural_join {
+            return Err(ErrInvalidLateralJoin
+                .gen_with_stack_by_args(go_args!["NATURAL JOIN is not supported with LATERAL"]));
+        }
+        if !join_node.using.is_empty() {
+            return Err(ErrInvalidLateralJoin
+                .gen_with_stack_by_args(go_args!["USING clause is not supported with LATERAL"]));
+        }
+
+        // Extract correlated columns from right side that reference left side.
+        // Use FullSchema when leftPlan contains a USING/NATURAL join, so we capture
+        // correlated columns that reference the redundant (merged) join columns.
+        // Walk through wrapper operators (e.g., LogicalSelection) to find FullSchema.
+        let outer_schema = match find_join_full_schema(&ctx.arena, left_plan) {
+            Some((full_schema, _)) => full_schema,
+            None => schema_of(&ctx.arena, left_plan),
+        };
+        let cor_cols = crate::util::coreusage::extract_cor_columns_by_schema4_logical_plan(
+            &ctx.arena,
+            right_plan,
+            outer_schema,
+        );
+
+        // Determine join type based on AST.
+        // Currently supports INNER JOIN and comma syntax (which the parser represents as CrossJoin).
+        // LEFT/RIGHT JOIN will be added in a follow-up PR.
+        let join_type = match join_node.tp {
+            ast::JoinType::LeftJoin => {
+                return Err(ErrInvalidLateralJoin
+                    .gen_with_stack_by_args(go_args!["LEFT JOIN is not supported with LATERAL"]));
+            }
+            ast::JoinType::RightJoin => {
+                return Err(ErrInvalidLateralJoin
+                    .gen_with_stack_by_args(go_args!["RIGHT JOIN is not supported with LATERAL"]));
+            }
+            // Comma syntax (ast.CrossJoin) and explicit INNER JOIN
+            ast::JoinType::CrossJoin => JoinType::InnerJoin,
+        };
+
+        // Build LogicalApply (leveraging existing correlated subquery infrastructure)
+        // Note: We enable decorrelation optimization, which will attempt to convert the
+        // nested loop (LogicalApply) into a more efficient join when safe. The decorrelator
+        // is conservative and will only transform patterns it can prove are semantically equivalent.
+        // Complex cases (aggregates with correlation, non-deterministic functions, etc.) will
+        // remain as Apply and use nested loop execution.
+        self.opt_flag |=
+            FlagPredicatePushDown | FlagBuildKeyInfo | FlagDecorrelate | FlagConstantPropagation;
+
+        let mut ap = LogicalApply::init(ctx, self.get_select_offset());
+        ap.join.join_type = join_type;
+        ap.cor_cols = cor_cols;
+        ap.no_decorrelate = false; // Allow decorrelation; optimizer will decide if safe
+        ap.is_lateral = true; // Mark as LATERAL join to prevent unsafe elimination in PruneColumns
+
+        ap.set_children(vec![left_plan, right_plan]);
+        ap.join.sp.set_schema(Some(
+            merge_schema(
+                Some(schema_of(&ctx.arena, left_plan)),
+                Some(schema_of(&ctx.arena, right_plan)),
+            )
+            .expect("both schemas are set"),
+        ));
+
+        // Note: nullability adjustment is not needed for InnerJoin (the only type supported currently).
+        // When LEFT/RIGHT JOIN support is added, ResetNotNullFlag must be called here.
+
+        // Clone output names to avoid sharing FieldName structs that might be mutated later.
+        // Do NOT override DBName here: derived-table outputs already carry DBName="" from
+        // buildResultSetNode, and real-table columns inside a nested right subtree (e.g.
+        // t2 in "t2 CROSS JOIN LATERAL(...)") must keep their original DBName so that
+        // schema-qualified references like ORDER BY test.t2.a continue to resolve.
+        let left_len = schema_of(&ctx.arena, left_plan).len();
+        let right_len = schema_of(&ctx.arena, right_plan).len();
+        let mut output_names: NameSlice = vec![EmptyName.clone(); left_len + right_len];
+        for (i, name) in names_of(&ctx.arena, left_plan).iter().enumerate() {
+            output_names[i] = Arc::new(FieldName::clone(name));
+        }
+        for (i, name) in names_of(&ctx.arena, right_plan).iter().enumerate() {
+            output_names[left_len + i] = Arc::new(FieldName::clone(name));
+        }
+        ap.join.sp.set_output_names(output_names);
+
+        // Set FullSchema and FullNames for USING clause handling (consistent with buildJoin).
+        // Even though LATERAL typically doesn't use USING, LogicalApply extends LogicalJoin
+        // which has these fields, so we should set them for correctness.
+        let (l_full_schema, l_full_names) = match find_join_full_schema(&ctx.arena, left_plan) {
+            Some(full) => full,
+            None => (
+                schema_of(&ctx.arena, left_plan),
+                names_of(&ctx.arena, left_plan),
+            ),
+        };
+        // When buildLateralJoin is triggered by condition (b) (correlated columns in a nested
+        // right subtree), rightPlan may itself be a LogicalJoin or LogicalApply with its own
+        // FullSchema from a USING/NATURAL join on the right side. Propagate it upward the same
+        // way buildJoin does for the right child.
+        let (r_full_schema, r_full_names) = match find_join_full_schema(&ctx.arena, right_plan) {
+            Some(full) => full,
+            None => (
+                schema_of(&ctx.arena, right_plan),
+                names_of(&ctx.arena, right_plan),
+            ),
+        };
+
+        let full_schema =
+            merge_schema(Some(l_full_schema), Some(r_full_schema)).expect("both schemas are set");
+
+        // Mark inner CTEs against FullSchema so correlations via USING/NATURAL
+        // merged columns are detected and the CTE storage is reset per outer row.
+        set_is_in_apply_for_cte(&ctx.arena, right_plan, &full_schema);
+
+        // Note: FullSchema nullability adjustment is not needed for InnerJoin.
+        // When LEFT/RIGHT JOIN support is added, ResetNotNullFlag must be called here.
+
+        let mut full_names: NameSlice = Vec::with_capacity(l_full_names.len() + r_full_names.len());
+        for l_name in l_full_names {
+            full_names.push(Arc::new(FieldName::clone(l_name)));
+        }
+        for r_name in r_full_names {
+            full_names.push(Arc::new(FieldName::clone(r_name)));
+        }
+        ap.join.full_schema = Some(full_schema);
+        ap.join.full_names = full_names;
+
+        let ap_id = ctx.arena.alloc(Box::new(ap));
+
+        // Handle ON conditions if present
+        if let Some(on) = &join_node.on {
+            self.cur_clause = ClauseCode::OnClause;
+            // Known difference from Go (ruling R36, spec D09.3 §4.8 item 6 and §7 item 10):
+            // Go's buildLateralJoin rewrites ON without switching checkColPriv
+            // (logical_plan_builder.go:1068-1070), so the ON columns register no column
+            // privilege. tidb-rs checks them like an ordinary JOIN ... ON (buildJoin:923-926):
+            // the option is switched for the rewrite and restored on success and on error.
+            let origin_col_priv = self.check_col_priv;
+            self.check_col_priv = CheckSelectColumnPrivOption::ReportColumnErrOption;
+            let res = self.rewrite_in_plan(ctx, VisitExpr::Ast(&on.expr), ap_id, None, false);
+            self.check_col_priv = origin_col_priv;
+            let (on_expr, new_plan) = res?;
+            if new_plan != ap_id {
+                return Err(ErrInvalidLateralJoin
+                    .gen_with_stack_by_args(go_args!["ON condition contains subqueries"]));
+            }
+            let on_expr = on_expr.expect("an ON condition rewrites to an expression");
+            let on_condition = split_cnf_items(&on_expr);
+            with_detached(ctx, ap_id, |node, ctx| {
+                node.as_any_mut()
+                    .downcast_mut::<LogicalApply>()
+                    .expect("the apply just built")
+                    .join
+                    .attach_on_conds(ctx, &on_condition)
+            })?;
+        }
+
+        // Note: nullability reset for outer joins not needed for InnerJoin.
+
+        // Merge handle maps (copied from buildJoin)
+        let handle_map1 = self.handle_helper.pop_map();
+        let handle_map2 = self.handle_helper.pop_map();
+        self.handle_helper
+            .merge_and_push(handle_map1.as_ref(), handle_map2.as_ref());
+
+        // Set join hints if any
+        let table_hints = self.table_hints().cloned();
+        with_detached(ctx, ap_id, |node, ctx| {
+            node.as_any_mut()
+                .downcast_mut::<LogicalApply>()
+                .expect("the apply just built")
+                .join
+                .set_preferred_join_type_and_order(ctx, table_hints.as_ref());
+        });
+
+        Ok(ap_id)
     }
 
     /// TableHints returns the *PlanHints of PlanBuilder for the current SELECT block.
@@ -7759,8 +8122,8 @@ impl<'ast> PlanBuilder<'ast> {
                     "ORDER BY / LIMIT / SELECT DISTINCT in recursive query block of Common Table Expression"
                 ]));
             }
-            // Check for ORDER BY and LIMIT
-            if sel.order_by.is_some() || sel.limit.is_some() {
+            // Check for ORDER BY and LIMIT - allow them only within LATERAL subqueries
+            if (sel.order_by.is_some() || sel.limit.is_some()) && !self.building_lateral_subquery {
                 return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
                     "ORDER BY / LIMIT / SELECT DISTINCT in recursive query block of Common Table Expression"
                 ]));
@@ -9816,6 +10179,7 @@ impl<'ast> PlanBuilder<'ast> {
             building_cte: false,
             is_cte: false,
             name_map_cte: HashSet::new(),
+            building_lateral_subquery: false,
             lateral_outer_count: 0,
             sub_query_ctx: SubQueryCtx::default(),
             correlated_agg_mapper: HashMap::new(),
@@ -10124,11 +10488,7 @@ fn contains_lateral_table_source(node: &ast::ResultSetNode) -> bool {
 /// A parenthesized single-table form (Join{Left: source, Right: nil}) is transparent and
 /// is unwrapped, but a multi-table join on the right side is not itself a LATERAL source.
 /// This is used after rightPlan is built to decide whether to produce a LogicalApply.
-///
-/// Its only caller is the LATERAL branch of `buildJoin`, which stops at
-/// `blocked-by:D09.3` until the apply part is ported, so it is unused outside tests.
 // go: isImmediateLateralTableSource L1
-#[allow(dead_code)]
 fn is_immediate_lateral_table_source(node: &ast::ResultSetNode) -> bool {
     match node {
         ast::ResultSetNode::TableSource(n) => n.lateral,
@@ -10580,6 +10940,7 @@ mod tests {
                 source: ast::ResultSetNode::TableName(Box::default()),
                 as_name: ast::CIStr::default(),
                 lateral,
+                column_names: Vec::new(),
             }))
         };
         let join = |left: ast::ResultSetNode, right: Option<ast::ResultSetNode>| {
@@ -10609,6 +10970,7 @@ mod tests {
             source: join(ts(false), Some(ts(true))),
             as_name: ast::CIStr::default(),
             lateral: false,
+            column_names: Vec::new(),
         }));
         assert!(contains_lateral_table_source(&derived));
         assert!(!is_immediate_lateral_table_source(&derived));

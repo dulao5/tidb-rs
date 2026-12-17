@@ -8,6 +8,8 @@
 //! - R31: missing-table checks in `preprocess::table_by_name` check `SelectPriv` (`column = "*"`)
 //!   for read statements so non-SELECT grantees (`u_db_ins` holding `INSERT ON test.*`) receive
 //!   `1142` instead of `1146`, while `SELECT ON test.*` (`u_db_sel`) and `root` receive `1146`.
+//! - R36: the ON clause of a LATERAL join checks column privileges like an ordinary
+//!   `JOIN ... ON` (`specs/D09.3-join-build/spec.md` §4.8 item 6), where Go v8.5.8 checks none.
 
 use std::sync::Arc;
 
@@ -707,4 +709,32 @@ fn r30_view_denied_1142_precedes_inner_view_invalid_1356() {
             .expect_err(&format!("{caller} on invalid view `{sql}` must fail 1356"));
         assert_eq!(err.code(), 1356, "{caller} on `{sql}`: {err}");
     }
+}
+
+/// Pins ruling R36 (spec D09.3 §4.8 item 6, §6.3): `u_cola` (only `SELECT(a) ON test.t`) cannot
+/// reference `t.b` in the ON clause of a LATERAL join (`1143` for column `b`); the same
+/// statement with `t.a` in ON passes, and `u_tbl` (`SELECT ON test.t`) passes the original one.
+#[test]
+fn lateral_on_clause_requires_column_privilege() {
+    let tables = spec_tables();
+    let handle = spec_privilege_handle();
+    let denied = "SELECT d.x FROM t JOIN LATERAL (SELECT t.a AS x) d ON t.b = d.x";
+    let err = plan_as_user(&tables, &handle, Some("u_cola"), "test", denied)
+        .expect_err("u_cola must not read t.b through the LATERAL ON clause");
+    assert_eq!(err.code(), 1143, "{err}");
+    assert_eq!(
+        err.to_string(),
+        "[planner:1143]SELECT command denied to user 'u_cola'@'%' for column 'b' in table 't'"
+    );
+    let allowed = "SELECT d.x FROM t JOIN LATERAL (SELECT t.a AS x) d ON t.a = d.x";
+    assert_privilege_passed(
+        plan_as_user(&tables, &handle, Some("u_cola"), "test", allowed),
+        "u_cola",
+        allowed,
+    );
+    assert_privilege_passed(
+        plan_as_user(&tables, &handle, Some("u_tbl"), "test", denied),
+        "u_tbl",
+        denied,
+    );
 }

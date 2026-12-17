@@ -2956,7 +2956,7 @@ SelectStmt -> Stmt:
         Stmt::Select(st)
     } }
   | tableKwd TableName OrderByOptional SelectStmtLimitOpt SelectLockOpt SelectStmtIntoOption { {
-        let ts = ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName($2), as_name: CIStr::default(), lateral: false }));
+        let ts = ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName($2), as_name: CIStr::default(), lateral: false, column_names: Vec::new() }));
         let from = Box::new(TableRefsClause { table_refs: Box::new(Join { left: Some(ts), ..Default::default() }) });
         Stmt::Select(Box::new(SelectStmt {
             kind: SelectStmtKind::Table, fields: Box::new(FieldList { fields: vec![SelectField { wild_card: Some(Box::default()), ..Default::default() }] }), from: Some(from),
@@ -3168,15 +3168,20 @@ TableFactor -> ResultSetNode:
         tn.index_hints = $5;
         if let Some(ts) = $6 { tn.table_sample = Some(ts); }
         if let Some(a) = $4 { tn.as_of = Some(a); }
-        ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName(tn), as_name: $3, lateral: false }))
+        ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName(tn), as_name: $3, lateral: false, column_names: Vec::new() }))
     } }
   | SubSelect TableAsNameOpt { {
         match $1 {
-            Expr::Subquery(sq) => ResultSetNode::TableSource(Box::new(TableSource { source: sq.query, as_name: $2, lateral: false })),
+            Expr::Subquery(sq) => ResultSetNode::TableSource(Box::new(TableSource { source: sq.query, as_name: $2, lateral: false, column_names: Vec::new() })),
             other => unreachable!("SubSelect yields a SubqueryExpr, got {other:?}"),
         }
     } }
-  | lateral SubSelect TableAsName IdentListWithParenOpt { ph("TableFactor#2", $span, vec![Box::new($2) as Item, Box::new($3) as Item, Box::new($4) as Item]) }
+  | lateral SubSelect TableAsName IdentListWithParenOpt { {
+        match $2 {
+            Expr::Subquery(sq) => ResultSetNode::TableSource(Box::new(TableSource { source: sq.query, as_name: $3, lateral: true, column_names: $4 })),
+            other => unreachable!("SubSelect yields a SubqueryExpr, got {other:?}"),
+        }
+    } }
   | '(' TableRefs ')' { {
         let mut j = $2;
         j.explicit_parens = true;
