@@ -79,6 +79,16 @@ pub const TablePlacementPolicies: &str = "PLACEMENT_POLICIES";
 pub const TableCheckConstraints: &str = "CHECK_CONSTRAINTS";
 /// TableTiDBCheckConstraints is the list of CHECK constraints, with non-standard TiDB extensions.
 pub const TableTiDBCheckConstraints: &str = "TIDB_CHECK_CONSTRAINTS";
+/// TableUserPrivileges is the string constant of infoschema user privilege table.
+pub const TableUserPrivileges: &str = "USER_PRIVILEGES";
+/// TableSchemaPrivileges provides information about schema privileges.
+pub const TableSchemaPrivileges: &str = "SCHEMA_PRIVILEGES";
+/// TableTablePrivileges provides information about table privileges.
+pub const TableTablePrivileges: &str = "TABLE_PRIVILEGES";
+/// TableColumnPrivileges provides information about column privileges.
+pub const TableColumnPrivileges: &str = "COLUMN_PRIVILEGES";
+/// TableUserAttributes is the string constant of user_attributes view.
+pub const TableUserAttributes: &str = "USER_ATTRIBUTES";
 
 /// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
 pub const CatalogVal: &str = "def";
@@ -141,6 +151,10 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableKeyColumn, InformationSchemaDBID + 12),
     (TableReferConst, InformationSchemaDBID + 13),
     (TableConstraints, InformationSchemaDBID + 16),
+    (TableUserPrivileges, InformationSchemaDBID + 18),
+    (TableSchemaPrivileges, InformationSchemaDBID + 19),
+    (TableTablePrivileges, InformationSchemaDBID + 20),
+    (TableColumnPrivileges, InformationSchemaDBID + 21),
     (TableEngines, InformationSchemaDBID + 22),
     (TableViews, InformationSchemaDBID + 23),
     (
@@ -172,6 +186,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     ),
     (TablePlacementPolicies, InformationSchemaDBID + 79),
     (TableVariablesInfo, InformationSchemaDBID + 82),
+    (TableUserAttributes, InformationSchemaDBID + 83),
     (TableCheckConstraints, InformationSchemaDBID + 90),
     (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
     (TableKeywords, InformationSchemaDBID + 92),
@@ -1447,6 +1462,121 @@ fn table_keywords_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableUserPrivilegesCols` (`pkg/infoschema/tables.go:680-685`, 4 columns).
+fn table_user_privileges_cols() -> Vec<columnInfo> {
+    vec![
+        col("GRANTEE", mysql::TypeVarchar, 81),
+        col("TABLE_CATALOG", mysql::TypeVarchar, 512),
+        col("PRIVILEGE_TYPE", mysql::TypeVarchar, 64),
+        col("IS_GRANTABLE", mysql::TypeVarchar, 3),
+    ]
+}
+
+/// `tableSchemaPrivilegesCols` (`pkg/infoschema/tables.go:687-693`, 5 columns).
+fn table_schema_privileges_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("GRANTEE", mysql::TypeVarchar, 81)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("PRIVILEGE_TYPE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("IS_GRANTABLE", mysql::TypeVarchar, 3)
+        },
+    ]
+}
+
+/// `tableTablePrivilegesCols` (`pkg/infoschema/tables.go:695-702`, 6 columns).
+fn table_table_privileges_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("GRANTEE", mysql::TypeVarchar, 81)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("PRIVILEGE_TYPE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("IS_GRANTABLE", mysql::TypeVarchar, 3)
+        },
+    ]
+}
+
+/// `tableColumnPrivilegesCols` (`pkg/infoschema/tables.go:704-712`, 7 columns).
+fn table_column_privileges_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("GRANTEE", mysql::TypeVarchar, 81)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLUMN_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("PRIVILEGE_TYPE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("IS_GRANTABLE", mysql::TypeVarchar, 3)
+        },
+    ]
+}
+
+/// `tableUserAttributesCols` (`pkg/infoschema/tables.go:1659-1663`, 3 columns).
+fn table_user_attributes_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("USER", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("HOST", mysql::TypeVarchar, 255)
+        },
+        col("ATTRIBUTE", mysql::TypeLongBlob, UnspecifiedLength),
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1464,6 +1594,10 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableKeyColumn, key_column_usage_cols()),
             (TableReferConst, refer_const_cols()),
             (TableConstraints, table_constraints_cols()),
+            (TableUserPrivileges, table_user_privileges_cols()),
+            (TableSchemaPrivileges, table_schema_privileges_cols()),
+            (TableTablePrivileges, table_table_privileges_cols()),
+            (TableColumnPrivileges, table_column_privileges_cols()),
             (TableEngines, table_engines_cols()),
             (TableViews, table_views_cols()),
             (
@@ -1486,6 +1620,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableDeadlocks, table_deadlocks_cols()),
             (TablePlacementPolicies, table_placement_policies_cols()),
             (TableVariablesInfo, table_variables_info_cols()),
+            (TableUserAttributes, table_user_attributes_cols()),
             (TableCheckConstraints, table_check_constraints_cols()),
             (
                 TableTiDBCheckConstraints,

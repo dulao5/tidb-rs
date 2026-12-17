@@ -2259,6 +2259,16 @@ impl Domain {
         Ok(self.bind_info_cache.all_bindings())
     }
 
+    /// Scans `mysql.user` at a fresh TSO snapshot and returns raw `(user, host, attribute)` rows
+    /// for `INFORMATION_SCHEMA.USER_ATTRIBUTES` (`D12.13 SM4`).
+    // glue: D12.13 SM4 fresh mysql.user snapshot scan replacing ExecRestrictedSQL
+    pub async fn fetch_user_attributes(
+        &self,
+    ) -> Result<Vec<crate::user_attributes::UserAttributeRow>, Error> {
+        let policy = self.meta_read_policy();
+        crate::user_attributes::load_user_attributes(&self.store, &self.info_cache, &policy).await
+    }
+
     /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.
     // glue: D13.2 periodic mysql.bind_info loader (Option 2 fallback; full LoadBindInfoLoop is D13.2)
     async fn load_bind_info_loop(self: Arc<Self>) {

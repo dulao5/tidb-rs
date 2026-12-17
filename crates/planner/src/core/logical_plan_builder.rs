@@ -8175,11 +8175,12 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableCollationCharacterSetApplicability,
-            TableCollations, TableColumns, TableConstraints, TableEngines, TableKeyColumn,
-            TableKeywords, TablePartitions, TablePlacementPolicies, TableProfiling,
-            TableReferConst, TableSchemata, TableSequences, TableStatementsSummary,
-            TableStatementsSummaryHistory, TableStatistics, TableTables, TableTiDBCheckConstraints,
-            TableTiDBIndexes, TableVariablesInfo, TableViews,
+            TableCollations, TableColumnPrivileges, TableColumns, TableConstraints, TableEngines,
+            TableKeyColumn, TableKeywords, TablePartitions, TablePlacementPolicies, TableProfiling,
+            TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
+            TableStatementsSummary, TableStatementsSummaryHistory, TableStatistics,
+            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8215,7 +8216,7 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM3).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -8223,7 +8224,12 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableProfiling
                     | TableVariablesInfo
                     | TableKeywords
-                    | TablePlacementPolicies => (true, None),
+                    | TablePlacementPolicies
+                    | TableUserPrivileges
+                    | TableSchemaPrivileges
+                    | TableTablePrivileges
+                    | TableColumnPrivileges
+                    | TableUserAttributes => (true, None),
                     _ => (false, None),
                 }
             } else {

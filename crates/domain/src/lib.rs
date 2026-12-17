@@ -22,6 +22,7 @@ pub mod schema_validator;
 pub mod stats_kv;
 pub mod syncer;
 pub mod upgrade_guard;
+pub mod user_attributes;
 
 pub use bind_info::{
     BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot,
@@ -73,6 +74,7 @@ pub use upgrade_guard::{
     classify_systable_error, classify_systable_error_msg, decode_and_validate_core_systable,
     extract_core_systable_from_error, validate_core_systable_schema,
 };
+pub use user_attributes::{UserAttributeRow, decode_user_attributes_row, load_user_attributes};
 
 /// Serializes unit tests in this crate that mutate or assert on process-global state
 /// (`EnableMDL`, `maxDeltaSchemaCount`, retry atomics, and Prometheus metrics).

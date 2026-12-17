@@ -21,10 +21,11 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
     TableCharacterSets, TableCheckConstraints, TableCollationCharacterSetApplicability,
-    TableCollations, TableColumns, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
-    TablePartitions, TablePlacementPolicies, TableProfiling, TableReferConst, TableSchemata,
-    TableSequences, TableStatistics, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
-    TableVariablesInfo, TableViews,
+    TableCollations, TableColumnPrivileges, TableColumns, TableConstraints, TableEngines,
+    TableKeyColumn, TableKeywords, TablePartitions, TablePlacementPolicies, TableProfiling,
+    TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics,
+    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -35,7 +36,7 @@ use tidb_sessionctx::variable::varsutil::tidb_opt_on;
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
-    HugeMemTableRetriever, MemTableRetriever, build_variables_info_rows,
+    HugeMemTableRetriever, MemTableRetriever, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -64,7 +65,7 @@ pub struct MemTableReaderExec {
     // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
 }
 
-/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`–`SM3`).
+/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`–`SM4`).
 // glue: dispatch table check in executorBuilder.buildMemTable
 fn is_ported_infoschema_table(table_name_o: &str) -> bool {
     matches!(
@@ -89,6 +90,11 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableCheckConstraints
             | TableTiDBCheckConstraints
             | TablePlacementPolicies
+            | TableUserPrivileges
+            | TableSchemaPrivileges
+            | TableTablePrivileges
+            | TableColumnPrivileges
+            | TableUserAttributes
     )
 }
 
@@ -97,7 +103,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (statements_summary, core 8 IS tables, and SM1-SM3 static/schema-meta tables implemented; remaining memory tables blocked-by:D12.13)
+// go: executorBuilder.buildMemTable L2 (statements_summary, core 8 IS tables, and SM1-SM4 static/meta/privilege tables implemented; remaining memory tables blocked-by:D12.13)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -133,6 +139,15 @@ pub async fn build_mem_table(
         let plan_ctx = sctx.get_plan_ctx();
         let precomputed_rows = if v.table.name.o.as_str() == TableVariablesInfo {
             Some(build_variables_info_rows(sctx.get_session_vars_mut()))
+        } else if v.table.name.o.as_str() == TableUserAttributes {
+            let raw_rows = sctx.fetch_user_attributes().await?;
+            let vars = sctx.get_session_vars();
+            Some(build_user_attributes_rows(
+                raw_rows,
+                vars.user.as_ref(),
+                &vars.active_roles,
+                plan_ctx.privilege_manager.as_deref(),
+            ))
         } else {
             None
         };
@@ -148,19 +163,22 @@ pub async fn build_mem_table(
         if let Some(parent) = &vars.stmt_ctx().mem_tracker {
             mem_tracker.attach_to(parent)?;
         }
-        let retriever = Retriever::MemTable(MemTableRetriever::new(
-            Arc::clone(&v.table),
-            v.columns.clone(),
-            v.extractor.as_ref().map(|e| e.clone_box()),
-            is,
-            plan_ctx.privilege_manager,
-            vars.active_roles.clone(),
-            plan_ctx.stats_handle,
-            time_zone,
-            Some(mem_tracker),
-            profiling_enabled,
-            precomputed_rows,
-        ));
+        let retriever = Retriever::MemTable(
+            MemTableRetriever::new(
+                Arc::clone(&v.table),
+                v.columns.clone(),
+                v.extractor.as_ref().map(|e| e.clone_box()),
+                is,
+                plan_ctx.privilege_manager,
+                vars.active_roles.clone(),
+                plan_ctx.stats_handle,
+                time_zone,
+                Some(mem_tracker),
+                profiling_enabled,
+                precomputed_rows,
+            )
+            .with_user(vars.user.clone()),
+        );
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
                 vars,

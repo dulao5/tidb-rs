@@ -18,7 +18,8 @@ use tidb_base::mysql::{
 };
 use tidb_base::tls::{SanType, TlsConnectionState, tls_cipher_to_string};
 use tidb_base::{Error, errno, errors, go_args};
-use tidb_parser::auth::{RoleIdentity, UserIdentity};
+use tidb_parser::auth::{RoleIdentity, UserIdentity, get_user_and_host_name};
+use tidb_types::datum::Datum;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{X509Certificate, X509Name, parse_x509_certificate};
 
@@ -27,6 +28,7 @@ use crate::auth_crypto::{check_hashing_password, check_scrambled_password, decod
 use crate::cache::{GlobalPrivRecord, Handle, PasswordExpireStatus, SslType, UserRecord};
 use crate::session_token::{GLOBAL_SESSION_TOKEN_CERT, SessionTokenCertStore};
 use crate::tidb_auth_token::{DEFAULT_TOKEN_LIFE, GLOBAL_JWKS, JwksImpl, check_auth_token_claims};
+use crate::user_attributes_filter::{UserAttrFilter, new_user_attr_filter_for_user_privs};
 
 /// Access denied error (`1045`, Go `privileges.ErrAccessDenied`).
 pub static ErrAccessDenied: LazyLock<Error> =
@@ -846,6 +848,86 @@ impl UserPrivileges {
         }
         true
     }
+
+    /// UserPrivilegesTable builds rows for `INFORMATION_SCHEMA.USER_PRIVILEGES`.
+    // go: UserPrivileges.UserPrivilegesTable L1
+    pub fn user_privileges_table(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: &str,
+        host: &str,
+    ) -> Vec<Vec<Datum>> {
+        let mysql_priv = self.handle.get();
+        mysql_priv.user_privileges_table(active_roles, user, host)
+    }
+
+    // go: UserPrivileges.fetchPrivilege L1
+    fn fetch_privilege<F>(
+        &self,
+        user: Option<&UserIdentity>,
+        access_all: bool,
+        fetch_func: F,
+    ) -> Result<Vec<Vec<Datum>>, Error>
+    where
+        F: FnOnce(&[String], &[String]) -> Vec<Vec<Datum>>,
+    {
+        if self.skip_with_grant {
+            return Err(ErrNonexistingGrant.gen_with_stack_by_args(go_args!["root", "%"]));
+        }
+        let mysql_priv = self.handle.get();
+        let (u, h) = get_user_and_host_name(user);
+        let (users, hosts) = if u.is_empty() || access_all {
+            mysql_priv.sorted_users_and_hosts()
+        } else {
+            (vec![u], vec![h])
+        };
+        Ok(fetch_func(&users, &hosts))
+    }
+
+    /// FetchColumnPrivileges implements `privilege.Manager` for `INFORMATION_SCHEMA.COLUMN_PRIVILEGES`.
+    // go: UserPrivileges.FetchColumnPrivileges L1
+    pub fn fetch_column_privileges(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        let access_all =
+            self.request_verification(active_roles, "mysql", "columns_priv", "", SelectPriv)
+                && self.request_verification(active_roles, "mysql", "tables_priv", "", SelectPriv);
+        let mysql_priv = self.handle.get();
+        self.fetch_privilege(user, access_all, |users, hosts| {
+            mysql_priv.fetch_column_privileges(users, hosts)
+        })
+    }
+
+    /// FetchTablePrivileges implements `privilege.Manager` for `INFORMATION_SCHEMA.TABLE_PRIVILEGES`.
+    // go: UserPrivileges.FetchTablePrivileges L1
+    pub fn fetch_table_privileges(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        let access_all =
+            self.request_verification(active_roles, "mysql", "tables_priv", "", SelectPriv);
+        let mysql_priv = self.handle.get();
+        self.fetch_privilege(user, access_all, |users, hosts| {
+            mysql_priv.fetch_table_privileges(users, hosts)
+        })
+    }
+
+    /// FetchSchemaPrivileges implements `privilege.Manager` for `INFORMATION_SCHEMA.SCHEMA_PRIVILEGES`.
+    // go: UserPrivileges.FetchSchemaPrivileges L1
+    pub fn fetch_schema_privileges(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        let access_all = self.request_verification(active_roles, "mysql", "db", "", SelectPriv);
+        let mysql_priv = self.handle.get();
+        self.fetch_privilege(user, access_all, |users, hosts| {
+            mysql_priv.fetch_schema_privileges(users, hosts)
+        })
+    }
 }
 
 impl PrivilegeManager for UserPrivileges {
@@ -1031,6 +1113,53 @@ impl PrivilegeManager for UserPrivileges {
     // glue: delegates PrivilegeManager::find_edge to UserPrivileges::find_edge
     fn find_edge(&self, role: &RoleIdentity, user: &UserIdentity) -> bool {
         UserPrivileges::find_edge(self, role, user)
+    }
+
+    // glue: delegates PrivilegeManager::user_privileges_table
+    fn user_privileges_table(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: &str,
+        host: &str,
+    ) -> Vec<Vec<Datum>> {
+        UserPrivileges::user_privileges_table(self, active_roles, user, host)
+    }
+
+    // glue: delegates PrivilegeManager::fetch_schema_privileges
+    fn fetch_schema_privileges(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        UserPrivileges::fetch_schema_privileges(self, active_roles, user)
+    }
+
+    // glue: delegates PrivilegeManager::fetch_table_privileges
+    fn fetch_table_privileges(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        UserPrivileges::fetch_table_privileges(self, active_roles, user)
+    }
+
+    // glue: delegates PrivilegeManager::fetch_column_privileges
+    fn fetch_column_privileges(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        UserPrivileges::fetch_column_privileges(self, active_roles, user)
+    }
+
+    // glue: delegates PrivilegeManager::new_user_attr_filter
+    fn new_user_attr_filter(
+        &self,
+        active_roles: &[RoleIdentity],
+        viewer_user: &str,
+        viewer_host: &str,
+    ) -> Box<dyn UserAttrFilter> {
+        new_user_attr_filter_for_user_privs(active_roles, viewer_user, viewer_host, self)
     }
 }
 

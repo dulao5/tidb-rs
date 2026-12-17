@@ -19,6 +19,7 @@ pub mod cache;
 pub mod privileges;
 pub mod session_token;
 pub mod tidb_auth_token;
+pub mod user_attributes_filter;
 
 pub use cache::{
     BaseRecord, ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue,
@@ -34,6 +35,7 @@ pub use session_token::{
     set_cert_path, set_key_path, validate_session_token,
 };
 pub use tidb_auth_token::{GLOBAL_JWKS, JwksImpl};
+pub use user_attributes_filter::{UserAttrFilter, new_user_attr_filter};
 
 /// Go `privilege.Manager` verification surface read by the planner, preprocessor, and session.
 // glue: interface privilege.Manager (verification subset for D04.1 R29-R32)
@@ -110,6 +112,58 @@ pub trait PrivilegeManager: Send + Sync {
     // glue: interface method Manager.FindEdge
     fn find_edge(&self, _role: &RoleIdentity, _user: &UserIdentity) -> bool {
         false
+    }
+
+    /// UserPrivilegesTable returns rows for `INFORMATION_SCHEMA.USER_PRIVILEGES`.
+    // glue: interface method Manager.UserPrivilegesTable
+    fn user_privileges_table(
+        &self,
+        _active_roles: &[RoleIdentity],
+        _user: &str,
+        _host: &str,
+    ) -> Vec<Vec<tidb_types::datum::Datum>> {
+        Vec::new()
+    }
+
+    /// FetchSchemaPrivileges returns rows for `INFORMATION_SCHEMA.SCHEMA_PRIVILEGES`.
+    // glue: interface method Manager.FetchSchemaPrivileges
+    fn fetch_schema_privileges(
+        &self,
+        _active_roles: &[RoleIdentity],
+        _user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<tidb_types::datum::Datum>>, tidb_base::Error> {
+        Ok(Vec::new())
+    }
+
+    /// FetchTablePrivileges returns rows for `INFORMATION_SCHEMA.TABLE_PRIVILEGES`.
+    // glue: interface method Manager.FetchTablePrivileges
+    fn fetch_table_privileges(
+        &self,
+        _active_roles: &[RoleIdentity],
+        _user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<tidb_types::datum::Datum>>, tidb_base::Error> {
+        Ok(Vec::new())
+    }
+
+    /// FetchColumnPrivileges returns rows for `INFORMATION_SCHEMA.COLUMN_PRIVILEGES`.
+    // glue: interface method Manager.FetchColumnPrivileges
+    fn fetch_column_privileges(
+        &self,
+        _active_roles: &[RoleIdentity],
+        _user: Option<&UserIdentity>,
+    ) -> Result<Vec<Vec<tidb_types::datum::Datum>>, tidb_base::Error> {
+        Ok(Vec::new())
+    }
+
+    /// Builds a [`UserAttrFilter`] for `INFORMATION_SCHEMA.USER_ATTRIBUTES`.
+    // glue: interface hook for NewUserAttrFilter concrete-type dispatch
+    fn new_user_attr_filter(
+        &self,
+        _active_roles: &[RoleIdentity],
+        _viewer_user: &str,
+        _viewer_host: &str,
+    ) -> Box<dyn UserAttrFilter> {
+        Box::new(user_attributes_filter::UserAttrFilterImpl::allow_all())
     }
 }
 
