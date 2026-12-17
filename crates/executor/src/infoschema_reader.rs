@@ -1,12 +1,14 @@
 //! go-file: pkg/executor/infoschema_reader.go
 //! go-file: pkg/planner/core/memtable_infoschema_extractor.go
 //!
-//! Execution-time `INFORMATION_SCHEMA` retriever (`MemTableRetriever`) and asynchronous
-//! schema/table enumeration (`D12.13`, `specs/D12.13-infoschema-reader/spec.md` §2.2 & §3.4).
+//! Execution-time `INFORMATION_SCHEMA` retrievers (`MemTableRetriever`, `HugeMemTableRetriever`)
+//! and asynchronous schema/table enumeration (`D12.13`, `specs/D12.13-infoschema-reader/spec.md`
+//! §2.2 & §3.4).
 //!
-//! This module implements 7 of the 8 core `INFORMATION_SCHEMA` tables (`IS2` + `IS3`):
+//! This module implements all 8 core `INFORMATION_SCHEMA` tables (`IS2` + `IS3` + `IS4`):
 //! - `SCHEMATA`
 //! - `TABLES`
+//! - `COLUMNS`
 //! - `STATISTICS`
 //! - `PARTITIONS`
 //! - `TIDB_INDEXES`
@@ -16,38 +18,65 @@
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 
 use tidb_base::Error;
+use tidb_base::blocked::blocked_by;
+use tidb_base::contextutil::new_static_warn_handler;
 use tidb_base::gostd::time::Location;
+use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql;
+use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
     CatalogVal, PrimaryConstraint, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata,
     TableStatistics, TableTables, TableTiDBIndexes, get_sharding_info,
 };
+use tidb_infoschema::table::TableRef;
+use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
 use tidb_infoschema::util::misc::is_system_view;
-use tidb_model::{ColumnInfo, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal};
+use tidb_model::{
+    ColumnInfo, DefaultValueRef, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal,
+};
+use tidb_parser::ParseOptions;
 use tidb_parser::auth::RoleIdentity;
+use tidb_parser::gocharset;
 use tidb_parser::model::{
     CIStr, PartitionTypeKey, PartitionTypeList, PartitionTypeRange, ReferOptionType,
 };
+use tidb_parser::types::FieldType;
+use tidb_planner::PlanCtx;
 use tidb_planner::core::memtable_infoschema_extractor::{
-    InfoSchemaBaseExtractor, InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor,
-    InfoSchemaPartitionsExtractor, InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor,
-    InfoSchemaStatisticsExtractor, InfoSchemaTablesExtractor, parse_ids,
+    InfoSchemaBaseExtractor, InfoSchemaColumnsExtractor, InfoSchemaIndexesExtractor,
+    InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
+    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaStatisticsExtractor,
+    InfoSchemaTablesExtractor, parse_ids,
 };
 use tidb_planner::core::memtable_predicate_extractor::MemTablePredicateExtractor;
+use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_names};
+use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
+use tidb_planner::core::preprocess::InfoSchemaHandle;
+use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_privilege::PrivilegeManager;
+use tidb_privilege::cache::priv_to_string;
+use tidb_sessionctx::exprctx::ExprContextRef;
+use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_statistics::handle::Handle as StatsHandle;
 use tidb_statistics::handle::cache::StatsTableRowCache;
-use tidb_types::datum::{Datum, new_int_datum, new_string_datum, new_time_datum, new_uint_datum};
+use tidb_types::binary_literal::BinaryLiteral;
+use tidb_types::datum::{
+    Datum, new_bytes_datum, new_int_datum, new_string_datum, new_time_datum, new_uint_datum,
+};
+use tidb_types::etc::{is_string, is_type_fractionable, is_type_numeric, type_to_str};
+use tidb_types::field_name::FieldName;
 use tidb_types::field_type::UnspecifiedLength;
 use tidb_types::fsp::DefaultFsp;
-use tidb_types::time::{from_go_time, new_time};
+use tidb_types::time::{ZeroDatetimeStr, from_go_time, new_time};
 
+use crate::exec::ExecCtx;
 use crate::glue::InfoSchemaRef;
 
 /// Empty fallback row-stats cache used when no `StatsHandle` is bound (unit/mock sessions),
@@ -938,34 +967,6 @@ impl MemTableRetriever {
                 continue;
             };
 
-            let part_cols = pi.columns.as_deref().unwrap_or(&[]);
-            let (partition_method, partition_expr) = if !part_cols.is_empty() {
-                let method = match pi.type_ {
-                    PartitionTypeRange => "RANGE COLUMNS",
-                    PartitionTypeList => "LIST COLUMNS",
-                    PartitionTypeKey => "KEY",
-                    other => {
-                        return Err(tidb_base::errors::new(format!(
-                            "Inconsistent partition type, have type {}, but with COLUMNS > 0 ({})",
-                            other.to_string(),
-                            part_cols.len()
-                        )));
-                    }
-                };
-                let mut expr_buf = String::new();
-                for (j, col) in part_cols.iter().enumerate() {
-                    if j > 0 {
-                        expr_buf.push(',');
-                    }
-                    expr_buf.push('`');
-                    expr_buf.push_str(col.to_string());
-                    expr_buf.push('`');
-                }
-                (method, expr_buf)
-            } else {
-                (pi.type_.to_string(), pi.expr.clone())
-            };
-
             for (i, def) in pi.definitions.iter().flatten().enumerate() {
                 if !ex.has_partition(&def.name.l) {
                     continue;
@@ -996,6 +997,37 @@ impl MemTableRetriever {
                     buf
                 } else {
                     String::new()
+                };
+
+                // Match Go infoschema_reader.go:1382-1405: compute partition_method /
+                // partition_expr (and validate COLUMNS > 0 consistency) inside the loop after
+                // HasPartition filtering so filtered-out partitions do not trigger the error.
+                let part_cols = pi.columns.as_deref().unwrap_or(&[]);
+                let (partition_method, partition_expr) = if !part_cols.is_empty() {
+                    let method = match pi.type_ {
+                        PartitionTypeRange => "RANGE COLUMNS",
+                        PartitionTypeList => "LIST COLUMNS",
+                        PartitionTypeKey => "KEY",
+                        other => {
+                            return Err(tidb_base::errors::new(format!(
+                                "Inconsistent partition type, have type {}, but with COLUMNS > 0 ({})",
+                                other.to_string(),
+                                part_cols.len()
+                            )));
+                        }
+                    };
+                    let mut expr_buf = String::new();
+                    for (j, col) in part_cols.iter().enumerate() {
+                        if j > 0 {
+                            expr_buf.push(',');
+                        }
+                        expr_buf.push('`');
+                        expr_buf.push_str(col.to_string());
+                        expr_buf.push('`');
+                    }
+                    (method, expr_buf)
+                } else {
+                    (pi.type_.to_string(), pi.expr.clone())
                 };
 
                 let policy_name = match &def.placement_policy_ref {
@@ -1292,6 +1324,633 @@ fn find_schemas_for_tables(
     pairs.into_iter().unzip()
 }
 
+/// `InfoSchemaColumnsExtractor.ListTables` (`memtable_infoschema_extractor.go:884-903`).
+// go: InfoSchemaColumnsExtractor.ListTables L2 (async TiKV meta lookup in executor)
+async fn list_tables_for_columns(
+    ex: &InfoSchemaColumnsExtractor,
+    schema: &CIStr,
+    is: &InfoSchemaRef,
+) -> Result<Vec<Arc<TableInfo>>, Error> {
+    let ec = ex.base.extractable_columns;
+    let schemas = [schema.clone()];
+    let table_names = if !ec.table.is_empty() {
+        ex.base.get_schema_object_names(ec.table)
+    } else {
+        Vec::new()
+    };
+    if !table_names.is_empty() {
+        let table_names = ex
+            .base
+            .filter_by_regexp(ec.table, table_names, |s| s.o.as_str());
+        let (_, tbl_infos) = find_table_and_schema_by_name(is, &schemas, &table_names).await?;
+        return Ok(tbl_infos);
+    }
+    let (_, tbl_infos) = list_tables_for_each_schema(&ex.base, is, &schemas).await?;
+    Ok(tbl_infos)
+}
+
+/// No-op [`GlobalVarAccessor`] for the fresh system [`SessionVars`] used during view expansion
+/// (mirrors Go `runWithSystemSession`).
+struct NoopGlobalVarAccessor;
+
+impl GlobalVarAccessor for NoopGlobalVarAccessor {
+    fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Local [`InfoSchemaLookup`] wrapper holding asynchronously preloaded view dependencies so
+/// synchronous [`PlanBuilder::build_data_source_from_view`] never suffers SIEVE cache eviction
+/// `blocked("D06.3")` misses (spec §2.2(3)).
+#[derive(Clone)]
+struct PreloadedViewIS {
+    inner: InfoSchemaRef,
+    by_name: HashMap<(String, String), TableRef>,
+    by_id: HashMap<i64, TableRef>,
+}
+
+impl InfoSchemaLookup for PreloadedViewIS {
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        if let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone())) {
+            return Ok(Arc::clone(t.meta()));
+        }
+        InfoSchemaLookup::table_by_name(self.inner.as_ref(), schema, table)
+    }
+
+    fn full_table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Option<TableRef>, Error> {
+        if let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone())) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        InfoSchemaLookup::full_table_by_name(self.inner.as_ref(), schema, table)
+    }
+
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        InfoSchemaLookup::table_by_id(self.inner.as_ref(), id)
+    }
+
+    fn full_table_by_id(&self, id: i64) -> Result<Option<TableRef>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        InfoSchemaLookup::full_table_by_id(self.inner.as_ref(), id)
+    }
+
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        InfoSchemaLookup::find_table_by_tbl_or_part_id(self.inner.as_ref(), id)
+    }
+
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        InfoSchemaLookup::schema_name_by_id(self.inner.as_ref(), id)
+    }
+
+    fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
+        InfoSchemaLookup::schema_by_id(self.inner.as_ref(), id)
+    }
+
+    fn schema_meta_version(&self) -> i64 {
+        InfoSchemaLookup::schema_meta_version(self.inner.as_ref())
+    }
+
+    fn has_temporary_table(&self) -> bool {
+        InfoSchemaLookup::has_temporary_table(self.inner.as_ref())
+    }
+
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(self.clone())
+    }
+}
+
+/// Recursively preloads all tables and nested views referenced by `view_tbl`'s `SELECT` AST into
+/// a local [`PreloadedViewIS`] map (spec §2.2(3)).
+// glue: async preloader avoiding SIEVE eviction D06.3 misses during synchronous view expansion
+async fn preload_view_tables(
+    is: &InfoSchemaRef,
+    schema: &CIStr,
+    view_tbl: &Arc<TableInfo>,
+    parse_opts: &ParseOptions,
+) -> Result<PreloadedViewIS, Error> {
+    let mut by_name: HashMap<(String, String), TableRef> = HashMap::new();
+    let mut by_id: HashMap<i64, TableRef> = HashMap::new();
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    if let Some(t) = tidb_infoschema::table::mock_table_from_meta(Arc::clone(view_tbl)) {
+        by_name.insert((schema.l.clone(), view_tbl.name.l.clone()), Arc::clone(&t));
+        by_id.insert(view_tbl.id, t);
+    }
+    seen.insert((schema.l.clone(), view_tbl.name.l.clone()));
+
+    if let Some(view_info) = view_tbl.view.as_deref()
+        && let Ok(parsed) = tidb_parser::parse(&view_info.select_stmt, parse_opts)
+        && let [view_stmt] = parsed.stmts.as_slice()
+    {
+        for (inner_schema, inner_table) in statement_table_names(view_stmt) {
+            let db = if inner_schema.is_empty() {
+                schema.o.clone()
+            } else {
+                inner_schema
+            };
+            queue.push_back((db, inner_table));
+        }
+    }
+
+    while let Some((db, tbl_name)) = queue.pop_front() {
+        let key = (db.to_ascii_lowercase(), tbl_name.to_ascii_lowercase());
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        match is
+            .table_by_name(Ctx::background(), &CIStr::new(&db), &CIStr::new(&tbl_name))
+            .await
+        {
+            Ok(tbl_ref) => {
+                let meta = tbl_ref.meta();
+                by_name.insert(key, Arc::clone(&tbl_ref));
+                by_id.insert(meta.id, Arc::clone(&tbl_ref));
+                if let Some(inner_view) = meta.view.as_deref()
+                    && let Ok(parsed) = tidb_parser::parse(&inner_view.select_stmt, parse_opts)
+                    && let [inner_stmt] = parsed.stmts.as_slice()
+                {
+                    for (sub_schema, sub_table) in statement_table_names(inner_stmt) {
+                        let sub_db = if sub_schema.is_empty() {
+                            db.clone()
+                        } else {
+                            sub_schema
+                        };
+                        queue.push_back((sub_db, sub_table));
+                    }
+                }
+            }
+            Err(err) if blocked_by(&err).is_some() || is_incompatible_metadata(&err) => {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+
+    Ok(PreloadedViewIS {
+        inner: Arc::clone(is),
+        by_name,
+        by_id,
+    })
+}
+
+/// Pre-expanded view outcome recorded in `build_mem_table` (before `Executor::open`).
+enum ViewExpandResult {
+    /// View expanded cleanly: holds `(output_names, column_types)` parallel slices.
+    Expanded {
+        output_names: Vec<Arc<FieldName>>,
+        col_types: Vec<FieldType>,
+    },
+    /// Ordinary view error (e.g. broken/dropped base table): emitted as a warning when visited.
+    Warning(Option<Error>),
+}
+
+/// Expands `view_tbl` using a fresh system session (`privilege_manager = None`,
+/// `in_explain_stmt = false`, `current_db = ""`), mirroring Go `runWithSystemSession` +
+/// `PlanBuilder.BuildDataSourceFromView` (`infoschema_reader.go:1130-1143`).
+///
+/// Propagates `blocked-by:*` and incompatible-metadata errors directly so they stop before
+/// `Executor::open` (zero `bug_blocked_after_open`); wraps ordinary view errors into
+/// [`ViewExpandResult::Warning`].
+// glue: pre-open runWithSystemSession view expansion for INFORMATION_SCHEMA.COLUMNS
+async fn expand_view_for_columns(
+    is: &InfoSchemaRef,
+    schema: &CIStr,
+    view_tbl: &Arc<TableInfo>,
+    time_zone: &Arc<Location>,
+    parse_opts: &ParseOptions,
+) -> Result<ViewExpandResult, Error> {
+    let preloaded = preload_view_tables(is, schema, view_tbl, parse_opts).await?;
+
+    let wh = Arc::new(new_static_warn_handler(0));
+    let ev = es::new_eval_context(vec![
+        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
+        es::with_sql_mode(mysql::SQLMode(0)),
+        es::with_location(Some(Arc::clone(time_zone))),
+        es::with_current_db(String::new()),
+        es::with_warn_handler(Some(wh)),
+    ]);
+    let sys_expr_ctx: ExprContextRef = es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_charset(
+            mysql::DefaultCharset.to_owned(),
+            mysql::DefaultCollationName.to_owned(),
+        ),
+        es::with_default_collation_for_utf8mb4(mysql::DefaultCollationName.to_owned()),
+    ]);
+    let mut sys_vars = SessionVars::new(Box::new(NoopGlobalVarAccessor));
+    sys_vars.time_zone = Some(Arc::clone(time_zone));
+    sys_vars.stmt_ctx_mut().set_time_zone(Arc::clone(time_zone));
+    sys_vars.current_db.clear();
+
+    let is_handle = InfoSchemaHandle(Arc::new(preloaded) as Arc<dyn InfoSchemaLookup>);
+    let hp = Arc::new(new_qb_hint_handler());
+    let no_exec = PlanBuilderOptNoExecution;
+    let mut pb = new_plan_builder(&[&no_exec]);
+    pb.init(&mut sys_vars, Some(is_handle), Some(hp));
+
+    let mut pctx = PlanCtx::new(&mut sys_vars, Arc::clone(&sys_expr_ctx));
+    // A fresh read-only system session (Go runWithSystemSession) never has dirty txn content.
+    pctx.has_dirty_content = Some(Arc::new(|_| false));
+    match pb.build_data_source_from_view(
+        &mut pctx,
+        schema.clone(),
+        Arc::clone(view_tbl),
+        HashMap::new(),
+        HashMap::new(),
+    ) {
+        Ok(plan_id) => {
+            let lp = pctx.arena.get(plan_id);
+            let col_types: Vec<FieldType> = lp
+                .schema(&pctx.arena)
+                .columns
+                .iter()
+                .map(|c| c.get_type().clone())
+                .collect();
+            let output_names = lp.output_names(&pctx.arena).to_vec();
+            Ok(ViewExpandResult::Expanded {
+                output_names,
+                col_types,
+            })
+        }
+        Err(err) => {
+            if blocked_by(&err).is_some() || is_incompatible_metadata(&err) {
+                return Err(err);
+            }
+            Ok(ViewExpandResult::Warning(Some(err)))
+        }
+    }
+}
+
+/// Checks whether a `ColumnInfo`'s default value is literally `"CURRENT_TIMESTAMP"`
+/// (matching Go `switch col.GetDefaultValue() { case "CURRENT_TIMESTAMP": }` at L1217-1218).
+// glue: Go col.GetDefaultValue() == "CURRENT_TIMESTAMP" check
+fn is_literal_current_timestamp_default(col: &ColumnInfo) -> bool {
+    match col.get_default_value() {
+        DefaultValueRef::Bytes(b) => b == b"CURRENT_TIMESTAMP",
+        DefaultValueRef::Value(tidb_model::AnyValue::GoString(b)) => b == b"CURRENT_TIMESTAMP",
+        DefaultValueRef::Value(tidb_model::AnyValue::Value(
+            tidb_base::gostd::json::Value::String(s),
+        )) => s == "CURRENT_TIMESTAMP",
+        _ => false,
+    }
+}
+
+/// `calcCharOctLength` (`infoschema_reader.go:1263-1269`).
+// go: calcCharOctLength L1
+fn calc_char_oct_length(len_in_char: isize, cs: &str) -> isize {
+    let mut len_in_bytes = len_in_char;
+    let (desc, err) = gocharset::get_charset_info(cs);
+    if err.is_ok()
+        && let Some(desc) = desc
+    {
+        len_in_bytes = desc.maxlen * len_in_char;
+    }
+    len_in_bytes
+}
+
+/// `hugeMemTableRetriever` (`pkg/executor/infoschema_reader.go:1017-1261`).
+///
+/// Reuses the single-pass candidate table list enumerated, privilege-filtered, preflighted for
+/// `D09.2` expression defaults, and view-expanded in [`Self::build`] (before `Executor::open`,
+/// spec §2.2(3)). Yields at least `batch` (1,024) rows per non-final call without splitting a
+/// table across batches.
+pub(crate) struct HugeMemTableRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    extractor: InfoSchemaColumnsExtractor,
+    candidates: Vec<(CIStr, Arc<TableInfo>, mysql::PrivilegeType)>,
+    cand_idx: usize,
+    view_results: HashMap<i64, ViewExpandResult>,
+    rows: Vec<Vec<Datum>>,
+    batch: usize,
+    retrieved: bool,
+    expr_ctx: ExprContextRef,
+}
+
+impl HugeMemTableRetriever {
+    /// Enumerates candidate tables once before `Executor::open`, enforces `AllColumnPrivs` first,
+    /// preflights `D09.2` `TypeTimestamp` expression defaults, and pre-expands visible views in
+    /// `(schema, table)` order (spec §2.2(3)).
+    // go-part: hugeMemTableRetriever.setDataForColumns
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn build(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        extractor: Option<Box<dyn MemTablePredicateExtractor>>,
+        is: InfoSchemaRef,
+        privilege_manager: Option<Arc<dyn PrivilegeManager>>,
+        active_roles: Vec<RoleIdentity>,
+        expr_ctx: ExprContextRef,
+        time_zone: Arc<Location>,
+        parse_opts: ParseOptions,
+    ) -> Result<Self, Error> {
+        let ex = extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InfoSchemaColumnsExtractor>())
+            .ok_or_else(|| {
+                tidb_base::errors::new("wrong extractor type, expected InfoSchemaColumnsExtractor")
+            })?
+            .clone();
+
+        if ex.base.skip_request {
+            return Ok(Self {
+                table,
+                columns,
+                extractor: ex,
+                candidates: Vec::new(),
+                cand_idx: 0,
+                view_results: HashMap::new(),
+                rows: Vec::new(),
+                batch: MAX_RETRIEVE_COUNT,
+                retrieved: true,
+                expr_ctx,
+            });
+        }
+
+        let dbs = list_schemas(&ex.base, &is);
+        let mut candidates = Vec::new();
+        let mut view_results: HashMap<i64, ViewExpandResult> = HashMap::new();
+
+        for schema in dbs {
+            let tables = list_tables_for_columns(&ex, &schema, &is).await?;
+            for tbl in tables {
+                // Strictly check AllColumnPrivs FIRST before D09.2 preflight or view expansion
+                // (Go setDataForColumnsWithOneTable L1098-1110, spec §2.2(3)).
+                let mut priv_ = mysql::PrivilegeType(0);
+                if let Some(checker) = privilege_manager.as_deref() {
+                    let mut has_privs = false;
+                    for &p in mysql::AllColumnPrivs {
+                        if checker.request_verification(
+                            &active_roles,
+                            &schema.l,
+                            &tbl.name.l,
+                            "",
+                            p,
+                        ) {
+                            has_privs = true;
+                            priv_ = priv_ | p;
+                        }
+                    }
+                    if !has_privs {
+                        continue;
+                    }
+                }
+
+                // Preflight D09.2 TypeTimestamp expression defaults on selected columns before open().
+                let (selected_cols, _) = ex.list_columns(&tbl);
+                for col in &selected_cols {
+                    if col.field_type.get_type() == mysql::TypeTimestamp
+                        && col.default_is_expr
+                        && !is_literal_current_timestamp_default(col)
+                    {
+                        let desc = new_col_desc(&to_column(Arc::clone(col)));
+                        if let Some(ref raw) = desc.default_value
+                            && raw.as_slice() != ZeroDatetimeStr.as_bytes()
+                        {
+                            let _ = get_col_default_value(&*expr_ctx, col.as_ref())?;
+                        }
+                    }
+                }
+
+                // Pre-expand visible views in (schema, table) order before open().
+                if tbl.is_view() && !view_results.contains_key(&tbl.id) {
+                    let res = expand_view_for_columns(&is, &schema, &tbl, &time_zone, &parse_opts)
+                        .await?;
+                    view_results.insert(tbl.id, res);
+                }
+
+                candidates.push((schema.clone(), tbl, priv_));
+            }
+        }
+
+        Ok(Self {
+            table,
+            columns,
+            extractor: ex,
+            candidates,
+            cand_idx: 0,
+            view_results,
+            rows: Vec::with_capacity(MAX_RETRIEVE_COUNT),
+            batch: MAX_RETRIEVE_COUNT,
+            retrieved: false,
+            expr_ctx,
+        })
+    }
+
+    /// `hugeMemTableRetriever.retrieve` (`infoschema_reader.go:1037-1063`).
+    // go: hugeMemTableRetriever.retrieve L2 (reuses pre-enumerated candidates & pre-expanded views from build_mem_table)
+    pub(crate) fn retrieve(&mut self, ctx: &ExecCtx) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.retrieved {
+            return Ok(Vec::new());
+        }
+        self.set_data_for_columns(ctx);
+        self.retrieved = self.rows.is_empty();
+        Ok(adjust_columns(&self.rows, &self.columns, &self.table))
+    }
+
+    /// `hugeMemTableRetriever.setDataForColumns` (`infoschema_reader.go:1065-1089`).
+    // go: hugeMemTableRetriever.setDataForColumns L2 (iterates single-pass pre-enumerated candidates)
+    fn set_data_for_columns(&mut self, ctx: &ExecCtx) {
+        self.rows.clear();
+        while self.cand_idx < self.candidates.len() {
+            let idx = self.cand_idx;
+            self.cand_idx += 1;
+            let schema = self.candidates[idx].0.clone();
+            let tbl = Arc::clone(&self.candidates[idx].1);
+            let priv_ = self.candidates[idx].2;
+            if self.set_data_for_columns_with_one_table(ctx, &schema, &tbl, priv_) {
+                return;
+            }
+        }
+    }
+
+    /// `hugeMemTableRetriever.setDataForColumnsWithOneTable` (`infoschema_reader.go:1091-1114`).
+    // go: hugeMemTableRetriever.setDataForColumnsWithOneTable L1
+    fn set_data_for_columns_with_one_table(
+        &mut self,
+        ctx: &ExecCtx,
+        schema: &CIStr,
+        tbl: &Arc<TableInfo>,
+        priv_: mysql::PrivilegeType,
+    ) -> bool {
+        self.data_for_columns_in_table(ctx, schema, tbl, priv_);
+        self.rows.len() >= self.batch
+    }
+
+    /// `hugeMemTableRetriever.dataForColumnsInTable` (`infoschema_reader.go:1116-1261`).
+    // go: hugeMemTableRetriever.dataForColumnsInTable L1
+    fn data_for_columns_in_table(
+        &mut self,
+        ctx: &ExecCtx,
+        schema: &CIStr,
+        tbl: &Arc<TableInfo>,
+        priv_: mysql::PrivilegeType,
+    ) {
+        if tbl.is_view()
+            && let Some(ViewExpandResult::Warning(err_slot)) = self.view_results.get_mut(&tbl.id)
+        {
+            if let Some(err) = err_slot.take() {
+                ctx.stmt.append_warning(err);
+            }
+            return;
+        }
+
+        let (cols, ordinal_pos) = self.extractor.list_columns(tbl);
+        let priv_str =
+            priv_to_string(priv_, mysql::AllColumnPrivs, &mysql::Priv2Str).to_ascii_lowercase();
+
+        for (i, col) in cols.iter().enumerate() {
+            let mut ft: &FieldType = &col.field_type;
+            if tbl.is_view()
+                && let Some(ViewExpandResult::Expanded {
+                    output_names,
+                    col_types,
+                }) = self.view_results.get(&tbl.id)
+            {
+                let idx = find_field_name_idx_by_col_name(output_names, &col.name.l);
+                if idx >= 0
+                    && let Some(view_ft) = col_types.get(idx as usize)
+                {
+                    ft = view_ft;
+                }
+            }
+
+            let mut char_max_len: Option<isize> = None;
+            let mut char_oct_len: Option<isize> = None;
+            let mut numeric_precision: Option<isize> = None;
+            let mut numeric_scale: Option<isize> = None;
+            let mut datetime_precision: Option<isize> = None;
+
+            let mut col_len = ft.get_flen();
+            let mut decimal = ft.get_decimal();
+            let (default_flen, default_decimal) =
+                mysql::get_default_field_length_and_decimal(ft.get_type());
+            if decimal == UnspecifiedLength {
+                decimal = default_decimal;
+            }
+            if col_len == UnspecifiedLength {
+                col_len = default_flen;
+            }
+
+            if ft.get_type() == mysql::TypeSet {
+                let elems = ft.get_elems().unwrap_or(&[]);
+                col_len = 0;
+                for ele in elems {
+                    col_len += ele.len() as isize;
+                }
+                if !elems.is_empty() {
+                    col_len += (elems.len() - 1) as isize;
+                }
+                char_max_len = Some(col_len);
+                char_oct_len = Some(calc_char_oct_length(col_len, ft.get_charset()));
+            } else if ft.get_type() == mysql::TypeEnum {
+                let elems = ft.get_elems().unwrap_or(&[]);
+                col_len = 0;
+                for ele in elems {
+                    let l = ele.len() as isize;
+                    if l > col_len {
+                        col_len = l;
+                    }
+                }
+                char_max_len = Some(col_len);
+                char_oct_len = Some(calc_char_oct_length(col_len, ft.get_charset()));
+            } else if is_string(ft.get_type()) {
+                char_max_len = Some(col_len);
+                char_oct_len = Some(calc_char_oct_length(col_len, ft.get_charset()));
+            } else if is_type_fractionable(ft.get_type()) {
+                datetime_precision = Some(decimal);
+            } else if is_type_numeric(ft.get_type()) {
+                numeric_precision = Some(col_len);
+                if (ft.get_type() != mysql::TypeFloat && ft.get_type() != mysql::TypeDouble)
+                    || decimal != -1
+                {
+                    numeric_scale = Some(decimal);
+                }
+            } else if ft.get_type() == mysql::TypeNull {
+                char_max_len = Some(0);
+                char_oct_len = Some(0);
+            }
+
+            let column_type = ft.info_schema_str();
+            let column_desc = new_col_desc(&to_column(Arc::clone(col)));
+            let mut column_default = Datum::default();
+            if let Some(raw) = column_desc.default_value {
+                let mut out_bytes = raw;
+                if !is_literal_current_timestamp_default(col) {
+                    if ft.get_type() == mysql::TypeTimestamp
+                        && out_bytes.as_slice() != ZeroDatetimeStr.as_bytes()
+                        && let Ok(time_value) = get_col_default_value(&*self.expr_ctx, col.as_ref())
+                    {
+                        out_bytes = time_value.get_mysql_time().string();
+                    }
+                    if ft.get_type() == mysql::TypeBit && !col.default_is_expr {
+                        out_bytes = BinaryLiteral(out_bytes)
+                            .to_bit_literal_string(true)
+                            .into_bytes();
+                    }
+                }
+                column_default = new_bytes_datum(out_bytes);
+            }
+
+            let mut col_type = ft.get_type();
+            if col_type == mysql::TypeVarString {
+                col_type = mysql::TypeVarchar;
+            }
+            let data_type = type_to_str(col_type, ft.get_charset());
+
+            let opt_int = |v: Option<isize>| match v {
+                Some(n) => new_int_datum(n as i64),
+                None => Datum::default(),
+            };
+            let opt_str = |v: Option<String>| match v {
+                Some(s) => str_datum(&s),
+                None => Datum::default(),
+            };
+
+            self.rows.push(vec![
+                str_datum(CatalogVal),                 // TABLE_CATALOG
+                str_datum(&schema.o),                  // TABLE_SCHEMA
+                str_datum(&tbl.name.o),                // TABLE_NAME
+                str_datum(&col.name.o),                // COLUMN_NAME
+                new_int_datum(ordinal_pos[i] as i64),  // ORDINAL_POSITION
+                column_default,                        // COLUMN_DEFAULT
+                str_datum(&column_desc.null),          // IS_NULLABLE
+                str_datum(&data_type),                 // DATA_TYPE
+                opt_int(char_max_len),                 // CHARACTER_MAXIMUM_LENGTH
+                opt_int(char_oct_len),                 // CHARACTER_OCTET_LENGTH
+                opt_int(numeric_precision),            // NUMERIC_PRECISION
+                opt_int(numeric_scale),                // NUMERIC_SCALE
+                opt_int(datetime_precision),           // DATETIME_PRECISION
+                opt_str(column_desc.charset),          // CHARACTER_SET_NAME
+                opt_str(column_desc.collation),        // COLLATION_NAME
+                str_datum(&column_type),               // COLUMN_TYPE
+                str_datum(&column_desc.key),           // COLUMN_KEY
+                str_datum(&column_desc.extra),         // EXTRA
+                str_datum(&priv_str),                  // PRIVILEGES
+                str_datum(&column_desc.comment),       // COLUMN_COMMENT
+                str_datum(&col.generated_expr_string), // GENERATION_EXPRESSION
+            ]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1561,5 +2220,98 @@ mod tests {
             .insert(TidbPartitionID.to_owned(), pid_preds);
         let (schemas, tables) = list_schemas_and_tables(&ex_part.base, &is).await.unwrap();
         verify_all_15(&schemas, &tables);
+    }
+
+    #[tokio::test]
+    async fn partitions_inconsistent_columns_error_checked_after_partition_filter() {
+        let bad_part_tbl = Arc::new(TableInfo {
+            id: 401,
+            dbid: 101,
+            name: CIStr::new("t_bad_part"),
+            state: StatePublic,
+            partition: Some(Box::new(PartitionInfo {
+                enable: true,
+                type_: tidb_parser::model::PartitionTypeHash,
+                columns: Some(vec![CIStr::new("c1")]),
+                definitions: Some(vec![PartitionDefinition {
+                    id: 9401,
+                    name: CIStr::new("p0"),
+                    ..PartitionDefinition::default()
+                }]),
+                ..PartitionInfo::default()
+            })),
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 101,
+            name: CIStr::new("db_part_err"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![bad_part_tbl]);
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(u64::MAX).await);
+
+        let part_meta = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TablePartitions),
+            )
+            .await
+            .unwrap();
+        let meta = Arc::clone(part_meta.meta());
+        let cols = meta.columns.clone().unwrap();
+
+        // Filtered out by partition_name -> must NOT return the inconsistent-type error.
+        let mut ex_miss = InfoSchemaPartitionsExtractor::new();
+        ex_miss.base.col_predicates.insert(
+            "table_schema".to_owned(),
+            ["db_part_err".to_owned()].into_iter().collect(),
+        );
+        ex_miss.base.col_predicates.insert(
+            "partition_name".to_owned(),
+            ["p_other".to_owned()].into_iter().collect(),
+        );
+        let mut r_miss = MemTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            Some(Box::new(ex_miss)),
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+        );
+        assert!(r_miss.retrieve().await.unwrap().is_empty());
+
+        // Matching partition -> returns the exact Go inconsistent-type error.
+        let mut ex_hit = InfoSchemaPartitionsExtractor::new();
+        ex_hit.base.col_predicates.insert(
+            "table_schema".to_owned(),
+            ["db_part_err".to_owned()].into_iter().collect(),
+        );
+        ex_hit.base.col_predicates.insert(
+            "partition_name".to_owned(),
+            ["p0".to_owned()].into_iter().collect(),
+        );
+        let mut r_hit = MemTableRetriever::new(
+            meta,
+            cols,
+            Some(Box::new(ex_hit)),
+            is,
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+        );
+        let err = r_hit.retrieve().await.unwrap_err().to_string();
+        assert!(
+            err.contains("Inconsistent partition type, have type HASH, but with COLUMNS > 0 (1)"),
+            "unexpected error: {err}"
+        );
     }
 }

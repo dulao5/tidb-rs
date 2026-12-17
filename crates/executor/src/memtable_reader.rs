@@ -5,8 +5,9 @@
 //! `specs/D12.13-infoschema-reader/spec.md` §2.2).
 //!
 //! Dispatches `STATEMENTS_SUMMARY*` tables to [`crate::stmtsummary`] (`D14.2`, zero regression)
-//! and pure `InfoSchemaV2` tables (`SCHEMATA`, `STATISTICS`, `TIDB_INDEXES`, `KEY_COLUMN_USAGE`,
-//! `REFERENTIAL_CONSTRAINTS`) to [`crate::infoschema_reader::MemTableRetriever`].
+//! and all 8 core `INFORMATION_SCHEMA` tables (`SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`,
+//! `PARTITIONS`, `TIDB_INDEXES`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`) to
+//! [`crate::infoschema_reader::MemTableRetriever`] / [`crate::infoschema_reader::HugeMemTableRetriever`].
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -19,8 +20,8 @@ use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
-    TableKeyColumn, TablePartitions, TableReferConst, TableSchemata, TableStatistics, TableTables,
-    TableTiDBIndexes,
+    TableColumns, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata, TableStatistics,
+    TableTables, TableTiDBIndexes,
 };
 use tidb_model::TableInfo;
 use tidb_planner::PhysicalPlan;
@@ -28,7 +29,7 @@ use tidb_planner::core::physical_plans::PhysicalMemTable;
 
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
-use crate::infoschema_reader::MemTableRetriever;
+use crate::infoschema_reader::{HugeMemTableRetriever, MemTableRetriever};
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
@@ -44,6 +45,8 @@ pub(crate) enum Retriever {
     StmtSummary(StmtSummaryRetriever),
     /// `memtableRetriever` (`D12.13`).
     MemTable(MemTableRetriever),
+    /// `hugeMemTableRetriever` (`D12.13` `IS4`: `INFORMATION_SCHEMA.COLUMNS`).
+    HugeMemTable(Box<HugeMemTableRetriever>),
 }
 
 /// MemTableReaderExec executes memTable information retrieving from the MemTable components.
@@ -137,6 +140,53 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.table.name.o.as_str() == TableColumns {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let plan_ctx = sctx.get_plan_ctx();
+        let expr_ctx = sctx.get_expr_ctx();
+        let (active_roles, time_zone, parse_opts) = {
+            let vars = sctx.get_session_vars();
+            let tz = vars
+                .time_zone
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(tidb_base::gostd::time::local);
+            (vars.active_roles.clone(), tz, vars.parse_options(false))
+        };
+        let retriever = Retriever::HugeMemTable(Box::new(
+            HugeMemTableRetriever::build(
+                Arc::clone(&v.table),
+                v.columns.clone(),
+                v.extractor.as_ref().map(|e| e.clone_box()),
+                is,
+                plan_ctx.privilege_manager,
+                active_roles,
+                expr_ctx,
+                time_zone,
+                parse_opts,
+            )
+            .await?,
+        ));
+        let vars = sctx.get_session_vars();
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -162,12 +212,13 @@ impl Executor for MemTableReaderExec {
     /// Next implements the Executor Next interface. The inspection cache is not consulted:
     /// it only holds the cluster diagnostics tables (`isInspectionCacheableTable`).
     // go: MemTableReaderExec.Next L2 (no inspection cache: not a cacheable table)
-    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         let _ = &self.table;
         let rows = match &mut self.retriever {
             Retriever::Dummy => Vec::new(),
             Retriever::StmtSummary(r) => r.retrieve()?,
             Retriever::MemTable(r) => r.retrieve().await?,
+            Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
         };
         if rows.is_empty() {
             req.reset();

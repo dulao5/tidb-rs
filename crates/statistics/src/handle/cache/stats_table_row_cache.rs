@@ -11,14 +11,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
+use futures::stream::{self, StreamExt, TryStreamExt};
 use tidb_base::Error;
 use tidb_model::{StatePublic, TableInfo};
 use tidb_types::field_type::{UnspecifiedLength, VarStorageLen};
 
-use super::super::storage_read::StatsStorageReader;
+use super::super::storage_read::{StatsHistogramRow, StatsMetaRow, StatsStorageReader};
 
 /// Threshold above which `UpdateByID` scans all rows once instead of issuing point reads per ID.
 const POINT_LOOKUP_LIMIT: usize = 64;
+/// Maximum concurrent per-ID point lookups in `UpdateByID` when `1 <= unique_ids.len() <= 64`.
+const POINT_LOOKUP_CONCURRENCY: usize = 16;
 
 /// Composite key `(table_id, hist_id)` for column byte lengths (`tableHistID`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,10 +101,12 @@ impl StatsTableRowCache {
         let mut col_length = HashMap::new();
 
         if ids.is_empty() {
-            for row in snap.read_stats_meta_all().await? {
-                table_rows.insert(row.table_id, u64::try_from(row.count).unwrap_or(0));
+            let (meta_rows, hist_rows) =
+                futures::try_join!(snap.read_stats_meta_all(), snap.read_stats_histograms(None),)?;
+            for row in meta_rows {
+                table_rows.insert(row.table_id, row.count as u64);
             }
-            for row in snap.read_stats_histograms(None).await? {
+            for row in hist_rows {
                 if row.is_index == 0 {
                     col_length.insert(
                         TableHistID {
@@ -115,11 +120,23 @@ impl StatsTableRowCache {
         } else {
             let unique_ids: HashSet<i64> = ids.iter().copied().collect();
             if unique_ids.len() <= POINT_LOOKUP_LIMIT {
-                for &id in &unique_ids {
-                    if let Some(row) = snap.read_stats_meta_by_table_id(id).await? {
-                        table_rows.insert(row.table_id, u64::try_from(row.count).unwrap_or(0));
+                let snap_ref = snap.as_ref();
+                let fetched: Vec<(Option<StatsMetaRow>, Vec<StatsHistogramRow>)> =
+                    stream::iter(unique_ids.iter().copied())
+                        .map(|id| async move {
+                            futures::try_join!(
+                                snap_ref.read_stats_meta_by_table_id(id),
+                                snap_ref.read_stats_histograms_by_table_id(id),
+                            )
+                        })
+                        .buffer_unordered(POINT_LOOKUP_CONCURRENCY)
+                        .try_collect()
+                        .await?;
+                for (meta_opt, hist_rows) in fetched {
+                    if let Some(row) = meta_opt {
+                        table_rows.insert(row.table_id, row.count as u64);
                     }
-                    for row in snap.read_stats_histograms_by_table_id(id).await? {
+                    for row in hist_rows {
                         if row.is_index == 0 {
                             col_length.insert(
                                 TableHistID {
@@ -132,12 +149,16 @@ impl StatsTableRowCache {
                     }
                 }
             } else {
-                for row in snap.read_stats_meta_all().await? {
+                let (meta_rows, hist_rows) = futures::try_join!(
+                    snap.read_stats_meta_all(),
+                    snap.read_stats_histograms(None),
+                )?;
+                for row in meta_rows {
                     if unique_ids.contains(&row.table_id) {
-                        table_rows.insert(row.table_id, u64::try_from(row.count).unwrap_or(0));
+                        table_rows.insert(row.table_id, row.count as u64);
                     }
                 }
-                for row in snap.read_stats_histograms(None).await? {
+                for row in hist_rows {
                     if row.is_index == 0 && unique_ids.contains(&row.table_id) {
                         col_length.insert(
                             TableHistID {
@@ -372,5 +393,265 @@ mod tests {
         };
         let (s_rows, s_avg, s_data, s_idx) = cache.estimate_data_length(&seq);
         assert_eq!((s_rows, s_avg, s_data, s_idx), (1, 0, 0, 0));
+    }
+
+    mod update_by_id_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        use super::super::super::super::storage_read::{
+            StatsBucketRow, StatsExtendedRow, StatsFMSketchRow, StatsReadSnapshot, StatsTopNRow,
+        };
+
+        struct MockSnapshot {
+            meta: Vec<StatsMetaRow>,
+            hist: Vec<StatsHistogramRow>,
+            meta_all_calls: AtomicUsize, // N13-allow: test-only mock call counter
+            meta_point_calls: AtomicUsize, // N13-allow: test-only mock call counter
+            hist_all_calls: AtomicUsize, // N13-allow: test-only mock call counter
+            hist_point_calls: AtomicUsize, // N13-allow: test-only mock call counter
+        }
+
+        impl MockSnapshot {
+            fn new(meta: Vec<StatsMetaRow>, hist: Vec<StatsHistogramRow>) -> Self {
+                Self {
+                    meta,
+                    hist,
+                    meta_all_calls: AtomicUsize::new(0), // N13-allow: test-only mock call counter
+                    meta_point_calls: AtomicUsize::new(0), // N13-allow: test-only mock call counter
+                    hist_all_calls: AtomicUsize::new(0), // N13-allow: test-only mock call counter
+                    hist_point_calls: AtomicUsize::new(0), // N13-allow: test-only mock call counter
+                }
+            }
+        }
+
+        #[async_trait]
+        impl StatsReadSnapshot for MockSnapshot {
+            fn snapshot_ts(&self) -> u64 {
+                1
+            }
+            async fn read_stats_meta_all(&self) -> Result<Vec<StatsMetaRow>, Error> {
+                self.meta_all_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.meta.clone())
+            }
+            async fn read_stats_meta_since(
+                &self,
+                _last_version: u64,
+                _table_ids: Option<&[i64]>,
+            ) -> Result<Vec<StatsMetaRow>, Error> {
+                Ok(Vec::new())
+            }
+            async fn read_stats_meta_by_table_id(
+                &self,
+                table_id: i64,
+            ) -> Result<Option<StatsMetaRow>, Error> {
+                self.meta_point_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.meta.iter().find(|r| r.table_id == table_id).cloned())
+            }
+            async fn read_stats_histograms(
+                &self,
+                _tid_range: Option<(i64, i64)>,
+            ) -> Result<Vec<StatsHistogramRow>, Error> {
+                self.hist_all_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self.hist.clone())
+            }
+            async fn read_stats_histograms_by_table_id(
+                &self,
+                table_id: i64,
+            ) -> Result<Vec<StatsHistogramRow>, Error> {
+                self.hist_point_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(self
+                    .hist
+                    .iter()
+                    .filter(|r| r.table_id == table_id)
+                    .cloned()
+                    .collect())
+            }
+            async fn read_stats_histogram_meta(
+                &self,
+                _table_id: i64,
+                _is_index: i64,
+                _hist_id: i64,
+            ) -> Result<Option<StatsHistogramRow>, Error> {
+                Ok(None)
+            }
+            async fn read_stats_histogram_exists(
+                &self,
+                _table_id: i64,
+                _is_index: i64,
+                _hist_id: Option<i64>,
+            ) -> Result<bool, Error> {
+                Ok(false)
+            }
+            async fn read_stats_buckets_for_indexes(
+                &self,
+                _tid_range: Option<(i64, i64)>,
+            ) -> Result<Vec<StatsBucketRow>, Error> {
+                Ok(Vec::new())
+            }
+            async fn read_stats_buckets(
+                &self,
+                _table_id: i64,
+                _is_index: i64,
+                _hist_id: i64,
+                _priority: isize,
+            ) -> Result<Vec<StatsBucketRow>, Error> {
+                Ok(Vec::new())
+            }
+            async fn read_stats_top_n_for_indexes(
+                &self,
+                _tid_range: Option<(i64, i64)>,
+            ) -> Result<Vec<StatsTopNRow>, Error> {
+                Ok(Vec::new())
+            }
+            async fn read_stats_top_n(
+                &self,
+                _table_id: i64,
+                _is_index: i64,
+                _hist_id: i64,
+            ) -> Result<Vec<StatsTopNRow>, Error> {
+                Ok(Vec::new())
+            }
+            async fn read_stats_fm_sketch_all(&self) -> Result<Vec<StatsFMSketchRow>, Error> {
+                Ok(Vec::new())
+            }
+            async fn read_stats_fm_sketch(
+                &self,
+                _table_id: i64,
+                _is_index: i64,
+                _hist_id: i64,
+            ) -> Result<Option<Vec<u8>>, Error> {
+                Ok(None)
+            }
+            async fn read_stats_extended(
+                &self,
+                _table_id: i64,
+                _last_version: u64,
+            ) -> Result<Vec<StatsExtendedRow>, Error> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct MockReader {
+            snap: Arc<MockSnapshot>,
+        }
+
+        #[async_trait]
+        impl StatsStorageReader for MockReader {
+            async fn open_snapshot(
+                &self,
+                snapshot_ts: Option<u64>,
+            ) -> Result<Arc<dyn StatsReadSnapshot>, Error> {
+                assert_eq!(snapshot_ts, None, "UpdateByID must open fresh TSO snapshot");
+                Ok(Arc::clone(&self.snap) as Arc<dyn StatsReadSnapshot>)
+            }
+        }
+
+        #[tokio::test]
+        async fn update_by_id_point_lookup_and_over_64_full_scan_and_unsigned_count() {
+            let mut meta = Vec::new();
+            let mut hist = Vec::new();
+            for tid in 1..=70i64 {
+                // Use an unsigned count exceeding i64::MAX on tid=1 to verify `as u64` reinterpretation.
+                let count = if tid == 1 {
+                    (u64::MAX - 7) as i64
+                } else {
+                    tid * 10
+                };
+                meta.push(StatsMetaRow {
+                    table_id: tid,
+                    count,
+                    ..StatsMetaRow::default()
+                });
+                hist.push(StatsHistogramRow {
+                    table_id: tid,
+                    is_index: 0,
+                    hist_id: 2,
+                    // Negative tot_col_size on tid=2 must clamp to 0.
+                    tot_col_size: if tid == 2 { -42 } else { tid * 100 },
+                    ..StatsHistogramRow::default()
+                });
+                // Index histograms (is_index = 1) must be ignored.
+                hist.push(StatsHistogramRow {
+                    table_id: tid,
+                    is_index: 1,
+                    hist_id: 1,
+                    tot_col_size: 9999,
+                    ..StatsHistogramRow::default()
+                });
+            }
+
+            // 1. <= 64 unique IDs (with duplicates): concurrent point lookups.
+            let snap_small = Arc::new(MockSnapshot::new(meta.clone(), hist.clone()));
+            let reader_small = MockReader {
+                snap: Arc::clone(&snap_small),
+            };
+            let cache = StatsTableRowCache::new();
+            cache
+                .update_by_id(&reader_small, &[1, 2, 1, 3])
+                .await
+                .unwrap();
+            assert_eq!(snap_small.meta_all_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(snap_small.hist_all_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(snap_small.meta_point_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(snap_small.hist_point_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(cache.get_table_rows(1), u64::MAX - 7);
+            assert_eq!(cache.get_table_rows(2), 20);
+            assert_eq!(
+                cache.get_col_length(TableHistID {
+                    table_id: 2,
+                    hist_id: 2
+                }),
+                0
+            );
+            assert_eq!(
+                cache.get_col_length(TableHistID {
+                    table_id: 3,
+                    hist_id: 2
+                }),
+                300
+            );
+            assert_eq!(
+                cache.get_col_length(TableHistID {
+                    table_id: 3,
+                    hist_id: 1
+                }),
+                0
+            );
+            assert_eq!(cache.get_table_rows(4), 0);
+
+            // 2. > 64 unique IDs (65 IDs: 6..=70): switches to full-scan + filter, preserves prior entries.
+            let snap_large = Arc::new(MockSnapshot::new(meta, hist));
+            let reader_large = MockReader {
+                snap: Arc::clone(&snap_large),
+            };
+            let over_64_ids: Vec<i64> = (6..=70).collect();
+            assert_eq!(over_64_ids.len(), 65);
+            cache
+                .update_by_id(&reader_large, &over_64_ids)
+                .await
+                .unwrap();
+            assert_eq!(snap_large.meta_all_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(snap_large.hist_all_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(snap_large.meta_point_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(snap_large.hist_point_calls.load(Ordering::Relaxed), 0);
+            // Requested IDs updated:
+            assert_eq!(cache.get_table_rows(6), 60);
+            assert_eq!(cache.get_table_rows(70), 700);
+            assert_eq!(
+                cache.get_col_length(TableHistID {
+                    table_id: 70,
+                    hist_id: 2
+                }),
+                7000
+            );
+            // Unrequested IDs (4, 5) not loaded:
+            assert_eq!(cache.get_table_rows(4), 0);
+            assert_eq!(cache.get_table_rows(5), 0);
+            // Merge-only: previously cached tid=1 preserved:
+            assert_eq!(cache.get_table_rows(1), u64::MAX - 7);
+        }
     }
 }
