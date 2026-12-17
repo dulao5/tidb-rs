@@ -193,6 +193,11 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClientErrorsSummaryGlobal, InformationSchemaDBID + 67),
     (TableClientErrorsSummaryByUser, InformationSchemaDBID + 68),
     (TableClientErrorsSummaryByHost, InformationSchemaDBID + 69),
+    (TableTiDBTrx, InformationSchemaDBID + 70),
+    (
+        crate::cluster::ClusterTableTiDBTrx,
+        InformationSchemaDBID + 71,
+    ),
     (TableDeadlocks, InformationSchemaDBID + 72),
     (
         crate::cluster::ClusterTableDeadlocks,
@@ -204,6 +209,11 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         InformationSchemaDBID + 76,
     ),
     (TablePlacementPolicies, InformationSchemaDBID + 79),
+    (TableTrxSummary, InformationSchemaDBID + 80),
+    (
+        crate::cluster::ClusterTableTrxSummary,
+        InformationSchemaDBID + 81,
+    ),
     (TableVariablesInfo, InformationSchemaDBID + 82),
     (TableUserAttributes, InformationSchemaDBID + 83),
     (TableMemoryUsage, InformationSchemaDBID + 84),
@@ -1825,6 +1835,108 @@ fn table_memory_usage_ops_history_cols() -> Vec<columnInfo> {
         col("SQL_TEXT", mysql::TypeVarchar, 256),
     ]
 }
+
+/// `tableTiDBTrxCols` (`pkg/infoschema/tables.go:1577-1592`, 14 columns).
+// glue: Go package-level var tableTiDBTrxCols (pkg/infoschema/tables.go)
+fn table_tidb_trx_cols() -> Vec<columnInfo> {
+    use tidb_sessionctx::txninfo;
+    vec![
+        columnInfo {
+            flag: mysql::PriKeyFlag | mysql::NotNullFlag | mysql::UnsignedFlag,
+            ..col(txninfo::IDStr, mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            decimal: 6,
+            comment: "Start time of the transaction",
+            ..col(txninfo::StartTimeStr, mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            comment: "Digest of the sql the transaction are currently running",
+            ..col(txninfo::CurrentSQLDigestStr, mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "The normalized sql the transaction are currently running",
+            ..col(
+                txninfo::CurrentSQLDigestTextStr,
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+        columnInfo {
+            enum_elems: Some(txninfo::TxnRunningStateStrs.to_vec()),
+            comment: "Current running state of the transaction",
+            ..col(txninfo::StateStr, mysql::TypeEnum, 16)
+        },
+        columnInfo {
+            decimal: 6,
+            comment: "Current lock waiting's start time",
+            ..col(txninfo::WaitingStartTimeStr, mysql::TypeTimestamp, 26)
+        },
+        columnInfo {
+            comment: "How many entries are in MemDB",
+            ..col(txninfo::MemBufferKeysStr, mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            comment: "MemDB used memory",
+            ..col(txninfo::MemBufferBytesStr, mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            comment: "Which session this transaction belongs to",
+            ..col(txninfo::SessionIDStr, mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            comment: "The user who open this session",
+            ..col(txninfo::UserStr, mysql::TypeVarchar, 16)
+        },
+        columnInfo {
+            comment: "The schema this transaction works on",
+            ..col(txninfo::DBStr, mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            comment: "A list of the digests of SQL statements that the transaction has executed",
+            ..col(
+                txninfo::AllSQLDigestsStr,
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+        columnInfo {
+            comment: "A list of the table IDs that the transaction has accessed",
+            ..col(
+                txninfo::RelatedTableIDsStr,
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+        columnInfo {
+            comment: "Current lock waiting time",
+            ..col(txninfo::WaitingTimeStr, mysql::TypeDouble, 22)
+        },
+    ]
+}
+
+/// `tableTrxSummaryCols` (`pkg/infoschema/tables.go:1628-1631`, 2 columns).
+// glue: Go package-level var tableTrxSummaryCols (pkg/infoschema/tables.go)
+fn table_trx_summary_cols() -> Vec<columnInfo> {
+    use tidb_sessionctx::txninfo;
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            comment: "Digest of a transaction",
+            ..col("DIGEST", mysql::TypeVarchar, 16)
+        },
+        columnInfo {
+            comment: "A list of the digests of SQL statements that the transaction has executed",
+            ..col(
+                txninfo::AllSQLDigestsStr,
+                mysql::TypeBlob,
+                UnspecifiedLength,
+            )
+        },
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1882,8 +1994,10 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 TableClientErrorsSummaryByHost,
                 table_client_errors_summary_by_host_cols(),
             ),
+            (TableTiDBTrx, table_tidb_trx_cols()),
             (TableDeadlocks, table_deadlocks_cols()),
             (TablePlacementPolicies, table_placement_policies_cols()),
+            (TableTrxSummary, table_trx_summary_cols()),
             (TableVariablesInfo, table_variables_info_cols()),
             (TableUserAttributes, table_user_attributes_cols()),
             (TableMemoryUsage, table_memory_usage_cols()),
@@ -2641,5 +2755,44 @@ mod tests {
         assert!(!is_unported_information_schema_table(
             "cluster_statements_summary_evicted"
         ));
+    }
+
+    #[test]
+    fn rl3_trx_tables_meta_match_go() {
+        let expected = [
+            (TableTiDBTrx, InformationSchemaDBID + 70, 14, false),
+            (
+                crate::cluster::ClusterTableTiDBTrx,
+                InformationSchemaDBID + 71,
+                15,
+                true,
+            ),
+            (TableTrxSummary, InformationSchemaDBID + 80, 2, false),
+            (
+                crate::cluster::ClusterTableTrxSummary,
+                InformationSchemaDBID + 81,
+                3,
+                true,
+            ),
+        ];
+        for (name, id, col_cnt, is_cluster) in expected {
+            assert_eq!(table_id(name), Some(id), "table_id mismatch for {name}");
+            let cols = &TABLE_NAME_TO_COLUMNS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("missing {name} in TABLE_NAME_TO_COLUMNS"))
+                .1;
+            let mut meta = build_table_meta(name, cols);
+            meta.id = id;
+            let meta_cols = meta.columns.as_ref().unwrap();
+            assert_eq!(meta_cols.len(), col_cnt, "col count mismatch for {name}");
+            if is_cluster {
+                assert_eq!(meta_cols[0].name.o, "INSTANCE");
+            }
+            let tbl =
+                create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+            assert_eq!(tbl.type_().is_cluster_table(), is_cluster);
+            assert_eq!(tbl.type_().is_virtual_table(), !is_cluster);
+        }
     }
 }

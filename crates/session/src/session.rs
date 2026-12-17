@@ -40,7 +40,8 @@ use tidb_planner::core::plan_cache_utils::{
 };
 use tidb_runtime::cancel::KillCancel;
 use tidb_sessionctx::session_mgr::{
-    AtomicUnixTime, OOMAlarmVariablesInfo, ProcessInfo, SessionManager,
+    AtomicUnixTime, OOMAlarmVariablesInfo, ProcessInfo, SessionManager, TxnInfoProvider,
+    TxnInfoSnapshot,
 };
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::session_methods::prepare_dedup_cache_key;
@@ -3297,6 +3298,102 @@ impl Session {
     // glue: accessor
     pub fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
         Arc::clone(&self.core.sctx.process_info)
+    }
+
+    /// Returns a lazy copy-on-read provider for [`TxnInfoSnapshot`] (`INFORMATION_SCHEMA.TIDB_TRX`).
+    ///
+    /// Reading `LazyTxn`'s `TxnInfo` on demand avoids per-statement allocations on the hot path
+    /// while observing live transaction state, digests, and MDL table IDs during `ShowTxnList`.
+    // glue: copy-on-read provider for ServerSessionManager::ShowTxnList
+    pub fn txn_info_provider(&self) -> TxnInfoProvider {
+        let txn_mu = self.core.sctx.txn.txn_info_handle();
+        let process_info = Arc::clone(&self.core.sctx.process_info);
+        let live_mdl = self.core.sctx.vars.live_mdl_slot();
+        let fallback_conn_id = self.core.sctx.vars.connection_id;
+        Arc::new(move || {
+            let txn_info = {
+                let guard = txn_mu.lock();
+                if guard.start_ts == 0 {
+                    return None;
+                }
+                guard.clone()
+            };
+            let pi = process_info.load_full();
+            let (connection_id, username, current_db) = match pi.as_deref() {
+                Some(p) => (p.id, p.user.clone(), p.db.clone()),
+                None => (fallback_conn_id, String::new(), String::new()),
+            };
+            let mut related_table_ids = std::collections::BTreeSet::new();
+            if let Some(mdl) = live_mdl.lock().related_table_for_mdl.as_ref() {
+                for &key in mdl.0.lock().keys() {
+                    related_table_ids.insert(key);
+                }
+            }
+            let block_start_time = txn_info
+                .block_start_time
+                .and_then(|inst| SystemTime::now().checked_sub(inst.elapsed()));
+            Some(TxnInfoSnapshot {
+                connection_id,
+                username,
+                current_db,
+                start_ts: txn_info.start_ts,
+                state: txn_info.state.as_str().to_owned(),
+                running_state: txn_info.state.to_code(),
+                current_sql_digest: txn_info.current_sql_digest,
+                all_sql_digests: txn_info.all_sql_digests,
+                related_table_ids,
+                entries_count: txn_info.entries_count,
+                block_start_time,
+                process_info: pi,
+            })
+        })
+    }
+
+    /// Returns a live [`TxnInfoSnapshot`] for `ServerSessionManager::ShowTxnList`.
+    // glue: live TxnInfoSnapshot snapshot accessor
+    pub fn txn_info_snapshot(&self) -> Option<TxnInfoSnapshot> {
+        let txn_info = self.core.sctx.txn.txn_info();
+        if txn_info.start_ts == 0 {
+            return None;
+        }
+        let pi = self.show_process();
+        let (connection_id, username, current_db) = match pi.as_deref() {
+            Some(p) => (p.id, p.user.clone(), p.db.clone()),
+            None => (
+                self.core.sctx.vars.connection_id,
+                self.core
+                    .sctx
+                    .vars
+                    .user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default(),
+                self.core.sctx.vars.current_db.clone(),
+            ),
+        };
+        let mut related_table_ids = std::collections::BTreeSet::new();
+        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
+            for &key in mdl.0.lock().keys() {
+                related_table_ids.insert(key);
+            }
+        }
+        let block_start_time = txn_info
+            .block_start_time
+            .and_then(|inst| SystemTime::now().checked_sub(inst.elapsed()));
+        Some(TxnInfoSnapshot {
+            connection_id,
+            username,
+            current_db,
+            start_ts: txn_info.start_ts,
+            state: txn_info.state.as_str().to_owned(),
+            running_state: txn_info.state.to_code(),
+            current_sql_digest: txn_info.current_sql_digest,
+            all_sql_digests: txn_info.all_sql_digests,
+            related_table_ids,
+            entries_count: txn_info.entries_count,
+            block_start_time,
+            process_info: pi,
+        })
     }
 
     /// Returns the live `ProcessInfo` snapshot.

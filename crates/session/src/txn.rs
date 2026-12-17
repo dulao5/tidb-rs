@@ -36,6 +36,26 @@ pub enum TxnRunningState {
     TxnRollingBack,
 }
 
+impl TxnRunningState {
+    /// Numeric `txninfo.TxnRunningState` code matching Go `iota`.
+    // glue: enum -> Go iota integer code
+    pub fn to_code(self) -> i32 {
+        match self {
+            Self::TxnIdle => tidb_sessionctx::txninfo::TxnIdle,
+            Self::TxnRunning => tidb_sessionctx::txninfo::TxnRunning,
+            Self::TxnLockAcquiring => tidb_sessionctx::txninfo::TxnLockAcquiring,
+            Self::TxnCommitting => tidb_sessionctx::txninfo::TxnCommitting,
+            Self::TxnRollingBack => tidb_sessionctx::txninfo::TxnRollingBack,
+        }
+    }
+
+    /// Display name matching `txninfo.TxnRunningStateStrs`.
+    // glue: enum -> Go TxnRunningStateStrs[state]
+    pub fn as_str(self) -> &'static str {
+        tidb_sessionctx::txninfo::TxnRunningStateStrs[self.to_code() as usize]
+    }
+}
+
 /// `txninfo.ProcessInfo` subset attached by [`crate::session::Session::txn_info`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TxnProcessInfo {
@@ -149,7 +169,7 @@ pub struct LazyTxn {
     /// rarely read (just in query select * from information_schema.tidb_trx).
     /// The data in this session would be query by other sessions, so Mutex is necessary.
     /// Since read is rare, the reader can copy-on-read to get a data snapshot.
-    mu: Mutex<TxnInfo>,
+    mu: Arc<Mutex<TxnInfo>>,
 }
 
 /// `""`, what `GetOption(kv.TxnScope)` returns without a transaction.
@@ -202,7 +222,7 @@ impl LazyTxn {
 
     /// resetTxnInfo resets the transaction info.
     /// Note: call it under lock!
-    // go: LazyTxn.resetTxnInfo L2 (txninfo metrics and Recorder.OnTrxEnd are D05.4 part 2)
+    // go: LazyTxn.resetTxnInfo L2 (txninfo metrics are D05.4 part 2; Recorder.OnTrxEnd is wired)
     fn reset_txn_info(
         info: &mut TxnInfo,
         start_ts: u64,
@@ -211,8 +231,9 @@ impl LazyTxn {
         current_sql_digest: String,
         all_sql_digests: Vec<String>,
     ) {
-        // TxnDurationHistogram of the last state; txninfo.Recorder.OnTrxEnd when
-        // StartTS != 0: D05.4 part 2.
+        if info.start_ts != 0 {
+            tidb_sessionctx::txninfo::RECORDER.on_trx_end(info.start_ts, &info.all_sql_digests);
+        }
         *info = TxnInfo {
             start_ts,
             state,
@@ -353,8 +374,9 @@ impl LazyTxn {
         self.kv_vars = None;
 
         let mut info = self.mu.lock();
-        // txninfo.Recorder.OnTrxEnd when StartTS != 0 and the duration histogram: D05.4
-        // part 2.
+        if info.start_ts != 0 {
+            tidb_sessionctx::txninfo::RECORDER.on_trx_end(info.start_ts, &info.all_sql_digests);
+        }
         *info = TxnInfo::default();
     }
 
@@ -454,6 +476,12 @@ impl LazyTxn {
     // glue: accessor of LazyTxn.mu.TxnInfo
     pub fn txn_info(&self) -> TxnInfo {
         self.mu.lock().clone()
+    }
+
+    /// Shared handle to `LazyTxn`'s `TxnInfo` mutex for copy-on-read `TIDB_TRX` inspection.
+    // glue: copy-on-read handle for ServerSessionManager::ShowTxnList
+    pub fn txn_info_handle(&self) -> Arc<Mutex<TxnInfo>> {
+        Arc::clone(&self.mu)
     }
 
     /// `IsReadOnly()` of the transaction.

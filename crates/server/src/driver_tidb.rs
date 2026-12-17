@@ -1703,6 +1703,11 @@ impl QueryCtx for TiDBContext {
         self.session.process_info_slot()
     }
 
+    // glue: QueryCtx.txn_info_provider
+    fn txn_info_provider(&self) -> Option<tidb_sessionctx::session_mgr::TxnInfoProvider> {
+        Some(self.session.txn_info_provider())
+    }
+
     // glue: QueryCtx.on_stmt_error_for_next_action
     fn on_stmt_error_for_next_action(
         &mut self,
@@ -2039,20 +2044,7 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.txn_info_snapshot
     fn txn_info_snapshot(&self) -> Option<tidb_sessionctx::session_mgr::TxnInfoSnapshot> {
-        let pi = self.session.show_process()?;
-        let start_ts = self.session.vars().state.txn_ctx.start_ts;
-        if start_ts == 0 {
-            return None;
-        }
-        Some(tidb_sessionctx::session_mgr::TxnInfoSnapshot {
-            connection_id: self.session.vars().connection_id,
-            username: pi.user.clone(),
-            current_db: pi.db.clone(),
-            start_ts,
-            state: "Normal".to_owned(),
-            current_sql_digest: pi.digest.clone(),
-            process_info: Some(pi),
-        })
+        self.session.txn_info_snapshot()
     }
 
     // glue: QueryCtx.related_table_for_mdl

@@ -19,7 +19,7 @@ use tidb_parser::auth::UserIdentity;
 use tidb_runtime::cancel::{ChildToken, KillCancel};
 use tidb_sessionctx::session_mgr::{
     InternalSession, KillRemoteFuture, ProcessInfo, SessionManager, SessionMdlState,
-    TxnInfoSnapshot,
+    TxnInfoProvider, TxnInfoSnapshot,
 };
 use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
 use tokio::sync::Notify;
@@ -83,6 +83,8 @@ pub struct ConnControl {
     pub sql_cpu_usages: ArcSwapOption<SQLCPUUsages>,
     /// Latest active transaction snapshot (for `ShowTxnList`).
     pub txn_info_snapshot: ArcSwapOption<TxnInfoSnapshot>,
+    /// Lazy copy-on-read active transaction provider (for `ShowTxnList` without hot-path allocs).
+    pub txn_info_provider: ArcSwapOption<TxnInfoProvider>,
     /// Live metadata-lock table versions map (for `CheckOldRunningTxn`).
     pub related_table_for_mdl: ArcSwapOption<RelatedTableForMDL>,
     /// Whether this session is in restricted SQL mode (exempt from MDL blocking).
@@ -125,6 +127,7 @@ impl ConnControl {
             attrs: RwLock::new(HashMap::new()),
             sql_cpu_usages: ArcSwapOption::empty(),
             txn_info_snapshot: ArcSwapOption::empty(),
+            txn_info_provider: ArcSwapOption::empty(),
             related_table_for_mdl: ArcSwapOption::empty(),
             in_restricted_sql: AtomicBool::new(false),
             is_flashback_cluster: AtomicBool::new(false),
@@ -183,6 +186,7 @@ impl ConnControl {
             attrs: RwLock::new(HashMap::new()),
             sql_cpu_usages: ArcSwapOption::empty(),
             txn_info_snapshot: ArcSwapOption::empty(),
+            txn_info_provider: ArcSwapOption::empty(),
             related_table_for_mdl: ArcSwapOption::empty(),
             in_restricted_sql: AtomicBool::new(false),
             is_flashback_cluster: AtomicBool::new(false),
@@ -227,6 +231,7 @@ impl ConnControl {
             attrs: RwLock::new(HashMap::new()),
             sql_cpu_usages: ArcSwapOption::empty(),
             txn_info_snapshot: ArcSwapOption::empty(),
+            txn_info_provider: ArcSwapOption::empty(),
             related_table_for_mdl: ArcSwapOption::empty(),
             in_restricted_sql: AtomicBool::new(false),
             is_flashback_cluster: AtomicBool::new(false),
@@ -516,7 +521,13 @@ impl ServerSessionManager {
         let clients = self.clients.read();
         let mut rs = Vec::with_capacity(clients.len());
         for conn in clients.values() {
-            if let Some(snap) = conn.txn_info_snapshot.load_full() {
+            if let Some(provider) = conn.txn_info_provider.load_full() {
+                if let Some(snap) = provider()
+                    && snap.process_info.is_some()
+                {
+                    rs.push(snap);
+                }
+            } else if let Some(snap) = conn.txn_info_snapshot.load_full() {
                 if snap.process_info.is_some() {
                     rs.push((*snap).clone());
                 }
@@ -528,9 +539,11 @@ impl ServerSessionManager {
                     username: pi.user.clone(),
                     current_db: pi.db.clone(),
                     start_ts: pi.cur_txn_start_ts,
-                    state: "Normal".to_owned(),
+                    state: "Idle".to_owned(),
+                    running_state: tidb_sessionctx::txninfo::TxnIdle,
                     current_sql_digest: pi.digest.clone(),
                     process_info: Some(pi),
+                    ..TxnInfoSnapshot::default()
                 });
             }
         }

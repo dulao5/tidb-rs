@@ -371,6 +371,7 @@ impl QueryCtx for LifecycleCtx {
             state: "Normal".to_owned(),
             current_sql_digest: "deadbeef".to_owned(),
             process_info: self.show_process(),
+            ..TxnInfoSnapshot::default()
         })
     }
     fn related_table_for_mdl(&self) -> Option<RelatedTableForMDL> {

@@ -55,7 +55,7 @@ use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_privilege::{PrivilegeManager, PrivilegeManagerRef};
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::exprstatic as es;
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, TxnInfoSnapshot};
 use tidb_sessionctx::stmtctx::new_stmt_ctx;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_types::collate;
@@ -149,6 +149,7 @@ impl PrivilegeManager for Rl1PrivMgr {
 
 struct Rl1SessionMgr {
     procs: HashMap<u64, Arc<ProcessInfo>>,
+    txns: Vec<TxnInfoSnapshot>,
 }
 
 impl SessionManager for Rl1SessionMgr {
@@ -158,11 +159,59 @@ impl SessionManager for Rl1SessionMgr {
     fn get_process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
         self.procs.get(&id).cloned()
     }
+    fn show_txn_list(&self) -> Vec<TxnInfoSnapshot> {
+        self.txns.clone()
+    }
     fn kill(&self, _: u64, _: bool, _: bool, _: bool) {}
     fn kill_all_connections(&self) {}
     fn server_id(&self) -> u64 {
         1
     }
+}
+
+fn build_txn_list() -> Vec<TxnInfoSnapshot> {
+    let fixed_ts1 = (1781526645123u64 << 18) | 7;
+    let fixed_ts2 = (1781526700456u64 << 18) | 3;
+    vec![
+        TxnInfoSnapshot {
+            connection_id: 101,
+            username: "alice".to_owned(),
+            current_db: "app_db".to_owned(),
+            start_ts: fixed_ts1,
+            state: "Running".to_owned(),
+            running_state: tidb_sessionctx::txninfo::TxnRunning,
+            current_sql_digest: "d1a2b3c4".to_owned(),
+            all_sql_digests: vec!["begin_dig".to_owned(), "d1a2b3c4".to_owned()],
+            related_table_ids: std::collections::BTreeSet::from([101]),
+            entries_count: 4,
+            block_start_time: None,
+            process_info: Some(Arc::new(ProcessInfo {
+                id: 101,
+                user: "alice".to_owned(),
+                db: "app_db".to_owned(),
+                ..ProcessInfo::default()
+            })),
+        },
+        TxnInfoSnapshot {
+            connection_id: 102,
+            username: "bob".to_owned(),
+            current_db: String::new(),
+            start_ts: fixed_ts2,
+            state: "Idle".to_owned(),
+            running_state: tidb_sessionctx::txninfo::TxnIdle,
+            current_sql_digest: String::new(),
+            all_sql_digests: vec!["sel_dig".to_owned()],
+            related_table_ids: std::collections::BTreeSet::new(),
+            entries_count: 0,
+            block_start_time: None,
+            process_info: Some(Arc::new(ProcessInfo {
+                id: 102,
+                user: "bob".to_owned(),
+                db: String::new(),
+                ..ProcessInfo::default()
+            })),
+        },
+    ]
 }
 
 struct MockSession {
@@ -533,6 +582,9 @@ async fn govec_infoschema_runtime_local_replay() {
         MemoryLimitGCLast.store(None);
         MemoryLimitGCTotal.store(0, Ordering::SeqCst);
         errno::flush_stats();
+        tidb_sessionctx::txninfo::RECORDER.resize_summaries(0);
+        tidb_sessionctx::txninfo::RECORDER.clean();
+        tidb_sessionctx::txninfo::RECORDER.set_min_duration(Duration::from_secs(1));
 
         let loc = if tz_name == "UTC" {
             utc()
@@ -562,7 +614,23 @@ async fn govec_infoschema_runtime_local_replay() {
             "processlist" => {
                 sess.session_manager = Some(Arc::new(Rl1SessionMgr {
                     procs: build_process_list(),
+                    txns: Vec::new(),
                 }));
+            }
+            "tidb_trx" => {
+                sess.session_manager = Some(Arc::new(Rl1SessionMgr {
+                    procs: HashMap::new(),
+                    txns: build_txn_list(),
+                }));
+            }
+            "trx_summary" => {
+                tidb_sessionctx::txninfo::RECORDER.clean();
+                tidb_sessionctx::txninfo::RECORDER.resize_summaries(4);
+                tidb_sessionctx::txninfo::RECORDER.set_min_duration(Duration::ZERO);
+                let old_ts = (1700000000000u64 << 18) | 1;
+                tidb_sessionctx::txninfo::RECORDER
+                    .on_trx_end(old_ts, &["dig_a".to_owned(), "dig_b".to_owned()]);
+                tidb_sessionctx::txninfo::RECORDER.on_trx_end(old_ts, &["dig_c".to_owned()]);
             }
             "mem_default" => {
                 ServerMemoryLimit.store(1 << 30, Ordering::SeqCst);

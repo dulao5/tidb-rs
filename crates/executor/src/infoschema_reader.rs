@@ -43,8 +43,8 @@ use tidb_infoschema::memtables::{
     TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
     TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata,
     TableSequences, TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-    TableTiDBIndexes, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
-    UniqueKeyType, get_sharding_info,
+    TableTiDBIndexes, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+    TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
@@ -291,6 +291,7 @@ impl MemTableRetriever {
                 TableColumnPrivileges => self.set_data_from_column_privileges()?,
                 TableUserAttributes => self.set_data_for_user_attributes()?,
                 TableProcesslist => self.set_data_for_process_list()?,
+                TableTrxSummary => self.set_data_for_trx_summary()?,
                 TableMemoryUsage => self.set_data_for_memory_usage()?,
                 TableMemoryUsageOpsHistory => self.set_data_for_memory_usage_ops_history()?,
                 TableClientErrorsSummaryGlobal
@@ -1878,6 +1879,22 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// `memtableRetriever.setDataForTrxSummary` (`infoschema_reader.go:2910-2921`).
+    ///
+    /// Returns 0 rows silently when the caller lacks `PROCESS` privilege (matching Go).
+    // go: memtableRetriever.setDataForTrxSummary L1
+    fn set_data_for_trx_summary(&mut self) -> Result<(), Error> {
+        if !self.has_priv("", "", mysql::ProcessPriv) {
+            return Ok(());
+        }
+        let rows = tidb_sessionctx::txninfo::RECORDER.dump_trx_summary();
+        for row in &rows {
+            self.record_memory_consume(row)?;
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
     /// `memtableRetriever.setDataForMemoryUsage` (`infoschema_reader.go:2936-2964`).
     ///
     /// Matches Go v8.5.8 column semantics exactly: `SESSION_KILL_LAST` is `NULL` when zero, while
@@ -2977,6 +2994,139 @@ impl HugeMemTableRetriever {
                 str_datum(&col.generated_expr_string), // GENERATION_EXPRESSION
             ]);
         }
+    }
+}
+
+/// `tidbTrxTableRetriever` is the memtable retriever for `INFORMATION_SCHEMA.TIDB_TRX`
+/// (`pkg/executor/infoschema_reader.go:3001-3114`).
+pub(crate) struct TiDBTrxTableRetriever {
+    columns: Vec<Arc<ColumnInfo>>,
+    session_manager: Option<Arc<dyn SessionManager>>,
+    privilege_manager: Option<Arc<dyn PrivilegeManager>>,
+    active_roles: Vec<RoleIdentity>,
+    user: Option<UserIdentity>,
+    txn_info: Vec<tidb_sessionctx::session_mgr::TxnInfoSnapshot>,
+    initialized: bool,
+    retrieved: bool,
+    cursor: usize,
+    batch_size: usize,
+}
+
+impl TiDBTrxTableRetriever {
+    /// Constructs a `TiDBTrxTableRetriever` from session state captured at build time (N2).
+    // glue: struct literal constructor for tidbTrxTableRetriever
+    pub(crate) fn new(
+        columns: Vec<Arc<ColumnInfo>>,
+        session_manager: Option<Arc<dyn SessionManager>>,
+        privilege_manager: Option<Arc<dyn PrivilegeManager>>,
+        active_roles: Vec<RoleIdentity>,
+        user: Option<UserIdentity>,
+    ) -> Self {
+        Self {
+            columns,
+            session_manager,
+            privilege_manager,
+            active_roles,
+            user,
+            txn_info: Vec::new(),
+            initialized: false,
+            retrieved: false,
+            cursor: 0,
+            batch_size: 1024,
+        }
+    }
+
+    /// Retrieves active user transactions in batches of 1024, projecting only `self.columns`.
+    ///
+    /// Users with `PROCESS` privilege see all active transactions; others see only their own.
+    /// `CURRENT_SQL_DIGEST_TEXT` is resolved from the local in-memory `StmtSummaryByDigestMap`,
+    /// and `MEM_BUFFER_BYTES` is `0` on this read-only node.
+    // go: tidbTrxTableRetriever.retrieve L2 (local StmtSummaryByDigestMap digest lookup; MEM_BUFFER_BYTES is 0 on read-only node)
+    pub(crate) fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        use tidb_sessionctx::txninfo;
+
+        if self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            self.initialized = true;
+            let Some(sm) = &self.session_manager else {
+                self.retrieved = true;
+                return Ok(Vec::new());
+            };
+            let has_process_priv = match &self.privilege_manager {
+                Some(pm) => {
+                    pm.request_verification(&self.active_roles, "", "", "", mysql::ProcessPriv)
+                }
+                None => true,
+            };
+            let info_list = sm.show_txn_list();
+            self.txn_info = Vec::with_capacity(info_list.len());
+            for info in info_list {
+                if !has_process_priv
+                    && let Some(login_user) = &self.user
+                    && info.username != login_user.username
+                {
+                    continue;
+                }
+                self.txn_info.push(info);
+            }
+        }
+
+        if self.cursor >= self.txn_info.len() {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+        let start = self.cursor;
+        let end = (start + self.batch_size).min(self.txn_info.len());
+        self.cursor = end;
+        if self.cursor >= self.txn_info.len() {
+            self.retrieved = true;
+        }
+
+        let need_digest_text = self
+            .columns
+            .iter()
+            .any(|c| c.name.o == txninfo::CurrentSQLDigestTextStr);
+        let mut digest_texts: HashMap<String, String> = HashMap::new();
+        if need_digest_text {
+            for info in &self.txn_info[start..end] {
+                if !info.current_sql_digest.is_empty() {
+                    digest_texts
+                        .entry(info.current_sql_digest.clone())
+                        .or_default();
+                }
+            }
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap
+                .lookup_digest_texts(&mut digest_texts);
+        }
+
+        let mut res = Vec::with_capacity(end - start);
+        for info in &self.txn_info[start..end] {
+            let mut row = Vec::with_capacity(self.columns.len());
+            for c in &self.columns {
+                match c.name.o.as_str() {
+                    txninfo::CurrentSQLDigestTextStr => {
+                        if let Some(text) = digest_texts.get(&info.current_sql_digest)
+                            && !text.is_empty()
+                        {
+                            row.push(str_datum(text));
+                        } else {
+                            row.push(Datum::default());
+                        }
+                    }
+                    txninfo::MemBufferBytesStr => {
+                        // Read-only node never buffers DML mutations in MemDB.
+                        row.push(new_int_datum(0));
+                    }
+                    col_name => {
+                        row.push(info.to_datum(col_name));
+                    }
+                }
+            }
+            res.push(row);
+        }
+        Ok(res)
     }
 }
 
