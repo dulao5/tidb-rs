@@ -419,6 +419,153 @@ impl ExtractHelper {
         extract_cols
     }
 
+    /// Extracts string pattern predicates (`LIKE`, `ILIKE`, `REGEXP`, `REGEXP_LIKE`, and `OR`
+    /// combinations when `!to_lower`).
+    // go: extractHelper.extractLikePatternCol L1
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_like_pattern_col(
+        &self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: &[ExprRef],
+        extract_col_name: &str,
+        to_lower: bool,
+        need_like2_regexp: bool,
+    ) -> (Vec<ExprRef>, Vec<String>) {
+        let extract_cols = self.find_column(schema, names, extract_col_name);
+        if extract_cols.is_empty() {
+            return (predicates.to_vec(), Vec::new());
+        }
+        let mut remained = Vec::with_capacity(predicates.len());
+        let mut patterns = Vec::new();
+        for expr in predicates {
+            let Some(f) = as_scalar_function(expr) else {
+                remained.push(Arc::clone(expr));
+                continue;
+            };
+            let (can_build_pattern, mut pattern) = if f.func_name.l == ast::LogicOr && !to_lower {
+                self.extract_or_like_pattern(
+                    ctx,
+                    expr,
+                    extract_col_name,
+                    &extract_cols,
+                    need_like2_regexp,
+                )
+            } else {
+                self.extract_like_pattern(
+                    ctx,
+                    f,
+                    extract_col_name,
+                    &extract_cols,
+                    need_like2_regexp,
+                )
+            };
+            if can_build_pattern && to_lower {
+                pattern = pattern.to_lowercase();
+            }
+            if can_build_pattern {
+                patterns.push(pattern);
+            } else {
+                remained.push(Arc::clone(expr));
+            }
+        }
+        (remained, patterns)
+    }
+
+    // go: extractHelper.extractOrLikePattern L1
+    fn extract_or_like_pattern(
+        &self,
+        ctx: &PlanCtx<'_>,
+        or_expr: &ExprRef,
+        extract_col_name: &str,
+        extract_cols: &HashMap<i64, Arc<FieldName>>,
+        need_like2_regexp: bool,
+    ) -> (bool, String) {
+        let predicates = tidb_expression::split_dnf_items(or_expr);
+        if predicates.is_empty() {
+            return (false, String::new());
+        }
+        let mut pattern_builder = Vec::with_capacity(predicates.len());
+        for predicate in &predicates {
+            let Some(f) = as_scalar_function(predicate) else {
+                return (false, String::new());
+            };
+            let (ok, part_pattern) = self.extract_like_pattern(
+                ctx,
+                f,
+                extract_col_name,
+                extract_cols,
+                need_like2_regexp,
+            );
+            if !ok {
+                return (false, String::new());
+            }
+            pattern_builder.push(part_pattern);
+        }
+        (true, pattern_builder.join("|"))
+    }
+
+    // go: extractHelper.extractLikePattern L1
+    fn extract_like_pattern(
+        &self,
+        ctx: &PlanCtx<'_>,
+        f: &ScalarFunction,
+        extract_col_name: &str,
+        extract_cols: &HashMap<i64, Arc<FieldName>>,
+        need_like2_regexp: bool,
+    ) -> (bool, String) {
+        let mut col_name = String::new();
+        let mut datums = Vec::new();
+        match f.func_name.l.as_str() {
+            ast::EQ | ast::Like | ast::Ilike | ast::Regexp | ast::RegexpLike => {
+                (col_name, datums) = self.extract_col_binary_op_cons_expr(ctx, extract_cols, f);
+            }
+            _ => {}
+        }
+        if col_name != extract_col_name {
+            return (false, String::new());
+        }
+        let raw = datums[0].get_string();
+        match f.func_name.l.as_str() {
+            ast::EQ => {
+                let s = String::from_utf8_lossy(raw);
+                (
+                    true,
+                    format!("^{}$", tidb_base::gostd::regexp::quote_meta(&s)),
+                )
+            }
+            ast::Like | ast::Ilike => {
+                if need_like2_regexp {
+                    (true, tidb_types::stringutil::compile_like2_regexp(raw))
+                } else {
+                    (true, String::from_utf8_lossy(raw).into_owned())
+                }
+            }
+            ast::Regexp | ast::RegexpLike => (true, String::from_utf8_lossy(raw).into_owned()),
+            _ => (false, String::new()),
+        }
+    }
+
+    /// Whether extracted values for `col_name` were lowercased (`extractLowerString[colName]`).
+    // glue: field accessor for InfoSchemaBaseExtractor::filter
+    pub fn extract_lower_string_for(&self, col_name: &str) -> bool {
+        self.extract_lower_string
+            .as_ref()
+            .and_then(|m| m.get(col_name))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The pushed-down scalar function name (`"lower"` / `"upper"`) for `col_name`, if any.
+    // glue: field accessor for InfoSchemaBaseExtractor::filter
+    pub fn pushed_down_func_for(&self, col_name: &str) -> Option<&'static str> {
+        self.pushed_down_funcs
+            .as_ref()
+            .and_then(|m| m.get(col_name))
+            .copied()
+    }
+
     /// getStringFunctionName is used to get the (string) function name.
     // go: extractHelper.getStringFunctionName L1
     fn get_string_function_name(&self, f: &ScalarFunction) -> String {

@@ -21,6 +21,46 @@ use self::syntax::{
     simple_fold_u32,
 };
 
+/// Returns whether ASCII byte `b` is a Go `regexp` metacharacter (`\.+*?()|[]{}^$`).
+// go-std: regexp.special L1
+fn is_special_meta(b: u8) -> bool {
+    matches!(
+        b,
+        b'\\'
+            | b'.'
+            | b'+'
+            | b'*'
+            | b'?'
+            | b'('
+            | b')'
+            | b'|'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'^'
+            | b'$'
+    )
+}
+
+/// Escapes all regular expression metacharacters inside `s` (`regexp.QuoteMeta`).
+// go-std: regexp.QuoteMeta L1
+pub fn quote_meta(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| is_special_meta(b)) else {
+        return s.to_owned();
+    };
+    let mut out = Vec::with_capacity(2 * bytes.len() - first);
+    out.extend_from_slice(&bytes[..first]);
+    for &b in &bytes[first..] {
+        if is_special_meta(b) {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    String::from_utf8(out).expect("ASCII escaping preserves UTF-8")
+}
+
 /// Compiled Go-compatible regular expression (`regexp.Regexp`).
 #[derive(Clone, Debug)]
 pub struct Regexp {
@@ -520,5 +560,20 @@ mod tests {
             re5.find_submatch_index(b"abcd"),
             Some(vec![0, 4, 0, 3, 3, 4])
         );
+    }
+
+    #[test]
+    fn quote_meta_matches_go_stdlib() {
+        assert_eq!(quote_meta(""), "");
+        assert_eq!(quote_meta("abc_123"), "abc_123");
+        assert_eq!(
+            quote_meta(r"\.+*?()|[]{}^$"),
+            r"\\\.\+\*\?\(\)\|\[\]\{\}\^\$"
+        );
+        assert_eq!(quote_meta("表_a.b(1)"), r"表_a\.b\(1\)");
+        // Verify ASCII \w differs from Unicode \w (Go parity).
+        let re = Regexp::compile(br"(?i)^\w+$").unwrap();
+        assert!(re.is_match(b"abc_123"));
+        assert!(!re.is_match("表1".as_bytes()));
     }
 }
