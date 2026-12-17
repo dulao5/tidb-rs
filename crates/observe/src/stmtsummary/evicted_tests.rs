@@ -269,3 +269,57 @@ fn add_info_sums() {
     assert_eq!(e.last_seen.unix(), 20);
     assert!(e.auth_users.contains("u"));
 }
+
+/// TestMapToEvictedCountDatum: reverse order (newest interval first) and Timestamp(0) + int64 columns.
+#[test]
+fn to_evicted_count_datum_matches_go() {
+    let ssbde = new_stmt_summary_by_digest_evicted();
+    assert!(ssbde.to_evicted_count_datum().is_empty());
+
+    let (k1, v1) = key_value("db1", 1000, 2800);
+    let (k2, v2) = key_value("db2", 1000, 2800);
+    let (k3, v3) = key_value("db3", 2800, 4600);
+    ssbde.add_evicted(Some(&k1), Some(&v1), 24);
+    ssbde.add_evicted(Some(&k2), Some(&v2), 24);
+    ssbde.add_evicted(Some(&k3), Some(&v3), 24);
+
+    let rows = ssbde.to_evicted_count_datum();
+    assert_eq!(rows.len(), 2);
+    // Newest interval first (`history.Back()` -> `Prev()`).
+    assert_eq!(rows[0].len(), 3);
+    assert_eq!(
+        rows[0][0].get_mysql_time(),
+        new_time(
+            from_go_time(&gotime::unix(2800, 0)),
+            mysql::TypeTimestamp,
+            0
+        )
+    );
+    assert_eq!(
+        rows[0][1].get_mysql_time(),
+        new_time(
+            from_go_time(&gotime::unix(4600, 0)),
+            mysql::TypeTimestamp,
+            0
+        )
+    );
+    assert_eq!(rows[0][2].get_int64(), 1);
+
+    assert_eq!(
+        rows[1][0].get_mysql_time(),
+        new_time(
+            from_go_time(&gotime::unix(1000, 0)),
+            mysql::TypeTimestamp,
+            0
+        )
+    );
+    assert_eq!(
+        rows[1][1].get_mysql_time(),
+        new_time(
+            from_go_time(&gotime::unix(2800, 0)),
+            mysql::TypeTimestamp,
+            0
+        )
+    );
+    assert_eq!(rows[1][2].get_int64(), 2);
+}

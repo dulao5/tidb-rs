@@ -8,8 +8,7 @@
 //! trimming loop removes the element the cursor is on, Go keeps using the detached element:
 //! adding to it is lost, `InsertAfter` on it is a no-op and `Prev()` is nil — nothing visible
 //! happens for the rest of the call. That state is [`Cursor::Detached`].
-//! `ToEvictedCountDatum` (the `STATEMENTS_SUMMARY_EVICTED` table) is not ported: the table is
-//! not defined on the new stack.
+//! `ToEvictedCountDatum` backs the `information_schema.STATEMENTS_SUMMARY_EVICTED` table.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -17,9 +16,13 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use parking_lot::Mutex;
 use tidb_base::gostd::time as gotime;
+use tidb_base::mysql;
+use tidb_types::datum::{Datum, new_int_datum, new_time_datum};
+use tidb_types::time::{from_go_time, new_time};
 
 use super::statement_summary::{
     ElementInner, StmtDigestKey, StmtSummaryByDigest, StmtSummaryByDigestElement,
+    StmtSummaryByDigestMap,
 };
 
 /// stmtSummaryByDigestEvicted contents digests evicted from stmtSummaryByDigestMap
@@ -194,6 +197,20 @@ impl StmtSummaryByDigestEvicted {
         self.history.lock().clear();
     }
 
+    /// ToEvictedCountDatum converts history evicted record to `evicted count` record's datum.
+    // go: stmtSummaryByDigestEvicted.ToEvictedCountDatum L1
+    pub fn to_evicted_count_datum(&self) -> Vec<Vec<Datum>> {
+        let history = self.history.lock();
+        let mut records = Vec::with_capacity(history.len());
+        for se_element in history.iter().rev() {
+            let record = se_element.to_evicted_count_datum();
+            if !record.is_empty() {
+                records.push(record);
+            }
+        }
+        records
+    }
+
     // go: stmtSummaryByDigestEvicted.collectHistorySummaries L1
     pub(crate) fn collect_history_summaries(
         &self,
@@ -246,10 +263,36 @@ impl StmtSummaryByDigestEvictedElement {
         IS_TOO_YOUNG
     }
 
+    /// toEvictedCountDatum converts evicted record to `EvictedCount` record's datum.
+    // go: stmtSummaryByDigestEvictedElement.toEvictedCountDatum L1
+    pub(crate) fn to_evicted_count_datum(&self) -> Vec<Datum> {
+        vec![
+            new_time_datum(new_time(
+                from_go_time(&gotime::unix(self.begin_time, 0)),
+                mysql::TypeTimestamp,
+                0,
+            )),
+            new_time_datum(new_time(
+                from_go_time(&gotime::unix(self.end_time, 0)),
+                mysql::TypeTimestamp,
+                0,
+            )),
+            new_int_datum(self.count()),
+        ]
+    }
+
     /// The number of digests evicted into this record.
     // glue: read of count (Go reads the field in toEvictedCountDatum)
     pub fn count(&self) -> i64 {
         self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl StmtSummaryByDigestMap {
+    /// ToEvictedCountDatum returns evicted-count rows for `STATEMENTS_SUMMARY_EVICTED`.
+    // go: stmtSummaryByDigestMap.ToEvictedCountDatum L1
+    pub fn to_evicted_count_datum(&self) -> Vec<Vec<Datum>> {
+        self.other.to_evicted_count_datum()
     }
 }
 

@@ -44,13 +44,14 @@ use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
 use crate::stmtsummary::{
-    StmtSummaryRetriever, build_stmt_summary_retriever_from_plan, is_stmt_summary_table,
+    DummyRetriever, StmtSummaryRetriever, build_stmt_summary_retriever_from_plan,
+    is_stmt_summary_table,
 };
 
 /// The retriever of a memory table (`memTableRetriever`).
 pub(crate) enum Retriever {
     /// `dummyRetriever`: the `WHERE` clause is always false.
-    Dummy,
+    Dummy(DummyRetriever),
     /// `stmtSummaryRetriever` (`D14.2`).
     StmtSummary(StmtSummaryRetriever),
     /// `memtableRetriever` (`D12.13`).
@@ -298,7 +299,7 @@ impl Executor for MemTableReaderExec {
     async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         let _ = &self.table;
         let rows = match &mut self.retriever {
-            Retriever::Dummy => Vec::new(),
+            Retriever::Dummy(r) => r.retrieve()?,
             Retriever::StmtSummary(r) => r.retrieve()?,
             Retriever::MemTable(r) => r.retrieve().await?,
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,

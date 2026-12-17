@@ -198,6 +198,11 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableDeadlocks,
         InformationSchemaDBID + 73,
     ),
+    (TableStatementsSummaryEvicted, InformationSchemaDBID + 75),
+    (
+        crate::cluster::ClusterTableStatementsSummaryEvicted,
+        InformationSchemaDBID + 76,
+    ),
     (TablePlacementPolicies, InformationSchemaDBID + 79),
     (TableVariablesInfo, InformationSchemaDBID + 82),
     (TableUserAttributes, InformationSchemaDBID + 83),
@@ -1679,6 +1684,19 @@ fn table_processlist_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableStatementsSummaryEvictedCols` (`pkg/infoschema/tables.go:1615-1619`, 3 columns).
+// glue: Go package-level var tableStatementsSummaryEvictedCols (pkg/infoschema/tables.go)
+fn table_statements_summary_evicted_cols() -> Vec<columnInfo> {
+    vec![
+        col("BEGIN_TIME", mysql::TypeTimestamp, 26),
+        col("END_TIME", mysql::TypeTimestamp, 26),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("EVICTED_COUNT", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
 /// `tableClientErrorsSummaryGlobalCols` (`pkg/infoschema/tables.go:1548-1555`, 6 columns).
 // glue: Go package-level var tableClientErrorsSummaryGlobalCols (pkg/infoschema/tables.go)
 fn table_client_errors_summary_global_cols() -> Vec<columnInfo> {
@@ -1807,7 +1825,6 @@ fn table_memory_usage_ops_history_cols() -> Vec<columnInfo> {
         col("SQL_TEXT", mysql::TypeVarchar, 256),
     ]
 }
-
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1848,6 +1865,10 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (
                 TableStatementsSummaryHistory,
                 table_statements_summary_cols(),
+            ),
+            (
+                TableStatementsSummaryEvicted,
+                table_statements_summary_evicted_cols(),
             ),
             (
                 TableClientErrorsSummaryGlobal,
@@ -2572,5 +2593,53 @@ mod tests {
             assert_eq!(tbl.type_().is_cluster_table(), is_cluster);
             assert_eq!(tbl.type_().is_virtual_table(), !is_cluster);
         }
+    }
+
+    #[test]
+    fn statements_summary_evicted_meta_matches_go() {
+        let cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableStatementsSummaryEvicted)
+            .unwrap()
+            .1;
+        let mut meta = build_table_meta(TableStatementsSummaryEvicted, cols);
+        meta.id = table_id(TableStatementsSummaryEvicted).unwrap();
+        assert_eq!(meta.id, InformationSchemaDBID + 75);
+        assert_eq!(meta.name.o, "STATEMENTS_SUMMARY_EVICTED");
+        let meta_cols = meta.columns.as_ref().unwrap();
+        let names: Vec<&str> = meta_cols.iter().map(|c| c.name.o.as_str()).collect();
+        assert_eq!(names, ["BEGIN_TIME", "END_TIME", "EVICTED_COUNT"]);
+        assert_eq!(meta_cols[0].field_type.get_type(), mysql::TypeTimestamp);
+        assert_eq!(meta_cols[0].field_type.get_flen(), 26);
+        assert_eq!(meta_cols[1].field_type.get_type(), mysql::TypeTimestamp);
+        assert_eq!(meta_cols[1].field_type.get_flen(), 26);
+        assert_eq!(meta_cols[2].field_type.get_type(), mysql::TypeLonglong);
+        assert_eq!(meta_cols[2].field_type.get_flen(), 21);
+        assert_eq!(meta_cols[2].field_type.get_flag(), mysql::NotNullFlag);
+        let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+        assert!(tbl.type_().is_virtual_table());
+
+        let cluster_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == crate::cluster::ClusterTableStatementsSummaryEvicted)
+            .unwrap()
+            .1;
+        let mut cluster_meta = build_table_meta(
+            crate::cluster::ClusterTableStatementsSummaryEvicted,
+            cluster_cols,
+        );
+        cluster_meta.id = table_id(crate::cluster::ClusterTableStatementsSummaryEvicted).unwrap();
+        assert_eq!(cluster_meta.id, InformationSchemaDBID + 76);
+        assert_eq!(cluster_meta.columns.as_ref().unwrap().len(), 4);
+        assert_eq!(cluster_meta.columns.as_ref().unwrap()[0].name.o, "INSTANCE");
+        let cluster_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(cluster_meta)).unwrap();
+        assert!(cluster_tbl.type_().is_cluster_table());
+        assert!(!is_unported_information_schema_table(
+            "statements_summary_evicted"
+        ));
+        assert!(!is_unported_information_schema_table(
+            "cluster_statements_summary_evicted"
+        ));
     }
 }
