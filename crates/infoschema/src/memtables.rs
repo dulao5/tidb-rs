@@ -53,6 +53,18 @@ pub const TableKeyColumn: &str = "KEY_COLUMN_USAGE";
 pub const TableReferConst: &str = "REFERENTIAL_CONSTRAINTS";
 /// TableTiDBIndexes is the string constant of infoschema table.
 pub const TableTiDBIndexes: &str = "TIDB_INDEXES";
+/// TableCharacterSets is the string constant of infoschema charactersets memory table.
+pub const TableCharacterSets: &str = "CHARACTER_SETS";
+/// TableCollations is the string constant of infoschema collations memory table.
+pub const TableCollations: &str = "COLLATIONS";
+/// TableProfiling is the string constant of infoschema profiling memory table.
+pub const TableProfiling: &str = "PROFILING";
+/// TableEngines is the string constant of infoschema engines memory table.
+pub const TableEngines: &str = "ENGINES";
+/// TableCollationCharacterSetApplicability is the string constant of infoschema memory table.
+pub const TableCollationCharacterSetApplicability: &str = "COLLATION_CHARACTER_SET_APPLICABILITY";
+/// TableVariablesInfo is the string constant of variables_info table.
+pub const TableVariablesInfo: &str = "VARIABLES_INFO";
 
 /// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
 pub const CatalogVal: &str = "def";
@@ -108,9 +120,17 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableTables, InformationSchemaDBID + 2),
     (TableColumns, InformationSchemaDBID + 3),
     (TableStatistics, InformationSchemaDBID + 5),
+    (TableCharacterSets, InformationSchemaDBID + 6),
+    (TableCollations, InformationSchemaDBID + 7),
+    (TableProfiling, InformationSchemaDBID + 10),
     (TablePartitions, InformationSchemaDBID + 11),
     (TableKeyColumn, InformationSchemaDBID + 12),
     (TableReferConst, InformationSchemaDBID + 13),
+    (TableEngines, InformationSchemaDBID + 22),
+    (
+        TableCollationCharacterSetApplicability,
+        InformationSchemaDBID + 32,
+    ),
     (TableTiDBIndexes, InformationSchemaDBID + 34),
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
@@ -133,6 +153,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableDeadlocks,
         InformationSchemaDBID + 73,
     ),
+    (TableVariablesInfo, InformationSchemaDBID + 82),
 ];
 
 /// The ID of the memory table `name` (Go `tableIDMap[name]`).
@@ -1113,6 +1134,117 @@ pub fn get_sharding_info(db_info: &CIStr, table_info: Option<&TableInfo>) -> Opt
     Some(sharding_info)
 }
 
+/// `profilingCols` (`pkg/infoschema/tables.go:525-544`).
+// glue: Go slice literal profilingCols
+fn profiling_cols() -> Vec<columnInfo> {
+    vec![
+        col("QUERY_ID", mysql::TypeLong, 20),
+        col("SEQ", mysql::TypeLong, 20),
+        col("STATE", mysql::TypeVarchar, 30),
+        col("DURATION", mysql::TypeNewDecimal, 9),
+        col("CPU_USER", mysql::TypeNewDecimal, 9),
+        col("CPU_SYSTEM", mysql::TypeNewDecimal, 9),
+        col("CONTEXT_VOLUNTARY", mysql::TypeLong, 20),
+        col("CONTEXT_INVOLUNTARY", mysql::TypeLong, 20),
+        col("BLOCK_OPS_IN", mysql::TypeLong, 20),
+        col("BLOCK_OPS_OUT", mysql::TypeLong, 20),
+        col("MESSAGES_SENT", mysql::TypeLong, 20),
+        col("MESSAGES_RECEIVED", mysql::TypeLong, 20),
+        col("PAGE_FAULTS_MAJOR", mysql::TypeLong, 20),
+        col("PAGE_FAULTS_MINOR", mysql::TypeLong, 20),
+        col("SWAPS", mysql::TypeLong, 20),
+        col("SOURCE_FUNCTION", mysql::TypeVarchar, 30),
+        col("SOURCE_FILE", mysql::TypeVarchar, 20),
+        col("SOURCE_LINE", mysql::TypeLong, 20),
+    ]
+}
+
+/// `charsetCols` (`pkg/infoschema/tables.go:546-551`).
+// glue: Go slice literal charsetCols
+fn charset_cols() -> Vec<columnInfo> {
+    vec![
+        col("CHARACTER_SET_NAME", mysql::TypeVarchar, 32),
+        col("DEFAULT_COLLATE_NAME", mysql::TypeVarchar, 32),
+        col("DESCRIPTION", mysql::TypeVarchar, 60),
+        col("MAXLEN", mysql::TypeLonglong, 3),
+    ]
+}
+
+/// `collationsCols` (`pkg/infoschema/tables.go:553-561`).
+// glue: Go slice literal collationsCols
+fn collations_cols() -> Vec<columnInfo> {
+    vec![
+        col("COLLATION_NAME", mysql::TypeVarchar, 32),
+        col("CHARACTER_SET_NAME", mysql::TypeVarchar, 32),
+        col("ID", mysql::TypeLonglong, 11),
+        col("IS_DEFAULT", mysql::TypeVarchar, 3),
+        col("IS_COMPILED", mysql::TypeVarchar, 3),
+        col("SORTLEN", mysql::TypeLonglong, 3),
+        col("PAD_ATTRIBUTE", mysql::TypeVarchar, 9),
+    ]
+}
+
+/// `tableEnginesCols` (`pkg/infoschema/tables.go:714-721`).
+// glue: Go slice literal tableEnginesCols
+fn table_engines_cols() -> Vec<columnInfo> {
+    vec![
+        col("ENGINE", mysql::TypeVarchar, 64),
+        col("SUPPORT", mysql::TypeVarchar, 8),
+        col("COMMENT", mysql::TypeVarchar, 80),
+        col("TRANSACTIONS", mysql::TypeVarchar, 3),
+        col("XA", mysql::TypeVarchar, 3),
+        col("SAVEPOINTS", mysql::TypeVarchar, 3),
+    ]
+}
+
+/// `tableCollationCharacterSetApplicabilityCols` (`pkg/infoschema/tables.go:850-853`).
+// glue: Go slice literal tableCollationCharacterSetApplicabilityCols
+fn table_collation_character_set_applicability_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLLATION_NAME", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHARACTER_SET_NAME", mysql::TypeVarchar, 32)
+        },
+    ]
+}
+
+/// `tableVariablesInfoCols` (`pkg/infoschema/tables.go:1648-1657`).
+// glue: Go slice literal tableVariablesInfoCols
+fn table_variables_info_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("VARIABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("VARIABLE_SCOPE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DEFAULT_VALUE", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CURRENT_VALUE", mysql::TypeVarchar, 64)
+        },
+        col("MIN_VALUE", mysql::TypeLonglong, 21),
+        columnInfo {
+            flag: mysql::UnsignedFlag,
+            ..col("MAX_VALUE", mysql::TypeLonglong, 21)
+        },
+        col("POSSIBLE_VALUES", mysql::TypeVarchar, 256),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("IS_NOOP", mysql::TypeVarchar, 64)
+        },
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -1123,9 +1255,17 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableTables, tables_cols()),
             (TableColumns, columns_cols()),
             (TableStatistics, statistics_cols()),
+            (TableCharacterSets, charset_cols()),
+            (TableCollations, collations_cols()),
+            (TableProfiling, profiling_cols()),
             (TablePartitions, partitions_cols()),
             (TableKeyColumn, key_column_usage_cols()),
             (TableReferConst, refer_const_cols()),
+            (TableEngines, table_engines_cols()),
+            (
+                TableCollationCharacterSetApplicability,
+                table_collation_character_set_applicability_cols(),
+            ),
             (TableTiDBIndexes, table_tidb_indexes_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
@@ -1139,6 +1279,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 table_statements_summary_cols(),
             ),
             (TableDeadlocks, table_deadlocks_cols()),
+            (TableVariablesInfo, table_variables_info_cols()),
         ];
         crate::cluster::init(&mut m);
         m

@@ -1078,6 +1078,64 @@ pub fn order_by_dependency<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<
     depended
 }
 
+/// `GlobalSystemVariableInitialValue` (`pkg/sessionctx/variable/sysvar.go:3735-3763`).
+///
+/// Computes the initial default value shown for global system variables (used by
+/// `INFORMATION_SCHEMA.VARIABLES_INFO`), accounting for store engine (`tikv`) and new-install
+/// defaults. Production builds pass `in_test = false` matching Go `intest.InTest`.
+// go: pkg/sessionctx/variable/sysvar.go GlobalSystemVariableInitialValue L1
+pub fn global_system_variable_initial_value(var_name: &str, var_val: &str) -> String {
+    global_system_variable_initial_value_for_store(
+        var_name,
+        var_val,
+        &tidb_base::config::get_global_config().store,
+        false,
+    )
+}
+
+/// Pure core of [`global_system_variable_initial_value`] with explicit `store` and `in_test`
+/// parameters for deterministic unit and GoVec testing.
+// glue: testable core of GlobalSystemVariableInitialValue with explicit store and intest.InTest
+pub fn global_system_variable_initial_value_for_store(
+    var_name: &str,
+    var_val: &str,
+    store: &str,
+    in_test: bool,
+) -> String {
+    let mut val = var_val.to_owned();
+    match var_name {
+        "tidb_enable_async_commit" | "tidb_enable_1pc" => {
+            if store == "tikv" {
+                val = On.to_owned();
+            }
+        }
+        "tidb_mem_oom_action" => {
+            if in_test {
+                val = OOMActionLog.to_owned();
+            }
+        }
+        super::names::TiDBEnableAutoAnalyze => {
+            if in_test {
+                val = Off.to_owned();
+            }
+        }
+        "tidb_row_format_version" => {
+            val = super::tidb_vars::DefTiDBRowFormatV2.to_string();
+        }
+        "tidb_txn_assertion_level" => {
+            val = AssertionFastStr.to_owned();
+        }
+        "tidb_enable_mutation_checker" => {
+            val = On.to_owned();
+        }
+        "tidb_pessimistic_txn_fair_locking" => {
+            val = On.to_owned();
+        }
+        _ => {}
+    }
+    val
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
