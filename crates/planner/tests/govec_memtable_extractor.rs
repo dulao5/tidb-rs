@@ -22,9 +22,10 @@ use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::memtable_infoschema_extractor::{
     InfoSchemaBaseExtractor, InfoSchemaCheckConstraintsExtractor, InfoSchemaColumnsExtractor,
-    InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
-    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
-    InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor, InfoSchemaTablesExtractor,
+    InfoSchemaDDLExtractor, InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor,
+    InfoSchemaPartitionsExtractor, InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor,
+    InfoSchemaSequenceExtractor, InfoSchemaStatisticsExtractor,
+    InfoSchemaTableConstraintsExtractor, InfoSchemaTablesExtractor,
     InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor,
 };
 use tidb_planner::core::physical_plans::{PhysicalMemTable, PhysicalSelection};
@@ -292,6 +293,9 @@ fn base_extractor_of(
         .as_any()
         .downcast_ref::<InfoSchemaTiDBCheckConstraintsExtractor>()
     {
+        return Some(&e.base);
+    }
+    if let Some(e) = ext.as_any().downcast_ref::<InfoSchemaDDLExtractor>() {
         return Some(&e.base);
     }
     None

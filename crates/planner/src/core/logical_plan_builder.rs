@@ -8529,7 +8529,7 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<PlanId, Error> {
         use crate::core::memtable_infoschema_extractor::{
             InfoSchemaCheckConstraintsExtractor, InfoSchemaColumnsExtractor,
-            InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor,
+            InfoSchemaDDLExtractor, InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor,
             InfoSchemaPartitionsExtractor, InfoSchemaReferConstExtractor,
             InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
             InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor,
@@ -8543,13 +8543,14 @@ impl<'ast> PlanBuilder<'ast> {
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
             TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
-            TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
-            TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges,
-            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
-            TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
-            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableColumns, TableConstraints, TableDDLJobs, TableEngines, TableKeyColumn,
+            TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions,
+            TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+            TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
+            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
+            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+            TableTiDBTrx, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+            TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8571,6 +8572,7 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
                     ),
                     TableViews => (true, Some(Box::new(InfoSchemaViewsExtractor::new()))),
+                    TableDDLJobs => (true, Some(Box::new(InfoSchemaDDLExtractor::new()))),
                     TableSequences => (true, Some(Box::new(InfoSchemaSequenceExtractor::new()))),
                     TableConstraints => (
                         true,

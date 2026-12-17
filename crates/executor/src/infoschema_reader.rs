@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::new_static_warn_handler;
@@ -32,6 +33,7 @@ use tidb_base::go_args;
 use tidb_base::gostd::time::{self as gotime, Location};
 use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql;
+use tidb_chunk::chunk::Chunk;
 use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
@@ -3127,6 +3129,122 @@ impl TiDBTrxTableRetriever {
             res.push(row);
         }
         Ok(res)
+    }
+}
+
+/// `DDLJobsReaderExec` executes `INFORMATION_SCHEMA.DDL_JOBS` retrieval
+/// (`pkg/executor/infoschema_reader.go:1687`).
+pub struct DDLJobsReaderExec {
+    base: crate::internal::exec::executor::BaseExecutorV2,
+    retriever: crate::show_ddl_jobs::DDLJobRetriever,
+    cache_jobs: Vec<tidb_model::Job>,
+    is: Arc<tidb_infoschema::InfoSchemaV2>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    priv_manager: Option<Arc<dyn PrivilegeManager>>,
+    active_roles: Vec<RoleIdentity>,
+}
+
+impl DDLJobsReaderExec {
+    /// Creates a new `DDLJobsReaderExec` capturing session state at build time (N2).
+    // glue: struct literal constructor for DDLJobsReaderExec
+    pub fn new(
+        base: crate::internal::exec::executor::BaseExecutorV2,
+        retriever: crate::show_ddl_jobs::DDLJobRetriever,
+        is: Arc<tidb_infoschema::InfoSchemaV2>,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        priv_manager: Option<Arc<dyn PrivilegeManager>>,
+        active_roles: Vec<RoleIdentity>,
+    ) -> Self {
+        Self {
+            base,
+            retriever,
+            cache_jobs: Vec::new(),
+            is,
+            store,
+            priv_manager,
+            active_roles,
+        }
+    }
+}
+
+#[async_trait]
+impl crate::internal::exec::executor::Executor for DDLJobsReaderExec {
+    // glue: M-SELF
+    fn base(&self) -> &crate::internal::exec::executor::BaseExecutorV2 {
+        &self.base
+    }
+
+    // glue: M-SELF
+    fn base_mut(&mut self) -> &mut crate::internal::exec::executor::BaseExecutorV2 {
+        &mut self.base
+    }
+
+    /// Open initializes running DDL jobs and the history DDL job iterator over a fresh-TSO
+    /// snapshot (`pkg/executor/infoschema_reader.go:1697`).
+    // go: DDLJobsReaderExec.Open L2 (uses fresh-TSO KV snapshot instead of GetSysSession/NewTxn)
+    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.retriever.is = Some(Arc::clone(&self.is));
+        self.retriever.active_roles = self.active_roles.clone();
+        self.retriever.initial(self.store.as_ref()).await
+    }
+
+    /// Next streams running DDL jobs followed by history DDL jobs in chunks
+    /// (`pkg/executor/infoschema_reader.go:1725`).
+    // go: DDLJobsReaderExec.Next L1
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        let cap = self.max_chunk_size().max(1) as usize;
+        req.grow_and_reset(cap);
+        let checker = self.priv_manager.as_deref();
+
+        loop {
+            let mut count = 0usize;
+            // Append running DDL jobs.
+            if self.retriever.cursor < self.retriever.running_jobs.len() {
+                let remaining = self.retriever.running_jobs.len() - self.retriever.cursor;
+                let num = cap.min(remaining);
+                let start = self.retriever.cursor;
+                self.retriever.cursor += num;
+                count += num;
+                for i in start..start + num {
+                    let job = &self.retriever.running_jobs[i];
+                    self.retriever
+                        .append_job_to_chunk(req, job, checker, false)
+                        .await;
+                }
+            }
+
+            // Append history DDL jobs.
+            if count < cap && self.retriever.history_job_iter.is_some() {
+                let need = cap - count;
+                let batch = if let Some(iter) = self.retriever.history_job_iter.as_mut() {
+                    iter.get_last_jobs(need).await?
+                } else {
+                    Vec::new()
+                };
+                self.cache_jobs = batch;
+                for job in &self.cache_jobs {
+                    self.retriever
+                        .append_job_to_chunk(req, job, checker, false)
+                        .await;
+                }
+                self.retriever.cursor += self.cache_jobs.len();
+                count += self.cache_jobs.len();
+            }
+
+            if req.num_rows() > 0 || count == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Close releases the history iterator and buffered jobs (`pkg/executor/infoschema_reader.go:1756`).
+    // go: DDLJobsReaderExec.Close L2 (no sys session to release; drops snapshot iterator and job cache)
+    async fn close(&mut self) -> Result<(), Error> {
+        self.retriever.running_jobs.clear();
+        self.retriever.history_job_iter = None;
+        self.cache_jobs.clear();
+        Ok(())
     }
 }
 

@@ -439,6 +439,69 @@ impl Default for InfoSchemaTablesExtractor {
 
 impl_infoschema_extractor!(InfoSchemaTablesExtractor);
 
+/// Predicate extractor for `information_schema.ddl_jobs`.
+#[derive(Clone, Debug)]
+pub struct InfoSchemaDDLExtractor {
+    pub base: InfoSchemaBaseExtractor,
+}
+
+impl InfoSchemaDDLExtractor {
+    // go: NewInfoSchemaDDLExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: DBName,
+                    table: TableName,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![DBName, TableName, DDLStateName],
+                ..InfoSchemaBaseExtractor::default()
+            },
+        }
+    }
+}
+
+impl Default for InfoSchemaDDLExtractor {
+    // glue: Default wrapper for NewInfoSchemaDDLExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemTablePredicateExtractor for InfoSchemaDDLExtractor {
+    /// Extracts `db_name`, `table_name`, and `state` hints without pruning input predicates
+    /// so the upper `Selection` operator still filters exact rows.
+    // go: InfoSchemaDDLExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let _ = self
+            .base
+            .extract_predicates(ctx, schema, names, predicates.clone());
+        Ok(predicates)
+    }
+
+    // glue: delegates to InfoSchemaBaseExtractor::format_explain_info
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        self.base.format_explain_info()
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Predicate extractor for `information_schema.key_column_usage`.
 #[derive(Clone, Debug)]
 pub struct InfoSchemaKeyColumnUsageExtractor {

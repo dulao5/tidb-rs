@@ -70,6 +70,7 @@ pub mod select;
 pub mod set;
 pub mod show;
 pub mod show_ddl;
+pub mod show_ddl_jobs;
 pub mod show_next_row_id;
 pub mod show_partition;
 pub mod show_stats;

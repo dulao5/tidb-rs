@@ -280,6 +280,12 @@ pub trait SessionContext: Send {
     fn memory_usage_ops_history(&self) -> Vec<MemoryUsageOpsHistoryEntry> {
         Vec::new()
     }
+    /// `GetStore()`: the underlying KV [`tidb_kv::kv::Storage`] for fresh-TSO internal reads
+    /// (`INFORMATION_SCHEMA.DDL_JOBS`, `D12.13 RL5`).
+    // glue: interface method sessionctx.Context.GetStore
+    fn get_store(&self) -> Option<Arc<dyn tidb_kv::kv::Storage>> {
+        None
+    }
 }
 
 /// One raw `(user, host, attribute)` row scanned from `mysql.user` for

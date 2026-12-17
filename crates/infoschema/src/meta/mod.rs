@@ -19,7 +19,7 @@
 mod autoid;
 mod reader;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::bytes::Regex;
@@ -27,9 +27,10 @@ use tidb_base::Error;
 use tidb_base::dbterror::ClassMeta;
 use tidb_base::errno;
 use tidb_base::gofmt::Arg;
-use tidb_base::gostd::strconv;
+use tidb_base::gostd::{json, strconv};
 use tidb_base::incompatible_metadata::DedupLogSet;
 use tidb_base::mysql;
+use tidb_kv::key::Key;
 use tidb_model::DBInfo;
 use tidb_model::GoCopy;
 use tidb_model::Job;
@@ -555,24 +556,133 @@ fn unmarshal<T: Default>(
     (v, r)
 }
 
+/// ExtractSchemaAndTableNameFromJob extracts `schema_name` and `table_name` from an encoded
+/// `Job` JSON payload (Go `meta.ExtractSchemaAndTableNameFromJob`).
+// go: ExtractSchemaAndTableNameFromJob L2 (parses JSON object via tidb_base::gostd::json instead of partialjson)
+pub fn extract_schema_and_table_name_from_job(data: &[u8]) -> Result<(String, String), Error> {
+    let val = json::unmarshal(data).map_err(Error::plain)?;
+    let json::Value::Object(ref map) = val else {
+        return Err(tidb_base::errors::new("name field not found in JSON"));
+    };
+    let schema_name = match map.get("schema_name") {
+        None => return Err(tidb_base::errors::new("name field not found in JSON")),
+        Some(json::Value::String(s)) => s.clone(),
+        Some(other) => {
+            return Err(tidb_base::errors::new(format!(
+                "unexpected name field in JSON, {other:?}"
+            )));
+        }
+    };
+    let table_name = match map.get("table_name") {
+        None => return Err(tidb_base::errors::new("name field not found in JSON")),
+        Some(json::Value::String(s)) => s.clone(),
+        Some(other) => {
+            return Err(tidb_base::errors::new(format!(
+                "unexpected name field in JSON, {other:?}"
+            )));
+        }
+    };
+    Ok((schema_name, table_name))
+}
+
+/// IsJobMatch examines whether a serialized history job's schema/table name matches the
+/// pre-filter sets (Go `meta.IsJobMatch`, keeping Go's exact `&&` / `||` precedence).
+// go: IsJobMatch L1
+pub fn is_job_match(
+    job: &[u8],
+    schema_names: &HashSet<String>,
+    table_names: &HashSet<String>,
+) -> Result<bool, Error> {
+    if schema_names.is_empty() && table_names.is_empty() {
+        return Ok(true);
+    }
+    let (schema_name, table_name) = extract_schema_and_table_name_from_job(job)?;
+    let matched = ((schema_names.is_empty() || schema_names.contains(&schema_name))
+        && table_names.is_empty())
+        || table_names.contains(&table_name);
+    Ok(matched)
+}
+
 /// LastJobIterator is the iterator for gets latest history.
 pub struct HLastJobIterator<'a> {
     iter: ReverseHashIterator<'a>,
+    schema_names: HashSet<String>,
+    table_names: HashSet<String>,
 }
 
 impl HLastJobIterator<'_> {
-    /// GetLastJobs gets last several jobs. The name filter (`IsJobMatch` with schema / table
-    /// names) is part 2: with no names Go's `IsJobMatch` returns true without reading the
-    /// job, which is what this does.
-    // go: HLastJobIterator.GetLastJobs L2 (no name filter yet)
+    /// GetLastJobs gets last several jobs matching the optional schema/table name filters.
+    // go: HLastJobIterator.GetLastJobs L1
     pub async fn get_last_jobs(&mut self, num: usize) -> Result<Vec<Job>, Error> {
         let mut jobs: Vec<Job> = Vec::with_capacity(num);
         while self.iter.valid() && jobs.len() < num {
+            let matched = is_job_match(self.iter.value(), &self.schema_names, &self.table_names)?;
+            if !matched {
+                self.iter.next().await?;
+                continue;
+            }
             let mut job = Job::default();
             job.decode(self.iter.value())?;
             jobs.push(job);
             self.iter.next().await?;
         }
+        Ok(jobs)
+    }
+}
+
+/// `Send + 'static` streaming history DDL job iterator over an owned `TxStructure`
+/// (`Arc<dyn Retriever>`), resuming reverse scans by upper-bound key across `Next` batches.
+pub struct OwnedHLastJobIterator {
+    txn: TxStructure,
+    data_prefix: Vec<u8>,
+    upper_bound: Key,
+    lower_bound: Key,
+    schema_names: HashSet<String>,
+    table_names: HashSet<String>,
+    done: bool,
+}
+
+impl OwnedHLastJobIterator {
+    /// Reads up to `num` next matching history DDL jobs in descending job-ID order.
+    // glue: Send+'static streaming adapter over HLastJobIterator.GetLastJobs (D12.13 RL5)
+    pub async fn get_last_jobs(&mut self, num: usize) -> Result<Vec<Job>, Error> {
+        if self.done || num == 0 {
+            return Ok(Vec::new());
+        }
+        let mut it = self
+            .txn
+            .reader()
+            .iter_reverse(&self.upper_bound, &self.lower_bound)
+            .await?;
+        let mut jobs = Vec::with_capacity(num);
+        let mut last_key: Option<Vec<u8>> = None;
+        while it.valid() && jobs.len() < num {
+            let k = it.key();
+            if !k.starts_with(&self.data_prefix) {
+                self.done = true;
+                break;
+            }
+            last_key = Some(k.to_vec());
+            let matched = is_job_match(it.value(), &self.schema_names, &self.table_names)?;
+            if !matched {
+                it.next().await?;
+                continue;
+            }
+            let mut job = Job::default();
+            job.decode(it.value())?;
+            jobs.push(job);
+            it.next().await?;
+        }
+        if !self.done {
+            if !it.valid() || !it.key().starts_with(&self.data_prefix) {
+                self.done = true;
+            } else if let Some(k) = last_key {
+                self.upper_bound = Key(k);
+            } else {
+                self.done = true;
+            }
+        }
+        it.close();
         Ok(jobs)
     }
 }
@@ -1324,7 +1434,49 @@ impl Mutator {
     // go: Mutator.GetLastHistoryDDLJobsIterator L1
     pub async fn get_last_history_ddl_jobs_iterator(&self) -> Result<HLastJobIterator<'_>, Error> {
         let iter = new_hash_reverse_iter(&self.txn, mDDLJobHistoryKey).await?;
-        Ok(HLastJobIterator { iter })
+        Ok(HLastJobIterator {
+            iter,
+            schema_names: HashSet::new(),
+            table_names: HashSet::new(),
+        })
+    }
+
+    /// GetLastHistoryDDLJobsIteratorWithFilter gets latest N history DDL jobs iterator with
+    /// schema/table name pre-filters.
+    // go: Mutator.GetLastHistoryDDLJobsIteratorWithFilter L1
+    pub async fn get_last_history_ddl_jobs_iterator_with_filter(
+        &self,
+        schema_names: HashSet<String>,
+        table_names: HashSet<String>,
+    ) -> Result<HLastJobIterator<'_>, Error> {
+        let iter = new_hash_reverse_iter(&self.txn, mDDLJobHistoryKey).await?;
+        Ok(HLastJobIterator {
+            iter,
+            schema_names,
+            table_names,
+        })
+    }
+
+    /// Owned (`Send + 'static`) equivalent of [`Self::get_last_history_ddl_jobs_iterator_with_filter`]
+    /// for streaming executors (`DDLJobsReaderExec`).
+    // glue: owned streaming wrapper for Mutator.GetLastHistoryDDLJobsIteratorWithFilter (D12.13 RL5)
+    pub fn owned_last_history_ddl_jobs_iterator_with_filter(
+        &self,
+        schema_names: HashSet<String>,
+        table_names: HashSet<String>,
+    ) -> OwnedHLastJobIterator {
+        let data_prefix = self.txn.hash_data_key_prefix(mDDLJobHistoryKey);
+        let upper_bound = Key(data_prefix.clone()).prefix_next();
+        let lower_bound = Key(data_prefix.clone());
+        OwnedHLastJobIterator {
+            txn: self.txn.clone(),
+            data_prefix,
+            upper_bound,
+            lower_bound,
+            schema_names,
+            table_names,
+            done: false,
+        }
     }
 
     /// GetHistoryDDLJobsIterator gets the jobs iterator begin with startJobID.
@@ -1336,7 +1488,11 @@ impl Mutator {
         let field = Self::job_id_key(start_job_id);
         let iter =
             new_hash_reverse_iter_begin_with_field(&self.txn, mDDLJobHistoryKey, &field).await?;
-        Ok(HLastJobIterator { iter })
+        Ok(HLastJobIterator {
+            iter,
+            schema_names: HashSet::new(),
+            table_names: HashSet::new(),
+        })
     }
 
     /// GetBootstrapVersion returns the version of the server which bootstrap the store.
@@ -1420,4 +1576,32 @@ pub async fn get_oldest_schema_version(mvcc: &dyn tidb_kv::kv::MvccStorage) -> R
     let (n, err) = strconv::parse_int(&v.short_value, "ParseInt");
     err.map_err(Error::plain)?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod rl5_ddl_job_filter_tests {
+    use super::*;
+
+    #[test]
+    fn extract_and_match_job_names() {
+        let payload = br#"{"id":10,"schema_name":"test","table_name":"t1","state":5}"#;
+        let (s, t) = extract_schema_and_table_name_from_job(payload).unwrap();
+        assert_eq!(s, "test");
+        assert_eq!(t, "t1");
+
+        let empty = HashSet::new();
+        let db_test: HashSet<String> = ["test".to_owned()].into_iter().collect();
+        let db_other: HashSet<String> = ["other".to_owned()].into_iter().collect();
+        let tbl_t1: HashSet<String> = ["t1".to_owned()].into_iter().collect();
+        let tbl_t2: HashSet<String> = ["t2".to_owned()].into_iter().collect();
+
+        assert!(is_job_match(payload, &empty, &empty).unwrap());
+        assert!(is_job_match(payload, &db_test, &empty).unwrap());
+        assert!(!is_job_match(payload, &db_other, &empty).unwrap());
+        assert!(is_job_match(payload, &empty, &tbl_t1).unwrap());
+        assert!(!is_job_match(payload, &empty, &tbl_t2).unwrap());
+        // Go precedence: ((schemaNames empty || schemaNames has s) && tableNames empty) || tableNames has t
+        assert!(is_job_match(payload, &db_other, &tbl_t1).unwrap());
+        assert!(!is_job_match(payload, &db_test, &tbl_t2).unwrap());
+    }
 }

@@ -2528,6 +2528,10 @@ impl SessionContext for SessionCore {
             })
             .collect()
     }
+    // glue: interface method sessionctx.Context.GetStore (D12.13 RL5)
+    fn get_store(&self) -> Option<Arc<dyn Storage>> {
+        Some(Arc::clone(&self.sctx.store))
+    }
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
