@@ -717,9 +717,6 @@ pub fn reset_context_of_stmt(
     vars.mem_root.set_bytes_limit(vars.mem_quota_query);
     vars.mem_root.reset_max_consumed();
     let _ = vars.disk_root.detach();
-    let _ = vars
-        .disk_root
-        .attach_to(&tidb_memory::tracker::GlobalDiskUsageTracker);
     vars.disk_root.reset_max_consumed();
     vars.mem_root
         .session_id
@@ -756,6 +753,9 @@ pub fn reset_context_of_stmt(
         && let Some(stmt_disk) = &sc.disk_tracker
     {
         let _ = stmt_disk.attach_to(&vars.disk_root);
+        let _ = vars
+            .disk_root
+            .attach_to(&tidb_memory::tracker::GlobalDiskUsageTracker);
     }
 
     // Guard early returns inside reset_context_of_stmt before `vars.set_stmt_ctx(sc_arc)` so

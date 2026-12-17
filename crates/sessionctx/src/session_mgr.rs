@@ -270,7 +270,12 @@ impl ProcessInfo {
 
     /// Returns the 17-column row for `SELECT * FROM INFORMATION_SCHEMA.PROCESSLIST`
     /// (Go `ProcessInfo.ToRow`).
-    // go: ProcessInfo.ToRow L1
+    ///
+    /// When the live `stmt_ctx` handle is absent (`has_stmt_ctx == true`), `ROWS_AFFECTED`
+    /// uses the value snapshotted when `ProcessInfo` was constructed rather than live-reading
+    /// `StmtCtx.AffectedRows()`. Read-only SELECTs do not mutate `AffectedRows()` mid-query;
+    /// live DML would need a shared `Arc<StatementContext>` attached here.
+    // go: ProcessInfo.ToRow L2 (snapshots affected_rows when stmt_ctx is not attached; no impact on read-only SELECTs)
     pub fn to_row(&self, tz: &Arc<gotime::Location>) -> Vec<Datum> {
         let mut bytes_consumed: i64 = 0;
         let mut disk_consumed: i64 = 0;
