@@ -453,4 +453,128 @@ mod tests {
         assert!(!ds.all_possible_access_paths[0].part_idx_cond_not_always_valid);
         assert!(ds.all_possible_access_paths[1].part_idx_cond_not_always_valid);
     }
+
+    #[test]
+    fn check_partial_indexes_forced_hint_prunes_non_forced_paths() {
+        crate::core::expression_rewriter::register_expression_hooks();
+        let mut vars = SessionVars::new(Box::new(NoGlobal));
+        let expr_ctx = es::new_expr_context(vec![]);
+        let ctx = PlanCtx::new(&mut vars, expr_ctx);
+
+        let col_a = Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("a"),
+            offset: 0,
+            field_type: new_field_type(TypeLong),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let col_b = Arc::new(ColumnInfo {
+            id: 2,
+            name: CIStr::new("b"),
+            offset: 1,
+            field_type: new_field_type(TypeLong),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let idx_nn = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_nn"),
+            table: CIStr::new("t"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("b"),
+                offset: 1,
+                length: -1,
+                ..Default::default()
+            }]),
+            condition_expr_string: "`a` IS NOT NULL".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let idx_full = Arc::new(IndexInfo {
+            id: 2,
+            name: CIStr::new("idx_full"),
+            table: CIStr::new("t"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("b"),
+                offset: 1,
+                length: -1,
+                ..Default::default()
+            }]),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let tbl_info = Arc::new(TableInfo {
+            id: 101,
+            name: CIStr::new("t"),
+            columns: Some(vec![Arc::clone(&col_a), Arc::clone(&col_b)]),
+            indices: Some(vec![Arc::clone(&idx_nn), Arc::clone(&idx_full)]),
+            state: StatePublic,
+            ..Default::default()
+        });
+        let schema_cols = vec![
+            Arc::new(Column {
+                id: 1,
+                unique_id: 1,
+                index: 0,
+                ret_type: Arc::new(new_field_type(TypeLong)),
+                orig_name: "test.t.a".to_owned(),
+                ..Default::default()
+            }),
+            Arc::new(Column {
+                id: 2,
+                unique_id: 2,
+                index: 1,
+                ret_type: Arc::new(new_field_type(TypeLong)),
+                orig_name: "test.t.b".to_owned(),
+                ..Default::default()
+            }),
+        ];
+        let gt_5: ExprRef = scalar_function::new_function(
+            ctx.expr_ctx.as_ref(),
+            super::ast::GT,
+            new_field_type(TypeLong),
+            vec![
+                Arc::new(Expr::Column((*schema_cols[0]).clone())),
+                Arc::new(Expr::Constant(new_int64_const(5))),
+            ],
+        )
+        .unwrap();
+        let make_paths = || {
+            vec![
+                AccessPath {
+                    index: Some(Arc::clone(&idx_nn)),
+                    forced: true,
+                    ..Default::default()
+                },
+                AccessPath {
+                    index: Some(Arc::clone(&idx_full)),
+                    forced: false,
+                    ..Default::default()
+                },
+            ]
+        };
+        let mut ds = DataSource::init(
+            &ctx,
+            tbl_info,
+            CIStr::new("test"),
+            vec![col_a, col_b],
+            new_schema(schema_cols),
+            0,
+        );
+        ds.pushed_down_conds = vec![gt_5];
+        ds.possible_access_paths = make_paths();
+        ds.all_possible_access_paths = make_paths();
+
+        ds.check_partial_indexes(&ctx);
+
+        // Forced valid partial index must prune non-forced paths from BOTH path Vecs.
+        assert_eq!(ds.possible_access_paths.len(), 1);
+        assert_eq!(ds.possible_access_paths[0].index.as_ref().unwrap().id, 1);
+        assert_eq!(ds.all_possible_access_paths.len(), 1);
+        assert_eq!(
+            ds.all_possible_access_paths[0].index.as_ref().unwrap().id,
+            1
+        );
+    }
 }

@@ -8172,4 +8172,393 @@ mod tests {
             );
         }
     }
+
+    /// Regression test for D09.12 PART5: `IndexJoin` inner builders (`prepare_index_join_inner`,
+    /// `build_index_reader_for_index_join`, `build_index_look_up_reader_for_index_join`) must
+    /// populate `partition_id_map` from pruned partitions, bypass per-partition `part_state`, and
+    /// send index scan KV ranges against the base table ID (never partition IDs).
+    #[tokio::test]
+    async fn index_join_inner_global_index_reader_and_lookup_scan_base_table() {
+        use tidb_base::mysql::{PriKeyFlag, TypeLong};
+        use tidb_model::{
+            DBInfo, IndexColumn, IndexInfo, PartitionDefinition, PartitionInfo, StatePublic,
+        };
+        use tidb_parser::model::{CIStr, PartitionTypeRange};
+        use tidb_planner::core::physical_plans::PhysPlanPartInfo;
+
+        tidb_planner::register_expression_hooks();
+
+        let make_col = |id: i64, name: &str, offset: isize, pk: bool| {
+            let mut ft = new_field_type(TypeLong);
+            ft.set_flen(11);
+            if pk {
+                ft.add_flag(PriKeyFlag);
+            }
+            Arc::new(ColumnInfo {
+                id,
+                name: CIStr::new(name),
+                offset,
+                field_type: ft,
+                state: StatePublic,
+                ..Default::default()
+            })
+        };
+        let def = |id: i64, name: &str, lt: &str| PartitionDefinition {
+            id,
+            name: CIStr::new(name),
+            less_than: Some(vec![lt.to_owned()]),
+            ..Default::default()
+        };
+        let c_a = make_col(1, "a", 0, true);
+        let c_k = make_col(2, "k", 1, false);
+        let c_v = make_col(3, "v", 2, false);
+        let global_idx = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_k"),
+            table: CIStr::new("t_global_ij"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("k"),
+                offset: 1,
+                length: tidb_parser::types::UnspecifiedLength,
+                ..Default::default()
+            }]),
+            global: true,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let tbl_info = Arc::new(TableInfo {
+            id: 77,
+            dbid: 1,
+            name: CIStr::new("t_global_ij"),
+            pk_is_handle: true,
+            columns: Some(vec![Arc::clone(&c_a), Arc::clone(&c_k), Arc::clone(&c_v)]),
+            indices: Some(vec![Arc::clone(&global_idx)]),
+            state: StatePublic,
+            version: 5,
+            max_column_id: 4,
+            partition: Some(Box::new(PartitionInfo {
+                type_: PartitionTypeRange,
+                expr: "`a`".to_owned(),
+                enable: true,
+                num: 3,
+                definitions: Some(vec![
+                    def(101, "p0", "10"),
+                    def(102, "p1", "20"),
+                    def(103, "p2", "30"),
+                ]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+
+        let mut db = DBInfo {
+            id: 1,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&tbl_info)]);
+        let mut isb = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        isb.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is: crate::glue::InfoSchemaRef = Arc::new(isb.build(1).await);
+
+        let col_expr = |id: i64, idx: isize| {
+            Arc::new(Column {
+                id,
+                unique_id: id,
+                index: idx,
+                ret_type: Arc::new(new_field_type(TypeLong)),
+                ..Default::default()
+            })
+        };
+        let all_cols = vec![col_expr(1, 0), col_expr(2, 1), col_expr(3, 2)];
+        let all_names: tidb_types::field_name::NameSlice = ["a", "k", "v"]
+            .into_iter()
+            .map(|n| {
+                Arc::new(tidb_types::field_name::FieldName {
+                    db_name: CIStr::new("test"),
+                    tbl_name: CIStr::new("t_global_ij"),
+                    col_name: CIStr::new(n),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        // Prune explicitly to p0 (101) and p2 (103), excluding p1 (102).
+        let plan_part_info = Some(Arc::new(PhysPlanPartInfo {
+            partition_names: vec![CIStr::new("p0"), CIStr::new("p2")],
+            columns: all_cols,
+            column_names: all_names,
+            ..Default::default()
+        }));
+        let stats = Some(Arc::new(tidb_planner::property::StatsInfo {
+            row_count: 100.0,
+            ..Default::default()
+        }));
+        let pid_col_info = Arc::new(tidb_model::new_extra_phys_tbl_id_col_info());
+        let pid_col_expr = col_expr(tidb_model::ExtraPhysTblID as i64, 2);
+
+        // --- Case 1: Covering global index inner (`PhysicalIndexReader`) ---
+        {
+            let mut s = MockSession::new(42);
+            s.vars.state.partition_prune_mode = "dynamic".to_owned();
+            s.vars.stmt_ctx_mut().use_dynamic_prune_mode = true;
+            let mut idx_scan = PhysicalIndexScan {
+                table: Arc::clone(&tbl_info),
+                index: Arc::clone(&global_idx),
+                columns: vec![
+                    Arc::clone(&c_k),
+                    Arc::clone(&c_a),
+                    Arc::clone(&pid_col_info),
+                ],
+                ..Default::default()
+            };
+            idx_scan.set_id(10);
+            idx_scan.set_schema(tidb_expression::new_schema(vec![
+                col_expr(2, 0),
+                col_expr(1, 1),
+                Arc::clone(&pid_col_expr),
+            ]));
+            idx_scan.set_stats(stats.clone());
+            let idx_scan_ref: Plan = Arc::new(idx_scan);
+
+            let mut reader = PhysicalIndexReader {
+                index_plan: Some(Arc::clone(&idx_scan_ref)),
+                index_plans: vec![idx_scan_ref],
+                plan_part_info: plan_part_info.clone(),
+                ..Default::default()
+            };
+            reader.set_id(11);
+            reader.set_schema(tidb_expression::new_schema(vec![
+                col_expr(2, 0),
+                col_expr(1, 1),
+                Arc::clone(&pid_col_expr),
+            ]));
+            reader.set_stats(stats.clone());
+            let reader_plan: Plan = Arc::new(reader);
+
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut rb = b
+                .new_data_reader_builder(&mut s, Some(Arc::clone(&reader_plan)))
+                .await
+                .unwrap();
+            let mut inner = prepare_index_join_inner(&mut rb.builder, &mut s, &reader_plan)
+                .await
+                .unwrap();
+            let captured_tids: Arc<parking_lot::Mutex<Vec<i64>>> =
+                Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let cap = Arc::clone(&captured_tids);
+            let hook = SelectResultHook {
+                select_result_func: Some(Arc::new(move |_ctx, _dctx, kv_req, _fts, _ids| {
+                    if let Some(krs) = &kv_req.key_ranges {
+                        for part in krs.ranges() {
+                            for kr in part.iter() {
+                                cap.lock()
+                                    .push(tidb_tablecodec::decode_table_id(&kr.start_key));
+                            }
+                        }
+                    }
+                    Box::pin(async move {
+                        Ok(Box::new(T3RowSelectResult {
+                            rows: Vec::new(),
+                            pos: 0,
+                        })
+                            as Box<dyn tidb_store::distsql::SelectResult>)
+                    })
+                })),
+            };
+            match &mut inner {
+                IndexJoinInner::IndexReader {
+                    reader, part_state, ..
+                } => {
+                    assert!(
+                        part_state.is_none(),
+                        "global-index IndexReader must not populate per-partition part_state"
+                    );
+                    assert_eq!(
+                        reader.partition_id_map,
+                        [101i64, 103i64].into_iter().collect(),
+                        "global-index IndexReader must carry pruned partition_id_map"
+                    );
+                    reader.select_result_hook = hook;
+                }
+                _ => panic!("expected IndexJoinInner::IndexReader"),
+            }
+            rb.index_join_inner = Some(Arc::new(parking_lot::Mutex::new(inner)));
+
+            let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let contents = vec![lookup_content(&[5]), lookup_content(&[25])];
+            let mut ranges = vec![generate_index_range(&[0])];
+            let st = EvalState::new();
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            let mut exec = rb
+                .build_executor_for_index_join(
+                    &ctx,
+                    &contents,
+                    &mut ranges,
+                    &[0],
+                    None,
+                    &st,
+                    false,
+                    None,
+                    &interrupt,
+                )
+                .await
+                .unwrap();
+            let mut chk = exec::new_first_chunk(exec.as_ref());
+            exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+            exec::close(exec.as_mut()).await.unwrap();
+
+            let tids = captured_tids.lock();
+            assert!(!tids.is_empty(), "expected index scan KV ranges");
+            assert!(
+                tids.iter().all(|&tid| tid == 77),
+                "global-index IndexReader must scan base table 77, got {tids:?}"
+            );
+        }
+
+        // --- Case 2: Non-covering global index inner (`PhysicalIndexLookUpReader`) ---
+        {
+            let mut s = MockSession::new(42);
+            s.vars.state.partition_prune_mode = "dynamic".to_owned();
+            s.vars.stmt_ctx_mut().use_dynamic_prune_mode = true;
+            let mut idx_scan = PhysicalIndexScan {
+                table: Arc::clone(&tbl_info),
+                index: Arc::clone(&global_idx),
+                columns: vec![
+                    Arc::clone(&c_k),
+                    Arc::clone(&c_a),
+                    Arc::clone(&pid_col_info),
+                ],
+                ..Default::default()
+            };
+            idx_scan.set_id(20);
+            idx_scan.set_schema(tidb_expression::new_schema(vec![
+                col_expr(2, 0),
+                col_expr(1, 1),
+                Arc::clone(&pid_col_expr),
+            ]));
+            idx_scan.set_stats(stats.clone());
+            let idx_scan_ref: Plan = Arc::new(idx_scan);
+
+            let mut tbl_scan = PhysicalTableScan {
+                table: Arc::clone(&tbl_info),
+                columns: vec![Arc::clone(&c_a), Arc::clone(&c_v)],
+                store_type: TiKV,
+                ..Default::default()
+            };
+            tbl_scan.set_id(21);
+            tbl_scan.set_schema(tidb_expression::new_schema(vec![
+                col_expr(1, 0),
+                col_expr(3, 1),
+            ]));
+            tbl_scan.set_stats(stats.clone());
+            let tbl_scan_ref: Plan = Arc::new(tbl_scan);
+
+            let mut reader = PhysicalIndexLookUpReader {
+                index_plan: Some(Arc::clone(&idx_scan_ref)),
+                table_plan: Some(Arc::clone(&tbl_scan_ref)),
+                index_plans: vec![idx_scan_ref],
+                table_plans: vec![tbl_scan_ref],
+                extra_handle_col: Some(col_expr(1, 0)),
+                plan_part_info,
+                ..Default::default()
+            };
+            reader.set_id(22);
+            reader.set_schema(tidb_expression::new_schema(vec![
+                col_expr(1, 0),
+                col_expr(3, 1),
+            ]));
+            reader.set_stats(stats);
+            let reader_plan: Plan = Arc::new(reader);
+
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut rb = b
+                .new_data_reader_builder(&mut s, Some(Arc::clone(&reader_plan)))
+                .await
+                .unwrap();
+            let mut inner = prepare_index_join_inner(&mut rb.builder, &mut s, &reader_plan)
+                .await
+                .unwrap();
+            let captured_tids: Arc<parking_lot::Mutex<Vec<i64>>> =
+                Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let cap = Arc::clone(&captured_tids);
+            let hook = SelectResultHook {
+                select_result_func: Some(Arc::new(move |_ctx, _dctx, kv_req, _fts, _ids| {
+                    if let Some(krs) = &kv_req.key_ranges {
+                        for part in krs.ranges() {
+                            for kr in part.iter() {
+                                cap.lock()
+                                    .push(tidb_tablecodec::decode_table_id(&kr.start_key));
+                            }
+                        }
+                    }
+                    Box::pin(async move {
+                        Ok(Box::new(T3RowSelectResult {
+                            rows: Vec::new(),
+                            pos: 0,
+                        })
+                            as Box<dyn tidb_store::distsql::SelectResult>)
+                    })
+                })),
+            };
+            match &mut inner {
+                IndexJoinInner::IndexLookUpReader {
+                    reader, part_state, ..
+                } => {
+                    assert!(
+                        part_state.is_none(),
+                        "global-index IndexLookUp must not populate per-partition part_state"
+                    );
+                    assert_eq!(
+                        reader.partition_id_map,
+                        [101i64, 103i64].into_iter().collect(),
+                        "global-index IndexLookUp must carry pruned partition_id_map"
+                    );
+                    reader.select_result_hook = hook;
+                }
+                _ => panic!("expected IndexJoinInner::IndexLookUpReader"),
+            }
+            rb.index_join_inner = Some(Arc::new(parking_lot::Mutex::new(inner)));
+
+            let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let contents = vec![lookup_content(&[5]), lookup_content(&[25])];
+            let mut ranges = vec![generate_index_range(&[0])];
+            let st = EvalState::new();
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            let mut exec = rb
+                .build_executor_for_index_join(
+                    &ctx,
+                    &contents,
+                    &mut ranges,
+                    &[0],
+                    None,
+                    &st,
+                    false,
+                    None,
+                    &interrupt,
+                )
+                .await
+                .unwrap();
+            let mut chk = exec::new_first_chunk(exec.as_ref());
+            exec::next(&ctx, exec.as_mut(), &mut chk).await.unwrap();
+            exec::close(exec.as_mut()).await.unwrap();
+
+            let tids = captured_tids.lock();
+            assert!(!tids.is_empty(), "expected index scan KV ranges");
+            assert!(
+                tids.iter().all(|&tid| tid == 77),
+                "global-index IndexLookUp inner must scan base table 77, got {tids:?}"
+            );
+        }
+    }
 }
