@@ -18,10 +18,11 @@ use tidb_base::mysql::{
     AllColumnPrivs, AllDBPrivs, AllGlobalPrivs, AllPrivilegeLiteral, AllTablePrivs, AlterPriv,
     CreatePriv, CreateViewPriv, DeletePriv, DropPriv, ExecutePriv, GrantPriv, IndexPriv,
     InsertPriv, Priv2SetStr, Priv2Str, PrivilegeType, ProcessPriv, ReferencesPriv, SQLMode,
-    SelectPriv, ShowDBPriv, ShowViewPriv, SuperPriv, TriggerPriv, UpdatePriv, UsagePriv,
+    SelectPriv, ShowDBPriv, ShowViewPriv, SuperPriv, SystemDB, TriggerPriv, UpdatePriv, UsagePriv,
 };
 use tidb_base::tls::SanType;
 use tidb_parser::auth::RoleIdentity;
+use tidb_types::datum::{Datum, new_string_datum};
 use tidb_types::stringutil::{compile_pattern_binary, do_match_binary, escape as escape_sql_ident};
 
 /// Unicode case-insensitive comparison matching Go `strings.EqualFold` (with ASCII fast path).
@@ -1681,6 +1682,237 @@ impl MySQLPrivilege {
             ));
         }
         gs
+    }
+
+    /// Returns all `(user, host)` entries in ascending username order (matching Go
+    /// `mysqlPrivilege.user.Ascend`).
+    // glue: sorted user/host enumeration matching Go BTree.Ascend
+    pub(crate) fn sorted_users_and_hosts(&self) -> (Vec<String>, Vec<String>) {
+        let mut usernames: Vec<&String> = self.user.keys().collect();
+        usernames.sort_unstable();
+        let mut users = Vec::new();
+        let mut hosts = Vec::new();
+        for uname in usernames {
+            if let Some(recs) = self.user.get(uname) {
+                for u in recs {
+                    users.push(u.base.user.clone());
+                    hosts.push(u.base.host.clone());
+                }
+            }
+        }
+        (users, hosts)
+    }
+
+    /// UserPrivilegesTable builds rows for `INFORMATION_SCHEMA.USER_PRIVILEGES`.
+    // go: MySQLPrivilege.UserPrivilegesTable L1
+    pub fn user_privileges_table(
+        &self,
+        active_roles: &[RoleIdentity],
+        user: &str,
+        host: &str,
+    ) -> Vec<Vec<Datum>> {
+        // Seeing all users requires SELECT ON * FROM mysql.*
+        // The SUPER privilege (or any other dynamic privilege) doesn't help here.
+        let show_other_users =
+            self.request_verification(active_roles, user, host, SystemDB, "", "", SelectPriv);
+        let mut rows = Vec::new();
+
+        let mut usernames: Vec<&String> = self.user.keys().collect();
+        usernames.sort_unstable();
+        for uname in usernames {
+            if let Some(recs) = self.user.get(uname) {
+                for u in recs {
+                    if show_other_users || u.base.matches(user, host) {
+                        append_user_privileges_table_row(&mut rows, u);
+                    }
+                }
+            }
+        }
+
+        let mut dyn_usernames: Vec<&String> = self.dynamic_priv.keys().collect();
+        dyn_usernames.sort_unstable();
+        for uname in dyn_usernames {
+            if let Some(recs) = self.dynamic_priv.get(uname) {
+                for dynamic_priv in recs {
+                    if show_other_users || dynamic_priv.base.matches(user, host) {
+                        append_dynamic_priv_record(&mut rows, dynamic_priv);
+                    }
+                }
+            }
+        }
+
+        rows
+    }
+
+    /// fetchColumnPrivileges builds rows for `INFORMATION_SCHEMA.COLUMN_PRIVILEGES`.
+    // go: MySQLPrivilege.fetchColumnPrivileges L1
+    pub fn fetch_column_privileges(&self, users: &[String], hosts: &[String]) -> Vec<Vec<Datum>> {
+        let mut rows = Vec::with_capacity(users.len());
+        // 2-level map recording whether `username`@`hostname` has GrantPriv on mysql.tables_priv.
+        let mut grantable_user: HashMap<&str, HashSet<&str>> = HashMap::with_capacity(4);
+
+        for (user_name, host_name) in users.iter().zip(hosts.iter()) {
+            let Some(columns_priv_records) = self.columns_priv.get(user_name.as_str()) else {
+                continue;
+            };
+
+            if !grantable_user.contains_key(user_name.as_str()) {
+                let mut hosts_set = HashSet::new();
+                if let Some(tables_priv_records) = self.tables_priv.get(user_name.as_str()) {
+                    for rec in tables_priv_records {
+                        if (rec.table_priv & GrantPriv).0 > 0 {
+                            hosts_set.insert(rec.base.host.as_str());
+                        }
+                    }
+                }
+                grantable_user.insert(user_name.as_str(), hosts_set);
+            }
+
+            let is_grantable = grantable_user
+                .get(user_name.as_str())
+                .is_some_and(|hs| hs.contains(host_name.as_str()));
+            let grantable_str = if is_grantable { "YES" } else { "NO" };
+
+            for rec in columns_priv_records {
+                if rec.base.host != *host_name {
+                    continue;
+                }
+                for &column_priv in AllColumnPrivs {
+                    if (rec.column_priv & column_priv).0 > 0 {
+                        rows.push(vec![
+                            new_string_datum(format!("'{user_name}'@'{host_name}'")),
+                            new_string_datum("def"),
+                            new_string_datum(rec.db.as_bytes()),
+                            new_string_datum(rec.table_name.as_bytes()),
+                            new_string_datum(rec.column_name.as_bytes()),
+                            new_string_datum(column_priv.string().to_uppercase()),
+                            new_string_datum(grantable_str),
+                        ]);
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// fetchTablePrivileges builds rows for `INFORMATION_SCHEMA.TABLE_PRIVILEGES`.
+    // go: MySQLPrivilege.fetchTablePrivileges L1
+    pub fn fetch_table_privileges(&self, users: &[String], hosts: &[String]) -> Vec<Vec<Datum>> {
+        let mut rows = Vec::with_capacity(users.len());
+        for (user_name, host_name) in users.iter().zip(hosts.iter()) {
+            let Some(tables_priv_records) = self.tables_priv.get(user_name.as_str()) else {
+                continue;
+            };
+            for rec in tables_priv_records {
+                if rec.base.host != *host_name || rec.table_priv.0 == 0 {
+                    continue;
+                }
+                let mut cur_table_priv = rec.table_priv;
+                let is_grantable = if (cur_table_priv & GrantPriv).0 > 0 {
+                    "YES"
+                } else {
+                    "NO"
+                };
+                cur_table_priv = cur_table_priv & !GrantPriv;
+                if cur_table_priv.0 == 0 {
+                    continue;
+                }
+                for &table_priv in AllTablePrivs {
+                    if (cur_table_priv & table_priv).0 > 0 {
+                        rows.push(vec![
+                            new_string_datum(format!("'{user_name}'@'{host_name}'")),
+                            new_string_datum("def"),
+                            new_string_datum(rec.db.as_bytes()),
+                            new_string_datum(rec.table_name.as_bytes()),
+                            new_string_datum(table_priv.string().to_uppercase()),
+                            new_string_datum(is_grantable),
+                        ]);
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// fetchSchemaPrivileges builds rows for `INFORMATION_SCHEMA.SCHEMA_PRIVILEGES`.
+    // go: MySQLPrivilege.fetchSchemaPrivileges L1
+    pub fn fetch_schema_privileges(&self, users: &[String], hosts: &[String]) -> Vec<Vec<Datum>> {
+        let mut rows = Vec::with_capacity(users.len());
+        for (user_name, host_name) in users.iter().zip(hosts.iter()) {
+            let Some(db_records) = self.db.get(user_name.as_str()) else {
+                continue;
+            };
+            for rec in db_records {
+                if rec.base.host != *host_name || rec.privileges.0 == 0 {
+                    continue;
+                }
+                let mut cur_db_priv = rec.privileges;
+                let is_grantable = if (cur_db_priv & GrantPriv).0 > 0 {
+                    "YES"
+                } else {
+                    "NO"
+                };
+                cur_db_priv = cur_db_priv & !GrantPriv;
+                if cur_db_priv.0 == 0 {
+                    continue;
+                }
+                for &db_priv in AllDBPrivs {
+                    if (cur_db_priv & db_priv).0 > 0 {
+                        rows.push(vec![
+                            new_string_datum(format!("'{user_name}'@'{host_name}'")),
+                            new_string_datum("def"),
+                            new_string_datum(rec.db.as_bytes()),
+                            new_string_datum(db_priv.string().to_uppercase()),
+                            new_string_datum(is_grantable),
+                        ]);
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+
+// go: appendDynamicPrivRecord L1
+fn append_dynamic_priv_record(rows: &mut Vec<Vec<Datum>>, user: &DynamicPrivRecord) {
+    let is_grantable = if user.grant_option { "YES" } else { "NO" };
+    let grantee = format!("'{}'@'{}'", user.base.user, user.base.host);
+    rows.push(vec![
+        new_string_datum(grantee),
+        new_string_datum("def"),
+        new_string_datum(user.privilege_name.as_bytes()),
+        new_string_datum(is_grantable),
+    ]);
+}
+
+// go: appendUserPrivilegesTableRow L1
+fn append_user_privileges_table_row(rows: &mut Vec<Vec<Datum>>, user: &UserRecord) {
+    let is_grantable = if (user.privileges & GrantPriv).0 > 0 {
+        "YES"
+    } else {
+        "NO"
+    };
+    let grantee = format!("'{}'@'{}'", user.base.user, user.base.host);
+    if user.privileges.0 <= 1 {
+        // The "USAGE" row only appears if the user has no non-DYNAMIC privileges.
+        rows.push(vec![
+            new_string_datum(grantee),
+            new_string_datum("def"),
+            new_string_datum("USAGE"),
+            new_string_datum("NO"),
+        ]);
+        return;
+    }
+    for &priv_ in AllGlobalPrivs {
+        if (user.privileges & priv_).0 > 0 {
+            let privilege_type = Priv2Str.get(&priv_).copied().unwrap_or("").to_uppercase();
+            rows.push(vec![
+                new_string_datum(grantee.as_bytes()),
+                new_string_datum("def"),
+                new_string_datum(privilege_type),
+                new_string_datum(is_grantable),
+            ]);
+        }
     }
 }
 

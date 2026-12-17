@@ -33,10 +33,11 @@ use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
     CatalogVal, ForeignKeyType, PrimaryConstraint, PrimaryKeyType, TableCharacterSets,
     TableCheckConstraints, TableCollationCharacterSetApplicability, TableCollations,
-    TableConstraints, TableEngines, TableKeyColumn, TableKeywords, TablePartitions,
-    TablePlacementPolicies, TableProfiling, TableReferConst, TableSchemata, TableSequences,
-    TableStatistics, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableVariablesInfo,
-    TableViews, UniqueKeyType, get_sharding_info,
+    TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
+    TablePartitions, TablePlacementPolicies, TableProfiling, TableReferConst,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
+    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
@@ -46,7 +47,7 @@ use tidb_model::{
     ColumnInfo, DefaultValueRef, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal,
 };
 use tidb_parser::ParseOptions;
-use tidb_parser::auth::RoleIdentity;
+use tidb_parser::auth::{RoleIdentity, UserIdentity};
 use tidb_parser::gocharset;
 use tidb_parser::model::{
     CIStr, PartitionTypeKey, PartitionTypeList, PartitionTypeRange, ReferOptionType,
@@ -65,8 +66,8 @@ use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_nam
 use tidb_planner::core::planbuilder::{PlanBuilderOptNoExecution, new_plan_builder};
 use tidb_planner::core::preprocess::InfoSchemaHandle;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
-use tidb_privilege::PrivilegeManager;
 use tidb_privilege::cache::priv_to_string;
+use tidb_privilege::{PrivilegeManager, new_user_attr_filter};
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
@@ -128,6 +129,7 @@ pub(crate) struct MemTableRetriever {
     acc_mem_record_cnt: usize,
     profiling_enabled: bool,
     precomputed_rows: Option<Vec<Vec<Datum>>>,
+    user: Option<UserIdentity>,
 }
 
 impl MemTableRetriever {
@@ -165,7 +167,15 @@ impl MemTableRetriever {
             acc_mem_record_cnt: 0,
             profiling_enabled,
             precomputed_rows,
+            user: None,
         }
+    }
+
+    /// Attaches the session user identity captured in `build_mem_table` (N2).
+    // glue: builder setter for SessionVars.User
+    pub(crate) fn with_user(mut self, user: Option<UserIdentity>) -> Self {
+        self.user = user;
+        self
     }
 
     /// `memtableRetriever.recordMemoryConsume` (`infoschema_reader.go:270-282`).
@@ -237,6 +247,11 @@ impl MemTableRetriever {
                 TableCheckConstraints => self.set_data_from_check_constraints().await?,
                 TableTiDBCheckConstraints => self.set_data_from_tidb_check_constraints().await?,
                 TablePlacementPolicies => self.set_data_from_placement_policies()?,
+                TableUserPrivileges => self.set_data_from_user_privileges(),
+                TableSchemaPrivileges => self.set_data_from_schema_privileges()?,
+                TableTablePrivileges => self.set_data_from_table_privileges()?,
+                TableColumnPrivileges => self.set_data_from_column_privileges()?,
+                TableUserAttributes => self.set_data_for_user_attributes()?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -273,6 +288,21 @@ impl MemTableRetriever {
     /// registration order rather than Go's random map iteration order (`[M-MAPORDER]`).
     // go: memtableRetriever.setDataForVariablesInfo L2 (rows materialized in build_mem_table because GetSessionOrGlobalSystemVar needs &mut SessionVars, N2; SEM disabled; deterministic REGISTRY order, M-MAPORDER)
     fn set_data_for_variables_info(&mut self) -> Result<(), Error> {
+        let rows = self.precomputed_rows.take().unwrap_or_default();
+        for row in &rows {
+            self.record_memory_consume(row)?;
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForUserAttributes` (`infoschema_reader.go:374-416`).
+    ///
+    /// Raw `mysql.user` rows are loaded at a fresh TSO snapshot via `Domain::fetch_user_attributes`
+    /// and filtered with `UserAttrFilter` in [`crate::memtable_reader::build_mem_table`] (N2),
+    /// replacing Go's internal `ExecRestrictedSQL`.
+    // go: memtableRetriever.setDataForUserAttributes L2 (fresh KV snapshot scan via Domain::fetch_user_attributes in build_mem_table replaces ExecRestrictedSQL, N2)
+    fn set_data_for_user_attributes(&mut self) -> Result<(), Error> {
         let rows = self.precomputed_rows.take().unwrap_or_default();
         for row in &rows {
             self.record_memory_consume(row)?;
@@ -1599,6 +1629,74 @@ impl MemTableRetriever {
         self.rows = rows;
         Ok(())
     }
+
+    /// `memtableRetriever.setDataFromUserPrivileges` (`infoschema_reader.go:1924-1928`).
+    // go: memtableRetriever.setDataFromUserPrivileges L2 (returns empty set when privilege_manager or user is None to avoid Go nil deref on internal sessions)
+    fn set_data_from_user_privileges(&mut self) {
+        let (Some(pm), Some(user)) = (&self.privilege_manager, &self.user) else {
+            return;
+        };
+        self.rows = pm.user_privileges_table(&self.active_roles, &user.username, &user.hostname);
+    }
+
+    /// `memtableRetriever.setDataFromColumnPrivileges` (`infoschema_reader.go:4049-4062`).
+    // go: memtableRetriever.setDataFromColumnPrivileges L1
+    fn set_data_from_column_privileges(&mut self) -> Result<(), Error> {
+        let Some(pm) = &self.privilege_manager else {
+            return Ok(());
+        };
+        self.rows = pm.fetch_column_privileges(&self.active_roles, self.user.as_ref())?;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromTablePrivileges` (`infoschema_reader.go:4064-4077`).
+    // go: memtableRetriever.setDataFromTablePrivileges L1
+    fn set_data_from_table_privileges(&mut self) -> Result<(), Error> {
+        let Some(pm) = &self.privilege_manager else {
+            return Ok(());
+        };
+        self.rows = pm.fetch_table_privileges(&self.active_roles, self.user.as_ref())?;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromSchemaPrivileges` (`infoschema_reader.go:4079-4092`).
+    // go: memtableRetriever.setDataFromSchemaPrivileges L1
+    fn set_data_from_schema_privileges(&mut self) -> Result<(), Error> {
+        let Some(pm) = &self.privilege_manager else {
+            return Ok(());
+        };
+        self.rows = pm.fetch_schema_privileges(&self.active_roles, self.user.as_ref())?;
+        Ok(())
+    }
+}
+
+/// Filters raw `mysql.user` attribute rows with [`new_user_attr_filter`] and converts them to
+/// `INFORMATION_SCHEMA.USER_ATTRIBUTES` datums (called in `build_mem_table`, N2).
+// glue: row filter and datum builder for setDataForUserAttributes
+pub(crate) fn build_user_attributes_rows(
+    raw_rows: Vec<crate::glue::UserAttributeEntry>,
+    viewer: Option<&UserIdentity>,
+    active_roles: &[RoleIdentity],
+    pm: Option<&dyn PrivilegeManager>,
+) -> Vec<Vec<Datum>> {
+    if raw_rows.is_empty() {
+        return Vec::new();
+    }
+    let filter = viewer.map(|v| new_user_attr_filter(active_roles, &v.username, &v.hostname, pm));
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for (user, host, attribute) in raw_rows {
+        if let Some(ref f) = filter
+            && !f.visible(&user, &host)
+        {
+            continue;
+        }
+        let attr_datum = match attribute {
+            Some(s) if !s.is_empty() => str_datum(&s),
+            _ => Datum::default(),
+        };
+        rows.push(vec![str_datum(&user), str_datum(&host), attr_datum]);
+    }
+    rows
 }
 
 /// `getAutoIncrementID` (`infoschema_reader.go:284-309`).

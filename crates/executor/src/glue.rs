@@ -262,7 +262,17 @@ pub trait SessionContext: Send {
     ) -> BoxFuture<'_, Result<Vec<Arc<tidb_sessionctx::context::SqlBindingEntry>>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Fresh-TSO scan of `mysql.user` returning `(user, host, attribute)` rows for
+    /// `INFORMATION_SCHEMA.USER_ATTRIBUTES` (`D12.13 SM4`, replaces Go `ExecRestrictedSQL`).
+    // glue: D12.13 SM4 Domain::fetch_user_attributes hook for MemTableRetriever
+    fn fetch_user_attributes(&mut self) -> BoxFuture<'_, Result<Vec<UserAttributeEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
+
+/// One raw `(user, host, attribute)` row scanned from `mysql.user` for
+/// `INFORMATION_SCHEMA.USER_ATTRIBUTES` (`D12.13 SM4`).
+pub type UserAttributeEntry = (String, String, Option<String>);
 
 /// `resolve.ResultField`: one column of a result set, as the protocol layer describes it.
 /// Go's `Column *model.ColumnInfo` and `Table *model.TableInfo` are reduced to the fields

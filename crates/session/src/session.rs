@@ -2473,6 +2473,25 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    // glue: D12.13 SM4 Domain::fetch_user_attributes hook for INFORMATION_SCHEMA.USER_ATTRIBUTES
+    fn fetch_user_attributes(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::UserAttributeEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => {
+                    let rows = d.fetch_user_attributes().await?;
+                    Ok(rows
+                        .into_iter()
+                        .map(|r| (r.user, r.host, r.attribute))
+                        .collect())
+                }
+                None => Ok(Vec::new()),
+            }
+        }
+        .boxed()
+    }
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
