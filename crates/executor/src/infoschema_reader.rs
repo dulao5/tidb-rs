@@ -31,10 +31,12 @@ use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
-    CatalogVal, PrimaryConstraint, TableCharacterSets, TableCollationCharacterSetApplicability,
-    TableCollations, TableEngines, TableKeyColumn, TableKeywords, TablePartitions, TableProfiling,
-    TableReferConst, TableSchemata, TableStatistics, TableTables, TableTiDBIndexes,
-    TableVariablesInfo, get_sharding_info,
+    CatalogVal, ForeignKeyType, PrimaryConstraint, PrimaryKeyType, TableCharacterSets,
+    TableCheckConstraints, TableCollationCharacterSetApplicability, TableCollations,
+    TableConstraints, TableEngines, TableKeyColumn, TableKeywords, TablePartitions,
+    TablePlacementPolicies, TableProfiling, TableReferConst, TableSchemata, TableSequences,
+    TableStatistics, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableVariablesInfo,
+    TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
@@ -52,10 +54,11 @@ use tidb_parser::model::{
 use tidb_parser::types::FieldType;
 use tidb_planner::PlanCtx;
 use tidb_planner::core::memtable_infoschema_extractor::{
-    InfoSchemaBaseExtractor, InfoSchemaColumnsExtractor, InfoSchemaIndexesExtractor,
-    InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
-    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaStatisticsExtractor,
-    InfoSchemaTablesExtractor, parse_ids,
+    InfoSchemaBaseExtractor, InfoSchemaCheckConstraintsExtractor, InfoSchemaColumnsExtractor,
+    InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
+    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
+    InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor, InfoSchemaTablesExtractor,
+    InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor, parse_ids,
 };
 use tidb_planner::core::memtable_predicate_extractor::MemTablePredicateExtractor;
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, statement_table_names};
@@ -228,6 +231,12 @@ impl MemTableRetriever {
                 TableProfiling => self.set_data_for_pseudo_profiling()?,
                 TableVariablesInfo => self.set_data_for_variables_info()?,
                 TableKeywords => self.set_data_from_keywords()?,
+                TableViews => self.set_data_from_views().await?,
+                TableSequences => self.set_data_from_sequences().await?,
+                TableConstraints => self.set_data_from_table_constraints().await?,
+                TableCheckConstraints => self.set_data_from_check_constraints().await?,
+                TableTiDBCheckConstraints => self.set_data_from_tidb_check_constraints().await?,
+                TablePlacementPolicies => self.set_data_from_placement_policies()?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -1140,6 +1149,178 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// `memtableRetriever.setDataFromCheckConstraints` (`infoschema_reader.go:928-969`).
+    // go: memtableRetriever.setDataFromCheckConstraints L1
+    async fn set_data_from_check_constraints(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| {
+                e.as_any()
+                    .downcast_ref::<InfoSchemaCheckConstraintsExtractor>()
+            })
+            .cloned()
+            .ok_or_else(|| {
+                tidb_base::errors::new(
+                    "wrong extractor type, expected InfoSchemaCheckConstraintsExtractor",
+                )
+            })?;
+        if ex.base.skip_request {
+            return Ok(());
+        }
+        let mut rows = Vec::new();
+        for schema in list_schemas(&ex.base, &self.is) {
+            let tables = self
+                .is
+                .schema_table_infos(Ctx::background(), &schema)
+                .await?;
+            for table in tables.into_iter().flatten() {
+                let Some(constraints) = &table.constraints else {
+                    continue;
+                };
+                if constraints.is_empty() {
+                    continue;
+                }
+                if !self.has_priv(&schema.l, &table.name.l, mysql::SelectPriv) {
+                    continue;
+                }
+                for constraint in constraints {
+                    if constraint.state != StatePublic {
+                        continue;
+                    }
+                    if !ex.has_constraint(&constraint.name.l) {
+                        continue;
+                    }
+                    let check_clause = format!("({})", constraint.expr_string);
+                    let record = vec![
+                        str_datum(CatalogVal),         // CONSTRAINT_CATALOG
+                        str_datum(&schema.o),          // CONSTRAINT_SCHEMA
+                        str_datum(&constraint.name.o), // CONSTRAINT_NAME
+                        str_datum(&check_clause),      // CHECK_CLAUSE
+                    ];
+                    self.record_memory_consume(&record)?;
+                    rows.push(record);
+                }
+            }
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromTiDBCheckConstraints` (`infoschema_reader.go:973-1015`).
+    // go: memtableRetriever.setDataFromTiDBCheckConstraints L1
+    async fn set_data_from_tidb_check_constraints(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| {
+                e.as_any()
+                    .downcast_ref::<InfoSchemaTiDBCheckConstraintsExtractor>()
+            })
+            .cloned()
+            .ok_or_else(|| {
+                tidb_base::errors::new(
+                    "wrong extractor type, expected InfoSchemaTiDBCheckConstraintsExtractor",
+                )
+            })?;
+        if ex.base.skip_request {
+            return Ok(());
+        }
+        let (schemas, tables) = list_schemas_and_tables(&ex.base, &self.is).await?;
+        let mut rows = Vec::new();
+        for (schema, table) in schemas.into_iter().zip(tables) {
+            let Some(constraints) = &table.constraints else {
+                continue;
+            };
+            if constraints.is_empty() {
+                continue;
+            }
+            if !self.has_priv(&schema.l, &table.name.l, mysql::SelectPriv) {
+                continue;
+            }
+            for constraint in constraints {
+                if constraint.state != StatePublic {
+                    continue;
+                }
+                if !ex.has_constraint(&constraint.name.l) {
+                    continue;
+                }
+                let check_clause = format!("({})", constraint.expr_string);
+                let record = vec![
+                    str_datum(CatalogVal),         // CONSTRAINT_CATALOG
+                    str_datum(&schema.o),          // CONSTRAINT_SCHEMA
+                    str_datum(&constraint.name.o), // CONSTRAINT_NAME
+                    str_datum(&check_clause),      // CHECK_CLAUSE
+                    str_datum(&table.name.o),      // TABLE_NAME
+                    new_int_datum(table.id),       // TABLE_ID
+                ];
+                self.record_memory_consume(&record)?;
+                rows.push(record);
+            }
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromViews` (`infoschema_reader.go:1571-1618`).
+    // go: memtableRetriever.setDataFromViews L1
+    async fn set_data_from_views(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InfoSchemaViewsExtractor>())
+            .cloned()
+            .ok_or_else(|| {
+                tidb_base::errors::new("wrong extractor type, expected InfoSchemaIndexesExtractor")
+            })?;
+        if ex.base.skip_request {
+            return Ok(());
+        }
+        let (schemas, tables) = list_schemas_and_tables(&ex.base, &self.is).await?;
+        let mut rows = Vec::with_capacity(tables.len());
+        for (schema, table) in schemas.into_iter().zip(tables) {
+            if !table.is_view() {
+                continue;
+            }
+            let Some(view) = &table.view else {
+                continue;
+            };
+            let collation = if table.collate.is_empty() {
+                mysql::DefaultCollationName
+            } else {
+                table.collate.as_str()
+            };
+            let charset = if table.charset.is_empty() {
+                mysql::DefaultCharset
+            } else {
+                table.charset.as_str()
+            };
+            if !self.has_priv(&schema.l, &table.name.l, mysql::AllPrivMask) {
+                continue;
+            }
+            let definer = view
+                .definer
+                .as_deref()
+                .map_or_else(String::new, |d| d.to_string());
+            let record = vec![
+                str_datum(CatalogVal),                    // TABLE_CATALOG
+                str_datum(&schema.o),                     // TABLE_SCHEMA
+                str_datum(&table.name.o),                 // TABLE_NAME
+                str_datum(&view.select_stmt),             // VIEW_DEFINITION
+                str_datum(view.check_option.to_string()), // CHECK_OPTION
+                str_datum("NO"),                          // IS_UPDATABLE
+                str_datum(&definer),                      // DEFINER
+                str_datum(view.security.to_string()),     // SECURITY_TYPE
+                str_datum(charset),                       // CHARACTER_SET_CLIENT
+                str_datum(collation),                     // COLLATION_CONNECTION
+            ];
+            self.record_memory_consume(&record)?;
+            rows.push(record);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
     /// `memtableRetriever.setDataFromEngines` (`infoschema_reader.go:1761-1774`).
     // go: memtableRetriever.setDataFromEngines L1
     fn set_data_from_engines(&mut self) -> Result<(), Error> {
@@ -1212,6 +1393,90 @@ impl MemTableRetriever {
         Ok(())
     }
 
+    /// `memtableRetriever.setDataFromTableConstraints` (`infoschema_reader.go:2272-2358`).
+    // go: memtableRetriever.setDataFromTableConstraints L1
+    async fn set_data_from_table_constraints(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| {
+                e.as_any()
+                    .downcast_ref::<InfoSchemaTableConstraintsExtractor>()
+            })
+            .cloned()
+            .ok_or_else(|| {
+                tidb_base::errors::new("wrong extractor type, expected InfoSchemaIndexesExtractor")
+            })?;
+        if ex.base.skip_request {
+            return Ok(());
+        }
+        let (schemas, tables) = list_schemas_and_tables(&ex.base, &self.is).await?;
+        let mut rows = Vec::with_capacity(tables.len());
+        for (schema, tbl) in schemas.into_iter().zip(tables) {
+            if !ex.has_constraint_schema(&schema.l) {
+                continue;
+            }
+            if !self.has_priv(&schema.l, &tbl.name.l, mysql::AllPrivMask) {
+                continue;
+            }
+            if tbl.pk_is_handle && ex.has_primary_key() {
+                let record = vec![
+                    str_datum(CatalogVal),            // CONSTRAINT_CATALOG
+                    str_datum(&schema.o),             // CONSTRAINT_SCHEMA
+                    str_datum(mysql::PrimaryKeyName), // CONSTRAINT_NAME
+                    str_datum(&schema.o),             // TABLE_SCHEMA
+                    str_datum(&tbl.name.o),           // TABLE_NAME
+                    str_datum(PrimaryKeyType),        // CONSTRAINT_TYPE
+                ];
+                self.record_memory_consume(&record)?;
+                rows.push(record);
+            }
+            for idx in tbl.indices.iter().flatten() {
+                let (cname, filter_name, ctype) = if idx.primary {
+                    (
+                        mysql::PrimaryKeyName,
+                        LOWER_PRIMARY_KEY_NAME,
+                        PrimaryKeyType,
+                    )
+                } else if idx.unique {
+                    (idx.name.o.as_str(), idx.name.l.as_str(), UniqueKeyType)
+                } else {
+                    continue;
+                };
+                if !ex.has_constraint(filter_name) {
+                    continue;
+                }
+                let record = vec![
+                    str_datum(CatalogVal),  // CONSTRAINT_CATALOG
+                    str_datum(&schema.o),   // CONSTRAINT_SCHEMA
+                    str_datum(cname),       // CONSTRAINT_NAME
+                    str_datum(&schema.o),   // TABLE_SCHEMA
+                    str_datum(&tbl.name.o), // TABLE_NAME
+                    str_datum(ctype),       // CONSTRAINT_TYPE
+                ];
+                self.record_memory_consume(&record)?;
+                rows.push(record);
+            }
+            for fk in tbl.foreign_keys.iter().flatten() {
+                if !ex.has_constraint(&fk.name.l) {
+                    continue;
+                }
+                let record = vec![
+                    str_datum(CatalogVal),     // CONSTRAINT_CATALOG
+                    str_datum(&schema.o),      // CONSTRAINT_SCHEMA
+                    str_datum(&fk.name.o),     // CONSTRAINT_NAME
+                    str_datum(&schema.o),      // TABLE_SCHEMA
+                    str_datum(&tbl.name.o),    // TABLE_NAME
+                    str_datum(ForeignKeyType), // CONSTRAINT_TYPE
+                ];
+                self.record_memory_consume(&record)?;
+                rows.push(record);
+            }
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
     /// `memtableRetriever.setDataForPseudoProfiling` (`infoschema_reader.go:2688-2713`).
     // go: memtableRetriever.setDataForPseudoProfiling L2 (profiling sysvar captured in build_mem_table, N2)
     fn set_data_for_pseudo_profiling(&mut self) -> Result<(), Error> {
@@ -1241,6 +1506,84 @@ impl MemTableRetriever {
             self.record_memory_consume(&row)?;
             self.rows.push(row);
         }
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromSequences` (`infoschema_reader.go:2745-2785`).
+    // go: memtableRetriever.setDataFromSequences L1
+    async fn set_data_from_sequences(&mut self) -> Result<(), Error> {
+        let ex = self
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<InfoSchemaSequenceExtractor>())
+            .cloned()
+            .ok_or_else(|| {
+                tidb_base::errors::new("wrong extractor type, expected InfoSchemaSequenceExtractor")
+            })?;
+        if ex.base.skip_request {
+            return Ok(());
+        }
+        let (schemas, tables) = list_schemas_and_tables(&ex.base, &self.is).await?;
+        let mut rows = Vec::with_capacity(tables.len());
+        for (schema, table) in schemas.into_iter().zip(tables) {
+            if !table.is_sequence() {
+                continue;
+            }
+            let Some(seq) = &table.sequence else {
+                continue;
+            };
+            if !self.has_priv(&schema.l, &table.name.l, mysql::AllPrivMask) {
+                continue;
+            }
+            let record = vec![
+                str_datum(CatalogVal),               // TABLE_CATALOG
+                str_datum(&schema.o),                // SEQUENCE_SCHEMA
+                str_datum(&table.name.o),            // SEQUENCE_NAME
+                new_int_datum(i64::from(seq.cache)), // CACHE
+                new_int_datum(seq.cache_value),      // CACHE_VALUE
+                new_int_datum(i64::from(seq.cycle)), // CYCLE
+                new_int_datum(seq.increment),        // INCREMENT
+                new_int_datum(seq.max_value),        // MAX_VALUE
+                new_int_datum(seq.min_value),        // MIN_VALUE
+                new_int_datum(seq.start),            // START
+                str_datum(&seq.comment),             // COMMENT
+            ];
+            self.record_memory_consume(&record)?;
+            rows.push(record);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromPlacementPolicies` (`infoschema_reader.go:3779-3816`).
+    // go: memtableRetriever.setDataFromPlacementPolicies L1 [M-MAPORDER]
+    fn set_data_from_placement_policies(&mut self) -> Result<(), Error> {
+        let mut placement_policies = self.is.base().all_placement_policies();
+        placement_policies.sort_by_key(|p| p.id);
+        let mut rows = Vec::with_capacity(placement_policies.len());
+        for policy in placement_policies {
+            let settings = policy.placement_settings.as_deref();
+            let raw_followers = settings.map_or(0, |s| s.followers);
+            let follower_cnt = if raw_followers == 0 { 2 } else { raw_followers };
+            let learners = settings.map_or(0, |s| s.learners);
+            let row = vec![
+                new_int_datum(policy.id),
+                str_datum(CatalogVal),
+                str_datum(&policy.name.o),
+                str_datum(settings.map_or("", |s| s.primary_region.as_str())),
+                str_datum(settings.map_or("", |s| s.regions.as_str())),
+                str_datum(settings.map_or("", |s| s.constraints.as_str())),
+                str_datum(settings.map_or("", |s| s.leader_constraints.as_str())),
+                str_datum(settings.map_or("", |s| s.follower_constraints.as_str())),
+                str_datum(settings.map_or("", |s| s.learner_constraints.as_str())),
+                str_datum(settings.map_or("", |s| s.schedule.as_str())),
+                new_uint_datum(follower_cnt),
+                new_uint_datum(learners),
+            ];
+            self.record_memory_consume(&row)?;
+            rows.push(row);
+        }
+        self.rows = rows;
         Ok(())
     }
 
@@ -3208,5 +3551,247 @@ mod tests {
                 .any(|row| row[0].get_string() == b"ACCOUNT" && row[1].get_int64() == 0)
         );
         assert!(trk.bytes_consumed() > 0);
+    }
+
+    #[tokio::test]
+    async fn sm3_schema_meta_tables_extractors_and_privs() {
+        use tidb_model::{
+            ConstraintInfo, FKInfo, IndexInfo, PlacementSettings, PolicyInfo, SequenceInfo,
+            StateDeleteOnly, ViewInfo,
+        };
+        use tidb_parser::auth::UserIdentity;
+        use tidb_parser::model::{CheckOptionCascaded, SecurityDefiner};
+
+        let mut base_tbl = TableInfo {
+            id: 501,
+            name: CIStr::new("t_meta"),
+            state: StatePublic,
+            pk_is_handle: true,
+            indices: Some(vec![
+                Arc::new(IndexInfo {
+                    id: 1,
+                    name: CIStr::new("u_a"),
+                    unique: true,
+                    state: StatePublic,
+                    ..IndexInfo::default()
+                }),
+                Arc::new(IndexInfo {
+                    id: 2,
+                    name: CIStr::new("idx_plain"),
+                    unique: false,
+                    state: StatePublic,
+                    ..IndexInfo::default()
+                }),
+            ]),
+            foreign_keys: Some(vec![FKInfo {
+                id: 1,
+                name: CIStr::new("fk_1"),
+                state: StatePublic,
+                ..FKInfo::default()
+            }]),
+            constraints: Some(vec![
+                ConstraintInfo {
+                    id: 1,
+                    name: CIStr::new("chk_pub"),
+                    expr_string: "`a` > 0".to_owned(),
+                    state: StatePublic,
+                    ..ConstraintInfo::default()
+                },
+                ConstraintInfo {
+                    id: 2,
+                    name: CIStr::new("chk_hidden"),
+                    expr_string: "`a` < 10".to_owned(),
+                    state: StateDeleteOnly,
+                    ..ConstraintInfo::default()
+                },
+            ]),
+            ..TableInfo::default()
+        };
+        base_tbl.dbid = 500;
+
+        let view_tbl = TableInfo {
+            id: 502,
+            dbid: 500,
+            name: CIStr::new("v_meta"),
+            state: StatePublic,
+            charset: String::new(),
+            collate: String::new(),
+            view: Some(Box::new(ViewInfo {
+                select_stmt: "SELECT 1".to_owned(),
+                check_option: CheckOptionCascaded,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".to_owned(),
+                    hostname: "%".to_owned(),
+                    ..UserIdentity::default()
+                })),
+                security: SecurityDefiner,
+                ..ViewInfo::default()
+            })),
+            ..TableInfo::default()
+        };
+
+        let seq_tbl = TableInfo {
+            id: 503,
+            dbid: 500,
+            name: CIStr::new("s_meta"),
+            state: StatePublic,
+            sequence: Some(Box::new(SequenceInfo {
+                start: 10,
+                cache: true,
+                cycle: false,
+                min_value: 1,
+                max_value: 9999,
+                increment: 2,
+                cache_value: 100,
+                comment: "seq_note".to_owned(),
+            })),
+            ..TableInfo::default()
+        };
+
+        let mut db = DBInfo {
+            id: 500,
+            name: CIStr::new("db_sm3"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![
+            Arc::new(base_tbl),
+            Arc::new(view_tbl),
+            Arc::new(seq_tbl),
+        ]);
+
+        let policies = vec![
+            PolicyInfo {
+                id: 701,
+                name: CIStr::new("p_default_followers"),
+                state: StatePublic,
+                placement_settings: Some(Box::new(PlacementSettings {
+                    primary_region: "us-east-1".to_owned(),
+                    followers: 0,
+                    learners: 1,
+                    ..PlacementSettings::default()
+                })),
+            },
+            PolicyInfo {
+                id: 702,
+                name: CIStr::new("p_explicit"),
+                state: StatePublic,
+                placement_settings: Some(Box::new(PlacementSettings {
+                    followers: 4,
+                    ..PlacementSettings::default()
+                })),
+            },
+        ];
+
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![db], policies, vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(u64::MAX).await);
+
+        let fetch = |name: &'static str, ex: Option<Box<dyn MemTablePredicateExtractor>>| {
+            let is = Arc::clone(&is);
+            async move {
+                let tbl = is
+                    .table_by_name(
+                        Ctx::background(),
+                        &CIStr::new("information_schema"),
+                        &CIStr::new(name),
+                    )
+                    .await
+                    .unwrap();
+                let meta = Arc::clone(tbl.meta());
+                let cols = meta.columns.clone().unwrap();
+                let mut r = MemTableRetriever::new(
+                    meta,
+                    cols,
+                    ex,
+                    is,
+                    None,
+                    Vec::new(),
+                    None,
+                    tidb_base::gostd::time::utc(),
+                    None,
+                    false,
+                    None,
+                );
+                r.retrieve().await.unwrap()
+            }
+        };
+
+        // VIEWS: empty charset/collation fall back to defaults
+        let views = fetch("VIEWS", Some(Box::new(InfoSchemaViewsExtractor::new()))).await;
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0][2].get_string(), b"v_meta");
+        assert_eq!(views[0][4].get_string(), b"CASCADED");
+        assert_eq!(views[0][5].get_string(), b"NO");
+        assert_eq!(views[0][6].get_string(), b"root@%");
+        assert_eq!(views[0][8].get_string(), mysql::DefaultCharset.as_bytes());
+        assert_eq!(
+            views[0][9].get_string(),
+            mysql::DefaultCollationName.as_bytes()
+        );
+
+        // SEQUENCES
+        let seqs = fetch(
+            "SEQUENCES",
+            Some(Box::new(InfoSchemaSequenceExtractor::new())),
+        )
+        .await;
+        assert_eq!(seqs.len(), 1);
+        assert_eq!(seqs[0][2].get_string(), b"s_meta");
+        assert_eq!(seqs[0][3].get_int64(), 1);
+        assert_eq!(seqs[0][4].get_int64(), 100);
+        assert_eq!(seqs[0][6].get_int64(), 2);
+        assert_eq!(seqs[0][10].get_string(), b"seq_note");
+
+        // TABLE_CONSTRAINTS (PRIMARY + UNIQUE + FOREIGN KEY, excludes plain index & CHECK)
+        let mut tc_ex = InfoSchemaTableConstraintsExtractor::new();
+        tc_ex.base.col_predicates.insert(
+            "table_schema".to_owned(),
+            ["db_sm3".to_owned()].into_iter().collect(),
+        );
+        let tc = fetch("TABLE_CONSTRAINTS", Some(Box::new(tc_ex))).await;
+        assert_eq!(tc.len(), 3);
+        let tc_pairs: Vec<(Vec<u8>, Vec<u8>)> = tc
+            .iter()
+            .map(|r| (r[2].get_string().to_vec(), r[5].get_string().to_vec()))
+            .collect();
+        assert_eq!(
+            tc_pairs,
+            vec![
+                (b"PRIMARY".to_vec(), b"PRIMARY KEY".to_vec()),
+                (b"u_a".to_vec(), b"UNIQUE".to_vec()),
+                (b"fk_1".to_vec(), b"FOREIGN KEY".to_vec()),
+            ]
+        );
+
+        // CHECK_CONSTRAINTS & TIDB_CHECK_CONSTRAINTS (only StatePublic, wrapped in parens)
+        let cc = fetch(
+            "CHECK_CONSTRAINTS",
+            Some(Box::new(InfoSchemaCheckConstraintsExtractor::new())),
+        )
+        .await;
+        assert_eq!(cc.len(), 1);
+        assert_eq!(cc[0][2].get_string(), b"chk_pub");
+        assert_eq!(cc[0][3].get_string(), b"(`a` > 0)");
+
+        let tcc = fetch(
+            "TIDB_CHECK_CONSTRAINTS",
+            Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
+        )
+        .await;
+        assert_eq!(tcc.len(), 1);
+        assert_eq!(tcc[0][4].get_string(), b"t_meta");
+        assert_eq!(tcc[0][5].get_int64(), 501);
+
+        // PLACEMENT_POLICIES (followers == 0 defaults to 2)
+        let pp = fetch("PLACEMENT_POLICIES", None).await;
+        assert_eq!(pp.len(), 2);
+        assert_eq!(pp[0][0].get_int64(), 701);
+        assert_eq!(pp[0][2].get_string(), b"p_default_followers");
+        assert_eq!(pp[0][10].get_uint64(), 2);
+        assert_eq!(pp[0][11].get_uint64(), 1);
+        assert_eq!(pp[1][10].get_uint64(), 4);
     }
 }
