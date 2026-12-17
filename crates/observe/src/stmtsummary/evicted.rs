@@ -266,14 +266,15 @@ impl StmtSummaryByDigestEvictedElement {
     /// toEvictedCountDatum converts evicted record to `EvictedCount` record's datum.
     // go: stmtSummaryByDigestEvictedElement.toEvictedCountDatum L1
     pub(crate) fn to_evicted_count_datum(&self) -> Vec<Datum> {
+        let local = gotime::local();
         vec![
             new_time_datum(new_time(
-                from_go_time(&gotime::unix(self.begin_time, 0)),
+                from_go_time(&gotime::unix(self.begin_time, 0).in_loc(&local)),
                 mysql::TypeTimestamp,
                 0,
             )),
             new_time_datum(new_time(
-                from_go_time(&gotime::unix(self.end_time, 0)),
+                from_go_time(&gotime::unix(self.end_time, 0).in_loc(&local)),
                 mysql::TypeTimestamp,
                 0,
             )),

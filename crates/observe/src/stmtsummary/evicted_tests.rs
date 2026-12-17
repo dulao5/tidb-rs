@@ -286,11 +286,13 @@ fn to_evicted_count_datum_matches_go() {
     let rows = ssbde.to_evicted_count_datum();
     assert_eq!(rows.len(), 2);
     // Newest interval first (`history.Back()` -> `Prev()`).
+    // Go `time.Unix(sec, 0)` (`evicted.go:199-200`) returns local time in the process timezone.
+    let local = gotime::local();
     assert_eq!(rows[0].len(), 3);
     assert_eq!(
         rows[0][0].get_mysql_time(),
         new_time(
-            from_go_time(&gotime::unix(2800, 0)),
+            from_go_time(&gotime::unix(2800, 0).in_loc(&local)),
             mysql::TypeTimestamp,
             0
         )
@@ -298,7 +300,7 @@ fn to_evicted_count_datum_matches_go() {
     assert_eq!(
         rows[0][1].get_mysql_time(),
         new_time(
-            from_go_time(&gotime::unix(4600, 0)),
+            from_go_time(&gotime::unix(4600, 0).in_loc(&local)),
             mysql::TypeTimestamp,
             0
         )
@@ -308,7 +310,7 @@ fn to_evicted_count_datum_matches_go() {
     assert_eq!(
         rows[1][0].get_mysql_time(),
         new_time(
-            from_go_time(&gotime::unix(1000, 0)),
+            from_go_time(&gotime::unix(1000, 0).in_loc(&local)),
             mysql::TypeTimestamp,
             0
         )
@@ -316,7 +318,7 @@ fn to_evicted_count_datum_matches_go() {
     assert_eq!(
         rows[1][1].get_mysql_time(),
         new_time(
-            from_go_time(&gotime::unix(2800, 0)),
+            from_go_time(&gotime::unix(2800, 0).in_loc(&local)),
             mysql::TypeTimestamp,
             0
         )
