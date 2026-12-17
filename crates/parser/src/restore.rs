@@ -1674,6 +1674,7 @@ impl Limit {
 
 impl SetOprType {
     /// `SetOprType.String()`.
+    // go: pkg/parser/ast/dml.go SetOprType.String L1
     pub fn as_str(self) -> &'static str {
         match self {
             SetOprType::Union => "UNION",

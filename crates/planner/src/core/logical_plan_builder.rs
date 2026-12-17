@@ -700,19 +700,6 @@ fn set_is_in_apply_for_cte(arena: &PlanArena, p: PlanId, ap_schema: &Schema) {
     }
 }
 
-/// String representation of `ast::SetOprType` (Go `(*ast.SetOprType).String()`).
-// go: pkg/parser/ast/dml.go SetOprType.String L1
-fn set_opr_type_str(op: ast::SetOprType) -> &'static str {
-    match op {
-        ast::SetOprType::Union => "UNION",
-        ast::SetOprType::UnionAll => "UNION ALL",
-        ast::SetOprType::Except => "EXCEPT",
-        ast::SetOprType::ExceptAll => "EXCEPT ALL",
-        ast::SetOprType::Intersect => "INTERSECT",
-        ast::SetOprType::IntersectAll => "INTERSECT ALL",
-    }
-}
-
 /// The recursive part/CTE's schema is nullable, and the UID should be unique.
 // go: getResultCTESchema L1
 fn get_result_cte_schema(
@@ -9100,7 +9087,7 @@ impl<'ast> PlanBuilder<'ast> {
                             return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
                                 format!(
                                     "{} between seed part and recursive part, hint: The operator between seed part and recursive part must bu UNION[DISTINCT] or UNION ALL",
-                                    set_opr_type_str(op)
+                                    op.as_str()
                                 )
                             ]));
                         }
@@ -9134,7 +9121,7 @@ impl<'ast> PlanBuilder<'ast> {
                     return Err(ErrNotSupportedYet.gen_with_stack_by_args(go_args![
                         format!(
                             "{} between recursive part's selects, hint: The operator between recursive part's selects must bu UNION[DISTINCT] or UNION ALL",
-                            set_opr_type_str(op)
+                            op.as_str()
                         )
                     ]));
                 }
