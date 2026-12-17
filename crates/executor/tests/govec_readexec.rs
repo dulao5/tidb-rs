@@ -1911,11 +1911,21 @@ fn sort_json_rows(rows: &mut [Value]) {
 }
 
 async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
+    tidb_planner::register_expression_hooks();
     let v = &args[0];
     let table_id = v["table_id"].as_i64().unwrap();
     let index_id = v["index_id"].as_i64().unwrap();
     let is_common = v["is_common_handle"].as_bool().unwrap_or(false);
     let v0_str = v["common_handle_v0_str"].as_bool().unwrap_or(false);
+    let global_index = v["global_index"].as_bool().unwrap_or(false);
+    let partition_ids: Vec<i64> = v["partition_ids"]
+        .as_array()
+        .map(|a| a.iter().map(|x| x.as_i64().unwrap()).collect())
+        .unwrap_or_default();
+    let partition_names: Vec<CIStr> = v["partition_names"]
+        .as_array()
+        .map(|a| a.iter().map(|x| CIStr::new(x.as_str().unwrap())).collect())
+        .unwrap_or_default();
     let temp_table = v["temp_table"].as_bool().unwrap_or(false);
     let set_dummy_call = v["set_dummy_call"].as_bool().unwrap_or(false);
     let keep_order = v["keep_order"].as_bool().unwrap_or(false);
@@ -2018,7 +2028,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         ft
     };
 
-    let (cols, indices, idx_scan_cols, tbl_cols, extra_handle_col, common_handle_cols) =
+    let (cols, mut indices, mut idx_scan_cols, mut tbl_cols, extra_handle_col, common_handle_cols) =
         if !is_common {
             let mut pk_ft = int_ft();
             pk_ft.add_flag(PriKeyFlag | NotNullFlag);
@@ -2230,7 +2240,42 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
             )
         };
 
+    if global_index {
+        let last = indices.last_mut().unwrap();
+        let mut cloned = (**last).clone();
+        cloned.global = true;
+        *last = Arc::new(cloned);
+    }
     let sec_idx = Arc::clone(indices.last().unwrap());
+    let partition = if !partition_ids.is_empty() {
+        let defs: Vec<tidb_model::PartitionDefinition> = partition_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &pid)| {
+                let lt = if i == partition_ids.len() - 1 {
+                    "MAXVALUE".to_owned()
+                } else {
+                    format!("{}", (i + 1) * 100)
+                };
+                tidb_model::PartitionDefinition {
+                    id: pid,
+                    name: CIStr::new(&format!("p{i}")),
+                    less_than: Some(vec![lt]),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Some(Box::new(tidb_model::PartitionInfo {
+            type_: tidb_parser::model::PartitionTypeRange,
+            expr: if is_common { "`k1`" } else { "`id`" }.to_owned(),
+            enable: true,
+            num: defs.len() as u64,
+            definitions: Some(defs),
+            ..Default::default()
+        }))
+    } else {
+        None
+    };
     let tbl_info = Arc::new(TableInfo {
         id: table_id,
         name: CIStr::new("t"),
@@ -2239,6 +2284,8 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         pk_is_handle: !is_common,
         is_common_handle: is_common,
         common_handle_version: if v0_str { 0 } else { 1 },
+        version: 5,
+        partition,
         temp_table_type: if temp_table {
             TempTableLocal
         } else {
@@ -2248,6 +2295,26 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         ..Default::default()
     });
 
+    if global_index {
+        let idx_pos = idx_scan_cols.len() as isize;
+        idx_scan_cols.push(Arc::new(Column {
+            id: tidb_model::ExtraPhysTblID as i64,
+            unique_id: 99,
+            index: idx_pos,
+            ret_type: Arc::new(int_ft()),
+            ..Default::default()
+        }));
+        if keep_order {
+            let tbl_pos = tbl_cols.len() as isize;
+            tbl_cols.push(Arc::new(Column {
+                id: tidb_model::ExtraPhysTblID as i64,
+                unique_id: 99,
+                index: tbl_pos,
+                ret_type: Arc::new(int_ft()),
+                ..Default::default()
+            }));
+        }
+    }
     let idx_schema = new_schema(idx_scan_cols.clone());
     let tbl_schema = new_schema(tbl_cols.clone());
     let by_items: Vec<ByItems> = by_items_desc
@@ -2265,7 +2332,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
     });
     let pseudo = Arc::new(HistColl::default());
 
-    let is_col_infos = if !is_common {
+    let mut is_col_infos = if !is_common {
         vec![Arc::clone(&cols[1]), Arc::clone(&cols[0])]
     } else {
         vec![
@@ -2274,6 +2341,9 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
             Arc::clone(&cols[1]),
         ]
     };
+    if global_index {
+        is_col_infos.push(Arc::new(tidb_model::new_extra_phys_tbl_id_col_info()));
+    }
     let mut idx_scan = PhysicalIndexScan {
         table: Arc::clone(&tbl_info),
         index: sec_idx,
@@ -2292,7 +2362,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
     idx_scan.set_stats(Some(Arc::clone(&stats)));
     let idx_scan_ref: PhysicalPlanRef = Arc::new(idx_scan);
 
-    let ts_col_infos = if !is_common {
+    let mut ts_col_infos = if !is_common {
         vec![Arc::clone(&cols[0]), Arc::clone(&cols[2])]
     } else {
         vec![
@@ -2301,6 +2371,9 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
             Arc::clone(&cols[3]),
         ]
     };
+    if global_index && keep_order {
+        ts_col_infos.push(Arc::new(tidb_model::new_extra_phys_tbl_id_col_info()));
+    }
     let mut tbl_scan = PhysicalTableScan {
         table: Arc::clone(&tbl_info),
         columns: ts_col_infos,
@@ -2353,6 +2426,43 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         )
     };
 
+    let plan_part_info = if !partition_ids.is_empty() {
+        let all_cols: Vec<Arc<Column>> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                Arc::new(Column {
+                    id: c.id,
+                    unique_id: c.id,
+                    index: i as isize,
+                    ret_type: Arc::new(c.field_type.clone()),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let all_names: tidb_types::field_name::NameSlice = cols
+            .iter()
+            .map(|c| {
+                Arc::new(tidb_types::field_name::FieldName {
+                    db_name: CIStr::new("test"),
+                    tbl_name: tbl_info.name.clone(),
+                    col_name: c.name.clone(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Some(Arc::new(
+            tidb_planner::core::physical_plans::PhysPlanPartInfo {
+                partition_names,
+                columns: all_cols,
+                column_names: all_names,
+                ..Default::default()
+            },
+        ))
+    } else {
+        None
+    };
+
     let mut reader = PhysicalIndexLookUpReader {
         index_plan: Some(Arc::clone(index_plans.last().unwrap())),
         table_plan: Some(Arc::clone(table_plans.last().unwrap())),
@@ -2365,6 +2475,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         pushed_limit,
         index_look_up_push_down: push_down,
         keep_order,
+        plan_part_info,
         ..Default::default()
     };
     reader.set_id(1);
@@ -2383,6 +2494,9 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         for hc in &common_handle_cols {
             index_fts.push(Arc::clone(&hc.ret_type));
         }
+    }
+    if global_index {
+        index_fts.push(Arc::new(new_field_type(TypeLonglong)));
     }
     let table_fts: Vec<Arc<FieldType>> = tbl_cols.iter().map(|c| Arc::clone(&c.ret_type)).collect();
 
@@ -2406,7 +2520,12 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
                 encode_key(&tidb_base::gostd::time::utc(), &mut enc, &[d0, d1])?;
                 Handle::Common(Arc::new(new_common_handle(enc)?))
             };
-            let rk = encode_row_key_with_handle(table_id, &h);
+            let row_tid = te
+                .get("partition_id")
+                .and_then(|x| x.as_i64())
+                .filter(|&pid| pid != 0)
+                .unwrap_or(table_id);
+            let rk = encode_row_key_with_handle(row_tid, &h);
             let row = te["row"].as_array().cloned().unwrap_or_default();
             table_kvs.push((rk.0, row));
         }
@@ -2439,6 +2558,10 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         vars.set_dist_sql_scan_concurrency(dist_sql_conc);
     }
     vars.stmt_ctx_mut().weak_consistency = weak_consistency;
+    if !partition_ids.is_empty() {
+        vars.state.partition_prune_mode = "dynamic".to_owned();
+        vars.stmt_ctx_mut().use_dynamic_prune_mode = true;
+    }
     vars.stmt_ctx_mut().mem_tracker = Some(new_tracker(-1, -1));
     vars.stmt_ctx_mut().runtime_stats_coll = Some(RuntimeStatsColl::new(None));
     let expr_ctx: ExprContextRef = es::new_expr_context(Vec::new());

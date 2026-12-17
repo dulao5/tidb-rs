@@ -2456,12 +2456,6 @@ fn convert_candidates(
                 }
             }
             if all_range_is_point {
-                if ds.table_info.get_partition_info().is_some()
-                    && path.index.as_ref().is_some_and(|i| i.global)
-                {
-                    // glue: blocked-by:D09.12 (global index on partitioned table; convert_candidates continues before add_selection_condition_for_global_index)
-                    return Err(blocked("D09.12", "global index on partitioned table"));
-                }
                 let point_get_task = if path.ranges.len() == 1 {
                     convert_to_point_get(ds, ctx, prop, &candidate)?
                 } else {
@@ -2738,7 +2732,7 @@ fn convert_to_partial_index_scan(
     // Add a `Selection` for `IndexScan` with global index.
     // It should pushdown to TiKV, DataSource schema doesn't contain partition id column.
     let index_conds =
-        is.add_selection_condition_for_global_index(ds, phys_plan_part_info, index_conds)?;
+        is.add_selection_condition_for_global_index(ctx, ds, phys_plan_part_info, index_conds)?;
 
     if !index_conds.is_empty() {
         let pctx = ctx.push_down_ctx()?;
@@ -3409,21 +3403,110 @@ impl PhysicalIndexScan {
         self.set_schema(new_schema(index_cols));
     }
 
-    // go: PhysicalIndexScan.addSelectionConditionForGlobalIndex L2 (global index stops at D09.12 PartitionPruning)
+    // go: PhysicalIndexScan.addSelectionConditionForGlobalIndex L2 (returns Err instead of Go's unguarded nil deref if phys_plan_part_info or ds.table is None)
     pub fn add_selection_condition_for_global_index(
         &self,
-        _ds: &DataSource,
-        _phys_plan_part_info: Option<&PhysPlanPartInfo>,
-        conditions: Vec<ExprRef>,
+        ctx: &PlanCtx<'_>,
+        ds: &DataSource,
+        phys_plan_part_info: Option<&PhysPlanPartInfo>,
+        mut conditions: Vec<ExprRef>,
     ) -> Result<Vec<ExprRef>, Error> {
         if !self.index.global {
             return Ok(conditions);
         }
-        // glue: blocked-by:D09.12 (PartitionPruning for global index)
-        Err(blocked(
-            "D09.12",
-            "PhysicalIndexScan.addSelectionConditionForGlobalIndex (PartitionPruning)",
-        ))
+        let mut args: Vec<ExprRef> = Vec::with_capacity(ds.partition_names.len() + 1);
+        for col in &self.sp.schema().columns {
+            if col.id == ExtraPhysTblID as i64 {
+                args.push(Arc::new(Expr::Column((**col).clone())));
+                break;
+            }
+        }
+        if args.len() != 1 {
+            return Err(Error::plain(format!(
+                "Can't find column {} in schema {}",
+                ExtraPhysTblIDName.o,
+                String::from_utf8_lossy(&self.sp.schema().to_string())
+            )));
+        }
+        let Some(part_info) = phys_plan_part_info else {
+            return Err(Error::plain(
+                "addSelectionConditionForGlobalIndex: physPlanPartInfo must not be nil",
+            ));
+        };
+        let Some(pt) = ds.table.as_deref().and_then(|t| t.get_partitioned_table()) else {
+            return Err(Error::plain(format!(
+                "addSelectionConditionForGlobalIndex: table {} is not partitioned",
+                ds.table_info.id
+            )));
+        };
+
+        // For SQL like 'select x from t partition(p0, p1) use index(idx)',
+        // we will add a `Selection` like `in(t._tidb_pid, p0, p1)` into the plan.
+        // For truncate/drop partitions, we should only return indexes where partitions still in public state.
+        let idx_arr = crate::core::partition_prune::partition_pruning(
+            ctx,
+            pt,
+            &part_info.pruning_conds,
+            &part_info.partition_names,
+            &part_info.columns,
+            &part_info.column_names,
+        )?;
+        let mut need_not = false;
+        let Some(p_info) = ds.table_info.get_partition_info() else {
+            return Err(Error::plain(format!(
+                "addSelectionConditionForGlobalIndex: missing PartitionInfo for table {}",
+                ds.table_info.id
+            )));
+        };
+        if idx_arr.len() == 1 && idx_arr[0] == crate::core::rule_partition_processor::FullRange {
+            // Filter away partitions that may exists in Global Index,
+            // but should not be seen.
+            need_not = true;
+            for id in p_info.ids_in_ddl_to_ignore().unwrap_or_default() {
+                args.push(Arc::new(Expr::Constant(tidb_expression::new_int64_const(
+                    id,
+                ))));
+            }
+        } else if idx_arr.is_empty() {
+            // Add an invalid pid as param for `IN` function
+            args.push(Arc::new(Expr::Constant(tidb_expression::new_int64_const(
+                -1,
+            ))));
+        } else {
+            let ignore_set: HashSet<i64> = p_info
+                .ids_in_ddl_to_ignore()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let defs = p_info.definitions.as_deref().unwrap_or(&[]);
+            for idx in idx_arr {
+                let id = defs[idx as usize].id;
+                if !ignore_set.contains(&id) {
+                    args.push(Arc::new(Expr::Constant(tidb_expression::new_int64_const(
+                        id,
+                    ))));
+                }
+            }
+        }
+        if args.len() == 1 {
+            return Ok(conditions);
+        }
+        let mut condition = tidb_expression::scalar_function::new_function(
+            ctx.expr_ctx.as_ref(),
+            tidb_expression::ast_funcs::In,
+            tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLonglong),
+            args,
+        )?;
+        if need_not {
+            condition = tidb_expression::scalar_function::new_function(
+                ctx.expr_ctx.as_ref(),
+                tidb_expression::ast_funcs::UnaryNot,
+                tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLonglong),
+                vec![condition],
+            )?;
+        }
+        conditions.push(condition);
+        Ok(conditions)
     }
 
     // go: PhysicalIndexScan.addPushedDownSelection L1 [M-PLAN, M-CTX]
@@ -3452,6 +3535,7 @@ impl PhysicalIndexScan {
         // Add a `Selection` for `IndexScan` with global index.
         // It should pushdown to TiKV, DataSource schema doesn't contain partition id column.
         index_conds = self.add_selection_condition_for_global_index(
+            ctx,
             ds,
             cop_task.phys_plan_part_info.as_deref(),
             index_conds,

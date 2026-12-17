@@ -661,6 +661,8 @@ pub struct IntersectionShardCore {
     handle_maps_per_worker: HashMap<usize, MemAwareHandleMap<i64>>,
     num_partial_plans: usize,
     batch_size: usize,
+    has_global_index: bool,
+    partition_id_map: HashMap<i64, usize>,
     row_delta: i64,
     map_usage_delta: i64,
     mem_tracker: Option<Arc<Tracker>>,
@@ -672,11 +674,15 @@ impl IntersectionShardCore {
         num_partial_plans: usize,
         batch_size: usize,
         mem_tracker: Option<Arc<Tracker>>,
+        has_global_index: bool,
+        partition_id_map: HashMap<i64, usize>,
     ) -> Self {
         Self {
             handle_maps_per_worker: HashMap::new(),
             num_partial_plans,
             batch_size: batch_size.max(1),
+            has_global_index,
+            partition_id_map,
             row_delta: 0,
             map_usage_delta: 0,
             mem_tracker,
@@ -697,21 +703,57 @@ impl IntersectionShardCore {
     }
 
     /// Accumulates handles for one partition index (`par_tbl_idx`).
+    ///
+    /// When `has_global_index` is true, matches Go `index_merge_reader.go:1443-1454`:
+    /// - `Handle::Partition(ph)` whose `partition_id` exists in `partition_id_map` routes into
+    ///   that partition's bucket; otherwise falls through to the current task bucket (L1).
+    /// - Non-partition handles from local partial plans are wrapped with `task_partition_id`
+    ///   (returning an error if `task_partition_id` is missing instead of silently dropping rows).
     // go: intersectionProcessWorker.doIntersectionPerPartition L2 (sync core split across add_task and finish)
-    pub fn add_task(&mut self, par_tbl_idx: usize, handles: &[Handle]) -> Result<(), Error> {
-        let h_map = self
-            .handle_maps_per_worker
+    pub fn add_task(
+        &mut self,
+        par_tbl_idx: usize,
+        task_partition_id: Option<i64>,
+        handles: &[Handle],
+    ) -> Result<(), Error> {
+        self.handle_maps_per_worker
             .entry(par_tbl_idx)
             .or_insert_with(new_mem_aware_handle_map);
+        let mut bucket_idx = par_tbl_idx;
         let mut map_delta: i64 = 0;
         let mut row_delta: i64 = 0;
         for h in handles {
-            if let Some(&cnt) = h_map.get(h) {
-                let _ = h_map.set(h, cnt + 1);
+            let owned_h: Option<Handle> = if self.has_global_index {
+                match h {
+                    Handle::Partition(ph) => {
+                        if let Some(&v) = self.partition_id_map.get(&ph.partition_id) {
+                            bucket_idx = v;
+                        }
+                        None
+                    }
+                    _ => {
+                        let pid = task_partition_id.ok_or_else(|| {
+                            Error::plain(
+                                "IntersectionShardCore::add_task: missing partition table ID for local handle with global index",
+                            )
+                        })?;
+                        Some(Handle::Partition(new_partition_handle(pid, h.clone())))
+                    }
+                }
+            } else {
+                None
+            };
+            let key = owned_h.as_ref().unwrap_or(h);
+            let h_map = self
+                .handle_maps_per_worker
+                .entry(bucket_idx)
+                .or_insert_with(new_mem_aware_handle_map);
+            if let Some(&cnt) = h_map.get(key) {
+                let _ = h_map.set(key, cnt + 1);
             } else {
                 map_delta = map_delta
-                    .saturating_add(h_map.set(h, 1))
-                    .saturating_add(h.extra_mem_size() as i64);
+                    .saturating_add(h_map.set(key, 1))
+                    .saturating_add(key.extra_mem_size() as i64);
                 row_delta += 1;
             }
         }
@@ -1108,12 +1150,12 @@ mod tests {
         assert!(union_core.is_done());
 
         // Intersection shard across 2 partial plans + limit collector.
-        let mut shard = IntersectionShardCore::new(2, 2, None);
+        let mut shard = IntersectionShardCore::new(2, 2, None, false, HashMap::new());
         shard
-            .add_task(0, &[int_handle(1), int_handle(2), int_handle(3)])
+            .add_task(0, None, &[int_handle(1), int_handle(2), int_handle(3)])
             .unwrap();
         shard
-            .add_task(0, &[int_handle(2), int_handle(3), int_handle(4)])
+            .add_task(0, None, &[int_handle(2), int_handle(3), int_handle(4)])
             .unwrap();
         let batches = shard.finish().unwrap();
         let mut got: Vec<i64> = batches
@@ -1144,5 +1186,54 @@ mod tests {
             lim.apply(vec![int_handle(4)]),
             IntersectionLimitOutcome::LimitReached
         ));
+    }
+
+    #[test]
+    fn intersection_shard_global_index_routing_and_missing_pid_error() {
+        let mut pid_map = HashMap::new();
+        pid_map.insert(101i64, 0usize);
+        pid_map.insert(102i64, 1usize);
+
+        // 1. Global partial plan emits Handle::Partition across pids 101 & 102 (plus an unmapped
+        //    pid 999 which falls through to the task's own bucket per Go L1, count=1 < 2 so excluded);
+        //    local partial plan emits plain int handles per partition with task_partition_id.
+        let mut shard = IntersectionShardCore::new(2, 4, None, true, pid_map.clone());
+        shard
+            .add_task(
+                0,
+                None,
+                &[
+                    Handle::Partition(new_partition_handle(101, int_handle(10))),
+                    Handle::Partition(new_partition_handle(102, int_handle(20))),
+                    Handle::Partition(new_partition_handle(999, int_handle(99))),
+                ],
+            )
+            .unwrap();
+        shard
+            .add_task(0, Some(101), &[int_handle(10), int_handle(11)])
+            .unwrap();
+        shard
+            .add_task(1, Some(102), &[int_handle(20), int_handle(21)])
+            .unwrap();
+        let batches = shard.finish().unwrap();
+        let mut got: Vec<(usize, i64, i64)> = batches
+            .into_iter()
+            .flat_map(|(par_idx, hs)| {
+                hs.into_iter().map(move |h| match h {
+                    Handle::Partition(ph) => (par_idx, ph.partition_id, ph.handle.int_value()),
+                    other => panic!("expected PartitionHandle, got {other:?}"),
+                })
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![(0, 101, 10), (1, 102, 20)]);
+
+        // 2. Missing task_partition_id for a non-partition handle returns an explicit error.
+        let mut shard_err = IntersectionShardCore::new(2, 4, None, true, pid_map);
+        let err = shard_err.add_task(0, None, &[int_handle(1)]).unwrap_err();
+        assert!(
+            err.to_string().contains("missing partition table ID"),
+            "unexpected error: {err}"
+        );
     }
 }

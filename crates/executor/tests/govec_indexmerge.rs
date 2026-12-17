@@ -335,7 +335,7 @@ fn int_col(id: i64, index: isize) -> Arc<Column> {
     })
 }
 
-fn make_table_info(table_id: i64) -> Arc<TableInfo> {
+fn make_table_info(table_id: i64, global_ia: bool) -> Arc<TableInfo> {
     let mut pk_ft = new_field_type(TypeLonglong);
     pk_ft.set_flag(PriKeyFlag);
     let c1 = Arc::new(ColumnInfo {
@@ -380,6 +380,7 @@ fn make_table_info(table_id: i64) -> Arc<TableInfo> {
             length: -1,
             ..IndexColumn::default()
         }]),
+        global: global_ia,
         state: StatePublic,
         ..IndexInfo::default()
     });
@@ -478,9 +479,10 @@ impl PhysicalTable for MockPartition {
 
 async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
     let n: i64 = if spec.dataset == "big1250" { 1250 } else { 60 };
-    let is_part = spec.dataset == "part60";
+    let is_global_part = spec.dataset == "partglobal60";
+    let is_part = spec.dataset == "part60" || is_global_part;
     let base_tid: i64 = 500;
-    let tbl_info = make_table_info(base_tid);
+    let tbl_info = make_table_info(base_tid, is_global_part);
     let tbl = mock_table_from_meta(Arc::clone(&tbl_info)).unwrap();
 
     let vars = SessionVars::new(Box::new(Acc));
@@ -583,29 +585,44 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
             p0_ids.reverse();
             p1_ids.reverse();
         }
-        let encode_partial = |kind: &str, ids: &[i64]| -> Vec<Vec<i64>> {
+        let encode_partial = |kind: &str, ids: &[i64], is_global_col: bool| -> Vec<Vec<i64>> {
+            let emit_pid = need_part_hdl || is_global_col;
             ids.iter()
                 .map(|&id| {
                     if kind == "pk" {
-                        if need_part_hdl {
-                            vec![id, pid]
-                        } else {
-                            vec![id]
-                        }
+                        if emit_pid { vec![id, pid] } else { vec![id] }
                     } else if order_by_in_merge {
-                        if need_part_hdl {
+                        if emit_pid {
                             vec![id, id, pid]
                         } else {
                             vec![id, id]
                         }
+                    } else if emit_pid {
+                        vec![id, pid]
                     } else {
                         vec![id]
                     }
                 })
                 .collect()
         };
-        partial_rows.insert((2, pid), encode_partial(&spec.p0_kind, &p0_ids));
-        partial_rows.insert((3, pid), encode_partial(&spec.p1_kind, &p1_ids));
+        if is_global_part && spec.p0_kind == "ia" {
+            // Global index `ia` is ONLY stored under base_tid (not under partition IDs);
+            // scanning per-partition returns empty and fails the test.
+            partial_rows
+                .entry((2, base_tid))
+                .or_default()
+                .extend(encode_partial(&spec.p0_kind, &p0_ids, true));
+        } else {
+            partial_rows.insert((2, pid), encode_partial(&spec.p0_kind, &p0_ids, false));
+        }
+        if is_global_part && spec.p1_kind == "ia" {
+            partial_rows
+                .entry((3, base_tid))
+                .or_default()
+                .extend(encode_partial(&spec.p1_kind, &p1_ids, true));
+        } else {
+            partial_rows.insert((3, pid), encode_partial(&spec.p1_kind, &p1_ids, false));
+        }
     }
 
     let partial_rows = Arc::new(partial_rows);
@@ -735,8 +752,9 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
                     ..PhysicalIndexScan::default()
                 };
                 is.set_id(plan_id);
+                let idx_has_pid = need_part_hdl || idx.global;
                 let mut is_cols = vec![int_col(1, 0)];
-                if need_part_hdl {
+                if idx_has_pid {
                     is_cols.push(int_col(tidb_model::ExtraPhysTblID as i64, 1));
                 }
                 is.set_schema(new_schema(is_cols));
@@ -745,7 +763,7 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
                     ..StatsInfo::default()
                 })));
                 let mut dag = tipb::DagRequest::default();
-                if need_part_hdl {
+                if idx_has_pid {
                     dag.set_output_offsets(vec![0, 1]);
                 } else {
                     dag.set_output_offsets(vec![0]);
@@ -844,6 +862,10 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
     ];
     if is_part {
         exec.partition_table_mode = true;
+        if is_global_part {
+            exec.has_global_index = true;
+            exec.partition_id_map = active_parts.iter().map(|&(pid, _, _)| pid).collect();
+        }
         exec.pruned_partitions = pruned_partitions;
     }
     exec.select_result_hook = hook;
