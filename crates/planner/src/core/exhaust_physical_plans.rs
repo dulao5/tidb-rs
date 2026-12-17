@@ -1878,12 +1878,20 @@ fn construct_inner_proj(
     Arc::new(physical_proj)
 }
 
-// glue: stub of constructInnerUnionScan, blocked-by:D09.8 (the union scan operator, LogicalUnionScan / PhysicalUnionScan, is not ported; the index join inner pattern never holds one)
+/// constructInnerUnionScan: the `PhysicalUnionScan` over an index join's inner reader when the
+/// inner pattern holds a `LogicalUnionScan` (exhaust_physical_plans.go:1140-1141, 1190-1201).
+/// Go builds a `LogicalUnionScan` only in `buildDataSource` (logical_plan_builder.go:5436-5438)
+/// for a table the transaction wrote, a local temporary table or a cached table. The first is
+/// the write path (a transaction that wrote is not on the new stack, `session::get_plan_ctx`);
+/// local temporary tables (created only by this session's DDL, never in the shared InfoSchema)
+/// and cached tables are D06.4 part 2, where `build_data_source` stops today. So no inner
+/// pattern holds a union scan until that part lands.
+// glue: stub of constructInnerUnionScan, blocked-by:D06.4 (part 2: the union scan of cached and local temporary tables; the inner pattern never holds a LogicalUnionScan before it)
 #[allow(dead_code)]
 fn construct_inner_union_scan() -> Result<PhysicalPlanRef, Error> {
     Err(blocked(
-        "D09.8",
-        "constructInnerUnionScan: the union scan operator is not ported",
+        "D06.4",
+        "constructInnerUnionScan: the union scan of a cached or local temporary table (part 2)",
     ))
 }
 

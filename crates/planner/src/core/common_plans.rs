@@ -1333,9 +1333,19 @@ impl Explain {
 
         if self.analyze && self.format == ExplainFormatTrueCardCost {
             // true_card_cost mode is used to calibrate the cost model.
-            // glue: stub of Explain.RenderResult's true_card_cost cost calibration, blocked-by:D10.5 (getPlanCost with the true cardinality and the cost trace warnings; later slice VS-Explain-Misc)
+            // Go recalculates the cost of the executed plan (common_plans.go:931-969:
+            // getPlanCost with CostFlagRecalculate | CostFlagUseTrueCardinality | CostFlagTrace,
+            // which reads the actual rows of the runtime stats and rewrites the plan's cost
+            // memo, then the "cost formula" / "factor costs" / "factor weights" warnings). The
+            // cost functions and flags are ported (D10.5); what is missing is the EXPLAIN
+            // ANALYZE side: these static columns are rendered before the target plan runs
+            // (`ExplainRendered::finish` fills the runtime ones), and the shared plan must not be
+            // written by the executor (CLAUDE.md rule 9), so the recalculation needs the
+            // post-execution rendering of the EXPLAIN ANALYZE executor (D12.12, the later slice
+            // VS-Explain-Misc), like the memory debug mode below.
+            // glue: stub of Explain.RenderResult's true_card_cost cost calibration, blocked-by:D12.12 (EXPLAIN ANALYZE: recalculating the executed plan's cost with the true cardinality after it ran, and the cost trace warnings; later slice VS-Explain-Misc)
             return Err(blocked(
-                "D10.5",
+                "D12.12",
                 "EXPLAIN ANALYZE FORMAT='true_card_cost' (recalculating the plan cost with the true cardinality, cost calibration)",
             ));
         }

@@ -2620,7 +2620,7 @@ fn explain_analyze_end_to_end() {
         "EXPLAIN ANALYZE FORMAT = 'true_card_cost' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5",
     )
     .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D10.5"), "{err}");
+    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
     let (_, rows) = run_text(&mut s, "SELECT c FROM sbtest1 WHERE id = 3").unwrap();
     assert_eq!(rows, texts(&[&["c3"]]));
 }

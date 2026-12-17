@@ -324,7 +324,7 @@ fn build_is() -> Arc<MockIs> {
                 "root",
                 None,
             ),
-            // View with unported inner feature (SELECT ... FOR UPDATE -> blocked-by:D09.14).
+            // View with an inner locking read (SELECT ... FOR UPDATE -> blocked-by:X, the write path).
             make_view(
                 34,
                 "v_for_update",
@@ -621,9 +621,9 @@ fn view_errors_recursive_broken_mismatch_and_unported_boundary() {
     assert_eq!(names[0].col_name.l, "a");
     assert_eq!(p.tp(), "CTEFullScan");
 
-    // Unported inner feature (FOR UPDATE -> D09.14) must stay blocked-by:D09.14, not ErrViewInvalid.
+    // An inner locking read (FOR UPDATE, the write path X) must stay blocked-by:X, not ErrViewInvalid.
     let err = plan_sql(None, "SELECT * FROM v_for_update", false, None).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D09.14"), "{err}");
+    assert_eq!(blocked_by(&err), Some("X"), "{err}");
 }
 
 #[test]

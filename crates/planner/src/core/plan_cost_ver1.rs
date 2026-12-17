@@ -4,7 +4,8 @@
 //! non-default path; `getPlanCost` returns a boundary error for it, `plan_cost_ver2.rs`).
 //! This file holds the helpers of `plan_cost_ver1.go` that the cost model v2 calls
 //! (`hasCostFlag`, `getOperatorActRows`, `getCardinality`, the model version constants) and
-//! the stub the point get executor calls. The FMA sites of the file (mapping rule `M-FMA`)
+//! the row size of the point gets that the executors' closest-adaptive replica read adjuster
+//! uses (`GetAvgRowSize`, executor/point_get.go:97-98, builder.go:5591-5592). The FMA sites of the file (mapping rule `M-FMA`)
 //! are all in the v1 formulas; none is in the functions ported here
 //! (`specs/D10.5-cost-model/spec.md` §5).
 
@@ -13,14 +14,15 @@
 
 use std::sync::Arc;
 
-use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::gostd::math;
+use tidb_base::kv::TiKV;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_statistics::HistColl;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
-use crate::cardinality::row_size::get_avg_row_size_with_vars;
+use crate::cardinality::row_size::{
+    get_avg_row_size_with_vars, get_index_avg_row_size, get_table_avg_row_size,
+};
 use crate::core::physical_plans::{
     PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
     PhysicalTableScan,
@@ -39,27 +41,51 @@ pub fn has_cost_flag(cost_flag: u64, flag: u64) -> bool {
     (cost_flag & flag) > 0
 }
 
-impl PointGetPlan {
-    /// `GetAvgRowSize` (`plan_cost_ver1.go`, D10.5): the row size estimate of the
-    /// closest-adaptive replica read adjuster (cardinality of the accessed columns).
-    // glue: stub of PointGetPlan.GetAvgRowSize, blocked-by:D10.5 (row size of a point get for tidb_replica_read=closest-adaptive)
-    pub fn get_avg_row_size(&self) -> Result<f64, Error> {
-        Err(blocked(
-            "D10.5",
-            "the row size of a point get (tidb_replica_read=closest-adaptive)",
-        ))
-    }
+/// `p.StatsInfo().HistColl` of a point get. Intentional, as `get_net_data_size` below: a missing
+/// statistics collection is an empty `HistColl` instead of Go's nil dereference (unreachable
+/// for a planned point get, whose statistics are the data source's table statistics).
+// glue: HistColl of a point get's StatsInfo (Go dereferences the pointers)
+fn point_get_hist_coll(p: &dyn PhysicalPlan) -> Arc<HistColl> {
+    p.stats_info()
+        .and_then(|s| s.hist_coll.clone())
+        .unwrap_or_default()
 }
 
 impl BatchPointGetPlan {
-    /// `GetAvgRowSize` (`plan_cost_ver1.go`, D10.5): the row size estimate of the
-    /// closest-adaptive replica read adjuster (cardinality of the accessed columns).
-    // glue: stub of BatchPointGetPlan.GetAvgRowSize, blocked-by:D10.5 (row size of a batch point get for tidb_replica_read=closest-adaptive)
-    pub fn get_avg_row_size(&self) -> Result<f64, Error> {
-        Err(blocked(
-            "D10.5",
-            "the row size of a batch point get (tidb_replica_read=closest-adaptive)",
-        ))
+    /// GetAvgRowSize return the average row size.
+    ///
+    /// Go reads the session variables through `p.SCtx()`; the executor builder passes them
+    /// (M-CTX). An empty `accessCols` is Go's nil (as in `GetPlanCostVer2`).
+    // go: BatchPointGetPlan.GetAvgRowSize L1 [M-CTX]
+    pub fn get_avg_row_size(&self, vars: &SessionVars) -> f64 {
+        let cols = &self.access_cols;
+        if cols.is_empty() {
+            return 0.0; // the cost of BatchGet generated in fast plan optimization is always 0
+        }
+        let coll = point_get_hist_coll(self);
+        match &self.index_info {
+            None => get_table_avg_row_size(vars, &coll, cols, TiKV, true),
+            Some(index_info) => get_index_avg_row_size(vars, &coll, cols, index_info.unique),
+        }
+    }
+}
+
+impl PointGetPlan {
+    /// GetAvgRowSize return the average row size.
+    ///
+    /// As the batch point get's: the session variables are passed (M-CTX), an empty
+    /// `accessCols` is Go's nil.
+    // go: PointGetPlan.GetAvgRowSize L1 [M-CTX]
+    pub fn get_avg_row_size(&self, vars: &SessionVars) -> f64 {
+        let cols = &self.access_cols;
+        if cols.is_empty() {
+            return 0.0; // the cost of PointGet generated in fast plan optimization is always 0
+        }
+        let coll = point_get_hist_coll(self);
+        match &self.index_info {
+            None => get_table_avg_row_size(vars, &coll, cols, TiKV, true),
+            Some(index_info) => get_index_avg_row_size(vars, &coll, cols, index_info.unique),
+        }
     }
 }
 

@@ -180,25 +180,19 @@ impl ExecutorBuilder {
         if sctx.get_session_vars().is_replica_read_closest_adaptive()
             || sctx.get_session_vars().get_replica_read() == kvopt::ReplicaReadClosestAdaptive
         {
-            match p.get_avg_row_size() {
-                Ok(avg_row_size) => {
-                    snapshot.set_option(
-                        kvopt::ReplicaReadAdjuster,
-                        Box::new(new_replica_read_adjuster(sctx, avg_row_size)),
-                    );
-                }
-                Err(err) if tidb_base::blocked::blocked_by(&err) == Some("D10.5") => {
-                    // Intentional go-gap (`specs/D07.1-store/client-go-parity.md` §3.1.4 item 2):
-                    // `D10.5` row-size estimation is not ported for `PointGetPlan` yet; Go maps
-                    // adjuster-less `closest-adaptive` requests to unlabeled `Mixed`, whereas
-                    // `tidb-rs` routes them to `Leader` (routing-only difference; identical results).
-                    snapshot.set_option(kvopt::ReplicaRead, Box::new(kvopt::ReplicaReadLeader));
-                }
-                Err(err) => {
-                    self.err = Some(err);
-                    return None;
-                }
-            }
+            snapshot.set_option(
+                kvopt::ReplicaReadAdjuster,
+                Box::new(new_replica_read_adjuster(
+                    sctx,
+                    p.get_avg_row_size(sctx.get_session_vars()),
+                )),
+            );
+            // Intentional go-gap (`specs/D07.1-store/client-go-parity.md` §3.1.4 item 2): the
+            // snapshot does not apply `ReplicaReadAdjuster` yet (the store driver's
+            // `tikvSnapshot.SetOption` accepts it without effect), so the read goes to the
+            // leader instead of the adjuster's per-request Leader / zone-labelled Mixed choice
+            // (routing only, identical results). `init` keeps this choice.
+            snapshot.set_option(kvopt::ReplicaRead, Box::new(kvopt::ReplicaReadLeader));
         }
         if e.runtime_stats().is_some() {
             let snap_stats = Arc::new(SnapshotRuntimeStats::new());
@@ -443,10 +437,10 @@ impl PointGetExecutor {
         if let Some(snapshot) = &self.snapshot {
             let sess_vars = sctx.get_session_vars();
             let mut replica_read_type = sess_vars.get_replica_read();
-            if (sess_vars.is_replica_read_closest_adaptive()
-                || replica_read_type == kvopt::ReplicaReadClosestAdaptive)
-                && let Err(err) = p.get_avg_row_size()
-                && tidb_base::blocked::blocked_by(&err) == Some("D10.5")
+            // The go-gap of `build_point_get`: the snapshot does not apply the closest-adaptive
+            // `ReplicaReadAdjuster` yet, so closest-adaptive reads go to the leader.
+            if sess_vars.is_replica_read_closest_adaptive()
+                || replica_read_type == kvopt::ReplicaReadClosestAdaptive
             {
                 replica_read_type = kvopt::ReplicaReadLeader;
             }

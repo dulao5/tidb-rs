@@ -111,8 +111,8 @@ impl ExecutorBuilder {
     ///   the statement context (Go makes the executor first; making it has no effect a
     ///   failed build can observe);
     /// - `e.Ctx().Txn(false)` of `Open` is read here, at the end of the build (N2);
-    /// - `GetAvgRowSize` of the closest-adaptive replica read is D10.5: the read goes to
-    ///   the leader, as the point get's does.
+    /// - the closest-adaptive replica read sets Go's `ReplicaReadAdjuster`, which the
+    ///   snapshot does not apply yet: the read goes to the leader, as the point get's does.
     // go: pkg/executor/builder.go executorBuilder.buildBatchPointGet L2 (the pruned values are returned, not written into the shared plan, N1; the snapshot is taken before the executor is made; Txn(false) is read at build, N2)
     pub async fn build_batch_point_get(
         &mut self,
@@ -199,25 +199,17 @@ impl ExecutorBuilder {
         if sctx.get_session_vars().is_replica_read_closest_adaptive()
             || sctx.get_session_vars().get_replica_read() == kvopt::ReplicaReadClosestAdaptive
         {
-            match plan.get_avg_row_size() {
-                Ok(avg_row_size) => {
-                    snapshot.set_option(
-                        kvopt::ReplicaReadAdjuster,
-                        Box::new(new_replica_read_adjuster(sctx, avg_row_size)),
-                    );
-                }
-                Err(err) if tidb_base::blocked::blocked_by(&err) == Some("D10.5") => {
-                    // As the point get's (`specs/D07.1-store/client-go-parity.md` §3.1.4
-                    // item 2): without the D10.5 row size Go's adjuster-less
-                    // closest-adaptive read is unlabeled `Mixed`; tidb-rs reads the leader
-                    // (routing only, the same results).
-                    snapshot.set_option(kvopt::ReplicaRead, Box::new(kvopt::ReplicaReadLeader));
-                }
-                Err(err) => {
-                    b.err = Some(err);
-                    return None;
-                }
-            }
+            snapshot.set_option(
+                kvopt::ReplicaReadAdjuster,
+                Box::new(new_replica_read_adjuster(
+                    sctx,
+                    plan.get_avg_row_size(sctx.get_session_vars()),
+                )),
+            );
+            // As the point get's go-gap (`specs/D07.1-store/client-go-parity.md` §3.1.4 item
+            // 2): the snapshot does not apply `ReplicaReadAdjuster` yet, so the closest-adaptive
+            // read goes to the leader (routing only, the same results).
+            snapshot.set_option(kvopt::ReplicaRead, Box::new(kvopt::ReplicaReadLeader));
         }
         if e.runtime_stats().is_some() {
             let snap_stats = Arc::new(SnapshotRuntimeStats::new());

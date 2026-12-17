@@ -5590,7 +5590,7 @@ pub async fn prepare_index_join_inner(
         });
     }
     // case *plannercore.PhysicalUnionScan: the plan does not exist yet (the planner stops at
-    // `constructInnerUnionScan`, blocked-by:D09.8); its builder is the
+    // `constructInnerUnionScan`, blocked-by:D06.4 part 2); its builder is the
     // `build_union_scan_for_index_join` stub.
     if let Some(v) = any.downcast_ref::<PhysicalProjection>() {
         let child = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await?;
@@ -5775,7 +5775,7 @@ fn copy_index_look_up_reader(e: &IndexLookUpExecutor) -> IndexLookUpExecutor {
 }
 
 /// buildUnionScanForIndexJoin: the inner side under a UnionScan (a dirty transaction, the
-/// write path). The planner stops before (`constructInnerUnionScan`, `blocked-by:D09.8`).
+/// write path). The planner stops before (`constructInnerUnionScan`, `blocked-by:D06.4`).
 // glue: stub of dataReaderBuilder.buildUnionScanForIndexJoin, blocked-by:X (the UnionScan of a dirty transaction: the write path, spec D12.7 §3)
 pub fn build_union_scan_for_index_join(v: &Plan) -> Error {
     let _ = v;

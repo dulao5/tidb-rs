@@ -34,14 +34,17 @@ fn round(x: f64) -> f64 {
 }
 
 /// GetIndexAvgRowSize computes average row size for a index scan.
-// go: GetIndexAvgRowSize L1
+///
+/// Go's `ctx` is used only for its session variables (M-CTX): the point get executors call
+/// this without a planning context.
+// go: GetIndexAvgRowSize L1 [M-CTX]
 pub fn get_index_avg_row_size(
-    ctx: &PlanCtx<'_>,
+    vars: &SessionVars,
     coll: &HistColl,
     cols: &[Arc<ExprColumn>],
     is_unique: bool,
 ) -> f64 {
-    let mut size = get_avg_row_size(ctx, coll, cols, true, true);
+    let mut size = get_avg_row_size_with_vars(vars, coll, cols, true, true);
     // tablePrefix(1) + tableID(8) + indexPrefix(2) + indexID(8)
     // Because the cols for index scan always contain the handle, so we don't add the rowID here.
     size += 19.0;
@@ -53,15 +56,17 @@ pub fn get_index_avg_row_size(
 }
 
 /// GetTableAvgRowSize computes average row size for a table scan, exclude the index key-value pairs.
-// go: GetTableAvgRowSize L1
+///
+/// Go's `ctx` is used only for its session variables (M-CTX), as in `get_index_avg_row_size`.
+// go: GetTableAvgRowSize L1 [M-CTX]
 pub fn get_table_avg_row_size(
-    ctx: &PlanCtx<'_>,
+    vars: &SessionVars,
     coll: &HistColl,
     cols: &[Arc<ExprColumn>],
     store_type: StoreType,
     handle_in_cols: bool,
 ) -> f64 {
-    let mut size = get_avg_row_size(ctx, coll, cols, false, true);
+    let mut size = get_avg_row_size_with_vars(vars, coll, cols, false, true);
     if store_type == TiKV {
         size += RecordRowKeyLen as f64;
         // The `cols` for TiKV always contain the row_id, so prefix row size subtract its length.

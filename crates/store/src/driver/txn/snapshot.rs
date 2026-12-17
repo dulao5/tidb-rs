@@ -314,9 +314,11 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             ));
         }
         o::ReplicaReadAdjuster => {
-            // TODO(D10.5): wire `ReplicaReadAdjuster` into snapshot `ReplicaRead` /
-            // `MatchStoreLabels` (mirroring Go `txnkv.ReplicaReadAdjuster` -> `KVSnapshot`)
-            // once `D10.5` lands PointGet/BatchGet row-size estimation.
+            // TODO: wire `ReplicaReadAdjuster` into snapshot `ReplicaRead` /
+            // `MatchStoreLabels` (mirroring Go `txnkv.ReplicaReadAdjuster` -> `KVSnapshot`);
+            // the PointGet / BatchGet executors already pass the adjuster with the
+            // row size (`GetAvgRowSize`) and route closest-adaptive reads to the leader until
+            // then (client-go-parity §3.1.4 item 2).
         }
         o::ScanBatchSize => {
             let size = assert_type::<isize>(val, "ScanBatchSize");
@@ -347,8 +349,8 @@ impl Snapshot for TikvSnapshot {
     /// `Option<Arc<SnapshotRuntimeStats>>` (`None` is Go's nil), `Vec<metapb::StoreLabel>`,
     /// `Vec<u8>`, `Arc<ResourceGroupTagBuilder>` / `Option<Arc<ResourceGroupTagBuilder>>`,
     /// `String`, `Arc<dyn SnapshotInterceptor>`, `Duration`. The RPC interceptor has no Rust
-    /// type yet, and snapshot `ReplicaReadAdjuster` wiring awaits `D10.5` PointGet/BatchGet
-    /// row-size estimation: those two are accepted and not applied.
+    /// type yet, and the snapshot `ReplicaReadAdjuster` (passed by the PointGet / BatchGet
+    /// executors) is not wired into the client: those two are accepted and not applied.
     // go: tikvSnapshot.SetOption L1
     fn set_option(&self, opt: isize, val: OptionValue) {
         if opt == tidb_kv::option::SnapInterceptor {

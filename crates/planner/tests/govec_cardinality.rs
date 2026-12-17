@@ -721,13 +721,13 @@ fn row_size_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Value {
             ctx, &coll, &expr_cols, is_key, is_scan
         )),
         fo(card::get_index_avg_row_size(
-            ctx,
+            ctx.vars,
             &coll,
             &expr_cols,
             b(&p[9])
         )),
         fo(card::get_table_avg_row_size(
-            ctx,
+            ctx.vars,
             &coll,
             &expr_cols,
             st,
