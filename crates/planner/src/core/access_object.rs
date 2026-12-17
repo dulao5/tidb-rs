@@ -8,9 +8,8 @@
 //!   implementation is its `to_string`, and of `DynamicPartitionAccessObject` (a Stringer
 //!   only) its `Display` (`M-NAME`).
 //! - Go's nil `*tipb.ExplainOperator` is `None`.
-//! - Partitioned tables stop in the plan builder (`blocked-by:D09.12`): the dynamic pruning
-//!   access object (`getDynamicAccessPartition`) returns a blocked error where Go would run
-//!   `PartitionPruning`, so `PhysicalTableReader.accessObject` returns a `Result`.
+//! - Dynamic partition pruning access objects (`getDynamicAccessPartition`) run
+//!   `PartitionPruning` (D09.12), so `PhysicalTableReader.accessObject` returns a `Result`.
 //! - `PhysicalTableScan.AnnIndexExtra` (vector indexes) and
 //!   `PhysicalTableReader.TableScanAndPartitionInfos` (MPP) are not carried (D10.1 spec §3):
 //!   their branches see Go's nil / empty value.
@@ -368,9 +367,9 @@ impl PointGetPlan {
 impl BatchPointGetPlan {
     /// AccessObject implements physicalScan interface.
     ///
-    /// Go indexes `p.TblInfo.Partition.Definitions` (a nil partition info panics); a batch
-    /// point get of a partitioned table stops before it is built (D09.12), so its
-    /// `PartitionIdxs` are empty here.
+    /// Go indexes `p.TblInfo.Partition.Definitions` when `p.PartitionIdxs` is non-empty
+    /// (populated by `BatchPointGetPlan::prune_partitions_and_values` for local partitioned
+    /// plans; left empty for global indexes).
     // go: BatchPointGetPlan.AccessObject L1
     pub fn access_object(&self) -> Box<dyn AccessObject> {
         let mut res = ScanAccessObject {

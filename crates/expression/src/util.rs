@@ -2843,3 +2843,13 @@ impl SQLDigestTextRetriever {
         Ok(())
     }
 }
+
+/// Reports whether `func_name` is in Go's `expression.CompareOpMap` (`pkg/expression/util.go:791-800`):
+/// `<`, `>=`, `>`, `<=`, `=`, `!=`, `<=>`, `in`.
+// glue: Go package-level map expression.CompareOpMap (pkg/expression/util.go:791-800)
+pub fn is_compare_op(func_name: &str) -> bool {
+    matches!(
+        func_name,
+        ast::LT | ast::GE | ast::GT | ast::LE | ast::EQ | ast::NE | ast::NullEQ | ast::In
+    )
+}

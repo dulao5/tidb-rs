@@ -49,11 +49,9 @@ use tidb_types::field_name::NameSlice;
 
 /// The records answered by each boundary stub, and Go's outcome for them.
 ///
-/// - D09.12: global unique index on a partitioned table (guarded pre-`open()`);
 /// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
 ///   get, a batch point get, or a `TableDual`.
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
-    ("D09.12", "Point_Get", 5),
     ("D10.9", "Batch_Point_Get", 23),
     ("D10.9", "Point_Get", 39),
     ("D10.9", "TableDual", 2),

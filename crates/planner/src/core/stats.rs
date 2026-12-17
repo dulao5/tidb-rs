@@ -24,7 +24,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::kv;
 use tidb_base::mysql::has_unsigned_flag;
 use tidb_expression::util::{eliminate_no_precision_loss_cast, push_down_not};
@@ -164,7 +163,7 @@ pub fn derive_stats4_data_source(
         ds.pushed_down_conds[i] = eliminate_no_precision_loss_cast(&*ctx.expr_ctx, &e)
             .expect("runtime error: invalid memory address or nil pointer dereference");
     }
-    check_partial_indexes(ds)?;
+    ds.check_partial_indexes(ctx);
     let aliases = PathAliases::path_aliases_of(ds)?;
     // Index pruning is now done earlier in CollectPredicateColumnsPoint to avoid loading stats for pruned indexes.
     // Fill index paths for all paths.
@@ -201,29 +200,6 @@ pub fn derive_stats4_data_source(
     }
 
     Ok(Arc::clone(ds_stats(ds)))
-}
-
-/// `DataSource.CheckPartialIndexes` (`logical_datasource.go`): partial indexes (indexes
-/// with a condition) are checked against the pushed down conditions. Without a partial
-/// index Go does nothing; partial indexes need `CheckPartialIndexByFilters` (the partial
-/// index condition parser), a boundary.
-// go: pkg/planner/core/operator/logicalop/logical_datasource.go DataSource.CheckPartialIndexes L2 (a partial index is a boundary: D10.2 part 2)
-fn check_partial_indexes(ds: &DataSource) -> Result<(), Error> {
-    for path in &ds.possible_access_paths {
-        // If there is no condition expression, it is not a partial index.
-        // So we skip it directly.
-        let Some(index) = &path.index else { continue };
-        if !index.has_condition() {
-            continue;
-        }
-        // glue: blocked-by:D10.2 (partial indexes: CheckPartialIndexByFilters, part 2 of this block)
-        return Err(blocked(
-            "D10.2",
-            "a partial index (CheckPartialIndexByFilters)",
-        ));
-    }
-    // 1. No partial index: we don't need to do anything.
-    Ok(())
 }
 
 /// `fillIndexPath`.
