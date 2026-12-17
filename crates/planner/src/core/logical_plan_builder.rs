@@ -8182,35 +8182,47 @@ impl<'ast> PlanBuilder<'ast> {
             MemTablePredicateExtractor, StatementsSummaryExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableColumns, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata,
-            TableStatementsSummary, TableStatementsSummaryHistory, TableStatistics, TableTables,
-            TableTiDBIndexes,
+            TableCharacterSets, TableCollationCharacterSetApplicability, TableCollations,
+            TableColumns, TableEngines, TableKeyColumn, TablePartitions, TableProfiling,
+            TableReferConst, TableSchemata, TableStatementsSummary, TableStatementsSummaryHistory,
+            TableStatistics, TableTables, TableTiDBIndexes, TableVariablesInfo,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
-        let extractor_opt: Option<Box<dyn MemTablePredicateExtractor>> =
+        let (allow_mem_table, extractor_opt): (bool, Option<Box<dyn MemTablePredicateExtractor>>) =
             if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
                 match up_tbl.as_str() {
                     TableStatementsSummary | TableStatementsSummaryHistory => {
-                        Some(Box::new(StatementsSummaryExtractor::default()))
+                        (true, Some(Box::new(StatementsSummaryExtractor::default())))
                     }
-                    TableColumns => Some(Box::new(InfoSchemaColumnsExtractor::new())),
-                    TableTables => Some(Box::new(InfoSchemaTablesExtractor::new())),
-                    TablePartitions => Some(Box::new(InfoSchemaPartitionsExtractor::new())),
-                    TableStatistics => Some(Box::new(InfoSchemaStatisticsExtractor::new())),
-                    TableSchemata => Some(Box::new(InfoSchemaSchemataExtractor::new())),
-                    TableReferConst => Some(Box::new(InfoSchemaReferConstExtractor::new())),
-                    TableTiDBIndexes => Some(Box::new(InfoSchemaIndexesExtractor::new())),
-                    TableKeyColumn => Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
-                    _ => None,
+                    TableColumns => (true, Some(Box::new(InfoSchemaColumnsExtractor::new()))),
+                    TableTables => (true, Some(Box::new(InfoSchemaTablesExtractor::new()))),
+                    TablePartitions => (true, Some(Box::new(InfoSchemaPartitionsExtractor::new()))),
+                    TableStatistics => (true, Some(Box::new(InfoSchemaStatisticsExtractor::new()))),
+                    TableSchemata => (true, Some(Box::new(InfoSchemaSchemataExtractor::new()))),
+                    TableReferConst => (true, Some(Box::new(InfoSchemaReferConstExtractor::new()))),
+                    TableTiDBIndexes => (true, Some(Box::new(InfoSchemaIndexesExtractor::new()))),
+                    TableKeyColumn => (
+                        true,
+                        Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
+                    ),
+                    // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1).
+                    TableEngines
+                    | TableCharacterSets
+                    | TableCollations
+                    | TableCollationCharacterSetApplicability
+                    | TableProfiling
+                    | TableVariablesInfo => (true, None),
+                    _ => (false, None),
                 }
             } else {
-                None
+                (false, None)
             };
-        let Some(extractor) = extractor_opt else {
-            // glue: blocked-by:D10.11 (memory tables other than statements summary + core 8 IS tables: buildMemTable)
+        if !allow_mem_table {
+            // glue: blocked-by:D10.11 (memory tables other than statements summary + core 8 IS + SM1 tables: buildMemTable)
             return Err(blocked("D10.11", "a memory table (buildMemTable)"));
-        };
+        }
 
         // We can use the `TableInfo.Columns` directly because the memory table has
         // a stable schema and there is no online DDL on the memory table.
@@ -8265,7 +8277,7 @@ impl<'ast> PlanBuilder<'ast> {
         );
         p.sp.set_schema(Some(schema));
         p.sp.set_output_names(names);
-        p.extractor = Some(extractor);
+        p.extractor = extractor_opt;
         Ok(ctx.arena.alloc(Box::new(p)))
     }
 

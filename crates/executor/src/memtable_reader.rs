@@ -20,16 +20,21 @@ use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
-    TableColumns, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata, TableStatistics,
-    TableTables, TableTiDBIndexes,
+    TableCharacterSets, TableCollationCharacterSetApplicability, TableCollations, TableColumns,
+    TableEngines, TableKeyColumn, TablePartitions, TableProfiling, TableReferConst, TableSchemata,
+    TableStatistics, TableTables, TableTiDBIndexes, TableVariablesInfo,
 };
+use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::physical_plans::PhysicalMemTable;
+use tidb_sessionctx::variable::varsutil::tidb_opt_on;
 
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
-use crate::infoschema_reader::{HugeMemTableRetriever, MemTableRetriever};
+use crate::infoschema_reader::{
+    HugeMemTableRetriever, MemTableRetriever, build_variables_info_rows,
+};
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
 };
@@ -57,7 +62,7 @@ pub struct MemTableReaderExec {
     // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
 }
 
-/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3`).
+/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`).
 // glue: dispatch table check in executorBuilder.buildMemTable
 fn is_ported_infoschema_table(table_name_o: &str) -> bool {
     matches!(
@@ -69,6 +74,12 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableTiDBIndexes
             | TableKeyColumn
             | TableReferConst
+            | TableEngines
+            | TableCharacterSets
+            | TableCollations
+            | TableCollationCharacterSetApplicability
+            | TableProfiling
+            | TableVariablesInfo
     )
 }
 
@@ -77,7 +88,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (8 core INFORMATION_SCHEMA tables and statements_summary implemented; remaining memory tables blocked-by:D12.13)
+// go: executorBuilder.buildMemTable L2 (statements_summary, core 8 IS tables, and SM1 static/session tables implemented; remaining memory tables blocked-by:D12.13)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,
@@ -111,12 +122,23 @@ pub async fn build_mem_table(
             .or_else(|| sctx.get_info_schema())
             .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
         let plan_ctx = sctx.get_plan_ctx();
+        let precomputed_rows = if v.table.name.o.as_str() == TableVariablesInfo {
+            Some(build_variables_info_rows(sctx.get_session_vars_mut()))
+        } else {
+            None
+        };
         let vars = sctx.get_session_vars();
         let time_zone = vars
             .time_zone
             .as_ref()
             .map(Arc::clone)
             .unwrap_or_else(tidb_base::gostd::time::local);
+        let (prof_val, prof_ok) = vars.get_system_var("profiling");
+        let profiling_enabled = prof_ok && tidb_opt_on(&prof_val);
+        let mem_tracker = new_tracker(v.id() as isize, -1);
+        if let Some(parent) = &vars.stmt_ctx().mem_tracker {
+            mem_tracker.attach_to(parent)?;
+        }
         let retriever = Retriever::MemTable(MemTableRetriever::new(
             Arc::clone(&v.table),
             v.columns.clone(),
@@ -126,6 +148,9 @@ pub async fn build_mem_table(
             vars.active_roles.clone(),
             plan_ctx.stats_handle,
             time_zone,
+            Some(mem_tracker),
+            profiling_enabled,
+            precomputed_rows,
         ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(

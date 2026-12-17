@@ -31,12 +31,15 @@ use tidb_expression::simple_rewriter::find_field_name_idx_by_col_name;
 use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
-    CatalogVal, PrimaryConstraint, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata,
-    TableStatistics, TableTables, TableTiDBIndexes, get_sharding_info,
+    CatalogVal, PrimaryConstraint, TableCharacterSets, TableCollationCharacterSetApplicability,
+    TableCollations, TableEngines, TableKeyColumn, TablePartitions, TableProfiling,
+    TableReferConst, TableSchemata, TableStatistics, TableTables, TableTiDBIndexes,
+    TableVariablesInfo, get_sharding_info,
 };
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
 use tidb_infoschema::util::misc::is_system_view;
+use tidb_memory::tracker::Tracker;
 use tidb_model::{
     ColumnInfo, DefaultValueRef, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal,
 };
@@ -64,16 +67,23 @@ use tidb_privilege::cache::priv_to_string;
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+use tidb_sessionctx::variable::{
+    TypeEnum, TypeFloat, TypeInt, TypeUnsigned, get_sys_vars,
+    global_system_variable_initial_value_for_store,
+};
 use tidb_statistics::handle::Handle as StatsHandle;
 use tidb_statistics::handle::cache::StatsTableRowCache;
 use tidb_types::binary_literal::BinaryLiteral;
+use tidb_types::collate::get_supported_collations;
 use tidb_types::datum::{
-    Datum, new_bytes_datum, new_int_datum, new_string_datum, new_time_datum, new_uint_datum,
+    Datum, estimated_mem_usage, new_bytes_datum, new_decimal_datum, new_int_datum,
+    new_string_datum, new_time_datum, new_uint_datum,
 };
 use tidb_types::etc::{is_string, is_type_fractionable, is_type_numeric, type_to_str};
 use tidb_types::field_name::FieldName;
 use tidb_types::field_type::UnspecifiedLength;
 use tidb_types::fsp::DefaultFsp;
+use tidb_types::mydecimal::MyDecimal;
 use tidb_types::time::{ZeroDatetimeStr, from_go_time, new_time};
 
 use crate::exec::ExecCtx;
@@ -110,6 +120,11 @@ pub(crate) struct MemTableRetriever {
     active_roles: Vec<RoleIdentity>,
     stats_handle: Option<Arc<StatsHandle>>,
     time_zone: Arc<Location>,
+    mem_tracker: Option<Arc<Tracker>>,
+    acc_mem_per_batch: i64,
+    acc_mem_record_cnt: usize,
+    profiling_enabled: bool,
+    precomputed_rows: Option<Vec<Vec<Datum>>>,
 }
 
 impl MemTableRetriever {
@@ -125,6 +140,9 @@ impl MemTableRetriever {
         active_roles: Vec<RoleIdentity>,
         stats_handle: Option<Arc<StatsHandle>>,
         time_zone: Arc<Location>,
+        mem_tracker: Option<Arc<Tracker>>,
+        profiling_enabled: bool,
+        precomputed_rows: Option<Vec<Vec<Datum>>>,
     ) -> Self {
         Self {
             table,
@@ -139,7 +157,29 @@ impl MemTableRetriever {
             active_roles,
             stats_handle,
             time_zone,
+            mem_tracker,
+            acc_mem_per_batch: 0,
+            acc_mem_record_cnt: 0,
+            profiling_enabled,
+            precomputed_rows,
         }
+    }
+
+    /// `memtableRetriever.recordMemoryConsume` (`infoschema_reader.go:270-282`).
+    // go: memtableRetriever.recordMemoryConsume L1
+    fn record_memory_consume(&mut self, data: &[Datum]) -> Result<(), Error> {
+        let Some(tracker) = &self.mem_tracker else {
+            return Ok(());
+        };
+        let size = estimated_mem_usage(data, 1);
+        self.acc_mem_per_batch += size;
+        self.acc_mem_record_cnt += 1;
+        if self.acc_mem_record_cnt >= 1024 {
+            tracker.consume(self.acc_mem_per_batch)?;
+            self.acc_mem_per_batch = 0;
+            self.acc_mem_record_cnt = 0;
+        }
+        Ok(())
     }
 
     /// Returns the process-wide `StatsTableRowCache` from `stats_handle`, or an empty fallback
@@ -165,7 +205,7 @@ impl MemTableRetriever {
     }
 
     /// `memtableRetriever.retrieve` (`infoschema_reader.go:111-268`).
-    // go: memtableRetriever.retrieve L2 (InfoSchema, stats handle, time zone, and privilege context are captured in build_mem_table, N2; IS2+IS3 tables dispatched here)
+    // go: memtableRetriever.retrieve L2 (InfoSchema, stats handle, time zone, profiling, variables_info, and privilege context are captured in build_mem_table, N2; IS2+IS3+SM1 tables dispatched here)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         if self.retrieved {
             return Ok(Vec::new());
@@ -179,11 +219,26 @@ impl MemTableRetriever {
                 TablePartitions => self.set_data_from_partitions().await?,
                 TableTiDBIndexes => self.set_data_from_indexes().await?,
                 TableKeyColumn => self.set_data_from_key_column_usage().await?,
+                TableEngines => self.set_data_from_engines()?,
+                TableCharacterSets => self.set_data_from_character_sets()?,
+                TableCollations => self.set_data_from_collations()?,
+                TableCollationCharacterSetApplicability => {
+                    self.data_for_collation_character_set_applicability()?
+                }
+                TableProfiling => self.set_data_for_pseudo_profiling()?,
+                TableVariablesInfo => self.set_data_for_variables_info()?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
                     )));
                 }
+            }
+            if let Some(tracker) = &self.mem_tracker
+                && self.acc_mem_per_batch > 0
+            {
+                tracker.consume(self.acc_mem_per_batch)?;
+                self.acc_mem_per_batch = 0;
+                self.acc_mem_record_cnt = 0;
             }
             self.initialized = true;
         }
@@ -198,6 +253,22 @@ impl MemTableRetriever {
         let slice = &self.rows[self.row_idx..self.row_idx + ret_count];
         self.row_idx += ret_count;
         Ok(adjust_columns(slice, &self.columns, &self.table))
+    }
+
+    /// `memtableRetriever.setDataForVariablesInfo` (`infoschema_reader.go:329-372`).
+    ///
+    /// Rows are materialized in [`crate::memtable_reader::build_mem_table`] via
+    /// [`build_variables_info_rows`] because `GetSessionOrGlobalSystemVar` requires
+    /// `&mut SessionVars` (N2). Rust outputs variables in deterministic `REGISTRY.vars`
+    /// registration order rather than Go's random map iteration order (`[M-MAPORDER]`).
+    // go: memtableRetriever.setDataForVariablesInfo L2 (rows materialized in build_mem_table because GetSessionOrGlobalSystemVar needs &mut SessionVars, N2; SEM disabled; deterministic REGISTRY order, M-MAPORDER)
+    fn set_data_for_variables_info(&mut self) -> Result<(), Error> {
+        let rows = self.precomputed_rows.take().unwrap_or_default();
+        for row in &rows {
+            self.record_memory_consume(row)?;
+        }
+        self.rows = rows;
+        Ok(())
     }
 
     /// `memtableRetriever.setDataFromSchemata` (`infoschema_reader.go:418-463`).
@@ -798,9 +869,7 @@ impl MemTableRetriever {
                 ""
             };
             let auto_inc_id = if has_auto_increment_column(table).0 {
-                // Read-only node has no write allocator: matches Go getAutoIncrementID
-                // (`infoschema_reader.go:303-307`) returning 0 when allocator Base() == 0.
-                new_int_datum(0)
+                new_int_datum(get_auto_increment_id(&self.is, table))
             } else {
                 Datum::default()
             };
@@ -1069,6 +1138,180 @@ impl MemTableRetriever {
         self.rows = rows;
         Ok(())
     }
+
+    /// `memtableRetriever.setDataFromEngines` (`infoschema_reader.go:1761-1774`).
+    // go: memtableRetriever.setDataFromEngines L1
+    fn set_data_from_engines(&mut self) -> Result<(), Error> {
+        let record = vec![
+            str_datum("InnoDB"),                                                     // ENGINE
+            str_datum("DEFAULT"),                                                    // SUPPORT
+            str_datum("Supports transactions, row-level locking, and foreign keys"), // COMMENT
+            str_datum("YES"),                                                        // TRANSACTIONS
+            str_datum("YES"),                                                        // XA
+            str_datum("YES"),                                                        // SAVEPOINTS
+        ];
+        self.record_memory_consume(&record)?;
+        self.rows = vec![record];
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromCharacterSets` (`infoschema_reader.go:1776-1785`).
+    // go: memtableRetriever.setDataFromCharacterSets L1
+    fn set_data_from_character_sets(&mut self) -> Result<(), Error> {
+        let charsets = gocharset::get_supported_charsets();
+        let mut rows = Vec::with_capacity(charsets.len());
+        for cs in charsets {
+            let record = vec![
+                str_datum(&cs.name),
+                str_datum(&cs.default_collation()),
+                str_datum(&cs.desc),
+                new_int_datum(cs.maxlen as i64),
+            ];
+            self.record_memory_consume(&record)?;
+            rows.push(record);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromCollations` (`infoschema_reader.go:1787-1801`).
+    // go: memtableRetriever.setDataFromCollations L1
+    fn set_data_from_collations(&mut self) -> Result<(), Error> {
+        let collations = get_supported_collations();
+        let mut rows = Vec::with_capacity(collations.len());
+        for coll in collations {
+            let is_default = if coll.is_default() { "Yes" } else { "" };
+            let record = vec![
+                str_datum(&coll.name),
+                str_datum(&coll.charset_name),
+                new_int_datum(coll.id as i64),
+                str_datum(is_default),
+                str_datum("Yes"),
+                new_int_datum(coll.sortlen as i64),
+                str_datum(&coll.pad_attribute),
+            ];
+            self.record_memory_consume(&record)?;
+            rows.push(record);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.dataForCollationCharacterSetApplicability` (`infoschema_reader.go:1803-1812`).
+    // go: memtableRetriever.dataForCollationCharacterSetApplicability L1
+    fn data_for_collation_character_set_applicability(&mut self) -> Result<(), Error> {
+        let collations = get_supported_collations();
+        let mut rows = Vec::with_capacity(collations.len());
+        for coll in collations {
+            let record = vec![str_datum(&coll.name), str_datum(&coll.charset_name)];
+            self.record_memory_consume(&record)?;
+            rows.push(record);
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataForPseudoProfiling` (`infoschema_reader.go:2688-2713`).
+    // go: memtableRetriever.setDataForPseudoProfiling L2 (profiling sysvar captured in build_mem_table, N2)
+    fn set_data_for_pseudo_profiling(&mut self) -> Result<(), Error> {
+        if self.profiling_enabled {
+            let mut dec_zero = MyDecimal::default();
+            dec_zero.from_int(0);
+            let row = vec![
+                new_int_datum(0),            // QUERY_ID
+                new_int_datum(0),            // SEQ
+                str_datum(""),               // STATE
+                new_decimal_datum(dec_zero), // DURATION
+                new_decimal_datum(dec_zero), // CPU_USER
+                new_decimal_datum(dec_zero), // CPU_SYSTEM
+                new_int_datum(0),            // CONTEXT_VOLUNTARY
+                new_int_datum(0),            // CONTEXT_INVOLUNTARY
+                new_int_datum(0),            // BLOCK_OPS_IN
+                new_int_datum(0),            // BLOCK_OPS_OUT
+                new_int_datum(0),            // MESSAGES_SENT
+                new_int_datum(0),            // MESSAGES_RECEIVED
+                new_int_datum(0),            // PAGE_FAULTS_MAJOR
+                new_int_datum(0),            // PAGE_FAULTS_MINOR
+                new_int_datum(0),            // SWAPS
+                str_datum(""),               // SOURCE_FUNCTION
+                str_datum(""),               // SOURCE_FILE
+                new_int_datum(0),            // SOURCE_LINE
+            ];
+            self.record_memory_consume(&row)?;
+            self.rows.push(row);
+        }
+        Ok(())
+    }
+}
+
+/// `getAutoIncrementID` (`infoschema_reader.go:284-309`).
+///
+/// Read-only `tidb-rs` nodes hold no active write `AUTO_INCREMENT` lease allocator; mirrors Go's
+/// uncached / unallocated branch (`!TableIsCached || alloc == nil || alloc.Base() == 0`) returning
+/// `0` (`specs/D12.13-infoschema-reader/spec.md` §3.4(6)).
+// go: getAutoIncrementID L2 (read-only node has no active auto_increment lease allocator; mirrors Go unallocated branch returning 0)
+fn get_auto_increment_id(is: &InfoSchemaRef, tbl_info: &TableInfo) -> i64 {
+    if !is.table_is_cached(tbl_info.id) {
+        return 0;
+    }
+    0
+}
+
+/// Materializes `INFORMATION_SCHEMA.VARIABLES_INFO` rows in [`crate::memtable_reader::build_mem_table`]
+/// while `&mut SessionVars` is available (N2).
+///
+/// Output order is deterministic (`REGISTRY.vars` registration order), whereas Go iterates a map
+/// in random order (`[M-MAPORDER]`). When the session has no authenticated user (`vars.user == None`),
+/// all rows are returned matching Go (`SysVarHiddenForSem` is false since SEM is disabled).
+// glue: materialize VARIABLES_INFO rows in build_mem_table because GetSessionOrGlobalSystemVar needs &mut SessionVars (N2)
+pub(crate) fn build_variables_info_rows(vars: &mut SessionVars) -> Vec<Vec<Datum>> {
+    let store = tidb_base::config::get_global_config().store.clone();
+    build_variables_info_rows_with_store(vars, &store, false)
+}
+
+/// Testable core of [`build_variables_info_rows`] with explicit `store` and `in_test` arguments.
+// glue: testable core of build_variables_info_rows with explicit store and intest.InTest
+pub(crate) fn build_variables_info_rows_with_store(
+    vars: &mut SessionVars,
+    store: &str,
+    in_test: bool,
+) -> Vec<Vec<Datum>> {
+    let sys_vars: Vec<_> = get_sys_vars().collect();
+    let mut rows = Vec::with_capacity(sys_vars.len());
+    for sv in sys_vars {
+        // SEM is disabled on tidb-rs (`enable_sem = false`), so `SysVarHiddenForSem` is false.
+        let current_val = vars
+            .get_session_or_global_system_var(sv.name)
+            .unwrap_or_default();
+        let is_noop = if sv.is_noop { "YES" } else { "NO" };
+        let def_val = if sv.has_global_scope() {
+            global_system_variable_initial_value_for_store(sv.name, &sv.value, store, in_test)
+        } else {
+            sv.value.clone()
+        };
+        // MIN_VALUE and MAX_VALUE are only populated for numeric sysvars (TypeLonglong / Unsigned).
+        let (min_val, max_val) = if matches!(sv.typ, TypeUnsigned | TypeInt | TypeFloat) {
+            (new_int_datum(sv.min_value), new_uint_datum(sv.max_value))
+        } else {
+            (Datum::default(), Datum::default())
+        };
+        let possible_values = if sv.typ == TypeEnum {
+            str_datum(&sv.possible_values.join(","))
+        } else {
+            Datum::default()
+        };
+        rows.push(vec![
+            str_datum(sv.name),               // VARIABLE_NAME
+            str_datum(&sv.scope.to_string()), // VARIABLE_SCOPE
+            str_datum(&def_val),              // DEFAULT_VALUE
+            str_datum(&current_val),          // CURRENT_VALUE
+            min_val,                          // MIN_VALUE
+            max_val,                          // MAX_VALUE
+            possible_values,                  // POSSIBLE_VALUES
+            str_datum(is_noop),               // IS_NOOP
+        ]);
+    }
+    rows
 }
 
 /// `onlySchemaOrTableColumns` (`infoschema_reader.go:794-808`).
@@ -2141,6 +2384,9 @@ mod tests {
             Vec::new(),
             None,
             tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
         );
 
         let b1 = r.retrieve().await.unwrap();
@@ -2316,6 +2562,9 @@ mod tests {
             Vec::new(),
             None,
             tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
         );
         assert!(r_miss.retrieve().await.unwrap().is_empty());
 
@@ -2338,6 +2587,9 @@ mod tests {
             Vec::new(),
             None,
             tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
         );
         let err = r_hit.retrieve().await.unwrap_err().to_string();
         assert!(
@@ -2622,5 +2874,277 @@ mod tests {
         .err()
         .expect("expected blocked-by:D09.2");
         assert_eq!(blocked_by(&err), Some("D09.2"));
+    }
+
+    #[tokio::test]
+    async fn sm1_static_and_session_tables_and_memory_tracker() {
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(u64::MAX).await);
+        let parent_tracker = tidb_memory::tracker::new_tracker(-1, -1);
+
+        // 1. ENGINES
+        let eng_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("ENGINES"),
+            )
+            .await
+            .unwrap();
+        let eng_meta = Arc::clone(eng_tbl.meta());
+        let eng_cols = eng_meta.columns.clone().unwrap();
+        let trk = tidb_memory::tracker::new_tracker(1, -1);
+        trk.attach_to(&parent_tracker).unwrap();
+        let mut r = MemTableRetriever::new(
+            eng_meta,
+            eng_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            Some(Arc::clone(&trk)),
+            false,
+            None,
+        );
+        let rows = r.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].get_string(), b"InnoDB");
+        assert_eq!(rows[0][1].get_string(), b"DEFAULT");
+        assert_eq!(rows[0][3].get_string(), b"YES");
+        assert_eq!(rows[0][4].get_string(), b"YES");
+        assert_eq!(rows[0][5].get_string(), b"YES");
+        assert!(trk.bytes_consumed() > 0, "tail flush must record memory");
+
+        // 2. CHARACTER_SETS
+        let cs_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("CHARACTER_SETS"),
+            )
+            .await
+            .unwrap();
+        let cs_meta = Arc::clone(cs_tbl.meta());
+        let cs_cols = cs_meta.columns.clone().unwrap();
+        let mut r = MemTableRetriever::new(
+            cs_meta,
+            cs_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
+        );
+        let cs_rows = r.retrieve().await.unwrap();
+        assert_eq!(cs_rows.len(), 6);
+        assert!(
+            cs_rows
+                .iter()
+                .any(|row| row[0].get_string() == b"utf8mb4" && row[3].get_int64() == 4)
+        );
+
+        // 3. COLLATIONS & COLLATION_CHARACTER_SET_APPLICABILITY
+        let coll_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("COLLATIONS"),
+            )
+            .await
+            .unwrap();
+        let coll_meta = Arc::clone(coll_tbl.meta());
+        let coll_cols = coll_meta.columns.clone().unwrap();
+        let mut r = MemTableRetriever::new(
+            coll_meta,
+            coll_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
+        );
+        let coll_rows = r.retrieve().await.unwrap();
+        assert_eq!(coll_rows.len(), 13);
+        assert!(coll_rows.iter().all(|row| row[4].get_string() == b"Yes"));
+
+        let app_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("COLLATION_CHARACTER_SET_APPLICABILITY"),
+            )
+            .await
+            .unwrap();
+        let app_meta = Arc::clone(app_tbl.meta());
+        let app_cols = app_meta.columns.clone().unwrap();
+        let mut r = MemTableRetriever::new(
+            app_meta,
+            app_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
+        );
+        let app_rows = r.retrieve().await.unwrap();
+        assert_eq!(app_rows.len(), coll_rows.len());
+
+        // 4. PROFILING (OFF -> 0 rows, ON -> 1 pseudo row with decimal zeros)
+        let prof_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("PROFILING"),
+            )
+            .await
+            .unwrap();
+        let prof_meta = Arc::clone(prof_tbl.meta());
+        let prof_cols = prof_meta.columns.clone().unwrap();
+        let mut r_off = MemTableRetriever::new(
+            Arc::clone(&prof_meta),
+            prof_cols.clone(),
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            None,
+            false,
+            None,
+        );
+        assert!(r_off.retrieve().await.unwrap().is_empty());
+
+        let mut r_on = MemTableRetriever::new(
+            prof_meta,
+            prof_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            None,
+            true,
+            None,
+        );
+        let prof_rows = r_on.retrieve().await.unwrap();
+        assert_eq!(prof_rows.len(), 1);
+        assert_eq!(prof_rows[0].len(), 18);
+        assert_eq!(prof_rows[0][0].get_int64(), 0);
+        assert_eq!(prof_rows[0][3].get_mysql_decimal().to_string(), b"0");
+        assert_eq!(prof_rows[0][4].get_mysql_decimal().to_string(), b"0");
+        assert_eq!(prof_rows[0][5].get_mysql_decimal().to_string(), b"0");
+
+        // 5. VARIABLES_INFO (including GlobalSystemVariableInitialValue, integer MIN/MAX, ENUM, IS_NOOP, user == None)
+        let prev_ext_ts = tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+            .read()
+            .clone();
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() =
+            Some(Arc::new(|| Ok(0)));
+        let mut vars = SessionVars::new(Box::new(NoopGlobalVarAccessor));
+        assert!(vars.user.is_none());
+        let vi_rows_tikv = build_variables_info_rows_with_store(&mut vars, "tikv", false);
+        let vi_rows_uni = build_variables_info_rows_with_store(&mut vars, "unistore", false);
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext_ts;
+
+        assert_eq!(vi_rows_tikv.len(), get_sys_vars().count());
+        let find_var = |rows: &[Vec<Datum>], name: &str| {
+            rows.iter()
+                .find(|row| row[0].get_string() == name.as_bytes())
+                .cloned()
+                .unwrap_or_else(|| panic!("missing variable {name}"))
+        };
+        // GlobalSystemVariableInitialValue overrides
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_enable_async_commit")[2].get_string(),
+            b"ON"
+        );
+        assert_eq!(
+            find_var(&vi_rows_uni, "tidb_enable_async_commit")[2].get_string(),
+            b"OFF"
+        );
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_row_format_version")[2].get_string(),
+            b"2"
+        );
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_row_format_version")[4].get_int64(),
+            1
+        );
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_row_format_version")[5].get_uint64(),
+            2
+        );
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_txn_assertion_level")[2].get_string(),
+            b"FAST"
+        );
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_txn_assertion_level")[6].get_string(),
+            b"OFF,FAST,STRICT"
+        );
+        assert!(find_var(&vi_rows_tikv, "tidb_txn_assertion_level")[4].is_null());
+        assert_eq!(find_var(&vi_rows_tikv, "profiling")[7].get_string(), b"YES");
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_opt_correlation_threshold")[4].get_int64(),
+            0
+        );
+        assert_eq!(
+            find_var(&vi_rows_tikv, "tidb_opt_correlation_threshold")[5].get_uint64(),
+            1
+        );
+
+        // 6. record_memory_consume 1024-row batch threshold + tail flush
+        let vi_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("VARIABLES_INFO"),
+            )
+            .await
+            .unwrap();
+        let vi_meta = Arc::clone(vi_tbl.meta());
+        let vi_cols = vi_meta.columns.clone().unwrap();
+        let trk_batch = tidb_memory::tracker::new_tracker(2, -1);
+        let synthetic_rows = vec![vec![str_datum("a"); 8]; 1030];
+        let mut r_vi = MemTableRetriever::new(
+            vi_meta,
+            vi_cols,
+            None,
+            Arc::clone(&is),
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            Some(Arc::clone(&trk_batch)),
+            false,
+            Some(synthetic_rows),
+        );
+        let first_batch = r_vi.retrieve().await.unwrap();
+        assert_eq!(first_batch.len(), 1024);
+        let second_batch = r_vi.retrieve().await.unwrap();
+        assert_eq!(second_batch.len(), 6);
+        assert!(r_vi.retrieve().await.unwrap().is_empty());
+        assert!(trk_batch.bytes_consumed() > 0);
+        assert_eq!(r_vi.acc_mem_record_cnt, 0);
+        assert_eq!(r_vi.acc_mem_per_batch, 0);
     }
 }
