@@ -62,6 +62,7 @@ pub mod gen_types;
 #[rustfmt::skip]
 mod keywords_gen;
 mod lexer;
+#[allow(missing_docs)]
 mod restore;
 mod span;
 mod tidb_feature;
