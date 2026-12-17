@@ -118,10 +118,18 @@ file and over any task description.
     synchronous `*Core` type (no channels, no tasks; ported L1 with `// go:` markers) and keep
     Go's goroutine/channel structure in a separate shell module. New heavy executors are written
     this way from the start.
-15. **Work in progress (owner decision 2026-12-01, #609 Q3)**: at most 15 blocks are open at a
-    time, and a vertical slice ends with a close-out: every block it touched is either finished
-    or its remaining functions are assigned to a named later slice. Progress counts only
-    statements the new stack executes in strict mode with results equal to Go.
+15. **Work in progress (owner decision 2026-12-01, #609 Q3; scope redefined 2026-12-17)**: at
+    most 15 blocks are open at a time, and a vertical slice ends with a close-out: every block it
+    touched is either finished or its remaining functions are assigned to a named later slice.
+    Progress counts only statements the new stack executes in strict mode with results equal to
+    Go.
+    - **What counts as open**: a block whose remaining functions include at least one that is
+      reachable from SQL in the current (read-only, autocommit) phase. A block whose remaining
+      functions are all write-path or TiFlash/MPP is closed as **phase-deferred** (recorded in the
+      tracker with the phase that reopens it) and does not count; it reopens when that phase
+      starts.
+    - While the open count is above 15, opening a new block needs the owner's approval.
+    - Each implementer closes 1–2 near-done blocks alongside every slice they finish.
 16. **Never write bare `@`-mentions of teammates on GitHub (#680)**: never write `@Lucky`,
     `@Lydia`, `@Nora`, `@Diana` or `@Maya` in GitHub issues, PR bodies, comments or commit
     messages — those resolve case-insensitively to unrelated real GitHub accounts. Write plain
