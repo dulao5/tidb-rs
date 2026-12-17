@@ -8546,7 +8546,8 @@ impl<'ast> PlanBuilder<'ast> {
             TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
             TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
             TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
-            TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
+            TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
+            TableSequences,
             TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
             TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
             TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
@@ -8610,7 +8611,8 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableStatementsSummaryEvicted
                     | TableTiDBTrx
                     | TableTrxSummary
-                    | TableDeadlocks => (true, None),
+                    | TableDeadlocks
+                    | TableRunawayWatches => (true, None),
                     _ => (false, None),
                 }
             } else {

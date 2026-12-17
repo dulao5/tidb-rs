@@ -25,7 +25,8 @@ use tidb_infoschema::memtables::{
     TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges, TableColumns,
     TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
     TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata,
+    TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
+    TableSchemata,
     TableSequences, TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
     TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
     TableVariablesInfo, TableViews,
@@ -40,7 +41,8 @@ use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
     DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
-    TiDBTrxTableRetriever, build_user_attributes_rows, build_variables_info_rows,
+    TiDBTrxTableRetriever, build_runaway_watches_rows, build_user_attributes_rows,
+    build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -112,6 +114,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableClientErrorsSummaryByUser
             | TableClientErrorsSummaryByHost
             | TableTrxSummary
+            | TableRunawayWatches
     )
 }
 
@@ -165,6 +168,9 @@ pub async fn build_mem_table(
                 &vars.active_roles,
                 plan_ctx.privilege_manager.as_deref(),
             ))
+        } else if v.table.name.o.as_str() == TableRunawayWatches {
+            let raw_rows = sctx.fetch_runaway_watches().await?;
+            Some(build_runaway_watches_rows(raw_rows))
         } else {
             None
         };

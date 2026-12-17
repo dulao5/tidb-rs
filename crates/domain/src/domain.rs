@@ -2269,6 +2269,16 @@ impl Domain {
         crate::user_attributes::load_user_attributes(&self.store, &self.info_cache, &policy).await
     }
 
+    /// Scans `mysql.tidb_runaway_watch` at a fresh TSO snapshot and returns active, deduplicated
+    /// runaway watches for `INFORMATION_SCHEMA.RUNAWAY_WATCHES` (`D12.13 RL6`, Option A).
+    // glue: D12.13 RL6 fresh mysql.tidb_runaway_watch snapshot scan replacing RunawayManager internal SQL
+    pub async fn fetch_runaway_watches(
+        &self,
+    ) -> Result<Vec<crate::runaway_watches::RunawayWatchRow>, Error> {
+        let policy = self.meta_read_policy();
+        crate::runaway_watches::load_runaway_watches(&self.store, &self.info_cache, &policy).await
+    }
+
     /// Background loop that periodically reloads `mysql.bind_info` every `bind_info_lease`.
     // glue: D13.2 periodic mysql.bind_info loader (Option 2 fallback; full LoadBindInfoLoop is D13.2)
     async fn load_bind_info_loop(self: Arc<Self>) {
