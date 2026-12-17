@@ -330,7 +330,8 @@ fn decode_runaway_watch_with_schema(
     }))
 }
 
-/// Applies Option A expiry, `(start_time, id ASC)` replay ordering, `(resource_group_name,
+/// Applies Option A time-window filtering (`start_time < now_utc` and `end_time IS NULL ||
+/// end_time > now_utc`), `(start_time, id ASC)` replay ordering, `(resource_group_name,
 /// watch_text)` deduplication (manual overrides; non-manual keeps earliest non-zero ID),
 /// `MAX_WATCH_LIST_CAP` capping, and string formatting.
 ///
@@ -342,12 +343,17 @@ pub fn filter_and_dedup_watches(
     raw: Vec<RawRunawayWatch>,
     now_utc: &gotime::Time,
 ) -> Vec<RunawayWatchRow> {
-    // 1. Skip expired rows (`end_time <= now_utc`); `end_time == None` is UNLIMITED (never expires).
+    // 1. Keep only rows inside the active window matching Go's syncer (`syncer.go:240, 374-377`):
+    //    - skip future rows (`start_time >= now_utc`), which can appear under inter-node clock skew;
+    //    - skip expired rows (`end_time <= now_utc`); `end_time == None` is UNLIMITED (never expires).
     let mut active: Vec<RawRunawayWatch> = raw
         .into_iter()
-        .filter(|r| match &r.end_time {
-            None => true,
-            Some(et) => et.after(now_utc),
+        .filter(|r| {
+            r.start_time.before(now_utc)
+                && match &r.end_time {
+                    None => true,
+                    Some(et) => et.after(now_utc),
+                }
         })
         .collect();
 
@@ -361,6 +367,9 @@ pub fn filter_and_dedup_watches(
     });
 
     // 3. Deduplicate on `(resource_group_name, watch_text)` matching Go `addWatchList`:
+    //    - Uses a structured tuple key rather than Go's `ResourceGroupName + "/" + WatchText`
+    //      concatenation (`R97` / #1216) so resource group names containing `/` cannot collide
+    //      with `watch_text`.
     //    - `source == "manual"` (`force == true`): always overrides existing key (last manual wins).
     //    - non-manual (`force == false`): if key absent, insert; if existing `id == 0`, replace;
     //      otherwise drop later row (earliest non-zero ID wins).
@@ -378,6 +387,9 @@ pub fn filter_and_dedup_watches(
             if let Some(existing) = entries[idx].as_ref() {
                 if is_manual {
                     if existing.id != rec.id {
+                        // Note: Go's ttlcache manual override does Delete + Set (moving the entry
+                        // to the newest LRU slot); replacing in place can differ in eviction order
+                        // only when > MAX_WATCH_LIST_CAP (10,000) active watches exist.
                         entries[idx] = Some(rec);
                     }
                 } else if existing.id == 0 {
@@ -765,6 +777,128 @@ mod tests {
         assert_eq!(rows[2].watch, "NoneWatch");
         assert_eq!(rows[2].action, "NoneAction");
         assert_eq!(rows[2].end_time, "UNLIMITED");
+    }
+
+    #[test]
+    fn filter_skips_future_start_time_and_kills_dedup_order_mutants() {
+        let now = gotime::unix(1_700_001_000, 0).in_loc(&utc());
+        let rows = filter_and_dedup_watches(
+            vec![
+                // Future start_time (== now and +40s): must be skipped (Go syncer.go:240,374-377).
+                raw_rec(1, "default", 1_700_001_000, None, "future_eq"),
+                raw_rec(2, "default", 1_700_001_040, None, "future_gt"),
+                // Just before now (-1s): must be kept.
+                raw_rec(3, "default", 1_700_000_999, None, "active_just_before_now"),
+                // Kills M1 (replay sorted by id only instead of start_time ASC, id ASC):
+                // non-manual pair where the EARLIER start_time has the HIGHER id (105 vs 102).
+                with_meta(
+                    raw_rec(102, "rg_m1", 1_700_000_200, None, "q_m1"),
+                    1,
+                    "node2",
+                    3,
+                    "",
+                    "later_lower_id",
+                ),
+                with_meta(
+                    raw_rec(105, "rg_m1", 1_700_000_100, None, "q_m1"),
+                    1,
+                    "node1",
+                    2,
+                    "",
+                    "earlier_higher_id",
+                ),
+                // Kills M2 (auto after manual overwriting manual):
+                // manual arrives earlier (id=200), non-manual arrives later (id=201) -> manual stays.
+                with_meta(
+                    raw_rec(200, "rg_m2", 1_700_000_120, None, "q_m2"),
+                    2,
+                    "manual",
+                    3,
+                    "",
+                    "manual_kept",
+                ),
+                with_meta(
+                    raw_rec(201, "rg_m2", 1_700_000_180, None, "q_m2"),
+                    2,
+                    "node1",
+                    1,
+                    "",
+                    "auto_ignored",
+                ),
+            ],
+            &now,
+        );
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id, 105);
+        assert_eq!(rows[0].rule, "earlier_higher_id");
+        assert_eq!(rows[1].id, 200);
+        assert_eq!(rows[1].source, "manual");
+        assert_eq!(rows[1].rule, "manual_kept");
+        assert_eq!(rows[2].id, 3);
+        assert_eq!(rows[2].watch_text, "active_just_before_now");
+    }
+
+    #[test]
+    fn filter_evicts_oldest_entries_beyond_max_watch_list_cap() {
+        // Kills M3 (cap eviction disabled): insert MAX_WATCH_LIST_CAP + 2 distinct active rows
+        // and verify oldest 2 are evicted while newest MAX_WATCH_LIST_CAP survive in order.
+        let total = MAX_WATCH_LIST_CAP + 2;
+        let base = 1_700_000_000i64;
+        let now = gotime::unix(base + (total as i64) + 100, 0).in_loc(&utc());
+        let raw: Vec<RawRunawayWatch> = (1..=total)
+            .map(|i| {
+                raw_rec(
+                    i as i64,
+                    "default",
+                    base + (i as i64),
+                    None,
+                    &format!("q_{i}"),
+                )
+            })
+            .collect();
+
+        let rows = filter_and_dedup_watches(raw, &now);
+        assert_eq!(rows.len(), MAX_WATCH_LIST_CAP);
+        assert_eq!(rows[0].id, 3);
+        assert_eq!(rows[MAX_WATCH_LIST_CAP - 1].id, total as i64);
+    }
+
+    #[test]
+    fn r97_runaway_watches_tuple_key_avoids_slash_collision() {
+        // R97 (#1216): Go's WatchRecord.GetRecordKey() concatenates `ResourceGroupName + "/" +
+        // WatchText`, causing ('rg_a', 'b/c') and ('rg_a/b', 'c') to collide on "rg_a/b/c".
+        // tidb-rs keys by the tuple (resource_group_name, watch_text) and preserves both.
+        let now = gotime::unix(1_700_001_000, 0).in_loc(&utc());
+        let rows = filter_and_dedup_watches(
+            vec![
+                with_meta(
+                    raw_rec(9001, "rg_a", 1_700_000_100, None, "b/c"),
+                    1,
+                    "auto",
+                    3,
+                    "",
+                    "rule1",
+                ),
+                with_meta(
+                    raw_rec(9002, "rg_a/b", 1_700_000_105, None, "c"),
+                    1,
+                    "auto",
+                    3,
+                    "",
+                    "rule2",
+                ),
+            ],
+            &now,
+        );
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, 9001);
+        assert_eq!(rows[0].resource_group_name, "rg_a");
+        assert_eq!(rows[0].watch_text, "b/c");
+        assert_eq!(rows[1].id, 9002);
+        assert_eq!(rows[1].resource_group_name, "rg_a/b");
+        assert_eq!(rows[1].watch_text, "c");
     }
 
     #[test]

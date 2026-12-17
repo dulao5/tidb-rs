@@ -1988,9 +1988,14 @@ impl MemTableRetriever {
     /// Option A (`specs/D12.13-infoschema-reader/runtime-local-diag-spec.md` §3.2): reads active,
     /// deduplicated watches directly from `mysql.tidb_runaway_watch` at a fresh TSO snapshot via
     /// `Domain::fetch_runaway_watches` in [`crate::memtable_reader::build_mem_table`] (zero
-    /// internal SQL, zero write side effects). Row order is deterministic by `(start_time, id ASC)`
-    /// (`[M-MAPORDER]`, Go iterates `ttlcache.Items()` map order).
-    // go: memtableRetriever.setDataFromRunawayWatches L2 ([M-MAPORDER] Option A fresh TSO KV snapshot scan via Domain::fetch_runaway_watches in build_mem_table; deterministic order vs Go ttlcache map)
+    /// internal SQL, zero write side effects). Known differences vs Go:
+    /// - Row order is deterministic by `(start_time, id ASC)` (`[M-MAPORDER]`, Go iterates
+    ///   `ttlcache.Items()` map order).
+    /// - Deduplication uses the structured tuple key `(resource_group_name, watch_text)`
+    ///   (`R97` / #1216) instead of Go's ambiguous `ResourceGroupName + "/" + WatchText`.
+    /// - Scan errors propagate to the query instead of Go's log-and-swallow cached fallback
+    ///   (`infoschema_reader.go:3820-3823`), as Option A keeps no in-memory cache.
+    // go: memtableRetriever.setDataFromRunawayWatches L2 ([M-MAPORDER] Option A fresh TSO KV snapshot scan via Domain::fetch_runaway_watches in build_mem_table; deterministic order, R97/#1216 tuple key, propagates scan error without cache)
     fn set_data_from_runaway_watches(&mut self) -> Result<(), Error> {
         let rows = self.precomputed_rows.take().unwrap_or_default();
         for row in &rows {

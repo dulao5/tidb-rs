@@ -1484,3 +1484,19 @@ rationale = "Reproducible wrong-rows bug in Go TiDB v8.5.8 silently omitting DDL
 approver = "maintainer-9.3"
 approved = "2026-12-17"
 reopen = "Upstream fixes `DDLJobsReaderExec.Next` (`pkg/executor/infoschema_reader.go:1725-1753`) to loop past any empty privilege-filtered batch instead of returning an empty chunk early and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- Runaway watch key concatenation collides on '/' in resource group name (D12.13 RL6, #1216) ----
+
+[[ruling]]
+id = "R97"
+name = "runaway-watches-tuple-key-avoids-slash-collision"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/domain/src/runaway_watches.rs::r97_runaway_watches_tuple_key_avoids_slash_collision"
+source = "#1216 (upstream-pitfall, go-bug-fixed); Constitution Art. 9.3 (pending maintainer confirmation on #1216)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `WatchRecord.GetRecordKey()` (`pkg/resourcegroup/runaway/record.go:106-108`) builds the deduplication key by concatenating `r.ResourceGroupName + \"/\" + r.WatchText`. Because `CREATE RESOURCE GROUP `rg_a/b` RU_PER_SEC = 100` succeeds and `watch_text` can also contain `/`, two distinct watches `('rg_a', 'b/c')` and `('rg_a/b', 'c')` collide on `\"rg_a/b/c\"`. Reproduced live on Go TiDB v8.5.8 (`--store=unistore`, #1216): after inserting id=9001 `('rg_a', 'b/c', 'auto')` and id=9002 `('rg_a/b', 'c', 'auto')` into `mysql.tidb_runaway_watch`, `SELECT ... FROM information_schema.runaway_watches` returns only 9001 and Go's background sync loop permanently deletes 9002 from `mysql.tidb_runaway_watch` within ~1.5s. `tidb-rs` deduplicates on the structured tuple `(resource_group_name, watch_text)` in `crates/domain/src/runaway_watches.rs::filter_and_dedup_watches`, preserving both distinct watches."
+rationale = "Reproducible wrong-rows (and destructive row-deletion) bug in Go TiDB v8.5.8 caused by unescaped delimiter concatenation in `WatchRecord.GetRecordKey()`; purely read-only TiDB-side `INFORMATION_SCHEMA.RUNAWAY_WATCHES` deduplication without affecting cluster or storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "maintainer-9.3"
+approved = "2026-12-17"
+reopen = "Upstream fixes `WatchRecord.GetRecordKey()` (`pkg/resourcegroup/runaway/record.go:106-108`) to avoid delimiter collisions between `ResourceGroupName` and `WatchText` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
