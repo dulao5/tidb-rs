@@ -7975,4 +7975,14 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
         argc_msg.contains("1582") || argc_msg.contains("Incorrect parameter count"),
         "expected 1582 ErrIncorrectParameterCount, got: {argc_msg}"
     );
+
+    // Case 8 (R92, #1177): 12..=18-byte index key returns MVCC info JSON cleanly without panicking.
+    store.calls.lock().unwrap().clear();
+    let short_idx_hex = "7480000000000002e65f6980";
+    let json_short = eval_mvcc(short_idx_hex);
+    assert_eq!(
+        json_short,
+        r#"[{"key":"7480000000000002E65F6980","mvcc":{"info":{}}}]"#
+    );
+    assert_eq!(store.calls.lock().unwrap().len(), 1);
 }

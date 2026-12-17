@@ -1201,6 +1201,25 @@ mod tests {
             TiDBCodecFuncHelper.extract_table_partition(")("),
             (")(", "")
         );
+
+        // R89 (#1175): ')' before '(' returns 1146 Table doesn't exist instead of panicking.
+        let err_rev = eval_fn(
+            ast::TiDBEncodeRecordKey,
+            vec![c_str("test"), c_str("tp)x("), c_int(3)],
+        )
+        .unwrap_err();
+        assert_eq!(err_rev.code(), 1146, "{err_rev}");
+
+        // R90 (#1175): CommonHandle PK-count mismatch formats integer len(vals), not pointer slice.
+        let err_pk = eval_fn(
+            ast::TiDBEncodeRecordKey,
+            vec![c_str("test"), c_str("t_common"), c_str("only_one")],
+        )
+        .unwrap_err();
+        assert!(
+            err_pk.to_string().contains("expected 2, got 1"),
+            "expected integer PK count mismatch, got: {err_pk}"
+        );
     }
 
     #[test]
