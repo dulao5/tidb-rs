@@ -268,11 +268,50 @@ pub trait SessionContext: Send {
     fn fetch_user_attributes(&mut self) -> BoxFuture<'_, Result<Vec<UserAttributeEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Snapshot of process-global server memory limit observation counters for
+    /// `INFORMATION_SCHEMA.MEMORY_USAGE` (`D12.13 RL1`, N0 inversion from `tidb-session`).
+    // glue: D12.13 RL1 servermemorylimit globals hook for MemTableRetriever
+    fn memory_usage_snapshot(&self) -> MemoryUsageSnapshot {
+        MemoryUsageSnapshot::default()
+    }
+    /// Snapshot of the 50-slot `GLOBAL_MEMORY_OPS_HISTORY_MANAGER` ring buffer for
+    /// `INFORMATION_SCHEMA.MEMORY_USAGE_OPS_HISTORY` (`D12.13 RL1`, N0 inversion from `tidb-session`).
+    // glue: D12.13 RL1 servermemorylimit.GlobalMemoryOpsHistoryManager.GetRows hook
+    fn memory_usage_ops_history(&self) -> Vec<MemoryUsageOpsHistoryEntry> {
+        Vec::new()
+    }
 }
 
 /// One raw `(user, host, attribute)` row scanned from `mysql.user` for
 /// `INFORMATION_SCHEMA.USER_ATTRIBUTES` (`D12.13 SM4`).
 pub type UserAttributeEntry = (String, String, Option<String>);
+
+/// Snapshot of `servermemorylimit` process globals for `INFORMATION_SCHEMA.MEMORY_USAGE` (`D12.13 RL1`).
+#[derive(Clone, Debug, Default)]
+pub struct MemoryUsageSnapshot {
+    pub memory_max_used: u64,
+    pub session_kill_last: Option<std::time::SystemTime>,
+    pub session_kill_total: i64,
+    pub is_killing: bool,
+}
+
+/// One row from `servermemorylimit.GlobalMemoryOpsHistoryManager` for
+/// `INFORMATION_SCHEMA.MEMORY_USAGE_OPS_HISTORY` (`D12.13 RL1`).
+#[derive(Clone, Debug)]
+pub struct MemoryUsageOpsHistoryEntry {
+    pub time: std::time::SystemTime,
+    pub ops: &'static str,
+    pub memory_limit: u64,
+    pub memory_current: u64,
+    pub process_id: u64,
+    pub mem: i64,
+    pub disk: i64,
+    pub client: String,
+    pub db: String,
+    pub user: String,
+    pub sql_digest: String,
+    pub sql_text: String,
+}
 
 /// `resolve.ResultField`: one column of a result set, as the protocol layer describes it.
 /// Go's `Column *model.ColumnInfo` and `Table *model.TableInfo` are reduced to the fields

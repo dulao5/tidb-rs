@@ -1792,6 +1792,7 @@ impl SessionCore {
             // Keep vars.stmt_ctx unshared (strong_count == 1) so Compiler/PlanBuilder/ExecStmt
             // can continue calling vars.stmt_ctx_mut().
             stmt_ctx: None,
+            has_stmt_ctx: true,
             mem_tracker: Some(Arc::clone(&vars.mem_root)),
             disk_tracker: Some(Arc::clone(&vars.disk_root)),
             sql_cpu_usage,
@@ -2491,6 +2492,40 @@ impl SessionContext for SessionCore {
             }
         }
         .boxed()
+    }
+    // glue: D12.13 RL1 servermemorylimit globals hook for INFORMATION_SCHEMA.MEMORY_USAGE
+    fn memory_usage_snapshot(&self) -> tidb_executor::glue::MemoryUsageSnapshot {
+        use std::sync::atomic::Ordering;
+        tidb_executor::glue::MemoryUsageSnapshot {
+            memory_max_used: crate::server_memory_limit::MEMORY_MAX_USED.load(Ordering::Relaxed),
+            session_kill_last: crate::server_memory_limit::SESSION_KILL_LAST
+                .load_full()
+                .map(|t| *t),
+            session_kill_total: crate::server_memory_limit::SESSION_KILL_TOTAL
+                .load(Ordering::Relaxed),
+            is_killing: crate::server_memory_limit::IS_KILLING.load(Ordering::Relaxed),
+        }
+    }
+    // glue: D12.13 RL1 servermemorylimit.GlobalMemoryOpsHistoryManager.GetRows hook
+    fn memory_usage_ops_history(&self) -> Vec<tidb_executor::glue::MemoryUsageOpsHistoryEntry> {
+        crate::server_memory_limit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER
+            .get_rows()
+            .into_iter()
+            .map(|r| tidb_executor::glue::MemoryUsageOpsHistoryEntry {
+                time: r.time,
+                ops: r.ops,
+                memory_limit: r.memory_limit,
+                memory_current: r.memory_current,
+                process_id: r.process_id,
+                mem: r.mem,
+                disk: r.disk,
+                client: r.client,
+                db: r.db,
+                user: r.user,
+                sql_digest: r.sql_digest,
+                sql_text: r.sql_text,
+            })
+            .collect()
     }
 }
 

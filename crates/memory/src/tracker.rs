@@ -70,6 +70,10 @@ pub static TriggerMemoryLimitGC: AtomicBool = AtomicBool::new(false);
 pub static MemoryLimitGCLast: ArcSwapOption<SystemTime> = ArcSwapOption::const_empty();
 /// Go `MemoryLimitGCTotal`.
 pub static MemoryLimitGCTotal: AtomicI64 = AtomicI64::new(0);
+/// Process-global disk usage tracker backing `INFORMATION_SCHEMA.MEMORY_USAGE.DISK_USAGE`
+/// (Go `pkg/executor/select.go:95` `GlobalDiskUsageTracker`).
+pub static GlobalDiskUsageTracker: LazyLock<Arc<Tracker>> =
+    LazyLock::new(|| new_global_tracker(-1, -1));
 
 /// Go `EnableGCAwareMemoryTrack`: turns on / off the GC-aware memory track.
 pub static EnableGCAwareMemoryTrack: AtomicBool = AtomicBool::new(false);
