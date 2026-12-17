@@ -236,6 +236,26 @@ pub fn to_lower(s: &str) -> String {
     s.chars().map(to_lower_rune).collect()
 }
 
+/// `strings.ToLower` on a Go string (arbitrary bytes): decodes runes with Go's
+/// `utf8.DecodeRune` (each invalid byte becomes U+FFFD) and maps each rune with
+/// `unicode.ToLower`.
+// glue: byte-level strings.ToLower (reuses decode_rune + to_lower_rune)
+pub fn to_lower_bytes(s: &[u8]) -> Vec<u8> {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s;
+    let mut buf = [0u8; 4];
+    while !rest.is_empty() {
+        let (r, n) = decode_rune(rest);
+        let lower = to_lower_rune(r);
+        out.extend_from_slice(lower.encode_utf8(&mut buf).as_bytes());
+        rest = &rest[n..];
+    }
+    out
+}
+
 /// `strings.ToLower` with Go's fast path kept: an ASCII string without upper-case letters is
 /// returned as it is (Go returns `s` itself, no copy). For lookups by a lowered name.
 // glue: strings.ToLower for lookups (its ASCII no-upper-case fast path as a borrow, else to_lower)
@@ -398,5 +418,16 @@ mod to_lower_tests {
             assert_eq!(to_lower_cow(s), to_lower(s), "{s}");
         }
         assert!(matches!(to_lower_cow("ABC"), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn to_lower_bytes_matches_go_strings_to_lower() {
+        assert_eq!(to_lower_bytes(b"ABC_123"), b"abc_123");
+        // Word-final Greek Σ -> σ (U+03C3), NOT Rust's ς (U+03C2).
+        assert_eq!(to_lower_bytes("ΟΔΟΣ".as_bytes()), "οδοσ".as_bytes());
+        // Turkish dotted İ -> single ASCII i, NOT Rust's i + combining dot.
+        assert_eq!(to_lower_bytes("İ".as_bytes()), b"i");
+        // Invalid UTF-8 bytes map 1-for-1 to U+FFFD like Go's `for _, r := range s`.
+        assert_eq!(to_lower_bytes(b"A\xffB"), b"a\xef\xbf\xbdb");
     }
 }

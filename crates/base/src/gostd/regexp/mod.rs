@@ -43,22 +43,22 @@ fn is_special_meta(b: u8) -> bool {
     )
 }
 
-/// Escapes all regular expression metacharacters inside `s` (`regexp.QuoteMeta`).
+/// Escapes all regular expression metacharacters inside `s` (`regexp.QuoteMeta`), preserving
+/// arbitrary raw bytes (including non-UTF-8 sequences) verbatim like Go strings.
 // go-std: regexp.QuoteMeta L1
-pub fn quote_meta(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let Some(first) = bytes.iter().position(|&b| is_special_meta(b)) else {
-        return s.to_owned();
+pub fn quote_meta(s: &[u8]) -> Vec<u8> {
+    let Some(first) = s.iter().position(|&b| is_special_meta(b)) else {
+        return s.to_vec();
     };
-    let mut out = Vec::with_capacity(2 * bytes.len() - first);
-    out.extend_from_slice(&bytes[..first]);
-    for &b in &bytes[first..] {
+    let mut out = Vec::with_capacity(2 * s.len() - first);
+    out.extend_from_slice(&s[..first]);
+    for &b in &s[first..] {
         if is_special_meta(b) {
             out.push(b'\\');
         }
         out.push(b);
     }
-    String::from_utf8(out).expect("ASCII escaping preserves UTF-8")
+    out
 }
 
 /// Compiled Go-compatible regular expression (`regexp.Regexp`).
@@ -564,13 +564,20 @@ mod tests {
 
     #[test]
     fn quote_meta_matches_go_stdlib() {
-        assert_eq!(quote_meta(""), "");
-        assert_eq!(quote_meta("abc_123"), "abc_123");
+        assert_eq!(quote_meta(b""), b"");
+        assert_eq!(quote_meta(b"abc_123"), b"abc_123");
         assert_eq!(
-            quote_meta(r"\.+*?()|[]{}^$"),
-            r"\\\.\+\*\?\(\)\|\[\]\{\}\^\$"
+            quote_meta(br"\.+*?()|[]{}^$"),
+            br"\\\.\+\*\?\(\)\|\[\]\{\}\^\$"
         );
-        assert_eq!(quote_meta("表_a.b(1)"), r"表_a\.b\(1\)");
+        assert_eq!(
+            quote_meta("表_a.b(1)".as_bytes()),
+            r"表_a\.b\(1\)".as_bytes()
+        );
+        // Non-UTF-8 bytes are preserved verbatim (not replaced with U+FFFD), so `Regexp::compile`
+        // rejects them with an invalid-UTF-8 error just like Go `regexp.Compile`.
+        assert_eq!(quote_meta(b"\xff.a"), b"\xff\\.a");
+        assert!(Regexp::compile(b"(?i)^\xff$").is_err());
         // Verify ASCII \w differs from Unicode \w (Go parity).
         let re = Regexp::compile(br"(?i)^\w+$").unwrap();
         assert!(re.is_match(b"abc_123"));

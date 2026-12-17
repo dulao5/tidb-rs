@@ -36,7 +36,6 @@ std	strconv.ParseInt(s, 10, 32)	2	baseline 2026-11-21: copies in sessionctx; to 
 std	strconv.genericFtoa	2	baseline 2026-11-21: copies in base; to consolidate (Go std into tidb_base::gostd)
 std	strconv.syntaxError	2	baseline 2026-11-21: 2 sites in one file (crates/types/src/gostd.rs), per-type or per-call-site variants; review
 std	strings.EqualFold	2	baseline 2026-11-21: copies in base, types; to consolidate (Go std into tidb_base::gostd)
-std	strings.ToLower	2	baseline 2026-11-21: copies in base, types; to consolidate (Go std into tidb_base::gostd)
 std	strings.ToUpper	2	baseline 2026-11-21: copies in base, types; to consolidate (Go std into tidb_base::gostd)
 std	strings.TrimSpace	3	baseline 2026-11-21: copies in sessionctx, types; to consolidate (Go std into tidb_base::gostd)
 std	time.Location.lookup	2	baseline 2026-11-21: 2 sites in one file (crates/base/src/gostd/time/zoneinfo.rs), per-type or per-call-site variants; review
