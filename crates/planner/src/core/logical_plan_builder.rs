@@ -8544,10 +8544,9 @@ impl<'ast> PlanBuilder<'ast> {
             TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
             TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges,
             TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
-            TableStatementsSummaryHistory,
-            TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-            TableTiDBIndexes, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
-            TableViews,
+            TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
+            TableTiDBCheckConstraints, TableTiDBIndexes, TableUserAttributes, TableUserPrivileges,
+            TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
