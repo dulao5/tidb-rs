@@ -3312,7 +3312,7 @@ impl DeadlocksTableRetriever {
     /// `StmtSummaryByDigestMap` (returning `NULL` on miss) rather than running Go's cluster-wide
     /// `SQLDigestTextRetriever.RetrieveGlobal` internal SQL (`CLUSTER_DEADLOCKS` and cross-node
     /// digest lookup belong to `cluster-storage-diag`).
-    // go: deadlocksTableRetriever.retrieve L2 (CURRENT_SQL_DIGEST_TEXT uses local StmtSummaryByDigestMap instead of Go RetrieveGlobal internal SQL; privilege checked at execution time)
+    // go: deadlocksTableRetriever.retrieve L2 (CURRENT_SQL_DIGEST_TEXT uses local StmtSummaryByDigestMap instead of Go RetrieveGlobal internal SQL; privilege checked at execution time; skips leading empty-wait-chain records instead of Go's WaitChain[0] index-out-of-range panic)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
         if self.retrieved {
@@ -3327,6 +3327,8 @@ impl DeadlocksTableRetriever {
             self.total_rows = self.deadlocks.iter().map(|d| d.wait_chain.len()).sum();
             self.current_idx = 0;
             self.current_wait_chain_idx = 0;
+            // Differs from Go: Go leaves currentIdx at 0 and panics on WaitChain[0] when a leading
+            // record has an empty wait chain while totalRows > 0.
             while self.current_idx < self.deadlocks.len()
                 && self.deadlocks[self.current_idx].wait_chain.is_empty()
             {

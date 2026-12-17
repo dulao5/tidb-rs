@@ -40,8 +40,7 @@ use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
     DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
-    TiDBTrxTableRetriever,
-    build_user_attributes_rows, build_variables_info_rows,
+    TiDBTrxTableRetriever, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,

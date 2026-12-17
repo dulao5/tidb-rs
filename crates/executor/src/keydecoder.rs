@@ -7,6 +7,7 @@
 #![allow(non_upper_case_globals)]
 
 use tidb_base::Error;
+use tidb_base::gostd::json::{append_go_string, append_string};
 use tidb_infoschema::infoschema_v2::{Ctx, InfoSchemaV2};
 use tidb_kv::key::Handle;
 use tidb_tablecodec::tablecodec as tc;
@@ -27,35 +28,12 @@ pub struct DecodedKey {
     pub handle_type: String,
     pub handle_value: String,
     pub index_name: String,
-    pub index_values: Vec<String>,
+    pub index_values: Vec<Vec<u8>>,
     pub db_id: i64,
     pub table_id: i64,
     pub partition_id: i64,
     pub index_id: i64,
     pub is_partition_handle: bool,
-}
-
-// glue: Go encoding/json string escaping matching json.Marshal for DecodedKey fields
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 impl DecodedKey {
@@ -76,27 +54,27 @@ impl DecodedKey {
         };
         if !self.db_name.is_empty() {
             push_key(&mut out, "db_name");
-            push_json_str(&mut out, &self.db_name);
+            append_string(&mut out, &self.db_name);
         }
         if !self.table_name.is_empty() {
             push_key(&mut out, "table_name");
-            push_json_str(&mut out, &self.table_name);
+            append_string(&mut out, &self.table_name);
         }
         if !self.partition_name.is_empty() {
             push_key(&mut out, "partition_name");
-            push_json_str(&mut out, &self.partition_name);
+            append_string(&mut out, &self.partition_name);
         }
         if !self.handle_type.is_empty() {
             push_key(&mut out, "handle_type");
-            push_json_str(&mut out, &self.handle_type);
+            append_string(&mut out, &self.handle_type);
         }
         if !self.handle_value.is_empty() {
             push_key(&mut out, "handle_value");
-            push_json_str(&mut out, &self.handle_value);
+            append_string(&mut out, &self.handle_value);
         }
         if !self.index_name.is_empty() {
             push_key(&mut out, "index_name");
-            push_json_str(&mut out, &self.index_name);
+            append_string(&mut out, &self.index_name);
         }
         if !self.index_values.is_empty() {
             push_key(&mut out, "index_values");
@@ -105,7 +83,7 @@ impl DecodedKey {
                 if i > 0 {
                     out.push(',');
                 }
-                push_json_str(&mut out, v);
+                append_go_string(&mut out, v);
             }
             out.push(']');
         }
@@ -229,10 +207,7 @@ pub async fn decode_key(key: &[u8], is: &InfoSchemaV2) -> Result<DecodedKey, Err
             for index in tbl.indices() {
                 if index.meta().id == index_id {
                     result.index_name = index.meta().name.o.clone();
-                    result.index_values = index_values
-                        .into_iter()
-                        .map(|v| String::from_utf8_lossy(&v).into_owned())
-                        .collect();
+                    result.index_values = index_values;
                     break;
                 }
             }
@@ -274,6 +249,23 @@ mod tests {
         assert_eq!(
             full.to_json_string().unwrap(),
             r#"{"db_name":"test","table_name":"t","handle_type":"int","handle_value":"123","db_id":2,"table_id":42}"#
+        );
+
+        // Exact Go 1.25 `json.Marshal` escaping for non-UTF-8 index bytes (e.g. `_ci` collation
+        // weights such as `'二'` -> `4E 8C`), `\b`/`\f`, truncated UTF-8 sequences, and U+2028/2029.
+        let non_utf8 = DecodedKey {
+            index_values: vec![
+                b"\x4e\x8c".to_vec(),
+                b"\x04\x08\x0c".to_vec(),
+                b"\xf0\x9f\x98".to_vec(),
+                "\u{2028}\u{2029}".as_bytes().to_vec(),
+            ],
+            table_id: 1,
+            ..DecodedKey::default()
+        };
+        assert_eq!(
+            non_utf8.to_json_string().unwrap(),
+            r#"{"index_values":["N\ufffd","\u0004\b\f","\ufffd\ufffd\ufffd","\u2028\u2029"],"table_id":1}"#
         );
     }
 }

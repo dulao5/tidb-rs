@@ -8544,14 +8544,13 @@ impl<'ast> PlanBuilder<'ast> {
             TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
             TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
-            TableKeyColumn,
-            TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions,
-            TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
-            TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
-            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
-            TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
-            TableTiDBTrx, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-            TableVariablesInfo, TableViews,
+            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
+            TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
+            TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
+            TableStatementsSummary, TableStatementsSummaryEvicted, TableStatementsSummaryHistory,
+            TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+            TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
+            TableUserPrivileges, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
