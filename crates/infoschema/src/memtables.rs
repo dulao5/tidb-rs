@@ -54,6 +54,8 @@ pub const TableReferConst: &str = "REFERENTIAL_CONSTRAINTS";
 /// TableTiDBIndexes is the string constant of infoschema table.
 pub const TableTiDBIndexes: &str = "TIDB_INDEXES";
 
+/// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
+pub const CatalogVal: &str = "def";
 /// PrimaryKeyType is the string constant of PRIMARY KEY.
 pub const PrimaryKeyType: &str = "PRIMARY KEY";
 /// PrimaryConstraint is the string constant of PRIMARY.

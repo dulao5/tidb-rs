@@ -512,7 +512,7 @@ impl ExecutorBuilder {
                     .as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalMemTable>()
                 {
-                    return match crate::stmtsummary::build_stmt_summary_mem_table(sctx, v) {
+                    return match crate::memtable_reader::build_mem_table(sctx, v).await {
                         Ok(e) => Some(e),
                         Err(err) => {
                             self.err = Some(err);
