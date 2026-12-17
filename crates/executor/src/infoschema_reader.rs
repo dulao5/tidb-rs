@@ -32,7 +32,7 @@ use tidb_infoschema::infoschema::has_auto_increment_column;
 use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
     CatalogVal, PrimaryConstraint, TableCharacterSets, TableCollationCharacterSetApplicability,
-    TableCollations, TableEngines, TableKeyColumn, TablePartitions, TableProfiling,
+    TableCollations, TableEngines, TableKeyColumn, TableKeywords, TablePartitions, TableProfiling,
     TableReferConst, TableSchemata, TableStatistics, TableTables, TableTiDBIndexes,
     TableVariablesInfo, get_sharding_info,
 };
@@ -227,6 +227,7 @@ impl MemTableRetriever {
                 }
                 TableProfiling => self.set_data_for_pseudo_profiling()?,
                 TableVariablesInfo => self.set_data_for_variables_info()?,
+                TableKeywords => self.set_data_from_keywords()?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -1240,6 +1241,19 @@ impl MemTableRetriever {
             self.record_memory_consume(&row)?;
             self.rows.push(row);
         }
+        Ok(())
+    }
+
+    /// `memtableRetriever.setDataFromKeywords` (`infoschema_reader.go:3972-3981`).
+    // go: memtableRetriever.setDataFromKeywords L1
+    fn set_data_from_keywords(&mut self) -> Result<(), Error> {
+        let mut rows = Vec::with_capacity(tidb_parser::KEYWORDS_INFO.len());
+        for &(word, reserved) in tidb_parser::KEYWORDS_INFO {
+            let row = vec![str_datum(word), new_int_datum(i64::from(reserved))];
+            self.record_memory_consume(&row)?;
+            rows.push(row);
+        }
+        self.rows = rows;
         Ok(())
     }
 }
@@ -3146,5 +3160,53 @@ mod tests {
         assert!(trk_batch.bytes_consumed() > 0);
         assert_eq!(r_vi.acc_mem_record_cnt, 0);
         assert_eq!(r_vi.acc_mem_per_batch, 0);
+    }
+
+    #[tokio::test]
+    async fn sm2_keywords_matches_go_count_reserved_and_order() {
+        let mut b = new_builder(None, None, new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(u64::MAX).await);
+        let kw_tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("KEYWORDS"),
+            )
+            .await
+            .unwrap();
+        let meta = Arc::clone(kw_tbl.meta());
+        let cols = meta.columns.clone().unwrap();
+        let trk = tidb_memory::tracker::new_tracker(3, -1);
+        let mut r = MemTableRetriever::new(
+            meta,
+            cols,
+            None,
+            is,
+            None,
+            Vec::new(),
+            None,
+            tidb_base::gostd::time::utc(),
+            Some(Arc::clone(&trk)),
+            false,
+            None,
+        );
+        let rows = r.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 662);
+        let reserved_cnt = rows.iter().filter(|row| row[1].get_int64() == 1).count();
+        assert_eq!(reserved_cnt, 233);
+        assert_eq!(rows[0][0].get_string(), b"ADD");
+        assert_eq!(rows[0][1].get_int64(), 1);
+        assert!(
+            rows.iter()
+                .any(|row| row[0].get_string() == b"SELECT" && row[1].get_int64() == 1)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row[0].get_string() == b"ACCOUNT" && row[1].get_int64() == 0)
+        );
+        assert!(trk.bytes_consumed() > 0);
     }
 }

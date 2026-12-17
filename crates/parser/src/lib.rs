@@ -61,6 +61,7 @@ pub mod gen_types;
 #[allow(dead_code)]
 #[rustfmt::skip]
 mod keywords_gen;
+pub use keywords_gen::KEYWORDS_INFO;
 mod lexer;
 mod restore;
 mod span;

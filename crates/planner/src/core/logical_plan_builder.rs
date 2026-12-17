@@ -8185,9 +8185,10 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCollationCharacterSetApplicability, TableCollations,
-            TableColumns, TableEngines, TableKeyColumn, TablePartitions, TableProfiling,
-            TableReferConst, TableSchemata, TableStatementsSummary, TableStatementsSummaryHistory,
-            TableStatistics, TableTables, TableTiDBIndexes, TableVariablesInfo,
+            TableColumns, TableEngines, TableKeyColumn, TableKeywords, TablePartitions,
+            TableProfiling, TableReferConst, TableSchemata, TableStatementsSummary,
+            TableStatementsSummaryHistory, TableStatistics, TableTables, TableTiDBIndexes,
+            TableVariablesInfo,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8209,13 +8210,14 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
                     ),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1 + SM2).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
                     | TableCollationCharacterSetApplicability
                     | TableProfiling
-                    | TableVariablesInfo => (true, None),
+                    | TableVariablesInfo
+                    | TableKeywords => (true, None),
                     _ => (false, None),
                 }
             } else {
