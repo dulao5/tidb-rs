@@ -701,7 +701,7 @@ fn set_is_in_apply_for_cte(arena: &PlanArena, p: PlanId, ap_schema: &Schema) {
 }
 
 /// String representation of `ast::SetOprType` (Go `(*ast.SetOprType).String()`).
-// go: SetOprType.String L1
+// go: pkg/parser/ast/dml.go SetOprType.String L1
 fn set_opr_type_str(op: ast::SetOprType) -> &'static str {
     match op {
         ast::SetOprType::Union => "UNION",
@@ -5609,6 +5609,7 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
         }
     }
 
+    // glue: ast.Node.Accept for SetOprSelectList
     fn accept_set_opr_list(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -5624,6 +5625,7 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
         Ok(())
     }
 
+    // glue: ast.Node.Accept for Join
     fn accept_join(&mut self, ctx: &mut PlanCtx<'_>, j: &'ast ast::Join) -> Result<(), Error> {
         if let Some(l) = &j.left {
             self.accept_result_set_node(ctx, l)?;
@@ -10191,6 +10193,7 @@ fn find_col_from_natural_using_join(
 }
 
 /// Formats Go `map[kv.StoreType]struct{}` with `%v` (`map[0:{} 1:{} 2:{}]`).
+// glue: fmt %v of the isolation-read-engines map in Go's error messages
 fn format_isolation_read_engines_map(
     engines: &std::collections::BTreeSet<tidb_base::kv::StoreType>,
 ) -> String {
