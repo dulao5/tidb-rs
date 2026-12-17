@@ -143,7 +143,8 @@ const DCLabelKey: &str = "zone";
 /// `CTEStorages` stores `resTbl`, `iterInTbl` (via [`crate::cteutil::CteStorageLease`]),
 /// and the shared [`crate::cte::CteProducer`] for all `CTEExec` / `CTETableReaderExec`
 /// referencing the same materialized CTE within one statement.
-// go: CTEStorages L2 (RAII CteStorageLease + Arc<AsyncMutex<CteProducer>>)
+// Go type CTEStorages (a struct, so no `go:` marker): RAII CteStorageLease +
+// Arc<AsyncMutex<CteProducer>> instead of the shared ResTbl / IterInTbl pointers.
 struct CteStorages {
     lease: Arc<crate::cteutil::CteStorageLease>,
     producer: Option<Arc<tokio::sync::Mutex<crate::cte::CteProducer>>>,
