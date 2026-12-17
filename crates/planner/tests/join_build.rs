@@ -1462,3 +1462,116 @@ fn lateral_on_clause_registers_column_privileges() {
     );
     assert_eq!(priv_opt, CheckSelectColumnPrivOption::NoCheckOption);
 }
+
+/// The rest of Go's `lateral_join_test.go` (TestLateralJoinReordering, ...SchemaResolution,
+/// ...EdgeCases, ...WithAggregates, ...ComplexScenarios, ...DecorrelateWithUSINGAndON,
+/// ...MySQLCompatibility), adapted to the tables of this file: `Ok(n)` builds at least `n`
+/// LATERAL applies, `Err(code)` fails with that error. The same statements (on Go's table
+/// `t`) were compared with Go v8.5.8 end to end, rows and column metadata.
+#[test]
+fn lateral_cases_of_the_go_tests() {
+    for (sql, want) in [
+        // Reordering: LATERAL over two left tables.
+        (
+            "SELECT * FROM t1 x, t2 y, LATERAL (SELECT x.a + y.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a) AS dt1, LATERAL (SELECT t1.b) AS dt2",
+            Ok(2),
+        ),
+        // SchemaResolution: deep join trees, USING / NATURAL merged columns.
+        (
+            "SELECT * FROM t1 x JOIN t2 y ON x.a = y.a JOIN t3 z ON y.a = z.a, LATERAL (SELECT x.b, z.c) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x JOIN t2 y USING (a) JOIN t3 z ON y.b = z.a, LATERAL (SELECT x.a, z.c) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x NATURAL JOIN t2 y JOIN t3 z ON x.b = z.a, LATERAL (SELECT y.a, z.c) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x JOIN t2 y USING (a), LATERAL (SELECT y.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT * FROM t2 WHERE t2.a = x.a) AS dt WHERE dt.b > 10",
+            Ok(1),
+        ),
+        // EdgeCases.
+        ("SELECT * FROM t1, LATERAL (SELECT 1) AS dt", Ok(1)),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a WHERE false) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1, LATERAL (SELECT t1.a UNION SELECT t1.b) AS dt",
+            Ok(1),
+        ),
+        // WithAggregates.
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT SUM(a) AS total FROM t2 WHERE t2.a = x.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT t2.b, COUNT(*) FROM t2 WHERE t2.a = x.a GROUP BY t2.b) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT MAX(a), MIN(b) FROM t2 WHERE t2.a = x.a) AS dt",
+            Ok(1),
+        ),
+        // ComplexScenarios.
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT AVG(cnt) FROM (SELECT COUNT(*) AS cnt FROM t2 WHERE t2.a = x.a GROUP BY t2.b) sub) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM t1 x, LATERAL (SELECT * FROM t2 WHERE t2.a = x.a AND t2.b > x.b OR t2.b < x.a) AS dt",
+            Ok(1),
+        ),
+        // DecorrelateWithUSINGAndON: the LATERAL side correlates on a merged USING column.
+        (
+            "SELECT * FROM t1 x JOIN t2 y USING (a) JOIN t3 z ON y.b = z.a, LATERAL (SELECT COUNT(*) AS c FROM t2 w WHERE w.a = y.a) AS dt",
+            Ok(1),
+        ),
+        // MySQLCompatibility: derived table aliases are visible, inner aliases are not.
+        (
+            "SELECT * FROM (SELECT a FROM t1) AS j, LATERAL (SELECT j.a) AS dt",
+            Ok(1),
+        ),
+        (
+            "SELECT * FROM (SELECT x.a FROM t1 x JOIN t2 y USING (a)) AS j, LATERAL (SELECT x.a) AS dt",
+            Err(1054),
+        ),
+        (
+            "SELECT * FROM (SELECT x.a FROM t1 x JOIN t2 y USING (a)) AS j, LATERAL (SELECT y.a) AS dt",
+            Err(1054),
+        ),
+        (
+            "SELECT * FROM t1 RIGHT JOIN LATERAL (SELECT 1 AS x) AS dt ON true",
+            Err(3809),
+        ),
+    ] {
+        with_plan(sql, |_, ctx, res| match (want, res) {
+            (Ok(n), Ok(root)) => {
+                let got = applies(ctx, root);
+                assert!(got.len() >= n, "{sql}: {} applies", got.len());
+                for ap in got {
+                    let ap = ctx
+                        .arena
+                        .get(ap)
+                        .as_any()
+                        .downcast_ref::<LogicalApply>()
+                        .unwrap();
+                    assert!(ap.is_lateral, "{sql}");
+                }
+            }
+            (Err(code), Err(e)) => assert_eq!(e.code(), code, "{sql}: {e}"),
+            (want, got) => panic!("{sql}: want {want:?}, got {:?}", got.map(|_| ())),
+        });
+    }
+}
