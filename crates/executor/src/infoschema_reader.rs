@@ -1354,15 +1354,19 @@ async fn list_tables_for_columns(
 struct NoopGlobalVarAccessor;
 
 impl GlobalVarAccessor for NoopGlobalVarAccessor {
+    // glue: no-op GlobalVarAccessor for system SessionVars during view expansion
     fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
         Ok(String::new())
     }
+    // glue: no-op GlobalVarAccessor for system SessionVars during view expansion
     fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
         Ok(())
     }
+    // glue: no-op GlobalVarAccessor for system SessionVars during view expansion
     fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
         Ok(String::new())
     }
+    // glue: no-op GlobalVarAccessor for system SessionVars during view expansion
     fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
         Ok(())
     }
@@ -1379,6 +1383,7 @@ struct PreloadedViewIS {
 }
 
 impl InfoSchemaLookup for PreloadedViewIS {
+    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
         if let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone())) {
             return Ok(Arc::clone(t.meta()));
@@ -1386,6 +1391,7 @@ impl InfoSchemaLookup for PreloadedViewIS {
         InfoSchemaLookup::table_by_name(self.inner.as_ref(), schema, table)
     }
 
+    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
     fn full_table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Option<TableRef>, Error> {
         if let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone())) {
             return Ok(Some(Arc::clone(t)));
@@ -1393,6 +1399,7 @@ impl InfoSchemaLookup for PreloadedViewIS {
         InfoSchemaLookup::full_table_by_name(self.inner.as_ref(), schema, table)
     }
 
+    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
         if let Some(t) = self.by_id.get(&id) {
             return Ok(Some(Arc::clone(t.meta())));
@@ -1400,6 +1407,7 @@ impl InfoSchemaLookup for PreloadedViewIS {
         InfoSchemaLookup::table_by_id(self.inner.as_ref(), id)
     }
 
+    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
     fn full_table_by_id(&self, id: i64) -> Result<Option<TableRef>, Error> {
         if let Some(t) = self.by_id.get(&id) {
             return Ok(Some(Arc::clone(t)));
@@ -1407,6 +1415,7 @@ impl InfoSchemaLookup for PreloadedViewIS {
         InfoSchemaLookup::full_table_by_id(self.inner.as_ref(), id)
     }
 
+    // glue: InfoSchemaLookup delegation with preloaded view-dependency override
     fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
         if let Some(t) = self.by_id.get(&id) {
             return Ok(Some(Arc::clone(t.meta())));
@@ -1414,22 +1423,27 @@ impl InfoSchemaLookup for PreloadedViewIS {
         InfoSchemaLookup::find_table_by_tbl_or_part_id(self.inner.as_ref(), id)
     }
 
+    // glue: InfoSchemaLookup delegation to inner InfoSchema
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
         InfoSchemaLookup::schema_name_by_id(self.inner.as_ref(), id)
     }
 
+    // glue: InfoSchemaLookup delegation to inner InfoSchema
     fn schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
         InfoSchemaLookup::schema_by_id(self.inner.as_ref(), id)
     }
 
+    // glue: InfoSchemaLookup delegation to inner InfoSchema
     fn schema_meta_version(&self) -> i64 {
         InfoSchemaLookup::schema_meta_version(self.inner.as_ref())
     }
 
+    // glue: InfoSchemaLookup delegation to inner InfoSchema
     fn has_temporary_table(&self) -> bool {
         InfoSchemaLookup::has_temporary_table(self.inner.as_ref())
     }
 
+    // glue: InfoSchemaLookup snapshot clone
     fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
         Arc::new(self.clone())
     }
