@@ -67,6 +67,18 @@ pub const TableCollationCharacterSetApplicability: &str = "COLLATION_CHARACTER_S
 pub const TableVariablesInfo: &str = "VARIABLES_INFO";
 /// TableKeywords is the list of keywords.
 pub const TableKeywords: &str = "KEYWORDS";
+/// TableConstraints is the string constant of TABLE_CONSTRAINTS.
+pub const TableConstraints: &str = "TABLE_CONSTRAINTS";
+/// TableViews is the string constant of infoschema views table.
+pub const TableViews: &str = "VIEWS";
+/// TableSequences is the string constant of all sequences created by user.
+pub const TableSequences: &str = "SEQUENCES";
+/// TablePlacementPolicies is the string constant of placement policies table.
+pub const TablePlacementPolicies: &str = "PLACEMENT_POLICIES";
+/// TableCheckConstraints is the list of CHECK constraints.
+pub const TableCheckConstraints: &str = "CHECK_CONSTRAINTS";
+/// TableTiDBCheckConstraints is the list of CHECK constraints, with non-standard TiDB extensions.
+pub const TableTiDBCheckConstraints: &str = "TIDB_CHECK_CONSTRAINTS";
 
 /// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
 pub const CatalogVal: &str = "def";
@@ -128,7 +140,9 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TablePartitions, InformationSchemaDBID + 11),
     (TableKeyColumn, InformationSchemaDBID + 12),
     (TableReferConst, InformationSchemaDBID + 13),
+    (TableConstraints, InformationSchemaDBID + 16),
     (TableEngines, InformationSchemaDBID + 22),
+    (TableViews, InformationSchemaDBID + 23),
     (
         TableCollationCharacterSetApplicability,
         InformationSchemaDBID + 32,
@@ -140,6 +154,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     (TableClusterLog, InformationSchemaDBID + 48),
     (TableClusterHardware, InformationSchemaDBID + 49),
     (TableClusterSystemInfo, InformationSchemaDBID + 50),
+    (TableSequences, InformationSchemaDBID + 58),
     (TableStatementsSummary, InformationSchemaDBID + 59),
     (TableStatementsSummaryHistory, InformationSchemaDBID + 60),
     (
@@ -155,7 +170,10 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableDeadlocks,
         InformationSchemaDBID + 73,
     ),
+    (TablePlacementPolicies, InformationSchemaDBID + 79),
     (TableVariablesInfo, InformationSchemaDBID + 82),
+    (TableCheckConstraints, InformationSchemaDBID + 90),
+    (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
     (TableKeywords, InformationSchemaDBID + 92),
 ];
 
@@ -1248,6 +1266,178 @@ fn table_variables_info_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableConstraintsCols` (`pkg/infoschema/tables.go:646-653`).
+// glue: Go slice literal tableConstraintsCols
+fn table_constraints_cols() -> Vec<columnInfo> {
+    vec![
+        col("CONSTRAINT_CATALOG", mysql::TypeVarchar, 512),
+        col("CONSTRAINT_SCHEMA", mysql::TypeVarchar, 64),
+        col("CONSTRAINT_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_SCHEMA", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("CONSTRAINT_TYPE", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tableViewsCols` (`pkg/infoschema/tables.go:723-734`).
+// glue: Go slice literal tableViewsCols
+fn table_views_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("VIEW_DEFINITION", mysql::TypeLongBlob, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHECK_OPTION", mysql::TypeVarchar, 8)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("IS_UPDATABLE", mysql::TypeVarchar, 3)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("DEFINER", mysql::TypeVarchar, 77)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SECURITY_TYPE", mysql::TypeVarchar, 7)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHARACTER_SET_CLIENT", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("COLLATION_CONNECTION", mysql::TypeVarchar, 32)
+        },
+    ]
+}
+
+/// `tableSequencesCols` (`pkg/infoschema/tables.go:1295-1307`).
+// glue: Go slice literal tableSequencesCols
+fn table_sequences_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("TABLE_CATALOG", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SEQUENCE_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SEQUENCE_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CACHE", mysql::TypeTiny, 0)
+        },
+        col("CACHE_VALUE", mysql::TypeLonglong, 21),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CYCLE", mysql::TypeTiny, 0)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("INCREMENT", mysql::TypeLonglong, 21)
+        },
+        col("MAX_VALUE", mysql::TypeLonglong, 21),
+        col("MIN_VALUE", mysql::TypeLonglong, 21),
+        col("START", mysql::TypeLonglong, 21),
+        col("COMMENT", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `tablePlacementPoliciesCols` (`pkg/infoschema/tables.go:1633-1646`).
+// glue: Go slice literal tablePlacementPoliciesCols
+fn table_placement_policies_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("POLICY_ID", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CATALOG_NAME", mysql::TypeVarchar, 512)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("POLICY_NAME", mysql::TypeVarchar, 64)
+        },
+        col("PRIMARY_REGION", mysql::TypeVarchar, 1024),
+        col("REGIONS", mysql::TypeVarchar, 1024),
+        col("CONSTRAINTS", mysql::TypeVarchar, 1024),
+        col("LEADER_CONSTRAINTS", mysql::TypeVarchar, 1024),
+        col("FOLLOWER_CONSTRAINTS", mysql::TypeVarchar, 1024),
+        col("LEARNER_CONSTRAINTS", mysql::TypeVarchar, 1024),
+        col("SCHEDULE", mysql::TypeVarchar, 20),
+        col("FOLLOWERS", mysql::TypeLonglong, 21),
+        col("LEARNERS", mysql::TypeLonglong, 21),
+    ]
+}
+
+/// `tableCheckConstraintsCols` (`pkg/infoschema/tables.go:1716-1721`).
+// glue: Go slice literal tableCheckConstraintsCols
+fn table_check_constraints_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_CATALOG", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHECK_CLAUSE", mysql::TypeLongBlob, UnspecifiedLength)
+        },
+    ]
+}
+
+/// `tableTiDBCheckConstraintsCols` (`pkg/infoschema/tables.go:1724-1731`).
+// glue: Go slice literal tableTiDBCheckConstraintsCols
+fn table_tidb_check_constraints_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_CATALOG", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_SCHEMA", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CONSTRAINT_NAME", mysql::TypeVarchar, 64)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("CHECK_CLAUSE", mysql::TypeLongBlob, UnspecifiedLength)
+        },
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+    ]
+}
+
 /// `tableKeywords` (`pkg/infoschema/tables.go:1733-1736`).
 // glue: Go slice literal tableKeywords
 fn table_keywords_cols() -> Vec<columnInfo> {
@@ -1273,7 +1463,9 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TablePartitions, partitions_cols()),
             (TableKeyColumn, key_column_usage_cols()),
             (TableReferConst, refer_const_cols()),
+            (TableConstraints, table_constraints_cols()),
             (TableEngines, table_engines_cols()),
+            (TableViews, table_views_cols()),
             (
                 TableCollationCharacterSetApplicability,
                 table_collation_character_set_applicability_cols(),
@@ -1285,13 +1477,20 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             (TableClusterLoad, table_cluster_load_cols()),
             (TableClusterHardware, table_cluster_hardware_cols()),
             (TableClusterSystemInfo, table_cluster_system_info_cols()),
+            (TableSequences, table_sequences_cols()),
             (TableStatementsSummary, table_statements_summary_cols()),
             (
                 TableStatementsSummaryHistory,
                 table_statements_summary_cols(),
             ),
             (TableDeadlocks, table_deadlocks_cols()),
+            (TablePlacementPolicies, table_placement_policies_cols()),
             (TableVariablesInfo, table_variables_info_cols()),
+            (TableCheckConstraints, table_check_constraints_cols()),
+            (
+                TableTiDBCheckConstraints,
+                table_tidb_check_constraints_cols(),
+            ),
             (TableKeywords, table_keywords_cols()),
         ];
         crate::cluster::init(&mut m);
@@ -1736,7 +1935,7 @@ mod tests {
         let ids: Vec<i64> = t.meta().columns.iter().flatten().map(|c| c.id).collect();
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
         assert!(t.type_().is_virtual_table());
-        // Core 8 tables (D12.13 IS1) are registered; still-unported tables like `views` remain absent.
+        // Core 8 + SM1-SM3 tables are registered; still-unported tables like `triggers` remain absent.
         let tbls = is
             .table_by_name_resident(&db, &CIStr::new("tables"))
             .unwrap()
@@ -1744,7 +1943,7 @@ mod tests {
         assert_eq!(tbls.meta().id, InformationSchemaDBID + 2);
         assert_eq!(tbls.cols().len(), 27);
         assert!(
-            is.table_by_name_resident(&db, &CIStr::new("views"))
+            is.table_by_name_resident(&db, &CIStr::new("triggers"))
                 .map(|t| t.is_none())
                 .unwrap_or(true)
         );
@@ -1847,9 +2046,9 @@ mod tests {
             unported_count,
             ALL_GO_INFORMATION_SCHEMA_TABLES.len() - TABLE_NAME_TO_COLUMNS.len()
         );
-        assert!(is_unported_information_schema_table("VIEWS"));
-        assert!(is_unported_information_schema_table("sequences"));
-        assert!(is_unported_information_schema_table("table_constraints"));
+        assert!(is_unported_information_schema_table("TRIGGERS"));
+        assert!(is_unported_information_schema_table("routines"));
+        assert!(is_unported_information_schema_table("events"));
         assert!(!is_unported_information_schema_table("COLUMNS"));
         assert!(!is_unported_information_schema_table("tables"));
         assert!(!is_unported_information_schema_table("key_column_usage"));

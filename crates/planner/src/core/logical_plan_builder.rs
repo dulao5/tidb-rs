@@ -8175,20 +8175,24 @@ impl<'ast> PlanBuilder<'ast> {
         table_info: Arc<TableInfo>,
     ) -> Result<PlanId, Error> {
         use crate::core::memtable_infoschema_extractor::{
-            InfoSchemaColumnsExtractor, InfoSchemaIndexesExtractor,
-            InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
-            InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor,
-            InfoSchemaStatisticsExtractor, InfoSchemaTablesExtractor,
+            InfoSchemaCheckConstraintsExtractor, InfoSchemaColumnsExtractor,
+            InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor,
+            InfoSchemaPartitionsExtractor, InfoSchemaReferConstExtractor,
+            InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
+            InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor,
+            InfoSchemaTablesExtractor, InfoSchemaTiDBCheckConstraintsExtractor,
+            InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
             MemTablePredicateExtractor, StatementsSummaryExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableCharacterSets, TableCollationCharacterSetApplicability, TableCollations,
-            TableColumns, TableEngines, TableKeyColumn, TableKeywords, TablePartitions,
-            TableProfiling, TableReferConst, TableSchemata, TableStatementsSummary,
-            TableStatementsSummaryHistory, TableStatistics, TableTables, TableTiDBIndexes,
-            TableVariablesInfo,
+            TableCharacterSets, TableCheckConstraints, TableCollationCharacterSetApplicability,
+            TableCollations, TableColumns, TableConstraints, TableEngines, TableKeyColumn,
+            TableKeywords, TablePartitions, TablePlacementPolicies, TableProfiling,
+            TableReferConst, TableSchemata, TableSequences, TableStatementsSummary,
+            TableStatementsSummaryHistory, TableStatistics, TableTables, TableTiDBCheckConstraints,
+            TableTiDBIndexes, TableVariablesInfo, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8209,15 +8213,30 @@ impl<'ast> PlanBuilder<'ast> {
                         true,
                         Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
                     ),
+                    TableViews => (true, Some(Box::new(InfoSchemaViewsExtractor::new()))),
+                    TableSequences => (true, Some(Box::new(InfoSchemaSequenceExtractor::new()))),
+                    TableConstraints => (
+                        true,
+                        Some(Box::new(InfoSchemaTableConstraintsExtractor::new())),
+                    ),
+                    TableCheckConstraints => (
+                        true,
+                        Some(Box::new(InfoSchemaCheckConstraintsExtractor::new())),
+                    ),
+                    TableTiDBCheckConstraints => (
+                        true,
+                        Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
+                    ),
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1 + SM2).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM3).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
                     | TableCollationCharacterSetApplicability
                     | TableProfiling
                     | TableVariablesInfo
-                    | TableKeywords => (true, None),
+                    | TableKeywords
+                    | TablePlacementPolicies => (true, None),
                     _ => (false, None),
                 }
             } else {

@@ -649,6 +649,195 @@ impl Default for InfoSchemaReferConstExtractor {
 
 impl_infoschema_extractor!(InfoSchemaReferConstExtractor);
 
+/// Predicate extractor for `information_schema.views`.
+#[derive(Clone, Debug)]
+pub struct InfoSchemaViewsExtractor {
+    pub base: InfoSchemaBaseExtractor,
+}
+
+impl InfoSchemaViewsExtractor {
+    // go: NewInfoSchemaViewsExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: TableSchema,
+                    table: TableName,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![TableSchema, TableName],
+                ..InfoSchemaBaseExtractor::default()
+            },
+        }
+    }
+}
+
+impl Default for InfoSchemaViewsExtractor {
+    // glue: Default wrapper for NewInfoSchemaViewsExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl_infoschema_extractor!(InfoSchemaViewsExtractor);
+
+/// Predicate extractor for `information_schema.table_constraints`.
+#[derive(Clone, Debug)]
+pub struct InfoSchemaTableConstraintsExtractor {
+    pub base: InfoSchemaBaseExtractor,
+}
+
+impl InfoSchemaTableConstraintsExtractor {
+    // go: NewInfoSchemaTableConstraintsExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: TableSchema,
+                    table: TableName,
+                    constr_name: ConstraintName,
+                    constr_schema: ConstraintSchema,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![TableSchema, TableName, ConstraintName, ConstraintSchema],
+                ..InfoSchemaBaseExtractor::default()
+            },
+        }
+    }
+
+    // go: InfoSchemaTableConstraintsExtractor.HasConstraintSchema L1
+    pub fn has_constraint_schema(&self, name: &str) -> bool {
+        !self.base.filter(ConstraintSchema, name)
+    }
+
+    // go: InfoSchemaTableConstraintsExtractor.HasConstraint L1
+    pub fn has_constraint(&self, name: &str) -> bool {
+        !self.base.filter(ConstraintName, name)
+    }
+
+    // go: InfoSchemaTableConstraintsExtractor.HasPrimaryKey L1
+    pub fn has_primary_key(&self) -> bool {
+        !self.base.filter(ConstraintName, PRIMARY_KEY_NAME)
+    }
+}
+
+impl Default for InfoSchemaTableConstraintsExtractor {
+    // glue: Default wrapper for NewInfoSchemaTableConstraintsExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl_infoschema_extractor!(InfoSchemaTableConstraintsExtractor);
+
+/// Predicate extractor for `information_schema.check_constraints`.
+#[derive(Clone, Debug)]
+pub struct InfoSchemaCheckConstraintsExtractor {
+    pub base: InfoSchemaBaseExtractor,
+}
+
+impl InfoSchemaCheckConstraintsExtractor {
+    // go: NewInfoSchemaCheckConstraintsExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: ConstraintSchema,
+                    constr_name: ConstraintName,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![ConstraintSchema, ConstraintName],
+                ..InfoSchemaBaseExtractor::default()
+            },
+        }
+    }
+
+    // go: InfoSchemaCheckConstraintsExtractor.HasConstraint L1
+    pub fn has_constraint(&self, name: &str) -> bool {
+        !self.base.filter(ConstraintName, name)
+    }
+}
+
+impl Default for InfoSchemaCheckConstraintsExtractor {
+    // glue: Default wrapper for NewInfoSchemaCheckConstraintsExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl_infoschema_extractor!(InfoSchemaCheckConstraintsExtractor);
+
+/// Predicate extractor for `information_schema.tidb_check_constraints`.
+#[derive(Clone, Debug)]
+pub struct InfoSchemaTiDBCheckConstraintsExtractor {
+    pub base: InfoSchemaBaseExtractor,
+}
+
+impl InfoSchemaTiDBCheckConstraintsExtractor {
+    // go: NewInfoSchemaTiDBCheckConstraintsExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: ConstraintSchema,
+                    table: TableName,
+                    table_id: TableID,
+                    constr_name: ConstraintName,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![ConstraintSchema, TableName, TableID, ConstraintName],
+                ..InfoSchemaBaseExtractor::default()
+            },
+        }
+    }
+
+    // go: InfoSchemaTiDBCheckConstraintsExtractor.HasConstraint L1
+    pub fn has_constraint(&self, name: &str) -> bool {
+        !self.base.filter(ConstraintName, name)
+    }
+}
+
+impl Default for InfoSchemaTiDBCheckConstraintsExtractor {
+    // glue: Default wrapper for NewInfoSchemaTiDBCheckConstraintsExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl_infoschema_extractor!(InfoSchemaTiDBCheckConstraintsExtractor);
+
+/// Predicate extractor for `information_schema.sequences`.
+#[derive(Clone, Debug)]
+pub struct InfoSchemaSequenceExtractor {
+    pub base: InfoSchemaBaseExtractor,
+}
+
+impl InfoSchemaSequenceExtractor {
+    // go: NewInfoSchemaSequenceExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: SequenceSchema,
+                    table: SequenceName,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![SequenceSchema, SequenceName],
+                ..InfoSchemaBaseExtractor::default()
+            },
+        }
+    }
+}
+
+impl Default for InfoSchemaSequenceExtractor {
+    // glue: Default wrapper for NewInfoSchemaSequenceExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl_infoschema_extractor!(InfoSchemaSequenceExtractor);
+
 /// Predicate extractor for `information_schema.columns`.
 #[derive(Clone, Debug)]
 pub struct InfoSchemaColumnsExtractor {

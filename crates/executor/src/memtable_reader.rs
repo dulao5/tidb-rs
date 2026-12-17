@@ -20,9 +20,11 @@ use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_infoschema::memtables::{
-    TableCharacterSets, TableCollationCharacterSetApplicability, TableCollations, TableColumns,
-    TableEngines, TableKeyColumn, TableKeywords, TablePartitions, TableProfiling, TableReferConst,
-    TableSchemata, TableStatistics, TableTables, TableTiDBIndexes, TableVariablesInfo,
+    TableCharacterSets, TableCheckConstraints, TableCollationCharacterSetApplicability,
+    TableCollations, TableColumns, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
+    TablePartitions, TablePlacementPolicies, TableProfiling, TableReferConst, TableSchemata,
+    TableSequences, TableStatistics, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+    TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -62,7 +64,7 @@ pub struct MemTableReaderExec {
     // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
 }
 
-/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`).
+/// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`–`SM3`).
 // glue: dispatch table check in executorBuilder.buildMemTable
 fn is_ported_infoschema_table(table_name_o: &str) -> bool {
     matches!(
@@ -81,6 +83,12 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableProfiling
             | TableVariablesInfo
             | TableKeywords
+            | TableViews
+            | TableSequences
+            | TableConstraints
+            | TableCheckConstraints
+            | TableTiDBCheckConstraints
+            | TablePlacementPolicies
     )
 }
 
@@ -89,7 +97,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
 /// Lazy transaction activation (`sctx.activate_txn()`) and session context capture happen here,
 /// before `Executor::open`, because `open(&mut self, _ctx: &ExecCtx)` does not hold the session
 /// (N2).
-// go: executorBuilder.buildMemTable L2 (statements_summary, core 8 IS tables, and SM1 static/session tables implemented; remaining memory tables blocked-by:D12.13)
+// go: executorBuilder.buildMemTable L2 (statements_summary, core 8 IS tables, and SM1-SM3 static/schema-meta tables implemented; remaining memory tables blocked-by:D12.13)
 pub async fn build_mem_table(
     sctx: &mut dyn SessionContext,
     v: &PhysicalMemTable,

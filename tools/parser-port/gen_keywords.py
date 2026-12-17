@@ -20,11 +20,27 @@ def go_map(src, name):
     return re.findall(r'^\s*("(?:[^"\\]|\\.)*"|\w+)\s*:\s*("(?:[^"\\]|\\.)*"|\w+|\{\})', body, re.M)
 
 
+EXPECTED_KEYWORDS_COUNT = 662
+
+
 def go_keywords_slice(src):
     m = re.search(r"var Keywords = \[\]KeywordsType\{(.*?)\n\}", src, re.S)
     if not m:
         raise RuntimeError("var Keywords = []KeywordsType{...} not found in keywords.go")
-    return re.findall(r'^\s*\{("(?:[^"\\]|\\.)*"),\s*(true|false),\s*"[^"]*"\}', m.group(1), re.M)
+    body = m.group(1)
+    entries = re.findall(r'\{("(?:[^"\\]|\\.)*"),\s*(true|false),\s*"[^"]*"\}', body)
+    # Strip line comments and verify every brace-delimited struct literal matched.
+    code_only = re.sub(r"//.*", "", body)
+    brace_count = code_only.count("{")
+    if len(entries) != brace_count:
+        raise RuntimeError(
+            f"keywords.go parse mismatch: matched {len(entries)} entries, found {brace_count} '{{' literals"
+        )
+    if len(entries) != EXPECTED_KEYWORDS_COUNT:
+        raise RuntimeError(
+            f"keywords.go entry count mismatch: expected {EXPECTED_KEYWORDS_COUNT}, got {len(entries)}"
+        )
+    return entries
 
 
 def main():

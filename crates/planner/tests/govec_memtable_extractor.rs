@@ -21,10 +21,11 @@ use tidb_model::{AnyValue, ColumnInfo, DBInfo, SequenceInfo, TableInfo, ViewInfo
 use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::memtable_infoschema_extractor::{
-    InfoSchemaBaseExtractor, InfoSchemaColumnsExtractor, InfoSchemaIndexesExtractor,
-    InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
-    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaStatisticsExtractor,
-    InfoSchemaTablesExtractor,
+    InfoSchemaBaseExtractor, InfoSchemaCheckConstraintsExtractor, InfoSchemaColumnsExtractor,
+    InfoSchemaIndexesExtractor, InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
+    InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
+    InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor, InfoSchemaTablesExtractor,
+    InfoSchemaTiDBCheckConstraintsExtractor, InfoSchemaViewsExtractor,
 };
 use tidb_planner::core::physical_plans::{PhysicalMemTable, PhysicalSelection};
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
@@ -269,6 +270,30 @@ fn base_extractor_of(
     if let Some(e) = ext.as_any().downcast_ref::<InfoSchemaIndexesExtractor>() {
         return Some(&e.base);
     }
+    if let Some(e) = ext.as_any().downcast_ref::<InfoSchemaViewsExtractor>() {
+        return Some(&e.base);
+    }
+    if let Some(e) = ext.as_any().downcast_ref::<InfoSchemaSequenceExtractor>() {
+        return Some(&e.base);
+    }
+    if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<InfoSchemaTableConstraintsExtractor>()
+    {
+        return Some(&e.base);
+    }
+    if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<InfoSchemaCheckConstraintsExtractor>()
+    {
+        return Some(&e.base);
+    }
+    if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<InfoSchemaTiDBCheckConstraintsExtractor>()
+    {
+        return Some(&e.base);
+    }
     None
 }
 
@@ -484,6 +509,66 @@ fn run_extract(mock_is: &Arc<MockIs>, arg: &Value) -> Value {
             );
         }
     } else if let Some(e) = ext.as_any().downcast_ref::<InfoSchemaReferConstExtractor>() {
+        let constrs = str_array(arg, "constrs");
+        if !constrs.is_empty() {
+            probes.insert(
+                "has_constraint".into(),
+                json!(
+                    constrs
+                        .iter()
+                        .map(|n| e.has_constraint(n))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    } else if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<InfoSchemaTableConstraintsExtractor>()
+    {
+        probes.insert("has_primary_key".into(), json!(e.has_primary_key()));
+        let constrs = str_array(arg, "constrs");
+        if !constrs.is_empty() {
+            probes.insert(
+                "has_constraint".into(),
+                json!(
+                    constrs
+                        .iter()
+                        .map(|n| e.has_constraint(n))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        let cdbs = str_array(arg, "constr_dbs");
+        if !cdbs.is_empty() {
+            probes.insert(
+                "has_constraint_schema".into(),
+                json!(
+                    cdbs.iter()
+                        .map(|n| e.has_constraint_schema(n))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    } else if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<InfoSchemaCheckConstraintsExtractor>()
+    {
+        let constrs = str_array(arg, "constrs");
+        if !constrs.is_empty() {
+            probes.insert(
+                "has_constraint".into(),
+                json!(
+                    constrs
+                        .iter()
+                        .map(|n| e.has_constraint(n))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    } else if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<InfoSchemaTiDBCheckConstraintsExtractor>()
+    {
         let constrs = str_array(arg, "constrs");
         if !constrs.is_empty() {
             probes.insert(

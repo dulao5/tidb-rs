@@ -230,18 +230,18 @@ fn err_code(res: &Result<(), Error>) -> Option<isize> {
 
 /// Test ①: SELECT * FROM an unported information_schema table (`views`) → 1235 (blocked)
 ///
-/// The `information_schema.views` table exists in Go v8.5.8 but is not yet ported to the Rust
-/// implementation (core 8 tables are registered in D12.13 IS1).
+/// The `information_schema.triggers` table exists in Go v8.5.8 but is not yet ported to the Rust
+/// implementation (core 8 + SM1-SM3 tables are registered in D12.13).
 ///
 /// Issue #939 requests that we return 1235 (ER_NOT_SUPPORTED_YET) with a message showing
-/// "information_schema.views is not supported" instead of 1146.
+/// "information_schema.triggers is not supported" instead of 1146.
 #[test]
 fn test_select_from_information_schema_tables_returns_1235() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    // `information_schema.views` remains unported in D12.13 IS1 (core 8 tables are now registered).
-    let sql = "SELECT * FROM information_schema.views";
+    // `information_schema.triggers` remains unported in D12.13 SM3.
+    let sql = "SELECT * FROM information_schema.triggers";
 
     // Act
     let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
@@ -260,7 +260,7 @@ fn test_select_from_information_schema_tables_returns_1235() {
     let msg = format!("{res:?}");
     assert!(
         msg.contains("information_schema")
-            || msg.contains("views")
+            || msg.contains("triggers")
             || msg.contains("not supported"),
         "error message should mention information_schema or 'not supported', got: {msg}"
     );
@@ -274,8 +274,8 @@ fn test_explain_select_from_information_schema_tables_returns_1235() {
     let tables = spec_tables();
     let handle = spec_privilege_handle();
 
-    // `information_schema.views` remains unported in D12.13 IS1.
-    let sql = "EXPLAIN SELECT * FROM information_schema.views";
+    // `information_schema.triggers` remains unported in D12.13 SM3.
+    let sql = "EXPLAIN SELECT * FROM information_schema.triggers";
 
     // Act
     let res = plan_as_user(&tables, &handle, Some("root"), "information_schema", sql);
@@ -294,7 +294,7 @@ fn test_explain_select_from_information_schema_tables_returns_1235() {
     let msg = format!("{res:?}");
     assert!(
         msg.contains("information_schema")
-            || msg.contains("views")
+            || msg.contains("triggers")
             || msg.contains("not supported"),
         "error message should mention information_schema or 'not supported', got: {msg}"
     );
