@@ -6969,7 +6969,7 @@ mod kill_and_guard_tests {
                     for _ in 0..yields {
                         tokio::task::yield_now().await;
                     }
-                    Err(tidb_base::blocked::blocked("D13.1", "prepare"))
+                    Err(tidb_base::blocked::blocked("EXC.A3", "prepare"))
                 })
             }
             fn execute_prepared<'a>(

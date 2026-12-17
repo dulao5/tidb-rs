@@ -2617,12 +2617,12 @@ fn prepared_poc_only() {
     // New stack Blocked at PREPARE: the PoC owns it for good.
     let mut p = poc();
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
-    script.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
+    script.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     let info = block_on(r.prepare(&mut p, 1, POINT)).unwrap();
     assert_eq!(info.columns, p.columns);
     assert_eq!(
         r.owner(1),
-        Some(&Owner::Poc(Reason::Blocked("D13.1".into())))
+        Some(&Owner::Poc(Reason::Blocked("EXC.A3".into())))
     );
     script.lock().unwrap().answer = Some(Answer::Rows);
     assert_eq!(
@@ -2639,10 +2639,10 @@ fn prepared_poc_only() {
     );
     // strict: a statement blocked at PREPARE reports 1235 at EXECUTE.
     let (mut s, sscript) = scripted(NewStackMode::Strict, &p);
-    sscript.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
+    sscript.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     block_on(s.prepare(&mut p, 3, POINT)).unwrap();
     let e = block_on(s.execute(&mut p, 3, vec![])).unwrap_err();
-    assert!(e.code == 1235 && e.message.contains("blocked-by:D13.1"));
+    assert!(e.code == 1235 && e.message.contains("blocked-by:EXC.A3"));
     // ... but not one that was never a candidate.
     block_on(s.prepare(&mut p, 4, "SELECT json_schema_valid() FROM t")).unwrap();
     assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
@@ -2688,7 +2688,7 @@ fn prepared_both_fail() {
     let mut p = poc();
     p.prepare_fails = true;
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
-    script.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
+    script.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     let e = block_on(r.prepare(&mut p, 1, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
     assert!(e.message.contains("on the PoC"), "{}", e.message);
@@ -2713,7 +2713,7 @@ fn close_by_owner() {
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
     script.lock().unwrap().prepare = Some(Answer::Rows);
     block_on(r.prepare(&mut p, 1, POINT)).unwrap();
-    script.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
+    script.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     block_on(r.prepare(&mut p, 2, POINT)).unwrap();
     p.prepare_fails = true;
     script.lock().unwrap().prepare = Some(Answer::Rows);
@@ -3427,7 +3427,7 @@ fn both_prepared_statement_gets_the_decision_and_new_stack_warnings() {
     );
     assert_eq!(r.last.engine, Engine::New);
     // New-stack Blocked at PREPARE: the PoC owns it and answers SHOW WARNINGS.
-    script.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
+    script.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     block_on(r.prepare(&mut p, 2, POINT)).unwrap();
     assert_eq!(r.last.engine, Engine::Poc);
     assert!(p.cacheability.contains_key(&2));
@@ -3468,7 +3468,7 @@ fn poc_prepare_checks_tables_in_the_new_session_info_schema() {
 fn router_error_clears_the_poc_warnings() {
     let mut p = poc();
     let (mut s, sscript) = scripted(NewStackMode::Strict, &p);
-    sscript.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
+    sscript.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     block_on(s.prepare(&mut p, 1, POINT)).unwrap();
     assert_eq!(p.warnings_cleared, 0);
     block_on(s.execute(&mut p, 1, vec![])).unwrap_err();
@@ -3752,7 +3752,7 @@ fn runtime_kill_oom_runaway_never_fallback_and_restore_preserves_kill() {
                 Box::pin(async move { Err(err) })
             }
             fn prepare<'a>(&'a mut self, _sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>> {
-                Box::pin(async { Err(blocked("D13.1", "prepare")) })
+                Box::pin(async { Err(blocked("EXC.A3", "prepare")) })
             }
             fn execute_prepared<'a>(
                 &'a mut self,
