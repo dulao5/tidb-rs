@@ -2128,9 +2128,10 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// buildProjectionField builds the field object according to SelectField in projection.
     /// Correlated columns exist only in subqueries (D09.6), so the correlated-column arm is
-    /// not here. A redundant column of a NATURAL / USING join that is missing from the join's
-    /// full schema panics, as Go's nil name does.
-    // go: PlanBuilder.buildProjectionField L2 (correlated columns are subqueries')
+    /// not here. A column found neither in the plan's schema nor in a NATURAL / USING join's
+    /// full schema is an internal error where Go dereferences the nil name and panics
+    /// (#1203, CONSTITUTION art. 9.3: a reproduced panic, fixed as go-bug-fixed).
+    // go: PlanBuilder.buildProjectionField L2 (correlated columns are subqueries'; a nil name is ErrInternal instead of Go's panic, #1203)
     fn build_projection_field(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -2156,8 +2157,10 @@ impl<'ast> PlanBuilder<'ast> {
                 let idx = schema_of(&ctx.arena, p).column_index(col);
                 // The column maybe the one from join's redundant part.
                 let name = if idx == -1 {
-                    find_col_from_natural_using_join(&ctx.arena, p, col)
-                        .expect("a column of the redundant side of a NATURAL / USING join")
+                    // Go dereferences a nil name here (#1203): an internal error, not a panic.
+                    find_col_from_natural_using_join(&ctx.arena, p, col).ok_or_else(|| {
+                        ErrInternal.gen_with_stack("select field not in the full schema", vec![])
+                    })?
                 } else {
                     Arc::clone(&names_of(&ctx.arena, p)[idx as usize])
                 };
@@ -10556,7 +10559,15 @@ fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
 /// plan will be `join->selection->projection`. The schema of the `selection`
 /// will be `[t1.a]`, thus we need to recursively retrieve the `t2.a` from the
 /// underlying join.
-// go: findColFromNaturalUsingJoin L1 [M-PLAN]
+///
+/// Go v8.5.8 has no `*LogicalApply` case, so a select field naming the redundant column of a
+/// USING / NATURAL join below a LATERAL apply gets a nil name and Go panics (#1203,
+/// CONSTITUTION art. 9.3, go-bug-fixed). tidb-rs looks into the apply the way Go's
+/// findFieldNameFromNaturalUsingJoin (expression_rewriter.go:2663-2678) does when it resolved
+/// the same column: the apply's own full schema (a LATERAL join over a USING / NATURAL join),
+/// or, without one, its outer (left) child. A column not in the full schema returns `None`
+/// (Go would index the names with -1).
+// go: findColFromNaturalUsingJoin L2 [M-PLAN] (adds the LogicalApply case of findFieldNameFromNaturalUsingJoin, #1203)
 fn find_col_from_natural_using_join(
     arena: &PlanArena,
     p: PlanId,
@@ -10576,10 +10587,18 @@ fn find_col_from_natural_using_join(
                 .downcast_ref::<LogicalJoin>(p)
                 .expect("a Join is a LogicalJoin");
             let full_schema = x.full_schema.as_ref()?;
-            let idx = full_schema.column_index(col);
-            Some(Arc::clone(
-                &x.full_names[usize::try_from(idx).expect("the column is in the full schema")],
-            ))
+            let idx = usize::try_from(full_schema.column_index(col)).ok()?;
+            Some(Arc::clone(&x.full_names[idx]))
+        }
+        LogicalKind::Apply => {
+            let x = arena
+                .downcast_ref::<LogicalApply>(p)
+                .expect("an Apply is a LogicalApply");
+            let Some(full_schema) = x.join.full_schema.as_ref() else {
+                return find_col_from_natural_using_join(arena, node.children()[0], col);
+            };
+            let idx = usize::try_from(full_schema.column_index(col)).ok()?;
+            Some(Arc::clone(&x.join.full_names[idx]))
         }
         _ => None,
     }

@@ -2215,3 +2215,42 @@ fn explain_analyze_shows_memory_of_executors_closed_before_render() {
         assert_eq!(row[8], disk.unwrap_or("N/A"), "{sql}: disk of {row:?}");
     }
 }
+
+/// A select field naming the redundant column of a USING / NATURAL join below a LATERAL
+/// derived table (#1203): Go v8.5.8 panics on it (`findColFromNaturalUsingJoin` has no
+/// `LogicalApply` case, `pkg/planner/core/logical_plan_builder.go:1660-1671`, so
+/// `buildProjectionFieldNameFromColumns` dereferences a nil name); tidb-rs (CONSTITUTION
+/// art. 9.3, ruling R95) returns the rows and result columns of the same statement without
+/// the LATERAL table, which yields exactly one row per outer row.
+#[test]
+fn lateral_over_a_using_join_returns_the_rows_without_lateral() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = join_tables_store();
+    let mut s = join_tables_session(&store);
+    for (lateral, plain) in [
+        (
+            "SELECT s2.id, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 USING (id), LATERAL (SELECT s2.id + 1 AS x) d",
+            "SELECT s2.id, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 USING (id)",
+        ),
+        (
+            "SELECT y.a, y.b FROM t2 x NATURAL JOIN t2 y, LATERAL (SELECT y.a + 1 AS z) d",
+            "SELECT y.a, y.b FROM t2 x NATURAL JOIN t2 y",
+        ),
+    ] {
+        let got = run_sorted(&mut s, lateral);
+        let want = run_sorted(&mut s, plain);
+        assert!(!want.1.is_empty(), "{plain}");
+        assert_eq!(got, want, "{lateral}");
+    }
+    // The LATERAL column itself sees the redundant column's value.
+    let (_, rows) = run_sorted(
+        &mut s,
+        "SELECT s2.id, d.x FROM sbtest1 s1 JOIN sbtest1 s2 USING (id), LATERAL (SELECT s2.id + 1 AS x) d",
+    );
+    let mut want: Vec<Vec<String>> = (1..=10)
+        .map(|i| vec![i.to_string(), (i + 1).to_string()])
+        .collect();
+    want.sort();
+    assert_eq!(rows, want);
+}
