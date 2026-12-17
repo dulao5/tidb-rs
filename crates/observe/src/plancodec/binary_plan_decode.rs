@@ -367,6 +367,8 @@ mod tests {
             decode_binary_plan(&BinaryPlanDiscardedEncoded).unwrap(),
             "(plan discarded because too long)"
         );
+        // R91 (#1177): empty tipb.ExplainData (nil pb.Main) returns "" instead of panicking.
+        assert_eq!(decode_binary_plan("AA==").unwrap(), "");
         assert!(decode_binary_plan("not-valid-base64!").is_err());
         assert!(decode_binary_plan("").is_err());
     }

@@ -7970,9 +7970,17 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
         vec![a1, a2],
     )
     .unwrap_err();
-    let argc_msg = argc_err.to_string();
-    assert!(
-        argc_msg.contains("1582") || argc_msg.contains("Incorrect parameter count"),
-        "expected 1582 ErrIncorrectParameterCount, got: {argc_msg}"
+    assert_eq!(argc_err.code(), 1582, "{argc_err}");
+
+    // Case 8 (R92, #1177): 12..=18-byte index key returns MVCC info JSON cleanly without panicking.
+    // Go `builtinTiDBMVCCInfoSig.evalString` (`pkg/expression/builtin_info.go:971`) echoes the input
+    // string `s` verbatim as `"key"` (`mvccInfoResult{s, resp}`), preserving lowercase hex.
+    store.calls.lock().unwrap().clear();
+    let short_idx_hex = "7480000000000002e65f6980";
+    let json_short = eval_mvcc(short_idx_hex);
+    assert_eq!(
+        json_short,
+        r#"[{"key":"7480000000000002e65f6980","mvcc":{"info":{}}}]"#
     );
+    assert_eq!(store.calls.lock().unwrap().len(), 1);
 }

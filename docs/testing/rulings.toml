@@ -1355,3 +1355,83 @@ rationale = "Reproducible runtime panic in Go TiDB v8.5.8 when `tidb_enable_new_
 approver = "zhigang-du"
 approved = "2026-12-17"
 reopen = "Upstream fixes the empty `baseCols` panic in `PlanBuilder.buildProjection` (pkg/planner/core/logical_plan_builder.go:1909-1910) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- extractTablePartition panics when ')' precedes '(' in table name (D08.9 MISC5b-1, #1175) ----
+
+[[ruling]]
+id = "R89"
+name = "extract-table-partition-reversed-parens-no-panic"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/planner/src/core/expression_codec_fn.rs::codec_encode_and_decode_roundtrip_and_edge_cases"
+source = "#1175 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §15.2; Constitution Art. 9.3 (owner approved 2026-12-17 via Maya)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `extractTablePartition` (`pkg/planner/core/expression_codec_fn.go:111-118`) checks `start != -1 && end != -1` without verifying `end > start` before slicing `str[start+1:end]`. On `SELECT TIDB_ENCODE_RECORD_KEY('db', 'tp)x(', 3)` (any table name where `)` precedes `(`), Go panics with `ERROR 1105 (HY000): runtime error: slice bounds out of range [5:2]`. `tidb-rs` guards `end > start` in `crates/planner/src/core/expression_codec_fn.rs::extract_table_partition`, treats the string as a plain table name, and returns `ERROR 1146 (42S02): Table 'db.tp)x(' doesn't exist`."
+rationale = "Reproducible slice-bounds panic in Go TiDB v8.5.8 on malformed error-path input that does not alter cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-17"
+reopen = "Upstream adds an `end > start` guard in `extractTablePartition` (`pkg/planner/core/expression_codec_fn.go:111-118`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- CommonHandle PK-count mismatch prints []types.Datum fields with %d instead of len(vals) (D08.9 MISC5b-1, #1175) ----
+
+[[ruling]]
+id = "R90"
+name = "encode-record-key-common-handle-pk-count-format"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/planner/src/core/expression_codec_fn.rs::codec_encode_and_decode_roundtrip_and_edge_cases"
+source = "#1175 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §15.2; Constitution Art. 9.3 (owner approved 2026-12-17 via Maya)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `encodeRecordKey` (`pkg/planner/core/expression_codec_fn.go:136`) formats CommonHandle PK-count mismatch as `errors.Errorf(\"pk column count mismatch, expected %d, got %d\", len(pkCols), vals)` (passing the `[]types.Datum` slice instead of `len(vals)` to `%d`), causing `fmt` to print each `types.Datum` struct field with `%d`. `tidb-rs` formats `vals.len()` as an integer (e.g. `expected 2, got 1`)."
+rationale = "Clear `fmt` argument bug in Go TiDB v8.5.8 dumping raw `[]types.Datum` struct fields in an error message instead of `len(vals)`, without affecting cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-17"
+reopen = "Upstream fixes `vals` to `len(vals)` in `pkg/planner/core/expression_codec_fn.go:136` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- DecodeBinaryPlan panics on nil pb.Main for empty ExplainData (D08.9 MISC5b-2, #1177) ----
+
+[[ruling]]
+id = "R91"
+name = "decode-binary-plan-nil-main-returns-empty"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/observe/src/plancodec/binary_plan_decode.rs::decode_binary_plan_discarded_and_errors"
+source = "#1177 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §15.3; Constitution Art. 9.3 (owner approved 2026-12-17 via Maya)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `DecodeBinaryPlan` (`pkg/util/plancodec/binary_plan_decode.go:46`) passes `pb.Main` directly to `decodeBinaryOperator` without checking `pb.Main == nil`. When base64+snappy input decodes to an empty `tipb.ExplainData` (e.g. `SELECT TIDB_DECODE_BINARY_PLAN('AA==')`), Go dereferences nil and panics with `ERROR 1105 (HY000): runtime error: invalid memory address or nil pointer dereference`. `tidb-rs` checks `if let Some(main)` in `crates/observe/src/plancodec/binary_plan_decode.rs::decode_binary_plan` and returns `\"\"`, matching Go's own `if len(rows) == 0 { return \"\", nil }` intent on line 50."
+rationale = "Reproducible nil-pointer dereference panic in Go TiDB v8.5.8 on malformed empty-message input without altering cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-17"
+reopen = "Upstream guards `pb.Main == nil` in `pkg/util/plancodec/binary_plan_decode.go:46` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- IsTempIndexKey panics on 12..=18-byte index keys in TIDB_MVCC_INFO (D08.9 MISC5b-2, #1177) ----
+
+[[ruling]]
+id = "R92"
+name = "tidb-mvcc-info-short-index-key-no-panic"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::misc5b2_tidb_mvcc_info_json_wire_and_temp_index"
+source = "#1177 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §15.3; Constitution Art. 9.3 (owner approved 2026-12-17 via Maya)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `builtinTiDBMVCCInfoSig.evalString` (`pkg/expression/builtin_info.go:957`) checks `tablecodec.IsIndexKey(encodedKey)` (which only requires `len >= 11` with `\"t\"` + `\"_i\"` markers) and immediately calls `tablecodec.IsTempIndexKey(encodedKey)` (`pkg/tablecodec/tablecodec.go:1305`), which slices `indexKey[11:19]` without checking length. For any 12..=18-byte index key (e.g. `SELECT TIDB_MVCC_INFO('7480000000000002e65f6980')`), Go panics with `ERROR 1105 (HY000): runtime error: slice bounds out of range [:19] with capacity 12`. `tidb-rs` guards `encoded_key.len() >= 19` in `crates/expression/src/builtin_info.rs::tidb_mvcc_info_eval` and returns the MVCC info JSON cleanly."
+rationale = "Reproducible slice-bounds panic in Go TiDB v8.5.8 on malformed short index keys without altering cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-17"
+reopen = "Upstream guards `len(indexKey) >= 19` in `IsTempIndexKey` (`pkg/tablecodec/tablecodec.go:1305`) or `builtinTiDBMVCCInfoSig.evalString` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- tidbMVCCInfoFunctionClass omits verifyArgs and panics on wrong argc (D08.9 MISC5b-2, #1177) ----
+
+[[ruling]]
+id = "R93"
+name = "tidb-mvcc-info-wrong-argc-returns-1582"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::misc5b2_tidb_mvcc_info_json_wire_and_temp_index"
+source = "#1177 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §15.3; Constitution Art. 9.3 (owner approved 2026-12-17 via Maya)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `tidbMVCCInfoFunctionClass` is registered with `baseFunctionClass{ast.TiDBMVCCInfo, 1, 1}` (`pkg/expression/builtin.go:174`), but `tidbMVCCInfoFunctionClass.getFunction` (`pkg/expression/builtin_info.go:910-917`) omits `c.verifyArgs(args)`. Calling `SELECT TIDB_MVCC_INFO('74', 'x')` falls into `newBaseBuiltinFuncWithTp`, which executes `panic(\"unexpected length of args and argTps\")` (recovered into `ERROR 1105`). `tidb-rs` calls `self.base.verify_args(&args)?` like every other `FunctionClass` in `builtin_info.rs`, returning the standard `ERROR 1582 (42000): Incorrect parameter count in the call to native function 'tidb_mvcc_info'`."
+rationale = "Reproducible missing `verifyArgs` panic in Go TiDB v8.5.8 where every other SQL builtin returns standard MySQL error 1582 without affecting cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+approver = "zhigang-du"
+approved = "2026-12-17"
+reopen = "Upstream adds `c.verifyArgs(args)` to `tidbMVCCInfoFunctionClass.getFunction` (`pkg/expression/builtin_info.go:910-917`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
