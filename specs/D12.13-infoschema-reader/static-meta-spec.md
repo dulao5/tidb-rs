@@ -1,6 +1,6 @@
 # D12.13 `INFORMATION_SCHEMA` 读路径补充 spec：`infoschema-static-meta`
 
-状态：第二批静态/本地元数据/权限表设计（待评审，reviewer: Lucky）。承接 [spec.md](spec.md)（首期核心 8 表，`IS1`–`IS4` 已全部合入）与 `tidb-rs-tracker` `data/block_parts.tsv` 中的 `D12.13` 优先切片 `infoschema-static-meta`（原登记 23 个 Go 函数）。
+状态：已完成交付（spec `#1192`；实现 `SM1` `#1193` + `tracker#305`、`SM2` `#1196`、`SM3` `#1199` + `tracker#306`、`SM4` `#1200` + `tracker#307`）。承接 [spec.md](spec.md)（首期核心 8 表，`IS1`–`IS4` 已全部合入）与 `tidb-rs-tracker` `data/block_parts.tsv` 中的 `D12.13` 切片 `infoschema-static-meta`（交付 20 / 20 函数，3 个 PD/Runaway 函数收口重分至 `cluster-storage-diag` / `runtime-local-diag`）。
 
 ---
 
