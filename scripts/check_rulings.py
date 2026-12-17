@@ -6,7 +6,7 @@
 
 Schema check: the file uses only the TOML subset tools/ab/src/rulings.rs reads; every ruling
 has the required fields with allowed values (approver `maintainer` and `expires` only for
-cosmetic rulings, a date unless pending); regexes compile; a `test` names an existing test
+cosmetic rulings, `maintainer-9.3` only for divergence rulings citing Art. 9.3, a date unless pending); regexes compile; a `test` names an existing test
 function; a matched ruling's `example` is a statement its match rule covers (integrationtest
 examples are looked up in the pinned test tree given with --tests, i.e.
 `$(scripts/tidb-reference.sh)/tests/integrationtest/t`; without --tests only their form is
@@ -41,7 +41,10 @@ MATCHED_PLANES = ("rows", "order", "columns", "metadata", "error", "warnings", "
 OTHER_PLANES = ("session", "protocol", "tool", "observability", "behaviour")
 LAYERS = ("integrationtest", "workload", "tiflash", "none")
 CLASSES = ("divergence", "cosmetic", "go-gap")
-APPROVERS = ("zhigang-du", "maintainer", "pending-owner")
+# `maintainer-9.3`: a divergence the maintainer confirmed under CONSTITUTION art. 9.3 (a wrong-rows or
+# panic bug reproduced on Go v8.5.8); the owner hears of it in the daily report and may overturn it.
+APPROVERS = ("zhigang-du", "maintainer", "maintainer-9.3", "pending-owner")
+ART93 = "maintainer-9.3"
 PENDING = "pending-owner"
 REQUIRED = ("id", "name", "class", "plane", "layer", "source", "evidence", "rationale", "approver",
             "reopen")
@@ -197,6 +200,8 @@ def check(doc, tests_dir=None):
             problems.append(f"{rid}: approver must be one of {APPROVERS}")
         if approver == "maintainer" and cls != "cosmetic":
             problems.append(f"{rid}: only cosmetic rulings may be approved by a maintainer")
+        if approver == ART93 and (cls != "divergence" or "9.3" not in str(r.get("source", ""))):
+            problems.append(f"{rid}: {ART93} is only for divergence rulings whose source cites Art. 9.3")
         if approver == PENDING:
             if "approved" in r:
                 problems.append(f"{rid}: a pending ruling has no approval date")

@@ -1588,3 +1588,49 @@ fn lateral_cases_of_the_go_tests() {
         });
     }
 }
+
+/// A select field naming the redundant column of a USING / NATURAL join below a LATERAL
+/// apply (#1203): the field takes the name of the join's full schema, as without LATERAL.
+/// Go v8.5.8's findColFromNaturalUsingJoin does not look into a LogicalApply and panics on
+/// the nil name; tidb-rs (art. 9.3, go-bug-fixed) resolves it like the expression rewriter's
+/// findFieldNameFromNaturalUsingJoin does.
+#[test]
+fn lateral_over_using_join_selects_the_redundant_column() {
+    let field_names = |sql: &str| {
+        build_ok(sql, |ctx, root| {
+            ctx.arena
+                .get(root)
+                .output_names(&ctx.arena)
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{}|{}.{}|{}.{}",
+                        n.db_name.l,
+                        n.orig_tbl_name.l,
+                        n.orig_col_name.l,
+                        n.tbl_name.l,
+                        n.col_name.l
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    for (lateral, plain) in [
+        (
+            "SELECT t2.a, t2.b FROM t1 JOIN t2 USING (a), LATERAL (SELECT t2.a + 1 AS x) d",
+            "SELECT t2.a, t2.b FROM t1 JOIN t2 USING (a), t3 d",
+        ),
+        (
+            "SELECT t2.a, t2.b FROM t1 NATURAL JOIN t2, LATERAL (SELECT t2.b + 1 AS x) d",
+            "SELECT t2.a, t2.b FROM t1 NATURAL JOIN t2, t3 d",
+        ),
+        (
+            "SELECT t2.a FROM t1 JOIN t2 USING (a) JOIN LATERAL (SELECT t1.b AS x) d ON true WHERE t2.a > 0",
+            "SELECT t2.a FROM t1 JOIN t2 USING (a) JOIN t3 d ON true WHERE t2.a > 0",
+        ),
+    ] {
+        let got = field_names(lateral);
+        assert_eq!(got, field_names(plain), "{lateral}");
+        assert_eq!(got[0], "test|t2.a|t2.a", "{lateral}");
+    }
+}
