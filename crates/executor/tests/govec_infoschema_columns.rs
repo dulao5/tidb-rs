@@ -418,6 +418,19 @@ async fn build_fixture_is() -> InfoSchemaRef {
         generated_expr_string: "`id` + 10".to_owned(),
         ..ColumnInfo::default()
     });
+    let c_ts_expr_now = Arc::new(ColumnInfo {
+        id: 21,
+        name: CIStr::new("c_ts_expr_now"),
+        offset: 20,
+        field_type: ft_time(mysql::TypeTimestamp, 0, mysql::OnUpdateNowFlag),
+        state: StatePublic,
+        default_value: AnyValue::Value(tidb_base::gostd::json::Value::String(
+            "CURRENT_TIMESTAMP".to_owned(),
+        )),
+        default_is_expr: true,
+        comment: "expr default ts".to_owned(),
+        ..ColumnInfo::default()
+    });
 
     let mut ft_bit = new_field_type(mysql::TypeBit);
     ft_bit.set_flen(8);
@@ -565,6 +578,7 @@ async fn build_fixture_is() -> InfoSchemaRef {
             ),
             mk_col(19, 18, "c_bit", ft_bit, Some(b"\x05"), ""),
             mk_col(20, 19, "c_json", ft_json, None, ""),
+            c_ts_expr_now,
         ]),
         ..TableInfo::default()
     });
