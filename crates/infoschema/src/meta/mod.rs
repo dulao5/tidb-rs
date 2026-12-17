@@ -1581,6 +1581,9 @@ pub async fn get_oldest_schema_version(mvcc: &dyn tidb_kv::kv::MvccStorage) -> R
 #[cfg(test)]
 mod rl5_ddl_job_filter_tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tidb_kv::kv::Snapshot;
 
     #[test]
     fn extract_and_match_job_names() {
@@ -1603,5 +1606,157 @@ mod rl5_ddl_job_filter_tests {
         // Go precedence: ((schemaNames empty || schemaNames has s) && tableNames empty) || tableNames has t
         assert!(is_job_match(payload, &db_other, &tbl_t1).unwrap());
         assert!(!is_job_match(payload, &db_test, &tbl_t2).unwrap());
+    }
+
+    struct MemSnap(std::collections::BTreeMap<Vec<u8>, Vec<u8>>);
+
+    struct MemIter {
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+        idx: usize,
+        cur_key: Key,
+    }
+
+    impl tidb_kv::kv::Iterator for MemIter {
+        fn valid(&self) -> bool {
+            self.idx < self.pairs.len()
+        }
+        fn key(&self) -> &Key {
+            &self.cur_key
+        }
+        fn value(&self) -> &[u8] {
+            self.pairs.get(self.idx).map_or(&[], |p| p.1.as_slice())
+        }
+        fn next(&mut self) -> tidb_kv::kv::KvFuture<'_, ()> {
+            self.idx += 1;
+            self.cur_key = Key(self
+                .pairs
+                .get(self.idx)
+                .map(|p| p.0.clone())
+                .unwrap_or_default());
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&mut self) {}
+    }
+
+    impl tidb_kv::kv::Getter for MemSnap {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            k: &'a Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            let res = match self.0.get(&k.0) {
+                Some(v) => Ok(tidb_kv::kv::new_value_entry(v.clone(), 0)),
+                None => Err(tidb_kv::error::ErrNotExist.clone()),
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    impl tidb_kv::kv::Retriever for MemSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            upper: &'f Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            let pairs: Vec<_> = self
+                .0
+                .range(k.0.clone()..)
+                .take_while(|(key, _)| upper.0.is_empty() || key.as_slice() < upper.0.as_slice())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let cur_key = Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+            Box::pin(async move {
+                Ok(Box::new(MemIter {
+                    pairs,
+                    idx: 0,
+                    cur_key,
+                }) as Box<dyn tidb_kv::kv::Iterator + 'a>)
+            })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            lower: &'f Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            let pairs: Vec<_> = self
+                .0
+                .iter()
+                .rev()
+                .filter(|(key, _)| {
+                    (k.0.is_empty() || key.as_slice() < k.0.as_slice())
+                        && (lower.0.is_empty() || key.as_slice() >= lower.0.as_slice())
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let cur_key = Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+            Box::pin(async move {
+                Ok(Box::new(MemIter {
+                    pairs,
+                    idx: 0,
+                    cur_key,
+                }) as Box<dyn tidb_kv::kv::Iterator + 'a>)
+            })
+        }
+    }
+
+    impl tidb_kv::kv::BatchGetter for MemSnap {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            unimplemented!()
+        }
+    }
+
+    impl Snapshot for MemSnap {
+        fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+    }
+
+    #[tokio::test]
+    async fn owned_last_history_ddl_jobs_iterator_resumes_across_batches_with_boundary_filters() {
+        let mut pairs = std::collections::BTreeMap::new();
+        let encoder = crate::structure::new_structure(
+            Arc::new(MemSnap(std::collections::BTreeMap::new())),
+            mMetaPrefix,
+        );
+        // 16 history jobs (IDs 1..=16) with filtered-out entries placed right at batch boundaries
+        // and spanning an entire intermediate range (IDs 7..=10 all skipped).
+        let keep_ids: HashSet<i64> = [16, 14, 13, 11, 6, 4, 2, 1].into_iter().collect();
+        for id in 1i64..=16 {
+            let (db, tbl) = if keep_ids.contains(&id) {
+                ("rl5", "t_keep")
+            } else {
+                ("other", "t_skip")
+            };
+            let payload =
+                format!(r#"{{"id":{id},"schema_name":"{db}","table_name":"{tbl}","state":5}}"#);
+            let k = encoder.encode_hash_data_key(mDDLJobHistoryKey, &(id as u64).to_be_bytes());
+            pairs.insert(k, payload.into_bytes());
+        }
+
+        let snap: Arc<dyn Snapshot> = Arc::new(MemSnap(pairs));
+        let m = new_reader(snap);
+        let dbs: HashSet<String> = ["rl5".to_owned()].into_iter().collect();
+        let mut iter = m.owned_last_history_ddl_jobs_iterator_with_filter(dbs, HashSet::new());
+
+        let mut batches = Vec::new();
+        loop {
+            let batch = iter.get_last_jobs(2).await.unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            batches.push(batch.into_iter().map(|j| j.id).collect::<Vec<_>>());
+        }
+
+        // 4 full batches of size 2 across filtered boundaries and an all-filtered middle range.
+        assert_eq!(
+            batches,
+            vec![vec![16, 14], vec![13, 11], vec![6, 4], vec![2, 1]]
+        );
+        // Subsequent call stays cleanly at EOF.
+        assert!(iter.get_last_jobs(2).await.unwrap().is_empty());
     }
 }

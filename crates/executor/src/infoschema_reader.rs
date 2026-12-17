@@ -3190,7 +3190,7 @@ impl crate::internal::exec::executor::Executor for DDLJobsReaderExec {
 
     /// Next streams running DDL jobs followed by history DDL jobs in chunks
     /// (`pkg/executor/infoschema_reader.go:1725`).
-    // go: DDLJobsReaderExec.Next L1
+    // go: DDLJobsReaderExec.Next L2 (R96 / #1215: loops past any empty privilege-filtered batch — initial or intermediate — instead of returning early EOF)
     async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         let cap = self.max_chunk_size().max(1) as usize;
         req.grow_and_reset(cap);

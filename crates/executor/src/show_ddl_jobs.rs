@@ -564,4 +564,422 @@ mod tests {
         assert!(r.is_null(10));
         assert_eq!(r.get_string(12), b"CREATE TABLE t0 (a INT)");
     }
+
+    struct MemSnap(std::collections::BTreeMap<Vec<u8>, Vec<u8>>);
+
+    struct MemIter {
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+        idx: usize,
+        cur_key: tidb_kv::key::Key,
+    }
+
+    impl tidb_kv::kv::Iterator for MemIter {
+        fn valid(&self) -> bool {
+            self.idx < self.pairs.len()
+        }
+        fn key(&self) -> &tidb_kv::key::Key {
+            &self.cur_key
+        }
+        fn value(&self) -> &[u8] {
+            self.pairs.get(self.idx).map_or(&[], |p| p.1.as_slice())
+        }
+        fn next(&mut self) -> tidb_kv::kv::KvFuture<'_, ()> {
+            self.idx += 1;
+            self.cur_key = tidb_kv::key::Key(
+                self.pairs
+                    .get(self.idx)
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default(),
+            );
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&mut self) {}
+    }
+
+    impl tidb_kv::kv::Getter for MemSnap {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            k: &'a tidb_kv::key::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            let res = match self.0.get(&k.0) {
+                Some(v) => Ok(tidb_kv::kv::new_value_entry(v.clone(), 0)),
+                None => Err(tidb_kv::error::ErrNotExist.clone()),
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    impl tidb_kv::kv::Retriever for MemSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f tidb_kv::key::Key,
+            upper: &'f tidb_kv::key::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            let pairs: Vec<_> = self
+                .0
+                .range(k.0.clone()..)
+                .take_while(|(key, _)| upper.0.is_empty() || key.as_slice() < upper.0.as_slice())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let cur_key = tidb_kv::key::Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+            Box::pin(async move {
+                Ok(Box::new(MemIter {
+                    pairs,
+                    idx: 0,
+                    cur_key,
+                }) as Box<dyn tidb_kv::kv::Iterator + 'a>)
+            })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f tidb_kv::key::Key,
+            lower: &'f tidb_kv::key::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            let pairs: Vec<_> = self
+                .0
+                .iter()
+                .rev()
+                .filter(|(key, _)| {
+                    (k.0.is_empty() || key.as_slice() < k.0.as_slice())
+                        && (lower.0.is_empty() || key.as_slice() >= lower.0.as_slice())
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let cur_key = tidb_kv::key::Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+            Box::pin(async move {
+                Ok(Box::new(MemIter {
+                    pairs,
+                    idx: 0,
+                    cur_key,
+                }) as Box<dyn tidb_kv::kv::Iterator + 'a>)
+            })
+        }
+    }
+
+    impl tidb_kv::kv::BatchGetter for MemSnap {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::key::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            unimplemented!()
+        }
+    }
+
+    impl Snapshot for MemSnap {
+        fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+    }
+
+    struct MemStorage(std::collections::BTreeMap<Vec<u8>, Vec<u8>>);
+
+    impl Storage for MemStorage {
+        fn begin<'a>(
+            &'a self,
+            _: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            unimplemented!()
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn Snapshot> {
+            Arc::new(MemSnap(self.0.clone()))
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            unimplemented!()
+        }
+        fn close(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "mem-rl5".to_owned()
+        }
+        fn current_version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            Box::pin(async { Ok(tidb_kv::version::Version { ver: 100 }) })
+        }
+        fn name(&self) -> String {
+            "mem-rl5".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mem-rl5".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+
+    struct AllowOneTablePriv {
+        db: &'static str,
+        table: &'static str,
+    }
+
+    impl PrivilegeManager for AllowOneTablePriv {
+        fn request_verification(
+            &self,
+            _: &[RoleIdentity],
+            db: &str,
+            table: &str,
+            _: &str,
+            _: mysql::PrivilegeType,
+        ) -> bool {
+            db.eq_ignore_ascii_case(self.db) && table.eq_ignore_ascii_case(self.table)
+        }
+        fn request_verification_with_user(
+            &self,
+            db: &str,
+            table: &str,
+            _: &str,
+            _: mysql::PrivilegeType,
+            _: Option<&tidb_parser::auth::UserIdentity>,
+        ) -> bool {
+            db.eq_ignore_ascii_case(self.db) && table.eq_ignore_ascii_case(self.table)
+        }
+        fn request_dynamic_verification(&self, _: &[RoleIdentity], _: &str, _: bool) -> bool {
+            false
+        }
+        fn request_dynamic_verification_with_user(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&tidb_parser::auth::UserIdentity>,
+        ) -> bool {
+            false
+        }
+        fn db_is_visible(&self, _: &[RoleIdentity], db: &str) -> bool {
+            db.eq_ignore_ascii_case(self.db)
+        }
+        fn find_edge(&self, _: &RoleIdentity, _: &tidb_parser::auth::UserIdentity) -> bool {
+            false
+        }
+    }
+
+    async fn build_is_with_ddl_job_table(ddl_job_table_id: i64) -> Arc<InfoSchemaV2> {
+        let job_meta_col = Arc::new(tidb_model::ColumnInfo {
+            id: 3,
+            name: CIStr::new("job_meta"),
+            offset: 0,
+            field_type: tidb_types::field_type::new_field_type(mysql::TypeBlob),
+            state: StatePublic,
+            ..tidb_model::ColumnInfo::default()
+        });
+        let ddl_tbl = Arc::new(tidb_model::TableInfo {
+            id: ddl_job_table_id,
+            dbid: 1,
+            name: CIStr::new("tidb_ddl_job"),
+            columns: Some(vec![job_meta_col]),
+            state: StatePublic,
+            ..tidb_model::TableInfo::default()
+        });
+        let mut mysql_db = tidb_model::DBInfo {
+            id: 1,
+            name: CIStr::new("mysql"),
+            state: StatePublic,
+            ..tidb_model::DBInfo::default()
+        };
+        mysql_db.deprecated.tables = Some(vec![ddl_tbl]);
+        let mut b = tidb_infoschema::builder::new_builder(
+            None,
+            None,
+            tidb_infoschema::infoschema_v2::new_data(),
+        );
+        b.init_with_db_infos(vec![mysql_db], Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        Arc::new(b.build(1).await)
+    }
+
+    fn insert_history_job(
+        pairs: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        id: i64,
+        db: &str,
+        tbl: &str,
+    ) {
+        let encoder = tidb_infoschema::structure::new_structure(
+            Arc::new(MemSnap(std::collections::BTreeMap::new())),
+            b"m",
+        );
+        let payload = format!(
+            r#"{{"id":{id},"type":3,"schema_name":"{db}","table_name":"{tbl}","state":5,"schema_state":5,"start_ts":{}}}"#,
+            (1_700_000_000_000u64 + id as u64 * 1000) << 18
+        );
+        let k = encoder.encode_hash_data_key(b"DDLJobHistory", &(id as u64).to_be_bytes());
+        pairs.insert(k, payload.into_bytes());
+    }
+
+    fn insert_running_job(
+        pairs: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        ddl_job_table_id: i64,
+        id: i64,
+        db: &str,
+        tbl: &str,
+    ) {
+        let payload = format!(
+            r#"{{"id":{id},"type":3,"schema_name":"{db}","table_name":"{tbl}","state":2,"schema_state":1,"start_ts":{}}}"#,
+            (1_700_000_100_000u64 + id as u64 * 1000) << 18
+        );
+        let rk = tc::encode_row_key_with_handle(
+            ddl_job_table_id,
+            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(id)),
+        );
+        let val = tc::encode_row(
+            None,
+            &[tidb_types::datum::new_bytes_datum(payload.into_bytes())],
+            &[3],
+            None,
+            None,
+        )
+        .unwrap();
+        pairs.insert(rk.0, val);
+    }
+
+    fn ddl_extractor_with_states(states: &[&str]) -> Box<dyn MemTablePredicateExtractor> {
+        let mut ex = InfoSchemaDDLExtractor::new();
+        let set: std::collections::BTreeSet<String> =
+            states.iter().map(|s| (*s).to_owned()).collect();
+        ex.base.col_predicates.insert("state".to_owned(), set);
+        Box::new(ex)
+    }
+
+    #[tokio::test]
+    async fn ddl_job_retriever_initial_state_skip_flags_and_running_jobs() {
+        let ddl_tbl_id = 55;
+        let is = build_is_with_ddl_job_table(ddl_tbl_id).await;
+        let mut pairs = std::collections::BTreeMap::new();
+        insert_running_job(&mut pairs, ddl_tbl_id, 202, "rl5", "t_run_b");
+        insert_running_job(&mut pairs, ddl_tbl_id, 201, "rl5", "t_run_a");
+        insert_history_job(&mut pairs, 101, "rl5", "t_hist_a");
+        insert_history_job(&mut pairs, 102, "rl5", "t_hist_b");
+        let store: Arc<dyn Storage> = Arc::new(MemStorage(pairs));
+
+        // 1. state IN ('synced'): skip running jobs, keep history iterator.
+        let mut r_synced =
+            DDLJobRetriever::new(gotime::utc(), Some(ddl_extractor_with_states(&["synced"])));
+        r_synced.is = Some(Arc::clone(&is));
+        r_synced.initial(Some(&store)).await.unwrap();
+        assert!(r_synced.running_jobs.is_empty());
+        let hist = r_synced
+            .history_job_iter
+            .as_mut()
+            .expect("synced must open history iterator")
+            .get_last_jobs(10)
+            .await
+            .unwrap();
+        let hist_ids: Vec<i64> = hist.into_iter().map(|j| j.id).collect();
+        assert_eq!(hist_ids, vec![102, 101]);
+
+        // 2. state IN ('running'): load running jobs sorted by job_id asc, skip history iterator.
+        let mut r_running =
+            DDLJobRetriever::new(gotime::utc(), Some(ddl_extractor_with_states(&["running"])));
+        r_running.is = Some(Arc::clone(&is));
+        r_running.initial(Some(&store)).await.unwrap();
+        let run_ids: Vec<i64> = r_running.running_jobs.iter().map(|j| j.id).collect();
+        assert_eq!(run_ids, vec![201, 202]);
+        assert!(r_running.history_job_iter.is_none());
+
+        // 3. state IN ('cancelled', 'queueing'): load both running jobs and history iterator.
+        let mut r_both = DDLJobRetriever::new(
+            gotime::utc(),
+            Some(ddl_extractor_with_states(&["cancelled", "queueing"])),
+        );
+        r_both.is = Some(Arc::clone(&is));
+        r_both.initial(Some(&store)).await.unwrap();
+        let both_run_ids: Vec<i64> = r_both.running_jobs.iter().map(|j| j.id).collect();
+        assert_eq!(both_run_ids, vec![201, 202]);
+        assert!(r_both.history_job_iter.is_some());
+    }
+
+    #[tokio::test]
+    async fn r96_ddl_jobs_next_loops_past_priv_filtered_batch() {
+        use crate::exec::ExecCtx;
+        use crate::infoschema_reader::DDLJobsReaderExec;
+        use crate::internal::exec::executor::{Executor, new_base_executor_v2};
+        use tidb_expression::{Column, new_schema};
+        use tidb_memory::sqlkiller::SqlKiller;
+        use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+
+        struct DummyAcc;
+        impl GlobalVarAccessor for DummyAcc {
+            fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let is = build_is_with_ddl_job_table(55).await;
+        let mut pairs = std::collections::BTreeMap::new();
+        // Visible IDs: 26, 25, 12, 11, 1.
+        // Initial batch (30..=27, 4 jobs) is 100% privilege-filtered;
+        // intermediate batches (24..=13, 12 jobs = 3 full batches) are 100% privilege-filtered;
+        // trailing hidden jobs (10..=2) are also 100% filtered before visible job 1.
+        let visible_ids: HashSet<i64> = [26, 25, 12, 11, 1].into_iter().collect();
+        for id in 1i64..=30 {
+            if visible_ids.contains(&id) {
+                insert_history_job(&mut pairs, id, "rl5_bug", "seen");
+            } else {
+                insert_history_job(&mut pairs, id, "rl5_bug", &format!("hidden_{id}"));
+            }
+        }
+        let store: Arc<dyn Storage> = Arc::new(MemStorage(pairs));
+
+        let fts = ddl_jobs_field_types();
+        let cols: Vec<Arc<Column>> = fts
+            .iter()
+            .enumerate()
+            .map(|(i, ft)| {
+                Arc::new(Column {
+                    unique_id: i as i64 + 1,
+                    ret_type: Arc::new(ft.clone()),
+                    ..Column::default()
+                })
+            })
+            .collect();
+        let schema = new_schema(cols);
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.max_chunk_size = 4;
+        vars.init_chunk_size = 4;
+        let killer = Arc::new(SqlKiller::default());
+        let base = new_base_executor_v2(&vars, &killer, Some(schema), 1, Vec::new());
+        let retriever = DDLJobRetriever::new(gotime::utc(), None);
+        let priv_mgr: Arc<dyn PrivilegeManager> = Arc::new(AllowOneTablePriv {
+            db: "rl5_bug",
+            table: "seen",
+        });
+        let mut exec =
+            DDLJobsReaderExec::new(base, retriever, is, Some(store), Some(priv_mgr), Vec::new());
+        let ctx = ExecCtx::new(vars.stmt_ctx_arc());
+        exec.open(&ctx).await.unwrap();
+
+        let mut chk = new_chunk_with_capacity(&fts, 4);
+        let mut seen_ids = Vec::new();
+        loop {
+            exec.next(&ctx, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let r = chk.get_row(i);
+                seen_ids.push(r.get_int64(0));
+                assert_eq!(r.get_string(1), b"rl5_bug");
+                assert_eq!(r.get_string(2), b"seen");
+            }
+        }
+        exec.close().await.unwrap();
+
+        assert_eq!(
+            seen_ids,
+            vec![26, 25, 12, 11, 1],
+            "R96: DDLJobsReaderExec::next must loop past initial and intermediate all-filtered batches"
+        );
+    }
 }
