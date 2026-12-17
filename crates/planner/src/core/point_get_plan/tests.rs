@@ -1,5 +1,6 @@
 //! Unit tests of the point get plan: the methods no govec record observes (the fastplan
-//! domain's exemptions), the boundary stubs, and the handle columns of the write path.
+//! domain's exemptions), the boundary stubs, the row size of the replica read adjuster, and
+//! the handle columns of the write path.
 
 use std::sync::Arc;
 
@@ -130,10 +131,8 @@ fn trivial_methods() {
             .and_then(|u| u.get_used_info(p.tbl_info.id))
             .is_some()
     );
-    assert_eq!(
-        blocked_by(&p.get_avg_row_size().unwrap_err()),
-        Some("D10.5")
-    );
+    // The fast plan sets no accessCols (Go's nil): the row size is 0.
+    assert_eq!(p.get_avg_row_size(ctx.vars), 0.0);
     assert_eq!(p.explain_info(&ctx), "table:t");
     assert_eq!(p.explain_normalized_info(&ctx), "table:t");
 }
@@ -430,10 +429,50 @@ fn batch_trivial_methods() {
         p.clone_plan().err().unwrap().to_string(),
         "*core.BatchPointGetPlan doesn't support cloning"
     );
-    assert_eq!(
-        blocked_by(&p.get_avg_row_size().unwrap_err()),
-        Some("D10.5")
-    );
+    let vars = SessionVars::new(Box::new(Acc));
+    assert_eq!(p.get_avg_row_size(&vars), 0.0);
+}
+
+/// `GetAvgRowSize` of the point gets (plan_cost_ver1.go:1138-1147, 1186-1195), the row size of
+/// the closest-adaptive replica read adjuster: an empty `accessCols` (the fast plan) is 0, a
+/// table read is `GetTableAvgRowSize(TiKV, handle in cols)`, an index read
+/// `GetIndexAvgRowSize(unique)`. With the pseudo statistics every column counts 8 bytes: the
+/// table read adds the record key (19) less the row id (8), the index read the index key
+/// prefix (19) and one byte more for a non-unique index.
+#[test]
+fn avg_row_size_of_the_point_gets() {
+    let vars = SessionVars::new(Box::new(Acc));
+    let tbl = table();
+    let hist_coll = Arc::new(tidb_statistics::pseudo_table(&tbl, false, false).hist_coll);
+    let stats = Some(Arc::new(crate::property::stats_info::StatsInfo {
+        row_count: 1.0,
+        hist_coll: Some(hist_coll),
+        ..Default::default()
+    }));
+
+    let mut p = plan_of(tbl.clone());
+    p.base.plan.set_stats(stats.clone());
+    assert_eq!(p.get_avg_row_size(&vars), 0.0);
+    p.access_cols = p.schema.columns.clone();
+    assert_eq!(p.access_cols.len(), 2);
+    // Pseudo stats: 8 bytes plus a 1-byte flag per column; the table path adds the record key
+    // (19) minus the row id (8), the index path adds the index key prefix (19) and `_` (1) when
+    // the index is not unique.
+    assert_eq!(p.get_avg_row_size(&vars), 9.0 * 2.0 + 19.0 - 8.0);
+    let mut idx = (**p.tbl_info.indices.as_ref().unwrap().first().unwrap()).clone();
+    p.index_info = Some(Arc::new(idx.clone()));
+    assert_eq!(p.get_avg_row_size(&vars), 9.0 * 2.0 + 19.0);
+    idx.unique = false;
+    p.index_info = Some(Arc::new(idx.clone()));
+    assert_eq!(p.get_avg_row_size(&vars), 9.0 * 2.0 + 19.0 + 1.0);
+
+    let mut b = batch_of(tbl);
+    b.base.plan.set_stats(stats);
+    assert_eq!(b.get_avg_row_size(&vars), 0.0);
+    b.access_cols = b.schema.columns[..1].to_vec();
+    assert_eq!(b.get_avg_row_size(&vars), 9.0 + 19.0 - 8.0);
+    b.index_info = Some(Arc::new(idx));
+    assert_eq!(b.get_avg_row_size(&vars), 9.0 + 19.0 + 1.0);
 }
 
 /// The operator info of a batch point get, Go's text: the handles (unless read through an

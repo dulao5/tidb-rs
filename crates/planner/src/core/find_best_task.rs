@@ -3309,7 +3309,7 @@ impl PhysicalIndexScan {
         }
         let default_coll = tidb_statistics::HistColl::default();
         let coll = self.tbl_col_hists.as_deref().unwrap_or(&default_coll);
-        crate::cardinality::row_size::get_index_avg_row_size(ctx, coll, &scan_cols, idx.unique)
+        crate::cardinality::row_size::get_index_avg_row_size(ctx.vars, coll, &scan_cols, idx.unique)
     }
 
     /// initSchema is used to set the schema of PhysicalIndexScan.
@@ -4267,7 +4267,7 @@ impl PhysicalTableScan {
         let coll = self.tbl_col_hists.as_deref().cloned().unwrap_or_default();
         if self.store_type == kv::TiKV {
             return crate::cardinality::row_size::get_table_avg_row_size(
-                ctx,
+                ctx.vars,
                 &coll,
                 &self.tbl_cols,
                 self.store_type,
@@ -4277,7 +4277,7 @@ impl PhysicalTableScan {
         // If `ts.handleCol` is nil, then the schema of tableScan doesn't have handle column.
         // This logic can be ensured in column pruning.
         crate::cardinality::row_size::get_table_avg_row_size(
-            ctx,
+            ctx.vars,
             &coll,
             &self.schema().columns,
             self.store_type,
