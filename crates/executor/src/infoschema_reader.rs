@@ -2229,9 +2229,18 @@ mod tests {
             dbid: 101,
             name: CIStr::new("t_bad_part"),
             state: StatePublic,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                offset: 0,
+                name: CIStr::new("c1"),
+                state: StatePublic,
+                field_type: tidb_types::field_type::new_field_type(mysql::TypeLong),
+                ..ColumnInfo::default()
+            })]),
             partition: Some(Box::new(PartitionInfo {
                 enable: true,
                 type_: tidb_parser::model::PartitionTypeHash,
+                expr: "c1".to_owned(),
                 columns: Some(vec![CIStr::new("c1")]),
                 definitions: Some(vec![PartitionDefinition {
                     id: 9401,
