@@ -8543,7 +8543,8 @@ impl<'ast> PlanBuilder<'ast> {
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
             TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableDDLJobs, TableEngines, TableKeyColumn,
+            TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
+            TableKeyColumn,
             TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions,
             TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
             TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
@@ -8609,7 +8610,8 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableClientErrorsSummaryByHost
                     | TableStatementsSummaryEvicted
                     | TableTiDBTrx
-                    | TableTrxSummary => (true, None),
+                    | TableTrxSummary
+                    | TableDeadlocks => (true, None),
                     _ => (false, None),
                 }
             } else {
@@ -10864,7 +10866,7 @@ fn mem_table_retriever_privilege(
     use tidb_base::mysql::{ConfigPriv, ProcessPriv};
     use tidb_infoschema::memtables::{
         TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad,
-        TableClusterLog, TableClusterSystemInfo, TableDeadlocks,
+        TableClusterLog, TableClusterSystemInfo,
     };
     if db_name_l != tidb_infoschema::metadef::InformationSchemaName.l {
         return Ok(());
@@ -10877,7 +10879,6 @@ fn mem_table_retriever_privilege(
         || table_name_l.eq_ignore_ascii_case(TableClusterLoad)
         || table_name_l.eq_ignore_ascii_case(TableClusterSystemInfo)
         || table_name_l.eq_ignore_ascii_case(TableClusterLog)
-        || table_name_l.eq_ignore_ascii_case(TableDeadlocks)
     {
         Some((ProcessPriv, "PROCESS"))
     } else {

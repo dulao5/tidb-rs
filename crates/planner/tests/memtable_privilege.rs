@@ -88,8 +88,13 @@ fn mem_tables() -> Arc<MemIs> {
     Arc::new(MemIs(tables))
 }
 
-/// Builds `sql` as `user` holding the global privileges `privs`; the build's error.
-fn build_err(tables: &Arc<MemIs>, sql: &str, user: &str, privs: PrivilegeType) -> Error {
+/// Builds `sql` as `user` holding the global privileges `privs`; returns `Ok(())` or the error.
+fn try_build(
+    tables: &Arc<MemIs>,
+    sql: &str,
+    user: &str,
+    privs: PrivilegeType,
+) -> Result<(), Error> {
     let out = parse(sql, &ParseOptions::default()).unwrap();
     let mut stmt = out.stmts.into_iter().next().unwrap();
     let mut vars = SessionVars::new(Box::new(Acc));
@@ -132,8 +137,13 @@ fn build_err(tables: &Arc<MemIs>, sql: &str, user: &str, privs: PrivilegeType) -
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.privilege_manager = Some(Arc::new(pm));
-    match builder.build(&mut ctx, &stmt) {
-        Ok(_) => panic!("{sql}: the memory table read is a boundary stub"),
+    builder.build(&mut ctx, &stmt).map(|_| ())
+}
+
+/// Builds `sql` as `user` holding the global privileges `privs`; the build's error.
+fn build_err(tables: &Arc<MemIs>, sql: &str, user: &str, privs: PrivilegeType) -> Error {
+    match try_build(tables, sql, user, privs) {
+        Ok(()) => panic!("{sql}: the memory table read is a boundary stub"),
         Err(e) => e,
     }
 }
@@ -166,7 +176,6 @@ fn cluster_memtables_check_privileges_before_the_stub() {
             "SELECT * FROM information_schema.cluster_log WHERE time BETWEEN '2021-07-13 00:00:00' AND '2021-07-13 02:00:00' AND message like '%'",
             process,
         ),
-        ("SELECT * FROM information_schema.deadlocks", process),
     ];
     for (sql, msg) in cases {
         // No privilege: Go's 1227.
@@ -199,6 +208,23 @@ fn cluster_memtables_check_privileges_before_the_stub() {
             "{sql}: {e}"
         );
     }
+
+    // `DEADLOCKS` is now ported (D12.13 RL4): plan-time builds succeed even without PROCESS
+    // so `EXPLAIN` and `LIMIT 0` match Go v8.5.8; `1227` is enforced in `DeadlocksTableRetriever::retrieve`.
+    try_build(
+        &tables,
+        "SELECT * FROM information_schema.deadlocks",
+        "ccnobody",
+        PrivilegeType(0),
+    )
+    .expect("DEADLOCKS must plan without plan-time 1227");
+    try_build(
+        &tables,
+        "SELECT * FROM information_schema.deadlocks LIMIT 0",
+        "ccnobody",
+        PrivilegeType(0),
+    )
+    .expect("DEADLOCKS LIMIT 0 must plan without plan-time 1227");
 
     // `CLUSTER_DEADLOCKS` is a `ClusterTable` (coprocessor RPC in Go wraps 1227 into 1105),
     // so it must stop at the `D10.11` boundary stub rather than returning 1227 directly.

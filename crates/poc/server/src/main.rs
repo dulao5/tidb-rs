@@ -1724,10 +1724,11 @@ fn system_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-/// Applies Go's `cmd/tidb-server/main.go:setGlobalVars` (770-784, 823, 825-826) startup config
+/// Applies Go's `cmd/tidb-server/main.go:setGlobalVars` (770-784, 823-826) startup config
 /// onto global system variables and runtime diagnostic recorders so `SHOW [GLOBAL] VARIABLES`,
-/// `SELECT @@...`, and `INFORMATION_SCHEMA.TRX_SUMMARY` reflect the server's config.
-// go-part: setGlobalVars (cmd/tidb-server/main.go:770-784, 823, 825-826)
+/// `SELECT @@...`, `INFORMATION_SCHEMA.DEADLOCKS`, and `INFORMATION_SCHEMA.TRX_SUMMARY` reflect
+/// the server's config.
+// go-part: setGlobalVars (cmd/tidb-server/main.go:770-784, 823-826)
 fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u16) {
     use std::sync::atomic::Ordering::SeqCst;
     use tidb_base::mysql::{Priority2Str, str2_priority};
@@ -1774,8 +1775,9 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
     // (EXPLAIN casts print `bigint BINARY`, not `bigint(20) BINARY`).
     tidb_parser::types::TiDBStrictIntegerDisplayWidth
         .store(cfg.deprecate_integer_display_width, SeqCst);
-    // `cmd/tidb-server/main.go:824`: `deadlockhistory.GlobalDeadlockHistory.Resize(...)`
-    // is wired in RL4 (`DEADLOCKS`).
+    // `cmd/tidb-server/main.go:824`: configure `INFORMATION_SCHEMA.DEADLOCKS` history capacity.
+    tidb_executor::deadlock_history::GlobalDeadlockHistory
+        .resize(cfg.pessimistic_txn.deadlock_history_capacity);
     // `cmd/tidb-server/main.go:825-826`: configure `INFORMATION_SCHEMA.TRX_SUMMARY` recorder.
     tidb_sessionctx::txninfo::RECORDER
         .resize_summaries(cfg.trx_summary.transaction_summary_capacity);
@@ -2142,6 +2144,31 @@ mod tests {
             2,
             "configured [transaction-summary] capacity and min_duration must reach RECORDER"
         );
+
+        // `cmd/tidb-server/main.go:824`: `[pessimistic-txn].deadlock-history-capacity` reaches
+        // `deadlock_history::GlobalDeadlockHistory`.
+        let dl_hist = &tidb_executor::deadlock_history::GlobalDeadlockHistory;
+        dl_hist.clear();
+        cfg.pessimistic_txn.deadlock_history_capacity = 2;
+        apply_startup_global_vars(&cfg, 4401);
+        for _ in 0..3 {
+            dl_hist.push(tidb_executor::deadlock_history::DeadlockRecord {
+                occur_time: tidb_base::gostd::time::Time::zero(),
+                wait_chain: Vec::new(),
+                id: 0,
+                is_retryable: false,
+            });
+        }
+        assert_eq!(
+            dl_hist.get_all().len(),
+            2,
+            "configured [pessimistic-txn].deadlock-history-capacity must reach GlobalDeadlockHistory"
+        );
+        cfg.pessimistic_txn.deadlock_history_capacity = tidb_base::config::new_config()
+            .pessimistic_txn
+            .deadlock_history_capacity;
+        apply_startup_global_vars(&cfg, 4401);
+        dl_hist.clear();
 
         // Restore recorder to clean default state.
         cfg.trx_summary = tidb_base::config::default_trx_summary();
