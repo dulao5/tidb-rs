@@ -63,6 +63,7 @@ pub mod gen_types;
 mod keywords_gen;
 pub use keywords_gen::KEYWORDS_INFO;
 mod lexer;
+#[allow(missing_docs)]
 mod restore;
 mod span;
 mod tidb_feature;

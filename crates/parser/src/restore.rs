@@ -1,8 +1,12 @@
+//! go-file: pkg/parser/ast/ddl.go
+//! go-file: pkg/parser/ast/dml.go
+//! go-file: pkg/parser/ast/expressions.go
+//! go-file: pkg/parser/ast/functions.go
+//! go-file: pkg/parser/ast/misc.go
 //! Restore: port of the Go `Restore(ctx *format.RestoreCtx)` methods for the ported AST subset,
 //! with `format.DefaultRestoreFlags` (single-quoted strings, upper-case keywords, back-quoted
 //! names). Used to verify the hand-ported actions against the `Restore()` texts expected by
 //! parser_test.go. A node built by a still-unported action makes restore fail with `Err`.
-#![allow(missing_docs)]
 use std::cell::RefCell;
 
 use crate::ast::*;
@@ -27,6 +31,7 @@ thread_local! {
 struct BindRestoreGuard(Option<BindRestoreState>);
 
 impl BindRestoreGuard {
+    // glue: thread-local DefaultDB / RestoreWithoutSchemaName of a binding restore (Go carries them in the RestoreCtx)
     fn enter(default_db: &str, without_schema_name: bool) -> Self {
         let prev = BIND_RESTORE.with(|cell| {
             cell.borrow_mut().replace(BindRestoreState {
@@ -40,6 +45,7 @@ impl BindRestoreGuard {
 }
 
 impl Drop for BindRestoreGuard {
+    // glue: drop guard restoring the previous binding-restore state
     fn drop(&mut self) {
         let prev = self.0.take();
         BIND_RESTORE.with(|cell| {
@@ -51,6 +57,7 @@ impl Drop for BindRestoreGuard {
 struct CteScopeGuard(Option<usize>);
 
 impl CteScopeGuard {
+    // go: pkg/parser/format/format.go CTERestorer.RestoreCTEFunc L2 (scope guard instead of the returned closure; CTE names are tracked only during a binding restore)
     fn save() -> Self {
         let len = BIND_RESTORE.with(|cell| cell.borrow().as_ref().map(|s| s.cte_names.len()));
         Self(len)
@@ -58,6 +65,7 @@ impl CteScopeGuard {
 }
 
 impl Drop for CteScopeGuard {
+    // go-part: pkg/parser/format/format.go CTERestorer.RestoreCTEFunc
     fn drop(&mut self) {
         if let Some(len) = self.0 {
             BIND_RESTORE.with(|cell| {
@@ -69,10 +77,12 @@ impl Drop for CteScopeGuard {
     }
 }
 
+// glue: whether a binding restore (RestoreWithDefaultDB / RestoreWithoutDB) is active; stands for its flag bits
 fn in_binding_restore_mode() -> bool {
     BIND_RESTORE.with(|cell| cell.borrow().is_some())
 }
 
+// go: pkg/parser/format/format.go RestoreFlags.HasWithoutSchemaNameFlag L2 (reads the thread-local binding state, not a flags word)
 fn binding_without_schema_name() -> bool {
     BIND_RESTORE.with(|cell| {
         cell.borrow()
@@ -81,6 +91,7 @@ fn binding_without_schema_name() -> bool {
     })
 }
 
+// go: pkg/parser/format/format.go CTERestorer.IsCTETableName L2 (CTE names are tracked only during a binding restore)
 fn binding_is_cte_name(lower_name: &str) -> bool {
     BIND_RESTORE.with(|cell| {
         cell.borrow()
@@ -89,6 +100,7 @@ fn binding_is_cte_name(lower_name: &str) -> bool {
     })
 }
 
+// go: pkg/parser/format/format.go CTERestorer.RecordCTEName L2 (CTE names are tracked only during a binding restore)
 fn binding_push_cte_name(lower_name: String) {
     BIND_RESTORE.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
@@ -97,6 +109,7 @@ fn binding_push_cte_name(lower_name: String) {
     });
 }
 
+// go-part: TableName.restoreName
 fn binding_default_db_for_table(lower_table_name: &str) -> Option<String> {
     BIND_RESTORE.with(|cell| {
         let borrow = cell.borrow();
@@ -109,6 +122,8 @@ fn binding_default_db_for_table(lower_table_name: &str) -> Option<String> {
 }
 
 /// `ctx.WriteName`.
+// go-dup: second translation of RestoreCtx.WriteName (the canonical go: is in crates/parser/src/auth.rs); to dedupe
+// go: pkg/parser/format/format.go RestoreCtx.WriteName L2 (DefaultRestoreFlags only)
 fn name(out: &mut String, s: &str) {
     out.push('`');
     out.push_str(&s.replace('`', "``"));
@@ -116,6 +131,7 @@ fn name(out: &mut String, s: &str) {
 }
 
 /// `ctx.WriteName` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
+// glue: WriteName under DefaultRestoreFlags or flags 0
 fn name_ctx(out: &mut String, s: &str, raw: bool) {
     if raw {
         out.push_str(s);
@@ -125,6 +141,8 @@ fn name_ctx(out: &mut String, s: &str, raw: bool) {
 }
 
 /// `ctx.WriteString` (single quotes, no backslash escaping).
+// go-dup: second translation of RestoreCtx.WriteString (the canonical go: is in crates/parser/src/types/field_type.rs); to dedupe
+// go: pkg/parser/format/format.go RestoreCtx.WriteString L2 (DefaultRestoreFlags only)
 fn string(out: &mut String, s: &str) {
     out.push('\'');
     out.push_str(&s.replace('\'', "''"));
@@ -132,6 +150,7 @@ fn string(out: &mut String, s: &str) {
 }
 
 /// `ctx.WriteString` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
+// glue: WriteString under DefaultRestoreFlags or flags 0
 fn string_ctx(out: &mut String, s: &str, raw: bool) {
     if raw {
         out.push_str(s);
@@ -141,11 +160,14 @@ fn string_ctx(out: &mut String, s: &str, raw: bool) {
 }
 
 /// `ctx.WriteKeyWord`.
+// go-dup: second translation of RestoreCtx.WriteKeyWord (the canonical go: is in crates/parser/src/types/field_type.rs); to dedupe
+// go: pkg/parser/format/format.go RestoreCtx.WriteKeyWord L2 (DefaultRestoreFlags only)
 fn keyword(out: &mut String, s: &str) {
     out.push_str(&s.to_uppercase());
 }
 
 /// `ctx.WriteKeyWord` with either `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
+// glue: WriteKeyWord under DefaultRestoreFlags or flags 0
 fn keyword_ctx(out: &mut String, s: &str, raw: bool) {
     if raw {
         out.push_str(s);
@@ -154,10 +176,12 @@ fn keyword_ctx(out: &mut String, s: &str, raw: bool) {
     }
 }
 
+// glue: separator-joined restore of an expression list (Go loops at each caller)
 fn list(out: &mut String, items: &[Expr], sep: &str) -> R {
     list_ctx(out, items, sep, false)
 }
 
+// glue: separator-joined restore of an expression list (Go loops at each caller)
 fn list_ctx(out: &mut String, items: &[Expr], sep: &str, raw: bool) -> R {
     for (i, e) in items.iter().enumerate() {
         if i != 0 {
@@ -168,6 +192,8 @@ fn list_ctx(out: &mut String, items: &[Expr], sep: &str, raw: bool) -> R {
     Ok(())
 }
 
+// go-dup: second translation of strconv.FormatFloat (the canonical go: is in crates/base/src/gostd/strconv.rs); to dedupe
+// go-std: strconv.FormatFloat L2 ('e' format, precision -1, 64-bit only)
 fn go_float_e(f: f64) -> String {
     // strconv.FormatFloat(f, 'e', -1, 64): shortest repr, exponent with sign and >= 2 digits
     let s = format!("{f:e}");
@@ -182,11 +208,13 @@ fn go_float_e(f: f64) -> String {
 
 impl ValueExpr {
     /// test_driver `ValueExpr.Restore`; `without_charset` = `RestoreStringWithoutCharset`.
+    // glue: ValueExpr restore entry point under DefaultRestoreFlags
     pub fn restore_with(&self, out: &mut String, without_charset: bool) -> R {
         self.restore_with_ctx(out, without_charset, false)
     }
 
     /// `ValueExpr.Restore` with `DefaultRestoreFlags` (`raw = false`) or `flags = 0` (`raw = true`).
+    // go: pkg/parser/test_driver/test_driver.go ValueExpr.Restore L2 (flags as two bools; under flags 0 strings escape backslashes as parser_driver does)
     fn restore_with_ctx(&self, out: &mut String, without_charset: bool, raw: bool) -> R {
         match &self.datum {
             Datum::Null => out.push_str("NULL"),
@@ -258,6 +286,7 @@ impl ValueExpr {
 
 impl TimeUnitType {
     /// `TimeUnitType.String()`.
+    // go: TimeUnitType.String L1
     pub fn as_str(self) -> &'static str {
         use TimeUnitType::*;
         match self {
@@ -288,6 +317,7 @@ impl TimeUnitType {
 
 impl GetFormatSelectorType {
     /// `GetFormatSelectorType.String()`.
+    // go: GetFormatSelectorType.String L1
     pub fn as_str(self) -> &'static str {
         match self {
             GetFormatSelectorType::Date => "DATE",
@@ -299,6 +329,7 @@ impl GetFormatSelectorType {
 
 impl TrimDirectionType {
     /// `TrimDirectionType.String()`.
+    // go: TrimDirectionType.String L1
     pub fn as_str(self) -> &'static str {
         match self {
             TrimDirectionType::Both | TrimDirectionType::BothDefault => "BOTH",
@@ -310,10 +341,13 @@ impl TrimDirectionType {
 
 impl FieldType {
     /// `FieldType.RestoreAsCastType`.
+    // glue: RestoreAsCastType entry point under DefaultRestoreFlags
     pub fn restore_as_cast_type(&self, out: &mut String, explicit_charset: bool) -> R {
         self.restore_as_cast_type_ctx(out, explicit_charset, false)
     }
 
+    // go-dup: second translation of FieldType.RestoreAsCastType (the canonical go: is in crates/parser/src/types/field_type.rs); to dedupe; this copy serves the ast FieldType stand-in
+    // go: pkg/parser/types/field_type.go FieldType.RestoreAsCastType L2 (ast FieldType stand-in; unported field types return Err)
     fn restore_as_cast_type_ctx(&self, out: &mut String, explicit_charset: bool, raw: bool) -> R {
         use crate::charset::{CHARSET_BIN, COLLATION_BIN, DEFAULT_CHARSET};
         use mysql_type::*;
@@ -383,16 +417,45 @@ impl FieldType {
 }
 
 impl Expr {
+    // glue: Expr restore entry point under DefaultRestoreFlags
     pub fn restore(&self, out: &mut String) -> R {
         self.restore_ctx(out, false)
     }
 
     /// Restore with Go's `format.NewRestoreCtx(0, ...)` (flags = 0: unquoted identifiers
     /// preserving original case, unquoted strings, keywords verbatim).
+    // glue: Expr restore entry point under flags 0
     pub fn restore_raw(&self, out: &mut String) -> R {
         self.restore_ctx(out, true)
     }
 
+    // go: BinaryOperationExpr.Restore L2 (inlined into the Expr dispatch; RestoreBracketAroundBinaryOperation not supported)
+    // go: restoreBinaryOpWithSpacesAround L2 (inlined into the Expr dispatch)
+    // go: UnaryOperationExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: FuncCastExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: WindowFuncExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: ParenthesesExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: PatternInExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: PatternLikeOrIlikeExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: PatternRegexpExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: BetweenExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: IsNullExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: IsTruthExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: CaseExpr.Restore L2 (inlined into the Expr dispatch; WhenClause inlined)
+    // go: WhenClause.Restore L2 (inlined into CaseExpr)
+    // go: SubqueryExpr.Restore L2 (inlined into the Expr dispatch; the subquery always uses DefaultRestoreFlags)
+    // go: ExistsSubqueryExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: CompareSubqueryExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: RowExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: SetCollationExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: DefaultExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: ValuesExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: MatchAgainst.Restore L2 (inlined into the Expr dispatch)
+    // go: TableNameExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: TimeUnitExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: GetFormatSelectorExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: TrimDirectionExpr.Restore L2 (inlined into the Expr dispatch)
+    // go: PositionExpr.Restore L2 (inlined into the Expr dispatch)
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         match self {
             Expr::Column(c) => c.restore_ctx(out, raw),
@@ -637,6 +700,8 @@ impl Expr {
 }
 
 impl FuncCallExpr {
+    // go: FuncCallExpr.Restore L2 (customRestore inlined; a missing argument returns Err where Go panics)
+    // go: FuncCallExpr.customRestore L2 (inlined at the top of FuncCallExpr.Restore)
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         let l = self.fn_name.l();
         // customRestore
@@ -755,6 +820,7 @@ impl FuncCallExpr {
 }
 
 impl AggregateFuncExpr {
+    // go: AggregateFuncExpr.Restore L2 (the GROUP_CONCAT separator value is written without its charset introducer)
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         keyword_ctx(out, &self.f, raw);
         out.push('(');
@@ -786,10 +852,13 @@ impl AggregateFuncExpr {
 }
 
 impl ColumnName {
+    // glue: ColumnName restore entry point under DefaultRestoreFlags
     pub fn restore(&self, out: &mut String) -> R {
         self.restore_ctx(out, false)
     }
 
+    // go: ColumnNameExpr.Restore L2 (inlined: Expr::Column calls ColumnName directly)
+    // go: ColumnName.Restore L1
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         if !self.schema.o.is_empty()
             && !binding_without_schema_name()
@@ -812,6 +881,7 @@ impl Stmt {
     /// qualifying unqualified non-CTE table names, without string charset prefixes, with
     /// spaces around binary operators, and skipping unported optimizer hints (which
     /// `NormalizeDigestForBinding` strips).
+    // go: pkg/util/parser/ast.go RestoreWithDefaultDB L2 (no SimpleCases shortcut, which only applies to INSERT; returns the restore error instead of logging it and returning "")
     pub fn restore_with_default_db(&self, default_db: &str) -> Result<String, String> {
         let _guard = BindRestoreGuard::enter(default_db, false);
         let mut out = String::new();
@@ -822,6 +892,7 @@ impl Stmt {
     /// `util/parser.RestoreWithoutDB`: restores this statement without schema names on
     /// table/column references, without string charset prefixes, with spaces around binary
     /// operators, and skipping unported optimizer hints.
+    // go: pkg/util/parser/ast.go RestoreWithoutDB L2 (returns the restore error instead of logging it and returning "")
     pub fn restore_without_db(&self) -> Result<String, String> {
         let _guard = BindRestoreGuard::enter("", true);
         let mut out = String::new();
@@ -829,6 +900,10 @@ impl Stmt {
         Ok(out)
     }
 
+    // go: CommitStmt.Restore L2 (inlined into the statement dispatch)
+    // go: RollbackStmt.Restore L2 (inlined into the statement dispatch)
+    // go: UseStmt.Restore L2 (inlined into the statement dispatch)
+    // go: SetStmt.Restore L2 (inlined into the statement dispatch)
     pub fn restore(&self, out: &mut String) -> R {
         match self {
             Stmt::Select(s) => s.restore(out),
@@ -878,6 +953,7 @@ impl Stmt {
 }
 
 impl ExplainStmt {
+    // go: ExplainStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         if let Stmt::Show(show_stmt) = &self.stmt {
             out.push_str("DESC ");
@@ -904,6 +980,7 @@ impl ExplainStmt {
 }
 
 impl KillStmt {
+    // go: KillStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         out.push_str("KILL");
         if self.tidb_extension {
@@ -959,6 +1036,7 @@ impl IndexPartSpecification {
 }
 
 impl IndexOption {
+    // go: IndexOption.IsEmpty L1
     fn is_empty(&self) -> bool {
         self.primary_key_tp == PrimaryKeyTypeDefault
             && self.key_block_size == 0
@@ -1094,6 +1172,7 @@ impl DropIndexStmt {
 }
 
 impl VariableExpr {
+    // go: VariableExpr.Restore L1
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         if self.is_system {
             out.push_str("@@");
@@ -1143,6 +1222,7 @@ impl DeallocateStmt {
 }
 
 impl ExecuteStmt {
+    // go: ExecuteStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         out.push_str("EXECUTE ");
         name(out, &self.name);
@@ -1162,6 +1242,7 @@ impl ExecuteStmt {
 }
 
 impl BeginStmt {
+    // go: BeginStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         if self.mode.is_empty() {
             if self.read_only {
@@ -1184,6 +1265,7 @@ impl BeginStmt {
 }
 
 impl CompletionType {
+    // go: CompletionType.Restore L1
     fn restore(self, out: &mut String) {
         match self {
             CompletionType::Default => {}
@@ -1194,6 +1276,7 @@ impl CompletionType {
 }
 
 impl AsOfClause {
+    // go: AsOfClause.Restore L1
     fn restore(&self, out: &mut String) -> R {
         out.push_str("AS OF TIMESTAMP ");
         self.ts_expr.restore(out)
@@ -1211,6 +1294,7 @@ const EMBEDDING_API_KEY_SYS_VARS: &[&str] = &[
 ];
 
 impl VariableAssignment {
+    // go: VariableAssignment.Restore L2 (the TiDBCloudStorageURI branch returns Err: RedactURL not wired; masks embedding API key variables, which v8.5.8 does not)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported variable assignment {kind}"));
@@ -1248,6 +1332,7 @@ impl VariableAssignment {
 }
 
 impl ShowStmt {
+    // go: ShowStmt.Restore L2 (unported SHOW kinds return Err)
     fn restore(&self, out: &mut String) -> R {
         use ShowStmtType as T;
         if let Some(kind) = self.unported {
@@ -1497,6 +1582,7 @@ impl ShowStmt {
     }
 }
 
+// glue: Err for a field whose Go restore is not ported
 fn unported_if<T>(o: &Option<T>, what: &str) -> R {
     if o.is_some() {
         Err(format!("unported {what}"))
@@ -1506,6 +1592,7 @@ fn unported_if<T>(o: &Option<T>, what: &str) -> R {
 }
 
 impl SelectStmt {
+    // go: SelectStmt.Restore L2 (split into restore_body, restore_select_core and SelectLockInfo::restore; one CTE scope guard; SELECT ... INTO returns Err)
     pub fn restore(&self, out: &mut String) -> R {
         let _cte_scope = CteScopeGuard::save();
         if self.with_before_braces {
@@ -1529,6 +1616,8 @@ impl SelectStmt {
         Ok(())
     }
 
+    // go-part: SelectStmt.Restore
+    // go: SelectStmtKind.String L2 (inlined per statement kind)
     fn restore_body(&self, out: &mut String) -> R {
         match self.kind {
             SelectStmtKind::Select => self.restore_select_core(out)?,
@@ -1568,6 +1657,10 @@ impl SelectStmt {
     }
 
     /// The `SelectStmtKindSelect` branch of `SelectStmt.Restore`.
+    // go-part: SelectStmt.Restore
+    // go: TableRefsClause.Restore L2 (inlined into the SELECT branch)
+    // go: GroupByClause.Restore L2 (inlined into the SELECT branch)
+    // go: HavingClause.Restore L2 (inlined into the SELECT branch)
     fn restore_select_core(&self, out: &mut String) -> R {
         out.push_str("SELECT ");
         let o = &self.select_stmt_opts;
@@ -1662,6 +1755,7 @@ impl SelectStmt {
 }
 
 impl Limit {
+    // go: Limit.Restore L1
     fn restore(&self, out: &mut String) -> R {
         out.push_str("LIMIT ");
         if let Some(off) = &self.offset {
@@ -1688,6 +1782,7 @@ impl SetOprType {
 }
 
 /// `ctx.WriteKeyWord(" " + AfterSetOperator.String() + " ")` (Go would panic on a nil operator).
+// go-part: SetOprSelectList.Restore
 fn set_operator(out: &mut String, op: Option<SetOprType>) -> R {
     let op = op.ok_or("set operation operand without operator")?;
     out.push(' ');
@@ -1697,6 +1792,7 @@ fn set_operator(out: &mut String, op: Option<SetOprType>) -> R {
 }
 
 impl SetOprSelectList {
+    // go: SetOprSelectList.Restore L2 (no CTE scope guard around its WITH clause; unported operands return Err)
     fn restore(&self, out: &mut String) -> R {
         if let Some(w) = &self.with {
             w.restore(out)?;
@@ -1733,6 +1829,7 @@ impl SetOprSelectList {
 }
 
 impl SetOprStmt {
+    // go: SetOprStmt.Restore L1
     pub fn restore(&self, out: &mut String) -> R {
         let _cte_scope = CteScopeGuard::save();
         if let Some(w) = &self.with {
@@ -1758,6 +1855,8 @@ impl SetOprStmt {
 }
 
 impl WithClause {
+    // go: WithClause.Restore L1
+    // go: CommonTableExpression.Restore L2 (inlined into WithClause.Restore; unported WITH clauses return Err)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported with clause {kind}"));
@@ -1797,6 +1896,7 @@ impl WithClause {
 
 /// Restore a decomposed `WindowSpec` (name, only_alias, ref, partition_by, order_by, frame)
 /// using Go's `format.NewRestoreCtx(0, ...)` (flags = 0).
+// glue: flags-0 restore of a WindowSpec passed as its fields
 pub fn restore_window_spec_raw(
     spec_name: &str,
     only_alias: bool,
@@ -1819,6 +1919,9 @@ pub fn restore_window_spec_raw(
 }
 
 #[allow(clippy::too_many_arguments)]
+// go: WindowSpec.Restore L2 (the spec's fields are arguments so a decomposed spec can be restored; PartitionByClause and FrameClause inlined)
+// go: PartitionByClause.Restore L2 (inlined into WindowSpec.Restore)
+// go: FrameClause.Restore L2 (inlined into WindowSpec.Restore)
 fn restore_window_spec_parts(
     spec_name: &str,
     only_alias: bool,
@@ -1875,15 +1978,18 @@ fn restore_window_spec_parts(
 }
 
 impl WindowSpec {
+    // glue: WindowSpec restore entry point under DefaultRestoreFlags
     fn restore(&self, out: &mut String) -> R {
         self.restore_ctx(out, false)
     }
 
     /// Restore with Go's `format.NewRestoreCtx(0, ...)` (flags = 0).
+    // glue: WindowSpec restore entry point under flags 0
     pub fn restore_raw(&self, out: &mut String) -> R {
         self.restore_ctx(out, true)
     }
 
+    // go-part: WindowSpec.Restore
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported window spec {kind}"));
@@ -1902,6 +2008,7 @@ impl WindowSpec {
 }
 
 impl FrameBound {
+    // go: FrameBound.Restore L1
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         if self.unbounded {
             out.push_str("UNBOUNDED");
@@ -1931,10 +2038,12 @@ impl FrameBound {
 }
 
 impl OrderByClause {
+    // glue: OrderByClause restore entry point under DefaultRestoreFlags
     fn restore(&self, out: &mut String) -> R {
         self.restore_ctx(out, false)
     }
 
+    // go: OrderByClause.Restore L1
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         out.push_str("ORDER BY ");
         for (i, it) in self.items.iter().enumerate() {
@@ -1948,6 +2057,8 @@ impl OrderByClause {
 }
 
 impl SelectField {
+    // go: SelectField.Restore L1
+    // go: WildCardField.Restore L2 (inlined into SelectField.Restore)
     fn restore(&self, out: &mut String) -> R {
         if let Some(w) = &self.wild_card {
             if !w.schema.o.is_empty() {
@@ -1972,10 +2083,12 @@ impl SelectField {
 }
 
 impl ByItem {
+    // glue: ByItem restore entry point under DefaultRestoreFlags
     fn restore(&self, out: &mut String) -> R {
         self.restore_ctx(out, false)
     }
 
+    // go: ByItem.Restore L1
     fn restore_ctx(&self, out: &mut String, raw: bool) -> R {
         self.expr.restore_ctx(out, raw)?;
         if self.desc {
@@ -1986,6 +2099,7 @@ impl ByItem {
 }
 
 impl ResultSetNode {
+    // glue: dispatch over the ast.ResultSetNode Restore implementations
     fn restore(&self, out: &mut String) -> R {
         match self {
             ResultSetNode::TableName(t) => t.restore(out),
@@ -1999,6 +2113,7 @@ impl ResultSetNode {
 }
 
 impl TableSource {
+    // go: TableSource.Restore L2 (LATERAL and derived-table column lists are not in the ported AST; the TableName branch is TableName::restore_with_alias)
     fn restore(&self, out: &mut String) -> R {
         match &self.source {
             ResultSetNode::TableName(tn) => tn.restore_with_alias(out, &self.as_name),
@@ -2027,6 +2142,7 @@ impl TableSource {
 }
 
 impl TableName {
+    // go: TableName.restoreName L2 (no IsAlias check; DefaultDB and CTE names come from the binding restore state)
     fn restore_name(&self, out: &mut String) {
         if !binding_without_schema_name() {
             if !self.schema.o.is_empty() {
@@ -2040,6 +2156,7 @@ impl TableName {
         name(out, &self.name.o);
     }
 
+    // go: TableName.restorePartitions L1
     fn restore_partitions(&self, out: &mut String) {
         if !self.partition_names.is_empty() {
             out.push_str(" PARTITION(");
@@ -2053,6 +2170,7 @@ impl TableName {
         }
     }
 
+    // go: TableName.restoreIndexHints L1
     fn restore_index_hints(&self, out: &mut String) -> R {
         for h in &self.index_hints {
             out.push(' ');
@@ -2062,6 +2180,7 @@ impl TableName {
     }
 
     /// `TableName.Restore`.
+    // go: TableName.Restore L2 (TABLESAMPLE returns Err)
     pub fn restore(&self, out: &mut String) -> R {
         self.restore_name(out);
         self.restore_partitions(out);
@@ -2074,6 +2193,7 @@ impl TableName {
     }
 
     /// The `*TableName` branch of `TableSource.Restore`.
+    // go-part: TableSource.Restore
     pub fn restore_with_alias(&self, out: &mut String, as_name: &CIStr) -> R {
         self.restore_name(out);
         self.restore_partitions(out);
@@ -2092,6 +2212,7 @@ impl TableName {
 
 impl IndexHint {
     /// Restores an `IndexHint` using `DefaultRestoreFlags` (Go `IndexHint.Restore`).
+    // go: IndexHint.Restore L1
     pub fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported index hint {kind}"));
@@ -2123,6 +2244,8 @@ impl IndexHint {
 
 impl SelectLockInfo {
     /// The `LockInfo` part of `SelectStmt.Restore` (leading space included).
+    // go-part: SelectStmt.Restore
+    // go: restoreTables L2 (a closure inside the LockInfo restore)
     fn restore(&self, out: &mut String) -> R {
         use SelectLockType as L;
         if let Some(kind) = self.unported {
@@ -2182,6 +2305,8 @@ impl SelectLockInfo {
 }
 
 impl Join {
+    // go: Join.Restore L1
+    // go: OnCondition.Restore L2 (inlined into Join.Restore)
     fn restore(&self, out: &mut String) -> R {
         let left = self.left.as_ref().ok_or("join without left")?;
         let left_is_join = matches!(left, ResultSetNode::Join(_));
