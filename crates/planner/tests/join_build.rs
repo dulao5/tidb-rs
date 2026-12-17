@@ -1555,6 +1555,19 @@ fn lateral_cases_of_the_go_tests() {
             "SELECT * FROM t1 RIGHT JOIN LATERAL (SELECT 1 AS x) AS dt ON true",
             Err(3809),
         ),
+        // Go's condition (b): the right side is not itself LATERAL but a nested LATERAL inside it
+        // correlates with the outer left side, so the outer join must also become an apply.
+        (
+            "SELECT * FROM t1 CROSS JOIN (t2 CROSS JOIN LATERAL (SELECT t1.a + t2.a) AS f)",
+            Ok(2),
+        ),
+        // A LATERAL derived table's columns lose their DBName, as any derived table's:
+        // `db.alias.col` does not resolve.
+        // (The LATERAL body reads a base table: a correlated column has no DBName to clear.)
+        (
+            "SELECT test.d.a FROM t1, LATERAL (SELECT * FROM t2 WHERE t2.a = t1.a) AS d",
+            Err(1054),
+        ),
     ] {
         with_plan(sql, |_, ctx, res| match (want, res) {
             (Ok(n), Ok(root)) => {
