@@ -2113,8 +2113,26 @@ impl ResultSetNode {
 }
 
 impl TableSource {
-    // go: TableSource.Restore L2 (LATERAL and derived-table column lists are not in the ported AST; the TableName branch is TableName::restore_with_alias)
+    // go: TableSource.Restore L2 (one arm per source kind; the TableName branch is TableName::restore_with_alias; the derived-table arm writes LATERAL and the column alias list)
     fn restore(&self, out: &mut String) -> R {
+        // Validate AST invariants before emitting any SQL.
+        let derived_table = matches!(
+            self.source,
+            ResultSetNode::Select(_) | ResultSetNode::SetOpr(_)
+        );
+        if self.lateral && !derived_table {
+            return Err("LATERAL cannot be applied to a table name, only to derived tables".into());
+        }
+        if !self.column_names.is_empty() && !derived_table {
+            return Err("column alias list cannot be applied to a table name".into());
+        }
+        if !self.column_names.is_empty() && self.as_name.o.is_empty() {
+            return Err("column list provided without alias for derived table".into());
+        }
+        // Output LATERAL keyword if this is a LATERAL derived table
+        if self.lateral {
+            out.push_str("LATERAL ");
+        }
         match &self.source {
             ResultSetNode::TableName(tn) => tn.restore_with_alias(out, &self.as_name),
             ResultSetNode::TableSource(_) => Err("nested table source".into()),
@@ -2133,6 +2151,16 @@ impl TableSource {
                 if !self.as_name.o.is_empty() {
                     out.push_str(" AS ");
                     name(out, &self.as_name.o);
+                    if !self.column_names.is_empty() {
+                        out.push('(');
+                        for (i, col) in self.column_names.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            name(out, &col.o);
+                        }
+                        out.push(')');
+                    }
                 }
                 Ok(())
             }

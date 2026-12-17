@@ -1590,9 +1590,13 @@ impl FromNode for Join {
 pub struct TableSource {
     pub source: ResultSetNode,
     pub as_name: CIStr,
-    /// `Lateral`: a LATERAL derived table. The parser does not build LATERAL yet (the
-    /// `lateral SubSelect ...` rule is a placeholder node, block D02.2), so it is always false.
+    /// Lateral indicates whether this is a LATERAL derived table.
+    /// MySQL 8.0+ syntax: FROM t1, LATERAL (SELECT ...) AS dt
+    /// LATERAL allows the derived table to reference columns from tables to its left.
     pub lateral: bool,
+    /// ColumnNames is the optional column alias list for derived tables.
+    /// e.g. LATERAL (SELECT ...) AS dt(c1, c2)
+    pub column_names: Vec<CIStr>,
 }
 impl FromNode for TableSource {
     fn from_node(n: Node) -> Self {
@@ -1600,6 +1604,7 @@ impl FromNode for TableSource {
             source: ResultSetNode::Unported(Box::new(n)),
             as_name: CIStr::default(),
             lateral: false,
+            column_names: Vec::new(),
         }
     }
 }
