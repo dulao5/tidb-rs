@@ -611,21 +611,21 @@ fn generate_new_plan_with_privs(
 }
 
 /// The parameterization of the non-prepared plan cache (`plan_cache_param.go`): the new stack
-/// never uses the non-prepared plan cache.
-// glue: stub of GetParamSQLFromAST, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of ParameterizeAST, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of Params2Expressions, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of ParseParameterizedSQL, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of RestoreASTWithParams, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramReplacer.Enter, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramReplacer.Leave, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramReplacer.Reset, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramRestorer.Enter, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramRestorer.Leave, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of paramRestorer.Reset, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
+/// never uses the non-prepared plan cache (plan-cache exception A3).
+// glue: stub of GetParamSQLFromAST, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of ParameterizeAST, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of Params2Expressions, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of ParseParameterizedSQL, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of RestoreASTWithParams, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of paramReplacer.Enter, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of paramReplacer.Leave, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of paramReplacer.Reset, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of paramRestorer.Enter, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of paramRestorer.Leave, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of paramRestorer.Reset, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
 pub fn parameterize_ast() -> Result<(), Error> {
     Err(tidb_base::blocked::blocked(
-        "D13.1",
+        "EXC.A3",
         "the non-prepared plan cache",
     ))
 }

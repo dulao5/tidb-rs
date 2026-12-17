@@ -982,9 +982,9 @@ pub fn check_table_cacheable(
 
     if is_non_prep {
         // non-prep plan cache is stricter: the non-prepared plan cache is not ported (see
-        // the module doc).
-        // glue: blocked-by:D13.1 (the non-prepared plan cache, not used by the new stack)
-        return Err(blocked("D13.1", "the non-prepared plan cache"));
+        // the module doc; plan-cache exception A3).
+        // glue: blocked-by:EXC.A3 (the non-prepared plan cache, not used by the new stack)
+        return Err(blocked("EXC.A3", "the non-prepared plan cache"));
     }
 
     Ok((true, String::new()))
@@ -1002,16 +1002,16 @@ pub fn cacheable_with_ctx(
 
 /// `Cacheable`: Go's test helper with a nil context (only `getMaxParamLimit` tolerates it);
 /// the Rust callers always have a session, see [`cacheable_with_ctx`].
-// glue: stub of Cacheable, blocked-by:D13.1 (a test helper with a nil context: not used)
+// glue: stub of Cacheable, blocked-by:EXC.A3 (a test helper with a nil context: not used)
 pub fn cacheable() -> Result<bool, Error> {
-    Err(blocked("D13.1", "Cacheable (test helper)"))
+    Err(blocked("EXC.A3", "Cacheable (test helper)"))
 }
 
 /// The non-prepared plan cache checks (`tidb_enable_non_prepared_plan_cache`): the new
-/// stack never uses the non-prepared plan cache (spec §3).
-// glue: stub of NonPreparedPlanCacheableWithCtx, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of extractTableNames, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
-// glue: stub of getColType, blocked-by:D13.1 (the non-prepared plan cache is not used by the new stack)
+/// stack never uses the non-prepared plan cache (spec §3, plan-cache exception A3).
+// glue: stub of NonPreparedPlanCacheableWithCtx, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of extractTableNames, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
+// glue: stub of getColType, blocked-by:EXC.A3 (the non-prepared plan cache is not used by the new stack)
 pub fn non_prepared_plan_cacheable_with_ctx() -> Result<(bool, String), Error> {
-    Err(blocked("D13.1", "the non-prepared plan cache"))
+    Err(blocked("EXC.A3", "the non-prepared plan cache"))
 }

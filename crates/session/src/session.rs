@@ -221,7 +221,7 @@ pub struct SessionPlanCache {
 
 impl SessionPlanCache {
     /// `Delete(key)`: there is no plan to delete; the key is recorded.
-    // glue: stub of pkg/planner/core/plan_cache_lru.go LRUPlanCache.Delete, blocked-by:D13.1 (the cache is the plan-cache exception A3: it holds no plans)
+    // glue: stub of pkg/planner/core/plan_cache_lru.go LRUPlanCache.Delete, blocked-by:EXC.A3 (the cache is the plan-cache exception A3: it holds no plans)
     pub fn delete(&mut self, key: &str) {
         self.deleted_keys.push(key.to_owned());
     }
@@ -4075,10 +4075,10 @@ impl Session {
                 // rebuilds a `PlanCacheStmt` from it. The new session never writes the
                 // cache (A3, see above), so this is not reached.
                 core.rollback_on_error();
-                // glue: blocked-by:D13.1 (the prepare dedup cache is the plan-cache exception A3)
-                // log-skip: session.PrepareStmt:2538 prepare dedup cache rebuild is blocked-by:D13.1 (A3)
+                // glue: blocked-by:EXC.A3 (the prepare dedup cache is the plan-cache exception A3)
+                // log-skip: session.PrepareStmt:2538 prepare dedup cache rebuild is blocked-by:EXC.A3 (A3)
                 return Err(blocked(
-                    "D13.1",
+                    "EXC.A3",
                     "the prepare dedup cache (the plan-cache exception A3)",
                 ));
             }
