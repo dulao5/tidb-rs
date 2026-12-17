@@ -159,6 +159,7 @@ pub struct ClientConn {
     fallback_finish_cancel: Option<Arc<ChildToken>>,
     conn_ctrl_static_synced: AtomicBool,
     conn_ctrl_shares_process_info: AtomicBool,
+    conn_ctrl_has_txn_provider: AtomicBool,
     conn_ctrl_had_txn_state: AtomicBool,
     /// Per-statement cancellation token checked at packet boundaries during streaming writes.
     finish_cancel: Option<Arc<ChildToken>>,
@@ -446,6 +447,7 @@ impl ClientConn {
             fallback_finish_cancel: None,
             conn_ctrl_static_synced: AtomicBool::new(false),
             conn_ctrl_shares_process_info: AtomicBool::new(false),
+            conn_ctrl_has_txn_provider: AtomicBool::new(false),
             conn_ctrl_had_txn_state: AtomicBool::new(false),
             finish_cancel: None,
             conn_shutdown: Some(ChildToken::new()),
@@ -500,6 +502,8 @@ impl ClientConn {
         self.input_decoder_charset.clear();
         self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
         self.conn_ctrl_shares_process_info
+            .store(false, Ordering::Relaxed);
+        self.conn_ctrl_has_txn_provider
             .store(false, Ordering::Relaxed);
         self.conn_ctrl_had_txn_state.store(false, Ordering::Relaxed);
     }
@@ -4064,6 +4068,8 @@ impl ClientConn {
         self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
         self.conn_ctrl_shares_process_info
             .store(false, Ordering::Relaxed);
+        self.conn_ctrl_has_txn_provider
+            .store(false, Ordering::Relaxed);
         self.conn_ctrl_had_txn_state.store(false, Ordering::Relaxed);
     }
 
@@ -4130,6 +4136,11 @@ impl ClientConn {
             let shares_pi = Arc::ptr_eq(&ctrl.process_info, &ctx.process_info_slot());
             self.conn_ctrl_shares_process_info
                 .store(shares_pi, Ordering::Relaxed);
+            let provider = ctx.txn_info_provider();
+            let has_provider = provider.is_some();
+            ctrl.txn_info_provider.store(provider.map(Arc::new));
+            self.conn_ctrl_has_txn_provider
+                .store(has_provider, Ordering::Relaxed);
             let in_txn = ctx.in_txn();
             ctrl.in_txn.store(in_txn, Ordering::SeqCst);
             ctrl.in_restricted_sql
@@ -4140,11 +4151,17 @@ impl ClientConn {
             if let Some(cpu) = ctx.sql_cpu_usages() {
                 ctrl.sql_cpu_usages.store(Some(cpu));
             }
-            let snap = ctx.txn_info_snapshot();
+            let snap = if has_provider {
+                None
+            } else {
+                ctx.txn_info_snapshot()
+            };
             let mdl = ctx.related_table_for_mdl();
             self.conn_ctrl_had_txn_state
                 .store(in_txn || snap.is_some() || mdl.is_some(), Ordering::Relaxed);
-            ctrl.txn_info_snapshot.store(snap.map(Arc::new));
+            if !has_provider {
+                ctrl.txn_info_snapshot.store(snap.map(Arc::new));
+            }
             ctrl.related_table_for_mdl.store(mdl.map(Arc::new));
             let mdl_slots = ctx.live_mdl_slots();
             if !mdl_slots.is_empty() {
@@ -4180,11 +4197,18 @@ impl ClientConn {
             ctrl.process_info.store(Some(pi));
         }
         if in_txn || self.conn_ctrl_had_txn_state.load(Ordering::Relaxed) {
-            let snap = ctx.txn_info_snapshot();
+            let has_provider = self.conn_ctrl_has_txn_provider.load(Ordering::Relaxed);
+            let snap = if has_provider {
+                None
+            } else {
+                ctx.txn_info_snapshot()
+            };
             let mdl = ctx.related_table_for_mdl();
             self.conn_ctrl_had_txn_state
                 .store(in_txn || snap.is_some() || mdl.is_some(), Ordering::Relaxed);
-            ctrl.txn_info_snapshot.store(snap.map(Arc::new));
+            if !has_provider {
+                ctrl.txn_info_snapshot.store(snap.map(Arc::new));
+            }
             ctrl.related_table_for_mdl.store(mdl.map(Arc::new));
         }
     }

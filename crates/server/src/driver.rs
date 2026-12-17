@@ -24,7 +24,9 @@ pub use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState, TxnInfoSnapshot};
+use tidb_sessionctx::session_mgr::{
+    ProcessInfo, SessionManager, SessionMdlState, TxnInfoProvider, TxnInfoSnapshot,
+};
 use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 
@@ -452,6 +454,13 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx process_info_slot accessor for ConnControl registration
     fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
         Arc::new(ArcSwapOption::empty())
+    }
+
+    /// Returns a lazy copy-on-read provider for [`TxnInfoSnapshot`] (`TIDB_TRX`),
+    /// avoiding per-statement snapshot allocations on the query hot path.
+    // glue: QueryCtx txn_info_provider accessor for ConnControl registration
+    fn txn_info_provider(&self) -> Option<TxnInfoProvider> {
+        None
     }
 
     /// Returns the session's live MDL state slots shared with `ServerSessionManager`.

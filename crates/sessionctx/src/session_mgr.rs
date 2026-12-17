@@ -369,9 +369,19 @@ pub struct TxnInfoSnapshot {
     pub current_db: String,
     pub start_ts: u64,
     pub state: String,
+    /// `txninfo.TxnRunningState` integer code (`0=Idle, 1=Running, 2=LockWaiting, 3=Committing, 4=RollingBack`).
+    pub running_state: i32,
     pub current_sql_digest: String,
+    pub all_sql_digests: Vec<String>,
+    pub related_table_ids: std::collections::BTreeSet<i64>,
+    pub entries_count: u64,
+    pub block_start_time: Option<SystemTime>,
     pub process_info: Option<Arc<ProcessInfo>>,
 }
+
+/// Lazy copy-on-read provider returning a session's active [`TxnInfoSnapshot`] on demand
+/// (`INFORMATION_SCHEMA.TIDB_TRX`), avoiding per-statement snapshot allocations on the hot path.
+pub type TxnInfoProvider = Arc<dyn Fn() -> Option<TxnInfoSnapshot> + Send + Sync>;
 
 /// Future returned by [`SessionManager::kill_remote_conn`].
 pub type KillRemoteFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;

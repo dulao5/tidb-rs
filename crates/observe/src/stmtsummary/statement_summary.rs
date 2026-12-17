@@ -479,6 +479,25 @@ impl StmtSummaryByDigestMap {
             m.begin_time_for_cur_interval,
         )
     }
+
+    /// Resolves normalized SQL texts for a map of SQL digests from the local in-memory
+    /// statement summary table (used by `TIDB_TRX` and `DEADLOCKS` local digest text lookup).
+    // glue: local in-memory digest text lookup replacing SQLDigestTextRetriever.RetrieveLocal
+    pub fn lookup_digest_texts(&self, digests: &mut std::collections::HashMap<String, String>) {
+        if digests.is_empty() {
+            return;
+        }
+        let (values, _) = self.snapshot();
+        for ssbd in &values {
+            let inner = ssbd.inner.lock();
+            if let Some(slot) = digests.get_mut(&inner.digest)
+                && slot.is_empty()
+                && !inner.normalized_sql.is_empty()
+            {
+                *slot = String::from_utf8_lossy(&inner.normalized_sql).into_owned();
+            }
+        }
+    }
 }
 
 impl opts::MapOps for StmtSummaryByDigestMap {

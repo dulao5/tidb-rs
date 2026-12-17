@@ -27,7 +27,8 @@ use tidb_infoschema::memtables::{
     TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies, TableProcesslist,
     TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
     TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-    TableTiDBIndexes, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+    TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -38,7 +39,8 @@ use tidb_sessionctx::variable::varsutil::tidb_opt_on;
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
-    HugeMemTableRetriever, MemTableRetriever, build_user_attributes_rows, build_variables_info_rows,
+    HugeMemTableRetriever, MemTableRetriever, TiDBTrxTableRetriever, build_user_attributes_rows,
+    build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -58,6 +60,8 @@ pub(crate) enum Retriever {
     MemTable(Box<MemTableRetriever>),
     /// `hugeMemTableRetriever` (`D12.13` `IS4`: `INFORMATION_SCHEMA.COLUMNS`).
     HugeMemTable(Box<HugeMemTableRetriever>),
+    /// `tidbTrxTableRetriever` (`D12.13` `RL3`: `INFORMATION_SCHEMA.TIDB_TRX`).
+    TiDBTrx(Box<TiDBTrxTableRetriever>),
 }
 
 /// MemTableReaderExec executes memTable information retrieving from the MemTable components.
@@ -104,6 +108,7 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableClientErrorsSummaryGlobal
             | TableClientErrorsSummaryByUser
             | TableClientErrorsSummaryByHost
+            | TableTrxSummary
     )
 }
 
@@ -271,6 +276,33 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.table.name.o.as_str() == TableTiDBTrx {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let plan_ctx = sctx.get_plan_ctx();
+        let session_manager = sctx.session_manager();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::TiDBTrx(Box::new(TiDBTrxTableRetriever::new(
+            v.columns.clone(),
+            session_manager,
+            plan_ctx.privilege_manager,
+            vars.active_roles.clone(),
+            vars.user.clone(),
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -303,6 +335,7 @@ impl Executor for MemTableReaderExec {
             Retriever::StmtSummary(r) => r.retrieve()?,
             Retriever::MemTable(r) => r.retrieve().await?,
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
+            Retriever::TiDBTrx(r) => r.retrieve()?,
         };
         if rows.is_empty() {
             req.reset();

@@ -1724,9 +1724,10 @@ fn system_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-/// Applies Go's `cmd/tidb-server/main.go:setGlobalVars` (770-784, 823) startup config onto global
-/// system variables so `SHOW [GLOBAL] VARIABLES` and `SELECT @@...` reflect the server's config.
-// go-part: setGlobalVars (cmd/tidb-server/main.go:770-784, 823)
+/// Applies Go's `cmd/tidb-server/main.go:setGlobalVars` (770-784, 823, 825-826) startup config
+/// onto global system variables and runtime diagnostic recorders so `SHOW [GLOBAL] VARIABLES`,
+/// `SELECT @@...`, and `INFORMATION_SCHEMA.TRX_SUMMARY` reflect the server's config.
+// go-part: setGlobalVars (cmd/tidb-server/main.go:770-784, 823, 825-826)
 fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u16) {
     use std::sync::atomic::Ordering::SeqCst;
     use tidb_base::mysql::{Priority2Str, str2_priority};
@@ -1773,6 +1774,14 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
     // (EXPLAIN casts print `bigint BINARY`, not `bigint(20) BINARY`).
     tidb_parser::types::TiDBStrictIntegerDisplayWidth
         .store(cfg.deprecate_integer_display_width, SeqCst);
+    // `cmd/tidb-server/main.go:824`: `deadlockhistory.GlobalDeadlockHistory.Resize(...)`
+    // is wired in RL4 (`DEADLOCKS`).
+    // `cmd/tidb-server/main.go:825-826`: configure `INFORMATION_SCHEMA.TRX_SUMMARY` recorder.
+    tidb_sessionctx::txninfo::RECORDER
+        .resize_summaries(cfg.trx_summary.transaction_summary_capacity);
+    tidb_sessionctx::txninfo::RECORDER.set_min_duration(Duration::from_millis(
+        cfg.trx_summary.transaction_id_digest_min_duration as u64,
+    ));
     if cfg.instance.expensive_query_time_threshold > 0 {
         tidb_sessionctx::variable::tidb_vars::ExpensiveQueryTimeThreshold
             .store(cfg.instance.expensive_query_time_threshold, SeqCst);
@@ -2107,6 +2116,37 @@ mod tests {
         cfg.deprecate_integer_display_width = true;
         apply_startup_global_vars(&cfg, 4401);
         assert_eq!(cast_tp.to_string(), "bigint BINARY");
+
+        // `cmd/tidb-server/main.go:825-826`: `[transaction-summary]` reaches `txninfo::RECORDER`.
+        let rec = &tidb_sessionctx::txninfo::RECORDER;
+        rec.clean();
+        let old_ts = (1700000000000u64 << 18) | 1;
+        // Default config has min_duration = 2147483647ms (~24.8 days), so a recent txn is skipped.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let recent_ts = (now_ms << 18) | 1;
+        rec.on_trx_end(recent_ts, &["recent_dig".to_owned()]);
+        assert!(rec.dump_trx_summary().is_empty());
+
+        // Configured capacity & min_duration = 0 records completed txns up to capacity.
+        cfg.trx_summary.transaction_summary_capacity = 2;
+        cfg.trx_summary.transaction_id_digest_min_duration = 0;
+        apply_startup_global_vars(&cfg, 4401);
+        rec.on_trx_end(old_ts, &["dig_1".to_owned()]);
+        rec.on_trx_end(old_ts, &["dig_2".to_owned()]);
+        rec.on_trx_end(old_ts, &["dig_3".to_owned()]);
+        assert_eq!(
+            rec.dump_trx_summary().len(),
+            2,
+            "configured [transaction-summary] capacity and min_duration must reach RECORDER"
+        );
+
+        // Restore recorder to clean default state.
+        cfg.trx_summary = tidb_base::config::default_trx_summary();
+        apply_startup_global_vars(&cfg, 4401);
+        rec.clean();
     }
 
     #[test]

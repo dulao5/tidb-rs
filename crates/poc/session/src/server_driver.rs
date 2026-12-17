@@ -40,7 +40,7 @@ use tidb_server::driver_tidb::{PreparedStmtCore, TombstonePreparedStatement};
 use tidb_server::dump;
 use tidb_server::resultset::ResultSet as TiDBResultSet;
 use tidb_server::util::append_format_float;
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState, TxnInfoProvider};
 use tidb_sessionctx::variable::tidb_defs::{DefMaxAllowedPacket, DefWaitTimeout};
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 #[cfg(test)]
@@ -2122,6 +2122,10 @@ impl QueryCtx for PocSessionCtx {
 
     fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
         Arc::clone(&self.session.state.ctrl.process_info)
+    }
+
+    fn txn_info_provider(&self) -> Option<TxnInfoProvider> {
+        self.as_tidb_session().map(|se| se.txn_info_provider())
     }
 
     fn live_mdl_slots(&self) -> Vec<Arc<parking_lot::Mutex<SessionMdlState>>> {

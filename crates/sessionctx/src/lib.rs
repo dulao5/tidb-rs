@@ -29,4 +29,5 @@ pub mod ranger;
 pub mod session_mgr;
 pub mod sessionstates;
 pub mod stmtctx;
+pub mod txninfo;
 pub mod variable;
