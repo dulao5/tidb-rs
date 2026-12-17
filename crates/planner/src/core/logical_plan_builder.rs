@@ -8161,24 +8161,56 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(p)
     }
 
-    /// buildMemTable. Only the statements summary tables are read on the new stack (D14.2
-    /// spec §3.3); the other memory tables are a boundary (D10.11), checked first so their
-    /// extractors and retrievers are never needed.
-    // go: PlanBuilder.buildMemTable L2 (only the statements summary tables; the others are blocked-by:D10.11)
+    /// buildMemTable. Admits the statements summary tables (D14.2) and the 8 core
+    /// `INFORMATION_SCHEMA` tables (`D12.13` IS1); the other memory tables remain at the
+    /// existing boundary stub, checked first so their extractors and retrievers are
+    /// never needed.
+    // go: PlanBuilder.buildMemTable L2 (statements summary + core 8 IS tables; the others are blocked-by:D10.11)
     pub fn build_mem_table(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         db_name: CIStr,
         table_info: Arc<TableInfo>,
     ) -> Result<PlanId, Error> {
-        use tidb_infoschema::memtables::{TableStatementsSummary, TableStatementsSummaryHistory};
+        use crate::core::memtable_infoschema_extractor::{
+            InfoSchemaColumnsExtractor, InfoSchemaIndexesExtractor,
+            InfoSchemaKeyColumnUsageExtractor, InfoSchemaPartitionsExtractor,
+            InfoSchemaReferConstExtractor, InfoSchemaSchemataExtractor,
+            InfoSchemaStatisticsExtractor, InfoSchemaTablesExtractor,
+        };
+        use crate::core::memtable_predicate_extractor::{
+            MemTablePredicateExtractor, StatementsSummaryExtractor,
+        };
+        use tidb_infoschema::memtables::{
+            TableColumns, TableKeyColumn, TablePartitions, TableReferConst, TableSchemata,
+            TableStatementsSummary, TableStatementsSummaryHistory, TableStatistics, TableTables,
+            TableTiDBIndexes,
+        };
+
         let up_tbl = table_info.name.o.to_uppercase();
-        let is_stmt_summary = db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
-            && (up_tbl == TableStatementsSummary || up_tbl == TableStatementsSummaryHistory);
-        if !is_stmt_summary {
-            // glue: blocked-by:D10.11 (memory tables other than the statements summary: buildMemTable)
+        let extractor_opt: Option<Box<dyn MemTablePredicateExtractor>> =
+            if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
+                match up_tbl.as_str() {
+                    TableStatementsSummary | TableStatementsSummaryHistory => {
+                        Some(Box::new(StatementsSummaryExtractor::default()))
+                    }
+                    TableColumns => Some(Box::new(InfoSchemaColumnsExtractor::new())),
+                    TableTables => Some(Box::new(InfoSchemaTablesExtractor::new())),
+                    TablePartitions => Some(Box::new(InfoSchemaPartitionsExtractor::new())),
+                    TableStatistics => Some(Box::new(InfoSchemaStatisticsExtractor::new())),
+                    TableSchemata => Some(Box::new(InfoSchemaSchemataExtractor::new())),
+                    TableReferConst => Some(Box::new(InfoSchemaReferConstExtractor::new())),
+                    TableTiDBIndexes => Some(Box::new(InfoSchemaIndexesExtractor::new())),
+                    TableKeyColumn => Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let Some(extractor) = extractor_opt else {
+            // glue: blocked-by:D10.11 (memory tables other than statements summary + core 8 IS tables: buildMemTable)
             return Err(blocked("D10.11", "a memory table (buildMemTable)"));
-        }
+        };
 
         // We can use the `TableInfo.Columns` directly because the memory table has
         // a stable schema and there is no online DDL on the memory table.
@@ -8233,11 +8265,7 @@ impl<'ast> PlanBuilder<'ast> {
         );
         p.sp.set_schema(Some(schema));
         p.sp.set_output_names(names);
-
-        // Some memory tables can receive some predicates: the statements summary tables'.
-        p.extractor = Some(Box::new(
-            crate::core::memtable_predicate_extractor::StatementsSummaryExtractor::default(),
-        ));
+        p.extractor = Some(extractor);
         Ok(ctx.arena.alloc(Box::new(p)))
     }
 

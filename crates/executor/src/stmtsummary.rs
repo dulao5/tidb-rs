@@ -86,8 +86,12 @@ fn build_stmt_summary_retriever(
 ) -> Retriever {
     let default_extractor = StatementsSummaryExtractor::default();
     let extractor = extractor.unwrap_or(&default_extractor);
-    let mut digests = extractor.digests.clone();
-    if digests.as_ref().is_some_and(BTreeSet::is_empty) {
+    let mut digests = extractor.digests.as_ref().map(|set| {
+        set.iter()
+            .filter_map(|b| std::str::from_utf8(b).ok().map(str::to_owned))
+            .collect::<BTreeSet<String>>()
+    });
+    if extractor.digests.as_ref().is_some_and(BTreeSet::is_empty) {
         digests = None;
     }
     if extractor.skip_request {
@@ -290,8 +294,8 @@ pub fn build_stmt_summary_mem_table(
     .iter()
     .any(|t| t.to_lowercase() == name_l);
     if !is_stmt_summary {
-        // glue: blocked-by:D10.11 (the retrievers of the other memory tables)
-        return Err(blocked("D10.11", "a memory table (buildMemTable)"));
+        // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
+        return Err(blocked("D12.13", "a memory table (buildMemTable)"));
     }
     let extractor = v
         .extractor
