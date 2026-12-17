@@ -7970,11 +7970,7 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
         vec![a1, a2],
     )
     .unwrap_err();
-    let argc_msg = argc_err.to_string();
-    assert!(
-        argc_msg.contains("1582") || argc_msg.contains("Incorrect parameter count"),
-        "expected 1582 ErrIncorrectParameterCount, got: {argc_msg}"
-    );
+    assert_eq!(argc_err.code(), 1582, "{argc_err}");
 
     // Case 8 (R92, #1177): 12..=18-byte index key returns MVCC info JSON cleanly without panicking.
     store.calls.lock().unwrap().clear();

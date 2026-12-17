@@ -1210,7 +1210,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_rev.code(), 1146, "{err_rev}");
 
-        // R90 (#1175): CommonHandle PK-count mismatch formats integer len(vals), not pointer slice.
+        // R90 (#1175): CommonHandle PK-count mismatch formats integer len(vals), not []types.Datum fields.
         let err_pk = eval_fn(
             ast::TiDBEncodeRecordKey,
             vec![c_str("test"), c_str("t_common"), c_str("only_one")],

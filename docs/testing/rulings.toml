@@ -1372,7 +1372,7 @@ approver = "zhigang-du"
 approved = "2026-12-17"
 reopen = "Upstream adds an `end > start` guard in `extractTablePartition` (`pkg/planner/core/expression_codec_fn.go:111-118`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
 
-# ---- CommonHandle PK-count mismatch prints slice pointer instead of len(vals) (D08.9 MISC5b-1, #1175) ----
+# ---- CommonHandle PK-count mismatch prints []types.Datum fields with %d instead of len(vals) (D08.9 MISC5b-1, #1175) ----
 
 [[ruling]]
 id = "R90"
@@ -1382,8 +1382,8 @@ plane = "error"
 layer = "none"
 test = "crates/planner/src/core/expression_codec_fn.rs::codec_encode_and_decode_roundtrip_and_edge_cases"
 source = "#1175 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §15.2; Constitution Art. 9.3 (owner approved 2026-12-17 via Maya)"
-evidence = "In Go TiDB v8.5.8 (8b857efa2), `encodeRecordKey` (`pkg/planner/core/expression_codec_fn.go:136`) formats CommonHandle PK-count mismatch as `errors.Errorf(\"pk column count mismatch, expected %d, got %d\", len(pkCols), vals)` (passing the `[]*types.Datum` slice instead of `len(vals)` to `%d`), printing raw pointer addresses such as `got [275036530560]`. `tidb-rs` formats `vals.len()` as an integer (e.g. `expected 2, got 1`)."
-rationale = "Clear `fmt` argument bug in Go TiDB v8.5.8 leaking raw memory pointer addresses in an error message without affecting cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `encodeRecordKey` (`pkg/planner/core/expression_codec_fn.go:136`) formats CommonHandle PK-count mismatch as `errors.Errorf(\"pk column count mismatch, expected %d, got %d\", len(pkCols), vals)` (passing the `[]types.Datum` slice instead of `len(vals)` to `%d`), causing `fmt` to print each `types.Datum` struct field with `%d`. `tidb-rs` formats `vals.len()` as an integer (e.g. `expected 2, got 1`)."
+rationale = "Clear `fmt` argument bug in Go TiDB v8.5.8 dumping raw `[]types.Datum` struct fields in an error message instead of `len(vals)`, without affecting cluster/storage wire interaction (Constitution Art. 1.2 & Art. 9.3)."
 approver = "zhigang-du"
 approved = "2026-12-17"
 reopen = "Upstream fixes `vals` to `len(vals)` in `pkg/planner/core/expression_codec_fn.go:136` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
