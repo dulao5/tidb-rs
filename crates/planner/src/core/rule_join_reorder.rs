@@ -32,9 +32,9 @@ impl LogicalOptRule for JoinReOrderSolver {
             let p = joinorder::optimize(ctx, p)?;
             return Ok((p, false));
         }
-        // glue: blocked-by:X (JoinReOrderSolver.optimizeRecursive: the legacy join reorder framework, run only when tidb_opt_enable_advanced_join_reorder is OFF, is not ported)
+        // glue: blocked-by:EXC.B (JoinReOrderSolver.optimizeRecursive: the legacy join reorder framework, run only when tidb_opt_enable_advanced_join_reorder is OFF, is not ported)
         Err(blocked(
-            "X",
+            "EXC.B",
             "the legacy join reorder (tidb_opt_enable_advanced_join_reorder = OFF)",
         ))
     }

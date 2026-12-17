@@ -196,8 +196,8 @@ impl Visit for ReadOnlyChecker {
 /// `in_prepared_plan_building`, trace flags, `in_restricted_sql`, `!disable_txn_auto_retry`,
 /// `in_multi_stmts`). When none of those skip the non-prepared plan cache
 /// (`tidb_enable_non_prepared_plan_cache`, off by default), the cache lookup itself stays a
-/// boundary stub (`blocked-by:D13.1`, plan-cache exception A3).
-// glue: stub of getPlanFromNonPreparedPlanCache, blocked-by:D13.1 (the non-prepared plan cache is the plan-cache exception A3)
+/// permanent boundary stub (`blocked-by:EXC.A3`, plan-cache exception A3).
+// glue: stub of getPlanFromNonPreparedPlanCache, blocked-by:EXC.A3 (the non-prepared plan cache is the plan-cache exception A3)
 fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Result<(), Error> {
     let stmt_ctx = ctx.vars.stmt_ctx();
     let is_explain = matches!(stmt, Stmt::Explain(_));
@@ -219,7 +219,7 @@ fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Resu
         return Ok(());
     }
     Err(blocked(
-        "D13.1",
+        "EXC.A3",
         "the non-prepared plan cache (getPlanFromNonPreparedPlanCache)",
     ))
 }
@@ -232,7 +232,7 @@ fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Resu
 /// session keeps no `PointPlanKey` value (multi-statement point plans are not routed to the
 /// new stack); global SQL bindings from `mysql.bind_info` are matched and applied in
 /// `optimize_stmt_plan` (`#832`); the non-prepared plan cache is a boundary.
-// go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go; non-prepared plan cache is blocked-by:D13.1)
+// go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go; non-prepared plan cache is blocked-by:EXC.A3)
 pub fn optimize_stmt(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
@@ -1231,22 +1231,22 @@ mod kill_privilege_tests {
         }
 
         // Non-fast-plan EXPLAIN FORMAT = 'plan_cache' enters the non-prepared plan cache for
-        // the inner statement and hits blocked-by:D13.1 (1235).
+        // the inner statement and hits blocked-by:EXC.A3 (1235).
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
         let err = match run("EXPLAIN FORMAT = 'plan_cache' SELECT 1", &mut vars) {
-            Ok(_) => panic!("expected blocked-by:D13.1 for EXPLAIN FORMAT='plan_cache'"),
+            Ok(_) => panic!("expected blocked-by:EXC.A3 for EXPLAIN FORMAT='plan_cache'"),
             Err(e) => e,
         };
         assert_eq!(err.code(), 1235);
-        assert!(err.to_string().contains("blocked-by:D13.1"), "{err}");
+        assert!(err.to_string().contains("blocked-by:EXC.A3"), "{err}");
 
-        // Plain SELECT with non-prepared plan cache ON also hits blocked-by:D13.1 unless one
+        // Plain SELECT with non-prepared plan cache ON also hits blocked-by:EXC.A3 unless one
         // of Go's other bypass guards applies (e.g., InMultiStmts or DisableTxnAutoRetry=OFF).
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         vars.enable_non_prepared_plan_cache = true;
         let err = match run("SELECT 1", &mut vars) {
-            Ok(_) => panic!("expected blocked-by:D13.1 for SELECT with non-prepared cache ON"),
+            Ok(_) => panic!("expected blocked-by:EXC.A3 for SELECT with non-prepared cache ON"),
             Err(e) => e,
         };
         assert_eq!(err.code(), 1235);

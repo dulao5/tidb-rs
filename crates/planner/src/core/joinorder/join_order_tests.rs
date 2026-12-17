@@ -314,7 +314,7 @@ fn legacy_join_reorder_is_a_boundary() {
     let t1 = data_source(&mut ctx, "t1", 1, 10.0, 1);
     let opt = default_logical_optimize_option();
     let err = JoinReOrderSolver.optimize(&mut ctx, t1, &opt).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("X"));
+    assert_eq!(blocked_by(&err), Some("EXC.B"));
     assert_eq!(JoinReOrderSolver.name(), "join_reorder");
     assert_eq!(OuterJoinEliminator.name(), "outer_join_eliminate");
 }

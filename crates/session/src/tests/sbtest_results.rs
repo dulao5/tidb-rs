@@ -2399,7 +2399,7 @@ fn explain_non_analyze_end_to_end() {
     // 8. When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
     // cluster), EXPLAIN in row/brief/verbose still bypasses the non-prepared plan cache
     // (Go pkg/planner/optimize.go:72-84), while non-fast-plan EXPLAIN FORMAT = 'plan_cache'
-    // hits blocked-by:D13.1.
+    // hits blocked-by:EXC.A3.
     s.vars_mut().enable_non_prepared_plan_cache = true;
     let (_, rows) = run_text(&mut s, "EXPLAIN SELECT c FROM sbtest1 WHERE id = 1").unwrap();
     assert_eq!(
@@ -2417,7 +2417,7 @@ fn explain_non_analyze_end_to_end() {
         "EXPLAIN FORMAT = 'plan_cache' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
     )
     .unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D13.1"), "{err}");
+    assert_eq!(blocked_by(&err), Some("EXC.A3"), "{err}");
     s.vars_mut().enable_non_prepared_plan_cache = false;
 }
 

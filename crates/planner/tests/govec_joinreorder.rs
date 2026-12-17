@@ -46,9 +46,9 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// Pinned boundary counts per `rule:block` (D09.10 spec §5, §7.2). A boundary that starts
 /// answering, or a new one, fails here: update the pin in the same PR. Set
 /// `GOVEC_JOINREORDER_BLOCKED=1` to list the statements.
-/// - `join_reorder:X`: `tidb_opt_enable_advanced_join_reorder` OFF runs the legacy framework,
+/// - `join_reorder:EXC.B`: `tidb_opt_enable_advanced_join_reorder` OFF runs the legacy framework,
 ///   which is not ported (record `sys/legacy`).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[("join_reorder:X", 1)];
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[("join_reorder:EXC.B", 1)];
 
 fn vectors() -> String {
     format!(
