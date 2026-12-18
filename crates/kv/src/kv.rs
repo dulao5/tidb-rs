@@ -1025,6 +1025,17 @@ pub trait Oracle: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// `GetStaleTimestamp(ctx, txnScope, prevSecond)`: a ts `prevSecond` seconds before the
+    /// last TSO the oracle saw, advanced by the local clock since then (no PD request). The
+    /// TiKV oracle (`PdOracle`) and every wrapper on the session's path forward it; an oracle
+    /// without one (the test doubles) reports an error instead of a made-up value.
+    // glue: interface method oracle.Oracle.GetStaleTimestamp
+    fn get_stale_timestamp(&self, _txn_scope: &str, _prev_second: u64) -> Result<u64, Error> {
+        Err(tidb_base::errors::new(
+            "GetStaleTimestamp is not supported by this oracle",
+        ))
+    }
+
     /// `GetExternalTimestamp(ctx)`: the cluster's external timestamp kept by PD
     /// (`@@global.tidb_external_ts`). An oracle without one (the test doubles) reports an
     /// error instead of a made-up value.
