@@ -648,7 +648,7 @@ impl ScalarFunction {
     /// The node with other arguments and the same everything else (caches included, as a
     /// Go clone whose arguments are then replaced).
     // glue: Go clone whose arguments are then replaced
-    pub(crate) fn with_args(&self, args: Vec<ExprRef>) -> ScalarFunction {
+    pub fn with_args(&self, args: Vec<ExprRef>) -> ScalarFunction {
         let mut sf = self.clone();
         sf.function.args = args;
         sf

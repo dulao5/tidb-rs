@@ -165,6 +165,18 @@ pub trait PrivilegeManager: Send + Sync {
     ) -> Box<dyn UserAttrFilter> {
         Box::new(user_attributes_filter::UserAttrFilterImpl::allow_all())
     }
+
+    /// Binds a remote `dagReq.User` identity onto a cloned [`PrivilegeManager`]
+    /// (`MatchIdentity`, `GetAuthWithoutVerification`, and `GetDefaultRoles` in Go
+    /// `CoprocessorDAGHandler`), returning `(bound_pm, auth_user, auth_host, default_roles)`.
+    // glue: immutable Arc equivalent of MatchIdentity + GetAuthWithoutVerification + GetDefaultRoles
+    fn bind_coprocessor_user(
+        &self,
+        _user: &str,
+        _host: &str,
+    ) -> Option<(PrivilegeManagerRef, String, String, Vec<RoleIdentity>)> {
+        None
+    }
 }
 
 /// Shared reference to a [`PrivilegeManager`].

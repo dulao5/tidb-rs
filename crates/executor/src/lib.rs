@@ -38,6 +38,7 @@ pub mod builder;
 pub(crate) mod cluster_info;
 pub mod compiler;
 pub mod consistency;
+pub mod coprocessor;
 pub mod cte;
 pub mod cte_table_reader;
 pub mod cteutil;

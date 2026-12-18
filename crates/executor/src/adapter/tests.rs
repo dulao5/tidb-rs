@@ -80,6 +80,8 @@ pub(crate) struct MockSession {
     pub dist_sql_ctx: Option<Arc<tidb_sessionctx::distsql_ctx::DistSQLContext>>,
     /// Optional `InfoSchemaV2` for tests.
     pub info_schema: Option<InfoSchemaRef>,
+    /// Optional `PrivilegeManagerRef` for tests.
+    pub privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
 }
 
 impl MockSession {
@@ -98,6 +100,7 @@ impl MockSession {
             plan_replayer_handle: None,
             dist_sql_ctx: None,
             info_schema: None,
+            privilege_manager: None,
         }
     }
 }
@@ -118,6 +121,12 @@ impl SessionContext for MockSession {
     }
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
         self.info_schema.clone()
+    }
+    fn get_privilege_manager(&self) -> Option<tidb_privilege::PrivilegeManagerRef> {
+        self.privilege_manager.as_ref().map(Arc::clone)
+    }
+    fn set_privilege_manager(&mut self, pm: Option<tidb_privilege::PrivilegeManagerRef>) {
+        self.privilege_manager = pm;
     }
     fn get_txn_scope(&self) -> String {
         "global".to_owned()
