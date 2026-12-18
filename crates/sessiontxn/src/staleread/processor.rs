@@ -148,15 +148,19 @@ impl StaleReadInputs {
         }
     }
 
-    // glue: consume a session-level entry
-    fn take(slot: &mut Option<Result<u64, Error>>, what: &str) -> Result<u64, Error> {
-        slot.take().unwrap_or_else(|| Err(missing_input(what)))
+    /// A statement-level value. It is read, not consumed: Go calls it again when an
+    /// earlier call failed and the processor is not evaluated yet (another table name),
+    /// and gets the same value (the statement caches, the fixed statement time).
+    // glue: read a session-level entry
+    fn get(slot: &Option<Result<u64, Error>>, what: &str) -> Result<u64, Error> {
+        slot.clone().unwrap_or_else(|| Err(missing_input(what)))
     }
 
-    // glue: consume the InfoSchema at a ts
-    fn take_info_schema(&mut self, ts: u64) -> Result<InfoSchemaRef, Error> {
+    // glue: read the InfoSchema at a ts
+    fn get_info_schema(&self, ts: u64) -> Result<InfoSchemaRef, Error> {
         self.info_schemas
-            .remove(&ts)
+            .get(&ts)
+            .cloned()
             .unwrap_or_else(|| Err(missing_input("the InfoSchema at the stale read ts")))
     }
 }
@@ -253,7 +257,7 @@ impl BaseProcessor {
 
     // go: baseProcessor.setEvaluatedTS L2 (GetSessionSnapshotInfoSchema is prefetched, spec §2.7)
     fn set_evaluated_ts(&mut self, ts: u64) -> Result<(), Error> {
-        let is = self.inputs.take_info_schema(ts)?;
+        let is = self.inputs.get_info_schema(ts)?;
 
         self.set_evaluated_values(ts, Some(is), Some(StalenessTSEvaluator::Constant(ts)))
     }
@@ -262,19 +266,19 @@ impl BaseProcessor {
     /// affect prepare statement
     // go: baseProcessor.setEvaluatedTSWithoutEvaluator L2 (GetSessionSnapshotInfoSchema is prefetched, spec §2.7)
     fn set_evaluated_ts_without_evaluator(&mut self, ts: u64) -> Result<(), Error> {
-        let is = self.inputs.take_info_schema(ts)?;
+        let is = self.inputs.get_info_schema(ts)?;
 
         self.set_evaluated_values(ts, Some(is), None)
     }
 
     // go: baseProcessor.setEvaluatedEvaluator L2 (the evaluator's result and GetSessionSnapshotInfoSchema are prefetched, spec §2.7)
     fn set_evaluated_evaluator(&mut self, evaluator: StalenessTSEvaluator) -> Result<(), Error> {
-        let ts = StaleReadInputs::take(
-            &mut self.inputs.read_staleness_ts,
+        let ts = StaleReadInputs::get(
+            &self.inputs.read_staleness_ts,
             "the tidb_read_staleness timestamp",
         )?;
 
-        let is = self.inputs.take_info_schema(ts)?;
+        let is = self.inputs.get_info_schema(ts)?;
 
         self.set_evaluated_values(ts, Some(is), Some(evaluator))
     }
@@ -392,8 +396,8 @@ impl Processor for StaleReadProcessor {
         let mut stmt_ts = 0;
         if prepared_ts_evaluator.is_some() {
             // If the `preparedTSEvaluator` is not nil, it means the prepared statement is stale read
-            stmt_ts = StaleReadInputs::take(
-                &mut self.base.inputs.prepared_ts,
+            stmt_ts = StaleReadInputs::get(
+                &self.base.inputs.prepared_ts,
                 "the prepared statement's AS OF timestamp",
             )?;
         }
@@ -458,7 +462,7 @@ impl StaleReadProcessor {
         if stmt_ts > 0 {
             self.stmt_ts = stmt_ts;
             if let Some(evaluator) = evaluator {
-                let is = self.base.inputs.take_info_schema(stmt_ts)?;
+                let is = self.base.inputs.get_info_schema(stmt_ts)?;
                 return self
                     .base
                     .set_evaluated_values(stmt_ts, Some(is), Some(evaluator));
@@ -481,8 +485,8 @@ impl StaleReadProcessor {
 
         // getTSFromExternalTS(p.ctx, p.sctx): its condition here, its value prefetched.
         let ts = if vars.enable_external_ts_read && !vars.in_restricted_sql {
-            match self.base.inputs.external_ts.take() {
-                Some(ts) => ts,
+            match &self.base.inputs.external_ts {
+                Some(ts) => ts.clone(),
                 None => return Err(missing_input("the external timestamp")),
             }
         } else {

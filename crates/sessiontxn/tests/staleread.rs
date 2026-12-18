@@ -373,6 +373,14 @@ fn processor_read_staleness_and_external_ts() {
         err.to_string(),
         "[planner:8135]invalid as of timestamp: [planner:8135]invalid as of timestamp: pd down"
     );
+    // The processor is not evaluated after the error: the next table name reads the same
+    // statement-level value again, as Go calls GetExternalTimestamp again (found by the govec
+    // `processor` op).
+    let err = p.on_select_table(&mut s.vars, &table(false)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[planner:8135]invalid as of timestamp: [planner:8135]invalid as of timestamp: pd down"
+    );
 }
 
 /// `OnExecutePreparedStmt`: the prepared evaluator's result is the stmt ts (and keeps no
