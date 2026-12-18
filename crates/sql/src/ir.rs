@@ -822,7 +822,7 @@ impl Lowerer<'_> {
                     name: f.fn_name.o.to_ascii_lowercase(),
                 }
             }
-            A::Position(p) => Expr::Position(*p),
+            A::Position(p) => Expr::Position(p.n),
             A::PatternIn(_) => return Err(unsupported("IN")),
             A::PatternLike(_) => return Err(unsupported("LIKE")),
             A::IsNull(_) => return Err(unsupported("IS NULL")),
