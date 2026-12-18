@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::contextutil::new_static_warn_handler;
 use tidb_base::errno;
-use tidb_base::gostd::time::{Location, load_location, utc};
+use tidb_base::gostd::time::{Location, load_location, local, utc};
 use tidb_base::mysql::{
     ComQuery, ComSleep, PrivilegeType, SQLMode, ServerStatusAutocommit, ServerStatusInTrans,
 };
@@ -566,6 +566,11 @@ async fn run_query(mut sess: MockSession, is: &InfoSchemaRef, sql: &str) -> Valu
         .iter()
         .map(|t| t.as_ref().clone())
         .collect();
+    let sql_lower = sql.to_ascii_lowercase();
+    let is_memory_usage = sql_lower.contains("information_schema.memory_usage")
+        && !sql_lower.contains("information_schema.memory_usage_ops_history");
+    let is_tidb_trx = sql_lower.contains("information_schema.tidb_trx");
+
     let mut chk = new_chunk_with_capacity(&ret_types, 64);
     let mut rows = Vec::new();
     loop {
@@ -583,7 +588,32 @@ async fn run_query(mut sess: MockSession, is: &InfoSchemaRef, sql: &str) -> Valu
                 if r.is_null(col_idx) {
                     vals.push(Value::Null);
                 } else {
-                    let s = String::from_utf8(r.get_datum(col_idx, ft).string()).unwrap();
+                    let mut datum = r.get_datum(col_idx, ft);
+                    // Go formats MEMORY_USAGE.SESSION_KILL_LAST (`time.Unix`) and
+                    // TIDB_TRX.{START_TIME,WAITING_START_TIME} (`oracle.GetTimeFromTS`) in the
+                    // process local timezone (`time.Local`). The govec vectors were recorded under
+                    // TZ=UTC, so convert those process-local timestamps from `local()` to `utc()`
+                    // while leaving session-TZ columns (e.g. DEADLOCKS.OCCUR_TIME) untouched.
+                    let col_name = out_names.get(col_idx).map(String::as_str).unwrap_or("");
+                    let is_process_local_ts = (is_memory_usage
+                        && col_name.eq_ignore_ascii_case("SESSION_KILL_LAST"))
+                        || (is_tidb_trx
+                            && (col_name.eq_ignore_ascii_case("START_TIME")
+                                || col_name.eq_ignore_ascii_case("WAITING_START_TIME")));
+                    if is_process_local_ts && datum.kind() == tidb_types::datum::KindMysqlTime {
+                        let tm = datum.get_mysql_time();
+                        if !tm.is_zero() {
+                            let (gt, res) = tm.go_time(&local());
+                            res.expect("go_time in local");
+                            let utc_gt = gt.in_loc(&utc());
+                            datum = tidb_types::datum::new_time_datum(tidb_types::time::new_time(
+                                tidb_types::time::from_go_time(&utc_gt),
+                                tm.tp(),
+                                tm.fsp(),
+                            ));
+                        }
+                    }
+                    let s = String::from_utf8(datum.string()).unwrap();
                     vals.push(Value::String(s));
                 }
             }
@@ -803,6 +833,30 @@ async fn govec_infoschema_runtime_local_replay() {
         diffs.len(),
         records.len(),
         diffs.join("\n")
+    );
+}
+
+#[test]
+fn govec_infoschema_runtime_local_replay_under_asia_tokyo_tz() {
+    if std::env::var_os("TIDB_RS_GOVEC_TZ_CHILD").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .env("TZ", "Asia/Tokyo")
+        .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
+        .args([
+            "--exact",
+            "govec_infoschema_runtime_local_replay",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn TZ=Asia/Tokyo child");
+    assert!(
+        out.status.success(),
+        "govec_infoschema_runtime_local_replay failed under TZ=Asia/Tokyo:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
     );
 }
 

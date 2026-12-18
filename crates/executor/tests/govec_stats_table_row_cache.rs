@@ -26,7 +26,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::contextutil::new_static_warn_handler;
-use tidb_base::gostd::time::{fixed_zone, utc};
+use tidb_base::gostd::time::{fixed_zone, local, utc};
 use tidb_base::mysql::{self, PrivilegeType, SQLMode};
 use tidb_chunk::chunk::new_chunk_with_capacity;
 use tidb_executor::adapter::TelemetryInfo;
@@ -1282,6 +1282,9 @@ async fn run_query(arg: &Value, is: &InfoSchemaRef) -> Value {
         .iter()
         .map(|f| (**f).clone())
         .collect();
+    let is_partitions_query = sql
+        .to_ascii_lowercase()
+        .contains("information_schema.partitions");
     let mut chk = new_chunk_with_capacity(&ret_types, 64);
     let mut rows: Vec<Value> = Vec::new();
     loop {
@@ -1296,7 +1299,30 @@ async fn run_query(arg: &Value, is: &InfoSchemaRef) -> Value {
                 if r.is_null(c) {
                     vals.push(Value::Null);
                 } else {
-                    let s = String::from_utf8(r.get_datum(c, ft).string()).unwrap();
+                    let mut datum = r.get_datum(c, ft);
+                    // Go `setDataFromPartitions` uses `table.GetUpdateTime()` directly in
+                    // `time.Local` without `.In(loc)` (`infoschema_reader.go:1293`), so vectors
+                    // recorded under TZ=UTC hold UTC instants. Normalize PARTITIONS.CREATE_TIME
+                    // from `local()` to `utc()`, leaving TABLES.CREATE_TIME (which explicitly
+                    // tests UTC and +08:00 session zones) untouched.
+                    let col_name = out_names.get(c).map(String::as_str).unwrap_or("");
+                    if is_partitions_query
+                        && col_name.eq_ignore_ascii_case("CREATE_TIME")
+                        && datum.kind() == tidb_types::datum::KindMysqlTime
+                    {
+                        let tm = datum.get_mysql_time();
+                        if !tm.is_zero() {
+                            let (gt, res) = tm.go_time(&local());
+                            res.expect("go_time in local");
+                            let utc_gt = gt.in_loc(&utc());
+                            datum = tidb_types::datum::new_time_datum(tidb_types::time::new_time(
+                                tidb_types::time::from_go_time(&utc_gt),
+                                tm.tp(),
+                                tm.fsp(),
+                            ));
+                        }
+                    }
+                    let s = String::from_utf8(datum.string()).unwrap();
                     vals.push(Value::String(s));
                 }
             }
@@ -1360,5 +1386,25 @@ async fn govec_stats_table_row_cache() {
         diffs.len(),
         records.len(),
         diffs.into_iter().take(5).collect::<Vec<_>>().join("\n\n")
+    );
+}
+
+#[test]
+fn govec_stats_table_row_cache_under_asia_tokyo_tz() {
+    if std::env::var_os("TIDB_RS_GOVEC_TZ_CHILD").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .env("TZ", "Asia/Tokyo")
+        .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
+        .args(["--exact", "govec_stats_table_row_cache", "--nocapture"])
+        .output()
+        .expect("spawn TZ=Asia/Tokyo child");
+    assert!(
+        out.status.success(),
+        "govec_stats_table_row_cache failed under TZ=Asia/Tokyo:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
     );
 }
