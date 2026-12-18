@@ -4,6 +4,14 @@ on:
   push:
   pull_request:
 
+# A new push to a branch or PR supersedes the CI run of its previous commit:
+# cancel that run so the shared runner pool works on current heads only.
+# Runs on main are never cancelled (each merge keeps its own record).
+# push and pull_request runs of the same commit stay in separate groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
