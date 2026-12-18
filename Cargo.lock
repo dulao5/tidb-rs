@@ -4039,8 +4039,10 @@ dependencies = [
  "tidb-base",
  "tidb-memory",
  "tidb-parser",
+ "tidb-runtime",
  "tidb-types",
  "tikv-jemallocator",
+ "tokio",
  "triomphe",
  "zerocopy",
 ]

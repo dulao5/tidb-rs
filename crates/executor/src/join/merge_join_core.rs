@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::iterator::Iterator;
-use tidb_chunk::list::RowPtr;
+use tidb_chunk::list::{List, RowPtr};
 use tidb_chunk::row::Row;
 use tidb_chunk::row_container::{RowContainer, new_row_container};
 use tidb_expression::builtin_compare::CompareFunc;
@@ -139,9 +139,9 @@ impl GroupRowsIter {
 }
 
 /// Go's `groupRowsIter` with the rows it iterates: a [`GroupRowsIter`] position over the row
-/// container and the child chunk it borrows.
+/// container's in-memory list snapshot (until SP8 wires MergeJoin spill) and the child chunk.
 pub struct GroupRows<'a, 'c> {
-    rc: Option<&'a RowContainer>,
+    rc: Option<&'a List>,
     chk: &'a Chunk,
     it: &'c mut GroupRowsIter,
 }
@@ -150,7 +150,7 @@ impl<'a, 'c> GroupRows<'a, 'c> {
     /// The iterator at position `it` over `rc` (`None` for the outer side) and `chk`.
     // glue: groupRowsIter over its rows (module doc)
     pub fn new(
-        rc: Option<&'a RowContainer>,
+        rc: Option<&'a List>,
         chk: &'a Chunk,
         it: &'c mut GroupRowsIter,
     ) -> GroupRows<'a, 'c> {
@@ -182,19 +182,18 @@ impl<'a, 'c> GroupRows<'a, 'c> {
         None
     }
 
-    /// The row at a position. The row container never spills (D01.10), so `GetRow` cannot
-    /// fail; Go's `iterator4RowContainer` ends the iteration on an error, as here.
+    /// The row at a position. MergeJoin does not spill before SP8, so the in-memory snapshot
+    /// serves all group rows directly.
     // glue: iterator4RowContainer.Current / Iterator4Chunk.Current at a position
     fn row_at(&self, (c, r): (usize, usize)) -> Row<'a> {
         if c < self.it.rc_chunks {
             return self
                 .rc
-                .and_then(|rc| {
+                .map(|rc| {
                     rc.get_row(RowPtr {
                         chk_idx: c as u32,
                         row_idx: r as u32,
                     })
-                    .ok()
                 })
                 .unwrap_or_default();
         }
@@ -268,6 +267,8 @@ pub struct MergeJoinTable {
 
     /// for inner table, an unbroken group may refer many chunks
     pub(crate) row_container: Option<RowContainer>,
+    /// In-memory `List` snapshot for the current inner group (bridging `GroupRows` before SP8).
+    pub(crate) rc_snapshot: Option<Arc<List>>,
 
     /// for outer table, save result of filters
     pub(crate) filters_selected: Vec<bool>,
@@ -306,6 +307,7 @@ pub fn new_merge_join_table(
         spare_sel: None,
         group_rows_iter: GroupRowsIter::default(),
         row_container: None,
+        rc_snapshot: None,
         filters_selected: Vec::new(),
         mem_tracker: None,
         phase: InnerGroupPhase::FetchNext,
@@ -380,6 +382,7 @@ impl MergeJoinTable {
             let _ = t.consume(-chk.memory_usage());
         }
 
+        self.rc_snapshot = None;
         if self.is_inner
             && let Some(rc) = &mut self.row_container
         {
@@ -436,7 +439,7 @@ impl MergeJoinTable {
     // glue: t.groupRowsIter.Begin()
     fn begin_group_rows(&mut self) {
         let chk = self.child_chunk.as_ref().expect(FINISHED);
-        GroupRows::new(self.row_container.as_ref(), chk, &mut self.group_rows_iter).begin();
+        GroupRows::new(self.rc_snapshot.as_deref(), chk, &mut self.group_rows_iter).begin();
     }
 
     /// Whether the current row of the group is the end (`groupRowsIter.Current() ==
@@ -451,7 +454,7 @@ impl MergeJoinTable {
     fn current_group_row(&self) -> Row<'_> {
         let mut it = self.group_rows_iter;
         let chk = self.child_chunk.as_ref().expect(FINISHED);
-        GroupRows::new(self.row_container.as_ref(), chk, &mut it).current()
+        GroupRows::new(self.rc_snapshot.as_deref(), chk, &mut it).current()
     }
 
     /// The beginning of `fetchNextInnerGroup`, before the `fetchNext:` label. The shell then
@@ -462,6 +465,7 @@ impl MergeJoinTable {
         if let Some(sel) = self.child_chunk.as_mut().expect(FINISHED).take_sel() {
             self.spare_sel = Some(sel);
         }
+        self.rc_snapshot = None;
         self.row_container.as_mut().expect(FINISHED).reset()?;
         self.phase = InnerGroupPhase::FetchNext;
         Ok(())
@@ -559,7 +563,9 @@ impl MergeJoinTable {
         }
 
         // iterate all data in t.RowContainer and t.childChunk
-        let rc_chunks = self.row_container.as_ref().expect(FINISHED).num_chunks();
+        let rc = self.row_container.as_ref().expect(FINISHED);
+        let rc_chunks = rc.num_chunks();
+        self.rc_snapshot = rc.snapshot_in_memory();
         self.group_rows_iter = GroupRowsIter::new(rc_chunks, !self.group_rows_selected.is_empty());
         self.begin_group_rows();
         Some(GroupStep::Done)
@@ -798,7 +804,7 @@ impl MergeJoinCore {
         let filters_selected = &outer_table.filters_selected;
         let inner_chk = inner_table.child_chunk.as_ref().expect(FINISHED);
         let mut inner_iter = GroupRows::new(
-            inner_table.row_container.as_ref(),
+            inner_table.rc_snapshot.as_deref(),
             inner_chk,
             &mut inner_table.group_rows_iter,
         );

@@ -13,6 +13,7 @@ use tidb_chunk::chunk;
 use tidb_chunk::chunk_util;
 use tidb_chunk::codec;
 use tidb_chunk::list;
+use tidb_chunk::row_container;
 use tidb_parser::types::FieldType;
 use tidb_types::json::BinaryJSON;
 use tidb_types::new_dec_from_string_for_test;
@@ -276,6 +277,165 @@ fn bench(c: &mut Criterion) {
         c.bench_function("ChunkMemoryUsage", |b| {
             b.iter(|| black_box(chk.memory_usage()))
         });
+    }
+    // RowContainer per-batch in-memory snapshot lookup (D01.10 SP4 HashJoinV1 probe hot path):
+    // 8 x BIGINT columns, 64 chunks x 1024 rows, 4M random RowPtr lookups in 1024-row batches,
+    // comparing List::get_row baseline vs RowContainer::try_snapshot_in_memory across 1T and 8T.
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        const NUM_COLS: usize = 8;
+        const NUM_CHUNKS: usize = 64;
+        const ROWS_PER_CHUNK: usize = 1024;
+        const TOTAL_LOOKUPS: usize = 4_000_000;
+        const BATCH_SIZE: usize = 1024;
+        const WORKERS: usize = 8;
+
+        let fts = vec![ft(mysql::TypeLonglong); NUM_COLS];
+        let mut rc = row_container::new_row_container(fts.clone(), ROWS_PER_CHUNK);
+        for c_idx in 0..NUM_CHUNKS {
+            let mut chk = chunk::new_chunk_with_capacity(&fts, ROWS_PER_CHUNK);
+            for r_idx in 0..ROWS_PER_CHUNK {
+                let v = (c_idx * ROWS_PER_CHUNK + r_idx) as i64;
+                for col in 0..NUM_COLS {
+                    chk.append_int64(col, v + col as i64);
+                }
+            }
+            rc.add(chk).unwrap();
+        }
+        rc.mark_read_only(None);
+        let baseline_list = rc.try_snapshot_in_memory().unwrap().unwrap();
+
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let ptrs: Arc<Vec<RowPtr>> = Arc::new(
+            (0..TOTAL_LOOKUPS)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    RowPtr {
+                        chk_idx: (x as u32) % (NUM_CHUNKS as u32),
+                        row_idx: ((x >> 16) as u32) % (ROWS_PER_CHUNK as u32),
+                    }
+                })
+                .collect(),
+        );
+
+        c.bench_function("RowContainerLookup/List_1T_4M", |b| {
+            b.iter(|| {
+                let mut sum = 0i64;
+                for &p in ptrs.iter() {
+                    sum = sum.wrapping_add(baseline_list.get_row(p).get_int64(0));
+                }
+                black_box(sum)
+            })
+        });
+
+        c.bench_function("RowContainerLookup/SnapshotBatch_1T_4M", |b| {
+            let rc_copy = rc.shallow_copy_with_new_mutex();
+            b.iter(|| {
+                let mut sum = 0i64;
+                for batch in ptrs.chunks(BATCH_SIZE) {
+                    let snap = rc_copy.try_snapshot_in_memory().unwrap().unwrap();
+                    for &p in batch {
+                        sum = sum.wrapping_add(snap.get_row(p).get_int64(0));
+                    }
+                }
+                black_box(sum)
+            })
+        });
+
+        // 8-worker scaling benchmarks using persistent threads to exclude OS thread-spawn noise.
+        {
+            let start_barrier = Arc::new(Barrier::new(WORKERS + 1));
+            let end_barrier = Arc::new(Barrier::new(WORKERS + 1));
+            let stop = Arc::new(AtomicBool::new(false));
+            let per_worker = TOTAL_LOOKUPS / WORKERS;
+            let mut handles = Vec::with_capacity(WORKERS);
+            for w in 0..WORKERS {
+                let sb = Arc::clone(&start_barrier);
+                let eb = Arc::clone(&end_barrier);
+                let st = Arc::clone(&stop);
+                let ptrs = Arc::clone(&ptrs);
+                let list = Arc::clone(&baseline_list);
+                let lo = w * per_worker;
+                let hi = lo + per_worker;
+                handles.push(std::thread::spawn(move || {
+                    loop {
+                        sb.wait();
+                        if st.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut sum = 0i64;
+                        for &p in &ptrs[lo..hi] {
+                            sum = sum.wrapping_add(list.get_row(p).get_int64(0));
+                        }
+                        black_box(sum);
+                        eb.wait();
+                    }
+                }));
+            }
+            c.bench_function("RowContainerLookup/List_8T_4M", |b| {
+                b.iter(|| {
+                    start_barrier.wait();
+                    end_barrier.wait();
+                })
+            });
+            stop.store(true, Ordering::Release);
+            start_barrier.wait();
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+
+        {
+            let start_barrier = Arc::new(Barrier::new(WORKERS + 1));
+            let end_barrier = Arc::new(Barrier::new(WORKERS + 1));
+            let stop = Arc::new(AtomicBool::new(false));
+            let per_worker = TOTAL_LOOKUPS / WORKERS;
+            let mut handles = Vec::with_capacity(WORKERS);
+            for w in 0..WORKERS {
+                let sb = Arc::clone(&start_barrier);
+                let eb = Arc::clone(&end_barrier);
+                let st = Arc::clone(&stop);
+                let ptrs = Arc::clone(&ptrs);
+                let rc_copy = rc.shallow_copy_with_new_mutex();
+                let lo = w * per_worker;
+                let hi = lo + per_worker;
+                handles.push(std::thread::spawn(move || {
+                    loop {
+                        sb.wait();
+                        if st.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut sum = 0i64;
+                        for batch in ptrs[lo..hi].chunks(BATCH_SIZE) {
+                            let snap = rc_copy.try_snapshot_in_memory().unwrap().unwrap();
+                            for &p in batch {
+                                sum = sum.wrapping_add(snap.get_row(p).get_int64(0));
+                            }
+                        }
+                        black_box(sum);
+                        eb.wait();
+                    }
+                }));
+            }
+            c.bench_function("RowContainerLookup/SnapshotBatch_8T_4M", |b| {
+                b.iter(|| {
+                    start_barrier.wait();
+                    end_barrier.wait();
+                })
+            });
+            stop.store(true, Ordering::Release);
+            start_barrier.wait();
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+
+        drop(baseline_list);
+        rc.close().unwrap();
     }
 }
 
