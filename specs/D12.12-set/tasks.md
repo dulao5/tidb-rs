@@ -6,9 +6,9 @@
 
 | # | 任务 | 块 | integrationtest 语句数 | 依赖 | 替换原型 | 完成条件 | 状态 |
 |---|---|---|---:|---|---|---|---|
-| SET1 | `SetExecutor.Next`（`SET NAMES/CHARSET` 与系统变量分支）、`setSysVariable` 会话分支、`setCharset`、`getVarValue`、`SetNamesVariables`/`SetCharsetVariables`；`PlanBuilder.buildSet` 放行会话变量，`set_stmt_unported` 计划期拒绝 GLOBAL/旧式实例作用域/stale-read 四变量；路由器放行原型能照办的变量、`SET NAMES/CHARSET`、`SET TRANSACTION`；新→原型反向同步 | D12.12、D09.16、D05.1 | 约 1314（今天已由原型执行成功，改由新栈执行） | 本 spec | 原型对这些变量的 `SET` 执行与 `sync_set` 对应分支 | 上述函数 converge 100%；路由器单测改期望；stale-read 四变量在 strict / fallback 均为 `1235`；反向同步后两侧值逐项相等 | 未开始（执行器/规划器草稿已在本地分支 `maya/sysvar-set-impl`） |
-| SET2 | 其余会话变量放行；"原型不适格"回退护栏 | D12.12 | 1390（`b_set_rejected` → 成功） | SET1 | 原型 `check_set` 会话分支、`diverged` / `pending_defaults` | 护栏测试：设置原型不能照办的变量后，回退语句返回 `1235` | 未开始 |
-| SET3 | `SET GLOBAL`：持久化变量维持 #58 不支持（维护者 2026-12-18） | D12.12 | — | — | — | — | 暂不做 |
+| SET1 | `SetExecutor.Next`（`SET NAMES/CHARSET` 与系统变量分支）、`setSysVariable` 会话分支、`setCharset`、`getVarValue`、`SetNamesVariables`/`SetCharsetVariables`；`PlanBuilder.buildSet` 放行会话变量，`set_stmt_unported` 计划期拒绝 GLOBAL/旧式实例作用域/stale-read 四变量；路由器放行原型能照办的变量、`SET NAMES/CHARSET`、`SET TRANSACTION`；新→原型反向同步（执行前后快照比较，钩子在 `try_new_core`，覆盖 COM_QUERY / 文本 EXECUTE / COM_STMT_EXECUTE）；原型不适格护栏基础机制与全部原型入口检查点 | D12.12、D09.16、D05.1 | 约 1314（今天已由原型执行成功，改由新栈执行） | 本 spec | 第 0 步通过时原型对这些变量的 `SET` 执行 | 上述函数 converge 100%；路由器单测改期望（单独提交）；stale-read 四变量在 strict / fallback 均为 `1235`；`SET collation_connection`、`SET tx_isolation`、部分失败（查询与预处理两种入口）后两侧值逐项相等；护栏测试 | 未开始（执行器/规划器草稿已在本地分支 `maya/sysvar-set-impl`） |
+| SET2 | 其余会话变量放行；护栏判据扩展为"新会话值 ≠ 编译期默认值"（回退时计算） | D12.12 | 1390（`b_set_rejected` → 成功） | SET1 | 第 0 步通过时原型对其余变量的 `1235`（正向同步、`diverged`、`pending_defaults` 保留） | 护栏测试：设置原型不能照办的变量或全局值非默认时，回退语句返回 `1235` | 未开始 |
+| SET3 | `SET GLOBAL`：持久化变量沿用 #58（不支持）；11 个实例作用域变量在此之前留在原型 + 正向同步 | D12.12 | — | — | — | — | 暂缓 |
 
 不在本表：stale-read 四变量（D05.4 staleread spec SR4–SR6）；ACL / FLUSH / BRIE / LOCK TABLES（阶段延后）；`SET ROLE`（D04.1）；系统会话池（SHOW / infoschema 切片）。
 
