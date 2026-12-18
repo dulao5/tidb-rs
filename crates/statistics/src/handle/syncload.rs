@@ -382,6 +382,31 @@ impl Drop for SubLoadWorkerExitGuard {
     }
 }
 
+/// Waits on a sync-load result without starving the calling tokio runtime.
+///
+/// Go waits in a goroutine `select`, which does not hold an OS thread. Here the planner waits
+/// synchronously on a session worker thread. On a multi-thread runtime the wait goes through
+/// `tokio::task::block_in_place`, so the runtime hands this worker's queued tasks (including KV
+/// I/O that the stats load itself may need) to another thread while it waits; otherwise as many
+/// concurrent waits as there are workers would stall the load until `tidb_stats_load_sync_wait`
+/// expires. `block_in_place` is not allowed on a current-thread runtime (`--runtime-topology
+/// no-steal`) or needed outside a runtime: there the wait stays a plain bounded blocking wait.
+// glue: runtime-aware blocking wait replacing Go's goroutine select in SyncWaitStatsLoad
+fn wait_without_starving_runtime(
+    waiter: &StatsLoadWaiter,
+    deadline: Instant,
+) -> Option<Result<StatsLoadResult, Error>> {
+    if waiter.is_completed() {
+        return waiter.wait_until(deadline);
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| waiter.wait_until(deadline))
+        }
+        _ => waiter.wait_until(deadline),
+    }
+}
+
 impl StatsSyncLoad {
     /// Installs an optional provider for `tidb_analyze_skip_column_types`.
     // glue: sysvar callback setter from Domain
@@ -468,7 +493,7 @@ impl StatsSyncLoad {
 
         let deadline = Instant::now() + timeout;
         for waiter in &result_waiters {
-            match waiter.wait_until(deadline) {
+            match wait_without_starving_runtime(waiter, deadline) {
                 Some(result) => {
                     sync_load_inc();
                     match result {
