@@ -2712,6 +2712,13 @@ fn build_poc_read_options(
     zone: &str,
 ) -> Result<poc_kv::ReadOptions, SqlError> {
     use tidb_kv::option as o;
+    // The prototype reads at the latest timestamp: under a stale-read state (in particular a
+    // global `tidb_enable_external_ts_read` a Go node turned on, which `--new-stack=off`
+    // sessions inherit too) a table read is refused with 1235 instead of returning the latest
+    // rows. Constant SELECTs and `SET` do not get here.
+    if let Some(state) = router::stale_read_state_of(vars) {
+        return Err(router::sql_error(&router::stale_read_unsupported(state)));
+    }
     let rr = o::ReplicaReadType(vars.replica_read);
     if rr == o::ReplicaReadLearner {
         return Err(SqlError::not_supported(
@@ -5518,6 +5525,37 @@ mod fence_tests {
             .unwrap();
         let err = build_poc_read_options(&vars, "z2").unwrap_err();
         assert_eq!(err.code, 1235);
+    }
+
+    /// A global `tidb_enable_external_ts_read = ON` (set by a Go node) reaches the prototype's
+    /// session variables, also with `--new-stack=off`; its table reads, which would return the
+    /// latest rows instead of the rows at the external ts, are refused with 1235. The other
+    /// stale-read states (restored by `SET SESSION_STATES`) likewise.
+    #[test]
+    fn stale_read_states_refuse_prototype_table_reads() {
+        let vars = build_default_vars(
+            cluster_globals(&[("tidb_enable_external_ts_read", "ON")]),
+            &[],
+        )
+        .unwrap();
+        assert!(vars.enable_external_ts_read);
+        let err = build_poc_read_options(&vars, "").unwrap_err();
+        assert_eq!(
+            (err.code, err.state, &*err.message),
+            (
+                1235,
+                "42000",
+                "This version of TiDB doesn't yet support 'tidb_enable_external_ts_read (stale reads)'"
+            )
+        );
+        let mut vars = build_default_vars(cluster_globals(&[]), &[]).unwrap();
+        assert!(build_poc_read_options(&vars, "").is_ok());
+        vars.read_staleness = -5;
+        let err = build_poc_read_options(&vars, "").unwrap_err();
+        assert_eq!(
+            err.message,
+            "This version of TiDB doesn't yet support 'tidb_read_staleness (stale reads)'"
+        );
     }
 
     /// `tidb_gc_life_time` reads through `ClusterGlobals::get_tidb_table_value` (`mysql.tidb`).
@@ -10112,6 +10150,36 @@ mod kill_and_guard_tests {
 
     #[test]
     fn stmt_metrics_text_max_ts_point_get_commits_prepared_does_not() {
+        const ISOLATED_ENV: &str = "POC_SESSION_STMT_METRICS_ISOLATED";
+        if std::env::var_os(ISOLATED_ENV).is_none() {
+            // Run in an isolated child process so parallel `poc-session` tests that commit
+            // general optimistic transactions cannot bump the process-global Prometheus counter
+            // `tidb_session_transaction_duration_seconds_count` between our reads (issue #1232).
+            let exe = std::env::current_exe().expect("locate current test binary");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "kill_and_guard_tests::stmt_metrics_text_max_ts_point_get_commits_prepared_does_not",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(ISOLATED_ENV, "1")
+                .output()
+                .expect("spawn isolated stmt_metrics test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "isolated stmt_metrics test failed (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected isolated subprocess to run 1 test, got stdout:\n{stdout}"
+            );
+            return;
+        }
+
         let txn_commits = || -> f64 {
             let text = tidb_metrics::gather_text();
             text.lines()
@@ -10142,5 +10210,31 @@ mod kill_and_guard_tests {
         sm.finish(Duration::from_micros(40));
         assert_eq!(txn_commits() - before_prep, 0.0);
         assert_eq!(sm.last_sql_type(), Some(StmtType::Select));
+    }
+
+    #[test]
+    fn stmt_metrics_isolated_from_concurrent_global_txn_commits() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let noise = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                tidb_metrics::transaction(Duration::from_micros(1), true);
+                std::thread::yield_now();
+            }
+        });
+
+        let result = std::panic::catch_unwind(|| {
+            for _ in 0..3 {
+                stmt_metrics_text_max_ts_point_get_commits_prepared_does_not();
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        noise.join().expect("noise thread panicked");
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

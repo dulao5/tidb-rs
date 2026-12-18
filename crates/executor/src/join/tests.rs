@@ -1755,3 +1755,197 @@ async fn shell_naaj_single_and_multi_col_anti_semi_and_left_outer_semi() {
         vec!["1,1,1", "1,NULL,1"]
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// The v1 / v2 choice of `executorBuilder.buildHashJoin`
+// ---------------------------------------------------------------------------------------
+
+/// The key of one side of [`hash_join_plan`]: column 0 of that child, unique ID `id`.
+fn side_col(id: i64) -> Arc<Column> {
+    Arc::new(Column {
+        unique_id: id,
+        index: 0,
+        ret_type: Arc::new(new_field_type(TypeLonglong)),
+        ..Column::default()
+    })
+}
+
+/// A `PhysicalHashJoin` of a left child returning `0..5` and a right child returning `0..3`,
+/// joined on `left = right` (`eq`), on `left <=> right` (`null_eq`), with that key null-aware
+/// (`na`), or with no key at all (a cross join).
+fn hash_join_plan(
+    sctx: &MockSession,
+    join_type: JoinType,
+    key: Option<(&str, bool)>,
+) -> crate::glue::Plan {
+    use tidb_planner::PhysicalPlan as _;
+    use tidb_planner::core::physical_plans::PhysicalHashJoin;
+    use tidb_planner::property::StatsInfo;
+    let (l, r) = (side_col(1), side_col(2));
+    let (left, _) = crate::testutil::mock_plan_with_column(5, Arc::clone(&l));
+    let (right, _) = crate::testutil::mock_plan_with_column(3, Arc::clone(&r));
+    let mut p = PhysicalHashJoin {
+        concurrency: 2,
+        ..PhysicalHashJoin::default()
+    };
+    p.join_type = join_type;
+    p.inner_child_idx = 1;
+    if let Some((func, na)) = key {
+        let cond = new_function(
+            &*sctx.get_expr_ctx(),
+            func,
+            new_field_type(TypeTiny),
+            vec![
+                Expr::Column((*l).clone()).into_ref(),
+                Expr::Column(Column {
+                    index: 1,
+                    ..(*r).clone()
+                })
+                .into_ref(),
+            ],
+        )
+        .unwrap();
+        if na {
+            p.left_na_join_keys = vec![Arc::clone(&l)];
+            p.right_na_join_keys = vec![Arc::clone(&r)];
+            p.na_equal_conditions = vec![cond];
+        } else {
+            p.left_join_keys = vec![Arc::clone(&l)];
+            p.right_join_keys = vec![Arc::clone(&r)];
+            p.is_null_eq = vec![func == ast::NullEQ];
+            p.equal_conditions = vec![cond];
+        }
+    }
+    let mut out = vec![Arc::clone(&l)];
+    match join_type {
+        JoinType::SemiJoin | JoinType::AntiSemiJoin => {}
+        // the match flag of the outer semi joins
+        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => {
+            out.push(Arc::new(Column {
+                unique_id: 3,
+                index: 1,
+                ret_type: Arc::new(new_field_type(TypeTiny)),
+                ..Column::default()
+            }))
+        }
+        _ => out.push(Arc::new(Column {
+            index: 1,
+            ..(*r).clone()
+        })),
+    }
+    p.set_schema(new_schema(out));
+    p.base_join.sp.base.children = vec![left, right];
+    p.base_join.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+        row_count: 5.0,
+        ..StatsInfo::default()
+    })));
+    Arc::new(p)
+}
+
+/// Builds `plan` and runs it: the rows sorted, or the build error.
+async fn build_and_run(
+    sctx: &mut MockSession,
+    plan: &crate::glue::Plan,
+) -> Result<Vec<String>, Error> {
+    let mut b = crate::builder::new_executor_builder(
+        &*sctx,
+        None,
+        Arc::new(crate::adapter::TelemetryInfo::default()),
+    );
+    let Some(mut e) = b.build(sctx, Some(plan)).await else {
+        return Err(b.err.expect("no executor without an error"));
+    };
+    let ctx = exec_ctx(sctx);
+    e.open(&ctx).await?;
+    let types: Vec<FieldType> = exec::ret_types(e.as_ref())
+        .iter()
+        .map(|t| (**t).clone())
+        .collect();
+    let mut chk = exec::new_first_chunk(e.as_ref());
+    let mut out = Vec::new();
+    loop {
+        e.next(&ctx, &mut chk).await?;
+        if chk.num_rows() == 0 {
+            break;
+        }
+        row_strings(&chk, &types, &mut out);
+    }
+    e.close().await?;
+    Ok(sorted(out))
+}
+
+/// With `tidb_hash_join_version = optimized` Go v8.5.8 builds hash join v2 only when
+/// `IsHashJoinV2Supported() && CanUseHashJoinV2()`: an inner / left outer / right outer join
+/// with an equal key, no null-aware key and no `<=>`. Those stop at the not-yet-ported v2
+/// executor (`blocked`, before any child is built); the semi joins, the anti semi joins, the
+/// null-aware anti semi join (`NOT IN`), a `<=>` join and a cross join run on v1 and give the
+/// same rows as with `legacy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
+    let eq = Some((ast::EQ, false));
+    let null_eq = Some((ast::NullEQ, false));
+    let na = Some((ast::EQ, true));
+    let v1_cases: &[(JoinType, Option<(&str, bool)>)] = &[
+        (JoinType::SemiJoin, eq),
+        (JoinType::AntiSemiJoin, eq),
+        (JoinType::LeftOuterSemiJoin, eq),
+        (JoinType::AntiLeftOuterSemiJoin, eq),
+        (JoinType::AntiSemiJoin, na),
+        (JoinType::AntiLeftOuterSemiJoin, na),
+        (JoinType::InnerJoin, null_eq),
+        (JoinType::LeftOuterJoin, null_eq),
+        (JoinType::InnerJoin, None),
+        (JoinType::LeftOuterJoin, None),
+        (JoinType::RightOuterJoin, None),
+    ];
+    for &(tp, key) in v1_cases {
+        let mut legacy = session();
+        let plan = hash_join_plan(&legacy, tp, key);
+        let want = build_and_run(&mut legacy, &plan).await.unwrap();
+        assert!(!want.is_empty(), "{tp:?} {key:?}");
+        let mut optimized = session();
+        optimized
+            .vars
+            .set_system_var("tidb_hash_join_version", "optimized")
+            .unwrap();
+        assert!(optimized.vars.use_hash_join_v2);
+        let got = build_and_run(&mut optimized, &plan).await.unwrap();
+        assert_eq!(got, want, "{tp:?} {key:?}");
+    }
+    // The semi join keeps the left rows 0..3 that have a match on the right.
+    let mut sctx = session();
+    sctx.vars
+        .set_system_var("tidb_hash_join_version", "optimized")
+        .unwrap();
+    let plan = hash_join_plan(&sctx, JoinType::SemiJoin, eq);
+    assert_eq!(
+        build_and_run(&mut sctx, &plan).await.unwrap(),
+        vec!["0", "1", "2"]
+    );
+    let plan = hash_join_plan(&sctx, JoinType::AntiSemiJoin, eq);
+    assert_eq!(
+        build_and_run(&mut sctx, &plan).await.unwrap(),
+        vec!["3", "4"]
+    );
+    let plan = hash_join_plan(&sctx, JoinType::InnerJoin, None);
+    assert_eq!(build_and_run(&mut sctx, &plan).await.unwrap().len(), 15);
+
+    // Go runs these on v2: not ported yet, so the builder stops before building a child.
+    for tp in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::RightOuterJoin,
+    ] {
+        let plan = hash_join_plan(&sctx, tp, eq);
+        let err = build_and_run(&mut sctx, &plan).await.unwrap_err();
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("D12.6"),
+            "{tp:?}: {err:?}"
+        );
+        // With the default `legacy` the same plan runs on v1.
+        let mut legacy = session();
+        assert!(!legacy.vars.use_hash_join_v2);
+        assert!(!build_and_run(&mut legacy, &plan).await.unwrap().is_empty());
+    }
+}

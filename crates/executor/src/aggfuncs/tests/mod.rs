@@ -18,6 +18,7 @@
 // Go identifiers for the type constants in patterns (M-GONAME).
 #![allow(non_upper_case_globals)]
 
+mod spill;
 mod window;
 
 use std::borrow::Cow;
