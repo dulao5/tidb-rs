@@ -543,6 +543,17 @@ async fn handle_stats_load_async_wait_retry(
             any_new = true;
         }
     }
+    // Unreachable under normal invariants: `CollectPredicateColumnsPoint` strips every item
+    // already in `stats_load_waited_items` before calling `request_load_stats`, and
+    // `sync_wait_stats_load` only yields `ErrStatsLoadNeedsAsyncWait` while an incomplete waiter
+    // from that request exists (after `sync_wait_stats_load_async` drained all prior waiters).
+    // Assert loudly in debug/test builds so a regression cannot silently fall back to the
+    // blocking `wait_without_starving_runtime` path under `no-steal`; retain the release-build
+    // guard solely to guarantee loop termination.
+    debug_assert!(
+        any_new,
+        "ErrStatsLoadNeedsAsyncWait returned with no new unwaited stats items"
+    );
     if !any_new {
         core.sctx.vars.state.stats_load_async_wait = false;
     }
