@@ -1994,13 +1994,6 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
 
         let (cache_key, cache_value) = self.build_cache_key(&task, &mut cop_req);
 
-        if req.is_staleness {
-            // Stale reads need replica selection and safe-ts routing in client-rust
-            // (parity table §3.1.4; N11): not supported yet.
-            return Err(Error::plain(
-                "coprocessor stale read is not supported yet (client-go parity §3.1.4)",
-            ));
-        }
         if req.replica_read == ReplicaReadLearner {
             // Constitution Art. 5 / D07.1-D2 (ruling R44): `client-rust` omits `Learner` replica
             // reads (client-go parity §3.1.4); reject `learner` explicitly with `1235`.
@@ -2074,6 +2067,16 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         // N10: no runaway checker. `getEndPointType(task.storeType)` is TiKV here (TiFlash
         // batch cop is DEF.MPP; TiDB tasks are a D06.5 boundary stub).
         let _ = get_end_point_type(task.store_type);
+        // set ReadReplicaScope and TxnScope so that req.IsStaleRead will be true when it's a
+        // global scope stale read. (client-rust has no read replica scope: every stale read
+        // is global, the only scope tidb-rs has.)
+        let stale_read = if task.meet_lock_fallback {
+            tikv_client::CopStaleRead::MeetLockFallback
+        } else if req.is_staleness {
+            tikv_client::CopStaleRead::StaleWithMixed
+        } else {
+            tikv_client::CopStaleRead::Off
+        };
         let start_time = Instant::now();
         if self.shared.stats.is_some() {
             self.has_pending_stats.store(true, Ordering::Relaxed);
@@ -2100,7 +2103,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             };
             self.shared
                 .kvclient
-                .send_req_ctx(bo, cop_req, task.region, timeout, replica_read)
+                .send_req_ctx(bo, cop_req, task.region, timeout, replica_read, stale_read)
                 .await
         };
         let (cop_resp, rpc_ctx, store_addr) = match send {
