@@ -476,6 +476,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// The lexer of Go's `sqlDigester` (`pkg/parser/digester.go:143`, `NewScanner("")`): its
+    /// `supportWindowFunc` is never set, so `windowFuncTokenMap` words (`over`, `rank`,
+    /// `row_number`, `window`, ...) stay identifiers and are written back-quoted in the digest.
     pub fn new_digester(tt: &'a TokenTable, s: &'a [u8]) -> Self {
         Lexer {
             tt,
@@ -483,7 +486,7 @@ impl<'a> Lexer<'a> {
             p: 0,
             in_bang: false,
             keep_hint: false,
-            window_funcs: true,
+            window_funcs: false,
             sql_mode: SQLMode(0),
             client_enc: Encoding::UTF8,
             conn_enc: Encoding::UTF8,
