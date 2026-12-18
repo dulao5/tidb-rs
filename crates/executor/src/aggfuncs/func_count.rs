@@ -12,8 +12,10 @@ use tidb_expression::expression::EvalState;
 
 use super::aggfuncs::{
     AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, SlidingWindowAggFunc,
-    partial_result_mut,
+    deserialize_partial_result_common, partial_result_mut, partial_result_ref,
 };
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// baseCount, embedded in the COUNT implementations.
 #[derive(Clone, Debug)]
@@ -21,7 +23,7 @@ pub struct BaseCount {
     pub base: BaseAggFunc,
 }
 
-type PartialResult4Count = i64;
+pub(crate) type PartialResult4Count = i64;
 
 impl BaseCount {
     // go: baseCount.AllocPartialResult L2 (memDelta dropped, A1)
@@ -45,6 +47,35 @@ impl BaseCount {
         let p = partial_result_mut::<PartialResult4Count>(pr);
         chk.append_int64(self.base.col(), *p);
         Ok(())
+    }
+
+    // go: baseCount.SerializePartialResult L1
+    pub fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = *partial_result_ref::<PartialResult4Count>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_count(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: baseCount.DeserializePartialResult L2 (memDelta dropped, A1)
+    pub fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
+    // go: baseCount.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4Count>(&mut pr);
+        if !helper.deserialize_partial_result4_count(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -72,6 +103,22 @@ impl AggFunc for CountOriginal4Int {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: countOriginal4Int.UpdatePartialResult L2 (memDelta dropped, A1)
@@ -160,6 +207,22 @@ impl AggFunc for CountOriginal4Real {
         self.base.append_final_result2_chunk(sctx, pr, chk)
     }
 
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
+    }
+
     // go: countOriginal4Real.UpdatePartialResult L2 (memDelta dropped, A1)
     fn update_partial_result(
         &self,
@@ -244,6 +307,22 @@ impl AggFunc for CountOriginal4Decimal {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: countOriginal4Decimal.UpdatePartialResult L2 (memDelta dropped, A1)
@@ -332,6 +411,22 @@ impl AggFunc for CountOriginal4Time {
         self.base.append_final_result2_chunk(sctx, pr, chk)
     }
 
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
+    }
+
     // go: countOriginal4Time.UpdatePartialResult L2 (memDelta dropped, A1)
     fn update_partial_result(
         &self,
@@ -416,6 +511,22 @@ impl AggFunc for CountOriginal4Duration {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: countOriginal4Duration.UpdatePartialResult L2 (memDelta dropped, A1)
@@ -504,6 +615,22 @@ impl AggFunc for CountOriginal4JSON {
         self.base.append_final_result2_chunk(sctx, pr, chk)
     }
 
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
+    }
+
     // go: countOriginal4JSON.UpdatePartialResult L2 (memDelta dropped, A1)
     fn update_partial_result(
         &self,
@@ -588,6 +715,22 @@ impl AggFunc for CountOriginal4VectorFloat32 {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: countOriginal4VectorFloat32.UpdatePartialResult L2 (memDelta dropped, A1)
@@ -678,6 +821,22 @@ impl AggFunc for CountOriginal4String {
         self.base.append_final_result2_chunk(sctx, pr, chk)
     }
 
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
+    }
+
     // go: countOriginal4String.UpdatePartialResult L2 (memDelta dropped, A1)
     fn update_partial_result(
         &self,
@@ -762,6 +921,22 @@ impl AggFunc for CountPartial {
         chk: &mut Chunk,
     ) -> Result<(), Error> {
         self.base.append_final_result2_chunk(sctx, pr, chk)
+    }
+
+    // glue: baseCount.SerializePartialResult through the embedded struct (M-SELF)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result(partial_result, chk, spill_helper);
+    }
+
+    // glue: baseCount.DeserializePartialResult through the embedded struct (M-SELF)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result(src)
     }
 
     // go: countPartial.UpdatePartialResult L2 (memDelta dropped, A1; the sum wraps as Go's int64, M-INT)

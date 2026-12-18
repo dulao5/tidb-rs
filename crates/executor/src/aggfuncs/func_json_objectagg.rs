@@ -27,6 +27,7 @@ use tidb_base::mysql;
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
+use tidb_chunk::serialization::SerializableInterface;
 use tidb_expression::expression::EvalState;
 use tidb_kv::hack::{GoLayout, MemAwareMap, new_mem_aware_map_in};
 use tidb_parser::gocharset as charset;
@@ -40,8 +41,11 @@ use tidb_types::json::{
 use tidb_types::time::{Duration, Time};
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// JSON value whose variable-length heap payloads (`String`, `BinaryJSON`, `Opaque`) are
 /// allocated through `ColAlloc` so `TrackedAlloc` accounts them (A1, spec §5.3).
@@ -111,6 +115,53 @@ impl TrackedJsonValue {
             Self::Duration(d) => JSONValue::Duration(*d),
         }
     }
+
+    /// Borrows this value as a [`SerializableInterface`] for aggregate spill serialization.
+    // glue: bridge TrackedJsonValue to tidb_chunk::serialization::serialize_interface
+    pub(crate) fn to_serializable_interface(&self) -> SerializableInterface<'_> {
+        match self {
+            Self::Nil => panic!("Agg spill encounters an unexpected interface type!"),
+            Self::Bool(v) => SerializableInterface::Bool(*v),
+            Self::Int64(v) => SerializableInterface::Int64(*v),
+            Self::Uint64(v) => SerializableInterface::Uint64(*v),
+            Self::Float64(v) => SerializableInterface::Float64(*v),
+            Self::String(b) => SerializableInterface::String(Cow::Borrowed(b)),
+            Self::BinaryJSON { type_code, value } => {
+                SerializableInterface::BinaryJSON(BinaryJSON::borrowed(*type_code, value))
+            }
+            Self::Opaque { type_code, buf } => SerializableInterface::Opaque(Opaque {
+                type_code: *type_code,
+                buf: Cow::Borrowed(buf),
+            }),
+            Self::Time(t) => SerializableInterface::Time(*t),
+            Self::Duration(d) => SerializableInterface::Duration(*d),
+        }
+    }
+
+    /// Converts a deserialized [`SerializableInterface`] into an A1-tracked [`TrackedJsonValue`].
+    // glue: bridge tidb_chunk::serialization::deserialize_interface into ColAlloc-backed TrackedJsonValue
+    pub(crate) fn from_serializable_interface(
+        val: SerializableInterface<'_>,
+        alloc: &ColAlloc,
+    ) -> Self {
+        match val {
+            SerializableInterface::Bool(v) => Self::Bool(v),
+            SerializableInterface::Int64(v) => Self::Int64(v),
+            SerializableInterface::Uint64(v) => Self::Uint64(v),
+            SerializableInterface::Float64(v) => Self::Float64(v),
+            SerializableInterface::String(b) => Self::String(box_bytes_in(&b, alloc.clone())),
+            SerializableInterface::BinaryJSON(bj) => Self::BinaryJSON {
+                type_code: bj.type_code,
+                value: box_bytes_in(&bj.value, alloc.clone()),
+            },
+            SerializableInterface::Opaque(op) => Self::Opaque {
+                type_code: op.type_code,
+                buf: box_bytes_in(&op.buf, alloc.clone()),
+            },
+            SerializableInterface::Time(t) => Self::Time(t),
+            SerializableInterface::Duration(d) => Self::Duration(d),
+        }
+    }
 }
 
 /// Result of [`get_real_json_value`]: either a value accepted by the JSON type switch in
@@ -124,7 +175,7 @@ pub(crate) enum RealJsonValue {
 
 /// Wrapper around [`TrackedJsonValue`] carrying Go's `any` (interface) layout for [`MemAwareMap`].
 #[derive(Debug)]
-struct JsonEntry(TrackedJsonValue);
+pub(crate) struct JsonEntry(pub(crate) TrackedJsonValue);
 
 impl GoLayout for JsonEntry {
     const GO_SIZE: u64 = 16;
@@ -151,8 +202,8 @@ impl JsonObjectAgg {
 }
 
 #[derive(Debug)]
-struct PartialResult4JsonObjectAgg {
-    entries: MemAwareMap<AllocBox<[u8], ColAlloc>, JsonEntry, ColAlloc>,
+pub(crate) struct PartialResult4JsonObjectAgg {
+    pub(crate) entries: MemAwareMap<AllocBox<[u8], ColAlloc>, JsonEntry, ColAlloc>,
 }
 
 /// Copies `bytes` into `alloc` as a boxed byte slice (Go: `strings.Clone` / payload copy).
@@ -259,9 +310,40 @@ impl AggFunc for JsonObjectAgg {
         Ok(())
     }
 
+    // go: jsonObjectAgg.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4JsonObjectAgg>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_json_object_agg(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: jsonObjectAgg.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
     // glue: A1 3.3 TrackedAlloc of the partial result map, keys, and value payloads (spec §5.3)
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.alloc = alloc;
+    }
+}
+
+impl JsonObjectAgg {
+    // go: jsonObjectAgg.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4JsonObjectAgg>(&mut pr);
+        if !helper.deserialize_partial_result4_json_object_agg(result, &self.alloc) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
