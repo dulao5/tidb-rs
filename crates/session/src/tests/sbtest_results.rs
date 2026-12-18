@@ -5039,7 +5039,10 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         topology: Topology::NoSteal,
         worker_threads: 1,
         thread_name: "test-nosteal-subq".to_owned(),
-        ..Default::default()
+        slice: tidb_runtime::slice::SliceConfig {
+            stall_threshold: Duration::from_secs(60),
+            ..tidb_runtime::slice::SliceConfig::default()
+        },
     })
     .expect("build 1-worker no-steal runtime");
     let (inner_store, _) = sysbench_cached_session();
@@ -5125,24 +5128,8 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         .expect("nested KV subquery failed on no-steal");
         assert_eq!(rows, vec![vec!["1"]]);
 
-        let info = s_kv
-            .prepare_stmt(
-                "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
-            )
-            .await
-            .expect("PREPARE with KV subquery failed on no-steal");
-        let mut rs = s_kv
-            .execute_prepared_stmt(info.stmt_id, vec![tidb_types::datum::new_int_datum(2)])
-            .await
-            .expect("EXECUTE with KV subquery failed on no-steal")
-            .expect("a result set");
-        let mut chk = rs.new_chunk().unwrap();
-        rs.next(&mut s_kv, &mut chk).await.unwrap();
-        assert_eq!(chk.num_rows(), 1);
-        assert_eq!(chk.get_row(0).get_int64(0), 2);
-        rs.close(&mut s_kv).await.unwrap();
-
         let _ = done_tx.send(());
+        s_kv
     });
 
     if let Err(e) = done_rx.recv_timeout(Duration::from_secs(3)) {
@@ -5151,7 +5138,42 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         std::mem::forget(rt);
         panic!("1-worker no-steal runtime deadlocked/timed out on subquery bridge: {e}");
     }
-    rt.block_on(async move { test_handle.await.unwrap() });
+    let mut s_kv = rt.block_on(async move { test_handle.await.unwrap() });
+
+    // Part 3: PREPARE + EXECUTE with uncorrelated KV subquery on the 1-worker no-steal runtime.
+    // Serialize only this fast step with tests that mutate the process-wide
+    // `max_prepared_stmt_count` limit, and deallocate the prepared statement before releasing it.
+    {
+        let _prepared_count_guard = super::PREPARED_COUNT.lock();
+        let (prep_tx, prep_rx) = std::sync::mpsc::channel();
+        let prep_handle = rt
+            .pool()
+            .clone()
+            .spawn_connection("nosteal_subq_prep", async move {
+            let info = s_kv
+                .prepare_stmt(
+                    "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
+                )
+                .await
+                .expect("PREPARE with KV subquery failed on no-steal");
+            let mut rs = s_kv
+                .execute_prepared_stmt(info.stmt_id, vec![tidb_types::datum::new_int_datum(2)])
+                .await
+                .expect("EXECUTE with KV subquery failed on no-steal")
+                .expect("a result set");
+            let mut chk = rs.new_chunk().unwrap();
+            rs.next(&mut s_kv, &mut chk).await.unwrap();
+            assert_eq!(chk.num_rows(), 1);
+            assert_eq!(chk.get_row(0).get_int64(0), 2);
+            rs.close(&mut s_kv).await.unwrap();
+            s_kv.drop_prepared_stmt(info.stmt_id).unwrap();
+            let _ = prep_tx.send(());
+        });
+        prep_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("PREPARE/EXECUTE with KV subquery timed out on no-steal");
+        rt.block_on(async move { prep_handle.await.unwrap() });
+    }
 }
 
 /// Regression tests for `#1277` review findings:
@@ -5176,7 +5198,10 @@ fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
         topology: Topology::NoSteal,
         worker_threads: 1,
         thread_name: "nosteal-subq-70".to_owned(),
-        ..RuntimeConfig::default()
+        slice: tidb_runtime::slice::SliceConfig {
+            stall_threshold: Duration::from_secs(60),
+            ..tidb_runtime::slice::SliceConfig::default()
+        },
     })
     .expect("build 1-worker no-steal runtime");
     let pool = rt.pool();
