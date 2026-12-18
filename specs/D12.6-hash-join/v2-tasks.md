@@ -4,7 +4,7 @@
 
 | Part | 内容 | 估计行数（非测试） | 依赖 | 消除的桩（`stubs.tsv`） | 状态 |
 |---|---|--:|---|--:|---|
-| 0 | `CanUseHashJoinV2`、`IsHashJoinV2Supported`；`build_hash_join` 的 v2 分支照 Go 的三个条件 | ~150 | 无 | 0 | 未开始 |
+| 0 | `CanUseHashJoinV2`、`IsHashJoinV2Supported`；`build_hash_join` 的 v2 分支照 Go 的三个条件（只对 `SET_VAR` hint 路径可见；会话 / 全局级 `SET` 在 strict 下仍被原型的系统变量白名单挡住，等 D12.12 的 sysvar-SET 工作，不改 `crates/poc`；E2E 只用 hint） | ~150 | 无（会话级 `SET` 依赖 D12.12 sysvar-SET） | 0 | 未开始 |
 | 1 | 行布局元数据、行表段、`RowRef`（`join_table_meta.go`、`join_row_table.go`、`tagged_ptr.go`）；govec `hashjoin_meta` | ~750 | Part 0 | 0 | 未开始 |
 | 2 | 行表构建与分区哈希表（`row_table_builder.go`、`hash_table_v2.go`、`hashTableContext`）；govec `hashjoin_rowtable` | ~1000 | Part 1 | 0 | 未开始 |
 | 3 | 探测基础与 inner join（`base_join_probe.go`、`inner_join_probe.go`） | ~950 | Part 2 | 0 | 未开始 |

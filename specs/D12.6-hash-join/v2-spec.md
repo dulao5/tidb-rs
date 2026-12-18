@@ -1,6 +1,6 @@
 # D12.6 hash join v2（`tidb_hash_join_version = optimized`）：spec
 
-状态：草案，待评审（起草：Maya，2026-12-18；评审人待定：Lucky 或 Lydia）。只有 spec，本 PR 不含代码。块：D12.6（hash join 与 joiner，ROADMAP P4），承接 [D12.6 v1 spec](./spec.md) §2.1 里留给命名切片 `VS-HashJoinV2` 的函数；另含 D10.1 的 1 个函数（`PhysicalHashJoin.CanUseHashJoinV2`）和 D12.1 的 1 个叶子函数（`collectColumnIndexFromExpr`）。crate：`tidb-executor`（N0 rank 14），`tidb-planner` 只动 1 个函数。
+状态：草案，第 1 轮评审（Lydia，2026-12-18）的意见已改：会话级 `SET` 被原型白名单挡住（§1.3、Part 0、§7.3、§9.2 第 8 条）及三处小问题（§4.1、§4.3、§7.2）。§9.1 的三项负责人决定未变、仍待决（起草：Maya）。只有 spec，本 PR 不含代码。块：D12.6（hash join 与 joiner，ROADMAP P4），承接 [D12.6 v1 spec](./spec.md) §2.1 里留给命名切片 `VS-HashJoinV2` 的函数；另含 D10.1 的 1 个函数（`PhysicalHashJoin.CanUseHashJoinV2`）和 D12.1 的 1 个叶子函数（`collectColumnIndexFromExpr`）。crate：`tidb-executor`（N0 rank 14），`tidb-planner` 只动 1 个函数。
 
 引用：TiDB `v8.5.8`（`8b857efa2`），路径默认相对于 `pkg/executor/join/`；tidb-rs `main` `9a26aa7d`。从代码推出、没有实测的结论标"推断"。
 
@@ -11,7 +11,7 @@
 ## 0. 结论
 
 1. **v8.5.8 里 v2 是选用的，默认不走**：`tidb_hash_join_version` 默认 `legacy`（`pkg/sessionctx/variable/tidb_vars.go:1675`），只有用户显式设成 `optimized`（会话、全局或 `SET_VAR` hint）时才可能走 v2；即使设了，也只有带等值键的 inner / left outer / right outer join 走 v2，其余（semi、anti semi、left outer semi、cross、null-aware、`<=>`）仍走 v1（§1）。Go 自己的 integrationtest 中没有一条 join 语句在 `optimized` 下执行。所以**真实负载默认一条都不会命中 v2**；本块的价值是：(a) 给选用 v2 的用户与 Go 相同的行为；(b) 关闭 D12.6 块里剩下的 243 个函数；(c) v2 的行存表与分区并行建表是一个比 v1 更好的性能基础（§5）。
-2. **优先级建议**：Part 0（约 150 行，§6）现在就做——今天设了 `optimized` 后 tidb-rs 把**所有** hash join 都挡成 `blocked`，而 Go 只把 inner / outer 交给 v2，Part 0 让其余 join 照 Go 走 v1。Part 1–8 排在 D01.10 主线 A 和 v1 的性能工作（`docs/architecture/engineering.md` §9.4 第 2 项）之后。是否这样排是负责人的决定（§9.1 第 1 条）。
+2. **优先级建议**：Part 0（约 150 行，§6）现在就做——今天用 `SET_VAR` hint 设了 `optimized` 后 tidb-rs 把**所有** hash join 都挡成 `blocked`，而 Go 只把 inner / outer 交给 v2，Part 0 让其余 join 照 Go 走 v1。会话 / 全局级的 `SET tidb_hash_join_version` 在 strict 下今天在 SET 语句本身就返回 1235（原型会话的系统变量白名单），要等系统变量 SET 移到新栈（D12.12 的 sysvar-SET 工作）才放开，不在本块范围（§1.3）。Part 1–8 排在 D01.10 主线 A 和 v1 的性能工作（`docs/architecture/engineering.md` §9.4 第 2 项）之后。是否这样排是负责人的决定（§9.1 第 1 条）。
 3. **设计**：按规则 14，算法放进同步的 Core（行表构建、分区哈希表构建、inner / outer 探测、扫描未匹配行、落盘选择），Go 的 goroutine / channel 结构留在外壳 `HashJoinV2Exec`。Go 用 `unsafe.Pointer` 存进 `uintptr`（依赖"堆对象不移动"）的带标记指针，改成**安全 Rust** 的 `RowRef(u64)`：高 24 位是同样的标记，低 40 位是"段号 + 段内行号"；行的字节布局除首 8 字节的内容外与 Go 逐字节相同；`used` 标志从 null map 挪到每段一个原子位图。整个块**零 `unsafe`**（§4.3）。
 4. **结果一致**：并发度 1 时 Go 的输出顺序是确定的，Rust 逐行相同（包括 `probe_collision`，推断）；并发度大于 1 时 Go 的输出顺序取决于调度，按多重集比较（§4.6）。
 5. **落盘**：v2 的落盘（`hashJoinSpillHelper`）只用 `DataInDiskByChunks`，依赖 D01.10 **Part 1（`SpillFile`、磁盘 tracker、`ExecCtx::session_mem_tracker`、`BlockingPool::try_spawn_blocking`，PR #1217）和 Part 2（`DataInDiskByChunks` 读写）**，不依赖 Part 3/4（行容器）和 Part 6（序列化），不另造落盘层（§4.8）。落盘合入之前，v2 与 v1 一样超额时返回 8175（建议把 R51 临时扩到 v2，负责人决定，§9.1 第 2 条）。
@@ -49,7 +49,8 @@ v8.5.8 的 `pkg/executor/join/` 中**没有** `semi_join_probe.go`、`anti_semi_
 
 ### 1.3 tidb-rs 今天的状态
 
-- `crates/executor/src/builder.rs` `build_hash_join`：`use_hash_join_v2` 为真就返回 `blocked("D12.6", ...)`，**没有**检查 `CanUseHashJoinV2`，所以设了 `optimized` 后 semi / anti / cross 等 Go 走 v1 的 join 也被挡住（strict 下返回 1235，fallback 下回落原型）。这比 Go 的范围宽，Part 0 修正。
+- **会话 / 全局级的 `SET` 走不到执行器**：strict 下 `SET tidb_hash_join_version = optimized`（以及 `SET GLOBAL`）在 SET 语句本身就返回 `ERROR 1235 ... setting system variable 'tidb_hash_join_version'`：它被原型会话的系统变量白名单挡住（`crates/poc/session/src/lib.rs` 约 2600 行），根本到不了 `build_hash_join`（评审中在 strict 实例上实测）。维护者决定：**不改 `crates/poc`**（CLAUDE.md 规则 13，原型冻结）。所以在本块内，只有 `SET_VAR` hint（`/*+ set_var(tidb_hash_join_version=optimized) */`）能让语句带着 `optimized` 到达执行器；会话 / 全局级的 SET 要等系统变量 SET 移到新栈（D12.12 的 sysvar-SET 工作，分支 `maya/sysvar-set`）后才放开。这是本块所有 E2E 的前提：Part 0–7 的 strict E2E 一律用 hint；sysvar-SET 合入后再补一轮会话级 `SET` 的 E2E。
+- `crates/executor/src/builder.rs` `build_hash_join`：`use_hash_join_v2` 为真就返回 `blocked("D12.6", ...)`，**没有**检查 `CanUseHashJoinV2`，所以用 hint 设了 `optimized` 后 semi / anti / cross 等 Go 走 v1 的 join 也被挡住（strict 下返回 `blocked-by:D12.6`，fallback 下回落原型）。这比 Go 的范围宽，Part 0 修正（只对 hint 路径可见，见上一条）。
 - `build_hash_join_v2`、`extract_used_columns_in_join_other_condition` 是桩；`hash_join_base.rs` 的 `HashJoinSpillHelper` 是空枚举，`fetch_build_side_rows` 的 `syncer` / `spillHelper` 分支返回 `blocked`。tracker `stubs.tsv` 中 D12.6 的 5 条桩都属于本块，本块完成后全部消失。
 
 ## 2. Go 函数清单
@@ -128,7 +129,7 @@ v2 **不用** `joiner.go`：行的拼接、其他条件、未匹配行的补 NUL
 
 1. **`Open`**（`hash_join_v2.go:713`）：按建表侧算 `joinTableMeta`（外侧建表的 outer join 需要 `used` 标志）；建执行器的 tracker 与磁盘 tracker；`tidb_enable_tmp_storage_on_oom = ON` 且分区数 > 1 时注册 `hashJoinSpillAction`（`:747`）。分区数 = 不小于并发度的 2 的幂，最大 16（`genHashJoinPartitionNumber`，`:315`）；默认并发度 5 → 8 个分区。
 2. **建表第一步：分区**（`fetchAndBuildHashTableImpl`，`:1237`）：1 个取数 goroutine 读建表侧子节点，经容量 1 的通道发给 `Concurrency` 个建表 worker；每个 worker 对每个 chunk：建表侧过滤 → `SerializeKeys` → FNV-1 64 位哈希 → 高位取分区号（`hash >> (64 - log2(P))`）→ 按行写进**本 worker 自己的**各分区行表段（`appendToRowTable`）。过滤掉或键为 NULL 的行：不需要保留时丢弃，需要保留（外侧建表）时按 `fakePartIndex` 轮流放进各分区，不进哈希表。段满 1024 行或 64 MiB 时封段（`finalizeCurrentSeg`，记账）。
-3. **建表第二步：合并与建哈希表**：把各 worker 的段按 worker 顺序拼成每个分区一张行表（`mergeRowTablesToHashTable`，`:235`），这时可能触发落盘（`tryToSpill`）；每个分区建一个桶数组（长度 = 不小于有效键行数的 2 的幂，至少 32）。再起 1 个任务生成 goroutine 和 `Concurrency` 个建表 worker：分区数等于并发度且各分区段数均衡时每个分区一个任务（单线程、非原子写桶），否则按段切成多个任务、轮流各分区（同一分区的多个任务用 CAS 写桶）。新行插在链头，桶和每行的 next 字段都是带标记的指针。
+3. **建表第二步：合并与建哈希表**：把各 worker 的段按 worker 顺序拼成每个分区一张行表（`mergeRowTablesToHashTable`，`:235`），这时可能触发落盘（`tryToSpill`）；每个分区建一个桶数组（长度 = 不小于有效键行数的 2 的幂，至少 32）。再起 1 个任务生成 goroutine 和 `Concurrency` 个建表 worker：分区数等于并发度且各分区段数均衡（`checkBalance`）时每个分区一个任务，否则按段切成多个任务、轮流各分区。写桶的方式由任务本身决定（`subTable.build`，`hash_table_v2.go:107-131`）：一个任务覆盖整个分区（`start == 0 && end == len(segments)`）时非原子写，否则用 CAS——不均衡时某个分区的段数不超过一步（`segStep`）也会走非原子路径。新行插在链头，桶和每行的 next 字段都是带标记的指针。
 4. **探测**：1 个取数 goroutine（与 v1 共享）+ `Concurrency` 个探测 worker。worker 对每个探测 chunk：`SetChunkForProbe`（探测侧过滤、序列化键、哈希、按分区成批查桶，落盘了的分区的行写进探测侧落盘 chunk），然后反复 `Probe` 直到这块做完：沿链比较键，匹配的建表行先缓存 32 行再成批"行转列"（`batchConstructBuildRows`），结果 chunk 满了就发送、换新的。
 5. **扫描未匹配行**（外侧建表的 outer join）：所有探测 worker 结束后，waiter 再起 `Concurrency` 个 goroutine，按总行数平分行表，输出 `used` 标志未置位的行（探测侧补 NULL）。
 6. **恢复轮次**（`startBuildAndProbe`，`:1052`）：一轮建表 + 探测结束后，若有落盘的分区，从栈里取一个分区，以它的落盘数据为建表侧和探测侧再做一轮（行重新哈希到新分区，可以再次落盘），最多 `maxSpillRound` 轮（分区数 8 时是 3），超过返回 `Exceed max spill round`。
@@ -162,10 +163,10 @@ RowRef(u64) = [ tag : 24 位 ][ seg : 30 位 ][ row : 10 位 ]
 ```
 
 - **标记宽度固定为 24 位**。Go 的宽度是 `min(24, 所有段首尾地址的前导零个数)`（`initTaggedBits`、`mergeRowTablesToHashTable`）。Go 在 linux/amd64 上的堆地址从 `0x00c0_0000_0000` 附近开始，前导零正好 24 个，所以实际宽度就是 24（推断；Part 1 用一个 Go 测试在 amd64 与 arm64 上打出实际值核实，若不是 24，按实测值定常量）。标记只是过滤（`lookup` / `getNextRowAddress` 在标记不包含探测哈希的高位时提前结束），不影响结果；宽度和哈希都与 Go 相同时，链上被检查的行和 `probe_collision` 计数也与 Go 相同。
-- **行的字节布局与 Go 相同**：`[next 8 字节][null map][键长 / 序列化键][列数据][补齐到 8 字节]`，`newTableMeta` 按 L1 移植（包括有 `used` 标志时 null map 多留一位、按 4 字节取整）。唯一的区别是首 8 字节存 `RowRef` 的小端值而不是地址。所以除这 8 字节外，Rust 的 `rawData` 可以与 Go 逐字节比对（§7.2 的 govec）。数值一律按小端读写（Go 写的是本机字节序；tidb-rs 只支持小端目标，L2 注明）。
+- **行的字节布局与 Go 相同**：`[next 8 字节][null map][键长 / 序列化键][列数据][补齐到 8 字节]`，`newTableMeta` 按 L1 移植（包括有 `used` 标志时 null map 多留一位、按 4 字节取整）。唯一的区别是首 8 字节存 `RowRef` 的小端值而不是地址。所以**建表结束时**，除这 8 字节外，Rust 的 `rawData` 可以与 Go 逐字节比对（§7.2 的 govec）。探测开始后就不再相同：外侧建表的 outer join 中 Go 在行字节的 null map 里置 `used` 位（`join_table_meta.go:115-122`），Rust 的这一位恒为 0（`used` 在位图里），所以 govec 只在建表结束、探测之前取样。数值一律按小端读写（Go 写的是本机字节序；tidb-rs 只支持小端目标，L2 注明）。
 - **`used` 标志**挪到段上的 `used: Box<[AtomicU64]>`（每段最多 16 个字，只有需要时才分配），置位用 `fetch_or(Relaxed)`（先 `load` 判断已置位就不写，避免争用缓存行），扫描时在所有探测 worker 结束（task join 建立 happens-before）之后读。null map 中保留的那一位恒为 0。于是行字节在建完哈希表之后**完全只读**，`isColumnNullThreadSafe`、`isReadNullMapThreadSafe`、`usedFlagMask` / `bitMaskInUint32` 的字节序处理都不需要（L2：`setUsedFlag` / `isCurrentRowUsed` 改读写位图）。
 - **段**：`RowTableSegment { raw: Vec<u8>, hash_values: Vec<u64>, row_start_offset: Vec<u64>, valid_join_key_pos: Vec<u32>, used: Option<Box<[AtomicU64]>>, finalized: bool }`，用 A1 的 `TrackedAlloc` 分配（§4.7）。`getRowPointer(i)` 变成 `&raw[row_start_offset[i]..]`；定长行（`meta.isFixedLength`）可以直接算偏移，省掉一次读（性能项，§5.2）。
-- **代价**：每走一步链比 Go 多一次读 `row_start_offset[row]`（同一段 8 KiB 以内，通常在缓存中）和边界检查。Part 2 的微基准量出这项开销；若显著，改成 `[tag 24][seg 21][offset/8 19]`（段字节上限要随之下调到 4 MiB 并相应提前封段——封段只改变段的边界，不改变行的顺序，因此不改变结果），作为维护者可定的内部参数。
+- **代价**：每走一步链比 Go 多一次读 `row_start_offset[row]`（同一段 8 KiB 以内，通常在缓存中）和边界检查。Part 2 的微基准量出这项开销；若显著，改成 `[tag 24][seg 21][offset/8 19]`（段字节上限要随之下调到 4 MiB 并相应提前封段——封段只改变段的边界，不改变行的顺序，因此不改变结果），作为维护者可定的内部参数。注意段边界变了会影响两处：`checkBalance` / `createTasks` 按段数切任务，任务切法随之不同（只影响建桶是 CAS 还是非原子、链里同一桶内跨段的先后在并发度大于 1 时本来就不确定；并发度 1 时仍是一个任务、顺序不变）；`hashjoin_rowtable` govec 记录的段号不再与 Go 相同，届时该领域改为只比较行在分区内的顺序与字节，不比较段号。
 
 **为什么不用 `unsafe` 的真实指针**：收益只是省一次读，而它要求段在哈希表的整个生命周期内不移动、不释放，落盘时还要清空分区，并发置位 `used` 又要在共享的字节上做原子写——这些在 Go 里由 GC 与约定保证，在 Rust 里都要靠 `unsafe` 的审计来保证。先用安全设计，基准证明有必要时再讨论（§9.3 第 4 条）。
 
@@ -235,7 +236,7 @@ task 与通道一一对应 Go（`M-GO`、`M-CH`、`M-WG`，与 v1 §4.4 相同�
 
 ### 4.9 builder 与路由
 
-- Part 0：`build_hash_join` 改为与 Go 相同的三个条件；`is_hash_join_v2_supported()` 恒为 true（L2：Rust 没有会移动对象的 GC，目标都是 64 位）；`can_use_hash_join_v2` 按 L1。条件成立时仍返回 `blocked("D12.6", ...)`，直到 Part 6。
+- Part 0：`build_hash_join` 改为与 Go 相同的三个条件；`is_hash_join_v2_supported()` 恒为 true（L2：Rust 没有会移动对象的 GC，目标都是 64 位）；`can_use_hash_join_v2` 按 L1。条件成立时仍返回 `blocked("D12.6", ...)`，直到 Part 6。Part 0 不碰原型会话的系统变量白名单（规则 13），所以它只对 `SET_VAR` hint 路径有效（§1.3）。
 - Part 6：`build_hash_join_v2` 按 L1（`buildHashJoinV2` 的分支、`RightAsBuildSide` 的判定、键类型的 flag / collation 复制、`markChildrenUsedCols`、其他条件的列），会话值在建执行器时取（`M-CTX`，与 v1 相同）。`executor_metrics.ExecutorCountHashJoinExec` 不移植（D14.1，与 v1 相同）。路由器无需改动（hash join 已经路由到新栈）。
 
 ## 5. 性能
@@ -286,7 +287,7 @@ task 与通道一一对应 Go（`M-GO`、`M-CH`、`M-WG`，与 v1 §4.4 相同�
 
 | Part | 范围（Go 函数） | 估计行数 | 依赖 | 测试 | 消除的桩 |
 |---|---|--:|---|---|---|
-| **0** | `CanUseHashJoinV2`（D10.1）、`IsHashJoinV2Supported`、`build_hash_join` 的 v2 分支改成 Go 的三个条件（条件成立时仍 `blocked`） | ~150 | 无 | 单测：`can_use_hash_join_v2` 覆盖 7 种连接类型、NA 键、无等值键、`<=>`；Strict E2E：`optimized` 下 semi / anti semi / `NOT IN` / cross / `<=>` 连接与 Go 结果相同（今天是 1235） | 无（`build_hash_join` 的桩缩小范围） |
+| **0** | `CanUseHashJoinV2`（D10.1）、`IsHashJoinV2Supported`、`build_hash_join` 的 v2 分支改成 Go 的三个条件（条件成立时仍 `blocked`） | ~150 | 无 | 单测：`can_use_hash_join_v2` 覆盖 7 种连接类型、NA 键、无等值键、`<=>`；Strict E2E **只用 `SET_VAR` hint**：`/*+ set_var(tidb_hash_join_version=optimized) */` 下 semi / anti semi / `NOT IN` / cross / `<=>` 连接与 Go 结果相同（今天是 `blocked-by:D12.6`）；会话 / 全局级 `SET` 在 strict 下仍是 1235，等 D12.12 的 sysvar-SET 工作（§1.3） | 无（`build_hash_join` 的桩缩小范围） |
 | **1** | `join_table_meta.go`（10）、`join_row_table.go`（20，不含 `heapObjectsCanMove`、`init`、`initializeBitMasks`）、`tagged_ptr.go`（5）；§4.3 的 `RowRef` 与段 | ~750 | Part 0 | 移植 `join_table_meta_test.go`（6 个）、`join_row_table_test.go`、`tagged_ptr_test.go`；新 govec 领域 `hashjoin_meta`（`newTableMeta` 对随机键 / 列类型、有无其他条件、有无 `used` 标志的全部字段，§7.2）；Go 侧核实标记宽度 | 无 |
 | **2** | `row_table_builder.go`（12，不含恢复）、`hash_table_v2.go`（18）、`hashTableContext` 与分区函数（hash_join_v2.go 中约 20 个）、`BuildWorkerV2.processOneChunk` / `buildHashTable` 的同步部分 | ~1000 | Part 1 | 移植 `row_table_builder_test.go`（`TestKey`、`TestColumnsBasic`、`TestColumnsAllDataTypes`、`TestLargeColumn`、`TestBalanceOfFilteredRows`、`TestSetupPartitionInfo`）与 `hash_table_v2_test.go`（`TestHashTableSize`、`TestBuild`、`TestConcurrentBuild`、`TestLookup`、`TestRowIter`）；新 govec 领域 `hashjoin_rowtable`（每行字节去掉首 8 字节、`hashValues`、`validJoinKeyPos`、分区号）；B4 的 `RowRef` 开销 | 无 |
 | **3** | `base_join_probe.go`（非落盘的 19 个）、`inner_join_probe.go`（5）、`NewJoinProbe`、`HashJoinCtxV2` | ~950 | Part 2 | 移植 `inner_join_probe_test.go`（4 个 + 嵌套循环的期望结果生成）；proptest：同一输入跑 Rust v1 Core 与 v2 Core，多重集相同（随机类型、NULL、重复键、其他条件、`Sel`）；结果 chunk 满时的恢复 | 无 |
@@ -314,18 +315,18 @@ v1 没有加 govec（v1 spec §5.2：joiner 的输入是执行器级的）。v2 
 | 领域 | 输入 | Go 侧记录 | 覆盖 |
 |---|---|---|---|
 | `hashjoin_meta` | 建表列类型、键下标与键类型（含有无符号混合、collation、ENUM / SET / BIT / DECIMAL / 时间）、其他条件用到的列、输出列、`needUsedFlag` | `newTableMeta` 的全部字段（`keyMode`、`rowColumnsOrder`、`columnsSize`、`serializeModes`、`nullMapLength`、`rowDataOffset`、`isJoinKeysInlined` 等） | Part 1 |
-| `hashjoin_rowtable` | 一个建表 chunk（含 `Sel`、NULL、超长列）、上面的 meta、分区数、建表侧过滤结果、`keepFilteredRows` | 每段每行的字节（去掉首 8 字节）、`hashValues`、`validJoinKeyPos`、行所在分区与段 | Part 2 |
+| `hashjoin_rowtable` | 一个建表 chunk（含 `Sel`、NULL、超长列）、上面的 meta、分区数、建表侧过滤结果、`keepFilteredRows` | **建表结束、探测之前**每段每行的字节（去掉首 8 字节；探测中 Go 会在行内置 `used` 位，§4.3）、`hashValues`、`validJoinKeyPos`、行所在分区与段（若改用 §4.3 的备选编码，段号不再比较） | Part 2 |
 
 向量按 amd64 / arm64 分别生成（规则 4）。
 
 ### 7.3 端到端（Part 6 起，维护者在合入前运行 `tools/ab`）
 
-- **Strict 模式对 Go，两边都设 `tidb_hash_join_version = optimized`**：
+- **Strict 模式对 Go，两边都用 `SET_VAR(tidb_hash_join_version=optimized)` hint**（会话级 `SET` 在 strict 下到不了新栈，§1.3；D12.12 的 sysvar-SET 合入后，改为会话级 `SET` 再跑一轮）：
   - TPC-H SF1 22 条（多重集；行数与 plan digest 相同）；
   - 从 Go `pkg/executor/test/jointest/hashjoin/hash_join_test.go`、`test/issuetest/executor_issue_test.go`、`test/seqtest/seq_executor_test.go` 中 `HashJoinV2Strings` 两个版本都跑的 SQL 摘成 `tools/ab/corpus` 的一个文件；
   - 一组随机 join 语料：inner / left / right outer × 内侧 / 外侧建表（`HASH_JOIN_BUILD` / `HASH_JOIN_PROBE` hint）× 单键 / 多键 / 字符串键（多种 collation）/ 有无其他条件 / 有无单侧过滤 / NULL 键 / 大量重复键；
-  - **并发度 1**（`SET tidb_executor_concurrency = 1`）再跑一遍上面的语料：此时 Go 的输出是确定的，用逐行比较（在语句上加不改变语义的标记让比较器按 exact 处理，或直接比较两边的原始行序）。
-- Part 0：同样的语料中 semi / anti semi / `NOT IN` / cross / `<=>` 的语句，`optimized` 下 strict 从 1235 变为与 Go 相同。
+  - **并发度 1**（hint 中同时 `set_var(tidb_executor_concurrency=1)`）再跑一遍上面的语料：此时 Go 的输出是确定的，用逐行比较（在语句上加不改变语义的标记让比较器按 exact 处理，或直接比较两边的原始行序）。
+- Part 0：同样的语料中 semi / anti semi / `NOT IN` / cross / `<=>` 的语句，用 hint 设 `optimized` 时 strict 从 `blocked-by:D12.6` 变为与 Go 相同。
 - Part 7b：小配额（B3）下的同一语料，以及 `tidb_enable_tmp_storage_on_oom = OFF` 时的 8175。
 - 会话级测试检查结果行和列元数据（CLAUDE.md §3）。
 
@@ -355,6 +356,7 @@ v1 没有加 govec（v1 spec §5.2：joiner 的输入是执行器级的）。v2 
 5. 落盘建在 D01.10 Part 1、Part 2 与 §3.4（1）的非阻塞辅助上，不另写落盘层；写盘在 task 的 await 点经阻塞池完成。
 6. 测试按 §7（Go 单测随 Part 移植、两个新 govec 领域、对 v1 Core 的 proptest、`optimized` 下的 strict E2E 含并发度 1 的逐行比较）。
 7. Part 0 不等其余 Part，单独合入。
+8. 不为放开会话 / 全局级 `SET tidb_hash_join_version` 修改 `crates/poc`（规则 13）；本块的 E2E 用 `SET_VAR` hint，会话级 `SET` 随 D12.12 的 sysvar-SET 工作放开（§1.3，评审意见，维护者 2026-12-18 决定）。
 
 ### 9.3 风险与待查
 
@@ -362,8 +364,9 @@ v1 没有加 govec（v1 spec §5.2：joiner 的输入是执行器级的）。v2 
 2. **v1 能否做逐行参照**：不能（内侧建表 outer join 的未匹配行位置不同，§4.6），v1 只作多重集参照；逐行参照只有 Go 本身（并发度 1 的 E2E）。
 3. **外壳的并发复杂度**：v2 比 v1 多一个建表阶段的多生产者 / 多消费者结构和恢复轮次，`Close` / `Drop` 的排空与 tracker 归零要逐条照 v1 §4.5 的测试做；Part 5 前用 `audit-block` 审一遍（规则 19）。
 4. **`unsafe` 的诱惑**：若基准显示探测的瓶颈在链的间接读，有人会提议用真实指针。本 spec 的立场是先用安全设计；要改需要单独说明收益与审计方案，并经维护者同意。
-5. **D01.10 的时间**：Part 7 等 D01.10 Part 1、Part 2 和非阻塞辅助；若 D01.10 排期变化，Part 7 顺延，R51 的 v2 部分随之保留。
-6. **待查**：(a) Go 实际的标记宽度（Part 1 核实）；(b) `tools/ab` 是否比较 `EXPLAIN ANALYZE` 的 execution info 中的 `probe_collision`（Part 5 时查 `compare.rs`）；(c) Go 的 `"build key is integer but probe key is not integer"` 能否从 SQL 触发（Part 1 用 govec 生成器尝试；能触发就是 Go 的 panic，照第九条 3 处理）。
+5. **系统变量 SET 的时间**：会话 / 全局级 `optimized` 在 strict 下何时可用取决于 D12.12 的 sysvar-SET 工作，不取决于本块；在那之前用户只能用 hint 让 v2 在 strict 下执行（fallback 下 SET 由原型执行，原型跑 v1，结果多重集相同）。
+6. **D01.10 的时间**：Part 7 等 D01.10 Part 1、Part 2 和非阻塞辅助；若 D01.10 排期变化，Part 7 顺延，R51 的 v2 部分随之保留。
+7. **待查**：(a) Go 实际的标记宽度（Part 1 核实）；(b) `tools/ab` 是否比较 `EXPLAIN ANALYZE` 的 execution info 中的 `probe_collision`（Part 5 时查 `compare.rs`）；(c) Go 的 `"build key is integer but probe key is not integer"` 能否从 SQL 触发（Part 1 用 govec 生成器尝试；能触发就是 Go 的 panic，照第九条 3 处理）。
 
 ## 附：本文所用 ID
 
@@ -373,6 +376,7 @@ v1 没有加 govec（v1 spec §5.2：joiner 的输入是执行器级的）。v2 
 - D10.1：物理算子定义；D12.1：读执行器与 builder 的通用部分；D14.1：执行器指标
 - D11：`specs/exceptions/P0-decisions.md` 中"行容器由持有者完成落盘"的负责人决定
 - D12.6：本块，hash join（v1 / v2）与 joiner
+- D12.12：EXPLAIN ANALYZE、PREPARE、SHOW 等语句执行（其中的 sysvar-SET 工作把系统变量 SET 移到新栈）
 - N0：crate 分层；N3：并发、取消与错误边界；N6：HashAgg 的扁平分组表与内核开关（实现例外）
 - R51：`docs/testing/rulings.toml` 中 hash join 超额不落盘、返回 8175 的临时偏差
 - VS-HashJoinV2：承接 hash join v2 的命名切片（即本 spec）
