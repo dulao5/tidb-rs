@@ -37,9 +37,48 @@ use crate::core::plan_cacheable_checker::is_plan_cacheable;
 use crate::core::preprocess::{
     InfoSchemaHandle, PreprocessOpt, PreprocessorReturn, in_prepare, preprocess,
     try_lock_mdl_and_update_schema_if_necessary, with_domain_info_schema, with_preprocessor_return,
+    with_stale_read_inputs,
 };
 use crate::core::resolve::{NodeW, new_node_w, new_node_w_with_ctx};
 use crate::planctx::SessionPlanCtx;
+
+/// The stale read inputs of the plan cache's second `Preprocess` of a prepared statement
+/// (`planCachePreprocess` step 4, D05.4 stale read spec §2.7). Whether it runs is decided while
+/// planning (synchronously), so the session cannot evaluate its inputs beforehand: when the
+/// processor needs one, step 4 records that it ran (`forced`) and stops with
+/// [`err_plan_cache_needs_stale_read_inputs`]; the session evaluates the inputs over the
+/// prepared statement's AST (the nodes this `Preprocess` walks) and compiles the statement
+/// again, and step 4 runs with them. The first compile's step 3 already brought the statement
+/// up to date, so the second one would not see the schema change again: `forced` keeps Go's
+/// decision.
+#[derive(Default)]
+pub struct PlanCacheStaleRead {
+    /// Step 4 ran in an earlier compile of this statement.
+    pub forced: bool,
+    /// The inputs the session evaluated (`None` before).
+    pub inputs: Option<tidb_sessiontxn::staleread::StaleReadInputs>,
+}
+
+/// The session's [`PlanCacheStaleRead`] of the statement being compiled.
+pub type PlanCacheStaleReadRef = Arc<parking_lot::Mutex<PlanCacheStaleRead>>;
+
+/// The message of [`err_plan_cache_needs_stale_read_inputs`].
+const NEEDS_STALE_READ_INPUTS: &str =
+    "stale read: the prepared statement's preprocess needs its prefetched inputs";
+
+/// Asks the session to evaluate the stale read inputs of step 4's `Preprocess` and compile
+/// again ([`PlanCacheStaleRead`]); an internal error for a caller that does not.
+// glue: D05.4 stale read spec §2.7 (the plan cache's Preprocess asks for its inputs)
+pub fn err_plan_cache_needs_stale_read_inputs() -> Error {
+    tidb_base::dbterror::plannererrors::ErrInternal.gen_with_stack(NEEDS_STALE_READ_INPUTS, vec![])
+}
+
+/// Whether `err` is [`err_plan_cache_needs_stale_read_inputs`].
+// glue: D05.4 stale read spec §2.7
+pub fn is_plan_cache_needs_stale_read_inputs(err: &Error) -> bool {
+    tidb_base::dbterror::plannererrors::ErrInternal.equal(err)
+        && err.get_msg() == NEEDS_STALE_READ_INPUTS.as_bytes()
+}
 
 /// Go's `OptimizeAstNode` function variable (see the module doc).
 pub type OptimizeAstNodeFn<'f> = &'f mut dyn FnMut(
@@ -105,7 +144,10 @@ pub fn set_parameter_values_into_sctx(
 /// Step 5 (`admin flush instance plan_cache` expiration) deletes cached plans: there are none
 /// (A3). Step 6 (`TblInfo2UnionScan` of dirty tables) is the write path: a read-only session
 /// has no dirty table.
-// go: planCachePreprocess L2 (step 5 deletes cached plans: A3; step 6 is the write path)
+///
+/// Step 4's `Preprocess` takes the stale read inputs the session evaluated
+/// (`stale_read`, [`PlanCacheStaleRead`]).
+// go: planCachePreprocess L2 (step 5 deletes cached plans: A3; step 6 is the write path; step 4's stale read inputs are evaluated by the session, PlanCacheStaleRead)
 #[allow(clippy::too_many_arguments)]
 pub fn plan_cache_preprocess(
     vars: &mut SessionVars,
@@ -117,6 +159,7 @@ pub fn plan_cache_preprocess(
     pm: Option<&tidb_privilege::PrivilegeManagerRef>,
     stmt: &mut PlanCacheStmt,
     params: &[tidb_expression::ExprRef],
+    stale_read: Option<&PlanCacheStaleReadRef>,
 ) -> Result<(), Error> {
     vars.stmt_ctx()
         .set_stmt_type(stmt.prepared_ast.stmt_type.clone());
@@ -189,7 +232,8 @@ pub fn plan_cache_preprocess(
     }
 
     // step 4: check schema version
-    if schema_not_match || stmt.schema_version != is.schema_meta_version() {
+    let forced = stale_read.is_some_and(|s| s.lock().forced);
+    if schema_not_match || stmt.schema_version != is.schema_meta_version() || forced {
         // In order to avoid some correctness issues, we have to clear the
         // cached plan once the schema version is changed.
         // Cached plan in prepared struct does NOT have a "cache key" with
@@ -211,8 +255,13 @@ pub fn plan_cache_preprocess(
             &stmt.stmt_raw_bytes,
             tidb_parser::resolve_parse_encoding(stmt.parse_charset_client),
         );
-        let mut opts: Vec<PreprocessOpt> =
-            vec![Box::new(in_prepare), with_preprocessor_return(ret)];
+        let stale_read_inputs = stale_read.and_then(|s| s.lock().inputs.take());
+        let prefetched = stale_read_inputs.is_some();
+        let mut opts: Vec<PreprocessOpt> = vec![
+            Box::new(in_prepare),
+            with_preprocessor_return(ret),
+            with_stale_read_inputs(stale_read_inputs.unwrap_or_default()),
+        ];
         if let Some(d) = domain_is {
             opts.push(with_domain_info_schema(d.snapshot()));
         }
@@ -228,6 +277,18 @@ pub fn plan_cache_preprocess(
         }
         let (_, res) = preprocess(vars, &mut node_w, opts);
         if let Err(err) = res {
+            if tidb_sessiontxn::staleread::is_missing_stale_read_input(&err) {
+                // The processor needs a value the session has not evaluated yet: ask for it
+                // (PlanCacheStaleRead). After the session evaluated them, a missing value is
+                // a defect: an internal error, not Go's schema change error.
+                if let Some(s) = stale_read
+                    && !prefetched
+                {
+                    s.lock().forced = true;
+                    return Err(err_plan_cache_needs_stale_read_inputs());
+                }
+                return Err(err);
+            }
             if blocked_by(&err).is_some()
                 || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
             {
@@ -333,6 +394,7 @@ pub fn get_plan_from_plan_cache_with_privs(
         parts.privilege_manager.as_ref(),
         stmt,
         params,
+        parts.plan_cache_stale_read.as_ref(),
     )?;
 
     let cache_enabled;

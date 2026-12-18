@@ -224,6 +224,7 @@ fn plan_as(
         domain_accessor: None,
         stats_handle: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     };
     let (_plan, names) = optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)?;
     Ok(names)

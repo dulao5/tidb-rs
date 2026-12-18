@@ -8,6 +8,10 @@
 //!   lag (`ts > synced_ts` zero-wait `SkippedSchemaLag`, bounded reload retry success, and
 //!   real error when `ts <= synced_ts`).
 //! - `9006` (`ErrGCTooEarly`) classification (`SkippedGc`) on both PointGet and streaming `next()`.
+//!
+//! The same store also runs the autocommit stale reads of the stale read processor (D05.4
+//! stale read spec §2.7, part SR3a): `SELECT ... AS OF`, `tidb_read_staleness`, a prepared
+//! statement's evaluator and the plan cache's `Preprocess` after a schema change.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -332,6 +336,8 @@ struct MvccStore {
     begun_ts: Arc<Mutex<Vec<u64>>>,
     snapshot_ts: Arc<Mutex<Vec<u64>>>,
     copr_start_ts: Arc<Mutex<Vec<u64>>>,
+    /// `GetOracle()` (the stale reads validate their ts with it).
+    oracle: Mutex<Option<Arc<dyn tidb_kv::kv::Oracle>>>,
 }
 
 impl MvccStore {
@@ -404,6 +410,9 @@ impl Storage for MvccStore {
     fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
         Some(self)
     }
+    fn get_oracle(&self) -> Option<Arc<dyn tidb_kv::kv::Oracle>> {
+        self.oracle.lock().clone()
+    }
 }
 
 impl MvccStorage for MvccStore {
@@ -474,6 +483,8 @@ struct CountingOracle {
     next_ts: AtomicU64,
     requests: AtomicUsize,
     low_res: AtomicUsize,
+    /// The ts `GetStaleTimestamp` answers (0: none).
+    stale_ts: AtomicU64,
 }
 
 impl CountingOracle {
@@ -482,6 +493,7 @@ impl CountingOracle {
             next_ts: AtomicU64::new(start),
             requests: AtomicUsize::new(0),
             low_res: AtomicUsize::new(0),
+            stale_ts: AtomicU64::new(0),
         }
     }
     fn reset_counts(&self) {
@@ -500,6 +512,12 @@ impl Oracle for CountingOracle {
         self.low_res.fetch_add(1, Ordering::SeqCst);
         let ts = self.next_ts.fetch_add(10, Ordering::SeqCst);
         Box::pin(async move { Ok(ts) })
+    }
+    fn get_stale_timestamp(&self, _: &str, _: u64) -> Result<u64, Error> {
+        match self.stale_ts.load(Ordering::SeqCst) {
+            0 => Err(tidb_base::errors::new("no stale ts")),
+            ts => Ok(ts),
+        }
     }
 }
 
@@ -1587,4 +1605,336 @@ async fn external_pinned_prepared_execute_warms_cached_snapshot_and_early_errors
     assert!(!r_early.used_cached_snapshot_schema);
     assert_eq!(r_early.compiled_schema_version, None);
     assert_eq!(r_early.classification, ExternalReadClassification::Normal);
+}
+
+// ------------------------------------------------------------------ stale reads (SR3a)
+
+/// A TSO at `ms` milliseconds of physical time (logical 0).
+const fn tso_at_ms(ms: u64) -> u64 {
+    ms << 18
+}
+
+/// 2023-11-14 22:13:20 UTC and two later seconds.
+const STALE_TS1: u64 = tso_at_ms(1_700_000_000_000);
+const STALE_TS2: u64 = tso_at_ms(1_700_000_001_000);
+const STALE_NOW: u64 = tso_at_ms(1_700_000_002_000);
+
+/// `test.t1` (`id`, `v`) with `v = 1000` at `STALE_TS1` (schema version 1) and, from
+/// `STALE_TS2` (schema version 2), a new column and `v = 2000`.
+async fn stale_read_store() -> (Arc<MvccStore>, Arc<CountingOracle>, Arc<Domain>) {
+    stale_read_store_at(STALE_TS1, STALE_TS2, STALE_NOW).await
+}
+
+/// [`stale_read_store`] with the two states at `ts1` and `ts2` and the oracle at `now`.
+async fn stale_read_store_at(
+    ts1: u64,
+    ts2: u64,
+    now: u64,
+) -> (Arc<MvccStore>, Arc<CountingOracle>, Arc<Domain>) {
+    let store = Arc::new(MvccStore::default());
+    let oracle = Arc::new(CountingOracle::new(now));
+    *store.oracle.lock() = Some(Arc::clone(&oracle) as Arc<dyn tidb_kv::kv::Oracle>);
+    let t1_v1 = make_table(110, "t1", &["v"], 1);
+    let t1_v2 = make_table(110, "t1", &["v", "extra"], 2);
+    let d1 = create_diff(1, 110);
+    let d2 = add_col_diff(2, 110);
+    store.states.write().push((
+        ts1,
+        build_state(
+            1,
+            &[&t1_v1],
+            std::slice::from_ref(&d1),
+            &[(110, 1, vec![(2, 1000)])],
+        ),
+    ));
+    store.states.write().push((
+        ts2,
+        build_state(
+            2,
+            &[&t1_v2],
+            &[d1, d2],
+            &[(110, 1, vec![(2, 2000), (3, 7)])],
+        ),
+    ));
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    domain.reload_at(ts2).await.unwrap();
+    (store, oracle, domain)
+}
+
+fn stale_session(
+    store: &Arc<MvccStore>,
+    oracle: &Arc<CountingOracle>,
+    domain: &Arc<Domain>,
+) -> Session {
+    let mut session = new_test_session(store, oracle, domain);
+    session
+        .vars_mut()
+        .set_system_var("time_zone", "+00:00")
+        .unwrap();
+    session
+}
+
+/// The rows (first column) and the result columns (name, table, type) of `sql`.
+async fn stale_query(
+    session: &mut Session,
+    sql: &str,
+) -> Result<(Vec<i64>, Vec<(String, String, u8)>), Error> {
+    let stmt = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .into_iter()
+        .next()
+        .unwrap();
+    let Some(mut rs) = session.execute_stmt(stmt, sql).await? else {
+        panic!("expected result set for `{sql}`");
+    };
+    let fields = rs
+        .fields(session)?
+        .into_iter()
+        .map(|f| {
+            (
+                f.column_as_name.o.clone(),
+                f.table_name.o.clone(),
+                f.column_type.get_type(),
+            )
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut chk = rs.new_chunk()?;
+    loop {
+        chk.reset();
+        rs.next(session, &mut chk).await?;
+        if chk.num_rows() == 0 {
+            break;
+        }
+        for i in 0..chk.num_rows() {
+            rows.push(chk.get_row(i).get_int64(0));
+        }
+    }
+    rs.close(session).await?;
+    Ok((rows, fields))
+}
+
+fn v_column() -> Vec<(String, String, u8)> {
+    vec![("v".to_owned(), "t1".to_owned(), TypeLonglong)]
+}
+
+/// Compile's `Preprocess`: an autocommit `SELECT ... AS OF TIMESTAMP` reads at its ts with
+/// the InfoSchema at that ts (the point get, and the coprocessor request's ts), without a TSO
+/// request; the next statement reads the latest data again (the staleness provider replaced
+/// the statement's own one).
+#[tokio::test]
+async fn stale_read_as_of_autocommit_select_reads_at_its_ts() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    oracle.reset_counts();
+    let as_of = format!("as of timestamp tidb_parse_tso({STALE_TS1})");
+
+    let (rows, fields) = stale_query(
+        &mut session,
+        &format!("select v from test.t1 {as_of} where id = 1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![1000]);
+    assert_eq!(fields, v_column());
+    assert_eq!(oracle.requests.load(Ordering::SeqCst), 0);
+
+    store.clear_recordings();
+    let (rows, fields) = stale_query(
+        &mut session,
+        &format!("select v from test.t1 {as_of} where v > 0"),
+    )
+    .await
+    .unwrap();
+    // The recording client answers no rows: the request's ts is what is checked.
+    assert!(rows.is_empty());
+    assert_eq!(fields, v_column());
+    assert_eq!(*store.copr_start_ts.lock(), vec![STALE_TS1]);
+    assert_eq!(oracle.requests.load(Ordering::SeqCst), 0);
+
+    let (rows, _) = stale_query(&mut session, "select v from test.t1 where id = 1")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![2000]);
+    assert!(!session.vars().state.txn_ctx.is_staleness);
+}
+
+/// `tidb_read_staleness`: the ts is the statement's time (`GetStmtTimestamp`, from the
+/// oracle's stale ts, no TSO request) minus the staleness, evaluated at the first table. The
+/// newer state is an hour after the wall clock, so 5 seconds ago reads the older one.
+#[tokio::test]
+async fn stale_read_read_staleness_reads_at_the_stale_ts() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (store, oracle, domain) = stale_read_store_at(
+        tso_at_ms(now_ms - 3_600_000),
+        tso_at_ms(now_ms + 3_600_000),
+        tso_at_ms(now_ms + 7_200_000),
+    )
+    .await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    oracle.stale_ts.store(STALE_TS1, Ordering::SeqCst);
+    session
+        .vars_mut()
+        .set_system_var("tidb_read_staleness", "-5")
+        .unwrap();
+    oracle.reset_counts();
+    let (rows, fields) = stale_query(&mut session, "select v from test.t1 where id = 1")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![1000]);
+    assert_eq!(fields, v_column());
+    assert_eq!(oracle.requests.load(Ordering::SeqCst), 0);
+}
+
+/// PREPARE's `Preprocess` (GeneratePlanCacheStmtWithAST) evaluates the `AS OF` and keeps the
+/// evaluator; EXECUTE's `Preprocess` evaluates it again (`OnExecutePreparedStmt`). Text and
+/// binary protocol.
+#[tokio::test]
+async fn stale_read_prepared_as_of_text_and_binary() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    let sql =
+        format!("select v from test.t1 as of timestamp tidb_parse_tso({STALE_TS1}) where id = 1");
+
+    let prepare = format!("prepare s from '{sql}'");
+    let stmt = parse(&prepare, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    assert!(
+        session
+            .execute_stmt(stmt, &prepare)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
+    assert_eq!(rows, vec![1000]);
+    assert_eq!(fields, v_column());
+
+    let prep = session.prepare_stmt(&sql).await.unwrap();
+    let mut rs = session
+        .execute_prepared_stmt_binary(prep.stmt_id, vec![])
+        .await
+        .unwrap()
+        .expect("result set");
+    let mut chk = rs.new_chunk().unwrap();
+    rs.next(&mut session, &mut chk).await.unwrap();
+    assert_eq!(chk.num_rows(), 1);
+    assert_eq!(chk.get_row(0).get_int64(0), 1000);
+    rs.close(&mut session).await.unwrap();
+}
+
+/// The plan cache's `Preprocess` (step 4): the `AS OF` of the prepared statement now selects an
+/// InfoSchema of another version, so the prepared AST is preprocessed again; its stale read
+/// inputs are evaluated over the prepared AST and the statement is compiled again.
+#[tokio::test]
+async fn stale_read_execute_after_schema_change_preprocesses_the_prepared_ast() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS1));
+    let prepare =
+        "prepare s from 'select v from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1'";
+    let stmt = parse(prepare, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    assert!(session.execute_stmt(stmt, prepare).await.unwrap().is_none());
+    let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
+    assert_eq!(rows, vec![1000]);
+
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS2));
+    let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
+    assert_eq!(rows, vec![2000]);
+    assert_eq!(fields, v_column());
+}
+
+/// In an explicit transaction the processor refuses an `AS OF` (8135) without evaluating it.
+#[tokio::test]
+async fn stale_read_as_of_in_txn_is_refused() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    let begin = "begin";
+    let stmt = parse(begin, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    session.execute_stmt(stmt, begin).await.unwrap();
+    let err = stale_query(
+        &mut session,
+        &format!("select v from test.t1 as of timestamp tidb_parse_tso({STALE_TS1}) where id = 1"),
+    )
+    .await
+    .unwrap_err();
+    let sql_err = tidb_base::terror::to_sql_error(&err);
+    assert_eq!(sql_err.code, 8135);
+    assert_eq!(
+        String::from_utf8_lossy(&sql_err.message),
+        "invalid as of timestamp: as of timestamp can't be set in transaction."
+    );
+}
+
+fn user_var_is_set(session: &Session, name: &str) -> bool {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+    session
+        .vars()
+        .state
+        .user_vars
+        .get_user_var_val(name)
+        .is_some()
+}
+
+/// The prefetch stops where the processor stops: two tables `AS OF` different ts fail with
+/// Go's error, and the `AS OF` of the table after them (an assignment) is not evaluated.
+#[tokio::test]
+async fn stale_read_different_as_of_stops_before_the_next_table() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    let sql = format!(
+        "select x.v from test.t1 x as of timestamp tidb_parse_tso({STALE_TS1}), \
+         test.t1 y as of timestamp tidb_parse_tso({STALE_TS2}), \
+         test.t1 z as of timestamp tidb_parse_tso(@b := {STALE_TS1})"
+    );
+    let err = stale_query(&mut session, &sql).await.unwrap_err();
+    let sql_err = tidb_base::terror::to_sql_error(&err);
+    assert_eq!(sql_err.code, 8135);
+    assert_eq!(
+        String::from_utf8_lossy(&sql_err.message),
+        "can not set different time in the as of"
+    );
+    assert!(!user_var_is_set(&session, "b"));
+}
+
+/// D05.4 stale read spec §6 item 1 (known difference): the walk stops at an error on a node
+/// before the `AS OF` table (here a CTE's missing table): Go never evaluates that `AS OF`, the
+/// prefetch already did, so its assignment happened. The error is Go's.
+#[tokio::test]
+async fn stale_read_prefetch_evaluates_an_as_of_after_an_unrelated_error() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    let sql = format!(
+        "with c as (select * from test.nosuch) \
+         select v from c, test.t1 as of timestamp tidb_parse_tso(@a := {STALE_TS1})"
+    );
+    let err = stale_query(&mut session, &sql).await.unwrap_err();
+    let sql_err = tidb_base::terror::to_sql_error(&err);
+    assert_eq!(sql_err.code, 1146);
+    assert_eq!(
+        String::from_utf8_lossy(&sql_err.message),
+        "Table 'test.nosuch' doesn't exist"
+    );
+    // Go: @a is not set.
+    assert!(user_var_is_set(&session, "a"));
 }

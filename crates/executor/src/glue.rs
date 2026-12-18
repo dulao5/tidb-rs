@@ -124,6 +124,44 @@ pub trait SessionContext: Send {
     /// `staleread.IsStmtStaleness(sctx)`.
     // glue: sessiontxn/staleread.IsStmtStaleness (D05.4)
     fn is_stmt_staleness(&self) -> bool;
+    /// The stale read processor's inputs of the `Preprocess` run the caller makes next over
+    /// `stmt` (D05.4 stale read spec §2.7): Go's processor reads PD / TiKV and the domain
+    /// during the walk; the session evaluates those values before it, where Go evaluates
+    /// them, and loads the statement's tables into the InfoSchema at the stale read ts. The
+    /// default (contexts that are not a session) evaluates nothing: a stale read there stops
+    /// with the processor's internal error.
+    // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
+    fn prefetch_stale_read_inputs<'a>(
+        &'a mut self,
+        stmt: &'a tidb_parser::ast::Stmt,
+    ) -> BoxFuture<'a, Result<tidb_sessiontxn::staleread::StaleReadInputs, Error>> {
+        let _ = stmt;
+        Box::pin(async { Ok(tidb_sessiontxn::staleread::StaleReadInputs::default()) })
+    }
+    /// The inputs the session evaluated for the statement `Compile` preprocesses now
+    /// (`prefetch_stale_read_inputs` over it). The default has none.
+    // glue: D05.4 stale read spec §2.7 (the prefetched inputs of Compile's Preprocess)
+    fn take_stale_read_inputs(&mut self) -> tidb_sessiontxn::staleread::StaleReadInputs {
+        tidb_sessiontxn::staleread::StaleReadInputs::default()
+    }
+    /// The provider switch of `updateStateFromStaleReadProcessor` for an autocommit stale
+    /// read: `txnManager.EnterNewTxn` with `EnterNewTxnWithReplaceProvider` and
+    /// `NewStalenessTxnContextProvider(sctx, ts, is)`, then
+    /// `txnManager.OnStmtStart(GetCurrentStmt())`, `current_stmt` being the statement being
+    /// compiled (Go's current statement since the session's `OnStmtStart`). Synchronous: with the InfoSchema given, the
+    /// provider's `OnInitialize` reads nothing. The default (contexts without a transaction
+    /// manager) is an internal error.
+    // glue: the transaction manager calls of preprocessor.updateStateFromStaleReadProcessor (D05.4 stale read spec §2.7 item 3)
+    fn enter_new_txn_with_stale_read_provider(
+        &mut self,
+        ts: u64,
+        is: InfoSchemaRef,
+        current_stmt: &tidb_parser::ast::Stmt,
+    ) -> Result<(), Error> {
+        let _ = (ts, is, current_stmt);
+        Err(tidb_base::dbterror::plannererrors::ErrInternal
+            .gen_with_stack("the context has no transaction manager", vec![]))
+    }
     /// `sctx.Txn(false)`: the start ts of the transaction when it is valid, `None` otherwise.
     // glue: interface method sessionctx.Context.Txn (VS1-14)
     fn txn_start_ts(&mut self) -> Result<Option<u64>, Error>;

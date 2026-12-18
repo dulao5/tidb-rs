@@ -53,6 +53,8 @@ pub mod plan_to_pb;
 pub mod planbuilder;
 pub mod point_get_plan;
 pub mod preprocess;
+#[cfg(test)]
+mod preprocess_stale_read_tests;
 pub mod property_cols_prune;
 pub mod recheck_cte;
 pub mod resolve;
