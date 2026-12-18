@@ -431,6 +431,7 @@ pub(crate) fn build_selection_exec(
             vec![src],
         ),
         batched: false,
+        has_sleep: false,
         filters,
         selected: Vec::new(),
         input_row: None,

@@ -21,12 +21,15 @@ use tidb_base::Error;
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
+use tidb_chunk::serialization as util;
 use tidb_expression::expression::EvalState;
 use tidb_kv::set::{Float64SetWithMemoryUsage, new_float64_set_with_memory_usage};
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
+use super::spill_serialize_helper::SerializeHelper;
 
 /// `x*y - z` rounded once on targets where gc fuses it (`data/go_fma_sites.tsv`), twice
 /// elsewhere (mapping rule M-FMA).
@@ -205,6 +208,34 @@ impl AggFunc for VarPop4Float64 {
             p2.sum += p1_sum;
         }
         Ok(())
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits varPop4Float64 spill serializer, silently dropping all rows on parallel HashAgg spill)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4VarPopFloat64>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_int64(pr.count, buf);
+        util::serialize_float64(pr.sum, buf);
+        util::serialize_float64(pr.variance, buf);
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4VarPopFloat64 on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let mut pr = self.alloc_partial_result();
+            let dst = partial_result_mut::<PartialResult4VarPopFloat64>(&mut pr);
+            dst.count = util::deserialize_int64(pab);
+            dst.sum = util::deserialize_float64(pab);
+            dst.variance = util::deserialize_float64(pab);
+            Some(pr)
+        })
     }
 }
 

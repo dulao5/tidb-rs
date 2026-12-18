@@ -18,6 +18,7 @@ use crate::chunk_executor::{eval_one_cell, eval_one_column, eval_one_vec, vector
 use crate::context::EvalContext;
 use crate::eval::{RpnProgram, RpnState};
 use crate::expression::{EvalState, Expr, ExprRef};
+use crate::util::expr_has_sleep;
 
 /// defaultEvaluator: the expressions that are not columns, with their output column indexes.
 #[derive(Debug)]
@@ -27,6 +28,7 @@ struct DefaultEvaluator {
     /// `exprs[i]` compiled for the vector driver.
     progs: Vec<RpnProgram>,
     vectorizable: bool,
+    has_sleep: bool,
 }
 
 impl DefaultEvaluator {
@@ -131,7 +133,11 @@ pub fn new_evaluator_suite(exprs: &[ExprRef], avoid_column_evaluator: bool) -> E
             exprs: Vec::with_capacity(exprs.len()),
             progs: Vec::with_capacity(exprs.len()),
             vectorizable: false,
+            has_sleep: false,
         });
+        if !d.has_sleep && expr_has_sleep(expr) {
+            d.has_sleep = true;
+        }
         d.exprs.push(std::sync::Arc::clone(expr));
         d.progs.push(RpnProgram::compile(expr));
         d.output_idxes.push(i);
@@ -150,6 +156,24 @@ impl EvaluatorSuite {
         self.default_evaluator
             .as_ref()
             .is_none_or(|d| d.vectorizable)
+    }
+
+    /// Returns true if any expression in this suite calls `SLEEP(...)`.
+    // glue: SLEEP detector for async ProjectionExec path (#1270)
+    pub fn has_sleep(&self) -> bool {
+        self.default_evaluator.as_ref().is_some_and(|d| d.has_sleep)
+    }
+
+    /// Exposes the default evaluator's `(output_idxes, exprs, progs)` for async `SLEEP` handling.
+    // glue: read-only default evaluator slice accessors for async ProjectionExec path (#1270)
+    pub fn default_eval_items(&self) -> Option<(&[usize], &[ExprRef], &[RpnProgram])> {
+        self.default_evaluator.as_ref().map(|d| {
+            (
+                d.output_idxes.as_slice(),
+                d.exprs.as_slice(),
+                d.progs.as_slice(),
+            )
+        })
     }
 
     /// Run evaluates all the expressions hold by this EvaluatorSuite.
