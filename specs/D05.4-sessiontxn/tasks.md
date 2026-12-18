@@ -22,9 +22,9 @@ tracker 豁免理由写 "D05.4 part 2"。
   - [x] SR2 分两个 PR：
     - [x] SR2a store：client-rust 升级到 `2ee184df`（含 #138 与缩小 coprocessor future 的 #141）；TiKV oracle 的 `get_stale_timestamp` 与会话路径上各层 oracle 的转发；KV 快照的 Get / BatchGet 与 coprocessor 按 `is_staleness` / 遇锁回退发请求（spec §3、§4 SR2；#1251、tracker#333）
     - [x] SR2b 处理器的预取规则：`EXECUTE` 求值器的 warning、`tidb_read_staleness` 在 Go 求值的位置求值、按 AST 节点核对的逐次预取（spec §2.7，SR1 评审的第 2–4 条；#1252、tracker#333）
-  - [ ] SR3 自动提交的 `SELECT ... AS OF`、预处理语句的 `SnapshotTSEvaluator`、`validateStatementReadOnlyInStaleness`（桩 −3，解锁 6 条），分两个 PR：
+  - [x] SR3 自动提交的 `SELECT ... AS OF`、预处理语句的 `SnapshotTSEvaluator`、`validateStatementReadOnlyInStaleness`（桩 −3，解锁 6 条），分两个 PR：
     - [x] SR3a 处理器接线：预处理器的 `handleTableName` / `resolveExecuteStmt` / `updateStateFromStaleReadProcessor`、compile 换 provider、`PlanCacheStmt.SnapshotTSEvaluator`、三个 `Preprocess` 调用方的预取（compile、`PREPARE`、计划缓存第 4 步）、`validateStatementReadOnlyInStaleness`（桩 −3；spec §2.7 第 6 条、§4 SR3）
-    - [ ] SR3b 路由：`AS OF` 不再被预检查拒绝、不回退 PoC；stale 请求跳过 learner 检查；minstartts；6 条语句的端到端解锁
+    - [x] SR3b 路由：`AS OF` 不再被预检查拒绝、不回退 PoC；stale 的 `Get` / `BatchGet` / coprocessor 请求不报 learner 的 1235；minstartts 核对（Go 不登记自动提交的 `AS OF`，不需要代码）；6 条语句的端到端解锁（spec §4 SR3b、§5.4 第 7 条）
   - [ ] SR4 stale 事务：`START TRANSACTION READ ONLY AS OF`、`SET TRANSACTION READ ONLY AS OF` / `tx_read_ts`（桩 −2）
   - [ ] SR5 `tidb_read_staleness` 与外部 ts 读（解锁 9 条）
   - [ ] SR6 `tidb_snapshot` 历史读（`SnapshotInfoschema`、`gcutil.ValidateSnapshot`）

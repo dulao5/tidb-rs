@@ -21,7 +21,8 @@
 //!   (client-rust `TransactionOptions::stale_read`: client-go's replica selector in stale-read
 //!   mode); scans stay plain reads, as client-go's `Scanner`;
 //! - `learner` replica read (omitted by `client-rust`), `read_replica_scope`, and
-//!   `load_based_replica_read_threshold` are not implemented (`Learner` fails with 1235);
+//!   `load_based_replica_read_threshold` are not implemented (`Learner` fails with 1235, except
+//!   for a stale `Get`/`BatchGet`, which client-go sends as a Mixed read whatever the setting);
 //! - the RC-check-TS isolation level is refused explicitly at read time (`RCCheckTS`), never
 //!   silently downgraded to SI;
 //! - `WithReturnCommitTS` fails as client-go fails when no commit TS is returned;
@@ -994,20 +995,24 @@ impl KVSnapshot {
     }
 
     /// Refuses snapshot options that `client-rust` cannot read faithfully (RC-check-TS and
-    /// `learner` replica read per Constitution Art. 5 / ruling R44).
+    /// `learner` replica read per Constitution Art. 5 / ruling R44). `point_read`: a `Get` /
+    /// `BatchGet`, whose stale read replaces the replica read type with Mixed
+    /// (`req.EnableStaleWithMixedReplicaRead()`, client-go `txnsnapshot/snapshot.go:627`,
+    /// `:821`), so a stale point read never reads a learner and is not refused; a scan keeps
+    /// the snapshot's replica read type (`scan.go:245`), stale or not.
     // glue: refuses RC-check-TS and learner replica read (Constitution Art. 5, ruling R44)
-    fn check_supported(&self) -> Result<(), TiKVError> {
-        Self::check_options_supported(&self.opts.lock())
+    fn check_supported(&self, point_read: bool) -> Result<(), TiKVError> {
+        Self::check_options_supported(&self.opts.lock(), point_read)
     }
 
     // glue: testable core of KVSnapshot::check_supported
-    fn check_options_supported(o: &SnapshotOptions) -> Result<(), TiKVError> {
+    fn check_options_supported(o: &SnapshotOptions, point_read: bool) -> Result<(), TiKVError> {
         if o.isolation_level == IsoLevel::RCCheckTS {
             return Err(TiKVError::Plain(Error::plain(
                 "the RC check-ts read (tidb_rc_read_check_ts) is not supported by client-rust",
             )));
         }
-        if o.replica_read_type == StoreReplicaReadType::Learner {
+        if o.replica_read_type == StoreReplicaReadType::Learner && !(point_read && o.is_staleness) {
             return Err(TiKVError::Plain(
                 tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(
                     vec![tidb_base::gofmt::Arg::from(
@@ -1055,7 +1060,7 @@ impl KVSnapshot {
         let return_commit_ts = options.contains(&GetOption::ReturnCommitTS);
         // snapshot.go:707-713: the deferred `TxnCmdHistogramWithGet*` observation.
         let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::Get);
-        self.check_supported()?;
+        self.check_supported(true)?;
         let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
             (
@@ -1116,7 +1121,7 @@ impl KVSnapshot {
         // region-error retries call it again (`:662`, `snapshot_async.go:211`); the fork
         // retries inside `batch_get`, so this observes once per call.
         let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::BatchGet);
-        self.check_supported()?;
+        self.check_supported(true)?;
         let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
             (
@@ -1186,7 +1191,7 @@ impl KVSnapshot {
         end: &[u8],
         reverse: bool,
     ) -> Result<KVStreamScanner, TiKVError> {
-        self.check_supported()?;
+        self.check_supported(false)?;
         if !end.is_empty() && start >= end {
             return Ok(KVStreamScanner::empty(
                 Arc::clone(&self.store),
@@ -1849,14 +1854,24 @@ mod tests {
             ReplicaReadPreferLeader,
         ] {
             opts.replica_read_type = get_tikv_replica_read_type(rr);
-            assert!(
-                KVSnapshot::check_options_supported(&opts).is_ok(),
-                "{rr:?} must be accepted"
-            );
+            for point_read in [true, false] {
+                assert!(
+                    KVSnapshot::check_options_supported(&opts, point_read).is_ok(),
+                    "{rr:?} must be accepted"
+                );
+            }
         }
 
         opts.replica_read_type = get_tikv_replica_read_type(ReplicaReadLearner);
-        let err = KVSnapshot::check_options_supported(&opts)
+        // A stale `Get` / `BatchGet` is a Mixed read in client-go
+        // (`EnableStaleWithMixedReplicaRead`, snapshot.go:627, :821): not refused. A stale
+        // scan keeps the learner read type (scan.go:245) and is refused like a plain read.
+        opts.is_staleness = true;
+        assert!(KVSnapshot::check_options_supported(&opts, true).is_ok());
+        assert!(KVSnapshot::check_options_supported(&opts, false).is_err());
+        opts.is_staleness = false;
+        assert!(KVSnapshot::check_options_supported(&opts, false).is_err());
+        let err = KVSnapshot::check_options_supported(&opts, true)
             .expect_err("learner replica read must be rejected");
         let tidb_err = to_tidb_err(err);
         assert_eq!(

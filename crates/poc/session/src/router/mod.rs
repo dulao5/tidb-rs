@@ -1040,6 +1040,23 @@ impl Router {
         Some(sql_error(&stale_read_unsupported(state)))
     }
 
+    /// Whether `stmt` is a stale read by its own `AS OF TIMESTAMP` (D05.4 stale read spec §4
+    /// SR3): a table name with `AS OF` on which `Preprocess` reaches the stale read
+    /// processor's `OnSelectTable`, or an `EXECUTE` of a statement whose `PREPARE` left a
+    /// `SnapshotTSEvaluator`. Such a statement never falls back to the PoC, which reads at
+    /// the latest timestamp (it refuses `AS OF` itself, `tidb_sql::ir`): a boundary stub of
+    /// the new stack is returned as its 1235.
+    // glue: router fallback guard for statement-level stale reads (D05.4 stale read spec §4 SR3)
+    fn stale_read_as_of(&self, stmt: &ast::Stmt) -> bool {
+        use tidb_planner::core::preprocess::{StaleReadCallSites, stale_read_call_sites};
+        match stale_read_call_sites(self.new.session().vars(), stmt) {
+            StaleReadCallSites::SelectTables(tables) => tables.iter().any(|t| t.as_of.is_some()),
+            StaleReadCallSites::ExecutePrepared(prepared) => {
+                prepared.lock().snapshot_ts_evaluator.is_some()
+            }
+        }
+    }
+
     /// Step 0: the session condition that keeps statements on the PoC, if any.
     pub fn session_condition(&self, poc: &dyn PocEngine) -> Option<&'static str> {
         let vars = self.new.session().vars();
@@ -1765,7 +1782,10 @@ impl Router {
                 let stmt_type = Self::ast_stmt_type(&stmt);
                 poc.start_statement(stmt_type, parse);
                 started = true;
-                let fallback = self.mode != NewStackMode::Strict && !in_new_txn;
+                // A statement-level stale read never falls back (spec §4 SR3).
+                let fallback = self.mode != NewStackMode::Strict
+                    && !in_new_txn
+                    && !self.stale_read_as_of(&stmt);
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1820,7 +1840,7 @@ impl Router {
                         }
                     }
                     Err(NotRun::Blocked(block)) => {
-                        if self.mode == NewStackMode::Strict || in_new_txn {
+                        if !fallback {
                             let err = tidb_base::blocked::blocked(
                                 &block,
                                 "this statement on the new stack",
@@ -2638,6 +2658,21 @@ impl Router {
                     Self::unsupported_in_new_txn_err(&detail)
                 }
             };
+            return Err(sql_error(&err));
+        }
+        // A statement-level stale read (`AS OF`, spec §4 SR3) the new stack could not
+        // prepare: the PoC refuses `AS OF` when it lowers the statement, so the client gets
+        // the new stack's boundary error (as in the query path, which never falls back for
+        // it), not the PoC's refusal. E.g. with the metadata lock on, a PREPARE whose `AS OF`
+        // falls before a schema change stops at the session-extended InfoSchema's
+        // `UpdateTableInfo` (`blocked-by:D06.3`, spec §6 item 17), where Go plans with the
+        // newer table.
+        if let Err(Reason::Blocked(block)) = &new
+            && self.stale_read_as_of(&stmt)
+        {
+            self.clear_warnings_on_prepare_reject(poc);
+            let err =
+                tidb_base::blocked::blocked(block, "preparing this statement on the new stack");
             return Err(sql_error(&err));
         }
         let old = match tidb_sql::ir::lower_statement_bytes(&stmt, sql, client_enc) {
