@@ -1516,3 +1516,18 @@ rationale = "Owner decision (2026-11-26, option A on #412): removes the 1105 cra
 approver = "zhigang-du"
 approved = "2026-11-26"
 reopen = "Baseline upgraded to a Go TiDB version that uses one threshold for the grouping mode and DistinctSize in buildExpand, or owner changes the decision; add layer/unit/stmt if an integrationtest or workload statement hits it."
+
+# ---- COM_CHANGE_USER always checks the account's authentication plugin (go-fix, security) ----
+
+[[ruling]]
+id = "R99"
+name = "change-user-always-checks-account-plugin"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+test = "crates/server/tests/cmdloop_part2c.rs::com_change_user_to_auth_socket_over_tcp_is_denied_without_plugin_name"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8); upstream PR `72990`, release-8.5 cherry-pick `73015` (commit f688aad6db); docs/compatibility.md go-fix table; specs/D03.1-server/spec.md §6 item 17"
+evidence = "In Go TiDB v8.5.8, clientConn.handleChangeUser (pkg/server/conn.go:2645-2658) calls checkAuthPlugin only when the COM_CHANGE_USER packet names an auth plugin. When the client sends no plugin name (legacy client without CLIENT_PLUGIN_AUTH, an empty name, or no name), the client's auth bytes go straight to openSessionAndDoAuth with an empty plugin, the TCP auth_socket guard (conn.go:839-841) does not fire, and connectionVerification (pkg/privilege/privileges/privileges.go:681) accepts an auth_socket account when the bytes equal the account name or its mapped OS name: a logged-in TCP user switches to any `IDENTIFIED WITH auth_socket` account (with an empty authentication string, also with empty auth data). Reproduced in tidb-rs before the fix: COM_CHANGE_USER to an auth_socket account over TCP with auth data = the user name and no plugin returned OK. tidb-rs follows the upstream fix: the account's plugin is always checked (auth_socket over TCP fails with 1045; otherwise an AuthSwitchRequest is sent when the client's plugin does not match the account's), a non-nil switch response replaces the auth data even when empty, and caching_sha2_password / tidb_sm3_password then run full authentication (under R39, TLS or Unix socket only for a non-empty password)."
+rationale = "Security fix ported from upstream release-8.5 after v8.5.8 (authentication bypass). Visible change: COM_CHANGE_USER without a plugin name may now get an AuthSwitchRequest, and to a caching_sha2_password / tidb_sm3_password account it runs the AuthMoreData full-authentication round trip, as in fixed Go."
+approver = "pending-owner"
+reopen = "Baseline upgraded to a Go TiDB 8.5 release containing f688aad6db (difference disappears, delete this ruling), or the owner decides not to port the fix."
