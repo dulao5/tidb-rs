@@ -845,6 +845,57 @@ fn optimize_exec_stmt_reaches_the_statement_optimizer() {
     assert_eq!(bound[0].get_int64(), 42);
 }
 
+/// PREPARE builds a statement whose ORDER BY / GROUP BY / GROUP_CONCAT ORDER BY / window
+/// ORDER BY item is a `?` (Go's itemTransformer, gbyResolver and aggOrderByResolver turn it
+/// into a parameterized `ast.PositionExpr`): the statement is prepared, not stopped at a
+/// boundary, and the plan cache skips it for Go's reason (the checker also visits the ORDER
+/// BY of an aggregate or a window).
+#[test]
+fn prepare_builds_parameterized_positions() {
+    for (sql, reason) in [
+        (
+            "select 1 as a, 2 as b order by ?",
+            "query has 'order by ?' is un-cacheable",
+        ),
+        (
+            "select 1 as a, count(1) group by ?",
+            "query has 'group by ?' is un-cacheable",
+        ),
+        (
+            "select group_concat(1, 2 order by ?)",
+            "query has 'order by ?' is un-cacheable",
+        ),
+        (
+            "select row_number() over (order by ?)",
+            "query has 'order by ?' is un-cacheable",
+        ),
+    ] {
+        let mut v = vars();
+        let st = parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0);
+        let (ps, p, param_count) = generate_plan_cache_stmt_with_ast(
+            &mut test_parts().plan_ctx(&mut v),
+            true,
+            sql,
+            st,
+            markers(sql),
+            &Is(1),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(param_count, 1, "{sql}");
+        assert!(p.is_some(), "{sql}");
+        assert!(!ps.stmt_cacheable, "{sql}");
+        assert_eq!(
+            warnings(&v),
+            [format!("skip prepared plan-cache: {reason}")],
+            "{sql}"
+        );
+    }
+}
+
 /// The session's parts of the planning context, for the tests that plan: a static
 /// expression context, no store client, no dirty table.
 fn test_parts() -> crate::planctx::SessionPlanCtx {

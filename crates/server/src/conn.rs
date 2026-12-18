@@ -236,8 +236,13 @@ fn is_err_parse(err: &Error) -> bool {
     err.is_normalized() && err.code() == errno::ErrParse as isize
 }
 
-// glue: converts an execution error into the exact wire MySQL SQLError written by write_error
+// go-part: clientConn.writeError (the error-to-SQLError selection; the blocked and "mysql:"
+// branches are glue for the Rust error carrier)
 pub(crate) fn error_to_wire_sql_error(e: &Error) -> mysql::SQLError {
+    // `originErr := errors.Cause(e)`: annotations (the statement text of COM_STMT_EXECUTE)
+    // never reach the client.
+    let origin_err = errors::cause(e);
+    let e = &origin_err;
     if tidb_base::blocked::blocked_by(e).is_some() {
         mysql::new_errf(
             mysql::ErrNotSupportedYet,

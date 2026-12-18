@@ -2182,34 +2182,14 @@ pub fn param_marker_expression(
     Ok(value)
 }
 
-/// Go's `*ast.PositionExpr` (`N int`, `P ast.ExprNode`): either a literal 1-based position
-/// (`p == None`) or a parameter marker (`p == Some(order)`).
-// glue: ast.PositionExpr with optional parameter marker (Rust ast::Expr::Position only holds i64)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PositionExpr {
-    /// Literal 1-based position (`ast.PositionExpr.N`).
-    pub n: isize,
-    /// Optional parameter marker order (`ast.PositionExpr.P.(*driver.ParamMarkerExpr).Order`).
-    pub p: Option<usize>,
-}
-
-impl PositionExpr {
-    /// Literal position item (`GROUP BY 1`, `ORDER BY 2`).
-    // glue: constructor for literal ast.PositionExpr{N: n}
-    pub fn from_num(n: i64) -> Self {
-        PositionExpr {
-            n: n as isize,
-            p: None,
-        }
-    }
-}
-
 /// ConstructPositionExpr constructs PositionExpr with the given ParamMarkerExpr.
-// go: ConstructPositionExpr L2 (returns expression::util::PositionExpr because Rust ast::Expr::Position only holds i64)
-pub fn construct_position_expr(p: &tidb_parser::ast::ParamMarkerExpr) -> PositionExpr {
-    PositionExpr {
+// go: ConstructPositionExpr L2 (P holds a copy of the marker: Go shares the pointer, see ParamMarkerExpr's Clone)
+pub fn construct_position_expr(
+    p: &tidb_parser::ast::ParamMarkerExpr,
+) -> tidb_parser::ast::PositionExpr {
+    tidb_parser::ast::PositionExpr {
         n: 0,
-        p: Some(p.order()),
+        p: Some(tidb_parser::ast::Expr::ParamMarker(Box::new(p.clone()))),
     }
 }
 
@@ -2218,12 +2198,16 @@ pub fn construct_position_expr(p: &tidb_parser::ast::ParamMarkerExpr) -> Positio
 // go: PosFromPositionExpr L1
 pub fn pos_from_position_expr(
     ctx: &dyn BuildContext,
-    v: &PositionExpr,
+    v: &tidb_parser::ast::PositionExpr,
 ) -> Result<(isize, bool), Error> {
-    let Some(order) = v.p else {
-        return Ok((v.n, false));
+    let Some(p) = &v.p else {
+        return Ok((v.n as isize, false));
     };
-    let value = param_marker_expression(ctx, order, false)?;
+    // v.P.(*driver.ParamMarkerExpr): only ConstructPositionExpr sets P.
+    let tidb_parser::ast::Expr::ParamMarker(p) = p else {
+        unreachable!("PositionExpr.P is a parameter marker")
+    };
+    let value = param_marker_expression(ctx, p.order(), false)?;
     let (pos, is_null) = get_int_from_constant(&*ctx.get_eval_ctx(), &Expr::Constant(value))?;
     if is_null {
         return Ok((0, true));
@@ -2359,6 +2343,11 @@ impl ParamMarkerInPrepareChecker {
                 }
                 AstExpr::SetCollation(s) => self.accept(&s.expr),
                 AstExpr::MatchAgainst(m) => self.accept(&m.against),
+                AstExpr::Position(p) => {
+                    if let Some(x) = &p.p {
+                        self.accept(x);
+                    }
+                }
                 AstExpr::Column(_)
                 | AstExpr::Value(_)
                 | AstExpr::ParamMarker(_)
@@ -2369,7 +2358,6 @@ impl ParamMarkerInPrepareChecker {
                 | AstExpr::TimeUnit(_)
                 | AstExpr::GetFormatSelector(_)
                 | AstExpr::TrimDirection(_)
-                | AstExpr::Position(_)
                 | AstExpr::Unported(_) => {}
             }
         }
@@ -2441,7 +2429,7 @@ mod position_expr_tests {
 
         // Literal position
         assert_eq!(
-            pos_from_position_expr(&*bc, &PositionExpr::from_num(2)).unwrap(),
+            pos_from_position_expr(&*bc, &tidb_parser::ast::PositionExpr::new(2)).unwrap(),
             (2, false)
         );
 
@@ -2449,7 +2437,10 @@ mod position_expr_tests {
         let p0 = ParamMarkerExpr::new(0);
         p0.set_order(0);
         let pos0 = construct_position_expr(&p0);
-        assert_eq!(pos0, PositionExpr { n: 0, p: Some(0) });
+        assert_eq!(pos0.n, 0);
+        assert!(
+            matches!(&pos0.p, Some(tidb_parser::ast::Expr::ParamMarker(m)) if m.order() == 0 && m.offset == 0)
+        );
         assert_eq!(pos_from_position_expr(&*bc, &pos0).unwrap(), (3, false));
 
         // Parameter marker with NULL value

@@ -1306,6 +1306,10 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 }
                 self.visit_expr(VisitExpr::Ast(&m.against))
             }
+            AstExpr::Position(v) => match &v.p {
+                Some(x) => self.visit_expr(VisitExpr::Ast(x)),
+                None => Ok(()),
+            },
             // Leaves & subquery nodes handled in `enter`.
             AstExpr::Value(_)
             | AstExpr::ParamMarker(_)
@@ -1317,7 +1321,6 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             | AstExpr::TimeUnit(_)
             | AstExpr::GetFormatSelector(_)
             | AstExpr::TrimDirection(_)
-            | AstExpr::Position(_)
             | AstExpr::Unported(_) => Ok(()),
         }
     }
@@ -1383,6 +1386,10 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 }
                 self.visit(&m.against)
             }
+            AstExpr::Position(v) => match &v.p {
+                Some(x) => self.visit(x),
+                None => Ok(()),
+            },
             // Leaves & subquery nodes handled in `enter`.
             AstExpr::Value(_)
             | AstExpr::ParamMarker(_)
@@ -1394,7 +1401,6 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             | AstExpr::TimeUnit(_)
             | AstExpr::GetFormatSelector(_)
             | AstExpr::TrimDirection(_)
-            | AstExpr::Position(_)
             | AstExpr::Unported(_) => Ok(()),
         }
     }
@@ -1725,9 +1731,9 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     self.in_to_expression(v.list.len(), v.not)?;
                 }
             }
-            AstExpr::Position(n) => {
+            AstExpr::Position(v) => {
                 self.require_plan_ctx(in_node, "")?;
-                self.position_to_scalar_func(*n)?;
+                self.position_to_scalar_func(v)?;
             }
             AstExpr::IsNull(v) => self.is_null_to_expression(v)?,
             AstExpr::IsTruth(v) => self.is_true_to_scalar_func(v)?,
@@ -2086,15 +2092,29 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         Ok(())
     }
 
-    /// positionToScalarFunc. The Rust AST's position node has only the number (no
-    /// parameter-marker form, spec §4).
-    // go: expressionRewriter.positionToScalarFunc L2 (ORDER BY ? is not in the Rust AST, blocked-by:D02.2)
-    fn position_to_scalar_func(&mut self, n: i64) -> Result<(), Error> {
-        let pos = n as isize;
-        let str_ = n.to_string();
-        let _ = get_int_from_constant;
+    // go: expressionRewriter.positionToScalarFunc L1
+    fn position_to_scalar_func(&mut self, v: &ast::PositionExpr) -> Result<(), Error> {
+        let mut pos = v.n as isize;
+        let mut str_ = pos.to_string();
+        let mut err: Option<Error> = None;
+        if v.p.is_some() {
+            let stk_len = self.ctx_stack.len();
+            let val = Arc::clone(&self.ctx_stack[stk_len - 1]);
+            str_ = "?".to_owned();
+            match get_int_from_constant(&*self.eval_ctx(), &val) {
+                Ok((int_num, is_null)) => {
+                    if is_null {
+                        return Ok(());
+                    }
+                    pos = int_num as isize;
+                    self.ctx_stack_pop(1);
+                }
+                Err(e) => err = Some(e),
+            }
+        }
         let pc = self.plan_ctx.as_ref().expect("plan ctx");
-        if pos > 0
+        if err.is_none()
+            && pos > 0
             && (pos as usize) <= self.schema.columns.len()
             && !self.schema.columns[pos as usize - 1].is_hidden
         {
