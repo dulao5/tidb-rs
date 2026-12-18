@@ -359,3 +359,47 @@ pub fn is_stats_load_needs_async_wait(mut err: &Error) -> bool {
         err = cause;
     }
 }
+
+/// Sentinel RFC code for [`ErrSubqueryNeedsAsyncEval`].
+const ERR_SUBQUERY_NEEDS_ASYNC_EVAL_RFC: &str = "planner:SubqueryNeedsAsyncEval";
+
+/// Internal retry sentinel returned by `EvalSubqueryFirstRow` so `Session`'s async compile loop
+/// executes the uncorrelated subquery natively via `.await` without blocking any tokio worker
+/// thread (required under `--runtime-topology no-steal` and avoids `block_in_place` under `steal`).
+#[allow(non_upper_case_globals)]
+static ErrSubqueryNeedsAsyncEval: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
+    tidb_base::errors::normalize(
+        "uncorrelated subquery evaluation requires async execution",
+        [tidb_base::errors::rfc_code_text(
+            ERR_SUBQUERY_NEEDS_ASYNC_EVAL_RFC,
+        )],
+    )
+});
+
+/// Constructs the typed sentinel error signaling that `EvalSubqueryFirstRow` needs the session's
+/// async compile loop to evaluate the pending uncorrelated subquery and retry compilation.
+// glue: retry sentinel for async EvalSubqueryFirstRow trampoline (#1270)
+pub fn err_subquery_needs_async_eval() -> Error {
+    ErrSubqueryNeedsAsyncEval.gen_with_stack_by_args(Vec::new())
+}
+
+/// Returns true if `err` (or any cause in its chain) is the `ErrSubqueryNeedsAsyncEval` sentinel.
+// glue: retry sentinel detector for async EvalSubqueryFirstRow trampoline (#1270)
+pub fn is_subquery_needs_async_eval(mut err: &Error) -> bool {
+    loop {
+        if err.equal(&ErrSubqueryNeedsAsyncEval) {
+            return true;
+        }
+        let Some(cause) = err.cause() else {
+            return false;
+        };
+        err = cause;
+    }
+}
+
+/// Returns true if `err` is any internal subquery retry sentinel that must pass through planner
+/// error wrappers (view expansion, SQL bindings, correlated-agg probing) untouched.
+// glue: combined subquery retry sentinel detector
+pub fn is_subquery_retry_sentinel(err: &Error) -> bool {
+    is_subquery_needs_read_ts(err) || is_subquery_needs_async_eval(err)
+}

@@ -4861,6 +4861,501 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
     s.core.sctx.vars.enable_parallel_apply = false;
 }
 
+/// Regression test for #1270 (part 1): under `--runtime-topology no-steal` (1-worker
+/// current-thread runtime), uncorrelated subqueries — both async-I/O `PhysicalMemTable`
+/// (same reactor-deadlock path as `INFORMATION_SCHEMA.CLUSTER_INFO` / `TIKV_STORE_STATUS`)
+/// and KV-backed `TableReader` subqueries — must execute asynchronously without hanging or
+/// blocking peer tasks on the same worker thread.
+#[test]
+fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker() {
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+    use tidb_kv::kv::{
+        Client, KvFuture, Oracle, Snapshot, Storage, Transaction, TsFuture, TxnOption,
+    };
+    use tidb_kv::version::Version;
+    use tidb_runtime::{Runtime, RuntimeConfig, Topology};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct AsyncMemtableStore {
+        inner: Arc<MockStore>,
+        peer_addr: SocketAddr,
+        delay: Duration,
+    }
+
+    impl Oracle for AsyncMemtableStore {
+        fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+            self.inner.get_timestamp_async(txn_scope)
+        }
+        fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+            self.inner.get_low_resolution_timestamp_async(txn_scope)
+        }
+    }
+
+    struct EmptyIter(tidb_kv::key::Key);
+    impl tidb_kv::kv::Iterator for EmptyIter {
+        fn valid(&self) -> bool {
+            false
+        }
+        fn key(&self) -> &tidb_kv::key::Key {
+            &self.0
+        }
+        fn value(&self) -> &[u8] {
+            &[]
+        }
+        fn next(&mut self) -> KvFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&mut self) {}
+    }
+
+    struct EmptySnapshot;
+    impl tidb_kv::kv::Getter for EmptySnapshot {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::key::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+        }
+    }
+    impl tidb_kv::kv::Retriever for EmptySnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::key::Key,
+            _: &'f tidb_kv::key::Key,
+        ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async {
+                Ok(Box::new(EmptyIter(tidb_kv::key::Key(Vec::new())))
+                    as Box<dyn tidb_kv::kv::Iterator>)
+            })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::key::Key,
+            _: &'f tidb_kv::key::Key,
+        ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async {
+                Ok(Box::new(EmptyIter(tidb_kv::key::Key(Vec::new())))
+                    as Box<dyn tidb_kv::kv::Iterator>)
+            })
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for EmptySnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::key::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> KvFuture<'a, std::collections::HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            Box::pin(async { Ok(std::collections::HashMap::new()) })
+        }
+    }
+    impl Snapshot for EmptySnapshot {
+        fn set_option(&self, _: isize, _: Box<dyn std::any::Any + Send + Sync>) {}
+    }
+
+    impl Storage for AsyncMemtableStore {
+        fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            self.inner.begin(opts)
+        }
+        fn get_snapshot(&self, _ver: Version) -> Arc<dyn Snapshot> {
+            Arc::new(EmptySnapshot)
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            self.inner.get_client()
+        }
+        fn close(&self) -> Result<(), Error> {
+            self.inner.close()
+        }
+        fn uuid(&self) -> String {
+            self.inner.uuid()
+        }
+        fn current_version<'a>(&'a self, _txn_scope: &'a str) -> KvFuture<'a, Version> {
+            let addr = self.peer_addr;
+            let delay = self.delay;
+            Box::pin(async move {
+                // Drives tokio TCP I/O + timer on the same current-thread worker, mirroring
+                // HTTP/gRPC memtables (`CLUSTER_INFO`, `TIKV_STORE_STATUS`, `TIKV_REGION_STATUS`).
+                let mut stream = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| tidb_base::errors::new(format!("tcp connect: {e}")))?;
+                let mut buf = [0u8; 2];
+                stream
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|e| tidb_base::errors::new(format!("tcp read: {e}")))?;
+                assert_eq!(&buf, b"ok");
+                tokio::time::sleep(delay).await;
+                Ok(Version { ver: 10 })
+            })
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+            self.inner.get_min_safe_ts(txn_scope)
+        }
+        fn get_oracle(&self) -> Option<Arc<dyn Oracle>> {
+            Some(Arc::clone(&self.inner) as Arc<dyn Oracle>)
+        }
+    }
+
+    async fn run_text_on_rt(s: &mut Session, sql: &str) -> Result<Vec<Vec<String>>, Error> {
+        let mut rs = s
+            .execute_stmt(parse(sql), sql)
+            .await?
+            .expect("a result set");
+        let mut rows = Vec::new();
+        loop {
+            let mut chk = rs.new_chunk()?;
+            rs.next(s, &mut chk).await?;
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let mut vals = Vec::with_capacity(chk.num_cols());
+                for c in 0..chk.num_cols() {
+                    if row.is_null(c) {
+                        vals.push("NULL".to_owned());
+                    } else {
+                        let d = row.get_datum(c, &rs.fields(s).unwrap()[c].column_type);
+                        vals.push(String::from_utf8_lossy(&d.to_string()?).into_owned());
+                    }
+                }
+                rows.push(vals);
+            }
+        }
+        rs.close(s).await?;
+        Ok(rows)
+    }
+
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        thread_name: "test-nosteal-subq".to_owned(),
+        slice: tidb_runtime::slice::SliceConfig {
+            stall_threshold: Duration::from_secs(60),
+            ..tidb_runtime::slice::SliceConfig::default()
+        },
+    })
+    .expect("build 1-worker no-steal runtime");
+    let (inner_store, _) = sysbench_cached_session();
+    let (_kv_store, mut s_kv) = sysbench_cached_session();
+    let mem_is = sysbench_info_schema();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let pool = rt.pool().clone();
+    let test_handle = pool.clone().spawn_connection("nosteal_subq_test", async move {
+        // Part 1: Async-I/O PhysicalMemTable (`INFORMATION_SCHEMA.DDL_JOBS`) inside an
+        // uncorrelated scalar subquery on a 1-worker no-steal runtime.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let server_task = pool.spawn("mock_http_peer", async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"ok").await.unwrap();
+        });
+
+        let async_store = Arc::new(AsyncMemtableStore {
+            inner: inner_store,
+            peer_addr,
+            delay: Duration::from_millis(120),
+        });
+        let mut s_mem = Session::with_store(
+            Dialect::MySQL,
+            Box::new(Defaults),
+            Arc::clone(&async_store) as Arc<dyn Storage>,
+            Arc::clone(&async_store) as Arc<dyn Oracle>,
+        );
+        s_mem.set_domain_info_schema(mem_is);
+        s_mem.set_exec_pool(Some(pool.clone()));
+        s_mem.vars_mut().current_db = "test".to_owned();
+
+        // Spawn a concurrent peer connection task on the SAME 1-worker no-steal runtime;
+        // it must finish well before the 120ms subquery delay completes.
+        let peer_started = Instant::now();
+        let peer_task = pool.spawn("peer_conn", async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            peer_started.elapsed()
+        });
+
+        let rows = run_text_on_rt(
+            &mut s_mem,
+            "SELECT (SELECT COUNT(*) FROM INFORMATION_SCHEMA.DDL_JOBS)",
+        )
+        .await
+        .expect("async memtable subquery failed");
+        assert_eq!(rows, vec![vec!["0"]]);
+
+        let peer_elapsed = peer_task.await.unwrap();
+        assert!(
+            peer_elapsed < Duration::from_millis(90),
+            "peer task on same 1-worker no-steal runtime was stalled by subquery: {peer_elapsed:?}"
+        );
+        server_task.await.unwrap();
+
+        // Part 2: KV-backed uncorrelated subqueries (single, dual+KV, nested, and PREPARE)
+        // also run cleanly on 1-worker no-steal without failing with current-thread errors.
+        s_kv.set_exec_pool(Some(pool.clone()));
+
+        let rows = run_text_on_rt(
+            &mut s_kv,
+            "SELECT EXISTS (SELECT id FROM sbtest1 WHERE id = 1)",
+        )
+        .await
+        .expect("KV EXISTS subquery failed on no-steal");
+        assert_eq!(rows, vec![vec!["1"]]);
+
+        let rows = run_text_on_rt(
+            &mut s_kv,
+            "SELECT EXISTS (SELECT 1), EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1)",
+        )
+        .await
+        .expect("dual + KV subquery failed on no-steal");
+        assert_eq!(rows, vec![vec!["1", "1"]]);
+        assert_eq!(s_kv.core.sctx.vars.preprocess_sub_queries, 2);
+
+        let rows = run_text_on_rt(
+            &mut s_kv,
+            "SELECT EXISTS (SELECT 1 FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = 2)",
+        )
+        .await
+        .expect("nested KV subquery failed on no-steal");
+        assert_eq!(rows, vec![vec!["1"]]);
+
+        let _ = done_tx.send(());
+        s_kv
+    });
+
+    if let Err(e) = done_rx.recv_timeout(Duration::from_secs(3)) {
+        test_handle.abort();
+        // Leak `rt` on timeout so `Runtime::drop` does not block waiting on the deadlocked worker.
+        std::mem::forget(rt);
+        panic!("1-worker no-steal runtime deadlocked/timed out on subquery bridge: {e}");
+    }
+    let mut s_kv = rt.block_on(async move { test_handle.await.unwrap() });
+
+    // Part 3: PREPARE + EXECUTE with uncorrelated KV subquery on the 1-worker no-steal runtime.
+    // Serialize only this fast step with tests that mutate the process-wide
+    // `max_prepared_stmt_count` limit, and deallocate the prepared statement before releasing it.
+    {
+        let _prepared_count_guard = super::PREPARED_COUNT.lock();
+        let (prep_tx, prep_rx) = std::sync::mpsc::channel();
+        let prep_handle = rt
+            .pool()
+            .clone()
+            .spawn_connection("nosteal_subq_prep", async move {
+            let info = s_kv
+                .prepare_stmt(
+                    "SELECT id FROM sbtest1 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1) AND id = ?",
+                )
+                .await
+                .expect("PREPARE with KV subquery failed on no-steal");
+            let mut rs = s_kv
+                .execute_prepared_stmt(info.stmt_id, vec![tidb_types::datum::new_int_datum(2)])
+                .await
+                .expect("EXECUTE with KV subquery failed on no-steal")
+                .expect("a result set");
+            let mut chk = rs.new_chunk().unwrap();
+            rs.next(&mut s_kv, &mut chk).await.unwrap();
+            assert_eq!(chk.num_rows(), 1);
+            assert_eq!(chk.get_row(0).get_int64(0), 2);
+            rs.close(&mut s_kv).await.unwrap();
+            s_kv.drop_prepared_stmt(info.stmt_id).unwrap();
+            let _ = prep_tx.send(());
+        });
+        prep_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("PREPARE/EXECUTE with KV subquery timed out on no-steal");
+        rt.block_on(async move { prep_handle.await.unwrap() });
+    }
+}
+
+/// Regression tests for `#1277` review findings:
+/// 1. More than 64 uncorrelated subqueries succeed on both `steal` and `no-steal` (no artificial cap).
+/// 2. A replayed cache entry whose plan fingerprint disagrees with the subquery being evaluated
+///    returns an internal mismatch error rather than silently returning another subquery's row.
+#[test]
+fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
+    use std::time::Duration;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    let sql_70 = format!(
+        "SELECT {}",
+        (0..70)
+            .map(|_| "(SELECT 1)")
+            .collect::<Vec<_>>()
+            .join(" + ")
+    );
+
+    // 1a. > 64 uncorrelated subqueries on `no-steal` (trampoline path).
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        thread_name: "nosteal-subq-70".to_owned(),
+        slice: tidb_runtime::slice::SliceConfig {
+            stall_threshold: Duration::from_secs(60),
+            ..tidb_runtime::slice::SliceConfig::default()
+        },
+    })
+    .expect("build 1-worker no-steal runtime");
+    let pool = rt.pool();
+    let (_store, mut s) = sysbench_cached_session();
+    let sql_clone = sql_70.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<i64, String>>();
+    pool.spawn_connection("subq_70_nosteal", async move {
+        let out = async {
+            let mut rs = s
+                .execute_stmt(parse(&sql_clone), &sql_clone)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "missing result set".to_owned())?;
+            let mut chk = rs.new_chunk().map_err(|e| e.to_string())?;
+            rs.next(&mut s, &mut chk).await.map_err(|e| e.to_string())?;
+            let val = chk.get_row(0).get_int64(0);
+            rs.close(&mut s).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(val)
+        }
+        .await;
+        let _ = tx.send(out);
+    });
+    let got_nosteal = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("timed out on 70 subqueries (no-steal)")
+        .expect("70 subqueries failed on no-steal");
+    assert_eq!(got_nosteal, 70);
+    drop(rt);
+
+    // 1b. > 64 uncorrelated subqueries on `steal` (single-pass inline path).
+    let rt_steal = multi_thread_runtime();
+    let _enter = rt_steal.enter();
+    let (_store_steal, mut s_steal) = sysbench_cached_session();
+    let (_cols, rows) = run_text(&mut s_steal, &sql_70).expect("70 subqueries failed on steal");
+    assert_eq!(rows, vec![vec!["70"]]);
+    drop(_enter);
+    drop(rt_steal);
+
+    // 2. Cache fingerprint mismatch returns an internal error on replay.
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    ct_rt.block_on(async {
+        let (_store_fp, mut s_fp) = sysbench_cached_session();
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        state
+            .lock()
+            .push_mismatched_cache_entry_for_test(0xdead_beef_cafe_babe);
+        s_fp.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
+        let compiler = tidb_executor::compiler::Compiler;
+        let sql_fp = "SELECT (SELECT 1)";
+        let err = match compiler.compile(&mut s_fp.core, parse(sql_fp), sql_fp) {
+            Ok(_) => panic!("fingerprint mismatch must return an error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("async subquery replay mismatch"),
+            "unexpected mismatch error: {err}"
+        );
+    });
+}
+
+/// Microbenchmark comparing multi-subquery planning latency on `steal` (single-pass inline) vs
+/// `no-steal` (async compile trampoline) for `#1277`.
+///
+/// Run with:
+/// `cargo test -p tidb-session --lib bench_multi_uncorrelated_subqueries_steal_vs_no_steal -- --ignored --nocapture`
+#[test]
+#[ignore = "microbenchmark: run explicitly with --ignored --nocapture"]
+fn bench_multi_uncorrelated_subqueries_steal_vs_no_steal() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+
+    async fn run_once(s: &mut Session, q: &str) {
+        let mut rs = s.execute_stmt(parse(q), q).await.unwrap().unwrap();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rs.next(s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+        }
+        rs.close(s).await.unwrap();
+    }
+
+    let cases: &[(&str, &str)] = &[
+        ("0_subq", "SELECT id FROM sbtest1 WHERE id = 2"),
+        (
+            "1_kv_subq",
+            "SELECT id FROM sbtest1 WHERE id = (SELECT MAX(id) FROM sbtest1 WHERE id < 3)",
+        ),
+        (
+            "3_kv_subq",
+            "SELECT id FROM sbtest1 WHERE id = (SELECT MAX(id) FROM sbtest1 WHERE id < 3) \
+             AND k >= (SELECT MIN(k) FROM sbtest1 WHERE id < 5) \
+             AND id <= (SELECT MAX(id) FROM sbtest1 WHERE id < 10)",
+        ),
+    ];
+    let iters = 300usize;
+
+    // Steal (multi-thread runtime).
+    let rt_steal = multi_thread_runtime();
+    let _enter = rt_steal.enter();
+    let (_store_s, mut s_steal) = sysbench_cached_session();
+    for (name, sql) in cases {
+        let _ = run_text(&mut s_steal, sql).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = run_text(&mut s_steal, sql).unwrap();
+        }
+        let per_iter = t0.elapsed() / (iters as u32);
+        let _ = writeln!(
+            std::io::stderr(),
+            "bench steal   {name:10}: {per_iter:?}/iter ({iters} iters)"
+        );
+    }
+    drop(_enter);
+    drop(rt_steal);
+
+    // No-steal (1-worker current-thread runtime).
+    let rt_ns = Runtime::new(RuntimeConfig {
+        topology: Topology::NoSteal,
+        worker_threads: 1,
+        thread_name: "bench-nosteal-subq".to_owned(),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let pool = rt_ns.pool();
+    let (_store_n, mut s_ns) = sysbench_cached_session();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let cases_owned: Vec<(&'static str, &'static str)> = cases.to_vec();
+    pool.spawn_connection("bench_nosteal", async move {
+        for (name, sql) in cases_owned {
+            run_once(&mut s_ns, sql).await;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                run_once(&mut s_ns, sql).await;
+            }
+            let per_iter = t0.elapsed() / (iters as u32);
+            let _ = writeln!(
+                std::io::stderr(),
+                "bench nosteal {name:10}: {per_iter:?}/iter ({iters} iters)"
+            );
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    drop(rt_ns);
+}
+
 #[test]
 fn view_with_uncorrelated_exists_and_definer_runs_end_to_end() {
     use tidb_base::mysql::{PrivilegeType, SelectPriv};
