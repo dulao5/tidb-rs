@@ -51,7 +51,8 @@ use tidb_types::datum::new_int_datum;
 
 const DB_ID: i64 = 100;
 
-/// Serializes RC tests that read or mutate the process-global `EnableRCReadCheckTS` atomic.
+/// Serializes tests that read or mutate the process-global `EnableRCReadCheckTS` or
+/// `EnableMDL` atomics (the stale read tests pin `EnableMDL` through [`pin_mdl`]).
 static RC_GLOBAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct DefaultGlobals;
@@ -1719,12 +1720,73 @@ fn v_column() -> Vec<(String, String, u8)> {
     vec![("v".to_owned(), "t1".to_owned(), TypeLonglong)]
 }
 
+/// Holds [`RC_GLOBAL`] and sets the process-global `EnableMDL` (`tidb_enable_metadata_lock`,
+/// ON by default in production) to a fixed value until dropped, so a test that turns it on
+/// does not change another test's statements.
+struct PinnedMdl {
+    prev: bool,
+    _rc_guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for PinnedMdl {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(self.prev, Ordering::SeqCst);
+    }
+}
+
+async fn pin_mdl(enable: bool) -> PinnedMdl {
+    let rc_guard = RC_GLOBAL.lock().await;
+    PinnedMdl {
+        prev: tidb_sessionctx::variable::tidb_vars::EnableMDL.swap(enable, Ordering::SeqCst),
+        _rc_guard: rc_guard,
+    }
+}
+
+/// The ts a prepared statement's `AS OF` uses at `PREPARE` and then at `EXECUTE`, with the
+/// value each reads, so that `EXECUTE` selects an InfoSchema of another schema version (the
+/// plan cache's step 4 runs). With the metadata lock off, `PREPARE` reads the older version.
+/// With it on, `PREPARE` (not read-only, so it takes the metadata lock) at the older version
+/// stops at the `UpdateTableInfo` boundary (see
+/// [`stale_read_prepare_as_of_an_older_schema_with_mdl_is_blocked`]), so `PREPARE` reads the
+/// version the domain has and `EXECUTE` the older one.
+fn prepare_then_execute_ts(mdl: bool) -> ((u64, i64), (u64, i64)) {
+    if mdl {
+        ((STALE_TS2, 2000), (STALE_TS1, 1000))
+    } else {
+        ((STALE_TS1, 1000), (STALE_TS2, 2000))
+    }
+}
+
+fn set_ts_var(session: &Session, ts: u64) {
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(ts));
+}
+
+async fn run_prepare(session: &mut Session, prepare: &str) -> Result<(), Error> {
+    let stmt = parse(prepare, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    assert!(session.execute_stmt(stmt, prepare).await?.is_none());
+    Ok(())
+}
+
 /// Compile's `Preprocess`: an autocommit `SELECT ... AS OF TIMESTAMP` reads at its ts with
 /// the InfoSchema at that ts (the point get, and the coprocessor request's ts), without a TSO
 /// request; the next statement reads the latest data again (the staleness provider replaced
 /// the statement's own one).
 #[tokio::test]
 async fn stale_read_as_of_autocommit_select_reads_at_its_ts() {
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        as_of_autocommit_select_reads_at_its_ts().await;
+    }
+}
+
+async fn as_of_autocommit_select_reads_at_its_ts() {
     let (store, oracle, domain) = stale_read_store().await;
     let mut session = stale_session(&store, &oracle, &domain);
     oracle.reset_counts();
@@ -1765,6 +1827,13 @@ async fn stale_read_as_of_autocommit_select_reads_at_its_ts() {
 /// newer state is an hour after the wall clock, so 5 seconds ago reads the older one.
 #[tokio::test]
 async fn stale_read_read_staleness_reads_at_the_stale_ts() {
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        read_staleness_reads_at_the_stale_ts().await;
+    }
+}
+
+async fn read_staleness_reads_at_the_stale_ts() {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1792,13 +1861,21 @@ async fn stale_read_read_staleness_reads_at_the_stale_ts() {
 
 /// PREPARE's `Preprocess` (GeneratePlanCacheStmtWithAST) evaluates the `AS OF` and keeps the
 /// evaluator; EXECUTE's `Preprocess` evaluates it again (`OnExecutePreparedStmt`). Text and
-/// binary protocol.
+/// binary protocol; with the metadata lock off and on (at the domain's schema version when it
+/// is on, [`prepare_then_execute_ts`]).
 #[tokio::test]
 async fn stale_read_prepared_as_of_text_and_binary() {
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        let ((ts, want), _) = prepare_then_execute_ts(mdl);
+        prepared_as_of_text_and_binary(ts, want).await;
+    }
+}
+
+async fn prepared_as_of_text_and_binary(ts: u64, want: i64) {
     let (store, oracle, domain) = stale_read_store().await;
     let mut session = stale_session(&store, &oracle, &domain);
-    let sql =
-        format!("select v from test.t1 as of timestamp tidb_parse_tso({STALE_TS1}) where id = 1");
+    let sql = format!("select v from test.t1 as of timestamp tidb_parse_tso({ts}) where id = 1");
 
     let prepare = format!("prepare s from '{sql}'");
     let stmt = parse(&prepare, &ParseOptions::default())
@@ -1813,7 +1890,7 @@ async fn stale_read_prepared_as_of_text_and_binary() {
             .is_none()
     );
     let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
-    assert_eq!(rows, vec![1000]);
+    assert_eq!(rows, vec![want]);
     assert_eq!(fields, v_column());
 
     let prep = session.prepare_stmt(&sql).await.unwrap();
@@ -1825,8 +1902,31 @@ async fn stale_read_prepared_as_of_text_and_binary() {
     let mut chk = rs.new_chunk().unwrap();
     rs.next(&mut session, &mut chk).await.unwrap();
     assert_eq!(chk.num_rows(), 1);
-    assert_eq!(chk.get_row(0).get_int64(0), 1000);
+    assert_eq!(chk.get_row(0).get_int64(0), want);
     rs.close(&mut session).await.unwrap();
+}
+
+/// With the metadata lock on, `PREPARE` is not read-only (`IsReadOnly` is false for a
+/// `PrepareStmt`, `planner/optimize.go:59`, `parser/ast/util.go:24`) and its `Preprocess` does
+/// not replace the transaction's provider (no `InitTxnContextProvider`), so
+/// `tryLockMDLAndUpdateSchemaIfNecessary` (`planner/core/preprocess.go:2057`) does not return
+/// early and finds the domain's newer `t1`: Go puts it into the `SessionExtendedInfoSchema`
+/// that wraps the stale InfoSchema (`UpdateTableInfo`, `preprocess.go:2184`) and prepares
+/// with it. That is not ported (D06.3 part 2, the session-extended InfoSchema): the statement
+/// stops at the boundary stub. Pinned until D06.3 (D05.4 stale read spec §6).
+#[tokio::test]
+async fn stale_read_prepare_as_of_an_older_schema_with_mdl_is_blocked() {
+    let _mdl = pin_mdl(true).await;
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    let sql =
+        format!("select v from test.t1 as of timestamp tidb_parse_tso({STALE_TS1}) where id = 1");
+    let err = run_prepare(&mut session, &format!("prepare s from '{sql}'"))
+        .await
+        .unwrap_err();
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D06.3"));
+    let err = session.prepare_stmt(&sql).await.unwrap_err();
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D06.3"));
 }
 
 /// The plan cache's `Preprocess` (step 4): the `AS OF` of the prepared statement now selects an
@@ -1834,31 +1934,26 @@ async fn stale_read_prepared_as_of_text_and_binary() {
 /// inputs are evaluated over the prepared AST and the statement is compiled again.
 #[tokio::test]
 async fn stale_read_execute_after_schema_change_preprocesses_the_prepared_ast() {
-    let (store, oracle, domain) = stale_read_store().await;
-    let mut session = stale_session(&store, &oracle, &domain);
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS1));
-    let prepare =
-        "prepare s from 'select v from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1'";
-    let stmt = parse(prepare, &ParseOptions::default())
-        .unwrap()
-        .stmts
-        .remove(0);
-    assert!(session.execute_stmt(stmt, prepare).await.unwrap().is_none());
-    let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
-    assert_eq!(rows, vec![1000]);
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        let ((prep_ts, prep_want), (exec_ts, exec_want)) = prepare_then_execute_ts(mdl);
+        let (store, oracle, domain) = stale_read_store().await;
+        let mut session = stale_session(&store, &oracle, &domain);
+        set_ts_var(&session, prep_ts);
+        run_prepare(
+            &mut session,
+            "prepare s from 'select v from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1'",
+        )
+        .await
+        .unwrap();
+        let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
+        assert_eq!(rows, vec![prep_want]);
 
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS2));
-    let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
-    assert_eq!(rows, vec![2000]);
-    assert_eq!(fields, v_column());
+        set_ts_var(&session, exec_ts);
+        let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
+        assert_eq!(rows, vec![exec_want]);
+        assert_eq!(fields, v_column());
+    }
 }
 
 /// The plan cache's `Preprocess` (step 4) with an uncorrelated KV subquery: the compile after
@@ -1867,29 +1962,21 @@ async fn stale_read_execute_after_schema_change_preprocesses_the_prepared_ast() 
 /// returns the rows).
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_read_execute_step4_inputs_survive_a_later_compile_retry() {
-    let (store, oracle, domain) = stale_read_store().await;
-    let mut session = stale_session(&store, &oracle, &domain);
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS1));
-    let prepare = "prepare s from 'select v from test.t1 as of timestamp tidb_parse_tso(@ts) \
-                   where id = (select id from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1)'";
-    let stmt = parse(prepare, &ParseOptions::default())
-        .unwrap()
-        .stmts
-        .remove(0);
-    assert!(session.execute_stmt(stmt, prepare).await.unwrap().is_none());
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        let ((prep_ts, _), (exec_ts, exec_want)) = prepare_then_execute_ts(mdl);
+        let (store, oracle, domain) = stale_read_store().await;
+        let mut session = stale_session(&store, &oracle, &domain);
+        set_ts_var(&session, prep_ts);
+        let prepare = "prepare s from 'select v from test.t1 as of timestamp tidb_parse_tso(@ts) \
+                       where id = (select id from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1)'";
+        run_prepare(&mut session, prepare).await.unwrap();
 
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS2));
-    let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
-    assert_eq!(rows, vec![2000]);
-    assert_eq!(fields, v_column());
+        set_ts_var(&session, exec_ts);
+        let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
+        assert_eq!(rows, vec![exec_want]);
+        assert_eq!(fields, v_column());
+    }
 }
 
 /// An `AS OF` with an assignment in a prepared statement whose `EXECUTE` preprocesses the
@@ -1900,46 +1987,45 @@ async fn stale_read_execute_step4_inputs_survive_a_later_compile_retry() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_read_execute_step4_assignment_survives_a_later_compile_retry() {
     use tidb_sessionctx::exprctx::UserVarsReader as _;
-    let (store, oracle, domain) = stale_read_store().await;
-    let mut session = stale_session(&store, &oracle, &domain);
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS1));
-    let prepare = "prepare s from 'select v from test.t1 \
-                   as of timestamp tidb_parse_tso(if((@a := @a + 1) > 0, @ts, @ts)) \
-                   where id = (select id from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1)'";
-    let stmt = parse(prepare, &ParseOptions::default())
-        .unwrap()
-        .stmts
-        .remove(0);
-    assert!(session.execute_stmt(stmt, prepare).await.unwrap().is_none());
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        let ((prep_ts, _), (exec_ts, exec_want)) = prepare_then_execute_ts(mdl);
+        let (store, oracle, domain) = stale_read_store().await;
+        let mut session = stale_session(&store, &oracle, &domain);
+        set_ts_var(&session, prep_ts);
+        let prepare = "prepare s from 'select v from test.t1 \
+                       as of timestamp tidb_parse_tso(if((@a := @a + 1) > 0, @ts, @ts)) \
+                       where id = (select id from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1)'";
+        run_prepare(&mut session, prepare).await.unwrap();
 
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS2));
-    session
-        .vars()
-        .state
-        .user_vars
-        .set_user_var_val("a", tidb_types::datum::new_int_datum(0));
-    let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
-    assert_eq!(rows, vec![2000]);
-    let a = session
-        .vars()
-        .state
-        .user_vars
-        .get_user_var_val("a")
-        .expect("@a is assigned");
-    assert_eq!(a.get_float64(), 2.0);
+        set_ts_var(&session, exec_ts);
+        session
+            .vars()
+            .state
+            .user_vars
+            .set_user_var_val("a", tidb_types::datum::new_int_datum(0));
+        let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
+        assert_eq!(rows, vec![exec_want]);
+        let a = session
+            .vars()
+            .state
+            .user_vars
+            .get_user_var_val("a")
+            .expect("@a is assigned");
+        assert_eq!(a.get_float64(), 2.0);
+    }
 }
 
 /// In an explicit transaction the processor refuses an `AS OF` (8135) without evaluating it.
 #[tokio::test]
 async fn stale_read_as_of_in_txn_is_refused() {
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        as_of_in_txn_is_refused().await;
+    }
+}
+
+async fn as_of_in_txn_is_refused() {
     let (store, oracle, domain) = stale_read_store().await;
     let mut session = stale_session(&store, &oracle, &domain);
     let begin = "begin";
@@ -1976,6 +2062,13 @@ fn user_var_is_set(session: &Session, name: &str) -> bool {
 /// Go's error, and the `AS OF` of the table after them (an assignment) is not evaluated.
 #[tokio::test]
 async fn stale_read_different_as_of_stops_before_the_next_table() {
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        different_as_of_stops_before_the_next_table().await;
+    }
+}
+
+async fn different_as_of_stops_before_the_next_table() {
     let (store, oracle, domain) = stale_read_store().await;
     let mut session = stale_session(&store, &oracle, &domain);
     let sql = format!(
@@ -1998,6 +2091,13 @@ async fn stale_read_different_as_of_stops_before_the_next_table() {
 /// prefetch already did, so its assignment happened. The error is Go's.
 #[tokio::test]
 async fn stale_read_prefetch_evaluates_an_as_of_after_an_unrelated_error() {
+    for mdl in [false, true] {
+        let _mdl = pin_mdl(mdl).await;
+        prefetch_evaluates_an_as_of_after_an_unrelated_error().await;
+    }
+}
+
+async fn prefetch_evaluates_an_as_of_after_an_unrelated_error() {
     let (store, oracle, domain) = stale_read_store().await;
     let mut session = stale_session(&store, &oracle, &domain);
     let sql = format!(
