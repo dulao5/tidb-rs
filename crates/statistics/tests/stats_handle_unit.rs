@@ -1088,8 +1088,9 @@ fn syncload_retry_timeout_and_drop_guard_cleanup() {
     };
 
     // 1a. Slow/unserved leader group: per-group deadline fires at or before statement timeout,
-    //     resolving to "sync load took too long to return", which SyncWaitStatsLoad logs and
-    //     returns Ok(()) (matching Go statsSyncLoad.SendLoadRequests DoChan timer semantics).
+    //     resolving to "sync load took too long to return", which SyncWaitStatsLoad logs; the
+    //     item never arrived, so it returns the missing-items error and increments
+    //     SyncLoadTimeoutCounter (upstream fix `84ed2e3a8b`, issue `67629`; v8.5.8 returned nil).
     let captured = install_capturing_logger();
     let log_start = captured.len();
     let mut sc_group_timeout = new_stmt_ctx();
@@ -1101,14 +1102,18 @@ fn syncload_retry_timeout_and_drop_guard_cleanup() {
             Duration::from_millis(20),
         )
         .unwrap();
-    handle
+    let err = handle
         .sync_wait_stats_load(&mut sc_group_timeout)
-        .expect("per-group timeout logs and returns Ok(()), matching Go DoChan");
+        .expect_err("per-group timeout leaves the item missing, which is an error");
     assert_eq!(
-        tidb_metrics::sync_load_timeout_total(),
-        before_timeouts,
-        "per-group timeout must not increment SyncLoadTimeoutCounter"
+        String::from_utf8_lossy(&err.error()),
+        "sync load stats failed: some requested items are not loaded in time"
     );
+    assert!(
+        tidb_metrics::sync_load_timeout_total() > before_timeouts,
+        "missing items must increment SyncLoadTimeoutCounter"
+    );
+    let before_timeouts = tidb_metrics::sync_load_timeout_total();
     assert!(
         sc_group_timeout.stats_load_needed_items.is_empty(),
         "drop guard must clear needed items"
@@ -1207,6 +1212,93 @@ fn syncload_retry_timeout_and_drop_guard_cleanup() {
         .expect("Ok(StatsLoadResult)");
     assert!(res.has_error());
     assert!(String::from_utf8_lossy(&res.error_msg()).contains("injected storage error"));
+    handle.close();
+}
+
+/// Port of Go `TestSyncWaitStatsLoadWithFailedResultBeforeTimer` (upstream fix `84ed2e3a8b`,
+/// issue `67629`, after v8.5.8): `SyncWaitStatsLoad` must report an error when a failed result
+/// arrives before its own timer fires and the item is therefore never loaded. v8.5.8 returned
+/// nil here, so the statement was not marked as sync-load failed.
+#[test]
+fn syncload_failed_result_before_timer_reports_error() {
+    use tidb_model::StatsLoadItem;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let reader = Arc::new(CountingSyncLoadReader {
+        hist_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        delay: Duration::ZERO,
+        fail_always: false,
+    });
+    let is = syncload_test_info_schema();
+    let is_provider = {
+        let is = Arc::clone(&is);
+        Arc::new(move || Some(Arc::clone(&is)))
+    };
+    let handle = new_handle(Duration::from_millis(10), reader, Some(is_provider)).unwrap();
+    rt.block_on(async {
+        handle.init_stats_lite().await.unwrap();
+    });
+    // No SubLoadWorker is started: nobody consumes the request channel.
+
+    let item = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: 500,
+            id: 1,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+    let timeout = Duration::from_millis(50);
+    let mut stmt_ctx = new_stmt_ctx();
+    handle
+        .send_load_requests(&mut stmt_ctx, std::slice::from_ref(&item), timeout)
+        .unwrap();
+    // Send the same request from an observer statement context: it joins the singleflight group
+    // above, so once the observer receives the errored result, the same result is already
+    // waiting for `stmt_ctx`.
+    let mut observer_ctx = new_stmt_ctx();
+    handle
+        .send_load_requests(&mut observer_ctx, std::slice::from_ref(&item), timeout)
+        .unwrap();
+    assert_eq!(observer_ctx.stats_load_result_ch.len(), 1);
+    let rs = observer_ctx.stats_load_result_ch[0]
+        .wait_until(std::time::Instant::now() + Duration::from_secs(5))
+        .expect("the group deadline delivers a result");
+    // No worker handles the request, so it times out.
+    let rs_err = rs.expect_err("an unserved request resolves to an error");
+    assert_eq!(
+        String::from_utf8_lossy(&rs_err.error()),
+        "sync load took too long to return"
+    );
+
+    // The errored result is waiting for `stmt_ctx`, so SyncWaitStatsLoad consumes it instead of
+    // hitting its own timer. It must still report the failure and count it as a timeout.
+    let before_timeouts = tidb_metrics::sync_load_timeout_total();
+    let err = handle
+        .sync_wait_stats_load(&mut stmt_ctx)
+        .expect_err("an item that never arrived must be reported");
+    assert_eq!(
+        String::from_utf8_lossy(&err.error()),
+        "sync load stats failed: some requested items are not loaded in time"
+    );
+    assert!(
+        tidb_metrics::sync_load_timeout_total() > before_timeouts,
+        "missing items must increment SyncLoadTimeoutCounter"
+    );
+    assert!(
+        stmt_ctx.stats_load_needed_items.is_empty(),
+        "drop guard must clear needed items on the missing-items error"
+    );
+    assert!(
+        stmt_ctx.stats_load_result_ch.is_empty(),
+        "drop guard must clear result waiters on the missing-items error"
+    );
     handle.close();
 }
 

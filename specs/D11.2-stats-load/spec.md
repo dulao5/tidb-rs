@@ -92,6 +92,10 @@ Go 范围：`pkg/statistics/asyncload/`、`pkg/statistics/handle/`（不含只�
 8. **`Domain` 统计循环只读裁剪（`L2`，`domain.go:2516-2737`）**：
    - `Domain::update_table_stats_loop` 仅启动只读的 `loadStatsWorker`（先 `initStats` 再按 `statsLease` 周期调 `StatsHandle::update`）与 `asyncLoadHistogram`（等待 `InitStatsDone` 后周期调 `LoadNeededHistograms`），不参与 `statsOwner` 竞选、不启动写路径 worker；`Domain::start` 自动启动 `LoadAndUpdateStatsLoop` 并在 `Domain::close` 统一回收。
 
+9. **`SyncWaitStatsLoad` 对未送达的项报错（`go-fix`，上游 release-8.5 提交 `84ed2e3a8b`，上游 issue `67629`，裁定 R100（待负责人批准，tidb-rs#1268），宪章第一条 2 与第九条 1(a)）**：
+   - Go v8.5.8 `statsSyncLoad.SyncWaitStatsLoad`（`stats_syncload.go:134-182`）只在自身计时器先触发时返回 `sync load stats timeout`；若各结果通道都先送达（例如单飞请求在没有 worker 取走前就超时，送达 `sync load took too long to return`），但仍有请求项不在结果中，则落到 `:181` 的 `return nil`：调用方 `SyncWaitStatsLoad`（`rule_collect_plan_stats.go:368-386`）不设置 `IsSyncStatsFailed`，不追加 warning、不跳过计划缓存（`tidb_stats_load_pseudo_timeout = ON`），也不返回错误（`OFF`），`SyncLoadTimeoutCounter` 不计数。
+   - tidb-rs 按上游修复：此时 `SyncLoadTimeoutCounter` 加 1 并返回 `sync load stats failed: some requested items are not loaded in time`；调用方不变（与上游一致）。Rust 中组截止时间不晚于语句截止时间时由组截止时间确定性地胜出（`StatsLoadWaiter::wait_until`），不修复时这类语句总是静默继续。测试：`crates/statistics/tests/stats_handle_unit.rs::syncload_failed_result_before_timer_reports_error`（移植上游 `TestSyncWaitStatsLoadWithFailedResultBeforeTimer`）、`syncload_retry_timeout_and_drop_guard_cleanup` 第 1a 步、`crates/planner/tests/stats_syncload.rs` 第 2a 步。
+
 ## 5. 测试
 
 - `crates/statistics` 单元测试：

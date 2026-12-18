@@ -1455,8 +1455,9 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
     let prev_pseudo_timeout = StatsLoadPseudoTimeout.load(Ordering::SeqCst);
 
     // 2a. Slow/unserved leader group: per-group deadline fires at or before statement timeout,
-    //     logging "sync load took too long to return" and returning Ok(()) even when
-    //     StatsLoadPseudoTimeout = false (matching Go DoChan timer semantics).
+    //     logging "sync load took too long to return"; the item never arrived, so the statement
+    //     is marked sync-load failed and, with StatsLoadPseudoTimeout = false, gets the
+    //     missing-items error (upstream fix `84ed2e3a8b`, issue `67629`; v8.5.8 returned Ok(())).
     StatsLoadPseudoTimeout.store(false, Ordering::SeqCst);
     {
         let mut vars = new_vars();
@@ -1472,9 +1473,13 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
             full_load: true,
         };
         request_load_stats(&mut pctx, &[item], 15).unwrap();
-        sync_wait_stats_load(&mut pctx)
-            .expect("leader group timeout logs and continues like Go DoChan");
-        assert!(!pctx.vars.stmt_ctx().is_sync_stats_failed);
+        let err = sync_wait_stats_load(&mut pctx)
+            .expect_err("a leader group timeout leaves the item missing, which is an error");
+        assert_eq!(
+            String::from_utf8_lossy(&err.error()),
+            "sync load stats failed: some requested items are not loaded in time"
+        );
+        assert!(pctx.vars.stmt_ctx().is_sync_stats_failed);
     }
 
     // 2b. Statement timeout firing strictly before an existing shared singleflight group's

@@ -1500,3 +1500,18 @@ rationale = "Reproducible wrong-rows (and destructive row-deletion) bug in Go Ti
 approver = "maintainer-9.3"
 approved = "2026-12-17"
 reopen = "Upstream fixes `QuarantineRecord.getRecordKey()` (`pkg/resourcegroup/runaway/record.go:106-108`) to avoid delimiter collisions between `ResourceGroupName` and `WatchText` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- statsSyncLoad.SyncWaitStatsLoad swallowed items that never arrived (go-fix `84ed2e3a8b`, upstream issue `67629`, D11.2 stats load) ----
+
+[[ruling]]
+id = "R100"
+name = "sync-wait-stats-load-reports-missing-items"
+class = "divergence"
+plane = "warnings"
+layer = "none"
+test = "crates/statistics/tests/stats_handle_unit.rs::syncload_failed_result_before_timer_reports_error"
+source = "docs/compatibility.md go-fix table row 6; upstream release-8.5 commit `84ed2e3a8b` (upstream PR `70316`, cherry-pick `72682`, issue `67629`, after v8.5.8); Constitution Art. 1.2 (go-fix) and Art. 9.1(a) (warning / error / plan-cache only: outside the Art. 9.3 carve-out, owner approval pending); tidb-rs#1268"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `statsSyncLoad.SyncWaitStatsLoad` (`pkg/statistics/handle/syncload/stats_syncload.go:134-182`) returns an error only when its own timer fires first (`sync load stats timeout`); when every result channel delivers before the timer but some requested item is still missing from `resultCheckMap` (the singleflight `DoChan` request timed out before any worker picked it up and delivered `sync load took too long to return`, or the request channel was full), it falls through to `return nil` (:181). The caller `SyncWaitStatsLoad` (`pkg/planner/core/rule_collect_plan_stats.go:368-386`) then neither sets `StmtCtx.IsSyncStatsFailed` nor (with `tidb_stats_load_pseudo_timeout = ON`, the default) appends a warning or skips the plan cache, nor (with it OFF) returns the error, and `SyncLoadTimeoutCounter` is not incremented: the outcome of the same timed-out load depends on which of the two racing timers fires first. Upstream release-8.5 commit `84ed2e3a8b` returns `errors.New(\"sync load stats failed: some requested items are not loaded in time\")` and increments `SyncLoadTimeoutCounter` there; callers are unchanged. tidb-rs ports the fix in `crates/statistics/src/handle/syncload.rs::sync_wait_stats_load` (`go-fix`); in tidb-rs the group deadline wins deterministically when it is not later than the statement deadline (`StatsLoadWaiter::wait_until`), so without the fix every such statement silently proceeded. Pinned by the port of upstream `TestSyncWaitStatsLoadWithFailedResultBeforeTimer` (fails before the fix, passes after) and by `crates/planner/tests/stats_syncload.rs` step 2a (`IsSyncStatsFailed` set, error returned with pseudo-timeout OFF)."
+rationale = "Upstream release-8.5 fixed this after v8.5.8; copying v8.5.8 would silently plan with stats that were requested but never loaded, without the sync-load-failed mark, the warning, the plan-cache skip (so a plan built without the stats could be cached) or the timeout metric, depending on a timer race."
+approver = "pending-owner"
+reopen = "The baseline upgrades to a release that includes `84ed2e3a8b` (difference disappears, delete this ruling), or the owner overrides it (e.g. rules that Art. 9.3 does not cover a warning/error-only difference and decides to copy v8.5.8)."

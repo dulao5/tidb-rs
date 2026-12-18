@@ -444,6 +444,7 @@ impl StatsSyncLoad {
 
     /// SyncWaitStatsLoad synchronously waits for loading of needed columns/indices until timeout.
     // go: statsSyncLoad.SyncWaitStatsLoad L1
+    // go-fix: pingcap/tidb@84ed2e3a8b #67629
     pub fn sync_wait_stats_load(&self, sc: &mut StatementContext) -> Result<(), Error> {
         if sc.stats_load_needed_items.is_empty() {
             return Ok(());
@@ -496,7 +497,15 @@ impl StatsSyncLoad {
             }
             return Ok(());
         }
-        Ok(())
+        // go-fix (upstream issue `67629`): some items were not delivered within the wait window (e.g.
+        // the singleflight group's deadline fired before any worker picked the task up, or the
+        // request channel was full). Report it like the timer branch above, so the caller marks
+        // the statement as sync-load failed whichever of the two timeouts fires first
+        // (v8.5.8 returned nil here).
+        sync_load_timeout_inc();
+        Err(tidb_base::errors::new(
+            "sync load stats failed: some requested items are not loaded in time",
+        ))
     }
 
     /// removeHistLoadedColumns removes already-loaded columns/indices based on `statsCache`.
