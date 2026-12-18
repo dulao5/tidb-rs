@@ -1326,6 +1326,23 @@ fn random_interleaving_of_new_fallback_and_poc() {
 /// run one at a time.
 pub(crate) static PREPARED_COUNT: Mutex<()> = Mutex::new(());
 
+/// Restores `MaxPreparedStmtCountValue` when dropped (including on panic).
+/// Declare immediately after `let _serial = PREPARED_COUNT.lock();` so LIFO drop order
+/// restores the global limit before releasing the mutex.
+struct MaxPreparedStmtCountGuard(i64);
+
+impl MaxPreparedStmtCountGuard {
+    fn save() -> Self {
+        Self(tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst))
+    }
+}
+
+impl Drop for MaxPreparedStmtCountGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.store(self.0, SeqCst);
+    }
+}
+
 #[test]
 fn closed_prepared_stmt_lives_until_txn_end() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
@@ -1455,10 +1472,10 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
     let _serial = PREPARED_COUNT.lock();
+    let _max_guard = MaxPreparedStmtCountGuard::save();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.vars_mut().set_in_txn(true); // BEGIN
-    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
     MaxPreparedStmtCountValue.store(PreparedStmtCount.load(SeqCst) + 1, SeqCst);
     s.vars_mut()
         .add_prepared_stmt(1, plan_cache_stmt("select 1"))
@@ -1468,7 +1485,6 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
         .vars_mut()
         .add_prepared_stmt(2, plan_cache_stmt("select 2"))
         .unwrap_err();
-    MaxPreparedStmtCountValue.store(old_max, SeqCst);
     assert_eq!(e.code(), 1461, "{e}");
     s.core.rollback_txn();
     assert!(s.vars().state.prepared_stmts.is_empty());
@@ -1483,7 +1499,7 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
 
     let _serial = PREPARED_COUNT.lock();
-    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
+    let _max_guard = MaxPreparedStmtCountGuard::save();
     let cap = PreparedStmtCount.load(SeqCst) + 2;
     let cap_str = cap.to_string();
     sync_readonly_memory_globals(|name| {
@@ -1507,7 +1523,21 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
 
     s.drop_prepared_stmt(1).unwrap();
     s.drop_prepared_stmt(2).unwrap();
-    MaxPreparedStmtCountValue.store(old_max, SeqCst);
+    s.clean_closed_prepared_stmts();
+}
+
+#[test]
+fn max_prepared_stmt_count_guard_restores_on_panic() {
+    use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
+    let _serial = PREPARED_COUNT.lock();
+    let before = MaxPreparedStmtCountValue.load(SeqCst);
+    let res = std::panic::catch_unwind(|| {
+        let _guard = MaxPreparedStmtCountGuard::save();
+        MaxPreparedStmtCountValue.store(1, SeqCst);
+        panic!("simulated failure after lowering max_prepared_stmt_count");
+    });
+    assert!(res.is_err());
+    assert_eq!(MaxPreparedStmtCountValue.load(SeqCst), before);
 }
 
 /// The real `PrepareStmt` runs the prepare executor: a SELECT without a table is built by
@@ -1699,6 +1729,7 @@ fn mdl_entries(s: &Session) -> Option<Vec<(i64, i64)>> {
 /// stub (see `prepare_of_the_sbtest_point_select_stops_after_the_lock`).
 #[test]
 fn prepare_registers_the_table_and_clears_it_at_the_end() {
+    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     // PrepareStmt's steps up to the prepare executor.
@@ -1723,6 +1754,7 @@ fn prepare_registers_the_table_and_clears_it_at_the_end() {
     // A failing PREPARE (a table that does not exist) leaves nothing either.
     let _ = block_on(s.prepare_stmt("SELECT c FROM nosuch WHERE id=?"));
     assert_eq!(mdl_entries(&s), None);
+    s.close();
 }
 
 /// Which path an EXECUTE of the session's running statement took (D05.3 spec §10.1).
@@ -2633,6 +2665,8 @@ fn plan_replayer_capture_records_the_table_stats_and_goes_on() {
     assert!(stats.hist_coll.pseudo);
     assert_eq!(stats.hist_coll.physical_id, 110);
     assert!(s.is_idle());
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// The binary protocol's EXECUTE of a prepared statement runs through `ExecuteStmt` with an
@@ -2714,6 +2748,10 @@ fn execute_of_a_prepared_stmt_reaches_the_planner() {
     s.vars_mut().add_prepared_stmt(3, Arc::new(())).unwrap();
     let e = block_on(s.execute_prepared_stmt(3, vec![])).err().unwrap();
     assert!(e.to_string().contains("invalid PlanCacheStmt type"), "{e}");
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.drop_prepared_stmt(2).unwrap();
+    s.drop_prepared_stmt(3).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// A BIGINT overflow inside a coprocessor request: `id + 9223372036854775807 > 0` is pushed
@@ -4765,6 +4803,8 @@ fn plan_cache_entry_memory_is_what_its_drop_frees() {
             .unwrap()
             .values();
         assert_eq!(values.len(), 1);
+        s.drop_prepared_stmt(p.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
         drop(s);
         cache.delete_all();
         let v = values.into_iter().next().unwrap();
@@ -7838,6 +7878,7 @@ fn plan_hint_preserves_original_table_hints_in_statements_summary() {
 #[test]
 fn summary_stmt_skips_prepare_and_records_execute() {
     use tidb_parser::auth::UserIdentity;
+    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -7885,6 +7926,12 @@ fn summary_stmt_skips_prepare_and_records_execute() {
         rows,
         vec![vec!["Select".to_owned(), "select ?".to_owned()]],
         "EXECUTE should be recorded in statements_summary"
+    );
+    let dealloc_sql = "DEALLOCATE PREPARE s_skip";
+    assert!(
+        block_on(s.execute_stmt(parse(dealloc_sql), dealloc_sql))
+            .unwrap_or_else(|e| panic!("{dealloc_sql}: {e}"))
+            .is_none()
     );
 }
 
@@ -8565,6 +8612,7 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
     // Prepared path: PlanCacheStmt.visit_infos must preserve `table_read_check_only` across
     // PREPARE -> EXECUTE.
     {
+        let _serial = PREPARED_COUNT.lock();
         let store = MockStore::new(10);
         let mut s = session(&store);
         s.set_domain_info_schema(Arc::clone(&is));
@@ -8584,6 +8632,8 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
         .expect("prepared join record set");
         drain_text(&mut s, &mut rs);
         block_on(rs.close(&mut s)).unwrap();
+        s.drop_prepared_stmt(info.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
 
         let query = "SELECT TABLE_NAMES FROM information_schema.statements_summary \
                      WHERE SCHEMA_NAME = 'tablenamestpccprep'";
@@ -9146,6 +9196,7 @@ fn set_subquery_and_multi_row_user_vars() {
 
 #[test]
 fn text_protocol_prepare_execute_deallocate_parity() {
+    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -9401,6 +9452,8 @@ fn text_protocol_prepare_execute_deallocate_parity() {
         err_1105.to_string().contains("invalid PlanCacheStmt type"),
         "{err_1105}"
     );
+    // Withdraw the three intentionally leaked `leak_s` statements from global `PreparedStmtCount`.
+    s.close();
 }
 
 #[test]
