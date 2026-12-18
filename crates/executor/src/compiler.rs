@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::dbterror::plannererrors::ErrInternal;
 use tidb_base::mysql::NoPriority;
 use tidb_parser::ast;
 use tidb_planner::PhysicalKind;
@@ -94,8 +94,9 @@ fn get_prepared_stmt(
 
 /// `planner.Optimize(ctx, c.Ctx, nodeW, is)` over the session's planning context
 /// (`GetPlanCtx`). The domain's InfoSchema is for the plan cache's metadata lock. The
-/// transaction's InfoSchema is always there in Go; a session without one stops at the
-/// transaction manager's boundary.
+/// transaction's InfoSchema is always there in Go (`GetTxnInfoSchema` never returns nil): a
+/// session without one is a defect of whoever built it, an internal error (D05.4 stale read
+/// spec §1.3), not a boundary.
 // glue: Compile's planner.Optimize call (the session's planning context, N2)
 fn planner_optimize(
     sctx: &mut dyn SessionContext,
@@ -104,8 +105,7 @@ fn planner_optimize(
     domain_is: Option<&InfoSchemaRef>,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     let Some(is) = is else {
-        // glue: blocked-by:D05.4 (sessiontxn GetTxnInfoSchema)
-        return Err(blocked("D05.4", "the transaction's InfoSchema"));
+        return Err(ErrInternal.gen_with_stack("the session has no transaction InfoSchema", vec![]));
     };
     let mut parts = sctx.get_plan_ctx();
     if stmt_may_eval_subquery(node_w) {
@@ -589,12 +589,18 @@ mod tests {
     }
 
     /// A plain statement is handed over and planned (D05.3 spec §9.2): the mock session has
-    /// no transaction InfoSchema, so `Optimize` stops at the transaction manager's boundary;
-    /// an EXECUTE of an unknown statement is Go's `ErrStmtNotFound` from `planner.IsReadOnly`.
+    /// no transaction InfoSchema, which Go never lacks, so `Optimize` stops with an internal
+    /// error (not a boundary); an EXECUTE of an unknown statement is Go's `ErrStmtNotFound`
+    /// from `planner.IsReadOnly`.
     #[test]
     fn compile_plans_a_plain_statement() {
-        let block = |e: &Error| tidb_base::blocked::blocked_by(e).map(str::to_owned);
-        assert_eq!(block(&compile_err("select 1")).as_deref(), Some("D05.4"));
+        let e = compile_err("select 1");
+        assert!(ErrInternal.equal(&e), "{e}");
+        assert_eq!(tidb_base::blocked::blocked_by(&e), None);
+        assert_eq!(
+            e.to_string(),
+            "[planner:1815]the preprocessor has no transaction InfoSchema"
+        );
         let e = compile_err("execute s");
         assert_eq!(e.code(), 8111, "{e}");
     }

@@ -19,16 +19,18 @@ use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
+use tidb_execdetails::execdetails::RuntimeStats;
 use tidb_infoschema::memtables::{
     TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-    TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
+    TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
+    TableClusterHardware, TableClusterInfo, TableClusterLoad, TableClusterSystemInfo,
     TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges, TableColumns,
     TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
-    TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
-    TableSchemata, TableSequences, TableStatistics, TableTablePrivileges, TableTables,
-    TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
-    TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
+    TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
+    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
+    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -40,8 +42,8 @@ use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
     DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
-    TiDBTrxTableRetriever, build_runaway_watches_rows, build_user_attributes_rows,
-    build_variables_info_rows,
+    TiDBTrxTableRetriever, build_runaway_watches_rows, build_servers_info_rows,
+    build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -51,6 +53,23 @@ use crate::stmtsummary::{
     DummyRetriever, StmtSummaryRetriever, build_stmt_summary_retriever_from_plan,
     is_stmt_summary_table,
 };
+
+/// `dummyCloser` (`pkg/executor/memtable_reader.go:61-65`) embedded by retrievers that need
+/// no close cleanup or custom runtime stats.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DummyCloser;
+
+impl DummyCloser {
+    // go: dummyCloser.close L1
+    pub(crate) fn close(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    // go: dummyCloser.getRuntimeStats L1
+    pub(crate) fn get_runtime_stats(&self) -> Option<Box<dyn RuntimeStats>> {
+        None
+    }
+}
 
 /// The retriever of a memory table (`memTableRetriever`).
 pub(crate) enum Retriever {
@@ -66,6 +85,51 @@ pub(crate) enum Retriever {
     TiDBTrx(Box<TiDBTrxTableRetriever>),
     /// `deadlocksTableRetriever` (`D12.13` `RL4`: `INFORMATION_SCHEMA.DEADLOCKS`).
     Deadlocks(Box<DeadlocksTableRetriever>),
+    /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
+    #[cfg(test)]
+    CustomStats {
+        stats: Option<Box<dyn RuntimeStats>>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        close_err: Option<String>,
+    },
+}
+
+impl Retriever {
+    // glue: memTableRetriever.close dispatch
+    fn close(&mut self) -> Result<(), Error> {
+        match self {
+            Retriever::Dummy(_)
+            | Retriever::StmtSummary(_)
+            | Retriever::MemTable(_)
+            | Retriever::HugeMemTable(_)
+            | Retriever::TiDBTrx(_)
+            | Retriever::Deadlocks(_) => DummyCloser.close(),
+            #[cfg(test)]
+            Retriever::CustomStats {
+                closed, close_err, ..
+            } => {
+                closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                match close_err.take() {
+                    Some(msg) => Err(tidb_base::errors::new(msg)),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    // glue: memTableRetriever.getRuntimeStats dispatch
+    fn get_runtime_stats(&self) -> Option<Box<dyn RuntimeStats>> {
+        match self {
+            Retriever::Dummy(_)
+            | Retriever::StmtSummary(_)
+            | Retriever::MemTable(_)
+            | Retriever::HugeMemTable(_)
+            | Retriever::TiDBTrx(_)
+            | Retriever::Deadlocks(_) => DummyCloser.get_runtime_stats(),
+            #[cfg(test)]
+            Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
+        }
+    }
 }
 
 /// MemTableReaderExec executes memTable information retrieving from the MemTable components.
@@ -74,6 +138,18 @@ pub struct MemTableReaderExec {
     table: Arc<TableInfo>,
     retriever: Retriever,
     // cacheRetrieved: the inspection cache is for the cluster diagnostics tables only.
+}
+
+impl MemTableReaderExec {
+    /// `MemTableReaderExec.isInspectionCacheableTable` (`pkg/executor/memtable_reader.go:83-94`).
+    // go: MemTableReaderExec.isInspectionCacheableTable L1
+    pub fn is_inspection_cacheable_table(&self, tbl_name: &str) -> bool {
+        tbl_name == TableClusterConfig.to_ascii_lowercase()
+            || tbl_name == TableClusterInfo.to_ascii_lowercase()
+            || tbl_name == TableClusterSystemInfo.to_ascii_lowercase()
+            || tbl_name == TableClusterLoad.to_ascii_lowercase()
+            || tbl_name == TableClusterHardware.to_ascii_lowercase()
+    }
 }
 
 /// Whether `table_name_o` is served by `MemTableRetriever` (`IS2` + `IS3` + `SM1`–`SM4` + `RL1`).
@@ -114,6 +190,8 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableClientErrorsSummaryByHost
             | TableTrxSummary
             | TableRunawayWatches
+            | TableMetricTables
+            | TableTiDBServersInfo
     )
 }
 
@@ -170,6 +248,9 @@ pub async fn build_mem_table(
         } else if v.table.name.o.as_str() == TableRunawayWatches {
             let raw_rows = sctx.fetch_runaway_watches().await?;
             Some(build_runaway_watches_rows(raw_rows))
+        } else if v.table.name.o.as_str() == TableTiDBServersInfo {
+            let servers = sctx.fetch_all_server_info().await?;
+            Some(build_servers_info_rows(servers))
         } else {
             None
         };
@@ -407,6 +488,8 @@ impl Executor for MemTableReaderExec {
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
             Retriever::TiDBTrx(r) => r.retrieve()?,
             Retriever::Deadlocks(r) => r.retrieve().await?,
+            #[cfg(test)]
+            Retriever::CustomStats { .. } => Vec::new(),
         };
         if rows.is_empty() {
             req.reset();
@@ -424,5 +507,109 @@ impl Executor for MemTableReaderExec {
             req.append_row(mutable_row.to_row());
         }
         Ok(())
+    }
+
+    /// Close implements the Executor Close interface (`pkg/executor/memtable_reader.go:157-162`).
+    // go: MemTableReaderExec.Close L2 (registers retriever runtime stats via BaseExecutorV2 stmt_ctx before closing retriever, N2)
+    async fn close(&mut self) -> Result<(), Error> {
+        let stats = self.retriever.get_runtime_stats();
+        let res = self.retriever.close();
+        if let Some(stats) = stats
+            && self.runtime_stats().is_some()
+            && let Some(coll) = self
+                .base
+                .stats
+                .stmt_ctx()
+                .and_then(|sc| sc.runtime_stats_coll.as_ref())
+        {
+            coll.register_stats(self.base.meta.id() as i64, stats);
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tidb_execdetails::execdetails::{
+        ConcurrencyInfo, RuntimeStatsColl, RuntimeStatsWithConcurrencyInfo,
+    };
+    use tidb_memory::sqlkiller::SqlKiller;
+    use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+
+    use super::*;
+
+    struct DummyAcc;
+    impl GlobalVarAccessor for DummyAcc {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn dummy_closer_cacheable_tables_and_close_registers_runtime_stats() {
+        let mut closer = DummyCloser;
+        assert!(closer.close().is_ok());
+        assert!(closer.get_runtime_stats().is_none());
+
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let coll = RuntimeStatsColl::new(None);
+        vars.stmt_ctx_mut().runtime_stats_coll = Some(Arc::clone(&coll));
+        let killer = Arc::new(SqlKiller::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let custom = RuntimeStatsWithConcurrencyInfo::default();
+        custom.set_concurrency_info(&[ConcurrencyInfo::new("test_memtable", 3)]);
+
+        let mut exec = MemTableReaderExec {
+            base: new_base_executor_v2(&vars, &killer, None, 42, Vec::new()),
+            table: Arc::new(TableInfo::default()),
+            retriever: Retriever::CustomStats {
+                stats: Some(Box::new(custom)),
+                closed: Arc::clone(&closed),
+                close_err: None,
+            },
+        };
+
+        for cacheable in [
+            "cluster_config",
+            "cluster_info",
+            "cluster_systeminfo",
+            "cluster_load",
+            "cluster_hardware",
+        ] {
+            assert!(
+                exec.is_inspection_cacheable_table(cacheable),
+                "{cacheable} must be inspection-cacheable"
+            );
+        }
+        for non_cacheable in [
+            "tables",
+            "cluster_log",
+            "metrics_tables",
+            "tidb_servers_info",
+        ] {
+            assert!(
+                !exec.is_inspection_cacheable_table(non_cacheable),
+                "{non_cacheable} must not be inspection-cacheable"
+            );
+        }
+
+        exec.close().await.unwrap();
+        assert!(closed.load(Ordering::SeqCst));
+        let registered = coll.get_root_stats(42).string();
+        assert!(
+            registered.contains("test_memtable:3"),
+            "expected registered retriever stats in root stats, got: {registered}"
+        );
     }
 }

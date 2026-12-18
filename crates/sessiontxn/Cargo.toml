@@ -18,6 +18,11 @@ tidb-sessionctx = { workspace = true }
 tidb-infoschema = { workspace = true }
 # BoxFuture: the providers wait for TSO futures (N3: async).
 futures = { workspace = true }
+# staleread: the AS OF clause (D01.x), the TIMESTAMP(3) conversion (D02.x) and
+# GetStmtTimestamp / GetStmtMinSafeTime / CalAppropriateTime (D08.7).
+tidb-parser = { workspace = true }
+tidb-types = { workspace = true }
+tidb-expression = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
