@@ -496,7 +496,7 @@ pub enum Expr {
     /// `TrimDirectionExpr`.
     TrimDirection(TrimDirectionType),
     /// `PositionExpr` (ORDER/GROUP BY position).
-    Position(i64),
+    Position(Box<PositionExpr>),
     Unported(Box<Node>),
 }
 
@@ -541,6 +541,29 @@ impl FromNode for Expr {
     }
 }
 
+/// PositionExpr is the expression for order by and group by position.
+/// MySQL use position expression started from 1, it looks a little confused inner.
+/// maybe later we will use 0 at first.
+///
+/// The parser only sets `n` (`ORDER BY 1`); the planner builds the parameterized form
+/// (`ConstructPositionExpr` for `ORDER BY ?`) as a node of its own.
+// go: pkg/parser/ast/expressions.go PositionExpr L1
+#[derive(Debug, Default)]
+pub struct PositionExpr {
+    /// N is the position, started from 1 now.
+    pub n: i64,
+    /// P is the parameterized position.
+    pub p: Option<Expr>,
+}
+
+impl PositionExpr {
+    /// `&ast.PositionExpr{N: n}` (the grammar's `ByItem` action).
+    // glue: the composite literal of parser.y ByItem
+    pub fn new(n: i64) -> Self {
+        PositionExpr { n, p: None }
+    }
+}
+
 /// `driver.ParamMarkerExpr` (pkg/types/parser_driver/value_expr.go): a `?` of a prepared
 /// statement.
 #[derive(Debug)]
@@ -555,6 +578,20 @@ pub struct ParamMarkerExpr {
     /// (`GeneratePlanCacheStmtWithAST`, `ExtractAndSortParamMarkers`) before the statement
     /// is shared.
     order: AtomicUsize,
+}
+
+/// A copy of the marker with its offset and its current order. Go shares the
+/// `*driver.ParamMarkerExpr` pointer where a node holds a marker of the statement
+/// (`ConstructPositionExpr`'s `P`); the copy is made after PREPARE numbered the markers, and
+/// the numbering is never changed afterwards, so it reads the same parameter.
+// glue: sharing a *driver.ParamMarkerExpr pointer
+impl Clone for ParamMarkerExpr {
+    fn clone(&self) -> Self {
+        ParamMarkerExpr {
+            offset: self.offset,
+            order: AtomicUsize::new(self.order()),
+        }
+    }
 }
 
 impl ParamMarkerExpr {
@@ -1938,7 +1975,9 @@ where
         (Expr::TimeUnit(x), Expr::TimeUnit(y)) => x == y,
         (Expr::GetFormatSelector(x), Expr::GetFormatSelector(y)) => x == y,
         (Expr::TrimDirection(x), Expr::TrimDirection(y)) => x == y,
-        (Expr::Position(x), Expr::Position(y)) => x == y,
+        (Expr::Position(x), Expr::Position(y)) => {
+            x.n == y.n && opt_expr_deep_equal(x.p.as_ref(), y.p.as_ref(), resolve_a)
+        }
         (Expr::Exists(x), Expr::Exists(y)) => {
             x.not == y.not && expression_deep_equal_with(&x.sel, &y.sel, resolve_a)
         }
