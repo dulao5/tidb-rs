@@ -23,10 +23,10 @@ use tidb_infoschema::memtables::{
     TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
     TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal,
     TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges, TableColumns,
-    TableConstraints, TableDDLJobs, TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
-    TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies, TableProcesslist,
-    TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata, TableSequences,
-    TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
+    TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines, TableKeyColumn, TableKeywords,
+    TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
+    TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata,
+    TableSequences, TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
     TableTiDBIndexes, TableTiDBTrx, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
     TableVariablesInfo, TableViews,
 };
@@ -39,8 +39,8 @@ use tidb_sessionctx::variable::varsutil::tidb_opt_on;
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::infoschema_reader::{
-    DDLJobsReaderExec, HugeMemTableRetriever, MemTableRetriever, TiDBTrxTableRetriever,
-    build_user_attributes_rows, build_variables_info_rows,
+    DDLJobsReaderExec, DeadlocksTableRetriever, HugeMemTableRetriever, MemTableRetriever,
+    TiDBTrxTableRetriever, build_user_attributes_rows, build_variables_info_rows,
 };
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor_v2,
@@ -63,6 +63,8 @@ pub(crate) enum Retriever {
     HugeMemTable(Box<HugeMemTableRetriever>),
     /// `tidbTrxTableRetriever` (`D12.13` `RL3`: `INFORMATION_SCHEMA.TIDB_TRX`).
     TiDBTrx(Box<TiDBTrxTableRetriever>),
+    /// `deadlocksTableRetriever` (`D12.13` `RL4`: `INFORMATION_SCHEMA.DEADLOCKS`).
+    Deadlocks(Box<DeadlocksTableRetriever>),
 }
 
 /// MemTableReaderExec executes memTable information retrieving from the MemTable components.
@@ -335,6 +337,37 @@ pub async fn build_mem_table(
         )));
     }
 
+    if v.table.name.o.as_str() == TableDeadlocks {
+        let is = sctx
+            .get_txn_info_schema()
+            .or_else(|| sctx.get_info_schema())
+            .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
+        let plan_ctx = sctx.get_plan_ctx();
+        let vars = sctx.get_session_vars();
+        let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &vars.active_roles,
+            tidb_base::mysql::ProcessPriv,
+        );
+        let retriever = Retriever::Deadlocks(Box::new(DeadlocksTableRetriever::new(
+            Arc::clone(&v.table),
+            v.columns.clone(),
+            is,
+            has_process_priv,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -368,6 +401,7 @@ impl Executor for MemTableReaderExec {
             Retriever::MemTable(r) => r.retrieve().await?,
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
             Retriever::TiDBTrx(r) => r.retrieve()?,
+            Retriever::Deadlocks(r) => r.retrieve().await?,
         };
         if rows.is_empty() {
             req.reset();

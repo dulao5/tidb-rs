@@ -3248,6 +3248,180 @@ impl crate::internal::exec::executor::Executor for DDLJobsReaderExec {
     }
 }
 
+/// `deadlocksTableRetriever` (`infoschema_reader.go:3307-3447`) for
+/// `INFORMATION_SCHEMA.DEADLOCKS` (`D12.13 RL4`).
+pub(crate) struct DeadlocksTableRetriever {
+    table: Arc<TableInfo>,
+    columns: Vec<Arc<ColumnInfo>>,
+    is: Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
+    has_process_priv: bool,
+    deadlocks: Vec<Arc<crate::deadlock_history::DeadlockRecord>>,
+    initialized: bool,
+    retrieved: bool,
+    total_rows: usize,
+    batch_size: usize,
+    processed_rows: usize,
+    current_idx: usize,
+    current_wait_chain_idx: usize,
+}
+
+impl DeadlocksTableRetriever {
+    /// Constructs a `DeadlocksTableRetriever` with build-time session snapshots (N2).
+    /// Privilege enforcement (`1227`) intentionally runs in [`Self::retrieve`] so `EXPLAIN` and
+    /// `LIMIT 0` match Go v8.5.8.
+    // glue: constructor for deadlocksTableRetriever in build_mem_table
+    pub(crate) fn new(
+        table: Arc<TableInfo>,
+        columns: Vec<Arc<ColumnInfo>>,
+        is: Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
+        has_process_priv: bool,
+    ) -> Self {
+        Self {
+            table,
+            columns,
+            is,
+            has_process_priv,
+            deadlocks: Vec::new(),
+            initialized: false,
+            retrieved: false,
+            total_rows: 0,
+            batch_size: 1024,
+            processed_rows: 0,
+            current_idx: 0,
+            current_wait_chain_idx: 0,
+        }
+    }
+
+    /// `deadlocksTableRetriever.nextIndexPair` (`infoschema_reader.go:3319-3329`).
+    // go: deadlocksTableRetriever.nextIndexPair L1
+    fn next_index_pair(&self, mut idx: usize, mut wait_chain_idx: usize) -> (usize, usize) {
+        wait_chain_idx += 1;
+        if wait_chain_idx >= self.deadlocks[idx].wait_chain.len() {
+            wait_chain_idx = 0;
+            idx += 1;
+            while idx < self.deadlocks.len() && self.deadlocks[idx].wait_chain.is_empty() {
+                idx += 1;
+            }
+        }
+        (idx, wait_chain_idx)
+    }
+
+    /// `deadlocksTableRetriever.retrieve` (`infoschema_reader.go:3331-3447`).
+    ///
+    /// `CURRENT_SQL_DIGEST_TEXT` resolves digests against the local in-memory
+    /// `StmtSummaryByDigestMap` (returning `NULL` on miss) rather than running Go's cluster-wide
+    /// `SQLDigestTextRetriever.RetrieveGlobal` internal SQL (`CLUSTER_DEADLOCKS` and cross-node
+    /// digest lookup belong to `cluster-storage-diag`).
+    // go: deadlocksTableRetriever.retrieve L2 (CURRENT_SQL_DIGEST_TEXT uses local StmtSummaryByDigestMap instead of Go RetrieveGlobal internal SQL; privilege checked at execution time; skips leading empty-wait-chain records instead of Go's WaitChain[0] index-out-of-range panic)
+    pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        let _ = &self.table;
+        if self.retrieved {
+            return Ok(Vec::new());
+        }
+        if !self.initialized {
+            if !self.has_process_priv {
+                return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"]));
+            }
+            self.initialized = true;
+            self.deadlocks = crate::deadlock_history::GlobalDeadlockHistory.get_all();
+            self.total_rows = self.deadlocks.iter().map(|d| d.wait_chain.len()).sum();
+            self.current_idx = 0;
+            self.current_wait_chain_idx = 0;
+            // Differs from Go: Go leaves currentIdx at 0 and panics on WaitChain[0] when a leading
+            // record has an empty wait chain while totalRows > 0.
+            while self.current_idx < self.deadlocks.len()
+                && self.deadlocks[self.current_idx].wait_chain.is_empty()
+            {
+                self.current_idx += 1;
+            }
+        }
+
+        if self.processed_rows >= self.total_rows {
+            self.retrieved = true;
+            return Ok(Vec::new());
+        }
+        let start = self.processed_rows;
+        let end = (start + self.batch_size).min(self.total_rows);
+        self.processed_rows = end;
+        if self.processed_rows >= self.total_rows {
+            self.retrieved = true;
+        }
+
+        let need_sql_text = self
+            .columns
+            .iter()
+            .any(|c| c.name.o == crate::deadlock_history::ColCurrentSQLDigestTextStr);
+        let mut digest_texts: HashMap<String, String> = HashMap::new();
+        if need_sql_text {
+            let (mut idx, mut wc_idx) = (self.current_idx, self.current_wait_chain_idx);
+            for _ in start..end {
+                if idx >= self.deadlocks.len() {
+                    return Err(tidb_base::errors::new(
+                        "reading information_schema.(cluster_)deadlocks table meets corrupted index",
+                    ));
+                }
+                digest_texts
+                    .entry(self.deadlocks[idx].wait_chain[wc_idx].sql_digest.clone())
+                    .or_default();
+                (idx, wc_idx) = self.next_index_pair(idx, wc_idx);
+            }
+            tidb_observe::stmtsummary::StmtSummaryByDigestMap
+                .lookup_digest_texts(&mut digest_texts);
+        }
+
+        let mut res = Vec::with_capacity(end - start);
+        for _ in start..end {
+            if self.current_idx >= self.deadlocks.len() {
+                return Err(tidb_base::errors::new(
+                    "reading information_schema.(cluster_)deadlocks table meets corrupted index",
+                ));
+            }
+            let deadlock = &self.deadlocks[self.current_idx];
+            let wait_chain_item = &deadlock.wait_chain[self.current_wait_chain_idx];
+            let mut row = Vec::with_capacity(self.columns.len());
+            for c in &self.columns {
+                if c.name.o == crate::deadlock_history::ColCurrentSQLDigestTextStr {
+                    if let Some(text) = digest_texts.get(&wait_chain_item.sql_digest)
+                        && !text.is_empty()
+                    {
+                        row.push(str_datum(text));
+                    } else {
+                        row.push(Datum::default());
+                    }
+                } else if c.name.o == crate::deadlock_history::ColKeyInfoStr {
+                    let mut value = Datum::default();
+                    if !wait_chain_item.key.is_empty() {
+                        match crate::keydecoder::decode_key(&wait_chain_item.key, &self.is).await {
+                            Ok(decoded) => match decoded.to_json_string() {
+                                Ok(json) => value = str_datum(&json),
+                                Err(err) => {
+                                    tidb_base::log_warn!(
+                                        "marshal decoded key info to JSON failed",
+                                        "error" => &err,
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tidb_base::log_warn!(
+                                    "decode key failed",
+                                    "error" => &err,
+                                );
+                            }
+                        }
+                    }
+                    row.push(value);
+                } else {
+                    row.push(deadlock.to_datum(self.current_wait_chain_idx, &c.name.o));
+                }
+            }
+            res.push(row);
+            (self.current_idx, self.current_wait_chain_idx) =
+                self.next_index_pair(self.current_idx, self.current_wait_chain_idx);
+        }
+        Ok(res)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4468,5 +4642,118 @@ mod tests {
         assert_eq!(pp[0][10].get_uint64(), 2);
         assert_eq!(pp[0][11].get_uint64(), 1);
         assert_eq!(pp[1][10].get_uint64(), 4);
+    }
+
+    #[tokio::test]
+    async fn deadlocks_retriever_privilege_wait_chain_key_decode_and_batching() {
+        use crate::deadlock_history::{DeadlockRecord, GlobalDeadlockHistory, WaitChainItem};
+        use tidb_kv::key::{Handle, IntHandle};
+        use tidb_tablecodec::tablecodec as tc;
+
+        // Build an InfoSchemaV2 with db `test_dl` (id=50) and table `t_dl` (id=500).
+        let data = new_data();
+        let mut b = new_builder(None, None, data);
+        let tbl_meta = Arc::new(TableInfo {
+            id: 500,
+            dbid: 50,
+            name: CIStr::new("t_dl"),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
+        let mut db = DBInfo {
+            id: 50,
+            name: CIStr::new("test_dl"),
+            state: StatePublic,
+            ..DBInfo::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::clone(&tbl_meta)]);
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(u64::MAX).await);
+
+        let dl_tbl_ref = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new("DEADLOCKS"),
+            )
+            .await
+            .unwrap();
+        let dl_tbl = Arc::clone(dl_tbl_ref.meta());
+        let cols = dl_tbl.columns.as_ref().unwrap().clone();
+
+        // 1. Without PROCESS privilege: retrieve() fails with 1227.
+        let mut r_nopriv =
+            DeadlocksTableRetriever::new(Arc::clone(&dl_tbl), cols.clone(), Arc::clone(&is), false);
+        let err = r_nopriv.retrieve().await.unwrap_err();
+        assert!(
+            err.to_string().contains("1227") && err.to_string().contains("PROCESS"),
+            "expected 1227 PROCESS error, got {err}"
+        );
+
+        // 2. Populate GlobalDeadlockHistory with an empty-WaitChain record + a 2-item WaitChain record.
+        GlobalDeadlockHistory.clear();
+        GlobalDeadlockHistory.resize(8);
+        GlobalDeadlockHistory.push(DeadlockRecord {
+            occur_time: tidb_base::gostd::time::unix(1_700_000_000, 0),
+            wait_chain: Vec::new(),
+            id: 0,
+            is_retryable: false,
+        });
+        let rec_key = tc::encode_row_key(500, &Handle::Int(IntHandle(42)).encoded()).0;
+        GlobalDeadlockHistory.push(DeadlockRecord {
+            occur_time: tidb_base::gostd::time::unix(1_700_000_001, 500_000_000),
+            wait_chain: vec![
+                WaitChainItem {
+                    sql_digest: "missing_digest_rl4".to_string(),
+                    key: rec_key.clone(),
+                    all_sql_digests: Vec::new(),
+                    try_lock_txn: 1001,
+                    txn_holding_lock: 1002,
+                },
+                WaitChainItem {
+                    sql_digest: String::new(),
+                    key: Vec::new(),
+                    all_sql_digests: Vec::new(),
+                    try_lock_txn: 1002,
+                    txn_holding_lock: 1001,
+                },
+            ],
+            id: 0,
+            is_retryable: true,
+        });
+
+        let mut r_priv =
+            DeadlocksTableRetriever::new(Arc::clone(&dl_tbl), cols, Arc::clone(&is), true);
+        // Set batch_size = 1 to exercise multi-batch pagination + nextIndexPair.
+        r_priv.batch_size = 1;
+        let b1 = r_priv.retrieve().await.unwrap();
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0][2].get_int64(), 1); // RETRYABLE
+        assert_eq!(b1[0][3].get_uint64(), 1001); // TRY_LOCK_TRX_ID
+        assert_eq!(b1[0][4].get_string(), b"missing_digest_rl4"); // CURRENT_SQL_DIGEST
+        assert!(b1[0][5].is_null()); // CURRENT_SQL_DIGEST_TEXT miss -> NULL
+        assert!(!b1[0][6].is_null()); // KEY uppercase hex
+        let key_info_str = std::str::from_utf8(b1[0][7].get_string()).unwrap();
+        assert_eq!(
+            key_info_str,
+            r#"{"db_name":"test_dl","table_name":"t_dl","handle_type":"int","handle_value":"42","db_id":50,"table_id":500}"#
+        );
+        assert_eq!(b1[0][8].get_uint64(), 1002); // TRX_HOLDING_LOCK
+
+        let b2 = r_priv.retrieve().await.unwrap();
+        assert_eq!(b2.len(), 1);
+        assert_eq!(b2[0][3].get_uint64(), 1002);
+        assert!(b2[0][4].is_null());
+        assert!(b2[0][6].is_null());
+        assert!(b2[0][7].is_null());
+        assert_eq!(b2[0][8].get_uint64(), 1001);
+
+        let b3 = r_priv.retrieve().await.unwrap();
+        assert!(b3.is_empty());
+
+        GlobalDeadlockHistory.clear();
+        GlobalDeadlockHistory.resize(0);
     }
 }

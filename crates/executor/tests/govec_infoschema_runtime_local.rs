@@ -361,6 +361,63 @@ async fn build_fixture_is() -> InfoSchemaRef {
     Arc::new(b.build(u64::MAX).await)
 }
 
+async fn build_deadlock_fixture_is() -> InfoSchemaRef {
+    let mut ft = tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLonglong);
+    ft.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
+    let col_id = Arc::new(tidb_model::ColumnInfo {
+        id: 1,
+        name: tidb_parser::model::CIStr::new("id"),
+        offset: 0,
+        field_type: ft,
+        state: tidb_model::StatePublic,
+        ..tidb_model::ColumnInfo::default()
+    });
+    let col_name = Arc::new(tidb_model::ColumnInfo {
+        id: 2,
+        name: tidb_parser::model::CIStr::new("name"),
+        offset: 1,
+        field_type: tidb_types::field_type::new_field_type(tidb_base::mysql::TypeVarchar),
+        state: tidb_model::StatePublic,
+        ..tidb_model::ColumnInfo::default()
+    });
+    let idx_name = Arc::new(tidb_model::IndexInfo {
+        id: 1,
+        name: tidb_parser::model::CIStr::new("idx_name"),
+        table: tidb_parser::model::CIStr::new("t_dl"),
+        unique: true,
+        state: tidb_model::StatePublic,
+        columns: Some(vec![tidb_model::IndexColumn {
+            name: tidb_parser::model::CIStr::new("name"),
+            offset: 1,
+            length: tidb_parser::types::UnspecifiedLength,
+            use_changing_type: false,
+        }]),
+        ..tidb_model::IndexInfo::default()
+    });
+    let tbl = Arc::new(tidb_model::TableInfo {
+        id: 101,
+        dbid: 10,
+        name: tidb_parser::model::CIStr::new("t_dl"),
+        columns: Some(vec![col_id, col_name]),
+        indices: Some(vec![idx_name]),
+        pk_is_handle: true,
+        state: tidb_model::StatePublic,
+        ..tidb_model::TableInfo::default()
+    });
+    let mut db = tidb_model::DBInfo {
+        id: 10,
+        name: tidb_parser::model::CIStr::new("db_dl"),
+        state: tidb_model::StatePublic,
+        ..tidb_model::DBInfo::default()
+    };
+    db.deprecated.tables = Some(vec![tbl]);
+    let mut b = new_builder(None, None, new_data());
+    b.init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+        .await
+        .expect("init RL4 deadlock fixture InfoSchemaV2");
+    Arc::new(b.build(u64::MAX).await)
+}
+
 fn build_process_list() -> HashMap<u64, Arc<ProcessInfo>> {
     let sc1 = new_stmt_ctx();
     sc1.set_affected_rows(5);
@@ -561,6 +618,7 @@ async fn govec_infoschema_runtime_local_replay() {
     );
 
     let is = build_fixture_is().await;
+    let dl_is = build_deadlock_fixture_is().await;
     let mut diffs = Vec::new();
 
     for (idx, line) in records.iter().enumerate() {
@@ -585,6 +643,8 @@ async fn govec_infoschema_runtime_local_replay() {
         tidb_sessionctx::txninfo::RECORDER.resize_summaries(0);
         tidb_sessionctx::txninfo::RECORDER.clean();
         tidb_sessionctx::txninfo::RECORDER.set_min_duration(Duration::from_secs(1));
+        tidb_executor::deadlock_history::GlobalDeadlockHistory.clear();
+        tidb_executor::deadlock_history::GlobalDeadlockHistory.resize(10);
 
         let loc = if tz_name == "UTC" {
             utc()
@@ -632,6 +692,71 @@ async fn govec_infoschema_runtime_local_replay() {
                     .on_trx_end(old_ts, &["dig_a".to_owned(), "dig_b".to_owned()]);
                 tidb_sessionctx::txninfo::RECORDER.on_trx_end(old_ts, &["dig_c".to_owned()]);
             }
+            "deadlocks" => {
+                use tidb_executor::deadlock_history::{
+                    DeadlockRecord, GlobalDeadlockHistory, WaitChainItem,
+                };
+                GlobalDeadlockHistory.clear();
+                GlobalDeadlockHistory.resize(4);
+                let row_key = tidb_tablecodec::encode_row_key_with_handle(
+                    101,
+                    &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(42)),
+                );
+                GlobalDeadlockHistory.push(DeadlockRecord {
+                    occur_time: tidb_base::gostd::time::unix(1781526645, 123456000).in_loc(&utc()),
+                    is_retryable: false,
+                    wait_chain: vec![
+                        WaitChainItem {
+                            sql_digest: "a1b2c3d4".to_owned(),
+                            key: row_key.0,
+                            all_sql_digests: Vec::new(),
+                            try_lock_txn: 1001,
+                            txn_holding_lock: 1002,
+                        },
+                        WaitChainItem {
+                            sql_digest: String::new(),
+                            key: Vec::new(),
+                            all_sql_digests: Vec::new(),
+                            try_lock_txn: 1002,
+                            txn_holding_lock: 1001,
+                        },
+                    ],
+                    id: 0,
+                });
+                let mut encoded_idx_vals = Vec::new();
+                tidb_codec::encode_key(
+                    &utc(),
+                    &mut encoded_idx_vals,
+                    &[
+                        tidb_types::datum::new_bytes_datum(b"\x4e\x8c".to_vec()),
+                        tidb_types::datum::new_bytes_datum(b"\x04\x08\x0c".to_vec()),
+                        tidb_types::datum::new_bytes_datum(b"\xf0\x9f\x98".to_vec()),
+                    ],
+                )
+                .unwrap();
+                let idx_key = tidb_tablecodec::encode_index_seek_key(101, 1, &encoded_idx_vals);
+                GlobalDeadlockHistory.push(DeadlockRecord {
+                    occur_time: tidb_base::gostd::time::unix(1781526700, 500000000).in_loc(&utc()),
+                    is_retryable: true,
+                    wait_chain: vec![
+                        WaitChainItem {
+                            sql_digest: "deadbeef".to_owned(),
+                            key: vec![0x01, 0x02],
+                            all_sql_digests: Vec::new(),
+                            try_lock_txn: 2001,
+                            txn_holding_lock: 2002,
+                        },
+                        WaitChainItem {
+                            sql_digest: "c0ffee01".to_owned(),
+                            key: idx_key.0,
+                            all_sql_digests: Vec::new(),
+                            try_lock_txn: 2002,
+                            txn_holding_lock: 2001,
+                        },
+                    ],
+                    id: 0,
+                });
+            }
             "mem_default" => {
                 ServerMemoryLimit.store(1 << 30, Ordering::SeqCst);
             }
@@ -655,7 +780,8 @@ async fn govec_infoschema_runtime_local_replay() {
             other => panic!("unexpected fixture: {other}"),
         }
 
-        let got = run_query(sess, &is, sql).await;
+        let active_is = if fixture == "deadlocks" { &dl_is } else { &is };
+        let got = run_query(sess, active_is, sql).await;
         let expected = &rec["out"];
         if got != *expected {
             diffs.push(format!(
@@ -668,6 +794,8 @@ async fn govec_infoschema_runtime_local_replay() {
     ServerMemoryLimit.store(0, Ordering::SeqCst);
     QueryForceDisk.store(0, Ordering::SeqCst);
     errno::flush_stats();
+    tidb_executor::deadlock_history::GlobalDeadlockHistory.clear();
+    tidb_executor::deadlock_history::GlobalDeadlockHistory.resize(10);
 
     assert!(
         diffs.is_empty(),
