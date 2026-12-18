@@ -2004,6 +2004,8 @@ impl MemTableRetriever {
         self.rows = rows;
         Ok(())
     }
+
+    // go-exception: X memtableRetriever.setDataFromIndexUsage (pkg/statistics/handle/usage/indexusage is permanently X; TIDB_INDEX_USAGE remains blocked before open() pending owner decision in specs/D12.13-infoschema-reader/runtime-local-diag-spec.md §5.2)
 }
 
 /// Converts preloaded `mysql.tidb_runaway_watch` rows to `INFORMATION_SCHEMA.RUNAWAY_WATCHES`

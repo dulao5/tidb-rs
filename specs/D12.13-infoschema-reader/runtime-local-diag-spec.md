@@ -1,6 +1,6 @@
 # D12.13 `INFORMATION_SCHEMA` 读路径补充 spec：`runtime-local-diag`
 
-状态：第三批本机运行时诊断表设计（待评审，reviewer: Lucky；Rule 20 实现者起草，经独立自审修订，须经审阅并由维护者批准后再编码）。承接 [spec.md](spec.md)（首期核心 8 表 `IS1`–`IS4`）与 [static-meta-spec.md](static-meta-spec.md)（二期静态/元数据/权限 18 表 `SM1`–`SM4`，已全数合入）以及 `tidb-rs-tracker` `data/block_parts.tsv` 中 `D12.13` 切片 `runtime-local-diag`（原登记 **39 个 Go 函数**：`pkg/executor/infoschema_reader.go` 23 个 + `pkg/executor/stmtsummary.go` 15 个 + `pkg/store/driver/tikv_driver.go` 1 个）。
+状态：**已完成**（`#1208` 审阅通过并合入，`RL1`–`RL6` 全部合入：`#1209`+`tracker#311`、`#1210`+`tracker#312`、`#1214`+`tracker#313`、`#1212`+`tracker#315`、`#1213`+`tracker#314`+`R96` `#1215`、`#1211`+`tracker#316`+`R97` `#1216`；17 个已移植函数 + 1 `go-exception: X` `setDataFromIndexUsage` = 18/18 收敛，11 个 PD/TiKV/跨节点函数转入 `cluster-storage-diag`，10 个 v2 持久化函数拆出为 `stmtsummary-v2`）。承接 [spec.md](spec.md)（首期核心 8 表 `IS1`–`IS4`）与 [static-meta-spec.md](static-meta-spec.md)（二期静态/元数据/权限 18 表 `SM1`–`SM4`，已全数合入）以及 `tidb-rs-tracker` `data/block_parts.tsv` 中 `D12.13` 切片 `runtime-local-diag`（原登记 **39 个 Go 函数**：`pkg/executor/infoschema_reader.go` 23 个 + `pkg/executor/stmtsummary.go` 15 个 + `pkg/store/driver/tikv_driver.go` 1 个）。
 
 ---
 

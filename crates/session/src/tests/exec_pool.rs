@@ -102,6 +102,7 @@ fn executor_tasks_run_on_the_session_exec_pool() {
     // The statements run longer than the slow log threshold, and their hand-built plans (a
     // sort over a mock reader) have no statistics, which the slow log's plan encoding needs:
     // the slow log is off while the test runs (no test of this binary reads it).
+    let _global_cfg_guard = super::GLOBAL_OOM_TEST_LOCK.lock();
     struct SlowLogOff;
     impl Drop for SlowLogOff {
         fn drop(&mut self) {

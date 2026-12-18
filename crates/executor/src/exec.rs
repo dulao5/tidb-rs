@@ -10,6 +10,7 @@ use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_expression::expression::EvalState;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
+use tidb_runtime::blocking::BlockingKind;
 use tidb_runtime::cancel::KillCancel;
 use tidb_runtime::pool::ExecPool;
 use tidb_runtime::slice::CpuRecorder;
@@ -179,6 +180,21 @@ impl ExecCtx {
             .cloned()
             .zip(tokio::runtime::Handle::try_current().ok())
     }
+}
+
+/// Runs blocking spill I/O on `ctx.blocking_pool()` under [`BlockingKind::Spill`], falling back
+/// to `tokio::task::spawn_blocking` when `ctx.pool` is `None` (unit tests without an `ExecPool`).
+// glue: N3 §3.6 Q3 blocking spill I/O dispatch
+pub(crate) async fn spawn_spill_blocking<F, R>(ctx: &ExecCtx, f: F) -> Result<R, Error>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let res = match ctx.blocking_pool() {
+        Some(bp) => bp.spawn_blocking(BlockingKind::Spill, f).await,
+        None => tokio::task::spawn_blocking(f).await,
+    };
+    res.map_err(|e| Error::plain(format!("spill blocking task failed: {e}")))
 }
 
 impl CheckpointHook for ExecCtx {
