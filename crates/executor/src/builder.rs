@@ -4612,12 +4612,15 @@ impl ExecutorBuilder {
     /// `specs/D12.6-hash-join/spec.md` §3) from a `PhysicalHashJoin`.
     ///
     /// With `tidb_hash_join_version=optimized` (`UseHashJoinV2`) Go builds hash join v2 when
-    /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()`; neither is ported (hash
-    /// join v2 is `VS-HashJoinV2`), so that branch stops at `blocked` before the children are
-    /// built instead of picking v1 for a join Go would run with v2. The session values the
-    /// executor reads are taken here (N2); Go's `ChunkAllocPool = e.AllocPool` is taken when
-    /// the executor makes its `hashJoinCtxBase` (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is not
-    /// ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
+    /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()` (an inner, left or right
+    /// outer join with at least one equal key, no null-aware key and no `<=>`); every other
+    /// hash join runs on v1, as here. The v2 executor (`buildHashJoinV2`) is not ported yet
+    /// (spec `specs/D12.6-hash-join/v2-spec.md` Parts 1-6), so that branch stops at `blocked`
+    /// before the children are built instead of running a join on v1 that Go runs on v2. The
+    /// session values the executor reads are taken here (N2); Go's `ChunkAllocPool =
+    /// e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
+    /// (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is
+    /// not ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
     /// planner never sets an empty non-nil slice), as for the merge join.
     // go: executorBuilder.buildHashJoin L2 (the hash join v2 branch is a blocked stub; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
     pub async fn build_hash_join(
@@ -4626,11 +4629,14 @@ impl ExecutorBuilder {
         v: &PhysicalHashJoin,
     ) -> Option<HashJoinV1Exec> {
         use tidb_planner::PhysicalPlan as _;
-        if sctx.get_session_vars().use_hash_join_v2 {
-            // glue: blocked-by:D12.6 (UseHashJoinV2: join.IsHashJoinV2Supported, PhysicalHashJoin.CanUseHashJoinV2 and buildHashJoinV2 are hash join v2, VS-HashJoinV2)
+        if sctx.get_session_vars().use_hash_join_v2
+            && crate::join::hash_join_v2_core::is_hash_join_v2_supported()
+            && v.can_use_hash_join_v2()
+        {
+            // glue: blocked-by:D12.6 (buildHashJoinV2: the hash join v2 executor is not ported, spec specs/D12.6-hash-join/v2-spec.md Parts 1-6)
             self.err = Some(blocked(
                 "D12.6",
-                "hash join v2 (tidb_hash_join_version=optimized, VS-HashJoinV2)",
+                "hash join v2 executor (tidb_hash_join_version=optimized on an inner or outer equi-join, hash join v2 spec Parts 1-6)",
             ));
             return None;
         }
