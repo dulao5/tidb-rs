@@ -171,6 +171,7 @@ impl SessionContext for MockSession {
             domain_accessor: None,
             stats_handle: None,
             eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
         }
     }
     fn get_snapshot_with_stmt_read_ts(

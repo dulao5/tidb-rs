@@ -1,7 +1,8 @@
-//! The session-state sync of VS1 plan §4.1: `USE`, `SET NAMES` and `SET <sysvar>` are still
-//! parsed and executed by the PoC (they are D12.12, P5); after the PoC accepted one, the
-//! router writes the same change into the new session, whose `SessionVars` are the source of
-//! truth. Only the variables of [`SYNCED_SYSVARS`] (the ones the PoC accepts) are synced;
+//! The session-state sync of VS1 plan §4.1: when the PoC runs `USE`, `SET NAMES` or
+//! `SET <sysvar>` (step-0 states such as its own transaction, or a `SET` the new stack does not
+//! serve yet, `specs/D12.12-set` §3.2), the router writes the same change into the new session,
+//! whose `SessionVars` are the source of truth; the reverse direction, after a new-stack `SET`,
+//! is `Router::sync_set_back`. Only the variables of [`SYNCED_SYSVARS`] (the ones the PoC accepts) are synced;
 //! when the new session rejects a value the PoC accepted, the variable is *diverged* and step 0
 //! keeps statements on the PoC until a later `SET` brings both sides together again.
 
@@ -60,6 +61,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "tidb_opt_advanced_join_hint",
     "tidb_opt_derive_topn",
     "tidb_opt_force_inline_cte",
+    "tidb_opt_partial_ordered_index_for_topn",
     "tidb_window_concurrency",
     "windowing_use_high_precision",
     "tidb_adaptive_closest_read_threshold",
@@ -316,4 +318,57 @@ pub(super) fn sync_db(vars: &mut SessionVars, poc: &PocValues) {
 pub fn is_synced(name: &str) -> bool {
     tidb_sessionctx::variable::get_sys_var(name)
         .is_some_and(|sv| SYNCED_SYSVARS.contains(&sv.name) || sv.is_noop)
+}
+
+/// Every session variable the PoC reads from its session (`SYNCED_SYSVARS` and the noop
+/// variables), except `tx_isolation_one_shot`, whose state `Router::finish_new` hands over
+/// itself: what a new-stack `SET` is compared on before writing changes back to the PoC
+/// (`specs/D12.12-set` §3.3).
+pub(super) fn poc_visible_sysvars() -> &'static [&'static str] {
+    static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let mut names: Vec<&'static str> = tidb_sessionctx::variable::get_sys_vars()
+            .filter(|sv| {
+                (sv.is_noop || SYNCED_SYSVARS.contains(&sv.name)) && sv.has_session_scope()
+            })
+            .map(|sv| sv.name)
+            .filter(|&n| n != tidb_sessionctx::variable::names::TxnIsolationOneShot)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+    &NAMES
+}
+
+/// The session variables the PoC itself wrote with `assignments` (a `SET` it ran and accepted,
+/// so their values are ones it honours): `SET NAMES` / `SET CHARACTER SET` write the
+/// connection charset variables, a system variable writes its name and aliases. A new-stack
+/// `SET` may have left one of them in `Router::poc_unfit`; the PoC's own `SET` lifts that
+/// (`specs/D12.12-set` §3.3).
+pub(super) fn poc_written_sysvars(assignments: &[SetAssignment]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for a in assignments {
+        match a {
+            SetAssignment::Names { .. } => {
+                out.extend(SET_NAMES_VARIABLES);
+                out.push("collation_connection");
+            }
+            SetAssignment::Charset { .. } => {
+                out.extend(SET_CHARSET_VARIABLES);
+                out.extend(["character_set_connection", "collation_connection"]);
+            }
+            SetAssignment::SysVar {
+                name,
+                global: false,
+                ..
+            } => {
+                if let Some(sv) = tidb_sessionctx::variable::get_sys_var(name) {
+                    out.push(sv.name);
+                    out.extend(sv.aliases);
+                }
+            }
+            SetAssignment::SysVar { global: true, .. } | SetAssignment::UserVar { .. } => {}
+        }
+    }
+    out
 }

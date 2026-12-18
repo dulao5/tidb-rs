@@ -157,6 +157,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::MaxOneRow
         | PhysicalKind::UnionAll
         | PhysicalKind::Window
+        | PhysicalKind::Expand
         | PhysicalKind::Shuffle => plan
             .children()
             .iter()

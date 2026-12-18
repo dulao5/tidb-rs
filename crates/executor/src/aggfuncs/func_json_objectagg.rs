@@ -120,7 +120,8 @@ impl TrackedJsonValue {
     // glue: bridge TrackedJsonValue to tidb_chunk::serialization::serialize_interface
     pub(crate) fn to_serializable_interface(&self) -> SerializableInterface<'_> {
         match self {
-            Self::Nil => panic!("Agg spill encounters an unexpected interface type!"),
+            // go-bug-fixed (dulao5/tidb-rs#1249): Go v8.5.8 panics on nil in SerializeInterface.
+            Self::Nil => SerializableInterface::Nil,
             Self::Bool(v) => SerializableInterface::Bool(*v),
             Self::Int64(v) => SerializableInterface::Int64(*v),
             Self::Uint64(v) => SerializableInterface::Uint64(*v),
@@ -160,6 +161,7 @@ impl TrackedJsonValue {
             },
             SerializableInterface::Time(t) => Self::Time(t),
             SerializableInterface::Duration(d) => Self::Duration(d),
+            SerializableInterface::Nil => Self::Nil,
         }
     }
 }

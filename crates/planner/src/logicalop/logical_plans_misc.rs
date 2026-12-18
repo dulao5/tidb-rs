@@ -224,7 +224,13 @@ pub fn can_push_to_cop_impl<P: LogicalPlan + ?Sized>(
                 }
                 ret = ret && can_push_to_cop_impl(c, ctx, store_tp, consider_dual);
             }
-            // *LogicalExpand: not ported yet (default arm).
+            LogicalKind::Expand => {
+                // Expand itself only contains simple col ref and literal projection. (always ok, check its child)
+                if store_tp != kv::TiFlash {
+                    return false;
+                }
+                ret = ret && can_push_to_cop_impl(c, ctx, store_tp, consider_dual);
+            }
             LogicalKind::TableDual => {
                 return store_tp == kv::TiFlash && consider_dual;
             }

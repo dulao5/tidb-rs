@@ -118,6 +118,33 @@ impl PocEngine for FakePoc {
             self.values.collation_database = collation_database;
         }
     }
+    fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
+        // Like the PoC: the connection charset and collation follow the new session; a
+        // charset other than the prototype's is a value the PoC cannot honour.
+        self.log.push(format!(
+            "sync from new {}",
+            changed
+                .iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+        let mut unfit = Vec::new();
+        for (name, value) in changed {
+            match name.as_str() {
+                "character_set_client" => self.values.charset = value.clone(),
+                "collation_connection" => self.values.collation = value.clone(),
+                "character_set_results" => {
+                    self.values.results_charset = (!value.is_empty()).then(|| value.clone())
+                }
+                _ => {}
+            }
+            if name.starts_with("character_set_") && value == "gbk" {
+                unfit.push(name.clone());
+            }
+        }
+        unfit
+    }
     fn set_applied(&self) -> usize {
         self.set_applied
     }
@@ -369,9 +396,28 @@ impl NewStack for FakeNew {
     }
     fn execute<'a>(
         &'a mut self,
-        _stmt: ast::Stmt,
-        _sql: &'a str,
+        stmt: ast::Stmt,
+        sql: &'a str,
     ) -> BoxFut<'a, Result<Response, Error>> {
+        // A system-variable `SET` runs on the real new session (`SetExecutor`), as the
+        // production new stack does (`specs/D12.12-set` §3.2), unless the script blocks it.
+        let scripted_block = matches!(self.script.lock().unwrap().answer, Some(Answer::Blocked(_)));
+        if let ast::Stmt::Set(set) = &stmt
+            && !scripted_block
+            && set.variables.iter().any(|v| {
+                v.is_system
+                    || v.name == tidb_parser::ast::SET_NAMES
+                    || v.name == tidb_parser::ast::SET_CHARSET
+            })
+        {
+            self.script.lock().unwrap().log.push("execute set".into());
+            return Box::pin(async move {
+                self.session
+                    .execute_stmt(stmt, sql)
+                    .await
+                    .map(|_| Response::Ok(OkInfo::default()))
+            });
+        }
         let answer = self.script.lock().unwrap().answer.clone();
         let r = self.run(answer, "execute".into());
         Box::pin(async move { r })
@@ -612,6 +658,10 @@ fn kind_and_ast_precheck() {
         "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
         "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c LIMIT 10 OFFSET 2",
         "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > 10 ORDER BY k",
+        // GROUP BY ... WITH ROLLUP (the Expand operator) and GROUPING() route to the new stack.
+        "SELECT k, SUM(id) FROM t GROUP BY k WITH ROLLUP",
+        "SELECT DISTINCT k FROM t GROUP BY k WITH ROLLUP",
+        "SELECT k, GROUPING(k) FROM t GROUP BY k WITH ROLLUP",
         // VSJ-07 (VS-Join plan §4.1 rule b): joins of base tables route to the new stack.
         "SELECT c FROM t JOIN u ON t.id = u.id",
         "SELECT DISTINCT c FROM t JOIN u ON t.id = u.id",
@@ -652,6 +702,12 @@ fn kind_and_ast_precheck() {
         // D09.5: set operations (UNION / INTERSECT / EXCEPT), including derived tables and subqueries.
         "SELECT 1 UNION SELECT 2",
         "SELECT 1 UNION ALL SELECT 2",
+        // D05.4 stale read SR3: `AS OF TIMESTAMP` routes to the new stack, at any depth.
+        "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
+        "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
+        "SELECT (SELECT v FROM t AS OF TIMESTAMP @a WHERE id = 1) AS v",
         "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
         "SELECT c FROM t INTERSECT SELECT c FROM u",
         "SELECT c FROM t EXCEPT SELECT c FROM u",
@@ -671,14 +727,32 @@ fn kind_and_ast_precheck() {
         "SELECT @@tidb_current_ts",
         "SELECT TIDB_CURRENT_TSO()",
         "USE test",
+        // D12.12 SET1: session SET of a PoC-honoured variable, NAMES and CHARSET.
+        "SET NAMES utf8mb4",
+        "SET CHARACTER SET utf8mb4",
+        "SET @@sql_mode = ''",
+        "SET @a = 1, @@sql_mode = ''",
+        "SET SESSION time_zone = '+08:00', tidb_mem_quota_query = 1024",
+        "SET no_such_variable = 1",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
     for (sql, want) in [
-        ("SET NAMES utf8mb4", Reason::Kind),
-        ("SET CHARACTER SET utf8mb4", Reason::Kind),
-        ("SET @@sql_mode = ''", Reason::Kind),
-        ("SET @a = 1, @@sql_mode = ''", Reason::Kind),
+        // D12.12: GLOBAL / instance scope, stale-read variables and variables outside the
+        // PoC-honoured set stay on the PoC.
+        ("SET GLOBAL sql_mode = ''", Reason::Kind),
+        ("SET @@global.sql_mode = '', @a = 1", Reason::Kind),
+        (
+            "SET @@sql_mode = '', @@global.time_zone = '+00:00'",
+            Reason::Kind,
+        ),
+        ("SET tidb_general_log = 1", Reason::Kind),
+        ("SET tidb_snapshot = '2020-01-01 00:00:00'", Reason::Kind),
+        ("SET tidb_read_staleness = -5", Reason::Kind),
+        ("SET tx_read_ts = 1", Reason::Kind),
+        ("SET tidb_enable_external_ts_read = ON", Reason::Kind),
+        ("SET tidb_opt_agg_push_down = ON", Reason::Kind),
+        ("SET tidb_txn_mode = 'optimistic'", Reason::Kind),
         (
             "WITH c AS (SELECT json_schema_valid('{}', c) FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
@@ -691,15 +765,11 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
             Reason::Ast("locking clause"),
         ),
-        // Unported functions, AS OF, and parameter markers in a join's ON condition
-        // or table stay with the PoC.
+        // Unported functions and parameter markers in a join's ON condition stay with the
+        // PoC.
         (
             "SELECT c FROM t JOIN u ON json_schema_valid('{}', t.id) = u.id",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT c FROM t JOIN u ON t.id = ?",
@@ -714,10 +784,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM (SELECT json_schema_valid('{}', c) AS c FROM t) x",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
@@ -794,26 +860,10 @@ fn kind_and_ast_precheck() {
             "SELECT SUM(json_schema_valid('{}', k)) FROM t",
             Reason::Ast("function not ported"),
         ),
-        (
-            "SELECT k, SUM(id) FROM t GROUP BY k WITH ROLLUP",
-            Reason::Ast("WITH ROLLUP"),
-        ),
-        (
-            "SELECT DISTINCT k FROM t GROUP BY k WITH ROLLUP",
-            Reason::Ast("WITH ROLLUP"),
-        ),
         ("SELECT c FROM t FOR UPDATE", Reason::Ast("locking clause")),
         (
             "SELECT DISTINCT c FROM t FOR UPDATE",
             Reason::Ast("locking clause"),
-        ),
-        (
-            "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
-            Reason::Ast("AS OF"),
-        ),
-        (
-            "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT SUM(json_schema_valid('{}', c)) OVER () FROM t",
@@ -905,9 +955,13 @@ fn step0_each_session_condition() {
         (
             "variable unknown to the new session",
             Box::new(|r: &mut Router, p: &mut FakePoc| {
-                // The PoC accepts any time zone text; Go rejects this one.
+                // The PoC accepts any time zone text; Go rejects this one. D12.12: outside a
+                // transaction the new stack runs the SET (and fails like Go), so the PoC only
+                // runs it inside its own transaction.
+                p.in_txn = true;
                 let res = block_on(r.query(p, "SET time_zone = 'not a zone'"));
                 assert!(res.is_ok());
+                p.in_txn = false;
             }),
         ),
         (
@@ -1029,6 +1083,84 @@ fn stale_read_states_never_read_tables_on_the_poc() {
                 assert!(res.is_ok(), "{mode:?} {state}: {res:?}");
             }
         }
+    }
+}
+
+/// A statement-level stale read (`AS OF TIMESTAMP`, D05.4 stale read spec §4 SR3) routes to
+/// the new stack and never falls back to the PoC: a boundary stub there is the client's 1235
+/// (the new stack's own, not the PoC's refusal of `AS OF` after a fallback), also in fallback
+/// mode, while the same read without `AS OF` still falls back.
+#[test]
+fn as_of_reads_never_fall_back_to_the_poc() {
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
+    let res = block_on(r.query(&mut p, "SELECT c FROM test.t WHERE id = 1"));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+    for sql in [
+        "SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT (SELECT c FROM test.t AS OF TIMESTAMP @a WHERE id = 1) AS v",
+        "SELECT c FROM (SELECT c FROM test.t AS OF TIMESTAMP NOW()) x",
+    ] {
+        p.log.clear();
+        script.lock().unwrap().log.clear();
+        assert_eq!(r.route(&parse(sql), &p, false), Route::New, "{sql}");
+        let res = block_on(r.query(&mut p, sql));
+        let want = sql_error(&blocked("D05.4", "this statement on the new stack"));
+        assert_eq!(res.as_ref().err(), Some(&want), "{sql}");
+        assert!(!script.lock().unwrap().log.is_empty(), "{sql}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run ")),
+            "{sql}: {:?}",
+            p.log
+        );
+    }
+}
+
+/// A boundary stub at PREPARE of a statement-level stale read (e.g. the metadata lock's
+/// `UpdateTableInfo`, `blocked-by:D06.3`, for an `AS OF` before a schema change, D05.4 stale
+/// read spec §6 item 17): `COM_STMT_PREPARE` returns the new stack's boundary error in both
+/// modes (the PoC refuses `AS OF` itself and never owns the statement, so nothing can read
+/// the latest rows); a text `PREPARE` falls back like other statements in fallback mode, where
+/// the PoC refuses every text `PREPARE` with its own 1235, and returns the boundary error in
+/// strict mode.
+#[test]
+fn as_of_prepare_blocked_on_the_new_stack_is_a_1235_never_a_poc_read() {
+    const AS_OF: &str = "SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = ?";
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        script.lock().unwrap().prepare = Some(Answer::Blocked("D06.3"));
+        let res = block_on(r.prepare(&mut p, 1, AS_OF));
+        let want = sql_error(&blocked(
+            "D06.3",
+            "preparing this statement on the new stack",
+        ));
+        assert_eq!(res.err(), Some(want), "{mode:?}");
+        assert!(r.owner(1).is_none(), "{mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("prepare")),
+            "{mode:?}: {:?}",
+            p.log
+        );
+        // The same blocked PREPARE without `AS OF` is still prepared by the PoC.
+        block_on(r.prepare(&mut p, 2, "SELECT c FROM test.t WHERE id = ?")).unwrap();
+        assert!(matches!(r.owner(2), Some(Owner::Poc(_))), "{mode:?}");
+
+        // Text PREPARE: its statement text is not parsed before routing.
+        script.lock().unwrap().answer = Some(Answer::Blocked("D06.3"));
+        let res = block_on(r.query(
+            &mut p,
+            "PREPARE s FROM 'SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = 1'",
+        ));
+        let e = res.unwrap_err();
+        assert_eq!((e.code, e.state), (1235, "42000"), "{mode:?}");
+        let want = if mode == NewStackMode::Strict {
+            "This version of TiDB doesn't yet support 'this statement on the new stack (blocked-by:D06.3)'"
+        } else {
+            "This version of TiDB doesn't yet support 'PREPARE statements (read-only prototype)'"
+        };
+        assert_eq!(e.message, want, "{mode:?}");
     }
 }
 
@@ -1263,7 +1395,7 @@ fn w48_sql_mode_cases_match_go() {
         let e = block_on(r.query(&mut p, "SELECT json_schema_valid('{}', 'hello' || 'world')"))
             .unwrap_err();
         assert_eq!(e.code, 1235, "{}", e.message);
-        assert!(script.lock().unwrap().log.is_empty());
+        assert_eq!(script.lock().unwrap().log, ["execute set"]);
     }
 
     // Case 2: WHERE NOT id BETWEEN 2 AND 3
@@ -1789,7 +1921,8 @@ fn fallback_restores_the_new_session() {
             Some(3)
         );
         assert_eq!(r.new.session().vars().stmt_ctx().warning_count(), 0);
-        assert_eq!(script.lock().unwrap().log.len(), 3, "{block}");
+        // D12.12: the SET NAMES was tried on the new stack too.
+        assert_eq!(script.lock().unwrap().log.len(), 4, "{block}");
         assert!(cscript.lock().unwrap().log.is_empty());
     }
 }
@@ -1858,13 +1991,14 @@ fn route_trace_records_each_statement() {
             reason: "D05.3".into()
         }
     );
+    // D12.12: a session SET is a new-stack candidate too; the scripted stack blocks it.
     block_on(r.query(&mut p, "SET NAMES latin1")).unwrap();
     assert_eq!(
         super::trace::get(conn),
         super::trace::Last {
             seq: 3,
             engine: "poc",
-            reason: "kind".into()
+            reason: "D05.3".into()
         }
     );
     // A parse error never reaches routing.
@@ -1999,7 +2133,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
     // never starts the statement.
     for sql in [
-        "SELECT x.c FROM (SELECT c FROM sbtest1 GROUP BY c WITH ROLLUP) x",
+        "SELECT x.c FROM (SELECT (SELECT @a := 1) AS c FROM sbtest1) x",
         "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT id FROM sbtest1 FOR UPDATE)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
@@ -2119,7 +2253,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_opt_agg_push_down = ON")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -2158,7 +2292,7 @@ fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
         "the new stack ran only the SELECT"
     );
     // A PoC statement next: SHOW WARNINGS is the PoC's again.
-    block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_opt_agg_push_down = ON")).unwrap();
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
 }
 
@@ -2311,8 +2445,8 @@ fn show_errors_after_a_new_stack_statement_ignores_sql_select_limit() {
     }
     assert_eq!(
         script.lock().unwrap().log,
-        ["execute"],
-        "the new stack ran only the SELECT"
+        ["execute set", "execute"],
+        "the new stack ran only the SET and the SELECT"
     );
 }
 
@@ -2478,7 +2612,8 @@ fn cluster_global_values_reach_a_new_session() {
             Some(ast::Expr::Column(_))
         )
     ));
-    assert!(script.lock().unwrap().log.is_empty());
+    // D12.12: the two SETs ran on the new stack, nothing else.
+    assert_eq!(script.lock().unwrap().log, ["execute set", "execute set"]);
 }
 
 /// #521, fail safe: while the cluster's global values cannot be read (the loader's cache was
@@ -2683,8 +2818,14 @@ fn session_state_sync() {
     // Same-DB `use_db` clears `current_db_changed` (matching Go `dbname.O != vars.CurrentDB`).
     r.use_db(&p);
     assert!(!r.new.session().vars().current_db_changed);
-    // A value the new session rejects diverges, until it is set back.
+    // A value the new session rejects diverges, until it is set back. D12.12: outside a
+    // transaction the new stack runs the SET and fails like Go; the PoC runs it in its own.
+    let e = block_on(r.query(&mut p, "SET time_zone = 'not a zone'")).unwrap_err();
+    assert_eq!(e.code, 1298);
+    assert_eq!(r.session_condition(&p), None);
+    p.in_txn = true;
     block_on(r.query(&mut p, "SET time_zone = 'not a zone'")).unwrap();
+    p.in_txn = false;
     assert_eq!(
         r.session_condition(&p),
         Some("variable unknown to the new session")
@@ -4367,7 +4508,10 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
 
     // 3. After a PoC non-SELECT statement (affected_rows == 0), parse error stays on Engine::Poc,
     // keeps affected_rows == 0, appends Error 1064 to PoC warnings, and propagates across to New.
+    // (D12.12: a session SET runs on the PoC only inside its transaction.)
+    p.in_txn = true;
     block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
+    p.in_txn = false;
     assert_eq!(r.last.engine, Engine::Poc);
     assert_eq!(r.last.affected_rows, 0);
     let _ = block_on(r.query(&mut p, "SELEKT 3")).unwrap_err();
@@ -5338,14 +5482,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (derived WITH ROLLUP) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (derived WITH ROLLUP) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived table with a subquery `@var :=`) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived table with a subquery `@var :=`) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
             .block_on(r.query(
                 &mut p,
-                "SELECT a.id FROM (SELECT id FROM sbtest1 GROUP BY id WITH ROLLUP) a",
+                "SELECT a.id FROM (SELECT (SELECT @a := 1) AS id FROM sbtest1) a",
             ))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
@@ -5362,7 +5506,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(
                 &mut p,
                 16,
-                "SELECT a.id FROM (SELECT id FROM sbtest1 GROUP BY id WITH ROLLUP) a",
+                "SELECT a.id FROM (SELECT (SELECT @a := 1) AS id FROM sbtest1) a",
             ))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
@@ -8577,14 +8721,6 @@ fn nested_unported_function_1235_names_inner_function() {
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
             let err = rt
-                .block_on(r.query(&mut p, "SELECT c FROM t GROUP BY c WITH ROLLUP"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235);
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'GROUP BY ... WITH ROLLUP'"
-            );
-            let err = rt
                 .block_on(r.query(&mut p, "SELECT c FROM t FOR UPDATE"))
                 .unwrap_err();
             assert_eq!(err.code, 1235);
@@ -8922,4 +9058,258 @@ fn router_evaluates_user_and_role_without_privilege_manager() {
             Some("`r_a`@`localhost`,`r_b`@`%`".to_owned()),
         ]]
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// D12.12 SET1 (`specs/D12.12-set` §3.2-§3.3): session SET on the new stack, written back to the
+// PoC.
+
+/// A session `SET` runs on the new stack; every PoC-visible variable it changed is written back
+/// to the PoC, including the ones a single assignment changes together (`SET NAMES`), and the
+/// ones a later failing assignment leaves applied (Go's `SetExecutor.Next` returns at the first
+/// error without undoing the earlier ones).
+#[test]
+fn set1_new_stack_set_is_written_back_to_the_poc() {
+    let mut p = poc();
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET NAMES latin1")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(p.values.charset, "latin1");
+    assert_eq!(p.values.collation, "latin1_bin");
+    assert_eq!(p.values.results_charset.as_deref(), Some("latin1"));
+    assert!(!p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
+    assert_eq!(
+        p.log.last().map(String::as_str),
+        Some(
+            "sync from new character_set_client=latin1,character_set_connection=latin1,\
+             character_set_results=latin1,collation_connection=latin1_bin"
+        )
+    );
+    // One variable whose hook changes another one.
+    block_on(r.query(&mut p, "SET collation_connection = 'utf8mb4_general_ci'")).unwrap();
+    assert_eq!(get(&mut r, "character_set_connection"), "utf8mb4");
+    assert_eq!(p.values.collation, "utf8mb4_general_ci");
+    assert_eq!(
+        p.log.last().map(String::as_str),
+        Some(
+            "sync from new character_set_connection=utf8mb4,collation_connection=utf8mb4_general_ci"
+        )
+    );
+    // Aliases: both names change.
+    block_on(r.query(&mut p, "SET tx_isolation = 'READ-COMMITTED'")).unwrap();
+    assert_eq!(get(&mut r, "transaction_isolation"), "READ-COMMITTED");
+    assert_eq!(
+        p.log.last().map(String::as_str),
+        Some("sync from new transaction_isolation=READ-COMMITTED,tx_isolation=READ-COMMITTED")
+    );
+    // A SET that changes nothing writes nothing back.
+    let syncs = |p: &FakePoc| {
+        p.log
+            .iter()
+            .filter(|l| l.starts_with("sync from new"))
+            .count()
+    };
+    let n = syncs(&p);
+    block_on(r.query(&mut p, "SET tx_isolation = 'READ-COMMITTED'")).unwrap();
+    assert_eq!(syncs(&p), n, "{:?}", p.log);
+    // Partial failure: the first assignment stays, on both sides.
+    let e = block_on(r.query(&mut p, "SET NAMES ascii, time_zone = 'not a zone'")).unwrap_err();
+    assert_eq!(e.code, 1298);
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(get(&mut r, "character_set_client"), "ascii");
+    assert_eq!(p.values.charset, "ascii");
+    assert_eq!(r.session_condition(&p), None);
+    // A failure at the first assignment changes nothing.
+    let n = syncs(&p);
+    let e = block_on(r.query(&mut p, "SET no_such_variable = 1, NAMES utf8mb4")).unwrap_err();
+    assert_eq!(e.code, 1193);
+    assert_eq!(p.values.charset, "ascii");
+    assert_eq!(syncs(&p), n);
+}
+
+/// A prepared `SET` (text `EXECUTE` and `COM_STMT_EXECUTE`) is written back like a plain one,
+/// on success and on a partial failure.
+#[test]
+fn set1_prepared_set_is_written_back_to_the_poc() {
+    let mut p = poc();
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "PREPARE s FROM 'SET NAMES latin1'")).unwrap();
+    assert_eq!(p.values.charset, "utf8mb4");
+    block_on(r.query(&mut p, "EXECUTE s")).unwrap();
+    assert_eq!(get(&mut r, "character_set_client"), "latin1");
+    assert_eq!(p.values.charset, "latin1");
+    block_on(r.query(&mut p, "PREPARE f FROM 'SET NAMES ascii, time_zone = ?'")).unwrap();
+    block_on(r.query(&mut p, "SET @tz = 'not a zone'")).unwrap();
+    let e = block_on(r.query(&mut p, "EXECUTE f USING @tz")).unwrap_err();
+    assert_eq!(e.code, 1298);
+    assert_eq!(get(&mut r, "character_set_client"), "ascii");
+    assert_eq!(p.values.charset, "ascii");
+    // COM_STMT_EXECUTE.
+    block_on(r.prepare(&mut p, 9, "SET NAMES utf8mb4")).unwrap();
+    block_on(r.execute(&mut p, 9, vec![])).unwrap();
+    assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
+    assert_eq!(p.values.charset, "utf8mb4");
+    assert_eq!(r.session_condition(&p), None);
+}
+
+/// A value the PoC cannot honour (here: a charset the fake PoC refuses) keeps every later
+/// statement off the PoC with 1235 instead of running it with a stale setting; `SET` and
+/// `SHOW WARNINGS` still run, and a `SET` back to an honoured value lifts the guard.
+#[test]
+fn set1_a_value_the_poc_cannot_honour_guards_the_poc() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    p.show_warnings_enabled = true;
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
+    assert_eq!(get(&mut r, "character_set_client"), "gbk");
+    // The new stack blocks POINT on the stand-in store: the fallback is refused.
+    let e = block_on(r.query(&mut p, POINT)).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(e.message.contains("D12.12"), "{}", e.message);
+    assert!(e.message.contains("character_set_"), "{}", e.message);
+    assert!(!p.log.iter().any(|l| l == "run select"), "{:?}", p.log);
+    assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_ok());
+    block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
+    assert_eq!(p.values.charset, "utf8mb4");
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+}
+
+/// Without a `SET`, a session whose PoC starts from non-default values (here: the handshake's
+/// charset) falls back to the PoC as before: the guard only follows new-stack `SET`s.
+#[test]
+fn set1_no_set_under_non_default_values_still_falls_back() {
+    let mut p = FakePoc {
+        values: PocValues {
+            charset: "latin1".into(),
+            collation: "latin1_swedish_ci".into(),
+            results_charset: Some("latin1".into()),
+            ..poc().values
+        },
+        ..poc()
+    };
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+    assert!(p.log.iter().any(|l| l == "run select"));
+}
+
+/// Strict mode: a stale-read variable's SET stays on the PoC (`Reason::Kind`, which is not a
+/// boundary stub), whose answer for it is 1235 (`lib.rs` tests); the new stack never runs it.
+#[test]
+fn set1_stale_read_variables_stay_on_the_poc_in_strict_mode() {
+    for sql in [
+        "SET @@session.tidb_enable_external_ts_read = ON",
+        "SET tidb_snapshot = '2020-01-01 00:00:00'",
+        "SET tidb_read_staleness = -5",
+        "SET tx_read_ts = 1",
+    ] {
+        let mut p = poc();
+        let (mut r, script) = scripted(NewStackMode::Strict, &p);
+        assert_eq!(
+            r.route(&parse(sql), &p, false),
+            Route::Poc(Reason::Kind),
+            "{sql}"
+        );
+        let _ = block_on(r.query(&mut p, sql));
+        assert!(p.log.iter().any(|l| l == "run set"), "{sql}");
+        assert!(script.lock().unwrap().log.is_empty(), "{sql}");
+    }
+}
+
+/// `SET autocommit` runs on the new stack (whose `autocommit` hook commits an open new-stack
+/// transaction, as Go's does; the unit router has no store to open one) and the PoC receives
+/// each value.
+#[test]
+fn set1_autocommit_runs_on_the_new_stack_and_reaches_the_poc() {
+    let mut p = poc();
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET autocommit = 0")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(
+        p.log.iter().any(|l| l == "sync from new autocommit=OFF"),
+        "{:?}",
+        p.log
+    );
+    block_on(r.query(&mut p, "SET autocommit = 1")).unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(
+        p.log.iter().any(|l| l == "sync from new autocommit=ON"),
+        "{:?}",
+        p.log
+    );
+}
+
+/// `tidb_opt_partial_ordered_index_for_topn` (read by the new stack's planner, rank top-n): its
+/// session SET runs on the new stack, Go's validation answers a bad value, and the PoC (whose
+/// plans it does not change) receives the value.
+#[test]
+fn set1_partial_ordered_index_for_topn_is_a_session_set() {
+    let mut p = poc();
+    let mut r = real(NewStackMode::Strict, &p);
+    block_on(r.query(
+        &mut p,
+        "SET @@tidb_opt_partial_ordered_index_for_topn = 'COST'",
+    ))
+    .unwrap();
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert_eq!(
+        get(&mut r, "tidb_opt_partial_ordered_index_for_topn"),
+        "COST"
+    );
+    assert!(
+        p.log
+            .iter()
+            .any(|l| l == "sync from new tidb_opt_partial_ordered_index_for_topn=COST"),
+        "{:?}",
+        p.log
+    );
+    let e = block_on(r.query(
+        &mut p,
+        "SET tidb_opt_partial_ordered_index_for_topn = 'BAD'",
+    ))
+    .unwrap_err();
+    assert_eq!(e.code, 1231);
+    assert_eq!(
+        get(&mut r, "tidb_opt_partial_ordered_index_for_topn"),
+        "COST"
+    );
+    assert_eq!(r.session_condition(&p), None);
+}
+
+/// A value beyond the PoC stops guarding once the PoC writes the variable itself: its own
+/// `SET` (here the first assignment of a SET that fails later, which stays applied) holds a
+/// value it honours, and the forward sync drops the guard entry.
+#[test]
+fn set1_a_poc_set_of_the_variable_lifts_the_guard() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
+    assert_eq!(block_on(r.query(&mut p, POINT)).unwrap_err().code, 1235);
+    // `tidb_txn_mode` keeps the statement on the PoC, which applies NAMES and then fails.
+    let e =
+        block_on(r.query(&mut p, "SET NAMES utf8mb4, tidb_txn_mode = 'optimistic'")).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
+    assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
+    assert!(r.poc_unfit.is_empty(), "{:?}", r.poc_unfit);
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+}
+
+/// `SET SESSION_STATES` replaces the session's values: the guard entries go with them.
+#[test]
+fn set1_session_states_reset_clears_the_guard() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
+    assert!(!r.poc_unfit.is_empty());
+    r.reset_after_set_session_states(&mut p);
+    assert!(r.poc_unfit.is_empty());
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
 }

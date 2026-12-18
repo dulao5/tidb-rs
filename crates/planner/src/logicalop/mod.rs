@@ -13,6 +13,7 @@ pub mod logical_apply;
 pub mod logical_cte;
 pub mod logical_cte_table;
 pub mod logical_datasource;
+pub mod logical_expand;
 pub mod logical_join;
 pub mod logical_limit;
 pub mod logical_lock;
@@ -38,6 +39,7 @@ pub use logical_cte::{
 };
 pub use logical_cte_table::{LogicalCTETable, TYPE_CTE_TABLE};
 pub use logical_datasource::DataSource;
+pub use logical_expand::LogicalExpand;
 pub use logical_join::{JoinType, LogicalJoin};
 pub use logical_limit::LogicalLimit;
 pub use logical_lock::{LogicalLock, TYPE_LOCK};

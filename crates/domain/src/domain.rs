@@ -2333,6 +2333,13 @@ impl Domain {
         self.stats_handle.read().clone()
     }
 
+    /// Replaces the statistics handle attached to this domain (used by tests to inject a
+    /// controlled `StatsStorageReader`).
+    // glue: test/setup setter for Domain.statsHandle
+    pub fn set_stats_handle(&self, handle: Option<Arc<StatsHandle>>) {
+        *self.stats_handle.write() = handle;
+    }
+
     /// CreateStatsHandle creates and stores a read-only statistics handle backed by direct KV snapshots.
     // go: Domain.CreateStatsHandle L2 (constructs read-only Handle over DomainStatsStorageReader + InfoCache + SysVarCache instead of SysSessionPool/DDLNotifier)
     pub fn create_stats_handle(&self) -> Result<(), Error> {
