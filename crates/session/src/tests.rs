@@ -1709,7 +1709,7 @@ fn prepare_registers_the_table_and_clears_it_at_the_end() {
     block_on(core.prepare_txn_ctx()).unwrap();
     assert!(core.sctx.vars.state.txn_ctx.enable_mdl);
     let mut exec = tidb_executor::prepared::new_prepare_exec(SBTEST_POINT);
-    let res = exec.next(core);
+    let res = block_on(exec.next(core));
     assert!(!core.sctx.vars.stmt_ctx().is_read_only);
     assert_eq!(mdl_entries(&s), Some(vec![(110, 1)]), "{res:?}");
     assert!(s.vars().stmt_ctx().related_table_ids.contains(&110));
@@ -10075,4 +10075,107 @@ fn set_session_states_resource_group_needs_privilege_in_strict_mode() {
         // The rest of the states is restored either way.
         assert_eq!(s.vars().current_db, "restored_db", "{user}");
     }
+}
+
+// ---------------------------------------------------------------- stale reads (D05.4 SR3a)
+
+/// Go `TestValidateReadOnlyInStalenessTransaction` (`validateStatementReadOnlyInStaleness`):
+/// in a stale read transaction (or with `tx_read_ts`, or external ts read) only read-only
+/// statements pass; a locking read and the DML statements (still `Unported` nodes of the Rust
+/// AST) are refused with Go's messages; outside those states, and for internal statements,
+/// everything passes.
+#[test]
+fn validate_statement_read_only_in_staleness_cases() {
+    use crate::session::validate_statement_read_only_in_staleness as validate;
+    const READ_ONLY: &str =
+        "only support read-only statement during read-only staleness transactions";
+    const LOCK: &str = "select lock hasn't been supported in stale read yet";
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let cases: [(&str, Option<&str>); 17] = [
+        ("select * from t1", None),
+        ("select * from t1 union select * from t2", None),
+        (
+            "(select * from t1) union (select * from t2 for update)",
+            Some(READ_ONLY),
+        ),
+        ("select * from t1 for update", Some(LOCK)),
+        ("select * from t1 lock in share mode", Some(LOCK)),
+        ("explain select * from t1", None),
+        ("show tables", None),
+        ("do 1", None),
+        ("split table t1 between (0) and (100) regions 2", None),
+        ("insert into t1 values (1)", Some(READ_ONLY)),
+        ("replace into t1 values (1)", Some(READ_ONLY)),
+        ("update t1 set a = 1", Some(READ_ONLY)),
+        ("delete from t1", Some(READ_ONLY)),
+        ("execute s_not_prepared", Some(READ_ONLY)),
+        ("set @a = 1", None),
+        ("begin", None),
+        ("use test", None),
+    ];
+    s.vars_mut().state.txn_ctx.is_staleness = true;
+    for (sql, want) in cases {
+        let got = validate(s.vars(), &parse(sql)).err().map(|e| e.to_string());
+        assert_eq!(got.as_deref(), want, "{sql}");
+    }
+    // Internal statements and sessions without a stale read state are not checked.
+    s.vars_mut().in_restricted_sql = true;
+    assert!(validate(s.vars(), &parse("insert into t1 values (1)")).is_ok());
+    s.vars_mut().in_restricted_sql = false;
+    s.vars_mut().state.txn_ctx.is_staleness = false;
+    assert!(validate(s.vars(), &parse("insert into t1 values (1)")).is_ok());
+    assert!(validate(s.vars(), &parse("select * from t1 for update")).is_ok());
+    s.vars_mut().enable_external_ts_read = true;
+    assert_eq!(
+        validate(s.vars(), &parse("delete from t1"))
+            .unwrap_err()
+            .to_string(),
+        READ_ONLY
+    );
+}
+
+/// The prepared AST taken out while the session evaluates the stale read inputs over it is put
+/// back, with its nodes where they were, when the guard drops: at the end, and when the
+/// evaluation is cancelled half-way.
+#[test]
+fn taken_prepared_ast_is_put_back_on_drop_and_cancel() {
+    use crate::session::TakenPreparedAst;
+    let prepared = Arc::new(Mutex::new(
+        tidb_planner::core::plan_cache_utils::PlanCacheStmt::default(),
+    ));
+    *prepared.lock().prepared_ast.stmt = parse("select * from t1");
+    let node = |p: &tidb_planner::core::plan_cache_utils::PlanCacheStmtRef| {
+        std::ptr::from_ref(&*p.lock().prepared_ast.stmt) as usize
+    };
+    let before = node(&prepared);
+    {
+        let taken = TakenPreparedAst::take(&prepared);
+        assert_eq!(std::ptr::from_ref(taken.stmt()) as usize, before);
+        assert!(matches!(
+            *prepared.lock().prepared_ast.stmt,
+            ast::Stmt::Commit(_)
+        ));
+    }
+    assert_eq!(node(&prepared), before);
+
+    let fut = {
+        let prepared = Arc::clone(&prepared);
+        async move {
+            let _taken = TakenPreparedAst::take(&prepared);
+            futures::future::pending::<()>().await;
+        }
+    };
+    let mut fut = Box::pin(fut);
+    assert!(fut.as_mut().now_or_never().is_none());
+    assert!(matches!(
+        *prepared.lock().prepared_ast.stmt,
+        ast::Stmt::Commit(_)
+    ));
+    drop(fut);
+    assert_eq!(node(&prepared), before);
+    assert!(matches!(
+        *prepared.lock().prepared_ast.stmt,
+        ast::Stmt::Select(_)
+    ));
 }

@@ -48,6 +48,7 @@ pub mod distsql;
 pub mod exec;
 #[cfg(test)]
 mod executor_required_rows_test;
+pub mod expand;
 pub mod explain;
 #[cfg(test)]
 mod explain_tests;

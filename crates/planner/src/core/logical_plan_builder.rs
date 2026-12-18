@@ -8974,6 +8974,7 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterTableExtractor, MemTablePredicateExtractor, StatementsSummaryExtractor,
+            TiKVRegionStatusExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
@@ -8986,8 +8987,9 @@ impl<'ast> PlanBuilder<'ast> {
             TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
             TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
             TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
-            TableTiDBServersInfo, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionStatus, TableTiKVStoreStatus,
+            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9024,8 +9026,11 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
                     TableClusterConfig => (true, Some(Box::new(ClusterTableExtractor::default()))),
+                    TableTiKVRegionStatus => {
+                        (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
+                    }
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD6).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD6).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -9052,6 +9057,7 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableRunawayWatches
                     | TableMetricTables
                     | TableTiDBServersInfo
+                    | TableTiKVStoreStatus
                     | TableClusterInfo => (true, None),
                     _ => (false, None),
                 }
