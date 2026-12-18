@@ -15,3 +15,5 @@ pub const SizeOfString: i64 = 16;
 pub const SizeOfBool: i64 = 1;
 /// SizeOfInt is the memory each int occupied
 pub const SizeOfInt: i64 = 8;
+/// SizeOfInterface is the memory each interface occupied
+pub const SizeOfInterface: i64 = 16;

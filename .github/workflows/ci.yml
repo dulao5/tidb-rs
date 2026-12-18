@@ -1,8 +1,24 @@
 name: CI
 
+# CI runs on commits to main, on pull requests that are not drafts (opened, new
+# commits, reopened, marked ready for review), and by hand (workflow_dispatch).
+# Branch pushes without a PR do not run CI; open a draft PR while working and mark
+# it ready for review to run CI (owner decision 2026-12-18).
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+# A new push to a branch or PR supersedes the CI run of its previous commit:
+# cancel that run so the shared runner pool works on current heads only.
+# Runs on main are never cancelled: each main commit gets its own group (a shared
+# group would still drop a pending run when a third one arrives), so every merge
+# keeps its own record. push and pull_request runs stay in separate groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +30,8 @@ env:
 
 jobs:
   check:
+    # Draft PRs skip CI; marking the PR ready for review starts it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: check (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -188,6 +206,8 @@ jobs:
   # have the h1 hashes of the pinned go.sum (scripts/client-go-reference.sh), and the extracted
   # trees must still hash to them.
   reference-tree:
+    # Draft PRs skip CI; marking the PR ready for review starts it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: reference tree lock
     runs-on: ubuntu-24.04
     steps:
@@ -226,6 +246,8 @@ jobs:
   # on an aarch64 runner. tidb-types only builds C code (jemalloc for the bench, miniz)
   # that the runner image's compiler handles; none of the TiKV native deps.
   types-arm64:
+    # Draft PRs skip CI; marking the PR ready for review starts it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Go-ported crates (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
     steps:
@@ -258,6 +280,8 @@ jobs:
   # libm, so its results can differ by target. It needs the vendored TiKV crates' native build
   # dependencies (gRPC C++ via cmake, protoc, OpenSSL, zlib), which the job above avoids.
   copr-oracle-arm64:
+    # Draft PRs skip CI; marking the PR ready for review starts it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: coprocessor evaluation oracle (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
     steps:
@@ -280,6 +304,8 @@ jobs:
   # report (not blocking) of the Go files the changed Rust files port, whether the PR body
   # cites them, and the blocked-by stubs the diff adds vs the tracker's data/stubs.tsv.
   one-translation:
+    # Draft PRs skip CI; marking the PR ready for review starts it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: one translation per Go symbol
     runs-on: ubuntu-24.04
     steps:

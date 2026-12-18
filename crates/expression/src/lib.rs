@@ -71,6 +71,7 @@ pub mod evaluator;
 pub mod explain;
 pub mod expression;
 pub mod function_traits;
+pub mod grouping_sets;
 pub mod helper;
 pub mod param;
 pub mod scalar_function;
