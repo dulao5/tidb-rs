@@ -1548,3 +1548,35 @@ rationale = "Reproducible panic on a valid query only when memory pressure trigg
 approver = "maintainer-9.3"
 approved = "2026-12-18"
 reopen = "Upstream adds a `nil` case to `serialization.SerializeInterface` / `DeserializeInterface` (`pkg/util/serialization/serialization_util.go:205-207`) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- SET SESSION_STATES checks the resource-group privilege in strict mode (go-fix, security) ----
+
+[[ruling]]
+id = "R103"
+name = "set-session-states-resource-group-privilege"
+class = "divergence"
+plane = "session"
+layer = "none"
+test = "crates/session/src/tests.rs::set_session_states_resource_group_needs_privilege_in_strict_mode"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `59601` (master commit b7e1c201db, issue `59600`); docs/compatibility.md go-fix table"
+evidence = "In Go TiDB v8.5.8, SessionVars.DecodeSessionStates (pkg/sessionctx/variable/session.go) calls SetResourceGroupName(sessionStates.ResourceGroupName) unconditionally, so with tidb_resource_control_strict_mode = ON (the default) a user without RESOURCE_GROUP_ADMIN or RESOURCE_GROUP_USER, who gets error 1227 from SET RESOURCE GROUP rg_high, can still switch the session to rg_high with SET SESSION_STATES '{\"rs-group\":\"rg_high\"}'. tidb-rs runs SET SESSION_STATES on the new stack (TiDBContext::execute_stmt_inner -> Session::decode_session_states). Before the fix, the regression test (Session::decode_session_states as a user with no dynamic privilege) left resource_group_name = \"rg_high\"; after it, \"default\" with the WARN `set session states error, no privilege to set resource group, skip changing resource group`, while RESOURCE_GROUP_USER / RESOURCE_GROUP_ADMIN holders still switch. As upstream, the check is skipped when strict mode is OFF or no privilege manager is attached, and the other session states are restored either way. SessionVars::decode_session_states keeps the v8.5.8 behaviour (its govec vectors pin it); Session::decode_session_states restores the previous group after it when the change is denied."
+rationale = "Security fix ported from upstream master after v8.5.8 (privilege bypass of resource-control strict mode). Visible change: SET SESSION_STATES by a user without the resource-group privileges no longer changes CURRENT_RESOURCE_GROUP(); it still succeeds."
+approver = "zhigang-du"
+approved = "2026-12-18"
+reopen = "Baseline upgraded to a Go TiDB version containing b7e1c201db (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- BatchPointGet operator info honours tidb_redact_log (go-fix, security) ----
+
+[[ruling]]
+id = "R105"
+name = "batch-point-get-redacts-handles"
+class = "divergence"
+plane = "explain"
+layer = "none"
+test = "crates/planner/src/core/point_get_plan/tests.rs::batch_explain_info_redacts_handles"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `61069` (master commit fb99c74752, issue `61060`); docs/compatibility.md go-fix table"
+evidence = "In Go TiDB v8.5.8, BatchPointGetPlan.OperatorInfo (pkg/planner/core/point_get_plan.go) writes the raw handle values (handle:[1001 1002]) whatever tidb_redact_log is, while PointGetPlan.OperatorInfo already writes handle:? under ON and handle:‹1001› under MARKER; the text reaches EXPLAIN, the slow log plan and the statement summary. tidb-rs follows the upstream fix: under ON each handle is ?, under MARKER each is wrapped in ‹›, OFF and the normalized text are unchanged. Before the fix the regression test (BatchPointGetPlan::explain_info with enable_redact_log = ON) returned `table:t, handle:[1001 1002], keep order:false, desc:false`; after it `table:t, handle:[? ?], keep order:false, desc:false`. The two govec explain records with tidb_redact_log ON / MARKER on a batch point get (crates/planner/tests/govec_explain.rs) differ from Go v8.5.8 only in the redacted handle lists; the test counts them as ruled and pins the count (2)."
+rationale = "Security fix ported from upstream master after v8.5.8 (data values leaking into logs with redaction on). Visible change: EXPLAIN and the plan in the slow log / statement summary show redacted handles for Batch_Point_Get when tidb_redact_log is ON or MARKER."
+approver = "zhigang-du"
+approved = "2026-12-18"
+reopen = "Baseline upgraded to a Go TiDB version containing fb99c74752 (difference disappears, delete this ruling), or the owner decides not to port the fix."

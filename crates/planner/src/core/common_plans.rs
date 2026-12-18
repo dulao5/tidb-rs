@@ -1708,10 +1708,14 @@ impl Explain {
                     pg.operator_info(false, &ctx.vars.enable_redact_log),
                 )
             }),
-            PhysicalKind::BatchPointGet => p
-                .as_any()
-                .downcast_ref::<BatchPointGetPlan>()
-                .map(|bpg| (bpg.access_object().to_string(), bpg.operator_info(false))),
+            PhysicalKind::BatchPointGet => {
+                p.as_any().downcast_ref::<BatchPointGetPlan>().map(|bpg| {
+                    (
+                        bpg.access_object().to_string(),
+                        bpg.operator_info(false, &ctx.vars.enable_redact_log),
+                    )
+                })
+            }
             PhysicalKind::TableScan => p.as_any().downcast_ref::<PhysicalTableScan>().map(|ts| {
                 (
                     ts.access_object().to_string(),
@@ -2102,9 +2106,12 @@ fn binary_op_from_flat_op(
                 pg.access_object(),
             )
         }),
-        PhysicalKind::BatchPointGet => any
-            .downcast_ref::<BatchPointGetPlan>()
-            .map(|bpg| (bpg.operator_info(false), bpg.access_object())),
+        PhysicalKind::BatchPointGet => any.downcast_ref::<BatchPointGetPlan>().map(|bpg| {
+            (
+                bpg.operator_info(false, &explain_ctx.vars.enable_redact_log),
+                bpg.access_object(),
+            )
+        }),
         PhysicalKind::TableScan => any.downcast_ref::<PhysicalTableScan>().map(|ts| {
             (
                 table_scan_operator_info(ts, explain_ctx, false),
