@@ -5309,8 +5309,8 @@ fn is_incorrect_identifier_name(name: &str) -> bool {
 fn position_expr(e: Expr) -> Expr {
     match e {
         Expr::Value(v) => match v.datum {
-            Datum::Int(i) => Expr::Position(i),
-            Datum::Bool(b) => Expr::Position(b as i64),
+            Datum::Int(i) => Expr::Position(Box::new(PositionExpr::new(i))),
+            Datum::Bool(b) => Expr::Position(Box::new(PositionExpr::new(b as i64))),
             _ => Expr::Value(v),
         },
         e => e,

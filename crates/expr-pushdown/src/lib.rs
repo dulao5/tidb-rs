@@ -14,6 +14,7 @@
 pub mod aggregation;
 pub mod distsql_builtin;
 pub mod expr_to_pb;
+pub mod grouping_sets;
 pub mod infer_pushdown;
 pub mod tipb_sig;
 

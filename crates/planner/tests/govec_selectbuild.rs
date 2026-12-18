@@ -37,9 +37,10 @@ use tidb_parser::{ParseOptions, parse};
 use tidb_planner::arena::with_detached;
 use tidb_planner::base as pbase;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
+use tidb_planner::core::plan_cache_utils::extract_and_sort_param_markers;
 use tidb_planner::core::planbuilder::new_plan_builder;
 use tidb_planner::core::preprocess::{
-    InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
+    InfoSchemaHandle, PreprocessorReturn, in_prepare, preprocess, with_preprocessor_return,
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::hint::hint::{PreferHashAgg, PreferStreamAgg};
@@ -520,10 +521,26 @@ fn warns(vars: &SessionVars, h: &StaticWarnHandler) -> Vec<Value> {
     w
 }
 
+/// An EXECUTE parameter of a `ps` record (tracker `sbParam`): a JSON integer (int64), a
+/// float, a string (utf8mb4_bin) or null.
+fn param_datum(v: &Value) -> tidb_types::datum::Datum {
+    use tidb_types::datum::{Datum, new_collation_string_datum, new_float64_datum, new_int_datum};
+    match v {
+        Value::Null => Datum::default(),
+        Value::String(s) => new_collation_string_datum(s.as_bytes(), "utf8mb4_bin"),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => new_int_datum(i),
+            None => new_float64_datum(n.as_f64().unwrap()),
+        },
+        other => panic!("unsupported parameter {other}"),
+    }
+}
+
 fn new_expr_ctx(
     mode: i64,
     wh: &Arc<StaticWarnHandler>,
     user_vars: Arc<tidb_sessionctx::variable::uservars::UserVars>,
+    params: &[tidb_types::datum::Datum],
 ) -> tidb_sessionctx::exprctx::ExprContextRef {
     let static_sv = Arc::new(tidb_sessionctx::expropt::StaticExprSessionVars::new(
         Arc::clone(&user_vars),
@@ -541,9 +558,15 @@ fn new_expr_ctx(
         es::with_optional_property(vec![Arc::new(
             tidb_sessionctx::expropt::new_session_vars_provider(static_sv),
         )]),
+        es::with_param_list(params),
     ]);
     es::new_expr_context(vec![
         es::with_eval_ctx(ev),
+        // core.MockContext's statement context: the plan cache is not in use (a parameter
+        // marker's constant holds its value, not a reference to the parameter).
+        es::with_plan_cache_tracker(Arc::new(tidb_base::contextutil::new_plan_cache_tracker(
+            None,
+        ))),
         es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
         es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
     ])
@@ -565,17 +588,32 @@ fn run(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     vars.sql_mode = mode;
     vars.remove_orderby_in_subquery = !opts["keep_order"].as_bool().unwrap();
     let is = InfoSchemaHandle(Arc::clone(tables) as Arc<dyn InfoSchemaLookup>);
+    // A prepared statement (`ps`): the markers are numbered by position; with `params` it
+    // is built as EXECUTE builds it (the values in the expression context, which the Rust
+    // markers read by order, and InPreparedPlanBuilding).
+    let ps = opts["ps"].as_bool().unwrap_or(false);
+    let params: Vec<_> = opts["params"]
+        .as_array()
+        .map(|a| a.iter().map(param_datum).collect())
+        .unwrap_or_default();
+    if ps {
+        extract_and_sort_param_markers(&stmt).unwrap();
+    }
+    if !params.is_empty() {
+        vars.stmt_ctx_mut().in_prepared_plan_building = true;
+    }
 
     let resolve_ctx = {
         let mut node = new_node_w(&mut stmt);
-        let (_, res) = preprocess(
-            &mut vars,
-            &mut node,
+        let mut pp_opts: Vec<tidb_planner::core::preprocess::PreprocessOpt> =
             vec![with_preprocessor_return(PreprocessorReturn {
                 info_schema: Some(is.clone()),
                 ..Default::default()
-            })],
-        );
+            })];
+        if ps {
+            pp_opts.push(Box::new(in_prepare));
+        }
+        let (_, res) = preprocess(&mut vars, &mut node, pp_opts);
         if let Err(e) = res {
             if let Some(b) = blocked_by(&e) {
                 return Outcome::Blocked(b.to_string());
@@ -594,7 +632,7 @@ fn run(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars), &params);
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -725,7 +763,7 @@ fn run_aggop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars), &[]);
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
@@ -1073,7 +1111,7 @@ fn run_winop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars), &[]);
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
@@ -1435,7 +1473,7 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
-    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars));
+    let expr_ctx = new_expr_ctx(mode, &wh, Arc::clone(&vars.state.user_vars), &[]);
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     ctx.client = Some(Arc::new(MockClient));
@@ -1628,8 +1666,11 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// and the 2 comment-style optimizer hint statements that build since planner hint wiring
 /// (D13.3), and the 2 IN-subquery statements that build since subquery rewriting (D09.6 PR 2a),
 /// and the 2 `SELECT @x := 1 FROM t2` statements that build since user variables (`SetVar`) are
-/// ported, and the 2 `ANY_VALUE` statements that build since D08.9 `MISC2a` is ported.
-const EXPECTED_R29_NORMALIZED: usize = 2565;
+/// ported, and the 2 `ANY_VALUE` statements that build since D08.9 `MISC2a` is ported, and the
+/// 79 prepared-statement records (`sys/ps`: `ORDER BY ?`, `GROUP BY ?`,
+/// `GROUP_CONCAT(... ORDER BY ?)` and window `ORDER BY ?`) that build since the parameterized
+/// position (`ast.PositionExpr.P`, D02.2) is ported.
+const EXPECTED_R29_NORMALIZED: usize = 2644;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {
