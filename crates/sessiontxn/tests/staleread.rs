@@ -16,10 +16,10 @@ use tidb_parser::ast::{AsOfClause, Expr, TableName};
 use tidb_sessionctx::variable::session_state::{TxnInfoSchema, TxnReadTS};
 use tidb_sessiontxn::sctx::{InfoSchemaRef, ReadTsSource};
 use tidb_sessiontxn::staleread::{
-    Processor, StaleReadInputs, StalenessTSEvaluator, assert_stmt_staleness,
-    calculate_as_of_ts_expr, calculate_ts_with_read_staleness, get_external_timestamp,
-    get_ts_from_external_ts, new_stale_read_processor, new_staleness_txn_context_provider,
-    parse_and_validate_as_of,
+    Processor, ProcessorCalls, ProcessorSite, StaleReadInputs, StalenessTSEvaluator,
+    assert_stmt_staleness, calculate_as_of_ts_expr, calculate_ts_with_read_staleness,
+    get_external_timestamp, get_ts_from_external_ts, new_stale_read_processor,
+    new_staleness_txn_context_provider, parse_and_validate_as_of, prefetch_stale_read_inputs,
 };
 use tidb_sessiontxn::{EnterNewTxnType, StmtErrorAction, StmtErrorHandlePoint, TxnContextProvider};
 use tidb_types::datum::{Datum, new_string_datum};
@@ -220,9 +220,9 @@ fn processor_select_table_as_of() {
     let t3 = table(true);
     let is = new_is();
     let mut inputs = StaleReadInputs::default();
-    inputs.set_as_of(0, t1.as_of.as_deref().unwrap(), Ok(100), vec![]);
-    inputs.set_as_of(1, t2.as_of.as_deref().unwrap(), Ok(100), vec![]);
-    inputs.set_as_of(2, t3.as_of.as_deref().unwrap(), Ok(101), vec![]);
+    inputs.set_as_of(0, &t1, Ok(100), vec![]);
+    inputs.set_as_of(1, &t2, Ok(100), vec![]);
+    inputs.set_as_of(2, &t3, Ok(101), vec![]);
     inputs.set_info_schema(100, Ok(is.clone()));
     let mut p = new_stale_read_processor(inputs);
     p.on_select_table(&mut s.vars, &t1).unwrap();
@@ -242,7 +242,7 @@ fn processor_select_table_as_of() {
     );
 
     let mut inputs = StaleReadInputs::default();
-    inputs.set_as_of(0, t1.as_of.as_deref().unwrap(), Ok(100), vec![]);
+    inputs.set_as_of(0, &t1, Ok(100), vec![]);
     inputs.set_info_schema(100, Ok(is));
     let mut p = new_stale_read_processor(inputs);
     p.on_select_table(&mut s.vars, &t1).unwrap();
@@ -267,11 +267,11 @@ fn processor_as_of_error_and_warnings_on_consumption() {
     let mut inputs = StaleReadInputs::default();
     inputs.set_as_of(
         0,
-        t1.as_of.as_deref().unwrap(),
+        &t1,
         Err(tidb_base::Error::plain("mock error")),
         vec![w("first")],
     );
-    inputs.set_as_of(1, t2.as_of.as_deref().unwrap(), Ok(100), vec![w("second")]);
+    inputs.set_as_of(1, &t2, Ok(100), vec![w("second")]);
     let mut p = new_stale_read_processor(inputs);
     let err = p.on_select_table(&mut s.vars, &t1).unwrap_err();
     assert_eq!(err.to_string(), "mock error");
@@ -294,14 +294,14 @@ fn processor_missing_input_is_internal_error() {
     // An entry recorded for another clause node.
     let other = table(true);
     let mut inputs = StaleReadInputs::default();
-    inputs.set_as_of(0, other.as_of.as_deref().unwrap(), Ok(100), vec![]);
+    inputs.set_as_of(0, &other, Ok(100), vec![]);
     let mut p = new_stale_read_processor(inputs);
     let err = p.on_select_table(&mut s.vars, &t1).unwrap_err();
     assert!(ErrInternal.equal(&err), "{err}");
 
     // The InfoSchema at the ts was not loaded.
     let mut inputs = StaleReadInputs::default();
-    inputs.set_as_of(0, t1.as_of.as_deref().unwrap(), Ok(100), vec![]);
+    inputs.set_as_of(0, &t1, Ok(100), vec![]);
     let mut p = new_stale_read_processor(inputs);
     let err = p.on_select_table(&mut s.vars, &t1).unwrap_err();
     assert!(ErrInternal.equal(&err), "{err}");
@@ -315,7 +315,7 @@ fn processor_txn_read_ts() {
     let t1 = table(true);
     s.vars.state.txn_read_ts = Some(TxnReadTS::new(200));
     let mut inputs = StaleReadInputs::default();
-    inputs.set_as_of(0, t1.as_of.as_deref().unwrap(), Ok(100), vec![]);
+    inputs.set_as_of(0, &t1, Ok(100), vec![]);
     let mut p = new_stale_read_processor(inputs);
     let err = p.on_select_table(&mut s.vars, &t1).unwrap_err();
     assert_eq!(
@@ -343,11 +343,12 @@ fn processor_txn_read_ts() {
 fn processor_read_staleness_and_external_ts() {
     let mut s = MockSession::new();
     s.vars.read_staleness = -5_000_000_000;
+    let t = table(false);
     let mut inputs = StaleReadInputs::default();
-    inputs.set_read_staleness_ts(Ok(300));
+    inputs.set_read_staleness_ts(ProcessorSite::table(0, &t), Ok(300), vec![]);
     inputs.set_info_schema(300, Ok(new_is()));
     let mut p = new_stale_read_processor(inputs);
-    p.on_select_table(&mut s.vars, &table(false)).unwrap();
+    p.on_select_table(&mut s.vars, &t).unwrap();
     assert_eq!(p.get_staleness_read_ts(), 300);
     assert_eq!(
         p.get_staleness_ts_evaluator_for_prepare(),
@@ -357,30 +358,29 @@ fn processor_read_staleness_and_external_ts() {
     let mut s = MockSession::new();
     s.vars.enable_external_ts_read = true;
     let mut inputs = StaleReadInputs::default();
-    inputs.set_external_ts(Ok(400));
+    inputs.set_external_ts(ProcessorSite::table(0, &t), Ok(400));
     inputs.set_info_schema(400, Ok(new_is()));
     let mut p = new_stale_read_processor(inputs);
-    p.on_select_table(&mut s.vars, &table(false)).unwrap();
+    p.on_select_table(&mut s.vars, &t).unwrap();
     assert_eq!(p.get_staleness_read_ts(), 400);
     assert_eq!(p.get_staleness_ts_evaluator_for_prepare(), None);
 
     let mut inputs = StaleReadInputs::default();
-    inputs.set_external_ts(Err(tidb_base::dbterror::plannererrors::ErrAsOf
-        .fast_gen_with_cause(tidb_base::go_args!["pd down"])));
+    inputs.set_external_ts(
+        ProcessorSite::table(0, &t),
+        Err(tidb_base::dbterror::plannererrors::ErrAsOf
+            .fast_gen_with_cause(tidb_base::go_args!["pd down"])),
+    );
     let mut p = new_stale_read_processor(inputs);
-    let err = p.on_select_table(&mut s.vars, &table(false)).unwrap_err();
+    let err = p.on_select_table(&mut s.vars, &t).unwrap_err();
     assert_eq!(
         err.to_string(),
         "[planner:8135]invalid as of timestamp: [planner:8135]invalid as of timestamp: pd down"
     );
-    // The processor is not evaluated after the error: the next table name reads the same
-    // statement-level value again, as Go calls GetExternalTimestamp again (found by the govec
-    // `processor` op).
+    // Go's preprocessor stops walking at the error (`p.err`), so there is no next
+    // `OnSelectTable`: the value was taken, and a call Go never makes finds nothing.
     let err = p.on_select_table(&mut s.vars, &table(false)).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "[planner:8135]invalid as of timestamp: [planner:8135]invalid as of timestamp: pd down"
-    );
+    assert!(ErrInternal.equal(&err), "{err}");
 }
 
 /// `OnExecutePreparedStmt`: the prepared evaluator's result is the stmt ts (and keeps no
@@ -389,7 +389,7 @@ fn processor_read_staleness_and_external_ts() {
 fn processor_execute_prepared_stmt() {
     let mut s = MockSession::new();
     let mut inputs = StaleReadInputs::default();
-    inputs.set_prepared_ts(Ok(500));
+    inputs.set_prepared_ts(Ok(500), vec![]);
     inputs.set_info_schema(500, Ok(new_is()));
     let mut p = new_stale_read_processor(inputs);
     let ev = StalenessTSEvaluator::Constant(500);
@@ -405,7 +405,7 @@ fn processor_execute_prepared_stmt() {
     assert_eq!(err.to_string(), "already evaluated");
 
     let mut inputs = StaleReadInputs::default();
-    inputs.set_prepared_ts(Err(tidb_base::Error::plain("mock error")));
+    inputs.set_prepared_ts(Err(tidb_base::Error::plain("mock error")), vec![]);
     let mut p = new_stale_read_processor(inputs);
     let err = p
         .on_execute_prepared_stmt(&mut s.vars, Some(&ev))
@@ -477,6 +477,303 @@ fn evaluators_evaluate() {
         TS_123
     );
     let err = block_on(ev.evaluate(&ctx(), &mut s, None)).unwrap_err();
+    assert!(ErrInternal.equal(&err), "{err}");
+}
+
+// ---------------------------------------------------------------- the prefetch (spec §2.7)
+
+/// `SELECT * FROM t [AS OF TIMESTAMP '<lit>']`'s table name (the mock evaluates a string
+/// literal to itself).
+fn lit_table(lit: &str) -> TableName {
+    let mut sql = "SELECT * FROM t".to_owned();
+    if !lit.is_empty() {
+        sql += &format!(" AS OF TIMESTAMP '{lit}'");
+    }
+    let tidb_parser::ast::Stmt::Select(sel) = tidb_parser::parse(&sql, &Default::default())
+        .unwrap()
+        .stmts
+        .remove(0)
+    else {
+        unreachable!()
+    };
+    let Some(tidb_parser::ast::ResultSetNode::TableSource(ts)) = sel.from.unwrap().table_refs.left
+    else {
+        unreachable!()
+    };
+    let tidb_parser::ast::ResultSetNode::TableName(tn) = ts.source else {
+        unreachable!()
+    };
+    *tn
+}
+
+const LIT_123: &str = "2021-04-27 12:00:00.123";
+const LIT_124: &str = "2021-04-27 12:00:00.124";
+
+fn warning_texts(s: &MockSession) -> Vec<String> {
+    s.vars
+        .stmt_ctx()
+        .get_warnings()
+        .iter()
+        .map(|w| w.err.to_string())
+        .collect()
+}
+
+/// One `Preprocess` run: the prefetch over the table names the walk visits, then the
+/// processor's `OnSelectTable` calls on the same nodes, stopping at the first error as the
+/// preprocessor does. Returns the processor and the error.
+fn select(
+    s: &mut MockSession,
+    tables: &[&TableName],
+) -> (
+    tidb_sessiontxn::staleread::StaleReadProcessor,
+    Option<String>,
+) {
+    let inputs = block_on(prefetch_stale_read_inputs(
+        &ctx(),
+        s,
+        ProcessorCalls::SelectTables(tables.to_vec()),
+    ));
+    let mut p = new_stale_read_processor(inputs);
+    for tn in tables {
+        if let Err(err) = p.on_select_table(&mut s.vars, tn) {
+            return (p, Some(err.to_string()));
+        }
+    }
+    (p, None)
+}
+
+/// The `AS OF` clauses are evaluated in walk order and only up to where Go stops: the first
+/// ts different from the evaluated one ("can not set different time in the as of"). Each
+/// evaluation's warnings reach the statement when the processor takes it, in Go's order; the
+/// table Go never reaches is not evaluated and adds no warning.
+#[test]
+fn prefetch_as_of_in_walk_order_stops_where_go_stops() {
+    let mut s = utc_session();
+    s.eval_warning = true;
+    let (t1, t2, t3, t4) = (
+        lit_table(LIT_123),
+        lit_table(LIT_123),
+        lit_table(LIT_124),
+        lit_table("2021-04-27 12:00:00.125"),
+    );
+    let (p, err) = select(&mut s, &[&t1, &t2, &t3, &t4]);
+    assert_eq!(
+        err.as_deref(),
+        Some("[planner:8135]can not set different time in the as of")
+    );
+    assert_eq!(
+        *s.eval_log.lock(),
+        vec![
+            format!("as of {LIT_123}"),
+            format!("as of {LIT_123}"),
+            format!("as of {LIT_124}"),
+        ]
+    );
+    assert_eq!(
+        warning_texts(&s),
+        vec![
+            format!("evaluated {LIT_123}"),
+            format!("evaluated {LIT_123}"),
+            format!("evaluated {LIT_124}"),
+        ]
+    );
+    assert_eq!(p.get_staleness_read_ts(), TS_123);
+    assert_eq!(*s.snapshot_is_requests.lock(), vec![TS_123]);
+
+    // An evaluation error stops the walk: nothing after it is evaluated.
+    let mut s = utc_session();
+    s.oracle.current_ts.store(TS_123 - 1, SeqCst);
+    let (p, err) = select(&mut s, &[&t1, &t2]);
+    assert_eq!(
+        err.unwrap(),
+        format!(
+            "cannot set read timestamp to a future time, readTS: {TS_123}, currentTS: {}",
+            TS_123 - 1
+        )
+    );
+    assert_eq!(*s.eval_log.lock(), vec![format!("as of {LIT_123}")]);
+    assert!(!p.is_staleness());
+}
+
+/// `tidb_read_staleness` is evaluated where Go evaluates it: at the first `OnSelectTable`
+/// outside a transaction when that table has no `AS OF` and no `tx_read_ts` is set, before
+/// a later table's `AS OF`. Not at all when the first table has `AS OF`, or `tx_read_ts`
+/// is set (the statement time is then never read for it).
+#[test]
+fn prefetch_read_staleness_where_go_evaluates_it() {
+    let now_ms: i64 = 1619524800123;
+    let session = || {
+        let mut s = utc_session();
+        s.vars.read_staleness = -5_000_000_000;
+        s.stmt_now = tidb_base::gostd::time::unix(now_ms / 1000, (now_ms % 1000) * 1_000_000);
+        s.store
+            .min_safe_ts
+            .store(((now_ms - 10_000) as u64) << 18, SeqCst);
+        s
+    };
+    let stale_ts = ((now_ms - 5_000) as u64) << 18;
+
+    // A table without AS OF first: read staleness at it, then the AS OF of the second
+    // table (a different ts: Go's error).
+    let mut s = session();
+    let (plain, as_of) = (lit_table(""), lit_table(LIT_123));
+    let (p, err) = select(&mut s, &[&plain, &as_of]);
+    assert_eq!(
+        err.as_deref(),
+        Some("[planner:8135]can not set different time in the as of")
+    );
+    let log = s.eval_log.lock().clone();
+    let first_as_of = log.iter().position(|e| e.starts_with("as of")).unwrap();
+    assert!(
+        first_as_of > 0 && log[..first_as_of].iter().all(|e| e == "now"),
+        "{log:?}"
+    );
+    assert_eq!(log.len(), first_as_of + 1, "{log:?}");
+    assert_eq!(p.get_staleness_read_ts(), stale_ts);
+    assert_eq!(
+        p.get_staleness_ts_evaluator_for_prepare(),
+        Some(StalenessTSEvaluator::ReadStaleness(-5_000_000_000))
+    );
+
+    // AS OF on the first table: read staleness is never evaluated.
+    let mut s = session();
+    let (t1, t2) = (lit_table(LIT_123), lit_table(LIT_123));
+    let (p, err) = select(&mut s, &[&t1, &t2]);
+    assert_eq!(err, None);
+    assert_eq!(
+        *s.eval_log.lock(),
+        vec![format!("as of {LIT_123}"), format!("as of {LIT_123}")]
+    );
+    assert_eq!(p.get_staleness_read_ts(), TS_123);
+
+    // tx_read_ts set: it wins, read staleness is never evaluated; the prefetch does not use
+    // tx_read_ts, the processor does.
+    let mut s = session();
+    s.vars.state.txn_read_ts = Some(TxnReadTS::new(200));
+    let plain = lit_table("");
+    let (p, err) = select(&mut s, &[&plain]);
+    assert_eq!(err, None);
+    assert!(s.eval_log.lock().is_empty());
+    assert_eq!(p.get_staleness_read_ts(), 200);
+    assert!(s.vars.state.txn_read_ts.as_ref().unwrap().used());
+
+    // In a transaction nothing is evaluated.
+    let mut s = session();
+    s.vars.set_in_txn(true);
+    let (as_of, plain) = (lit_table(LIT_123), lit_table(""));
+    let (_, err) = select(&mut s, &[&plain, &as_of]);
+    assert_eq!(
+        err.as_deref(),
+        Some("[planner:8135]invalid as of timestamp: as of timestamp can't be set in transaction.")
+    );
+    assert!(s.eval_log.lock().is_empty());
+}
+
+/// `EXECUTE`: the prepared evaluator is evaluated only outside a transaction (inside one
+/// Go returns 8135 without calling it), and its warnings reach the statement when the
+/// processor takes the value.
+#[test]
+fn prefetch_execute_evaluator_and_its_warnings() {
+    let as_of = lit_table(LIT_123);
+    let execute = |s: &mut MockSession| {
+        let ev = StalenessTSEvaluator::AsOf { table_ordinal: 0 };
+        let inputs = block_on(prefetch_stale_read_inputs(
+            &ctx(),
+            s,
+            ProcessorCalls::ExecutePrepared {
+                evaluator: Some(ev.clone()),
+                as_of: as_of.as_of.as_deref(),
+            },
+        ));
+        let warnings_before_processor = warning_texts(s);
+        let mut p = new_stale_read_processor(inputs);
+        let r = p.on_execute_prepared_stmt(&mut s.vars, Some(&ev));
+        (p, r, warnings_before_processor)
+    };
+
+    let mut s = utc_session();
+    s.eval_warning = true;
+    let (p, r, before) = execute(&mut s);
+    r.unwrap();
+    assert!(
+        before.is_empty(),
+        "warnings wait for the processor: {before:?}"
+    );
+    assert_eq!(warning_texts(&s), vec![format!("evaluated {LIT_123}")]);
+    assert_eq!(*s.eval_log.lock(), vec![format!("as of {LIT_123}")]);
+    assert_eq!(p.get_staleness_read_ts(), TS_123);
+
+    let mut s = utc_session();
+    s.eval_warning = true;
+    s.vars.set_in_txn(true);
+    let (_, r, _) = execute(&mut s);
+    assert_eq!(
+        r.unwrap_err().to_string(),
+        "[planner:8135]invalid as of timestamp: as of timestamp can't be set in transaction."
+    );
+    assert!(s.eval_log.lock().is_empty());
+    assert!(warning_texts(&s).is_empty());
+}
+
+/// The processor checks the node the value was evaluated for: a prefetch over a copy of
+/// the AST (an equal tree, not the nodes the preprocessor walks) is an internal error, for an
+/// `AS OF` and for a session source evaluated at a table name.
+#[test]
+fn prefetch_over_a_copy_of_the_ast_is_an_internal_error() {
+    let mut s = utc_session();
+    let t = lit_table(LIT_123);
+    let copy = lit_table(LIT_123);
+    let inputs = block_on(prefetch_stale_read_inputs(
+        &ctx(),
+        &mut s,
+        ProcessorCalls::SelectTables(vec![&copy]),
+    ));
+    let mut p = new_stale_read_processor(inputs);
+    let err = p.on_select_table(&mut s.vars, &t).unwrap_err();
+    assert!(ErrInternal.equal(&err), "{err}");
+
+    let mut s = utc_session();
+    s.vars.read_staleness = -5_000_000_000;
+    let t = lit_table("");
+    let copy = lit_table("");
+    let inputs = block_on(prefetch_stale_read_inputs(
+        &ctx(),
+        &mut s,
+        ProcessorCalls::SelectTables(vec![&copy]),
+    ));
+    let mut p = new_stale_read_processor(inputs);
+    let err = p.on_select_table(&mut s.vars, &t).unwrap_err();
+    assert!(ErrInternal.equal(&err), "{err}");
+}
+
+/// Every `Preprocess` run has its own processor and prefetch (Go: `NewStaleReadProcessor`
+/// per `Preprocess`): `PREPARE`, and `EXECUTE` after a schema change re-preprocessing the
+/// prepared AST in place (`planCachePreprocess`), each evaluate the `AS OF` again over the
+/// same nodes; the values of one run are taken by it and cannot serve the next.
+#[test]
+fn prefetch_per_preprocess_run_over_the_same_ast() {
+    let mut s = utc_session();
+    let prepared = lit_table(LIT_123);
+    // PREPARE.
+    let (p, err) = select(&mut s, &[&prepared]);
+    assert_eq!(err, None);
+    assert_eq!(p.get_staleness_read_ts(), TS_123);
+    // EXECUTE after a schema change: the same AST, preprocessed again.
+    let inputs = block_on(prefetch_stale_read_inputs(
+        &ctx(),
+        &mut s,
+        ProcessorCalls::SelectTables(vec![&prepared]),
+    ));
+    let mut p = new_stale_read_processor(inputs);
+    p.on_select_table(&mut s.vars, &prepared).unwrap();
+    assert_eq!(p.get_staleness_read_ts(), TS_123);
+    assert_eq!(
+        *s.eval_log.lock(),
+        vec![format!("as of {LIT_123}"), format!("as of {LIT_123}")]
+    );
+    // A second processor without its own prefetch finds nothing.
+    let mut p2 = new_stale_read_processor(StaleReadInputs::default());
+    let err = p2.on_select_table(&mut s.vars, &prepared).unwrap_err();
     assert!(ErrInternal.equal(&err), "{err}");
 }
 
