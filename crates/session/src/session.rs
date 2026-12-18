@@ -3296,9 +3296,6 @@ impl SessionContext for SubquerySessionCtx<'_> {
     fn get_ddl_owner_fn(&self) -> Option<tidb_executor::table_reader::GetDDLOwnerFn> {
         self.shared.ddl_owner_fn.as_ref().map(Arc::clone)
     }
-    fn get_store(&self) -> Option<Arc<dyn Storage>> {
-        Some(Arc::clone(&self.shared.store))
-    }
     fn fetch_runaway_watches(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
