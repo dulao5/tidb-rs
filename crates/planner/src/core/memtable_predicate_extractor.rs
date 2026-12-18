@@ -16,11 +16,14 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::gostd::time::{self as gotime, Location};
+use tidb_base::mysql;
 use tidb_expr_pushdown::tipb_sig;
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::{Column, Expr, ExprRef, ScalarFunction, Schema};
 use tidb_types::datum::Datum;
 use tidb_types::field_name::FieldName;
+use tidb_types::field_type::new_field_type;
 
 use crate::base::PhysicalPlan;
 use crate::core::util::extract_string_from_string_set;
@@ -584,6 +587,115 @@ impl ExtractHelper {
         }
     }
 
+    /// `extractHelper.getTimeFunctionName` (`memtable_predicate_extractor.go:490-505`).
+    // go: extractHelper.getTimeFunctionName L1
+    pub fn get_time_function_name(&self, f: &ScalarFunction) -> String {
+        match f.function.pb_code() {
+            tipb_sig::GTTime => ast::GT.to_owned(),
+            tipb_sig::GETime => ast::GE.to_owned(),
+            tipb_sig::LTTime => ast::LT.to_owned(),
+            tipb_sig::LETime => ast::LE.to_owned(),
+            tipb_sig::EQTime => ast::EQ.to_owned(),
+            _ => f.func_name.l.clone(),
+        }
+    }
+
+    /// `extractHelper.extractTimeRange` (`memtable_predicate_extractor.go:531-618`).
+    ///
+    /// Returns `(remained, start_time_ns, end_time_ns)`.
+    // go: extractHelper.extractTimeRange L1
+    pub fn extract_time_range(
+        &self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+        extract_col_name: &str,
+        timezone: &Arc<Location>,
+    ) -> (Vec<ExprRef>, i64, i64) {
+        let mut start_time: i64 = 0;
+        let mut end_time: i64 = 0;
+        let extract_cols = self.find_column(schema, names, extract_col_name);
+        if extract_cols.is_empty() {
+            return (predicates, start_time, end_time);
+        }
+        let mut remained = Vec::with_capacity(predicates.len());
+        let type_ctx = ctx.vars.stmt_ctx().type_ctx();
+        let mut time_type = new_field_type(mysql::TypeDatetime);
+        time_type.set_decimal(6);
+
+        for expr in predicates {
+            let Some(f) = as_scalar_function(&expr) else {
+                remained.push(expr);
+                continue;
+            };
+            let fn_name = self.get_time_function_name(f);
+            let (col_name, mut datums) = match fn_name.as_str() {
+                ast::GT | ast::GE | ast::LT | ast::LE | ast::EQ => {
+                    self.extract_col_binary_op_cons_expr(ctx, &extract_cols, f)
+                }
+                _ => (String::new(), Vec::new()),
+            };
+            if col_name == extract_col_name && !datums.is_empty() {
+                let (time_datum, conv_res) = datums[0].convert_to(&type_ctx, &time_type);
+                if conv_res.is_err() || time_datum.is_null() {
+                    remained.push(expr);
+                    continue;
+                }
+                let mt = time_datum.get_mysql_time();
+                let go_t = gotime::date(
+                    mt.year() as i64,
+                    mt.month() as i64,
+                    mt.day() as i64,
+                    mt.hour() as i64,
+                    mt.minute() as i64,
+                    mt.second() as i64,
+                    (mt.microsecond() as i64) * 1000,
+                    timezone,
+                );
+                let timestamp = go_t
+                    .unix()
+                    .saturating_mul(gotime::SECOND)
+                    .saturating_add(go_t.nanosecond());
+                match fn_name.as_str() {
+                    ast::EQ => {
+                        start_time = start_time.max(timestamp);
+                        if end_time == 0 {
+                            end_time = timestamp;
+                        } else {
+                            end_time = end_time.min(timestamp);
+                        }
+                    }
+                    ast::GT => {
+                        start_time = start_time.max(timestamp.saturating_add(gotime::MILLISECOND));
+                    }
+                    ast::GE => {
+                        start_time = start_time.max(timestamp);
+                    }
+                    ast::LT => {
+                        let bound = timestamp.saturating_sub(gotime::MILLISECOND);
+                        if end_time == 0 {
+                            end_time = bound;
+                        } else {
+                            end_time = end_time.min(bound);
+                        }
+                    }
+                    ast::LE => {
+                        if end_time == 0 {
+                            end_time = timestamp;
+                        } else {
+                            end_time = end_time.min(timestamp);
+                        }
+                    }
+                    _ => remained.push(expr),
+                }
+            } else {
+                remained.push(expr);
+            }
+        }
+        (remained, start_time, end_time)
+    }
+
     /// The comparisons `extractTimeRange` would take for `col_name` (`col op constant`, `op`
     /// one of `>`, `>=`, `<`, `<=`, `=`), without converting the constant.
     // glue: boundary of extractHelper.extractTimeRange (its datetime conversion is not ported)
@@ -887,6 +999,157 @@ impl MemTablePredicateExtractor for ClusterTableExtractor {
             ));
         }
         // remove the last ", " in the message info
+        if r.len() > 2 {
+            r.truncate(r.len() - 2);
+        }
+        r
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Formats a Unix millisecond timestamp using Go `util.MetricTableTimeFormat`
+/// (`"2006-01-02 15:04:05.999"`, omitting trailing fractional zeros and decimal point).
+// glue: Go util.MetricTableTimeFormat formatter for ClusterLogTableExtractor.ExplainInfo
+fn format_metric_table_time_ms(ms: i64, tz: &Arc<Location>) -> String {
+    let sec = ms.div_euclid(1000);
+    let sub_ms = ms.rem_euclid(1000);
+    let t = gotime::unix(sec, sub_ms * gotime::MILLISECOND).in_loc(tz);
+    let (y, m, d) = t.date();
+    let (h, min, s) = t.clock();
+    if sub_ms == 0 {
+        format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}")
+    } else {
+        let frac = format!("{sub_ms:03}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{trimmed}")
+    }
+}
+
+/// `ClusterLogTableExtractor` (`memtable_predicate_extractor.go:756-857`).
+#[derive(Clone, Debug, Default)]
+pub struct ClusterLogTableExtractor {
+    pub helper: ExtractHelper,
+    pub skip_request: bool,
+    pub node_types: BTreeSet<String>,
+    pub instances: BTreeSet<String>,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub patterns: Vec<String>,
+    pub log_levels: BTreeSet<String>,
+    explain_tz: Option<Arc<Location>>,
+}
+
+impl MemTablePredicateExtractor for ClusterLogTableExtractor {
+    /// `ClusterLogTableExtractor.Extract` (`memtable_predicate_extractor.go:789-823`).
+    // go: ClusterLogTableExtractor.Extract L1
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        self.explain_tz = Some(ctx.vars.stmt_ctx().time_zone());
+
+        let (remained, type_skip, node_types) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "type", true);
+        let (remained, addr_skip, instances) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "instance", false);
+        let (remained, level_skip, log_levels) = self
+            .helper
+            .extract_col(ctx, schema, names, remained, "level", true);
+        self.skip_request = type_skip || addr_skip || level_skip;
+        self.node_types = node_types
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.instances = instances
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        self.log_levels = log_levels
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        // Go line 806 uses `time.Local` when parsing `time` predicates for `CLUSTER_LOG`.
+        let local_tz = gotime::local();
+        let (remained, start_ns, end_ns) = self
+            .helper
+            .extract_time_range(ctx, schema, names, remained, "time", &local_tz);
+        let start_ms = start_ns / gotime::MILLISECOND;
+        let end_ms = end_ns / gotime::MILLISECOND;
+        self.start_time = start_ms;
+        self.end_time = end_ms;
+        if start_ms != 0 && end_ms != 0 {
+            self.skip_request = start_ms > end_ms;
+        }
+        if self.skip_request {
+            return Ok(Vec::new());
+        }
+
+        let (remained, patterns) = self
+            .helper
+            .extract_like_pattern_col(ctx, schema, names, &remained, "message", false, true);
+        self.patterns = patterns
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect();
+        Ok(remained)
+    }
+
+    /// `ClusterLogTableExtractor.ExplainInfo` (`memtable_predicate_extractor.go:826-857`).
+    // go: ClusterLogTableExtractor.ExplainInfo L2 (uses StmtCtx time zone captured during Extract, N2)
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.skip_request {
+            return "skip_request: true".to_owned();
+        }
+        let tz = self.explain_tz.clone().unwrap_or_else(gotime::local);
+        let mut r = String::new();
+        if self.start_time > 0 {
+            r.push_str(&format!(
+                "start_time:{}, ",
+                format_metric_table_time_ms(self.start_time, &tz)
+            ));
+        }
+        if self.end_time > 0 {
+            r.push_str(&format!(
+                "end_time:{}, ",
+                format_metric_table_time_ms(self.end_time, &tz)
+            ));
+        }
+        if !self.node_types.is_empty() {
+            r.push_str(&format!(
+                "node_types:[{}], ",
+                extract_string_from_string_set(&self.node_types)
+            ));
+        }
+        if !self.instances.is_empty() {
+            r.push_str(&format!(
+                "instances:[{}], ",
+                extract_string_from_string_set(&self.instances)
+            ));
+        }
+        if !self.log_levels.is_empty() {
+            r.push_str(&format!(
+                "log_levels:[{}], ",
+                extract_string_from_string_set(&self.log_levels)
+            ));
+        }
         if r.len() > 2 {
             r.truncate(r.len() - 2);
         }
