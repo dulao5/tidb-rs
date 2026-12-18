@@ -18,10 +18,10 @@ tracker 豁免理由写 "D06.4 part 2"。
 
 - 分区表：`tables/partition.go` 全部（`newPartitionedTable` 在第 1 部分是只做检查的桩，见 spec §3）、`BuildPartitionTableScanFromInfos`
 - 缓存表：`tables/cache.go`、`tables/state_remote.go`（详细设计与分阶段切片见 [cached-table-spec.md](cached-table-spec.md)）：
-  - [ ] C1 核心状态机、无内部 SQL 会话的 `mysql.table_cache_meta` KV 承载、`ColumnarTableCache`、`ControlRuntime` 隔离接线、InfoSchema 生命周期与系统变量/指标同步
-  - [ ] C2 `get_cache_table`、`PointGet` / `BatchPointGet` 列存快路径、`WithReturnCommitTS` 契约与 `ReadFromTableCacheCounter`
-  - [ ] C3 `LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec` 缓存表范围与索引扫描、`IndexJoin` 内侧支持及全套 Go 对齐集成测试
-  - [ ] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试、热点调优与报告
+  - [ ] C1 读侧核心状态机（24 移植 + 11 写路径桩）、无内部 SQL 会话的 `mysql.table_cache_meta` KV 承载、`ImmutableKvCache`、`ControlRuntime` 隔离接线、InfoSchema 生命周期与系统变量/指标同步
+  - [ ] C2 `get_cache_table`、`CacheTableSnapshot`、`PointGet` / `BatchPointGet` 接线、`WithReturnCommitTS` 契约与 `ReadFromTableCacheCounter`
+  - [ ] C3 `LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec`（`memTableReader`/`memIndexReader`/`memIndexLookUpReader`）缓存表范围与索引扫描、`IndexJoin` 内侧支持及全套 Go 对齐集成测试
+  - [ ] C4 `#559` 对照 Go TiDB `v8.5.8` 性能基准测试与报告（未达目标再单独开列存缓存 spec）
 - 临时表：`temptable/*`、`TempTableFromMeta`（桩）、`TemporaryTable.*`、`Allocators` 的 `AllocatorContext`
 - 索引读取辅助函数（索引读取路径，D10.2 / D12.1 用）：`index.GenIndexKey`、`getIndexedValue`、`FetchValues`、`fetchIndexRow`、`NeedRestoredData`、`BuildRowcodecColInfoForIndexColumns`、`BuildFieldTypesForIndexColumns`、`TryAppendCommonHandleRowcodecColInfos`、`GenIndexValueFromIndex`
 - 部分索引条件（规划器用）：`ExtractColumnsFromCondition`、`DedupIndexColumns`、`extractColumnsFromExpr`
