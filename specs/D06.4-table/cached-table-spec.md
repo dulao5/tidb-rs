@@ -103,7 +103,13 @@ TiDB 缓存表的线性一致性依赖全集群共享系统表 `mysql.table_cach
 | 对 TiKV 写入 | 仅控制面乐观事务更新 `mysql.table_cache_meta` 的 `READ` 租约；用户 DML 仍严格路由 Go TiDB | 零写入（严格保持全局只读节点契约） |
 | 线性一致性 | 完整参与集群 `NONE/READ/INTEND/WRITE` 协议，与 Go TiDB 写节点强一致 | 每次直读 TiKV 快照，天然强一致 |
 | 读性能（`#559`） | 命中本地无锁有序 KV 缓存，零 TiKV RPC，可验证并达成 `#559` 目标 | 缓存表按普通表走 TiKV 读；热点小表慢于已缓存的 Go TiDB，无法单独达成 `#559` |
-| 其余模块（C1–C3） | 全部启用（`StateRemote` 读侧、`ImmutableKvCache`、`PointGet`/`BatchPointGet`/`UnionScan`） | 规划器 `UnionScan`、执行器读路径、InfoSchema 生命周期、桩清理全部复用；仅 `TryReadFromCache` 恒返回 `Miss` 且跳过 `UpdateLockForRead` |
+| 落地范围（遵守 Rule 11，不做运行时 A/B 开关） | 实施 §6「方案 A 计划（C1–C4）」全部模块 | 实施 §6「方案 B 计划（B1–B2）」：仅移植规划器 `UnionScan`、透传执行器与桩清理；所有仅服务缓存命中的租约/加载/`mem*Reader` 路径登记为受负责人裁定阻塞的桩 |
+
+**方案 A 与 TiKV / 同集群 Go TiDB 的交互事实（供负责人按宪章第九条决策）**：
+1. **写者悲观锁撞锁与锁解析**：Go 写节点（`lockForWriteOnce`，`state_remote.go:180`）以 `pessimistic=true` 执行 `SELECT ... FOR UPDATE` 持有 `mysql.table_cache_meta` 同一行键的悲观锁；本节点 `LockForRead` / `RenewReadLease` 使用 `client-rust` 乐观事务写同一键。当 `prewrite` 遇到写者的悲观锁时，由 `client-rust` 的锁解析与 backoff 处理：若写者锁仍有效则等待或返回可重试写冲突错误（`RenewReadLease` 对齐 `cache.go:288` 对可重试错静默忽略，`LockForRead` 记告警并本次不缓存）；若写者锁已过期则按标准 Percolator 语义解析回滚后推进，不破坏写者悲观锁语义。
+2. **提交协议（2PC vs Async Commit / 1PC）**：Go 内部会话按集群配置可能启用 async commit / 1PC；`ctrl_kv.begin_optimistic()`（`crates/poc/kv/src/lib.rs:1074`）使用标准 TiKV 2PC（未开启 `use_async_commit` / `try_one_pc`）。对 `mysql.table_cache_meta` 单键无二级索引事务而言，TiKV MVCC 锁机制对 2PC、1PC 与 async commit 完全互通，无正确性影响；仅在异步控制面（`ControlRuntime`）多一次 RTT，不在查询热路径上。
+3. **`mysql.*` 第二条写入路径与 CDC/BR 可见性**：本节点通过原始 KV（RowCodec v2）更新 `mysql.table_cache_meta`，虽与 Go SQL `UPDATE` 逐字节兼容（§2.3），但仍在集群中引入了第二条写入 `mysql.*` 系统表的路径；订阅 TiKV 变更日志的 TiCDC / BR 等组件同样会观测到本节点发出的租约行变更。
+4. **节点崩溃时的写延迟上界**：若持有 `READ` 租约的 `tidb-rs` 节点异常崩溃，Go 写节点在 `INTEND -> WRITE` 期间最多等待一个租约周期（`tidb_table_cache_lease`，最大 `<= 10s`）直至旧读租约过期，影响上界与崩溃的 Go TiDB 节点完全一致。
 
 ### 2.2 读侧租约状态机精确语义（方案 A，对齐 `state_remote.go`）
 
@@ -137,7 +143,7 @@ CREATE TABLE IF NOT EXISTS mysql.table_cache_meta (
    - `TableCacheMetaTxn`：`start_ts(&self) -> u64`、`load_meta_row(&mut self, tid: i64) -> Result<MetaRow, Error>`、`update_meta_row(&mut self, tid: i64, lock_type: CachedTableLockType, lease: u64, old_read_lease: u64) -> Result<(), Error>`、`commit(self) -> Result<(), Error>`、`rollback(self) -> Result<(), Error>`。
    - `TableCacheMetaStore`：`async fn begin_optimistic(&self) -> Result<Box<dyn TableCacheMetaTxn>, Error>` 及独立只读 `async fn load_meta_row(&self, tid: i64) -> Result<MetaRow, Error>`。
    - `TableSnapshotLoader`：`async fn scan_table_kv(&self, table_id: i64, ...) -> Result<(ImmutableKvCache, u64 /*start_ts*/), Error>`（走 `ctrl_kv` 只读快照，支持合作式 yield 与取消）。
-   - `TableCacheRuntime`：打包 `mode: TableCacheMode`（方案 A 启用 / 方案 B 禁用本地缓存）、`meta_store`、`loader`、`ctrl_handle: tokio::runtime::Handle`、`shutdown: CancellationToken`，经既有 `infoschema::builder::Factory` 注入 `table_from_meta` -> `cached_table.init(...)`。
+   - `TableCacheRuntime`：打包 `meta_store`、`loader`、`ctrl_handle: tokio::runtime::Handle`、`shutdown: CancellationToken`（仅方案 A 需要；方案 B 不实例化），经既有 `infoschema::builder::Factory` 注入 `table_from_meta` -> `cached_table.init(...)`。
 2. **`tidb-store` / `tidb-domain` / `poc-server` 实现 `TikvTableCacheMetaStore`（基于 `ctrl_kv`）**：
    - **绝不硬编码表/列 ID**：从最新 `InfoSchema::table_by_name("mysql", "table_cache_meta")` 动态获取 `TableInfo`（提取 `meta_tbl_id` 与小写列名 `lock_type`/`lease`/`oldreadlease` 的列 ID）。若该表缺失，返回明确错误，由 `update_lock_for_read` 记告警日志并回退直读 TiKV，绝不阻塞用户查询。
    - **字节级格式兼容**：
@@ -195,7 +201,7 @@ CREATE TABLE IF NOT EXISTS mysql.table_cache_meta (
 1. **消除 `renewLease` 与 `loadDataFromOriginalTable` 的竞态覆盖**：
    - 每次 `update_lock_for_read` 申请 `READ` 租约成功时，递增 `next_gen: AtomicU64` 得到 `gen`，先发布 `CacheEntry { generation: gen, start: ts, lease: AtomicU64::new(lease), snapshot: None }`。
    - **`renew_lease` 完成时**：仅当当前槽位 `entry.generation == captured_gen` 时，通过 `entry.lease.fetch_max(new_lease, Ordering::AcqRel)` 原位推进租约——绝不覆盖已加载完成的 `snapshot`，也不会误更新已被新 `update_lock_for_read` 替换的 `gen + 1` 槽位。
-   - **`load_data_from_original_table` 完成时**：读取当前槽位 `cur`；仅当 `cur.generation == captured_gen` 时，以 `cur.lease.load(Ordering::Acquire)`（完整保留加载期间已被 `renew_lease` 延长的最新租约）与 `scan_start_ts` 发布带 `snapshot: Some(arc_cache)` 的新 `CacheEntry`；否则丢弃陈旧快照。
+   - **`load_data_from_original_table` 完成时**：读取当前槽位 `cur`；仅当 `cur.generation == captured_gen` 时，以 `cur.lease.load(Ordering::Acquire)`（保留加载期间已被 `renew_lease` 延长的租约）与 `scan_start_ts` 发布带 `snapshot: Some(arc_cache)` 的新 `CacheEntry`；否则丢弃陈旧快照。注：若某次 `renew_lease` 恰在 `load` 拷贝 `cur.lease` 并发布新 `Arc<CacheEntry>` 之后才对旧 `Arc<CacheEntry>` 执行 `fetch_max`，该次续租延长值会丢失；这属于**保守安全**（本地租约偏短只会导致提前一次续租或重新加载，绝不造成陈旧读），亦可通过槽位 RCU（`compare_exchange`）彻底闭环。
 2. **后台任务取消与零泄漏**：
    - `CachedTableInner` 内置 `table_cancel: CancellationToken`（作为 `Domain` 级 `shutdown` token 的子 token）；`CachedTableImpl::drop` 调用 `table_cancel.cancel()`。
    - 所有 spawn 到 `ControlRuntime` 的后台任务均持有 `Weak<CachedTableInner>` 与 `table_cancel.clone()`。表因 `ALTER TABLE ... NOCACHE`、`DROP TABLE`、旧 InfoSchema GC 或进程停机释放时，后台任务立刻退出，不泄漏任务也不滞留内存。
@@ -232,13 +238,14 @@ pub struct ImmutableKvCache {
 3. **100% 复用既有解码与快照路径**：
    - **`PointGetExecutor` 与 `BatchPointGetExec`（Part C2）**：实现 `CacheTableSnapshot`（包装 `Arc<dyn Snapshot>` + `Arc<ImmutableKvCache>`，实现 `kv::Snapshot`），直接覆盖 `get` / `batch_get`（按 Go `pkg/executor/batch_point_get.go:124` 拦截 `ReturnCommitTS` 选项并返回逐字一致错误 `"WithReturnCommitTS option is not supported for cacheTableSnapshot.{Get,BatchGet}"`）。点查复用全部既有编码/解码/虚拟列/时区代码；因 `common_plans.rs:2239` 保证缓存表 `IsMaxTS == false`，prepared `PointGet` 每次均经 `build_point_get` 重新校验实时 `snapshot_ts` 租约，绝无过期快照复用风险。
    - **`LogicalUnionScan` / `PhysicalUnionScan` / `UnionScanExec`（Part C3）**：
-     - 规划器：`build_data_source` 对 `TableCacheStatusEnable` 包裹 `LogicalUnionScan { handle_cols }`；移植 `LogicalUnionScan`、`PhysicalUnionScan`、`eliminate_union_scan_and_lock` 与 `construct_inner_union_scan`（覆盖 `IndexJoin` 内侧缓存表），与 Go `EXPLAIN` 计划树完全一致。
-     - 执行器：`build_union_scan` 拆解 `TableReader`、`IndexReader`、`IndexLookUp`、`IndexMerge`（`PointGet`/`BatchPointGet`/`TableDual` 按 Go 语义跳过 `UnionScan`），对前三类调用 `handle_cached_table`：
-       - **缓存命中**：设 `read_from_table_cache = true`，调用子 Reader 的 `set_dummy()`（下层 Reader 零 TiKV RPC），由 `UnionScanExec` 经 `memTableReader` / `memIndexReader` / `memIndexLookUpReader` 直接迭代 `ImmutableKvCache` 切片，使用既有 `ChunkDecoder` / 索引解码 / 虚拟列求值 / `conditions` 过滤输出 `Chunk`；
-       - **缓存未命中 / 加载中**（或方案 B 下恒未命中）：`cache_table` 为 `None`，因只读节点无本地脏写，`UnionScanExec` 零拷贝透传子 Reader 输出 `Chunk`；
+     - 规划器：`build_data_source` 仅对 `table_cache_status_type == TableCacheStatusEnable` 包裹 `LogicalUnionScan { handle_cols }`（处于 `ALTER TABLE ... CACHE/NOCACHE` 中间态 `TableCacheStatusSwitching` 时对齐 Go `logical_plan_builder.go:5437` 不包裹 `UnionScan`，但保留 `!= Disable` 守卫：禁用 `MaxTS`、禁用 cop 下推、跳过缓存命中）；移植 `LogicalUnionScan`、`PhysicalUnionScan`、`eliminate_union_scan_and_lock` 与 `construct_inner_union_scan`（覆盖 `IndexJoin` 内侧缓存表），与 Go `EXPLAIN` 计划树完全一致。
+     - 执行器：`build_union_scan` 拆解 `TableReader`、`IndexReader`、`IndexLookUp`、`IndexMerge`（遇 `PointGetExecutor` / `BatchPointGetExec` / `TableDualExec` / `TableSampleExecutor` 按 Go `builder.go:1533-1536` 直接跳过 `UnionScan` 返回子算子），对前三类调用 `handle_cached_table`（以及点查的 `get_cache_table`）并严格执行 Go 的**三态语义**（`builder.go:1557-1570`、`:5963-5972`）：
+       - **Hit（`entry.snapshot = Some(cache)`）**：设 `read_from_table_cache = true`，调用子 Reader 的 `set_dummy()`（下层 Reader 零 TiKV RPC），由 `UnionScanExec` 经 `memTableReader` / `memIndexReader` / `memIndexLookUpReader` 直接迭代 `ImmutableKvCache` 切片，使用既有 `ChunkDecoder` / 索引解码 / 虚拟列求值 / `conditions` 过滤输出 `Chunk`；
+       - **Loading（`entry` 有效但 `entry.snapshot = None`）**：本次直读 TiKV（`UnionScanExec` 透传子 Reader 输出 `Chunk`），且**绝不再次调用 `UpdateLockForRead`**；
+       - **Miss（无有效租约）**：当且仅当非 `EXPLAIN` / 非 DML 语句（`!in_explain_stmt`）时调用 `UpdateLockForRead` 异步触发租约与加载，本次仍由子 Reader 直读 TiKV 并经 `UnionScanExec` 零拷贝透传；
        - **`IndexJoin` 内侧**：`build_union_scan_for_index_join` 对缓存表内侧构造同样的 `UnionScanExec`；
        - **`IndexMerge`**：按 Go `pkg/executor/builder.go:1517` 不调用 `handle_cached_table`，直读 TiKV（移除 `build_index_merge_reader:3711` 阻断）。
-4. **防 OOM 安全护栏**：若加载过程中 `raw_kv_bytes > 256 MiB`（其他节点异常绕过 64 MiB 写入限制），中止本次加载、记告警日志并回退直读 TiKV（在 §5 明确登记为与 Go 的差异）。
+4. **防 OOM 安全护栏与 `u32` 偏移边界**：若加载过程中 `raw_kv_bytes > 256 MiB`（其他节点异常绕过 64 MiB 写入限制），中止本次加载、记告警日志并回退直读 TiKV（在 §5 明确登记为与 Go 的差异）；该上限同时保证了 `ImmutableKvCache` 中 `u32` 字节偏移（上限 `4 GiB`）永不溢出。
 
 ### 4.2 `#559` 性能验证与后续演进门槛（Part C4）
 
@@ -257,22 +264,33 @@ pub struct ImmutableKvCache {
 | `LoadTableCacheDurationHistogram` 命名 `load_table_cache_seconds`、Help 写 `(us)`、桶为 `ExponentialBuckets(1, 2, 30)` 却传入 `.as_secs_f64()`（Go `metrics/server.go:373`, `cache.go:219`） | 非致命 Go 瑕疵 | **原样保留**（满足 Prometheus 名称与观测口径一致） |
 | `LockForRead` 本地快路径在 `h.lease >= newLease && h.lockType in {INTEND, WRITE}` 直接返回 `false`（`state_remote.go:111`） | 非致命优化行为 | **原样保留** |
 | 首次查询缓存表走 TiKV 并在后台异步加载、`EXPLAIN` 不触发加载、仅在读命中 `distance <= leaseDuration/2` 时触发续租 | Go 设计语义 | **原样保留** |
-| Go `cache.go:294` `renewLease` 覆盖 `cacheData` 时可能把刚加载完成的 `MemBuffer` 覆写回 `nil` | 数据/可用性竞态，且惯用 Rust 代际模型自然避免 | **不复现该 Go bug**：用 `generation` + `AtomicU64::fetch_max` 原位续租（§3.3） |
+| Go `cache.go:294` `renewLease` 覆盖 `cacheData` 时可能把刚加载完成的 `MemBuffer` 覆写回 `nil`（`TryReadFromCache` 随后返回 `loading == true`，至多一个租约周期内退回直读 TiKV，无错行也无可用性损失） | **纯性能竞态（非致命 Go bug）** | 依据 `#1273` “惯用 Rust 自然正确之处不刻意复现 Go bug”条款：采用 `generation` + `AtomicU64::fetch_max` 原位续租（§3.3），不作为致命修复处理 |
 | 后台任务生命周期取消（`Weak` + `CancellationToken`） | 可用性/内存防泄漏 | **采用 Rust RAII 取消**，防止 `NOCACHE`/GC 后孤儿任务持续续租 |
-| 加载侧 `raw_kv_bytes > 256 MiB` 保护性中止（Go 无加载侧上限，仅在写入 `AddRecord`/`UpdateRecord` 检查 `64 MiB`） | **与 Go 的有意差异（安全护栏）** | 防止其他节点异常绕过 64 MiB 写入限制导致只读节点控制面 OOM；中止加载并回退直读 TiKV，对所有合规 `<= 64 MiB` 缓存表零影响 |
+| 加载侧 `raw_kv_bytes > 256 MiB` 保护性中止（Go 无加载侧上限，仅在写入 `AddRecord`/`UpdateRecord` 检查 `64 MiB`） | **与 Go 的有意差异（安全护栏）** | 防止其他节点异常绕过 64 MiB 写入限制导致只读节点控制面 OOM，同时保证 `ImmutableKvCache` 的 `u32` 偏移永不溢出；中止加载并回退直读 TiKV，对所有合规 `<= 64 MiB` 缓存表零影响 |
 
 ---
 
-## 6. 分阶段 PR 切分计划（单 PR `<= ~2k` 行）
+## 6. 分阶段 PR 切分计划（按负责人 §2.1 裁定二选一，不做运行时 A/B 开关）
 
-所有实现 PR 均按既定规范先以 `--draft` 迭代、本地跑通 `cargo fmt --check` + `cargo clippy -- -D warnings` + 受影响测试 + 7 项 `scripts/check_*.py` 后 `gh pr ready`，并配套同分支名的 `tidb-rs-tracker` PR：
+遵循 `CLAUDE.md` Rule 11（无生产调用方的代码一律不移植），**不实现运行时 A/B 切换开关**；待负责人就 §2.1 方案 A / 方案 B 给出裁定后，仅按对应路线开工。所有实现 PR 均先以 `--draft` 迭代、本地跑通 `cargo fmt --check` + `cargo clippy -- -D warnings` + 受影响测试 + 7 项 `scripts/check_*.py` 后 `gh pr ready`，并配套同分支名的 `tidb-rs-tracker` PR。
+
+### 6.1 方案 A 实施计划（负责人批准读租约与本地缓存）
 
 | 阶段 | 建议分支名 | 范围与消除的桩 | 预估规模 |
 |---|---|---|---|
-| **Part C1** | `diana/d064-cached-table-core` | `tidb-metrics` 2 指标、`tidb-sessionctx` `READONLY_MEMORY_GLOBAL_SYSVARS` 补 `tidb_table_cache_lease`、`tidb-infoschema`（`cache.rs` + `state_remote.rs` 24 个读侧函数 + 11 个写路径桩登记 + `ImmutableKvCache` + 消除 `tables/mod.rs` 3 桩）、`tidb-store`/`tidb-domain`/`poc-server` `TikvTableCacheMetaStore` + `ControlRuntime` 注入（支持方案 A/B 模式切换）与全套读侧状态机/ABA/隔离/生命周期单测 | ~1.3k 行 |
+| **Part C1** | `diana/d064-cached-table-core` | `tidb-metrics` 2 指标、`tidb-sessionctx` `READONLY_MEMORY_GLOBAL_SYSVARS` 补 `tidb_table_cache_lease`、`tidb-infoschema`（`cache.rs` + `state_remote.rs` 24 个读侧函数 + 11 个写路径桩登记 + `ImmutableKvCache` + 消除 `tables/mod.rs` 3 桩）、`tidb-store`/`tidb-domain`/`poc-server` `TikvTableCacheMetaStore` + `ControlRuntime` 注入与全套读侧状态机/ABA/隔离/生命周期单测 | ~1.3k 行 |
 | **Part C2** | `diana/d064-cached-table-pointget` | `ExecutorBuilder::get_cache_table`（消除 1 桩）、`CacheTableSnapshot`（含 `WithReturnCommitTS` 报错对齐）、`PointGetExecutor` & `BatchPointGetExec` 接线、`adapter.rs` `ReadFromTableCacheCounter` 计数与点查集成测试 | ~0.8k 行 |
 | **Part C3** | `diana/d064-cached-table-unionscan` | `tidb-planner`（`LogicalUnionScan` / `PhysicalUnionScan` / `eliminate_union_scan_and_lock` / `construct_inner_union_scan` / `build_data_source` 缓存表分支，消除 2 桩）、`tidb-executor`（`UnionScanExec` + `memTableReader` / `memIndexReader` / `memIndexLookUpReader` + `build_union_scan_for_index_join` 缓存表内侧 + 消除 `builder.rs` 剩余 5 桩及 `IndexMerge` 阻断）与全套 Go 对齐集成测试 | ~1.8k 行 |
 | **Part C4** | `diana/d064-cached-table-bench` | `#559` 同环境对照 Go TiDB `v8.5.8` 性能基准（点查/批量点查/全表扫描/范围扫描/二级索引覆盖与回表/Join）与 `docs/perf/cached-table-benchmark.md` 报告；若未达 `#559` 目标则附列存缓存后续 spec 提案 | ~0.5k 行 |
+
+### 6.2 方案 B 实施计划（负责人选定不写 `mysql.table_cache_meta`，本地永不缓存）
+
+方案 B 下 `TryReadFromCache` 永不命中，所有仅服务于缓存命中的函数与组件（`LockForRead`、`RenewReadLease`、`runInTxn`、`loadRow`、`updateRow`、`TikvTableCacheMetaStore`、`TableSnapshotLoader`、`ImmutableKvCache`、后台加载/续租任务、`CacheTableSnapshot`、`memTableReader`/`memIndexReader`/`memIndexLookUpReader` 命中路径）均无生产调用方，按 Rule 11 **一律不移植**，登记为受负责人裁定（方案 B）阻塞/豁免的桩：
+
+| 阶段 | 建议分支名 | 范围与消除的桩 | 预估规模 |
+|---|---|---|---|
+| **Part B1** | `diana/d064-cached-table-passthrough` | `tidb-planner`（`LogicalUnionScan` / `PhysicalUnionScan` / `eliminate_union_scan_and_lock` / `construct_inner_union_scan` / `build_data_source` 缓存表分支，消除 2 桩）、`tidb-executor`（透传型 `UnionScanExec` + `build_union_scan_for_index_join` 缓存表内侧 + 消除 `get_cache_table` 等 6 处 `builder.rs` 读阻断桩及 `IndexMerge` 阻断）、`tidb-infoschema` 登记读侧缓存桩（受方案 B 裁定） | ~1.0k 行 |
+| **Part B2** | `diana/d064-cached-table-verify` | `tidb-metrics` 2 指标、`READONLY_MEMORY_GLOBAL_SYSVARS` 补 `tidb_table_cache_lease` 与全链路直读 TiKV 测试（含 `EXPLAIN` 对齐、`Switching`、`tidb_snapshot`、stale read 拒绝与写后立即可见性） | ~0.4k 行 |
 
 ---
 
@@ -285,5 +303,5 @@ pub struct ImmutableKvCache {
 | 运行时隔离 | 在 `Topology::Steal` 与 `Topology::NoSteal` 下，模拟慢 TiKV/慢 `mysql.table_cache_meta`（200ms 延迟），断言 `ExecPool` 查询零阻塞且 `TryReadFromCache`/`UpdateLockForRead` 亚毫秒返回；断言大表加载期间 `ControlRuntime` 协同任务（watchdog）延迟 `< 50ms` | Part C1 |
 | InfoSchema 生命周期 | 1) 无关表 DDL 后 `TableByID` 返回同一 `Arc<CachedTableImpl>`、热缓存保留；2) `ALTER TABLE t NOCACHE` / `DROP TABLE` 后旧 `CachedTableImpl` 释放并取消后台任务；3) SIEVE 驱逐后重载仍可正常缓存（对齐 Go `TestCachedTable`） | Part C1 |
 | 数据类型与边界正确性 | `IntHandle` / 隐式 `_tidb_rowid` / `CommonHandle`、唯一/非唯一二级索引、前缀索引、隐藏表达式索引、虚拟与存储生成列、`ADD COLUMN` 默认值行、跨时区（`UTC` vs `+08:00` vs `-05:00`）`TIMESTAMP` 列查询一致性 | Part C2–C3 |
-| 点查与扫描全链路 | 对齐 Go `TestCacheTableBasicScan`、`TestCacheCondition`（`EXPLAIN` 不触发缓存）、`TestCacheTableBasicReadAndWrite`（写锁插入后缓存失效并自动恢复）、`TestCacheTableComplexRead`、`TestBeginSleepABA`、`TestRenewLease`、`TestTableCacheLeaseVariable`（全局 sysvar 热更新）、`TestMetrics`（6 类查询递增 `ReadFromTableCacheCounter`）、stale read 报错、`WithReturnCommitTS` 报错、`IndexJoin` 内侧缓存表、`EXPLAIN` 计划树与 Go 一致；另测方案 B 模式下全部查询正常回源 TiKV | Part C2–C3 |
+| 点查与扫描全链路 | 对齐 Go `TestCacheTableBasicScan`、`TestCacheCondition`（`EXPLAIN` 不触发缓存）、`TestCacheTableBasicReadAndWrite`（写锁插入后缓存失效并自动恢复）、`TestCacheTableComplexRead`、`TestBeginSleepABA`、`TestRenewLease`、`TestTableCacheLeaseVariable`（全局 sysvar 热更新）、`TestMetrics`（6 类查询递增 `ReadFromTableCacheCounter`）、`Loading` 态不重入 `UpdateLockForRead`、`TableCacheStatusSwitching` 中间态（无 `UnionScan` 但保留 `!= Disable` 守卫）、`SET @@tidb_snapshot` 历史读（缓存未命中且 `LockForRead` 因 `newLease <= now` 拒绝，直读 TiKV 历史快照）、stale read 报错、`WithReturnCommitTS` 报错、`IndexJoin` 内侧缓存表、`EXPLAIN` 计划树与 Go 一致 | Part C2–C3（方案 B 覆盖直读/计划/边界项） |
 | `#559` 性能验收 | 同机/同 TiKV 集群对比 Go TiDB `v8.5.8`（10k 行与 100k 行缓存表）：点查（PK / Unique Index）、批量点查、范围扫描（带过滤与 `ORDER BY`）、二级索引覆盖扫描、二级索引回表；采集 QPS、p50/p99 延迟、CPU µs/query 与内存占用，据实测决定是否需要后续列存缓存 spec | Part C4 |
