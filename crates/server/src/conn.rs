@@ -1450,7 +1450,8 @@ impl ClientConn {
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            ctx.auth(&user_identity, auth_data, &self.salt, self.is_unix_socket)?;
+            ctx.auth(&user_identity, auth_data, &self.salt, self.is_unix_socket)
+                .await?;
             ctx.set_port(&port);
             ctx.set_compression_level(zstd_level);
         }

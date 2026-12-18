@@ -1460,14 +1460,14 @@ mod tests {
         ) -> Result<i64, tidb_base::Error> {
             self.0.get_user_resources(auth_user, auth_host)
         }
-        fn auth(
+        async fn auth(
             &mut self,
             user: &tidb_server::driver::UserIdentity,
             auth_data: &[u8],
             salt: &[u8],
             is_unix_socket: bool,
         ) -> Result<(), tidb_base::Error> {
-            self.0.auth(user, auth_data, salt, is_unix_socket)
+            self.0.auth(user, auth_data, salt, is_unix_socket).await
         }
         fn auth_without_verification(&mut self, user: &tidb_server::driver::UserIdentity) -> bool {
             self.0.auth_without_verification(user)
