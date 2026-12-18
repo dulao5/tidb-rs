@@ -5783,10 +5783,11 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
             let res: Result<(), String> = async {
                 // Helper: verify both (a) normal completion with `normal_sql` (`SLEEP(0.02)`)
                 // returns `expected_rows`, and (b) non-blocking concurrency on the 1-worker
-                // runtime with `long_sleep_sql` (`SLEEP(5)`): `s_peer` executes `SELECT 1` while
-                // `SLEEP(5)` is active, asserts `!sleep_done` (impossible if `SLEEP(5)` blocked
-                // the 1-worker thread for 5 s), then immediately cancels `SLEEP(5)` via `killer`
-                // so the check finishes in milliseconds with a full 5 s jitter margin.
+                // runtime with `long_sleep_sql` (`SLEEP(30)`): `s_peer` executes `SELECT 1` while
+                // `SLEEP(30)` is active, asserts `!sleep_done` (impossible if `SLEEP(30)` blocked
+                // the 1-worker thread), then immediately cancels `SLEEP(30)` via `killer` so the
+                // check finishes in milliseconds; because 30 s >> 5 s timeout, a broken kill path
+                // cannot race the 5 s timeout and pass by finishing normally.
                 async fn check_non_blocking(
                     s_sleep: &mut Session,
                     s_peer: &mut Session,
@@ -5868,16 +5869,16 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     &killer,
                     "top-level SELECT SLEEP",
                     "SELECT SLEEP(0.02)",
-                    "SELECT SLEEP(5)",
+                    "SELECT SLEEP(30)",
                     vec![vec!["0"]],
                 )
                 .await?;
 
-                // 2. KILL QUERY on SELECT SLEEP(5) wakes promptly via KillCancel and returns 1.
+                // 2. KILL QUERY on SELECT SLEEP(30) wakes promptly via KillCancel and returns 1.
                 let kill_sleep_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let kill_sleep_done_w = Arc::clone(&kill_sleep_done);
                 let kill_fut = async {
-                    let res = exec_text_async(&mut s_sleep, "SELECT SLEEP(5)").await;
+                    let res = exec_text_async(&mut s_sleep, "SELECT SLEEP(30)").await;
                     kill_sleep_done_w.store(true, std::sync::atomic::Ordering::SeqCst);
                     res
                 };
@@ -5896,23 +5897,23 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                         tokio::join!(kill_fut, trigger_fut)
                     })
                     .await
-                    .map_err(|_| "killed SELECT SLEEP(5) did not wake within 5s".to_owned())?;
+                    .map_err(|_| "killed SELECT SLEEP(30) did not wake within 5s".to_owned())?;
                 killer.reset();
                 let kill_rows =
-                    kill_res.map_err(|e| format!("killed SELECT SLEEP(5) failed: {e}"))?;
+                    kill_res.map_err(|e| format!("killed SELECT SLEEP(30) failed: {e}"))?;
                 let (peer_ran_while_sleeping, peer_rows) = trig_res?;
                 if peer_rows != vec![vec!["1".to_owned()]] {
                     return Err(format!("kill peer rows mismatch: {peer_rows:?}"));
                 }
                 if !peer_ran_while_sleeping {
                     return Err(
-                        "kill peer SELECT 1 did not finish while SELECT SLEEP(5) was active"
+                        "kill peer SELECT 1 did not finish while SELECT SLEEP(30) was active"
                             .to_owned(),
                     );
                 }
                 if kill_rows != vec![vec!["1".to_owned()]] {
                     return Err(format!(
-                        "killed SELECT SLEEP(5) expected [[1]], got {kill_rows:?}"
+                        "killed SELECT SLEEP(30) expected [[1]], got {kill_rows:?}"
                     ));
                 }
 
@@ -5923,7 +5924,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     &killer,
                     "nested SELECT 1 + SLEEP",
                     "SELECT 1 + SLEEP(0.02)",
-                    "SELECT 1 + SLEEP(5)",
+                    "SELECT 1 + SLEEP(30)",
                     vec![vec!["1"]],
                 )
                 .await?;
@@ -5935,7 +5936,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     &killer,
                     "SelectionExec WHERE SLEEP",
                     "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(0.02) = 0",
-                    "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(5) = 0",
+                    "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(30) = 0",
                     vec![vec!["1"]],
                 )
                 .await?;
@@ -5947,7 +5948,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     &killer,
                     "SetExecutor SET @a = SLEEP",
                     "SET @a = SLEEP(0.02)",
-                    "SET @a = SLEEP(5)",
+                    "SET @a = SLEEP(30)",
                     vec![],
                 )
                 .await?;
