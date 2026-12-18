@@ -6163,7 +6163,11 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 self.correlated_agg_funcs.extend(outer_agg_funcs);
                 Ok(())
             }
-            Err(e) if blocked_by(&e).is_some() || crate::planctx::is_subquery_needs_read_ts(&e) => {
+            Err(e)
+                if blocked_by(&e).is_some()
+                    || crate::planctx::is_subquery_needs_read_ts(&e)
+                    || crate::planctx::is_stats_load_needs_async_wait(&e) =>
+            {
                 Err(e)
             }
             Err(_) => Ok(()),
@@ -6190,7 +6194,11 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 self.correlated_agg_funcs.extend(outer_agg_funcs);
                 Ok(())
             }
-            Err(e) if blocked_by(&e).is_some() || crate::planctx::is_subquery_needs_read_ts(&e) => {
+            Err(e)
+                if blocked_by(&e).is_some()
+                    || crate::planctx::is_subquery_needs_read_ts(&e)
+                    || crate::planctx::is_stats_load_needs_async_wait(&e) =>
+            {
                 Err(e)
             }
             Err(_) => Ok(()),
@@ -10272,6 +10280,7 @@ impl<'ast> PlanBuilder<'ast> {
                 // table-cache miss) must propagate unmodified without logging or remapping to
                 // 1356 ErrViewInvalid so Session can resolve and retry compilation.
                 if crate::planctx::is_subquery_needs_read_ts(&err)
+                    || crate::planctx::is_stats_load_needs_async_wait(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
                 {
                     return Err(err);

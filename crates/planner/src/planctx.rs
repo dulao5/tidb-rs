@@ -322,3 +322,40 @@ pub fn is_subquery_needs_read_ts(mut err: &Error) -> bool {
         err = cause;
     }
 }
+
+/// Sentinel RFC code for [`ErrStatsLoadNeedsAsyncWait`].
+const ERR_STATS_LOAD_NEEDS_ASYNC_WAIT_RFC: &str = "planner:StatsLoadNeedsAsyncWait";
+
+/// Internal retry sentinel returned by `SyncWaitStatsLoadPoint` so `Session`'s async compile loop
+/// awaits [`tidb_statistics::handle::Handle::sync_wait_stats_load_async`] natively via `.await`
+/// without blocking any Tokio worker thread (`#1270`).
+#[allow(non_upper_case_globals)]
+static ErrStatsLoadNeedsAsyncWait: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
+    tidb_base::errors::normalize(
+        "stats sync load wait requires async execution",
+        [tidb_base::errors::rfc_code_text(
+            ERR_STATS_LOAD_NEEDS_ASYNC_WAIT_RFC,
+        )],
+    )
+});
+
+/// Constructs the typed sentinel error signaling that `SyncWaitStatsLoadPoint` needs `Session`'s
+/// async compile loop to await pending `StatsLoadWaiter`s and retry compilation.
+// glue: retry sentinel for async SyncWaitStatsLoad trampoline (#1270)
+pub fn err_stats_load_needs_async_wait() -> Error {
+    ErrStatsLoadNeedsAsyncWait.gen_with_stack_by_args(Vec::new())
+}
+
+/// Returns true if `err` (or any cause in its chain) is the `ErrStatsLoadNeedsAsyncWait` sentinel.
+// glue: retry sentinel detector for async SyncWaitStatsLoad trampoline (#1270)
+pub fn is_stats_load_needs_async_wait(mut err: &Error) -> bool {
+    loop {
+        if err.equal(&ErrStatsLoadNeedsAsyncWait) {
+            return true;
+        }
+        let Some(cause) = err.cause() else {
+            return false;
+        };
+        err = cause;
+    }
+}

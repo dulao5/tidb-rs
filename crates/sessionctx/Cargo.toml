@@ -39,6 +39,8 @@ tidb-chunk = { workspace = true }
 parking_lot = "0.12"
 # The statement's current WarnHandler, read by every evaluation worker (StmtWarnSink).
 arc-swap = "1"
+# Async wakeup + deadline timer for StatsLoadWaiter::wait_until_async (#1270).
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
 
 [dev-dependencies]
 # The govec vectors are committed as .jsonl.gz.

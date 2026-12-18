@@ -5211,3 +5211,463 @@ fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
         vec![vec!["838:59:59", "NULL", "838:59:59", "00:00:00", "NULL"]]
     );
 }
+
+/// Regression test for `#1270` (item 3): under `--runtime-topology no-steal` (1-worker
+/// `current_thread` `Runtime`), `StatsLoadWaiter` during `SyncWaitStatsLoadPoint` must never block
+/// the worker thread or starve peer queries / data-plane I/O needed by the stats load itself.
+#[test]
+fn no_steal_stats_syncload_does_not_block_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use tidb_runtime::pool::{ExecPool, Runtime, RuntimeConfig, Topology};
+    use tidb_runtime::slice::SliceConfig;
+    use tidb_statistics::handle::new_handle;
+    use tidb_statistics::handle::storage_read::{
+        StatsBucketRow, StatsExtendedRow, StatsFMSketchRow, StatsHistogramRow, StatsMetaRow,
+        StatsReadSnapshot, StatsStorageReader, StatsTopNRow,
+    };
+
+    struct SlowSyncLoadReader {
+        table_id: i64,
+        hist_reads: Arc<AtomicUsize>,
+        delay: Duration,
+        /// Optional data-plane pool where the reader runs an async task, modelling a stats KV
+        /// read whose I/O depends on the same data-plane worker as the planning session.
+        io_pool: Option<ExecPool>,
+    }
+
+    struct SlowSyncLoadSnap {
+        table_id: i64,
+        hist_reads: Arc<AtomicUsize>,
+        delay: Duration,
+        io_pool: Option<ExecPool>,
+    }
+
+    #[async_trait]
+    impl StatsStorageReader for SlowSyncLoadReader {
+        async fn open_snapshot(
+            &self,
+            _snapshot_ts: Option<u64>,
+        ) -> Result<Arc<dyn StatsReadSnapshot>, Error> {
+            Ok(Arc::new(SlowSyncLoadSnap {
+                table_id: self.table_id,
+                hist_reads: Arc::clone(&self.hist_reads),
+                delay: self.delay,
+                io_pool: self.io_pool.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl StatsReadSnapshot for SlowSyncLoadSnap {
+        fn snapshot_ts(&self) -> u64 {
+            100
+        }
+        async fn read_stats_meta_all(&self) -> Result<Vec<StatsMetaRow>, Error> {
+            Ok(vec![StatsMetaRow {
+                version: 100,
+                table_id: self.table_id,
+                modify_count: 0,
+                count: 10_000,
+                snapshot: 100,
+                last_stats_histograms_version: Some(100),
+            }])
+        }
+        async fn read_stats_meta_since(
+            &self,
+            _last_version: u64,
+            _table_ids: Option<&[i64]>,
+        ) -> Result<Vec<StatsMetaRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_meta_by_table_id(
+            &self,
+            _table_id: i64,
+        ) -> Result<Option<StatsMetaRow>, Error> {
+            Ok(None)
+        }
+        async fn read_stats_histograms(
+            &self,
+            _tid_range: Option<(i64, i64)>,
+        ) -> Result<Vec<StatsHistogramRow>, Error> {
+            Ok(vec![StatsHistogramRow {
+                table_id: self.table_id,
+                is_index: 0,
+                hist_id: 2, // column `k` on `sbtest1`
+                distinct_count: 100,
+                version: 100,
+                null_count: 0,
+                cm_sketch: Vec::new(),
+                tot_col_size: 80_000,
+                stats_ver: 2,
+                correlation: 0.5,
+                flag: 1,
+                last_analyze_pos: None,
+            }])
+        }
+        async fn read_stats_histograms_by_table_id(
+            &self,
+            _table_id: i64,
+        ) -> Result<Vec<StatsHistogramRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_histogram_meta(
+            &self,
+            table_id: i64,
+            is_index: i64,
+            hist_id: i64,
+        ) -> Result<Option<StatsHistogramRow>, Error> {
+            self.hist_reads.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if let Some(pool) = &self.io_pool {
+                pool.spawn("stats_io_probe", async {})
+                    .await
+                    .expect("stats_io_probe panicked");
+            }
+            if table_id == self.table_id && is_index == 0 && hist_id == 2 {
+                return Ok(Some(StatsHistogramRow {
+                    table_id: self.table_id,
+                    is_index: 0,
+                    hist_id: 2,
+                    distinct_count: 100,
+                    version: 100,
+                    null_count: 0,
+                    cm_sketch: Vec::new(),
+                    tot_col_size: 80_000,
+                    stats_ver: 2,
+                    correlation: 0.5,
+                    flag: 1,
+                    last_analyze_pos: None,
+                }));
+            }
+            Ok(None)
+        }
+        async fn read_stats_histogram_exists(
+            &self,
+            _table_id: i64,
+            _is_index: i64,
+            _hist_id: Option<i64>,
+        ) -> Result<bool, Error> {
+            Ok(true)
+        }
+        async fn read_stats_buckets_for_indexes(
+            &self,
+            _tid_range: Option<(i64, i64)>,
+        ) -> Result<Vec<StatsBucketRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_buckets(
+            &self,
+            _table_id: i64,
+            _is_index: i64,
+            _hist_id: i64,
+            _priority: isize,
+        ) -> Result<Vec<StatsBucketRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_top_n_for_indexes(
+            &self,
+            _tid_range: Option<(i64, i64)>,
+        ) -> Result<Vec<StatsTopNRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_top_n(
+            &self,
+            _table_id: i64,
+            _is_index: i64,
+            _hist_id: i64,
+        ) -> Result<Vec<StatsTopNRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_fm_sketch_all(&self) -> Result<Vec<StatsFMSketchRow>, Error> {
+            Ok(Vec::new())
+        }
+        async fn read_stats_fm_sketch(
+            &self,
+            _table_id: i64,
+            _is_index: i64,
+            _hist_id: i64,
+        ) -> Result<Option<Vec<u8>>, Error> {
+            Ok(None)
+        }
+        async fn read_stats_extended(
+            &self,
+            _table_id: i64,
+            _last_version: u64,
+        ) -> Result<Vec<StatsExtendedRow>, Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn exec_text_async(s: &mut Session, sql: &str) -> Result<Vec<Vec<String>>, Error> {
+        let Some(mut rs) = s.execute_stmt(parse(sql), sql).await? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk()?;
+        loop {
+            rs.next(s, &mut chk).await?;
+            if chk.num_rows() == 0 {
+                break;
+            }
+            let fields = rs.fields(s)?;
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let mut vals = Vec::with_capacity(chk.num_cols());
+                for (c, f) in fields.iter().enumerate() {
+                    if row.is_null(c) {
+                        vals.push("NULL".to_owned());
+                    } else {
+                        let d = row.get_datum(c, &f.column_type);
+                        let bytes = d
+                            .to_string()
+                            .unwrap_or_else(|_| format!("{d:?}").into_bytes());
+                        vals.push(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+                out.push(vals);
+            }
+        }
+        rs.close(s).await?;
+        Ok(out)
+    }
+
+    let table_id = sbtest1_table_info().id;
+
+    for topology in [Topology::NoSteal, Topology::Steal] {
+        let control_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data_rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 1,
+            thread_name: "nosteal-syncload-test".to_owned(),
+            slice: SliceConfig {
+                stall_threshold: Duration::from_secs(60),
+                ..SliceConfig::default()
+            },
+        })
+        .expect("build 1-worker Runtime");
+        let pool = data_rt.pool().clone();
+
+        // Part 1: Stats load takes 300ms + needs a task on the 1-worker data-plane pool;
+        // peer `SELECT 1` must complete in < 180ms and stats must load with 0 warnings.
+        let hist_reads = Arc::new(AtomicUsize::new(0));
+        let is = sysbench_info_schema();
+        let is_provider = {
+            let is_c = Arc::clone(&is);
+            Arc::new(move || Some(Arc::clone(&is_c)))
+        };
+        let reader = Arc::new(SlowSyncLoadReader {
+            table_id,
+            hist_reads: Arc::clone(&hist_reads),
+            delay: Duration::from_millis(300),
+            io_pool: Some(pool.clone()),
+        });
+        let handle = new_handle(Duration::from_millis(50), reader, Some(is_provider)).unwrap();
+        control_rt.block_on(async {
+            handle.init_stats_lite().await.unwrap();
+        });
+        let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
+        let worker_h = {
+            let h = Arc::clone(&handle);
+            control_rt.spawn(async move {
+                h.sub_load_worker(exit_rx).await;
+            })
+        };
+
+        let (store1, mut s_query) = sysbench_session();
+        let dom = Arc::new(tidb_domain::new_domain(store1));
+        dom.bind_info_cache().store(Default::default());
+        dom.set_stats_handle(Some(Arc::clone(&handle)));
+        s_query.set_domain(Some(dom));
+        s_query
+            .vars_mut()
+            .set_system_var("tidb_stats_load_sync_wait", "1500")
+            .unwrap();
+        let (_store2, mut s_peer) = sysbench_session();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let handle_check = Arc::clone(&handle);
+        pool.clone()
+            .spawn_connection("syncload_worker_test", async move {
+                let res: Result<(), String> = async {
+                    let t0 = Instant::now();
+                    let query_fut =
+                        exec_text_async(&mut s_query, "SELECT id FROM sbtest1 WHERE k = 20");
+                    let peer_fut = async {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let rows = exec_text_async(&mut s_peer, "SELECT 1")
+                            .await
+                            .map_err(|e| format!("peer SELECT 1 failed: {e}"))?;
+                        Ok::<_, String>((t0.elapsed(), rows))
+                    };
+                    let (query_res, peer_res) = tokio::join!(query_fut, peer_fut);
+                    let rows = query_res.map_err(|e| format!("syncload query failed: {e}"))?;
+                    let (peer_done_at, peer_rows) = peer_res?;
+                    if rows != vec![vec!["2".to_owned()]] {
+                        return Err(format!("expected [[2]], got {rows:?}"));
+                    }
+                    if peer_rows != vec![vec!["1".to_owned()]] {
+                        return Err(format!("unexpected peer rows: {peer_rows:?}"));
+                    }
+                    if peer_done_at >= Duration::from_millis(200) {
+                        return Err(format!(
+                            "peer SELECT 1 stalled until {peer_done_at:?} (>= 200ms) during 300ms stats sync load"
+                        ));
+                    }
+                    let warn_cnt = s_query.core.sctx.vars.stmt_ctx().warning_count();
+                    if warn_cnt != 0 {
+                        return Err(format!(
+                            "expected 0 warnings after stats sync load, got {warn_cnt}"
+                        ));
+                    }
+                    let col_loaded = handle_check
+                        .get_non_pseudo_physical_table_stats(table_id)
+                        .and_then(|t| t.get_col(2).cloned())
+                        .is_some();
+                    if !col_loaded {
+                        return Err("column k histogram was not loaded into stats cache".to_owned());
+                    }
+                    Ok(())
+                }
+                .await;
+                let _ = done_tx.send(res);
+            });
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("topology={topology:?}: timed out: {e}"));
+        let _ = exit_tx.send(true);
+        handle.close();
+        let _ = control_rt.block_on(worker_h);
+
+        if let Err(msg) = outcome {
+            drop(data_rt);
+            drop(control_rt);
+            panic!("topology={topology:?}: {msg}");
+        }
+        assert!(
+            hist_reads.load(Ordering::SeqCst) >= 1,
+            "topology={topology:?}: expected at least 1 sync-load histogram read"
+        );
+
+        // Part 2: Timeout paths on the 1-worker runtime:
+        // - `s_long` (sync_wait=1500ms) opens a 400ms singleflight group (`group_deadline = +1500ms`).
+        // - `s_short` (sync_wait=100ms) joins the SAME singleflight group 20ms later; its
+        //   `stmt_deadline` expires strictly before `group_deadline`, triggering
+        //   `sync load stats timeout` warning fallback (`StatsLoadPseudoTimeout=true`), while
+        //   peer `SELECT 1` runs unblocked (< 90ms) and `s_long` still loads the histogram!
+        let hist_reads2 = Arc::new(AtomicUsize::new(0));
+        let is_provider2 = {
+            let is_c = Arc::clone(&is);
+            Arc::new(move || Some(Arc::clone(&is_c)))
+        };
+        let reader2 = Arc::new(SlowSyncLoadReader {
+            table_id,
+            hist_reads: Arc::clone(&hist_reads2),
+            delay: Duration::from_millis(400),
+            io_pool: None,
+        });
+        let handle2 = new_handle(Duration::from_millis(50), reader2, Some(is_provider2)).unwrap();
+        control_rt.block_on(async {
+            handle2.init_stats_lite().await.unwrap();
+        });
+        let (exit_tx2, exit_rx2) = tokio::sync::watch::channel(false);
+        let worker_h2 = {
+            let h = Arc::clone(&handle2);
+            control_rt.spawn(async move {
+                h.sub_load_worker(exit_rx2).await;
+            })
+        };
+
+        let (store3, mut s_long) = sysbench_session();
+        let dom2 = Arc::new(tidb_domain::new_domain(store3));
+        dom2.bind_info_cache().store(Default::default());
+        dom2.set_stats_handle(Some(Arc::clone(&handle2)));
+        s_long.set_domain(Some(Arc::clone(&dom2)));
+        s_long
+            .vars_mut()
+            .set_system_var("tidb_stats_load_sync_wait", "1500")
+            .unwrap();
+
+        let (_store4, mut s_short) = sysbench_session();
+        s_short.set_domain(Some(dom2));
+        s_short
+            .vars_mut()
+            .set_system_var("tidb_stats_load_sync_wait", "100")
+            .unwrap();
+        let (_store5, mut s_peer2) = sysbench_session();
+
+        let (tx2, rx2) = std::sync::mpsc::channel::<Result<(), String>>();
+        pool.spawn_connection("syncload_timeout_test", async move {
+            let res: Result<(), String> = async {
+                let t0 = Instant::now();
+                let long_fut = exec_text_async(&mut s_long, "SELECT id FROM sbtest1 WHERE k = 20");
+                let short_fut = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let rows = exec_text_async(&mut s_short, "SELECT id FROM sbtest1 WHERE k = 20")
+                        .await
+                        .map_err(|e| format!("short timeout fallback query failed: {e}"))?;
+                    Ok::<_, String>((t0.elapsed(), rows))
+                };
+                let peer_fut = async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let rows = exec_text_async(&mut s_peer2, "SELECT 1")
+                        .await
+                        .map_err(|e| format!("timeout peer SELECT 1 failed: {e}"))?;
+                    Ok::<_, String>((t0.elapsed(), rows))
+                };
+                let (long_res, short_res, peer_res) = tokio::join!(long_fut, short_fut, peer_fut);
+                let long_rows = long_res.map_err(|e| format!("long syncload query failed: {e}"))?;
+                let (short_done_at, short_rows) = short_res?;
+                let (peer_done_at, _) = peer_res?;
+                if long_rows != vec![vec!["2".to_owned()]] {
+                    return Err(format!("long expected [[2]], got {long_rows:?}"));
+                }
+                if short_rows != vec![vec!["2".to_owned()]] {
+                    return Err(format!("short expected [[2]], got {short_rows:?}"));
+                }
+                if peer_done_at >= Duration::from_millis(120) {
+                    return Err(format!(
+                        "timeout fallback peer SELECT 1 stalled until {peer_done_at:?} (>= 120ms)"
+                    ));
+                }
+                if short_done_at >= Duration::from_millis(300) {
+                    return Err(format!(
+                        "short sync_wait=100ms took {short_done_at:?} (>= 300ms; expected ~120ms)"
+                    ));
+                }
+                let warns = s_short.core.sctx.vars.stmt_ctx().get_warnings();
+                if !warns
+                    .iter()
+                    .any(|w| w.err.to_string().contains("sync load stats timeout"))
+                {
+                    return Err(format!(
+                        "expected `sync load stats timeout` warning on short query, got {warns:?}"
+                    ));
+                }
+                Ok(())
+            }
+            .await;
+            let _ = tx2.send(res);
+        });
+        let outcome2 = rx2
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("topology={topology:?} timeout part: {e}"));
+        let _ = exit_tx2.send(true);
+        handle2.close();
+        let _ = control_rt.block_on(worker_h2);
+        drop(data_rt);
+        drop(control_rt);
+        if let Err(msg) = outcome2 {
+            panic!("topology={topology:?} timeout part: {msg}");
+        }
+    }
+}

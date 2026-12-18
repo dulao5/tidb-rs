@@ -498,6 +498,125 @@ fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
     )
 }
 
+/// Handles a typed [`tidb_planner::planctx::is_stats_load_needs_async_wait`] sentinel returned
+/// by `SyncWaitStatsLoadPoint`, awaiting pending [`tidb_sessionctx::stmtctx::StatsLoadWaiter`]s
+/// natively via `.await` without blocking any Tokio worker thread (`#1270`, works identically on
+/// both `steal` and `no-steal` topologies).
+// glue: shared async SyncWaitStatsLoad retry handler for ExecuteStmt and PrepareStmt (#1270)
+#[allow(clippy::too_many_arguments)]
+async fn handle_stats_load_async_wait_retry(
+    core: &mut SessionCore,
+    err: &Error,
+    mdl_before: Option<&std::collections::HashSet<i64>>,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    preprocess_sub_queries_before: i64,
+    duration_preprocess_sub_query_before: i64,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+    plan_id_before: i32,
+    plan_column_id_before: i64,
+) -> Option<Result<(), Error>> {
+    if !tidb_planner::planctx::is_stats_load_needs_async_wait(err) {
+        return None;
+    }
+    let Some(stats_handle) = core.get_domain().and_then(|d| d.stats_handle()) else {
+        return Some(Err(err.clone()));
+    };
+
+    let needed: Vec<tidb_model::TableItemID> = core
+        .sctx
+        .vars
+        .stmt_ctx()
+        .stats_load_needed_items
+        .iter()
+        .map(|it| it.table_item_id.clone())
+        .collect();
+    let waited = core
+        .sctx
+        .vars
+        .state
+        .stats_load_waited_items
+        .get_or_insert_with(std::collections::HashSet::new);
+    let mut any_new = false;
+    for id in needed {
+        if waited.insert(id) {
+            any_new = true;
+        }
+    }
+    if !any_new {
+        core.sctx.vars.state.stats_load_async_wait = false;
+    }
+
+    let wait_res = {
+        let stmt_ctx = core.sctx.vars.stmt_ctx_mut();
+        stats_handle.sync_wait_stats_load_async(stmt_ctx).await
+    };
+
+    let mut pseudo_timeout_warn: Option<Error> = None;
+    if let Err(wait_err) = wait_res {
+        let stmt_ctx = core.sctx.vars.stmt_ctx_mut();
+        stmt_ctx.is_sync_stats_failed = true;
+        if tidb_sessionctx::variable::tidb_vars::StatsLoadPseudoTimeout
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            stmt_ctx
+                .plan_cache_tracker
+                .set_skip_plan_cache("sync load stats fallback");
+            tidb_base::log_err_verbose!(
+                tidb_base::structured_log::LogLevel::Warn,
+                "SyncWaitStatsLoad failed",
+                "error" => &wait_err,
+            );
+            pseudo_timeout_warn = Some(wait_err);
+        } else {
+            tidb_base::log_err_verbose!(
+                tidb_base::structured_log::LogLevel::Error,
+                "SyncWaitStatsLoad failed",
+                "error" => &wait_err,
+            );
+            return Some(Err(wait_err));
+        }
+    }
+
+    if let Some(mdl_before) = mdl_before
+        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+    {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+        if let Some(w) = pseudo_timeout_warn {
+            sc.append_warning(w);
+        }
+    }
+    core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+    core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+    core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    core.sctx
+        .vars
+        .state
+        .plan_id
+        .0
+        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .plan_column_id
+        .0
+        .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .map_hash_code_to_unique_id_4_extended_col
+        .clear();
+    core.reset_plan_ctx();
+    Some(Ok(()))
+}
+
 /// Handles a typed SIEVE-miss sentinel error returned while compiling or preparing a statement.
 ///
 /// Returns `Some(Ok(()))` after warming `Domain::info_schema` (or recording a dropped table in
@@ -3960,6 +4079,24 @@ impl Session {
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
         // pre-compile `UserVars` snapshot before re-planning.
         let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+        let plan_id_before = self
+            .core
+            .sctx
+            .vars
+            .state
+            .plan_id
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let plan_column_id_before = self
+            .core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.core.sctx.vars.state.stats_load_async_wait = true;
+        self.core.sctx.vars.state.stats_load_waited_items = None;
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
@@ -3993,6 +4130,28 @@ impl Session {
                     break Ok(exec_stmt);
                 }
                 Err((Some(returned_stmt), err)) => {
+                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                        &mut self.core,
+                        &err,
+                        Some(&mdl_before),
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                        plan_id_before,
+                        plan_column_id_before,
+                    )
+                    .await
+                    {
+                        match wait_res {
+                            Ok(()) => {
+                                pending_stmt = Some(returned_stmt);
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
@@ -4118,6 +4277,8 @@ impl Session {
         };
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
+        self.core.sctx.vars.state.stats_load_async_wait = false;
+        self.core.sctx.vars.state.stats_load_waited_items = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
@@ -4384,6 +4545,22 @@ impl Session {
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
+        let plan_id_before = core
+            .sctx
+            .vars
+            .state
+            .plan_id
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let plan_column_id_before = core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst);
+        core.sctx.vars.state.stats_load_async_wait = true;
+        core.sctx.vars.state.stats_load_waited_items = None;
         let (prepare_exec, res) = loop {
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
@@ -4394,6 +4571,25 @@ impl Session {
             let Err(err) = res else {
                 break (prepare_exec, res);
             };
+            if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                core,
+                &err,
+                None,
+                warn_count_before,
+                extra_warn_count_before,
+                preprocess_sub_queries_before,
+                duration_preprocess_sub_query_before,
+                &user_vars_before,
+                plan_id_before,
+                plan_column_id_before,
+            )
+            .await
+            {
+                match wait_res {
+                    Ok(()) => continue,
+                    Err(e) => break (prepare_exec, Err(e)),
+                }
+            }
             if !subquery_read_ts_resolved && tidb_executor::select::is_subquery_needs_read_ts(&err)
             {
                 // Retry PREPARE once with the statement's shared read TS resolved (see retry
@@ -4437,6 +4633,8 @@ impl Session {
         };
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
+        core.sctx.vars.state.stats_load_async_wait = false;
+        core.sctx.vars.state.stats_load_waited_items = None;
         // Rollback even if err is nil.
         core.rollback_on_error();
         let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());
@@ -4841,12 +5039,49 @@ pub(crate) async fn run_stmt(
         let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
         let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
+        let plan_id_before = se
+            .core
+            .sctx
+            .vars
+            .state
+            .plan_id
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let plan_column_id_before = se
+            .core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst);
+        se.core.sctx.vars.state.stats_load_async_wait = true;
+        se.core.sctx.vars.state.stats_load_waited_items = None;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let res = loop {
             match s.exec(&mut se.core).await {
                 Ok(ok) => break Ok(ok),
                 Err(err) => {
+                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                        &mut se.core,
+                        &err,
+                        None,
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                        plan_id_before,
+                        plan_column_id_before,
+                    )
+                    .await
+                    {
+                        match wait_res {
+                            Ok(()) => continue,
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
@@ -4902,6 +5137,8 @@ pub(crate) async fn run_stmt(
         };
         se.core.sctx.nonexistent_domain_tables.clear();
         se.core.sctx.subquery_read_ts = None;
+        se.core.sctx.vars.state.stats_load_async_wait = false;
+        se.core.sctx.vars.state.stats_load_waited_items = None;
         res
     } else {
         s.exec(&mut se.core).await
