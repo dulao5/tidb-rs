@@ -336,6 +336,11 @@ pub struct PlanBuilder<'ast> {
     /// correlated column references inside a subquery or LATERAL derived table.
     pub outer_schemas: Vec<Schema>,
     pub outer_names: Vec<NameSlice>,
+    /// outerBlockExpand / currentBlockExpand: the ROLLUP Expand operators (`LogicalExpand`
+    /// in the arena) of the enclosing query blocks and of the current one. Go never resets
+    /// `currentBlockExpand` at the end of a query block.
+    pub outer_block_expand: Vec<Option<PlanId>>,
+    pub current_block_expand: Option<PlanId>,
     /// outerCTEs: visible CTE definitions from enclosing WITH clauses.
     pub outer_ctes: Vec<CteInfo<'ast>>,
     /// allocIDForCTEStorage: next storage ID for a CTE in this statement.
