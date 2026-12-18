@@ -693,6 +693,8 @@ impl ExecutorBuilder {
                 );
                 return None;
             }
+            // b.buildTableSample(v): the region sampler (TableSampleExecutor) is D12.1.
+            PhysicalKind::TableSample => ("D12.1", "TABLESAMPLE REGIONS (TableSampleExecutor)"),
             _ => ("D12.0", "an executor for this plan"),
         };
         self.err = Some(blocked(block, what));

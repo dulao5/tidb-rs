@@ -2,7 +2,7 @@
 //!
 //! `DataSource`, a table scan before access paths are chosen. Fields that only the plan
 //! builder's hint and statistics handling fill (`AstIndexHints`, `IndexHints`,
-//! `IndexMergeHints`, `StatisticTable`, `TblColHists`, `PreferPartitions`, `SampleInfo`,
+//! `IndexMergeHints`, `StatisticTable`, `TblColHists`, `PreferPartitions`,
 //! `IS`) join with the builder (VS1-21) and the statistics (VS1-29): no function here reads
 //! them. `Table table.Table` is read only for `Type().IsClusterTable()`, kept as the flag
 //! `is_cluster_table` (the plan builder sets it from the table).
@@ -97,6 +97,8 @@ pub struct DataSource {
     pub prefer_store_type: isize,
     /// PreferPartitions stores the partition list for each preferred store type (`PreferTiKV` / `PreferTiFlash`).
     pub prefer_partitions: HashMap<isize, Vec<CIStr>>,
+    /// SampleInfo (TABLESAMPLE).
+    pub sample_info: Option<Arc<crate::util::tablesampler::TableSampleInfo>>,
     /// IndexHints holds comment-style index hints from `PlanHints::index_hint_list`.
     pub index_hints: Vec<crate::hint::HintedIndex>,
     /// IndexMergeHints holds matched `USE_INDEX_MERGE` hints for this DataSource.
@@ -173,6 +175,7 @@ impl DataSource {
             common_handle_lens: Vec::new(),
             prefer_store_type: 0,
             prefer_partitions: HashMap::new(),
+            sample_info: None,
             index_hints: Vec::new(),
             index_merge_hints: Vec::new(),
             is_for_update_read: false,
