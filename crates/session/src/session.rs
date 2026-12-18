@@ -3279,6 +3279,37 @@ impl SessionContext for SessionCore {
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
         fetch_runaway_watches_from_domain(self.get_domain()).boxed()
     }
+    // glue: D12.13 CSD3 Domain::fetch_analyze_jobs hook for INFORMATION_SCHEMA.ANALYZE_STATUS
+    fn fetch_analyze_jobs(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::AnalyzeJobEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => {
+                    let rows = d.fetch_analyze_jobs().await?;
+                    Ok(rows
+                        .into_iter()
+                        .map(|r| tidb_executor::glue::AnalyzeJobEntry {
+                            table_schema: r.table_schema,
+                            table_name: r.table_name,
+                            partition_name: r.partition_name,
+                            job_info: r.job_info,
+                            processed_rows: r.processed_rows,
+                            start_time_utc: r.start_time_utc,
+                            end_time_utc: r.end_time_utc,
+                            state: r.state,
+                            fail_reason: r.fail_reason,
+                            instance: r.instance,
+                            process_id: r.process_id,
+                        })
+                        .collect())
+                }
+                None => Ok(Vec::new()),
+            }
+        }
+        .boxed()
+    }
     // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for INFORMATION_SCHEMA.TIDB_SERVERS_INFO
     fn fetch_all_server_info(
         &mut self,

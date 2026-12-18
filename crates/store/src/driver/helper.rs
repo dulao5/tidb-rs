@@ -701,6 +701,19 @@ impl<'a> PdHttpHelperClient<'a> {
         };
         self.get_json(&path).await
     }
+
+    /// `pd.Client.GetAllRegionLabelRules` (`GET /pd/api/v1/config/region-label/rules`).
+    // glue: pd/client/http.GetAllRegionLabelRules
+    pub async fn get_all_region_label_rules(&self) -> Result<Vec<PdLabelRule>, Error> {
+        let rules: Option<Vec<PdLabelRuleRaw>> = self
+            .get_json("/pd/api/v1/config/region-label/rules")
+            .await?;
+        Ok(rules
+            .unwrap_or_default()
+            .into_iter()
+            .map(PdLabelRule::from_raw)
+            .collect())
+    }
 }
 
 /// PD HTTP `RegionEpoch` (`pd/client/http/types.go`).
@@ -908,6 +921,86 @@ pub struct PdRegionStats {
     pub store_leader_count: BTreeMap<u64, i64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub store_peer_count: BTreeMap<u64, i64>,
+}
+
+/// PD HTTP `RegionLabel` (`pd/client/http/types.go`, used by `INFORMATION_SCHEMA.ATTRIBUTES`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PdRegionLabel {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// One element of `PdLabelRule::data` projected to pure Rust (no `serde_json` dependency in
+/// `tidb-executor`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdLabelRuleData {
+    pub is_object: bool,
+    pub start_key: Option<String>,
+    pub end_key: Option<String>,
+}
+
+/// PD HTTP `LabelRule` (`pd/client/http/types.go`, used by `INFORMATION_SCHEMA.ATTRIBUTES`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PdLabelRule {
+    pub id: String,
+    pub labels: Vec<PdRegionLabel>,
+    pub rule_type: String,
+    pub data: Option<Vec<PdLabelRuleData>>,
+}
+
+#[derive(Deserialize)]
+struct PdLabelRuleRaw {
+    #[serde(default)]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    labels: Vec<PdRegionLabel>,
+    #[serde(default)]
+    rule_type: String,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+impl PdLabelRule {
+    // glue: projects PD label rule raw JSON to pure-Rust PdLabelRule
+    fn from_raw(raw: PdLabelRuleRaw) -> Self {
+        let data = match raw.data {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(items)) => Some(
+                items
+                    .into_iter()
+                    .map(|item| match item {
+                        serde_json::Value::Object(map) => {
+                            let val_to_str = |v: &serde_json::Value| -> String {
+                                match v {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                }
+                            };
+                            PdLabelRuleData {
+                                is_object: true,
+                                start_key: map.get("start_key").map(val_to_str),
+                                end_key: map.get("end_key").map(val_to_str),
+                            }
+                        }
+                        _ => PdLabelRuleData {
+                            is_object: false,
+                            start_key: None,
+                            end_key: None,
+                        },
+                    })
+                    .collect(),
+            ),
+            Some(_) => Some(Vec::new()),
+        };
+        Self {
+            id: raw.id,
+            labels: raw.labels,
+            rule_type: raw.rule_type,
+            data,
+        }
+    }
 }
 
 /// TableInfo stores the information of a table, partition, or index (`helper.TableInfo`).
@@ -2379,6 +2472,13 @@ mod tests {
                 body: br#"{"count":9}"#.to_vec(),
             },
         );
+        responses.insert(
+            "/pd/api/v1/config/region-label/rules".to_owned(),
+            DiagHttpResponse {
+                status: 200,
+                body: br#"[{"id":"schema/test/t1","labels":[{"key":"merge_option","value":"allow"},{"key":"db","value":"test"},{"key":"table","value":"t1"}],"rule_type":"key-range","data":[{"start_key":"7480000000000000ff395f720000000000fa","end_key":"7480000000000000ff3a5f720000000000fa"}]}]"#.to_vec(),
+            },
+        );
 
         let mock = Arc::new(MockCsd2bDiagStore {
             responses: Mutex::new(responses),
@@ -2413,6 +2513,18 @@ mod tests {
         assert_eq!(rec_stats.storage_size, 5);
         assert!(rec_stats.store_peer_count.is_empty());
 
+        let label_rules = cli.get_all_region_label_rules().await.unwrap();
+        assert_eq!(label_rules.len(), 1);
+        assert_eq!(label_rules[0].id, "schema/test/t1");
+        assert_eq!(label_rules[0].rule_type, "key-range");
+        assert_eq!(label_rules[0].labels.len(), 3);
+        assert_eq!(
+            label_rules[0].data.as_ref().unwrap()[0]
+                .start_key
+                .as_deref(),
+            Some("7480000000000000ff395f720000000000fa")
+        );
+
         let seen = mock.seen_paths.lock().clone();
         assert_eq!(
             seen,
@@ -2422,6 +2534,7 @@ mod tests {
                 count_path,
                 table_path,
                 record_path,
+                "/pd/api/v1/config/region-label/rules".to_owned(),
             ]
         );
     }

@@ -8981,13 +8981,14 @@ impl<'ast> PlanBuilder<'ast> {
             TableStorageStatsExtractor, TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
-            TableClientErrorsSummaryByUser, TableClientErrorsSummaryGlobal, TableClusterConfig,
-            TableClusterInfo, TableCollationCharacterSetApplicability, TableCollations,
-            TableColumnPrivileges, TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks,
-            TableEngines, TableKeyColumn, TableKeywords, TableMemoryUsage,
-            TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions, TablePlacementPolicies,
-            TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
+            TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
+            TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
+            TableClientErrorsSummaryGlobal, TableClusterConfig, TableClusterInfo,
+            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
+            TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
+            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
+            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
+            TableProfiling, TableReferConst, TableResourceGroups, TableRunawayWatches,
             TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
             TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
             TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
@@ -9068,7 +9069,10 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableMetricTables
                     | TableTiDBServersInfo
                     | TableTiKVStoreStatus
-                    | TableClusterInfo => (true, None),
+                    | TableClusterInfo
+                    | TableAnalyzeStatus
+                    | TableAttributes
+                    | TableResourceGroups => (true, None),
                     _ => (false, None),
                 }
             } else {
