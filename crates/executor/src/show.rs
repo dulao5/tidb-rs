@@ -594,7 +594,6 @@ impl ShowExec {
     }
 
     // go: ShowExec.fetchShowTables L1
-    // go-fix: pingcap/tidb@d916614026 #60313
     async fn fetch_show_tables(&mut self) -> Result<(), Error> {
         if let (Some(checker), Some(_)) = (self.privilege_manager.as_deref(), &self.session_user)
             && !checker.db_is_visible(&self.active_roles, &self.db_name.o)
@@ -623,17 +622,13 @@ impl ShowExec {
         let mut table_names = Vec::new();
         let mut table_types: HashMap<String, String> = HashMap::new();
         for v in show_infos {
-            // Test with mysql.AllPrivMask means any privilege would be OK.
-            // TODO: Should consider column privileges, which also make a table visible.
-            // Difference from Go v8.5.8 (security, ruling R104): CREATE TEMPORARY TABLES alone
-            // does not make a table visible, as in the later upstream fix `60313`.
             if let Some(checker) = self.privilege_manager.as_deref()
                 && !checker.request_verification(
                     &self.active_roles,
                     &self.db_name.o,
                     &v.name.o,
                     "",
-                    mysql::PrivilegeType(mysql::AllPrivMask.0 & !mysql::CreateTMPTablePriv.0),
+                    mysql::AllPrivMask,
                 )
             {
                 continue;
