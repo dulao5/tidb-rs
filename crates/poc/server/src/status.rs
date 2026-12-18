@@ -1625,7 +1625,7 @@ pub(crate) mod tests {
     fn status_server_and_watchdogs_run_on_control_runtime_under_blocked_exec_pool() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         use tidb_runtime::{ControlRuntime, Runtime, RuntimeConfig, Topology};
         use tidb_sessionctx::session_mgr::SessionManager;
@@ -1710,50 +1710,61 @@ pub(crate) mod tests {
             });
         assert_eq!(wd_threads, "tidb-rs-ctrl");
 
-        // Block BOTH data-plane worker threads 100%.
-        let stop_spin = Arc::new(AtomicBool::new(false));
-        let barrier = Arc::new(Barrier::new(3));
+        // Block BOTH data-plane worker threads 100% using OS barriers (no busy-spin CPU burn that
+        // could starve the OS scheduler on a 2-vCPU CI runner). `release_barrier` is only reached
+        // after all HTTP requests complete, so any status accept/connection task accidentally
+        // spawned onto `data_rt` deterministically deadlocks until the 2 s timeout.
+        let entered_barrier = Arc::new(Barrier::new(3));
+        let release_barrier = Arc::new(Barrier::new(3));
         let mut hogs = Vec::new();
         for _ in 0..2 {
-            let stop = Arc::clone(&stop_spin);
-            let b = Arc::clone(&barrier);
-            hogs.push(data_rt.pool().spawn_connection("cpu-hog", async move {
-                b.wait();
-                while !stop.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
-                }
-            }));
+            let entered = Arc::clone(&entered_barrier);
+            let release = Arc::clone(&release_barrier);
+            hogs.push(
+                data_rt
+                    .pool()
+                    .spawn_connection("worker-blocker", async move {
+                        entered.wait();
+                        release.wait();
+                    }),
+            );
         }
-        barrier.wait();
+        entered_barrier.wait();
+
+        // Spawn a probe on `data_rt` while both worker threads are blocked; it must remain
+        // unpolled until `release_barrier.wait()` proves the data-plane pool was genuinely frozen.
+        let data_probe_ran = Arc::new(AtomicBool::new(false));
+        let probe_flag = Arc::clone(&data_probe_ran);
+        let data_probe = data_rt.pool().spawn_connection("data-probe", async move {
+            probe_flag.store(true, Ordering::SeqCst);
+        });
 
         // Hit /status and /metrics from an independent client runtime while ExecPool is frozen.
         let client_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let max_latency = client_rt.block_on(async {
-            let mut worst = Duration::ZERO;
+        client_rt.block_on(async {
             for path in ["/status", "/metrics", "/status", "/metrics", "/status"] {
-                let t0 = Instant::now();
                 let resp = tokio::time::timeout(Duration::from_secs(2), get(addr, path))
                     .await
                     .expect("status endpoint must not stall under blocked ExecPool");
-                let elapsed = t0.elapsed();
                 assert!(resp.starts_with("HTTP/1.1 200 OK"), "{path}: {resp}");
-                if elapsed > worst {
-                    worst = elapsed;
-                }
             }
-            worst
         });
+        assert!(
+            !data_probe_ran.load(Ordering::SeqCst),
+            "data_rt probe must not run while both ExecPool workers are blocked"
+        );
 
-        stop_spin.store(true, Ordering::Relaxed);
+        release_barrier.wait();
         for h in hogs {
             let _ = data_rt.block_on(h);
         }
+        let _ = data_rt.block_on(data_probe);
         assert!(
-            max_latency < Duration::from_millis(50),
-            "status server latency exceeded 50ms under blocked ExecPool: {max_latency:?}"
+            data_probe_ran.load(Ordering::SeqCst),
+            "data_rt probe must complete once ExecPool workers are released"
         );
 
         let _ = stop_status.send(());
