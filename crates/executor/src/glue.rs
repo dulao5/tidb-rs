@@ -292,6 +292,27 @@ pub trait SessionContext: Send {
     fn fetch_runaway_watches(&mut self) -> BoxFuture<'_, Result<Vec<RunawayWatchEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Fetches all registered TiDB servers from `InfoSyncer` (falling back to local server info
+    /// when `--schema-sync=false` leaves no `InfoSyncer` initialized) for
+    /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`).
+    // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for MemTableRetriever
+    fn fetch_all_server_info(&mut self) -> BoxFuture<'_, Result<Vec<ServerInfoEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// One TiDB server info row from `infosync.GetAllServerInfo` for
+/// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerInfoEntry {
+    pub ddl_id: String,
+    pub ip: String,
+    pub port: u32,
+    pub status_port: u32,
+    pub lease: String,
+    pub version: String,
+    pub git_hash: String,
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// One raw `(user, host, attribute)` row scanned from `mysql.user` for

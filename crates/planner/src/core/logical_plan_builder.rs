@@ -8571,12 +8571,13 @@ impl<'ast> PlanBuilder<'ast> {
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
             TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
             TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
-            TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
+            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
+            TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
+            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
             TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
-            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8637,7 +8638,9 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableTiDBTrx
                     | TableTrxSummary
                     | TableDeadlocks
-                    | TableRunawayWatches => (true, None),
+                    | TableRunawayWatches
+                    | TableMetricTables
+                    | TableTiDBServersInfo => (true, None),
                     _ => (false, None),
                 }
             } else {
@@ -8743,8 +8746,9 @@ impl<'ast> PlanBuilder<'ast> {
         // Local temporary tables are not yet ported in tidb-rs (D06.4 part 2); wire
         // detachment here when they land.
         let Some(is) = self.is.clone() else {
-            // glue: blocked-by:D05.4 (the statement's InfoSchema, PlanBuilder.Init)
-            return Err(blocked("D05.4", "the InfoSchema of the plan builder"));
+            // PlanBuilder.Init always gets the statement's InfoSchema in Go: an internal
+            // error (D05.4 stale read spec §1.3).
+            return Err(ErrInternal.gen_with_stack("the plan builder has no InfoSchema", vec![]));
         };
 
         let tbl = is.0.table_by_name(&db_name, &ci(&tn.name))?;

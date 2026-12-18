@@ -302,7 +302,9 @@ pub trait ClientHelper: Send + Sync + 'static {
 
     /// `ClientHelper.SendReqCtx(bo, req, regionID, timeout, et, directStoreAddr)`: one
     /// coprocessor RPC with client-go's retries; region errors the caller must handle come
-    /// back in the response. Returns `(resp, rpcCtx, storeAddr)`.
+    /// back in the response. Returns `(resp, rpcCtx, storeAddr)`. `stale_read` is what the
+    /// worker set on the request (`EnableStaleWithMixedReplicaRead` /
+    /// `DisableStaleReadMeetLock`, or neither).
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot ClientHelper.SendReqCtx
     fn send_req_ctx(
         &self,
@@ -311,6 +313,7 @@ pub trait ClientHelper: Send + Sync + 'static {
         region: RegionVerID,
         timeout: Duration,
         replica_read: tikv_client::ReplicaRead,
+        stale_read: tikv_client::CopStaleRead,
     ) -> impl Future<Output = Result<(coprocessor::Response, Option<RPCContext>, String), Error>> + Send;
 
     /// `ClientHelper.ResolveLocksWithOpts` for the locks of `lock_info` (a shared-lock
