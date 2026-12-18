@@ -62,6 +62,7 @@ Go 里阻塞一个 goroutine 没有代价；照字面翻译成 Rust，阻塞的�
 | `go f()` | 数据面 `ExecPool::spawn`（M-GO）；后台循环放控制面运行时 `ControlRuntime`；阻塞的工作 `BlockingPool::spawn_blocking`（M-BLOCK） | 裸 `tokio::spawn`（没有时间片统计和停顿检测）、执行器里 `std::thread::spawn`，或随手用 `Handle::current()` 碰上的那个运行时 |
 | `time.Sleep` | `tokio::time::sleep(d).await`，和取消一起 `select!`；同步代码必须睡（如 `SLEEP()` 函数）时经 `block_in_place`（见 `run_sleep_blocking`） | 在 worker 上 `std::thread::sleep` |
 | 请求路径上的阻塞系统调用：DNS、文件、socket | `tokio::net::lookup_host`、`tokio::net::TcpStream`、`tokio::fs`，或 `spawn_blocking`（M-BLOCK）；只在启动时、运行时外执行的可以同步 | `to_socket_addrs()`、`std::net::TcpStream::connect`、`std::fs::*` 写在 `async fn` 或它同步调用的函数里 |
+| server-streaming RPC（Go 每攒满一批 `stream.Send`，客户端断开即返回） | 有界 `tokio::sync::mpsc`（容量 1–几批）+ 流式 body，生产端在 `spawn_blocking` 里逐批 `blocking_send`，发送失败（接收端被 drop：LIMIT / KILL / 断连）即停止读取 | 在内存里收齐全部结果再一次性编码；生产端不看取消、读完所有文件（#1265 评审）|
 | 同步调用异步（Go 没有这个问题） | 多线程运行时 `block_in_place(\|\| handle.block_on(fut))`；current-thread 运行时不能阻塞，报错（见 `run_sync_load`） | 在 async 上下文里 `Handle::block_on`（panic）或 `futures::executor::block_on`（current-thread 上等 TiKV I/O 会死锁） |
 | `sync.Cond` | `tokio::sync::Notify`（先拿到 `notified()` 再检查条件，避免丢唤醒）或 `watch` | 在 async 代码里 `Condvar::wait` |
 | `make(chan T, n)` | 有界 `mpsc::channel(n)`，容量照抄 Go（M-CH）；无缓冲 channel 是 rendezvous（N3 spec 3.1 第 4 条：容量 1 加确认） | `unbounded_channel`（没有背压，内存无界，改变了 Go 的流控）；`std::sync::mpsc::channel`（无界，且接收是阻塞的） |

@@ -75,6 +75,7 @@ UNLESS_AWAITED = re.compile(
     r"|\bFile::(?:open|create)\s*\("
     r"|\bfs::(?:read|read_to_string|read_to_end|read_dir|write|copy|rename|remove_file|remove_dir"
     r"|remove_dir_all|create_dir|create_dir_all|metadata|symlink_metadata|canonicalize|hard_link)\s*\("
+    r"|\b(?:f?statvfs|getifaddrs)\s*\("
 )
 
 ASYNC_FN = re.compile(r"\basync\s+(?:unsafe\s+)?fn\s+\w+")

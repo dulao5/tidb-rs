@@ -29,6 +29,8 @@ async fn f(rx: std::sync::mpsc::Receiver<u8>, addr: &str) {
     let _ = futures::executor::block_on(g());
     let _ = std::net::TcpStream::connect(addr)?;
     let _ = std::fs::read_to_string("/proc/version");
+    let _ = nix::sys::statvfs::statvfs("/");
+    let _ = nix::ifaddrs::getifaddrs();
     let _ = cvar.wait_timeout(guard, d);
     barrier.wait();
     handle.join().unwrap();
@@ -37,7 +39,7 @@ async fn f(rx: std::sync::mpsc::Receiver<u8>, addr: &str) {
 '''
         self.assertEqual(calls(src), [
             "recv_timeout", "recv()", "thread::sleep", "to_socket_addrs", "block_on",
-            "TcpStream::connect", "fs::read_to_string", "wait_timeout", "wait", "join()",
+            "TcpStream::connect", "fs::read_to_string", "statvfs", "getifaddrs", "wait_timeout", "wait", "join()",
             "blocking_send"])
 
     def test_async_blocks_and_closures(self):
