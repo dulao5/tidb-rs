@@ -80,6 +80,8 @@ pub enum LogicalKind {
     CTE,
     /// `*logicalop.LogicalCTETable`.
     CTETable,
+    /// `*logicalop.LogicalExpand`.
+    Expand,
 }
 
 /// Physical operator kinds (`M-IFACE`). Variants are added with the operators.
@@ -136,6 +138,8 @@ pub enum PhysicalKind {
     Apply,
     /// `*PhysicalMaxOneRow`.
     MaxOneRow,
+    /// `*PhysicalExpand`.
+    Expand,
     /// `*Simple`.
     Simple,
     /// `*Set`.

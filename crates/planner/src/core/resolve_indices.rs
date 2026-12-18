@@ -32,16 +32,48 @@ use tidb_expression::{Column, Expr, ExprRef, Schema, merge_schema, new_schema};
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::initialize::flatten_list_push_down_plan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, NominalSort, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexReader,
-    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalShuffle,
-    PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
-    find_plan_by_id,
+    BasePhysicalAgg, NominalSort, PhysicalExpand, PhysicalHashJoin, PhysicalIndexJoin,
+    PhysicalIndexReader, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
+    PhysicalShuffle, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalWindow, find_plan_by_id,
 };
 use crate::core::util::{BaseSchemaProducer, PhysicalSchemaProducer};
 use crate::logicalop::JoinType;
 use crate::physicalop::make_mut_plan;
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
+
+impl PhysicalExpand {
+    /// ResolveIndicesItself resolve indices for PhysicalPlan itself
+    // go: PhysicalExpand.ResolveIndicesItself L1 [M-EXPR]
+    pub fn resolve_indices_itself(&mut self) -> Result<(), Error> {
+        let child = Arc::clone(&self.sp.base.children[0]);
+        // for version 1
+        for gs in self.grouping_sets.0.iter_mut() {
+            for grouping_exprs in gs.0.iter_mut() {
+                for k in 0..grouping_exprs.0.len() {
+                    let g_expr = grouping_exprs.0[k].resolve_indices(child.schema())?;
+                    grouping_exprs.0[k] = g_expr;
+                }
+            }
+        }
+        // for version 2
+        for one_level in self.level_exprs.iter_mut() {
+            for expr in one_level.iter_mut() {
+                // expr in expand level-projections only contains column ref and literal constant projection.
+                *expr = expr.resolve_indices(child.schema())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// ResolveIndices implements Plan interface.
+    // go: PhysicalExpand.ResolveIndices L1 [M-CTX]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.sp.resolve_indices(ctx)?;
+        self.resolve_indices_itself()
+    }
+}
 
 impl PhysicalProjection {
     /// ResolveIndicesItself resolve indices for PhysicalPlan itself
