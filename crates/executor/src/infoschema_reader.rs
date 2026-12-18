@@ -40,14 +40,14 @@ use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
 use tidb_infoschema::memtables::{
     CatalogVal, ForeignKeyType, PrimaryConstraint, PrimaryKeyType, TableCharacterSets,
     TableCheckConstraints, TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
-    TableClientErrorsSummaryGlobal, TableCollationCharacterSetApplicability, TableCollations,
-    TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
-    TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables, TablePartitions,
-    TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
-    TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
-    TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo,
-    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
-    UniqueKeyType, get_sharding_info,
+    TableClientErrorsSummaryGlobal, TableClusterInfo, TableCollationCharacterSetApplicability,
+    TableCollations, TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn,
+    TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory, TableMetricTables,
+    TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
+    TableRunawayWatches, TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics,
+    TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
+    TableTiDBServersInfo, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
+    TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::metric_table_def::METRIC_TABLE_MAP;
 use tidb_infoschema::table::TableRef;
@@ -151,6 +151,8 @@ pub(crate) struct MemTableRetriever {
     stmt_time_zone: Arc<Location>,
     memory_usage_snapshot: Option<MemoryUsageSnapshot>,
     memory_usage_ops_history: Option<Vec<MemoryUsageOpsHistoryEntry>>,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    cluster_topo: Option<crate::cluster_info::ClusterTopologyInput>,
 }
 
 impl MemTableRetriever {
@@ -194,7 +196,21 @@ impl MemTableRetriever {
             stmt_time_zone,
             memory_usage_snapshot: None,
             memory_usage_ops_history: None,
+            store: None,
+            cluster_topo: None,
         }
+    }
+
+    /// Attaches storage and pre-fetched etcd cluster topology captured in `build_mem_table` (`D12.13 CSD6`, N2).
+    // glue: builder setter for Storage + ClusterTopologyInput
+    pub(crate) fn with_cluster_context(
+        mut self,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+        cluster_topo: Option<crate::cluster_info::ClusterTopologyInput>,
+    ) -> Self {
+        self.store = store;
+        self.cluster_topo = cluster_topo;
+        self
     }
 
     /// Attaches the session user identity captured in `build_mem_table` (N2).
@@ -260,13 +276,31 @@ impl MemTableRetriever {
     }
 
     /// `memtableRetriever.retrieve` (`infoschema_reader.go:111-268`).
-    // go: memtableRetriever.retrieve L2 (InfoSchema, stats handle, time zone, profiling, variables_info, and privilege context are captured in build_mem_table, N2; IS2+IS3+SM1 tables dispatched here)
+    // glue: convenience wrapper for tests without StatementContext
+    #[cfg(test)]
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
+        self.retrieve_with_stmt(None).await
+    }
+
+    /// `memtableRetriever.retrieve` (`infoschema_reader.go:111-268`).
+    // go: memtableRetriever.retrieve L2 (InfoSchema, stats handle, time zone, profiling, variables_info, cluster topology, and privilege context are captured in build_mem_table, N2; IS2+IS3+SM1+CSD1+CSD6 tables dispatched here)
+    pub(crate) async fn retrieve_with_stmt(
+        &mut self,
+        stmt_ctx: Option<&tidb_sessionctx::stmtctx::StatementContext>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
         if self.retrieved {
             return Ok(Vec::new());
         }
         if !self.initialized {
             match self.table.name.o.as_str() {
+                TableClusterInfo => {
+                    if !self.has_priv("", "", mysql::ProcessPriv) {
+                        return Err(
+                            ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["PROCESS"])
+                        );
+                    }
+                    self.data_for_tidb_cluster_info(stmt_ctx).await?;
+                }
                 TableSchemata => self.set_data_from_schemata()?,
                 TableStatistics => self.set_data_for_statistics().await?,
                 TableTables => self.set_data_from_tables().await?,
@@ -2040,6 +2074,73 @@ impl MemTableRetriever {
         let rows = self.precomputed_rows.take().unwrap_or_default();
         for row in &rows {
             self.record_memory_consume(row)?;
+        }
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// `memtableRetriever.dataForTiDBClusterInfo` (`infoschema_reader.go:1814-1857`).
+    // go: memtableRetriever.dataForTiDBClusterInfo L2 (uses Storage::diag_storage + etcd topology captured in build_mem_table, N2; SEM disabled)
+    async fn data_for_tidb_cluster_info(
+        &mut self,
+        stmt_ctx: Option<&tidb_sessionctx::stmtctx::StatementContext>,
+    ) -> Result<(), Error> {
+        let topo = self.cluster_topo.clone().unwrap_or_default();
+        let servers = match crate::cluster_info::get_cluster_server_info(
+            &topo,
+            self.store.as_deref(),
+            stmt_ctx,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                self.rows.clear();
+                return Err(err);
+            }
+        };
+        let mut rows = Vec::with_capacity(servers.len());
+        let now_sys = SystemTime::now();
+        let now_go = system_time_to_go_time_local(now_sys);
+        for server in servers {
+            let (start_time_native, uptime_str) = if server.start_timestamp > 0 {
+                let start_go = gotime::unix(server.start_timestamp, 0).in_loc(&gotime::local());
+                let elapsed_ns = match now_sys.duration_since(
+                    UNIX_EPOCH + std::time::Duration::from_secs(server.start_timestamp as u64),
+                ) {
+                    Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+                    Err(e) => {
+                        let d = e.duration();
+                        -i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+                    }
+                };
+                (
+                    new_time(from_go_time(&start_go), mysql::TypeDatetime, 0),
+                    gotime::duration_string(elapsed_ns),
+                )
+            } else {
+                (
+                    new_time(from_go_time(&now_go), mysql::TypeDatetime, 0),
+                    String::new(),
+                )
+            };
+            let server_type = if server.server_type == "tiflash" && server.engine_role == "write" {
+                crate::cluster_info::TIFLASH_WRITE
+            } else {
+                server.server_type.as_str()
+            };
+            let row = vec![
+                str_datum(server_type),
+                str_datum(&server.address),
+                str_datum(&server.status_addr),
+                str_datum(&server.version),
+                str_datum(&server.git_hash),
+                new_time_datum(start_time_native),
+                str_datum(&uptime_str),
+                new_int_datum(server.server_id as i64),
+            ];
+            self.record_memory_consume(&row)?;
+            rows.push(row);
         }
         self.rows = rows;
         Ok(())
@@ -4952,6 +5053,7 @@ mod tests {
                 version: "8.5.8".to_owned(),
                 git_hash: "abc123".to_owned(),
                 labels: labels_b,
+                ..crate::glue::ServerInfoEntry::default()
             },
             crate::glue::ServerInfoEntry {
                 ddl_id: "node-a".to_owned(),
@@ -4962,6 +5064,7 @@ mod tests {
                 version: "8.5.8".to_owned(),
                 git_hash: "def456".to_owned(),
                 labels: BTreeMap::new(),
+                ..crate::glue::ServerInfoEntry::default()
             },
         ]);
         let mut srv_ret = MemTableRetriever::new(
@@ -4988,5 +5091,271 @@ mod tests {
         assert_eq!(srv_rows[1][2].get_int64(), 4001);
         assert_eq!(srv_rows[1][7].get_string(), b"role=read-only,zone=us-east");
         assert!(srv_ret.retrieve().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn csd6_cluster_info_retriever_priv_and_rows() {
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreLabel, DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct DenyAllPriv;
+        impl PrivilegeManager for DenyAllPriv {
+            fn request_verification(
+                &self,
+                _: &[RoleIdentity],
+                _: &str,
+                _: &str,
+                _: &str,
+                _: mysql::PrivilegeType,
+            ) -> bool {
+                false
+            }
+            fn request_verification_with_user(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: mysql::PrivilegeType,
+                _: Option<&UserIdentity>,
+            ) -> bool {
+                false
+            }
+            fn request_dynamic_verification(&self, _: &[RoleIdentity], _: &str, _: bool) -> bool {
+                false
+            }
+            fn request_dynamic_verification_with_user(
+                &self,
+                _: &str,
+                _: bool,
+                _: Option<&UserIdentity>,
+            ) -> bool {
+                false
+            }
+            fn db_is_visible(&self, _: &[RoleIdentity], _: &str) -> bool {
+                true
+            }
+        }
+
+        struct ClusterInfoMockStore;
+        impl DiagStorage for ClusterInfoMockStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async {
+                    Ok(vec![DiagStoreMeta {
+                        id: 2,
+                        address: "10.0.0.4:3930".to_owned(),
+                        status_address: "10.0.0.4:20292".to_owned(),
+                        state: 0,
+                        version: "v8.5.8".to_owned(),
+                        git_hash: "tfhash".to_owned(),
+                        start_timestamp: 1700000000,
+                        labels: vec![
+                            DiagStoreLabel {
+                                key: "engine".to_owned(),
+                                value: "tiflash".to_owned(),
+                            },
+                            DiagStoreLabel {
+                                key: "engine_role".to_owned(),
+                                value: "write".to_owned(),
+                            },
+                        ],
+                        ..DiagStoreMeta::default()
+                    }])
+                })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://10.0.0.2:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                _addr: &'a str,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let resp = if path == "/pd/api/v1/status" {
+                    DiagHttpResponse {
+                        status: 200,
+                        body: br#"{"version":"v8.5.8","git_hash":"pdhash","start_timestamp":1700000000}"#.to_vec(),
+                    }
+                } else {
+                    DiagHttpResponse {
+                        status: 404,
+                        body: b"not found".to_vec(),
+                    }
+                };
+                Box::pin(async move { Ok(resp) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for ClusterInfoMockStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "ci-mock".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "ci-mock".to_owned()
+            }
+            fn describe(&self) -> String {
+                "ci-mock".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        let mut builder = new_builder(None, None, new_data());
+        builder
+            .init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1)
+            .await
+            .unwrap();
+        let is = Arc::new(builder.build(u64::MAX).await);
+        let tbl = is
+            .table_by_name(
+                Ctx::background(),
+                &CIStr::new("information_schema"),
+                &CIStr::new(TableClusterInfo),
+            )
+            .await
+            .unwrap();
+        let meta = Arc::clone(tbl.meta());
+        let cols: Vec<Arc<ColumnInfo>> = meta.columns.as_deref().unwrap_or(&[]).to_vec();
+
+        // 1. Missing PROCESS privilege -> 1227.
+        let mut denied = MemTableRetriever::new(
+            Arc::clone(&meta),
+            cols.clone(),
+            None,
+            Arc::clone(&is),
+            Some(Arc::new(DenyAllPriv)),
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        );
+        let err = denied.retrieve().await.unwrap_err();
+        assert!(
+            err.to_string().contains("PROCESS"),
+            "expected PROCESS access denied, got {err}"
+        );
+
+        // 2. Authorized query returns tidb + pd + tiflash_write rows.
+        let topo = crate::cluster_info::ClusterTopologyInput {
+            tidb_nodes: vec![crate::glue::ServerInfoEntry {
+                ddl_id: "d1".to_owned(),
+                ip: "10.0.0.1".to_owned(),
+                port: 4000,
+                status_port: 10080,
+                version: "8.0.11-TiDB-v8.5.8".to_owned(),
+                git_hash: "dbhash".to_owned(),
+                start_timestamp: 0,
+                server_id: 77,
+                ..crate::glue::ServerInfoEntry::default()
+            }],
+            ..crate::cluster_info::ClusterTopologyInput::default()
+        };
+        let mut ok_r = MemTableRetriever::new(
+            meta,
+            cols,
+            None,
+            is,
+            None,
+            Vec::new(),
+            None,
+            gotime::utc(),
+            None,
+            false,
+            None,
+        )
+        .with_cluster_context(Some(Arc::new(ClusterInfoMockStore)), Some(topo));
+        let rows = ok_r.retrieve().await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0].get_string(), b"tidb");
+        assert_eq!(rows[0][3].get_string(), b"8.5.8");
+        assert_eq!(rows[0][6].get_string(), b"");
+        assert_eq!(rows[0][7].get_int64(), 77);
+        assert_eq!(rows[1][0].get_string(), b"pd");
+        assert!(!rows[1][6].get_string().is_empty());
+        assert_eq!(rows[2][0].get_string(), b"tiflash_write");
+        assert!(ok_r.retrieve().await.unwrap().is_empty());
     }
 }

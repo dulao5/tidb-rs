@@ -35,6 +35,7 @@ pub mod analyze_utils;
 mod basic_executors_test;
 pub mod batch_point_get;
 pub mod builder;
+pub(crate) mod cluster_info;
 pub mod compiler;
 pub mod consistency;
 pub mod cte;
