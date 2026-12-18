@@ -24,10 +24,12 @@ use tidb_types::datum::Datum;
 
 /// Pure-async equivalent of Go `doSleep` (`pkg/expression/builtin_miscellaneous_vec.go`).
 ///
-/// Waits on Tokio's timer wheel until `secs` elapses or `cancel` fires; on kill, calls
-/// `vars.handle_sleep_kill()` (which resets `SQLKiller` when `no_tables && !in_dml`, matching Go)
-/// and returns `true`. Takes zero OS threads and works identically on `steal` and `no-steal`.
-// glue: pure-async SLEEP timer + KillCancel wait (D43, #1270)
+/// Waits on Tokio's timer wheel until `secs` elapses, `cancel` fires, or a 10 ms periodic
+/// `handle_sleep_kill()` tick detects a kill / disconnected client (matching Go's 10 ms ticker
+/// in `doSleep`, which drives `SQLKiller.HandleSignal()` -> `IsConnectionAlive`). On kill,
+/// `vars.handle_sleep_kill()` resets `SQLKiller` when `no_tables && !in_dml` and returns `true`.
+/// Takes zero OS threads and works identically on `steal` and `no-steal`.
+// glue: pure-async SLEEP timer + KillCancel + 10ms liveness poll (D43, #1270)
 pub(crate) async fn async_do_sleep(
     secs: f64,
     eval_ctx: &EvalContextRef,
@@ -37,7 +39,11 @@ pub(crate) async fn async_do_sleep(
         return Ok(false);
     }
     let total = Duration::from_secs_f64(secs.min(1e15));
-    let deadline = tokio::time::Instant::now() + total;
+    let now = tokio::time::Instant::now();
+    let deadline = now + total;
+    let tick = Duration::from_millis(10);
+    let mut ticker = tokio::time::interval_at(now + tick, tick);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if cancel.is_killed()
             && SessionVarsPropReader
@@ -60,6 +66,14 @@ pub(crate) async fn async_do_sleep(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 return Ok(false);
+            }
+            _ = ticker.tick() => {
+                if SessionVarsPropReader
+                    .get_session_vars(&**eval_ctx)?
+                    .handle_sleep_kill()
+                {
+                    return Ok(true);
+                }
             }
         }
     }

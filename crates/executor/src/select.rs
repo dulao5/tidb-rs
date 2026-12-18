@@ -409,6 +409,7 @@ pub struct SelectionExec {
     pub(crate) base: BaseExecutorV2,
 
     pub(crate) batched: bool,
+    pub(crate) has_sleep: bool,
     pub(crate) filters: Vec<ExprRef>,
     pub(crate) selected: Vec<bool>,
     pub(crate) input_row: Option<usize>,
@@ -483,11 +484,7 @@ impl Executor for SelectionExec {
             if child_result.num_rows() == 0 {
                 return Ok(());
             }
-            if self
-                .filters
-                .iter()
-                .any(|f| tidb_expression::util::expr_has_sleep(f))
-            {
+            if self.has_sleep {
                 let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
                 let eval_state_c = self.eval_state.clone();
                 let vec_enabled = self.ctx.enable_vectorized_expression;
@@ -548,6 +545,10 @@ impl SelectionExec {
         let child_result = exec::try_new_cache_chunk(self.base.meta.children(0).as_ref());
         mem_tracker.consume(child_result.memory_usage())?;
         self.batched = vectorizable(&self.filters);
+        self.has_sleep = self
+            .filters
+            .iter()
+            .any(|f| tidb_expression::util::expr_has_sleep(f));
         if self.batched {
             self.selected = Vec::with_capacity(chunk::InitialCapacity);
         }
@@ -561,10 +562,7 @@ impl SelectionExec {
     /// we have to set batch size to 1 to do the evaluation of filter and projection.
     // go: SelectionExec.unBatchedNext L1 [M-ROW]
     async fn un_batched_next(&mut self, ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
-        let has_sleep = self
-            .filters
-            .iter()
-            .any(|f| tidb_expression::util::expr_has_sleep(f));
+        let has_sleep = self.has_sleep;
         let child_result = self
             .child_result
             .as_mut()

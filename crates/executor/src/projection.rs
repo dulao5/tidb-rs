@@ -420,9 +420,11 @@ impl ProjectionExec {
 
         // For now a Projection can not be executed vectorially only because it
         // contains "SetVar" or "GetVar" functions, in this scenario this
-        // Projection can not be executed parallelly. Projections containing
-        // `SLEEP()` also run serially so top-level sleeps use the async timer
-        // path in row order without blocking worker threads (#1270).
+        // Projection can not be executed parallelly.
+        // Rust runtime choice (intentional timing difference vs Go, which only checks
+        // `!Vectorizable()` and may run parallel projection workers on large tables):
+        // force projections containing `SLEEP()` to run serially so top-level sleeps use
+        // the pure-async timer path without blocking worker threads (#1270).
         if self.num_workers > 0
             && (!self.evaluator_suit.vectorizable() || self.evaluator_suit.has_sleep())
         {

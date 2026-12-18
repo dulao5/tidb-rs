@@ -5435,6 +5435,48 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                     }
                 }
 
+                // 7. Client disconnect probe (`SqlKiller.is_connection_alive` returning false)
+                //    must terminate top-level `SELECT SLEEP(10)` via the 10ms liveness poll on
+                //    both `no-steal` and `steal` without blocking peer queries (#1279 review).
+                let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let alive_probe = Arc::clone(&alive);
+                killer.is_connection_alive.store(Some(Arc::new(Box::new(
+                    move || alive_probe.load(std::sync::atomic::Ordering::SeqCst),
+                )
+                    as tidb_memory::sqlkiller::AliveFn)));
+                let disc_t0 = Instant::now();
+                let disc_sleep_fut = exec_text_async(&mut s_sleep, "SELECT SLEEP(10)");
+                let disc_trigger_fut = async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let peer_rows = exec_text_async(&mut s_peer, "SELECT 1")
+                        .await
+                        .map_err(|e| format!("disconnect peer SELECT 1 failed: {e}"))?;
+                    let peer_done_at = disc_t0.elapsed();
+                    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, String>((peer_done_at, peer_rows))
+                };
+                let (disc_res, disc_trig_res) = tokio::join!(disc_sleep_fut, disc_trigger_fut);
+                let disc_elapsed = disc_t0.elapsed();
+                killer.is_connection_alive.store(None);
+                let disc_rows =
+                    disc_res.map_err(|e| format!("disconnected SELECT SLEEP(10) failed: {e}"))?;
+                let (disc_peer_at, _) = disc_trig_res?;
+                if disc_peer_at >= Duration::from_millis(250) {
+                    return Err(format!(
+                        "disconnect peer SELECT 1 stalled until {disc_peer_at:?} (>= 250ms)"
+                    ));
+                }
+                if disc_rows != vec![vec!["1".to_owned()]] {
+                    return Err(format!(
+                        "disconnected SELECT SLEEP(10) expected [[1]], got {disc_rows:?}"
+                    ));
+                }
+                if disc_elapsed >= Duration::from_secs(3) {
+                    return Err(format!(
+                        "disconnected SELECT SLEEP(10) took {disc_elapsed:?} (>= 3s; probe not polled)"
+                    ));
+                }
+
                 Ok(())
             }
             .await;
