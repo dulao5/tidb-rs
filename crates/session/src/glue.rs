@@ -258,6 +258,10 @@ impl Oracle for CtxOracle {
     fn get_external_timestamp(&self) -> TsFuture {
         self.inner.get_external_timestamp()
     }
+    // glue: forward GetStaleTimestamp
+    fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+        self.inner.get_stale_timestamp(txn_scope, prev_second)
+    }
 }
 
 #[cfg(test)]
