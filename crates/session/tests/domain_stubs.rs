@@ -1,6 +1,6 @@
 //! Integration tests for D06.5 Part 2c-2 session boundary:
 //! - `SessionCore::get_domain`
-//! - `get_snapshot_info_schema` (`blocked-by:D05.4`, stale read, until `tidb_snapshot` runs on the new stack)
+//! - `get_snapshot_info_schema` (the domain's InfoSchema at a ts, D05.4 stale read)
 //! - SIEVE cache `NotResident` miss + bounded async warm-up retry in `Session::execute_stmt`
 //!   and `Session::prepare_stmt`.
 
@@ -449,10 +449,18 @@ async fn session_get_domain_and_snapshot_stub() {
     let got_dom = session.core().get_domain().expect("domain bound");
     assert!(Arc::ptr_eq(&got_dom, &domain));
 
-    let Err(err) = get_snapshot_info_schema(10) else {
-        panic!("expected blocked error");
+    // getSnapshotInfoSchema: the domain's InfoSchema at the ts (D05.4 stale read).
+    let is = get_snapshot_info_schema(session.core(), 10).await.unwrap();
+    assert_eq!(is.schema_meta_version(), 1);
+    assert!(is.schema_exists(&CIStr::new("test")));
+
+    // Without a domain (Go always has one): an internal error, not a boundary.
+    session.set_domain(None);
+    let Err(err) = get_snapshot_info_schema(session.core(), 10).await else {
+        panic!("expected an internal error without a domain");
     };
-    assert_eq!(blocked_by(&err), Some("D05.4"));
+    assert_eq!(blocked_by(&err), None);
+    assert_eq!(err.to_string(), "[planner:1815]the session has no domain");
 }
 
 #[tokio::test]
