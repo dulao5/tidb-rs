@@ -121,7 +121,7 @@ pub fn vectorized_execute(
 // go: evalOneVec L2 (the expression is evaluated through its RpnProgram, N4 §3.4)
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_range_loop)] // index loops kept in Go's shape
-pub(crate) fn eval_one_vec(
+pub fn eval_one_vec(
     ctx: &dyn EvalContext,
     st: &EvalState,
     rpn: &mut RpnState,
@@ -246,7 +246,7 @@ pub(crate) fn eval_one_vec(
 /// evalOneColumn: `expr` row by row over the rows of `input` (its `Sel()` if any), appended
 /// to output column `col_id`.
 // go: evalOneColumn L1
-pub(crate) fn eval_one_column(
+pub fn eval_one_column(
     ctx: &dyn EvalContext,
     st: &EvalState,
     expr: &Expr,
@@ -274,7 +274,7 @@ pub(crate) fn eval_one_column(
 
 /// evalOneCell: `expr` on one row, appended to output column `col_id`.
 // go: evalOneCell L1
-pub(crate) fn eval_one_cell(
+pub fn eval_one_cell(
     ctx: &dyn EvalContext,
     st: &EvalState,
     expr: &Expr,

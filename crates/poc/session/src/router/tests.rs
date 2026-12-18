@@ -658,6 +658,10 @@ fn kind_and_ast_precheck() {
         "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
         "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c LIMIT 10 OFFSET 2",
         "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > 10 ORDER BY k",
+        // GROUP BY ... WITH ROLLUP (the Expand operator) and GROUPING() route to the new stack.
+        "SELECT k, SUM(id) FROM t GROUP BY k WITH ROLLUP",
+        "SELECT DISTINCT k FROM t GROUP BY k WITH ROLLUP",
+        "SELECT k, GROUPING(k) FROM t GROUP BY k WITH ROLLUP",
         // VSJ-07 (VS-Join plan §4.1 rule b): joins of base tables route to the new stack.
         "SELECT c FROM t JOIN u ON t.id = u.id",
         "SELECT DISTINCT c FROM t JOIN u ON t.id = u.id",
@@ -698,6 +702,12 @@ fn kind_and_ast_precheck() {
         // D09.5: set operations (UNION / INTERSECT / EXCEPT), including derived tables and subqueries.
         "SELECT 1 UNION SELECT 2",
         "SELECT 1 UNION ALL SELECT 2",
+        // D05.4 stale read SR3: `AS OF TIMESTAMP` routes to the new stack, at any depth.
+        "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
+        "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
+        "SELECT (SELECT v FROM t AS OF TIMESTAMP @a WHERE id = 1) AS v",
         "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
         "SELECT c FROM t INTERSECT SELECT c FROM u",
         "SELECT c FROM t EXCEPT SELECT c FROM u",
@@ -755,15 +765,11 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
             Reason::Ast("locking clause"),
         ),
-        // Unported functions, AS OF, and parameter markers in a join's ON condition
-        // or table stay with the PoC.
+        // Unported functions and parameter markers in a join's ON condition stay with the
+        // PoC.
         (
             "SELECT c FROM t JOIN u ON json_schema_valid('{}', t.id) = u.id",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT c FROM t JOIN u ON t.id = ?",
@@ -778,10 +784,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM (SELECT json_schema_valid('{}', c) AS c FROM t) x",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
@@ -858,26 +860,10 @@ fn kind_and_ast_precheck() {
             "SELECT SUM(json_schema_valid('{}', k)) FROM t",
             Reason::Ast("function not ported"),
         ),
-        (
-            "SELECT k, SUM(id) FROM t GROUP BY k WITH ROLLUP",
-            Reason::Ast("WITH ROLLUP"),
-        ),
-        (
-            "SELECT DISTINCT k FROM t GROUP BY k WITH ROLLUP",
-            Reason::Ast("WITH ROLLUP"),
-        ),
         ("SELECT c FROM t FOR UPDATE", Reason::Ast("locking clause")),
         (
             "SELECT DISTINCT c FROM t FOR UPDATE",
             Reason::Ast("locking clause"),
-        ),
-        (
-            "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
-            Reason::Ast("AS OF"),
-        ),
-        (
-            "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT SUM(json_schema_valid('{}', c)) OVER () FROM t",
@@ -1097,6 +1083,84 @@ fn stale_read_states_never_read_tables_on_the_poc() {
                 assert!(res.is_ok(), "{mode:?} {state}: {res:?}");
             }
         }
+    }
+}
+
+/// A statement-level stale read (`AS OF TIMESTAMP`, D05.4 stale read spec §4 SR3) routes to
+/// the new stack and never falls back to the PoC: a boundary stub there is the client's 1235
+/// (the new stack's own, not the PoC's refusal of `AS OF` after a fallback), also in fallback
+/// mode, while the same read without `AS OF` still falls back.
+#[test]
+fn as_of_reads_never_fall_back_to_the_poc() {
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
+    let res = block_on(r.query(&mut p, "SELECT c FROM test.t WHERE id = 1"));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+    for sql in [
+        "SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT (SELECT c FROM test.t AS OF TIMESTAMP @a WHERE id = 1) AS v",
+        "SELECT c FROM (SELECT c FROM test.t AS OF TIMESTAMP NOW()) x",
+    ] {
+        p.log.clear();
+        script.lock().unwrap().log.clear();
+        assert_eq!(r.route(&parse(sql), &p, false), Route::New, "{sql}");
+        let res = block_on(r.query(&mut p, sql));
+        let want = sql_error(&blocked("D05.4", "this statement on the new stack"));
+        assert_eq!(res.as_ref().err(), Some(&want), "{sql}");
+        assert!(!script.lock().unwrap().log.is_empty(), "{sql}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run ")),
+            "{sql}: {:?}",
+            p.log
+        );
+    }
+}
+
+/// A boundary stub at PREPARE of a statement-level stale read (e.g. the metadata lock's
+/// `UpdateTableInfo`, `blocked-by:D06.3`, for an `AS OF` before a schema change, D05.4 stale
+/// read spec §6 item 17): `COM_STMT_PREPARE` returns the new stack's boundary error in both
+/// modes (the PoC refuses `AS OF` itself and never owns the statement, so nothing can read
+/// the latest rows); a text `PREPARE` falls back like other statements in fallback mode, where
+/// the PoC refuses every text `PREPARE` with its own 1235, and returns the boundary error in
+/// strict mode.
+#[test]
+fn as_of_prepare_blocked_on_the_new_stack_is_a_1235_never_a_poc_read() {
+    const AS_OF: &str = "SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = ?";
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        script.lock().unwrap().prepare = Some(Answer::Blocked("D06.3"));
+        let res = block_on(r.prepare(&mut p, 1, AS_OF));
+        let want = sql_error(&blocked(
+            "D06.3",
+            "preparing this statement on the new stack",
+        ));
+        assert_eq!(res.err(), Some(want), "{mode:?}");
+        assert!(r.owner(1).is_none(), "{mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("prepare")),
+            "{mode:?}: {:?}",
+            p.log
+        );
+        // The same blocked PREPARE without `AS OF` is still prepared by the PoC.
+        block_on(r.prepare(&mut p, 2, "SELECT c FROM test.t WHERE id = ?")).unwrap();
+        assert!(matches!(r.owner(2), Some(Owner::Poc(_))), "{mode:?}");
+
+        // Text PREPARE: its statement text is not parsed before routing.
+        script.lock().unwrap().answer = Some(Answer::Blocked("D06.3"));
+        let res = block_on(r.query(
+            &mut p,
+            "PREPARE s FROM 'SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = 1'",
+        ));
+        let e = res.unwrap_err();
+        assert_eq!((e.code, e.state), (1235, "42000"), "{mode:?}");
+        let want = if mode == NewStackMode::Strict {
+            "This version of TiDB doesn't yet support 'this statement on the new stack (blocked-by:D06.3)'"
+        } else {
+            "This version of TiDB doesn't yet support 'PREPARE statements (read-only prototype)'"
+        };
+        assert_eq!(e.message, want, "{mode:?}");
     }
 }
 
@@ -2069,7 +2133,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
     // never starts the statement.
     for sql in [
-        "SELECT x.c FROM (SELECT c FROM sbtest1 GROUP BY c WITH ROLLUP) x",
+        "SELECT x.c FROM (SELECT (SELECT @a := 1) AS c FROM sbtest1) x",
         "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT id FROM sbtest1 FOR UPDATE)",
     ] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
@@ -5418,14 +5482,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (derived WITH ROLLUP) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (derived WITH ROLLUP) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived table with a subquery `@var :=`) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived table with a subquery `@var :=`) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
             .block_on(r.query(
                 &mut p,
-                "SELECT a.id FROM (SELECT id FROM sbtest1 GROUP BY id WITH ROLLUP) a",
+                "SELECT a.id FROM (SELECT (SELECT @a := 1) AS id FROM sbtest1) a",
             ))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
@@ -5442,7 +5506,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .block_on(r.prepare(
                 &mut p,
                 16,
-                "SELECT a.id FROM (SELECT id FROM sbtest1 GROUP BY id WITH ROLLUP) a",
+                "SELECT a.id FROM (SELECT (SELECT @a := 1) AS id FROM sbtest1) a",
             ))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
@@ -8656,14 +8720,6 @@ fn nested_unported_function_1235_names_inner_function() {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
-            let err = rt
-                .block_on(r.query(&mut p, "SELECT c FROM t GROUP BY c WITH ROLLUP"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235);
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'GROUP BY ... WITH ROLLUP'"
-            );
             let err = rt
                 .block_on(r.query(&mut p, "SELECT c FROM t FOR UPDATE"))
                 .unwrap_err();

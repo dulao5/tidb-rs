@@ -1038,6 +1038,7 @@ fn plan_as(user: &str, sql: &str) -> Result<(), Error> {
         domain_accessor: None,
         stats_handle: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn).map(|_| ())
 }

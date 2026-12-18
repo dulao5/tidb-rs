@@ -354,6 +354,7 @@ fn run_extract(mock_is: &Arc<MockIs>, arg: &Value) -> Value {
         domain_accessor: None,
         stats_handle: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     };
 
     let (phys, _names) = optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)
@@ -585,6 +586,12 @@ fn run_extract(mock_is: &Arc<MockIs>, arg: &Value) -> Value {
                 ),
             );
         }
+    } else if let Some(e) = ext
+        .as_any()
+        .downcast_ref::<tidb_planner::core::memtable_predicate_extractor::TiKVRegionStatusExtractor>(
+        )
+    {
+        probes.insert("tables_id".into(), json!(e.get_tables_id()));
     }
 
     if !probes.is_empty() {

@@ -21,7 +21,7 @@ use tidb_planner::core::plan_cache::is_safe_to_reuse_point_get_executor;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::preprocess::{
     InfoSchemaHandle, PreprocessOpt, PreprocessorReturn, init_txn_context_provider,
-    with_domain_info_schema, with_preprocessor_return,
+    with_domain_info_schema, with_preprocessor_return, with_stale_read_inputs,
 };
 use tidb_planner::core::resolve::{NodeW, new_node_w};
 use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
@@ -44,6 +44,12 @@ pub struct Compiler;
 /// has none; the Rust preprocessor takes it in the return value (as PREPARE hands it in), so
 /// the transaction's InfoSchema is set there. The domain's InfoSchema is for the metadata
 /// lock (`with_domain_info_schema`).
+///
+/// The stale read processor takes the inputs the session evaluated for this statement
+/// (D05.4 stale read spec §2.7), and the provider switch of `updateStateFromStaleReadProcessor`
+/// ([`PreprocessorReturn::stale_read_provider`]) is made here, right after the walk: Go
+/// makes it during the walk, so it stays made when the walk fails later, and its error
+/// (Go's walk stops there) comes before the walk's.
 // glue: Compile's plannercore.Preprocess call (the InfoSchemas are handed in, M-CTX)
 fn preprocess(
     sctx: &mut dyn SessionContext,
@@ -58,6 +64,7 @@ fn preprocess(
     let mut opts: Vec<PreprocessOpt> = vec![
         with_preprocessor_return(ret),
         Box::new(init_txn_context_provider),
+        with_stale_read_inputs(sctx.take_stale_read_inputs()),
     ];
     if let Some(d) = domain_is {
         opts.push(with_domain_info_schema(d.snapshot()));
@@ -72,6 +79,9 @@ fn preprocess(
     let (ret, res) =
         tidb_planner::core::preprocess::preprocess(sctx.get_session_vars_mut(), node_w, opts);
     sctx.set_readonly_user_var_map(ret.readonly_user_vars);
+    if let Some(provider) = ret.stale_read_provider {
+        sctx.enter_new_txn_with_stale_read_provider(provider.ts, provider.is, node_w.node)?;
+    }
     res
 }
 

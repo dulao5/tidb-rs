@@ -264,6 +264,7 @@ fn wrap_selection(
         },
         base: make_base(s, id, ncols, vec![child]),
         batched: true,
+        has_sleep: false,
         filters,
         selected: Vec::new(),
         input_row: None,

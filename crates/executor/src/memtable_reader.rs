@@ -34,7 +34,8 @@ use tidb_infoschema::memtables::{
     TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches,
     TableSchemaPrivileges, TableSchemata, TableSequences, TableStatistics, TableTablePrivileges,
     TableTables, TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
-    TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+    TableTiKVRegionStatus, TableTiKVStoreStatus, TableTrxSummary, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews,
 };
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
@@ -208,6 +209,8 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableRunawayWatches
             | TableMetricTables
             | TableTiDBServersInfo
+            | TableTiKVStoreStatus
+            | TableTiKVRegionStatus
             | TableClusterInfo
     )
 }
@@ -300,6 +303,7 @@ pub async fn build_mem_table(
             None
         };
         let store = sctx.get_store();
+        let domain_is = sctx.get_domain_info_schema();
         let session_manager = sctx.session_manager();
         let memory_usage_snapshot = if v.table.name.o.as_str() == TableMemoryUsage {
             Some(sctx.memory_usage_snapshot())
@@ -345,6 +349,7 @@ pub async fn build_mem_table(
                 memory_usage_snapshot,
                 memory_usage_ops_history,
             )
+            .with_storage(store.clone(), domain_is)
             .with_cluster_context(store, cluster_topo),
         ));
         return Ok(Box::new(MemTableReaderExec {
