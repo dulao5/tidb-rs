@@ -44,8 +44,9 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 # JSON decoding for mysql.stats_extended.column_ids.
 serde_json = { workspace = true }
-# Bounded concurrency semaphores and cooperative yields for ControlRuntime-friendly bootstrap.
-tokio = { workspace = true, features = ["sync", "time", "rt"] }
+# Bounded concurrency semaphores and cooperative yields for ControlRuntime-friendly bootstrap;
+# `block_in_place` (rt-multi-thread) for the sync-load wait on session worker threads.
+tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }

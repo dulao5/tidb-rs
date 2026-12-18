@@ -15,8 +15,7 @@
 //!   column values, N4 §3.4), so `UpdatePartialResult` takes an [`EvalState`] besides the
 //!   evaluation context (L2).
 //! - The spill serialization (`serializer`) is implemented on [`AggFunc`] with `baseAggFunc`'s
-//!   default no-op implementations; the serialization helpers and 7 aggregate families are
-//!   wired first, with `FIRST_ROW` and `MAX`/`MIN` following in the next change.
+//!   default no-op implementations and wired across all spillable aggregate functions.
 //! - The sliding-window interfaces ([`SlidingWindowAggFunc`], [`MaxMinSlidingWindowAggFunc`])
 //!   are ported in part W and accessed through [`AggFunc::as_sliding_window`] and
 //!   [`AggFunc::as_max_min_sliding_mut`].

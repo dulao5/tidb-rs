@@ -8,8 +8,7 @@
 //! VAR_SAMP, STDDEV_POP / STDDEV_SAMP, JSON_ARRAYAGG, JSON_OBJECTAGG,
 //! APPROX_COUNT_DISTINCT, APPROX_PERCENTILE, and the window functions (ROW_NUMBER, RANK,
 //! DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, FIRST_VALUE, LAST_VALUE, NTH_VALUE, LEAD,
-//! LAG), plus spill serialization helpers and 7 aggregate families (SUM, AVG, COUNT, BIT_*,
-//! GROUP_CONCAT, JSON_ARRAYAGG, JSON_OBJECTAGG).
+//! LAG), plus full spill serialization (Part S) across all spillable aggregate functions.
 //!
 //! Callers: the aggregation executors (D12.3) and the window executor (D12.9).
 
