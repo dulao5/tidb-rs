@@ -2561,6 +2561,54 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
+    // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for INFORMATION_SCHEMA.TIDB_SERVERS_INFO
+    fn fetch_all_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            let syncer = domain
+                .as_ref()
+                .and_then(|d| d.info_syncer())
+                .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+            let mut entries: Vec<tidb_executor::glue::ServerInfoEntry> = match syncer {
+                Some(info) => info
+                    .get_all_server_info()
+                    .await?
+                    .into_values()
+                    .map(|s| tidb_executor::glue::ServerInfoEntry {
+                        ddl_id: s.ddl_id,
+                        ip: s.ip,
+                        port: s.listening_port,
+                        status_port: s.status_port,
+                        lease: s.lease,
+                        version: s.version,
+                        git_hash: s.git_hash,
+                        labels: s.labels,
+                    })
+                    .collect(),
+                None => {
+                    // `--schema-sync=false` / local-only startup has no InfoSyncer: synthesize
+                    // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
+                    // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
+                    let s = tidb_domain::infosync::get_server_info("local", None);
+                    vec![tidb_executor::glue::ServerInfoEntry {
+                        ddl_id: s.ddl_id,
+                        ip: s.ip,
+                        port: s.listening_port,
+                        status_port: s.status_port,
+                        lease: s.lease,
+                        version: s.version,
+                        git_hash: s.git_hash,
+                        labels: s.labels,
+                    }]
+                }
+            };
+            entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+            Ok(entries)
+        }
+        .boxed()
+    }
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated

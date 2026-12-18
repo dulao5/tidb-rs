@@ -218,7 +218,9 @@ report in the issue. Delete your worktree's `target/` after the PR is merged.
   PR bodies, issues and comments carry no `Co-Authored-By:` line for a model and no
   "Generated with …" line; set `"attribution": {"commit": "", "pr": "", "sessionUrl": false}` in
   your Claude Code settings. Past history is not rewritten.
-- Wait for CI and fix failures. **Never merge** — the maintainer (Maya) merges after the one
+- CI runs only on main commits, non-draft PRs and manual runs (owner decision 2026-12-18): open a
+  PR as a **draft** while you are still changing it and run `gh pr ready <N>` when it is ready for
+  review; that starts CI. Wait for CI and fix failures. **Never merge** — the maintainer (Maya) merges after the one
   assigned reviewer (Lucky or Lydia, see docs/process/agent-workflow.md) approves the current head. Answer review comments on the PR; push fixes to the same branch.
 - Decision rights: CONSTITUTION article 9. Only four kinds of decision go to the owner (a
   user-visible difference from Go, exceptions or changing a confirmed decision, scope and gates,

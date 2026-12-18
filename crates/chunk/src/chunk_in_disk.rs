@@ -14,6 +14,7 @@ use std::borrow::Borrow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use tidb_base::{Error, errors};
@@ -68,6 +69,9 @@ pub struct DataInDiskByChunks {
     /// race on process-wide global config. `None` in production.
     temp_dir_override: Option<PathBuf>,
     encrypt_override: Option<bool>,
+    /// Set by `close()` / `mark_closed()` so late or concurrent `add()` calls fail immediately
+    /// under `inner.lock()` instead of lazily opening a brand-new spill file after close.
+    closed: AtomicBool,
     inner: Mutex<DataInDiskInner>,
 }
 
@@ -84,6 +88,7 @@ pub fn new_data_in_disk_by_chunks<F: Borrow<FieldType>>(
         file_name_prefix_for_test,
         temp_dir_override: None,
         encrypt_override: None,
+        closed: AtomicBool::new(false),
         inner: Mutex::new(DataInDiskInner {
             offset_of_each_chunk: Vec::new(),
             total_data_size: 0,
@@ -296,7 +301,7 @@ impl DataInDiskInner {
         Ok(())
     }
 
-    // go: DataInDiskByChunks.deserializeChunkData L2 (safe little-endian from_le_bytes instead of unsafe.Pointer)
+    // go: DataInDiskByChunks.deserializeChunkData L2 (safe little-endian from_le_bytes instead of unsafe.Pointer; clears stale sel when sel_size == 0 unlike Go)
     fn deserialize_chunk_data(&self, chk: &mut Chunk, pos: &mut usize) -> Result<(), Error> {
         chk.num_virtual_rows = read_nonneg_usize(&self.buf, pos)?;
         chk.capacity = read_nonneg_usize(&self.buf, pos)?;
@@ -305,6 +310,10 @@ impl DataInDiskInner {
         if sel_size != 0 {
             self.deserialize_sel(chk, pos, sel_size)?;
         } else {
+            // Intentional divergence from Go: when reusing a destination chunk (`FillChunk`), Go
+            // leaves any prior `chk.sel` untouched when `selSize == 0`, which can silently retain
+            // a stale selection vector from an earlier chunk. Clearing `chk.sel` ensures the
+            // restored chunk faithfully matches the spilled state.
             chk.sel = None;
         }
         Ok(())
@@ -427,6 +436,9 @@ impl DataInDiskByChunks {
         }
 
         let mut inner = self.inner.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(errors::new("DataInDiskByChunks is closed"));
+        }
         if inner.data_file.is_none() {
             self.init_disk_file(&mut inner)?;
         }
@@ -481,9 +493,18 @@ impl DataInDiskByChunks {
         Ok(())
     }
 
+    /// Marks the container closed without acquiring the I/O mutex (safe from async `Drop`).
+    /// Any queued or future `add()` call will observe the flag under `inner.lock()` and fail
+    /// without opening a new spill file; the last `Arc` drop unlinks any already-open `SpillFile`.
+    // glue: non-blocking close signal for Drop when a background spill task may still hold Arc
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     /// Close releases the disk resource.
-    // go: DataInDiskByChunks.Close L2 (delegates fd close, unlink, and DiskTracker release to SpillFile RAII)
+    // go: DataInDiskByChunks.Close L2 (delegates fd close, unlink, and DiskTracker release to SpillFile RAII; sets closed flag to reject late adds)
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock();
         if let Some(mut file) = inner.data_file.take() {
             let _ = file.close();
@@ -912,5 +933,53 @@ mod tests {
         assert!(!path.exists(), "Drop must delete temp file");
         assert_eq!(parent.bytes_consumed(), 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn add_after_close_errors_and_creates_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fts = vec![new_field_type(TypeLonglong), new_field_type(TypeVarchar)];
+        let mut chk = new_chunk(&fts, 4, 4);
+        for i in 0..4 {
+            chk.append_int64(0, i);
+            chk.append_string(1, b"after-close");
+        }
+
+        // Case 1: close() before any add() must prevent late add() from creating a new file.
+        let d1 = new_data_in_disk_by_chunks_in_dir(&fts, "closed1_".to_string(), dir.path(), false);
+        d1.close();
+        let err1 = d1.add(&chk).unwrap_err();
+        assert!(
+            err1.to_string().contains("closed"),
+            "expected closed error, got: {err1}"
+        );
+        assert_eq!(d1.num_chunks(), 0);
+        assert_eq!(d1.get_disk_tracker().bytes_consumed(), 0);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "add after close must not create a spill file"
+        );
+
+        // Case 2: close() after an add() deletes the file and rejects subsequent add().
+        let d2 = new_data_in_disk_by_chunks_in_dir(&fts, "closed2_".to_string(), dir.path(), false);
+        d2.add(&chk).unwrap();
+        assert_eq!(d2.num_chunks(), 1);
+        d2.close();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(d2.get_disk_tracker().bytes_consumed(), 0);
+
+        let err2 = d2.add(&chk).unwrap_err();
+        assert!(
+            err2.to_string().contains("closed"),
+            "expected closed error after prior write, got: {err2}"
+        );
+        assert_eq!(d2.num_chunks(), 1);
+        assert_eq!(d2.get_disk_tracker().bytes_consumed(), 0);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "add after close must not recreate a spill file"
+        );
     }
 }

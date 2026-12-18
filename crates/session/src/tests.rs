@@ -9735,6 +9735,97 @@ fn hypo_index_ddl_ends_open_txn_on_error() {
     );
 }
 
+#[test]
+fn csd1_metrics_tables_and_tidb_servers_info_sql_e2e() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema_and(1, None, Vec::new()));
+    s.load_common_global_variables_if_needed().unwrap();
+
+    let parse = |sql: &str| {
+        tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+    let query_rows = |s: &mut Session, sql: &str| -> Vec<Vec<String>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("query returns recordset");
+        let fields = rs.fields(s).unwrap();
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk().unwrap();
+        loop {
+            rt.block_on(rs.next(s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let mut vals = Vec::with_capacity(fields.len());
+                for (c, f) in fields.iter().enumerate() {
+                    if row.is_null(c) {
+                        vals.push("<NULL>".to_owned());
+                    } else {
+                        let d = row.get_datum(c, &f.column_type);
+                        vals.push(
+                            String::from_utf8_lossy(&d.to_string().unwrap_or_default())
+                                .into_owned(),
+                        );
+                    }
+                }
+                out.push(vals);
+            }
+        }
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+
+    let cnt = query_rows(
+        &mut s,
+        "SELECT COUNT(*) FROM INFORMATION_SCHEMA.METRICS_TABLES",
+    );
+    assert_eq!(
+        cnt,
+        vec![vec![
+            tidb_infoschema::metric_table_def::METRIC_TABLE_MAP
+                .len()
+                .to_string()
+        ]]
+    );
+    let wal = query_rows(
+        &mut s,
+        "SELECT TABLE_NAME, LABELS, QUANTILE FROM INFORMATION_SCHEMA.METRICS_TABLES WHERE TABLE_NAME = 'etcd_wal_fsync_duration'",
+    );
+    assert_eq!(
+        wal,
+        vec![vec![
+            "etcd_wal_fsync_duration".to_owned(),
+            "instance".to_owned(),
+            "0.99".to_owned(),
+        ]]
+    );
+
+    // Ensure no global InfoSyncer is registered so the `--schema-sync=false` fallback runs.
+    tidb_domain::infosync::clear_global_info_syncer();
+    let servers = query_rows(
+        &mut s,
+        "SELECT DDL_ID, LABELS FROM INFORMATION_SCHEMA.TIDB_SERVERS_INFO",
+    );
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0][0], "local");
+    assert!(
+        servers[0][1].contains("role=read-only"),
+        "expected role=read-only label in local fallback, got: {:?}",
+        servers[0]
+    );
+}
+
 /// Session-scope system-variable `SET`, `SET NAMES` and `SET CHARACTER SET` run on the new stack
 /// (`SetExecutor.setSysVariable` / `setCharset` / `getVarValue`, `pkg/executor/set.go`);
 /// `SET GLOBAL`, `tidb_snapshot` and `tx_read_ts` stop at the planner boundary before open.

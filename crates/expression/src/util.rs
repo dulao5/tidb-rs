@@ -2182,34 +2182,14 @@ pub fn param_marker_expression(
     Ok(value)
 }
 
-/// Go's `*ast.PositionExpr` (`N int`, `P ast.ExprNode`): either a literal 1-based position
-/// (`p == None`) or a parameter marker (`p == Some(order)`).
-// glue: ast.PositionExpr with optional parameter marker (Rust ast::Expr::Position only holds i64)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PositionExpr {
-    /// Literal 1-based position (`ast.PositionExpr.N`).
-    pub n: isize,
-    /// Optional parameter marker order (`ast.PositionExpr.P.(*driver.ParamMarkerExpr).Order`).
-    pub p: Option<usize>,
-}
-
-impl PositionExpr {
-    /// Literal position item (`GROUP BY 1`, `ORDER BY 2`).
-    // glue: constructor for literal ast.PositionExpr{N: n}
-    pub fn from_num(n: i64) -> Self {
-        PositionExpr {
-            n: n as isize,
-            p: None,
-        }
-    }
-}
-
 /// ConstructPositionExpr constructs PositionExpr with the given ParamMarkerExpr.
-// go: ConstructPositionExpr L2 (returns expression::util::PositionExpr because Rust ast::Expr::Position only holds i64)
-pub fn construct_position_expr(p: &tidb_parser::ast::ParamMarkerExpr) -> PositionExpr {
-    PositionExpr {
+// go: ConstructPositionExpr L2 (P holds a copy of the marker: Go shares the pointer, see ParamMarkerExpr's Clone)
+pub fn construct_position_expr(
+    p: &tidb_parser::ast::ParamMarkerExpr,
+) -> tidb_parser::ast::PositionExpr {
+    tidb_parser::ast::PositionExpr {
         n: 0,
-        p: Some(p.order()),
+        p: Some(tidb_parser::ast::Expr::ParamMarker(Box::new(p.clone()))),
     }
 }
 
@@ -2218,12 +2198,16 @@ pub fn construct_position_expr(p: &tidb_parser::ast::ParamMarkerExpr) -> Positio
 // go: PosFromPositionExpr L1
 pub fn pos_from_position_expr(
     ctx: &dyn BuildContext,
-    v: &PositionExpr,
+    v: &tidb_parser::ast::PositionExpr,
 ) -> Result<(isize, bool), Error> {
-    let Some(order) = v.p else {
-        return Ok((v.n, false));
+    let Some(p) = &v.p else {
+        return Ok((v.n as isize, false));
     };
-    let value = param_marker_expression(ctx, order, false)?;
+    // v.P.(*driver.ParamMarkerExpr): only ConstructPositionExpr sets P.
+    let tidb_parser::ast::Expr::ParamMarker(p) = p else {
+        unreachable!("PositionExpr.P is a parameter marker")
+    };
+    let value = param_marker_expression(ctx, p.order(), false)?;
     let (pos, is_null) = get_int_from_constant(&*ctx.get_eval_ctx(), &Expr::Constant(value))?;
     if is_null {
         return Ok((0, true));
@@ -2359,6 +2343,11 @@ impl ParamMarkerInPrepareChecker {
                 }
                 AstExpr::SetCollation(s) => self.accept(&s.expr),
                 AstExpr::MatchAgainst(m) => self.accept(&m.against),
+                AstExpr::Position(p) => {
+                    if let Some(x) = &p.p {
+                        self.accept(x);
+                    }
+                }
                 AstExpr::Column(_)
                 | AstExpr::Value(_)
                 | AstExpr::ParamMarker(_)
@@ -2369,7 +2358,6 @@ impl ParamMarkerInPrepareChecker {
                 | AstExpr::TimeUnit(_)
                 | AstExpr::GetFormatSelector(_)
                 | AstExpr::TrimDirection(_)
-                | AstExpr::Position(_)
                 | AstExpr::Unported(_) => {}
             }
         }
@@ -2441,7 +2429,7 @@ mod position_expr_tests {
 
         // Literal position
         assert_eq!(
-            pos_from_position_expr(&*bc, &PositionExpr::from_num(2)).unwrap(),
+            pos_from_position_expr(&*bc, &tidb_parser::ast::PositionExpr::new(2)).unwrap(),
             (2, false)
         );
 
@@ -2449,7 +2437,10 @@ mod position_expr_tests {
         let p0 = ParamMarkerExpr::new(0);
         p0.set_order(0);
         let pos0 = construct_position_expr(&p0);
-        assert_eq!(pos0, PositionExpr { n: 0, p: Some(0) });
+        assert_eq!(pos0.n, 0);
+        assert!(
+            matches!(&pos0.p, Some(tidb_parser::ast::Expr::ParamMarker(m)) if m.order() == 0 && m.offset == 0)
+        );
         assert_eq!(pos_from_position_expr(&*bc, &pos0).unwrap(), (3, false));
 
         // Parameter marker with NULL value
@@ -2474,9 +2465,8 @@ mod position_expr_tests {
 /// If the args of one scalar function are all constant, we will substitute it to constant.
 ///
 /// The value of a correlated column is in the evaluation state of the executor that wrote
-/// it (N4 §3.4, Go's `CorrelatedColumn.Data`), passed in as `st`. The `GROUPING` branch is a
-/// boundary: the `GROUPING` function (D09.4, Expand) is not ported.
-// go: SubstituteCorCol2Constant L2 (the correlated values come from the EvaluationState st, N4 §3.4; the GROUPING branch is blocked-by:D09.4)
+/// it (N4 §3.4, Go's `CorrelatedColumn.Data`), passed in as `st`.
+// go: SubstituteCorCol2Constant L2 (the correlated values come from the EvaluationState st, N4 §3.4)
 pub fn substitute_cor_col2_constant(
     ctx: &dyn BuildContext,
     st: &crate::expression::EvalState,
@@ -2504,11 +2494,10 @@ pub fn substitute_cor_col2_constant(
                     x.get_type().clone(),
                 )
             } else if x.func_name.l == ast::Grouping {
-                // glue: stub of SubstituteCorCol2Constant's GROUPING branch, blocked-by:D09.4 (the GROUPING function of Expand is not ported)
-                Err(tidb_base::blocked::blocked(
-                    "D09.4",
-                    "SubstituteCorCol2Constant of a GROUPING function",
-                ))
+                let mut sf = x.clone();
+                sf.function.args[0] = Arc::clone(&new_args[0]);
+                sf.clean_hash_code();
+                Ok(Expr::ScalarFunction(sf).into_ref())
             } else {
                 new_function(ctx, &x.func_name.l, x.get_type().clone(), new_args)
             }
@@ -2610,6 +2599,45 @@ mod substitute_cor_col_tests {
         // A correlated column alone becomes its value.
         let alone = substitute_cor_col2_constant(&*ctx, &st, &cor_ref).unwrap();
         assert!(matches!(&*alone, Expr::Constant(c) if c.value.get_int64() == 5));
+    }
+
+    /// `GROUPING(gid)` over a plain column is cloned with its metadata (mode, marks) and
+    /// its first argument replaced, and its cached hash codes are cleaned.
+    #[test]
+    fn substitute_cor_col2_constant_keeps_grouping_metadata() {
+        let ctx = new_expr_context(vec![]);
+        let st = EvalState::new();
+        let gid = Expr::Column(int_col(3, 0)).into_ref();
+        let init = |mut f: crate::scalar_function::ScalarFunction| -> Result<ExprRef, Error> {
+            f.function.set_grouping_metadata(
+                crate::builtin_grouping::GROUPING_MODE_BIT_AND,
+                vec![std::collections::BTreeSet::from([1u64])],
+            )?;
+            Ok(Expr::ScalarFunction(f).into_ref())
+        };
+        let grouping = crate::scalar_function::new_function_with_init(
+            &*ctx,
+            ast::Grouping,
+            tidb_parser::types::FieldType::default(),
+            Some(&init),
+            vec![gid],
+        )
+        .unwrap();
+        let Expr::ScalarFunction(orig) = &*grouping else {
+            panic!("a function: {grouping:?}");
+        };
+        let _ = orig.hash_code();
+        let got = substitute_cor_col2_constant(&*ctx, &st, &grouping).unwrap();
+        let Expr::ScalarFunction(f) = &*got else {
+            panic!("a function: {got:?}");
+        };
+        assert_eq!(f.func_name.l, ast::Grouping);
+        assert!(matches!(&*f.get_args()[0], Expr::Column(c) if c.unique_id == 3));
+        assert_eq!(
+            f.function.get_grouping_mode(),
+            crate::builtin_grouping::GROUPING_MODE_BIT_AND
+        );
+        assert!(f.hashcode.get().is_none());
     }
 }
 
