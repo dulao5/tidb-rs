@@ -24,7 +24,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
-use tidb_base::dbterror::plannererrors::ErrStmtNotFound;
+use tidb_base::dbterror::plannererrors::{ErrInternal, ErrStmtNotFound};
 use tidb_executor::adapter::ExecStmt;
 use tidb_executor::compiler::Compiler;
 use tidb_executor::glue::{Plan, SessionContext};
@@ -48,7 +48,7 @@ use tidb_sessionctx::variable::session_methods::prepare_dedup_cache_key;
 use tidb_sessionctx::variable::session_state::TxnInfoSchema;
 use tidb_sessiontxn::sctx::{
     ExternalReadTs, InfoSchemaRef, LazyTxn as SctxLazyTxn, Oracle, PlanInfo, ReadTsSource,
-    SessionCtx, TxnTsFuture,
+    SessionCtx, StaleReadCtx, TxnTsFuture,
 };
 use tidb_sessiontxn::{EnterNewTxnRequest, EnterNewTxnType};
 use tidb_types::datum::Datum;
@@ -1475,6 +1475,20 @@ impl SessionCtx for SessCtx {
             .with_exec_details(Arc::clone(&self.kv_exec_details));
         Arc::new(crate::glue::CtxOracle::new(Arc::clone(&self.oracle), ctx))
     }
+    // glue: domain.GetDomain(sctx).GetSnapshotInfoSchema (D06.5)
+    fn get_domain_snapshot_info_schema(
+        &self,
+        snapshot_ts: u64,
+    ) -> BoxFuture<'_, Result<InfoSchemaRef, Error>> {
+        let domain = self.domain.as_ref().map(Arc::clone);
+        async move {
+            let Some(domain) = domain else {
+                return Err(ErrInternal.gen_with_stack("the session has no domain", vec![]));
+            };
+            domain.get_snapshot_info_schema(snapshot_ts).await
+        }
+        .boxed()
+    }
     // glue: external read-TS override (no Go counterpart)
     fn external_read_ts(&self) -> Option<ExternalReadTs> {
         self.external_read.config.map(|c| c.mode)
@@ -1490,6 +1504,25 @@ impl SessionCtx for SessCtx {
     fn note_zero_ts_kv_plan(&mut self) {
         self.external_read
             .record_classification(ExternalReadClassification::MismatchPlanKvUnderZeroTs);
+    }
+}
+
+impl StaleReadCtx for SessCtx {
+    // glue: plannerutil.EvalAstExprWithPlanCtx(sctx.GetPlanCtx(), expr) over the session's expression context
+    fn eval_ast_expr_with_plan_ctx(
+        &mut self,
+        expr: &tidb_parser::ast::Expr,
+    ) -> Result<Datum, Error> {
+        let ctx = self.expr_ctx();
+        tidb_planner::core::expression_rewriter::eval_ast_expr_with_plan_ctx(
+            &*ctx,
+            Some(&mut self.vars),
+            expr,
+        )
+    }
+    // glue: interface method sessionctx.Context.GetExprCtx
+    fn get_expr_ctx(&self) -> tidb_sessionctx::exprctx::ExprContextRef {
+        self.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef
     }
 }
 
@@ -2068,11 +2101,18 @@ impl SessionCore {
     }
 }
 
-/// `getSnapshotInfoSchema(s, snapshotTS)`: the InfoSchema at `tidb_snapshot`.
-// glue: stub of getSnapshotInfoSchema, blocked-by:D05.4 (stale read: domain.GetSnapshotInfoSchema for tidb_snapshot; tidb_snapshot runs on the PoC)
-pub fn get_snapshot_info_schema(snapshot_ts: u64) -> Result<InfoSchemaRef, Error> {
-    let _ = snapshot_ts;
-    Err(blocked("D05.4", "the InfoSchema at tidb_snapshot"))
+/// `getSnapshotInfoSchema(s, snapshotTS)`: the InfoSchema at `tidb_snapshot` (internal SQL
+/// with `ExecOptionWithSnapshot`; `SET tidb_snapshot` comes with the D05.4 stale read spec
+/// SR6). Go's session always has a domain: without one it is an internal error.
+// go: getSnapshotInfoSchema L2 (AttachLocalTemporaryTableInfoSchema is the identity: no local temporary tables, D06.4)
+pub async fn get_snapshot_info_schema(
+    s: &SessionCore,
+    snapshot_ts: u64,
+) -> Result<InfoSchemaRef, Error> {
+    let is = s.sctx.get_domain_snapshot_info_schema(snapshot_ts).await?;
+    // Set snapshot does not affect the witness of the local temporary table.
+    // The session always see the latest temporary tables.
+    Ok(is)
 }
 
 impl SessionContext for SessionCore {
@@ -2558,6 +2598,54 @@ impl SessionContext for SessionCore {
                 }
                 None => Ok(Vec::new()),
             }
+        }
+        .boxed()
+    }
+    // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for INFORMATION_SCHEMA.TIDB_SERVERS_INFO
+    fn fetch_all_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            let syncer = domain
+                .as_ref()
+                .and_then(|d| d.info_syncer())
+                .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+            let mut entries: Vec<tidb_executor::glue::ServerInfoEntry> = match syncer {
+                Some(info) => info
+                    .get_all_server_info()
+                    .await?
+                    .into_values()
+                    .map(|s| tidb_executor::glue::ServerInfoEntry {
+                        ddl_id: s.ddl_id,
+                        ip: s.ip,
+                        port: s.listening_port,
+                        status_port: s.status_port,
+                        lease: s.lease,
+                        version: s.version,
+                        git_hash: s.git_hash,
+                        labels: s.labels,
+                    })
+                    .collect(),
+                None => {
+                    // `--schema-sync=false` / local-only startup has no InfoSyncer: synthesize
+                    // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
+                    // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
+                    let s = tidb_domain::infosync::get_server_info("local", None);
+                    vec![tidb_executor::glue::ServerInfoEntry {
+                        ddl_id: s.ddl_id,
+                        ip: s.ip,
+                        port: s.listening_port,
+                        status_port: s.status_port,
+                        lease: s.lease,
+                        version: s.version,
+                        git_hash: s.git_hash,
+                        labels: s.labels,
+                    }]
+                }
+            };
+            entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+            Ok(entries)
         }
         .boxed()
     }

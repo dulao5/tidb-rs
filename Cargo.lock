@@ -4641,9 +4641,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "serde_json",
  "tidb-base",
+ "tidb-expression",
  "tidb-infoschema",
  "tidb-kv",
+ "tidb-parser",
  "tidb-sessionctx",
+ "tidb-types",
 ]
 
 [[package]]

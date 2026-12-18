@@ -594,6 +594,8 @@ async fn run_query(mut sess: MockSession, is: &InfoSchemaRef, sql: &str) -> Valu
                     // process local timezone (`time.Local`). The govec vectors were recorded under
                     // TZ=UTC, so convert those process-local timestamps from `local()` to `utc()`
                     // while leaving session-TZ columns (e.g. DEADLOCKS.OCCUR_TIME) untouched.
+                    // NOTE: Any future govec vectors added here that include other `time.Local`
+                    // timestamp columns must also be added to `is_process_local_ts` below.
                     let col_name = out_names.get(col_idx).map(String::as_str).unwrap_or("");
                     let is_process_local_ts = (is_memory_usage
                         && col_name.eq_ignore_ascii_case("SESSION_KILL_LAST"))
@@ -837,27 +839,29 @@ async fn govec_infoschema_runtime_local_replay() {
 }
 
 #[test]
-fn govec_infoschema_runtime_local_replay_under_asia_tokyo_tz() {
+fn govec_infoschema_runtime_local_replay_under_non_utc_tz() {
     if std::env::var_os("TIDB_RS_GOVEC_TZ_CHILD").is_some() {
         return;
     }
     let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .env("TZ", "Asia/Tokyo")
-        .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
-        .args([
-            "--exact",
-            "govec_infoschema_runtime_local_replay",
-            "--nocapture",
-        ])
-        .output()
-        .expect("spawn TZ=Asia/Tokyo child");
-    assert!(
-        out.status.success(),
-        "govec_infoschema_runtime_local_replay failed under TZ=Asia/Tokyo:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
+    for tz in ["Asia/Tokyo", "America/New_York"] {
+        let out = std::process::Command::new(&exe)
+            .env("TZ", tz)
+            .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
+            .args([
+                "--exact",
+                "govec_infoschema_runtime_local_replay",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("spawn TZ={tz} child: {e}"));
+        assert!(
+            out.status.success(),
+            "govec_infoschema_runtime_local_replay failed under TZ={tz}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
 }
 
 #[tokio::test]
