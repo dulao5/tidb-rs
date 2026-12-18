@@ -17,9 +17,15 @@
 //!   (a shared value, [`InfoSchemaHandle`]); `TableByName` gives the table's meta (Go's
 //!   `table.Table.Meta()`). The lookup is synchronous: the session loads the statement's
 //!   tables into the InfoSchema's table cache before planning (D06.3 spec §11.2). A missing
-//!   InfoSchema (`sessiontxn.GetTxnManager(...).GetTxnInfoSchema()`) is `blocked-by:D05.4`
-//!   (the transaction context). The stale-read processor (`staleread`, D05.4) is a boundary
-//!   stub too.
+//!   InfoSchema (`sessiontxn.GetTxnManager(...).GetTxnInfoSchema()`, never nil in Go) is an
+//!   internal error.
+//! - The stale read processor (`staleread.Processor`, D05.4): Go's processor reads PD / TiKV
+//!   and the domain while the walk goes on; the session evaluates those values before each
+//!   `Preprocess` run ([`stale_read_call_sites`] lists the processor calls the walk will make)
+//!   and hands them in with [`with_stale_read_inputs`] (D05.4 stale read spec §2.7). The
+//!   provider switch of `updateStateFromStaleReadProcessor` is returned to the caller
+//!   ([`PreprocessorReturn::stale_read_provider`]): the preprocessor has no transaction
+//!   manager.
 //! - The metadata lock (`tryLockMDLAndUpdateSchemaIfNecessary`, per Go v8.5.8; the gaps Go
 //!   leaves are recorded in #252, label `go-gap`): Go reads the newest InfoSchema from
 //!   `domain.GetDomain(sctx)`; the preprocessor has no session, so the caller hands the
@@ -53,10 +59,14 @@ use tidb_parser::ast::{
 use tidb_parser::types::{ETDatetime, ETDecimal};
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
+use tidb_sessiontxn::sctx::InfoSchemaRef;
+use tidb_sessiontxn::staleread::{
+    Processor, StaleReadInputs, StaleReadProcessor, StalenessTSEvaluator, new_stale_read_processor,
+};
 use tidb_types::errors::{ErrMBiggerThanD, ErrTooBigPrecision, ErrTooBigScale};
 use tidb_types::fsp::MaxFsp;
 
-use super::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
+use super::plan_cache_utils::{InfoSchemaLookup, PlanCacheStmtRef, get_prepared_stmt};
 use super::resolve::{ContextRef, NodeW, TableNameW, table_name_key};
 
 /// `parser.ErrSyntax` (`pkg/parser/yy_parser.go`: `terror.ClassParser.NewStd(mysql.ErrSyntax)`).
@@ -91,6 +101,15 @@ pub fn init_txn_context_provider(p: &mut Preprocessor<'_>) {
 // go: WithPreprocessorReturn L1
 pub fn with_preprocessor_return(ret: PreprocessorReturn) -> PreprocessOpt {
     Box::new(move |p| p.ret = Some(ret))
+}
+
+/// The stale read processor's inputs for this `Preprocess` run, evaluated by the session
+/// before it (D05.4 stale read spec §2.7; Go's processor evaluates them during the walk).
+/// Without them the processor has none: a statement that is not a stale read needs none, and
+/// any other stops with an internal error (never a normal read).
+// glue: D05.4 stale read spec §2.7 (the prefetched inputs of staleread.NewStaleReadProcessor)
+pub fn with_stale_read_inputs(inputs: StaleReadInputs) -> PreprocessOpt {
+    Box::new(move |p| p.stale_read_processor = new_stale_read_processor(inputs))
 }
 
 /// The session's domain InfoSchema (Go `domain.GetDomain(sctx).InfoSchema()`), read by the
@@ -177,6 +196,7 @@ pub fn preprocess(
         show_tp: ast::ShowStmtType::None,
         table_alias_in_join: Vec::new(),
         preprocess_with: PreprocessWith::default(),
+        stale_read_processor: new_stale_read_processor(StaleReadInputs::default()),
         vars_mutable: HashSet::new(),
         vars_readonly: HashSet::new(),
         ret: None,
@@ -250,10 +270,35 @@ impl std::fmt::Debug for InfoSchemaHandle {
     }
 }
 
+/// The provider switch `updateStateFromStaleReadProcessor` makes for an autocommit stale read
+/// (`txnManager.EnterNewTxn` with `EnterNewTxnWithReplaceProvider` and a
+/// `StalenessTxnContextProvider(ts, is)`, then `OnStmtStart`). The preprocessor changes the
+/// transaction context as the provider's `OnInitialize` does; the caller installs the
+/// provider (D05.4 stale read spec §2.7 item 3).
+#[derive(Clone)]
+pub struct StaleReadProviderRequest {
+    /// `p.LastSnapshotTS`.
+    pub ts: u64,
+    /// `p.InfoSchema` (the InfoSchema at `ts`).
+    pub is: InfoSchemaRef,
+}
+
+impl std::fmt::Debug for StaleReadProviderRequest {
+    // glue: Debug of the request
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "StaleReadProviderRequest(ts {}, InfoSchema v{})",
+            self.ts,
+            self.is.schema_meta_version()
+        )
+    }
+}
+
 /// PreprocessorReturn is used to retain information obtained in the preprocessor.
 ///
-/// `SnapshotTSEvaluator` comes with D05.4 (see the module doc); `readonly_user_vars` is what
-/// Go hands to `SetReadonlyUserVarMap`.
+/// `readonly_user_vars` is what Go hands to `SetReadonlyUserVarMap`; `stale_read_provider`
+/// is the provider switch the caller makes (see the module doc).
 #[derive(Clone, Debug, Default)]
 pub struct PreprocessorReturn {
     /// initedLastSnapshotTS.
@@ -263,10 +308,18 @@ pub struct PreprocessorReturn {
     /// LastSnapshotTS is the last evaluated snapshotTS if any
     /// otherwise it defaults to zero
     pub last_snapshot_ts: u64,
+    /// SnapshotTSEvaluator.
+    pub snapshot_ts_evaluator: Option<StalenessTSEvaluator>,
     /// InfoSchema.
     pub info_schema: Option<InfoSchemaHandle>,
     /// The read-only user variables (Go: `sctx.GetPlanCtx().SetReadonlyUserVarMap`).
     pub readonly_user_vars: HashSet<String>,
+    /// The provider switch for the caller to make (see [`StaleReadProviderRequest`]).
+    pub stale_read_provider: Option<StaleReadProviderRequest>,
+    /// The table name nodes the stale read processor's `OnSelectTable` saw, in order (their
+    /// addresses): what [`stale_read_call_sites`] must list.
+    #[cfg(test)]
+    pub select_table_sites: Vec<usize>,
 }
 
 /// preprocessWith is used to record info from WITH statements like CTE name.
@@ -320,6 +373,7 @@ pub struct Preprocessor<'a> {
     /// len(tableAliasInJoin) may bigger than 1 because the left/right child of join may be subquery that contains `JOIN`
     table_alias_in_join: Vec<HashSet<String>>,
     preprocess_with: PreprocessWith,
+    stale_read_processor: StaleReadProcessor,
 
     vars_mutable: HashSet<String>,
     vars_readonly: HashSet<String>,
@@ -718,7 +772,6 @@ impl Preprocessor<'_> {
         }
     }
 
-    // go: preprocessor.handleTableName L1
     // go: preprocessor.checkCreateIndexGrammar L1
     fn check_create_index_grammar(&mut self, stmt: &ast::CreateIndexStmt) {
         let t_name = &stmt.table.name.o;
@@ -741,6 +794,7 @@ impl Preprocessor<'_> {
         }
     }
 
+    // go: preprocessor.handleTableName L1
     fn handle_table_name(&mut self, tn: &mut TableName) {
         if tn.schema.l().is_empty() {
             for cte in &self.preprocess_with.cte_can_used {
@@ -774,11 +828,13 @@ impl Preprocessor<'_> {
         }
 
         if self.stmt_tp == TYPE_SELECT {
-            // staleReadProcessor.OnSelectTable (sessiontxn/staleread, D05.4): a plain table
-            // name without AS OF changes nothing when the session has no stale-read state,
-            // which the router requires (VS1 plan §4.3 step 0).
-            if tn.as_of.is_some() {
-                self.err = Some(blocked("D05.4", "AS OF TIMESTAMP (staleread)"));
+            #[cfg(test)]
+            if let Some(ret) = self.ret.as_mut() {
+                ret.select_table_sites
+                    .push(std::ptr::from_ref(&*tn) as usize);
+            }
+            if let Err(e) = self.stale_read_processor.on_select_table(self.vars, tn) {
+                self.err = Some(e);
                 return;
             }
             if let Err(e) = self.update_state_from_stale_read_processor() {
@@ -991,25 +1047,71 @@ impl Preprocessor<'_> {
         if let Some(is) = self.ret.as_ref().and_then(|r| r.info_schema.as_ref()) {
             return Ok(Arc::clone(&is.0));
         }
-        // sessiontxn.GetTxnManager(p.sctx).GetTxnInfoSchema() (D05.4, VS1-14).
-        // glue: blocked-by:D05.4 (sessiontxn GetTxnInfoSchema)
-        Err(blocked("D05.4", "GetTxnInfoSchema"))
+        // sessiontxn.GetTxnManager(p.sctx).GetTxnInfoSchema() never returns nil in Go; the
+        // caller hands the transaction's InfoSchema in, so a missing one is an internal
+        // error (D05.4 stale read spec §1.3).
+        Err(ErrInternal.gen_with_stack("the preprocessor has no transaction InfoSchema", vec![]))
     }
 
-    /// The stale-read processor (`staleread.Processor`, D05.4) keeps no state for a session
-    /// that the router sends to the new stack (no AS OF, no `tidb_read_staleness`,
-    /// `tx_read_ts` or `tidb_snapshot`): `IsStaleness` stays false and nothing is
-    /// evaluated. A statement that needs it never gets here (`handleTableName`).
-    // go: preprocessor.updateStateFromStaleReadProcessor L1
+    /// The provider switch (`txnManager.EnterNewTxn` with `EnterNewTxnWithReplaceProvider`,
+    /// then `OnStmtStart`) is the caller's: the preprocessor has no transaction manager. It
+    /// makes the transaction context changes of the new provider's `OnInitialize`
+    /// (`enterNewStaleTxnWithReplaceProvider`: the scope, `IsStaleness`, the InfoSchema) here,
+    /// where Go makes them, so what the walk does next sees them (the metadata lock skips a
+    /// stale read), and returns the provider to install ([`StaleReadProviderRequest`]).
+    /// `InfoSchema` is not wrapped in `SessionExtendedInfoSchema` (the session's extended
+    /// InfoSchema is D06.3 part 2, D05.4 stale read spec §6 item 11).
+    // go: preprocessor.updateStateFromStaleReadProcessor L2 (the provider is installed by the caller: no transaction manager in the preprocessor; no SessionExtendedInfoSchema, D06.3)
     fn update_state_from_stale_read_processor(&mut self) -> Result<(), Error> {
-        // glue: blocked-by:D05.4 (staleread.Processor; see the doc comment)
+        let ret = self.ret.as_mut().expect("set by preprocess");
+        if ret.inited_last_snapshot_ts {
+            return Ok(());
+        }
+
+        ret.is_staleness = self.stale_read_processor.is_staleness();
+        if ret.is_staleness {
+            ret.last_snapshot_ts = self.stale_read_processor.get_staleness_read_ts();
+            ret.snapshot_ts_evaluator = self
+                .stale_read_processor
+                .get_staleness_ts_evaluator_for_prepare();
+            let is = self.stale_read_processor.get_staleness_info_schema();
+            ret.info_schema = is
+                .as_ref()
+                .map(|is| InfoSchemaHandle(Arc::clone(is) as Arc<dyn InfoSchemaLookup>));
+            // If the select statement was like 'select * from t as of timestamp ...' or in a stale read transaction
+            // or is affected by the tidb_read_staleness session variable, then the statement will be makred as isStaleness
+            // in stmtCtx
+            if self.flag & INIT_TXN_CONTEXT_PROVIDER != 0 {
+                self.vars.stmt_ctx_mut().is_staleness = true;
+                if !self.vars.in_txn() {
+                    let Some(is) = is else {
+                        return Err(
+                            ErrInternal.gen_with_stack("stale read without an InfoSchema", vec![])
+                        );
+                    };
+                    // txnManager.EnterNewTxn(EnterNewTxnWithReplaceProvider,
+                    // NewStalenessTxnContextProvider(p.sctx, p.LastSnapshotTS, p.InfoSchema)):
+                    // the provider's enterNewStaleTxnWithReplaceProvider changes the
+                    // transaction context; installing it and OnStmtStart are the caller's.
+                    let txn_ctx = &mut self.vars.state.txn_ctx;
+                    txn_ctx.txn_scope = tidb_kv::txn_scope_var::GlobalTxnScope.to_owned();
+                    txn_ctx.is_staleness = true;
+                    txn_ctx.info_schema =
+                        Some(tidb_sessionctx::variable::session_state::TxnInfoSchema(
+                            std::sync::Arc::<tidb_infoschema::InfoSchemaV2>::clone(&is),
+                        ));
+                    ret.stale_read_provider = Some(StaleReadProviderRequest {
+                        ts: ret.last_snapshot_ts,
+                        is,
+                    });
+                    self.vars.state.txn_ctx.stale_read_ts = ret.last_snapshot_ts;
+                }
+            }
+        }
+        ret.inited_last_snapshot_ts = true;
         Ok(())
     }
 
-    /// `staleReadProcessor.OnExecutePreparedStmt(prepared.SnapshotTSEvaluator)`: a prepared
-    /// statement with `AS OF` stops at PREPARE (`handleTableName`), so its evaluator is nil,
-    /// and a session the router sends to the new stack has no stale-read state: the
-    /// processor returns nil (see [`Self::update_state_from_stale_read_processor`]).
     // go: preprocessor.resolveExecuteStmt L1
     fn resolve_execute_stmt(&mut self, node: &ast::ExecuteStmt) {
         let prepared = match get_prepared_stmt(node, self.vars) {
@@ -1019,9 +1121,18 @@ impl Preprocessor<'_> {
                 return;
             }
         };
-        let _ = prepared; // OnExecutePreparedStmt(prepared.SnapshotTSEvaluator) == nil
-        if let Err(err) = self.update_state_from_stale_read_processor() {
-            self.err = Some(err);
+
+        let evaluator = prepared.lock().snapshot_ts_evaluator.clone();
+        match self
+            .stale_read_processor
+            .on_execute_prepared_stmt(self.vars, evaluator.as_ref())
+        {
+            Ok(()) => {
+                if let Err(err) = self.update_state_from_stale_read_processor() {
+                    self.err = Some(err);
+                }
+            }
+            Err(err) => self.err = Some(err),
         }
     }
 
@@ -2184,6 +2295,419 @@ impl Walker<'_, '_> {
             // TableNameExpr (sequence functions): its TableName is resolved like any other.
             Expr::TableName(t) => self.other(|w| w.table_name(t)),
             _ => leaf!(PNode::Other),
+        }
+    }
+}
+
+/// The stale read processor calls one `Preprocess` run over a statement makes (D05.4 stale
+/// read spec §2.7), for the session to evaluate their inputs before it.
+pub enum StaleReadCallSites<'a> {
+    /// The `OnSelectTable` calls, in the walk's order, on the table name nodes of the
+    /// statement the walk visits (not a copy: the processor checks the nodes).
+    SelectTables(Vec<&'a TableName>),
+    /// The `OnExecutePreparedStmt(prepared.SnapshotTSEvaluator)` call of an `EXECUTE`, with its
+    /// prepared statement.
+    ExecutePrepared(PlanCacheStmtRef),
+}
+
+/// The processor calls of `Preprocess` over `stmt`: the table names on which
+/// `handleTableName` reaches `staleReadProcessor.OnSelectTable` (a `SELECT` part of the
+/// statement, not a CTE reference; the walk stops at a table name without a database when
+/// there is no current database, `ErrNoDB`), or the `EXECUTE`'s `OnExecutePreparedStmt`
+/// (none when its prepared statement is not found: `resolveExecuteStmt` stops there). The
+/// nodes are visited in the walker's order ([`Walker`]) with the state `handleTableName`
+/// reads (`stmtTp`, `cteCanUsed`); errors the walk meets on other nodes are not followed
+/// (spec §2.7 item 4). `inCreateOrDropTable` / `inRepairTable` are never set by the walker's
+/// statements.
+// glue: D05.4 stale read spec §2.7 (the processor calls of a Preprocess run)
+pub fn stale_read_call_sites<'a>(vars: &SessionVars, stmt: &'a Stmt) -> StaleReadCallSites<'a> {
+    let mut c = CallSiteCollector::new(vars, false);
+    c.stmt(stmt);
+    match c.execute {
+        Some(prepared) => StaleReadCallSites::ExecutePrepared(prepared),
+        None => StaleReadCallSites::SelectTables(c.tables),
+    }
+}
+
+/// The `AS OF` clause a prepared statement's
+/// [`StalenessTSEvaluator::AsOf`] evaluator refers to: the one of the table name of its
+/// `OnSelectTable` call with `table_ordinal` in `PREPARE`'s walk of `stmt` (the prepared AST).
+/// Go's closure holds that table name; the Rust evaluator holds its ordinal. `PREPARE`'s walk
+/// did not stop before it, so the current database (which may have changed since) does not
+/// stop this one either.
+// glue: the table name a StalenessTSEvaluator closure captures (D05.4 stale read spec §2.7)
+pub fn prepared_stale_read_as_of<'a>(
+    vars: &SessionVars,
+    stmt: &'a Stmt,
+    table_ordinal: usize,
+) -> Option<&'a ast::AsOfClause> {
+    let mut c = CallSiteCollector::new(vars, true);
+    c.stmt(stmt);
+    c.tables
+        .get(table_ordinal)
+        .and_then(|tn| tn.as_of.as_deref())
+}
+
+/// The read-only walk of [`stale_read_call_sites`]: the node order of [`Walker`], keeping only
+/// the state `handleTableName` reads before `OnSelectTable`.
+struct CallSiteCollector<'a, 'v> {
+    vars: &'v SessionVars,
+    stmt_tp: u8,
+    cte_can_used: Vec<String>,
+    cte_before_offset: Vec<usize>,
+    tables: Vec<&'a TableName>,
+    execute: Option<PlanCacheStmtRef>,
+    /// The walk stopped (`p.err` of `handleTableName` / `resolveExecuteStmt`).
+    stopped: bool,
+    /// A table name without a database does not stop the walk ([`prepared_stale_read_as_of`]).
+    ignore_no_db: bool,
+}
+
+impl<'a, 'v> CallSiteCollector<'a, 'v> {
+    // glue: constructor
+    fn new(vars: &'v SessionVars, ignore_no_db: bool) -> Self {
+        CallSiteCollector {
+            vars,
+            stmt_tp: TYPE_INVALID,
+            cte_can_used: Vec::new(),
+            cte_before_offset: Vec::new(),
+            tables: Vec::new(),
+            execute: None,
+            stopped: false,
+            ignore_no_db,
+        }
+    }
+}
+
+impl<'a> CallSiteCollector<'a, '_> {
+    // glue: Walker::stmt
+    fn stmt(&mut self, s: &'a Stmt) {
+        match s {
+            Stmt::Select(sel) => self.select(sel),
+            Stmt::SetOpr(set_opr) => self.set_opr(set_opr),
+            Stmt::Execute(exec) => {
+                self.stmt_tp = TYPE_EXECUTE;
+                match get_prepared_stmt(exec, self.vars) {
+                    Ok(prepared) => self.execute = Some(prepared),
+                    Err(_) => self.stopped = true,
+                }
+            }
+            Stmt::Prepare(prep) => {
+                if let Some(v) = prep.sql_var.as_ref().and_then(|v| v.value.as_ref()) {
+                    self.expr(v);
+                }
+            }
+            Stmt::Explain(explain) => self.stmt(&explain.stmt),
+            Stmt::Show(show) => self.show(show),
+            Stmt::Set(set) => {
+                for v in &set.variables {
+                    self.expr(&v.value);
+                }
+            }
+            Stmt::CreateIndex(n) => {
+                self.stmt_tp = TYPE_CREATE;
+                self.table_name(&n.table, false);
+                for part in &n.index_part_specifications {
+                    if let Some(e) = &part.expr {
+                        self.expr(e);
+                    }
+                }
+                if let Some(cond) = n.index_option.as_ref().and_then(|o| o.condition.as_ref()) {
+                    self.expr(cond);
+                }
+            }
+            Stmt::DropIndex(n) => self.table_name(&n.table, false),
+            _ => {}
+        }
+    }
+
+    // glue: Walker::show (Enter's resolveShowStmt fills the table's database from DBName)
+    fn show(&mut self, n: &'a ast::ShowStmt) {
+        self.stmt_tp = TYPE_SHOW;
+        if let Some(t) = &n.table {
+            self.table_name(t, !n.db_name.is_empty());
+        }
+        if let Some(p) = &n.pattern {
+            self.expr(p);
+        }
+        if let Some(w) = &n.where_ {
+            self.expr(w);
+        }
+        if let Some(l) = &n.limit {
+            self.limit(l);
+        }
+    }
+
+    // glue: Walker::with
+    fn with(&mut self, with: &'a WithClause) {
+        for cte in &with.ctes {
+            // Enter
+            self.cte_before_offset.push(self.cte_can_used.len());
+            if cte.is_recursive {
+                self.cte_can_used.push(cte.name.l());
+            }
+            self.expr(&cte.query);
+            // Leave
+            self.leave_scope();
+            self.cte_can_used.push(cte.name.l());
+        }
+    }
+
+    /// `Leave` of a CTE or a subquery: `cteCanUsed` back to its length at `Enter`.
+    // glue: Preprocessor::leave (CommonTableExpression / SubqueryExpr)
+    fn leave_scope(&mut self) {
+        if let Some(before_offset) = self.cte_before_offset.pop() {
+            self.cte_can_used.truncate(before_offset);
+        }
+    }
+
+    // glue: Walker::limit
+    fn limit(&mut self, l: &'a ast::Limit) {
+        self.expr(&l.count);
+        if let Some(off) = &l.offset {
+            self.expr(off);
+        }
+    }
+
+    // glue: Walker::by_items
+    fn by_items(&mut self, items: &'a [ast::ByItem]) {
+        for item in items {
+            self.expr(&item.expr);
+        }
+    }
+
+    // glue: Walker::window_spec
+    fn window_spec(&mut self, spec: &'a ast::WindowSpec) {
+        if let Some(p) = &spec.partition_by {
+            self.by_items(&p.items);
+        }
+        if let Some(o) = &spec.order_by {
+            self.by_items(&o.items);
+        }
+    }
+
+    // glue: Walker::select
+    fn select(&mut self, n: &'a SelectStmt) {
+        self.stmt_tp = TYPE_SELECT;
+        if let Some(with) = &n.with {
+            self.with(with);
+        }
+        for f in &n.fields.fields {
+            if let Some(e) = &f.expr {
+                self.expr(e);
+            }
+        }
+        if let Some(from) = &n.from {
+            self.join(&from.table_refs);
+        }
+        if let Some(w) = &n.where_ {
+            self.expr(w);
+        }
+        if let Some(g) = &n.group_by {
+            self.by_items(&g.items);
+        }
+        if let Some(h) = &n.having {
+            self.expr(&h.expr);
+        }
+        for list in &n.lists {
+            for v in &list.values {
+                self.expr(v);
+            }
+        }
+        for spec in &n.window_specs {
+            self.window_spec(spec);
+        }
+        if let Some(o) = &n.order_by {
+            self.by_items(&o.items);
+        }
+        if let Some(l) = &n.limit {
+            self.limit(l);
+        }
+        if let Some(lock) = &n.lock_info {
+            for t in &lock.tables {
+                self.table_name(t, false);
+            }
+        }
+    }
+
+    // glue: Walker::set_opr
+    fn set_opr(&mut self, n: &'a SetOprStmt) {
+        if let Some(with) = &n.with {
+            self.with(with);
+        }
+        self.set_opr_list(&n.select_list);
+        if let Some(o) = &n.order_by {
+            self.by_items(&o.items);
+        }
+        if let Some(l) = &n.limit {
+            self.limit(l);
+        }
+    }
+
+    // glue: Walker::set_opr_list
+    fn set_opr_list(&mut self, n: &'a SetOprSelectList) {
+        if let Some(with) = &n.with {
+            self.with(with);
+        }
+        for sel in &n.selects {
+            match sel {
+                SetOprNode::Select(s) => self.select(s),
+                SetOprNode::List(l) => self.set_opr_list(l),
+                SetOprNode::Unported(_) => {}
+            }
+        }
+        if let Some(o) = &n.order_by {
+            self.by_items(&o.items);
+        }
+        if let Some(l) = &n.limit {
+            self.limit(l);
+        }
+    }
+
+    // glue: Walker::result_set
+    fn result_set(&mut self, n: &'a ResultSetNode) {
+        match n {
+            ResultSetNode::TableName(t) => self.table_name(t, false),
+            ResultSetNode::TableSource(ts) => self.result_set(&ts.source),
+            ResultSetNode::Join(j) => self.join(j),
+            ResultSetNode::Select(s) => self.select(s),
+            ResultSetNode::SetOpr(s) => self.set_opr(s),
+            ResultSetNode::Unported(_) => {}
+        }
+    }
+
+    // glue: Walker::join
+    fn join(&mut self, n: &'a Join) {
+        if let Some(l) = &n.left {
+            self.result_set(l);
+        }
+        if let Some(r) = &n.right {
+            self.result_set(r);
+        }
+        if let Some(on) = &n.on {
+            self.expr(&on.expr);
+        }
+    }
+
+    /// `TableName.Accept`: the `AS OF` expression, then `Leave` (`handleTableName`) up to
+    /// `OnSelectTable`. `schema_filled`: `Enter` of a `SHOW` filled the database.
+    // glue: Walker::table_name and preprocessor.handleTableName up to OnSelectTable
+    fn table_name(&mut self, tn: &'a TableName, schema_filled: bool) {
+        if let Some(as_of) = &tn.as_of {
+            self.expr(&as_of.ts_expr);
+        }
+        if self.stopped {
+            return;
+        }
+        if tn.schema.l().is_empty() && !schema_filled {
+            let name = tn.name.l();
+            if self.cte_can_used.contains(&name) {
+                return;
+            }
+            if self.vars.current_db.is_empty() && !self.ignore_no_db {
+                // ErrNoDB: the walk stops.
+                self.stopped = true;
+                return;
+            }
+        }
+        if self.stmt_tp == TYPE_SELECT {
+            self.tables.push(tn);
+        }
+    }
+
+    // glue: Walker::expr
+    fn expr(&mut self, e: &'a Expr) {
+        if self.stopped {
+            return;
+        }
+        match e {
+            Expr::FuncCast(c) => self.expr(&c.expr),
+            Expr::FuncCall(f) => {
+                for a in &f.args {
+                    self.expr(a);
+                }
+            }
+            Expr::Variable(v) => {
+                if let Some(val) = &v.value {
+                    self.expr(val);
+                }
+            }
+            Expr::Subquery(s) => {
+                // Enter / Leave of the SubqueryExpr
+                self.cte_before_offset.push(self.cte_can_used.len());
+                self.result_set(&s.query);
+                self.leave_scope();
+            }
+            Expr::Binary(b) => {
+                self.expr(&b.l);
+                self.expr(&b.r);
+            }
+            Expr::Unary(u) => self.expr(&u.v),
+            Expr::Paren(p) => self.expr(p),
+            Expr::IsNull(x) => self.expr(&x.expr),
+            Expr::IsTruth(x) => self.expr(&x.expr),
+            Expr::Between(x) => {
+                self.expr(&x.expr);
+                self.expr(&x.left);
+                self.expr(&x.right);
+            }
+            Expr::Exists(x) => self.expr(&x.sel),
+            Expr::CompareSubquery(x) => {
+                self.expr(&x.l);
+                self.expr(&x.r);
+            }
+            Expr::PatternIn(x) => {
+                self.expr(&x.expr);
+                for v in &x.list {
+                    self.expr(v);
+                }
+                if let Some(s) = &x.sel {
+                    self.expr(s);
+                }
+            }
+            Expr::Row(r) => {
+                for v in &r.values {
+                    self.expr(v);
+                }
+            }
+            Expr::Aggregate(a) => {
+                for v in &a.args {
+                    self.expr(v);
+                }
+                if let Some(o) = &a.order {
+                    self.by_items(&o.items);
+                }
+            }
+            Expr::Case(c) => {
+                if let Some(v) = &c.value {
+                    self.expr(v);
+                }
+                for w in &c.when_clauses {
+                    self.expr(&w.expr);
+                    self.expr(&w.result);
+                }
+                if let Some(v) = &c.else_clause {
+                    self.expr(v);
+                }
+            }
+            Expr::PatternLike(x) => {
+                self.expr(&x.expr);
+                self.expr(&x.pattern);
+            }
+            Expr::PatternRegexp(x) => {
+                self.expr(&x.expr);
+                self.expr(&x.pattern);
+            }
+            Expr::SetCollation(x) => self.expr(&x.expr),
+            Expr::Window(x) => {
+                for a in &x.args {
+                    self.expr(a);
+                }
+                self.window_spec(&x.spec);
+            }
+            Expr::MatchAgainst(x) => self.expr(&x.against),
+            Expr::TableName(t) => self.table_name(t, false),
+            _ => {}
         }
     }
 }

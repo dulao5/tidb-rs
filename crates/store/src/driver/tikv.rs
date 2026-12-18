@@ -17,8 +17,12 @@
 //!   `Get`/`BatchGet` so `client-rust` performs immediate follower failover on short read timeout
 //!   expiration (matching client-go `scan.go:265`, `ScanRequest` never puts `read_timeout` on
 //!   wire `max_execution_duration_ms`);
-//! - `learner` replica read (omitted by `client-rust`), `read_replica_scope` / `is_staleness`,
-//!   and `load_based_replica_read_threshold` are not implemented (`Learner` fails with 1235);
+//! - `is_staleness` (`SetIsStalenessReadOnly`) makes `Get`/`BatchGet` stale reads
+//!   (client-rust `TransactionOptions::stale_read`: client-go's replica selector in stale-read
+//!   mode); scans stay plain reads, as client-go's `Scanner`;
+//! - `learner` replica read (omitted by `client-rust`), `read_replica_scope`, and
+//!   `load_based_replica_read_threshold` are not implemented (`Learner` fails with 1235, except
+//!   for a stale `Get`/`BatchGet`, which client-go sends as a Mixed read whatever the setting);
 //! - the RC-check-TS isolation level is refused explicitly at read time (`RCCheckTS`), never
 //!   silently downgraded to SI;
 //! - `WithReturnCommitTS` fails as client-go fails when no commit TS is returned;
@@ -302,6 +306,29 @@ impl PdOracle {
         Ok(())
     }
 
+    /// `GetStaleTimestamp(ctx, txnScope, prevSecond)`: a ts `prev_second` seconds before the
+    /// last TSO this client fetched, moved forward by the monotonic time since it arrived
+    /// (`client-go/oracle/oracles/pd.go:599-632`; client-rust `stale_ts`, no PD request). With
+    /// no TSO fetched yet, client-go fetches one (to set the last ts) and still returns the
+    /// error; the statement's caller (`getStmtTimestamp`) logs it and uses the local clock.
+    // go-l3: ADR-0008 client-go oracle/oracles pdOracle.GetStaleTimestamp
+    pub fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+        let cached = self
+            .store
+            .client
+            .last_low_resolution_ts()
+            .map(|_| self.store.client.stale_ts(prev_second));
+        let oracle = self.clone();
+        let scope = txn_scope.to_owned();
+        stale_timestamp_from_last_ts(cached, txn_scope, move || {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = oracle.get_timestamp(&scope).await;
+                });
+            }
+        })
+    }
+
     /// `GetExternalTimestamp`: the cluster's external timestamp read from the PD leader
     /// (`client-go/oracle/oracles/pd.go:638-640` forwards to the PD client). PD answers `0`
     /// when none was set.
@@ -395,6 +422,11 @@ impl Oracle for PdOracle {
         })
     }
 
+    // glue: dispatch (client-go pdOracle.GetStaleTimestamp)
+    fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+        PdOracle::get_stale_timestamp(self, txn_scope, prev_second)
+    }
+
     // glue: dispatch (client-go pdOracle.ValidateReadTS)
     fn validate_read_ts<'a>(
         &'a self,
@@ -407,6 +439,40 @@ impl Oracle for PdOracle {
             PdOracle::validate_read_ts(self, ctx, read_ts, is_stale_read, txn_scope).await
         })
     }
+}
+
+/// The body of `pdOracle.GetStaleTimestamp` over client-rust's last TSO: `cached` is
+/// client-rust's `stale_ts` when a TSO was fetched before (it completes without a PD request
+/// then), `None` otherwise. Go fetches a TSO synchronously when `getStaleTimestamp` failed for
+/// another reason than `invalid prevSecond` and returns the original error (or the fetch's);
+/// the statement time this feeds is computed synchronously, so here the fetch runs in the
+/// background (`fetch_tso`) and the original error is returned. Only the error logged by
+/// `getStmtTimestamp` can differ (the fetch's error instead of "no last ts").
+// glue: testable body of PdOracle::get_stale_timestamp (client-go pdOracle.GetStaleTimestamp; the TSO fetch on a miss is not awaited)
+fn stale_timestamp_from_last_ts<F>(
+    cached: Option<F>,
+    txn_scope: &str,
+    fetch_tso: impl FnOnce(),
+) -> Result<u64, Error>
+where
+    F: std::future::Future<Output = tikv_client::Result<u64>>,
+{
+    use futures::FutureExt;
+    let err = match cached.map(FutureExt::now_or_never) {
+        Some(Some(Ok(ts))) => return Ok(ts),
+        Some(Some(Err(err))) => Error::plain(err.to_string()),
+        // `getStaleTimestamp` without a last ts (`pd.go:600-603`); a cached `stale_ts` that
+        // does not complete at once would wait for PD, which Go's `getStaleTimestamp` never does.
+        Some(None) | None => tidb_base::errors::errorf(
+            "get stale timestamp fail, txnScope: %s",
+            &[tidb_base::gofmt::Arg::from(txn_scope.to_owned())],
+        ),
+    };
+    if !err.to_string().starts_with("invalid prevSecond") {
+        // If any error happened, we will try to fetch tso and set it as last ts.
+        fetch_tso();
+    }
+    Err(err)
 }
 
 /// client-go `transaction.NewTiKVTxn`: a transaction over `snapshot` at `start_ts`. Its
@@ -885,7 +951,11 @@ impl KVSnapshot {
             .task_id(o.task_id)
             .resource_group_tag(resource_group_tag)
             .resource_group_name(o.resource_group_name.clone())
-            .replica_read(replica_read);
+            .replica_read(replica_read)
+            // `Get` / `BatchGet` call `req.EnableStaleWithMixedReplicaRead()` when the snapshot
+            // is a stale read (client-go snapshot.go:627, :821); client-rust's scanner never
+            // does, as client-go's `Scanner`.
+            .stale_read(o.is_staleness);
         if !o.read_timeout.is_zero() {
             options = options.read_timeout(Some(o.read_timeout));
         }
@@ -925,20 +995,24 @@ impl KVSnapshot {
     }
 
     /// Refuses snapshot options that `client-rust` cannot read faithfully (RC-check-TS and
-    /// `learner` replica read per Constitution Art. 5 / ruling R44).
+    /// `learner` replica read per Constitution Art. 5 / ruling R44). `point_read`: a `Get` /
+    /// `BatchGet`, whose stale read replaces the replica read type with Mixed
+    /// (`req.EnableStaleWithMixedReplicaRead()`, client-go `txnsnapshot/snapshot.go:627`,
+    /// `:821`), so a stale point read never reads a learner and is not refused; a scan keeps
+    /// the snapshot's replica read type (`scan.go:245`), stale or not.
     // glue: refuses RC-check-TS and learner replica read (Constitution Art. 5, ruling R44)
-    fn check_supported(&self) -> Result<(), TiKVError> {
-        Self::check_options_supported(&self.opts.lock())
+    fn check_supported(&self, point_read: bool) -> Result<(), TiKVError> {
+        Self::check_options_supported(&self.opts.lock(), point_read)
     }
 
     // glue: testable core of KVSnapshot::check_supported
-    fn check_options_supported(o: &SnapshotOptions) -> Result<(), TiKVError> {
+    fn check_options_supported(o: &SnapshotOptions, point_read: bool) -> Result<(), TiKVError> {
         if o.isolation_level == IsoLevel::RCCheckTS {
             return Err(TiKVError::Plain(Error::plain(
                 "the RC check-ts read (tidb_rc_read_check_ts) is not supported by client-rust",
             )));
         }
-        if o.replica_read_type == StoreReplicaReadType::Learner {
+        if o.replica_read_type == StoreReplicaReadType::Learner && !(point_read && o.is_staleness) {
             return Err(TiKVError::Plain(
                 tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(
                     vec![tidb_base::gofmt::Arg::from(
@@ -986,7 +1060,7 @@ impl KVSnapshot {
         let return_commit_ts = options.contains(&GetOption::ReturnCommitTS);
         // snapshot.go:707-713: the deferred `TxnCmdHistogramWithGet*` observation.
         let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::Get);
-        self.check_supported()?;
+        self.check_supported(true)?;
         let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
             (
@@ -1047,7 +1121,7 @@ impl KVSnapshot {
         // region-error retries call it again (`:662`, `snapshot_async.go:211`); the fork
         // retries inside `batch_get`, so this observes once per call.
         let _observe = TxnCmdObserver::start(&self.opts, TxnCmd::BatchGet);
-        self.check_supported()?;
+        self.check_supported(true)?;
         let (version, read_timeout, kill_cancel, killed, exec_details, runtime_stats) = {
             let o = self.opts.lock();
             (
@@ -1117,7 +1191,7 @@ impl KVSnapshot {
         end: &[u8],
         reverse: bool,
     ) -> Result<KVStreamScanner, TiKVError> {
-        self.check_supported()?;
+        self.check_supported(false)?;
         if !end.is_empty() && start >= end {
             return Ok(KVStreamScanner::empty(
                 Arc::clone(&self.store),
@@ -1247,6 +1321,7 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetIsStalenessReadOnly
     pub fn set_is_staleness_read_only(&self, b: bool) {
         self.opts.lock().is_staleness = b;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetMatchStoreLabels
@@ -1593,6 +1668,50 @@ mod tests {
         assert_eq!(GlobalTxnScope, "global");
     }
 
+    /// `pdOracle.GetStaleTimestamp` over client-rust's last TSO (client-go
+    /// oracle/oracles/pd.go:599-632): a cached TSO gives the stale ts without a PD request;
+    /// `invalid prevSecond` is returned as is; with no last TSO (or a `stale_ts` that would
+    /// wait for PD) the error is Go's and a TSO fetch is started to set the last ts.
+    #[test]
+    fn stale_timestamp_from_last_ts_like_client_go() {
+        let fetches = std::cell::Cell::new(0);
+        let fetch = || fetches.set(fetches.get() + 1);
+        let ready = |r: tikv_client::Result<u64>| Some(std::future::ready(r));
+
+        assert_eq!(
+            stale_timestamp_from_last_ts(ready(Ok(7)), "global", fetch).unwrap(),
+            7
+        );
+        assert_eq!(fetches.get(), 0);
+
+        let err = stale_timestamp_from_last_ts(
+            ready(Err(tikv_client::Error::StringError(
+                "invalid prevSecond 5".to_owned(),
+            ))),
+            "global",
+            fetch,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "invalid prevSecond 5");
+        assert_eq!(fetches.get(), 0);
+
+        let none: Option<std::future::Ready<tikv_client::Result<u64>>> = None;
+        let err = stale_timestamp_from_last_ts(none, "global", fetch).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "get stale timestamp fail, txnScope: global"
+        );
+        assert_eq!(fetches.get(), 1);
+
+        let pending = Some(std::future::pending::<tikv_client::Result<u64>>());
+        let err = stale_timestamp_from_last_ts(pending, "global", fetch).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "get stale timestamp fail, txnScope: global"
+        );
+        assert_eq!(fetches.get(), 2);
+    }
+
     /// The `_count` of `tidb_tikvclient_txn_cmd_duration_seconds{type, scope}`.
     fn txn_cmd_count(tp: &str, scope: &str) -> u64 {
         let series = format!(
@@ -1735,14 +1854,24 @@ mod tests {
             ReplicaReadPreferLeader,
         ] {
             opts.replica_read_type = get_tikv_replica_read_type(rr);
-            assert!(
-                KVSnapshot::check_options_supported(&opts).is_ok(),
-                "{rr:?} must be accepted"
-            );
+            for point_read in [true, false] {
+                assert!(
+                    KVSnapshot::check_options_supported(&opts, point_read).is_ok(),
+                    "{rr:?} must be accepted"
+                );
+            }
         }
 
         opts.replica_read_type = get_tikv_replica_read_type(ReplicaReadLearner);
-        let err = KVSnapshot::check_options_supported(&opts)
+        // A stale `Get` / `BatchGet` is a Mixed read in client-go
+        // (`EnableStaleWithMixedReplicaRead`, snapshot.go:627, :821): not refused. A stale
+        // scan keeps the learner read type (scan.go:245) and is refused like a plain read.
+        opts.is_staleness = true;
+        assert!(KVSnapshot::check_options_supported(&opts, true).is_ok());
+        assert!(KVSnapshot::check_options_supported(&opts, false).is_err());
+        opts.is_staleness = false;
+        assert!(KVSnapshot::check_options_supported(&opts, false).is_err());
+        let err = KVSnapshot::check_options_supported(&opts, true)
             .expect_err("learner replica read must be rejected");
         let tidb_err = to_tidb_err(err);
         assert_eq!(
@@ -1824,6 +1953,30 @@ mod tests {
             TransactionOptions::new_optimistic()
                 .read_only()
                 .retry_options(RetryOptions::new(budget_20s.clone(), budget_20s))
+        );
+    }
+
+    /// `SetIsStalenessReadOnly(true)` makes `Get` / `BatchGet` stale reads (client-go
+    /// `snapshot.go:627`, `:821` `EnableStaleWithMixedReplicaRead`): the option reaches the
+    /// client-rust snapshot instead of being recorded and ignored. The scanner never sends a
+    /// stale read (client-go `scan.go`), which client-rust's scanner keeps.
+    #[test]
+    fn staleness_read_only_reaches_the_client_rust_snapshot() {
+        let budget = Backoff::time_budget(40_000);
+        let plain = TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(RetryOptions::new(budget.clone(), budget));
+        let stale = SnapshotOptions {
+            is_staleness: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            KVSnapshot::transaction_options(&stale),
+            plain.clone().stale_read(true)
+        );
+        assert_eq!(
+            KVSnapshot::transaction_options(&SnapshotOptions::default()),
+            plain
         );
     }
 

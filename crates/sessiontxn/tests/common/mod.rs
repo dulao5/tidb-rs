@@ -21,8 +21,8 @@ use tidb_kv::version::Version;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_state::KVVars;
 use tidb_sessiontxn::sctx::{
-    ExternalReadTs, InfoSchemaRef, LazyTxn, Oracle, PlanInfo, PlanKind, SessionCtx, StmtInfo,
-    TsFuture, TxnTsFuture,
+    ExternalReadTs, InfoSchemaRef, LazyTxn, Oracle, PlanInfo, PlanKind, SessionCtx, StaleReadCtx,
+    StmtInfo, TsFuture, TxnTsFuture,
 };
 
 // ---------------------------------------------------------------- mocks
@@ -77,6 +77,10 @@ impl Snapshot for MockSnapshot {
 #[derive(Default)]
 pub struct MockStore {
     pub snapshots: Mutex<Vec<u64>>,
+    /// The snapshots handed out, with the options set on them.
+    pub snapshot_objs: Mutex<Vec<Arc<MockSnapshot>>>,
+    pub oracle: Mutex<Option<Arc<MockOracle>>>,
+    pub min_safe_ts: AtomicU64,
 }
 
 impl Storage for MockStore {
@@ -85,7 +89,12 @@ impl Storage for MockStore {
     }
     fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
         self.snapshots.lock().push(ver.ver);
-        Arc::new(MockSnapshot::default())
+        let snap = Arc::new(MockSnapshot::default());
+        self.snapshot_objs.lock().push(snap.clone());
+        snap
+    }
+    fn get_oracle(&self) -> Option<Arc<dyn Oracle>> {
+        self.oracle.lock().clone().map(|o| o as Arc<dyn Oracle>)
     }
     fn get_client(&self) -> Arc<dyn Client> {
         unimplemented!()
@@ -106,13 +115,19 @@ impl Storage for MockStore {
         "mock".into()
     }
     fn get_min_safe_ts(&self, _: &str) -> u64 {
-        0
+        self.min_safe_ts.load(SeqCst)
     }
 }
 
 /// A TSO counting the requests and waits; each request gets the next ts.
 #[derive(Default)]
 pub struct MockOracle {
+    /// `ValidateReadTS`: a read ts above this is "a future time" (0: no limit).
+    pub current_ts: AtomicU64,
+    /// The validated read ts, in order.
+    pub validated: Mutex<Vec<(u64, bool)>>,
+    /// `GetStaleTimestamp`.
+    pub stale_ts: AtomicU64,
     pub next: Arc<AtomicU64>,
     pub requests: AtomicUsize,
     pub low_res: AtomicUsize,
@@ -139,6 +154,27 @@ impl Oracle for MockOracle {
     fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
         self.low_res.fetch_add(1, SeqCst);
         self.future()
+    }
+    fn validate_read_ts<'a>(
+        &'a self,
+        _ctx: &'a Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        _txn_scope: &'a str,
+    ) -> KvFuture<'a, ()> {
+        self.validated.lock().push((read_ts, is_stale_read));
+        let current = self.current_ts.load(SeqCst);
+        Box::pin(async move {
+            if current != 0 && read_ts > current {
+                return Err(Error::plain(format!(
+                    "cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current}"
+                )));
+            }
+            Ok(())
+        })
+    }
+    fn get_stale_timestamp(&self, _txn_scope: &str, _prev_second: u64) -> Result<u64, Error> {
+        Ok(self.stale_ts.load(SeqCst))
     }
 }
 
@@ -180,6 +216,19 @@ pub struct MockSession {
     pub external_read_ts: Option<ExternalReadTs>,
     pub external_is: Option<InfoSchemaRef>,
     pub zero_ts_kv_plans: usize,
+    /// The InfoSchema `GetSnapshotInfoSchema` returns, and the ts it was asked for.
+    pub snapshot_is: InfoSchemaRef,
+    pub snapshot_is_requests: Mutex<Vec<u64>>,
+    /// What the next `EvalAstExprWithPlanCtx` returns; without one a string literal is its
+    /// value and anything else is NULL.
+    pub eval_result: Option<Result<tidb_types::datum::Datum, Error>>,
+    /// A warning each `EvalAstExprWithPlanCtx` appends to the statement (with the literal).
+    pub eval_warning: bool,
+    /// The statement time `GetStmtTimestamp` reads.
+    pub stmt_now: tidb_base::gostd::time::Time,
+    /// The evaluations in order: `as of <literal>` for an expression, `now` for a read of
+    /// the statement time.
+    pub eval_log: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct NoGlobals;
@@ -204,6 +253,9 @@ impl MockSession {
         let mut vars = SessionVars::new(Box::new(NoGlobals));
         vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);
         vars.connection_id = 1;
+        let store = Arc::new(MockStore::default());
+        let oracle = Arc::new(MockOracle::default());
+        *store.oracle.lock() = Some(oracle.clone());
         MockSession {
             vars,
             txn: MockTxn::default(),
@@ -214,11 +266,21 @@ impl MockSession {
                 None,
                 tidb_infoschema::new_data(),
             )),
-            store: Arc::new(MockStore::default()),
-            oracle: Arc::new(MockOracle::default()),
+            store,
+            oracle,
             external_read_ts: None,
             external_is: None,
             zero_ts_kv_plans: 0,
+            snapshot_is: Arc::new(tidb_infoschema::infoschema_v2::new_info_schema_v2(
+                None,
+                None,
+                tidb_infoschema::new_data(),
+            )),
+            snapshot_is_requests: Mutex::new(Vec::new()),
+            eval_result: None,
+            eval_warning: false,
+            stmt_now: tidb_base::gostd::time::unix(0, 0),
+            eval_log: Arc::default(),
         }
     }
 
@@ -282,6 +344,14 @@ impl SessionCtx for MockSession {
     fn get_oracle(&self) -> Arc<dyn Oracle> {
         self.oracle.clone()
     }
+    fn get_domain_snapshot_info_schema(
+        &self,
+        snapshot_ts: u64,
+    ) -> BoxFuture<'_, Result<InfoSchemaRef, Error>> {
+        self.snapshot_is_requests.lock().push(snapshot_ts);
+        let is = self.snapshot_is.clone();
+        async move { Ok(is) }.boxed()
+    }
     fn external_read_ts(&self) -> Option<ExternalReadTs> {
         self.external_read_ts
     }
@@ -290,6 +360,46 @@ impl SessionCtx for MockSession {
     }
     fn note_zero_ts_kv_plan(&mut self) {
         self.zero_ts_kv_plans += 1;
+    }
+}
+
+impl StaleReadCtx for MockSession {
+    fn eval_ast_expr_with_plan_ctx(
+        &mut self,
+        expr: &tidb_parser::ast::Expr,
+    ) -> Result<tidb_types::datum::Datum, Error> {
+        let lit = match expr {
+            tidb_parser::ast::Expr::Value(v) => match &v.datum {
+                tidb_parser::ast::Datum::Str(lit) => Some(lit.as_str().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let name = lit.clone().unwrap_or_else(|| "?".to_owned());
+        self.eval_log.lock().push(format!("as of {name}"));
+        if self.eval_warning {
+            self.vars
+                .stmt_ctx()
+                .append_warning(Error::plain(format!("evaluated {name}")));
+        }
+        self.eval_result.take().unwrap_or_else(|| {
+            Ok(lit.map_or_else(tidb_types::datum::Datum::default, |l| {
+                tidb_types::datum::new_string_datum(l)
+            }))
+        })
+    }
+    fn get_expr_ctx(&self) -> tidb_sessionctx::exprctx::ExprContextRef {
+        use tidb_sessionctx::exprstatic::{evalctx, exprctx};
+        let now = self.stmt_now.clone();
+        let log = self.eval_log.clone();
+        let eval = evalctx::new_eval_context(vec![
+            evalctx::with_location(Some(self.vars.location())),
+            evalctx::with_current_time(Arc::new(move || {
+                log.lock().push("now".to_owned());
+                Ok(now.clone())
+            })),
+        ]);
+        exprctx::new_expr_context(vec![exprctx::with_eval_ctx(eval)])
     }
 }
 

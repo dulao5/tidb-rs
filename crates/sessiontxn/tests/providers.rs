@@ -219,18 +219,6 @@ fn autocommit_off_sets_in_txn_and_low_resolution_tso() {
     assert_eq!(p.read_ts_source(&s), ReadTsSource::TxnStart(10));
 }
 
-/// The staleness provider skeleton: its read ts is the stale ts; entering is part 2.
-#[test]
-fn staleness_skeleton() {
-    let mut s = MockSession::new();
-    let mut p = tidb_sessiontxn::staleread::new_staleness_txn_context_provider(42, None);
-    assert_eq!(block_on(p.get_stmt_read_ts(&mut s)).unwrap(), 42);
-    assert_eq!(p.read_ts_source(&s), ReadTsSource::Stale(42));
-    let err =
-        block_on(p.on_initialize(&mut s, EnterNewTxnType::EnterNewTxnBeforeStmt)).unwrap_err();
-    assert_eq!(err.code(), 1235);
-}
-
 /// Wire contract validation for `ExternalReadTs::from_wire`.
 #[test]
 fn external_read_ts_from_wire_validates_bounds_and_flags() {

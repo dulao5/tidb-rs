@@ -13,9 +13,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::dbterror::exeerrors::ErrPrepareMulti;
-use tidb_base::dbterror::plannererrors::ErrStmtNotFound;
+use tidb_base::dbterror::plannererrors::{ErrInternal, ErrStmtNotFound};
 use tidb_chunk::chunk::Chunk;
 use tidb_parser::{format_parse_error_bytes, parse_bytes};
 use tidb_planner::core::plan_cache_utils::{
@@ -87,9 +86,12 @@ impl PrepareExec {
 
     /// Next implements the Executor Next interface.
     ///
-    /// Differences (spec): Top SQL registration is not ported (D14.3).
-    // go: PrepareExec.Next L2 (Top SQL: D14.3)
-    pub fn next(&mut self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
+    /// Differences (spec): Top SQL registration is not ported (D14.3). The stale read
+    /// processor of `GeneratePlanCacheStmtWithAST`'s `Preprocess` takes inputs the session
+    /// evaluates over the parsed statement first (D05.4 stale read spec §2.7), so `Next` is
+    /// async.
+    // go: PrepareExec.Next L2 (Top SQL: D14.3; the stale read inputs are evaluated before GeneratePlanCacheStmtWithAST)
+    pub async fn next(&mut self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
         if self.id != 0 {
             // Must be the case when we retry a prepare.
             // Make sure it is idempotent.
@@ -124,9 +126,15 @@ impl PrepareExec {
         }
         let domain_is = sctx.get_domain_info_schema();
         let Some(is) = sctx.get_txn_info_schema() else {
-            // sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema() is set by PrepareStmt.
-            return Err(blocked("D05.4", "the transaction's InfoSchema"));
+            // sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema() is set by PrepareStmt and
+            // never nil in Go: an internal error (D05.4 stale read spec §1.3).
+            return Err(
+                ErrInternal.gen_with_stack("the session has no transaction InfoSchema", vec![])
+            );
         };
+        // The stale read processor's inputs of GeneratePlanCacheStmtWithAST's Preprocess, over
+        // the statement it walks (D05.4 stale read spec §2.7).
+        let stale_read_inputs = sctx.prefetch_stale_read_inputs(&stmt0).await?;
         // The statement's planning context, built like planner.Optimize's (GetPlanCtx).
         let mut plan_ctx = sctx.get_plan_ctx();
         plan_ctx.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&plan_ctx);
@@ -142,6 +150,7 @@ impl PrepareExec {
             domain_is
                 .as_deref()
                 .map(|d| d as &dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup),
+            stale_read_inputs,
         )?;
         // topsqlstate.TopSQLEnabled(): Top SQL is not ported (D14.3).
 

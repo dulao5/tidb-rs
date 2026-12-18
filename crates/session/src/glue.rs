@@ -183,6 +183,10 @@ impl Oracle for StoreOracle {
     fn get_external_timestamp(&self) -> TsFuture {
         KvOracle::get_external_timestamp(&self.0)
     }
+    // glue: dispatch (client-go pdOracle.GetStaleTimestamp)
+    fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+        KvOracle::get_stale_timestamp(&self.0, txn_scope, prev_second)
+    }
 }
 
 /// Oracle adapter that binds the current statement's [`tidb_kv::Context`] (carrying
@@ -257,6 +261,10 @@ impl Oracle for CtxOracle {
     // glue: forward GetExternalTimestamp
     fn get_external_timestamp(&self) -> TsFuture {
         self.inner.get_external_timestamp()
+    }
+    // glue: forward GetStaleTimestamp
+    fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
+        self.inner.get_stale_timestamp(txn_scope, prev_second)
     }
 }
 
