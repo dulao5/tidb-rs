@@ -142,6 +142,10 @@ pub(crate) fn enabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests: blocking waits on the test thread are fine"
+)]
 #[cfg(test)]
 mod tests {
     use super::*;

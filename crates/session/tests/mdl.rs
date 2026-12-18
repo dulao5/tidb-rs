@@ -5,6 +5,10 @@
 //! - `SessionVars::live_mdl_slot()` synchronization across transaction start / cleanup.
 //!
 //! Runs in a dedicated integration binary because it installs a global `MemorySink`.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

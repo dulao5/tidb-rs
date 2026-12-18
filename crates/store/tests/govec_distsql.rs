@@ -7,6 +7,10 @@
 //! `selectResultRuntimeStats`) against Go TiDB v8.5.8.
 //!
 //! `GOVEC_DISTSQL_FILES` (comma-separated paths) replays extra-seed artifacts as well.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::BTreeMap;
 use std::io::Read;

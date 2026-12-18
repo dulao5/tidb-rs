@@ -1,0 +1,4 @@
+# Synchronous blocking calls in async code per crate: may only go down (scripts/check_async_blocking.py).
+# Regenerate with scripts/check_async_blocking.py --write after removing hits.
+crate	hits
+server	1
