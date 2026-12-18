@@ -249,6 +249,10 @@ pub struct SortExec {
     pub(crate) session_mem_tracker: Option<Arc<Tracker>>,
     /// Set by [`SortExec::set_unparallel_for_test`].
     unparallel_for_test: bool,
+    /// Set across non-cancel-safe async spill / external-sort `.await` points; if a `next()`
+    /// future is dropped before completing, subsequent `next()` calls return an interrupted error
+    /// instead of silently rebuilding `multi_way_merge` from chunk 0 or emitting partial rows.
+    interrupted: bool,
     /// Tests: the sender handed to the next [`FinalDetach`], which sends once it has run and
     /// is gone (see [`SortExec::last_owner_gone`]).
     #[cfg(test)]
@@ -293,6 +297,7 @@ pub fn new_sort_exec(
         executor_concurrency,
         session_mem_tracker: None,
         unparallel_for_test: false,
+        interrupted: false,
         #[cfg(test)]
         last_owner_gone_tx: parking_lot::Mutex::new(None),
         final_detach: None,
@@ -377,14 +382,13 @@ impl SortExec {
         Ok(())
     }
 
-    // go: SortExec.onePartitionSorting L2 (async disk chunk preload via BlockingPool when spilled)
+    // go: SortExec.onePartitionSorting L2 (async disk chunk reload and skip offload via BlockingPool)
     async fn one_partition_sorting(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         let partition = &mut self.unparallel.sort_partitions[0];
         partition.check_error()?;
 
         while !req.is_full() {
-            partition.reload_cursor_if_needed_async(ctx).await?;
-            let Some(row) = partition.get_next_sorted_row()? else {
+            let Some(row) = partition.next_sorted_row_async(ctx).await? else {
                 return Ok(());
             };
 
@@ -394,7 +398,7 @@ impl SortExec {
     }
 
     /// Multi-way merge of spilled (and optional final in-memory) partitions in unparallel mode.
-    // go: SortExec.externalSorting L2 (offloads disk-backed multi-way merge batches onto BlockingPool; shares SortPartitionCore with sort_partitions)
+    // go: SortExec.externalSorting L2 (offloads disk-backed multi-way merge batches onto BlockingPool; shares SortPartitionCore with sort_partitions; marks interrupted if future is dropped mid-await)
     async fn external_sorting(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         // We only need to check error for the last partition as previous partitions
         // have been checked when we call `switchToNewSortPartition` function.
@@ -412,11 +416,13 @@ impl SortExec {
                     .collect(),
             };
             let mut merger = new_multi_way_merger(source, self.sort_keys());
+            self.interrupted = true;
             let (merger, init_res) = spawn_spill_blocking(ctx, move || {
                 let r = merger.init();
                 (merger, r)
             })
             .await?;
+            self.interrupted = false;
             init_res?;
             self.unparallel.multi_way_merge = Some(merger);
         }
@@ -431,6 +437,7 @@ impl SortExec {
             .multi_way_merge
             .take()
             .expect("external_sorting initialized multi_way_merge");
+        self.interrupted = true;
         let (merger, batch_res) = spawn_spill_blocking(ctx, move || {
             let mut rows = Vec::with_capacity(need);
             for _ in 0..need {
@@ -444,6 +451,7 @@ impl SortExec {
         })
         .await?;
         self.unparallel.multi_way_merge = Some(merger);
+        self.interrupted = false;
         for row in batch_res? {
             req.append_row(row.row());
         }
@@ -907,6 +915,7 @@ impl Executor for SortExec {
         }
 
         self.fetched = false;
+        self.interrupted = false;
         self.enable_tmp_storage_on_oom = EnableTmpStorageOnOOM.load(Ordering::SeqCst);
         let (finish_ch, _) = new_finish_ch();
         self.finish_ch = Some(finish_ch);
@@ -1020,6 +1029,11 @@ impl Executor for SortExec {
     /// unparallel and the parallel modes.
     // go: SortExec.Next L1
     async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        if self.interrupted {
+            return Err(tidb_base::errors::new(
+                "SortExec.Next called after interrupted spill or external sort",
+            ));
+        }
         if !self.fetched {
             self.fetched = true;
             let eval_ctx = self.expr_ctx.get_eval_ctx();
@@ -1032,7 +1046,10 @@ impl Executor for SortExec {
                 self.close_channels();
                 return Err(err);
             }
-            self.fetch_chunks(ctx).await?;
+            self.interrupted = true;
+            let fetch_res = self.fetch_chunks(ctx).await;
+            self.interrupted = false;
+            fetch_res?;
         }
 
         req.reset();
@@ -1050,9 +1067,17 @@ impl Executor for SortExec {
     /// the result channel until the generator closes it, reset the workers, close the spill
     /// helper), with one step Go does not have: after the result channel is drained, every
     /// task is awaited, and the fetcher hands the child back, before the child is closed
-    /// (N3 3.5).
-    // go: SortExec.Close L2 (the tasks are awaited and the child taken back from the fetcher, see the comment [M-CH, M-WG])
+    /// (N3 3.5). All cleanup steps run to completion even if an earlier step returns an error;
+    /// the first error encountered is returned at the end.
+    // go: SortExec.Close L2 (the tasks are awaited and the child taken back from the fetcher; records first error and completes all remaining cleanup [M-CH, M-WG])
     async fn close(&mut self) -> Result<(), Error> {
+        let mut first_err: Option<Error> = None;
+        let record_err = |first: &mut Option<Error>, res: Result<(), Error>| {
+            if let Err(err) = res {
+                first.get_or_insert(err);
+            }
+        };
+
         // TopN not initializes `e.finishCh` but it will call the Close function
         if let Some(finish_ch) = &self.finish_ch {
             finish_ch.send_replace(true);
@@ -1064,15 +1089,14 @@ impl Executor for SortExec {
             spill_action.set_finished();
         }
 
-        let mut join_err: Option<Error> = None;
         if self.is_unparallel {
             self.unparallel.multi_way_merge = None;
             if let Some(mut cur) = self.cur_partition.take() {
-                cur.close()?;
+                record_err(&mut first_err, cur.close());
                 cur.wait_for_background_spill().await;
             }
             for partition in &mut self.unparallel.sort_partitions {
-                partition.close()?;
+                record_err(&mut first_err, partition.close());
                 partition.wait_for_background_spill().await;
             }
         } else if self.finish_ch.is_some() {
@@ -1097,9 +1121,11 @@ impl Executor for SortExec {
             if let Some(result_channel) = &mut self.parallel.result_channel {
                 while result_channel.recv().await.is_some() {}
             }
-            join_err = self.join_parallel_tasks().await;
+            if let Some(err) = self.join_parallel_tasks().await {
+                first_err.get_or_insert(err);
+            }
             for worker in self.parallel.workers.iter_mut().flatten() {
-                worker.reset()?;
+                record_err(&mut first_err, worker.reset());
             }
             self.parallel.merger = None;
             if let Some(spill_action) = self.parallel.spill_action.take() {
@@ -1119,20 +1145,23 @@ impl Executor for SortExec {
             .unwrap_or_else(|| self.new_final_detach());
         if let Err(err) = final_detach.zero_and_detach() {
             self.final_detach = Some(final_detach);
-            return Err(err);
+            first_err.get_or_insert(err);
+        } else {
+            drop(final_detach);
         }
-        drop(final_detach);
 
         // A task that did not complete (join_err) may have taken the child with it; the
-        // child is closed when it is back, and the task's error comes first.
-        let closed = if self.base.base.meta.children_len() > 0 {
-            exec::close(self.base.base.meta.children(0).as_mut()).await
-        } else {
-            Ok(())
-        };
-        match join_err {
+        // child is closed when it is back, and any earlier error comes first.
+        if self.base.base.meta.children_len() > 0 {
+            record_err(
+                &mut first_err,
+                exec::close(self.base.base.meta.children(0).as_mut()).await,
+            );
+        }
+
+        match first_err {
             Some(err) => Err(err),
-            None => closed,
+            None => Ok(()),
         }
     }
 }

@@ -350,6 +350,10 @@ pub struct SortPartition {
     cursor: DataCursor,
     spill_action: Option<Arc<SortPartitionSpillDiskAction>>,
     times_of_row_compare: u64,
+    /// Set while `self.cursor` or `pending_disk_skip` is moved out across an async offload
+    /// `.await`; if the future is dropped before completion, subsequent reads fail with an
+    /// interrupted error instead of replaying from chunk 0.
+    interrupted: bool,
 }
 
 /// Creates a new SortPartition in memory.
@@ -396,6 +400,7 @@ pub fn new_sort_partition(
         cursor: new_data_cursor(),
         spill_action: None,
         times_of_row_compare: 0,
+        interrupted: false,
     }
 }
 
@@ -410,6 +415,7 @@ impl SortPartition {
             cursor: new_data_cursor(),
             spill_action: self.spill_action.clone(),
             times_of_row_compare: 0,
+            interrupted: false,
         }
     }
 
@@ -568,6 +574,11 @@ impl SortPartition {
     /// `one_partition_sorting` non-blocking on Tokio worker threads.
     // glue: N3 §3.6 Q3 async disk reload + pending skip offload before get_next_sorted_row
     pub async fn reload_cursor_if_needed_async(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        if self.interrupted {
+            return Err(tidb_base::errors::new(
+                "SortPartition read after interrupted disk reload",
+            ));
+        }
         let (in_disk, skip) = {
             let mut st = self.core.storage.write();
             if let Some(err) = &st.spill_error {
@@ -585,6 +596,7 @@ impl SortPartition {
         };
         if skip > 0 {
             let mut cursor = std::mem::replace(&mut self.cursor, new_data_cursor());
+            self.interrupted = true;
             let (cursor, res) = spawn_spill_blocking(ctx, move || {
                 for _ in 0..skip {
                     match Self::next_row_from_disk(&mut cursor, &in_disk) {
@@ -606,6 +618,7 @@ impl SortPartition {
             })
             .await?;
             self.cursor = cursor;
+            self.interrupted = false;
             return res;
         }
         if !self.cursor.needs_reload() {
@@ -622,6 +635,86 @@ impl SortPartition {
         Ok(())
     }
 
+    /// Async single-row read for `SortExec::one_partition_sorting`: guarantees zero synchronous
+    /// disk reads on Tokio worker threads even if a ReadOnly background spill commits
+    /// `pending_disk_skip` between two rows.
+    // glue: N3 §3.6 Q3 atomic in-memory read or offloaded disk skip/reload (fixes post-reload commit race)
+    pub async fn next_sorted_row_async(
+        &mut self,
+        ctx: &ExecCtx,
+    ) -> Result<Option<RowHandle>, Error> {
+        if self.interrupted {
+            return Err(tidb_base::errors::new(
+                "SortPartition read after interrupted disk reload",
+            ));
+        }
+
+        enum Step {
+            Row(Option<RowHandle>),
+            OffloadDisk {
+                in_disk: Arc<DataInDiskByChunks>,
+                skip: usize,
+            },
+        }
+
+        let step = {
+            let mut st = self.core.storage.write();
+            if let Some(err) = &st.spill_error {
+                return Err(err.clone());
+            }
+            if let Some(in_disk) = st.in_disk.as_ref().map(Arc::clone) {
+                let skip = std::mem::take(&mut st.pending_disk_skip);
+                if skip == 0 && !self.cursor.needs_reload() {
+                    if self.cursor.next().is_empty() {
+                        Step::OffloadDisk { in_disk, skip: 0 }
+                    } else {
+                        Step::Row(self.cursor.last())
+                    }
+                } else {
+                    Step::OffloadDisk { in_disk, skip }
+                }
+            } else {
+                let l = st.saved_rows.len();
+                let it = st
+                    .slice_iter
+                    .expect("invalid memory address or nil pointer dereference");
+                if it >= l {
+                    st.slice_iter = Some(l + 1);
+                    Step::Row(None)
+                } else {
+                    let ptr = st.saved_rows[it];
+                    st.slice_iter = Some(it + 1);
+                    let chk = &st.chunks[ptr.chk_idx as usize];
+                    let phys_idx = chk.get_row(ptr.row_idx as usize).idx();
+                    Step::Row(Some(RowHandle::new(Arc::clone(chk), phys_idx)))
+                }
+            }
+        };
+
+        match step {
+            Step::Row(r) => Ok(r),
+            Step::OffloadDisk { in_disk, skip } => {
+                let mut cursor = std::mem::replace(&mut self.cursor, new_data_cursor());
+                self.interrupted = true;
+                let (cursor, res) = spawn_spill_blocking(ctx, move || {
+                    for _ in 0..skip {
+                        match Self::next_row_from_disk(&mut cursor, &in_disk) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => return (cursor, Ok(None)),
+                            Err(err) => return (cursor, Err(err)),
+                        }
+                    }
+                    let next = Self::next_row_from_disk(&mut cursor, &in_disk);
+                    (cursor, next)
+                })
+                .await?;
+                self.cursor = cursor;
+                self.interrupted = false;
+                res
+            }
+        }
+    }
+
     /// The next sorted row; `None` (Go's empty row) once all rows have been returned.
     ///
     /// Checks `spill_error` before reading (`D01.10 §3.4(2)`), never holds `storage` across disk
@@ -629,6 +722,11 @@ impl SortPartition {
     /// `pending_disk_skip` if a background ReadOnly spill committed mid-scan.
     // go: sortPartition.getNextSortedRow L2 (checks spill_error first; drops RwLock before disk I/O; resolves sel physical index; skips pending_disk_skip on ReadOnly spill transition [M-ROW])
     pub fn get_next_sorted_row(&mut self) -> Result<Option<RowHandle>, Error> {
+        if self.interrupted {
+            return Err(tidb_base::errors::new(
+                "SortPartition read after interrupted disk reload",
+            ));
+        }
         let disk_read = {
             let mut st = self.core.storage.write();
             if let Some(err) = &st.spill_error {
@@ -736,6 +834,25 @@ impl SortPartition {
             }
             notified.await;
         }
+    }
+
+    /// Whether a background ReadOnly spill is currently in flight (`inSpilling`).
+    // glue: test observer for deterministic close-race assertions
+    #[cfg(test)]
+    pub(crate) fn is_spilling_for_test(&self) -> bool {
+        let st = self.core.state_mu.lock();
+        st.active_spill_gen.is_some() || SortPartitionCore::get_is_spilling_no_lock(&st)
+    }
+
+    /// Replaces the ReadOnly blocking pool handle (for tests using a 1-slot `BlockingPool`).
+    // glue: test hook for deterministic full-slot BlockingPool tests
+    #[cfg(test)]
+    pub(crate) fn set_blocking_handle_for_test(
+        &self,
+        pool: BlockingPool,
+        handle: tokio::runtime::Handle,
+    ) {
+        self.core.storage.write().blocking_handle = Some((pool, handle));
     }
 
     /// The field types of the partition's rows (Go's `fieldTypes`).
