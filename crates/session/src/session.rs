@@ -4705,8 +4705,9 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
 }
 
 /// `validateStatementReadOnlyInStaleness`: only reached in a stale-read transaction or with
-/// `tx_read_ts` / external ts, which the VS1 router keeps on the PoC; a SELECT there needs
-/// `planner.IsReadOnly` (D02.2).
+/// `tx_read_ts` / external ts; a SELECT there needs `planner.IsReadOnly` (D02.2). The VS1
+/// router keeps `tx_read_ts` on the PoC and, when this stub blocks a statement, never lets the
+/// PoC read tables under any of these states (`Router::stale_read_state`).
 // glue: stub of session.validateStatementReadOnlyInStaleness, blocked-by:D05.4 (stale read transactions, part 2)
 fn validate_statement_read_only_in_staleness(
     vars: &SessionVars,

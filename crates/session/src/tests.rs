@@ -1072,10 +1072,10 @@ fn every_fallback_point_restores_the_session() {
             // A join is built on the new stack (the join builder, D09.3), passes the logical
             // rules (its part B) and the physical join enumeration (D10.3), and stops at the
             // executor builder before any executor opens: with `tidb_hash_join_version =
-            // optimized` (set below, before the snapshot) a hash join asks for the second hash
-            // join implementation, which is not ported (D12.6). With the default `legacy`
-            // the same statement runs (see `joins_return_go_rows_and_columns`).
-            let sql = "SELECT s1.c FROM sbtest1 s1 JOIN sbtest1 s2";
+            // optimized` (the SET_VAR hint) an outer equi-join hash join asks
+            // for the second hash join implementation, which is not ported (D12.6). With the
+            // default `legacy` the same statement runs (see `joins_return_go_rows_and_columns`).
+            let sql = "SELECT /*+ SET_VAR(tidb_hash_join_version=optimized) */ s1.c FROM sbtest1 s1 LEFT JOIN sbtest1 s2 ON s1.id = s2.id + 0";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
             assert_eq!(blocked(&e), Some("D12.6"), "{e:?}");
             "D12.6"
@@ -1109,12 +1109,11 @@ fn every_fallback_point_restores_the_session() {
         (
             "after Compile (derived table joined by a hash join v2 executor boundary stub)",
             |s| {
-                // A derived table joined to a base table without an equal condition plans as
-                // a hash join; with `tidb_hash_join_version = optimized` (set below) the
-                // executor builder stops at the second hash join implementation (D12.6) before
-                // any executor opens, so the router can still fall back.
-                let sql =
-                    "SELECT x.c FROM (SELECT id, c FROM sbtest1 WHERE id > 1) x JOIN sbtest1 s2";
+                // A derived table left joined to a base table on an expression of the inner
+                // side plans as a hash join; with `tidb_hash_join_version = optimized` (the
+                // SET_VAR hint) the executor builder stops at the second hash join implementation
+                // (D12.6) before any executor opens, so the router can still fall back.
+                let sql = "SELECT /*+ SET_VAR(tidb_hash_join_version=optimized) */ x.c FROM (SELECT id, c FROM sbtest1 WHERE id > 1) x LEFT JOIN sbtest1 s2 ON x.id = s2.id + 0";
                 let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
                 assert_eq!(blocked(&e), Some("D12.6"), "{e:?}");
                 "D12.6"
@@ -1139,11 +1138,6 @@ fn every_fallback_point_restores_the_session() {
         } else {
             session(&store)
         };
-        if name.contains("hash join v2") {
-            s.vars_mut()
-                .set_system_var("tidb_hash_join_version", "optimized")
-                .unwrap();
-        }
         if name.contains("index merge join") {
             // The condition on `c` needs the column's collation.
             s.set_domain_info_schema(sbtest_info_schema_collated());

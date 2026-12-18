@@ -2317,6 +2317,31 @@ impl PhysicalHashJoin {
         }
         self.inner_child_idx != 0
     }
+
+    /// CanUseHashJoinV2 returns true if current join is supported by hash join v2
+    // go: PhysicalHashJoin.CanUseHashJoinV2 L1
+    pub fn can_use_hash_join_v2(&self) -> bool {
+        match self.join_type {
+            JoinType::LeftOuterJoin | JoinType::RightOuterJoin | JoinType::InnerJoin => {
+                // null aware join is not supported yet
+                if !self.left_na_join_keys.is_empty() {
+                    return false;
+                }
+                // cross join is not supported
+                if self.left_join_keys.is_empty() {
+                    return false;
+                }
+                // NullEQ is not supported yet
+                for &value in &self.is_null_eq {
+                    if value {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl PhysicalPlan for PhysicalHashJoin {
