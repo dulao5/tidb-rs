@@ -1072,6 +1072,7 @@ fn make_parts(
         domain_accessor: None,
         stats_handle: domain.stats_handle(),
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     }
 }
 

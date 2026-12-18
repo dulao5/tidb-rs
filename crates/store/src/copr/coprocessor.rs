@@ -1994,9 +1994,12 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
 
         let (cache_key, cache_value) = self.build_cache_key(&task, &mut cop_req);
 
-        if req.replica_read == ReplicaReadLearner {
+        if req.replica_read == ReplicaReadLearner && !req.is_staleness {
             // Constitution Art. 5 / D07.1-D2 (ruling R44): `client-rust` omits `Learner` replica
-            // reads (client-go parity §3.1.4); reject `learner` explicitly with `1235`.
+            // reads (client-go parity §3.1.4); reject `learner` explicitly with `1235`. A stale
+            // read never reads a learner: Go sends it as a Mixed read
+            // (`EnableStaleWithMixedReplicaRead`, below) and its lock fallback as a leader read
+            // (`DisableStaleReadMeetLock`), so it is not refused.
             return Err(tidb_base::dbterror::plannererrors::ErrNotSupportedYet
                 .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(
                     "tidb_replica_read='learner' ('learner' is not supported)",

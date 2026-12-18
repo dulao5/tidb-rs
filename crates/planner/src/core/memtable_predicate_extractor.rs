@@ -741,6 +741,91 @@ impl StatementsSummaryExtractor {
     }
 }
 
+/// `TiKVRegionStatusExtractor` is used to extract `table_id` predicates from `WHERE` clauses on
+/// `INFORMATION_SCHEMA.TIKV_REGION_STATUS` (`pkg/planner/core/memtable_predicate_extractor.go:1679-1727`).
+#[derive(Clone, Debug, Default)]
+pub struct TiKVRegionStatusExtractor {
+    helper: ExtractHelper,
+    tables_id: Vec<i64>,
+}
+
+impl TiKVRegionStatusExtractor {
+    /// GetTablesID returns the extracted `TABLE_ID` values (sorted ascending for deterministic
+    /// `EXPLAIN` output, `[M-MAPORDER]`).
+    // go: TiKVRegionStatusExtractor.GetTablesID L1
+    pub fn get_tables_id(&self) -> &[i64] {
+        &self.tables_id
+    }
+}
+
+impl MemTablePredicateExtractor for TiKVRegionStatusExtractor {
+    /// Extract implements the MemTablePredicateExtractor Extract interface.
+    // go: TiKVRegionStatusExtractor.Extract L2 ([M-MAPORDER] tables_id sorted ascending for deterministic ExplainInfo)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let orig = predicates.clone();
+        let (remained, _skip, table_id_set) = self
+            .helper
+            .extract_col(ctx, schema, names, predicates, "table_id", true);
+        if table_id_set.is_empty() {
+            return Ok(orig);
+        }
+        let mut ids = Vec::with_capacity(table_id_set.len());
+        for key in table_id_set {
+            let key_str = String::from_utf8_lossy(&key);
+            match key_str.parse::<i64>() {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    let log_err = tidb_base::errors::new(err.to_string());
+                    tidb_base::log_error!(
+                        "extract table_id failed",
+                        "error" => &log_err,
+                        "tableID" => key_str.as_ref(),
+                    );
+                    self.tables_id.clear();
+                    return Ok(orig);
+                }
+            }
+        }
+        ids.sort_unstable();
+        self.tables_id = ids;
+        Ok(remained)
+    }
+
+    /// ExplainInfo implements base.MemTablePredicateExtractor interface.
+    // go: TiKVRegionStatusExtractor.ExplainInfo L1
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        if self.tables_id.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("table_id in {");
+        for (i, table_id) in self.tables_id.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(out, "{table_id}");
+        }
+        out.push('}');
+        out
+    }
+
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// `ClusterTableExtractor` is used to extract `type` and `instance` predicates of cluster tables
 /// (`pkg/planner/core/memtable_predicate_extractor.go:702-753`).
 #[derive(Clone, Debug, Default)]
@@ -1070,6 +1155,72 @@ mod tests {
             ex.explain_info(&dummy_plan),
             "digests: [\"\u{fffd}\",\"\u{fffd}\"]"
         );
+    }
+
+    #[test]
+    fn tikv_region_status_extractor_extracts_and_explains_table_ids() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let ctx = PlanCtx::new(
+            &mut vars,
+            tidb_sessionctx::exprstatic::new_expr_context(vec![]),
+        );
+        let bctx = tidb_sessionctx::exprstatic::new_expr_context(vec![]);
+        let col_ft = new_field_type(mysql::TypeLonglong);
+        let col: ExprRef = Arc::new(Expr::Column(Column {
+            unique_id: 1,
+            ret_type: Arc::new(col_ft.clone()),
+            ..Column::default()
+        }));
+        let schema = tidb_expression::new_schema(vec![Arc::new(Column {
+            unique_id: 1,
+            ret_type: Arc::new(col_ft),
+            ..Column::default()
+        })]);
+        let names = vec![Arc::new(FieldName {
+            col_name: tidb_parser::model::CIStr::new("TABLE_ID"),
+            ..FieldName::default()
+        })];
+
+        let int_const = |v: i64| -> ExprRef {
+            Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(v),
+                new_field_type(mysql::TypeLonglong),
+            )))
+        };
+        let in_pred = new_function(
+            &*bctx,
+            ast::In,
+            new_field_type(mysql::TypeTiny),
+            vec![Arc::clone(&col), int_const(200), int_const(42)],
+        )
+        .unwrap();
+
+        let mut ex = TiKVRegionStatusExtractor::default();
+        let rem = ex.extract(&ctx, &schema, &names, vec![in_pred]).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(ex.get_tables_id(), &[42, 200]);
+        let dummy_plan = crate::core::physical_plans::PhysicalMemTable::default();
+        assert_eq!(ex.explain_info(&dummy_plan), "table_id in {42,200}");
+
+        // Non-numeric table_id fails parse -> clears tables_id and keeps original predicate.
+        let bad_const: ExprRef = Arc::new(Expr::Constant(Constant::new(
+            tidb_types::datum::new_string_datum("not_an_int"),
+            new_field_type(mysql::TypeVarchar),
+        )));
+        let bad_pred = new_function(
+            &*bctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![col, bad_const],
+        )
+        .unwrap();
+        let mut ex_bad = TiKVRegionStatusExtractor::default();
+        let rem_bad = ex_bad
+            .extract(&ctx, &schema, &names, vec![bad_pred])
+            .unwrap();
+        assert_eq!(rem_bad.len(), 1);
+        assert!(ex_bad.get_tables_id().is_empty());
+        assert_eq!(ex_bad.explain_info(&dummy_plan), "");
     }
 
     #[test]

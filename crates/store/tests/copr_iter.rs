@@ -1102,6 +1102,16 @@ async fn cop_iterator_forwards_replica_read_and_rejects_learner_with_1235() {
     assert_eq!(err.code(), tidb_base::errno::ErrNotSupportedYet as isize);
     assert!(err.to_string().contains("learner"), "{err}");
     assert!(sent.is_empty());
+
+    // 6. A stale read with `learner` is not refused: client-go sends it as a Mixed stale read
+    // (`EnableStaleWithMixedReplicaRead`, TiDB `coprocessor.go:1375-1379`); client-rust's
+    // stale selector takes only the match labels (none for `learner`) from the replica read.
+    let mut r_stale_learner = request(&[b"a", b"z"]);
+    r_stale_learner.replica_read = ReplicaReadLearner;
+    r_stale_learner.is_staleness = true;
+    let (res, sent) = run(r_stale_learner).await;
+    assert!(res.unwrap().is_some());
+    assert_eq!(sent, vec![tikv_client::ReplicaRead::leader()]);
 }
 
 // ---------------------------------------------------------------------------------------------
