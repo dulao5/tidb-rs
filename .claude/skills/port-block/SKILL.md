@@ -48,6 +48,25 @@ description: Port one block (or one part of a block) of Go TiDB v8.5.8 to tidb-r
 - **命名**：标识符、环境变量、配置值、测试名、文件名里不出现项目 ID（VS1-xx、Dxx.y、Nxx、M-xx 等），按含义命名。注释、spec、PR 中出现 ID 时，句子本身用平实的话说清楚，ID 放在括号里。给人看的文字（PR 正文、spec、issue、评论）在**文末给出所用 ID 的定义**，每个 ID 一行。
 - **注释**：Go 注释原样复制，缩进 4 格的段落用 ```` ```text ```` 包起来。
 - 尺寸和内存布局的测试加 `#[cfg(target_pointer_width = "64")]`。关于 Go 类型的事实（如"在 Go 中大小为零"）写成 Rust 类型旁边的 trait 常量，不要在别处硬编码类型判断。
+### 并发翻译清单（Go → tokio）
+
+Go 里阻塞一个 goroutine 没有代价；照字面翻译成 Rust，阻塞的是一个 tokio worker 线程，排在这个线程上的其他 task（常常正是会唤醒它的那个）都停下来。例：#1261，规划器同步等 stats sync-load（Go 在 goroutine 里 `select` 等结果），翻译成在 session worker 上同步等，sync-load 需要的 KV 任务在同一个池里排不上，冷启动时等到超时；评审中另发现在异步路径上调用 `to_socket_addrs()`（阻塞的 DNS 解析）。写到下面这些 Go 写法时逐行对照（规则 ID 见 mappings.md）：
+
+| Go 写法 | 正确的翻译 | 常见错译 |
+|---|---|---|
+| `<-ch`、`select` 带 `time.After` 超时 | 异步路径：tokio channel + `select!` / `tokio::time::timeout(d, rx.recv()).await`，同时监听取消（M-CH）。同步代码里非等不可（如规划器等 sync-load）：多线程运行时用 `tokio::task::block_in_place` 包住等待，current-thread 运行时不等、报错或改为提前加载 | `std::sync::mpsc` 的 `recv` / `recv_timeout`、`Condvar::wait_timeout` 直接在 worker 上等（#1261） |
+| `sync.Mutex` 包住阻塞调用 | `parking_lot` 锁（M-LOCK），临界区只做内存操作：先取出数据、放掉 guard，再 `.await` 或做 I/O；确实要跨 `.await` 持有的用 `tokio::sync::Mutex` | std / parking_lot 的 guard 或 `RefCell` 借用跨 `.await`（clippy `await_holding_lock` / `await_holding_refcell_ref` 报错）；锁里做 RPC、落盘 |
+| `singleflight.Group` | 表里存共享的结果（`Shared` future、`watch` 或 `Notify` + 槽位），跟随者 `.await`；领头者的工作放进 task，用 drop guard 在取消和 panic 时删掉表项、唤醒跟随者 | 跟随者用 `Condvar` 同步等；领头者的 future 被 drop 后表项永远留着，后来者一直等 |
+| `sync.WaitGroup`、`errgroup` | 保存 `JoinHandle` 逐个 `.await`，或 `tidb_runtime::wait_group::WaitGroup::wait().await`（M-WG） | 自旋、`thread::sleep` 轮询计数，或在 worker 上 `Condvar` 等归零 |
+| `ctx.Done()`、`context.WithTimeout` | 取消令牌（`KillCancel` / `ChildToken`，M-GOCTX）和工作一起放进 `select!`；deadline 用 `tokio::time::timeout` / `sleep_until`；不经过 `Next` 的长循环放 `checkpoint().await`（M-KILL）；收尾放 drop guard | 不监听取消；`thread::sleep` 轮询标志；future 被 drop 时 Go `defer` 的收尾没有执行 |
+| `go f()` | 数据面 `ExecPool::spawn`（M-GO）；后台循环放控制面运行时 `ControlRuntime`；阻塞的工作 `BlockingPool::spawn_blocking`（M-BLOCK） | 裸 `tokio::spawn`（没有时间片统计和停顿检测）、执行器里 `std::thread::spawn`，或随手用 `Handle::current()` 碰上的那个运行时 |
+| `time.Sleep` | `tokio::time::sleep(d).await`，和取消一起 `select!`；同步代码必须睡（如 `SLEEP()` 函数）时经 `block_in_place`（见 `run_sleep_blocking`） | 在 worker 上 `std::thread::sleep` |
+| 请求路径上的阻塞系统调用：DNS、文件、socket | `tokio::net::lookup_host`、`tokio::net::TcpStream`、`tokio::fs`，或 `spawn_blocking`（M-BLOCK）；只在启动时、运行时外执行的可以同步 | `to_socket_addrs()`、`std::net::TcpStream::connect`、`std::fs::*` 写在 `async fn` 或它同步调用的函数里 |
+| 同步调用异步（Go 没有这个问题） | 多线程运行时 `block_in_place(\|\| handle.block_on(fut))`；current-thread 运行时不能阻塞，报错（见 `run_sync_load`） | 在 async 上下文里 `Handle::block_on`（panic）或 `futures::executor::block_on`（current-thread 上等 TiKV I/O 会死锁） |
+| `sync.Cond` | `tokio::sync::Notify`（先拿到 `notified()` 再检查条件，避免丢唤醒）或 `watch` | 在 async 代码里 `Condvar::wait` |
+| `make(chan T, n)` | 有界 `mpsc::channel(n)`，容量照抄 Go（M-CH）；无缓冲 channel 是 rendezvous（N3 spec 3.1 第 4 条：容量 1 加确认） | `unbounded_channel`（没有背压，内存无界，改变了 Go 的流控）；`std::sync::mpsc::channel`（无界，且接收是阻塞的） |
+
+机器检查：`scripts/check_async_blocking.py`（CI 运行）检查 `async fn` / `async` 块里直接写的阻塞调用，按 crate 计数，只降不升；确实不会长时间阻塞的，在该行或上一行写 `// async-blocking-ok: <理由>`。clippy 的 `await_holding_lock` / `await_holding_refcell_ref` 检查跨 `.await` 持锁。**两者都看不到被异步代码调用的同步函数里的阻塞**（#1261 正是这种）：移植时遇到同步函数里的等待、sleep、文件或网络 I/O，查清它的调用方在哪个运行时上，在 PR 正文写明。
 
 ## 3. 边界桩（宪章第四条 3）
 
