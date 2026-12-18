@@ -33,7 +33,7 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 过渡期（2026-12-01 至 12-03）已结束：负责人 2026-12-03 决定将 Lydia 升级到 Gemini 4 Carbon 并转为正式独立评审人（Raft DM，负责人 2026-12-03 02:50Z）。以下第 3–6 步中的"Lucky"指该 PR 被分派到的评审人（Lucky 或 Lydia）。
 
 1. **开任务**：Maya 按 [ROADMAP](../../specs/ROADMAP.md) 和依赖关系开 issue。适合 Duet 的（边界清楚、靠 govec / CI 就能验收、不需要本地集群）用 `duet-ready` 模板；其余由 Maya 的子 agent 做。
-2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。
+2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。tidb-rs 的 CI 只在 main 的提交、非草稿 PR（打开、推新提交、重新打开、标为可评审）和手动触发（`gh workflow run ci.yml --ref <branch>`）时运行，没有 PR 的分支推送不跑（负责人 2026-12-18 决定）。还在改的 PR 开成**草稿**（`gh pr create --draft`），自测完再 `gh pr ready <N>`，这一步开始跑 CI，也是请评审的时机；同一 PR 推了新提交，上一次的运行自动取消。
 3. **评审**：Lucky 在 GitHub 上评审。要改的用 Request changes；实现者在同一分支上改，Lucky 复审。
 4. **批准**：该 PR 的评审人在最新的 commit 上 Approve。批准时附带"小改动"意见的，改完 push 后**由该评审人在新 head 上再批准一次**（只看改动部分）；`gh-events` 在已评审过的 PR 又有新 push 时会私信该 PR 的评审人。
 5. **独立验证（该 PR 被分派到的评审人）**：评审通过后，凡是用户可见的改动（结果、错误、元数据、协议、资源行为、和 TiKV / Go TiDB 的交互），由评审者在自己的集群上（打过补丁的 TiKV，Go v8.5.8 作为对照）独立验证，在 PR 上贴报告并注明验证的 commit。实现者照旧自己跑一遍 e2e，评审者也要审读它。这一步是合并的必要条件：
@@ -43,7 +43,7 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
    - 合并之后才发现的问题走第 7 步（开新 issue 引用原 PR），不重开原 PR。
 6. **合并**：**由 Maya 合并**，实现者（包括 Duet）和评审人都不合并。合并条件全部满足才合：
    - **被分派的评审人**对**当前 head** 的 review 是 Approved（之后又有新 push 就要复审）；成对的 tracker PR 也要在**它自己的**当前 head 上被批准；
-   - CI 全部通过（push 和 pull_request 两次运行都算）；
+   - CI 全部通过（PR 上的 pull_request 运行）；
    - **基于最新的 main**：上次 CI 之后 main 前进了，并且动到同一个 crate、桩棘轮基线（`scripts/stub_ratchet.tsv`）或 tracker 的桩登记，就要 rebase、重跑 CI，tracker 那边在最新 main 上重新扫桩（`parts.py scan`）。`merge_pair.sh` 只核对两边一致，替代不了这一步；
    - **端到端对比在合并前**（2026-11-24，#338 回归之后）：凡是会让原来回退的语句改走新栈执行的 PR（新的执行器、构建器分派、路由改动），不论作者是谁，合并前都要有一次 `tools/ab` 的结果（`tools/weekly/run.sh ab`，fallback 和 strict 各一轮），并且 **fallback 的一致数不下降、strict 没有新的不一致**；结果写进 PR，并**注明是在哪个 commit 上跑的**，之后再 push 改了代码就要重跑。运行中出现**任何 panic、连接断开或新的 1105 错误都算不通过**，与一致数无关。Duet 的环境跑不了集群，由 Maya 在本机跑。Lucky 审这类 PR 时先确认哪些语句会从回退改成执行，没有 ab 结果不批准；会话层测试要同时检查列名和列类型；
    - 成对的 PR 按 "tracker#N → #M" 的顺序，用 tracker 仓库的 `scripts/merge_pair.sh` 依次合并；

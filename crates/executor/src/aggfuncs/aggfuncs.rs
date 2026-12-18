@@ -14,8 +14,9 @@
 //! - Row-by-row evaluation needs the per-execution state of the expressions (correlated
 //!   column values, N4 §3.4), so `UpdatePartialResult` takes an [`EvalState`] besides the
 //!   evaluation context (L2).
-//! - The spill serialization (`serializer`, part S of the block) is not ported yet; the
-//!   trait has no methods for it, so nothing can call an empty implementation (spec §5.4).
+//! - The spill serialization (`serializer`) is implemented on [`AggFunc`] with `baseAggFunc`'s
+//!   default no-op implementations; the serialization helpers and 7 aggregate families are
+//!   wired first, with `FIRST_ROW` and `MAX`/`MIN` following in the next change.
 //! - The sliding-window interfaces ([`SlidingWindowAggFunc`], [`MaxMinSlidingWindowAggFunc`])
 //!   are ported in part W and accessed through [`AggFunc::as_sliding_window`] and
 //!   [`AggFunc::as_max_min_sliding_mut`].
@@ -34,6 +35,9 @@ use tidb_chunk::row::{Row, RowHandle};
 use tidb_expression::expression::{EvalState, ExprRef};
 use tidb_kv::hack::{MemAwareMap, new_mem_aware_map_in};
 use tidb_parser::types::FieldType;
+
+use super::spill_deserialize_helper::{DeserializeHelper, new_deserialize_helper};
+use super::spill_serialize_helper::SerializeHelper;
 
 pub use tidb_expression::context::EvalContext as AggFuncUpdateContext;
 
@@ -138,6 +142,27 @@ pub trait AggFunc: Send + Sync {
         chk: &mut Chunk,
     ) -> Result<(), Error>;
 
+    /// SerializePartialResult serializes partial-result metadata into bytes and appends them
+    /// into `chk`.
+    ///
+    /// The default is `baseAggFunc`'s, which does nothing.
+    // go: baseAggFunc.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        _partial_result: &PartialResult,
+        _chk: &mut Chunk,
+        _spill_helper: &mut SerializeHelper,
+    ) {
+    }
+
+    /// DeserializePartialResult deserializes spilled bytes in `src` back into partial results.
+    ///
+    /// The default is `baseAggFunc`'s, which returns an empty list.
+    // go: baseAggFunc.DeserializePartialResult L2 (memDelta dropped, A1 spec §5.3)
+    fn deserialize_partial_result(&self, _src: &Chunk) -> Vec<PartialResult> {
+        Vec::new()
+    }
+
     /// Hands over the allocator of the growing containers of the partial results allocated
     /// from now on (the DISTINCT sets; spec §5.3). The aggregation executor calls it after
     /// [`super::build`] while it owns the function; without it they use the global
@@ -239,6 +264,19 @@ impl BaseAggFunc {
     }
 }
 
+/// The partial result as an immutable reference to the implementation's struct.
+// glue: Go's unsafe.Pointer read cast of a PartialResult (spec §5.1)
+#[inline]
+pub(crate) fn partial_result_ref<T: Any>(pr: &PartialResult) -> &T {
+    match (**pr).downcast_ref::<T>() {
+        Some(p) => p,
+        None => panic!(
+            "aggregate function partial result is not a {}",
+            std::any::type_name::<T>()
+        ),
+    }
+}
+
 /// The partial result as the implementation's struct: Go's `(*partialResult4Xxx)(pr)`.
 ///
 /// # Panics
@@ -255,6 +293,31 @@ pub(crate) fn partial_result_mut<T: Any>(pr: &mut PartialResult) -> &mut T {
             std::any::type_name::<T>()
         ),
     }
+}
+
+/// Common row loop for `DeserializePartialResult` across spillable aggregate functions.
+// go: deserializePartialResultCommon L2 (memDelta dropped, A1 spec §5.3)
+pub(crate) fn deserialize_partial_result_common(
+    src: &Chunk,
+    ordinal: isize,
+    mut deserialize_func_impl: impl FnMut(&mut DeserializeHelper<'_>) -> Option<PartialResult>,
+) -> Vec<PartialResult> {
+    let data_col = src.column(ordinal as usize);
+    let num_rows = src.num_rows();
+    let mut spill_helper = new_deserialize_helper(data_col, num_rows);
+    let mut partial_results = Vec::with_capacity(num_rows);
+
+    while let Some(pr) = deserialize_func_impl(&mut spill_helper) {
+        partial_results.push(pr);
+    }
+
+    assert_eq!(
+        partial_results.len(),
+        num_rows,
+        "Fail to deserialize partial result"
+    );
+
+    partial_results
 }
 
 /// Copies `bytes` into a boxed slice allocated through `alloc` (A1 3.3).

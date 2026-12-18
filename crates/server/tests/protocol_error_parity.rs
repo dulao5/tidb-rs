@@ -931,3 +931,62 @@ async fn parser_diagnostics_of_other_classes_keep_their_code() {
         );
     }
 }
+
+/// Errors returned by `COM_STMT_EXECUTE` are annotated with the statement text and its
+/// arguments (`conn_stmt.go` `executePreparedStmtAndWriteResult`), and `writeError` strips the
+/// annotation with `errors.Cause` before writing the ERR packet (Go v8.5.8 server: `GROUP BY ?`
+/// with 3 returns `1105 Unknown column '3' in 'group statement'`). The text `EXECUTE` path carries
+/// no annotation and gives the same packet.
+#[tokio::test]
+async fn binary_execute_error_packet_strips_statement_annotation() {
+    let (mut cc, mut client) = new_tidb_conn().await;
+
+    for (sql, code, state, msg) in [
+        (
+            "SELECT count(*) FROM test.t GROUP BY ?",
+            1105,
+            "HY000",
+            "Unknown column '3' in 'group statement'",
+        ),
+        (
+            "SELECT a FROM test.t ORDER BY ?",
+            1054,
+            "42S22",
+            "Unknown column '?' in 'order clause'",
+        ),
+    ] {
+        let stmt_id = dispatch_prepare(&mut cc, &mut client, sql.as_bytes())
+            .await
+            .unwrap();
+        let (got_code, got_state, got) = dispatch_err_cmd(
+            &mut cc,
+            &mut client,
+            &build_stmt_execute(
+                stmt_id,
+                0,
+                &[0],
+                Some((&[mysql::TypeLonglong, 0], &3i64.to_le_bytes())),
+            ),
+        )
+        .await;
+        assert_eq!(
+            (got_code, got_state.as_str(), got.as_str()),
+            (code, state, msg),
+            "binary {sql}"
+        );
+
+        assert_eq!(
+            dispatch_query(&mut cc, &mut client, &format!("PREPARE s FROM '{sql}'")).await,
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            dispatch_query(&mut cc, &mut client, "SET @p = 3").await,
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            dispatch_query(&mut cc, &mut client, "EXECUTE s USING @p").await,
+            Err((code, state.to_owned(), msg.to_owned())),
+            "text {sql}"
+        );
+    }
+}
