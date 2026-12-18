@@ -298,7 +298,7 @@ fn optimize_stmt_with_binding(
         }
         Err(err) => {
             if blocked_by(&err).is_some()
-                || crate::planctx::is_subquery_needs_read_ts(&err)
+                || crate::planctx::is_subquery_retry_sentinel(&err)
                 || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
             {
                 revert_set_var_hints(ctx);
@@ -536,7 +536,7 @@ fn optimize_stmt_plan(
             }
             Err(err)
                 if blocked_by(&err).is_some()
-                    || crate::planctx::is_subquery_needs_read_ts(&err)
+                    || crate::planctx::is_subquery_retry_sentinel(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some() =>
             {
                 // Propagate boundary blocks and internal retry sentinels (R62 TiFlash replan,
