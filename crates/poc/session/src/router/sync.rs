@@ -339,3 +339,36 @@ pub(super) fn poc_visible_sysvars() -> &'static [&'static str] {
     });
     &NAMES
 }
+
+/// The session variables the PoC itself wrote with `assignments` (a `SET` it ran and accepted,
+/// so their values are ones it honours): `SET NAMES` / `SET CHARACTER SET` write the
+/// connection charset variables, a system variable writes its name and aliases. A new-stack
+/// `SET` may have left one of them in `Router::poc_unfit`; the PoC's own `SET` lifts that
+/// (`specs/D12.12-set` §3.3).
+pub(super) fn poc_written_sysvars(assignments: &[SetAssignment]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for a in assignments {
+        match a {
+            SetAssignment::Names { .. } => {
+                out.extend(SET_NAMES_VARIABLES);
+                out.push("collation_connection");
+            }
+            SetAssignment::Charset { .. } => {
+                out.extend(SET_CHARSET_VARIABLES);
+                out.extend(["character_set_connection", "collation_connection"]);
+            }
+            SetAssignment::SysVar {
+                name,
+                global: false,
+                ..
+            } => {
+                if let Some(sv) = tidb_sessionctx::variable::get_sys_var(name) {
+                    out.push(sv.name);
+                    out.extend(sv.aliases);
+                }
+            }
+            SetAssignment::SysVar { global: true, .. } | SetAssignment::UserVar { .. } => {}
+        }
+    }
+    out
+}

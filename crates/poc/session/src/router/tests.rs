@@ -9063,3 +9063,38 @@ fn set1_partial_ordered_index_for_topn_is_a_session_set() {
     );
     assert_eq!(r.session_condition(&p), None);
 }
+
+/// A value beyond the PoC stops guarding once the PoC writes the variable itself: its own
+/// `SET` (here the first assignment of a SET that fails later, which stays applied) holds a
+/// value it honours, and the forward sync drops the guard entry.
+#[test]
+fn set1_a_poc_set_of_the_variable_lifts_the_guard() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
+    assert_eq!(block_on(r.query(&mut p, POINT)).unwrap_err().code, 1235);
+    // `tidb_txn_mode` keeps the statement on the PoC, which applies NAMES and then fails.
+    let e =
+        block_on(r.query(&mut p, "SET NAMES utf8mb4, tidb_txn_mode = 'optimistic'")).unwrap_err();
+    assert_eq!(e.code, 1235);
+    assert!(p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
+    assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
+    assert!(r.poc_unfit.is_empty(), "{:?}", r.poc_unfit);
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+}
+
+/// `SET SESSION_STATES` replaces the session's values: the guard entries go with them.
+#[test]
+fn set1_session_states_reset_clears_the_guard() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
+    assert!(!r.poc_unfit.is_empty());
+    r.reset_after_set_session_states(&mut p);
+    assert!(r.poc_unfit.is_empty());
+    let res = block_on(r.query(&mut p, POINT));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+}

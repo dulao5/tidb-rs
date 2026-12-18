@@ -1946,7 +1946,11 @@ impl Router {
                     globals_loaded,
                     &assignments[..applied],
                     &poc.values(),
-                )
+                );
+                // The PoC accepted these values itself: they are no longer beyond it.
+                for name in sync::poc_written_sysvars(&assignments[..applied]) {
+                    self.poc_unfit.remove(name);
+                }
             }
             Statement::Use(_) if result.is_ok() => sync::sync_db(vars, &poc.values()),
             _ => {}
@@ -3174,6 +3178,9 @@ impl Router {
         self.closed.clear();
         self.diverged.clear();
         self.pending_defaults.clear();
+        // The restored session states replace every value a new-stack `SET` left beyond the
+        // PoC (`specs/D12.12-set` §3.3).
+        self.poc_unfit.clear();
         self.poc_warnings_stale = false;
         self.finish_new(poc);
         poc.set_prev_stmt(&self.last);

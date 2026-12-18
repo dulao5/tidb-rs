@@ -157,6 +157,8 @@ impl SetExecutor {
         if sys_var.has_instance_scope() && !is_global && session_vars.enable_legacy_instance_scope {
             // For backward compatibility Go changes v.IsGlobal to true (with the
             // ErrInstanceScope warning); PlanBuilder::build_set refuses it before open.
+            // Unreachable: set_stmt_unported refuses every instance-scope variable, so the
+            // ErrInstanceScope warning is not appended here.
             is_global = true;
         }
 
