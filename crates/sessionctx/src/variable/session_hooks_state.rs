@@ -69,7 +69,7 @@ fn parse_timestamp_to_ts(s: &mut SessionVars, s_val: &str) -> Result<u64, Error>
 
 /// oracle.GoTimeToTS converts a Go time to uint64 timestamp.
 // go-dep: github.com/tikv/client-go/v2/oracle.GoTimeToTS L1
-fn go_time_to_ts(t: &tidb_base::gostd::time::Time) -> u64 {
+pub fn go_time_to_ts(t: &tidb_base::gostd::time::Time) -> u64 {
     let unix_nano = t
         .unix()
         .wrapping_mul(1_000_000_000)

@@ -19,9 +19,12 @@ use tidb_types::time::{Duration, Time};
 use tidb_types::vector::{VectorFloat32, ZeroVectorFloat32};
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
 use super::func_sum::round_to_ret_tp;
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// `basePartialResult4FirstRow` and the value of `partialResult4FirstRowXxx`.
 #[derive(Debug)]
@@ -117,6 +120,37 @@ impl AggFunc for FirstRow4Int {
         chk.append_int64(col, p.val);
         Ok(())
     }
+
+    // go: firstRow4Int.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<i64>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_int(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Int.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Int {
+    // go: firstRow4Int.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<i64>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_int(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// firstRow4Float32.
@@ -199,6 +233,37 @@ impl AggFunc for FirstRow4Float32 {
         }
         chk.append_float32(col, p.val);
         Ok(())
+    }
+
+    // go: firstRow4Float32.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<f32>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_float32(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Float32.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Float32 {
+    // go: firstRow4Float32.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<f32>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_float32(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -283,6 +348,37 @@ impl AggFunc for FirstRow4Float64 {
         chk.append_float64(col, p.val);
         Ok(())
     }
+
+    // go: firstRow4Float64.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<f64>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_float64(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Float64.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Float64 {
+    // go: firstRow4Float64.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<f64>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_float64(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// firstRow4String.
@@ -365,6 +461,37 @@ impl AggFunc for FirstRow4String {
         }
         chk.append_string(col, &p.val);
         Ok(())
+    }
+
+    // go: firstRow4String.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<Vec<u8>>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_string(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4String.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4String {
+    // go: firstRow4String.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<Vec<u8>>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_string(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -449,6 +576,37 @@ impl AggFunc for FirstRow4Time {
         chk.append_time(col, p.val);
         Ok(())
     }
+
+    // go: firstRow4Time.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<Time>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_time(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Time.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Time {
+    // go: firstRow4Time.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<Time>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_time(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// firstRow4Duration.
@@ -532,6 +690,37 @@ impl AggFunc for FirstRow4Duration {
         chk.append_duration(col, p.val);
         Ok(())
     }
+
+    // go: firstRow4Duration.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<Duration>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_duration(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Duration.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Duration {
+    // go: firstRow4Duration.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<Duration>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_duration(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// firstRow4JSON.
@@ -614,6 +803,37 @@ impl AggFunc for FirstRow4JSON {
         }
         chk.append_json(col, &p.val);
         Ok(())
+    }
+
+    // go: firstRow4JSON.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<BinaryJSON<'static>>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_json(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4JSON.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4JSON {
+    // go: firstRow4JSON.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<BinaryJSON<'static>>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_json(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
@@ -785,6 +1005,37 @@ impl AggFunc for FirstRow4Decimal {
         chk.append_my_decimal(self.base.col(), &p.val);
         Ok(())
     }
+
+    // go: firstRow4Decimal.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<MyDecimal>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_decimal(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Decimal.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Decimal {
+    // go: firstRow4Decimal.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<MyDecimal>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_decimal(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// firstRow4Enum.
@@ -867,6 +1118,37 @@ impl AggFunc for FirstRow4Enum {
         chk.append_enum(col, &p.val);
         Ok(())
     }
+
+    // go: firstRow4Enum.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<Enum>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_enum(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Enum.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Enum {
+    // go: firstRow4Enum.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<Enum>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_enum(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 /// firstRow4Set.
@@ -948,5 +1230,36 @@ impl AggFunc for FirstRow4Set {
         }
         chk.append_set(col, &p.val);
         Ok(())
+    }
+
+    // go: firstRow4Set.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4FirstRow<Set>>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_first_row_set(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: firstRow4Set.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+}
+
+impl FirstRow4Set {
+    // go: firstRow4Set.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4FirstRow<Set>>(&mut pr);
+        if !helper.deserialize_partial_result4_first_row_set(result) {
+            return None;
+        }
+        Some(pr)
     }
 }

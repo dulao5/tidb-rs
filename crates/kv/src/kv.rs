@@ -1025,6 +1025,17 @@ pub trait Oracle: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// `GetStaleTimestamp(ctx, txnScope, prevSecond)`: a ts `prevSecond` seconds before the
+    /// last TSO the oracle saw, advanced by the local clock since then (no PD request). The
+    /// TiKV oracle (`PdOracle`) and every wrapper on the session's path forward it; an oracle
+    /// without one (the test doubles) reports an error instead of a made-up value.
+    // glue: interface method oracle.Oracle.GetStaleTimestamp
+    fn get_stale_timestamp(&self, _txn_scope: &str, _prev_second: u64) -> Result<u64, Error> {
+        Err(tidb_base::errors::new(
+            "GetStaleTimestamp is not supported by this oracle",
+        ))
+    }
+
     /// `GetExternalTimestamp(ctx)`: the cluster's external timestamp kept by PD
     /// (`@@global.tidb_external_ts`). An oracle without one (the test doubles) reports an
     /// error instead of a made-up value.
@@ -1124,6 +1135,11 @@ pub trait Storage: Send + Sync {
     // glue: N0 dependency inversion for Go `store.(kv.EtcdBackend)` type assertion
     /// Returns the etcd backend view if this storage exposes etcd discovery and TLS config.
     fn as_etcd_backend(&self) -> Option<&dyn EtcdBackend> {
+        None
+    }
+    // glue: N0 dependency inversion exposing DiagStorage from TikvStore (D12.13 CSD1)
+    /// Returns the read-only cluster diagnostic transport if this storage supports it.
+    fn diag_storage(&self) -> Option<&dyn crate::diag::DiagStorage> {
         None
     }
     // glue: type-safe downcast from `Arc<dyn Storage>` to concrete drivers (e.g. `TikvStore`)

@@ -2,19 +2,33 @@
 //! the pure functions of block D05.4 part 1 (`ErrorAction`, `RetryReady`, `NoIdea`,
 //! `ConstantFuture.Wait`), and the read-ts sources of random statement sequences (`read_ts`,
 //! N11 §4.4): per read, the provider's `ReadTsSource` and the TSO requests of the statement
-//! must be Go's, replayed on the mock session of `providers.rs`.
+//! must be Go's, replayed on the mock session of `providers.rs`. The stale read ops (D05.4
+//! stale read spec §5.3): `read_staleness_ts` (`CalculateTsWithReadStaleness`) and
+//! `processor` (one statement's `OnSelectTable` / `OnExecutePreparedStmt` calls on a
+//! `staleReadProcessor`), with the values the session prefetches for the processor (spec
+//! §2.7) evaluated here the way the session does. The `AS OF` expressions of `processor` are
+//! literals (their evaluation is the literal); `CalculateAsOfTsExpr` over arbitrary
+//! expressions is the `staleread_asof` domain, replayed in tidb-session.
 
 mod common;
 
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
 use futures::executor::block_on;
 use serde_json::{Value, json};
+use tidb_parser::ast::{self, AsOfClause, TableName};
+use tidb_sessionctx::variable::session_state::{TxnInfoSchema, TxnReadTS};
 use tidb_sessiontxn::isolation::{
     BaseTxnContextProvider, new_pessimistic_rc_txn_context_provider,
     new_pessimistic_rr_txn_context_provider,
 };
 use tidb_sessiontxn::sctx::ReadTsSource;
+use tidb_sessiontxn::staleread::{
+    Processor, StaleReadInputs, StalenessTSEvaluator, calculate_ts_with_read_staleness,
+    get_ts_from_external_ts, new_stale_read_processor, parse_and_validate_as_of,
+};
 use tidb_sessiontxn::{
     ConstantFuture, EnterNewTxnType, TxnContextProvider, error_action, no_idea, retry_ready,
 };
@@ -98,6 +112,195 @@ fn read_ts(cfg: &Value, steps: &[Value]) -> Value {
     }
 }
 
+/// The `timestamp` variable as Go's `getStmtTimestamp` reads it: a float, split by
+/// `math.Modf`, the fraction times 1e9 truncated to nanoseconds.
+fn stmt_now(now: &str) -> tidb_base::gostd::time::Time {
+    let f: f64 = now.parse().unwrap();
+    let secs = f.trunc();
+    #[allow(clippy::cast_possible_truncation)]
+    tidb_base::gostd::time::unix(secs as i64, ((f - secs) * 1e9) as i64)
+}
+
+/// A mock session with the statement time, the store's min safe ts and the oracle's
+/// current ts of a record (Go: a fresh `mock.Context` over the stale store, UTC).
+fn stale_session(cfg: &Value) -> MockSession {
+    let mut s = MockSession::new();
+    s.vars.set_system_var("time_zone", "UTC").unwrap();
+    s.stmt_now = stmt_now(cfg["now"].as_str().unwrap());
+    s.store
+        .min_safe_ts
+        .store(cfg["min_safe_ts"].as_u64().unwrap(), SeqCst);
+    s.oracle
+        .current_ts
+        .store(cfg["current_ts"].as_u64().unwrap_or(0), SeqCst);
+    s
+}
+
+fn result(r: Result<u64, tidb_base::Error>) -> Value {
+    match r {
+        Ok(ts) => json!([ts, null]),
+        Err(e) => json!([null, e.to_string()]),
+    }
+}
+
+/// `SELECT * FROM t [AS OF TIMESTAMP <expr>]`'s table name.
+fn table_name(as_of: &str) -> TableName {
+    let mut sql = "SELECT * FROM t".to_owned();
+    if !as_of.is_empty() {
+        sql += " AS OF TIMESTAMP ";
+        sql += as_of;
+    }
+    let ast::Stmt::Select(sel) = tidb_parser::parse(&sql, &Default::default())
+        .unwrap()
+        .stmts
+        .remove(0)
+    else {
+        unreachable!()
+    };
+    let from = sel.from.unwrap();
+    let Some(ast::ResultSetNode::TableSource(ts)) = from.table_refs.left else {
+        unreachable!()
+    };
+    let ast::ResultSetNode::TableName(tn) = ts.source else {
+        unreachable!()
+    };
+    *tn
+}
+
+/// `parseAndValidateAsOf` of a literal `AS OF`: the planner's evaluation of a literal is
+/// its value.
+fn eval_as_of(s: &mut MockSession, as_of: &AsOfClause) -> Result<u64, tidb_base::Error> {
+    let ast::Expr::Value(v) = &as_of.ts_expr else {
+        unreachable!("a literal AS OF")
+    };
+    s.eval_result = Some(Ok(match &v.datum {
+        ast::Datum::Str(lit) => tidb_types::datum::new_string_datum(lit.as_str()),
+        _ => tidb_types::datum::Datum::default(),
+    }));
+    block_on(parse_and_validate_as_of(
+        &tidb_kv::Context::background(),
+        &mut *s,
+        Some(as_of),
+    ))
+}
+
+/// The govec `processor` op.
+fn processor(cfg: &Value, events: &[Value]) -> Value {
+    use tidb_sessionctx::variable::hook_state::GetExternalTimestamp;
+    let mut s = stale_session(cfg);
+    let ctx = tidb_kv::Context::background();
+    s.vars.set_in_txn(cfg["in_txn"].as_bool().unwrap());
+    if cfg["txn_stale"].as_bool().unwrap() {
+        let tc = &mut s.vars.state.txn_ctx;
+        tc.is_staleness = true;
+        tc.start_ts = cfg["txn_start_ts"].as_u64().unwrap();
+        tc.info_schema = Some(TxnInfoSchema(s.snapshot_is.clone()));
+    }
+    let tx_read_ts = cfg["tx_read_ts"].as_u64().unwrap();
+    if tx_read_ts != 0 {
+        s.vars.state.txn_read_ts = Some(TxnReadTS::new(tx_read_ts));
+    }
+    s.vars.read_staleness = cfg["read_staleness"].as_i64().unwrap() * 1_000_000_000;
+    s.vars.enable_external_ts_read = cfg["external"].as_bool().unwrap();
+    let external_err = cfg["external_err"].as_str().unwrap().to_owned();
+    let external_ts = cfg["external_ts"].as_u64().unwrap();
+    *GetExternalTimestamp.write() = Some(Arc::new(move || {
+        if external_err.is_empty() {
+            Ok(external_ts)
+        } else {
+            Err(tidb_base::Error::plain(external_err.clone()))
+        }
+    }));
+
+    // The session's prefetch (spec §2.7): every AS OF of the statement's table names, the
+    // prepared evaluator, `tidb_read_staleness`, the external ts and the InfoSchema at each
+    // candidate ts.
+    let tables: Vec<TableName> = events
+        .iter()
+        .filter(|e| e["kind"] == "table")
+        .map(|e| table_name(e["as_of"].as_str().unwrap()))
+        .collect();
+    let mut inputs = StaleReadInputs::default();
+    let mut tss = vec![tx_read_ts];
+    for (i, tn) in tables.iter().enumerate() {
+        if let Some(as_of) = tn.as_of.as_deref() {
+            let ts = eval_as_of(&mut s, as_of);
+            tss.extend(ts.as_ref().ok());
+            inputs.set_as_of(i, as_of, ts, vec![]);
+        }
+    }
+    let exec_as_of = events
+        .iter()
+        .find(|e| e["kind"] == "execute")
+        .map(|e| table_name(e["as_of"].as_str().unwrap()));
+    // The prepared evaluator of an EXECUTE.
+    let evaluator_of = |e: &Value| match e["evaluator"].as_str().unwrap() {
+        "as_of" => Some(StalenessTSEvaluator::AsOf { table_ordinal: 0 }),
+        "staleness" => Some(StalenessTSEvaluator::ReadStaleness(
+            e["staleness"].as_i64().unwrap() * 1_000_000_000,
+        )),
+        "ts" => Some(StalenessTSEvaluator::Constant(e["ts"].as_u64().unwrap())),
+        _ => None,
+    };
+    let evaluator = events
+        .iter()
+        .find(|e| e["kind"] == "execute")
+        .and_then(evaluator_of);
+    if let Some(ev) = &evaluator {
+        let ts = match ev {
+            StalenessTSEvaluator::AsOf { .. } => eval_as_of(
+                &mut s,
+                exec_as_of.as_ref().unwrap().as_of.as_deref().unwrap(),
+            ),
+            ev => block_on(ev.evaluate(&ctx, &mut s, None)),
+        };
+        tss.extend(ts.as_ref().ok());
+        inputs.set_prepared_ts(ts);
+    }
+    if s.vars.read_staleness != 0 {
+        let rs = s.vars.read_staleness;
+        let ts = block_on(calculate_ts_with_read_staleness(&ctx, &mut s, rs));
+        tss.extend(ts.as_ref().ok());
+        inputs.set_read_staleness_ts(ts);
+    }
+    if s.vars.enable_external_ts_read {
+        let ts = get_ts_from_external_ts(&s.vars);
+        tss.extend(ts.as_ref().ok());
+        inputs.set_external_ts(ts);
+    }
+    for ts in tss {
+        inputs.set_info_schema(ts, Ok(s.snapshot_is.clone()));
+    }
+
+    let mut p = new_stale_read_processor(inputs);
+    let mut out = vec![];
+    let mut tables_iter = tables.iter();
+    for e in events {
+        let r = if e["kind"] == "table" {
+            p.on_select_table(&mut s.vars, tables_iter.next().unwrap())
+        } else {
+            p.on_execute_prepared_stmt(&mut s.vars, evaluator_of(e).as_ref())
+        };
+        out.push(json!([
+            p.is_staleness(),
+            p.get_staleness_read_ts(),
+            p.get_staleness_ts_evaluator_for_prepare().is_some(),
+            p.get_staleness_info_schema().is_some(),
+            r.err().map(|e| e.to_string()),
+        ]));
+    }
+    out.push(match p.get_staleness_ts_evaluator_for_prepare() {
+        None => Value::Null,
+        Some(StalenessTSEvaluator::AsOf { table_ordinal }) => result(eval_as_of(
+            &mut s,
+            tables[table_ordinal].as_of.as_deref().unwrap(),
+        )),
+        Some(ev) => result(block_on(ev.evaluate(&ctx, &mut s, None))),
+    });
+    *GetExternalTimestamp.write() = None;
+    Value::Array(out)
+}
+
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
     "amd64"
 } else if cfg!(target_arch = "aarch64") {
@@ -122,6 +325,15 @@ fn exec(op: &str, a: &[Value]) -> Value {
         }
         "constant_future" => json!(ConstantFuture(a[0].as_u64().unwrap()).wait().unwrap()),
         "read_ts" => read_ts(&a[0], a[1].as_array().unwrap()),
+        "read_staleness_ts" => {
+            let mut s = stale_session(&a[0]);
+            result(block_on(calculate_ts_with_read_staleness(
+                &tidb_kv::Context::background(),
+                &mut s,
+                a[1].as_i64().unwrap(),
+            )))
+        }
+        "processor" => processor(&a[0], a[1].as_array().unwrap()),
         _ => panic!("unknown op {op}"),
     }
 }

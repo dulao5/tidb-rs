@@ -921,23 +921,25 @@ async fn govec_infoschema_columns_replay() {
 }
 
 #[test]
-fn govec_infoschema_columns_replay_under_asia_tokyo_tz() {
+fn govec_infoschema_columns_replay_under_non_utc_tz() {
     if std::env::var_os("TIDB_RS_GOVEC_TZ_CHILD").is_some() {
         return;
     }
     let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .env("TZ", "Asia/Tokyo")
-        .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
-        .args(["--exact", "govec_infoschema_columns_replay", "--nocapture"])
-        .output()
-        .expect("spawn TZ=Asia/Tokyo child");
-    assert!(
-        out.status.success(),
-        "govec_infoschema_columns_replay failed under TZ=Asia/Tokyo:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
+    for tz in ["Asia/Tokyo", "America/New_York"] {
+        let out = std::process::Command::new(&exe)
+            .env("TZ", tz)
+            .env("TIDB_RS_GOVEC_TZ_CHILD", "1")
+            .args(["--exact", "govec_infoschema_columns_replay", "--nocapture"])
+            .output()
+            .unwrap_or_else(|e| panic!("spawn TZ={tz} child: {e}"));
+        assert!(
+            out.status.success(),
+            "govec_infoschema_columns_replay failed under TZ={tz}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
 }
 
 #[tokio::test]
