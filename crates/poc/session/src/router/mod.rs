@@ -2660,6 +2660,21 @@ impl Router {
             };
             return Err(sql_error(&err));
         }
+        // A statement-level stale read (`AS OF`, spec §4 SR3) the new stack could not
+        // prepare: the PoC refuses `AS OF` when it lowers the statement, so the client gets
+        // the new stack's boundary error (as in the query path, which never falls back for
+        // it), not the PoC's refusal. E.g. with the metadata lock on, a PREPARE whose `AS OF`
+        // falls before a schema change stops at the session-extended InfoSchema's
+        // `UpdateTableInfo` (`blocked-by:D06.3`, spec §6 item 17), where Go plans with the
+        // newer table.
+        if let Err(Reason::Blocked(block)) = &new
+            && self.stale_read_as_of(&stmt)
+        {
+            self.clear_warnings_on_prepare_reject(poc);
+            let err =
+                tidb_base::blocked::blocked(block, "preparing this statement on the new stack");
+            return Err(sql_error(&err));
+        }
         let old = match tidb_sql::ir::lower_statement_bytes(&stmt, sql, client_enc) {
             Ok(lowered) => {
                 if matches!(lowered.stmt, Statement::Select(_)) {

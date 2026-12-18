@@ -1121,6 +1121,53 @@ fn as_of_reads_never_fall_back_to_the_poc() {
     }
 }
 
+/// A boundary stub at PREPARE of a statement-level stale read (e.g. the metadata lock's
+/// `UpdateTableInfo`, `blocked-by:D06.3`, for an `AS OF` before a schema change, D05.4 stale
+/// read spec §6 item 17): `COM_STMT_PREPARE` returns the new stack's boundary error in both
+/// modes (the PoC refuses `AS OF` itself and never owns the statement, so nothing can read
+/// the latest rows); a text `PREPARE` falls back like other statements in fallback mode, where
+/// the PoC refuses every text `PREPARE` with its own 1235, and returns the boundary error in
+/// strict mode.
+#[test]
+fn as_of_prepare_blocked_on_the_new_stack_is_a_1235_never_a_poc_read() {
+    const AS_OF: &str = "SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = ?";
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        script.lock().unwrap().prepare = Some(Answer::Blocked("D06.3"));
+        let res = block_on(r.prepare(&mut p, 1, AS_OF));
+        let want = sql_error(&blocked(
+            "D06.3",
+            "preparing this statement on the new stack",
+        ));
+        assert_eq!(res.err(), Some(want), "{mode:?}");
+        assert!(r.owner(1).is_none(), "{mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("prepare")),
+            "{mode:?}: {:?}",
+            p.log
+        );
+        // The same blocked PREPARE without `AS OF` is still prepared by the PoC.
+        block_on(r.prepare(&mut p, 2, "SELECT c FROM test.t WHERE id = ?")).unwrap();
+        assert!(matches!(r.owner(2), Some(Owner::Poc(_))), "{mode:?}");
+
+        // Text PREPARE: its statement text is not parsed before routing.
+        script.lock().unwrap().answer = Some(Answer::Blocked("D06.3"));
+        let res = block_on(r.query(
+            &mut p,
+            "PREPARE s FROM 'SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = 1'",
+        ));
+        let e = res.unwrap_err();
+        assert_eq!((e.code, e.state), (1235, "42000"), "{mode:?}");
+        let want = if mode == NewStackMode::Strict {
+            "This version of TiDB doesn't yet support 'this statement on the new stack (blocked-by:D06.3)'"
+        } else {
+            "This version of TiDB doesn't yet support 'PREPARE statements (read-only prototype)'"
+        };
+        assert_eq!(e.message, want, "{mode:?}");
+    }
+}
+
 /// The same for prepared statements the PoC executes: owned by the PoC (blocked at PREPARE),
 /// or shared and falling back at EXECUTE.
 #[test]
