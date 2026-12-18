@@ -144,11 +144,13 @@ pub async fn new_row_container_reader_async(
             }
             match worker_rc.get_chunk(chk_idx) {
                 Ok(chk) => {
+                    // async-blocking-ok: runs inside BlockingPool::spawn_blocking closure, off the async worker
                     if tx.blocking_send(Ok(chk)).is_err() {
                         return;
                     }
                 }
                 Err(err) => {
+                    // async-blocking-ok: runs inside BlockingPool::spawn_blocking closure, off the async worker
                     let _ = tx.blocking_send(Err(err));
                     return;
                 }
@@ -259,6 +261,10 @@ impl RowContainerReader {
             if self.try_advance_in_cur_chunk() {
                 return self.current();
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sync RowContainerReader::next; async callers use next_async"
+            )]
             let next_msg = match &mut self.channel {
                 ReaderChannel::Sync { rx, .. } => rx.as_ref().and_then(|r| r.recv().ok()),
                 ReaderChannel::Async { rx, .. } => rx.as_mut().and_then(|r| r.blocking_recv()),

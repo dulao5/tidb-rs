@@ -1638,6 +1638,10 @@ impl BaseSpillDiskAction {
 
     /// WaitForTest waits until all in-flight background spill tasks have exited.
     // go: baseSpillDiskAction.WaitForTest L2 (waits on Condvar until in_flight == 0)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sync WaitForTest helper; async callers use wait_for_in_flight_async"
+    )]
     pub fn wait_for_test(&self) {
         let mut s = self.state_mu.lock();
         while s.in_flight > 0 {
