@@ -1861,6 +1861,82 @@ async fn stale_read_execute_after_schema_change_preprocesses_the_prepared_ast() 
     assert_eq!(fields, v_column());
 }
 
+/// The plan cache's `Preprocess` (step 4) with an uncorrelated KV subquery: the compile after
+/// the step 4 prefetch stops for the subquery's read ts and the session compiles once more; that
+/// compile still runs step 4 and gets the same prefetched inputs (Go preprocesses once and
+/// returns the rows).
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_read_execute_step4_inputs_survive_a_later_compile_retry() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS1));
+    let prepare = "prepare s from 'select v from test.t1 as of timestamp tidb_parse_tso(@ts) \
+                   where id = (select id from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1)'";
+    let stmt = parse(prepare, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    assert!(session.execute_stmt(stmt, prepare).await.unwrap().is_none());
+
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS2));
+    let (rows, fields) = stale_query(&mut session, "execute s").await.unwrap();
+    assert_eq!(rows, vec![2000]);
+    assert_eq!(fields, v_column());
+}
+
+/// An `AS OF` with an assignment in a prepared statement whose `EXECUTE` preprocesses the
+/// prepared AST again (step 4) and then compiles again for the subquery's read ts. Go evaluates
+/// the `AS OF` twice: in `Compile`'s `Preprocess` (`OnExecutePreparedStmt`) and in step 4's;
+/// `@a` counts both. The compile retry after the step 4 prefetch restores the user variables of
+/// after that prefetch, so its assignment is kept (and not made again).
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_read_execute_step4_assignment_survives_a_later_compile_retry() {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS1));
+    let prepare = "prepare s from 'select v from test.t1 \
+                   as of timestamp tidb_parse_tso(if((@a := @a + 1) > 0, @ts, @ts)) \
+                   where id = (select id from test.t1 as of timestamp tidb_parse_tso(@ts) where id = 1)'";
+    let stmt = parse(prepare, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    assert!(session.execute_stmt(stmt, prepare).await.unwrap().is_none());
+
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("ts", tidb_types::datum::new_uint_datum(STALE_TS2));
+    session
+        .vars()
+        .state
+        .user_vars
+        .set_user_var_val("a", tidb_types::datum::new_int_datum(0));
+    let (rows, _) = stale_query(&mut session, "execute s").await.unwrap();
+    assert_eq!(rows, vec![2000]);
+    let a = session
+        .vars()
+        .state
+        .user_vars
+        .get_user_var_val("a")
+        .expect("@a is assigned");
+    assert_eq!(a.get_float64(), 2.0);
+}
+
 /// In an explicit transaction the processor refuses an `AS OF` (8135) without evaluating it.
 #[tokio::test]
 async fn stale_read_as_of_in_txn_is_refused() {
