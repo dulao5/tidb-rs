@@ -3004,6 +3004,14 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         })?;
         let b = &mut *pc.builder;
 
+        // Go pushes the outer schema / names / block expand only `if er.schema != nil`
+        // (expression_rewriter.go:486). The Rust rewriter always has a schema (an empty one
+        // when there is no plan), so the push is unconditional; it cannot differ from Go for
+        // any SQL: Go's schema is nil only for a fresh rewriter built without a plan, and the
+        // only planless rewrites that reach here are `EXECUTE ... USING` (user variables
+        // only, so no subquery) and the standalone `rewrite_ast_expr_with_plan_ctx` (no
+        // `PlanCtx`, which fails above before anything is pushed). Go's
+        // `evalAstExprWithPlanCtx` rewrites on a `LogicalTableDual`, so its schema is set.
         b.outer_schemas.push(outer_schema);
         b.outer_names.push(outer_names);
         b.outer_block_expand.push(b.current_block_expand);

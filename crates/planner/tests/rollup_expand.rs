@@ -449,3 +449,49 @@ fn rollup_with_64_duplicated_items_uses_the_bit_and_mode() {
     });
     optimize_sql(&sql).expect("the plan of 64 duplicated ROLLUP items");
 }
+
+/// The operator info of the plan's operators, top down along the first child, down to (but
+/// not including) the first reader.
+fn operator_infos(sql: &str) -> Vec<String> {
+    with_built(sql, |builder, ctx, lp| {
+        let flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag())
+            & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let (phys, _) = do_optimize_plan(ctx, flag, lp).expect(sql);
+        let mut out = Vec::new();
+        let mut p = phys;
+        while !matches!(
+            p.kind(),
+            PhysicalKind::TableReader | PhysicalKind::IndexReader
+        ) {
+            out.push(p.explain_info(ctx));
+            let next = Arc::clone(&p.children()[0]);
+            p = next;
+        }
+        out
+    })
+}
+
+/// The EXPLAIN operator info of the Expand and the operators around it, against Go v8.5.8
+/// (`EXPLAIN` on a playground table with the same columns as `t`; the file workload of
+/// `tools/ab` skips EXPLAIN).
+#[test]
+fn rollup_explain_matches_go() {
+    assert_eq!(
+        operator_infos("select a, b, grouping(a), count(c) from t group by a, b with rollup"),
+        [
+            "Column#13->Column#18, Column#14->Column#19, grouping(gid)->Column#20, Column#16->Column#21",
+            "group by:Column#13, Column#14, gid, funcs:count(test.t.c)->Column#16, funcs:firstrow(Column#13)->Column#13, funcs:firstrow(Column#14)->Column#14, funcs:firstrow(gid)->gid",
+            "level-projection:[test.t.c, <nil>->Column#13, <nil>->Column#14, 0->gid],[test.t.c, Column#13, <nil>->Column#14, 1->gid],[test.t.c, Column#13, Column#14, 3->gid]; schema: [test.t.c,Column#13,Column#14,gid]",
+            "test.t.c, test.t.a->Column#13, test.t.b->Column#14",
+        ]
+    );
+    assert_eq!(
+        operator_infos("select c_str, grouping(c_str), sum(b) from t group by c_str with rollup"),
+        [
+            "Column#13->Column#17, grouping(gid)->Column#18, Column#15->Column#19",
+            "group by:Column#22, Column#23, funcs:sum(Column#21)->Column#15, funcs:firstrow(Column#22)->Column#13, funcs:firstrow(Column#23)->gid",
+            "cast(test.t.b, decimal(10,0) BINARY)->Column#21, Column#13->Column#22, gid->Column#23",
+            "level-projection:[test.t.b, <nil>->Column#13, 0->gid],[test.t.b, Column#13, 1->gid]; schema: [test.t.b,Column#13,gid]",
+        ]
+    );
+}
