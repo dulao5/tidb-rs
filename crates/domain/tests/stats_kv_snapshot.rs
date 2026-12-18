@@ -14,6 +14,10 @@
 //!    unchanged).
 //! 4. **Bounded concurrency on a 2-thread `ControlRuntime`**: runs multi-page `InitStats`
 //!    concurrently with a 5ms control-plane health probe without starving the runtime.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

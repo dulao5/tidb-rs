@@ -10,6 +10,10 @@
 //! TIDB_RS_PD=127.0.0.1:27379 TIDB_RS_TIDB_PORT=29000 TIDB_RS_SLOW=1 \
 //!     cargo test -p poc-server --test schema_sync_process -- --nocapture --test-threads 1
 //! ```
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::io::{Read, Write};
 use std::process::Child;

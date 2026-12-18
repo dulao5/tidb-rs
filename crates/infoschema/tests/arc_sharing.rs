@@ -7,6 +7,10 @@
 //!
 //! `arc_sharing_ddl_rounds_free_old_versions` runs 2,000 rounds (6,000 schema versions) in
 //! a few seconds; `ARC_SHARING_ROUNDS` sets another count.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 mod common;
 

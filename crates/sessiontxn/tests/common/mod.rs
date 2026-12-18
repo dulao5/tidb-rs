@@ -219,10 +219,16 @@ pub struct MockSession {
     /// The InfoSchema `GetSnapshotInfoSchema` returns, and the ts it was asked for.
     pub snapshot_is: InfoSchemaRef,
     pub snapshot_is_requests: Mutex<Vec<u64>>,
-    /// What `EvalAstExprWithPlanCtx` returns (the mock does not evaluate).
+    /// What the next `EvalAstExprWithPlanCtx` returns; without one a string literal is its
+    /// value and anything else is NULL.
     pub eval_result: Option<Result<tidb_types::datum::Datum, Error>>,
+    /// A warning each `EvalAstExprWithPlanCtx` appends to the statement (with the literal).
+    pub eval_warning: bool,
     /// The statement time `GetStmtTimestamp` reads.
     pub stmt_now: tidb_base::gostd::time::Time,
+    /// The evaluations in order: `as of <literal>` for an expression, `now` for a read of
+    /// the statement time.
+    pub eval_log: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct NoGlobals;
@@ -272,7 +278,9 @@ impl MockSession {
             )),
             snapshot_is_requests: Mutex::new(Vec::new()),
             eval_result: None,
+            eval_warning: false,
             stmt_now: tidb_base::gostd::time::unix(0, 0),
+            eval_log: Arc::default(),
         }
     }
 
@@ -358,16 +366,38 @@ impl SessionCtx for MockSession {
 impl StaleReadCtx for MockSession {
     fn eval_ast_expr_with_plan_ctx(
         &mut self,
-        _expr: &tidb_parser::ast::Expr,
+        expr: &tidb_parser::ast::Expr,
     ) -> Result<tidb_types::datum::Datum, Error> {
-        self.eval_result.take().expect("an evaluation result")
+        let lit = match expr {
+            tidb_parser::ast::Expr::Value(v) => match &v.datum {
+                tidb_parser::ast::Datum::Str(lit) => Some(lit.as_str().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let name = lit.clone().unwrap_or_else(|| "?".to_owned());
+        self.eval_log.lock().push(format!("as of {name}"));
+        if self.eval_warning {
+            self.vars
+                .stmt_ctx()
+                .append_warning(Error::plain(format!("evaluated {name}")));
+        }
+        self.eval_result.take().unwrap_or_else(|| {
+            Ok(lit.map_or_else(tidb_types::datum::Datum::default, |l| {
+                tidb_types::datum::new_string_datum(l)
+            }))
+        })
     }
     fn get_expr_ctx(&self) -> tidb_sessionctx::exprctx::ExprContextRef {
         use tidb_sessionctx::exprstatic::{evalctx, exprctx};
         let now = self.stmt_now.clone();
+        let log = self.eval_log.clone();
         let eval = evalctx::new_eval_context(vec![
             evalctx::with_location(Some(self.vars.location())),
-            evalctx::with_current_time(Arc::new(move || Ok(now.clone()))),
+            evalctx::with_current_time(Arc::new(move || {
+                log.lock().push("now".to_owned());
+                Ok(now.clone())
+            })),
         ]);
         exprctx::new_expr_context(vec![exprctx::with_eval_ctx(eval)])
     }

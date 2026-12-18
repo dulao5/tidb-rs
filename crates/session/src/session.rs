@@ -205,10 +205,121 @@ pub struct SessCtx {
     /// uncorrelated subquery evaluated via `EvalSubqueryFirstRow` accesses TiKV, ensuring the
     /// subquery and outer statement share the same snapshot timestamp. Cleared after compile.
     pub(crate) subquery_read_ts: Option<SubqueryReadTsSnapshot>,
+    /// The stale read processor inputs the session evaluated for the statement it compiles
+    /// next (D05.4 stale read spec §2.7); `Compile`'s `Preprocess` takes them.
+    pub(crate) stale_read_inputs: tidb_sessiontxn::staleread::StaleReadInputs,
+    /// The plan cache's step 4 `Preprocess` of the `EXECUTE` being compiled and its stale read
+    /// inputs (`PlanCacheStaleRead`, D05.4 stale read spec §2.7); `None` outside a compile.
+    pub(crate) plan_cache_stale_read: Option<tidb_planner::core::plan_cache::PlanCacheStaleReadRef>,
+    /// Per-compile async subquery evaluation trampoline (`#1270`). Active during the async
+    /// compile/prepare loops in `Session` so uncorrelated subqueries execute natively via
+    /// `.await` on both `steal` and `no-steal` topologies without blocking worker threads.
+    pub(crate) subquery_eval_state: Option<Arc<parking_lot::Mutex<SubqueryEvalState>>>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
 type SubqueryReadTsSnapshot = (u64, Result<Arc<dyn tidb_kv::kv::Snapshot>, Error>);
+
+/// Cached outcome of one asynchronously evaluated uncorrelated subquery during a single compile.
+struct SubqueryEvalCacheEntry {
+    /// Deterministic structural fingerprint of the subquery's physical plan, checked on replay so
+    /// a pass that visits subqueries in a different order fails fast with an internal error.
+    fingerprint: u64,
+    row: Option<Vec<tidb_types::datum::Datum>>,
+    warnings: Vec<tidb_base::contextutil::SQLWarn>,
+    extra_warnings: Vec<tidb_base::contextutil::SQLWarn>,
+    elapsed_nanos: i64,
+    user_vars_after: tidb_sessionctx::variable::uservars::UserVars,
+}
+
+/// Pending uncorrelated subquery captured by `build_eval_subquery_first_row` to be awaited
+/// asynchronously by `Session`'s compile/prepare loop before retrying compilation.
+struct PendingSubqueryEval {
+    idx: usize,
+    fingerprint: u64,
+    plan: tidb_planner::PhysicalPlanRef,
+    shared: SubquerySessionShared,
+    set_var_overrides: Vec<(String, String)>,
+}
+
+/// Computes a cheap deterministic FNV-1a fingerprint over a subquery physical plan subtree
+/// (`id`, `tp`, `query_block_offset`, output schema column ids/types, and child subtrees) to
+/// verify replay identity across trampoline passes (`#1270`).
+// glue: replay identity fingerprint for async EvalSubqueryFirstRow trampoline (#1270)
+fn subquery_plan_fingerprint(plan: &dyn tidb_planner::PhysicalPlan) -> u64 {
+    fn feed_bytes(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn walk(h: &mut u64, p: &dyn tidb_planner::PhysicalPlan) {
+        feed_bytes(h, &p.id().to_le_bytes());
+        feed_bytes(h, p.tp().as_bytes());
+        feed_bytes(h, &[0xff]);
+        feed_bytes(h, &(p.query_block_offset() as i64).to_le_bytes());
+        let cols = &p.schema().columns;
+        feed_bytes(h, &(cols.len() as u64).to_le_bytes());
+        for col in cols {
+            feed_bytes(h, &col.unique_id.to_le_bytes());
+            feed_bytes(h, &[col.ret_type.get_type()]);
+            feed_bytes(h, &(col.ret_type.get_flen() as i64).to_le_bytes());
+        }
+        let children = p.base_physical().children();
+        feed_bytes(h, &(children.len() as u64).to_le_bytes());
+        for child in children {
+            walk(h, child.as_ref());
+        }
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    walk(&mut h, plan);
+    h
+}
+
+/// Per-compile state backing the async `EvalSubqueryFirstRow` trampoline (`#1270`).
+#[derive(Default)]
+pub(crate) struct SubqueryEvalState {
+    next_idx: usize,
+    plan_id_before: i32,
+    plan_column_id_before: i64,
+    cache: Vec<SubqueryEvalCacheEntry>,
+    pending: Option<PendingSubqueryEval>,
+}
+
+impl SubqueryEvalState {
+    // glue: captures pre-compile PlanID / PlanColumnID counters so retries replay with identical IDs
+    fn new_from_vars(vars: &SessionVars) -> Self {
+        Self {
+            next_idx: 0,
+            plan_id_before: vars
+                .state
+                .plan_id
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+            plan_column_id_before: vars
+                .state
+                .plan_column_id
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+            cache: Vec::new(),
+            pending: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl SubqueryEvalState {
+    pub(crate) fn push_mismatched_cache_entry_for_test(&mut self, fingerprint: u64) {
+        self.cache.push(SubqueryEvalCacheEntry {
+            fingerprint,
+            row: None,
+            warnings: Vec::new(),
+            extra_warnings: Vec::new(),
+            elapsed_nanos: 0,
+            user_vars_after: tidb_sessionctx::variable::uservars::UserVars::default(),
+        });
+    }
+}
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
 /// exception A3, whose spec is not confirmed, so this stand-in holds no plan (every lookup of
@@ -269,6 +380,18 @@ const MAX_SIEVE_MISS_RETRIES: usize = 8;
 pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
+) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
+    load_stmt_tables_into(sctx, stmt, Vec::new())
+}
+
+/// [`load_stmt_tables`] into `targets` instead of the session's (and the live domain's)
+/// InfoSchema when `targets` is not empty: the InfoSchemas at a stale read ts (D05.4 stale
+/// read spec §2.7).
+// glue: the table loads before planning (D06.3 spec §11.2)
+pub fn load_stmt_tables_into(
+    sctx: &SessCtx,
+    stmt: &ast::Stmt,
+    targets: Vec<InfoSchemaRef>,
 ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
     let parse_opts = sctx.vars.parse_options(false);
     let is_show_stmt = |s: &ast::Stmt| match s {
@@ -339,10 +462,12 @@ pub fn load_stmt_tables(
             (!schema.is_empty()).then_some((schema, table))
         })
         .collect();
+    let stale_targets = !targets.is_empty();
     let is = sctx.get_info_schema();
     // For `ast::Stmt::Execute`, only warm `is` (including `CachedSnapshot` / post-reload schemas);
     // live-domain version skew on prepared statements is warmed lazily by `handle_sieve_miss_retry`.
-    let live_domain_is = if sctx.external_read.used_cached_snapshot_schema
+    let live_domain_is = if stale_targets
+        || sctx.external_read.used_cached_snapshot_schema
         || matches!(stmt, ast::Stmt::Execute(_))
     {
         None
@@ -352,22 +477,14 @@ pub fn load_stmt_tables(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
+    let mut load_targets = if stale_targets { targets } else { vec![is] };
+    load_targets.extend(live_domain_is);
     let pm = sctx.privilege_manager.clone();
     let active_roles = sctx.vars.active_roles.clone();
     async move {
-        load_tables(
-            is,
-            &names,
-            &default_db,
-            &parse_opts,
-            pm.as_deref(),
-            &active_roles,
-            is_show,
-        )
-        .await?;
-        if let Some(live) = live_domain_is {
+        for is in load_targets {
             load_tables(
-                live,
+                is,
                 &names,
                 &default_db,
                 &parse_opts,
@@ -496,6 +613,317 @@ fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
         sc.warn_handler().warning_count(),
         sc.extra_warn_handler.warning_count(),
     )
+}
+
+/// Handles a typed [`tidb_planner::planctx::is_stats_load_needs_async_wait`] sentinel returned
+/// by `SyncWaitStatsLoadPoint`, awaiting pending [`tidb_sessionctx::stmtctx::StatsLoadWaiter`]s
+/// natively via `.await` without blocking any Tokio worker thread (`#1270`, works identically on
+/// both `steal` and `no-steal` topologies).
+// glue: shared async SyncWaitStatsLoad retry handler for ExecuteStmt and PrepareStmt (#1270)
+#[allow(clippy::too_many_arguments)]
+async fn handle_stats_load_async_wait_retry(
+    core: &mut SessionCore,
+    err: &Error,
+    mdl_before: Option<&std::collections::HashSet<i64>>,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    preprocess_sub_queries_before: i64,
+    duration_preprocess_sub_query_before: i64,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+    plan_id_before: i32,
+    plan_column_id_before: i64,
+) -> Option<Result<(), Error>> {
+    if !tidb_planner::planctx::is_stats_load_needs_async_wait(err) {
+        return None;
+    }
+    let Some(stats_handle) = core.get_domain().and_then(|d| d.stats_handle()) else {
+        return Some(Err(err.clone()));
+    };
+
+    let needed: Vec<tidb_model::TableItemID> = core
+        .sctx
+        .vars
+        .stmt_ctx()
+        .stats_load_needed_items
+        .iter()
+        .map(|it| it.table_item_id.clone())
+        .collect();
+    let waited = core
+        .sctx
+        .vars
+        .state
+        .stats_load_waited_items
+        .get_or_insert_with(std::collections::HashSet::new);
+    let mut any_new = false;
+    for id in needed {
+        if waited.insert(id) {
+            any_new = true;
+        }
+    }
+    // Unreachable under normal invariants: `CollectPredicateColumnsPoint` strips every item
+    // already in `stats_load_waited_items` before calling `request_load_stats`, and
+    // `sync_wait_stats_load` only yields `ErrStatsLoadNeedsAsyncWait` while an incomplete waiter
+    // from that request exists (after `sync_wait_stats_load_async` drained all prior waiters).
+    // Assert loudly in debug/test builds so a regression cannot silently fall back to the
+    // blocking `wait_without_starving_runtime` path under `no-steal`; retain the release-build
+    // guard solely to guarantee loop termination.
+    debug_assert!(
+        any_new,
+        "ErrStatsLoadNeedsAsyncWait returned with no new unwaited stats items"
+    );
+    if !any_new {
+        core.sctx.vars.state.stats_load_async_wait = false;
+    }
+
+    let wait_res = {
+        let stmt_ctx = core.sctx.vars.stmt_ctx_mut();
+        stats_handle.sync_wait_stats_load_async(stmt_ctx).await
+    };
+
+    let mut pseudo_timeout_warn: Option<Error> = None;
+    if let Err(wait_err) = wait_res {
+        let stmt_ctx = core.sctx.vars.stmt_ctx_mut();
+        stmt_ctx.is_sync_stats_failed = true;
+        if tidb_sessionctx::variable::tidb_vars::StatsLoadPseudoTimeout
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            stmt_ctx
+                .plan_cache_tracker
+                .set_skip_plan_cache("sync load stats fallback");
+            tidb_base::log_err_verbose!(
+                tidb_base::structured_log::LogLevel::Warn,
+                "SyncWaitStatsLoad failed",
+                "error" => &wait_err,
+            );
+            pseudo_timeout_warn = Some(wait_err);
+        } else {
+            tidb_base::log_err_verbose!(
+                tidb_base::structured_log::LogLevel::Error,
+                "SyncWaitStatsLoad failed",
+                "error" => &wait_err,
+            );
+            return Some(Err(wait_err));
+        }
+    }
+
+    if let Some(mdl_before) = mdl_before
+        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+    {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+        if let Some(w) = pseudo_timeout_warn {
+            sc.append_warning(w);
+        }
+    }
+    core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+    core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+    core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    core.sctx
+        .vars
+        .state
+        .plan_id
+        .0
+        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .plan_column_id
+        .0
+        .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .map_hash_code_to_unique_id_4_extended_col
+        .clear();
+    core.reset_plan_ctx();
+    Some(Ok(()))
+}
+
+/// Handles a typed [`tidb_executor::select::is_subquery_needs_async_eval`] sentinel returned while
+/// compiling or preparing a statement on a current-thread (`no-steal`) runtime, evaluating the
+/// pending uncorrelated subquery natively via `.await` without `futures::executor::block_on`
+/// (`#1270`). Multi-thread (`steal`) runtimes evaluate subqueries inline in a single pass via
+/// `block_in_place` so multi-subquery planning stays linear.
+// glue: shared async EvalSubqueryFirstRow trampoline handler for ExecuteStmt and PrepareStmt
+#[allow(clippy::too_many_arguments)]
+async fn handle_subquery_async_eval_retry(
+    core: &mut SessionCore,
+    state: &Arc<parking_lot::Mutex<SubqueryEvalState>>,
+    err: &Error,
+    subquery_read_ts_resolved: &mut bool,
+    mdl_before: Option<&std::collections::HashSet<i64>>,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    preprocess_sub_queries_before: i64,
+    duration_preprocess_sub_query_before: i64,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+) -> Option<Result<(), Error>> {
+    if !tidb_executor::select::is_subquery_needs_async_eval(err) {
+        return None;
+    }
+    let mut pending = match state.lock().pending.take() {
+        Some(p) => p,
+        None => return Some(Err(err.clone())),
+    };
+    {
+        let cache_len = state.lock().cache.len();
+        if pending.idx != cache_len {
+            return Some(Err(tidb_base::errors::new(format!(
+                "async subquery replay invariant violated: pending index {} != cache len {cache_len}",
+                pending.idx
+            ))));
+        }
+    }
+
+    // Re-apply any SET_VAR hint overrides that optimize_stmt reverted when propagating the sentinel.
+    let mut saved_vars: Vec<(String, String)> = Vec::with_capacity(pending.set_var_overrides.len());
+    for (name, val) in &pending.set_var_overrides {
+        let (prev, ok) = core.sctx.vars.get_system_var(name);
+        if ok {
+            saved_vars.push((name.clone(), prev));
+        }
+        if let Err(e) = core.sctx.vars.set_system_var(name, val) {
+            tidb_base::log_warn!(
+                "failed to re-apply SET_VAR hint override for async subquery evaluation",
+                "var" => name,
+                "error" => &e,
+            );
+        }
+    }
+
+    let (w0, ew0) = stmt_warn_counts(&core.sctx);
+    let begin = Instant::now();
+    let is_v2 = Arc::clone(&pending.shared.info_schema);
+    let mut res = {
+        let mut sub_sctx = SubquerySessionCtx {
+            vars: &mut core.sctx.vars,
+            shared: &pending.shared,
+        };
+        tidb_executor::select::eval_subquery_first_row(
+            &mut sub_sctx,
+            &pending.plan,
+            Arc::clone(&is_v2),
+        )
+        .await
+    };
+    if let Err(ref sub_err) = res
+        && !*subquery_read_ts_resolved
+        && tidb_executor::select::is_subquery_needs_read_ts(sub_err)
+    {
+        *subquery_read_ts_resolved = true;
+        match core.get_stmt_read_ts().await {
+            Ok(ts) => {
+                let snap = core.get_snapshot_with_stmt_read_ts().await;
+                core.sctx.subquery_read_ts = Some((ts, snap.clone()));
+                pending.shared.read_ts = Some((ts, snap));
+                {
+                    let sc = core.sctx.vars.stmt_ctx();
+                    let _ = sc.truncate_warnings(w0);
+                    let _ = sc.extra_warn_handler.truncate_warnings(ew0);
+                }
+                let mut sub_sctx = SubquerySessionCtx {
+                    vars: &mut core.sctx.vars,
+                    shared: &pending.shared,
+                };
+                res = tidb_executor::select::eval_subquery_first_row(
+                    &mut sub_sctx,
+                    &pending.plan,
+                    is_v2,
+                )
+                .await;
+            }
+            Err(e) => {
+                res = Err(e);
+            }
+        }
+    }
+    let elapsed_nanos = begin.elapsed().as_nanos() as i64;
+
+    for (name, prev) in saved_vars {
+        if let Err(e) = core.sctx.vars.set_system_var(&name, &prev) {
+            tidb_base::log_warn!(
+                "failed to restore SET_VAR hint override after async subquery evaluation",
+                "var" => &name,
+                "error" => &e,
+            );
+        }
+    }
+
+    let row = match res {
+        Ok(row) => row,
+        Err(e) => return Some(Err(e)),
+    };
+    let (warnings, extra_warnings) = {
+        let sc = core.sctx.vars.stmt_ctx();
+        (
+            sc.truncate_warnings(w0),
+            sc.extra_warn_handler.truncate_warnings(ew0),
+        )
+    };
+    let user_vars_after = core.sctx.vars.state.user_vars.deep_copy();
+    {
+        let mut st = state.lock();
+        if pending.idx != st.cache.len() {
+            return Some(Err(tidb_base::errors::new(format!(
+                "async subquery replay invariant violated: pending index {} != cache len {}",
+                pending.idx,
+                st.cache.len()
+            ))));
+        }
+        st.cache.push(SubqueryEvalCacheEntry {
+            fingerprint: pending.fingerprint,
+            row,
+            warnings,
+            extra_warnings,
+            elapsed_nanos,
+            user_vars_after,
+        });
+    }
+
+    if let Some(mdl_before) = mdl_before
+        && let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+    {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+    }
+    core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+    core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+    core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    let (plan_id_before, plan_column_id_before) = {
+        let st = state.lock();
+        (st.plan_id_before, st.plan_column_id_before)
+    };
+    core.sctx
+        .vars
+        .state
+        .plan_id
+        .0
+        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .plan_column_id
+        .0
+        .store(plan_column_id_before, std::sync::atomic::Ordering::SeqCst);
+    core.sctx
+        .vars
+        .state
+        .map_hash_code_to_unique_id_4_extended_col
+        .clear();
+    core.reset_plan_ctx();
+    Some(Ok(()))
 }
 
 /// Handles a typed SIEVE-miss sentinel error returned while compiling or preparing a statement.
@@ -1526,11 +1954,211 @@ impl StaleReadCtx for SessCtx {
     }
 }
 
+/// The AST of a prepared statement, taken out of its shared cache entry while the session
+/// evaluates the stale read inputs over it (the entry's lock cannot be held across the
+/// evaluation's awaits). The nodes stay where they are (the statement is boxed): the
+/// processor checks the prefetched values by node address. Put back when dropped, also when
+/// the evaluation is cancelled. Nothing else reads the entry meanwhile: the prepared
+/// statements are the session's, and the session runs one statement at a time.
+// glue: D05.4 stale read spec §2.7 (the prefetch over a prepared statement's AST)
+pub(crate) struct TakenPreparedAst {
+    prepared: tidb_planner::core::plan_cache_utils::PlanCacheStmtRef,
+    stmt: Option<Box<ast::Stmt>>,
+}
+
+impl TakenPreparedAst {
+    // glue: take the prepared AST out of the cache entry
+    pub(crate) fn take(prepared: &tidb_planner::core::plan_cache_utils::PlanCacheStmtRef) -> Self {
+        let placeholder = Box::new(ast::Stmt::Commit(Box::default()));
+        let stmt = std::mem::replace(&mut prepared.lock().prepared_ast.stmt, placeholder);
+        TakenPreparedAst {
+            prepared: Arc::clone(prepared),
+            stmt: Some(stmt),
+        }
+    }
+
+    // glue: the taken AST
+    pub(crate) fn stmt(&self) -> &ast::Stmt {
+        self.stmt
+            .as_deref()
+            .expect("taken prepared AST present until dropped")
+    }
+}
+
+impl Drop for TakenPreparedAst {
+    // glue: put the prepared AST back
+    fn drop(&mut self) {
+        if let Some(stmt) = self.stmt.take() {
+            self.prepared.lock().prepared_ast.stmt = stmt;
+        }
+    }
+}
+
 impl SessionCore {
     /// The session variables.
     // glue: accessor (Go session.GetSessionVars)
     pub fn vars(&self) -> &SessionVars {
         &self.sctx.vars
+    }
+
+    /// The context of the stale read processor's PD / TiKV reads: the oracle's
+    /// ([`SessionCtx::get_oracle`]), which the kill signal cancels and whose waits the
+    /// statement's execution details count.
+    // glue: Go's ctx of the processor's calls (M-GOCTX)
+    fn stale_read_kv_ctx(&self) -> tidb_kv::Context {
+        tidb_kv::Context::background()
+            .with_kill_cancel(self.sctx.kill_cancel.clone())
+            .with_exec_details(Arc::clone(&self.sctx.kv_exec_details))
+    }
+
+    /// The stale read processor inputs of the `Preprocess` run over `stmt` (D05.4 stale read
+    /// spec §2.7): the processor calls the walk makes
+    /// ([`tidb_planner::core::preprocess::stale_read_call_sites`], on `stmt`'s own nodes),
+    /// evaluated where Go evaluates them
+    /// ([`tidb_sessiontxn::staleread::prefetch_stale_read_inputs`]); an `EXECUTE`'s prepared
+    /// evaluator that refers to an `AS OF` reads it in the prepared AST. The statement's
+    /// tables are then loaded into each InfoSchema at a stale read ts, which the planner reads
+    /// synchronously (D06.3 spec §11.2).
+    // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
+    pub(crate) async fn prefetch_stale_read_for_preprocess(
+        &mut self,
+        stmt: &ast::Stmt,
+    ) -> Result<tidb_sessiontxn::staleread::StaleReadInputs, Error> {
+        use tidb_planner::core::preprocess::{
+            StaleReadCallSites, prepared_stale_read_as_of, stale_read_call_sites,
+        };
+        use tidb_sessiontxn::staleread::{
+            ProcessorCalls, StalenessTSEvaluator, prefetch_stale_read_inputs,
+        };
+        let ctx = self.stale_read_kv_ctx();
+        let inputs = match stale_read_call_sites(&self.sctx.vars, stmt) {
+            StaleReadCallSites::SelectTables(tables) => {
+                if tables.is_empty() {
+                    return Ok(Default::default());
+                }
+                prefetch_stale_read_inputs(
+                    &ctx,
+                    &mut self.sctx,
+                    ProcessorCalls::SelectTables(tables),
+                )
+                .await
+            }
+            StaleReadCallSites::ExecutePrepared(prepared) => {
+                let evaluator = prepared.lock().snapshot_ts_evaluator.clone();
+                if let Some(StalenessTSEvaluator::AsOf { table_ordinal }) = evaluator {
+                    let taken = TakenPreparedAst::take(&prepared);
+                    let as_of =
+                        prepared_stale_read_as_of(&self.sctx.vars, taken.stmt(), table_ordinal);
+                    prefetch_stale_read_inputs(
+                        &ctx,
+                        &mut self.sctx,
+                        ProcessorCalls::ExecutePrepared { evaluator, as_of },
+                    )
+                    .await
+                } else {
+                    prefetch_stale_read_inputs(
+                        &ctx,
+                        &mut self.sctx,
+                        ProcessorCalls::ExecutePrepared {
+                            evaluator,
+                            as_of: None,
+                        },
+                    )
+                    .await
+                }
+            }
+        };
+        if let Some(load) = self.load_stale_read_tables(stmt, &inputs) {
+            load.await?;
+        }
+        Ok(inputs)
+    }
+
+    /// The plan cache's step 4 asked for its stale read inputs
+    /// ([`tidb_planner::core::plan_cache::is_plan_cache_needs_stale_read_inputs`]): they are
+    /// evaluated over the prepared AST of `execute` (the nodes that `Preprocess` walks) and
+    /// handed to the statement's [`tidb_planner::core::plan_cache::PlanCacheStaleRead`].
+    // glue: D05.4 stale read spec §2.7 (the prefetch of the plan cache's Preprocess)
+    async fn prefetch_plan_cache_stale_read(&mut self, execute: &ast::Stmt) -> Result<(), Error> {
+        use tidb_planner::core::preprocess::{StaleReadCallSites, stale_read_call_sites};
+        use tidb_sessiontxn::staleread::{ProcessorCalls, prefetch_stale_read_inputs};
+        let internal = |msg: &'static str| ErrInternal.gen_with_stack(msg, vec![]);
+        let (ast::Stmt::Execute(exec_stmt), Some(slot)) =
+            (execute, self.sctx.plan_cache_stale_read.clone())
+        else {
+            return Err(internal(
+                "stale read: the plan cache asked for inputs outside an EXECUTE compile",
+            ));
+        };
+        let prepared = get_prepared_stmt(exec_stmt, &self.sctx.vars)?;
+        let ctx = self.stale_read_kv_ctx();
+        let inputs = {
+            let taken = TakenPreparedAst::take(&prepared);
+            let StaleReadCallSites::SelectTables(tables) =
+                stale_read_call_sites(&self.sctx.vars, taken.stmt())
+            else {
+                return Err(internal("stale read: a prepared statement is an EXECUTE"));
+            };
+            prefetch_stale_read_inputs(&ctx, &mut self.sctx, ProcessorCalls::SelectTables(tables))
+                .await
+        };
+        if let Some(load) = self.load_stale_read_tables(execute, &inputs) {
+            load.await?;
+        }
+        slot.lock().inputs = Some(inputs);
+        Ok(())
+    }
+
+    /// Loads the tables of `stmt` into each InfoSchema of `inputs` (the InfoSchemas at the
+    /// stale read ts the processor may select), as [`load_stmt_tables`] does for the
+    /// session's InfoSchema.
+    // glue: the table loads before planning (D06.3 spec §11.2) for a stale read's InfoSchema
+    fn load_stale_read_tables(
+        &self,
+        stmt: &ast::Stmt,
+        inputs: &tidb_sessiontxn::staleread::StaleReadInputs,
+    ) -> Option<impl std::future::Future<Output = Result<(), Error>> + Send + use<>> {
+        let targets: Vec<InfoSchemaRef> = inputs.info_schemas().map(Arc::clone).collect();
+        (!targets.is_empty()).then(|| load_stmt_tables_into(&self.sctx, stmt, targets))
+    }
+
+    /// The provider switch of `updateStateFromStaleReadProcessor` (Go, preprocess.go):
+    /// `txnManager.EnterNewTxn(EnterNewTxnWithReplaceProvider,
+    /// NewStalenessTxnContextProvider(sctx, ts, is))` then
+    /// `txnManager.OnStmtStart(GetCurrentStmt())`. With the InfoSchema given, the provider's
+    /// `OnInitialize` reads nothing, so the call completes at once; a pending call would be a
+    /// defect (an internal error), never a wait.
+    // go-part: pkg/planner/core/preprocess.go preprocessor.updateStateFromStaleReadProcessor (the transaction manager calls; the processor state is the planner's)
+    pub(crate) fn enter_new_txn_with_stale_read_provider_sync(
+        &mut self,
+        ts: u64,
+        is: InfoSchemaRef,
+        current_stmt: &ast::Stmt,
+    ) -> Result<(), Error> {
+        let new_txn_request = EnterNewTxnRequest {
+            tp: EnterNewTxnType::EnterNewTxnWithReplaceProvider,
+            provider: Some(Box::new(
+                tidb_sessiontxn::staleread::new_staleness_txn_context_provider(ts, Some(is)),
+            )),
+            txn_mode: String::new(),
+            causal_consistency_only: false,
+            stale_read_ts: 0,
+        };
+        match self
+            .txn_manager
+            .enter_new_txn(&mut self.sctx, new_txn_request)
+            .now_or_never()
+        {
+            Some(res) => res?,
+            None => {
+                return Err(ErrInternal.gen_with_stack(
+                    "stale read: the staleness provider's OnInitialize did not complete",
+                    vec![],
+                ));
+            }
+        }
+        self.txn_manager
+            .on_stmt_start(&mut self.sctx, Some(current_stmt))
     }
 
     /// `Txn(true)`: activates the transaction through the manager.
@@ -2177,6 +2805,26 @@ impl SessionContext for SessionCore {
     fn is_stmt_staleness(&self) -> bool {
         tidb_sessiontxn::staleread::is_stmt_staleness(&self.sctx)
     }
+    // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
+    fn prefetch_stale_read_inputs<'a>(
+        &'a mut self,
+        stmt: &'a ast::Stmt,
+    ) -> BoxFuture<'a, Result<tidb_sessiontxn::staleread::StaleReadInputs, Error>> {
+        async move { self.prefetch_stale_read_for_preprocess(stmt).await }.boxed()
+    }
+    // glue: D05.4 stale read spec §2.7 (the prefetched inputs of Compile's Preprocess)
+    fn take_stale_read_inputs(&mut self) -> tidb_sessiontxn::staleread::StaleReadInputs {
+        std::mem::take(&mut self.sctx.stale_read_inputs)
+    }
+    // glue: the transaction manager calls of preprocessor.updateStateFromStaleReadProcessor (D05.4 stale read spec §2.7 item 3)
+    fn enter_new_txn_with_stale_read_provider(
+        &mut self,
+        ts: u64,
+        is: InfoSchemaRef,
+        current_stmt: &ast::Stmt,
+    ) -> Result<(), Error> {
+        self.enter_new_txn_with_stale_read_provider_sync(ts, is, current_stmt)
+    }
     // glue: interface method sessionctx.Context.Txn (Txn(false).StartTS() when valid)
     fn txn_start_ts(&mut self) -> Result<Option<u64>, Error> {
         if self.sctx.txn.valid() {
@@ -2369,14 +3017,20 @@ impl SessionContext for SessionCore {
             domain_accessor,
             stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
             eval_subquery_first_row: None,
+            plan_cache_stale_read: self.sctx.plan_cache_stale_read.clone(),
         }
     }
-    // glue: N2 lazy EvalSubqueryFirstRow hook builder
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "KNOWN HAZARD: Handle::block_on runs only on multi-thread (steal) runtimes and inside block_in_place; current-thread (no-steal) runtimes take the async trampoline instead (tidb-rs#1270)"
+    )]
+    // glue: N2 lazy EvalSubqueryFirstRow hook builder (async trampoline, #1270)
     fn build_eval_subquery_first_row(
         &self,
         base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
     ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
         let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
+        let eval_state = self.sctx.subquery_eval_state.as_ref().map(Arc::clone);
         let sub_shared = SubquerySessionShared {
             store: Arc::clone(&self.sctx.store),
             store_wired: self.sctx.store_wired,
@@ -2389,6 +3043,7 @@ impl SessionContext for SessionCore {
             kv_exec_details: Arc::clone(&self.sctx.kv_exec_details),
             mem_exceed_log_hook: Arc::clone(&self.sctx.mem_exceed_log_hook),
             info_schema: self.sctx.get_info_schema(),
+            domain: self.get_domain(),
             domain_info_schema: self
                 .get_domain_info_schema()
                 .unwrap_or_else(|| self.sctx.get_domain_info_schema()),
@@ -2405,32 +3060,78 @@ impl SessionContext for SessionCore {
             move |vars: &mut SessionVars,
                   plan: &tidb_planner::PhysicalPlanRef,
                   _is: Option<&tidb_planner::core::preprocess::InfoSchemaHandle>| {
-                let is_v2 = Arc::clone(&sub_shared.info_schema);
-                let mut sub_sctx = SubquerySessionCtx {
-                    vars,
-                    shared: &sub_shared,
-                };
-                let fut =
-                    tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
-                match tokio::runtime::Handle::try_current() {
-                    Ok(handle)
-                        if handle.runtime_flavor()
-                            == tokio::runtime::RuntimeFlavor::MultiThread =>
-                    {
-                        tokio::task::block_in_place(|| handle.block_on(fut))
-                    }
-                    Ok(_) => {
-                        // On a current-thread tokio runtime, `futures::executor::block_on`
-                        // cannot drive the tokio I/O reactor and would deadlock on a TiKV RPC.
-                        if tidb_planner::physicalop::physical_plan_reads_kv(plan.as_ref()) {
-                            return Err(tidb_base::errors::new(
-                                "EvalSubqueryFirstRow cannot execute a KV subquery on a current-thread tokio runtime",
-                            ));
-                        }
-                        futures::executor::block_on(fut)
-                    }
-                    Err(_) => futures::executor::block_on(fut),
+                // On multi-thread (`steal`) runtimes, evaluate inline in a single pass via
+                // `block_in_place` so planning stays O(N) instead of replanning N+1 times.
+                // On current-thread (`no-steal`) runtimes where `block_in_place` is unavailable,
+                // hand the subquery to the async compile trampoline so async I/O (memtables and
+                // TiKV) runs natively via `.await` without deadlocking the worker (#1270).
+                if let Ok(handle) = tokio::runtime::Handle::try_current()
+                    && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                {
+                    let is_v2 = Arc::clone(&sub_shared.info_schema);
+                    let mut sub_sctx = SubquerySessionCtx {
+                        vars,
+                        shared: &sub_shared,
+                    };
+                    let fut =
+                        tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
+                    return tokio::task::block_in_place(|| handle.block_on(fut));
                 }
+                let Some(state) = &eval_state else {
+                    return Err(tidb_executor::select::err_subquery_needs_async_eval());
+                };
+                let fp = subquery_plan_fingerprint(plan.as_ref());
+                let mut st = state.lock();
+                let idx = st.next_idx;
+                st.next_idx += 1;
+                if let Some(entry) = st.cache.get(idx) {
+                    if entry.fingerprint != fp {
+                        return Err(tidb_base::errors::new(format!(
+                            "async subquery replay mismatch at index {idx}: expected plan fingerprint {:#x}, got {:#x}",
+                            entry.fingerprint, fp
+                        )));
+                    }
+                    let row = entry.row.clone();
+                    let warnings = entry.warnings.clone();
+                    let extra_warnings = entry.extra_warnings.clone();
+                    let elapsed_nanos = entry.elapsed_nanos;
+                    let user_vars_after = entry.user_vars_after.deep_copy();
+                    drop(st);
+                    vars.state.user_vars.copy_from(&user_vars_after);
+                    let sc = vars.stmt_ctx();
+                    if !warnings.is_empty() {
+                        sc.append_warnings(&warnings);
+                    }
+                    if !extra_warnings.is_empty() {
+                        sc.extra_warn_handler.append_warnings(&extra_warnings);
+                    }
+                    sc.plan_cache_tracker
+                        .set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
+                    vars.preprocess_sub_queries += 1;
+                    vars.duration_preprocess_sub_query += elapsed_nanos;
+                    return Ok(row);
+                }
+                let set_var_overrides = vars
+                    .stmt_ctx()
+                    .set_var_hint_restore
+                    .as_ref()
+                    .map(|m| {
+                        m.keys()
+                            .filter_map(|k| {
+                                let (val, ok) = vars.get_system_var(k);
+                                ok.then(|| (k.clone(), val))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                st.pending = Some(PendingSubqueryEval {
+                    idx,
+                    fingerprint: fp,
+                    plan: Arc::clone(plan),
+                    shared: sub_shared.clone(),
+                    set_var_overrides,
+                });
+                Err(tidb_executor::select::err_subquery_needs_async_eval())
             },
         ))
     }
@@ -2576,84 +3277,171 @@ impl SessionContext for SessionCore {
     fn fetch_runaway_watches(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
-        let domain = self.get_domain();
-        async move {
-            match domain {
-                Some(d) => {
-                    let rows = d.fetch_runaway_watches().await?;
-                    Ok(rows
-                        .into_iter()
-                        .map(|r| tidb_executor::glue::RunawayWatchEntry {
-                            id: r.id,
-                            resource_group_name: r.resource_group_name,
-                            start_time: r.start_time,
-                            end_time: r.end_time,
-                            watch: r.watch,
-                            watch_text: r.watch_text,
-                            source: r.source,
-                            action: r.action,
-                            rule: r.rule,
-                        })
-                        .collect())
-                }
-                None => Ok(Vec::new()),
-            }
-        }
-        .boxed()
+        fetch_runaway_watches_from_domain(self.get_domain()).boxed()
     }
     // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for INFORMATION_SCHEMA.TIDB_SERVERS_INFO
     fn fetch_all_server_info(
         &mut self,
     ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error>> {
-        let domain = self.get_domain();
-        async move {
-            let syncer = domain
-                .as_ref()
-                .and_then(|d| d.info_syncer())
-                .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
-            let mut entries: Vec<tidb_executor::glue::ServerInfoEntry> = match syncer {
-                Some(info) => info
-                    .get_all_server_info()
-                    .await?
-                    .into_values()
-                    .map(|s| tidb_executor::glue::ServerInfoEntry {
-                        ddl_id: s.ddl_id,
-                        ip: s.ip,
-                        port: s.listening_port,
-                        status_port: s.status_port,
-                        lease: s.lease,
-                        version: s.version,
-                        git_hash: s.git_hash,
-                        labels: s.labels,
-                    })
-                    .collect(),
-                None => {
-                    // `--schema-sync=false` / local-only startup has no InfoSyncer: synthesize
-                    // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
-                    // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
-                    let s = tidb_domain::infosync::get_server_info("local", None);
-                    vec![tidb_executor::glue::ServerInfoEntry {
-                        ddl_id: s.ddl_id,
-                        ip: s.ip,
-                        port: s.listening_port,
-                        status_port: s.status_port,
-                        lease: s.lease,
-                        version: s.version,
-                        git_hash: s.git_hash,
-                        labels: s.labels,
-                    }]
-                }
-            };
-            entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
-            Ok(entries)
-        }
-        .boxed()
+        fetch_all_server_info_from_domain(self.get_domain()).boxed()
     }
+    // glue: D12.13 CSD6 infosync.GetTiProxyServerInfo hook for GetClusterServerInfo
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error>> {
+        fetch_tiproxy_server_info_from_domain(self.get_domain()).boxed()
+    }
+    // glue: D12.13 CSD6 infosync.GetTiCDCServerInfo hook for GetClusterServerInfo
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
+        fetch_ticdc_server_info_from_domain(self.get_domain()).boxed()
+    }
+}
+
+// glue: shared Domain::fetch_runaway_watches helper for SessionCore and SubquerySessionCtx
+async fn fetch_runaway_watches_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error> {
+    match domain {
+        Some(d) => {
+            let rows = d.fetch_runaway_watches().await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| tidb_executor::glue::RunawayWatchEntry {
+                    id: r.id,
+                    resource_group_name: r.resource_group_name,
+                    start_time: r.start_time,
+                    end_time: r.end_time,
+                    watch: r.watch,
+                    watch_text: r.watch_text,
+                    source: r.source,
+                    action: r.action,
+                    rule: r.rule,
+                })
+                .collect())
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+// glue: shared infosync.GetAllServerInfo helper for SessionCore and SubquerySessionCtx
+async fn fetch_all_server_info_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error> {
+    let syncer = domain
+        .as_ref()
+        .and_then(|d| d.info_syncer())
+        .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+    let mut entries: Vec<tidb_executor::glue::ServerInfoEntry> = match syncer {
+        Some(info) => info
+            .get_all_server_info()
+            .await?
+            .into_values()
+            .map(|s| {
+                let server_id = s
+                    .server_id_getter
+                    .as_ref()
+                    .map_or(s.server_id, |getter| getter());
+                tidb_executor::glue::ServerInfoEntry {
+                    ddl_id: s.ddl_id,
+                    ip: s.ip,
+                    port: s.listening_port,
+                    status_port: s.status_port,
+                    lease: s.lease,
+                    version: s.version,
+                    git_hash: s.git_hash,
+                    labels: s.labels,
+                    start_timestamp: s.start_timestamp,
+                    server_id,
+                }
+            })
+            .collect(),
+        None => {
+            // `--schema-sync=false` / local-only startup has no InfoSyncer: synthesize
+            // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
+            // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
+            let s = tidb_domain::infosync::get_server_info("local", None);
+            let server_id = s
+                .server_id_getter
+                .as_ref()
+                .map_or(s.server_id, |getter| getter());
+            vec![tidb_executor::glue::ServerInfoEntry {
+                ddl_id: s.ddl_id,
+                ip: s.ip,
+                port: s.listening_port,
+                status_port: s.status_port,
+                lease: s.lease,
+                version: s.version,
+                git_hash: s.git_hash,
+                labels: s.labels,
+                start_timestamp: s.start_timestamp,
+                server_id,
+            }]
+        }
+    };
+    entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+    Ok(entries)
+}
+
+// glue: shared infosync.GetTiProxyServerInfo helper for SessionCore and SubquerySessionCtx
+async fn fetch_tiproxy_server_info_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error> {
+    let syncer = domain
+        .as_ref()
+        .and_then(|d| d.info_syncer())
+        .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+    let Some(info) = syncer else {
+        return Ok(Vec::new());
+    };
+    let mut entries: Vec<tidb_executor::glue::TiProxyServerInfoEntry> = info
+        .get_tiproxy_server_info()
+        .await?
+        .into_values()
+        .map(|s| tidb_executor::glue::TiProxyServerInfoEntry {
+            ip: s.ip,
+            port: s.port,
+            status_port: s.status_port,
+            version: s.version,
+            git_hash: s.git_hash,
+            start_timestamp: s.start_timestamp,
+        })
+        .collect();
+    entries.sort_by(|a, b| (&a.ip, &a.port).cmp(&(&b.ip, &b.port)));
+    Ok(entries)
+}
+
+// glue: shared infosync.GetTiCDCServerInfo helper for SessionCore and SubquerySessionCtx
+async fn fetch_ticdc_server_info_from_domain(
+    domain: Option<Arc<tidb_domain::Domain>>,
+) -> Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error> {
+    let syncer = domain
+        .as_ref()
+        .and_then(|d| d.info_syncer())
+        .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+    let Some(info) = syncer else {
+        return Ok(Vec::new());
+    };
+    let mut entries: Vec<tidb_executor::glue::TiCDCServerInfoEntry> = info
+        .get_ticdc_server_info()
+        .await?
+        .into_iter()
+        .map(|s| tidb_executor::glue::TiCDCServerInfoEntry {
+            address: s.address,
+            version: s.version,
+            git_hash: s.git_hash,
+            start_timestamp: s.start_timestamp,
+        })
+        .collect();
+    entries.sort_by(|a, b| a.address.cmp(&b.address));
+    Ok(entries)
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
 /// subquery during planning (`EvalSubqueryFirstRow`).
 // glue: N2 subquery evaluation context parts without cyclic Arc or &mut SessionCore alias
+#[derive(Clone)]
 struct SubquerySessionShared {
     store: Arc<dyn Storage>,
     store_wired: bool,
@@ -2666,6 +3454,7 @@ struct SubquerySessionShared {
     kv_exec_details: Arc<tidb_execdetails::clientgo::AtomicExecDetails>,
     mem_exceed_log_hook: tidb_memory::action::LogHook,
     info_schema: InfoSchemaRef,
+    domain: Option<Arc<tidb_domain::Domain>>,
     domain_info_schema: InfoSchemaRef,
     txn_scope: String,
     read_replica_scope: String,
@@ -2850,6 +3639,11 @@ impl SessionContext for SubquerySessionCtx<'_> {
     fn get_info_schema(&self) -> Option<InfoSchemaRef> {
         Some(Arc::clone(&self.shared.info_schema))
     }
+    fn get_store(&self) -> Option<Arc<dyn Storage>> {
+        self.shared
+            .store_wired
+            .then(|| Arc::clone(&self.shared.store))
+    }
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
         self.shared.plan_ctx.clone()
     }
@@ -2868,6 +3662,26 @@ impl SessionContext for SubquerySessionCtx<'_> {
     }
     fn get_ddl_owner_fn(&self) -> Option<tidb_executor::table_reader::GetDDLOwnerFn> {
         self.shared.ddl_owner_fn.as_ref().map(Arc::clone)
+    }
+    fn fetch_runaway_watches(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
+        fetch_runaway_watches_from_domain(self.shared.domain.clone()).boxed()
+    }
+    fn fetch_all_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::ServerInfoEntry>, Error>> {
+        fetch_all_server_info_from_domain(self.shared.domain.clone()).boxed()
+    }
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error>> {
+        fetch_tiproxy_server_info_from_domain(self.shared.domain.clone()).boxed()
+    }
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
+        fetch_ticdc_server_info_from_domain(self.shared.domain.clone()).boxed()
     }
 }
 
@@ -3094,6 +3908,9 @@ impl Session {
                         tidb_execdetails::clientgo::AtomicExecDetails::default(),
                     ),
                     subquery_read_ts: None,
+                    stale_read_inputs: Default::default(),
+                    plan_cache_stale_read: None,
+                    subquery_eval_state: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -3765,8 +4582,10 @@ impl Session {
 
         // Write DML statements are still `Stmt::Unported` in the Rust AST (D02.2), so
         // `reset_context_of_stmt` would otherwise fail with `blocked-by:D02.2` before reaching
-        // `validate_statement_in_txn`. Enforce N11 D8 (1792) up front for unported write DML.
+        // `validate_statement_in_txn`. Enforce N11 D8 (1792) up front for unported write DML,
+        // after the staleness check, as below (D05.4 stale read spec §7.2 item 1).
         if matches!(stmt_node, ast::Stmt::Unported(_)) {
+            validate_statement_read_only_in_staleness(&self.core.sctx.vars, &stmt_node)?;
             validate_statement_in_txn(&self.core.sctx.vars, &stmt_node)?;
         }
 
@@ -3811,15 +4630,19 @@ impl Session {
             se: self,
             detach_mode: TrackerDetachMode::Full,
         };
-        if let Err(err) = validate_statement_in_txn(&guard.se.core.sctx.vars, &stmt_node) {
+        // Go's validateStatementInTxn (IMPORT INTO only, not in the Rust AST) comes before the
+        // staleness check; N11 D8's 1792 for writes and locking reads in a read-only
+        // transaction comes after it, so a stale read transaction reports Go's error (D05.4
+        // stale read spec §7.2 item 1, option A).
+        if let Err(err) =
+            validate_statement_read_only_in_staleness(&guard.se.core.sctx.vars, &stmt_node)
+        {
             if tidb_base::blocked::blocked_by(&err).is_some() {
                 guard.detach_mode = TrackerDetachMode::KeepKiller;
             }
             return Err(err);
         }
-        if let Err(err) =
-            validate_statement_read_only_in_staleness(&guard.se.core.sctx.vars, &stmt_node)
-        {
+        if let Err(err) = validate_statement_in_txn(&guard.se.core.sctx.vars, &stmt_node) {
             if tidb_base::blocked::blocked_by(&err).is_some() {
                 guard.detach_mode = TrackerDetachMode::KeepKiller;
             }
@@ -3933,6 +4756,16 @@ impl Session {
 
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
         load_stmt_tables(&self.core.sctx, &stmt_node).await?;
+        // The stale read processor's inputs of Compile's Preprocess, over the statement it
+        // walks; each compile below takes a copy (D05.4 stale read spec §2.7). An EXECUTE
+        // may also need the inputs of the plan cache's Preprocess (PlanCacheStaleRead).
+        let stale_read_inputs = self
+            .core
+            .prefetch_stale_read_for_preprocess(&stmt_node)
+            .await?;
+        self.core.sctx.plan_cache_stale_read = matches!(stmt_node, ast::Stmt::Execute(_))
+            .then(|| Arc::new(parking_lot::Mutex::new(Default::default())));
+        let mut plan_cache_stale_read_prefetched = false;
 
         // Transform abstract syntax tree to a physical plan(stored in executor.ExecStmt).
         let compiler = Compiler;
@@ -3959,15 +4792,27 @@ impl Session {
         // `@var` field types during expression rewriting, so any compile retry (lazy subquery
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
         // pre-compile `UserVars` snapshot before re-planning.
-        let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+        let mut user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+            SubqueryEvalState::new_from_vars(&self.core.sctx.vars),
+        ));
+        let (plan_id_before, plan_column_id_before) = {
+            let st = subquery_eval_state.lock();
+            (st.plan_id_before, st.plan_column_id_before)
+        };
+        self.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+        self.core.sctx.vars.state.stats_load_async_wait = true;
+        self.core.sctx.vars.state.stats_load_waited_items = None;
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
         let mut subquery_read_ts_resolved = false;
         let stmt = loop {
+            subquery_eval_state.lock().next_idx = 0;
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
+            self.core.sctx.stale_read_inputs = stale_read_inputs.clone();
             let compile_res = {
                 let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema;
                 if self.core.sctx.external_read.used_cached_snapshot_schema {
@@ -3993,6 +4838,95 @@ impl Session {
                     break Ok(exec_stmt);
                 }
                 Err((Some(returned_stmt), err)) => {
+                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                        &mut self.core,
+                        &err,
+                        Some(&mdl_before),
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                        plan_id_before,
+                        plan_column_id_before,
+                    )
+                    .await
+                    {
+                        match wait_res {
+                            Ok(()) => {
+                                pending_stmt = Some(returned_stmt);
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    }
+                    if !plan_cache_stale_read_prefetched
+                        && tidb_planner::core::plan_cache::is_plan_cache_needs_stale_read_inputs(
+                            &err,
+                        )
+                    {
+                        // The plan cache's Preprocess of the prepared statement needs stale
+                        // read inputs: evaluate them over the prepared AST and compile again
+                        // (PlanCacheStaleRead, D05.4 stale read spec §2.7), from the state
+                        // before the compile, like the retries below.
+                        plan_cache_stale_read_prefetched = true;
+                        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+                        {
+                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+                        }
+                        {
+                            let sc = self.core.sctx.vars.stmt_ctx();
+                            let _ = sc.truncate_warnings(warn_count_before);
+                            let _ = sc
+                                .extra_warn_handler
+                                .truncate_warnings(extra_warn_count_before);
+                        }
+                        self.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                        self.core.sctx.vars.duration_preprocess_sub_query =
+                            duration_preprocess_sub_query_before;
+                        self.core
+                            .sctx
+                            .vars
+                            .state
+                            .user_vars
+                            .copy_from(&user_vars_before);
+                        self.core.reset_plan_ctx();
+                        if let Err(e) = self
+                            .core
+                            .prefetch_plan_cache_stale_read(&returned_stmt)
+                            .await
+                        {
+                            break Err(e);
+                        }
+                        // The prefetch evaluated the prepared statement's `AS OF` once (Go
+                        // evaluates it in step 4's Preprocess, once): later compile retries
+                        // restore the user variables of after it, keeping its assignments.
+                        user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+                        pending_stmt = Some(returned_stmt);
+                        continue;
+                    }
+                    if let Some(sub_res) = handle_subquery_async_eval_retry(
+                        &mut self.core,
+                        &subquery_eval_state,
+                        &err,
+                        &mut subquery_read_ts_resolved,
+                        Some(&mdl_before),
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                    )
+                    .await
+                    {
+                        match sub_res {
+                            Ok(()) => {
+                                pending_stmt = Some(returned_stmt);
+                                continue;
+                            }
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
@@ -4043,6 +4977,7 @@ impl Session {
                     .await
                     {
                         Some(Ok(())) => {
+                            subquery_eval_state.lock().cache.clear();
                             self.core
                                 .sctx
                                 .vars
@@ -4064,6 +4999,7 @@ impl Session {
                             .await
                             {
                                 Some(Ok(())) => {
+                                    subquery_eval_state.lock().cache.clear();
                                     self.core
                                         .sctx
                                         .vars
@@ -4083,6 +5019,7 @@ impl Session {
                                     // anything ran: plan again with TiKV-only access paths
                                     // (ruling R62, D05.3 spec §12).
                                     tiflash_replanned = true;
+                                    subquery_eval_state.lock().cache.clear();
                                     self.core
                                         .sctx
                                         .vars
@@ -4118,6 +5055,11 @@ impl Session {
         };
         self.core.sctx.nonexistent_domain_tables.clear();
         self.core.sctx.subquery_read_ts = None;
+        self.core.sctx.vars.state.stats_load_async_wait = false;
+        self.core.sctx.vars.state.stats_load_waited_items = None;
+        self.core.sctx.stale_read_inputs = Default::default();
+        self.core.sctx.plan_cache_stale_read = None;
+        self.core.sctx.subquery_eval_state = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
@@ -4378,22 +5320,72 @@ impl Session {
 
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
+        core.sctx.subquery_eval_state = None;
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
         let preprocess_sub_queries_before = core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+            SubqueryEvalState::new_from_vars(&core.sctx.vars),
+        ));
+        let (plan_id_before, plan_column_id_before) = {
+            let st = subquery_eval_state.lock();
+            (st.plan_id_before, st.plan_column_id_before)
+        };
+        core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+        core.sctx.vars.state.stats_load_async_wait = true;
+        core.sctx.vars.state.stats_load_waited_items = None;
         let (prepare_exec, res) = loop {
+            subquery_eval_state.lock().next_idx = 0;
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
             } else {
                 new_prepare_exec_bytes(sql.to_vec(), false).with_name(name)
             };
-            let res = prepare_exec.next(core);
+            let res = prepare_exec.next(core).await;
             let Err(err) = res else {
                 break (prepare_exec, res);
             };
+            if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                core,
+                &err,
+                None,
+                warn_count_before,
+                extra_warn_count_before,
+                preprocess_sub_queries_before,
+                duration_preprocess_sub_query_before,
+                &user_vars_before,
+                plan_id_before,
+                plan_column_id_before,
+            )
+            .await
+            {
+                match wait_res {
+                    Ok(()) => continue,
+                    Err(e) => break (prepare_exec, Err(e)),
+                }
+            }
+            if let Some(sub_res) = handle_subquery_async_eval_retry(
+                core,
+                &subquery_eval_state,
+                &err,
+                &mut subquery_read_ts_resolved,
+                None,
+                warn_count_before,
+                extra_warn_count_before,
+                preprocess_sub_queries_before,
+                duration_preprocess_sub_query_before,
+                &user_vars_before,
+            )
+            .await
+            {
+                match sub_res {
+                    Ok(()) => continue,
+                    Err(e) => break (prepare_exec, Err(e)),
+                }
+            }
             if !subquery_read_ts_resolved && tidb_executor::select::is_subquery_needs_read_ts(&err)
             {
                 // Retry PREPARE once with the statement's shared read TS resolved (see retry
@@ -4437,6 +5429,9 @@ impl Session {
         };
         core.sctx.nonexistent_domain_tables.clear();
         core.sctx.subquery_read_ts = None;
+        core.sctx.vars.state.stats_load_async_wait = false;
+        core.sctx.vars.state.stats_load_waited_items = None;
+        core.sctx.subquery_eval_state = None;
         // Rollback even if err is nil.
         core.rollback_on_error();
         let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());
@@ -4787,14 +5782,13 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
     Ok(())
 }
 
-/// `validateStatementReadOnlyInStaleness`: only reached in a stale-read transaction or with
-/// `tx_read_ts` / external ts; a SELECT there needs `planner.IsReadOnly` (D02.2). The VS1
-/// router keeps `tx_read_ts` on the PoC and, when this stub blocks a statement, never lets the
-/// PoC read tables under any of these states (`Router::stale_read_state`).
-// glue: stub of session.validateStatementReadOnlyInStaleness, blocked-by:D05.4 (stale read transactions, part 2)
-fn validate_statement_read_only_in_staleness(
+/// `validateStatementReadOnlyInStaleness`. The Rust AST has no node for some statements
+/// (D02.2): they are told apart by their grammar rule ([`ast::Node::kind`]), `DO` and
+/// `SPLIT REGION` among them; `SetOprSelectList` is never a statement of the Rust AST.
+// go: session.validateStatementReadOnlyInStaleness L1
+pub(crate) fn validate_statement_read_only_in_staleness(
     vars: &SessionVars,
-    node: &ast::Stmt,
+    stmt_node: &ast::Stmt,
 ) -> Result<(), Error> {
     let peak = vars
         .state
@@ -4806,8 +5800,53 @@ fn validate_statement_read_only_in_staleness(
     {
         return Ok(());
     }
-    let _ = node;
-    Err(blocked("D05.4", "statements in stale read transactions"))
+    let err_msg = "only support read-only statement during read-only staleness transactions";
+    match stmt_node {
+        ast::Stmt::Select(v) => {
+            // select lock statement needs start a transaction which will be conflict to stale read,
+            // we forbid select lock statement in stale read for now.
+            if v.lock_info.is_some() {
+                return Err(tidb_base::errors::new(
+                    "select lock hasn't been supported in stale read yet",
+                ));
+            }
+            if !tidb_planner::optimize::is_read_only(stmt_node, vars)? {
+                return Err(tidb_base::errors::new(err_msg));
+            }
+            return Ok(());
+        }
+        ast::Stmt::Explain(_)
+        | ast::Stmt::Show(_)
+        | ast::Stmt::SetOpr(_)
+        | ast::Stmt::Execute(_) => {
+            if !tidb_planner::optimize::is_read_only(stmt_node, vars)? {
+                return Err(tidb_base::errors::new(err_msg));
+            }
+            return Ok(());
+        }
+        ast::Stmt::Unported(n) => match n.kind.split('#').next().unwrap_or("") {
+            "SplitRegionStmt" => return Ok(()),
+            // ast.IsReadOnly(*ast.DoStmt) is true.
+            "DoStmt" => return Ok(()),
+            // covered DeleteStmt/InsertStmt/UpdateStmt/CallStmt/LoadDataStmt: the other
+            // ast.DMLNode statements.
+            "InsertIntoStmt"
+            | "ReplaceIntoStmt"
+            | "UpdateStmt"
+            | "UpdateStmtNoWith"
+            | "DeleteFromStmt"
+            | "DeleteWithoutUsingStmt"
+            | "DeleteWithUsingStmt"
+            | "LoadDataStmt"
+            | "ImportIntoStmt"
+            | "CallStmt"
+            | "NonTransactionalDMLStmt"
+            | "DistributeTableStmt" => return Err(tidb_base::errors::new(err_msg)),
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `runStmt`: executes the compiled statement; a statement with rows stays in the session
@@ -4841,12 +5880,61 @@ pub(crate) async fn run_stmt(
         let preprocess_sub_queries_before = se.core.sctx.vars.preprocess_sub_queries;
         let duration_preprocess_sub_query_before = se.core.sctx.vars.duration_preprocess_sub_query;
         let user_vars_before = se.core.sctx.vars.state.user_vars.deep_copy();
+        let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
+            SubqueryEvalState::new_from_vars(&se.core.sctx.vars),
+        ));
+        let (plan_id_before, plan_column_id_before) = {
+            let st = subquery_eval_state.lock();
+            (st.plan_id_before, st.plan_column_id_before)
+        };
+        se.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
+        se.core.sctx.vars.state.stats_load_async_wait = true;
+        se.core.sctx.vars.state.stats_load_waited_items = None;
         let mut retries = 0usize;
         let mut subquery_read_ts_resolved = false;
         let res = loop {
+            subquery_eval_state.lock().next_idx = 0;
             match s.exec(&mut se.core).await {
                 Ok(ok) => break Ok(ok),
                 Err(err) => {
+                    if let Some(wait_res) = handle_stats_load_async_wait_retry(
+                        &mut se.core,
+                        &err,
+                        None,
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                        plan_id_before,
+                        plan_column_id_before,
+                    )
+                    .await
+                    {
+                        match wait_res {
+                            Ok(()) => continue,
+                            Err(e) => break Err(e),
+                        }
+                    }
+                    if let Some(sub_res) = handle_subquery_async_eval_retry(
+                        &mut se.core,
+                        &subquery_eval_state,
+                        &err,
+                        &mut subquery_read_ts_resolved,
+                        None,
+                        warn_count_before,
+                        extra_warn_count_before,
+                        preprocess_sub_queries_before,
+                        duration_preprocess_sub_query_before,
+                        &user_vars_before,
+                    )
+                    .await
+                    {
+                        match sub_res {
+                            Ok(()) => continue,
+                            Err(e) => break Err(e),
+                        }
+                    }
                     if !subquery_read_ts_resolved
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
@@ -4902,6 +5990,9 @@ pub(crate) async fn run_stmt(
         };
         se.core.sctx.nonexistent_domain_tables.clear();
         se.core.sctx.subquery_read_ts = None;
+        se.core.sctx.vars.state.stats_load_async_wait = false;
+        se.core.sctx.vars.state.stats_load_waited_items = None;
+        se.core.sctx.subquery_eval_state = None;
         res
     } else {
         s.exec(&mut se.core).await

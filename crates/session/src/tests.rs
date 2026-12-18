@@ -5,6 +5,10 @@
 //! The planner is still a boundary stub (`Compile` returns `blocked-by:D09.13`), so a
 //! statement that reaches the executors is driven step by step as `ExecuteStmt` does, with
 //! the plan of `tidb_executor::testutil` (Go's `testutil.MockPhysicalPlan`).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,13 +109,51 @@ impl Getter for MockSnapshot {
         })
     }
 }
+/// An iterator over a sorted copy of the mock store's rows in a key range.
+struct MockIter {
+    rows: Vec<(Key, Vec<u8>)>,
+    pos: usize,
+}
+
+static MOCK_EMPTY_KEY: Key = Key(Vec::new());
+
+impl KvIterator for MockIter {
+    fn valid(&self) -> bool {
+        self.pos < self.rows.len()
+    }
+    fn key(&self) -> &Key {
+        self.rows.get(self.pos).map_or(&MOCK_EMPTY_KEY, |r| &r.0)
+    }
+    fn value(&self) -> &[u8] {
+        self.rows.get(self.pos).map_or(&[], |r| &r.1)
+    }
+    fn next(&mut self) -> KvFuture<'_, ()> {
+        self.pos += 1;
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&mut self) {}
+}
+
 impl Retriever for MockSnapshot {
+    /// The rows in `[k, upper_bound)` (an empty upper bound is unbounded), in key order.
     fn iter<'a: 'f, 'f>(
         &'a self,
-        _: &'f Key,
-        _: &'f Key,
+        k: &'f Key,
+        upper_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
-        unimplemented!()
+        self.record_tag("iter", &k.0);
+        let mut rows: Vec<(Key, Vec<u8>)> = self
+            .rows
+            .lock()
+            .iter()
+            .filter(|(key, _)| {
+                key.as_slice() >= k.0.as_slice()
+                    && (upper_bound.0.is_empty() || key.as_slice() < upper_bound.0.as_slice())
+            })
+            .map(|(key, v)| (Key(key.clone()), v.clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        Box::pin(async move { Ok(Box::new(MockIter { rows, pos: 0 }) as Box<dyn KvIterator>) })
     }
     fn iter_reverse<'a: 'f, 'f>(
         &'a self,
@@ -258,6 +300,38 @@ struct MockStore {
     log: Arc<Mutex<Vec<String>>>,
     rows: MockRows,
     captured_tags: CapturedTags,
+    /// The region split keys of a TiKV-like store (`store.(tikv.Storage)`): `None` is a
+    /// store without a region cache.
+    region_splits: Mutex<Option<Vec<Vec<u8>>>>,
+}
+
+impl tidb_kv::kv::RegionCacheStorage for MockStore {
+    /// The regions between consecutive split keys that overlap `[start_key, end_key)`; the
+    /// first region starts at the empty key and the last ends at it.
+    fn load_regions_in_key_range<'a>(
+        &'a self,
+        _max_sleep_ms: isize,
+        start_key: &'a Key,
+        end_key: &'a Key,
+    ) -> KvFuture<'a, Vec<tidb_kv::KeyRange>> {
+        let mut bounds = vec![Vec::new()];
+        let mut splits = self.region_splits.lock().clone().unwrap_or_default();
+        splits.sort();
+        bounds.extend(splits);
+        bounds.push(Vec::new());
+        let regions: Vec<tidb_kv::KeyRange> = bounds
+            .windows(2)
+            .filter(|w| {
+                (w[1].is_empty() || w[1].as_slice() > start_key.0.as_slice())
+                    && (end_key.0.is_empty() || w[0].as_slice() < end_key.0.as_slice())
+            })
+            .map(|w| tidb_kv::KeyRange {
+                start_key: Key(w[0].clone()),
+                end_key: Key(w[1].clone()),
+            })
+            .collect();
+        Box::pin(async move { Ok(regions) })
+    }
 }
 
 impl MockStore {
@@ -341,6 +415,13 @@ impl Storage for MockStore {
     }
     fn get_min_safe_ts(&self, _: &str) -> u64 {
         0
+    }
+    fn as_region_cache_storage(&self) -> Option<&dyn tidb_kv::kv::RegionCacheStorage> {
+        if self.region_splits.lock().is_some() {
+            Some(self)
+        } else {
+            None
+        }
     }
 }
 
@@ -1324,7 +1405,24 @@ fn random_interleaving_of_new_fallback_and_poc() {
 /// withdraws every statement instead).
 /// The global prepared-statement count and limit are process-wide: the tests that read them
 /// run one at a time.
-static PREPARED_COUNT: Mutex<()> = Mutex::new(());
+pub(crate) static PREPARED_COUNT: Mutex<()> = Mutex::new(());
+
+/// Restores `MaxPreparedStmtCountValue` when dropped (including on panic).
+/// Declare immediately after `let _serial = PREPARED_COUNT.lock();` so LIFO drop order
+/// restores the global limit before releasing the mutex.
+struct MaxPreparedStmtCountGuard(i64);
+
+impl MaxPreparedStmtCountGuard {
+    fn save() -> Self {
+        Self(tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.load(SeqCst))
+    }
+}
+
+impl Drop for MaxPreparedStmtCountGuard {
+    fn drop(&mut self) {
+        tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue.store(self.0, SeqCst);
+    }
+}
 
 #[test]
 fn closed_prepared_stmt_lives_until_txn_end() {
@@ -1455,10 +1553,10 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
     use tidb_sessionctx::variable::session_methods::PreparedStmtCount;
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
     let _serial = PREPARED_COUNT.lock();
+    let _max_guard = MaxPreparedStmtCountGuard::save();
     let store = MockStore::new(10);
     let mut s = session(&store);
     s.vars_mut().set_in_txn(true); // BEGIN
-    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
     MaxPreparedStmtCountValue.store(PreparedStmtCount.load(SeqCst) + 1, SeqCst);
     s.vars_mut()
         .add_prepared_stmt(1, plan_cache_stmt("select 1"))
@@ -1468,7 +1566,6 @@ fn max_prepared_stmt_count_counts_closed_stmts() {
         .vars_mut()
         .add_prepared_stmt(2, plan_cache_stmt("select 2"))
         .unwrap_err();
-    MaxPreparedStmtCountValue.store(old_max, SeqCst);
     assert_eq!(e.code(), 1461, "{e}");
     s.core.rollback_txn();
     assert!(s.vars().state.prepared_stmts.is_empty());
@@ -1483,7 +1580,7 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
     use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
 
     let _serial = PREPARED_COUNT.lock();
-    let old_max = MaxPreparedStmtCountValue.load(SeqCst);
+    let _max_guard = MaxPreparedStmtCountGuard::save();
     let cap = PreparedStmtCount.load(SeqCst) + 2;
     let cap_str = cap.to_string();
     sync_readonly_memory_globals(|name| {
@@ -1507,7 +1604,21 @@ fn sync_readonly_memory_globals_enforces_max_prepared_stmt_count() {
 
     s.drop_prepared_stmt(1).unwrap();
     s.drop_prepared_stmt(2).unwrap();
-    MaxPreparedStmtCountValue.store(old_max, SeqCst);
+    s.clean_closed_prepared_stmts();
+}
+
+#[test]
+fn max_prepared_stmt_count_guard_restores_on_panic() {
+    use tidb_sessionctx::variable::tidb_vars::MaxPreparedStmtCountValue;
+    let _serial = PREPARED_COUNT.lock();
+    let before = MaxPreparedStmtCountValue.load(SeqCst);
+    let res = std::panic::catch_unwind(|| {
+        let _guard = MaxPreparedStmtCountGuard::save();
+        MaxPreparedStmtCountValue.store(1, SeqCst);
+        panic!("simulated failure after lowering max_prepared_stmt_count");
+    });
+    assert!(res.is_err());
+    assert_eq!(MaxPreparedStmtCountValue.load(SeqCst), before);
 }
 
 /// The real `PrepareStmt` runs the prepare executor: a SELECT without a table is built by
@@ -1699,6 +1810,7 @@ fn mdl_entries(s: &Session) -> Option<Vec<(i64, i64)>> {
 /// stub (see `prepare_of_the_sbtest_point_select_stops_after_the_lock`).
 #[test]
 fn prepare_registers_the_table_and_clears_it_at_the_end() {
+    let _serial = PREPARED_COUNT.lock();
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     // PrepareStmt's steps up to the prepare executor.
@@ -1709,7 +1821,7 @@ fn prepare_registers_the_table_and_clears_it_at_the_end() {
     block_on(core.prepare_txn_ctx()).unwrap();
     assert!(core.sctx.vars.state.txn_ctx.enable_mdl);
     let mut exec = tidb_executor::prepared::new_prepare_exec(SBTEST_POINT);
-    let res = exec.next(core);
+    let res = block_on(exec.next(core));
     assert!(!core.sctx.vars.stmt_ctx().is_read_only);
     assert_eq!(mdl_entries(&s), Some(vec![(110, 1)]), "{res:?}");
     assert!(s.vars().stmt_ctx().related_table_ids.contains(&110));
@@ -1723,6 +1835,7 @@ fn prepare_registers_the_table_and_clears_it_at_the_end() {
     // A failing PREPARE (a table that does not exist) leaves nothing either.
     let _ = block_on(s.prepare_stmt("SELECT c FROM nosuch WHERE id=?"));
     assert_eq!(mdl_entries(&s), None);
+    s.close();
 }
 
 /// Which path an EXECUTE of the session's running statement took (D05.3 spec §10.1).
@@ -2633,6 +2746,8 @@ fn plan_replayer_capture_records_the_table_stats_and_goes_on() {
     assert!(stats.hist_coll.pseudo);
     assert_eq!(stats.hist_coll.physical_id, 110);
     assert!(s.is_idle());
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// The binary protocol's EXECUTE of a prepared statement runs through `ExecuteStmt` with an
@@ -2714,6 +2829,10 @@ fn execute_of_a_prepared_stmt_reaches_the_planner() {
     s.vars_mut().add_prepared_stmt(3, Arc::new(())).unwrap();
     let e = block_on(s.execute_prepared_stmt(3, vec![])).err().unwrap();
     assert!(e.to_string().contains("invalid PlanCacheStmt type"), "{e}");
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.drop_prepared_stmt(2).unwrap();
+    s.drop_prepared_stmt(3).unwrap();
+    s.clean_closed_prepared_stmts();
 }
 
 /// A BIGINT overflow inside a coprocessor request: `id + 9223372036854775807 > 0` is pushed
@@ -4765,6 +4884,8 @@ fn plan_cache_entry_memory_is_what_its_drop_frees() {
             .unwrap()
             .values();
         assert_eq!(values.len(), 1);
+        s.drop_prepared_stmt(p.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
         drop(s);
         cache.delete_all();
         let v = values.into_iter().next().unwrap();
@@ -6839,6 +6960,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
 mod derived_table_results;
 mod join_results;
 mod sbtest_results;
+mod table_sample_results;
 mod window_results;
 
 /// An equi-join on the primary key is planned as a merge join (pseudo statistics: both
@@ -7838,6 +7960,7 @@ fn plan_hint_preserves_original_table_hints_in_statements_summary() {
 #[test]
 fn summary_stmt_skips_prepare_and_records_execute() {
     use tidb_parser::auth::UserIdentity;
+    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -7885,6 +8008,12 @@ fn summary_stmt_skips_prepare_and_records_execute() {
         rows,
         vec![vec!["Select".to_owned(), "select ?".to_owned()]],
         "EXECUTE should be recorded in statements_summary"
+    );
+    let dealloc_sql = "DEALLOCATE PREPARE s_skip";
+    assert!(
+        block_on(s.execute_stmt(parse(dealloc_sql), dealloc_sql))
+            .unwrap_or_else(|e| panic!("{dealloc_sql}: {e}"))
+            .is_none()
     );
 }
 
@@ -8565,6 +8694,7 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
     // Prepared path: PlanCacheStmt.visit_infos must preserve `table_read_check_only` across
     // PREPARE -> EXECUTE.
     {
+        let _serial = PREPARED_COUNT.lock();
         let store = MockStore::new(10);
         let mut s = session(&store);
         s.set_domain_info_schema(Arc::clone(&is));
@@ -8584,6 +8714,8 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
         .expect("prepared join record set");
         drain_text(&mut s, &mut rs);
         block_on(rs.close(&mut s)).unwrap();
+        s.drop_prepared_stmt(info.stmt_id).unwrap();
+        s.clean_closed_prepared_stmts();
 
         let query = "SELECT TABLE_NAMES FROM information_schema.statements_summary \
                      WHERE SCHEMA_NAME = 'tablenamestpccprep'";
@@ -9146,6 +9278,7 @@ fn set_subquery_and_multi_row_user_vars() {
 
 #[test]
 fn text_protocol_prepare_execute_deallocate_parity() {
+    let _serial = PREPARED_COUNT.lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -9401,6 +9534,8 @@ fn text_protocol_prepare_execute_deallocate_parity() {
         err_1105.to_string().contains("invalid PlanCacheStmt type"),
         "{err_1105}"
     );
+    // Withdraw the three intentionally leaked `leak_s` statements from global `PreparedStmtCount`.
+    s.close();
 }
 
 #[test]
@@ -9867,4 +10002,248 @@ fn csd1_metrics_tables_and_tidb_servers_info_sql_e2e() {
         "expected role=read-only label in local fallback, got: {:?}",
         servers[0]
     );
+}
+
+/// Session-scope system-variable `SET`, `SET NAMES` and `SET CHARACTER SET` run on the new stack
+/// (`SetExecutor.setSysVariable` / `setCharset` / `getVarValue`, `pkg/executor/set.go`);
+/// `SET GLOBAL`, `tidb_snapshot` and `tx_read_ts` stop at the planner boundary before open.
+#[test]
+fn session_system_variable_set() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.load_common_global_variables_if_needed().unwrap();
+    let exec = |s: &mut Session, sql: &str| -> Result<(), tidb_base::Error> {
+        let r = rt.block_on(s.execute_stmt(parse(sql), sql))?;
+        assert!(r.is_none(), "{sql} returned a result set");
+        Ok(())
+    };
+    let sys = |s: &Session, name: &str| s.vars().get_system_var(name).0;
+
+    // `SET x`, `SET SESSION x`, `SET @@session.x`, `SET LOCAL x`; the hooks run (sql_mode bits).
+    exec(&mut s, "SET sql_mode = 'ansi_quotes,no_backslash_escapes'").unwrap();
+    assert_eq!(sys(&s, "sql_mode"), "ANSI_QUOTES,NO_BACKSLASH_ESCAPES");
+    assert!(tidb_base::mysql::SQLMode(s.vars().sql_mode).has_ansi_quotes_mode());
+    exec(&mut s, "SET SESSION div_precision_increment = 8").unwrap();
+    assert_eq!(sys(&s, "div_precision_increment"), "8");
+    assert_eq!(s.vars().div_precision_increment, 8);
+    exec(&mut s, "SET @@session.time_zone = '+08:00'").unwrap();
+    assert_eq!(sys(&s, "time_zone"), "+08:00");
+    exec(&mut s, "SET LOCAL group_concat_max_len = 2048").unwrap();
+    assert_eq!(sys(&s, "group_concat_max_len"), "2048");
+    // A bare identifier is its text (`PlanBuilder.buildSet`); `ON` and `TRUE` normalize.
+    exec(&mut s, "SET sql_mode = ansi").unwrap();
+    assert_eq!(
+        sys(&s, "sql_mode"),
+        "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI"
+    );
+    exec(
+        &mut s,
+        "SET tidb_enable_window_function = OFF, autocommit = TRUE",
+    )
+    .unwrap();
+    assert_eq!(sys(&s, "tidb_enable_window_function"), "OFF");
+    assert_eq!(sys(&s, "autocommit"), "ON");
+    // `DEFAULT` is the global value (`getVarValue` with no sysVar: `GetGlobalSystemVar`).
+    exec(
+        &mut s,
+        "SET sql_mode = DEFAULT, div_precision_increment = DEFAULT",
+    )
+    .unwrap();
+    assert_eq!(
+        sys(&s, "sql_mode"),
+        tidb_sessionctx::variable::get_sys_var("sql_mode")
+            .unwrap()
+            .value
+            .clone()
+    );
+    assert_eq!(sys(&s, "div_precision_increment"), "4");
+
+    // SET NAMES / SET CHARACTER SET (`setCharset`).
+    exec(&mut s, "SET NAMES latin1").unwrap();
+    for v in [
+        "character_set_client",
+        "character_set_connection",
+        "character_set_results",
+    ] {
+        assert_eq!(sys(&s, v), "latin1", "{v}");
+    }
+    assert_eq!(sys(&s, "collation_connection"), "latin1_bin");
+    exec(&mut s, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").unwrap();
+    assert_eq!(sys(&s, "character_set_connection"), "utf8mb4");
+    assert_eq!(sys(&s, "collation_connection"), "utf8mb4_general_ci");
+    exec(&mut s, "SET NAMES DEFAULT").unwrap();
+    assert_eq!(sys(&s, "character_set_client"), "utf8mb4");
+    assert_eq!(
+        sys(&s, "collation_connection"),
+        s.vars().default_collation_for_utf8mb4.clone()
+    );
+    let err = exec(&mut s, "SET NAMES utf8mb4 COLLATE latin1_bin").unwrap_err();
+    assert_eq!(err.code(), 1253, "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&err.get_msg()),
+        "COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'"
+    );
+    exec(&mut s, "SET CHARACTER SET gbk").unwrap();
+    assert_eq!(sys(&s, "character_set_client"), "gbk");
+    assert_eq!(sys(&s, "character_set_results"), "gbk");
+    // The connection takes the database's global charset and collation.
+    assert_eq!(sys(&s, "character_set_connection"), "utf8mb4");
+    assert_eq!(sys(&s, "collation_connection"), "utf8mb4_bin");
+
+    // Errors: unknown (1193), wrong value (1231 / 1232); the assignments before the failing one
+    // stay applied (`SetExecutor.Next` returns at the first error).
+    let err = exec(&mut s, "SET div_precision_increment = 5, no_such_var = 1").unwrap_err();
+    assert_eq!(err.code(), 1193, "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&err.get_msg()),
+        "Unknown system variable 'no_such_var'"
+    );
+    assert_eq!(sys(&s, "div_precision_increment"), "5");
+    // The parser's `ErrWrongValueForVar` (`mysql.NewErr`, an `*SQLError`, not a terror).
+    let err = exec(&mut s, "SET sql_mode = 'nosuchmode'").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "ERROR 1231 (42000): Variable 'sql_mode' can't be set to the value of 'NOSUCHMODE'"
+    );
+    let err = exec(&mut s, "SET max_execution_time = 1.5").unwrap_err();
+    assert_eq!(err.code(), 1232, "{err}");
+    // A removed variable is parsed and ignored.
+    exec(&mut s, "SET tidb_enable_alter_placement = 1").unwrap();
+
+    // In a transaction the one-shot isolation level is refused (1568).
+    exec(&mut s, "BEGIN").unwrap();
+    let err = exec(&mut s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap_err();
+    assert_eq!(err.code(), 1568, "{err}");
+    exec(&mut s, "COMMIT").unwrap();
+    exec(&mut s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+    assert_eq!(sys(&s, "tx_isolation_one_shot"), "READ-COMMITTED");
+
+    // Not run on the new stack yet: refused before the executor opens, nothing changes.
+    for sql in [
+        "SET GLOBAL div_precision_increment = 9",
+        "SET @@global.sql_mode = ''",
+        "SET div_precision_increment = 7, GLOBAL sql_mode = ''",
+        "SET tidb_snapshot = ''",
+        "SET tidb_read_staleness = -5",
+        "SET tidb_enable_external_ts_read = ON",
+        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
+    ] {
+        let executed = s.executed_stmts();
+        let err = exec(&mut s, sql).unwrap_err();
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("D12.12"),
+            "{sql}: {err}"
+        );
+        assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
+        assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
+    }
+}
+
+// ---------------------------------------------------------------- stale reads (D05.4 SR3a)
+
+/// Go `TestValidateReadOnlyInStalenessTransaction` (`validateStatementReadOnlyInStaleness`):
+/// in a stale read transaction (or with `tx_read_ts`, or external ts read) only read-only
+/// statements pass; a locking read and the DML statements (still `Unported` nodes of the Rust
+/// AST) are refused with Go's messages; outside those states, and for internal statements,
+/// everything passes.
+#[test]
+fn validate_statement_read_only_in_staleness_cases() {
+    use crate::session::validate_statement_read_only_in_staleness as validate;
+    const READ_ONLY: &str =
+        "only support read-only statement during read-only staleness transactions";
+    const LOCK: &str = "select lock hasn't been supported in stale read yet";
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let cases: [(&str, Option<&str>); 17] = [
+        ("select * from t1", None),
+        ("select * from t1 union select * from t2", None),
+        (
+            "(select * from t1) union (select * from t2 for update)",
+            Some(READ_ONLY),
+        ),
+        ("select * from t1 for update", Some(LOCK)),
+        ("select * from t1 lock in share mode", Some(LOCK)),
+        ("explain select * from t1", None),
+        ("show tables", None),
+        ("do 1", None),
+        ("split table t1 between (0) and (100) regions 2", None),
+        ("insert into t1 values (1)", Some(READ_ONLY)),
+        ("replace into t1 values (1)", Some(READ_ONLY)),
+        ("update t1 set a = 1", Some(READ_ONLY)),
+        ("delete from t1", Some(READ_ONLY)),
+        ("execute s_not_prepared", Some(READ_ONLY)),
+        ("set @a = 1", None),
+        ("begin", None),
+        ("use test", None),
+    ];
+    s.vars_mut().state.txn_ctx.is_staleness = true;
+    for (sql, want) in cases {
+        let got = validate(s.vars(), &parse(sql)).err().map(|e| e.to_string());
+        assert_eq!(got.as_deref(), want, "{sql}");
+    }
+    // Internal statements and sessions without a stale read state are not checked.
+    s.vars_mut().in_restricted_sql = true;
+    assert!(validate(s.vars(), &parse("insert into t1 values (1)")).is_ok());
+    s.vars_mut().in_restricted_sql = false;
+    s.vars_mut().state.txn_ctx.is_staleness = false;
+    assert!(validate(s.vars(), &parse("insert into t1 values (1)")).is_ok());
+    assert!(validate(s.vars(), &parse("select * from t1 for update")).is_ok());
+    s.vars_mut().enable_external_ts_read = true;
+    assert_eq!(
+        validate(s.vars(), &parse("delete from t1"))
+            .unwrap_err()
+            .to_string(),
+        READ_ONLY
+    );
+}
+
+/// The prepared AST taken out while the session evaluates the stale read inputs over it is put
+/// back, with its nodes where they were, when the guard drops: at the end, and when the
+/// evaluation is cancelled half-way.
+#[test]
+fn taken_prepared_ast_is_put_back_on_drop_and_cancel() {
+    use crate::session::TakenPreparedAst;
+    let prepared = Arc::new(Mutex::new(
+        tidb_planner::core::plan_cache_utils::PlanCacheStmt::default(),
+    ));
+    *prepared.lock().prepared_ast.stmt = parse("select * from t1");
+    let node = |p: &tidb_planner::core::plan_cache_utils::PlanCacheStmtRef| {
+        std::ptr::from_ref(&*p.lock().prepared_ast.stmt) as usize
+    };
+    let before = node(&prepared);
+    {
+        let taken = TakenPreparedAst::take(&prepared);
+        assert_eq!(std::ptr::from_ref(taken.stmt()) as usize, before);
+        assert!(matches!(
+            *prepared.lock().prepared_ast.stmt,
+            ast::Stmt::Commit(_)
+        ));
+    }
+    assert_eq!(node(&prepared), before);
+
+    let fut = {
+        let prepared = Arc::clone(&prepared);
+        async move {
+            let _taken = TakenPreparedAst::take(&prepared);
+            futures::future::pending::<()>().await;
+        }
+    };
+    let mut fut = Box::pin(fut);
+    assert!(fut.as_mut().now_or_never().is_none());
+    assert!(matches!(
+        *prepared.lock().prepared_ast.stmt,
+        ast::Stmt::Commit(_)
+    ));
+    drop(fut);
+    assert_eq!(node(&prepared), before);
+    assert!(matches!(
+        *prepared.lock().prepared_ast.stmt,
+        ast::Stmt::Select(_)
+    ));
 }

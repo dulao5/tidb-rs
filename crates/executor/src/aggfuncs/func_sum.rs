@@ -484,6 +484,9 @@ impl Sum4DistinctFloat64 {
     }
 }
 
+// DISTINCT SUM variants intentionally inherit `BaseAggFunc`'s empty spill serializer:
+// `build_hash_agg` forces `is_unparallel_exec = true` whenever `has_distinct` is set, so
+// DISTINCT aggregates never take the parallel HashAgg spill path.
 impl AggFunc for Sum4DistinctFloat64 {
     // go: sum4DistinctFloat64.AllocPartialResult L2 (memDelta dropped, A1; the set's allocator, spec §5.3)
     fn alloc_partial_result(&self) -> PartialResult {

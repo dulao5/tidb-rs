@@ -31,6 +31,7 @@ use tidb_expr_pushdown::aggregation::window_func::window_func_to_pb_expr;
 use tidb_expr_pushdown::expr_to_pb::{
     expressions_to_pb_list, projection_expressions_to_pb_list, sort_by_item_to_pb,
 };
+use tidb_expr_pushdown::grouping_sets::grouping_sets_to_pb;
 use tidb_expression::{EvalState, Expr, ExprRef};
 use tidb_infoschema::tables::{
     build_table_scan_from_infos, set_pb_columns_default_value, try_get_common_pk_column_ids,
@@ -47,8 +48,9 @@ use tipb::ExecType;
 
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    PhysicalHashAgg, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
+    PhysicalExpand, PhysicalHashAgg, PhysicalIndexScan, PhysicalLimit, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN,
+    PhysicalWindow,
 };
 use crate::util::misc::get_push_down_ctx_from_build_pb_context;
 
@@ -190,6 +192,64 @@ impl PhysicalSelection {
         }
         let mut e = new_executor(ExecType::TypeSelection, executor_id);
         e.set_selection(sel_exec);
+        Ok(e)
+    }
+}
+
+impl PhysicalExpand {
+    /// ToPB implements PhysicalPlan ToPB interface.
+    // go: PhysicalExpand.ToPB L1 [M-CTX]
+    pub fn to_pb(
+        &self,
+        ctx: &BuildPBContext,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        if !self.level_exprs.is_empty() {
+            return self.to_pb_v2(ctx, store_type);
+        }
+        let client = ctx.get_client();
+        let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+        let eval_state = eval_state_of(ctx);
+        let grouping_sets_pb =
+            grouping_sets_to_pb(&self.grouping_sets, &*eval_ctx, &eval_state, &*client)?;
+        let mut expand = tipb::Expand::default();
+        expand.set_grouping_sets(grouping_sets_pb.into());
+        let mut executor_id = String::new();
+        if store_type == TiFlash {
+            expand.set_child(self.children()[0].to_pb(ctx, store_type)?);
+            executor_id = self.explain_id(None);
+        }
+        let mut e = new_executor(ExecType::TypeExpand, executor_id);
+        e.set_expand(expand);
+        Ok(e)
+    }
+
+    // go: PhysicalExpand.toPBV2 L1 [M-CTX]
+    fn to_pb_v2(
+        &self,
+        ctx: &BuildPBContext,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        let client = ctx.get_client();
+        let mut proj_exprs_pb = Vec::with_capacity(self.level_exprs.len());
+        let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+        let eval_state = eval_state_of(ctx);
+        for exprs in &self.level_exprs {
+            let expressions_pb = expressions_to_pb_list(&*eval_ctx, &eval_state, exprs, &*client)?;
+            let mut slice = tipb::ExprSlice::default();
+            slice.set_exprs(expressions_pb.into());
+            proj_exprs_pb.push(slice);
+        }
+        let mut expand2 = tipb::Expand2::default();
+        expand2.set_proj_exprs(proj_exprs_pb.into());
+        expand2.set_generated_output_names(self.extra_grouping_col_names.clone().into());
+        let mut executor_id = String::new();
+        if store_type == TiFlash {
+            expand2.set_child(self.children()[0].to_pb(ctx, store_type)?);
+            executor_id = self.explain_id(None);
+        }
+        let mut e = new_executor(ExecType::TypeExpand2, executor_id);
+        e.set_expand2(expand2);
         Ok(e)
     }
 }

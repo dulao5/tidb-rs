@@ -409,6 +409,7 @@ pub struct SelectionExec {
     pub(crate) base: BaseExecutorV2,
 
     pub(crate) batched: bool,
+    pub(crate) has_sleep: bool,
     pub(crate) filters: Vec<ExprRef>,
     pub(crate) selected: Vec<bool>,
     pub(crate) input_row: Option<usize>,
@@ -483,15 +484,41 @@ impl Executor for SelectionExec {
             if child_result.num_rows() == 0 {
                 return Ok(());
             }
-            self.selected = vectorized_filter(
-                &*self.ctx.eval_ctx,
-                &self.eval_state,
-                &mut self.rpn,
-                self.ctx.enable_vectorized_expression,
-                &self.filters,
-                child_result,
-                std::mem::take(&mut self.selected),
-            )?;
+            if self.has_sleep {
+                let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
+                let eval_state_c = self.eval_state.clone();
+                let vec_enabled = self.ctx.enable_vectorized_expression;
+                let filters_c = self.filters.clone();
+                let mut rpn_owned = std::mem::take(&mut self.rpn);
+                let mut child_owned = std::mem::take(child_result);
+                let selected_owned = std::mem::take(&mut self.selected);
+                let (res, rpn_back, child_back) = crate::sleep::spawn_blocking_eval(move || {
+                    let r = vectorized_filter(
+                        &*eval_ctx_c,
+                        &eval_state_c,
+                        &mut rpn_owned,
+                        vec_enabled,
+                        &filters_c,
+                        &mut child_owned,
+                        selected_owned,
+                    );
+                    (r, rpn_owned, child_owned)
+                })
+                .await?;
+                self.rpn = rpn_back;
+                *child_result = child_back;
+                self.selected = res?;
+            } else {
+                self.selected = vectorized_filter(
+                    &*self.ctx.eval_ctx,
+                    &self.eval_state,
+                    &mut self.rpn,
+                    self.ctx.enable_vectorized_expression,
+                    &self.filters,
+                    child_result,
+                    std::mem::take(&mut self.selected),
+                )?;
+            }
             self.input_row = iter_begin(child_result);
         }
     }
@@ -518,6 +545,10 @@ impl SelectionExec {
         let child_result = exec::try_new_cache_chunk(self.base.meta.children(0).as_ref());
         mem_tracker.consume(child_result.memory_usage())?;
         self.batched = vectorizable(&self.filters);
+        self.has_sleep = self
+            .filters
+            .iter()
+            .any(|f| tidb_expression::util::expr_has_sleep(f));
         if self.batched {
             self.selected = Vec::with_capacity(chunk::InitialCapacity);
         }
@@ -531,19 +562,39 @@ impl SelectionExec {
     /// we have to set batch size to 1 to do the evaluation of filter and projection.
     // go: SelectionExec.unBatchedNext L1 [M-ROW]
     async fn un_batched_next(&mut self, ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
-        let eval_ctx = &*self.ctx.eval_ctx;
+        let has_sleep = self.has_sleep;
         let child_result = self
             .child_result
             .as_mut()
             .expect("SelectionExec.Next before Open or after Close (Go: nil chunk)");
         loop {
             while let Some(i) = self.input_row {
-                let (selected, _) = eval_bool(
-                    eval_ctx,
-                    &self.eval_state,
-                    &self.filters,
-                    child_result.get_row(i),
-                )?;
+                let selected = if has_sleep {
+                    let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
+                    let eval_state_c = self.eval_state.clone();
+                    let filters_c = self.filters.clone();
+                    let child_owned = std::mem::take(child_result);
+                    let (res, child_back) = crate::sleep::spawn_blocking_eval(move || {
+                        let r = eval_bool(
+                            &*eval_ctx_c,
+                            &eval_state_c,
+                            &filters_c,
+                            child_owned.get_row(i),
+                        );
+                        (r, child_owned)
+                    })
+                    .await?;
+                    *child_result = child_back;
+                    res?.0
+                } else {
+                    eval_bool(
+                        &*self.ctx.eval_ctx,
+                        &self.eval_state,
+                        &self.filters,
+                        child_result.get_row(i),
+                    )?
+                    .0
+                };
                 if selected {
                     chk.append_row(child_result.get_row(i));
                     self.input_row = iter_next(i, child_result);
@@ -1033,7 +1084,10 @@ fn is_weak_consistency_read(session_vars: &SessionVars, node: &ast::Stmt) -> Res
         && tidb_planner::optimize::is_read_only(node, session_vars)?)
 }
 
-pub use tidb_planner::planctx::{err_subquery_needs_read_ts, is_subquery_needs_read_ts};
+pub use tidb_planner::planctx::{
+    err_subquery_needs_async_eval, err_subquery_needs_read_ts, is_subquery_needs_async_eval,
+    is_subquery_needs_read_ts,
+};
 
 /// `plannercore.EvalSubqueryFirstRow` (`pkg/executor/select.go:597-643`): builds and executes an
 /// uncorrelated subquery's physical plan during optimization, returning its first row (or `None`

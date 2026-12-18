@@ -1,5 +1,9 @@
 //! Poll-stall detection (N3 3.6). A separate test binary (process): it stalls on purpose, and
 //! the stall count is process-wide.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Mutex;
 use std::time::Duration;

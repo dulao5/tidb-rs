@@ -4157,6 +4157,7 @@ dependencies = [
  "tidb-privilege",
  "tidb-runtime",
  "tidb-sessionctx",
+ "tidb-sessiontxn",
  "tidb-statistics",
  "tidb-store",
  "tidb-tablecodec",
@@ -4454,6 +4455,7 @@ dependencies = [
  "tidb-privilege",
  "tidb-runtime",
  "tidb-sessionctx",
+ "tidb-sessiontxn",
  "tidb-statistics",
  "tidb-store",
  "tidb-tablecodec",
@@ -4577,6 +4579,7 @@ name = "tidb-session"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "async-trait",
  "flate2",
  "futures",
  "parking_lot 0.12.5",
@@ -4632,6 +4635,7 @@ dependencies = [
  "tidb-runtime",
  "tidb-types",
  "tipb",
+ "tokio",
 ]
 
 [[package]]
@@ -4701,6 +4705,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "prost",
  "protobuf",
+ "serde",
  "serde_json",
  "tidb-base",
  "tidb-chunk",
@@ -4909,7 +4914,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/dulao5/client-rust.git?rev=2ee184df627cc48190401901cbc47ea07fd7d0e4#2ee184df627cc48190401901cbc47ea07fd7d0e4"
+source = "git+https://github.com/dulao5/client-rust.git?rev=6a3ac81761903f3aac1fec0aa907c9b3c85e55ed#6a3ac81761903f3aac1fec0aa907c9b3c85e55ed"
 dependencies = [
  "async-recursion",
  "async-trait",

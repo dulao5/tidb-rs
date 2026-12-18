@@ -2208,7 +2208,7 @@ impl TableName {
     }
 
     /// `TableName.Restore`.
-    // go: TableName.Restore L2 (TABLESAMPLE returns Err)
+    // go: TableName.Restore L1
     pub fn restore(&self, out: &mut String) -> R {
         self.restore_name(out);
         self.restore_partitions(out);
@@ -2217,7 +2217,11 @@ impl TableName {
             out.push(' ');
             a.restore(out)?;
         }
-        unported_if(&self.table_sample, "tablesample")
+        if let Some(ts) = &self.table_sample {
+            out.push(' ');
+            ts.restore(out)?;
+        }
+        Ok(())
     }
 
     /// The `*TableName` branch of `TableSource.Restore`.
@@ -2234,7 +2238,41 @@ impl TableName {
             a.restore(out)?;
         }
         self.restore_index_hints(out)?;
-        unported_if(&self.table_sample, "tablesample")
+        if let Some(ts) = &self.table_sample {
+            out.push(' ');
+            ts.restore(out)?;
+        }
+        Ok(())
+    }
+}
+
+impl TableSample {
+    // go: TableSample.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("TABLESAMPLE ");
+        match self.sample_method {
+            SampleMethodType::Bernoulli => out.push_str("BERNOULLI "),
+            SampleMethodType::System => out.push_str("SYSTEM "),
+            SampleMethodType::TiDBRegion => out.push_str("REGION "),
+            SampleMethodType::None => {}
+        }
+        out.push('(');
+        if let Some(e) = &self.expr {
+            e.restore(out)?;
+        }
+        match self.sample_clause_unit {
+            SampleClauseUnitType::Default => {}
+            SampleClauseUnitType::Percent => out.push_str(" PERCENT"),
+            SampleClauseUnitType::Row => out.push_str(" ROWS"),
+        }
+        out.push(')');
+        if let Some(seed) = &self.repeatable_seed {
+            out.push_str(" REPEATABLE");
+            out.push('(');
+            seed.restore(out)?;
+            out.push(')');
+        }
+        Ok(())
     }
 }
 

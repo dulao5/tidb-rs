@@ -25,13 +25,14 @@ use tidb_base::kv;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalApply, PhysicalHashAgg,
-    PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexMergeJoin, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalMaxOneRow, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
-    PhysicalShow, PhysicalShuffle, PhysicalShuffleReceiverStub, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalUnionAll,
-    PhysicalWindow, set_mpp_or_batch_cop_for_table_scan,
+    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalApply, PhysicalExpand,
+    PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexMergeReader,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalMaxOneRow, PhysicalMergeJoin,
+    PhysicalProjection, PhysicalSelection, PhysicalShow, PhysicalShuffle,
+    PhysicalShuffleReceiverStub, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN, PhysicalUnionAll, PhysicalWindow,
+    set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -103,6 +104,24 @@ impl PhysicalSelection {
         self.base = new_base_physical_plan(ctx, TypeSel, qb_offset);
         self.base.set_children_req_props(props);
         self.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalExpand {
+    /// Init only assigns type and context.
+    // go: pkg/planner/core/physical_plans.go PhysicalExpand.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalExpand {
+        self.sp.base =
+            new_base_physical_plan(ctx, crate::logicalop::logical_expand::TYPE_EXPAND, offset);
+        self.sp.base.set_children_req_props(props);
+        self.sp.base.plan.set_stats(stats);
         self
     }
 }
@@ -412,6 +431,24 @@ impl PhysicalTableDual {
     ) -> PhysicalTableDual {
         self.sp.base = new_base_physical_plan(ctx, TypeDual, offset);
         self.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl crate::core::physical_plans::PhysicalTableSample {
+    /// Init initializes PhysicalTableSample.
+    // go: PhysicalTableSample.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        offset: isize,
+    ) -> crate::core::physical_plans::PhysicalTableSample {
+        self.sp.base =
+            new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeTableSample, offset);
+        self.sp.base.plan.set_stats(Some(Arc::new(StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
         self
     }
 }

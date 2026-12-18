@@ -885,6 +885,10 @@ impl FunctionClass for SleepFunctionClass {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "KNOWN HAZARD: SLEEP() goes through run_sleep_blocking, wrapped in block_in_place only under the steal topology; under --runtime-topology no-steal (current-thread workers) it blocks the worker and stalls other connections (tidb-rs#1270)"
+)]
 /// `doSleep` (Go `pkg/expression/builtin_miscellaneous_vec.go`).
 ///
 /// Sleeps for `secs` seconds while polling `vars.handle_sleep_kill()` every 10ms.
@@ -916,6 +920,32 @@ fn do_sleep(secs: f64, vars: &dyn ExprSessionVars) -> bool {
     })
 }
 
+/// Validates one `SLEEP(secs)` argument according to Go `builtinSleepSig.{evalInt,vecEvalInt}`.
+///
+/// Returns:
+/// - `Ok(None)` when `val` is `NULL` or `< 0.0` and `err_ctx` handled it as a warning (output `0`),
+/// - `Ok(Some(secs))` when `val` is `>= 0.0` (`<= f64::MAX / 1e9`) or `NaN` (matching Go's
+///   `isNull || val < 0`, which passes `NaN` to `doSleep` -> returns `0` with no warning),
+/// - `Err(...)` when strict mode rejects `NULL`/`< 0.0` or `val > f64::MAX / 1e9`.
+// glue: shared SLEEP argument validator for sync builtin and async executor path (#1270)
+pub fn validate_sleep_arg(ctx: &dyn EvalContext, val: Option<f64>) -> Result<Option<f64>, Error> {
+    let ec = err_ctx(ctx);
+    // Match Go's `isNull || val < 0`: `NaN < 0` is false, so `NaN` passes through to
+    // `do_sleep`/`async_do_sleep` (which returns `0` immediately without warning).
+    let Some(secs) = val.filter(|&v| v >= 0.0 || v.is_nan()) else {
+        ec.handle_error_with_alias(
+            errBadNull.clone(),
+            errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]),
+            errIncorrectArgs.fast_gen_by_args(vec![Arg::from("sleep")]),
+        )?;
+        return Ok(None);
+    };
+    if secs > f64::MAX / 1e9 {
+        return Err(errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]));
+    }
+    Ok(Some(secs))
+}
+
 /// `builtinSleepSig` (`ScalarFuncSig_Sleep` = 4551 via `distsql_builtin`, `pb_code = 0` from `getFunction`).
 // go: builtinSleepSig.evalInt L1
 // go: builtinSleepSig.Clone L2 (BuiltinFunc::clone_from_base)
@@ -929,19 +959,9 @@ pub fn sleep_eval(
 ) -> Result<Option<i64>, Error> {
     let vars = SessionVarsPropReader.get_session_vars(ctx)?;
     let val = args.real(ctx, 0)?;
-    let ec = err_ctx(ctx);
-    if val.is_none_or(|v| v < 0.0) {
-        ec.handle_error_with_alias(
-            errBadNull.clone(),
-            errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]),
-            errIncorrectArgs.fast_gen_by_args(vec![Arg::from("sleep")]),
-        )?;
+    let Some(secs) = validate_sleep_arg(ctx, val)? else {
         return Ok(Some(0));
-    }
-    let secs = val.unwrap();
-    if secs > f64::MAX / 1e9 {
-        return Err(errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]));
-    }
+    };
     if do_sleep(secs, vars.as_ref()) {
         return Ok(Some(1));
     }
@@ -965,22 +985,12 @@ fn sleep_vec_eval_int(
     eval_arg(0, &mut buf)?;
     result.resize_int64(n, false);
     let i64s = result.int64s_mut();
-    let ec = err_ctx(ctx);
     for i in 0..n {
-        let is_null = buf.is_null(i);
-        let val = buf.get_float64(i);
-        if is_null || val < 0.0 {
-            ec.handle_error_with_alias(
-                errBadNull.clone(),
-                errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]),
-                errIncorrectArgs.fast_gen_by_args(vec![Arg::from("sleep")]),
-            )?;
+        let arg_val = (!buf.is_null(i)).then(|| buf.get_float64(i));
+        let Some(secs) = validate_sleep_arg(ctx, arg_val)? else {
             continue;
-        }
-        if val > f64::MAX / 1e9 {
-            return Err(errIncorrectArgs.gen_with_stack_by_args(vec![Arg::from("sleep")]));
-        }
-        if do_sleep(val, vars.as_ref()) {
+        };
+        if do_sleep(secs, vars.as_ref()) {
             for slot in &mut i64s[i..n] {
                 *slot = 1i64.into();
             }

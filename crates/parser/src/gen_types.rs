@@ -164,15 +164,6 @@ impl FromNode for InsertStmt { fn from_node(n: Node) -> Self { InsertStmt(Some(B
 /// Go: ast.AlterOrderItem
 #[derive(Debug, Default)] pub struct AlterOrderItem(pub Option<Box<Node>>);
 impl FromNode for AlterOrderItem { fn from_node(n: Node) -> Self { AlterOrderItem(Some(Box::new(n))) } }
-/// Go: ast.TableSample
-#[derive(Debug, Default)] pub struct TableSample(pub Option<Box<Node>>);
-impl FromNode for TableSample { fn from_node(n: Node) -> Self { TableSample(Some(Box::new(n))) } }
-/// Go: ast.SampleMethodType
-#[derive(Debug, Default)] pub struct SampleMethodType(pub Option<Box<Node>>);
-impl FromNode for SampleMethodType { fn from_node(n: Node) -> Self { SampleMethodType(Some(Box::new(n))) } }
-/// Go: ast.SampleClauseUnitType
-#[derive(Debug, Default)] pub struct SampleClauseUnitType(pub Option<Box<Node>>);
-impl FromNode for SampleClauseUnitType { fn from_node(n: Node) -> Self { SampleClauseUnitType(Some(Box::new(n))) } }
 /// Go: ast.SelectIntoOption
 #[derive(Debug, Default)] pub struct SelectIntoOption(pub Option<Box<Node>>);
 impl FromNode for SelectIntoOption { fn from_node(n: Node) -> Self { SelectIntoOption(Some(Box::new(n))) } }

@@ -95,7 +95,8 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::IndexLookUpReader
         | PhysicalKind::IndexMergeReader
         | PhysicalKind::IndexScan
-        | PhysicalKind::LocalIndexLookUp => true,
+        | PhysicalKind::LocalIndexLookUp
+        | PhysicalKind::TableSample => true,
         PhysicalKind::TableDual
         | PhysicalKind::Simple
         | PhysicalKind::Set
@@ -156,6 +157,7 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::MaxOneRow
         | PhysicalKind::UnionAll
         | PhysicalKind::Window
+        | PhysicalKind::Expand
         | PhysicalKind::Shuffle => plan
             .children()
             .iter()

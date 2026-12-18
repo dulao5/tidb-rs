@@ -53,6 +53,8 @@ pub mod plan_to_pb;
 pub mod planbuilder;
 pub mod point_get_plan;
 pub mod preprocess;
+#[cfg(test)]
+mod preprocess_stale_read_tests;
 pub mod property_cols_prune;
 pub mod recheck_cte;
 pub mod resolve;
@@ -76,6 +78,7 @@ pub mod rule_outer_to_inner_join;
 pub mod rule_partition_processor;
 pub mod rule_predicate_push_down;
 pub mod rule_predicate_simplification;
+pub mod rule_resolve_grouping_expand;
 pub mod rule_result_reorder;
 pub mod rule_semi_join_rewrite;
 pub mod rule_topn_push_down;
