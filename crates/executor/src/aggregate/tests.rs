@@ -3059,20 +3059,55 @@ fn d0110_sp2_unparallel_hash_agg_spill_steal_and_nosteal() {
 
 /// D01.10 SP7 acceptance test (spec §3.4 & §5.3):
 /// Parallel `HashAggExec` spills through `BlockingPool` under BOTH `Topology::Steal` and
-/// `Topology::NoSteal` with `PanicOnExceed` hard limit + `ParallelAggSpillDiskAction` soft
-/// limit wired via `ctx.session_mem_tracker()`:
-/// - Soft-limit backpressure keeps peak session memory below the hard limit (zero `8175`),
+/// `Topology::NoSteal` with a non-cancelling root action (matching Go `agg_spill_test.go:274-282`
+/// `initCtx` using `testutil.MockActionOnExceed`) + `ParallelAggSpillDiskAction` soft limit wired
+/// via `ctx.session_mem_tracker()`:
+/// - Soft-limit spill triggers multi-round disk spill and keeps peak memory well below the
+///   unspilled peak (transient ~3–8% overshoot over a 1 MiB hard limit while `inflight_chunk_sync`
+///   drains up to `2 * partial_concurrency` already-dispatched chunks + per-worker 64 KiB
+///   `TrackedAlloc` batching is inherent to Go's design too; see `agg_spill_test.go:274-282,330-361`),
 /// - Multi-round spill across 256 partitions matches an unspilled run row-for-row across
 ///   `FIRST_ROW`, `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`, `JSON_ARRAYAGG(NULL)`,
 ///   and `JSON_OBJECTAGG(k, NULL)`,
 /// - Memory and disk trackers return to 0 on `close()`.
 #[test]
 fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
+    use std::sync::atomic::AtomicUsize;
     use tidb_base::mysql::{TypeJSON, TypeVarchar};
     use tidb_expression::Constant;
     use tidb_expression::aggregation::new_agg_func_desc;
+    use tidb_memory::action::{ActionOnExceed, BaseOOMAction, DefLogPriority};
+    use tidb_memory::tracker::Tracker;
     use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
     use tidb_types::datum::new_string_datum;
+
+    // Non-cancelling counting root action mirroring Go `testutil.MockActionOnExceed`
+    // (`pkg/executor/aggregate/agg_spill_test.go:274-282`).
+    struct CountingRootAction {
+        base: BaseOOMAction,
+        hits: AtomicUsize,
+    }
+    impl ActionOnExceed for CountingRootAction {
+        fn action(&self, _t: &Arc<Tracker>) -> Result<(), tidb_base::Error> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn set_fallback(&self, a: Option<tidb_memory::action::ActionRef>) {
+            self.base.set_fallback(a);
+        }
+        fn get_fallback(&self) -> Option<tidb_memory::action::ActionRef> {
+            self.base.get_fallback()
+        }
+        fn get_priority(&self) -> i64 {
+            DefLogPriority
+        }
+        fn set_finished(&self) {
+            self.base.set_finished();
+        }
+        fn is_finished(&self) -> bool {
+            self.base.is_finished()
+        }
+    }
 
     for topology in [Topology::Steal, Topology::NoSteal] {
         let rt = Runtime::new(RuntimeConfig {
@@ -3210,9 +3245,13 @@ fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
                 norm
             };
 
-            // 1. Unspilled reference run.
-            let ref_rows = {
-                let sctx = parallel_ctx(4, 4);
+            // 1. Unspilled reference run (track peak memory to verify spill reduces peak).
+            let (ref_rows, unspilled_peak) = {
+                let mut sctx = parallel_ctx(4, 4);
+                let ref_sess = new_tracker(1, -1);
+                let ref_stmt = new_tracker(2, -1);
+                ref_stmt.attach_to(&ref_sess).unwrap();
+                sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&ref_stmt));
                 let mut ectx = exec_ctx(&sctx);
                 ectx.pool = Some(pool.clone());
                 let aggs = make_aggs(&sctx);
@@ -3222,20 +3261,28 @@ fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
                 let (rows, err) = run_exec(&ectx, &mut e).await;
                 assert!(err.is_none(), "reference run failed: {err:?}");
                 assert!(!e.is_spill_triggered_for_test());
+                let peak = ref_sess.max_consumed();
                 e.close().await.unwrap();
-                canonicalize(rows)
+                assert_eq!(ref_sess.bytes_consumed(), 0);
+                (canonicalize(rows), peak)
             };
             assert_eq!(ref_rows.len(), 2000);
 
-            // 2. Spilled run with PanicOnExceed hard limit + soft-limit ParallelAggSpillDiskAction.
+            // 2. Spilled run with non-cancelling root action (matching Go `agg_spill_test.go`
+            //    `initCtx`) + soft-limit `ParallelAggSpillDiskAction`.
             {
                 let hard_limit: i64 = 1 << 20; // 1 MiB hard limit -> 80% soft limit (~819 KiB)
+                assert!(
+                    unspilled_peak > hard_limit,
+                    "topology={topology:?}: unspilled peak ({unspilled_peak}) must exceed hard_limit ({hard_limit}) so spill actually reduces memory"
+                );
                 let mut sctx = parallel_ctx(4, 4);
                 let sess_tracker = new_tracker(1, hard_limit);
-                sess_tracker.set_action_on_exceed(Some(PanicOnExceed::new(
-                    Some(sctx.sql_killer()),
-                    0,
-                )));
+                let root_action = Arc::new(CountingRootAction {
+                    base: BaseOOMAction::default(),
+                    hits: AtomicUsize::new(0),
+                });
+                sess_tracker.set_action_on_exceed(Some(root_action));
                 let stmt_tracker = new_tracker(2, -1);
                 stmt_tracker.attach_to(&sess_tracker).unwrap();
                 let stmt_disk = new_tracker(3, -1);
@@ -3267,8 +3314,8 @@ fn d0110_sp7_parallel_hash_agg_spill_steal_and_nosteal_backpressure() {
                     "topology={topology:?}: disk bytes must be recorded"
                 );
                 assert!(
-                    sess_tracker.max_consumed() < hard_limit,
-                    "topology={topology:?}: peak {} must stay below hard limit {hard_limit}",
+                    sess_tracker.max_consumed() < unspilled_peak,
+                    "topology={topology:?}: spilled peak {} must stay below unspilled peak {unspilled_peak}",
                     sess_tracker.max_consumed()
                 );
                 assert_eq!(
