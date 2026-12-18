@@ -205,6 +205,12 @@ pub struct SessCtx {
     /// uncorrelated subquery evaluated via `EvalSubqueryFirstRow` accesses TiKV, ensuring the
     /// subquery and outer statement share the same snapshot timestamp. Cleared after compile.
     pub(crate) subquery_read_ts: Option<SubqueryReadTsSnapshot>,
+    /// The stale read processor inputs the session evaluated for the statement it compiles
+    /// next (D05.4 stale read spec §2.7); `Compile`'s `Preprocess` takes them.
+    pub(crate) stale_read_inputs: tidb_sessiontxn::staleread::StaleReadInputs,
+    /// The plan cache's step 4 `Preprocess` of the `EXECUTE` being compiled and its stale read
+    /// inputs (`PlanCacheStaleRead`, D05.4 stale read spec §2.7); `None` outside a compile.
+    pub(crate) plan_cache_stale_read: Option<tidb_planner::core::plan_cache::PlanCacheStaleReadRef>,
     /// Per-compile async subquery evaluation trampoline (`#1270`). Active during the async
     /// compile/prepare loops in `Session` so uncorrelated subqueries execute natively via
     /// `.await` on both `steal` and `no-steal` topologies without blocking worker threads.
@@ -375,6 +381,18 @@ pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
 ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
+    load_stmt_tables_into(sctx, stmt, Vec::new())
+}
+
+/// [`load_stmt_tables`] into `targets` instead of the session's (and the live domain's)
+/// InfoSchema when `targets` is not empty: the InfoSchemas at a stale read ts (D05.4 stale
+/// read spec §2.7).
+// glue: the table loads before planning (D06.3 spec §11.2)
+pub fn load_stmt_tables_into(
+    sctx: &SessCtx,
+    stmt: &ast::Stmt,
+    targets: Vec<InfoSchemaRef>,
+) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
     let parse_opts = sctx.vars.parse_options(false);
     let is_show_stmt = |s: &ast::Stmt| match s {
         ast::Stmt::Show(_) => true,
@@ -444,10 +462,12 @@ pub fn load_stmt_tables(
             (!schema.is_empty()).then_some((schema, table))
         })
         .collect();
+    let stale_targets = !targets.is_empty();
     let is = sctx.get_info_schema();
     // For `ast::Stmt::Execute`, only warm `is` (including `CachedSnapshot` / post-reload schemas);
     // live-domain version skew on prepared statements is warmed lazily by `handle_sieve_miss_retry`.
-    let live_domain_is = if sctx.external_read.used_cached_snapshot_schema
+    let live_domain_is = if stale_targets
+        || sctx.external_read.used_cached_snapshot_schema
         || matches!(stmt, ast::Stmt::Execute(_))
     {
         None
@@ -457,22 +477,14 @@ pub fn load_stmt_tables(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
+    let mut load_targets = if stale_targets { targets } else { vec![is] };
+    load_targets.extend(live_domain_is);
     let pm = sctx.privilege_manager.clone();
     let active_roles = sctx.vars.active_roles.clone();
     async move {
-        load_tables(
-            is,
-            &names,
-            &default_db,
-            &parse_opts,
-            pm.as_deref(),
-            &active_roles,
-            is_show,
-        )
-        .await?;
-        if let Some(live) = live_domain_is {
+        for is in load_targets {
             load_tables(
-                live,
+                is,
                 &names,
                 &default_db,
                 &parse_opts,
@@ -1942,11 +1954,211 @@ impl StaleReadCtx for SessCtx {
     }
 }
 
+/// The AST of a prepared statement, taken out of its shared cache entry while the session
+/// evaluates the stale read inputs over it (the entry's lock cannot be held across the
+/// evaluation's awaits). The nodes stay where they are (the statement is boxed): the
+/// processor checks the prefetched values by node address. Put back when dropped, also when
+/// the evaluation is cancelled. Nothing else reads the entry meanwhile: the prepared
+/// statements are the session's, and the session runs one statement at a time.
+// glue: D05.4 stale read spec §2.7 (the prefetch over a prepared statement's AST)
+pub(crate) struct TakenPreparedAst {
+    prepared: tidb_planner::core::plan_cache_utils::PlanCacheStmtRef,
+    stmt: Option<Box<ast::Stmt>>,
+}
+
+impl TakenPreparedAst {
+    // glue: take the prepared AST out of the cache entry
+    pub(crate) fn take(prepared: &tidb_planner::core::plan_cache_utils::PlanCacheStmtRef) -> Self {
+        let placeholder = Box::new(ast::Stmt::Commit(Box::default()));
+        let stmt = std::mem::replace(&mut prepared.lock().prepared_ast.stmt, placeholder);
+        TakenPreparedAst {
+            prepared: Arc::clone(prepared),
+            stmt: Some(stmt),
+        }
+    }
+
+    // glue: the taken AST
+    pub(crate) fn stmt(&self) -> &ast::Stmt {
+        self.stmt
+            .as_deref()
+            .expect("taken prepared AST present until dropped")
+    }
+}
+
+impl Drop for TakenPreparedAst {
+    // glue: put the prepared AST back
+    fn drop(&mut self) {
+        if let Some(stmt) = self.stmt.take() {
+            self.prepared.lock().prepared_ast.stmt = stmt;
+        }
+    }
+}
+
 impl SessionCore {
     /// The session variables.
     // glue: accessor (Go session.GetSessionVars)
     pub fn vars(&self) -> &SessionVars {
         &self.sctx.vars
+    }
+
+    /// The context of the stale read processor's PD / TiKV reads: the oracle's
+    /// ([`SessionCtx::get_oracle`]), which the kill signal cancels and whose waits the
+    /// statement's execution details count.
+    // glue: Go's ctx of the processor's calls (M-GOCTX)
+    fn stale_read_kv_ctx(&self) -> tidb_kv::Context {
+        tidb_kv::Context::background()
+            .with_kill_cancel(self.sctx.kill_cancel.clone())
+            .with_exec_details(Arc::clone(&self.sctx.kv_exec_details))
+    }
+
+    /// The stale read processor inputs of the `Preprocess` run over `stmt` (D05.4 stale read
+    /// spec §2.7): the processor calls the walk makes
+    /// ([`tidb_planner::core::preprocess::stale_read_call_sites`], on `stmt`'s own nodes),
+    /// evaluated where Go evaluates them
+    /// ([`tidb_sessiontxn::staleread::prefetch_stale_read_inputs`]); an `EXECUTE`'s prepared
+    /// evaluator that refers to an `AS OF` reads it in the prepared AST. The statement's
+    /// tables are then loaded into each InfoSchema at a stale read ts, which the planner reads
+    /// synchronously (D06.3 spec §11.2).
+    // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
+    pub(crate) async fn prefetch_stale_read_for_preprocess(
+        &mut self,
+        stmt: &ast::Stmt,
+    ) -> Result<tidb_sessiontxn::staleread::StaleReadInputs, Error> {
+        use tidb_planner::core::preprocess::{
+            StaleReadCallSites, prepared_stale_read_as_of, stale_read_call_sites,
+        };
+        use tidb_sessiontxn::staleread::{
+            ProcessorCalls, StalenessTSEvaluator, prefetch_stale_read_inputs,
+        };
+        let ctx = self.stale_read_kv_ctx();
+        let inputs = match stale_read_call_sites(&self.sctx.vars, stmt) {
+            StaleReadCallSites::SelectTables(tables) => {
+                if tables.is_empty() {
+                    return Ok(Default::default());
+                }
+                prefetch_stale_read_inputs(
+                    &ctx,
+                    &mut self.sctx,
+                    ProcessorCalls::SelectTables(tables),
+                )
+                .await
+            }
+            StaleReadCallSites::ExecutePrepared(prepared) => {
+                let evaluator = prepared.lock().snapshot_ts_evaluator.clone();
+                if let Some(StalenessTSEvaluator::AsOf { table_ordinal }) = evaluator {
+                    let taken = TakenPreparedAst::take(&prepared);
+                    let as_of =
+                        prepared_stale_read_as_of(&self.sctx.vars, taken.stmt(), table_ordinal);
+                    prefetch_stale_read_inputs(
+                        &ctx,
+                        &mut self.sctx,
+                        ProcessorCalls::ExecutePrepared { evaluator, as_of },
+                    )
+                    .await
+                } else {
+                    prefetch_stale_read_inputs(
+                        &ctx,
+                        &mut self.sctx,
+                        ProcessorCalls::ExecutePrepared {
+                            evaluator,
+                            as_of: None,
+                        },
+                    )
+                    .await
+                }
+            }
+        };
+        if let Some(load) = self.load_stale_read_tables(stmt, &inputs) {
+            load.await?;
+        }
+        Ok(inputs)
+    }
+
+    /// The plan cache's step 4 asked for its stale read inputs
+    /// ([`tidb_planner::core::plan_cache::is_plan_cache_needs_stale_read_inputs`]): they are
+    /// evaluated over the prepared AST of `execute` (the nodes that `Preprocess` walks) and
+    /// handed to the statement's [`tidb_planner::core::plan_cache::PlanCacheStaleRead`].
+    // glue: D05.4 stale read spec §2.7 (the prefetch of the plan cache's Preprocess)
+    async fn prefetch_plan_cache_stale_read(&mut self, execute: &ast::Stmt) -> Result<(), Error> {
+        use tidb_planner::core::preprocess::{StaleReadCallSites, stale_read_call_sites};
+        use tidb_sessiontxn::staleread::{ProcessorCalls, prefetch_stale_read_inputs};
+        let internal = |msg: &'static str| ErrInternal.gen_with_stack(msg, vec![]);
+        let (ast::Stmt::Execute(exec_stmt), Some(slot)) =
+            (execute, self.sctx.plan_cache_stale_read.clone())
+        else {
+            return Err(internal(
+                "stale read: the plan cache asked for inputs outside an EXECUTE compile",
+            ));
+        };
+        let prepared = get_prepared_stmt(exec_stmt, &self.sctx.vars)?;
+        let ctx = self.stale_read_kv_ctx();
+        let inputs = {
+            let taken = TakenPreparedAst::take(&prepared);
+            let StaleReadCallSites::SelectTables(tables) =
+                stale_read_call_sites(&self.sctx.vars, taken.stmt())
+            else {
+                return Err(internal("stale read: a prepared statement is an EXECUTE"));
+            };
+            prefetch_stale_read_inputs(&ctx, &mut self.sctx, ProcessorCalls::SelectTables(tables))
+                .await
+        };
+        if let Some(load) = self.load_stale_read_tables(execute, &inputs) {
+            load.await?;
+        }
+        slot.lock().inputs = Some(inputs);
+        Ok(())
+    }
+
+    /// Loads the tables of `stmt` into each InfoSchema of `inputs` (the InfoSchemas at the
+    /// stale read ts the processor may select), as [`load_stmt_tables`] does for the
+    /// session's InfoSchema.
+    // glue: the table loads before planning (D06.3 spec §11.2) for a stale read's InfoSchema
+    fn load_stale_read_tables(
+        &self,
+        stmt: &ast::Stmt,
+        inputs: &tidb_sessiontxn::staleread::StaleReadInputs,
+    ) -> Option<impl std::future::Future<Output = Result<(), Error>> + Send + use<>> {
+        let targets: Vec<InfoSchemaRef> = inputs.info_schemas().map(Arc::clone).collect();
+        (!targets.is_empty()).then(|| load_stmt_tables_into(&self.sctx, stmt, targets))
+    }
+
+    /// The provider switch of `updateStateFromStaleReadProcessor` (Go, preprocess.go):
+    /// `txnManager.EnterNewTxn(EnterNewTxnWithReplaceProvider,
+    /// NewStalenessTxnContextProvider(sctx, ts, is))` then
+    /// `txnManager.OnStmtStart(GetCurrentStmt())`. With the InfoSchema given, the provider's
+    /// `OnInitialize` reads nothing, so the call completes at once; a pending call would be a
+    /// defect (an internal error), never a wait.
+    // go-part: pkg/planner/core/preprocess.go preprocessor.updateStateFromStaleReadProcessor (the transaction manager calls; the processor state is the planner's)
+    pub(crate) fn enter_new_txn_with_stale_read_provider_sync(
+        &mut self,
+        ts: u64,
+        is: InfoSchemaRef,
+        current_stmt: &ast::Stmt,
+    ) -> Result<(), Error> {
+        let new_txn_request = EnterNewTxnRequest {
+            tp: EnterNewTxnType::EnterNewTxnWithReplaceProvider,
+            provider: Some(Box::new(
+                tidb_sessiontxn::staleread::new_staleness_txn_context_provider(ts, Some(is)),
+            )),
+            txn_mode: String::new(),
+            causal_consistency_only: false,
+            stale_read_ts: 0,
+        };
+        match self
+            .txn_manager
+            .enter_new_txn(&mut self.sctx, new_txn_request)
+            .now_or_never()
+        {
+            Some(res) => res?,
+            None => {
+                return Err(ErrInternal.gen_with_stack(
+                    "stale read: the staleness provider's OnInitialize did not complete",
+                    vec![],
+                ));
+            }
+        }
+        self.txn_manager
+            .on_stmt_start(&mut self.sctx, Some(current_stmt))
     }
 
     /// `Txn(true)`: activates the transaction through the manager.
@@ -2593,6 +2805,26 @@ impl SessionContext for SessionCore {
     fn is_stmt_staleness(&self) -> bool {
         tidb_sessiontxn::staleread::is_stmt_staleness(&self.sctx)
     }
+    // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
+    fn prefetch_stale_read_inputs<'a>(
+        &'a mut self,
+        stmt: &'a ast::Stmt,
+    ) -> BoxFuture<'a, Result<tidb_sessiontxn::staleread::StaleReadInputs, Error>> {
+        async move { self.prefetch_stale_read_for_preprocess(stmt).await }.boxed()
+    }
+    // glue: D05.4 stale read spec §2.7 (the prefetched inputs of Compile's Preprocess)
+    fn take_stale_read_inputs(&mut self) -> tidb_sessiontxn::staleread::StaleReadInputs {
+        std::mem::take(&mut self.sctx.stale_read_inputs)
+    }
+    // glue: the transaction manager calls of preprocessor.updateStateFromStaleReadProcessor (D05.4 stale read spec §2.7 item 3)
+    fn enter_new_txn_with_stale_read_provider(
+        &mut self,
+        ts: u64,
+        is: InfoSchemaRef,
+        current_stmt: &ast::Stmt,
+    ) -> Result<(), Error> {
+        self.enter_new_txn_with_stale_read_provider_sync(ts, is, current_stmt)
+    }
     // glue: interface method sessionctx.Context.Txn (Txn(false).StartTS() when valid)
     fn txn_start_ts(&mut self) -> Result<Option<u64>, Error> {
         if self.sctx.txn.valid() {
@@ -2785,6 +3017,7 @@ impl SessionContext for SessionCore {
             domain_accessor,
             stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
             eval_subquery_first_row: None,
+            plan_cache_stale_read: self.sctx.plan_cache_stale_read.clone(),
         }
     }
     // glue: N2 lazy EvalSubqueryFirstRow hook builder (async trampoline, #1270)
@@ -3671,6 +3904,8 @@ impl Session {
                         tidb_execdetails::clientgo::AtomicExecDetails::default(),
                     ),
                     subquery_read_ts: None,
+                    stale_read_inputs: Default::default(),
+                    plan_cache_stale_read: None,
                     subquery_eval_state: None,
                 },
                 txn_manager: new_txn_manager(),
@@ -4343,8 +4578,10 @@ impl Session {
 
         // Write DML statements are still `Stmt::Unported` in the Rust AST (D02.2), so
         // `reset_context_of_stmt` would otherwise fail with `blocked-by:D02.2` before reaching
-        // `validate_statement_in_txn`. Enforce N11 D8 (1792) up front for unported write DML.
+        // `validate_statement_in_txn`. Enforce N11 D8 (1792) up front for unported write DML,
+        // after the staleness check, as below (D05.4 stale read spec §7.2 item 1).
         if matches!(stmt_node, ast::Stmt::Unported(_)) {
+            validate_statement_read_only_in_staleness(&self.core.sctx.vars, &stmt_node)?;
             validate_statement_in_txn(&self.core.sctx.vars, &stmt_node)?;
         }
 
@@ -4389,15 +4626,19 @@ impl Session {
             se: self,
             detach_mode: TrackerDetachMode::Full,
         };
-        if let Err(err) = validate_statement_in_txn(&guard.se.core.sctx.vars, &stmt_node) {
+        // Go's validateStatementInTxn (IMPORT INTO only, not in the Rust AST) comes before the
+        // staleness check; N11 D8's 1792 for writes and locking reads in a read-only
+        // transaction comes after it, so a stale read transaction reports Go's error (D05.4
+        // stale read spec §7.2 item 1, option A).
+        if let Err(err) =
+            validate_statement_read_only_in_staleness(&guard.se.core.sctx.vars, &stmt_node)
+        {
             if tidb_base::blocked::blocked_by(&err).is_some() {
                 guard.detach_mode = TrackerDetachMode::KeepKiller;
             }
             return Err(err);
         }
-        if let Err(err) =
-            validate_statement_read_only_in_staleness(&guard.se.core.sctx.vars, &stmt_node)
-        {
+        if let Err(err) = validate_statement_in_txn(&guard.se.core.sctx.vars, &stmt_node) {
             if tidb_base::blocked::blocked_by(&err).is_some() {
                 guard.detach_mode = TrackerDetachMode::KeepKiller;
             }
@@ -4511,6 +4752,16 @@ impl Session {
 
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
         load_stmt_tables(&self.core.sctx, &stmt_node).await?;
+        // The stale read processor's inputs of Compile's Preprocess, over the statement it
+        // walks; each compile below takes a copy (D05.4 stale read spec §2.7). An EXECUTE
+        // may also need the inputs of the plan cache's Preprocess (PlanCacheStaleRead).
+        let stale_read_inputs = self
+            .core
+            .prefetch_stale_read_for_preprocess(&stmt_node)
+            .await?;
+        self.core.sctx.plan_cache_stale_read = matches!(stmt_node, ast::Stmt::Execute(_))
+            .then(|| Arc::new(parking_lot::Mutex::new(Default::default())));
+        let mut plan_cache_stale_read_prefetched = false;
 
         // Transform abstract syntax tree to a physical plan(stored in executor.ExecStmt).
         let compiler = Compiler;
@@ -4537,7 +4788,7 @@ impl Session {
         // `@var` field types during expression rewriting, so any compile retry (lazy subquery
         // read-TS, SIEVE cache miss, external schema lag, TiFlash replan) must restore the
         // pre-compile `UserVars` snapshot before re-planning.
-        let user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+        let mut user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
         let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
             SubqueryEvalState::new_from_vars(&self.core.sctx.vars),
         ));
@@ -4557,6 +4808,7 @@ impl Session {
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
+            self.core.sctx.stale_read_inputs = stale_read_inputs.clone();
             let compile_res = {
                 let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema;
                 if self.core.sctx.external_read.used_cached_snapshot_schema {
@@ -4603,6 +4855,51 @@ impl Session {
                             }
                             Err(e) => break Err(e),
                         }
+                    }
+                    if !plan_cache_stale_read_prefetched
+                        && tidb_planner::core::plan_cache::is_plan_cache_needs_stale_read_inputs(
+                            &err,
+                        )
+                    {
+                        // The plan cache's Preprocess of the prepared statement needs stale
+                        // read inputs: evaluate them over the prepared AST and compile again
+                        // (PlanCacheStaleRead, D05.4 stale read spec §2.7), from the state
+                        // before the compile, like the retries below.
+                        plan_cache_stale_read_prefetched = true;
+                        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl()
+                        {
+                            mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+                        }
+                        {
+                            let sc = self.core.sctx.vars.stmt_ctx();
+                            let _ = sc.truncate_warnings(warn_count_before);
+                            let _ = sc
+                                .extra_warn_handler
+                                .truncate_warnings(extra_warn_count_before);
+                        }
+                        self.core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
+                        self.core.sctx.vars.duration_preprocess_sub_query =
+                            duration_preprocess_sub_query_before;
+                        self.core
+                            .sctx
+                            .vars
+                            .state
+                            .user_vars
+                            .copy_from(&user_vars_before);
+                        self.core.reset_plan_ctx();
+                        if let Err(e) = self
+                            .core
+                            .prefetch_plan_cache_stale_read(&returned_stmt)
+                            .await
+                        {
+                            break Err(e);
+                        }
+                        // The prefetch evaluated the prepared statement's `AS OF` once (Go
+                        // evaluates it in step 4's Preprocess, once): later compile retries
+                        // restore the user variables of after it, keeping its assignments.
+                        user_vars_before = self.core.sctx.vars.state.user_vars.deep_copy();
+                        pending_stmt = Some(returned_stmt);
+                        continue;
                     }
                     if let Some(sub_res) = handle_subquery_async_eval_retry(
                         &mut self.core,
@@ -4756,6 +5053,8 @@ impl Session {
         self.core.sctx.subquery_read_ts = None;
         self.core.sctx.vars.state.stats_load_async_wait = false;
         self.core.sctx.vars.state.stats_load_waited_items = None;
+        self.core.sctx.stale_read_inputs = Default::default();
+        self.core.sctx.plan_cache_stale_read = None;
         self.core.sctx.subquery_eval_state = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
@@ -5041,7 +5340,7 @@ impl Session {
             } else {
                 new_prepare_exec_bytes(sql.to_vec(), false).with_name(name)
             };
-            let res = prepare_exec.next(core);
+            let res = prepare_exec.next(core).await;
             let Err(err) = res else {
                 break (prepare_exec, res);
             };
@@ -5479,14 +5778,13 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
     Ok(())
 }
 
-/// `validateStatementReadOnlyInStaleness`: only reached in a stale-read transaction or with
-/// `tx_read_ts` / external ts; a SELECT there needs `planner.IsReadOnly` (D02.2). The VS1
-/// router keeps `tx_read_ts` on the PoC and, when this stub blocks a statement, never lets the
-/// PoC read tables under any of these states (`Router::stale_read_state`).
-// glue: stub of session.validateStatementReadOnlyInStaleness, blocked-by:D05.4 (stale read transactions, part 2)
-fn validate_statement_read_only_in_staleness(
+/// `validateStatementReadOnlyInStaleness`. The Rust AST has no node for some statements
+/// (D02.2): they are told apart by their grammar rule ([`ast::Node::kind`]), `DO` and
+/// `SPLIT REGION` among them; `SetOprSelectList` is never a statement of the Rust AST.
+// go: session.validateStatementReadOnlyInStaleness L1
+pub(crate) fn validate_statement_read_only_in_staleness(
     vars: &SessionVars,
-    node: &ast::Stmt,
+    stmt_node: &ast::Stmt,
 ) -> Result<(), Error> {
     let peak = vars
         .state
@@ -5498,8 +5796,53 @@ fn validate_statement_read_only_in_staleness(
     {
         return Ok(());
     }
-    let _ = node;
-    Err(blocked("D05.4", "statements in stale read transactions"))
+    let err_msg = "only support read-only statement during read-only staleness transactions";
+    match stmt_node {
+        ast::Stmt::Select(v) => {
+            // select lock statement needs start a transaction which will be conflict to stale read,
+            // we forbid select lock statement in stale read for now.
+            if v.lock_info.is_some() {
+                return Err(tidb_base::errors::new(
+                    "select lock hasn't been supported in stale read yet",
+                ));
+            }
+            if !tidb_planner::optimize::is_read_only(stmt_node, vars)? {
+                return Err(tidb_base::errors::new(err_msg));
+            }
+            return Ok(());
+        }
+        ast::Stmt::Explain(_)
+        | ast::Stmt::Show(_)
+        | ast::Stmt::SetOpr(_)
+        | ast::Stmt::Execute(_) => {
+            if !tidb_planner::optimize::is_read_only(stmt_node, vars)? {
+                return Err(tidb_base::errors::new(err_msg));
+            }
+            return Ok(());
+        }
+        ast::Stmt::Unported(n) => match n.kind.split('#').next().unwrap_or("") {
+            "SplitRegionStmt" => return Ok(()),
+            // ast.IsReadOnly(*ast.DoStmt) is true.
+            "DoStmt" => return Ok(()),
+            // covered DeleteStmt/InsertStmt/UpdateStmt/CallStmt/LoadDataStmt: the other
+            // ast.DMLNode statements.
+            "InsertIntoStmt"
+            | "ReplaceIntoStmt"
+            | "UpdateStmt"
+            | "UpdateStmtNoWith"
+            | "DeleteFromStmt"
+            | "DeleteWithoutUsingStmt"
+            | "DeleteWithUsingStmt"
+            | "LoadDataStmt"
+            | "ImportIntoStmt"
+            | "CallStmt"
+            | "NonTransactionalDMLStmt"
+            | "DistributeTableStmt" => return Err(tidb_base::errors::new(err_msg)),
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `runStmt`: executes the compiled statement; a statement with rows stays in the session

@@ -914,7 +914,7 @@ impl ExecStmt {
             r
         } else if let Some(set_exec) = e.as_set_mut() {
             let start = Instant::now();
-            let r = set_exec.next_with_sctx(sctx, &mut chk);
+            let r = set_exec.next_with_sctx(sctx, &mut chk).await;
             self.phase_next_durations[0] += start.elapsed();
             r
         } else if let Some(prep_exec) = e.as_prepare_mut() {
@@ -925,7 +925,7 @@ impl ExecStmt {
             ctx.take();
             prep_exec.base_mut().stats.release_stmt_ctx();
             let start = Instant::now();
-            let r = prep_exec.next(sctx);
+            let r = prep_exec.next(sctx).await;
             self.phase_next_durations[0] += start.elapsed();
             r
         } else if let Some(dealloc_exec) = e.as_deallocate_mut() {

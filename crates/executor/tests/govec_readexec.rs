@@ -501,6 +501,7 @@ impl SessionContext for ReplaySession {
             domain_accessor: None,
             stats_handle: None,
             eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
         }
     }
 }

@@ -76,6 +76,10 @@ pub struct PlanCtx<'s> {
     /// optimization and returns its first row (or `None` if empty). Injected by the executor
     /// layer (`N0` interface inversion); `None` stops at a D09.6 boundary.
     pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
+    /// The stale read inputs of the plan cache's second `Preprocess` of a prepared statement
+    /// ([`crate::core::plan_cache::PlanCacheStaleRead`]; `None`: the caller does not
+    /// evaluate them, a stale read there is an internal error).
+    pub plan_cache_stale_read: Option<crate::core::plan_cache::PlanCacheStaleReadRef>,
     /// `(visit_infos, definer_visit_infos)` captured from the winning `PlanBuilder` round so
     /// prepared plan-cache rebuilds refresh both `PlanCacheStmt` and `PlanCacheValue` after
     /// schema changes (e.g. `CREATE OR REPLACE VIEW`).
@@ -140,6 +144,10 @@ pub struct SessionPlanCtx {
     /// `EvalSubqueryFirstRow`: evaluates an uncorrelated subquery physical plan during
     /// optimization and returns its first row (or `None` if empty).
     pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
+    /// The stale read inputs of the plan cache's second `Preprocess` of a prepared statement
+    /// ([`crate::core::plan_cache::PlanCacheStaleRead`]; `None`: not evaluated by the
+    /// caller, a stale read there is an internal error).
+    pub plan_cache_stale_read: Option<crate::core::plan_cache::PlanCacheStaleReadRef>,
 }
 
 impl SessionPlanCtx {
@@ -158,6 +166,7 @@ impl SessionPlanCtx {
         ctx.domain_accessor = self.domain_accessor.as_ref().map(Arc::clone);
         ctx.stats_handle = self.stats_handle.as_ref().map(Arc::clone);
         ctx.eval_subquery_first_row = self.eval_subquery_first_row.as_ref().map(Arc::clone);
+        ctx.plan_cache_stale_read = self.plan_cache_stale_read.as_ref().map(Arc::clone);
         ctx
     }
 
@@ -178,6 +187,7 @@ impl SessionPlanCtx {
             domain_accessor: ctx.domain_accessor.as_ref().map(Arc::clone),
             stats_handle: ctx.stats_handle.as_ref().map(Arc::clone),
             eval_subquery_first_row: ctx.eval_subquery_first_row.as_ref().map(Arc::clone),
+            plan_cache_stale_read: ctx.plan_cache_stale_read.as_ref().map(Arc::clone),
         }
     }
 }
@@ -201,6 +211,7 @@ impl<'s> PlanCtx<'s> {
             domain_accessor: None,
             stats_handle: None,
             eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
             built_visit_infos: None,
         }
     }
