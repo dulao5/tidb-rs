@@ -4,6 +4,10 @@
 //! `TestPessimisticRCTxnContextProvider*`, `TestTidbSnapshotVar*`) that do not need a store:
 //! when a TSO is requested and waited, which ts each statement reads, the point-get MaxTS,
 //! explicit transactions, `tidb_snapshot`, and the `tidb_rc_read_check_ts` rejection.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::atomic::Ordering::SeqCst;
 

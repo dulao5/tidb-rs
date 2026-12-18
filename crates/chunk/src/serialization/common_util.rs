@@ -25,6 +25,9 @@ pub const BinaryJSONType: u8 = 5;
 pub const OpaqueType: u8 = 6;
 pub const TimeType: u8 = 7;
 pub const DurationType: u8 = 8;
+/// Extension for `go-bug-fixed` (`dulao5/tidb-rs#1249`): Go TiDB v8.5.8's `SerializeInterface`
+/// omits `nil` and panics on `JSON_ARRAYAGG(NULL)` / `JSON_OBJECTAGG(k, NULL)` during spill.
+pub const NilType: u8 = 9;
 
 pub const InterfaceTypeCodeLen: i64 = 1;
 pub const JSONTypeCodeLen: i64 = size_of::<JSONTypeCode>() as i64;
@@ -70,4 +73,6 @@ pub enum SerializableInterface<'a> {
     Opaque(Opaque<'a>),
     Time(Time),
     Duration(Duration),
+    /// SQL `NULL` / Go `nil` interface value (`dulao5/tidb-rs#1249`, `go-bug-fixed`).
+    Nil,
 }

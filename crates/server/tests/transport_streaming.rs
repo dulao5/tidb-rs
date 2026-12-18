@@ -783,19 +783,40 @@ async fn client_conn_dynamic_max_allowed_packet_status_cas_and_response_packets(
 async fn sleep_does_not_starve_tokio_worker_threads() {
     use std::time::{Duration, Instant};
 
-    let t0 = Instant::now();
-    let mut handles = Vec::new();
+    // Pre-initialize sessions, parse, and build result sets before starting `t0` / `t_probe` so
+    // session/parser setup latency under concurrent CI load is not charged to SLEEP concurrency.
+    let mut prepared = Vec::with_capacity(6);
     for i in 0..6u64 {
+        let mut ctx = new_tidb_ctx(700 + i);
+        let (mut stmts, _) = ctx.parse("SELECT SLEEP(0.4)").unwrap();
+        let mut rs = ctx
+            .execute_stmt(stmts.remove(0))
+            .await
+            .unwrap()
+            .expect("SELECT SLEEP(0.4) returns a result set");
+        let chk = rs.new_chunk().unwrap();
+        prepared.push((ctx, rs, chk));
+    }
+    let mut probe_ctx = new_tidb_ctx(799);
+    let (mut probe_stmts, _) = probe_ctx.parse("SELECT 1").unwrap();
+    let mut probe_rs = probe_ctx
+        .execute_stmt(probe_stmts.remove(0))
+        .await
+        .unwrap()
+        .expect("SELECT 1 returns a result set");
+    let mut probe_chk = probe_rs.new_chunk().unwrap();
+
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(6);
+    for (mut ctx, mut rs, mut chk) in prepared {
         handles.push(tokio::spawn(async move {
-            let mut ctx = new_tidb_ctx(700 + i);
-            let (mut stmts, _) = ctx.parse("SELECT SLEEP(0.4)").unwrap();
-            let mut rs = ctx
-                .execute_stmt(stmts.remove(0))
-                .await
-                .unwrap()
-                .expect("SELECT SLEEP(0.4) returns a result set");
-            let mut chk = rs.new_chunk().unwrap();
+            let task_t0 = Instant::now();
             rs.next(ctx.session_mut(), &mut chk).await.unwrap();
+            let task_elapsed = task_t0.elapsed();
+            assert!(
+                task_elapsed >= Duration::from_millis(350),
+                "SLEEP(0.4) should execute inside rs.next, not setup (task_elapsed={task_elapsed:?})"
+            );
             assert_eq!(chk.num_rows(), 1);
             assert_eq!(chk.get_row(0).get_int64(0), 0);
             rs.close(ctx.session_mut()).await.unwrap();
@@ -805,17 +826,12 @@ async fn sleep_does_not_starve_tokio_worker_threads() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let t_probe = Instant::now();
     let probe_elapsed = tokio::spawn(async move {
-        let mut ctx = new_tidb_ctx(799);
-        let (mut stmts, _) = ctx.parse("SELECT 1").unwrap();
-        let mut rs = ctx
-            .execute_stmt(stmts.remove(0))
+        probe_rs
+            .next(probe_ctx.session_mut(), &mut probe_chk)
             .await
-            .unwrap()
-            .expect("SELECT 1 returns a result set");
-        let mut chk = rs.new_chunk().unwrap();
-        rs.next(ctx.session_mut(), &mut chk).await.unwrap();
-        assert_eq!(chk.get_row(0).get_int64(0), 1);
-        rs.close(ctx.session_mut()).await.unwrap();
+            .unwrap();
+        assert_eq!(probe_chk.get_row(0).get_int64(0), 1);
+        probe_rs.close(probe_ctx.session_mut()).await.unwrap();
         t_probe.elapsed()
     })
     .await
@@ -868,20 +884,34 @@ async fn kill_query_during_sleep_resets_killer_and_returns_row_not_1317() {
 
         let mgr_c = Arc::clone(&mgr);
         let killer_c = Arc::clone(&killer);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_c = Arc::clone(&done);
         let killer_task = tokio::spawn(async move {
             // Wait until handle_stmt finishes reset_context_of_stmt and enters write_result_set
             // so KILL QUERY deterministically fires during SLEEP even under heavy CI load.
             while !killer_c.in_write_result_set.load(Ordering::SeqCst) {
+                if done_c.load(Ordering::SeqCst) {
+                    return None;
+                }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             tokio::time::sleep(Duration::from_millis(kill_after_ms)).await;
+            let kill_issued_at = Instant::now();
             mgr_c.kill(conn_id, true, false, false);
+            Some(kill_issued_at)
         });
 
-        let t0 = Instant::now();
         let (_retryable, res) = cc.handle_stmt(stmt, &warns, true).await;
-        let elapsed = t0.elapsed();
-        killer_task.await.unwrap();
+        let finished_at = Instant::now();
+        done.store(true, Ordering::SeqCst);
+        let kill_issued_at = killer_task
+            .await
+            .unwrap()
+            .expect("KILL QUERY never fired before handle_stmt finished");
+        // Measure strictly from when KILL QUERY was issued so pre-KILL planning/scheduling
+        // latency under CI load does not inflate the post-KILL exit bound (or mask a short
+        // second SLEEP in the lower-bound check).
+        let since_kill = finished_at.saturating_duration_since(kill_issued_at);
         res.unwrap_or_else(|e| panic!("KILL QUERY during `{sql}` must return row, got err: {e}"));
 
         // Drain wire packets: col_count, col_def(s), row, EOF.
@@ -895,24 +925,24 @@ async fn kill_query_during_sleep_resets_killer_and_returns_row_not_1317() {
         assert_eq!(eof_pkt[0], mysql::EOFHeader, "expected EOF after row");
 
         mgr.unregister_conn(conn_id);
-        (elapsed, row_pkt)
+        (since_kill, row_pkt)
     }
 
-    // 1. SELECT SLEEP(5) killed after 100ms returns 1 promptly (not 1317).
-    let (elapsed1, row1) = run_sleep_with_kill("SELECT SLEEP(5)", 100).await;
+    // 1. SELECT SLEEP(5) killed after 100ms returns 1 promptly after KILL (not 1317).
+    let (since_kill1, row1) = run_sleep_with_kill("SELECT SLEEP(5)", 100).await;
     assert!(
-        elapsed1 < Duration::from_secs(2),
-        "killed SELECT SLEEP(5) took too long: {elapsed1:?}"
+        since_kill1 < Duration::from_secs(2),
+        "killed SELECT SLEEP(5) took too long after KILL: {since_kill1:?}"
     );
     // MySQL text row encoding for single column "1": [1, b'1'].
     assert_eq!(row1, vec![1, b'1']);
 
     // 2. SELECT SLEEP(5), SLEEP(0.25) killed after 100ms resets killer so second SLEEP runs full
-    //    0.25s and returns (1, 0) (not 1317).
-    let (elapsed2, row2) = run_sleep_with_kill("SELECT SLEEP(5), SLEEP(0.25)", 100).await;
+    //    0.25s after KILL and returns (1, 0) (not 1317).
+    let (since_kill2, row2) = run_sleep_with_kill("SELECT SLEEP(5), SLEEP(0.25)", 100).await;
     assert!(
-        elapsed2 >= Duration::from_millis(250) && elapsed2 < Duration::from_secs(2),
-        "SELECT SLEEP(5), SLEEP(0.25) elapsed={elapsed2:?}"
+        since_kill2 >= Duration::from_millis(250) && since_kill2 < Duration::from_secs(2),
+        "SELECT SLEEP(5), SLEEP(0.25) since_kill={since_kill2:?}"
     );
     // MySQL text row encoding for ("1", "0"): [1, b'1', 1, b'0'].
     assert_eq!(row2, vec![1, b'1', 1, b'0']);

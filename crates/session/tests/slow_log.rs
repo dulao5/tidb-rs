@@ -5,6 +5,10 @@
 //! memory sink for the slow query logger and set the process-wide `tidb_slow_log_threshold`
 //! to 0, which would make every statement of the other tests of a shared binary write a
 //! record (some of them run plans without statistics, which only test doubles build).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 

@@ -225,6 +225,7 @@ fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
         None,
         &mut s,
         &datums_to_const_exprs(&[new_int_datum(1)]),
+        None,
     )
     .unwrap_err();
     assert_eq!(e.code(), 8112, "{e}"); // ErrWrongParamCount
@@ -238,6 +239,7 @@ fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
         None,
         &mut s,
         &datums_to_const_exprs(&[new_int_datum(1), new_string_datum("a")]),
+        None,
     )
     .unwrap();
     let vals = v.state.plan_cache_params.lock().all_param_values().to_vec();
@@ -268,6 +270,7 @@ fn execute_after_a_schema_change_preprocesses_again() {
         None,
         &mut s,
         &datums_to_const_exprs(&[Datum::default()]),
+        None,
     )
     .unwrap();
     assert_eq!(s.schema_version, 2);
@@ -285,6 +288,7 @@ fn execute_after_a_schema_change_preprocesses_again() {
         None,
         &mut s,
         &datums_to_const_exprs(&[Datum::default()]),
+        None,
     )
     .unwrap();
     assert!(s.point_get.executor.is_some());
@@ -300,6 +304,7 @@ fn execute_after_a_schema_change_preprocesses_again() {
         None,
         &mut s,
         &[],
+        None,
     )
     .unwrap_err();
     assert_eq!(e.code(), 8113, "{e}");
@@ -917,6 +922,7 @@ fn test_parts() -> crate::planctx::SessionPlanCtx {
         domain_accessor: None,
         stats_handle: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     }
 }
 

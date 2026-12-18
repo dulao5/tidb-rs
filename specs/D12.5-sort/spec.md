@@ -1,6 +1,6 @@
 # D12.5 排序类执行器（spec）
 
-状态：第 1 部分（内存中的 Sort / TopN，VS1-36）已合并（#349）；第 2 部分（并行 sort，§7）评审中（2026-11-24）。块：D12.5（ROADMAP P4），crate `tidb-executor`（N0 rank 14）。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（D12.5 一行）、§3.2（边界桩）；[D12.0 tasks](../D12.0-executor/tasks.md)（执行器框架，VS1-13）；[N3/A1](../exceptions/N3-A1-concurrency-memory/spec.md)（并发与内存记账）；[N13](../exceptions/N13-shared-metadata/spec.md)（共享元数据）。任务：tidb-rs#329（第 1 部分）、tidb-rs#339（第 2 部分）。
+状态：第 1 部分（内存中的 Sort / TopN，VS1-36）已合并（#349）；第 2 部分（并行 sort，§7）已合并（#362）；第 3 部分（rank topn，§1.3、§8）评审中（2026-12-18）。块：D12.5（ROADMAP P4），crate `tidb-executor`（N0 rank 14）。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（D12.5 一行）、§3.2（边界桩）；[D12.0 tasks](../D12.0-executor/tasks.md)（执行器框架，VS1-13）；[N3/A1](../exceptions/N3-A1-concurrency-memory/spec.md)（并发与内存记账）；[N13](../exceptions/N13-shared-metadata/spec.md)（共享元数据）。任务：tidb-rs#329（第 1 部分）、tidb-rs#339（第 2 部分）。
 
 ## 1. 范围
 
@@ -39,10 +39,10 @@ converge：`scripts/converge.py --block D12.5 --part specs/VS1-vertical-slice/fu
 
 converge：`scripts/converge.py --block D12.5 --part specs/D12.5-sort/functions.tsv --item D12.5-PS --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv <crates/executor/src/sortexec/ 下除 tests.rs 以外的全部文件> crates/executor/src/builder.rs` 为 44/46 移植 + 2 个边界桩（`parallelSortSpillHelper.spill`、`spillImpl` → D01.10）。
 
-### 1.3 块内其余（`blocked-by:D12.5`、`blocked-by:D01.10`）
+### 1.3 第 3 部分（rank topn）与块内其余（`blocked-by:D01.10`）
 
+- **rank topn（第 3 部分）**：`RankInfo` 前缀截断的 topn。函数清单是 `specs/D12.5-sort/functions.tsv` 中 item `D12.5-RT` 的 5 个函数（`loadChunksUntilTotalLimitForRankTopN`、`getPrefixKeys`、`findEndIdx`、`executeRankTopN`、`SetTruncateKeyMetasForTest`），加上第 1 部分清单里 `TopNExec.Open`（取 `typeCtx`）和 `initBeforeLoadingChunks`（前缀键的类型、collator、列下标）中原来停在 `blocked(D12.5)` 的分支。细节见 §8。
 - **落盘**：sort 分区落盘、多分区归并（`externalSorting`）、topn worker 与落盘（`topn_worker.go`、`topn_spill.go` 的落盘部分）。落盘依赖 D01.10 的落盘容器（`DataInDiskByChunks`）。
-- **rank topn**：`RankInfo` 前缀截断的 topn（`executeRankTopN` 等）。
 
 ## 2. 承载方式
 
@@ -61,7 +61,6 @@ converge：`scripts/converge.py --block D12.5 --part specs/D12.5-sort/functions.
 | `SortExec.Open`（`sort.go:182-188`）、`switchToNewSortPartition`（`sort.go:553`）、`TopNExec.Open`（`topn.go:121-157`） | `tidb_enable_tmp_storage_on_oom` 时把落盘动作挂到会话 tracker 上（`FallbackOldAndSetNewAction`），并建 topn worker / spill helper | Rust 的会话还没有内存 tracker（A1 的会话根 tracker 未接入 `SessionVars`），落盘容器也没有移植：这几处是 `blocked-by:D01.10` 的行内桩，动作不挂，所以**永远不会落盘**（#329 的评论里起初建议“挂动作的地方记为 `blocked-by:D15.1`”，那是维护者的建议、不是负责人的决定；tracker 的 `parts.py` 不接受指向已完成块的桩，D15.1 已完成，所以挂动作的两处和动作本身一样记为 D01.10，原因写在桩的说明里：会话 tracker 没有接入，见 A1。维护者在 #329 确认 D01.10 可以，会话内存 tracker 缺失由 #344 跟踪，两处桩旁注明 #344）；内存超限时按语句 tracker 上已有的动作（取消 / 日志）处理 |
 | `externalSorting`、`reloadCursor`、`sortPartitionSpillDiskAction.Action`、`parallelSortSpillHelper.spill` / `spillImpl`、`TopNExec.fetchChunksFromChild` / `spillTopNExecHeap` / `executeTopNWhenSpillTriggered` / `generateTopNResultsWhenSpillTriggered`、`TestKillSignalInTopN` | 落盘路径 | `blocked-by:D01.10`，返回错误、不静默跳过；没有落盘时到不了 |
 | `generateResultFromDisk`、`generateResultWithMultiWayMerge`、`spillSortedRowsInMemory`、`diskSource`、`sortPartitionSource` | 并行 sort 落盘之后的路径 | 照 Go 移植（L1 / L2），但没有落盘就到不了：落盘的入口（`spill`、`spillImpl`）是 D01.10 的桩，落盘动作也不挂（上一行），`isSpillTriggered` 永远为假 |
-| `TopNExec.Open`（`topn.go:117-119`）、`initBeforeLoadingChunks`、`fetchChunks` 等（`RankInfo` 非空） | rank topn（planner 给 `PhysicalTopN.PrefixCol`） | `Open` 中 Go 为 rank topn 取 `typeCtx` 的分支处返回 `blocked(D12.5)`，在打开子执行器之前：路由器只在执行器打开之前回退到 Go（VS1 plan §4.3），停在 `Next` 会让语句在本节点以 1235 结束。后面的 rank 分支保留为桩（到不了） |
 | failpoint | `ParallelSortRandomFail`、`SlowSomeWorkers`、`TopNRandomFail`、`SignalCheckpointForSort`、`errorDuringSortRowContainer`、`unholdSyncLock`、`waitForSpill`、`Issue59655`、`Issue63216` | 不移植（测试钩子）；对应函数标 L2，`injectErrorForIssue59655` / `injectPanicForIssue63216` / `injectParallelSortRandomFail` 是空函数 |
 
 ## 4. 与 Go 的其他差异（已知差异）
@@ -85,9 +84,10 @@ converge：`scripts/converge.py --block D12.5 --part specs/D12.5-sort/functions.
 
 - **govec 领域 `sortexec`**（tracker `govec/domains/sortexec.go`，导出垫片 `govec/fixes/pkg/executor/sortexec/govec_export.go.fixed`，因为 `pkg/executor/internal/exec` 是 internal 包）：Go 的 `SortExec`（op `sort`：`Open` 之后切到 unparallel 模式，与 `sort_spill_test.go` 相同；op `psort`：并行 sort，见 §7.6）和不落盘的 `TopNExec`，子执行器每次 `Next` 返回一个固定的 chunk。共 1301 条：`sort` 582 条、`topn` 582 条、`psort` 137 条（第 2 部分新增，其中 6 条是错误记录）。每个 op：随机 schema 与排序键 500 条（1 至 3 个列键，可重复，ASC / DESC 混合，有时带尾部常量；每列一半的值来自 4 个值的小池，制造相等键；约 1/7 的值是 NULL），每种 chunk 类型单独作排序键（ASC、DESC 各一次）42 条（整数、无符号、FLOAT、DOUBLE、DECIMAL、DATE / DATETIME / TIMESTAMP、TIME、VARCHAR `utf8mb4_bin` / `utf8mb4_general_ci`、CHAR `utf8mb4_unicode_ci`、BLOB、JSON、VECTOR、ENUM、SET、BIT、NULL 类型），前导常量 30 条，错误 10 条（相关列：`Get unexpected expression`；GEOMETRY 常量：`Sort executor not supports type geometry`）。chunk 大小（init 1–32、max 至 1024）、多批数据、每次 `Next` 前设置的 required rows 都随机；topn 的 offset / count 取 0、行数以内、等于行数、超过行数。`psort`：worker 数取 1、2、3、5、8、20（`tidb_executor_concurrency`），随机记录 100 条、每种 chunk 类型单独作排序键各 1 条、前导常量 10 条、相关列与 GEOMETRY 的错误各 3 条，chunk 大小 init 取 1 / 2 / 4、max 取 1 / 2 / 4 / 7 / 32（让一个 worker 排多段、多路归并），比较函数不能给出一致顺序的值换掉（FLOAT / DOUBLE 的 NaN 换成 0，大小写不敏感排序规则下字符串中不是合法 UTF-8 的字节换成 `a`，见 §7.6）。新排序规则（new collation）开启。`crates/executor/tests/govec_sortexec.rs` 回放（tokio 多线程运行时，worker 真正并行）：每个结果 chunk 逐格比较（`Row.GetRaw` 与 null 标志）、错误信息和出错的步骤（open / next / close）；`psort` 记录先按 §7.6 整理相等键的行再比较。向量文件 `crates/executor/tests/vectors/v8.5.8/{amd64,arm64}/sortexec.jsonl.gz` 从 tracker 原样复制，来源、生成方式和 sha256 见同目录的 `README.md`：tracker CI 的产物在本 PR 的环境中下载不到，按维护者在 #329 的决定，amd64 在本地 x86_64 上生成，arm64 由同一生成器为 linux/arm64 编译后在 qemu-user 下生成，tracker CI 的 `govec.sh --check` 在两个架构上逐字节核对。
 - **并行 sort 的单测**（`sortexec/tests.rs`，第 2 部分）：`parallel_sort_test.go` 中不落盘、不依赖存储的测试：`TestParallelSort`（30000 行、两个排序键、新建与复用执行器各几轮，worker 数 5 / 1 / 2 / 8）→ `parallel_sort`；`TestFailpoint` 去掉 failpoint 后的配置（20 个 worker，即结果 channel 容量的两倍，65536 行）→ `parallel_sort_many_workers`；检查与 Go 的 `checkCorrectness` 相同：按排序键有序、行集合相同。`TestIssue55344` 要建表（testkit 与存储），不在这里。另加：两种 ExecPool 拓扑（Steal / NoSteal）上运行；空输入与 `Open` 后直接 `Close`；提前结束（只读一个 chunk 就 `Close`）、子执行器出错、kill、不 `Close` 就 drop 执行器、没有运行时——每个用例都断言所有 task 已结束（`Close` 之后没有未 await 的 task、`fetcherAndWorkerSyncer` 归零、worker 的有序行没有别的持有者、子执行器已归还并关闭、内存 tracker 归零；drop 用例断言子执行器随 task 被释放）。时间片检查点：worker 的最后归并和生成器的归并在插桩的 task 中（`ExecPool`，时间片 200 µs，不受 tokio 预算影响）确实让出（`merge_of_local_sorted_rows_yields`、`generate_result_from_memory_yields`；去掉检查点时两个测试都失败）。worker 的 task 中排序键比较函数 panic，端到端：`run` 在 task 边界捕获，把错误送进结果 channel，计数器由 drop guard 归零，task 正常结束（`panic_of_a_sort_key_function_goes_to_the_result_channel`）。`multi_way_merge.rs`、`sort_util.rs`（`processPanicAndLog` 把恢复的 panic 送进 channel）的小测试。
-- **单测**（`sortexec/tests.rs`，第 1 部分，Go 中不依赖存储、不落盘的测试）：`onePartitionAndAllDataInMemoryCase`（`sort_spill_test.go`，含 Go 的结果检查器）、`TestInterruptedDuringSort`（`sortexec_pkg_test.go`，kill 信号）、`topNNoSpillCase`（`topn_spill_test.go`，多组 offset / count）；另加：空输入、常量 by-item 被跳过、相关列和 GEOMETRY 的错误、count 为 0 与 offset 超过行数、topn 堆的压缩（`doCompaction`）、topn 遵守 required rows、rank topn 停在 `Open`；`heap.rs`、`sort_util.rs` 的小测试。
+- **单测**（`sortexec/tests.rs`，第 1 部分，Go 中不依赖存储、不落盘的测试）：`onePartitionAndAllDataInMemoryCase`（`sort_spill_test.go`，含 Go 的结果检查器）、`TestInterruptedDuringSort`（`sortexec_pkg_test.go`，kill 信号）、`topNNoSpillCase`（`topn_spill_test.go`，多组 offset / count）；另加：空输入、常量 by-item 被跳过、相关列和 GEOMETRY 的错误、count 为 0 与 offset 超过行数、topn 堆的压缩（`doCompaction`）、topn 遵守 required rows、`heap.rs`、`sort_util.rs` 的小测试。
 - **builder**（`builder.rs` 的 `builds_sort_and_top_n`）：TopN 计划和 Sort 计划建出的执行器都返回正确的行（Sort 走并行路径）；计划类型不是 `PhysicalSort` / `PhysicalTopN` 时报错。
-- 落盘的 Go 测试（`sort_spill_test.go` 的落盘用例、`parallel_sort_spill_test.go`、`topn_spill_test.go` 的落盘用例）、`rank_topn_test.go` 随 D01.10 / 本块其余部分移植。
+- **rank topn 的单测**（`sortexec/tests.rs`，第 3 部分）：见 §8.3。
+- 落盘的 Go 测试（`sort_spill_test.go` 的落盘用例、`parallel_sort_spill_test.go`、`topn_spill_test.go` 的落盘用例）随 D01.10 移植。
 - ab `Sort` / `TopN`：按 `docs/process/agent-workflow.md`（2026-11-24 起），会让原来回退的语句改走新栈的 PR 要在**合并前**由维护者跑 `tools/ab`。第 1 部分中 `Sort` 停在 `Open` 的 `blocked(D12.5)`，路由器仍把语句交给 Go；会改走新栈的只有 TopN，而且只在它的子执行器已经能建出时（Selection / Projection / Limit / TableDual 仍是 `blocked-by:D12.2`，TableReader 是 `blocked-by:D12.1`，目前只有 PointGet 能建出）。第 2 部分去掉了 Sort 的边界：子执行器能建出时，不带 LIMIT 的 `ORDER BY` 改走新栈，所以第 2 部分的 PR 同样要在合并前跑 `tools/ab`。
 
 ## 7. 并行 sort（第 2 部分，#339）
@@ -176,3 +176,42 @@ spill helper 移植了不落盘时用到的部分（状态、`isSpillNeeded`、`
    - 整个并行 sort 在停顿检测下（`sortexec/tests.rs` 中被忽略的测试 `string_key_sort_under_the_stall_check`：30 万行、`utf8mb4_general_ci` 键，池的默认时间片 1 ms、阈值 10 ms，5 个 worker）：`max_chunk_size` 为 1024 时每批排序都是一次停顿（约 10 次，平均 22–34 ms，全部是 `parallel sort worker` 的 `on_cpu`）；512 时每批仍超过阈值（16–20 次，平均 11–12 ms）；256（每批 7680 行）时没有停顿。总耗时三者相近（sysbench `c` 约 0.9 s，单词约 0.65–0.7 s）。其他循环（worker 的最后归并、生成器的归并、fetcher）没有停顿。
    数据已贴到 #363。
    **负责人 2026-11-25 决定（#371，选项 A）**：每批排序的行数改为 `min(30 × max_chunk_size, 7680)`（`parallel_sort_worker.rs` 的 `MAX_SORTED_ROWS_PER_BATCH`），与 chunk 大小脱钩，chunk 大小不变。**这是与 Go 的已知差异**：Go 每批 `maxChunkSize * 30` 行（`parallel_sort_worker.go:82`，按 `parallel_sort_worker.go:228` 的判断触发一批排序），默认 `tidb_max_chunk_size` 下 Rust 每批 7680 行、Go 30720 行。只影响执行中的调度，不影响结果：Go 的并行 sort 中相等键的先后本来就取决于调度，总耗时基本不变。同一 PR（#377）中，维护者按宪章第九条要求在每批排序之后加一个时间片检查点（N3-A1 §3.1 第 5 条，只在时间片用完时让出，不改变结果）：通道里已有 chunk 时 `recv` 立即返回，没有它，worker 会在一次 poll 中连续排两批（约 10–11 ms）；单测 `worker_yields_between_batch_sorts` 验证。改后用 `string_key_sort_under_the_stall_check` 在默认 chunk 大小（1024）下复测（2026-11-25，同一台 4 vCPU 的 KVM 虚拟机，三次运行共 12 轮）：每轮 0–7 次停顿，多数 0–2 次，平均 10–20 ms；改前每轮约 10 次、平均 22–34 ms。剩下的停顿多数是 `off_cpu` / `preempted`（线程被换下）；`on_cpu` 的约 10.5–12 ms，也出现在从不排序的 fetcher 和结果生成器上，5 个 worker 减到 3 个时仍有，所以判断是虚拟机的抖动，不是批大小或排序造成的。
+
+## 8. rank topn（第 3 部分）
+
+### 8.1 SQL 入口
+
+`tidb_opt_partial_ordered_index_for_topn = 'COST'`（默认 `DISABLE`）时，`ORDER BY <前缀索引列> LIMIT n` 可以走前缀索引：planner 的 `handlePartialOrderTopN`（`pkg/planner/core/task.go`）给 root 上的 `PhysicalTopN` 设 `PrefixCol` / `PrefixLen`（索引最后一列是前缀列，排序列与索引列一一对应），`buildTopN`（`builder.go:2598`）把它们放进 `RankInfo`。例：
+
+```sql
+create table t_varchar (id int primary key auto_increment, name varchar(255), data varchar(100), index idx_name_prefix (name(10)));
+set @@tidb_opt_partial_ordered_index_for_topn = 'COST';
+select * from t_varchar use index(idx_name_prefix) order by name limit 5;
+-- TopN ... prefix_col:t_varchar.name, prefix_len:10
+-- └─IndexLookUp ─ Limit(Build) ... prefix_col, prefix_len:10 ─ IndexFullScan keep order:true
+```
+
+planner 一侧（`matchPartialOrderProperty`、`handlePartialOrderTopN`、`PhysicalLimit` / `PhysicalTopN` 的 `PrefixCol`、EXPLAIN 与下推）已经在 planner 的块里移植；本部分只移植执行器。
+
+### 8.2 移植
+
+- 子执行器的行已按前缀有序。`loadChunksUntilTotalLimitForRankTopN` 读子执行器（不设 required rows，与 Go 相同），`findEndIdx` 找第 `Offset+Count` 行所在前缀组的结尾：之前的 chunk 整个保留，结尾所在的 chunk 截断（`TruncateTo`），之后不再读。`executeRankTopN` 对读到的行用同一个 pdqsort（`slices.SortFunc`，`tidb_base::gostd::sort::sort`）按完整排序键排序，输出 `[Offset, Offset+Count)`。
+- `getPrefixKeys`：前缀字符数为 -1 时用 `codec.EncodeHashChunkRowIdx`（`Open` 时取的语句 `typeCtx`）；否则按 `ranger.CutDatumByPrefixLen` 截到前缀长度，再取 collator 的 key。NULL 自成一组。
+- `executeRankTopN` 与 `executeTopN` 一样在执行器的 task 上直接运行，结果行进队列（§2 第 2 条）；Go 在 goroutine 里 `recover` 的 panic 这里没有（M-PANIC，§4 第 3 条）。
+- **排序的检查点**（Lydia 在 #1230 的评审 M1，维护者选方案 (a)）：普通 topn 的堆最多 `Offset+Count` 行，rank topn 读到的行却要到第 `Offset+Count` 行所在前缀组的结尾，前缀基数很低时就是整张表；Go 的一次 `slices.SortFunc` 在 Rust 里是一次不让出的 poll（评审在 20 万行同一前缀、`LIMIT 5` 上测到 debug 构建 1.64s 的 poll 停顿），违反 N3-A1 §3.1 第 5 条（不经过 `Next` 连续处理数据的循环要有检查点，点名了 sort）。做法照并行 sort 的 worker（§7，#371）：读到的行不超过 `RANK_TOP_N_ROWS_PER_BATCH`（= `MAX_SORTED_ROWS_PER_BATCH`，7680）时照 Go 一次排序，结果与 Go 逐行相同；超过时每 7680 行一批用同一个 pdqsort 排序，每批之后 `ctx.checkpoint()`（按时间片让出并检查 kill），再把各批归并（排序键相等时先取前面的批），归并每 100 行一个 `CheckpointStride` 检查点，只归并出 `executeRankTopN` 会输出的前 `totalLimit` 行。Q3 阻塞池只放真正阻塞的工作（N3-A1 §3.6），不用于 CPU 排序。检查点的 kill 错误进结果队列，与 `executeTopN` 的错误相同。
+- 维护者已定：rank topn 没有另建 `*Core` 类型（CLAUDE.md 第 14 条）：TopN 的已有结构没有 core/shell 之分，rank 路径是同步的装载之后的同步排序，没有 goroutine / channel 结构需要单独的 shell。
+
+### 8.3 测试
+
+- `rank_top_n`：Go 的 `TestRankTopN`（`rank_topn_test.go`）。`utf8mb4_bin` 与 `utf8mb4_general_ci` 各两种用例：一个 14 字符的前缀键（按它排序），一个整列键（-1）加一个 12 字符的前缀键（按两列排序）；数据按 Go 的生成方式（`prefix前缀_<组号>_<随机后缀>`，大小写不敏感时一半行大写 `PREFIX`，每组 1–200 行，1000–9999 行，chunk 大小 32）。Go 每个用例随机取一组 offset / count，这里用固定的伪随机序列，每个用例跑 12 组（offset 0、count 0、行数以内与超过行数），用 Go 的结果检查器（按执行器的排序键排全部行，取 `[offset, offset+count)`，比较整行）。
+- `rank_top_n_stops_at_the_end_of_the_prefix`：前缀组结束后不再读子执行器（`findEndIdx` 截断 chunk、下一个 chunk 不读），NULL 前缀自成一组。
+- `rank_top_n_errors`：前缀键不是列（`Get unexpected expression`）、非字符串列取前缀（`Get nil collator at idx 0`）。
+- `findEndIdx` 的两个分支（评审 M2，两个变异都能被测出）：`rank_top_n_exact_fit_keeps_the_group_of_the_next_chunk`（一个 chunk 正好在第 `Offset+Count` 行结束、该行的前缀组延续到下一个 chunk：必须记下 `prevTruncateKeys`，下一个 chunk 在这一组之后截断）；`rank_top_n_binary_search_starts_after_the_limit_row`（同一个 chunk 中前缀 `a a a b c`、`LIMIT 4`：二分查找从 `idx` 开始，从 0 开始会把 chunk 截成 0 行）。
+- 分批排序：`rank_top_n_merges_the_sorted_batches`（3 批多一点、键互不相同，多组 offset / count，与 Go 的结果检查器比较）；`rank_top_n_sort_of_a_large_group_yields`（20 万行同一前缀、`LIMIT 5`，在插桩的 task 中运行（时间片 200µs，不受 tokio 预算影响）：最长的一次 poll 不到全部 poll 时间的五分之一；去掉每批之后的检查点时，最长的 poll 占 1.46s / 1.51s，测试失败）。
+- 端到端（本地 v8.5.8 集群，strict 模式，`SET GLOBAL tidb_opt_partial_ordered_index_for_topn = 'COST'`，逐字节比较行与列元数据）：`partial_order_topn.test` 的 48 条查询、两张 2 万行表（`utf8mb4_general_ci` 前缀 4、大小写混合与 NULL；`(int, utf8mb4_bin)` 前缀 3、多字节字符与 NULL）上 26 条、一张 20 万行同一前缀的表上 10 条（`LIMIT` 1–20000、offset 到 199990）：84 条中 82 条与 Go 相同，2 条（2 万行表上 `LIMIT 20000`，读到的行超过一批）只有排序键为 NULL 的相等行次序不同（§8.4 第 2 条）。release 构建上 20 万行同一前缀、`LIMIT 5`：TopN 556ms（同机 Go 1.2s，机器负载高），每批排序一次 poll 约 10–12ms（与并行 sort 的批相同，§7.8 第 9 条），不再有整段排序的停顿。
+
+### 8.4 与 Go 的差异
+
+1. §4 第 3 条（不在 goroutine 里跑、没有 `recover`）同样适用于 `executeRankTopN`（`topn.go:685-703`）。
+2. **分批排序与归并**（`topn.go:697`，§8.2）：读到的行超过 7680 行时，排序键完全相等的行之间的先后可能与 Go 的一次 pdqsort 不同（输出的行的集合和排序键的顺序相同；`[Offset, Offset+Count)` 的边界落在一串相等的行中间时，取到的是其中哪几行也可能不同，这几行的排序键相同）。Go 本身的这个次序取决于子执行器给出行的次序，而 rank topn 的子执行器是 IndexLookUp（表侧 `keep order:false`），各 task 完成的次序不固定，所以 Go 不保证这个次序（端到端对比中 Go 两次运行给出的次序相同，Rust 的 NULL 行次序与之不同，见 §8.3）。不超过 7680 行时与 Go 相同。只影响 ORDER BY 未定义的次序，不另立裁定；与 §7.6 并行 sort 的处理一致。
+3. **kill 的检查位置**：Go 的 rank topn 排序中不检查 kill；Rust 在每批排序之后和归并中按检查点检查（M-KILL），被 kill 的语句可能更早停下。

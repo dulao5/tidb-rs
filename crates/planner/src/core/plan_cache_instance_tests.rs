@@ -2,6 +2,10 @@
 //! `plan_cache_instance_test.go` (assertions kept; the memory is set by the test as in Go),
 //! the eviction threshold, the flush generation, the path copying of a hit, the sealed cost
 //! memo and the key's length prefixes.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test code: blocking waits on the test thread are fine"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

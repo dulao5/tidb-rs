@@ -124,6 +124,44 @@ pub trait SessionContext: Send {
     /// `staleread.IsStmtStaleness(sctx)`.
     // glue: sessiontxn/staleread.IsStmtStaleness (D05.4)
     fn is_stmt_staleness(&self) -> bool;
+    /// The stale read processor's inputs of the `Preprocess` run the caller makes next over
+    /// `stmt` (D05.4 stale read spec §2.7): Go's processor reads PD / TiKV and the domain
+    /// during the walk; the session evaluates those values before it, where Go evaluates
+    /// them, and loads the statement's tables into the InfoSchema at the stale read ts. The
+    /// default (contexts that are not a session) evaluates nothing: a stale read there stops
+    /// with the processor's internal error.
+    // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
+    fn prefetch_stale_read_inputs<'a>(
+        &'a mut self,
+        stmt: &'a tidb_parser::ast::Stmt,
+    ) -> BoxFuture<'a, Result<tidb_sessiontxn::staleread::StaleReadInputs, Error>> {
+        let _ = stmt;
+        Box::pin(async { Ok(tidb_sessiontxn::staleread::StaleReadInputs::default()) })
+    }
+    /// The inputs the session evaluated for the statement `Compile` preprocesses now
+    /// (`prefetch_stale_read_inputs` over it). The default has none.
+    // glue: D05.4 stale read spec §2.7 (the prefetched inputs of Compile's Preprocess)
+    fn take_stale_read_inputs(&mut self) -> tidb_sessiontxn::staleread::StaleReadInputs {
+        tidb_sessiontxn::staleread::StaleReadInputs::default()
+    }
+    /// The provider switch of `updateStateFromStaleReadProcessor` for an autocommit stale
+    /// read: `txnManager.EnterNewTxn` with `EnterNewTxnWithReplaceProvider` and
+    /// `NewStalenessTxnContextProvider(sctx, ts, is)`, then
+    /// `txnManager.OnStmtStart(GetCurrentStmt())`, `current_stmt` being the statement being
+    /// compiled (Go's current statement since the session's `OnStmtStart`). Synchronous: with the InfoSchema given, the
+    /// provider's `OnInitialize` reads nothing. The default (contexts without a transaction
+    /// manager) is an internal error.
+    // glue: the transaction manager calls of preprocessor.updateStateFromStaleReadProcessor (D05.4 stale read spec §2.7 item 3)
+    fn enter_new_txn_with_stale_read_provider(
+        &mut self,
+        ts: u64,
+        is: InfoSchemaRef,
+        current_stmt: &tidb_parser::ast::Stmt,
+    ) -> Result<(), Error> {
+        let _ = (ts, is, current_stmt);
+        Err(tidb_base::dbterror::plannererrors::ErrInternal
+            .gen_with_stack("the context has no transaction manager", vec![]))
+    }
     /// `sctx.Txn(false)`: the start ts of the transaction when it is valid, `None` otherwise.
     // glue: interface method sessionctx.Context.Txn (VS1-14)
     fn txn_start_ts(&mut self) -> Result<Option<u64>, Error>;
@@ -294,15 +332,31 @@ pub trait SessionContext: Send {
     }
     /// Fetches all registered TiDB servers from `InfoSyncer` (falling back to local server info
     /// when `--schema-sync=false` leaves no `InfoSyncer` initialized) for
-    /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`).
+    /// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`) and `CLUSTER_*` (`CSD6`).
     // glue: D12.13 CSD1 infosync.GetAllServerInfo hook for MemTableRetriever
     fn fetch_all_server_info(&mut self) -> BoxFuture<'_, Result<Vec<ServerInfoEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Fetches all registered TiProxy servers from `InfoSyncer` (`/topology/tiproxy`) for
+    /// `GetClusterServerInfo` (`D12.13 CSD6`).
+    // glue: D12.13 CSD6 infosync.GetTiProxyServerInfo hook
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<TiProxyServerInfoEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Fetches all registered TiCDC servers from `InfoSyncer` (`/topology/ticdc`) for
+    /// `GetClusterServerInfo` (`D12.13 CSD6`).
+    // glue: D12.13 CSD6 infosync.GetTiCDCServerInfo hook
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<TiCDCServerInfoEntry>, Error>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }
 
 /// One TiDB server info row from `infosync.GetAllServerInfo` for
-/// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`).
+/// `INFORMATION_SCHEMA.TIDB_SERVERS_INFO` (`D12.13 CSD1`) and `CLUSTER_*` (`CSD6`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerInfoEntry {
     pub ddl_id: String,
@@ -313,6 +367,28 @@ pub struct ServerInfoEntry {
     pub version: String,
     pub git_hash: String,
     pub labels: std::collections::BTreeMap<String, String>,
+    pub start_timestamp: i64,
+    pub server_id: u64,
+}
+
+/// One TiProxy server info row from `infosync.GetTiProxyServerInfo` (`D12.13 CSD6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TiProxyServerInfoEntry {
+    pub ip: String,
+    pub port: String,
+    pub status_port: String,
+    pub version: String,
+    pub git_hash: String,
+    pub start_timestamp: i64,
+}
+
+/// One TiCDC server info row from `infosync.GetTiCDCServerInfo` (`D12.13 CSD6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TiCDCServerInfoEntry {
+    pub address: String,
+    pub version: String,
+    pub git_hash: String,
+    pub start_timestamp: i64,
 }
 
 /// One raw `(user, host, attribute)` row scanned from `mysql.user` for
