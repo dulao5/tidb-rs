@@ -5707,6 +5707,287 @@ fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
     );
 }
 
+/// Regression test for `#1270` (item 1): under `--runtime-topology no-steal` (1-worker
+/// `current_thread` `ExecPool`), `SLEEP()` must never block the worker thread or stall peer
+/// connections — across top-level `ProjectionExec` (`SELECT SLEEP(...)`), `KILL QUERY`
+/// interruption, nested expressions (`SELECT 1 + SLEEP(...)`), `SelectionExec` (`WHERE
+/// SLEEP(...) = 0`), and `SET @v = SLEEP(...)` — and must also work cleanly under `steal`.
+#[test]
+fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
+    use std::time::{Duration, Instant};
+    use tidb_memory::sqlkiller::QueryInterrupted;
+    use tidb_runtime::pool::{Runtime, RuntimeConfig, Topology};
+    use tidb_runtime::slice::SliceConfig;
+
+    async fn exec_text_async(s: &mut Session, sql: &str) -> Result<Vec<Vec<String>>, Error> {
+        let Some(mut rs) = s.execute_stmt(parse(sql), sql).await? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut chk = rs.new_chunk()?;
+        loop {
+            rs.next(s, &mut chk).await?;
+            if chk.num_rows() == 0 {
+                break;
+            }
+            let fields = rs.fields(s)?;
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                let mut vals = Vec::with_capacity(chk.num_cols());
+                for (c, f) in fields.iter().enumerate() {
+                    if row.is_null(c) {
+                        vals.push("NULL".to_owned());
+                    } else {
+                        let d = row.get_datum(c, &f.column_type);
+                        let bytes = d
+                            .to_string()
+                            .unwrap_or_else(|_| format!("{d:?}").into_bytes());
+                        vals.push(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+                out.push(vals);
+            }
+        }
+        rs.close(s).await?;
+        Ok(out)
+    }
+
+    for topology in [Topology::NoSteal, Topology::Steal] {
+        let rt = Runtime::new(RuntimeConfig {
+            topology,
+            worker_threads: 1,
+            thread_name: "nosteal-sleep-test".to_owned(),
+            // Avoid polluting the process-global poll-stall counter from debug-build planning
+            // polls when `executor_tasks_run_on_the_session_exec_pool` runs concurrently.
+            slice: SliceConfig {
+                stall_threshold: Duration::from_secs(60),
+                ..SliceConfig::default()
+            },
+        })
+        .expect("build 1-worker Runtime");
+        let pool = rt.pool();
+
+        let (_store1, mut s_sleep) = sysbench_session();
+        let (_store2, mut s_peer) = sysbench_session();
+        let killer = s_sleep.sql_killer();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        pool.spawn_connection("sleep_worker_test", async move {
+            let res: Result<(), String> = async {
+                // Helper: run `sleep_sql` (350ms) on `s_sleep` while concurrently scheduling
+                // `SELECT 1` on `s_peer` after 30ms on the same 1-worker runtime. Measure wall
+                // time from `t_start` until `s_peer` finishes: if the worker is blocked by
+                // `SLEEP(0.35)`, `s_peer` cannot run until >= 350ms; non-blocking finishes < 200ms.
+                async fn check_non_blocking(
+                    s_sleep: &mut Session,
+                    s_peer: &mut Session,
+                    label: &str,
+                    sleep_sql: &str,
+                    expected_rows: Vec<Vec<&str>>,
+                ) -> Result<(), String> {
+                    let t_start = Instant::now();
+                    let sleep_fut = exec_text_async(s_sleep, sleep_sql);
+                    let peer_fut = async {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let rows = exec_text_async(s_peer, "SELECT 1")
+                            .await
+                            .map_err(|e| format!("{label} peer SELECT 1 failed: {e}"))?;
+                        Ok::<_, String>((t_start.elapsed(), rows))
+                    };
+                    let (sleep_res, peer_res) = tokio::join!(sleep_fut, peer_fut);
+                    let sleep_rows =
+                        sleep_res.map_err(|e| format!("{label} ({sleep_sql}) failed: {e}"))?;
+                    let (peer_done_at, peer_rows) = peer_res?;
+                    let expected: Vec<Vec<String>> = expected_rows
+                        .into_iter()
+                        .map(|r| r.into_iter().map(str::to_owned).collect())
+                        .collect();
+                    if sleep_rows != expected {
+                        return Err(format!(
+                            "{label}: expected rows {expected:?}, got {sleep_rows:?}"
+                        ));
+                    }
+                    if peer_rows != vec![vec!["1".to_owned()]] {
+                        return Err(format!("{label}: unexpected peer rows {peer_rows:?}"));
+                    }
+                    if peer_done_at >= Duration::from_millis(200) {
+                        return Err(format!(
+                            "{label}: peer SELECT 1 finished at {peer_done_at:?} (>= 200ms) while `{sleep_sql}` ran on 1-worker runtime"
+                        ));
+                    }
+                    Ok(())
+                }
+
+                // 1. Top-level SELECT SLEEP(0.35) (pure-async timer fast path).
+                check_non_blocking(
+                    &mut s_sleep,
+                    &mut s_peer,
+                    "top-level SELECT SLEEP",
+                    "SELECT SLEEP(0.35)",
+                    vec![vec!["0"]],
+                )
+                .await?;
+
+                // 2. KILL QUERY on SELECT SLEEP(5) wakes promptly via KillCancel and returns 1.
+                let kill_t0 = Instant::now();
+                let kill_fut = exec_text_async(&mut s_sleep, "SELECT SLEEP(5)");
+                let trigger_fut = async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let peer_rows = exec_text_async(&mut s_peer, "SELECT 1")
+                        .await
+                        .map_err(|e| format!("kill peer SELECT 1 failed: {e}"))?;
+                    let peer_done_at = kill_t0.elapsed();
+                    killer.send_kill_signal(QueryInterrupted);
+                    Ok::<_, String>((peer_done_at, peer_rows))
+                };
+                let (kill_res, trig_res) = tokio::join!(kill_fut, trigger_fut);
+                let kill_elapsed = kill_t0.elapsed();
+                let kill_rows =
+                    kill_res.map_err(|e| format!("killed SELECT SLEEP(5) failed: {e}"))?;
+                let (peer_done_at, peer_rows) = trig_res?;
+                if peer_rows != vec![vec!["1".to_owned()]] {
+                    return Err(format!("kill peer rows mismatch: {peer_rows:?}"));
+                }
+                if peer_done_at >= Duration::from_millis(250) {
+                    return Err(format!(
+                        "kill peer SELECT 1 finished at {peer_done_at:?} (>= 250ms)"
+                    ));
+                }
+                if kill_rows != vec![vec!["1".to_owned()]] {
+                    return Err(format!(
+                        "killed SELECT SLEEP(5) expected [[1]], got {kill_rows:?}"
+                    ));
+                }
+                if kill_elapsed >= Duration::from_millis(600) {
+                    return Err(format!(
+                        "killed SELECT SLEEP(5) took {kill_elapsed:?} (>= 600ms)"
+                    ));
+                }
+
+                // 3. Nested SLEEP in ProjectionExec (`SELECT 1 + SLEEP(0.35)`).
+                check_non_blocking(
+                    &mut s_sleep,
+                    &mut s_peer,
+                    "nested SELECT 1 + SLEEP",
+                    "SELECT 1 + SLEEP(0.35)",
+                    vec![vec!["1"]],
+                )
+                .await?;
+
+                // 4. SLEEP inside SelectionExec (`WHERE id = 1 AND SLEEP(0.35) = 0`).
+                check_non_blocking(
+                    &mut s_sleep,
+                    &mut s_peer,
+                    "SelectionExec WHERE SLEEP",
+                    "SELECT id FROM sbtest1 WHERE id = 1 AND SLEEP(0.35) = 0",
+                    vec![vec!["1"]],
+                )
+                .await?;
+
+                // 5. SET @a = SLEEP(0.35) in SetExecutor.
+                check_non_blocking(
+                    &mut s_sleep,
+                    &mut s_peer,
+                    "SetExecutor SET @a = SLEEP",
+                    "SET @a = SLEEP(0.35)",
+                    vec![],
+                )
+                .await?;
+                let var_rows = exec_text_async(&mut s_sleep, "SELECT @a")
+                    .await
+                    .map_err(|e| format!("SELECT @a failed: {e}"))?;
+                if var_rows != vec![vec!["0".to_owned()]] {
+                    return Err(format!("expected @a = 0, got {var_rows:?}"));
+                }
+
+                // 6. Edge cases: SLEEP(0), multi-row table, non-vectorizable projection
+                //    (`SELECT (@v := 1), SLEEP(0.05)`), and invalid args (`-1`, `NULL`, `1e308`).
+                for (sql, expected) in [
+                    ("SELECT SLEEP(0)", vec![vec!["0"]]),
+                    (
+                        "SELECT SLEEP(0.05) FROM sbtest1 WHERE id <= 2",
+                        vec![vec!["0"], vec!["0"]],
+                    ),
+                    ("SELECT (@v := 1), SLEEP(0.05)", vec![vec!["1", "0"]]),
+                ] {
+                    let rows = exec_text_async(&mut s_sleep, sql)
+                        .await
+                        .map_err(|e| format!("edge case `{sql}` failed: {e}"))?;
+                    let exp: Vec<Vec<String>> = expected
+                        .into_iter()
+                        .map(|r| r.into_iter().map(str::to_owned).collect())
+                        .collect();
+                    if rows != exp {
+                        return Err(format!("edge case `{sql}` expected {exp:?}, got {rows:?}"));
+                    }
+                }
+                for bad_sql in ["SELECT SLEEP(-1)", "SELECT SLEEP(NULL)", "SELECT SLEEP(1e308)"] {
+                    let err = exec_text_async(&mut s_sleep, bad_sql)
+                        .await
+                        .expect_err(&format!("{bad_sql} must return Incorrect arguments"));
+                    if !err.to_string().contains("Incorrect arguments to sleep") {
+                        return Err(format!("unexpected {bad_sql} error: {err}"));
+                    }
+                }
+
+                // 7. Client disconnect probe (`SqlKiller.is_connection_alive` returning false)
+                //    must terminate top-level `SELECT SLEEP(10)` via the 10ms liveness poll on
+                //    both `no-steal` and `steal` without blocking peer queries (#1279 review).
+                let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let alive_probe = Arc::clone(&alive);
+                killer.is_connection_alive.store(Some(Arc::new(Box::new(
+                    move || alive_probe.load(std::sync::atomic::Ordering::SeqCst),
+                )
+                    as tidb_memory::sqlkiller::AliveFn)));
+                let disc_t0 = Instant::now();
+                let disc_sleep_fut = exec_text_async(&mut s_sleep, "SELECT SLEEP(10)");
+                let disc_trigger_fut = async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let peer_rows = exec_text_async(&mut s_peer, "SELECT 1")
+                        .await
+                        .map_err(|e| format!("disconnect peer SELECT 1 failed: {e}"))?;
+                    let peer_done_at = disc_t0.elapsed();
+                    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, String>((peer_done_at, peer_rows))
+                };
+                let (disc_res, disc_trig_res) = tokio::join!(disc_sleep_fut, disc_trigger_fut);
+                let disc_elapsed = disc_t0.elapsed();
+                killer.is_connection_alive.store(None);
+                let disc_rows =
+                    disc_res.map_err(|e| format!("disconnected SELECT SLEEP(10) failed: {e}"))?;
+                let (disc_peer_at, _) = disc_trig_res?;
+                if disc_peer_at >= Duration::from_millis(250) {
+                    return Err(format!(
+                        "disconnect peer SELECT 1 stalled until {disc_peer_at:?} (>= 250ms)"
+                    ));
+                }
+                if disc_rows != vec![vec!["1".to_owned()]] {
+                    return Err(format!(
+                        "disconnected SELECT SLEEP(10) expected [[1]], got {disc_rows:?}"
+                    ));
+                }
+                if disc_elapsed >= Duration::from_secs(3) {
+                    return Err(format!(
+                        "disconnected SELECT SLEEP(10) took {disc_elapsed:?} (>= 3s; probe not polled)"
+                    ));
+                }
+
+                Ok(())
+            }
+            .await;
+            let _ = done_tx.send(res);
+        });
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("topology={topology:?}: timed out waiting on test: {e}"));
+        drop(rt);
+        if let Err(msg) = outcome {
+            panic!("topology={topology:?}: {msg}");
+        }
+    }
+}
+
 #[test]
 fn csd6_cluster_and_tidb_servers_info_uncorrelated_subqueries() {
     use std::time::Duration;
