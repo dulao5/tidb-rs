@@ -213,7 +213,18 @@ sysbench 聚合链的直接前置。
 | 第 B 部分 | `WindowFuncExtractor.Enter` / `Leave`（`core/util.go:82,91`）、`getAllByItems`（`:7147`）、`restoreByItemText`（`:7158`）、`compareItems`（`:7168`） | D09.0 / D09.1 | 后 3 个目前在 `logical_plan_builder.rs` 为 `blocked-by:D09.4` 桩 |
 | 第 B 部分 | `LogicalWindow` 的 `PruneColumns`（`:215`）、`PredicatePushDown`（`:197`）、`DeriveStats`（`:261`）、`ExtractColGroups`（`:285`）、`PreparePossibleProperties`（`:302`）、`ExtractCorrelatedCols`（`:319`） | D09.7 / D09.8 / D10.6 / D10.2 / D09.6 | 与 `LogicalAggregation` 同理 |
 | 第 C 部分 | `ResolveExpand.Optimize` / `Name` / `genExpand`（`core/rule_resolve_grouping_expand.go:80,89,93`）；`LogicalExpand` 的 `PruneColumns`（`:95`）、`PredicatePushDown`（`:78`）、`ExtractCorrelatedCols`（`:146`） | D09.13 / D09.7 / D09.8 / D09.6 | 消除 `optimizer.rs:184` 的 `blocked-by:D09.4` 桩 |
+| 第 C 部分（实施时补，见 §3.8） | `LogicalExpand.ExhaustPhysicalPlans`、`exhaustPhysicalPlans4LogicalExpand`（`exhaust_physical_plans.go:2213`）；`PhysicalExpand` 的 `Init`、`Clone`、`cloneV2`、`MemoryUsage`、`Attach2Task`（`physical_plans.go`、`task.go:1201`）、`ExplainInfo` / `explainInfoV2`、`ResolveIndices` / `ResolveIndicesItself`、`ToPB` / `toPBV2`；`ExpandExec` 全部方法（`executor/expand.go`）与 `executorBuilder.buildExpand`（`builder.go:2151`）；`SubstituteCorCol2Constant` 的 `GROUPING` 分支（`expression/util.go:691`） | D10.3 / D10.1 / D10.9 / D12.10 / D08.12 | 没有它们 ROLLUP 只能建逻辑计划；全部依赖已就绪，端到端在严格模式下执行 |
 | 第 D 部分 | `allColFromAggExprNode`（`:4062`） | D09.1 | 原为 `blocked-by:D09.4` 桩（2026-12-04 收口审计时改标子查询块 D09.6，见 §5.1），仅 `resolveCorrelatedAggregates` 调用 |
+
+### 3.8 第 C 部分的物理计划与执行（实施时补充）
+
+第 C 部分实施时把 ROLLUP 打通到执行（严格模式下由新栈执行，结果与 Go 一致），所以 §3.7 最后一行的其他块函数一起移植：
+
+- **物理枚举（D10.3）**：`exhaust_physical_plans4_logical_expand` 照 Go 对根任务生成四种子任务类型的候选（`CopSingle`、`CopMulti`、`Mpp`、`Root`），允许 MPP 且能下推 TiFlash 时再加 MPP 候选；MPP 本身仍按阶段延后（DEF.MPP），不新增桩。
+- **物理算子（D10.1 / D10.9）**：`PhysicalExpand`（`PhysicalKind::Expand`）的 `Clone` 照 Go v1 路径：`GroupingIDCol` 为空时 panic，克隆出的分组集不赋回（Go 的写法，结果仍指向原分组集）；`ToPB` 按 `toPBV2`（`ExecType::TypeExpand2`）与旧 `TypeExpand` 两路照 Go。`PhysicalHashAgg.scaleStats4GroupingSets`（`task.go:2053`）只在 MPP 三阶段聚合里调用，随 MPP 延后。
+- **执行器（D12.10）**：`ExpandExec` 照 Go 在 `open` 里把 `numWorkers` 置 0，永远走非并行路径（`parallelExecute` 照 Go 返回 `parallel expand eval logic not implemented`）；不是"重算子"，不需要宪章 #609 B1 的 core / shell 拆分。每层投影用 `new_evaluator_suite(exprs, true)`（Go `NewEvaluatorSuite(exprs, true)`），对同一个缓存的子 chunk 按层依次求值；`Close` 归还缓存 chunk 的内存并注册 `Concurrency:OFF` 运行统计。
+- **路由**：PoC 路由预检（`crates/poc/session/src/router/precheck.rs`）原先拒绝 `WITH ROLLUP`，删除这条拒绝后 ROLLUP 语句进入新栈（PoC 冻结规则允许删除 PoC 部件；PoC 本身不支持 ROLLUP）。
+- **共享 `*Column` 的哈希缓存（`M-EXPR`，glue）**：Go `TrySubstituteExprWithGroupingSetCol` / `ResolveGroupingFuncArgsInGroupBy` 对表达式算 `CanonicalHashCode`，把哈希缓存在与计划 schema 共享的 `*Column` 上；`buildSelect` 末尾裁掉隐藏列的投影 `Clone()` schema 后重分配 `UniqueID`，克隆列带着旧哈希，投影消除据此把输出列映射回分组列（`HAVING a > 1` / `HAVING GROUPING(a) = 0` 时 Go 的 EXPLAIN 是 `Column#5, Column#7` 而不是 `Column#5->Column#8, Column#7`，已用 v8.5.8 本地集群和 govec 构建核对）。Rust 表达式持有列的副本，所以 `replace_grouping_func` 和 `GROUPING()` 改写处同步为计划 schema 里对应的列计算哈希（`cache_hash_codes_of_shared_columns`），测试 `rollup_having_keeps_the_grouping_column_as_output_column`。
 
 ## 4. Go → Rust 的结构映射
 
@@ -426,7 +437,8 @@ Go 的 `PlanBuilder` 在构建期间有多处直接改写传入的 `*ast.SelectS
 5. **`intset.FastIntSet` 改为 `BTreeSet<i64>`**（`grouping_sets.go`、`logical_expand.go`）：无可见差异（L2）。
 6. **`GroupingSet.MemoryUsage` / `GroupingExprs.MemoryUsage`**：按 Go 64 位结构尺寸常量计算（`grouping_sets.go:279, 406`，L2），数值与 Go 64 位一致。
 7. **窗口 `RANGE BETWEEN INTERVAL <复合小数表达式>` 的 `Constant.RetType` 推导（裁定 R28，#413，负责人已定 2026-11-26 选 A）**（`logical_plan_builder.go:7042, 7071-7076`、`parser/types/field_type.go:429-453`、`pkg/expression/builtin_time.go:3592-3597`、`pkg/expression/infer_pushdown.go:356-364`）：Go 对复合常量表达式使用未推导 AST 的零值 `FieldType`（`TypeUnspecified == 0` → `EvalType() == ETString`），使 `DateSub` / `DateAdd` 选中 `SubDateDatetimeString` / `AddDateDatetimeString`，将 `"1.5"` 经字符串转换截断为 1 天；tidb-rs 严格限定仅对**复合小数 `INTERVAL` 帧边界**（不含数值 `RANGE`、整数/浮点/字符串 `INTERVAL`、括号字面量与参数占位符 `?`）按 `evalAstExprWithPlanCtx` 求出的 `Datum`（`KindMysqlDecimal` → `TypeNewDecimal`）推导 `Constant.RetType`，使 `DateSub` / `DateAdd` 选中 `SubDateDatetimeDecimal` / `AddDateDatetimeDecimal`（按 2 天计算，与 `DATE_SUB` 及字面量 `INTERVAL 1.5 DAY` 一致）。**TiFlash 下推核正**：`SubDateDatetimeString` / `AddDateDatetimeString` 与 `SubDateDatetimeDecimal` / `AddDateDatetimeDecimal` 均不在 TiFlash 下推白名单中，因此 Go 本身就不将此类窗口下推到 TiFlash，R28 **不引入“不再下推 TiFlash”的代价**（见 `docs/testing/rulings.toml` `R28`）。
-8. **临时边界差异（随对应块消失）**：`GROUP BY ?` / `GROUP_CONCAT(... ORDER BY ?)`（`blocked-by:D02.2`）、`LogicalAggregation.ExplainInfo`（`blocked-by:D10.9`）、`ExtractFD`（`blocked-by:D09.14`）、窗口 `RANGE INTERVAL`（`blocked-by:D08.7`）、`GROUPING()` 函数体（`blocked-by:D08.9`）、物理聚合/窗口枚举（`blocked-by:D10.3`）。（**2026-12-18 已解除**：`ast::PositionExpr` 有了参数形式 `P`，`GROUP BY ?` / `GROUP_CONCAT(... ORDER BY ?)` 按 Go 移植，见 [D02.2 spec](../D02.2-parser-ast/spec.md) §3）
+8. **临时边界差异（随对应块消失）**：`LogicalAggregation.ExplainInfo`（`blocked-by:D10.9`）、`ExtractFD`（`blocked-by:D09.14`）、窗口 `RANGE INTERVAL`（`blocked-by:D08.7`）、物理聚合/窗口枚举（`blocked-by:D10.3`）。（`GROUPING()` 函数体已由 MISC4 #1154 移植，ROLLUP 与 `GROUPING()` 已由第 C 部分接通。`GROUP BY ?` / `GROUP_CONCAT(... ORDER BY ?)` 已于 2026-12-18 解除：`ast::PositionExpr` 有了参数形式 `P`，按 Go 移植，见 [D02.2 spec](../D02.2-parser-ast/spec.md) §3。）
+9. **ROLLUP 分组模式按去重后的分组集数量判断（裁定 R98，#412，负责人已定 2026-11-26 选 A）**（`logical_plan_builder.go:205-208`、`pkg/expression/grouping_sets.go:557-560, 586, 615`、`operator/logicalop/logical_expand.go:236, 389`）：`build_expand` 先算 `DistinctSize`，只有去重后多于 64 个分组集才用 `ModeNumericSet`，否则 `ModeBitAnd`。Go 按未去重数量切换，64 个以上重复项（如 64 个 `a`）在 `GenLevelProjections` 越界 panic 返回 1105；tidb-rs 返回正确的行。测试 `rollup_with_64_duplicated_items_uses_the_bit_and_mode`。
 
 ## 8. 读代码发现的 Go 问题（已在本地 Go TiDB v8.5.8 实跑核验）
 
@@ -440,7 +452,7 @@ Go 的 `PlanBuilder` 在构建期间有多处直接改写传入的 `*ast.SelectS
 2. **`GroupingSets.MergeOne` 中间插入漏检前驱子集关系（机制成立，但 SQL 不可达，照 Go 移植）**
    - **位置**：`pkg/expression/grouping_sets.go:110-142`。
    - **机制**：从右向左查找插入位置时，对 `j < len(oneNewGroupingSet)-1` 且 `!targetOne.SubSetOf(cur)` 的情况直接落入第 136–141 行将 `targetOne` 插入 `j` 与 `j+1` 之间，未检查 `cur.SubSetOf(targetOne)`。已确认 `{{a}, {a, b, c}}` 合并 `{b}` 得 `[(a) (b) (a, b, c)]`。
-   - **可达性与走向**：**SQL 不可达**——唯一生产调用方 `task.go:1804`（仅 MPP 3-stage multi-distinct agg）只比较 `Merge()` 结果的长度，一旦发生合并就放弃三阶段聚合并发 warning。按宪章第一条 2 **照 Go 移植**，第 C 部分实现时开 `upstream-pitfall`（`go-bug-kept`）。
+   - **可达性与走向**：**SQL 不可达**——唯一生产调用方 `task.go:1804`（仅 MPP 3-stage multi-distinct agg）只比较 `Merge()` 结果的长度，一旦发生合并就放弃三阶段聚合并发 warning。按宪章第一条 2 **照 Go 移植**，第 C 部分实现时已开 `upstream-pitfall`（`go-bug-kept`）**#1236**。
 3. **`checkOnlyFullGroupByWithOutGroupClause` 覆盖 `firstOrderByAggColIdx` 且 HAVING 沿用最后 SELECT 列下标（已复现，照 Go 移植）**
    - **位置**：`logical_plan_builder.go:3952-3971, 4027-4029`。
    - **机制与 v8.5.8 实测结果**：
@@ -459,7 +471,7 @@ Go 的 `PlanBuilder` 在构建期间有多处直接改写传入的 `*ast.SelectS
 6. **`LogicalExpand.ResolveGroupingFuncArgsInGroupBy` 报错格式为 `#0` 起（已复现，照 Go 移植）**
    - **位置**：`operator/logicalop/logical_expand.go:346`。
    - **机制与 v8.5.8 实测结果**：传给 `ErrFieldInGroupingNotGroupBy` 的参数为 `fmt.Sprintf("#%d", argIdx)`（实测 `SELECT GROUPING(b) FROM t GROUP BY a WITH ROLLUP` 报 `Argument #0 of GROUPING function`，`GROUPING(a, b)` 报 `#1`）；注：`logical_plan_builder.go:3925` 则是另一种格式（无 `#`、用 SELECT 列位置如 `Argument 2 of GROUPING function`）。
-   - **走向**：仅影响报错文案，按宪章第一条 2 **照 Go 移植**，第 C 部分实现时开 `upstream-pitfall`（`go-bug-kept`）。
+   - **走向**：仅影响报错文案，按宪章第一条 2 **照 Go 移植**，第 C 部分实现时已开 `upstream-pitfall`（`go-bug-kept`）**#1235**。
 7. **预处理语句 `GROUP BY <位置项>` 指向 SELECT 列表中的 `ParamMarkerExpr` 时 Go 改写 AST 漏设 `UseAsValueInGbyByClause`（已复现，第 A 部分即生效，交 §9.1 决定点 3）**
    - **位置**：`logical_plan_builder.go:3503-3505, 3532, 4140`、`pkg/executor/prepared.go:131`。
    - **机制与 v8.5.8 实测结果**：见 §4.3 第 2 条。此处 `?` 位于 SELECT 列表（`Expr::ParamMarker`）、`GROUP BY 1` 是字面整数位置项（`Expr::Position(1)`），**不受 `blocked-by:D02.2` 阻塞，第 A 部分即生效**。`PREPARE s FROM 'SELECT ? AS z FROM t GROUP BY 1'; SET @p = 99; EXECUTE s USING @p;`（plan cache OFF）在 Go v8.5.8 报 `ERROR 1105 (HY000): Unknown column '99' in 'group statement'`（而 `GROUP BY z` 和非预处理 `SELECT 99 AS z FROM t GROUP BY 1` 均成功返回 `99`）。
@@ -550,6 +562,10 @@ Go 的 `PlanBuilder` 在构建期间有多处直接改写传入的 `*ast.SelectS
 - D12.3：聚合执行器框架（hash / stream agg）
 - D12.4：聚合函数实现（`aggfuncs`）
 - D12.9：其他执行器（含窗口执行器等）
+- D12.10：其他执行器（`ExpandExec` 等）
+- DEF.MPP：按阶段延后的 TiFlash MPP 部分
+- MISC4：杂项内置函数任务（#1154，移植了 `GROUPING()` 函数体）
+- R98：`docs/testing/rulings.toml` 中 ROLLUP 分组模式的偏差裁定
 - D13.3：优化器 hint 框架
 - D14.2：plan 编码与慢日志摘要
 - VS-Subquery、VS-Rollup-Window：具名后续切片（子查询与去关联；`GROUP BY ... WITH ROLLUP` 与窗口执行），见 `specs/VS2-sysbench-readonly/plan.md` §7.2
