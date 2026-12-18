@@ -42,7 +42,7 @@ use crate::core::plan_cacheable_checker::{CNode, Visit, Walker, is_ast_cacheable
 use crate::core::planbuilder::new_plan_builder;
 use crate::core::preprocess::{
     InfoSchemaHandle, PreprocessOpt, PreprocessorReturn, in_prepare, preprocess,
-    with_domain_info_schema, with_preprocessor_return,
+    with_domain_info_schema, with_preprocessor_return, with_stale_read_inputs,
 };
 use crate::core::resolve::{ContextRef, new_node_w};
 use crate::planctx::PlanCtx;
@@ -295,8 +295,7 @@ pub struct PointGetExecutorCache {
 
 /// PlanCacheStmt store prepared ast from PrepareExec and other related fields
 ///
-/// Not ported (with the reason): `SnapshotTSEvaluator` (stale read, D05.4: the preprocessor
-/// returns none), `tables` (the table statistics of the plan cache key, A3).
+/// Not ported (with the reason): `tables` (the table statistics of the plan cache key, A3).
 pub struct PlanCacheStmt {
     pub prepared_ast: Prepared,
     pub resolve_ctx: ContextRef,
@@ -344,6 +343,9 @@ pub struct PlanCacheStmt {
     /// `SQLDigest` (Go's `*parser.Digest`, never nil once the statement is generated).
     pub sql_digest: tidb_parser::Digest,
     pub for_update_read: bool,
+    /// The stale read ts evaluator of a statement with `AS OF` (or prepared under
+    /// `tidb_read_staleness` / `tx_read_ts`), called again by every `EXECUTE` (D05.4).
+    pub snapshot_ts_evaluator: Option<tidb_sessiontxn::staleread::StalenessTSEvaluator>,
 
     /// the different between NormalizedSQL, NormalizedSQL4PC and StmtText: see Go.
     pub stmt_text: String,
@@ -412,6 +414,7 @@ impl Default for PlanCacheStmt {
             plan_digest: None,
             sql_digest: tidb_parser::Digest::default(),
             for_update_read: false,
+            snapshot_ts_evaluator: None,
             stmt_text: String::new(),
             stmt_raw_bytes: Arc::from([] as [u8; 0]),
             parse_sql_mode: 0,
@@ -580,6 +583,7 @@ pub fn generate_plan_cache_stmt_with_ast(
         parsed_param_markers,
         is,
         domain_is,
+        tidb_sessiontxn::staleread::StaleReadInputs::default(),
     )
 }
 
@@ -642,6 +646,10 @@ pub fn stmt_has_select_lock(stmt: &Stmt) -> bool {
 /// (`column_count = 0`, exact `param_count = parsed_param_markers`), while `EXECUTE` rejects it
 /// with `1235` (or `1792` inside a read-only transaction). Consequently, invalid table/column
 /// names or missing write privileges in a DML `PREPARE` are not caught until `EXECUTE`.
+///
+/// `stale_read_inputs` are the stale read processor's inputs of the `Preprocess` run (D05.4
+/// stale read spec §2.7), evaluated by the session over `param_stmt` (the nodes the
+/// preprocessor walks: the statement is moved, its nodes are not).
 // go: GeneratePlanCacheStmtWithAST L2 (see module doc; read-only DML PREPARE defers table/column validation to EXECUTE, #979)
 #[allow(clippy::too_many_arguments)]
 pub fn generate_plan_cache_stmt_with_ast_bytes(
@@ -654,6 +662,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     parsed_param_markers: usize,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
+    stale_read_inputs: tidb_sessiontxn::staleread::StaleReadInputs,
 ) -> Result<(PlanCacheStmt, Option<BuiltPlanInfo>, usize), Error> {
     let vars = &mut *ctx.vars;
     let client_enc = tidb_parser::resolve_parse_encoding(parse_opts.charset_client);
@@ -689,6 +698,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             plan_digest: None,
             sql_digest: digest,
             for_update_read: false,
+            snapshot_ts_evaluator: None,
             stmt_cacheable: false,
             uncacheable_reason: "DML statement on read-only node".to_owned(),
             db_name: Vec::new(),
@@ -759,11 +769,14 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         info_schema: Some(InfoSchemaHandle(is.snapshot())),
         ..Default::default()
     };
-    let resolve_ctx = {
+    let (resolve_ctx, ret) = {
         let mut node_w = new_node_w(&mut stmt);
         node_w.set_raw_sql(param_sql_bytes, client_enc);
-        let mut opts: Vec<PreprocessOpt> =
-            vec![Box::new(in_prepare), with_preprocessor_return(ret)];
+        let mut opts: Vec<PreprocessOpt> = vec![
+            Box::new(in_prepare),
+            with_preprocessor_return(ret),
+            with_stale_read_inputs(stale_read_inputs),
+        ];
         // domain.GetDomain(sctx), for the metadata lock (preprocess module doc).
         if let Some(d) = domain_is {
             opts.push(with_domain_info_schema(d.snapshot()));
@@ -778,9 +791,15 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 pm,
             )));
         }
-        let (_, res) = preprocess(vars, &mut node_w, opts);
+        let (ret, res) = preprocess(vars, &mut node_w, opts);
         res?;
-        node_w.get_resolve_context()
+        (node_w.get_resolve_context(), ret)
+    };
+    // ret.InfoSchema: the InfoSchema at the stale read ts for a stale read, else `is`.
+    let Some(InfoSchemaHandle(ret_is)) = ret.info_schema else {
+        // Preprocess ensures it (ensureInfoSchema).
+        return Err(tidb_base::dbterror::plannererrors::ErrInternal
+            .gen_with_stack("the preprocessor returned no InfoSchema", vec![]));
     };
 
     // The parameter markers are appended in visiting order, which may not
@@ -799,7 +818,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     let (normalized_sql, digest) = tidb_parser::normalize_digest(param_sql_text);
 
     let (mut cacheable, mut reason, warnings) =
-        prepare_cacheability(vars, is_prep_stmt, &prepared.stmt, Some(is))?;
+        prepare_cacheability(vars, is_prep_stmt, &prepared.stmt, Some(ret_is.as_ref()))?;
     for w in warnings {
         vars.stmt_ctx().append_warning(w);
     }
@@ -809,7 +828,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     // value (see the module doc), and the parameter list is reset by EXECUTE.
 
     let mut dest_builder = new_plan_builder(&[]);
-    let _ = dest_builder.init(vars, Some(InfoSchemaHandle(is.snapshot())), None);
+    let _ = dest_builder.init(vars, Some(InfoSchemaHandle(Arc::clone(&ret_is))), None);
     // The Rust AST keeps byte spans into the raw bytes it was parsed from (Go: ast.Node.SetText).
     dest_builder.raw_sql = param_sql_bytes;
     dest_builder.client_enc = Some(client_enc);
@@ -818,7 +837,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         let Stmt::Explain(ref mut explain) = *prepared.stmt else {
             unreachable!()
         };
-        let explain_plan = dest_builder.build_explain(ctx, explain, is)?;
+        let explain_plan = dest_builder.build_explain(ctx, explain, ret_is.as_ref())?;
         Some(BuiltPlanInfo {
             schema: explain_plan.schema.clone(),
             output_names: explain_plan.output_names.clone(),
@@ -911,11 +930,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         plan_digest: None,
         sql_digest: digest,
         for_update_read,
+        snapshot_ts_evaluator: ret.snapshot_ts_evaluator,
         stmt_cacheable: cacheable,
         uncacheable_reason: reason,
         db_name,
         tbls,
-        schema_version: is.schema_meta_version(),
+        schema_version: ret_is.schema_meta_version(),
         relate_version,
         params: extractor.markers,
         point_get: PointGetExecutorCache::default(),
@@ -929,7 +949,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
 
     crate::core::plan_cache::check_prepared_priv(
         ctx.vars,
-        is,
+        ret_is.as_ref(),
         ctx.privilege_manager.as_deref(),
         &prepared_obj,
     )?;

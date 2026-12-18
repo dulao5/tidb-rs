@@ -22,6 +22,8 @@ tidb-expr-pushdown = { workspace = true }
 tidb-sessionctx = { workspace = true }
 # PrivilegeManager interface and verification (D04.1).
 tidb-privilege = { workspace = true }
+# The stale read processor the preprocessor drives (staleread, D05.4).
+tidb-sessiontxn = { workspace = true }
 # Datum, collations, FieldName (D01).
 tidb-types = { workspace = true }
 # FieldType, CIStr (D02.3).
