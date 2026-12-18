@@ -1962,7 +1962,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         &mut self,
         func_name: &str,
         ret_type: FieldType,
-        init: Option<ScalarFunctionCallBack>,
+        init: Option<ScalarFunctionCallBack<'_>>,
         args: Vec<ExprRef>,
     ) -> Result<ExprRef, Error> {
         if init.is_some() {
