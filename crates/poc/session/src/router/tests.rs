@@ -993,13 +993,172 @@ fn step0_each_session_condition() {
             Route::Poc(Reason::Session(want)),
             "{want}"
         );
-        if want != "cursor" {
+        if want == "cursor" {
+            continue;
+        }
+        let res = block_on(r.query(&mut p, POINT));
+        if STALE_READ_STATES.contains(&want) {
+            // A stale-read state: the PoC must not read the table at the latest timestamp.
+            assert_eq!(stale_read_error(&res), Some(want), "{want}");
+            assert!(!p.log.contains(&"run select".to_owned()), "{want}");
+        } else {
             // Even in strict mode the statement runs on the PoC.
-            let res = block_on(r.query(&mut p, POINT));
             assert_eq!(rows(&res).map(|r| r.0), Some(3), "{want}");
-            assert!(script.lock().unwrap().log.is_empty(), "{want}");
+        }
+        assert!(script.lock().unwrap().log.is_empty(), "{want}");
+    }
+}
+
+/// The stale-read states of [`Router::stale_read_state`] that step 0 also routes to the PoC.
+const STALE_READ_STATES: [&str; 3] = ["tidb_snapshot", "tidb_read_staleness", "tx_read_ts"];
+
+/// The stale-read state named by the router's 1235 for a table read under it, after checking
+/// the whole error (code, SQLSTATE, message).
+fn stale_read_error(res: &Result<Response, SqlError>) -> Option<&'static str> {
+    let e = res.as_ref().err()?;
+    [
+        "tidb_snapshot",
+        "tidb_read_staleness",
+        "tx_read_ts",
+        "tidb_enable_external_ts_read",
+    ]
+    .into_iter()
+    .find(|state| {
+        e.code == 1235
+            && e.state == "42000"
+            && e.message
+                == format!("This version of TiDB doesn't yet support '{state} (stale reads)'")
+    })
+}
+
+/// Sets one stale-read state on the new session: `tidb_enable_external_ts_read` is what a new
+/// session inherits from the global value a Go node set (`SET GLOBAL ... = ON`).
+fn set_stale_read_state(r: &mut Router, state: &str) {
+    let vars = r.new.session_mut().vars_mut();
+    match state {
+        "tidb_snapshot" => vars.snapshot_ts = 1,
+        "tidb_read_staleness" => vars.read_staleness = -5,
+        "tx_read_ts" => vars.state.txn_read_ts = Some(TxnReadTS::new(7)),
+        "tidb_enable_external_ts_read" => vars.enable_external_ts_read = true,
+        other => panic!("not a stale-read state: {other}"),
+    }
+}
+
+/// A table read under a stale-read state never runs on the PoC, which reads at the latest
+/// timestamp (Go reads at the external ts / snapshot / staleness): it is refused with 1235 in
+/// both modes, also when the new stack's stale-read stub (`Blocked`, D05.4) would otherwise
+/// fall back. Statements that read no table still run on the PoC; without the state the same
+/// read falls back as before.
+#[test]
+fn stale_read_states_never_read_tables_on_the_poc() {
+    let all = [
+        "tidb_enable_external_ts_read",
+        "tidb_snapshot",
+        "tidb_read_staleness",
+        "tx_read_ts",
+    ];
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        for state in all {
+            let mut p = poc();
+            let (mut r, script) = scripted(mode, &p);
+            // The new stack's `validateStatementReadOnlyInStaleness` stub.
+            script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
+            // Without a stale-read state the blocked read falls back (fallback mode).
+            if mode == NewStackMode::Fallback {
+                let res = block_on(r.query(&mut p, POINT));
+                assert_eq!(rows(&res).map(|r| r.0), Some(3), "{state}");
+                p.log.clear();
+            }
+            set_stale_read_state(&mut r, state);
+            for sql in [POINT, "SELECT count(*) FROM t", "BEGIN"] {
+                let res = block_on(r.query(&mut p, sql));
+                if mode == NewStackMode::Strict && state == "tidb_enable_external_ts_read" {
+                    // Strict mode never falls back: the stub's own 1235.
+                    let e = res.as_ref().unwrap_err();
+                    assert_eq!(e.code, 1235, "{sql}");
+                } else {
+                    assert_eq!(
+                        stale_read_error(&res),
+                        Some(state),
+                        "{mode:?} {state}: {sql}"
+                    );
+                }
+                assert!(
+                    !p.log.iter().any(|l| l.starts_with("run ")),
+                    "{mode:?} {state}: {sql}: {:?}",
+                    p.log
+                );
+            }
+            // No table read: still answered (by the PoC after the stub's fallback).
+            if mode == NewStackMode::Fallback || state != "tidb_enable_external_ts_read" {
+                let res = block_on(r.query(&mut p, "SELECT 1"));
+                assert_eq!(rows(&res).map(|r| r.0), Some(3), "{mode:?} {state}");
+                let res = block_on(r.query(&mut p, "SET NAMES latin1"));
+                assert!(res.is_ok(), "{mode:?} {state}: {res:?}");
+            }
         }
     }
+}
+
+/// The same for prepared statements the PoC executes: owned by the PoC (blocked at PREPARE),
+/// or shared and falling back at EXECUTE.
+#[test]
+fn stale_read_states_never_execute_prepared_table_reads_on_the_poc() {
+    for state in [
+        "tidb_enable_external_ts_read",
+        "tidb_snapshot",
+        "tidb_read_staleness",
+        "tx_read_ts",
+    ] {
+        let mut p = poc();
+        let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+        // PoC-owned.
+        script.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        // Shared; EXECUTE blocked on the new stack (the stale-read stub).
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        script.lock().unwrap().columns = vec![col("c")];
+        block_on(r.prepare(&mut p, 2, POINT)).unwrap();
+        assert!(matches!(r.owner(2), Some(Owner::Both { .. })));
+        // PoC-owned, reads no table.
+        script.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
+        block_on(r.prepare(&mut p, 3, "SELECT 1")).unwrap();
+        script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
+        for id in [1, 2] {
+            let res = block_on(r.execute(&mut p, id, vec![]));
+            assert_eq!(rows(&res).map(|r| r.0), Some(3), "{state}: {id}");
+        }
+        set_stale_read_state(&mut r, state);
+        p.log.clear();
+        for id in [1, 2] {
+            let res = block_on(r.execute(&mut p, id, vec![]));
+            assert_eq!(stale_read_error(&res), Some(state), "{state}: {id}");
+        }
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("execute ")),
+            "{state}: {:?}",
+            p.log
+        );
+        let res = block_on(r.execute(&mut p, 3, vec![]));
+        assert_eq!(rows(&res).map(|r| r.0), Some(3), "{state}");
+    }
+}
+
+/// [`Router::stale_read_state`]: none by default; the external ts read does not count for
+/// restricted (internal) SQL, as in Go's `validateStatementReadOnlyInStaleness`.
+#[test]
+fn stale_read_state_conditions() {
+    let p = poc();
+    let (mut r, _script) = scripted(NewStackMode::Fallback, &p);
+    assert_eq!(r.stale_read_state(), None);
+    set_stale_read_state(&mut r, "tidb_enable_external_ts_read");
+    r.new.session_mut().vars_mut().in_restricted_sql = true;
+    assert_eq!(r.stale_read_state(), None);
+    r.new.session_mut().vars_mut().in_restricted_sql = false;
+    assert_eq!(r.stale_read_state(), Some("tidb_enable_external_ts_read"));
+    r.new.session_mut().vars_mut().enable_external_ts_read = false;
+    r.new.session_mut().vars_mut().state.txn_ctx.is_staleness = true;
+    assert_eq!(r.stale_read_state(), Some("stale read transaction"));
 }
 
 /// Step 0: the InfoSchema versions must be equal; lagging and leading both go to the PoC.

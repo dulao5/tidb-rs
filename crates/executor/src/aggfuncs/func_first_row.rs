@@ -25,14 +25,14 @@ use super::func_sum::round_to_ret_tp;
 
 /// `basePartialResult4FirstRow` and the value of `partialResult4FirstRowXxx`.
 #[derive(Debug)]
-struct PartialResult4FirstRow<T> {
+pub(crate) struct PartialResult4FirstRow<T> {
     // isNull indicates whether the first row is null.
-    is_null: bool,
+    pub(crate) is_null: bool,
     // gotFirstRow indicates whether the first row has been got,
     // if so, we would avoid evaluating the values of the remained rows.
-    got_first_row: bool,
+    pub(crate) got_first_row: bool,
 
-    val: T,
+    pub(crate) val: T,
 }
 
 /// firstRow4Int.

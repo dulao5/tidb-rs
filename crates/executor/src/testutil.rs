@@ -156,6 +156,20 @@ pub fn mock_plan_with_work(rows: i64, work: MockWork) -> (Plan, Arc<MockCounters
     (Arc::new(mock), counters)
 }
 
+/// [`mock_plan`] whose single output column is `col` (a join needs distinct columns on its
+/// two sides).
+// glue: test double
+pub fn mock_plan_with_column(rows: i64, col: Arc<Column>) -> (Plan, Arc<MockCounters>) {
+    let (plan, counters) = mock_plan(rows);
+    let mut mock = plan
+        .as_any()
+        .downcast_ref::<MockPhysicalPlan>()
+        .expect("mock_plan builds a MockPhysicalPlan")
+        .clone();
+    mock.schema = new_schema(vec![col]);
+    (Arc::new(mock), counters)
+}
+
 impl MockPhysicalPlan {
     /// `GetExecutor`.
     // glue: test double (Go testutil.MockPhysicalPlan.GetExecutor)

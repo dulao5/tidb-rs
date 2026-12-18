@@ -2824,3 +2824,60 @@ fn physical_index_merge_reader_im1a_unit_parity() {
             .is_empty()
     );
 }
+
+/// `PhysicalHashJoin.CanUseHashJoinV2`: only an inner, left outer or right outer join with at
+/// least one equal key, no null-aware key and no `<=>` key can run on hash join v2; every
+/// other hash join runs on v1 in Go v8.5.8 even with `tidb_hash_join_version = optimized`.
+#[test]
+fn can_use_hash_join_v2_follows_go() {
+    use crate::logicalop::JoinType;
+    let key = |id: i64| {
+        Arc::new(Column {
+            unique_id: id,
+            ret_type: Arc::new(new_field_type(TypeLonglong)),
+            ..Column::default()
+        })
+    };
+    // (join type, equal keys, null-aware keys, IsNullEQ) -> CanUseHashJoinV2
+    let join = |tp: JoinType, keys: usize, na_keys: usize, null_eq: &[bool]| {
+        let p = PhysicalHashJoin {
+            base_join: BasePhysicalJoin {
+                join_type: tp,
+                left_join_keys: (0..keys).map(|i| key(i as i64 + 1)).collect(),
+                right_join_keys: (0..keys).map(|i| key(i as i64 + 11)).collect(),
+                left_na_join_keys: (0..na_keys).map(|i| key(i as i64 + 21)).collect(),
+                right_na_join_keys: (0..na_keys).map(|i| key(i as i64 + 31)).collect(),
+                is_null_eq: null_eq.to_vec(),
+                ..BasePhysicalJoin::default()
+            },
+            ..PhysicalHashJoin::default()
+        };
+        p.can_use_hash_join_v2()
+    };
+    for tp in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::RightOuterJoin,
+    ] {
+        assert!(join(tp, 1, 0, &[false]), "{tp:?}");
+        assert!(join(tp, 2, 0, &[false, false]), "{tp:?}");
+        // cross join: no equal key
+        assert!(!join(tp, 0, 0, &[]), "{tp:?}");
+        // null-aware keys (only planned for the semi joins, but checked for every type)
+        assert!(!join(tp, 1, 1, &[false]), "{tp:?}");
+        assert!(!join(tp, 0, 1, &[]), "{tp:?}");
+        // `<=>` on any key
+        assert!(!join(tp, 1, 0, &[true]), "{tp:?}");
+        assert!(!join(tp, 2, 0, &[false, true]), "{tp:?}");
+    }
+    for tp in [
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+        JoinType::LeftOuterSemiJoin,
+        JoinType::AntiLeftOuterSemiJoin,
+    ] {
+        assert!(!join(tp, 1, 0, &[false]), "{tp:?}");
+        assert!(!join(tp, 0, 1, &[]), "{tp:?}");
+        assert!(!join(tp, 0, 0, &[]), "{tp:?}");
+    }
+}

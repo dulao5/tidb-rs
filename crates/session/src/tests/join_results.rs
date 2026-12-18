@@ -2254,3 +2254,88 @@ fn lateral_over_a_using_join_returns_the_rows_without_lateral() {
     want.sort();
     assert_eq!(rows, want);
 }
+
+/// With `tidb_hash_join_version = optimized` Go v8.5.8 runs a hash join on v2 only when
+/// `PhysicalHashJoin.CanUseHashJoinV2()` holds (an inner / left outer / right outer join with
+/// an equal key, no null-aware key, no `<=>`; `IsHashJoinV2Supported()` is always true). Every
+/// other hash join (semi, anti semi, the null-aware anti semi join of `NOT IN`, the left outer
+/// semi joins of `EXISTS` / `IN` in the select list, a `<=>` join, a cross join) runs on v1
+/// and returns the rows and columns it returns with `legacy`; a join Go runs on v2 stops at
+/// the not yet ported v2 executor (D12.6) before any executor opens. The variable is set by
+/// the `SET_VAR` hint, the path that reaches the executor builder in strict mode.
+#[test]
+fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = join_tables_store();
+    let mut s = join_tables_session(&store);
+    let optimized = |sql: &str| {
+        sql.replacen(
+            "SELECT ",
+            "SELECT /*+ SET_VAR(tidb_hash_join_version=optimized) */ ",
+            1,
+        )
+    };
+    // (statement, the operator info of its HashJoin in EXPLAIN)
+    let v1: &[(&str, &str)] = &[
+        (
+            "SELECT a FROM t2 WHERE EXISTS (SELECT 1 FROM sbtest1 WHERE sbtest1.id = t2.b)",
+            "semi join",
+        ),
+        (
+            "SELECT a, EXISTS (SELECT 1 FROM sbtest1 WHERE sbtest1.id = t2.b) FROM t2",
+            "left outer semi join",
+        ),
+        (
+            "SELECT a FROM t2 WHERE NOT EXISTS (SELECT 1 FROM sbtest1 WHERE sbtest1.id = t2.b)",
+            "anti semi join",
+        ),
+        (
+            "SELECT a FROM t2 WHERE b NOT IN (SELECT id FROM sbtest1)",
+            "Null-aware anti semi join",
+        ),
+        (
+            "SELECT a, b IN (SELECT id FROM sbtest1) FROM t2",
+            "CARTESIAN left outer semi join",
+        ),
+        (
+            "SELECT x.a, y.b FROM t2 x JOIN t2 y ON x.b <=> y.b",
+            "inner join",
+        ),
+        (
+            "SELECT s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 WHERE s1.id = 1 AND s2.id = 2",
+            "CARTESIAN inner join",
+        ),
+    ];
+    let mut legacy = Vec::new();
+    for (sql, info) in v1 {
+        let plan = explain_rows(&mut s, &format!("EXPLAIN {sql}"));
+        assert!(
+            plan.iter()
+                .any(|r| r[0].starts_with("HashJoin") && r[4].starts_with(info)),
+            "{sql}: {plan:?}"
+        );
+        legacy.push(run_sorted(&mut s, sql));
+    }
+    let v2 = [
+        "SELECT x.a, y.b FROM t2 x JOIN t2 y ON x.b = y.b",
+        "SELECT x.a, y.a FROM t2 x LEFT JOIN t2 y ON x.b = y.b AND y.a > 1",
+        "SELECT x.a, y.a FROM t2 x RIGHT JOIN t2 y ON x.b = y.b",
+    ];
+    let v2_legacy: Vec<Ran> = v2.iter().map(|sql| run_sorted(&mut s, sql)).collect();
+
+    for ((sql, _), want) in v1.iter().zip(&legacy) {
+        let hinted = optimized(sql);
+        assert_eq!(&run_sorted(&mut s, &hinted), want, "{hinted}");
+    }
+    for sql in v2 {
+        let hinted = optimized(sql);
+        let e = run_text(&mut s, &hinted).unwrap_err();
+        assert_eq!(blocked(&e), Some("D12.6"), "{hinted}: {e:?}");
+        assert!(s.is_idle(), "{hinted}");
+    }
+    // The hint lasts one statement: the same joins run on v1 again.
+    for (sql, want) in v2.iter().zip(&v2_legacy) {
+        assert_eq!(&run_sorted(&mut s, sql), want, "{sql}");
+    }
+}

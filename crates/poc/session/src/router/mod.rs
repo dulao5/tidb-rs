@@ -13,6 +13,9 @@
 //!    `tidb_txn_mode` off their defaults, a variable the new session does not know
 //!    (diverged in the sync, [`sync`]), a cursor; then an admissible schema lease and equal
 //!    InfoSchema versions ([`Router::schema_check`]);
+//!    Under a stale-read state ([`Router::stale_read_state`]: those variables or
+//!    `tidb_enable_external_ts_read`) a statement that reaches the PoC and reads tables is
+//!    refused with 1235 in every mode: the PoC reads at the latest timestamp;
 //! 1. the statement kind (`SELECT` only) and 2. the AST pre-check ([`precheck`]);
 //! 3. the new stack plans; `Blocked(block)` (before any executor opened) restores the new
 //!    session ([`tidb_session::StmtCheckpoint`], §4.6) and falls back to the PoC (`fallback`) or
@@ -526,6 +529,65 @@ fn fallback_after_open(before: u64, after: u64) -> bool {
     after != before
 }
 
+/// Whether the PoC reads table data at a read timestamp for `stmt`: a `SELECT ... FROM` (the
+/// PoC lowers no subqueries, so a `SELECT` without `FROM` reads no table) or a `BEGIN`, whose
+/// transaction would read at its start timestamp. Under a stale-read state these are refused
+/// ([`Router::stale_read_state`]); `SET`, `USE`, `SHOW WARNINGS` / `SHOW VARIABLES`, `KILL`,
+/// `COMMIT`, `ROLLBACK` and table-free `SELECT`s return no table rows and still run.
+fn reads_at_read_ts(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Select(sel) => sel.from.is_some(),
+        Statement::Begin(_) => true,
+        Statement::Use(_)
+        | Statement::Set(_)
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::ShowWarnings { .. }
+        | Statement::Kill(_)
+        | Statement::ShowVariables { .. } => false,
+    }
+}
+
+/// The stale-read state of `vars` ([`Router::stale_read_state`]); also checked by the PoC's
+/// own table reads on its session variables (`--new-stack=off` included).
+pub(crate) fn stale_read_state_of(
+    vars: &tidb_sessionctx::variable::session::SessionVars,
+) -> Option<&'static str> {
+    if vars.snapshot_ts != 0 {
+        return Some("tidb_snapshot");
+    }
+    if vars.read_staleness != 0 {
+        return Some("tidb_read_staleness");
+    }
+    if vars
+        .state
+        .txn_read_ts
+        .as_ref()
+        .is_some_and(|t| t.peak_txn_read_ts() != 0)
+    {
+        return Some("tx_read_ts");
+    }
+    if vars.in_restricted_sql {
+        return None;
+    }
+    if vars.enable_external_ts_read {
+        return Some("tidb_enable_external_ts_read");
+    }
+    if vars.state.txn_ctx.is_staleness {
+        return Some("stale read transaction");
+    }
+    None
+}
+
+/// Error 1235 (`ErrNotSupportedYet`) for a table read under the stale-read state `state`
+/// ([`Router::stale_read_state`]): never a fallback to the PoC, which ignores the stale
+/// timestamp.
+pub(crate) fn stale_read_unsupported(state: &str) -> Error {
+    tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(vec![
+        tidb_base::gofmt::Arg::from(format!("{state} (stale reads)")),
+    ])
+}
+
 /// A statement for the new stack.
 enum NewOp<'a> {
     /// `COM_QUERY` (buffered): the statement (handed over, D05.3 spec §9.2), its text, and its
@@ -594,6 +656,10 @@ pub struct Router {
     /// Prepared statement ids whose lowered statement is a `SELECT` (used to set `ROW_COUNT()`
     /// `-1` vs `0` when the PoC executes or falls back to execute).
     select_stmts: HashSet<u32>,
+    /// Prepared statement ids whose PoC lowering reads table data at a read timestamp
+    /// ([`reads_at_read_ts`]): refused on the PoC under a stale-read state
+    /// ([`Router::stale_read_state`]).
+    poc_ts_reads: HashSet<u32>,
     /// Metric statement type recorded at `PREPARE` so `COM_STMT_EXECUTE` reports the actual
     /// statement kind (`Select`, `Begin`, `Commit`, `Rollback`, etc.) instead of `Select`.
     prepared_stmt_types: HashMap<u32, StmtType>,
@@ -818,6 +884,7 @@ impl Router {
             new,
             owners: HashMap::new(),
             select_stmts: HashSet::new(),
+            poc_ts_reads: HashSet::new(),
             prepared_stmt_types: HashMap::new(),
             unported_fn_stmts: HashMap::new(),
             poc_dirty: false,
@@ -946,6 +1013,25 @@ impl Router {
     /// Mutable access to the new stack (for connection control / command state sync).
     pub fn new_stack_mut(&mut self) -> &mut dyn NewStack {
         &mut *self.new
+    }
+
+    /// The new session's stale-read state, if any: Go reads tables at an older timestamp
+    /// (`tidb_snapshot`, `tidb_read_staleness`, `tx_read_ts`, `tidb_enable_external_ts_read`
+    /// from the session or inherited from the global value, or a stale-read transaction), and
+    /// the PoC, which reads at the latest timestamp, must never answer such a read (#1226).
+    /// Restricted (internal) SQL ignores the external ts read, as in Go's
+    /// `validateStatementReadOnlyInStaleness` (`pkg/session/session.go:2240`).
+    pub fn stale_read_state(&self) -> Option<&'static str> {
+        stale_read_state_of(self.new.session().vars())
+    }
+
+    /// The 1235 for a statement that would read tables on the PoC under a stale-read state:
+    /// stale reads are not ported (D05.4, stale read transactions), and the PoC would return
+    /// the latest rows instead of the rows at the stale timestamp. `None` when the session has
+    /// no stale-read state.
+    fn stale_read_refusal(&self) -> Option<SqlError> {
+        let state = self.stale_read_state()?;
+        Some(sql_error(&stale_read_unsupported(state)))
     }
 
     /// Step 0: the session condition that keeps statements on the PoC, if any.
@@ -1336,20 +1422,6 @@ impl Router {
                 "this statement on the PoC while the session variable '{name}' has a value the PoC cannot honour"
             ),
         )))
-    }
-
-    /// Runs a prepared statement on the PoC, unless the guard refuses it ([`Self::poc_unfit_error`]).
-    // glue: router guard of PoC execution after a new-stack SET
-    async fn run_poc_exec(
-        &mut self,
-        poc: &mut dyn PocEngine,
-        params: ExecParams<'_>,
-        stmt_id: u32,
-    ) -> Result<Response, SqlError> {
-        if let Some(e) = self.poc_unfit_error() {
-            return Err(e);
-        }
-        params.run_poc(poc, stmt_id).await
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
@@ -1839,6 +1911,13 @@ impl Router {
         if !started {
             poc.start_statement(crate::stmt_type(&lowered.stmt), parse);
         }
+        // The PoC reads at the latest timestamp: under a stale-read state a table read there
+        // would silently return the wrong rows, so it is refused (never a fallback).
+        if reads_at_read_ts(&lowered.stmt)
+            && let Some(e) = self.stale_read_refusal()
+        {
+            return self.fail(poc, e);
+        }
         // Go labels every statement's context before it runs (`ExecStmt.Exec`,
         // `pkg/executor/adapter.go:624-626`: `StmtCtx.StmtType = GetStmtLabel(stmt)`), and
         // `clientConn.addMetrics` labels the command's `sql_type` with it. The new session's
@@ -1997,6 +2076,7 @@ impl Router {
         self.new.txn_ended_elsewhere();
         for stmt_id in std::mem::take(&mut self.closed) {
             self.select_stmts.remove(&stmt_id);
+            self.poc_ts_reads.remove(&stmt_id);
             self.prepared_stmt_types.remove(&stmt_id);
             self.unported_fn_stmts.remove(&stmt_id);
             match self.owners.remove(&stmt_id) {
@@ -2561,6 +2641,11 @@ impl Router {
                 } else {
                     self.select_stmts.remove(&stmt_id);
                 }
+                if reads_at_read_ts(&lowered.stmt) {
+                    self.poc_ts_reads.insert(stmt_id);
+                } else {
+                    self.poc_ts_reads.remove(&stmt_id);
+                }
                 poc.prepare(stmt_id, lowered).await
             }
             Err(e) => {
@@ -2815,7 +2900,7 @@ impl Router {
             None => {
                 self.cursor = false;
                 poc.set_prev_stmt(&self.last);
-                self.run_poc_exec(poc, exec_params, stmt_id).await
+                self.run_poc_execute(poc, exec_params, stmt_id).await
             }
             Some(Owner::Poc(reason)) => {
                 self.cursor = false;
@@ -2864,7 +2949,7 @@ impl Router {
                         self.note(Engine::Poc.label(), reason.label());
                         poc.set_prev_stmt(&self.last);
                         let unported_fn = self.unported_fn_stmts.get(&stmt_id).cloned();
-                        self.run_poc_exec(poc, exec_params, stmt_id)
+                        self.run_poc_execute(poc, exec_params, stmt_id)
                             .await
                             .map_err(|e| Self::attribute_unported_fn_err(e, unported_fn.as_ref()))
                     }
@@ -2900,7 +2985,7 @@ impl Router {
                     }
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
                     poc.set_prev_stmt(&self.last);
-                    self.run_poc_exec(poc, exec_params, stmt_id).await
+                    self.run_poc_execute(poc, exec_params, stmt_id).await
                 } else if let Err(reason) = schema_res {
                     if external_shadow || in_new_txn {
                         self.note(NOWHERE, reason.label());
@@ -2919,7 +3004,7 @@ impl Router {
                     }
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
-                    self.run_poc_exec(poc, exec_params, stmt_id).await
+                    self.run_poc_execute(poc, exec_params, stmt_id).await
                 } else {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
@@ -3023,7 +3108,7 @@ impl Router {
                         Err(_) => {
                             poc.set_prev_stmt(&self.last);
                             match fallback_exec {
-                                Some(fb) => match self.run_poc_exec(poc, fb, stmt_id).await {
+                                Some(fb) => match self.run_poc_execute(poc, fb, stmt_id).await {
                                     Ok(resp) => check_columns(&columns, &resp).map(|()| resp),
                                     Err(e) => Err(e),
                                 },
@@ -3158,6 +3243,31 @@ impl Router {
         QueryCoreOutcome::Poc(result)
     }
 
+    /// Runs a PoC-prepared statement on the PoC, unless it reads tables under a stale-read
+    /// state ([`Router::stale_read_state`]): then it is refused with 1235 like the text path
+    /// ([`Router::run_poc_stmt`]), never answered with the latest rows, or while the session
+    /// holds a value the PoC cannot honour ([`Router::poc_unfit_error`]). The caller records
+    /// the result as the previous statement's state.
+    async fn run_poc_execute(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        exec_params: ExecParams<'_>,
+        stmt_id: u32,
+    ) -> Result<Response, SqlError> {
+        if self.poc_ts_reads.contains(&stmt_id)
+            && let Some(e) = self.stale_read_refusal()
+        {
+            // Like `fail`: the PoC's older warnings go at the end of the command.
+            self.poc_warnings_stale = true;
+            return Err(e);
+        }
+        // A new-stack `SET` left a value the PoC cannot honour (`specs/D12.12-set` §3.3).
+        if let Some(e) = self.poc_unfit_error() {
+            return Err(e);
+        }
+        exec_params.run_poc(poc, stmt_id).await
+    }
+
     /// Returns the new-stack statement ID for `stmt_id`, if the new stack owns or shares it.
     pub(crate) fn new_stack_stmt_id(&self, stmt_id: u32) -> Option<u32> {
         match self.owners.get(&stmt_id) {
@@ -3173,6 +3283,7 @@ impl Router {
     pub(crate) fn reset_after_set_session_states(&mut self, poc: &mut dyn PocEngine) {
         self.owners.clear();
         self.select_stmts.clear();
+        self.poc_ts_reads.clear();
         self.prepared_stmt_types.clear();
         self.unported_fn_stmts.clear();
         self.closed.clear();

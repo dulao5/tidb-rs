@@ -21,9 +21,11 @@ use tidb_types::{MyDecimal, decimal_add, decimal_div, decimal_sub, new_dec_from_
 
 use super::aggfuncs::{
     AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, SlidingWindowAggFunc,
-    partial_result_mut,
+    deserialize_partial_result_common, partial_result_mut, partial_result_ref,
 };
 use super::func_sum::round_to_ret_tp;
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 // All the following avg function implementations return the decimal result,
 // which store the partial results in "partialResult4AvgDecimal".
@@ -39,9 +41,9 @@ pub struct BaseAvgDecimal {
 }
 
 #[derive(Debug, Default)]
-struct PartialResult4AvgDecimal {
-    sum: MyDecimal,
-    count: i64,
+pub(crate) struct PartialResult4AvgDecimal {
+    pub(crate) sum: MyDecimal,
+    pub(crate) count: i64,
 }
 
 /// `sum / count` rounded to `retTp` (the tail of both DECIMAL `AppendFinalResult2Chunk`s).
@@ -93,6 +95,35 @@ impl BaseAvgDecimal {
         let p = partial_result_mut::<PartialResult4AvgDecimal>(pr);
         append_avg_decimal(&self.base, ctx, p, chk)
     }
+
+    // go: baseAvgDecimal.SerializePartialResult L1
+    pub fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4AvgDecimal>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_avg_decimal(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: baseAvgDecimal.DeserializePartialResult L2 (memDelta dropped, A1)
+    pub fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
+    // go: baseAvgDecimal.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4AvgDecimal>(&mut pr);
+        if !helper.deserialize_partial_result4_avg_decimal(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 macro_rules! forward_base_avg_decimal {
@@ -115,6 +146,22 @@ macro_rules! forward_base_avg_decimal {
             chk: &mut Chunk,
         ) -> Result<(), Error> {
             self.base.append_final_result2_chunk(sctx, pr, chk)
+        }
+
+        // glue: baseAvgDecimal.SerializePartialResult through the embedded struct (M-SELF)
+        fn serialize_partial_result(
+            &self,
+            partial_result: &PartialResult,
+            chk: &mut Chunk,
+            spill_helper: &mut SerializeHelper,
+        ) {
+            self.base
+                .serialize_partial_result(partial_result, chk, spill_helper);
+        }
+
+        // glue: baseAvgDecimal.DeserializePartialResult through the embedded struct (M-SELF)
+        fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+            self.base.deserialize_partial_result(src)
         }
     };
 }
@@ -357,9 +404,9 @@ pub struct BaseAvgFloat64 {
 }
 
 #[derive(Debug, Default)]
-struct PartialResult4AvgFloat64 {
-    sum: f64,
-    count: i64,
+pub(crate) struct PartialResult4AvgFloat64 {
+    pub(crate) sum: f64,
+    pub(crate) count: i64,
 }
 
 impl BaseAvgFloat64 {
@@ -390,6 +437,35 @@ impl BaseAvgFloat64 {
         }
         Ok(())
     }
+
+    // go: baseAvgFloat64.SerializePartialResult L1
+    pub fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4AvgFloat64>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_avg_float64(pr);
+        chk.append_bytes(self.base.col(), res_buf);
+    }
+
+    // go: baseAvgFloat64.DeserializePartialResult L2 (memDelta dropped, A1)
+    pub fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
+    // go: baseAvgFloat64.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4AvgFloat64>(&mut pr);
+        if !helper.deserialize_partial_result4_avg_float64(result) {
+            return None;
+        }
+        Some(pr)
+    }
 }
 
 macro_rules! forward_base_avg_float64 {
@@ -412,6 +488,22 @@ macro_rules! forward_base_avg_float64 {
             chk: &mut Chunk,
         ) -> Result<(), Error> {
             self.$($base).+.append_final_result2_chunk(sctx, pr, chk)
+        }
+
+        // glue: baseAvgFloat64.SerializePartialResult through the embedded struct (M-SELF)
+        fn serialize_partial_result(
+            &self,
+            partial_result: &PartialResult,
+            chk: &mut Chunk,
+            spill_helper: &mut SerializeHelper,
+        ) {
+            self.$($base)
+                .+.serialize_partial_result(partial_result, chk, spill_helper);
+        }
+
+        // glue: baseAvgFloat64.DeserializePartialResult through the embedded struct (M-SELF)
+        fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+            self.$($base).+.deserialize_partial_result(src)
         }
     };
 }

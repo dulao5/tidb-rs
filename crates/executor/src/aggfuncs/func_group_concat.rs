@@ -39,8 +39,11 @@ use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::Datum;
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
+use super::spill_deserialize_helper::DeserializeHelper;
+use super::spill_serialize_helper::SerializeHelper;
 
 /// baseGroupConcat4String.
 #[derive(Clone)]
@@ -120,14 +123,14 @@ impl BaseGroupConcat4String {
 }
 
 #[derive(Debug)]
-struct BasePartialResult4GroupConcat {
-    vals_buf: AllocVec<u8, ColAlloc>,
-    buffer: Option<AllocVec<u8, ColAlloc>>,
+pub(crate) struct BasePartialResult4GroupConcat {
+    pub(crate) vals_buf: AllocVec<u8, ColAlloc>,
+    pub(crate) buffer: Option<AllocVec<u8, ColAlloc>>,
 }
 
 #[derive(Debug)]
-struct PartialResult4GroupConcat {
-    base: BasePartialResult4GroupConcat,
+pub(crate) struct PartialResult4GroupConcat {
+    pub(crate) base: BasePartialResult4GroupConcat,
 }
 
 /// groupConcat.
@@ -245,6 +248,25 @@ impl AggFunc for GroupConcat {
         self.base.truncate_partial_result_if_need(sctx, p2_buf)
     }
 
+    // go: groupConcat.SerializePartialResult L1
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4GroupConcat>(partial_result);
+        let res_buf = spill_helper.serialize_partial_result4_group_concat(pr);
+        chk.append_bytes(self.base.base.col(), res_buf);
+    }
+
+    // go: groupConcat.DeserializePartialResult L2 (memDelta dropped, A1)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            self.deserialize_for_spill(helper)
+        })
+    }
+
     // go: groupConcat.SetTruncated L2 (Arc<AtomicI32> for *int32, spec §5.1)
     fn set_truncated(&mut self, t: Arc<AtomicI32>) {
         self.base.truncated = t;
@@ -258,6 +280,18 @@ impl AggFunc for GroupConcat {
     // glue: A1 3.3 TrackedAlloc of the partial result buffers (spec §5.3)
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.alloc = alloc;
+    }
+}
+
+impl GroupConcat {
+    // go: groupConcat.deserializeForSpill L2 (memDelta dropped, A1)
+    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<PartialResult> {
+        let mut pr = self.alloc_partial_result();
+        let result = partial_result_mut::<PartialResult4GroupConcat>(&mut pr);
+        if !helper.deserialize_partial_result4_group_concat(result) {
+            return None;
+        }
+        Some(pr)
     }
 }
 
