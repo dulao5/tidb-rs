@@ -1040,6 +1040,23 @@ impl Router {
         Some(sql_error(&stale_read_unsupported(state)))
     }
 
+    /// Whether `stmt` is a stale read by its own `AS OF TIMESTAMP` (D05.4 stale read spec §4
+    /// SR3): a table name with `AS OF` on which `Preprocess` reaches the stale read
+    /// processor's `OnSelectTable`, or an `EXECUTE` of a statement whose `PREPARE` left a
+    /// `SnapshotTSEvaluator`. Such a statement never falls back to the PoC, which reads at
+    /// the latest timestamp (it refuses `AS OF` itself, `tidb_sql::ir`): a boundary stub of
+    /// the new stack is returned as its 1235.
+    // glue: router fallback guard for statement-level stale reads (D05.4 stale read spec §4 SR3)
+    fn stale_read_as_of(&self, stmt: &ast::Stmt) -> bool {
+        use tidb_planner::core::preprocess::{StaleReadCallSites, stale_read_call_sites};
+        match stale_read_call_sites(self.new.session().vars(), stmt) {
+            StaleReadCallSites::SelectTables(tables) => tables.iter().any(|t| t.as_of.is_some()),
+            StaleReadCallSites::ExecutePrepared(prepared) => {
+                prepared.lock().snapshot_ts_evaluator.is_some()
+            }
+        }
+    }
+
     /// Step 0: the session condition that keeps statements on the PoC, if any.
     pub fn session_condition(&self, poc: &dyn PocEngine) -> Option<&'static str> {
         let vars = self.new.session().vars();
@@ -1765,7 +1782,10 @@ impl Router {
                 let stmt_type = Self::ast_stmt_type(&stmt);
                 poc.start_statement(stmt_type, parse);
                 started = true;
-                let fallback = self.mode != NewStackMode::Strict && !in_new_txn;
+                // A statement-level stale read never falls back (spec §4 SR3).
+                let fallback = self.mode != NewStackMode::Strict
+                    && !in_new_txn
+                    && !self.stale_read_as_of(&stmt);
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1820,7 +1840,7 @@ impl Router {
                         }
                     }
                     Err(NotRun::Blocked(block)) => {
-                        if self.mode == NewStackMode::Strict || in_new_txn {
+                        if !fallback {
                             let err = tidb_base::blocked::blocked(
                                 &block,
                                 "this statement on the new stack",

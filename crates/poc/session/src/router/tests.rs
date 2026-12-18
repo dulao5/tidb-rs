@@ -698,6 +698,12 @@ fn kind_and_ast_precheck() {
         // D09.5: set operations (UNION / INTERSECT / EXCEPT), including derived tables and subqueries.
         "SELECT 1 UNION SELECT 2",
         "SELECT 1 UNION ALL SELECT 2",
+        // D05.4 stale read SR3: `AS OF TIMESTAMP` routes to the new stack, at any depth.
+        "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
+        "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
+        "SELECT (SELECT v FROM t AS OF TIMESTAMP @a WHERE id = 1) AS v",
         "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
         "SELECT c FROM t INTERSECT SELECT c FROM u",
         "SELECT c FROM t EXCEPT SELECT c FROM u",
@@ -755,15 +761,11 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
             Reason::Ast("locking clause"),
         ),
-        // Unported functions, AS OF, and parameter markers in a join's ON condition
-        // or table stay with the PoC.
+        // Unported functions and parameter markers in a join's ON condition stay with the
+        // PoC.
         (
             "SELECT c FROM t JOIN u ON json_schema_valid('{}', t.id) = u.id",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT c FROM t JOIN u ON t.id = ?",
@@ -778,10 +780,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM (SELECT json_schema_valid('{}', c) AS c FROM t) x",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
@@ -870,14 +868,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT DISTINCT c FROM t FOR UPDATE",
             Reason::Ast("locking clause"),
-        ),
-        (
-            "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
-            Reason::Ast("AS OF"),
-        ),
-        (
-            "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
-            Reason::Ast("AS OF"),
         ),
         (
             "SELECT SUM(json_schema_valid('{}', c)) OVER () FROM t",
@@ -1097,6 +1087,37 @@ fn stale_read_states_never_read_tables_on_the_poc() {
                 assert!(res.is_ok(), "{mode:?} {state}: {res:?}");
             }
         }
+    }
+}
+
+/// A statement-level stale read (`AS OF TIMESTAMP`, D05.4 stale read spec §4 SR3) routes to
+/// the new stack and never falls back to the PoC: a boundary stub there is the client's 1235
+/// (the new stack's own, not the PoC's refusal of `AS OF` after a fallback), also in fallback
+/// mode, while the same read without `AS OF` still falls back.
+#[test]
+fn as_of_reads_never_fall_back_to_the_poc() {
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
+    let res = block_on(r.query(&mut p, "SELECT c FROM test.t WHERE id = 1"));
+    assert_eq!(rows(&res).map(|r| r.0), Some(3));
+    for sql in [
+        "SELECT c FROM test.t AS OF TIMESTAMP NOW() WHERE id = 1",
+        "SELECT (SELECT c FROM test.t AS OF TIMESTAMP @a WHERE id = 1) AS v",
+        "SELECT c FROM (SELECT c FROM test.t AS OF TIMESTAMP NOW()) x",
+    ] {
+        p.log.clear();
+        script.lock().unwrap().log.clear();
+        assert_eq!(r.route(&parse(sql), &p, false), Route::New, "{sql}");
+        let res = block_on(r.query(&mut p, sql));
+        let want = sql_error(&blocked("D05.4", "this statement on the new stack"));
+        assert_eq!(res.as_ref().err(), Some(&want), "{sql}");
+        assert!(!script.lock().unwrap().log.is_empty(), "{sql}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run ")),
+            "{sql}: {:?}",
+            p.log
+        );
     }
 }
 

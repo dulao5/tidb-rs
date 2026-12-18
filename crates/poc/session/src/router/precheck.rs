@@ -5,7 +5,7 @@
 
 use tidb_parser::ast::{
     Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, SetOprNode, SetOprSelectList,
-    SetOprStmt, Stmt, TableName, WithClause,
+    SetOprStmt, Stmt, WithClause,
 };
 
 /// A query statement candidate for the new stack: `SELECT` or a set operation (`UNION` /
@@ -261,9 +261,8 @@ pub(super) fn show_precheck(
         return Err(Reject::reason(super::Reason::Kind));
     }
     let mut v = Walker::new(false);
-    if let Some(t) = &show.table {
-        table_name(t).map_err(|msg| Reject::reason(super::Reason::Ast(msg)))?;
-        if matches!(
+    if let Some(t) = &show.table
+        && matches!(
             show.tp,
             T::Columns
                 | T::Index
@@ -271,19 +270,19 @@ pub(super) fn show_precheck(
                 | T::CreateView
                 | T::CreateSequence
                 | T::TableNextRowId
-        ) {
-            let schema = if !t.schema.o.is_empty() {
-                t.schema.o.as_str()
-            } else if !show.db_name.is_empty() {
-                show.db_name.as_str()
-            } else {
-                current_db
-            };
-            if schema.eq_ignore_ascii_case("information_schema")
-                && tidb_infoschema::memtables::is_unported_information_schema_table(&t.name.o)
-            {
-                return Err(Reject::reason(super::Reason::Blocked("D06.6".to_owned())));
-            }
+        )
+    {
+        let schema = if !t.schema.o.is_empty() {
+            t.schema.o.as_str()
+        } else if !show.db_name.is_empty() {
+            show.db_name.as_str()
+        } else {
+            current_db
+        };
+        if schema.eq_ignore_ascii_case("information_schema")
+            && tidb_infoschema::memtables::is_unported_information_schema_table(&t.name.o)
+        {
+            return Err(Reject::reason(super::Reason::Blocked("D06.6".to_owned())));
         }
     }
     if let Some(pat) = &show.pattern {
@@ -410,12 +409,14 @@ fn table_refs(j: &tidb_parser::ast::Join, v: &mut Walker) -> Result<(), &'static
 }
 
 /// One side of a join: a base table (with or without an alias), a derived table or a nested
-/// join.
+/// join. A base table with `AS OF TIMESTAMP` is admitted (D05.4 stale read spec §4 SR3: the
+/// new stack runs the stale read, and the router never falls back to the PoC for it,
+/// [`super::Router::stale_read_as_of`]).
 fn result_set_node(n: &ResultSetNode, v: &mut Walker) -> Result<(), &'static str> {
     match n {
-        ResultSetNode::TableName(t) => table_name(t).or_else(|m| v.reject(m)),
+        ResultSetNode::TableName(_) => Ok(()),
         ResultSetNode::TableSource(ts) => match &ts.source {
-            ResultSetNode::TableName(t) => table_name(t).or_else(|m| v.reject(m)),
+            ResultSetNode::TableName(_) => Ok(()),
             ResultSetNode::Join(inner) => table_refs(inner, v),
             ResultSetNode::Select(sel) => ast_precheck_inner(sel, false, v),
             ResultSetNode::SetOpr(set) => set_opr_precheck_stmt(set, v),
@@ -428,13 +429,6 @@ fn result_set_node(n: &ResultSetNode, v: &mut Walker) -> Result<(), &'static str
         ResultSetNode::SetOpr(set) => set_opr_precheck_stmt(set, v),
         ResultSetNode::Unported(_) => v.reject("unported syntax"),
     }
-}
-
-fn table_name(t: &TableName) -> Result<(), &'static str> {
-    if t.as_of.is_some() {
-        return Err("AS OF");
-    }
-    Ok(())
 }
 
 struct Walker {
