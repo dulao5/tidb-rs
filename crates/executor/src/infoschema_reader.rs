@@ -3579,7 +3579,7 @@ pub(crate) struct DataLockWaitsTableRetriever {
     batch_size: usize,
 }
 
-// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D07.1)
+// glue: DATA_LOCK_WAITS resolving_locks is empty until client-rust exposes LockResolver.Resolving() (#1264, blocked-by:D12.13)
 fn fetch_resolving_locks() -> Vec<DiagResolvingLock> {
     Vec::new()
 }
@@ -3602,7 +3602,7 @@ impl DataLockWaitsTableRetriever {
             store,
             has_process_priv,
             lock_waits: Vec::new(),
-            resolving_locks: fetch_resolving_locks(),
+            resolving_locks: Vec::new(),
             initialized: false,
             retrieved: false,
             total_rows: 0,
@@ -3630,7 +3630,7 @@ impl DataLockWaitsTableRetriever {
     ///   `CSD8c`) rather than silently returning `NULL` where Go queries
     ///   `CLUSTER_STATEMENTS_SUMMARY*`.
     /// - `resolving_locks` is empty until `client-rust` exposes `LockResolver.Resolving()`
-    ///   (#1264, tracked via `blocked-by:D07.1` in `fetch_resolving_locks`).
+    ///   (#1264, tracked via `blocked-by:D12.13` in `fetch_resolving_locks`).
     // go: dataLockWaitsTableRetriever.retrieve L2 (R99/#1254 batch-sliced digest decode avoids >1024 OOB panic; SQL_DIGEST_TEXT checks local StmtSummaryByDigestMap and returns 1235 on unknown digest until CSD8c; resolving_locks tracked in #1264)
     pub(crate) async fn retrieve(&mut self) -> Result<Vec<Vec<Datum>>, Error> {
         let _ = &self.table;
@@ -3652,6 +3652,9 @@ impl DataLockWaitsTableRetriever {
                     self.retrieved = true;
                     return Err(err);
                 }
+            }
+            if self.resolving_locks.is_empty() {
+                self.resolving_locks = fetch_resolving_locks();
             }
             self.total_rows = self.lock_waits.len() + self.resolving_locks.len();
             self.batch_size = 1024;
@@ -3840,28 +3843,33 @@ fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     s
 }
 
+// glue: async Go net.ResolveTCPAddr("", raw) helper preferring first IPv4 unless literal IPv6
+async fn resolve_tcp_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(sa) = raw.parse::<std::net::SocketAddr>() {
+        return Some(sa);
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(raw).await.ok()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.first().copied())
+}
+
 // glue: Go ServerInfo.ResolveLoopBackAddr (pkg/infoschema/tables.go:1821-1837)
-fn resolve_loopback_addr(address: &mut String, status_addr: &mut String) {
-    use std::net::{SocketAddr, ToSocketAddrs as _};
-    let resolve_tcp = |raw: &str| -> Option<SocketAddr> {
-        raw.parse::<SocketAddr>()
-            .ok()
-            .or_else(|| raw.to_socket_addrs().ok().and_then(|mut it| it.next()))
-    };
-    let Some(mut a) = resolve_tcp(address) else {
+async fn resolve_loopback_addr(address: &mut String, status_addr: &mut String) {
+    let Some(a) = resolve_tcp_addr(address).await else {
         return;
     };
-    let Some(mut s) = resolve_tcp(status_addr) else {
+    let Some(s) = resolve_tcp_addr(status_addr).await else {
         return;
     };
     let a_lo = a.ip().is_loopback() || a.ip().is_unspecified();
     let s_lo = s.ip().is_loopback() || s.ip().is_unspecified();
     if a_lo && !s_lo {
-        a.set_ip(s.ip());
-        *address = a.to_string();
+        *address = std::net::SocketAddr::new(s.ip(), a.port()).to_string();
     } else if !a_lo && s_lo {
-        s.set_ip(a.ip());
-        *status_addr = s.to_string();
+        *status_addr = std::net::SocketAddr::new(a.ip(), s.port()).to_string();
     }
 }
 
@@ -3974,7 +3982,7 @@ impl TiFlashSystemTableRetriever {
             }
             let mut address = store.address;
             let mut status_addr = store.status_address;
-            resolve_loopback_addr(&mut address, &mut status_addr);
+            resolve_loopback_addr(&mut address, &mut status_addr).await;
             if !self.extractor.tiflash_instances.is_empty()
                 && !self.extractor.tiflash_instances.contains(&address)
             {
@@ -5897,11 +5905,24 @@ mod tests {
         assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.13"));
         assert!(err.to_string().contains("CSD8c"), "got: {err}");
 
-        // 5. resolve_loopback_addr handles hostnames (e.g. localhost) like Go net.ResolveTCPAddr.
+        // 5. Async resolve_tcp_addr / resolve_loopback_addr: prefers first IPv4 for dual-stack
+        //    hostnames (matching Go net.ResolveTCPAddr) and handles cross-family replacement.
+        let resolved_lo = resolve_tcp_addr("localhost:3930").await.unwrap();
+        assert!(
+            resolved_lo.is_ipv4(),
+            "expected IPv4 preference for localhost, got {resolved_lo}"
+        );
+        assert_eq!(resolved_lo.port(), 3930);
+
         let mut host_addr = "localhost:3930".to_owned();
         let mut real_status = "10.0.0.5:20170".to_owned();
-        resolve_loopback_addr(&mut host_addr, &mut real_status);
+        resolve_loopback_addr(&mut host_addr, &mut real_status).await;
         assert_eq!(host_addr, "10.0.0.5:3930");
+
+        let mut lo_v4 = "127.0.0.1:3930".to_owned();
+        let mut real_v6 = "[2001:db8::1]:20170".to_owned();
+        resolve_loopback_addr(&mut lo_v4, &mut real_v6).await;
+        assert_eq!(lo_v4, "[2001:db8::1]:3930");
     }
 
     #[tokio::test]

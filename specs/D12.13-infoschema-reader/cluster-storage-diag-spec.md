@@ -190,7 +190,7 @@
 
 1. **`DATA_LOCK_WAITS` 批次索引越界 panic（`infoschema_reader.go:3167-3177,3234,3241`）与已知边界差异**：Go 分配 `digests = make([]string, end-start)`（`batchSize = 1024`）却按全局下标 `i` 遍历全部 `r.lockWaits`，>1024 必然越界 panic、`start > 0` 错位。`CSD5` 已按 Art. 9.3 立 `R99`（`#1254` `go-bug-fixed`）。同时：
    - **`SQL_DIGEST_TEXT`**：严禁调用 `SQLDigestTextRetriever::retrieve_global`（内部调 `GetRestrictedSQLExecutor` `blocked("D00.3")`）；`CSD5` 先查本地 `StmtSummaryByDigestMap`，若请求 `SQL_DIGEST_TEXT` 且存在本地未命中的非空 digest，返回 `ErrNotSupportedYet`（`1235`，`blocked-by:D12.13`）防静默返回 `NULL`，`CSD8c` 补齐对未命中 digest 直接发 `AllTiDB` `CmdCop` 查 `CLUSTER_STATEMENTS_SUMMARY*` 后移除该守卫；
-   - **`resolving_locks`（已知差异，跟踪于 `#1264`）**：Go 还会追加 `LockResolver.Resolving()`（读写路径通过 `RecordResolvingLocks` 记录正在解的锁）；当前 `dulao5/client-rust` 尚未记录或暴露该接口，`CSD5` 将其登记为 `blocked-by:D07.1` stub（`fetch_resolving_locks`），待 `client-rust` 补充 API 后接入。
+   - **`resolving_locks`（已知差异，跟踪于 `#1264`）**：Go 还会追加 `LockResolver.Resolving()`（读写路径通过 `RecordResolvingLocks` 记录正在解的锁）；当前 `dulao5/client-rust` 尚未记录或暴露该接口，`CSD5` 将其登记为 `blocked-by:D12.13` stub（`fetch_resolving_locks`），待 `client-rust` 补充 API 后接入。
 2. **`NewFrameItemFromRegionKey` 双赋 `TableID`（`pkg/store/helper/helper.go:548-549`）**：对大于 `TablePrefix()` 的键漏赋 `frame.IndexID = math.MaxInt64`（属 `D03.2`），`CSD4` 移植时须对照 Go v8.5.8 实测决定保留或立 Art. 9.3 ruling。
 3. **`TIDB_HOT_REGIONS.REGION_COUNT` 恒 0 与读写过滤不对称（`helper.go:337`, `infoschema_reader.go:2228,2233,2262`）**：`FetchHotRegion` 从未填充 `RegionMetric.Count`，按 Go 原样保持 `0`；另 Go 在 `setDataForTiDBHotRegions` 中读热点传 `FilterMemDBs`、写热点传 `nil`（`:2228,2233`），移植时精确保持该不对称行为。
 4. **`TIDB_HOT_REGIONS_HISTORY` `updateTimestamp.In(tz)` 丢弃返回值（`memtable_reader.go:850-852`）**：`CSD4` 须在非 UTC 时区下实测 Go v8.5.8 `UPDATE_TIME` 输出以决定对齐或立 ruling。
