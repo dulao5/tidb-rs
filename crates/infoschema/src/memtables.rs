@@ -97,6 +97,10 @@ pub const TableClientErrorsSummaryGlobal: &str = "CLIENT_ERRORS_SUMMARY_GLOBAL";
 pub const TableClientErrorsSummaryByUser: &str = "CLIENT_ERRORS_SUMMARY_BY_USER";
 /// TableClientErrorsSummaryByHost is the string constant of client errors summary by host table.
 pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST";
+/// TableTiKVStoreStatus is the string constant of infoschema table.
+pub const TableTiKVStoreStatus: &str = "TIKV_STORE_STATUS";
+/// TableTiKVRegionStatus is the string constant of infoschema table.
+pub const TableTiKVRegionStatus: &str = "TIKV_REGION_STATUS";
 /// TableTiDBServersInfo is the string constant of TiDB server information table.
 pub const TableTiDBServersInfo: &str = "TIDB_SERVERS_INFO";
 /// TableMetricTables is a table that contains all metrics table definition.
@@ -177,6 +181,8 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
     ),
     (TableProcesslist, InformationSchemaDBID + 33),
     (TableTiDBIndexes, InformationSchemaDBID + 34),
+    (TableTiKVStoreStatus, InformationSchemaDBID + 37),
+    (TableTiKVRegionStatus, InformationSchemaDBID + 39),
     (TableTiDBServersInfo, InformationSchemaDBID + 41),
     (TableClusterInfo, InformationSchemaDBID + 42),
     (TableClusterConfig, InformationSchemaDBID + 43),
@@ -2018,6 +2024,68 @@ fn table_runaway_watches_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `TableTiKVStoreStatusCols` (`pkg/infoschema/tables.go:1022-1042`, 19 columns).
+// glue: Go package-level var TableTiKVStoreStatusCols (pkg/infoschema/tables.go)
+fn table_tikv_store_status_cols() -> Vec<columnInfo> {
+    vec![
+        col("STORE_ID", mysql::TypeLonglong, 21),
+        col("ADDRESS", mysql::TypeVarchar, 64),
+        col("STORE_STATE", mysql::TypeLonglong, 21),
+        col("STORE_STATE_NAME", mysql::TypeVarchar, 64),
+        col("LABEL", mysql::TypeJSON, 51),
+        col("VERSION", mysql::TypeVarchar, 64),
+        col("CAPACITY", mysql::TypeVarchar, 64),
+        col("AVAILABLE", mysql::TypeVarchar, 64),
+        col("LEADER_COUNT", mysql::TypeLonglong, 21),
+        col("LEADER_WEIGHT", mysql::TypeDouble, 22),
+        col("LEADER_SCORE", mysql::TypeDouble, 22),
+        col("LEADER_SIZE", mysql::TypeLonglong, 21),
+        col("REGION_COUNT", mysql::TypeLonglong, 21),
+        col("REGION_WEIGHT", mysql::TypeDouble, 22),
+        col("REGION_SCORE", mysql::TypeDouble, 22),
+        col("REGION_SIZE", mysql::TypeLonglong, 21),
+        col("START_TS", mysql::TypeDatetime, 0),
+        col("LAST_HEARTBEAT_TS", mysql::TypeDatetime, 0),
+        col("UPTIME", mysql::TypeVarchar, 64),
+    ]
+}
+
+/// `TableTiKVRegionStatusCols` (`pkg/infoschema/tables.go:1062-1083`, 20 columns).
+// glue: Go package-level var TableTiKVRegionStatusCols (pkg/infoschema/tables.go)
+fn table_tikv_region_status_cols() -> Vec<columnInfo> {
+    let def_zero = || AnyValue::Value(tidb_base::gostd::json::Value::Int(0));
+    vec![
+        col("REGION_ID", mysql::TypeLonglong, 21),
+        col("START_KEY", mysql::TypeBlob, UnspecifiedLength),
+        col("END_KEY", mysql::TypeBlob, UnspecifiedLength),
+        col("TABLE_ID", mysql::TypeLonglong, 21),
+        col("DB_NAME", mysql::TypeVarchar, 64),
+        col("TABLE_NAME", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("IS_INDEX", mysql::TypeTiny, 1)
+        },
+        col("INDEX_ID", mysql::TypeLonglong, 21),
+        col("INDEX_NAME", mysql::TypeVarchar, 64),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            deflt: def_zero(),
+            ..col("IS_PARTITION", mysql::TypeTiny, 1)
+        },
+        col("PARTITION_ID", mysql::TypeLonglong, 21),
+        col("PARTITION_NAME", mysql::TypeVarchar, 64),
+        col("EPOCH_CONF_VER", mysql::TypeLonglong, 21),
+        col("EPOCH_VERSION", mysql::TypeLonglong, 21),
+        col("WRITTEN_BYTES", mysql::TypeLonglong, 21),
+        col("READ_BYTES", mysql::TypeLonglong, 21),
+        col("APPROXIMATE_SIZE", mysql::TypeLonglong, 21),
+        col("APPROXIMATE_KEYS", mysql::TypeLonglong, 21),
+        col("REPLICATIONSTATUS_STATE", mysql::TypeVarchar, 64),
+        col("REPLICATIONSTATUS_STATEID", mysql::TypeLonglong, 21),
+    ]
+}
+
 /// `tableTiDBServersInfoCols` (`pkg/infoschema/tables.go:1104-1113`, 8 columns).
 // glue: Go package-level var tableTiDBServersInfoCols (pkg/infoschema/tables.go)
 fn table_tidb_servers_info_cols() -> Vec<columnInfo> {
@@ -2074,6 +2142,8 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
             ),
             (TableProcesslist, table_processlist_cols()),
             (TableTiDBIndexes, table_tidb_indexes_cols()),
+            (TableTiKVStoreStatus, table_tikv_store_status_cols()),
+            (TableTiKVRegionStatus, table_tikv_region_status_cols()),
             (TableTiDBServersInfo, table_tidb_servers_info_cols()),
             (TableClusterInfo, table_cluster_info_cols()),
             (TableClusterConfig, table_cluster_config_cols()),
@@ -3074,5 +3144,53 @@ mod tests {
             create_info_schema_table(Allocators::default(), None, Arc::new(metric_meta)).unwrap();
         assert!(metric_tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("metrics_tables"));
+    }
+
+    #[test]
+    fn csd2a_tikv_store_and_region_status_meta_match_go() {
+        let store_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiKVStoreStatus)
+            .unwrap()
+            .1;
+        let mut store_meta = build_table_meta(TableTiKVStoreStatus, store_cols);
+        store_meta.id = table_id(TableTiKVStoreStatus).unwrap();
+        assert_eq!(store_meta.id, InformationSchemaDBID + 37);
+        assert_eq!(store_meta.columns.as_ref().unwrap().len(), 19);
+        assert_eq!(
+            store_meta.columns.as_ref().unwrap()[4]
+                .field_type
+                .get_type(),
+            mysql::TypeJSON
+        );
+        assert_eq!(
+            store_meta.columns.as_ref().unwrap()[16]
+                .field_type
+                .get_type(),
+            mysql::TypeDatetime
+        );
+        let store_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(store_meta)).unwrap();
+        assert!(store_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("tikv_store_status"));
+
+        let reg_cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableTiKVRegionStatus)
+            .unwrap()
+            .1;
+        let mut reg_meta = build_table_meta(TableTiKVRegionStatus, reg_cols);
+        reg_meta.id = table_id(TableTiKVRegionStatus).unwrap();
+        assert_eq!(reg_meta.id, InformationSchemaDBID + 39);
+        let rcols = reg_meta.columns.as_ref().unwrap();
+        assert_eq!(rcols.len(), 20);
+        assert_eq!(rcols[1].field_type.get_type(), mysql::TypeBlob);
+        assert_eq!(rcols[6].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(rcols[9].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(rcols[19].name.o, "REPLICATIONSTATUS_STATEID");
+        let reg_tbl =
+            create_info_schema_table(Allocators::default(), None, Arc::new(reg_meta)).unwrap();
+        assert!(reg_tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("tikv_region_status"));
     }
 }
