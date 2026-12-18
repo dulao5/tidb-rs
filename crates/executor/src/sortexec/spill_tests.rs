@@ -390,6 +390,10 @@ fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
             blocker_pool
                 .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
                     started_bg.notify_one();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test: runs on dedicated BlockingPool thread"
+                    )]
                     handle.block_on(release_bg.notified());
                 })
                 .await
@@ -1012,6 +1016,10 @@ async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplic
         bpool
             .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
                 started_bg.notify_one();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test: runs on dedicated BlockingPool thread"
+                )]
                 handle.block_on(release_bg.notified());
             })
             .await
@@ -1104,6 +1112,10 @@ fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates(
             bpool
                 .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
                     started_bg.notify_one();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test: runs on dedicated BlockingPool thread"
+                    )]
                     handle.block_on(release_bg.notified());
                 })
                 .await
@@ -1196,6 +1208,10 @@ fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
             bpool
                 .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
                     started_bg.notify_one();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test: runs on dedicated BlockingPool thread"
+                    )]
                     handle.block_on(release_bg.notified());
                 })
                 .await
