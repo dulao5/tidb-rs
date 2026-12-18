@@ -34,7 +34,7 @@ tidb-rs 是只读节点。以下函数不移植，tracker 中豁免理由为 "wr
 
 ### 1.3 第 2 部分（块内其余，`blocked-by:D06.4`）
 
-见 [tasks.md](tasks.md) "第 2 部分"。
+见 [tasks.md](tasks.md) "第 2 部分"。其中缓存表（`cache.go` + `state_remote.go` + 读缓存路径 + `#559` 列存加速）的详细设计见 [cached-table-spec.md](cached-table-spec.md)。
 
 ## 2. 承载方式
 
