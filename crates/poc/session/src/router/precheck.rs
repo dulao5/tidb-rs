@@ -185,11 +185,6 @@ fn ast_precheck_inner(
     if !in_set_opr && sel.after_set_operator.is_some() {
         return v.reject("set operation");
     }
-    if let Some(g) = &sel.group_by
-        && g.rollup
-    {
-        return v.reject("WITH ROLLUP");
-    }
     for spec in &sel.window_specs {
         window_spec(spec, v)?;
     }
