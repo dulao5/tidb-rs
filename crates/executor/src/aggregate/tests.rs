@@ -4036,6 +4036,10 @@ fn d0110_sp7_drop_mid_spill_does_not_block_nosteal_worker() {
         let spill_thread = tokio::task::spawn_blocking(move || {
             let _guard = hold_state.lock();
             let _ = locked_tx.send(());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test: runs on tokio spawn_blocking thread to simulate slow spill"
+            )]
             std::thread::sleep(spill_hold);
         });
         locked_rx.await.unwrap();
