@@ -360,22 +360,71 @@ fn unparallel_sort_readonly_background_spill_mid_scan_and_close_race() {
     });
     assert_eq!(res, expected);
 
-    // Subcase 2: Close immediately while a ReadOnly background spill is in flight -> generation
-    // mismatch discards the new file and leaves 0 leaked disk/mem bytes.
+    // Subcase 2: Close deterministically while a ReadOnly background spill is provably in flight
+    // (holding the single BlockingKind::Spill permit via a barrier) -> generation mismatch
+    // discards the new file and leaves 0 leaked disk/mem bytes.
     let (mut exe2, ctx2, sess_root2, stmt_mem2, stmt_disk2) =
         build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
     rt.block_on(async move {
         exe2.open(&ctx2).await.unwrap();
         let mut req = new_first_chunk(&exe2);
         exe2.next(&ctx2, &mut req).await.unwrap();
+        let bpool =
+            tidb_runtime::blocking::BlockingPool::new(tidb_runtime::blocking::BlockingConfig {
+                spill: 1,
+                other: 2,
+            });
+        let handle = tokio::runtime::Handle::current();
+        exe2.unparallel.sort_partitions[0]
+            .set_blocking_handle_for_test(bpool.clone(), handle.clone());
         let part_handle = exe2.unparallel.sort_partitions[0].shallow_clone();
+
+        // Occupy the single BlockingKind::Spill slot so the ReadOnly spill stays in flight
+        // until we release the barrier.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+        let blocker_pool = bpool.clone();
+        let blocker_task = tokio::spawn(async move {
+            blocker_pool
+                .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
+                    started_bg.notify_one();
+                    handle.block_on(release_bg.notified());
+                })
+                .await
+                .unwrap();
+        });
+        started.notified().await;
+
         let external = new_tracker(889, -1);
         external.attach_to(&sess_root2).unwrap();
+        // Must return immediately without blocking on the busy spill slot (item 5) while
+        // transitioning the partition into active `inSpilling` state.
+        let t0 = std::time::Instant::now();
         external.consume(240 << 10).unwrap();
-        // Close immediately while try_spawn_blocking may still be writing!
-        // `close()` itself deterministically awaits in-flight ReadOnly spill cleanup.
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "try_action must not block on disk I/O when spill slots are full"
+        );
+        assert!(
+            part_handle.is_spilling_for_test(),
+            "ReadOnly spill must provably be in flight before close()"
+        );
+
+        // Release the permit concurrently while close() runs and awaits background spill cleanup.
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            release.notify_one();
+        });
         exe2.close().await.unwrap();
-        let _ = part_handle;
+        blocker_task.await.unwrap();
+        release_task.await.unwrap();
+
+        assert!(
+            !part_handle.is_spilling_for_test(),
+            "background spill state must be settled after close()"
+        );
         let _ = external.replace_bytes_used(0);
         let _ = external.detach();
         stmt_mem2.detach().unwrap();
@@ -730,5 +779,575 @@ async fn sort_audit_regressions_required_rows_reopen_and_sel() {
             "in-memory sort must honour Chunk::sel"
         );
         sp.close().unwrap();
+    }
+}
+
+/// Rule 17 regression test (Lucky #1243 item 1): when `try_spawn_blocking` drops the ReadOnly
+/// spill closure without executing it (e.g. shutting-down Tokio runtime), `JobResetGuard` must
+/// still reset `inSpilling` / `active_spill_gen` and wake `wait_for_background_spill()`.
+#[test]
+fn sp5a_followup_1_dropped_readonly_spill_job_resets_status() {
+    use tidb_runtime::blocking::{BlockingConfig, BlockingPool};
+
+    let ft = new_field_type(TypeLonglong);
+    let cmp = get_compare_func(&ft).unwrap();
+    let mut sp = new_sort_partition(
+        vec![Arc::new(ft.clone())],
+        Arc::from(vec![false]),
+        Arc::from(vec![0usize]),
+        Arc::from(vec![cmp]),
+        1,
+        "sp5a_f1_".to_string(),
+    );
+    let mut chk = chunk::new(&[&ft], 32, 32);
+    for i in 0..32 {
+        chk.append_int64(0, i);
+    }
+    assert!(sp.add(&Arc::new(chk)).unwrap());
+    sp.sort().unwrap();
+
+    // Create a separate Tokio runtime, capture its Handle, and shut it down immediately so
+    // `handle.spawn_blocking(job)` drops `job` without running it.
+    let dead_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dead_handle = dead_rt.handle().clone();
+    drop(dead_rt);
+
+    let bpool = BlockingPool::new(BlockingConfig { spill: 4, other: 4 });
+    sp.mark_read_only(Some((bpool, dead_handle)), None);
+
+    let tracker = new_tracker(LabelForSession, 1);
+    let action = sp.action_spill();
+    sp.get_mem_tracker().attach_to(&tracker).unwrap();
+    action.action(&tracker).unwrap();
+
+    let wait_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    wait_rt.block_on(async {
+        // Must not hang in wait_for_background_spill().
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            sp.wait_for_background_spill(),
+        )
+        .await
+        .expect("wait_for_background_spill hung after dropped ReadOnly spill job");
+    });
+
+    sp.close().unwrap();
+}
+
+/// Rule 17 regression test (Lucky #1243 item 2): `SortExec::close()` must record the first error
+/// and still close all remaining partitions, detach trackers, and close the child executor.
+#[tokio::test]
+async fn sp5a_followup_2_close_continues_cleanup_after_first_error() {
+    use std::sync::atomic::AtomicBool;
+
+    struct TrackCloseChild {
+        base: BaseExecutorV2,
+        chunks: Vec<Chunk>,
+        idx: usize,
+        closed: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for TrackCloseChild {
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+            &mut self.base
+        }
+        async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+            self.idx = 0;
+            Ok(())
+        }
+        async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+            req.reset();
+            if self.idx >= self.chunks.len() {
+                return Ok(());
+            }
+            let src = &self.chunks[self.idx];
+            self.idx += 1;
+            req.append(src, 0, src.num_rows());
+            Ok(())
+        }
+        async fn close(&mut self) -> Result<(), Error> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let (fts, schema) = two_col_schema();
+    let (chunks, _) = gen_chunks_and_expected(&fts, 40, 32, 128);
+    let mut vars = SessionVars::new(Box::new(NoGlobals));
+    vars.init_chunk_size = 64;
+    vars.max_chunk_size = 64;
+    vars.executor_concurrency = 1;
+    let killer = SqlKiller::new();
+    killer.conn_id.store(102, Ordering::SeqCst);
+
+    let sess_root = new_tracker(LabelForSession, 48 << 10);
+    sess_root
+        .is_root_tracker_of_sess
+        .store(true, Ordering::SeqCst);
+    sess_root.set_killer(Some(Arc::clone(&killer)));
+    sess_root.set_action_on_exceed(Some(PanicOnExceed::new(Some(Arc::clone(&killer)), 102)));
+
+    let stmt_mem = new_tracker(LabelForSQLText, -1);
+    stmt_mem.attach_to(&sess_root).unwrap();
+    let stmt_disk = new_tracker(LabelForSQLText, -1);
+    let mut stmt_ctx = new_stmt_ctx();
+    stmt_ctx.mem_tracker = Some(Arc::clone(&stmt_mem));
+    stmt_ctx.disk_tracker = Some(Arc::clone(&stmt_disk));
+    let cancel = tidb_runtime::cancel::KillCancel::with_conn_id(
+        killer.signal_handle(),
+        killer.conn_id_handle(),
+    );
+    let ctx = ExecCtx::with_killer(Arc::new(stmt_ctx), Arc::clone(&killer), cancel);
+
+    let child_closed = Arc::new(AtomicBool::new(false));
+    let src = Box::new(TrackCloseChild {
+        base: new_base_executor_v2(&vars, &killer, Some(schema.clone()), 1, Vec::new()),
+        chunks,
+        idx: 0,
+        closed: Arc::clone(&child_closed),
+    });
+    let by_items = vec![
+        ByItems {
+            expr: Expr::Column((*schema.columns[0]).clone()).into_ref(),
+            desc: false,
+        },
+        ByItems {
+            expr: Expr::Column((*schema.columns[1]).clone()).into_ref(),
+            desc: true,
+        },
+    ];
+    let mut exe = new_sort_exec(
+        new_base_executor(&vars, &killer, Some(schema.clone()), 2, vec![src]),
+        by_items,
+        schema,
+        tidb_sessionctx::exprstatic::new_expr_context(Vec::new()),
+        48 << 10,
+        1,
+    );
+    exe.set_unparallel_for_test();
+    exe.open(&ctx).await.unwrap();
+    let mut req = new_first_chunk(&exe);
+    exe.next(&ctx, &mut req).await.unwrap();
+    assert!(
+        exe.unparallel.sort_partitions.len() >= 2,
+        "expected >=2 partitions"
+    );
+
+    // Force `sort_partitions[0].close()`'s `replace_bytes_used(0)` to fail by giving `p0_mem`
+    // a negative balance while `sess_root` exceeds its hard limit, so `replace_bytes_used(0)`
+    // triggers a positive `consume` that returns Err(8175).
+    let p0_mem = Arc::clone(exe.unparallel.sort_partitions[0].get_mem_tracker());
+    p0_mem.consume(-5).unwrap();
+    let ext = new_tracker(701, -1);
+    ext.attach_to(&sess_root).unwrap();
+    sess_root.set_bytes_limit(1);
+    let _ = ext.consume(100);
+
+    let close_err = exe.close().await;
+    assert!(
+        close_err.is_err(),
+        "expected sort_partitions[0].close() to return error"
+    );
+    assert!(
+        exe.unparallel.sort_partitions[1].is_closed(),
+        "remaining partitions must still be closed after first partition close error"
+    );
+    assert!(
+        child_closed.load(Ordering::SeqCst),
+        "child executor must still be closed after partition close error"
+    );
+    assert_eq!(
+        stmt_disk.bytes_consumed(),
+        0,
+        "disk tracker must be zeroed even when a partition close fails"
+    );
+
+    let _ = ext.replace_bytes_used(0);
+    let _ = ext.detach();
+    let _ = stmt_mem.detach();
+}
+
+/// Rule 17 regression test (Lucky #1243 item 3a): dropping `SortExec::next()` mid-`external_sorting`
+/// must cause subsequent `next()` to return an interrupted error rather than rebuilding the merger
+/// from chunk 0 and emitting duplicate rows.
+#[tokio::test]
+async fn sp5a_followup_3a_dropped_next_during_external_sorting_errors_not_duplicates() {
+    use std::task::{Context, Poll, Waker};
+
+    let (fts, schema) = two_col_schema();
+    let (chunks, _) = gen_chunks_and_expected(&fts, 40, 32, 128);
+    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
+        build_sort_with_quota(chunks, &schema, 1, 48 << 10, true, None);
+    exe.open(&ctx).await.unwrap();
+
+    // First batch initializes multi_way_merge and returns rows 0..64.
+    let mut req = new_first_chunk(&exe);
+    exe.next(&ctx, &mut req).await.unwrap();
+    assert!(exe.get_sort_partition_list_len_for_test() >= 2);
+    assert_eq!(req.num_rows(), 64);
+
+    // Start a second `next()`, poll once so `external_sorting` takes `multi_way_merge` and yields
+    // at `spawn_spill_blocking(...).await`, then drop the future mid-await.
+    {
+        let mut fut = Box::pin(exe.next(&ctx, &mut req));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let first_poll = fut.as_mut().poll(&mut cx);
+        assert!(
+            matches!(first_poll, Poll::Pending),
+            "expected Pending at external_sorting spawn_spill_blocking await"
+        );
+        // Drop `fut` here before completion!
+    }
+
+    // Subsequent `next()` must return an interrupted error, NOT succeed with duplicate rows from chunk 0.
+    let err = exe
+        .next(&ctx, &mut req)
+        .await
+        .expect_err("next() after dropped external_sorting future must error, not emit duplicates");
+    assert!(
+        err.to_string().contains("interrupted"),
+        "expected interrupted error, got: {err}"
+    );
+
+    exe.close().await.unwrap();
+    stmt_mem.detach().unwrap();
+    assert_eq!(sess_root.bytes_consumed(), 0);
+    assert_eq!(stmt_disk.bytes_consumed(), 0);
+}
+
+/// Rule 17 regression test (Lucky #1243 item 3b): dropping `SortExec::next()` mid-`pending_disk_skip`
+/// offload must cause subsequent `next()` to return an interrupted error rather than replaying
+/// from row 0 and emitting duplicate rows.
+#[test]
+fn sp5a_followup_3b_dropped_next_during_pending_disk_skip_errors_not_duplicates() {
+    use std::task::{Context, Poll, Waker};
+
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::Steal,
+        worker_threads: 2,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let pool = rt.pool().clone();
+
+    let (fts, schema) = two_col_schema();
+    let (chunks, _) = gen_chunks_and_expected(&fts, 10, 32, 128);
+    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
+        build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
+
+    rt.block_on(async move {
+        exe.open(&ctx).await.unwrap();
+        let mut req = new_first_chunk(&exe);
+        // Read first 64 rows in memory (ReadOnly partition).
+        exe.next(&ctx, &mut req).await.unwrap();
+        assert_eq!(req.num_rows(), 64);
+
+        // Trigger ReadOnly background spill and wait for it to commit (`pending_disk_skip == 64`).
+        let external = new_tracker(887, -1);
+        external.attach_to(&sess_root).unwrap();
+        external.consume(240 << 10).unwrap();
+        exe.unparallel.sort_partitions[0]
+            .wait_for_background_spill()
+            .await;
+        assert!(exe.is_spill_triggered_in_one_partition_for_test(0));
+
+        // Poll second `next()` once so `reload_cursor_if_needed_async` takes `pending_disk_skip`
+        // and yields at `spawn_spill_blocking`, then drop the future mid-await.
+        {
+            let mut fut = Box::pin(exe.next(&ctx, &mut req));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let first_poll = fut.as_mut().poll(&mut cx);
+            assert!(
+                matches!(first_poll, Poll::Pending),
+                "expected Pending at pending_disk_skip spawn_spill_blocking await"
+            );
+        }
+
+        // Subsequent `next()` must return an interrupted error, NOT replay from row 0.
+        let err = exe
+            .next(&ctx, &mut req)
+            .await
+            .expect_err("next() after dropped pending_disk_skip future must error, not replay");
+        assert!(
+            err.to_string().contains("interrupted"),
+            "expected interrupted error, got: {err}"
+        );
+
+        let _ = external.replace_bytes_used(0);
+        let _ = external.detach();
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    });
+}
+
+/// Lucky #1243 item 5: when all `BlockingKind::Spill` slots are busy, ReadOnly spill action must
+/// queue asynchronously without blocking `Tracker::try_action` (which holds `action_mu_for_hard_limit`)
+/// and then complete the spill once a slot frees up.
+#[test]
+fn sp5a_followup_5_full_spill_slots_queues_without_blocking_try_action() {
+    let rt = Runtime::new(RuntimeConfig {
+        topology: Topology::Steal,
+        worker_threads: 2,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let pool = rt.pool().clone();
+
+    let (fts, schema) = two_col_schema();
+    let (chunks, expected) = gen_chunks_and_expected(&fts, 10, 32, 128);
+    let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
+        build_sort_with_quota(chunks, &schema, 1, 256 << 10, true, Some(pool));
+
+    let got = rt.block_on(async move {
+        exe.open(&ctx).await.unwrap();
+        let mut req = new_first_chunk(&exe);
+        exe.next(&ctx, &mut req).await.unwrap();
+        let bpool =
+            tidb_runtime::blocking::BlockingPool::new(tidb_runtime::blocking::BlockingConfig {
+                spill: 1,
+                other: 2,
+            });
+        let handle = tokio::runtime::Handle::current();
+        exe.unparallel.sort_partitions[0]
+            .set_blocking_handle_for_test(bpool.clone(), handle.clone());
+        let mut out = Vec::new();
+        for i in 0..req.num_rows() {
+            let r = req.get_row(i);
+            let k = if r.is_null(0) {
+                None
+            } else {
+                Some(r.get_int64(0))
+            };
+            out.push((k, String::from_utf8(r.get_bytes(1).to_vec()).unwrap()));
+        }
+
+        // Hold the sole BlockingKind::Spill slot.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+        let holder = tokio::spawn(async move {
+            bpool
+                .spawn_blocking(tidb_runtime::blocking::BlockingKind::Spill, move || {
+                    started_bg.notify_one();
+                    handle.block_on(release_bg.notified());
+                })
+                .await
+                .unwrap();
+        });
+        started.notified().await;
+
+        let external = new_tracker(890, -1);
+        external.attach_to(&sess_root).unwrap();
+        let t0 = std::time::Instant::now();
+        external.consume(240 << 10).unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "action() blocked try_action while spill slot was busy"
+        );
+        // Another concurrent consume on the same session tracker must also not block.
+        let t1 = std::time::Instant::now();
+        external.consume(1024).unwrap();
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(100),
+            "second session consume blocked on action_mu_for_hard_limit"
+        );
+
+        // Release slot and verify the queued spill completes and remaining rows read cleanly.
+        release.notify_one();
+        holder.await.unwrap();
+        exe.unparallel.sort_partitions[0]
+            .wait_for_background_spill()
+            .await;
+        assert!(exe.is_spill_triggered_in_one_partition_for_test(0));
+
+        loop {
+            exe.next(&ctx, &mut req).await.unwrap();
+            if req.num_rows() == 0 {
+                break;
+            }
+            for i in 0..req.num_rows() {
+                let r = req.get_row(i);
+                let k = if r.is_null(0) {
+                    None
+                } else {
+                    Some(r.get_int64(0))
+                };
+                out.push((k, String::from_utf8(r.get_bytes(1).to_vec()).unwrap()));
+            }
+        }
+
+        let _ = external.replace_bytes_used(0);
+        let _ = external.detach();
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+        out
+    });
+    assert_eq!(got, expected);
+}
+
+/// Lucky #1243 item 6a: dropping `next()` mid-fetch/spill in both unparallel and parallel modes
+/// must fail cleanly on subsequent `next()` (unparallel) and clean up all trackers on `close()`.
+#[tokio::test]
+async fn sp5a_followup_6a_dropped_next_mid_spill_cleans_up() {
+    use std::task::{Context, Waker};
+
+    let (fts, schema) = two_col_schema();
+    for unparallel in [true, false] {
+        let (chunks, _) = gen_chunks_and_expected(&fts, 48, 32, 128);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk) =
+            build_sort_with_quota(chunks, &schema, 2, 48 << 10, unparallel, None);
+        exe.open(&ctx).await.unwrap();
+
+        let mut req = new_first_chunk(&exe);
+        {
+            let mut fut = Box::pin(exe.next(&ctx, &mut req));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Poll once to start fetch/spill, then drop future mid-flight.
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+
+        if unparallel {
+            let err = exe
+                .next(&ctx, &mut req)
+                .await
+                .expect_err("unparallel next() after dropped mid-fetch future must error");
+            assert!(
+                err.to_string().contains("interrupted"),
+                "expected interrupted error, got: {err}"
+            );
+        }
+
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0, "unparallel={unparallel}");
+        assert_eq!(stmt_disk.bytes_consumed(), 0, "unparallel={unparallel}");
+    }
+}
+
+/// Lucky #1243 item 6b: equal sort keys (including NULLs and heavy key collisions) across both
+/// unparallel multi-partition spill and parallel multi-round spill preserve non-decreasing key
+/// order and exact row multiset without dropping or duplicating rows.
+#[tokio::test]
+async fn sp5a_followup_6b_equal_keys_preserve_all_rows_and_order() {
+    let (fts, schema) = two_col_schema();
+    let pad = "p".repeat(128);
+    let mut chunks = Vec::new();
+    let mut expected_rows: Vec<(Option<i64>, String)> = Vec::new();
+    for c in 0..40usize {
+        let mut chk = chunk::new(&fts, 32, 32);
+        for r in 0..32usize {
+            let seq = c * 32 + r;
+            // Only 6 distinct key values (NULL + 0..5) across 1,280 rows -> ~213 ties per key.
+            let key = if seq % 6 == 0 {
+                None
+            } else {
+                Some((seq % 6) as i64)
+            };
+            let payload = format!("tie-{seq:05}-{pad}");
+            match key {
+                Some(v) => chk.append_int64(0, v),
+                None => chk.append_null(0),
+            }
+            chk.append_string(1, payload.as_bytes());
+            expected_rows.push((key, payload));
+        }
+        chunks.push(chk);
+    }
+    expected_rows.sort();
+
+    for unparallel in [true, false] {
+        let mut vars = SessionVars::new(Box::new(NoGlobals));
+        vars.init_chunk_size = 64;
+        vars.max_chunk_size = 64;
+        vars.executor_concurrency = if unparallel { 1 } else { 3 };
+        let killer = SqlKiller::new();
+        killer.conn_id.store(106, Ordering::SeqCst);
+
+        let sess_root = new_tracker(LabelForSession, 48 << 10);
+        sess_root
+            .is_root_tracker_of_sess
+            .store(true, Ordering::SeqCst);
+        sess_root.set_killer(Some(Arc::clone(&killer)));
+        sess_root.set_action_on_exceed(Some(PanicOnExceed::new(Some(Arc::clone(&killer)), 106)));
+
+        let stmt_mem = new_tracker(LabelForSQLText, -1);
+        stmt_mem.attach_to(&sess_root).unwrap();
+        let stmt_disk = new_tracker(LabelForSQLText, -1);
+        let mut stmt_ctx = new_stmt_ctx();
+        stmt_ctx.mem_tracker = Some(Arc::clone(&stmt_mem));
+        stmt_ctx.disk_tracker = Some(Arc::clone(&stmt_disk));
+        let cancel = tidb_runtime::cancel::KillCancel::with_conn_id(
+            killer.signal_handle(),
+            killer.conn_id_handle(),
+        );
+        let ctx = ExecCtx::with_killer(Arc::new(stmt_ctx), Arc::clone(&killer), cancel);
+
+        let src = Box::new(VecChunkSource {
+            base: new_base_executor_v2(&vars, &killer, Some(schema.clone()), 1, Vec::new()),
+            chunks: chunks.clone(),
+            idx: 0,
+        });
+        // Sort ONLY on col0 ASC so all rows with the same col0 are equal under the comparator.
+        let by_items = vec![ByItems {
+            expr: Expr::Column((*schema.columns[0]).clone()).into_ref(),
+            desc: false,
+        }];
+        let mut exe = new_sort_exec(
+            new_base_executor(&vars, &killer, Some(schema.clone()), 2, vec![src]),
+            by_items,
+            schema.clone(),
+            tidb_sessionctx::exprstatic::new_expr_context(Vec::new()),
+            48 << 10,
+            if unparallel { 1 } else { 3 },
+        );
+        if unparallel {
+            exe.set_unparallel_for_test();
+        }
+
+        exe.open(&ctx).await.unwrap();
+        let mut got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        if unparallel {
+            assert!(exe.get_sort_partition_list_len_for_test() >= 2);
+        } else {
+            assert!(exe.is_spill_triggered_in_parallel_sort_for_test());
+        }
+        // Verify keys are strictly non-decreasing (NULL < Some(_)).
+        for w in got.windows(2) {
+            assert!(
+                w[0].0 <= w[1].0,
+                "unparallel={unparallel}: out-of-order equal keys: {:?} > {:?}",
+                w[0].0,
+                w[1].0
+            );
+        }
+        // Verify exact multiset of rows (no dropped or duplicated rows among ties).
+        got.sort();
+        assert_eq!(
+            got, expected_rows,
+            "unparallel={unparallel}: multiset mismatch"
+        );
+
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
     }
 }

@@ -27,8 +27,34 @@ use tidb_runtime::blocking::BlockingKind;
 use super::parallel_sort_spill_helper::ParallelSortSpillHelper;
 use super::sort_partition::{PartitionPhase, SortPartitionCore};
 use super::sort_util::{inSpilling, needSpill, notSpilled, spillTriggered};
+use crate::final_detach::FinalDetach;
 
 pub(crate) const spillInfo: &str = "memory exceeds quota, spill to disk now.";
+
+/// RAII guard constructed **before** spawning a ReadOnly background spill job and moved into the
+/// closure. Guarantees `inSpilling` / `active_spill_gen` reset and `spill_done` broadcast even if
+/// the Tokio runtime is shutting down and drops the closure without ever executing it, or if the
+/// closure unwinds on panic. Also holds `FinalDetach` so executor trackers stay attached (`N3 §3.5`).
+struct JobResetGuard {
+    core: Arc<SortPartitionCore>,
+    snap_gen: u64,
+    final_status: Option<i32>,
+    _detach: Option<Arc<FinalDetach>>,
+}
+
+impl Drop for JobResetGuard {
+    // glue: panic- and drop-safe state transition + Notify broadcast for ReadOnly spill job
+    fn drop(&mut self) {
+        {
+            let mut st = self.core.state_mu.lock();
+            if st.active_spill_gen == Some(self.snap_gen) {
+                st.spill_status = self.final_status.unwrap_or(notSpilled);
+                st.active_spill_gen = None;
+            }
+        }
+        self.core.spill_done.notify_waiters();
+    }
+}
 
 /// sortPartitionSpillDiskAction implements memory.ActionOnExceed for a `SortPartition`.
 pub struct SortPartitionSpillDiskAction {
@@ -166,34 +192,16 @@ impl SortPartitionSpillDiskAction {
         let core = Arc::clone(&self.partition);
         let consumed = t.bytes_consumed();
         let quota = t.get_bytes_limit();
+        // Construct the RAII reset guard *before* spawning and move it into `job` so that if
+        // runtime shutdown drops the closure without executing it, `inSpilling` / `active_spill_gen`
+        // are still reset and `wait_for_background_spill()` never hangs.
+        let mut reset_guard = JobResetGuard {
+            core: Arc::clone(&core),
+            snap_gen,
+            final_status: None,
+            _detach: final_detach,
+        };
         let job = move || {
-            // Keep executor trackers attached until this blocking job exits (`N3 §3.5`), and
-            // guarantee `inSpilling` / `active_spill_gen` reset + Notify wakeup even on panic.
-            let _detach = final_detach;
-            struct JobResetGuard {
-                core: Arc<SortPartitionCore>,
-                snap_gen: u64,
-                final_status: Option<i32>,
-            }
-            impl Drop for JobResetGuard {
-                // glue: panic-safe state transition + Notify broadcast for ReadOnly spill job
-                fn drop(&mut self) {
-                    {
-                        let mut st = self.core.state_mu.lock();
-                        if st.active_spill_gen == Some(self.snap_gen) {
-                            st.spill_status = self.final_status.unwrap_or(notSpilled);
-                            st.active_spill_gen = None;
-                        }
-                    }
-                    self.core.spill_done.notify_waiters();
-                }
-            }
-            let mut reset_guard = JobResetGuard {
-                core: Arc::clone(&core),
-                snap_gen,
-                final_status: None,
-            };
-
             tidb_base::log_info!(spillInfo, "consumed" => consumed, "quota" => quota);
             match core.write_rows_to_disk(snap_gen, &snap_chunks, &snap_rows, start_idx) {
                 Ok(Some(in_disk)) => {
@@ -244,13 +252,24 @@ impl SortPartitionSpillDiskAction {
         if let Some((pool, handle)) = blocking_handle {
             match pool.try_spawn_blocking(&handle, BlockingKind::Spill, job) {
                 Ok(_join_handle) => return None,
-                Err(inline_job) => {
-                    // All 256 BlockingKind::Spill permits busy: bounded inline fallback (D01.10 §3.4(2)).
-                    inline_job();
+                Err(queued_job) => {
+                    // All 256 BlockingKind::Spill permits busy: queue an async waiter on `handle`
+                    // rather than running disk I/O synchronously inside `Tracker::try_action`
+                    // (which holds `action_mu_for_hard_limit`) or stalling a Tokio worker thread.
+                    handle.spawn(async move {
+                        let _ = pool.spawn_blocking(BlockingKind::Spill, queued_job).await;
+                    });
+                    return None;
                 }
             }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Async test without an explicit ExecPool: offload onto Tokio's blocking pool so
+            // `Tracker::try_action` is never held across disk I/O.
+            handle.spawn_blocking(job);
+            return None;
         } else {
-            // No ExecPool (sync unit test): inline fallback with identical generation validation.
+            // Pure synchronous test with no Tokio runtime: inline fallback with identical
+            // generation validation.
             job();
         }
 
