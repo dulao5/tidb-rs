@@ -1546,3 +1546,18 @@ evidence = "In Go TiDB v8.5.8, ShowExec.fetchShowTables (pkg/executor/show.go:61
 rationale = "Security fix ported from upstream master after v8.5.8 (metadata disclosure). Visible change: users whose only privilege on a database is CREATE TEMPORARY TABLES see fewer rows from SHOW TABLES and get 1142 from SHOW CREATE TABLE."
 approver = "pending-owner"
 reopen = "Baseline upgraded to a Go TiDB version containing d916614026 (difference disappears, delete this ruling), or the owner decides not to port the fix; add layer/unit/stmt if an integrationtest or workload statement hits it."
+
+# ---- BatchPointGet operator info honours tidb_redact_log (go-fix, security) ----
+
+[[ruling]]
+id = "R105"
+name = "batch-point-get-redacts-handles"
+class = "divergence"
+plane = "explain"
+layer = "none"
+test = "crates/planner/src/core/point_get_plan/tests.rs::batch_explain_info_redacts_handles"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `61069` (master commit fb99c74752, issue `61060`); docs/compatibility.md go-fix table"
+evidence = "In Go TiDB v8.5.8, BatchPointGetPlan.OperatorInfo (pkg/planner/core/point_get_plan.go) writes the raw handle values (handle:[1001 1002]) whatever tidb_redact_log is, while PointGetPlan.OperatorInfo already writes handle:? under ON and handle:‹1001› under MARKER; the text reaches EXPLAIN, the slow log plan and the statement summary. tidb-rs follows the upstream fix: under ON each handle is ?, under MARKER each is wrapped in ‹›, OFF and the normalized text are unchanged. Before the fix the regression test (BatchPointGetPlan::explain_info with enable_redact_log = ON) returned `table:t, handle:[1001 1002], keep order:false, desc:false`; after it `table:t, handle:[? ?], keep order:false, desc:false`. The two govec explain records with tidb_redact_log ON / MARKER on a batch point get (crates/planner/tests/govec_explain.rs) differ from Go v8.5.8 only in the redacted handle lists; the test counts them as ruled and pins the count (2)."
+rationale = "Security fix ported from upstream master after v8.5.8 (data values leaking into logs with redaction on). Visible change: EXPLAIN and the plan in the slow log / statement summary show redacted handles for Batch_Point_Get when tidb_redact_log is ON or MARKER."
+approver = "pending-owner"
+reopen = "Baseline upgraded to a Go TiDB version containing fb99c74752 (difference disappears, delete this ruling), or the owner decides not to port the fix."

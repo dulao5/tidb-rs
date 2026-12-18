@@ -180,6 +180,7 @@ converge（`--part specs/VS-Join/functions.tsv --item VSJ-06`）：D10.8 24/24�
    - **在 `tools/ab` 中的表现**（#789）：`tools/ab` 对照的 Go 用默认的会话级缓存，所以上面的差异在预处理语句中显示为只差一条警告的不一致（行相同）。周跑 47510706367 中 tpcc 的 `no_item_batch`（`SELECT i_price, i_name, i_data, i_id FROM item WHERE i_id IN (?, ?, ?, ?, ?)`，`tools/ab/src/tpcc.rs` 的边界用例：先 `500, 1, 500, 100000, 42`，去重后剩 4 个 handle，再 `0, -1, 100001, 100002, 100003`）在 fallback 与 strict 两种模式下都由新栈答复，Go 多出 `Warning 1105 skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff`；`tools/ab/workloads/prepared.sql:33`（`id IN (?, ?, ?)`，先 `5, 5, 5` 再 `3, 2, 1`）是同一情形。台账 R56（扩展 R48 的同类差异，覆盖这两处，警告文本逐字匹配）记录它，负责人 2026-12-08 已批准（比较器把这两处记为 `ruled:R56`，不算一致）。原型的 warning 容差 T6 只用于原型答复的语句，与此无关，也不匹配带 `, Handles length diff` 后缀的文本。钉住 tidb-rs 行为的会话测试：`crates/session/src/tests/sbtest_results.rs` 的 `prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache`。
    - 节点上的可达性：本 PR 当初写的"原型 IR 在进入新栈之前就对 `... IN (?,?)` 返回 1235（`crates/sql/src/ir.rs:805`）"已经不成立：路由器准备二进制协议的 `IN (?, ?)` 时由新栈答复（#712，LIKE 与 IN 表达式函数），上面的周跑就是在节点上观察到的。
 2. 根计划不调用 `ToPB`（§9.2 第 3 条）：Go 调用后得到 nil，结果相同。
+3. `BatchPointGetPlan.OperatorInfo`（Go `pkg/planner/core/point_get_plan.go`）在 `tidb_redact_log` 为 `ON` / `MARKER` 时把每个 handle 写成 `?` / `‹h›`，与 `PointGetPlan.OperatorInfo` 一致；v8.5.8 总是写原值。这是 v8.5.8 之后上游的安全修复 `61069`（宪章第一条 2，`go-fix`），台账 R105（待负责人批准）。测试：`point_get_plan/tests.rs` 的 `batch_explain_info_redacts_handles`。
 
 ### 9.6 测试
 
