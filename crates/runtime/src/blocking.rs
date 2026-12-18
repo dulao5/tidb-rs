@@ -14,9 +14,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use tokio::runtime::Handle;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
+use tokio::task::JoinHandle;
 
 use crate::admission::Waiting;
 use crate::local::ShardedGauge;
@@ -141,9 +143,127 @@ impl BlockingPool {
         .await
     }
 
+    /// Try to run blocking `f` on a blocking thread without waiting for a slot of `kind`.
+    ///
+    /// Acquires a permit non-blockingly (`try_acquire_owned`); if all permits of `kind` are in
+    /// use, returns `Err(f)` immediately without blocking the calling thread. Otherwise records
+    /// queue metrics identically to [`Self::spawn_blocking`] and holds the [`Slot`] until `f`
+    /// returns or unwinds.
+    // glue: N3 3.6 Q3 non-blocking offload for synchronous OOM actions (D01.10 §3.4)
+    pub fn try_spawn_blocking<F, R>(
+        &self,
+        handle: &Handle,
+        kind: BlockingKind,
+        f: F,
+    ) -> Result<JoinHandle<R>, F>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let c = self.category(kind);
+        let start = Instant::now();
+        let Ok(permit) = c.sem.clone().try_acquire_owned() else {
+            return Err(f);
+        };
+        c.metrics.acquired(start);
+        let slot = Slot {
+            running: c.metrics.running,
+            _permit: permit,
+        };
+        Ok(handle.spawn_blocking(move || {
+            // Released when `f` returns or unwinds.
+            let _slot = slot;
+            f()
+        }))
+    }
+
     /// Free slots of `kind`.
     // glue: accessor
     pub fn available(&self, kind: BlockingKind) -> usize {
         self.category(kind).sem.available_permits()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::Condvar;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn try_spawn_blocking_acquires_and_releases_on_return_and_panic() {
+        let pool = BlockingPool::new(BlockingConfig { spill: 2, other: 1 });
+        let handle = Handle::current();
+        assert_eq!(pool.available(BlockingKind::Spill), 2);
+
+        // Normal completion releases the permit.
+        let jh = pool
+            .try_spawn_blocking(&handle, BlockingKind::Spill, || 40 + 2)
+            .ok()
+            .expect("slot available");
+        assert_eq!(jh.await.expect("task succeeded"), 42);
+        assert_eq!(pool.available(BlockingKind::Spill), 2);
+
+        // Panic unwind inside the blocking closure still drops Slot and releases the permit.
+        let jh = pool
+            .try_spawn_blocking(&handle, BlockingKind::Spill, || -> usize {
+                panic!("boom inside spill task");
+            })
+            .ok()
+            .expect("slot available");
+        let err = jh.await.expect_err("panic returns JoinError");
+        assert!(err.is_panic());
+        assert_eq!(pool.available(BlockingKind::Spill), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn try_spawn_blocking_returns_err_closure_immediately_when_full() {
+        let pool = BlockingPool::default();
+        let handle = Handle::current();
+        let total = pool.available(BlockingKind::Spill);
+        assert_eq!(total, 256);
+
+        // Hold all 256 spill permits via a condvar gate so try_spawn_blocking hits full saturation.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut handles = Vec::with_capacity(total);
+        for i in 0..total {
+            let g = Arc::clone(&gate);
+            let jh = pool
+                .try_spawn_blocking(&handle, BlockingKind::Spill, move || {
+                    let (mu, cv) = &*g;
+                    let mut open = mu.lock().expect("gate lock");
+                    while !*open {
+                        open = cv.wait(open).expect("gate wait");
+                    }
+                    i
+                })
+                .ok()
+                .expect("permit available");
+            handles.push(jh);
+        }
+        assert_eq!(pool.available(BlockingKind::Spill), 0);
+
+        // Next try_spawn_blocking must return Err(f) synchronously without blocking, and `f`
+        // remains intact for bounded inline fallback.
+        let returned_f = pool
+            .try_spawn_blocking(&handle, BlockingKind::Spill, || 99usize)
+            .expect_err("all 256 spill permits are held");
+        assert_eq!(returned_f(), 99);
+
+        // Other category is isolated and still has all permits free.
+        assert_eq!(pool.available(BlockingKind::Other), 256);
+
+        // Release all 256 tasks and verify all permits return.
+        {
+            let (mu, cv) = &*gate;
+            *mu.lock().expect("gate lock") = true;
+            cv.notify_all();
+        }
+        for jh in handles {
+            let _ = jh.await.expect("blocking task completed");
+        }
+        assert_eq!(pool.available(BlockingKind::Spill), 256);
     }
 }

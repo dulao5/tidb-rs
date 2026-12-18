@@ -11,9 +11,11 @@
 pub mod action;
 mod alloc;
 pub mod cgroup;
+pub mod disk;
 pub mod meminfo;
 pub mod memstats;
 pub mod sqlkiller;
+pub mod sys_storage;
 pub mod tracker;
 
 pub use action::ActionOnExceed;

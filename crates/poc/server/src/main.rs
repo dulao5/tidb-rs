@@ -67,6 +67,18 @@ struct Args {
     /// `"/tmp/tidb-{Port}.sock"`; pass `--socket ""` to disable).
     #[arg(long)]
     socket: Option<String>,
+    /// TiDB temporary directory (Go `--temp-dir`, overrides `temp-dir` in config; default
+    /// `"/tmp/tidb"`, unrelated to OOM spill-to-disk storage).
+    #[arg(long)]
+    temp_dir: Option<String>,
+    /// [tidb-rs CLI extension] Temporary storage directory for OOM spill-to-disk
+    /// (overrides TOML `tmp-storage-path`; Go `tidb-server` configures this only via TOML).
+    #[arg(long)]
+    tmp_storage_path: Option<String>,
+    /// [tidb-rs CLI extension] Disk quota in bytes for OOM spill-to-disk (`-1` means unlimited;
+    /// overrides TOML `tmp-storage-quota`; Go `tidb-server` configures this only via TOML).
+    #[arg(long, allow_hyphen_values = true)]
+    tmp_storage_quota: Option<i64>,
     /// Legacy single-account username flag (kept for CLI compatibility; authentication reads
     /// `mysql.user` from the cluster).
     #[arg(long, default_value = "root")]
@@ -421,6 +433,21 @@ fn main() {
             if let Some(ref sock) = args.socket {
                 cfg.socket.clone_from(sock);
             }
+            if is_cli("temp_dir")
+                && let Some(ref dir) = args.temp_dir
+            {
+                cfg.temp_dir.clone_from(dir);
+            }
+            if is_cli("tmp_storage_path")
+                && let Some(ref path) = args.tmp_storage_path
+            {
+                cfg.temp_storage_path.clone_from(path);
+            }
+            if is_cli("tmp_storage_quota")
+                && let Some(quota) = args.tmp_storage_quota
+            {
+                cfg.temp_storage_quota = quota;
+            }
             // Match Go cmd/tidb-server/main.go:673: propagate legacy max-server-connections to
             // instance.max-connections when instance.max-connections is unset.
             if cfg.instance.max_connections == 0 && cfg.max_server_connections > 0 {
@@ -482,6 +509,26 @@ fn main() {
         tidb_base::errors::RedactLogMarker => log_wrappers::RedactMode::Marker,
         _ => log_wrappers::RedactMode::Off,
     });
+    if tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        if let Err(err) = tidb_memory::disk::initialize_temp_dir() {
+            let err_str = err.to_string();
+            tidb_base::log_fatal!(
+                "failed to initialize temporary storage directory",
+                "TempStoragePath" => tidb_cfg.temp_storage_path.as_str(),
+                "error" => err_str.as_str(),
+            );
+            let _ = tidb_log::sync();
+            std::process::exit(1);
+        }
+        if let Err(msg) = check_temp_storage_quota(&tidb_cfg) {
+            tidb_memory::disk::cleanup();
+            tidb_base::log_fatal!(msg.as_str());
+            let _ = tidb_log::sync();
+            std::process::exit(1);
+        }
+    }
     tidb_log::print_tidb_info(&tidb_cfg);
 
     let effective_lease = match parse_lease(&tidb_cfg.lease) {
@@ -910,6 +957,7 @@ fn main() {
                     let _ = data_store_for_fatal.close();
                     kv_for_shutdown.shutdown_liveness();
                     ctrl_kv.shutdown_liveness();
+                    tidb_memory::disk::cleanup();
                     let _ = tidb_log::sync();
                     std::process::exit(1);
                 }
@@ -1316,6 +1364,7 @@ fn main() {
                             let _ = data_store_for_fatal.close();
                             kv_for_fatal.shutdown_liveness();
                             ctrl_kv_for_fatal.shutdown_liveness();
+                            tidb_memory::disk::cleanup();
                             let _ = tidb_log::sync();
                             std::process::exit(1);
                         },
@@ -1573,9 +1622,10 @@ fn main() {
         serve_res
     });
     // Step 5 (main thread, outside any Tokio runtime): shut down ControlRuntime, then ExecPool,
-    // then flush logs.
+    // release temp storage dir lock, then flush logs.
     ctrl_rt.shutdown_timeout(Duration::from_secs(5));
     drop(runtime);
+    tidb_memory::disk::cleanup();
     let _ = tidb_log::sync();
     if let Err(e) = result {
         let addr_str = addr.map_or_else(|| socket_for_err, |a| a.to_string());
@@ -1803,6 +1853,27 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
             None
         }
     });
+    // Go `cmd/tidb-server/main.go:808`: `executor.GlobalDiskUsageTracker.SetBytesLimit(cfg.TempStorageQuota)`.
+    tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit(cfg.temp_storage_quota);
+}
+
+/// Verifies that the configured `tmp-storage-quota` does not exceed the available capacity of
+/// `temp_storage_path`, matching Go `cmd/tidb-server/main.go:354-365`.
+// go-part: checkTempStorageQuota (cmd/tidb-server/main.go:354-365)
+fn check_temp_storage_quota(cfg: &tidb_base::config::Config) -> Result<(), String> {
+    if cfg.temp_storage_quota >= 0 {
+        let capacity_byte = tidb_memory::sys_storage::get_target_directory_capacity(
+            std::path::Path::new(&cfg.temp_storage_path),
+        )
+        .map_err(|e| e.to_string())?;
+        if capacity_byte < cfg.temp_storage_quota as u64 {
+            return Err(format!(
+                "value of [tmp-storage-quota]({} byte) exceeds the capacity({} byte) of the [{}] directory",
+                cfg.temp_storage_quota, capacity_byte, cfg.temp_storage_path
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Worker threads of the multi-threaded runtime (tokio: `TOKIO_WORKER_THREADS`, else the
@@ -2174,6 +2245,18 @@ mod tests {
         cfg.trx_summary = tidb_base::config::default_trx_summary();
         apply_startup_global_vars(&cfg, 4401);
         rec.clean();
+
+        // `tmp-storage-quota` reaches `GLOBAL_DISK_USAGE_TRACKER` (Go `main.go:808`), kept in this
+        // test so process-wide `apply_startup_global_vars` mutations never race in parallel tests.
+        let prev_disk_limit = tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit();
+        cfg.temp_storage_quota = 1_048_576;
+        apply_startup_global_vars(&cfg, 4401);
+        assert_eq!(
+            tidb_executor::select::GLOBAL_DISK_USAGE_TRACKER.get_bytes_limit(),
+            1_048_576
+        );
+        cfg.temp_storage_quota = prev_disk_limit;
+        apply_startup_global_vars(&cfg, 4401);
     }
 
     #[test]
@@ -2596,5 +2679,156 @@ mod tests {
             Duration::from_millis(50)
         );
         assert!(super::parse_shadow_schema_wait_timeout("-5ms").is_err());
+    }
+
+    #[test]
+    fn temp_dir_and_tmp_storage_cli_flags_and_help_extension_markers() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let help = Args::command().render_long_help().to_string();
+        assert!(
+            help.contains("--temp-dir"),
+            "help must document --temp-dir: {help}"
+        );
+        assert!(
+            help.contains("--tmp-storage-path") && help.contains("[tidb-rs CLI extension]"),
+            "help must mark --tmp-storage-path as a tidb-rs CLI extension"
+        );
+        assert!(
+            help.contains("--tmp-storage-quota") && help.contains("[tidb-rs CLI extension]"),
+            "help must mark --tmp-storage-quota as a tidb-rs CLI extension"
+        );
+
+        let matches = Args::command()
+            .try_get_matches_from([
+                "tidb-server",
+                "--pd",
+                "127.0.0.1:2379",
+                "--temp-dir",
+                "/var/tmp/custom-tidb",
+                "--tmp-storage-path",
+                "/var/tmp/custom-spill",
+                "--tmp-storage-quota",
+                "-1",
+            ])
+            .unwrap();
+        let args = Args::from_arg_matches(&matches).unwrap();
+        assert_eq!(args.temp_dir.as_deref(), Some("/var/tmp/custom-tidb"));
+        assert_eq!(
+            args.tmp_storage_path.as_deref(),
+            Some("/var/tmp/custom-spill")
+        );
+        assert_eq!(args.tmp_storage_quota, Some(-1));
+
+        // --temp-dir and --tmp-storage-path map to distinct Config fields (never aliases).
+        let mut cfg = tidb_base::config::new_config();
+        cfg.temp_dir = args.temp_dir.clone().unwrap();
+        cfg.temp_storage_path = args.tmp_storage_path.clone().unwrap();
+        cfg.temp_storage_quota = args.tmp_storage_quota.unwrap();
+        cfg.update_temp_storage_path();
+        assert_eq!(cfg.temp_dir, "/var/tmp/custom-tidb");
+        assert!(
+            cfg.temp_storage_path.starts_with("/var/tmp/custom-spill/"),
+            "resolved temp_storage_path={}",
+            cfg.temp_storage_path
+        );
+        assert_eq!(cfg.temp_storage_quota, -1);
+
+        // Verify TOML vs CLI override precedence for --temp-dir, --tmp-storage-path, --tmp-storage-quota.
+        let mut toml_cfg = tidb_base::config::new_config();
+        toml_cfg
+            .load_data(
+                "tmp-storage.toml",
+                b"temp-dir = \"/var/tmp/toml-temp\"\ntmp-storage-path = \"/var/tmp/toml-spill\"\ntmp-storage-quota = 2048\n",
+            )
+            .unwrap();
+        assert_eq!(toml_cfg.temp_dir, "/var/tmp/toml-temp");
+        assert_eq!(toml_cfg.temp_storage_path, "/var/tmp/toml-spill");
+        assert_eq!(toml_cfg.temp_storage_quota, 2048);
+
+        // When CLI flags are omitted, TOML values survive.
+        let no_cli = Args::command()
+            .try_get_matches_from(["tidb-server", "--pd", "127.0.0.1:2379"])
+            .unwrap();
+        let no_cli_args = Args::from_arg_matches(&no_cli).unwrap();
+        assert!(no_cli_args.temp_dir.is_none());
+        assert!(no_cli_args.tmp_storage_path.is_none());
+        assert!(no_cli_args.tmp_storage_quota.is_none());
+
+        // When CLI flags are passed, CLI overrides TOML cleanly (and --temp-dir never aliases tmp-storage-path).
+        let cli_matches = Args::command()
+            .try_get_matches_from([
+                "tidb-server",
+                "--pd",
+                "127.0.0.1:2379",
+                "--temp-dir",
+                "/var/tmp/cli-temp",
+                "--tmp-storage-path",
+                "/var/tmp/cli-spill",
+                "--tmp-storage-quota",
+                "1048576",
+            ])
+            .unwrap();
+        let cli_args = Args::from_arg_matches(&cli_matches).unwrap();
+        if cli_matches.value_source("temp_dir") == Some(clap::parser::ValueSource::CommandLine)
+            && let Some(ref d) = cli_args.temp_dir
+        {
+            toml_cfg.temp_dir.clone_from(d);
+        }
+        if cli_matches.value_source("tmp_storage_path")
+            == Some(clap::parser::ValueSource::CommandLine)
+            && let Some(ref p) = cli_args.tmp_storage_path
+        {
+            toml_cfg.temp_storage_path.clone_from(p);
+        }
+        if cli_matches.value_source("tmp_storage_quota")
+            == Some(clap::parser::ValueSource::CommandLine)
+            && let Some(q) = cli_args.tmp_storage_quota
+        {
+            toml_cfg.temp_storage_quota = q;
+        }
+        toml_cfg.update_temp_storage_path();
+        assert_eq!(toml_cfg.temp_dir, "/var/tmp/cli-temp");
+        assert!(
+            toml_cfg
+                .temp_storage_path
+                .starts_with("/var/tmp/cli-spill/")
+        );
+        assert_eq!(toml_cfg.temp_storage_quota, 1_048_576);
+    }
+
+    #[test]
+    fn check_temp_storage_quota_validates_against_directory_capacity() {
+        let dir =
+            std::env::temp_dir().join(format!("tidb-rs-poc-quota-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = tidb_base::config::new_config();
+        cfg.temp_storage_path = dir.to_string_lossy().into_owned();
+
+        // Unlimited (-1) always succeeds.
+        cfg.temp_storage_quota = -1;
+        assert!(super::check_temp_storage_quota(&cfg).is_ok());
+
+        // Small quota within available disk space succeeds.
+        cfg.temp_storage_quota = 1024;
+        assert!(super::check_temp_storage_quota(&cfg).is_ok());
+
+        // Absurdly huge quota fails with exact Go message format.
+        cfg.temp_storage_quota = i64::MAX;
+        let err = super::check_temp_storage_quota(&cfg).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "value of [tmp-storage-quota]({} byte) exceeds the capacity(",
+                i64::MAX
+            )),
+            "unexpected quota error: {err}"
+        );
+        assert!(
+            err.ends_with(&format!(" of the [{}] directory", cfg.temp_storage_path)),
+            "unexpected quota error suffix: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

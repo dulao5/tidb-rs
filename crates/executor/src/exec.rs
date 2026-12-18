@@ -10,6 +10,7 @@ use tidb_execdetails::clientgo::AtomicExecDetails;
 use tidb_expression::expression::EvalState;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
+use tidb_runtime::blocking::BlockingKind;
 use tidb_runtime::cancel::KillCancel;
 use tidb_runtime::pool::ExecPool;
 use tidb_runtime::slice::CpuRecorder;
@@ -154,6 +155,46 @@ impl ExecCtx {
     pub async fn checkpoint(&self) -> Result<(), Error> {
         tidb_runtime::checkpoint(self).await
     }
+
+    /// Returns the session root memory tracker (`SessionVars.mem_root`) if this statement's
+    /// `mem_tracker` is attached to it (D01.10 §1.1, N2-compliant narrow accessor).
+    // glue: D01.10 narrow accessor to SessionVars.mem_root without exposing SessionVars
+    pub fn session_mem_tracker(&self) -> Option<Arc<Tracker>> {
+        self.stmt.mem_tracker.as_ref().and_then(|t| t.get_parent())
+    }
+
+    /// Returns the runtime's shared Q3 [`BlockingPool`](tidb_runtime::blocking::BlockingPool) if
+    /// this context carries an [`ExecPool`].
+    // glue: N3 §3.6 Q3 blocking pool accessor
+    pub fn blocking_pool(&self) -> Option<&tidb_runtime::blocking::BlockingPool> {
+        self.pool.as_ref().map(ExecPool::blocking)
+    }
+
+    /// Captures `(BlockingPool, tokio::runtime::Handle)` for non-blocking spill offload from
+    /// synchronous read-only OOM actions (`D01.10 §3.4`).
+    // glue: D01.10 §3.4 blocking pool + tokio handle capture for try_spawn_blocking
+    pub fn blocking_handle(
+        &self,
+    ) -> Option<(tidb_runtime::blocking::BlockingPool, tokio::runtime::Handle)> {
+        self.blocking_pool()
+            .cloned()
+            .zip(tokio::runtime::Handle::try_current().ok())
+    }
+}
+
+/// Runs blocking spill I/O on `ctx.blocking_pool()` under [`BlockingKind::Spill`], falling back
+/// to `tokio::task::spawn_blocking` when `ctx.pool` is `None` (unit tests without an `ExecPool`).
+// glue: N3 §3.6 Q3 blocking spill I/O dispatch
+pub(crate) async fn spawn_spill_blocking<F, R>(ctx: &ExecCtx, f: F) -> Result<R, Error>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let res = match ctx.blocking_pool() {
+        Some(bp) => bp.spawn_blocking(BlockingKind::Spill, f).await,
+        None => tokio::task::spawn_blocking(f).await,
+    };
+    res.map_err(|e| Error::plain(format!("spill blocking task failed: {e}")))
 }
 
 impl CheckpointHook for ExecCtx {

@@ -2532,6 +2532,35 @@ impl SessionContext for SessionCore {
     fn get_store(&self) -> Option<Arc<dyn Storage>> {
         Some(Arc::clone(&self.sctx.store))
     }
+    // glue: D12.13 RL6 Domain::fetch_runaway_watches hook for INFORMATION_SCHEMA.RUNAWAY_WATCHES
+    fn fetch_runaway_watches(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => {
+                    let rows = d.fetch_runaway_watches().await?;
+                    Ok(rows
+                        .into_iter()
+                        .map(|r| tidb_executor::glue::RunawayWatchEntry {
+                            id: r.id,
+                            resource_group_name: r.resource_group_name,
+                            start_time: r.start_time,
+                            end_time: r.end_time,
+                            watch: r.watch,
+                            watch_text: r.watch_text,
+                            source: r.source,
+                            action: r.action,
+                            rule: r.rule,
+                        })
+                        .collect())
+                }
+                None => Ok(Vec::new()),
+            }
+        }
+        .boxed()
+    }
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
@@ -4671,8 +4700,9 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
 }
 
 /// `validateStatementReadOnlyInStaleness`: only reached in a stale-read transaction or with
-/// `tx_read_ts` / external ts, which the VS1 router keeps on the PoC; a SELECT there needs
-/// `planner.IsReadOnly` (D02.2).
+/// `tx_read_ts` / external ts; a SELECT there needs `planner.IsReadOnly` (D02.2). The VS1
+/// router keeps `tx_read_ts` on the PoC and, when this stub blocks a statement, never lets the
+/// PoC read tables under any of these states (`Router::stale_read_state`).
 // glue: stub of session.validateStatementReadOnlyInStaleness, blocked-by:D05.4 (stale read transactions, part 2)
 fn validate_statement_read_only_in_staleness(
     vars: &SessionVars,

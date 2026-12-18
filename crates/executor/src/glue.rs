@@ -286,11 +286,32 @@ pub trait SessionContext: Send {
     fn get_store(&self) -> Option<Arc<dyn tidb_kv::kv::Storage>> {
         None
     }
+    /// Fresh-TSO scan of `mysql.tidb_runaway_watch` returning active, deduplicated rows for
+    /// `INFORMATION_SCHEMA.RUNAWAY_WATCHES` (`D12.13 RL6`, Option A).
+    // glue: D12.13 RL6 Domain::fetch_runaway_watches hook for MemTableRetriever
+    fn fetch_runaway_watches(&mut self) -> BoxFuture<'_, Result<Vec<RunawayWatchEntry>, Error>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// One raw `(user, host, attribute)` row scanned from `mysql.user` for
 /// `INFORMATION_SCHEMA.USER_ATTRIBUTES` (`D12.13 SM4`).
 pub type UserAttributeEntry = (String, String, Option<String>);
+
+/// One active runaway watch row scanned from `mysql.tidb_runaway_watch` for
+/// `INFORMATION_SCHEMA.RUNAWAY_WATCHES` (`D12.13 RL6`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunawayWatchEntry {
+    pub id: i64,
+    pub resource_group_name: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub watch: String,
+    pub watch_text: String,
+    pub source: String,
+    pub action: String,
+    pub rule: String,
+}
 
 /// Snapshot of `servermemorylimit` process globals for `INFORMATION_SCHEMA.MEMORY_USAGE` (`D12.13 RL1`).
 #[derive(Clone, Debug, Default)]

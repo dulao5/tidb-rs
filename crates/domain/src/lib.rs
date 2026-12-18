@@ -17,6 +17,7 @@ pub mod infosync;
 pub mod mdl;
 pub mod meta_policy;
 pub mod plan_cache;
+pub mod runaway_watches;
 pub mod schema_checker;
 pub mod schema_validator;
 pub mod stats_kv;
@@ -52,6 +53,11 @@ pub use meta_policy::{
 };
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,
+};
+pub use runaway_watches::{
+    MAX_WATCH_LIST_CAP, RawRunawayWatch, RunawayWatchRow, decode_runaway_watch_row,
+    filter_and_dedup_watches, format_action_string, format_utc_datetime, format_watch_type,
+    load_runaway_watches,
 };
 pub use schema_checker::{
     IntSchemaVer, SCHEMA_OUT_OF_DATE_RETRY_INTERVAL_MS, SCHEMA_OUT_OF_DATE_RETRY_TIMES,

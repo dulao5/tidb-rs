@@ -97,6 +97,8 @@ pub const TableClientErrorsSummaryGlobal: &str = "CLIENT_ERRORS_SUMMARY_GLOBAL";
 pub const TableClientErrorsSummaryByUser: &str = "CLIENT_ERRORS_SUMMARY_BY_USER";
 /// TableClientErrorsSummaryByHost is the string constant of client errors summary by host table.
 pub const TableClientErrorsSummaryByHost: &str = "CLIENT_ERRORS_SUMMARY_BY_HOST";
+/// TableRunawayWatches is the query list of runaway watch.
+pub const TableRunawayWatches: &str = "RUNAWAY_WATCHES";
 
 /// CatalogVal is the string constant of `def` (Go `infoschema.CatalogVal`).
 pub const CatalogVal: &str = "def";
@@ -229,6 +231,7 @@ const TABLE_ID_MAP: &[(&str, i64)] = &[
         crate::cluster::ClusterTableMemoryUsageOpsHistory,
         InformationSchemaDBID + 87,
     ),
+    (TableRunawayWatches, InformationSchemaDBID + 89),
     (TableCheckConstraints, InformationSchemaDBID + 90),
     (TableTiDBCheckConstraints, InformationSchemaDBID + 91),
     (TableKeywords, InformationSchemaDBID + 92),
@@ -1969,6 +1972,46 @@ fn table_ddl_jobs_cols() -> Vec<columnInfo> {
     ]
 }
 
+/// `tableRunawayWatchListCols` (`pkg/infoschema/tables.go:1703-1713`, 9 columns).
+// glue: Go package-level var tableRunawayWatchListCols (pkg/infoschema/tables.go)
+fn table_runaway_watches_cols() -> Vec<columnInfo> {
+    vec![
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ID", mysql::TypeLonglong, 21)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("RESOURCE_GROUP_NAME", mysql::TypeVarchar, 32)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("START_TIME", mysql::TypeVarchar, 32)
+        },
+        col("END_TIME", mysql::TypeVarchar, 32),
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("WATCH", mysql::TypeVarchar, 12)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("WATCH_TEXT", mysql::TypeBlob, UnspecifiedLength)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("SOURCE", mysql::TypeVarchar, 128)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("ACTION", mysql::TypeVarchar, 12)
+        },
+        columnInfo {
+            flag: mysql::NotNullFlag,
+            ..col("RULE", mysql::TypeVarchar, 128)
+        },
+    ]
+}
+
 /// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
 /// source order (Go iterates the map in random order; any fixed order is one Go may give,
 /// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
@@ -2038,6 +2081,7 @@ pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>>
                 TableMemoryUsageOpsHistory,
                 table_memory_usage_ops_history_cols(),
             ),
+            (TableRunawayWatches, table_runaway_watches_cols()),
             (TableCheckConstraints, table_check_constraints_cols()),
             (
                 TableTiDBCheckConstraints,
@@ -2870,5 +2914,46 @@ mod tests {
         let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
         assert!(tbl.type_().is_virtual_table());
         assert!(!is_unported_information_schema_table("ddl_jobs"));
+    }
+
+    #[test]
+    fn runaway_watches_meta_matches_go() {
+        let cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableRunawayWatches)
+            .unwrap()
+            .1;
+        let mut meta = build_table_meta(TableRunawayWatches, cols);
+        meta.id = table_id(TableRunawayWatches).unwrap();
+        assert_eq!(meta.id, InformationSchemaDBID + 89);
+        assert_eq!(meta.name.o, "RUNAWAY_WATCHES");
+        let meta_cols = meta.columns.as_ref().unwrap();
+        let names: Vec<&str> = meta_cols.iter().map(|c| c.name.o.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "ID",
+                "RESOURCE_GROUP_NAME",
+                "START_TIME",
+                "END_TIME",
+                "WATCH",
+                "WATCH_TEXT",
+                "SOURCE",
+                "ACTION",
+                "RULE",
+            ]
+        );
+        assert_eq!(meta_cols[0].field_type.get_type(), mysql::TypeLonglong);
+        assert_eq!(meta_cols[0].field_type.get_flag(), mysql::NotNullFlag);
+        assert_eq!(meta_cols[1].field_type.get_flen(), 32);
+        assert_eq!(meta_cols[3].field_type.get_flag(), 0);
+        assert_eq!(meta_cols[4].field_type.get_flen(), 12);
+        assert_eq!(meta_cols[5].field_type.get_type(), mysql::TypeBlob);
+        assert_eq!(meta_cols[6].field_type.get_flen(), 128);
+        assert_eq!(meta_cols[7].field_type.get_flen(), 12);
+        assert_eq!(meta_cols[8].field_type.get_flen(), 128);
+        let tbl = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+        assert!(tbl.type_().is_virtual_table());
+        assert!(!is_unported_information_schema_table("runaway_watches"));
     }
 }
