@@ -27,7 +27,7 @@ tidb-rs 是只读节点；显式事务里的写语句和加锁读由会话拒绝
 
 ### 1.3 第 2 部分
 
-见 [tasks.md](tasks.md)。
+过期读与历史读（`staleread`，命名切片 `VS-StaleRead`）见 [staleread-spec.md](staleread-spec.md)（SR0–SR6）；其余剩余函数的去向见 [tasks.md](tasks.md)。
 
 ## 2. 承载方式
 
