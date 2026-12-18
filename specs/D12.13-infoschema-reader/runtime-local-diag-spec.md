@@ -87,7 +87,7 @@
   - **精确字符串枚举（对照 pinned `kvproto/resource_manager.pb.go:120-158`、`record.go:123-131` 及本地 `--store=unistore` 实测；严禁复用 `crates/parser/src/model.rs:362-398` 的全大写枚举！）**：
     - `WATCH`：`0 -> "NoneWatch"`、`1 -> "Exact"`、`2 -> "Similar"`、`3 -> "Plan"`；
     - `ACTION`：`0 -> "NoneAction"`、`1 -> "DryRun"`、`2 -> "CoolDown"`（**注意大写 `D`**）、`3 -> "Kill"`、`4 -> format!("SwitchGroup({})", switch_group_name)`；
-    - `START_TIME` / `END_TIME`：UTC `YYYY-MM-DD HH:MM:SS`（无小数秒，`tablecodec` 解码 `TypeDatetime` 不做时区偏移，与 Go UTC 写入一致）；`end_time` 为 `NULL`/零值时输出 `"UNLIMITED"`；
+    - `START_TIME` / `END_TIME`：UTC `YYYY-MM-DD HH:MM:SS`（无小数秒，`tablecodec` 解码 `TypeDatetime` 不做时区偏移，与 Go UTC 写入一致）；仅 `end_time IS NULL` 输出 `"UNLIMITED"`，零值 `end_time`（`0000-00-00 00:00:00`）在 Go 中 `GoTime()` 失败并跳过整行，`tidb-rs` 同步跳过；
     - `RULE`：取自 `rule` 列（`QUERY WATCH ADD` 写入 `"None"`；旧表缺失 `rule`/`switch_group_name` 列时按空串回退）；
     - `mysql.tidb_runaway_watch` 表不存在时（最小化测试库）返回空结果 `Ok(Vec::new())`（对齐 `manager.go:448` 与 `crates/domain/src/user_attributes.rs:231-237`）。
 - 完整 `pkg/resourcegroup/runaway` 属于 **`D15.2`（73 个函数，未移植）**，包含写入/自动熔断/异步删除循环，而只读 `tidb-rs` 节点已省略 `RunawayManager`（`crates/domain/src/domain.rs:2104`）。
@@ -96,9 +96,9 @@
 
 | 维度 | 方案 A（推荐）：最小只读 KV 快照子集（`L2`，纳入 `RL6`） | 方案 B：在 `logical_plan_builder.rs` 挂 `blocked-by:D15.2` |
 |---|---|---|
-| **实现方式** | 复用 SM4 `Domain::fetch_user_attributes` 模式，在 `crates/domain/src/runaway_watches.rs` 新增 `Domain::fetch_runaway_watches()`（~150 行）：`open_snapshot(None)` 新鲜 TSO + `TableInfo` 驱动 `tidb-tablecodec` 扫描 `mysql.tidb_runaway_watch`，过滤 `end_time IS NULL \|\| end_time > NOW_UTC`，按 `start_time` 排序后按 `(resource_group_name, watch_text)` 去重（`source == "manual"` 覆写，上限 10,000 条）并格式化输出 | 在 `open()` 前返回 `blocked("D15.2", ...)`（在 `stubs.tsv` 登记 `temporary` stub，等待 73 函数的 `D15.2` 完整移植） |
+| **实现方式** | 复用 SM4 `Domain::fetch_user_attributes` 模式，在 `crates/domain/src/runaway_watches.rs` 新增 `Domain::fetch_runaway_watches()`（~150 行）：`open_snapshot(None)` 新鲜 TSO + `TableInfo` 驱动 `tidb-tablecodec` 扫描 `mysql.tidb_runaway_watch`，过滤 `start_time < NOW_UTC` 且 `end_time IS NULL \|\| end_time > NOW_UTC`，按 `(start_time, id ASC)` 排序后按 `(resource_group_name, watch_text)` 去重（`source == "manual"` 覆写，上限 10,000 条）并格式化输出 | 在 `open()` 前返回 `blocked("D15.2", ...)`（在 `stubs.tsv` 登记 `temporary` stub，等待 73 函数的 `D15.2` 完整移植） |
 | **混合集群与只读正确性** | Go TiDB 执行 `QUERY WATCH ADD/REMOVE` 立即提交到 `mysql.tidb_runaway_watch`，`tidb-rs` 零延迟、零写副作用、100% 字节级一致读取，Strict E2E 可直接端到端验真 | Strict 模式报 `1235`，Fallback 模式回退 Go TiDB |
-| **与 Go 的已知边界差异** | ① Go 节点本地未 flush 的自动 watch（`ID == 0`，最多 1s 窗口）未落盘不可见（本机只读不产生自动 watch，且任何远程节点本就看不到他节点未 flush 内存）；② 不执行 `UpdateNewAndDoneWatch` 的异步 `DELETE` 过期行写副作用；③ 不受 Go `LIMIT 2048` 增量游标滞后影响 | 无差异（依赖未来 `D15.2`） |
+| **与 Go 的已知边界差异** | ① Go 节点本地未 flush 的自动 watch（`ID == 0`，最多 1s 窗口）未落盘不可见（本机只读不产生自动 watch，且任何远程节点本就看不到他节点未 flush 内存）；② 不执行 `UpdateNewAndDoneWatch` 的异步 `DELETE` 过期行写副作用；③ 不受 Go `LIMIT 2048` 增量游标滞后影响；④ **去重键 `/` 碰撞（`R97` / `#1216`，`go-bug-fixed`）**：Go `QuarantineRecord.getRecordKey()`（`record.go:106-108`）将 `ResourceGroupName + "/" + WatchText` 直接拼接，而资源组名允许包含 `/`，导致 `('rg_a','b/c')` 与 `('rg_a/b','c')` 碰撞、Go 静默丢弃并从 `mysql.tidb_runaway_watch` 直接 DELETE 第二行（不写入 `tidb_runaway_watch_done`）；`tidb-rs` 使用结构化二元组键 `(resource_group_name, watch_text)` 且只读不删，混合集群里 Go 节点后台同步仍会删掉碰撞行、之后两边一致（此短暂差异不是 `tidb-rs` 的 bug）；⑤ **扫描错误处理**：Go 在 `infoschema_reader.go:3820-3823` 记录日志并吞掉 `UpdateNewAndDoneWatch` 错误后返回旧缓存，方案 A 无内存缓存，KV 扫描出错直接向查询返回错误；⑥ 超过 10,000 条上限时，Go `ttlcache` 的手动覆写先删后插移至最新槽位，`tidb-rs` 原地替换（仅在 >10k 活跃行时淘汰序可能不同） | 无差异（依赖未来 `D15.2`） |
 | **切片解耦** | 独立为 `RL6`（~250–350 非测试行）；若审阅人/维护者倾向方案 B，仅将 `RL6` 改为 1 条 `blocked-by:D15.2` stub，**零影响 `RL1`–`RL5`** | 需增加 1 条 `blocked-by:D15.2` stub |
 
 **推荐**：采用 **方案 A**（纳入独立切片 `RL6`）；请审阅人/维护者于 spec 评审时确认方案 A 还是方案 B（如审阅人认为上述边界差异需按 Art. 9 §1(a) 立项，可一键切方案 B 或登记说明）。
@@ -157,7 +157,7 @@
 
 | Go 函数（`infoschema_reader.go`） | 表名（列数，ID `+N`） | 方案 A 实现要点 |
 |---|---|---|
-| `setDataFromRunawayWatches` (`L3818`) | `RUNAWAY_WATCHES`（9，+89；无 `CLUSTER_*` 表） | 采 §3.2 方案 A：在 `crates/domain/src/runaway_watches.rs` 实现 `Domain::fetch_runaway_watches()`（`build_mem_table` 预加载，新鲜 TSO `TableInfo` 驱动 `tidb-tablecodec` 扫描 `mysql.tidb_runaway_watch`，缺表返回空集，兼容 v1/v2 及缺 `rule`/`switch_group_name` 旧列，过滤 `end_time IS NULL \|\| end_time > NOW_UTC`，按 `start_time` 排序后按 `(resource_group_name, watch_text)` 去重且 `source == "manual"` 覆写、上限 10,000 条；精确输出 `"NoneWatch"/"Exact"/"Similar"/"Plan"`、`"NoneAction"/"DryRun"/"CoolDown"/"Kill"/"SwitchGroup(...)"` 与 UTC `YYYY-MM-DD HH:MM:SS` / `"UNLIMITED"`）。`setDataFromRunawayWatches` 标 `L2`。Strict E2E 在 Go TiDB 实跑 `QUERY WATCH ADD` / `REMOVE` 并于 `tidb-rs` 校验 0 diff。（若评审定案为方案 B，则改在 `logical_plan_builder.rs` 登记 `blocked-by:D15.2` stub。） |
+| `setDataFromRunawayWatches` (`L3818`) | `RUNAWAY_WATCHES`（9，+89；无 `CLUSTER_*` 表） | 采 §3.2 方案 A：在 `crates/domain/src/runaway_watches.rs` 实现 `Domain::fetch_runaway_watches()`（`build_mem_table` 预加载，新鲜 TSO `TableInfo` 驱动 `tidb-tablecodec` 扫描 `mysql.tidb_runaway_watch`，缺表返回空集，兼容 v1/v2 及缺 `rule`/`switch_group_name` 旧列，过滤 `start_time < NOW_UTC` 且 `end_time IS NULL \|\| end_time > NOW_UTC`，按 `(start_time, id ASC)` 排序后按 `(resource_group_name, watch_text)` 去重且 `source == "manual"` 覆写、上限 10,000 条；精确输出 `"NoneWatch"/"Exact"/"Similar"/"Plan"`、`"NoneAction"/"DryRun"/"CoolDown"/"Kill"/"SwitchGroup(...)"` 与 UTC `YYYY-MM-DD HH:MM:SS` / `"UNLIMITED"`）。`setDataFromRunawayWatches` 标 `L2`。Strict E2E 在 Go TiDB 实跑 `QUERY WATCH ADD` / `REMOVE` 并于 `tidb-rs` 校验 0 diff。（若评审定案为方案 B，则改在 `logical_plan_builder.rs` 登记 `blocked-by:D15.2` stub。） |
 
 ### 4.8 切片汇总表
 

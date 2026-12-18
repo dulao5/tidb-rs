@@ -43,10 +43,10 @@ use tidb_infoschema::memtables::{
     TableClientErrorsSummaryGlobal, TableCollationCharacterSetApplicability, TableCollations,
     TableColumnPrivileges, TableConstraints, TableEngines, TableKeyColumn, TableKeywords,
     TableMemoryUsage, TableMemoryUsageOpsHistory, TablePartitions, TablePlacementPolicies,
-    TableProcesslist, TableProfiling, TableReferConst, TableSchemaPrivileges, TableSchemata,
-    TableSequences, TableStatistics, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-    TableTiDBIndexes, TableTrxSummary, TableUserAttributes, TableUserPrivileges,
-    TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
+    TableProcesslist, TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
+    TableSchemata, TableSequences, TableStatistics, TableTablePrivileges, TableTables,
+    TableTiDBCheckConstraints, TableTiDBIndexes, TableTrxSummary, TableUserAttributes,
+    TableUserPrivileges, TableVariablesInfo, TableViews, UniqueKeyType, get_sharding_info,
 };
 use tidb_infoschema::table::TableRef;
 use tidb_infoschema::table::column::{get_col_default_value, new_col_desc, to_column};
@@ -302,6 +302,7 @@ impl MemTableRetriever {
                     let tbl_name = self.table.name.o.clone();
                     self.set_data_for_client_errors_summary(&tbl_name)?;
                 }
+                TableRunawayWatches => self.set_data_from_runaway_watches()?,
                 other => {
                     return Err(tidb_base::errors::new(format!(
                         "unsupported information_schema table retriever: {other}"
@@ -1981,6 +1982,51 @@ impl MemTableRetriever {
         self.rows = rows;
         Ok(())
     }
+
+    /// `memtableRetriever.setDataFromRunawayWatches` (`infoschema_reader.go:3818-3846`).
+    ///
+    /// Option A (`specs/D12.13-infoschema-reader/runtime-local-diag-spec.md` §3.2): reads active,
+    /// deduplicated watches directly from `mysql.tidb_runaway_watch` at a fresh TSO snapshot via
+    /// `Domain::fetch_runaway_watches` in [`crate::memtable_reader::build_mem_table`] (zero
+    /// internal SQL, zero write side effects). Known differences vs Go:
+    /// - Row order is deterministic by `(start_time, id ASC)` (`[M-MAPORDER]`, Go iterates
+    ///   `ttlcache.Items()` map order).
+    /// - Deduplication uses the structured tuple key `(resource_group_name, watch_text)`
+    ///   (`R97` / #1216) instead of Go's ambiguous `ResourceGroupName + "/" + WatchText`.
+    /// - Scan errors propagate to the query instead of Go's log-and-swallow cached fallback
+    ///   (`infoschema_reader.go:3820-3823`), as Option A keeps no in-memory cache.
+    // go: memtableRetriever.setDataFromRunawayWatches L2 ([M-MAPORDER] Option A fresh TSO KV snapshot scan via Domain::fetch_runaway_watches in build_mem_table; deterministic order, R97/#1216 tuple key, propagates scan error without cache)
+    fn set_data_from_runaway_watches(&mut self) -> Result<(), Error> {
+        let rows = self.precomputed_rows.take().unwrap_or_default();
+        for row in &rows {
+            self.record_memory_consume(row)?;
+        }
+        self.rows = rows;
+        Ok(())
+    }
+}
+
+/// Converts preloaded `mysql.tidb_runaway_watch` rows to `INFORMATION_SCHEMA.RUNAWAY_WATCHES`
+/// 9-column datums (called in `build_mem_table`, N2).
+// glue: row datum builder for setDataFromRunawayWatches
+pub(crate) fn build_runaway_watches_rows(
+    raw_rows: Vec<crate::glue::RunawayWatchEntry>,
+) -> Vec<Vec<Datum>> {
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for watch in raw_rows {
+        rows.push(vec![
+            new_int_datum(watch.id),
+            str_datum(&watch.resource_group_name),
+            str_datum(&watch.start_time),
+            str_datum(&watch.end_time),
+            str_datum(&watch.watch),
+            str_datum(&watch.watch_text),
+            str_datum(&watch.source),
+            str_datum(&watch.action),
+            str_datum(&watch.rule),
+        ]);
+    }
+    rows
 }
 
 /// Converts a Rust `SystemTime` to a Go `time.Time` in the local timezone, matching

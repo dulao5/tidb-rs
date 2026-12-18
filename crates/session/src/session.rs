@@ -2532,6 +2532,35 @@ impl SessionContext for SessionCore {
     fn get_store(&self) -> Option<Arc<dyn Storage>> {
         Some(Arc::clone(&self.sctx.store))
     }
+    // glue: D12.13 RL6 Domain::fetch_runaway_watches hook for INFORMATION_SCHEMA.RUNAWAY_WATCHES
+    fn fetch_runaway_watches(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::RunawayWatchEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            match domain {
+                Some(d) => {
+                    let rows = d.fetch_runaway_watches().await?;
+                    Ok(rows
+                        .into_iter()
+                        .map(|r| tidb_executor::glue::RunawayWatchEntry {
+                            id: r.id,
+                            resource_group_name: r.resource_group_name,
+                            start_time: r.start_time,
+                            end_time: r.end_time,
+                            watch: r.watch,
+                            watch_text: r.watch_text,
+                            source: r.source,
+                            action: r.action,
+                            rule: r.rule,
+                        })
+                        .collect())
+                }
+                None => Ok(Vec::new()),
+            }
+        }
+        .boxed()
+    }
 }
 
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
