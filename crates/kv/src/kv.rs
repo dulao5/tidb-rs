@@ -1026,9 +1026,9 @@ pub trait Oracle: Send + Sync {
     }
 
     /// `GetStaleTimestamp(ctx, txnScope, prevSecond)`: a ts `prevSecond` seconds before the
-    /// last TSO the oracle saw, advanced by the local clock since then (no PD request). An
-    /// oracle without one (the test doubles; the TiKV oracle until stale read requests are
-    /// wired, D05.4 SR2) reports an error instead of a made-up value.
+    /// last TSO the oracle saw, advanced by the local clock since then (no PD request). The
+    /// TiKV oracle (`PdOracle`) and every wrapper on the session's path forward it; an oracle
+    /// without one (the test doubles) reports an error instead of a made-up value.
     // glue: interface method oracle.Oracle.GetStaleTimestamp
     fn get_stale_timestamp(&self, _txn_scope: &str, _prev_second: u64) -> Result<u64, Error> {
         Err(tidb_base::errors::new(
