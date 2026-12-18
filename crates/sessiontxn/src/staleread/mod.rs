@@ -10,9 +10,10 @@ mod util;
 
 pub use failpoint::assert_stmt_staleness;
 pub use processor::{
-    BaseProcessor, Processor, StaleReadInputs, StaleReadProcessor, StalenessTSEvaluator,
-    get_session_snapshot_info_schema, get_ts_evaluator_from_read_staleness,
+    BaseProcessor, Processor, ProcessorCalls, ProcessorSite, StaleReadInputs, StaleReadProcessor,
+    StalenessTSEvaluator, get_session_snapshot_info_schema, get_ts_evaluator_from_read_staleness,
     get_ts_from_external_ts, new_stale_read_processor, parse_and_validate_as_of,
+    prefetch_stale_read_inputs,
 };
 pub use provider::{StalenessTxnContextProvider, new_staleness_txn_context_provider};
 pub use util::{

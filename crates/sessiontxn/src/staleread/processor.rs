@@ -70,59 +70,96 @@ impl StalenessTSEvaluator {
     }
 }
 
-/// The evaluated `AS OF` of one table name: the result of `parseAndValidateAsOf` and the
-/// warnings its evaluation produced (appended to the statement when the processor consumes
-/// the entry, so a table Go never reaches adds none).
-struct AsOfInput {
-    /// The address of the `AsOfClause` node, to check the entry belongs to the table name.
-    node: usize,
+/// Where the processor (and the prefetch that mirrors it) asks for a value: an
+/// `OnSelectTable` call on a table name, or the `OnExecutePreparedStmt` call. A prefetched
+/// value carries the site it was evaluated at; the processor takes it only at the same
+/// site, so a value is used exactly where Go evaluates it (spec §2.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessorSite {
+    /// The `OnSelectTable` call with this ordinal on the table name node at `node` (its
+    /// address in the AST the preprocessor walks: a copy of the AST is another node).
+    Table { ordinal: usize, node: usize },
+    /// The `OnExecutePreparedStmt` call.
+    Execute,
+}
+
+impl ProcessorSite {
+    /// The site of the `OnSelectTable` call with `ordinal` on `tn`.
+    // glue: the address of a table name node in the walked AST
+    pub fn table(ordinal: usize, tn: &TableName) -> ProcessorSite {
+        ProcessorSite::Table {
+            ordinal,
+            node: std::ptr::from_ref(tn) as usize,
+        }
+    }
+}
+
+/// A prefetched evaluation: its result and the warnings it produced (appended to the
+/// statement when the processor takes the value, so an evaluation Go never reaches adds
+/// none).
+#[derive(Clone)]
+struct Evaluated {
+    site: ProcessorSite,
     ts: Result<u64, Error>,
     warnings: Vec<SQLWarn>,
 }
 
-/// The values the session evaluated for the processor before compiling (spec §2.7 item 1).
+/// The values the session evaluated for one processor (one `Preprocess` call) before
+/// compiling (spec §2.7 item 1), each with the site where Go evaluates it.
+/// [`prefetch_stale_read_inputs`] fills it; the setters are its building blocks.
 #[derive(Default)]
 pub struct StaleReadInputs {
-    as_of: HashMap<usize, AsOfInput>,
-    read_staleness_ts: Option<Result<u64, Error>>,
-    external_ts: Option<Result<u64, Error>>,
-    prepared_ts: Option<Result<u64, Error>>,
+    as_of: HashMap<usize, Evaluated>,
+    read_staleness_ts: Option<Evaluated>,
+    external_ts: Option<(ProcessorSite, Result<u64, Error>)>,
+    prepared_ts: Option<Evaluated>,
     info_schemas: HashMap<u64, Result<InfoSchemaRef, Error>>,
 }
 
 // glue: the prefetched values of the processor's I/O calls (D05.4 stale read spec §2.7)
 impl StaleReadInputs {
-    /// `parseAndValidateAsOf` of the table name with `table_ordinal` among the
-    /// `OnSelectTable` calls, whose `AS OF` clause is `as_of`, and its warnings.
+    /// `parseAndValidateAsOf` of the `AS OF` of the table name `tn`, the `OnSelectTable`
+    /// call with `table_ordinal`, and its warnings.
     // glue: prefetched parseAndValidateAsOf
     pub fn set_as_of(
         &mut self,
         table_ordinal: usize,
-        as_of: &AsOfClause,
+        tn: &TableName,
         ts: Result<u64, Error>,
         warnings: Vec<SQLWarn>,
     ) {
-        let node = std::ptr::from_ref(as_of) as usize;
+        let site = ProcessorSite::table(table_ordinal, tn);
         self.as_of
-            .insert(table_ordinal, AsOfInput { node, ts, warnings });
+            .insert(table_ordinal, Evaluated { site, ts, warnings });
     }
 
-    /// The `tidb_read_staleness` evaluator's result (`CalculateTsWithReadStaleness`).
+    /// The `tidb_read_staleness` evaluator's result (`CalculateTsWithReadStaleness`) at
+    /// `site`, and its warnings.
     // glue: prefetched getTsEvaluatorFromReadStaleness evaluator call
-    pub fn set_read_staleness_ts(&mut self, ts: Result<u64, Error>) {
-        self.read_staleness_ts = Some(ts);
+    pub fn set_read_staleness_ts(
+        &mut self,
+        site: ProcessorSite,
+        ts: Result<u64, Error>,
+        warnings: Vec<SQLWarn>,
+    ) {
+        self.read_staleness_ts = Some(Evaluated { site, ts, warnings });
     }
 
-    /// `GetExternalTimestamp` of the statement.
+    /// `GetExternalTimestamp` of the statement at `site` (it adds no warning).
     // glue: prefetched getTSFromExternalTS
-    pub fn set_external_ts(&mut self, ts: Result<u64, Error>) {
-        self.external_ts = Some(ts);
+    pub fn set_external_ts(&mut self, site: ProcessorSite, ts: Result<u64, Error>) {
+        self.external_ts = Some((site, ts));
     }
 
-    /// The prepared statement's `SnapshotTSEvaluator` result at `EXECUTE`.
+    /// The prepared statement's `SnapshotTSEvaluator` result at `EXECUTE` and the warnings
+    /// its evaluation produced (an `AS OF` evaluator evaluates the expression again).
     // glue: prefetched preparedTSEvaluator call
-    pub fn set_prepared_ts(&mut self, ts: Result<u64, Error>) {
-        self.prepared_ts = Some(ts);
+    pub fn set_prepared_ts(&mut self, ts: Result<u64, Error>, warnings: Vec<SQLWarn>) {
+        self.prepared_ts = Some(Evaluated {
+            site: ProcessorSite::Execute,
+            ts,
+            warnings,
+        });
     }
 
     /// `GetSessionSnapshotInfoSchema(sctx, ts)`.
@@ -131,29 +168,37 @@ impl StaleReadInputs {
         self.info_schemas.insert(ts, is);
     }
 
-    // glue: consume the AS OF entry; its warnings go to the statement now
+    /// Takes an evaluation made at `site`: its warnings go to the statement now.
+    // glue: consume a prefetched evaluation at its site
+    fn take(
+        slot: Option<Evaluated>,
+        vars: &SessionVars,
+        site: ProcessorSite,
+        what: &str,
+    ) -> Result<u64, Error> {
+        match slot {
+            Some(e) if e.site == site => {
+                vars.stmt_ctx().append_warnings(&e.warnings);
+                e.ts
+            }
+            _ => Err(missing_input(what)),
+        }
+    }
+
+    // glue: consume the AS OF entry of a table name
     fn take_as_of(
         &mut self,
         vars: &SessionVars,
         table_ordinal: usize,
-        as_of: &AsOfClause,
+        tn: &TableName,
     ) -> Result<u64, Error> {
-        let node = std::ptr::from_ref(as_of) as usize;
-        match self.as_of.remove(&table_ordinal) {
-            Some(entry) if entry.node == node => {
-                vars.stmt_ctx().append_warnings(&entry.warnings);
-                entry.ts
-            }
-            _ => Err(missing_input("the AS OF timestamp of a table name")),
-        }
-    }
-
-    /// A statement-level value. It is read, not consumed: Go calls it again when an
-    /// earlier call failed and the processor is not evaluated yet (another table name),
-    /// and gets the same value (the statement caches, the fixed statement time).
-    // glue: read a session-level entry
-    fn get(slot: &Option<Result<u64, Error>>, what: &str) -> Result<u64, Error> {
-        slot.clone().unwrap_or_else(|| Err(missing_input(what)))
+        let slot = self.as_of.remove(&table_ordinal);
+        Self::take(
+            slot,
+            vars,
+            ProcessorSite::table(table_ordinal, tn),
+            "the AS OF timestamp of a table name",
+        )
     }
 
     // glue: read the InfoSchema at a ts
@@ -271,10 +316,19 @@ impl BaseProcessor {
         self.set_evaluated_values(ts, Some(is), None)
     }
 
+    /// The evaluator is `getTsEvaluatorFromReadStaleness`'s: its call is the prefetched
+    /// `tidb_read_staleness` ts evaluated at this `site` (with its warnings).
     // go: baseProcessor.setEvaluatedEvaluator L2 (the evaluator's result and GetSessionSnapshotInfoSchema are prefetched, spec §2.7)
-    fn set_evaluated_evaluator(&mut self, evaluator: StalenessTSEvaluator) -> Result<(), Error> {
-        let ts = StaleReadInputs::get(
-            &self.inputs.read_staleness_ts,
+    fn set_evaluated_evaluator(
+        &mut self,
+        vars: &SessionVars,
+        site: ProcessorSite,
+        evaluator: StalenessTSEvaluator,
+    ) -> Result<(), Error> {
+        let ts = StaleReadInputs::take(
+            self.inputs.read_staleness_ts.take(),
+            vars,
+            site,
             "the tidb_read_staleness timestamp",
         )?;
 
@@ -359,7 +413,7 @@ impl Processor for StaleReadProcessor {
         let evaluate_ts = StalenessTSEvaluator::AsOf { table_ordinal };
         let stmt_as_of_ts = match tn.as_of.as_deref() {
             None => 0,
-            Some(as_of) => self.base.inputs.take_as_of(vars, table_ordinal, as_of)?,
+            Some(_) => self.base.inputs.take_as_of(vars, table_ordinal, tn)?,
         };
 
         if self.base.evaluated {
@@ -371,7 +425,12 @@ impl Processor for StaleReadProcessor {
             }
             return Ok(());
         }
-        self.evaluate_from_stmt_ts_or_sys_variable(vars, stmt_as_of_ts, Some(evaluate_ts))
+        self.evaluate_from_stmt_ts_or_sys_variable(
+            vars,
+            ProcessorSite::table(table_ordinal, tn),
+            stmt_as_of_ts,
+            Some(evaluate_ts),
+        )
     }
 
     // go: staleReadProcessor.OnExecutePreparedStmt L2 (the evaluator's result is prefetched, spec §2.7)
@@ -396,15 +455,17 @@ impl Processor for StaleReadProcessor {
         let mut stmt_ts = 0;
         if prepared_ts_evaluator.is_some() {
             // If the `preparedTSEvaluator` is not nil, it means the prepared statement is stale read
-            stmt_ts = StaleReadInputs::get(
-                &self.base.inputs.prepared_ts,
+            stmt_ts = StaleReadInputs::take(
+                self.base.inputs.prepared_ts.take(),
+                vars,
+                ProcessorSite::Execute,
                 "the prepared statement's AS OF timestamp",
             )?;
         }
         // When executing a prepared stmt, the stmtTS is calculated once and reused to avoid
         // eval overhead, note it only takes PlanCacheStmt.SnapshotTSEvaluator without
         // overwriting it. the evaluator will be re-calculated in next execution.
-        self.evaluate_from_stmt_ts_or_sys_variable(vars, stmt_ts, None)
+        self.evaluate_from_stmt_ts_or_sys_variable(vars, ProcessorSite::Execute, stmt_ts, None)
     }
 }
 
@@ -441,10 +502,12 @@ impl StaleReadProcessor {
         self.base.set_as_non_stale_read()
     }
 
+    /// `site` is the call that evaluates (Go evaluates the session's sources here).
     // go: staleReadProcessor.evaluateFromStmtTSOrSysVariable L2 (GetSessionSnapshotInfoSchema and getTSFromExternalTS are prefetched, spec §2.7)
     fn evaluate_from_stmt_ts_or_sys_variable(
         &mut self,
         vars: &mut SessionVars,
+        site: ProcessorSite,
         stmt_ts: u64,
         evaluator: Option<StalenessTSEvaluator>,
     ) -> Result<(), Error> {
@@ -480,14 +543,14 @@ impl StaleReadProcessor {
             // set @@tidb_read_staleness='-5';
             // select from table
             // Then the following select statement should be affected by the tidb_read_staleness in session.
-            return self.base.set_evaluated_evaluator(evaluator);
+            return self.base.set_evaluated_evaluator(vars, site, evaluator);
         }
 
         // getTSFromExternalTS(p.ctx, p.sctx): its condition here, its value prefetched.
         let ts = if vars.enable_external_ts_read && !vars.in_restricted_sql {
-            match &self.base.inputs.external_ts {
-                Some(ts) => ts.clone(),
-                None => return Err(missing_input("the external timestamp")),
+            match self.base.inputs.external_ts.take() {
+                Some((at, ts)) if at == site => ts,
+                _ => return Err(missing_input("the external timestamp")),
             }
         } else {
             Ok(0)
@@ -556,4 +619,180 @@ pub fn get_session_snapshot_info_schema(
         Ok(is)
     }
     .boxed()
+}
+
+/// The processor calls of one `Preprocess` run, as the session hands them to
+/// [`prefetch_stale_read_inputs`] (spec §2.7).
+pub enum ProcessorCalls<'a> {
+    /// The `OnSelectTable` calls in the preprocessor's walk order, on the table name nodes
+    /// of the AST the preprocessor walks (not a copy: the processor checks the nodes).
+    SelectTables(Vec<&'a TableName>),
+    /// The `OnExecutePreparedStmt(prepared.SnapshotTSEvaluator)` call; `as_of` is the `AS OF`
+    /// clause an [`StalenessTSEvaluator::AsOf`] evaluator refers to (in the prepared AST).
+    ExecutePrepared {
+        evaluator: Option<StalenessTSEvaluator>,
+        as_of: Option<&'a AsOfClause>,
+    },
+}
+
+/// The processor's state that decides what it evaluates next (the prefetch's mirror of
+/// `baseProcessor.evaluated` and `staleReadProcessor.stmtTS`).
+#[derive(Default)]
+struct PrefetchState {
+    evaluated: bool,
+    stmt_ts: u64,
+}
+
+/// The warnings appended to the statement since it had `before`, taken back: they belong
+/// to the prefetched value and are appended again when the processor takes it.
+// glue: D05.4 stale read spec §2.7 item 1 (warnings kept with the prefetched value)
+fn take_warnings(sctx: &dyn StaleReadCtx, before: u16) -> Vec<SQLWarn> {
+    sctx.get_session_vars()
+        .stmt_ctx()
+        .truncate_warnings(i64::from(before))
+}
+
+/// The prefetch (spec §2.7): runs the decisions of [`StaleReadProcessor`] over `calls` and
+/// evaluates every value the processor will take, **at the call where Go evaluates it and
+/// only there**: an `AS OF` at its table name (every table name outside a transaction, as
+/// `OnSelectTable` does); `tx_read_ts` / `tidb_read_staleness` / the external ts at the first
+/// `OnSelectTable` (or the `OnExecutePreparedStmt`) outside a transaction, in that order and
+/// only when the earlier sources are absent; the prepared evaluator only outside a
+/// transaction (inside one Go returns 8135 without calling it); the InfoSchema at each ts
+/// the processor selects. It stops where the processor returns an error: Go's preprocessor
+/// stops walking there, so nothing after it is evaluated. The evaluations run in this order
+/// on the statement's own context, so the statement caches they fill (the statement time,
+/// the stale TSO, the external ts) hold what they hold in Go at each point.
+// glue: D05.4 stale read spec §2.7 (async prefetch of the processor's I/O)
+pub async fn prefetch_stale_read_inputs(
+    ctx: &tidb_kv::Context,
+    sctx: &mut dyn StaleReadCtx,
+    calls: ProcessorCalls<'_>,
+) -> StaleReadInputs {
+    let mut inputs = StaleReadInputs::default();
+    let mut state = PrefetchState::default();
+    // sys variables should be ignored when in an explicit transaction: `evaluateFromTxn`
+    // reads the transaction context, and an `AS OF` (or a prepared evaluator) is 8135
+    // before anything is evaluated.
+    if sctx.get_session_vars().in_txn() {
+        return inputs;
+    }
+    match calls {
+        ProcessorCalls::SelectTables(tables) => {
+            for (ordinal, tn) in tables.into_iter().enumerate() {
+                let site = ProcessorSite::table(ordinal, tn);
+                let mut stmt_as_of_ts = 0;
+                if let Some(as_of) = tn.as_of.as_deref() {
+                    let before = sctx.get_session_vars().stmt_ctx().warning_count();
+                    let ts = parse_and_validate_as_of(ctx, &mut *sctx, Some(as_of)).await;
+                    let warnings = take_warnings(&*sctx, before);
+                    inputs.set_as_of(ordinal, tn, ts.clone(), warnings);
+                    match ts {
+                        Ok(ts) => stmt_as_of_ts = ts,
+                        Err(_) => return inputs,
+                    }
+                }
+                if state.evaluated {
+                    // If the select statement is related to multi tables, the processor
+                    // fails on a different timestamp: Go stops there.
+                    if state.stmt_ts != stmt_as_of_ts {
+                        return inputs;
+                    }
+                    continue;
+                }
+                state.evaluated = true;
+                if !prefetch_from_stmt_ts_or_sys_variable(
+                    ctx,
+                    sctx,
+                    &mut inputs,
+                    &mut state,
+                    site,
+                    stmt_as_of_ts,
+                )
+                .await
+                {
+                    return inputs;
+                }
+            }
+        }
+        ProcessorCalls::ExecutePrepared { evaluator, as_of } => {
+            let mut stmt_ts = 0;
+            if let Some(evaluator) = evaluator {
+                let before = sctx.get_session_vars().stmt_ctx().warning_count();
+                let ts = evaluator.evaluate(ctx, &mut *sctx, as_of).await;
+                let warnings = take_warnings(&*sctx, before);
+                inputs.set_prepared_ts(ts.clone(), warnings);
+                match ts {
+                    Ok(ts) => stmt_ts = ts,
+                    Err(_) => return inputs,
+                }
+            }
+            state.evaluated = true;
+            prefetch_from_stmt_ts_or_sys_variable(
+                ctx,
+                sctx,
+                &mut inputs,
+                &mut state,
+                ProcessorSite::Execute,
+                stmt_ts,
+            )
+            .await;
+        }
+    }
+    inputs
+}
+
+/// The prefetch's `evaluateFromStmtTSOrSysVariable`: evaluates the source the processor
+/// will select at `site` and the InfoSchema at its ts. `false` when the processor fails here.
+// glue: D05.4 stale read spec §2.7 (mirror of evaluateFromStmtTSOrSysVariable)
+async fn prefetch_from_stmt_ts_or_sys_variable(
+    ctx: &tidb_kv::Context,
+    sctx: &mut dyn StaleReadCtx,
+    inputs: &mut StaleReadInputs,
+    state: &mut PrefetchState,
+    site: ProcessorSite,
+    stmt_ts: u64,
+) -> bool {
+    // The processor consumes `tx_read_ts` here (`UseTxnReadTS`); the prefetch only reads it.
+    let txn_read_ts = sctx
+        .get_session_vars()
+        .state
+        .txn_read_ts
+        .as_ref()
+        .map_or(0, TxnReadTS::peak_txn_read_ts);
+    if txn_read_ts > 0 && stmt_ts > 0 {
+        return false;
+    }
+    let ts = if stmt_ts > 0 {
+        state.stmt_ts = stmt_ts;
+        stmt_ts
+    } else if txn_read_ts > 0 {
+        txn_read_ts
+    } else if get_ts_evaluator_from_read_staleness(sctx.get_session_vars()).is_some() {
+        let read_staleness = sctx.get_session_vars().read_staleness;
+        let before = sctx.get_session_vars().stmt_ctx().warning_count();
+        let ts = calculate_ts_with_read_staleness(ctx, &mut *sctx, read_staleness).await;
+        let warnings = take_warnings(&*sctx, before);
+        inputs.set_read_staleness_ts(site, ts.clone(), warnings);
+        match ts {
+            Ok(ts) => ts,
+            Err(_) => return false,
+        }
+    } else {
+        let vars = sctx.get_session_vars();
+        if !(vars.enable_external_ts_read && !vars.in_restricted_sql) {
+            return true;
+        }
+        let ts = get_ts_from_external_ts(vars);
+        inputs.set_external_ts(site, ts.clone());
+        match ts {
+            Ok(0) => return true,
+            Ok(ts) => ts,
+            Err(_) => return false,
+        }
+    };
+    let is = get_session_snapshot_info_schema(&*sctx, ts).await;
+    let ok = is.is_ok();
+    inputs.set_info_schema(ts, is);
+    ok
 }
