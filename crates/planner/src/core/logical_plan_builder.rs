@@ -62,8 +62,9 @@ use tidb_expression::simple_rewriter::{
     column_name_orig_col_name, column_name_string, find_field_name, find_field_name_idx_by_col_name,
 };
 use tidb_expression::util::{
-    ParamMarkerInPrepareChecker, PositionExpr, const_expr_consider_plan_cache, extract_columns,
-    extract_cor_columns, get_string_from_constant, param_marker_expression, pos_from_position_expr,
+    ParamMarkerInPrepareChecker, const_expr_consider_plan_cache, construct_position_expr,
+    extract_columns, extract_cor_columns, get_string_from_constant, param_marker_expression,
+    pos_from_position_expr,
 };
 use tidb_expression::{
     Column, CorrelatedColumn, Expr as PExpr, ExprRef, Schema, column2_exprs, eval_bool,
@@ -608,6 +609,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         Expr::Row(r) => r.values.iter().collect(),
         Expr::SetCollation(s) => vec![&s.expr],
         Expr::MatchAgainst(m) => vec![&m.against],
+        Expr::Position(v) => v.p.iter().collect(),
         Expr::Column(_)
         | Expr::Value(_)
         | Expr::ParamMarker(_)
@@ -618,7 +620,6 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         | Expr::TimeUnit(_)
         | Expr::GetFormatSelector(_)
         | Expr::TrimDirection(_)
-        | Expr::Position(_)
         | Expr::Unported(_) => Vec::new(),
     }
 }
@@ -3075,10 +3076,14 @@ impl<'ast> PlanBuilder<'ast> {
         let mut sort = LogicalSort::init(Vec::new(), ctx, self.get_select_offset());
         let mut exprs: Vec<ByItems> = Vec::with_capacity(by_items.len());
         for (i, item) in by_items.iter().enumerate() {
-            ItemTransformer.accept(&item.expr)?;
+            let new_expr = ItemTransformer.accept(&item.expr);
+            let item_expr = match &new_expr {
+                Some(e) => VisitExpr::Local(e),
+                None => VisitExpr::Ast(&item.expr),
+            };
             let (it, np) = self.rewrite_with_preprocess_in_plan(
                 ctx,
-                VisitExpr::Ast(&item.expr),
+                item_expr,
                 p,
                 agg_mapper,
                 window_mapper,
@@ -3224,27 +3229,24 @@ impl UserVarTypeProcessor<'_, '_> {
 struct ItemTransformer;
 
 impl ItemTransformer {
-    /// `item.Expr.Accept(transformer)`.
+    /// `item.Expr.Accept(transformer)`: the node that replaces the item's expression (the
+    /// `PositionExpr` of a top-level `?`), or `None` when it stays as it is. Go writes the
+    /// result back into `item.Expr`; the Rust AST is shared and immutable, so the caller
+    /// rewrites the returned node instead (D02.2 spec §3).
     // glue: ast.Node.Accept (the Rust AST has no visitor, D02.2)
-    fn accept(&self, e: &Expr) -> Result<(), Error> {
-        self.enter(e)?;
+    fn accept(&self, e: &Expr) -> Option<Expr> {
+        let new_node = self.enter(e);
         let _ = self.leave();
-        Ok(())
+        new_node
     }
 
-    /// The Rust position node has no parameter-marker form (D02.2), so `ORDER BY ?` is a
-    /// boundary stub, as in the rewriter (D09.2 spec §4).
-    // go: itemTransformer.Enter L2 (ORDER BY ? is blocked-by:D02.2)
-    fn enter(&self, e: &Expr) -> Result<(), Error> {
-        if let Expr::ParamMarker(_) = e {
-            // newNode := expression.ConstructPositionExpr(n)
-            // glue: blocked-by:D02.2 (ORDER BY ?: the position node of the Rust AST has no parameter marker)
-            return Err(blocked(
-                "D02.2",
-                "ORDER BY ? (ConstructPositionExpr over a parameter marker)",
-            ));
+    // go: itemTransformer.Enter L2 (returns the new node instead of replacing it in the AST)
+    fn enter(&self, in_node: &Expr) -> Option<Expr> {
+        if let Expr::ParamMarker(n) = in_node {
+            let new_node = construct_position_expr(n);
+            return Some(Expr::Position(Box::new(new_node)));
         }
-        Ok(())
+        None
     }
 
     // go: itemTransformer.Leave L1
@@ -3267,64 +3269,70 @@ impl<'a> AggOrderByResolver<'_, 'a> {
     // glue: ast.Node.Accept for aggOrderByResolver (the Rust AST is immutable)
     fn resolve(&mut self, expr: &'a Expr) -> Result<&'a Expr, Error> {
         self.expr_depth = 0;
-        let skip = self.enter(expr)?;
-        if !skip {
-            // Only top-level PositionExpr / ParamMarker are replaced; child expressions are
-            // unchanged (matching Go's aggOrderByResolver which only transforms top-level
-            // ParamMarkerExpr and PositionExpr).
-            for c in expr_children(expr) {
-                let _ = self.resolve_child(c)?;
-            }
-        }
-        self.leave(expr)
+        self.accept(expr)
     }
 
+    /// Only a top-level PositionExpr / ParamMarker is replaced; the results of the child
+    /// expressions are not used (Go's aggOrderByResolver only transforms a top-level
+    /// ParamMarkerExpr or PositionExpr). A `?` that `Enter` replaces skips its children and
+    /// goes to `Leave` as the new PositionExpr.
     // glue: recursive AST walk helper for aggOrderByResolver.resolve (immutable AST)
-    fn resolve_child(&mut self, expr: &'a Expr) -> Result<&'a Expr, Error> {
-        let skip = self.enter(expr)?;
-        if !skip {
-            for c in expr_children(expr) {
-                let _ = self.resolve_child(c)?;
-            }
+    fn accept(&mut self, expr: &'a Expr) -> Result<&'a Expr, Error> {
+        if let Some(new_node) = self.enter(expr) {
+            return self.leave_position(&new_node, expr);
+        }
+        for c in expr_children(expr) {
+            let _ = self.accept(c)?;
         }
         self.leave(expr)
     }
 
-    // go: aggOrderByResolver.Enter L2 (GROUP_CONCAT ORDER BY ? is blocked-by:D02.2: Rust ast::Expr::Position has no parameter marker form)
-    fn enter(&mut self, in_node: &'a Expr) -> Result<bool, Error> {
+    // go: aggOrderByResolver.Enter L2 (returns the new PositionExpr, whose Leave the walk calls, instead of replacing the node)
+    fn enter(&mut self, in_node: &'a Expr) -> Option<ast::PositionExpr> {
         self.expr_depth += 1;
-        if let Expr::ParamMarker(_) = in_node
+        if let Expr::ParamMarker(n) = in_node
             && self.expr_depth == 1
         {
             let (_, is_null, is_expected_type) =
                 get_uint_from_node(self.ctx, in_node, false, self.in_execute);
             // For constant uint expression in top level, it should be treated as position expression.
             if !is_null && is_expected_type {
-                // glue: blocked-by:D02.2 (GROUP_CONCAT ORDER BY ?: Rust ast::Expr::Position has no parameter marker)
-                return Err(blocked(
-                    "D02.2",
-                    "GROUP_CONCAT(... ORDER BY ?) (ConstructPositionExpr over a parameter marker)",
-                ));
+                return Some(construct_position_expr(n));
             }
         }
-        Ok(false)
+        None
     }
 
     // go: aggOrderByResolver.Leave L1
     fn leave(&mut self, in_node: &'a Expr) -> Result<&'a Expr, Error> {
-        if let Expr::Position(n) = in_node {
-            let pos_expr = PositionExpr::from_num(*n);
-            let (pos, is_null) = pos_from_position_expr(self.ctx, &pos_expr)?;
-            if is_null {
-                return Ok(in_node);
-            }
-            if pos < 1 || pos as usize > self.args.len() {
-                let err_pos = pos.to_string();
-                return Err(ErrUnknownColumn.fast_gen_by_args(go_args![err_pos, "order clause"]));
-            }
-            return Ok(&self.args[pos as usize - 1]);
+        if let Expr::Position(v) = in_node {
+            return self.leave_position(v, in_node);
         }
         Ok(in_node)
+    }
+
+    /// The `*ast.PositionExpr` arm of `Leave`. `in_node` is what the walk returns when the
+    /// position does not resolve: the parser's PositionExpr, or the `?` a PositionExpr was
+    /// built from, whose rewrite gives the same NULL constant as Go's PositionExpr
+    /// (`positionToScalarFunc` leaves the marker's constant on the stack when it is NULL).
+    // go-part: aggOrderByResolver.Leave
+    fn leave_position(
+        &mut self,
+        v: &ast::PositionExpr,
+        in_node: &'a Expr,
+    ) -> Result<&'a Expr, Error> {
+        let (pos, is_null) = pos_from_position_expr(self.ctx, v)?;
+        if is_null {
+            return Ok(in_node);
+        }
+        if pos < 1 || pos as usize > self.args.len() {
+            let mut err_pos = pos.to_string();
+            if v.p.is_some() {
+                err_pos = "?".to_owned();
+            }
+            return Err(ErrUnknownColumn.fast_gen_by_args(go_args![err_pos, "order clause"]));
+        }
+        Ok(&self.args[pos as usize - 1])
     }
 }
 
@@ -4915,7 +4923,11 @@ impl<'ast> GbyResolver<'_, 'ast> {
         in_node: &'ast Expr,
         is_root: bool,
     ) -> Result<(ResolvedExpr<'ast>, bool), Error> {
-        let skip = self.enter(in_node)?;
+        let (new_node, skip) = self.enter(in_node);
+        if let Some(v) = new_node {
+            // Enter replaced a top-level `?`: Accept calls Leave with the new PositionExpr.
+            return self.leave_position(&v, in_node);
+        }
         if !skip {
             for c in expr_children(in_node) {
                 let (_, ok) = self.accept(c, false)?;
@@ -4927,11 +4939,13 @@ impl<'ast> GbyResolver<'_, 'ast> {
         self.leave(in_node, is_root)
     }
 
-    // go: gbyResolver.Enter L2 (GROUP BY ? is blocked-by:D02.2: Rust ast::Expr::Position has no parameter marker form)
-    fn enter(&mut self, in_node: &'ast Expr) -> Result<bool, Error> {
+    /// Returns the PositionExpr that replaces a top-level `?` (its children are skipped) and
+    /// whether to skip the children.
+    // go: gbyResolver.Enter L2 (returns the new PositionExpr, whose Leave the walk calls, instead of replacing the node)
+    fn enter(&mut self, in_node: &'ast Expr) -> (Option<ast::PositionExpr>, bool) {
         self.expr_depth += 1;
         match in_node {
-            Expr::Subquery(_) | Expr::CompareSubquery(_) | Expr::Exists(_) => return Ok(true),
+            Expr::Subquery(_) | Expr::CompareSubquery(_) | Expr::Exists(_) => return (None, true),
             Expr::ParamMarker(n) => {
                 self.is_param = true;
                 if self.expr_depth == 1 && !self.use_as_value_in_gby.contains(&ByAddr::new(&**n)) {
@@ -4939,21 +4953,17 @@ impl<'ast> GbyResolver<'_, 'ast> {
                         get_uint_from_node(self.ctx, in_node, false, self.in_execute);
                     // For constant uint expression in top level, it should be treated as position expression.
                     if !is_null && is_expected_type {
-                        // glue: blocked-by:D02.2 (GROUP BY ?: Rust ast::Expr::Position has no parameter marker)
-                        return Err(blocked(
-                            "D02.2",
-                            "GROUP BY ? (ConstructPositionExpr over a parameter marker)",
-                        ));
+                        return (Some(construct_position_expr(n)), true);
                     }
                 }
-                return Ok(true);
+                return (None, true);
             }
             Expr::Value(_) | Expr::Column(_) | Expr::Paren(_) => {}
             _ => {
                 self.in_expr = true;
             }
         }
-        Ok(false)
+        (None, false)
     }
 
     // go: gbyResolver.Leave L2 (immutable AST records alias/position replacements via ResolvedExpr and gby_col_replacements)
@@ -5020,42 +5030,7 @@ impl<'ast> GbyResolver<'_, 'ast> {
                     return Ok((ResolvedExpr::Ast(in_node), false));
                 }
             }
-            Expr::Position(n) => {
-                let pos_expr = PositionExpr::from_num(*n);
-                let (pos, is_null) = match pos_from_position_expr(self.ctx, &pos_expr) {
-                    Ok(v) => v,
-                    Err(e) if blocked_by(&e).is_some() => return Err(e),
-                    Err(_) => {
-                        self.err = Some(ErrUnknown.gen_with_stack_by_args(go_args![]));
-                        return Ok((ResolvedExpr::Ast(in_node), false));
-                    }
-                };
-                if is_null {
-                    return Ok((ResolvedExpr::Ast(in_node), false));
-                }
-                if pos < 1 || pos as usize > self.fields.len() {
-                    self.err = Some(Error::plain(format!(
-                        "Unknown column '{pos}' in 'group statement'"
-                    )));
-                    return Ok((ResolvedExpr::Ast(in_node), false));
-                }
-                let field_idx = pos as usize - 1;
-                let ret = self.fields[field_idx]
-                    .expr()
-                    .expect("resolved select field has expr");
-                accept_agg_extractor(&mut extractor, ret);
-                if !extractor.agg_funcs.is_empty() || has_window_flag(ret) {
-                    let field_name = if !self.fields[field_idx].as_name.o.is_empty() {
-                        self.fields[field_idx].as_name.o.clone()
-                    } else {
-                        self.fields[field_idx].text.to_string()
-                    };
-                    self.err =
-                        Some(ErrWrongGroupField.gen_with_stack_by_args(go_args![field_name]));
-                    return Ok((ResolvedExpr::Ast(in_node), false));
-                }
-                return Ok((ResolvedExpr::Field(field_idx), true));
-            }
+            Expr::Position(v) => return self.leave_position(v, in_node),
             Expr::Values(v)
                 if v.name.o.is_empty() && v.table.o.is_empty() && v.schema.o.is_empty() =>
             {
@@ -5066,6 +5041,54 @@ impl<'ast> GbyResolver<'_, 'ast> {
             _ => {}
         }
         Ok((ResolvedExpr::Ast(in_node), true))
+    }
+
+    /// The `*ast.PositionExpr` arm of `Leave`. `in_node` is what the walk returns when the
+    /// position does not resolve: the parser's PositionExpr, or the `?` a PositionExpr was
+    /// built from, whose rewrite gives the same NULL constant as Go's PositionExpr
+    /// (`positionToScalarFunc` leaves the marker's constant on the stack when it is NULL).
+    // go-part: gbyResolver.Leave
+    fn leave_position(
+        &mut self,
+        v: &ast::PositionExpr,
+        in_node: &'ast Expr,
+    ) -> Result<(ResolvedExpr<'ast>, bool), Error> {
+        let mut extractor = AggregateFuncExtractor {
+            skip_agg_map: self.skip_agg_map.keys().copied().collect(),
+            agg_funcs: Vec::new(),
+        };
+        let (pos, is_null) = match pos_from_position_expr(self.ctx, v) {
+            Ok(v) => v,
+            Err(e) if blocked_by(&e).is_some() => return Err(e),
+            Err(_) => {
+                self.err = Some(ErrUnknown.gen_with_stack_by_args(go_args![]));
+                return Ok((ResolvedExpr::Ast(in_node), false));
+            }
+        };
+        if is_null {
+            return Ok((ResolvedExpr::Ast(in_node), false));
+        }
+        if pos < 1 || pos as usize > self.fields.len() {
+            self.err = Some(Error::plain(format!(
+                "Unknown column '{pos}' in 'group statement'"
+            )));
+            return Ok((ResolvedExpr::Ast(in_node), false));
+        }
+        let field_idx = pos as usize - 1;
+        let ret = self.fields[field_idx]
+            .expr()
+            .expect("resolved select field has expr");
+        accept_agg_extractor(&mut extractor, ret);
+        if !extractor.agg_funcs.is_empty() || has_window_flag(ret) {
+            let field_name = if !self.fields[field_idx].as_name.o.is_empty() {
+                self.fields[field_idx].as_name.o.clone()
+            } else {
+                self.fields[field_idx].text.to_string()
+            };
+            self.err = Some(ErrWrongGroupField.gen_with_stack_by_args(go_args![field_name]));
+            return Ok((ResolvedExpr::Ast(in_node), false));
+        }
+        Ok((ResolvedExpr::Field(field_idx), true))
     }
 }
 
@@ -7140,9 +7163,12 @@ impl<'ast> PlanBuilder<'ast> {
         agg_map: Option<&AggMapper<'_>>,
     ) -> Result<PlanId, Error> {
         for item in items {
-            ItemTransformer.accept(&item.expr)?;
-            let (it, np) =
-                self.rewrite_in_plan(ctx, VisitExpr::Ast(&item.expr), p, agg_map, true)?;
+            let new_expr = ItemTransformer.accept(&item.expr);
+            let item_expr = match &new_expr {
+                Some(e) => VisitExpr::Local(e),
+                None => VisitExpr::Ast(&item.expr),
+            };
+            let (it, np) = self.rewrite_in_plan(ctx, item_expr, p, agg_map, true)?;
             p = np;
             let it = it.expect("asScalar rewrite returns an expression");
             if it.get_type(&*ctx.eval_ctx()).get_type() == TypeNull {
@@ -8545,12 +8571,13 @@ impl<'ast> PlanBuilder<'ast> {
             TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
             TableColumns, TableConstraints, TableDDLJobs, TableDeadlocks, TableEngines,
             TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TablePartitions, TablePlacementPolicies, TableProcesslist, TableProfiling,
-            TableReferConst, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
+            TableMetricTables, TablePartitions, TablePlacementPolicies, TableProcesslist,
+            TableProfiling, TableReferConst, TableRunawayWatches, TableSchemaPrivileges,
+            TableSchemata, TableSequences, TableStatementsSummary, TableStatementsSummaryEvicted,
             TableStatementsSummaryHistory, TableStatistics, TableTablePrivileges, TableTables,
-            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBTrx, TableTrxSummary,
-            TableUserAttributes, TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBCheckConstraints, TableTiDBIndexes, TableTiDBServersInfo, TableTiDBTrx,
+            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -8611,7 +8638,9 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableTiDBTrx
                     | TableTrxSummary
                     | TableDeadlocks
-                    | TableRunawayWatches => (true, None),
+                    | TableRunawayWatches
+                    | TableMetricTables
+                    | TableTiDBServersInfo => (true, None),
                     _ => (false, None),
                 }
             } else {

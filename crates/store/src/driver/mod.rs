@@ -820,6 +820,11 @@ impl Storage for TikvStore {
         Some(self)
     }
 
+    // glue: N0 dependency inversion exposing DiagStorage from TikvStore (D12.13 CSD1)
+    fn diag_storage(&self) -> Option<&dyn tidb_kv::diag::DiagStorage> {
+        Some(self)
+    }
+
     // glue: downcasts Arc<dyn Storage> back to Arc<TikvStore>
     fn into_any_arc(self: Arc<Self>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         Some(self)
