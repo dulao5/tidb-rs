@@ -106,8 +106,10 @@ struct Evaluated {
 
 /// The values the session evaluated for one processor (one `Preprocess` call) before
 /// compiling (spec §2.7 item 1), each with the site where Go evaluates it.
-/// [`prefetch_stale_read_inputs`] fills it; the setters are its building blocks.
-#[derive(Default)]
+/// [`prefetch_stale_read_inputs`] fills it; the setters are its building blocks. A clone
+/// hands the same values to a repeated compile of the same statement (the session's internal
+/// compile retries, which Go does not have: Go preprocesses the statement once).
+#[derive(Clone, Default)]
 pub struct StaleReadInputs {
     as_of: HashMap<usize, Evaluated>,
     read_staleness_ts: Option<Evaluated>,
@@ -201,6 +203,24 @@ impl StaleReadInputs {
         )
     }
 
+    /// The InfoSchemas loaded at the stale read ts (the session loads the statement's tables
+    /// into them before planning: the planner's table lookups do not read TiKV).
+    // glue: the prefetched InfoSchemas
+    pub fn info_schemas(&self) -> impl Iterator<Item = &InfoSchemaRef> {
+        self.info_schemas.values().filter_map(|is| is.as_ref().ok())
+    }
+
+    /// Whether nothing was evaluated (the processor needs no value: a statement that is not
+    /// a stale read).
+    // glue: an empty prefetch
+    pub fn is_empty(&self) -> bool {
+        self.as_of.is_empty()
+            && self.read_staleness_ts.is_none()
+            && self.external_ts.is_none()
+            && self.prepared_ts.is_none()
+            && self.info_schemas.is_empty()
+    }
+
     // glue: read the InfoSchema at a ts
     fn get_info_schema(&self, ts: u64) -> Result<InfoSchemaRef, Error> {
         self.info_schemas
@@ -210,14 +230,28 @@ impl StaleReadInputs {
     }
 }
 
+/// The message of [`missing_input`].
+const MISSING_INPUT_FORMAT: &str = "stale read: %s was not evaluated before preprocessing";
+
 /// The processor needs a value the session did not evaluate: a defect of the prefetch,
 /// reported as an internal error (never a fallback to a normal read).
 // glue: D05.4 stale read spec §2.7 item 1 (missing prefetched value)
 fn missing_input(what: &str) -> Error {
-    ErrInternal.gen_with_stack(
-        "stale read: %s was not evaluated before preprocessing",
-        go_args![what.to_owned()],
-    )
+    ErrInternal.gen_with_stack(MISSING_INPUT_FORMAT, go_args![what.to_owned()])
+}
+
+/// Whether `err` is the processor's "not evaluated before preprocessing" error: the plan
+/// cache's second `Preprocess` of a prepared statement (whether it runs is decided while
+/// planning) asks the session for its prefetch with it (spec §2.7 item 1).
+// glue: D05.4 stale read spec §2.7 (recognize a missing prefetched value)
+pub fn is_missing_stale_read_input(err: &Error) -> bool {
+    let (prefix, suffix) = MISSING_INPUT_FORMAT
+        .split_once("%s")
+        .expect("the format has one verb");
+    ErrInternal.equal(err) && {
+        let msg = err.get_msg();
+        msg.starts_with(prefix.as_bytes()) && msg.ends_with(suffix.as_bytes())
+    }
 }
 
 /// Processor is an interface used to process stale read

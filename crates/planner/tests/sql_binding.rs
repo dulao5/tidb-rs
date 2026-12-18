@@ -766,6 +766,7 @@ fn prepared_plan_cache_key_includes_binding_and_respects_ignore_plan_cache() {
         privilege_manager: None,
         session_manager: None,
         eval_subquery_first_row: None,
+        plan_cache_stale_read: None,
     };
     let mut plan_ctx = parts.plan_ctx(&mut vars);
     let (mut pc_stmt, _, _) =

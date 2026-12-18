@@ -6550,7 +6550,9 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 self.correlated_agg_funcs.extend(outer_agg_funcs);
                 Ok(())
             }
-            Err(e) if blocked_by(&e).is_some() || crate::planctx::is_subquery_needs_read_ts(&e) => {
+            Err(e)
+                if blocked_by(&e).is_some() || crate::planctx::is_subquery_retry_sentinel(&e) =>
+            {
                 Err(e)
             }
             Err(_) => Ok(()),
@@ -6577,7 +6579,9 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
                 self.correlated_agg_funcs.extend(outer_agg_funcs);
                 Ok(())
             }
-            Err(e) if blocked_by(&e).is_some() || crate::planctx::is_subquery_needs_read_ts(&e) => {
+            Err(e)
+                if blocked_by(&e).is_some() || crate::planctx::is_subquery_retry_sentinel(&e) =>
+            {
                 Err(e)
             }
             Err(_) => Ok(()),
@@ -8970,6 +8974,7 @@ impl<'ast> PlanBuilder<'ast> {
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterTableExtractor, MemTablePredicateExtractor, StatementsSummaryExtractor,
+            TiKVRegionStatusExtractor,
         };
         use tidb_infoschema::memtables::{
             TableCharacterSets, TableCheckConstraints, TableClientErrorsSummaryByHost,
@@ -8982,8 +8987,9 @@ impl<'ast> PlanBuilder<'ast> {
             TableSchemaPrivileges, TableSchemata, TableSequences, TableStatementsSummary,
             TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
             TableTablePrivileges, TableTables, TableTiDBCheckConstraints, TableTiDBIndexes,
-            TableTiDBServersInfo, TableTiDBTrx, TableTrxSummary, TableUserAttributes,
-            TableUserPrivileges, TableVariablesInfo, TableViews,
+            TableTiDBServersInfo, TableTiDBTrx, TableTiKVRegionStatus, TableTiKVStoreStatus,
+            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
+            TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
@@ -9020,8 +9026,11 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
                     ),
                     TableClusterConfig => (true, Some(Box::new(ClusterTableExtractor::default()))),
+                    TableTiKVRegionStatus => {
+                        (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
+                    }
                     // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD6).
+                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD6).
                     TableEngines
                     | TableCharacterSets
                     | TableCollations
@@ -9048,6 +9057,7 @@ impl<'ast> PlanBuilder<'ast> {
                     | TableRunawayWatches
                     | TableMetricTables
                     | TableTiDBServersInfo
+                    | TableTiKVStoreStatus
                     | TableClusterInfo => (true, None),
                     _ => (false, None),
                 }
@@ -10685,7 +10695,7 @@ impl<'ast> PlanBuilder<'ast> {
                 // Internal retry sentinels (lazy read-TS for EvalSubqueryFirstRow, SIEVE
                 // table-cache miss) must propagate unmodified without logging or remapping to
                 // 1356 ErrViewInvalid so Session can resolve and retry compilation.
-                if crate::planctx::is_subquery_needs_read_ts(&err)
+                if crate::planctx::is_subquery_retry_sentinel(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
                 {
                     return Err(err);
