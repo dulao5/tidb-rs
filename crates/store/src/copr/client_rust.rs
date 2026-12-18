@@ -184,6 +184,33 @@ impl ClientRustStore {
             safe_point,
         })
     }
+
+    /// client-go `RegionCache.LoadRegionsInKeyRange(bo, startKey, endKey)`: the locations of
+    /// every region overlapping `[start_key, end_key)` (an empty `end_key` is `+inf`), in key
+    /// order, listed from PD (client-rust `CopSender::load_regions_in_key_range`,
+    /// client-rust#140). The error is client-rust's, converted to a TiDB error.
+    // go-l3: ADR-0008 client-go internal/locate RegionCache.LoadRegionsInKeyRange
+    pub async fn load_regions_in_key_range(
+        &self,
+        bo: &mut Backoff,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<Vec<KeyLocation>, Error> {
+        let locs = self
+            .cache_sender
+            .load_regions_in_key_range(bo, start_key, end_key)
+            .await
+            .map_err(to_tidb_err)?;
+        Ok(locs
+            .into_iter()
+            .map(|l| KeyLocation {
+                region: from_rust_ver(&l.ver_id),
+                start_key: l.start_key,
+                end_key: l.end_key,
+                buckets: l.buckets,
+            })
+            .collect())
+    }
 }
 
 impl TiKVRegionCache for ClientRustStore {

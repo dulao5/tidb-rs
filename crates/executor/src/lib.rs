@@ -68,6 +68,7 @@ pub mod pipelined_window;
 pub mod point_get;
 pub mod prepared;
 pub mod projection;
+pub mod sample;
 pub mod select;
 pub mod set;
 pub mod show;

@@ -221,8 +221,11 @@ tidb-server = { path = "crates/server" }
 # `request_seconds` `stale_read`/`scope` from the request (`client-rust#133`), client-go's
 # `patchRequestSource` replica-read prefixes (`client-rust#134`; all merged, tidb-rs#1100),
 # per-kind backoff accessors (`client-rust#135`), and PD `min-resolved-ts` HTTP API in
-# `SafeTsCache` (`client-rust#136`, merged, tidb-rs#1098).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "5a09cccebdaffc0d55eef2cff0a2e557e10c2eb4", default-features = false, features = ["client-go-metrics"] }
+# `SafeTsCache` (`client-rust#136`, merged, tidb-rs#1098); PD HTTP keep-alive (`client-rust#137`)
+# and opt-in stale reads (`client-rust#138`, both merged); `CopSender::load_regions_in_key_range`
+# (client-go `RegionCache.LoadRegionsInKeyRange`, the TABLESAMPLE region sampler,
+# `client-rust#140`, NOT merged yet: this pin moves to a commit on the fork's master before merge).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "88b662562fd6f1da4f4e6e3f2a9e81f3f7fa3511", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

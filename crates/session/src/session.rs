@@ -2602,6 +2602,11 @@ impl SessionContext for SubquerySessionCtx<'_> {
     fn get_session_vars(&self) -> &SessionVars {
         self.vars
     }
+    // glue: interface method sessionctx.Context.GetStore (the statement's store: a TABLESAMPLE
+    // in an uncorrelated subquery evaluated while planning reads it)
+    fn get_store(&self) -> Option<Arc<dyn Storage>> {
+        Some(Arc::clone(&self.shared.store))
+    }
     fn get_session_vars_mut(&mut self) -> &mut SessionVars {
         self.vars
     }

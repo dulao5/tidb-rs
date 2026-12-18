@@ -578,9 +578,20 @@ impl ExecutorBuilder {
                         .map(|e| Box::new(e) as Box<dyn Executor>);
                 }
             }
+            PhysicalKind::TableSample => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalTableSample>()
+                {
+                    return self
+                        .build_table_sample(sctx, v)
+                        .await
+                        .map(|e| Box::new(e) as Box<dyn Executor>);
+                }
+            }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.1, D12.0, D12.12, D06.6 (the buildXxx of each executor)
+        // glue: stub, blocked-by:D12.0, D12.12, D06.6 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             PhysicalKind::Show
@@ -622,6 +633,7 @@ impl ExecutorBuilder {
             | PhysicalKind::MemTable
             | PhysicalKind::Show
             | PhysicalKind::Apply
+            | PhysicalKind::TableSample
             | PhysicalKind::MaxOneRow => {
                 self.err = Some(Error::plain(format!(
                     "a {:?} plan of another plan type",
@@ -685,8 +697,6 @@ impl ExecutorBuilder {
                 );
                 return None;
             }
-            // b.buildTableSample(v): the region sampler (TableSampleExecutor) is D12.1.
-            PhysicalKind::TableSample => ("D12.1", "TABLESAMPLE REGIONS (TableSampleExecutor)"),
             _ => ("D12.0", "an executor for this plan"),
         };
         self.err = Some(blocked(block, what));
