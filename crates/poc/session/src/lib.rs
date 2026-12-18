@@ -2712,6 +2712,13 @@ fn build_poc_read_options(
     zone: &str,
 ) -> Result<poc_kv::ReadOptions, SqlError> {
     use tidb_kv::option as o;
+    // The prototype reads at the latest timestamp: under a stale-read state (in particular a
+    // global `tidb_enable_external_ts_read` a Go node turned on, which `--new-stack=off`
+    // sessions inherit too) a table read is refused with 1235 instead of returning the latest
+    // rows. Constant SELECTs and `SET` do not get here.
+    if let Some(state) = router::stale_read_state_of(vars) {
+        return Err(router::sql_error(&router::stale_read_unsupported(state)));
+    }
     let rr = o::ReplicaReadType(vars.replica_read);
     if rr == o::ReplicaReadLearner {
         return Err(SqlError::not_supported(
@@ -5518,6 +5525,37 @@ mod fence_tests {
             .unwrap();
         let err = build_poc_read_options(&vars, "z2").unwrap_err();
         assert_eq!(err.code, 1235);
+    }
+
+    /// A global `tidb_enable_external_ts_read = ON` (set by a Go node) reaches the prototype's
+    /// session variables, also with `--new-stack=off`; its table reads, which would return the
+    /// latest rows instead of the rows at the external ts, are refused with 1235. The other
+    /// stale-read states (restored by `SET SESSION_STATES`) likewise.
+    #[test]
+    fn stale_read_states_refuse_prototype_table_reads() {
+        let vars = build_default_vars(
+            cluster_globals(&[("tidb_enable_external_ts_read", "ON")]),
+            &[],
+        )
+        .unwrap();
+        assert!(vars.enable_external_ts_read);
+        let err = build_poc_read_options(&vars, "").unwrap_err();
+        assert_eq!(
+            (err.code, err.state, &*err.message),
+            (
+                1235,
+                "42000",
+                "This version of TiDB doesn't yet support 'tidb_enable_external_ts_read (stale reads)'"
+            )
+        );
+        let mut vars = build_default_vars(cluster_globals(&[]), &[]).unwrap();
+        assert!(build_poc_read_options(&vars, "").is_ok());
+        vars.read_staleness = -5;
+        let err = build_poc_read_options(&vars, "").unwrap_err();
+        assert_eq!(
+            err.message,
+            "This version of TiDB doesn't yet support 'tidb_read_staleness (stale reads)'"
+        );
     }
 
     /// `tidb_gc_life_time` reads through `ClusterGlobals::get_tidb_table_value` (`mysql.tidb`).
