@@ -4869,7 +4869,8 @@ fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
 #[test]
 fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker() {
     use std::net::SocketAddr;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     use tidb_kv::kv::{
         Client, KvFuture, Oracle, Snapshot, Storage, Transaction, TsFuture, TxnOption,
     };
@@ -4880,7 +4881,10 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
     struct AsyncMemtableStore {
         inner: Arc<MockStore>,
         peer_addr: SocketAddr,
-        delay: Duration,
+        /// Signaled once the async memtable subquery has started TCP I/O and suspended.
+        started_tx: tokio::sync::watch::Sender<bool>,
+        /// Opened only after the peer task on the same 1-worker no-steal runtime finishes.
+        release_rx: tokio::sync::watch::Receiver<bool>,
     }
 
     impl Oracle for AsyncMemtableStore {
@@ -4974,10 +4978,12 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         }
         fn current_version<'a>(&'a self, _txn_scope: &'a str) -> KvFuture<'a, Version> {
             let addr = self.peer_addr;
-            let delay = self.delay;
+            let started_tx = self.started_tx.clone();
+            let mut release_rx = self.release_rx.clone();
             Box::pin(async move {
-                // Drives tokio TCP I/O + timer on the same current-thread worker, mirroring
-                // HTTP/gRPC memtables (`CLUSTER_INFO`, `TIKV_STORE_STATUS`, `TIKV_REGION_STATUS`).
+                // Drives tokio TCP I/O + deterministic gate on the same current-thread worker,
+                // mirroring HTTP/gRPC memtables (`CLUSTER_INFO`, `TIKV_STORE_STATUS`,
+                // `TIKV_REGION_STATUS`).
                 let mut stream = tokio::net::TcpStream::connect(addr)
                     .await
                     .map_err(|e| tidb_base::errors::new(format!("tcp connect: {e}")))?;
@@ -4987,7 +4993,15 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
                     .await
                     .map_err(|e| tidb_base::errors::new(format!("tcp read: {e}")))?;
                 assert_eq!(&buf, b"ok");
-                tokio::time::sleep(delay).await;
+                started_tx.send_replace(true);
+                tokio::time::timeout(Duration::from_secs(5), release_rx.wait_for(|&v| v))
+                    .await
+                    .map_err(|_| {
+                        tidb_base::errors::new(
+                            "1-worker no-steal worker blocked: peer task could not open subquery gate within 5s",
+                        )
+                    })?
+                    .map_err(|e| tidb_base::errors::new(format!("gate closed: {e}")))?;
                 Ok(Version { ver: 10 })
             })
         }
@@ -5061,10 +5075,14 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
             sock.write_all(b"ok").await.unwrap();
         });
 
+        let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let peer_ran_while_subquery_suspended = Arc::new(AtomicBool::new(false));
         let async_store = Arc::new(AsyncMemtableStore {
             inner: inner_store,
             peer_addr,
-            delay: Duration::from_millis(120),
+            started_tx,
+            release_rx,
         });
         let mut s_mem = Session::with_store(
             Dialect::MySQL,
@@ -5076,12 +5094,20 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         s_mem.set_exec_pool(Some(pool.clone()));
         s_mem.vars_mut().current_db = "test".to_owned();
 
-        // Spawn a concurrent peer connection task on the SAME 1-worker no-steal runtime;
-        // it must finish well before the 120ms subquery delay completes.
-        let peer_started = Instant::now();
+        // Spawn a concurrent peer task on the SAME 1-worker no-steal runtime.
+        // The subquery suspends on `release_rx` only after signaling `started_tx`; `peer_task`
+        // can receive `started_rx`, complete its work, and open `release_tx` ONLY if the
+        // subquery bridge yields the single worker thread (any synchronous block deadlocks and
+        // fails the 5s timeout deterministically, with zero wall-clock threshold flakiness).
+        let peer_ran = Arc::clone(&peer_ran_while_subquery_suspended);
         let peer_task = pool.spawn("peer_conn", async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            peer_started.elapsed()
+            tokio::time::timeout(Duration::from_secs(5), started_rx.wait_for(|&v| v))
+                .await
+                .expect("subquery never reached async memtable I/O within 5s")
+                .expect("started channel closed");
+            tokio::task::yield_now().await;
+            peer_ran.store(true, Ordering::SeqCst);
+            release_tx.send_replace(true);
         });
 
         let rows = run_text_on_rt(
@@ -5092,10 +5118,10 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         .expect("async memtable subquery failed");
         assert_eq!(rows, vec![vec!["0"]]);
 
-        let peer_elapsed = peer_task.await.unwrap();
+        peer_task.await.unwrap();
         assert!(
-            peer_elapsed < Duration::from_millis(90),
-            "peer task on same 1-worker no-steal runtime was stalled by subquery: {peer_elapsed:?}"
+            peer_ran_while_subquery_suspended.load(Ordering::SeqCst),
+            "peer task on same 1-worker no-steal runtime did not execute while subquery was suspended"
         );
         server_task.await.unwrap();
 
@@ -5132,7 +5158,7 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
         s_kv
     });
 
-    if let Err(e) = done_rx.recv_timeout(Duration::from_secs(3)) {
+    if let Err(e) = done_rx.recv_timeout(Duration::from_secs(10)) {
         test_handle.abort();
         // Leak `rt` on timeout so `Runtime::drop` does not block waiting on the deadlocked worker.
         std::mem::forget(rt);
@@ -5713,7 +5739,7 @@ fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
 #[test]
 fn no_steal_stats_syncload_does_not_block_worker() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use tidb_runtime::pool::{ExecPool, Runtime, RuntimeConfig, Topology};
@@ -5727,7 +5753,8 @@ fn no_steal_stats_syncload_does_not_block_worker() {
     struct SlowSyncLoadReader {
         table_id: i64,
         hist_reads: Arc<AtomicUsize>,
-        delay: Duration,
+        started_tx: tokio::sync::watch::Sender<bool>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
         /// Optional data-plane pool where the reader runs an async task, modelling a stats KV
         /// read whose I/O depends on the same data-plane worker as the planning session.
         io_pool: Option<ExecPool>,
@@ -5736,7 +5763,8 @@ fn no_steal_stats_syncload_does_not_block_worker() {
     struct SlowSyncLoadSnap {
         table_id: i64,
         hist_reads: Arc<AtomicUsize>,
-        delay: Duration,
+        started_tx: tokio::sync::watch::Sender<bool>,
+        release_rx: tokio::sync::watch::Receiver<bool>,
         io_pool: Option<ExecPool>,
     }
 
@@ -5749,7 +5777,8 @@ fn no_steal_stats_syncload_does_not_block_worker() {
             Ok(Arc::new(SlowSyncLoadSnap {
                 table_id: self.table_id,
                 hist_reads: Arc::clone(&self.hist_reads),
-                delay: self.delay,
+                started_tx: self.started_tx.clone(),
+                release_rx: self.release_rx.clone(),
                 io_pool: self.io_pool.clone(),
             }))
         }
@@ -5815,13 +5844,28 @@ fn no_steal_stats_syncload_does_not_block_worker() {
             hist_id: i64,
         ) -> Result<Option<StatsHistogramRow>, Error> {
             self.hist_reads.fetch_add(1, Ordering::SeqCst);
-            if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
-            }
+            self.started_tx.send_replace(true);
+            let mut rx = self.release_rx.clone();
+            tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&v| v))
+                .await
+                .map_err(|_| {
+                    tidb_base::errors::new(
+                        "worker blocked: stats sync-load gate was not opened within 5s",
+                    )
+                })?
+                .map_err(|e| tidb_base::errors::new(format!("stats gate closed: {e}")))?;
             if let Some(pool) = &self.io_pool {
-                pool.spawn("stats_io_probe", async {})
-                    .await
-                    .expect("stats_io_probe panicked");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pool.spawn("stats_io_probe", async {}),
+                )
+                .await
+                .map_err(|_| {
+                    tidb_base::errors::new(
+                        "worker blocked: stats_io_probe on data-plane pool timed out after 5s",
+                    )
+                })?
+                .expect("stats_io_probe panicked");
             }
             if table_id == self.table_id && is_index == 0 && hist_id == 2 {
                 return Ok(Some(StatsHistogramRow {
@@ -5951,18 +5995,23 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         .expect("build 1-worker Runtime");
         let pool = data_rt.pool().clone();
 
-        // Part 1: Stats load takes 300ms + needs a task on the 1-worker data-plane pool;
-        // peer `SELECT 1` must complete in < 180ms and stats must load with 0 warnings.
+        // Part 1: Stats load suspends on `release_rx` and needs a task on the 1-worker data-plane
+        // pool (`io_pool = Some(pool)`). Peer `SELECT 1` on the SAME 1-worker runtime waits for
+        // `started_rx`, runs to completion while the stats load is suspended, and only then opens
+        // `release_tx`. Any synchronous worker block deadlocks and fails the 5s gate timeout.
         let hist_reads = Arc::new(AtomicUsize::new(0));
         let is = sysbench_info_schema();
         let is_provider = {
             let is_c = Arc::clone(&is);
             Arc::new(move || Some(Arc::clone(&is_c)))
         };
+        let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let reader = Arc::new(SlowSyncLoadReader {
             table_id,
             hist_reads: Arc::clone(&hist_reads),
-            delay: Duration::from_millis(300),
+            started_tx,
+            release_rx,
             io_pool: Some(pool.clone()),
         });
         let handle = new_handle(Duration::from_millis(50), reader, Some(is_provider)).unwrap();
@@ -5984,7 +6033,7 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         s_query.set_domain(Some(dom));
         s_query
             .vars_mut()
-            .set_system_var("tidb_stats_load_sync_wait", "1500")
+            .set_system_var("tidb_stats_load_sync_wait", "5000")
             .unwrap();
         let (_store2, mut s_peer) = sysbench_session();
 
@@ -5993,29 +6042,29 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         pool.clone()
             .spawn_connection("syncload_worker_test", async move {
                 let res: Result<(), String> = async {
-                    let t0 = Instant::now();
                     let query_fut =
                         exec_text_async(&mut s_query, "SELECT id FROM sbtest1 WHERE k = 20");
                     let peer_fut = async {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        tokio::time::timeout(Duration::from_secs(5), started_rx.wait_for(|&v| v))
+                            .await
+                            .map_err(|_| {
+                                "worker blocked: stats load did not start within 5s".to_owned()
+                            })?
+                            .map_err(|e| format!("started channel closed: {e}"))?;
                         let rows = exec_text_async(&mut s_peer, "SELECT 1")
                             .await
                             .map_err(|e| format!("peer SELECT 1 failed: {e}"))?;
-                        Ok::<_, String>((t0.elapsed(), rows))
+                        release_tx.send_replace(true);
+                        Ok::<_, String>(rows)
                     };
                     let (query_res, peer_res) = tokio::join!(query_fut, peer_fut);
                     let rows = query_res.map_err(|e| format!("syncload query failed: {e}"))?;
-                    let (peer_done_at, peer_rows) = peer_res?;
+                    let peer_rows = peer_res?;
                     if rows != vec![vec!["2".to_owned()]] {
                         return Err(format!("expected [[2]], got {rows:?}"));
                     }
                     if peer_rows != vec![vec!["1".to_owned()]] {
                         return Err(format!("unexpected peer rows: {peer_rows:?}"));
-                    }
-                    if peer_done_at >= Duration::from_millis(200) {
-                        return Err(format!(
-                            "peer SELECT 1 stalled until {peer_done_at:?} (>= 200ms) during 300ms stats sync load"
-                        ));
                     }
                     let warn_cnt = s_query.core.sctx.vars.stmt_ctx().warning_count();
                     if warn_cnt != 0 {
@@ -6038,7 +6087,7 @@ fn no_steal_stats_syncload_does_not_block_worker() {
 
         let outcome = done_rx
             .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|e| panic!("topology={topology:?}: timed out: {e}"));
+            .unwrap_or_else(|e| panic!("topology={topology:?}: worker blocked / timed out: {e}"));
         let _ = exit_tx.send(true);
         handle.close();
         let _ = control_rt.block_on(worker_h);
@@ -6053,21 +6102,25 @@ fn no_steal_stats_syncload_does_not_block_worker() {
             "topology={topology:?}: expected at least 1 sync-load histogram read"
         );
 
-        // Part 2: Timeout paths on the 1-worker runtime:
-        // - `s_long` (sync_wait=1500ms) opens a 600ms singleflight group (`group_deadline = +1500ms`).
-        // - `s_short` (sync_wait=100ms) joins the SAME singleflight group 20ms later; its
-        //   `stmt_deadline` expires strictly before `group_deadline`, triggering
-        //   `sync load stats timeout` warning fallback (`StatsLoadPseudoTimeout=true`), while
-        //   peer `SELECT 1` runs unblocked (< 120ms) and `s_long` still loads the histogram!
+        // Part 2: Timeout fallback on the 1-worker runtime via deterministic gating:
+        // - `s_long` (sync_wait=5000ms) opens a singleflight load suspended on `release2_rx`.
+        // - Once `started2_rx` fires, peer `SELECT 1` runs unblocked AND `s_short` (sync_wait=100ms)
+        //   joins the SAME suspended singleflight group, times out strictly before `release2_tx`
+        //   is opened, emits `sync load stats timeout`, and falls back to `[[2]]`.
+        // - Only after both `s_peer2` and `s_short` complete does the test open `release2_tx` so
+        //   `s_long` finishes loading the histogram with 0 warnings.
         let hist_reads2 = Arc::new(AtomicUsize::new(0));
         let is_provider2 = {
             let is_c = Arc::clone(&is);
             Arc::new(move || Some(Arc::clone(&is_c)))
         };
+        let (started2_tx, mut started2_rx) = tokio::sync::watch::channel(false);
+        let (release2_tx, release2_rx) = tokio::sync::watch::channel(false);
         let reader2 = Arc::new(SlowSyncLoadReader {
             table_id,
             hist_reads: Arc::clone(&hist_reads2),
-            delay: Duration::from_millis(600),
+            started_tx: started2_tx,
+            release_rx: release2_rx,
             io_pool: None,
         });
         let handle2 = new_handle(Duration::from_millis(50), reader2, Some(is_provider2)).unwrap();
@@ -6089,7 +6142,7 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         s_long.set_domain(Some(Arc::clone(&dom2)));
         s_long
             .vars_mut()
-            .set_system_var("tidb_stats_load_sync_wait", "1500")
+            .set_system_var("tidb_stats_load_sync_wait", "5000")
             .unwrap();
 
         let (_store4, mut s_short) = sysbench_session();
@@ -6103,44 +6156,46 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         let (tx2, rx2) = std::sync::mpsc::channel::<Result<(), String>>();
         pool.spawn_connection("syncload_timeout_test", async move {
             let res: Result<(), String> = async {
-                let t0 = Instant::now();
                 let long_fut = exec_text_async(&mut s_long, "SELECT id FROM sbtest1 WHERE k = 20");
-                let short_fut = async {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    let rows = exec_text_async(&mut s_short, "SELECT id FROM sbtest1 WHERE k = 20")
+                let peer_and_short_fut = async {
+                    tokio::time::timeout(Duration::from_secs(5), started2_rx.wait_for(|&v| v))
                         .await
-                        .map_err(|e| format!("short timeout fallback query failed: {e}"))?;
-                    Ok::<_, String>((t0.elapsed(), rows))
-                };
-                let peer_fut = async {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    let rows = exec_text_async(&mut s_peer2, "SELECT 1")
+                        .map_err(|_| {
+                            "worker blocked: long stats load did not start within 5s".to_owned()
+                        })?
+                        .map_err(|e| format!("started2 channel closed: {e}"))?;
+                    // Peer query runs while `s_long`'s load gate is still closed.
+                    let peer_rows = exec_text_async(&mut s_peer2, "SELECT 1")
                         .await
                         .map_err(|e| format!("timeout peer SELECT 1 failed: {e}"))?;
-                    Ok::<_, String>((t0.elapsed(), rows))
+                    if peer_rows != vec![vec!["1".to_owned()]] {
+                        return Err(format!("unexpected timeout peer rows: {peer_rows:?}"));
+                    }
+                    // `s_short` joins the same suspended singleflight group and must time out
+                    // and fall back strictly before `release2_tx` opens (even under heavy CI load
+                    // or debug backtrace symbolization inside `log_err_verbose!`).
+                    let short_rows = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        exec_text_async(&mut s_short, "SELECT id FROM sbtest1 WHERE k = 20"),
+                    )
+                    .await
+                    .map_err(|_| {
+                        "worker blocked: short sync_wait=100ms did not time out within 5s"
+                            .to_owned()
+                    })?
+                    .map_err(|e| format!("short timeout fallback query failed: {e}"))?;
+                    // Release `s_long`'s load ONLY after both `s_peer2` and `s_short` completed.
+                    release2_tx.send_replace(true);
+                    Ok::<_, String>(short_rows)
                 };
-                let (long_res, short_res, peer_res) = tokio::join!(long_fut, short_fut, peer_fut);
+                let (long_res, short_res) = tokio::join!(long_fut, peer_and_short_fut);
                 let long_rows = long_res.map_err(|e| format!("long syncload query failed: {e}"))?;
-                let (short_done_at, short_rows) = short_res?;
-                let (peer_done_at, _) = peer_res?;
+                let short_rows = short_res?;
                 if long_rows != vec![vec!["2".to_owned()]] {
                     return Err(format!("long expected [[2]], got {long_rows:?}"));
                 }
                 if short_rows != vec![vec!["2".to_owned()]] {
                     return Err(format!("short expected [[2]], got {short_rows:?}"));
-                }
-                if peer_done_at >= Duration::from_millis(120) {
-                    return Err(format!(
-                        "timeout fallback peer SELECT 1 stalled until {peer_done_at:?} (>= 120ms)"
-                    ));
-                }
-                // Allow headroom for debug-build DWARF backtrace symbolization inside
-                // `log_err_verbose!` on timeout while still proving `s_short` finished
-                // strictly before `s_long`'s 600ms load completed.
-                if short_done_at >= Duration::from_millis(450) {
-                    return Err(format!(
-                        "short sync_wait=100ms took {short_done_at:?} (>= 450ms; expected < 450ms, well before 600ms load)"
-                    ));
                 }
                 let warns = s_short.core.sctx.vars.stmt_ctx().get_warnings();
                 if !warns
@@ -6151,6 +6206,12 @@ fn no_steal_stats_syncload_does_not_block_worker() {
                         "expected `sync load stats timeout` warning on short query, got {warns:?}"
                     ));
                 }
+                if s_long.core.sctx.vars.stmt_ctx().warning_count() != 0 {
+                    return Err(format!(
+                        "expected 0 warnings on long query after gate opened, got {}",
+                        s_long.core.sctx.vars.stmt_ctx().warning_count()
+                    ));
+                }
                 Ok(())
             }
             .await;
@@ -6158,7 +6219,9 @@ fn no_steal_stats_syncload_does_not_block_worker() {
         });
         let outcome2 = rx2
             .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|e| panic!("topology={topology:?} timeout part: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("topology={topology:?} timeout part: worker blocked / timed out: {e}")
+            });
         let _ = exit_tx2.send(true);
         handle2.close();
         let _ = control_rt.block_on(worker_h2);
