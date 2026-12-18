@@ -612,9 +612,11 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 
 ### 6.3 维护者已定（Maya `2026-12-16` 确认，见 `tasks.md`）
 
-1. **`D12.4` §8 第 2 条：无序列化实现的聚合函数在并行 HashAgg 落盘时的处理（已定）**
-   - **事实**：`VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`（非 DISTINCT）、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE` 以及 `VECTOR` 类型的 `FIRST_ROW`/`MAX`/`MIN` 在 Go `pkg/executor/builder.go` 允许走并行 `HashAgg`，但它们在 `pkg/executor/aggfuncs/aggfuncs.go:230-235` 仅继承了 `baseAggFunc` 空序列化实现：落盘时列长度为 0（`agg_hash_partial_worker.go` 跳过写入），恢复时 `DeserializePartialResult` 返回 `nil` 导致 `agg_spill.go:301,315` 下标越界 panic。
-   - **结论**：在 **Part 7** 开工前先在本地 Go `v8.5.8` 上实测复现。若确实复现 panic 或结果错误，开英文 issue 并按宪章第九条第 3 款走 ruling，对包含未实现序列化器的聚合函数关闭并行落盘（退回非落盘路径或走硬限额 `8175`，以 Go 不 panic 时的行为为准）；若复现不了，则与 Go 完全对齐。
+1. **`D12.4` §8 第 2 条与 `JSON_ARRAYAGG(NULL)` 并行落盘（`go-bug-fixed`，Maya `2026-12-18` Art. 9.3 确认，见 `dulao5/tidb-rs#1248` / `#1249`）**
+   - **Go `v8.5.8` 实测复现**：在本地 `tidb-server v8.5.8`（`unistore`，`tidb_mem_quota_query=25MB`，10 万分组，并发 2×2）下实测：
+     - `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE`、`VECTOR` `MAX`/`MIN` 因仅继承 `baseAggFunc` 空序列化实现（`aggfuncs.go:230-235`），并行落盘时产生 **静默丢行（`actRows=0`, `disk=0 Bytes`）**；`VECTOR` `FIRST_ROW`/`ANY_VALUE` 触发 **1105 越界 panic（`index out of range [0] with length 0`）**（`#1248`）。
+     - `JSON_ARRAYAGG(NULL)` 因 `SerializeInterface`（`pkg/util/serialization/serialization_util.go:205-207`）未处理 `nil` 而触发 panic，经 `recoveryHashAgg`（`pkg/executor/aggregate/agg_util.go:90-94`）报 **1105 (`Agg spill encounters an unexpected interface type!`)**（`#1249`）。
+   - **结论（`go-bug-fixed`）**：在 **Part 7** 中为上述全部聚合函数补齐真实的 partial-result 序列化/反序列化，并在 `tidb_chunk::serialization` 增加 `NilType = 9` / `SerializableInterface::Nil` 支持 `JSON_ARRAYAGG(NULL)` 与 `JSON_OBJECTAGG(k, NULL)` 正常落盘恢复，使并行落盘结果与内存结果逐行一致。
 2. **`poc-server` CLI 参数（已定）**
    - **核实结果**：Go `cmd/tidb-server/main.go:218,551-553` 的 `--temp-dir` 写的是独立字段 `cfg.TempDir`（默认 `"/tmp/tidb"`），与 OOM 落盘字段 `cfg.TempStoragePath`（TOML `tmp-storage-path`）与 `cfg.TempStorageQuota`（TOML `tmp-storage-quota`）**不是同一含义**，不设别名；且 Go 原版并未在 CLI 上暴露 `--tmp-storage-path` / `--tmp-storage-quota`。
    - **结论**：保留 `--temp-dir` 绑定 `cfg.temp_dir`（精确对齐 Go）；新增 `--tmp-storage-path` 与 `--tmp-storage-quota` 分别绑定 `cfg.temp_storage_path` 与 `cfg.temp_storage_quota`（与 Go TOML 配置项同名），不传时继承 TOML / `Defaults`，并**在 `clap` `--help` 文本及使用文档中明确标为 `tidb-rs` 独有的 CLI 扩展参数**。

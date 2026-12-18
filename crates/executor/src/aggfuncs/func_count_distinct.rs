@@ -32,6 +32,7 @@ use tidb_base::gostd::math::{log, log2};
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
+use tidb_chunk::serialization as util;
 use tidb_codec::bytes::encode_compact_bytes;
 use tidb_codec::number::{decode_uvarint, encode_uvarint};
 use tidb_expression::context::EvalContext;
@@ -50,9 +51,11 @@ use tidb_types::collate::{Collator, get_collator};
 use tidb_types::time::{Duration, Time};
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
 use super::func_count::BaseCount;
+use super::spill_serialize_helper::SerializeHelper;
 
 #[derive(Debug)]
 struct PartialResult4CountDistinctInt {
@@ -78,6 +81,9 @@ impl CountOriginalWithDistinct4Int {
     }
 }
 
+// All `CountOriginalWithDistinct*` variants intentionally inherit `BaseAggFunc`'s empty spill
+// serializer: `build_hash_agg` forces `is_unparallel_exec = true` whenever `has_distinct` is set,
+// so DISTINCT aggregates never take the parallel HashAgg spill path.
 impl AggFunc for CountOriginalWithDistinct4Int {
     // go: countOriginalWithDistinct4Int.AllocPartialResult L2 (memDelta dropped, A1; the set's allocator, spec §5.3)
     fn alloc_partial_result(&self) -> PartialResult {
@@ -900,8 +906,13 @@ impl PartialResult4ApproxCountDistinct {
         }
     }
 
-    // go: partialResult4ApproxCountDistinct.readAndMerge L1 [M-F2I]
+    // go: partialResult4ApproxCountDistinct.readAndMerge L2 (explicit little-endian + bounds check for spill safety [M-F2I])
     pub(crate) fn read_and_merge(&mut self, mut rb: &[u8]) -> Result<(), Error> {
+        if rb.is_empty() {
+            return Err(goerrors::new(
+                "Cannot read partialResult4ApproxCountDistinct: empty buffer",
+            ));
+        }
         let rhs_skip_degree = rb[0];
         rb = &rb[1..];
 
@@ -917,6 +928,12 @@ impl PartialResult4ApproxCountDistinct {
                 "Cannot read partialResult4ApproxCountDistinct: too large size degree",
             ));
         }
+        let needed_bytes = (rhs_size as usize).saturating_mul(4);
+        if rb.len() < needed_bytes {
+            return Err(goerrors::new(
+                "Cannot read partialResult4ApproxCountDistinct: truncated buffer",
+            ));
+        }
 
         if self.buf_size() < rhs_size as u32 {
             let new_size_degree = UNIQUES_HASH_SET_INITIAL_SIZE_DEGREE
@@ -925,7 +942,7 @@ impl PartialResult4ApproxCountDistinct {
         }
 
         for _ in 0..(rhs_size as u32) {
-            let x = ApproxCountDistinctHashValue::from_ne_bytes(rb[..4].try_into().unwrap());
+            let x = ApproxCountDistinctHashValue::from_le_bytes(rb[..4].try_into().unwrap());
             rb = &rb[4..];
             self.insert_hash(x);
         }
@@ -1150,6 +1167,34 @@ impl BaseApproxCountDistinct {
         p2.merge(p1);
         Ok(())
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits approxCountDistinct spill serializer, silently dropping all rows on parallel HashAgg spill)
+    fn serialize_partial_result_impl(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4ApproxCountDistinct>(partial_result);
+        let encoded = pr.serialize();
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_bytes_buffer(&encoded, buf);
+        chk.append_bytes(self.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4ApproxCountDistinct on parallel HashAgg restore)
+    fn deserialize_partial_result_impl(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let raw = util::deserialize_bytes_slice(pab);
+            let mut pr = self.alloc_partial_result_impl();
+            let dst = partial_result_mut::<PartialResult4ApproxCountDistinct>(&mut pr);
+            if dst.read_and_merge(raw).is_err() {
+                return None;
+            }
+            Some(pr)
+        })
+    }
 }
 
 /// approxCountDistinctOriginal.
@@ -1251,6 +1296,22 @@ impl AggFunc for ApproxCountDistinctOriginal {
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.base.alloc = alloc;
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill serializer to BaseApproxCountDistinct)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.base
+            .serialize_partial_result_impl(partial_result, chk, spill_helper);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill deserializer to BaseApproxCountDistinct)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.base.deserialize_partial_result_impl(src)
+    }
 }
 
 /// approxCountDistinctPartial1.
@@ -1324,6 +1385,23 @@ impl AggFunc for ApproxCountDistinctPartial1 {
     // glue: A1 3.3 TrackedAlloc of the BJKST hash buffer (spec §5.3)
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.orig.base.alloc = alloc;
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill serializer to BaseApproxCountDistinct)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.orig
+            .base
+            .serialize_partial_result_impl(partial_result, chk, spill_helper);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill deserializer to BaseApproxCountDistinct)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.orig.base.deserialize_partial_result_impl(src)
     }
 }
 
@@ -1408,6 +1486,24 @@ impl AggFunc for ApproxCountDistinctPartial2 {
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.partial1.orig.base.alloc = alloc;
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill serializer to BaseApproxCountDistinct)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.partial1
+            .orig
+            .base
+            .serialize_partial_result_impl(partial_result, chk, spill_helper);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill deserializer to BaseApproxCountDistinct)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.partial1.orig.base.deserialize_partial_result_impl(src)
+    }
 }
 
 /// approxCountDistinctFinal.
@@ -1481,5 +1577,28 @@ impl AggFunc for ApproxCountDistinctFinal {
     // glue: A1 3.3 TrackedAlloc of the BJKST hash buffer (spec §5.3)
     fn set_alloc(&mut self, alloc: ColAlloc) {
         self.partial2.partial1.orig.base.alloc = alloc;
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill serializer to BaseApproxCountDistinct)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.partial2
+            .partial1
+            .orig
+            .base
+            .serialize_partial_result_impl(partial_result, chk, spill_helper);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: forward spill deserializer to BaseApproxCountDistinct)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        self.partial2
+            .partial1
+            .orig
+            .base
+            .deserialize_partial_result_impl(src)
     }
 }

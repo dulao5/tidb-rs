@@ -24,13 +24,16 @@ use tidb_base::selection;
 use tidb_chunk::ColAlloc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
+use tidb_chunk::serialization as util;
 use tidb_expression::expression::EvalState;
 use tidb_types::MyDecimal;
 use tidb_types::time::{Duration, Time};
 
 use super::aggfuncs::{
-    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, partial_result_mut,
+    AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, deserialize_partial_result_common,
+    partial_result_mut, partial_result_ref,
 };
+use super::spill_serialize_helper::SerializeHelper;
 
 /// Deterministic SplitMix64 generator used only when a test or `govec` replay injects a seed.
 // glue: seeded PRNG for selection::select (spec §5.6, §9.1 item 7)
@@ -119,6 +122,23 @@ impl AggFunc for BasePercentile {
     ) -> Result<(), Error> {
         chk.append_null(self.base.col());
         Ok(())
+    }
+
+    // glue: tidb-rs#1248 emit empty marker row so spilled chunk row count stays aligned for unsupported APPROX_PERCENTILE input types
+    fn serialize_partial_result(
+        &self,
+        _pr: &PartialResult,
+        dest: &mut Chunk,
+        _helper: &mut SerializeHelper,
+    ) {
+        dest.append_bytes(self.base.col(), &[]);
+    }
+
+    // glue: tidb-rs#1248 restore BasePercentile marker rows for parallel HashAgg spill
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        (0..src.num_rows())
+            .map(|_| self.alloc_partial_result())
+            .collect()
     }
 
     // glue: deterministic seed injection for tests/govec (spec §5.6, §9.1 item 7)
@@ -401,6 +421,39 @@ impl AggFunc for PercentileOriginal4Int {
     fn set_rng_seed_for_test(&mut self, seed: u64) {
         self.base.rng_seed = Some(seed);
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits percentileOriginal4Int spill serializer, silently dropping all rows on parallel HashAgg spill)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4PercentileInt>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_int64(pr.0.len() as i64, buf);
+        for &v in &pr.0 {
+            util::serialize_int64(v, buf);
+        }
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4PercentileInt on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let len = usize::try_from(util::deserialize_int64(pab)).ok()?;
+            let remaining = pab.buf.len().saturating_sub(pab.pos as usize);
+            if len > remaining / (util::Int64Len as usize) {
+                return None;
+            }
+            let mut vals = AllocVec::with_capacity_in(len, self.alloc.clone());
+            for _ in 0..len {
+                vals.push(util::deserialize_int64(pab));
+            }
+            Some(Box::new(PartialResult4PercentileInt(vals)))
+        })
+    }
 }
 
 /// percentileOriginal4Real.
@@ -491,6 +544,39 @@ impl AggFunc for PercentileOriginal4Real {
     // glue: deterministic seed injection for tests/govec (spec §5.6, §9.1 item 7)
     fn set_rng_seed_for_test(&mut self, seed: u64) {
         self.base.rng_seed = Some(seed);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits percentileOriginal4Real spill serializer)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4PercentileReal>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_int64(pr.0.len() as i64, buf);
+        for &v in &pr.0 {
+            util::serialize_float64(v, buf);
+        }
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4PercentileReal on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let len = usize::try_from(util::deserialize_int64(pab)).ok()?;
+            let remaining = pab.buf.len().saturating_sub(pab.pos as usize);
+            if len > remaining / (util::Float64Len as usize) {
+                return None;
+            }
+            let mut vals = AllocVec::with_capacity_in(len, self.alloc.clone());
+            for _ in 0..len {
+                vals.push(util::deserialize_float64(pab));
+            }
+            Some(Box::new(PartialResult4PercentileReal(vals)))
+        })
     }
 }
 
@@ -583,6 +669,39 @@ impl AggFunc for PercentileOriginal4Decimal {
     fn set_rng_seed_for_test(&mut self, seed: u64) {
         self.base.rng_seed = Some(seed);
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits percentileOriginal4Decimal spill serializer)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4PercentileDecimal>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_int64(pr.0.len() as i64, buf);
+        for v in &pr.0 {
+            util::serialize_my_decimal(v, buf);
+        }
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4PercentileDecimal on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let len = usize::try_from(util::deserialize_int64(pab)).ok()?;
+            let remaining = pab.buf.len().saturating_sub(pab.pos as usize);
+            if len > remaining / tidb_types::mydecimal::MY_DECIMAL_STRUCT_SIZE {
+                return None;
+            }
+            let mut vals = AllocVec::with_capacity_in(len, self.alloc.clone());
+            for _ in 0..len {
+                vals.push(util::deserialize_my_decimal(pab));
+            }
+            Some(Box::new(PartialResult4PercentileDecimal(vals)))
+        })
+    }
 }
 
 /// percentileOriginal4Time.
@@ -674,6 +793,39 @@ impl AggFunc for PercentileOriginal4Time {
     fn set_rng_seed_for_test(&mut self, seed: u64) {
         self.base.rng_seed = Some(seed);
     }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits percentileOriginal4Time spill serializer)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4PercentileTime>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_int64(pr.0.len() as i64, buf);
+        for &v in &pr.0 {
+            util::serialize_time(v, buf);
+        }
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4PercentileTime on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let len = usize::try_from(util::deserialize_int64(pab)).ok()?;
+            let remaining = pab.buf.len().saturating_sub(pab.pos as usize);
+            if len > remaining / (util::TimeLen as usize) {
+                return None;
+            }
+            let mut vals = AllocVec::with_capacity_in(len, self.alloc.clone());
+            for _ in 0..len {
+                vals.push(util::deserialize_time(pab));
+            }
+            Some(Box::new(PartialResult4PercentileTime(vals)))
+        })
+    }
 }
 
 /// percentileOriginal4Duration.
@@ -764,5 +916,38 @@ impl AggFunc for PercentileOriginal4Duration {
     // glue: deterministic seed injection for tests/govec (spec §5.6, §9.1 item 7)
     fn set_rng_seed_for_test(&mut self, seed: u64) {
         self.base.rng_seed = Some(seed);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: Go v8.5.8 omits percentileOriginal4Duration spill serializer)
+    fn serialize_partial_result(
+        &self,
+        partial_result: &PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        let pr = partial_result_ref::<PartialResult4PercentileDuration>(partial_result);
+        let buf = spill_helper.clear_and_buf_mut();
+        util::serialize_int64(pr.0.len() as i64, buf);
+        for &v in &pr.0 {
+            util::serialize_types_duration(v, buf);
+        }
+        chk.append_bytes(self.base.base.col(), buf);
+    }
+
+    // glue: tidb-rs#1248 (go-bug-fixed: deserialize PartialResult4PercentileDuration on parallel HashAgg restore)
+    fn deserialize_partial_result(&self, src: &Chunk) -> Vec<PartialResult> {
+        deserialize_partial_result_common(src, self.base.base.ordinal, |helper| {
+            let pab = helper.next_row_pab()?;
+            let len = usize::try_from(util::deserialize_int64(pab)).ok()?;
+            let remaining = pab.buf.len().saturating_sub(pab.pos as usize);
+            if len > remaining / ((util::Int64Len + util::Int32Len) as usize) {
+                return None;
+            }
+            let mut vals = AllocVec::with_capacity_in(len, self.alloc.clone());
+            for _ in 0..len {
+                vals.push(util::deserialize_types_duration(pab));
+            }
+            Some(Box::new(PartialResult4PercentileDuration(vals)))
+        })
     }
 }
