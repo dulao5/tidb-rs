@@ -564,6 +564,14 @@ impl ExecutorBuilder {
                     return self.build_window(sctx, v).await;
                 }
             }
+            PhysicalKind::Expand => {
+                if let Some(v) = v
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::physical_plans::PhysicalExpand>()
+                {
+                    return self.build_expand(sctx, v).await;
+                }
+            }
             PhysicalKind::Shuffle => {
                 if let Some(v) = v.as_any().downcast_ref::<PhysicalShuffle>() {
                     return Box::pin(self.build_shuffle(sctx, v))
@@ -1809,6 +1817,54 @@ impl ExecutorBuilder {
             eval_state: EvalState::new(),
             rpn: RpnState::default(),
         };
+        Some(Box::new(e))
+    }
+
+    // go: executorBuilder.buildExpand L1
+    pub async fn build_expand(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &tidb_planner::core::physical_plans::PhysicalExpand,
+    ) -> Option<Box<dyn Executor>> {
+        let child_exec = self.build_child(sctx, v).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let mut level_es = Vec::with_capacity(v.level_exprs.len());
+        for exprs in &v.level_exprs {
+            // column evaluator can always refer others inside expand.
+            // grouping column's nullability change should be seen as a new column projecting.
+            // since input inside expand logic should be targeted and reused for N times.
+            // column evaluator's swapping columns logic will pollute the input data.
+            let level_e = new_evaluator_suite(exprs, true);
+            level_es.push(level_e);
+        }
+        let vars = sctx.get_session_vars();
+        let mut e = crate::expand::ExpandExec::new(
+            new_projection_executor_context(&*sctx),
+            new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                child_exec.into_iter().collect(),
+            ),
+            vars.projection_concurrency(),
+            level_es,
+        );
+
+        // If the calculation row count for this Projection operator is smaller
+        // than a Chunk size, we turn back to the un-parallel Projection
+        // implementation to reduce the goroutine overhead.
+        if (v.stats_count() as i64) < vars.max_chunk_size {
+            e.num_workers = 0;
+        }
+
+        // Use un-parallel projection for query that write on memdb to avoid data race.
+        // See also `26832` (upstream issue).
+        if self.in_update_stmt || self.in_delete_stmt || self.in_insert_stmt || self.has_lock {
+            e.num_workers = 0;
+        }
         Some(Box::new(e))
     }
 
