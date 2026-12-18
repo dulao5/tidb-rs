@@ -2576,15 +2576,23 @@ impl SessionContext for SessionCore {
                     .get_all_server_info()
                     .await?
                     .into_values()
-                    .map(|s| tidb_executor::glue::ServerInfoEntry {
-                        ddl_id: s.ddl_id,
-                        ip: s.ip,
-                        port: s.listening_port,
-                        status_port: s.status_port,
-                        lease: s.lease,
-                        version: s.version,
-                        git_hash: s.git_hash,
-                        labels: s.labels,
+                    .map(|s| {
+                        let server_id = s
+                            .server_id_getter
+                            .as_ref()
+                            .map_or(s.server_id, |getter| getter());
+                        tidb_executor::glue::ServerInfoEntry {
+                            ddl_id: s.ddl_id,
+                            ip: s.ip,
+                            port: s.listening_port,
+                            status_port: s.status_port,
+                            lease: s.lease,
+                            version: s.version,
+                            git_hash: s.git_hash,
+                            labels: s.labels,
+                            start_timestamp: s.start_timestamp,
+                            server_id,
+                        }
                     })
                     .collect(),
                 None => {
@@ -2592,6 +2600,10 @@ impl SessionContext for SessionCore {
                     // the local node's ServerInfo matching `InfoSyncer::get_all_server_info`
                     // without etcd (`specs/D12.13-infoschema-reader/cluster-storage-diag-spec.md`).
                     let s = tidb_domain::infosync::get_server_info("local", None);
+                    let server_id = s
+                        .server_id_getter
+                        .as_ref()
+                        .map_or(s.server_id, |getter| getter());
                     vec![tidb_executor::glue::ServerInfoEntry {
                         ddl_id: s.ddl_id,
                         ip: s.ip,
@@ -2601,10 +2613,72 @@ impl SessionContext for SessionCore {
                         version: s.version,
                         git_hash: s.git_hash,
                         labels: s.labels,
+                        start_timestamp: s.start_timestamp,
+                        server_id,
                     }]
                 }
             };
             entries.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+            Ok(entries)
+        }
+        .boxed()
+    }
+    // glue: D12.13 CSD6 infosync.GetTiProxyServerInfo hook for GetClusterServerInfo
+    fn fetch_tiproxy_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiProxyServerInfoEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            let syncer = domain
+                .as_ref()
+                .and_then(|d| d.info_syncer())
+                .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+            let Some(info) = syncer else {
+                return Ok(Vec::new());
+            };
+            let mut entries: Vec<tidb_executor::glue::TiProxyServerInfoEntry> = info
+                .get_tiproxy_server_info()
+                .await?
+                .into_values()
+                .map(|s| tidb_executor::glue::TiProxyServerInfoEntry {
+                    ip: s.ip,
+                    port: s.port,
+                    status_port: s.status_port,
+                    version: s.version,
+                    git_hash: s.git_hash,
+                    start_timestamp: s.start_timestamp,
+                })
+                .collect();
+            entries.sort_by(|a, b| (&a.ip, &a.port).cmp(&(&b.ip, &b.port)));
+            Ok(entries)
+        }
+        .boxed()
+    }
+    // glue: D12.13 CSD6 infosync.GetTiCDCServerInfo hook for GetClusterServerInfo
+    fn fetch_ticdc_server_info(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Vec<tidb_executor::glue::TiCDCServerInfoEntry>, Error>> {
+        let domain = self.get_domain();
+        async move {
+            let syncer = domain
+                .as_ref()
+                .and_then(|d| d.info_syncer())
+                .or_else(|| tidb_domain::infosync::get_global_info_syncer().ok());
+            let Some(info) = syncer else {
+                return Ok(Vec::new());
+            };
+            let mut entries: Vec<tidb_executor::glue::TiCDCServerInfoEntry> = info
+                .get_ticdc_server_info()
+                .await?
+                .into_iter()
+                .map(|s| tidb_executor::glue::TiCDCServerInfoEntry {
+                    address: s.address,
+                    version: s.version,
+                    git_hash: s.git_hash,
+                    start_timestamp: s.start_timestamp,
+                })
+                .collect();
+            entries.sort_by(|a, b| a.address.cmp(&b.address));
             Ok(entries)
         }
         .boxed()

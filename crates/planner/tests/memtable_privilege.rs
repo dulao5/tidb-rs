@@ -1,11 +1,12 @@
-//! The privilege checks of the cluster diagnostics and deadlock memory tables (`CLUSTER_CONFIG`,
-//! `CLUSTER_HARDWARE`: CONFIG; `CLUSTER_INFO`, `CLUSTER_LOAD`, `CLUSTER_SYSTEMINFO`,
-//! `CLUSTER_LOG`, `DEADLOCKS`: PROCESS) come before the memory-table
-//! boundary stub, so a user without the privilege gets Go's 1227 (`executor/memtable_reader.go`,
-//! `infoschema_reader.go`) and a user with it reaches the stub (1235). (`CLUSTER_DEADLOCKS` is
-//! a `ClusterTable` whose coprocessor RPC in Go wraps `1227` into `1105`, so it stays on the
-//! `D10.11` stub.) Go's `privilege/privileges.test` lines 700-746 and `infoschema/tables.test`
-//! lines 151-166.
+//! The privilege checks of the unported cluster diagnostics memory tables (`CLUSTER_HARDWARE`:
+//! CONFIG; `CLUSTER_LOAD`, `CLUSTER_SYSTEMINFO`, `CLUSTER_LOG`: PROCESS) come before the
+//! memory-table boundary stub, so a user without the privilege gets Go's 1227
+//! (`executor/memtable_reader.go`, `infoschema_reader.go`) and a user with it reaches the stub
+//! (1235). Ported tables (`CLUSTER_CONFIG`, `CLUSTER_INFO`, `DEADLOCKS`) plan without plan-time
+//! `1227` so `EXPLAIN` and `LIMIT 0` match Go v8.5.8; `1227` is enforced at execution time.
+//! (`CLUSTER_DEADLOCKS` is a `ClusterTable` whose coprocessor RPC in Go wraps `1227` into `1105`,
+//! so it stays on the `D10.11` stub.) Go's `privilege/privileges.test` lines 700-746 and
+//! `infoschema/tables.test` lines 151-166.
 
 use std::sync::Arc;
 
@@ -164,9 +165,7 @@ fn cluster_memtables_check_privileges_before_the_stub() {
     let process =
         "Access denied; you need (at least one of) the PROCESS privilege(s) for this operation";
     let cases = [
-        ("SELECT * FROM information_schema.cluster_config", config),
         ("SELECT * FROM information_schema.cluster_HARDWARE", config),
-        ("SELECT * FROM information_schema.CLUSTER_info", process),
         ("SELECT * FROM information_schema.cluster_load", process),
         (
             "SELECT * FROM information_schema.cluster_systeminfo",
@@ -209,22 +208,20 @@ fn cluster_memtables_check_privileges_before_the_stub() {
         );
     }
 
-    // `DEADLOCKS` is now ported (D12.13 RL4): plan-time builds succeed even without PROCESS
-    // so `EXPLAIN` and `LIMIT 0` match Go v8.5.8; `1227` is enforced in `DeadlocksTableRetriever::retrieve`.
-    try_build(
-        &tables,
+    // `DEADLOCKS` (D12.13 RL4), `CLUSTER_CONFIG`, and `CLUSTER_INFO` (D12.13 CSD6) are now ported:
+    // plan-time builds succeed even without privileges so `EXPLAIN` and `LIMIT 0` match Go v8.5.8;
+    // `1227` is enforced in their execution-time retrievers.
+    for sql in [
         "SELECT * FROM information_schema.deadlocks",
-        "ccnobody",
-        PrivilegeType(0),
-    )
-    .expect("DEADLOCKS must plan without plan-time 1227");
-    try_build(
-        &tables,
         "SELECT * FROM information_schema.deadlocks LIMIT 0",
-        "ccnobody",
-        PrivilegeType(0),
-    )
-    .expect("DEADLOCKS LIMIT 0 must plan without plan-time 1227");
+        "SELECT * FROM information_schema.cluster_config",
+        "SELECT * FROM information_schema.cluster_config LIMIT 0",
+        "SELECT * FROM information_schema.CLUSTER_info",
+        "SELECT * FROM information_schema.CLUSTER_info LIMIT 0",
+    ] {
+        try_build(&tables, sql, "ccnobody", PrivilegeType(0))
+            .unwrap_or_else(|e| panic!("{sql} must plan without plan-time 1227: {e}"));
+    }
 
     // `CLUSTER_DEADLOCKS` is a `ClusterTable` (coprocessor RPC in Go wraps 1227 into 1105),
     // so it must stop at the `D10.11` boundary stub rather than returning 1227 directly.

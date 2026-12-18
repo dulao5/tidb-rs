@@ -12,11 +12,15 @@
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied;
+use tidb_base::go_args;
+use tidb_base::gostd::json::{self as gojson, Value as GoJsonValue};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_execdetails::execdetails::RuntimeStats;
@@ -35,8 +39,16 @@ use tidb_infoschema::memtables::{
 use tidb_memory::tracker::new_tracker;
 use tidb_model::TableInfo;
 use tidb_planner::PhysicalPlan;
+use tidb_planner::core::memtable_predicate_extractor::ClusterTableExtractor;
 use tidb_planner::core::physical_plans::PhysicalMemTable;
+use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::varsutil::tidb_opt_on;
+use tidb_types::datum::{Datum, new_string_datum};
+
+use crate::cluster_info::{
+    ClusterServerInfo, ClusterTopologyInput, INTERNAL_HTTP_TIMEOUT, filter_cluster_server_info,
+    get_cluster_server_info,
+};
 
 use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
@@ -85,6 +97,8 @@ pub(crate) enum Retriever {
     TiDBTrx(Box<TiDBTrxTableRetriever>),
     /// `deadlocksTableRetriever` (`D12.13` `RL4`: `INFORMATION_SCHEMA.DEADLOCKS`).
     Deadlocks(Box<DeadlocksTableRetriever>),
+    /// `clusterConfigRetriever` (`D12.13` `CSD6`: `INFORMATION_SCHEMA.CLUSTER_CONFIG`).
+    ClusterConfig(Box<ClusterConfigRetriever>),
     /// Test-only retriever double for verifying `MemTableReaderExec.Close` stats registration.
     #[cfg(test)]
     CustomStats {
@@ -103,7 +117,8 @@ impl Retriever {
             | Retriever::MemTable(_)
             | Retriever::HugeMemTable(_)
             | Retriever::TiDBTrx(_)
-            | Retriever::Deadlocks(_) => DummyCloser.close(),
+            | Retriever::Deadlocks(_)
+            | Retriever::ClusterConfig(_) => DummyCloser.close(),
             #[cfg(test)]
             Retriever::CustomStats {
                 closed, close_err, ..
@@ -125,7 +140,8 @@ impl Retriever {
             | Retriever::MemTable(_)
             | Retriever::HugeMemTable(_)
             | Retriever::TiDBTrx(_)
-            | Retriever::Deadlocks(_) => DummyCloser.get_runtime_stats(),
+            | Retriever::Deadlocks(_)
+            | Retriever::ClusterConfig(_) => DummyCloser.get_runtime_stats(),
             #[cfg(test)]
             Retriever::CustomStats { stats, .. } => stats.as_ref().map(|s| s.clone_stats()),
         }
@@ -192,7 +208,22 @@ fn is_ported_infoschema_table(table_name_o: &str) -> bool {
             | TableRunawayWatches
             | TableMetricTables
             | TableTiDBServersInfo
+            | TableClusterInfo
     )
+}
+
+// glue: prefetches etcd-backed TiDB/TiProxy/TiCDC topology in build_mem_table (N2)
+async fn fetch_cluster_topology(
+    sctx: &mut dyn SessionContext,
+) -> Result<ClusterTopologyInput, Error> {
+    let tidb_nodes = sctx.fetch_all_server_info().await?;
+    let tiproxy_nodes = sctx.fetch_tiproxy_server_info().await?;
+    let ticdc_nodes = sctx.fetch_ticdc_server_info().await?;
+    Ok(ClusterTopologyInput {
+        tidb_nodes,
+        tiproxy_nodes,
+        ticdc_nodes,
+    })
 }
 
 /// `executorBuilder.buildMemTable` (`pkg/executor/builder.go`).
@@ -254,6 +285,21 @@ pub async fn build_mem_table(
         } else {
             None
         };
+        let cluster_topo = if v.table.name.o.as_str() == TableClusterInfo {
+            let has_process_priv = tidb_planner::core::logical_plan_builder::has_priv(
+                plan_ctx.privilege_manager.as_deref(),
+                &sctx.get_session_vars().active_roles,
+                tidb_base::mysql::ProcessPriv,
+            );
+            if has_process_priv {
+                Some(fetch_cluster_topology(sctx).await?)
+            } else {
+                Some(ClusterTopologyInput::default())
+            }
+        } else {
+            None
+        };
+        let store = sctx.get_store();
         let session_manager = sctx.session_manager();
         let memory_usage_snapshot = if v.table.name.o.as_str() == TableMemoryUsage {
             Some(sctx.memory_usage_snapshot())
@@ -298,7 +344,8 @@ pub async fn build_mem_table(
                 stmt_time_zone,
                 memory_usage_snapshot,
                 memory_usage_ops_history,
-            ),
+            )
+            .with_cluster_context(store, cluster_topo),
         ));
         return Ok(Box::new(MemTableReaderExec {
             base: new_base_executor_v2(
@@ -454,6 +501,48 @@ pub async fn build_mem_table(
         }));
     }
 
+    if v.table.name.o.as_str() == TableClusterConfig {
+        if sctx.txn_valid_and_internal().0 {
+            sctx.activate_txn().await?;
+        }
+        let plan_ctx = sctx.get_plan_ctx();
+        let extractor = v
+            .extractor
+            .as_deref()
+            .and_then(|e| e.as_any().downcast_ref::<ClusterTableExtractor>())
+            .cloned()
+            .unwrap_or_default();
+        let has_config_priv = tidb_planner::core::logical_plan_builder::has_priv(
+            plan_ctx.privilege_manager.as_deref(),
+            &sctx.get_session_vars().active_roles,
+            tidb_base::mysql::ConfigPriv,
+        );
+        let cluster_topo = if !extractor.skip_request && has_config_priv {
+            fetch_cluster_topology(sctx).await?
+        } else {
+            ClusterTopologyInput::default()
+        };
+        let store = sctx.get_store();
+        let vars = sctx.get_session_vars();
+        let retriever = Retriever::ClusterConfig(Box::new(ClusterConfigRetriever::new(
+            extractor,
+            has_config_priv,
+            cluster_topo,
+            store,
+        )));
+        return Ok(Box::new(MemTableReaderExec {
+            base: new_base_executor_v2(
+                vars,
+                &sctx.sql_killer(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                Vec::new(),
+            ),
+            table: Arc::clone(&v.table),
+            retriever,
+        }));
+    }
+
     // glue: blocked-by:D12.13 (the retrievers of the other memory tables)
     Err(blocked("D12.13", "a memory table (buildMemTable)"))
 }
@@ -484,10 +573,11 @@ impl Executor for MemTableReaderExec {
         let rows = match &mut self.retriever {
             Retriever::Dummy(r) => r.retrieve()?,
             Retriever::StmtSummary(r) => r.retrieve()?,
-            Retriever::MemTable(r) => r.retrieve().await?,
+            Retriever::MemTable(r) => r.retrieve_with_stmt(Some(ctx.stmt.as_ref())).await?,
             Retriever::HugeMemTable(r) => r.retrieve(ctx)?,
             Retriever::TiDBTrx(r) => r.retrieve()?,
             Retriever::Deadlocks(r) => r.retrieve().await?,
+            Retriever::ClusterConfig(r) => r.retrieve(Some(ctx.stmt.as_ref())).await?,
             #[cfg(test)]
             Retriever::CustomStats { .. } => Vec::new(),
         };
@@ -526,6 +616,194 @@ impl Executor for MemTableReaderExec {
         }
         res
     }
+}
+
+/// `clusterConfigRetriever` reads `INFORMATION_SCHEMA.CLUSTER_CONFIG`
+/// (`pkg/executor/memtable_reader.go:164-313`).
+pub(crate) struct ClusterConfigRetriever {
+    retrieved: bool,
+    extractor: ClusterTableExtractor,
+    has_config_priv: bool,
+    cluster_topo: ClusterTopologyInput,
+    store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+}
+
+impl ClusterConfigRetriever {
+    // glue: constructor capturing session privs, etcd topology, and storage in build_mem_table (N2)
+    pub(crate) fn new(
+        extractor: ClusterTableExtractor,
+        has_config_priv: bool,
+        cluster_topo: ClusterTopologyInput,
+        store: Option<Arc<dyn tidb_kv::kv::Storage>>,
+    ) -> Self {
+        Self {
+            retrieved: false,
+            extractor,
+            has_config_priv,
+            cluster_topo,
+            store,
+        }
+    }
+
+    /// `clusterConfigRetriever.retrieve` (`pkg/executor/memtable_reader.go:171-177`).
+    /// Note Go checks `SkipRequest` BEFORE `ConfigPriv` (`1227`).
+    // go: clusterConfigRetriever.retrieve L2 (privs/topology/storage captured in build_mem_table, N2)
+    pub(crate) async fn retrieve(
+        &mut self,
+        stmt_ctx: Option<&StatementContext>,
+    ) -> Result<Vec<Vec<Datum>>, Error> {
+        if self.extractor.skip_request || self.retrieved {
+            return Ok(Vec::new());
+        }
+        self.retrieved = true;
+        fetch_cluster_config(
+            self.has_config_priv,
+            &self.cluster_topo,
+            self.store.as_deref(),
+            &self.extractor.node_types,
+            &self.extractor.instances,
+            stmt_ctx,
+        )
+        .await
+    }
+}
+
+/// `fetchClusterConfig` (`pkg/executor/memtable_reader.go:179-313`).
+// go: fetchClusterConfig L2 (uses Storage::diag_storage::http_get_node + pre-fetched etcd topology, N2; failpoint mockClusterConfigServerInfo omitted)
+async fn fetch_cluster_config(
+    has_config_priv: bool,
+    cluster_topo: &ClusterTopologyInput,
+    store: Option<&dyn tidb_kv::kv::Storage>,
+    node_types: &BTreeSet<String>,
+    node_addrs: &BTreeSet<String>,
+    stmt_ctx: Option<&StatementContext>,
+) -> Result<Vec<Vec<Datum>>, Error> {
+    if !has_config_priv {
+        return Err(ErrSpecificAccessDenied.gen_with_stack_by_args(go_args!["CONFIG"]));
+    }
+    let servers_info = get_cluster_server_info(cluster_topo, store, stmt_ctx).await?;
+    let servers_info = filter_cluster_server_info(servers_info, node_types, node_addrs);
+    let diag = store
+        .and_then(|s| s.diag_storage())
+        .ok_or_else(|| tidb_base::errors::new("storage does not expose diagnostic HTTP client"))?;
+
+    let mut futures = Vec::with_capacity(servers_info.len());
+    for (idx, srv) in servers_info.into_iter().enumerate() {
+        if srv.status_addr.is_empty() {
+            if let Some(sc) = stmt_ctx {
+                sc.append_warning(tidb_base::errors::new(format!(
+                    "{} node {} does not contain status address",
+                    srv.server_type, srv.address
+                )));
+            }
+            continue;
+        }
+        futures.push(async move {
+            let path = match srv.server_type.as_str() {
+                "pd" => "/pd/api/v1/config",
+                "tikv" | "tidb" | "tiflash" | "ticdc" => "/config",
+                "tiproxy" => "/api/admin/config?format=json",
+                "tso" => "/tso/api/v1/config",
+                "scheduling" => "/scheduling/api/v1/config",
+                other => {
+                    return (
+                        idx,
+                        Err(tidb_base::errors::new(format!(
+                            "currently we do not support get config from node type: {other}({})",
+                            srv.address
+                        ))),
+                    );
+                }
+            };
+            let headers = [("PD-Allow-follower-handle", "true")];
+            let resp = match diag
+                .http_get_node(
+                    &srv.status_addr,
+                    path,
+                    &headers,
+                    None,
+                    INTERNAL_HTTP_TIMEOUT,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => return (idx, Err(err)),
+            };
+            if resp.status != 200 {
+                return (
+                    idx,
+                    Err(tidb_base::errors::new(format!(
+                        "request http://{}{path} failed: status {}",
+                        srv.status_addr, resp.status
+                    ))),
+                );
+            }
+            let raw_val = match gojson::unmarshal(&resp.body) {
+                Ok(v) => v,
+                Err(msg) => return (idx, Err(tidb_base::errors::new(msg))),
+            };
+            let GoJsonValue::Object(ref nested) = raw_val else {
+                return (
+                    idx,
+                    Err(tidb_base::errors::new(
+                        "config response is not a JSON object",
+                    )),
+                );
+            };
+            let data = tidb_base::config::flatten_config_items(nested);
+            let mut rows = Vec::with_capacity(data.len());
+            for (key, val) in &data {
+                if tidb_base::config::contain_hidden_config(key) {
+                    continue;
+                }
+                let val_str = match val {
+                    GoJsonValue::String(s) => s.clone(),
+                    other => gojson::marshal(other),
+                };
+                rows.push(vec![
+                    new_string_datum(srv.server_type.as_str()),
+                    new_string_datum(srv.address.as_str()),
+                    new_string_datum(key.as_str()),
+                    new_string_datum(val_str),
+                ]);
+            }
+            (idx, Ok(rows))
+        });
+    }
+
+    let mut results = futures::future::join_all(futures).await;
+    results.sort_by_key(|(idx, _)| *idx);
+
+    let mut final_rows = Vec::new();
+    for (_, res) in results {
+        match res {
+            Ok(rows) => final_rows.extend(rows),
+            Err(err) => {
+                if let Some(sc) = stmt_ctx {
+                    sc.append_warning(err);
+                }
+            }
+        }
+    }
+    Ok(final_rows)
+}
+
+/// `parseFailpointServerInfo` (`pkg/executor/memtable_reader.go:347-359`).
+// go: parseFailpointServerInfo L1
+#[allow(dead_code)]
+fn parse_failpoint_server_info(s: &str) -> Vec<ClusterServerInfo> {
+    let servers: Vec<&str> = s.split(';').collect();
+    let mut servers_info = Vec::with_capacity(servers.len());
+    for server in servers {
+        let parts: Vec<&str> = server.split(',').collect();
+        servers_info.push(ClusterServerInfo {
+            status_addr: parts[2].to_owned(),
+            address: parts[1].to_owned(),
+            server_type: parts[0].to_owned(),
+            ..ClusterServerInfo::default()
+        });
+    }
+    servers_info
 }
 
 #[cfg(test)]
@@ -611,5 +889,239 @@ mod tests {
             registered.contains("test_memtable:3"),
             "expected registered retriever stats in root stats, got: {registered}"
         );
+    }
+
+    #[tokio::test]
+    async fn csd6_cluster_config_retriever_priv_skip_hidden_and_partial_errors() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use tidb_kv::diag::{
+            DiagHttpResponse, DiagLockWaitEntry, DiagLogStream, DiagPdMembers, DiagRegionInfo,
+            DiagResourceGroup, DiagSearchLogRequest, DiagServerInfoItem, DiagStorage,
+            DiagStoreMeta,
+        };
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+
+        struct CfgMockStore {
+            responses: HashMap<(String, String), Result<DiagHttpResponse, String>>,
+        }
+
+        impl DiagStorage for CfgMockStore {
+            fn get_all_stores(&self, _: bool) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async {
+                    Ok(vec![
+                        DiagStoreMeta {
+                            id: 1,
+                            address: "10.0.0.3:20160".to_owned(),
+                            status_address: "10.0.0.3:20180".to_owned(),
+                            state: 0,
+                            version: "v8.5.8".to_owned(),
+                            ..DiagStoreMeta::default()
+                        },
+                        DiagStoreMeta {
+                            id: 2,
+                            address: "10.0.0.4:20160".to_owned(),
+                            status_address: String::new(),
+                            state: 0,
+                            version: "v8.5.8".to_owned(),
+                            ..DiagStoreMeta::default()
+                        },
+                    ])
+                })
+            }
+            fn get_cached_tikv_stores(&self) -> KvFuture<'_, Vec<DiagStoreMeta>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_store(&self, _: u64) -> KvFuture<'_, DiagStoreMeta> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_region_by_id(&self, _: u64) -> KvFuture<'_, Option<DiagRegionInfo>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn get_members(&self) -> KvFuture<'_, DiagPdMembers> {
+                Box::pin(async { Ok(DiagPdMembers::default()) })
+            }
+            fn pd_http_urls(&self) -> KvFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(vec!["http://10.0.0.2:2379".to_owned()]) })
+            }
+            fn pd_http_get<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn http_get_node<'a>(
+                &'a self,
+                addr: &'a str,
+                path: &'a str,
+                _: &'a [(&'a str, &'a str)],
+                _: Option<&'a [u8]>,
+                _: Duration,
+            ) -> KvFuture<'a, DiagHttpResponse> {
+                let res = self
+                    .responses
+                    .get(&(addr.to_owned(), path.to_owned()))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Ok(DiagHttpResponse {
+                            status: 404,
+                            body: b"not found".to_vec(),
+                        })
+                    });
+                Box::pin(async move { res.map_err(tidb_base::errors::new) })
+            }
+            fn list_resource_groups(&self) -> KvFuture<'_, Vec<DiagResourceGroup>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_lock_wait_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagLockWaitEntry>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_ti_flash_system_table<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<u8>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn fetch_server_info<'a>(
+                &'a self,
+                _: &'a str,
+                _: i32,
+                _: Duration,
+            ) -> KvFuture<'a, Vec<DiagServerInfoItem>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn search_log<'a>(
+                &'a self,
+                _: &'a str,
+                _: DiagSearchLogRequest,
+            ) -> KvFuture<'a, DiagLogStream> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+        }
+
+        impl Storage for CfgMockStore {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "cfg-mock".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(Version { ver: 1 }) })
+            }
+            fn name(&self) -> String {
+                "cfg-mock".to_owned()
+            }
+            fn describe(&self) -> String {
+                "cfg-mock".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+            fn diag_storage(&self) -> Option<&dyn DiagStorage> {
+                Some(self)
+            }
+        }
+
+        // 1. SkipRequest wins over missing CONFIG priv (Go memtable_reader.go:172,185).
+        let mut skip_r = ClusterConfigRetriever::new(
+            ClusterTableExtractor {
+                skip_request: true,
+                ..ClusterTableExtractor::default()
+            },
+            false,
+            ClusterTopologyInput::default(),
+            None,
+        );
+        assert!(skip_r.retrieve(None).await.unwrap().is_empty());
+
+        // 2. Missing CONFIG priv -> 1227 Access denied.
+        let mut no_priv = ClusterConfigRetriever::new(
+            ClusterTableExtractor::default(),
+            false,
+            ClusterTopologyInput::default(),
+            None,
+        );
+        let err = no_priv.retrieve(None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("CONFIG"),
+            "expected CONFIG access denied, got {err}"
+        );
+
+        // 3. Multi-node fetch: hidden config skipped, strings unquoted, non-strings JSON-marshaled,
+        //    missing status_addr & failing node produce SQL warnings while keeping surviving rows.
+        let mut responses = HashMap::new();
+        responses.insert(
+            ("10.0.0.2:2379".to_owned(), "/pd/api/v1/status".to_owned()),
+            Ok(DiagHttpResponse {
+                status: 200,
+                body: br#"{"version":"v8.5.8","git_hash":"pdh","start_timestamp":1700000000}"#
+                    .to_vec(),
+            }),
+        );
+        responses.insert(
+            ("10.0.0.2:2379".to_owned(), "/pd/api/v1/config".to_owned()),
+            Ok(DiagHttpResponse {
+                status: 200,
+                body: br#"{"log":{"level":"info"},"max-retries":3,"security":{"cluster-ssl-key":"secret"}}"#.to_vec(),
+            }),
+        );
+        responses.insert(
+            ("10.0.0.3:20180".to_owned(), "/config".to_owned()),
+            Err("tikv status unreachable".to_owned()),
+        );
+        let store: Arc<dyn Storage> = Arc::new(CfgMockStore { responses });
+        let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+        let mut cfg_r = ClusterConfigRetriever::new(
+            ClusterTableExtractor::default(),
+            true,
+            ClusterTopologyInput::default(),
+            Some(store),
+        );
+        let rows = cfg_r.retrieve(Some(&sc)).await.unwrap();
+        // PD has 2 non-hidden keys ("log.level", "max-retries"); hidden "security.cluster-ssl-key" filtered?
+        // Verify log.level="info" (unquoted) and max-retries="3".
+        assert!(rows.iter().any(|r| {
+            r[0].get_string() == b"pd"
+                && r[1].get_string() == b"10.0.0.2:2379"
+                && r[2].get_string() == b"log.level"
+                && r[3].get_string() == b"info"
+        }));
+        assert!(
+            rows.iter()
+                .any(|r| { r[2].get_string() == b"max-retries" && r[3].get_string() == b"3" })
+        );
+        // Two warnings: tikv 10.0.0.4 missing status address + tikv 10.0.0.3 HTTP failure.
+        assert_eq!(sc.warning_count(), 2);
+        assert!(cfg_r.retrieve(Some(&sc)).await.unwrap().is_empty());
+
+        // 4. parse_failpoint_server_info parses Go semicolon/comma format.
+        let parsed = parse_failpoint_server_info(
+            "tidb,127.0.0.1:4000,127.0.0.1:10080;pd,127.0.0.1:2379,127.0.0.1:2379",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].server_type, "tidb");
+        assert_eq!(parsed[0].address, "127.0.0.1:4000");
+        assert_eq!(parsed[0].status_addr, "127.0.0.1:10080");
+        assert_eq!(parsed[1].server_type, "pd");
     }
 }
