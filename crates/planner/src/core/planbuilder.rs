@@ -3037,6 +3037,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// Builds a logical `SHOW` plan (`pkg/planner/core/planbuilder.go:3664`).
     // go: PlanBuilder.buildShow L2 (ShowTableNextRowId dispatches via build_show_next_row_id_plan; ShowRegions/ShowDistributions are delegated to Go TiDB)
+    // go-fix: pingcap/tidb@d916614026 #60313
     pub fn build_show(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -3079,6 +3080,7 @@ impl<'ast> PlanBuilder<'ast> {
         };
         let mut is_view = false;
         let mut is_sequence = false;
+        let mut is_temp_table_local = false;
         // It depends on ShowPredicateExtractor now
         let mut build_pattern = true;
         let mut extractor = None;
@@ -3114,6 +3116,7 @@ impl<'ast> PlanBuilder<'ast> {
                 {
                     is_view = table_info.is_view();
                     is_sequence = table_info.is_sequence();
+                    is_temp_table_local = table_info.temp_table_type == tidb_model::TempTableLocal;
                 }
                 let user = ctx.vars.user.as_ref();
                 if is_view {
@@ -3142,14 +3145,28 @@ impl<'ast> PlanBuilder<'ast> {
                             tbl.name.l()
                         ])
                     });
-                    append_visit_info(
-                        &mut self.visit_info,
-                        mysql::AllPrivMask.0,
-                        &tbl.schema.l(),
-                        &tbl.name.l(),
-                        "",
-                        err,
-                    );
+                    // Difference from Go v8.5.8 (security, ruling R104): CREATE TEMPORARY
+                    // TABLES alone does not allow showing a table that is not a local temporary
+                    // table, as in the later upstream fix `60313`.
+                    if is_temp_table_local {
+                        append_visit_info(
+                            &mut self.visit_info,
+                            mysql::AllPrivMask.0,
+                            &tbl.schema.l(),
+                            &tbl.name.l(),
+                            "",
+                            err,
+                        );
+                    } else {
+                        append_visit_info(
+                            &mut self.visit_info,
+                            mysql::AllPrivMask.0 & !mysql::CreateTMPTablePriv.0,
+                            &tbl.schema.l(),
+                            &tbl.name.l(),
+                            "",
+                            err,
+                        );
+                    }
                 }
             }
             T::Config => {

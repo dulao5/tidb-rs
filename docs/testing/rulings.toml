@@ -1531,3 +1531,18 @@ evidence = "In Go TiDB v8.5.8, SessionVars.DecodeSessionStates (pkg/sessionctx/v
 rationale = "Security fix ported from upstream master after v8.5.8 (privilege bypass of resource-control strict mode). Visible change: SET SESSION_STATES by a user without the resource-group privileges no longer changes CURRENT_RESOURCE_GROUP(); it still succeeds."
 approver = "pending-owner"
 reopen = "Baseline upgraded to a Go TiDB version containing b7e1c201db (difference disappears, delete this ruling), or the owner decides not to port the fix."
+
+# ---- CREATE TEMPORARY TABLES alone does not show tables (go-fix, security) ----
+
+[[ruling]]
+id = "R104"
+name = "create-temporary-tables-does-not-show-tables"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/session/src/tests.rs::create_temporary_tables_privilege_does_not_show_tables"
+source = "Constitution Article 1 item 2 (security exception: upstream fix after v8.5.8, master only); upstream PR `60313` (master commit d916614026, issues `29280`, `29281`); docs/compatibility.md go-fix table"
+evidence = "In Go TiDB v8.5.8, ShowExec.fetchShowTables (pkg/executor/show.go:610) lists a table when the user has any privilege in mysql.AllPrivMask on it, and PlanBuilder.buildShow (pkg/planner/core/planbuilder.go:3876) checks SHOW CREATE TABLE with the same mask; AllPrivMask includes CREATE TEMPORARY TABLES, which MySQL grants only at database level, so after GRANT CREATE TEMPORARY TABLES ON test.* TO u, user u sees every table name of test (SHOW TABLES) and every table's DDL (SHOW CREATE TABLE). tidb-rs follows the upstream fix: both use AllPrivMask without CREATE TEMPORARY TABLES (SHOW CREATE TABLE of a local temporary table keeps the full mask; a read-only node has none). Before the fix the regression tests returned [\"secret_t\"] for both statements as a user with only CREATE TEMPORARY TABLES on test.*; after it SHOW TABLES returns no row and SHOW CREATE TABLE fails with 1142 `SHOW command denied to user 'u_tmp'@'%' for table 'secret_t'` (second test crates/session/src/tests.rs::create_temporary_tables_privilege_does_not_show_create_table). Not changed, as upstream: the global-level globalDBVisible mask (database visibility for a global CREATE TEMPORARY TABLES grant, issue `29280`), and the information_schema readers, which still use AllPrivMask in upstream master too."
+rationale = "Security fix ported from upstream master after v8.5.8 (metadata disclosure). Visible change: users whose only privilege on a database is CREATE TEMPORARY TABLES see fewer rows from SHOW TABLES and get 1142 from SHOW CREATE TABLE."
+approver = "pending-owner"
+reopen = "Baseline upgraded to a Go TiDB version containing d916614026 (difference disappears, delete this ruling), or the owner decides not to port the fix; add layer/unit/stmt if an integrationtest or workload statement hits it."
