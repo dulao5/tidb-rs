@@ -18,7 +18,7 @@ tracker 豁免理由写 "D05.4 part 2"。
 
 - stale read（38 个函数，spec：[staleread-spec.md](staleread-spec.md)；domain 的历史 InfoSchema 已就绪，不再依赖 D06.5）：
   - [ ] SR0 client-rust fork：stale read 请求（KV 读与 coprocessor 的 opt-in 选项、`DataIsNotReady` / 遇锁回退）
-  - [ ] SR1 `staleread` 核心：`util.go`、`processor.go`、`provider.go` 其余函数、`AssertStmtStaleness`；会话的历史 InfoSchema；4 个"没有 InfoSchema"的桩改为内部不变量错误（桩 −12）
+  - [x] SR1 `staleread` 核心：`util.go`、`processor.go`、`provider.go` 其余函数、`AssertStmtStaleness`；会话的历史 InfoSchema；4 个"没有 InfoSchema"的桩改为内部不变量错误（桩 −12；另去掉 staleness provider 的 D06.4 空方法桩，共 −13；#1229、tracker#323）
   - [ ] SR2 store：`Oracle::get_stale_timestamp`，KV 快照与 coprocessor 按 `is_staleness` 发 stale 请求（依赖 SR0）
   - [ ] SR3 自动提交的 `SELECT ... AS OF`、预处理语句的 `SnapshotTSEvaluator`、`validateStatementReadOnlyInStaleness`（桩 −3，解锁 6 条）
   - [ ] SR4 stale 事务：`START TRANSACTION READ ONLY AS OF`、`SET TRANSACTION READ ONLY AS OF` / `tx_read_ts`（桩 −2）
