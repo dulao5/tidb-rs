@@ -30,7 +30,7 @@ tracker 侧对应的 PR（PR 正文中的"tracker#N"）同样检出。
 | converge | `scripts/converge.py --block <块> [--part ... --item ...] --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv <文件...>` | 范围内 100%（matched + accounted），没有 malformed / unannotated |
 | 分层与可变性 | `python3 scripts/check_layers.py`、`python3 scripts/check_model_mutability.py` | 通过 |
 | govec | tracker CI 的 govec 任务结果；`scripts/govec.sh --check <领域>` | 向量可以重新生成；amd64 文件与 CI 产物的 sha256 相同 |
-| 异步代码里的阻塞调用 | `python3 scripts/check_async_blocking.py --list` | 没有超过基线；PR 新增的 `// async-blocking-ok:` 理由站得住（调用确实不会长时间阻塞） |
+| 阻塞调用 | `git diff origin/main... \| grep -n 'disallowed_methods\|async-blocking-ok'`；`python3 scripts/check_async_blocking.py --list` | PR 新增的 `#[expect(clippy::disallowed_methods)]` / `// async-blocking-ok:` 理由属实（确实不在异步路径上，或已包在 `block_in_place` / `spawn_blocking` 里）；新的已知隐患写成 `KNOWN HAZARD: follow-up ...` 并有 issue |
 | 命名 | 读 `git diff origin/main... --stat` 和新增的标识符、测试名、文件名、环境变量 | 不含项目 ID（VS1-xx、Dxx.y、Nxx、M-xx 等），按含义命名 |
 
 CI 已经跑的检查（clippy、fmt、test、TZ 步骤）看 CI 结果即可，不用重跑。
@@ -47,7 +47,7 @@ CI 已经跑的检查（clippy、fmt、test、TZ 步骤）看 CI 结果即可，
 6. 与 Go 的差异都在 spec 的"已知差异"一节或文档注释中登记；spec 中关于 Go 的陈述与源码一致；
 7. govec 覆盖了每个移植的函数，豁免属实，`blocked` 条数有固定的断言，会读时区的回放在非 UTC 下也跑；
 8. 新代码在默认模式（`--new-stack=off`）下不运行。
-9. 并发按 port-block 的「并发翻译清单（Go → tokio）」翻译：Go 里阻塞 goroutine 的等待、sleep、DNS / 文件 / socket I/O，在 Rust 里没有阻塞 tokio worker（包括被异步代码调用的同步函数里的，脚本查不到，#1261）。
+9. 并发按 port-block 的「并发翻译清单（Go → tokio）」翻译：Go 里阻塞 goroutine 的等待、sleep、DNS / 文件 / socket I/O，在 Rust 里没有阻塞 tokio worker（包括被异步代码调用的同步函数里的，#1261；clippy 清单之外的文件、socket I/O 要人看）。
 
 完整的规则清单见 `.claude/skills/port-block/SKILL.md`；对照它逐条检查。
 

@@ -66,7 +66,11 @@ Go 里阻塞一个 goroutine 没有代价；照字面翻译成 Rust，阻塞的�
 | `sync.Cond` | `tokio::sync::Notify`（先拿到 `notified()` 再检查条件，避免丢唤醒）或 `watch` | 在 async 代码里 `Condvar::wait` |
 | `make(chan T, n)` | 有界 `mpsc::channel(n)`，容量照抄 Go（M-CH）；无缓冲 channel 是 rendezvous（N3 spec 3.1 第 4 条：容量 1 加确认） | `unbounded_channel`（没有背压，内存无界，改变了 Go 的流控）；`std::sync::mpsc::channel`（无界，且接收是阻塞的） |
 
-机器检查：`scripts/check_async_blocking.py`（CI 运行）检查 `async fn` / `async` 块里直接写的阻塞调用，按 crate 计数，只降不升；确实不会长时间阻塞的，在该行或上一行写 `// async-blocking-ok: <理由>`。clippy 的 `await_holding_lock` / `await_holding_refcell_ref` 检查跨 `.await` 持锁。**两者都看不到被异步代码调用的同步函数里的阻塞**（#1261 正是这种）：移植时遇到同步函数里的等待、sleep、文件或网络 I/O，查清它的调用方在哪个运行时上，在 PR 正文写明。
+机器检查分两层（CI 的 clippy 和脚本）：
+1. **阻塞原语一律要理由**：根目录 `clippy.toml` 的 `disallowed-methods` 禁用 `Condvar::wait*`（std 和 parking_lot）、`mpsc::Receiver::recv` / `recv_timeout`、`to_socket_addrs`、`thread::sleep`、`futures::executor::block_on`、`Handle::block_on`，同步、异步代码都查（`crates/executor/clippy.toml` 重复这份清单，clippy 只读最近的一份）。确需调用的，在所在函数上写 `#[expect(clippy::disallowed_methods, reason = "...")]`，理由写具体：为什么不在异步路径上（启动时、专用线程、测试），或已包在 `block_in_place` / `spawn_blocking` 里。已知未修的写 `#[allow(clippy::disallowed_methods, reason = "KNOWN HAZARD: follow-up ...")]`，`grep -rn "KNOWN HAZARD" crates/` 可列出。#1261 那种同步函数里的等待也在这一层被拦下。
+2. **异步代码里直接写的阻塞调用**：`scripts/check_async_blocking.py` 检查 `async fn` / `async` 块里的阻塞调用（还包括 std 的 socket / 文件 I/O、线程 `join()`、tokio 的 `blocking_*`），按 crate 计数，只降不升；确实不会长时间阻塞的，在该行或上一行写 `// async-blocking-ok: <理由>`。
+
+clippy 的 `await_holding_lock` / `await_holding_refcell_ref` 检查跨 `.await` 持锁。clippy 清单之外的阻塞（如同步函数里的 std 文件、socket I/O）仍要人看：移植时遇到同步函数里的等待、sleep、文件或网络 I/O，查清它的调用方在哪个运行时上，在 PR 正文写明。
 
 ## 3. 边界桩（宪章第四条 3）
 
