@@ -4166,6 +4166,34 @@ mod fence_tests {
     /// The session the prototype's `SET` validates against, as `Session::default_session`
     /// makes it: over a sysvar cache built from these rows of `mysql.global_variables` (the
     /// loader's rebuild), or over the compiled defaults when there are none.
+    /// D12.12 SET1 (`specs/D12.12-set` §3.3): the values written back from a new-stack `SET`
+    /// that the prototype cannot execute with are the ones its own `SET` refuses.
+    #[test]
+    fn honours_session_value_matches_the_prototype_set_limits() {
+        for (name, value, want) in [
+            ("sql_mode", "ANSI_QUOTES,STRICT_TRANS_TABLES", true),
+            ("sql_mode", "PAD_CHAR_TO_FULL_LENGTH", false),
+            ("sql_mode", "ansi_quotes,pad_char_to_full_length", false),
+            ("character_set_client", "latin1", true),
+            ("character_set_connection", "gbk", true),
+            ("character_set_results", "", true),
+            ("character_set_results", "gb18030", false),
+            ("character_set_client", "gb18030", false),
+            ("collation_connection", "gb18030_bin", true),
+            ("time_zone", "+08:00", true),
+        ] {
+            assert_eq!(honours_session_value(name, value), want, "{name}={value}");
+        }
+        let mut session = validation_session(&[]);
+        for sql in [
+            "SET sql_mode = 'PAD_CHAR_TO_FULL_LENGTH'",
+            "SET character_set_results = 'gb18030'",
+        ] {
+            let (_, res) = run_over(&mut session, sql);
+            assert!(res.is_err(), "{sql}");
+        }
+    }
+
     fn validation_session(rows: &[(&str, &str)]) -> tidb_session::Session {
         let mut s = router::newstack::new_test_session(Box::new(cluster_globals(rows)));
         s.load_common_global_variables_if_needed().unwrap();
@@ -9146,6 +9174,14 @@ mod kill_and_guard_tests {
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),
                 }
+            }
+            fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
+                // As `PocState`: the new session's (validated) values, written back.
+                changed
+                    .iter()
+                    .filter(|(n, v)| self.vars.set_system_var_without_validation(n, v).is_err())
+                    .map(|(n, _)| n.clone())
+                    .collect()
             }
             fn set_applied(&self) -> usize {
                 self.set_applied
