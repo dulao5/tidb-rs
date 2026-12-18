@@ -311,7 +311,7 @@ impl Sm3 {
     /// whole blocks directly from `p` and buffers only the tail, so repeated writes cost time
     /// and memory linear in their own length (not in everything written so far).
     // go: sm3.Write L1
-    // go-fix: master commit 54f06aa594 (upstream PR `73240`, R100)
+    // go-fix: master commit 54f06aa594 (upstream PR `73240`, R107)
     pub fn write(&mut self, p: &[u8]) -> usize {
         let to_write = p.len();
         self.length = self.length.wrapping_add((p.len() as u64).wrapping_mul(8));
@@ -440,7 +440,7 @@ fn b64_from_24bit(b0: u8, b1: u8, b2: u8, n: usize, out: &mut Vec<u8>) {
 /// `hash` and `new_hash` must compute the same 32-byte digest. `plaintext` is raw bytes, as a Go
 /// `string` is.
 // go: pkg/parser/auth/caching_sha2.go hashCrypt L1
-// go-fix: master commit 54f06aa594 (upstream PR `73240`, R100)
+// go-fix: master commit 54f06aa594 (upstream PR `73240`, R107)
 pub fn hash_crypt(
     plaintext: &[u8],
     salt: &[u8],

@@ -2270,7 +2270,7 @@ async fn com_stmt_opcodes_dispatch_and_unknown_opcode_returns_1105() {
 }
 
 // ---------------------------------------------------------------------------
-// COM_CHANGE_USER always checks the account's plugin (upstream fix `72990` / `73015`, R99)
+// COM_CHANGE_USER always checks the account's plugin (upstream fix `72990` / `73015`, R106)
 // ---------------------------------------------------------------------------
 
 fn build_change_user_payload(user: &str, auth: &[u8], plugin: Option<&[u8]>) -> Vec<u8> {

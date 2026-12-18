@@ -1520,7 +1520,7 @@ reopen = "Baseline upgraded to a Go TiDB version that uses one threshold for the
 # ---- COM_CHANGE_USER always checks the account's authentication plugin (go-fix, security) ----
 
 [[ruling]]
-id = "R99"
+id = "R106"
 name = "change-user-always-checks-account-plugin"
 class = "divergence"
 plane = "protocol"
@@ -1535,7 +1535,7 @@ reopen = "Baseline upgraded to a Go TiDB 8.5 release containing f688aad6db (diff
 # ---- caching_sha2_password / tidb_sm3_password digest DP hashed incrementally (go-fix, resource) ----
 
 [[ruling]]
-id = "R100"
+id = "R107"
 name = "hash-crypt-linear-password-allocation"
 class = "divergence"
 plane = "behaviour"

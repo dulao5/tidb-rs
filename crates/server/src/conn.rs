@@ -3621,7 +3621,7 @@ impl ClientConn {
     /// the client names none, followed by SHA-2 / SM3 full authentication (upstream fix
     /// `72990` / `73015`, after v8.5.8).
     // go: clientConn.handleChangeUser L1
-    // go-fix: release-8.5 commit f688aad6db (upstream PR `72990` / `73015`, R99)
+    // go-fix: release-8.5 commit f688aad6db (upstream PR `72990` / `73015`, R106)
     pub async fn handle_change_user(&mut self, data: &[u8]) -> Result<(), Error> {
         let old_resource_group = self.current_resource_group_name();
         let old_user = self.user.clone();
@@ -3668,7 +3668,7 @@ impl ClientConn {
                 zstd_level: 0,
                 ..Response41::default()
             };
-            // go-fix upstream PR `72990` / `73015` (R99):
+            // go-fix upstream PR `72990` / `73015` (R106):
             // check the account's plugin even if the client omits it, so auth_socket always
             // validates the transport and uses the Unix peer's OS credentials.
             if let Some(new_pass) = self.check_auth_plugin(&mut fake_resp).await? {
